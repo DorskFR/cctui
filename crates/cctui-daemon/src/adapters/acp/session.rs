@@ -1041,38 +1041,26 @@ impl AcpSession {
     }
 
     async fn emit_usage(&mut self, local_id: &str, usage: Option<TurnUsage>) {
-        let message_id = format!("{local_id}-turn-{}", self.turns);
-        let event = if let Some(u) = usage {
-            AdapterEvent::TokenUsage {
-                local_id: local_id.to_owned(),
-                message_id,
-                input_tokens: u.input_tokens,
-                output_tokens: u.output_tokens,
-                cache_read_tokens: u.cached_read_tokens,
-                cache_creation_tokens: u.cached_write_tokens,
-            }
-        } else if let Some((input, output)) = self.quota.take() {
-            AdapterEvent::TokenUsage {
-                local_id: local_id.to_owned(),
-                message_id,
-                input_tokens: input,
-                output_tokens: output,
-                cache_read_tokens: 0,
-                cache_creation_tokens: 0,
-            }
-        } else if let Some((used, _)) = self.context_usage.take().filter(|(used, _)| *used > 0) {
-            AdapterEvent::TokenUsage {
-                local_id: local_id.to_owned(),
-                message_id,
-                input_tokens: used,
-                output_tokens: 0,
-                cache_read_tokens: 0,
-                cache_creation_tokens: 0,
-            }
-        } else {
+        let quota = self.quota.take();
+        let context = self.context_usage.take();
+        let Some(usage) = usage
+            .or_else(|| {
+                quota.map(|(input_tokens, output_tokens)| TurnUsage {
+                    input_tokens,
+                    output_tokens,
+                    ..TurnUsage::default()
+                })
+            })
+            .or_else(|| {
+                context
+                    .filter(|(used, _)| *used > 0)
+                    .map(|(used, _)| TurnUsage { input_tokens: used, ..TurnUsage::default() })
+            })
+        else {
             return;
         };
-        let _ = self.events.send(event).await;
+        let message_id = format!("{local_id}-turn-{}", self.turns);
+        let _ = self.events.send(normalize::token_usage(local_id, message_id, &usage)).await;
     }
 
     /// `set_config_option` when the agent exposes the option, legacy

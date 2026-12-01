@@ -195,37 +195,39 @@ pub struct PromptOutcome {
 #[must_use]
 pub fn parse_prompt(resp: &Value) -> PromptOutcome {
     let count = |u: &Value, key: &str| u.get(key).and_then(Value::as_u64).unwrap_or_default();
+    let usage = resp
+        .get("usage")
+        .filter(|u| u.is_object())
+        .map(|u| TurnUsage {
+            input_tokens: count(u, "inputTokens"),
+            output_tokens: count(u, "outputTokens"),
+            cached_read_tokens: count(u, "cachedReadTokens"),
+            cached_write_tokens: count(u, "cachedWriteTokens"),
+        })
+        .or_else(|| {
+            let (input_tokens, output_tokens) = quota_tokens(resp.get("_meta")?)?;
+            Some(TurnUsage { input_tokens, output_tokens, ..TurnUsage::default() })
+        });
     PromptOutcome {
         stop_reason: resp
             .get("stopReason")
             .and_then(Value::as_str)
             .unwrap_or("end_turn")
             .to_owned(),
-        usage: resp.get("usage").filter(|u| u.is_object()).map(|u| TurnUsage {
-            input_tokens: count(u, "inputTokens"),
-            output_tokens: count(u, "outputTokens"),
-            cached_read_tokens: count(u, "cachedReadTokens"),
-            cached_write_tokens: count(u, "cachedWriteTokens"),
-        }),
+        usage,
     }
 }
 
-/// Token counts gemini stamps into `_meta.quota` on its updates instead of
-/// sending `usage_update`.
+/// Token counts gemini stamps into `_meta.quota` instead of a `usage` or a
+/// `usage_update`: `quota.token_count.{input,output}_tokens`, or flat on
+/// `quota` in older builds.
 #[must_use]
 pub fn quota_tokens(meta: &Value) -> Option<(u64, u64)> {
     let quota = meta.get("quota")?;
-    let input = quota
-        .get("inputTokens")
-        .or_else(|| quota.get("input_tokens"))
-        .or_else(|| quota.get("promptTokens"))
-        .and_then(Value::as_u64)?;
-    let output = quota
-        .get("outputTokens")
-        .or_else(|| quota.get("output_tokens"))
-        .or_else(|| quota.get("candidatesTokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or_default();
+    let counts = quota.get("token_count").filter(|c| c.is_object()).unwrap_or(quota);
+    let pick = |keys: [&str; 3]| keys.iter().find_map(|k| counts.get(*k).and_then(Value::as_u64));
+    let input = pick(["input_tokens", "inputTokens", "promptTokens"])?;
+    let output = pick(["output_tokens", "outputTokens", "candidatesTokens"]).unwrap_or_default();
     Some((input, output))
 }
 
@@ -478,7 +480,33 @@ mod tests {
             Some((100, 7))
         );
         assert_eq!(quota_tokens(&json!({ "quota": { "promptTokens": 3 } })), Some((3, 0)));
+        assert_eq!(
+            quota_tokens(&json!({
+                "quota": {
+                    "token_count": { "input_tokens": 120, "output_tokens": 9 },
+                    "model_usage": [],
+                }
+            })),
+            Some((120, 9))
+        );
         assert_eq!(quota_tokens(&json!({})), None);
+    }
+
+    #[test]
+    fn a_prompt_response_without_usage_falls_back_to_gemini_quota_meta() {
+        let out = parse_prompt(&json!({
+            "stopReason": "end_turn",
+            "_meta": { "quota": { "token_count": { "input_tokens": 40, "output_tokens": 4 } } },
+        }));
+        assert_eq!(
+            out.usage,
+            Some(TurnUsage { input_tokens: 40, output_tokens: 4, ..TurnUsage::default() })
+        );
+        let both = parse_prompt(&json!({
+            "usage": { "inputTokens": 40, "outputTokens": 4, "cachedReadTokens": 2 },
+            "_meta": { "quota": { "token_count": { "input_tokens": 1, "output_tokens": 1 } } },
+        }));
+        assert_eq!(both.usage.map(|u| u.cached_read_tokens), Some(2));
     }
 
     #[test]
