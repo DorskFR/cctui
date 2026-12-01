@@ -91,6 +91,12 @@ async fn on_command_result<S: SessionsContext>(
     let failed = durable
         .map(|launch| launch.failed_row())
         .or_else(|| if known.is_none() { pending.and_then(|c| c.spawn) } else { None });
+    if !ok {
+        let detail = error.as_deref().unwrap_or("spawn failed");
+        if let Err(e) = crate::followup_op::fail_launch(state, command_id, detail).await {
+            tracing::error!(%command_id, "db error (failed follow-up launch): {e}");
+        }
+    }
     if !ok && let Some(row) = failed {
         let detail = error.clone().unwrap_or_else(|| "spawn failed".to_owned());
         let reason = EndReason::SpawnFailed { detail };

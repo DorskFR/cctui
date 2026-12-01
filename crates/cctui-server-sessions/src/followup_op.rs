@@ -277,6 +277,25 @@ pub async fn fail<S: SessionsContext>(
     Ok(failed)
 }
 
+/// The daemon refused the op's spawn: fail it now with the daemon's reason
+/// instead of waiting out the registration timeout.
+pub async fn fail_launch<S: SessionsContext>(
+    state: &S,
+    command_id: Uuid,
+    error: &str,
+) -> sqlx::Result<Option<Op>> {
+    let id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM session_followup_ops WHERE command_id = $1 AND state = 'pending'",
+    )
+    .bind(command_id)
+    .fetch_optional(state.pool())
+    .await?;
+    match id {
+        Some(id) => fail(state, id, error).await,
+        None => Ok(None),
+    }
+}
+
 fn publish_failed<S: SessionsContext>(state: &S, op: &Op) {
     tracing::info!(followup = %op.id, from = %op.source_session_id, "follow-up failed");
     state.bus().publish_server(ServerEvent::FollowupFailed {
