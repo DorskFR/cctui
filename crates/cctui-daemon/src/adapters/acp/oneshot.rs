@@ -144,6 +144,23 @@ mod tests {
     }
 
     #[test]
+    fn an_antigravity_dispatch_runs_in_the_one_posture_it_can_express() {
+        let one = OneShot::from_payload(
+            &super::super::rows::ANTIGRAVITY,
+            &json!({
+                "adapter": "antigravity",
+                "prompt": "do it",
+                "env": { "GOOGLE_GEMINI_BASE_URL": "https://gw/google", "GEMINI_API_KEY": "k" },
+            }),
+        )
+        .unwrap();
+        let params = one.params();
+        assert_eq!(params.permission_mode, Some(PermissionMode::Yolo));
+        assert!(params.row.modes.resolve(params.row.id, PermissionMode::Yolo).is_ok());
+        assert_eq!(one.env.get("GEMINI_API_KEY").map(String::as_str), Some("k"));
+    }
+
+    #[test]
     fn from_payload_errors_without_a_prompt() {
         assert!(
             OneShot::from_payload(&super::super::rows::GEMINI, &json!({ "adapter": "gemini" }))

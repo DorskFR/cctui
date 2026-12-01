@@ -241,6 +241,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "blob_uploaders",
         sql: include_str!("../schema/0037_blob_uploaders.sql"),
     },
+    Migration {
+        version: 38,
+        name: "harness_sharing_confirmations",
+        sql: include_str!("../schema/0038_harness_sharing_confirmations.sql"),
+    },
 ];
 
 /// Expand a core installation, or adopt the already migrated full schema.
@@ -423,7 +428,8 @@ mod tests {
                     (34, "bootstrap".to_owned()),
                     (35, "bootstrap".to_owned()),
                     (36, "bootstrap".to_owned()),
-                    (37, "bootstrap".to_owned())
+                    (37, "bootstrap".to_owned()),
+                    (38, "bootstrap".to_owned())
                 ]
             );
 
@@ -537,7 +543,7 @@ mod tests {
             drop(conn);
             let versions: Vec<i64> =
                 installations(&pool, "workspace").await.into_iter().map(|(v, _)| v).collect();
-            assert_eq!(versions.last(), Some(&37));
+            assert_eq!(versions.last(), Some(&38));
             assert!(installations(&pool, super::SEARCH_PACKAGE).await.is_empty());
             assert_eq!(search_text_objects(&pool).await, (false, false, 0, false));
             assert_eq!(insert_and_read_plain_event(&pool).await, "t");
@@ -1112,7 +1118,8 @@ mod tests {
                     (34, "bootstrap".to_owned()),
                     (35, "bootstrap".to_owned()),
                     (36, "bootstrap".to_owned()),
-                    (37, "bootstrap".to_owned())
+                    (37, "bootstrap".to_owned()),
+                    (38, "bootstrap".to_owned())
                 ]
             );
             let rows: i64 =

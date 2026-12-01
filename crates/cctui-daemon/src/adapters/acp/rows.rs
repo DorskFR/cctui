@@ -4,7 +4,7 @@
 //! row only becomes a factory once the harness table in `cctui-proto` lists
 //! its id, so adding an agent is a row here plus a harness row there.
 
-use super::modes::{GEMINI_STYLE, GOOSE_STYLE, ModeTable, QWEN_STYLE};
+use super::modes::{ANTIGRAVITY_STYLE, GEMINI_STYLE, GOOSE_STYLE, ModeTable, QWEN_STYLE};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AgentRow {
@@ -13,6 +13,8 @@ pub struct AgentRow {
     pub label: &'static str,
     /// Binary looked up on `PATH` unless `config.bin` overrides it.
     pub bin: &'static str,
+    /// The command a user runs to log the agent in on its own.
+    pub login: &'static str,
     /// Arguments that put the binary into ACP mode.
     pub args: &'static [&'static str],
     /// Full argv that updates the agent in place, when it has one.
@@ -35,6 +37,7 @@ pub const GEMINI: AgentRow = AgentRow {
     id: "gemini",
     label: "Gemini CLI",
     bin: "gemini",
+    login: "gemini",
     args: &["--acp"],
     update: Some(&["npm", "install", "-g", "@google/gemini-cli@latest"]),
     modes: GEMINI_STYLE,
@@ -51,6 +54,7 @@ pub const QWEN: AgentRow = AgentRow {
     id: "qwen",
     label: "Qwen Code",
     bin: "qwen",
+    login: "qwen",
     args: &["--acp"],
     update: Some(&["npm", "install", "-g", "@qwen-code/qwen-code@latest"]),
     modes: QWEN_STYLE,
@@ -66,6 +70,7 @@ pub const GOOSE: AgentRow = AgentRow {
     id: "goose",
     label: "Goose",
     bin: "goose",
+    login: "goose",
     args: &["acp"],
     update: Some(&["goose", "update"]),
     modes: GOOSE_STYLE,
@@ -75,8 +80,24 @@ pub const GOOSE: AgentRow = AgentRow {
     model_env: Some("GOOSE_MODEL"),
 };
 
+/// Antigravity through Google's official ACP server, run unmodified. It logs
+/// in through `agy` itself; cctui never touches that login.
+pub const ANTIGRAVITY: AgentRow = AgentRow {
+    id: "antigravity",
+    label: "Antigravity",
+    bin: "agy_acp_server",
+    login: "agy",
+    args: &[],
+    update: Some(&["agy", "update"]),
+    modes: ANTIGRAVITY_STYLE,
+    legacy_models: true,
+    context_file: "AGENTS.md",
+    auth_env: &["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS"],
+    model_env: None,
+};
+
 /// Every known agent, in picker order.
-pub const ROWS: &[AgentRow] = &[GEMINI, QWEN, GOOSE];
+pub const ROWS: &[AgentRow] = &[GEMINI, QWEN, GOOSE, ANTIGRAVITY];
 
 #[must_use]
 pub fn row(id: &str) -> Option<&'static AgentRow> {
@@ -115,6 +136,7 @@ mod tests {
         assert_eq!(row("gemini").map(|r| r.bin), Some("gemini"));
         assert_eq!(row("qwen").map(|r| r.args), Some(&["--acp"][..]));
         assert_eq!(row("goose").map(|r| r.args), Some(&["acp"][..]));
+        assert_eq!(row("antigravity").map(|r| r.bin), Some("agy_acp_server"));
         assert_eq!(row("opencode"), None, "opencode stays native");
     }
 
@@ -124,10 +146,11 @@ mod tests {
     #[test]
     fn every_agent_is_registered_and_the_openai_wire_ones_name_their_model_env() {
         let ids: Vec<&str> = registered().iter().map(|r| r.id).collect();
-        assert_eq!(ids, ["gemini", "qwen", "goose"]);
+        assert_eq!(ids, ["gemini", "qwen", "goose", "antigravity"]);
         assert_eq!(GEMINI.model_env, None);
         assert_eq!(QWEN.model_env, Some("OPENAI_MODEL"));
         assert_eq!(GOOSE.model_env, Some("GOOSE_MODEL"));
+        assert_eq!(ANTIGRAVITY.model_env, None);
         for r in registered() {
             assert!(
                 !crate::adapters::gateway_env::required_gateway_keys(r.id).is_empty(),
@@ -136,6 +159,28 @@ mod tests {
             );
             assert!(!r.auth_env.is_empty(), "{}", r.id);
             assert!(!r.context_file.is_empty(), "{}", r.id);
+            assert!(!r.login.is_empty(), "{}", r.id);
         }
+    }
+
+    #[test]
+    fn antigravity_is_the_official_server_on_its_own_login_or_a_google_key() {
+        assert_eq!(
+            ROWS.iter().map(|r| r.id).collect::<Vec<_>>(),
+            ["gemini", "qwen", "goose", "antigravity"]
+        );
+        assert_eq!(ANTIGRAVITY.bin, "agy_acp_server");
+        assert_eq!(ANTIGRAVITY.login, "agy");
+        assert!(ANTIGRAVITY.args.is_empty());
+        assert_eq!(ANTIGRAVITY.label, "Antigravity");
+        assert_eq!(ANTIGRAVITY.auth_env, GEMINI.auth_env);
+        assert_eq!(ANTIGRAVITY.modes, ANTIGRAVITY_STYLE);
+        assert_eq!(
+            crate::adapters::gateway_env::required_gateway_keys("antigravity"),
+            crate::adapters::gateway_env::GOOGLE_GATEWAY_KEYS
+        );
+        let harness = cctui_proto::adapter::harness("antigravity").expect("listed");
+        assert_eq!(harness.family, cctui_proto::provider::ProviderFamily::Google);
+        assert_eq!(harness.permission_modes, ANTIGRAVITY.modes.expressible());
     }
 }

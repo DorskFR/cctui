@@ -176,6 +176,15 @@ export const HARNESSES: HarnessDescriptor[] = [
 		default_enabled: false,
 		models_source: 'catalog',
 		permission_modes: ACP_PERMISSION_MODES
+	},
+	{
+		id: 'antigravity',
+		label: 'Antigravity',
+		family: 'google',
+		capabilities: caps(false, false, true, true, true, false, true, true),
+		default_enabled: false,
+		models_source: 'catalog',
+		permission_modes: ['yolo']
 	}
 ];
 

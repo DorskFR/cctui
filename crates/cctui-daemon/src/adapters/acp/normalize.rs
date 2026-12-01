@@ -14,6 +14,7 @@ use cctui_proto::adapter::{AdapterEvent, PermissionMode};
 use serde_json::{Value, json};
 
 use super::modes::ModeTable;
+use super::protocol::TurnUsage;
 
 const TOOL_OUTPUT_CAP: usize = 4000;
 
@@ -465,9 +466,55 @@ pub fn address(local_id: &str, out: Out) -> Option<AdapterEvent> {
     }
 }
 
+/// One turn's token counts. ACP carries no per-turn price, so no cost.
+#[must_use]
+pub fn token_usage(local_id: &str, message_id: String, usage: &TurnUsage) -> AdapterEvent {
+    AdapterEvent::TokenUsage {
+        local_id: local_id.to_owned(),
+        message_id,
+        input_tokens: usage.input_tokens,
+        output_tokens: usage.output_tokens,
+        cache_read_tokens: usage.cached_read_tokens,
+        cache_creation_tokens: usage.cached_write_tokens,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gemini_quota_meta_yields_token_usage_without_cost() {
+        let meta = json!({
+            "quota": {
+                "token_count": { "input_tokens": 1200, "output_tokens": 80 },
+                "model_usage": [{ "model": "gemini-2.5-pro", "token_count": { "input_tokens": 1200, "output_tokens": 80 } }],
+            }
+        });
+        let from_response = super::super::protocol::parse_prompt(
+            &json!({ "stopReason": "end_turn", "_meta": meta }),
+        )
+        .usage
+        .expect("a quota-only response still carries tokens");
+        let (input_tokens, output_tokens) =
+            super::super::protocol::quota_tokens(&meta).expect("notification _meta");
+        let from_notification = TurnUsage { input_tokens, output_tokens, ..TurnUsage::default() };
+        assert_eq!(from_response, from_notification);
+
+        let event = token_usage("s1", "s1-turn-1".to_owned(), &from_response);
+        let AdapterEvent::TokenUsage { input_tokens, output_tokens, cache_read_tokens, .. } =
+            &event
+        else {
+            panic!("expected TokenUsage, got {event:?}")
+        };
+        assert_eq!((*input_tokens, *output_tokens, *cache_read_tokens), (1200, 80, 0));
+        let wire = serde_json::to_value(&event).unwrap();
+        assert!(!wire.to_string().contains("cost"), "quota tokens must not carry a price: {wire}");
+
+        let mut c = Coalescer::default();
+        let update = json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "hi" }, "_meta": meta });
+        assert!(c.update(&update).iter().all(|o| !matches!(o, Out::Usage { .. })));
+    }
 
     fn chunk(kind: &str, text: &str, message_id: Option<&str>) -> Value {
         json!({

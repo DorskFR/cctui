@@ -171,6 +171,26 @@ mod tests {
         assert_eq!(all_adapters(), ["claude-code", "codex", "opencode"]);
     }
 
+    /// A Google key is the only way an account backs Antigravity: the pool
+    /// holds static keys for that family, never an agy login.
+    #[test]
+    fn a_google_key_backs_gemini_and_antigravity_and_nothing_else_does() {
+        assert_eq!(account_adapters(&providers(&["google"])), ["gemini", "antigravity"]);
+        assert_eq!(
+            provider_for_adapter(&providers(&["openai", "google"]), "antigravity"),
+            Some("google")
+        );
+        for other in ["anthropic", "openai", "fireworks", "openai-compatible"] {
+            assert!(!account_backs_adapter(Some(&providers(&[other])), "antigravity"), "{other}");
+        }
+        assert!(cctui_proto::provider::is_static_credential("google"));
+        assert_eq!(
+            effective_adapter_for(Some(&providers(&["google"])), "antigravity"),
+            "antigravity"
+        );
+        assert!(!all_adapters().contains(&"antigravity"));
+    }
+
     #[test]
     fn env_keys_follow_the_shell_variable_shape() {
         for ok in ["A", "_", "GH_TOKEN", "A1", "_A_1"] {

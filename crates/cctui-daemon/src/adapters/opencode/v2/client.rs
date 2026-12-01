@@ -4,6 +4,7 @@
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::adapters::opencode::client::{OpenCodeClient, SessionModelRef, Tokens};
 
@@ -89,11 +90,47 @@ pub enum Message {
         cost: Option<f64>,
         #[serde(default)]
         finish: Option<String>,
+        #[serde(default)]
+        content: Vec<Part>,
     },
     Idle {
         id: String,
         #[serde(default)]
         outcome: String,
+    },
+    #[serde(other)]
+    Other,
+}
+
+/// One block of an assistant item, in the shapes the bus streams them.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Part {
+    Text {
+        #[serde(default)]
+        ordinal: Option<u64>,
+        #[serde(default)]
+        text: String,
+    },
+    Reasoning {
+        #[serde(default)]
+        ordinal: Option<u64>,
+        #[serde(default)]
+        text: String,
+    },
+    Tool {
+        #[serde(default, alias = "callID")]
+        id: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        input: Option<Value>,
+        #[serde(default)]
+        state: Option<String>,
+        #[serde(default)]
+        content: Vec<Value>,
+        #[serde(default)]
+        error: Option<Value>,
     },
     #[serde(other)]
     Other,
@@ -286,6 +323,40 @@ mod tests {
         }
         assert!(matches!(&items[2], Message::Idle { outcome, .. } if outcome == "succeeded"));
         assert_eq!(items[3], Message::Other);
+    }
+
+    #[test]
+    fn an_assistant_item_carries_its_text_reasoning_and_tool_blocks() {
+        let page: MessagePage =
+            serde_json::from_str(include_str!("../fixtures/v2_history.json")).unwrap();
+        let Message::Assistant { content, .. } = &page.data[4] else {
+            panic!("{:?}", page.data[4])
+        };
+        assert_eq!(
+            content[0],
+            Part::Text { ordinal: Some(0), text: "Listing the files.".to_owned() }
+        );
+        match &content[1] {
+            Part::Tool { id, name, input, state, content, error } => {
+                assert_eq!(id, "call_1");
+                assert_eq!(name.as_deref(), Some("shell"));
+                assert_eq!(input.as_ref().unwrap()["command"], "ls -la");
+                assert_eq!(state.as_deref(), Some("success"));
+                assert_eq!(content[0]["text"], "total 8\nREADME.md\n");
+                assert_eq!(*error, None);
+            }
+            other => panic!("expected a tool block, got {other:?}"),
+        }
+        let Message::Assistant { content, .. } = &page.data[5] else { panic!() };
+        assert!(
+            matches!(&content[0], Part::Reasoning { text, .. } if text == "The listing is short.")
+        );
+        let unknown: Part = serde_json::from_value(serde_json::json!({ "type": "file" })).unwrap();
+        assert_eq!(unknown, Part::Other);
+        let by_call_id: Part =
+            serde_json::from_value(serde_json::json!({ "type": "tool", "callID": "call_2" }))
+                .unwrap();
+        assert!(matches!(by_call_id, Part::Tool { id, .. } if id == "call_2"));
     }
 
     fn paged(_method: &str, path: &str) -> Reply {

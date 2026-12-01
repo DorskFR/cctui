@@ -194,6 +194,8 @@ pub struct SpawnChildRequest {
     pub adapter: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     pub prompt: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_profile: Option<String>,
@@ -209,6 +211,56 @@ pub struct SpawnChildRequest {
     /// Added to the parent's rules, never instead of them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hook_rules: Vec<crate::hook_policy::HookRule>,
+}
+
+impl SpawnChildRequest {
+    /// Effort levels `adapter` accepts; `None` when its own catalog decides.
+    #[must_use]
+    pub fn effort_levels(adapter: &str) -> Option<Vec<String>> {
+        let levels = match adapter {
+            "claude-code" => crate::harness_models::claude_efforts(),
+            "codex" => crate::harness_models::codex_efforts(),
+            "opencode" => Vec::new(),
+            _ => return None,
+        };
+        Some(levels.into_iter().filter(|l| !l.is_empty()).collect())
+    }
+
+    /// `effort` normalized, or an error naming the levels `adapter` accepts.
+    ///
+    /// # Errors
+    /// The adapter takes no effort, or `effort` is not one of its levels.
+    pub fn checked_effort(adapter: &str, effort: &str) -> Result<String, String> {
+        let effort = effort.trim().to_ascii_lowercase();
+        match Self::effort_levels(adapter) {
+            None => Ok(effort),
+            Some(levels) if levels.is_empty() => {
+                Err(format!("adapter {adapter} takes no effort level; omit effort"))
+            }
+            Some(levels) if levels.contains(&effort) => Ok(effort),
+            Some(levels) => Err(format!(
+                "effort {effort:?} is not a level adapter {adapter} accepts; use one of: {}",
+                levels.join(", ")
+            )),
+        }
+    }
+
+    /// Rejects a `model` ending in `:<effort>`: the harness takes the suffix as
+    /// part of the model id and the child dies on its first turn.
+    ///
+    /// # Errors
+    /// The suffix after the last `:` is a known effort level.
+    pub fn check_model_suffix(model: &str) -> Result<(), String> {
+        let Some((base, suffix)) = model.rsplit_once(':') else { return Ok(()) };
+        let suffix = suffix.trim().to_ascii_lowercase();
+        if crate::harness_models::codex_efforts().iter().any(|l| !l.is_empty() && *l == suffix) {
+            return Err(format!(
+                "model {model:?} carries an effort suffix; pass model {base:?} and effort \
+                 {suffix:?} as separate arguments"
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Body for `POST /api/v1/daemon/sessions/{id}/message-peer`: `session_id` is

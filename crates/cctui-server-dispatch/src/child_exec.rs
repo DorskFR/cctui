@@ -1,5 +1,5 @@
 //! Child launch assembly shared by execution and workspace hosts.
-use crate::child_policy::{ChildCount, Usage, release_child};
+use crate::child_policy::{Authorized, ChildCount, Usage, release_child};
 use crate::context::DispatchCore;
 use crate::machine_spawn::MachineAccountContext;
 use axum::http::StatusCode;
@@ -401,6 +401,36 @@ async fn record_child_cwd(pool: &sqlx::PgPool, child_key: &str, cwd: Option<&str
     }
 }
 
+struct ChildLaunch {
+    cwd: Option<String>,
+    model: Option<String>,
+    service_tier: Option<String>,
+    env: std::collections::BTreeMap<String, String>,
+    hook_policy: cctui_proto::hook_policy::HookPolicy,
+}
+
+fn child_spec(
+    parent_id: &str,
+    req: &SpawnChildRequest,
+    authorized: &Authorized,
+    launch: ChildLaunch,
+) -> SessionSpec {
+    SessionSpec {
+        adapter_id: AdapterId::new(&authorized.adapter),
+        working_dir: launch.cwd,
+        prompt: Some(req.prompt.clone()),
+        name: req.name.clone().filter(|n| !n.trim().is_empty()),
+        permission_mode: Some(authorized.permission_mode),
+        effort: authorized.effort.clone(),
+        model: launch.model,
+        service_tier: launch.service_tier,
+        env: launch.env,
+        bootstrap: serde_json::Value::Null,
+        parent_local_id: Some(parent_id.to_owned()),
+        hook_policy: Some(launch.hook_policy),
+    }
+}
+
 /// Prepare and deliver a child under its parent's existing capability.
 pub async fn spawn_child(
     state: &impl ChildExecutionContext,
@@ -475,20 +505,12 @@ pub async fn spawn_child(
         .remember_child_context(&parent, &child_key, &authorized.adapter, child_cwd.as_deref(), req)
         .await;
     record_child_cwd(state.child_state().pool(), &child_key, child_cwd.as_deref()).await;
-    let spec = SessionSpec {
-        adapter_id: AdapterId::new(&authorized.adapter),
-        working_dir: child_cwd,
-        prompt: Some(req.prompt.clone()),
-        name: req.name.clone().filter(|n| !n.trim().is_empty()),
-        permission_mode: Some(authorized.permission_mode),
-        effort: None,
-        model,
-        service_tier,
-        env,
-        bootstrap: serde_json::Value::Null,
-        parent_local_id: Some(parent.session_id.clone()),
-        hook_policy: Some(hook_policy),
-    };
+    let spec = child_spec(
+        &parent.session_id,
+        req,
+        &authorized,
+        ChildLaunch { cwd: child_cwd, model, service_tier, env, hook_policy },
+    );
     state.child_state().spawn_capabilities().insert(child_key.clone(), child_cap);
 
     if let Err(err) = state.deliver_child(&parent, child_id, spec).await {
@@ -724,7 +746,9 @@ pub async fn ensure_descendant(
 
 #[cfg(test)]
 mod tests {
-    use super::servable_model;
+    use super::{Authorized, ChildLaunch, child_spec, servable_model};
+    use cctui_proto::adapter::PermissionMode;
+    use cctui_proto::api::SpawnChildRequest;
     use cctui_server_kernel::accounts_types::ProviderRow;
     use serde_json::json;
 
@@ -791,5 +815,34 @@ mod tests {
     fn an_anthropic_alias_is_applied_to_the_served_model() {
         let aliased = row("anthropic", None, Some(json!({ "opus": "claude-opus-5-5" })));
         assert_eq!(servable_model(&aliased, "opus").as_deref(), Some("claude-opus-5-5"));
+    }
+
+    #[test]
+    fn the_authorized_effort_reaches_the_childs_spawn_spec() {
+        let req = SpawnChildRequest {
+            adapter: "codex".into(),
+            prompt: "go".into(),
+            effort: Some("High".into()),
+            ..SpawnChildRequest::default()
+        };
+        let authorized = Authorized {
+            adapter: "codex".into(),
+            budget_usd: None,
+            permission_mode: PermissionMode::Ask,
+            effort: Some("high".into()),
+        };
+        let launch = || ChildLaunch {
+            cwd: Some("/w".into()),
+            model: Some("gpt-5.6-sol".into()),
+            service_tier: None,
+            env: std::collections::BTreeMap::new(),
+            hook_policy: cctui_proto::hook_policy::HookPolicy::default(),
+        };
+        let spec = child_spec("parent-1", &req, &authorized, launch());
+        assert_eq!(spec.effort.as_deref(), Some("high"));
+        assert_eq!(spec.model.as_deref(), Some("gpt-5.6-sol"));
+        assert_eq!(spec.parent_local_id.as_deref(), Some("parent-1"));
+        let unset = Authorized { effort: None, ..authorized };
+        assert!(child_spec("parent-1", &req, &unset, launch()).effort.is_none());
     }
 }

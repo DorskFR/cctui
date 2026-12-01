@@ -237,6 +237,24 @@
       "default_enabled": false,
       "models_source": "catalog",
       "permission_modes": ["ask", "auto", "yolo"]
+    },
+    {
+      "id": "antigravity",
+      "label": "Antigravity",
+      "family": "google",
+      "capabilities": {
+        "fork": false,
+        "rename": false,
+        "resume": true,
+        "set_model": true,
+        "live_view": true,
+        "attach": false,
+        "mid_chat_files": true,
+        "child_spawn": true
+      },
+      "default_enabled": false,
+      "models_source": "catalog",
+      "permission_modes": ["yolo"]
     }
   ]
 }

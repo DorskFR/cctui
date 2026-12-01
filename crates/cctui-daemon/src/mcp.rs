@@ -185,6 +185,10 @@ pub fn tool_schema() -> Value {
     account's own catalog also works. Ignored when session_id is set, but still name the \
     child's model so the call records what it is talking to.",
                 },
+                "effort": {
+                    "type": "string",
+                    "description": effort_doc(),
+                },
                 "agent_profile": {
                     "type": "string",
                     "description": "Named agent profile to run under, e.g. \"cctui-reviewer\" \
@@ -222,6 +226,20 @@ pub fn tool_schema() -> Value {
             "additionalProperties": false,
         },
     })
+}
+
+fn effort_doc() -> String {
+    let levels = |adapter| {
+        cctui_proto::api::SpawnChildRequest::effort_levels(adapter).unwrap_or_default().join("|")
+    };
+    format!(
+        "Reasoning effort for the child. claude_code: {}; codex: {}; opencode takes none; an \
+         ACP agent takes the levels its own model catalog lists. An unknown level is rejected. \
+         Pass it here, never as a `model:effort` suffix. Omit for the harness default. Ignored \
+         when session_id is set.",
+        levels("claude-code"),
+        levels("codex"),
+    )
 }
 
 /// The `CctuiSpeak` input schema.
@@ -1279,6 +1297,16 @@ mod tests {
     }
 
     #[test]
+    fn tool_schema_offers_effort_with_each_adapters_levels() {
+        let effort = &tool_schema()["inputSchema"]["properties"]["effort"];
+        assert_eq!(effort["type"], "string");
+        let doc = effort["description"].as_str().unwrap();
+        assert!(doc.contains("claude_code: low|medium|high|xhigh|max;"), "{doc}");
+        assert!(doc.contains("codex: low|medium|high|xhigh|max|ultra;"), "{doc}");
+        assert!(doc.contains("Ignored when session_id is set"), "{doc}");
+    }
+
+    #[test]
     fn tool_schema_names_the_tool_and_its_required_args() {
         let schema = tool_schema();
         assert_eq!(schema["name"], TOOL_NAME);
@@ -1301,6 +1329,7 @@ mod tests {
             "prompt",
             "session_id",
             "model",
+            "effort",
             "agent_profile",
             "permission_mode",
             "name",

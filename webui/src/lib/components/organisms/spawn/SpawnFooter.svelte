@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Button, Callout, Icon, SplitButton } from '@dorsk/tsumikit';
+	import { Button, Callout, ConfirmModal, Icon, SplitButton } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
 	import type { SpawnForm } from './spawnForm.svelte';
 	import type { SpawnSchedule } from './spawnSchedule.svelte';
@@ -11,6 +11,19 @@
 	const PRIMARY_END = 'margin-inline-start: auto';
 	const CHORD = 'Control+Enter Meta+Enter';
 </script>
+
+{#if sf.sharingAnswer}
+	<ConfirmModal
+		open
+		tone="danger"
+		title={m.spawn_sharing_title()}
+		message={m.spawn_sharing_message()}
+		confirmLabel={m.spawn_sharing_confirm()}
+		cancelLabel={m.common_cancel()}
+		onconfirm={() => sf.sharingAnswer?.(true)}
+		oncancel={() => sf.sharingAnswer?.(false)}
+	/>
+{/if}
 
 <div class="spawn-foot">
 	{#if sf.spawnFailure}

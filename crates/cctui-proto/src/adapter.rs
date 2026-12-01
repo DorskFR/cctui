@@ -192,6 +192,17 @@ const HARNESS_ROWS: &[HarnessRow] = &[
         needs_model: true,
         gateway_metered: false,
     },
+    HarnessRow {
+        id: "antigravity",
+        label: "Antigravity",
+        family: crate::provider::ProviderFamily::Google,
+        capabilities: ACP_CAPABILITIES,
+        default_enabled: false,
+        models_source: ModelsSource::Catalog,
+        permission_modes: &[PermissionMode::Yolo],
+        needs_model: false,
+        gateway_metered: true,
+    },
 ];
 
 /// What every agent behind the ACP adapter can do: the adapter re-attaches
@@ -1110,7 +1121,10 @@ mod tests {
 
     #[test]
     fn known_adapters_are_the_table_ids_in_order() {
-        assert_eq!(KNOWN_ADAPTERS, ["claude-code", "codex", "opencode", "gemini", "qwen", "goose"]);
+        assert_eq!(
+            KNOWN_ADAPTERS,
+            ["claude-code", "codex", "opencode", "gemini", "qwen", "goose", "antigravity"]
+        );
         let ids: Vec<String> = harnesses().into_iter().map(|h| h.id).collect();
         assert_eq!(ids, KNOWN_ADAPTERS);
     }
@@ -1138,7 +1152,10 @@ mod tests {
         assert_eq!(harness_for_provider("fireworks"), Some("opencode"));
         assert_eq!(harness_for_provider("google"), Some("gemini"));
         assert_eq!(harness_ids_in_family(crate::provider::ProviderFamily::Fireworks), ["opencode"]);
-        assert_eq!(harness_ids_in_family(crate::provider::ProviderFamily::Google), ["gemini"]);
+        assert_eq!(
+            harness_ids_in_family(crate::provider::ProviderFamily::Google),
+            ["gemini", "antigravity"]
+        );
         assert_eq!(
             harness_ids_in_family(crate::provider::ProviderFamily::Openai),
             ["codex", "qwen", "goose"]
@@ -1168,6 +1185,18 @@ mod tests {
         assert_eq!(harness("gemini").map(|h| h.label), Some("Gemini CLI".to_owned()));
     }
 
+    #[test]
+    fn antigravity_is_an_opt_in_google_row_that_only_runs_yolo() {
+        assert!(!is_default_enabled("antigravity"));
+        let row = harness("antigravity").expect("listed");
+        assert_eq!(row.label, "Antigravity");
+        assert_eq!(row.family, crate::provider::ProviderFamily::Google);
+        assert_eq!(row.permission_modes, [PermissionMode::Yolo]);
+        assert_eq!(row.capabilities, ACP_CAPABILITIES);
+        assert!(!needs_model("antigravity"));
+        assert_eq!(harness_for_provider("google"), Some("gemini"));
+    }
+
     /// The agents with no default model for the bound provider get one
     /// resolved for them; the harnesses on a pay-per-token family (Fireworks,
     /// Google) are metered by the gateway.
@@ -1179,7 +1208,7 @@ mod tests {
         for own_default in ["claude-code", "codex", "codex-app-server", "gemini", "kilo", ""] {
             assert!(!needs_model(own_default), "{own_default:?}");
         }
-        assert_eq!(gateway_metered_harness_ids(), ["opencode", "gemini"]);
+        assert_eq!(gateway_metered_harness_ids(), ["opencode", "gemini", "antigravity"]);
     }
 
     #[test]
