@@ -61,11 +61,11 @@
     },
     {
       "providers": ["google"],
-      "out": ["gemini"]
+      "out": ["gemini", "antigravity"]
     },
     {
       "providers": ["anthropic", "google"],
-      "out": ["claude-code", "gemini"]
+      "out": ["claude-code", "gemini", "antigravity"]
     }
   ],
   "accountBacksAdapter": [

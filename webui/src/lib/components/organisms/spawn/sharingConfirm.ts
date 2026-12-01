@@ -27,8 +27,7 @@ export async function spawnConfirmed(body: SpawnRequest, files: File[] = []): Pr
 	const form = new FormData();
 	form.append('request', JSON.stringify(body));
 	for (const f of files) form.append('files', f, f.name);
-	const url = new URL(`${apiBase()}/sessions/spawn`, globalThis.location?.href).toString();
-	const res = await apiFetch(url, {
+	const res = await apiFetch(`${apiBase()}/sessions/spawn`, {
 		method: 'POST',
 		headers: { [SHARING_CONFIRM_HEADER]: body.machine_id },
 		body: form
