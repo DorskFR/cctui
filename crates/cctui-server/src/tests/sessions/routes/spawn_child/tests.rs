@@ -1265,3 +1265,57 @@ async fn with_context_off_a_child_spawns_with_only_its_ownership_record() {
     sqlx::query("DELETE FROM machines WHERE user_id = $1").bind(uid).execute(&pool).await.ok();
     sqlx::query("DELETE FROM users WHERE id = $1").bind(uid).execute(&pool).await.ok();
 }
+
+#[tokio::test]
+async fn a_child_token_carries_its_spawn_cwd() {
+    let Some(pool) = test_pool("a_child_token_carries_its_spawn_cwd").await else {
+        return;
+    };
+    let (uid, machine, parent) = seed_parent_on_machine(&pool).await;
+    let (account, provider) = (Uuid::new_v4(), Uuid::new_v4());
+    sqlx::query("INSERT INTO accounts (id, user_id, name) VALUES ($1, $2, $3)")
+        .bind(account)
+        .bind(uid)
+        .bind(format!("cwd-{account}"))
+        .execute(&pool)
+        .await
+        .expect("seed account");
+    sqlx::query(
+        "INSERT INTO account_providers \
+           (id, user_id, account_id, provider, auth_scheme, encrypted_access_token) \
+         VALUES ($1, $2, $3, 'anthropic', 'api_key', 'x')",
+    )
+    .bind(provider)
+    .bind(uid)
+    .bind(account)
+    .execute(&pool)
+    .await
+    .expect("seed provider");
+    sqlx::query(
+        "INSERT INTO session_tokens (token_hash, session_id, account_id) VALUES ($1, $2, $3)",
+    )
+    .bind(format!("th-{parent}"))
+    .bind(&parent)
+    .bind(provider)
+    .execute(&pool)
+    .await
+    .expect("bind parent");
+
+    let state = AppState::for_test(pool.clone());
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    state.bus.register_daemon(machine, Uuid::new_v4(), tx);
+    state.core.spawn_capabilities.insert(parent.clone(), cap(&["claude-code"], None, Some(5)));
+    let request = SpawnChildRequest { cwd: Some("/srv/child".into()), ..req("claude-code", None) };
+
+    let spawned = cctui_server_dispatch::child_exec::spawn_child(&state, uid, &parent, &request)
+        .await
+        .expect("the child spawns");
+    assert!(rx.recv().await.is_some(), "the spawn reached the daemon");
+    let cwd: Option<String> =
+        sqlx::query_scalar("SELECT spawn_working_dir FROM session_tokens WHERE session_id = $1")
+            .bind(&spawned.session_id)
+            .fetch_one(&pool)
+            .await
+            .expect("the child's token");
+    assert_eq!(cwd.as_deref(), Some("/srv/child"));
+}
