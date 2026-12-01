@@ -718,9 +718,6 @@ impl AuthConfig {
             scopes = worker_key_scopes(&scopes);
         }
         self.touch_key(key_id);
-        if let Some(mid) = machine_id {
-            self.touch_machine(mid);
-        }
         let ctx = AuthContext { user_id, key_id, machine_id, scopes };
         Ok(Some(Principal { ctx, bound, kind }))
     }
@@ -742,7 +739,6 @@ impl AuthConfig {
         .await?;
         if let Some((machine_id, user_id)) = row {
             let scopes = crate::store::acls::user_ceiling(&self.pool, user_id).await?;
-            self.touch_machine(machine_id);
             let ctx =
                 AuthContext { user_id, key_id: machine_id, machine_id: Some(machine_id), scopes };
             return Ok(Some(Principal { ctx, bound: None, kind: KeyKind::Machine }));
@@ -797,16 +793,6 @@ impl AuthConfig {
             .bind(key_id)
             .execute(&pool)
             .await;
-        });
-    }
-
-    fn touch_machine(&self, machine_id: Uuid) {
-        let pool = self.pool.clone();
-        tokio::spawn(async move {
-            let _ = sqlx::query("UPDATE machines SET last_seen_at = now() WHERE id = $1")
-                .bind(machine_id)
-                .execute(&pool)
-                .await;
         });
     }
 }

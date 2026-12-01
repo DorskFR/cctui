@@ -378,6 +378,7 @@ impl Supervisor {
             if shutdown.is_cancelled() {
                 break;
             }
+            crate::loopwatch::beat(crate::loopwatch::Phase::Connecting);
             match self.run_once(shutdown.clone(), &mut running, &event_tx, &mut event_rx).await {
                 Ok(()) if shutdown.is_cancelled() => {
                     tracing::info!("daemon WS closed for shutdown");
@@ -397,6 +398,7 @@ impl Supervisor {
                     }
                     let attempt = backoff.attempt();
                     tracing::warn!(%err, attempt, "daemon connection failed; retry in ~{:?}", backoff.peek());
+                    crate::loopwatch::beat(crate::loopwatch::Phase::Backoff);
                     if !backoff.sleep(&shutdown).await {
                         break;
                     }
@@ -445,6 +447,7 @@ impl Supervisor {
 
         let outcome: anyhow::Result<()> = async {
             loop {
+                crate::loopwatch::beat(crate::loopwatch::Phase::Serving);
                 tokio::select! {
                     biased;
                     () = shutdown.cancelled() => {
@@ -531,6 +534,7 @@ impl Supervisor {
         }
         .await;
 
+        crate::loopwatch::beat(crate::loopwatch::Phase::Draining);
         self.serve_held(&mut hold, running, event_tx, &frame_up_tx, &mut scrub, &shutdown).await;
         crate::preview::set_uplink(None);
         self.park_connection(active, batch);
