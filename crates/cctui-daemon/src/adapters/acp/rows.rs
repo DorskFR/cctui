@@ -13,6 +13,8 @@ pub struct AgentRow {
     pub label: &'static str,
     /// Binary looked up on `PATH` unless `config.bin` overrides it.
     pub bin: &'static str,
+    /// The command a user runs to log the agent in on its own.
+    pub login: &'static str,
     /// Arguments that put the binary into ACP mode.
     pub args: &'static [&'static str],
     /// Full argv that updates the agent in place, when it has one.
@@ -35,6 +37,7 @@ pub const GEMINI: AgentRow = AgentRow {
     id: "gemini",
     label: "Gemini CLI",
     bin: "gemini",
+    login: "gemini",
     args: &["--acp"],
     update: Some(&["npm", "install", "-g", "@google/gemini-cli@latest"]),
     modes: GEMINI_STYLE,
@@ -51,6 +54,7 @@ pub const QWEN: AgentRow = AgentRow {
     id: "qwen",
     label: "Qwen Code",
     bin: "qwen",
+    login: "qwen",
     args: &["--acp"],
     update: Some(&["npm", "install", "-g", "@qwen-code/qwen-code@latest"]),
     modes: QWEN_STYLE,
@@ -66,6 +70,7 @@ pub const GOOSE: AgentRow = AgentRow {
     id: "goose",
     label: "Goose",
     bin: "goose",
+    login: "goose",
     args: &["acp"],
     update: Some(&["goose", "update"]),
     modes: GOOSE_STYLE,
@@ -81,6 +86,7 @@ pub const ANTIGRAVITY: AgentRow = AgentRow {
     id: "antigravity",
     label: "Antigravity",
     bin: "agy_acp_server",
+    login: "agy",
     args: &[],
     update: Some(&["agy", "update"]),
     modes: ANTIGRAVITY_STYLE,
@@ -153,6 +159,7 @@ mod tests {
             );
             assert!(!r.auth_env.is_empty(), "{}", r.id);
             assert!(!r.context_file.is_empty(), "{}", r.id);
+            assert!(!r.login.is_empty(), "{}", r.id);
         }
     }
 
@@ -163,6 +170,7 @@ mod tests {
             ["gemini", "qwen", "goose", "antigravity"]
         );
         assert_eq!(ANTIGRAVITY.bin, "agy_acp_server");
+        assert_eq!(ANTIGRAVITY.login, "agy");
         assert!(ANTIGRAVITY.args.is_empty());
         assert_eq!(ANTIGRAVITY.label, "Antigravity");
         assert_eq!(ANTIGRAVITY.auth_env, GEMINI.auth_env);

@@ -777,6 +777,30 @@ mod tests {
         assert!(msg.contains("goose") && msg.contains("CCTUI_TEST_NO_SUCH_LOGIN_VAR"), "{msg}");
     }
 
+    /// The Vertex selection and project are settings, not a credential: alone
+    /// they still flag a launch with no login, and they never join the probe.
+    #[test]
+    fn vertex_settings_alone_do_not_count_as_a_google_login() {
+        let env = |pairs: &[(&str, &str)]| -> std::collections::BTreeMap<String, String> {
+            pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
+        };
+        let vertex = [
+            ("GOOGLE_CLOUD_PROJECT", "p"),
+            ("GOOGLE_CLOUD_LOCATION", "us-central1"),
+            ("GOOGLE_GENAI_USE_VERTEXAI", "true"),
+        ];
+        for row in [&rows::GEMINI, &rows::ANTIGRAVITY] {
+            for (key, _) in vertex {
+                assert!(!row.auth_env.contains(&key), "{}: {key}", row.id);
+            }
+            let probe = rows::AgentRow { auth_env: &["CCTUI_TEST_NO_SUCH_LOGIN_VAR"], ..*row };
+            assert!(own_login_missing(&probe, &env(&vertex)).is_some(), "{}", row.id);
+            let mut with_key = vertex.to_vec();
+            with_key.push(("GOOGLE_APPLICATION_CREDENTIALS", "/adc.json"));
+            assert!(own_login_missing(row, &env(&with_key)).is_none(), "{}", row.id);
+        }
+    }
+
     #[test]
     fn the_diagnose_section_without_a_live_session_is_honest() {
         let section = acp_section(&rows::GEMINI, None, false);

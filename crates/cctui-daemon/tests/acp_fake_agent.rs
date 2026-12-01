@@ -721,6 +721,7 @@ static FAKE_ROW: AgentRow = AgentRow {
     id: "fake-acp",
     label: "Fake ACP agent",
     bin: "fake-acp-agent",
+    login: "fake-acp-agent",
     args: &[],
     update: None,
     modes: GEMINI_STYLE,
@@ -1114,6 +1115,7 @@ mod scenarios {
         scenario!(a_hung_server_does_not_hold_commands_behind_restores),
         scenario!(an_account_bound_launch_with_no_gateway_env_fails_closed),
         scenario!(an_account_bound_goose_launch_gets_its_provider_env_aliased),
+        scenario!(an_unbound_google_agent_gets_the_vertex_settings),
         scenario!(a_one_shot_dispatch_ends_on_the_stop_reason),
         scenario!(a_guard_deny_reaches_the_agent_as_reject_once_with_the_reason),
         scenario!(a_guard_allow_leaves_the_permission_flow_unchanged),
@@ -1187,6 +1189,10 @@ mod scenarios {
     pub async fn an_account_bound_goose_launch_gets_its_provider_env_aliased() -> anyhow::Result<()>
     {
         super::gateway::goose_aliases().await
+    }
+
+    pub async fn an_unbound_google_agent_gets_the_vertex_settings() -> anyhow::Result<()> {
+        super::gateway::vertex_settings().await
     }
 
     pub async fn concurrent_resumes_of_one_session_start_one_agent() -> anyhow::Result<()> {
@@ -2391,6 +2397,7 @@ mod real_agent {
         id: "opencode-acp-probe",
         label: "opencode over ACP (probe)",
         bin: "opencode",
+        login: "opencode",
         args: &["acp"],
         update: None,
         modes: ModeTable { ask: None, auto: None, yolo: None, whip: None },
@@ -2835,6 +2842,44 @@ mod gateway {
             );
         }
         h.finish().await;
+        Ok(())
+    }
+
+    /// An unbound gemini or antigravity launch runs on its own login: the
+    /// Vertex selection and project settings reach the agent alongside the
+    /// credential that goes with them.
+    pub async fn vertex_settings() -> anyhow::Result<()> {
+        const VERTEX: [(&str, &str); 4] = [
+            ("GOOGLE_CLOUD_PROJECT", "proj-1"),
+            ("GOOGLE_CLOUD_LOCATION", "us-central1"),
+            ("GOOGLE_GENAI_USE_VERTEXAI", "true"),
+            ("GOOGLE_APPLICATION_CREDENTIALS", "/tmp/adc.json"),
+        ];
+        for agent in ["gemini", "antigravity"] {
+            let mut script = super::full_script();
+            script["echoEnv"] = json!(VERTEX.map(|(k, _)| k));
+            let exe = std::env::current_exe().unwrap().display().to_string();
+            let tmp = tempfile::tempdir()?;
+            let store = Arc::new(SessionStore::at(tmp.path().join("acp-sessions.json")));
+            let mut h = start_in(as_agent(agent, &script), &exe, tmp, store, None);
+            let mut spec = h.spec(&script, None, "hello");
+            spec.env.extend(VERTEX.map(|(k, v)| (k.to_owned(), v.to_owned())));
+            h.commands
+                .send(AdapterCommand::Spawn { spec, command_id: Some(SPAWN), session_id: None })
+                .await
+                .unwrap();
+            let events = h.until(is_idle, Duration::from_secs(45)).await?;
+            anyhow::ensure!(command_result(&events, SPAWN) == Some((true, None)), "{events:#?}");
+            let assistant = messages(&events, "assistant");
+            let text = assistant.iter().filter_map(|m| m["text"].as_str()).collect::<String>();
+            for (key, value) in VERTEX {
+                anyhow::ensure!(
+                    text.contains(&format!("{key}={value}")),
+                    "{agent}: {key} missing from the agent env: {text}"
+                );
+            }
+            h.finish().await;
+        }
         Ok(())
     }
 }

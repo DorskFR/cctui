@@ -339,9 +339,14 @@ pub fn permission_response(options: &[PermissionOption], allow: bool) -> Value {
 /// The `-32000` the agent answers `session/new` with when it is not logged
 /// in, worded for the user.
 #[must_use]
-pub fn auth_required_detail(agent: &str, machine: Option<&str>) -> String {
-    let on = machine.unwrap_or("this machine");
-    format!("{agent} is not logged in: run `{agent}` once on {on} to log in")
+pub fn auth_required_detail(row: &super::rows::AgentRow, machine: Option<&str>) -> String {
+    let (login, on) = (row.login, machine.unwrap_or("this machine"));
+    let mut detail = format!("{login} is not logged in: run `{login}` once on {on} to log in");
+    if !row.auth_env.is_empty() {
+        detail.push_str(", or set one of ");
+        detail.push_str(&row.auth_env.join(", "));
+    }
+    detail
 }
 
 #[cfg(test)]
@@ -564,11 +569,31 @@ mod tests {
 
     #[test]
     fn the_login_hint_names_the_agent_and_the_machine() {
+        use super::super::rows::{AgentRow, GEMINI, GOOSE};
         assert_eq!(
-            auth_required_detail("gemini", Some("workbench")),
-            "gemini is not logged in: run `gemini` once on workbench to log in"
+            auth_required_detail(&GEMINI, Some("workbench")),
+            "gemini is not logged in: run `gemini` once on workbench to log in, or set one of \
+             GEMINI_API_KEY, GOOGLE_API_KEY, GOOGLE_APPLICATION_CREDENTIALS"
         );
-        assert!(auth_required_detail("gemini", None).contains("this machine"));
+        assert!(auth_required_detail(&GEMINI, None).contains("once on this machine"));
+        let silent = AgentRow { auth_env: &[], ..GOOSE };
+        assert_eq!(
+            auth_required_detail(&silent, Some("m")),
+            "goose is not logged in: run `goose` once on m to log in"
+        );
+    }
+
+    #[test]
+    fn antigravity_is_logged_in_through_agy_or_a_google_key() {
+        let detail = auth_required_detail(&super::super::rows::ANTIGRAVITY, Some("workbench"));
+        assert!(
+            detail.starts_with("agy is not logged in: run `agy` once on workbench"),
+            "{detail}"
+        );
+        assert!(!detail.contains("agy_acp_server"), "{detail}");
+        for key in ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS"] {
+            assert!(detail.contains(key), "{key}: {detail}");
+        }
     }
 
     #[test]

@@ -408,10 +408,7 @@ impl AcpSession {
             Err(err) => {
                 let detail = match err.downcast_ref::<RpcError>() {
                     Some(rpc) if rpc.code == protocol::AUTH_REQUIRED => {
-                        protocol::auth_required_detail(
-                            self.params.row.bin,
-                            machine_name().as_deref(),
-                        )
+                        protocol::auth_required_detail(self.params.row, machine_name().as_deref())
                     }
                     _ => format!("session/new: {err}"),
                 };
