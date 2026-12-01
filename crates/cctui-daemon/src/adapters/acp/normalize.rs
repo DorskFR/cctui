@@ -492,7 +492,7 @@ mod tests {
             }
         });
         let from_response = super::super::protocol::parse_prompt(
-            &json!({ "stopReason": "end_turn", "_meta": meta.clone() }),
+            &json!({ "stopReason": "end_turn", "_meta": meta }),
         )
         .usage
         .expect("a quota-only response still carries tokens");
