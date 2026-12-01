@@ -466,6 +466,16 @@ pub async fn spawn_child(
     state
         .remember_child_context(&parent, &child_key, &authorized.adapter, child_cwd.as_deref(), req)
         .await;
+    if let Some(cwd) = child_cwd.as_deref()
+        && let Err(e) = cctui_server_kernel::store::tokens::record_spawn_cwd(
+            state.child_state().pool(),
+            &child_key,
+            cwd,
+        )
+        .await
+    {
+        tracing::warn!(child = %child_key, "recording the child's spawn cwd: {e}");
+    }
     let spec = SessionSpec {
         adapter_id: AdapterId::new(&authorized.adapter),
         working_dir: child_cwd,
