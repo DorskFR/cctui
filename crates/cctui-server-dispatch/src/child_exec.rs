@@ -393,6 +393,14 @@ async fn child_service_tier(
     ))
 }
 
+async fn record_child_cwd(pool: &sqlx::PgPool, child_key: &str, cwd: Option<&str>) {
+    let Some(cwd) = cwd else { return };
+    if let Err(e) = cctui_server_kernel::store::tokens::record_spawn_cwd(pool, child_key, cwd).await
+    {
+        tracing::warn!(child = %child_key, "recording the child's spawn cwd: {e}");
+    }
+}
+
 /// Prepare and deliver a child under its parent's existing capability.
 pub async fn spawn_child(
     state: &impl ChildExecutionContext,
@@ -466,16 +474,7 @@ pub async fn spawn_child(
     state
         .remember_child_context(&parent, &child_key, &authorized.adapter, child_cwd.as_deref(), req)
         .await;
-    if let Some(cwd) = child_cwd.as_deref()
-        && let Err(e) = cctui_server_kernel::store::tokens::record_spawn_cwd(
-            state.child_state().pool(),
-            &child_key,
-            cwd,
-        )
-        .await
-    {
-        tracing::warn!(child = %child_key, "recording the child's spawn cwd: {e}");
-    }
+    record_child_cwd(state.child_state().pool(), &child_key, child_cwd.as_deref()).await;
     let spec = SessionSpec {
         adapter_id: AdapterId::new(&authorized.adapter),
         working_dir: child_cwd,
