@@ -2706,7 +2706,7 @@ mod tests {
                     rows.push(format!("result {}", payload["content"].as_str().unwrap()));
                 }
                 AdapterEvent::Status { tempo, .. } if tempo.as_deref() == Some("idle") => {
-                    idles += 1
+                    idles += 1;
                 }
                 AdapterEvent::TurnEnd { .. } => turn_ends += 1,
                 _ => {}

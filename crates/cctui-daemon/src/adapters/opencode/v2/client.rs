@@ -103,7 +103,7 @@ pub enum Message {
 }
 
 /// One block of an assistant item, in the shapes the bus streams them.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Part {
     Text {

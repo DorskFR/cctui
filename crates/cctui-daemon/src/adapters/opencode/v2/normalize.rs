@@ -14,7 +14,9 @@ use crate::adapters::opencode::backend::Signal;
 use crate::adapters::opencode::normalize::{self as v1, Kind};
 
 /// A tool's name and input arrive ahead of its result, and a prompt's text
-/// ahead of its delivery. `seen` holds the assistant items the stream showed,
+/// ahead of its delivery.
+///
+/// `seen` holds the assistant items the stream showed,
 /// which bound how far back a catch-up replays; `settled` the sessions whose
 /// turn a catch-up already closed, so the stream's own end for it is dropped.
 #[derive(Debug, Default)]
