@@ -86,6 +86,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "auth_key_signed_in_at",
         sql: include_str!("../../schema/core/0016_auth_key_signed_in_at.sql"),
     },
+    Migration {
+        version: 17,
+        name: "session_token_spawn_cwd",
+        sql: include_str!("../../schema/core/0017_session_token_spawn_cwd.sql"),
+    },
 ];
 
 const LEGACY_LAST: &str = include_str!("../../../../migrations/191_file_blobs.up.sql");

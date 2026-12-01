@@ -609,6 +609,12 @@ async fn execute_spawn<S: SessionsContext>(
         hook_policy: None,
     };
     state.persist_spawn_capability(machine_uuid, req, permission_mode, &token_session_id).await;
+    if let Err(e) =
+        crate::store::tokens::record_spawn_cwd(state.pool(), &token_session_id, &req.working_dir)
+            .await
+    {
+        tracing::warn!(session = %token_session_id, "recording the spawn cwd: {e}");
+    }
     let launched = state
         .launch_durable(
             acting_user_id,

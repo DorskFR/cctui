@@ -1155,9 +1155,9 @@ async fn policy_for_provider(
     Ok(policy)
 }
 
-/// The token's session id, cwd and bypass. An unknown cwd (lookup failure,
-/// missing session row or NULL `working_dir`) is scanned and not cached, so a
-/// session whose row lands after its first request is resolved on the next one.
+/// The token's session id, cwd and bypass. Before the session row lands the
+/// spawn's recorded cwd stands in. An unknown cwd (lookup failure, or neither)
+/// is scanned and not cached, so it is resolved again on the next request.
 async fn session_for_token(state: &GuardContext, session_token: &str) -> CachedSession {
     let hash = cctui_server_kernel::auth::sha256_hex(session_token);
     if let Some(c) = SESSION_CACHE.get(&hash)
@@ -1166,7 +1166,7 @@ async fn session_for_token(state: &GuardContext, session_token: &str) -> CachedS
         return c.value().clone();
     }
     let row: Result<Option<(String, Option<String>)>, _> = sqlx::query_as(
-        "SELECT t.session_id, s.working_dir FROM session_tokens t \
+        "SELECT t.session_id, COALESCE(s.working_dir, t.spawn_working_dir) FROM session_tokens t \
          LEFT JOIN sessions s ON s.id = t.session_id WHERE t.token_hash = $1",
     )
     .bind(&hash)
@@ -2454,6 +2454,47 @@ mod tests {
         assert!(
             guard_for(&state, prov, &token).await.unwrap().is_none(),
             "a cached cwd is served without another lookup"
+        );
+
+        SESSION_CACHE.remove(&hash);
+        cleanup_seeded(&pool, uid, &session_id).await;
+    }
+
+    #[tokio::test]
+    async fn a_spawn_cwd_exempts_the_first_request_before_the_session_row() {
+        let Some(url) = cctui_server_kernel::test_support::db_url(
+            "a_spawn_cwd_exempts_the_first_request_before_the_session_row",
+        ) else {
+            return;
+        };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+            .expect("connect test db");
+        let state = GuardContext {
+            pool: pool.clone(),
+            bus: cctui_server_kernel::bus::Bus::new(Box::new(
+                cctui_server_kernel::bus::NoopTransport,
+            )),
+        };
+
+        let uid = Uuid::new_v4();
+        let session_id = format!("toolguard-spawn-{uid}");
+        let token = format!("tok-spawn-{uid}");
+        let hash = cctui_server_kernel::auth::sha256_hex(&token);
+        let prov = seed_exempt_policy(&pool, uid, &session_id, &hash).await;
+        cctui_server_kernel::store::tokens::record_spawn_cwd(
+            &pool,
+            &session_id,
+            "/work/exempt/repo",
+        )
+        .await
+        .expect("record spawn cwd");
+
+        assert!(
+            guard_for(&state, prov, &token).await.unwrap().is_none(),
+            "the spawn cwd is exempt before the session registers"
         );
 
         SESSION_CACHE.remove(&hash);
