@@ -6,11 +6,16 @@ const h = vi.hoisted(() => ({ imported: 0 }));
 vi.mock('@dorsk/hmm', async () => {
 	h.imported++;
 	const { default: Hmm } = await import('./FeedbackPanel.stub.svelte');
-	return { Hmm };
+	return {
+		Hmm,
+		LABELS: { title: 'hmm title', activity: 'Recent reports' },
+		LABELS_FR: { title: 'titre hmm', activity: 'Retours récents' }
+	};
 });
 vi.stubGlobal('__CLIENT_VERSION__', '0.31.0-test');
 
 import { feedbackConfig } from '#lib/config.ts';
+import { setLocale } from '#lib/paraglide/runtime.js';
 import FeedbackPanel from './FeedbackPanel.svelte';
 import { received } from './FeedbackPanel.stub.svelte';
 
@@ -77,6 +82,30 @@ describe('FeedbackPanel', () => {
 		expect(props.launcher).toEqual({ form: 'edge', side: 'right', align: 'end' });
 		expect(props.position).toBeUndefined();
 		expect((props.labels as { launcher: string }).launcher).toBe('hmm?');
+	});
+
+	it('fills the labels cctui does not translate from hmm, in the active language', async () => {
+		setConfig({ feedback: { endpoint: 'https://hmm.test' } });
+		render('0.31.0', '/sessions');
+		await vi.waitFor(() => {
+			flushSync();
+			expect(received).toHaveLength(1);
+		});
+		expect(received[0].labels).toMatchObject({ title: 'Send feedback', activity: 'Recent reports' });
+		if (comp) unmount(comp);
+		comp = null;
+		received.length = 0;
+		setLocale('fr', { reload: false });
+		try {
+			render('0.31.0', '/sessions');
+			await vi.waitFor(() => {
+				flushSync();
+				expect(received).toHaveLength(1);
+			});
+			expect(received[0].labels).toMatchObject({ title: 'Envoyer un retour', activity: 'Retours récents' });
+		} finally {
+			setLocale('en', { reload: false });
+		}
 	});
 
 	it('reports only the versions and the route as context', async () => {
