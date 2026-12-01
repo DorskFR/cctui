@@ -165,6 +165,23 @@ pub async fn rebind_allowed(
     .await
 }
 
+/// A worker's first model request can reach the gateway before its session row exists.
+pub async fn record_spawn_cwd(
+    exec: impl PgExecutor<'_>,
+    token_session_id: &str,
+    working_dir: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE session_tokens SET spawn_working_dir = $2 \
+         WHERE session_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(token_session_id)
+    .bind(working_dir)
+    .execute(exec)
+    .await?;
+    Ok(())
+}
+
 pub async fn session_id_by_token_hash(
     exec: impl PgExecutor<'_>,
     token_hash: &str,
@@ -333,6 +350,29 @@ mod tests {
         assert_eq!(live, 0, "no live token survives the revocation");
         assert_eq!(total, 1, "the row is kept, not deleted");
         assert_eq!(bound, Some(provider.to_string()), "the revoked row still names the account");
+    }
+
+    #[tokio::test]
+    async fn spawn_cwd_lands_on_live_tokens_only() {
+        let Some(pool) = test_pool("spawn_cwd_lands_on_live_tokens_only").await else {
+            return;
+        };
+        let (live, _) = session_with_token(&pool).await;
+        let (revoked, _) = session_with_token(&pool).await;
+        super::revoke_by_session(&pool, &revoked).await.unwrap();
+
+        super::record_spawn_cwd(&pool, &live, "/srv/exempt").await.unwrap();
+        super::record_spawn_cwd(&pool, &revoked, "/srv/exempt").await.unwrap();
+
+        let cwd = async |sid: &str| -> Option<String> {
+            sqlx::query_scalar("SELECT spawn_working_dir FROM session_tokens WHERE session_id = $1")
+                .bind(sid)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        };
+        assert_eq!(cwd(&live).await.as_deref(), Some("/srv/exempt"));
+        assert_eq!(cwd(&revoked).await, None, "a revoked token is left alone");
     }
 
     /// `archive_one` and the stale sweep can both reach the same session, and a
