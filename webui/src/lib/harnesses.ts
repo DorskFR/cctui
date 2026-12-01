@@ -63,7 +63,7 @@ export const harnessPermissionModes = (
 ): PermissionMode[] => harnessById(harnessId, table)?.permission_modes ?? PERMISSION_MODES;
 
 /** The harnesses with a mark of their own rather than their family's. */
-const BRANDED_HARNESSES = ['qwen', 'goose'] as const;
+const BRANDED_HARNESSES = ['qwen', 'goose', 'antigravity'] as const;
 type BrandedHarness = (typeof BRANDED_HARNESSES)[number];
 
 export type BrandMark = ProviderFamily | BrandedHarness | 'neutral';
@@ -115,6 +115,6 @@ export const familyAccent = (mark: BrandMark): string =>
 				? 'var(--c-violet, var(--c-blue))'
 				: mark === 'goose'
 					? 'var(--c-green, var(--c-blue))'
-					: mark === 'google'
+					: mark === 'google' || mark === 'antigravity'
 						? 'var(--c-teal, var(--c-blue))'
 						: 'var(--c-fg-muted, currentColor)';

@@ -62,7 +62,8 @@
 	const ABOUT: Record<string, () => string> = {
 		gemini: m.settings_machine_adapters_about_gemini,
 		qwen: m.settings_machine_adapters_about_qwen,
-		goose: m.settings_machine_adapters_about_goose
+		goose: m.settings_machine_adapters_about_goose,
+		antigravity: m.settings_machine_adapters_about_antigravity
 	};
 	const about = (a: MachineAdapterInfo) => ABOUT[a.adapter_id]?.();
 </script>

@@ -10,6 +10,7 @@
 //!   * Caller without the `dispatch` scope → 403.
 //!   * Machine neither owned by the caller nor shared to them with `spawn` → 403.
 //!   * Unknown machine → 404.
+//!   * A personal-entitlement harness on another user's machine, unconfirmed → 428.
 //!
 //! Mapping the returned `command_id` to the eventual `session_id` is the
 //! client's job: it watches `/sessions` (or the TUI WS) for a new live
@@ -39,6 +40,8 @@ use crate::registry::MachineCommand;
 use crate::store::sessions::SessionRowStatus;
 use crate::uploads::parse_upload_multipart;
 
+pub mod sharing;
+
 /// `POST /api/v1/sessions/spawn` — `multipart/form-data`.
 ///
 /// Parts:
@@ -54,6 +57,7 @@ use crate::uploads::parse_upload_multipart;
 pub async fn spawn_session<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
+    headers: axum::http::HeaderMap,
     multipart: Multipart,
 ) -> Result<(StatusCode, Json<SpawnResponse>), AppError> {
     let parsed = parse_upload_multipart(multipart, state.cached_upload_caps())
@@ -75,6 +79,11 @@ pub async fn spawn_session<S: SessionsContext>(
     if req.save_draft {
         return save_draft(&state, &ctx, &req, &parsed.raw).await;
     }
+    let confirmed_machine =
+        headers.get(sharing::SHARING_CONFIRM_HEADER).and_then(|v| v.to_str().ok());
+    sharing::confirm(&state, &ctx, &req, confirmed_machine)
+        .await
+        .map_err(|(code, Json(e))| AppError::new(code, e.error))?;
 
     let queueable = (req.clone(), copy_uploads(&parsed.raw));
     let failure = match try_dispatch_spawn(&state, &ctx, req, uploads, parsed.raw).await {
@@ -284,6 +293,8 @@ pub async fn validate_spawn<S: SessionsContext>(
     refuse_missing_cwd(state, machine_uuid, &req.working_dir).await?;
 
     let adapter_id = state.spawn_adapter_on(machine_uuid, req.adapter_id.as_deref()).await?;
+    sharing::refuse_unconfirmed(state.pool(), ctx.user_id, machine_uuid, owner, &adapter_id)
+        .await?;
     let (pre_session_id, token_key) = spawn_ids(&adapter_id, command_id);
     let token_session_id = token_key.to_string();
     // Every intent is written before this returns: a fast daemon's

@@ -27,6 +27,7 @@ import { pendingSpawns } from '#lib/pendingSpawns.svelte.ts';
 import { hasFeature } from '#lib/features.svelte.ts';
 import { endpoints } from '#lib/queries/index.ts';
 import type { RepeatDraftRequest } from '@bindings/RepeatDraftRequest';
+import { spawnOrConfirm } from './sharingConfirm';
 
 /** Identity of the form's file set: what decides whether a save has to ship
  *  the bytes again. */
@@ -128,7 +129,7 @@ async function spawnProbe(sf: SpawnForm, sessionId: string): Promise<SpawnProbeH
  *  launches through its draft, whose launch opens the sealed env server-side. */
 async function launch(sf: SpawnForm, body: SpawnRequest, rewritten: boolean) {
 	if (!sf.draftId || rewritten || !keepsStoredValue(sf.envRows)) {
-		return sf.actions.spawn(body, sf.uploadFiles);
+		return spawnOrConfirm(sf, body);
 	}
 	const draftId = await persistDraft(sf, true);
 	const res = await sf.actions.launchDraft(draftId, envMap(sf.envRows));
@@ -159,6 +160,10 @@ export async function spawnOnMachine(sf: SpawnForm) {
 	const memoryMachine = sf.form.machine_id;
 	const profile = sf.selectedProfile;
 	const res = await launch(sf, body, !!invite);
+	if (!res) {
+		toasts.info(m.spawn_sharing_cancelled());
+		return;
+	}
 	if (res.account) toasts.info(m.spawn_toast_bound_account({ account: res.account }));
 	drafts.set(LAST_MACHINE, sf.form.machine_id);
 	drafts.set(LAST_SPAWN_NAME, sf.form.name.trim());

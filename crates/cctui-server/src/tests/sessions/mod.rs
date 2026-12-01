@@ -343,6 +343,7 @@ mod routes {
         mod launch_gate_tests;
         mod missing_cwd_tests;
         mod queue_tests;
+        mod sharing_tests;
         mod spawn_share_tests;
         mod tests;
     }

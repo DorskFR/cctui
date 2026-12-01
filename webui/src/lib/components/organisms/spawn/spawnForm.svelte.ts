@@ -153,6 +153,8 @@ export class SpawnForm {
 	contextPins = $state<string[]>([]);
 	usageRaw = $state(drafts.get(PROFILE_USES));
 	spawnFailure = $state<string | null>(null);
+	/** Settles the open sharing warning: true to spawn anyway. */
+	sharingAnswer = $state<((confirmed: boolean) => void) | null>(null);
 	joinLabel = $state('');
 	pendingDispatchId = $state<string | null>(null);
 
@@ -501,6 +503,16 @@ export class SpawnForm {
 		const id = this.draftId;
 		this.draftId = null;
 		this.actions.discardDraft(id).catch(() => {});
+	}
+	/** Show the sharing warning and wait for the spawner's answer. */
+	askSharing(): Promise<boolean> {
+		this.sharingAnswer?.(false);
+		return new Promise((resolve) => {
+			this.sharingAnswer = (confirmed) => {
+				this.sharingAnswer = null;
+				resolve(confirmed);
+			};
+		});
 	}
 	/** The form is done with: reset it and hand back to the host. */
 	finish(sessionId: string | null = null) {

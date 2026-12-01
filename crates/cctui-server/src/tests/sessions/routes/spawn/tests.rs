@@ -6,12 +6,21 @@ use base64::Engine;
 /// `CctuiAgent`.
 #[test]
 fn the_default_capability_advertises_only_spawnable_adapters() {
-    let ids = ["claude-code", "gemini", "codex", "opencode", "qwen", "goose", "custom-acp"]
-        .map(str::to_owned)
-        .to_vec();
+    let ids = [
+        "claude-code",
+        "gemini",
+        "codex",
+        "opencode",
+        "qwen",
+        "goose",
+        "antigravity",
+        "custom-acp",
+    ]
+    .map(str::to_owned)
+    .to_vec();
     assert_eq!(
         super::spawnable_adapters(ids),
-        ["claude-code", "gemini", "codex", "opencode", "qwen", "goose"]
+        ["claude-code", "gemini", "codex", "opencode", "qwen", "goose", "antigravity"]
     );
     assert!(super::spawnable_adapters(Vec::new()).is_empty());
 }
@@ -198,7 +207,7 @@ async fn a_launch_reads_the_drafts_files_back_as_spawn_uploads() {
 fn spawn_refuses_an_adapter_with_no_family() {
     assert_eq!(super::spawn_adapter(None).unwrap(), "claude-code");
     assert_eq!(super::spawn_adapter(Some(" ")).unwrap(), "claude-code");
-    for adapter in ["claude-code", "codex", "opencode", "gemini", "qwen", "goose"] {
+    for adapter in ["claude-code", "codex", "opencode", "gemini", "qwen", "goose", "antigravity"] {
         assert_eq!(super::spawn_adapter(Some(adapter)).unwrap(), adapter);
     }
     assert!(super::spawn_adapter(Some("kilo")).is_err());

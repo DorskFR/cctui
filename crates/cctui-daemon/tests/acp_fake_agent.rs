@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use cctui_daemon::adapter_runtime::{Adapter, AdapterCtx};
 use cctui_daemon::adapters::acp::AcpAdapter;
-use cctui_daemon::adapters::acp::modes::{GEMINI_STYLE, ModeTable};
+use cctui_daemon::adapters::acp::modes::{ANTIGRAVITY_STYLE, GEMINI_STYLE, ModeTable};
 use cctui_daemon::adapters::acp::persist::SessionStore;
 use cctui_daemon::adapters::acp::rows::AgentRow;
 use cctui_daemon::client::ServerClient;
@@ -715,6 +715,8 @@ struct Harness {
     server: Option<ServerClient>,
 }
 
+static YOLO_ONLY_ROW: AgentRow = AgentRow { modes: ANTIGRAVITY_STYLE, ..FAKE_ROW };
+
 static FAKE_ROW: AgentRow = AgentRow {
     id: "fake-acp",
     label: "Fake ACP agent",
@@ -1072,8 +1074,8 @@ mod fake_guard {
 mod scenarios {
     use super::{
         AdapterCommand, AdapterEvent, DIAGNOSE, Duration, EndReason, FAKE_ROW, INTERRUPT,
-        PermissionMode, SPAWN, Value, catalog_scenarios, command_result, full_script, is_idle,
-        json, messages, pid_alive, start, started, tool_uses,
+        PermissionMode, SPAWN, Value, YOLO_ONLY_ROW, catalog_scenarios, command_result,
+        full_script, is_idle, json, messages, pid_alive, start, started, tool_uses,
     };
 
     type Run =
@@ -1094,6 +1096,7 @@ mod scenarios {
         scenario!(an_allow_always_pick_round_trips_its_option_id),
         scenario!(an_elicitation_form_is_answered_with_typed_values),
         scenario!(an_inexpressible_mode_is_refused_before_spawn),
+        scenario!(a_yolo_only_agent_refuses_ask_before_spawn_and_runs_yolo_without_asking),
         scenario!(a_missing_login_is_an_actionable_spawn_failure),
         scenario!(interrupt_cancels_a_stalled_turn),
         scenario!(an_interrupt_right_behind_a_prompt_still_cancels_it),
@@ -1863,6 +1866,39 @@ mod scenarios {
         let error = error.unwrap_or_default();
         anyhow::ensure!(error.contains("`whip`") && error.contains("refusing to spawn"), "{error}");
         anyhow::ensure!(started(&events).is_none(), "nothing may start: {events:#?}");
+        h.finish().await;
+        Ok(())
+    }
+
+    pub async fn a_yolo_only_agent_refuses_ask_before_spawn_and_runs_yolo_without_asking()
+    -> anyhow::Result<()> {
+        let mut h = start(&YOLO_ONLY_ROW, &exe());
+        h.spawn(&full_script(), Some(PermissionMode::Ask), "x").await;
+        let events = h
+            .until(|e| matches!(e, AdapterEvent::CommandResult { .. }), Duration::from_secs(10))
+            .await?;
+        let (ok, error) = command_result(&events, SPAWN).unwrap();
+        let error = error.unwrap_or_default();
+        anyhow::ensure!(!ok && error.contains("`ask`"), "{error}");
+        anyhow::ensure!(started(&events).is_none(), "nothing may start: {events:#?}");
+
+        let mut script = full_script();
+        script["turn"] = json!("permission");
+        h.spawn(&script, Some(PermissionMode::Yolo), "do it").await;
+        let events = h.until(is_idle, Duration::from_secs(30)).await?;
+        let modes = modes(&events);
+        anyhow::ensure!(
+            modes.last() == Some(&("yolo".to_owned(), Some(PermissionMode::Yolo))),
+            "{modes:?}"
+        );
+        anyhow::ensure!(
+            !events.iter().any(|e| matches!(e, AdapterEvent::PermissionRequest { .. })),
+            "a yolo-only agent asks nothing: {events:#?}"
+        );
+        let local_id = started(&events).unwrap().to_owned();
+        h.send(AdapterCommand::Kill { local_id, signal: None }).await;
+        h.until(|e| matches!(e, AdapterEvent::SessionEnded { .. }), Duration::from_secs(15))
+            .await?;
         h.finish().await;
         Ok(())
     }
