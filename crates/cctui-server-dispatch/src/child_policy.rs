@@ -23,6 +23,7 @@ pub struct Authorized {
     pub adapter: String,
     pub budget_usd: Option<f64>,
     pub permission_mode: PermissionMode,
+    pub effort: Option<String>,
 }
 
 /// Why a `CctuiAgent` call was refused. Rendered verbatim into the tool result,
@@ -104,6 +105,16 @@ pub fn authorize(
             allowed: cap.adapters.clone(),
         });
     }
+    if let Some(model) = req.model.as_deref() {
+        SpawnChildRequest::check_model_suffix(model.trim()).map_err(Denied::BadRequest)?;
+    }
+    let effort = req
+        .effort
+        .as_deref()
+        .filter(|e| !e.trim().is_empty())
+        .map(|e| SpawnChildRequest::checked_effort(adapter, e))
+        .transpose()
+        .map_err(Denied::BadRequest)?;
     if cap.max_depth == Some(0) {
         return Err(Denied::Depth);
     }
@@ -149,7 +160,7 @@ pub fn authorize(
             }
         }
     };
-    Ok(Authorized { adapter: adapter.to_owned(), budget_usd: budget, permission_mode })
+    Ok(Authorized { adapter: adapter.to_owned(), budget_usd: budget, permission_mode, effort })
 }
 
 /// Reservations for `parent_id` whose child has not registered yet: its

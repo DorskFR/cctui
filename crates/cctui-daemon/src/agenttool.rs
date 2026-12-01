@@ -373,6 +373,10 @@ fn parse_spawn_agent(args: &Value) -> Result<CallKind, String> {
     let Some(model) = string_arg(args, "model") else {
         return Err(missing_model_error());
     };
+    SpawnChildRequest::check_model_suffix(&model)?;
+    let effort = string_arg(args, "effort")
+        .map(|e| SpawnChildRequest::checked_effort(&adapter, &e))
+        .transpose()?;
     let hook_rules = match args.get("hook_rules") {
         None | Some(Value::Null) => Vec::new(),
         Some(raw) => serde_json::from_value(raw.clone())
@@ -382,6 +386,7 @@ fn parse_spawn_agent(args: &Value) -> Result<CallKind, String> {
         adapter,
         prompt,
         model: Some(model),
+        effort,
         agent_profile: string_arg(args, "agent_profile"),
         budget_usd: args.get("budget_usd").and_then(Value::as_f64),
         cwd: string_arg(args, "cwd"),
@@ -530,8 +535,9 @@ fn reply_frame(outcome: &crate::childwatch::ChildOutcome) -> Value {
 fn dispatch_note(kind: &CallKind, timeout: Duration) -> String {
     match kind {
         CallKind::Spawn(req) => format!(
-            "\n\n[spawned on model {} · adapter {} · follow window {}s]",
+            "\n\n[spawned on model {}{} · adapter {} · follow window {}s]",
             req.model.as_deref().unwrap_or("<unset>"),
+            effort_note(req),
             req.adapter,
             timeout.as_secs(),
         ),
@@ -560,6 +566,14 @@ fn dispatch_note(kind: &CallKind, timeout: Duration) -> String {
         | CallKind::PreviewOpen { .. }
         | CallKind::PreviewClose { .. } => String::new(),
     }
+}
+
+fn effort_note(req: &SpawnChildRequest) -> String {
+    req.effort.as_deref().map(|e| format!(" · effort {e}")).unwrap_or_default()
+}
+
+fn spawned_progress(req: &SpawnChildRequest, child: &str) -> String {
+    format!("spawned child session {child}{}", effort_note(req))
 }
 
 /// The roster as the compact lines a model reads before choosing a peer.
@@ -1541,8 +1555,7 @@ async fn start_or_join(
                 "CctuiAgent following spawned child",
             );
             if ctx.proto >= 2 {
-                let named =
-                    json!({ "progress": format!("spawned child session {child}"), "child": child });
+                let named = json!({ "progress": spawned_progress(req, &child), "child": child });
                 let _ = write_line(out, &named).await;
             }
             spawn_follow(ctx, handle, child)
@@ -2631,6 +2644,96 @@ mod tests {
         assert_eq!(req.adapter, "claude-code");
     }
 
+    fn spawn_args(args: &Value) -> Result<SpawnChildRequest, String> {
+        let line = json!({ "kind": "spawn_agent", "session_id": "p", "args": args }).to_string();
+        match parse_call(&line)?.kind {
+            CallKind::Spawn(req) => Ok(req),
+            other => panic!("expected a spawn, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_spawn_carries_a_valid_effort_for_claude_and_codex() {
+        let claude = spawn_args(&json!({
+            "adapter": "claude", "prompt": "go", "model": "claude-opus-5-5", "effort": " High ",
+        }))
+        .unwrap();
+        assert_eq!(claude.effort.as_deref(), Some("high"));
+        let codex = spawn_args(&json!({
+            "adapter": "codex", "prompt": "go", "model": "gpt-5.6-sol", "effort": "xhigh",
+        }))
+        .unwrap();
+        assert_eq!(codex.effort.as_deref(), Some("xhigh"));
+        let none =
+            spawn_args(&json!({ "adapter": "codex", "prompt": "go", "model": "gpt-5.6-sol" }))
+                .unwrap();
+        assert!(none.effort.is_none());
+    }
+
+    #[test]
+    fn an_invalid_effort_is_rejected_naming_the_allowed_levels() {
+        let err = spawn_args(&json!({
+            "adapter": "claude-code", "prompt": "go", "model": "claude-opus-5-5", "effort": "ultra",
+        }))
+        .unwrap_err();
+        assert!(err.contains("\"ultra\""), "{err}");
+        assert!(err.contains("low, medium, high, xhigh, max"), "{err}");
+        let err = spawn_args(&json!({
+            "adapter": "codex", "prompt": "go", "model": "gpt-5.6-sol", "effort": "huge",
+        }))
+        .unwrap_err();
+        assert!(err.contains("low, medium, high, xhigh, max, ultra"), "{err}");
+        let err = spawn_args(&json!({
+            "adapter": "opencode", "prompt": "go", "model": "kimi-k3", "effort": "high",
+        }))
+        .unwrap_err();
+        assert!(err.contains("takes no effort"), "{err}");
+    }
+
+    #[test]
+    fn a_model_with_an_effort_suffix_is_rejected_with_a_pointer_to_effort() {
+        let err = spawn_args(&json!({
+            "adapter": "claude-code", "prompt": "go", "model": "claude-opus-5-5[1m]:medium",
+        }))
+        .unwrap_err();
+        assert!(err.contains("\"claude-opus-5-5[1m]\""), "{err}");
+        assert!(err.contains("effort \"medium\""), "{err}");
+        let tagged = spawn_args(&json!({
+            "adapter": "opencode", "prompt": "go", "model": "ollama/qwen3:32b",
+        }))
+        .unwrap();
+        assert_eq!(tagged.model.as_deref(), Some("ollama/qwen3:32b"));
+    }
+
+    #[test]
+    fn effort_is_ignored_on_a_follow_up() {
+        let line = json!({
+            "kind": "spawn_agent",
+            "session_id": "p",
+            "args": { "session_id": "child-9", "prompt": "carry on", "effort": "bogus" },
+        })
+        .to_string();
+        assert!(matches!(parse_call(&line).unwrap().kind, CallKind::Message(_)));
+    }
+
+    #[test]
+    fn the_progress_line_and_note_show_the_childs_effort() {
+        let req = SpawnChildRequest {
+            adapter: "codex".to_owned(),
+            model: Some("gpt-5.6-sol".to_owned()),
+            effort: Some("high".to_owned()),
+            ..SpawnChildRequest::default()
+        };
+        assert_eq!(spawned_progress(&req, "c1"), "spawned child session c1 · effort high");
+        let note = dispatch_note(&CallKind::Spawn(req), Duration::from_mins(1));
+        assert!(
+            note.contains("spawned on model gpt-5.6-sol · effort high · adapter codex"),
+            "{note}"
+        );
+        let plain = SpawnChildRequest { effort: None, ..SpawnChildRequest::default() };
+        assert_eq!(spawned_progress(&plain, "c1"), "spawned child session c1");
+    }
+
     #[test]
     fn a_follow_up_needs_no_model() {
         let line = json!({
@@ -2648,6 +2751,7 @@ mod tests {
             adapter: "claude-code".to_owned(),
             prompt: "go".to_owned(),
             model: Some("claude-opus-5[1m]".to_owned()),
+            effort: None,
             agent_profile: None,
             budget_usd: None,
             cwd: None,

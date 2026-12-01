@@ -317,7 +317,19 @@ impl CodexSession {
     fn developer_instructions(&self) -> Option<String> {
         crate::preamble::merge(
             self.skills.catalog.clone(),
-            crate::preamble::for_launch(self.staging_id(), &self.context, self.agent_mcp.is_some()),
+            crate::preamble::for_launch_with(
+                matches!(self.launch, SessionLaunch::Fresh { .. })
+                    .then(|| {
+                        crate::preamble::model_line(
+                            self.cfg.model.as_deref(),
+                            self.cfg.reasoning_effort.as_deref(),
+                        )
+                    })
+                    .flatten(),
+                self.staging_id(),
+                &self.context,
+                self.agent_mcp.is_some(),
+            ),
         )
     }
 
@@ -1093,6 +1105,21 @@ mod tests {
         assert!(instructions.contains("### Worktrees"), "{instructions}");
         assert!(instructions.contains("never switch branches"), "{instructions}");
         assert!(!instructions.contains("context:"), "a rule is no staged file: {instructions}");
+    }
+
+    #[test]
+    fn a_fresh_codex_thread_is_told_its_model_and_effort() {
+        let mut session = session_with_tier(fresh_launch(), None);
+        session.cfg.model = Some("gpt-5.6-sol".to_owned());
+        session.cfg.reasoning_effort = Some("high".to_owned());
+        let (req, _) = session.stdio_thread_request();
+        let instructions = req["params"]["developerInstructions"].as_str().expect("instructions");
+        assert!(instructions.contains("model: gpt-5.6-sol · effort: high"), "{instructions}");
+
+        session.launch =
+            SessionLaunch::Resume { thread_id: "tid".to_owned(), initial_commands: Vec::new() };
+        let (req, _) = session.stdio_thread_request();
+        assert!(req["params"]["developerInstructions"].is_null(), "a resume is not re-briefed");
     }
 
     /// A session alone in its tree gets no instructions it did not ask for.

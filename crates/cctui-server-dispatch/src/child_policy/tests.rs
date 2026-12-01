@@ -54,6 +54,7 @@ fn listed_adapter_allows_and_inherits_the_ceiling_budget() {
             adapter: "opencode".into(),
             budget_usd: Some(2.5),
             permission_mode: PermissionMode::Ask,
+            effort: None,
         }
     );
 }
@@ -120,6 +121,7 @@ fn machine_default_authorizes_every_default_on_adapter() {
                 adapter: adapter.to_owned(),
                 budget_usd: None,
                 permission_mode: PermissionMode::Ask,
+                effort: None,
             }
         );
     }
@@ -294,6 +296,7 @@ fn only_a_capped_tree_draws_from_its_budget() {
         adapter: "codex".into(),
         budget_usd: Some(2.0),
         permission_mode: PermissionMode::Ask,
+        effort: None,
     };
     let capped = SpawnCapability { max_tree_budget_usd: Some(10.0), ..cap(&["codex"], None, None) };
     assert!((tree_grant_usd(Some(&capped), &a) - 2.0).abs() < f64::EPSILON);
@@ -558,4 +561,36 @@ async fn an_unreadable_child_count_cannot_mint_a_capability_or_reservation() {
         },
     )
     .await;
+}
+
+#[test]
+fn a_valid_effort_is_authorized_normalized() {
+    let cap = cap(&["claude-code", "codex"], None, None);
+    let claude = SpawnChildRequest { effort: Some(" High ".into()), ..req("claude-code", None) };
+    assert_eq!(authorize(Some(&cap), &claude, &usage(0)).unwrap().effort.as_deref(), Some("high"));
+    let codex = SpawnChildRequest { effort: Some("ultra".into()), ..req("codex", None) };
+    assert_eq!(authorize(Some(&cap), &codex, &usage(0)).unwrap().effort.as_deref(), Some("ultra"));
+}
+
+#[test]
+fn an_unknown_effort_is_denied_naming_the_allowed_levels() {
+    let cap = cap(&["claude-code"], None, None);
+    let bad = SpawnChildRequest { effort: Some("ultra".into()), ..req("claude-code", None) };
+    let Err(Denied::BadRequest(msg)) = authorize(Some(&cap), &bad, &usage(0)) else {
+        panic!("an unknown effort must be denied")
+    };
+    assert!(msg.contains("low, medium, high, xhigh, max"), "{msg}");
+}
+
+#[test]
+fn a_model_with_an_effort_suffix_is_denied() {
+    let cap = cap(&["claude-code"], None, None);
+    let bad = SpawnChildRequest {
+        model: Some("claude-opus-5-5:medium".into()),
+        ..req("claude-code", None)
+    };
+    let Err(Denied::BadRequest(msg)) = authorize(Some(&cap), &bad, &usage(0)) else {
+        panic!("a model:effort suffix must be denied")
+    };
+    assert!(msg.contains("effort \"medium\""), "{msg}");
 }

@@ -134,10 +134,35 @@ pub fn for_launch(
     items: &[SessionContextItem],
     tools: bool,
 ) -> Option<String> {
+    for_launch_with(None, session_id, items, tools)
+}
+
+/// [`for_launch`] led by a [`model_line`].
+#[must_use]
+pub fn for_launch_with(
+    model: Option<String>,
+    session_id: Option<&str>,
+    items: &[SessionContextItem],
+    tools: bool,
+) -> Option<String> {
     let line = context_tool_line(tools, crate::serverfeatures::current());
-    let body = merge(context_block(session_id, items), line)?;
+    let body = merge(model, merge(context_block(session_id, items), line))?;
     let body = format!("{}\n\n{IMAGE_LINE}", body.trim_end());
     Some(format!("<{SESSION_CONTEXT}>\n{}\n</{SESSION_CONTEXT}>", body.trim_end()))
+}
+
+/// The `model: … · effort: …` line, worded as claude-code's context block has it.
+#[must_use]
+pub fn model_line(model: Option<&str>, effort: Option<&str>) -> Option<String> {
+    fn keep(v: Option<&str>) -> Option<&str> {
+        v.map(str::trim).filter(|v| !v.is_empty())
+    }
+    match (keep(model), keep(effort)) {
+        (Some(m), Some(e)) => Some(format!("model: {m} · effort: {e}\n")),
+        (Some(m), None) => Some(format!("model: {m}\n")),
+        (None, Some(e)) => Some(format!("effort: {e}\n")),
+        (None, None) => None,
+    }
 }
 
 /// `base` with `extra` appended, skipping whichever is absent or blank.
@@ -154,7 +179,8 @@ pub fn merge(base: Option<String>, extra: Option<String>) -> Option<String> {
 mod tests {
     use super::{
         CONTEXT_TOOL_LINE, IMAGE_LINE, SessionContextItem, context_block, context_notice,
-        context_tool_line, for_launch, merge, render_context, render_rules, stage_context,
+        context_tool_line, for_launch, for_launch_with, merge, model_line, render_context,
+        render_rules, stage_context,
     };
     use cctui_proto::features::{Feature, FeatureSet};
 
@@ -222,6 +248,32 @@ mod tests {
         assert!(notice.contains(&path.to_string_lossy().into_owned()), "{notice}");
         assert!(std::fs::read_to_string(&path).unwrap().contains("be terse"));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn the_model_line_names_the_effort_when_set() {
+        assert_eq!(
+            model_line(Some("gpt-5.6-sol"), Some("high")).as_deref(),
+            Some("model: gpt-5.6-sol · effort: high\n")
+        );
+        assert_eq!(
+            model_line(Some("gpt-5.6-sol"), Some(" ")).as_deref(),
+            Some("model: gpt-5.6-sol\n")
+        );
+        assert_eq!(model_line(None, Some("low")).as_deref(), Some("effort: low\n"));
+        assert_eq!(model_line(None, None), None);
+    }
+
+    #[test]
+    fn a_model_line_alone_produces_the_block_with_the_effort() {
+        let block =
+            for_launch_with(model_line(Some("gpt-5.6-sol"), Some("high")), None, &[], false)
+                .expect("a block");
+        assert!(
+            block.starts_with("<cctui-session-context>\nmodel: gpt-5.6-sol · effort: high\n"),
+            "{block}"
+        );
+        assert!(block.ends_with("</cctui-session-context>"), "{block}");
     }
 
     #[test]
