@@ -1116,7 +1116,10 @@ impl OpenCodeSession {
                     }
                 },
                 Generation::V2 => match client.v2_messages(&session_id).await {
-                    Ok(messages) => (Vec::new(), v2::normalize::turn_settled(&messages)),
+                    Ok(messages) => (
+                        self.v2.catch_up(&session_id, &messages),
+                        v2::normalize::turn_settled(&messages),
+                    ),
                     Err(err) => {
                         tracing::warn!(%err, %session_id, "opencode: catch-up read failed");
                         continue;
@@ -1126,12 +1129,13 @@ impl OpenCodeSession {
             if !self.on_signals(&session_id, signals).await {
                 return false;
             }
-            if settled
-                && self.in_flight
-                && self.owned.contains(&session_id)
-                && !self.on_idle(&session_id).await
-            {
-                return false;
+            if settled && self.in_flight && self.owned.contains(&session_id) {
+                if client.generation() == Generation::V2 {
+                    self.v2.settled_by_catch_up(&session_id);
+                }
+                if !self.on_idle(&session_id).await {
+                    return false;
+                }
             }
         }
         true
@@ -2669,6 +2673,112 @@ mod tests {
         let other = r#"{"type":"session.execution.failed","data":{"sessionID":"ses_other"}}"#;
         assert!(session.on_v2_event(v2_event(other)).await);
         assert!(rx.try_recv().is_err());
+    }
+
+    fn v2_history(_method: &str, path: &str) -> crate::adapters::opencode::fake_serve::Reply {
+        use crate::adapters::opencode::fake_serve::Reply;
+        if path != "/api/session/ses_1/message?order=asc" {
+            return Reply::status(404);
+        }
+        Reply::json(include_str!("fixtures/v2_history.json"))
+    }
+
+    async fn v2_client() -> OpenCodeClient {
+        let (base, _log) = crate::adapters::opencode::fake_serve::serve(v2_history).await;
+        let mut client = OpenCodeClient::new(base, "pw");
+        client.set_generation(Generation::V2);
+        client
+    }
+
+    /// Transcript rows as `text` / `call <id>` / `result <output>`, plus the
+    /// count of idle statuses and turn ends.
+    fn drain_v2(rx: &mut mpsc::Receiver<AdapterEvent>) -> (Vec<String>, usize, usize) {
+        let (mut rows, mut idles, mut turn_ends) = (Vec::new(), 0, 0);
+        while let Ok(evt) = rx.try_recv() {
+            match evt {
+                AdapterEvent::Message { payload, .. } => {
+                    rows.push(payload["text"].as_str().unwrap_or_default().to_owned());
+                }
+                AdapterEvent::ToolUse { payload, .. } if payload["type"] == "tool_call" => {
+                    rows.push(format!("call {}", payload["tool_use_id"].as_str().unwrap()));
+                }
+                AdapterEvent::ToolUse { payload, .. } => {
+                    rows.push(format!("result {}", payload["content"].as_str().unwrap()));
+                }
+                AdapterEvent::Status { tempo, .. } if tempo.as_deref() == Some("idle") => {
+                    idles += 1
+                }
+                AdapterEvent::TurnEnd { .. } => turn_ends += 1,
+                _ => {}
+            }
+        }
+        (rows, idles, turn_ends)
+    }
+
+    const V2_BEFORE_DROP: [&str; 4] = [
+        r#"{"type":"session.execution.started","data":{"sessionID":"ses_1"}}"#,
+        r#"{"type":"session.step.started","data":{"sessionID":"ses_1","assistantMessageID":"msg_h1a"}}"#,
+        r#"{"type":"session.text.ended","data":{"sessionID":"ses_1","assistantMessageID":"msg_h1a",
+            "ordinal":0,"text":"Listing the files."}}"#,
+        r#"{"type":"session.tool.called","data":{"sessionID":"ses_1","assistantMessageID":"msg_h1a",
+            "id":"call_1","name":"shell","input":{"command":"ls -la"}}}"#,
+    ];
+
+    #[tokio::test]
+    async fn a_v2_reconnect_recovers_the_gaps_text_and_tool_output_exactly_once() {
+        let client = v2_client().await;
+        let (mut session, mut rx, _) = test_session(None);
+        session.in_flight = true;
+        for raw in V2_BEFORE_DROP {
+            assert!(session.on_v2_event(v2_event(raw)).await, "{raw}");
+        }
+        let (before, _, _) = drain_v2(&mut rx);
+        assert_eq!(before, vec!["Listing the files."]);
+
+        assert!(session.on_resync(&client).await);
+        assert!(session.on_resync(&client).await, "a second reconnect over the same history");
+        let late = [
+            r#"{"type":"session.tool.success","data":{"sessionID":"ses_1","id":"call_1",
+                "content":[{"type":"text","text":"total 8\nREADME.md\n"}]}}"#,
+            r#"{"type":"session.text.ended","data":{"sessionID":"ses_1",
+                "assistantMessageID":"msg_h1b","ordinal":0,"text":"All done."}}"#,
+        ];
+        for raw in late {
+            assert!(session.on_v2_event(v2_event(raw)).await, "{raw}");
+        }
+        let (after, idles, _) = drain_v2(&mut rx);
+        assert_eq!(
+            after,
+            vec![
+                "call call_1",
+                "result total 8\nREADME.md\n",
+                "The listing is short.",
+                "All done."
+            ]
+        );
+        assert_eq!(idles, 1, "the turn that ended in the gap is closed once");
+        assert!(!session.in_flight);
+    }
+
+    #[tokio::test]
+    async fn a_v2_idle_on_the_new_stream_before_the_history_read_ends_the_turn_once() {
+        let client = v2_client().await;
+        let (mut session, mut rx, _) = test_session(None);
+        session.turn_end_supported = true;
+        session.in_flight = true;
+        for raw in V2_BEFORE_DROP {
+            assert!(session.on_v2_event(v2_event(raw)).await, "{raw}");
+        }
+        assert!(session.on_resync(&client).await);
+        assert!(session.on_v2_event(v2_bare("session.execution.succeeded")).await);
+        let (_, idles, turn_ends) = drain_v2(&mut rx);
+        assert_eq!((idles, turn_ends), (1, 1));
+
+        session.in_flight = true;
+        assert!(session.on_v2_event(v2_bare("session.execution.started")).await);
+        assert!(session.on_v2_event(v2_bare("session.execution.succeeded")).await);
+        let (_, idles, turn_ends) = drain_v2(&mut rx);
+        assert_eq!((idles, turn_ends), (1, 1), "the next turn still ends");
     }
 
     #[tokio::test]

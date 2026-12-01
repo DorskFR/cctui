@@ -8,19 +8,23 @@ use std::collections::{HashMap, HashSet};
 use cctui_proto::adapter::AdapterEvent;
 use serde_json::{Value, json};
 
-use super::client::Message;
-use super::events::{Event, Inbox, Step, Text, TextDelta, Tool};
+use super::client::{Message, Part};
+use super::events::{Event, Inbox, Step, TextDelta, Tool};
 use crate::adapters::opencode::backend::Signal;
 use crate::adapters::opencode::normalize::{self as v1, Kind};
 
 /// A tool's name and input arrive ahead of its result, and a prompt's text
-/// ahead of its delivery.
+/// ahead of its delivery. `seen` holds the assistant items the stream showed,
+/// which bound how far back a catch-up replays; `settled` the sessions whose
+/// turn a catch-up already closed, so the stream's own end for it is dropped.
 #[derive(Debug, Default)]
 pub struct Tracker {
     tools: HashMap<String, (String, Value)>,
     inbox: HashMap<String, String>,
     emitted: HashSet<String>,
     emitted_usage: HashSet<String>,
+    seen: HashSet<String>,
+    settled: HashSet<String>,
 }
 
 /// Whether a `GET /api/session/{id}/message` snapshot ends on an idle marker.
@@ -34,13 +38,18 @@ pub fn turn_settled(messages: &[Message]) -> bool {
 
 impl Tracker {
     pub fn signals(&mut self, session_id: &str, evt: Event) -> Vec<Signal> {
+        self.note_seen(&evt);
         match evt {
-            Event::ExecutionStarted(_) => vec![working(None)],
+            Event::ExecutionStarted(_) => {
+                self.settled.remove(session_id);
+                vec![working(None)]
+            }
             Event::ExecutionSucceeded(_) | Event::ExecutionInterrupted(_) => {
-                vec![Signal::TurnEnded]
+                self.turn_end(session_id).into_iter().collect()
             }
             Event::ExecutionFailed(failure) => {
-                vec![Signal::Failed(failure_text(failure.error.as_ref())), Signal::TurnEnded]
+                let failed = Signal::Failed(failure_text(failure.error.as_ref()));
+                std::iter::once(failed).chain(self.turn_end(session_id)).collect()
             }
             Event::StepStarted(_) => vec![Signal::AssistantActive],
             Event::StepEnded(step) => self.usage(session_id, step).into_iter().collect(),
@@ -53,14 +62,18 @@ impl Tracker {
                 vec![working(Some(format!("provider retry {}: {text}", retry.attempt)))]
             }
             Event::TextDelta(delta) => delta_signal(session_id, &delta).into_iter().collect(),
-            Event::TextEnded(text) => self.text(&text, false).into_iter().collect(),
-            Event::ReasoningEnded(text) => self.text(&text, true).into_iter().collect(),
+            Event::TextEnded(text) => {
+                self.text(&text.message_id, text.ordinal, &text.text, false).into_iter().collect()
+            }
+            Event::ReasoningEnded(text) => {
+                self.text(&text.message_id, text.ordinal, &text.text, true).into_iter().collect()
+            }
             Event::ToolInputStarted(tool) | Event::ToolCalled(tool) => {
-                self.remember(tool);
+                self.remember(tool.id, tool.name, tool.input);
                 Vec::new()
             }
-            Event::ToolSucceeded(tool) => self.tool_done(tool, false).into_iter().collect(),
-            Event::ToolFailed(tool) => self.tool_done(tool, true).into_iter().collect(),
+            Event::ToolSucceeded(tool) => self.tool_event_done(tool, false).into_iter().collect(),
+            Event::ToolFailed(tool) => self.tool_event_done(tool, true).into_iter().collect(),
             Event::InboxEnqueued(inbox) => {
                 self.enqueue(inbox);
                 Vec::new()
@@ -79,6 +92,105 @@ impl Tracker {
         }
     }
 
+    /// Rows for what a `GET /api/session/{id}/message` snapshot holds that the
+    /// stream did not deliver: text, reasoning, tool output and usage from the
+    /// last assistant item the stream showed onward, or from the snapshot's
+    /// last turn when it showed none.
+    pub fn catch_up(&mut self, session_id: &str, messages: &[Message]) -> Vec<Signal> {
+        let mut out = Vec::new();
+        for message in &messages[self.replay_start(messages)..] {
+            let Message::Assistant { id, tokens, cost, content, .. } = message else { continue };
+            let rows = self.assistant_rows(id, content);
+            if !rows.is_empty() {
+                out.push(Signal::AssistantActive);
+                out.extend(rows);
+            }
+            let step = Step {
+                session_id: session_id.to_owned(),
+                message_id: id.clone(),
+                tokens: *tokens,
+                cost: *cost,
+            };
+            out.extend(self.usage(session_id, step));
+        }
+        out
+    }
+
+    /// The stream's end of a turn a catch-up already closed is dropped.
+    pub fn settled_by_catch_up(&mut self, session_id: &str) {
+        self.settled.insert(session_id.to_owned());
+    }
+
+    fn turn_end(&mut self, session_id: &str) -> Option<Signal> {
+        (!self.settled.remove(session_id)).then_some(Signal::TurnEnded)
+    }
+
+    fn note_seen(&mut self, evt: &Event) {
+        let id = match evt {
+            Event::StepStarted(step) | Event::StepEnded(step) => &step.message_id,
+            Event::TextEnded(text) | Event::ReasoningEnded(text) => &text.message_id,
+            Event::TextDelta(delta) => &delta.message_id,
+            _ => return,
+        };
+        if !id.is_empty() && !self.seen.contains(id) {
+            self.seen.insert(id.clone());
+        }
+    }
+
+    fn replay_start(&self, messages: &[Message]) -> usize {
+        let seen = messages
+            .iter()
+            .rposition(|m| matches!(m, Message::Assistant { id, .. } if self.seen.contains(id)));
+        if let Some(index) = seen {
+            return index;
+        }
+        let last = messages.iter().rposition(|m| !matches!(m, Message::Other)).unwrap_or(0);
+        messages[..last]
+            .iter()
+            .rposition(|m| matches!(m, Message::Idle { .. }))
+            .map_or(0, |index| index + 1)
+    }
+
+    fn assistant_rows(&mut self, message_id: &str, content: &[Part]) -> Vec<Signal> {
+        let (mut texts, mut thoughts) = (0u64, 0u64);
+        let mut out = Vec::new();
+        for part in content {
+            match part {
+                Part::Text { ordinal, text } => {
+                    let ordinal = ordinal.unwrap_or(texts);
+                    texts = ordinal + 1;
+                    out.extend(self.text(message_id, ordinal, text, false));
+                }
+                Part::Reasoning { ordinal, text } => {
+                    let ordinal = ordinal.unwrap_or(thoughts);
+                    thoughts = ordinal + 1;
+                    out.extend(self.text(message_id, ordinal, text, true));
+                }
+                Part::Tool { id, name, input, state, content, error } => {
+                    let failed =
+                        error.is_some() || matches!(state.as_deref(), Some("failed" | "error"));
+                    let done = failed
+                        || matches!(state.as_deref(), Some("success" | "completed"))
+                        || (state.is_none() && !content.is_empty());
+                    if done {
+                        out.extend(self.tool_done(ToolEnd {
+                            id,
+                            name: name.clone(),
+                            input: input.clone(),
+                            content,
+                            error: error.as_ref(),
+                            failed,
+                        }));
+                    } else {
+                        self.remember(id.clone(), name.clone(), input.clone());
+                    }
+                }
+                Part::Other => {}
+            }
+        }
+        out
+    }
+
     fn usage(&mut self, session_id: &str, step: Step) -> Option<Signal> {
         let tokens = step.tokens.filter(|t| !t.is_empty())?;
         if !self.emitted_usage.insert(step.message_id.clone()) {
@@ -94,43 +206,60 @@ impl Tracker {
         })))
     }
 
-    fn text(&mut self, text: &Text, reasoning: bool) -> Option<Signal> {
+    fn text(
+        &mut self,
+        message_id: &str,
+        ordinal: u64,
+        text: &str,
+        reasoning: bool,
+    ) -> Option<Signal> {
         let kind = if reasoning { "reasoning" } else { "text" };
-        let id = text_id(kind, &text.message_id, text.ordinal);
-        if text.text.trim().is_empty() || !self.emitted.insert(id.clone()) {
+        let id = text_id(kind, message_id, ordinal);
+        if text.trim().is_empty() || !self.emitted.insert(id.clone()) {
             return None;
         }
         let payload = if reasoning {
-            v1::reasoning_payload(&text.text, Some(&text.message_id))
+            v1::reasoning_payload(text, Some(message_id))
         } else {
-            v1::text_payload("assistant", &text.text, Some(&text.message_id), &id)
+            v1::text_payload("assistant", text, Some(message_id), &id)
         };
         Some(Signal::Rows(vec![(Kind::Message, payload)]))
     }
 
-    fn remember(&mut self, tool: Tool) {
-        let entry = self.tools.entry(tool.id).or_default();
-        if let Some(name) = tool.name {
+    fn remember(&mut self, id: String, name: Option<String>, input: Option<Value>) {
+        let entry = self.tools.entry(id).or_default();
+        if let Some(name) = name {
             entry.0 = name;
         }
-        if let Some(input) = tool.input {
+        if let Some(input) = input {
             entry.1 = input;
         }
     }
 
-    fn tool_done(&mut self, tool: Tool, failed: bool) -> Option<Signal> {
+    fn tool_event_done(&mut self, tool: Tool, failed: bool) -> Option<Signal> {
+        self.tool_done(ToolEnd {
+            id: &tool.id,
+            name: tool.name,
+            input: tool.input,
+            content: &tool.content,
+            error: tool.error.as_ref(),
+            failed,
+        })
+    }
+
+    fn tool_done(&mut self, tool: ToolEnd<'_>) -> Option<Signal> {
         if !self.emitted.insert(format!("tool:{}", tool.id)) {
             return None;
         }
-        let (name, input) = self.tools.remove(&tool.id).unwrap_or_default();
+        let (name, input) = self.tools.remove(tool.id).unwrap_or_default();
         let name =
             if name.is_empty() { tool.name.unwrap_or_else(|| "tool".to_owned()) } else { name };
         let input = tool.input.unwrap_or(input);
-        let output = content_text(&tool.content);
-        let output = if failed { tool.error.as_ref().map_or(output, error_text) } else { output };
+        let output = content_text(tool.content);
+        let output = if tool.failed { tool.error.map_or(output, error_text) } else { output };
         Some(Signal::Rows(vec![
-            (Kind::ToolUse, v1::tool_call_payload(&name, &input, &tool.id)),
-            (Kind::ToolUse, v1::tool_result_payload(&output, failed, &tool.id)),
+            (Kind::ToolUse, v1::tool_call_payload(&name, &input, tool.id)),
+            (Kind::ToolUse, v1::tool_result_payload(&output, tool.failed, tool.id)),
         ]))
     }
 
@@ -149,6 +278,15 @@ impl Tracker {
         let payload = v1::text_payload("user", &text, None, &inbox.inbox_id);
         Some(Signal::Rows(vec![(Kind::Message, payload)]))
     }
+}
+
+struct ToolEnd<'a> {
+    id: &'a str,
+    name: Option<String>,
+    input: Option<Value>,
+    content: &'a [Value],
+    error: Option<&'a Value>,
+    failed: bool,
 }
 
 fn working(detail: Option<String>) -> Signal {
@@ -201,8 +339,13 @@ mod tests {
     #[test]
     fn a_v2_snapshot_is_settled_on_a_trailing_idle_marker() {
         let user = Message::User { id: "u".to_owned(), text: "go".to_owned() };
-        let assistant =
-            Message::Assistant { id: "a".to_owned(), tokens: None, cost: None, finish: None };
+        let assistant = Message::Assistant {
+            id: "a".to_owned(),
+            tokens: None,
+            cost: None,
+            finish: None,
+            content: Vec::new(),
+        };
         let idle = Message::Idle { id: "i".to_owned(), outcome: "succeeded".to_owned() };
         assert!(!turn_settled(&[]));
         assert!(!turn_settled(&[user.clone(), assistant.clone()]));
@@ -429,6 +572,135 @@ mod tests {
         assert_eq!(got[0].1["tool"], "edit");
         assert_eq!(got[1].1["is_error"], true);
         assert_eq!(got[1].1["output_summary"], "permission.rejected: user said no");
+    }
+
+    fn history() -> Vec<Message> {
+        let page: super::super::client::MessagePage =
+            serde_json::from_str(include_str!("../fixtures/v2_history.json")).unwrap();
+        page.data
+    }
+
+    fn texts(signals: &[Signal]) -> Vec<String> {
+        rows(signals)
+            .iter()
+            .map(|(_, p)| match p["type"].as_str() {
+                Some("tool_call") => format!("call {}", p["tool_use_id"].as_str().unwrap()),
+                Some("tool_result") => format!("result {}", p["content"].as_str().unwrap()),
+                _ => p["text"].as_str().unwrap().to_owned(),
+            })
+            .collect()
+    }
+
+    fn decode(raw: &str) -> Event {
+        Event::decode(raw).unwrap()
+    }
+
+    #[test]
+    fn a_catch_up_with_nothing_streamed_replays_only_the_last_turn() {
+        let mut tracker = Tracker::default();
+        let got = tracker.catch_up("ses_1", &history());
+        assert_eq!(
+            texts(&got),
+            vec![
+                "Listing the files.",
+                "call call_1",
+                "result total 8\nREADME.md\n",
+                "The listing is short.",
+                "All done.",
+            ]
+        );
+        assert!(matches!(got[0], Signal::AssistantActive));
+        assert!(tracker.catch_up("ses_1", &history()).is_empty(), "a replay is a no-op");
+    }
+
+    #[test]
+    fn a_catch_up_skips_what_the_stream_delivered_and_starts_at_its_last_item() {
+        let mut tracker = Tracker::default();
+        let step = r#"{"type":"session.step.started","data":{"sessionID":"ses_1",
+            "assistantMessageID":"msg_h1a"}}"#;
+        let text = r#"{"type":"session.text.ended","data":{"sessionID":"ses_1",
+            "assistantMessageID":"msg_h1a","ordinal":0,"text":"Listing the files."}}"#;
+        assert_eq!(tracker.signals("ses_1", decode(step)).len(), 1);
+        assert_eq!(texts(&tracker.signals("ses_1", decode(text))), vec!["Listing the files."]);
+
+        let got = tracker.catch_up("ses_1", &history());
+        assert_eq!(
+            texts(&got),
+            vec![
+                "call call_1",
+                "result total 8\nREADME.md\n",
+                "The listing is short.",
+                "All done."
+            ]
+        );
+        let usage: Vec<String> = got
+            .iter()
+            .filter_map(|s| match s {
+                Signal::Usage(evt) => match evt.as_ref() {
+                    AdapterEvent::TokenUsage { message_id, .. } => Some(message_id.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(usage, vec!["msg_h1a", "msg_h1b"], "the earlier turn's usage is not replayed");
+    }
+
+    #[test]
+    fn a_tool_still_running_in_the_snapshot_pairs_with_its_later_result() {
+        let mut tracker = Tracker::default();
+        let pending: Vec<Message> = serde_json::from_value(json!([
+            { "id": "msg_u", "type": "user", "text": "go" },
+            { "id": "msg_a", "type": "assistant", "content": [
+                { "type": "tool", "id": "call_7", "name": "read",
+                  "input": { "path": "a.rs" }, "state": "running" } ] }
+        ]))
+        .unwrap();
+        assert!(texts(&tracker.catch_up("ses_1", &pending)).is_empty());
+        let done = r#"{"type":"session.tool.success","data":{"sessionID":"ses_1","id":"call_7",
+            "content":[{"type":"text","text":"fn main() {}"}]}}"#;
+        let got = rows(&tracker.signals("ses_1", decode(done)));
+        assert_eq!(got[0].1["tool"], "read");
+        assert_eq!(got[0].1["input"]["path"], "a.rs");
+        assert_eq!(got[1].1["content"], "fn main() {}");
+    }
+
+    #[test]
+    fn a_failed_tool_in_the_snapshot_reports_its_error() {
+        let mut tracker = Tracker::default();
+        let failed: Vec<Message> = serde_json::from_value(json!([
+            { "id": "msg_a", "type": "assistant", "content": [
+                { "type": "tool", "id": "call_8", "name": "edit", "state": "failed",
+                  "error": { "type": "permission.rejected", "message": "user said no" } } ] }
+        ]))
+        .unwrap();
+        let got = rows(&tracker.catch_up("ses_1", &failed));
+        assert_eq!(got[1].1["is_error"], true);
+        assert_eq!(got[1].1["content"], "permission.rejected: user said no");
+    }
+
+    #[test]
+    fn the_streams_end_of_a_turn_a_catch_up_settled_is_dropped_once() {
+        let mut tracker = Tracker::default();
+        let succeeded = r#"{"type":"session.execution.succeeded","data":{"sessionID":"ses_1"}}"#;
+        let failed = r#"{"type":"session.execution.failed","data":{"sessionID":"ses_1",
+            "error":{"type":"provider.auth"}}}"#;
+        let started = r#"{"type":"session.execution.started","data":{"sessionID":"ses_1"}}"#;
+        tracker.settled_by_catch_up("ses_1");
+        assert!(tracker.signals("ses_1", decode(succeeded)).is_empty());
+        let got: Vec<&str> =
+            tracker.signals("ses_1", decode(succeeded)).iter().map(label).collect();
+        assert_eq!(got, vec!["turn-end"], "only the settled turn's end is dropped");
+
+        tracker.settled_by_catch_up("ses_1");
+        let got: Vec<&str> = tracker.signals("ses_1", decode(failed)).iter().map(label).collect();
+        assert_eq!(got, vec!["failed"], "the failure still reaches the transcript");
+
+        tracker.settled_by_catch_up("ses_1");
+        tracker.signals("ses_1", decode(started));
+        let got: Vec<&str> =
+            tracker.signals("ses_1", decode(succeeded)).iter().map(label).collect();
+        assert_eq!(got, vec!["turn-end"], "a new turn ends normally");
     }
 
     #[test]
