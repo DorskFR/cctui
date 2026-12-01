@@ -27,7 +27,7 @@ rust_bins=$(
 eval "$(grep '^AGENT_BINS=' "$ENTRY")"
 shell_bins=$(printf '%s\n' $AGENT_BINS | sort -u | tr '\n' ' ')
 check "AGENT_BINS matches the adapter sources" "$rust_bins" "$shell_bins"
-check "every adapter source yields a binary" 6 "$(wc -w <<<"$rust_bins" | tr -d ' ')"
+check "every adapter source yields a binary" 7 "$(wc -w <<<"$rust_bins" | tr -d ' ')"
 
 script="$work/probe.sh"
 {
