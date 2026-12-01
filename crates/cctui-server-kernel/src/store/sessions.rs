@@ -92,9 +92,10 @@ pub async fn set_inactive(
     require_archived: bool,
 ) -> Result<bool, sqlx::Error> {
     let sql = if require_archived {
-        "UPDATE sessions SET status = 'inactive' WHERE id = $1 AND status = 'archived'"
+        "UPDATE sessions SET status = 'inactive', archived_by = NULL \
+         WHERE id = $1 AND status = 'archived'"
     } else {
-        "UPDATE sessions SET status = 'inactive' WHERE id = $1"
+        "UPDATE sessions SET status = 'inactive', archived_by = NULL WHERE id = $1"
     };
     let res = sqlx::query(sql).bind(id).execute(exec).await?;
     Ok(res.rows_affected() > 0)

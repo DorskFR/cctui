@@ -345,6 +345,62 @@ async fn spawn_failure_keeps_the_source_and_reports_failed() {
 }
 
 #[tokio::test]
+async fn a_spawn_the_daemon_refuses_fails_the_followup_at_once() {
+    let Some(f) = fixture("followup_op_refused_launch").await else { return };
+    let op = begun(&f, FollowupReason::Cold, "push it").await;
+    let mut rx = f.state.bus.subscribe_server();
+
+    cctui_server_sessions::routes::daemon::events::relay::on_relay_event(
+        &f.state,
+        f.machine,
+        f.user,
+        cctui_proto::adapter::AdapterEvent::CommandResult {
+            command_id: op.command_id,
+            ok: false,
+            error: Some("adapter claude-code is shutting down".to_owned()),
+        },
+    )
+    .await;
+
+    let failed = load(&f.pool, op.id).await.unwrap().unwrap();
+    assert_eq!(failed.state(), FollowupState::Failed);
+    assert_eq!(failed.error.as_deref(), Some("adapter claude-code is shutting down"));
+    let events = followup_events(&mut rx);
+    assert!(
+        matches!(
+            events.as_slice(),
+            [ServerEvent::FollowupFailed { followup_id, error, .. }]
+                if *followup_id == op.id && error == "adapter claude-code is shutting down"
+        ),
+        "{events:?}"
+    );
+    assert_eq!(status(&f.pool, &f.source).await, "active", "nothing archived");
+    cleanup(&f).await;
+}
+
+#[tokio::test]
+async fn a_refused_command_of_another_op_leaves_the_followup_pending() {
+    let Some(f) = fixture("followup_op_unrelated_refusal").await else { return };
+    let op = begun(&f, FollowupReason::Cold, "push it").await;
+
+    cctui_server_sessions::routes::daemon::events::relay::on_relay_event(
+        &f.state,
+        f.machine,
+        f.user,
+        cctui_proto::adapter::AdapterEvent::CommandResult {
+            command_id: Uuid::new_v4(),
+            ok: false,
+            error: Some("nope".to_owned()),
+        },
+    )
+    .await;
+
+    let pending = load(&f.pool, op.id).await.unwrap().unwrap();
+    assert_eq!(pending.state(), FollowupState::Pending);
+    cleanup(&f).await;
+}
+
+#[tokio::test]
 async fn stale_pending_followup_fails_on_sweep() {
     let Some(f) = fixture("followup_op_stale_sweep").await else { return };
     let op = begun(&f, FollowupReason::Auto, "go on").await;

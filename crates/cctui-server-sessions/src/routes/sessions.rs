@@ -4840,7 +4840,8 @@ async fn pin_one<S: SessionsContext>(state: &S, session_id: &str) -> Result<(), 
     sqlx::query(
         "UPDATE sessions \
          SET pinned = true, pinned_at = now(), \
-             status = CASE WHEN status = 'archived' THEN 'inactive' ELSE status END \
+             status = CASE WHEN status = 'archived' THEN 'inactive' ELSE status END, \
+             archived_by = CASE WHEN status = 'archived' THEN NULL ELSE archived_by END \
          WHERE id = $1",
     )
     .bind(session_id)

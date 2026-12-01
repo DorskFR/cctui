@@ -1341,12 +1341,13 @@ async fn an_undo_inside_the_window_keeps_the_session_alive() {
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert!(!PendingTeardowns::global().is_pending(&sid), "the undo cancels the teardown");
     assert_eq!(cctui_server_sessions::guard_step::get(&sid), Some(step));
-    let row: String = sqlx::query_scalar("SELECT status FROM sessions WHERE id = $1")
-        .bind(&sid)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(row, "inactive");
+    let row: (String, Option<String>) =
+        sqlx::query_as("SELECT status, archived_by FROM sessions WHERE id = $1")
+            .bind(&sid)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(row, ("inactive".to_owned(), None), "unarchived: no archive initiator left");
 
     cctui_server_sessions::guard_step::forget(&sid);
     sqlx::query("DELETE FROM sessions WHERE id = $1").bind(&sid).execute(&pool).await.unwrap();
