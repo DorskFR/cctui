@@ -35,19 +35,23 @@
 			: ''
 	);
 
-	const liveLabel = (l: MachineResourcesRow['liveness'] | MachineRow['liveness']): string =>
-		l === 'online'
+	// A row carrying `connected` is offline whenever its daemon socket is down,
+	// whatever its last heartbeat says: spawns need that socket.
+	const liveLabel = (mc: MachineResourcesRow | MachineRow): string => {
+		const l = 'connected' in mc && !mc.connected ? 'offline' : mc.liveness;
+		return l === 'online'
 			? m.dispatch_liveness_online()
 			: l === 'stale'
 				? m.dispatch_liveness_stale()
 				: m.dispatch_liveness_offline();
+	};
 
 	// Own id: the picker sits inside other components' <Field>, whose context
 	// would otherwise hand this select the field's id and steal its label.
 	const selectId = $props.id();
 
 	const options = $derived<SelectOption[]>(
-		machines.map((mc) => ({ value: idOf(mc), label: nameOf(mc), hint: liveLabel(mc.liveness) }))
+		machines.map((mc) => ({ value: idOf(mc), label: nameOf(mc), hint: liveLabel(mc) }))
 	);
 </script>
 

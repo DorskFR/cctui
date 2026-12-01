@@ -387,9 +387,7 @@ pub async fn handle_down(frame: DaemonFrameDown, up: &mpsc::Sender<DaemonFrameUp
         } => {
             if let Err(error) = accept_request(port) {
                 tracing::warn!(%stream_id, port, %error, "preview request refused");
-                if let Err(err) = up.send(DaemonFrameUp::PreviewError { stream_id, error }).await {
-                    tracing::warn!(%err, "could not report a refused preview request");
-                }
+                report_refused(up, DaemonFrameUp::PreviewError { stream_id, error });
                 return;
             }
             let (inbound_tx, inbound_rx) = mpsc::channel(INBOUND_BACKLOG);
@@ -432,6 +430,25 @@ pub async fn handle_down(frame: DaemonFrameDown, up: &mpsc::Sender<DaemonFrameUp
         }
         DaemonFrameDown::PreviewAbort { stream_id } => abort(&stream_id),
         _ => {}
+    }
+}
+
+/// Never `send().await`: this runs inside the transport loop, the channel's
+/// only reader, so a full channel would deadlock it.
+fn report_refused(up: &mpsc::Sender<DaemonFrameUp>, refused: DaemonFrameUp) {
+    match up.try_send(refused) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(refused)) => {
+            let up = up.clone();
+            tokio::spawn(async move {
+                if let Err(err) = up.send(refused).await {
+                    tracing::warn!(%err, "could not report a refused preview request");
+                }
+            });
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            tracing::warn!("could not report a refused preview request: link closed");
+        }
     }
 }
 
@@ -881,6 +898,28 @@ mod tests {
         assert_eq!(body, format!("POST /hello?x=1 HTTP/1.1|host: localhost:{port}|payload"));
         assert!(streams_drained().await, "a finished stream leaves the registry");
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_refusal_on_a_full_uplink_does_not_block_the_loop() {
+        let _serial = SERIAL.lock().await;
+        fresh_registry();
+        let (up_tx, mut up_rx) = mpsc::channel(1);
+        up_tx
+            .try_send(DaemonFrameUp::PreviewError { stream_id: "filler".into(), error: "x".into() })
+            .unwrap();
+        let handled = tokio::time::timeout(
+            Duration::from_secs(1),
+            handle_down(request("low", 80, "GET", "/", false, false), &up_tx),
+        )
+        .await;
+        assert!(handled.is_ok(), "the refusal awaited a full uplink");
+        assert!(
+            matches!(recv_up(&mut up_rx).await, DaemonFrameUp::PreviewError { ref stream_id, .. } if stream_id == "filler")
+        );
+        assert!(
+            matches!(recv_up(&mut up_rx).await, DaemonFrameUp::PreviewError { ref stream_id, .. } if stream_id == "low")
+        );
     }
 
     #[tokio::test]

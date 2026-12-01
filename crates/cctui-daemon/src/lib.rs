@@ -40,6 +40,7 @@ pub mod hook_policy;
 pub mod imagepost;
 pub mod launchgate;
 pub mod listdirs;
+pub mod loopwatch;
 pub mod machine_health;
 pub mod maintenance;
 pub mod mcp;
