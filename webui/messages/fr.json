@@ -1230,6 +1230,11 @@
 	"settings_conversation_dock_help": "Garde la session ouverte épinglée sur un côté de l’écran Sessions, à côté de la liste, au lieu de la faire glisser par-dessus. Cliquer sur une autre session la remplace sur place. Un panneau de lancement ou de statistiques réglé du même côté passe de l’autre, et s’efface quand l’écran manque de place pour les deux ; sur écran étroit, le panneau superposé habituel revient.",
 	"settings_conversation_dock_label": "Panneau de conversation permanent",
 	"settings_conversation_dock_side_label": "Côté du panneau",
+	"settings_help_menu": "Aide et guides",
+	"settings_help_open": "Ouvrir l’aide →",
+	"settings_help_open_help": "Tous les guides sont sur la page Aide, aussi dans votre menu utilisateur.",
+	"settings_help_open_label": "Guides",
+	"settings_help_title": "Aide et guides",
 	"settings_nav_context": "Contexte",
 	"spawn_context_auto": "Attacher aussi toute note correspondant à cette machine et à ce répertoire",
 	"spawn_context_help": "Attaché à cette session. Rien n'est attaché sans être choisi.",
@@ -1439,8 +1444,6 @@
 	"pools_usage_unknown": "usage inconnu",
 	"pools_usage_weights": "poids {weights}",
 	"provider_drawer_bg_isolation_scope": "S'applique aux sessions que vos machines lancent via le démon cctui. Les workers dispatchés l'ignorent : définissez CLAUDE_BG_ISOLATION dans le profil du worker (none par défaut).",
-	"provider_drawer_changes": "{n} modification(s) sur cette page",
-	"provider_drawer_no_changes": "Aucune modification sur cette page",
 	"provider_drawer_overridden": "{n} surchargé(s)",
 	"provider_page_advanced": "Avancé",
 	"provider_page_aliases": "Alias",
@@ -1955,11 +1958,73 @@
 	"settings_nav_accounts": "Comptes",
 	"settings_nav_notifications_voice": "Notifications et voix",
 	"settings_scope_admin_only": "Admin uniquement",
+	"settings_sheet_admin_empty": "Le serveur n’a rien envoyé à afficher ici.",
+	"settings_sheet_context_label": "Règles, notes mémoire et modèles de prompt",
+	"settings_sheet_context_summary": "Règles : {rules} · notes : {memories} · modèles : {prompts}",
+	"settings_sheet_dispatch_label": "Délai et profils conservés",
+	"settings_sheet_dispatch_summary": "{secs} s · conservés : {profiles}",
+	"settings_sheet_done": "Terminé",
+	"settings_sheet_edit": "Modifier →",
+	"settings_sheet_edit_named": "Modifier {name}",
+	"settings_sheet_endpoints_summary": [
+		{
+			"declarations": [
+				"input count",
+				"local countPlural = count: plural"
+			],
+			"selectors": [
+				"countPlural"
+			],
+			"match": {
+				"countPlural=one": "1 destination",
+				"countPlural=other": "{count} destinations"
+			}
+		}
+	],
+	"settings_sheet_macros_summary": [
+		{
+			"declarations": [
+				"input count",
+				"local countPlural = count: plural"
+			],
+			"selectors": [
+				"countPlural"
+			],
+			"match": {
+				"countPlural=one": "1 macro",
+				"countPlural=other": "{count} macros"
+			}
+		}
+	],
+	"settings_sheet_monitoring_summary": "{on} machines sur {total} dans l’en-tête",
+	"settings_sheet_open": "Ouvrir →",
+	"settings_sheet_page_privacy": "Contexte et confidentialité",
+	"settings_sheet_pending": "{count} à valider",
+	"settings_sheet_profiles_summary": [
+		{
+			"declarations": [
+				"input count",
+				"local countPlural = count: plural"
+			],
+			"selectors": [
+				"countPlural"
+			],
+			"match": {
+				"countPlural=one": "1 profil",
+				"countPlural=other": "{count} profils"
+			}
+		}
+	],
+	"settings_sheet_retention_help": "Durée de conservation du journal d’événements.",
+	"settings_sheet_sec_operations": "Exploitation",
+	"settings_sheet_self_update_unset": "Aucune machine choisie",
+	"settings_sheet_storage_empty": "Le serveur n’a pas encore fourni de chiffres de stockage.",
+	"settings_sheet_storage_help": "Taille de la base, transcriptions des sessions et nettoyage.",
+	"settings_sheet_whip_summary": "{mode} · vos phrases : {count}",
 	"settings_this_device": "Cet appareil",
 	"settings_sec_theme": "Thème et apparence",
 	"settings_sec_layout": "Disposition et panneaux",
 	"settings_sec_conversation_display": "Affichage de la conversation",
-	"settings_sec_help": "Aide et guides",
 	"settings_sec_profile": "Profil",
 	"settings_sec_security": "Connexion et sécurité",
 	"settings_sec_machines": "Machines",
@@ -2786,7 +2851,6 @@
 	"settings_followup_when_cold_offer": "Proposer",
 	"settings_prefer_followup_label": "Préférer la suite au fork",
 	"settings_prefer_followup_help": "Placer Suite avant Fork dans le menu de la conversation.",
-	"service_tokens_title": "Jetons de service",
 	"service_tokens_help": "Identifiants de passerelle durables pour vos propres services, pas pour les agents. Ils n’expirent jamais ; révoquez-les ici. Envoyez-en un à la passerelle en « Authorization: Bearer ».",
 	"service_tokens_new": "Nouveau jeton",
 	"service_tokens_new_title": "Nouveau jeton de service",
@@ -2816,7 +2880,6 @@
 	"tool_guard_off_by": "Contourné par {name}",
 	"tool_guard_on": "Filtre de mots : actif",
 	"tool_guard_restored": "Filtre de mots réactivé pour cette session.",
-	"tool_policy_title": "Garde des appels d’outils",
 	"tool_policy_help": "La passerelle refuse de transmettre un appel d’outil du modèle dont l’entrée correspond à ces règles ; le tour se termine avec une explication. S’applique à toutes les sessions de ce compte. Jamais envoyé aux agents ni aux machines. Elle intercepte les mentions accidentelles, pas un modèle qui en masque une délibérément ni le contenu déjà présent dans des fichiers.",
 	"tool_policy_on": "Activée",
 	"tool_policy_off": "Désactivée",
@@ -3459,9 +3522,16 @@
 	"account_page_tokens": "Jetons de service",
 	"account_page_tokens_value": "{n} jeton(s)",
 	"account_page_edit": "Modifier →",
-	"account_page_close": "Fermer",
 	"account_page_edit_aria": "Modifier : {section}",
 	"account_page_provider_not_found": "Ce fournisseur n’est plus sur ce compte.",
+	"account_page_unsaved": "Modifications non enregistrées",
+	"account_page_unsaved_n": "{n} modification(s) non enregistrée(s)",
+	"account_page_discard": "Annuler les modifications",
+	"account_page_unsaved_title": "Abandonner les modifications ?",
+	"account_page_unsaved_message": "Vos modifications sur cette page ne sont pas enregistrées. Quitter et les perdre ?",
+	"account_page_unsaved_leave": "Quitter sans enregistrer",
+	"account_page_unsaved_stay": "Continuer l’édition",
+	"account_page_section_unavailable": "Cette section n’est pas disponible pour ce compte.",
 	"share_target_lost_title": "Ce partage n'est pas arrivé dans cctui",
 	"share_target_lost_body": "L'application n'était pas encore prête, le contenu partagé a été perdu. cctui est prêt maintenant : partagez à nouveau.",
 	"share_target_lost_action": "Aller aux sessions"

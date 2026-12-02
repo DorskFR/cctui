@@ -1230,6 +1230,11 @@
 	"settings_conversation_dock_help": "Keep the open session pinned to one side of the Sessions screen, beside the list, instead of sliding it over the list. Clicking another session swaps it in place. A launch or stats panel set to the same side moves to the other one, and gives way when the screen has no room for both; on a narrow screen the usual overlay comes back.",
 	"settings_conversation_dock_label": "Always-visible conversation panel",
 	"settings_conversation_dock_side_label": "Panel side",
+	"settings_help_menu": "Help & guides",
+	"settings_help_open": "Open Help →",
+	"settings_help_open_help": "Every guided tour lives on the Help page, also in your user menu.",
+	"settings_help_open_label": "Guides",
+	"settings_help_title": "Help & guides",
 	"settings_nav_context": "Context",
 	"spawn_context_auto": "Also attach every note matching this machine and directory",
 	"spawn_context_help": "Attached to this session. Nothing is attached unless you pick it.",
@@ -1439,8 +1444,6 @@
 	"pools_usage_unknown": "usage unknown",
 	"pools_usage_weights": "weights {weights}",
 	"provider_drawer_bg_isolation_scope": "Applies to sessions your machines run through the cctui daemon. Dispatched workers ignore it: set CLAUDE_BG_ISOLATION on the worker profile (default none).",
-	"provider_drawer_changes": "{n} change(s) on this page",
-	"provider_drawer_no_changes": "No changes on this page",
 	"provider_drawer_overridden": "{n} overridden",
 	"provider_page_advanced": "Advanced",
 	"provider_page_aliases": "Aliases",
@@ -1955,11 +1958,73 @@
 	"settings_nav_accounts": "Accounts",
 	"settings_nav_notifications_voice": "Notifications & Voice",
 	"settings_scope_admin_only": "Admin only",
+	"settings_sheet_admin_empty": "The server sent nothing to show here.",
+	"settings_sheet_context_label": "Rules, memory notes & prompt templates",
+	"settings_sheet_context_summary": "Rules: {rules} · notes: {memories} · templates: {prompts}",
+	"settings_sheet_dispatch_label": "Grace and kept profiles",
+	"settings_sheet_dispatch_summary": "{secs} s · kept: {profiles}",
+	"settings_sheet_done": "Done",
+	"settings_sheet_edit": "Edit →",
+	"settings_sheet_edit_named": "Edit {name}",
+	"settings_sheet_endpoints_summary": [
+		{
+			"declarations": [
+				"input count",
+				"local countPlural = count: plural"
+			],
+			"selectors": [
+				"countPlural"
+			],
+			"match": {
+				"countPlural=one": "1 destination",
+				"countPlural=other": "{count} destinations"
+			}
+		}
+	],
+	"settings_sheet_macros_summary": [
+		{
+			"declarations": [
+				"input count",
+				"local countPlural = count: plural"
+			],
+			"selectors": [
+				"countPlural"
+			],
+			"match": {
+				"countPlural=one": "1 macro",
+				"countPlural=other": "{count} macros"
+			}
+		}
+	],
+	"settings_sheet_monitoring_summary": "{on} of {total} machines in the header",
+	"settings_sheet_open": "Open →",
+	"settings_sheet_page_privacy": "Context & privacy",
+	"settings_sheet_pending": "{count} to review",
+	"settings_sheet_profiles_summary": [
+		{
+			"declarations": [
+				"input count",
+				"local countPlural = count: plural"
+			],
+			"selectors": [
+				"countPlural"
+			],
+			"match": {
+				"countPlural=one": "1 profile",
+				"countPlural=other": "{count} profiles"
+			}
+		}
+	],
+	"settings_sheet_retention_help": "How long the event log is kept.",
+	"settings_sheet_sec_operations": "Operations",
+	"settings_sheet_self_update_unset": "No machine picked yet",
+	"settings_sheet_storage_empty": "No storage figures from the server yet.",
+	"settings_sheet_storage_help": "Database size, session transcripts and cleanup.",
+	"settings_sheet_whip_summary": "{mode} · your phrases: {count}",
 	"settings_this_device": "This device",
 	"settings_sec_theme": "Theme & look",
 	"settings_sec_layout": "Layout & panels",
 	"settings_sec_conversation_display": "Conversation display",
-	"settings_sec_help": "Help & guides",
 	"settings_sec_profile": "Profile",
 	"settings_sec_security": "Sign-in & security",
 	"settings_sec_machines": "Machines",
@@ -2786,7 +2851,6 @@
 	"settings_followup_when_cold_offer": "Offer",
 	"settings_prefer_followup_label": "Prefer follow-up over fork",
 	"settings_prefer_followup_help": "List Follow-up before Fork in the conversation menu.",
-	"service_tokens_title": "Service tokens",
 	"service_tokens_help": "Long-lived gateway credentials for your own services, not agents. They never expire; revoke them here. Send one as “Authorization: Bearer” to the gateway.",
 	"service_tokens_new": "New token",
 	"service_tokens_new_title": "New service token",
@@ -2816,7 +2880,6 @@
 	"tool_guard_off_by": "Bypassed by {name}",
 	"tool_guard_on": "Words filter: on",
 	"tool_guard_restored": "Words filter back on for this session.",
-	"tool_policy_title": "Tool-call guard",
 	"tool_policy_help": "The gateway refuses to forward a model tool call whose input matches these rules; the turn ends with an explanation instead. Applies to every session on this account. Never sent to agents or machines. It catches accidental mentions, not a model deliberately obfuscating one or content already in files.",
 	"tool_policy_on": "On",
 	"tool_policy_off": "Off",
@@ -3459,9 +3522,16 @@
 	"account_page_tokens": "Service tokens",
 	"account_page_tokens_value": "{n} token(s)",
 	"account_page_edit": "Edit →",
-	"account_page_close": "Close",
 	"account_page_edit_aria": "Edit {section}",
 	"account_page_provider_not_found": "That provider is no longer on this account.",
+	"account_page_unsaved": "Unsaved changes",
+	"account_page_unsaved_n": "{n} unsaved change(s)",
+	"account_page_discard": "Discard",
+	"account_page_unsaved_title": "Discard unsaved changes?",
+	"account_page_unsaved_message": "Your changes on this page are not saved. Leave and lose them?",
+	"account_page_unsaved_leave": "Leave without saving",
+	"account_page_unsaved_stay": "Keep editing",
+	"account_page_section_unavailable": "This section is not available for this account.",
 	"share_target_lost_title": "This share didn't reach cctui",
 	"share_target_lost_body": "The app wasn't fully set up yet, so what you shared was lost. cctui is ready now: share again.",
 	"share_target_lost_action": "Go to sessions"
