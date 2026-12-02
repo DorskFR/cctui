@@ -8,6 +8,7 @@ import { ApiError, api } from './api';
 import { path } from '@bindings/routes';
 import { endpoints } from './queries/endpoints';
 import { m } from '#lib/paraglide/messages.js';
+import { providerHref } from '#lib/components/organisms/accounts/account-page/account-nav.logic.ts';
 
 const PAGE = 50;
 const UNREAD = new Set(['pending', 'delivered']);
@@ -100,13 +101,22 @@ export function failedDispatchOf(n: Notice): string | null {
 export const failureHref = (record: string) =>
 	`/dispatch-failures?record=${encodeURIComponent(record)}`;
 
-/** Where a notice opens: its session at the message that raised it, else its failure record. */
+/** The account and credential a limit reset notice names. */
+function limitResetOf(n: Notice): [string, string] | null {
+	if (n.subject_kind !== 'limit_reset' || !n.subject_id) return null;
+	const [account, provider] = n.subject_id.split(':');
+	return account && provider ? [account, provider] : null;
+}
+
+/** Where a notice opens: its session at the message that raised it, else its subject's page. */
 export function noticeHref(n: Notice): string | undefined {
 	if (n.session_id) {
 		const q = new URLSearchParams({ session: n.session_id });
 		if (n.anchor_seq != null) q.set('seq', String(n.anchor_seq));
 		return `/sessions?${q}`;
 	}
+	const reset = limitResetOf(n);
+	if (reset) return providerHref(reset[0], reset[1], 'resets');
 	const record = failedDispatchOf(n);
 	return record ? failureHref(record) : undefined;
 }

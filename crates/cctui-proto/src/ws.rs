@@ -603,6 +603,10 @@ pub enum AgentEvent {
         /// `None` for assistant text and turns cctui did not originate.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         turn_id: Option<uuid::Uuid>,
+        /// Runaway output was elided from this assistant text. A `meta` row
+        /// carrying it is the warning that accompanies the elided text.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        degraded: bool,
     },
     ToolCall {
         tool: String,
@@ -844,10 +848,14 @@ pub enum ServerEvent {
         session_id: String,
     },
     /// Ends a subscribe's replay of the session's pending prompts: what was
-    /// replayed is everything still pending.
+    /// replayed is everything still pending. Sent once the session's live
+    /// stream is attached, so history fetched after it misses nothing.
     PromptsReplayed {
         session_id: String,
     },
+    /// Ends the replay, on connect, of every pending prompt this socket may
+    /// see: what was replayed is everything still pending. Never broadcast.
+    PromptsSynced {},
     /// Outcome of a client-initiated command.
     CommandResult {
         command_id: String,
@@ -1056,6 +1064,7 @@ mod tests {
             usage: None,
             seq: None,
             turn_id: None,
+            degraded: false,
         };
         let json = serde_json::to_string(&event).unwrap();
         assert!(json.contains(r#""type":"text""#));
@@ -1080,6 +1089,7 @@ mod tests {
             usage: None,
             seq: None,
             turn_id: None,
+            degraded: false,
         };
         ev.set_seq(42);
         assert_eq!(ev.seq(), Some(42));
@@ -1105,6 +1115,7 @@ mod tests {
             usage: None,
             seq: Some(1),
             turn_id: None,
+            degraded: false,
         };
         let card = AgentEvent::ToolCall {
             tool: "AskUserQuestion".into(),
@@ -1124,6 +1135,7 @@ mod tests {
             usage: None,
             seq: Some(3),
             turn_id: None,
+            degraded: false,
         };
         // Deliberately shuffled so a stable ts-only sort would leave the answer
         // ahead of its own question.
@@ -1283,6 +1295,7 @@ mod tests {
                 usage: None,
                 seq: None,
                 turn_id: None,
+                degraded: false,
             },
             AgentEvent::ToolCall {
                 tool: "Read".into(),
@@ -1333,6 +1346,7 @@ mod tests {
                 usage: None,
                 seq: None,
                 turn_id: None,
+                degraded: false,
             },
         };
         let json = serde_json::to_string(&event).unwrap();
@@ -2154,6 +2168,14 @@ mod tests {
         assert_eq!(json, r#"{"type":"prompts_replayed","session_id":"s"}"#);
         let back: ServerEvent = serde_json::from_str(&json).unwrap();
         assert!(matches!(back, ServerEvent::PromptsReplayed { session_id } if session_id == "s"));
+    }
+
+    #[test]
+    fn server_event_prompts_synced_carries_only_its_tag() {
+        let json = serde_json::to_string(&ServerEvent::PromptsSynced {}).unwrap();
+        assert_eq!(json, r#"{"type":"prompts_synced"}"#);
+        let back: ServerEvent = serde_json::from_str(&json).unwrap();
+        assert!(matches!(back, ServerEvent::PromptsSynced {}));
     }
 
     #[test]
