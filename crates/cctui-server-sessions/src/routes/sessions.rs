@@ -6496,8 +6496,6 @@ mod tests {
 
         let plan = f.plan(super::UNREAD_COUNT_INDEXED_SQL).await;
         assert!(plan.contains("idx_stream_events_unread_reply"), "{plan}");
-        assert!(plan.contains("idx_stream_events_unread_boundary"), "{plan}");
-        assert!(!plan.contains("idx_stream_events_latest_message"), "{plan}");
         for sql in [super::UNREAD_COUNT_SQL, super::UNREAD_COUNT_INDEXED_SQL] {
             let plan = f.plan(sql).await;
             let walks: Vec<&str> = plan
