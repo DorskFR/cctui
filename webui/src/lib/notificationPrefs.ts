@@ -15,6 +15,7 @@ export const NOTIFICATION_KINDS = [
   "system_alert",
   "inbox_stuck",
   "dispatch_failed",
+  "limit_reset",
 ] as const;
 export type NotificationKind = (typeof NOTIFICATION_KINDS)[number];
 
@@ -136,6 +137,7 @@ const PUSH_DEFAULTS: Record<NotificationKind, NotificationStage> = {
   system_alert: { mode: "now" },
   inbox_stuck: { mode: "now" },
   dispatch_failed: { mode: "now" },
+  limit_reset: { mode: "now" },
 };
 
 /** Must match the server defaults: shown until `GET /notifications/settings` answers. */

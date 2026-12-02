@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { NotificationSettings } from '@bindings/NotificationSettings';
 import { api } from '#lib/api.ts';
 import { auth } from '#lib/auth.svelte.ts';
-import { DEFAULT_NOTIFICATIONS } from '#lib/notificationPrefs.ts';
+import { DEFAULT_NOTIFICATIONS, NOTIFICATION_KINDS } from '#lib/notificationPrefs.ts';
 import { settings } from '#lib/settings.svelte.ts';
 import RouteMatrix from './RouteMatrix.svelte';
 
@@ -62,7 +62,7 @@ describe('notification route matrix', () => {
 			...DEFAULT_NOTIFICATIONS,
 			routes: { approval: { ntfy: { mode: 'now' } } }
 		});
-		expect(document.querySelectorAll('[data-stage-cell]')).toHaveLength(8 * 4);
+		expect(document.querySelectorAll('[data-stage-cell]')).toHaveLength(NOTIFICATION_KINDS.length * 4);
 		expect(stageSelect('approval', 'ntfy').value).toBe('now');
 		expect(stageSelect('approval', 'web_push').value).toBe('after');
 		expect(minutesInput('approval', 'web_push')?.value).toBe('5');
@@ -101,7 +101,7 @@ describe('notification route matrix', () => {
 
 	it.each([[[]], [{}], [{ channels: {} }]])('renders the defaults when the resolved view is %j', (resolved) => {
 		render(resolved as unknown as NotificationSettings);
-		expect(document.querySelectorAll('[data-stage-cell]')).toHaveLength(8 * 4);
+		expect(document.querySelectorAll('[data-stage-cell]')).toHaveLength(NOTIFICATION_KINDS.length * 4);
 		expect(stageSelect('approval', 'in_app').value).toBe('now');
 		expect(stageSelect('approval', 'web_push').value).toBe('after');
 	});

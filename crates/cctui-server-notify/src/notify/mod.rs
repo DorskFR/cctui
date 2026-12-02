@@ -41,7 +41,8 @@ impl Push {
             kind::SESSION_STUCK
             | kind::SYSTEM_ALERT
             | kind::INBOX_STUCK
-            | kind::DISPATCH_FAILED => Self::Now,
+            | kind::DISPATCH_FAILED
+            | kind::LIMIT_RESET => Self::Now,
             kind::APPROVAL => Self::AfterMinutes(5),
             kind::NEEDS_INPUT => Self::AfterMinutes(10),
             kind::USER_ACTION if blocking => Self::AfterMinutes(10),

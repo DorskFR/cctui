@@ -264,10 +264,12 @@ describe('resetSummary', () => {
 		expect(resetChipText(must(s))).toBe('reset expires in 5h00');
 	});
 
-	it('only the count beyond 7 days', () => {
-		const s = resetSummary([row([codex({ expires_at: at(24 * 9) })])], NOW, 7);
+	it('beyond 7 days the chip stays muted but still names the expiry in days', () => {
+		const s = resetSummary([row([codex({ expires_at: at(24 * 9 + 5) })])], NOW, 7);
 		expect(s?.urgency).toBe('none');
-		expect(resetChipText(must(s))).toBe('1 reset');
+		expect(resetChipText(must(s))).toBe('reset expires in 9d');
+		const far = resetSummary([row([codex({ expires_at: at(24 * 90) }), codex({ id: 'cr_2', expires_at: at(24 * 120) })])], NOW, 7);
+		expect(resetChipText(must(far))).toBe('2 resets · next expires in 90d');
 	});
 
 	it('no-expiry resets get the count and never a warning', () => {
@@ -303,7 +305,7 @@ describe('resetSummary', () => {
 			NOW,
 			7
 		);
-		expect(resetChipText(must(counted))).toBe('1 reset · use at limit');
+		expect(resetChipText(must(counted))).toBe('reset expires in 30d · use at limit');
 	});
 
 	it('ignores the at-wall program and already expired entries', () => {

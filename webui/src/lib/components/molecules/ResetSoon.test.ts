@@ -107,14 +107,14 @@ describe('the reset chip', () => {
 		expect(c?.textContent).toContain('reset expires in 2d');
 	});
 
-	it('is a plain count beyond the threshold', () => {
+	it('stays muted beyond the threshold but names the soonest expiry', () => {
 		comp = mount(ResetSoonChip, {
 			target: document.body,
 			props: { rows: [row('a1', 'p1', [credit(inHours(24 * 20)), credit(null, { id: 'cr_2' })])] }
 		});
 		flushSync();
 		expect(chip()?.getAttribute('data-reset-soon')).toBe('none');
-		expect(chip()?.textContent?.trim()).toBe('2 resets');
+		expect(chip()?.textContent?.trim()).toBe('2 resets · next expires in 20d');
 	});
 
 	it('renders nothing without a claimable reset', () => {

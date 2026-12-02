@@ -191,11 +191,16 @@ export function worstResetUrgency(
 	return worst;
 }
 
+/** Always names the soonest expiry: "in 2d" and "in 41d" must not read the same. */
 export function resetChipText(s: ResetSummary): string {
-	const head =
-		s.urgency === 'none' || s.msLeft === null
-			? m.reset_soon_count({ n: s.count })
-			: m.reset_soon_expires({ time: countdown(s.msLeft) });
+	let head = m.reset_soon_count({ n: s.count });
+	if (s.msLeft !== null) {
+		const time = s.urgency === 'none' ? `${Math.round(s.msLeft / DAY_MS)}d` : countdown(s.msLeft);
+		head =
+			s.count > 1
+				? m.reset_soon_next_expires({ count: head, time })
+				: m.reset_soon_expires({ time });
+	}
 	return s.entry.requires_limit ? `${head} · ${m.reset_soon_at_limit()}` : head;
 }
 

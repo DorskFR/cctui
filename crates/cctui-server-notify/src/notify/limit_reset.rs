@@ -10,7 +10,7 @@ use super::store::{self, NewNotification, NotificationRecord, Routing};
 use super::{Channels, dispatcher};
 use cctui_server_kernel::config::Config;
 
-pub const KIND: &str = "limit_reset";
+pub const KIND: &str = cctui_server_kernel::notify_types::kind::LIMIT_RESET;
 pub const SUBJECT: &str = "limit_reset";
 
 pub const DEFAULT_WARN_DAYS: i64 = 7;
