@@ -134,8 +134,8 @@ test('the onboarding card on a core server asks for a dispatcher, then a dispatc
 test('the guides page on a core server offers no machine or search guide', async ({ page }) => {
 	const offRequests = await coreServer(page);
 	await page.goto('/settings/guides');
-	await expect(page).toHaveURL(/\/settings\/interface#help$/);
-	const guides = page.locator('[data-settings-page="interface"]');
+	await expect(page).toHaveURL(/\/settings\/about#help$/);
+	const guides = page.locator('[data-settings-page="about"]');
 	await expect(guides.locator('[data-journey="guide"][data-journey-key="welcome"]')).toBeVisible();
 	for (const id of ['enroll-machine', 'spawn-session', 'search-sessions']) {
 		await expect(guides.locator(`[data-journey="guide"][data-journey-key="${id}"]`)).toHaveCount(0);

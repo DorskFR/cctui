@@ -13,6 +13,7 @@ vi.mock('@tanstack/svelte-query', () => ({
 }));
 
 import { useServiceTokens } from './accounts';
+import accountSummary from '#lib/components/organisms/accounts/account-page/AccountSettingsSummary.svelte?raw';
 import accountPage from '../../routes/accounts/[id]/+page.svelte?raw';
 
 afterEach(() => {
@@ -35,7 +36,9 @@ describe('service tokens query', () => {
 
 	it('mounts the account page section only with service tokens on', () => {
 		expect(accountPage).toMatch(
-			/\{#if hasFeature\('service_tokens'\)\}\s*<ServiceTokensSection \{account\} \/>\s*\{\/if\}/
+			/\{:else if openSection === 'tokens' && !managed && hasFeature\('service_tokens'\)\}\s*<ServiceTokensSection \{account\} \/>/
 		);
+		expect(accountSummary).toMatch(/showTokens = \$derived\(!managed && hasFeature\('service_tokens'\)\)/);
+		expect(accountSummary).toMatch(/\{#if showTokens\}/);
 	});
 });
