@@ -4,13 +4,14 @@
 	// Values live in `instance_settings`, not in the per-user blob; the name is
 	// read back through /version so the header and tab title pick it up on the
 	// next refetch.
-	import { Button, Input, Select } from '@dorsk/tsumikit';
+	import { Button, Input, SegmentedControl } from '@dorsk/tsumikit';
 	import { useQueryClient } from '@tanstack/svelte-query';
 	import SettingGroup from '#lib/components/molecules/SettingGroup.svelte';
 	import SettingRow from '#lib/components/molecules/SettingRow.svelte';
 	import SettingSection from '#lib/components/molecules/SettingSection.svelte';
 	import MachinePicker from '#lib/components/molecules/MachinePicker.svelte';
 	import PasskeySignInGroup from './PasskeySignInGroup.svelte';
+	import EditorRow from './EditorRow.svelte';
 	import { useVersion, useAllMachines, endpoints, qk } from '#lib/queries/index.ts';
 	import type { SelfUpdateTargetInfo } from '@bindings/SelfUpdateTargetInfo';
 	import { autoSave, serverSave } from './serverSave.svelte.ts';
@@ -86,6 +87,16 @@
 				suAdapter !== (suTarget.target?.adapter_id ?? 'claude-code'))
 	);
 	const suValid = $derived(suMachine !== '' && suDir.trim() !== '');
+	const ADAPTERS = [
+		{ value: 'claude-code', label: 'claude-code' },
+		{ value: 'codex', label: 'codex' }
+	];
+	const suSummary = $derived.by(() => {
+		const t = suTarget?.target;
+		if (!t) return m.settings_sheet_self_update_unset();
+		const machine = allMachines.data?.find((r) => r.id === t.machine_id);
+		return [machine?.display_name ?? machine?.name ?? t.machine_id, t.working_dir, t.adapter_id].join(' · ');
+	});
 
 	type Target = { machine_id: string; working_dir: string; adapter_id: string };
 	async function saveSelfUpdateTarget(target: Target | null) {
@@ -131,39 +142,38 @@
 		</SettingGroup>
 		{#if selfUpdate}
 			<SettingGroup>
-				<SettingRow
+				<EditorRow
 					label={m.settings_self_update_label()}
-					help={suTarget?.source === 'env'
+					help={suSummary}
+					info={suTarget?.source === 'env'
 						? `${m.settings_self_update_help()} ${m.settings_self_update_from_env()}`
 						: m.settings_self_update_help()}
-					wide
-					selfLabelled
+					server
+					admin
 				>
-					<div class="su">
+					<SettingGroup>
 						{#if allMachines.data}
-							<MachinePicker
-								bind:value={suMachine}
-								machines={allMachines.data}
-								label={m.settings_self_update_machine()}
-								variant="field"
-							/>
+							<SettingRow label={m.settings_self_update_machine()} selfLabelled>
+								<MachinePicker
+									bind:value={suMachine}
+									machines={allMachines.data}
+									label={m.settings_self_update_machine()}
+									variant="field"
+								/>
+							</SettingRow>
 						{/if}
-						<Input
-							bind:value={suDir}
-							grow
-							placeholder={m.settings_self_update_dir_placeholder()}
-							aria-label={m.settings_self_update_dir()}
-						/>
-						<Select
-							value={suAdapter}
-							aria-label={m.settings_self_update_adapter()}
-							onchange={(e) => (suAdapter = (e.currentTarget as HTMLSelectElement).value)}
-						>
-							<option value="claude-code">claude-code</option>
-							<option value="codex">codex</option>
-						</Select>
+						<SettingRow label={m.settings_self_update_dir()}>
+							<Input bind:value={suDir} style="width:100%" placeholder={m.settings_self_update_dir_placeholder()} />
+						</SettingRow>
+						<SettingRow label={m.settings_self_update_adapter()} selfLabelled>
+							<SegmentedControl
+								options={ADAPTERS}
+								label={m.settings_self_update_adapter()}
+								bind:value={suAdapter}
+							/>
+						</SettingRow>
 						{#if suTarget?.source === 'settings'}
-							<div class="su-actions">
+							<SettingRow label={m.settings_self_update_clear()} selfLabelled>
 								<Button
 									size="sm"
 									disabled={serverSave.status === 'pending'}
@@ -171,10 +181,10 @@
 								>
 									{m.settings_self_update_clear()}
 								</Button>
-							</div>
+							</SettingRow>
 						{/if}
-					</div>
-				</SettingRow>
+					</SettingGroup>
+				</EditorRow>
 			</SettingGroup>
 		{/if}
 		{#if hasFeature('passkeys')}
@@ -182,16 +192,3 @@
 		{/if}
 	{/if}
 </SettingSection>
-
-<style>
-	.su {
-		display: flex;
-		flex-direction: column;
-		gap: var(--sp-2);
-		min-width: 0;
-	}
-	.su-actions {
-		display: flex;
-		gap: var(--sp-2);
-	}
-</style>

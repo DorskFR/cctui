@@ -6,10 +6,11 @@
 	import { useRedteamOverview } from '#lib/queries/redteamAdmin.ts';
 	import { m } from '#lib/paraglide/messages.js';
 	import { versionRuns } from './redteam.logic';
+	import { asRedteamOverview } from './adminResponses';
 	import RedteamRunRows from './RedteamRunRows.svelte';
 
 	const overview = useRedteamOverview();
-	const data = $derived(overview.data);
+	const data = $derived(asRedteamOverview(overview.data));
 	const forbidden = $derived(overview.error instanceof ApiError && overview.error.status === 403);
 </script>
 
@@ -18,8 +19,10 @@
 		<EmptyState size="compact" loading title={m.common_loading()} />
 	{:else if forbidden}
 		<Callout tone="warn" title={m.redteam_forbidden()} />
-	{:else if !data}
+	{:else if overview.data === undefined}
 		<Callout tone="danger" title={m.redteam_load_error({ error: errMessage(overview.error) })} />
+	{:else if !data}
+		<EmptyState size="compact" title={m.settings_sheet_admin_empty()} />
 	{:else if data.versions.length === 0}
 		<EmptyState size="compact" icon="lock" title={m.redteam_empty_title()} description={m.redteam_empty_desc()} />
 	{:else}

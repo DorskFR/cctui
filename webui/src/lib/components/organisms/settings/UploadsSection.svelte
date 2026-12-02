@@ -12,6 +12,7 @@
 	import type { UploadCapsInfo } from '@bindings/UploadCapsInfo';
 	import { m } from '#lib/paraglide/messages.js';
 	import { sourceLabel } from './serverSettings.logic';
+	import { asUploadCapsInfo } from './adminResponses';
 
 	let { isAdmin = false }: { isAdmin?: boolean } = $props();
 
@@ -31,7 +32,9 @@
 		fileMb = toMb(caps.max_file_bytes);
 		totalMb = toMb(caps.max_total_bytes);
 	}
-	function apply(next: UploadCapsInfo) {
+	function apply(raw: unknown) {
+		const next = asUploadCapsInfo(raw);
+		if (!next) return;
 		info = next;
 		fill(next.effective);
 	}
@@ -72,7 +75,7 @@
 		});
 		if (!res) return;
 		if (JSON.stringify(draft) === sent) apply(res);
-		else info = res;
+		else info = asUploadCapsInfo(res) ?? info;
 	}
 	autoSave(() => (isAdmin && info && dirty && valid ? draft : undefined), save);
 </script>

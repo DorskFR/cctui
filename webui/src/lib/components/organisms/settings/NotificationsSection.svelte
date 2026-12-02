@@ -3,7 +3,7 @@
 	import SettingGroup from '#lib/components/molecules/SettingGroup.svelte';
 	import SettingRow from '#lib/components/molecules/SettingRow.svelte';
 	import SettingSection from '#lib/components/molecules/SettingSection.svelte';
-	import { useNotificationSettings } from '#lib/queries/index.ts';
+	import { useNotificationEndpoints, useNotificationSettings } from '#lib/queries/index.ts';
 	import { settings } from '#lib/settings.svelte.ts';
 	import { notify } from '#lib/notify.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
@@ -11,8 +11,12 @@
 	import EndpointsGroup from './notifications/EndpointsGroup.svelte';
 	import QuietHoursGroup from './notifications/QuietHoursGroup.svelte';
 	import RouteMatrix from './notifications/RouteMatrix.svelte';
+	import { listedEndpoints } from './notifications/endpoints.logic';
+	import EditorRow from './EditorRow.svelte';
 
 	const resolved = useNotificationSettings();
+	const endpoints = useNotificationEndpoints();
+	const endpointCount = $derived(listedEndpoints(endpoints.data).length);
 </script>
 
 <SettingSection id="notifications" icon="🔔" title={m.settings_notifications_title()}>
@@ -43,7 +47,18 @@
 		<SettingRow label={m.pwa_install_ios_label()} help={m.pwa_install_ios_help()} selfLabelled />
 	</SettingGroup>
 	<ChannelSwitches resolved={resolved.data} />
-	<RouteMatrix resolved={resolved.data} />
+	<SettingGroup>
+		<EditorRow label={m.notif_set_matrix_title()} help={m.notif_set_matrix_help()} size="xl">
+			<RouteMatrix resolved={resolved.data} />
+		</EditorRow>
+		<EditorRow
+			label={m.notif_set_endpoints_title()}
+			help={endpointCount
+				? m.settings_sheet_endpoints_summary({ count: endpointCount })
+				: m.notif_set_endpoints_empty()}
+		>
+			<EndpointsGroup />
+		</EditorRow>
+	</SettingGroup>
 	<QuietHoursGroup />
-	<EndpointsGroup />
 </SettingSection>

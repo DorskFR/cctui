@@ -2,6 +2,7 @@
 	import SettingSection from '#lib/components/molecules/SettingSection.svelte';
 	import DiagnosticsGroup from './DiagnosticsGroup.svelte';
 	import StorageSection from './StorageSection.svelte';
+	import GuidesGroup from './GuidesGroup.svelte';
 	import { hasFeature } from '#lib/features.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
 </script>
@@ -11,4 +12,5 @@
 	{#if hasFeature('uploads')}
 		<StorageSection />
 	{/if}
+	<GuidesGroup />
 </SettingSection>

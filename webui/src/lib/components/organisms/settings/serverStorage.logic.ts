@@ -1,5 +1,6 @@
 import type { StorageLifecycleRules } from '@bindings/StorageLifecycleRules';
 import type { StorageSessionSize } from '@bindings/StorageSessionSize';
+import type { StorageOverview } from '@bindings/StorageOverview';
 import { m } from '#lib/paraglide/messages.js';
 
 const UNITS = ['B', 'KB', 'MB', 'GB', 'TB'];
@@ -90,3 +91,15 @@ const BANDS: Record<string, () => string> = {
 export const bandLabel = (key: string) => BANDS[key]?.() ?? key;
 
 export const sessionLabel = (s: StorageSessionSize) => s.name?.trim() || s.session_id.slice(0, 8);
+
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+	typeof v === 'object' && v !== null && !Array.isArray(v);
+
+/** The overview, or `null` for a body that is not one (an empty list, a proxy page). */
+export function asStorageOverview(v: unknown): StorageOverview | null {
+	if (!isRecord(v)) return null;
+	const { database_bytes, tables, images, lifecycle } = v;
+	if (typeof database_bytes !== 'number' || !Array.isArray(tables)) return null;
+	if (!isRecord(images) || !isRecord(lifecycle) || !isRecord(lifecycle.rules)) return null;
+	return v as StorageOverview;
+}

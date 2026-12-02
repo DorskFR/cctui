@@ -108,6 +108,7 @@ export const SETTINGS_PAGES = [
 	'layout',
 	'accounts',
 	'sessions',
+	'privacy',
 	'notifications',
 	'plugins',
 	'about',
@@ -120,7 +121,8 @@ export const SETTINGS_SECTIONS: Record<SettingsPage, readonly string[]> = {
 	appearance: ['theme', 'conversation-display'],
 	layout: ['layout'],
 	accounts: ['profile', 'security', 'machines', 'provider-accounts'],
-	sessions: ['launch', 'conversation', 'context', 'privacy', 'automation'],
+	sessions: ['launch', 'conversation', 'automation'],
+	privacy: ['context', 'privacy'],
 	notifications: ['notifications', 'voice'],
 	plugins: ['plugins'],
 	instance: [
@@ -130,9 +132,10 @@ export const SETTINGS_SECTIONS: Record<SettingsPage, readonly string[]> = {
 		'instance-limits',
 		'instance-gateway',
 		'instance-integrations',
-		'instance-plugins'
+		'instance-plugins',
+		'instance-operations'
 	],
-	about: ['about', 'help']
+	about: ['about']
 };
 
 export const EVENTS_PAGE = 'events';
@@ -178,16 +181,18 @@ export function settingsHref(page: SettingsPage, section?: string): string {
 	return section ? `/settings/${page}#${section}` : `/settings/${page}`;
 }
 
+/** Guides moved out of Settings to their own page. */
+export const HELP_ROUTE = '/help';
+
 export const LEGACY_PAGES: Record<string, string> = {
 	interface: settingsHref('appearance', 'theme'),
 	monitoring: settingsHref('layout', 'layout'),
-	guides: settingsHref('about', 'help'),
+	guides: HELP_ROUTE,
 	storage: settingsHref('about', 'about'),
 	security: settingsHref('accounts', 'security'),
 	macros: settingsHref('sessions', 'launch'),
 	execution: settingsHref('sessions', 'launch'),
-	context: settingsHref('sessions', 'context'),
-	privacy: settingsHref('sessions', 'privacy'),
+	context: settingsHref('privacy', 'context'),
 	voice: settingsHref('notifications', 'voice'),
 	users: settingsHref('instance', 'instance-users'),
 	dispatchers: settingsHref('instance', 'instance-users'),
@@ -208,9 +213,9 @@ const HASH_ALIASES: Record<string, string> = {
 	version: settingsHref('about', 'about'),
 	'net-stats': settingsHref('about', 'about'),
 	diagnostics: settingsHref('about', 'about'),
-	onboarding: settingsHref('about', 'help'),
-	tour: settingsHref('about', 'help'),
-	guides: settingsHref('about', 'help'),
+	onboarding: HELP_ROUTE,
+	tour: HELP_ROUTE,
+	guides: HELP_ROUTE,
 	interface: settingsHref('appearance', 'theme'),
 	language: settingsHref('appearance', 'theme'),
 	spawn: settingsHref('layout', 'layout'),
@@ -220,9 +225,9 @@ const HASH_ALIASES: Record<string, string> = {
 	harness: settingsHref('sessions', 'launch'),
 	execution: settingsHref('sessions', 'launch'),
 	macros: settingsHref('sessions', 'launch'),
-	redaction: settingsHref('sessions', 'privacy'),
-	secrets: settingsHref('sessions', 'privacy'),
-	memory: settingsHref('sessions', 'context'),
+	redaction: settingsHref('privacy', 'privacy'),
+	secrets: settingsHref('privacy', 'privacy'),
+	memory: settingsHref('privacy', 'context'),
 	notify: settingsHref('notifications', 'notifications'),
 	skills: settingsHref('plugins'),
 	'passkey-sign-in': settingsHref('instance', 'instance-general'),

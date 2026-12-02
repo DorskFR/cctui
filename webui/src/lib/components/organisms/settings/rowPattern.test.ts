@@ -34,6 +34,41 @@ function hasSmallSelect(src: string): boolean {
 	return false;
 }
 
+/** Every `<tag` in `src` sits between an `<EditorRow` and its `</EditorRow>`. */
+function insideEditorRow(src: string, tag: string): boolean {
+	const at = [...src.matchAll(new RegExp(`<${tag}\\b`, 'g'))].map((m) => m.index ?? 0);
+	if (at.length === 0) return false;
+	return at.every((i) => {
+		const before = src.slice(0, i);
+		return (before.match(/<EditorRow\b/g) ?? []).length > (before.match(/<\/EditorRow>/g) ?? []).length;
+	});
+}
+
+const EDITORS: [string, string[]][] = [
+	[
+		'SettingsPages.svelte',
+		[
+			'MachineAdaptersGroup',
+			'HarnessUpdateGroup',
+			'SpawnLimitsGroup',
+			'UploadsSection',
+			'EventRetentionGroup',
+			'UpstreamHostsGroup',
+			'SpeechGroup',
+			'ServerStorageSection',
+			'RedteamSection'
+		]
+	],
+	['LayoutSection.svelte', ['MonitoringGroup']],
+	['UsersAccessSection.svelte', ['AccessPanel', 'DispatchersPanel']],
+	['LaunchSection.svelte', ['ProfilesGroup']],
+	['NotificationsSection.svelte', ['RouteMatrix', 'EndpointsGroup']],
+	['MacrosGroup.svelte', ['Textarea']],
+	['AutomationSection.svelte', ['Textarea']],
+	['ContextSection.svelte', ['Textarea']],
+	['InstanceSection.svelte', ['MachinePicker']]
+];
+
 describe('settings rows follow one pattern (webui/DESIGN.md › Settings rows)', () => {
 	it('finds the settings components it guards', () => {
 		expect(sources().length).toBeGreaterThan(30);
@@ -46,7 +81,7 @@ describe('settings rows follow one pattern (webui/DESIGN.md › Settings rows)',
 					tsumikitImports(src).some((n) => n === 'Checkbox' || n === 'Toggle') ||
 					/type="checkbox"/.test(src)
 			)
-		).toEqual(['ContextSection.svelte', 'HarnessUpdateGroup.svelte', 'PrivacySection.svelte']);
+		).toEqual([]);
 	});
 
 	it('renders no inline table: a complex editor is a summary row', () => {
@@ -54,31 +89,29 @@ describe('settings rows follow one pattern (webui/DESIGN.md › Settings rows)',
 	});
 
 	it('picks among four or fewer fixed choices with a SegmentedControl, not a Select', () => {
-		expect(offenders(hasSmallSelect)).toEqual([
-			'ContextSection.svelte',
-			'HarnessUpdateGroup.svelte',
-			'InstanceSection.svelte',
-			'MacrosGroup.svelte',
-			'VoiceSection.svelte'
-		]);
+		expect(offenders(hasSmallSelect)).toEqual([]);
 	});
 
-	it('keeps the converted Interface pages fully on the pattern', () => {
-		const pages = [
-			'AppearanceSection.svelte',
-			'LayoutSection.svelte',
-			'MonitoringGroup.svelte',
-			'ConversationDisplaySection.svelte',
-			'AboutSection.svelte',
-			'DiagnosticsGroup.svelte',
-			'StorageSection.svelte'
-		];
-		for (const f of pages) {
-			const src = readFileSync(join(ROOT, f), 'utf8');
-			expect(tsumikitImports(src), f).not.toContain('Checkbox');
-			expect(tsumikitImports(src), f).not.toContain('Toggle');
-			expect(hasSmallSelect(src), f).toBe(false);
-			expect(src, f).not.toMatch(/<table\b/);
+	it('keeps the ⓘ in SettingRow, where the search reads it', () => {
+		expect(sources().map((f) => relative(ROOT, f))).not.toContain('RowInfo.svelte');
+		const row = readFileSync(join(process.cwd(), 'src/lib/components/molecules/SettingRow.svelte'), 'utf8');
+		expect(row).toMatch(/\binfo\?: string/);
+		expect(row).toContain('<Tooltip');
+	});
+
+	it.each(EDITORS)('opens %s from a summary row', (file, editors) => {
+		const src = readFileSync(join(ROOT, file), 'utf8');
+		for (const tag of editors) expect(insideEditorRow(src, tag), `${file} <${tag}>`).toBe(true);
+	});
+
+	it('shows a data table only inside a sheet', () => {
+		const tables = offenders((src) => tsumikitImports(src).includes('DataTable')).map((f) =>
+			f.replace(/^.*\//, '').replace(/\.svelte$/, '')
+		);
+		for (const name of tables) {
+			const hosts = sources().filter((f) => new RegExp(`<${name}\\b`).test(readFileSync(f, 'utf8')));
+			expect(hosts.length, name).toBeGreaterThan(0);
+			for (const host of hosts) expect(insideEditorRow(readFileSync(host, 'utf8'), name), name).toBe(true);
 		}
 	});
 });

@@ -6,6 +6,7 @@
 	import { eventRetention, setEventRetention } from '#lib/queries/index.ts';
 	import { autoSave, serverSave } from './serverSave.svelte.ts';
 	import { sourceLabel } from './serverSettings.logic';
+	import { asEventRetentionInfo } from './adminResponses';
 	import { m } from '#lib/paraglide/messages.js';
 
 	let info = $state<EventRetentionInfo | null>(null);
@@ -13,7 +14,9 @@
 	let ask = $state<{ to: number; reset: boolean } | null>(null);
 	let confirming = $state(false);
 
-	function apply(next: EventRetentionInfo) {
+	function apply(raw: unknown) {
+		const next = asEventRetentionInfo(raw);
+		if (!next) return;
 		info = next;
 		days = next.days;
 	}
@@ -34,7 +37,7 @@
 		const res = await serverSave.run(() => setEventRetention(next));
 		if (!res) return;
 		if (days === sent) apply(res);
-		else info = res;
+		else info = asEventRetentionInfo(res) ?? info;
 	}
 	function request(to: number, reset: boolean) {
 		if (info && keepsLess(info.days, to)) {

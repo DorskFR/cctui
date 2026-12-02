@@ -7,8 +7,9 @@ import { defineJourney } from '@dorsk/journey';
  * `route` — a no-op once the click arrived, and the fallback if it did not.
  */
 const APPEARANCE = '/settings/appearance';
-const ABOUT = '/settings/about';
+const HELP = '/help';
 const SESSIONS = '/settings/sessions';
+const PRIVACY = '/settings/privacy';
 const hop = (page: string) => ({
 	css: `.toc [data-journey="settings-nav"][data-journey-key="${page}"], .tabs [data-journey="settings-tab"][data-journey-key="${page}"]`
 });
@@ -49,7 +50,7 @@ export default defineJourney({
 			guide: 'next',
 			say: {
 				title: { en: 'Settings are a few pages, one per area', fr: 'Les réglages : quelques pages, une par domaine' },
-				body: { en: 'Interface, Accounts, Sessions, Notifications & Voice, Plugins — and Instance for admins. The highlighted switcher is how you move between them: a list beside the page on a wide screen, a strip of tabs along the top on a narrow one. Pick “Sessions” from it, not from the app’s own nav.', fr: 'Interface, Comptes, Sessions, Notifications et voix, Plugins — et Instance pour les admins. Le sélecteur en surbrillance permet de passer de l’une à l’autre : une liste à côté de la page sur grand écran, une rangée d’onglets en haut sur écran étroit. Choisissez « Sessions » dedans, pas dans la navigation de l’application.' }
+				body: { en: 'Appearance, Layout, Accounts, Sessions, Context & privacy, Notifications & Voice, Plugins, About — and Instance for admins. The highlighted switcher is how you move between them: a list beside the page on a wide screen, a strip of tabs along the top on a narrow one. Pick “Sessions” from it, not from the app’s own nav.', fr: 'Apparence, Disposition, Comptes, Sessions, Contexte et confidentialité, Notifications et voix, Plugins, À propos — et Instance pour les admins. Le sélecteur en surbrillance permet de passer de l’une à l’autre : une liste à côté de la page sur grand écran, une rangée d’onglets en haut sur écran étroit. Choisissez « Sessions » dedans, pas dans la navigation de l’application.' }
 			}
 		},
 		{
@@ -76,7 +77,7 @@ export default defineJourney({
 		},
 		{
 			id: 'patterns',
-			route: SESSIONS,
+			route: PRIVACY,
 			target: 'redact-patterns',
 			say: {
 				title: { en: 'Secrets never reach the transcript', fr: 'Les secrets n’atteignent jamais la transcription' },
@@ -92,12 +93,22 @@ export default defineJourney({
 			guide: 'next',
 			say: {
 				title: { en: 'One page left', fr: 'Reste une page' },
-				body: { en: 'Pick “About” from the highlighted switcher — its Help & guides section is where you started this from.', fr: 'Choisissez « À propos » dans le sélecteur en surbrillance — sa section Aide et guides est celle d’où vous avez lancé ceci.' }
+				body: { en: 'Pick “About” from the highlighted switcher: version, diagnostics, and the way to the guides.', fr: 'Choisissez « À propos » dans le sélecteur en surbrillance : version, diagnostics, et le chemin vers les guides.' }
+			}
+		},
+		{
+			id: 'open-help',
+			target: 'open-help',
+			do: { kind: 'click' },
+			guide: 'next',
+			say: {
+				title: { en: 'Guides live on their own page', fr: 'Les guides ont leur propre page' },
+				body: { en: 'Help & guides is also in your user menu, top right. Settings only keeps the button that resets your progress.', fr: 'Aide et guides est aussi dans votre menu utilisateur, en haut à droite. Les réglages ne gardent que le bouton qui remet votre progression à zéro.' }
 			}
 		},
 		{
 			id: 'guides',
-			route: ABOUT,
+			route: HELP,
 			target: 'guide[welcome]',
 			say: {
 				title: { en: 'Every guide lives here', fr: 'Tous les guides vivent ici' },

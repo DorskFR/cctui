@@ -8,6 +8,7 @@ import {
 	firstMatchingPage,
 	firstMatchingRow,
 	fuzzyMatches,
+	HELP_ROUTE,
 	hrefForHash,
 	isFiltered,
 	isSettingsPage,
@@ -72,12 +73,13 @@ describe('applySettingsFilter', () => {
 });
 
 describe('page map', () => {
-	it('navigates Appearance and Layout first, About last before the admin-only Instance', () => {
+	it('navigates Appearance and Layout first, Context & privacy after Sessions, About last before the admin-only Instance', () => {
 		expect([...SETTINGS_PAGES]).toEqual([
 			'appearance',
 			'layout',
 			'accounts',
 			'sessions',
+			'privacy',
 			'notifications',
 			'plugins',
 			'about',
@@ -112,13 +114,12 @@ describe('old settings URLs', () => {
 	const OLD_PAGES: Record<string, string> = {
 		interface: '/settings/appearance#theme',
 		monitoring: '/settings/layout#layout',
-		guides: '/settings/about#help',
+		guides: '/help',
 		storage: '/settings/about#about',
 		security: '/settings/accounts#security',
 		macros: '/settings/sessions#launch',
 		execution: '/settings/sessions#launch',
-		context: '/settings/sessions#context',
-		privacy: '/settings/sessions#privacy',
+		context: '/settings/privacy#context',
 		voice: '/settings/notifications#voice',
 		users: '/settings/instance#instance-users',
 		dispatchers: '/settings/instance#instance-users',
@@ -132,6 +133,7 @@ describe('old settings URLs', () => {
 	it('covers every former page that is not a page any more', () => {
 		expect(Object.keys(LEGACY_PAGES).sort()).toEqual(Object.keys(OLD_PAGES).sort());
 		for (const target of Object.values(LEGACY_PAGES)) {
+			if (target === HELP_ROUTE) continue;
 			const [path, hash] = target.replace('/settings/', '').split('#');
 			expect(isSettingsPage(path)).toBe(true);
 			expect(SETTINGS_SECTIONS[path as (typeof SETTINGS_PAGES)[number]]).toContain(hash);
@@ -166,15 +168,16 @@ describe('old /settings#anchor links', () => {
 		['#Storage', '/settings/about#about'],
 		['#version', '/settings/about#about'],
 		['#diagnostics', '/settings/about#about'],
-		['#guides', '/settings/about#help'],
+		['#guides', '/help'],
+		['#tour', '/help'],
 		['#interface', '/settings/appearance#theme'],
 		['#language', '/settings/appearance#theme'],
 		['#passkey-sign-in', '/settings/instance#instance-general'],
 		['#self-update', '/settings/instance#instance-general'],
 		['#upstreams', '/settings/instance#instance-gateway'],
 		['#spawn-limits', '/settings/instance#instance-limits'],
-		['#redaction', '/settings/sessions#privacy'],
-		['#memory', '/settings/sessions#context'],
+		['#redaction', '/settings/privacy#privacy'],
+		['#memory', '/settings/privacy#context'],
 		['#skills', '/settings/plugins'],
 		['#resources', '/settings/layout#layout'],
 		['#access', '/settings/instance#instance-users'],
@@ -263,6 +266,7 @@ describe('settings pages by announced features and role', () => {
 			'layout',
 			'accounts',
 			'sessions',
+			'privacy',
 			'notifications',
 			'plugins',
 			'about'
@@ -275,6 +279,7 @@ describe('settings pages by announced features and role', () => {
 			'layout',
 			'accounts',
 			'sessions',
+			'privacy',
 			'notifications',
 			'about',
 			'instance'

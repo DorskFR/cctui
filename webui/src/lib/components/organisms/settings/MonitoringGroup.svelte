@@ -5,7 +5,6 @@
 	import { Switch, Text } from '@dorsk/tsumikit';
 	import SettingGroup from '#lib/components/molecules/SettingGroup.svelte';
 	import SettingRow from '#lib/components/molecules/SettingRow.svelte';
-	import RowInfo from './RowInfo.svelte';
 	import { useMachineResources } from '#lib/queries/index.ts';
 	import { settings } from '#lib/settings.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
@@ -39,9 +38,8 @@
 		{#each rows as r (r.machine_id)}
 			{#snippet meta()}
 				<span class:offline={r.liveness !== 'online'}>{r.liveness}</span> · {summary(r)}
-				<RowInfo text={m.settings_monitoring_machines_help()} />
 			{/snippet}
-			<SettingRow label={machineLabel(r)} helpSlot={meta}>
+			<SettingRow label={machineLabel(r)} helpSlot={meta} info={m.settings_monitoring_machines_help()}>
 				<Switch
 					label={m.settings_row_monitor_machine({ machine: machineLabel(r) })}
 					bind:checked={
