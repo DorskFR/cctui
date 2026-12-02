@@ -92,7 +92,7 @@ fn junk_line(text: &str) -> Option<JunkTest> {
         return Some(Box::new(is_markup_line));
     }
     let (line, count) = most_common_short_line(&lines)?;
-    (count >= MIN_REPEATS && count * 2 >= lines.len())
+    (count >= MIN_REPEATS && count * 2 > lines.len())
         .then(|| Box::new(move |l: &str| l == line) as JunkTest)
 }
 

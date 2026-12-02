@@ -66,6 +66,7 @@ GET /meta/usage-probes
 GET /models/codex/catalog
 GET /models/{harness}
 GET /notifications
+POST /notifications/clear-all
 GET /notifications/endpoints
 POST /notifications/endpoints
 DELETE /notifications/endpoints/{id}
