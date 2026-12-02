@@ -195,7 +195,7 @@
 	<Text size="xs" tone="faint" weight="medium">{item.label}</Text>
 {/snippet}
 
-<Menu label={m.drawer_more_actions()} items={overflowItems} placement="bottom-end" variant="ghost" {box} triggerClass="mtrig-hit">
+<Menu label={m.drawer_more_actions()} items={overflowItems} placement="bottom-end" variant="ghost" {box} style="position: relative">
 	{#snippet trigger()}
 		<span class="mtrig" data-journey="actions" title={m.drawer_more_actions()}>
 			<Icon name="more" size={18} />
@@ -265,12 +265,10 @@
 		align-items: center;
 		line-height: 1;
 	}
-	/* Chrome props make the trigger canonical, which drops the library's touch slab. */
+	/* Chrome props make the trigger canonical, which drops the library's touch slab;
+	   the unpositioned span's slab resolves against the trigger button. */
 	@media (pointer: coarse) {
-		:global(.mtrig-hit) {
-			position: relative;
-		}
-		:global(.mtrig-hit)::after {
+		.mtrig::after {
 			content: '';
 			position: absolute;
 			inset-block: min(0px, calc((100% - var(--touch-target)) / 2));
