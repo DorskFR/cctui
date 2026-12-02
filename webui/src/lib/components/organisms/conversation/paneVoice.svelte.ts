@@ -6,6 +6,7 @@ import { errMessage } from '#lib/api.ts';
 import { LiveVoice } from '#lib/voice/liveVoice.svelte.ts';
 import { SpeechPlayer } from '#lib/voice/player.ts';
 import { speakText } from '#lib/voice/speakLine.ts';
+import { nextRead, readAloud, summarizes, type ReadGesture, type ReadMode } from '#lib/voice/readAloud.svelte.ts';
 import { voiceCaps } from '#lib/voice/capabilities.ts';
 import { acquireWakeLock } from '#lib/voice/wakeLock.ts';
 import { ttsMime } from '#lib/voice/mime.ts';
@@ -52,23 +53,35 @@ export class PaneVoice {
 		else void this.live.start(this.#id());
 	};
 
-	speak = async (ln: Line) => {
+	speak = async (ln: Line, gesture: ReadGesture = 'tap') => {
 		if (!ln.key || !ln.text) return;
 		const key = ln.key;
+		const next = nextRead(readAloud, key, gesture, {
+			quickFirst: settings.voice.summarizeLong,
+			summarizes: summarizes(ln.text, this.#config.data?.can_summarize === true)
+		});
+		const mode = next === 'stop' ? readAloud.mode : next;
 		try {
-			const outcome = await speakText(key, ln.text, {
+			const outcome = await speakText(`${key}:${mode}`, ln.text, {
 				voice: settings.voice.voice,
 				speed: settings.voice.speed,
-				summarize: settings.voice.summarizeLong,
+				summarize: mode === 'quick',
 				speaker: settings.voice.speakerId,
 				onend: () => {
-					if (this.speakingKey === key) this.speakingKey = null;
+					if (readAloud.key === key && readAloud.mode === mode) this.#setReading(null, null);
 				}
 			});
-			this.speakingKey = outcome === 'started' ? key : null;
+			if (outcome === 'started') this.#setReading(key, mode);
+			else this.#setReading(null, null);
 		} catch (e) {
-			this.speakingKey = null;
+			this.#setReading(null, null);
 			toasts.error(errMessage(e));
 		}
 	};
+
+	#setReading(key: string | null, mode: ReadMode | null) {
+		readAloud.key = key;
+		readAloud.mode = key ? mode : null;
+		this.speakingKey = key;
+	}
 }

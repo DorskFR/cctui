@@ -3,6 +3,7 @@
 	import { bubbleSelection } from './lineActions';
 	import type { Line } from './types';
 	import { m } from '#lib/paraglide/messages.js';
+	import { READ_HOLD_MS, readAloud, type ReadGesture } from '#lib/voice/readAloud.svelte.ts';
 
 	let {
 		ln,
@@ -31,11 +32,44 @@
 		 * omit to hide the action. */
 		onquote?: (ln: Line, selection: string | null) => void;
 		/** Read this line aloud; omit to hide the action. */
-		onspeak?: (ln: Line) => void;
+		onspeak?: (ln: Line, gesture?: ReadGesture) => void;
 		speaking?: boolean;
 	} = $props();
 
 	let root = $state<HTMLElement>();
+
+	const readMode = $derived(speaking && readAloud.key === ln.key ? readAloud.mode : null);
+	const speakTitle = $derived(
+		readMode === 'quick'
+			? m.readaloud_quick_playing()
+			: readMode === 'full'
+				? m.readaloud_full_playing()
+				: m.readaloud_hint()
+	);
+
+	let holdTimer: ReturnType<typeof setTimeout> | null = null;
+	let held = false;
+	function pressSpeak() {
+		held = false;
+		releaseSpeak();
+		holdTimer = setTimeout(() => {
+			holdTimer = null;
+			held = true;
+			onspeak?.(ln, 'hold');
+		}, READ_HOLD_MS);
+	}
+	function releaseSpeak() {
+		if (holdTimer) clearTimeout(holdTimer);
+		holdTimer = null;
+	}
+	function clickSpeak(e: MouseEvent) {
+		releaseSpeak();
+		if (held) {
+			held = false;
+			return;
+		}
+		onspeak?.(ln, e.shiftKey ? 'hold' : 'tap');
+	}
 
 	// Clicking collapses the selection, so it is read on pointerdown.
 	let picked: string | null = null;
@@ -97,11 +131,23 @@
 			glyphSize={16}
 			icon={speaking ? 'stop' : 'play'}
 			pressed={speaking}
+			class="speak-btn"
 			style={speaking ? '--accent: var(--role-assistant)' : undefined}
 			label={speaking ? m.voice_line_speaking() : m.voice_line_speak()}
-			title={speaking ? m.voice_line_speaking() : m.voice_line_speak()}
-			onclick={() => onspeak?.(ln)}
+			title={speakTitle}
+			data-read-mode={readMode ?? undefined}
+			onpointerdown={pressSpeak}
+			onpointerup={releaseSpeak}
+			onpointerleave={releaseSpeak}
+			onpointercancel={releaseSpeak}
+			oncontextmenu={(e: Event) => e.preventDefault()}
+			onclick={clickSpeak}
 		/>
+		{#if readMode}
+			<span class="read-mode" data-read-mode={readMode}>
+				{readMode === 'quick' ? m.readaloud_quick_tag() : m.readaloud_full_tag()}
+			</span>
+		{/if}
 	{/if}
 	{#if onbookmark}
 		<IconButton
@@ -123,5 +169,14 @@
 		display: inline-flex;
 		align-items: center;
 		gap: var(--sp-1);
+	}
+	.read-mode {
+		font-size: var(--fs-xs);
+		color: var(--role-assistant);
+		white-space: nowrap;
+	}
+	.line-actions :global(.speak-btn) {
+		-webkit-touch-callout: none;
+		user-select: none;
 	}
 </style>

@@ -15,7 +15,7 @@ use cctui_server_kernel::auth::AuthContext;
 use cctui_server_kernel::error::AppError;
 
 use crate::context::VoiceContext;
-use crate::speech::{MAX_TTS_INPUT_CHARS, SpeechConfig};
+use crate::speech::SpeechConfig;
 
 pub const MAX_AUDIO_BYTES: usize = 10 * 1024 * 1024;
 /// Body ceiling for `/voice/transcribe`: the audio cap plus multipart framing headroom.
@@ -147,22 +147,11 @@ pub async fn speak<S: VoiceContext>(
     } else {
         None
     };
-    let text = clip_for_speech(summary.as_deref().unwrap_or(text));
-    let stream = client
-        .synthesize_stream(text, req.voice.as_deref(), None, req.speed)
-        .await
-        .map_err(|e| speech_error(&e))?;
-    let mime = audio_mime(&client.config().tts_format);
-    Ok(([(http::header::CONTENT_TYPE, mime)], Body::from_stream(stream)).into_response())
-}
-
-/// `text` cut to what one synthesis takes, at the last sentence end that fits.
-fn clip_for_speech(text: &str) -> &str {
-    let Some((cut, _)) = text.char_indices().nth(MAX_TTS_INPUT_CHARS) else {
-        return text;
-    };
-    let head = &text[..cut];
-    head.rfind(['.', '!', '?', '\n']).map_or(head, |i| &head[..=i])
+    let text = summary.as_deref().unwrap_or(text);
+    let (format, stream) =
+        client.synthesize_all(text, req.voice, req.speed).await.map_err(|e| speech_error(&e))?;
+    Ok(([(http::header::CONTENT_TYPE, audio_mime(&format))], Body::from_stream(stream))
+        .into_response())
 }
 
 pub async fn voices<S: VoiceContext>(
@@ -276,17 +265,6 @@ mod tests {
         assert_eq!((no_tts.enabled, no_tts.stt, no_tts.tts), (true, true, false));
         let off = config_info(SpeechConfig { enabled: false, ..on });
         assert_eq!((off.stt, off.tts), (false, false));
-    }
-
-    #[test]
-    fn overlong_text_is_clipped_at_a_sentence_end() {
-        assert_eq!(clip_for_speech("short. text"), "short. text");
-        let long = format!("{}. {}", "é".repeat(MAX_TTS_INPUT_CHARS - 10), "x".repeat(50));
-        let clipped = clip_for_speech(&long);
-        assert!(clipped.ends_with('.'));
-        assert_eq!(clipped.chars().count(), MAX_TTS_INPUT_CHARS - 9);
-        let unbroken = "y".repeat(MAX_TTS_INPUT_CHARS + 5);
-        assert_eq!(clip_for_speech(&unbroken).len(), MAX_TTS_INPUT_CHARS);
     }
 
     #[test]
