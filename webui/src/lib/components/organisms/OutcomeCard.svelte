@@ -39,37 +39,38 @@
 
 {#if outcome && outcome.source !== 'inferred' && view !== 'dismissed'}
 	<section class="outcome" aria-label={m.outcome_label()} data-testid="outcome-strip">
-		<Disclosure
-			chevron="start"
-			size="compact"
-			lazy
-			class="outcome-disclosure"
-			open={view === 'expanded'}
-			onchange={(open) => choose(open ? 'expanded' : 'collapsed')}
-		>
-			{#snippet header()}
-				<span class="strip">
-					<Badge tone={outcomeTone(outcome.status)} size="xs">{LABEL[outcome.status]()}</Badge>
-					<span class="headline" title={outcome.headline}>{outcome.headline}</span>
-				</span>
-			{/snippet}
-			<div class="detail" data-testid="outcome-detail">
-				{#if bodyHtml}
-					<div class="body">{@html bodyHtml}</div>
-				{/if}
-				{#if outcome.evidence?.length}
-					<ul class="evidence" aria-label={m.outcome_evidence()}>
-						{#each outcome.evidence as e (e)}
-							<li>
-								{#if isLink(e)}<a href={e} target="_blank" rel="noreferrer noopener">{e}</a>{:else}<code
-										>{e}</code
-									>{/if}
-							</li>
-						{/each}
-					</ul>
-				{/if}
-			</div>
-		</Disclosure>
+		<div class="disclosure">
+			<Disclosure
+				chevron="start"
+				size="compact"
+				lazy
+				open={view === 'expanded'}
+				onchange={(open) => choose(open ? 'expanded' : 'collapsed')}
+			>
+				{#snippet header()}
+					<span class="strip">
+						<Badge tone={outcomeTone(outcome.status)} size="xs">{LABEL[outcome.status]()}</Badge>
+						<span class="headline" title={outcome.headline}>{outcome.headline}</span>
+					</span>
+				{/snippet}
+				<div class="detail" data-testid="outcome-detail">
+					{#if bodyHtml}
+						<div class="body">{@html bodyHtml}</div>
+					{/if}
+					{#if outcome.evidence?.length}
+						<ul class="evidence" aria-label={m.outcome_evidence()}>
+							{#each outcome.evidence as e (e)}
+								<li>
+									{#if isLink(e)}<a href={e} target="_blank" rel="noreferrer noopener">{e}</a>{:else}<code
+											>{e}</code
+										>{/if}
+								</li>
+							{/each}
+						</ul>
+					{/if}
+				</div>
+			</Disclosure>
+		</div>
 		<IconButton
 			icon="x"
 			variant="ghost"
@@ -93,7 +94,7 @@
 		font-size: var(--fs-xs);
 		overflow: hidden;
 	}
-	.outcome :global(.outcome-disclosure) {
+	.disclosure {
 		flex: 1;
 		min-width: 0;
 	}
