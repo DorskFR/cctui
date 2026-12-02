@@ -59,3 +59,39 @@ describe.each([
 		expect(head.textContent).not.toMatch(/Claude|Codex/);
 	});
 });
+
+async function openMenu() {
+	const panel = [...document.querySelectorAll('[popover]')].at(-1) as HTMLElement;
+	panel.dispatchEvent(Object.assign(new Event('toggle'), { newState: 'open' }));
+	flushSync();
+	await Promise.resolve();
+	flushSync();
+}
+
+const menuLabels = () =>
+	[...document.querySelectorAll('[role="menuitem"]')].map((r) => r.textContent?.trim() ?? '');
+const offers = (label: string) => menuLabels().some((l) => l === label || l.endsWith(label));
+
+describe('AccountCard menu ownership', () => {
+	const props = { account, compact: false, canAddProvider: true, onedit: vi.fn(), onremove: vi.fn(), onaddprovider: vi.fn() };
+
+	it('offers the owner edit, add-provider and delete', async () => {
+		comp = mount(AccountCard, { target: document.body, props: { ...props, owned: true } });
+		flushSync();
+		await openMenu();
+		expect(offers('Edit')).toBe(true);
+		expect(offers('Add provider')).toBe(true);
+		expect(offers('Delete')).toBe(true);
+		expect(offers('View')).toBe(false);
+	});
+
+	it('offers a non-owner of a shared account no edit, delete or add-provider', async () => {
+		comp = mount(AccountCard, { target: document.body, props: { ...props, owned: false } });
+		flushSync();
+		await openMenu();
+		expect(offers('View')).toBe(true);
+		expect(offers('Edit')).toBe(false);
+		expect(offers('Delete')).toBe(false);
+		expect(offers('Add provider')).toBe(false);
+	});
+});

@@ -12,7 +12,7 @@
 		selected,
 		accounts = [],
 		initialPage,
-		canRemove = false,
+		owned = false,
 		onselect,
 		onmoved,
 		onremove
@@ -22,7 +22,7 @@
 		selected: AccountProvider;
 		accounts?: OAuthAccount[];
 		initialPage?: PageId;
-		canRemove?: boolean;
+		owned?: boolean;
 		onselect: (p: AccountProvider) => void;
 		onmoved: () => void;
 		onremove?: (p: AccountProvider) => Promise<unknown>;
@@ -53,16 +53,22 @@
 			label={m.account_section_provider_settings()}
 		/>
 	{/if}
-	{#key selected.id}
-		<ProviderSettings
-			{account}
-			provider={selected}
-			{accounts}
-			{initialPage}
-			{onmoved}
-		/>
-	{/key}
-	{#if canRemove && onremove}
+	{#if owned}
+		{#key selected.id}
+			<ProviderSettings
+				{account}
+				provider={selected}
+				{accounts}
+				{initialPage}
+				{onmoved}
+			/>
+		{/key}
+	{:else}
+		<Text as="p" tone="muted" size="sm" data-journey="provider-settings-readonly">
+			{m.acct_shared_settings_readonly()}
+		</Text>
+	{/if}
+	{#if owned && onremove}
 		<div class="danger" data-journey="provider-danger">
 			<Text as="p" tone="muted" size="sm" measure="60ch">
 				{m.providers_remove_help({ provider: selectedLabel })}
@@ -75,6 +81,7 @@
 	{/if}
 </Card>
 
+{#if owned}
 <ConfirmModal
 	bind:open={confirmingRemove}
 	tone="danger"
@@ -86,6 +93,7 @@
 		await onremove?.(selected);
 	}}
 />
+{/if}
 
 <style>
 	.danger {

@@ -5,7 +5,7 @@
 	import AccountAvatar from '#lib/components/molecules/AccountAvatar.svelte';
 	import ResourceShares from '#lib/components/molecules/ResourceShares.svelte';
 	import ProviderColumn from '#lib/components/organisms/accounts/ProviderColumn.svelte';
-	import { canEditProvider } from '#lib/components/organisms/accounts/account-editor.logic.ts';
+	import { accountActions, canEditProvider } from '#lib/components/organisms/accounts/account-editor.logic.ts';
 	import { exhaustedWindow } from '#lib/components/organisms/accounts/pools.logic.ts';
 	import { accountHandleDrag } from '#lib/components/organisms/accounts/handleDrag.svelte.ts';
 	import { providerLabel } from '#lib/providers.ts';
@@ -114,9 +114,11 @@
 	});
 	let redirectFamilies = $derived<string[]>(targetFamilies);
 
+	const allowed = $derived(accountActions(owned, canAddProvider));
 	const menu = $derived<MenuItem[]>([
-		{ label: m.common_edit(), icon: 'edit', onselect: () => onedit?.() },
-		...(canAddProvider
+		...(allowed.includes('edit') ? [{ label: m.common_edit(), icon: 'edit' as const, onselect: () => onedit?.() }] : []),
+		...(allowed.includes('view') ? [{ label: m.acct_shared_view(), icon: 'eye' as const, onselect: () => onedit?.() }] : []),
+		...(allowed.includes('add-provider')
 			? [{ label: m.accounts_add_provider(), icon: 'plus' as const, onselect: () => onaddprovider?.() }]
 			: []),
 		...(onsetredirect && openTargets.length > 0
@@ -132,7 +134,9 @@
 			.filter((p) => p.id !== pool?.id)
 			.map((p) => ({ label: m.pools_move_to({ name: p.name }), icon: 'life-buoy' as const, onselect: () => onmovepool?.(p) })),
 		...(pool ? [{ label: m.pools_leave(), onselect: () => onmovepool?.(null) }] : []),
-		{ label: m.common_delete(), icon: 'trash', danger: true, onselect: () => onremove?.() }
+		...(allowed.includes('delete')
+			? [{ label: m.common_delete(), icon: 'trash' as const, danger: true, onselect: () => onremove?.() }]
+			: [])
 	]);
 
 	function toggleFamily(f: string) {
