@@ -1,3 +1,4 @@
+import type { ActivityItem } from '@bindings/ActivityItem';
 import type { EventRecord } from '@bindings/EventRecord';
 import type { FailedDispatch } from '@bindings/FailedDispatch';
 import type { Notification } from '@bindings/Notification';
@@ -174,6 +175,27 @@ export function fromNotification(n: Notification, names: Names = NO_NAMES): Acti
 	};
 }
 
+export function fromItem(item: ActivityItem, names: Names = NO_NAMES): ActivityEntry | null {
+	if (item.kind === 'inbox' && item.inbox) return fromInbox(item.inbox as unknown as InboxEvent, names);
+	if (item.kind === 'dispatch' && item.dispatch) return fromDispatch(item.dispatch);
+	if (item.kind === 'event' && item.event) return fromEvent(item.event, names);
+	if (item.kind === 'notification' && item.notification) return fromNotification(item.notification, names);
+	return null;
+}
+
+/** A row that changed state between two page loads can come back on a later page. */
+export function entriesOf(items: ActivityItem[], names: Names = NO_NAMES): ActivityEntry[] {
+	const seen = new Set<string>();
+	const out: ActivityEntry[] = [];
+	for (const item of items) {
+		const e = fromItem(item, names);
+		if (!e || seen.has(e.key)) continue;
+		seen.add(e.key);
+		out.push(e);
+	}
+	return out;
+}
+
 export interface ActivityFilters {
 	kinds: ActivityKind[];
 	states: ActivityState[];
@@ -220,41 +242,26 @@ export function isFiltered(f: ActivityFilters): boolean {
 	return f.kinds.length > 0 || f.states.length > 0 || f.q !== '' || f.from !== null || f.to !== null;
 }
 
+function localDay(day: string, offset = 0): string {
+	const [y, m, d] = day.split('-').map(Number);
+	return new Date(y, m - 1, d + offset).toISOString();
+}
+
+export function activityParams(f: ActivityFilters, cursor: string | null, limit: number): Record<string, string> {
+	const q: Record<string, string> = { limit: String(limit), order: f.states.length ? 'time' : 'problems' };
+	if (f.kinds.length) q.kind = f.kinds.join(',');
+	if (f.states.length) q.state = f.states.join(',');
+	if (f.q) q.q = f.q;
+	if (f.from) q.from = localDay(f.from);
+	if (f.to) q.to = localDay(f.to, 1);
+	if (cursor) q.cursor = cursor;
+	return q;
+}
+
 export function dayKey(at: number): string {
 	const d = new Date(at);
 	const pad = (n: number) => String(n).padStart(2, '0');
 	return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-}
-
-export function matches(e: ActivityEntry, f: ActivityFilters): boolean {
-	if (f.kinds.length && !f.kinds.includes(e.kind)) return false;
-	if (f.states.length && !f.states.includes(e.state)) return false;
-	const day = dayKey(e.at);
-	if (f.from && day < f.from) return false;
-	if (f.to && day > f.to) return false;
-	if (!f.q) return true;
-	const q = f.q.toLowerCase();
-	return [e.source, e.summary, e.sourceId ?? '', e.outcome].some((s) => s.toLowerCase().includes(q));
-}
-
-export function newestFirst(entries: ActivityEntry[]): ActivityEntry[] {
-	return [...entries].sort((a, b) => b.at - a.at || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
-}
-
-export interface Paged {
-	oldest: number | null;
-	hasMore: boolean;
-}
-
-/** Rows older than this may still be missing from a paged source; showing them
- *  now would reorder the list when the next page lands. */
-export function horizon(sources: Paged[]): number | null {
-	let h: number | null = null;
-	for (const s of sources) {
-		if (!s.hasMore || s.oldest === null) continue;
-		h = h === null ? s.oldest : Math.max(h, s.oldest);
-	}
-	return h;
 }
 
 export interface DayGroup {
@@ -280,12 +287,11 @@ export interface ActivityView {
 	restCount: number;
 }
 
-export function view(entries: ActivityEntry[], f: ActivityFilters, cutoff: number | null): ActivityView {
-	const shown = newestFirst(entries.filter((e) => matches(e, f)));
-	const inHorizon = (e: ActivityEntry) => cutoff === null || e.at >= cutoff || e.state === 'failed';
+/** `entries` arrive in server order: failures first unless a state is chosen. */
+export function view(entries: ActivityEntry[], f: ActivityFilters): ActivityView {
 	const split = f.states.length === 0;
-	const problems = split ? shown.filter((e) => e.state === 'failed') : [];
-	const rest = shown.filter((e) => (!split || e.state !== 'failed') && inHorizon(e));
+	const problems = split ? entries.filter((e) => e.state === 'failed') : [];
+	const rest = split ? entries.filter((e) => e.state !== 'failed') : entries;
 	return {
 		problems: byDay(problems),
 		rest: byDay(rest),
