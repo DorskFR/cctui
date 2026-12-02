@@ -44,7 +44,9 @@ fn stage_covers_the_window_the_last_day_and_expiry() {
 #[test]
 fn a_wide_window_notices_only_its_first_week() {
     assert_eq!(stage(30 * DAY, 30), Some(Stage::Soon));
-    assert_eq!(stage(24 * DAY, 30), None);
+    assert_eq!(stage(24 * DAY, 30), Some(Stage::Soon));
+    assert_eq!(stage(23 * DAY + 1, 30), Some(Stage::Soon));
+    assert_eq!(stage(23 * DAY, 30), None);
     assert_eq!(stage(10 * DAY, 30), None);
     assert_eq!(stage(DAY / 2, 30), Some(Stage::Imminent));
     assert_eq!(stage(DAY + 1, 1), None);
