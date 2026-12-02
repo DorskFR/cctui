@@ -53,7 +53,6 @@ function fakeApi(over: Partial<NotificationApi> = {}): NotificationApi {
 		})),
 		act: vi.fn(),
 		dismiss: vi.fn(),
-		readAll: vi.fn(async () => ({ read: 0, unread: 0 })),
 		clearAll: vi.fn(async () => ({ cleared: 0, kept: 0, unread: 0 })),
 		...over
 	};
@@ -264,29 +263,16 @@ describe('notification store', () => {
 		expect(store.items.find((n) => n.id === 'n1')?.state).toBe('read');
 	});
 
-	it('read-all takes the server count and reloads', async () => {
-		const api = fakeApi({ readAll: vi.fn(async () => ({ read: 2, unread: 1 })) });
-		const store = new NotificationStore(api);
-		store.setUnread(3);
-		await store.readAll();
-		expect(api.list).toHaveBeenCalledOnce();
-		expect(store.unread).toBe(0);
-	});
-
-	it('read-all leaves answerable notices read but still asking', async () => {
+	it('a read notice still asks while it is open', async () => {
 		const read = [
 			notice('n1', { state: 'read' }),
 			notice('n2', { state: 'read', kind: 'outcome_result', actions: [], body: null })
 		];
 		const api = fakeApi({
-			readAll: vi.fn(async () => ({ read: 2, unread: 0 })),
 			list: vi.fn(async () => ({ notifications: read, unread: 0, has_more: false }))
 		});
 		const store = new NotificationStore(api);
-		store.setUnread(2);
-		await store.readAll();
-		expect(api.readAll).toHaveBeenCalledOnce();
-		expect(store.unread).toBe(0);
+		await store.load();
 		const item = (id: string) => toItem(store.items.find((n) => n.id === id)!);
 		const [ask, info] = [item('n1'), item('n2')];
 		expect(ask).toMatchObject({ unread: false, text: 'Needs an answer · ship it', icon: 'help' });

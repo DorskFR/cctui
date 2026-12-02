@@ -28,7 +28,6 @@ import type { UserActionList } from "@bindings/UserActionList";
 import type { UserActionStatus } from "@bindings/UserActionStatus";
 import type { NotificationList } from "@bindings/NotificationList";
 import type { NotificationTransition } from "@bindings/NotificationTransition";
-import type { NotificationReadAll } from "@bindings/NotificationReadAll";
 import type { NotificationActRequest } from "@bindings/NotificationActRequest";
 import type { NotificationSettings } from "@bindings/NotificationSettings";
 import type { NotificationEndpoint } from "@bindings/NotificationEndpoint";
@@ -551,8 +550,6 @@ export const endpoints = {
     api.post<NotificationTransition>(
       path("post_notifications_by_id_dismiss", { id }) + (confirm ? "?confirm=true" : ""),
     ),
-  readAllNotifications: () =>
-    api.post<NotificationReadAll>(path("post_notifications_read_all")),
   notificationSettings: () =>
     api.get<NotificationSettings>(path("get_notifications_settings")),
   notificationEndpoints: () =>

@@ -42,14 +42,26 @@ export class Dictation {
 	private chunks: Blob[] = [];
 	private stream: MediaStream | null = null;
 	private wanted = false;
+	private lastLevel = 0;
 	private readonly device: () => { micId?: string; language?: string };
+	private readonly onlevel?: (level: number) => void;
 
-	constructor(device: () => { micId?: string; language?: string } = () => ({})) {
+	constructor(
+		device: () => { micId?: string; language?: string } = () => ({}),
+		onlevel?: (level: number) => void
+	) {
 		this.device = device;
+		this.onlevel = onlevel;
 	}
 
 	get recording(): boolean {
 		return this.recorder?.state === 'recording';
+	}
+
+	/** The input RMS of the last meter tick; null where the level cannot be read. */
+	get level(): number | null {
+		if (this.unmetered || !this.meter || this.meter.ctx.state !== 'running') return null;
+		return this.lastLevel;
 	}
 
 	/** Whether a voice was heard; always true where the level cannot be read. */
@@ -64,6 +76,7 @@ export class Dictation {
 		if (this.recorder || this.wanted) return;
 		this.wanted = true;
 		this.voicedTicks = 0;
+		this.lastLevel = 0;
 		let stream: MediaStream;
 		try {
 			stream = await navigator.mediaDevices.getUserMedia({
@@ -103,7 +116,9 @@ export class Dictation {
 			const frame = new Float32Array(analyser.fftSize);
 			const timer = setInterval(() => {
 				analyser.getFloatTimeDomainData(frame);
-				if (rms(frame) >= SPEECH_RMS) this.voicedTicks += 1;
+				this.lastLevel = rms(frame);
+				if (this.lastLevel >= SPEECH_RMS) this.voicedTicks += 1;
+				this.onlevel?.(this.lastLevel);
 			}, METER_TICK_MS);
 			this.meter = { ctx, timer };
 		} catch {

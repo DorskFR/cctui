@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
-	import { ConfirmModal, IconButton, NotificationCenter, Switch } from '@dorsk/tsumikit';
+	import { Button, ConfirmModal, NotificationCenter, Switch } from '@dorsk/tsumikit';
 	import { errMessage } from '#lib/api.ts';
 	import {
 		DETAILS,
@@ -110,10 +110,6 @@
 		}
 	}
 
-	function onreadall() {
-		store.readAll().catch((e) => toasts.error(m.notif_load_failed({ error: errMessage(e) })));
-	}
-
 	async function toggleNotify() {
 		if (settings.notifyEnabled) {
 			await settings.setNotifyEnabled(false);
@@ -145,14 +141,9 @@
 			void toggleNotify();
 		}}
 	/>
-	<IconButton
-		icon="trash"
-		label={m.notif_clear_all()}
-		showLabel
-		hoverDanger
-		disabled={store.items.length === 0}
-		onclick={() => void clearAll()}
-	/>
+	<Button variant="link" size="sm" href="/activity?kind=notification" onclick={() => (open = false)}>
+		{m.composer_voice_notif_history()}
+	</Button>
 {/snippet}
 
 <NotificationCenter
@@ -162,7 +153,13 @@
 	hasMore={store.hasMore}
 	bind:open
 	title={m.notif_center_title()}
-	markAllLabel={m.notif_center_mark_all()}
+	markAll={false}
+	headerAction={{
+		icon: 'trash',
+		label: m.notif_clear_all(),
+		disabled: store.items.length === 0,
+		onclick: () => void clearAll()
+	}}
 	closeLabel={m.notif_center_close()}
 	emptyTitle={m.notif_center_empty_title()}
 	emptyDescription={m.notif_center_empty_description()}
@@ -172,7 +169,6 @@
 	}}
 	{onaction}
 	onread={(id) => void store.markRead(id)}
-	{onreadall}
 	onloadmore={() => void store.loadMore().catch(() => {})}
 	{onvisible}
 	{onitemopen}

@@ -19,7 +19,6 @@
 	} from '#lib/queries/index.ts';
 	import {
 		Button,
-		FileButton,
 		IconButton,
 		InputGroup,
 		Text,
@@ -34,6 +33,8 @@
 	import { wrapRedacted } from '#lib/redactTag.ts';
 	import SendButton from './SendButton.svelte';
 	import VoiceControls from './VoiceControls.svelte';
+	import DictationBar from './DictationBar.svelte';
+	import { DictationSession } from '#lib/voice/dictationSession.svelte.ts';
 	import { CacheColdClock } from './cacheCold.svelte';
 	import { followupDue } from './contextMeter';
 	import { PromptAttachments } from '#lib/promptAttachments.svelte.ts';
@@ -146,6 +147,7 @@
 		stagedNames: () => (stagedQuery.data ?? []).map((a) => a.name),
 		el: () => scroll.textarea
 	});
+	let filePicker = $state<HTMLInputElement>();
 	const pickGuard = filePickGuard(() => toasts.error(m.attach_pick_lost()));
 	export function addFiles(incoming: File[]) {
 		att.add(incoming);
@@ -369,6 +371,17 @@
 		if (settings.voice.autoSend) submit();
 	}
 
+	const dictation = new DictationSession(
+		(text) => void dictated(text),
+		() => voiceLive
+	);
+	$effect(() => () => dictation.cancel());
+
+	const draftEmpty = $derived(
+		!input.trim() && att.files.length === 0 && !att.uploading && att.images.pending.length === 0
+	);
+	const offerLive = $derived(!!onvoicelive && !voiceLive && draftEmpty && !dictation.active);
+
 	/** Quote a message into the draft as a Markdown blockquote, keeping whatever
 	 *  is already typed and leaving the caret under the quote. */
 	export async function insertQuote(text: string) {
@@ -461,6 +474,7 @@
 	{@attach pickGuard}
 	class:dropping={att.dragActive}
 	class:compact
+	class:live={voiceLive}
 	onfocusin={() => (focused = true)}
 	onfocusout={() => (focused = false)}
 >
@@ -504,64 +518,103 @@
 			<SpeechCapsHint />
 		{/if}
 		{#snippet leadingTools()}
-			{#if supportsAttachments}
-				<FileButton
-					label={m.composer_attach_files()}
-					multiple
-					box="sm"
-					iconOnly
-					variant="ghost"
-					onfiles={addFiles}
-				/>
-			{/if}
-			{#if voiceEnabled}
-				<VoiceControls live={voiceLive} ontogglelive={onvoicelive} ondictated={dictated} />
-			{/if}
+			<span class="tools">
+				{#if supportsAttachments}
+					<IconButton
+						box="md"
+						size={20}
+						variant="ghost"
+						label={m.composer_attach_files()}
+						title={m.composer_attach_files()}
+						data-journey="attach"
+						onclick={() => filePicker?.click()}
+					>
+						<path
+							d="m16 6-8.414 8.586a2 2 0 0 0 2.829 2.829l8.414-8.586a4 4 0 1 0-5.657-5.657l-8.379 8.551a6 6 0 1 0 8.485 8.485l8.379-8.551"
+						/>
+					</IconButton>
+					<input
+						bind:this={filePicker}
+						type="file"
+						multiple
+						hidden
+						onchange={(e) => {
+							const input = e.currentTarget;
+							if (input.files?.length) addFiles([...input.files]);
+							input.value = '';
+						}}
+					/>
+				{/if}
+				{#if voiceEnabled}
+					<VoiceControls {dictation} disabled={voiceLive} />
+				{/if}
+			</span>
 		{/snippet}
 		<!-- The `#` session-mention panel opens as a dropup above the field
 		     (the composer is pinned to the bottom of the drawer). -->
-		<InputGroup leading={(supportsAttachments || voiceEnabled) && !folded ? leadingTools : undefined}>
-			<PromptField
-				att={supportsAttachments ? att : undefined}
-				bind:value={input}
-				bind:el={scroll.textarea}
-				excludeId={session.id}
-				{revealed}
-				placement="up"
-				rows={1}
-				autoresize
-				resize="top"
-				maxHeight="40vh"
-				submitOn={coarsePointer ? 'mod-enter' : 'enter'}
-				onsubmit={submit}
-				data-journey="message"
-				aria-label={m.a11y_composer_message()}
-				placeholder={coarsePointer
-					? m.composer_placeholder_message()
-					: m.composer_placeholder_message_enter()}
-				onkeydown={onKey}
-				oninput={() => resetHistoryNav()}
-			/>
-			{#snippet trailing()}
-				<SendButton
-					items={scheduleItems}
-					disabled={att.uploading ||
-						att.images.pending.length > 0 ||
-						(!input.trim() && att.files.length === 0)}
-					uploading={att.uploading}
-					cacheCold={cache.cold}
-					coldImminent={cache.imminent}
-					coldCountdownSecs={cache.countdownSecs}
-					{burstTokens}
-					{autoFollowupTokens}
-					{route}
-					{launching}
-					menu={schedulingOn || coldItems !== null || autoFollowupTokens !== null}
-					armed={focused || !!input.trim() || att.files.length > 0}
-					onclick={submit}
+		<div class="field">
+			<InputGroup leading={(supportsAttachments || voiceEnabled) && !folded ? leadingTools : undefined}>
+				<PromptField
+					att={supportsAttachments ? att : undefined}
+					bind:value={input}
+					bind:el={scroll.textarea}
+					excludeId={session.id}
+					{revealed}
+					placement="up"
+					rows={1}
+					autoresize
+					resize="top"
+					maxHeight="40vh"
+					submitOn={coarsePointer ? 'mod-enter' : 'enter'}
+					onsubmit={submit}
+					data-journey="message"
+					aria-label={m.a11y_composer_message()}
+					placeholder={coarsePointer
+						? m.composer_placeholder_message()
+						: m.composer_placeholder_message_enter()}
+					onkeydown={onKey}
+					oninput={() => resetHistoryNav()}
 				/>
-			{/snippet}
-		</InputGroup>
+				{#snippet trailing()}
+					{#if offerLive}
+						<span class="tools live-slot" data-journey="voice-live-start">
+							<IconButton
+								icon="audio-lines"
+								box="md"
+								size={20}
+								pill
+								variant="primary"
+								label={m.voice_live_item()}
+								title={m.voice_live_hint()}
+								style="border-radius: var(--r-pill)"
+								onclick={() => onvoicelive?.()}
+							/>
+						</span>
+					{:else}
+						<SendButton
+							items={scheduleItems}
+							disabled={att.uploading ||
+								att.images.pending.length > 0 ||
+								(!input.trim() && att.files.length === 0)}
+							uploading={att.uploading}
+							cacheCold={cache.cold}
+							coldImminent={cache.imminent}
+							coldCountdownSecs={cache.countdownSecs}
+							{burstTokens}
+							{autoFollowupTokens}
+							{route}
+							{launching}
+							menu={schedulingOn || coldItems !== null || autoFollowupTokens !== null}
+							armed={focused || !!input.trim() || att.files.length > 0}
+							onclick={submit}
+						/>
+					{/if}
+				{/snippet}
+			</InputGroup>
+			{#if dictation.active}
+				<div class="dictating"><DictationBar {dictation} /></div>
+			{/if}
+		</div>
 	{/if}
 </div>
 
@@ -613,5 +666,29 @@
 	}
 	.attachments {
 		width: 100%;
+	}
+	.composer.live {
+		display: none;
+	}
+	.tools {
+		display: inline-flex;
+		align-items: center;
+	}
+	.live-slot {
+		padding: 2px;
+	}
+	.field {
+		position: relative;
+	}
+	.dictating {
+		position: absolute;
+		inset: 0;
+		z-index: 2;
+		display: flex;
+		align-items: center;
+		padding-inline: var(--sp-1);
+		border: 1px solid var(--accent);
+		border-radius: var(--r-md);
+		background: var(--bg-elevated);
 	}
 </style>

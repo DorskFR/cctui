@@ -17,10 +17,11 @@ describe('conversation voice entry points follow the speech capabilities', () =>
 		expect(voice).toContain('if (!this.caps.live) untrack(() => this.live.stop());');
 	});
 
-	it('renders the shared mic only with STT and hands it voice mode only when offered', () => {
+	it('renders the shared mic only with STT and offers voice mode only when handed one', () => {
 		expect(composer).toContain('{#if voiceEnabled}');
+		expect(composer).toContain('<VoiceControls {dictation} disabled={voiceLive} />');
 		expect(composer).toContain(
-			'<VoiceControls live={voiceLive} ontogglelive={onvoicelive} ondictated={dictated} />'
+			'const offerLive = $derived(!!onvoicelive && !voiceLive && draftEmpty && !dictation.active);'
 		);
 	});
 

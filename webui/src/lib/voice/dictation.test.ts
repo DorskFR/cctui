@@ -119,6 +119,30 @@ describe('Dictation speech meter', () => {
 		expect(audio?.closed).toHaveBeenCalled();
 	});
 
+	it('exposes the input level and reports every meter tick', async () => {
+		vi.useFakeTimers();
+		const mic = stubMic();
+		stubAudio(0.1);
+		const onlevel = vi.fn();
+		const d = new Dictation(() => ({}), onlevel);
+		const started = d.start();
+		mic.grant();
+		await started;
+		expect(d.level).toBe(0);
+		vi.advanceTimersByTime(200);
+		expect(onlevel).toHaveBeenCalledTimes(4);
+		expect(onlevel.mock.calls[0][0]).toBeCloseTo(0.1);
+		expect(d.level).toBeCloseTo(0.1);
+		d.cancel();
+		expect(d.level).toBeNull();
+	});
+
+	it('has no level where it cannot be read', async () => {
+		const { d } = await opened(null);
+		expect(d.level).toBeNull();
+		d.cancel();
+	});
+
 	it('counts as heard where the level cannot be read', async () => {
 		const { d } = await opened(null);
 		expect(d.heard).toBe(true);
