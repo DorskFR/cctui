@@ -3048,7 +3048,9 @@
 	"maintenance_retry_now": "Retry now",
 	"maintenance_retrying": "Retrying…",
 	"maintenance_title": "cctui is starting up or under maintenance",
-	"reconnect_banner_title": "Reconnecting to the server…",
+	"reconnect_next_retry": "next retry in {seconds} s",
+	"reconnect_retry": "Retry",
+	"reconnect_title": "Reconnecting…",
 	"conversation_inbox_batch_badge": "inbox",
 	"conversation_inbox_batch_count": [
 		{
