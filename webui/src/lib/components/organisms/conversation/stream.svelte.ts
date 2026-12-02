@@ -22,6 +22,7 @@ import {
 	type SoftLimitBlock,
 	type ToolBlock
 } from '#lib/ws.svelte.ts';
+import { traceSend } from '#lib/telemetry.ts';
 import { eventDedup, markLive, parseAsk, parseTodos, todoProgress as deriveTodoProgress } from './format';
 import { resultAnswers } from './lines';
 import {
@@ -475,7 +476,17 @@ export class ConversationStream {
 	#sendTracked(text: string, dictated: boolean, followup: SendFollowup): boolean {
 		const turnId = newTurnId();
 		const ts = this.#pushOptimisticReply(dictated ? dictatedPrompt(text) : text, turnId);
-		return ws.trackedSend(this.#opts.id(), text, ts, undefined, turnId, dictated || undefined, followup);
+		const id = this.#opts.id();
+		return traceSend('ui.message.send', { 'cctui.session_id': id, 'cctui.dictated': dictated }, () =>
+			ws.trackedSend(id, text, ts, undefined, turnId, dictated || undefined, followup)
+		);
+	}
+
+	#sendAnswer(span: string, text: string, ts: number, picks: number[][] | null, turnId: string): boolean {
+		const id = this.#opts.id();
+		return traceSend(span, { 'cctui.session_id': id, 'cctui.picked': picks !== null }, () =>
+			ws.trackedSend(id, text, ts, picks ?? undefined, turnId)
+		);
 	}
 
 	#began() {
@@ -512,7 +523,7 @@ export class ConversationStream {
 		const ts = this.#pushOptimisticReply(text, turnId);
 		// A false send is parked and goes out on reconnect, so the form locks
 		// either way.
-		const ok = ws.trackedSend(this.#opts.id(), text, ts, picks ?? undefined, turnId);
+		const ok = this.#sendAnswer('ui.ask.answer', text, ts, picks, turnId);
 		// Remember the answered questions so the late transcript line never
 		// resurfaces as a fresh form.
 		this.markAsksResolved(qs ?? this.liveAskQuestions, this.ask?.question);
@@ -536,7 +547,7 @@ export class ConversationStream {
 		if (this.#opts.archived()) return;
 		const turnId = newTurnId();
 		const ts = this.#pushOptimisticReply(text, turnId);
-		const ok = ws.trackedSend(this.#opts.id(), text, ts, picks ?? undefined, turnId);
+		const ok = this.#sendAnswer('ui.plan.answer', text, ts, picks, turnId);
 		const answered = this.plan?.plan ?? null;
 		this.plan = null;
 		ws.clearPlan(this.#opts.id());

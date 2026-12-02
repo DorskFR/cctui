@@ -98,6 +98,33 @@ async function start(cfg: OtelConfig) {
 	otel = { api, tracer: api.trace.getTracer('cctui-webui') };
 }
 
+export interface SpanHandle {
+	setAttributes(attrs: Attributes): void;
+	end(error?: string): void;
+}
+
+export function startSpan(name: string, attrs: Attributes = {}): SpanHandle | null {
+	if (!otel) return null;
+	const { api, tracer } = otel;
+	const span = tracer.startSpan(name, { attributes: attrs });
+	return {
+		setAttributes: (a) => void span.setAttributes(a),
+		end(error) {
+			if (error !== undefined) span.setStatus({ code: api.SpanStatusCode.ERROR, message: error });
+			span.end();
+		}
+	};
+}
+
+/** Spans a WebSocket send; a frame parked for reconnect is not a failure. */
+export function traceSend(name: string, attrs: Attributes, send: () => boolean): boolean {
+	const span = startSpan(name, attrs);
+	const sent = send();
+	span?.setAttributes({ 'cctui.ws.sent': sent });
+	span?.end();
+	return sent;
+}
+
 /** Runs `fn` inside an active span so the fetches it issues become children.
  *  The context only survives synchronous code: requests must be started before
  *  `fn`'s first `await`. Without telemetry this is just `fn()`. */

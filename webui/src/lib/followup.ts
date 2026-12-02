@@ -5,6 +5,7 @@ import type { FollowupResponse } from '@bindings/FollowupResponse';
 import type { SessionListItem } from '@bindings/SessionListItem';
 import { CCTUI_TAGS } from '#lib/components/organisms/conversation/format.ts';
 import { nameOf } from '#lib/sessionName.ts';
+import { withUserSpan } from '#lib/telemetry.ts';
 
 /** On a cold cache, Send: launches a follow-up and archives this session
  *  (`auto`), opens the prefilled spawn modal (`modal`), or sends in place with
@@ -227,7 +228,11 @@ export async function launchFollowup(
 		idempotency_key: idempotencyKey
 	};
 	try {
-		const followup = await post(sourceId, body);
+		const followup = await withUserSpan(
+			'ui.followup.launch',
+			{ 'cctui.session_id': sourceId, 'cctui.followup.reason': reason },
+			() => post(sourceId, body)
+		);
 		if (followup.state === 'failed') return { status: 'failed', error: followup.error, instruction };
 		return { status: 'accepted', followup };
 	} catch (error) {
