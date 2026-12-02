@@ -12,6 +12,8 @@ pub mod why;
 mod notify;
 #[cfg(target_os = "linux")]
 mod sys;
+#[cfg(target_os = "linux")]
+mod verify;
 
 pub use argv::ExecRequest;
 #[cfg(target_os = "linux")]
