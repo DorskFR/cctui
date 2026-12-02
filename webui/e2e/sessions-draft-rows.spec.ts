@@ -1,6 +1,8 @@
 import { type Page, expect, test } from '@playwright/test';
 import { session, stubApi, watch } from './tiles.fixture';
 
+const TITLE = 'nightly rollout';
+
 const ACCOUNT = {
 	id: 'acc-1',
 	name: 'pumpkin',
@@ -19,7 +21,7 @@ function done(i: number, account: string | null) {
 	return {
 		...session(i),
 		bucket: 'done',
-		name: `done session ${i}`,
+		name: TITLE,
 		model: 'claude-opus-5-5',
 		effort: 'high',
 		account_name: account,
@@ -34,7 +36,7 @@ function draft(i: number, account: string | null) {
 		status: 'draft',
 		liveness: 'offline',
 		bucket: 'done',
-		name: `draft ${i}`,
+		name: TITLE,
 		model: null,
 		effort: null,
 		account_name: null,

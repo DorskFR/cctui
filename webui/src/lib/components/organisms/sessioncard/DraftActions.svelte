@@ -94,6 +94,7 @@
 		font-size: var(--fs-xs);
 		font-weight: var(--fw-medium);
 		line-height: max(18px, 1.5em);
+		min-height: calc(max(18px, 1.5em) + 2px);
 		white-space: nowrap;
 		cursor: pointer;
 		border-radius: var(--r-pill);
