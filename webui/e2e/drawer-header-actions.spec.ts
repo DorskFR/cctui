@@ -85,11 +85,24 @@ test('the ⋯ menu is one button, so its tooltip cannot land on a sibling', asyn
 	expect(await trigger.locator('button').count()).toBe(0);
 });
 
-test('an idle drawer keeps Stop inline, Archive in ⋯, and renames from the title', async ({ page }) => {
+for (const viewport of [WIDE, NARROW]) {
+	test(`Archive stays inline next to Stop at ${viewport.width}px`, async ({ page }) => {
+		await openDrawer(page, viewport);
+		const header = page.locator('[data-journey="header"]');
+		const stop = header.locator('[data-journey="stop"]');
+		const archive = header.getByRole('button', { name: 'Archive' });
+		await expect(archive).toBeVisible();
+		const [s, a] = [await stop.boundingBox(), await archive.boundingBox()];
+		expect(a!.x).toBeGreaterThan(s!.x);
+		expect(a!.x + a!.width).toBeLessThanOrEqual(viewport.width);
+	});
+}
+
+test('an idle drawer keeps Stop and Archive inline, Archive also in ⋯, and renames from the title', async ({ page }) => {
 	await openDrawer(page, WIDE);
 	const header = page.locator('[data-journey="header"]');
 	await expect(header.locator('[data-journey="stop"]')).toBeVisible();
-	await expect(header.getByRole('button', { name: 'Archive' })).toHaveCount(0);
+	await expect(header.getByRole('button', { name: 'Archive' })).toBeVisible();
 	await header.locator('[data-journey="actions"]').click();
 	await expect(page.getByRole('menuitem', { name: 'Archive' })).toBeVisible();
 	await page.keyboard.press('Escape');

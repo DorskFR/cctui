@@ -36,8 +36,16 @@ describe('drawer header control chrome', () => {
 		expect(header).not.toContain('--pop-trigger-');
 	});
 
-	it('keeps archive, rename and search in the ⋯ menu, not the bar', () => {
-		for (const icon of ['edit', 'search', 'archive']) {
+	it('keeps Archive inline right after Stop on a live session; never remove it from the bar', () => {
+		const block = markup.slice(markup.indexOf('{#if !archived && !compact}'), markup.indexOf('{/if}', markup.indexOf('{#if !archived && !compact}')));
+		expect(block).toContain(
+			'<IconButton {box} variant="ghost" tone="warn" icon="archive" label={m.drawer_archive()} onclick={onarchive} />'
+		);
+		expect(block.indexOf('icon="stop"')).toBeLessThan(block.indexOf('icon="archive"'));
+	});
+
+	it('keeps rename and search in the ⋯ menu, archive there too', () => {
+		for (const icon of ['edit', 'search']) {
 			expect(markup, icon).not.toMatch(new RegExp(`<IconButton[^>]*icon="${icon}"`));
 		}
 		const items = menu.slice(menu.indexOf('const overflowItems'));

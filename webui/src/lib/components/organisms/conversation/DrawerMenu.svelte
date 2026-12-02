@@ -79,6 +79,58 @@
 	}
 
 	const overflowItems = $derived<MenuItem[]>([
+		...group(m.drawer_menu_group_organize(), [
+			...(onsearch
+				? [
+						{
+							label: m.conversation_search_label(),
+							icon: 'search' as const,
+							attrs: { title: m.conversation_search_title() },
+							onselect: onsearch
+						}
+					]
+				: []),
+			...(onpin
+				? [
+						{
+							label: session.pinned ? m.sessions_unpin_aria() : m.sessions_pin_aria(),
+							icon: 'star' as const,
+							pressed: session.pinned,
+							attrs: { title: session.pinned ? m.sessions_unpin_title() : m.sessions_pin_title() },
+							onselect: onpin
+						}
+					]
+				: []),
+			...(labels?.onAttachLabel
+				? [{ label: m.sessions_labels_menu(), icon: 'tag' as const, onselect: () => (labelsOpen = true) }]
+				: []),
+			{ label: m.drawer_rename(), icon: 'edit' as const, onselect: onrename }
+		]),
+		...group(m.drawer_menu_group_continue(), [
+			...(followupItem && settings.preferFollowupOverFork ? [followupItem] : []),
+			...(forkAction
+				? [
+						{
+							label: m.drawer_fork_label(),
+							icon: 'fork' as const,
+							pressed: onforkselect ? forkSelectActive : undefined,
+							attrs: { title: onforkselect ? m.drawer_fork_select_title() : m.drawer_fork_title() },
+							onselect: forkAction
+						}
+					]
+				: []),
+			...(followupItem && !settings.preferFollowupOverFork ? [followupItem] : []),
+			...(hasFeature('automation')
+				? [
+						{
+							label: m.drawer_keepalive_label(),
+							icon: 'recycle' as const,
+							pressed: !!session.keepalive,
+							onselect: () => (keepaliveOpen = true)
+						}
+					]
+				: [])
+		]),
 		...group(m.drawer_menu_group_share(), [
 			{
 				label: m.drawer_copy_link_label(),
@@ -98,21 +150,6 @@
 				attrs: { title: m.drawer_export_title() },
 				onselect: onexport
 			}
-		]),
-		...group(m.drawer_menu_group_branch(), [
-			...(followupItem && settings.preferFollowupOverFork ? [followupItem] : []),
-			...(forkAction
-				? [
-						{
-							label: m.drawer_fork_label(),
-							icon: 'fork' as const,
-							pressed: onforkselect ? forkSelectActive : undefined,
-							attrs: { title: onforkselect ? m.drawer_fork_select_title() : m.drawer_fork_title() },
-							onselect: forkAction
-						}
-					]
-				: []),
-			...(followupItem && !settings.preferFollowupOverFork ? [followupItem] : [])
 		]),
 		...group(m.drawer_menu_group_collaborate(), [
 			...(onsetroom && hasFeature('rooms')
@@ -140,31 +177,7 @@
 					]
 				: [])
 		]),
-		...group(m.drawer_menu_group_session(), [
-			...(onpin
-				? [
-						{
-							label: session.pinned ? m.sessions_unpin_aria() : m.sessions_pin_aria(),
-							icon: 'star' as const,
-							pressed: session.pinned,
-							attrs: { title: session.pinned ? m.sessions_unpin_title() : m.sessions_pin_title() },
-							onselect: onpin
-						}
-					]
-				: []),
-			...(labels?.onAttachLabel
-				? [{ label: m.sessions_labels_menu(), icon: 'tag' as const, onselect: () => (labelsOpen = true) }]
-				: []),
-			...(onsearch
-				? [
-						{
-							label: m.conversation_search_label(),
-							icon: 'search' as const,
-							attrs: { title: m.conversation_search_title() },
-							onselect: onsearch
-						}
-					]
-				: []),
+		...group(m.drawer_menu_group_end(), [
 			...(!archived
 				? [
 						{
@@ -172,17 +185,6 @@
 							icon: 'stop' as const,
 							attrs: { title: m.drawer_interrupt_title() },
 							onselect: oninterrupt
-						}
-					]
-				: []),
-			{ label: m.drawer_rename(), icon: 'edit' as const, onselect: onrename },
-			...(hasFeature('automation')
-				? [
-						{
-							label: m.drawer_keepalive_label(),
-							icon: 'recycle' as const,
-							pressed: !!session.keepalive,
-							onselect: () => (keepaliveOpen = true)
 						}
 					]
 				: []),
