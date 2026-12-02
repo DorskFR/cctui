@@ -3057,6 +3057,8 @@
 	"composer_voice_transcribing": "Transcribing…",
 	"composer_voice_end": "End",
 	"composer_voice_notif_history": "History",
+	"composer_voice_dictate_live_hint": "Dictate into the message box: tap to start, tap again for voice mode, or hold to talk",
+	"composer_voice_switch_live": "Switch to voice mode",
 	"cctuiverse_linked_marker": "Linked with {peer} via cctuiverse",
 	"cctuiverse_external_badge": "external",
 	"cctuiverse_external_title": "Sent by a session on another cctui",

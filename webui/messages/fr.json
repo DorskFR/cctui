@@ -3057,6 +3057,8 @@
 	"composer_voice_transcribing": "Transcription…",
 	"composer_voice_end": "Terminer",
 	"composer_voice_notif_history": "Historique",
+	"composer_voice_dictate_live_hint": "Dicter dans la zone de message : touchez pour commencer, touchez à nouveau pour le mode vocal, ou maintenez pour parler",
+	"composer_voice_switch_live": "Passer en mode vocal",
 	"cctuiverse_linked_marker": "Lié à {peer} via cctuiverse",
 	"cctuiverse_external_badge": "externe",
 	"cctuiverse_external_title": "Envoyé par une session d'un autre cctui",
