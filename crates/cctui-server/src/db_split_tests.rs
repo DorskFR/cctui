@@ -339,7 +339,7 @@ async fn switching_search_on_over_a_searchless_database_finds_its_history() {
         let on: Value = serde_json::json!({
             "extensions": ["btree_gin", "pg_trgm"],
             "indexes": ["idx_search_chunks_session_body_trgm"],
-            "stream": [1, 2],
+            "stream": [1, 2, 3],
         });
         assert_eq!(search_objects(&pool).await, on);
 
@@ -373,6 +373,25 @@ async fn switching_search_on_over_a_searchless_database_finds_its_history() {
     .await;
 }
 
+const PHRASE_JUNCTIONS: [&str; 3] =
+    ["idx_search_chunks_junctions", "search_junctions", "search_phrase_junctions"];
+
+/// `catalog` or `schema_shape` without the phrase junction index and its functions.
+fn without_phrase_junctions(mut schema: Value) -> Value {
+    let named = |v: &Value| {
+        let text = v.to_string();
+        PHRASE_JUNCTIONS
+            .iter()
+            .any(|n| text.contains(&format!("\"{n}\"")) || text.contains(&format!(" {n} ")))
+    };
+    for key in ["relations", "functions", "indexes"] {
+        if let Some(items) = schema.get_mut(key).and_then(Value::as_array_mut) {
+            items.retain(|v| !named(v));
+        }
+    }
+    schema
+}
+
 /// The database a release without the search step leaves behind.
 async fn current_without_search_step(pool: &PgPool, legacy: bool) {
     if legacy {
@@ -398,7 +417,7 @@ async fn search_text_column(pool: &PgPool) -> bool {
 }
 
 #[tokio::test]
-async fn the_search_step_changes_nothing_but_its_ledger_in_a_current_database() {
+async fn the_search_step_adds_only_the_phrase_index_in_a_current_database() {
     for legacy in [true, false] {
         let name = if legacy { "search_step_legacy_full" } else { "search_step_core" };
         with_isolated_database(name, |pool| async move {
@@ -413,17 +432,25 @@ async fn the_search_step_changes_nothing_but_its_ledger_in_a_current_database() 
             );
 
             migrate(&pool, true).await.unwrap();
-            assert_eq!(catalog(&pool).await, before, "legacy={legacy}");
-            assert_eq!(schema_shape(&pool).await, shape, "legacy={legacy}");
+            let searched = catalog(&pool).await;
+            for name in PHRASE_JUNCTIONS {
+                assert!(searched.to_string().contains(name), "{name}, legacy={legacy}");
+            }
+            assert_eq!(without_phrase_junctions(searched.clone()), before, "legacy={legacy}");
+            assert_eq!(
+                without_phrase_junctions(schema_shape(&pool).await),
+                shape,
+                "legacy={legacy}"
+            );
             let mut after = ledger(&pool).await;
             let step: Vec<i64> =
                 after.iter().filter(|r| r.0 == "workspace_search").map(|r| r.1).collect();
-            assert_eq!(step, [1, 2], "legacy={legacy}");
+            assert_eq!(step, [1, 2, 3], "legacy={legacy}");
             after.retain(|r| r.0 != "workspace_search");
             assert_eq!(after, history, "legacy={legacy}");
 
             migrate(&pool, false).await.unwrap();
-            assert_eq!(catalog(&pool).await, before, "search off drops nothing, legacy={legacy}");
+            assert_eq!(catalog(&pool).await, searched, "search off drops nothing, legacy={legacy}");
             let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM stream_events")
                 .fetch_one(&pool)
                 .await

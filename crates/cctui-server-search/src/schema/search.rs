@@ -13,4 +13,9 @@ pub const SEARCH: &[Migration] = &[
         name: "retire_search_text_index",
         sql: include_str!("../../schema/search/0002_retire_search_text_index.sql"),
     },
+    Migration {
+        version: 3,
+        name: "phrase_junction_index",
+        sql: include_str!("../../schema/search/0003_phrase_junction_index.sql"),
+    },
 ];

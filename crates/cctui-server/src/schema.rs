@@ -551,7 +551,7 @@ mod tests {
             let mut conn = cctui_server_kernel::schema::migration_connection(&pool).await.unwrap();
             super::provision(&mut conn, true).await.unwrap();
             drop(conn);
-            assert_eq!(installations(&pool, super::SEARCH_PACKAGE).await.len(), 2);
+            assert_eq!(installations(&pool, super::SEARCH_PACKAGE).await.len(), 3);
             assert_eq!(search_text_objects(&pool).await, (false, false, 0, false));
         })
         .await;

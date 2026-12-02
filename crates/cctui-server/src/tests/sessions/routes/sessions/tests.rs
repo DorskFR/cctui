@@ -954,6 +954,58 @@ async fn the_session_probe_reads_chunks_by_session_and_tests_text_after() {
 }
 
 #[tokio::test]
+async fn a_phrase_finds_its_chunks_through_word_junctions_not_trigrams() {
+    let Some((pool, uid)) = search_owner("search_phrase_junctions").await else {
+        return;
+    };
+    let own = add_machine(&pool, uid, "persistent").await;
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    add_sessions(&pool, uid, own, &token, 7).await;
+    for (g, text) in [
+        (1, format!("open the context pack{token} now")),
+        (2, format!("context then pack{token}")),
+        (3, format!("a subcontext pack{token}ing")),
+        (4, format!("Context Pack{token}.")),
+        (5, format!("context\n  pack{token}")),
+        (6, format!("contextpack{token}")),
+    ] {
+        say_indexed(&pool, &format!("{token}-{g}"), &text).await;
+    }
+    let q = format!("\"context pack{token}\"");
+    let page = search_page(100, Some(uid));
+    assert!(super::junctions_ready(&pool).await, "the migration indexes a small table");
+
+    let (sql, params) = super::index_statement(&cctui_query::parse(&q), false, &page);
+    let mut explain =
+        sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!("EXPLAIN {sql}")));
+    for p in &params {
+        explain = match p {
+            super::SqlParam::Text(s) => explain.bind(s.clone()),
+            super::SqlParam::Bool(b) => explain.bind(*b),
+        };
+    }
+    let explain = explain
+        .bind(page.uid)
+        .bind(None::<DateTime<Utc>>)
+        .bind(None::<String>)
+        .bind(page.limit + 1)
+        .bind(page.offset);
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL enable_seqscan = off").execute(&mut *tx).await.unwrap();
+    let plan = explain.fetch_all(&mut *tx).await.unwrap().join("\n");
+    tx.rollback().await.unwrap();
+    assert!(plan.contains("idx_search_chunks_junctions"), "{plan}");
+    let conds: Vec<&str> = plan.lines().filter(|l| l.contains("Index Cond")).collect();
+    assert!(conds.iter().all(|l| !l.contains("~~*")), "trigrams walked: {plan}");
+
+    let found = indexed_page(&pool, &q, None, &page).await;
+    let want: Vec<String> = [1, 3, 4, 5].iter().map(|g| format!("{token}-{g}")).collect();
+    assert_eq!(page_ids(&found), want);
+
+    drop_owner(&pool, uid).await;
+}
+
+#[tokio::test]
 async fn racing_the_index_and_the_scan_gives_the_same_pages_either_way() {
     use super::SearchPath;
     let Some((pool, uid)) = search_owner("search_race_index_scan").await else {
