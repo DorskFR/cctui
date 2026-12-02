@@ -27,7 +27,7 @@ import { pendingSpawns } from '#lib/pendingSpawns.svelte.ts';
 import { hasFeature } from '#lib/features.svelte.ts';
 import { endpoints } from '#lib/queries/index.ts';
 import type { RepeatDraftRequest } from '@bindings/RepeatDraftRequest';
-import { spawnOrConfirm } from './sharingConfirm';
+import { launchDraftConfirmed, sendOrConfirm, spawnOrConfirm } from './sharingConfirm';
 
 /** Identity of the form's file set: what decides whether a save has to ship
  *  the bytes again. */
@@ -132,8 +132,13 @@ async function launch(sf: SpawnForm, body: SpawnRequest, rewritten: boolean) {
 		return spawnOrConfirm(sf, body);
 	}
 	const draftId = await persistDraft(sf, true);
-	const res = await sf.actions.launchDraft(draftId, envMap(sf.envRows));
-	sf.draftId = null;
+	const env = envMap(sf.envRows);
+	const res = await sendOrConfirm(
+		() => sf.actions.launchDraft(draftId, env),
+		() => launchDraftConfirmed(draftId, body.machine_id, env),
+		() => sf.askSharing()
+	);
+	if (res) sf.draftId = null;
 	return res;
 }
 

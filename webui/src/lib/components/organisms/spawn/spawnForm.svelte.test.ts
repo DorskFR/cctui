@@ -2,7 +2,7 @@
 import { flushSync } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { drafts, LAST_SPAWN_LABELS, LAST_SPAWN_NAME, SPAWN_SLOT, spawnSlotKey } from '#lib/drafts.ts';
-import { FOLLOWUP_RELATION, followupPrefill } from '#lib/followup.ts';
+import { BRIEF_FILE_NAME, FOLLOWUP_RELATION, INLINE_BRIEF_MAX_BYTES, followupPrefill } from '#lib/followup.ts';
 import type { SessionListItem } from '@bindings/SessionListItem';
 import { attachmentStore } from '#lib/attachmentStore.ts';
 import { SpawnForm, type SpawnFormOptions } from './spawnForm.svelte';
@@ -334,6 +334,31 @@ describe('SpawnForm prefill', () => {
 		await spawnOnMachine(sf);
 		expect(spawn).toHaveBeenCalledTimes(1);
 		expect(spawn.mock.calls[0][1].map((f: File) => f.name)).toEqual(['shot.png']);
+	});
+
+	it('a follow-up uploads only its carried files and brief, not a saved draft on the same folder', async () => {
+		drafts.set(
+			SLOT,
+			JSON.stringify({
+				machine_id: 'm-uuid-1',
+				working_dir: '/w',
+				prompt: 'unrelated [old.txt]',
+				draftId: 'd-old',
+				attachmentNames: ['old.txt']
+			})
+		);
+		await attachmentStore.set(SLOT, [new File(['old'], 'old.txt')]);
+		spawn.mockResolvedValue({ command_id: 'c-1', session_id: null });
+		const brief = 'x'.repeat(INLINE_BRIEF_MAX_BYTES + 1);
+		const sf = open({
+			prefill: followupPrefill(source, brief, { instruction: '[shot.png] why?', files: [shot()] })
+		});
+		await settle();
+		expect(sf.files.map((f) => f.name)).toEqual(['shot.png', BRIEF_FILE_NAME]);
+		expect(sf.draftId).toBeNull();
+		await spawnOnMachine(sf);
+		expect(spawn.mock.calls[0][1].map((f: File) => f.name)).toEqual(['shot.png', BRIEF_FILE_NAME]);
+		expect(discardDraft).not.toHaveBeenCalledWith('d-old');
 	});
 });
 

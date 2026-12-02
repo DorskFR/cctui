@@ -69,6 +69,11 @@ import { stableTileOrder } from "#lib/tiles.ts";
 import { sessionsView, type ViewMode } from "#lib/sessionsView.svelte.ts";
 import { SessionsListController } from "./SessionsListController.svelte";
 import { ArchiveConfirm } from "./archiveConfirm.svelte";
+import { SharingAsk } from "#lib/components/organisms/spawn/sharingAsk.svelte.ts";
+import {
+  launchDraftConfirmed,
+  sendOrConfirm,
+} from "#lib/components/organisms/spawn/sharingConfirm.ts";
 
 export type SessionActions = ReturnType<typeof useSessionActions>;
 
@@ -708,12 +713,23 @@ export class SessionsPage {
     }
   };
 
+  sharing = new SharingAsk();
+
   // Launch a draft: the server mints account env fresh at dispatch and removes
   // the draft row; the live session appears via the daemon's registration.
   launchDraft = async (s: SessionListItem) => {
     this.launchingDraft = s.id;
     try {
-      await this.#d.actions.launchDraft(s.id);
+      const res = await sendOrConfirm(
+        () => this.#d.actions.launchDraft(s.id),
+        async () => {
+          const launched = await launchDraftConfirmed(s.id, s.machine_id);
+          this.#d.invalidateSessions();
+          return launched;
+        },
+        this.sharing.ask,
+      );
+      if (res === null) return;
       this.#d.spawnSlot.clear(s.machine_id, s.working_dir);
       this.#d.toasts.ok(m.sessions_toast_draft_launched());
     } catch (e) {

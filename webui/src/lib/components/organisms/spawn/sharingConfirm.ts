@@ -4,6 +4,7 @@
 import { ApiError, apiFetch } from '#lib/api.ts';
 import { apiBase } from '#lib/config.ts';
 import type { SpawnRequest } from '@bindings/SpawnRequest';
+import type { PresetRun } from '@bindings/PresetRun';
 import type { SpawnResponse } from '@bindings/SpawnResponse';
 
 export const SHARING_CONFIRM_HEADER = 'x-cctui-confirm-sharing';
@@ -36,6 +37,40 @@ export async function spawnConfirmed(body: SpawnRequest, files: File[] = []): Pr
 	return (await res.json()) as SpawnResponse;
 }
 
+async function postConfirmed<T>(path: string, machine: string, body: unknown): Promise<T> {
+	const res = await apiFetch(`${apiBase()}${path}`, {
+		method: 'POST',
+		headers: { 'content-type': 'application/json', [SHARING_CONFIRM_HEADER]: machine },
+		body: JSON.stringify(body)
+	});
+	if (!res.ok) throw await errorOf(res);
+	return (await res.json()) as T;
+}
+
+/** The draft launch resent with the spawner's confirmation for `machine`. */
+export const launchDraftConfirmed = (id: string, machine: string, env: Record<string, string> = {}) =>
+	postConfirmed<SpawnResponse>(`/sessions/${id}/launch`, machine, { env });
+
+/** The preset run resent with the runner's confirmation for `machine`. */
+export const runPresetConfirmed = (id: string, machine: string) =>
+	postConfirmed<PresetRun>(`/presets/${id}/run`, machine, {});
+
+/** `send`, then `resend` with the confirmation only once the user confirms;
+ *  `null` when they cancel, and nothing was resent. */
+export async function sendOrConfirm<T>(
+	send: () => Promise<T>,
+	resend: () => Promise<T>,
+	ask: () => Promise<boolean>
+): Promise<T | null> {
+	try {
+		return await send();
+	} catch (e) {
+		if (!needsSharingConfirm(e)) throw e;
+		if (!(await ask())) return null;
+		return resend();
+	}
+}
+
 export interface SharingSpawner {
 	actions: { spawn: (body: SpawnRequest, files: File[]) => Promise<SpawnResponse> };
 	uploadFiles: File[];
@@ -44,16 +79,14 @@ export interface SharingSpawner {
 
 /** The spawn, sent again with the confirmation only once the spawner
  *  confirms; `null` when they cancel, and nothing was spawned. */
-export async function spawnOrConfirm(
+export function spawnOrConfirm(
 	sf: SharingSpawner,
 	body: SpawnRequest,
 	confirmed: typeof spawnConfirmed = spawnConfirmed
 ): Promise<SpawnResponse | null> {
-	try {
-		return await sf.actions.spawn(body, sf.uploadFiles);
-	} catch (e) {
-		if (!needsSharingConfirm(e)) throw e;
-		if (!(await sf.askSharing())) return null;
-		return confirmed(body, sf.uploadFiles);
-	}
+	return sendOrConfirm(
+		() => sf.actions.spawn(body, sf.uploadFiles),
+		() => confirmed(body, sf.uploadFiles),
+		() => sf.askSharing()
+	);
 }

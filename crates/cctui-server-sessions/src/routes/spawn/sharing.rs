@@ -99,19 +99,44 @@ pub async fn confirm<S: SessionsContext>(
     req: &cctui_proto::api::SpawnRequest,
     confirmed_machine: Option<&str>,
 ) -> Result<(), Refusal> {
+    record(state, ctx, &req.machine_id, req.adapter_id.as_deref(), confirmed_machine).await
+}
+
+/// Record `confirmed_machine`'s confirmation when there is one, then refuse a
+/// launch of `adapter_id` on `machine_id` that still needs one.
+pub async fn require_confirmed<S: SessionsContext>(
+    state: &S,
+    ctx: &AuthContext,
+    machine_id: &str,
+    adapter_id: Option<&str>,
+    confirmed_machine: Option<&str>,
+) -> Result<(), Refusal> {
+    record(state, ctx, machine_id, adapter_id, confirmed_machine).await?;
+    let (machine, owner) = state.resolve_spawn_machine(ctx, machine_id).await?;
+    let adapter = adapter_id.map(str::trim).unwrap_or_default();
+    refuse_unconfirmed(state.pool(), ctx.user_id, machine, owner, adapter).await
+}
+
+async fn record<S: SessionsContext>(
+    state: &S,
+    ctx: &AuthContext,
+    machine_id: &str,
+    adapter_id: Option<&str>,
+    confirmed_machine: Option<&str>,
+) -> Result<(), Refusal> {
     let Some(confirmed) = confirmed_machine.map(str::trim) else { return Ok(()) };
-    if confirmed != req.machine_id.trim() {
-        let error = format!(
-            "the sharing confirmation names machine {confirmed}, but the spawn targets {}",
-            req.machine_id.trim()
-        );
-        return Err((StatusCode::BAD_REQUEST, Json(ApiError { error })));
-    }
     ctx.requires(crate::auth::Scope::Dispatch).map_err(|code| {
         (code, Json(ApiError { error: "spawning needs the dispatch scope".into() }))
     })?;
-    let (machine, owner) = state.resolve_spawn_machine(ctx, &req.machine_id).await?;
-    let adapter = req.adapter_id.as_deref().map(str::trim).unwrap_or_default();
+    let (machine, owner) = state.resolve_spawn_machine(ctx, machine_id).await?;
+    if confirmed != machine_id.trim() && confirmed != machine.to_string() {
+        let error = format!(
+            "the sharing confirmation names machine {confirmed}, but the spawn targets {}",
+            machine_id.trim()
+        );
+        return Err((StatusCode::BAD_REQUEST, Json(ApiError { error })));
+    }
+    let adapter = adapter_id.map(str::trim).unwrap_or_default();
     let Some(harness) = needs_confirmation(ctx.user_id, owner, adapter) else { return Ok(()) };
     traced(
         "INSERT INTO harness_sharing_confirmations (user_id, machine_id, machine_owner, harness) \

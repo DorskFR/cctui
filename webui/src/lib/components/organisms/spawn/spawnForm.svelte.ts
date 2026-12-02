@@ -1,3 +1,4 @@
+import { untrack } from 'svelte';
 import { errMessage } from '#lib/api.ts';
 import type { SpawnRequest } from '@bindings/SpawnRequest';
 import type { SessionProfile } from '@bindings/SessionProfile';
@@ -287,6 +288,7 @@ export class SpawnForm {
 			prefill?.relation === FOLLOWUP_RELATION ? (prefill.parent_session_id ?? null) : null;
 		this.followupFile = this.followupParent ? (prefill?.followup_file ?? '') : '';
 		this.carried = this.followupParent ? takeFollowupFiles(this.followupParent) : [];
+		if (this.followupParent && !prefill?.draft_id) this.draftId = null;
 		this.archiveSource =
 			prefill?.archive_source === '1' || drafts.get(FOLLOWUP_ARCHIVE_SOURCE) === '1';
 		this.effects();
@@ -434,8 +436,13 @@ export class SpawnForm {
 	}
 
 	private restoreFiles() {
+		if (this.followupParent) {
+			untrack(() => (this.files = this.withFollowupFiles(this.files)));
+			this.filesRestored = true;
+			return;
+		}
 		let live = true;
-		void this.att.restore(this.loadKey, (files) => this.withFollowupFiles(files)).then((ok) => {
+		void this.att.restore(this.loadKey).then((ok) => {
 			if (!live || !ok) return;
 			this.filesRestored = true;
 			if (this.loadKey !== this.slotKey) void attachmentStore.clear(this.loadKey);
