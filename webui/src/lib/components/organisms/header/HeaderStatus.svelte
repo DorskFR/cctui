@@ -1,7 +1,8 @@
 <script lang="ts">
 	import { Popover, Text } from '@dorsk/tsumikit';
 	import { now as clockNow } from '#lib/clock.svelte.ts';
-	import { useMachineResources } from '#lib/queries/index.ts';
+	import { useAllAccountsUsage, useMachineResources } from '#lib/queries/index.ts';
+	import { worstResetUrgency } from '#lib/components/molecules/limit-reset.ts';
 	import { settings } from '#lib/settings.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
 	import UsageDetail from '#lib/components/molecules/UsageDetail.svelte';
@@ -20,6 +21,8 @@
 	const machines = useMachineResources(() => pinned.length > 0);
 	const rows = $derived(pinnedRows(machines.data, pinned));
 	const now = $derived(clockNow(30_000));
+	const usage = useAllAccountsUsage(() => true);
+	const resetWarn = $derived(worstResetUrgency(usage.data, now, settings.limitResetWarnDays));
 
 	const RANK: Record<ResourceTone, number> = { unknown: 0, ok: 1, warn: 2, danger: 3 };
 	const machineTone = (r: (typeof rows)[number]): ResourceTone =>
@@ -31,7 +34,12 @@
 		return p === null ? '?' : `${p}%`;
 	};
 	const label = $derived(
-		gauge.worst ? m.header_status_label_usage({ usage: readingText(gauge.worst) }) : m.header_status_label()
+		[
+			gauge.worst ? m.header_status_label_usage({ usage: readingText(gauge.worst) }) : m.header_status_label(),
+			resetWarn === 'none' ? null : m.reset_soon_badge()
+		]
+			.filter(Boolean)
+			.join(' · ')
 	);
 	let open = $state(false);
 	const PANEL_STYLE = 'max-width:min(30rem, calc(100vw - 2 * var(--sp-3)))';
@@ -43,6 +51,9 @@
 			<span class="status" data-tone={tone}>
 				<span class="dot" aria-hidden="true"></span>
 				{#if gauge.worst}<Text size="xs" numeric nowrap tone="inherit">{readingText(gauge.worst)}</Text>{/if}
+				{#if resetWarn !== 'none'}
+					<span class="reset-dot" data-reset-warn={resetWarn} title={m.reset_soon_badge()}></span>
+				{/if}
 			</span>
 		{/snippet}
 		<div class="panel">
@@ -110,6 +121,16 @@
 		background: var(--warn);
 	}
 	.status[data-tone='danger'] .dot {
+		background: var(--danger);
+	}
+	.reset-dot {
+		width: 6px;
+		height: 6px;
+		border-radius: 50%;
+		flex: none;
+		background: var(--warn);
+	}
+	.reset-dot[data-reset-warn='imminent'] {
 		background: var(--danger);
 	}
 	.panel {

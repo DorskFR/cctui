@@ -358,6 +358,27 @@
 	"onboarding_step_dispatcher": "Enrôler un dispatcher",
 	"onboarding_step_dispatch": "Dispatcher une session",
 	"onboarding_step_session": "Lancer une session",
+	"reset_soon_at_limit": "à utiliser à la limite",
+	"reset_soon_badge": "Une réinitialisation de limite expire bientôt",
+	"reset_soon_count": [
+		{
+			"declarations": [
+				"input n",
+				"local nPlural = n: plural"
+			],
+			"selectors": [
+				"nPlural"
+			],
+			"match": {
+				"nPlural=one": "1 réinitialisation",
+				"nPlural=other": "{n} réinitialisations"
+			}
+		}
+	],
+	"reset_soon_expires": "réinitialisation expire dans {time}",
+	"reset_soon_in": "dans {time}",
+	"reset_soon_setting_help": "Signale une réinitialisation de limite à réclamer sur les lignes d’utilisation, les cartes de compte et le badge d’en-tête quand elle expire dans ce nombre de jours. À moins de 24 heures, le signal passe au rouge.",
+	"reset_soon_setting_label": "Alerte d’expiration des réinitialisations (jours)",
 	"scheduled_pending_label": "Programmé pour",
 	"scheduled_retrying": "Nouvel essai après {attempts} échecs : {reason}",
 	"scheduled_dead": "Non envoyé : {reason}",

@@ -196,6 +196,15 @@ export const DISPATCH_ARCHIVE_GRACE_DEFAULT = 180;
 export const DISPATCH_ARCHIVE_GRACE_MAX = 3600;
 
 /** Mirrors the server's clamp: whole seconds in `0..=3600`, else the default. */
+export const LIMIT_RESET_WARN_DAYS_DEFAULT = 7;
+export const LIMIT_RESET_WARN_DAYS_MAX = 60;
+
+export function clampLimitResetWarnDays(v: unknown): number {
+  if (typeof v !== "number" || !Number.isFinite(v))
+    return LIMIT_RESET_WARN_DAYS_DEFAULT;
+  return Math.min(LIMIT_RESET_WARN_DAYS_MAX, Math.max(1, Math.trunc(v)));
+}
+
 export function clampDispatchArchiveGrace(v: unknown): number {
   if (typeof v !== "number" || !Number.isFinite(v))
     return DISPATCH_ARCHIVE_GRACE_DEFAULT;
@@ -607,6 +616,8 @@ export interface SettingsState {
   dispatchAutoArchive: boolean;
   dispatchAutoArchiveGraceSecs: number;
   dispatchAutoArchiveKeepProfiles: string[];
+  // A claimable limit reset expiring within this many days is flagged.
+  limitResetWarnDays: number;
   // Macros menu (off by default) and its entries. Serializes as `data.macros`.
   macros: MacrosSettings;
   plugins: PluginsSettings;
@@ -668,6 +679,7 @@ const DEFAULTS: SettingsState = {
   dispatchAutoArchive: true,
   dispatchAutoArchiveGraceSecs: DISPATCH_ARCHIVE_GRACE_DEFAULT,
   dispatchAutoArchiveKeepProfiles: [],
+  limitResetWarnDays: LIMIT_RESET_WARN_DAYS_DEFAULT,
   macros: { enabled: false, items: [] },
   plugins: { enabled: {}, config: {} },
   toastPosition: DEFAULT_TOAST_POSITION,
@@ -768,6 +780,7 @@ export function mergeDefaults(
     dispatchAutoArchiveKeepProfiles: clampProfileNames(
       p.dispatchAutoArchiveKeepProfiles,
     ),
+    limitResetWarnDays: clampLimitResetWarnDays(p.limitResetWarnDays),
     macros: mergeMacros(p.macros),
     plugins: {
       enabled: clampPluginsEnabled(p.plugins?.enabled),
@@ -1299,6 +1312,14 @@ class Settings {
   }
   get dispatchAutoArchiveKeepProfiles(): string[] {
     return this.state.dispatchAutoArchiveKeepProfiles;
+  }
+
+  setLimitResetWarnDays(days: number) {
+    this.state.limitResetWarnDays = clampLimitResetWarnDays(days);
+    this.persist();
+  }
+  get limitResetWarnDays(): number {
+    return this.state.limitResetWarnDays;
   }
 
   get pluginsEnabled(): Record<string, boolean> {
