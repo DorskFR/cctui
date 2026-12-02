@@ -104,7 +104,7 @@ impl UsageContext for AppState {
     }
 
     async fn usage_updated(&self, id: Uuid, provider: String, usage: Option<&serde_json::Value>) {
-        cctui_server_accounts::routes::accounts::render_and_broadcast_usage(
+        let row = cctui_server_accounts::routes::accounts::render_and_broadcast_usage(
             self,
             id,
             provider,
@@ -112,6 +112,7 @@ impl UsageContext for AppState {
         )
         .await;
         cctui_server_accounts::routes::gateway::record_usage_samples(self, id, usage);
+        cctui_server_notify::notify::limit_reset::on_usage(&self.pool, &self.config, &row).await;
     }
 }
 
@@ -277,6 +278,78 @@ impl ProxyContext for AppState {
     ) -> Result<Option<Arc<cctui_crypto::redact::CompiledPatterns>>, sqlx::Error> {
         cctui_server_accounts::gateway::outbound_scrub::outbound_patterns(&self.pool, session_token)
             .await
+    }
+}
+
+#[cfg(test)]
+mod usage_updated_tests {
+    use cctui_server_accounts::routes::gateway::UsageContext;
+    use chrono::{Duration, Utc};
+    use serde_json::json;
+    use uuid::Uuid;
+
+    use crate::state::AppState;
+
+    async fn credential(pool: &sqlx::PgPool) -> (Uuid, Uuid) {
+        let user = Uuid::new_v4();
+        sqlx::query("INSERT INTO users (id, name, key_hash) VALUES ($1, $2, $3)")
+            .bind(user)
+            .bind(format!("usage-updated-{user}"))
+            .bind(format!("usage-updated-key-{user}"))
+            .execute(pool)
+            .await
+            .unwrap();
+        let account: Uuid = sqlx::query_scalar(
+            "INSERT INTO accounts (user_id, name) VALUES ($1, 'work') RETURNING id",
+        )
+        .bind(user)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        let provider = sqlx::query_scalar(
+            "INSERT INTO account_providers (user_id, account_id, provider) \
+             VALUES ($1, $2, 'openai') RETURNING id",
+        )
+        .bind(user)
+        .bind(account)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        (user, provider)
+    }
+
+    #[tokio::test]
+    async fn a_refresh_carrying_an_expiring_reset_notifies_the_owner_once() {
+        let Some(url) = cctui_server_kernel::test_support::db_url("usage_updated_limit_reset")
+        else {
+            return;
+        };
+        let pool = sqlx::postgres::PgPoolOptions::new().max_connections(4).connect(&url).await;
+        let state = AppState::for_test(pool.expect("connect test db"));
+        let (user, provider) = credential(&state.pool).await;
+        let usage = json!({
+            "reset_credits": {
+                "available_count": 1,
+                "credits": [{
+                    "id": "cr_soon", "status": "available", "reset_type": "full",
+                    "expires_at": (Utc::now() + Duration::days(3)).to_rfc3339(),
+                    "title": "Full reset"
+                }]
+            }
+        });
+
+        state.usage_updated(provider, "openai".into(), Some(&usage)).await;
+        state.usage_updated(provider, "openai".into(), Some(&usage)).await;
+
+        let notices: Vec<(String, Option<String>)> =
+            sqlx::query_as("SELECT kind, subject_id FROM notifications WHERE user_id = $1")
+                .bind(user)
+                .fetch_all(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert_eq!(notices[0].0, "limit_reset");
+        assert!(notices[0].1.as_deref().is_some_and(|s| s.ends_with(&provider.to_string())));
     }
 }
 

@@ -10,6 +10,7 @@ pub mod dispatcher;
 pub mod email;
 pub mod expiry;
 pub mod in_app;
+pub mod limit_reset;
 pub mod ntfy_channel;
 pub mod prefs;
 pub mod producers;
