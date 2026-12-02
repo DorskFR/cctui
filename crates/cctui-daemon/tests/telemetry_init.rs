@@ -10,6 +10,7 @@ fn kill() -> AdapterCommand {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn export_starts_only_when_the_otel_env_configures_it() {
+    cctui_daemon::install_crypto_provider();
     let otel: Vec<String> =
         std::env::vars().map(|(key, _)| key).filter(|key| key.starts_with("OTEL_")).collect();
     // SAFETY: the only test of this binary; nothing else reads the environment.
