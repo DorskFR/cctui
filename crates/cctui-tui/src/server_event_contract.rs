@@ -17,7 +17,7 @@ use uuid::Uuid;
 use crate::app::Action;
 use crate::app::server_event::to_actions;
 
-const VARIANT_COUNT: usize = 41;
+const VARIANT_COUNT: usize = 42;
 
 fn uuid() -> Uuid {
     Uuid::nil()
@@ -293,6 +293,7 @@ fn fleet_samples() -> Vec<ServerEvent> {
         ServerEvent::Heartbeat {},
         ServerEvent::Resync { session_id: Some("s-1".to_owned()) },
         ServerEvent::PromptsReplayed { session_id: "s-1".to_owned() },
+        ServerEvent::PromptsSynced {},
     ]
 }
 
@@ -339,6 +340,7 @@ fn variant_name(event: &ServerEvent) -> &'static str {
         ServerEvent::Heartbeat { .. } => "heartbeat",
         ServerEvent::Resync { .. } => "resync",
         ServerEvent::PromptsReplayed { .. } => "prompts_replayed",
+        ServerEvent::PromptsSynced { .. } => "prompts_synced",
     }
 }
 

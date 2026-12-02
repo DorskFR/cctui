@@ -27,6 +27,7 @@ class FakeSocket {
 	accept() {
 		this.readyState = 1;
 		this.onopen?.();
+		this.deliver({ type: 'prompts_synced' });
 	}
 	deliver(obj: unknown) {
 		this.onmessage?.({ data: JSON.stringify(obj) });

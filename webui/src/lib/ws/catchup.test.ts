@@ -111,4 +111,44 @@ describe('StreamCatchUp', () => {
 		expect(h.delivered).toEqual([]);
 		expect(h.c.hold('s', ev(122))).toBe(false);
 	});
+
+	it('a gate opened before the attach holds live events and fetches only once attached', async () => {
+		const h = harness(100);
+		h.c.begin('s', false);
+		expect(h.host.fetchAfter).not.toHaveBeenCalled();
+		expect(h.c.hold('s', ev(103))).toBe(true);
+		h.c.attached('s');
+		h.c.attached('s');
+		expect(h.host.fetchAfter).toHaveBeenCalledTimes(1);
+		expect(h.host.fetchAfter).toHaveBeenCalledWith('s', 100);
+		h.resolve([ev(101), ev(102), ev(103)]);
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(seqs(h.delivered)).toEqual([101, 102, 103]);
+	});
+
+	it('an attach with no gate open fetches nothing', () => {
+		const h = harness(100);
+		h.c.attached('s');
+		expect(h.host.fetchAfter).not.toHaveBeenCalled();
+	});
+
+	it('a gate restarted while it waits for the attach keeps waiting', () => {
+		const h = harness(100);
+		h.c.begin('s', false);
+		h.c.begin('s');
+		expect(h.host.fetchAfter).not.toHaveBeenCalled();
+		h.c.attached('s');
+		expect(h.host.fetchAfter).toHaveBeenCalledTimes(1);
+	});
+
+	it('a gate never attached times out, releases what it held and recovers from the cursor', () => {
+		const h = harness(100);
+		h.c.begin('s', false);
+		h.c.hold('s', ev(105));
+		vi.advanceTimersByTime(1000);
+		expect(h.host.fetchAfter).not.toHaveBeenCalled();
+		expect(seqs(h.delivered)).toEqual([105]);
+		expect(h.host.recover).toHaveBeenCalledWith('s', 100);
+	});
 });

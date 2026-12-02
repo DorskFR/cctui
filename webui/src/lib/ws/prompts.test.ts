@@ -72,3 +72,52 @@ describe('LivePrompts replay', () => {
 		expect(prompts.pendingCount(SID)).toBe(1);
 	});
 });
+describe('LivePrompts connect sync', () => {
+	const synced: ServerEvent = { type: 'prompts_synced' };
+	const permFor = (sid: string, id: string) => ({ ...perm(id), session_id: sid }) as ServerEvent;
+
+	it('swaps every held session for the snapshot', () => {
+		const { prompts } = setup();
+		prompts.handleFrame(permFor('s2', 'stale'));
+		prompts.handleFrame({ type: 'plan_request', session_id: 's3', plan: 'P' });
+		prompts.beginSync();
+		prompts.handleFrame(permFor('s4', 'fresh'));
+		expect(prompts.pendingCount('s2')).toBe(1);
+		expect(prompts.pendingCount('s4')).toBe(0);
+		prompts.handleFrame(synced);
+		expect(prompts.pendingCount('s2')).toBe(0);
+		expect(prompts.pendingCount('s4')).toBe(1);
+		let plan: unknown = 'unset';
+		prompts.onPlan('s3', (p) => (plan = p));
+		expect(plan).toBeNull();
+	});
+
+	it('leaves a session in its own replay to that replay', () => {
+		const { prompts } = setup();
+		prompts.handleFrame(perm('a'));
+		prompts.beginSync();
+		prompts.beginReplay(SID);
+		prompts.handleFrame(synced);
+		expect(prompts.pendingCount(SID)).toBe(1);
+	});
+
+	it('passes frames that are not prompts straight through', () => {
+		const { prompts } = setup();
+		prompts.beginSync();
+		const actions: ServerEvent = { type: 'user_actions', session_id: 's2', actions: [] };
+		expect(prompts.handleFrame(actions)).toBe(true);
+		expect(prompts.handleFrame({ type: 'heartbeat' })).toBe(false);
+	});
+
+	it('only adds what it staged when prompts_synced never comes', () => {
+		const { prompts } = setup();
+		prompts.handleFrame(permFor('s2', 'old'));
+		prompts.beginSync();
+		prompts.handleFrame(permFor('s2', 'new'));
+		vi.advanceTimersByTime(REPLAY_TIMEOUT_MS);
+		expect(prompts.pendingCount('s2')).toBe(2);
+		prompts.handleFrame(synced);
+		expect(prompts.pendingCount('s2')).toBe(2);
+	});
+});
+
