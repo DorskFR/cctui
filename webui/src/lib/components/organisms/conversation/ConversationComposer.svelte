@@ -48,7 +48,7 @@
 	import type { ScrollController } from './scroll.svelte';
 	import { m } from '#lib/paraglide/messages.js';
 	import { settings } from '#lib/settings.svelte.ts';
-	import { launchFollowup, routeEnter, showColdOffer } from '#lib/followup.ts';
+	import { followupStart, launchFollowup, routeEnter, showColdOffer } from '#lib/followup.ts';
 	import { hasFeature } from '#lib/features.svelte.ts';
 	import { composerClearance } from '#lib/composerClearance.ts';
 
@@ -84,7 +84,7 @@
 		onNewFromScript: () => void;
 		onFork?: () => void;
 		onResume?: () => void;
-		onFollowup?: (instruction?: string) => void;
+		onFollowup?: (instruction?: string, files?: File[]) => void;
 		/** The server took a follow-up of this session. */
 		onfollowupstarted?: (res: FollowupResponse, instruction: string, reason: FollowupReason) => void;
 		/** Tile chrome: one line of input until it takes focus. */
@@ -259,7 +259,11 @@
 			showColdOffer(settings.followupWhenCold, cache.cold, coldOfferDismissed === session.id)
 	);
 	function followup() {
-		onFollowup?.(input.trim() || undefined);
+		if (followupStart(att.files, att.uploading || att.images.pending.length > 0) === 'blocked') {
+			toasts.error(m.followup_attach_busy());
+			return;
+		}
+		onFollowup?.(input.trim() || undefined, att.files.length ? [...att.files] : undefined);
 	}
 	function submit() {
 		if (route === 'launch') void launch();
@@ -280,9 +284,8 @@
 	 *  can come back through `restoreDraft`. */
 	async function launch() {
 		const text = input.trim();
-		if (launching || archived || !text || att.uploading || att.images.pending.length) return;
-		// Staged files belong to this session's upload dir: the modal path keeps them.
-		if (att.files.length) {
+		if (launching || archived || !text) return;
+		if (followupStart(att.files, att.uploading || att.images.pending.length > 0) !== 'launch') {
 			followup();
 			return;
 		}

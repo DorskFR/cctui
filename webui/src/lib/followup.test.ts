@@ -9,6 +9,7 @@ import {
 	followupName,
 	followupPrefill,
 	followupPrompt,
+	followupStart,
 	launchFollowup,
 	migrateFollowupWhenCold,
 	nestsUnderParent,
@@ -16,6 +17,7 @@ import {
 	resolveFollowupWhenCold,
 	routeEnter,
 	showColdOffer,
+	takeFollowupFiles,
 	type FollowupWhenCold,
 	type PostFollowup
 } from './followup';
@@ -238,6 +240,37 @@ describe('followupPrefill', () => {
 	it('prefills the bumped custom label', () => {
 		const custom = { ...session, name: 'deploy fix 2', metadata: { name_source: 'user' } } as SessionListItem;
 		expect(followupPrefill(custom, 'brief').name).toBe('deploy fix 3');
+	});
+	it('hands the staged files to the spawn form once, with their tokens in the prompt', () => {
+		const shot = new File(['png'], 'shot.png', { type: 'image/png' });
+		const notes = new File(['md'], 'notes.md');
+		const p = followupPrefill(session, 'brief', { instruction: '[shot.png] why?', files: [shot, notes] });
+		expect(p.prompt).toContain('[shot.png] why?');
+		expect(takeFollowupFiles('s1')).toEqual([shot, notes]);
+		expect(takeFollowupFiles('s1')).toEqual([]);
+	});
+
+	it('drops files an earlier prefill of the same session left unclaimed', () => {
+		followupPrefill(session, 'brief', { files: [new File(['x'], 'old.txt')] });
+		followupPrefill(session, 'brief', { instruction: 'no files now' });
+		expect(takeFollowupFiles('s1')).toEqual([]);
+	});
+});
+
+describe('followupStart', () => {
+	const file = new File(['x'], 'a.png', { type: 'image/png' });
+
+	it('launches directly with no staged files', () => {
+		expect(followupStart([], false)).toBe('launch');
+	});
+
+	it('routes staged files through the spawn form so they upload into the new session', () => {
+		expect(followupStart([file], false)).toBe('form');
+	});
+
+	it('waits while attachments are still uploading or compressing', () => {
+		expect(followupStart([file], true)).toBe('blocked');
+		expect(followupStart([], true)).toBe('blocked');
 	});
 });
 

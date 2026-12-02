@@ -29,7 +29,7 @@ import {
 import { recordProfileUse, PROFILE_USES } from '#lib/spawnMemory.ts';
 import { attachmentStore } from '#lib/attachmentStore.ts';
 import { PromptAttachments } from '#lib/promptAttachments.svelte.ts';
-import { BRIEF_FILE_NAME, FOLLOWUP_RELATION } from '#lib/followup.ts';
+import { BRIEF_FILE_NAME, FOLLOWUP_RELATION, takeFollowupFiles } from '#lib/followup.ts';
 import { settings } from '#lib/settings.svelte.ts';
 import { m } from '#lib/paraglide/messages.js';
 import type { EnvRow, Form, SpawnPrefill, Target } from './types';
@@ -173,6 +173,8 @@ export class SpawnForm {
 	private autosaveSnapshot: string | null = null;
 	readonly followupParent: string | null;
 	private readonly followupFile: string;
+	/** Files the source session's composer had staged for this follow-up. */
+	private readonly carried: File[];
 
 	machineList = $derived(this.machines.data ?? []);
 	dispatcherIds = $derived(this.dispatchers.data ?? []);
@@ -284,6 +286,7 @@ export class SpawnForm {
 		this.followupParent =
 			prefill?.relation === FOLLOWUP_RELATION ? (prefill.parent_session_id ?? null) : null;
 		this.followupFile = this.followupParent ? (prefill?.followup_file ?? '') : '';
+		this.carried = this.followupParent ? takeFollowupFiles(this.followupParent) : [];
 		this.archiveSource =
 			prefill?.archive_source === '1' || drafts.get(FOLLOWUP_ARCHIVE_SOURCE) === '1';
 		this.effects();
@@ -432,7 +435,7 @@ export class SpawnForm {
 
 	private restoreFiles() {
 		let live = true;
-		void this.att.restore(this.loadKey, (files) => this.withFollowupBrief(files)).then((ok) => {
+		void this.att.restore(this.loadKey, (files) => this.withFollowupFiles(files)).then((ok) => {
 			if (!live || !ok) return;
 			this.filesRestored = true;
 			if (this.loadKey !== this.slotKey) void attachmentStore.clear(this.loadKey);
@@ -442,9 +445,19 @@ export class SpawnForm {
 		};
 	}
 
-	private withFollowupBrief(files: File[]): File[] {
-		if (!this.followupFile || files.some((f) => f.name === BRIEF_FILE_NAME)) return files;
-		return [...files, new File([this.followupFile], BRIEF_FILE_NAME, { type: 'text/markdown' })];
+	private withFollowupFiles(files: File[]): File[] {
+		const names = new Set(files.map((f) => f.name));
+		const out = [...files, ...this.carried.filter((f) => !names.has(f.name))];
+		if (!this.followupFile || names.has(BRIEF_FILE_NAME)) return out;
+		return [...out, new File([this.followupFile], BRIEF_FILE_NAME, { type: 'text/markdown' })];
+	}
+
+	/** Carried files the prompt still names that this launch would not upload. */
+	droppedCarried(): string[] {
+		const shipped = new Set((this.target === 'machine' ? this.uploadFiles : []).map((f) => f.name));
+		return this.carried
+			.map((f) => f.name)
+			.filter((n) => !shipped.has(n) && this.form.prompt.includes(`[${n}]`));
 	}
 
 	cancelAutosave() {
@@ -544,6 +557,11 @@ export class SpawnForm {
 
 	submit = async () => {
 		if (!this.valid || this.busy) return;
+		const dropped = this.droppedCarried();
+		if (dropped.length) {
+			toasts.error(m.followup_attach_dropped({ names: dropped.join(', ') }));
+			return;
+		}
 		this.busy = true;
 		promptHistory.push(this.form.prompt);
 		try {

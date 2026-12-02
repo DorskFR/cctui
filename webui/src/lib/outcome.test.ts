@@ -2,7 +2,15 @@ import { describe, expect, it } from 'vitest';
 import type { SessionListItem } from '@bindings/SessionListItem';
 import type { SessionOutcome } from '@bindings/SessionOutcome';
 import { groupOf } from '../routes/sessions/sessions.logic';
-import { freshResults, outcomeBucket, outcomeHeadline } from './outcome';
+import {
+	OUTCOME_VIEW_KEY,
+	bodyInLastReply,
+	freshResults,
+	outcomeBucket,
+	outcomeHeadline,
+	outcomeView,
+	setOutcomeView
+} from './outcome';
 
 function outcome(over: Partial<SessionOutcome> = {}): SessionOutcome {
 	return {
@@ -71,5 +79,84 @@ describe('outcome headline and completion alerts', () => {
 		expect(freshResults(seen, [done, quiet])).toEqual([]);
 		const again = session({ id: 'a', latest_outcome: outcome({ id: 'o-a2' }) });
 		expect(freshResults(seen, [again]).map((s) => s.id)).toEqual(['a']);
+	});
+});
+
+function memoryStorage(): Storage {
+	const map = new Map<string, string>();
+	return {
+		get length() {
+			return map.size;
+		},
+		clear: () => map.clear(),
+		getItem: (k) => map.get(k) ?? null,
+		key: (i) => [...map.keys()][i] ?? null,
+		removeItem: (k) => void map.delete(k),
+		setItem: (k, v) => void map.set(k, v)
+	};
+}
+
+describe('outcome strip view state', () => {
+	it('starts collapsed', () => {
+		expect(outcomeView('s-1', 'o-1', memoryStorage())).toBe('collapsed');
+	});
+
+	it('remembers expanded and dismissed per session', () => {
+		const store = memoryStorage();
+		setOutcomeView('s-1', 'o-1', 'dismissed', store);
+		setOutcomeView('s-2', 'o-2', 'expanded', store);
+		expect(outcomeView('s-1', 'o-1', store)).toBe('dismissed');
+		expect(outcomeView('s-2', 'o-2', store)).toBe('expanded');
+		expect(outcomeView('s-3', 'o-3', store)).toBe('collapsed');
+	});
+
+	it('shows a newer outcome of a dismissed session again, collapsed', () => {
+		const store = memoryStorage();
+		setOutcomeView('s-1', 'o-1', 'dismissed', store);
+		expect(outcomeView('s-1', 'o-2', store)).toBe('collapsed');
+	});
+
+	it('keeps only the newest sessions', () => {
+		const store = memoryStorage();
+		for (let i = 0; i < 205; i++) setOutcomeView(`s-${i}`, 'o', 'dismissed', store);
+		setOutcomeView('s-0', 'o', 'expanded', store);
+		const kept = Object.keys(JSON.parse(store.getItem(OUTCOME_VIEW_KEY) ?? '{}'));
+		expect(kept).toHaveLength(200);
+		expect(kept).not.toContain('s-1');
+		expect(kept.at(-1)).toBe('s-0');
+	});
+
+	it('survives a corrupt record', () => {
+		const store = memoryStorage();
+		store.setItem(OUTCOME_VIEW_KEY, '{not json');
+		expect(outcomeView('s-1', 'o-1', store)).toBe('collapsed');
+		setOutcomeView('s-1', 'o-1', 'dismissed', store);
+		expect(outcomeView('s-1', 'o-1', store)).toBe('dismissed');
+	});
+});
+
+describe('bodyInLastReply', () => {
+	const body = 'All checks pass.\n\n- PR opened\n- CI green';
+
+	it('matches the newest reply carrying the body, ignoring markdown and spacing', () => {
+		const lines = [
+			{ role: 'user', text: 'go' },
+			{ role: 'assistant', text: 'Done. **All checks pass.**\n\n* PR opened\n* CI green\n\nresult: ok' },
+			{ role: 'tool', text: 'ls' }
+		];
+		expect(bodyInLastReply(body, lines)).toBe(true);
+	});
+
+	it('only looks at the newest reply', () => {
+		const lines = [
+			{ role: 'assistant', text: body },
+			{ role: 'assistant', text: 'Something else entirely.' }
+		];
+		expect(bodyInLastReply(body, lines)).toBe(false);
+	});
+
+	it('is false without a body or a reply', () => {
+		expect(bodyInLastReply(null, [{ role: 'assistant', text: 'x' }])).toBe(false);
+		expect(bodyInLastReply(body, [{ role: 'user', text: body }])).toBe(false);
 	});
 });

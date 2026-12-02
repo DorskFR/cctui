@@ -516,7 +516,11 @@ export class SessionsPage {
     this.openSession = null;
     this.openSpawn(scriptPrefill(s));
   };
-  followUp = async (s: SessionListItem, instruction?: string) => {
+  followUp = async (
+    s: SessionListItem,
+    instruction?: string,
+    files?: File[],
+  ) => {
     try {
       const brief = await this.#d.api.brief(s.id, BRIEF_FETCH_MAX_BYTES, {
         chain: true,
@@ -526,7 +530,7 @@ export class SessionsPage {
       const archiveSource =
         this.#d.store.get(FOLLOWUP_ARCHIVE_SOURCE) !== "0";
       this.openSpawn(
-        followupPrefill(s, brief, { instruction, archiveSource }),
+        followupPrefill(s, brief, { instruction, archiveSource, files }),
       );
     } catch (e) {
       this.#d.toasts.error(m.followup_brief_failed({ error: errMessage(e) }));
