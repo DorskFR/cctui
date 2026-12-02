@@ -31,6 +31,7 @@ const TEMP_TABLES: &[&str] = &[
     "CREATE TEMP TABLE dispatch_policies (LIKE public.dispatch_policies INCLUDING ALL)",
     "CREATE TEMP TABLE dispatch_policy_uses (LIKE public.dispatch_policy_uses INCLUDING ALL)",
     "CREATE TEMP TABLE dispatch_handles (LIKE public.dispatch_handles INCLUDING ALL)",
+    "CREATE TEMP TABLE dispatch_pending (LIKE public.dispatch_pending INCLUDING ALL)",
     "CREATE TEMP TABLE dispatch_records (LIKE public.dispatch_records INCLUDING ALL)",
     "CREATE TEMP TABLE session_tokens (LIKE public.session_tokens INCLUDING ALL)",
     "CREATE TEMP TABLE account_tool_policies (LIKE public.account_tool_policies INCLUDING ALL)",
@@ -795,4 +796,307 @@ async fn an_outcome_revives_a_superseded_callback_but_never_replaces_a_death_ver
     assert_eq!(queued_callback(pool, "superseded").await["outcome"]["headline"], "ok");
     assert!(!queue_outcome(pool, "dead-worker", &outcome).await.unwrap());
     assert!(!queue_outcome(pool, "never-dispatched", &outcome).await.unwrap());
+}
+
+/// A dispatcher reached under a tracked request id whose answer is scripted:
+/// `None` loses the ack, as a connection dropped before the reply.
+struct ScriptedAck {
+    sent: Arc<Mutex<Vec<Uuid>>>,
+    answer: fn() -> Option<Result<&'static str, &'static str>>,
+}
+
+#[async_trait::async_trait]
+impl cctui_server_dispatch::dispatchers::Dispatcher for ScriptedAck {
+    fn id(&self) -> &'static str {
+        "scripted"
+    }
+
+    async fn dispatch(
+        &self,
+        spec: &cctui_server_dispatch::dispatchers::DispatchSpec<'_>,
+    ) -> Result<cctui_server_dispatch::dispatchers::DispatchHandle, DispatchError> {
+        self.dispatch_tracked(spec, Uuid::new_v4()).await
+    }
+
+    async fn dispatch_tracked(
+        &self,
+        _spec: &cctui_server_dispatch::dispatchers::DispatchSpec<'_>,
+        request_id: Uuid,
+    ) -> Result<cctui_server_dispatch::dispatchers::DispatchHandle, DispatchError> {
+        self.sent.lock().unwrap().push(request_id);
+        match (self.answer)() {
+            None => Err(DispatchError::Unconfirmed("the reply was lost".into())),
+            Some(Ok(handle)) => Ok(cctui_server_dispatch::dispatchers::DispatchHandle {
+                handle: handle.into(),
+                namespace: None,
+                status: None,
+                queue_position: None,
+                exposure: None,
+            }),
+            Some(Err(e)) => Err(DispatchError::Backend(e.into())),
+        }
+    }
+}
+
+use cctui_server_dispatch::dispatchers::DispatchError;
+
+fn scripted(
+    f: &mut Fixture,
+    answer: fn() -> Option<Result<&'static str, &'static str>>,
+) -> Arc<Mutex<Vec<Uuid>>> {
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let registry = std::mem::replace(&mut f.host.dispatchers, Registry::new());
+    f.host.dispatchers = registry.with(Arc::new(ScriptedAck { sent: sent.clone(), answer }));
+    sent
+}
+
+fn scripted_request(session: &str) -> DispatchRequest {
+    let mut request = Fixture::request(json!({"prompt_file": "review"}));
+    request.dispatcher = "scripted".into();
+    request.session_id = Some(session.into());
+    request
+}
+
+fn dispatch_reply(
+    request_id: Uuid,
+    session_id: &str,
+    error: Option<&str>,
+) -> cctui_proto::ws::DispatcherFrameUp {
+    cctui_proto::ws::DispatcherFrameUp::DispatchResult {
+        request_id,
+        session_id: session_id.into(),
+        handle: if error.is_some() { String::new() } else { format!("jobs/{session_id}") },
+        namespace: Some("cctui".into()),
+        status: error.is_none().then(|| "queued".into()),
+        queue_position: None,
+        exposure: None,
+        error: error.map(Into::into),
+    }
+}
+
+async fn record_outcome(pool: &PgPool, session_id: &str) -> (String, bool) {
+    sqlx::query_as("SELECT outcome, queued FROM dispatch_records WHERE session_id = $1")
+        .bind(session_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// The pending row an enrolled dispatcher `sent_to` leaves when its ack is lost.
+async fn sent_to(pool: &PgPool, request_id: Uuid, dispatcher: Uuid) {
+    sqlx::query("UPDATE dispatch_pending SET dispatcher_id = $2 WHERE request_id = $1")
+        .bind(request_id)
+        .bind(dispatcher)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_dispatch_whose_ack_is_lost_is_reconciled_once_on_dispatcher_reconnect() {
+    use cctui_server_dispatch::dispatch::{
+        DispatchEvent, Reconciled, reconcile_unconfirmed, reconciled_notice,
+    };
+    let Some(mut f) = Fixture::new(StatusCode::OK, json!({})).await else { return };
+    let sent = scripted(&mut f, || None);
+    let refused =
+        execute_dispatch(&f.host, &f.ctx, scripted_request("lost-ack")).await.unwrap_err();
+    assert_eq!(refused.0, StatusCode::GATEWAY_TIMEOUT);
+    let request_id = sent.lock().unwrap()[0];
+    let pool = &f.host.pool;
+    assert_eq!(count(pool, "SELECT count(*) FROM dispatch_pending").await, 1);
+    assert_eq!(count(pool, "SELECT count(*) FROM dispatch_handles").await, 0);
+    assert_eq!(record_outcome(pool, "lost-ack").await, ("pending".to_owned(), false));
+
+    let (dispatcher, impostor) = (Uuid::new_v4(), Uuid::new_v4());
+    let replay = dispatch_reply(request_id, "lost-ack", None);
+    assert_eq!(
+        reconcile_unconfirmed(pool, dispatcher, &replay).await.unwrap(),
+        Reconciled::Foreign,
+        "no enrolled dispatcher may settle a dispatch sent over HTTP"
+    );
+    sent_to(pool, request_id, dispatcher).await;
+    assert_eq!(
+        reconcile_unconfirmed(pool, dispatcher, &dispatch_reply(request_id, "other", None))
+            .await
+            .unwrap(),
+        Reconciled::Foreign
+    );
+    assert_eq!(
+        reconcile_unconfirmed(pool, dispatcher, &replay).await.unwrap(),
+        Reconciled::Forwarded { dispatcher: "scripted".into() }
+    );
+    assert_eq!(
+        reconcile_unconfirmed(pool, dispatcher, &replay).await.unwrap(),
+        Reconciled::Unknown,
+        "a second replay of the same reply settles nothing"
+    );
+    assert_eq!(reconcile_unconfirmed(pool, impostor, &replay).await.unwrap(), Reconciled::Unknown);
+
+    assert_eq!(sent.lock().unwrap().len(), 1, "reconciling never dispatches again");
+    assert_eq!(count(pool, "SELECT count(*) FROM dispatch_pending").await, 0);
+    let handle: (String, Option<String>) = sqlx::query_as(
+        "SELECT handle, namespace FROM dispatch_handles WHERE session_id = 'lost-ack'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(handle, ("jobs/lost-ack".to_owned(), Some("cctui".to_owned())));
+    assert_eq!(record_outcome(pool, "lost-ack").await, ("forwarded".to_owned(), true));
+
+    let notice = reconciled_notice("scripted", &replay).expect("a confirmed reply is announced");
+    assert_eq!(notice.event, DispatchEvent::Forwarded, "the live path's forwarded notice");
+    assert_eq!(notice.title, "Dispatch forwarded → scripted");
+    assert_eq!((notice.session_id.as_str(), notice.owner), ("lost-ack", None));
+    assert!(notice.message.contains("handle: jobs/lost-ack"), "{}", notice.message);
+    let failed = dispatch_reply(request_id, "lost-ack", Some("image pull failed"));
+    assert!(reconciled_notice("scripted", &failed).is_none());
+}
+
+#[tokio::test]
+async fn a_reply_from_another_dispatcher_is_refused_and_leaves_the_dispatch_pending() {
+    use cctui_server_dispatch::dispatch::{Reconciled, reconcile_unconfirmed};
+    let Some(mut f) = Fixture::new(StatusCode::OK, json!({})).await else { return };
+    let sent = scripted(&mut f, || None);
+    let unconfirmed =
+        execute_dispatch(&f.host, &f.ctx, scripted_request("foreign")).await.unwrap_err();
+    assert_eq!(unconfirmed.0, StatusCode::GATEWAY_TIMEOUT);
+    let request_id = sent.lock().unwrap()[0];
+    let pool = &f.host.pool;
+    let (dispatcher, impostor) = (Uuid::new_v4(), Uuid::new_v4());
+    sent_to(pool, request_id, dispatcher).await;
+
+    for reply in [
+        dispatch_reply(request_id, "foreign", None),
+        dispatch_reply(request_id, "foreign", Some("forged failure")),
+    ] {
+        assert_eq!(
+            reconcile_unconfirmed(pool, impostor, &reply).await.unwrap(),
+            Reconciled::Foreign
+        );
+    }
+    assert_eq!(count(pool, "SELECT count(*) FROM dispatch_pending").await, 1, "still pending");
+    assert_eq!(count(pool, "SELECT count(*) FROM dispatch_handles").await, 0);
+    assert_eq!(record_outcome(pool, "foreign").await.0, "pending");
+
+    let genuine = dispatch_reply(request_id, "foreign", None);
+    assert_eq!(
+        reconcile_unconfirmed(pool, dispatcher, &genuine).await.unwrap(),
+        Reconciled::Forwarded { dispatcher: "scripted".into() }
+    );
+}
+
+#[tokio::test]
+async fn an_enrolled_dispatch_is_pending_under_its_dispatcher_until_confirmed() {
+    use cctui_proto::ws::{DispatcherFrameDown, DispatcherFrameUp};
+    let Some(f) = Fixture::new(StatusCode::OK, json!({})).await else { return };
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO dispatchers (id, user_id, name, kind) \
+         VALUES ($1, $2, 'enrolled', 'kubernetes')",
+    )
+    .bind(id)
+    .bind(f.ctx.user_id)
+    .execute(&f.host.pool)
+    .await
+    .unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<DispatcherFrameDown>(8);
+    f.host.bus.register_dispatcher(id, tx);
+    let (bus, pool) = (f.host.bus.clone(), f.host.pool.clone());
+    let fake = tokio::spawn(async move {
+        let Some(DispatcherFrameDown::Dispatch { request_id, spec }) = rx.recv().await else {
+            panic!("expected a Dispatch frame");
+        };
+        let pending: (String, Option<Uuid>) = sqlx::query_as(
+            "SELECT session_id, dispatcher_id FROM dispatch_pending WHERE request_id = $1",
+        )
+        .bind(request_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let reply = DispatcherFrameUp::DispatchResult {
+            request_id,
+            handle: "jobs/enrolled".into(),
+            session_id: spec.session_id,
+            namespace: None,
+            status: Some("dispatched".into()),
+            queue_position: None,
+            exposure: None,
+            error: None,
+        };
+        assert!(bus.resolve_dispatcher_reply(request_id, reply));
+        pending
+    });
+    let mut request = Fixture::request(json!({"prompt_file": "review"}));
+    request.dispatcher = "enrolled".into();
+    let (status, reply) = execute_dispatch(&f.host, &f.ctx, request).await.unwrap();
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(fake.await.unwrap(), (reply.0.session_id, Some(id)));
+    assert_eq!(count(&f.host.pool, "SELECT count(*) FROM dispatch_pending").await, 0);
+}
+
+#[tokio::test]
+async fn a_confirmed_dispatch_clears_its_pending_handle_and_is_not_replayed() {
+    use cctui_server_dispatch::dispatch::{Reconciled, reconcile_unconfirmed};
+    let Some(mut f) = Fixture::new(StatusCode::OK, json!({})).await else { return };
+    let sent = scripted(&mut f, || Some(Ok("jobs/confirmed")));
+    let (status, _) =
+        execute_dispatch(&f.host, &f.ctx, scripted_request("confirmed")).await.unwrap();
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let pool = &f.host.pool;
+    assert_eq!(count(pool, "SELECT count(*) FROM dispatch_pending").await, 0);
+
+    let request_id = sent.lock().unwrap()[0];
+    let late = dispatch_reply(request_id, "confirmed", Some("a stale failure"));
+    assert_eq!(
+        reconcile_unconfirmed(pool, Uuid::new_v4(), &late).await.unwrap(),
+        Reconciled::Unknown
+    );
+    let handle: String =
+        sqlx::query_scalar("SELECT handle FROM dispatch_handles WHERE session_id = 'confirmed'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(handle, "jobs/confirmed");
+    assert_eq!(record_outcome(pool, "confirmed").await.0, "forwarded");
+}
+
+#[tokio::test]
+async fn a_failed_dispatch_or_a_refused_replay_clears_the_pending_handle() {
+    use cctui_server_dispatch::dispatch::{Reconciled, reconcile_unconfirmed};
+    let Some(mut f) = Fixture::new(StatusCode::OK, json!({})).await else { return };
+    scripted(&mut f, || Some(Err("no capacity")));
+    let refused = execute_dispatch(&f.host, &f.ctx, scripted_request("failed")).await.unwrap_err();
+    assert_eq!(refused.0, StatusCode::BAD_GATEWAY);
+    let pool = &f.host.pool.clone();
+    assert_eq!(count(pool, "SELECT count(*) FROM dispatch_pending").await, 0);
+
+    let sent = scripted(&mut f, || None);
+    let unconfirmed =
+        execute_dispatch(&f.host, &f.ctx, scripted_request("refused-late")).await.unwrap_err();
+    assert_eq!(unconfirmed.0, StatusCode::GATEWAY_TIMEOUT);
+    let request_id = sent.lock().unwrap()[0];
+    let dispatcher = Uuid::new_v4();
+    sent_to(pool, request_id, dispatcher).await;
+    sqlx::query("INSERT INTO dispatch_policy_uses (session_id, user_id) VALUES ($1, $2)")
+        .bind("refused-late")
+        .bind(f.ctx.user_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    let replay = dispatch_reply(request_id, "refused-late", Some("image pull failed"));
+    assert_eq!(
+        reconcile_unconfirmed(pool, dispatcher, &replay).await.unwrap(),
+        Reconciled::Refused
+    );
+    assert_eq!(count(pool, "SELECT count(*) FROM dispatch_pending").await, 0);
+    assert_eq!(count(pool, "SELECT count(*) FROM dispatch_handles").await, 0);
+    assert_eq!(count(pool, "SELECT count(*) FROM dispatch_policy_uses").await, 0, "refunded");
+    let detail: (String, Option<String>) = sqlx::query_as(
+        "SELECT outcome, detail FROM dispatch_records WHERE session_id = 'refused-late'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(detail, ("refused".to_owned(), Some("image pull failed".to_owned())));
 }

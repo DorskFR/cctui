@@ -96,6 +96,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "dispatch_policy_identities",
         sql: include_str!("../../schema/core/0018_dispatch_policy_identities.sql"),
     },
+    Migration {
+        version: 19,
+        name: "dispatch_pending",
+        sql: include_str!("../../schema/core/0019_dispatch_pending.sql"),
+    },
 ];
 
 const LEGACY_LAST: &str = include_str!("../../../../migrations/191_file_blobs.up.sql");

@@ -41,6 +41,14 @@ pub trait DispatcherContext: DispatchCore {
         &self,
         id: Uuid,
     ) -> impl std::future::Future<Output = ()> + Send;
+    /// A dispatch reported unconfirmed was placed after all: emit `notice` and
+    /// supersede the unconfirmed notice. Hosts without notifications ignore it.
+    fn dispatch_reconciled(
+        &self,
+        _notice: crate::dispatch::DispatchNotification,
+    ) -> impl std::future::Future<Output = ()> + Send {
+        async {}
+    }
 }
 
 /// Evict a dispatcher whose WS yields no frame of any kind — data, ping, or pong
@@ -495,7 +503,11 @@ async fn handle(socket: WebSocket, state: impl DispatcherContext, dispatcher_id:
     outbound.abort();
 }
 
-async fn process_frame(state: &impl DispatchCore, dispatcher_id: Uuid, frame: DispatcherFrameUp) {
+async fn process_frame(
+    state: &impl DispatcherContext,
+    dispatcher_id: Uuid,
+    frame: DispatcherFrameUp,
+) {
     // collapsible_match's suggested guard would move `frame` out of the scrutinee.
     #[allow(clippy::collapsible_match)]
     match frame {
@@ -527,11 +539,15 @@ async fn process_frame(state: &impl DispatchCore, dispatcher_id: Uuid, frame: Di
                 tracing::warn!(%dispatcher_id, %err, "dispatcher features not recorded");
             }
         }
-        // Every reply carries the request_id the dispatch path is awaiting; fire
-        // the matching oneshot parked in the bus. An unknown id means the route
-        // already timed out.
-        DispatcherFrameUp::DispatchResult { request_id, .. }
-        | DispatcherFrameUp::StatusResult { request_id, .. }
+        // A dispatch reply nobody awaits any more is late or replayed after a
+        // reconnect: it settles its pending dispatch instead of being dropped.
+        DispatcherFrameUp::DispatchResult { request_id, .. } => {
+            let reply = frame.clone();
+            if !state.bus().resolve_dispatcher_reply(request_id, frame) {
+                reconcile_reply(state, dispatcher_id, &reply).await;
+            }
+        }
+        DispatcherFrameUp::StatusResult { request_id, .. }
         | DispatcherFrameUp::CancelResult { request_id, .. }
         | DispatcherFrameUp::DedupCheckResult { request_id, .. } => {
             if !state.bus().resolve_dispatcher_reply(request_id, frame) {
@@ -540,6 +556,34 @@ async fn process_frame(state: &impl DispatchCore, dispatcher_id: Uuid, frame: Di
         }
         // Future #[non_exhaustive] variants are no-ops.
         _ => {}
+    }
+}
+
+async fn reconcile_reply(
+    state: &impl DispatcherContext,
+    dispatcher_id: Uuid,
+    frame: &DispatcherFrameUp,
+) {
+    use crate::dispatch::{Reconciled, reconcile_unconfirmed, reconciled_notice};
+    match reconcile_unconfirmed(state.pool(), dispatcher_id, frame).await {
+        Ok(Reconciled::Unknown) => {
+            tracing::debug!(%dispatcher_id, "dispatch reply for an already settled request");
+        }
+        Ok(Reconciled::Foreign) => {
+            tracing::warn!(%dispatcher_id, "dispatch reply for a dispatch sent elsewhere refused");
+        }
+        Ok(Reconciled::Forwarded { dispatcher }) => {
+            tracing::info!(%dispatcher_id, "unconfirmed dispatch reconciled as forwarded");
+            if let Some(notice) = reconciled_notice(&dispatcher, frame) {
+                state.dispatch_reconciled(notice).await;
+            }
+        }
+        Ok(Reconciled::Refused) => {
+            tracing::info!(%dispatcher_id, "unconfirmed dispatch reconciled as refused");
+        }
+        Err(err) => {
+            tracing::warn!(%dispatcher_id, %err, "unconfirmed dispatch not reconciled");
+        }
     }
 }
 

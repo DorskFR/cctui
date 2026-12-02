@@ -70,6 +70,16 @@ pub trait Dispatcher: Send + Sync {
     /// The returned handle is opaque and persisted beside the session row.
     async fn dispatch(&self, spec: &DispatchSpec<'_>) -> Result<DispatchHandle, DispatchError>;
 
+    /// [`Self::dispatch`] sent under `request_id`, the key a late or replayed
+    /// reply is reconciled by.
+    async fn dispatch_tracked(
+        &self,
+        spec: &DispatchSpec<'_>,
+        _request_id: uuid::Uuid,
+    ) -> Result<DispatchHandle, DispatchError> {
+        self.dispatch(spec).await
+    }
+
     #[allow(dead_code)]
     async fn status(&self, handle: &str) -> Result<HandleStatus, DispatchError> {
         Err(DispatchError::Unsupported(format!("status({handle})")))

@@ -77,6 +77,22 @@ impl cctui_server_dispatch::targets::dispatcher::DispatcherContext for AppState 
         )
         .await;
     }
+    async fn dispatch_reconciled(&self, notice: DispatchNotification) {
+        let owner = match notice.owner {
+            Some(owner) => Some(owner),
+            None => cctui_server_notify::notify::instance_owner(&self.pool).await,
+        };
+        let session_id = notice.session_id.clone();
+        DispatchContext::notify(self, notice);
+        if let Some(owner) = owner {
+            cctui_server_dispatch::hooks::DispatchNotify::resolve_notices(
+                self,
+                owner,
+                &[session_id],
+            )
+            .await;
+        }
+    }
 }
 
 impl cctui_server_dispatch::targets::manifest::DistributionContext for AppState {
