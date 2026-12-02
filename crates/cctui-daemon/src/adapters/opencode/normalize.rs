@@ -52,7 +52,12 @@ pub fn part_payloads(part: &Part, role: &str) -> Vec<(Kind, Value)> {
             if text.trim().is_empty() {
                 return Vec::new();
             }
-            vec![(Kind::Message, text_payload(role, text, message_id.as_deref(), id))]
+            let payload = text_payload(role, text, message_id.as_deref(), id);
+            let degraded = (role != "user")
+                .then(|| super::super::degenerate::elide(text))
+                .flatten()
+                .map(|elided| (Kind::Message, elided.notice_payload(message_id.as_deref())));
+            std::iter::once((Kind::Message, payload)).chain(degraded).collect()
         }
         Part::Reasoning { text, message_id, .. } => {
             if text.trim().is_empty() {
@@ -96,6 +101,16 @@ pub(super) fn text_payload(
             "text": text,
             "meta": false,
             "line_id": part_id,
+        });
+    }
+    if let Some(elided) = super::super::degenerate::elide(text) {
+        return json!({
+            "type": "text",
+            "content": elided.text,
+            "role": "assistant",
+            "text": elided.text,
+            "message_id": message_id,
+            "degraded": true,
         });
     }
     json!({
@@ -492,6 +507,32 @@ mod tests {
         assert_eq!(p["role"], "assistant");
         assert_eq!(p["text"], "hello");
         assert_eq!(p["message_id"], "msg_1");
+    }
+
+    #[test]
+    fn a_looping_tag_part_is_elided_and_flagged_degraded() {
+        let text = format!("Done.\n{}", "</function>\n".repeat(300));
+        let got = part_payloads(&text_part(&text, Some(2)), "assistant");
+        assert_eq!(got.len(), 2, "the elided row and a degraded notice: {got:?}");
+        let (_, row) = &got[0];
+        assert_eq!(row["text"], "Done.\n\n… 300 repeated lines elided");
+        assert_eq!(row["content"], row["text"]);
+        assert_eq!(row["degraded"], true);
+        let (kind, notice) = &got[1];
+        assert_eq!(*kind, Kind::Message);
+        assert_eq!(notice["meta"], true);
+        assert_eq!(notice["degraded"], true);
+        assert_eq!(notice["message_id"], "msg_1");
+        assert!(notice["text"].as_str().unwrap().contains("300 repeated lines elided"));
+    }
+
+    #[test]
+    fn normal_assistant_text_with_a_few_tags_is_untouched() {
+        let text = "Use `<function_calls>` like:\n<invoke name=\"x\">\n</invoke>\nok";
+        let got = part_payloads(&text_part(text, Some(2)), "assistant");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].1["text"], text);
+        assert!(got[0].1.get("degraded").is_none());
     }
 
     #[test]

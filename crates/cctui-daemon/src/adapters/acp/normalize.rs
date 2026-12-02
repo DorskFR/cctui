@@ -207,13 +207,28 @@ enum Slot {
     User,
 }
 
-fn emit_chunk(slot: Slot, chunk: &Chunk, seq: u64) -> Option<Out> {
+fn emit_chunk(slot: Slot, chunk: &Chunk, seq: u64) -> Vec<Out> {
     let text = chunk.text.as_str();
     if text.trim().is_empty() {
-        return None;
+        return Vec::new();
     }
     let message_id = chunk.message_id.as_deref();
-    Some(Out::Message(match slot {
+    if slot == Slot::Message
+        && let Some(elided) = super::super::degenerate::elide(text)
+    {
+        return vec![
+            Out::Message(json!({
+                "type": "text",
+                "content": elided.text,
+                "role": "assistant",
+                "text": elided.text,
+                "message_id": message_id,
+                "degraded": true,
+            })),
+            Out::Message(elided.notice_payload(message_id)),
+        ];
+    }
+    vec![Out::Message(match slot {
         Slot::Message => json!({
             "type": "text",
             "content": text,
@@ -236,7 +251,7 @@ fn emit_chunk(slot: Slot, chunk: &Chunk, seq: u64) -> Option<Out> {
             "meta": false,
             "line_id": message_id.map_or_else(|| format!("acp-user-{seq}"), str::to_owned),
         }),
-    }))
+    })]
 }
 
 /// Some agents announce a call with `rawInput: {}` and fill it in later.
@@ -580,6 +595,35 @@ mod tests {
         assert_eq!(p["text"], "do it");
         assert_eq!(p["role"], "user");
         assert!(p["line_id"].as_str().unwrap().starts_with("acp-user-"));
+    }
+
+    #[test]
+    fn a_looping_tag_message_is_elided_and_flagged_degraded() {
+        let mut c = Coalescer::default();
+        c.update(&chunk("agent_message_chunk", "Fixed it.\n", Some("m1")));
+        for _ in 0..200 {
+            c.update(&chunk("agent_message_chunk", "</invoke>\n", Some("m1")));
+        }
+        let out = c.flush();
+        let [Out::Message(row), Out::Message(notice)] = out.as_slice() else {
+            panic!("expected the elided row and a notice: {out:?}");
+        };
+        assert_eq!(row["text"], "Fixed it.\n\n… 200 repeated lines elided");
+        assert_eq!(row["degraded"], true);
+        assert_eq!(notice["meta"], true);
+        assert_eq!(notice["degraded"], true);
+        assert_eq!(notice["message_id"], "m1");
+    }
+
+    #[test]
+    fn a_normal_message_with_a_few_tags_is_untouched() {
+        let text = "Wrap it in <function_calls>:\n<invoke name=\"x\">\n</invoke>\ndone";
+        let mut c = Coalescer::default();
+        c.update(&chunk("agent_message_chunk", text, Some("m1")));
+        let out = c.flush();
+        let [Out::Message(row)] = out.as_slice() else { panic!("one row: {out:?}") };
+        assert_eq!(row["text"], text);
+        assert!(row.get("degraded").is_none());
     }
 
     #[test]

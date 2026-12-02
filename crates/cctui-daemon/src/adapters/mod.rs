@@ -4,6 +4,7 @@ pub mod acp;
 pub mod agent_mcp;
 pub mod claude_code;
 pub mod codex;
+pub mod degenerate;
 #[cfg(test)]
 mod conformance_tests;
 pub mod gateway_env;

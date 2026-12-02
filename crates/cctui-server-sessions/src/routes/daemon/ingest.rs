@@ -1,6 +1,9 @@
+use std::fmt::Write as _;
+
 use cctui_proto::adapter::AdapterEvent;
 use cctui_proto::features::Feature;
 use cctui_proto::ws::DaemonFrameUp;
+use serde_json::Value;
 use uuid::Uuid;
 
 use super::bumps::Bumps;
@@ -25,9 +28,10 @@ pub(super) struct Ingest {
 
 impl Ingest {
     pub(super) fn take(frame: DaemonFrameUp) -> Result<Self, Box<DaemonFrameUp>> {
-        let DaemonFrameUp::Event { adapter_id, event } = frame else {
+        let DaemonFrameUp::Event { adapter_id, mut event } = frame else {
             return Err(Box::new(frame));
         };
+        cap_assistant_text(&mut event);
         let row = match &event {
             AdapterEvent::Message { local_id, payload, turn_id } => NewEvent {
                 local_id: local_id.clone(),
@@ -260,6 +264,46 @@ pub async fn insert_events(
     Ok(out)
 }
 
+pub const ASSISTANT_TEXT_CAP: usize = 64 * 1024;
+
+/// Truncates an assistant message's text past [`ASSISTANT_TEXT_CAP`], leaving
+/// a marker. Returns whether anything was cut.
+pub fn cap_assistant_text(event: &mut AdapterEvent) -> bool {
+    let AdapterEvent::Message { payload, .. } = event else { return false };
+    let is_assistant = |key: &str| payload.get(key).and_then(Value::as_str) == Some("assistant");
+    if !is_assistant("role") && !is_assistant("type") {
+        return false;
+    }
+    let mut cut = false;
+    for key in ["text", "content"] {
+        if let Some(Value::String(s)) = payload.get_mut(key) {
+            cut |= truncate_with_marker(s);
+        }
+    }
+    if let Some(Value::Array(blocks)) = payload.pointer_mut("/message/content") {
+        for block in blocks {
+            if let Some(Value::String(s)) = block.get_mut("text") {
+                cut |= truncate_with_marker(s);
+            }
+        }
+    }
+    cut
+}
+
+fn truncate_with_marker(s: &mut String) -> bool {
+    if s.len() <= ASSISTANT_TEXT_CAP {
+        return false;
+    }
+    let mut end = ASSISTANT_TEXT_CAP;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let elided = s.len() - end;
+    s.truncate(end);
+    let _ = write!(s, "\n\n… [truncated: {elided} bytes elided]");
+    true
+}
+
 /// Recursively strip NUL (`\0`) from every string in a JSON value.
 /// Postgres rejects NUL in `jsonb`/`text`, so an event carrying one would be
 /// dropped on insert. Stripping keeps the event; the NUL has no
@@ -311,6 +355,64 @@ mod tests {
         assert_eq!(v["command"], "echo hi");
         // Non-strings untouched.
         assert_eq!(v["nested"]["arr"][1], 1);
+    }
+
+    fn assistant_message(payload: serde_json::Value) -> AdapterEvent {
+        AdapterEvent::Message { local_id: "s".to_owned(), payload, turn_id: None }
+    }
+
+    fn message_payload(event: &AdapterEvent) -> &serde_json::Value {
+        let AdapterEvent::Message { payload, .. } = event else { panic!("a message") };
+        payload
+    }
+
+    #[test]
+    fn oversized_assistant_text_is_truncated_with_a_marker() {
+        let huge = "</function>\n".repeat(20_000);
+        let mut event =
+            assistant_message(json!({ "role": "assistant", "text": huge, "content": huge }));
+        assert!(cap_assistant_text(&mut event));
+        let payload = message_payload(&event);
+        for key in ["text", "content"] {
+            let text = payload[key].as_str().unwrap();
+            assert!(text.len() < ASSISTANT_TEXT_CAP + 64, "{key} capped: {}", text.len());
+            assert!(text.ends_with(" bytes elided]"), "{key} carries the marker");
+            assert!(text.starts_with("</function>"));
+        }
+    }
+
+    #[test]
+    fn oversized_claude_text_blocks_are_truncated() {
+        let huge = "é".repeat(ASSISTANT_TEXT_CAP);
+        let mut event = assistant_message(json!({
+            "type": "assistant",
+            "message": { "content": [{ "type": "text", "text": huge }] },
+        }));
+        assert!(cap_assistant_text(&mut event));
+        let text = message_payload(&event)["message"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("[truncated: "));
+    }
+
+    #[test]
+    fn small_assistant_and_large_user_text_are_left_alone() {
+        let mut small = assistant_message(json!({ "role": "assistant", "text": "ok" }));
+        assert!(!cap_assistant_text(&mut small));
+        assert_eq!(message_payload(&small)["text"], "ok");
+        let huge = "x".repeat(ASSISTANT_TEXT_CAP * 2);
+        let mut user = assistant_message(json!({ "role": "user", "text": huge }));
+        assert!(!cap_assistant_text(&mut user));
+    }
+
+    #[test]
+    fn the_batched_ingest_row_and_event_are_both_capped() {
+        let huge = "y".repeat(ASSISTANT_TEXT_CAP + 10);
+        let frame = DaemonFrameUp::Event {
+            adapter_id: "opencode".to_owned(),
+            event: assistant_message(json!({ "role": "assistant", "text": huge })),
+        };
+        let Ok(ingest) = Ingest::take(frame) else { panic!("a message is ingested") };
+        assert!(ingest.row.payload["text"].as_str().unwrap().ends_with("10 bytes elided]"));
+        assert_eq!(&ingest.row.payload, message_payload(&ingest.event));
     }
 
     #[tokio::test]
