@@ -1,3 +1,8 @@
+<script lang="ts" module>
+	export const OPEN_LAYER = '[popover]:not([popover="manual"]):popover-open, dialog:modal';
+	export const escapeHeldByLayer = (e: KeyboardEvent) => e.defaultPrevented || !!document.querySelector(OPEN_LAYER);
+</script>
+
 <script lang="ts">
 	import type { SessionListItem } from '@bindings/SessionListItem';
 	import { settings } from '#lib/settings.svelte.ts';
@@ -135,23 +140,10 @@
 	const composer = new ComposerFocus();
 	$effect(() => (headEl ? composer.attach(headEl) : undefined));
 
-	const ownPopover = (e: KeyboardEvent) => {
-		const layer = e.target instanceof Element ? e.target.closest<HTMLElement>('[popover]') : null;
-		return layer && headEl?.contains(layer) ? layer : null;
-	};
-	// The drawer panel closes on any Escape it sees, so a header popover closes itself first.
-	function onDocKeyCapture(e: KeyboardEvent) {
-		if (e.key !== 'Escape') return;
-		const layer = ownPopover(e);
-		if (!layer) return;
-		e.preventDefault();
-		layer.hidePopover();
-	}
-
 	// Window-level so the chords work wherever focus sits, including the
 	// composer. `shortcuts` is what keeps N tiles from firing N times.
 	function onWinKey(e: KeyboardEvent) {
-		if (e.key === 'Escape' && ownPopover(e)) return;
+		if (e.key === 'Escape' && escapeHeldByLayer(e)) return;
 		runHeaderKey(
 			e,
 			{ active: shortcuts, renaming, archived, canSearch: !!onsearch, archiveShortcut: settings.archiveShortcut },
@@ -161,7 +153,6 @@
 </script>
 
 <svelte:window onkeydown={onWinKey} />
-<svelte:document onkeydowncapture={onDocKeyCapture} />
 
 <div class="dhead" class:compact class:typing={!compact && composer.collapse} bind:this={headEl} data-journey="header">
 	<div class="dbar" bind:clientWidth={barWidth}>
