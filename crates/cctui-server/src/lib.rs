@@ -1520,6 +1520,7 @@ mod tests {
             "GET /accounts/{id}/usage Bearer Human",
             "GET /accounts/{id}/usage/closes Bearer Human",
             "GET /accounts/{id}/usage/history Bearer Human",
+            "GET /activity Bearer Human",
             "GET /admin/harness-autoupdate Bearer Scope(Admin)",
             "PUT /admin/harness-autoupdate Bearer Scope(Admin)",
             "PUT /admin/harness-autoupdate/{machine_id} Bearer Scope(Admin)",

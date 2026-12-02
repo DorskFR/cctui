@@ -1159,6 +1159,15 @@ pub const ROUTES: &[Route] = &[
         feature: None,
     },
     Route {
+        id: "get_activity",
+        method: Method::Get,
+        path: "/activity",
+        summary: "Inbox deliveries, dispatches, events and notifications merged newest first, filtered and keyset-paginated.",
+        request: None,
+        response: Some("ActivityPage"),
+        feature: None,
+    },
+    Route {
         id: "get_harnesses",
         method: Method::Get,
         path: "/harnesses",

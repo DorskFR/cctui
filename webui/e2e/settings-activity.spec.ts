@@ -82,12 +82,39 @@ interface Calls {
 	retried: string[];
 	cancelled: string[];
 	dismissed: string[];
-	eventPages: string[];
-	notificationStates: string[];
+	activity: URLSearchParams[];
+}
+
+const deadInbox = inboxEvent('i-dead', 'dead', 2, { last_error: 'the lane has no live session' });
+const okInbox = inboxEvent('i-ok', 'delivered', 1, { delivered_session_id: 'a881d085', delivered_as: 'spawn' });
+const OLDEST = 'event:1';
+
+const ITEMS = [
+	{ key: 'inbox:i-dead', kind: 'inbox', state: 'failed', at: deadInbox.created_at, inbox: deadInbox },
+	{ key: 'dispatch:d-1', kind: 'dispatch', state: 'failed', at: failedDispatch.dispatched_at, dispatch: failedDispatch },
+	{ key: 'inbox:i-ok', kind: 'inbox', state: 'ok', at: okInbox.created_at, inbox: okInbox },
+	{ key: 'notification:n-1', kind: 'notification', state: 'cancelled', at: dismissedNotice.created_at, notification: dismissedNotice },
+	{ key: 'event:3', kind: 'event', state: 'ok', at: eventRow(3, 4).occurred_at, event: eventRow(3, 4) },
+	{ key: 'event:2', kind: 'event', state: 'ok', at: eventRow(2, 5).occurred_at, event: eventRow(2, 5) },
+	{ key: OLDEST, kind: 'event', state: 'ok', at: eventRow(1, 50).occurred_at, event: eventRow(1, 50) }
+];
+
+/** Filters like the server and serves the oldest event on a second page. */
+function activityPage(q: URLSearchParams) {
+	const kinds = q.get('kind')?.split(',');
+	const states = q.get('state')?.split(',');
+	const rank = (i: (typeof ITEMS)[number]) => (q.get('order') === 'problems' && i.state === 'failed' ? 1 : 0);
+	const all = ITEMS.filter((i) => (!kinds || kinds.includes(i.kind)) && (!states || states.includes(i.state))).sort(
+		(a, b) => rank(b) - rank(a) || Date.parse(b.at) - Date.parse(a.at)
+	);
+	const strip = ({ key: _key, ...item }: (typeof ITEMS)[number]) => item;
+	if (q.get('cursor') === 'older') return { items: all.filter((i) => i.key === OLDEST).map(strip), next: null };
+	const first = all.filter((i) => i.key !== OLDEST);
+	return { items: first.map(strip), next: first.length < all.length ? 'older' : null };
 }
 
 async function stub(page: Page): Promise<Calls> {
-	const calls: Calls = { retried: [], cancelled: [], dismissed: [], eventPages: [], notificationStates: [] };
+	const calls: Calls = { retried: [], cancelled: [], dismissed: [], activity: [] };
 	await stubApi(page, []);
 	await page.route('**/api/v1/**', async (route) => {
 		const url = new URL(route.request().url());
@@ -97,11 +124,10 @@ async function stub(page: Page): Promise<Calls> {
 		if (path === '/capabilities')
 			return json({ distribution: 'full', workspace: true, experimental: false, features: ALL_FEATURES, switchable: ALL_FEATURES });
 		if (path === '/presets') return json([{ id: PRESET, name: 'Nightly CI triage' }]);
-		if (path === '/inbox/events' && method === 'GET')
-			return json([
-				inboxEvent('i-dead', 'dead', 2, { last_error: 'the lane has no live session' }),
-				inboxEvent('i-ok', 'delivered', 1, { delivered_session_id: 'a881d085', delivered_as: 'spawn' })
-			]);
+		if (path === '/activity') {
+			calls.activity.push(url.searchParams);
+			return json(activityPage(url.searchParams));
+		}
 		if (/^\/inbox\/events\/[^/]+$/.test(path) && method === 'DELETE') {
 			calls.cancelled.push(path.split('/')[3]);
 			return route.fulfill({ status: 204 });
@@ -115,17 +141,7 @@ async function stub(page: Page): Promise<Calls> {
 			calls.dismissed.push(path.split('/')[2]);
 			return route.fulfill({ status: 204 });
 		}
-		if (path === '/events') {
-			const before = url.searchParams.get('before');
-			calls.eventPages.push(before ?? 'first');
-			return before
-				? json({ events: [eventRow(1, 50)], has_more: false })
-				: json({ events: [eventRow(3, 4), eventRow(2, 5)], has_more: true });
-		}
-		if (path === '/notifications') {
-			calls.notificationStates.push(url.searchParams.get('state') ?? '');
-			return json({ notifications: [dismissedNotice], unread: 0, has_more: false });
-		}
+		if (path === '/notifications') return json({ notifications: [dismissedNotice], unread: 0, has_more: false });
 		return route.fallback();
 	});
 	return calls;
@@ -137,7 +153,7 @@ const row = (page: Page, key: string) => page.locator(`[data-journey="activity-r
 test.describe('activity log', () => {
 	test.use({ viewport: { width: 1280, height: 900 } });
 
-	test('merges the four logs, failures first, by human name, and pages older entries', async ({ page }) => {
+	test('lists the server-merged log, failures first, by human name, and pages older entries', async ({ page }) => {
 		const errors = watch(page);
 		const calls = await stub(page);
 		await page.goto('/activity');
@@ -158,13 +174,14 @@ test.describe('activity log', () => {
 		for (const key of ['inbox:i-ok', 'event:3', 'event:2', 'notification:n-1']) await expect(row(page, key)).toBeVisible();
 		await expect(row(page, 'notification:n-1')).toContainText('Release 1.2 shipped');
 		await expect(row(page, 'notification:n-1')).toHaveAttribute('data-state', 'cancelled');
-		expect(calls.notificationStates).toContain('all');
+		expect(calls.activity[0].get('order')).toBe('problems');
+		expect(calls.activity[0].has('kind')).toBe(false);
 
 		await expect(row(page, 'inbox:i-ok').getByRole('button')).toHaveCount(0);
 		await expect(row(page, 'event:1')).toHaveCount(0);
 		await page.locator('[data-journey="activity-load-more"]').getByRole('button').click();
 		await expect(row(page, 'event:1')).toBeVisible();
-		expect(calls.eventPages.filter((p) => p !== 'first')).toEqual(['2']);
+		expect(calls.activity.map((q) => q.get('cursor')).filter(Boolean)).toEqual(['older']);
 		expect(errors).toEqual([]);
 	});
 
@@ -187,14 +204,18 @@ test.describe('activity log', () => {
 		await expect.poll(() => calls.dismissed).toEqual(['d-1']);
 	});
 
-	test('filters by kind and state through the URL', async ({ page }) => {
-		await stub(page);
+	test('filters by kind and state through the URL and on the server', async ({ page }) => {
+		const calls = await stub(page);
 		await page.goto('/activity?kind=notification');
 		await expect(rows(page)).toHaveCount(1);
 		await expect(rows(page).first()).toHaveAttribute('data-kind', 'notification');
 
+		expect(calls.activity.at(-1)?.get('kind')).toBe('notification');
+
 		await page.goto('/activity?state=failed');
 		await expect(rows(page)).toHaveCount(2);
+		expect(calls.activity.at(-1)?.get('state')).toBe('failed');
+		expect(calls.activity.at(-1)?.get('order')).toBe('time');
 		for (const r of await rows(page).all()) await expect(r).toHaveAttribute('data-state', 'failed');
 
 		await page.getByRole('button', { name: 'Clear filters' }).click();
