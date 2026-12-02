@@ -1,21 +1,26 @@
 <script lang="ts">
-	import { Badge, Button, Input, Text } from '@dorsk/tsumikit';
+	import { Badge, Button, EmptyState, Input, Text } from '@dorsk/tsumikit';
 	import SettingGroup from '#lib/components/molecules/SettingGroup.svelte';
 	import SettingRow from '#lib/components/molecules/SettingRow.svelte';
 	import { endpoints } from '#lib/queries/index.ts';
 	import type { UpstreamHostsInfo } from '@bindings/UpstreamHostsInfo';
 	import { serverSave } from './serverSave.svelte.ts';
+	import { asUpstreamHostsInfo } from './adminResponses';
 	import { m } from '#lib/paraglide/messages.js';
 	import { sourceLabel } from './serverSettings.logic';
 
 	let info = $state<UpstreamHostsInfo | null>(null);
+	let malformed = $state(false);
 	let draft = $state('');
 	let saving = $state(false);
 
 	$effect(() => {
 		endpoints
 			.upstreamHosts()
-			.then((next) => (info = next))
+			.then((raw) => {
+				info = asUpstreamHostsInfo(raw);
+				malformed = !info;
+			})
 			.catch(() => {});
 	});
 
@@ -25,7 +30,7 @@
 		const next = await serverSave.run(() => endpoints.setUpstreamHosts(hosts));
 		saving = false;
 		if (!next) return;
-		info = next;
+		info = asUpstreamHostsInfo(next) ?? info;
 		if (draft === sent) draft = '';
 	}
 
@@ -40,7 +45,9 @@
 	<SettingGroup title={m.settings_upstreams_label()}>
 		<SettingRow label={m.settings_upstreams_label()} help={m.settings_upstreams_help()} server admin wide selfLabelled>
 			<div class="hosts">
-				{#if info}
+				{#if malformed}
+					<EmptyState size="compact" title={m.settings_sheet_admin_empty()} />
+				{:else if info}
 					{#if info.hosts.length === 0 && info.env.length === 0 && info.managed.length === 0}
 						<Text size="sm" tone="faint">{m.settings_upstreams_empty()}</Text>
 					{/if}

@@ -116,13 +116,28 @@ export function startSpan(name: string, attrs: Attributes = {}): SpanHandle | nu
 	};
 }
 
-/** Spans a WebSocket send; a frame parked for reconnect is not a failure. */
+/** Spans a WebSocket send, active while `send` runs so its frame can carry the
+ *  span's `traceparent`; a frame parked for reconnect is not a failure. */
 export function traceSend(name: string, attrs: Attributes, send: () => boolean): boolean {
-	const span = startSpan(name, attrs);
-	const sent = send();
-	span?.setAttributes({ 'cctui.ws.sent': sent });
-	span?.end();
-	return sent;
+	if (!otel) return send();
+	return otel.tracer.startActiveSpan(name, { attributes: attrs }, (span) => {
+		try {
+			const sent = send();
+			span.setAttribute('cctui.ws.sent', sent);
+			return sent;
+		} finally {
+			span.end();
+		}
+	});
+}
+
+/** The W3C `traceparent` of the active span, for frames fetch instrumentation
+ *  does not see; undefined with telemetry off or no active span. */
+export function activeTraceparent(): string | undefined {
+	if (!otel) return undefined;
+	const carrier: Record<string, string> = {};
+	otel.api.propagation.inject(otel.api.context.active(), carrier);
+	return carrier.traceparent;
 }
 
 /** Runs `fn` inside an active span so the fetches it issues become children.

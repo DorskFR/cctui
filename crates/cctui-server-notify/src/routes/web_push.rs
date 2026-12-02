@@ -7,6 +7,7 @@ pub use cctui_proto::api::notifications::VapidKey;
 use cctui_server_kernel::context::KernelContext;
 use cctui_server_kernel::error::AppError;
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "vapid_key"))]
 pub async fn vapid_key<S: KernelContext>(
     State(state): State<S>,
 ) -> Result<Json<VapidKey>, AppError> {

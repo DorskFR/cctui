@@ -2,7 +2,7 @@
 	import type { ServiceTokenRow } from '@bindings/ServiceTokenRow';
 	import {
 		Button,
-		Card,
+		Cluster,
 		type Column,
 		ConfirmModal,
 		DataTable,
@@ -91,8 +91,8 @@
 	/>
 {/snippet}
 
-<Card title={m.service_tokens_title()} subtitle={m.service_tokens_help()}>
-	{#snippet actions()}
+<div class="tokens">
+	<Cluster gap="var(--sp-2)" justify="end">
 		{#if providers.length > 1}
 			<Select
 				size="sm"
@@ -110,7 +110,7 @@
 		>
 			{m.service_tokens_new()}
 		</Button>
-	{/snippet}
+	</Cluster>
 
 	<DataTable
 		{columns}
@@ -123,7 +123,7 @@
 		layout="fixed"
 		cellSnippets={{ provider: colProvider, created: colCreated, used: colUsed, actions: colActions }}
 	/>
-</Card>
+</div>
 
 {#if mintOpen}
 	<EditEntityModal
@@ -153,3 +153,11 @@
 		oncancel={() => (dropTarget = null)}
 	/>
 {/if}
+
+<style>
+	.tokens {
+		display: flex;
+		flex-direction: column;
+		gap: var(--sp-3);
+	}
+</style>

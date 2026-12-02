@@ -44,6 +44,11 @@ pub use cctui_server_kernel::dispatch_types::{
 
 /// Dry run of the spawn path's account decision for every adapter the
 /// session may spawn, with no model named.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "child_landings", session_id = %session_id, user_id = %owner),
+)]
 pub async fn child_landings(
     state: &impl SessionLimitsContext,
     session_id: &str,
@@ -84,6 +89,11 @@ pub async fn child_landings(
     out
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "spawnable_landings", session_id = %session_id, user_id = %owner),
+)]
 async fn spawnable_landings(
     state: &impl SessionLimitsContext,
     session_id: &str,
@@ -127,6 +137,11 @@ struct Unregistered {
     model: Option<String>,
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "session_row", session_id = %session_id),
+)]
 async fn session_row(
     pool: &sqlx::PgPool,
     session_id: &str,
@@ -172,6 +187,11 @@ struct Binding {
     pool: Option<String>,
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "binding_for", session_id = %session_id),
+)]
 async fn binding_for(
     pool: &sqlx::PgPool,
     session_id: &str,
@@ -209,6 +229,11 @@ pub fn models_in_play(windows: &[UsageWindow], current: Option<&str>) -> Vec<Str
 }
 
 /// `GET /api/v1/daemon/sessions/{id}/limits`.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "inspect", session_id = %session_id, user_id = %caller),
+)]
 pub async fn inspect(
     state: &impl SessionLimitsContext,
     caller: Uuid,

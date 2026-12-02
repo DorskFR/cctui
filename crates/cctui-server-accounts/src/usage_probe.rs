@@ -91,6 +91,7 @@ pub fn picker_entries() -> Vec<cctui_proto::provider::UsageProbeInfo> {
 /// `Err` on any transport / status / decode failure, and on a body that yields
 /// no windows: the caller must degrade to "usage unknown", and an `Ok(vec![])`
 /// would be indistinguishable from a credential with no quota at all.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "run"))]
 pub async fn run(
     http: &reqwest::Client,
     probe: &dyn UsageProbe,

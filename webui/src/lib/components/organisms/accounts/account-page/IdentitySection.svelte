@@ -5,14 +5,16 @@
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { hasFeature } from '#lib/features.svelte.ts';
 	import { isValidAccountEmoji } from '#lib/components/molecules/avatar.ts';
+	import SaveBar from '#lib/components/molecules/SaveBar.svelte';
 	import { Button, Card, EmojiPicker, Field, Input, Text } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
 
 	let {
 		account,
 		owner = null,
-		owned = false
-	}: { account: OAuthAccount; owner?: string | null; owned?: boolean } = $props();
+		owned = false,
+		dirty = $bindable(false)
+	}: { account: OAuthAccount; owner?: string | null; owned?: boolean; dirty?: boolean } = $props();
 
 	const actions = useAccountActions();
 	// Seeded once: a refetch must not overwrite what the operator is typing.
@@ -28,9 +30,18 @@
 	const weightValue = $derived(Number.parseFloat(weight));
 	const weightOk = $derived(Number.isFinite(weightValue) && weightValue > 0);
 	const weightChanged = $derived(weightOk && weightValue !== (account.pool_weight ?? 1));
-	const dirty = $derived(
+	const changed = $derived(
 		name !== account.name || emoji !== (account.emoji ?? '') || weightChanged
 	);
+	$effect(() => {
+		dirty = changed;
+	});
+
+	function discard() {
+		name = account.name;
+		emoji = account.emoji ?? '';
+		weight = String(account.pool_weight ?? 1);
+	}
 
 	async function save() {
 		if (!owned) return;
@@ -104,16 +115,6 @@
 				</Field>
 			{/if}
 
-			<div class="save">
-				<Button
-					variant={dirty ? 'primary' : 'default'}
-					disabled={!dirty || saving}
-					loading={saving}
-					onclick={save}
-				>
-					{m.common_save()}
-				</Button>
-			</div>
 		{:else}
 			<Field label={m.accounts_field_name()}>
 				<Text as="div" size="sm" data-journey="identity-name">{account.name}</Text>
@@ -135,6 +136,10 @@
 	</div>
 </Card>
 
+{#if owned}
+	<SaveBar dirty={changed} {saving} invalid={!name.trim() || !emojiOk} onsave={save} ondiscard={discard} />
+{/if}
+
 <style>
 	.body {
 		display: flex;
@@ -146,9 +151,5 @@
 		align-items: center;
 		gap: var(--sp-2);
 		flex-wrap: wrap;
-	}
-	.save {
-		display: flex;
-		justify-content: flex-end;
 	}
 </style>

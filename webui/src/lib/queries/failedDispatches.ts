@@ -7,14 +7,11 @@ import type { FailedDispatch } from "@bindings/FailedDispatch";
 export type { FailedDispatch } from "@bindings/FailedDispatch";
 
 const key = ["dispatch-records", "failed"] as const;
-const historyKey = [...key, "history"] as const;
 
 export const RECENT_FAILURE_HOURS = 24;
 
 export const failedDispatchEndpoints = {
   list: () => api.get<FailedDispatch[]>("/dispatch-records/failed"),
-  history: () =>
-    api.get<FailedDispatch[]>("/dispatch-records/failed?history=true"),
   redispatch: (sessionId: string) =>
     api.post<DispatchResponse>(
       `/dispatch-records/${encodeURIComponent(sessionId)}/redispatch`,
@@ -59,12 +56,6 @@ export const useFailedDispatches = () =>
     queryKey: key,
     queryFn: failedDispatchEndpoints.list,
     refetchInterval: 60_000,
-  }));
-
-export const useFailedDispatchHistory = () =>
-  createQuery(() => ({
-    queryKey: historyKey,
-    queryFn: failedDispatchEndpoints.history,
   }));
 
 export function useRedispatch() {

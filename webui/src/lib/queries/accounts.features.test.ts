@@ -14,7 +14,8 @@ vi.mock('@tanstack/svelte-query', () => ({
 
 import { useServiceTokens } from './accounts';
 import accountSummary from '#lib/components/organisms/accounts/account-page/AccountSettingsSummary.svelte?raw';
-import accountPage from '../../routes/accounts/[id]/+page.svelte?raw';
+import accountSubPage from '#lib/components/organisms/accounts/account-page/AccountSubPage.svelte?raw';
+import { subPageOpen } from '#lib/components/organisms/accounts/account-page/summary.logic.ts';
 
 afterEach(() => {
 	queries.length = 0;
@@ -35,9 +36,12 @@ describe('service tokens query', () => {
 	});
 
 	it('mounts the account page section only with service tokens on', () => {
-		expect(accountPage).toMatch(
-			/\{:else if openSection === 'tokens' && !managed && hasFeature\('service_tokens'\)\}\s*<ServiceTokensSection \{account\} \/>/
-		);
+		expect(accountSubPage).toMatch(/subPageOpen\(sub, \{ owned, managed, tokens: hasFeature\('service_tokens'\) \}\)/);
+		expect(accountSubPage).toMatch(/\{#if open\}/);
+		const owner = { owned: true, managed: false };
+		expect(subPageOpen('tokens', { ...owner, tokens: true })).toBe(true);
+		expect(subPageOpen('tokens', { ...owner, tokens: false })).toBe(false);
+		expect(subPageOpen('tokens', { owned: true, managed: true, tokens: true })).toBe(false);
 		expect(accountSummary).toMatch(/showTokens = \$derived\(!managed && hasFeature\('service_tokens'\)\)/);
 		expect(accountSummary).toMatch(/\{#if showTokens\}/);
 	});

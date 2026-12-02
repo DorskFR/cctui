@@ -23,7 +23,15 @@ vi.mock('#lib/features.svelte.ts', () => ({ hasFeature: () => true }));
 import { settings } from '#lib/settings.svelte.ts';
 import LayoutSection from './LayoutSection.svelte';
 import SectionHost from './section.host.test.svelte';
-import { SETTINGS_PAGES, SETTINGS_SECTIONS, type SettingsPage } from './settings.logic';
+import { m } from '#lib/paraglide/messages.js';
+import {
+	HELP_ROUTE,
+	hrefForHash,
+	SETTINGS_PAGES,
+	SETTINGS_SECTIONS,
+	settingsRedirect,
+	type SettingsPage
+} from './settings.logic';
 
 const ROOT = join(process.cwd(), 'src/lib/components/organisms/settings');
 const read = (f: string) => readFileSync(join(ROOT, f), 'utf8');
@@ -64,7 +72,30 @@ describe('Interface is split into Appearance, Layout and About', () => {
 		const about = read('AboutSection.svelte');
 		expect(about).toContain('<DiagnosticsGroup');
 		expect(about).toContain('<StorageSection');
-		expect(read('GuidesSection.svelte')).not.toMatch(/<DiagnosticsGroup|<StorageSection/);
+	});
+});
+
+describe('Guides live on the Help page', () => {
+	it('keeps only the way to Help and the reset in Settings', () => {
+		expect(read('AboutSection.svelte')).toContain('<GuidesGroup');
+		const group = read('GuidesGroup.svelte');
+		expect(group).toContain('href={GUIDES_ROUTE}');
+		expect(group).toContain('resetGuides()');
+		expect(group).not.toMatch(/GuideRow|buildCurriculum/);
+		expect(read('SettingsPages.svelte')).not.toMatch(/Guides(Section)?\b|GuideRow|HelpGuides/);
+		expect(SETTINGS_SECTIONS.about).toEqual(['about']);
+	});
+
+	it('sends the old guides addresses to /help', () => {
+		expect(HELP_ROUTE).toBe('/help');
+		expect(settingsRedirect('guides')).toBe(HELP_ROUTE);
+		for (const hash of ['#guides', '#tour', '#onboarding']) expect(hrefForHash(hash)).toBe(HELP_ROUTE);
+	});
+});
+
+describe('Sessions is split into Sessions and Context & privacy', () => {
+	it.each(['sessions', 'privacy'] as const)('renders exactly the %s sections it announces', (page) => {
+		expect(pageSections(page)).toEqual([...SETTINGS_SECTIONS[page]]);
 	});
 });
 
@@ -88,10 +119,20 @@ describe('Layout rows', () => {
 		}
 	});
 
+	it('puts resource monitoring behind one summary row', () => {
+		settings.setMonitoredMachine('m1', false);
+		mountLayout();
+		const summary = [...document.querySelectorAll<HTMLElement>('[data-setting-row]')].find((r) =>
+			r.querySelector('[data-editor-open]')
+		);
+		expect(summary?.textContent).toContain(m.settings_monitoring_title());
+		expect(summary?.textContent).toContain(m.settings_sheet_monitoring_summary({ on: 0, total: 1 }));
+	});
+
 	it('switches a machine gauge on from its own row', () => {
 		settings.setMonitoredMachine('m1', false);
 		mountLayout();
-		const row = [...document.querySelectorAll<HTMLElement>('[data-setting-row]')].find((r) =>
+		const row = [...document.querySelectorAll<HTMLElement>('[data-editor-stash] [data-setting-row]')].find((r) =>
 			r.textContent?.includes('box-1')
 		);
 		expect(row).toBeDefined();

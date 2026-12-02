@@ -1,20 +1,19 @@
 import { describe, expect, it } from 'vitest';
+import type { ActivityItem } from '@bindings/ActivityItem';
 import type { EventRecord } from '@bindings/EventRecord';
 import type { FailedDispatch } from '@bindings/FailedDispatch';
 import type { Notification } from '@bindings/Notification';
 import type { InboxEvent } from '#lib/queries/inbox.ts';
 import {
 	NO_FILTERS,
+	activityParams,
 	byDay,
-	dayKey,
+	entriesOf,
 	filtersToParams,
 	fromDispatch,
 	fromEvent,
 	fromInbox,
 	fromNotification,
-	horizon,
-	matches,
-	newestFirst,
 	parseFilters,
 	view,
 	type ActivityEntry,
@@ -233,79 +232,65 @@ describe('filters', () => {
 		expect(parseFilters(out)).toEqual({ ...f, states: [] });
 	});
 
-	it('matches kind, state, text across source and raw id, and an inclusive day range', () => {
-		const e = fromInbox(inbox(), names);
-		expect(matches(e, NO_FILTERS)).toBe(true);
-		expect(matches(e, { ...NO_FILTERS, kinds: ['event'] })).toBe(false);
-		expect(matches(e, { ...NO_FILTERS, states: ['failed'] })).toBe(false);
-		expect(matches(e, { ...NO_FILTERS, q: 'nightly ci' })).toBe(true);
-		expect(matches(e, { ...NO_FILTERS, q: PRESET.slice(0, 8) })).toBe(true);
-		const day = dayKey(e.at);
-		expect(matches(e, { ...NO_FILTERS, from: day, to: day })).toBe(true);
-		expect(matches(e, { ...NO_FILTERS, from: '2999-01-01' })).toBe(false);
-		expect(matches(e, { ...NO_FILTERS, to: '2000-01-01' })).toBe(false);
+	it('asks the server for problems first until a state is chosen, local days as instants', () => {
+		expect(activityParams(NO_FILTERS, null, 50)).toEqual({ limit: '50', order: 'problems' });
+		const f = { kinds: ['inbox', 'event'], states: ['failed', 'ok'], q: 'ci', from: '2026-12-01', to: '2026-12-02' } as const;
+		expect(activityParams({ ...f, kinds: [...f.kinds], states: [...f.states] }, 'c-1', 20)).toEqual({
+			limit: '20',
+			order: 'time',
+			kind: 'inbox,event',
+			state: 'failed,ok',
+			q: 'ci',
+			from: new Date(2026, 11, 1).toISOString(),
+			to: new Date(2026, 11, 3).toISOString(),
+			cursor: 'c-1'
+		});
 	});
 });
 
-describe('one merged, newest-first log', () => {
+describe('one server-merged log', () => {
 	const at = (iso: string, key: string, state: ActivityEntry['state'] = 'ok'): ActivityEntry => ({
 		...fromEvent(event()),
 		key,
 		at: Date.parse(iso),
 		state
 	});
+	const item = (over: Partial<ActivityItem>): ActivityItem => ({
+		kind: 'event',
+		state: 'ok',
+		at: '2026-12-02T08:00:00Z',
+		...over
+	});
 
-	it('sorts newest first with a stable tie-break and groups by local day', () => {
-		const rows = newestFirst([
-			at('2026-12-01T10:00:00', 'b'),
-			at('2026-12-02T10:00:00', 'c'),
-			at('2026-12-01T10:00:00', 'a')
-		]);
-		expect(rows.map((r) => r.key)).toEqual(['c', 'a', 'b']);
-		expect(byDay(rows).map((g) => [g.day, g.entries.length])).toEqual([
-			['2026-12-02', 1],
-			['2026-12-01', 2]
+	it('maps each item through its kind and drops a repeat of a row already listed', () => {
+		const items: ActivityItem[] = [
+			item({ kind: 'dispatch', state: 'failed', dispatch: dispatch() }),
+			item({ kind: 'inbox', inbox: inbox() as unknown as ActivityItem['inbox'] }),
+			item({ kind: 'event', event: event() }),
+			item({ kind: 'notification', notification: notice() }),
+			item({ kind: 'event', event: event() }),
+			item({ kind: 'event' })
+		];
+		const entries = entriesOf(items, names);
+		expect(entries.map((e) => e.key)).toEqual(['dispatch:d-1', 'inbox:i-1', 'event:7', 'notification:n-1']);
+		expect(entries[1].source).toBe('Nightly CI triage');
+	});
+
+	it('keeps the server order and groups by local day', () => {
+		const rows = [at('2026-12-02T10:00:00', 'c'), at('2026-12-01T10:00:00', 'a'), at('2026-12-01T10:00:00', 'b')];
+		expect(byDay(rows).map((g) => [g.day, g.entries.map((e) => e.key)])).toEqual([
+			['2026-12-02', ['c']],
+			['2026-12-01', ['a', 'b']]
 		]);
 	});
 
-	it('merges all four kinds into one timeline', () => {
-		const merged = newestFirst([
-			fromInbox(inbox(), names),
-			fromDispatch(dispatch()),
-			fromEvent(event()),
-			fromNotification(notice(), names)
-		]);
-		expect(merged.map((e) => e.kind)).toEqual(['dispatch', 'event', 'notification', 'inbox']);
-	});
-
-	it('puts failures first by default and lists them flat once a state is chosen', () => {
-		const rows = [at('2026-12-02T10:00:00', 'ok'), at('2026-12-01T10:00:00', 'dead', 'failed')];
-		const v = view(rows, NO_FILTERS, null);
+	it('puts failures in their own section by default and lists them flat once a state is chosen', () => {
+		const rows = [at('2026-12-01T10:00:00', 'dead', 'failed'), at('2026-12-02T10:00:00', 'ok')];
+		const v = view(rows, NO_FILTERS);
 		expect(v.problems.flatMap((g) => g.entries.map((e) => e.key))).toEqual(['dead']);
 		expect(v.rest.flatMap((g) => g.entries.map((e) => e.key))).toEqual(['ok']);
-		const chosen = view(rows, { ...NO_FILTERS, states: ['failed', 'ok'] }, null);
+		const chosen = view(rows, { ...NO_FILTERS, states: ['failed', 'ok'] });
 		expect(chosen.problemCount).toBe(0);
-		expect(chosen.rest.flatMap((g) => g.entries.map((e) => e.key))).toEqual(['ok', 'dead']);
-	});
-
-	it('holds back rows older than what every paged source has reached', () => {
-		const h = horizon([
-			{ oldest: Date.parse('2026-12-01T00:00:00Z'), hasMore: true },
-			{ oldest: Date.parse('2026-12-02T00:00:00Z'), hasMore: true },
-			{ oldest: Date.parse('2026-11-01T00:00:00Z'), hasMore: false },
-			{ oldest: null, hasMore: true }
-		]);
-		expect(h).toBe(Date.parse('2026-12-02T00:00:00Z'));
-		expect(horizon([{ oldest: 1, hasMore: false }])).toBeNull();
-		const rows = [
-			at('2026-12-03T00:00:00Z', 'new'),
-			at('2026-11-30T00:00:00Z', 'old'),
-			at('2026-11-30T00:00:00Z', 'old-failure', 'failed')
-		];
-		const v = view(rows, NO_FILTERS, h);
-		expect(v.rest.flatMap((g) => g.entries.map((e) => e.key))).toEqual(['new']);
-		expect(v.problemCount).toBe(1);
-		const failedOnly = view(rows, { ...NO_FILTERS, states: ['failed'] }, h);
-		expect(failedOnly.rest.flatMap((g) => g.entries.map((e) => e.key))).toEqual(['old-failure']);
+		expect(chosen.rest.flatMap((g) => g.entries.map((e) => e.key))).toEqual(['dead', 'ok']);
 	});
 });

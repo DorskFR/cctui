@@ -108,6 +108,7 @@ pub const IN_FLIGHT_RECENT_BINDING_MINUTES: i32 = 30;
 ///
 /// Best-effort: a failed read leaves every count at zero, which only degrades
 /// the election to the usage alone.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "in_flight_by_provider"))]
 pub async fn in_flight_by_provider(
     state: &impl AccountResolutionContext,
     providers: &[Uuid],
@@ -145,6 +146,7 @@ pub async fn in_flight_by_provider(
 ///
 /// A failed read falls back to this replica's mirror, so an election never
 /// stops on it.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "needing_reauth"))]
 pub async fn needing_reauth(
     state: &impl AccountResolutionContext,
     providers: &[Uuid],
@@ -165,6 +167,7 @@ pub async fn needing_reauth(
 
 /// Whether `user_id` can reach an account called `name` (their own, or one
 /// shared with them) — the same reachability `mint` uses.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "account_exists", user_id = %user_id))]
 async fn account_exists(
     state: &impl AccountResolutionContext,
     user_id: Uuid,
@@ -192,6 +195,7 @@ async fn account_exists(
 /// by an explicit rule is scored on the credential that will actually serve.
 /// The elected *name* stays the member's, so mint applies that rule as it
 /// would for any launch.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "elect_pool_member", user_id = %user_id, pool_id = %pool.id))]
 pub async fn elect_pool_member(
     state: &impl AccountResolutionContext,
     user_id: Uuid,
@@ -298,6 +302,7 @@ pub async fn elect_pool_member(
 }
 
 /// The pool half of resolution only: `name` must name a pool.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "resolve_pool", user_id = %user_id))]
 pub async fn resolve_pool(
     state: &impl AccountResolutionContext,
     user_id: Uuid,
@@ -319,6 +324,7 @@ pub async fn resolve_pool(
 /// Elect within a pool already identified by id — the shape a stored binding
 /// (`dispatchers.default_pool_id`) has, where no name is involved and so no
 /// account can shadow it.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "resolve_pool_by_id", user_id = %user_id, pool_id = %pool_id))]
 pub async fn resolve_pool_by_id(
     state: &impl AccountResolutionContext,
     user_id: Uuid,
@@ -338,6 +344,7 @@ pub async fn resolve_pool_by_id(
 }
 
 /// Resolve a name that may be either an account or a pool.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "resolve_account_or_pool", user_id = %user_id))]
 pub async fn resolve_account_or_pool(
     state: &impl AccountResolutionContext,
     user_id: Uuid,
@@ -366,6 +373,7 @@ pub async fn resolve_account_or_pool(
 /// Record the pool a live session may be moved inside. Best-effort: the
 /// session is already provisioned on a member, and losing the stamp only costs
 /// it the right to be rebound later.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "stamp_pool", session_id = %session_id, pool_id = %pool_id))]
 pub async fn stamp_pool(state: &impl AccountResolutionContext, session_id: &str, pool_id: Uuid) {
     if let Err(e) = sqlx::query(
         "UPDATE session_tokens SET pool_id = $2 WHERE session_id = $1 AND revoked_at IS NULL",

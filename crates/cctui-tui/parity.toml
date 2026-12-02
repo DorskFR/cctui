@@ -644,6 +644,12 @@ tui = "waived"
 reason = "administration, spawn drafts, profiles, bookmarks and dispatch live in the webui; the TUI keeps the operator loop"
 
 [[route]]
+id = "get_activity"
+# GET /activity — Inbox deliveries, dispatches, events and notifications merged newest first, filtered and keyset-paginated.
+tui = "waived"
+reason = "the activity log is a webui page; the TUI keeps the operator loop"
+
+[[route]]
 id = "get_harnesses"
 # GET /harnesses — The harness table: ids, families, capabilities and permission modes.
 tui = "waived"

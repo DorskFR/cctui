@@ -89,6 +89,11 @@ pub fn page(query: &ListQuery) -> Result<Page, String> {
     Ok(Page { open_only, limit, before: query.before })
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "list", user_id = %ctx.user_id),
+)]
 pub async fn list<S: KernelContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -102,6 +107,11 @@ pub async fn list<S: KernelContext>(
     Ok(Json(NotificationList { notifications, unread, has_more }))
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "read", user_id = %ctx.user_id, notification_id = %id),
+)]
 pub async fn read<S: KernelContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -111,6 +121,11 @@ pub async fn read<S: KernelContext>(
     apply(&state, id, Edge::Read).await
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "read_all", user_id = %ctx.user_id),
+)]
 pub async fn read_all<S: KernelContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -143,6 +158,11 @@ pub fn validate_act<'a>(
     Ok((action, note, channel))
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "act", user_id = %ctx.user_id, notification_id = %id),
+)]
 pub async fn act<S: NotifyContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -162,6 +182,11 @@ pub struct DismissQuery {
 }
 
 /// A notice a run still waits on needs `?confirm=true`, and then expires so the run hears.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "dismiss", user_id = %ctx.user_id, notification_id = %id),
+)]
 pub async fn dismiss<S: NotifyContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -190,6 +215,11 @@ fn count(n: usize) -> i64 {
 }
 
 /// Notices a run waits on are kept unless `confirm=true`, which expires them.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "clear_all", user_id = %ctx.user_id),
+)]
 pub async fn clear_all<S: NotifyContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -254,6 +284,7 @@ async fn token_transition(
 }
 
 /// A burnt or expired token answers with the notice as it stands, not an error.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "act_with_token"))]
 pub async fn act_with_token<S: NotifyContext>(
     State(state): State<S>,
     PeerAddr(peer): PeerAddr,
@@ -278,6 +309,7 @@ fn unknown_link(html: bool) -> ApiResult<Response> {
 }
 
 /// Never mutates: link previews and mail scanners fetch it.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "confirm_page"))]
 pub async fn confirm_page<S: KernelContext>(
     State(state): State<S>,
     Path(token): Path<String>,

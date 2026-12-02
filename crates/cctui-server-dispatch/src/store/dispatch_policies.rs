@@ -45,6 +45,11 @@ impl From<Row> for DispatchPolicy {
     }
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "get", user_id = %user_id),
+)]
 pub async fn get(
     exec: impl PgExecutor<'_>,
     user_id: Uuid,
@@ -60,6 +65,11 @@ pub async fn get(
     Ok(row.map(Into::into))
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "upsert", user_id = %user_id),
+)]
 pub async fn upsert(
     exec: impl PgExecutor<'_>,
     user_id: Uuid,
@@ -94,6 +104,11 @@ pub async fn upsert(
     Ok(())
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "delete", user_id = %user_id),
+)]
 pub async fn delete(exec: impl PgExecutor<'_>, user_id: Uuid) -> Result<bool, sqlx::Error> {
     let res = sqlx::query("DELETE FROM dispatch_policies WHERE user_id = $1")
         .bind(user_id)
@@ -104,6 +119,11 @@ pub async fn delete(exec: impl PgExecutor<'_>, user_id: Uuid) -> Result<bool, sq
 
 /// Whether `user_id`'s policy names `dispatcher`, which lets the name resolve
 /// across owners.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "grants_dispatcher", user_id = %user_id, dispatcher = dispatcher),
+)]
 pub async fn grants_dispatcher(
     exec: impl PgExecutor<'_>,
     user_id: Uuid,
@@ -120,6 +140,11 @@ pub async fn grants_dispatcher(
 
 /// Whether the user owning `session_id` has a dispatch policy: the registered
 /// session's user, or the one its dispatch key was minted for.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "session_is_policy_bound", session_id = %session_id),
+)]
 pub async fn session_is_policy_bound(
     exec: impl PgExecutor<'_>,
     session_id: &str,
@@ -140,6 +165,11 @@ pub async fn session_is_policy_bound(
 /// Forwarded dispatches of `user_id` still alive: an unexpired, unrevoked
 /// ephemeral worker key whose session has not reached a terminal state. Only
 /// recorded uses count, as a refused forward still minted a key.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "live_dispatches", user_id = %user_id),
+)]
 pub async fn live_dispatches(exec: impl PgExecutor<'_>, user_id: Uuid) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT count(DISTINCT k.session_id) FROM auth_keys k \
@@ -154,6 +184,11 @@ pub async fn live_dispatches(exec: impl PgExecutor<'_>, user_id: Uuid) -> Result
     .await
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "dispatches_today", user_id = %user_id),
+)]
 pub async fn dispatches_today(
     exec: impl PgExecutor<'_>,
     user_id: Uuid,
@@ -168,6 +203,11 @@ pub async fn dispatches_today(
 }
 
 #[cfg(any(test, feature = "test-support"))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "record_use", user_id = %user_id, session_id = %session_id),
+)]
 pub async fn record_use(
     exec: impl PgExecutor<'_>,
     user_id: Uuid,
@@ -196,6 +236,11 @@ pub enum Reservation {
 /// Count `user_id`'s caps and record the use in one transaction serialised per
 /// user, so concurrent dispatches cannot all read the same count. The lock is
 /// released at commit, before the caller forwards anything.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "reserve_use", user_id = %user_id, session_id = %session_id),
+)]
 pub async fn reserve_use(
     pool: &sqlx::PgPool,
     user_id: Uuid,
@@ -232,12 +277,18 @@ pub async fn reserve_use(
     Ok(Reservation::Granted(id))
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "release_use", use_id = id),
+)]
 pub async fn release_use(exec: impl PgExecutor<'_>, id: i64) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM dispatch_policy_uses WHERE id = $1").bind(id).execute(exec).await?;
     Ok(())
 }
 
 /// Drops uses no cap reads any more: only the current UTC day counts.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "prune_uses"))]
 pub async fn prune_uses(exec: impl PgExecutor<'_>) -> Result<u64, sqlx::Error> {
     let res = sqlx::query(
         "DELETE FROM dispatch_policy_uses WHERE dispatched_at < now() - interval '2 days'",

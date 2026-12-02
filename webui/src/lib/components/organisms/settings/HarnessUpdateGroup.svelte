@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Badge, Button, Checkbox, Input, Select, Switch, Text } from '@dorsk/tsumikit';
+	import { Badge, Button, EmptyState, Input, SegmentedControl, Switch, Text } from '@dorsk/tsumikit';
 	import SettingGroup from '#lib/components/molecules/SettingGroup.svelte';
 	import SettingRow from '#lib/components/molecules/SettingRow.svelte';
 	import { endpoints } from '#lib/queries/index.ts';
@@ -15,6 +15,7 @@
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
 	import { autoSave, serverSave } from './serverSave.svelte.ts';
+	import { asHarnessAutoupdateInfo } from './adminResponses';
 
 	const DEFAULT_HARNESSES = ['claude-code', 'codex'];
 	const CODEX_SANDBOX_DOCS =
@@ -31,7 +32,11 @@
 	let hours = $state('24');
 	let harnesses = $state<string[]>([...DEFAULT_HARNESSES]);
 
-	function apply(next: HarnessAutoupdateInfo) {
+	let malformed = $state(false);
+	function apply(raw: unknown) {
+		const next = asHarnessAutoupdateInfo(raw);
+		malformed = !next;
+		if (!next) return;
 		info = next;
 		const p = next.instance ?? DEFAULT_POLICY;
 		enabled = p.enabled;
@@ -63,7 +68,7 @@
 		const res = await serverSave.run(call);
 		if (!res) return;
 		if (JSON.stringify(draft) === sent) apply(res);
-		else info = res;
+		else info = asHarnessAutoupdateInfo(res) ?? info;
 	}
 	autoSave(
 		() => (info && dirty ? draft : undefined),
@@ -73,6 +78,14 @@
 	function toggleHarness(h: string, on: boolean) {
 		harnesses = on ? [...new Set([...harnesses, h])] : harnesses.filter((x) => x !== h);
 	}
+
+	const overrideOptions = $derived(
+		[
+			{ value: 'inherit', label: m.settings_harness_update_inherit() },
+			{ value: 'on', label: m.settings_harness_update_on() },
+			{ value: 'off', label: m.settings_harness_update_off() }
+		].map((o) => ({ ...o, disabled: serverSave.status === 'pending' }))
+	);
 
 	function overrideValue(row: MachineHarnessInfo): string {
 		if (!row.policy) return 'inherit';
@@ -121,116 +134,99 @@
 </script>
 
 <SettingGroup title={m.settings_harness_update_label()}>
-	<SettingRow
-		label={m.settings_harness_update_enable()}
-		help={m.settings_harness_update_help()}
-		server
-		admin
-		wide
-		selfLabelled
-	>
-		<div class="policy">
+	{#if malformed}
+		<EmptyState size="compact" title={m.settings_sheet_admin_empty()} />
+	{:else}
+		<SettingRow label={m.settings_harness_update_enable()} help={m.settings_harness_update_help()} server admin>
 			<Switch bind:checked={enabled} label={m.settings_harness_update_enable()} />
-			<Input
-				bind:value={hours}
-				inputmode="numeric"
-				aria-label={m.settings_harness_update_interval()}
-				placeholder={m.settings_harness_update_interval()}
-			/>
-			{#each harnessIds as h (h)}
-				<Checkbox
-					label={h}
-					checked={harnesses.includes(h)}
-					onchange={(e) => toggleHarness(h, (e.currentTarget as HTMLInputElement).checked)}
-				/>
-			{/each}
-		</div>
-	</SettingRow>
-
-	{#if info && info.machines.length > 0}
-		<SettingRow label={m.settings_harness_update_machines()} wide selfLabelled>
-			<ul class="machines">
-				{#each info.machines as row (row.machine_id)}
-					<li class="machine">
-						<Text size="sm">{row.name}</Text>
-						<Select
-							value={overrideValue(row)}
-							disabled={serverSave.status === 'pending'}
-							aria-label={m.settings_harness_update_override({ name: row.name })}
-							onchange={(e) => setOverride(row, (e.currentTarget as HTMLSelectElement).value)}
-						>
-							<option value="inherit">{m.settings_harness_update_inherit()}</option>
-							<option value="on">{m.settings_harness_update_on()}</option>
-							<option value="off">{m.settings_harness_update_off()}</option>
-						</Select>
-						{#if row.report}
-							<Text size="xs" tone="faint" numeric>
-								{versionLines(row.report.versions)}
-							</Text>
-							{#if row.report.managed_by_image}
-								<Badge>{m.settings_harness_update_managed_by_image()}</Badge>
-							{/if}
-							{#if deniedHealth(row.report)}
-								{@const denied = deniedHealth(row.report)!}
-								<Badge tone="danger" size="sm" border>
-									{m.settings_machine_health_denied({ name: row.name })}
-								</Badge>
-								<Text size="xs" tone="faint" variant="code">{denied.detail}</Text>
-							{/if}
-							{#each versionSkew(row.report.versions) as skew (skew.harness)}
-								<Badge tone="warn" size="sm" border>
-									{m.settings_harness_skew({
-										harness: harnessLabel(skew.harness, harnessTable()),
-										daemon: skew.daemon,
-										cli: skew.cli
-									})}
-								</Badge>
-								{#if DRAIN_RESTARTABLE.has(skew.harness)}
-									<Button
-										size="sm"
-										disabled={serverSave.status === 'pending' || restarting !== null}
-										onclick={() => restartWhenIdle(row, skew.harness)}
-									>
-										{m.settings_harness_restart_when_idle()}
-									</Button>
-								{/if}
-							{/each}
-							{#if brokenSandbox(row.report.codex_sandbox)}
-								{@const sandbox = brokenSandbox(row.report.codex_sandbox)!}
-								<Badge tone="danger" size="sm" border>
-									{sandbox.state === 'userns_denied'
-										? m.settings_codex_sandbox_userns_denied()
-										: m.settings_codex_sandbox_unknown()}
-								</Badge>
-								<Text size="xs" tone="faint" variant="code">{sandbox.detail}</Text>
-								{#if sandbox.state === 'userns_denied'}
-									<a href={CODEX_SANDBOX_DOCS} target="_blank" rel="noreferrer noopener">
-										<Text size="xs">{m.settings_codex_sandbox_help()}</Text>
-									</a>
-								{/if}
-							{/if}
-							{#each row.report.outcomes as o (o.harness)}
-								<Text size="xs" tone={o.outcome.startsWith('failed') ? 'danger' : 'faint'}>
-									{o.harness}: {o.outcome}
-								</Text>
-							{/each}
-						{:else}
-							<Text size="xs" tone="faint">{m.settings_harness_update_no_report()}</Text>
-						{/if}
-					</li>
-				{/each}
-			</ul>
 		</SettingRow>
+		<SettingRow label={m.settings_harness_update_interval()} server admin>
+			<Input bind:value={hours} inputmode="numeric" style="width:100%" />
+		</SettingRow>
+		{#each harnessIds as h (h)}
+			<SettingRow label={harnessLabel(h, harnessTable())} server admin selfLabelled>
+				<Switch
+					label={harnessLabel(h, harnessTable())}
+					bind:checked={() => harnesses.includes(h), (on) => toggleHarness(h, on)}
+				/>
+			</SettingRow>
+		{/each}
+
+		{#if info && info.machines.length > 0}
+			<SettingRow label={m.settings_harness_update_machines()} wide selfLabelled>
+				<ul class="machines">
+					{#each info.machines as row (row.machine_id)}
+						<li class="machine">
+							<Text size="sm">{row.name}</Text>
+							<SegmentedControl
+								options={overrideOptions}
+								label={m.settings_harness_update_override({ name: row.name })}
+								value={overrideValue(row)}
+								onchange={(v) => setOverride(row, v)}
+							/>
+							{#if row.report}
+								<Text size="xs" tone="faint" numeric>
+									{versionLines(row.report.versions)}
+								</Text>
+								{#if row.report.managed_by_image}
+									<Badge>{m.settings_harness_update_managed_by_image()}</Badge>
+								{/if}
+								{#if deniedHealth(row.report)}
+									{@const denied = deniedHealth(row.report)!}
+									<Badge tone="danger" size="sm" border>
+										{m.settings_machine_health_denied({ name: row.name })}
+									</Badge>
+									<Text size="xs" tone="faint" variant="code">{denied.detail}</Text>
+								{/if}
+								{#each versionSkew(row.report.versions) as skew (skew.harness)}
+									<Badge tone="warn" size="sm" border>
+										{m.settings_harness_skew({
+											harness: harnessLabel(skew.harness, harnessTable()),
+											daemon: skew.daemon,
+											cli: skew.cli
+										})}
+									</Badge>
+									{#if DRAIN_RESTARTABLE.has(skew.harness)}
+										<Button
+											size="sm"
+											disabled={serverSave.status === 'pending' || restarting !== null}
+											onclick={() => restartWhenIdle(row, skew.harness)}
+										>
+											{m.settings_harness_restart_when_idle()}
+										</Button>
+									{/if}
+								{/each}
+								{#if brokenSandbox(row.report.codex_sandbox)}
+									{@const sandbox = brokenSandbox(row.report.codex_sandbox)!}
+									<Badge tone="danger" size="sm" border>
+										{sandbox.state === 'userns_denied'
+											? m.settings_codex_sandbox_userns_denied()
+											: m.settings_codex_sandbox_unknown()}
+									</Badge>
+									<Text size="xs" tone="faint" variant="code">{sandbox.detail}</Text>
+									{#if sandbox.state === 'userns_denied'}
+										<a href={CODEX_SANDBOX_DOCS} target="_blank" rel="noreferrer noopener">
+											<Text size="xs">{m.settings_codex_sandbox_help()}</Text>
+										</a>
+									{/if}
+								{/if}
+								{#each row.report.outcomes as o (o.harness)}
+									<Text size="xs" tone={o.outcome.startsWith('failed') ? 'danger' : 'faint'}>
+										{o.harness}: {o.outcome}
+									</Text>
+								{/each}
+							{:else}
+								<Text size="xs" tone="faint">{m.settings_harness_update_no_report()}</Text>
+							{/if}
+						</li>
+					{/each}
+				</ul>
+			</SettingRow>
+		{/if}
 	{/if}
 </SettingGroup>
 
 <style>
-	.policy {
-		display: flex;
-		align-items: center;
-		gap: var(--sp-2);
-		flex-wrap: wrap;
-	}
 	.machines {
 		display: flex;
 		flex-direction: column;

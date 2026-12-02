@@ -36,6 +36,7 @@ pub async fn sample_percent(conn: &mut PgConnection) -> Result<f64, sqlx::Error>
 
 type TableRow = (String, i64, i64, i64, i64, Option<i64>);
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "tables"))]
 async fn tables(pool: &PgPool) -> Result<Vec<StorageTableSize>, sqlx::Error> {
     let rows: Vec<TableRow> = sqlx::query_as(
         "SELECT c.relname::text, pg_total_relation_size(c.oid), pg_relation_size(c.oid), \
@@ -63,6 +64,7 @@ async fn tables(pool: &PgPool) -> Result<Vec<StorageTableSize>, sqlx::Error> {
         .collect())
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "images"))]
 async fn images(pool: &PgPool) -> Result<StorageImages, sqlx::Error> {
     let (blobs, bytes, table): (i64, i64, i64) = sqlx::query_as(
         "SELECT count(*), COALESCE(sum(byte_len), 0)::int8, \
@@ -80,6 +82,7 @@ async fn images(pool: &PgPool) -> Result<StorageImages, sqlx::Error> {
 type SessionRow =
     (String, Option<String>, Option<String>, Option<String>, Option<String>, i64, i64, i64, i64);
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "sessions"))]
 async fn sessions(
     conn: &mut PgConnection,
     percent: f64,
@@ -125,6 +128,7 @@ async fn sessions(
     Ok((sampled, sessions))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "tools"))]
 async fn tools(conn: &mut PgConnection, percent: f64) -> Result<Vec<StorageToolSize>, sqlx::Error> {
     let sql = format!(
         "WITH r AS MATERIALIZED ( \
@@ -168,6 +172,7 @@ fn bands(keys: [&str; 5]) -> Vec<StorageBucket> {
     keys.into_iter().map(|k| StorageBucket { key: k.to_owned(), results: 0, bytes: 0 }).collect()
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "buckets"))]
 async fn buckets(
     conn: &mut PgConnection,
     percent: f64,
@@ -202,6 +207,7 @@ async fn buckets(
     Ok((by_size, by_age))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "sample"))]
 async fn sample(pool: &PgPool) -> Result<StorageSample, sqlx::Error> {
     let mut tx = pool.begin().await?;
     bound(&mut tx).await?;
@@ -213,6 +219,7 @@ async fn sample(pool: &PgPool) -> Result<StorageSample, sqlx::Error> {
     Ok(StorageSample { percent, rows_sampled, sessions, tools, by_size, by_age })
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "overview"))]
 pub async fn overview(pool: &PgPool) -> Result<StorageOverview, sqlx::Error> {
     let database: i64 =
         sqlx::query_scalar("SELECT pg_database_size(current_database())").fetch_one(pool).await?;

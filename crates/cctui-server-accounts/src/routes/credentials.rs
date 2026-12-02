@@ -27,6 +27,7 @@ pub struct CreateApiKey {
 /// Owner-scoped: a non-admin
 /// sees only the keys they own; an admin sees all (including legacy NULL-owner
 /// rows). The `$1::uuid IS NULL` god-view binding collapses both cases.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "list_api_keys", user_id = %ctx.user_id))]
 pub async fn list_api_keys<S: KernelContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -46,6 +47,7 @@ pub async fn list_api_keys<S: KernelContext>(
 }
 
 /// `POST /keys` — store a provider key owned by the caller.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "create_api_key", user_id = %ctx.user_id))]
 pub async fn create_api_key<S: KernelContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -74,6 +76,7 @@ pub async fn create_api_key<S: KernelContext>(
 /// `DELETE /keys/{id}` — owner-or-admin only. The god-view binding scopes the
 /// `DELETE` so a non-admin can never remove another user's (or a legacy
 /// admin-owned NULL) key; 0 rows affected → 404.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "delete_api_key", user_id = %ctx.user_id, key_id = %id))]
 pub async fn delete_api_key<S: KernelContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,

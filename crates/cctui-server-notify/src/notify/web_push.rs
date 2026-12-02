@@ -260,6 +260,7 @@ async fn stored_or_generated(pool: &PgPool) -> Result<Vapid, String> {
     stored(pool).await?.ok_or_else(|| "VAPID key was not stored".to_owned())
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "load"))]
 async fn load(pool: &PgPool) -> Result<Vapid, String> {
     match std::env::var(ENV_KEY) {
         Ok(raw) if !raw.trim().is_empty() => Vapid::parse(&raw),
@@ -386,6 +387,7 @@ impl WebPush {
         vapid(&pool).await.map_err(SendError::Retry)
     }
 
+    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "push"))]
     async fn push(
         &self,
         to: &Endpoint,

@@ -3,7 +3,7 @@
 	// scrubbing; the textarea holds one extra regex per line, layered on the
 	// daemon's compiled defaults. A line that does not compile is flagged here and
 	// withheld from the save; the server stays authoritative (Rust regex syntax).
-	import { Button, Callout, Checkbox, Switch, Text, Textarea } from '@dorsk/tsumikit';
+	import { Button, Callout, Switch, Text, Textarea } from '@dorsk/tsumikit';
 	import { parseScrubPatterns } from './scrub-patterns';
 	import DetectorList from '#lib/components/molecules/DetectorList.svelte';
 	import RescrubPanel from '#lib/components/molecules/RescrubPanel.svelte';
@@ -30,12 +30,7 @@
 	}
 </script>
 
-<SettingSection
-	id="privacy"
-	icon="◈"
-	title={m.settings_nav_privacy()}
-	description={m.settings_redaction_help()}
->
+<SettingSection id="privacy" icon="◈" title={m.settings_nav_privacy()}>
 	{#if !scrubEnabled}
 		<Callout tone="warn" title={m.settings_redaction_off_title()}>
 			{m.settings_redaction_off_body()}
@@ -47,7 +42,12 @@
 		</Callout>
 	{/if}
 	<SettingGroup>
-		<SettingRow label={m.settings_redaction_enable_label()} help={m.settings_redaction_enable_help()} server>
+		<SettingRow
+			label={m.settings_redaction_enable_label()}
+			help={m.settings_redaction_enable_help()}
+			info={m.settings_redaction_help()}
+			server
+		>
 			<Switch
 				bind:checked={() => scrubEnabled, (v) => settings.setSecretScrubEnabled(v)}
 				label={m.settings_redaction_enable_label()}
@@ -59,12 +59,13 @@
 			disabled={!scrubEnabled}
 			server
 		>
-			<Checkbox
+			<Switch
 				data-journey="redact-outbound"
 				label={m.settings_redaction_outbound_label()}
 				disabled={!scrubEnabled}
-				checked={scrubEnabled && settings.secretScrubOutbound}
-				onchange={(e) => settings.setSecretScrubOutbound((e.currentTarget as HTMLInputElement).checked)}
+				bind:checked={
+					() => scrubEnabled && settings.secretScrubOutbound, (v) => settings.setSecretScrubOutbound(v)
+				}
 			/>
 		</SettingRow>
 		<SettingRow
@@ -73,12 +74,14 @@
 			disabled={!scrubEnabled}
 			server
 		>
-			<Checkbox
+			<Switch
 				data-journey="redact-local-transcripts"
 				label={m.settings_redaction_local_transcripts_label()}
 				disabled={!scrubEnabled}
-				checked={scrubEnabled && settings.secretScrubLocalTranscripts}
-				onchange={(e) => settings.setSecretScrubLocalTranscripts((e.currentTarget as HTMLInputElement).checked)}
+				bind:checked={
+					() => scrubEnabled && settings.secretScrubLocalTranscripts,
+					(v) => settings.setSecretScrubLocalTranscripts(v)
+				}
 			/>
 		</SettingRow>
 		<SettingRow

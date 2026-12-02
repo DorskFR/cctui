@@ -112,6 +112,11 @@ impl BlobStore {
         }
     }
 
+    #[tracing::instrument(
+        target = "otel",
+        skip_all,
+        fields(code.function.name = "write_external", hash = %hash),
+    )]
     pub async fn write_external(&self, hash: &str, bytes: &[u8]) -> sqlx::Result<()> {
         if !is_sha256_hex(hash) {
             return Err(protocol("invalid blob key"));
@@ -133,6 +138,11 @@ impl BlobStore {
         }
     }
 
+    #[tracing::instrument(
+        target = "otel",
+        skip_all,
+        fields(code.function.name = "read_external", hash = %hash),
+    )]
     pub async fn read_external(&self, hash: &str, byte_len: i64) -> sqlx::Result<Vec<u8>> {
         if !is_sha256_hex(hash) {
             return Err(protocol("invalid blob key"));
@@ -158,6 +168,11 @@ impl BlobStore {
         Ok(bytes)
     }
 
+    #[tracing::instrument(
+        target = "otel",
+        skip_all,
+        fields(code.function.name = "delete_external", hash = %hash),
+    )]
     pub async fn delete_external(&self, hash: &str) {
         if !is_sha256_hex(hash) {
             return;
@@ -221,6 +236,11 @@ const REFERENCED_SQL: &str = "SELECT EXISTS (SELECT 1 FROM plugins WHERE archive
 /// The row lock comes first so the reference check runs on a snapshot taken
 /// after any concurrent store or referencing write committed, and the
 /// external bytes go while the row is still locked.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "collect_unreferenced", hash = %hash),
+)]
 async fn collect_unreferenced(
     pool: &sqlx::PgPool,
     store: &BlobStore,

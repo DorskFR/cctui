@@ -9,13 +9,13 @@
 	import { ApiError, errMessage } from '#lib/api.ts';
 	import { useStorageOverview } from '#lib/queries/storageAdmin.ts';
 	import { m } from '#lib/paraglide/messages.js';
-	import { bandLabel, fmtBytes, isExact, sessionLabel } from './serverStorage.logic';
+	import { asStorageOverview, bandLabel, fmtBytes, isExact, sessionLabel } from './serverStorage.logic';
 	import ServerStorageLifecycleGroup from './ServerStorageLifecycleGroup.svelte';
 
 	const TABLES_SHOWN = 10;
 
 	const overview = useStorageOverview();
-	const data = $derived(overview.data);
+	const data = $derived(asStorageOverview(overview.data));
 	const forbidden = $derived(overview.error instanceof ApiError && overview.error.status === 403);
 	const n = (v: number) => v.toLocaleString();
 
@@ -67,8 +67,10 @@
 		<EmptyState size="compact" loading title={m.common_loading()} />
 	{:else if forbidden}
 		<Callout tone="warn" title={m.settings_server_storage_forbidden()} />
-	{:else if !data}
+	{:else if overview.data === undefined}
 		<Callout tone="danger" title={m.settings_server_storage_load_error({ error: errMessage(overview.error) })} />
+	{:else if !data}
+		<EmptyState size="compact" title={m.settings_sheet_storage_empty()} />
 	{:else}
 		<SettingGroup title={m.settings_server_storage_group_database()}>
 			<SettingRow

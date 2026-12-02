@@ -26,6 +26,7 @@ fn forbid_or(ctx: &AuthContext) -> Result<(), AppError> {
     ctx.requires(Scope::Admin).map_err(|s| AppError::new(s, "admin token required"))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "create_user", user_id = %ctx.user_id))]
 pub async fn create_user<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -83,6 +84,7 @@ pub async fn create_user<S: IdentityContext>(
     Ok(Json(CreateUserResponse { id, name: req.name, key: token }))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "list_users", user_id = %ctx.user_id))]
 pub async fn list_users<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -98,6 +100,7 @@ pub async fn list_users<S: IdentityContext>(
     Ok(Json(rows))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "revoke_user", user_id = %ctx.user_id, target_user_id = %id))]
 pub async fn revoke_user<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -118,6 +121,7 @@ pub async fn revoke_user<S: IdentityContext>(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "rotate_user", user_id = %ctx.user_id, target_user_id = %id))]
 pub async fn rotate_user<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -134,6 +138,7 @@ pub async fn rotate_user<S: IdentityContext>(
 /// would accept it, then mint the replacement with the owner's current ceiling
 /// as its grant. One transaction, so the user is never left with two live keys
 /// or none. Returns the new plaintext token.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "rotate_primary_key", target_user_id = %id))]
 async fn rotate_primary_key(pool: &sqlx::PgPool, id: Uuid) -> Result<String, AppError> {
     let old_hash: Option<(String,)> =
         sqlx::query_as("SELECT key_hash FROM users WHERE id = $1 AND revoked_at IS NULL")
@@ -181,6 +186,7 @@ async fn rotate_primary_key(pool: &sqlx::PgPool, id: Uuid) -> Result<String, App
     Ok(token)
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "list_user_machines", user_id = %ctx.user_id, target_user_id = %user_id))]
 pub async fn list_user_machines<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -209,6 +215,7 @@ pub async fn list_user_machines<S: IdentityContext>(
 /// Only allowed once the machine is already
 /// revoked — we preserve the row itself so historical FK references
 /// (sessions, archive entries) don't break, but hide it from the admin UI.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "delete_machine", user_id = %ctx.user_id, machine_id = %id))]
 pub async fn delete_machine<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -238,6 +245,7 @@ pub async fn delete_machine<S: IdentityContext>(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "revoke_machine", user_id = %ctx.user_id, machine_id = %id))]
 pub async fn revoke_machine<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -279,6 +287,7 @@ pub async fn revoke_machine<S: IdentityContext>(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "rename_machine", user_id = %ctx.user_id, machine_id = %id))]
 pub async fn rename_machine<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -310,6 +319,7 @@ pub async fn rename_machine<S: IdentityContext>(
 /// `name` is `NOT NULL`, so a blank name is rejected rather than cleared;
 /// `can_dispatch` flips the per-user dispatch permission. Fields left `None`
 /// are untouched, so the UI can PATCH just the field it changed.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "update_user", user_id = %ctx.user_id, target_user_id = %id))]
 pub async fn update_user<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -363,6 +373,7 @@ pub async fn update_user<S: IdentityContext>(
 /// uploaded skills cascade on the FK; `sessions` reference the user/machine
 /// WITHOUT cascade, so we null those references first (history is preserved,
 /// just disowned). All in one transaction so a partial failure rolls back.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "purge_user", user_id = %ctx.user_id, target_user_id = %id))]
 pub async fn purge_user<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -406,6 +417,7 @@ pub async fn purge_user<S: IdentityContext>(
 
 /// List a user's tokens. Token secrets are never recoverable —
 /// this returns only metadata so the UI can relabel/revoke them.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "list_user_tokens", user_id = %ctx.user_id, target_user_id = %id))]
 pub async fn list_user_tokens<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -423,6 +435,7 @@ pub async fn list_user_tokens<S: IdentityContext>(
 }
 
 /// Relabel a token. `None`/blank clears the label.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "relabel_user_token", user_id = %ctx.user_id, target_user_id = %user_id, token_id = %token_id))]
 pub async fn relabel_user_token<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -447,6 +460,7 @@ pub async fn relabel_user_token<S: IdentityContext>(
 /// Look up the secret behind a `user_tokens` row. Revocation keys off the hash,
 /// not the row id: the same secret also has an `auth_keys` row under a different
 /// id, and auth resolves that one first.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "user_token_hash", target_user_id = %user_id, token_id = %token_id))]
 async fn user_token_hash(
     pool: &sqlx::PgPool,
     user_id: Uuid,
@@ -462,6 +476,7 @@ async fn user_token_hash(
 }
 
 /// Revoke a single token everywhere auth would accept it. Idempotent.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "revoke_user_token", user_id = %ctx.user_id, target_user_id = %user_id, token_id = %token_id))]
 pub async fn revoke_user_token<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -482,6 +497,7 @@ pub async fn revoke_user_token<S: IdentityContext>(
 /// removes it entirely. A token is pure auth surface with no historical FK, so
 /// deleting the row is safe and equivalent to revoking from a security view.
 /// The auth cache is purged so the secret stops working immediately.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "delete_user_token", user_id = %ctx.user_id, target_user_id = %user_id, token_id = %token_id))]
 pub async fn delete_user_token<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -495,6 +511,7 @@ pub async fn delete_user_token<S: IdentityContext>(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "delete_token_rows", target_user_id = %user_id, token_id = %token_id))]
 async fn delete_token_rows(
     pool: &sqlx::PgPool,
     user_id: Uuid,
@@ -515,6 +532,7 @@ async fn delete_token_rows(
     tx.commit().await
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "rotate_machine", user_id = %ctx.user_id, machine_id = %id))]
 pub async fn rotate_machine<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -603,6 +621,7 @@ fn self_or_admin(ctx: &AuthContext, target: Uuid) -> Result<(), AppError> {
 }
 
 /// `GET /users/{id}/acls` — the user's ceiling. Self or admin.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "get_user_acls", user_id = %ctx.user_id, target_user_id = %user_id))]
 pub async fn get_user_acls<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -629,6 +648,7 @@ fn parse_scopes(raw: &[String]) -> Result<Vec<Scope>, AppError> {
 /// user new capabilities is privileged. Setting the ceiling re-intersects all
 /// of the user's keys at the next request (the drift-killer), so demotion is
 /// immediate; the cache is purged to skip the TTL.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "set_user_acls", user_id = %ctx.user_id, target_user_id = %user_id))]
 pub async fn set_user_acls<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -657,6 +677,7 @@ pub async fn set_user_acls<S: IdentityContext>(
 
 /// `GET /users/{id}/keys` — the user's `auth_keys` with their granted scopes. Self
 /// or admin.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "list_user_keys", user_id = %ctx.user_id, target_user_id = %user_id))]
 pub async fn list_user_keys<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -686,6 +707,7 @@ pub async fn list_user_keys<S: IdentityContext>(
 /// `POST /users/{id}/keys`: the
 /// grant is intersected with the owner's ceiling (`key ⊆ user`, the drift
 /// rule): requesting a scope the user doesn't hold is silently dropped.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "mint_user_key", user_id = %ctx.user_id, target_user_id = %user_id))]
 pub async fn mint_user_key<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -751,6 +773,7 @@ pub async fn mint_user_key<S: IdentityContext>(
 /// `PATCH /users/{id}/keys/{kid}/acls` edits the grant
 /// (the secret/hash is untouched, so the token keeps working). Self or admin.
 /// Constrained `key ⊆ user` at edit time; cache purged so it takes effect now.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "set_key_acls", user_id = %ctx.user_id, target_user_id = %user_id, key_id = %key_id))]
 pub async fn set_key_acls<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -788,6 +811,7 @@ pub async fn set_key_acls<S: IdentityContext>(
 /// or admin. Also revokes the legacy mirror rows by hash so the dual-read path
 /// stops accepting it. Cache purged so it stops working immediately.
 #[allow(clippy::cognitive_complexity)]
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "revoke_user_key", user_id = %ctx.user_id, target_user_id = %user_id, key_id = %key_id))]
 pub async fn revoke_user_key<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,

@@ -45,6 +45,7 @@ impl SkillStore {
         Self { root }
     }
 
+    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "ensure_root"))]
     pub async fn ensure_root(&self) -> std::io::Result<()> {
         fs::create_dir_all(&self.root).await
     }
@@ -70,6 +71,7 @@ impl SkillStore {
     ///
     /// `refs` MUST come from a query that succeeded — a short set reads as
     /// "unreferenced" and would delete live bundles.
+    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "sweep_orphans"))]
     pub async fn sweep_orphans(&self, refs: &SkillRefs) -> std::io::Result<usize> {
         let mut entries = match fs::read_dir(&self.root).await {
             Ok(entries) => entries,
@@ -101,6 +103,7 @@ impl SkillStore {
         Ok(removed)
     }
 
+    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "sweep_owner_dir", user_id = %owner))]
     async fn sweep_owner_dir(owner: Uuid, dir: &Path, refs: &SkillRefs) -> std::io::Result<usize> {
         let mut entries = match fs::read_dir(dir).await {
             Ok(entries) => entries,
@@ -126,6 +129,7 @@ impl SkillStore {
     /// Move a bundle from the ownerless layout into `owner`'s directory, but
     /// only when its bytes hash to the owner's recorded `sha256`, so a file
     /// another account overwrote is never handed to the owner.
+    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "adopt_legacy", user_id = %owner, skill = %name))]
     pub async fn adopt_legacy(
         &self,
         owner: Uuid,
@@ -160,6 +164,7 @@ impl SkillStore {
         Ok(true)
     }
 
+    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "write", user_id = %owner, skill = %name))]
     pub async fn write<R: AsyncRead + Unpin>(
         &self,
         owner: Uuid,
@@ -227,6 +232,7 @@ async fn remove_orphan(path: &Path) -> bool {
 /// Read what the registry references, then sweep. Any read failure leaves the
 /// disk untouched: deleting on a partial view of the registry is the one
 /// outcome worse than leaking a bundle.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "sweep_orphans_or_warn"))]
 pub async fn sweep_orphans_or_warn(pool: &sqlx::PgPool, store: &SkillStore) {
     let rows: Vec<(Uuid, String)> =
         match sqlx::query_as("SELECT uploaded_by_user, name FROM skill_registry")

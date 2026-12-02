@@ -14,7 +14,8 @@
 		owned = false,
 		onpage,
 		onmoved,
-		onremove
+		onremove,
+		stays
 	}: {
 		account: OAuthAccount;
 		selected: AccountProvider;
@@ -24,6 +25,7 @@
 		onpage?: (page: PageId) => void;
 		onmoved: () => void;
 		onremove?: (p: AccountProvider) => Promise<unknown>;
+		stays?: (to: URL) => boolean;
 	} = $props();
 
 	let confirmingRemove = $state(false);
@@ -40,6 +42,7 @@
 				{initialPage}
 				{onpage}
 				{onmoved}
+				{stays}
 			/>
 		{/key}
 	{:else}

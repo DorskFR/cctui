@@ -272,6 +272,7 @@ pub fn plugin_backend_route(path: &str) -> Option<&str> {
 }
 
 /// Whether `id` was spawned, directly or further down, by session `root`.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "session_descends_from", session_id = %id))]
 pub async fn session_descends_from(
     pool: &PgPool,
     id: &str,
@@ -389,6 +390,7 @@ impl AuthConfig {
     /// Replaces the env admin tokens. The new set authenticates from the swap
     /// on (seeded on first use if seeding here fails); tokens no longer in it
     /// are revoked and purged afterwards, so one of the two always works.
+    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "set_admin_tokens"))]
     pub async fn set_admin_tokens(&self, tokens: Vec<String>) {
         let next = Arc::new(AdminTokens::new(tokens));
         let previous = std::mem::replace(
@@ -403,6 +405,7 @@ impl AuthConfig {
         }
     }
 
+    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "retire_env_admin", count = hashes.len()))]
     async fn retire_env_admin(&self, hashes: &[String]) {
         if let Err(e) = sqlx::query(
             "UPDATE auth_keys SET revoked_at = now() \
@@ -447,6 +450,7 @@ impl AuthConfig {
     /// Idempotent: re-run safe on every startup. Best-effort — a transient DB error is
     /// logged, never fatal, because env-token validation also still works through the cheap
     /// env short-circuit in `validate()`.
+    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "seed_admin"))]
     pub async fn seed_admin(&self) {
         let admin = self.admin();
         if admin.tokens.is_empty() {
@@ -655,6 +659,7 @@ impl AuthConfig {
 
     /// An env admin token with no `auth_keys` row at all was never seeded (DB
     /// unavailable at startup): seed it and retry. A revoked row is final.
+    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "reseed_env_admin"))]
     async fn reseed_env_admin(&self, hash: &str) -> Result<Option<Principal>, sqlx::Error> {
         let seeded: bool =
             sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM auth_keys WHERE key_hash = $1)")
@@ -670,6 +675,7 @@ impl AuthConfig {
 
     /// The unified `auth_keys` table first, then the legacy tables so a
     /// credential that hasn't been backfilled still resolves.
+    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "resolve"))]
     async fn resolve(&self, hash: &str) -> Result<Option<Principal>, sqlx::Error> {
         if let Some(resolved) = self.validate_api_key(hash).await? {
             return Ok(Some(resolved));
@@ -815,6 +821,7 @@ pub struct NewKey<'a> {
     pub passkey_id: Option<Uuid>,
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "register_key", user_id = %key.user_id, machine_id = ?key.machine_id))]
 pub async fn register_key<'c>(
     exec: impl sqlx::Acquire<'c, Database = sqlx::Postgres>,
     key: NewKey<'_>,
@@ -847,6 +854,7 @@ pub async fn register_key<'c>(
 
 /// Whether the credential behind `ctx` belongs to a person rather than a
 /// machine or dispatcher. Only a human credential may mint human tokens.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "is_human_credential", user_id = %ctx.user_id, key_id = %ctx.key_id))]
 pub async fn is_human_credential(pool: &PgPool, ctx: &AuthContext) -> Result<bool, sqlx::Error> {
     if ctx.machine_id.is_some() {
         return Ok(false);

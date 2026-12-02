@@ -249,6 +249,7 @@ pub async fn fetch_account_info(
 }
 
 /// Fetch one provider row by id. `Ok(None)` = no such provider.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "fetch_provider_info", provider_id = %id))]
 pub async fn fetch_provider_info(
     pool: &sqlx::PgPool,
     id: Uuid,
@@ -407,6 +408,7 @@ pub fn build_rate_limits_json(
 }
 
 /// A compatible endpoint's `base_url` must not reach internal addresses.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "check_base_url"))]
 pub async fn check_base_url(raw: &str) -> Result<(), AppError> {
     cctui_server_kernel::outbound::validate_upstream_url(raw).await.map_err(|e| {
         AppError::new(
@@ -627,6 +629,7 @@ pub struct ProviderWrite {
 /// `encrypted_access_token`, no refresh token, `auth_scheme` = `bearer|api_key`.
 // Linear validator: one branch per optional field, no nesting.
 #[allow(clippy::too_many_lines)]
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "prepare_provider_write"))]
 pub async fn prepare_provider_write(
     spec: &ProviderSpec,
     key: &[u8],
@@ -801,6 +804,7 @@ pub fn validate_provider_settings(v: &serde_json::Value) -> Result<serde_json::V
 
 /// INSERT one provider row under an account. Bubbles the raw `sqlx::Error` so
 /// callers can map a unique violation on `(account_id, family)` to a 409.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "insert_provider", user_id = %user_id, account_id = %account_id))]
 pub async fn insert_provider(
     conn: &mut sqlx::PgConnection,
     user_id: Uuid,
@@ -899,6 +903,7 @@ fn group_providers(
 
 /// `GET /api/v1/accounts/{id}` — one account with its providers (owner-scoped;
 /// admin sees any).
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "get_account", user_id = %ctx.user_id, account_id = %id))]
 pub async fn get_account(
     state: &impl AccountsContext,
     ctx: &AuthContext,
@@ -913,6 +918,7 @@ pub async fn get_account(
 /// `POST /api/v1/accounts` — register an account identity, optionally with its
 /// first provider credential in the same call (the legacy one-shot shape: a
 /// body carrying `provider` + credential fields).
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "create_account", user_id = %ctx.user_id))]
 pub async fn create_account(
     state: &impl AccountsContext,
     ctx: &AuthContext,
@@ -972,6 +978,7 @@ pub async fn create_account(
 ///
 /// Provider fields moved to the provider routes; sending them here 400s with a pointer.
 /// Accounts holding a managed provider (the litellm shim) are read-only.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "update_account", user_id = %ctx.user_id, account_id = %id))]
 pub async fn update_account(
     state: &impl AccountsContext,
     ctx: &AuthContext,
@@ -1089,6 +1096,7 @@ pub async fn update_account(
 
 /// Set an account's relative plan size for pool aggregates (owner-scoped, like
 /// the veto). Validated by the caller: finite and positive.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "set_pool_weight", account_id = %id))]
 pub async fn set_pool_weight(
     state: &impl AccountsContext,
     id: Uuid,
@@ -1117,6 +1125,7 @@ pub async fn set_pool_weight(
 /// flipped, which is not what "stop lending this out" means. The prune is
 /// best-effort — [`crate::store::account_pools::usable_members`] re-checks the
 /// flag at every election, so a failed prune costs tidiness, not safety.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "set_pool_eligible", account_id = %id))]
 pub async fn set_pool_eligible(
     state: &impl AccountsContext,
     id: Uuid,
@@ -1153,6 +1162,7 @@ pub async fn set_pool_eligible(
 
 /// `DELETE /api/v1/accounts/{id}` — delete the identity (cascades its providers
 /// and their `session_tokens`).
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "delete_account", user_id = %ctx.user_id, account_id = %id))]
 pub async fn delete_account(
     state: &impl AccountsContext,
     ctx: &AuthContext,
@@ -1186,6 +1196,7 @@ pub async fn delete_account(
 /// existing account (pasted-token / compatible-endpoint path; the OAuth flows
 /// attach via `oauth/start`'s `account_id`). 409 if the account already has a
 /// provider of that family.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "add_provider", user_id = %ctx.user_id, account_id = %id))]
 pub async fn add_provider(
     state: &impl AccountsContext,
     ctx: &AuthContext,
@@ -1252,6 +1263,7 @@ pub const UPDATE_PROVIDER_SQL: &str = "UPDATE account_providers SET \
 /// limits, and settings are editable for every provider. Managed providers are read-only.
 // Linear handler: per-field optional updates built into one dynamic UPDATE.
 #[allow(clippy::too_many_lines)]
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "update_provider", user_id = %ctx.user_id, account_id = %id, provider_id = %provider_id))]
 pub async fn update_provider(
     state: &impl AccountsContext,
     ctx: &AuthContext,
@@ -1388,6 +1400,7 @@ pub async fn update_provider(
 
 /// Sessions bound to `provider_id` that currently carry a soft-limit block. The
 /// session row owns the block, so a block another replica set is visible here.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "soft_limit_blocked_sessions", provider_id = %provider_id))]
 pub async fn soft_limit_blocked_sessions(
     pool: &sqlx::PgPool,
     provider_id: Uuid,
@@ -1432,6 +1445,7 @@ pub fn soft_limit_blocks_to_clear(
 /// After a provider's soft-limit config is raised, lift the blocks it holds that
 /// are now under cap. Best-effort: any DB/usage error is swallowed so
 /// the surrounding PATCH still succeeds.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "reevaluate_soft_limit_block", provider_id = %provider_id))]
 pub async fn reevaluate_soft_limit_block(
     state: &impl AccountsContext,
     provider_id: Uuid,
@@ -1461,6 +1475,7 @@ pub async fn reevaluate_soft_limit_block(
 /// `DELETE /api/v1/accounts/{id}/providers/{provider_id}` — remove one provider
 /// credential (cascades its `session_tokens`). The identity and its other
 /// providers stay.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "delete_provider", user_id = %ctx.user_id, account_id = %id, provider_id = %provider_id))]
 pub async fn delete_provider(
     state: &impl AccountsContext,
     ctx: &AuthContext,
@@ -1484,6 +1499,7 @@ pub async fn delete_provider(
 ///
 /// "alice (anthropic)" + "alice (openai)" → one "alice". 409 if the target already has a
 /// provider of that family.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "move_provider", user_id = %ctx.user_id, account_id = %id, provider_id = %provider_id))]
 pub async fn move_provider(
     state: &impl AccountsContext,
     ctx: &AuthContext,
@@ -1666,6 +1682,7 @@ pub fn split_code_state(pasted: &str) -> (String, Option<String>) {
 }
 
 /// Drop pending logins older than the TTL (lazy sweep on start).
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "sweep_expired_logins"))]
 pub async fn sweep_expired_logins(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
     sqlx::query(
         "DELETE FROM oauth_pending_logins \
@@ -1678,6 +1695,7 @@ pub async fn sweep_expired_logins(pool: &sqlx::PgPool) -> Result<(), sqlx::Error
 }
 
 /// Store a pending login under `nonce`; the database clock stamps it.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "stash_pending_login"))]
 pub async fn stash_pending_login(
     pool: &sqlx::PgPool,
     nonce: &str,
@@ -1702,6 +1720,7 @@ pub async fn stash_pending_login(
 /// `claimant` is the caller's user id, or `None` for the admin token, which may finish any
 /// login it started on behalf of an owner. `Ok(None)` covers unknown, expired, already
 /// consumed, and another user's nonce alike.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "claim_pending_login"))]
 pub async fn claim_pending_login(
     pool: &sqlx::PgPool,
     nonce: &str,
@@ -1726,6 +1745,7 @@ pub async fn claim_pending_login(
 /// Generates PKCE + a nonce, stashes a pending record, and returns the authorize URL for
 /// the webui to open in a new tab. With `account_id` the finish attaches to that existing
 /// account.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "oauth_start", user_id = %ctx.user_id))]
 pub async fn oauth_start(
     state: &impl AccountsContext,
     ctx: &AuthContext,
@@ -1804,6 +1824,7 @@ pub async fn oauth_start(
 /// same-family credential in place — the Reauthenticate button).
 // Linear handler: consume pending record, exchange code, store per provider.
 #[allow(clippy::too_many_lines)]
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "oauth_finish", user_id = %ctx.user_id))]
 pub async fn oauth_finish(
     state: &impl AccountsContext,
     ctx: &AuthContext,
@@ -1987,6 +2008,7 @@ pub fn urlencoding(s: &str) -> String {
     out
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "require_account_owner", user_id = %ctx.user_id, account_id = %id))]
 pub async fn require_account_owner(
     state: &impl AccountsContext,
     ctx: &AuthContext,

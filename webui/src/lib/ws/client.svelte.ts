@@ -45,6 +45,7 @@ import { DeliveryTracker, type DeliverySnapshot } from './delivery';
 import { StreamCatchUp } from './catchup';
 import { endpoints } from '../queries/endpoints';
 import { conversationCursor, rewindConversation } from '../queries/sessions';
+import { activeTraceparent } from '../telemetry';
 
 export interface CctuiverseChangedEvent {
 	session_id: string | null;
@@ -58,6 +59,11 @@ type PtyCb = (data: Uint8Array) => void;
 export type TextDelta = { item_id: string; delta: string };
 type TextDeltaCb = (delta: TextDelta) => void;
 type GithubCb = (ev: GithubEvent) => void;
+
+function traced(): { traceparent?: string } {
+	const traceparent = activeTraceparent();
+	return traceparent ? { traceparent } : {};
+}
 
 /**
  * Single shared TUI websocket. Streams live AgentEvents for subscribed
@@ -655,7 +661,8 @@ export class WsClient {
 			...(clientMsgId ? { client_msg_id: clientMsgId } : {}),
 			...(askPicks ? { ask_picks: askPicks } : {}),
 			...(turnId ? { turn_id: turnId } : {}),
-			...(dictated ? { dictated } : {})
+			...(dictated ? { dictated } : {}),
+			...traced()
 		});
 	}
 
@@ -698,7 +705,8 @@ export class WsClient {
 			session_id: sessionId,
 			request_id: requestId,
 			behavior: allow ? 'allow' : 'deny',
-			...(optionId ? { option_id: optionId } : {})
+			...(optionId ? { option_id: optionId } : {}),
+			...traced()
 		});
 		this.prompts.removePerm(sessionId, requestId);
 	}

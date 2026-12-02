@@ -45,6 +45,16 @@ fn bad_request(error: impl Into<String>) -> (StatusCode, Json<ApiError>) {
 /// session-scoped gateway token bound to it and inject the gateway base-url +
 /// token into the worker env. Raw OAuth tokens never leave the server. With
 /// no account named, see [`default_account_name`].
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(
+        code.function.name = "resolve_spawn_account",
+        user_id = %target.uid,
+        adapter = %target.adapter_id,
+        session_id = %target.token_session_id,
+    ),
+)]
 pub async fn resolve_spawn_account(
     state: &impl MachineAccountContext,
     target: &AccountTarget,
@@ -127,6 +137,16 @@ pub async fn resolve_spawn_account(
 /// for the session. Resolution is by (account identity, harness family): the
 /// adapter names the family, and the identity carries at most one provider
 /// row per family.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(
+        code.function.name = "mint_account_env",
+        user_id = %target.uid,
+        account = account_name,
+        pool_id = ?bound_pool,
+    ),
+)]
 async fn mint_account_env(
     state: &impl MachineAccountContext,
     target: &AccountTarget,
@@ -210,6 +230,11 @@ async fn mint_account_env(
 /// An
 /// unbound desktop worker would run on the machine owner's ambient login, so
 /// the server never guesses between accounts.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "default_account_name", user_id = %user_id, adapter = adapter_id),
+)]
 pub async fn default_account_name(
     state: &impl MachineAccountContext,
     user_id: Uuid,
@@ -253,6 +278,15 @@ pub type AutoAccountRow = (
 /// local `anthropic-compatible` or `fireworks` endpoint, which always looks
 /// wide open, won any `auto_account` election its catalog did not exclude.
 /// Naming the account (`account: "..."`) still binds it.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(
+        code.function.name = "auto_account_candidates",
+        user_id = %user_id,
+        owned_only = owned_only,
+    ),
+)]
 pub async fn auto_account_candidates(
     exec: impl sqlx::PgExecutor<'_>,
     user_id: Uuid,
@@ -290,6 +324,11 @@ pub async fn auto_account_candidates(
 /// cold one costs a single tokenless call per account, made concurrently. An
 /// account whose usage cannot be read is ranked but never treated as
 /// exhausted — see the fail-open note on `pick_account`.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "auto_account_name", user_id = %user_id),
+)]
 pub async fn auto_account_name(
     state: &impl MachineAccountContext,
     user_id: Uuid,
@@ -301,6 +340,15 @@ pub async fn auto_account_name(
 
 /// `owned_only` drops accounts merely shared with the caller. An election the
 /// user did not ask for must not spend another owner's allocation.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(
+        code.function.name = "auto_account_name_scoped",
+        user_id = %user_id,
+        owned_only = owned_only,
+    ),
+)]
 pub async fn auto_account_name_scoped(
     state: &impl MachineAccountContext,
     user_id: Uuid,

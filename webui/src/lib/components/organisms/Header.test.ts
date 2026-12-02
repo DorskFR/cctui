@@ -106,13 +106,17 @@ describe('the system bar carries no ? button', () => {
 		const tail = document.querySelector('.tail') as HTMLElement;
 		const controls = [...tail.querySelectorAll('button, a')].map((el) => el.textContent?.trim());
 		expect(controls).not.toContain('?');
-		expect(tail.querySelector('a[href="/settings/guides"]')).toBeNull();
+		expect(tail.querySelector('a[href="/help"]')).toBeNull();
 	});
 
-	it('leaves Getting started to Settings › Guides, not the user menu', async () => {
+	it('opens Help & guides from the user menu', async () => {
 		render();
 		await openUserMenu();
+		const help = rowByText('Help & guides');
+		expect(help).not.toBeNull();
 		expect(rowByText('Getting started')).toBeNull();
+		help?.click();
+		expect(goto).toHaveBeenCalledWith('/help');
 	});
 
 	it('gives every menu row an icon', async () => {

@@ -3,6 +3,11 @@ use cctui_proto::harness::{AdapterBinary, HarnessReport};
 use cctui_server_kernel::error::AppError;
 use uuid::Uuid;
 type Binaries = std::collections::BTreeMap<String, AdapterBinary>;
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "machine_report", machine_id = %machine_id),
+)]
 pub async fn machine_report(
     pool: &sqlx::PgPool,
     machine_id: Uuid,
@@ -17,6 +22,11 @@ pub async fn machine_report(
 }
 
 /// What the machine's daemon last reported for its enabled harnesses' binaries.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "reported_binaries", machine_id = %machine_id),
+)]
 pub async fn reported_binaries(
     pool: &sqlx::PgPool,
     machine_id: Uuid,

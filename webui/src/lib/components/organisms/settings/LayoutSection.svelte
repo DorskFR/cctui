@@ -5,7 +5,8 @@
 	import SettingRow from '#lib/components/molecules/SettingRow.svelte';
 	import SettingSection from '#lib/components/molecules/SettingSection.svelte';
 	import MonitoringGroup from './MonitoringGroup.svelte';
-	import RowInfo from './RowInfo.svelte';
+	import EditorRow from './EditorRow.svelte';
+	import { useMachineResources } from '#lib/queries/index.ts';
 	import {
 		settings,
 		type NavPosition,
@@ -67,6 +68,14 @@
 		{ value: 'normal', label: m.settings_row_density_normal() },
 		{ value: 'compact', label: m.settings_row_density_compact() }
 	];
+
+	const monitored = useMachineResources(() => hasFeature('machine_spawn'));
+	const monitoringSummary = $derived(
+		m.settings_sheet_monitoring_summary({
+			on: (monitored.data ?? []).filter((r) => settings.monitoredMachines.includes(r.machine_id)).length,
+			total: monitored.data?.length ?? 0
+		})
+	);
 </script>
 
 <SettingSection id="layout" icon="▦" title={m.settings_sec_layout()}>
@@ -107,11 +116,11 @@
 		{#each panels as p (p.key)}
 			{#snippet panelHelp()}
 				{p.dock.width ? `${p.dock.width}px` : m.settings_panels_width_default()}
-				<RowInfo text={p.help} />
 			{/snippet}
 			<SettingRow
 				label={p.label}
 				helpSlot={panelHelp}
+				info={p.help}
 				selfLabelled
 				journey={p.key === 'conversation' ? 'setting' : undefined}
 				journeyKey={p.key === 'conversation' ? 'conversation-dock' : undefined}
@@ -149,7 +158,15 @@
 	</SettingGroup>
 
 	{#if hasFeature('machine_spawn')}
-		<MonitoringGroup />
+		<SettingGroup>
+			<EditorRow
+				label={m.settings_monitoring_title()}
+				help={monitoringSummary}
+				info={m.settings_monitoring_machines_help()}
+			>
+				<MonitoringGroup />
+			</EditorRow>
+		</SettingGroup>
 	{/if}
 </SettingSection>
 

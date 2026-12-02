@@ -382,6 +382,7 @@ pub use cctui_proto::api::events::EventRecord;
 /// detached path only logs.
 ///
 /// [`ServerEvent::Event`]: cctui_proto::ws::ServerEvent::Event
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "record_now", kind = %event.kind, session_id = ?event.session_id))]
 pub async fn record_now(
     pool: &sqlx::PgPool,
     bus: &Bus,
@@ -454,6 +455,7 @@ async fn enrich(pool: &sqlx::PgPool, event: &mut Event) {
 pub const RETENTION_KEY: &str = "event_retention_days";
 pub const DEFAULT_RETENTION_DAYS: i64 = 90;
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "retention_days"))]
 pub async fn retention_days(pool: &sqlx::PgPool) -> i64 {
     sqlx::query_scalar::<_, Value>("SELECT value FROM instance_settings WHERE key = $1")
         .bind(RETENTION_KEY)
@@ -467,6 +469,7 @@ pub async fn retention_days(pool: &sqlx::PgPool) -> i64 {
 }
 
 /// Delete rows older than the retention window; the number removed.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "prune"))]
 pub async fn prune(pool: &sqlx::PgPool) -> u64 {
     let days = retention_days(pool).await;
     if days == 0 {

@@ -55,6 +55,7 @@ pub async fn host_gate<S: ExtrasContext>(
     }
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "handle", preview_id = %preview_id))]
 pub async fn handle(state: impl ExtrasContext, preview_id: &str, request: Request) -> Response {
     let Some(preview) = state.preview().get(state.pool(), preview_id).await else {
         return page(StatusCode::NOT_FOUND, "No such preview", "This preview is not open.");
@@ -87,6 +88,7 @@ pub async fn handle(state: impl ExtrasContext, preview_id: &str, request: Reques
 
 /// Tunnel locally when this pod holds the daemon link, else hand the request to
 /// the pod that does. Auth has already happened on the receiving pod.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "serve", preview_id = %preview.id, session_id = %preview.session_id))]
 pub async fn serve(state: impl ExtrasContext, preview: Preview, request: Request) -> Response {
     if state.preview().local(&preview.id).is_some() {
         return if is_websocket_upgrade(request.headers()) {
@@ -109,6 +111,7 @@ pub async fn serve(state: impl ExtrasContext, preview: Preview, request: Request
 
 /// Serve a preview request that arrived over the internal hop: this pod must
 /// hold the link, so a stale presence row cannot bounce it onwards.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "serve_local_only", preview_id = %preview.id, session_id = %preview.session_id))]
 pub async fn serve_local_only(
     state: impl ExtrasContext,
     preview: Preview,
@@ -124,6 +127,7 @@ pub async fn serve_local_only(
     }
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "redeem", preview_id = %preview.id))]
 async fn redeem(
     state: &impl ExtrasContext,
     preview: &Preview,
@@ -246,6 +250,7 @@ fn gateway_error(text: &str) -> Response {
     page(StatusCode::BAD_GATEWAY, "Preview unavailable", text)
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "tunnel_http", preview_id = %preview.id, machine_id = %preview.machine_id))]
 async fn tunnel_http(state: impl ExtrasContext, preview: Preview, request: Request) -> Response {
     let (parts, body) = request.into_parts();
     let declared = body.size_hint();
@@ -317,6 +322,7 @@ async fn tunnel_http(state: impl ExtrasContext, preview: Preview, request: Reque
         .unwrap_or_else(|_| gateway_error("Malformed upstream response."))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "pump_request_body", preview_id = %preview.id))]
 async fn pump_request_body(
     state: &impl ExtrasContext,
     preview: &Preview,
@@ -344,6 +350,7 @@ async fn pump_request_body(
     }
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "tunnel_ws", preview_id = %preview.id, machine_id = %preview.machine_id))]
 async fn tunnel_ws(state: impl ExtrasContext, preview: Preview, request: Request) -> Response {
     let (mut parts, _) = request.into_parts();
     let (stream_id, head_rx, body_rx) = state.preview().open_stream(&preview.id);
@@ -405,6 +412,7 @@ async fn tunnel_ws(state: impl ExtrasContext, preview: Preview, request: Request
     upgrade.on_upgrade(move |socket| pump_ws(state, preview, stream_id, socket, body_rx))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "pump_ws", preview_id = %preview.id))]
 async fn pump_ws(
     state: impl ExtrasContext,
     preview: Preview,

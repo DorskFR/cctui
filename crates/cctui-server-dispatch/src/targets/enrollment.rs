@@ -31,6 +31,11 @@ pub struct EnrollResponse {
     pub server_version: &'static str,
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "enroll", user_id = %ctx.user_id),
+)]
 pub async fn enroll<S: DispatchCore>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -82,6 +87,11 @@ pub async fn enroll<S: DispatchCore>(
 /// Create the machine row and its key, granted the owner's full ceiling so it
 /// behaves exactly like the owner. The ceiling is read before anything is
 /// written: a DB error fails the enroll instead of minting a scopeless key.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "enroll_machine", user_id = %user_id),
+)]
 async fn enroll_machine(
     pool: &sqlx::PgPool,
     user_id: Uuid,
@@ -136,6 +146,11 @@ async fn enroll_machine(
 /// and soft-deletes the row in one step (the admin purge flow requires a
 /// prior revoke; self-deenroll does both). Unexpected pod deaths leave a row
 /// to be cleaned via the admin revoke/delete UI.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "deenroll", user_id = %ctx.user_id, machine_id = ?ctx.machine_id),
+)]
 pub async fn deenroll<S: DispatchCore>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,

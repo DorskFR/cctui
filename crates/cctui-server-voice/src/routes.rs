@@ -51,9 +51,14 @@ fn config_info(c: SpeechConfig) -> VoiceConfigInfo {
     }
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "config", user_id = %ctx.user_id),
+)]
 pub async fn config<S: VoiceContext>(
     State(state): State<S>,
-    Extension(_ctx): Extension<AuthContext>,
+    Extension(ctx): Extension<AuthContext>,
 ) -> Result<Json<VoiceConfigInfo>, AppError> {
     Ok(Json(config_info(state.read_speech().await?.0)))
 }
@@ -67,6 +72,7 @@ struct AudioForm {
 
 /// The `file`, `language` and `model` parts of a transcribe request, the
 /// audio capped at [`MAX_AUDIO_BYTES`].
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "read_audio_form"))]
 async fn read_audio_form(mut multipart: Multipart) -> Result<AudioForm, AppError> {
     let bad = |msg: &str| AppError::new(StatusCode::BAD_REQUEST, msg);
     let (mut audio, mut mime, mut language, mut model) = (None, None, None, None);
@@ -107,9 +113,14 @@ async fn read_audio_form(mut multipart: Multipart) -> Result<AudioForm, AppError
     Ok(AudioForm { audio, mime, language: trimmed(language), model: trimmed(model) })
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "transcribe", user_id = %ctx.user_id),
+)]
 pub async fn transcribe<S: VoiceContext>(
     State(state): State<S>,
-    Extension(_ctx): Extension<AuthContext>,
+    Extension(ctx): Extension<AuthContext>,
     multipart: Multipart,
 ) -> Result<Json<VoiceTranscript>, AppError> {
     let form = read_audio_form(multipart).await?;
@@ -121,9 +132,14 @@ pub async fn transcribe<S: VoiceContext>(
     Ok(Json(VoiceTranscript { text }))
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "speak", user_id = %ctx.user_id),
+)]
 pub async fn speak<S: VoiceContext>(
     State(state): State<S>,
-    Extension(_ctx): Extension<AuthContext>,
+    Extension(ctx): Extension<AuthContext>,
     Json(req): Json<VoiceSpeakRequest>,
 ) -> Result<Response, AppError> {
     if req.text.trim().is_empty() {
@@ -154,9 +170,14 @@ pub async fn speak<S: VoiceContext>(
         .into_response())
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "voices", user_id = %ctx.user_id),
+)]
 pub async fn voices<S: VoiceContext>(
     State(state): State<S>,
-    Extension(_ctx): Extension<AuthContext>,
+    Extension(ctx): Extension<AuthContext>,
 ) -> Result<Json<VoiceVoices>, AppError> {
     let client = state.speech_client().await?;
     let voices = client.voices().await.map_err(|e| speech_error(&e))?;

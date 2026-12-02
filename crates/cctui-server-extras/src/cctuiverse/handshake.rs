@@ -62,6 +62,7 @@ fn b64_key(raw: &str) -> Option<[u8; 32]> {
     URL_SAFE_NO_PAD.decode(raw).ok()?.try_into().ok()
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "create_invite", user_id = %user_id))]
 pub async fn create_invite(
     state: &impl ExtrasContext,
     user_id: Uuid,
@@ -122,6 +123,7 @@ pub async fn create_invite(
 /// create our link for `session_id`, run the handshake against
 /// the inviter, and activate on success. Any refusal leaves no row behind,
 /// and once the inviter may have committed, a refusal also closes its side.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "join", user_id = %user_id, session_id = %session_id))]
 pub async fn join(
     state: &impl ExtrasContext,
     user_id: Uuid,
@@ -222,6 +224,7 @@ pub async fn join(
 
 /// Give up on a join the inviter may already have committed: close this side,
 /// keeping (or restoring) its key until the queued close notice settles.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "withdraw", link_id = %id))]
 async fn withdraw(state: &impl ExtrasContext, seed: &Seed, id: Uuid) {
     let row: Result<Option<LinkRow>, _> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "UPDATE cctuiverse_links SET state = 'closed', closed_at = COALESCE(closed_at, now()), \
@@ -259,6 +262,7 @@ fn accepted(
     Some((key, label, r.kind, room))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "discard", link_id = %id))]
 async fn discard(state: &impl ExtrasContext, id: Uuid) {
     let _ = sqlx::query("DELETE FROM cctuiverse_links WHERE id = $1 AND state = 'pending'")
         .bind(id)
@@ -283,6 +287,7 @@ pub fn signed_path(external_url: &str, request_path: &str) -> String {
 
 /// Inviter side of `POST /cctuiverse/v1/join`. Every refusal is the same 404.
 /// The token is checked before the joiner URL is resolved or a nonce stored.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "accept"))]
 pub async fn accept(
     state: &impl ExtrasContext,
     caller: &str,

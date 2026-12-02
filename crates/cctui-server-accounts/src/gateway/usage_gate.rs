@@ -112,6 +112,7 @@ pub mod shared {
 
     /// # Errors
     /// The database refused the claim.
+    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "claim", account_id = %account))]
     pub async fn claim(pool: &PgPool, account: Uuid, interval: Duration) -> sqlx::Result<Claim> {
         let claimed: Option<i32> = sqlx::query_scalar(
             "INSERT INTO account_usage_reads (account_id, read_after) \
@@ -145,6 +146,7 @@ pub mod shared {
 
     /// # Errors
     /// The database refused the write.
+    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "succeeded", account_id = %account))]
     pub async fn succeeded(
         pool: &PgPool,
         account: Uuid,
@@ -166,6 +168,7 @@ pub mod shared {
 
     /// # Errors
     /// The database refused the write.
+    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "failed", account_id = %account))]
     pub async fn failed(
         pool: &PgPool,
         account: Uuid,

@@ -6,11 +6,10 @@
 	import PageHead from '#lib/components/molecules/PageHead.svelte';
 	import { errMessage } from '#lib/api.ts';
 	import { hasFeature } from '#lib/features.svelte.ts';
-	import { useCancelInboxEvent, useInboxEvents, useRetryInboxEvent } from '#lib/queries/inbox.ts';
+	import { useCancelInboxEvent, useRetryInboxEvent } from '#lib/queries/inbox.ts';
 	import {
 		useDismissAllFailedDispatches,
 		useDismissFailedDispatch,
-		useFailedDispatchHistory,
 		useRedispatch
 	} from '#lib/queries/failedDispatches.ts';
 	import { usePresets } from '#lib/queries/presets.ts';
@@ -21,34 +20,28 @@
 	import ActivityFilterBar from './ActivityFilterBar.svelte';
 	import ActivityDays from './ActivityDays.svelte';
 	import {
+		entriesOf,
 		filtersToParams,
-		fromDispatch,
-		fromEvent,
-		fromInbox,
-		fromNotification,
-		horizon,
 		isFiltered,
 		parseFilters,
 		view,
 		type ActivityEntry,
 		type ActivityFilters,
-		type ActivityKind,
 		type Names,
 		type RowAction
 	} from './activity.logic';
-	import { useEventPages, useNotificationPages, useWebhookNames } from './activity.queries';
+	import { useActivityPages, useRefreshActivity, useWebhookNames } from './activity.queries';
 
 	const filters = $derived(parseFilters(page.url.searchParams));
-	const wants = (k: ActivityKind) => filters.kinds.length === 0 || filters.kinds.includes(k);
 	const automation = $derived(hasFeature('automation'));
 
-	const inbox = useInboxEvents(() => automation && wants('inbox'));
-	const failures = useFailedDispatchHistory();
-	const events = useEventPages(() => wants('event'));
-	const notices = useNotificationPages(() => wants('notification'));
+	const activity = useActivityPages(() => filters);
+	const refresh = useRefreshActivity();
 	const sessions = useSessions(() => false);
 	const presets = usePresets();
-	const webhooks = useWebhookNames(() => automation && wants('inbox'));
+	const webhooks = useWebhookNames(
+		() => automation && (filters.kinds.length === 0 || filters.kinds.includes('inbox'))
+	);
 
 	const retryInbox = useRetryInboxEvent();
 	const cancelInbox = useCancelInboxEvent();
@@ -62,29 +55,10 @@
 		presets: new Map((presets.data ?? []).map((p) => [p.id, p.name] as const)),
 		webhooks: webhooks.data ?? new Map()
 	});
-	const eventRows = $derived(events.data?.pages.flatMap((p) => p.rows) ?? []);
-	const noticeRows = $derived(notices.data?.pages.flatMap((p) => p.rows) ?? []);
-
-	const entries = $derived<ActivityEntry[]>([
-		...(automation && wants('inbox') && Array.isArray(inbox.data) ? inbox.data.map((e) => fromInbox(e, names)) : []),
-		...(wants('dispatch') && Array.isArray(failures.data) ? failures.data.map(fromDispatch) : []),
-		...(wants('event') ? eventRows.map((ev) => fromEvent(ev, names)) : []),
-		...(wants('notification') ? noticeRows.map((n) => fromNotification(n, names)) : [])
-	]);
-	const oldest = (times: string[]) => (times.length ? Math.min(...times.map(Date.parse)) : null);
-	const cutoff = $derived(
-		horizon([
-			{
-				oldest: oldest(eventRows.map((e) => e.occurred_at)),
-				hasMore: wants('event') && !!events.hasNextPage
-			},
-			{
-				oldest: oldest(noticeRows.map((n) => n.created_at)),
-				hasMore: wants('notification') && !!notices.hasNextPage
-			}
-		])
+	const entries = $derived<ActivityEntry[]>(
+		entriesOf(activity.data?.pages.flatMap((p) => (Array.isArray(p?.items) ? p.items : [])) ?? [], names)
 	);
-	const shown = $derived(view(entries, filters, cutoff));
+	const shown = $derived(view(entries, filters));
 	const counts = $derived.by(() => {
 		const c: Record<string, number> = {};
 		for (const e of entries) {
@@ -94,26 +68,12 @@
 		return c;
 	});
 
-	const loading = $derived(
-		(automation && wants('inbox') && inbox.isPending) ||
-			(wants('dispatch') && failures.isPending) ||
-			(wants('event') && events.isPending) ||
-			(wants('notification') && notices.isPending)
-	);
+	const loading = $derived(activity.isPending);
 	const errors = $derived(
-		(
-			[
-				[m.activity_kind_inbox(), automation && wants('inbox') ? inbox.error : null],
-				[m.activity_kind_dispatch(), wants('dispatch') ? failures.error : null],
-				[m.activity_kind_event(), wants('event') ? events.error : null],
-				[m.activity_kind_notification(), wants('notification') ? notices.error : null]
-			] as [string, Error | null][]
-		).filter((p): p is [string, Error] => p[1] !== null)
+		activity.error ? ([[m.activity_title(), activity.error]] as [string, Error][]) : []
 	);
-	const canLoadMore = $derived(
-		(wants('event') && !!events.hasNextPage) || (wants('notification') && !!notices.hasNextPage)
-	);
-	const fetchingMore = $derived(events.isFetchingNextPage || notices.isFetchingNextPage);
+	const canLoadMore = $derived(!!activity.hasNextPage);
+	const fetchingMore = $derived(activity.isFetchingNextPage);
 
 	const record = $derived(page.url.searchParams.get('record'));
 	const focused = $derived(record ? `dispatch:${record}` : null);
@@ -137,14 +97,11 @@
 	}
 
 	async function loadMore() {
-		await Promise.all([
-			wants('event') && events.hasNextPage ? events.fetchNextPage() : null,
-			wants('notification') && notices.hasNextPage ? notices.fetchNextPage() : null
-		]);
+		await activity.fetchNextPage();
 	}
 
 	const openDispatchFailures = $derived(
-		wants('dispatch') ? entries.filter((e) => e.kind === 'dispatch' && e.state === 'failed').length : 0
+		entries.filter((e) => e.kind === 'dispatch' && e.state === 'failed').length
 	);
 
 	async function dismissAll() {
@@ -155,6 +112,7 @@
 			toasts.error(errMessage(e));
 		} finally {
 			clearing = false;
+			await refresh();
 		}
 	}
 
@@ -170,6 +128,8 @@
 			}
 		} catch (e) {
 			toasts.error(errMessage(e));
+		} finally {
+			await refresh();
 		}
 	}
 </script>

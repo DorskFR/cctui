@@ -1,16 +1,9 @@
 <script lang="ts">
-	import { Button, ConfirmModal, Progress, Text } from '@dorsk/tsumikit';
+	import { Progress, Text } from '@dorsk/tsumikit';
 	import SettingGroup from '#lib/components/molecules/SettingGroup.svelte';
 	import SettingRow from '#lib/components/molecules/SettingRow.svelte';
-	import SettingSection from '#lib/components/molecules/SettingSection.svelte';
 	import GuideRow from './GuideRow.svelte';
-	import {
-		buildCurriculum,
-		guideEntries,
-		guideOptions,
-		replayGuide,
-		resetGuides
-	} from '#lib/guides.ts';
+	import { buildCurriculum, guideEntries, guideOptions, replayGuide } from '#lib/guides.ts';
 	import type { GuideSectionId, GuideView } from '#lib/guides.ts';
 	import {
 		guideReady,
@@ -24,7 +17,6 @@
 	import { m } from '#lib/paraglide/messages.js';
 
 	let busy = $state<string | null>(null);
-	let confirming = $state(false);
 	let doneMap = $state<Record<string, boolean>>({});
 	let readyMap = $state<Record<string, boolean>>({});
 	let runtimeTick = $state(0);
@@ -88,14 +80,9 @@
 			busy = null;
 		}
 	}
-
-	function reset() {
-		resetGuides();
-		toasts.ok(m.settings_guides_reset_done());
-	}
 </script>
 
-<SettingSection id="help" icon="◇" title={m.settings_sec_help()} description={m.settings_guides_description()}>
+<div class="guides" data-help-guides>
 	<SettingGroup>
 		<SettingRow label={m.settings_guides_progress_label()} selfLabelled wide>
 			<span class="overall">
@@ -148,31 +135,13 @@
 			<SettingRow label={m.settings_guides_empty()} selfLabelled wide />
 		</SettingGroup>
 	{/each}
-
-	<SettingGroup>
-		<SettingRow
-			label={m.settings_guides_reset_label()}
-			help={m.settings_guides_reset_help()}
-			selfLabelled
-		>
-			<Button size="sm" variant="danger" onclick={() => (confirming = true)}>
-				{m.settings_guides_reset()}
-			</Button>
-		</SettingRow>
-	</SettingGroup>
-</SettingSection>
-
-<ConfirmModal
-	bind:open={confirming}
-	tone="danger"
-	title={m.settings_guides_reset_confirm_title()}
-	message={m.settings_guides_reset_confirm_message()}
-	confirmLabel={m.settings_guides_reset_confirm()}
-	cancelLabel={m.settings_guides_cancel()}
-	onconfirm={reset}
-/>
+</div>
 
 <style>
+	.guides {
+		display: grid;
+		gap: var(--sp-6);
+	}
 	.overall {
 		display: flex;
 		flex-direction: column;

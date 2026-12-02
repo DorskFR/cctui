@@ -7,7 +7,8 @@ import {
 	editableProviders,
 	legacyProviderHref,
 	pageParam,
-	providerHref
+	providerHref,
+	subPageHref
 } from './account-nav.logic';
 
 const prov = (id: string, managed = false) => ({ id, managed }) as unknown as AccountProvider;
@@ -68,11 +69,32 @@ describe('accountCrumbs', () => {
 	});
 
 	it('on a provider page: every ancestor links one level up', () => {
-		expect(accountCrumbs('a1', { ...labels, provider: 'Claude' })).toEqual([
+		expect(accountCrumbs('a1', { ...labels, leaf: 'Claude' })).toEqual([
 			{ label: 'Accounts', href: '/accounts' },
 			{ label: 'alpha', href: '/accounts/a1' },
 			{ label: 'Claude' }
 		]);
+	});
+
+	it('on an account sub-page: Accounts › account › section, the account linked', () => {
+		expect(accountCrumbs('a1', { ...labels, leaf: 'Environment' })).toEqual([
+			{ label: 'Accounts', href: '/accounts' },
+			{ label: 'alpha', href: '/accounts/a1' },
+			{ label: 'Environment' }
+		]);
+	});
+});
+
+describe('subPageHref', () => {
+	it('gives each account-wide section its own URL under the account', () => {
+		expect(subPageHref('a1', 'env')).toBe('/accounts/a1/env');
+		expect(subPageHref('a1', 'guard')).toBe('/accounts/a1/guard');
+		expect(subPageHref('a1', 'hooks')).toBe('/accounts/a1/hooks');
+		expect(subPageHref('a1', 'tokens')).toBe('/accounts/a1/tokens');
+	});
+
+	it('escapes the account id', () => {
+		expect(subPageHref('a/1', 'env')).toBe('/accounts/a%2F1/env');
 	});
 });
 

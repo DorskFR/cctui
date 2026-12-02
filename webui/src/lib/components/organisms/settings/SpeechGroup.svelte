@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Badge, Button, Input, Select, Switch } from '@dorsk/tsumikit';
+	import { Badge, Button, EmptyState, Input, Select, Switch } from '@dorsk/tsumikit';
 	import SettingGroup from '#lib/components/molecules/SettingGroup.svelte';
 	import SettingRow from '#lib/components/molecules/SettingRow.svelte';
 	import { endpoints } from '#lib/queries/index.ts';
@@ -7,6 +7,7 @@
 	import type { SpeechConfig } from '@bindings/SpeechConfig';
 	import type { SpeechSettingsInfo } from '@bindings/SpeechSettingsInfo';
 	import { toasts } from '#lib/toast.svelte.ts';
+	import { asSpeechSettingsInfo } from './adminResponses';
 	import { ApiError } from '#lib/api.ts';
 	import { m } from '#lib/paraglide/messages.js';
 	import { autoSave, serverSave } from './serverSave.svelte.ts';
@@ -35,18 +36,23 @@
 	};
 	const missing = $derived(info ? missingHalves(info.config) : []);
 
-	function apply(next: SpeechSettingsInfo) {
+	let malformed = $state(false);
+	function apply(raw: unknown): SpeechSettingsInfo | null {
+		const next = asSpeechSettingsInfo(raw);
+		malformed = !next;
+		if (!next) return null;
 		info = next;
 		draft = { ...next.config };
 		confirming = [];
+		return next;
 	}
 
 	$effect(() => {
 		endpoints
 			.speechSettings()
-			.then((next) => {
-				apply(next);
-				if (next.config.enabled)
+			.then((raw) => {
+				const next = apply(raw);
+				if (next?.config.enabled)
 					endpoints
 						.speechCatalog()
 						.then((c) => (catalog = c))
@@ -119,7 +125,7 @@
 		if (res) {
 			if (JSON.stringify(draft) === sent) apply(res);
 			else {
-				info = res;
+				info = asSpeechSettingsInfo(res) ?? info;
 				confirming = [];
 			}
 			if (keyDraft.trim() === key) keyDraft = '';
@@ -170,7 +176,9 @@
 
 <div id="speech">
 	<SettingGroup title={m.settings_speech_label()}>
-		{#if info && draft}
+		{#if malformed}
+			<EmptyState size="compact" title={m.settings_sheet_admin_empty()} />
+		{:else if info && draft}
 			{#each missing as half (half)}
 				<p class="hint" data-testid="speech-hint-{half}">
 					{half === 'stt' ? m.settings_speech_hint_stt() : m.settings_speech_hint_tts()}

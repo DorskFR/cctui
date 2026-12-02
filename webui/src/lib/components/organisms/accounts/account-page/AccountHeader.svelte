@@ -9,8 +9,15 @@
 		account,
 		owner = null,
 		owned = false,
-		editing = $bindable(false)
-	}: { account: OAuthAccount; owner?: string | null; owned?: boolean; editing?: boolean } = $props();
+		editing = $bindable(false),
+		ontoggle = () => (editing = !editing)
+	}: {
+		account: OAuthAccount;
+		owner?: string | null;
+		owned?: boolean;
+		editing?: boolean;
+		ontoggle?: () => void;
+	} = $props();
 
 	const meta = $derived(
 		[
@@ -37,7 +44,7 @@
 			label={m.account_page_edit_identity()}
 			title={m.account_page_edit_identity()}
 			pressed={editing}
-			onclick={() => (editing = !editing)}
+			onclick={ontoggle}
 		/>
 	{/if}
 </div>

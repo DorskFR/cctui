@@ -50,6 +50,11 @@ async fn require_machine<S: KernelContext>(
     Ok(ctx.user_id)
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "put_blob", hash = %hash),
+)]
 pub async fn put_blob<S: KernelContext>(
     State(state): State<S>,
     headers: header::HeaderMap,
@@ -84,6 +89,11 @@ pub use cctui_server_kernel::blobs_types::StoredBlob;
 
 /// [`store_blob`] that records `user_id` as an uploader, also when the hash
 /// was already stored: the upload proves the user holds the bytes.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "store_upload", user_id = %user_id),
+)]
 pub async fn store_upload(
     pool: &sqlx::PgPool,
     bytes: &[u8],
@@ -123,6 +133,7 @@ pub async fn store_blob_in(
     store_blob_with(conn, blob_store::current()?, bytes, media_type).await
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "store_blob_with"))]
 pub async fn store_blob_with(
     conn: &mut sqlx::PgConnection,
     store: &BlobStore,
@@ -157,6 +168,8 @@ const STORE_SQL: &str = "INSERT INTO daemon_blobs (hash, media_type, byte_len, b
      VALUES ($1, $2, $3, $4, $5) \
      ON CONFLICT (hash) DO UPDATE SET media_type = daemon_blobs.media_type WHERE FALSE";
 
+pub type SessionBlob = (Option<String>, Vec<u8>);
+
 /// Uploads authorize through `session_attachments` rather than a link row:
 /// spawn uploads are recorded before the `sessions` row exists, so they cannot
 /// satisfy `session_blob_links`' FK.
@@ -164,16 +177,21 @@ pub async fn fetch_session_blob(
     pool: &sqlx::PgPool,
     session_id: &str,
     hash: &str,
-) -> Result<Option<(Option<String>, Vec<u8>)>, sqlx::Error> {
+) -> Result<Option<SessionBlob>, sqlx::Error> {
     fetch_session_blob_with(pool, blob_store::current()?, session_id, hash).await
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "fetch_session_blob_with", session_id = %session_id, hash = %hash),
+)]
 pub async fn fetch_session_blob_with(
     pool: &sqlx::PgPool,
     store: &BlobStore,
     session_id: &str,
     hash: &str,
-) -> Result<Option<(Option<String>, Vec<u8>)>, sqlx::Error> {
+) -> Result<Option<SessionBlob>, sqlx::Error> {
     let row: Option<(Option<String>, Vec<u8>, bool, i64)> = sqlx::query_as(
         "SELECT b.media_type, b.bytes, b.file_stored, b.byte_len FROM daemon_blobs b \
          WHERE b.hash = $1 AND ( \
@@ -208,6 +226,11 @@ pub async fn read_blob_in(
     read_blob_with(conn, blob_store::current()?, hash).await
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "read_blob_with", hash = %hash),
+)]
 pub async fn read_blob_with(
     conn: &mut sqlx::PgConnection,
     store: &BlobStore,
@@ -222,6 +245,11 @@ pub async fn read_blob_with(
     Ok(Some(resolve(store, hash, bytes, external, size).await?))
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "get_blob", session_id = %session_id, hash = %hash),
+)]
 pub async fn get_blob<S: KernelContext>(
     State(state): State<S>,
     Path((session_id, hash)): Path<(String, String)>,
@@ -308,6 +336,25 @@ mod tests {
         assert_eq!(header(&resp, header::CONTENT_TYPE), "image/png");
         assert!(header(&resp, header::CONTENT_DISPOSITION).starts_with("inline;"));
         assert_hardened(&resp);
+    }
+
+    #[tokio::test]
+    async fn put_blob_emits_an_otel_span() {
+        use cctui_server_kernel::test_support::spans::SpanCapture;
+        use cctui_server_kernel::test_support::{TestHost, unreachable_pool};
+
+        let capture = SpanCapture::default();
+        let _guard = capture.install();
+        let hash = "c".repeat(64);
+        let state = TestHost::new(unreachable_pool());
+        let status =
+            put_blob(State(state), header::HeaderMap::new(), Path(hash.clone()), Bytes::new())
+                .await;
+        assert_eq!(status, Err(StatusCode::UNAUTHORIZED));
+        let span = capture.find("put_blob").expect("span emitted");
+        assert_eq!(span.target, "otel");
+        assert_eq!(span.field("code.function.name"), Some("put_blob"));
+        assert_eq!(span.field("hash"), Some(hash.as_str()));
     }
 
     async fn test_pool(test_name: &str) -> Option<sqlx::PgPool> {

@@ -53,6 +53,7 @@ pub fn merge_reset_status(usage: &mut serde_json::Value, status: &serde_json::Va
 
 /// The account's limit-reset programs, from the per-account cache unless `force`
 /// or the entry is older than [`RESET_STATUS_CACHE_TTL`].
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "reset_status", account_id = %acct.id))]
 pub async fn reset_status(
     state: &impl UsageContext,
     acct: &Account,
@@ -73,6 +74,7 @@ pub async fn reset_status(
     status
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "fetch_reset_status", account_id = %acct.id))]
 async fn fetch_reset_status(
     state: &impl UsageContext,
     acct: &Account,
@@ -198,6 +200,7 @@ pub fn map_wham_usage(body: &serde_json::Value) -> Option<serde_json::Value> {
 
 /// Standalone read of the account's reset credits, for a `wham/usage` body
 /// that did not embed them. Best-effort: `None` on any failure.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "fetch_openai_reset_credits", account_id = %acct.id))]
 pub async fn fetch_openai_reset_credits(
     state: &impl UsageContext,
     acct: &Account,
@@ -231,6 +234,7 @@ pub async fn fetch_openai_reset_credits(
 ///
 /// Errs when the token can't be refreshed, the call fails, or the body has no rate-limit windows,
 /// logging the reason in each case. No inference request, costs no tokens.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "fetch_openai_usage", account_id = %acct.id))]
 pub async fn fetch_openai_usage(
     state: &impl UsageContext,
     acct: &Account,
@@ -390,6 +394,7 @@ async fn refresh_and_report(
 ///
 /// On a fetch error it falls back to the last cached value, else `None` (fail open). Unlike the
 /// accounts-page route, this exists so the cap holds even when no human is viewing the account.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "usage_for_soft_limit", account_id = %account_id))]
 pub async fn usage_for_soft_limit(
     state: &impl UsageContext,
     account_id: Uuid,
@@ -464,6 +469,7 @@ where
 ///
 /// This makes NO inference request and costs no tokens. Upstream reads go through
 /// [`super::usage_gate::ReadGate`]; a closed gate answers `Err(429)` without a request.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "fetch_account_usage", account_id = %account_id))]
 pub async fn fetch_account_usage(
     state: &impl UsageContext,
     account_id: Uuid,
@@ -473,6 +479,7 @@ pub async fn fetch_account_usage(
 
 /// [`fetch_account_usage`] plus the provider it resolved, which the broadcast
 /// needs to normalize the windows without decrypting the account a second time.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "fetch_usage_with_provider", account_id = %account_id))]
 pub async fn fetch_usage_with_provider(
     state: &impl UsageContext,
     account_id: Uuid,
@@ -617,6 +624,7 @@ fn usage_rejected(state: &impl UsageContext, acct: &Account, resp: &reqwest::Res
     }
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "fetch_anthropic_usage", account_id = %acct.id))]
 async fn fetch_anthropic_usage(
     state: &impl UsageContext,
     acct: &Account,
@@ -673,6 +681,7 @@ async fn usage_probe_id(state: &impl UsageContext, account_id: Uuid) -> Option<S
 /// Run a named probe for a credential and shape its windows like an upstream
 /// usage payload, so the cache, the history samples and the soft limit consume
 /// it unchanged.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "probe_usage_windows", account_id = %acct.id, probe_id = %probe_id))]
 async fn probe_usage_windows(
     state: &impl UsageContext,
     acct: &Account,
@@ -736,6 +745,7 @@ pub fn openai_7d_token_budget() -> i64 {
 /// usage ages out of the window (i.e. when capacity frees up). Emits the same JSON shape as the
 /// Anthropic usage endpoint so [`cctui_proto::api::soft_limit`] and the accounts UI consume it
 /// unchanged.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "local_usage_windows", account_id = %account_id))]
 pub async fn local_usage_windows(
     state: &impl UsageContext,
     account_id: Uuid,
@@ -754,6 +764,7 @@ pub fn window_utilization(tokens: i64, budget: i64) -> f64 {
 }
 
 /// One rolling window's `{utilization, resets_at}` from `session_token_usage`.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "local_window", account_id = %account_id, interval = %interval))]
 pub async fn local_window(
     state: &impl UsageContext,
     account_id: Uuid,
@@ -792,6 +803,7 @@ pub async fn local_window(
 }
 
 /// The provider row's model catalog — the only source of prices.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "account_catalog", account_id = %account_id))]
 pub async fn account_catalog(
     state: &impl UsageContext,
     account_id: Uuid,
@@ -817,6 +829,7 @@ pub type ModelTally =
 
 /// Per-model token tallies for one account, restricted by an SQL predicate on
 /// `stu` bound to `$2`.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "model_tallies", account_id = %account_id))]
 pub async fn model_tallies(
     pool: &sqlx::PgPool,
     account_id: Uuid,
@@ -866,6 +879,7 @@ pub fn priced(catalog: Option<&serde_json::Value>, rows: &[ModelTally]) -> f64 {
 /// `session_usd` caps a session, not the account, so the account-level figure
 /// that means anything is the session closest to that cap. Windowed so the scan
 /// stays bounded; `None` when nothing was metered.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "max_session_spend_usd", account_id = %account_id))]
 pub async fn max_session_spend_usd(
     pool: &sqlx::PgPool,
     account_id: Uuid,
@@ -908,6 +922,7 @@ pub async fn max_session_spend_usd(
 }
 
 /// USD spent by one session under this account, priced from the catalog.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "session_spend_usd", account_id = %account_id, session_id = %session_id))]
 pub async fn session_spend_usd(
     state: &impl UsageContext,
     account_id: Uuid,
@@ -955,6 +970,7 @@ pub async fn session_spend_usd_cached(
 ///
 /// A reconciliation that cannot be attributed must never fall back to the whole account: the spend
 /// would be someone else's.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "fireworks_upstream_7d_usd", account_id = %acct.id))]
 pub async fn fireworks_upstream_7d_usd(
     state: &impl UsageContext,
     acct: &Account,
@@ -1003,6 +1019,7 @@ pub async fn fireworks_upstream_7d_usd(
 /// A Fireworks API key does not name its account, so the first call resolves it from `/accounts`
 /// and persists it; an ambiguous listing resolves to nothing rather than guessing which account to
 /// bill against.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "fireworks_account_slug", account_id = %acct.id))]
 pub async fn fireworks_account_slug(
     state: &impl UsageContext,
     acct: &Account,
@@ -1037,6 +1054,7 @@ pub async fn fireworks_account_slug(
 ///
 /// Price recorded usage against the catalog and reconcile upward against billing,
 /// so each window reads at least what was billed. Use the common usage shape.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "fireworks_usd_windows", account_id = %acct.id))]
 pub async fn fireworks_usd_windows(
     state: &impl UsageContext,
     acct: &Account,
@@ -1098,6 +1116,7 @@ pub async fn fireworks_usd_windows(
 ///
 /// Idempotent on `(session_id, message_id)`; a response without an upstream id gets a synthetic
 /// one, so a retry of the same call is counted once per response, not per attempt.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "record_metered_usage", session_id = %session_id))]
 pub async fn record_metered_usage(
     pool: sqlx::PgPool,
     family: Family,

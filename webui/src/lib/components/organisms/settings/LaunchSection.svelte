@@ -5,6 +5,8 @@
 	import SettingSection from '#lib/components/molecules/SettingSection.svelte';
 	import MacrosGroup from './MacrosGroup.svelte';
 	import ProfilesGroup from './ProfilesGroup.svelte';
+	import EditorRow from './EditorRow.svelte';
+	import { useProfiles } from '#lib/queries/index.ts';
 	import { settings, type HarnessMode } from '#lib/settings.svelte.ts';
 	import { hasFeature } from '#lib/features.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
@@ -21,19 +23,28 @@
 		}
 	];
 	const sessionEmojiPrefix = $derived(settings.sessionEmojiPrefix);
+	const profiles = useProfiles(() => hasFeature('machine_spawn') && hasFeature('profiles'));
+	const profileCount = $derived(profiles.data?.length ?? 0);
 </script>
 
-<SettingSection
-	id="launch"
-	icon="▶"
-	title={m.settings_sec_launch()}
-	description={hasFeature('machine_spawn') ? m.settings_execution_desc() : undefined}
->
-	{#if hasFeature('machine_spawn') && hasFeature('profiles')}
-		<ProfilesGroup />
-	{/if}
+<SettingSection id="launch" icon="▶" title={m.settings_sec_launch()}>
 	<SettingGroup>
-		<SettingRow label={m.settings_harness_execution_label()} server wide selfLabelled>
+		{#if hasFeature('machine_spawn') && hasFeature('profiles')}
+			<EditorRow
+				label={m.settings_profiles_label()}
+				help={m.settings_sheet_profiles_summary({ count: profileCount })}
+				info={m.settings_profiles_help()}
+			>
+				<ProfilesGroup />
+			</EditorRow>
+		{/if}
+		<SettingRow
+			label={m.settings_harness_execution_label()}
+			info={hasFeature('machine_spawn') ? m.settings_execution_desc() : undefined}
+			server
+			wide
+			selfLabelled
+		>
 			<div class="radios" role="radiogroup" aria-label={m.settings_harness_execution_label()} data-journey="harness-mode">
 				{#each harnessOpts as o (o.v)}
 					<OptionButton

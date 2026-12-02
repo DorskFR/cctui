@@ -146,6 +146,7 @@ async fn clear_block_row_for_token(
 /// retries (still blocked) are no-ops on any pod. The webui shows the banner;
 /// the matching clear arrives from [`clear_soft_limit_block`] on the next
 /// success or an account switch.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "mark_soft_limit_block", session_id = %session_id, account_id = %account_id))]
 pub async fn mark_soft_limit_block(
     state: &impl LimitContext,
     session_id: &str,
@@ -215,6 +216,7 @@ fn record_limit_cleared(state: &impl LimitContext, session_id: &str) {
 /// The session row is the only source of truth: the UPDATE reports whether it
 /// really flipped, so exactly one pod emits [`cctui_proto::ws::ServerEvent::SoftLimitCleared`]
 /// however many replicas race, and a block set before a rollout still clears.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "clear_soft_limit_block", session_id = %session_id))]
 pub async fn clear_soft_limit_block(state: &impl LimitContext, session_id: &str) {
     if session_id.is_empty() {
         return;
@@ -235,6 +237,7 @@ pub async fn clear_soft_limit_block(state: &impl LimitContext, session_id: &str)
 ///
 /// The success path runs on every proxied 2xx, so it resolves the token inside
 /// the UPDATE rather than paying a separate lookup per request.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "clear_soft_limit_block_for_token"))]
 pub async fn clear_soft_limit_block_for_token(state: &impl LimitContext, session_token: &str) {
     let hash = cctui_server_kernel::auth::sha256_hex(session_token);
     match clear_block_row_for_token(state.pool(), &hash).await {
@@ -331,6 +334,7 @@ pub fn clear_orphan_fingerprint(map: &OrphanSpamMap, token_fp: &str) {
 /// are the sha256 hex of the token string), so clearing by stored hash needs no
 /// token material. Best-effort: a failed lookup just leaves the block to
 /// expire on its own.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "clear_orphan_block_for_session", session_id = %session_id))]
 pub async fn clear_orphan_block_for_session(state: &impl LimitContext, session_id: &str) {
     let hashes: Vec<String> =
         cctui_server_kernel::store::tokens::token_hashes_by_session(state.pool(), session_id)

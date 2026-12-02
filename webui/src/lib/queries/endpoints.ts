@@ -310,7 +310,6 @@ export const endpoints = {
     api.patch<Bookmark>(path("patch_bookmarks_by_id", { id }), body),
   deleteBookmark: (id: string) =>
     api.del<void>(path("delete_bookmarks_by_id", { id })),
-  inboxEvents: () => api.get<InboxEvent[]>(path("get_inbox_events")),
   inboxLaneEvents: (lane: string) =>
     api.get<InboxEvent[]>(path("get_inbox_events"), { lane }),
   presets: () => api.get<LaunchPreset[]>(path("get_presets")),

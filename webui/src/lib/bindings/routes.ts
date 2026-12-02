@@ -121,6 +121,7 @@ export const ROUTES = [
   { id: "post_machines_by_machine_codex_models_refresh", method: "POST", path: "/machines/{machine_id}/codex-models/refresh", summary: "Re-read every OpenAI account's codex model catalog from upstream.", request: null, response: null, feature: null },
   { id: "get_models_codex_catalog", method: "GET", path: "/models/codex/catalog", summary: "Codex model catalog merged across every machine (newest report wins).", request: null, response: null, feature: null },
   { id: "get_events", method: "GET", path: "/events", summary: "Lifecycle event log (sessions, machines, system), keyset-paginated newest first.", request: null, response: "EventPage", feature: null },
+  { id: "get_activity", method: "GET", path: "/activity", summary: "Inbox deliveries, dispatches, events and notifications merged newest first, filtered and keyset-paginated.", request: null, response: "ActivityPage", feature: null },
   { id: "get_harnesses", method: "GET", path: "/harnesses", summary: "The harness table: ids, families, capabilities and permission modes.", request: null, response: "HarnessDescriptor[]", feature: null },
   { id: "get_models_by_harness", method: "GET", path: "/models/{harness}", summary: "Model and effort options for a harness picker (optional machine_id).", request: null, response: "HarnessModels", feature: null },
   { id: "get_meta_usage_probes", method: "GET", path: "/meta/usage-probes", summary: "The quota-probe registry, for the account usage-probe picker.", request: null, response: "UsageProbeInfo[]", feature: null },

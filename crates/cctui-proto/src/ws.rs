@@ -779,6 +779,16 @@ pub enum TuiCommand {
     },
 }
 
+/// A [`TuiCommand`] frame with the W3C `traceparent` of the client span that
+/// sent it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TracedTuiCommand {
+    #[serde(flatten)]
+    pub command: TuiCommand,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traceparent: Option<String>,
+}
+
 // --- Server → TUI ---
 
 /// Transition a scheduled draft launch just made.
@@ -1685,6 +1695,34 @@ mod tests {
             }
             _ => panic!("expected ResumeMarks"),
         }
+    }
+
+    #[test]
+    fn traced_tui_command_carries_an_optional_traceparent() {
+        const TP: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        let traced: TracedTuiCommand = serde_json::from_str(&format!(
+            r#"{{"type":"message","session_id":"s1","content":"hi","ask_picks":[[1]],"dictated":true,"traceparent":"{TP}"}}"#
+        ))
+        .unwrap();
+        assert_eq!(traced.traceparent.as_deref(), Some(TP));
+        assert!(matches!(
+            traced.command,
+            TuiCommand::Message { ref ask_picks, dictated: true, .. } if ask_picks == &Some(vec![vec![1]])
+        ));
+        let plain: TracedTuiCommand = serde_json::from_str(
+            r#"{"type":"permission_response","session_id":"s1","request_id":"r1","behavior":"allow"}"#,
+        )
+        .unwrap();
+        assert_eq!(plain.traceparent, None);
+        assert!(matches!(plain.command, TuiCommand::PermissionResponse { .. }));
+        let json = serde_json::to_value(&plain).unwrap();
+        assert_eq!(json["type"], "permission_response");
+        assert!(json.get("traceparent").is_none());
+        let bare: TuiCommand = serde_json::from_str(&format!(
+            r#"{{"type":"subscribe","session_id":"s1","traceparent":"{TP}"}}"#
+        ))
+        .unwrap();
+        assert!(matches!(bare, TuiCommand::Subscribe { .. }));
     }
 
     #[test]

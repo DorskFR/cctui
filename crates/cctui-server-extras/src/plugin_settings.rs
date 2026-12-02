@@ -24,6 +24,7 @@ pub enum SettingsError {
 }
 
 /// What is stored for `plugin_id`, exactly as written (secrets still sealed).
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "stored", plugin_id = %plugin_id))]
 async fn stored(pool: &PgPool, plugin_id: &str) -> sqlx::Result<BTreeMap<String, String>> {
     let row: Option<serde_json::Value> =
         sqlx::query_scalar("SELECT setting_values FROM plugin_settings WHERE plugin_id = $1")
@@ -44,6 +45,7 @@ fn unseal(value: &str) -> Option<String> {
 }
 
 /// Every declared value, secrets decrypted. Server-side use only.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "resolved", plugin_id = %manifest.id))]
 pub async fn resolved(
     pool: &PgPool,
     manifest: &PluginManifest,
@@ -61,6 +63,7 @@ pub async fn resolved(
 }
 
 /// The values a plugin's users may see: declared, non-secret and non-empty.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "public_values", plugin_id = %manifest.id))]
 pub async fn public_values(
     pool: &PgPool,
     manifest: &PluginManifest,
@@ -84,6 +87,7 @@ pub struct AdminView {
     pub secrets_set: BTreeMap<String, bool>,
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "admin_view", plugin_id = %manifest.id))]
 pub async fn admin_view(pool: &PgPool, manifest: &PluginManifest) -> sqlx::Result<AdminView> {
     let stored = stored(pool, &manifest.id).await?;
     let mut values = BTreeMap::new();
@@ -108,6 +112,7 @@ fn valid_upstream(raw: &str) -> bool {
 /// Apply a patch: every key present is written, an empty value clears the
 /// setting, and a key the manifest does not declare is refused. Keys absent
 /// from the patch keep their current value.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "write", plugin_id = %manifest.id))]
 pub async fn write(
     pool: &PgPool,
     manifest: &PluginManifest,
@@ -152,6 +157,7 @@ pub async fn write(
 }
 
 /// The plugin's proxy secret in plaintext, `None` when it has none yet.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "proxy_secret", plugin_id = %plugin_id))]
 pub async fn proxy_secret(pool: &PgPool, plugin_id: &str) -> sqlx::Result<Option<String>> {
     let sealed: Option<Option<String>> =
         sqlx::query_scalar("SELECT proxy_secret FROM plugin_settings WHERE plugin_id = $1")
@@ -161,6 +167,7 @@ pub async fn proxy_secret(pool: &PgPool, plugin_id: &str) -> sqlx::Result<Option
     Ok(sealed.flatten().as_deref().and_then(unseal))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "store_proxy_secret", plugin_id = %plugin_id))]
 async fn store_proxy_secret(pool: &PgPool, plugin_id: &str, secret: &str) -> sqlx::Result<()> {
     let sealed =
         cctui_server_kernel::crypto::encrypt(secret, &cctui_server_kernel::crypto::vault_key());
@@ -178,6 +185,7 @@ async fn store_proxy_secret(pool: &PgPool, plugin_id: &str, secret: &str) -> sql
 
 /// Replace the proxy secret and return the new plaintext; the only moment it is
 /// ever readable.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "rotate_proxy_secret", plugin_id = %plugin_id))]
 pub async fn rotate_proxy_secret(pool: &PgPool, plugin_id: &str) -> sqlx::Result<String> {
     let secret = cctui_server_kernel::auth::mint_secret();
     store_proxy_secret(pool, plugin_id, &secret).await?;
@@ -188,6 +196,7 @@ pub async fn rotate_proxy_secret(pool: &PgPool, plugin_id: &str) -> sqlx::Result
 ///
 /// Returns the plaintext together with whether it was freshly generated, so an install can
 /// show a new secret once and a re-install never re-shows the old one.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "ensure_proxy_secret", plugin_id = %plugin_id))]
 pub async fn ensure_proxy_secret(pool: &PgPool, plugin_id: &str) -> sqlx::Result<(String, bool)> {
     if let Some(existing) = proxy_secret(pool, plugin_id).await? {
         return Ok((existing, false));
@@ -195,6 +204,7 @@ pub async fn ensure_proxy_secret(pool: &PgPool, plugin_id: &str) -> sqlx::Result
     Ok((rotate_proxy_secret(pool, plugin_id).await?, true))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "delete", plugin_id = %plugin_id))]
 pub async fn delete(pool: &PgPool, plugin_id: &str) -> sqlx::Result<()> {
     sqlx::query("DELETE FROM plugin_settings WHERE plugin_id = $1")
         .bind(plugin_id)

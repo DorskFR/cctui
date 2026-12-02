@@ -183,6 +183,11 @@ async fn ever_sent(pool: &PgPool, user_id: Uuid, key: &str) -> sqlx::Result<bool
     .await
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "notify_due", provider_id = %provider_id),
+)]
 pub async fn notify_due(
     pool: &PgPool,
     routing: Routing,

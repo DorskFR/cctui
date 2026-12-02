@@ -93,6 +93,13 @@ describe('ServerStorageSection', () => {
 		expect(text()).toContain(m.settings_server_storage_forbidden());
 	});
 
+	it.each([[[]], [{}], ['<html>']])('shows an empty state, not a crash, for a %j body', async (body) => {
+		http.get.mockResolvedValue(body);
+		await render();
+		expect(text()).toContain(m.settings_sheet_storage_empty());
+		expect(text()).not.toContain(m.settings_server_storage_database_label());
+	});
+
 	it('saves a rule only after previewing it', async () => {
 		http.get.mockResolvedValue(overview());
 		http.post.mockResolvedValue({ percent: 0.5, rows_trimmed: 1200, rows_dropped: 0, bytes_freed: 3 * 1024 ** 3 });

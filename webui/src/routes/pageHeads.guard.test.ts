@@ -25,7 +25,8 @@ const HEADERS: Record<string, { route: string; head: string }> = {
 		route: './settings/[page]/+page.svelte',
 		head: '../lib/components/organisms/events/EventsPanel.svelte'
 	},
-	'/activity': { route: './activity/+page.svelte', head: './activity/+page.svelte' }
+	'/activity': { route: './activity/+page.svelte', head: './activity/+page.svelte' },
+	'/help': { route: './help/+page.svelte', head: './help/+page.svelte' }
 };
 
 const OWN_TOOLBAR = new Set(['/sessions']);

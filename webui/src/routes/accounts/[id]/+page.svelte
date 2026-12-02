@@ -3,7 +3,6 @@
 	import { goto } from '$app/navigation';
 	import { useAccounts, useAccountActions, useMe, useUsers } from '#lib/queries/index.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
-	import { hasFeature } from '#lib/features.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
 	import { Breadcrumb, Button, ConfirmModal, Text } from '@dorsk/tsumikit';
 	import SettingGroup from '#lib/components/molecules/SettingGroup.svelte';
@@ -17,14 +16,9 @@
 		ACCOUNTS_HREF,
 		accountCrumbs
 	} from '#lib/components/organisms/accounts/account-page/account-nav.logic.ts';
-	import type { SettingsTarget } from '#lib/components/organisms/accounts/account-page/summary.logic.ts';
-	import AccountHeader from '#lib/components/organisms/accounts/account-page/AccountHeader.svelte';
+	import AccountIdentity from '#lib/components/organisms/accounts/account-page/AccountIdentity.svelte';
 	import AccountSettingsSummary from '#lib/components/organisms/accounts/account-page/AccountSettingsSummary.svelte';
 	import ProviderRow from '#lib/components/organisms/accounts/account-page/ProviderRow.svelte';
-	import IdentitySection from '#lib/components/organisms/accounts/account-page/IdentitySection.svelte';
-	import EnvSection from '#lib/components/organisms/accounts/account-page/EnvSection.svelte';
-	import ToolPolicySection from '#lib/components/organisms/accounts/account-page/ToolPolicySection.svelte';
-	import ServiceTokensSection from '#lib/components/organisms/accounts/account-page/ServiceTokensSection.svelte';
 	import DangerSection from '#lib/components/organisms/accounts/account-page/DangerSection.svelte';
 
 	const accounts = useAccounts();
@@ -47,8 +41,6 @@
 	);
 
 	let editor = $state<AccountEditorModal>();
-	let editingIdentity = $state(false);
-	let openSection = $state<SettingsTarget | null>(null);
 
 	let confirmingDelete = $state(false);
 	function removeAccount() {
@@ -67,11 +59,7 @@
 	<Breadcrumb items={crumbs} />
 
 	{#if account}
-		<AccountHeader {account} {owner} {owned} bind:editing={editingIdentity} />
-
-		{#if owned && editingIdentity}
-			<IdentitySection {account} {owner} {owned} />
-		{/if}
+		<AccountIdentity {account} {owner} {owned} />
 
 		<SettingGroup title={m.account_section_providers()}>
 			<div data-usage-group>
@@ -95,14 +83,7 @@
 		</SettingGroup>
 
 		{#if owned}
-			<AccountSettingsSummary {account} {managed} bind:open={openSection} />
-			{#if openSection === 'env'}
-				<EnvSection {account} />
-			{:else if openSection === 'guard' && !managed}
-				<ToolPolicySection {account} />
-			{:else if openSection === 'tokens' && !managed && hasFeature('service_tokens')}
-				<ServiceTokensSection {account} />
-			{/if}
+			<AccountSettingsSummary {account} {managed} />
 			<DangerSection {account} disabled={managed} ondelete={() => (confirmingDelete = true)} />
 		{/if}
 	{:else if accounts.isLoading}

@@ -290,37 +290,87 @@ const SESSION_TOTALS_SQL: &str = "SELECT session_id, NULLIF(model, ''), \
             input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens \
      FROM session_usage_totals WHERE session_id = ANY($1)";
 
-/// Unread = completed turns: an assistant reply counts when the next user line
-/// or `turn_duration` annotation follows it, or when it is the newest and the
-/// agent is not mid-turn. The 400-row window bounds a never-read session.
-const UNREAD_COUNT_SQL: &str = "SELECT s.session_id, u.n \
-     FROM unnest($1::text[]) AS s(session_id) \
-     LEFT JOIN session_reads sr ON sr.session_id = s.session_id AND sr.user_id = $2 \
-     LEFT JOIN sessions ss ON ss.id = s.session_id \
-     CROSS JOIN LATERAL ( \
-         SELECT COUNT(*) FILTER (WHERE w.reply AND (NOT w.newer_reply \
-                    OR (w.newer_reply IS NULL \
-                        AND COALESCE(ss.agent_state, '') NOT IN ('working', 'running')))) AS n \
-         FROM ( \
-             SELECT k.reply, \
-                    lag(k.reply) OVER (ORDER BY k.created_at DESC, k.id DESC) AS newer_reply \
-             FROM ( \
-                 SELECT se.id, se.created_at, se.payload->>'role' = 'assistant' AS reply \
-                 FROM stream_events se \
-                 WHERE se.session_id = s.session_id AND se.event_type = 'message' \
-                   AND (sr.last_seen_at IS NULL OR se.created_at > sr.last_seen_at) \
-                   AND ((se.payload->>'role' = 'assistant' \
-                         AND (se.payload->'meta') IS DISTINCT FROM 'true'::jsonb \
-                         AND btrim(COALESCE(se.payload->>'text', se.payload->>'content', '')) \
-                             <> '') \
-                        OR se.payload->>'role' = 'user' \
-                        OR (se.payload->>'role' = 'turn_annotation' \
-                            AND se.payload->>'annotation' = 'turn_duration')) \
-                 ORDER BY se.created_at DESC, se.id DESC \
-                 LIMIT 400 \
-             ) k \
-         ) w \
-     ) u";
+/// A turn's closing reply: non-empty, non-meta assistant text. Must stay the
+/// predicate of `idx_stream_events_unread_reply`.
+macro_rules! unread_reply {
+    () => {
+        "se.event_type = 'message' \
+         AND se.payload->>'role' = 'assistant' \
+         AND (se.payload->'meta') IS DISTINCT FROM 'true'::jsonb \
+         AND btrim(COALESCE(se.payload->>'text', se.payload->>'content', '')) <> ''"
+    };
+}
+
+/// What ends a turn after a reply: a user line or the `turn_duration`
+/// annotation. Must stay the predicate of `idx_stream_events_unread_boundary`.
+macro_rules! unread_boundary {
+    () => {
+        "se.event_type = 'message' \
+         AND (se.payload->>'role' = 'user' \
+              OR (se.payload->>'role' = 'turn_annotation' \
+                  AND se.payload->>'annotation' = 'turn_duration'))"
+    };
+}
+
+/// Unread = completed turns over `k(created_at, id, reply)`, the newest 400
+/// replies and boundaries past the viewer's `last_seen_at`: a reply counts when
+/// a boundary follows it, or when it is the newest and the agent is not
+/// mid-turn. The 400-row window bounds a never-read session.
+macro_rules! unread_count_sql {
+    ($turn_rows:expr) => {
+        concat!(
+            "SELECT s.session_id, u.n \
+             FROM unnest($1::text[]) AS s(session_id) \
+             LEFT JOIN session_reads sr ON sr.session_id = s.session_id AND sr.user_id = $2 \
+             LEFT JOIN sessions ss ON ss.id = s.session_id \
+             CROSS JOIN LATERAL ( \
+                 SELECT COUNT(*) FILTER (WHERE w.reply AND (NOT w.newer_reply \
+                            OR (w.newer_reply IS NULL \
+                                AND COALESCE(ss.agent_state, '') NOT IN ('working', 'running')))) AS n \
+                 FROM ( \
+                     SELECT k.reply, \
+                            lag(k.reply) OVER (ORDER BY k.created_at DESC, k.id DESC) AS newer_reply \
+                     FROM (",
+            $turn_rows,
+            ") k \
+                 ) w \
+             ) u"
+        )
+    };
+}
+
+/// The unread count before the turn indexes exist: one walk of
+/// `idx_stream_events_latest_message`, reading each row's payload.
+const UNREAD_COUNT_SQL: &str = unread_count_sql!(concat!(
+    "SELECT se.created_at, se.id, se.payload->>'role' = 'assistant' AS reply \
+     FROM stream_events se \
+     WHERE se.session_id = s.session_id \
+       AND se.created_at > COALESCE(sr.last_seen_at, '-infinity') \
+       AND ((",
+    unread_reply!(),
+    ") OR (",
+    unread_boundary!(),
+    ")) ORDER BY se.created_at DESC, se.id DESC LIMIT 400"
+));
+
+/// The unread count once the turn indexes are valid: two index-only walks,
+/// merged, that never read a payload.
+const UNREAD_COUNT_INDEXED_SQL: &str = unread_count_sql!(concat!(
+    "(SELECT se.created_at, se.id, true AS reply \
+      FROM stream_events se \
+      WHERE se.session_id = s.session_id \
+        AND se.created_at > COALESCE(sr.last_seen_at, '-infinity') AND ",
+    unread_reply!(),
+    " ORDER BY se.created_at DESC, se.id DESC LIMIT 400) \
+     UNION ALL \
+     (SELECT se.created_at, se.id, false \
+      FROM stream_events se \
+      WHERE se.session_id = s.session_id \
+        AND se.created_at > COALESCE(sr.last_seen_at, '-infinity') AND ",
+    unread_boundary!(),
+    " ORDER BY se.created_at DESC, se.id DESC LIMIT 400) \
+     ORDER BY created_at DESC, id DESC LIMIT 400"
+));
 
 /// The two newest usage rows per listed session, `rn` 1 = newest: one short
 /// backwards walk of `(session_id, created_at DESC)` per session.
@@ -724,14 +774,56 @@ pub struct EnrichContext {
 }
 
 impl EnrichContext {
-    /// One batched query per signal over the listed sessions; nothing is
-    /// queried for an empty list.
+    /// One batched query per signal over the listed sessions, in three
+    /// concurrent lanes so a page holds at most three pool connections; nothing
+    /// is queried for an empty list.
     async fn fetch<S: SessionsContext>(
         state: &S,
         viewer: Option<uuid::Uuid>,
         with_ts: &[(DateTime<Utc>, SessionListItem)],
     ) -> Result<Self, AppError> {
         let session_ids: Vec<String> = with_ts.iter().map(|(_, s)| s.id.clone()).collect();
+        if session_ids.is_empty() {
+            return Ok(Self {
+                archive_after_secs: state.config().archive_after_secs,
+                ..Self::default()
+            });
+        }
+        let (people, transcript, rows) = tokio::try_join!(
+            Self::fetch_people(state, viewer, with_ts, &session_ids),
+            Self::fetch_transcript(state, &session_ids),
+            Self::fetch_rows(state, &session_ids),
+        )?;
+        let mut ctx = Self {
+            machines: people.machines,
+            unread: people.unread,
+            user_actions: people.user_actions,
+            auto_followup: people.auto_followup,
+            scheduled_launches: people.scheduled_launches,
+            token_usage: transcript.token_usage,
+            last_messages: transcript.last_messages,
+            last_turns: transcript.last_turns,
+            pr_snapshot: state.pr_status_cache().snapshot(),
+            automation: state.config().features.contains(Feature::Automation),
+            archive_after_secs: state.config().archive_after_secs,
+            ..rows
+        };
+        if state.config().features.contains(Feature::AutoApprove) {
+            let store = state.permission_store().read().await;
+            ctx.auto_approve =
+                session_ids.iter().filter(|id| store.is_auto_approve(id)).cloned().collect();
+        }
+        Ok(ctx)
+    }
+
+    /// Machines, the viewer's unread counts, open user actions, follow-up
+    /// preferences and queued draft launches.
+    async fn fetch_people<S: SessionsContext>(
+        state: &S,
+        viewer: Option<uuid::Uuid>,
+        with_ts: &[(DateTime<Utc>, SessionListItem)],
+        session_ids: &[String],
+    ) -> Result<Self, AppError> {
         let machine_ids: Vec<String> = with_ts
             .iter()
             .map(|(_, s)| s.machine_id.clone())
@@ -739,36 +831,12 @@ impl EnrichContext {
             .into_iter()
             .collect();
         let mut ctx =
-            Self { archive_after_secs: state.config().archive_after_secs, ..Self::default() };
-        if !machine_ids.is_empty() {
-            ctx.machines = fetch_machine_labels(state, &machine_ids).await?;
-        }
-        if session_ids.is_empty() {
-            return Ok(ctx);
-        }
-        ctx.token_usage = fetch_token_usage(state, &session_ids).await?;
-        ctx.last_messages = fetch_last_messages(state, &session_ids).await?;
+            Self { machines: fetch_machine_labels(state, &machine_ids).await?, ..Self::default() };
         if let Some(uid) = viewer {
-            ctx.unread = Some(fetch_unread_counts(state, &session_ids, uid).await?);
+            ctx.unread = Some(fetch_unread_counts(state, session_ids, uid).await?);
         }
-        ctx.todos = fetch_todos(state, &session_ids).await?;
-        ctx.user_actions = fetch_user_actions(state, &session_ids).await?;
-        ctx.latest_outcomes = crate::outcome::latest_of(state.pool(), &session_ids).await?;
-        ctx.context_counts = fetch_context_counts(state.pool(), &session_ids).await?;
-        ctx.signals = fetch_signals(state, &session_ids).await?;
-        ctx.pr_snapshot = state.pr_status_cache().snapshot();
-        ctx.labels = fetch_labels(state, &session_ids).await?;
-        ctx.account_names = fetch_account_names(state, &session_ids).await?;
-        ctx.with_credentials = fetch_token_holders(state, &session_ids).await?;
-        ctx.traffic_observed = fetch_traffic_observed(state, &session_ids).await?;
-        if state.config().features.contains(Feature::AutoApprove) {
-            let store = state.permission_store().read().await;
-            ctx.auto_approve =
-                session_ids.iter().filter(|id| store.is_auto_approve(id)).cloned().collect();
-        }
-        ctx.last_turns = fetch_last_turns(state, &session_ids).await?;
-        ctx.auto_followup = crate::auto_followup::prefs_for(state.pool(), &session_ids).await?;
-        ctx.automation = state.config().features.contains(Feature::Automation);
+        ctx.user_actions = fetch_user_actions(state, session_ids).await?;
+        ctx.auto_followup = crate::auto_followup::prefs_for(state.pool(), session_ids).await?;
         let draft_ids: Vec<String> = with_ts
             .iter()
             .filter(|(_, s)| s.status == SessionStatus::Draft)
@@ -779,6 +847,37 @@ impl EnrichContext {
                 crate::scheduled_spawns::pending_for(state.pool(), &draft_ids).await?;
         }
         Ok(ctx)
+    }
+
+    /// Token usage, the last message and the last two turns.
+    async fn fetch_transcript<S: SessionsContext>(
+        state: &S,
+        session_ids: &[String],
+    ) -> Result<Self, AppError> {
+        Ok(Self {
+            last_messages: fetch_last_messages(state, session_ids).await?,
+            token_usage: fetch_token_usage(state, session_ids).await?,
+            last_turns: fetch_last_turns(state, session_ids).await?,
+            ..Self::default()
+        })
+    }
+
+    /// Session-row signals, todos, outcomes, context, labels and accounts.
+    async fn fetch_rows<S: SessionsContext>(
+        state: &S,
+        session_ids: &[String],
+    ) -> Result<Self, AppError> {
+        Ok(Self {
+            signals: fetch_signals(state, session_ids).await?,
+            todos: fetch_todos(state, session_ids).await?,
+            latest_outcomes: crate::outcome::latest_of(state.pool(), session_ids).await?,
+            context_counts: fetch_context_counts(state.pool(), session_ids).await?,
+            labels: fetch_labels(state, session_ids).await?,
+            account_names: fetch_account_names(state, session_ids).await?,
+            with_credentials: fetch_token_holders(state, session_ids).await?,
+            traffic_observed: fetch_traffic_observed(state, session_ids).await?,
+            ..Self::default()
+        })
     }
 }
 
@@ -858,18 +957,42 @@ async fn fetch_last_messages<S: SessionsContext>(
         .collect())
 }
 
-/// [`UNREAD_COUNT_SQL`] for the viewer, past their `session_reads.last_seen_at`.
+/// Unread counts for the viewer, past their `session_reads.last_seen_at`.
 async fn fetch_unread_counts<S: SessionsContext>(
     state: &S,
     session_ids: &[String],
     viewer: uuid::Uuid,
 ) -> Result<HashMap<String, u32>, AppError> {
-    let rows: Vec<(String, i64)> = sqlx::query_as(UNREAD_COUNT_SQL)
-        .bind(session_ids)
-        .bind(viewer)
-        .fetch_all(state.pool())
-        .await?;
+    let sql = if unread_indexes_ready(state.pool()).await {
+        UNREAD_COUNT_INDEXED_SQL
+    } else {
+        UNREAD_COUNT_SQL
+    };
+    let rows: Vec<(String, i64)> =
+        sqlx::query_as(sql).bind(session_ids).bind(viewer).fetch_all(state.pool()).await?;
     Ok(rows.into_iter().map(|(sid, n)| (sid, cap_unread(n))).collect())
+}
+
+static UNREAD_INDEXES_READY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether both unread turn indexes are valid; remembered once they are.
+pub async fn unread_indexes_ready(pool: &sqlx::PgPool) -> bool {
+    use std::sync::atomic::Ordering;
+    if UNREAD_INDEXES_READY.load(Ordering::Relaxed) {
+        return true;
+    }
+    let ready = sqlx::query_scalar::<_, bool>(
+        "SELECT count(*) = 2 FROM pg_index \
+         WHERE indexrelid IN (to_regclass('public.idx_stream_events_unread_reply'), \
+                              to_regclass('public.idx_stream_events_unread_boundary')) \
+           AND indisvalid AND indisready",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap_or(false);
+    UNREAD_INDEXES_READY.store(ready, Ordering::Relaxed);
+    ready
 }
 
 /// Agent task lists. A separate round-trip rather than another [`SignalRow`]
@@ -6211,15 +6334,31 @@ mod tests {
             .unwrap();
         }
 
+        /// The count both statements agree on.
         async fn unread(&self) -> i64 {
-            let rows: Vec<(String, i64)> = sqlx::query_as(super::UNREAD_COUNT_SQL)
+            let mut counts = Vec::new();
+            for sql in [super::UNREAD_COUNT_SQL, super::UNREAD_COUNT_INDEXED_SQL] {
+                let rows: Vec<(String, i64)> = sqlx::query_as(sql)
+                    .bind(vec![self.sid.clone()])
+                    .bind(self.uid)
+                    .fetch_all(&self.pool)
+                    .await
+                    .unwrap();
+                assert_eq!(rows.len(), 1);
+                counts.push(rows[0].1);
+            }
+            assert_eq!(counts[0], counts[1], "the indexed count differs from the scan");
+            counts[0]
+        }
+
+        async fn plan(&self, sql: &str) -> String {
+            sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!("EXPLAIN {sql}")))
                 .bind(vec![self.sid.clone()])
                 .bind(self.uid)
                 .fetch_all(&self.pool)
                 .await
-                .unwrap();
-            assert_eq!(rows.len(), 1);
-            rows[0].1
+                .unwrap()
+                .join("\n")
         }
 
         async fn drop_session(self) {
@@ -6315,6 +6454,60 @@ mod tests {
         f.tool().await;
         f.say("assistant", "third answer").await;
         assert_eq!(f.unread().await, 1);
+
+        f.drop_session().await;
+    }
+
+    #[test]
+    fn the_unread_branches_keep_the_turn_index_predicates() {
+        let norm = |sql: &str| {
+            sql.split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .replace("( ", "(")
+                .replace(" )", ")")
+        };
+        let migration =
+            norm(include_str!("../../../cctui-server/schema/0039_unread_turn_indexes.sql"));
+        for (index, predicate) in [
+            ("idx_stream_events_unread_reply", unread_reply!()),
+            ("idx_stream_events_unread_boundary", unread_boundary!()),
+        ] {
+            let predicate = norm(&predicate.replace("se.", ""));
+            let def = migration.split(index).nth(1).unwrap();
+            assert!(def.contains(&format!("WHERE {predicate};")), "{index}: {predicate}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unread_counts_walk_only_the_turn_indexes_past_the_last_read() {
+        let Some(f) = UnreadFixture::new("unread_walks_the_turn_indexes").await else {
+            return;
+        };
+        assert!(super::unread_indexes_ready(&f.pool).await, "the migration indexes a small table");
+        f.agent_state("idle").await;
+        f.say("user", "one").await;
+        f.say("assistant", "first answer").await;
+        f.read_now().await;
+        f.say("user", "two").await;
+        f.push("message", serde_json::json!({ "role": "assistant_thinking", "text": "hmm" })).await;
+        f.say("assistant", "second answer").await;
+        assert_eq!(f.unread().await, 1);
+
+        let plan = f.plan(super::UNREAD_COUNT_INDEXED_SQL).await;
+        assert!(plan.contains("idx_stream_events_unread_reply"), "{plan}");
+        for sql in [super::UNREAD_COUNT_SQL, super::UNREAD_COUNT_INDEXED_SQL] {
+            let plan = f.plan(sql).await;
+            let walks: Vec<&str> = plan
+                .lines()
+                .filter(|l| l.contains("Index Cond") && l.contains("created_at"))
+                .collect();
+            assert!(!walks.is_empty(), "{plan}");
+            assert!(
+                walks.iter().all(|l| l.contains("created_at > COALESCE(sr.last_seen_at")),
+                "the walk must stop at the last read: {plan}"
+            );
+        }
 
         f.drop_session().await;
     }

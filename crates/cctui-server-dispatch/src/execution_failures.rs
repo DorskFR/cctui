@@ -4,6 +4,11 @@ use cctui_proto::api::FailedDispatch;
 use uuid::Uuid;
 
 /// Preserve full-server failure cards after a workflow guard completes.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "list", owner = ?listing.owner),
+)]
 pub async fn list(
     pool: &sqlx::PgPool,
     listing: Listing,
@@ -17,6 +22,11 @@ pub async fn list(
 }
 
 /// Dismiss the same workspace-aware list the caller sees.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "dismiss_all", user_id = %viewer, owner = ?owner),
+)]
 pub async fn dismiss_all(
     pool: &sqlx::PgPool,
     viewer: Uuid,

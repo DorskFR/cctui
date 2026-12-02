@@ -18,6 +18,13 @@ export function providerHref(accountId: string, providerId: string, page?: PageI
 }
 
 /** `?provider=…&page=…` links predate the provider route; they forward to it. */
+export const ACCOUNT_SUBPAGES = ['env', 'guard', 'hooks', 'tokens'] as const;
+export type AccountSubPage = (typeof ACCOUNT_SUBPAGES)[number];
+
+export function subPageHref(accountId: string, sub: AccountSubPage): string {
+	return `${ACCOUNTS_HREF}/${encodeURIComponent(accountId)}/${sub}`;
+}
+
 export function legacyProviderHref(accountId: string, search: URLSearchParams): string | null {
 	const provider = search.get('provider');
 	if (!provider) return null;
@@ -26,11 +33,11 @@ export function legacyProviderHref(accountId: string, search: URLSearchParams): 
 
 export function accountCrumbs(
 	accountId: string,
-	labels: { accounts: string; account: string; provider?: string }
+	labels: { accounts: string; account: string; leaf?: string }
 ): Crumb[] {
 	const root: Crumb = { label: labels.accounts, href: ACCOUNTS_HREF };
-	if (!labels.provider) return [root, { label: labels.account }];
-	return [root, { label: labels.account, href: accountHref(accountId) }, { label: labels.provider }];
+	if (!labels.leaf) return [root, { label: labels.account }];
+	return [root, { label: labels.account, href: accountHref(accountId) }, { label: labels.leaf }];
 }
 
 export function editableProviders(account: OAuthAccount, managed: boolean): AccountProvider[] {

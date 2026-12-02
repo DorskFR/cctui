@@ -95,6 +95,11 @@ pub struct EnrollResponse {
 /// `POST /api/v1/dispatcher/enroll` — user token mints a dispatcher identity.
 /// The key is returned ONCE and only its hash + a preview are persisted (same
 /// discipline as the machine enroll).
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "enroll", user_id = %ctx.user_id),
+)]
 pub async fn enroll<S: DispatchCore + crate::hooks::DispatchAccountStore>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -198,6 +203,7 @@ pub async fn enroll<S: DispatchCore + crate::hooks::DispatchAccountStore>(
 /// while the live WS connection is on the other → "dispatcher offline" 502 on
 /// every dispatch. Matches the `dispatchers_name_live` unique index; the INSERT
 /// still catches the race via 23505.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "reject_live_name"))]
 async fn reject_live_name(pool: &sqlx::PgPool, name: &str) -> Result<(), AppError> {
     let name_taken: Option<(Uuid,)> = sqlx::query_as(
         "SELECT user_id FROM dispatchers WHERE name = $1 AND deleted_at IS NULL LIMIT 1",
@@ -221,6 +227,15 @@ async fn reject_live_name(pool: &sqlx::PgPool, name: &str) -> Result<(), AppErro
 /// absent it, we take the single matching row and 409 on ambiguity so the
 /// binding is never silently wrong. A named account that doesn't resolve is
 /// a 404 — the operator typo'd it.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(
+        code.function.name = "resolve_default_account",
+        user_id = %user_id,
+        provider = ?provider,
+    ),
+)]
 async fn resolve_default_account(
     pool: &sqlx::PgPool,
     user_id: Uuid,
@@ -251,6 +266,11 @@ async fn resolve_default_account(
     }
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "resolve_default_pool", user_id = %user_id),
+)]
 async fn resolve_default_pool(
     state: &impl crate::hooks::DispatchAccountStore,
     user_id: Uuid,
@@ -276,6 +296,15 @@ struct NewDispatcher<'a> {
     default_pool_id: Option<Uuid>,
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(
+        code.function.name = "insert_dispatcher",
+        dispatcher_id = %row.id,
+        user_id = %row.user_id,
+    ),
+)]
 async fn insert_dispatcher(pool: &sqlx::PgPool, row: NewDispatcher<'_>) -> Result<(), AppError> {
     sqlx::query(
         "INSERT INTO dispatchers \
@@ -313,6 +342,7 @@ async fn insert_dispatcher(pool: &sqlx::PgPool, row: NewDispatcher<'_>) -> Resul
 /// Authenticate an enrolled dispatcher before opening its WebSocket.
 ///
 /// Reuses the daemon auth shapes; the dispatcher id is returned in `machine_id`.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "auth"))]
 pub async fn auth<S: DispatchCore>(
     State(state): State<S>,
     Json(req): Json<DaemonAuthRequest>,
@@ -331,6 +361,7 @@ pub async fn auth<S: DispatchCore>(
 
 // ---- /api/v1/dispatcher/ws ----
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "ws"))]
 pub async fn ws<C: DispatcherContext>(
     ws: WebSocketUpgrade,
     State(state): State<C>,
@@ -358,6 +389,11 @@ fn ws_credential(headers: &HeaderMap) -> Option<String> {
 /// [`cctui_server_kernel::auth::AuthConfig::validate`] — it resolves against the
 /// `dispatchers` table directly. Revoked dispatchers and disabled/revoked
 /// owners are rejected.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "resolve_dispatcher_key"),
+)]
 async fn resolve_dispatcher_key(state: &impl DispatchCore, key: &str) -> Option<(Uuid, Uuid)> {
     let hash = sha256_hex(key);
     sqlx::query_as::<_, (Uuid, Uuid)>(
@@ -414,6 +450,11 @@ where
 }
 
 #[allow(clippy::cognitive_complexity)]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "handle", dispatcher_id = %dispatcher_id),
+)]
 async fn handle(socket: WebSocket, state: impl DispatcherContext, dispatcher_id: Uuid) {
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = mpsc::channel::<DispatcherFrameDown>(64);
@@ -503,6 +544,11 @@ async fn handle(socket: WebSocket, state: impl DispatcherContext, dispatcher_id:
     outbound.abort();
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "process_frame", dispatcher_id = %dispatcher_id),
+)]
 async fn process_frame(
     state: &impl DispatcherContext,
     dispatcher_id: Uuid,
@@ -559,6 +605,11 @@ async fn process_frame(
     }
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "reconcile_reply", dispatcher_id = %dispatcher_id),
+)]
 async fn reconcile_reply(
     state: &impl DispatcherContext,
     dispatcher_id: Uuid,
@@ -587,6 +638,11 @@ async fn reconcile_reply(
     }
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "bump_last_seen", dispatcher_id = %dispatcher_id),
+)]
 async fn bump_last_seen(state: &impl DispatchCore, dispatcher_id: Uuid) {
     if let Err(err) = sqlx::query("UPDATE dispatchers SET last_seen_at = now() WHERE id = $1")
         .bind(dispatcher_id)

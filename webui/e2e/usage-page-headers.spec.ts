@@ -21,6 +21,7 @@ async function stub(page: Page) {
 			}
 		})
 	);
+	await page.route(/\/api\/v1\/activity(\?|$)/, (route) => route.fulfill({ json: { items: [], next: null } }));
 }
 
 async function measure(page: Page) {

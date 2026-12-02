@@ -16,6 +16,7 @@ pub struct SlotRequest {
     pub data: Option<serde_json::Value>,
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "set_session_plugin", session_id = %session_id, plugin_id = %plugin_id))]
 pub async fn set_session_plugin<S: ExtrasContext>(
     State(state): State<S>,
     Path((session_id, plugin_id)): Path<(String, String)>,

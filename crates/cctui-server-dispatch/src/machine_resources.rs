@@ -16,6 +16,11 @@ pub use cctui_proto::api::machine_resources::MachineResourcesRow;
 
 /// Upsert the daemon's latest snapshot. Fire-and-forget: a failed write only
 /// loses one heartbeat's figures, the next one overwrites anyway.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "persist", machine_id = %machine_id),
+)]
 pub async fn persist(state: &impl DispatchCore, machine_id: Uuid, r: &MachineResources) {
     let res = sqlx::query(
         "INSERT INTO machine_resources \
@@ -48,6 +53,11 @@ pub async fn persist(state: &impl DispatchCore, machine_id: Uuid, r: &MachineRes
 
 /// Persist a heartbeat snapshot, then push it to webui/TUI when it moved
 /// enough for a gauge to show the difference.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "record_and_broadcast", machine_id = %machine_id),
+)]
 pub async fn record_and_broadcast(
     state: &impl DispatchCore,
     machine_id: Uuid,
@@ -114,6 +124,11 @@ struct Row {
 /// machines (every user's for an admin) with their latest snapshot.
 ///
 /// `connected` is the live daemon WS: held by this pod, or by a live peer.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "list", user_id = %ctx.user_id),
+)]
 pub async fn list<S: DispatchCore + crate::hooks::DispatchPresence>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,

@@ -11,6 +11,7 @@ use uuid::Uuid;
 /// Resolve an account identity by name for a user — either one they OWN or one SHARED to them (`account_shares`), preferring their own on a name clash — and return its provider rows.
 ///
 /// `Ok(None)` means no such account; `Ok(Some(rows))` may be empty for an identity with no connected providers.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "account_provider_rows", user_id = %user_id))]
 pub async fn account_provider_rows(
     state: &impl MintContext,
     user_id: Uuid,
@@ -54,6 +55,7 @@ pub async fn account_provider_rows(
 /// Substitute each provider row whose family carries a live account redirect with the target account's same-family row.
 ///
 /// Per-family: a rule on the anthropic binding must not move an openai one. Any failure — no rule, an inaccessible target, a target without the family, a DB error — leaves the original row in place: a broken rule must never fail a launch.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "apply_account_redirects", user_id = %user_id, account_id = %account_id))]
 async fn apply_account_redirects(
     pool: &sqlx::PgPool,
     user_id: Uuid,
@@ -127,6 +129,7 @@ async fn apply_account_redirects(
 /// harness family)`: the account carries at most one provider per
 /// family, and `family` — derived from the adapter via
 /// [`Family::from_adapter`] — picks that row.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "mint_session_env", user_id = %user_id, session_id = %session_id))]
 pub async fn mint_session_env(
     state: &impl MintContext,
     user_id: Uuid,
@@ -171,6 +174,7 @@ pub async fn mint_session_env(
 /// harness credential *and* the others — a claude session can then drive `codex`
 /// (or spawn a codex child through `CctuiAgent`) under the same account.
 /// `primary` mints last so its per-account custom env wins any key collision.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "mint_session_env_all_families", user_id = %user_id, session_id = %session_id))]
 pub async fn mint_session_env_all_families(
     state: &impl MintContext,
     user_id: Uuid,
@@ -242,6 +246,7 @@ fn mint_order(
 /// Re-mint a gateway session token + env for an **already-resolved** provider row.
 ///
 /// `provider_id` is the `account_providers.id` the session token binds to — NOT the identity-level `accounts.id`. Used on the resume path, where the session already has a bound provider row (persisted via `session_tokens` / `sessions.account_id`) and we just need to re-issue a fresh token + env for the revived worker rather than re-resolving by name, and on the dispatch path after `(account, family)` resolution.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "mint_session_env_for_account", provider_id = %provider_id, session_id = %session_id))]
 pub async fn mint_session_env_for_account(
     state: &impl MintContext,
     provider_id: Uuid,
@@ -305,6 +310,7 @@ pub async fn mint_binding_env(
 /// most-recent non-revoked `session_tokens` row for sessions bound before that
 /// column was populated. Returns empty env (never errors) for sessions with no
 /// account binding — callers attach it unconditionally.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "resume_env_for_session", session_id = %session_id))]
 pub async fn resume_env_for_session(
     state: &impl MintContext,
     session_id: &str,
@@ -328,6 +334,7 @@ pub async fn resume_env_for_session(
 /// Resolve a session's bound OAuth accounts — **one per provider family**.
 ///
 /// A session can carry a claude (Anthropic) account *and* a codex (`OpenAI`) account at once; both must be re-minted on wake or the worker launches missing one family's creds and 401s. The durable binding lives on the session's live `session_tokens` rows (one stable token per family, see `mint_env_for_account`); we take the newest live token per family. Falls back to the legacy single `sessions.account_id` column for sessions bound before per-family tokens existed. Empty when the session has no account binding at all.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "resolve_session_accounts", session_id = %session_id))]
 pub async fn resolve_session_accounts(state: &impl MintContext, session_id: &str) -> Vec<Uuid> {
     // DISTINCT ON the family keeps the newest token per family, preferring live
     // over revoked. Revoked rows COUNT as a binding:
@@ -362,6 +369,7 @@ pub async fn resolve_session_accounts(state: &impl MintContext, session_id: &str
 
 /// The `(account identity, owner)` behind a provider row, or `None` when the row
 /// is gone.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "provider_account", provider_id = %provider_id))]
 async fn provider_account(pool: &sqlx::PgPool, provider_id: Uuid) -> Option<(Uuid, Uuid)> {
     traced(
         "SELECT a.id, a.user_id FROM account_providers ap JOIN accounts a ON a.id = ap.account_id \
@@ -376,6 +384,7 @@ async fn provider_account(pool: &sqlx::PgPool, provider_id: Uuid) -> Option<(Uui
 /// The user a mint for `session_id` acts for.
 ///
 /// `known` is the authenticated caller when a path has one; otherwise the user its gateway token was minted for, the session row, or — in the dispatch window, where neither exists yet — the ephemeral dispatch key cut for this session. The token comes first: a spawn grantee's session belongs to the machine owner but runs on the grantee's account. `None` is fail-closed everywhere downstream.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "acting_user", session_id = %session_id))]
 pub async fn acting_user(
     state: &impl MintContext,
     session_id: &str,
@@ -385,6 +394,7 @@ pub async fn acting_user(
 }
 
 /// [`acting_user`] against a bare pool.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "acting_user_in", session_id = %session_id))]
 pub async fn acting_user_in(
     pool: &sqlx::PgPool,
     session_id: &str,
@@ -417,6 +427,7 @@ pub async fn acting_user_in(
 /// Whether `user_id` may still launch under `provider_id`'s account — they own it, or hold a live share — and how far to trust it.
 ///
 /// This is the RE-MINT gate as much as the first-mint one: revoking a share has to stop the next resume, not merely the tokens that happened to be live at revoke time.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "mint_trust", provider_id = %provider_id, user_id = ?user_id))]
 pub async fn mint_trust(
     state: &impl MintContext,
     provider_id: Uuid,
@@ -426,6 +437,7 @@ pub async fn mint_trust(
 }
 
 /// [`mint_trust`] against a bare pool.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "mint_trust_in", provider_id = %provider_id, user_id = ?user_id))]
 pub async fn mint_trust_in(
     pool: &sqlx::PgPool,
     provider_id: Uuid,
@@ -446,6 +458,7 @@ pub async fn mint_trust_in(
 /// Whether `user_id` may launch under `provider_id` at all.
 ///
 /// The predicate every path that MOVES a session's binding — switch-account, failover — has to apply to its target, or a grantee's session lands on an account of the sharer's that was never shared.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "provider_usable_by", provider_id = %provider_id, user_id = %user_id))]
 pub async fn provider_usable_by(
     state: &impl MintContext,
     provider_id: Uuid,
@@ -457,6 +470,7 @@ pub async fn provider_usable_by(
 /// Revoke this session's live tokens on one provider row.
 ///
 /// Paired with a refused re-mint: the credential the grantee already holds has to stop resolving too, or they keep the gateway until the token's own TTL runs out.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "revoke_session_provider_tokens", session_id = %session_id, provider_id = %provider_id))]
 async fn revoke_session_provider_tokens(
     state: &impl MintContext,
     session_id: &str,
@@ -488,6 +502,7 @@ async fn revoke_session_provider_tokens(
 /// `acting` is the authenticated caller when the path knows one; `None` resolves
 /// it via [`acting_user`]. A caller who neither owns the account nor holds a live
 /// share on it gets NO env and its stale tokens revoked.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "mint_env_for_account", account_id = %account_id, session_id = %session_id))]
 pub async fn mint_env_for_account(
     state: &impl MintContext,
     account_id: Uuid,
@@ -500,6 +515,7 @@ pub async fn mint_env_for_account(
     mint_env_trusted(state, account_id, provider, session_id, acting, trust).await
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "mint_env_trusted", account_id = %account_id, session_id = %session_id))]
 async fn mint_env_trusted(
     state: &impl MintContext,
     account_id: Uuid,
@@ -630,6 +646,7 @@ async fn mint_env_trusted(
 /// Render this openai account's curated `config.toml` settings for the launch env.
 ///
 /// Both codex injection paths read the rendered block from there — the daemon turns it into `-c` flags, the k8s worker entrypoint splices it into `~/.codex/config.toml` — so every (re)launch that mints env also re-derives the settings, and neither path re-renders them itself.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "codex_config_block", account_id = %account_id))]
 async fn codex_config_block(
     state: &impl MintContext,
     account_id: Uuid,
@@ -686,6 +703,7 @@ pub fn apply_anthropic_cache_defaults(env: &mut std::collections::BTreeMap<Strin
 /// The session's existing stable gateway token for a given provider family (decrypted), if one was minted and persisted with its plaintext.
 ///
 /// `family` selects the row so the families' tokens stay independent. `None` for a family with no live token, or pre-migration rows that only stored the one-way hash (those fall through to a one-time fresh mint). Picks the newest live token if a session holds several.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "existing_session_token", session_id = %session_id))]
 pub async fn existing_session_token(
     state: &impl MintContext,
     session_id: &str,
@@ -725,6 +743,7 @@ pub async fn existing_session_token(
 /// The `fireworks` family additionally resolves through the account's model
 /// catalog ([`resolve_catalog_model`]), which is the sole source of its model
 /// ids — its harness has no built-in model list to fall back on.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "resolve_account_model", user_id = %user_id))]
 pub async fn resolve_account_model(
     state: &impl MintContext,
     user_id: Uuid,
@@ -748,6 +767,7 @@ pub async fn resolve_account_model(
 
 /// The model to actually spawn with, after any live model-redirect rule on the
 /// provider row's owning account. Fail-soft on every path: no rule, no flip.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "flip_model_redirect", user_id = %user_id, provider_id = %provider_row_id))]
 pub async fn flip_model_redirect(
     state: &impl MintContext,
     user_id: Uuid,
@@ -792,6 +812,7 @@ pub async fn flip_model_redirect(
 /// model). Returns the decoded map, or `None` when the account has no custom env
 /// / the blob can't be decrypted or parsed (degrade gracefully: a bad blob must
 /// never fail the mint and strand the worker with no gateway routing).
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "account_env_json", account_id = %account_id))]
 pub async fn account_env_json(
     state: &impl MintContext,
     account_id: Uuid,
@@ -844,6 +865,7 @@ pub async fn account_env_json(
 /// settings catalog and rejected by `Catalog::validate_settings`, so no
 /// per-account `settings_json` can carry them yet — whatever arrives here is
 /// safe/care or out-of-schema keys, passed to `--settings` as-is.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "resolve_session_settings", session_id = %session_id))]
 pub async fn resolve_session_settings(
     state: &impl MintContext,
     session_id: &str,
@@ -878,6 +900,7 @@ pub async fn binding_settings(
     merged
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "account_settings", session_id = %session_id, account_id = %account_id))]
 async fn account_settings(
     state: &impl MintContext,
     session_id: &str,
@@ -903,6 +926,7 @@ async fn account_settings(
     })
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "provider_settings_json", account_id = %account_id))]
 async fn provider_settings_json(
     state: &impl MintContext,
     account_id: Uuid,
@@ -920,6 +944,7 @@ async fn provider_settings_json(
 /// Cut the ex-grantee's live gateway credentials for an account whose share was just revoked.
 ///
 /// Without this the revoke only stops the NEXT resolution: the opaque tokens their running workers already carry keep resolving at the gateway for the rest of their TTL. Re-minting is blocked separately, by the share check in `mint_env_for_account`.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "revoke_grantee_session_tokens", account_id = %account_id, user_id = %grantee))]
 pub async fn revoke_grantee_session_tokens(pool: &sqlx::PgPool, account_id: Uuid, grantee: Uuid) {
     let res = sqlx::query(
         "UPDATE session_tokens st SET revoked_at = now() \

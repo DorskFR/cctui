@@ -176,6 +176,7 @@ pub fn parse_remote_ref(s: &str) -> Option<Uuid> {
 
 /// Non-pending links bound to `session_id` (active first, then closed, newest first).
 /// A closed link drops out 24 h after closing.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "session_links", session_id = %session_id))]
 pub async fn session_links(pool: &PgPool, session_id: &str) -> Result<Vec<Link>, sqlx::Error> {
     let rows: Vec<LinkRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {COLS} FROM cctuiverse_links WHERE session_id = $1 AND state <> 'pending' \
@@ -190,6 +191,7 @@ pub async fn session_links(pool: &PgPool, session_id: &str) -> Result<Vec<Link>,
 }
 
 /// The link `link_id` iff it is bound to `session_id` (any state).
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "link_for_session", session_id = %session_id, link_id = %link_id))]
 pub async fn link_for_session(
     pool: &PgPool,
     session_id: &str,
@@ -206,6 +208,7 @@ pub async fn link_for_session(
 }
 
 /// Active host-side room links of `room_id`.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "room_links", room_id = %room_id))]
 pub async fn room_links(pool: &PgPool, room_id: Uuid) -> Result<Vec<Link>, sqlx::Error> {
     let rows: Vec<LinkRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {COLS} FROM cctuiverse_links \
@@ -218,6 +221,7 @@ pub async fn room_links(pool: &PgPool, room_id: Uuid) -> Result<Vec<Link>, sqlx:
     Ok(rows.into_iter().map(Link::from).collect())
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "load", link_id = %link_id))]
 pub async fn load(pool: &PgPool, link_id: Uuid) -> Result<Option<Link>, sqlx::Error> {
     let row: Option<LinkRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {COLS} FROM cctuiverse_links WHERE id = $1"
@@ -229,6 +233,7 @@ pub async fn load(pool: &PgPool, link_id: Uuid) -> Result<Option<Link>, sqlx::Er
 }
 
 /// Every link of a session or a room, pending invites included, for its owner.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "links_of", session_id = ?session_id, room_id = ?room_id))]
 pub async fn links_of(
     pool: &PgPool,
     session_id: Option<&str>,
@@ -246,6 +251,7 @@ pub async fn links_of(
     Ok(rows.into_iter().map(Link::from).collect())
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "view", link_id = %link.id))]
 pub async fn view(pool: &PgPool, link: &Link) -> Result<CctuiverseLinkView, sqlx::Error> {
     let (held_count, review_count): (i64, i64) = sqlx::query_as(
         "SELECT count(*) FILTER (WHERE status = 'held'), count(*) FILTER (WHERE status = 'review') \
@@ -340,6 +346,7 @@ pub fn enabled(state: &impl ExtrasContext) -> bool {
 }
 
 /// A local session's roster state, `None` when it no longer exists.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "session_state", session_id = %session_id))]
 pub async fn session_state(pool: &PgPool, session_id: &str) -> Option<&'static str> {
     let status: Option<Option<String>> =
         sqlx::query_scalar("SELECT status FROM sessions WHERE id = $1")
@@ -351,6 +358,7 @@ pub async fn session_state(pool: &PgPool, session_id: &str) -> Option<&'static s
 }
 
 /// Place `text` as a turn in a local session.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "deliver_local", session_id = %session_id))]
 pub async fn deliver_local(state: &impl ExtrasContext, session_id: &str, text: String) -> Delivery {
     let Some(st) = session_state(state.pool(), session_id).await else {
         return Delivery::Archived;
@@ -359,6 +367,7 @@ pub async fn deliver_local(state: &impl ExtrasContext, session_id: &str, text: S
 }
 
 /// A marker turn in the bound session so its owner sees what the link did.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "audit", session_id = %session_id))]
 pub async fn audit(pool: &PgPool, session_id: &str, text: &str) {
     let payload = serde_json::json!({ "role": "system_marker", "text": text });
     if let Err(err) = sqlx::query(
@@ -417,6 +426,7 @@ pub fn room_host_preamble(link_id: Uuid, peer: &str, room: &str) -> String {
     )
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "room_name", room_id = %room_id))]
 async fn room_name(pool: &PgPool, room_id: Uuid) -> Option<String> {
     sqlx::query_scalar("SELECT name FROM rooms WHERE id = $1")
         .bind(room_id)
@@ -428,6 +438,7 @@ async fn room_name(pool: &PgPool, room_id: Uuid) -> Option<String> {
 
 /// Tell the bound session(s) the link is live. `false` when the bound session
 /// could not take the turn yet; room members are told best-effort.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "announce_active", link_id = %link.id))]
 async fn announce_active(state: &impl ExtrasContext, link: &Link) -> bool {
     let peer = link.peer_name();
     match (link.kind, link.session_id.as_deref(), link.room_id) {
@@ -455,6 +466,7 @@ async fn announce_active(state: &impl ExtrasContext, link: &Link) -> bool {
 
 /// Deliver a link's pending linked-with turn, once. The claim keeps the sweep
 /// and an inbound message from both delivering it.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "flush_preamble", link_id = %link_id))]
 pub async fn flush_preamble(state: &impl ExtrasContext, link_id: Uuid) {
     let claimed: Result<Option<LinkRow>, _> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "UPDATE cctuiverse_links SET preamble_pending = false \
@@ -487,6 +499,7 @@ pub enum CloseReason {
 /// Close `link`, drop its pending messages, mark the bound session, and queue a
 /// close notice unless the peer asked. The private key is dropped at once, or
 /// as soon as that notice settles.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "close", link_id = %link.id))]
 pub async fn close(
     state: &impl ExtrasContext,
     link: &Link,
@@ -589,10 +602,12 @@ fn derived_message_id(session_id: &str, event_id: i64) -> Uuid {
 /// Called by ingest when a turn of `session_id` completes with final assistant text.
 /// Ingest itself goes through [`turn_ended`], which also dedupes replayed turns.
 #[allow(dead_code)]
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "on_turn_complete", session_id = %session_id))]
 pub async fn on_turn_complete(state: &impl ExtrasContext, session_id: &str, final_text: &str) {
     forward_turn(state, session_id, final_text, Uuid::new_v4).await;
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "forward_turn", session_id = %session_id))]
 async fn forward_turn(
     state: &impl ExtrasContext,
     session_id: &str,

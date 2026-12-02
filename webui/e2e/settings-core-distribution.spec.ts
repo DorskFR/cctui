@@ -26,7 +26,7 @@ function isGated(method: string, path: string): boolean {
 }
 
 // The stubbed `/me` carries no role, so this is a non-admin: no Instance page.
-const CORE_SETTINGS_PAGES = ['appearance', 'layout', 'accounts', 'sessions', 'notifications', 'about'];
+const CORE_SETTINGS_PAGES = ['appearance', 'layout', 'accounts', 'sessions', 'privacy', 'notifications', 'about'];
 
 async function coreServer(page: Page, sessions: unknown[] = [session(1)], dispatchers: string[] = []) {
 	await stubApi(page, sessions);
@@ -134,8 +134,8 @@ test('the onboarding card on a core server asks for a dispatcher, then a dispatc
 test('the guides page on a core server offers no machine or search guide', async ({ page }) => {
 	const offRequests = await coreServer(page);
 	await page.goto('/settings/guides');
-	await expect(page).toHaveURL(/\/settings\/about#help$/);
-	const guides = page.locator('[data-settings-page="about"]');
+	await expect(page).toHaveURL(/\/help$/);
+	const guides = page.locator('[data-help-guides]');
 	await expect(guides.locator('[data-journey="guide"][data-journey-key="welcome"]')).toBeVisible();
 	for (const id of ['enroll-machine', 'spawn-session', 'search-sessions']) {
 		await expect(guides.locator(`[data-journey="guide"][data-journey-key="${id}"]`)).toHaveCount(0);

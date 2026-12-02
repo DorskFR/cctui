@@ -18,6 +18,7 @@ use uuid::Uuid;
 ///
 /// # Errors
 /// The lookup failed: the caller must not launch without the rules.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "account_rules", session_id = %session_id))]
 pub async fn account_rules(pool: &PgPool, session_id: &str) -> Result<Vec<HookRule>, sqlx::Error> {
     let rows: Vec<(Uuid, Uuid, Option<Uuid>, serde_json::Value)> = sqlx::query_as(
         "SELECT DISTINCT ON (p.account_id) p.account_id, a.user_id, st.user_id, p.hooks \
@@ -67,6 +68,7 @@ fn merge_rules(stored: Vec<serde_json::Value>) -> Vec<HookRule> {
 
 /// # Errors
 /// The launch row could not be updated.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "record", command_id = %command))]
 pub async fn record(
     pool: &PgPool,
     command: Uuid,
@@ -84,6 +86,7 @@ pub async fn record(
 ///
 /// # Errors
 /// The row could not be written.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "record_for_session", session_id = %session_id))]
 pub async fn record_for_session(
     pool: &PgPool,
     session_id: &str,
@@ -104,6 +107,7 @@ pub async fn record_for_session(
 ///
 /// # Errors
 /// The lookup failed.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "for_session", session_id = %session_id))]
 pub async fn for_session(
     pool: &PgPool,
     session_id: &str,
@@ -127,6 +131,7 @@ pub async fn for_session(
 ///
 /// # Errors
 /// A lookup failed: the caller must not launch without the parent's rules.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "inherited_rules", parent_session_id = %parent_session_id))]
 pub async fn inherited_rules(
     pool: &PgPool,
     parent_session_id: &str,
@@ -141,6 +146,7 @@ pub async fn inherited_rules(
 ///
 /// # Errors
 /// [`PolicyError::Rejected`] when an addition would weaken an inherited rule.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "for_child", parent_session_id = %parent_session_id))]
 pub async fn for_child(
     pool: &PgPool,
     parent_session_id: &str,
@@ -155,6 +161,7 @@ pub async fn for_child(
 ///
 /// # Errors
 /// The parent's policy could not be read or recorded.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "inherit_for_launch", parent_session_id = %parent_session_id))]
 pub async fn inherit_for_launch(
     pool: &PgPool,
     parent_session_id: &str,
@@ -175,6 +182,7 @@ pub async fn inherit_for_launch(
 ///
 /// # Errors
 /// Unreadable or weakening additions, or a failed lookup or record.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "for_dispatch", session_id = %session_id, adapter = %adapter))]
 pub async fn for_dispatch(
     pool: &PgPool,
     session_id: &str,
