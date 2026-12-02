@@ -20,6 +20,7 @@ use crate::error::AppError;
 use crate::events::Actor;
 use crate::followup::FollowupPrompt;
 use crate::inbox::preset::{MACHINE_GONE, Plan, REGISTER_WAIT_SECS};
+use crate::ports::SessionsBlobs;
 use crate::routes::sessions::ArchiveOutcome;
 use crate::routes::spawn::SpawnFailure;
 
@@ -485,11 +486,130 @@ type Prepared = (
     Vec<crate::uploads::RawUpload>,
 );
 
-async fn prepare(
+pub const UNCARRIED: &str =
+    "These files were attached in the previous session but could not be carried over:";
+
+pub struct Found {
+    pub name: String,
+    pub bytes: Vec<u8>,
+    pub content_type: Option<String>,
+}
+
+#[derive(Default)]
+pub struct Collected {
+    pub text: String,
+    pub found: Vec<Found>,
+    pub kept: Vec<String>,
+    pub lost: Vec<String>,
+}
+
+#[derive(Default)]
+pub struct Carry {
+    pub instruction: String,
+    pub files: Vec<cctui_proto::adapter::BootstrapFile>,
+    pub raw: Vec<crate::uploads::RawUpload>,
+}
+
+async fn stored_upload<B: SessionsBlobs>(
+    pool: &PgPool,
+    source: &str,
+    rows: &[crate::routes::attachments::SessionAttachment],
+    name: &str,
+) -> Option<Found> {
+    let row = rows.iter().rev().find(|r| r.name == name)?;
+    match B::fetch_session_blob(pool, source, &row.hash).await {
+        Ok(found) => found.map(|(_, bytes)| Found {
+            name: name.to_owned(),
+            bytes,
+            content_type: row.content_type.clone(),
+        }),
+        Err(e) => {
+            tracing::warn!(%source, %name, error = %e, "follow-up attachment fetch failed");
+            None
+        }
+    }
+}
+
+/// `None` when the instruction lists no attachments.
+async fn collect_attachments<B: SessionsBlobs>(
+    pool: &PgPool,
+    source: &str,
+    instruction: &str,
+) -> Option<Collected> {
+    let block = crate::followup::split_attached(instruction)?;
+    let rows = crate::routes::attachments::list_session_attachments(pool, source)
+        .await
+        .inspect_err(|e| tracing::warn!(%source, error = %e, "follow-up attachments lookup failed"))
+        .unwrap_or_default();
+    let mut collected = Collected { text: block.text, ..Collected::default() };
+    for path in block.paths {
+        let Some(name) = crate::followup::upload_of(&path, source) else {
+            collected.kept.push(path);
+            continue;
+        };
+        if collected.found.iter().any(|f| f.name == name)
+            || collected.lost.iter().any(|l| l == name)
+        {
+            continue;
+        }
+        match stored_upload::<B>(pool, source, &rows, name).await {
+            Some(found) => collected.found.push(found),
+            None => collected.lost.push(name.to_owned()),
+        }
+    }
+    Some(collected)
+}
+
+/// What fits `caps` beside the brief is carried, in order; the rest is named.
+///
+/// The daemon lists carried files under the child's own dir, so their paths
+/// leave the text.
+#[must_use]
+pub fn fit_attachments(
+    collected: Collected,
+    caps: crate::uploads::UploadCaps,
+    brief_bytes: Option<usize>,
+) -> Carry {
+    use base64::Engine;
+    let Collected { mut text, found, kept, mut lost } = collected;
+    let mut files_left = u64::from(caps.max_files).saturating_sub(u64::from(brief_bytes.is_some()));
+    let mut bytes_left = caps.max_total_bytes.saturating_sub(brief_bytes.map_or(0, |b| b as u64));
+    let mut carry = Carry::default();
+    for file in found {
+        let size = file.bytes.len() as u64;
+        if files_left == 0 || size > caps.max_file_bytes || size > bytes_left {
+            lost.push(file.name);
+            continue;
+        }
+        files_left -= 1;
+        bytes_left -= size;
+        carry.files.push(cctui_proto::adapter::BootstrapFile {
+            name: file.name.clone(),
+            content_b64: base64::engine::general_purpose::STANDARD.encode(&file.bytes),
+        });
+        carry.raw.push(crate::uploads::RawUpload {
+            name: file.name,
+            bytes: file.bytes.into(),
+            content_type: file.content_type,
+        });
+    }
+    if !kept.is_empty() {
+        text = format!("{text}\n\n{}", crate::followup::attached_block(&kept));
+    }
+    if !lost.is_empty() {
+        let list: Vec<String> = lost.iter().map(|n| format!("- {n}")).collect();
+        text = format!("{text}\n\n{UNCARRIED}\n{}", list.join("\n"));
+    }
+    carry.instruction = text;
+    carry
+}
+
+async fn prepare<B: SessionsBlobs>(
     pool: &PgPool,
     ctx: &AuthContext,
     source: &str,
     instruction: &str,
+    caps: crate::uploads::UploadCaps,
 ) -> Result<Prepared, AppError> {
     let owner = crate::authz::session_owner(source, pool).await?.unwrap_or(ctx.user_id);
     let Some(target) = crate::inbox::preset::from_session(pool, owner, source).await? else {
@@ -498,10 +618,21 @@ async fn prepare(
     if !target.machine_live {
         return Err(AppError::new(StatusCode::CONFLICT, MACHINE_GONE));
     }
-    let FollowupPrompt { prompt, file } =
-        crate::followup::followup_for(pool, crate::brief::Reader::Caller(ctx), source, instruction)
-            .await?
-            .unwrap_or_else(|| FollowupPrompt { prompt: ask(instruction), file: None });
+    let chain =
+        crate::followup::chain_brief(pool, crate::brief::Reader::Caller(ctx), source).await?;
+    let brief_bytes = chain.as_ref().and_then(|c| {
+        crate::brief::followup_envelope(c.sessions.as_deref().unwrap_or_default())
+            .file
+            .map(|f| f.len())
+    });
+    let carry = collect_attachments::<B>(pool, source, instruction).await.map_or_else(
+        || Carry { instruction: instruction.to_owned(), ..Carry::default() },
+        |collected| fit_attachments(collected, caps, brief_bytes),
+    );
+    let FollowupPrompt { prompt, file } = chain.map_or_else(
+        || FollowupPrompt { prompt: ask(&carry.instruction), file: None },
+        |chain| crate::followup::followup_from_brief(&chain, &carry.instruction),
+    );
     let plan = Plan::Followup { parent: source.to_owned() };
     let Some(mut req) = crate::inbox::preset::spawn_request(&target, &plan, &prompt) else {
         return Err(AppError::new(StatusCode::CONFLICT, MACHINE_GONE));
@@ -510,7 +641,10 @@ async fn prepare(
     req.name = followup_name(carried.session_name.as_deref(), carried.user_named);
     req.effort = carried.effort;
     req.label_ids = carried.label_ids;
-    let (files, raw) = file.map(crate::inbox::preset::brief_upload).into_iter().unzip();
+    let (mut files, mut raw): (Vec<_>, Vec<_>) =
+        file.map(crate::inbox::preset::brief_upload).into_iter().unzip();
+    files.extend(carry.files);
+    raw.extend(carry.raw);
     Ok((req, files, raw))
 }
 
@@ -519,8 +653,9 @@ async fn launch<S: SessionsContext>(
     ctx: &AuthContext,
     op: &Op,
 ) -> Result<SpawnResponse, SpawnFailure> {
+    let caps = state.cached_upload_caps();
     let (req, files, raw) =
-        prepare(state.pool(), ctx, &op.source_session_id, &op.instruction).await?;
+        prepare::<S>(state.pool(), ctx, &op.source_session_id, &op.instruction, caps).await?;
     let (_, Json(launched)) =
         crate::routes::spawn::try_dispatch_spawn_as(state, ctx, req, files, raw, op.command_id)
             .await?;

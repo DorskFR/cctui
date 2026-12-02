@@ -438,3 +438,64 @@ async fn a_1m_spawn_hint_survives_registration() {
     assert_eq!(measured.context_window, Some(200_000), "no launch row, no evidence");
     cleanup(&f).await;
 }
+
+#[tokio::test]
+async fn an_auto_followup_carries_the_replys_attachments_into_the_child() {
+    use base64::Engine;
+    let Some(f) = fixture("auto_followup_carries_attachments", on_150k()).await else { return };
+    let sid = session_at(&f, 160_000).await;
+    let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 7];
+    let shot = cctui_server_sessions::uploads::RawUpload {
+        name: "shot.png".to_owned(),
+        bytes: axum::body::Bytes::copy_from_slice(&png),
+        content_type: Some("image/png".to_owned()),
+    };
+    cctui_server_sessions::routes::attachments::record_uploads::<AppState>(
+        &f.pool,
+        &sid,
+        &[shot],
+        &[],
+    )
+    .await
+    .unwrap();
+    let daemon =
+        cctui_server_sessions::routes::fs::answer_list_dirs(&f.state, f.machine, Ok(Vec::new()));
+    let text = format!(
+        "[shot.png] how did this happen?\n\nAttached files (3):\n\
+         - /tmp/cctui-uploads/{sid}/shot.png\n- /tmp/cctui-uploads/{sid}/gone.txt\n- /srv/notes.md"
+    );
+
+    let routed = route(&f.state, Some(&f.ctx), &sid, SendFollowup::Auto, &text, None).await;
+
+    assert!(routed.unwrap().is_some(), "the send follows up");
+    let mut rx = daemon.await.unwrap();
+    let Some(cctui_proto::ws::DaemonFrameDown::Command { command, .. }) = rx.recv().await else {
+        panic!("expected a command frame")
+    };
+    let cctui_proto::adapter::AdapterCommand::Spawn { spec, .. } = *command else {
+        panic!("expected a spawn")
+    };
+    let staged: cctui_proto::adapter::BootstrapUploads =
+        serde_json::from_value(spec.bootstrap.clone()).unwrap();
+    let shot = staged.uploads.iter().find(|u| u.name == "shot.png").expect("shot.png is staged");
+    assert_eq!(shot.content_b64, base64::engine::general_purpose::STANDARD.encode(png));
+    let prompt = spec.prompt.unwrap_or_default();
+    assert!(prompt.contains("[shot.png] how did this happen?"), "{prompt}");
+    assert!(
+        !prompt.contains(&format!("/tmp/cctui-uploads/{sid}/")),
+        "no dead source paths: {prompt}"
+    );
+    assert!(
+        prompt.contains(&format!("{}\n- gone.txt", cctui_server_sessions::followup_op::UNCARRIED)),
+        "a missing blob is said: {prompt}"
+    );
+    assert!(prompt.contains("Attached file:\n- /srv/notes.md"), "{prompt}");
+    let (instruction,): (String,) =
+        sqlx::query_as("SELECT instruction FROM session_followup_ops WHERE source_session_id = $1")
+            .bind(&sid)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(instruction, text, "the op keeps what the user sent");
+    cleanup(&f).await;
+}
