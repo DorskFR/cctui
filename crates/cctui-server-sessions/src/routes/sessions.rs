@@ -1603,11 +1603,16 @@ fn hoisted_ctes(hoisted: &[TermBinds]) -> String {
 /// correlation as a Param, and a plain `s.id` lets the planner hoist the
 /// sublink into a hashed subplan that rechecks every matching event in the
 /// table rather than probing one session (13 s vs 0.35 s on 600k events).
+///
+/// `OFFSET 0` keeps the text test out of the index condition, so the GIN only
+/// finds the session's chunks: a common term's trigram posting lists cost far
+/// more per session than reading its few hundred chunks.
 fn free_text_predicate(t: TermBinds) -> String {
     format!(
         "(({}) OR ({}) OR ({}) \
-          OR EXISTS (SELECT 1 FROM search_chunks c \
-                     WHERE c.session_id = (SELECT s.id) AND {}))",
+          OR EXISTS (SELECT 1 FROM (SELECT c.body FROM search_chunks c \
+                                    WHERE c.session_id = (SELECT s.id) OFFSET 0) c \
+                     WHERE {}))",
         t.test("s.id"),
         t.test("COALESCE(s.session_name, '')"),
         t.test("s.working_dir"),
@@ -1911,7 +1916,7 @@ pub struct FoundPage {
 /// Matches counted past a full first page before the count reads "N+".
 const SEARCH_COUNT_CAP: usize = 500;
 /// Extra time the count may take once the page is full, within [`SEARCH_BUDGET`].
-const SEARCH_COUNT_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
+const SEARCH_COUNT_BUDGET: std::time::Duration = std::time::Duration::from_millis(300);
 
 fn search_total(count: usize, at_least: bool) -> SearchTotal {
     SearchTotal { count: u32::try_from(count).unwrap_or(u32::MAX), at_least }
@@ -7605,6 +7610,16 @@ mod tests {
         // `(SELECT s.id)` is what stops the planner hoisting the sublink into a
         // hashed subplan that rechecks every matching chunk in the table.
         assert!(sql.contains("c.session_id = (SELECT s.id)"), "{sql}");
+    }
+
+    #[test]
+    fn per_session_probe_tests_text_outside_the_chunk_index() {
+        let (sql, _) = compile("\"pull request\" migration");
+        let fenced = sql.matches("WHERE c.session_id = (SELECT s.id) OFFSET 0) c").count();
+        assert_eq!(fenced, 2, "{sql}");
+        assert!(sql.contains("OFFSET 0) c WHERE c.body ILIKE $1)"), "{sql}");
+        assert!(sql.contains("OFFSET 0) c WHERE c.body ILIKE $2 AND c.body ~* $3)"), "{sql}");
+        assert!(!sql.contains("(SELECT s.id) AND c.body"), "text test reaches the index: {sql}");
     }
 
     /// The persisted posture reaches the sessions payload and the
