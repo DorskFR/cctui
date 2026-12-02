@@ -2,6 +2,7 @@
 	import type { SessionListItem } from '@bindings/SessionListItem';
 	import SessionCard from '#lib/components/organisms/SessionCard.svelte';
 	import { m } from '#lib/paraglide/messages.js';
+	import RowFrame from './RowFrame.svelte';
 	import { INLINE_THRESHOLD, costRollup, groupId, type SubGroup } from './sessions.logic';
 	import type { SessionsPage } from './sessionsPage.svelte';
 
@@ -35,7 +36,7 @@
 {#if sp.cardView}
 	<div class="card-grid">{@render cardItems(rows, hl)}</div>
 {:else if rows.length > 0 && framed}
-	<div class="sl"><div class="sl-in">{@render nestedRows(rows, hl)}</div></div>
+	<RowFrame>{@render nestedRows(rows, hl)}</RowFrame>
 {:else if rows.length > 0}
 	{@render nestedRows(rows, hl, baseDepth)}
 {/if}
@@ -156,17 +157,6 @@
 	   external rail and no reserved left gutter to keep aligned across sections. */
 	.parent-row {
 		position: relative;
-	}
-	/* One bordered list; rows draw their own bottom hairline and the last one is
-	   clipped under the frame. */
-	.sl {
-		border: 1px solid var(--border);
-		border-radius: var(--r-md);
-		overflow: hidden;
-		background: var(--bg-elevated);
-	}
-	.sl-in {
-		margin-bottom: -1px;
 	}
 	.agent-children {
 		background: color-mix(in srgb, var(--bg) 45%, var(--bg-elevated));

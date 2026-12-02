@@ -38,6 +38,8 @@
 				return 'var(--ok)';
 			case 'dispatched':
 				return 'var(--info)';
+			case 'drafts':
+				return 'var(--dot-dead)';
 			default:
 				return 'var(--text-faint)';
 		}

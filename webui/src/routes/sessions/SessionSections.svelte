@@ -114,6 +114,7 @@
 	{#if liveTop.length > 0}
 		<div class="section">
 			{@render groupHeader('live', m.sessions_section_live(), liveTop.length, {
+				bucket: 'live',
 				archiveIds: idsForSection(liveTop, ns.childGroups)
 			})}
 			{#if !sp.hiddenSections.has('live')}
@@ -123,7 +124,7 @@
 	{/if}
 	{#if sp.showArchived && archTop.length > 0}
 		<div class="section">
-			{@render groupHeader('archived', m.sessions_section_archived(), archTop.length, {})}
+			{@render groupHeader('archived', m.sessions_section_archived(), archTop.length, { bucket: 'archived' })}
 			{#if !sp.hiddenSections.has('archived')}
 				<ArchivedRows {sp} rows={archTop} childGroups={ns.childGroups} hl={sp.searchTerms} {pending} />
 			{/if}
@@ -205,7 +206,7 @@
 
 		{#if vis.drafts}
 			<div class="section" data-journey="section" data-journey-key="drafts">
-				{@render groupHeader('drafts', m.sessions_section_drafts(), sp.list.draftRows.length, {})}
+				{@render groupHeader('drafts', m.sessions_section_drafts(), sp.list.draftRows.length, { bucket: 'drafts' })}
 				{#if !sp.hiddenSections.has('drafts')}
 					<DraftRows {sp} rows={sp.list.draftRows} />
 				{/if}
@@ -214,7 +215,7 @@
 
 		{#if vis.archived}
 			<div class="section">
-				{@render groupHeader('archived', m.sessions_section_archived(), archTop.length, {})}
+				{@render groupHeader('archived', m.sessions_section_archived(), archTop.length, { bucket: 'archived' })}
 				{#if !sp.hiddenSections.has('archived')}
 					<ArchivedRows {sp} rows={archTop} childGroups={archNest.childGroups} hl={sp.searchTerms} {pending} />
 					{@render loadMore()}
