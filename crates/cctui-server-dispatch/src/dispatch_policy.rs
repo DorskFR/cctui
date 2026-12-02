@@ -34,6 +34,10 @@ pub fn normalize(rules: &mut DispatchPolicyRules) -> Result<(), String> {
     clean_list(&mut rules.profiles);
     clean_list(&mut rules.adapters);
     clean_list(&mut rules.models);
+    clean_list(&mut rules.identities);
+    if let Some(bad) = rules.identities.iter().find(|i| !valid_identity(i)) {
+        return Err(format!("{bad:?} is not an identity (lowercase letters, digits, `-`, 1-32)"));
+    }
     for pack in &mut rules.context_packs {
         pack.name = pack.name.trim().to_owned();
         pack.url = pack.url.trim().to_owned();
@@ -241,13 +245,17 @@ pub fn valid_identity(identity: &str) -> bool {
         && identity.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-/// Refuse a malformed payload `identity` (400), or one set by anyone else than
-/// the admin token or the dispatcher's owner (403).
+/// Refuse a malformed payload `identity` (400) or one the caller may not select (403).
+///
+/// A non-empty `granted` list (the caller's policy) is the only set it may
+/// select, on any dispatcher; without one, only the admin token or the
+/// dispatcher's owner selects.
 ///
 /// The identity selects whose signing key and service tokens the worker acts with.
 pub fn check_identity(
     caller: Option<Uuid>,
     dispatcher_owner: Option<Uuid>,
+    granted: &[String],
     payload: &serde_json::Value,
 ) -> Result<(), (StatusCode, Violation)> {
     let identity = match payload.get("identity") {
@@ -267,6 +275,18 @@ pub fn check_identity(
             violation(
                 Rule::Identity,
                 format!("{identity:?} is not an identity (lowercase letters, digits, `-`, 1-32)"),
+            ),
+        ));
+    }
+    if !granted.is_empty() {
+        if granted.iter().any(|g| g == identity) {
+            return Ok(());
+        }
+        return Err((
+            StatusCode::FORBIDDEN,
+            violation(
+                Rule::Identity,
+                format!("{identity:?} is not allowed; allowed: [{}]", granted.join(", ")),
             ),
         ));
     }
@@ -354,15 +374,55 @@ mod tests {
         let other = Uuid::new_v4();
         let picked = json!({ "identity": "acme" });
 
-        assert!(check_identity(Some(owner), Some(owner), &picked).is_ok());
-        assert!(check_identity(None, Some(owner), &picked).is_ok(), "the admin token");
-        let (status, v) = check_identity(Some(other), Some(owner), &picked).unwrap_err();
+        assert!(check_identity(Some(owner), Some(owner), &[], &picked).is_ok());
+        assert!(check_identity(None, Some(owner), &[], &picked).is_ok(), "the admin token");
+        let (status, v) = check_identity(Some(other), Some(owner), &[], &picked).unwrap_err();
         assert_eq!((status, v.rule), (StatusCode::FORBIDDEN, Rule::Identity));
-        let (status, _) = check_identity(Some(other), None, &picked).unwrap_err();
+        let (status, _) = check_identity(Some(other), None, &[], &picked).unwrap_err();
         assert_eq!(status, StatusCode::FORBIDDEN, "an env dispatcher has no owning user");
 
         for none in [json!({}), json!({ "identity": null }), json!({ "identity": "" })] {
-            assert!(check_identity(Some(other), Some(owner), &none).is_ok(), "{none}");
+            assert!(check_identity(Some(other), Some(owner), &[], &none).is_ok(), "{none}");
+        }
+    }
+
+    #[test]
+    fn a_granted_list_is_the_only_identities_anyone_bound_by_it_selects() {
+        let owner = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let granted = ["acme".to_owned()];
+        let pick = |identity: &str| json!({ "identity": identity });
+
+        assert!(check_identity(Some(other), Some(owner), &granted, &pick("acme")).is_ok());
+        assert!(
+            check_identity(Some(other), None, &granted, &pick("acme")).is_ok(),
+            "env dispatcher"
+        );
+        for caller in [Some(other), Some(owner)] {
+            let (status, v) =
+                check_identity(caller, Some(owner), &granted, &pick("zephyr")).unwrap_err();
+            assert_eq!((status, v.rule), (StatusCode::FORBIDDEN, Rule::Identity));
+        }
+        assert!(check_identity(Some(owner), Some(owner), &granted, &pick("acme")).is_ok());
+        assert!(
+            check_identity(Some(owner), Some(owner), &[], &pick("zephyr")).is_ok(),
+            "an empty list leaves the owner free"
+        );
+        assert!(check_identity(Some(other), Some(owner), &granted, &json!({})).is_ok());
+    }
+
+    #[test]
+    fn normalize_trims_dedups_and_validates_identities() {
+        let mut rules = DispatchPolicyRules {
+            identities: vec![" zephyr ".into(), "acme".into(), "acme".into(), String::new()],
+            ..Default::default()
+        };
+        assert_eq!(normalize(&mut rules), Ok(()));
+        assert_eq!(rules.identities, ["acme", "zephyr"]);
+        for bad in ["Acme", "acme/x", "${IDENTITY}"] {
+            let mut rules =
+                DispatchPolicyRules { identities: vec![bad.into()], ..Default::default() };
+            assert!(normalize(&mut rules).is_err(), "{bad}");
         }
     }
 
@@ -370,7 +430,7 @@ mod tests {
     fn a_malformed_identity_is_a_bad_request_even_for_the_owner() {
         let owner = Uuid::new_v4();
         for bad in [json!({ "identity": "acme/../x" }), json!({ "identity": 7 })] {
-            let (status, v) = check_identity(Some(owner), Some(owner), &bad).unwrap_err();
+            let (status, v) = check_identity(Some(owner), Some(owner), &[], &bad).unwrap_err();
             assert_eq!((status, v.rule), (StatusCode::BAD_REQUEST, Rule::Identity), "{bad}");
         }
     }

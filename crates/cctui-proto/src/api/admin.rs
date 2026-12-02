@@ -221,6 +221,10 @@ pub struct DispatchPolicyRules {
     pub models: Vec<String>,
     #[serde(default)]
     pub context_packs: Vec<ContextPackGrant>,
+    /// The only task identities the user may select, on any dispatcher it
+    /// reaches; when empty, only a dispatcher's owner selects one.
+    #[serde(default)]
+    pub identities: Vec<String>,
     /// Ceiling on the request `timeout`; a request without one gets it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]

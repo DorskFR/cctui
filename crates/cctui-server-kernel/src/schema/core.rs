@@ -91,6 +91,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "session_token_spawn_cwd",
         sql: include_str!("../../schema/core/0017_session_token_spawn_cwd.sql"),
     },
+    Migration {
+        version: 18,
+        name: "dispatch_policy_identities",
+        sql: include_str!("../../schema/core/0018_dispatch_policy_identities.sql"),
+    },
 ];
 
 const LEGACY_LAST: &str = include_str!("../../../../migrations/191_file_blobs.up.sql");
