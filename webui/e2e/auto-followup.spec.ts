@@ -73,7 +73,7 @@ test.describe('auto follow-up', () => {
 		await expect(page.locator('[data-journey="head-details"]').getByTestId('provider-pill-context')).toHaveText('80%');
 		await details(page);
 		await expect(meter(page)).toContainText('160k / 200k · 80%');
-		await expect(meter(page).getByTestId('context-meter-mark')).toHaveCount(1);
+		await expect(meter(page).locator('.progress .marker')).toHaveCount(1);
 		await expect(meter(page)).toHaveAttribute('title', /150k/);
 	});
 
@@ -108,6 +108,6 @@ test.describe('auto follow-up', () => {
 		await expect.poll(() => stub.overrides).toEqual([{ enabled: false, threshold: null }]);
 		await expect(composer(page)).not.toContainText('Follow-up');
 		await expect(composer(page).getByRole('button', { name: 'Send', exact: true })).toBeVisible();
-		await expect(meter(page).getByTestId('context-meter-mark')).toHaveCount(0);
+		await expect(meter(page).locator('.progress .marker')).toHaveCount(0);
 	});
 });

@@ -1,7 +1,6 @@
 <script lang="ts">
-	// Message filters on the left; auto-approve, the panels menu, context and
-	// pins right-aligned. One row at every width: a phone folds the quick chips
-	// into the filter trigger and drops the optional labels.
+	// Session history and message filters on the left; auto-approve, the panels
+	// menu, context and pins right-aligned. One row at every width.
 	import {
 		MSG_CATEGORIES,
 		QUICK_FILTERS,
@@ -17,6 +16,8 @@
 	import { ComposerFocus } from './composerFocus.svelte';
 	import PinsPanel from './PinsPanel.svelte';
 	import SessionContextChip from './SessionContextChip.svelte';
+	import ThreadMenu from './ThreadMenu.svelte';
+	import type { SessionListItem } from '@bindings/SessionListItem';
 	import type { MessagePin } from '@bindings/MessagePin';
 	import type { Line } from './types';
 	import type { PluginButton } from '#lib/plugins/types.ts';
@@ -35,7 +36,8 @@
 		onjumpseq,
 		onunpin,
 		sessionId,
-		contextAttachable = false
+		contextAttachable = false,
+		thread
 	}: {
 		view: ViewOpts;
 		autoApprove: boolean;
@@ -53,10 +55,14 @@
 		/** Omit to hide the session context chip. */
 		sessionId?: string;
 		contextAttachable?: boolean;
+		/** Omit to hide the session history menu. `onjump` scrolls to a session
+		 *  already in the pane's thread; false → navigate. */
+		thread?: { session: SessionListItem; onjump?: (sessionId: string) => boolean };
 	} = $props();
 
 	// One pinned height for every control, so glyph fonts can't size them.
 	const CTL = 'height:var(--bar-ctl-h);box-sizing:border-box;padding-block:0;line-height:1';
+	const SQUARE = `${CTL};width:var(--bar-ctl-h);padding-inline:0;justify-content:center`;
 
 	let hostEl = $state<HTMLElement>();
 	const composer = new ComposerFocus();
@@ -98,25 +104,39 @@
 
 <div class="tbhost" class:typing={composer.collapse} bind:this={hostEl}>
 <div class="toolbar">
-	<!-- A quick chip is on only when every category it covers is on; a partly-on
+	{#if thread}
+		<ThreadMenu session={thread.session} box="xs" onjump={thread.onjump} />
+	{/if}
+	<!-- A quick toggle is on only when every category it covers is on; a partly-on
 	     group gets a dashed border. -->
 	<div class="tagbar row" data-journey="filters" role="group" aria-label={m.conversation_msg_filter_aria()}>
-		<span class="quickset">
 		{#each QUICK_FILTERS as q (q.id)}
 			<Toggle
-				pill
 				data-journey="quick"
 				data-journey-key={q.id}
 				pressed={quickOn(view.msgFilter, q.id)}
-				style={`${CTL};--accent: ${QUICK_TINT[q.id]}${quickPartial(view.msgFilter, q.id) ? ';border-style:dashed' : ''}`}
+				style={`${SQUARE};--accent: ${QUICK_TINT[q.id]}${quickPartial(view.msgFilter, q.id) ? ';border-style:dashed' : ''}`}
+				aria-label={quickFilterLabel(q.id)}
 				title={quickTitle(q.id)}
 				onclick={() => toggleQuick(q.id)}
 			>
-				{#if quickOn(view.msgFilter, q.id)}<Icon name="check" size={12} />{/if}
-				{quickFilterLabel(q.id)}
+				{#if q.id === 'user'}
+					<Icon name="user" size={14} />
+				{:else if q.id === 'assistant'}
+					<Icon size={14}
+						><path d="M12 8V4H8" /><rect width="16" height="12" x="4" y="8" rx="2" /><path d="M2 14h2" /><path
+							d="M20 14h2"
+						/><path d="M15 13v2" /><path d="M9 13v2" /></Icon
+					>
+				{:else}
+					<Icon size={14}
+						><path
+							d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"
+						/></Icon
+					>
+				{/if}
 			</Toggle>
 		{/each}
-		</span>
 		<Popover
 			label={m.conversation_filter_menu_aria()}
 			placement="bottom-start"
@@ -126,16 +146,6 @@
 			data-journey="filter-menu"
 		>
 			{#snippet trigger()}
-				<span class="dots" aria-hidden="true">
-					{#each QUICK_FILTERS as q (q.id)}
-						<span
-							class="dot"
-							class:on={quickOn(view.msgFilter, q.id)}
-							class:part={quickPartial(view.msgFilter, q.id)}
-							style:--tint={QUICK_TINT[q.id]}
-						></span>
-					{/each}
-				</span>
 				<Icon name="filter" size={12} />
 				<span class="wide"
 					>{offCount > 0
@@ -236,27 +246,6 @@
 		white-space: nowrap;
 		cursor: pointer;
 	}
-	.quickset {
-		display: contents;
-	}
-	.dots {
-		display: none;
-		align-items: center;
-		gap: 3px;
-	}
-	.dot {
-		width: 7px;
-		height: 7px;
-		box-sizing: border-box;
-		border-radius: 50%;
-		border: 1.5px solid var(--tint);
-	}
-	.dot.on {
-		background: var(--tint);
-	}
-	.dot.part {
-		border-style: dashed;
-	}
 	/* Overflow is absorbed by the filters group, never by auto-approve or pins. */
 	.tagbar {
 		min-width: 0;
@@ -277,15 +266,6 @@
 		}
 		.narrow {
 			display: inline;
-		}
-	}
-	/* A phone keeps one row: the quick chips fold into the filter trigger's dots. */
-	@container drawer-toolbar (max-width: 32rem) {
-		.quickset {
-			display: none;
-		}
-		.dots {
-			display: inline-flex;
 		}
 	}
 	@container drawer-toolbar (max-width: 25rem) {

@@ -3,7 +3,6 @@
 	import type { GuardStepState } from '@bindings/GuardStepState';
 	import { Badge, Icon, Text, WorkingDir } from '@dorsk/tsumikit';
 	import GuardStepChip from '#lib/components/molecules/GuardStepChip.svelte';
-	import ThreadMenu from './ThreadMenu.svelte';
 	import { headerTitleOf } from '#lib/sessionName.ts';
 	import { statusBadgeTone } from '#lib/format.ts';
 	import { sessionEnd, sessionEndTitle } from '#lib/sessionEnd.ts';
@@ -14,21 +13,18 @@
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { errMessage } from '#lib/api.ts';
 	import { m } from '#lib/paraglide/messages.js';
-	import { hasFeature } from '#lib/features.svelte.ts';
 
 	let {
 		session,
 		archived,
 		collapsed,
-		showStatusBadge,
-		onthreadjump
+		showStatusBadge
 	}: {
 		session: SessionListItem;
 		archived: boolean;
 		/** Narrow header: one plain line instead of the branch and cwd chips. */
 		collapsed: boolean;
 		showStatusBadge: boolean;
-		onthreadjump?: (sessionId: string) => boolean;
 	} = $props();
 
 	const end = $derived(sessionEnd(session));
@@ -70,9 +66,6 @@
 <div class="tsub" class:collapsed data-journey="head-meta">
 	{#if showStatusBadge}<Badge tone={statusBadgeTone(session.status)}>{session.status}</Badge>{/if}
 	{#if end}<Badge tone={end.tone} title={sessionEndTitle(end)} style={end.muted ? 'opacity:0.6' : undefined}>{end.label}</Badge>{/if}
-	{#if hasFeature('automation')}
-		<ThreadMenu {session} box="sm" onjump={onthreadjump} />
-	{/if}
 	{#if collapsed}
 		<span class="subtext" title={[subLine, session.working_dir].join('\n')}
 			><Text variant="code" size="xs" tone="muted" truncate>{subLine}</Text></span

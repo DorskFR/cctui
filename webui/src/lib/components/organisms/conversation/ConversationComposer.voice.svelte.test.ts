@@ -86,7 +86,7 @@ const type = (text: string) => {
 	box().dispatchEvent(new Event('input', { bubbles: true }));
 	flushSync();
 };
-const liveButton = () => document.querySelector<HTMLButtonElement>('button[aria-label="Live voice"]');
+const voiceButton = () => document.querySelector<HTMLButtonElement>('[data-journey="voice-controls"] button')!;
 const sendButton = () =>
 	[...document.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === 'Send') ??
 	null;
@@ -101,29 +101,15 @@ const fire = (el: Element, type: string) => {
 	flushSync();
 };
 
-describe('composer send slot', () => {
-	it('offers live voice in the Send spot while the draft is empty', () => {
-		const onvoicelive = vi.fn();
-		render({ onvoicelive });
-		expect(liveButton()).not.toBeNull();
-		expect(sendButton()).toBeNull();
-		liveButton()!.click();
-		expect(onvoicelive).toHaveBeenCalledTimes(1);
-	});
-
-	it('turns back into Send as soon as there is text, and into live voice once cleared', () => {
+describe('composer: one voice button, Send always Send', () => {
+	it('keeps Send in its slot with an empty draft and no second voice button', () => {
 		render({ onvoicelive: vi.fn() });
+		expect(sendButton()?.disabled).toBe(true);
+		expect(document.querySelector('button[aria-label="Live voice"]')).toBeNull();
+		expect(document.querySelectorAll('[data-journey="composer"] [data-journey="voice-controls"] button')).toHaveLength(1);
 		type('hello');
-		expect(liveButton()).toBeNull();
 		expect(sendButton()?.disabled).toBe(false);
 		type('   ');
-		expect(liveButton()).not.toBeNull();
-		expect(sendButton()).toBeNull();
-	});
-
-	it('keeps a disabled Send where live voice is not offered', () => {
-		render();
-		expect(liveButton()).toBeNull();
 		expect(sendButton()?.disabled).toBe(true);
 	});
 
@@ -132,22 +118,58 @@ describe('composer send slot', () => {
 		expect(document.querySelector('button[aria-label="More voice options"]')).toBeNull();
 	});
 
-	it('hides itself behind the live voice bar while voice mode runs', () => {
-		render({ onvoicelive: vi.fn(), voiceLive: true });
+	it('tap records, tapping the same button again switches to live voice, and Send stays put', async () => {
+		const onvoicelive = vi.fn();
+		const props = render({ onvoicelive });
+		const send = sendButton();
+		fire(voiceButton(), 'pointerdown');
+		await settle();
+		vi.advanceTimersByTime(80);
+		fire(document.body, 'pointerup');
+		await settle();
+		expect(bar()?.dataset.phase).toBe('recording');
+		expect(voiceButton().getAttribute('aria-label')).toBe('Switch to voice mode');
+		expect(sendButton()).toBe(send);
+		vi.advanceTimersByTime(2000);
+		fire(voiceButton(), 'pointerdown');
+		await settle();
+		fire(document.body, 'pointerup');
+		await settle();
+		expect(onvoicelive).toHaveBeenCalledTimes(1);
+		expect(bar()).toBeNull();
+		expect(postForm).not.toHaveBeenCalled();
+		props.voiceLive = true;
+		flushSync();
 		expect(document.querySelector('[data-journey="composer"]')?.classList.contains('live')).toBe(true);
-		expect(liveButton()).toBeNull();
+		props.voiceLive = false;
+		flushSync();
+		expect(sendButton()).not.toBeNull();
+		expect(voiceButton().dataset.mode).toBe('dictate');
 	});
 
-	it('gives the paperclip, the mic and live voice one box and one 20px stroke glyph', () => {
+	it('without voice mode a second tap stops and sends the dictation', async () => {
+		render();
+		for (let i = 0; i < 2; i++) {
+			fire(voiceButton(), 'pointerdown');
+			await settle();
+			vi.advanceTimersByTime(i === 0 ? 2000 : 80);
+			fire(document.body, 'pointerup');
+			await settle();
+		}
+		expect(postForm).toHaveBeenCalledTimes(1);
+		expect(box().value.trim()).toBe('dictated words');
+	});
+
+	it('gives the paperclip, the mic and Send square-cornered boxes and the mic a 20px stroke glyph', () => {
 		render({ onvoicelive: vi.fn(), supportsAttachments: true });
 		const clip = document.querySelector<HTMLButtonElement>('[data-journey="attach"]');
-		const buttons = [clip, mic(), liveButton()];
-		for (const b of buttons) {
+		for (const b of [clip, mic()]) {
 			expect(b?.classList.contains('btn-box-md')).toBe(true);
 			const svg = b?.querySelector('svg');
 			expect(svg?.style.fontSize).toBe('20px');
 			expect(svg?.getAttribute('stroke')).toBe('currentColor');
 		}
+		for (const b of [clip, mic(), sendButton()]) expect(b?.classList.contains('btn-pill')).toBe(false);
 		expect(clip?.textContent).not.toContain('📎');
 	});
 
@@ -173,7 +195,7 @@ describe('composer inline dictation', () => {
 		const field = document.querySelector('[data-journey="composer"] .field') as HTMLElement;
 		expect(field.querySelector('[data-journey="voice-recording"]')).toBe(bar());
 		expect(bar()?.dataset.phase).toBe('recording');
-		expect(liveButton()).toBeNull();
+		expect(field.contains(voiceButton())).toBe(true);
 		vi.advanceTimersByTime(4_000);
 		flushSync();
 		expect(bar()?.textContent).toContain('0:04');

@@ -165,7 +165,6 @@
 				onDeleteLabel={actions.deleteLabel}
 				onsetroom={hasFeature('rooms') ? p.setRoom : undefined}
 				onclearroom={hasFeature('rooms') ? p.clearRoom : undefined}
-				onthreadjump={p.thread.open}
 			/>
 
 			{#if !tile}
@@ -182,6 +181,7 @@
 					onunpin={organising ? pins.unpinSeq : undefined}
 					sessionId={session.id}
 					contextAttachable={!archived && p.owned}
+					thread={hasFeature('automation') ? { session, onjump: p.thread.open } : undefined}
 				/>
 			{/if}
 

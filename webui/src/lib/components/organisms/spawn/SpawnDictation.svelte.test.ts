@@ -112,7 +112,8 @@ describe('spawn prompt dictation', () => {
 		expect(bar?.dataset.phase).toBe('recording');
 		expect(host.classList.contains('active')).toBe(true);
 		expect(bar?.querySelector('button[aria-label="Stop and send"]')).not.toBeNull();
-		expect(mic()).toBeNull();
+		expect(mic()?.closest('[data-journey="spawn-dictation"]')).toBe(host);
+		expect(mic()?.dataset.mode).toBe('dictate');
 		bar?.querySelector<HTMLButtonElement>('button[aria-label="Discard recording"]')?.click();
 		await settle();
 		expect(host.querySelector('[data-journey="voice-recording"]')).toBeNull();
@@ -127,6 +128,17 @@ describe('spawn prompt dictation', () => {
 		expect(postForm).toHaveBeenCalledTimes(1);
 		expect(sf.form.prompt.trim()).toBe('context\n\nfix the login bug');
 		expect(sf.submit).not.toHaveBeenCalled();
+	});
+
+	it('keeps the mic in place while recording; tapping it again lands the transcript', async () => {
+		render({ stt: true, tts: false });
+		await tap();
+		vi.advanceTimersByTime(3000);
+		expect(mic()?.getAttribute('aria-pressed')).toBe('true');
+		await tap();
+		expect(document.querySelector('[data-journey="voice-recording"]')).toBeNull();
+		expect(postForm).toHaveBeenCalledTimes(1);
+		expect(sf.form.prompt.trim()).toBe('fix the login bug');
 	});
 
 	it('submits the transcript as the session prompt with auto-send on', async () => {

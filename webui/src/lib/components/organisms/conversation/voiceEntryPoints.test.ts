@@ -19,10 +19,9 @@ describe('conversation voice entry points follow the speech capabilities', () =>
 
 	it('renders the shared mic only with STT and offers voice mode only when handed one', () => {
 		expect(composer).toContain('{#if voiceEnabled}');
-		expect(composer).toContain('<VoiceControls {dictation} disabled={voiceLive} />');
-		expect(composer).toContain(
-			'const offerLive = $derived(!!onvoicelive && !voiceLive && draftEmpty && !dictation.active);'
-		);
+		expect(composer).toContain('<VoiceControls {dictation} disabled={voiceLive} live={!!onvoicelive} />');
+		expect(composer).toContain('() => (voiceLive ? undefined : onvoicelive)');
+		expect(composer).not.toContain('audio-lines');
 	});
 
 	it('routes an auto-sent dictation like Send, so a cold session is not sent to in place', () => {

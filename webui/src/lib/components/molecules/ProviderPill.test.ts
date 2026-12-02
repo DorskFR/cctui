@@ -2,6 +2,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { createRawSnippet, flushSync, mount, tick, unmount } from 'svelte';
 import ProviderPill from './ProviderPill.svelte';
+import pillSource from './ProviderPill.svelte?raw';
 
 let comp: ReturnType<typeof mount> | null = null;
 afterEach(() => {
@@ -50,6 +51,24 @@ describe('ProviderPill', () => {
 		const arc = document.querySelector('svg.ring .arc') as SVGCircleElement;
 		const [dash, gap] = (arc.getAttribute('stroke-dasharray') ?? '').split(' ').map(Number);
 		expect(dash / gap).toBeCloseTo(0.5, 5);
+	});
+
+	it('keeps a visible arc at low fill', () => {
+		render({ context: { fill: 0.03, text: '3%' } });
+		const arc = document.querySelector('svg.ring .arc') as SVGCircleElement;
+		const [dash, gap] = (arc.getAttribute('stroke-dasharray') ?? '').split(' ').map(Number);
+		expect(dash / gap).toBeGreaterThanOrEqual(0.1);
+		expect(byId('provider-pill-context')?.textContent?.trim()).toBe('3%');
+	});
+
+	it('pins the panel width to the viewport so late content cannot push it off screen', () => {
+		const trigger = render();
+		const panel = document.getElementById(trigger.getAttribute('popovertarget') ?? '') as HTMLElement;
+		const style = panel.getAttribute('style') ?? '';
+		expect(style).toContain('max-width: none');
+		expect(style).toContain('padding: var(--sp-2) var(--sp-3)');
+		// happy-dom drops min() from inline styles; the e2e measures the width in Chromium.
+		expect(pillSource).toContain('panelStyle="width: min(24rem, calc(100vw - 12px));');
 	});
 
 	it('warns as the window fills', () => {

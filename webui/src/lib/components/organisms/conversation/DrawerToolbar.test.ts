@@ -69,7 +69,6 @@ describe('popover triggers match their sibling toggles', () => {
 			expect(t.classList.contains('trigger-toggle')).toBe(true);
 			expect(t.classList.contains('bare')).toBe(false);
 		}
-		// Filters rides with the pill quick chips; Pins with the square toggles.
 		expect(triggers[0].classList.contains('pill')).toBe(true);
 		expect(triggers[1].classList.contains('pill')).toBe(false);
 	});
@@ -88,8 +87,8 @@ describe('popover triggers match their sibling toggles', () => {
 	});
 });
 
-describe('quick filter pills', () => {
-	it('tint each pill with its role colour and mark the on ones with a check', async () => {
+describe('quick filter toggles', () => {
+	it('are three compact icon toggles tinted with their role colour', async () => {
 		expect(toolbarSource).toContain("assistant: 'var(--role-assistant)'");
 		expect(toolbarSource).toContain("user: 'var(--role-user)'");
 		expect(toolbarSource).toContain("tools: 'var(--role-tool)'");
@@ -97,14 +96,63 @@ describe('quick filter pills', () => {
 			view: { ...view(), msgFilter: { ...allFilter(true), user: false } }
 		});
 		const quick = [...bar.querySelectorAll<HTMLElement>('[data-journey="quick"]')];
-		expect(quick.length).toBe(3);
+		expect(quick.map((q) => q.getAttribute('aria-label'))).toEqual(['Assistant', 'User', 'Tools']);
 		for (const q of quick) {
-			expect(q.classList.contains('tone-neutral'), q.textContent ?? '').toBe(false);
-			expect(q.getAttribute('style'), q.textContent ?? '').toContain('--accent: var(--role-');
-			const on = q.getAttribute('aria-pressed') === 'true';
-			expect(!!q.querySelector('svg[data-tsu="Icon"]'), q.textContent ?? '').toBe(on);
+			expect(q.tagName).toBe('BUTTON');
+			expect(q.textContent?.trim(), q.getAttribute('aria-label') ?? '').toBe('');
+			expect(q.querySelector('svg[data-tsu="Icon"]')).not.toBeNull();
+			expect(q.getAttribute('style')).toContain('--accent: var(--role-');
+			expect(q.getAttribute('style')).toContain('width: var(--bar-ctl-h)');
+			expect(q.classList.contains('pill')).toBe(false);
 		}
-		expect(quick.some((q) => q.getAttribute('aria-pressed') === 'false')).toBe(true);
+		expect(quick.map((q) => q.getAttribute('aria-pressed'))).toEqual(['true', 'false', 'true']);
+	});
+
+	it('sit right before the Filters trigger, inside the filters group', async () => {
+		const bar = await render();
+		const group = bar.querySelector('[data-journey="filters"]') as HTMLElement;
+		const kids = [...group.children].filter((c) => !c.hasAttribute('popover')).map((c) => c.getAttribute('data-journey'));
+		expect(kids).toEqual(['quick', 'quick', 'quick', 'filter-menu']);
+	});
+
+	it('toggle their group on click and keep the state', async () => {
+		const v = view();
+		const bar = await render({ view: v });
+		const tools = bar.querySelector('[data-journey-key="tools"]') as HTMLButtonElement;
+		tools.click();
+		await flush();
+		expect(v.msgFilter.tool).toBe(false);
+		expect(v.msgFilter.mcp).toBe(false);
+		expect(v.msgFilter.user).toBe(true);
+		tools.click();
+		await flush();
+		expect(v.msgFilter.tool).toBe(true);
+		expect(v.msgFilter.mcp).toBe(true);
+	});
+
+	it('dash a partly shown group', async () => {
+		const bar = await render({ view: { ...view(), msgFilter: { ...allFilter(true), tool: false } } });
+		const tools = bar.querySelector('[data-journey-key="tools"]') as HTMLElement;
+		expect(tools.getAttribute('aria-pressed')).toBe('false');
+		expect(tools.getAttribute('style')).toContain('border-style: dashed');
+	});
+
+	it('stay visible at every width: no dots folded into the filter trigger', () => {
+		expect(toolbarSource).not.toContain('class="dots"');
+		expect(toolbarSource).not.toContain('quickset');
+	});
+});
+
+describe('session history menu', () => {
+	it('sits first in the toolbar, before the filters', () => {
+		const at = toolbarSource.indexOf('<ThreadMenu session={thread.session} box="xs" onjump={thread.onjump} />');
+		expect(at).toBeGreaterThan(-1);
+		expect(at).toBeLessThan(toolbarSource.indexOf('data-journey="filters"'));
+	});
+
+	it('is absent without a thread', async () => {
+		const bar = await render();
+		expect(bar.querySelector('[data-journey="head-thread"]')).toBeNull();
 	});
 });
 
@@ -242,7 +290,8 @@ describe('drawer toolbar sizing', () => {
 	it('gives every chip and trigger the same box construction', () => {
 		const toggles = toolbarSource.match(/<Toggle\b[\s\S]*?>/g) ?? [];
 		expect(toggles.length).toBeGreaterThanOrEqual(1);
-		for (const t of toggles) expect(t, t.slice(0, 60)).toMatch(/\$\{CTL\}|style=\{CTL\}/);
+		for (const t of toggles) expect(t, t.slice(0, 60)).toMatch(/\$\{(CTL|SQUARE)\}|style=\{CTL\}/);
+		expect(toolbarSource).toMatch(/const SQUARE = `\$\{CTL\};/);
 		const triggers = toolbarSource.match(/<Popover[\s\S]*?>/g) ?? [];
 		expect(triggers.length).toBe(2);
 		for (const p of triggers) expect(p).toContain('variant="toggle"');
@@ -252,29 +301,10 @@ describe('drawer toolbar sizing', () => {
 		expect(panels).toContain('style={CTL}');
 	});
 
-	it('stays one row on a phone: the quick chips fold into the filter dots', () => {
+	it('stays one row on a phone and hides the auto-approve text first', () => {
 		expect(css).not.toContain('flex-wrap: wrap');
-		const q = css.slice(css.indexOf('@container drawer-toolbar (max-width: 32rem)'));
-		const body = q.slice(0, q.indexOf('\n\t}\n'));
-		expect(body).toMatch(/\.quickset \{\s*display: none;/);
-		expect(body).toMatch(/\.dots \{\s*display: inline-flex;/);
 		const tiny = css.slice(css.indexOf('@container drawer-toolbar (max-width: 25rem)'));
 		expect(tiny.slice(0, tiny.indexOf('\n\t}\n'))).toMatch(/\.autolbl \{\s*display: none;/);
-	});
-
-	it('marks each quick group on the filter trigger: filled shown, hollow hidden, dashed partial', async () => {
-		const bar = await render({
-			view: { ...view(), msgFilter: { ...allFilter(true), user: false, tool: false } }
-		});
-		const dots = [...bar.querySelectorAll<HTMLElement>('[data-journey="filter-menu"] .dot')];
-		expect(dots).toHaveLength(3);
-		expect(dots.map((d) => d.classList.contains('on'))).toEqual([true, false, false]);
-		expect(dots.map((d) => d.classList.contains('part'))).toEqual([false, false, true]);
-		expect(dots.map((d) => d.style.getPropertyValue('--tint'))).toEqual([
-			'var(--role-assistant)',
-			'var(--role-user)',
-			'var(--role-tool)'
-		]);
 	});
 
 	it('toggles auto-approve from its visible label too', async () => {

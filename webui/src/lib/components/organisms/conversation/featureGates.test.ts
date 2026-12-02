@@ -67,7 +67,8 @@ describe('conversation pane gates', () => {
 
 describe('header meta gates', () => {
 	it('mounts the thread menu only with automation', () => {
-		expect(subtitle).toMatch(/\{#if hasFeature\('automation'\)\}\s*<ThreadMenu/);
+		expect(prop(pane, 'DrawerToolbar', 'thread')).toContain("hasFeature('automation')");
+		expect(subtitle).not.toContain('ThreadMenu');
 	});
 
 	it('reads Langfuse only with observability', () => {

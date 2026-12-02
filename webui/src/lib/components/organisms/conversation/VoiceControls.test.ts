@@ -292,3 +292,79 @@ describe('VoiceControls clicks are not holds', () => {
 		expect(toast.info).toHaveBeenCalledTimes(1);
 	});
 });
+
+describe('VoiceControls one button: tap to record, tap again for live voice', () => {
+	const onlive = vi.fn();
+	const voiceButton = () => document.querySelector<HTMLButtonElement>('[data-journey="voice-controls"] button')!;
+	const tapVoice = async (ms = 80) => {
+		fire(voiceButton(), 'pointerdown');
+		await settle();
+		vi.advanceTimersByTime(ms);
+		fire(document.body, 'pointerup');
+		await settle();
+	};
+
+	beforeEach(() => {
+		onlive.mockClear();
+		if (comp) unmount(comp);
+		document.body.innerHTML = '';
+		comp = mount(Host, { target: document.body, props: { ondictated, onlive } });
+		flushSync();
+	});
+
+	it('the first tap records into the composer; the same button then offers voice mode', async () => {
+		expect(voiceButton().getAttribute('aria-label')).toMatch(/^Dictate .*tap again for voice mode/);
+		expect(voiceButton().dataset.mode).toBe('dictate');
+		await tapVoice();
+		expect(recordingPanel()?.dataset.phase).toBe('recording');
+		expect(voiceButton().getAttribute('aria-label')).toBe('Switch to voice mode');
+		expect(voiceButton().dataset.mode).toBe('live');
+		expect(onlive).not.toHaveBeenCalled();
+		expect(confirm().classList.contains('btn-pill')).toBe(false);
+	});
+
+	it('tapping the same spot again drops the clip and switches to live voice', async () => {
+		await tapVoice();
+		vi.advanceTimersByTime(3000);
+		const spot = voiceButton();
+		await tapVoice();
+		expect(voiceButton()).toBe(spot);
+		expect(onlive).toHaveBeenCalledTimes(1);
+		expect(recordingPanel()).toBeNull();
+		expect(postForm).not.toHaveBeenCalled();
+		expect(ondictated).not.toHaveBeenCalled();
+		expect(voiceButton().dataset.mode).toBe('dictate');
+	});
+
+	it('the recording bar keeps cancel and confirm', async () => {
+		await tapVoice();
+		vi.advanceTimersByTime(3000);
+		fire(confirm(), 'click');
+		await settle();
+		expect(ondictated).toHaveBeenCalledWith('hello there');
+		expect(onlive).not.toHaveBeenCalled();
+		await tapVoice();
+		fire(document.querySelector('button[aria-label="Discard recording"]')!, 'click');
+		await settle();
+		expect(recordingPanel()).toBeNull();
+		expect(onlive).not.toHaveBeenCalled();
+	});
+
+	it('a hold still talks and sends on release, without going live', async () => {
+		await tapVoice(HOLD_MS + 2000);
+		expect(ondictated).toHaveBeenCalledWith('hello there');
+		expect(onlive).not.toHaveBeenCalled();
+	});
+
+	it('the keyboard follows the same flow', async () => {
+		const key = (k: string) =>
+			voiceButton().dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true }));
+		key(' ');
+		await settle();
+		expect(recordingPanel()).not.toBeNull();
+		key('Enter');
+		await settle();
+		expect(onlive).toHaveBeenCalledTimes(1);
+		expect(recordingPanel()).toBeNull();
+	});
+});

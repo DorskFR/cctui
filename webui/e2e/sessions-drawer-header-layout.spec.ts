@@ -3,6 +3,7 @@ import { waitForDrawerOpen } from './drawer.fixture';
 import { session, stubApi, transcript } from './tiles.fixture';
 
 const NAME = 'header layout stress session with a rather long descriptive title';
+const FRESH = 'fresh window session';
 
 const stress = {
 	...session(0),
@@ -13,6 +14,8 @@ const stress = {
 	context_window: 1_000_000,
 	working_dir: '/home/user/Documents/Development/Base/some-project/packages/skills',
 	metadata: { git_branch: 'feature/a-really-long-branch-name-for-the-layout-check' },
+	account_name: 'personal',
+	next_session_id: session(1).id,
 	token_usage: {
 		tokens_in: 320,
 		tokens_out: 99_000,
@@ -22,16 +25,25 @@ const stress = {
 	}
 };
 
-const SESSIONS = [stress, ...Array.from({ length: 5 }, (_, i) => session(i + 1))];
+const fresh = {
+	...session(6),
+	name: FRESH,
+	model: 'claude-opus-5-5[1m]',
+	context_tokens: 30_000,
+	context_window: 1_000_000,
+	token_usage: { tokens_in: 12, tokens_out: 4_000, cost_usd: 0, cache_read_tokens: 26_000, cache_creation_tokens: 4_000 }
+};
+
+const SESSIONS = [stress, ...Array.from({ length: 5 }, (_, i) => session(i + 1)), fresh];
 
 type Box = { x: number; y: number; width: number; height: number };
 
-async function open(page: Page, viewport: { width: number; height: number }) {
+async function open(page: Page, viewport: { width: number; height: number }, name = NAME) {
 	await stubApi(page, SESSIONS, { conversation: (id) => transcript(id) });
 	await page.setViewportSize(viewport);
 	await page.goto('/sessions');
 	await page.locator('[data-journey="search"]').waitFor();
-	await page.locator('[data-journey="session"]', { hasText: NAME }).locator('[data-journey="title"]').first().click();
+	await page.locator('[data-journey="session"]', { hasText: name }).locator('[data-journey="title"]').first().click();
 	await waitForDrawerOpen(page);
 	await page.locator('[data-journey="header"]').waitFor();
 	await page.evaluate(() => document.fonts.ready);
@@ -74,7 +86,7 @@ const BAR = '[data-journey="header"] .dbar [data-tsu="Toolbar"] > :is(button, di
 const SUB = '[data-journey="header"] .tsub > *';
 const LINE = '[data-journey="header"] .tline > *';
 const TOOLS =
-	'.tbhost .toolbar :is([data-journey="quick"], [data-journey="filter-menu"], .auto, [data-journey="panels"], [data-journey="session-context"], [aria-label="Pins"])';
+	'.tbhost .toolbar :is([data-journey="head-thread"], [data-journey="quick"], [data-journey="filter-menu"], .auto, [data-journey="panels"], [data-journey="session-context"], [aria-label="Pins"])';
 
 async function checkLayout(page: Page, width: number) {
 	const bar = await boxes(page, BAR);
@@ -113,13 +125,57 @@ async function checkLayout(page: Page, width: number) {
 	expect(overflow).toBeLessThanOrEqual(1);
 }
 
-async function shoot(page: Page, file: string) {
+async function shoot(page: Page, file: string, below?: string) {
 	const head = (await page.locator('[data-journey="header"]').boundingBox())!;
 	const tools = (await page.locator('.tbhost').boundingBox())!;
+	const extra = below ? (await page.locator(below).boundingBox())! : null;
+	const bottom = Math.max(tools.y + tools.height, extra ? extra.y + extra.height + 8 : 0);
 	await page.screenshot({
 		path: test.info().outputPath(file),
-		clip: { x: head.x, y: head.y, width: head.width, height: tools.y + tools.height - head.y }
+		clip: { x: head.x, y: head.y, width: head.width, height: bottom - head.y }
 	});
+}
+
+async function checkQuickToggles(page: Page) {
+	const quick = page.locator('.tbhost [data-journey="quick"]');
+	await expect(quick).toHaveCount(3);
+	for (const [i, name] of ['Assistant', 'User', 'Tools'].entries()) {
+		await expect(quick.nth(i)).toBeVisible();
+		await expect(quick.nth(i)).toHaveAttribute('aria-label', name);
+	}
+	await expect(page.locator('.tbhost [data-journey="filter-menu"] .dot')).toHaveCount(0);
+	const user = page.locator('.tbhost [data-journey-key="user"]');
+	await expect(user).toHaveAttribute('aria-pressed', 'true');
+	await user.click();
+	await expect(user).toHaveAttribute('aria-pressed', 'false');
+	await user.focus();
+	await page.keyboard.press('Space');
+	await expect(user).toHaveAttribute('aria-pressed', 'true');
+
+	const thread = page.locator('.tbhost [data-journey="head-thread"]');
+	await expect(thread).toBeVisible();
+	await expect(page.locator('[data-journey="header"] [data-journey="head-thread"]')).toHaveCount(0);
+	const t = (await thread.boundingBox())!;
+	const q = (await quick.first().boundingBox())!;
+	expect(t.x + t.width, 'history menu sits before the quick toggles').toBeLessThanOrEqual(q.x);
+	expect(Math.abs(t.y + t.height / 2 - (q.y + q.height / 2)), 'history menu on the toolbar row').toBeLessThanOrEqual(2);
+}
+
+async function checkPanel(page: Page, w: number) {
+	const panel = page.locator('[data-journey="head-details"] + [popover]');
+	await expect(panel).toBeVisible();
+	const p = (await panel.boundingBox())!;
+	expect(p.x, 'popover left edge').toBeGreaterThanOrEqual(0);
+	expect(p.x + p.width, 'popover right edge').toBeLessThanOrEqual(w);
+	const pad = await panel.evaluate((el) => {
+		const cs = getComputedStyle(el);
+		return { left: parseFloat(cs.paddingLeft), top: parseFloat(cs.paddingTop) };
+	});
+	expect(pad.left, 'panel inline padding').toBeGreaterThanOrEqual(10);
+	expect(pad.top, 'panel block padding').toBeGreaterThanOrEqual(6);
+	const width = await panel.evaluate((el) => (el as HTMLElement).offsetWidth);
+	expect(width, 'fixed panel width, so content landing late cannot widen it').toBeCloseTo(Math.min(24 * 16, w - 12), 0);
+	await expect(panel.getByTestId('details-model').locator('.adapter')).toBeVisible();
 }
 
 for (const viewport of [
@@ -136,8 +192,8 @@ for (const viewport of [
 		await expect(pill.getByTestId('provider-pill-context')).toHaveText('28%');
 		await expect(pill.getByTestId('provider-pill-model')).toHaveCount(0);
 		await expect(page.locator('[data-journey="header"] .tsub')).toContainText('workbench');
-		await expect(page.locator('.tbhost [data-journey="quick"]').first()).toBeHidden();
-		await expect(page.locator('.tbhost [data-journey="filter-menu"] .dot')).toHaveCount(3);
+		await checkQuickToggles(page);
+		await checkLayout(page, w);
 		await shoot(page, `drawer-header-${w}.png`);
 	});
 
@@ -148,10 +204,31 @@ for (const viewport of [
 		await expect(panel).toBeVisible();
 		await expect(panel.getByTestId('context-meter')).toContainText('280k / 1M · 28%');
 		await expect(panel).toContainText('claude-opus-5-5[1m]');
-		const p = (await panel.boundingBox())!;
-		expect(p.x).toBeGreaterThanOrEqual(-0.5);
-		expect(p.x + p.width).toBeLessThanOrEqual(w + 0.5);
-		await shoot(page, `drawer-header-${w}-details.png`);
+		await checkPanel(page, w);
+		await shoot(page, `drawer-header-${w}-details.png`, '[data-journey="head-details"] + [popover]');
+	});
+
+	test(`${w}px: a nearly empty window still draws a readable meter`, async ({ page }) => {
+		await open(page, viewport, FRESH);
+		const pill = page.locator('[data-journey="head-details"]');
+		await expect(pill.getByTestId('provider-pill-context')).toHaveText('3%');
+		const arc = await pill.locator('svg.ring .arc').evaluate((el) => {
+			const [dash, gap] = (el.getAttribute('stroke-dasharray') ?? '').split(' ').map(Number);
+			return dash / gap;
+		});
+		expect(arc, 'ring arc').toBeGreaterThanOrEqual(0.1);
+		await pill.click();
+		const bar = page.locator('.metapop [data-testid="context-meter"] [data-tsu="Progress"]');
+		await expect(bar).toBeVisible();
+		const fill = await bar.evaluate((el) => {
+			const track = el.getBoundingClientRect();
+			const b = (el.querySelector('.bar') as HTMLElement).getBoundingClientRect();
+			return { track: track.height, shown: Math.min(b.right, track.right) - track.left };
+		});
+		expect(fill.track, 'track height').toBeGreaterThanOrEqual(5);
+		expect(fill.shown, 'visible fill').toBeGreaterThanOrEqual(4);
+		await checkPanel(page, w);
+		await shoot(page, `drawer-header-${w}-fresh-details.png`, '[data-journey="head-details"] + [popover]');
 	});
 }
 
@@ -163,10 +240,10 @@ test('1280px: header and toolbar are one row each, the pill spelled out', async 
 	await expect(pill.getByTestId('provider-pill-model')).toHaveText('opus-5-5[1m] · high');
 	await expect(pill.getByTestId('provider-pill-context')).toHaveText('28%');
 	await expect(pill.getByTestId('provider-pill-cost')).toHaveText('Σ30.2M');
-	await expect(page.locator('.tbhost [data-journey="quick"]')).toHaveCount(3);
-	await expect(page.locator('.tbhost [data-journey="quick"]').first()).toBeVisible();
+	await checkQuickToggles(page);
 	await expect(page.locator('[data-journey="header"] .tsub')).toContainText('feature/a-really-long');
 	await shoot(page, 'drawer-header-1280.png');
+
 
 	const header = page.locator('[data-journey="header"]');
 	await expect(header.getByLabel('Pin session')).toHaveCount(0);
@@ -174,4 +251,9 @@ test('1280px: header and toolbar are one row each, the pill spelled out', async 
 	await expect(page.getByRole('menuitemcheckbox', { name: 'Pin session' })).toBeVisible();
 	await expect(page.getByRole('menuitem', { name: 'Labels' })).toBeVisible();
 	await expect(page.getByRole('menuitem', { name: 'Archive' })).toBeVisible();
+	await header.locator('[data-journey="actions"]').click();
+
+	await pill.click();
+	await checkPanel(page, 1280);
+	await shoot(page, 'drawer-header-1280-details.png', '[data-journey="head-details"] + [popover]');
 });

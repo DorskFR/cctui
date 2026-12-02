@@ -166,9 +166,10 @@ pub fn unreachable_pool() -> PgPool {
 }
 
 pub mod spans {
+    use std::cell::RefCell;
     use std::collections::BTreeMap;
     use std::fmt::Debug;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, OnceLock};
 
     use tracing::field::{Field, Visit};
     use tracing::span::{Attributes, Id, Record};
@@ -197,6 +198,42 @@ pub mod spans {
 
     struct Slot(usize);
 
+    thread_local! {
+        static CURRENT: RefCell<Option<SpanCapture>> = const { RefCell::new(None) };
+    }
+
+    /// Ends a capture; spans on this thread are no longer recorded.
+    pub struct Installed {
+        _scoped: Option<tracing::subscriber::DefaultGuard>,
+    }
+
+    impl Drop for Installed {
+        fn drop(&mut self) {
+            CURRENT.with(|c| *c.borrow_mut() = None);
+        }
+    }
+
+    /// The process-wide subscriber: every callsite stays enabled, and spans go
+    /// to the capture installed on the current thread, if any.
+    struct Router;
+
+    impl<S> Layer<S> for Router
+    where
+        S: tracing::Subscriber + for<'a> LookupSpan<'a>,
+    {
+        fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
+            if let Some(capture) = CURRENT.with(|c| c.borrow().clone()) {
+                capture.on_new_span(attrs, id, ctx);
+            }
+        }
+
+        fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, S>) {
+            if let Some(capture) = CURRENT.with(|c| c.borrow().clone()) {
+                capture.on_record(id, values, ctx);
+            }
+        }
+    }
+
     struct Fields<'a>(&'a mut BTreeMap<String, String>);
 
     impl Visit for Fields<'_> {
@@ -211,8 +248,17 @@ pub mod spans {
 
     impl SpanCapture {
         #[must_use]
-        pub fn install(&self) -> tracing::subscriber::DefaultGuard {
-            tracing::subscriber::set_default(tracing_subscriber::registry().with(self.clone()))
+        pub fn install(&self) -> Installed {
+            static ROUTER: OnceLock<bool> = OnceLock::new();
+            let global = *ROUTER.get_or_init(|| {
+                tracing::subscriber::set_global_default(tracing_subscriber::registry().with(Router))
+                    .is_ok()
+            });
+            CURRENT.with(|c| *c.borrow_mut() = Some(self.clone()));
+            let scoped = (!global).then(|| {
+                tracing::subscriber::set_default(tracing_subscriber::registry().with(self.clone()))
+            });
+            Installed { _scoped: scoped }
         }
 
         /// # Panics

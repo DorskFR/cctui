@@ -85,8 +85,8 @@ describe('drawer header ⋯ menu', () => {
 		expect(header).toContain('onescapeaction: onescapeaction ?? onclose');
 	});
 
-	it('holds pin and labels in the Session group, a labels modal behind the entry', () => {
-		const session = items().slice(items().indexOf('group(m.drawer_menu_group_session()'));
+	it('holds pin and labels in the Organize group, a labels modal behind the entry', () => {
+		const session = items().slice(items().indexOf('group(m.drawer_menu_group_organize()'));
 		expect(session.indexOf('icon: \'star\' as const')).toBeGreaterThan(-1);
 		expect(session.indexOf('icon: \'star\' as const')).toBeLessThan(session.indexOf('m.drawer_rename()'));
 		expect(session).toContain('pressed: session.pinned');

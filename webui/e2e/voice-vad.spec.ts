@@ -34,7 +34,10 @@ test('live voice initialises the VAD without an error toast', async ({ page }) =
 	await waitForDrawerOpen(page);
 
 	const ortModule = page.waitForResponse((r) => r.url().endsWith('/vad/ort-wasm-simd-threaded.mjs'));
-	await page.getByRole('button', { name: 'Live voice' }).click();
+	const voice = page.locator('[data-journey="composer"] [data-journey="voice-controls"] button');
+	await voice.click();
+	await expect(voice).toHaveAttribute('aria-label', 'Switch to voice mode');
+	await voice.click();
 
 	const mjs = await ortModule;
 	expect(mjs.status()).toBe(200);

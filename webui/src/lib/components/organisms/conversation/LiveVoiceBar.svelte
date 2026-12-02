@@ -69,7 +69,7 @@
 				onclick={() => voice.toggleMute()}
 			/>
 		</span>
-		<Button variant="danger" pill title={m.voice_live_stop()} onclick={onstop}>
+		<Button variant="danger" title={m.voice_live_stop()} onclick={onstop}>
 			{m.composer_voice_end()}
 		</Button>
 	</div>

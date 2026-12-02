@@ -20,11 +20,8 @@
 
 {#if caps.stt}
 	<div class="spawn-dictation" class:active={dictation.active} data-journey="spawn-dictation">
-		{#if dictation.active}
-			<DictationBar {dictation} />
-		{:else}
-			<VoiceControls {dictation} disabled={sf.busy} />
-		{/if}
+		<VoiceControls {dictation} disabled={sf.busy} />
+		{#if dictation.active}<DictationBar {dictation} />{/if}
 	</div>
 {/if}
 
@@ -35,9 +32,9 @@
 	}
 	.spawn-dictation.active {
 		width: min(22rem, 70vw);
-		padding-inline: var(--sp-1);
-		border: 1px solid var(--accent);
-		border-radius: var(--r-pill);
+		padding-inline-end: var(--sp-1);
+		box-shadow: 0 0 0 var(--sp-px) var(--accent);
+		border-radius: var(--r-md);
 		background: var(--bg-elevated);
 	}
 </style>
