@@ -5,10 +5,9 @@
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { providerLabel } from '#lib/providers.ts';
 	import { m } from '#lib/paraglide/messages.js';
-	import { Breadcrumb, Text } from '@dorsk/tsumikit';
+	import { Breadcrumb, Heading, Text } from '@dorsk/tsumikit';
 	import SettingGroup from '#lib/components/molecules/SettingGroup.svelte';
 	import AdapterIcon from '#lib/components/atoms/AdapterIcon.svelte';
-	import PageHead from '#lib/components/molecules/PageHead.svelte';
 	import ProviderColumn from '#lib/components/organisms/accounts/ProviderColumn.svelte';
 	import { ownsAccount } from '#lib/components/organisms/accounts/account-editor.logic.ts';
 	import {
@@ -63,7 +62,7 @@
 	{#if account && provider}
 		<div class="title">
 			<AdapterIcon provider={provider.provider} size={22} />
-			<PageHead title={label} />
+			<Heading level={1} size="xl">{label}</Heading>
 		</div>
 
 		<SettingGroup>
@@ -104,9 +103,6 @@
 		display: flex;
 		align-items: center;
 		gap: var(--sp-2);
-	}
-	.title :global([data-pagehead]) {
-		flex: 1;
-		margin-bottom: 0;
+		min-height: var(--control-height-default);
 	}
 </style>

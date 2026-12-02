@@ -28,7 +28,7 @@
 			<span class="models" title={models}><Text as="span" tone="faint" size="xs">{models}</Text></span>
 		{/if}
 		<span class="spacer"></span>
-		<Icon name="chevron-right" size={16} />
+		<span class="chev"><Icon name="chevron-right" size={16} /></span>
 	</a>
 	{#if p.needs_reauth}
 		<div class="reauth" title={p.last_auth_error ?? undefined}>
@@ -63,8 +63,12 @@
 		color: inherit;
 		text-decoration: none;
 	}
-	.link:hover :global([data-tsu='Icon']),
-	.link:focus-visible :global([data-tsu='Icon']) {
+	.chev {
+		display: inline-flex;
+		flex: none;
+	}
+	.link:hover .chev,
+	.link:focus-visible .chev {
 		color: var(--accent);
 	}
 	.mark {
