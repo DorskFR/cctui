@@ -28,7 +28,7 @@ pub struct Inserted {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Cancel {
     Cancelled,
-    NotPending(String),
+    NotCancellable(String),
     NotFound,
 }
 
@@ -211,7 +211,7 @@ pub async fn get(pool: &PgPool, owner: Option<Uuid>, id: Uuid) -> sqlx::Result<O
 pub async fn cancel(pool: &PgPool, owner: Option<Uuid>, id: Uuid) -> sqlx::Result<Cancel> {
     let cancelled: Option<Uuid> = sqlx::query_scalar(
         "UPDATE inbox_events SET status = 'cancelled' \
-         WHERE id = $1 AND ($2::uuid IS NULL OR user_id = $2) AND status = 'pending' \
+         WHERE id = $1 AND ($2::uuid IS NULL OR user_id = $2) AND status IN ('pending', 'dead') \
          RETURNING id",
     )
     .bind(id)
@@ -228,7 +228,7 @@ pub async fn cancel(pool: &PgPool, owner: Option<Uuid>, id: Uuid) -> sqlx::Resul
     .bind(owner)
     .fetch_optional(pool)
     .await?;
-    Ok(status.map_or(Cancel::NotFound, Cancel::NotPending))
+    Ok(status.map_or(Cancel::NotFound, Cancel::NotCancellable))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

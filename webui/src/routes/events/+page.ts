@@ -1,8 +1,8 @@
 import { redirect } from '@sveltejs/kit';
-import { MOVED_ROUTES } from '../movedRoutes';
+import { activityRedirect } from '../movedRoutes';
 
 export const prerender = false;
 
-export const load = () => {
-	redirect(308, MOVED_ROUTES['/events']);
+export const load = ({ url }: { url: URL }) => {
+	redirect(308, activityRedirect('/events', url.search));
 };

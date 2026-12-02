@@ -150,6 +150,44 @@ async fn the_list_pages_newest_first_and_hides_closed_notices() {
 }
 
 #[tokio::test]
+async fn the_history_lists_dismissed_and_cleared_notices_to_their_owner_only() {
+    let Some(state) = state("notif_routes_history").await else { return };
+    let (alice, bob) = (user(&state).await, user(&state).await);
+    let crossed = notice(&state, alice, "outcome_result", json!([])).await;
+    let answered = notice(&state, alice, "approval", approve_reject()).await;
+    let cleared = notice(&state, alice, "outcome_result", json!([])).await;
+    let foreign = notice(&state, bob, "outcome_result", json!([])).await;
+
+    store::transition(&state.pool, crossed, Edge::Dismiss).await.unwrap();
+    let approve = Edge::Act { action: "approve", note: None, channel: "web", by: Some(alice) };
+    store::act(&state.pool, answered, approve).await.unwrap().expect("acted");
+    store::transition(&state.pool, answered, Edge::Dismiss).await.unwrap();
+    let out = store::clear_all(&state.pool, alice).await.unwrap();
+    assert_eq!(out.cleared.iter().map(|n| n.id).collect::<Vec<_>>(), [cleared]);
+    let open = notice(&state, alice, "approval", approve_reject()).await;
+
+    let visible = listed(&state, alice, ListQuery::default()).await;
+    assert_eq!(visible.notifications.iter().map(|n| n.id).collect::<Vec<_>>(), [open]);
+
+    let all = ListQuery { state: Some("all".into()), ..ListQuery::default() };
+    let history = listed(&state, alice, all).await.notifications;
+    assert_eq!(
+        history.iter().map(|n| n.id).collect::<Vec<_>>(),
+        [open, cleared, answered, crossed]
+    );
+    assert!(history.iter().all(|n| n.id != foreign));
+    let by_id = |id| history.iter().find(|n| n.id == id).unwrap();
+    for id in [crossed, cleared] {
+        assert_eq!(by_id(id).state, "resolved");
+        assert_eq!(by_id(id).decision.as_deref(), Some("dismissed"));
+    }
+    assert_eq!(by_id(answered).state, "resolved");
+    assert_eq!(by_id(answered).decision.as_deref(), Some("approve"));
+    assert_eq!(by_id(answered).resolved_reason.as_deref(), Some("dismissed"));
+    drop_users(&state, &[alice, bob]).await;
+}
+
+#[tokio::test]
 async fn the_confirm_page_never_changes_state() {
     let Some(state) = state("notif_confirm_page_get").await else { return };
     let alice = user(&state).await;
