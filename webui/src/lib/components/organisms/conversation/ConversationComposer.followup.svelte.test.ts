@@ -46,7 +46,10 @@ afterEach(() => {
 
 const settle = () => new Promise((r) => setTimeout(r, 0));
 
-async function render(onFollowup: (instruction?: string, files?: File[]) => void) {
+async function render(
+	onFollowup: (instruction?: string, files?: File[]) => void,
+	stageFiles: (files: File[]) => Promise<{ paths: string[] }> = async () => ({ paths: [] })
+) {
 	comp = mount(ConversationComposer, {
 		target: document.body,
 		props: {
@@ -56,7 +59,7 @@ async function render(onFollowup: (instruction?: string, files?: File[]) => void
 			supportsAttachments: true,
 			scroll: { textarea: null } as unknown as ScrollController,
 			onsend: vi.fn(),
-			stageFiles: async () => ({ paths: [] }),
+			stageFiles,
 			onNewFromScript: vi.fn(),
 			onFollowup
 		}
@@ -76,19 +79,36 @@ const launch = (box: HTMLTextAreaElement) => {
 };
 
 describe('ConversationComposer cold follow-up with staged files', () => {
-	it('hands the staged files to the follow-up instead of launching without them', async () => {
+	it('uploads the staged files and launches the follow-up with them, never opening the form', async () => {
+		postFollowup.mockResolvedValue({ state: 'pending' });
 		const onFollowup = vi.fn();
-		const box = await render(onFollowup);
-		const notes = new File(['log'], 'notes.txt', { type: 'text/plain' });
-		comp?.addFiles([notes]);
+		const path = `/tmp/cctui-uploads/${coldSession.id}/notes.txt`;
+		const stageFiles = vi.fn(async (_files: File[]) => ({ paths: [path] }));
+		const box = await render(onFollowup, stageFiles);
+		comp?.addFiles([new File(['log'], 'notes.txt', { type: 'text/plain' })]);
 		flushSync();
 		launch(box);
-		expect(postFollowup).not.toHaveBeenCalled();
-		expect(onFollowup).toHaveBeenCalled();
-		const [instruction, files] = onFollowup.mock.lastCall ?? [];
+		await vi.waitFor(() => expect(postFollowup).toHaveBeenCalledTimes(1));
+		expect(onFollowup).not.toHaveBeenCalled();
+		expect(stageFiles.mock.calls[0]?.[0].map((f) => f.name)).toEqual(['notes.txt']);
+		const { instruction } = postFollowup.mock.calls[0][1];
 		expect(instruction).toContain('why did this happen?');
-		expect(instruction).toContain('[notes.txt]');
-		expect((files as File[]).map((f) => f.name)).toEqual(['notes.txt']);
+		expect(instruction).toContain(path);
+	});
+
+	it('does not launch when the upload fails', async () => {
+		const onFollowup = vi.fn();
+		const stageFiles = vi.fn(async () => {
+			throw new Error('upload refused');
+		});
+		const box = await render(onFollowup, stageFiles);
+		comp?.addFiles([new File(['log'], 'notes.txt', { type: 'text/plain' })]);
+		flushSync();
+		launch(box);
+		await vi.waitFor(() => expect(stageFiles).toHaveBeenCalled());
+		await settle();
+		expect(postFollowup).not.toHaveBeenCalled();
+		expect(onFollowup).not.toHaveBeenCalled();
 	});
 
 	it('launches on the server when nothing is staged', async () => {

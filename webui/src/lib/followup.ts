@@ -181,11 +181,10 @@ export function followupPrefill(
 	return Object.fromEntries(Object.entries(full).filter(([, v]) => v !== ''));
 }
 
-/** How the composer starts a follow-up. Staged files go through the spawn
- *  form, which uploads them into the new session; a half-staged set waits. */
-export function followupStart(files: readonly File[], busy: boolean): 'blocked' | 'form' | 'launch' {
-	if (busy) return 'blocked';
-	return files.length ? 'form' : 'launch';
+/** A half-staged attachment set waits; otherwise the follow-up launches, and
+ *  staged files ride along through the instruction's `Attached file` block. */
+export function followupStart(busy: boolean): 'blocked' | 'launch' {
+	return busy ? 'blocked' : 'launch';
 }
 
 /** `launch`: spawn the follow-up now; `followup`: open the prefilled modal. */

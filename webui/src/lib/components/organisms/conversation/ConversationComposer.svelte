@@ -261,7 +261,7 @@
 			showColdOffer(settings.followupWhenCold, cache.cold, coldOfferDismissed === session.id)
 	);
 	function followup() {
-		if (followupStart(att.files, att.uploading || att.images.pending.length > 0) === 'blocked') {
+		if (followupStart(att.uploading || att.images.pending.length > 0) === 'blocked') {
 			toasts.error(m.followup_attach_busy());
 			return;
 		}
@@ -281,35 +281,42 @@
 		drafts.clear(composerKey(id));
 	}
 
-	/** Start the follow-up with the draft as its instruction. The server
-	 *  archives this session once the new one registers; until then the draft
-	 *  can come back through `restoreDraft`. */
+	/** Start the follow-up with the draft as its instruction. Staged files are
+	 *  uploaded to this session first; the server carries the `Attached file`
+	 *  block's uploads into the new one. The server archives this session once
+	 *  the new one registers; until then the draft can come back through
+	 *  `restoreDraft`. */
 	async function launch() {
 		const text = input.trim();
-		if (launching || archived || !text) return;
-		if (followupStart(att.files, att.uploading || att.images.pending.length > 0) !== 'launch') {
-			followup();
+		if (launching || archived || (!text && att.files.length === 0)) return;
+		if (followupStart(att.uploading || att.images.pending.length > 0) === 'blocked') {
+			toasts.error(m.followup_attach_busy());
+			return;
+		}
+		if (att.error) {
+			toasts.error(att.error);
 			return;
 		}
 		launching = true;
 		const source = session.id;
 		const reason: FollowupReason = 'cold';
 		try {
-			const out = await launchFollowup(source, text, reason, endpoints.followup);
-			if (out.status === 'in_progress') {
-				toasts.info(m.followup_thread_in_progress());
+			const body = await att.stage(text, stageFiles);
+			if (body === null) return;
+			const out = await launchFollowup(source, body, reason, endpoints.followup);
+			if (out.status !== 'accepted') {
+				if (body !== text) input = body;
+				if (out.status === 'in_progress') toasts.info(m.followup_thread_in_progress());
+				else
+					toasts.error(
+						m.spawn_toast_spawn_failed({
+							error: out.error == null ? m.spawn_error_unknown() : errMessage(out.error)
+						})
+					);
 				return;
 			}
-			if (out.status === 'failed') {
-				toasts.error(
-					m.spawn_toast_spawn_failed({
-						error: out.error == null ? m.spawn_error_unknown() : errMessage(out.error)
-					})
-				);
-				return;
-			}
-			clearSent(text, source);
-			onfollowupstarted?.(out.followup, text, reason);
+			clearSent(body, source);
+			onfollowupstarted?.(out.followup, body, reason);
 		} finally {
 			launching = false;
 		}
