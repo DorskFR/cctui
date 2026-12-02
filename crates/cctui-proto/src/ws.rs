@@ -843,6 +843,11 @@ pub enum ServerEvent {
     PlanResolved {
         session_id: String,
     },
+    /// Ends a subscribe's replay of the session's pending prompts: what was
+    /// replayed is everything still pending.
+    PromptsReplayed {
+        session_id: String,
+    },
     /// Outcome of a client-initiated command.
     CommandResult {
         command_id: String,
@@ -2140,6 +2145,15 @@ mod tests {
         assert_eq!(one, r#"{"type":"resync","session_id":"s"}"#);
         let back: ServerEvent = serde_json::from_str(&one).unwrap();
         assert!(matches!(back, ServerEvent::Resync { session_id: Some(s) } if s == "s"));
+    }
+
+    #[test]
+    fn server_event_prompts_replayed_is_tagged_with_its_session() {
+        let frame = ServerEvent::PromptsReplayed { session_id: "s".into() };
+        let json = serde_json::to_string(&frame).unwrap();
+        assert_eq!(json, r#"{"type":"prompts_replayed","session_id":"s"}"#);
+        let back: ServerEvent = serde_json::from_str(&json).unwrap();
+        assert!(matches!(back, ServerEvent::PromptsReplayed { session_id } if session_id == "s"));
     }
 
     #[test]

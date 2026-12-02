@@ -21,6 +21,19 @@ export type ToolBlockCb = (b: ToolBlock | null) => void;
 /** The session's whole "needs you" list, empty when it has none. */
 export type UserActionsCb = (list: UserAction[]) => void;
 
+/** How long a replay waits for `prompts_replayed` before applying what it got. */
+export const REPLAY_TIMEOUT_MS = 10_000;
+
+interface Replay {
+	perms: PermReq[];
+	ask: LiveAsk | null;
+	plan: LivePlan | null;
+	timer: ReturnType<typeof setTimeout>;
+}
+
+const samePerms = (a: PermReq[], b: PermReq[]) =>
+	a.length === b.length && a.every((p, i) => p.request_id === b[i].request_id);
+
 /** How prompt changes reach the session list. */
 export interface PromptListHost {
 	emitListPatch(p: SessionListPatch): void;
@@ -45,11 +58,13 @@ export class LivePrompts {
 	private softLimitCbs = new KeyedListeners<SoftLimitBlock | null>();
 	private toolBlockCbs = new KeyedListeners<ToolBlock | null>();
 	private userActionCbs = new KeyedListeners<UserAction[]>();
+	private replays = new Map<string, Replay>();
 
 	constructor(private host: PromptListHost) {}
 
 	/** Apply a prompt frame. Returns false for frames this does not own. */
 	handleFrame(msg: ServerEvent): boolean {
+		if (this.stage(msg)) return true;
 		switch (msg.type) {
 			case 'permission_request': {
 				const { type: _, ...p } = msg;
@@ -100,12 +115,73 @@ export class LivePrompts {
 		}
 	}
 
-	/** Drop the session's held prompts ahead of a subscribe, whose replay
-	 * re-sends the ones still pending. */
-	resetForReplay(sid: string) {
-		if (this.perms.get(sid)?.length) this.setPerms(sid, []);
-		this.clearAsk(sid);
-		this.clearPlan(sid);
+	/** Collect the replay a subscribe sends aside and swap it in for the held
+	 * prompts on `prompts_replayed`, so a still-pending prompt never blinks out. */
+	beginReplay(sid: string) {
+		this.cancelReplay(sid);
+		const timer = setTimeout(() => this.commitReplay(sid), REPLAY_TIMEOUT_MS);
+		this.replays.set(sid, { perms: [], ask: null, plan: null, timer });
+	}
+
+	cancelReplay(sid: string) {
+		const replay = this.replays.get(sid);
+		if (!replay) return;
+		clearTimeout(replay.timer);
+		this.replays.delete(sid);
+	}
+
+	private commitReplay(sid: string) {
+		const replay = this.replays.get(sid);
+		if (!replay) return;
+		this.cancelReplay(sid);
+		if (!samePerms(this.perms.get(sid) ?? [], replay.perms)) this.setPerms(sid, replay.perms);
+		if (replay.ask) this.setAsk(sid, replay.ask);
+		else this.clearAsk(sid);
+		if (replay.plan) this.setPlan(sid, replay.plan);
+		else this.clearPlan(sid);
+	}
+
+	/** Route a frame into a session's pending replay. Resolutions also apply
+	 * live: they are real changes, not part of the swap. */
+	private stage(msg: ServerEvent): boolean {
+		if (msg.type === 'prompts_replayed') {
+			this.commitReplay(msg.session_id);
+			return true;
+		}
+		const sid = 'session_id' in msg ? msg.session_id : null;
+		const replay = typeof sid === 'string' ? this.replays.get(sid) : undefined;
+		if (!replay) return false;
+		switch (msg.type) {
+			case 'permission_request': {
+				const { type: _, ...p } = msg;
+				if (!replay.perms.some((x) => x.request_id === p.request_id)) replay.perms.push(p);
+				return true;
+			}
+			case 'permission_resolved':
+				replay.perms = replay.perms.filter((x) => x.request_id !== msg.request_id);
+				this.removePerm(msg.session_id, msg.request_id);
+				return true;
+			case 'ask_question':
+				replay.ask = {
+					question: msg.question,
+					questions: msg.questions ?? null,
+					preamble: msg.preamble ?? null
+				};
+				return true;
+			case 'ask_resolved':
+				replay.ask = null;
+				this.clearAsk(msg.session_id);
+				return true;
+			case 'plan_request':
+				replay.plan = { plan: msg.plan, preamble: msg.preamble ?? null };
+				return true;
+			case 'plan_resolved':
+				replay.plan = null;
+				this.clearPlan(msg.session_id);
+				return true;
+			default:
+				return false;
+		}
 	}
 
 	removePerm(sid: string, requestId: string) {

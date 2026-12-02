@@ -6,6 +6,7 @@ import { WsClient, type PermReq } from './ws.svelte';
 import { auth } from './auth.svelte';
 import { qk } from './queries/keys';
 import { endpoints } from './queries/endpoints';
+import { REPLAY_TIMEOUT_MS } from './ws/prompts';
 
 class FakeSocket {
 	static OPEN = 1;
@@ -133,19 +134,40 @@ describe('reconnect catch-up', () => {
 });
 
 describe('reconnect prompt reconciliation', () => {
-	it('drops a permission resolved while the socket was down, keeping the replayed ones', () => {
+	const replayed = { type: 'prompts_replayed', session_id: SID };
+
+	it('swaps the held permissions for the replayed set without emptying them first', () => {
 		vi.spyOn(endpoints, 'conversation').mockResolvedValue([]);
 		const { c, sock, reconnect } = setup();
 		sock.deliver(perm('gone'));
 		sock.deliver(perm('kept'));
-		let perms: PermReq[] = [];
-		c.onPerms(SID, (l) => (perms = l));
-		expect(perms.map((p) => p.request_id)).toEqual(['gone', 'kept']);
+		const emitted: string[][] = [];
+		c.onPerms(SID, (l) => emitted.push(l.map((p: PermReq) => p.request_id)));
 		const next = reconnect();
-		expect(perms).toEqual([]);
 		next.deliver(perm('kept'));
-		expect(perms.map((p) => p.request_id)).toEqual(['kept']);
-		expect(c.pendingCount(SID)).toBe(1);
+		next.deliver(perm('new'));
+		expect(emitted.at(-1)).toEqual(['gone', 'kept']);
+		next.deliver(replayed);
+		expect(emitted.slice(1)).toEqual([['kept', 'new']]);
+		expect(c.pendingCount(SID)).toBe(2);
+	});
+
+	it('keeps a still-pending ask and plan through the reconnect', () => {
+		vi.spyOn(endpoints, 'conversation').mockResolvedValue([]);
+		const { c, sock, reconnect } = setup();
+		sock.deliver({ type: 'ask_question', session_id: SID, question: 'Q?' });
+		sock.deliver({ type: 'plan_request', session_id: SID, plan: 'P' });
+		const asks: unknown[] = [];
+		const plans: unknown[] = [];
+		c.onAsk(SID, (a) => asks.push(a));
+		c.onPlan(SID, (p) => plans.push(p));
+		const next = reconnect();
+		next.deliver({ type: 'ask_question', session_id: SID, question: 'Q?' });
+		next.deliver({ type: 'plan_request', session_id: SID, plan: 'P' });
+		next.deliver(replayed);
+		expect(asks).not.toContainEqual(null);
+		expect(plans).not.toContainEqual(null);
+		expect(asks.at(-1)).toEqual({ question: 'Q?', questions: null, preamble: null });
 	});
 
 	it('drops an ask and a plan the replay does not re-send', () => {
@@ -157,8 +179,20 @@ describe('reconnect prompt reconciliation', () => {
 		const plans: unknown[] = [];
 		c.onAsk(SID, (a) => asks.push(a));
 		c.onPlan(SID, (p) => plans.push(p));
-		reconnect();
+		reconnect().deliver(replayed);
 		expect(asks.at(-1)).toBeNull();
 		expect(plans.at(-1)).toBeNull();
+	});
+
+	it('applies what was replayed when prompts_replayed never comes', () => {
+		vi.spyOn(endpoints, 'conversation').mockResolvedValue([]);
+		const { c, sock, reconnect } = setup();
+		sock.deliver(perm('gone'));
+		reconnect().deliver(perm('kept'));
+		expect(c.pendingCount(SID)).toBe(1);
+		vi.advanceTimersByTime(REPLAY_TIMEOUT_MS);
+		let perms: PermReq[] = [];
+		c.onPerms(SID, (l) => (perms = l));
+		expect(perms.map((p) => p.request_id)).toEqual(['kept']);
 	});
 });

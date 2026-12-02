@@ -292,6 +292,7 @@ fn fleet_samples() -> Vec<ServerEvent> {
         },
         ServerEvent::Heartbeat {},
         ServerEvent::Resync { session_id: Some("s-1".to_owned()) },
+        ServerEvent::PromptsReplayed { session_id: "s-1".to_owned() },
     ]
 }
 
@@ -337,6 +338,7 @@ fn variant_name(event: &ServerEvent) -> &'static str {
         ServerEvent::FollowupFailed { .. } => "followup_failed",
         ServerEvent::Heartbeat { .. } => "heartbeat",
         ServerEvent::Resync { .. } => "resync",
+        ServerEvent::PromptsReplayed { .. } => "prompts_replayed",
     }
 }
 

@@ -80,9 +80,7 @@ export class WsClient {
 			const reconnect = this.opened;
 			this.opened = true;
 			for (const id of this.subscribed.keys()) {
-				// The subscribe replays every prompt still pending; anything else
-				// held was settled while the socket was down.
-				this.prompts.resetForReplay(id);
+				this.prompts.beginReplay(id);
 				if (reconnect) this.catchUp.begin(id);
 				this.send({ type: 'subscribe', session_id: id });
 			}
@@ -150,7 +148,7 @@ export class WsClient {
 	private listDirtyTimer: ReturnType<typeof setTimeout> | null = null;
 	private queryClient: QueryClient | null = null;
 
-	/** Lets a `resync` frame refetch the views whose live events were dropped. */
+	/** Lets a reconnect or `resync` frame catch up the views whose live events were dropped. */
 	bindQueryClient(qc: QueryClient) {
 		this.queryClient = qc;
 	}
@@ -304,18 +302,28 @@ export class WsClient {
 				for (const cb of this.accountUsageCbs) cb(p);
 				break;
 			}
-			case 'resync': {
-				const sid = msg.session_id;
-				void this.queryClient?.invalidateQueries({
-					queryKey: sid ? qk.conversation(sid) : qk.conversationAll
-				});
-				if (!sid) {
-					void this.queryClient?.invalidateQueries({ queryKey: qk.sessionsAll });
-					this.markListDirty();
-				}
+			case 'resync':
+				this.resync(msg.session_id ?? null);
 				break;
-			}
 		}
+	}
+
+	/** The socket dropped live frames: subscribed sessions catch up like after
+	 * a reconnect; cached conversations nobody streams are just marked stale. */
+	private resync(sid: string | null) {
+		const qc = this.queryClient;
+		if (sid) {
+			if (this.subscribed.has(sid)) this.catchUp.begin(sid);
+			else void qc?.invalidateQueries({ queryKey: qk.conversation(sid) });
+			return;
+		}
+		for (const id of this.subscribed.keys()) this.catchUp.begin(id);
+		void qc?.invalidateQueries({
+			queryKey: qk.conversationAll,
+			predicate: (q) => !this.subscribed.has(String(q.queryKey[1]))
+		});
+		void qc?.invalidateQueries({ queryKey: qk.sessionsAll });
+		this.markListDirty();
 	}
 
 	private ingestStream(sid: string, ev: AgentEvent) {
@@ -428,6 +436,7 @@ export class WsClient {
 		}
 		this.subscribed.delete(id);
 		this.catchUp.cancel(id);
+		this.prompts.cancelReplay(id);
 		this.send({ type: 'unsubscribe', session_id: id });
 	}
 
