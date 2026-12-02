@@ -4,6 +4,7 @@
 	import { releaseChannel, versionLine } from '#lib/releaseChannel.ts';
 	import { auth } from '#lib/auth.svelte.ts';
 	import { hasFeature } from '#lib/features.svelte.ts';
+	import { HELP_ROUTE } from '#lib/components/organisms/settings/settings.logic.ts';
 	import { Avatar, Dot, Menu } from '@dorsk/tsumikit';
 	import type { MenuItem } from '@dorsk/tsumikit';
 	import UpdateModal from '#lib/components/organisms/UpdateModal.svelte';
@@ -45,6 +46,7 @@
 				? [{ label: m.nav_update_available({ version: latest }), icon: 'arrow-up' as const, disabled: true }]
 				: []),
 		{ id: 'activity', label: m.activity_menu(), icon: 'clock' as const, onselect: () => void goto('/activity') },
+		{ id: 'help', label: m.settings_help_menu(), icon: 'help' as const, onselect: () => void goto(HELP_ROUTE) },
 		{ label: m.nav_log_out(), icon: 'log-out' as const, danger: true, onselect: () => void auth.logout() }
 	]);
 </script>

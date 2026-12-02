@@ -46,6 +46,7 @@
 		layout: { icon: 'layout-grid', label: () => m.settings_row_nav_layout() },
 		accounts: { icon: 'key-round', label: () => m.settings_nav_accounts() },
 		sessions: { icon: 'list', label: () => m.settings_nav_sessions() },
+		privacy: { icon: 'lock', label: () => m.settings_sheet_page_privacy() },
 		notifications: { icon: 'bell', label: () => m.settings_nav_notifications_voice() },
 		plugins: { icon: 'grid', label: () => m.settings_nav_plugins() },
 		about: { icon: 'info', label: () => m.settings_row_nav_about() },
