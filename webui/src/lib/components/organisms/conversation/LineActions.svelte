@@ -126,23 +126,25 @@
 		/>
 	{/if}
 	{#if onspeak}
-		<IconButton
-			inline
-			glyphSize={16}
-			icon={speaking ? 'stop' : 'play'}
-			pressed={speaking}
-			class="speak-btn"
-			style={speaking ? '--accent: var(--role-assistant)' : undefined}
-			label={speaking ? m.voice_line_speaking() : m.voice_line_speak()}
-			title={speakTitle}
-			data-read-mode={readMode ?? undefined}
-			onpointerdown={pressSpeak}
-			onpointerup={releaseSpeak}
-			onpointerleave={releaseSpeak}
-			onpointercancel={releaseSpeak}
-			oncontextmenu={(e: Event) => e.preventDefault()}
-			onclick={clickSpeak}
-		/>
+		<span class="speak">
+			<IconButton
+				inline
+				glyphSize={16}
+				icon={speaking ? 'stop' : 'play'}
+				pressed={speaking}
+				class="speak-btn"
+				style={speaking ? '--accent: var(--role-assistant)' : undefined}
+				label={speaking ? m.voice_line_speaking() : m.voice_line_speak()}
+				title={speakTitle}
+				data-read-mode={readMode ?? undefined}
+				onpointerdown={pressSpeak}
+				onpointerup={releaseSpeak}
+				onpointerleave={releaseSpeak}
+				onpointercancel={releaseSpeak}
+				oncontextmenu={(e: Event) => e.preventDefault()}
+				onclick={clickSpeak}
+			/>
+		</span>
 		{#if readMode}
 			<span class="read-mode" data-read-mode={readMode}>
 				{readMode === 'quick' ? m.readaloud_quick_tag() : m.readaloud_full_tag()}
@@ -175,7 +177,8 @@
 		color: var(--role-assistant);
 		white-space: nowrap;
 	}
-	.line-actions :global(.speak-btn) {
+	.speak {
+		display: contents;
 		-webkit-touch-callout: none;
 		user-select: none;
 	}
