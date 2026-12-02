@@ -493,13 +493,7 @@ fn main() -> anyhow::Result<()> {
 
 async fn async_main(cli: Cli) -> anyhow::Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    // `codex_app_server_stderr` is its own target, outside the `cctui_daemon`
-    // tree, so journald keeps codex's stderr.
-    let _telemetry = cctui_telemetry::init(
-        "cctui-daemon",
-        env!("CARGO_PKG_VERSION"),
-        "cctui_daemon=info,codex_app_server_stderr=info",
-    );
+    let _telemetry = cctui_daemon::telemetry::init();
 
     let path = cli.config.unwrap_or_else(Config::default_path);
 

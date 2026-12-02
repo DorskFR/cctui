@@ -6,10 +6,11 @@ use std::sync::Arc;
 
 use cctui_proto::api::auto_followup::SendFollowup;
 use cctui_proto::features::Feature;
-use cctui_proto::ws::{AgentEvent, ServerEvent, TuiCommand};
+use cctui_proto::ws::{AgentEvent, ServerEvent, TracedTuiCommand, TuiCommand};
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, mpsc};
+use tracing::Instrument;
 
 use crate::auth::AuthContext;
 use crate::context::SessionsContext;
@@ -459,13 +460,15 @@ async fn run_tui_socket<S: SessionsContext>(
             _ => continue,
         };
 
-        let cmd: TuiCommand = match serde_json::from_str(&text) {
+        let frame: TracedTuiCommand = match serde_json::from_str(&text) {
             Ok(c) => c,
             Err(err) => {
                 tracing::warn!(%err, "failed to parse TuiCommand");
                 continue;
             }
         };
+        let span = frame_span(&frame, cctui_telemetry::enabled());
+        let cmd = frame.command;
 
         if let Some(feature) = command_feature(&cmd)
             && !state.config().features.contains(feature)
@@ -520,133 +523,11 @@ async fn run_tui_socket<S: SessionsContext>(
                 }
                 handle_watch_text(&state, &session_id, watch, &text_watches).await;
             }
-            TuiCommand::Message {
-                session_id,
-                content,
-                client_msg_id,
-                ask_picks,
-                turn_id,
-                dictated,
-                followup,
-            } => {
-                if !ws_owns_session(&state, &ctx, &session_id).await {
-                    tracing::debug!(session_id = %session_id, user_id = %ctx.user_id, "tui_ws: message denied (not owner)");
-                    // Ack the failure when the client opted in, so it doesn't
-                    // hang waiting on a delivery state for a denied send.
-                    if let Some(client_msg_id) = client_msg_id {
-                        let ack = ServerEvent::MessageAck {
-                            session_id,
-                            client_msg_id,
-                            ok: false,
-                            error: Some("forbidden".into()),
-                            command_id: None,
-                        };
-                        send_event(&event_tx, &ack).await;
-                    }
-                    continue;
-                }
-                if let Err(e) =
-                    crate::routes::sessions::authorize_reply(&state, &ctx, &session_id).await
-                {
-                    if let Some(client_msg_id) = client_msg_id {
-                        let ack = ServerEvent::MessageAck {
-                            session_id,
-                            client_msg_id,
-                            ok: false,
-                            error: Some(e.to_string()),
-                            command_id: None,
-                        };
-                        send_event(&event_tx, &ack).await;
-                    }
-                    continue;
-                }
-                let content = reply_content(content, dictated);
-                let followup = if ask_picks.is_some() { SendFollowup::Never } else { followup };
-                let key = turn_id.map(|t| t.to_string()).or_else(|| client_msg_id.clone());
-                let routed = crate::auto_followup::route(
-                    &state,
-                    Some(&ctx),
-                    &session_id,
-                    followup,
-                    &content,
-                    key.as_deref(),
-                )
-                .await;
-                match routed {
-                    Ok(None) => {}
-                    Ok(Some(followed)) => {
-                        let command = Some(followed.command_id);
-                        ack_message(&event_tx, session_id, client_msg_id, None, command).await;
-                        continue;
-                    }
-                    Err(e) => {
-                        let error = Some(e.to_string());
-                        ack_message(&event_tx, session_id, client_msg_id, error, None).await;
-                        continue;
-                    }
-                }
-                handle_message(
-                    &state,
-                    &event_tx,
-                    session_id,
-                    content,
-                    client_msg_id,
-                    ask_picks,
-                    turn_id,
-                )
-                .await;
+            message @ TuiCommand::Message { .. } => {
+                on_message(&state, &ctx, &event_tx, message).instrument(span).await;
             }
-            TuiCommand::PermissionResponse { session_id, request_id, behavior, option_id } => {
-                if !ws_owns_session(&state, &ctx, &session_id).await {
-                    tracing::debug!(session_id = %session_id, user_id = %ctx.user_id, "tui_ws: permission-response denied (not owner)");
-                    continue;
-                }
-                tracing::info!(
-                    session_id = %session_id,
-                    request_id = %request_id,
-                    behavior = %behavior,
-                    "TUI permission response received"
-                );
-                let allow = {
-                    let b = behavior.to_ascii_lowercase();
-                    b.starts_with("allow") || b == "accept" || b == "approved"
-                };
-                let Some(resolved_session_id) =
-                    permission_target(state.permission_store(), session_id, &request_id, behavior)
-                        .await
-                else {
-                    tracing::warn!(%request_id, user_id = %ctx.user_id, "tui_ws: permission-response for another session's request");
-                    continue;
-                };
-                // Push the decision down to the adapter so blocking agents
-                // (e.g. the codex app-server, which holds the turn open until
-                // it gets a reply) are unblocked.
-                let dispatch = crate::bus::dispatch(
-                    &state,
-                    &resolved_session_id,
-                    cctui_proto::adapter::AdapterCommand::PermissionResponse {
-                        local_id: resolved_session_id.clone(),
-                        request_id: request_id.clone(),
-                        allow,
-                        option_id,
-                    },
-                )
-                .await;
-                if let Err(err) = dispatch {
-                    use crate::bus::BusError;
-                    match err {
-                        BusError::NoDaemon(_) | BusError::NoAdapter | BusError::NotFound => {
-                            tracing::debug!(%resolved_session_id, ?err, "permission dispatch skipped");
-                        }
-                        _ => {
-                            tracing::warn!(%resolved_session_id, %err, "permission dispatch failed");
-                        }
-                    }
-                }
-                state.bus().publish_server(ServerEvent::PermissionResolved {
-                    session_id: resolved_session_id,
-                    request_id,
-                });
+            response @ TuiCommand::PermissionResponse { .. } => {
+                on_permission_response(&state, &ctx, response).instrument(span).await;
             }
         }
     }
@@ -674,6 +555,167 @@ async fn run_tui_socket<S: SessionsContext>(
             set_daemon_text_watch(&state, &session_id, false).await;
         }
     }
+}
+
+async fn on_message<S: SessionsContext>(
+    state: &S,
+    ctx: &AuthContext,
+    event_tx: &FrameTx,
+    message: TuiCommand,
+) {
+    let TuiCommand::Message {
+        session_id,
+        content,
+        client_msg_id,
+        ask_picks,
+        turn_id,
+        dictated,
+        followup,
+    } = message
+    else {
+        return;
+    };
+    if !ws_owns_session(state, ctx, &session_id).await {
+        tracing::debug!(session_id = %session_id, user_id = %ctx.user_id, "tui_ws: message denied (not owner)");
+        // Ack the failure when the client opted in, so it doesn't
+        // hang waiting on a delivery state for a denied send.
+        if let Some(client_msg_id) = client_msg_id {
+            let ack = ServerEvent::MessageAck {
+                session_id,
+                client_msg_id,
+                ok: false,
+                error: Some("forbidden".into()),
+                command_id: None,
+            };
+            send_event(event_tx, &ack).await;
+        }
+        return;
+    }
+    if let Err(e) = crate::routes::sessions::authorize_reply(state, ctx, &session_id).await {
+        if let Some(client_msg_id) = client_msg_id {
+            let ack = ServerEvent::MessageAck {
+                session_id,
+                client_msg_id,
+                ok: false,
+                error: Some(e.to_string()),
+                command_id: None,
+            };
+            send_event(event_tx, &ack).await;
+        }
+        return;
+    }
+    let content = reply_content(content, dictated);
+    let followup = if ask_picks.is_some() { SendFollowup::Never } else { followup };
+    let key = turn_id.map(|t| t.to_string()).or_else(|| client_msg_id.clone());
+    let routed = crate::auto_followup::route(
+        state,
+        Some(ctx),
+        &session_id,
+        followup,
+        &content,
+        key.as_deref(),
+    )
+    .await;
+    match routed {
+        Ok(None) => {}
+        Ok(Some(followed)) => {
+            let command = Some(followed.command_id);
+            ack_message(event_tx, session_id, client_msg_id, None, command).await;
+            return;
+        }
+        Err(e) => {
+            let error = Some(e.to_string());
+            ack_message(event_tx, session_id, client_msg_id, error, None).await;
+            return;
+        }
+    }
+    handle_message(state, event_tx, session_id, content, client_msg_id, ask_picks, turn_id).await;
+}
+
+async fn on_permission_response<S: SessionsContext>(
+    state: &S,
+    ctx: &AuthContext,
+    response: TuiCommand,
+) {
+    let TuiCommand::PermissionResponse { session_id, request_id, behavior, option_id } = response
+    else {
+        return;
+    };
+    if !ws_owns_session(state, ctx, &session_id).await {
+        tracing::debug!(session_id = %session_id, user_id = %ctx.user_id, "tui_ws: permission-response denied (not owner)");
+        return;
+    }
+    tracing::info!(
+        session_id = %session_id,
+        request_id = %request_id,
+        behavior = %behavior,
+        "TUI permission response received"
+    );
+    let allow = {
+        let b = behavior.to_ascii_lowercase();
+        b.starts_with("allow") || b == "accept" || b == "approved"
+    };
+    let Some(resolved_session_id) =
+        permission_target(state.permission_store(), session_id, &request_id, behavior).await
+    else {
+        tracing::warn!(%request_id, user_id = %ctx.user_id, "tui_ws: permission-response for another session's request");
+        return;
+    };
+    // Push the decision down to the adapter so blocking agents
+    // (e.g. the codex app-server, which holds the turn open until
+    // it gets a reply) are unblocked.
+    let dispatch = crate::bus::dispatch(
+        state,
+        &resolved_session_id,
+        cctui_proto::adapter::AdapterCommand::PermissionResponse {
+            local_id: resolved_session_id.clone(),
+            request_id: request_id.clone(),
+            allow,
+            option_id,
+        },
+    )
+    .await;
+    if let Err(err) = dispatch {
+        use crate::bus::BusError;
+        match err {
+            BusError::NoDaemon(_) | BusError::NoAdapter | BusError::NotFound => {
+                tracing::debug!(%resolved_session_id, ?err, "permission dispatch skipped");
+            }
+            _ => {
+                tracing::warn!(%resolved_session_id, %err, "permission dispatch failed");
+            }
+        }
+    }
+    state.bus().publish_server(ServerEvent::PermissionResolved {
+        session_id: resolved_session_id,
+        request_id,
+    });
+}
+
+/// The consumer span of a session-mutating client frame, continuing the
+/// client's trace when the frame carries a `traceparent`.
+fn frame_span(frame: &TracedTuiCommand, traced: bool) -> tracing::Span {
+    let (name, session_id) = match &frame.command {
+        TuiCommand::Message { session_id, .. } => ("ws.message", session_id),
+        TuiCommand::PermissionResponse { session_id, .. } => ("ws.permission_response", session_id),
+        _ => return tracing::Span::none(),
+    };
+    if !traced {
+        return tracing::Span::none();
+    }
+    let span = tracing::info_span!(
+        "ws.receive",
+        otel.name = name,
+        otel.kind = "consumer",
+        messaging.system = "cctui-ws",
+        messaging.operation = "process",
+        code.function.name = "run_tui_socket",
+        cctui.session_id = %session_id,
+    );
+    if let Some(traceparent) = frame.traceparent.as_deref() {
+        cctui_telemetry::set_parent(&span, traceparent, None);
+    }
+    span
 }
 
 async fn stop_viewing<S: SessionsContext>(state: &S, session_id: &str) {
@@ -1261,6 +1303,50 @@ async fn handle_tui_ws<S: SessionsContext>(socket: WebSocket, state: S, ctx: Aut
 
 #[cfg(test)]
 mod tests {
+    fn frame(json: &str) -> super::TracedTuiCommand {
+        serde_json::from_str(json).expect("frame parses")
+    }
+
+    #[test]
+    fn a_traceparent_frame_opens_its_server_span_under_the_client_span() {
+        const TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+        const CLIENT_SPAN: &str = "00f067aa0ba902b7";
+        let message = frame(&format!(
+            r#"{{"type":"message","session_id":"s1","content":"hi","traceparent":"00-{TRACE_ID}-{CLIENT_SPAN}-01"}}"#
+        ));
+        let response = frame(&format!(
+            r#"{{"type":"permission_response","session_id":"s1","request_id":"r1","behavior":"allow","traceparent":"00-{TRACE_ID}-{CLIENT_SPAN}-01"}}"#
+        ));
+        let untraced = frame(r#"{"type":"message","session_id":"s1","content":"hi"}"#);
+        let ((), spans) = cctui_telemetry::testing::capture(|| {
+            drop(super::frame_span(&message, true));
+            drop(super::frame_span(&response, true));
+            drop(super::frame_span(&untraced, true));
+        });
+        let names: Vec<&str> = spans.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["ws.message", "ws.permission_response", "ws.message"]);
+        for continued in &spans[..2] {
+            assert_eq!(continued.trace_id, TRACE_ID);
+            assert_eq!(continued.parent_span_id, CLIENT_SPAN);
+            assert!(continued.remote_parent);
+        }
+        assert_ne!(spans[2].trace_id, TRACE_ID);
+        assert_eq!(spans[2].parent_span_id, "0000000000000000");
+    }
+
+    #[test]
+    fn frame_spans_stay_off_with_export_off_and_on_other_frames() {
+        let traced = frame(
+            r#"{"type":"message","session_id":"s1","content":"hi","traceparent":"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"}"#,
+        );
+        let subscribe = frame(r#"{"type":"subscribe","session_id":"s1"}"#);
+        let ((), spans) = cctui_telemetry::testing::capture(|| {
+            assert!(super::frame_span(&traced, false).is_none());
+            assert!(super::frame_span(&subscribe, true).is_none());
+        });
+        assert!(spans.is_empty());
+    }
+
     #[test]
     fn terminal_watch_belongs_to_the_terminal_feature() {
         let watch = super::TuiCommand::WatchTerminal { session_id: "s1".into(), watch: true };

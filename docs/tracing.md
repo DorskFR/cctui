@@ -1,6 +1,7 @@
 # Tracing (OpenTelemetry)
 
-cctui-server, cctui-daemon and the webui export traces over OTLP/HTTP. Every
+cctui-server, cctui-daemon (machine daemons and worker pods) and the webui
+export traces over OTLP/HTTP. Every
 exporter is off unless configured; removing the configuration below restores
 the untraced behaviour.
 
@@ -8,7 +9,7 @@ the untraced behaviour.
 
 | Component | Setting | Notes |
 | --- | --- | --- |
-| cctui-server, cctui-daemon | `OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`) | protobuf only; `OTEL_SDK_DISABLED=true` wins. Standard `OTEL_SERVICE_NAME`, `OTEL_TRACES_SAMPLER(_ARG)`, `OTEL_RESOURCE_ATTRIBUTES` apply. Defaults: `cctui-server`, `cctui-daemon`. |
+| cctui-server, cctui-daemon | `OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`) | protobuf only; `OTEL_SDK_DISABLED=true` wins. Standard `OTEL_SERVICE_NAME`, `OTEL_TRACES_SAMPLER(_ARG)`, `OTEL_RESOURCE_ATTRIBUTES` apply. Default service names: `cctui-server`; `cctui-worker` for a daemon with a `TASK_PAYLOAD_JSON` (a dispatched worker pod), else `cctui-daemon`. |
 | webui | `window.CCTUI_CONFIG.otel = { endpoint, serviceName?, sampleRatio? }` in `config.js` | Spans POST to `${endpoint}/v1/traces` as OTLP/JSON. Use `'/api/v1/otlp'`. |
 
 The browser never talks to the collector. It posts to the server's
@@ -48,6 +49,44 @@ daemon parents the boot-dispatched session's `session.spawn` span to it.
 POST /api/v1/sessions/dispatch           server
 └─ session.spawn                         worker daemon, parented through the payload
 ```
+
+## Spans of a message or permission answer
+
+The browser has no fetch to instrument here, so the WebSocket frame carries
+the context itself: `message` and `permission_response` frames get an optional
+`traceparent` field, set from the active span when telemetry is on and left
+off otherwise. The server continues it in a consumer span named after the
+frame; other frames are not spanned, and with the server exporter off no span
+is opened.
+
+```
+ui.message.send / ui.permission.respond  webui, frame carries traceparent
+└─ ws.message / ws.permission_response   server
+   └─ ws.send                            server, command frame to the daemon
+      └─ daemon.command                  daemon
+```
+
+A delivery retry runs outside the original span and is sent untraced.
+
+## Worker pods
+
+A worker pod runs `cctui-daemon`; it exports when its container env carries
+the `OTEL_*` vars, set through the worker profile's `env`:
+
+| Variable | Value |
+| --- | --- |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | the collector, e.g. `http://hoshizora.monitoring.svc.cluster.local:4318` |
+| `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf` |
+| `OTEL_TRACES_SAMPLER` | `parentbased_traceidratio` |
+| `OTEL_TRACES_SAMPLER_ARG` | `1.0` (or the ratio wanted) |
+| `OTEL_RESOURCE_ATTRIBUTES` | `deployment.environment=<env>` |
+
+Leave `OTEL_SERVICE_NAME` unset so the pod reports as `cctui-worker`. Worker
+egress is locked down: the pod must reach the collector's OTLP port, either
+directly (NetworkPolicy allowance, collector host in `NO_PROXY`) or through the
+egress proxy's allowlist. Otherwise exports fail and spans are dropped; the
+session is unaffected. The daemon strips these vars from the agents it
+launches, as on a machine.
 
 ## End-to-end check
 

@@ -60,6 +60,7 @@ pub mod servercaps;
 pub mod serverfeatures;
 pub mod service;
 pub mod supervisor;
+pub mod telemetry;
 pub mod text_deltas;
 pub mod toolblock_followup;
 pub mod transcript_scrub;

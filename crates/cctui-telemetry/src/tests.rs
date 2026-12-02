@@ -115,6 +115,21 @@ fn exporter_filter_admits_request_and_frame_spans_under_a_narrow_log_filter() {
         assert!(tracing::enabled!(target: "cctui_telemetry::db", tracing::Level::INFO));
         assert!(tracing::enabled!(target: "cctui_server_kernel::bus", tracing::Level::INFO));
         assert!(tracing::enabled!(target: "otel", tracing::Level::INFO));
+        assert!(tracing::enabled!(target: "cctui_daemon::adapter_runtime", tracing::Level::INFO));
+        assert!(tracing::enabled!(target: "cctui_server_sessions::ws", tracing::Level::INFO));
         assert!(!tracing::enabled!(target: "cctui_server_kernel::bus", tracing::Level::DEBUG));
     });
+}
+
+#[test]
+fn capture_records_a_continued_span_with_its_remote_parent() {
+    let ((), spans) = crate::testing::capture(|| {
+        let span = tracing::info_span!("continued");
+        set_parent(&span, &traceparent(), None);
+    });
+    let [span] = spans.as_slice() else { panic!("one span: {spans:?}") };
+    assert_eq!(span.name, "continued");
+    assert_eq!(span.trace_id, TRACE_ID);
+    assert_eq!(span.parent_span_id, PARENT_ID);
+    assert!(span.remote_parent);
 }
