@@ -32,7 +32,8 @@
 		provider,
 		accounts = [],
 		initialPage,
-		onmoved
+		onmoved,
+		onpage
 	}: {
 		account: OAuthAccount;
 		provider: AccountProvider;
@@ -41,6 +42,7 @@
 		/** Deep-link target; ignored when this provider has no such page. */
 		initialPage?: PageId;
 		onmoved: () => void;
+		onpage?: (page: PageId) => void;
 	} = $props();
 
 	let p = $state.raw(untrack(() => provider));
@@ -167,6 +169,7 @@
 						onclick={() => {
 							edit.page = id;
 							picked = true;
+							onpage?.(id);
 						}}
 					/>
 				{/each}

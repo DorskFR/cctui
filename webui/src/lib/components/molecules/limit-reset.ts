@@ -1,7 +1,7 @@
 import { formatTimestamp } from '@dorsk/tsumikit';
 import type { AccountUsageEntry, LimitResetEntry, LimitResetStatus } from '#lib/queries/index.ts';
 import { m } from '#lib/paraglide/messages.js';
-import { accountHref } from '#lib/components/organisms/accounts/account-page/account-nav.logic.ts';
+import { providerHref } from '#lib/components/organisms/accounts/account-page/account-nav.logic.ts';
 import { countdown } from './usage-battery.logic.ts';
 
 /** Button label: the Codex credit's title or the Claude grant's label when there
@@ -211,4 +211,4 @@ export function resetChipTitle(s: ResetSummary): string {
 }
 
 /** The provider's Limit resets page. */
-export const resetsHref = (s: ResetSummary): string => accountHref(s.accountId, s.providerId, 'resets');
+export const resetsHref = (s: ResetSummary): string => providerHref(s.accountId, s.providerId, 'resets');

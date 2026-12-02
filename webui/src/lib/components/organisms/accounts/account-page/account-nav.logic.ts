@@ -3,25 +3,40 @@ import { isPageId, type PageId } from '../provider-drawer/pages.logic';
 
 export const ACCOUNTS_HREF = '/accounts';
 
-export function accountHref(accountId: string, providerId?: string, page?: PageId): string {
-	const q = new URLSearchParams();
-	if (providerId) q.set('provider', providerId);
-	if (providerId && page) q.set('page', page);
-	const search = q.toString();
-	return `${ACCOUNTS_HREF}/${accountId}${search ? `?${search}` : ''}`;
+export interface Crumb {
+	label: string;
+	href?: string;
+}
+
+export function accountHref(accountId: string): string {
+	return `${ACCOUNTS_HREF}/${accountId}`;
+}
+
+export function providerHref(accountId: string, providerId: string, page?: PageId): string {
+	const base = `${ACCOUNTS_HREF}/${encodeURIComponent(accountId)}/providers/${encodeURIComponent(providerId)}`;
+	return page ? `${base}/${page}` : base;
+}
+
+/** `?provider=…&page=…` links predate the provider route; they forward to it. */
+export function legacyProviderHref(accountId: string, search: URLSearchParams): string | null {
+	const provider = search.get('provider');
+	if (!provider) return null;
+	return providerHref(accountId, provider, pageParam(search.get('page')));
+}
+
+export function accountCrumbs(
+	accountId: string,
+	labels: { accounts: string; account: string; provider?: string }
+): Crumb[] {
+	const root: Crumb = { label: labels.accounts, href: ACCOUNTS_HREF };
+	if (!labels.provider) return [root, { label: labels.account }];
+	return [root, { label: labels.account, href: accountHref(accountId) }, { label: labels.provider }];
 }
 
 export function editableProviders(account: OAuthAccount, managed: boolean): AccountProvider[] {
 	return managed ? [] : account.providers.filter((p) => !p.managed);
 }
 
-export function pickProvider(
-	providers: AccountProvider[],
-	requested: string | null
-): AccountProvider | undefined {
-	return providers.find((p) => p.id === requested) ?? providers[0];
-}
-
-export function pageParam(raw: string | null): PageId | undefined {
+export function pageParam(raw: string | null | undefined): PageId | undefined {
 	return raw && isPageId(raw) ? raw : undefined;
 }

@@ -319,7 +319,7 @@ describe('resetSummary', () => {
 
 	it('links to the provider Limit resets page', () => {
 		const s = resetSummary([row([codex({ expires_at: at(48) })], { account: 'a1', account_id: 'p1' })], NOW, 7);
-		expect(resetsHref(must(s))).toBe('/accounts/a1?provider=p1&page=resets');
+		expect(resetsHref(must(s))).toBe('/accounts/a1/providers/p1/resets');
 	});
 });
 
