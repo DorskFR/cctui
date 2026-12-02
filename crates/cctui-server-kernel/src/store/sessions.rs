@@ -85,17 +85,19 @@ impl SessionRowStatus {
     }
 }
 
-/// Whether a row changed.
+/// Mark the row `inactive`: with `unarchive` only an archived row, without it
+/// only a row that is not archived. Whether a row changed.
 pub async fn set_inactive(
     exec: impl PgExecutor<'_>,
     id: &str,
-    require_archived: bool,
+    unarchive: bool,
 ) -> Result<bool, sqlx::Error> {
-    let sql = if require_archived {
+    let sql = if unarchive {
         "UPDATE sessions SET status = 'inactive', archived_by = NULL \
          WHERE id = $1 AND status = 'archived'"
     } else {
-        "UPDATE sessions SET status = 'inactive', archived_by = NULL WHERE id = $1"
+        "UPDATE sessions SET status = 'inactive', archived_by = NULL \
+         WHERE id = $1 AND status <> 'archived'"
     };
     let res = sqlx::query(sql).bind(id).execute(exec).await?;
     Ok(res.rows_affected() > 0)

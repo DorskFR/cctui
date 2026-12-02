@@ -628,12 +628,15 @@ export class SessionsPage {
   });
 
   runArchive = async (ids: string[]) => {
-    await this.#d.actions.archiveMany(ids);
-    this.#d.toasts.ok(
-      m.sessions_toast_archived({ count: ids.length }),
-      undefined,
-      this.#undoArchive(ids),
-    );
+    const res = await this.#d.actions.archiveMany(ids);
+    const refused = new Set(res?.skipped_pinned);
+    const archived = ids.filter((id) => !refused.has(id));
+    if (res && res.archived > 0)
+      this.#d.toasts.ok(
+        m.sessions_toast_archived({ count: res.archived }),
+        undefined,
+        this.#undoArchive(archived),
+      );
     this.#d.invalidateSessions();
   };
 

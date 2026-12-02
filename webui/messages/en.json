@@ -1719,6 +1719,7 @@
 	"sessions_title": "Sessions",
 	"sessions_toast_archived": "Archived {count}",
 	"sessions_toast_archived_one": "Archived",
+	"archive_refused_pinned": "Not archived: {count} pinned. Unpin them first.",
 	"sessions_toast_current_saved_draft": "Current form saved as a draft",
 	"sessions_toast_draft_discarded": "Draft discarded",
 	"sessions_toast_draft_launched": "Draft launched",

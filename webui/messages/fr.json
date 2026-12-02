@@ -1719,6 +1719,7 @@
 	"sessions_title": "Sessions",
 	"sessions_toast_archived": "{count} archivée(s)",
 	"sessions_toast_archived_one": "Archivée",
+	"archive_refused_pinned": "Non archivées : {count} épinglées. Retirez d'abord l'épingle.",
 	"sessions_toast_current_saved_draft": "Formulaire actuel enregistré comme brouillon",
 	"sessions_toast_draft_discarded": "Brouillon supprimé",
 	"sessions_toast_draft_launched": "Brouillon lancé",
