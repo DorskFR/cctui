@@ -41,11 +41,15 @@
 		accountCrumbs(id, {
 			accounts: m.accounts_title(),
 			account: account?.name ?? m.common_loading(),
-			provider: label
+			leaf: label
 		})
 	);
 
 	const back = () => goto(accountHref(id));
+	const stays = (to: URL) => {
+		const base = providerHref(id, providerId);
+		return to.pathname === base || to.pathname.startsWith(`${base}/`);
+	};
 
 	function removeProvider(p: AccountProvider) {
 		if (!owned) return Promise.resolve();
@@ -80,6 +84,7 @@
 					goto(providerHref(id, providerId, tab), { replace: true, reset: false })}
 				onmoved={back}
 				onremove={removeProvider}
+				{stays}
 			/>
 		{:else}
 			<Text as="p" tone="muted" size="sm" data-journey="provider-settings-readonly">
