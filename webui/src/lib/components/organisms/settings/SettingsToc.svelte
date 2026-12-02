@@ -46,6 +46,37 @@
 			attrs: { 'data-journey': 'settings-tab', 'data-journey-key': e.page }
 		}))
 	);
+	const sectionIds = $derived(entries.find((e) => e.page === active)?.sections?.map((s) => s.id) ?? []);
+	let pinned = $state<string | null>(null);
+	let inView = $state<string | null>(null);
+	const current = $derived(pinned ?? inView);
+	$effect(() => {
+		const ids = sectionIds;
+		if (ids.length < 2) return;
+		const spy = () => {
+			const line = innerHeight * 0.3;
+			const els = ids.map((id) => document.getElementById(id)).filter((el) => el !== null);
+			const atBottom = scrollY + innerHeight >= document.documentElement.scrollHeight - 2;
+			let hit = els[0]?.id ?? null;
+			for (const el of els) if (el.getBoundingClientRect().top <= line) hit = el.id;
+			inView = atBottom && els.length ? els[els.length - 1].id : hit;
+		};
+		const unpin = () => (pinned = null);
+		spy();
+		addEventListener('scroll', spy, { passive: true });
+		addEventListener('resize', spy);
+		for (const ev of ['wheel', 'touchmove', 'keydown'] as const) addEventListener(ev, unpin, { passive: true });
+		return () => {
+			removeEventListener('scroll', spy);
+			removeEventListener('resize', spy);
+			for (const ev of ['wheel', 'touchmove', 'keydown'] as const) removeEventListener(ev, unpin);
+		};
+	});
+	$effect(() => {
+		void active;
+		pinned = null;
+	});
+
 	let tab = $derived(active as string);
 	$effect(() => {
 		if (tab !== active) void goto(settingsHref(tab as SettingsPage), { reset: false });
@@ -94,10 +125,14 @@
 					<NavLink
 						href={settingsHref(e.page, sec.id)}
 						class="toc-link"
+						aria-current={current === sec.id ? 'location' : undefined}
 						data-journey="settings-section"
 						data-journey-key={sec.id}
+						onclick={() => (pinned = sec.id)}
 					>
-						<span class="toc-sub"><Text size="xs" tone="muted">{sec.label}</Text></span>
+						<span class="toc-sub" class:active={current === sec.id}>
+							<Text size="xs" tone={current === sec.id ? 'default' : 'muted'}>{sec.label}</Text>
+						</span>
 					</NavLink>
 				{/each}
 			{/if}
@@ -153,6 +188,10 @@
 		min-height: 1.5rem;
 		padding: var(--sp-1) var(--sp-3) var(--sp-1) calc(var(--sp-3) + 1.25rem + var(--sp-2));
 		border-radius: var(--r-sm);
+		border-left: 2px solid transparent;
+	}
+	.toc-sub.active {
+		border-left-color: var(--accent);
 	}
 	@media (pointer: coarse) {
 		.toc-sub {
