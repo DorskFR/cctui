@@ -1,0 +1,127 @@
+import { expect, test, type Locator, type Page } from '@playwright/test';
+import { session, stubApi, watch } from './tiles.fixture';
+
+const SESSIONS = [session(0)];
+const MOBILE = { width: 390, height: 844 };
+const LONG = `Read-aloud fixture. ${'We decided to ship the fix in release 0.33 and close the ticket next. '.repeat(20)}`;
+
+function silentWav(seconds: number): Buffer {
+	const rate = 8000;
+	const data = rate * seconds * 2;
+	const b = Buffer.alloc(44 + data);
+	b.write('RIFF', 0);
+	b.writeUInt32LE(36 + data, 4);
+	b.write('WAVE', 8);
+	b.write('fmt ', 12);
+	b.writeUInt32LE(16, 16);
+	b.writeUInt16LE(1, 20);
+	b.writeUInt16LE(1, 22);
+	b.writeUInt32LE(rate, 24);
+	b.writeUInt32LE(rate * 2, 28);
+	b.writeUInt16LE(2, 32);
+	b.writeUInt16LE(16, 34);
+	b.write('data', 36);
+	b.writeUInt32LE(data, 40);
+	return b;
+}
+
+async function openLongAnswer(page: Page): Promise<{ bodies: { summarize?: boolean }[]; line: Locator }> {
+	await stubApi(page, SESSIONS, {
+		conversation: () => [{ type: 'text', content: LONG, meta: false, ts: Date.now() - 60_000, seq: 0 }]
+	});
+	await page.route('**/api/v1/voice/config', (route) =>
+		route.fulfill({
+			json: {
+				enabled: true,
+				stt: true,
+				tts: true,
+				stt_model: 'parakeet',
+				stt_language: null,
+				tts_model: 'kokoro',
+				tts_voice: 'af_heart',
+				tts_format: 'opus',
+				can_summarize: true
+			}
+		})
+	);
+	const bodies: { summarize?: boolean }[] = [];
+	const wav = silentWav(30);
+	await page.route('**/api/v1/voice/speak', (route) => {
+		bodies.push(route.request().postDataJSON());
+		return route.fulfill({ body: wav, contentType: 'audio/wav' });
+	});
+	await page.goto('/sessions');
+	await page.locator('[data-journey="session"] [data-journey="title"]').first().click();
+	const line = page.locator('[data-journey="line"]', { hasText: 'Read-aloud fixture' });
+	await expect(line).toBeVisible();
+	return { bodies, line };
+}
+
+const modeTag = (line: Locator) => line.locator('.read-mode');
+
+test('desktop: tap reads a summary, a second tap the full text, a long press the full text', async ({ page }) => {
+	const errors = watch(page);
+	const { bodies, line } = await openLongAnswer(page);
+	const play = line.locator('.speak-btn');
+
+	await line.hover();
+	await expect(play).toHaveAttribute('title', /long-press/);
+	await play.click();
+	await expect.poll(() => bodies.length).toBe(1);
+	expect(bodies[0].summarize).toBe(true);
+	await expect(modeTag(line)).toHaveText('Summary');
+	await expect(play).toHaveAttribute('data-read-mode', 'quick');
+
+	await play.click();
+	await expect.poll(() => bodies.length).toBe(2);
+	expect(bodies[1].summarize).toBe(false);
+	await expect(modeTag(line)).toHaveText('Full');
+
+	await play.click();
+	await expect(modeTag(line)).toHaveCount(0);
+	expect(bodies).toHaveLength(2);
+
+	await play.hover();
+	await page.mouse.down();
+	await expect.poll(() => bodies.length).toBe(3);
+	await page.mouse.up();
+	expect(bodies[2].summarize).toBe(false);
+	await expect(modeTag(line)).toHaveText('Full');
+	expect(bodies).toHaveLength(3);
+
+	await expect(page.locator('.toaster-host .toast')).toHaveCount(0);
+	expect(errors).toEqual([]);
+});
+
+test.describe('mobile', () => {
+	test.use({ viewport: MOBILE, hasTouch: true });
+
+	test('390px: tap reads a summary, a second tap the full text, a long press the full text', async ({ page }) => {
+		const errors = watch(page);
+		const { bodies, line } = await openLongAnswer(page);
+		const play = line.locator('.speak-btn');
+
+		await line.tap();
+		await play.tap();
+		await expect.poll(() => bodies.length).toBe(1);
+		expect(bodies[0].summarize).toBe(true);
+		await expect(modeTag(line)).toHaveText('Summary');
+
+		await play.tap();
+		await expect.poll(() => bodies.length).toBe(2);
+		expect(bodies[1].summarize).toBe(false);
+		await expect(modeTag(line)).toHaveText('Full');
+
+		await play.tap();
+		await expect(modeTag(line)).toHaveCount(0);
+
+		await play.dispatchEvent('pointerdown', { pointerType: 'touch', isPrimary: true });
+		await expect.poll(() => bodies.length).toBe(3);
+		await play.dispatchEvent('pointerup', { pointerType: 'touch', isPrimary: true });
+		expect(bodies[2].summarize).toBe(false);
+		await expect(modeTag(line)).toHaveText('Full');
+
+		await expect(page.locator('.toaster-host .toast')).toHaveCount(0);
+		expect(errors).toEqual([]);
+	});
+});

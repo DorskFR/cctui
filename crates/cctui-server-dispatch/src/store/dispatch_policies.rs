@@ -11,6 +11,7 @@ struct Row {
     adapters: Vec<String>,
     models: Vec<String>,
     context_packs: serde_json::Value,
+    identities: Vec<String>,
     max_timeout_minutes: Option<i32>,
     max_concurrent: Option<i32>,
     daily_cap: Option<i32>,
@@ -35,6 +36,7 @@ impl From<Row> for DispatchPolicy {
                 adapters: r.adapters,
                 models: r.models,
                 context_packs: serde_json::from_value(r.context_packs).unwrap_or_default(),
+                identities: r.identities,
                 max_timeout_minutes: limit(r.max_timeout_minutes),
                 max_concurrent: limit(r.max_concurrent),
                 daily_cap: limit(r.daily_cap),
@@ -49,7 +51,7 @@ pub async fn get(
 ) -> Result<Option<DispatchPolicy>, sqlx::Error> {
     let row: Option<Row> = sqlx::query_as(
         "SELECT user_id, updated_at, dispatchers, profiles, adapters, models, context_packs, \
-                max_timeout_minutes, max_concurrent, daily_cap \
+                identities, max_timeout_minutes, max_concurrent, daily_cap \
          FROM dispatch_policies WHERE user_id = $1",
     )
     .bind(user_id)
@@ -67,12 +69,12 @@ pub async fn upsert(
     sqlx::query(
         "INSERT INTO dispatch_policies \
            (user_id, dispatchers, profiles, adapters, models, context_packs, \
-            max_timeout_minutes, max_concurrent, daily_cap) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+            max_timeout_minutes, max_concurrent, daily_cap, identities) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
          ON CONFLICT (user_id) DO UPDATE SET \
            dispatchers = EXCLUDED.dispatchers, profiles = EXCLUDED.profiles, \
            adapters = EXCLUDED.adapters, models = EXCLUDED.models, \
-           context_packs = EXCLUDED.context_packs, \
+           context_packs = EXCLUDED.context_packs, identities = EXCLUDED.identities, \
            max_timeout_minutes = EXCLUDED.max_timeout_minutes, \
            max_concurrent = EXCLUDED.max_concurrent, daily_cap = EXCLUDED.daily_cap, \
            updated_at = now()",
@@ -86,6 +88,7 @@ pub async fn upsert(
     .bind(rules.max_timeout_minutes.map(to_i32))
     .bind(rules.max_concurrent.map(to_i32))
     .bind(rules.daily_cap.map(to_i32))
+    .bind(&rules.identities)
     .execute(exec)
     .await?;
     Ok(())

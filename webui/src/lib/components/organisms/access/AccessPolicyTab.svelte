@@ -8,6 +8,7 @@
 		blankPack,
 		formFromRules,
 		incompletePacks,
+		invalidIdentities,
 		invalidLimits,
 		type LimitField,
 		type PolicyForm,
@@ -47,7 +48,8 @@
 	});
 
 	const badLimits = $derived(invalidLimits(form));
-	const invalid = $derived(incompletePacks(form) || badLimits.length > 0);
+	const badIdentities = $derived(invalidIdentities(form));
+	const invalid = $derived(incompletePacks(form) || badLimits.length > 0 || badIdentities.length > 0);
 	const limitError = (f: LimitField) => (badLimits.includes(f) ? m.access_policy_limit_invalid() : undefined);
 
 	async function save() {
@@ -106,6 +108,14 @@
 			<Input mono bind:value={form.models} disabled={!canManage} />
 		</Field>
 	</div>
+
+	<Field
+		label={m.dispatch_identities_label()}
+		hint={m.dispatch_identities_hint()}
+		error={badIdentities.length ? m.dispatch_identities_invalid({ names: badIdentities.join(', ') }) : undefined}
+	>
+		<Input mono bind:value={form.identities} disabled={!canManage} placeholder="acme" />
+	</Field>
 
 	<div class="packs">
 		<Text as="p" size="sm" tone="muted">{m.access_policy_packs()}</Text>

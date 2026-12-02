@@ -66,10 +66,7 @@
 </script>
 
 <div class="page">
-	<header class="intro">
-		<PageHead title={m.bookmarks_title()} />
-		<Text size="sm" tone="faint" measure>{m.bookmarks_subtitle()}</Text>
-	</header>
+	<PageHead title={m.bookmarks_title()} info={m.bookmarks_subtitle()} />
 
 	<Input
 		icon="search"
@@ -131,11 +128,6 @@
 		display: flex;
 		flex-direction: column;
 		gap: var(--sp-3);
-	}
-	.intro {
-		display: flex;
-		flex-direction: column;
-		margin-bottom: var(--sp-3);
 	}
 	.cards {
 		display: flex;

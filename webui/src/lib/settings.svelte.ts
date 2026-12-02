@@ -523,7 +523,7 @@ export interface VoiceSettings {
   /** How long after the user stops talking a held live reply starts. */
   replyDelayMs: number;
   spokenStyle: VoiceSpokenStyle;
-  /** Read a summary of long messages instead of all of them. */
+  /** The first tap on a line's play control reads a summary instead of the full text. */
   summarizeLong: boolean;
 }
 

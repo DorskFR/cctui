@@ -977,22 +977,40 @@ pub async fn launch_draft<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
     Path(session_id): Path<String>,
+    headers: axum::http::HeaderMap,
     Json(launch): Json<LaunchRequest>,
 ) -> Result<(StatusCode, Json<SpawnResponse>), AppError> {
-    launch_stored_draft(&state, &ctx, &session_id, launch.env).await
+    let confirmed_machine =
+        headers.get(sharing::SHARING_CONFIRM_HEADER).and_then(|v| v.to_str().ok());
+    launch_draft_confirmed(&state, &ctx, &session_id, launch.env, confirmed_machine).await
 }
 
 /// Shared with the scheduled-launch sweep: a due draft must go out through the
 /// same path as a hand-launched one.
-#[tracing::instrument(skip_all, fields(session_id = %session_id))]
 pub async fn launch_stored_draft<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
     session_id: &str,
     env: std::collections::BTreeMap<String, String>,
 ) -> Result<(StatusCode, Json<SpawnResponse>), AppError> {
+    launch_draft_confirmed(state, ctx, session_id, env, None).await
+}
+
+/// [`launch_stored_draft`], recording the sharing confirmation
+/// `confirmed_machine` carries first.
+#[tracing::instrument(skip_all, fields(session_id = %session_id))]
+pub async fn launch_draft_confirmed<S: SessionsContext>(
+    state: &S,
+    ctx: &AuthContext,
+    session_id: &str,
+    env: std::collections::BTreeMap<String, String>,
+    confirmed_machine: Option<&str>,
+) -> Result<(StatusCode, Json<SpawnResponse>), AppError> {
     let (mut req, uploads, raw_uploads) =
         stored_spawn(state, session_id, SessionRowStatus::Draft).await?;
+    sharing::confirm(state, ctx, &req, confirmed_machine)
+        .await
+        .map_err(|(code, Json(e))| AppError::new(code, e.error))?;
     // Account gateway env is minted in dispatch.
     req.env = crate::sealed_env::overlay(std::mem::take(&mut req.env), env);
     req.save_draft = false;

@@ -3,6 +3,7 @@ import {
 	blankPack,
 	formFromRules,
 	incompletePacks,
+	invalidIdentities,
 	invalidLimits,
 	parseLimit,
 	parseList,
@@ -36,6 +37,7 @@ describe('form round trip', () => {
 			profiles: [],
 			adapters: [],
 			models: [],
+			identities: [],
 			context_packs: [],
 			max_timeout_minutes: undefined,
 			max_concurrent: undefined,
@@ -49,6 +51,7 @@ describe('form round trip', () => {
 			profiles: ['tonbo'],
 			adapters: ['claude-code'],
 			models: ['sonnet', 'haiku'],
+			identities: ['acme', 'zephyr-2'],
 			context_packs: [{ name: 'p', url: 'https://git/p.git', ref: 'main' }],
 			max_timeout_minutes: 30,
 			max_concurrent: 2,
@@ -56,6 +59,7 @@ describe('form round trip', () => {
 		};
 		const form = formFromRules(rules);
 		expect(form.models).toBe('sonnet, haiku');
+		expect(form.identities).toBe('acme, zephyr-2');
 		expect(form.packs[0]).toEqual({ name: 'p', url: 'https://git/p.git', ref: 'main', subdir: '' });
 		form.packs.push(blankPack());
 		expect(rulesFromForm(form)).toEqual(rules);
@@ -90,6 +94,28 @@ describe('invalidLimits', () => {
 		expect(invalidLimits(form({ maxTimeout: '0', maxConcurrent: '4', dailyCap: '1.5' }))).toEqual([
 			'maxTimeout',
 			'dailyCap'
+		]);
+	});
+});
+
+describe('identities', () => {
+	const form = (identities: string) => ({ ...formFromRules(null), identities });
+	it('parses a comma or space separated list, deduped', () => {
+		expect(rulesFromForm(form(' acme, zephyr-2 acme ')).identities).toEqual(['acme', 'zephyr-2']);
+	});
+	it('saves an empty list when blank', () => {
+		expect(rulesFromForm(form('  ')).identities).toEqual([]);
+		expect(invalidIdentities(form(''))).toEqual([]);
+	});
+	it('accepts identity slugs', () => {
+		expect(invalidIdentities(form(`acme, zephyr-2, a, ${'x'.repeat(32)}`))).toEqual([]);
+	});
+	it('flags what the server refuses', () => {
+		expect(invalidIdentities(form(`acme, Acme, a_b, acme/x, ${'x'.repeat(33)}`))).toEqual([
+			'Acme',
+			'a_b',
+			'acme/x',
+			'x'.repeat(33)
 		]);
 	});
 });

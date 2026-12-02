@@ -168,3 +168,75 @@ async fn a_cancelled_confirmation_leaves_nothing_spawned_or_recorded() {
     assert_eq!(count(&pool, INTENTS_OF, grantee).await, 0, "no spawn intent was written");
     cleanup(&pool, &[machine]).await;
 }
+
+#[tokio::test]
+async fn a_launch_carrying_the_confirmation_records_it_and_proceeds() {
+    let name = "a_launch_carrying_the_confirmation_records_it_and_proceeds";
+    let Some(url) = cctui_server_kernel::test_support::db_url(name) else { return };
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let owner = seed_user(&pool).await;
+    let grantee = seed_user(&pool).await;
+    let machine = seed_machine(&pool, owner).await;
+    share(&pool, machine, grantee, "spawn").await;
+    let state = AppState::for_test(pool.clone());
+    let me = caller(grantee, SPAWNER);
+    let id = machine.to_string();
+    let agy = Some("antigravity");
+
+    let (code, _) = sharing::require_confirmed(&state, &me, &id, agy, None).await.unwrap_err();
+    assert_eq!(code, StatusCode::PRECONDITION_REQUIRED);
+    let elsewhere = Uuid::new_v4().to_string();
+    let (code, _) =
+        sharing::require_confirmed(&state, &me, &id, agy, Some(&elsewhere)).await.unwrap_err();
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert_eq!(count(&pool, CONFIRMATIONS_ON, machine).await, 0);
+
+    sharing::require_confirmed(&state, &me, &id, agy, Some(&id)).await.expect("confirmed");
+    assert_eq!(count(&pool, CONFIRMATIONS_ON, machine).await, 1);
+    sharing::require_confirmed(&state, &me, &id, agy, None).await.expect("already confirmed");
+    sharing::require_confirmed(&state, &me, &id, None, None).await.expect("default harness");
+    cleanup(&pool, &[machine]).await;
+}
+
+async fn agy_preset(pool: &sqlx::PgPool, user: Uuid, machine: Uuid) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO presets (user_id, name, prompt, machine_id, working_dir, adapter_id) \
+         VALUES ($1, $2, 'triage', $3, '/w', 'antigravity') RETURNING id",
+    )
+    .bind(user)
+    .bind(format!("agy-{}", Uuid::new_v4()))
+    .bind(machine)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+const RUNS_OF: &str = "SELECT count(*) FROM inbox_events WHERE user_id = $1";
+
+#[tokio::test]
+async fn a_preset_run_on_another_users_personal_login_asks_before_queueing() {
+    let name = "a_preset_run_on_another_users_personal_login_asks_before_queueing";
+    let Some(url) = cctui_server_kernel::test_support::db_url(name) else { return };
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let owner = seed_user(&pool).await;
+    let grantee = seed_user(&pool).await;
+    let machine = seed_machine(&pool, owner).await;
+    share(&pool, machine, grantee, "spawn").await;
+    let state = AppState::for_test(pool.clone());
+    let me = caller(grantee, SPAWNER);
+    let preset = agy_preset(&pool, grantee, machine).await;
+    let run = cctui_server_sessions::routes::presets::run_confirmed;
+
+    let refused = run(&state, &me, preset, None).await.unwrap_err();
+    assert_eq!(refused.status(), StatusCode::PRECONDITION_REQUIRED);
+    assert_eq!(count(&pool, RUNS_OF, grantee).await, 0, "a refused run queues nothing");
+
+    let id = machine.to_string();
+    let (code, _) = run(&state, &me, preset, Some(&id)).await.expect("confirmed run");
+    assert_eq!(code, StatusCode::ACCEPTED);
+    assert_eq!(count(&pool, CONFIRMATIONS_ON, machine).await, 1);
+    assert_eq!(count(&pool, RUNS_OF, grantee).await, 1);
+
+    sqlx::query("DELETE FROM presets WHERE id = $1").bind(preset).execute(&pool).await.ok();
+    cleanup(&pool, &[machine]).await;
+}

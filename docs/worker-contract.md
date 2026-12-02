@@ -355,16 +355,39 @@ intercepted. Workspace binaries are withheld by Landlock, which grants no
 user namespace is needed. The guard needs the same pid namespace as the agent
 tree, because it reads `/proc/<pid>/mem` and duplicates the target's fd 2.
 
-Limits: an allowed exec continues with `SECCOMP_USER_NOTIF_FLAG_CONTINUE`, so
-the kernel reads the path and argv from the target's memory a second time,
-after the guard judged its own copy. Another task sharing that memory can
-rewrite them in between. In a step with exec rules (a `[disallowed]` phrase or
-a capability exec table), the guard denies an exec from a process with more
-than one thread, which closes the sibling-thread rewrite. A `vfork` child of a
-multi-threaded parent (`posix_spawn`, Go, Python `subprocess`), `CLONE_VM`
-tasks and shared mappings stay open: refusing them would refuse the harness's
-own spawns. Treat exec interception as a strong speed bump layered under
-Landlock and the egress proxy, not as a boundary on its own.
+Checked bytes are executed bytes: an allowed exec continues with
+`SECCOMP_USER_NOTIF_FLAG_CONTINUE`, so the kernel reads the path and argv from
+the target's memory a second time, after the guard judged its own copy. In a
+step with exec rules (a `[disallowed]` phrase or a capability exec table) the
+guard therefore follows every allowed exec with ptrace: it seizes the target
+before answering and, at the exec stop (the new program has not run an
+instruction yet), compares the kernel's own copy of argv (`/proc/<pid>/cmdline`)
+and the executed file (`/proc/<pid>/exe`, by inode) with what it judged. A
+script passes when the kernel ran the `#!` interpreter its file names on it with
+the judged arguments. Anything else was rewritten in between (a `CLONE_VM` or
+`vfork` sibling, a shared mapping) and is killed with `SIGKILL` before it runs,
+logged as an exec denial. An exec from a multi-threaded process is denied
+outright in such steps, and so is one the guard cannot seize (another tracer
+holds it). Outside such steps execs are not followed.
+
+In such steps the guard also judges an exec under every name it runs as: the
+path as passed, the file it resolves to (`ok -> git` run as `ok push` is judged
+as `git push`) and, for a script, the interpreter run the kernel performs
+(`#!/usr/bin/git push` is judged as `git push <script>`). Any of them matching a
+`[disallowed]` phrase denies. A capability exec table additionally requires the
+resolved binary (when its name differs) or the script's interpreter run to be
+granted, unless the file and every symlink naming it belong to the image
+(root-owned, not group or world writable): image aliases such as
+`awk -> mawk` keep passing under the granted name.
+
+Known false positives, in steps with exec rules only: in a capability step, an
+agent-made symlink to a binary the step does not grant under its real name,
+and an agent-made script whose interpreter the step does not grant, are denied;
+a nested script (its interpreter is a script), a `binfmt_misc` handler and a
+binary the guard cannot open (a FUSE mount without `allow_other`) are killed at
+the exec stop. Not covered: a copy or build of a binary under another name in
+an `--exec-rw` subtree is judged by that name. Treat exec interception as one
+layer under Landlock and the egress proxy.
 
 Fail-closed by construction: a check that errors, cannot read the target, or
 takes longer than `--exec-timeout-ms` (default 5000) denies; once the guard

@@ -1,7 +1,15 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '#lib/api.ts';
 import type { SpawnRequest } from '@bindings/SpawnRequest';
-import { SHARING_CONFIRM_HEADER, needsSharingConfirm, spawnConfirmed, spawnOrConfirm } from './sharingConfirm';
+import {
+	SHARING_CONFIRM_HEADER,
+	launchDraftConfirmed,
+	needsSharingConfirm,
+	runPresetConfirmed,
+	sendOrConfirm,
+	spawnConfirmed,
+	spawnOrConfirm
+} from './sharingConfirm';
 
 const body = { machine_id: 'm-1', working_dir: '/w', adapter_id: 'antigravity' } as SpawnRequest;
 
@@ -58,5 +66,39 @@ describe('spawnOrConfirm', () => {
 		const spawn = () => Promise.reject(new ApiError(503, 'offline'));
 		await expect(spawnOrConfirm({ actions: { spawn }, uploadFiles: [], askSharing }, body)).rejects.toMatchObject({ status: 503 });
 		expect(askSharing).not.toHaveBeenCalled();
+	});
+});
+
+describe('draft and preset launches', () => {
+	const ok = () =>
+		vi.fn(async () => new Response(JSON.stringify({ command_id: 'c', status: 'dispatched' }), { status: 202 }));
+	const sent = (fetch: ReturnType<typeof ok>) => fetch.mock.calls[0] as unknown as [string, RequestInit];
+
+	it('resends a draft launch naming its machine, with the launch env', async () => {
+		const fetch = ok();
+		vi.stubGlobal('fetch', fetch);
+		await launchDraftConfirmed('d-1', 'm-1', { K: 'v' });
+		const [url, init] = sent(fetch);
+		expect(url).toMatch(/\/sessions\/d-1\/launch$/);
+		expect(new Headers(init.headers).get(SHARING_CONFIRM_HEADER)).toBe('m-1');
+		expect(JSON.parse(init.body as string)).toEqual({ env: { K: 'v' } });
+	});
+
+	it('resends a preset run naming its machine', async () => {
+		const fetch = ok();
+		vi.stubGlobal('fetch', fetch);
+		await runPresetConfirmed('p-1', 'm-1');
+		const [url, init] = sent(fetch);
+		expect(url).toMatch(/\/presets\/p-1\/run$/);
+		expect(new Headers(init.headers).get(SHARING_CONFIRM_HEADER)).toBe('m-1');
+	});
+
+	it('a 428 asks, and only a confirm resends', async () => {
+		const send = () => Promise.reject(new ApiError(428, 'terms'));
+		const resend = vi.fn(async () => 'sent');
+		expect(await sendOrConfirm(send, resend, async () => false)).toBeNull();
+		expect(resend).not.toHaveBeenCalled();
+		expect(await sendOrConfirm(send, resend, async () => true)).toBe('sent');
+		expect(resend).toHaveBeenCalledTimes(1);
 	});
 });

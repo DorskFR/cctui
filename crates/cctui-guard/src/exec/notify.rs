@@ -13,6 +13,7 @@ use std::time::Duration;
 use super::argv::{self, ExecRequest, Memory};
 use super::decide::{self, Outcome};
 use super::sys::{self, Notif, Sizes};
+use super::verify::{self, Judged, Observed, RawPath, Waited};
 use super::why::{Denial, WhyRing};
 use crate::engine::WorkflowEngine;
 
@@ -81,22 +82,27 @@ pub fn read_request(
     pid: u32,
     kind: ExecKind,
     regs: &[u64; 6],
-) -> io::Result<ExecRequest> {
+) -> io::Result<(ExecRequest, RawPath)> {
     let (path_ptr, argv_ptr) = match kind {
         ExecKind::Execve => (regs[0], regs[1]),
         ExecKind::Execveat => (regs[1], regs[2]),
     };
     let path = argv::read_cstring(mem, path_ptr, argv::MAX_PATH)?;
-    let path = String::from_utf8_lossy(&path).into_owned();
+    let raw = RawPath {
+        kind,
+        path: String::from_utf8_lossy(&path).into_owned(),
+        dirfd: regs[0] as u32,
+        flags: regs[4],
+    };
     let argv = argv::read_argv(mem, argv_ptr)?;
     let path = match kind {
-        ExecKind::Execve => path,
-        ExecKind::Execveat => resolve_at(&path, regs[0] as u32, regs[4], |fd| {
+        ExecKind::Execve => raw.path.clone(),
+        ExecKind::Execveat => resolve_at(&raw.path, raw.dirfd, raw.flags, |fd| {
             let link = std::fs::read_link(format!("/proc/{pid}/fd/{fd}")).ok()?;
             Some(link.to_string_lossy().into_owned())
         }),
     };
-    Ok(ExecRequest { path, argv })
+    Ok((ExecRequest { path, argv }, raw))
 }
 
 enum Inspected {
@@ -106,6 +112,7 @@ enum Inspected {
     Checked {
         outcome: Outcome,
         request: ExecRequest,
+        follow: Option<Judged>,
     },
 }
 
@@ -264,48 +271,116 @@ impl Task {
         let engine = Arc::clone(&self.engine);
         let notif = self.notif;
         let checked = decide::within(self.timeout, move || inspect(&listener, notif, &engine));
-        let (outcome, request) = match checked {
+        let (outcome, request, follow) = match checked {
             Ok(Inspected::Gone) => return,
-            Ok(Inspected::Checked { outcome, request }) => (outcome, Some(request)),
-            Ok(Inspected::Unreadable(reason)) => (Outcome::Deny(reason), None),
-            Err(failure) => (Outcome::Deny(failure.reason().to_string()), None),
+            Ok(Inspected::Checked { outcome, request, follow }) => (outcome, Some(request), follow),
+            Ok(Inspected::Unreadable(reason)) => (Outcome::Deny(reason), None, None),
+            Err(failure) => (Outcome::Deny(failure.reason().to_string()), None, None),
         };
-        let allow = match outcome {
-            Outcome::Allow => true,
-            Outcome::Deny(reason) => {
+        match (outcome, request, follow) {
+            (Outcome::Allow, Some(request), Some(judged)) => self.follow(&request, &judged),
+            (Outcome::Allow, _, _) => self.answer(true),
+            (Outcome::Deny(reason), request, _) => {
                 self.deny(request.as_ref(), &reason);
-                false
+                self.answer(false);
             }
-        };
-        if let Err(e) = sys::respond(self.listener.as_fd(), self.sizes, notif.id, allow) {
-            tracing::debug!("exec notification {} not answered: {e}", notif.id);
+        }
+    }
+
+    fn answer(&self, allow: bool) {
+        if let Err(e) = sys::respond(self.listener.as_fd(), self.sizes, self.notif.id, allow) {
+            tracing::debug!("exec notification {} not answered: {e}", self.notif.id);
+        }
+    }
+
+    /// Let the exec continue under ptrace and check the new image at its exec
+    /// stop. The tracee is seized before the answer so the exec cannot finish
+    /// unobserved.
+    fn follow(&self, request: &ExecRequest, judged: &Judged) {
+        let pid = self.notif.pid;
+        if let Err(e) = sys::seize(pid) {
+            let reason = format!("cannot follow the exec to check what runs: {e}");
+            let reason = self.refusal(request, &reason);
+            self.deny(Some(request), &reason);
+            self.answer(false);
+            return;
+        }
+        self.answer(true);
+        let _ = sys::interrupt(pid);
+        loop {
+            let Ok(status) = sys::wait(pid) else {
+                return;
+            };
+            match verify::waited(status) {
+                None => {}
+                Some(Waited::Gone) => return,
+                Some(Waited::Stopped { inject }) => {
+                    let _ = sys::detach(pid, inject);
+                    return;
+                }
+                Some(Waited::Exec) => {
+                    let seen = Observed::read(pid, judged);
+                    match verify::verify(judged, &seen) {
+                        Ok(()) => {
+                            let _ = sys::detach(pid, 0);
+                        }
+                        Err(reason) => self.kill_changed(&seen, reason),
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    fn kill_changed(&self, seen: &Observed, reason: &str) {
+        let pid = self.notif.pid;
+        let ran = ExecRequest { path: seen.exe_path.clone(), argv: seen.cmdline.clone() };
+        let reason = self.refusal(&ran, reason);
+        self.report(Some(&ran), &reason, false);
+        let _ = sys::kill(pid);
+        while let Ok(status) = sys::wait(pid) {
+            if verify::waited(status) == Some(Waited::Gone) {
+                break;
+            }
+        }
+    }
+
+    fn refusal(&self, request: &ExecRequest, reason: &str) -> String {
+        match self.engine.refuse_exec(&request.path, &request.argv, reason).into() {
+            Outcome::Deny(reason) => reason,
+            Outcome::Allow => reason.to_string(),
         }
     }
 
     /// Record the denial and tell the target why, before it sees `EPERM`.
     fn deny(&self, request: Option<&ExecRequest>, reason: &str) {
-        let command = request.map(ExecRequest::display);
         if request.is_none() {
             self.engine.decision_log().exec(None, "", &[], false, reason);
         }
+        self.report(request, reason, true);
+    }
+
+    fn report(&self, request: Option<&ExecRequest>, reason: &str, pending: bool) {
+        let command = request.map(ExecRequest::display);
         tracing::info!("DENY exec pid={} {command:?}: {reason}", self.notif.pid);
         self.why.push(Denial {
             pid: self.notif.pid,
             command: command.clone().unwrap_or_else(|| "exec".to_string()),
             reason: reason.to_string(),
         });
-        self.write_stderr(argv::denial_message(command.as_deref(), reason));
+        self.write_stderr(argv::denial_message(command.as_deref(), reason), pending);
     }
 
     /// Write on the target's own fd 2 (duplicated, never re-opened, so the
     /// guard's privileges never reach a file the target could only read). The
     /// write is abandoned after a short wait so a full pipe cannot stall the
-    /// answer.
-    fn write_stderr(&self, message: String) {
+    /// answer. Past a `pending` notification the pid stays the target's only
+    /// while it is held at a ptrace stop.
+    fn write_stderr(&self, message: String, pending: bool) {
         let Ok(pidfd) = sys::pidfd_open(self.notif.pid) else {
             return;
         };
-        if !sys::id_valid(self.listener.as_fd(), self.notif.id) {
+        if pending && !sys::id_valid(self.listener.as_fd(), self.notif.id) {
             return;
         }
         let Ok(stderr) = sys::pidfd_getfd(pidfd.as_fd(), 2) else {
@@ -339,12 +414,11 @@ const UNKNOWN_THREADS: &str = "cannot read the process's thread count";
 /// re-validated after opening the target's memory (so the pid still names
 /// the target) and after reading it (so the syscall is still the one pending).
 ///
-/// An allow answers with `SECCOMP_USER_NOTIF_FLAG_CONTINUE`, so the kernel
-/// reads path and argv from the target again: the id check does not prove the
-/// bytes are unchanged. A sibling thread is refused in restricted steps; a
-/// task sharing the memory another way (a `vfork` child of a multi-threaded
-/// parent, `CLONE_VM`, shared mappings) can still rewrite them, so the exec
-/// guard is a speed bump, not a boundary.
+/// In a step with exec rules the exec is also judged as the file its path
+/// resolves to and, for a script, as its interpreter run; an allow carries the
+/// judged exec, which the new image must match at its exec stop (the kernel
+/// reads path and argv again). A multi-threaded target is refused there: its
+/// exec would change the tracee's pid.
 fn inspect(listener: &OwnedFd, notif: Notif, engine: &WorkflowEngine) -> Inspected {
     let Some(kind) = classify(notif.arch, notif.nr) else {
         return Inspected::Unreadable(format!(
@@ -361,7 +435,7 @@ fn inspect(listener: &OwnedFd, notif: Notif, engine: &WorkflowEngine) -> Inspect
     if !valid() {
         return Inspected::Gone;
     }
-    let request = match read_request(&mem, notif.pid, kind, &notif.args) {
+    let (request, raw) = match read_request(&mem, notif.pid, kind, &notif.args) {
         Ok(r) => r,
         Err(_) if !valid() => return Inspected::Gone,
         Err(e) => return Inspected::Unreadable(format!("cannot read the exec arguments: {e}")),
@@ -372,13 +446,21 @@ fn inspect(listener: &OwnedFd, notif: Notif, engine: &WorkflowEngine) -> Inspect
     if !valid() {
         return Inspected::Gone;
     }
-    let verdict = if threads != Some(1) && engine.exec_is_restricted() {
+    let restricted = engine.exec_is_restricted();
+    if restricted && threads != Some(1) {
         let reason = if threads.is_some() { SHARED_THREADS } else { UNKNOWN_THREADS };
-        engine.refuse_exec(&request.path, &request.argv, reason)
-    } else {
-        engine.check_exec(&request.path, &request.argv, &request.match_commands())
-    };
-    Inspected::Checked { outcome: verdict.into(), request }
+        let outcome = engine.refuse_exec(&request.path, &request.argv, reason).into();
+        return Inspected::Checked { outcome, request, follow: None };
+    }
+    let judged = restricted.then(|| Judged::pin(notif.pid, &raw, request.argv.clone()));
+    let (commands, effective) = judged.as_ref().map_or_else(
+        || (request.match_commands(), Vec::new()),
+        |j| (j.commands(&request), j.grant_checks(&request)),
+    );
+    let outcome: Outcome =
+        engine.check_exec_as(&request.path, &request.argv, &commands, &effective).into();
+    let follow = judged.filter(|_| outcome == Outcome::Allow);
+    Inspected::Checked { outcome, request, follow }
 }
 
 #[cfg(test)]

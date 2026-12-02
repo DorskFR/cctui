@@ -5,11 +5,15 @@ import LineActions from './LineActions.svelte';
 import actionsSource from './LineActions.svelte?raw';
 import lineSource from './ConversationLine.svelte?raw';
 import type { Line } from './types';
+import { READ_HOLD_MS, readAloud } from '#lib/voice/readAloud.svelte.ts';
 
 const flush = () => new Promise((r) => setTimeout(r, 0));
 
 let comp: ReturnType<typeof mount> | null = null;
 afterEach(() => {
+	vi.useRealTimers();
+	readAloud.key = null;
+	readAloud.mode = null;
 	if (comp) unmount(comp);
 	comp = null;
 	document.body.innerHTML = '';
@@ -75,6 +79,82 @@ describe('line action cluster', () => {
 		const el = await render({ onspeak: vi.fn(), speaking: true });
 		expect(byLabel(el, 'Read aloud')).toBeNull();
 		expect(el.querySelector('button[aria-pressed="true"]')).not.toBeNull();
+	});
+});
+
+describe('read aloud gestures', () => {
+	const line: Line = { ...ln, key: 'k1', text: 'hello' };
+	const speakBtn = (el: HTMLElement) => el.querySelector('.speak-btn') as HTMLButtonElement;
+
+	it('reads the quick version on a tap', async () => {
+		const onspeak = vi.fn();
+		const el = await render({ ln: line, onspeak });
+		speakBtn(el).click();
+		expect(onspeak).toHaveBeenCalledWith(line, 'tap');
+		expect(speakBtn(el).getAttribute('title')).toContain('long-press');
+	});
+
+	it('reads the full text on a long press, without the trailing click tapping again', async () => {
+		vi.useFakeTimers();
+		const onspeak = vi.fn();
+		comp = mount(LineActions, {
+			target: document.body,
+			props: { ln: line, pinnable: false, onsaveimage: vi.fn(), oncopymarkdown: vi.fn(), onspeak }
+		});
+		const btn = document.querySelector('.speak-btn') as HTMLButtonElement;
+		btn.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+		vi.advanceTimersByTime(READ_HOLD_MS - 1);
+		expect(onspeak).not.toHaveBeenCalled();
+		vi.advanceTimersByTime(1);
+		expect(onspeak).toHaveBeenCalledWith(line, 'hold');
+		btn.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }));
+		btn.click();
+		expect(onspeak).toHaveBeenCalledTimes(1);
+		btn.click();
+		expect(onspeak).toHaveBeenLastCalledWith(line, 'tap');
+	});
+
+	it('treats a short press as a tap', async () => {
+		vi.useFakeTimers();
+		const onspeak = vi.fn();
+		comp = mount(LineActions, {
+			target: document.body,
+			props: { ln: line, pinnable: false, onsaveimage: vi.fn(), oncopymarkdown: vi.fn(), onspeak }
+		});
+		const btn = document.querySelector('.speak-btn') as HTMLButtonElement;
+		btn.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+		vi.advanceTimersByTime(100);
+		btn.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }));
+		btn.click();
+		vi.advanceTimersByTime(READ_HOLD_MS);
+		expect(onspeak.mock.calls).toEqual([[line, 'tap']]);
+	});
+
+	it('reads the full text on Shift+click', async () => {
+		const onspeak = vi.fn();
+		const el = await render({ ln: line, onspeak });
+		speakBtn(el).dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey: true }));
+		expect(onspeak).toHaveBeenCalledWith(line, 'hold');
+	});
+
+	it('shows which mode is playing', async () => {
+		readAloud.key = 'k1';
+		readAloud.mode = 'quick';
+		const el = await render({ ln: line, onspeak: vi.fn(), speaking: true });
+		expect(el.querySelector('.read-mode')?.textContent?.trim()).toBe('Summary');
+		expect(speakBtn(el).dataset.readMode).toBe('quick');
+		expect(speakBtn(el).getAttribute('title')).toContain('full text');
+		readAloud.mode = 'full';
+		await flush();
+		expect(el.querySelector('.read-mode')?.textContent?.trim()).toBe('Full');
+		expect(speakBtn(el).getAttribute('title')).toContain('stop');
+	});
+
+	it('shows no mode on a line that is not playing', async () => {
+		readAloud.key = 'other';
+		readAloud.mode = 'quick';
+		const el = await render({ ln: line, onspeak: vi.fn() });
+		expect(el.querySelector('.read-mode')).toBeNull();
 	});
 });
 

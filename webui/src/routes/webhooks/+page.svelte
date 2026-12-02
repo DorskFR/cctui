@@ -54,10 +54,9 @@
 </script>
 
 <div class="page" data-journey="webhooks">
-	<PageHead title={m.webhooks_title()}>
+	<PageHead title={m.webhooks_title()} info={m.webhooks_subtitle()}>
 		<Button variant="primary" onclick={() => (editor = { hook: null })}>{m.webhooks_new()}</Button>
 	</PageHead>
-	<Text size="sm" tone="faint" measure>{m.webhooks_subtitle()}</Text>
 
 	{#if hooks.isLoading}
 		<div class="msg"><Spinner /></div>

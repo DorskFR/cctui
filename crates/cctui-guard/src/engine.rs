@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use crate::capability::Grants;
 use crate::decision_log::{DecisionLog, build_report};
+use crate::exec::ExecRequest;
 use crate::ir::WorkflowStep;
 use crate::parser::{JudgeQuestion, expand_set};
 use crate::proxy_sync::{self, Handshake};
@@ -634,6 +635,20 @@ impl WorkflowEngine {
     /// into a denial. The step in force until the transition commits decides.
     #[must_use]
     pub fn check_exec(&self, path: &str, argv: &[String], commands: &[String]) -> Verdict {
+        self.check_exec_as(path, argv, commands, &[])
+    }
+
+    /// [`Self::check_exec`], with `effective` the execs the kernel performs for
+    /// this one (the resolved binary, a script's interpreter run), each of
+    /// which must also pass the step's exec table.
+    #[must_use]
+    pub fn check_exec_as(
+        &self,
+        path: &str,
+        argv: &[String],
+        commands: &[String],
+        effective: &[ExecRequest],
+    ) -> Verdict {
         let step_num = self.read_state();
         let Some((step_u, step)) = u32::try_from(step_num)
             .ok()
@@ -654,13 +669,17 @@ impl WorkflowEngine {
                 return Verdict::deny(format!("[Step {step_u}] {reason}"));
             }
         }
-        if let Some(grants) = self.grants.get(&step_u)
-            && let Err(detail) = grants.exec.check(path, argv)
-        {
-            let reason = self.grant_reason(step_u, grants, path, argv, &detail);
-            tracing::info!("DENY exec [Step {step_u}] {path} reason={reason}");
-            self.decision_log.exec(Some(step_num), path, argv, false, &reason);
-            return Verdict::deny(format!("[Step {step_u}] {reason}"));
+        if let Some(grants) = self.grants.get(&step_u) {
+            let runs = std::iter::once((path, argv))
+                .chain(effective.iter().map(|e| (e.path.as_str(), e.argv.as_slice())));
+            for (run_path, run_argv) in runs {
+                if let Err(detail) = grants.exec.check(run_path, run_argv) {
+                    let reason = self.grant_reason(step_u, grants, run_path, run_argv, &detail);
+                    tracing::info!("DENY exec [Step {step_u}] {path} reason={reason}");
+                    self.decision_log.exec(Some(step_num), path, argv, false, &reason);
+                    return Verdict::deny(format!("[Step {step_u}] {reason}"));
+                }
+            }
         }
         self.decision_log.exec(Some(step_num), path, argv, true, "");
         Verdict::Allow

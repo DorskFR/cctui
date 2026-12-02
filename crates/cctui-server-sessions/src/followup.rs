@@ -333,12 +333,20 @@ pub async fn followup_for(
     parent_session_id: &str,
     instruction: &str,
 ) -> Result<Option<FollowupPrompt>, sqlx::Error> {
+    let chain = chain_brief(pool, reader, parent_session_id).await?;
+    Ok(chain.map(|chain| followup_from_brief(&chain, instruction)))
+}
+
+pub async fn chain_brief(
+    pool: &PgPool,
+    reader: brief::Reader<'_>,
+    parent_session_id: &str,
+) -> Result<Option<BriefResponse>, sqlx::Error> {
     let links = brief::load_chain(pool, reader, parent_session_id).await?;
     if links.last().is_none_or(|l| l.transcript.is_none()) {
         return Ok(None);
     }
-    let chain = brief::assemble(&links, brief::chain_max_bytes());
-    Ok(Some(followup_from_brief(&chain, instruction)))
+    Ok(Some(brief::assemble(&links, brief::chain_max_bytes())))
 }
 
 /// [`followup_for`] a follow-up spawned without a client, read as the
@@ -350,6 +358,94 @@ pub async fn render_followup_prompt(
 ) -> Result<Option<FollowupPrompt>, sqlx::Error> {
     let owner = crate::authz::session_owner(parent_session_id, pool).await?;
     followup_for(pool, brief::Reader::Owner(owner), parent_session_id, instruction).await
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachedBlock {
+    pub text: String,
+    pub paths: Vec<String>,
+}
+
+#[must_use]
+pub fn split_attached(instruction: &str) -> Option<AttachedBlock> {
+    let lines: Vec<&str> = instruction.lines().collect();
+    let header = lines.iter().rposition(|l| l.trim_start().starts_with("Attached file"))?;
+    let (_, inline) = lines[header].split_once(':')?;
+    let mut paths: Vec<String> =
+        Some(inline.trim()).filter(|p| !p.is_empty()).map(str::to_owned).into_iter().collect();
+    for line in lines[header + 1..].iter().map(|l| l.trim()).filter(|l| !l.is_empty()) {
+        paths.push(line.strip_prefix("- ")?.trim().to_owned());
+    }
+    if paths.is_empty() {
+        return None;
+    }
+    Some(AttachedBlock { text: lines[..header].join("\n").trim_end().to_owned(), paths })
+}
+
+#[must_use]
+pub fn upload_of<'a>(path: &'a str, session: &str) -> Option<&'a str> {
+    let path = std::path::Path::new(path);
+    let dir = path.parent()?.file_name()?.to_str()?;
+    if dir != session {
+        return None;
+    }
+    path.file_name()?.to_str()
+}
+
+#[must_use]
+pub fn attached_block(paths: &[String]) -> String {
+    let header = match paths.len() {
+        1 => "Attached file:".to_owned(),
+        n => format!("Attached files ({n}):"),
+    };
+    let list: Vec<String> = paths.iter().map(|p| format!("- {p}")).collect();
+    format!("{header}\n{}", list.join("\n"))
+}
+
+#[cfg(test)]
+mod attached_tests {
+    use super::{AttachedBlock, attached_block, split_attached, upload_of};
+
+    #[test]
+    fn a_trailing_block_splits_off_the_instruction() {
+        let text =
+            "[a.png] look\n\nAttached files (2):\n- /tmp/cctui-uploads/s1/a.png\n- /x/b c.txt\n";
+        assert_eq!(
+            split_attached(text),
+            Some(AttachedBlock {
+                text: "[a.png] look".to_owned(),
+                paths: vec!["/tmp/cctui-uploads/s1/a.png".to_owned(), "/x/b c.txt".to_owned()],
+            })
+        );
+        assert_eq!(
+            split_attached("hi\nAttached file(s): /Users/u/shot 1.png").map(|b| b.paths),
+            Some(vec!["/Users/u/shot 1.png".to_owned()])
+        );
+    }
+
+    #[test]
+    fn text_after_the_block_or_no_paths_is_no_block() {
+        assert_eq!(split_attached("Attached file:\n- /p\nthanks"), None);
+        assert_eq!(split_attached("Attached file:"), None);
+        assert_eq!(split_attached("carry on"), None);
+    }
+
+    #[test]
+    fn only_paths_in_the_session_dir_are_its_uploads() {
+        assert_eq!(upload_of("/tmp/cctui-uploads/s1/a.png", "s1"), Some("a.png"));
+        assert_eq!(upload_of("/home/u/.cache/cctui/uploads/s1/a.png", "s1"), Some("a.png"));
+        assert_eq!(upload_of("/tmp/cctui-uploads/s2/a.png", "s1"), None);
+        assert_eq!(upload_of("/a.png", "s1"), None);
+    }
+
+    #[test]
+    fn the_block_matches_the_webui_shape() {
+        assert_eq!(attached_block(&["/p".to_owned()]), "Attached file:\n- /p");
+        assert_eq!(
+            attached_block(&["/p".to_owned(), "/q".to_owned()]),
+            "Attached files (2):\n- /p\n- /q"
+        );
+    }
 }
 
 #[cfg(test)]

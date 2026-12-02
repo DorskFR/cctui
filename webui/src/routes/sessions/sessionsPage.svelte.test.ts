@@ -811,6 +811,40 @@ describe('SessionsPage — spawn form and drafts', () => {
 		expect(sp.discardPending).toBeNull();
 	});
 
+	it('a draft launch refused with 428 asks, and relaunches confirmed only on confirm', async () => {
+		const fetch = vi.fn(
+			async () => new Response(JSON.stringify({ command_id: 'c', status: 'dispatched' }), { status: 202 })
+		);
+		vi.stubGlobal('fetch', fetch);
+		try {
+			const { sp, actions, deps, toasts } = make();
+			const d = session({ id: 'd', status: 'draft', machine_id: 'm', working_dir: '/w' });
+			actions.launchDraft.mockRejectedValueOnce(new ApiError(428, 'terms'));
+			const cancelled = sp.launchDraft(d);
+			await vi.waitFor(() => expect(sp.sharing.answer).not.toBeNull());
+			sp.sharing.answer?.(false);
+			await cancelled;
+			expect(fetch).not.toHaveBeenCalled();
+			expect(toasts.error).not.toHaveBeenCalled();
+			expect(deps.spawnSlot.clear).not.toHaveBeenCalled();
+			expect(sp.launchingDraft).toBeNull();
+
+			actions.launchDraft.mockRejectedValueOnce(new ApiError(428, 'terms'));
+			const confirmed = sp.launchDraft(d);
+			await vi.waitFor(() => expect(sp.sharing.answer).not.toBeNull());
+			sp.sharing.answer?.(true);
+			await confirmed;
+			const [url, init] = fetch.mock.calls[0] as unknown as [string, RequestInit];
+			expect(url).toMatch(/\/sessions\/d\/launch$/);
+			expect(new Headers(init.headers).get('x-cctui-confirm-sharing')).toBe('m');
+			expect(deps.invalidateSessions).toHaveBeenCalled();
+			expect(deps.spawnSlot.clear).toHaveBeenCalledWith('m', '/w');
+			expect(toasts.ok).toHaveBeenCalledWith(m.sessions_toast_draft_launched());
+		} finally {
+			vi.unstubAllGlobals();
+		}
+	});
+
 	it('keeps a draft when the discard is cancelled', () => {
 		const { sp, actions } = make();
 		sp.discardDraft(session({ id: 'd', status: 'draft' }));

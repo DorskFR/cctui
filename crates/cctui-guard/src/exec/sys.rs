@@ -91,6 +91,54 @@ pub fn id_valid(listener: BorrowedFd<'_>, id: u64) -> bool {
     ret == 0
 }
 
+const PTRACE_DETACH: libc::c_long = 17;
+const PTRACE_SEIZE: libc::c_long = 0x4206;
+const PTRACE_INTERRUPT: libc::c_long = 0x4207;
+const PTRACE_O_TRACEEXEC: libc::c_long = 0x10;
+const PTRACE_O_EXITKILL: libc::c_long = 0x0010_0000;
+
+fn ptrace(request: libc::c_long, pid: u32, data: libc::c_long) -> io::Result<()> {
+    let pid = libc::pid_t::try_from(pid).map_err(|_| io::ErrorKind::InvalidInput)?;
+    // SAFETY: none of these requests dereference `addr` or `data`.
+    check(unsafe { libc::syscall(libc::SYS_ptrace, request, pid, 0usize, data) }).map(drop)
+}
+
+/// Trace `pid` without stopping it, reporting its next successful exec. The
+/// tracee is killed if this process dies while it is attached.
+pub fn seize(pid: u32) -> io::Result<()> {
+    ptrace(PTRACE_SEIZE, pid, PTRACE_O_TRACEEXEC | PTRACE_O_EXITKILL)
+}
+
+pub fn interrupt(pid: u32) -> io::Result<()> {
+    ptrace(PTRACE_INTERRUPT, pid, 0)
+}
+
+pub fn detach(pid: u32, signal: i32) -> io::Result<()> {
+    ptrace(PTRACE_DETACH, pid, libc::c_long::from(signal))
+}
+
+pub fn wait(pid: u32) -> io::Result<i32> {
+    let pid = libc::pid_t::try_from(pid).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let mut status = 0;
+    loop {
+        // SAFETY: `status` outlives the call.
+        let ret = unsafe { libc::waitpid(pid, &raw mut status, libc::__WALL) };
+        if ret >= 0 {
+            return Ok(status);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+pub fn kill(pid: u32) -> io::Result<()> {
+    let pid = libc::pid_t::try_from(pid).map_err(|_| io::ErrorKind::InvalidInput)?;
+    // SAFETY: plain syscall with scalar arguments.
+    check(libc::c_long::from(unsafe { libc::kill(pid, libc::SIGKILL) })).map(drop)
+}
+
 pub fn pidfd_open(pid: u32) -> io::Result<OwnedFd> {
     let pid = libc::pid_t::try_from(pid).map_err(|_| io::ErrorKind::InvalidInput)?;
     // SAFETY: plain syscall with scalar arguments.

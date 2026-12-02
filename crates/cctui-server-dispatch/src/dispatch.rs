@@ -508,6 +508,7 @@ async fn validate_dispatch(
     state: &impl DispatchContext,
     ctx: &AuthContext,
     req: &DispatchRequest,
+    granted_identities: &[String],
 ) -> DispatchResult<ValidatedDispatch> {
     let resolved = resolve_target(state, ctx.owner_filter(), &req.dispatcher).await;
     let Target { dispatcher, enrolled, owner } = match resolved {
@@ -594,12 +595,16 @@ async fn validate_dispatch(
         )?;
     }
 
-    crate::dispatch_policy::check_identity(ctx.owner_filter(), owner, &req.payload).map_err(
-        |(status, v)| {
-            tracing::warn!(uid = %ctx.user_id, dispatcher = %req.dispatcher, "dispatch refused: {v}");
-            (status, Json(ApiError { error: v.to_string() }))
-        },
-    )?;
+    crate::dispatch_policy::check_identity(
+        ctx.owner_filter(),
+        owner,
+        granted_identities,
+        &req.payload,
+    )
+    .map_err(|(status, v)| {
+        tracing::warn!(uid = %ctx.user_id, dispatcher = %req.dispatcher, "dispatch refused: {v}");
+        (status, Json(ApiError { error: v.to_string() }))
+    })?;
 
     cctui_proto::worker_env::check_caller_payload_env(&req.payload).map_err(|e| {
         tracing::warn!(uid = %ctx.user_id, "dispatch rejected: {e}");
@@ -1332,7 +1337,8 @@ pub async fn execute_dispatch(
         }
         None => None,
     };
-    let mut v = validate_dispatch(state, ctx, &req).await?;
+    let granted = policy.as_ref().map_or(&[][..], |p| p.rules.identities.as_slice());
+    let mut v = validate_dispatch(state, ctx, &req, granted).await?;
     let additions = cctui_server_kernel::accounts_types::dispatch_additions(&req.payload)
         .map_err(|e| bad_request(e.to_string()))?;
     if let Some(joined) = deduplicated_early(state, &req, &v).await {

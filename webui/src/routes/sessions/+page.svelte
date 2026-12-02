@@ -50,6 +50,7 @@
 		withoutViewParam
 	} from './sessions.logic';
 	import { SessionsPage } from './sessionsPage.svelte';
+	import SharingConfirmModal from '#lib/components/organisms/spawn/SharingConfirmModal.svelte';
 
 	// Live buckets always show non-archived sessions; the archive is a separate
 	// paginated section below.
@@ -470,6 +471,8 @@
 		oncancel={sp.cancelDiscard}
 	/>
 {/if}
+
+<SharingConfirmModal answer={sp.sharing.answer} />
 
 {#if sp.docks.stats && sp.docks.statsWidth}
 	<StatsDock side={sp.docks.stats} stacked={sp.docks.stacked} width={sp.docks.statsWidth ?? ''} />
