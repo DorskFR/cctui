@@ -192,6 +192,7 @@
 		align-items: start;
 	}
 	.side {
+		align-self: stretch;
 		display: flex;
 		flex-direction: column;
 		gap: var(--sp-3);
