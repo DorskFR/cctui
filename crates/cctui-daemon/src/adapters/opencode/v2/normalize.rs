@@ -220,12 +220,14 @@ impl Tracker {
         if text.trim().is_empty() || !self.emitted.insert(id.clone()) {
             return None;
         }
-        let payload = if reasoning {
-            v1::reasoning_payload(text, Some(message_id))
-        } else {
-            v1::text_payload("assistant", text, Some(message_id), &id)
-        };
-        Some(Signal::Rows(vec![(Kind::Message, payload)]))
+        if reasoning {
+            let payload = v1::reasoning_payload(text, Some(message_id));
+            return Some(Signal::Rows(vec![(Kind::Message, payload)]));
+        }
+        let payload = v1::text_payload("assistant", text, Some(message_id), &id);
+        let notice = crate::adapters::degenerate::elide(text)
+            .map(|elided| (Kind::Message, elided.notice_payload(Some(message_id))));
+        Some(Signal::Rows(std::iter::once((Kind::Message, payload)).chain(notice).collect()))
     }
 
     fn remember(&mut self, id: String, name: Option<String>, input: Option<Value>) {
@@ -528,6 +530,31 @@ mod tests {
                 ("msg_132796bc1001lR434V766SMvS9".to_owned(), 100, 5),
             ]
         );
+    }
+
+    #[test]
+    fn a_looping_tag_text_is_elided_and_followed_by_a_degraded_warning_row() {
+        let looping = format!("Done.\n{}", "</function>\n".repeat(300));
+        let got = rows(&[Tracker::default().text("msg_1", 0, &looping, false).unwrap()]);
+        assert_eq!(got.len(), 2, "the elided row and its warning: {got:?}");
+        let (_, row) = &got[0];
+        assert_eq!(row["text"], "Done.\n\n… 300 repeated lines elided");
+        assert_eq!(row["degraded"], true);
+        let (kind, notice) = &got[1];
+        assert_eq!(*kind, Kind::Message);
+        assert_eq!(notice["level"], "warning");
+        assert_eq!(notice["meta"], true);
+        assert_eq!(notice["degraded"], true);
+        assert_eq!(notice["message_id"], "msg_1");
+        assert_eq!(notice["text"], "· degenerate model output: 300 repeated lines elided");
+    }
+
+    #[test]
+    fn plain_text_with_a_few_tags_gets_no_warning_row() {
+        let text = "Use `</function>` to close it.\nThen </invoke> once.";
+        let got = rows(&[Tracker::default().text("msg_1", 0, text, false).unwrap()]);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(got[0].1.get("degraded").is_none());
     }
 
     #[test]

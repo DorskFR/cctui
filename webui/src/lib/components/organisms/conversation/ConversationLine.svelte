@@ -269,6 +269,7 @@
 			queued={queueWaiting}
 			failed={!!ln.failed}
 			cancelled={ln.cancelled}
+			degraded={ln.degraded}
 		/>
 		{#if resultImages}
 			<div class="result-images">{@html resultImages}</div>

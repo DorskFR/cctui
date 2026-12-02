@@ -41,7 +41,8 @@
 		pending = false,
 		queued = false,
 		failed = false,
-		cancelled = false
+		cancelled = false,
+		degraded = false
 	}: {
 		role: Line['role'] | string;
 		mcp?: boolean;
@@ -54,6 +55,8 @@
 		queued?: boolean;
 		failed?: boolean;
 		cancelled?: boolean;
+		/** Runaway output was elided from this message. */
+		degraded?: boolean;
 	} = $props();
 
 	const clampable = $derived(role === 'assistant');
@@ -98,6 +101,9 @@
 	<pre class="bubble mono code {role}" class:mcp class:tinted class:pending class:queued class:failed class:cancelled>{@html htmlCode}</pre>
 {:else if text}
 	<pre class="bubble mono code {role}" class:mcp class:tinted class:pending class:queued class:failed class:cancelled>{text}</pre>
+{/if}
+{#if degraded}
+	<span class="degraded" title={m.degraded_output_trimmed_title()}>{m.degraded_output_trimmed()}</span>
 {/if}
 
 <style>
@@ -172,6 +178,13 @@
 	}
 	.bubble.tool.mcp {
 		border-left-color: color-mix(in srgb, var(--role-mcp) 60%, transparent);
+	}
+	.degraded {
+		display: block;
+		margin-top: 2px;
+		color: var(--text-faint);
+		font-size: calc(var(--fs-sm) - 0.0625rem);
+		font-style: italic;
 	}
 	.code {
 		white-space: pre-wrap;

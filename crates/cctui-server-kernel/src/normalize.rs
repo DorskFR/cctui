@@ -39,6 +39,7 @@ pub fn to_agent_event(adapter_id: &str, event_type: &str, payload: &Value) -> Op
             usage: None,
             seq: None,
             turn_id: None,
+            degraded: false,
         });
     }
     if is_voice_note(event_type, payload) {
@@ -106,23 +107,29 @@ fn message_event(payload: &Value, ts: i64) -> Option<AgentEvent> {
                 usage: None,
                 seq: None,
                 turn_id: None,
+                degraded: false,
             })
         }
         "assistant"
         | "assistant_thinking"
         | "assistant_redacted_thinking"
         | "assistant_attachment"
-        | "assistant_voice" => Some(AgentEvent::Text {
-            content: text.to_owned(),
-            meta: false,
-            kind: text_kind(role),
-            operation: None,
-            ts,
-            message_id: payload.get("message_id").and_then(Value::as_str).map(str::to_owned),
-            usage: None,
-            seq: None,
-            turn_id: None,
-        }),
+        | "assistant_voice" => {
+            let flag = |key: &str| payload.get(key).and_then(Value::as_bool).unwrap_or(false);
+            let degraded = flag("degraded");
+            Some(AgentEvent::Text {
+                content: text.to_owned(),
+                meta: degraded && flag("meta"),
+                kind: text_kind(role),
+                operation: None,
+                ts,
+                message_id: payload.get("message_id").and_then(Value::as_str).map(str::to_owned),
+                usage: None,
+                seq: None,
+                turn_id: None,
+                degraded,
+            })
+        }
         "turn_annotation" => Some(AgentEvent::Text {
             content: text.to_owned(),
             meta: true,
@@ -133,6 +140,7 @@ fn message_event(payload: &Value, ts: i64) -> Option<AgentEvent> {
             usage: None,
             seq: None,
             turn_id: None,
+            degraded: false,
         }),
         "system_marker" => {
             if let Some(op) = queue_operation(payload) {
@@ -146,6 +154,7 @@ fn message_event(payload: &Value, ts: i64) -> Option<AgentEvent> {
                     usage: None,
                     seq: None,
                     turn_id: None,
+                    degraded: false,
                 });
             }
             Some(AgentEvent::Text {
@@ -158,6 +167,7 @@ fn message_event(payload: &Value, ts: i64) -> Option<AgentEvent> {
                 usage: None,
                 seq: None,
                 turn_id: None,
+                degraded: false,
             })
         }
         "summary" => turn_summary_parts(payload).map(|(detail, category, needs_action)| {
@@ -287,6 +297,7 @@ fn agent_event_from_canonical(v: &Value, ts: i64) -> Option<AgentEvent> {
             usage: serde_json::from_value(v.get("usage").cloned().unwrap_or(Value::Null)).ok(),
             seq: None,
             turn_id: None,
+            degraded: v.get("degraded").and_then(Value::as_bool).unwrap_or(false),
         }),
         "turn_summary" => Some(AgentEvent::TurnSummary {
             detail: v.get("detail").and_then(Value::as_str).unwrap_or_default().to_owned(),
@@ -1004,6 +1015,54 @@ mod tests {
         let n = for_client("claude-code", "message", p).unwrap();
         assert_eq!(n["type"], "text");
         assert_eq!(n["content"], "hello");
+    }
+
+    fn live_text(payload: &Value) -> (bool, bool, Value) {
+        let event = to_agent_event("opencode", "message", payload).unwrap();
+        let wire = serde_json::to_value(&event).unwrap();
+        let AgentEvent::Text { degraded, meta, .. } = event else { panic!("text: {event:?}") };
+        (degraded, meta, wire)
+    }
+
+    #[test]
+    fn the_live_path_keeps_the_degraded_flag_on_elided_assistant_text() {
+        let elided = json!({
+            "type": "text", "role": "assistant", "text": "Done.\n\n… 300 repeated lines elided",
+            "message_id": "msg_1", "degraded": true,
+        });
+        let (degraded, meta, wire) = live_text(&elided);
+        assert!(degraded);
+        assert!(!meta, "the elided prose is not the warning row");
+        assert_eq!(wire["degraded"], true);
+        assert_eq!(wire["message_id"], "msg_1");
+    }
+
+    #[test]
+    fn the_live_path_tells_the_warning_row_by_its_meta_bit() {
+        let notice = json!({
+            "type": "text", "role": "assistant", "text": "· degenerate model output: 300 repeated lines elided",
+            "meta": true, "level": "warning", "degraded": true, "message_id": "msg_1",
+        });
+        let (degraded, meta, _) = live_text(&notice);
+        assert!(degraded && meta);
+    }
+
+    #[test]
+    fn ordinary_assistant_text_carries_no_degraded_key() {
+        let prose = json!({ "type": "text", "role": "assistant", "text": "hi", "meta": true });
+        let (degraded, meta, wire) = live_text(&prose);
+        assert!(!degraded);
+        assert!(!meta, "meta stays false on undegraded assistant text");
+        assert!(wire.get("degraded").is_none(), "skipped when false: {wire}");
+    }
+
+    #[test]
+    fn the_read_path_keeps_the_degraded_flag_too() {
+        let elided = json!({ "type": "text", "role": "assistant", "text": "x", "degraded": true });
+        let n = for_client("opencode", "message", elided).unwrap();
+        assert_eq!(n["degraded"], true);
+        let back = agent_event_from_canonical(&n, 0).unwrap();
+        assert!(matches!(back, AgentEvent::Text { degraded: true, .. }));
     }
 
     #[test]

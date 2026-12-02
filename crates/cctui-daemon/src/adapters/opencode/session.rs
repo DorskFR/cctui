@@ -25,6 +25,7 @@ use super::normalize::{self, Kind};
 use super::persist::{self, SessionStore};
 use super::v2;
 use crate::adapter_runtime::InterruptQueue;
+use crate::adapters::degenerate::DEGRADED_DETAIL;
 use crate::adapters::traffic_rings::{TRANSPORT_HTTP, TRANSPORT_SSE, TrafficRings};
 
 /// A just-started server accepts the connection before its handlers are wired
@@ -293,6 +294,8 @@ pub struct OpenCodeSession {
     server_version: Option<String>,
     version_gate: crate::adapters::version_gate::VersionGate,
     pending_permissions: HashSet<String>,
+    /// Sessions whose current turn emitted elided runaway output.
+    degraded: HashSet<String>,
     /// Snapshotted at construction rather than read per turn.
     turn_end_supported: bool,
     client: Option<Arc<OpenCodeClient>>,
@@ -331,6 +334,7 @@ impl OpenCodeSession {
             server_version: None,
             version_gate: crate::adapters::version_gate::VersionGate::default(),
             pending_permissions: HashSet::new(),
+            degraded: HashSet::new(),
             turn_end_supported: crate::adapters::turn_end::supported(),
             client: None,
             interrupts: InterruptQueue::default(),
@@ -1063,10 +1067,14 @@ impl OpenCodeSession {
         // reports one.
         crate::adapters::turn_end::emit_gated(&self.events, session_id, self.turn_end_supported)
             .await;
+        let degraded = self.degraded.remove(session_id).then(|| DEGRADED_DETAIL.to_owned());
         if self.oneshot && self.saw_assistant {
+            if let Some(detail) = degraded {
+                self.end_session(session_id.to_owned(), EndReason::Other { detail }).await;
+            }
             return false;
         }
-        let _ = self.events.send(status(session_id, Some("idle".to_owned()), None, None)).await;
+        let _ = self.events.send(status(session_id, Some("idle".to_owned()), degraded, None)).await;
         true
     }
 
@@ -1199,6 +1207,7 @@ impl OpenCodeSession {
             Signal::TurnEnded => return self.on_idle(session_id).await,
             Signal::Failed(text) => {
                 self.in_flight = false;
+                self.degraded.remove(session_id);
                 self.emit_error(session_id, &text).await;
                 if self.oneshot {
                     return self.end_crashed(session_id.to_owned(), text).await;
@@ -1244,21 +1253,25 @@ impl OpenCodeSession {
     }
 
     async fn end_crashed(&mut self, session_id: String, detail: String) -> bool {
+        self.end_session(session_id, EndReason::Crashed { detail }).await;
+        false
+    }
+
+    async fn end_session(&mut self, session_id: String, reason: EndReason) {
         self.owned.remove(&session_id);
         self.unlist(&session_id).await;
         crate::adapters::emit(
             &self.events,
-            AdapterEvent::SessionEnded {
-                local_id: session_id,
-                reason: EndReason::Crashed { detail },
-            },
+            AdapterEvent::SessionEnded { local_id: session_id, reason },
         )
         .await;
-        false
     }
 
-    async fn emit_rows(&self, session_id: &str, rows: Vec<(Kind, serde_json::Value)>) {
+    async fn emit_rows(&mut self, session_id: &str, rows: Vec<(Kind, serde_json::Value)>) {
         for (kind, payload) in rows {
+            if payload.get("degraded").and_then(serde_json::Value::as_bool) == Some(true) {
+                self.degraded.insert(session_id.to_owned());
+            }
             let event = match kind {
                 Kind::Message => AdapterEvent::Message {
                     local_id: session_id.to_owned(),
@@ -1942,6 +1955,56 @@ mod tests {
         assert!(session.on_event(&client, idle()).await, "idle before output must not end");
         assert!(session.on_event(&client, assistant_message()).await);
         assert!(!session.on_event(&client, idle()).await, "idle after output must end");
+    }
+
+    fn degraded_rows() -> Signal {
+        let looping = format!("the answer\n{}", "</function>\n".repeat(60));
+        let part = serde_json::from_value(serde_json::json!({
+            "type": "text", "id": "prt_1", "messageID": "msg_1", "text": looping,
+        }))
+        .unwrap();
+        Signal::Rows(normalize::part_payloads(&part, "assistant"))
+    }
+
+    fn idle_details(rx: &mut mpsc::Receiver<AdapterEvent>) -> Vec<Option<String>> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|event| match event {
+                AdapterEvent::Status { tempo, detail, .. } if tempo.as_deref() == Some("idle") => {
+                    Some(detail)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_turn_with_runaway_output_ends_degraded_not_plain_idle() {
+        let (mut session, mut rx, client) = test_session(None);
+        session.turn_end_supported = false;
+        assert!(session.on_signal("ses_1", degraded_rows()).await);
+        assert!(session.on_event(&client, idle()).await);
+        assert_eq!(idle_details(&mut rx), vec![Some(DEGRADED_DETAIL.to_owned())]);
+
+        assert!(session.on_event(&client, idle()).await);
+        assert_eq!(idle_details(&mut rx), vec![None], "the next clean turn is not degraded");
+    }
+
+    #[tokio::test]
+    async fn a_oneshot_child_with_runaway_output_ends_degraded_not_completed() {
+        let (mut session, mut rx, client) = test_session(Some("parent-1".to_owned()));
+        session.turn_end_supported = false;
+        assert!(session.on_signal("ses_1", degraded_rows()).await);
+        assert!(session.on_event(&client, assistant_message()).await);
+        assert!(!session.on_event(&client, idle()).await);
+        let ended = std::iter::from_fn(|| rx.try_recv().ok())
+            .find_map(|event| match event {
+                AdapterEvent::SessionEnded { local_id, reason } => Some((local_id, reason)),
+                _ => None,
+            })
+            .expect("a degraded child ends explicitly");
+        assert_eq!(ended.0, "ses_1");
+        assert_eq!(ended.1, EndReason::Other { detail: DEGRADED_DETAIL.to_owned() });
+        assert!(!session.owned.contains("ses_1"), "not ended a second time as completed");
     }
 
     #[tokio::test]

@@ -51,6 +51,20 @@ describe('MessageBubble', () => {
 	});
 });
 
+describe('MessageBubble degraded', () => {
+	it('shows a muted output-trimmed marker on a degraded message', () => {
+		render({ html: '<p>Done.</p>', degraded: true });
+		const tag = document.querySelector('.degraded');
+		expect(tag?.textContent).toBe('output trimmed');
+		expect(tag?.getAttribute('title')).toBe('The model looped; repeated output was elided');
+	});
+
+	it('shows no marker on an ordinary message', () => {
+		render({ html: '<p>Done.</p>' });
+		expect(document.querySelector('.degraded')).toBeNull();
+	});
+});
+
 describe('MessageBubble clamp', () => {
 	it('clamps an assistant prose bubble until expanded', () => {
 		expect(render({ html: '<p>long</p>' })?.classList.contains('clamped')).toBe(true);

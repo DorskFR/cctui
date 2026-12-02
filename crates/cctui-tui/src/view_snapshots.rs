@@ -1341,6 +1341,7 @@ fn conversation_image_lines() {
             usage: None,
             seq: Some(seq),
             turn_id: None,
+            degraded: false,
         };
         store.push_live(Some(seq), agent_event_to_line(&event).expect("a line"));
     }

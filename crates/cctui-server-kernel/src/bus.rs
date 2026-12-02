@@ -1419,6 +1419,7 @@ mod tests {
             usage: None,
             seq: None,
             turn_id: None,
+            degraded: false,
         }
     }
 
