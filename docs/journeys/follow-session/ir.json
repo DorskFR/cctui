@@ -52,8 +52,8 @@
 					"fr": "Qui exécute ceci, et où"
 				},
 				"body": {
-					"en": "The top row answers the questions you ask first: is it alive, which machine is it on, which account is paying for it, and what is it called.",
-					"fr": "La première ligne répond aux questions qu’on se pose d’abord : est-elle vivante, sur quelle machine tourne-t-elle, quel compte la paie, et comment s’appelle-t-elle."
+					"en": "The title block answers the questions you ask first: is it alive, what is it called, which machine and account run it. Pin it, label it or archive it from the ⋯ menu at the end of the row.",
+					"fr": "Le bloc de titre répond aux questions qu’on se pose d’abord : est-elle vivante, comment s’appelle-t-elle, quelle machine et quel compte l’exécutent. Épinglez-la, étiquetez-la ou archivez-la depuis le menu ⋯ en bout de ligne."
 				}
 			},
 			"expect": [
@@ -75,12 +75,12 @@
 			"target": "conversation/head-meta",
 			"say": {
 				"title": {
-					"en": "What it is working on, and what it has spent",
-					"fr": "Sur quoi elle travaille, et ce qu’elle a dépensé"
+					"en": "Where it is working",
+					"fr": "Où elle travaille"
 				},
 				"body": {
-					"en": "The second row is the run’s cost and context: working directory, git branch, model, and the token usage so far. Watch it when a session starts feeling slow or expensive.",
-					"fr": "La seconde ligne donne le coût et le contexte : répertoire de travail, branche git, modèle et jetons consommés. Surveillez-la quand une session devient lente ou coûteuse."
+					"en": "Under the title sit the git branch and the working directory, with the session’s status and workflow step when it has one.",
+					"fr": "Sous le titre figurent la branche git et le répertoire de travail, avec le statut de la session et son étape de workflow le cas échéant."
 				}
 			},
 			"expect": [
@@ -99,12 +99,12 @@
 			"target": "conversation/head-details",
 			"say": {
 				"title": {
-					"en": "The rest of the detail folds away",
-					"fr": "Le reste du détail se replie"
+					"en": "The run at a glance",
+					"fr": "L’exécution en un coup d’œil"
 				},
 				"body": {
-					"en": "Everything that would crowd the header — the full path, the session id, its parent if it was forked — lives behind this toggle, so the two rows above stay readable.",
-					"fr": "Tout ce qui encombrerait l’en-tête — le chemin complet, l’identifiant de session, son parent en cas de bifurcation — se trouve derrière ce bouton, pour que les deux lignes ci-dessus restent lisibles."
+					"en": "This pill sums up the run: the provider, the model and effort, how full the context is, and what it has cost so far. Open it for the full model id, the token breakdown, the cost source and the auto follow-up threshold. Watch it when a session starts feeling slow or expensive.",
+					"fr": "Cette pastille résume l’exécution : le fournisseur, le modèle et l’effort, le remplissage du contexte et le coût jusqu’ici. Ouvrez-la pour l’identifiant complet du modèle, le détail des jetons, la source du coût et le seuil de relance automatique. Surveillez-la quand une session devient lente ou coûteuse."
 				}
 			},
 			"expect": [
