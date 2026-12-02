@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
-	import { ConfirmModal, NotificationCenter, Switch } from '@dorsk/tsumikit';
+	import { ConfirmModal, IconButton, NotificationCenter, Switch } from '@dorsk/tsumikit';
 	import { errMessage } from '#lib/api.ts';
 	import {
 		DETAILS,
@@ -10,6 +10,7 @@
 		notifications,
 		stateLabel,
 		toItem,
+		type DismissOutcome,
 		type NotificationStore
 	} from '#lib/notifications.svelte.ts';
 	import { notify } from '#lib/notify.svelte.ts';
@@ -68,6 +69,16 @@
 	let blockingId = $state<string | null>(null);
 	let confirmingBlocking = $state(false);
 
+	function dismissed(id: string, out: DismissOutcome) {
+		if (out === 'refused') {
+			const n = store.items.find((x) => x.id === id);
+			const state = (n && stateLabel(n)) ?? n?.state ?? '';
+			toasts.error(m.notif_clear_dismiss_refused({ state }));
+		} else if (out !== 'dismissed') {
+			toasts.error(m.notif_dismiss_failed());
+		}
+	}
+
 	async function ondismiss(id: string) {
 		const out = await store.dismiss(id);
 		if (out === 'blocking') {
@@ -75,14 +86,28 @@
 			confirmingBlocking = true;
 			return;
 		}
-		if (out !== 'dismissed') toasts.error(m.notif_dismiss_failed());
+		dismissed(id, out);
 	}
 
 	async function dismissBlocking() {
 		const id = blockingId;
 		if (!id) return;
-		const out = await store.dismiss(id, true);
-		if (out !== 'dismissed') toasts.error(m.notif_dismiss_failed());
+		dismissed(id, await store.dismiss(id, true));
+	}
+
+	let awaited = $state(0);
+	let confirmingClear = $state(false);
+
+	async function clearAll(confirm = false) {
+		try {
+			const done = await store.clearAll(confirm);
+			if (done.kept === 0) return;
+			awaited = done.kept;
+			if (confirm) toasts.info(m.notif_clear_kept({ count: done.kept }));
+			else confirmingClear = true;
+		} catch (e) {
+			toasts.error(m.notif_clear_failed({ error: errMessage(e) }));
+		}
 	}
 
 	function onreadall() {
@@ -120,6 +145,14 @@
 			void toggleNotify();
 		}}
 	/>
+	<IconButton
+		icon="trash"
+		label={m.notif_clear_all()}
+		showLabel
+		hoverDanger
+		disabled={store.items.length === 0}
+		onclick={() => void clearAll()}
+	/>
 {/snippet}
 
 <NotificationCenter
@@ -155,4 +188,15 @@
 	confirmLabel={m.notif_dismiss_anyway()}
 	cancelLabel={m.common_cancel()}
 	onconfirm={dismissBlocking}
+/>
+
+<ConfirmModal
+	bind:open={confirmingClear}
+	tone="danger"
+	title={m.notif_clear_blocking_title()}
+	message={m.notif_clear_blocking({ count: awaited })}
+	confirmLabel={m.notif_clear_anyway()}
+	cancelLabel={m.common_cancel()}
+	onconfirm={() => clearAll(true)}
+	oncancel={() => toasts.info(m.notif_clear_kept({ count: awaited }))}
 />

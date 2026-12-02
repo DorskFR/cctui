@@ -210,6 +210,7 @@ export type * from './NotScannedReason';
 export type * from './Notification';
 export type * from './NotificationActRequest';
 export type * from './NotificationChannelPref';
+export type * from './NotificationClearAll';
 export type * from './NotificationEndpoint';
 export type * from './NotificationList';
 export type * from './NotificationReadAll';

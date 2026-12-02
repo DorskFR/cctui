@@ -2950,6 +2950,15 @@ pub const ROUTES: &[Route] = &[
         feature: None,
     },
     Route {
+        id: "post_notifications_clear_all",
+        method: Method::Post,
+        path: "/notifications/clear-all",
+        summary: "Clear every notification from the list; ones a run waits on need confirm=true and expire.",
+        request: None,
+        response: Some("NotificationClearAll"),
+        feature: None,
+    },
+    Route {
         id: "post_notifications_by_id_read",
         method: Method::Post,
         path: "/notifications/{id}/read",
