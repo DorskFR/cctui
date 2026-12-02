@@ -11,8 +11,6 @@
 	import SecuritySection from './SecuritySection.svelte';
 	import MachinesSection from './MachinesSection.svelte';
 	import ProviderAccountsSection from './ProviderAccountsSection.svelte';
-	import PoolsSection from './PoolsSection.svelte';
-	import SharingSection from './SharingSection.svelte';
 	import LaunchSection from './LaunchSection.svelte';
 	import ConversationSection from './ConversationSection.svelte';
 	import ContextSection from './ContextSection.svelte';
@@ -54,10 +52,6 @@
 		<MachinesSection {isAdmin} />
 	{/if}
 	<ProviderAccountsSection active={current === 'accounts'} />
-	{#if hasFeature('account_sharing')}
-		<PoolsSection />
-		<SharingSection active={current === 'accounts'} />
-	{/if}
 </div>
 
 <div class="pg" class:on={current === 'sessions'} data-settings-page="sessions" data-journey="page" data-journey-key="sessions">

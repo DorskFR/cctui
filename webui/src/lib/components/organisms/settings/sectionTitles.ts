@@ -9,8 +9,6 @@ const TITLES: Record<string, () => string> = {
 	security: () => m.settings_sec_security(),
 	machines: () => m.settings_sec_machines(),
 	'provider-accounts': () => m.settings_sec_provider_accounts(),
-	pools: () => m.settings_sec_pools(),
-	sharing: () => m.settings_sec_sharing(),
 	launch: () => m.settings_sec_launch(),
 	conversation: () => m.settings_group_conversation(),
 	context: () => m.settings_nav_context(),

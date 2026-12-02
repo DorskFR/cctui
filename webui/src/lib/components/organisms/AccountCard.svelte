@@ -1,7 +1,10 @@
 <script lang="ts">
 	import type { AccountPoolView } from '@bindings/AccountPoolView';
 	import type { AccountProvider, OAuthAccount } from '#lib/queries/index.ts';
-	import { useAllAccountsUsage, useResourceShares } from '#lib/queries/index.ts';
+	import { useAccountActions, useAllAccountsUsage, useResourceShares } from '#lib/queries/index.ts';
+	import { hasFeature } from '#lib/features.svelte.ts';
+	import { errMessage } from '#lib/api.ts';
+	import { toasts } from '#lib/toast.svelte.ts';
 	import AccountAvatar from '#lib/components/molecules/AccountAvatar.svelte';
 	import ResourceShares from '#lib/components/molecules/ResourceShares.svelte';
 	import ResetSoonChip from '#lib/components/molecules/ResetSoonChip.svelte';
@@ -10,7 +13,7 @@
 	import { exhaustedWindow } from '#lib/components/organisms/accounts/pools.logic.ts';
 	import { accountHandleDrag } from '#lib/components/organisms/accounts/handleDrag.svelte.ts';
 	import { providerLabel } from '#lib/providers.ts';
-	import { Badge, Button, Checkbox, Icon, Menu, Select, Text, Timestamp, type MenuItem } from '@dorsk/tsumikit';
+	import { Badge, Button, Checkbox, Icon, Menu, Select, Text, Timestamp, Tooltip, type MenuItem } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
 
 	let {
@@ -83,6 +86,21 @@
 	);
 	const sharedWith = $derived((shares.data ?? []).map((s) => s.user_name).join(', '));
 	let sharingOpen = $state(false);
+	const sharedBy = $derived(!owned ? (a.user_name ?? null) : null);
+
+	const actions = useAccountActions();
+	const pooling = $derived(hasFeature('account_sharing'));
+	let poolBusy = $state(false);
+	async function togglePoolEligible() {
+		poolBusy = true;
+		try {
+			await actions.update(a.id, { pool_eligible: !a.pool_eligible });
+		} catch (e) {
+			toasts.error(errMessage(e));
+		} finally {
+			poolBusy = false;
+		}
+	}
 
 	const meta = $derived(
 		[
@@ -136,6 +154,16 @@
 			.filter((p) => p.id !== pool?.id)
 			.map((p) => ({ label: m.pools_move_to({ name: p.name }), icon: 'life-buoy' as const, onselect: () => onmovepool?.(p) })),
 		...(pool ? [{ label: m.pools_leave(), onselect: () => onmovepool?.(null) }] : []),
+		...(owned && pooling
+			? [
+					{
+						label: a.pool_eligible ? m.acct_footer_pool_exclude() : m.acct_footer_pool_include(),
+						icon: 'life-buoy' as const,
+						disabled: poolBusy,
+						onselect: () => void togglePoolEligible()
+					}
+				]
+			: []),
 		...(allowed.includes('delete')
 			? [{ label: m.common_delete(), icon: 'trash' as const, danger: true, onselect: () => onremove?.() }]
 			: [])
@@ -287,6 +315,17 @@
 			<Button variant="link" size="sm" style="font-size: var(--fs-xs)" onclick={() => (sharingOpen = !sharingOpen)}>
 				{m.accounts_manage_sharing()}
 			</Button>
+		{:else if sharedBy}
+			<Text as="span" size="xs" tone="muted" data-testid="acct-shared-by">
+				{m.acct_footer_shared_by_label()} <Text as="span" size="xs" weight="semibold" tone="default">{sharedBy}</Text>
+			</Text>
+		{/if}
+		{#if pooling && !a.pool_eligible}
+			<Tooltip text={m.acct_footer_pool_excluded_help()} inline>
+				{#snippet trigger()}
+					<Badge size="sm" data-testid="acct-pool-excluded">{m.acct_footer_pool_excluded()}</Badge>
+				{/snippet}
+			</Tooltip>
 		{/if}
 		<span class="spacer"></span>
 		<Text as="span" size="xs" tone="faint">
