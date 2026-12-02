@@ -1,7 +1,7 @@
 {
 	"id": "settings-tour",
 	"version": 1,
-	"route": "/settings/interface",
+	"route": "/settings/appearance",
 	"level": "checked",
 	"steps": [
 		{
@@ -11,7 +11,7 @@
 			},
 			"guide": "next",
 			"timeout": 10000,
-			"route": "/settings/interface",
+			"route": "/settings/appearance",
 			"target": "theme",
 			"say": {
 				"title": {
@@ -172,7 +172,7 @@
 			"guide": "next",
 			"timeout": 10000,
 			"target": {
-				"css": ".toc [data-journey=\"settings-nav\"][data-journey-key=\"interface\"], .tabs [data-journey=\"settings-tab\"][data-journey-key=\"interface\"]"
+				"css": ".toc [data-journey=\"settings-nav\"][data-journey-key=\"about\"], .tabs [data-journey=\"settings-tab\"][data-journey-key=\"about\"]"
 			},
 			"say": {
 				"title": {
@@ -180,8 +180,8 @@
 					"fr": "Reste une page"
 				},
 				"body": {
-					"en": "Pick “Interface” from the highlighted switcher — its Help & guides section is where you started this from.",
-					"fr": "Choisissez « Interface » dans le sélecteur en surbrillance — sa section Aide et guides est celle d’où vous avez lancé ceci."
+					"en": "Pick “About” from the highlighted switcher — its Help & guides section is where you started this from.",
+					"fr": "Choisissez « À propos » dans le sélecteur en surbrillance — sa section Aide et guides est celle d’où vous avez lancé ceci."
 				}
 			}
 		},
@@ -192,7 +192,7 @@
 			},
 			"guide": "next",
 			"timeout": 10000,
-			"route": "/settings/interface",
+			"route": "/settings/about",
 			"target": "guide[welcome]",
 			"say": {
 				"title": {
