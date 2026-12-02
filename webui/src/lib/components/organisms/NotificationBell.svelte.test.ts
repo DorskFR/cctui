@@ -81,6 +81,7 @@ function setup(
 		act: vi.fn(),
 		dismiss: vi.fn(),
 		readAll: vi.fn(),
+		clearAll: vi.fn(),
 		...api
 	});
 	store.upsert(notice('a'));
@@ -107,6 +108,11 @@ const resolved = (id: string, decision: string) => ({
 	notification: notice(id, { state: decision === 'expired' ? 'expired' : 'resolved', decision }),
 	applied: true
 });
+
+const clearButton = () =>
+	[...document.querySelectorAll<HTMLButtonElement>('button')].find(
+		(b) => b.getAttribute('aria-label') === m.notif_clear_all()
+	);
 
 const trigger = () => document.querySelector('[aria-haspopup="dialog"]') as HTMLElement;
 
@@ -252,6 +258,59 @@ describe('NotificationBell', () => {
 		await vi.waitFor(() => expect(store.items.map((n) => n.id)).not.toContain('a'));
 		expect(toasts.error).not.toHaveBeenCalled();
 		expect(toasts.info).not.toHaveBeenCalled();
+	});
+
+	it('says so when the server does not apply a dismiss', async () => {
+		const dismiss = vi.fn(async () => ({ notification: notice('a', { state: 'read' }), applied: false }));
+		const store = setup({ dismiss });
+		await openPanel();
+		dismissButton('a').click();
+		await vi.waitFor(() => expect(toasts.error).toHaveBeenCalled());
+		expect(toasts.error).toHaveBeenCalledWith(m.notif_clear_dismiss_refused({ state: 'read' }));
+		expect(store.items.map((n) => n.id)).toContain('a');
+	});
+
+	it('the trash clears every notice in one request', async () => {
+		const clearAll = vi.fn(async () => ({ cleared: 2, kept: 0, unread: 0 }));
+		const store = setup({ clearAll });
+		await openPanel();
+		clearButton()?.click();
+		await vi.waitFor(() => expect(store.items).toEqual([]));
+		flushSync();
+		expect(clearAll).toHaveBeenCalledOnce();
+		expect(clearAll).toHaveBeenCalledWith(false);
+		expect(store.unread).toBe(0);
+		expect(trigger().textContent).not.toContain('1');
+		expect(document.querySelector('[data-id="a"]')).toBeNull();
+		expect(clearButton()?.disabled).toBe(true);
+		expect(toasts.error).not.toHaveBeenCalled();
+	});
+
+	it('asks once before clearing the notices a session waits on', async () => {
+		const clearAll = vi.fn(async (confirm?: boolean) =>
+			confirm ? { cleared: 1, kept: 0, unread: 0 } : { cleared: 1, kept: 1, unread: 1 }
+		);
+		const store = setup({ clearAll });
+		await openPanel();
+		clearButton()?.click();
+		await vi.waitFor(() => expect(dialogButton(m.notif_clear_anyway())).toBeTruthy());
+		expect(document.body.textContent).toContain(m.notif_clear_blocking({ count: 1 }));
+		dialogButton(m.notif_clear_anyway())?.click();
+		await vi.waitFor(() => expect(clearAll).toHaveBeenCalledTimes(2));
+		expect(clearAll.mock.calls.map((c) => c[0])).toEqual([false, true]);
+		await vi.waitFor(() => expect(store.items).toEqual([]));
+		expect(toasts.info).not.toHaveBeenCalled();
+	});
+
+	it('says how many it kept when clearing them is declined', async () => {
+		const clearAll = vi.fn(async () => ({ cleared: 1, kept: 1, unread: 1 }));
+		setup({ clearAll });
+		await openPanel();
+		clearButton()?.click();
+		await vi.waitFor(() => expect(dialogButton(m.common_cancel())).toBeTruthy());
+		dialogButton(m.common_cancel())?.click();
+		await vi.waitFor(() => expect(toasts.info).toHaveBeenCalledWith(m.notif_clear_kept({ count: 1 })));
+		expect(clearAll).toHaveBeenCalledOnce();
 	});
 
 	it('keeps a waited-on notice when the confirm is declined', async () => {

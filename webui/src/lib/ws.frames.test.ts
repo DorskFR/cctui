@@ -184,6 +184,7 @@ const fixtures = {
 	},
 	heartbeat: { type: 'heartbeat' },
 	resync: { type: 'resync', session_id: SID },
+	prompts_replayed: { type: 'prompts_replayed', session_id: SID },
 	cctuiverse_changed: { type: 'cctuiverse_changed', user_id: USER, session_id: SID, room_id: null },
 	hidden_owners_changed: { type: 'hidden_owners_changed', user_id: USER },
 	session_outcome: {
@@ -409,6 +410,15 @@ describe('onFrame, one fixture per ServerEvent variant', () => {
 		expect(plan).toEqual({ plan: '# Plan', preamble: null });
 		sock.deliver(fixtures.plan_resolved);
 		expect(plan).toBeNull();
+	});
+
+	it('prompts_replayed with no replay pending leaves the held prompts alone', () => {
+		const { c, sock } = setup();
+		let plan: unknown = 'unset';
+		c.onPlan(SID, (p) => (plan = p));
+		sock.deliver(fixtures.plan_request);
+		sock.deliver(fixtures.prompts_replayed);
+		expect(plan).toEqual({ plan: '# Plan', preamble: null });
 	});
 
 	it('command_result resolves the awaiting command', async () => {

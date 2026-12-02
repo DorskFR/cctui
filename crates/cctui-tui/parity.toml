@@ -1831,6 +1831,12 @@ tui = "handled"
 module = "app/notifications.rs"
 
 [[route]]
+id = "post_notifications_clear_all"
+# POST /notifications/clear-all — Clear every notification from the list; ones a run waits on need confirm=true and expire.
+tui = "waived"
+reason = "clearing the whole list is a webui action; the TUI reads, answers and dismisses one notification at a time"
+
+[[route]]
 id = "post_notifications_by_id_read"
 # POST /notifications/{id}/read — Mark one notification read.
 tui = "handled"
@@ -2155,6 +2161,11 @@ reason = "liveness tick with nothing to render"
 name = "resync"
 tui = "handled"
 module = "app/server_event.rs"
+
+[[ws_event]]
+name = "prompts_replayed"
+tui = "waived"
+reason = "the TUI applies each replayed prompt as it arrives"
 
 [[ws_event]]
 name = "limit_reset_redeemed"

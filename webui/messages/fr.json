@@ -358,6 +358,27 @@
 	"onboarding_step_dispatcher": "Enrôler un dispatcher",
 	"onboarding_step_dispatch": "Dispatcher une session",
 	"onboarding_step_session": "Lancer une session",
+	"reset_soon_at_limit": "à utiliser à la limite",
+	"reset_soon_badge": "Une réinitialisation de limite expire bientôt",
+	"reset_soon_count": [
+		{
+			"declarations": [
+				"input n",
+				"local nPlural = n: plural"
+			],
+			"selectors": [
+				"nPlural"
+			],
+			"match": {
+				"nPlural=one": "1 réinitialisation",
+				"nPlural=other": "{n} réinitialisations"
+			}
+		}
+	],
+	"reset_soon_expires": "réinitialisation expire dans {time}",
+	"reset_soon_in": "dans {time}",
+	"reset_soon_setting_help": "Signale une réinitialisation de limite à réclamer sur les lignes d’utilisation, les cartes de compte et le badge d’en-tête quand elle expire dans ce nombre de jours. À moins de 24 heures, le signal passe au rouge.",
+	"reset_soon_setting_label": "Alerte d’expiration des réinitialisations (jours)",
 	"scheduled_pending_label": "Programmé pour",
 	"scheduled_retrying": "Nouvel essai après {attempts} échecs : {reason}",
 	"scheduled_dead": "Non envoyé : {reason}",
@@ -1224,6 +1245,13 @@
 	"notif_dismiss_blocking_title": "Ignorer un avis attendu par une session ?",
 	"notif_dismiss_anyway": "Ignorer quand même",
 	"notif_dismiss_failed": "Impossible d'ignorer la notification",
+	"notif_clear_all": "Tout effacer",
+	"notif_clear_failed": "Impossible d'effacer les notifications : {error}",
+	"notif_clear_blocking_title": "Effacer des notifications attendues par des sessions ?",
+	"notif_clear_blocking": "Des sessions attendent encore une réponse à {count} d'entre elles. Les effacer aussi ? Ces sessions sont informées qu'elles ont expiré.",
+	"notif_clear_anyway": "Les effacer aussi",
+	"notif_clear_kept": "{count} notifications attendues par une session ont été conservées",
+	"notif_clear_dismiss_refused": "Impossible d'ignorer cette notification ({state})",
 	"notif_load_failed": "Impossible de charger les notifications : {error}",
 	"notif_state": "{decision}",
 	"notif_state_on": "{decision} via {channel}",
@@ -2904,6 +2932,7 @@
 	"rooms_archive_confirm": "Archiver « {room} » et les {count} session(s) qu'elle contient ? Elles s'arrêtent ; désarchivez-les ensuite une par une.",
 	"rooms_archive_confirm_empty": "Archiver « {room} » ? Rien n'y tourne encore.",
 	"rooms_archive_skipped_pinned": "{count} session(s) épinglée(s) laissée(s) en cours.",
+	"runaway_repeated": "Même ligne répétée {count} fois",
 	"conversation_crashed": "Le panneau de conversation a planté.",
 	"conversation_export_loading": "Chargement de toute la conversation… {count} messages pour l’instant",
 	"auto_limit_reset_enabled": "Utiliser automatiquement les réinitialisations de limite",
@@ -3048,7 +3077,9 @@
 	"maintenance_retry_now": "Réessayer maintenant",
 	"maintenance_retrying": "Nouvel essai…",
 	"maintenance_title": "cctui démarre ou est en maintenance",
-	"reconnect_banner_title": "Reconnexion au serveur…",
+	"reconnect_next_retry": "nouvel essai dans {seconds} s",
+	"reconnect_retry": "Réessayer",
+	"reconnect_title": "Reconnexion…",
 	"conversation_inbox_batch_badge": "boîte",
 	"conversation_inbox_batch_count": [
 		{

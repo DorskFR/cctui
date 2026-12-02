@@ -358,6 +358,27 @@
 	"onboarding_step_dispatcher": "Enroll a dispatcher",
 	"onboarding_step_dispatch": "Dispatch a session",
 	"onboarding_step_session": "Start a session",
+	"reset_soon_at_limit": "use at limit",
+	"reset_soon_badge": "A limit reset expires soon",
+	"reset_soon_count": [
+		{
+			"declarations": [
+				"input n",
+				"local nPlural = n: plural"
+			],
+			"selectors": [
+				"nPlural"
+			],
+			"match": {
+				"nPlural=one": "1 reset",
+				"nPlural=other": "{n} resets"
+			}
+		}
+	],
+	"reset_soon_expires": "reset expires in {time}",
+	"reset_soon_in": "in {time}",
+	"reset_soon_setting_help": "Flag a claimable limit reset on the usage rows, account cards and header badge when it expires within this many days. Within 24 hours the flag turns red.",
+	"reset_soon_setting_label": "Limit reset expiry warning (days)",
 	"scheduled_pending_label": "Scheduled for",
 	"scheduled_retrying": "Retrying after {attempts} failed attempts: {reason}",
 	"scheduled_dead": "Not delivered: {reason}",
@@ -1224,6 +1245,13 @@
 	"notif_dismiss_blocking_title": "Dismiss a notice a session waits on?",
 	"notif_dismiss_anyway": "Dismiss anyway",
 	"notif_dismiss_failed": "Could not dismiss the notification",
+	"notif_clear_all": "Clear all",
+	"notif_clear_failed": "Could not clear notifications: {error}",
+	"notif_clear_blocking_title": "Clear notices sessions wait on?",
+	"notif_clear_blocking": "Sessions are still waiting on {count} of these. Clear them too? Those sessions are told the notices expired.",
+	"notif_clear_anyway": "Clear them too",
+	"notif_clear_kept": "Kept {count} notices a session waits on",
+	"notif_clear_dismiss_refused": "This notification could not be dismissed ({state})",
 	"notif_load_failed": "Could not load notifications: {error}",
 	"notif_state": "{decision}",
 	"notif_state_on": "{decision} via {channel}",
@@ -2904,6 +2932,7 @@
 	"rooms_archive_confirm": "Archive “{room}” and the {count} session(s) in it? They stop running; unarchive them individually afterwards.",
 	"rooms_archive_confirm_empty": "Archive “{room}”? Nothing in it is still running.",
 	"rooms_archive_skipped_pinned": "{count} pinned session(s) were left running.",
+	"runaway_repeated": "Same line repeated {count} times",
 	"conversation_crashed": "The conversation panel crashed.",
 	"conversation_export_loading": "Loading the whole conversation… {count} messages so far",
 	"auto_limit_reset_enabled": "Auto-use limit resets",
@@ -3048,7 +3077,9 @@
 	"maintenance_retry_now": "Retry now",
 	"maintenance_retrying": "Retrying…",
 	"maintenance_title": "cctui is starting up or under maintenance",
-	"reconnect_banner_title": "Reconnecting to the server…",
+	"reconnect_next_retry": "next retry in {seconds} s",
+	"reconnect_retry": "Retry",
+	"reconnect_title": "Reconnecting…",
 	"conversation_inbox_batch_badge": "inbox",
 	"conversation_inbox_batch_count": [
 		{

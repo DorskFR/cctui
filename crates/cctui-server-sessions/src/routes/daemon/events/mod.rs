@@ -25,6 +25,7 @@ pub async fn handle_event<S: SessionsContext>(
     stored: Stored,
 ) -> anyhow::Result<()> {
     if matches!(stored, Stored::Pending) {
+        crate::routes::daemon::ingest::cap_assistant_text(&mut event);
         state.externalize_event(&mut event).await;
     }
     let tail = Tail::of(adapter_id, &event);

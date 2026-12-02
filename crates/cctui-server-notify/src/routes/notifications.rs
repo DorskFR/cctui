@@ -9,7 +9,8 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 pub use cctui_proto::api::notifications::{
-    NotificationActRequest, NotificationList, NotificationReadAll, NotificationTransition,
+    NotificationActRequest, NotificationClearAll, NotificationList, NotificationReadAll,
+    NotificationTransition,
 };
 
 use crate::context::NotifyContext;
@@ -116,7 +117,7 @@ pub async fn read_all<S: KernelContext>(
 ) -> ApiResult<Json<NotificationReadAll>> {
     let read = store::read_all(state.pool(), ctx.user_id).await?;
     let unread = store::unread_count(state.pool(), ctx.user_id).await?;
-    Ok(Json(NotificationReadAll { read: i64::try_from(read.len()).unwrap_or(i64::MAX), unread }))
+    Ok(Json(NotificationReadAll { read: count(read.len()), unread }))
 }
 
 pub fn validate_act<'a>(
@@ -182,6 +183,34 @@ pub async fn dismiss<S: NotifyContext>(
         dismiss_failed_dispatch(&state, &ctx, &out.notification).await;
     }
     Ok(out)
+}
+
+fn count(n: usize) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
+}
+
+/// Notices a run waits on are kept unless `confirm=true`, which expires them.
+pub async fn clear_all<S: NotifyContext>(
+    State(state): State<S>,
+    Extension(ctx): Extension<AuthContext>,
+    Query(query): Query<DismissQuery>,
+) -> ApiResult<Json<NotificationClearAll>> {
+    let out = store::clear_all(state.pool(), ctx.user_id).await?;
+    for n in &out.cleared {
+        dismiss_failed_dispatch(&state, &ctx, n).await;
+    }
+    let mut cleared = out.cleared.len();
+    let mut kept = 0;
+    for id in out.awaiting {
+        let expired = if query.confirm { decide(&state, id, Edge::Expire).await? } else { None };
+        if expired.is_some_and(|t| t.applied) {
+            cleared += 1;
+        } else {
+            kept += 1;
+        }
+    }
+    let unread = store::unread_count(state.pool(), ctx.user_id).await?;
+    Ok(Json(NotificationClearAll { cleared: count(cleared), kept: count(kept), unread }))
 }
 
 /// A dismissed dispatch notice dismisses its failure record too.

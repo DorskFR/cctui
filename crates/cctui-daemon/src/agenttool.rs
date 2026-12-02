@@ -508,13 +508,28 @@ pub fn normalize_adapter(raw: &str) -> String {
     }
 }
 
+const CHILD_OUTPUT_CAP: usize = 64 * 1024;
+
+fn cap_child_output(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.len() <= CHILD_OUTPUT_CAP {
+        return text.into();
+    }
+    let mut cut = CHILD_OUTPUT_CAP;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let elided = text.len() - cut;
+    format!("{}\n\n… [child output truncated: {elided} bytes elided]", &text[..cut]).into()
+}
+
 fn reply_frame(outcome: &crate::childwatch::ChildOutcome) -> Value {
     let id_line = outcome
         .local_id
         .as_deref()
         .map(|id| format!("\n\n[child session id: {id} — pass it as session_id to follow up]"))
         .unwrap_or_default();
-    match (&outcome.error, &outcome.final_text) {
+    let final_text = outcome.final_text.as_deref().map(cap_child_output);
+    match (&outcome.error, final_text) {
         (Some(err), Some(text)) => json!({
             "ok": false,
             "error": format!("child agent failed: {err}\n\nlast output:\n{text}{id_line}"),
@@ -2830,6 +2845,35 @@ mod tests {
         let silent = reply_frame(&out(None, None));
         assert_eq!(silent["ok"], json!(true));
         assert!(silent["result"].as_str().unwrap().contains("without producing any output"));
+    }
+
+    #[test]
+    fn relayed_child_output_is_capped_with_a_marker() {
+        let out = |err: Option<&str>| ChildOutcome {
+            final_text: Some(format!("head{}", "</function>\n".repeat(20_000))),
+            error: err.map(str::to_owned),
+            local_id: Some("child-9".into()),
+            tail_is_thinking: false,
+        };
+        for (frame, key) in
+            [(reply_frame(&out(None)), "result"), (reply_frame(&out(Some("x"))), "error")]
+        {
+            let text = frame[key].as_str().unwrap();
+            assert!(text.len() < CHILD_OUTPUT_CAP + 256, "capped: {}", text.len());
+            assert!(text.contains("head"));
+            assert!(text.contains("[child output truncated: "), "marker present");
+            assert!(text.contains("child-9"), "the id line survives the cap");
+        }
+        let short = reply_frame(&ChildOutcome { final_text: Some("ok".into()), ..out(None) });
+        assert!(!short["result"].as_str().unwrap().contains("truncated"));
+    }
+
+    #[test]
+    fn the_child_output_cap_cuts_on_a_char_boundary() {
+        let text = "é".repeat(CHILD_OUTPUT_CAP);
+        let capped = cap_child_output(&text);
+        assert!(capped.ends_with("bytes elided]"));
+        assert!(capped.starts_with('é'));
     }
 
     #[tokio::test(start_paused = true)]

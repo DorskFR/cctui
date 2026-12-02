@@ -1,7 +1,14 @@
 // @vitest-environment happy-dom
 import { describe, expect, it } from 'vitest';
-import type { LimitResetEntry, LimitResetStatus } from '#lib/queries/index.ts';
+import type { AccountUsageEntry, LimitResetEntry, LimitResetStatus } from '#lib/queries/index.ts';
 import {
+	entryUrgency,
+	resetChipText,
+	resetChipTitle,
+	resetSummary,
+	resetUrgency,
+	resetsHref,
+	worstResetUrgency,
 	limitResetClears,
 	limitResetHint,
 	limitResetLabel,
@@ -182,5 +189,159 @@ describe('limitResetClears', () => {
 	it('is empty when upstream named no window', () => {
 		expect(limitResetClears(status())).toBe('');
 		expect(limitResetClears(grant({ clears: [] }))).toBe('');
+	});
+});
+
+const NOW = Date.parse('2026-12-02T00:00:00Z');
+const HOUR = 3_600_000;
+const must = <T>(v: T | null): T => {
+	if (v === null) throw new Error('expected a value');
+	return v;
+};
+const at = (hours: number) => new Date(NOW + hours * HOUR).toISOString();
+
+const row = (resets: LimitResetEntry[], extra: Partial<AccountUsageEntry> = {}): AccountUsageEntry => ({
+	account: 'acct-1',
+	account_name: 'dev1',
+	account_emoji: null,
+	header_pin: true,
+	account_id: 'prov-1',
+	provider: 'openai',
+	usage: null,
+	windows: [],
+	age_secs: 0,
+	limit_reset: null,
+	limit_resets: resets,
+	...extra
+});
+
+const codex = (extra: Partial<LimitResetEntry> = {}) =>
+	entry({
+		kind: 'codex',
+		id: 'cr_1',
+		title: 'Full reset (Weekly + 5 hr)',
+		restores: ['five_hour', 'seven_day'],
+		resets_left: null,
+		requires_limit: null,
+		...extra
+	});
+
+describe('resetUrgency', () => {
+	it('is red within 24h, amber within the threshold, none beyond it', () => {
+		expect(resetUrgency(23 * HOUR, 7)).toBe('imminent');
+		expect(resetUrgency(24 * HOUR, 7)).toBe('imminent');
+		expect(resetUrgency(2 * 24 * HOUR, 7)).toBe('soon');
+		expect(resetUrgency(7 * 24 * HOUR, 7)).toBe('soon');
+		expect(resetUrgency(8 * 24 * HOUR, 7)).toBe('none');
+	});
+	it('follows the configured threshold', () => {
+		expect(resetUrgency(10 * 24 * HOUR, 14)).toBe('soon');
+		expect(resetUrgency(3 * 24 * HOUR, 2)).toBe('none');
+	});
+	it('never warns without an expiry or once expired', () => {
+		expect(resetUrgency(null, 7)).toBe('none');
+		expect(resetUrgency(-HOUR, 7)).toBe('none');
+	});
+});
+
+describe('resetSummary', () => {
+	it('is null when nothing is claimable', () => {
+		expect(resetSummary([row([])], NOW, 7)).toBeNull();
+		expect(resetSummary([], NOW, 7)).toBeNull();
+	});
+
+	it('amber chip for a reset expiring in 2 days, named on hover', () => {
+		const s = resetSummary([row([codex({ expires_at: at(48) })])], NOW, 7);
+		expect(s?.urgency).toBe('soon');
+		expect(s?.count).toBe(1);
+		expect(resetChipText(must(s))).toBe('reset expires in 2d 0h');
+		expect(resetChipTitle(must(s)).split('\n')[0]).toBe('Full reset (Weekly + 5 hr)');
+	});
+
+	it('red chip within 24h', () => {
+		const s = resetSummary([row([codex({ expires_at: at(5) })])], NOW, 7);
+		expect(s?.urgency).toBe('imminent');
+		expect(resetChipText(must(s))).toBe('reset expires in 5h00');
+	});
+
+	it('only the count beyond 7 days', () => {
+		const s = resetSummary([row([codex({ expires_at: at(24 * 9) })])], NOW, 7);
+		expect(s?.urgency).toBe('none');
+		expect(resetChipText(must(s))).toBe('1 reset');
+	});
+
+	it('no-expiry resets get the count and never a warning', () => {
+		const s = resetSummary([row([codex({ expires_at: null }), codex({ id: 'cr_2', expires_at: null })])], NOW, 7);
+		expect(s?.urgency).toBe('none');
+		expect(s?.msLeft).toBeNull();
+		expect(resetChipText(must(s))).toBe('2 resets');
+	});
+
+	it("sums a grant's resets_left and names the soonest expiry", () => {
+		const s = resetSummary(
+			[
+				row([
+					entry({ id: 'late', resets_left: 3, expires_at: at(24 * 20) }),
+					entry({ id: 'soon', resets_left: 2, expires_at: at(24 * 3) }),
+					codex({ id: 'undated', expires_at: null })
+				])
+			],
+			NOW,
+			7
+		);
+		expect(s?.count).toBe(6);
+		expect(s?.entry.id).toBe('soon');
+		expect(s?.urgency).toBe('soon');
+	});
+
+	it('labels a use-at-limit grant so the warning does not push an early claim', () => {
+		const s = resetSummary([row([entry({ requires_limit: true, resets_left: 1, expires_at: at(48) })])], NOW, 7);
+		expect(resetChipText(must(s))).toBe('reset expires in 2d 0h · use at limit');
+		expect(resetChipTitle(must(s))).toContain('Only when you hit a limit');
+		const counted = resetSummary(
+			[row([entry({ requires_limit: true, resets_left: 1, expires_at: at(24 * 30) })])],
+			NOW,
+			7
+		);
+		expect(resetChipText(must(counted))).toBe('1 reset · use at limit');
+	});
+
+	it('ignores the at-wall program and already expired entries', () => {
+		const wall = entry({ id: 'juniper_tide', title: null, expires_at: at(2), requires_limit: true, resets_left: null });
+		expect(resetSummary([row([wall])], NOW, 7)).toBeNull();
+		expect(resetSummary([row([codex({ expires_at: at(-1) })])], NOW, 7)).toBeNull();
+	});
+
+	it('survives a usage row without a limit_resets list', () => {
+		const bare = { ...row([]), limit_resets: undefined } as unknown as AccountUsageEntry;
+		expect(resetSummary([bare], NOW, 7)).toBeNull();
+	});
+
+	it('links to the provider Limit resets page', () => {
+		const s = resetSummary([row([codex({ expires_at: at(48) })], { account: 'a1', account_id: 'p1' })], NOW, 7);
+		expect(resetsHref(must(s))).toBe('/accounts/a1?provider=p1&page=resets');
+	});
+});
+
+describe('entryUrgency', () => {
+	it('classifies one entry, never the at-wall program', () => {
+		expect(entryUrgency(codex({ expires_at: at(5) }), NOW, 7)).toBe('imminent');
+		expect(entryUrgency(codex({ expires_at: at(72) }), NOW, 7)).toBe('soon');
+		expect(entryUrgency(codex({ expires_at: null }), NOW, 7)).toBe('none');
+		expect(entryUrgency(entry({ id: 'juniper_tide', expires_at: at(5) }), NOW, 7)).toBe('none');
+	});
+});
+
+describe('worstResetUrgency', () => {
+	it('takes the most pressing account', () => {
+		const rows = [
+			row([codex({ expires_at: at(24 * 30) })]),
+			row([codex({ expires_at: at(72) })], { account: 'acct-2', account_id: 'prov-2' }),
+			row([codex({ expires_at: at(6) })], { account: 'acct-3', account_id: 'prov-3' })
+		];
+		expect(worstResetUrgency(rows, NOW, 7)).toBe('imminent');
+		expect(worstResetUrgency(rows.slice(0, 2), NOW, 7)).toBe('soon');
+		expect(worstResetUrgency(rows.slice(0, 1), NOW, 7)).toBe('none');
+		expect(worstResetUrgency(null, NOW, 7)).toBe('none');
 	});
 });

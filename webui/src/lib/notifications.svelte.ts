@@ -2,9 +2,11 @@ import type { Notification as Notice } from '@bindings/Notification';
 import type { NotificationList } from '@bindings/NotificationList';
 import type { NotificationTransition } from '@bindings/NotificationTransition';
 import type { NotificationReadAll } from '@bindings/NotificationReadAll';
+import type { NotificationClearAll } from '@bindings/NotificationClearAll';
 import type { NotificationActRequest } from '@bindings/NotificationActRequest';
 import type { NotificationAction, NotificationData, NotificationTone } from '@dorsk/tsumikit';
-import { ApiError } from './api';
+import { ApiError, api } from './api';
+import { path } from '@bindings/routes';
 import { endpoints } from './queries/endpoints';
 import { m } from '#lib/paraglide/messages.js';
 
@@ -21,6 +23,7 @@ export interface NotificationApi {
 	act(id: string, body: NotificationActRequest): Promise<NotificationTransition>;
 	dismiss(id: string, confirm?: boolean): Promise<NotificationTransition>;
 	readAll(): Promise<NotificationReadAll>;
+	clearAll(confirm?: boolean): Promise<NotificationClearAll>;
 }
 
 const http: NotificationApi = {
@@ -28,7 +31,9 @@ const http: NotificationApi = {
 	read: (id) => endpoints.readNotification(id),
 	act: (id, body) => endpoints.actNotification(id, body),
 	dismiss: (id, confirm) => endpoints.dismissNotification(id, confirm),
-	readAll: () => endpoints.readAllNotifications()
+	readAll: () => endpoints.readAllNotifications(),
+	clearAll: (confirm) =>
+		api.post<NotificationClearAll>(path('post_notifications_clear_all') + (confirm ? '?confirm=true' : ''))
 };
 
 function pageOf(raw: unknown): NotificationList {
@@ -50,7 +55,7 @@ export type ActOutcome =
 	| { kind: 'elsewhere'; notification: Notice }
 	| { kind: 'failed'; error: unknown };
 
-export type DismissOutcome = 'dismissed' | 'blocking' | 'failed';
+export type DismissOutcome = 'dismissed' | 'blocking' | 'refused' | 'failed';
 
 type RawAction = { id?: unknown; label?: unknown; style?: unknown };
 
@@ -233,8 +238,9 @@ export class NotificationStore {
 	/** `confirm` expires a notice a run still waits on, instead of refusing it. */
 	async dismiss(id: string, confirm = false): Promise<DismissOutcome> {
 		try {
-			this.upsert((await this.#api.dismiss(id, confirm)).notification);
-			return 'dismissed';
+			const t = await this.#api.dismiss(id, confirm);
+			this.upsert(t.notification);
+			return t.applied || isTerminal(t.notification) ? 'dismissed' : 'refused';
 		} catch (e) {
 			return e instanceof ApiError && e.status === 409 ? 'blocking' : 'failed';
 		}
@@ -244,6 +250,19 @@ export class NotificationStore {
 		const done = await this.#api.readAll();
 		this.setUnread(done.unread);
 		await this.load();
+	}
+
+	/** Without `confirm`, notices a run waits on stay listed and count as `kept`. */
+	async clearAll(confirm = false): Promise<NotificationClearAll> {
+		const done = await this.#api.clearAll(confirm);
+		this.setUnread(done.unread);
+		if (done.kept > 0) {
+			await this.load();
+		} else {
+			this.items = [];
+			this.hasMore = false;
+		}
+		return done;
 	}
 }
 

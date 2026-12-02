@@ -54,6 +54,7 @@ function fakeApi(over: Partial<NotificationApi> = {}): NotificationApi {
 		act: vi.fn(),
 		dismiss: vi.fn(),
 		readAll: vi.fn(async () => ({ read: 0, unread: 0 })),
+		clearAll: vi.fn(async () => ({ cleared: 0, kept: 0, unread: 0 })),
 		...over
 	};
 }
@@ -192,6 +193,64 @@ describe('notification store', () => {
 		store.upsert(notice('n1'));
 		expect(await store.dismiss('n1')).toBe('dismissed');
 		expect(store.items).toEqual([]);
+	});
+
+	it('reports a dismiss the server did not apply and keeps the card', async () => {
+		const store = new NotificationStore(
+			fakeApi({
+				dismiss: vi.fn(async () => ({ notification: notice('n1', { state: 'read' }), applied: false }))
+			})
+		);
+		store.upsert(notice('n1'));
+		expect(await store.dismiss('n1')).toBe('refused');
+		expect(ids(store)).toEqual(['n1']);
+		expect(store.items[0].state).toBe('read');
+	});
+
+	it('an unapplied dismiss of a notice that already closed still leaves the list', async () => {
+		const store = new NotificationStore(
+			fakeApi({
+				dismiss: vi.fn(async () => ({
+					notification: notice('n1', { state: 'expired', decision: 'expired' }),
+					applied: false
+				}))
+			})
+		);
+		store.upsert(notice('n1'));
+		expect(await store.dismiss('n1')).toBe('dismissed');
+		expect(store.items).toEqual([]);
+	});
+
+	it('clear all empties the list in one request', async () => {
+		const api = fakeApi({ clearAll: vi.fn(async () => ({ cleared: 2, kept: 0, unread: 0 })) });
+		const store = new NotificationStore(api);
+		store.upsert(notice('n1'));
+		store.upsert(notice('n2', { state: 'acted', decision: 'approve' }));
+		store.hasMore = true;
+		store.setUnread(1);
+		expect(await store.clearAll()).toEqual({ cleared: 2, kept: 0, unread: 0 });
+		expect(api.clearAll).toHaveBeenCalledOnce();
+		expect(api.clearAll).toHaveBeenCalledWith(false);
+		expect(api.list).not.toHaveBeenCalled();
+		expect(store.items).toEqual([]);
+		expect(store.hasMore).toBe(false);
+		expect(store.unread).toBe(0);
+	});
+
+	it('clear all reloads the notices a run still waits on', async () => {
+		const api = fakeApi({
+			clearAll: vi.fn(async () => ({ cleared: 1, kept: 1, unread: 1 })),
+			list: vi.fn(async () => ({ notifications: [notice('n1')], unread: 1, has_more: false }))
+		});
+		const store = new NotificationStore(api);
+		store.upsert(notice('n1'));
+		store.upsert(notice('n2', { state: 'read', actions: [] }));
+		expect((await store.clearAll()).kept).toBe(1);
+		expect(api.list).toHaveBeenCalledOnce();
+		expect(ids(store)).toEqual(['n1']);
+		expect(store.unread).toBe(1);
+		await store.clearAll(true);
+		expect(api.clearAll).toHaveBeenLastCalledWith(true);
 	});
 
 	it('marks read once, and only notices that are unread', async () => {

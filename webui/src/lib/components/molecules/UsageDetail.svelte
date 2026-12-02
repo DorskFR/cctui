@@ -3,6 +3,8 @@
 	import AdapterIcon from '#lib/components/atoms/AdapterIcon.svelte';
 	import { now as clockNow } from '#lib/clock.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
+	import { useAllAccountsUsage } from '#lib/queries/index.ts';
+	import ResetSoonChip from './ResetSoonChip.svelte';
 	import { countdown } from './usage-battery.logic.ts';
 	import type { GaugeReading } from './usage-gauge.logic.ts';
 	import { windowShort, type GaugeRow } from './usageGauge.svelte.ts';
@@ -10,6 +12,8 @@
 	let { rows, onnavigate }: { rows: GaugeRow[]; onnavigate?: () => void } = $props();
 
 	const now = $derived(clockNow(30_000));
+	const usage = useAllAccountsUsage(() => true);
+	const usageOf = (providerId: string) => (usage.data ?? []).filter((u) => u.account_id === providerId);
 	const resetTitle = (r: GaugeReading) => {
 		const ms = r.resetsAt ? Date.parse(r.resetsAt) - now : Number.NaN;
 		return Number.isFinite(ms) ? m.usage_battery_resets_in({ time: countdown(ms) }) : undefined;
@@ -23,6 +27,7 @@
 				<span class="who">
 					<AdapterIcon provider={row.entry.provider} size={14} />
 					<Text size="sm" truncate>{row.entry.accountName}</Text>
+					<ResetSoonChip rows={usageOf(row.entry.providerId)} {onnavigate} />
 				</span>
 				<span class="vals">
 					{#each row.readings as r (r.window)}

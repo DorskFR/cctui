@@ -1649,6 +1649,7 @@ mod tests {
             "GET /models/codex/catalog Bearer Authenticated",
             "GET /models/{harness} Bearer Authenticated",
             "GET /notifications Bearer Human",
+            "POST /notifications/clear-all Bearer Human",
             "GET /notifications/endpoints Bearer Human",
             "POST /notifications/endpoints Bearer Human",
             "DELETE /notifications/endpoints/{id} Bearer Human",

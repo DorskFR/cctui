@@ -2,7 +2,10 @@
 	import { Popover, Progress, Text } from '@dorsk/tsumikit';
 	import { useQueryClient } from '@tanstack/svelte-query';
 	import { ws } from '#lib/ws.svelte.ts';
-	import { usageKeys } from '#lib/queries/index.ts';
+	import { usageKeys, useAllAccountsUsage } from '#lib/queries/index.ts';
+	import { now as clockNow } from '#lib/clock.svelte.ts';
+	import { settings } from '#lib/settings.svelte.ts';
+	import { worstResetUrgency } from './limit-reset.ts';
 	import type { AccountUsageEntry } from '#lib/queries/index.ts';
 	import { m } from '#lib/paraglide/messages.js';
 	import { patchUsageEntries } from './usage-battery.logic.ts';
@@ -21,6 +24,8 @@
 	);
 
 	const gauge = useUsageGauge();
+	const usage = useAllAccountsUsage(() => true);
+	const resetWarn = $derived(worstResetUrgency(usage.data, clockNow(60_000), settings.limitResetWarnDays));
 	let open = $state(false);
 </script>
 
@@ -28,7 +33,9 @@
 	{@const w = gauge.worst}
 	<Popover
 		bind:open
-		label={m.usage_gauge_aria({ window: windowShort(w.window), pct: w.pct })}
+		label={[m.usage_gauge_aria({ window: windowShort(w.window), pct: w.pct }), resetWarn === 'none' ? null : m.reset_soon_badge()]
+			.filter(Boolean)
+			.join(' · ')}
 		placement="bottom-end"
 		bare
 		hitArea="compact"
@@ -37,6 +44,9 @@
 			<span class="gauge" data-tone={w.tone}>
 				<span class="meter" aria-hidden="true"><Progress value={w.pct} tone={w.tone} size="sm" /></span>
 				<Text size="xs" numeric nowrap tone="inherit">{readingText(w)}</Text>
+				{#if resetWarn !== 'none'}
+					<span class="reset-dot" data-reset-warn={resetWarn} title={m.reset_soon_badge()}></span>
+				{/if}
 			</span>
 		{/snippet}
 		<div class="panel"><UsageDetail rows={gauge.rows} onnavigate={() => (open = false)} /></div>
@@ -70,6 +80,16 @@
 	.meter {
 		display: block;
 		width: 36px;
+	}
+	.reset-dot {
+		width: 6px;
+		height: 6px;
+		border-radius: 50%;
+		flex: none;
+		background: var(--warn);
+	}
+	.reset-dot[data-reset-warn='imminent'] {
+		background: var(--danger);
 	}
 	.gauge[data-tone='warn'] {
 		color: var(--warn);

@@ -321,8 +321,6 @@ async fn handle_subscribe<S: SessionsContext>(
 ) {
     let receiver = state.bus().subscribe_session(&session_id);
 
-    // Re-surface any prompt the session is blocked on: the client resubscribes
-    // on every focus change and dedups the replay by request_id / overwrite.
     replay_pending(state.permission_store(), &session_id, event_tx).await;
 
     if let Some(receiver) = receiver {
@@ -342,6 +340,9 @@ async fn handle_subscribe<S: SessionsContext>(
 
 /// Copies the session's open prompts out of the store, then sends them with
 /// the guard released: a full per-socket channel must not hold the store.
+///
+/// `PromptsReplayed` closes the replay so a client can swap its held prompts
+/// for the replayed set in one step.
 pub async fn replay_pending(
     store: &crate::routes::permissions::SharedPermissionStore,
     session_id: &str,
@@ -378,6 +379,7 @@ pub async fn replay_pending(
             preamble: plan.preamble,
         });
     }
+    prompts.push(ServerEvent::PromptsReplayed { session_id: session_id.to_owned() });
     for event in &prompts {
         if !send_event(event_tx, event).await {
             return;
@@ -797,6 +799,7 @@ pub fn audience(event: &ServerEvent) -> Audience {
         | ServerEvent::AskResolved { session_id }
         | ServerEvent::PlanRequest { session_id, .. }
         | ServerEvent::PlanResolved { session_id }
+        | ServerEvent::PromptsReplayed { session_id }
         | ServerEvent::PtyChunk { session_id, .. }
         | ServerEvent::TextDelta { session_id, .. }
         | ServerEvent::ToolCallBlocked { session_id, .. }
@@ -1217,7 +1220,7 @@ mod tests {
     use crate::bus::ServerFrame;
 
     use crate::routes::hidden_owners::{HiddenSet, SessionPlacement};
-    use crate::routes::permissions::{PendingPermission, PermissionStore};
+    use crate::routes::permissions::{PendingAsk, PendingPermission, PendingPlan, PermissionStore};
 
     fn session(id: &str) -> Session {
         let now = chrono::Utc::now();
@@ -1478,6 +1481,70 @@ mod tests {
         drop(write);
         assert!(!replay.is_finished());
         replay.abort();
+    }
+
+    async fn replayed_frames(
+        store: &crate::routes::permissions::SharedPermissionStore,
+    ) -> Vec<String> {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        replay_pending(store, "sess-a", &tx).await;
+        drop(tx);
+        let mut frames = Vec::new();
+        while let Some(frame) = rx.recv().await {
+            let value: serde_json::Value = serde_json::from_str(&frame).unwrap();
+            assert_ne!(value["session_id"], "sess-b", "replay leaked another session: {frame}");
+            frames.push(value["type"].as_str().unwrap().to_owned());
+        }
+        frames
+    }
+
+    #[tokio::test]
+    async fn replay_ends_with_prompts_replayed_after_every_pending_prompt() {
+        let store = PermissionStore::shared();
+        {
+            let mut held = store.write().await;
+            held.insert_request(pending("sess-a", "req-a"));
+            held.insert_request(pending("sess-b", "req-b"));
+            held.insert_ask(PendingAsk {
+                session_id: "sess-a".into(),
+                question: "Q?".into(),
+                questions: None,
+                preamble: None,
+                received_at: chrono::Utc::now(),
+            });
+            held.insert_plan(PendingPlan {
+                session_id: "sess-a".into(),
+                plan: "P".into(),
+                preamble: None,
+                received_at: chrono::Utc::now(),
+            });
+        }
+
+        assert_eq!(
+            replayed_frames(&store).await,
+            ["permission_request", "ask_question", "plan_request", "prompts_replayed"]
+        );
+    }
+
+    #[tokio::test]
+    async fn replay_with_nothing_pending_still_sends_prompts_replayed() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        replay_pending(&PermissionStore::shared(), "sess-a", &tx).await;
+
+        assert_eq!(
+            &*rx.recv().await.unwrap(),
+            r#"{"type":"prompts_replayed","session_id":"sess-a"}"#
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn prompts_replayed_is_scoped_to_its_session_owner() {
+        let event = ServerEvent::PromptsReplayed { session_id: "sess-a".into() };
+        assert!(matches!(
+            audience(&event),
+            Audience::OwnerOf(Owned::Session(id)) if id == "sess-a"
+        ));
     }
 
     struct AllowAll;

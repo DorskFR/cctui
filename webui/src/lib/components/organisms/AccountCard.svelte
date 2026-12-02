@@ -4,6 +4,7 @@
 	import { useAllAccountsUsage, useResourceShares } from '#lib/queries/index.ts';
 	import AccountAvatar from '#lib/components/molecules/AccountAvatar.svelte';
 	import ResourceShares from '#lib/components/molecules/ResourceShares.svelte';
+	import ResetSoonChip from '#lib/components/molecules/ResetSoonChip.svelte';
 	import ProviderColumn from '#lib/components/organisms/accounts/ProviderColumn.svelte';
 	import { accountActions, canEditProvider } from '#lib/components/organisms/accounts/account-editor.logic.ts';
 	import { exhaustedWindow } from '#lib/components/organisms/accounts/pools.logic.ts';
@@ -66,6 +67,7 @@
 
 	const usage = useAllAccountsUsage(() => enabled);
 	const exhausted = $derived(exhaustedWindow(usage.data, a.id));
+	const usageRows = $derived((usage.data ?? []).filter((e) => e.account === a.id));
 	const exhaustedLabel = $derived(
 		exhausted
 			? m.accounts_exhausted({
@@ -195,6 +197,7 @@
 				</Text>
 			</span>
 		{/if}
+		<ResetSoonChip rows={usageRows} />
 		{#each redirects as r (r.id)}
 			<Badge
 				size="sm"
