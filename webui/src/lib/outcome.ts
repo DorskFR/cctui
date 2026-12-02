@@ -52,3 +52,64 @@ export function freshResults(seen: Set<string>, sessions: SessionListItem[]): Se
 	}
 	return fresh;
 }
+
+/** How the pinned outcome strip shows. A newer outcome starts collapsed again. */
+export type OutcomeView = 'collapsed' | 'expanded' | 'dismissed';
+
+export const OUTCOME_VIEW_KEY = 'cctui_outcome_view';
+const OUTCOME_VIEW_MAX = 200;
+
+type ViewMap = Record<string, { outcome: string; view: OutcomeView }>;
+
+function readViews(storage: Storage): ViewMap {
+	try {
+		const raw = JSON.parse(storage.getItem(OUTCOME_VIEW_KEY) ?? '{}');
+		return raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as ViewMap) : {};
+	} catch {
+		return {};
+	}
+}
+
+export function outcomeView(
+	sessionId: string,
+	outcomeId: string,
+	storage: Storage = localStorage
+): OutcomeView {
+	const v = readViews(storage)[sessionId];
+	return v?.outcome === outcomeId ? v.view : 'collapsed';
+}
+
+/** Remembers the newest sessions' choices, dropping the oldest past the cap. */
+export function setOutcomeView(
+	sessionId: string,
+	outcomeId: string,
+	view: OutcomeView,
+	storage: Storage = localStorage
+): void {
+	const views = readViews(storage);
+	delete views[sessionId];
+	views[sessionId] = { outcome: outcomeId, view };
+	const ids = Object.keys(views);
+	for (const id of ids.slice(0, Math.max(0, ids.length - OUTCOME_VIEW_MAX))) delete views[id];
+	try {
+		storage.setItem(OUTCOME_VIEW_KEY, JSON.stringify(views));
+	} catch {
+		// storage full or blocked: the choice lasts for this page only
+	}
+}
+
+const squash = (s: string) => s.replace(/[\s*_`#>-]+/g, ' ').trim().toLowerCase();
+
+/** The newest assistant reply already carries the outcome body. */
+export function bodyInLastReply(
+	body: string | null | undefined,
+	lines: readonly { role: string; text?: string }[]
+): boolean {
+	if (!body?.trim()) return false;
+	for (let i = lines.length - 1; i >= 0; i--) {
+		const l = lines[i];
+		if (l.role !== 'assistant' || !l.text?.trim()) continue;
+		return squash(l.text).includes(squash(body));
+	}
+	return false;
+}

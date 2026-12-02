@@ -71,12 +71,13 @@
 	let deleting = $state<OAuthAccount | null>(null);
 	let confirmingDelete = $state(false);
 	function removeAccount(a: OAuthAccount) {
+		if (!ownsAccount(a, me.data)) return;
 		deleting = a;
 		confirmingDelete = true;
 	}
 	function deleteAccount() {
 		const a = deleting;
-		if (a) guard(actions.remove(a.id).then(() => toasts.ok(m.accounts_deleted())));
+		if (a && ownsAccount(a, me.data)) guard(actions.remove(a.id).then(() => toasts.ok(m.accounts_deleted())));
 	}
 
 
@@ -109,7 +110,7 @@
 				enabled
 				managed={isManaged(a)}
 				owned={ownsAccount(a, me.data)}
-				canAddProvider={!isManaged(a) && availableKinds(a).length > 0}
+				canAddProvider={!isManaged(a) && ownsAccount(a, me.data) && availableKinds(a).length > 0}
 				canShare={sharing && !isManaged(a) && ownsAccount(a, me.data)}
 				showOwner={isAdmin}
 				redirects={redirectsFor(a.id)}

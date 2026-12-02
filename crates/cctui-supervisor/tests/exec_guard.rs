@@ -59,11 +59,25 @@ fn start_guard(dir: &Path, port: u16) -> Child {
         .spawn()
         .expect("spawn cctui-guard (build it first, or set CCTUI_GUARD_BIN)");
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !socket.exists() {
-        assert!(Instant::now() < deadline, "guard never bound {}", socket.display());
-        std::thread::sleep(Duration::from_millis(50));
+    while !listening(&socket) {
+        assert!(Instant::now() < deadline, "guard never listened on {}", socket.display());
+        std::thread::sleep(Duration::from_millis(20));
     }
     child
+}
+
+/// Whether `/proc/net/unix` lists `socket` with `__SO_ACCEPTCON` set. The
+/// socket file exists from `bind`, before `listen`, and a probe connection
+/// would be taken as the supervisor's hand-off.
+fn listening(socket: &Path) -> bool {
+    const ACCEPTCON: u32 = 0x0001_0000;
+    let table = fs::read_to_string("/proc/net/unix").unwrap_or_default();
+    table.lines().skip(1).any(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        fields.len() >= 8
+            && Path::new(fields[7]) == socket
+            && u32::from_str_radix(fields[3], 16).is_ok_and(|flags| flags & ACCEPTCON != 0)
+    })
 }
 
 fn supervised(dir: &Path, script: &str) -> Command {

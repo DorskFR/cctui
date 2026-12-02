@@ -9,6 +9,7 @@
 	import ActivityBanner from './conversation/ActivityBanner.svelte';
 	import DrawerBanners from './conversation/DrawerBanners.svelte';
 	import OutcomeCard from './OutcomeCard.svelte';
+	import { bodyInLastReply } from '#lib/outcome.ts';
 	import AutoArchiveNotice from './conversation/AutoArchiveNotice.svelte';
 	import TaskPanel from './conversation/TaskPanel.svelte';
 	import SessionEventsPanel from './conversation/SessionEventsPanel.svelte';
@@ -45,7 +46,7 @@
 		/** Causal seq of the matched message when opened from a search hit. */
 		focusSeq?: number | null;
 		onNewFromScript?: (s: SessionListItem) => void;
-		onFollowup?: (s: SessionListItem, instruction?: string) => void;
+		onFollowup?: (s: SessionListItem, instruction?: string, files?: File[]) => void;
 		/** Open another session in place, e.g. a fresh fork. */
 		onNavigate?: (sessionId: string) => void;
 		chrome?: ConversationChrome;
@@ -96,8 +97,8 @@
 		!!onFollowup && hasFeature('automation') && hasFeature('machine_spawn')
 	);
 	const canTerminal = $derived(p.harnessCaps.live_view && hasFeature('terminal'));
-	const followup = (instruction?: string) => {
-		if (canFollowup) onFollowup?.(session, instruction);
+	const followup = (instruction?: string, files?: File[]) => {
+		if (canFollowup) onFollowup?.(session, instruction, files);
 	};
 </script>
 
@@ -196,7 +197,10 @@
 			{/if}
 
 			<DrawerBanners sessionId={id} needsInput={p.needsInput} {stream} bind:acctModalOpen={p.acctModalOpen} />
-			<OutcomeCard outcome={session.latest_outcome} />
+			<OutcomeCard
+				outcome={session.latest_outcome}
+				repeated={bodyInLastReply(session.latest_outcome?.body, lines)}
+			/>
 
 			<Conversation
 				{stream}

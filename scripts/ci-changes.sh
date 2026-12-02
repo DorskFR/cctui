@@ -100,6 +100,7 @@ while IFS= read -r f; do
   case "$f" in
     .cargo/*) deps=true ;;
     webui/package-lock.json) version_only "$f" || deps=true ;;
+    site/package-lock.json) deps=true ;;
   esac
   case "$f" in
     docs/journeys/*) rust=true webui=true rust_files+=("$f") ;;

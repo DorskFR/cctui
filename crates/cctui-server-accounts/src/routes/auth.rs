@@ -26,16 +26,21 @@ pub struct LoginRequest {
 /// `POST /api/v1/auth/login` — exchange a valid bearer token for the `HttpOnly`
 /// auth cookie.
 ///
-/// Unauthenticated by design: it validates the supplied token
-/// itself and only sets the cookie when it resolves to a real principal.
+/// Unauthenticated by design: it validates the supplied token itself and only
+/// sets the cookie for a person's key. Machine, dispatcher, worker and plugin
+/// keys get 403.
 pub async fn login<S: KernelContext>(
     State(state): State<S>,
     headers: HeaderMap,
     Json(req): Json<LoginRequest>,
 ) -> Response {
-    let Some(ctx) = state.auth_config().validate(&req.token).await else {
+    let Some(principal) = state.auth_config().validate_principal(&req.token).await else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    if !principal.kind.is_human() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let ctx = principal.ctx;
     if let Err(e) =
         crate::routes::passkeys::record_sign_in(state.pool(), ctx.key_id, chrono::Utc::now()).await
     {

@@ -445,6 +445,10 @@ cctui token into cctui. Declaring `hostToken` makes the host mint one instead:
   the plugin, so letting it name its own scopes would be an escalation surface.
   The grant is additionally intersected with the user's own ceiling: enabling a
   plugin can never hand a user a capability they do not already hold.
+- **It only opens its own backend proxy.** Every other route, including another
+  plugin's backend proxy, answers `403` to it, and `POST /api/v1/auth/login`
+  refuses it (as it refuses every machine, dispatcher and worker key), so it
+  can never become a browser session cookie.
 - **The token is never shown.** `plugins.hostTokens` is server-owned: `PUT
   /settings` discards whatever a client sends for it, `GET /settings` and the
   `PUT` response strip it, and `GET /api/v1/plugins` only ever reports declared

@@ -1,0 +1,159 @@
+import { type Page, expect, test } from '@playwright/test';
+import { session, stubApi, watch } from './tiles.fixture';
+
+const TITLE = 'nightly rollout';
+
+const ACCOUNT = {
+	id: 'acc-1',
+	name: 'pumpkin',
+	emoji: null,
+	user_id: 'u1',
+	user_name: 'dorsk',
+	created_at: '2026-01-01T00:00:00Z',
+	updated_at: '2026-01-01T00:00:00Z',
+	providers: [],
+	pool_eligible: false,
+	pool_weight: 1,
+	env_names: []
+};
+
+function done(i: number, account: string | null) {
+	return {
+		...session(i),
+		bucket: 'done',
+		name: TITLE,
+		model: 'claude-opus-5-5',
+		effort: 'high',
+		account_name: account,
+		last_message_text: 'All checks pass.',
+		last_message_at: new Date(Date.now() - i * 60_000).toISOString()
+	};
+}
+
+function draft(i: number, account: string | null) {
+	return {
+		...session(i),
+		status: 'draft',
+		liveness: 'offline',
+		bucket: 'done',
+		name: TITLE,
+		model: null,
+		effort: null,
+		account_name: null,
+		last_message_text: null,
+		last_message_at: null,
+		metadata: {
+			draft_saved_at: new Date(Date.now() - 3 * 60_000).toISOString(),
+			draft: { prompt: `stage the rollout ${i}`, model: 'opus', effort: 'high', account }
+		}
+	};
+}
+
+function list(withAccount: boolean) {
+	const acc = withAccount ? ACCOUNT.name : null;
+	return [done(2, acc), done(5, acc), done(8, acc), draft(10, withAccount ? ACCOUNT.id : null), draft(11, withAccount ? ACCOUNT.id : null), draft(12, withAccount ? ACCOUNT.id : null)];
+}
+
+async function open(page: Page, density: 'compact' | 'normal', withAccount: boolean, width = 1280) {
+	await stubApi(page, list(withAccount), { settings: { sessionList: { density } } });
+	await page.route('**/api/v1/accounts', (route) => route.fulfill({ json: [ACCOUNT] }));
+	await page.addInitScript(() => localStorage.setItem('cctui_list_section', 'live,drafts'));
+	await page.setViewportSize({ width, height: 900 });
+	await page.goto('/sessions?view=list');
+	await expect(page.locator('[data-journey-key="drafts"] [data-journey="session"]')).toHaveCount(3);
+	await expect(page.locator('[data-journey-key="done"] [data-journey="session"]')).toHaveCount(3);
+}
+
+const measure = (page: Page) =>
+	page.evaluate(() => {
+		const rows = (key: string) =>
+			[...document.querySelectorAll<HTMLElement>(`[data-journey-key="${key}"] [data-journey="session"]`)];
+		const box = (el: Element | null | undefined) => {
+			const b = el?.getBoundingClientRect();
+			return b ? { x: b.x, y: b.y, w: b.width, h: b.height, bottom: b.bottom } : null;
+		};
+		const drafts = rows('drafts');
+		const dones = rows('done');
+		const px = (v: string) => parseFloat(v) || 0;
+		const hit = (btn: HTMLElement) => {
+			const b = btn.getBoundingClientRect();
+			const cx = b.x + b.width / 2;
+			const cy = b.y + b.height / 2;
+			const at = (y: number) => document.elementFromPoint(cx, y)?.closest('button') === btn;
+			return at(cy - 11.5) && at(cy + 11.5);
+		};
+		return {
+			frames: new Set(drafts.map((r) => r.closest('[data-testid="row-frame"]'))).size,
+			framed: drafts.every((r) => !!r.closest('[data-testid="row-frame"]')),
+			topRadius: px(getComputedStyle(drafts[0]).borderTopLeftRadius),
+			bottomRadius: px(getComputedStyle(drafts[drafts.length - 1]).borderBottomLeftRadius),
+			gaps: drafts.slice(1).map((r, i) => r.getBoundingClientRect().top - drafts[i].getBoundingClientRect().bottom),
+			draft: drafts.map(box),
+			done: dones.map(box),
+			draftMachine: drafts.map((r) => box(r.querySelector('.machine'))?.x ?? null),
+			doneMachine: dones.map((r) => box(r.querySelector('.machine'))?.x ?? null),
+			draftAccount: drafts.map((r) => (r.querySelector('.who .slot')?.childElementCount ?? 0) > 0),
+			draftTime: drafts.map((r) => r.querySelector('.time')?.textContent?.trim() ?? ''),
+			draftTimeTitle: drafts.map((r) => r.querySelector('.time')?.getAttribute('title') ?? ''),
+			draftPreview: drafts.map((r) => r.querySelector('.preview')?.textContent?.trim() ?? ''),
+			draftModel: drafts.map((r) => r.querySelector('.model')?.textContent?.trim() ?? null),
+			hits: drafts.flatMap((r) => [...r.querySelectorAll<HTMLElement>('.draft-actions button')].map(hit)),
+			draftsDot: !!document.querySelector('[data-journey-key="drafts"] .sh-lead > *'),
+			draftsLabel: box(document.querySelector('[data-journey-key="drafts"] .sh-title'))?.x ?? null,
+			doneLabel: box(document.querySelector('[data-journey-key="done"] .sh-title'))?.x ?? null
+		};
+	});
+
+for (const density of ['compact', 'normal'] as const) {
+	for (const withAccount of [false, true]) {
+		test(`${density} draft rows match session rows ${withAccount ? 'with' : 'without'} an account`, async ({ page }) => {
+			const errors = watch(page);
+			await open(page, density, withAccount);
+			const r = await measure(page);
+			const dump = JSON.stringify(r);
+
+			expect(r.framed, dump).toBe(true);
+			expect(r.frames, dump).toBe(1);
+			expect(r.topRadius, dump).toBeGreaterThan(0);
+			expect(r.bottomRadius, dump).toBeGreaterThan(0);
+			for (const g of r.gaps) expect(Math.abs(g), dump).toBeLessThanOrEqual(0.5);
+
+			const ref = r.done[0]!;
+			for (const d of r.draft) {
+				expect(Math.abs(d!.x - ref.x), dump).toBeLessThanOrEqual(0.5);
+				expect(Math.abs(d!.w - ref.w), dump).toBeLessThanOrEqual(0.5);
+				expect(Math.abs(d!.h - ref.h), dump).toBeLessThanOrEqual(0.5);
+			}
+
+			for (const x of r.draftMachine) expect(Math.abs(x! - r.doneMachine[0]!), dump).toBeLessThanOrEqual(0.5);
+			for (const a of r.draftAccount) expect(a, dump).toBe(withAccount);
+			for (const t of r.draftTime) expect(t, dump).toMatch(/^\d+\s?m/);
+			for (const t of r.draftTimeTitle) expect(t, dump).toMatch(/^autosaved /);
+			for (const [i, p] of r.draftPreview.entries()) expect(p, dump).toBe(`stage the rollout ${10 + i}`);
+			for (const mdl of r.draftModel) expect(mdl, dump).toBe('opus · high');
+			expect(r.hits.length, dump).toBe(9);
+			for (const h of r.hits) expect(h, dump).toBe(true);
+
+			expect(r.draftsDot, dump).toBe(true);
+			expect(r.draftsLabel, dump).not.toBeNull();
+			expect(Math.abs(r.draftsLabel! - r.doneLabel!), dump).toBeLessThanOrEqual(0.5);
+			expect(errors).toEqual([]);
+		});
+	}
+}
+
+for (const width of [412, 360]) {
+	for (const density of ['compact', 'normal'] as const) {
+		test(`${density} draft rows keep session row height and 24px hit targets at ${width}px`, async ({ page }) => {
+			const errors = watch(page);
+			await open(page, density, true, width);
+			const r = await measure(page);
+			const dump = JSON.stringify(r);
+
+			expect(r.framed, dump).toBe(true);
+			for (const d of r.draft) expect(Math.abs(d!.h - r.done[0]!.h), dump).toBeLessThanOrEqual(0.5);
+			for (const h of r.hits) expect(h, dump).toBe(true);
+			expect(errors).toEqual([]);
+		});
+	}
+}

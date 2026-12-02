@@ -2,7 +2,8 @@
 import { flushSync } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { drafts, LAST_SPAWN_LABELS, LAST_SPAWN_NAME, SPAWN_SLOT, spawnSlotKey } from '#lib/drafts.ts';
-import { FOLLOWUP_RELATION } from '#lib/followup.ts';
+import { FOLLOWUP_RELATION, followupPrefill } from '#lib/followup.ts';
+import type { SessionListItem } from '@bindings/SessionListItem';
 import { attachmentStore } from '#lib/attachmentStore.ts';
 import { SpawnForm, type SpawnFormOptions } from './spawnForm.svelte';
 import { saveDraft, spawnOnMachine } from './spawnSubmit';
@@ -85,6 +86,17 @@ vi.mock('#lib/ws.svelte.ts', async () => {
 });
 
 const SLOT = spawnSlotKey('m-uuid-1', '/w');
+const source = {
+	id: 's-source',
+	name: 'src',
+	working_dir: '/w',
+	machine_id: 'm-uuid-1',
+	adapter_id: 'claude-code',
+	labels: []
+} as unknown as SessionListItem;
+const shot = () => new File(['png'], 'shot.png', { type: 'image/png' });
+const followupWithShot = () =>
+	followupPrefill(source, 'brief', { instruction: '[shot.png] why?', files: [shot()] });
 const settle = () => new Promise((r) => setTimeout(r, 0));
 let stop: (() => void) | undefined;
 
@@ -102,8 +114,9 @@ function open(opts: Partial<SpawnFormOptions> = {}): SpawnForm {
 	return sf;
 }
 
-beforeEach(() => {
+beforeEach(async () => {
 	localStorage.clear();
+	await attachmentStore.clearAll();
 	dispatcherList = [];
 	spawn.mockReset();
 	updateDraft.mockReset();
@@ -310,6 +323,17 @@ describe('SpawnForm prefill', () => {
 		expect(sf.followupParent).toBe('s-parent');
 		expect(sf.archiveSource).toBe(true);
 		expect(sf.buildSpawnBody().parent_session_id).toBe('s-parent');
+	});
+
+	it('launches a follow-up with the files its source composer had staged', async () => {
+		spawn.mockResolvedValue({ command_id: 'c-1', session_id: null });
+		const sf = open({ prefill: followupWithShot() });
+		await vi.waitFor(() => expect(sf.files.map((f) => f.name)).toEqual(['shot.png']));
+		expect(sf.form.prompt).toContain('[shot.png] why?');
+		expect(sf.droppedCarried()).toEqual([]);
+		await spawnOnMachine(sf);
+		expect(spawn).toHaveBeenCalledTimes(1);
+		expect(spawn.mock.calls[0][1].map((f: File) => f.name)).toEqual(['shot.png']);
 	});
 });
 
@@ -703,6 +727,17 @@ describe('SpawnForm with features off', () => {
 		await spawnOnMachine(sf);
 		expect(spawn).toHaveBeenCalledTimes(1);
 		expect(spawn.mock.calls[0][1]).toEqual([]);
+	});
+
+	it('refuses a follow-up launch that would drop a file its prompt names', async () => {
+		off('uploads');
+		const sf = open({ prefill: followupWithShot() });
+		await vi.waitFor(() => expect(sf.files.map((f) => f.name)).toEqual(['shot.png']));
+		expect(sf.droppedCarried()).toEqual(['shot.png']);
+		await sf.submit();
+		expect(spawn).not.toHaveBeenCalled();
+		sf.form.prompt = sf.form.prompt.replace('[shot.png] ', '');
+		expect(sf.droppedCarried()).toEqual([]);
 	});
 });
 

@@ -141,11 +141,23 @@ export function followupPrompt(
 	return { prompt: `${open}\n${brief}\n${close}\n\n${ask}`, file: null };
 }
 
+const carried = new Map<string, File[]>();
+
+/** The files a follow-up of `parentId` starts with, handed over once. */
+export function takeFollowupFiles(parentId: string): File[] {
+	const files = carried.get(parentId) ?? [];
+	carried.delete(parentId);
+	return files;
+}
+
+/** `files` reach the spawn form opened for this prefill through `takeFollowupFiles`. */
 export function followupPrefill(
 	session: SessionListItem,
 	brief: Brief,
-	opts: { instruction?: string; archiveSource?: boolean } = {}
+	opts: { instruction?: string; archiveSource?: boolean; files?: readonly File[] } = {}
 ): Record<string, string> {
+	if (opts.files?.length) carried.set(session.id, [...opts.files]);
+	else carried.delete(session.id);
 	const adapter = session.adapter_id ?? 'claude-code';
 	const codex = adapter === 'codex';
 	const { prompt, file } = followupPrompt(session, brief, opts.instruction);
@@ -166,6 +178,13 @@ export function followupPrefill(
 		followup_file: file ?? ''
 	};
 	return Object.fromEntries(Object.entries(full).filter(([, v]) => v !== ''));
+}
+
+/** How the composer starts a follow-up. Staged files go through the spawn
+ *  form, which uploads them into the new session; a half-staged set waits. */
+export function followupStart(files: readonly File[], busy: boolean): 'blocked' | 'form' | 'launch' {
+	if (busy) return 'blocked';
+	return files.length ? 'form' : 'launch';
 }
 
 /** `launch`: spawn the follow-up now; `followup`: open the prefilled modal. */

@@ -516,7 +516,11 @@ export class SessionsPage {
     this.openSession = null;
     this.openSpawn(scriptPrefill(s));
   };
-  followUp = async (s: SessionListItem, instruction?: string) => {
+  followUp = async (
+    s: SessionListItem,
+    instruction?: string,
+    files?: File[],
+  ) => {
     try {
       const brief = await this.#d.api.brief(s.id, BRIEF_FETCH_MAX_BYTES, {
         chain: true,
@@ -526,7 +530,7 @@ export class SessionsPage {
       const archiveSource =
         this.#d.store.get(FOLLOWUP_ARCHIVE_SOURCE) !== "0";
       this.openSpawn(
-        followupPrefill(s, brief, { instruction, archiveSource }),
+        followupPrefill(s, brief, { instruction, archiveSource, files }),
       );
     } catch (e) {
       this.#d.toasts.error(m.followup_brief_failed({ error: errMessage(e) }));
@@ -624,12 +628,15 @@ export class SessionsPage {
   });
 
   runArchive = async (ids: string[]) => {
-    await this.#d.actions.archiveMany(ids);
-    this.#d.toasts.ok(
-      m.sessions_toast_archived({ count: ids.length }),
-      undefined,
-      this.#undoArchive(ids),
-    );
+    const res = await this.#d.actions.archiveMany(ids);
+    const refused = new Set(res?.skipped_pinned);
+    const archived = ids.filter((id) => !refused.has(id));
+    if (res && res.archived > 0)
+      this.#d.toasts.ok(
+        m.sessions_toast_archived({ count: res.archived }),
+        undefined,
+        this.#undoArchive(archived),
+      );
     this.#d.invalidateSessions();
   };
 

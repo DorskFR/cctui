@@ -1938,7 +1938,7 @@ pub const ROUTES: &[Route] = &[
         path: "/sessions/archive",
         summary: "Archive a batch of sessions by id.",
         request: None,
-        response: None,
+        response: Some("BatchArchiveResponse"),
         feature: None,
     },
     Route {

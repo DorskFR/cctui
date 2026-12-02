@@ -84,7 +84,7 @@ function harness(over: Partial<SessionsPageDeps> = {}, stored: Record<string, st
 	const actions = {
 		archive: vi.fn(async () => {}),
 		unarchive: vi.fn(async () => {}),
-		archiveMany: vi.fn(async () => {}),
+		archiveMany: vi.fn(async (ids: string[]) => ({ archived: ids.length, skipped_pinned: [] as string[] })),
 		unarchiveMany: vi.fn(async () => {}),
 		pin: vi.fn(async () => {}),
 		unpin: vi.fn(async () => {}),
@@ -739,6 +739,23 @@ describe('SessionsPage — archive actions', () => {
 		expect(sp.archiveConfirm.pending?.ids).toEqual(['a', 'b']);
 		await sp.archiveConfirm.confirm();
 		expect(actions.archiveMany).toHaveBeenCalledWith(['a', 'b']);
+	});
+
+	it('counts only what the server archived and undoes only those', async () => {
+		const { sp, actions, toasts } = make();
+		actions.archiveMany.mockResolvedValueOnce({ archived: 1, skipped_pinned: ['starred'] });
+		await sp.runArchive(['plain', 'starred']);
+		expect(toasts.ok).toHaveBeenCalledTimes(1);
+		expect(toasts.ok.mock.calls[0][0]).toBe(m.sessions_toast_archived({ count: 1 }));
+		await toasts.ok.mock.calls[0][2].run();
+		expect(actions.unarchiveMany).toHaveBeenCalledWith(['plain']);
+	});
+
+	it('claims no archive when every id was refused', async () => {
+		const { sp, actions, toasts } = make();
+		actions.archiveMany.mockResolvedValueOnce({ archived: 0, skipped_pinned: ['starred'] });
+		await sp.runArchive(['starred']);
+		expect(toasts.ok).not.toHaveBeenCalled();
 	});
 
 	it('swipe toggles by status and offers undo only for an archive', async () => {

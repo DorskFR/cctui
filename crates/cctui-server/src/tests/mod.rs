@@ -3,6 +3,7 @@ mod core_schema;
 mod dispatch_tests;
 #[path = "extras/mod.rs"]
 mod extras_tests;
+mod login_key_kinds;
 #[path = "notify/mod.rs"]
 mod notify_tests;
 #[path = "sessions/mod.rs"]

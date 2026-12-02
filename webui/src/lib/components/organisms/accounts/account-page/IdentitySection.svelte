@@ -8,7 +8,11 @@
 	import { Button, Card, EmojiPicker, Field, Input, Text } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
 
-	let { account, owner = null }: { account: OAuthAccount; owner?: string | null } = $props();
+	let {
+		account,
+		owner = null,
+		owned = false
+	}: { account: OAuthAccount; owner?: string | null; owned?: boolean } = $props();
 
 	const actions = useAccountActions();
 	// Seeded once: a refetch must not overwrite what the operator is typing.
@@ -29,6 +33,7 @@
 	);
 
 	async function save() {
+		if (!owned) return;
 		if (!name.trim()) {
 			toasts.error(m.accounts_err_name_required());
 			return;
@@ -53,61 +58,80 @@
 
 <Card title={m.account_section_identity()} subtitle={m.account_section_identity_help()}>
 	<div class="body">
-		<Field label={m.accounts_field_name()}>
-			<Input bind:value={name} placeholder={m.accounts_field_name_placeholder()} />
-		</Field>
+		{#if owned}
+			<Field label={m.accounts_field_name()}>
+				<Input bind:value={name} placeholder={m.accounts_field_name_placeholder()} />
+			</Field>
 
-		<Field label={m.account_emoji_label()}>
-			<div class="emoji">
-				<EmojiPicker
-					value={emoji}
-					onselect={(v) => (emoji = v)}
-					label={m.emoji_picker_open()}
-					searchLabel={m.emoji_picker_search()}
-					emptyLabel={m.emoji_picker_empty()}
-				/>
-				{#if emoji}
-					<Button size="sm" variant="ghost" onclick={() => (emoji = '')}>
-						{m.account_emoji_clear()}
-					</Button>
+			<Field label={m.account_emoji_label()}>
+				<div class="emoji">
+					<EmojiPicker
+						value={emoji}
+						onselect={(v) => (emoji = v)}
+						label={m.emoji_picker_open()}
+						searchLabel={m.emoji_picker_search()}
+						emptyLabel={m.emoji_picker_empty()}
+					/>
+					{#if emoji}
+						<Button size="sm" variant="ghost" onclick={() => (emoji = '')}>
+							{m.account_emoji_clear()}
+						</Button>
+					{/if}
+				</div>
+				{#if !emojiOk}
+					<Text tone="danger" size="xs">{m.account_emoji_invalid()}</Text>
+				{:else}
+					<Text tone="faint" size="xs">{m.account_emoji_hint()}</Text>
 				{/if}
-			</div>
-			{#if !emojiOk}
-				<Text tone="danger" size="xs">{m.account_emoji_invalid()}</Text>
-			{:else}
-				<Text tone="faint" size="xs">{m.account_emoji_hint()}</Text>
+			</Field>
+
+			{#if hasFeature('account_sharing')}
+				<Field label={m.accounts_field_pool_weight()} hint={m.accounts_field_pool_weight_help()}>
+					<Input
+						type="number"
+						min="0.1"
+						step="0.1"
+						width="6rem"
+						bind:value={weight}
+						aria-label={m.accounts_field_pool_weight()}
+					/>
+				</Field>
 			{/if}
-		</Field>
 
-		{#if hasFeature('account_sharing')}
-			<Field label={m.accounts_field_pool_weight()} hint={m.accounts_field_pool_weight_help()}>
-				<Input
-					type="number"
-					min="0.1"
-					step="0.1"
-					width="6rem"
-					bind:value={weight}
-					aria-label={m.accounts_field_pool_weight()}
-				/>
+			{#if owner}
+				<Field label={m.accounts_field_owner()}>
+					<Text as="div" size="sm">{owner}</Text>
+				</Field>
+			{/if}
+
+			<div class="save">
+				<Button
+					variant={dirty ? 'primary' : 'default'}
+					disabled={!dirty || saving}
+					loading={saving}
+					onclick={save}
+				>
+					{m.common_save()}
+				</Button>
+			</div>
+		{:else}
+			<Field label={m.accounts_field_name()}>
+				<Text as="div" size="sm" data-journey="identity-name">{account.name}</Text>
 			</Field>
-		{/if}
-
-		{#if owner}
-			<Field label={m.accounts_field_owner()}>
-				<Text as="div" size="sm">{owner}</Text>
+			<Field label={m.account_emoji_label()}>
+				<Text as="div" size="sm">{account.emoji || m.common_none()}</Text>
 			</Field>
+			{#if hasFeature('account_sharing')}
+				<Field label={m.accounts_field_pool_weight()}>
+					<Text as="div" size="sm">{account.pool_weight ?? 1}</Text>
+				</Field>
+			{/if}
+			{#if owner}
+				<Field label={m.accounts_field_owner()}>
+					<Text as="div" size="sm">{owner}</Text>
+				</Field>
+			{/if}
 		{/if}
-
-		<div class="save">
-			<Button
-				variant={dirty ? 'primary' : 'default'}
-				disabled={!dirty || saving}
-				loading={saving}
-				onclick={save}
-			>
-				{m.common_save()}
-			</Button>
-		</div>
 	</div>
 </Card>
 

@@ -42,6 +42,7 @@
 	const rows = $derived(accounts.data ?? []);
 	const account = $derived(rows.find((a) => a.id === id));
 	const owner = $derived(activeUsers.find((u) => u.id === account?.user_id)?.name ?? null);
+	const owned = $derived(!!account && ownsAccount(account, me.data));
 	const managed = $derived(
 		!!account && account.providers.length > 0 && account.providers.every((p) => p.managed)
 	);
@@ -78,7 +79,7 @@
 	});
 
 	function removeProvider(p: AccountProvider) {
-		if (!account) return Promise.resolve();
+		if (!account || !owned) return Promise.resolve();
 		return actions.removeProvider(account.id, p.id).then(() => {
 			toasts.ok(m.accounts_provider_removed());
 			dropSelection();
@@ -87,7 +88,7 @@
 
 	let confirmingDelete = $state(false);
 	function removeAccount() {
-		if (!account) return;
+		if (!account || !owned) return;
 		guard(
 			actions.remove(account.id).then(() => {
 				toasts.ok(m.accounts_deleted());
@@ -109,12 +110,12 @@
 		<PageHead title={account.name} />
 
 		<div class="sections">
-			<IdentitySection {account} {owner} />
+			<IdentitySection {account} {owner} {owned} />
 			<ProvidersSection
 				{account}
 				{managed}
-				owned={ownsAccount(account, me.data)}
-				canAddProvider={!managed && availableKinds(account).length > 0}
+				{owned}
+				canAddProvider={!managed && owned && availableKinds(account).length > 0}
 				onadd={() => editor?.openAddProvider(account)}
 				onedit={(p) => selectProvider(p, true)}
 				onreauth={(p) => editor?.reauth(account, p)}
@@ -126,20 +127,22 @@
 					{selected}
 					accounts={rows}
 					initialPage={landingPage}
-					canRemove={ownsAccount(account, me.data)}
+					{owned}
 					onselect={(p) => selectProvider(p)}
 					onmoved={dropSelection}
 					onremove={removeProvider}
 				/>
 			{/if}
-			<EnvSection {account} />
-			{#if !managed}
-				<ToolPolicySection {account} />
-				{#if hasFeature('service_tokens')}
-					<ServiceTokensSection {account} />
+			{#if owned}
+				<EnvSection {account} />
+				{#if !managed}
+					<ToolPolicySection {account} />
+					{#if hasFeature('service_tokens')}
+						<ServiceTokensSection {account} />
+					{/if}
 				{/if}
+				<DangerSection {account} disabled={managed} ondelete={() => (confirmingDelete = true)} />
 			{/if}
-			<DangerSection {account} disabled={managed} ondelete={() => (confirmingDelete = true)} />
 		</div>
 	{:else if accounts.isLoading}
 		<Text tone="faint">{m.common_loading()}</Text>
@@ -150,7 +153,7 @@
 
 <AccountEditorModal bind:this={editor} {rows} {isAdmin} {activeUsers} />
 
-{#if account}
+{#if account && owned}
 	<ConfirmModal
 		bind:open={confirmingDelete}
 		tone="danger"

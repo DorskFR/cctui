@@ -24,7 +24,7 @@
 		focusSeq?: number | null;
 		// "New session from same script" for archived sessions.
 		onNewFromScript?: (s: SessionListItem) => void;
-		onFollowup?: (s: SessionListItem, instruction?: string) => void;
+		onFollowup?: (s: SessionListItem, instruction?: string, files?: File[]) => void;
 		// Open another session in place by id — used to jump straight to a
 		// freshly forked conversation without a manual refresh.
 		onNavigate?: (sessionId: string) => void;

@@ -8,8 +8,9 @@ use serde::Deserialize;
 
 use cctui_proto::adapter::{RemoveInitiator, SessionChild};
 use cctui_proto::api::{
-    Label, MessageRequest, RegisterRequest, RegisterResponse, RenameRequest, SessionListItem,
-    SessionListResponse, SessionParentStub, SessionResult, SpawnRequest, SpawnResponse,
+    BatchArchiveResponse, Label, MessageRequest, RegisterRequest, RegisterResponse, RenameRequest,
+    SessionListItem, SessionListResponse, SessionParentStub, SessionResult, SpawnRequest,
+    SpawnResponse,
 };
 use cctui_proto::classifier::{Bucket, ClassifyInput, PrStatus, PrStatusCache, classify};
 use cctui_proto::features::Feature;
@@ -103,8 +104,8 @@ pub async fn deregister<S: SessionsContext>(
     State(state): State<S>,
     Path(session_id): Path<String>,
 ) -> Result<StatusCode, AppError> {
-    // Deregister just drops the live handle; the session stays in DB as
-    // `inactive` and can be revived by a future turn/message.
+    // The session stays in DB as `inactive`, or archived if it was, and a
+    // future turn/message can revive it.
     crate::store::sessions::set_inactive(state.pool(), &session_id, false).await?;
     {
         let mut registry = state.registry().write().await;
@@ -4634,6 +4635,63 @@ pub async fn archive_one<S: SessionsContext>(
     initiator: RemoveInitiator,
     actor: Actor,
 ) -> Result<ArchiveOutcome, sqlx::Error> {
+    let outcome = archive_single(state, session_id, force, initiator, actor.clone()).await?;
+    if outcome == ArchiveOutcome::Archived {
+        archive_ended_thread_root(state, session_id, initiator, actor).await;
+    }
+    Ok(outcome)
+}
+
+/// Once every follow-up of a thread is archived, its ended, unpinned root is
+/// archived too, or it would stay listed in Completed on its own.
+async fn archive_ended_thread_root<S: SessionsContext>(
+    state: &S,
+    session_id: &str,
+    initiator: RemoveInitiator,
+    actor: Actor,
+) {
+    let thread = match crate::followup::thread_of(state.pool(), session_id).await {
+        Ok(thread) => thread,
+        Err(err) => {
+            tracing::warn!(%session_id, %err, "thread lookup for the root archive failed");
+            return;
+        }
+    };
+    let Some(root) = thread.first().filter(|root| thread.len() > 1 && root.id != session_id) else {
+        return;
+    };
+    let ids: Vec<&str> = thread.iter().map(|t| t.id.as_str()).collect();
+    let ready: Result<Option<bool>, sqlx::Error> = sqlx::query_scalar(
+        "SELECT bool_and(CASE WHEN id = $2 \
+                    THEN status <> 'archived' AND NOT pinned \
+                         AND (status IN ('ended', 'failed') OR ended_at IS NOT NULL) \
+                    ELSE status = 'archived' END) \
+           FROM sessions WHERE id = ANY($1)",
+    )
+    .bind(&ids)
+    .bind(&root.id)
+    .fetch_one(state.pool())
+    .await;
+    match ready {
+        Ok(Some(true)) => {}
+        Ok(_) => return,
+        Err(err) => {
+            tracing::warn!(%session_id, %err, "thread state for the root archive failed");
+            return;
+        }
+    }
+    if let Err(err) = archive_single(state, &root.id, false, initiator, actor).await {
+        tracing::warn!(%session_id, root = %root.id, %err, "thread root archive failed");
+    }
+}
+
+async fn archive_single<S: SessionsContext>(
+    state: &S,
+    session_id: &str,
+    force: bool,
+    initiator: RemoveInitiator,
+    actor: Actor,
+) -> Result<ArchiveOutcome, sqlx::Error> {
     if !force {
         let pinned: Option<bool> = sqlx::query_scalar("SELECT pinned FROM sessions WHERE id = $1")
             .bind(session_id)
@@ -4797,6 +4855,24 @@ pub async fn unarchive_session<S: SessionsContext>(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Whether `session_id`'s last archive is still inside its undo window, on
+/// any replica: its teardown may not have run yet.
+async fn archived_within_undo_window<S: SessionsContext>(
+    state: &S,
+    session_id: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM events \
+                         WHERE kind = $1 AND session_id = $2 \
+                           AND occurred_at > now() - make_interval(secs => $3))",
+    )
+    .bind(kind::SESSION_ARCHIVED)
+    .bind(session_id)
+    .bind(crate::undo_window::UNDO_WINDOW.as_secs_f64())
+    .fetch_one(state.pool())
+    .await
+}
+
 async fn unarchive_one<S: SessionsContext>(
     state: &S,
     session_id: &str,
@@ -4804,10 +4880,17 @@ async fn unarchive_one<S: SessionsContext>(
 ) -> Result<(), sqlx::Error> {
     let undone = crate::undo_window::PendingTeardowns::global().cancel(session_id);
     let descendants = crate::undo_window::archived_with(state, session_id).await?;
+    let torn_down = !undone && !archived_within_undo_window(state, session_id).await?;
     for child in &descendants {
         crate::store::sessions::set_inactive(state.pool(), child, true).await?;
     }
     if crate::store::sessions::set_inactive(state.pool(), session_id, true).await? {
+        if torn_down && state.registry().read().await.get(session_id).is_none() {
+            sqlx::query("UPDATE sessions SET agent_state = 'stopped' WHERE id = $1")
+                .bind(session_id)
+                .execute(state.pool())
+                .await?;
+        }
         tracing::info!(
             session_id = %session_id,
             undone,
@@ -4825,7 +4908,7 @@ async fn unarchive_one<S: SessionsContext>(
 /// Pin (star) a session: it sorts above everything in the live list
 /// and is exempt from the auto-archive reaper regardless of heartbeat age.
 ///
-/// Pinning an already-archived session also un-archives it so it reappears.
+/// An archived session stays archived; reviving it is an explicit unarchive.
 pub async fn pin_session<S: SessionsContext>(
     State(state): State<S>,
     Path(session_id): Path<String>,
@@ -4835,18 +4918,10 @@ pub async fn pin_session<S: SessionsContext>(
 }
 
 async fn pin_one<S: SessionsContext>(state: &S, session_id: &str) -> Result<(), sqlx::Error> {
-    // Pinning un-archives so a pinned session is always visible in the live
-    // list. `archived` -> `inactive`; other statuses are left untouched.
-    sqlx::query(
-        "UPDATE sessions \
-         SET pinned = true, pinned_at = now(), \
-             status = CASE WHEN status = 'archived' THEN 'inactive' ELSE status END, \
-             archived_by = CASE WHEN status = 'archived' THEN NULL ELSE archived_by END \
-         WHERE id = $1",
-    )
-    .bind(session_id)
-    .execute(state.pool())
-    .await?;
+    sqlx::query("UPDATE sessions SET pinned = true, pinned_at = now() WHERE id = $1")
+        .bind(session_id)
+        .execute(state.pool())
+        .await?;
     tracing::info!(session_id = %session_id, "session pinned");
     Ok(())
 }
@@ -4949,40 +5024,40 @@ pub struct BatchIds {
 ///
 /// Each id is processed via [`archive_one`]; a per-id
 /// failure is logged but does not abort the rest of the batch. Idempotent:
-/// re-archiving an already-archived id is a no-op.
+/// re-archiving an already-archived id is a no-op. Answers with the ids it
+/// refused because they are pinned.
 // Linear batch loop with per-id error handling; complexity is per-id, not nesting.
 #[allow(clippy::cognitive_complexity)]
 pub async fn archive_sessions<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
     Json(req): Json<BatchIds>,
-) -> StatusCode {
+) -> Result<Json<BatchArchiveResponse>, StatusCode> {
     let ids = match filter_owned_ids(&state, &ctx, &req.ids).await {
         Ok(ids) => ids,
         Err(e) => {
             tracing::error!("db error (batch archive authz): {e}");
-            return StatusCode::INTERNAL_SERVER_ERROR;
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
         }
     };
     // A batch never touches a pinned session: a star means "do not lose this",
     // and a multi-select or a section sweep is exactly where one slips in.
-    let mut ok = 0usize;
-    let mut pinned = 0usize;
+    let mut out = BatchArchiveResponse::default();
     for id in &ids {
         match archive_one(&state, id, false, RemoveInitiator::User, Actor::User(ctx.user_id)).await
         {
-            Ok(ArchiveOutcome::Archived) => ok += 1,
-            Ok(ArchiveOutcome::SkippedPinned) => pinned += 1,
+            Ok(ArchiveOutcome::Archived) => out.archived += 1,
+            Ok(ArchiveOutcome::SkippedPinned) => out.skipped_pinned.push(id.clone()),
             Err(e) => tracing::error!(session_id = %id, "batch archive db error: {e}"),
         }
     }
     tracing::info!(
-        archived = ok,
-        skipped_pinned = pinned,
+        archived = out.archived,
+        skipped_pinned = out.skipped_pinned.len(),
         requested = req.ids.len(),
         "batch archive"
     );
-    StatusCode::NO_CONTENT
+    Ok(Json(out))
 }
 
 /// `POST /api/v1/sessions/unarchive` — the batch mirror of `unarchive_session`.

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { OAuthAccount } from '#lib/queries/index.ts';
 import {
+	accountActions,
 	aliasObject,
 	availableKinds,
 	buildRateLimits,
@@ -111,5 +112,25 @@ describe('canEditProvider', () => {
 
 	it('locks caps on a managed provider even for the owner', () => {
 		expect(canEditProvider({ managed: true }, true)).toBe(false);
+	});
+});
+
+describe('accountActions', () => {
+	it('gives the owner edit, add-provider and delete', () => {
+		expect(accountActions(true, true)).toEqual(['edit', 'add-provider', 'delete']);
+	});
+
+	it('drops add-provider when no provider kind is left', () => {
+		expect(accountActions(true, false)).toEqual(['edit', 'delete']);
+	});
+
+	it('offers a non-owner no edit, delete or add-provider', () => {
+		for (const canAdd of [true, false]) {
+			const actions = accountActions(false, canAdd);
+			expect(actions).toEqual(['view']);
+			expect(actions).not.toContain('edit');
+			expect(actions).not.toContain('delete');
+			expect(actions).not.toContain('add-provider');
+		}
 	});
 });

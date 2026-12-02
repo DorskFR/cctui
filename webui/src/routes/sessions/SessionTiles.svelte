@@ -13,7 +13,7 @@
 	}: {
 		sessions: SessionListItem[];
 		onNavigate?: (id: string) => void;
-		onFollowup?: (s: SessionListItem, instruction?: string) => void;
+		onFollowup?: (s: SessionListItem, instruction?: string, files?: File[]) => void;
 		/** The sessions the grid had no room for. Reported rather than rendered:
 		 *  a chip above the grid would eat the height the capacity is measured
 		 *  from, so the toolbar shows it instead. */

@@ -14,7 +14,7 @@
 	import { m } from '#lib/paraglide/messages.js';
 	import { compact, hashHue, machineInitial, modelShort, statusBadgeTone } from '#lib/format.ts';
 	import { settings } from '#lib/settings.svelte.ts';
-	import { accountTrafficWarning } from '../../../../routes/sessions/sessions.logic';
+	import { accountTrafficWarning, draftSavedTitle } from '../../../../routes/sessions/sessions.logic';
 	import Badges from './Badges.svelte';
 	import DraftActions from './DraftActions.svelte';
 	import Gutter from './Gutter.svelte';
@@ -61,7 +61,7 @@
 {/snippet}
 
 {#snippet time()}
-	<span class="time"
+	<span class="time" title={view.draft ? draftSavedTitle(s) : undefined}
 		>{#if s.last_message_at}<Timestamp value={s.last_message_at} mode="relative" short tone="faint" size="xs" />{/if}</span
 	>
 {/snippet}

@@ -35,6 +35,7 @@ export type * from './AutoApproveRequest';
 export type * from './AutoFollowupOverride';
 export type * from './AutoFollowupSetting';
 export type * from './AutoFollowupThreshold';
+export type * from './BatchArchiveResponse';
 export type * from './Bookmark';
 export type * from './BriefResponse';
 export type * from './BriefSession';

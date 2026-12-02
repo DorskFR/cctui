@@ -1341,6 +1341,14 @@ pub struct ThreadSession {
     pub parent_id: Option<String>,
 }
 
+/// Answer of `POST /sessions/archive`: what it archived and the pinned ids it refused.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct BatchArchiveResponse {
+    pub archived: u32,
+    pub skipped_pinned: Vec<String>,
+}
+
 /// The follow-up tree through a session: root first, then depth first with
 /// siblings oldest first.
 #[derive(Debug, Clone, Serialize, Deserialize)]

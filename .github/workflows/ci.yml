@@ -635,6 +635,11 @@ jobs:
         continue-on-error: true
         run: npm audit --audit-level=high
 
+      - name: npm audit (site)
+        working-directory: site
+        continue-on-error: true
+        run: npm audit --audit-level=high
+
   no-css-global:
     name: no-css-global
     needs: changes

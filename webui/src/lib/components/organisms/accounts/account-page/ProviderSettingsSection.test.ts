@@ -49,7 +49,7 @@ function render(props: Record<string, unknown>) {
 	const onmoved = vi.fn();
 	comp = mount(ProviderSettingsSection, {
 		target: document.body,
-		props: { account, providers: [claude, codex], selected: claude, onselect, onmoved, ...props }
+		props: { account, providers: [claude, codex], selected: claude, owned: true, onselect, onmoved, ...props }
 	});
 	flushSync();
 	return { onselect, onmoved };
@@ -102,5 +102,26 @@ describe('ProviderSettingsSection', () => {
 		expect(actions.updateProvider.mock.calls[0].slice(0, 2)).toEqual(['a1', 'p1']);
 		expect(onmoved).not.toHaveBeenCalled();
 		expect(document.getElementById('provider-settings')).not.toBeNull();
+	});
+});
+
+describe('ProviderSettingsSection ownership', () => {
+	const onremove = () => Promise.resolve();
+	const saveButton = () => [...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Save');
+	const readonlyNote = () => document.querySelector('[data-journey="provider-settings-readonly"]');
+
+	it('gives the owner the settings editor and the remove action', () => {
+		render({ onremove });
+		expect(saveButton()).toBeDefined();
+		expect(document.querySelector('[data-journey="provider-danger"]')).not.toBeNull();
+		expect(readonlyNote()).toBeNull();
+	});
+
+	it('shows a non-owner read-only settings with no save or remove action', () => {
+		render({ owned: false, onremove });
+		expect(saveButton()).toBeUndefined();
+		expect(document.querySelector('[data-journey="provider-danger"]')).toBeNull();
+		expect(readonlyNote()).not.toBeNull();
+		expect(actions.updateProvider).not.toHaveBeenCalled();
 	});
 });

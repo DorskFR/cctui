@@ -207,7 +207,7 @@ export const ROUTES = [
   { id: "get_rooms_by_id_cctuiverse_links", method: "GET", path: "/rooms/{id}/cctuiverse/links", summary: "This room's cctuiverse links, pending invites included.", request: null, response: null, feature: "federation" },
   { id: "post_sessions_by_id_cctuiverse_invites", method: "POST", path: "/sessions/{id}/cctuiverse/invites", summary: "Invite a session on another cctui to link with this one.", request: null, response: null, feature: "federation" },
   { id: "get_sessions_by_id_cctuiverse_links", method: "GET", path: "/sessions/{id}/cctuiverse/links", summary: "This session's cctuiverse links, pending invites included.", request: null, response: null, feature: "federation" },
-  { id: "post_sessions_archive", method: "POST", path: "/sessions/archive", summary: "Archive a batch of sessions by id.", request: null, response: null, feature: null },
+  { id: "post_sessions_archive", method: "POST", path: "/sessions/archive", summary: "Archive a batch of sessions by id.", request: null, response: "BatchArchiveResponse", feature: null },
   { id: "post_sessions_unarchive", method: "POST", path: "/sessions/unarchive", summary: "Unarchive a batch of sessions by id.", request: null, response: null, feature: null },
   { id: "post_sessions_pin", method: "POST", path: "/sessions/pin", summary: "Pin a batch of sessions by id.", request: null, response: null, feature: "organising" },
   { id: "post_sessions_unpin", method: "POST", path: "/sessions/unpin", summary: "Unpin a batch of sessions by id.", request: null, response: null, feature: "organising" },

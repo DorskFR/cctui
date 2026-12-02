@@ -10,9 +10,12 @@ vi.mock('@tanstack/svelte-query', async (orig) => ({
 	useQueryClient: () => qc
 }));
 vi.mock('./endpoints', () => ({ endpoints: { dispatch: vi.fn(async () => ({})) } }));
+const { post } = vi.hoisted(() => ({ post: vi.fn() }));
+vi.mock('../api', () => ({ api: { post } }));
 
 const { useSessionActions } = await import('./sessionActions');
 const { qk } = await import('./keys');
+const { toasts } = await import('../toast.svelte');
 
 describe('dispatch optimistic card', () => {
 	it('prepends the placeholder and keeps the cached parent stubs', async () => {
@@ -39,5 +42,22 @@ describe('dispatch optimistic card', () => {
 		const after = qc.getQueryData<SessionListResponse>(qk.sessions(false));
 		expect(after?.sessions.map((s) => s.id)).toEqual(['new-2']);
 		expect(after?.parents).toEqual([]);
+	});
+});
+
+describe('batch archive', () => {
+	it('says so when pinned sessions were refused', async () => {
+		toasts.reset();
+		post.mockResolvedValueOnce({ archived: 1, skipped_pinned: ['starred'] });
+		await useSessionActions().archiveMany(['plain', 'starred']);
+		expect(post).toHaveBeenCalledWith('/sessions/archive', { ids: ['plain', 'starred'] });
+		expect(toasts.items.map((t) => t.message)).toEqual(['Not archived: 1 pinned. Unpin them first.']);
+	});
+
+	it('stays quiet when nothing was refused', async () => {
+		toasts.reset();
+		post.mockResolvedValueOnce({ archived: 2, skipped_pinned: [] });
+		await useSessionActions().archiveMany(['a', 'b']);
+		expect(toasts.items).toEqual([]);
 	});
 });
