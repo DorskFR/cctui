@@ -46,7 +46,7 @@ fn carried_files_fit_the_byte_caps_and_later_small_ones_still_go() {
     let files =
         vec![found("big.bin", 60), found("a.txt", 40), found("b.txt", 40), found("c.txt", 5)];
 
-    let carry = fit_attachments(collected(files), caps, Some(20));
+    let carry = fit_attachments(collected(files), caps, Some(30));
 
     assert_eq!(names(&carry), ["a.txt", "c.txt"]);
     assert_eq!(

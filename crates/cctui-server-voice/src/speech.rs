@@ -974,7 +974,7 @@ mod tests {
     #[test]
     fn speech_parts_cut_long_text_at_sentence_ends() {
         assert_eq!(speech_parts("  short. text "), vec!["short. text"]);
-        let sentence = format!("{}.", "é".repeat(1_499));
+        let sentence = format!("{}.", "é".repeat(1_299));
         let long = [sentence.as_str(); 7].join(" ");
         let parts = speech_parts(&long);
         assert_eq!(parts.len(), 3);
@@ -990,7 +990,7 @@ mod tests {
         let (base, seen) = mock(serde_json::json!([])).await;
         let mut c = client(&base, None);
         c.config.tts_format = "opus".into();
-        let sentence = format!("{}.", "word ".repeat(300).trim_end());
+        let sentence = format!("{}.", "word ".repeat(260).trim_end());
         let long = [sentence.as_str(); 10].join(" ");
         assert!(long.chars().count() > 3 * MAX_TTS_INPUT_CHARS);
         let (format, stream) = c.synthesize_all(&long, Some("af".into()), None).await.unwrap();
