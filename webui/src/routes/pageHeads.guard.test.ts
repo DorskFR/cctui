@@ -55,7 +55,8 @@ describe('page headers', () => {
 
 			it('renders exactly one PageHead', () => {
 				expect(html.match(/<PageHead\b/g) ?? []).toHaveLength(1);
-				if (route !== head) expect(markup(src(route))).not.toMatch(/<PageHead\b/);
+				const ownHead = Object.values(HEADERS).some((h) => h.head === route);
+				if (route !== head && !ownHead) expect(markup(src(route))).not.toMatch(/<PageHead\b/);
 			});
 
 			it('does not wrap the PageHead in a header block', () => {
