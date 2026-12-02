@@ -413,6 +413,7 @@
 			}
 		}
 	],
+	"reset_soon_next_expires": "{count} · la prochaine expire dans {time}",
 	"reset_soon_expires": "réinitialisation expire dans {time}",
 	"reset_soon_in": "dans {time}",
 	"reset_soon_setting_help": "Signale une réinitialisation de limite à réclamer sur les lignes d’utilisation, les cartes de compte et le badge d’en-tête quand elle expire dans ce nombre de jours. À moins de 24 heures, le signal passe au rouge.",
@@ -1304,6 +1305,7 @@
 	"notif_kind_system_alert": "Alerte système",
 	"notif_kind_inbox_stuck": "Boîte de réception bloquée",
 	"notif_kind_dispatch_failed": "Échec de dispatch",
+	"notif_kind_limit_reset": "Réinitialisation de limite qui expire",
 	"notif_action_details": "Détails",
 	"notif_redispatched": "Redispatché",
 	"notif_stage_off": "Jamais",

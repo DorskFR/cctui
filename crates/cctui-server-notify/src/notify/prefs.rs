@@ -32,6 +32,7 @@ pub const ROUTE_KINDS: &[&str] = &[
     kind::SYSTEM_ALERT,
     kind::INBOX_STUCK,
     kind::DISPATCH_FAILED,
+    kind::LIMIT_RESET,
 ];
 
 pub const MAX_AFTER_MINUTES: u32 = 24 * 60;

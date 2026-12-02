@@ -22,6 +22,7 @@ fn defaults_reproduce_the_static_push_table() {
         (kind::SYSTEM_ALERT, false),
         (kind::INBOX_STUCK, false),
         (kind::DISPATCH_FAILED, false),
+        (kind::LIMIT_RESET, false),
         (kind::DISPATCH_INFO, false),
     ];
     for (k, blocking) in cases {
@@ -35,6 +36,7 @@ fn defaults_reproduce_the_static_push_table() {
     assert_eq!(stage(&none, kind::APPROVAL, channel::NTFY), AFTER_5);
     assert_eq!(stage(&none, USER_ACTION_BLOCKING, channel::NTFY), AFTER_10);
     assert_eq!(stage(&none, kind::USER_ACTION, channel::NTFY), NotificationStage::Off);
+    assert_eq!(stage(&none, kind::LIMIT_RESET, channel::WEB_PUSH), NotificationStage::Now);
 }
 
 #[test]

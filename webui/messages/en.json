@@ -413,6 +413,7 @@
 			}
 		}
 	],
+	"reset_soon_next_expires": "{count} · next expires in {time}",
 	"reset_soon_expires": "reset expires in {time}",
 	"reset_soon_in": "in {time}",
 	"reset_soon_setting_help": "Flag a claimable limit reset on the usage rows, account cards and header badge when it expires within this many days. Within 24 hours the flag turns red.",
@@ -1304,6 +1305,7 @@
 	"notif_kind_system_alert": "System alert",
 	"notif_kind_inbox_stuck": "Inbox stuck",
 	"notif_kind_dispatch_failed": "Dispatch failed",
+	"notif_kind_limit_reset": "Limit reset expiring",
 	"notif_action_details": "Details",
 	"notif_redispatched": "Re-dispatched",
 	"notif_stage_off": "Off",

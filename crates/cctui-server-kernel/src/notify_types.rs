@@ -10,6 +10,7 @@ pub mod kind {
     pub const INBOX_STUCK: &str = "inbox_stuck";
     pub const DISPATCH_INFO: &str = "dispatch_info";
     pub const DISPATCH_FAILED: &str = "dispatch_failed";
+    pub const LIMIT_RESET: &str = "limit_reset";
     pub const TEST: &str = "test";
     pub const THROTTLED: &str = "notify_throttled";
 }
