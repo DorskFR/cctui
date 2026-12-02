@@ -15,10 +15,33 @@ export { escapeHtml, stripAnsi };
 const BLOCK_L = "";
 const BLOCK_R = "";
 
-// Harness / system pseudo-tags that sometimes leak into model text as literal
-// markup. We render them as a muted inline chip rather than dropping them.
+// Harness pseudo-tags and text-form tool-call markup that leak into model text
+// as literal markup. We render them as a muted inline chip rather than dropping them.
 const PSEUDO_TAG =
-  /&lt;(\/?(?:system[- ]message|system-reminder|task-notification|command-name|command-message|local-command[^&]*|bash-input|bash-stdout|bash-stderr)[^&]*?)&gt;/gi;
+  /&lt;(\/?(?:system[- ]message|system-reminder|task-notification|command-name|command-message|local-command[^&]*|bash-input|bash-stdout|bash-stderr|(?:function_calls|function|invoke)(?![\w-]))(?:&quot;|&#39;|[^&])*?)&gt;/gi;
+
+const RUN_MIN = 5;
+
+/** Fold each run of at least `min` identical non-blank lines into its first
+ * line followed by `mark(count)`. */
+export function collapseRepeatedLines(
+  text: string,
+  mark: (count: number) => string,
+  min = RUN_MIN,
+): string {
+  const lines = text.split("\n");
+  const out: string[] = [];
+  for (let i = 0; i < lines.length; ) {
+    const line = lines[i] ?? "";
+    let j = i + 1;
+    while (j < lines.length && lines[j] === line) j++;
+    const n = j - i;
+    if (n >= min && line.trim()) out.push(`${line} ${mark(n)}`);
+    else for (let k = i; k < j; k++) out.push(line);
+    i = j;
+  }
+  return out.join("\n");
+}
 
 // Wrap a highlighted code body in a positioned figure carrying a copy button.
 // The button is plain markup; a single delegated listener
@@ -264,6 +287,13 @@ export function renderMarkdown(
     },
   );
 
+  s = collapseRepeatedLines(s, (n) => {
+    const i =
+      blocks.push(
+        `<span class="md-meta-tag md-run" title="${escapeHtml(m.runaway_repeated({ count: n }))}">×${n}</span>`,
+      ) - 1;
+    return `${BLOCK_L}s${i}${BLOCK_R}`;
+  });
   s = escapeHtml(s);
 
   // GFM tables: a header row, a delimiter row (---|:--:|--- with

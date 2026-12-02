@@ -50,3 +50,21 @@ describe('MessageBubble', () => {
 		expect(roleColor('unknown')).toBe('var(--text-muted)');
 	});
 });
+
+describe('MessageBubble clamp', () => {
+	it('clamps an assistant prose bubble until expanded', () => {
+		expect(render({ html: '<p>long</p>' })?.classList.contains('clamped')).toBe(true);
+	});
+
+	it('never clamps user bubbles or code bubbles', () => {
+		expect(render({ role: 'user', html: '<p>x</p>' })?.classList.contains('clamped')).toBe(false);
+		if (comp) unmount(comp);
+		comp = null;
+		expect(render({ htmlCode: '<span>x</span>' })?.classList.contains('clamped')).toBe(false);
+	});
+
+	it('offers no toggle when the content fits', () => {
+		render({ html: '<p>short</p>' });
+		expect(document.querySelector('button')).toBeNull();
+	});
+});

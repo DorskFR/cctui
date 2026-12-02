@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { describe, expect, it } from 'vitest';
-import { renderImageMarkers, renderMarkdown } from './markdown';
+import { collapseRepeatedLines, renderImageMarkers, renderMarkdown } from './markdown';
 
 describe('renderMarkdown cctui-img rendering', () => {
 	const sid = 'sess-abc';
@@ -175,5 +175,51 @@ describe('renderMarkdown user-redacted pill', () => {
 	it('leaves other redaction categories and code blocks alone', () => {
 		expect(renderMarkdown('[REDACTED:aws_key]')).not.toContain('md-redacted');
 		expect(renderMarkdown('```\n[REDACTED:user]\n```')).not.toContain('md-redacted');
+	});
+});
+
+describe('collapseRepeatedLines', () => {
+	const mark = (n: number) => `×${n}`;
+
+	it('folds a run of identical lines into one line plus its count', () => {
+		const src = `start\n${'</function>\n'.repeat(500)}end`;
+		expect(collapseRepeatedLines(src, mark)).toBe('start\n</function> ×500\nend');
+	});
+
+	it('leaves runs under the threshold, blank runs and distinct lines alone', () => {
+		const src = `a\na\na\na\n\n\n\n\n\n\nb\nc`;
+		expect(collapseRepeatedLines(src, mark)).toBe(src);
+	});
+
+	it('folds each separate run on its own', () => {
+		const src = `${'x\n'.repeat(6)}y\n${'x\n'.repeat(5)}`;
+		expect(collapseRepeatedLines(src, mark)).toBe('x ×6\ny\nx ×5\n');
+	});
+});
+
+describe('renderMarkdown runaway output', () => {
+	it('renders 500 identical lines as one muted line with a count chip', () => {
+		const html = renderMarkdown(`calling\n${'</function>\n'.repeat(500)}done`);
+		expect(html.match(/&lt;\/function&gt;/g)).toHaveLength(1);
+		expect(html).toContain('<span class="md-meta-tag">&lt;/function&gt;</span>');
+		expect(html).toMatch(/<span class="md-meta-tag md-run" title="[^"]*500[^"]*">×500<\/span>/);
+		expect(html).toContain('done');
+	});
+
+	it('leaves repeated lines inside a fenced code block untouched', () => {
+		const html = renderMarkdown(`\`\`\`\n${'same\n'.repeat(6)}\`\`\``);
+		expect(html).not.toContain('md-run');
+		expect(html.match(/same/g)).toHaveLength(6);
+	});
+
+	it.each(['</function>', '<function=Bash>', '<invoke name="Read">', '</invoke>', '<function_calls>', '</function_calls>'])(
+		'mutes leaked call markup %s',
+		(tag) => {
+			expect(renderMarkdown(`x ${tag} y`)).toContain('<span class="md-meta-tag">');
+		}
+	);
+
+	it('does not mute look-alike tags', () => {
+		expect(renderMarkdown('<functional> <invoker> <function-x>')).not.toContain('md-meta-tag');
 	});
 });

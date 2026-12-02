@@ -27,6 +27,8 @@
 <script lang="ts">
 	// A message body as the conversation drawer draws it: rendered markdown, or
 	// highlighted code for tool calls and results, tinted by role.
+	import { Button } from '@dorsk/tsumikit';
+	import { m } from '#lib/paraglide/messages.js';
 	import './bubble.css';
 
 	let {
@@ -53,10 +55,45 @@
 		failed?: boolean;
 		cancelled?: boolean;
 	} = $props();
+
+	const clampable = $derived(role === 'assistant');
+	let el = $state<HTMLElement>();
+	let expanded = $state(false);
+	let overflows = $state(false);
+	$effect(() => {
+		void html;
+		if (!clampable || expanded || !el) return;
+		overflows = el.scrollHeight > el.clientHeight + 1;
+	});
 </script>
 
 {#if html}
-	<div class="bubble {role}" class:mcp class:tinted class:pending class:queued class:failed class:cancelled>{@html html}</div>
+	<div
+		class="bubble {role}"
+		class:mcp
+		class:tinted
+		class:pending
+		class:queued
+		class:failed
+		class:cancelled
+		class:clamped={clampable && !expanded}
+		class:cut={overflows && !expanded}
+		bind:this={el}
+	>
+		{@html html}
+	</div>
+	{#if overflows}
+		<Button
+			variant="link"
+			size="sm"
+			shrink={false}
+			style="margin-top:2px;color:var(--role-assistant)"
+			aria-expanded={expanded}
+			onclick={() => (expanded = !expanded)}
+		>
+			{expanded ? m.conversation_show_less() : m.conversation_show_more()}
+		</Button>
+	{/if}
 {:else if htmlCode}
 	<pre class="bubble mono code {role}" class:mcp class:tinted class:pending class:queued class:failed class:cancelled>{@html htmlCode}</pre>
 {:else if text}
@@ -90,6 +127,13 @@
 	}
 	.bubble.assistant {
 		border-left: 2px solid color-mix(in srgb, var(--role-assistant) 55%, transparent);
+	}
+	.bubble.assistant.clamped {
+		max-height: min(36rem, 70vh);
+		overflow: hidden;
+	}
+	.bubble.assistant.cut {
+		mask-image: linear-gradient(to bottom, #000 calc(min(36rem, 70vh) - 4rem), transparent);
 	}
 	/* System/agent-directed messages (harness wake-ups, task notifications,
 	   injected reminders) — purple, distinct from the green user bubbles so
