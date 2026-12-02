@@ -65,9 +65,10 @@ When something doesn't fit a Tsumikit component:
 Check every screen against these before it ships.
 
 - **One filled primary per view.** The single main action gets
-  `variant="primary"`; everything else is default, ghost or link. A form's
-  Save sits at the end of its fields and is filled only once there is
-  something to save.
+  `variant="primary"`; everything else is default, ghost or link. An editing
+  page saves through one sticky `SaveBar` that appears only once there is
+  something to save, with Discard beside it; leaving with unsaved changes asks
+  first.
 - **Accent is not status.** The accent colour marks the current selection and
   the primary action. Success, warning and failure use the `ok`, `warn` and
   `danger` tones only.
@@ -92,13 +93,14 @@ Check every screen against these before it ships.
 
 Every setting is a `SettingRow` and reads the same way, so a page can be
 scanned top to bottom. `webui/src/lib/components/organisms/settings/rowPattern.test.ts`
-enforces the checkable parts; its allow-lists name the components not yet
-converted and only ever shrink.
+enforces the checkable parts, with empty allow-lists: a new exception needs a
+reason in that test.
 
 - **Label left, control right**, on one line. On a narrow screen the control
-  drops under the label, for every row alike.
-- **One muted help line.** Anything longer goes behind an ⓘ (`RowInfo`) or a
-  "Learn more" link, not into the row.
+  drops under the label, except a summary row's "Edit →" button, which stays
+  beside its label.
+- **One muted help line.** Anything longer goes behind the row's ⓘ
+  (`SettingRow`'s `info`) or a "Learn more" link, not into the row.
 - **Booleans are a `Switch`.** Never a `Checkbox` or a `Toggle` for an on/off
   setting.
 - **Four choices or fewer: `SegmentedControl`. More: `Select`.** A select sits
