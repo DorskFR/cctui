@@ -258,19 +258,12 @@ describe('followupPrefill', () => {
 });
 
 describe('followupStart', () => {
-	const file = new File(['x'], 'a.png', { type: 'image/png' });
-
-	it('launches directly with no staged files', () => {
-		expect(followupStart([], false)).toBe('launch');
-	});
-
-	it('routes staged files through the spawn form so they upload into the new session', () => {
-		expect(followupStart([file], false)).toBe('form');
+	it('launches directly, staged files or not', () => {
+		expect(followupStart(false)).toBe('launch');
 	});
 
 	it('waits while attachments are still uploading or compressing', () => {
-		expect(followupStart([file], true)).toBe('blocked');
-		expect(followupStart([], true)).toBe('blocked');
+		expect(followupStart(true)).toBe('blocked');
 	});
 });
 

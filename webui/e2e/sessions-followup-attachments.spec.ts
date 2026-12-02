@@ -9,16 +9,18 @@ const SOURCE = {
 	last_activity_at: new Date(Date.now() - 2 * 3_600_000).toISOString()
 };
 const INSTRUCTION = 'how can this have happened?';
+const STAGED_PATH = `/tmp/cctui-uploads/${SOURCE.id}/signal-shot.txt`;
 const FILE = { name: 'signal-shot.txt', mimeType: 'text/plain', buffer: Buffer.from('attached evidence') };
 
 interface Stub {
 	followups: Request[];
 	spawns: Request[];
+	staged: Request[];
 }
 
 async function stubCold(page: Page): Promise<Stub> {
 	await stubApi(page, [SOURCE]);
-	const stub: Stub = { followups: [], spawns: [] };
+	const stub: Stub = { followups: [], spawns: [], staged: [] };
 	await page.route(
 		(url) => url.pathname === '/api/v1/machines/resources',
 		(route) =>
@@ -49,7 +51,16 @@ async function stubCold(page: Page): Promise<Stub> {
 		(url) => /^\/api\/v1\/sessions\/[^/]+\/followup$/.test(url.pathname),
 		(route) => {
 			stub.followups.push(route.request());
-			return route.fulfill({ status: 500, json: { error: 'files must go through the spawn form' } });
+			return route.fulfill({
+				json: { followup_id: 'fu-1', from: SOURCE.id, to: null, state: 'pending', error: null }
+			});
+		}
+	);
+	await page.route(
+		(url) => url.pathname === `/api/v1/sessions/${SOURCE.id}/files`,
+		(route) => {
+			stub.staged.push(route.request());
+			return route.fulfill({ json: { paths: [STAGED_PATH] } });
 		}
 	);
 	await page.route(
@@ -64,7 +75,7 @@ async function stubCold(page: Page): Promise<Stub> {
 
 test.use({ viewport: { width: 1536, height: 900 } });
 
-test('a cold send with a staged file launches the follow-up carrying that file', async ({ page }) => {
+test('a cold send with a staged file launches the follow-up directly, carrying that file', async ({ page }) => {
 	test.setTimeout(60_000);
 	const stub = await stubCold(page);
 	await page.goto('/sessions');
@@ -76,22 +87,17 @@ test('a cold send with a staged file launches the follow-up carrying that file',
 	await expect(composer.locator('textarea').first()).toHaveValue(new RegExp(`\\[${FILE.name}\\]`));
 	await composer.locator('textarea').first().press('Enter');
 
-	const dialog = page.locator('dialog[open]').first();
-	await expect(dialog).toBeVisible();
-	await expect(dialog).toContainText(FILE.name);
-	expect(stub.followups).toHaveLength(0);
+	await expect.poll(() => stub.followups.length, { timeout: 20_000 }).toBe(1);
+	await expect(page.locator('dialog[open]')).toHaveCount(0);
+	expect(stub.spawns).toHaveLength(0);
 
-	const button = dialog.getByRole('button', { name: /^Launch/ });
-	await expect(button).toBeEnabled();
-	await button.click();
-	await expect.poll(() => stub.spawns.length, { timeout: 20_000 }).toBe(1);
+	expect(stub.staged).toHaveLength(1);
+	const upload = stub.staged[0].postDataBuffer()?.toString('utf8') ?? '';
+	expect(upload).toContain(`filename="${FILE.name}"`);
+	expect(upload).toContain('attached evidence');
 
-	const body = stub.spawns[0].postDataBuffer()?.toString('utf8') ?? '';
-	expect(body).toContain(`filename="${FILE.name}"`);
-	expect(body).toContain('attached evidence');
-	const request = JSON.parse(/name="request"\r\n\r\n(.*?)\r\n--/s.exec(body)?.[1] ?? '{}');
-	expect(request.prompt).toContain(`[${FILE.name}]`);
-	expect(request.prompt).toContain(INSTRUCTION);
-	expect(request.parent_session_id).toBe(SOURCE.id);
-	expect(stub.followups).toHaveLength(0);
+	const { instruction, reason } = stub.followups[0].postDataJSON();
+	expect(reason).toBe('cold');
+	expect(instruction).toContain(INSTRUCTION);
+	expect(instruction).toContain(STAGED_PATH);
 });
