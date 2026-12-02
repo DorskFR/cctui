@@ -801,7 +801,7 @@ async fn an_outcome_revives_a_superseded_callback_but_never_replaces_a_death_ver
 /// A dispatcher reached under a tracked request id whose answer is scripted:
 /// `None` loses the ack, as a connection dropped before the reply.
 struct ScriptedAck {
-    sent: Arc<Mutex<Vec<Uuid>>>,
+    sent: Arc<Mutex<Vec<(Uuid, String)>>>,
     answer: fn() -> Option<Result<&'static str, &'static str>>,
 }
 
@@ -820,10 +820,10 @@ impl cctui_server_dispatch::dispatchers::Dispatcher for ScriptedAck {
 
     async fn dispatch_tracked(
         &self,
-        _spec: &cctui_server_dispatch::dispatchers::DispatchSpec<'_>,
+        spec: &cctui_server_dispatch::dispatchers::DispatchSpec<'_>,
         request_id: Uuid,
     ) -> Result<cctui_server_dispatch::dispatchers::DispatchHandle, DispatchError> {
-        self.sent.lock().unwrap().push(request_id);
+        self.sent.lock().unwrap().push((request_id, spec.session_id.to_owned()));
         match (self.answer)() {
             None => Err(DispatchError::Unconfirmed("the reply was lost".into())),
             Some(Ok(handle)) => Ok(cctui_server_dispatch::dispatchers::DispatchHandle {
@@ -843,7 +843,7 @@ use cctui_server_dispatch::dispatchers::DispatchError;
 fn scripted(
     f: &mut Fixture,
     answer: fn() -> Option<Result<&'static str, &'static str>>,
-) -> Arc<Mutex<Vec<Uuid>>> {
+) -> Arc<Mutex<Vec<(Uuid, String)>>> {
     let sent = Arc::new(Mutex::new(Vec::new()));
     let registry = std::mem::replace(&mut f.host.dispatchers, Registry::new());
     f.host.dispatchers = registry.with(Arc::new(ScriptedAck { sent: sent.clone(), answer }));
@@ -902,14 +902,14 @@ async fn a_dispatch_whose_ack_is_lost_is_reconciled_once_on_dispatcher_reconnect
     let refused =
         execute_dispatch(&f.host, &f.ctx, scripted_request("lost-ack")).await.unwrap_err();
     assert_eq!(refused.0, StatusCode::GATEWAY_TIMEOUT);
-    let request_id = sent.lock().unwrap()[0];
+    let (request_id, sid) = sent.lock().unwrap()[0].clone();
     let pool = &f.host.pool;
     assert_eq!(count(pool, "SELECT count(*) FROM dispatch_pending").await, 1);
     assert_eq!(count(pool, "SELECT count(*) FROM dispatch_handles").await, 0);
-    assert_eq!(record_outcome(pool, "lost-ack").await, ("pending".to_owned(), false));
+    assert_eq!(record_outcome(pool, &sid).await, ("pending".to_owned(), false));
 
     let (dispatcher, impostor) = (Uuid::new_v4(), Uuid::new_v4());
-    let replay = dispatch_reply(request_id, "lost-ack", None);
+    let replay = dispatch_reply(request_id, &sid, None);
     assert_eq!(
         reconcile_unconfirmed(pool, dispatcher, &replay).await.unwrap(),
         Reconciled::Foreign,
@@ -935,21 +935,21 @@ async fn a_dispatch_whose_ack_is_lost_is_reconciled_once_on_dispatcher_reconnect
 
     assert_eq!(sent.lock().unwrap().len(), 1, "reconciling never dispatches again");
     assert_eq!(count(pool, "SELECT count(*) FROM dispatch_pending").await, 0);
-    let handle: (String, Option<String>) = sqlx::query_as(
-        "SELECT handle, namespace FROM dispatch_handles WHERE session_id = 'lost-ack'",
-    )
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    assert_eq!(handle, ("jobs/lost-ack".to_owned(), Some("cctui".to_owned())));
-    assert_eq!(record_outcome(pool, "lost-ack").await, ("forwarded".to_owned(), true));
+    let handle: (String, Option<String>) =
+        sqlx::query_as("SELECT handle, namespace FROM dispatch_handles WHERE session_id = $1")
+            .bind(&sid)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(handle, (format!("jobs/{sid}"), Some("cctui".to_owned())));
+    assert_eq!(record_outcome(pool, &sid).await, ("forwarded".to_owned(), true));
 
     let notice = reconciled_notice("scripted", &replay).expect("a confirmed reply is announced");
     assert_eq!(notice.event, DispatchEvent::Forwarded, "the live path's forwarded notice");
     assert_eq!(notice.title, "Dispatch forwarded → scripted");
-    assert_eq!((notice.session_id.as_str(), notice.owner), ("lost-ack", None));
-    assert!(notice.message.contains("handle: jobs/lost-ack"), "{}", notice.message);
-    let failed = dispatch_reply(request_id, "lost-ack", Some("image pull failed"));
+    assert_eq!((notice.session_id.as_str(), notice.owner), (sid.as_str(), None));
+    assert!(notice.message.contains(&format!("handle: jobs/{sid}")), "{}", notice.message);
+    let failed = dispatch_reply(request_id, &sid, Some("image pull failed"));
     assert!(reconciled_notice("scripted", &failed).is_none());
 }
 
@@ -961,14 +961,14 @@ async fn a_reply_from_another_dispatcher_is_refused_and_leaves_the_dispatch_pend
     let unconfirmed =
         execute_dispatch(&f.host, &f.ctx, scripted_request("foreign")).await.unwrap_err();
     assert_eq!(unconfirmed.0, StatusCode::GATEWAY_TIMEOUT);
-    let request_id = sent.lock().unwrap()[0];
+    let (request_id, sid) = sent.lock().unwrap()[0].clone();
     let pool = &f.host.pool;
     let (dispatcher, impostor) = (Uuid::new_v4(), Uuid::new_v4());
     sent_to(pool, request_id, dispatcher).await;
 
     for reply in [
-        dispatch_reply(request_id, "foreign", None),
-        dispatch_reply(request_id, "foreign", Some("forged failure")),
+        dispatch_reply(request_id, &sid, None),
+        dispatch_reply(request_id, &sid, Some("forged failure")),
     ] {
         assert_eq!(
             reconcile_unconfirmed(pool, impostor, &reply).await.unwrap(),
@@ -977,9 +977,9 @@ async fn a_reply_from_another_dispatcher_is_refused_and_leaves_the_dispatch_pend
     }
     assert_eq!(count(pool, "SELECT count(*) FROM dispatch_pending").await, 1, "still pending");
     assert_eq!(count(pool, "SELECT count(*) FROM dispatch_handles").await, 0);
-    assert_eq!(record_outcome(pool, "foreign").await.0, "pending");
+    assert_eq!(record_outcome(pool, &sid).await.0, "pending");
 
-    let genuine = dispatch_reply(request_id, "foreign", None);
+    let genuine = dispatch_reply(request_id, &sid, None);
     assert_eq!(
         reconcile_unconfirmed(pool, dispatcher, &genuine).await.unwrap(),
         Reconciled::Forwarded { dispatcher: "scripted".into() }
@@ -1046,19 +1046,20 @@ async fn a_confirmed_dispatch_clears_its_pending_handle_and_is_not_replayed() {
     let pool = &f.host.pool;
     assert_eq!(count(pool, "SELECT count(*) FROM dispatch_pending").await, 0);
 
-    let request_id = sent.lock().unwrap()[0];
-    let late = dispatch_reply(request_id, "confirmed", Some("a stale failure"));
+    let (request_id, sid) = sent.lock().unwrap()[0].clone();
+    let late = dispatch_reply(request_id, &sid, Some("a stale failure"));
     assert_eq!(
         reconcile_unconfirmed(pool, Uuid::new_v4(), &late).await.unwrap(),
         Reconciled::Unknown
     );
     let handle: String =
-        sqlx::query_scalar("SELECT handle FROM dispatch_handles WHERE session_id = 'confirmed'")
+        sqlx::query_scalar("SELECT handle FROM dispatch_handles WHERE session_id = $1")
+            .bind(&sid)
             .fetch_one(pool)
             .await
             .unwrap();
     assert_eq!(handle, "jobs/confirmed");
-    assert_eq!(record_outcome(pool, "confirmed").await.0, "forwarded");
+    assert_eq!(record_outcome(pool, &sid).await.0, "forwarded");
 }
 
 #[tokio::test]
@@ -1075,16 +1076,16 @@ async fn a_failed_dispatch_or_a_refused_replay_clears_the_pending_handle() {
     let unconfirmed =
         execute_dispatch(&f.host, &f.ctx, scripted_request("refused-late")).await.unwrap_err();
     assert_eq!(unconfirmed.0, StatusCode::GATEWAY_TIMEOUT);
-    let request_id = sent.lock().unwrap()[0];
+    let (request_id, sid) = sent.lock().unwrap()[0].clone();
     let dispatcher = Uuid::new_v4();
     sent_to(pool, request_id, dispatcher).await;
     sqlx::query("INSERT INTO dispatch_policy_uses (session_id, user_id) VALUES ($1, $2)")
-        .bind("refused-late")
+        .bind(&sid)
         .bind(f.ctx.user_id)
         .execute(pool)
         .await
         .unwrap();
-    let replay = dispatch_reply(request_id, "refused-late", Some("image pull failed"));
+    let replay = dispatch_reply(request_id, &sid, Some("image pull failed"));
     assert_eq!(
         reconcile_unconfirmed(pool, dispatcher, &replay).await.unwrap(),
         Reconciled::Refused
@@ -1092,11 +1093,11 @@ async fn a_failed_dispatch_or_a_refused_replay_clears_the_pending_handle() {
     assert_eq!(count(pool, "SELECT count(*) FROM dispatch_pending").await, 0);
     assert_eq!(count(pool, "SELECT count(*) FROM dispatch_handles").await, 0);
     assert_eq!(count(pool, "SELECT count(*) FROM dispatch_policy_uses").await, 0, "refunded");
-    let detail: (String, Option<String>) = sqlx::query_as(
-        "SELECT outcome, detail FROM dispatch_records WHERE session_id = 'refused-late'",
-    )
-    .fetch_one(pool)
-    .await
-    .unwrap();
+    let detail: (String, Option<String>) =
+        sqlx::query_as("SELECT outcome, detail FROM dispatch_records WHERE session_id = $1")
+            .bind(&sid)
+            .fetch_one(pool)
+            .await
+            .unwrap();
     assert_eq!(detail, ("refused".to_owned(), Some("image pull failed".to_owned())));
 }
