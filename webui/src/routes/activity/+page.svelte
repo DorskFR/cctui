@@ -36,7 +36,7 @@
 		type Names,
 		type RowAction
 	} from './activity.logic';
-	import { useEventPages, useNotificationPages } from './activity.queries';
+	import { useEventPages, useNotificationPages, useWebhookNames } from './activity.queries';
 
 	const filters = $derived(parseFilters(page.url.searchParams));
 	const wants = (k: ActivityKind) => filters.kinds.length === 0 || filters.kinds.includes(k);
@@ -48,6 +48,7 @@
 	const notices = useNotificationPages(() => wants('notification'));
 	const sessions = useSessions(() => false);
 	const presets = usePresets();
+	const webhooks = useWebhookNames(() => automation && wants('inbox'));
 
 	const retryInbox = useRetryInboxEvent();
 	const cancelInbox = useCancelInboxEvent();
@@ -58,7 +59,8 @@
 
 	const names = $derived<Names>({
 		sessions: new Map((sessions.data?.sessions ?? []).map((s) => [s.id, displayNameOf(s)] as const).filter(([, n]) => n)),
-		presets: new Map((presets.data ?? []).map((p) => [p.id, p.name] as const))
+		presets: new Map((presets.data ?? []).map((p) => [p.id, p.name] as const)),
+		webhooks: webhooks.data ?? new Map()
 	});
 	const eventRows = $derived(events.data?.pages.flatMap((p) => p.rows) ?? []);
 	const noticeRows = $derived(notices.data?.pages.flatMap((p) => p.rows) ?? []);
@@ -66,7 +68,7 @@
 	const entries = $derived<ActivityEntry[]>([
 		...(automation && wants('inbox') && Array.isArray(inbox.data) ? inbox.data.map((e) => fromInbox(e, names)) : []),
 		...(wants('dispatch') && Array.isArray(failures.data) ? failures.data.map(fromDispatch) : []),
-		...(wants('event') ? eventRows.map(fromEvent) : []),
+		...(wants('event') ? eventRows.map((ev) => fromEvent(ev, names)) : []),
 		...(wants('notification') ? noticeRows.map((n) => fromNotification(n, names)) : [])
 	]);
 	const oldest = (times: string[]) => (times.length ? Math.min(...times.map(Date.parse)) : null);

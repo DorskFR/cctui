@@ -159,6 +159,12 @@ async function handle<T>(res: Response, url: string = res.url, session = true): 
 	return JSON.parse(text) as T;
 }
 
+/** Throws the `ApiError` for a failed `res`; a 401 ends the session. */
+export async function throwApiError(res: Response): Promise<never> {
+	await handle(res);
+	throw new ApiError(res.status, `${res.status} ${res.statusText}`.trim());
+}
+
 export function errMessage(e: unknown): string {
 	if (e instanceof Error) return e.message;
 	return typeof e === 'string' ? e : String(e);
@@ -210,16 +216,6 @@ async function postBlob(path: string): Promise<Blob> {
 	if (!res.ok) await handle(res);
 	return res.blob();
 }
-/** POST a JSON body, reading the answer as a `Blob` (synthesized speech). */
-async function postBlobJson(path: string, body: unknown): Promise<Blob> {
-	const res = await apiFetch(buildUrl(apiBase(), path), {
-		method: 'POST',
-		headers: { 'content-type': 'application/json' },
-		body: JSON.stringify(body)
-	});
-	if (!res.ok) await handle(res);
-	return res.blob();
-}
 const postForm = <T>(path: string, form: FormData) => sendForm<T>('POST', path, form);
 const putForm = <T>(path: string, form: FormData) => sendForm<T>('PUT', path, form);
 
@@ -228,7 +224,6 @@ export const api = {
 		request<T>(apiBase(), path, { query, signal }),
 	post: <T>(path: string, body?: unknown) => request<T>(apiBase(), path, { method: 'POST', body }),
 	postBlob,
-	postBlobJson,
 	postForm,
 	putForm,
 	patch: <T>(path: string, body?: unknown) =>

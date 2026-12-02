@@ -88,6 +88,30 @@ Check every screen against these before it ships.
   title sits 16px above its subtitle, and the title group 24px above the
   content.
 
+## Settings rows
+
+Every setting is a `SettingRow` and reads the same way, so a page can be
+scanned top to bottom. `webui/src/lib/components/organisms/settings/rowPattern.test.ts`
+enforces the checkable parts; its allow-lists name the components not yet
+converted and only ever shrink.
+
+- **Label left, control right**, on one line. On a narrow screen the control
+  drops under the label, for every row alike.
+- **One muted help line.** Anything longer goes behind an ⓘ (`RowInfo`) or a
+  "Learn more" link, not into the row.
+- **Booleans are a `Switch`.** Never a `Checkbox` or a `Toggle` for an on/off
+  setting.
+- **Four choices or fewer: `SegmentedControl`. More: `Select`.** A select sits
+  in the control column; it never spans the row under the label on a wide
+  screen.
+- **A list of like items is a list of rows**, one `SettingRow` per item (one
+  per panel, one per machine), each with its own switch.
+- **A complex editor is a summary row**: the current state in the help line and
+  an "Edit →" button opening a sheet or sub-page. No inline tables, no
+  card-in-card.
+- **Pages stay short.** A settings page fits in three phone screens (390px
+  wide). One that does not is split, or its editors move behind summary rows.
+
 ## Z-scale and the top layer
 
 - We keep a z-index scale in `variables.css` (`--z-header/nav: 50`,

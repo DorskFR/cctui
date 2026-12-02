@@ -1,10 +1,11 @@
 <script lang="ts">
-	import { Button, SegmentedControl, Select, Switch, Text } from '@dorsk/tsumikit';
+	import { Button, SegmentedControl, Switch } from '@dorsk/tsumikit';
 	import type { SegmentOption } from '@dorsk/tsumikit';
 	import SettingGroup from '#lib/components/molecules/SettingGroup.svelte';
 	import SettingRow from '#lib/components/molecules/SettingRow.svelte';
 	import SettingSection from '#lib/components/molecules/SettingSection.svelte';
 	import MonitoringGroup from './MonitoringGroup.svelte';
+	import RowInfo from './RowInfo.svelte';
 	import {
 		settings,
 		type NavPosition,
@@ -52,6 +53,16 @@
 		{ value: 'right', label: m.settings_spawn_dock_side_right() }
 	];
 	const sideOff = sideOptions.map((o) => ({ ...o, disabled: true }));
+	const navOptions: SegmentOption[] = [
+		{ value: 'top', label: m.settings_nav_position_top() },
+		{ value: 'bottom', label: m.settings_nav_position_bottom() }
+	];
+	const widthOptions: SegmentOption[] = [
+		{ value: 'default', label: m.settings_list_width_default() },
+		{ value: 'wide', label: m.settings_list_width_wide() },
+		{ value: 'ultra', label: m.settings_list_width_ultra() },
+		{ value: 'full', label: m.settings_list_width_full() }
+	];
 	const densityOptions: SegmentOption[] = [
 		{ value: 'normal', label: m.settings_row_density_normal() },
 		{ value: 'compact', label: m.settings_row_density_compact() }
@@ -60,30 +71,21 @@
 
 <SettingSection id="layout" icon="▦" title={m.settings_sec_layout()}>
 	<SettingGroup>
-		<SettingRow label={m.settings_nav_position_label()} help={m.settings_nav_position_help()}>
-			<Select
-				value={settings.nav}
-				style="width:100%"
-				onchange={(e) => settings.setNav((e.currentTarget as HTMLSelectElement).value as NavPosition)}
-			>
-				<option value="top">{m.settings_nav_position_top()}</option>
-				<option value="bottom">{m.settings_nav_position_bottom()}</option>
-			</Select>
+		<SettingRow label={m.settings_nav_position_label()} help={m.settings_nav_position_help()} selfLabelled>
+			<SegmentedControl
+				options={navOptions}
+				label={m.settings_nav_position_label()}
+				control
+				bind:value={() => settings.nav, (v) => settings.setNav(v as NavPosition)}
+			/>
 		</SettingRow>
-		<SettingRow label={m.settings_list_width_label()} help={m.settings_list_width_help()}>
-			<Select
-				value={sl.width}
-				style="width:100%"
-				onchange={(e) =>
-					settings.setSessionList({
-						width: (e.currentTarget as HTMLSelectElement).value as typeof sl.width
-					})}
-			>
-				<option value="default">{m.settings_list_width_default()}</option>
-				<option value="wide">{m.settings_list_width_wide()}</option>
-				<option value="ultra">{m.settings_list_width_ultra()}</option>
-				<option value="full">{m.settings_list_width_full()}</option>
-			</Select>
+		<SettingRow label={m.settings_list_width_label()} help={m.settings_list_width_help()} selfLabelled>
+			<SegmentedControl
+				options={widthOptions}
+				label={m.settings_list_width_label()}
+				control
+				bind:value={() => sl.width, (v) => settings.setSessionList({ width: v as typeof sl.width })}
+			/>
 		</SettingRow>
 		<SettingRow label={m.settings_account_names_label()} help={m.settings_account_names_help()}>
 			<Switch
@@ -91,72 +93,53 @@
 				label={m.settings_account_names_label()}
 			/>
 		</SettingRow>
-		<SettingRow label={m.settings_row_density_label()} help={m.settings_row_density_help()}>
+		<SettingRow label={m.settings_row_density_label()} help={m.settings_row_density_help()} selfLabelled>
 			<SegmentedControl
 				options={densityOptions}
+				label={m.settings_row_density_label()}
+				control
 				bind:value={() => sl.density, (v) => settings.setSessionList({ density: v as typeof sl.density })}
 			/>
 		</SettingRow>
 	</SettingGroup>
 
 	<SettingGroup title={m.settings_panels_title()}>
-		<SettingRow
-			label={m.settings_panels_label()}
-			help={m.settings_panels_help()}
-			wide
-			selfLabelled
-			journey="setting"
-			journeyKey="conversation-dock"
-		>
-			<table class="panels" data-testid="settings-panels">
-				<thead>
-					<tr>
-						<th><Text size="xs" tone="faint">{m.settings_panels_col_panel()}</Text></th>
-						<th><Text size="xs" tone="faint">{m.settings_panels_col_visible()}</Text></th>
-						<th><Text size="xs" tone="faint">{m.settings_spawn_dock_side_label()}</Text></th>
-						<th><Text size="xs" tone="faint">{m.settings_panels_col_width()}</Text></th>
-					</tr>
-				</thead>
-				<tbody>
-					{#each panels as p (p.key)}
-						<tr data-panel={p.key}>
-							<td title={p.help}><Text size="sm">{p.label}</Text></td>
-							<td>
-								<Switch
-									bind:checked={() => p.dock.enabled, (v) => p.set({ enabled: v })}
-									label={m.settings_panels_visible_named({ panel: p.label })}
-								/>
-							</td>
-							<td>
-								<SegmentedControl
-									options={p.dock.enabled ? sideOptions : sideOff}
-									label={m.settings_panels_side_named({ panel: p.label })}
-									control
-									bind:value={() => p.dock.side, (v) => p.set({ side: v as SpawnDockSide })}
-								/>
-							</td>
-							<td>
-								<span class="width">
-									<Text size="sm" numeric tone="faint">
-										{p.dock.width ? `${p.dock.width}px` : m.settings_panels_width_default()}
-									</Text>
-									{#if p.dock.width}
-										<Button
-											size="sm"
-											variant="ghost"
-											aria-label={m.settings_panels_width_reset_named({ panel: p.label })}
-											onclick={() => p.set({ width: undefined })}
-										>
-											{m.settings_reset()}
-										</Button>
-									{/if}
-								</span>
-							</td>
-						</tr>
-					{/each}
-				</tbody>
-			</table>
-		</SettingRow>
+		{#each panels as p (p.key)}
+			{#snippet panelHelp()}
+				{p.dock.width ? `${p.dock.width}px` : m.settings_panels_width_default()}
+				<RowInfo text={p.help} />
+			{/snippet}
+			<SettingRow
+				label={p.label}
+				helpSlot={panelHelp}
+				selfLabelled
+				journey={p.key === 'conversation' ? 'setting' : undefined}
+				journeyKey={p.key === 'conversation' ? 'conversation-dock' : undefined}
+			>
+				<span class="panel" data-panel={p.key}>
+					{#if p.dock.width}
+						<Button
+							size="sm"
+							variant="ghost"
+							aria-label={m.settings_panels_width_reset_named({ panel: p.label })}
+							onclick={() => p.set({ width: undefined })}
+						>
+							{m.settings_reset()}
+						</Button>
+					{/if}
+					<SegmentedControl
+						options={p.dock.enabled ? sideOptions : sideOff}
+						label={m.settings_panels_side_named({ panel: p.label })}
+						control
+						bind:value={() => p.dock.side, (v) => p.set({ side: v as SpawnDockSide })}
+					/>
+					<Switch
+						bind:checked={() => p.dock.enabled, (v) => p.set({ enabled: v })}
+						label={m.settings_panels_visible_named({ panel: p.label })}
+					/>
+				</span>
+			</SettingRow>
+		{/each}
 		<SettingRow label={m.settings_spawn_dock_fold_label()} help={m.settings_spawn_dock_fold_help()}>
 			<Switch
 				bind:checked={() => settings.spawnDock.foldOnChat !== false, (v) => settings.setSpawnDock({ foldOnChat: v })}
@@ -171,22 +154,11 @@
 </SettingSection>
 
 <style>
-	.panels {
-		width: 100%;
-		border-collapse: collapse;
-	}
-	.panels th,
-	.panels td {
-		padding: var(--sp-1) var(--sp-2);
-		text-align: left;
-		vertical-align: middle;
-	}
-	.panels tbody tr {
-		border-top: 1px solid var(--border);
-	}
-	.width {
+	.panel {
 		display: inline-flex;
 		align-items: center;
+		justify-content: flex-end;
+		flex-wrap: wrap;
 		gap: var(--sp-2);
 	}
 </style>

@@ -2,7 +2,7 @@
 	import type { Snippet } from 'svelte';
 	import type { AccountPoolView } from '@bindings/AccountPoolView';
 	import type { PoolUsageView } from '@bindings/PoolUsageView';
-	import type { OAuthAccount } from '#lib/queries/index.ts';
+	import type { AccountUsageEntry, OAuthAccount } from '#lib/queries/index.ts';
 	import { Fieldset, IconButton, Text } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
 	import { ACCOUNT_DRAG_MIME, acceptsDrop } from './pools.logic';
@@ -13,6 +13,7 @@
 		pool,
 		accounts,
 		usage = null,
+		accountUsage = null,
 		ownerName = null,
 		onedit,
 		ondrop,
@@ -24,6 +25,8 @@
 		/** The pool's aggregate usage, fetched once by the board; null while
 		 *  loading or when the server has nothing for this pool. */
 		usage?: PoolUsageView | null;
+		/** Every account's usage rows, for the members' claimable resets. */
+		accountUsage?: AccountUsageEntry[] | null;
 		/** Shown to admins, who see everyone's pools. */
 		ownerName?: string | null;
 		onedit?: () => void;
@@ -90,7 +93,7 @@
 	<div class="content" class:with-usage={usage !== null}>
 		{#if usage}
 			<div class="gauges">
-				<PoolUsageGauges {usage} />
+				<PoolUsageGauges {usage} {accountUsage} />
 			</div>
 		{/if}
 		<div class="members">

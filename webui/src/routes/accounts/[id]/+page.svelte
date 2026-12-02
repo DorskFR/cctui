@@ -1,35 +1,31 @@
 <script lang="ts">
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
-	import {
-		useAccounts,
-		useAccountActions,
-		useMe,
-		useUsers,
-		type AccountProvider
-	} from '#lib/queries/index.ts';
+	import { useAccounts, useAccountActions, useMe, useUsers } from '#lib/queries/index.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { hasFeature } from '#lib/features.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
-	import { tick } from 'svelte';
-	import { Breadcrumb, ConfirmModal, Text } from '@dorsk/tsumikit';
-	import PageHead from '#lib/components/molecules/PageHead.svelte';
+	import { Breadcrumb, Button, ConfirmModal, Text } from '@dorsk/tsumikit';
+	import SettingGroup from '#lib/components/molecules/SettingGroup.svelte';
 	import AccountEditorModal from '#lib/components/organisms/accounts/AccountEditorModal.svelte';
-	import { availableKinds, ownsAccount } from '#lib/components/organisms/accounts/account-editor.logic.ts';
+	import {
+		availableKinds,
+		canEditProvider,
+		ownsAccount
+	} from '#lib/components/organisms/accounts/account-editor.logic.ts';
 	import {
 		ACCOUNTS_HREF,
-		accountHref,
-		editableProviders,
-		pageParam,
-		pickProvider
+		accountCrumbs
 	} from '#lib/components/organisms/accounts/account-page/account-nav.logic.ts';
+	import type { SettingsTarget } from '#lib/components/organisms/accounts/account-page/summary.logic.ts';
+	import AccountHeader from '#lib/components/organisms/accounts/account-page/AccountHeader.svelte';
+	import AccountSettingsSummary from '#lib/components/organisms/accounts/account-page/AccountSettingsSummary.svelte';
+	import ProviderRow from '#lib/components/organisms/accounts/account-page/ProviderRow.svelte';
 	import IdentitySection from '#lib/components/organisms/accounts/account-page/IdentitySection.svelte';
 	import EnvSection from '#lib/components/organisms/accounts/account-page/EnvSection.svelte';
-	import ProvidersSection from '#lib/components/organisms/accounts/account-page/ProvidersSection.svelte';
 	import ToolPolicySection from '#lib/components/organisms/accounts/account-page/ToolPolicySection.svelte';
 	import ServiceTokensSection from '#lib/components/organisms/accounts/account-page/ServiceTokensSection.svelte';
 	import DangerSection from '#lib/components/organisms/accounts/account-page/DangerSection.svelte';
-	import ProviderSettingsSection from '#lib/components/organisms/accounts/account-page/ProviderSettingsSection.svelte';
 
 	const accounts = useAccounts();
 	const actions = useAccountActions();
@@ -46,104 +42,69 @@
 	const managed = $derived(
 		!!account && account.providers.length > 0 && account.providers.every((p) => p.managed)
 	);
-
-	const guard = (p: Promise<unknown>) => p.catch((e: Error) => toasts.error(e.message));
-
-	const editable = $derived(account ? editableProviders(account, managed) : []);
-	const requested = $derived(page.url.searchParams.get('provider'));
-	const selected = $derived(pickProvider(editable, requested));
-	const landingPage = $derived(pageParam(page.url.searchParams.get('page')));
+	const crumbs = $derived(
+		accountCrumbs(id, { accounts: m.accounts_title(), account: account?.name ?? m.common_loading() })
+	);
 
 	let editor = $state<AccountEditorModal>();
-
-	async function revealSettings() {
-		await tick();
-		document.getElementById('provider-settings')?.scrollIntoView({ block: 'start' });
-	}
-
-	function selectProvider(p: AccountProvider, reveal = false) {
-		if (!account) return;
-		goto(accountHref(account.id, p.id), { replace: true, reset: false });
-		if (reveal) revealSettings();
-	}
-
-	function dropSelection() {
-		if (account) goto(accountHref(account.id), { replace: true, reset: false });
-	}
-
-	let revealed = false;
-	$effect(() => {
-		if (revealed || !requested || !selected) return;
-		revealed = true;
-		revealSettings();
-	});
-
-	function removeProvider(p: AccountProvider) {
-		if (!account || !owned) return Promise.resolve();
-		return actions.removeProvider(account.id, p.id).then(() => {
-			toasts.ok(m.accounts_provider_removed());
-			dropSelection();
-		});
-	}
+	let editingIdentity = $state(false);
+	let openSection = $state<SettingsTarget | null>(null);
 
 	let confirmingDelete = $state(false);
 	function removeAccount() {
 		if (!account || !owned) return;
-		guard(
-			actions.remove(account.id).then(() => {
+		actions
+			.remove(account.id)
+			.then(() => {
 				toasts.ok(m.accounts_deleted());
 				goto(ACCOUNTS_HREF);
 			})
-		);
+			.catch((e: Error) => toasts.error(e.message));
 	}
 </script>
 
 <div class="page">
-	<Breadcrumb
-		items={[
-			{ label: m.accounts_title(), href: ACCOUNTS_HREF },
-			{ label: account?.name ?? m.common_loading() }
-		]}
-	/>
+	<Breadcrumb items={crumbs} />
 
 	{#if account}
-		<PageHead title={account.name} />
+		<AccountHeader {account} {owner} {owned} bind:editing={editingIdentity} />
 
-		<div class="sections">
+		{#if owned && editingIdentity}
 			<IdentitySection {account} {owner} {owned} />
-			<ProvidersSection
-				{account}
-				{managed}
-				{owned}
-				canAddProvider={!managed && owned && availableKinds(account).length > 0}
-				onadd={() => editor?.openAddProvider(account)}
-				onedit={(p) => selectProvider(p, true)}
-				onreauth={(p) => editor?.reauth(account, p)}
-			/>
-			{#if selected}
-				<ProviderSettingsSection
-					{account}
-					providers={editable}
-					{selected}
-					accounts={rows}
-					initialPage={landingPage}
-					{owned}
-					onselect={(p) => selectProvider(p)}
-					onmoved={dropSelection}
-					onremove={removeProvider}
-				/>
+		{/if}
+
+		<SettingGroup title={m.account_section_providers()}>
+			<div data-usage-group>
+				{#each account.providers as p (p.id)}
+					<ProviderRow
+						provider={p}
+						canManage={canEditProvider(p, owned) && !managed}
+						onreauth={() => editor?.reauth(account, p)}
+					/>
+				{:else}
+					<div class="empty"><Text tone="faint" size="sm">{m.accounts_no_credentials()}</Text></div>
+				{/each}
+			</div>
+			{#if !managed && owned && availableKinds(account).length > 0}
+				<div class="add">
+					<Button size="sm" variant="link" onclick={() => editor?.openAddProvider(account)}>
+						{m.accounts_add_provider()}
+					</Button>
+				</div>
 			{/if}
-			{#if owned}
+		</SettingGroup>
+
+		{#if owned}
+			<AccountSettingsSummary {account} {managed} bind:open={openSection} />
+			{#if openSection === 'env'}
 				<EnvSection {account} />
-				{#if !managed}
-					<ToolPolicySection {account} />
-					{#if hasFeature('service_tokens')}
-						<ServiceTokensSection {account} />
-					{/if}
-				{/if}
-				<DangerSection {account} disabled={managed} ondelete={() => (confirmingDelete = true)} />
+			{:else if openSection === 'guard' && !managed}
+				<ToolPolicySection {account} />
+			{:else if openSection === 'tokens' && !managed && hasFeature('service_tokens')}
+				<ServiceTokensSection {account} />
 			{/if}
-		</div>
+			<DangerSection {account} disabled={managed} ondelete={() => (confirmingDelete = true)} />
+		{/if}
 	{:else if accounts.isLoading}
 		<Text tone="faint">{m.common_loading()}</Text>
 	{:else}
@@ -169,11 +130,13 @@
 	.page {
 		display: flex;
 		flex-direction: column;
-		gap: var(--sp-3);
-	}
-	.sections {
-		display: flex;
-		flex-direction: column;
 		gap: var(--sp-4);
+	}
+	.empty,
+	.add {
+		padding: var(--sp-3) var(--sp-4);
+	}
+	.add {
+		border-top: 1px solid var(--border);
 	}
 </style>

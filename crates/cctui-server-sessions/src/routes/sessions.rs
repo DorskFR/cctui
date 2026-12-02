@@ -1372,6 +1372,8 @@ struct TermBinds {
     word: Option<usize>,
     /// Longest run of word characters, what a trigram can come from.
     word_run: usize,
+    /// The term again, for the junction index, when it spans a word junction.
+    junction: Option<usize>,
 }
 
 impl TermBinds {
@@ -1386,7 +1388,7 @@ impl TermBinds {
             .map(|w| w.chars().count())
             .max()
             .unwrap_or(0);
-        Self { like, word, word_run }
+        Self { like, word, word_run, junction: None }
     }
 
     fn test(self, col: &str) -> String {
@@ -1560,18 +1562,21 @@ fn filter_text(field: &str, value: &str) -> String {
 struct Compiler {
     params: Vec<SqlParam>,
     hoisted: Option<Vec<TermBinds>>,
+    /// Whether hoisted phrases may read the chunks through their junctions.
+    junctions: bool,
 }
 
 impl Compiler {
     fn text_leaf(&mut self, term: &str, anchor: Anchor) -> String {
-        let t = TermBinds::bind(
-            &mut self.params,
-            &cctui_server_kernel::search_text::fold(term),
-            anchor,
-        );
-        let Some(hoisted) = self.hoisted.as_mut() else {
+        let folded = cctui_server_kernel::search_text::fold(term);
+        let mut t = TermBinds::bind(&mut self.params, &folded, anchor);
+        if self.hoisted.is_none() {
             return free_text_predicate(t);
-        };
+        }
+        if self.junctions && spans_sure_junction(&folded) {
+            t.junction = Some(ph_text(&mut self.params, folded));
+        }
+        let hoisted = self.hoisted.get_or_insert_default();
         hoisted.push(t);
         format!(
             "(({}) OR ({}) OR ({}) OR s.id IN (SELECT session_id FROM hit_{}))",
@@ -1583,15 +1588,35 @@ impl Compiler {
     }
 }
 
+/// Whether `search_phrase_junctions` finds a key in `term`: two adjacent words
+/// whose ends the match cannot cut short of three characters.
+fn spans_sure_junction(term: &str) -> bool {
+    let words: Vec<usize> = term.to_lowercase().split(' ').map(|w| w.chars().count()).collect();
+    let last = words.len() - 1;
+    (0..last).any(|j| (j > 0 || words[0] >= 3) && (j + 1 < last || words[last] >= 3))
+}
+
 /// `WITH` items for a hoisting [`Compiler`]'s leaves: the sessions holding a
-/// chunk that matches each, found through the chunk trigram index.
+/// chunk that matches each, found through the chunk trigram index, or for a
+/// phrase through its word junctions, whose few rare keys cost far less than
+/// the trigram lists of its common words. `OFFSET 0` keeps the trigram index
+/// out of the junction lookup.
 fn hoisted_ctes(hoisted: &[TermBinds]) -> String {
     let items: Vec<String> = (1..)
         .zip(hoisted)
         .map(|(k, t)| {
+            let chunks = t.junction.map_or_else(
+                || "search_chunks c".to_owned(),
+                |j| {
+                    format!(
+                        "(SELECT session_id, body FROM search_chunks \
+                          WHERE search_junctions(body) @> search_phrase_junctions(${j}) \
+                          OFFSET 0) c"
+                    )
+                },
+            );
             format!(
-                "hit_{k} AS MATERIALIZED (SELECT DISTINCT c.session_id FROM search_chunks c \
-                 WHERE {})",
+                "hit_{k} AS MATERIALIZED (SELECT DISTINCT c.session_id FROM {chunks} WHERE {})",
                 t.test("c.body")
             )
         })
@@ -1645,7 +1670,7 @@ fn compile_filter(filter: &cctui_query::Filter, c: &mut Compiler) -> String {
 /// predicates / join-EXISTS, free text takes the `pg_trgm` path, and the
 /// boolean/negation structure maps straight to `AND`/`OR`/`NOT`.
 pub fn compile_node(node: &cctui_query::Node, params: &mut Vec<SqlParam>) -> String {
-    let mut c = Compiler { params: std::mem::take(params), hoisted: None };
+    let mut c = Compiler { params: std::mem::take(params), hoisted: None, junctions: false };
     let sql = compile_node_at(node, &mut c, 0);
     *params = c.params;
     sql
@@ -1862,17 +1887,20 @@ pub async fn search_sessions<S: SessionsContext>(
     let mut with_ts: Vec<(DateTime<Utc>, SessionListItem)> =
         found.rows.into_iter().map(|row| (row.registered_at, db_list_item(row))).collect();
     screen_hidden(&state, &ctx, &mut with_ts).await?;
-    let mut sessions = enrich_and_sort(&state, Some(ctx.user_id), with_ts).await?;
 
-    // Attach a transcript snippet per session, windowed around the keyword.
     // Sessions matched only by id/name/dir have no transcript hit and keep
     // `match_snippet = None`.
     let terms = Terms::of_query(&root);
-    let ids: Vec<String> = sessions.iter().map(|s| s.id.clone()).collect();
-    if !browse && !ids.is_empty() && !terms.is_empty() {
-        let snippet_rows = fetch_snippets(state.pool(), &ids, &terms).await?;
-        attach_transcript_hits(&mut sessions, snippet_rows, &terms.anchored_needles());
-    }
+    let ids: Vec<String> = with_ts.iter().map(|(_, s)| s.id.clone()).collect();
+    let snippets = async {
+        if browse || ids.is_empty() || terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        fetch_snippets(state.pool(), &ids, &terms).await.map_err(AppError::from)
+    };
+    let (mut sessions, snippet_rows) =
+        tokio::try_join!(enrich_and_sort(&state, Some(ctx.user_id), with_ts), snippets)?;
+    attach_transcript_hits(&mut sessions, snippet_rows, &terms.anchored_needles());
 
     let parents = fetch_parent_stubs(state.pool(), &missing_parent_ids(&sessions), uid).await?;
     Ok(Json(SessionListResponse {
@@ -2203,7 +2231,7 @@ pub async fn search_matches(
     let (scan_racer, index_racer) = (Racer::default(), Racer::default());
     let mut scan =
         Box::pin(window_scan(pool, root, live_ids, page, started + SEARCH_BUDGET, &scan_racer));
-    let query = IndexQuery::compile(root);
+    let query = IndexQuery::for_pool(pool, root).await;
     let (found, loser) = if query.indexable() {
         let mut index = Box::pin(query.run(pool, live_ids, page, SEARCH_BUDGET, &index_racer));
         let raced = tokio::select! {
@@ -2248,6 +2276,26 @@ pub async fn search_matches(
     Ok(found)
 }
 
+static JUNCTIONS_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether `idx_search_chunks_junctions` is valid; remembered once it is.
+pub async fn junctions_ready(pool: &sqlx::PgPool) -> bool {
+    use std::sync::atomic::Ordering;
+    if JUNCTIONS_READY.load(Ordering::Relaxed) {
+        return true;
+    }
+    let ready = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM pg_index \
+          WHERE indexrelid = to_regclass('public.idx_search_chunks_junctions') \
+            AND indisvalid AND indisready)",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap_or(false);
+    JUNCTIONS_READY.store(ready, Ordering::Relaxed);
+    ready
+}
+
 /// A term shorter than this has no trigram to narrow the chunk index by.
 const MIN_TRIGRAM_CHARS: usize = 3;
 
@@ -2259,10 +2307,24 @@ struct IndexQuery {
 }
 
 impl IndexQuery {
-    fn compile(root: &cctui_query::Node) -> Self {
-        let mut c = Compiler { params: Vec::new(), hoisted: Some(Vec::new()) };
+    fn compile(root: &cctui_query::Node, junctions: bool) -> Self {
+        let mut c = Compiler { params: Vec::new(), hoisted: Some(Vec::new()), junctions };
         let where_sql = compile_node_at(root, &mut c, 0);
         Self { where_sql, params: c.params, terms: c.hoisted.unwrap_or_default() }
+    }
+
+    /// Phrases go through their junctions only once that index is valid: a
+    /// populated database builds it out of band.
+    async fn for_pool(pool: &sqlx::PgPool, root: &cctui_query::Node) -> Self {
+        let query = Self::compile(root, true);
+        if query.terms.iter().any(|t| t.junction.is_some()) && !junctions_ready(pool).await {
+            return Self::compile(root, false);
+        }
+        query
+    }
+
+    fn sql(&self, live_only: bool, page: &SearchPage) -> String {
+        index_sql(&hoisted_ctes(&self.terms), &self.where_sql, self.params.len(), live_only, page)
     }
 
     fn indexable(&self) -> bool {
@@ -2278,13 +2340,7 @@ impl IndexQuery {
         timeout: std::time::Duration,
         racer: &Racer,
     ) -> Result<Option<FoundPage>, AppError> {
-        let sql = index_sql(
-            &hoisted_ctes(&self.terms),
-            &self.where_sql,
-            self.params.len(),
-            live_ids.is_some(),
-            page,
-        );
+        let sql = self.sql(live_ids.is_some(), page);
         let mut q = sqlx::query(sqlx::AssertSqlSafe(sql));
         for p in &self.params {
             q = match p {
@@ -2313,6 +2369,18 @@ impl IndexQuery {
     }
 }
 
+/// The chunk-index statement of `root` and the binds of its query, which
+/// [`index_sql`]'s page binds follow.
+#[must_use]
+pub fn index_statement(
+    root: &cctui_query::Node,
+    live_only: bool,
+    page: &SearchPage,
+) -> (String, Vec<SqlParam>) {
+    let query = IndexQuery::compile(root, true);
+    (query.sql(live_only, page), query.params)
+}
+
 /// The chunk-index page alone; `None` when a term is too short for the
 /// trigram index or the statement outlives [`SEARCH_BUDGET`].
 pub async fn index_matches(
@@ -2321,7 +2389,7 @@ pub async fn index_matches(
     live_ids: Option<&[String]>,
     page: &SearchPage,
 ) -> Result<Option<FoundPage>, AppError> {
-    let query = IndexQuery::compile(root);
+    let query = IndexQuery::for_pool(pool, root).await;
     if !query.indexable() {
         return Ok(None);
     }
@@ -7620,6 +7688,58 @@ mod tests {
         assert!(sql.contains("OFFSET 0) c WHERE c.body ILIKE $1)"), "{sql}");
         assert!(sql.contains("OFFSET 0) c WHERE c.body ILIKE $2 AND c.body ~* $3)"), "{sql}");
         assert!(!sql.contains("(SELECT s.id) AND c.body"), "text test reaches the index: {sql}");
+    }
+
+    #[test]
+    fn a_junction_needs_both_end_words_whole_or_three_characters_long() {
+        for term in ["context pack", "pull request now", "out of it", "Été pré"] {
+            assert!(super::spans_sure_junction(term), "{term}");
+        }
+        for term in ["context", "xt pack", "pull re", "ab cd", "", "a b"] {
+            assert!(!super::spans_sure_junction(term), "{term}");
+        }
+    }
+
+    #[test]
+    fn only_phrases_reach_the_chunks_through_their_junctions() {
+        let page = super::SearchPage {
+            limit: 10,
+            offset: 0,
+            cursor: None,
+            uid: None,
+            exclude_dispatched: false,
+        };
+        let root = cctui_query::parse("\"context pack\" migration");
+        let (sql, params) = super::index_statement(&root, false, &page);
+        assert_eq!(params.len(), 4, "{sql}");
+        assert!(
+            sql.contains(
+                "hit_1 AS MATERIALIZED (SELECT DISTINCT c.session_id FROM (SELECT session_id, body \
+                 FROM search_chunks WHERE search_junctions(body) @> search_phrase_junctions($2) \
+                 OFFSET 0) c WHERE c.body ILIKE $1)"
+            ),
+            "{sql}"
+        );
+        assert!(
+            sql.contains(
+                "hit_2 AS MATERIALIZED (SELECT DISTINCT c.session_id FROM search_chunks c \
+                 WHERE c.body ILIKE $3 AND c.body ~* $4)"
+            ),
+            "{sql}"
+        );
+        assert!(matches!(&params[1], super::SqlParam::Text(t) if t == "context pack"));
+
+        let trigrams = super::IndexQuery::compile(&root, false);
+        assert_eq!(trigrams.params.len(), 3);
+        let sql = trigrams.sql(false, &page);
+        assert!(!sql.contains("junctions"), "{sql}");
+        assert!(
+            sql.contains(
+                "hit_1 AS MATERIALIZED (SELECT DISTINCT c.session_id FROM search_chunks c \
+                          WHERE c.body ILIKE $1)"
+            ),
+            "{sql}"
+        );
     }
 
     /// The persisted posture reaches the sessions payload and the

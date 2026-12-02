@@ -21,7 +21,7 @@ export type ServerEvent = { "type": "stream", session_id: string, data: AgentEve
 /**
  * Assistant text preceding the question in the same turn.
  */
-preamble?: string | null, } | { "type": "ask_resolved", session_id: string, } | { "type": "plan_request", session_id: string, plan: string, preamble?: string | null, } | { "type": "plan_resolved", session_id: string, } | { "type": "prompts_replayed", session_id: string, } | { "type": "command_result", command_id: string, ok: boolean, error?: string | null, 
+preamble?: string | null, } | { "type": "ask_resolved", session_id: string, } | { "type": "plan_request", session_id: string, plan: string, preamble?: string | null, } | { "type": "plan_resolved", session_id: string, } | { "type": "prompts_replayed", session_id: string, } | { "type": "prompts_synced", } | { "type": "command_result", command_id: string, ok: boolean, error?: string | null, 
 /**
  * Scopes delivery to the session owner.
  */

@@ -45,14 +45,14 @@ afterEach(() => {
 });
 
 function render(props: Record<string, unknown>) {
-	const onselect = vi.fn();
+	const onpage = vi.fn();
 	const onmoved = vi.fn();
 	comp = mount(ProviderSettingsSection, {
 		target: document.body,
-		props: { account, providers: [claude, codex], selected: claude, owned: true, onselect, onmoved, ...props }
+		props: { account, selected: claude, owned: true, onpage, onmoved, ...props }
 	});
 	flushSync();
-	return { onselect, onmoved };
+	return { onpage, onmoved };
 }
 
 const tabs = () => [...document.querySelectorAll<HTMLElement>('[role="tab"]')];
@@ -70,17 +70,17 @@ describe('ProviderSettingsSection', () => {
 		expect(document.querySelector('dialog[open]')).toBeNull();
 	});
 
-	it('offers one tab per editable provider and selects through onselect', () => {
-		const { onselect } = render({});
-		expect(tabs()).toHaveLength(2);
-		tabs()[1].click();
-		flushSync();
-		expect(onselect).toHaveBeenCalledWith(codex);
+	it('offers no switch to the other provider of the account', () => {
+		render({});
+		expect(tabs()).toHaveLength(0);
+		expect(document.body.textContent).not.toContain('Codex');
 	});
 
-	it('shows no tabs when the account has a single editable provider', () => {
-		render({ providers: [claude] });
-		expect(tabs()).toHaveLength(0);
+	it('reports the picked section so the page can put it in the URL', () => {
+		const { onpage } = render({});
+		[...document.querySelectorAll('button')].find((b) => b.textContent?.includes('Aliases'))?.click();
+		flushSync();
+		expect(onpage).toHaveBeenCalledWith('aliases');
 	});
 
 	it('opens on Limits by default', () => {

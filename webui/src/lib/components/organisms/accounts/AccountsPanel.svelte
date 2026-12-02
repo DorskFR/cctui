@@ -16,7 +16,7 @@
 	import AccountsBoard from './AccountsBoard.svelte';
 	import AccountEditorModal from './AccountEditorModal.svelte';
 	import { availableKinds, ownsAccount } from './account-editor.logic';
-	import { accountHref } from './account-page/account-nav.logic';
+	import { accountHref, providerHref } from './account-page/account-nav.logic';
 	import { Button, ConfirmModal } from '@dorsk/tsumikit';
 	import PageHead from '#lib/components/molecules/PageHead.svelte';
 	import { m } from '#lib/paraglide/messages.js';
@@ -122,7 +122,7 @@
 				onedit={() => goto(accountHref(a.id))}
 				onremove={() => removeAccount(a)}
 				onaddprovider={() => editor?.openAddProvider(a)}
-				oneditprovider={(p) => goto(accountHref(a.id, p.id))}
+				oneditprovider={(p) => goto(providerHref(a.id, p.id))}
 				onreauthprovider={(p) => editor?.reauth(a, p)}
 			/>
 		{/snippet}

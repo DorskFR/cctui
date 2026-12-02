@@ -28,7 +28,7 @@ import {
 function tree(): HTMLElement {
 	const root = document.createElement('div');
 	root.innerHTML = `
-		<div data-settings-page="interface">
+		<div data-settings-page="appearance">
 			<section data-setting-section>
 				<div data-setting-group>
 					<div data-setting-row>Theme</div>
@@ -72,13 +72,15 @@ describe('applySettingsFilter', () => {
 });
 
 describe('page map', () => {
-	it('navigates exactly the five areas, then the admin-only Instance', () => {
+	it('navigates Appearance and Layout first, About last before the admin-only Instance', () => {
 		expect([...SETTINGS_PAGES]).toEqual([
-			'interface',
+			'appearance',
+			'layout',
 			'accounts',
 			'sessions',
 			'notifications',
 			'plugins',
+			'about',
 			'instance'
 		]);
 		expect(SETTINGS_PAGES[0]).toBe(DEFAULT_SETTINGS_PAGE);
@@ -100,17 +102,18 @@ describe('page map', () => {
 	it('groups every page under exactly one scope, Instance last', () => {
 		expect(SETTINGS_SCOPES.flatMap(pagesInScope)).toEqual([...SETTINGS_PAGES]);
 		expect(pagesInScope('instance')).toEqual(['instance']);
-		expect(settingsScope('interface')).toBe('you');
+		expect(settingsScope('appearance')).toBe('you');
+		expect(settingsScope('about')).toBe('you');
 		expect(settingsScope('instance')).toBe('instance');
 	});
 });
 
 describe('old settings URLs', () => {
 	const OLD_PAGES: Record<string, string> = {
-		appearance: '/settings/interface#theme',
-		monitoring: '/settings/interface#layout',
-		guides: '/settings/interface#help',
-		storage: '/settings/interface#help',
+		interface: '/settings/appearance#theme',
+		monitoring: '/settings/layout#layout',
+		guides: '/settings/about#help',
+		storage: '/settings/about#about',
 		security: '/settings/accounts#security',
 		macros: '/settings/sessions#launch',
 		execution: '/settings/sessions#launch',
@@ -141,9 +144,9 @@ describe('old settings URLs', () => {
 	});
 
 	it('sends an unknown slug to the first page', () => {
-		expect(settingsRedirect('nope')).toBe('/settings/interface');
-		expect(settingsRedirect('')).toBe('/settings/interface');
-		expect(settingsRedirect(undefined)).toBe('/settings/interface');
+		expect(settingsRedirect('nope')).toBe('/settings/appearance');
+		expect(settingsRedirect('')).toBe('/settings/appearance');
+		expect(settingsRedirect(undefined)).toBe('/settings/appearance');
 	});
 
 	it('prerenders every slug the route answers, redirects included', () => {
@@ -160,8 +163,12 @@ describe('old settings URLs', () => {
 describe('old /settings#anchor links', () => {
 	it.each([
 		['#passkeys', '/settings/accounts#security'],
-		['#Storage', '/settings/interface#help'],
-		['#version', '/settings/interface#help'],
+		['#Storage', '/settings/about#about'],
+		['#version', '/settings/about#about'],
+		['#diagnostics', '/settings/about#about'],
+		['#guides', '/settings/about#help'],
+		['#interface', '/settings/appearance#theme'],
+		['#language', '/settings/appearance#theme'],
 		['#passkey-sign-in', '/settings/instance#instance-general'],
 		['#self-update', '/settings/instance#instance-general'],
 		['#upstreams', '/settings/instance#instance-gateway'],
@@ -169,7 +176,7 @@ describe('old /settings#anchor links', () => {
 		['#redaction', '/settings/sessions#privacy'],
 		['#memory', '/settings/sessions#context'],
 		['#skills', '/settings/plugins'],
-		['#resources', '/settings/interface#layout'],
+		['#resources', '/settings/layout#layout'],
 		['#access', '/settings/instance#instance-users'],
 		['#keys', '/settings/instance#instance-users'],
 		['#machines', '/settings/instance#instance-users'],
@@ -185,9 +192,9 @@ describe('old /settings#anchor links', () => {
 	});
 
 	it('falls back to the first page', () => {
-		expect(hrefForHash('')).toBe('/settings/interface');
-		expect(hrefForHash(null)).toBe('/settings/interface');
-		expect(hrefForHash('#whatever')).toBe('/settings/interface');
+		expect(hrefForHash('')).toBe('/settings/appearance');
+		expect(hrefForHash(null)).toBe('/settings/appearance');
+		expect(hrefForHash('#whatever')).toBe('/settings/appearance');
 	});
 });
 
@@ -211,7 +218,7 @@ describe('fuzzyMatches', () => {
 	it('drives the tree filter word by word', () => {
 		const root = tree();
 		expect(applySettingsFilter(root, 'language interface')).toBe(1);
-		expect(firstMatchingRow(root, 'interface')?.textContent).toBe('Interface language');
+		expect(firstMatchingRow(root, 'appearance')?.textContent).toBe('Interface language');
 	});
 });
 
@@ -221,14 +228,14 @@ describe('cross-page search', () => {
 		expect(applySettingsFilter(root, 'passkeys')).toBe(1);
 		expect(firstMatchingPage(root)).toBe('accounts');
 		expect(firstMatchingRow(root, 'accounts')?.textContent).toBe('Passkeys');
-		expect(firstMatchingRow(root, 'interface')).toBeNull();
+		expect(firstMatchingRow(root, 'appearance')).toBeNull();
 	});
 
 	it('jumps to the first page in navigation order that still matches', () => {
 		const root = tree();
 		applySettingsFilter(root, 'e');
-		expect(firstMatchingPage(root)).toBe('interface');
-		expect(firstMatchingRow(root, 'interface')?.textContent).toBe('Theme');
+		expect(firstMatchingPage(root)).toBe('appearance');
+		expect(firstMatchingRow(root, 'appearance')?.textContent).toBe('Theme');
 	});
 
 	it('reports no page when nothing matches', () => {
@@ -241,7 +248,7 @@ describe('cross-page search', () => {
 		expect(normalizeForFilter('Réglages')).toBe('reglages');
 		const root = tree();
 		expect(applySettingsFilter(root, 'THEME')).toBe(1);
-		expect(firstMatchingPage(root)).toBe('interface');
+		expect(firstMatchingPage(root)).toBe('appearance');
 	});
 });
 
@@ -252,20 +259,24 @@ describe('settings pages by announced features and role', () => {
 
 	it('hides Instance from a non-admin', () => {
 		expect(availableSettingsPages(() => true, false)).toEqual([
-			'interface',
+			'appearance',
+			'layout',
 			'accounts',
 			'sessions',
 			'notifications',
-			'plugins'
+			'plugins',
+			'about'
 		]);
 	});
 
 	it('drops only the plugins page on a core server', () => {
 		expect(availableSettingsPages(() => false)).toEqual([
-			'interface',
+			'appearance',
+			'layout',
 			'accounts',
 			'sessions',
 			'notifications',
+			'about',
 			'instance'
 		]);
 	});

@@ -3,7 +3,12 @@
 	import type { Snippet } from 'svelte';
 	import type { AccountPoolView } from '@bindings/AccountPoolView';
 	import { errMessage } from '#lib/api.ts';
-	import { useAccountPoolActions, useAccountPoolsUsage, type OAuthAccount } from '#lib/queries/index.ts';
+	import {
+		useAccountPoolActions,
+		useAccountPoolsUsage,
+		useAllAccountsUsage,
+		type OAuthAccount
+	} from '#lib/queries/index.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { EmptyState } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
@@ -39,6 +44,7 @@
 	const poolsUsage = useAccountPoolsUsage(() => pools.length > 0);
 	const usageOf = (poolId: string) =>
 		poolsUsage.data?.find((u) => u.pool_id === poolId) ?? null;
+	const accountsUsage = useAllAccountsUsage(() => pools.length > 0);
 	const ownerName = (id: string) => owners.find((u) => u.id === id)?.name ?? null;
 
 	let editing = $state<AccountPoolView | null | undefined>(undefined);
@@ -96,6 +102,7 @@
 				pool={g.pool}
 				{accounts}
 				usage={usageOf(g.pool.id)}
+				accountUsage={accountsUsage.data ?? null}
 				ownerName={ownerName(g.pool.user_id)}
 				onedit={() => (editing = g.pool)}
 				ondrop={(id) => move(id, g.pool)}

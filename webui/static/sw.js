@@ -3,6 +3,10 @@ const RESOLVED_TITLE = 'Resolved';
 const SHELL_PREFIX = 'cctui-shell-';
 const SHELL_PATH = '/_app/immutable/';
 const VERSION_URL = '/_app/version.json';
+const SHARE_PATH = '/share';
+const SHARE_CACHE = 'cctui-share';
+const SHARE_STASH = '/__share/';
+const SHARE_FIELDS = ['title', 'text', 'url'];
 
 let shellName = null;
 let syncing = null;
@@ -111,6 +115,47 @@ async function fromShell(request) {
 	return res;
 }
 
+function isShare(request) {
+	if (request.method !== 'POST') return false;
+	const url = new URL(request.url);
+	return url.origin === self.location.origin && url.pathname === SHARE_PATH;
+}
+
+async function receiveShare(request) {
+	const target = new URL(SHARE_PATH, self.location.origin);
+	let form = null;
+	try {
+		form = await request.formData();
+	} catch {
+		return Response.redirect(target.href, 303);
+	}
+	for (const key of SHARE_FIELDS) {
+		const v = form.get(key);
+		if (typeof v === 'string' && v.trim()) target.searchParams.set(key, v);
+	}
+	const files = form.getAll('files').filter((f) => typeof f !== 'string' && f.size > 0);
+	if (files.length) {
+		const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+		await caches.delete(SHARE_CACHE);
+		const cache = await caches.open(SHARE_CACHE);
+		await Promise.all(
+			files.map((f, i) =>
+				cache.put(
+					new URL(`${SHARE_STASH}${id}/${i}`, self.location.origin).href,
+					new Response(f, {
+						headers: {
+							'content-type': f.type || 'application/octet-stream',
+							'x-share-name': encodeURIComponent(f.name || `shared-${i + 1}`)
+						}
+					})
+				)
+			)
+		);
+		target.searchParams.set('files', id);
+	}
+	return Response.redirect(target.href, 303);
+}
+
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', (event) =>
 	event.waitUntil(Promise.all([self.clients.claim(), startSync()]))
@@ -118,7 +163,8 @@ self.addEventListener('activate', (event) =>
 
 self.addEventListener('fetch', (event) => {
 	const { request } = event;
-	if (request.mode === 'navigate') event.waitUntil(startSync());
+	if (isShare(request)) event.respondWith(receiveShare(request));
+	else if (request.mode === 'navigate') event.waitUntil(startSync());
 	else if (isShellAsset(request)) event.respondWith(fromShell(request));
 });
 

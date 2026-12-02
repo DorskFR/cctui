@@ -410,6 +410,7 @@ mod tests {
             usage: None,
             seq: None,
             turn_id: None,
+            degraded: false,
         };
         let text = |meta, kind| event("hi", meta, kind);
         assert_eq!(signal_of(&text(false, None)), Some(Signal::Text("hi".into())));

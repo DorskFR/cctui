@@ -79,9 +79,11 @@ export class WsClient {
 		onOpen: () => {
 			const reconnect = this.opened;
 			this.opened = true;
+			this.prompts.beginSync();
+			if (reconnect) this.markListDirty();
 			for (const id of this.subscribed.keys()) {
 				this.prompts.beginReplay(id);
-				if (reconnect) this.catchUp.begin(id);
+				if (reconnect) this.catchUp.begin(id, false);
 				this.send({ type: 'subscribe', session_id: id });
 			}
 			// re-arm live-terminal watches so the daemon PTY stream resumes
@@ -183,6 +185,7 @@ export class WsClient {
 		} catch {
 			return;
 		}
+		if (msg.type === 'prompts_replayed') this.catchUp.attached(msg.session_id);
 		if (this.prompts.handleFrame(msg)) return;
 		switch (msg.type) {
 			case 'stream': {

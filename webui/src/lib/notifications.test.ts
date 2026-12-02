@@ -341,6 +341,14 @@ describe('notice targets', () => {
 		);
 	});
 
+	it("opens a limit reset notice on the credential's Limit resets page", () => {
+		const reset = (subject_id: string) =>
+			notice('n1', { kind: 'limit_reset', session_id: null, subject_kind: 'limit_reset', subject_id, actions: [] });
+		expect(noticeHref(reset('acc-1:prov-1'))).toBe('/accounts/acc-1/providers/prov-1/resets');
+		expect(toItem(reset('acc-1:prov-1')).href).toBe('/accounts/acc-1/providers/prov-1/resets');
+		expect(noticeHref(reset('acc-1'))).toBeUndefined();
+	});
+
 	it('offers no target, so no open affordance, when the notice has none', () => {
 		const bare = notice('n1', { session_id: null, kind: 'system_alert' });
 		expect(noticeHref(bare)).toBeUndefined();

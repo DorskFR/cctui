@@ -104,18 +104,21 @@ export function applySettingsFilter(root: ParentNode, query: string): number {
 }
 
 export const SETTINGS_PAGES = [
-	'interface',
+	'appearance',
+	'layout',
 	'accounts',
 	'sessions',
 	'notifications',
 	'plugins',
+	'about',
 	'instance'
 ] as const;
 
 export type SettingsPage = (typeof SETTINGS_PAGES)[number];
 
 export const SETTINGS_SECTIONS: Record<SettingsPage, readonly string[]> = {
-	interface: ['theme', 'layout', 'conversation-display', 'help'],
+	appearance: ['theme', 'conversation-display'],
+	layout: ['layout'],
 	accounts: ['profile', 'security', 'machines', 'provider-accounts'],
 	sessions: ['launch', 'conversation', 'context', 'privacy', 'automation'],
 	notifications: ['notifications', 'voice'],
@@ -128,7 +131,8 @@ export const SETTINGS_SECTIONS: Record<SettingsPage, readonly string[]> = {
 		'instance-gateway',
 		'instance-integrations',
 		'instance-plugins'
-	]
+	],
+	about: ['about', 'help']
 };
 
 export const EVENTS_PAGE = 'events';
@@ -153,7 +157,7 @@ export function availableSettingsPages(
 	});
 }
 
-export const DEFAULT_SETTINGS_PAGE: SettingsPage = 'interface';
+export const DEFAULT_SETTINGS_PAGE: SettingsPage = 'appearance';
 
 export const SETTINGS_SCOPES = ['you', 'instance'] as const;
 export type SettingsScope = (typeof SETTINGS_SCOPES)[number];
@@ -175,10 +179,10 @@ export function settingsHref(page: SettingsPage, section?: string): string {
 }
 
 export const LEGACY_PAGES: Record<string, string> = {
-	appearance: settingsHref('interface', 'theme'),
-	monitoring: settingsHref('interface', 'layout'),
-	guides: settingsHref('interface', 'help'),
-	storage: settingsHref('interface', 'help'),
+	interface: settingsHref('appearance', 'theme'),
+	monitoring: settingsHref('layout', 'layout'),
+	guides: settingsHref('about', 'help'),
+	storage: settingsHref('about', 'about'),
 	security: settingsHref('accounts', 'security'),
 	macros: settingsHref('sessions', 'launch'),
 	execution: settingsHref('sessions', 'launch'),
@@ -200,17 +204,18 @@ export function settingsRouteSlugs(): string[] {
 }
 
 const HASH_ALIASES: Record<string, string> = {
-	storage: settingsHref('interface', 'help'),
-	version: settingsHref('interface', 'help'),
-	'net-stats': settingsHref('interface', 'help'),
-	onboarding: settingsHref('interface', 'help'),
-	tour: settingsHref('interface', 'help'),
-	guides: settingsHref('interface', 'help'),
-	appearance: settingsHref('interface', 'theme'),
-	language: settingsHref('interface', 'theme'),
-	spawn: settingsHref('interface', 'layout'),
-	resources: settingsHref('interface', 'layout'),
-	monitoring: settingsHref('interface', 'layout'),
+	storage: settingsHref('about', 'about'),
+	version: settingsHref('about', 'about'),
+	'net-stats': settingsHref('about', 'about'),
+	diagnostics: settingsHref('about', 'about'),
+	onboarding: settingsHref('about', 'help'),
+	tour: settingsHref('about', 'help'),
+	guides: settingsHref('about', 'help'),
+	interface: settingsHref('appearance', 'theme'),
+	language: settingsHref('appearance', 'theme'),
+	spawn: settingsHref('layout', 'layout'),
+	resources: settingsHref('layout', 'layout'),
+	monitoring: settingsHref('layout', 'layout'),
 	passkeys: settingsHref('accounts', 'security'),
 	harness: settingsHref('sessions', 'launch'),
 	execution: settingsHref('sessions', 'launch'),

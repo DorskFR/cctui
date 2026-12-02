@@ -139,8 +139,7 @@ async fn process(pool: &PgPool, channels: &Channels, row: Due) {
     }
 }
 
-/// What a notice opens: its session at the message that raised it, else the
-/// failure record of a dispatch that never registered.
+/// What a notice opens: its session at the message that raised it, else its subject's page.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Target<'a> {
     pub session_id: Option<&'a str>,
@@ -163,6 +162,7 @@ impl Target<'_> {
             (Some(super::producers::DISPATCH_SUBJECT), Some(id)) => {
                 Some(format!("/dispatch-failures?record={id}"))
             }
+            (Some(super::limit_reset::SUBJECT), Some(id)) => super::limit_reset::path(id),
             _ => None,
         }
     }

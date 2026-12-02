@@ -5,6 +5,7 @@ const TITLES: Record<string, () => string> = {
 	layout: () => m.settings_sec_layout(),
 	'conversation-display': () => m.settings_sec_conversation_display(),
 	help: () => m.settings_sec_help(),
+	about: () => m.settings_row_sec_about(),
 	profile: () => m.settings_sec_profile(),
 	security: () => m.settings_sec_security(),
 	machines: () => m.settings_sec_machines(),

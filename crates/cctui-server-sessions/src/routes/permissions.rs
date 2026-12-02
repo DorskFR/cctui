@@ -162,6 +162,16 @@ impl PermissionStore {
         self.asks.get(session_id).cloned()
     }
 
+    #[must_use]
+    pub fn list_asks(&self) -> Vec<PendingAsk> {
+        self.asks.values().cloned().collect()
+    }
+
+    #[must_use]
+    pub fn list_plans(&self) -> Vec<PendingPlan> {
+        self.plans.values().cloned().collect()
+    }
+
     /// Record the live plan prompt for a session. A newer plan for
     /// the same session replaces the prior one.
     pub fn insert_plan(&mut self, plan: PendingPlan) {

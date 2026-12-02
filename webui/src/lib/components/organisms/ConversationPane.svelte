@@ -1,6 +1,7 @@
 <script lang="ts">
 	import type { SessionListItem } from '@bindings/SessionListItem';
 	import { ws } from '#lib/ws.svelte.ts';
+	import { withUserSpan } from '#lib/telemetry.ts';
 	import { Dropzone } from '@dorsk/tsumikit';
 	import { hasFeature } from '#lib/features.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
@@ -9,7 +10,6 @@
 	import ActivityBanner from './conversation/ActivityBanner.svelte';
 	import DrawerBanners from './conversation/DrawerBanners.svelte';
 	import OutcomeCard from './OutcomeCard.svelte';
-	import { bodyInLastReply } from '#lib/outcome.ts';
 	import AutoArchiveNotice from './conversation/AutoArchiveNotice.svelte';
 	import TaskPanel from './conversation/TaskPanel.svelte';
 	import SessionEventsPanel from './conversation/SessionEventsPanel.svelte';
@@ -197,10 +197,7 @@
 			{/if}
 
 			<DrawerBanners sessionId={id} needsInput={p.needsInput} {stream} bind:acctModalOpen={p.acctModalOpen} />
-			<OutcomeCard
-				outcome={session.latest_outcome}
-				repeated={bodyInLastReply(session.latest_outcome?.body, lines)}
-			/>
+			<OutcomeCard outcome={session.latest_outcome} />
 
 			<Conversation
 				{stream}
@@ -220,7 +217,12 @@
 				askPreambleHtml={renderer.askPreambleHtml}
 				planPreambleHtml={renderer.planPreambleHtml}
 				onedit={p.editPending}
-				onrespondperm={(rid, allow, optionId) => ws.respondPermission(id, rid, allow, optionId)}
+				onrespondperm={(rid, allow, optionId) =>
+					withUserSpan(
+						'ui.permission.respond',
+						{ 'cctui.session_id': id, 'cctui.permission.behavior': allow ? 'allow' : 'deny' },
+						() => ws.respondPermission(id, rid, allow, optionId)
+					)}
 				{forkable}
 				selectMode={forkSelect.active}
 				selected={forkSelect.selected}
@@ -236,7 +238,11 @@
 				onquote={p.quoteLine}
 				onspeak={voice.caps.tts ? voice.speak : undefined}
 				speakingKey={voice.speakingKey}
-			/>
+			>
+				{#snippet tail()}
+					<OutcomeCard variant="inline" outcome={session.latest_outcome} {lines} />
+				{/snippet}
+			</Conversation>
 
 			<ActivityBanner {stream} {archived} needsInput={p.needsInput} {waitingSince} />
 			<AutoArchiveNotice {session} onpin={organising ? () => p.togglePin(session) : undefined} />

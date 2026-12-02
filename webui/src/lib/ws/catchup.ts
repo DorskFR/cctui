@@ -13,13 +13,17 @@ interface Gate {
 	after: number;
 	queued: AgentEvent[];
 	timer: ReturnType<typeof setTimeout>;
+	fetching: boolean;
 }
 
 const seqOf = (ev: AgentEvent): number | null => (ev.seq == null ? null : Number(ev.seq));
 
 /** The relay only carries events from the new subscribe on, so a reconnect
  * fetches what was persisted past the cached tail and holds live events until
- * it lands, keeping the session's event order. */
+ * it lands, keeping the session's event order.
+ *
+ * A gate opened before the subscribe is attached waits for `attached`: a fetch
+ * read earlier could miss an event published before the relay existed. */
 export class StreamCatchUp {
 	private gates = new Map<string, Gate>();
 
@@ -28,7 +32,7 @@ export class StreamCatchUp {
 		private timeoutMs = CATCH_UP_TIMEOUT_MS
 	) {}
 
-	begin(sid: string) {
+	begin(sid: string, attached = true) {
 		const prev = this.gates.get(sid);
 		const after = prev ? prev.after : this.host.cursor(sid);
 		if (after === null) return;
@@ -42,10 +46,22 @@ export class StreamCatchUp {
 		const gate: Gate = {
 			after,
 			queued: prev?.queued ?? [],
-			timer: setTimeout(() => this.fail(sid, gate), this.timeoutMs)
+			timer: setTimeout(() => this.fail(sid, gate), this.timeoutMs),
+			fetching: false
 		};
 		this.gates.set(sid, gate);
-		this.host.fetchAfter(sid, after).then(
+		if (attached && (!prev || prev.fetching)) this.fetch(sid, gate);
+	}
+
+	/** The session's subscription is live on the server: fetch what it missed. */
+	attached(sid: string) {
+		const gate = this.gates.get(sid);
+		if (gate && !gate.fetching) this.fetch(sid, gate);
+	}
+
+	private fetch(sid: string, gate: Gate) {
+		gate.fetching = true;
+		this.host.fetchAfter(sid, gate.after).then(
 			(evs) => this.land(sid, gate, evs),
 			() => this.fail(sid, gate)
 		);

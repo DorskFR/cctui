@@ -2168,6 +2168,11 @@ tui = "waived"
 reason = "the TUI applies each replayed prompt as it arrives"
 
 [[ws_event]]
+name = "prompts_synced"
+tui = "waived"
+reason = "the TUI applies each replayed prompt as it arrives"
+
+[[ws_event]]
 name = "limit_reset_redeemed"
 tui = "handled"
 module = "app/server_event.rs"

@@ -361,6 +361,7 @@ mod tests {
             usage: None,
             seq: Some(7),
             turn_id: None,
+            degraded: false,
         }
     }
 
@@ -375,6 +376,7 @@ mod tests {
             usage: None,
             seq: Some(1),
             turn_id: None,
+            degraded: false,
         }
     }
 
@@ -560,6 +562,7 @@ mod tests {
             }),
             seq: Some(2),
             turn_id: None,
+            degraded: false,
         };
         let ln = line(&event);
         assert_eq!(ln.kind, LineKind::Assistant);

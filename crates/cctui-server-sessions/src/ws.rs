@@ -316,74 +316,120 @@ async fn ack_message(
 async fn handle_subscribe<S: SessionsContext>(
     session_id: String,
     state: &S,
+    replays: &ReplayTx,
     event_tx: &FrameTx,
     sub_handles: &mut std::collections::HashMap<String, tokio::task::JoinHandle<()>>,
 ) {
-    let receiver = state.bus().subscribe_session(&session_id);
-
-    replay_pending(state.permission_store(), &session_id, event_tx).await;
-
-    if let Some(receiver) = receiver {
-        let handle = spawn_relay_task(receiver, session_id.clone(), event_tx.clone());
-        // Abort any prior relay task for this session on this socket before
-        // replacing it. The client re-subscribes on every tab focus/visibility
-        // change; without this, each resubscribe leaked an extra
-        // relay task that re-delivered every event, duplicating chat messages.
+    let handle = attach_session(state.bus(), replays, &session_id, event_tx).await;
+    if let Some(handle) = handle {
+        // The client re-subscribes on every focus change: a second relay for
+        // the same session would deliver every event twice.
         if let Some(old) = sub_handles.insert(session_id, handle) {
             old.abort();
         }
     } else {
-        // Historical/terminated sessions won't be in the registry — this is expected
         tracing::debug!(session_id = %session_id, "tui_ws: session not in registry (historical)");
     }
 }
 
-/// Copies the session's open prompts out of the store, then sends them with
-/// the guard released: a full per-socket channel must not hold the store.
+/// Attaches the session's live stream, then asks the socket's relay for the
+/// replay of its open prompts.
 ///
-/// `PromptsReplayed` closes the replay so a client can swap its held prompts
-/// for the replayed set in one step.
-pub async fn replay_pending(
-    store: &crate::routes::permissions::SharedPermissionStore,
+/// The replay's closing `PromptsReplayed` therefore goes out after the attach:
+/// whatever is persisted once the client sees it reaches the socket live, so a
+/// catch-up fetched from then on cannot miss an event. `None` when the session
+/// has no live stream.
+pub async fn attach_session(
+    bus: &crate::bus::Bus,
+    replays: &ReplayTx,
     session_id: &str,
     event_tx: &FrameTx,
-) {
-    let (pending, ask, plan) = {
+) -> Option<tokio::task::JoinHandle<()>> {
+    let receiver = bus.subscribe_session(session_id);
+    if replays.send(session_id.to_owned()).await.is_err() {
+        return None;
+    }
+    receiver.map(|r| spawn_relay_task(r, session_id.to_owned(), event_tx.clone()))
+}
+
+/// Subscribe replays a socket's server relay sends in line with live frames.
+pub type ReplayTx = mpsc::Sender<String>;
+
+pub struct Replays {
+    pub store: crate::routes::permissions::SharedPermissionStore,
+    pub requests: mpsc::Receiver<String>,
+}
+
+/// The open prompts of `only`, or of every session, as the frames that raised
+/// them. The store is copied out so no send ever holds its guard.
+async fn pending_prompts(
+    store: &crate::routes::permissions::SharedPermissionStore,
+    only: Option<&str>,
+) -> Vec<ServerEvent> {
+    let wanted = |id: &str| only.is_none_or(|s| s == id);
+    let (pending, asks, plans) = {
         let store = store.read().await;
-        (store.list_pending(), store.pending_ask(session_id), store.pending_plan(session_id))
+        (store.list_pending(), store.list_asks(), store.list_plans())
     };
-    let mut prompts: Vec<ServerEvent> = pending
-        .into_iter()
-        .filter(|p| p.session_id == session_id)
-        .map(|p| ServerEvent::PermissionRequest {
+    let perms = pending.into_iter().filter(|p| wanted(&p.session_id)).map(|p| {
+        ServerEvent::PermissionRequest {
             session_id: p.session_id,
             request_id: p.request_id,
             tool_name: p.tool_name,
             description: p.description,
             input_preview: p.input_preview,
             options: p.options,
-        })
-        .collect();
-    if let Some(ask) = ask {
-        prompts.push(ServerEvent::AskQuestion {
-            session_id: ask.session_id,
-            question: ask.question,
-            questions: ask.questions,
-            preamble: ask.preamble,
+        }
+    });
+    let asks =
+        asks.into_iter().filter(|a| wanted(&a.session_id)).map(|a| ServerEvent::AskQuestion {
+            session_id: a.session_id,
+            question: a.question,
+            questions: a.questions,
+            preamble: a.preamble,
         });
-    }
-    if let Some(plan) = plan {
-        prompts.push(ServerEvent::PlanRequest {
-            session_id: plan.session_id,
-            plan: plan.plan,
-            preamble: plan.preamble,
-        });
-    }
+    let plans = plans.into_iter().filter(|p| wanted(&p.session_id)).map(|p| {
+        ServerEvent::PlanRequest { session_id: p.session_id, plan: p.plan, preamble: p.preamble }
+    });
+    perms.chain(asks).chain(plans).collect()
+}
+
+/// Sends the session's open prompts, closed by `PromptsReplayed` so a client
+/// can swap its held prompts for the replayed set in one step. `false` once
+/// the socket is gone.
+async fn replay_pending(
+    store: &crate::routes::permissions::SharedPermissionStore,
+    session_id: &str,
+    event_tx: &FrameTx,
+) -> bool {
+    let mut prompts = pending_prompts(store, Some(session_id)).await;
     prompts.push(ServerEvent::PromptsReplayed { session_id: session_id.to_owned() });
     for event in &prompts {
         if !send_event(event_tx, event).await {
+            return false;
+        }
+    }
+    true
+}
+
+/// Sends every open prompt the socket may see, closed by `PromptsSynced`, then
+/// relays live frames.
+///
+/// `receiver` must predate the snapshot: a prompt resolved after the read then
+/// reaches the client as a resolution following its replay, never before it.
+pub async fn sync_then_relay(
+    receiver: broadcast::Receiver<crate::bus::ServerFrame>,
+    mut filter: impl EventFilter,
+    replays: Replays,
+    event_tx: FrameTx,
+) {
+    for event in pending_prompts(&replays.store, None).await {
+        if filter.allows(&event).await && !send_event(&event_tx, &event).await {
             return;
         }
+    }
+    if send_event(&event_tx, &ServerEvent::PromptsSynced {}).await {
+        relay_server_frames(receiver, filter, replays, event_tx).await;
     }
 }
 
@@ -393,6 +439,7 @@ async fn run_tui_socket<S: SessionsContext>(
     state: S,
     ctx: AuthContext,
     event_tx: FrameTx,
+    replays: ReplayTx,
     text_watches: TextWatches,
     viewing: Viewing,
 ) {
@@ -443,7 +490,7 @@ async fn run_tui_socket<S: SessionsContext>(
                 if fresh && state.bus().view_watch_inc(&session_id) {
                     crate::session_viewers::opened(&state, &session_id).await;
                 }
-                handle_subscribe(session_id, &state, &event_tx, &mut sub_handles).await;
+                handle_subscribe(session_id, &state, &replays, &event_tx, &mut sub_handles).await;
             }
             TuiCommand::Unsubscribe { session_id } => {
                 let was_viewing = viewing
@@ -840,7 +887,9 @@ pub fn audience(event: &ServerEvent) -> Audience {
             user_id.map_or(AdminsOnly, |u| OwnerOf(Owned::User(u)))
         }
         ServerEvent::Event { event } => event_audience(event),
-        ServerEvent::Heartbeat {} | ServerEvent::Resync { .. } => Everyone,
+        ServerEvent::Heartbeat {} | ServerEvent::Resync { .. } | ServerEvent::PromptsSynced {} => {
+            Everyone
+        }
     }
 }
 
@@ -1141,25 +1190,39 @@ impl<F: EventFilter, L: HiddenLookup + Send> EventFilter for HiddenScoped<F, L> 
 
 /// Forward every permitted frame to the socket as-is. Events lost to lag are
 /// unrecoverable, so the client is told to refetch instead.
+///
+/// Subscribe replays are served here, between live frames: a replay reads the
+/// store while every later frame still waits in `receiver`, so a resolution
+/// published after the read always follows the replayed request.
 pub async fn relay_server_frames(
     mut receiver: broadcast::Receiver<crate::bus::ServerFrame>,
     mut filter: impl EventFilter,
+    mut replays: Replays,
     event_tx: FrameTx,
 ) {
     loop {
-        match receiver.recv().await {
-            Ok(frame) => {
-                if filter.allows(&frame.event).await && event_tx.send(frame.json).await.is_err() {
+        tokio::select! {
+            Some(session_id) = replays.requests.recv() => {
+                if !replay_pending(&replays.store, &session_id, &event_tx).await {
                     break;
                 }
             }
-            Err(RecvError::Closed) => break,
-            Err(RecvError::Lagged(n)) => {
-                tracing::warn!(skipped = n, "TUI server-event relay lagged");
-                if !send_event(&event_tx, &ServerEvent::Resync { session_id: None }).await {
-                    break;
+            frame = receiver.recv() => match frame {
+                Ok(frame) => {
+                    if filter.allows(&frame.event).await
+                        && event_tx.send(frame.json).await.is_err()
+                    {
+                        break;
+                    }
                 }
-            }
+                Err(RecvError::Closed) => break,
+                Err(RecvError::Lagged(n)) => {
+                    tracing::warn!(skipped = n, "TUI server-event relay lagged");
+                    if !send_event(&event_tx, &ServerEvent::Resync { session_id: None }).await {
+                        break;
+                    }
+                }
+            },
         }
     }
 }
@@ -1186,10 +1249,12 @@ async fn handle_tui_ws<S: SessionsContext>(socket: WebSocket, state: S, ctx: Aut
         viewing: viewing.clone(),
         placements: std::collections::HashMap::new(),
     };
-    tokio::spawn(relay_server_frames(state.bus().subscribe_server(), filter, tx.clone()));
+    let (replay_tx, requests) = mpsc::channel(32);
+    let replays = Replays { store: state.permission_store().clone(), requests };
+    tokio::spawn(sync_then_relay(state.bus().subscribe_server(), filter, replays, tx.clone()));
 
     spawn_send_task(sink, rx);
-    run_tui_socket(stream, state, ctx, tx, text_watches, viewing).await;
+    run_tui_socket(stream, state, ctx, tx, replay_tx, text_watches, viewing).await;
 
     tracing::debug!("TUI WebSocket disconnected");
 }
@@ -1214,8 +1279,8 @@ mod tests {
 
     use super::{
         Audience, EventFilter, HiddenLookup, HiddenScoped, OWNER_TTL, Owned, OwnerCache,
-        OwnerFilter, OwnerLookup, Viewing, audience, permission_target, relay_server_frames,
-        replay_pending, spawn_relay_task,
+        OwnerFilter, OwnerLookup, Replays, Viewing, audience, permission_target,
+        relay_server_frames, replay_pending, spawn_relay_task,
     };
     use crate::bus::ServerFrame;
 
@@ -1538,6 +1603,167 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
+    fn beat(seq: i64) -> cctui_proto::ws::AgentEvent {
+        cctui_proto::ws::AgentEvent::Heartbeat {
+            tokens_in: 0,
+            tokens_out: 0,
+            cost_usd: 0.0,
+            ts: 0,
+            seq: Some(seq),
+        }
+    }
+
+    fn frame_type(frame: &str) -> String {
+        let value: serde_json::Value = serde_json::from_str(frame).unwrap();
+        value["type"].as_str().unwrap().to_owned()
+    }
+
+    fn replays(
+        store: &crate::routes::permissions::SharedPermissionStore,
+    ) -> (super::ReplayTx, Replays) {
+        let (tx, requests) = tokio::sync::mpsc::channel(1);
+        (tx, Replays { store: store.clone(), requests })
+    }
+
+    fn no_replays() -> Replays {
+        replays(&PermissionStore::shared()).1
+    }
+
+    #[tokio::test]
+    async fn a_subscribe_asks_for_its_replay_only_once_the_stream_is_attached() {
+        let bus = crate::bus::Bus::new(Box::new(crate::bus::NoopTransport));
+        let stream = bus.register_session_stream("sess-a");
+        let (replay_tx, mut replays) = replays(&PermissionStore::shared());
+        replay_tx.send("earlier".into()).await.unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+
+        let attach = {
+            let (bus, replay_tx, tx) = (bus.clone(), replay_tx.clone(), tx.clone());
+            tokio::spawn(
+                async move { super::attach_session(&bus, &replay_tx, "sess-a", &tx).await },
+            )
+        };
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(stream.receiver_count(), 1, "the replay was asked for before the attach");
+        bus.publish(crate::bus::BusEvent::Session { session_id: "sess-a".into(), event: beat(7) });
+
+        assert_eq!(replays.requests.recv().await.as_deref(), Some("earlier"));
+        assert_eq!(replays.requests.recv().await.as_deref(), Some("sess-a"));
+        let relay = attach.await.unwrap().expect("a live session gets a relay");
+        let live: serde_json::Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+        assert_eq!(live["type"], "stream");
+        assert_eq!(live["data"]["seq"], 7);
+        relay.abort();
+    }
+
+    #[tokio::test]
+    async fn a_historical_session_still_asks_for_its_replay_and_gets_no_relay() {
+        let bus = crate::bus::Bus::new(Box::new(crate::bus::NoopTransport));
+        let (replay_tx, mut replays) = replays(&PermissionStore::shared());
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let relay = super::attach_session(&bus, &replay_tx, "gone", &tx).await;
+        assert!(relay.is_none());
+        assert_eq!(replays.requests.recv().await.as_deref(), Some("gone"));
+    }
+
+    #[tokio::test]
+    async fn a_resolution_published_after_the_replay_read_follows_the_replayed_request() {
+        let store = PermissionStore::shared();
+        store.write().await.insert_request(pending("sess-a", "req-a"));
+        let (bus_tx, bus_rx) = tokio::sync::broadcast::channel(8);
+        let (replay_tx, replays) = replays(&store);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        tx.send(r#"{"type":"heartbeat"}"#.into()).await.unwrap();
+        let relay = tokio::spawn(relay_server_frames(bus_rx, AllowAll, replays, tx));
+
+        replay_tx.send("sess-a".into()).await.unwrap();
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        let resolved = permission_target(&store, "sess-a".into(), "req-a", "allow".into()).await;
+        assert_eq!(resolved.as_deref(), Some("sess-a"));
+        let event = ServerEvent::PermissionResolved {
+            session_id: "sess-a".into(),
+            request_id: "req-a".into(),
+        };
+        bus_tx.send(ServerFrame::encode(event).unwrap()).unwrap();
+        drop(bus_tx);
+
+        let mut frames = Vec::new();
+        while let Some(frame) = rx.recv().await {
+            frames.push(frame_type(&frame));
+        }
+        relay.await.unwrap();
+        assert_eq!(
+            frames,
+            ["heartbeat", "permission_request", "prompts_replayed", "permission_resolved"]
+        );
+    }
+
+    fn held_prompts(store: &crate::routes::permissions::SharedPermissionStore) {
+        let mut held = store.try_write().unwrap();
+        held.insert_request(pending("sess-a", "req-a"));
+        held.insert_request(pending("sess-bob", "req-bob"));
+        held.insert_ask(PendingAsk {
+            session_id: "sess-c".into(),
+            question: "Q?".into(),
+            questions: None,
+            preamble: None,
+            received_at: chrono::Utc::now(),
+        });
+        held.insert_plan(PendingPlan {
+            session_id: "sess-bob".into(),
+            plan: "P".into(),
+            preamble: None,
+            received_at: chrono::Utc::now(),
+        });
+    }
+
+    #[tokio::test]
+    async fn connect_sync_sends_the_sockets_prompts_then_prompts_synced_then_live_frames() {
+        let store = PermissionStore::shared();
+        held_prompts(&store);
+        let (bus_tx, bus_rx) = tokio::sync::broadcast::channel(8);
+        let resolved = ServerEvent::PermissionResolved {
+            session_id: "sess-a".into(),
+            request_id: "req-a".into(),
+        };
+        bus_tx.send(ServerFrame::encode(resolved).unwrap()).unwrap();
+        drop(bus_tx);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+
+        let replays = replays(&store).1;
+        super::sync_then_relay(bus_rx, filter_for(ALICE, FakeOwners::default()), replays, tx).await;
+
+        let mut frames = Vec::new();
+        while let Some(frame) = rx.recv().await {
+            let value: serde_json::Value = serde_json::from_str(&frame).unwrap();
+            assert_ne!(value["session_id"], "sess-bob", "synced another user's prompt: {frame}");
+            frames.push(frame_type(&frame));
+        }
+        assert_eq!(
+            frames,
+            ["permission_request", "ask_question", "prompts_synced", "permission_resolved"]
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_sync_with_nothing_pending_still_sends_prompts_synced() {
+        let (bus_tx, bus_rx) = tokio::sync::broadcast::channel(1);
+        drop(bus_tx);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        super::sync_then_relay(bus_rx, AllowAll, no_replays(), tx).await;
+        assert_eq!(&*rx.recv().await.unwrap(), r#"{"type":"prompts_synced"}"#);
+        assert!(rx.recv().await.is_none());
+    }
+
+    #[test]
+    fn prompts_synced_is_never_owner_scoped() {
+        assert_eq!(audience(&ServerEvent::PromptsSynced {}), Audience::Everyone);
+    }
+
     #[test]
     fn prompts_replayed_is_scoped_to_its_session_owner() {
         let event = ServerEvent::PromptsReplayed { session_id: "sess-a".into() };
@@ -1582,7 +1808,7 @@ mod tests {
         }
         drop(bus_tx);
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-        relay_server_frames(bus_rx, AllowAll, tx).await;
+        relay_server_frames(bus_rx, AllowAll, no_replays(), tx).await;
 
         assert_eq!(&*rx.recv().await.unwrap(), r#"{"type":"resync"}"#);
         assert_eq!(

@@ -18,7 +18,8 @@
 	import type { Line } from './types';
 	import type { PluginActionButton } from '#lib/plugins/types.ts';
 	import { m } from '#lib/paraglide/messages.js';
-	import { tick, untrack } from 'svelte';
+	import { tick, untrack, type Snippet } from 'svelte';
+	import type { Attachment } from 'svelte/attachments';
 
 	let {
 		stream,
@@ -55,7 +56,8 @@
 		onpluginaction,
 		onquote,
 		anchor = null,
-		onopengeneration
+		onopengeneration,
+		tail
 	}: {
 		/** Live-stream controller. Passed whole rather than as a dozen
 		 * pass-through props; its `$state` fields stay reactive when read through it. */
@@ -107,7 +109,16 @@
 		/** Scroll this row to the top once; a new `tick` scrolls again. */
 		anchor?: { key: string; tick: number } | null;
 		onopengeneration?: (sessionId: string) => void;
+		/** Rendered after the last line, inside the scroller. */
+		tail?: Snippet;
 	} = $props();
+
+	const followTail: Attachment<HTMLElement> = (node) => {
+		if (typeof ResizeObserver === 'undefined') return;
+		const ro = new ResizeObserver(() => scroll.followIfStuck());
+		ro.observe(node);
+		return () => ro.disconnect();
+	};
 
 	// ── Lazy render of large transcripts ───────────────────
 	// Mounting an entire long conversation (hundreds of tool calls + results, each
@@ -319,6 +330,10 @@
 			{/if}
 		{/each}
 
+		{#if tail && !isLoading}
+			<div class="conv-tail" {@attach followTail}>{@render tail()}</div>
+		{/if}
+
 		<LivePrompts
 			{stream}
 			{lines}
@@ -384,6 +399,14 @@
 		.focus-wrap {
 			transition: none;
 		}
+	}
+	.conv-tail {
+		display: flex;
+		flex-direction: column;
+		min-width: 0;
+	}
+	.conv-tail:empty {
+		display: none;
 	}
 	.older-row {
 		display: flex;

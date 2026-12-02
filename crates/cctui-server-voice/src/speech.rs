@@ -1008,6 +1008,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn synthesize_all_streams_the_first_part_while_the_next_is_synthesized() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let held = gate.clone();
+        let app = Router::new().route(
+            "/v1/audio/speech",
+            post(move |Json(b): Json<serde_json::Value>| {
+                let held = held.clone();
+                async move {
+                    if b["input"].as_str().is_some_and(|s| s.starts_with("second")) {
+                        held.notified().await;
+                        return vec![5u8, 6];
+                    }
+                    vec![1u8, 2]
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let c = client(&format!("http://{addr}"), None);
+        let part = |head: &str| format!("{head} {}.", "word ".repeat(600).trim_end());
+        let text = format!("{} {}", part("first"), part("second"));
+        assert_eq!(speech_parts(&text).len(), 2);
+
+        let (_, mut stream) = c.synthesize_all(&text, None, None).await.unwrap();
+        let wait = Duration::from_secs(5);
+        let first = tokio::time::timeout(wait, stream.next()).await.expect("first part streams");
+        assert_eq!(first.unwrap().unwrap().as_ref(), [1, 2]);
+        let early = Duration::from_millis(200);
+        assert!(tokio::time::timeout(early, stream.next()).await.is_err());
+
+        gate.notify_one();
+        let tail: Vec<Bytes> =
+            tokio::time::timeout(wait, stream.try_collect()).await.unwrap().unwrap();
+        assert_eq!(tail.concat(), [5, 6]);
+    }
+
+    #[tokio::test]
     async fn synthesize_all_keeps_the_instance_format_for_one_part() {
         let (base, seen) = mock(serde_json::json!([])).await;
         let mut c = client(&base, None);

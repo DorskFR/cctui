@@ -6,7 +6,8 @@ import { defineJourney } from '@dorsk/journey';
  * visible, so one step serves both widths. Each content step still declares its
  * `route` — a no-op once the click arrived, and the fallback if it did not.
  */
-const INTERFACE = '/settings/interface';
+const APPEARANCE = '/settings/appearance';
+const ABOUT = '/settings/about';
 const SESSIONS = '/settings/sessions';
 const hop = (page: string) => ({
 	css: `.toc [data-journey="settings-nav"][data-journey-key="${page}"], .tabs [data-journey="settings-tab"][data-journey-key="${page}"]`
@@ -16,13 +17,13 @@ export default defineJourney({
 	id: 'settings-tour',
 	title: { en: 'Tune how agents behave', fr: 'Régler le comportement des agents' },
 	description: { en: 'Settings cover the look of the app, how sessions run, and what never leaves the machine.', fr: 'Les réglages couvrent l’apparence de l’application, l’exécution des sessions et ce qui ne quitte jamais la machine.' },
-	route: INTERFACE,
+	route: APPEARANCE,
 	variants: { viewport: ['desktop', 'mobile'], theme: ['dark'] },
 	level: 'checked',
 	steps: [
 		{
 			id: 'theme',
-			route: INTERFACE,
+			route: APPEARANCE,
 			target: 'theme',
 			say: {
 				title: { en: 'Start with the one you will look at all day', fr: 'Commencez par celui que vous regarderez toute la journée' },
@@ -86,17 +87,17 @@ export default defineJourney({
 		},
 		{
 			id: 'to-guides',
-			target: hop('interface'),
+			target: hop('about'),
 			do: { kind: 'click' },
 			guide: 'next',
 			say: {
 				title: { en: 'One page left', fr: 'Reste une page' },
-				body: { en: 'Pick “Interface” from the highlighted switcher — its Help & guides section is where you started this from.', fr: 'Choisissez « Interface » dans le sélecteur en surbrillance — sa section Aide et guides est celle d’où vous avez lancé ceci.' }
+				body: { en: 'Pick “About” from the highlighted switcher — its Help & guides section is where you started this from.', fr: 'Choisissez « À propos » dans le sélecteur en surbrillance — sa section Aide et guides est celle d’où vous avez lancé ceci.' }
 			}
 		},
 		{
 			id: 'guides',
-			route: INTERFACE,
+			route: ABOUT,
 			target: 'guide[welcome]',
 			say: {
 				title: { en: 'Every guide lives here', fr: 'Tous les guides vivent ici' },

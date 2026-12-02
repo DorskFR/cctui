@@ -10,6 +10,9 @@ const HEAD_LINES: usize = 40;
 const HEAD_BYTES: usize = 4000;
 const MARKUP_TAGS: &[&str] = &["function", "function_calls", "invoke", "parameter"];
 
+/// The turn outcome detail for a turn whose output was elided.
+pub const DEGRADED_DETAIL: &str = "turn degraded: runaway model output trimmed";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Elided {
     pub text: String,

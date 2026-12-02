@@ -82,11 +82,11 @@ test('mobile: header controls give a 44px target and fold the status chips', asy
 	}
 });
 
-test('mobile: the versions hidden from the bar stay readable in Settings › Interface', async ({
+test('mobile: the versions hidden from the bar stay readable in Settings › About', async ({
 	page
 }) => {
 	await page.setViewportSize(MOBILE);
-	await page.goto('/settings/interface');
+	await page.goto('/settings/about');
 	const body = page.locator('body');
 	await expect(body).toContainText(/srv \d+\.\d+\.\d+/);
 	await expect(body).toContainText(/\bui (dev|\d+\.\d+\.\d+)/);

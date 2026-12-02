@@ -7,6 +7,7 @@
 	import LayoutSection from './LayoutSection.svelte';
 	import ConversationDisplaySection from './ConversationDisplaySection.svelte';
 	import GuidesSection from './GuidesSection.svelte';
+	import AboutSection from './AboutSection.svelte';
 	import ProfileSection from './ProfileSection.svelte';
 	import SecuritySection from './SecuritySection.svelte';
 	import MachinesSection from './MachinesSection.svelte';
@@ -38,11 +39,13 @@
 	let { current, isAdmin }: { current: SettingsPage; isAdmin: boolean } = $props();
 </script>
 
-<div class="pg" class:on={current === 'interface'} data-settings-page="interface" data-journey="page" data-journey-key="interface">
+<div class="pg" class:on={current === 'appearance'} data-settings-page="appearance" data-journey="page" data-journey-key="appearance">
 	<AppearanceSection />
-	<LayoutSection />
 	<ConversationDisplaySection />
-	<GuidesSection />
+</div>
+
+<div class="pg" class:on={current === 'layout'} data-settings-page="layout" data-journey="page" data-journey-key="layout">
+	<LayoutSection />
 </div>
 
 <div class="pg" class:on={current === 'accounts'} data-settings-page="accounts" data-journey="page" data-journey-key="accounts">
@@ -76,6 +79,11 @@
 		<PluginsSection />
 	</div>
 {/if}
+
+<div class="pg" class:on={current === 'about'} data-settings-page="about" data-journey="page" data-journey-key="about">
+	<AboutSection />
+	<GuidesSection />
+</div>
 
 {#if isAdmin}
 	<div class="pg" class:on={current === 'instance'} data-settings-page="instance" data-journey="page" data-journey-key="instance">

@@ -118,6 +118,9 @@ pub fn to_actions(event: ServerEvent) -> Vec<Action> {
         ServerEvent::PromptsReplayed { .. } => {
             waived("the TUI applies each replayed prompt as it arrives")
         }
+        ServerEvent::PromptsSynced {} => {
+            waived("the connect snapshot's prompts already arrived as frames")
+        }
         ServerEvent::MachineResources { .. } => waived("the machines view refetches over REST"),
         ServerEvent::DispatcherLiveness { .. } => {
             waived("the dispatchers view refetches over REST")

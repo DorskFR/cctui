@@ -22,9 +22,11 @@ import {
 } from './activity.logic';
 
 const PRESET = '0b5e6c1a-2f7d-4c1e-9d3a-6f2b8e4a1c90';
+const HOOK = '5d1c9a7e-3b2f-4e8a-9c6d-1a2b3c4d5e6f';
 const names: Names = {
 	sessions: new Map([['s-1', 'Refactor the dispatcher']]),
-	presets: new Map([[PRESET, 'Nightly CI triage']])
+	presets: new Map([[PRESET, 'Nightly CI triage']]),
+	webhooks: new Map([[HOOK, 'GitHub PR opened']])
 };
 
 function inbox(over: Partial<InboxEvent> = {}): InboxEvent {
@@ -130,6 +132,34 @@ describe('mapping each log onto one row shape', () => {
 		expect(fromInbox(inbox({ lane_key: 'session:s-1' }), names).source).toBe('Refactor the dispatcher');
 	});
 
+	it('names a webhook delivery by its webhook and target, keeping raw ids for the tooltip', () => {
+		const viaPayload = fromInbox(
+			inbox({ source: 'webhook', source_id: `${HOOK}:d-1`, payload: { hook_id: HOOK } }),
+			names
+		);
+		expect(viaPayload.source).toBe('GitHub PR opened → Nightly CI triage');
+		expect(viaPayload.sourceId).toBe(`preset:${PRESET}:default\n${HOOK}:d-1`);
+		const viaSourceId = fromInbox(inbox({ source: 'webhook', source_id: `${HOOK}:d-2` }), names);
+		expect(viaSourceId.source).toBe('GitHub PR opened → Nightly CI triage');
+		const gonePreset = fromInbox(
+			inbox({ lane_key: 'preset:ffff:default', source: 'webhook', source_id: `${HOOK}:d-3` }),
+			names
+		);
+		expect(gonePreset.source).toBe('GitHub PR opened');
+		const unknownHook = fromInbox(inbox({ source: 'webhook', source_id: 'ffff:d-4' }), names);
+		expect(unknownHook.source).toBe('Nightly CI triage');
+	});
+
+	it('never shows a uuid as the primary label of an inbox row', () => {
+		const uuid = /[0-9a-f]{8}-[0-9a-f]{4}/;
+		const rows = [
+			inbox({ source: 'webhook', source_id: `${HOOK}:d-1` }),
+			inbox({ lane_key: `preset:${HOOK}:default`, source: 'webhook', source_id: `${PRESET}:d-1` }),
+			inbox({ lane_key: 'session:7f3e2a10-1111-2222-3333-444455556666', source: 'human' })
+		];
+		for (const r of rows) expect(fromInbox(r, names).source).not.toMatch(uuid);
+	});
+
 	it('offers Retry and Dismiss on a dead inbox event and Cancel on a pending one', () => {
 		const dead = fromInbox(inbox({ status: 'dead', last_error: 'lane gone' }));
 		expect([dead.state, dead.retry, dead.dismiss, dead.detail]).toEqual(['failed', true, true, 'lane gone']);
@@ -162,6 +192,15 @@ describe('mapping each log onto one row shape', () => {
 		]);
 		expect(fromEvent(event({ severity: 'error' })).state).toBe('failed');
 		expect(fromEvent(event({ detail: {}, actor: 'reaper' })).source).toBe('reaper');
+	});
+
+	it('names an event actor by its session or its kind, the raw actor only in the tooltip', () => {
+		const bare = { detail: {}, session_id: null };
+		const agent = fromEvent(event({ ...bare, actor: 'agent:s-1' }), names);
+		expect([agent.source, agent.sourceId]).toEqual(['Refactor the dispatcher', 'agent:s-1']);
+		expect(fromEvent(event({ ...bare, actor: 'agent:gone' }), names).source).toBe('by an agent');
+		const user = fromEvent(event({ ...bare, actor: `user:${HOOK}` }), names);
+		expect([user.source, user.sourceId]).toEqual(['by you', `user:${HOOK}`]);
 	});
 
 	it('lists dismissed notifications as cancelled history with their session name', () => {

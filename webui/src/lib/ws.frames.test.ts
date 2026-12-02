@@ -185,6 +185,7 @@ const fixtures = {
 	heartbeat: { type: 'heartbeat' },
 	resync: { type: 'resync', session_id: SID },
 	prompts_replayed: { type: 'prompts_replayed', session_id: SID },
+	prompts_synced: { type: 'prompts_synced' },
 	cctuiverse_changed: { type: 'cctuiverse_changed', user_id: USER, session_id: SID, room_id: null },
 	hidden_owners_changed: { type: 'hidden_owners_changed', user_id: USER },
 	session_outcome: {
@@ -280,6 +281,7 @@ function setup() {
 	const sock = sockets.at(-1)!;
 	sock.readyState = 1;
 	sock.onopen?.();
+	sock.deliver({ type: 'prompts_synced' });
 	return { c, sock, qc };
 }
 

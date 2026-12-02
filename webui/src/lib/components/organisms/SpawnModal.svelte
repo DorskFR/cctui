@@ -20,6 +20,7 @@
 		onclose,
 		onspawned,
 		prefill = null,
+		files = [],
 		docked = null,
 		stacked = false,
 		dockWidth = SPAWN_DOCK_WIDTH,
@@ -47,6 +48,7 @@
 		// session's config or a draft row. Non-empty prefill values win over the
 		// target's local slot; empty ones never clear what the slot holds.
 		prefill?: SpawnPrefill | null;
+		files?: readonly File[];
 		// Quiet time before the form is mirrored to its server draft.
 		autosaveDelay?: number;
 	} = $props();
@@ -56,6 +58,7 @@
 		onclose,
 		onspawned,
 		prefill,
+		files,
 		autosaveDelay: () => autosaveDelay,
 		docked: () => !!docked
 	});

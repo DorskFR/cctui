@@ -25,6 +25,7 @@ use super::process::Launch;
 use super::protocol::{self, InitInfo, NewSession, PromptOutcome, TurnUsage};
 use super::rows::AgentRow;
 use crate::adapters::agent_mcp::AgentMcp;
+use crate::adapters::degenerate::DEGRADED_DETAIL;
 use crate::adapters::traffic_rings::TrafficRings;
 
 const RPC_TIMEOUT: Duration = Duration::from_mins(1);
@@ -161,6 +162,8 @@ pub struct Resume {
 
 struct Turn {
     turn_id: Option<Uuid>,
+    /// Runaway output was elided from this turn.
+    degraded: bool,
 }
 
 struct Pending {
@@ -797,6 +800,12 @@ impl AcpSession {
                 }
             }
             other => {
+                if let Out::Message(payload) = &other
+                    && payload.get("degraded").and_then(Value::as_bool) == Some(true)
+                    && let Some(turn) = self.turn.as_mut()
+                {
+                    turn.degraded = true;
+                }
                 if let Some(evt) = normalize::address(local_id, other) {
                     let _ = self.events.send(evt).await;
                 }
@@ -955,7 +964,7 @@ impl AcpSession {
         self.turns += 1;
         let images = if self.turns == 1 { self.images() } else { Vec::new() };
         let params = protocol::prompt_params(local_id, text, &images);
-        self.turn = Some(Turn { turn_id });
+        self.turn = Some(Turn { turn_id, degraded: false });
         self.quota = None;
         self.context_usage = None;
         let reply = cx.start_request("session/prompt", params, TURN_TIMEOUT);
@@ -984,7 +993,9 @@ impl AcpSession {
         done: Result<anyhow::Result<Value>, tokio::task::JoinError>,
     ) -> bool {
         let local_id = self.local_id();
-        let Some(turn) = self.turn.take() else { return true };
+        if self.turn.is_none() {
+            return true;
+        }
         let outcome = match done {
             Ok(Ok(resp)) => Ok(protocol::parse_prompt(&resp)),
             Ok(Err(err)) => Err(err.to_string()),
@@ -993,11 +1004,12 @@ impl AcpSession {
         for out in self.coalescer.flush() {
             self.emit_out(&local_id, out).await;
         }
+        let Some(turn) = self.turn.take() else { return true };
         let failure = outcome.as_ref().err().cloned();
         match outcome {
             Ok(PromptOutcome { stop_reason, usage }) => {
                 self.emit_usage(&local_id, usage).await;
-                let detail = normalize::stop_detail(&stop_reason);
+                let detail = turn_detail(normalize::stop_detail(&stop_reason), turn.degraded);
                 let _ = self
                     .events
                     .send(status(&local_id, Some("idle".to_owned()), detail, None))
@@ -1026,8 +1038,11 @@ impl AcpSession {
         crate::adapters::turn_end::emit_gated(&self.events, &local_id, self.turn_end_supported)
             .await;
         if self.oneshot {
-            let reason =
-                failure.map_or(EndReason::Completed, |detail| EndReason::Crashed { detail });
+            let reason = match failure {
+                Some(detail) => EndReason::Crashed { detail },
+                None if turn.degraded => EndReason::Other { detail: DEGRADED_DETAIL.to_owned() },
+                None => EndReason::Completed,
+            };
             self.kill(reason).await;
             return false;
         }
@@ -1280,6 +1295,14 @@ fn image_block(path: &str) -> Option<protocol::Image> {
     })
 }
 
+fn turn_detail(stop: Option<String>, degraded: bool) -> Option<String> {
+    match (stop, degraded) {
+        (Some(stop), true) => Some(format!("{DEGRADED_DETAIL}; {stop}")),
+        (None, true) => Some(DEGRADED_DETAIL.to_owned()),
+        (stop, false) => stop,
+    }
+}
+
 fn status(
     local_id: &str,
     tempo: Option<String>,
@@ -1347,6 +1370,111 @@ mod tests {
         assert_eq!(tempo.as_deref(), Some("idle"));
         assert_eq!(state.as_deref(), Some("idle"));
         assert_eq!(name.as_deref(), Some("n"));
+    }
+
+    fn test_session(
+        dir: &std::path::Path,
+        oneshot: bool,
+    ) -> (AcpSession, mpsc::Receiver<AdapterEvent>) {
+        let (tx, rx) = mpsc::channel(64);
+        let params = SpawnParams {
+            row: &super::super::rows::GEMINI,
+            bin: "gemini".to_owned(),
+            key: String::new(),
+            cwd: ".".to_owned(),
+            env: BTreeMap::new(),
+            prompt: None,
+            name: None,
+            model: None,
+            effort: None,
+            permission_mode: None,
+            attachments: Vec::new(),
+            command_id: None,
+            parent_local_id: None,
+            agent_mcp: None,
+            preflight: None,
+            context: Vec::new(),
+            resume: None,
+            claim: None,
+        };
+        let mut session =
+            AcpSession::new(params, tx, LiveRegistry::default(), CancellationToken::new())
+                .with_store(Arc::new(SessionStore::at(dir.join("acp.json"))));
+        session.oneshot = oneshot;
+        session.turn_end_supported = false;
+        session.local_id = Some("acp-1".to_owned());
+        session.turn = Some(Turn { turn_id: None, degraded: false });
+        (session, rx)
+    }
+
+    async fn emit_looping_message(session: &mut AcpSession) {
+        let text = format!("Done.\n{}", "</invoke>\n".repeat(60));
+        let elided = crate::adapters::degenerate::elide(&text).expect("degenerate");
+        let row = serde_json::json!({
+            "type": "text", "role": "assistant", "text": elided.text, "degraded": true,
+        });
+        session.emit_out("acp-1", Out::Message(row)).await;
+        session.emit_out("acp-1", Out::Message(elided.notice_payload(None))).await;
+    }
+
+    fn end_turn() -> Value {
+        serde_json::json!({ "stopReason": "end_turn" })
+    }
+
+    fn drain(rx: &mut mpsc::Receiver<AdapterEvent>) -> Vec<AdapterEvent> {
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    fn idle_details(events: &[AdapterEvent]) -> Vec<Option<String>> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                AdapterEvent::Status { tempo, detail, .. } if tempo.as_deref() == Some("idle") => {
+                    Some(detail.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_turn_with_runaway_output_ends_degraded_not_plain_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut session, mut rx) = test_session(dir.path(), false);
+        emit_looping_message(&mut session).await;
+        assert!(session.on_turn_done(Ok(Ok(end_turn()))).await);
+        assert_eq!(idle_details(&drain(&mut rx)), vec![Some(DEGRADED_DETAIL.to_owned())]);
+
+        session.turn = Some(Turn { turn_id: None, degraded: false });
+        assert!(session.on_turn_done(Ok(Ok(end_turn()))).await);
+        assert_eq!(idle_details(&drain(&mut rx)), vec![None], "a clean turn stays plain idle");
+    }
+
+    #[tokio::test]
+    async fn a_oneshot_turn_with_runaway_output_ends_degraded_not_completed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut session, mut rx) = test_session(dir.path(), true);
+        emit_looping_message(&mut session).await;
+        assert!(!session.on_turn_done(Ok(Ok(end_turn()))).await);
+        let ended = drain(&mut rx).into_iter().find_map(|event| match event {
+            AdapterEvent::SessionEnded { reason, .. } => Some(reason),
+            _ => None,
+        });
+        assert_eq!(ended, Some(EndReason::Other { detail: DEGRADED_DETAIL.to_owned() }));
+    }
+
+    #[test]
+    fn a_degraded_turn_keeps_the_stop_reason_alongside() {
+        assert_eq!(turn_detail(None, false), None);
+        assert_eq!(
+            turn_detail(Some("turn interrupted".to_owned()), false).as_deref(),
+            Some("turn interrupted")
+        );
+        assert_eq!(turn_detail(None, true).as_deref(), Some(DEGRADED_DETAIL));
+        assert_eq!(
+            turn_detail(Some("turn stopped: token limit reached".to_owned()), true).as_deref(),
+            Some("turn degraded: runaway model output trimmed; turn stopped: token limit reached"),
+        );
     }
 
     #[test]

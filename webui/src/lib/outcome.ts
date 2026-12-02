@@ -53,8 +53,8 @@ export function freshResults(seen: Set<string>, sessions: SessionListItem[]): Se
 	return fresh;
 }
 
-/** How the pinned outcome strip shows. A newer outcome starts collapsed again. */
-export type OutcomeView = 'collapsed' | 'expanded' | 'dismissed';
+/** Whether the pinned outcome strip shows. A newer outcome shows again. */
+export type OutcomeView = 'shown' | 'dismissed';
 
 export const OUTCOME_VIEW_KEY = 'cctui_outcome_view';
 const OUTCOME_VIEW_MAX = 200;
@@ -76,7 +76,7 @@ export function outcomeView(
 	storage: Storage = localStorage
 ): OutcomeView {
 	const v = readViews(storage)[sessionId];
-	return v?.outcome === outcomeId ? v.view : 'collapsed';
+	return v?.outcome === outcomeId && v.view === 'dismissed' ? 'dismissed' : 'shown';
 }
 
 /** Remembers the newest sessions' choices, dropping the oldest past the cap. */
@@ -112,4 +112,18 @@ export function bodyInLastReply(
 		return squash(l.text).includes(squash(body));
 	}
 	return false;
+}
+
+/** No user prompt came after the outcome, so it still closes the transcript. */
+export function outcomeAtTail(
+	outcome: Pick<SessionOutcome, 'created_at'> | null | undefined,
+	lines: readonly { role: string; ts: number }[]
+): boolean {
+	if (!outcome) return false;
+	const at = Date.parse(outcome.created_at);
+	if (Number.isNaN(at)) return false;
+	for (let i = lines.length - 1; i >= 0; i--) {
+		if (lines[i].role === 'user') return lines[i].ts <= at;
+	}
+	return true;
 }

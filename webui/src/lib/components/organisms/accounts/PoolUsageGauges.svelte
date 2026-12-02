@@ -1,8 +1,10 @@
 <script lang="ts">
 	import type { PoolUsageView } from '@bindings/PoolUsageView';
 	import type { PoolUsageWindow } from '@bindings/PoolUsageWindow';
+	import type { AccountUsageEntry } from '#lib/queries/index.ts';
 	import { Text } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
+	import ResetSoonChip from '#lib/components/molecules/ResetSoonChip.svelte';
 	import SoftLimit from '#lib/components/molecules/SoftLimit.svelte';
 	import { countdown } from '#lib/components/molecules/usage-battery.logic.ts';
 	import {
@@ -19,7 +21,21 @@
 	// per window with the pool's weighted level, its pace glyph and, in the
 	// tooltip, where the pool as a whole is heading. Read-only: the caps live
 	// on the accounts.
-	let { usage, compact = false }: { usage: PoolUsageView; compact?: boolean } = $props();
+	let {
+		usage,
+		accountUsage = null,
+		compact = false
+	}: {
+		usage: PoolUsageView;
+		/** Every account's usage rows, for the members' claimable resets. */
+		accountUsage?: AccountUsageEntry[] | null;
+		compact?: boolean;
+	} = $props();
+
+	function memberRows(fam: PoolUsageView['families'][number]): AccountUsageEntry[] {
+		const ids = new Set(fam.members.map((mem) => mem.account_id));
+		return (accountUsage ?? []).filter((r) => r.provider === fam.family && ids.has(r.account));
+	}
 
 	const now = Date.now();
 
@@ -51,6 +67,7 @@
 				{#if weights}
 					<Text as="span" size="xs" tone="faint">{m.pools_usage_weights({ weights })}</Text>
 				{/if}
+				<ResetSoonChip rows={memberRows(fam)} />
 			</header>
 			{#if fam.windows.length === 0}
 				<Text as="p" size="xs" tone="faint">{m.pools_usage_unknown()}</Text>

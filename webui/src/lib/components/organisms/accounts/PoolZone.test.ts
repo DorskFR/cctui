@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { mount, unmount } from 'svelte';
 import type { AccountPoolView } from '@bindings/AccountPoolView';
 import type { PoolUsageView } from '@bindings/PoolUsageView';
+import type { AccountUsageEntry } from '#lib/queries/index.ts';
 import PoolZone from './PoolZone.svelte';
 
 let comp: ReturnType<typeof mount> | null = null;
@@ -95,5 +96,39 @@ describe('PoolZone gauges', () => {
 		expect(block).not.toBeNull();
 		expect(block?.textContent).toContain('43%');
 		expect(block?.textContent).toContain('Failover off');
+	});
+
+	it("passes the members' usage down so an expiring reset shows on the pool", () => {
+		const member: AccountUsageEntry = {
+			account: 'a0',
+			account_name: 'one',
+			account_emoji: null,
+			header_pin: true,
+			account_id: 'prov-a0',
+			provider: 'anthropic',
+			usage: null,
+			windows: [],
+			age_secs: 0,
+			limit_reset: null,
+			limit_resets: [
+				{
+					kind: 'claude',
+					id: 'grant-1',
+					title: 'Full reset',
+					restores: [],
+					expires_at: new Date(Date.now() + 5 * 3_600_000).toISOString(),
+					resets_left: null,
+					requires_limit: null,
+					usable: true,
+					unusable_reason: null
+				}
+			]
+		};
+		comp = mount(PoolZone, {
+			target: document.body,
+			props: { pool: pool(1), accounts: [], usage: usage(false), accountUsage: [member] }
+		});
+		const chip = document.querySelector('[data-journey="pool-usage"] [data-reset-soon]');
+		expect(chip?.getAttribute('data-reset-soon')).toBe('imminent');
 	});
 });
