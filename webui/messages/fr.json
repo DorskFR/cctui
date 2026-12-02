@@ -3489,5 +3489,6 @@
 	"error_recent_sessions": "Sessions récentes",
 	"error_session_missing_body": "Cette session a été archivée ou supprimée.",
 	"error_session_missing_title": "Session introuvable",
-	"list_auto_approve": "approbation auto"
+	"list_auto_approve": "approbation auto",
+	"pagehead_info": "À propos de cette page"
 }

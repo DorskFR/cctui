@@ -1,5 +1,4 @@
 <script lang="ts">
-	import { Text } from '@dorsk/tsumikit';
 	import PageHead from '#lib/components/molecules/PageHead.svelte';
 	import EventFeed from './EventFeed.svelte';
 	import EventFilterBar from './EventFilterBar.svelte';
@@ -13,8 +12,7 @@
 </script>
 
 <div class="panel">
-	<PageHead title={m.events_title()} />
-	<Text size="sm" tone="faint">{m.events_subtitle()}</Text>
+	<PageHead title={m.events_title()} info={m.events_subtitle()} />
 	<EventFilterBar bind:filters {admin} />
 	<EventFeed {filters} />
 </div>

@@ -147,6 +147,6 @@
 	.panel {
 		display: flex;
 		flex-direction: column;
-		gap: var(--sp-4);
+		gap: var(--sp-3);
 	}
 </style>

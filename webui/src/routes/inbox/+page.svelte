@@ -34,8 +34,7 @@
 </script>
 
 <div class="page" data-journey="inbox">
-	<PageHead title={m.inbox_title()} />
-	<Text size="sm" tone="faint">{m.inbox_subtitle()}</Text>
+	<PageHead title={m.inbox_title()} info={m.inbox_subtitle()} />
 
 	{#if events.isLoading}
 		<div class="msg"><Spinner /></div>
@@ -84,10 +83,6 @@
 		display: flex;
 		flex-direction: column;
 		gap: var(--sp-3);
-		padding: var(--sp-4);
-		max-width: 60rem;
-		width: 100%;
-		margin: 0 auto;
 	}
 	.lanes {
 		display: flex;

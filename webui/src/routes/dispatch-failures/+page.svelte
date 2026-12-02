@@ -73,17 +73,11 @@
 </script>
 
 <div class="page" data-journey="dispatch-failures">
-	<header class="intro">
-		<PageHead title={m.dispatch_failed_history()} />
-		<div class="sub">
-			<Text size="sm" tone="faint" measure>{m.dispatch_failed_history_subtitle()}</Text>
-			{#if undismissed > 1}
-				<Button size="sm" variant="link" disabled={clearing} onclick={clearAll}>
-					{m.dispatch_failed_dismiss_all()}
-				</Button>
-			{/if}
-		</div>
-	</header>
+	<PageHead title={m.dispatch_failed_history()} info={m.dispatch_failed_history_subtitle()}>
+		{#if undismissed > 1}
+			<Button disabled={clearing} onclick={clearAll}>{m.dispatch_failed_dismiss_all()}</Button>
+		{/if}
+	</PageHead>
 
 	{#if history.isLoading}
 		<div class="msg"><Spinner /></div>
@@ -121,17 +115,6 @@
 		display: flex;
 		flex-direction: column;
 		gap: var(--sp-3);
-	}
-	.intro {
-		display: flex;
-		flex-direction: column;
-		margin-bottom: var(--sp-3);
-	}
-	.sub {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: var(--sp-2);
 	}
 	.group {
 		display: flex;

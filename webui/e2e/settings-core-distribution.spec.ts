@@ -91,7 +91,7 @@ test('a server with every switchable feature off renders the app without the not
 	await expect(nav.getByRole('link', { name: 'Accounts' })).toBeVisible();
 	await expect(page.getByRole('heading', { name: 'Unsupported server' })).toHaveCount(0);
 	await expect(nav.getByRole('link', { name: 'Bookmarks' })).toHaveCount(0);
-	await expect(page).toHaveURL(/\/settings\/accounts#provider-accounts$/);
+	await expect(page).toHaveURL(/\/accounts$/);
 	await page.goto('/settings/sessions');
 	await expect(page.locator('[data-settings-page="sessions"]')).toBeVisible();
 	await expect(page.locator('[data-settings-page="plugins"]')).toHaveCount(0);

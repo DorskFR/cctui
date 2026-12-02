@@ -36,35 +36,37 @@
 					: m.home_stat_total_sessions_archived({ n: num(sub ?? 0) });
 </script>
 
-<Stack gap="var(--sp-5)">
+<Stack gap="var(--sp-3)">
 	<PageHead title={m.home_usage_page_title()} />
 
-	<div class="tiles" data-journey="tiles">
-		{#each tiles as t (t.key)}
-			<div data-journey="tile" data-journey-key={t.key}>
-				<MetricTile
-					value={num(t.value)}
-					suffix={t.suffix}
-					warn={t.warn}
-					label={tileLabel(t.key, t.sub)}
-					href={t.href}
-				/>
-			</div>
-		{/each}
-	</div>
+	<Stack gap="var(--sp-5)">
+		<div class="tiles" data-journey="tiles">
+			{#each tiles as t (t.key)}
+				<div data-journey="tile" data-journey-key={t.key}>
+					<MetricTile
+						value={num(t.value)}
+						suffix={t.suffix}
+						warn={t.warn}
+						label={tileLabel(t.key, t.sub)}
+						href={t.href}
+					/>
+				</div>
+			{/each}
+		</div>
 
-	{#if needs > 0}
-		<Cluster gap="var(--sp-2)" align="center">
-			<Text tone="warn">{m.home_needs_input_line({ count: needs })}</Text>
-			<Link href={openHref}>{m.home_needs_input_open()}</Link>
-		</Cluster>
-	{/if}
+		{#if needs > 0}
+			<Cluster gap="var(--sp-2)" align="center">
+				<Text tone="warn">{m.home_needs_input_line({ count: needs })}</Text>
+				<Link href={openHref}>{m.home_needs_input_open()}</Link>
+			</Cluster>
+		{/if}
 
-	<SessionPeriodSummary stats={stats.data} />
+		<SessionPeriodSummary stats={stats.data} />
 
-	<Card padding="none" data-journey="windows"><WindowsTable windows={tokens.data} /></Card>
+		<Card padding="none" data-journey="windows"><WindowsTable windows={tokens.data} /></Card>
 
-	<div data-journey="analytics"><UsageAnalyticsSection /></div>
+		<div data-journey="analytics"><UsageAnalyticsSection /></div>
+	</Stack>
 </Stack>
 
 <style>
