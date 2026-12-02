@@ -414,6 +414,34 @@ async fn shown_failures(state: &AppState, who: Uuid) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn a_reconciled_dispatch_supersedes_its_unconfirmed_notice() {
+    use cctui_server_dispatch::dispatch::{DispatchEvent, DispatchNotification};
+    use cctui_server_dispatch::targets::dispatcher::DispatcherContext;
+    let Some(state) = state("notif_dispatch_reconciled_supersedes").await else { return };
+    let alice = user(&state).await;
+    let (sid, unconfirmed) = failed_dispatch(&state, alice).await;
+    let (other, untouched) = failed_dispatch(&state, alice).await;
+
+    let notice = DispatchNotification {
+        event: DispatchEvent::Forwarded,
+        session_id: sid.clone(),
+        title: "Dispatch forwarded → k8s".into(),
+        message: format!("session: {sid}"),
+        owner: Some(alice),
+        registered: false,
+    };
+    state.dispatch_reconciled(notice).await;
+
+    let closed = row(&state, unconfirmed).await;
+    assert_eq!(
+        (closed.state.as_str(), closed.resolved_reason.as_deref()),
+        ("resolved", Some("subject_closed"))
+    );
+    assert_eq!(row(&state, untouched).await.state, "pending", "only {sid}'s notice, not {other}'s");
+    drop_users(&state, &[alice]).await;
+}
+
+#[tokio::test]
 async fn dismissing_a_dispatch_notice_dismisses_its_failure_record() {
     let Some(state) = state("notif_routes_dispatch_notice_dismiss").await else { return };
     let alice = user(&state).await;

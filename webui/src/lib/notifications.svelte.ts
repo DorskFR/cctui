@@ -1,7 +1,6 @@
 import type { Notification as Notice } from '@bindings/Notification';
 import type { NotificationList } from '@bindings/NotificationList';
 import type { NotificationTransition } from '@bindings/NotificationTransition';
-import type { NotificationReadAll } from '@bindings/NotificationReadAll';
 import type { NotificationClearAll } from '@bindings/NotificationClearAll';
 import type { NotificationActRequest } from '@bindings/NotificationActRequest';
 import type { NotificationAction, NotificationData, NotificationTone } from '@dorsk/tsumikit';
@@ -22,7 +21,6 @@ export interface NotificationApi {
 	read(id: string): Promise<NotificationTransition>;
 	act(id: string, body: NotificationActRequest): Promise<NotificationTransition>;
 	dismiss(id: string, confirm?: boolean): Promise<NotificationTransition>;
-	readAll(): Promise<NotificationReadAll>;
 	clearAll(confirm?: boolean): Promise<NotificationClearAll>;
 }
 
@@ -31,7 +29,6 @@ const http: NotificationApi = {
 	read: (id) => endpoints.readNotification(id),
 	act: (id, body) => endpoints.actNotification(id, body),
 	dismiss: (id, confirm) => endpoints.dismissNotification(id, confirm),
-	readAll: () => endpoints.readAllNotifications(),
 	clearAll: (confirm) =>
 		api.post<NotificationClearAll>(path('post_notifications_clear_all') + (confirm ? '?confirm=true' : ''))
 };
@@ -244,12 +241,6 @@ export class NotificationStore {
 		} catch (e) {
 			return e instanceof ApiError && e.status === 409 ? 'blocking' : 'failed';
 		}
-	}
-
-	async readAll() {
-		const done = await this.#api.readAll();
-		this.setUnread(done.unread);
-		await this.load();
 	}
 
 	/** Without `confirm`, notices a run waits on stay listed and count as `kept`. */

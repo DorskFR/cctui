@@ -20,7 +20,7 @@
 	//     lines never want it to break; the overview stats pass wrap so the larger
 	//     `size` can fold inside a narrow card instead of spilling.
 	//   • `compact`: forces the degraded Σtotal + $cost form. Inside a cramped
-	//     `sess-card` / `drawer-head` size container the readout steps down on its
+	//     `sess-card` / `sess-row` size container the readout steps down on its
 	//     own: Σ ↑↓⚡ $ → Σ $ → Σ (see the style block); the prop is the manual
 	//     override. Σ always renders in the degraded forms, even with
 	//     showSum={false}, and its tooltip always carries the full readout.
@@ -162,8 +162,8 @@
 		display: contents;
 	}
 	/* Degrade Σ ↑↓⚡ $ → Σ $ → Σ as the HOST gets cramped. The queries name the
-	   ancestor size containers (`sess-card` on the card wrapper, `drawer-head` on
-	   the chat header) rather than this block: the trailing footer groups are
+	   ancestor size containers (`sess-card` on the card wrapper, `sess-row` on
+	   the list row) rather than this block: the trailing footer groups are
 	   flex:none, so the molecule's own inline size always equals its content size
 	   and a self-query could never fire. They come last so they win the
 	   equal-specificity tie against the defaults above. */
@@ -191,17 +191,6 @@
 	@container sess-row (max-width: 21.25em) {
 		.cost {
 			display: none;
-		}
-	}
-	@container drawer-head (max-width: 40rem) {
-		.detail {
-			display: none;
-		}
-		.cost {
-			display: none;
-		}
-		.sum-compact-only {
-			display: contents;
 		}
 	}
 </style>

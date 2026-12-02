@@ -1,145 +1,149 @@
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { readFileSync } from 'node:fs';
+import { describe, expect, it, vi } from 'vitest';
 
-type Event = Record<string, unknown>;
-type Handler = (event: Event) => void;
+const SOURCE = readFileSync('static/sw.js', 'utf8');
+const ORIGIN = 'https://cctui.test';
+const ASSET = `${ORIGIN}/_app/immutable/chunks/app.js`;
 
-const CHROME =
-  "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36";
-const IPHONE =
-  "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 " +
-  "(KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1";
-const SOURCE = readFileSync(join(process.cwd(), "static/sw.js"), "utf8");
+type FakeRequest = { url: string; method: string; mode: string };
+type Handler = (event: unknown) => void;
 
-function load(ua: string) {
-  const listeners = new Map<string, Handler>();
-  const shown = [
-    { tag: "t-1", close: vi.fn() },
-    { tag: "t-2", close: vi.fn() },
-  ];
-  const appWindow = { url: "https://cctui.example/sessions/s1", focus: vi.fn(async () => null) };
-  const self = {
-    navigator: { userAgent: ua },
-    location: { origin: "https://cctui.example" },
-    registration: {
-      showNotification: vi.fn(async (_title: string, _opts: Record<string, unknown>) => undefined),
-      getNotifications: vi.fn(async ({ tag }: { tag: string }) =>
-        shown.filter((n) => n.tag === tag),
-      ),
-    },
-    clients: {
-      matchAll: vi.fn(async () => [appWindow]),
-      openWindow: vi.fn(async (_url: string) => null),
-      claim: vi.fn(async () => undefined),
-    },
-    skipWaiting: vi.fn(),
-    addEventListener: (type: string, fn: Handler) => listeners.set(type, fn),
-  };
-  new Function("self", SOURCE)(self);
+function boot() {
+	let version: string | Error = 'v1';
+	const handlers: Record<string, Handler> = {};
+	const store = new Map<string, Map<string, Response>>();
+	const caches = {
+		keys: async () => [...store.keys()],
+		delete: async (name: string) => store.delete(name),
+		open: async (name: string) => {
+			const entries = store.get(name) ?? new Map<string, Response>();
+			store.set(name, entries);
+			return {
+				match: async (req: FakeRequest) => entries.get(req.url)?.clone(),
+				put: async (req: FakeRequest, res: Response) => void entries.set(req.url, res)
+			};
+		}
+	};
+	const fetch = vi.fn(async (input: string | FakeRequest) => {
+		const url = typeof input === 'string' ? new URL(input, ORIGIN).href : input.url;
+		if (url.endsWith('/_app/version.json')) {
+			if (version instanceof Error) throw version;
+			return Response.json({ version });
+		}
+		if (url.includes('/missing')) return new Response('', { status: 404 });
+		return new Response(`body of ${url}`);
+	});
+	const self = {
+		location: { origin: ORIGIN },
+		navigator: { userAgent: 'Chrome/140' },
+		clients: { claim: async () => {} },
+		skipWaiting: () => {},
+		addEventListener: (type: string, handler: Handler) => {
+			handlers[type] = handler;
+		}
+	};
+	new Function('self', 'caches', 'fetch', SOURCE)(self, caches, fetch);
 
-  async function fire(type: string, event: Event) {
-    let pending: unknown = null;
-    const waitUntil = (p: unknown) => {
-      pending = p;
-    };
-    listeners.get(type)?.({ ...event, waitUntil });
-    await pending;
-  }
-  const push = (payload: unknown) => fire("push", { data: { json: () => payload } });
-  return { self, shown, appWindow, fire, push };
+	const dispatch = (type: string, request?: FakeRequest) => {
+		const waits: Promise<unknown>[] = [];
+		let response: Promise<Response> | undefined;
+		handlers[type]({
+			request,
+			waitUntil: (p: Promise<unknown>) => waits.push(p),
+			respondWith: (p: Promise<Response>) => {
+				response = p;
+			}
+		});
+		return { settled: Promise.all(waits), response };
+	};
+	const get = (url: string, init: Partial<FakeRequest> = {}) =>
+		dispatch('fetch', { url: new URL(url, ORIGIN).href, method: 'GET', mode: 'cors', ...init });
+	const assetFetches = () => fetch.mock.calls.filter(([i]) => typeof i !== 'string' && i.url === ASSET).length;
+
+	return {
+		store,
+		get,
+		assetFetches,
+		activate: () => dispatch('activate').settled,
+		navigate: () => get('/sessions', { mode: 'navigate' }).settled,
+		release: (next: string | Error) => {
+			version = next;
+		}
+	};
 }
 
-describe("service worker", () => {
-  it("shows a pushed notice with its tag, link and confirm-page actions", async () => {
-    const sw = load(CHROME);
-    await sw.push({
-      type: "show",
-      title: "Action needed",
-      tag: "t-9",
-      renotify: true,
-      data: { url: "https://cctui.example/sessions/s1" },
-      actions: [{ action: "a0", title: "Approve", url: "https://cctui.example/n/tokA" }],
-    });
-    expect(sw.self.registration.showNotification).toHaveBeenCalledWith("Action needed", {
-      body: undefined,
-      tag: "t-9",
-      renotify: true,
-      data: {
-        url: "https://cctui.example/sessions/s1",
-        actions: { a0: "https://cctui.example/n/tokA" },
-      },
-      actions: [{ action: "a0", title: "Approve" }],
-    });
-  });
+describe('service worker app-shell cache', () => {
+	it('serves a build asset from the release cache after the first fetch', async () => {
+		const sw = boot();
+		await sw.activate();
 
-  it("shows the session name and never a pushed body", async () => {
-    const sw = load(CHROME);
-    await sw.push({
-      type: "show",
-      title: "New activity",
-      body: "transcript text",
-      session: "deploy-bot",
-    });
-    const [title, opts] = sw.self.registration.showNotification.mock.calls[0];
-    expect(title).toBe("New activity");
-    expect(opts.body).toBe("deploy-bot");
-    expect(JSON.stringify(opts)).not.toContain("transcript");
-  });
+		const first = await sw.get(ASSET).response;
+		expect(await first?.text()).toBe(`body of ${ASSET}`);
+		const second = await sw.get(ASSET).response;
+		expect(await second?.text()).toBe(`body of ${ASSET}`);
 
-  it("a close push closes only the notices with that tag", async () => {
-    const sw = load(CHROME);
-    await sw.push({ type: "close", tag: "t-1", title: "Resolved" });
-    expect(sw.shown[0].close).toHaveBeenCalled();
-    expect(sw.shown[1].close).not.toHaveBeenCalled();
-    expect(sw.self.registration.showNotification).not.toHaveBeenCalled();
-  });
+		expect(sw.assetFetches()).toBe(1);
+		expect([...sw.store.keys()]).toEqual(['cctui-shell-v1']);
+	});
 
-  it("on WebKit a close push leaves a quiet resolved line in its place", async () => {
-    const sw = load(IPHONE);
-    await sw.push({ type: "close", tag: "t-1", title: "Resolved" });
-    expect(sw.shown[0].close).toHaveBeenCalled();
-    expect(sw.self.registration.showNotification).toHaveBeenCalledWith("Resolved", {
-      tag: "t-1",
-      silent: true,
-    });
-  });
+	it('never answers API calls, pages, unhashed files, other origins or writes', async () => {
+		const sw = boot();
+		await sw.activate();
+		for (const url of [
+			'/api/v1/sessions',
+			'/api/v1/_app/immutable/x.js',
+			'/_app/version.json',
+			'/sw.js',
+			'/config.js',
+			'/manifest.webmanifest',
+			'https://elsewhere.test/_app/immutable/x.js'
+		]) {
+			expect(sw.get(url).response, url).toBeUndefined();
+		}
+		expect(sw.get(ASSET, { method: 'POST' }).response).toBeUndefined();
+		expect(sw.get('/sessions', { mode: 'navigate' }).response).toBeUndefined();
+	});
 
-  it("an action click opens its confirm page and never posts", async () => {
-    const sw = load(CHROME);
-    const notification = {
-      close: vi.fn(),
-      data: {
-        url: "https://cctui.example/sessions/s1",
-        actions: { a0: "https://cctui.example/n/tokA" },
-      },
-    };
-    await sw.fire("notificationclick", { action: "a0", notification });
-    expect(notification.close).toHaveBeenCalled();
-    expect(sw.self.clients.openWindow).toHaveBeenCalledWith("https://cctui.example/n/tokA");
-  });
+	it('drops the previous release cache once a navigation sees a new version', async () => {
+		const sw = boot();
+		await sw.activate();
+		await sw.get(ASSET).response;
 
-  it("a body click focuses the window already on the link", async () => {
-    const sw = load(CHROME);
-    const notification = { close: vi.fn(), data: { url: "https://cctui.example/sessions/s1" } };
-    await sw.fire("notificationclick", { action: "", notification });
-    expect(sw.appWindow.focus).toHaveBeenCalled();
-    expect(sw.self.clients.openWindow).not.toHaveBeenCalled();
-  });
+		sw.release('v2');
+		await sw.navigate();
+		expect([...sw.store.keys()]).toEqual([]);
 
-  it("a non-http link falls back to the app root", async () => {
-    const sw = load(CHROME);
-    const notification = { close: vi.fn(), data: { url: "ftp://files.example/x" } };
-    await sw.fire("notificationclick", { action: "", notification });
-    expect(sw.self.clients.openWindow).toHaveBeenCalledWith("https://cctui.example/");
-  });
+		await sw.get(ASSET).response;
+		expect(sw.assetFetches()).toBe(2);
+		expect([...sw.store.keys()]).toEqual(['cctui-shell-v2']);
+	});
 
-  it("ignores a push it cannot parse", async () => {
-    const sw = load(CHROME);
-    const json = () => {
-      throw new SyntaxError("bad");
-    };
-    await sw.fire("push", { data: { json } });
-    expect(sw.self.registration.showNotification).not.toHaveBeenCalled();
-  });
+	it('keeps the cache it has when the version check fails', async () => {
+		const sw = boot();
+		await sw.activate();
+		await sw.get(ASSET).response;
+
+		sw.release(new Error('offline'));
+		await sw.navigate();
+		await sw.get(ASSET).response;
+
+		expect(sw.assetFetches()).toBe(1);
+		expect([...sw.store.keys()]).toEqual(['cctui-shell-v1']);
+	});
+
+	it('does not cache a failed asset response', async () => {
+		const sw = boot();
+		await sw.activate();
+		const res = await sw.get('/_app/immutable/missing.js').response;
+		expect(res?.status).toBe(404);
+		expect(sw.store.get('cctui-shell-v1')?.size ?? 0).toBe(0);
+	});
+
+	it('passes assets through until a version is known', async () => {
+		const sw = boot();
+		sw.release(new Error('offline'));
+		await sw.activate();
+		await sw.get(ASSET).response;
+		expect(sw.store.size).toBe(0);
+	});
 });

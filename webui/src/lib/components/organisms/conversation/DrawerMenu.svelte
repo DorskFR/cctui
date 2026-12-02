@@ -8,6 +8,8 @@
 	import { cctuiverseConfig, loadCctuiverseConfig } from '#lib/cctuiverseConfig.svelte.ts';
 	import { Button, Icon, Menu, Modal, Text, type MenuItem } from '@dorsk/tsumikit';
 	import { nameOf } from '#lib/sessionName.ts';
+	import HeaderLabels from './HeaderLabels.svelte';
+	import type { LabelHandlers } from './headerLabels';
 	import { m } from '#lib/paraglide/messages.js';
 	import { hasFeature } from '#lib/features.svelte.ts';
 
@@ -27,7 +29,9 @@
 		onforkselect,
 		forkSelectActive = false,
 		onsetroom,
-		onclearroom
+		onclearroom,
+		onpin,
+		labels
 	}: {
 		session: SessionListItem;
 		archived: boolean;
@@ -45,12 +49,17 @@
 		forkSelectActive?: boolean;
 		onsetroom?: (sessionId: string, pick: { id: string } | { name: string }) => void;
 		onclearroom?: (sessionId: string) => void;
+		/** Omitted → no pin entry. */
+		onpin?: () => void;
+		/** Omitted, or without `onAttachLabel` → no labels entry. */
+		labels?: LabelHandlers;
 	} = $props();
 
 	const plainTitle = $derived(nameOf(session) || session.working_dir);
 
 	let keepaliveOpen = $state(false);
 	let roomOpen = $state(false);
+	let labelsOpen = $state(false);
 	let inviteOpen = $state(false);
 	let joinOpen = $state(false);
 
@@ -132,6 +141,20 @@
 				: [])
 		]),
 		...group(m.drawer_menu_group_session(), [
+			...(onpin
+				? [
+						{
+							label: session.pinned ? m.sessions_unpin_aria() : m.sessions_pin_aria(),
+							icon: 'star' as const,
+							pressed: session.pinned,
+							attrs: { title: session.pinned ? m.sessions_unpin_title() : m.sessions_pin_title() },
+							onselect: onpin
+						}
+					]
+				: []),
+			...(labels?.onAttachLabel
+				? [{ label: m.sessions_labels_menu(), icon: 'tag' as const, onselect: () => (labelsOpen = true) }]
+				: []),
 			...(onsearch
 				? [
 						{
@@ -172,7 +195,7 @@
 	<Text size="xs" tone="faint" weight="medium">{item.label}</Text>
 {/snippet}
 
-<Menu label={m.drawer_more_actions()} items={overflowItems} placement="bottom-end" variant="ghost" {box}>
+<Menu label={m.drawer_more_actions()} items={overflowItems} placement="bottom-end" variant="ghost" {box} style="position: relative">
 	{#snippet trigger()}
 		<span class="mtrig" data-journey="actions" title={m.drawer_more_actions()}>
 			<Icon name="more" size={18} />
@@ -194,6 +217,17 @@
 
 {#if joinOpen}
 	<CctuiverseJoinModal sessionId={session.id} defaultLabel={plainTitle} onclose={() => (joinOpen = false)} />
+{/if}
+
+{#if labelsOpen && labels}
+	<Modal title={m.sessions_labels_menu()} onclose={() => (labelsOpen = false)}>
+		{#snippet body()}
+			<div class="labels" data-testid="labels-modal"><HeaderLabels {session} handlers={labels} /></div>
+		{/snippet}
+		{#snippet footer()}
+			<Button size="sm" variant="ghost" onclick={() => (labelsOpen = false)}>{m.common_close()}</Button>
+		{/snippet}
+	</Modal>
 {/if}
 
 {#if roomOpen}
@@ -220,9 +254,26 @@
 {/if}
 
 <style>
+	.labels {
+		display: flex;
+		flex-wrap: wrap;
+		gap: var(--sp-1);
+		min-width: 0;
+	}
 	.mtrig {
 		display: inline-flex;
 		align-items: center;
 		line-height: 1;
+	}
+	/* Chrome props make the trigger canonical, which drops the library's touch slab;
+	   the unpositioned span's slab resolves against the trigger button. */
+	@media (pointer: coarse) {
+		.mtrig::after {
+			content: '';
+			position: absolute;
+			inset-block: min(0px, calc((100% - var(--touch-target)) / 2));
+			inset-inline-start: min(0px, calc((100% - var(--touch-target)) / 2));
+			inset-inline-end: 0;
+		}
 	}
 </style>

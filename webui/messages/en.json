@@ -1,5 +1,37 @@
 {
 	"$schema": "https://inlang.com/schema/inlang-message-format",
+	"activity_menu": "Activity",
+	"activity_title": "Activity",
+	"activity_info": "One log of inbox deliveries, dispatches, events and notifications, newest first. Failures are listed on top.",
+	"activity_kind_label": "Kind",
+	"activity_kind_inbox": "Inbox",
+	"activity_kind_dispatch": "Dispatch",
+	"activity_kind_event": "Event",
+	"activity_kind_notification": "Notification",
+	"activity_state_label": "State",
+	"activity_state_failed": "Failed",
+	"activity_state_pending": "Pending",
+	"activity_state_ok": "Done",
+	"activity_state_cancelled": "Cancelled",
+	"activity_search": "Search source or text",
+	"activity_from": "From",
+	"activity_to": "To",
+	"activity_clear_filters": "Clear filters",
+	"activity_problems": "Needs attention · {count}",
+	"activity_everything_else": "Everything else · {count}",
+	"activity_empty": "No activity yet.",
+	"activity_empty_filtered": "Nothing matches these filters.",
+	"activity_retry": "Retry",
+	"activity_retried": "Dispatched again.",
+	"activity_details": "Details",
+	"activity_hide_details": "Hide details",
+	"activity_dismiss": "Dismiss",
+	"activity_cancel": "Cancel",
+	"activity_open": "Open",
+	"activity_load_more": "Load older",
+	"activity_source_failed": "Couldn't load {source}: {error}",
+	"activity_today": "Today",
+	"activity_yesterday": "Yesterday",
 	"a11y_advanced_json": "Advanced settings JSON",
 	"a11y_alias_model": "Alias target model",
 	"a11y_alias_name": "Alias name",
@@ -224,6 +256,11 @@
 	"accounts_share_noun": "this account",
 	"accounts_shared_none": "Not shared",
 	"accounts_shared_with": "Shared with",
+	"acct_footer_shared_by_label": "Shared by",
+	"acct_footer_pool_excluded": "Excluded from pools",
+	"acct_footer_pool_excluded_help": "Pools and automatic picks skip this account; a launch that names it still uses it.",
+	"acct_footer_pool_exclude": "Exclude from pools",
+	"acct_footer_pool_include": "Include in pools",
 	"accounts_signin_chatgpt": "Sign in with ChatGPT",
 	"accounts_signin_claude": "Sign in with Claude",
 	"accounts_soft_5h_bypass": "5h bypass (min)",
@@ -748,21 +785,6 @@
 	"drawer_cost_source_langfuse": "Langfuse",
 	"drawer_cost_source_harness": "harness",
 	"drawer_cost_plan": "Billed to plan",
-	"sessions_langfuse_calls_short": [
-		{
-			"declarations": [
-				"input count",
-				"local countPlural = count: plural"
-			],
-			"selectors": [
-				"countPlural"
-			],
-			"match": {
-				"countPlural=one": "· {count} call",
-				"countPlural=other": "· {count} calls"
-			}
-		}
-	],
 	"drawer_thread_previous": "Previous session in this thread",
 	"drawer_thread_next": "Next session in this thread",
 	"drawer_thread_menu": "Sessions in this thread",
@@ -1240,7 +1262,6 @@
 	"notif_center_close": "Close notifications",
 	"notif_center_empty_description": "You are all caught up.",
 	"notif_center_empty_title": "No notifications",
-	"notif_center_mark_all": "Mark all read",
 	"notifications_needs_answer": "Needs an answer",
 	"notif_desktop_toggle": "Desktop notifications",
 	"notif_center_title": "Notifications",
@@ -1938,8 +1959,6 @@
 	"settings_sec_security": "Sign-in & security",
 	"settings_sec_machines": "Machines",
 	"settings_sec_provider_accounts": "Provider accounts",
-	"settings_sec_pools": "Pools & redirects",
-	"settings_sec_sharing": "Sharing",
 	"settings_sec_launch": "Launch & profiles",
 	"settings_sec_automation": "Automation",
 	"settings_sec_general": "General",
@@ -1979,19 +1998,6 @@
 	"settings_machines_none_help": "Enrol one with cctui-daemon; it shows up here once it connects.",
 	"settings_provider_accounts_label": "Provider accounts",
 	"settings_provider_accounts_help": "The OAuth and API accounts your sessions run on: providers, credentials, models, limits and resets, tool policy, service tokens, pools and redirects.",
-	"settings_pools_desc": "Pools and redirects are edited on the accounts board above.",
-	"settings_pool_eligible_title": "Pool eligibility",
-	"settings_pool_eligible_help": "Off keeps this account out of every pool and automatic pick; a launch that names it still uses it.",
-	"settings_pool_eligible_named": "Let pools use {name}",
-	"settings_pool_eligible_none": "You own no account yet",
-	"settings_sharing_desc": "Accounts you share with other users, and the ones they share with you.",
-	"settings_sharing_by_me": "Shared by me",
-	"settings_sharing_with": "With {names}",
-	"settings_sharing_manage": "Share an account",
-	"settings_sharing_manage_help": "Grant or revoke a share from the account's menu on the accounts board.",
-	"settings_sharing_with_me": "Shared with me",
-	"settings_sharing_from": "From {name}",
-	"settings_sharing_with_me_none": "Nobody shares an account with you",
 	"settings_profiles_title": "Profiles",
 	"settings_profiles_label": "Launch profiles",
 	"settings_profiles_help": "Presets for a new session: harness, account or pool, model, effort, permission mode, service tier and context. The new-session form picks from them.",
@@ -2468,28 +2474,7 @@
 	"dispatch_failed_refused": "refused",
 	"dispatch_failed_never_registered": "never started",
 	"dispatch_failed_rerun": "Re-dispatch",
-	"dispatch_failed_rerun_note": "Re-dispatching sends the stored fields as a new dispatch; its result is not posted back to the original caller.",
-	"dispatch_failed_rerun_env": "Can't be re-dispatched from here: its env ({keys}) is not stored. Re-send it from its original caller.",
-	"dispatch_failed_rerun_prompt": "Can't be re-dispatched from here: only the start of the prompt is stored. Re-send it from its original caller.",
-	"dispatch_failed_rerun_redacted": "Can't be re-dispatched from here: the prompt's <redacted> parts are stored only masked. Re-send it from its original caller.",
-	"dispatch_failed_rerun_payload": "Can't be re-dispatched from here: the payload was too large to store. Re-send it from its original caller.",
 	"dispatch_failed_details": "Details",
-	"dispatch_failed_group_resolved": "Resolved: a later dispatch of the same work ran.",
-	"dispatch_failed_group_count": [
-		{
-			"declarations": [
-				"input count",
-				"local countPlural = count: plural"
-			],
-			"selectors": [
-				"countPlural"
-			],
-			"match": {
-				"countPlural=one": "1 dispatch",
-				"countPlural=other": "{count} dispatches"
-			}
-		}
-	],
 	"dispatch_failed_dismiss": "Dismiss",
 	"dispatch_failed_dismiss_all": "Dismiss all",
 	"dispatch_failed_resolved": "resolved",
@@ -2500,9 +2485,6 @@
 	"dispatch_failed_log_tail": "Last worker log lines",
 	"dispatch_failed_logs_unavailable": "Worker logs unavailable: {error}",
 	"dispatch_failed_older": "Older failures: {count}",
-	"dispatch_failed_history": "Failed dispatches",
-	"dispatch_failed_history_subtitle": "The last 7 days, dismissed ones included.",
-	"dispatch_failed_history_empty": "No failed dispatch in the last 7 days.",
 	"dispatch_failed_link": [
 		{
 			"declarations": [
@@ -2979,18 +2961,14 @@
 	"voice_note_pause": "Pause voice note",
 	"voice_note_transcript": "Transcript",
 	"voice_note_notification": "🔊 Voice note from {session}",
-	"voice_dictate_label": "Tap to dictate",
-	"voice_dictate_title": "Tap to dictate into the message box, tap again to send",
 	"voice_dictation_empty": "Nothing was heard",
 	"voice_live_toggle": "Voice",
-	"voice_live_toggle_title": "Voice mode: talk with the session hands-free",
 	"voice_dictate_hint": "Dictate into the message box: tap to start, tap again to send, or hold to talk",
 	"voice_dictate_recording": "Recording",
 	"voice_dictate_stop": "Stop and send",
 	"voice_dictate_discard": "Discard recording",
 	"voice_live_hint": "Live voice conversation with this session",
 	"voice_live_item": "Live voice",
-	"voice_menu": "More voice options",
 	"voice_live_connecting": "Connecting",
 	"voice_live_listening": "Listening",
 	"voice_live_thinking": "Thinking",
@@ -3014,6 +2992,9 @@
 	"readaloud_full_tag": "Full",
 	"voice_user_spoken": "Spoken through the microphone",
 	"voice_user_dictated": "Dictated: may contain transcription errors",
+	"composer_voice_transcribing": "Transcribing…",
+	"composer_voice_end": "End",
+	"composer_voice_notif_history": "History",
 	"cctuiverse_linked_marker": "Linked with {peer} via cctuiverse",
 	"cctuiverse_external_badge": "external",
 	"cctuiverse_external_title": "Sent by a session on another cctui",
@@ -3104,34 +3085,6 @@
 			}
 		}
 	],
-	"nav_inbox": "Inbox",
-	"inbox_title": "Inbox",
-	"inbox_subtitle": "Events queued for your sessions, by lane. Pending events wait for the lane's session to be idle; dead events gave up after their retries.",
-	"inbox_empty": "No inbox events.",
-	"inbox_status_pending": "Pending",
-	"inbox_status_delivered": "Delivered",
-	"inbox_status_dead": "Dead",
-	"inbox_status_cancelled": "Cancelled",
-	"inbox_landed_in": "Landed in",
-	"inbox_delivered_as": "as {mode}",
-	"inbox_attempts": [
-		{
-			"declarations": [
-				"input count",
-				"local countPlural = count: plural"
-			],
-			"selectors": [
-				"countPlural"
-			],
-			"match": {
-				"countPlural=one": "{count} attempt",
-				"countPlural=other": "{count} attempts"
-			}
-		}
-	],
-	"inbox_cancel": "Cancel",
-	"inbox_retry": "Retry",
-	"inbox_waiting_until": "Not before {at}",
 	"nav_schedules": "Schedules",
 	"schedules_title": "Schedules",
 	"schedules_subtitle": "Prompts that start a session on a recurring schedule. A paused schedule keeps its settings and can still be run by hand.",
@@ -3490,5 +3443,8 @@
 	"error_session_missing_body": "This session was archived or deleted.",
 	"error_session_missing_title": "Session not found",
 	"list_auto_approve": "auto-approve",
-	"pagehead_info": "About this page"
+	"pagehead_info": "About this page",
+	"pwa_install_ios_label": "Install on iPhone or iPad",
+	"pwa_install_ios_help": "In Safari, tap Share, then Add to Home Screen. iOS only delivers push notifications to the installed app.",
+	"provider_pill_context": "Context"
 }

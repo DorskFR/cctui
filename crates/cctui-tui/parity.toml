@@ -1754,13 +1754,13 @@ reason = "the inbox is an automation ingress for n8n and webhooks; the TUI keeps
 
 [[route]]
 id = "get_inbox_events_by_id"
-# GET /inbox/events/{id} — Read one inbox event, or cancel it while pending.
+# GET /inbox/events/{id} — Read one inbox event, or cancel it while pending or dead.
 tui = "waived"
 reason = "the inbox is an automation ingress for n8n and webhooks; the TUI keeps the operator loop"
 
 [[route]]
 id = "delete_inbox_events_by_id"
-# DELETE /inbox/events/{id} — Read one inbox event, or cancel it while pending.
+# DELETE /inbox/events/{id} — Read one inbox event, or cancel it while pending or dead.
 tui = "waived"
 reason = "the inbox is an automation ingress for n8n and webhooks; the TUI keeps the operator loop"
 

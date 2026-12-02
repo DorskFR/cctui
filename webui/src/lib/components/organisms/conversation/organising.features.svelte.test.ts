@@ -114,10 +114,11 @@ describe('conversation pane organising gates', () => {
 		expect(model.slice(at, model.indexOf(');', at))).toContain("hasFeature('machine_spawn')");
 	});
 
-	it('shows header label chips only with organising', () => {
+	it('offers the labels entry in ⋯ only with organising, never an inline picker on the title', () => {
 		expect(header).toContain("const showLabels = $derived(hasFeature('organising'));");
-		expect(title).toContain('{#if showLabels && session.labels.length === 0 && labels.onAttachLabel}');
-		expect(header).toContain('{#if showLabels && session.labels.length > 0 && !compact}');
+		expect(header).toContain('labels={showLabels ? labels : undefined}');
+		expect(title).not.toContain('HeaderLabels');
+		expect(title).not.toContain('showLabels');
 	});
 
 	it('drops the keep action when no pin handler is given', () => {

@@ -18,7 +18,6 @@ const HEADERS: Record<string, { route: string; head: string }> = {
 		route: './accounts/+page.svelte',
 		head: '../lib/components/organisms/accounts/AccountsPanel.svelte'
 	},
-	'/inbox': { route: './inbox/+page.svelte', head: './inbox/+page.svelte' },
 	'/schedules': { route: './schedules/+page.svelte', head: './schedules/+page.svelte' },
 	'/webhooks': { route: './webhooks/+page.svelte', head: './webhooks/+page.svelte' },
 	'/settings': { route: './settings/[page]/+page.svelte', head: './settings/[page]/+page.svelte' },
@@ -26,10 +25,7 @@ const HEADERS: Record<string, { route: string; head: string }> = {
 		route: './settings/[page]/+page.svelte',
 		head: '../lib/components/organisms/events/EventsPanel.svelte'
 	},
-	'/dispatch-failures': {
-		route: './dispatch-failures/+page.svelte',
-		head: './dispatch-failures/+page.svelte'
-	}
+	'/activity': { route: './activity/+page.svelte', head: './activity/+page.svelte' }
 };
 
 const OWN_TOOLBAR = new Set(['/sessions']);

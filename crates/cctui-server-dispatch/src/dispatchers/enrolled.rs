@@ -105,6 +105,11 @@ impl EnrolledDispatcher {
         Self { name: name.into(), dispatcher_id, bus, dedup_check: false }
     }
 
+    #[must_use]
+    pub const fn dispatcher_id(&self) -> Uuid {
+        self.dispatcher_id
+    }
+
     /// Mark the dispatcher as answering the dedup pre-check.
     #[must_use]
     pub const fn with_dedup_check(mut self, announced: bool) -> Self {
@@ -249,10 +254,11 @@ async fn dispatch_held(
     bus: &Bus,
     dispatcher_id: Uuid,
     name: &str,
+    request_id: Uuid,
     spec: &WireDispatchSpec,
     hold: Duration,
 ) -> Result<DispatcherFrameUp, DispatchError> {
-    dispatch_held_with(&HELD, bus, dispatcher_id, name, spec, hold).await
+    dispatch_held_with(&HELD, bus, dispatcher_id, name, request_id, spec, hold).await
 }
 
 #[allow(clippy::significant_drop_tightening)]
@@ -261,6 +267,7 @@ async fn dispatch_held_with(
     bus: &Bus,
     dispatcher_id: Uuid,
     name: &str,
+    request_id: Uuid,
     spec: &WireDispatchSpec,
     hold: Duration,
 ) -> Result<DispatcherFrameUp, DispatchError> {
@@ -268,7 +275,6 @@ async fn dispatch_held_with(
     let mut attempt = 0usize;
     let mut permit = None;
     loop {
-        let request_id = Uuid::new_v4();
         let frame = DispatcherFrameDown::Dispatch { request_id, spec: spec.clone() };
         let err = match bus.request_dispatcher(dispatcher_id, request_id, frame).await {
             Ok(reply) => return Ok(reply),
@@ -325,9 +331,24 @@ impl Dispatcher for EnrolledDispatcher {
     }
 
     async fn dispatch(&self, spec: &DispatchSpec<'_>) -> Result<DispatchHandle, DispatchError> {
+        self.dispatch_tracked(spec, Uuid::new_v4()).await
+    }
+
+    async fn dispatch_tracked(
+        &self,
+        spec: &DispatchSpec<'_>,
+        request_id: Uuid,
+    ) -> Result<DispatchHandle, DispatchError> {
         let wire = wire_spec(spec);
-        let reply =
-            dispatch_held(&self.bus, self.dispatcher_id, &self.name, &wire, DISPATCH_HOLD).await?;
+        let reply = dispatch_held(
+            &self.bus,
+            self.dispatcher_id,
+            &self.name,
+            request_id,
+            &wire,
+            DISPATCH_HOLD,
+        )
+        .await?;
         match reply {
             DispatcherFrameUp::DispatchResult {
                 handle,
@@ -521,6 +542,7 @@ mod tests {
     async fn dispatch_survives_a_dispatcher_restart_within_the_hold() {
         let bus = bus();
         let id = Uuid::new_v4();
+        let tracked = Uuid::new_v4();
 
         let late = bus.clone();
         tokio::spawn(async move {
@@ -531,6 +553,7 @@ mod tests {
             let DispatcherFrameDown::Dispatch { request_id, spec } = frame else {
                 panic!("expected Dispatch");
             };
+            assert_eq!(request_id, tracked, "a held retry keeps the caller's request id");
             assert!(late.resolve_dispatcher_reply(
                 request_id,
                 DispatcherFrameUp::DispatchResult {
@@ -547,7 +570,8 @@ mod tests {
         });
 
         let reply =
-            dispatch_held(&bus, id, "k8s", &spec("sess-restart"), Duration::from_secs(10)).await;
+            dispatch_held(&bus, id, "k8s", tracked, &spec("sess-restart"), Duration::from_secs(10))
+                .await;
         match reply.unwrap() {
             DispatcherFrameUp::DispatchResult { handle, error, .. } => {
                 assert_eq!(handle, "job/worker-1");
@@ -565,9 +589,16 @@ mod tests {
         let id = Uuid::new_v4();
         let (tx, mut rx) = mpsc::channel::<DispatcherFrameDown>(8);
 
-        let err = dispatch_held(&bus, id, "k8s", &spec("sess-lost"), Duration::from_millis(1500))
-            .await
-            .unwrap_err();
+        let err = dispatch_held(
+            &bus,
+            id,
+            "k8s",
+            Uuid::new_v4(),
+            &spec("sess-lost"),
+            Duration::from_millis(1500),
+        )
+        .await
+        .unwrap_err();
         assert!(
             matches!(&err, DispatchError::Backend(m) if m.contains("k8s") && m.contains("offline"))
         );
@@ -588,18 +619,33 @@ mod tests {
         let holder = {
             let (held, bus) = (held.clone(), bus.clone());
             tokio::spawn(async move {
-                dispatch_held_with(&held, &bus, id, "k8s", &spec("sess-a"), Duration::from_secs(2))
-                    .await
+                dispatch_held_with(
+                    &held,
+                    &bus,
+                    id,
+                    "k8s",
+                    Uuid::new_v4(),
+                    &spec("sess-a"),
+                    Duration::from_secs(2),
+                )
+                .await
             })
         };
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(held.available_permits(), 0);
 
         let started = tokio::time::Instant::now();
-        let err =
-            dispatch_held_with(&held, &bus, id, "k8s", &spec("sess-b"), Duration::from_secs(10))
-                .await
-                .unwrap_err();
+        let err = dispatch_held_with(
+            &held,
+            &bus,
+            id,
+            "k8s",
+            Uuid::new_v4(),
+            &spec("sess-b"),
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap_err();
         assert!(started.elapsed() < Duration::from_secs(1), "over the cap must fail fast");
         assert!(matches!(&err, DispatchError::Backend(m) if m.contains("offline")));
 
@@ -629,9 +675,17 @@ mod tests {
             ));
         });
         let exhausted = std::sync::Arc::new(Semaphore::new(0));
-        dispatch_held_with(&exhausted, &bus, id, "k8s", &spec("sess-c"), Duration::from_secs(2))
-            .await
-            .expect("a present dispatcher needs no hold permit");
+        dispatch_held_with(
+            &exhausted,
+            &bus,
+            id,
+            "k8s",
+            Uuid::new_v4(),
+            &spec("sess-c"),
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("a present dispatcher needs no hold permit");
         fake.await.unwrap();
     }
 
@@ -785,9 +839,16 @@ mod tests {
         });
 
         let started = tokio::time::Instant::now();
-        let err = dispatch_held(&bus, id, "k8s", &spec("sess-slow"), Duration::from_secs(10))
-            .await
-            .unwrap_err();
+        let err = dispatch_held(
+            &bus,
+            id,
+            "k8s",
+            Uuid::new_v4(),
+            &spec("sess-slow"),
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(&err, DispatchError::Unconfirmed(m) if m.contains("k8s")), "{err}");
         assert!(
             started.elapsed() >= cctui_server_kernel::bus::DISPATCH_REPLY_TIMEOUT,

@@ -23,9 +23,10 @@ const render = (status: LiveStatus, over: Partial<LiveVoice> = {}, landed = fals
 		interrupt: vi.fn(),
 		...over
 	} as unknown as LiveVoice;
-	comp = mount(LiveVoiceBar, { target: document.body, props: { voice, onstop: vi.fn(), landed } });
+	const onstop = vi.fn();
+	comp = mount(LiveVoiceBar, { target: document.body, props: { voice, onstop, landed } });
 	flushSync();
-	return voice;
+	return { voice, onstop };
 };
 
 const text = () => document.body.textContent ?? '';
@@ -54,5 +55,28 @@ describe('LiveVoiceBar', () => {
 	it('leaves the spoken language to Settings → Voice', () => {
 		render('listening');
 		expect(document.querySelector('select')).toBeNull();
+	});
+
+	it('is one compact bar: orb, status, mute and a red End that leaves voice mode', () => {
+		const { onstop } = render('listening', { level: 0.2 });
+		const bar = document.querySelector('[data-journey="voice-live"]') as HTMLElement;
+		expect(bar.querySelector('.orb')).not.toBeNull();
+		expect(bar.querySelector('[role="meter"], meter')).toBeNull();
+		expect(bar.querySelector('button[aria-label="Mute microphone"]')).not.toBeNull();
+		const end = [...bar.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'End');
+		expect(end?.classList.contains('btn-danger')).toBe(true);
+		end?.click();
+		expect(onstop).toHaveBeenCalledTimes(1);
+	});
+
+	it('offers to stop the reading only while speaking', () => {
+		const { voice } = render('speaking');
+		const stop = document.querySelector<HTMLButtonElement>('button[aria-label="Stop reading"]');
+		stop?.click();
+		expect(voice.interrupt).toHaveBeenCalledTimes(1);
+		if (comp) unmount(comp);
+		document.body.innerHTML = '';
+		render('listening');
+		expect(document.querySelector('button[aria-label="Stop reading"]')).toBeNull();
 	});
 });

@@ -5,6 +5,7 @@ import type { SessionListItem } from "@bindings/SessionListItem";
 import type { Notification as Notice } from "@bindings/Notification";
 import { isUnread, noticeHref } from "./notifications.svelte";
 import { freshResults } from "./outcome";
+import { setAppBadge } from "./appBadge";
 
 const RETIRED_KEYS = ["cctui_notify_enabled", "cctui_notify_sound"];
 const BRAND = "cctui";
@@ -36,6 +37,8 @@ class Notifier {
   private announced: Set<string> | null = null;
   /** Last badge count, replayed when the base title changes. */
   private badgeCount = 0;
+  /** Count last mirrored on the installed app icon; null until the first sync. */
+  private appBadge: number | null = null;
   /** Server-wide instance name (`/version.instance_name`); part of the tab title. */
   private instanceName: string | null = null;
   /** The open conversation's display name; leads the tab title. */
@@ -132,6 +135,10 @@ class Notifier {
   }
 
   setUnread(count: number) {
+    if (browser && count !== this.appBadge) {
+      this.appBadge = count;
+      setAppBadge(count);
+    }
     this.updateBadge(count);
   }
 

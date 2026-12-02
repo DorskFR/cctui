@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { goto } from '$app/navigation';
 	import { useMe, useVersion } from '#lib/queries/index.ts';
 	import { releaseChannel, versionLine } from '#lib/releaseChannel.ts';
 	import { auth } from '#lib/auth.svelte.ts';
@@ -43,6 +44,7 @@
 			: latest
 				? [{ label: m.nav_update_available({ version: latest }), icon: 'arrow-up' as const, disabled: true }]
 				: []),
+		{ id: 'activity', label: m.activity_menu(), icon: 'clock' as const, onselect: () => void goto('/activity') },
 		{ label: m.nav_log_out(), icon: 'log-out' as const, danger: true, onselect: () => void auth.logout() }
 	]);
 </script>

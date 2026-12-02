@@ -80,13 +80,14 @@ const tap = async () => {
 	fire(mic()!, 'pointerdown');
 	await settle();
 	vi.advanceTimersByTime(80);
-	fire(mic()!, 'pointerup');
+	fire(document.body, 'pointerup');
 	await settle();
 };
 const dictate = async () => {
 	await tap();
 	vi.advanceTimersByTime(3000);
-	await tap();
+	fire(document.querySelector('button[aria-label="Stop and send"]')!, 'click');
+	await settle();
 };
 
 describe('spawn prompt dictation', () => {
@@ -101,6 +102,22 @@ describe('spawn prompt dictation', () => {
 		expect(mic()).not.toBeNull();
 		expect(document.querySelector('[data-journey="voice-controls"]')).not.toBeNull();
 		expect(document.querySelector('button[aria-label="More voice options"]')).toBeNull();
+	});
+
+	it('records inside the prompt tools rather than in a floating panel', async () => {
+		render({ stt: true, tts: false });
+		await tap();
+		const host = document.querySelector('[data-journey="spawn-dictation"]') as HTMLElement;
+		const bar = host.querySelector<HTMLElement>('[data-journey="voice-recording"]');
+		expect(bar?.dataset.phase).toBe('recording');
+		expect(host.classList.contains('active')).toBe(true);
+		expect(bar?.querySelector('button[aria-label="Stop and send"]')).not.toBeNull();
+		expect(mic()).toBeNull();
+		bar?.querySelector<HTMLButtonElement>('button[aria-label="Discard recording"]')?.click();
+		await settle();
+		expect(host.querySelector('[data-journey="voice-recording"]')).toBeNull();
+		expect(mic()).not.toBeNull();
+		expect(postForm).not.toHaveBeenCalled();
 	});
 
 	it('lands the dictated transcript in the prompt', async () => {

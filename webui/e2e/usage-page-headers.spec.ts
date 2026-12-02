@@ -5,7 +5,7 @@ import { stubApi, watch } from './tiles.fixture';
 const SHOTS = process.env.PAGE_HEADER_SHOTS;
 const langfuse = { available: false, host: null, public_host: null, project_id: null };
 
-const PAGES = ['/', '/bookmarks', '/accounts', '/inbox', '/schedules', '/webhooks', '/dispatch-failures'];
+const PAGES = ['/', '/bookmarks', '/accounts', '/schedules', '/webhooks', '/activity'];
 
 async function stub(page: Page) {
 	await stubApi(page, []);

@@ -337,9 +337,9 @@ pub async fn cancel<S: SessionsContext>(
     match store::cancel(state.pool(), ctx.owner_filter(), id).await? {
         Cancel::Cancelled => Ok(StatusCode::NO_CONTENT),
         Cancel::NotFound => Err(not_found()),
-        Cancel::NotPending(status) => Err(AppError::new(
+        Cancel::NotCancellable(status) => Err(AppError::new(
             StatusCode::CONFLICT,
-            format!("the event is {status}: only a pending event can be cancelled"),
+            format!("the event is {status}: only a pending or dead event can be cancelled"),
         )),
     }
 }

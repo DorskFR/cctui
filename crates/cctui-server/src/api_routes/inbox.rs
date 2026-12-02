@@ -26,7 +26,7 @@ pub(super) fn register(r: Routes) -> Routes {
     .add(
         &[Method::GET, Method::DELETE],
         "/inbox/events/{id}",
-        "Read one inbox event, or cancel it while pending.",
+        "Read one inbox event, or cancel it while pending or dead.",
         get(cctui_server_sessions::routes::inbox::get_one::<crate::state::AppState>)
             .delete(cctui_server_sessions::routes::inbox::cancel::<crate::state::AppState>),
         Authn::Bearer,

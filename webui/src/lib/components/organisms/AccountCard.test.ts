@@ -12,6 +12,9 @@ const degraded = {
 	incidents: []
 };
 
+const update = vi.fn(async () => ({}));
+let shares: { user_name: string }[] = [];
+
 vi.mock('#lib/queries/index.ts', () => ({
 	useAllAccountsUsage: () => ({
 		data: [
@@ -19,8 +22,12 @@ vi.mock('#lib/queries/index.ts', () => ({
 			{ account: 'acct', provider: 'openai', windows: [], provider_status: degraded }
 		]
 	}),
-	useResourceShares: () => ({ data: [] }),
-	useAccountActions: () => ({})
+	useResourceShares: () => ({
+		get data() {
+			return shares;
+		}
+	}),
+	useAccountActions: () => ({ update })
 }));
 vi.mock('#lib/components/organisms/accounts/ProviderColumn.svelte', () => ({ default: () => {} }));
 vi.mock('#lib/components/molecules/ResourceShares.svelte', () => ({ default: () => {} }));
@@ -31,6 +38,8 @@ let comp: ReturnType<typeof mount> | null = null;
 afterEach(() => {
 	if (comp) unmount(comp);
 	comp = null;
+	shares = [];
+	update.mockClear();
 	document.body.innerHTML = '';
 });
 
@@ -39,6 +48,7 @@ const account = {
 	name: 'alpha',
 	emoji: null,
 	user_name: 'owner',
+	pool_eligible: true,
 	providers: [
 		{ id: 'p1', account_id: 'acct', provider: 'anthropic', family: 'anthropic' },
 		{ id: 'p2', account_id: 'acct', provider: 'openai', family: 'openai' }
@@ -95,5 +105,66 @@ describe('AccountCard menu ownership', () => {
 		expect(offers('Edit')).toBe(false);
 		expect(offers('Delete')).toBe(false);
 		expect(offers('Add provider')).toBe(false);
+	});
+});
+
+const footer = () => (document.querySelector('footer.foot') as HTMLElement).textContent ?? '';
+
+describe('AccountCard footer', () => {
+	it('names the owner of an account shared with me', () => {
+		comp = mount(AccountCard, { target: document.body, props: { account, owned: false } });
+		flushSync();
+		expect(document.querySelector('[data-testid="acct-shared-by"]')?.textContent).toMatch(/Shared by\s+owner/);
+	});
+
+	it('lists who an owned account is shared with, and no owner line', () => {
+		shares = [{ user_name: 'n8n' }, { user_name: 'tonbo' }];
+		comp = mount(AccountCard, { target: document.body, props: { account, owned: true, canShare: true } });
+		flushSync();
+		expect(footer()).toMatch(/Shared with\s+n8n, tonbo/);
+		expect(footer()).toContain('Manage sharing');
+		expect(document.querySelector('[data-testid="acct-shared-by"]')).toBeNull();
+	});
+
+	it('marks an account excluded from pools, and only that one', () => {
+		comp = mount(AccountCard, { target: document.body, props: { account: { ...account, pool_eligible: false }, owned: true } });
+		flushSync();
+		expect(document.querySelector('[data-testid="acct-pool-excluded"]')?.textContent).toContain('Excluded from pools');
+		unmount(comp);
+		comp = mount(AccountCard, { target: document.body, props: { account, owned: true } });
+		flushSync();
+		expect(document.querySelector('[data-testid="acct-pool-excluded"]')).toBeNull();
+	});
+});
+
+describe('AccountCard pool eligibility toggle', () => {
+	const click = (label: string) =>
+		([...document.querySelectorAll('[role="menuitem"]')] as HTMLElement[])
+			.find((r) => (r.textContent?.trim() ?? '').endsWith(label))
+			?.click();
+
+	it('lets the owner exclude an eligible account from pools', async () => {
+		comp = mount(AccountCard, { target: document.body, props: { account, owned: true } });
+		flushSync();
+		await openMenu();
+		expect(offers('Include in pools')).toBe(false);
+		click('Exclude from pools');
+		expect(update).toHaveBeenCalledWith('acct', { pool_eligible: false });
+	});
+
+	it('lets the owner bring an excluded account back into pools', async () => {
+		comp = mount(AccountCard, { target: document.body, props: { account: { ...account, pool_eligible: false }, owned: true } });
+		flushSync();
+		await openMenu();
+		click('Include in pools');
+		expect(update).toHaveBeenCalledWith('acct', { pool_eligible: true });
+	});
+
+	it('offers no pool toggle on an account shared with me', async () => {
+		comp = mount(AccountCard, { target: document.body, props: { account, owned: false } });
+		flushSync();
+		await openMenu();
+		expect(offers('Exclude from pools')).toBe(false);
+		expect(offers('Include in pools')).toBe(false);
 	});
 });

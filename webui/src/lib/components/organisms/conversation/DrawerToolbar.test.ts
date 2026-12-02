@@ -252,9 +252,38 @@ describe('drawer toolbar sizing', () => {
 		expect(panels).toContain('style={CTL}');
 	});
 
-	it('wraps the behaviour group under the filters on a phone instead of clipping it', () => {
+	it('stays one row on a phone: the quick chips fold into the filter dots', () => {
+		expect(css).not.toContain('flex-wrap: wrap');
 		const q = css.slice(css.indexOf('@container drawer-toolbar (max-width: 32rem)'));
-		expect(q.slice(0, q.indexOf('\n\t}'))).toContain('flex-wrap: wrap');
+		const body = q.slice(0, q.indexOf('\n\t}\n'));
+		expect(body).toMatch(/\.quickset \{\s*display: none;/);
+		expect(body).toMatch(/\.dots \{\s*display: inline-flex;/);
+		const tiny = css.slice(css.indexOf('@container drawer-toolbar (max-width: 25rem)'));
+		expect(tiny.slice(0, tiny.indexOf('\n\t}\n'))).toMatch(/\.autolbl \{\s*display: none;/);
+	});
+
+	it('marks each quick group on the filter trigger: filled shown, hollow hidden, dashed partial', async () => {
+		const bar = await render({
+			view: { ...view(), msgFilter: { ...allFilter(true), user: false, tool: false } }
+		});
+		const dots = [...bar.querySelectorAll<HTMLElement>('[data-journey="filter-menu"] .dot')];
+		expect(dots).toHaveLength(3);
+		expect(dots.map((d) => d.classList.contains('on'))).toEqual([true, false, false]);
+		expect(dots.map((d) => d.classList.contains('part'))).toEqual([false, false, true]);
+		expect(dots.map((d) => d.style.getPropertyValue('--tint'))).toEqual([
+			'var(--role-assistant)',
+			'var(--role-user)',
+			'var(--role-tool)'
+		]);
+	});
+
+	it('toggles auto-approve from its visible label too', async () => {
+		const ontoggleAuto = vi.fn();
+		const bar = await render({ ontoggleAuto });
+		const label = bar.querySelector('label.auto') as HTMLLabelElement;
+		expect(label.querySelector('[data-journey="auto-approve"]')).not.toBeNull();
+		expect(label.querySelector('.autolbl')?.textContent).toBe('Auto-approve: off');
+		expect(bar.querySelector('[data-journey="auto-approve"]')?.getAttribute('aria-label')).toBe('Auto-approve: off');
 	});
 
 	it('matches the two chip icons in size', () => {

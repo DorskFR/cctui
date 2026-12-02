@@ -15,9 +15,9 @@ describe('a tile wears one row of header chrome', () => {
 		expect(composer).toContain('compact = false');
 	});
 
-	it('drops the meta row and the label strip', () => {
+	it('drops the subtitle and the provider pill', () => {
 		expect(markup).toMatch(/\{#if !compact\}\s*<HeaderMeta/);
-		expect(markup).toContain('{#if showLabels && session.labels.length > 0 && !compact}');
+		expect(markup).toMatch(/\{#if !compact\}\s*<HeaderSubtitle/);
 	});
 
 	it('puts interrupt and archive behind the ⋯ menu instead of the bar', () => {

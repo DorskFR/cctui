@@ -1,5 +1,37 @@
 {
 	"$schema": "https://inlang.com/schema/inlang-message-format",
+	"activity_menu": "Activité",
+	"activity_title": "Activité",
+	"activity_info": "Un seul journal des livraisons de la boîte de réception, des dispatchs, des événements et des notifications, du plus récent au plus ancien. Les échecs sont listés en premier.",
+	"activity_kind_label": "Type",
+	"activity_kind_inbox": "Boîte de réception",
+	"activity_kind_dispatch": "Dispatch",
+	"activity_kind_event": "Événement",
+	"activity_kind_notification": "Notification",
+	"activity_state_label": "État",
+	"activity_state_failed": "En échec",
+	"activity_state_pending": "En attente",
+	"activity_state_ok": "Terminé",
+	"activity_state_cancelled": "Annulé",
+	"activity_search": "Chercher une source ou un texte",
+	"activity_from": "Du",
+	"activity_to": "Au",
+	"activity_clear_filters": "Effacer les filtres",
+	"activity_problems": "À traiter · {count}",
+	"activity_everything_else": "Tout le reste · {count}",
+	"activity_empty": "Aucune activité pour l'instant.",
+	"activity_empty_filtered": "Rien ne correspond à ces filtres.",
+	"activity_retry": "Réessayer",
+	"activity_retried": "Relancé.",
+	"activity_details": "Détails",
+	"activity_hide_details": "Masquer les détails",
+	"activity_dismiss": "Écarter",
+	"activity_cancel": "Annuler",
+	"activity_open": "Ouvrir",
+	"activity_load_more": "Charger plus ancien",
+	"activity_source_failed": "Impossible de charger {source} : {error}",
+	"activity_today": "Aujourd'hui",
+	"activity_yesterday": "Hier",
 	"a11y_advanced_json": "JSON des réglages avancés",
 	"a11y_alias_model": "Modèle cible de l'alias",
 	"a11y_alias_name": "Nom de l'alias",
@@ -224,6 +256,11 @@
 	"accounts_share_noun": "ce compte",
 	"accounts_shared_none": "Non partagé",
 	"accounts_shared_with": "Partagé avec",
+	"acct_footer_shared_by_label": "Partagé par",
+	"acct_footer_pool_excluded": "Exclu des pools",
+	"acct_footer_pool_excluded_help": "Les pools et les choix automatiques ignorent ce compte ; un lancement qui le nomme l’utilise quand même.",
+	"acct_footer_pool_exclude": "Exclure des pools",
+	"acct_footer_pool_include": "Inclure dans les pools",
 	"accounts_signin_chatgpt": "Se connecter avec ChatGPT",
 	"accounts_signin_claude": "Se connecter avec Claude",
 	"accounts_soft_5h_bypass": "Contournement 5 h (min)",
@@ -748,21 +785,6 @@
 	"drawer_cost_source_langfuse": "Langfuse",
 	"drawer_cost_source_harness": "harnais",
 	"drawer_cost_plan": "Facturé au forfait",
-	"sessions_langfuse_calls_short": [
-		{
-			"declarations": [
-				"input count",
-				"local countPlural = count: plural"
-			],
-			"selectors": [
-				"countPlural"
-			],
-			"match": {
-				"countPlural=one": "· {count} appel",
-				"countPlural=other": "· {count} appels"
-			}
-		}
-	],
 	"drawer_thread_previous": "Session précédente du fil",
 	"drawer_thread_next": "Session suivante du fil",
 	"drawer_thread_menu": "Sessions du fil",
@@ -1240,7 +1262,6 @@
 	"notif_center_close": "Fermer les notifications",
 	"notif_center_empty_description": "Vous êtes à jour.",
 	"notif_center_empty_title": "Aucune notification",
-	"notif_center_mark_all": "Tout marquer comme lu",
 	"notifications_needs_answer": "Attend une réponse",
 	"notif_desktop_toggle": "Notifications du bureau",
 	"notif_center_title": "Notifications",
@@ -1938,8 +1959,6 @@
 	"settings_sec_security": "Connexion et sécurité",
 	"settings_sec_machines": "Machines",
 	"settings_sec_provider_accounts": "Comptes fournisseurs",
-	"settings_sec_pools": "Pools et redirections",
-	"settings_sec_sharing": "Partage",
 	"settings_sec_launch": "Lancement et profils",
 	"settings_sec_automation": "Automatisation",
 	"settings_sec_general": "Général",
@@ -1979,19 +1998,6 @@
 	"settings_machines_none_help": "Enrôlez-en une avec cctui-daemon ; elle apparaît ici dès qu’elle se connecte.",
 	"settings_provider_accounts_label": "Comptes fournisseurs",
 	"settings_provider_accounts_help": "Les comptes OAuth et API sur lesquels tournent vos sessions : fournisseurs, identifiants, modèles, limites et réinitialisations, politique d’outils, jetons de service, pools et redirections.",
-	"settings_pools_desc": "Les pools et redirections se modifient sur le tableau des comptes ci-dessus.",
-	"settings_pool_eligible_title": "Éligibilité aux pools",
-	"settings_pool_eligible_help": "Désactivé, ce compte reste hors de tous les pools et choix automatiques ; un lancement qui le nomme l’utilise toujours.",
-	"settings_pool_eligible_named": "Autoriser les pools à utiliser {name}",
-	"settings_pool_eligible_none": "Vous ne possédez encore aucun compte",
-	"settings_sharing_desc": "Les comptes que vous partagez avec d’autres utilisateurs, et ceux qu’ils partagent avec vous.",
-	"settings_sharing_by_me": "Partagés par moi",
-	"settings_sharing_with": "Avec {names}",
-	"settings_sharing_manage": "Partager un compte",
-	"settings_sharing_manage_help": "Accordez ou révoquez un partage depuis le menu du compte sur le tableau des comptes.",
-	"settings_sharing_with_me": "Partagés avec moi",
-	"settings_sharing_from": "De {name}",
-	"settings_sharing_with_me_none": "Personne ne partage de compte avec vous",
 	"settings_profiles_title": "Profils",
 	"settings_profiles_label": "Profils de lancement",
 	"settings_profiles_help": "Préréglages d’une nouvelle session : harnais, compte ou pool, modèle, effort, mode de permission, niveau de service et contexte. Le formulaire de nouvelle session les propose.",
@@ -2468,28 +2474,7 @@
 	"dispatch_failed_refused": "refusé",
 	"dispatch_failed_never_registered": "jamais démarré",
 	"dispatch_failed_rerun": "Redispatcher",
-	"dispatch_failed_rerun_note": "Redispatcher envoie les champs enregistrés comme un nouveau dispatch ; son résultat n'est pas renvoyé à l'appelant d'origine.",
-	"dispatch_failed_rerun_env": "Impossible de redispatcher d'ici : son env ({keys}) n'est pas enregistré. Renvoyez-le depuis l'appelant d'origine.",
-	"dispatch_failed_rerun_prompt": "Impossible de redispatcher d'ici : seul le début du prompt est enregistré. Renvoyez-le depuis l'appelant d'origine.",
-	"dispatch_failed_rerun_redacted": "Impossible de redispatcher d'ici : les passages <redacted> du prompt ne sont enregistrés que masqués. Renvoyez-le depuis l'appelant d'origine.",
-	"dispatch_failed_rerun_payload": "Impossible de redispatcher d'ici : le payload était trop volumineux pour être enregistré. Renvoyez-le depuis l'appelant d'origine.",
 	"dispatch_failed_details": "Détails",
-	"dispatch_failed_group_resolved": "Résolus : un envoi ultérieur du même travail a abouti.",
-	"dispatch_failed_group_count": [
-		{
-			"declarations": [
-				"input count",
-				"local countPlural = count: plural"
-			],
-			"selectors": [
-				"countPlural"
-			],
-			"match": {
-				"countPlural=one": "1 envoi",
-				"countPlural=other": "{count} envois"
-			}
-		}
-	],
 	"dispatch_failed_dismiss": "Masquer",
 	"dispatch_failed_dismiss_all": "Tout masquer",
 	"dispatch_failed_resolved": "résolu",
@@ -2500,9 +2485,6 @@
 	"dispatch_failed_log_tail": "Dernières lignes du journal du worker",
 	"dispatch_failed_logs_unavailable": "Journal du worker indisponible : {error}",
 	"dispatch_failed_older": "Échecs plus anciens : {count}",
-	"dispatch_failed_history": "Dispatches en échec",
-	"dispatch_failed_history_subtitle": "Les 7 derniers jours, y compris ceux masqués.",
-	"dispatch_failed_history_empty": "Aucun dispatch en échec ces 7 derniers jours.",
 	"dispatch_failed_link": [
 		{
 			"declarations": [
@@ -2979,18 +2961,14 @@
 	"voice_note_pause": "Mettre la note vocale en pause",
 	"voice_note_transcript": "Transcription",
 	"voice_note_notification": "🔊 Note vocale de {session}",
-	"voice_dictate_label": "Toucher pour dicter",
-	"voice_dictate_title": "Toucher pour dicter dans la zone de message, toucher à nouveau pour envoyer",
 	"voice_dictation_empty": "Rien n'a été entendu",
 	"voice_live_toggle": "Voix",
-	"voice_live_toggle_title": "Mode vocal : parler avec la session en mains libres",
 	"voice_dictate_hint": "Dicter dans la zone de message : toucher pour commencer, toucher à nouveau pour envoyer, ou maintenir pour parler",
 	"voice_dictate_recording": "Enregistrement",
 	"voice_dictate_stop": "Arrêter et envoyer",
 	"voice_dictate_discard": "Abandonner l'enregistrement",
 	"voice_live_hint": "Conversation vocale en direct avec cette session",
 	"voice_live_item": "Voix en direct",
-	"voice_menu": "Plus d’options vocales",
 	"voice_live_connecting": "Connexion",
 	"voice_live_listening": "À l'écoute",
 	"voice_live_thinking": "Réflexion",
@@ -3014,6 +2992,9 @@
 	"readaloud_full_tag": "Complet",
 	"voice_user_spoken": "Dicté au micro",
 	"voice_user_dictated": "Dicté : peut contenir des erreurs de transcription",
+	"composer_voice_transcribing": "Transcription…",
+	"composer_voice_end": "Terminer",
+	"composer_voice_notif_history": "Historique",
 	"cctuiverse_linked_marker": "Lié à {peer} via cctuiverse",
 	"cctuiverse_external_badge": "externe",
 	"cctuiverse_external_title": "Envoyé par une session d'un autre cctui",
@@ -3104,34 +3085,6 @@
 			}
 		}
 	],
-	"nav_inbox": "Boîte de réception",
-	"inbox_title": "Boîte de réception",
-	"inbox_subtitle": "Les événements en file pour vos sessions, par voie. Un événement en attente patiente jusqu'à ce que la session de sa voie soit libre ; un événement mort a abandonné après ses tentatives.",
-	"inbox_empty": "Aucun événement dans la boîte de réception.",
-	"inbox_status_pending": "En attente",
-	"inbox_status_delivered": "Livrés",
-	"inbox_status_dead": "Morts",
-	"inbox_status_cancelled": "Annulés",
-	"inbox_landed_in": "Arrivé dans",
-	"inbox_delivered_as": "en {mode}",
-	"inbox_attempts": [
-		{
-			"declarations": [
-				"input count",
-				"local countPlural = count: plural"
-			],
-			"selectors": [
-				"countPlural"
-			],
-			"match": {
-				"countPlural=one": "{count} tentative",
-				"countPlural=other": "{count} tentatives"
-			}
-		}
-	],
-	"inbox_cancel": "Annuler",
-	"inbox_retry": "Réessayer",
-	"inbox_waiting_until": "Pas avant {at}",
 	"nav_schedules": "Planifications",
 	"schedules_title": "Planifications",
 	"schedules_subtitle": "Des prompts qui démarrent une session à intervalles réguliers. Une planification en pause garde ses réglages et peut toujours être lancée à la main.",
@@ -3490,5 +3443,8 @@
 	"error_session_missing_body": "Cette session a été archivée ou supprimée.",
 	"error_session_missing_title": "Session introuvable",
 	"list_auto_approve": "approbation auto",
-	"pagehead_info": "À propos de cette page"
+	"pagehead_info": "À propos de cette page",
+	"pwa_install_ios_label": "Installer sur iPhone ou iPad",
+	"pwa_install_ios_help": "Dans Safari, touchez Partager, puis Sur l’écran d’accueil. iOS n’envoie les notifications push qu’à l’app installée.",
+	"provider_pill_context": "Contexte"
 }

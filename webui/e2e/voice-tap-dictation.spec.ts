@@ -11,7 +11,7 @@ test.use({
 
 test.skip(({ browserName }) => browserName !== 'chromium', 'fake media devices are Chromium flags');
 
-test('390px: dictation starts with one tap, shows a large stop target, and stops with another', async ({
+test('390px: dictation records inside the composer with one tap and sends from its confirm button', async ({
 	page
 }) => {
 	const errors = watch(page);
@@ -42,14 +42,16 @@ test('390px: dictation starts with one tap, shows a large stop target, and stops
 	const mic = page.getByRole('button', { name: /^Dictate into the message box/ });
 	await mic.click();
 
-	const recording = page.locator('[data-journey="voice-recording"]');
+	const recording = page.locator('[data-journey="composer"] [data-journey="voice-recording"]');
 	await expect(recording).toBeVisible();
-	await expect(mic).toHaveAttribute('aria-pressed', 'true');
 	const stop = recording.getByRole('button', { name: 'Stop and send' });
+	const field = await page.locator('[data-journey="composer"] .field').boundingBox();
+	const bar = await recording.boundingBox();
+	expect(field && bar).toBeTruthy();
+	expect(bar!.y).toBeGreaterThanOrEqual(field!.y - 1);
+	expect(bar!.y + bar!.height).toBeLessThanOrEqual(field!.y + field!.height + 1);
 	const box = await stop.boundingBox();
-	expect(box).not.toBeNull();
-	expect(box!.height).toBeGreaterThanOrEqual(48);
-	expect(box!.width).toBeGreaterThanOrEqual(200);
+	expect(box!.height).toBeGreaterThanOrEqual(40);
 	expect(box!.x + box!.width).toBeLessThanOrEqual(MOBILE.width);
 
 	// Under SILENT_CLIP_MS (1.5 s) a clip whose fake-device tone isn't heard as a voice is dropped.

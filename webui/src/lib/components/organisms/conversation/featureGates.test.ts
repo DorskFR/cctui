@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import menu from './DrawerMenu.svelte?raw';
 import meta from './HeaderMeta.svelte?raw';
+import subtitle from './HeaderSubtitle.svelte?raw';
 import composer from './ConversationComposer.svelte?raw';
 import pane from '../ConversationPane.svelte?raw';
 import model from './paneModel.svelte.ts?raw';
@@ -66,7 +67,7 @@ describe('conversation pane gates', () => {
 
 describe('header meta gates', () => {
 	it('mounts the thread menu only with automation', () => {
-		expect(meta).toMatch(/\{#if hasFeature\('automation'\)\}\s*<ThreadMenu/);
+		expect(subtitle).toMatch(/\{#if hasFeature\('automation'\)\}\s*<ThreadMenu/);
 	});
 
 	it('reads Langfuse only with observability', () => {

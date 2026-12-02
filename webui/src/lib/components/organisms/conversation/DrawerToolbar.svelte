@@ -1,6 +1,7 @@
 <script lang="ts">
 	// Message filters on the left; auto-approve, the panels menu, context and
-	// pins right-aligned. Narrow bars drop the optional labels and wrap.
+	// pins right-aligned. One row at every width: a phone folds the quick chips
+	// into the filter trigger and drops the optional labels.
 	import {
 		MSG_CATEGORIES,
 		QUICK_FILTERS,
@@ -100,6 +101,7 @@
 	<!-- A quick chip is on only when every category it covers is on; a partly-on
 	     group gets a dashed border. -->
 	<div class="tagbar row" data-journey="filters" role="group" aria-label={m.conversation_msg_filter_aria()}>
+		<span class="quickset">
 		{#each QUICK_FILTERS as q (q.id)}
 			<Toggle
 				pill
@@ -114,6 +116,7 @@
 				{quickFilterLabel(q.id)}
 			</Toggle>
 		{/each}
+		</span>
 		<Popover
 			label={m.conversation_filter_menu_aria()}
 			placement="bottom-start"
@@ -123,6 +126,16 @@
 			data-journey="filter-menu"
 		>
 			{#snippet trigger()}
+				<span class="dots" aria-hidden="true">
+					{#each QUICK_FILTERS as q (q.id)}
+						<span
+							class="dot"
+							class:on={quickOn(view.msgFilter, q.id)}
+							class:part={quickPartial(view.msgFilter, q.id)}
+							style:--tint={QUICK_TINT[q.id]}
+						></span>
+					{/each}
+				</span>
 				<Icon name="filter" size={12} />
 				<span class="wide"
 					>{offCount > 0
@@ -139,15 +152,16 @@
 	</div>
 	<div class="behbar row" role="group" aria-label={m.conversation_behavior_aria()}>
 		{#if hasFeature('auto_approve')}
-			<span class="auto" title={m.conversation_auto_approve_title()}>
+			{@const autoLabel = autoApprove ? m.conversation_auto_approve_on() : m.conversation_auto_approve_off()}
+			<label class="auto" title={m.conversation_auto_approve_title()}>
 				<Switch
 					size="sm"
-					labelVisible
-					label={autoApprove ? m.conversation_auto_approve_on() : m.conversation_auto_approve_off()}
+					label={autoLabel}
 					data-journey="auto-approve"
 					bind:checked={() => autoApprove, () => ontoggleAuto()}
 				/>
-			</span>
+				<span class="autolbl" aria-hidden="true">{autoLabel}</span>
+			</label>
 		{/if}
 		{#if panels.length}
 			<Menu
@@ -217,8 +231,31 @@
 	.auto {
 		display: inline-flex;
 		align-items: center;
+		gap: var(--sp-1);
 		height: var(--bar-ctl-h);
 		white-space: nowrap;
+		cursor: pointer;
+	}
+	.quickset {
+		display: contents;
+	}
+	.dots {
+		display: none;
+		align-items: center;
+		gap: 3px;
+	}
+	.dot {
+		width: 7px;
+		height: 7px;
+		box-sizing: border-box;
+		border-radius: 50%;
+		border: 1.5px solid var(--tint);
+	}
+	.dot.on {
+		background: var(--tint);
+	}
+	.dot.part {
+		border-style: dashed;
 	}
 	/* Overflow is absorbed by the filters group, never by auto-approve or pins. */
 	.tagbar {
@@ -242,10 +279,18 @@
 			display: inline;
 		}
 	}
-	/* A phone wraps the behaviour group under the filters instead of clipping it. */
+	/* A phone keeps one row: the quick chips fold into the filter trigger's dots. */
 	@container drawer-toolbar (max-width: 32rem) {
-		.toolbar {
-			flex-wrap: wrap;
+		.quickset {
+			display: none;
+		}
+		.dots {
+			display: inline-flex;
+		}
+	}
+	@container drawer-toolbar (max-width: 25rem) {
+		.autolbl {
+			display: none;
 		}
 	}
 </style>

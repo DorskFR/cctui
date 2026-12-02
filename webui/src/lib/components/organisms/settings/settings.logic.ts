@@ -116,7 +116,7 @@ export type SettingsPage = (typeof SETTINGS_PAGES)[number];
 
 export const SETTINGS_SECTIONS: Record<SettingsPage, readonly string[]> = {
 	interface: ['theme', 'layout', 'conversation-display', 'help'],
-	accounts: ['profile', 'security', 'machines', 'provider-accounts', 'pools', 'sharing'],
+	accounts: ['profile', 'security', 'machines', 'provider-accounts'],
 	sessions: ['launch', 'conversation', 'context', 'privacy', 'automation'],
 	notifications: ['notifications', 'voice'],
 	plugins: ['plugins'],

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { headerCost } from './headerCost';
+import { headerCost, pillCost } from './headerCost';
 
 describe('headerCost', () => {
 	it('prefers Langfuse once it has traces', () => {
@@ -18,5 +18,20 @@ describe('headerCost', () => {
 
 	it('shows nothing for an empty session', () => {
 		expect(headerCost(0, 0, undefined)).toEqual({ source: 'none' });
+	});
+});
+
+describe('pillCost', () => {
+	it('prints the sourced dollars', () => {
+		expect(pillCost({ source: 'langfuse', usd: 2.38 }, 10)).toBe('$2.38');
+		expect(pillCost({ source: 'harness', usd: 0.41 }, 10)).toBe('$0.41');
+	});
+
+	it('falls back to the token total when nothing is billed per token', () => {
+		expect(pillCost({ source: 'plan' }, 30_200_000)).toBe('Σ30.2M');
+	});
+
+	it('prints nothing for an empty session', () => {
+		expect(pillCost({ source: 'none' }, 0)).toBeNull();
 	});
 });

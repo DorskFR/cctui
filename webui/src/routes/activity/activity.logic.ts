@@ -1,0 +1,273 @@
+import type { EventRecord } from '@bindings/EventRecord';
+import type { FailedDispatch } from '@bindings/FailedDispatch';
+import type { Notification } from '@bindings/Notification';
+import type { InboxEvent } from '#lib/queries/inbox.ts';
+import { sessionHref as eventSessionHref, subjectOf } from '#lib/events.ts';
+import { noticeHref } from '#lib/notifications.svelte.ts';
+import { sessionHref } from '#lib/sessionFailureToast.ts';
+
+export const KINDS = ['inbox', 'dispatch', 'event', 'notification'] as const;
+export const STATES = ['failed', 'pending', 'ok', 'cancelled'] as const;
+export type ActivityKind = (typeof KINDS)[number];
+export type ActivityState = (typeof STATES)[number];
+export type RowAction = 'retry' | 'dismiss' | 'cancel';
+
+export interface ActivityEntry {
+	key: string;
+	kind: ActivityKind;
+	id: string;
+	at: number;
+	state: ActivityState;
+	outcome: string;
+	source: string;
+	sourceId: string | null;
+	summary: string;
+	detail: string | null;
+	href: string | null;
+	retry: boolean;
+	dismiss: boolean;
+	cancel: boolean;
+	dispatch?: FailedDispatch;
+}
+
+export interface Names {
+	sessions: ReadonlyMap<string, string>;
+	presets: ReadonlyMap<string, string>;
+}
+
+export const NO_NAMES: Names = { sessions: new Map(), presets: new Map() };
+
+const base = { detail: null, href: null, retry: false, dismiss: false, cancel: false };
+
+function inboxSource(e: InboxEvent, names: Names): { source: string; session: string | null } {
+	const [prefix, id = '', topic] = e.lane_key.split(':');
+	if (prefix === 'session') return { source: names.sessions.get(id) ?? e.source, session: id };
+	if (prefix === 'preset') {
+		const name = names.presets.get(id);
+		if (name) return { source: topic && topic !== 'default' ? `${name} · ${topic}` : name, session: null };
+	}
+	return { source: e.source, session: null };
+}
+
+export function fromInbox(e: InboxEvent, names: Names = NO_NAMES): ActivityEntry {
+	const { source, session } = inboxSource(e, names);
+	const state: ActivityState =
+		e.status === 'dead'
+			? 'failed'
+			: e.status === 'delivered'
+				? 'ok'
+				: e.status === 'cancelled'
+					? 'cancelled'
+					: 'pending';
+	const landed = e.delivered_session_id ?? session;
+	return {
+		...base,
+		key: `inbox:${e.id}`,
+		kind: 'inbox',
+		id: e.id,
+		at: Date.parse(e.created_at),
+		state,
+		outcome: e.delivered_as ? `${e.status} · ${e.delivered_as}` : e.status,
+		source,
+		sourceId: e.lane_key,
+		summary: e.body,
+		detail: e.last_error,
+		href: landed ? sessionHref(landed) : null,
+		retry: state === 'failed',
+		dismiss: state === 'failed',
+		cancel: state === 'pending'
+	};
+}
+
+export function fromDispatch(d: FailedDispatch): ActivityEntry {
+	const state: ActivityState = d.dismissed ? 'cancelled' : d.superseded_by ? 'ok' : 'failed';
+	const prompt = d.prompt_head?.split('\n').find((l) => l.trim())?.trim();
+	return {
+		...base,
+		key: `dispatch:${d.session_id}`,
+		kind: 'dispatch',
+		id: d.session_id,
+		at: Date.parse(d.dispatched_at),
+		state,
+		outcome: d.superseded_by ? 'rerun' : d.reason,
+		source: d.name?.trim() || d.repo || d.profile || d.dispatcher,
+		sourceId: d.session_id,
+		summary: prompt ?? d.detail ?? d.reason,
+		detail: [d.reason.replace(/_/g, ' '), d.detail].filter(Boolean).join(': '),
+		href: d.superseded_by ? sessionHref(d.superseded_by) : null,
+		retry: state === 'failed' && !d.rerun_blocked,
+		dismiss: state === 'failed',
+		dispatch: d
+	};
+}
+
+export function fromEvent(ev: EventRecord): ActivityEntry {
+	const { sessionName, machineLabel } = subjectOf(ev);
+	const detail =
+		ev.detail && typeof ev.detail === 'object' && Object.keys(ev.detail).length
+			? JSON.stringify(ev.detail, null, 2)
+			: null;
+	return {
+		...base,
+		key: `event:${ev.id}`,
+		kind: 'event',
+		id: String(ev.id),
+		at: Date.parse(ev.occurred_at),
+		state: ev.severity === 'error' ? 'failed' : 'ok',
+		outcome: ev.kind,
+		source: sessionName ?? machineLabel ?? ev.actor,
+		sourceId: ev.session_id ?? ev.machine_id,
+		summary: ev.summary,
+		detail,
+		href: eventSessionHref(ev)
+	};
+}
+
+export function fromNotification(n: Notification, names: Names = NO_NAMES): ActivityEntry {
+	const state: ActivityState =
+		n.state === 'expired' || n.decision === 'dismissed'
+			? 'cancelled'
+			: n.state === 'acted' || n.state === 'resolved'
+				? 'ok'
+				: 'pending';
+	return {
+		...base,
+		key: `notification:${n.id}`,
+		kind: 'notification',
+		id: n.id,
+		at: Date.parse(n.created_at),
+		state,
+		outcome: n.decision ?? n.state,
+		source: (n.session_id && names.sessions.get(n.session_id)) || n.kind.replace(/_/g, ' '),
+		sourceId: n.session_id ?? n.subject_id,
+		summary: n.title,
+		detail: n.body,
+		href: noticeHref(n) ?? null
+	};
+}
+
+export interface ActivityFilters {
+	kinds: ActivityKind[];
+	states: ActivityState[];
+	q: string;
+	from: string | null;
+	to: string | null;
+}
+
+export const NO_FILTERS: ActivityFilters = { kinds: [], states: [], q: '', from: null, to: null };
+
+const DAY = /^\d{4}-\d{2}-\d{2}$/;
+
+function listParam<T extends string>(raw: string | null, allowed: readonly T[]): T[] {
+	const want = new Set((raw ?? '').split(',').filter(Boolean));
+	return allowed.filter((v) => want.has(v));
+}
+
+export function parseFilters(params: Pick<URLSearchParams, 'get'>): ActivityFilters {
+	const day = (k: string) => {
+		const v = params.get(k);
+		return v && DAY.test(v) ? v : null;
+	};
+	return {
+		kinds: listParam(params.get('kind'), KINDS),
+		states: listParam(params.get('state'), STATES),
+		q: params.get('q')?.trim() ?? '',
+		from: day('from'),
+		to: day('to')
+	};
+}
+
+export function filtersToParams(f: ActivityFilters, params: { toString(): string } = ''): URLSearchParams {
+	const out = new URLSearchParams(params.toString());
+	const set = (k: string, v: string | null) => (v ? out.set(k, v) : out.delete(k));
+	set('kind', f.kinds.join(','));
+	set('state', f.states.join(','));
+	set('q', f.q.trim());
+	set('from', f.from);
+	set('to', f.to);
+	return out;
+}
+
+export function isFiltered(f: ActivityFilters): boolean {
+	return f.kinds.length > 0 || f.states.length > 0 || f.q !== '' || f.from !== null || f.to !== null;
+}
+
+export function dayKey(at: number): string {
+	const d = new Date(at);
+	const pad = (n: number) => String(n).padStart(2, '0');
+	return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+export function matches(e: ActivityEntry, f: ActivityFilters): boolean {
+	if (f.kinds.length && !f.kinds.includes(e.kind)) return false;
+	if (f.states.length && !f.states.includes(e.state)) return false;
+	const day = dayKey(e.at);
+	if (f.from && day < f.from) return false;
+	if (f.to && day > f.to) return false;
+	if (!f.q) return true;
+	const q = f.q.toLowerCase();
+	return [e.source, e.summary, e.sourceId ?? '', e.outcome].some((s) => s.toLowerCase().includes(q));
+}
+
+export function newestFirst(entries: ActivityEntry[]): ActivityEntry[] {
+	return [...entries].sort((a, b) => b.at - a.at || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+}
+
+export interface Paged {
+	oldest: number | null;
+	hasMore: boolean;
+}
+
+/** Rows older than this may still be missing from a paged source; showing them
+ *  now would reorder the list when the next page lands. */
+export function horizon(sources: Paged[]): number | null {
+	let h: number | null = null;
+	for (const s of sources) {
+		if (!s.hasMore || s.oldest === null) continue;
+		h = h === null ? s.oldest : Math.max(h, s.oldest);
+	}
+	return h;
+}
+
+export interface DayGroup {
+	day: string;
+	entries: ActivityEntry[];
+}
+
+export function byDay(sorted: ActivityEntry[]): DayGroup[] {
+	const out: DayGroup[] = [];
+	for (const e of sorted) {
+		const day = dayKey(e.at);
+		const last = out.at(-1);
+		if (last?.day === day) last.entries.push(e);
+		else out.push({ day, entries: [e] });
+	}
+	return out;
+}
+
+export interface ActivityView {
+	problems: DayGroup[];
+	rest: DayGroup[];
+	problemCount: number;
+	restCount: number;
+}
+
+export function view(entries: ActivityEntry[], f: ActivityFilters, cutoff: number | null): ActivityView {
+	const shown = newestFirst(entries.filter((e) => matches(e, f)));
+	const inHorizon = (e: ActivityEntry) => cutoff === null || e.at >= cutoff || e.state === 'failed';
+	const split = f.states.length === 0;
+	const problems = split ? shown.filter((e) => e.state === 'failed') : [];
+	const rest = shown.filter((e) => (!split || e.state !== 'failed') && inHorizon(e));
+	return {
+		problems: byDay(problems),
+		rest: byDay(rest),
+		problemCount: problems.length,
+		restCount: rest.length
+	};
+}
+
+export function daysAgo(day: string, now: number = Date.now()): number | null {
+	const today = dayKey(now);
+	if (day === today) return 0;
+	return day === dayKey(now - 86_400_000) ? 1 : null;
+}

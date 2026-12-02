@@ -37,15 +37,15 @@ for (const viewport of [NARROW, TINY]) {
 		expect(p.y + p.height).toBeLessThanOrEqual(viewport.height + 0.5);
 	});
 
-	test(`${w}px: the model chip and Σ live only behind the logo`, async ({ page }) => {
+	test(`${w}px: the pill keeps logo and context, the rest lives behind it`, async ({ page }) => {
 		await openDrawer(page, viewport);
 
-		const row = page.locator('[data-journey="head-meta"] .meta-trail');
-		await expect(row.locator('.model')).toBeHidden();
-		await expect(row.locator('.tokens')).toBeHidden();
-		await expect(row.getByRole('button', { name: /info/i })).toHaveCount(0);
+		const pill = page.locator('[data-journey="head-details"]');
+		await expect(pill.locator('.adapter')).toBeVisible();
+		await expect(pill.getByTestId('provider-pill-model')).toHaveCount(0);
+		await expect(pill.getByTestId('provider-pill-cost')).toHaveCount(0);
 
-		await page.locator('[data-journey="head-details"]').click();
+		await pill.click();
 		await expect(page.locator('.metapop .mp-grid')).toBeVisible();
 		await expect(page.locator('.metapop .mp-grid .mp-num')).not.toHaveCount(0);
 	});
