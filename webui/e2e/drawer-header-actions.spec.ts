@@ -2,7 +2,7 @@ import { expect, test, type Page } from '@playwright/test';
 import { NARROW, WIDE, openDrawer, rects } from './drawer-header.helpers';
 
 const trailing = (page: Page) =>
-	page.locator('[data-journey="header"] .dbar [data-tsu="Toolbar"] > button:not([data-tsu="Popover"])');
+	page.locator('[data-journey="header"] .dbar [data-tsu="Toolbar"] > button:not(:has([data-testid="provider-pill"]))');
 const rowControls = (page: Page) =>
 	page.locator('[data-journey="header"] .dbar [data-tsu="Toolbar"] > button');
 
@@ -93,6 +93,7 @@ test('an idle drawer keeps Stop inline, Archive in ⋯, and renames from the tit
 	await header.locator('[data-journey="actions"]').click();
 	await expect(page.getByRole('menuitem', { name: 'Archive' })).toBeVisible();
 	await page.keyboard.press('Escape');
+	await expect(page.getByRole('menuitem', { name: 'Archive' })).toBeHidden();
 	await expect(header.getByRole('button', { name: 'Rename' })).toHaveCount(0);
 	await header.locator('[data-journey="rename"]').click();
 	await expect(header.getByRole('textbox', { name: 'Session name' })).toBeVisible();

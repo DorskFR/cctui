@@ -1,7 +1,8 @@
-import { createInfiniteQuery } from '@tanstack/svelte-query';
+import { createInfiniteQuery, createQuery } from '@tanstack/svelte-query';
 import type { EventRecord } from '@bindings/EventRecord';
 import type { Notification } from '@bindings/Notification';
 import { endpoints } from '#lib/queries/endpoints.ts';
+import { qk } from '#lib/queries/keys.ts';
 
 export const PAGE = 50;
 
@@ -36,7 +37,7 @@ export async function notificationPage(before: string | null): Promise<Page<Noti
 
 export const useEventPages = (enabled: () => boolean) =>
 	createInfiniteQuery(() => ({
-		queryKey: ['activity', 'events'],
+		queryKey: qk.activityEvents,
 		queryFn: ({ pageParam }: { pageParam: number | null }) => eventPage(pageParam),
 		initialPageParam: null as number | null,
 		getNextPageParam: (last: Page<EventRecord>) =>
@@ -47,11 +48,20 @@ export const useEventPages = (enabled: () => boolean) =>
 
 export const useNotificationPages = (enabled: () => boolean) =>
 	createInfiniteQuery(() => ({
-		queryKey: ['activity', 'notifications'],
+		queryKey: qk.activityNotifications,
 		queryFn: ({ pageParam }: { pageParam: string | null }) => notificationPage(pageParam),
 		initialPageParam: null as string | null,
 		getNextPageParam: (last: Page<Notification>) =>
 			last.hasMore && last.rows.length ? last.rows[last.rows.length - 1].created_at : undefined,
 		enabled: enabled(),
 		staleTime: 30_000
+	}));
+
+export const useWebhookNames = (enabled: () => boolean) =>
+	createQuery(() => ({
+		queryKey: qk.webhooks,
+		queryFn: endpoints.webhooks,
+		enabled: enabled(),
+		staleTime: 60_000,
+		select: (hooks: { id: string; name: string }[]) => new Map(hooks.map((h) => [h.id, h.name] as const))
 	}));
