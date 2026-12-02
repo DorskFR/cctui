@@ -133,7 +133,7 @@
 		overflow: hidden;
 	}
 	.bubble.assistant.cut {
-		mask-image: linear-gradient(to bottom, #000 calc(min(36rem, 70vh) - 4rem), transparent);
+		mask-image: linear-gradient(to bottom, black calc(min(36rem, 70vh) - 4rem), transparent);
 	}
 	/* System/agent-directed messages (harness wake-ups, task notifications,
 	   injected reminders) — purple, distinct from the green user bubbles so
