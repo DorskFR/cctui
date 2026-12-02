@@ -101,9 +101,9 @@ describe('drawer header control chrome', () => {
 		expect(header).not.toContain('FontScalePicker');
 	});
 
-	it('sizes the subtitle controls to its text line', async () => {
+	it('keeps the subtitle a plain text line: the history menu lives in the toolbar', async () => {
 		const sub = (await import('./HeaderSubtitle.svelte?raw')).default;
-		expect(sub).toContain('<ThreadMenu {session} box="sm"');
+		expect(sub).not.toContain('ThreadMenu');
 		expect(sub).not.toContain('<IconButton');
 	});
 

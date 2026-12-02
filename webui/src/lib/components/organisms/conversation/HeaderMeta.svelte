@@ -3,11 +3,13 @@
 	import { compact, usd } from '#lib/format.ts';
 	import { tokenUsageLayout, bustReasonKey } from '#lib/components/molecules/TokenUsage.logic.ts';
 	import ProviderPill from '#lib/components/molecules/ProviderPill.svelte';
+	import AdapterIcon from '#lib/components/atoms/AdapterIcon.svelte';
+	import AccountBadge from '#lib/components/molecules/AccountBadge.svelte';
 	import ContextMeter from './ContextMeter.svelte';
 	import { contextMeter } from './contextMeter';
 	import { headerCost, pillCost } from './headerCost';
 	import { langfuseCostLabel } from '#lib/spend.ts';
-	import { Badge, Icon, IconButton, Select, Switch, Text } from '@dorsk/tsumikit';
+	import { Badge, Divider, Icon, IconButton, Select, Switch, Text } from '@dorsk/tsumikit';
 	import { harnessModelsFallback } from '#lib/domainTables.ts';
 	import { harnessCapabilities } from '#lib/harnesses.ts';
 	import { harnessTable } from '#lib/harnesses.svelte.ts';
@@ -238,10 +240,14 @@
 	<div class="metapop">
 		<div class="mp-row mp-model">
 			<span class="mp-key"><Text size="xs" tone="faint">{m.drawer_details_model()}</Text></span>
-			<span class="mp-val">{@render modelMeta()}</span>
+			<span class="mp-val" data-testid="details-model">
+				<span class="mp-brand"
+					><AdapterIcon adapter={session.adapter_id} size={14} /><AccountBadge name={session.account_name} /></span
+				>{@render modelMeta()}
+			</span>
 		</div>
 		<ContextMeter {session} {archived} />
-		<div class="mp-sep"></div>
+		<Divider decorative spacing="0" />
 		<div class="mp-grid">
 			{#each [
 				{ k: m.drawer_details_in(), v: compact(Number(usage.tokens_in)) },
@@ -284,7 +290,7 @@
 			</div>
 		{/if}
 		{#if hooks.kind !== 'none'}
-			<div class="mp-sep"></div>
+			<Divider decorative spacing="0" />
 			<div class="mp-row" data-testid="hook-policy">
 				<span class="mp-key"><Text size="xs" tone="faint">{m.hook_policy_title()}</Text></span>
 				<span class="mp-val">
@@ -305,7 +311,7 @@
 		{/if}
 		{#if toolGuardSwitch && toolGuard.data}
 			{@const tg = toolGuard.data}
-			<div class="mp-sep"></div>
+			<Divider decorative spacing="0" />
 			<div class="mp-row" data-testid="tool-guard-switch">
 				<span class="mp-key"><Text size="xs" tone="faint">{m.tool_guard_label()}</Text></span>
 				<span class="mp-val">
@@ -341,8 +347,6 @@
 	.model-edit {
 		display: contents;
 	}
-	/* The panel is the full readout: every figure the pill drops on a phone is
-	   here, clamped to the viewport by the pill's `panelStyle`. */
 	.metapop {
 		display: flex;
 		flex-direction: column;
@@ -359,7 +363,7 @@
 	}
 	.mp-row {
 		display: flex;
-		align-items: baseline;
+		align-items: center;
 		justify-content: space-between;
 		gap: var(--sp-3);
 		min-width: 0;
@@ -374,8 +378,15 @@
 	.mp-val {
 		display: inline-flex;
 		align-items: center;
+		gap: var(--sp-1-5);
 		min-width: 0;
 		text-align: right;
+	}
+	.mp-brand {
+		display: inline-flex;
+		flex: none;
+		align-items: center;
+		gap: var(--sp-1);
 	}
 	.lf-link {
 		display: inline-flex;
@@ -385,9 +396,6 @@
 	}
 	.lf-link:hover {
 		text-decoration: underline;
-	}
-	.mp-sep {
-		height: var(--sp-1);
 	}
 	.mp-hooks {
 		margin: 0;

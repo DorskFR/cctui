@@ -130,8 +130,8 @@ export default defineJourney({
 			say: {
 				title: { en: 'Hide the noise', fr: 'Masquer le bruit' },
 				body: {
-					en: 'These pills hide whole kinds of message. Turning the assistant off leaves only the tool calls — the quickest way to see what an agent actually touched.',
-					fr: 'Ces pastilles masquent des types entiers de messages. Désactiver l’assistant ne laisse que les appels d’outils — le moyen le plus rapide de voir ce que l’agent a réellement touché.'
+					en: 'These three toggles (assistant, user, tools) hide whole kinds of message. Turning the assistant off leaves only the tool calls — the quickest way to see what an agent actually touched.',
+					fr: 'Ces trois bascules (assistant, utilisateur, outils) masquent des types entiers de messages. Désactiver l’assistant ne laisse que les appels d’outils — le moyen le plus rapide de voir ce que l’agent a réellement touché.'
 				}
 			},
 			expect: [{ visible: 'filters/quick[assistant]' }]
@@ -142,8 +142,8 @@ export default defineJourney({
 			say: {
 				title: { en: 'Or pick the categories yourself', fr: 'Ou choisir les catégories vous-même' },
 				body: {
-					en: 'The pills are shortcuts over a finer list. Open it when you want one tool kind and nothing else — reading only the file writes, for instance.',
-					fr: 'Les pastilles sont des raccourcis sur une liste plus fine. Ouvrez-la pour ne garder qu’un seul type d’outil — les écritures de fichiers, par exemple.'
+					en: 'The toggles are shortcuts over a finer list. Open it when you want one tool kind and nothing else — reading only the file writes, for instance.',
+					fr: 'Les bascules sont des raccourcis sur une liste plus fine. Ouvrez-la pour ne garder qu’un seul type d’outil — les écritures de fichiers, par exemple.'
 				}
 			},
 			expect: [{ visible: 'filters/filter-menu' }]
@@ -156,8 +156,8 @@ export default defineJourney({
 			say: {
 				title: { en: 'Try it: leave only what it touched', fr: 'Essayez : ne gardez que ce qu’elle a touché' },
 				body: {
-					en: 'Turn the assistant pill off. The prose disappears and the tool calls remain — the fastest way to audit what an agent actually did to your files.',
-					fr: 'Désactivez la pastille « assistant ». La prose disparaît, les appels d’outils restent — le moyen le plus rapide d’auditer ce que l’agent a vraiment fait à vos fichiers.'
+					en: 'Turn the assistant toggle off. The prose disappears and the tool calls remain — the fastest way to audit what an agent actually did to your files.',
+					fr: 'Désactivez la bascule « assistant ». La prose disparaît, les appels d’outils restent — le moyen le plus rapide d’auditer ce que l’agent a vraiment fait à vos fichiers.'
 				}
 			},
 			expect: [{ hidden: 'conversation/line[assistant]' }],

@@ -50,7 +50,6 @@
 		onAccountClick,
 		onsetroom,
 		onclearroom,
-		onthreadjump,
 		...labels
 	}: {
 		session: SessionListItem;
@@ -97,8 +96,6 @@
 		onAccountClick?: () => void;
 		onsetroom?: (sessionId: string, pick: { id: string } | { name: string }) => void;
 		onclearroom?: (sessionId: string) => void;
-		/** Scrolls to a session of the shown thread; false when it is not in it. */
-		onthreadjump?: (sessionId: string) => boolean;
 	} & LabelHandlers = $props();
 
 	const showLabels = $derived(hasFeature('organising'));
@@ -183,7 +180,7 @@
 				{/if}
 			</div>
 			{#if !compact}
-				<HeaderSubtitle {session} {archived} {collapsed} {showStatusBadge} {onthreadjump} />
+				<HeaderSubtitle {session} {archived} {collapsed} {showStatusBadge} />
 			{/if}
 		</div>
 		{#if onmaximize}

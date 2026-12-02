@@ -52,6 +52,22 @@ describe('ProviderPill', () => {
 		expect(dash / gap).toBeCloseTo(0.5, 5);
 	});
 
+	it('keeps a visible arc at low fill', () => {
+		render({ context: { fill: 0.03, text: '3%' } });
+		const arc = document.querySelector('svg.ring .arc') as SVGCircleElement;
+		const [dash, gap] = (arc.getAttribute('stroke-dasharray') ?? '').split(' ').map(Number);
+		expect(dash / gap).toBeGreaterThanOrEqual(0.1);
+		expect(byId('provider-pill-context')?.textContent?.trim()).toBe('3%');
+	});
+
+	it('pins the panel width to the viewport so late content cannot push it off screen', () => {
+		const trigger = render();
+		const panel = document.getElementById(trigger.getAttribute('popovertarget') ?? '') as HTMLElement;
+		const style = panel.getAttribute('style') ?? '';
+		expect(style).toMatch(/(^|;)\s*width: min\(24rem, calc\(100vw - 12px\)\)/);
+		expect(style).toContain('padding: var(--sp-2) var(--sp-3)');
+	});
+
 	it('warns as the window fills', () => {
 		render({ context: { fill: 0.95, text: '95%' } });
 		expect(byId('provider-pill-context')?.classList.contains('tone-danger')).toBe(true);

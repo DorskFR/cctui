@@ -2,7 +2,7 @@
 	import type { SessionListItem } from '@bindings/SessionListItem';
 	import type { AutoFollowupOverride } from '@bindings/AutoFollowupOverride';
 	import { useQueryClient } from '@tanstack/svelte-query';
-	import { Button, Icon, Text } from '@dorsk/tsumikit';
+	import { Button, Icon, Progress, Text } from '@dorsk/tsumikit';
 	import AutoFollowupOverrideFields from '#lib/components/molecules/AutoFollowupOverrideFields.svelte';
 	import { clampOverride, INHERIT } from '#lib/autoFollowup.ts';
 	import { endpoints } from '#lib/queries/index.ts';
@@ -16,6 +16,9 @@
 
 	const qc = useQueryClient();
 	const meter = $derived(contextMeter(session));
+	/** Percent drawn: never below a sliver, so a fresh window still shows a bar. */
+	const MIN_FILL = 8;
+	const shown = $derived(meter?.fill == null ? 0 : Math.max(MIN_FILL, meter.fill * 100));
 	const title = $derived.by(() => {
 		if (!meter) return '';
 		return meter.followupAt === null
@@ -67,10 +70,13 @@
 				<Text variant="code" size="xs" tone="muted">{meter.label}</Text>
 				{#if meter.fill !== null}
 					<span class="bar" aria-hidden="true">
-						<span class="fill" style:width="{meter.fill * 100}%"></span>
-						{#if meter.mark !== null}
-							<span class="mark" data-testid="context-meter-mark" style:left="{meter.mark * 100}%"></span>
-						{/if}
+						<Progress
+							value={shown}
+							toneAt={{ warn: 70, danger: 90 }}
+							markers={meter.mark === null ? [] : [{ at: meter.mark * 100, tone: 'warn' }]}
+							shrink={false}
+							style="width:4rem"
+						/>
 					</span>
 				{/if}
 				<Icon name={open ? 'chevron-up' : 'chevron-down'} size={12} />
@@ -128,26 +134,8 @@
 		background: var(--bg-elevated-2);
 	}
 	.bar {
-		position: relative;
-		display: inline-block;
-		width: 2.5rem;
-		height: 4px;
-		border-radius: 2px;
-		background: var(--border);
-	}
-	.fill {
-		position: absolute;
-		inset: 0 auto 0 0;
-		border-radius: 2px;
-		background: var(--text-faint);
-	}
-	.mark {
-		position: absolute;
-		top: -2px;
-		bottom: -2px;
-		width: 2px;
-		margin-left: -1px;
-		background: var(--warn);
+		display: inline-flex;
+		align-items: center;
 	}
 	.menu {
 		display: flex;

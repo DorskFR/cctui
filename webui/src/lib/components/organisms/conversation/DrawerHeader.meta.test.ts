@@ -85,8 +85,10 @@ describe('provider pill', () => {
 	});
 
 	it('replaces the separate model chip, logo, meter, token sum and cost text', () => {
-		for (const s of ['<AdapterIcon', '<TokenUsage', 'class="meta-trail"', 'class="hmeta"', 'sessions_langfuse_calls_short'])
+		for (const s of ['<TokenUsage', 'class="meta-trail"', 'class="hmeta"', 'sessions_langfuse_calls_short'])
 			expect(header, s).not.toContain(s);
+		expect(markup.split('<AdapterIcon')).toHaveLength(2);
+		expect(pill).toContain('<AdapterIcon');
 		expect(markup.indexOf('<ContextMeter')).toBeGreaterThan(markup.indexOf('<ProviderPill'));
 	});
 
@@ -106,6 +108,18 @@ describe('provider pill', () => {
 		expect(snippet).toContain('<Icon name="fork" size={12} />');
 	});
 
+	it('brands the Model row with the provider logo and the account mark', () => {
+		const row = pill.slice(pill.indexOf('class="mp-row mp-model"'), pill.indexOf('</div>', pill.indexOf('class="mp-row mp-model"')));
+		expect(row).toContain('<AdapterIcon adapter={session.adapter_id} size={14} />');
+		expect(row).toContain('<AccountBadge name={session.account_name} />');
+		expect(row.indexOf('<AdapterIcon')).toBeLessThan(row.indexOf('{@render modelMeta()}'));
+	});
+
+	it('separates the readout sections with the kit Divider', () => {
+		expect(pill).not.toContain('mp-sep');
+		expect(pill.match(/<Divider decorative spacing="0" \/>/g) ?? []).toHaveLength(3);
+	});
+
 	it('sources the cost once: Langfuse, harness, else the plan', () => {
 		const snippet = markup.slice(markup.indexOf('{#snippet costText()}'), markup.indexOf('{/snippet}', markup.indexOf('{#snippet costText()}')));
 		expect(snippet).toContain('m.drawer_cost_plan()');
@@ -122,6 +136,14 @@ describe('provider pill', () => {
 
 	it('shows the context percent, or the token count when the window is unknown', () => {
 		expect(script).toMatch(/text: meter\.fill === null \? meter\.label : `\$\{Math\.round\(meter\.fill \* 100\)\}%`/);
+	});
+
+	it('draws the context bar with the kit Progress, never thinner than a sliver', () => {
+		expect(meter).toContain('<Progress');
+		expect(meter).toContain('value={shown}');
+		expect(meter).toMatch(/const shown = \$derived\(meter\?\.fill == null \? 0 : Math\.max\(MIN_FILL, meter\.fill \* 100\)\)/);
+		expect(meter).toContain('const MIN_FILL = 8;');
+		expect(meter).toContain("markers={meter.mark === null ? [] : [{ at: meter.mark * 100, tone: 'warn' }]}");
 	});
 
 	it('opens the auto follow-up settings inline from the context row', () => {
