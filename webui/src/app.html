@@ -3,6 +3,8 @@
 	<head>
 		<meta charset="utf-8" />
 		<link rel="icon" href="%sveltekit.assets%/favicon.svg" />
+		<link rel="manifest" href="%sveltekit.assets%/manifest.webmanifest" />
+		<link rel="apple-touch-icon" href="%sveltekit.assets%/icons/apple-touch-icon.png" />
 		<!-- viewport-fit=cover so env(safe-area-inset-*) is honoured on phones
 		     with a notch / bottom gesture bar / browser address bar.
 		     interactive-widget=resizes-content keeps fixed headers on screen when
@@ -14,6 +16,8 @@
 		/>
 		<meta name="theme-color" content="#0f1115" />
 		<meta name="color-scheme" content="dark light" />
+		<meta name="apple-mobile-web-app-capable" content="yes" />
+		<meta name="apple-mobile-web-app-title" content="cctui" />
 		<title>cctui</title>
 		<!-- Runtime config: deploy can override window.CCTUI_CONFIG (api base /
 		     ws base) without rebuilding. Served as a static asset. -->
@@ -72,6 +76,13 @@
 					}
 				};
 			})();
+		</script>
+		<script>
+			if ('serviceWorker' in navigator) {
+				addEventListener('load', function () {
+					navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(function () {});
+				});
+			}
 		</script>
 		%cctui.prepaint%
 		%sveltekit.head%
