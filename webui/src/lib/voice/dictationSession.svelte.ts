@@ -19,7 +19,9 @@ export function clock(ms: number): string {
 	return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
 }
 
-/** A hold ends on a release anywhere: the recording bar covers the mic mid-hold. */
+/** A hold ends on a release anywhere, not only over the mic.
+ *  Where `live` hands back a starter, pressing the mic again while recording
+ *  drops the clip and switches to live voice instead of sending it. */
 export class DictationSession {
 	phase = $state<DictationPhase>('idle');
 	elapsed = $state(0);
@@ -37,13 +39,24 @@ export class DictationSession {
 	readonly #gesture = new TapHold(() => this.#dictation.heard);
 	readonly #ondictated: (text: string) => void;
 	readonly #blocked: () => boolean;
+	readonly #live: () => (() => void) | undefined;
 	#startedAt = 0;
 	#ticker: ReturnType<typeof setInterval> | null = null;
 	#unlisten: (() => void) | null = null;
 
-	constructor(ondictated: (text: string) => void, blocked: () => boolean = () => false) {
+	constructor(
+		ondictated: (text: string) => void,
+		blocked: () => boolean = () => false,
+		live: () => (() => void) | undefined = () => undefined
+	) {
 		this.#ondictated = ondictated;
 		this.#blocked = blocked;
+		this.#live = live;
+	}
+
+	/** The next press on the mic switches to live voice. */
+	get switchesToLive(): boolean {
+		return this.phase === 'recording' && !!this.#live();
 	}
 
 	get active(): boolean {
@@ -56,7 +69,7 @@ export class DictationSession {
 
 	press(e: PointerEvent) {
 		e.preventDefault();
-		if (!this.#armed()) return;
+		if (this.#goLive() || !this.#armed()) return;
 		this.#act(this.#gesture.down(Date.now()));
 		this.#awaitRelease(e.pointerId);
 	}
@@ -64,7 +77,7 @@ export class DictationSession {
 	key(e: KeyboardEvent) {
 		if (e.key !== 'Enter' && e.key !== ' ') return;
 		e.preventDefault();
-		this.toggle();
+		if (!this.#goLive()) this.toggle();
 	}
 
 	toggle() {
@@ -79,6 +92,14 @@ export class DictationSession {
 		this.#stopClock();
 		if (this.phase === 'recording') this.phase = 'idle';
 		this.#dictation.cancel();
+	}
+
+	#goLive(): boolean {
+		const start = this.phase === 'recording' ? this.#live() : undefined;
+		if (!start) return false;
+		this.cancel();
+		start();
+		return true;
 	}
 
 	#armed(): boolean {

@@ -65,6 +65,7 @@ describe('LiveVoiceBar', () => {
 		expect(bar.querySelector('button[aria-label="Mute microphone"]')).not.toBeNull();
 		const end = [...bar.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'End');
 		expect(end?.classList.contains('btn-danger')).toBe(true);
+		expect(end?.classList.contains('btn-pill')).toBe(false);
 		end?.click();
 		expect(onstop).toHaveBeenCalledTimes(1);
 	});

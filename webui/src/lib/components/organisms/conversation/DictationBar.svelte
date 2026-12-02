@@ -46,7 +46,6 @@
 		icon="check"
 		box="md"
 		size={20}
-		pill
 		variant="primary"
 		disabled={transcribing}
 		label={m.voice_dictate_stop()}

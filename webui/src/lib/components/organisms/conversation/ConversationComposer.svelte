@@ -373,14 +373,11 @@
 
 	const dictation = new DictationSession(
 		(text) => void dictated(text),
-		() => voiceLive
+		() => voiceLive,
+		() => (voiceLive ? undefined : onvoicelive)
 	);
 	$effect(() => () => dictation.cancel());
-
-	const draftEmpty = $derived(
-		!input.trim() && att.files.length === 0 && !att.uploading && att.images.pending.length === 0
-	);
-	const offerLive = $derived(!!onvoicelive && !voiceLive && draftEmpty && !dictation.active);
+	let leadW = $state(0);
 
 	/** Quote a message into the draft as a Markdown blockquote, keeping whatever
 	 *  is already typed and leaving the caret under the quote. */
@@ -518,7 +515,7 @@
 			<SpeechCapsHint />
 		{/if}
 		{#snippet leadingTools()}
-			<span class="tools">
+			<span class="tools" bind:offsetWidth={leadW}>
 				{#if supportsAttachments}
 					<IconButton
 						box="md"
@@ -546,7 +543,7 @@
 					/>
 				{/if}
 				{#if voiceEnabled}
-					<VoiceControls {dictation} disabled={voiceLive} />
+					<VoiceControls {dictation} disabled={voiceLive} live={!!onvoicelive} />
 				{/if}
 			</span>
 		{/snippet}
@@ -576,43 +573,32 @@
 					oninput={() => resetHistoryNav()}
 				/>
 				{#snippet trailing()}
-					{#if offerLive}
-						<span class="tools live-slot" data-journey="voice-live-start">
-							<IconButton
-								icon="audio-lines"
-								box="md"
-								size={20}
-								pill
-								variant="primary"
-								label={m.voice_live_item()}
-								title={m.voice_live_hint()}
-								style="border-radius: var(--r-pill)"
-								onclick={() => onvoicelive?.()}
-							/>
-						</span>
-					{:else}
-						<SendButton
-							items={scheduleItems}
-							disabled={att.uploading ||
-								att.images.pending.length > 0 ||
-								(!input.trim() && att.files.length === 0)}
-							uploading={att.uploading}
-							cacheCold={cache.cold}
-							coldImminent={cache.imminent}
-							coldCountdownSecs={cache.countdownSecs}
-							{burstTokens}
-							{autoFollowupTokens}
-							{route}
-							{launching}
-							menu={schedulingOn || coldItems !== null || autoFollowupTokens !== null}
-							armed={focused || !!input.trim() || att.files.length > 0}
-							onclick={submit}
-						/>
-					{/if}
+					<SendButton
+						items={scheduleItems}
+						disabled={att.uploading ||
+							att.images.pending.length > 0 ||
+							(!input.trim() && att.files.length === 0)}
+						uploading={att.uploading}
+						cacheCold={cache.cold}
+						coldImminent={cache.imminent}
+						coldCountdownSecs={cache.countdownSecs}
+						{burstTokens}
+						{autoFollowupTokens}
+						{route}
+						{launching}
+						menu={schedulingOn || coldItems !== null || autoFollowupTokens !== null}
+						armed={focused || !!input.trim() || att.files.length > 0}
+						onclick={submit}
+					/>
 				{/snippet}
 			</InputGroup>
 			{#if dictation.active}
-				<div class="dictating"><DictationBar {dictation} /></div>
+				<div class="dictating">
+					<div class="cover"></div>
+					<div class="strip" style:padding-inline-start="{leadW}px">
+						<div class="bar"><DictationBar {dictation} /></div>
+					</div>
+				</div>
 			{/if}
 		</div>
 	{/if}
@@ -674,21 +660,38 @@
 		display: inline-flex;
 		align-items: center;
 	}
-	.live-slot {
-		padding: 2px;
-	}
 	.field {
 		position: relative;
 	}
+	/* Over the field but open above the leading tools, so the mic stays where it was. */
 	.dictating {
 		position: absolute;
 		inset: 0;
 		z-index: 2;
 		display: flex;
+		flex-direction: column;
+		overflow: hidden;
+		border: var(--sp-px) solid var(--accent);
+		border-radius: var(--r-md);
+		pointer-events: none;
+	}
+	.cover {
+		flex: 1;
+		min-height: 0;
+		background: var(--bg-elevated);
+	}
+	.strip {
+		flex: none;
+		display: flex;
+		height: min(100%, calc(var(--control-height-default) - var(--sp-px)));
+	}
+	.bar {
+		flex: 1;
+		min-width: 0;
+		display: flex;
 		align-items: center;
 		padding-inline: var(--sp-1);
-		border: 1px solid var(--accent);
-		border-radius: var(--r-md);
 		background: var(--bg-elevated);
+		pointer-events: auto;
 	}
 </style>
