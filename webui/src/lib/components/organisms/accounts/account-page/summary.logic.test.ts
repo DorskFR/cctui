@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ToolPolicy } from '@bindings/ToolPolicy';
-import { guardRuleCount, hookCount, modelSummary } from './summary.logic';
+import { guardRuleCount, hookCount, modelSummary, subPageOpen } from './summary.logic';
 
 const policy = (over: Partial<ToolPolicy>) =>
 	({ terms: [], patterns: [], protected_owners: [], exempt_roots: [], ...over }) as unknown as ToolPolicy;
@@ -40,5 +40,30 @@ describe('hookCount', () => {
 
 	it('is zero before the policy loads', () => {
 		expect(hookCount(undefined)).toBe(0);
+	});
+});
+
+describe('subPageOpen', () => {
+	const owner = { owned: true, managed: false, tokens: true };
+
+	it('opens every section to the owner of an unmanaged account', () => {
+		for (const sub of ['env', 'guard', 'hooks', 'tokens'] as const) expect(subPageOpen(sub, owner)).toBe(true);
+	});
+
+	it('opens nothing to someone who does not own the account', () => {
+		for (const sub of ['env', 'guard', 'hooks', 'tokens'] as const)
+			expect(subPageOpen(sub, { ...owner, owned: false })).toBe(false);
+	});
+
+	it('keeps only the environment on a managed account', () => {
+		const managed = { ...owner, managed: true };
+		expect(subPageOpen('env', managed)).toBe(true);
+		expect(subPageOpen('guard', managed)).toBe(false);
+		expect(subPageOpen('hooks', managed)).toBe(false);
+		expect(subPageOpen('tokens', managed)).toBe(false);
+	});
+
+	it('hides service tokens while the feature is off', () => {
+		expect(subPageOpen('tokens', { ...owner, tokens: false })).toBe(false);
 	});
 });

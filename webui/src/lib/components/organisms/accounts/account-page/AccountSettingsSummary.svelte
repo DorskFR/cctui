@@ -6,13 +6,10 @@
 	import { Button } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
 	import { policyActive } from './tool-policy.logic';
-	import { guardRuleCount, hookCount, type SettingsTarget } from './summary.logic';
+	import { guardRuleCount, hookCount } from './summary.logic';
+	import { subPageHref, type AccountSubPage } from './account-nav.logic';
 
-	let {
-		account,
-		managed = false,
-		open = $bindable(null)
-	}: { account: OAuthAccount; managed?: boolean; open?: SettingsTarget | null } = $props();
+	let { account, managed = false }: { account: OAuthAccount; managed?: boolean } = $props();
 
 	const policy = useToolPolicy(() => (managed ? '' : account.id));
 	const tokens = useServiceTokens(() => (managed ? '' : account.id));
@@ -23,19 +20,16 @@
 			? m.account_page_guard_on({ n: guardRuleCount(policy.data) })
 			: m.account_page_guard_off()
 	);
-
-	const toggle = (t: SettingsTarget) => (open = open === t ? null : t);
 </script>
 
-{#snippet edit(target: SettingsTarget, label: string)}
+{#snippet edit(sub: AccountSubPage, label: string)}
 	<Button
 		size="sm"
 		variant="link"
-		aria-expanded={open === target}
+		href={subPageHref(account.id, sub)}
 		aria-label={m.account_page_edit_aria({ section: label })}
-		onclick={() => toggle(target)}
 	>
-		{open === target ? m.account_page_close() : m.account_page_edit()}
+		{m.account_page_edit()}
 	</Button>
 {/snippet}
 
@@ -58,7 +52,7 @@
 			selfLabelled
 			journey="account-summary-hooks"
 		>
-			{@render edit('guard', m.account_page_hooks())}
+			{@render edit('hooks', m.account_page_hooks())}
 		</SettingRow>
 		{#if showTokens}
 			<SettingRow

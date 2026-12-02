@@ -14,12 +14,14 @@ vi.mock('#lib/queries/index.ts', () => ({
 	useSettingsCatalog: () => ({ data: undefined, error: null }),
 	useUsageProbes: () => ({})
 }));
+vi.mock('$app/navigation', () => ({ beforeNavigate: vi.fn(), goto: vi.fn() }));
 vi.mock('#lib/paraglide/messages.js', async (importOriginal) => {
 	const real = (await importOriginal<{ m: Record<string, unknown> }>()).m;
 	return { m: new Proxy(real, { get: (t, k: string) => t[k] ?? (() => k) }) };
 });
 
 import ProviderSettingsSection from './ProviderSettingsSection.svelte';
+import { m } from '#lib/paraglide/messages.js';
 
 const prov = (id: string, provider: string): AccountProvider =>
 	({
@@ -61,6 +63,23 @@ const button = (label: string) =>
 const activeNav = () =>
 	[...document.querySelectorAll('[aria-current="page"], .active')].map((e) => e.textContent?.trim());
 
+function fill(label: string, value: string) {
+	const input = [...document.querySelectorAll<HTMLInputElement>(`input[aria-label="${label}"]`)].at(-1);
+	if (!input) throw new Error(`no input ${label}`);
+	input.value = value;
+	input.dispatchEvent(new Event('input', { bubbles: true }));
+	flushSync();
+}
+
+function addAlias() {
+	button(m.accounts_add_alias()).click();
+	flushSync();
+	fill(m.a11y_alias_name(), 'fast');
+	fill(m.a11y_alias_model(), 'model-a');
+}
+
+const saveBar = () => document.querySelector('[data-journey="save-bar"]');
+
 describe('ProviderSettingsSection', () => {
 	it('renders the settings inline on the account page, not in a dialog', () => {
 		render({});
@@ -95,8 +114,24 @@ describe('ProviderSettingsSection', () => {
 		expect(activeNav().some((t) => t?.includes('Limits'))).toBe(false);
 	});
 
+	it('shows no save bar until a setting changes, then counts the changes', () => {
+		render({ initialPage: 'aliases' });
+		expect(saveBar()).toBeNull();
+		addAlias();
+		expect(saveBar()?.textContent).toContain('1');
+	});
+
+	it('discard drops the edits and hides the save bar', () => {
+		render({ initialPage: 'aliases' });
+		addAlias();
+		button('Discard').click();
+		flushSync();
+		expect(saveBar()).toBeNull();
+	});
+
 	it('saving keeps the page open instead of navigating away', async () => {
-		const { onmoved } = render({});
+		const { onmoved } = render({ initialPage: 'aliases' });
+		addAlias();
 		button('Save').click();
 		await vi.waitFor(() => expect(actions.updateProvider).toHaveBeenCalledOnce());
 		expect(actions.updateProvider.mock.calls[0].slice(0, 2)).toEqual(['a1', 'p1']);
@@ -111,8 +146,8 @@ describe('ProviderSettingsSection ownership', () => {
 	const readonlyNote = () => document.querySelector('[data-journey="provider-settings-readonly"]');
 
 	it('gives the owner the settings editor and the remove action', () => {
-		render({ onremove });
-		expect(saveButton()).toBeDefined();
+		render({ onremove, initialPage: 'aliases' });
+		expect(button(m.accounts_add_alias())).toBeDefined();
 		expect(document.querySelector('[data-journey="provider-danger"]')).not.toBeNull();
 		expect(readonlyNote()).toBeNull();
 	});
