@@ -4,9 +4,9 @@ pub mod acp;
 pub mod agent_mcp;
 pub mod claude_code;
 pub mod codex;
-pub mod degenerate;
 #[cfg(test)]
 mod conformance_tests;
+pub mod degenerate;
 pub mod gateway_env;
 pub mod opencode;
 pub(crate) mod pty_watch;
