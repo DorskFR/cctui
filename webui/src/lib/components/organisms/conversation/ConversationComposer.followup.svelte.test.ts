@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import type { SessionListItem } from '@bindings/SessionListItem';
 import type { ScrollController } from './scroll.svelte';
+import { attachmentStore } from '#lib/attachmentStore.ts';
 import ConversationComposer from './ConversationComposer.svelte';
 
 const postFollowup = vi.hoisted(() => vi.fn());
@@ -32,7 +33,10 @@ const coldSession = {
 type Composer = { addFiles: (files: File[]) => void };
 let comp: (ReturnType<typeof mount> & Composer) | null = null;
 
-beforeEach(() => localStorage.clear());
+beforeEach(async () => {
+	localStorage.clear();
+	await attachmentStore.clearAll();
+});
 afterEach(() => {
 	if (comp) unmount(comp);
 	comp = null;

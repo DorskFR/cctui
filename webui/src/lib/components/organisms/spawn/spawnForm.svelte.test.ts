@@ -114,8 +114,9 @@ function open(opts: Partial<SpawnFormOptions> = {}): SpawnForm {
 	return sf;
 }
 
-beforeEach(() => {
+beforeEach(async () => {
 	localStorage.clear();
+	await attachmentStore.clearAll();
 	dispatcherList = [];
 	spawn.mockReset();
 	updateDraft.mockReset();
