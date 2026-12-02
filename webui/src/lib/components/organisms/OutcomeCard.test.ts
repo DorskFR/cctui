@@ -15,6 +15,7 @@ afterEach(() => {
 	document.body.innerHTML = '';
 });
 
+const AT = Date.parse('2026-11-16T10:00:00Z');
 const outcome = (over: Partial<SessionOutcome> = {}): SessionOutcome => ({
 	id: 'o-1',
 	session_id: 's-1',
@@ -23,12 +24,15 @@ const outcome = (over: Partial<SessionOutcome> = {}): SessionOutcome => ({
 	body: 'All checks pass.',
 	evidence: ['https://example.test/pr/12', '/tmp/test.log'],
 	source: 'tool',
-	created_at: '2026-11-16T10:00:00Z',
+	created_at: new Date(AT).toISOString(),
 	...over
 });
 
-async function render(o: SessionOutcome | null, repeated = false) {
-	comp = mount(OutcomeCard, { target: document.body, props: { outcome: o, repeated } });
+type Lines = { role: string; text?: string; ts: number }[];
+const reply = (text: string, ts = AT - 1_000) => ({ role: 'assistant', text, ts });
+
+async function render(o: SessionOutcome | null, extra: { variant?: 'strip' | 'inline'; lines?: Lines } = {}) {
+	comp = mount(OutcomeCard, { target: document.body, props: { outcome: o, ...extra } });
 	await flush();
 }
 
@@ -38,7 +42,8 @@ async function remount(o: SessionOutcome) {
 	await render(o);
 }
 
-const toggle = () => document.querySelector('button[aria-expanded]') as HTMLButtonElement;
+const strip = () => document.querySelector('[data-testid="outcome-strip"]');
+const inline = () => document.querySelector('[data-testid="outcome-inline"]');
 const dismiss = () =>
 	document.querySelector(`button[aria-label="${m.outcome_dismiss()}"]`) as HTMLButtonElement;
 const click = (b: HTMLButtonElement) => {
@@ -46,52 +51,31 @@ const click = (b: HTMLButtonElement) => {
 	flushSync();
 };
 
-describe('OutcomeCard', () => {
-	it('starts as a one-line strip: status and headline, no body', async () => {
+describe('OutcomeCard strip', () => {
+	it('is a one-line summary: status and headline, no body or evidence', async () => {
 		await render(outcome({ body: 'Long body.\n\n'.repeat(40) }));
-		expect(toggle().getAttribute('aria-expanded')).toBe('false');
-		expect(document.body.textContent).toContain('Result');
-		expect(document.body.textContent).toContain('Opened PR 12');
-		expect(document.querySelector('[data-testid="outcome-detail"]')).toBeNull();
-	});
-
-	it('expands to the body and evidence, and remembers it across a remount', async () => {
-		await render(outcome());
-		click(toggle());
-		const text = document.body.textContent ?? '';
-		expect(text).toContain('All checks pass.');
-		expect(document.querySelector('a')?.getAttribute('href')).toBe('https://example.test/pr/12');
-		expect(document.querySelector('code')?.textContent).toBe('/tmp/test.log');
-		await remount(outcome());
-		expect(toggle().getAttribute('aria-expanded')).toBe('true');
-		click(toggle());
-		await remount(outcome());
-		expect(toggle().getAttribute('aria-expanded')).toBe('false');
+		expect(strip()?.textContent).toContain('Result');
+		expect(strip()?.textContent).toContain('Opened PR 12');
+		expect(document.body.textContent).not.toContain('Long body.');
+		expect(document.querySelector('button[aria-expanded]')).toBeNull();
+		expect(document.querySelector('code')).toBeNull();
 	});
 
 	it('stays dismissed across a remount until a newer outcome arrives', async () => {
 		await render(outcome());
 		click(dismiss());
-		expect(document.querySelector('[data-testid="outcome-strip"]')).toBeNull();
+		expect(strip()).toBeNull();
 		await remount(outcome());
-		expect(document.querySelector('[data-testid="outcome-strip"]')).toBeNull();
+		expect(strip()).toBeNull();
 		await remount(outcome({ id: 'o-2', headline: 'Second result' }));
-		expect(document.body.textContent).toContain('Second result');
-		expect(toggle().getAttribute('aria-expanded')).toBe('false');
+		expect(strip()?.textContent).toContain('Second result');
 	});
 
 	it('dismisses per session', async () => {
 		await render(outcome());
 		click(dismiss());
 		await remount(outcome({ id: 'o-9', session_id: 's-9' }));
-		expect(document.querySelector('[data-testid="outcome-strip"]')).not.toBeNull();
-	});
-
-	it('leaves the body out when the last reply already says it', async () => {
-		await render(outcome(), true);
-		click(toggle());
-		expect(document.body.textContent).not.toContain('All checks pass.');
-		expect(document.querySelector('code')?.textContent).toBe('/tmp/test.log');
+		expect(strip()).not.toBeNull();
 	});
 
 	it('renders nothing for an inferred outcome or none', async () => {
@@ -100,6 +84,56 @@ describe('OutcomeCard', () => {
 		if (comp) unmount(comp);
 		comp = null;
 		await render(null);
+		expect(document.body.textContent?.trim()).toBe('');
+	});
+});
+
+describe('OutcomeCard inline', () => {
+	it('shows the full outcome: headline, body and evidence', async () => {
+		await render(outcome({ body: 'All checks pass.\n\nThe report is attached.' }), {
+			variant: 'inline',
+			lines: [{ role: 'user', text: 'ship it', ts: AT - 60_000 }, reply('Working on it.')]
+		});
+		const card = inline();
+		expect(card?.textContent).toContain('Result');
+		expect(card?.textContent).toContain('Opened PR 12');
+		expect(card?.querySelector('[data-testid="outcome-body"]')?.textContent).toContain(
+			'The report is attached.'
+		);
+		expect(card?.querySelector('a')?.getAttribute('href')).toBe('https://example.test/pr/12');
+		expect(card?.querySelector('code')?.textContent).toBe('/tmp/test.log');
+		expect(strip()).toBeNull();
+	});
+
+	it('leaves the body out when the last reply already says it', async () => {
+		await render(outcome(), { variant: 'inline', lines: [reply('Done. **All checks pass.**')] });
+		expect(inline()).not.toBeNull();
+		expect(inline()?.querySelector('[data-testid="outcome-body"]')).toBeNull();
+		expect(inline()?.textContent).toContain('Opened PR 12');
+		expect(inline()?.querySelector('code')?.textContent).toBe('/tmp/test.log');
+	});
+
+	it('still shows after the strip is dismissed', async () => {
+		await render(outcome());
+		click(dismiss());
+		if (comp) unmount(comp);
+		await render(outcome(), { variant: 'inline', lines: [reply('Done.')] });
+		expect(inline()).not.toBeNull();
+	});
+
+	it('steps aside once a newer prompt starts another turn', async () => {
+		await render(outcome(), {
+			variant: 'inline',
+			lines: [reply('Done.'), { role: 'user', text: 'one more thing', ts: AT + 30_000 }]
+		});
+		expect(inline()).toBeNull();
+	});
+
+	it('renders nothing for an inferred outcome', async () => {
+		await render(outcome({ status: 'ended_without_outcome', source: 'inferred' }), {
+			variant: 'inline',
+			lines: [reply('Done.')]
+		});
 		expect(document.body.textContent?.trim()).toBe('');
 	});
 });

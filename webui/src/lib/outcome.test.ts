@@ -6,6 +6,7 @@ import {
 	OUTCOME_VIEW_KEY,
 	bodyInLastReply,
 	freshResults,
+	outcomeAtTail,
 	outcomeBucket,
 	outcomeHeadline,
 	outcomeView,
@@ -97,29 +98,33 @@ function memoryStorage(): Storage {
 }
 
 describe('outcome strip view state', () => {
-	it('starts collapsed', () => {
-		expect(outcomeView('s-1', 'o-1', memoryStorage())).toBe('collapsed');
+	it('starts shown', () => {
+		expect(outcomeView('s-1', 'o-1', memoryStorage())).toBe('shown');
 	});
 
-	it('remembers expanded and dismissed per session', () => {
+	it('remembers a dismissal per session', () => {
 		const store = memoryStorage();
 		setOutcomeView('s-1', 'o-1', 'dismissed', store);
-		setOutcomeView('s-2', 'o-2', 'expanded', store);
 		expect(outcomeView('s-1', 'o-1', store)).toBe('dismissed');
-		expect(outcomeView('s-2', 'o-2', store)).toBe('expanded');
-		expect(outcomeView('s-3', 'o-3', store)).toBe('collapsed');
+		expect(outcomeView('s-3', 'o-3', store)).toBe('shown');
 	});
 
-	it('shows a newer outcome of a dismissed session again, collapsed', () => {
+	it('reads a record from the expandable strip as shown', () => {
+		const store = memoryStorage();
+		store.setItem(OUTCOME_VIEW_KEY, JSON.stringify({ 's-1': { outcome: 'o-1', view: 'expanded' } }));
+		expect(outcomeView('s-1', 'o-1', store)).toBe('shown');
+	});
+
+	it('shows a newer outcome of a dismissed session again', () => {
 		const store = memoryStorage();
 		setOutcomeView('s-1', 'o-1', 'dismissed', store);
-		expect(outcomeView('s-1', 'o-2', store)).toBe('collapsed');
+		expect(outcomeView('s-1', 'o-2', store)).toBe('shown');
 	});
 
 	it('keeps only the newest sessions', () => {
 		const store = memoryStorage();
 		for (let i = 0; i < 205; i++) setOutcomeView(`s-${i}`, 'o', 'dismissed', store);
-		setOutcomeView('s-0', 'o', 'expanded', store);
+		setOutcomeView('s-0', 'o', 'shown', store);
 		const kept = Object.keys(JSON.parse(store.getItem(OUTCOME_VIEW_KEY) ?? '{}'));
 		expect(kept).toHaveLength(200);
 		expect(kept).not.toContain('s-1');
@@ -129,9 +134,37 @@ describe('outcome strip view state', () => {
 	it('survives a corrupt record', () => {
 		const store = memoryStorage();
 		store.setItem(OUTCOME_VIEW_KEY, '{not json');
-		expect(outcomeView('s-1', 'o-1', store)).toBe('collapsed');
+		expect(outcomeView('s-1', 'o-1', store)).toBe('shown');
 		setOutcomeView('s-1', 'o-1', 'dismissed', store);
 		expect(outcomeView('s-1', 'o-1', store)).toBe('dismissed');
+	});
+});
+
+describe('outcomeAtTail', () => {
+	const at = Date.parse('2026-11-16T10:00:00Z');
+	const o = { created_at: '2026-11-16T10:00:00Z' };
+
+	it('closes a transcript whose last prompt came before it', () => {
+		const lines = [
+			{ role: 'user', ts: at - 60_000 },
+			{ role: 'assistant', ts: at - 1_000 },
+			{ role: 'tool', ts: at + 5_000 }
+		];
+		expect(outcomeAtTail(o, lines)).toBe(true);
+		expect(outcomeAtTail(o, [])).toBe(true);
+	});
+
+	it('steps aside once a newer prompt starts another turn', () => {
+		const lines = [
+			{ role: 'assistant', ts: at - 1_000 },
+			{ role: 'user', ts: at + 30_000 }
+		];
+		expect(outcomeAtTail(o, lines)).toBe(false);
+	});
+
+	it('is false without an outcome or a readable date', () => {
+		expect(outcomeAtTail(null, [])).toBe(false);
+		expect(outcomeAtTail({ created_at: 'never' }, [])).toBe(false);
 	});
 });
 
