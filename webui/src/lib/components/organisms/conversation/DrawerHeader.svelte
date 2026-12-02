@@ -1,6 +1,4 @@
 <script lang="ts">
-	// Conversation drawer header: title row, label strip and meta row. Action
-	// side-effects are delegated to callbacks; rename UI state lives here.
 	import type { SessionListItem } from '@bindings/SessionListItem';
 	import { settings } from '#lib/settings.svelte.ts';
 	import { runHeaderKey } from './headerKeys';
@@ -8,8 +6,8 @@
 	import RebindTrail from '#lib/components/molecules/RebindTrail.svelte';
 	import SessionGlyphs from '#lib/components/molecules/SessionGlyphs.svelte';
 	import { IconButton, Toolbar } from '@dorsk/tsumikit';
+	import HeaderSubtitle from './HeaderSubtitle.svelte';
 	import HeaderMeta from './HeaderMeta.svelte';
-	import HeaderLabels from './HeaderLabels.svelte';
 	import DrawerTitle from './DrawerTitle.svelte';
 	import DrawerMenu from './DrawerMenu.svelte';
 	import { ComposerFocus } from './composerFocus.svelte';
@@ -57,8 +55,8 @@
 		showStatusBadge: boolean;
 		/** The maximize toggle appears only when the shell supplies `onmaximize`. */
 		maximized?: boolean;
-		/** Tile chrome: one row only — no meta row, no label strip, every action
-		 *  but maximize behind the ⋯ menu. */
+		/** Tile chrome: one row only — no subtitle, no provider pill, every
+		 *  action but maximize behind the ⋯ menu. */
 		compact?: boolean;
 		onmaximize?: () => void;
 		/** Omitted in a tile, which has nothing to close back to. */
@@ -156,19 +154,32 @@
 		{#if onclose}
 			<IconButton icon="chevron-left" label={m.drawer_back()} {box} onclick={onclose} />
 		{/if}
-		<SessionGlyphs
-			{session}
-			{livenessClass}
-			stack={collapsed ? 'always' : 'never'}
-			showAccountName={settings.accountNames}
-			{onTogglePin}
-			{onAccountClick}
-		/>
-		<RebindTrail sessionId={session.id} />
-		<DrawerTitle {session} {compact} {showLabels} {labels} {renaming} bind:name={newName} onsubmit={doRename} onrename={startRename} />
-		{#if renaming}
-			<IconButton {box} variant="ghost" icon="check" label={m.common_save()} onclick={doRename} />
-		{/if}
+		<div class="tblock">
+			<div class="tline">
+				<SessionGlyphs
+					{session}
+					{livenessClass}
+					stack="never"
+					showMachine={!collapsed}
+					showAccountName={settings.accountNames}
+					{onAccountClick}
+				/>
+				<RebindTrail sessionId={session.id} />
+				<DrawerTitle
+					{session}
+					{compact}
+					{renaming}
+					bind:name={newName}
+					onsubmit={doRename}
+					onrename={startRename} />
+				{#if renaming}
+					<IconButton {box} variant="ghost" icon="check" label={m.common_save()} onclick={doRename} />
+				{/if}
+			</div>
+			{#if !compact}
+				<HeaderSubtitle {session} {archived} {collapsed} {showStatusBadge} {onthreadjump} />
+			{/if}
+		</div>
 		{#if onmaximize}
 			<IconButton
 				{box}
@@ -177,6 +188,9 @@
 				label={maximized ? m.tiles_restore() : m.tiles_maximize()}
 				onclick={onmaximize}
 			/>
+		{/if}
+		{#if !compact}
+			<HeaderMeta {session} {archived} {isCodexSession} {box} brief={collapsed} {onsetmodel} {onfork} />
 		{/if}
 		{#if !archived && !compact}
 			<IconButton
@@ -190,7 +204,6 @@
 				onclick={stop}
 				data-journey="stop"
 			/>
-			<IconButton {box} variant="ghost" tone="warn" icon="archive" label={m.drawer_archive()} onclick={onarchive} />
 		{/if}
 		<DrawerMenu
 			{session}
@@ -209,26 +222,11 @@
 			{forkSelectActive}
 			{onsetroom}
 			{onclearroom}
+			onpin={onTogglePin ? () => onTogglePin?.(session) : undefined}
+			labels={showLabels ? labels : undefined}
 		/>
 	</Toolbar>
 	</div>
-	{#if showLabels && session.labels.length > 0 && !compact}
-		<div class="hlabels">
-			<HeaderLabels {session} handlers={labels} />
-		</div>
-	{/if}
-	{#if !compact}
-		<HeaderMeta
-			{session}
-			{archived}
-			{isCodexSession}
-			{showStatusBadge}
-			{box}
-			{onsetmodel}
-			{onfork}
-			{onthreadjump}
-		/>
-	{/if}
 </div>
 
 <style>
@@ -241,8 +239,6 @@
 		gap: var(--sp-2);
 		padding: var(--sp-2) var(--sp-3);
 		background: var(--bg-elevated);
-		/* TokenUsage degrades its readout against this container. */
-		container: drawer-head / inline-size;
 	}
 	/* Typing on a phone: the transcript gets the height back. */
 	.dhead.typing {
@@ -256,8 +252,18 @@
 	.dbar {
 		min-width: 0;
 	}
-	.hlabels {
+	/* The back chevron and the trailing controls centre on both lines. */
+	.tblock {
+		flex: 1;
+		min-width: 0;
 		display: flex;
+		flex-direction: column;
+		gap: var(--sp-0-5);
+	}
+	.tline {
+		display: flex;
+		align-items: center;
+		gap: var(--sp-1);
 		min-width: 0;
 	}
 </style>

@@ -3,16 +3,12 @@
 	import RoomBadge from '#lib/components/molecules/RoomBadge.svelte';
 	import CctuiverseLinkChips from '#lib/components/molecules/CctuiverseLinkChips.svelte';
 	import { Icon, Input, Text } from '@dorsk/tsumikit';
-	import HeaderLabels from './HeaderLabels.svelte';
-	import type { LabelHandlers } from './headerLabels';
 	import { headerTitleOf } from '#lib/sessionName.ts';
 	import { m } from '#lib/paraglide/messages.js';
 
 	let {
 		session,
 		compact,
-		showLabels,
-		labels,
 		renaming,
 		name = $bindable(),
 		onsubmit,
@@ -20,8 +16,6 @@
 	}: {
 		session: SessionListItem;
 		compact: boolean;
-		showLabels: boolean;
-		labels: LabelHandlers;
 		renaming: boolean;
 		name: string;
 		onsubmit: () => void;
@@ -37,11 +31,6 @@
 			<Text weight="semibold" size="md" truncate>{headerTitleOf(session)}</Text>
 			<span class="pen"><Icon name="edit" size={14} /></span>
 		</button>
-		{#if showLabels && session.labels.length === 0 && labels.onAttachLabel}
-			<!-- No labels yet: the picker rides inline after the title; once
-			     labels exist the strip moves to its own row below. -->
-			<HeaderLabels {session} handlers={labels} />
-		{/if}
 		<RoomBadge name={session.room_name} />
 		{#if !compact}
 			<CctuiverseLinkChips target={{ session: session.id }} />

@@ -1,4 +1,6 @@
 import type { LangfuseSessionUsage } from '@bindings/LangfuseSessionUsage';
+import { compact, usd } from '#lib/format.ts';
+import { langfuseCostLabel } from '#lib/spend.ts';
 
 export type HeaderCost =
 	| { source: 'langfuse' | 'harness'; usd: number }
@@ -15,4 +17,11 @@ export function headerCost(
 	if (harnessUsd > 0) return { source: 'harness', usd: harnessUsd };
 	if (totalTokens > 0) return { source: 'plan' };
 	return { source: 'none' };
+}
+
+/** The pill's one figure: the sourced cost when there is one, else Σ tokens. */
+export function pillCost(cost: HeaderCost, totalTokens: number): string | null {
+	if (cost.source === 'langfuse') return langfuseCostLabel(cost.usd);
+	if (cost.source === 'harness') return usd(cost.usd);
+	return totalTokens > 0 ? `Σ${compact(totalTokens)}` : null;
 }
