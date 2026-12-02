@@ -26,7 +26,7 @@ function isGated(method: string, path: string): boolean {
 }
 
 // The stubbed `/me` carries no role, so this is a non-admin: no Instance page.
-const CORE_SETTINGS_PAGES = ['interface', 'accounts', 'sessions', 'notifications'];
+const CORE_SETTINGS_PAGES = ['appearance', 'layout', 'accounts', 'sessions', 'notifications', 'about'];
 
 async function coreServer(page: Page, sessions: unknown[] = [session(1)], dispatchers: string[] = []) {
 	await stubApi(page, sessions);
@@ -172,7 +172,7 @@ test('a conversation on a core server offers no fork', async ({ page }) => {
 
 test('Settings on a core server lists exactly the core pages', async ({ page }) => {
 	const offRequests = await coreServer(page);
-	await page.goto('/settings/interface');
+	await page.goto('/settings/appearance');
 	const toc = page.locator('nav.toc [data-journey="settings-nav"]');
 	await expect(toc.first()).toBeVisible();
 	const pages = await toc.evaluateAll((els) => els.map((el) => el.getAttribute('data-journey-key')));

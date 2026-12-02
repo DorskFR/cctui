@@ -4,18 +4,18 @@ import { stubDrawer } from './drawer.fixture';
 test.beforeEach(({ page }) => stubDrawer(page));
 
 test('a picked look is painted again after a reload', async ({ page }) => {
-	await page.goto('/settings/interface');
+	await page.goto('/settings/appearance');
 	await page.getByTestId('appearance-look').getByText('Depth', { exact: true }).click();
 	await expect(page.locator('html')).toHaveAttribute('data-look', 'depth');
 
 	await page.reload();
 	await expect(page.locator('html')).toHaveAttribute('data-look', 'depth');
-	const shell = await (await page.request.get('/settings/interface')).text();
+	const shell = await (await page.request.get('/settings/appearance')).text();
 	expect(shell).toContain('data-look');
 });
 
 test('the sound switch survives a reload and reveals the volume', async ({ page }) => {
-	await page.goto('/settings/interface');
+	await page.goto('/settings/appearance');
 	const toggle = page.getByRole('switch', { name: 'Sound effects' });
 	await expect(toggle).not.toBeChecked();
 	await expect(page.getByRole('slider', { name: 'Volume' })).toHaveCount(0);
@@ -28,7 +28,7 @@ test('the sound switch survives a reload and reveals the volume', async ({ page 
 });
 
 test('the motion switch turns every effect off and back on', async ({ page }) => {
-	await page.goto('/settings/interface');
+	await page.goto('/settings/appearance');
 	const toggle = page.getByRole('switch', { name: 'Motion' });
 	await expect(toggle).toBeChecked();
 	await toggle.click();

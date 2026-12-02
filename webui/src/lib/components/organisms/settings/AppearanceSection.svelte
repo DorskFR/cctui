@@ -44,6 +44,11 @@
 	function scaleOf(id: string): number {
 		return SCALE_LEVELS.find((l) => l.id === id)?.value ?? 1;
 	}
+	const toastOptions: SegmentOption[] = [
+		{ value: 'left', label: m.settings_toast_position_left() },
+		{ value: 'center', label: m.settings_toast_position_center() },
+		{ value: 'right', label: m.settings_toast_position_right() }
+	];
 	// Auto first (its label recalls the remembered light and dark themes), then
 	// the light and dark sections. Same groups as the header picker.
 	const themeGroups = $derived(
@@ -176,17 +181,13 @@
 				{/each}
 			</Select>
 		</SettingRow>
-		<SettingRow label={m.settings_toast_position_label()} help={m.settings_toast_position_help()}>
-			<Select
-				value={settings.toastPosition}
-				style="width:100%"
-				onchange={(e) =>
-					settings.setToastPosition((e.currentTarget as HTMLSelectElement).value as ToastPosition)}
-			>
-				<option value="center">{m.settings_toast_position_center()}</option>
-				<option value="left">{m.settings_toast_position_left()}</option>
-				<option value="right">{m.settings_toast_position_right()}</option>
-			</Select>
+		<SettingRow label={m.settings_toast_position_label()} help={m.settings_toast_position_help()} selfLabelled>
+			<SegmentedControl
+				options={toastOptions}
+				label={m.settings_toast_position_label()}
+				control
+				bind:value={() => settings.toastPosition, (v) => settings.setToastPosition(v as ToastPosition)}
+			/>
 		</SettingRow>
 	</SettingGroup>
 </SettingSection>

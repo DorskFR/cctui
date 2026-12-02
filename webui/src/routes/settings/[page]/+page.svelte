@@ -42,11 +42,13 @@
 	});
 
 	const PAGE_NAV: Record<SettingsPage, { icon: TocEntry['icon']; label: () => string }> = {
-		interface: { icon: 'palette', label: () => m.settings_nav_interface() },
+		appearance: { icon: 'palette', label: () => m.settings_row_nav_appearance() },
+		layout: { icon: 'layout-grid', label: () => m.settings_row_nav_layout() },
 		accounts: { icon: 'key-round', label: () => m.settings_nav_accounts() },
 		sessions: { icon: 'list', label: () => m.settings_nav_sessions() },
 		notifications: { icon: 'bell', label: () => m.settings_nav_notifications_voice() },
 		plugins: { icon: 'grid', label: () => m.settings_nav_plugins() },
+		about: { icon: 'info', label: () => m.settings_row_nav_about() },
 		instance: { icon: 'settings', label: () => m.settings_nav_instance() }
 	};
 	const entries = $derived<TocEntry[]>(

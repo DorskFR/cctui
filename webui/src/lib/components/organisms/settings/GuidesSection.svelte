@@ -4,9 +4,6 @@
 	import SettingRow from '#lib/components/molecules/SettingRow.svelte';
 	import SettingSection from '#lib/components/molecules/SettingSection.svelte';
 	import GuideRow from './GuideRow.svelte';
-	import DiagnosticsGroup from './DiagnosticsGroup.svelte';
-	import StorageSection from './StorageSection.svelte';
-	import { hasFeature } from '#lib/features.svelte.ts';
 	import {
 		buildCurriculum,
 		guideEntries,
@@ -163,11 +160,6 @@
 			</Button>
 		</SettingRow>
 	</SettingGroup>
-
-	{#if hasFeature('uploads')}
-		<StorageSection />
-	{/if}
-	<DiagnosticsGroup />
 </SettingSection>
 
 <ConfirmModal
