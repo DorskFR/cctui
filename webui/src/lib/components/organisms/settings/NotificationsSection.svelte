@@ -40,6 +40,7 @@
 				label={m.settings_notification_sound_label()}
 			/>
 		</SettingRow>
+		<SettingRow label={m.pwa_install_ios_label()} help={m.pwa_install_ios_help()} selfLabelled />
 	</SettingGroup>
 	<ChannelSwitches resolved={resolved.data} />
 	<RouteMatrix resolved={resolved.data} />
