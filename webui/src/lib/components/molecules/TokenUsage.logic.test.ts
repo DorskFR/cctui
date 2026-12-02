@@ -109,14 +109,10 @@ const containerBlock = (css: string, name: string) =>
 describe('cramped-container degradation', () => {
 	const svelte = src('./TokenUsage.svelte');
 
-	it.each(['sess-card', 'drawer-head'])('drops the ↑↓⚡ detail and keeps Σ inside a cramped %s', (name) => {
+	it.each(['sess-card', 'sess-row'])('drops the ↑↓⚡ detail and keeps Σ inside a cramped %s', (name) => {
 		const block = containerBlock(svelte, name);
 		expect(block).toMatch(/\.detail \{\s*display: none;/);
 		expect(block).toMatch(/\.sum-compact-only \{\s*display: contents;/);
-	});
-
-	it('keeps only Σ inside a cramped drawer-head', () => {
-		expect(containerBlock(svelte, 'drawer-head')).toMatch(/\.cost \{\s*display: none;/);
 	});
 
 	it('drops the $ cost as the last step, keeping only Σ', () => {
@@ -131,7 +127,8 @@ describe('cramped-container degradation', () => {
 
 	it('has the hosts that declare those containers', () => {
 		expect(src('../organisms/SessionCard.svelte')).toContain('container: sess-card / inline-size;');
-		expect(src('../organisms/conversation/DrawerHeader.svelte')).toContain('container: drawer-head / inline-size;');
+		expect(src('../organisms/SessionCard.svelte')).toContain('container: sess-row / inline-size;');
+		expect(src('../organisms/conversation/DrawerHeader.svelte')).not.toContain('drawer-head');
 	});
 
 	it('renders Σ in the degraded form even when the mount opted out of it', () => {

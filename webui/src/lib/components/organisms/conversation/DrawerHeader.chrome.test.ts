@@ -6,7 +6,8 @@ import header from './DrawerHeader.svelte?raw';
 import menu from './DrawerMenu.svelte?raw';
 
 const markup = header.slice(header.indexOf('</script>'));
-const controls = markup
+const bar = markup;
+const controls = bar
 	.split(/(?=<IconButton|<DrawerMenu)/)
 	.filter((c) => /^<(IconButton|DrawerMenu)/.test(c))
 	.map((c) => c.slice(0, c.indexOf('>') + 1));
@@ -22,7 +23,7 @@ describe('drawer header control chrome', () => {
 		expect(header).toContain("const box: 'sm' | 'md' = $derived(collapsed ? 'sm' : 'md')");
 		for (const c of controls) expect(c, c).toContain('{box}');
 		expect(markup).not.toContain("box={collapsed ? 'sm' : 'lg'}");
-		expect(markup).not.toMatch(/box="(xs|sm|md|lg)"/);
+		expect(bar).not.toMatch(/box="(xs|sm|md|lg)"/);
 	});
 
 	it('draws every header control unboxed, the ⋯ trigger included', () => {
@@ -35,15 +36,13 @@ describe('drawer header control chrome', () => {
 		expect(header).not.toContain('--pop-trigger-');
 	});
 
-	it('keeps archive inline, drops the inline rename and search buttons', () => {
-		for (const icon of ['edit', 'search']) {
+	it('keeps archive, rename and search in the ⋯ menu, not the bar', () => {
+		for (const icon of ['edit', 'search', 'archive']) {
 			expect(markup, icon).not.toMatch(new RegExp(`<IconButton[^>]*icon="${icon}"`));
 		}
-		expect(markup).toContain(
-			'<IconButton {box} variant="ghost" tone="warn" icon="archive" label={m.drawer_archive()} onclick={onarchive} />'
-		);
 		const items = menu.slice(menu.indexOf('const overflowItems'));
 		expect(items).toContain("{ label: m.drawer_rename(), icon: 'edit' as const, onselect: onrename }");
+		expect(items).toContain("[{ label: m.drawer_archive(), icon: 'archive' as const, onselect: onarchive }]");
 	});
 
 	it('renames by clicking the title', async () => {
@@ -54,11 +53,10 @@ describe('drawer header control chrome', () => {
 		expect(title).toMatch(/\.tname:hover \.pen/);
 	});
 
-	it('always offers Stop beside Archive as one red icon that spins until acknowledged', () => {
+	it('always offers Stop as one red icon that spins until acknowledged', () => {
 		expect(header).not.toContain('canStop');
 		expect(header).not.toMatch(/\bworking\b/);
 		const block = markup.slice(markup.indexOf('{#if !archived && !compact}'), markup.indexOf('{/if}', markup.indexOf('{#if !archived && !compact}')));
-		expect(block).toContain('icon="archive"');
 		const stop = block.slice(block.indexOf('icon="stop"') - 80);
 		expect(stop).toContain('tone="danger"');
 		expect(stop).toContain('spin={stopping}');
@@ -83,19 +81,30 @@ describe('drawer header control chrome', () => {
 		target.remove();
 	});
 
-	it('orders Stop before Archive', () => {
-		expect(markup.indexOf('icon="stop"')).toBeLessThan(markup.indexOf('icon="archive"'));
+	it('orders the trailing controls pill, Stop, ⋯', () => {
+		const pill = markup.indexOf('<HeaderMeta');
+		const stop = markup.indexOf('icon="stop"');
+		expect(pill).toBeGreaterThan(markup.indexOf('<div class="tblock">'));
+		expect(pill).toBeLessThan(stop);
+		expect(stop).toBeLessThan(markup.indexOf('<DrawerMenu'));
 	});
 
 	it('keeps the title in the one action row at every width', () => {
 		expect(header).not.toContain('titleOwnLine');
 		expect(markup).not.toContain('class="trow"');
 		expect(markup.split('<DrawerTitle')).toHaveLength(2);
+		expect(markup.indexOf('<div class="tline">')).toBeLessThan(markup.indexOf('<DrawerTitle'));
 		expect(markup.indexOf('<DrawerTitle')).toBeLessThan(markup.indexOf('</Toolbar>'));
 	});
 
 	it('leaves text size to Settings, not the drawer header', () => {
 		expect(header).not.toContain('FontScalePicker');
+	});
+
+	it('sizes the subtitle controls to its text line', async () => {
+		const sub = (await import('./HeaderSubtitle.svelte?raw')).default;
+		expect(sub).toContain('<ThreadMenu {session} box="sm"');
+		expect(sub).not.toContain('<IconButton');
 	});
 
 	it('keeps the back chevron the one quiet affordance', () => {

@@ -2,22 +2,22 @@ import { expect, test, type Page } from '@playwright/test';
 import { NARROW, WIDE, openDrawer, rects } from './drawer-header.helpers';
 
 const trailing = (page: Page) =>
-	page.locator(
-		'[data-journey="header"] .dbar [data-tsu="Toolbar"] > button, [data-journey="header"] .dbar [data-tsu="Toolbar"] > [data-tsu="Popover"]'
-	);
+	page.locator('[data-journey="header"] .dbar [data-tsu="Toolbar"] > button:not([data-tsu="Popover"])');
+const rowControls = (page: Page) =>
+	page.locator('[data-journey="header"] .dbar [data-tsu="Toolbar"] > button');
 
 for (const viewport of [WIDE, NARROW]) {
 	const w = viewport.width;
-	// Back, Stop, Archive and ⋯.
-	const minControls = 4;
+	// Back, Stop and ⋯; the provider pill rides the same row.
+	const minControls = 3;
 
 	test(`${w}px: every trailing header control shares one height and top y`, async ({
 		page
 	}) => {
 		await openDrawer(page, viewport);
 
-		const controls = await rects(trailing(page));
-		expect(controls.length).toBeGreaterThanOrEqual(minControls);
+		const controls = await rects(rowControls(page));
+		expect(controls.length).toBeGreaterThanOrEqual(minControls + 1);
 		for (const c of controls) console.log('control', c.label, JSON.stringify(c));
 
 		expect([...new Set(controls.map((c) => Math.round(c.height)))]).toHaveLength(1);
@@ -48,7 +48,7 @@ for (const viewport of [WIDE, NARROW]) {
 			JSON.stringify({
 				bar: await bar.boundingBox(),
 				overflow: await bar.evaluate((el) => el.scrollWidth - el.clientWidth),
-				controls: await rects(trailing(page))
+				controls: await rects(rowControls(page))
 			});
 		let previous = '';
 		await expect
@@ -85,11 +85,14 @@ test('the ⋯ menu is one button, so its tooltip cannot land on a sibling', asyn
 	expect(await trigger.locator('button').count()).toBe(0);
 });
 
-test('an idle drawer keeps Stop and Archive inline and renames from the title', async ({ page }) => {
+test('an idle drawer keeps Stop inline, Archive in ⋯, and renames from the title', async ({ page }) => {
 	await openDrawer(page, WIDE);
 	const header = page.locator('[data-journey="header"]');
 	await expect(header.locator('[data-journey="stop"]')).toBeVisible();
-	await expect(header.getByRole('button', { name: 'Archive' })).toBeVisible();
+	await expect(header.getByRole('button', { name: 'Archive' })).toHaveCount(0);
+	await header.locator('[data-journey="actions"]').click();
+	await expect(page.getByRole('menuitem', { name: 'Archive' })).toBeVisible();
+	await page.keyboard.press('Escape');
 	await expect(header.getByRole('button', { name: 'Rename' })).toHaveCount(0);
 	await header.locator('[data-journey="rename"]').click();
 	await expect(header.getByRole('textbox', { name: 'Session name' })).toBeVisible();

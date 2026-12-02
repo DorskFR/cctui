@@ -85,6 +85,18 @@ describe('drawer header ⋯ menu', () => {
 		expect(header).toContain('onescapeaction: onescapeaction ?? onclose');
 	});
 
+	it('holds pin and labels in the Session group, a labels modal behind the entry', () => {
+		const session = items().slice(items().indexOf('group(m.drawer_menu_group_session()'));
+		expect(session.indexOf('icon: \'star\' as const')).toBeGreaterThan(-1);
+		expect(session.indexOf('icon: \'star\' as const')).toBeLessThan(session.indexOf('m.drawer_rename()'));
+		expect(session).toContain('pressed: session.pinned');
+		expect(session).toMatch(/\.\.\.\(onpin\s*\?/);
+		expect(session).toMatch(/\.\.\.\(labels\?\.onAttachLabel\s*\?/);
+		expect(session).toContain("icon: 'tag' as const, onselect: () => (labelsOpen = true)");
+		expect(menuMarkup()).toMatch(/\{#if labelsOpen && labels\}\s*<Modal title=\{m\.sessions_labels_menu\(\)\}/);
+		expect(menuMarkup()).toContain('<HeaderLabels {session} handlers={labels} />');
+	});
+
 	it('adds no :global override', () => {
 		expect(header).not.toContain(':global(');
 		expect(menu).not.toContain(':global(');
