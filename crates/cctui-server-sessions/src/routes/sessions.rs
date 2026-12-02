@@ -291,7 +291,7 @@ const SESSION_TOTALS_SQL: &str = "SELECT session_id, NULLIF(model, ''), \
      FROM session_usage_totals WHERE session_id = ANY($1)";
 
 /// A turn's closing reply: non-empty, non-meta assistant text. Must stay the
-/// predicate of `idx_stream_events_unread_reply` (core 0020).
+/// predicate of `idx_stream_events_unread_reply`.
 macro_rules! unread_reply {
     () => {
         "se.event_type = 'message' \
@@ -6467,11 +6467,8 @@ mod tests {
                 .replace("( ", "(")
                 .replace(" )", ")")
         };
-        let migration = cctui_server_kernel::schema::core::MIGRATIONS
-            .iter()
-            .find(|m| m.name == "unread_turn_indexes")
-            .unwrap();
-        let migration = norm(migration.sql);
+        let migration =
+            norm(include_str!("../../../cctui-server/schema/0039_unread_turn_indexes.sql"));
         for (index, predicate) in [
             ("idx_stream_events_unread_reply", unread_reply!()),
             ("idx_stream_events_unread_boundary", unread_boundary!()),

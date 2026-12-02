@@ -36,7 +36,7 @@ async fn concurrent_core_bootstraps_create_only_execution_storage_without_extens
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(entries, 20);
+        assert_eq!(entries, 19);
     })
     .await;
 }

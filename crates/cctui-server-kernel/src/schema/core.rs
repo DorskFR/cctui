@@ -101,11 +101,6 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "dispatch_pending",
         sql: include_str!("../../schema/core/0019_dispatch_pending.sql"),
     },
-    Migration {
-        version: 20,
-        name: "unread_turn_indexes",
-        sql: include_str!("../../schema/core/0020_unread_turn_indexes.sql"),
-    },
 ];
 
 const LEGACY_LAST: &str = include_str!("../../../../migrations/191_file_blobs.up.sql");
