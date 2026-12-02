@@ -61,7 +61,9 @@ describe.each([
 });
 
 async function openMenu() {
-	const panel = [...document.querySelectorAll('[popover]')].at(-1) as HTMLElement;
+	const trigger = document.querySelector('[data-journey="account-menu"] [popovertarget]') as HTMLElement;
+	const panel = document.getElementById(trigger.getAttribute('popovertarget') ?? '') as HTMLElement;
+	expect(panel).not.toBeNull();
 	panel.dispatchEvent(Object.assign(new Event('toggle'), { newState: 'open' }));
 	flushSync();
 	await Promise.resolve();
