@@ -39,6 +39,11 @@ pub struct MachineBandwidth {
     pub updated_at: DateTime<Utc>,
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "machine_status", machine_id = %machine_id),
+)]
 pub async fn machine_status<S: DispatchCore>(
     State(state): State<S>,
     Path(machine_id): Path<Uuid>,
@@ -63,4 +68,85 @@ pub async fn machine_status<S: DispatchCore>(
         revoked: revoked_at.is_some(),
         bandwidth: None,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use axum::extract::{Path, State};
+    use cctui_proto::models::MachineLiveness;
+    use cctui_server_kernel::auth::AuthConfig;
+    use cctui_server_kernel::bus::Bus;
+    use cctui_server_kernel::commands::{CommandWaiters, PendingCommand};
+    use cctui_server_kernel::test_support::spans::SpanCapture;
+    use cctui_server_kernel::test_support::{TestHost, unreachable_pool};
+    use dashmap::DashMap;
+    use sqlx::PgPool;
+    use uuid::Uuid;
+
+    use crate::context::DispatchCore;
+    use crate::dispatchers::Registry;
+
+    #[derive(Clone)]
+    struct Host {
+        kernel: TestHost,
+        registry: Arc<Registry>,
+        dispatcher_liveness: Arc<DashMap<Uuid, MachineLiveness>>,
+        machine_liveness: Arc<DashMap<Uuid, MachineLiveness>>,
+    }
+
+    impl DispatchCore for Host {
+        fn pool(&self) -> &PgPool {
+            &self.kernel.pool
+        }
+        fn bus(&self) -> &Bus {
+            &self.kernel.bus
+        }
+        fn auth_config(&self) -> &AuthConfig {
+            &self.kernel.auth_config
+        }
+        fn http_client(&self) -> &reqwest::Client {
+            &self.kernel.http_client
+        }
+        fn pending_commands(&self) -> &DashMap<Uuid, PendingCommand> {
+            &self.kernel.pending_commands
+        }
+        fn command_waiters(&self) -> &CommandWaiters {
+            &self.kernel.command_waiters
+        }
+        fn spawn_capabilities(&self) -> &DashMap<String, cctui_proto::api::SpawnCapability> {
+            &self.kernel.spawn_capabilities
+        }
+        fn session_usd_budgets(&self) -> &DashMap<String, f64> {
+            &self.kernel.session_usd_budgets
+        }
+        fn dispatcher_registry(&self) -> &Arc<Registry> {
+            &self.registry
+        }
+        fn dispatcher_liveness(&self) -> &DashMap<Uuid, MachineLiveness> {
+            &self.dispatcher_liveness
+        }
+        fn machine_liveness(&self) -> &DashMap<Uuid, MachineLiveness> {
+            &self.machine_liveness
+        }
+    }
+
+    #[tokio::test]
+    async fn machine_status_emits_an_otel_span() {
+        let capture = SpanCapture::default();
+        let _guard = capture.install();
+        let state = Host {
+            kernel: TestHost::new(unreachable_pool()),
+            registry: Arc::new(Registry::new()),
+            dispatcher_liveness: Arc::new(DashMap::new()),
+            machine_liveness: Arc::new(DashMap::new()),
+        };
+        let machine_id = Uuid::new_v4();
+        let _ = super::machine_status(State(state), Path(machine_id)).await;
+        let span = capture.find("machine_status").expect("span emitted");
+        assert_eq!(span.target, "otel");
+        assert_eq!(span.field("code.function.name"), Some("machine_status"));
+        assert_eq!(span.field("machine_id"), Some(machine_id.to_string().as_str()));
+    }
 }

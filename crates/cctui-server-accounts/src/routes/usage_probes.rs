@@ -8,6 +8,7 @@ use axum::Json;
 use cctui_proto::provider::UsageProbeInfo;
 
 #[allow(clippy::unused_async)]
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "get_usage_probes"))]
 pub async fn get_usage_probes() -> Json<Vec<UsageProbeInfo>> {
     Json(crate::usage_probe::picker_entries())
 }

@@ -29,6 +29,7 @@ pub enum InstallError {
 
 /// Every stored plugin, extracted; rows whose archive no longer validates are
 /// logged and skipped.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "load_all"))]
 pub async fn load_all(
     pool: &PgPool,
     blobs: &impl BlobsHooks,
@@ -59,6 +60,7 @@ pub async fn load_all(
 }
 
 /// Load the table into `registry` at startup.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "init"))]
 pub async fn init(pool: &PgPool, registry: &PluginRegistry, blobs: &impl BlobsHooks) {
     if let Err(e) = sync(pool, registry, blobs).await {
         tracing::error!("installed plugins not loaded: {e}");
@@ -67,6 +69,7 @@ pub async fn init(pool: &PgPool, registry: &PluginRegistry, blobs: &impl BlobsHo
 
 /// A digest of every row that shapes the registry, so a pod can tell that
 /// another replica installed, toggled or removed a plugin.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "fingerprint"))]
 async fn fingerprint(pool: &PgPool) -> sqlx::Result<String> {
     sqlx::query_scalar(
         "SELECT coalesce(string_agg(id || ':' || archive_hash || ':' || enabled::text, ',' \
@@ -79,6 +82,7 @@ async fn fingerprint(pool: &PgPool) -> sqlx::Result<String> {
 /// Reload `registry` when the table no longer matches what it was loaded from.
 /// The fingerprint is read before the rows, so a concurrent change can only
 /// cause one extra reload, never a stale registry.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "sync"))]
 pub async fn sync(
     pool: &PgPool,
     registry: &PluginRegistry,
@@ -105,6 +109,7 @@ pub async fn sync_or_warn(pool: &PgPool, registry: &PluginRegistry, blobs: &impl
 ///
 /// An existing id is upgraded in place and keeps its instance toggle; its
 /// previous archive is collected once nothing else references it.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "install", installed_by = ?installed_by))]
 pub async fn install(
     pool: &PgPool,
     registry: &PluginRegistry,
@@ -160,6 +165,7 @@ const STORE_ATTEMPTS: usize = 3;
 /// Share-locks the archive's blob row until the transaction ends, so the blob
 /// collector, which locks the row before checking references, sees the
 /// plugin row this transaction writes; `false` when the row is already gone.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "hold_blob", hash = %hash))]
 async fn hold_blob(conn: &mut sqlx::PgConnection, hash: &str) -> sqlx::Result<bool> {
     let held: Option<i32> =
         sqlx::query_scalar("SELECT 1 FROM daemon_blobs WHERE hash = $1 FOR KEY SHARE")
@@ -170,6 +176,7 @@ async fn hold_blob(conn: &mut sqlx::PgConnection, hash: &str) -> sqlx::Result<bo
 }
 
 /// Flip the instance toggle; `Ok(false)` when `id` is not an installed plugin.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "set_enabled", plugin_id = %id, enabled = enabled))]
 pub async fn set_enabled(
     pool: &PgPool,
     registry: &PluginRegistry,
@@ -188,6 +195,7 @@ pub async fn set_enabled(
 /// Remove the row, its settings and the registry entry, then the archive blob
 /// when nothing else references it; `Ok(false)` when `id` is not an installed
 /// plugin.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "uninstall", plugin_id = %id))]
 pub async fn uninstall(
     pool: &PgPool,
     registry: &PluginRegistry,
@@ -214,6 +222,7 @@ pub async fn uninstall(
 /// Download an archive from an https URL through the SSRF-guarded client,
 /// following redirects (release hosts like GitHub serve assets via a 302) and
 /// re-validating every hop.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "fetch_archive"))]
 pub async fn fetch_archive(url: &str) -> Result<Vec<u8>, InstallError> {
     let allow = cctui_server_kernel::outbound::upstream_allowlist();
     let mut url = url.to_owned();

@@ -419,6 +419,11 @@ impl SpeechClient {
         (model, language.or(self.config.stt_language.as_deref()))
     }
 
+    #[tracing::instrument(
+        target = "otel",
+        skip_all,
+        fields(code.function.name = "transcribe", audio_bytes = audio.len()),
+    )]
     pub async fn transcribe(
         &self,
         audio: Bytes,
@@ -460,6 +465,11 @@ impl SpeechClient {
     }
 
     /// A live transcription session with the model `language` routes to.
+    #[tracing::instrument(
+        target = "otel",
+        skip_all,
+        fields(code.function.name = "stream_transcription"),
+    )]
     pub async fn stream_transcription(
         &self,
         language: Option<&str>,
@@ -547,6 +557,7 @@ impl SpeechClient {
         Ok(self.request(reqwest::Method::POST, "audio/speech").timeout(AUDIO_TIMEOUT).json(&body))
     }
 
+    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "synthesize"))]
     pub async fn synthesize(
         &self,
         text: &str,
@@ -558,6 +569,11 @@ impl SpeechClient {
         Ok(Self::send(req).await?.bytes().await?)
     }
 
+    #[tracing::instrument(
+        target = "otel",
+        skip_all,
+        fields(code.function.name = "synthesize_stream"),
+    )]
     pub async fn synthesize_stream(
         &self,
         text: &str,
@@ -572,6 +588,7 @@ impl SpeechClient {
     /// All of `text` as one audio stream and its format, synthesized part by
     /// part. Several parts switch to mp3 unless the instance format already
     /// concatenates: browsers stop at the end of the first chained Ogg stream.
+    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "synthesize_all"))]
     pub async fn synthesize_all(
         self,
         text: &str,
@@ -603,6 +620,7 @@ impl SpeechClient {
         Ok((format, head.chain(tail).boxed()))
     }
 
+    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "voices"))]
     pub async fn voices(&self) -> Result<Vec<String>, SpeechError> {
         let req = self.request(reqwest::Method::GET, "audio/voices").timeout(META_TIMEOUT);
         let body: VoicesBody = Self::send(req)
@@ -619,6 +637,7 @@ impl SpeechClient {
     }
 
     /// The models the service serves; doubles as the health check.
+    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "models"))]
     pub async fn models(&self) -> Result<Vec<ModelEntry>, SpeechError> {
         let req = self.request(reqwest::Method::GET, "models").timeout(META_TIMEOUT);
         let body: ModelsBody = Self::send(req)
@@ -640,6 +659,7 @@ impl SpeechClient {
 
     /// A spoken summary of `text` from the summary model, its length scaled
     /// by [`summary_words`].
+    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "summarize"))]
     pub async fn summarize(&self, text: &str) -> Result<String, SpeechError> {
         if !self.can_summarize() {
             return Err(SpeechError::NotConfigured);
@@ -778,6 +798,22 @@ mod tests {
             ..SpeechConfig::default()
         };
         SpeechClient::new(http(), config, key.map(str::to_owned))
+    }
+
+    #[tokio::test]
+    async fn transcribe_emits_an_otel_span() {
+        use cctui_server_kernel::test_support::spans::SpanCapture;
+
+        let capture = SpanCapture::default();
+        let _guard = capture.install();
+        let config = SpeechConfig { stt_model: String::new(), ..SpeechConfig::default() };
+        let c = SpeechClient::new(http(), config, None);
+        let res = c.transcribe(Bytes::from_static(b"OggS"), "audio/ogg", None, None).await;
+        assert!(matches!(res, Err(SpeechError::NotConfigured)));
+        let span = capture.find("transcribe").expect("span emitted");
+        assert_eq!(span.target, "otel");
+        assert_eq!(span.field("code.function.name"), Some("transcribe"));
+        assert_eq!(span.field("audio_bytes"), Some("4"));
     }
 
     #[tokio::test]

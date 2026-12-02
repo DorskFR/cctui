@@ -129,6 +129,7 @@ fn remember(entries: &[CatalogEntry], ttl: Duration) {
 
 /// The catalog body from `url`, through the SSRF-guarded client. `None` on any
 /// transport, status or size failure — the caller falls back to [`embedded`].
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "fetch"))]
 async fn fetch(url: &str) -> Option<String> {
     let allow = cctui_server_kernel::outbound::upstream_allowlist();
     if let Err(e) = cctui_server_kernel::outbound::validate_outbound_url(url, &allow).await {
@@ -162,6 +163,7 @@ async fn fetch(url: &str) -> Option<String> {
 /// The catalog to serve: the cached copy while fresh, else a fetch, else the
 /// embedded copy. A failed fetch is remembered briefly so a down remote does
 /// not cost every request a timeout.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "entries"))]
 pub async fn entries() -> Vec<CatalogEntry> {
     if let Some(hit) = cached() {
         return hit;
@@ -173,6 +175,7 @@ pub async fn entries() -> Vec<CatalogEntry> {
 
 /// The cache-free half of [`entries`]: what `url` yields, and how long that
 /// answer is worth keeping.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "resolve"))]
 async fn resolve(url: &str) -> (Vec<CatalogEntry>, Duration) {
     if url == "off" {
         return (embedded(), FRESH_TTL);

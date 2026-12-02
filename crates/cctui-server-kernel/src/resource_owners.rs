@@ -40,6 +40,7 @@ impl std::str::FromStr for Shareable {
 
 /// The owning user of a directly-owned resource, or `None` when it does not
 /// exist. The only place these owner lookups are written.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "shareable_owner", kind = ?kind, resource_id = %id))]
 pub async fn shareable_owner(
     kind: Shareable,
     id: Uuid,

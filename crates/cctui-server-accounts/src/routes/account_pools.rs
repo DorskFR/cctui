@@ -53,6 +53,7 @@ struct MemberProviderRow {
 ///
 /// Usage comes from the same per-provider
 /// cache as `GET /accounts/usage`, so reading both costs one upstream fetch.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "pools_usage", user_id = %ctx.user_id))]
 pub async fn pools_usage<S: AccountsHost>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -104,6 +105,7 @@ type FamilyReadings = (Vec<PoolUsageMember>, BTreeMap<String, (WindowIdentity, V
 
 /// Fetch each credential's usage and fold the readings into one aggregate per
 /// family and window.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "aggregate_families"))]
 async fn aggregate_families(
     state: &impl AccountsHost,
     rows: Vec<MemberProviderRow>,
@@ -201,6 +203,7 @@ fn window_rank(key: &str) -> (u8, String) {
 /// `GET /account-pools` — the caller's pools with their members. An admin
 /// token has no pools of its own, so it reads every user's (`owner_filter`),
 /// which is what the other three handlers already do.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "list_pools", user_id = %ctx.user_id))]
 pub async fn list_pools<S: AccountsHost>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -223,6 +226,7 @@ pub async fn list_pools<S: AccountsHost>(
 }
 
 /// `POST /account-pools` — create a pool and set its membership.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "create_pool", user_id = %ctx.user_id))]
 pub async fn create_pool<S: AccountsHost>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -267,6 +271,7 @@ pub async fn create_pool<S: AccountsHost>(
 
 /// `PATCH /account-pools/{id}` — rename, restrategise, arm/disarm failover, or
 /// replace the membership.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "update_pool", user_id = %ctx.user_id, pool_id = %id))]
 pub async fn update_pool<S: AccountsHost>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -326,6 +331,7 @@ pub async fn update_pool<S: AccountsHost>(
 /// `DELETE /account-pools/{id}`. Live sessions bound to it lose their pool
 /// (`ON DELETE SET NULL`) and simply stop being movable — they keep running on
 /// the account they hold.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "delete_pool", user_id = %ctx.user_id, pool_id = %id))]
 pub async fn delete_pool<S: AccountsHost>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -343,6 +349,7 @@ pub async fn delete_pool<S: AccountsHost>(
 ///
 /// The point of the whole feature: a session that changed accounts says so,
 /// with when and why, instead of being discovered weeks later in a bill.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "list_session_rebinds", session_id = %session_id))]
 pub async fn list_session_rebinds<S: AccountsHost>(
     State(state): State<S>,
     Path(session_id): Path<String>,
@@ -369,6 +376,7 @@ fn dedup(ids: &[Uuid]) -> Vec<Uuid> {
 /// Two distinct refusals, because they mean different things to whoever is
 /// looking: the account is not yours to use at all, or it is lent to you but
 /// its owner has withheld it from pools.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "check_members", user_id = %pool_owner))]
 async fn check_members(
     state: &impl AccountsHost,
     pool_owner: Uuid,

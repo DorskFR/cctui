@@ -416,6 +416,7 @@ impl RefreshRejections {
 }
 
 /// Persist the organization uuid a token or profile payload named. Best-effort.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "remember_organization_uuid", account_id = %id))]
 pub async fn remember_organization_uuid(state: &impl CredentialContext, id: Uuid, org: &str) {
     if let Err(e) = sqlx::query(
         "UPDATE account_providers SET organization_uuid = $2 \

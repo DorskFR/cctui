@@ -69,6 +69,11 @@ pub fn principal_permitted(ctx: &AuthContext, kind: &KeyKind) -> Result<(), Stat
     }
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "voice_ws", session_id = %query.session),
+)]
 pub async fn voice_ws<S: VoiceContext>(
     ws: WebSocketUpgrade,
     State(state): State<S>,
@@ -145,11 +150,21 @@ impl<S: VoiceContext> VoiceBackend for ServerBackend<S> {
         Ok(stream.map_err(|e| e.to_string()).boxed())
     }
 
+    #[tracing::instrument(
+        target = "otel",
+        skip_all,
+        fields(code.function.name = "send_message", session_id = %self.session_id),
+    )]
     async fn send_message(&self, text: String) -> Result<(), String> {
         let (_, dispatch) = self.state.dispatch_reply(&self.session_id, text, None, None).await;
         dispatch.map_err(|e| e.to_string())
     }
 
+    #[tracing::instrument(
+        target = "otel",
+        skip_all,
+        fields(code.function.name = "interrupt", session_id = %self.session_id),
+    )]
     async fn interrupt(&self) -> Result<(), String> {
         self.state
             .dispatch_interrupt(&self.session_id, self.user_id)
@@ -313,6 +328,15 @@ async fn relay_signals<S: VoiceContext>(
     }
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(
+        code.function.name = "handle_voice_ws",
+        session_id = %session_id,
+        user_id = %ctx.user_id,
+    ),
+)]
 async fn handle_voice_ws<S: VoiceContext>(
     socket: WebSocket,
     state: S,

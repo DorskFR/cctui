@@ -156,3 +156,102 @@ pub async fn seed_session(pool: &PgPool, name: &str) -> (Uuid, String) {
     .unwrap();
     (uid, sid)
 }
+
+#[must_use]
+pub fn unreachable_pool() -> PgPool {
+    sqlx::postgres::PgPoolOptions::new()
+        .acquire_timeout(std::time::Duration::from_millis(200))
+        .connect_lazy("postgres://cctui@127.0.0.1:1/cctui")
+        .expect("static URL parses")
+}
+
+pub mod spans {
+    use std::collections::BTreeMap;
+    use std::fmt::Debug;
+    use std::sync::{Arc, Mutex};
+
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing_subscriber::Layer;
+    use tracing_subscriber::layer::{Context, SubscriberExt};
+    use tracing_subscriber::registry::LookupSpan;
+
+    #[derive(Debug, Clone)]
+    pub struct CapturedSpan {
+        pub name: &'static str,
+        pub target: String,
+        pub fields: BTreeMap<String, String>,
+    }
+
+    impl CapturedSpan {
+        #[must_use]
+        pub fn field(&self, name: &str) -> Option<&str> {
+            self.fields.get(name).map(String::as_str)
+        }
+    }
+
+    #[derive(Clone, Default)]
+    pub struct SpanCapture {
+        spans: Arc<Mutex<Vec<CapturedSpan>>>,
+    }
+
+    struct Slot(usize);
+
+    struct Fields<'a>(&'a mut BTreeMap<String, String>);
+
+    impl Visit for Fields<'_> {
+        fn record_str(&mut self, field: &Field, value: &str) {
+            self.0.insert(field.name().to_owned(), value.to_owned());
+        }
+
+        fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
+            self.0.insert(field.name().to_owned(), format!("{value:?}"));
+        }
+    }
+
+    impl SpanCapture {
+        #[must_use]
+        pub fn install(&self) -> tracing::subscriber::DefaultGuard {
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(self.clone()))
+        }
+
+        /// # Panics
+        /// If a recording thread panicked while holding the lock.
+        #[must_use]
+        pub fn spans(&self) -> Vec<CapturedSpan> {
+            self.spans.lock().unwrap().clone()
+        }
+
+        #[must_use]
+        pub fn find(&self, name: &str) -> Option<CapturedSpan> {
+            self.spans().into_iter().find(|s| s.name == name)
+        }
+    }
+
+    impl<S> Layer<S> for SpanCapture
+    where
+        S: tracing::Subscriber + for<'a> LookupSpan<'a>,
+    {
+        fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
+            let mut fields = BTreeMap::new();
+            attrs.record(&mut Fields(&mut fields));
+            let meta = attrs.metadata();
+            let mut spans = self.spans.lock().unwrap();
+            spans.push(CapturedSpan {
+                name: meta.name(),
+                target: meta.target().to_owned(),
+                fields,
+            });
+            if let Some(span) = ctx.span(id) {
+                span.extensions_mut().insert(Slot(spans.len() - 1));
+            }
+        }
+
+        fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, S>) {
+            let Some(span) = ctx.span(id) else { return };
+            let Some(&Slot(slot)) = span.extensions().get::<Slot>() else { return };
+            let mut spans = self.spans.lock().unwrap();
+            values.record(&mut Fields(&mut spans[slot].fields));
+        }
+    }
+}

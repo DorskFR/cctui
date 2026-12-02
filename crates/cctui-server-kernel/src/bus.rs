@@ -2483,6 +2483,7 @@ pub async fn dispatch_session(
 }
 
 /// Resolve the adapter and machine owning an execution session.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "resolve_session", session_id = %session_id))]
 pub async fn resolve_session(
     pool: &sqlx::PgPool,
     session_id: &str,

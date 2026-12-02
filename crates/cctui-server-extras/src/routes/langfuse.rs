@@ -12,6 +12,7 @@ use crate::context::ExtrasContext;
 use crate::langfuse::LangfuseSessionUsage;
 use cctui_server_kernel::error::AppError;
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "session_langfuse", session_id = %session_id))]
 pub async fn session_langfuse<S: ExtrasContext>(
     State(state): State<S>,
     Path(session_id): Path<String>,

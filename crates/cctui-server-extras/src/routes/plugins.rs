@@ -84,6 +84,7 @@ pub fn list_for(
         .collect()
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "list", user_id = %ctx.user_id))]
 pub async fn list<S: ExtrasContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -123,6 +124,7 @@ pub struct RescanResponse {
 }
 
 #[allow(clippy::unused_async)]
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "rescan"))]
 pub async fn rescan<S: ExtrasContext>(State(state): State<S>) -> Json<RescanResponse> {
     let installed = state.plugins().rescan();
     Json(RescanResponse { enabled: state.plugins().enabled(), installed })
@@ -146,6 +148,7 @@ pub fn static_response(req_headers: &HeaderMap, path: &str, body: Vec<u8>) -> Re
     (StatusCode::OK, headers, body).into_response()
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "static_file", plugin_id = %id))]
 pub async fn static_file<S: ExtrasContext>(
     State(state): State<S>,
     Path((id, path)): Path<(String, String)>,

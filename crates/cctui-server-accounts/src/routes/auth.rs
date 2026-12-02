@@ -29,6 +29,7 @@ pub struct LoginRequest {
 /// Unauthenticated by design: it validates the supplied token itself and only
 /// sets the cookie for a person's key. Machine, dispatcher, worker and plugin
 /// keys get 403.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "login"))]
 pub async fn login<S: KernelContext>(
     State(state): State<S>,
     headers: HeaderMap,
@@ -57,6 +58,7 @@ pub async fn login<S: KernelContext>(
 /// session alone, so logout revokes it too — otherwise signing out would leave a
 /// live credential behind. A token session is untouched: its key is the user's,
 /// and they did not ask us to throw it away.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "logout"))]
 pub async fn logout<S: KernelContext>(State(state): State<S>, headers: HeaderMap) -> Response {
     if let Some(token) = auth::bearer_or_cookie(&headers) {
         crate::routes::passkeys::revoke_session_key(state.pool(), &token).await;

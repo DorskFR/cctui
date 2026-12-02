@@ -263,6 +263,7 @@ pub async fn task(cache: Arc<ProviderStatusCache>, http: reqwest::Client) {
 
 /// One family, one request. Swallows every failure: a status page is never
 /// allowed to matter that much.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "poll_once", family = %family))]
 async fn poll_once(
     cache: &ProviderStatusCache,
     http: &reqwest::Client,

@@ -72,6 +72,11 @@ impl Dispatcher for HttpDispatcher {
         &self.id
     }
 
+    #[tracing::instrument(
+        target = "otel",
+        skip_all,
+        fields(code.function.name = "dispatch", session_id = %spec.session_id),
+    )]
     async fn dispatch(&self, spec: &DispatchSpec<'_>) -> Result<DispatchHandle, DispatchError> {
         let body = DispatchBody {
             session_id: spec.session_id,

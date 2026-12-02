@@ -31,6 +31,7 @@ fn account_hooks(rules: Vec<HookRule>) -> Result<Vec<HookRule>, String> {
     Ok(rules)
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "owned", user_id = %ctx.user_id, account_id = %id))]
 async fn owned(state: &impl KernelContext, ctx: &AuthContext, id: Uuid) -> Result<(), AppError> {
     let found: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM accounts WHERE id = $1 AND ($2::uuid IS NULL OR user_id = $2)",
@@ -49,6 +50,7 @@ fn from_row((terms, patterns, owners, roots, hooks): PolicyRow) -> AccountToolPo
     }
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "get_tool_policy", user_id = %ctx.user_id, account_id = %id))]
 pub async fn get_tool_policy<S: KernelContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -65,6 +67,7 @@ pub async fn get_tool_policy<S: KernelContext>(
     Ok(Json(row.map_or_else(AccountToolPolicy::default, from_row)))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "put_tool_policy", user_id = %ctx.user_id, account_id = %id))]
 pub async fn put_tool_policy<S: KernelContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -106,6 +109,7 @@ pub async fn put_tool_policy<S: KernelContext>(
     Ok(Json(policy))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "get_session_hook_policy", session_id = %id))]
 pub async fn get_session_hook_policy<S: KernelContext>(
     State(state): State<S>,
     Path(id): Path<String>,
@@ -278,5 +282,22 @@ mod tests {
         assert_eq!(get(&pool, &fx).await, AccountToolPolicy::default());
         assert!(crate::hook_policy::account_rules(&pool, &fx.session).await.unwrap().is_empty());
         cleanup(&pool, &fx).await;
+    }
+
+    #[tokio::test]
+    async fn get_session_hook_policy_emits_an_otel_span() {
+        use cctui_server_kernel::test_support::spans::SpanCapture;
+        use cctui_server_kernel::test_support::unreachable_pool;
+
+        let capture = SpanCapture::default();
+        let _guard = capture.install();
+        let state = TestHost::new(unreachable_pool());
+        let result =
+            super::get_session_hook_policy(State(state), Path("span-session".to_owned())).await;
+        assert!(result.is_err(), "the unreachable pool fails the read");
+        let span = capture.find("get_session_hook_policy").expect("span emitted");
+        assert_eq!(span.target, "otel");
+        assert_eq!(span.field("code.function.name"), Some("get_session_hook_policy"));
+        assert_eq!(span.field("session_id"), Some("span-session"));
     }
 }

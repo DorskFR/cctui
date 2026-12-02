@@ -1260,6 +1260,8 @@ dependencies = [
  "dashmap",
  "futures-util",
  "http",
+ "opentelemetry",
+ "opentelemetry_sdk",
  "regex",
  "reqwest",
  "ring",
@@ -1274,6 +1276,8 @@ dependencies = [
  "toml",
  "tower",
  "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
  "unicode-normalization",
  "uuid",
 ]

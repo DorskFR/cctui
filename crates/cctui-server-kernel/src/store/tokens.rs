@@ -3,6 +3,7 @@ use sqlx::PgExecutor;
 
 /// Revoke every live token bound to a session. The `revoked_at IS NULL` guard
 /// keeps the write idempotent and avoids re-stamping already-revoked rows.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "revoke_by_session", session_id = %session_id))]
 pub async fn revoke_by_session(
     exec: impl PgExecutor<'_>,
     session_id: &str,
@@ -20,6 +21,7 @@ pub async fn revoke_by_session(
 /// Revoke every live token minted for the user or bound to a session the user
 /// owns, directly or through one of its machines. Service tokens have no
 /// session row, so the `user_id` match is what cuts them.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "revoke_by_user", user_id = %user_id))]
 pub async fn revoke_by_user(
     exec: impl PgExecutor<'_>,
     user_id: uuid::Uuid,
@@ -40,6 +42,7 @@ pub async fn revoke_by_user(
 ///
 /// Only the hash is stored; the plaintext is returned once. The synthetic session id keeps
 /// the per-session live index unique without a `sessions` row.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "mint_service", user_id = %user_id, provider_id = %provider_id))]
 pub async fn mint_service(
     exec: impl PgExecutor<'_>,
     user_id: uuid::Uuid,
@@ -67,6 +70,7 @@ pub async fn mint_service(
 }
 
 /// Live service tokens of every provider of `account_id`, oldest first.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "list_service", account_id = %account_id))]
 pub async fn list_service(
     exec: impl PgExecutor<'_>,
     account_id: uuid::Uuid,
@@ -85,6 +89,7 @@ pub async fn list_service(
 
 /// Revoke one live service token of `account_id`. `false` when no live token
 /// of that account has this id.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "revoke_service", account_id = %account_id, token_id = %token_id))]
 pub async fn revoke_service(
     exec: impl PgExecutor<'_>,
     account_id: uuid::Uuid,
@@ -108,6 +113,7 @@ pub async fn revoke_service(
 /// The host server separately rebinds optional workspace records. A key that
 /// already names a registered session is left alone, so this cannot move a live
 /// session's credentials.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "rebind_session_id", session_id = %session_id))]
 pub async fn rebind_session_id(
     exec: impl PgExecutor<'_> + Copy,
     spawn_key: &str,
@@ -132,6 +138,7 @@ pub async fn rebind_session_id(
 /// id is either free or already this machine's own session, and every gateway
 /// token filed under the key was minted for that user. A token without a
 /// recorded user must sit on an account the user owns or holds a live share on.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "rebind_allowed", session_id = %session_id, machine_id = %machine_id, user_id = %user_id))]
 pub async fn rebind_allowed(
     pool: &sqlx::PgPool,
     spawn_key: &str,
@@ -166,6 +173,7 @@ pub async fn rebind_allowed(
 }
 
 /// A worker's first model request can reach the gateway before its session row exists.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "record_spawn_cwd", session_id = %token_session_id))]
 pub async fn record_spawn_cwd(
     exec: impl PgExecutor<'_>,
     token_session_id: &str,
@@ -182,6 +190,7 @@ pub async fn record_spawn_cwd(
     Ok(())
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "session_id_by_token_hash"))]
 pub async fn session_id_by_token_hash(
     exec: impl PgExecutor<'_>,
     token_hash: &str,
@@ -194,6 +203,7 @@ pub async fn session_id_by_token_hash(
     .await
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "token_hashes_by_session", session_id = %session_id))]
 pub async fn token_hashes_by_session(
     exec: impl PgExecutor<'_>,
     session_id: &str,
@@ -208,6 +218,7 @@ pub async fn token_hashes_by_session(
 
 /// Stamp `last_used_at`, throttled to at most one write per minute so the
 /// gateway passthrough hot path never turns into a write per request.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "stamp_last_used"))]
 pub async fn stamp_last_used(
     exec: impl PgExecutor<'_>,
     token_hash: &str,

@@ -76,6 +76,11 @@ pub enum Outcome {
 }
 
 /// Any error rolls the blob writes back and leaves the row untouched.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "rewrite_event", event_id = id),
+)]
 pub async fn rewrite_event(conn: &mut sqlx::PgConnection, id: i64) -> Result<Outcome, sqlx::Error> {
     let row: Option<(String, Value, Vec<u8>)> =
         sqlx::query_as("SELECT session_id, payload, content_hash FROM stream_events WHERE id = $1")
@@ -188,6 +193,7 @@ impl Walk {
 
     /// A row that errors aborts the batch before the cursor moves, so the next
     /// batch retries it.
+    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "step"))]
     pub async fn step(&self, pool: &PgPool) -> Result<Step, sqlx::Error> {
         let Some(ceiling) = self.ceiling(pool).await? else {
             return Ok(Step::default());

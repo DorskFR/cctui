@@ -51,6 +51,7 @@ fn annotate(entry: &CatalogEntry, installed: Option<&str>) -> CatalogPluginInfo 
     }
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "catalog", user_id = %ctx.user_id))]
 pub async fn catalog<S: ExtrasContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -92,6 +93,7 @@ fn verify_digest(entry: &CatalogEntry, bytes: &[u8]) -> Result<(), ApiErr> {
     ))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "catalog_archive", plugin_id = %id))]
 async fn catalog_archive(id: &str) -> Result<Vec<u8>, ApiErr> {
     let entry = find_entry(plugin_catalog::entries().await, id)?;
     let bytes = plugin_store::fetch_archive(&entry.url).await.map_err(install_error)?;
@@ -99,6 +101,7 @@ async fn catalog_archive(id: &str) -> Result<Vec<u8>, ApiErr> {
     Ok(bytes)
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "list", user_id = %ctx.user_id))]
 pub async fn list<S: ExtrasContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -122,6 +125,7 @@ fn install_error(e: InstallError) -> ApiErr {
 
 /// The archive bytes of an install request: the `file` part of a multipart
 /// body, or the download of a JSON `{url}`.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "archive_bytes"))]
 async fn archive_bytes(state: &impl ExtrasContext, req: Request) -> Result<Vec<u8>, ApiErr> {
     let multipart = req
         .headers()
@@ -155,6 +159,7 @@ async fn archive_bytes(state: &impl ExtrasContext, req: Request) -> Result<Vec<u
     }
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "install", user_id = %ctx.user_id))]
 pub async fn install<S: ExtrasContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -186,6 +191,7 @@ pub async fn install<S: ExtrasContext>(
     Ok(Json(info))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "set_enabled", user_id = %ctx.user_id, plugin_id = %id))]
 pub async fn set_enabled<S: ExtrasContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -218,6 +224,7 @@ pub async fn set_enabled<S: ExtrasContext>(
     )
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "uninstall", user_id = %ctx.user_id, plugin_id = %id))]
 pub async fn uninstall<S: ExtrasContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -248,6 +255,7 @@ async fn plugin_by_id(state: &impl ExtrasContext, id: &str) -> Result<Plugin, Ap
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "no plugin with that id"))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "settings_view", plugin_id = %plugin.manifest.id))]
 async fn settings_view(
     state: &impl ExtrasContext,
     plugin: &Plugin,
@@ -266,6 +274,7 @@ async fn settings_view(
     })
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "get_settings", user_id = %ctx.user_id, plugin_id = %id))]
 pub async fn get_settings<S: ExtrasContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -276,6 +285,7 @@ pub async fn get_settings<S: ExtrasContext>(
     Ok(Json(settings_view(&state, &plugin).await?))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "put_settings", user_id = %ctx.user_id, plugin_id = %id))]
 pub async fn put_settings<S: ExtrasContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -294,6 +304,7 @@ pub async fn put_settings<S: ExtrasContext>(
     Ok(Json(settings_view(&state, &plugin).await?))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "rotate_proxy_secret", user_id = %ctx.user_id, plugin_id = %id))]
 pub async fn rotate_proxy_secret<S: ExtrasContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,

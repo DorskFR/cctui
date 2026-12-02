@@ -36,6 +36,7 @@ fn require_enabled(state: &impl ExtrasContext) -> Result<(), ApiErr> {
     Err(err(StatusCode::SERVICE_UNAVAILABLE, cctui_proto::ws::PREVIEWS_DISABLED))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "require_owner", user_id = %ctx.user_id, session_id = %session_id))]
 async fn require_owner(
     state: &impl ExtrasContext,
     ctx: &AuthContext,
@@ -53,6 +54,7 @@ async fn require_owner(
     }
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "list", user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn list<S: ExtrasContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -64,6 +66,7 @@ pub async fn list<S: ExtrasContext>(
     Ok(Json(previews.iter().map(|p| info(&state, p)).collect()))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "ticket", user_id = %ctx.user_id, session_id = %session_id, preview_id = %preview_id))]
 pub async fn ticket<S: ExtrasContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,

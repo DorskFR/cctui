@@ -1,6 +1,7 @@
 use sqlx::PgExecutor;
 use uuid::Uuid;
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "provider_by_id", provider_id = %id))]
 pub async fn provider_by_id(
     exec: impl PgExecutor<'_>,
     id: Uuid,
@@ -15,6 +16,7 @@ pub async fn provider_by_id(
 /// the owner filter (`None` = admin, any owner), and not be a managed row.
 ///
 /// Managed rows are read-only over the API.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "provider_owner_scoped", provider_id = %provider_id, account_id = %account_id))]
 pub async fn provider_owner_scoped(
     exec: impl PgExecutor<'_>,
     provider_id: Uuid,
@@ -37,6 +39,7 @@ pub async fn provider_owner_scoped(
 ///
 /// Returns the number of rows removed so the caller can distinguish "not found / not
 /// permitted" from a real delete.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "delete_owner_scoped", provider_id = %provider_id, account_id = %account_id))]
 pub async fn delete_owner_scoped(
     exec: impl PgExecutor<'_>,
     provider_id: Uuid,
@@ -58,6 +61,7 @@ pub async fn delete_owner_scoped(
 
 /// A provider's name when the caller may read it: `owner = None` (admin), the
 /// owner, or a live share grantee of its account. Read access only.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "provider_readable", provider_id = %provider_id))]
 pub async fn provider_readable(
     exec: impl PgExecutor<'_>,
     provider_id: Uuid,

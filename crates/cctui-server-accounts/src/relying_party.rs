@@ -56,6 +56,7 @@ impl PgCeremonies {
         Self { pool, limits }
     }
 
+    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "insert"))]
     async fn insert(
         &self,
         address: Option<IpAddr>,
@@ -124,6 +125,7 @@ impl CeremonyStore<Uuid> for PgCeremonies {
         self.insert(address, &ceremony).await.map_err(|e| Error::Store(e.into()))?
     }
 
+    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "take"))]
     async fn take(&self, id: &str) -> Result<Option<Ceremony<Uuid>>, Error> {
         let row: Option<(Value, bool)> = sqlx::query_as(
             "DELETE FROM webauthn_ceremonies WHERE key = $1 \
@@ -174,6 +176,7 @@ impl CredentialStore for PgCredentials<'_> {
         *user
     }
 
+    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "passkeys", user_id = %user))]
     async fn passkeys(&self, user: &Uuid) -> Result<Vec<Row>, StoreError> {
         let rows: Vec<(Uuid, Uuid, Value)> = sqlx::query_as(
             "SELECT id, user_id, passkey FROM webauthn_credentials \
@@ -185,6 +188,7 @@ impl CredentialStore for PgCredentials<'_> {
         rows.into_iter().map(row).collect()
     }
 
+    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "find"))]
     async fn find(&self, credential_id: &[u8]) -> Result<Option<Row>, StoreError> {
         let found: Option<(Uuid, Uuid, Value)> = sqlx::query_as(
             "SELECT id, user_id, passkey FROM webauthn_credentials WHERE credential_id = $1",
@@ -195,6 +199,7 @@ impl CredentialStore for PgCredentials<'_> {
         found.map(row).transpose()
     }
 
+    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "add", user_id = %user))]
     async fn add(&self, user: &Uuid, passkey: &Passkey, label: &str) -> Result<Uuid, StoreError> {
         Ok(sqlx::query_scalar(
             "INSERT INTO webauthn_credentials (user_id, credential_id, passkey, label) \
@@ -208,6 +213,7 @@ impl CredentialStore for PgCredentials<'_> {
         .await?)
     }
 
+    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "update", passkey_id = %id))]
     async fn update(&self, id: &Uuid, passkey: &Passkey) -> Result<(), StoreError> {
         sqlx::query("UPDATE webauthn_credentials SET passkey = $1 WHERE id = $2")
             .bind(serde_json::to_value(passkey)?)
@@ -219,6 +225,7 @@ impl CredentialStore for PgCredentials<'_> {
 
     /// Revokes the sign-in keys the passkey minted in the same transaction,
     /// including those minted before keys recorded their passkey.
+    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "remove", user_id = %user, passkey_id = %id))]
     async fn remove(&self, user: &Uuid, id: &Uuid, keep_last: bool) -> Result<Removal, StoreError> {
         let mut tx = self.pool.begin().await?;
         let held: Vec<Uuid> =

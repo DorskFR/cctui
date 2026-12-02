@@ -5,6 +5,11 @@ use uuid::Uuid;
 
 pub use cctui_server_kernel::dispatch_types::Launch;
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "prepare", command_id = %command, user_id = %actor),
+)]
 pub async fn prepare(
     pool: &PgPool,
     command: Uuid,
@@ -17,12 +22,22 @@ pub async fn prepare(
     Ok(())
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "delivered", command_id = %command),
+)]
 pub async fn delivered(pool: &PgPool, command: Uuid) -> Result<(), sqlx::Error> {
     cctui_telemetry::db::traced("UPDATE machine_launches SET state='delivered',updated_at=now() WHERE command_id=$1 AND state='prepared'", |sql| sqlx::query(sql)
         .bind(command).execute(pool)).await?;
     Ok(())
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "delivery_failed", command_id = %command),
+)]
 pub async fn delivery_failed(
     pool: &PgPool,
     command: Uuid,
@@ -35,6 +50,16 @@ pub async fn delivery_failed(
 
 /// Only the target machine and its owner may settle this command. A late
 /// refusal cannot replace a session that already registered successfully.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(
+        code.function.name = "verdict",
+        command_id = %command,
+        machine_id = %machine,
+        user_id = %owner,
+    ),
+)]
 pub async fn verdict(
     pool: &PgPool,
     command: Uuid,
@@ -49,6 +74,16 @@ pub async fn verdict(
 
 /// Attach the canonical worker identity only after the host has authenticated
 /// the announcing machine and checked the launch-key ownership.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(
+        code.function.name = "registered",
+        session_id = %session,
+        machine_id = %machine,
+        user_id = %owner,
+    ),
+)]
 pub async fn registered(
     pool: &PgPool,
     key: &str,
@@ -61,6 +96,11 @@ pub async fn registered(
     Ok(())
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "find", user_id = ?actor),
+)]
 pub async fn find(
     pool: &PgPool,
     identity: &str,

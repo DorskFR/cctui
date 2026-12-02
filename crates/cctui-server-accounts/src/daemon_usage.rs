@@ -10,6 +10,7 @@ pub fn gateway_metered_adapter_patterns() -> Vec<String> {
         .collect()
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "insert_token_usage"))]
 pub async fn insert_token_usage(
     pool: &sqlx::PgPool,
     local_id: &str,
@@ -54,6 +55,7 @@ pub async fn insert_token_usage(
     Ok(())
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "on_token_usage"))]
 pub async fn on_token_usage(pool: &sqlx::PgPool, event: AdapterEvent) -> sqlx::Result<()> {
     let AdapterEvent::TokenUsage {
         local_id,

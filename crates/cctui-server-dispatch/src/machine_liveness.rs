@@ -76,6 +76,7 @@ fn record_tier(
 /// Run periodically by the reaper
 /// so a machine whose daemon died (no more heartbeats) ages from online → stale
 /// → offline on its own, without needing any client traffic.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "sweep"))]
 pub async fn sweep(state: &impl DispatchCore) {
     let rows: Vec<(Uuid, DateTime<Utc>)> = match sqlx::query_as(
         "SELECT id, last_seen_at FROM machines WHERE deleted_at IS NULL AND revoked_at IS NULL",
@@ -92,6 +93,11 @@ pub async fn sweep(state: &impl DispatchCore) {
     apply(state, rows).await;
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "apply", machines = rows.len()),
+)]
 pub async fn apply(state: &impl DispatchCore, rows: Vec<(Uuid, DateTime<Utc>)>) {
     let newly_offline = newly_offline(rows.into_iter().map(|(id, last_seen_at)| {
         let tier = derive(last_seen_at);
@@ -139,6 +145,11 @@ fn newly_offline(transitions: impl Iterator<Item = (Uuid, MachineLiveness, bool)
 ///
 /// Marks them `machine_offline`, returning `(session, machine)` per ended row.
 /// Soft: the daemon re-registering the session on reconnect reverts it.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "mark_sessions_machine_offline", machines = machine_ids.len()),
+)]
 async fn mark_sessions_machine_offline(
     state: &impl DispatchCore,
     machine_ids: &[Uuid],
@@ -173,6 +184,7 @@ async fn mark_sessions_machine_offline(
 }
 
 /// Refresh the shared dispatcher heartbeat tiers.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "sweep_dispatchers"))]
 pub async fn sweep_dispatchers(state: &impl DispatchCore) {
     crate::targets::dispatcher_liveness::sweep(state).await;
 }

@@ -139,6 +139,7 @@ fn throttle(bucket: &str, caller: &str, max: usize) -> Result<(), AppError> {
 }
 
 /// `POST /api/v1/auth/device/start` — unauthenticated.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "start"))]
 pub async fn start<S: KernelContext>(
     State(state): State<S>,
     PeerAddr(peer): PeerAddr,
@@ -218,6 +219,7 @@ pub async fn start<S: KernelContext>(
 
 /// Live requests this caller is already holding. Counted per caller so one
 /// flood cannot spend the allowance every other user needs to log in.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "pending_for_caller"))]
 async fn pending_for_caller(pool: &PgPool, caller: &str) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT count(*) FROM device_auth_requests \
@@ -229,6 +231,7 @@ async fn pending_for_caller(pool: &PgPool, caller: &str) -> Result<i64, sqlx::Er
     .await
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "pending_total"))]
 async fn pending_total(pool: &PgPool) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT count(*) FROM device_auth_requests \
@@ -239,6 +242,7 @@ async fn pending_total(pool: &PgPool) -> Result<i64, sqlx::Error> {
 }
 
 /// `POST /api/v1/auth/device/poll` — unauthenticated.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "poll"))]
 pub async fn poll<S: KernelContext>(
     State(state): State<S>,
     PeerAddr(peer): PeerAddr,
@@ -286,6 +290,7 @@ pub async fn poll<S: KernelContext>(
 
 /// The one-time claim: the conditional UPDATE is the whole guard, so two polls
 /// racing cannot both mint. `true` when this caller won it.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "claim", request_id = %id))]
 async fn claim(exec: impl sqlx::PgExecutor<'_>, id: Uuid) -> Result<bool, sqlx::Error> {
     let claimed: Option<(Uuid,)> = sqlx::query_as(
         "UPDATE device_auth_requests SET claimed_at = now() \
@@ -300,6 +305,7 @@ async fn claim(exec: impl sqlx::PgExecutor<'_>, id: Uuid) -> Result<bool, sqlx::
 
 /// Record the browser user's decision. Rows affected is 0 when the code is
 /// unknown, expired or already decided.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "set_decision", user_id = %user_id, approve))]
 async fn set_decision(
     pool: &PgPool,
     code: &str,
@@ -332,6 +338,7 @@ async fn set_decision(
 /// The same credential shape `POST /users/{id}/tokens` mints, with the
 /// approving user's own ceiling. [`may_approve`] holds the approver to that
 /// ceiling, so a device login grants nothing extra.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "mint_device_token", user_id = %user_id))]
 async fn mint_device_token(
     conn: &mut sqlx::PgConnection,
     user_id: Uuid,
@@ -374,6 +381,7 @@ async fn mint_device_token(
 }
 
 /// `GET /api/v1/auth/device/{user_code}` — what the approval page shows.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "info"))]
 pub async fn info<S: KernelContext>(
     State(state): State<S>,
     Path(user_code): Path<String>,
@@ -398,6 +406,7 @@ pub async fn info<S: KernelContext>(
 
 /// `POST /api/v1/auth/device/{user_code}/decision` — approve or deny, as the
 /// signed-in user whose key the device will receive.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "decide", user_id = %ctx.user_id))]
 pub async fn decide<S: KernelContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -416,6 +425,7 @@ pub async fn decide<S: KernelContext>(
 /// The device receives the user's full ceiling, so only a person's key that
 /// already holds all of it may approve: no machine, dispatcher, worker or
 /// plugin key, and no key narrower than its owner.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "may_approve", user_id = %ctx.user_id))]
 async fn may_approve(pool: &PgPool, ctx: &AuthContext) -> Result<(), AppError> {
     if !auth::is_human_credential(pool, ctx).await? {
         return Err(AppError::new(
@@ -435,6 +445,7 @@ async fn may_approve(pool: &PgPool, ctx: &AuthContext) -> Result<(), AppError> {
 
 /// An expired request is already unusable, so it is dropped as soon as the
 /// grace period that keeps a racing poll's `Expired` answer honest has passed.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "reap_expired"))]
 async fn reap_expired(pool: &PgPool) {
     let _ = sqlx::query(
         "DELETE FROM device_auth_requests WHERE expires_at < now() - interval '5 minutes'",

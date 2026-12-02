@@ -48,6 +48,7 @@ pub fn shape_ok(raw: &str, allow_private: bool) -> Result<reqwest::Url, String> 
 }
 
 /// Shape check plus, unless private peers are allowed, the public-address guard.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "check_url"))]
 pub async fn check_url(state: &impl ExtrasContext, raw: &str) -> Result<reqwest::Url, String> {
     let allow_private = state.config().cctuiverse.allow_private;
     let url = shape_ok(raw, allow_private)?;
@@ -87,6 +88,7 @@ pub fn join_url(base_url: &str, route: &str) -> String {
 }
 
 /// POST `body` to `base_url + route`, signed with `seed` under `keyid`.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "post_signed", key_id = %keyid, route = %route))]
 pub async fn post_signed(
     state: &impl ExtrasContext,
     seed: &Seed,

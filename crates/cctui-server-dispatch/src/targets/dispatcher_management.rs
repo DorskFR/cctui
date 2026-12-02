@@ -92,6 +92,11 @@ const SELECT_COLS: &str = "d.id, d.name, d.kind, d.key_preview, d.last_seen_at, 
      LEFT JOIN accounts a ON a.id = d.default_account_id \
      LEFT JOIN account_pools p ON p.id = d.default_pool_id";
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "list_dispatchers", user_id = %ctx.user_id),
+)]
 pub async fn list_dispatchers<S: DispatchCore>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -114,6 +119,11 @@ pub async fn list_dispatchers<S: DispatchCore>(
     Ok(Json(rows.into_iter().map(|r| r.into_info(&state)).collect()))
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "update_dispatcher", user_id = %ctx.user_id, dispatcher_id = %id),
+)]
 pub async fn update_dispatcher<S: DispatchCore>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -216,6 +226,11 @@ fn parse_change(raw: Option<&str>) -> Change<'_> {
 
 /// `None` to leave the column alone, `Some(None)` to null it, `Some(Some(id))`
 /// to point it somewhere. A named row that does not exist is a 404.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "resolve_binding_id", user_id = %owner),
+)]
 async fn resolve_binding_id(
     state: &impl DispatchCore,
     owner: Uuid,
@@ -243,6 +258,11 @@ async fn resolve_binding_id(
     }
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "delete_dispatcher", user_id = %ctx.user_id, dispatcher_id = %id),
+)]
 pub async fn delete_dispatcher<S: DispatchCore>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -283,6 +303,11 @@ pub async fn delete_dispatcher<S: DispatchCore>(
 
 /// Retire a dispatcher's `auth_keys` rows, returning their hashes so the caller
 /// can evict them from the positive-auth cache.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "revoke_dispatcher_keys", dispatcher_id = %dispatcher_id),
+)]
 async fn revoke_dispatcher_keys(
     exec: impl sqlx::PgExecutor<'_>,
     dispatcher_id: Uuid,

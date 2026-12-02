@@ -93,6 +93,7 @@ fn write(data: &mut Value, plugin_id: &str, value: Option<String>) {
 /// Mint a fresh host token for `user_id`/`plugin_id` and return the plaintext.
 /// The grant is `read` intersected with the user's own ceiling, so a user who
 /// may not read cannot gain it through a plugin.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "mint", user_id = %user_id, plugin_id = %plugin_id))]
 async fn mint(pool: &PgPool, user_id: Uuid, plugin_id: &str) -> sqlx::Result<String> {
     let ceiling = cctui_server_kernel::store::acls::user_ceiling(pool, user_id).await?;
     let grant: BTreeSet<Scope> = ceiling.into_iter().filter(|scope| *scope == GRANT).collect();
@@ -135,6 +136,7 @@ async fn mint(pool: &PgPool, user_id: Uuid, plugin_id: &str) -> sqlx::Result<Str
 /// Destroy every host token `user_id` holds for `plugin_id`. Deleting the rows
 /// rather than flagging them keeps the surface at exactly one live token per
 /// (user, plugin); the auth cache is purged so the secret stops resolving now.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "revoke", user_id = %user_id, plugin_id = %plugin_id))]
 async fn revoke(
     pool: &PgPool,
     auth: &AuthConfig,
@@ -155,6 +157,7 @@ async fn revoke(
     Ok(hashes.len())
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "purge", count = hashes.len()))]
 async fn purge(pool: &PgPool, auth: &AuthConfig, hashes: &[String]) -> sqlx::Result<()> {
     if hashes.is_empty() {
         return Ok(());
@@ -172,6 +175,7 @@ async fn purge(pool: &PgPool, auth: &AuthConfig, hashes: &[String]) -> sqlx::Res
 /// Destroy every user's host token for `plugin_id` and forget the sealed copies.
 /// Called when the instance toggle goes off and when the plugin is uninstalled:
 /// a plugin nobody can use holds no credentials.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "revoke_for_all", plugin_id = %plugin_id))]
 pub async fn revoke_for_all(
     pool: &PgPool,
     auth: &AuthConfig,
@@ -237,6 +241,7 @@ fn plan(wanted: &[String], prev: Option<&Value>) -> Plan {
 
 /// Bring `next` — the settings blob about to be persisted for `user_id` — in
 /// line with what it enables, minting and revoking as the enablement changes.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "reconcile", user_id = %user_id))]
 pub async fn reconcile(
     pool: &PgPool,
     auth: &AuthConfig,
@@ -274,6 +279,7 @@ pub async fn reconcile(
 /// write that would have minted one. Idempotent: a user with a sealed copy is
 /// skipped, and a copy written concurrently by a settings save wins (the token
 /// minted here is destroyed).
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "reconcile_plugin", plugin_id = %plugin_id))]
 pub async fn reconcile_plugin(
     pool: &PgPool,
     auth: &AuthConfig,
@@ -333,6 +339,7 @@ pub async fn reconcile_plugin(
 }
 
 /// [`reconcile_plugin`] for every installed plugin; run once at server start.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "reconcile_installed"))]
 pub async fn reconcile_installed(pool: &PgPool, auth: &AuthConfig, registry: &PluginRegistry) {
     for plugin in registry.all() {
         if let Err(e) = reconcile_plugin(pool, auth, registry, &plugin.manifest.id).await {

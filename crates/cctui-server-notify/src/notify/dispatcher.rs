@@ -119,6 +119,11 @@ pub async fn sweep(pool: &PgPool, config: &Config) {
     run(pool, &Channels::from_config(config), None).await;
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "run", notification_id = ?scope),
+)]
 pub async fn run(pool: &PgPool, channels: &Channels, scope: Option<Uuid>) {
     let rows = match claim(pool, scope).await {
         Ok(rows) => rows,
@@ -132,6 +137,11 @@ pub async fn run(pool: &PgPool, channels: &Channels, scope: Option<Uuid>) {
         .await;
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "process", delivery_id = %row.id),
+)]
 async fn process(pool: &PgPool, channels: &Channels, row: Due) {
     let outcome = attempt(pool, channels, &row).await;
     if let Err(e) = settle(pool, &row, outcome).await {

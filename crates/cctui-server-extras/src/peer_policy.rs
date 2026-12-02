@@ -197,6 +197,7 @@ pub use cctui_server_kernel::peer_session::load_node;
 
 /// Load both sessions and the share fact, then [`decide`]. A database error
 /// refuses rather than grants: the check is fail-closed like the spawn one.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "authorize", caller_session_id = %caller_id, target_session_id = %target_id, user_id = %caller_owner))]
 pub async fn authorize(
     pool: &sqlx::PgPool,
     caller_id: &str,

@@ -209,6 +209,7 @@ pub fn apply(rule: Rule, event_type: &str, payload: &Value) -> Option<Value> {
     Some(out)
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "load_rules"))]
 pub async fn load_rules(pool: &PgPool) -> Result<StorageLifecycleRules, sqlx::Error> {
     let rows: Vec<(String, bool, i32, Option<i64>)> = sqlx::query_as(
         "SELECT action, enabled, after_days, above_bytes FROM storage_lifecycle_rules",
@@ -230,6 +231,7 @@ pub async fn load_rules(pool: &PgPool) -> Result<StorageLifecycleRules, sqlx::Er
     Ok(rules)
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "save_rules", user_id = %by))]
 pub async fn save_rules(
     pool: &PgPool,
     rules: StorageLifecycleRules,
@@ -282,6 +284,7 @@ fn run_of(row: RunRow) -> StorageLifecycleRun {
     }
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "info"))]
 pub async fn info(pool: &PgPool, name: &str) -> Result<StorageLifecycleInfo, sqlx::Error> {
     let rules = load_rules(pool).await?;
     let last: Option<RunRow> = sqlx::query_as(
@@ -332,6 +335,7 @@ fn preview_sql() -> String {
 
 /// Previews every rule present, enabled or not: the admin checks a rule
 /// before switching it on.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "preview"))]
 pub async fn preview(
     pool: &PgPool,
     rules: StorageLifecycleRules,

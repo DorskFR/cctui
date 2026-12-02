@@ -31,6 +31,11 @@ pub async fn sweep(pool: &PgPool) {
 }
 
 /// Approvals whose session ended, was archived or declared past them wait on nothing.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "close_stale_approvals"),
+)]
 pub async fn close_stale_approvals(pool: &PgPool, user: Option<Uuid>) -> sqlx::Result<usize> {
     let stale: Vec<Uuid> = sqlx::query_scalar(STALE_APPROVALS_SQL)
         .bind(SWEEP_LIMIT)
@@ -48,6 +53,7 @@ pub async fn close_stale_approvals(pool: &PgPool, user: Option<Uuid>) -> sqlx::R
     Ok(closed)
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "expire_due"))]
 pub async fn expire_due(pool: &PgPool, user: Option<Uuid>) -> sqlx::Result<usize> {
     let due: Vec<Uuid> = sqlx::query_scalar(
         "SELECT id FROM notifications \

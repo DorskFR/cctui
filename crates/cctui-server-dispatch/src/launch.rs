@@ -35,6 +35,15 @@ impl Drop for LaunchWaiter<'_> {
 /// failure removes pending metadata; after delivery it remains for daemon event
 /// handling, including when the caller stops waiting. Cancellation abandons the
 /// reply waiter, not work already sent to the machine.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(
+        code.function.name = "launch_machine",
+        machine_id = %spawn.machine_id,
+        command_id = %spawn.command_id,
+    ),
+)]
 pub async fn launch_machine(
     bus: &Bus,
     pending: &DashMap<Uuid, PendingCommand>,
@@ -69,6 +78,16 @@ pub async fn launch_machine(
 
 /// Persist a safe launch identity before delivering work. A lost HTTP waiter
 /// does not remove the durable record or authorize an automatic resubmission.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(
+        code.function.name = "launch_durable",
+        user_id = %actor,
+        machine_id = %spawn.machine_id,
+        command_id = %spawn.command_id,
+    ),
+)]
 pub async fn launch_durable(
     state: &(impl DispatchCore + crate::hooks::DispatchAccountStore),
     actor: Uuid,
@@ -112,6 +131,11 @@ pub const fn no_daemon_message(liveness: Option<MachineLiveness>) -> &'static st
 ///
 /// A heartbeat inside the online window means a live daemon some replica
 /// holds, so the miss is cross-replica routing, not the daemon being down.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "no_daemon_detail", machine_id = %machine),
+)]
 pub async fn no_daemon_detail(pool: &sqlx::PgPool, machine: Uuid) -> &'static str {
     let last_seen =
         sqlx::query_scalar::<_, DateTime<Utc>>("SELECT last_seen_at FROM machines WHERE id = $1")
@@ -129,6 +153,11 @@ pub async fn no_daemon_detail(pool: &sqlx::PgPool, machine: Uuid) -> &'static st
 pub const DAEMON_DISCONNECTED: &str = "daemon disconnected mid-dispatch";
 
 /// The detail for a delivery to `machine` that failed with `error`.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "delivery_detail", machine_id = %machine),
+)]
 pub async fn delivery_detail(pool: &sqlx::PgPool, machine: Uuid, error: &BusError) -> &'static str {
     match error {
         BusError::NoDaemon(_) => no_daemon_detail(pool, machine).await,

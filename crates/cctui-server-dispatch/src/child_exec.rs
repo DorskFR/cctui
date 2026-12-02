@@ -34,6 +34,11 @@ pub trait ChildExecutionContext: MachineAccountContext + ChildCount {
 }
 pub use cctui_server_kernel::dispatch_types::{ChildCompletion, Parent};
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "load_parent", session_id = %session_id, user_id = %caller),
+)]
 pub async fn load_parent(
     state: &impl ChildExecutionContext,
     session_id: &str,
@@ -66,6 +71,11 @@ pub async fn load_parent(
 
 /// Who a child is attributed to: the human who spawned its parent, else the
 /// parent's owner. The tree acts for whoever started it.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "child_spawner", session_id = %parent.session_id),
+)]
 pub async fn child_spawner(pool: &sqlx::PgPool, parent: &Parent) -> Uuid {
     sqlx::query_scalar::<_, Option<Uuid>>("SELECT spawned_by FROM sessions WHERE id = $1")
         .bind(&parent.session_id)
@@ -80,6 +90,11 @@ pub async fn child_spawner(pool: &sqlx::PgPool, parent: &Parent) -> Uuid {
 /// The account identity the parent is bound to, resolved so the child can mint
 /// its own gateway env under the same account for ITS family (a claude parent
 /// spawning an opencode child crosses families).
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "parent_account_name", session_id = %session_id),
+)]
 async fn parent_account_name(
     state: &impl ChildExecutionContext,
     session_id: &str,
@@ -108,6 +123,11 @@ pub struct ParentBinding {
 }
 
 /// `None` for an unbound parent, whose children run unbound too.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "parent_binding", session_id = %parent_session, user_id = %owner),
+)]
 pub async fn parent_binding(
     state: &impl ChildExecutionContext,
     parent_session: &str,
@@ -145,6 +165,11 @@ fn db_error(context: &str, err: &dyn std::fmt::Display) -> AppError {
 /// The parent's own when it carries a credential in that family, else a member
 /// of the parent's account pool. A child never borrows any other account:
 /// outside a pool the spawn is refused.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "child_landing", session_id = %parent_session),
+)]
 pub async fn child_landing(
     state: &impl ChildExecutionContext,
     parent_session: &str,
@@ -225,6 +250,11 @@ pub fn servable_model(
 /// The model the child runs on `account`. A requested model the account cannot
 /// serve is refused; only an adapter that needs a model and was given none gets
 /// the account's default.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "child_model", user_id = %account_user, adapter = adapter),
+)]
 async fn child_model(
     state: &impl ChildExecutionContext,
     account_user: Uuid,
@@ -277,6 +307,16 @@ async fn child_model(
 /// Mint the child's gateway env and resolve its model on the account it lands
 /// on (see [`child_landing`]). A child of an unbound parent is unbound too
 /// (empty env, model as requested).
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(
+        code.function.name = "child_account_env",
+        session_id = %parent.session_id,
+        adapter = adapter,
+        child_key = child_key,
+    ),
+)]
 pub async fn child_account_env(
     state: &impl ChildExecutionContext,
     parent: &Parent,
@@ -332,6 +372,11 @@ pub async fn child_account_env(
 }
 
 /// The pool the parent's live gateway binding was stamped with, if any.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "parent_pool_id", session_id = %session_id),
+)]
 async fn parent_pool_id(state: &impl ChildExecutionContext, session_id: &str) -> Option<Uuid> {
     let row: Option<(Option<Uuid>,)> = sqlx::query_as(
         "SELECT pool_id FROM session_tokens \
@@ -350,6 +395,11 @@ async fn parent_pool_id(state: &impl ChildExecutionContext, session_id: &str) ->
 
 /// The caller's capability, from the in-memory cache or the durable table it
 /// fronts. A DB error denies rather than grants — the check stays fail-closed.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "capability_for", session_id = %session_id),
+)]
 pub async fn capability_for(
     state: &impl ChildExecutionContext,
     session_id: &str,
@@ -377,6 +427,11 @@ pub async fn capability_for(
 
 /// A child never self-selects Fast: it inherits the bound account's default,
 /// else the standard tier.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "child_service_tier", child_key = child_key),
+)]
 async fn child_service_tier(
     state: &impl ChildExecutionContext,
     family: cctui_server_kernel::accounts_types::Family,
@@ -393,6 +448,11 @@ async fn child_service_tier(
     ))
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "record_child_cwd", child_key = child_key),
+)]
 async fn record_child_cwd(pool: &sqlx::PgPool, child_key: &str, cwd: Option<&str>) {
     let Some(cwd) = cwd else { return };
     if let Err(e) = cctui_server_kernel::store::tokens::record_spawn_cwd(pool, child_key, cwd).await
@@ -432,6 +492,16 @@ fn child_spec(
 }
 
 /// Prepare and deliver a child under its parent's existing capability.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(
+        code.function.name = "spawn_child",
+        session_id = %session_id,
+        user_id = %caller,
+        adapter = %req.adapter,
+    ),
+)]
 pub async fn spawn_child(
     state: &impl ChildExecutionContext,
     caller: Uuid,
@@ -535,6 +605,11 @@ pub async fn spawn_child(
 }
 
 /// Relay a follow-up only to a direct child owned by the parent's owner.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "message_child", session_id = %session_id, user_id = %caller),
+)]
 pub async fn message_child(
     state: &impl ChildExecutionContext,
     caller: Uuid,
@@ -568,6 +643,16 @@ pub async fn message_child(
 }
 
 /// Validate direct-child ownership and adapter availability before delivery.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(
+        code.function.name = "resolve_child_adapter",
+        user_id = %caller,
+        session_id = %parent.session_id,
+        child = child,
+    ),
+)]
 pub async fn resolve_child_adapter(
     pool: &sqlx::PgPool,
     caller: Uuid,
@@ -599,6 +684,11 @@ pub async fn resolve_child_adapter(
 pub const MAX_COMPLETION_BYTES: usize = 64 * 1024;
 
 /// Deliver a bounded, neutralized completion only to an owned live parent.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "deliver_completion", user_id = %caller, child_id = child_id),
+)]
 pub async fn deliver_completion(
     state: &impl ChildExecutionContext,
     caller: Uuid,
@@ -677,6 +767,16 @@ pub trait ChildArchiveContext: ChildExecutionContext {
 }
 
 /// Archive an owned descendant while retaining historical tree spending.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(
+        code.function.name = "archive_descendant",
+        user_id = %caller,
+        session_id = %session_id,
+        target_session = target,
+    ),
+)]
 pub async fn archive_descendant(
     state: &impl ChildArchiveContext,
     caller: Uuid,
@@ -722,6 +822,16 @@ pub async fn archive_descendant(
 }
 
 /// Refuse targets outside the caller's owned descendant tree.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(
+        code.function.name = "ensure_descendant",
+        user_id = %caller,
+        parent = parent,
+        target_session = target,
+    ),
+)]
 pub async fn ensure_descendant(
     pool: &sqlx::PgPool,
     caller: Uuid,

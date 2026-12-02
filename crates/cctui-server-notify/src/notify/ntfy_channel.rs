@@ -94,6 +94,7 @@ impl NtfyChannel {
     }
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "publish"))]
 async fn publish(n: &Rendered, to: &Target, sequence_id: &str) -> Result<(), SendError> {
     let mut req = to
         .request(reqwest::Method::POST, &to.url)

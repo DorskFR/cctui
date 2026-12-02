@@ -1238,6 +1238,7 @@ pub async fn guard_for(
     Ok(Some(ActiveGuard { policy, account_id, session_id: session.session_id }))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "record_block", account_id = %guard.account_id))]
 async fn record_block(state: &GuardContext, guard: &ActiveGuard, block: Block) {
     tracing::warn!(
         account = %guard.account_id,

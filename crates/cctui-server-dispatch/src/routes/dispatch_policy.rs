@@ -19,6 +19,11 @@ fn admin_only(ctx: &AuthContext) -> Result<(), AppError> {
     ctx.requires(Scope::Admin).map_err(|s| AppError::new(s, "admin token required"))
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "user_exists", user_id = %id),
+)]
 async fn user_exists(pool: &sqlx::PgPool, id: Uuid) -> Result<(), AppError> {
     let found: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE id = $1)")
         .bind(id)
@@ -29,6 +34,11 @@ async fn user_exists(pool: &sqlx::PgPool, id: Uuid) -> Result<(), AppError> {
 
 /// `GET /admin/users/{id}/dispatch-policy` — the user's policy, `null` when
 /// the user dispatches unrestricted.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "get_policy", caller = %ctx.user_id, user_id = %user_id),
+)]
 pub async fn get_policy<S: DispatchCore>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -40,6 +50,11 @@ pub async fn get_policy<S: DispatchCore>(
 }
 
 /// `PUT /admin/users/{id}/dispatch-policy` — replace the whole policy.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "set_policy", caller = %ctx.user_id, user_id = %user_id),
+)]
 pub async fn set_policy<S: DispatchCore>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -59,6 +74,11 @@ pub async fn set_policy<S: DispatchCore>(
 
 /// `DELETE /admin/users/{id}/dispatch-policy` — the user dispatches
 /// unrestricted again.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "delete_policy", caller = %ctx.user_id, user_id = %user_id),
+)]
 pub async fn delete_policy<S: DispatchCore>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,

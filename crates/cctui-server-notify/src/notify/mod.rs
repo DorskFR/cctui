@@ -82,6 +82,11 @@ pub async fn instance_owner(pool: &PgPool) -> Option<Uuid> {
     None
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "emit_now", user_id = %n.user_id, kind = n.kind),
+)]
 pub async fn emit_now(pool: &PgPool, routing: Routing, channels: &Channels, n: NewNotification) {
     match emit(pool, routing, n).await {
         Ok(record) => dispatcher::run(pool, channels, Some(record.id)).await,

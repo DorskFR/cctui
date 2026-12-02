@@ -337,6 +337,7 @@ impl Resource for ApiKeyResource {
 
 /// The per-object authorization chokepoint for an [`Authz::Resource`] policy:
 /// admin → ok; owner → ok; another owner → `403`; unknown owner → `404`.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "authorize_resource", kind = ?kind, user_id = %ctx.user_id, resource_id = ?id))]
 async fn authorize_resource(
     kind: ResourceKind,
     ctx: &AuthContext,
@@ -406,6 +407,7 @@ pub async fn authorize_machine_read(
 }
 
 /// The session owner lookup shared by the HTTP guard and the WS path.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "session_owner", session_id = %id))]
 pub async fn session_owner(id: &str, pool: &PgPool) -> Result<Option<Uuid>, sqlx::Error> {
     SessionResource::owner_of(id, pool).await
 }
@@ -952,6 +954,23 @@ mod tests {
             shareable_owner(Shareable::ContextPack, Uuid::new_v4(), &pool).await.unwrap(),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn authorize_resource_emits_an_otel_span() {
+        use crate::test_support::spans::SpanCapture;
+        use crate::test_support::unreachable_pool;
+
+        let capture = SpanCapture::default();
+        let _guard = capture.install();
+        let uid = Uuid::new_v4();
+        let decision = authorize_session_read(&user(uid), "sess-1", &unreachable_pool()).await;
+        assert_eq!(decision, Err(StatusCode::INTERNAL_SERVER_ERROR));
+        let span = capture.find("authorize_resource").expect("span emitted");
+        assert_eq!(span.target, "otel");
+        assert_eq!(span.field("code.function.name"), Some("authorize_resource"));
+        assert_eq!(span.field("user_id"), Some(uid.to_string().as_str()));
+        assert_eq!(span.field("resource_id"), Some("Some(\"sess-1\")"));
     }
 
     #[test]

@@ -313,6 +313,11 @@ fn lookup_failed(what: &str, e: &sqlx::Error) -> (StatusCode, Json<ApiError>) {
 
 /// Load `user_id`'s policy and refuse the dispatch with a 403 naming the rule
 /// it breaks. `Ok(None)` means the user has no policy and nothing was checked.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "enforce", user_id = %user_id),
+)]
 pub async fn enforce(
     pool: &sqlx::PgPool,
     user_id: Uuid,

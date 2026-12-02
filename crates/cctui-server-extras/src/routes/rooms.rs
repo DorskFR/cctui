@@ -48,6 +48,7 @@ async fn own_session(
 }
 
 /// `GET /api/v1/rooms`.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "list_rooms", user_id = %ctx.user_id))]
 pub async fn list_rooms<S: ExtrasContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -66,6 +67,7 @@ pub struct UpdateRoomRequest {
 /// Read before the room is flagged, because the flag is not what selects them —
 /// `room_id` is, and it deliberately survives the archive so the list keeps
 /// grouping archived sessions under their room.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "sessions_in_room", room_id = %room_id))]
 async fn sessions_in_room(pool: &sqlx::PgPool, room_id: Uuid) -> Result<Vec<String>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT id FROM sessions WHERE room_id = $1 AND status <> 'archived' \
@@ -90,6 +92,7 @@ pub struct CascadeCounts {
 /// and batch archives use — so the daemon `Remove` is dispatched, descendants go
 /// with their parent, classifier signals are cleared and gateway tokens are
 /// revoked, without any of that being reimplemented here.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "archive_room_sessions", room_id = %room_id, user_id = %by))]
 async fn archive_room_sessions(
     state: &impl ExtrasContext,
     room_id: Uuid,
@@ -138,6 +141,7 @@ async fn archive_room_sessions(
 /// back: an archive is per-session state, sessions are unarchived individually as
 /// they always were, and a blanket revive would resurrect jobs the human archived
 /// on purpose before the room ever existed.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "update_room", user_id = %ctx.user_id, room_id = %id))]
 pub async fn update_room<S: ExtrasContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -177,6 +181,7 @@ pub async fn update_room<S: ExtrasContext>(
 }
 
 /// `DELETE /api/v1/rooms/{id}` — drops the timeline with it (cascade).
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "delete_room", user_id = %ctx.user_id, room_id = %id))]
 pub async fn delete_room<S: ExtrasContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -207,6 +212,7 @@ pub struct SetRoomRequest {
 
 /// Get-or-create a room by name for `owner`, case-insensitively, reviving an
 /// archived one rather than colliding with it.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "room_by_name", user_id = %owner))]
 async fn room_by_name(
     state: &impl ExtrasContext,
     owner: Uuid,
@@ -238,6 +244,7 @@ async fn room_by_name(
 
 /// `PUT /api/v1/sessions/{id}/room` — put this session in a room, by id or by
 /// name, moving it out of whatever room it was in.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "set_session_room", user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn set_session_room<S: ExtrasContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -271,6 +278,7 @@ pub async fn set_session_room<S: ExtrasContext>(
 }
 
 /// `DELETE /api/v1/sessions/{id}/room` — take this session out of its room.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "clear_session_room", user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn clear_session_room<S: ExtrasContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -285,6 +293,7 @@ pub async fn clear_session_room<S: ExtrasContext>(
 
 /// The room a tool call means: the one it named, or the caller's own. A session
 /// is in at most one room, so there is never anything to disambiguate.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "resolve_room", session_id = %caller, user_id = %owner))]
 async fn resolve_room(
     state: &impl ExtrasContext,
     caller: &str,
@@ -313,6 +322,7 @@ async fn resolve_room(
 /// The joiner-side room link a tool call means: the `remote:` id it named, or,
 /// for a session in no local room, its one active joiner room link. `None`
 /// leaves the call to the local room.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "joined_remote_room", session_id = %caller))]
 async fn joined_remote_room(
     state: &impl ExtrasContext,
     caller: &str,
@@ -346,6 +356,7 @@ async fn joined_remote_room(
 
 /// `CctuiRoom` on a room hosted by another cctui: posts go to the host, which
 /// fans them out; peek and members read the host's snapshot.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "remote_room_tool", session_id = %session_id, link_id = %link.id))]
 async fn remote_room_tool(
     state: &impl ExtrasContext,
     session_id: &str,
@@ -433,6 +444,7 @@ fn room_name(raw: &str) -> Result<&str, AppError> {
 }
 
 /// `POST /api/v1/daemon/sessions/{id}/room` — the server side of `CctuiRoom`.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "room_tool", session_id = %session_id))]
 pub async fn room_tool<S: ExtrasContext>(
     State(state): State<S>,
     headers: axum::http::HeaderMap,

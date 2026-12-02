@@ -70,6 +70,11 @@ pub async fn changed_many(pool: &PgPool, user_id: Uuid, records: &[NotificationR
     }
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "publish", user_id = %user_id),
+)]
 pub async fn publish(bus: &Bus, pool: &PgPool, records: &[NotificationRecord], user_id: Uuid) {
     for record in records {
         bus.publish_server(record_event(record));

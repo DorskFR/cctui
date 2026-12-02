@@ -72,6 +72,11 @@ const DEDUP_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 /// Record the features a dispatcher announced on its current connection.
 ///
 /// Stored on its row so a replica that does not hold the connection sees them.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "record_features", dispatcher_id = %dispatcher_id),
+)]
 pub async fn record_features(
     pool: &sqlx::PgPool,
     dispatcher_id: Uuid,
@@ -86,6 +91,11 @@ pub async fn record_features(
 }
 
 /// Forget what a dispatcher announced, as a new connection of it opens.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "clear_features", dispatcher_id = %dispatcher_id),
+)]
 pub async fn clear_features(pool: &sqlx::PgPool, dispatcher_id: Uuid) -> Result<(), sqlx::Error> {
     record_features(pool, dispatcher_id, &[]).await
 }
@@ -154,6 +164,16 @@ fn wire_spec(spec: &DispatchSpec<'_>) -> WireDispatchSpec {
     }
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(
+        code.function.name = "dedup_check",
+        dispatcher_id = %dispatcher_id,
+        dispatcher = name,
+        session_id = %spec.session_id,
+    ),
+)]
 async fn dedup_check(
     bus: &Bus,
     dispatcher_id: Uuid,
@@ -203,6 +223,16 @@ async fn dedup_check(
 /// fake dispatcher. The correlated send/await (parked oneshot, timeout) lives
 /// in [`Bus::request_dispatcher`]; this maps its errors onto the dispatcher's
 /// human-readable [`DispatchError::Backend`] messages.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(
+        code.function.name = "round_trip",
+        dispatcher_id = %dispatcher_id,
+        dispatcher = name,
+        request_id = %request_id,
+    ),
+)]
 async fn round_trip(
     bus: &Bus,
     dispatcher_id: Uuid,
@@ -250,6 +280,17 @@ fn dispatch_error(name: &str, err: &BusError) -> DispatchError {
 /// Retrying is safe only because a frame that never reached a dispatcher
 /// registered nothing — no dedup key, no Job — so nothing is duplicated and
 /// nothing is left claimed when the hold expires unplaced.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(
+        code.function.name = "dispatch_held",
+        dispatcher_id = %dispatcher_id,
+        dispatcher = name,
+        request_id = %request_id,
+        session_id = %spec.session_id,
+    ),
+)]
 async fn dispatch_held(
     bus: &Bus,
     dispatcher_id: Uuid,
@@ -330,10 +371,24 @@ impl Dispatcher for EnrolledDispatcher {
         &self.name
     }
 
+    #[tracing::instrument(
+        target = "otel",
+        skip_all,
+        fields(code.function.name = "dispatch", session_id = %spec.session_id),
+    )]
     async fn dispatch(&self, spec: &DispatchSpec<'_>) -> Result<DispatchHandle, DispatchError> {
         self.dispatch_tracked(spec, Uuid::new_v4()).await
     }
 
+    #[tracing::instrument(
+        target = "otel",
+        skip_all,
+        fields(
+            code.function.name = "dispatch_tracked",
+            session_id = %spec.session_id,
+            request_id = %request_id,
+        ),
+    )]
     async fn dispatch_tracked(
         &self,
         spec: &DispatchSpec<'_>,
@@ -372,6 +427,7 @@ impl Dispatcher for EnrolledDispatcher {
         Ok(self.status_detail(handle).await?.0)
     }
 
+    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "status_detail"))]
     async fn status_detail(
         &self,
         handle: &str,
@@ -410,6 +466,7 @@ impl Dispatcher for EnrolledDispatcher {
         }
     }
 
+    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "cancel"))]
     async fn cancel(&self, handle: &str) -> Result<(), DispatchError> {
         let request_id = Uuid::new_v4();
         let reply = self
