@@ -173,7 +173,7 @@ async function checkPanel(page: Page, w: number) {
 	});
 	expect(pad.left, 'panel inline padding').toBeGreaterThanOrEqual(10);
 	expect(pad.top, 'panel block padding').toBeGreaterThanOrEqual(6);
-	const width = await panel.evaluate((el) => el.getBoundingClientRect().width);
+	const width = await panel.evaluate((el) => (el as HTMLElement).offsetWidth);
 	expect(width, 'fixed panel width, so content landing late cannot widen it').toBeCloseTo(Math.min(24 * 16, w - 12), 0);
 	await expect(panel.getByTestId('details-model').locator('.adapter')).toBeVisible();
 }

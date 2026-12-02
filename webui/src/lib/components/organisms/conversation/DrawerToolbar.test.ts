@@ -69,7 +69,6 @@ describe('popover triggers match their sibling toggles', () => {
 			expect(t.classList.contains('trigger-toggle')).toBe(true);
 			expect(t.classList.contains('bare')).toBe(false);
 		}
-		// Filters rides with the pill quick chips; Pins with the square toggles.
 		expect(triggers[0].classList.contains('pill')).toBe(true);
 		expect(triggers[1].classList.contains('pill')).toBe(false);
 	});
@@ -103,7 +102,8 @@ describe('quick filter toggles', () => {
 			expect(q.textContent?.trim(), q.getAttribute('aria-label') ?? '').toBe('');
 			expect(q.querySelector('svg[data-tsu="Icon"]')).not.toBeNull();
 			expect(q.getAttribute('style')).toContain('--accent: var(--role-');
-			expect(q.getAttribute('style')).toContain('width:var(--bar-ctl-h)');
+			expect(q.getAttribute('style')).toContain('width: var(--bar-ctl-h)');
+			expect(q.classList.contains('pill')).toBe(false);
 		}
 		expect(quick.map((q) => q.getAttribute('aria-pressed'))).toEqual(['true', 'false', 'true']);
 	});
@@ -111,7 +111,7 @@ describe('quick filter toggles', () => {
 	it('sit right before the Filters trigger, inside the filters group', async () => {
 		const bar = await render();
 		const group = bar.querySelector('[data-journey="filters"]') as HTMLElement;
-		const kids = [...group.children].map((c) => c.getAttribute('data-journey'));
+		const kids = [...group.children].filter((c) => !c.hasAttribute('popover')).map((c) => c.getAttribute('data-journey'));
 		expect(kids).toEqual(['quick', 'quick', 'quick', 'filter-menu']);
 	});
 
@@ -121,17 +121,20 @@ describe('quick filter toggles', () => {
 		const tools = bar.querySelector('[data-journey-key="tools"]') as HTMLButtonElement;
 		tools.click();
 		await flush();
-		expect(tools.getAttribute('aria-pressed')).toBe('false');
+		expect(v.msgFilter.tool).toBe(false);
+		expect(v.msgFilter.mcp).toBe(false);
+		expect(v.msgFilter.user).toBe(true);
 		tools.click();
 		await flush();
-		expect(tools.getAttribute('aria-pressed')).toBe('true');
+		expect(v.msgFilter.tool).toBe(true);
+		expect(v.msgFilter.mcp).toBe(true);
 	});
 
 	it('dash a partly shown group', async () => {
 		const bar = await render({ view: { ...view(), msgFilter: { ...allFilter(true), tool: false } } });
 		const tools = bar.querySelector('[data-journey-key="tools"]') as HTMLElement;
 		expect(tools.getAttribute('aria-pressed')).toBe('false');
-		expect(tools.getAttribute('style')).toContain('border-style:dashed');
+		expect(tools.getAttribute('style')).toContain('border-style: dashed');
 	});
 
 	it('stay visible at every width: no dots folded into the filter trigger', () => {

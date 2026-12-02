@@ -112,7 +112,6 @@
 	<div class="tagbar row" data-journey="filters" role="group" aria-label={m.conversation_msg_filter_aria()}>
 		{#each QUICK_FILTERS as q (q.id)}
 			<Toggle
-				pill
 				data-journey="quick"
 				data-journey-key={q.id}
 				pressed={quickOn(view.msgFilter, q.id)}

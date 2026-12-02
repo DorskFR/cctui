@@ -195,7 +195,7 @@ describe('composer inline dictation', () => {
 		const field = document.querySelector('[data-journey="composer"] .field') as HTMLElement;
 		expect(field.querySelector('[data-journey="voice-recording"]')).toBe(bar());
 		expect(bar()?.dataset.phase).toBe('recording');
-		expect(field.contains(mic())).toBe(true);
+		expect(field.contains(voiceButton())).toBe(true);
 		vi.advanceTimersByTime(4_000);
 		flushSync();
 		expect(bar()?.textContent).toContain('0:04');
