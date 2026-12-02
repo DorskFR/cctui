@@ -18,7 +18,7 @@ export const useActivityPages = (filters: () => ActivityFilters) =>
 			queryKey: [...qk.activity, activityParams(f, null, PAGE)],
 			queryFn: ({ pageParam }: { pageParam: string | null }) => activityPage(f, pageParam),
 			initialPageParam: null as string | null,
-			getNextPageParam: (last: ActivityPage) => last.next ?? undefined,
+			getNextPageParam: (last: ActivityPage) => last?.next ?? undefined,
 			staleTime: 15_000,
 			refetchInterval: 30_000
 		};

@@ -56,7 +56,7 @@
 		webhooks: webhooks.data ?? new Map()
 	});
 	const entries = $derived<ActivityEntry[]>(
-		entriesOf(activity.data?.pages.flatMap((p) => p.items) ?? [], names)
+		entriesOf(activity.data?.pages.flatMap((p) => (Array.isArray(p?.items) ? p.items : [])) ?? [], names)
 	);
 	const shown = $derived(view(entries, filters));
 	const counts = $derived.by(() => {

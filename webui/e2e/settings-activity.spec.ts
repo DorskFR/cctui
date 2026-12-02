@@ -239,6 +239,15 @@ test.describe('activity log', () => {
 		});
 	}
 
+	test('keeps its header and reports the failure when the log request fails', async ({ page }) => {
+		await stub(page);
+		await page.route(/\/api\/v1\/activity(\?|$)/, (route) => route.fulfill({ status: 500, json: { error: 'boom' } }));
+		await page.goto('/activity');
+		await expect(page.locator('main [data-pagehead] h1')).toHaveText('Activity');
+		await expect(page.getByText(/Couldn't load Activity/)).toBeVisible({ timeout: 15_000 });
+		await expect(rows(page)).toHaveCount(0);
+	});
+
 	test('is reached from the account menu, not the main nav', async ({ page }) => {
 		await stub(page);
 		await page.goto('/');
