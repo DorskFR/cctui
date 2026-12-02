@@ -102,7 +102,7 @@ describe('the reset chip', () => {
 		const c = chip();
 		expect(c?.getAttribute('data-reset-soon')).toBe('soon');
 		expect(c?.tagName).toBe('A');
-		expect(c?.getAttribute('href')).toBe('/accounts/a1?provider=p1&page=resets');
+		expect(c?.getAttribute('href')).toBe('/accounts/a1/providers/p1/resets');
 		expect(c?.getAttribute('title')?.split('\n')[0]).toBe('Full reset (Weekly + 5 hr)');
 		expect(c?.textContent).toContain('reset expires in 2d');
 	});
