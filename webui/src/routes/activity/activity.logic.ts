@@ -2,7 +2,8 @@ import type { EventRecord } from '@bindings/EventRecord';
 import type { FailedDispatch } from '@bindings/FailedDispatch';
 import type { Notification } from '@bindings/Notification';
 import type { InboxEvent } from '#lib/queries/inbox.ts';
-import { sessionHref as eventSessionHref, subjectOf } from '#lib/events.ts';
+import { actorKind, sessionHref as eventSessionHref, subjectOf, type ActorKind } from '#lib/events.ts';
+import { m } from '#lib/paraglide/messages.js';
 import { noticeHref } from '#lib/notifications.svelte.ts';
 import { sessionHref } from '#lib/sessionFailureToast.ts';
 
@@ -33,20 +34,33 @@ export interface ActivityEntry {
 export interface Names {
 	sessions: ReadonlyMap<string, string>;
 	presets: ReadonlyMap<string, string>;
+	webhooks: ReadonlyMap<string, string>;
 }
 
-export const NO_NAMES: Names = { sessions: new Map(), presets: new Map() };
+export const NO_NAMES: Names = { sessions: new Map(), presets: new Map(), webhooks: new Map() };
 
 const base = { detail: null, href: null, retry: false, dismiss: false, cancel: false };
 
+function laneName(laneKey: string, names: Names): { name: string | null; session: string | null } {
+	const [prefix, id = '', topic] = laneKey.split(':');
+	if (prefix === 'session') return { name: names.sessions.get(id) ?? null, session: id };
+	const name = prefix === 'preset' ? names.presets.get(id) : undefined;
+	if (!name) return { name: null, session: null };
+	return { name: topic && topic !== 'default' ? `${name} · ${topic}` : name, session: null };
+}
+
+function hookId(e: InboxEvent): string | null {
+	const fromPayload = e.payload?.hook_id;
+	if (typeof fromPayload === 'string') return fromPayload;
+	return e.source_id?.split(':')[0] || null;
+}
+
 function inboxSource(e: InboxEvent, names: Names): { source: string; session: string | null } {
-	const [prefix, id = '', topic] = e.lane_key.split(':');
-	if (prefix === 'session') return { source: names.sessions.get(id) ?? e.source, session: id };
-	if (prefix === 'preset') {
-		const name = names.presets.get(id);
-		if (name) return { source: topic && topic !== 'default' ? `${name} · ${topic}` : name, session: null };
-	}
-	return { source: e.source, session: null };
+	const lane = laneName(e.lane_key, names);
+	const id = e.source === 'webhook' ? hookId(e) : null;
+	const origin = id ? names.webhooks.get(id) : undefined;
+	const source = [origin, lane.name].filter(Boolean).join(' → ');
+	return { source: source || e.source, session: lane.session };
 }
 
 export function fromInbox(e: InboxEvent, names: Names = NO_NAMES): ActivityEntry {
@@ -69,7 +83,7 @@ export function fromInbox(e: InboxEvent, names: Names = NO_NAMES): ActivityEntry
 		state,
 		outcome: e.delivered_as ? `${e.status} · ${e.delivered_as}` : e.status,
 		source,
-		sourceId: e.lane_key,
+		sourceId: [e.lane_key, e.source_id].filter(Boolean).join('\n'),
 		summary: e.body,
 		detail: e.last_error,
 		href: landed ? sessionHref(landed) : null,
@@ -101,7 +115,21 @@ export function fromDispatch(d: FailedDispatch): ActivityEntry {
 	};
 }
 
-export function fromEvent(ev: EventRecord): ActivityEntry {
+const ACTOR_LABEL: Record<ActorKind, () => string> = {
+	user: m.events_actor_user,
+	agent: m.events_actor_agent,
+	daemon: m.events_actor_daemon,
+	reaper: m.events_actor_reaper,
+	system: m.events_actor_system
+};
+
+function actorName(actor: string, names: Names): string {
+	const kind = actorKind(actor);
+	const named = kind === 'agent' ? names.sessions.get(actor.slice('agent:'.length)) : undefined;
+	return named ?? ACTOR_LABEL[kind]();
+}
+
+export function fromEvent(ev: EventRecord, names: Names = NO_NAMES): ActivityEntry {
 	const { sessionName, machineLabel } = subjectOf(ev);
 	const detail =
 		ev.detail && typeof ev.detail === 'object' && Object.keys(ev.detail).length
@@ -115,8 +143,8 @@ export function fromEvent(ev: EventRecord): ActivityEntry {
 		at: Date.parse(ev.occurred_at),
 		state: ev.severity === 'error' ? 'failed' : 'ok',
 		outcome: ev.kind,
-		source: sessionName ?? machineLabel ?? ev.actor,
-		sourceId: ev.session_id ?? ev.machine_id,
+		source: sessionName ?? machineLabel ?? actorName(ev.actor, names),
+		sourceId: ev.session_id ?? ev.machine_id ?? ev.actor,
 		summary: ev.summary,
 		detail,
 		href: eventSessionHref(ev)

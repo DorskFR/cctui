@@ -71,6 +71,7 @@ export interface SpawnFormOptions {
 	 *  caller that wants to show the session immediately needs it. */
 	onspawned: (sessionId: string | null) => void;
 	prefill?: SpawnPrefill | null;
+	files?: readonly File[];
 	autosaveDelay?: () => number;
 	docked?: () => boolean;
 }
@@ -174,7 +175,7 @@ export class SpawnForm {
 	private autosaveSnapshot: string | null = null;
 	readonly followupParent: string | null;
 	private readonly followupFile: string;
-	/** Files the source session's composer had staged for this follow-up. */
+	/** Files handed over on open: a follow-up's staged files or a share's. */
 	private readonly carried: File[];
 
 	machineList = $derived(this.machines.data ?? []);
@@ -287,7 +288,7 @@ export class SpawnForm {
 		this.followupParent =
 			prefill?.relation === FOLLOWUP_RELATION ? (prefill.parent_session_id ?? null) : null;
 		this.followupFile = this.followupParent ? (prefill?.followup_file ?? '') : '';
-		this.carried = this.followupParent ? takeFollowupFiles(this.followupParent) : [];
+		this.carried = this.followupParent ? takeFollowupFiles(this.followupParent) : [...(opts.files ?? [])];
 		if (this.followupParent && !prefill?.draft_id) this.draftId = null;
 		this.archiveSource =
 			prefill?.archive_source === '1' || drafts.get(FOLLOWUP_ARCHIVE_SOURCE) === '1';
@@ -436,7 +437,7 @@ export class SpawnForm {
 	}
 
 	private restoreFiles() {
-		if (this.followupParent) {
+		if (this.followupParent || this.carried.length) {
 			untrack(() => (this.files = this.withFollowupFiles(this.files)));
 			this.filesRestored = true;
 			return;

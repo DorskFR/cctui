@@ -48,6 +48,26 @@ check /cctuiverse shell
 check /cctuiverse/ shell
 check /cctuiverse/join cctuiverse-join
 check /sessions/abc shell
+check /share shell
+check '/share?lost=1' shell
+
+# A share-target POST the service worker did not catch: bounced to the page.
+share_post() {
+  local path="$1" want="$2" code location
+  code="$(curl -sS -o /dev/null -D "$tmp/headers" -w '%{http_code}' -X POST \
+    -F text=hello -F 'files=@/dev/null;filename=a.txt' "$origin$path")"
+  location="$(grep -i '^location:' "$tmp/headers" | tr -d '\r' | sed 's/^[Ll]ocation: //' || true)"
+  if [ "$code" = 303 ] && [ "$location" = "$want" ]; then
+    printf '  ok   POST %s -> 303 %s\n' "$path" "$want"
+  else
+    printf '  FAIL POST %s: got [%s %s] want [303 %s]\n' "$path" "$code" "$location" "$want"
+    fail=1
+  fi
+}
+share_post /share '/share?lost=1'
+share_post '/share?x=1' '/share?lost=1'
+code="$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$origin/settings")"
+if [ "$code" = 405 ]; then printf '  ok   POST /settings -> 405\n'; else printf '  FAIL POST /settings: %s\n' "$code"; fail=1; fi
 
 if docker logs "$name" 2>&1 | grep -E '\[(emerg|error)\]'; then fail=1; fi
 exit "$fail"
