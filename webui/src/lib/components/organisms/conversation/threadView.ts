@@ -22,8 +22,16 @@ export function inFollowupLine(
 	return previousSessionId(s) !== null || !!s.next_session_id;
 }
 
-/** `tree` is depth first with siblings oldest first: the last child seen is
- *  the newest follow-up. */
+function followupsOf(tree: readonly ThreadSession[]): Map<string, string[]> {
+	const ids = new Set(tree.map((t) => t.id));
+	const out = new Map<string, string[]>();
+	for (const t of tree)
+		if (t.parent_id && ids.has(t.parent_id)) out.set(t.parent_id, [...(out.get(t.parent_id) ?? []), t.id]);
+	return out;
+}
+
+/** Root down to `opened`, then on through each archived session carried on
+ *  by a single follow-up: a kept source or a fork is where the line stops. */
 export function linePath(tree: readonly ThreadSession[], opened: string): string[] {
 	const byId = new Map(tree.map((t) => [t.id, t]));
 	if (!byId.has(opened)) return [opened];
@@ -34,13 +42,28 @@ export function linePath(tree: readonly ThreadSession[], opened: string): string
 		up.unshift(id);
 		id = byId.get(id)?.parent_id;
 	}
-	const newestChild = new Map<string, string>();
-	for (const t of tree) if (t.parent_id && byId.has(t.parent_id)) newestChild.set(t.parent_id, t.id);
-	for (let next = newestChild.get(opened); next && !seen.has(next); next = newestChild.get(next)) {
-		seen.add(next);
-		up.push(next);
+	const followups = followupsOf(tree);
+	for (let at = opened; ; ) {
+		const next = followups.get(at);
+		if (!byId.get(at)?.archived || next?.length !== 1 || seen.has(next[0])) break;
+		at = next[0];
+		seen.add(at);
+		up.push(at);
 	}
 	return up;
+}
+
+/** The sessions of `path` that open on its last one. */
+export function landingIds(tree: readonly ThreadSession[], path: readonly string[]): string[] {
+	const byId = new Map(tree.map((t) => [t.id, t]));
+	const followups = followupsOf(tree);
+	const out = path.slice(-1);
+	for (let i = path.length - 2; i >= 0; i--) {
+		const next = followups.get(path[i]);
+		if (!byId.get(path[i])?.archived || next?.length !== 1 || next[0] !== path[i + 1]) break;
+		out.unshift(path[i]);
+	}
+	return out;
 }
 
 export function markOfSession(s: SessionListItem, generation: number): FollowupMark | null {

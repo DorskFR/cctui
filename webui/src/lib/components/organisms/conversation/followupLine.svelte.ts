@@ -8,6 +8,7 @@ import type { FollowupFailed, SessionSuperseded } from '#lib/ws/frames.ts';
 import {
 	eventEntries,
 	inFollowupLine,
+	landingIds,
 	linePath,
 	markOfEntry,
 	markOfEvent,
@@ -59,6 +60,7 @@ export class FollowupLine {
 	#anchor: string | null = null;
 	#pendingId: string | null = null;
 	#swapped = new Set<string>();
+	#lands = new Set<string>();
 	#inflight: Promise<void> | null = null;
 	/** Settles once `open` has placed the head and fetched the first page. */
 	ready: Promise<void> = Promise.resolve();
@@ -89,6 +91,7 @@ export class FollowupLine {
 	open(s: SessionListItem): Promise<void> {
 		const epoch = ++this.#epoch;
 		this.members = new Set([s.id]);
+		this.#lands = new Set([s.id]);
 		this.rootId = null;
 		this.headId = s.id;
 		this.head = null;
@@ -121,6 +124,7 @@ export class FollowupLine {
 			for (const g of probe.generations) this.members.add(g.session_id);
 			const generation = probe.generations.find((g) => g.session_id === headId)?.generation ?? 1;
 			this.rootId = probe.generations[0]?.session_id ?? probe.thread_root_id;
+			this.#lands = new Set(landingIds(sessions, path));
 			this.headId = headId;
 			this.head = headId === s.id ? null : head;
 			this.headGen = generation;
@@ -134,6 +138,11 @@ export class FollowupLine {
 		} catch {
 			// The session still renders on its own.
 		}
+	}
+
+	/** Opening `id` shows the current head. */
+	lands(id: string): boolean {
+		return this.#lands.has(id);
 	}
 
 	fetchOlder = (): Promise<void> => {
@@ -206,6 +215,7 @@ export class FollowupLine {
 		this.rootId ??= ev.from;
 		this.members.add(ev.from);
 		this.members.add(ev.to);
+		this.#lands = ev.archived ? new Set([...this.#lands, ev.to]) : new Set([ev.to]);
 		this.headMark = markOfEvent(ev, generation + 1);
 		this.headGen = generation + 1;
 		this.headId = ev.to;

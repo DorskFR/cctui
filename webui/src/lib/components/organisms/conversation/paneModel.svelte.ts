@@ -78,9 +78,10 @@ export class PaneModel extends PaneInputsHolder {
 		const opened = this.props.opened;
 		return this.line.headId && this.line.headId !== opened.id ? (this.line.head ?? opened) : opened;
 	});
-	// Moves only when the opened session leaves the line, so a head swap keeps
-	// scroll, render window and panes.
+	// Moves only when the opened session does not open on the shown head, so a
+	// head swap keeps scroll, render window and panes.
 	viewKey = $state('');
+	#reopens = 0;
 	readonly id = $derived(this.session.id);
 	readonly archived = $derived(this.session.status === 'archived');
 
@@ -251,7 +252,11 @@ export class PaneModel extends PaneInputsHolder {
 	#effects() {
 		$effect(() => {
 			const sid = this.props.opened.id;
-			if (!untrack(() => this.line.members.has(sid))) this.viewKey = sid;
+			untrack(() => {
+				if (this.line.lands(sid)) return;
+				const shown = this.line.headId ?? sid;
+				this.viewKey = this.viewKey === sid && shown !== sid ? `${sid}#${++this.#reopens}` : sid;
+			});
 		});
 		$effect(() => {
 			void this.viewKey;

@@ -23,6 +23,7 @@ vi.mock('@tanstack/svelte-query', () => ({
 vi.mock('#lib/queries/index.ts', () => {
 	const pending = () => new Promise(() => {});
 	return {
+		CONVERSATION_FETCH_LIMIT: 1000,
 		endpoints: new Proxy({}, { get: () => pending }),
 		qk: new Proxy({}, { get: () => (...args: unknown[]) => ['k', ...args] }),
 		useConversation: eager,
@@ -75,14 +76,15 @@ function build(initial: { highlight?: string[]; focusSeq?: number | null } = {})
 		chrome: 'drawer'
 	};
 	const spies = { reset: vi.fn(), unstick: vi.fn(), openBar: vi.fn() };
+	let p!: PaneModel;
 	stop = $effect.root(() => {
-		const p = new PaneModel(inputs);
+		p = new PaneModel(inputs);
 		p.scroll.resetForSession = spies.reset;
 		p.scroll.unstick = spies.unstick;
 		p.search.openBar = spies.openBar;
 	});
 	flushSync();
-	return { props, spies };
+	return { props, spies, pane: p };
 }
 
 describe('pane model construction', () => {
@@ -137,6 +139,32 @@ describe('pane effects track only the props they read', () => {
 		props.opened = session({ status: 'inactive' });
 		flushSync();
 		expect(spies.openBar).toHaveBeenCalledTimes(1);
+	});
+
+	it('opens a source kept beside its follow-up instead of the follow-up it swapped to', () => {
+		const { props, spies, pane: p } = build();
+		p.line.supersede(
+			{
+				followup_id: 'f1',
+				from: 's1',
+				to: 's2',
+				reason: 'cold',
+				instruction: '',
+				archived: false,
+				archive_error: null,
+				at: '2026-12-02T23:47:00Z'
+			},
+			{ session: props.opened, events: [], complete: true }
+		);
+		props.opened = session({ id: 's2' });
+		flushSync();
+		expect(p.id).toBe('s2');
+		expect(spies.reset).toHaveBeenCalledTimes(1);
+		props.opened = session();
+		flushSync();
+		expect(p.id).toBe('s1');
+		expect(p.session.id).toBe('s1');
+		expect(spies.reset).toHaveBeenCalledTimes(2);
 	});
 
 	it('is handed one getter per prop by the pane', () => {
