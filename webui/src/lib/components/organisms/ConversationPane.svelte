@@ -9,7 +9,6 @@
 	import DrawerToolbar from './conversation/DrawerToolbar.svelte';
 	import ActivityBanner from './conversation/ActivityBanner.svelte';
 	import DrawerBanners from './conversation/DrawerBanners.svelte';
-	import OutcomeCard from './OutcomeCard.svelte';
 	import AutoArchiveNotice from './conversation/AutoArchiveNotice.svelte';
 	import TaskPanel from './conversation/TaskPanel.svelte';
 	import SessionEventsPanel from './conversation/SessionEventsPanel.svelte';
@@ -197,7 +196,6 @@
 			{/if}
 
 			<DrawerBanners sessionId={id} needsInput={p.needsInput} {stream} bind:acctModalOpen={p.acctModalOpen} />
-			<OutcomeCard outcome={session.latest_outcome} />
 
 			<Conversation
 				{stream}
@@ -238,13 +236,16 @@
 				onquote={p.quoteLine}
 				onspeak={voice.caps.tts ? voice.speak : undefined}
 				speakingKey={voice.speakingKey}
-			>
-				{#snippet tail()}
-					<OutcomeCard variant="inline" outcome={session.latest_outcome} {lines} />
-				{/snippet}
-			</Conversation>
+			/>
 
-			<ActivityBanner {stream} {archived} needsInput={p.needsInput} {waitingSince} />
+			<ActivityBanner
+				{stream}
+				{archived}
+				needsInput={p.needsInput}
+				{waitingSince}
+				outcome={session.latest_outcome}
+				{lines}
+			/>
 			<AutoArchiveNotice {session} onpin={organising ? () => p.togglePin(session) : undefined} />
 
 			{#if voice.live.active}
