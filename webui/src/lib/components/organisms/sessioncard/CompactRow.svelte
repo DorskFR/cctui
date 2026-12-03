@@ -92,7 +92,7 @@
 	onfocusout={(e) => {
 		if (!(e.currentTarget as HTMLElement).contains(e.relatedTarget as Node | null)) hovered = false;
 	}}
-	class:one={oneLine} class:child={view.child} class:idle={!live} class:stale={view.stale}>
+	class:one={oneLine} class:child={view.child} class:idle={!live} class:stale={view.stale} class:draft={view.draft}>
 	<span class="gut">
 		{#if actions.selectable}
 			<Gutter child={false} selectable selected={actions.selected} subagentToggles={[]} />
@@ -149,7 +149,6 @@
 				>{statusLabel(s.status)}</Badge
 			>{/if}
 		<Badges {view} compact />
-		{#if view.draft}<DraftActions {view} {actions} />{/if}
 		{#if oneLine && model}<span class="model" title={s.model}>{model}</span>{/if}
 		{#if oneLine}{@render tokens()}{/if}
 		{@render time()}
@@ -177,6 +176,8 @@
 			{@render tokens()}
 		</div>
 	{/if}
+
+	{#if view.draft}<div class="act"><DraftActions {view} {actions} /></div>{/if}
 </div>
 
 <style>
@@ -210,6 +211,17 @@
 	.m2 {
 		grid-row: 2;
 		grid-column: 3;
+	}
+	.draft {
+		grid-template-columns: 14px minmax(0, 1fr) auto auto;
+	}
+	.act {
+		grid-row: 1 / span 2;
+		grid-column: 4;
+		align-self: center;
+		display: flex;
+		justify-content: flex-end;
+		min-width: 0;
 	}
 	.l1,
 	.l2 {
@@ -408,6 +420,14 @@
 	}
 	.one .m1 {
 		order: 2;
+	}
+	/* Zero block size, like .labels: the 2rem group fills the row's padding
+	   instead of making a one-line draft row taller than its neighbours. */
+	.one .act {
+		order: 3;
+		flex: none;
+		height: 0;
+		align-items: center;
 	}
 	.stale {
 		opacity: 0.6;

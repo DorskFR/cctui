@@ -20,7 +20,7 @@ async function stub(page: Page) {
 	const calls: Call[] = [];
 	let presets: Body[] = [];
 	await stubApi(page, []);
-	await page.unroute('**/ws**');
+	await page.unroute('**/api/v1/ws**');
 	await page.routeWebSocket('**/api/v1/ws', (ws) => ws.close());
 	await page.route(
 		(url) => url.pathname === '/api/v1/machines/resources',

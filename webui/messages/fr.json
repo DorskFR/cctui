@@ -1609,6 +1609,7 @@
 	"sessions_dispatched": "Réparties",
 	"sessions_dot_aria": "informations de débogage de la session",
 	"sessions_dot_ended": "terminée",
+	"sessions_draft_actions": "Actions du brouillon",
 	"sessions_draft_autosaved": "enregistré automatiquement {when}",
 	"sessions_draft_cancel_schedule": "Annuler la planification",
 	"sessions_draft_launch_failed": "Échec du lancement : {error}",

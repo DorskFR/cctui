@@ -157,3 +157,83 @@ for (const width of [412, 360]) {
 		});
 	}
 }
+
+const actionLayout = (page: Page) =>
+	page.evaluate(() => {
+		const rows = [...document.querySelectorAll<HTMLElement>('[data-journey-key="drafts"] [data-journey="session"]')];
+		return rows.map((row) => {
+			const r = row.getBoundingClientRect();
+			const group = row.querySelector<HTMLElement>('[data-tsu="ButtonGroup"]')!.getBoundingClientRect();
+			const right = (sel: string) => row.querySelector(sel)?.getBoundingClientRect().right ?? null;
+			return {
+				row: { left: r.left, right: r.right, top: r.top, bottom: r.bottom },
+				group: { left: group.left, right: group.right },
+				model: right('.model'),
+				time: right('.time'),
+				buttons: [...row.querySelectorAll<HTMLElement>('[data-tsu="ButtonGroup"] > button')].map((b) => {
+					const x = b.getBoundingClientRect();
+					return {
+						name: b.getAttribute('aria-label') ?? b.textContent?.trim() ?? '',
+						left: x.left,
+						right: x.right,
+						top: x.top,
+						bottom: x.bottom
+					};
+				})
+			};
+		});
+	});
+
+for (const density of ['compact', 'normal'] as const) {
+	test(`${density} draft actions line up in one right-aligned column after the model and the age at 1280px`, async ({ page }) => {
+		const errors = watch(page);
+		await open(page, density, true, 1280);
+		const rows = await actionLayout(page);
+		const dump = JSON.stringify(rows);
+		expect(rows.length, dump).toBe(3);
+		for (const r of rows) {
+			expect(Math.abs(r.group.right - rows[0].group.right), dump).toBeLessThanOrEqual(1);
+			expect(r.model, dump).not.toBeNull();
+			expect(r.group.left, dump).toBeGreaterThanOrEqual(r.model!);
+			expect(r.group.left, dump).toBeGreaterThanOrEqual(r.time!);
+			expect(r.buttons.map((b) => b.name), dump).toEqual(['Launch', 'Edit', 'Discard']);
+		}
+		await page.screenshot({ path: test.info().outputPath(`draft-rows-${density}-1280.png`) });
+		expect(errors).toEqual([]);
+	});
+
+	test(`${density} draft rows fit 390px with icon-only actions inside the row`, async ({ page }) => {
+		const errors = watch(page);
+		await open(page, density, true, 390);
+		const overflow = await page.evaluate(() => document.scrollingElement!.scrollWidth - window.innerWidth);
+		expect(overflow).toBeLessThanOrEqual(0);
+		const rows = await actionLayout(page);
+		const dump = JSON.stringify(rows);
+		for (const r of rows) {
+			expect(r.buttons.map((b) => b.name), dump).toEqual(['Launch', 'Edit', 'Discard']);
+			for (const b of r.buttons) {
+				expect(b.left, dump).toBeGreaterThanOrEqual(r.row.left);
+				expect(b.right, dump).toBeLessThanOrEqual(r.row.right);
+				expect(b.top, dump).toBeGreaterThanOrEqual(r.row.top);
+				expect(b.bottom, dump).toBeLessThanOrEqual(r.row.bottom);
+			}
+		}
+		const launch = page.locator('[data-journey-key="drafts"]').getByRole('button', { name: 'Launch' }).first();
+		await expect(launch.locator('[data-label]')).toBeHidden();
+		await page.screenshot({ path: test.info().outputPath(`draft-rows-${density}-390.png`) });
+		expect(errors).toEqual([]);
+	});
+}
+
+test('clicking a draft row body opens the spawner prefilled with that draft', async ({ page }) => {
+	const errors = watch(page);
+	await open(page, 'normal', true, 1280);
+	const row = page.locator('[data-journey-key="drafts"] [data-journey="session"]').nth(1);
+	await row.locator('.title').click();
+	const dialog = page.locator('dialog[open]').first();
+	await expect(dialog.locator('[data-journey="spawn"]')).toBeVisible();
+	await expect(dialog.locator('[data-journey="prompt"] textarea, textarea[data-journey="prompt"]').first()).toHaveValue(
+		'stage the rollout 11'
+	);
+	expect(errors).toEqual([]);
+});

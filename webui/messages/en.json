@@ -1609,6 +1609,7 @@
 	"sessions_dispatched": "Dispatched",
 	"sessions_dot_aria": "session debug info",
 	"sessions_dot_ended": "ended",
+	"sessions_draft_actions": "Draft actions",
 	"sessions_draft_autosaved": "autosaved {when}",
 	"sessions_draft_cancel_schedule": "Cancel schedule",
 	"sessions_draft_launch_failed": "Launch failed: {error}",
