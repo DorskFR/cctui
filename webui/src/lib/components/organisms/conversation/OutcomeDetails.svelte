@@ -25,7 +25,7 @@
 	<Card as="section" surface="raised" padding="sm" gap="var(--sp-2)" aria-label={m.outcome_label()}>
 		<Text as="p" weight="semibold" tone="default" wrap="anywhere">{outcome.headline}</Text>
 		{#if bodyHtml}
-			<div class="body" data-testid="outcome-body"><Prose html={bodyHtml} compact /></div>
+			<div class="body" data-testid="outcome-body"><Prose html={bodyHtml} compact wrap /></div>
 		{/if}
 		{#if outcome.evidence?.length}
 			<ul class="evidence" aria-label={m.outcome_evidence()}>

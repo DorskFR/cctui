@@ -10,7 +10,7 @@ export const OUTCOME = {
 	status: 'result',
 	headline:
 		'The passkey code follows the same security rules as the reference service, with only small differences (the backup flag is never refreshed). The real issue is that the 4 passkey email templates are still…',
-	body: 'The **backup flag** is read once at registration and never refreshed.\n\n- Email templates: still placeholders\n- Everything else matches the reference implementation.',
+	body: 'The **backup flag** is read once at registration and never refreshed.\n\n- Email templates: still placeholders\n- Everything else matches the reference implementation.\n\n```\nkubectl -n workloads rollout restart deployment/passkey-mailer --context production-eu-west-1 --timeout=300s\n```',
 	evidence: [
 		'src/auth/passkey/templates/a/really/long/path/that/never/breaks/because/it/has/no/spaces/registration-confirmation.html',
 		'https://github.com/example/service/pull/123'
