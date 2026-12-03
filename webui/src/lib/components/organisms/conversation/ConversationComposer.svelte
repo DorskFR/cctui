@@ -324,6 +324,8 @@
 
 	/** Put back an instruction whose follow-up failed, ahead of anything typed since. */
 	export function restoreDraft(text: string) {
+		const back = text.trim();
+		if (!back || input.includes(back)) return;
 		const typed = input.trim();
 		input = typed ? `${text}\n\n${input}` : text;
 		resetHistoryNav();

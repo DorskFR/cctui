@@ -30,7 +30,7 @@ const coldSession = {
 	last_activity_at: new Date(Date.now() - 24 * 3_600_000).toISOString()
 } as SessionListItem;
 
-type Composer = { addFiles: (files: File[]) => void };
+type Composer = { addFiles: (files: File[]) => void; restoreDraft: (text: string) => void };
 let comp: (ReturnType<typeof mount> & Composer) | null = null;
 
 beforeEach(async () => {
@@ -120,5 +120,82 @@ describe('ConversationComposer cold follow-up with staged files', () => {
 		expect(onFollowup).not.toHaveBeenCalled();
 		expect(postFollowup).toHaveBeenCalledTimes(1);
 		expect(postFollowup.mock.calls[0][1]).toMatchObject({ instruction: 'why did this happen?' });
+	});
+});
+
+describe('ConversationComposer failed cold follow-up', () => {
+	const offline = Object.assign(new Error('daemon for that machine is offline'), { status: 503 });
+	const ask = 'why did this happen?';
+
+	const restore = (text: string) => {
+		comp?.restoreDraft(text);
+		flushSync();
+	};
+
+	it('keeps one copy when the failed event lands after the launch fails', async () => {
+		postFollowup.mockRejectedValue(offline);
+		const box = await render(vi.fn());
+		launch(box);
+		await vi.waitFor(() => expect(postFollowup).toHaveBeenCalledTimes(1));
+		await settle();
+		restore(ask);
+		expect(box.value).toBe(ask);
+	});
+
+	it('keeps one copy when the failed event lands before the launch fails', async () => {
+		let reject!: (e: unknown) => void;
+		postFollowup.mockReturnValue(new Promise((_, r) => (reject = r)));
+		const box = await render(vi.fn());
+		launch(box);
+		await vi.waitFor(() => expect(postFollowup).toHaveBeenCalledTimes(1));
+		restore(ask);
+		reject(offline);
+		await settle();
+		flushSync();
+		expect(box.value).toBe(ask);
+	});
+
+	it('keeps one copy across repeated failed retries', async () => {
+		postFollowup.mockRejectedValue(offline);
+		const box = await render(vi.fn());
+		for (let i = 1; i <= 3; i++) {
+			launch(box);
+			await vi.waitFor(() => expect(postFollowup).toHaveBeenCalledTimes(i));
+			await settle();
+			restore(ask);
+		}
+		expect(box.value).toBe(ask);
+		expect(postFollowup.mock.calls.map((c) => c[1].instruction)).toEqual([ask, ask, ask]);
+	});
+
+	it('keeps one copy of a staged launch whichever way the failure arrives', async () => {
+		const path = `/tmp/cctui-uploads/${coldSession.id}/notes.txt`;
+		const stageFiles = vi.fn(async (_files: File[]) => ({ paths: [path] }));
+		let reject!: (e: unknown) => void;
+		postFollowup.mockReturnValue(new Promise((_, r) => (reject = r)));
+		const box = await render(vi.fn(), stageFiles);
+		comp?.addFiles([new File(['log'], 'notes.txt', { type: 'text/plain' })]);
+		flushSync();
+		launch(box);
+		await vi.waitFor(() => expect(postFollowup).toHaveBeenCalledTimes(1));
+		const sent: string = postFollowup.mock.calls[0][1].instruction;
+		restore(sent);
+		reject(offline);
+		await settle();
+		flushSync();
+		expect(box.value).toBe(sent);
+		restore(sent);
+		expect(box.value).toBe(sent);
+	});
+
+	it('puts the message back once ahead of something else typed since', async () => {
+		const box = await render(vi.fn());
+		box.value = 'something else';
+		box.dispatchEvent(new Event('input', { bubbles: true }));
+		flushSync();
+		restore(ask);
+		expect(box.value).toBe(`${ask}\n\nsomething else`);
+		restore(ask);
+		expect(box.value).toBe(`${ask}\n\nsomething else`);
 	});
 });
