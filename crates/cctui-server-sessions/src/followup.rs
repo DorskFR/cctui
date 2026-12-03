@@ -125,7 +125,8 @@ const THREAD_SQL: &str = concat!(
            AND f.user_id IS NOT DISTINCT FROM tree.user_id \
            AND cardinality(tree.seen) < 500 \
     ) \
-    SELECT s.id, s.session_name, s.working_dir, s.registered_at, t.parent_id \
+    SELECT s.id, s.session_name, s.working_dir, s.registered_at, t.parent_id, \
+           s.status = 'archived' \
       FROM tree t JOIN sessions s ON s.id = t.id \
      ORDER BY t.path"
 );
@@ -138,20 +139,21 @@ const CHAIN_SQL: &str = concat!(
     " SELECT id FROM up ORDER BY cardinality(seen) DESC"
 );
 
-/// `id, session_name, working_dir, registered_at, parent_id` of a thread entry.
-type ThreadRow = (String, Option<String>, String, DateTime<Utc>, Option<String>);
+/// `id, session_name, working_dir, registered_at, parent_id, archived` of a thread entry.
+type ThreadRow = (String, Option<String>, String, DateTime<Utc>, Option<String>, bool);
 
 /// The follow-up tree `id` belongs to, root first; empty when `id` is unknown.
 pub async fn thread_of(pool: &PgPool, id: &str) -> Result<Vec<ThreadSession>, sqlx::Error> {
     let rows: Vec<ThreadRow> = sqlx::query_as(THREAD_SQL).bind(id).fetch_all(pool).await?;
     Ok(rows
         .into_iter()
-        .map(|(id, name, working_dir, registered_at, parent_id)| ThreadSession {
+        .map(|(id, name, working_dir, registered_at, parent_id, archived)| ThreadSession {
             id,
             name,
             working_dir,
             registered_at,
             parent_id,
+            archived,
         })
         .collect())
 }
@@ -590,7 +592,13 @@ mod tests {
 
         let full = [root.as_str(), older.as_str(), middle.as_str(), latest.as_str()];
         for id in full {
-            assert_eq!(ids(&thread_of(&pool, id).await.expect("thread")), full, "from {id}");
+            let thread = thread_of(&pool, id).await.expect("thread");
+            assert_eq!(ids(&thread), full, "from {id}");
+            assert_eq!(
+                thread.iter().map(|s| s.archived).collect::<Vec<_>>(),
+                [true, true, true, false],
+                "from {id}"
+            );
         }
         assert_eq!(next_of(&pool, &middle).await.expect("next"), Some(latest.clone()));
         assert_eq!(ids(&thread_of(&pool, &fork).await.expect("thread")), [fork.as_str()]);

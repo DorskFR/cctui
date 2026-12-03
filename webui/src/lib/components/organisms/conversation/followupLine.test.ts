@@ -38,15 +38,15 @@ const page = (over: Partial<ThreadConversationPage>): ThreadConversationPage => 
 	...over
 });
 
-function deps(): FollowupLineDeps & { calls: { id: string; cursor?: string; limit?: number }[] } {
+function deps({ keptB = false } = {}): FollowupLineDeps & { calls: { id: string; cursor?: string; limit?: number }[] } {
 	const calls: { id: string; cursor?: string; limit?: number }[] = [];
 	const rows = { A: row('A', null, 'B'), B: row('B', 'A', 'C'), C: row('C', 'B') };
 	return {
 		calls,
 		tree: vi.fn(async () => ({
 			sessions: [
-				{ id: 'A', working_dir: '/w', registered_at: 'x', parent_id: null },
-				{ id: 'B', working_dir: '/w', registered_at: 'x', parent_id: 'A' },
+				{ id: 'A', working_dir: '/w', registered_at: 'x', parent_id: null, archived: true },
+				{ id: 'B', working_dir: '/w', registered_at: 'x', parent_id: 'A', archived: !keptB },
 				{ id: 'C', working_dir: '/w', registered_at: 'x', parent_id: 'B' }
 			]
 		})),
@@ -82,6 +82,25 @@ describe('FollowupLine', () => {
 		expect(line.headMark).toMatchObject({ from: 'B', to: 'C', instruction: 'into C' });
 		expect(line.segments.map((s) => s.sessionId)).toEqual(['A', 'B']);
 		expect([...line.members].sort()).toEqual(['A', 'B', 'C']);
+	});
+
+	it('opens a source kept beside its follow-up on itself', async () => {
+		const d = deps({ keptB: true });
+		const line = new FollowupLine(d);
+		await line.open(row('B', 'A', 'C'));
+		expect(line.headId).toBe('B');
+		expect(line.head).toBeNull();
+		expect(line.target).toBeNull();
+		expect(d.session).not.toHaveBeenCalled();
+		expect(line.lands('B')).toBe(true);
+		expect(line.lands('A')).toBe(true);
+		expect(line.lands('C')).toBe(false);
+	});
+
+	it('lands a deep link and the archived generations before it on the head', async () => {
+		const line = new FollowupLine(deps());
+		await line.open(row('B', 'A', 'C'));
+		expect(['A', 'B', 'C'].map((id) => line.lands(id))).toEqual([true, true, true]);
 	});
 
 	it('leaves a session outside any line alone', async () => {
@@ -122,6 +141,28 @@ describe('FollowupLine', () => {
 		expect(line.members.has('B')).toBe(true);
 		expect(line.cursor).toBeNull();
 		expect(line.fresh).toBe(true);
+	});
+
+	it('keeps a source that was not archived its own session after a swap', async () => {
+		const swap = (archived: boolean) => ({
+			followup_id: 'f1',
+			from: 'A',
+			to: 'B',
+			reason: 'cold' as const,
+			instruction: '',
+			archived,
+			archive_error: null,
+			at: 'x'
+		});
+		const a = row('A', null);
+		const kept = new FollowupLine(deps());
+		await kept.open(a);
+		kept.supersede(swap(false), { session: a, events: [], complete: true });
+		expect([kept.lands('A'), kept.lands('B')]).toEqual([false, true]);
+		const archived = new FollowupLine(deps());
+		await archived.open(a);
+		archived.supersede(swap(true), { session: a, events: [], complete: true });
+		expect([archived.lands('A'), archived.lands('B')]).toEqual([true, true]);
 	});
 
 	it('pages the rest of an old head that was not fully loaded', async () => {

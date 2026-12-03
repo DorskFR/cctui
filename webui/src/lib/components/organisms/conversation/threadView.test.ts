@@ -9,6 +9,7 @@ import {
 	THREAD_START_KEY,
 	anchorFor,
 	generationEvents,
+	landingIds,
 	linePath,
 	segmentsOf,
 	stripFirstTurn,
@@ -162,18 +163,47 @@ describe('thread rendering', () => {
 		expect(anchorFor([], 'A', 'A')).toBeNull();
 	});
 
-	it('follows the opened session to the newest follow-up of each generation', () => {
+	it('follows an archived session on through its one follow-up, never into a fork', () => {
 		const tree = [
-			{ id: 'A', working_dir: '/w', registered_at: '2026-11-20T10:00:00Z', parent_id: null },
-			{ id: 'B', working_dir: '/w', registered_at: '2026-11-20T11:00:00Z', parent_id: 'A' },
+			{ id: 'A', working_dir: '/w', registered_at: '2026-11-20T10:00:00Z', parent_id: null, archived: true },
+			{ id: 'B', working_dir: '/w', registered_at: '2026-11-20T11:00:00Z', parent_id: 'A', archived: true },
 			{ id: 'C1', working_dir: '/w', registered_at: '2026-11-20T12:00:00Z', parent_id: 'B' },
 			{ id: 'C2', working_dir: '/w', registered_at: '2026-11-20T13:00:00Z', parent_id: 'B' },
 			{ id: 'S', working_dir: '/w', registered_at: '2026-11-20T11:30:00Z', parent_id: 'A' }
 		];
-		expect(linePath(tree, 'B')).toEqual(['A', 'B', 'C2']);
+		expect(linePath(tree, 'A')).toEqual(['A']);
+		expect(linePath(tree, 'B')).toEqual(['A', 'B']);
 		expect(linePath(tree, 'C1')).toEqual(['A', 'B', 'C1']);
 		expect(linePath(tree, 'S')).toEqual(['A', 'S']);
 		expect(linePath(tree, 'missing')).toEqual(['missing']);
+		const chain = tree.filter((t) => t.id !== 'S' && t.id !== 'C2');
+		expect(linePath(chain, 'A')).toEqual(['A', 'B', 'C1']);
+		expect(landingIds(chain, ['A', 'B', 'C1'])).toEqual(['A', 'B', 'C1']);
+	});
+
+	it('opens a source kept beside its follow-up on itself', () => {
+		const tree = [
+			{ id: 'P', working_dir: '/w', registered_at: '2026-12-02T05:40:00Z', parent_id: null, archived: true },
+			{ id: 'A', working_dir: '/w', registered_at: '2026-12-02T23:40:00Z', parent_id: 'P' },
+			{ id: 'B', working_dir: '/w', registered_at: '2026-12-02T23:47:00Z', parent_id: 'A' }
+		];
+		expect(linePath(tree, 'A')).toEqual(['P', 'A']);
+		expect(linePath(tree, 'P')).toEqual(['P', 'A']);
+		expect(linePath(tree, 'B')).toEqual(['P', 'A', 'B']);
+		expect(landingIds(tree, ['P', 'A', 'B'])).toEqual(['B']);
+		expect(landingIds(tree, ['P', 'A'])).toEqual(['P', 'A']);
+	});
+
+	it('does not pick a branch for a session followed up twice', () => {
+		const tree = [
+			{ id: 'P', working_dir: '/w', registered_at: '2026-12-02T05:40:00Z', parent_id: null, archived: true },
+			{ id: 'A', working_dir: '/w', registered_at: '2026-12-02T23:40:00Z', parent_id: 'P' },
+			{ id: 'B', working_dir: '/w', registered_at: '2026-12-02T23:47:00Z', parent_id: 'P' }
+		];
+		expect(linePath(tree, 'P')).toEqual(['P']);
+		expect(linePath(tree, 'A')).toEqual(['P', 'A']);
+		expect(linePath(tree, 'B')).toEqual(['P', 'B']);
+		expect(landingIds(tree, ['P', 'B'])).toEqual(['B']);
 	});
 
 	it('shows an unreadable generation as a placeholder', () => {

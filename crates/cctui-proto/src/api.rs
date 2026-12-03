@@ -1340,6 +1340,9 @@ pub struct ThreadSession {
     /// The entry this one follows up on; `None` on the thread's root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
+    /// Put away: opening it lands on the follow-up that carried it on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
 }
 
 /// Answer of `POST /sessions/archive`: what it archived and the pinned ids it refused.
