@@ -38,6 +38,11 @@ for (const viewport of [
 			expect((p?.y ?? 0) + (p?.height ?? 0)).toBeLessThanOrEqual((a?.y ?? 0) + 1);
 			const overflow = await panel(page).evaluate((el) => el.scrollWidth - el.clientWidth);
 			expect(overflow).toBeLessThanOrEqual(0);
+			const code = await panel(page)
+				.locator('pre')
+				.evaluateAll((els) => els.map((el) => el.scrollWidth - el.clientWidth));
+			expect(code.length, 'the body carries a code block').toBeGreaterThan(0);
+			for (const spill of code) expect(spill, 'code blocks wrap instead of scrolling').toBeLessThanOrEqual(0);
 			const pageOverflow = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
 			expect(pageOverflow).toBeLessThanOrEqual(0);
 
