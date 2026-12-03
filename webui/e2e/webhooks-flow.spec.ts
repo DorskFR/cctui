@@ -71,7 +71,7 @@ async function stub(page: Page) {
 	let hooks: Body[] = [];
 	const presets: Body[] = PRESETS.map((p) => ({ ...p, env_keys: [] }));
 	await stubApi(page, []);
-	await page.unroute('**/ws**');
+	await page.unroute('**/api/v1/ws**');
 	await page.routeWebSocket('**/api/v1/ws', (ws) => ws.close());
 	await page.route(
 		(url) => url.pathname === '/api/v1/presets',
