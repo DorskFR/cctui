@@ -101,7 +101,7 @@ pub async fn spawn_session<S: SessionsContext>(
     })
 }
 
-fn copy_uploads(raw: &[crate::uploads::RawUpload]) -> Vec<crate::uploads::RawUpload> {
+pub fn copy_uploads(raw: &[crate::uploads::RawUpload]) -> Vec<crate::uploads::RawUpload> {
     raw.iter()
         .map(|u| crate::uploads::RawUpload {
             name: u.name.clone(),
@@ -167,6 +167,17 @@ pub async fn queue_spawn<S: SessionsContext>(
 ) -> Result<(StatusCode, Json<SpawnResponse>), AppError> {
     let queued_id =
         store_spawn_row(state, req, target.machine_uuid, uploads, SessionRowStatus::Queued).await?;
+    enqueue_spawn(state, ctx, target, req, queued_id).await
+}
+
+/// Put a stored `queued` row in its inbox lane.
+pub async fn enqueue_spawn<S: SessionsContext>(
+    state: &S,
+    ctx: &AuthContext,
+    target: QueueTarget,
+    req: &SpawnRequest,
+    queued_id: Uuid,
+) -> Result<(StatusCode, Json<SpawnResponse>), AppError> {
     let key = queued_id.to_string();
     crate::inbox::queued::enqueue(state.pool(), target.owner, ctx.user_id, &key).await?;
     tracing::info!(machine = %req.machine_id, queued = %key, "spawn queued until the daemon is back");
@@ -1103,7 +1114,19 @@ pub async fn launch_queued<S: SessionsContext>(
 ) -> Result<SpawnResponse, SpawnFailure> {
     let (req, uploads, raw_uploads) =
         stored_spawn(state, session_id, SessionRowStatus::Queued).await?;
-    let (_, Json(launched)) = try_dispatch_spawn(state, ctx, req, uploads, raw_uploads).await?;
+    let followup =
+        crate::followup_op::dequeue(state.pool(), session_id).await.map_err(AppError::from)?;
+    let command_id = followup.as_ref().map_or_else(Uuid::new_v4, |op| op.command_id);
+    let dispatched = try_dispatch_spawn_as(state, ctx, req, uploads, raw_uploads, command_id).await;
+    if let Some(op) = &followup {
+        crate::followup_op::queued_dispatched(
+            state,
+            op.id,
+            dispatched.as_ref().ok().map(|d| &d.1.0),
+        )
+        .await;
+    }
+    let (_, Json(launched)) = dispatched?;
     let deleted = traced("DELETE FROM sessions WHERE id = $1 AND status = 'queued'", |sql| {
         sqlx::query(sql).bind(session_id).execute(state.pool())
     })
@@ -1269,6 +1292,7 @@ pub async fn cancel_draft_launch<S: SessionsContext>(
     Ok(StatusCode::NO_CONTENT)
 }
 
+const CANCELLED_FOLLOWUP: &str = "the queued follow-up was cancelled";
 const DISCARD_SQL: &str = "DELETE FROM sessions WHERE id = $1 AND status IN ('draft', 'queued')";
 
 /// `POST /api/v1/sessions/{id}/discard`. Delete a draft, or cancel a queued
@@ -1283,6 +1307,8 @@ pub async fn discard_draft<S: SessionsContext>(
     if res.rows_affected() == 0 {
         return Err(AppError::new(StatusCode::NOT_FOUND, "draft not found"));
     }
+    crate::followup_op::fail_queued(&state, std::slice::from_ref(&session_id), CANCELLED_FOLLOWUP)
+        .await?;
     tracing::info!(draft = %session_id, "draft discarded");
     Ok(StatusCode::NO_CONTENT)
 }

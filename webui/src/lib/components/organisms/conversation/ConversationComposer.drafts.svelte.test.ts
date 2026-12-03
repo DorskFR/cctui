@@ -11,6 +11,7 @@ vi.mock('#lib/queries/index.ts', async (importOriginal) => {
 	return {
 		...(await importOriginal<typeof import('#lib/queries/index.ts')>()),
 		useSessionAttachments: empty,
+		useMachineResources: empty,
 		useScheduledMessages: empty,
 		useScheduledActions: () => ({}),
 		useSessions: empty,

@@ -2815,6 +2815,8 @@
 	"composer_followup_modal_title": "Cache is cold — Send opens a follow-up session from this conversation",
 	"composer_followup_launching": "Starting follow-up…",
 	"composer_followup_auto_offer": "Cache is cold — Send starts a follow-up and archives this session.",
+	"composer_followup_machine_offline": "{machine} is offline — Send queues the follow-up until it reconnects",
+	"composer_followup_queued_toast": "Follow-up queued until {machine} reconnects",
 	"composer_followup_send_here_link": "Send here instead",
 	"composer_followup_options": "Follow-up with options…",
 	"composer_send_here": "Send here (rebuild cache)",

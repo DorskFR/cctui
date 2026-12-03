@@ -209,6 +209,8 @@ async fn settle<S: SessionsContext>(
         tracing::error!(%batch_id, "inbox batch dead-lettered: {reason}");
         if let Route::QueuedSpawn(session_id) = route {
             super::queued::fail(pool, session_id, &reason).await?;
+            crate::followup_op::fail_queued(state, std::slice::from_ref(session_id), &reason)
+                .await?;
         }
         super::guards::alert(state, super::guards::dead_lettered(lane, batch_id, &reason));
     }
@@ -308,11 +310,15 @@ pub async fn sweep<S: SessionsContext>(state: &S) {
     super::store::sweep(state.pool()).await;
     log_step("pruned webhook deliveries", crate::hooks::store::prune(state.pool()).await);
     log_step("reclaimed stranded events", claim::reclaim_stranded(state.pool()).await);
+    let expired = super::queued::expire(state.pool()).await;
+    if let Ok(ids) = &expired
+        && let Err(e) = crate::followup_op::fail_queued(state, ids, super::queued::EXPIRED).await
+    {
+        tracing::warn!("failing expired queued follow-ups: {e}");
+    }
     log_step(
         "expired queued spawns",
-        super::queued::expire(state.pool())
-            .await
-            .map(|ids| u64::try_from(ids.len()).unwrap_or(u64::MAX)),
+        expired.map(|ids| u64::try_from(ids.len()).unwrap_or(u64::MAX)),
     );
     log_step("cancelled expired events", claim::cancel_expired(state.pool()).await);
     super::guards::sweep(state).await;

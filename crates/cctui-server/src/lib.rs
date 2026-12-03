@@ -1,4 +1,5 @@
 //! The server host: owns `AppState`, implements every domain context and mounts the routers.
+#![recursion_limit = "256"]
 pub mod schema;
 
 mod accounts_context;

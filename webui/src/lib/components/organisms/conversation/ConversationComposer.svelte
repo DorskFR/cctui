@@ -14,6 +14,7 @@
 		endpoints,
 		pendingScheduled,
 		useScheduledActions,
+		useMachineResources,
 		useScheduledMessages,
 		useSessionAttachments
 	} from '#lib/queries/index.ts';
@@ -52,6 +53,8 @@
 	import { followupStart, launchFollowup, routeEnter, showColdOffer } from '#lib/followup.ts';
 	import { hasFeature } from '#lib/features.svelte.ts';
 	import { composerClearance } from '#lib/composerClearance.ts';
+	import MachineOfflineNotice from './MachineOfflineNotice.svelte';
+	import { offlineMachine } from './machineOffline';
 
 	let {
 		session,
@@ -181,6 +184,8 @@
 	const route = $derived(
 		onFollowup ? routeEnter(settings.followupWhenCold, cache.cold) : 'send'
 	);
+	const machines = useMachineResources(() => route === 'launch' && !archived);
+	const offline = $derived(route === 'launch' ? offlineMachine(session, machines.data) : null);
 	const coldItems = $derived(
 		route === 'send'
 			? null
@@ -299,11 +304,17 @@
 		}
 		launching = true;
 		const source = session.id;
+		const machine = offline ?? session.machine_name ?? session.machine_id;
 		const reason: FollowupReason = 'cold';
 		try {
 			const body = await att.stage(text, stageFiles);
 			if (body === null) return;
 			const out = await launchFollowup(source, body, reason, endpoints.followup);
+			if (out.status === 'queued') {
+				clearSent(body, source);
+				toasts.info(m.composer_followup_queued_toast({ machine }));
+				return;
+			}
 			if (out.status !== 'accepted') {
 				if (body !== text) input = body;
 				if (out.status === 'in_progress') toasts.info(m.followup_thread_in_progress());
@@ -518,6 +529,9 @@
 					onclick={() => (coldOfferDismissed = session.id)}
 				/>
 			</div>
+		{/if}
+		{#if offline && !folded}
+			<MachineOfflineNotice machine={offline} />
 		{/if}
 		{#if !folded}
 			<RedactedChips text={input} bind:revealed />

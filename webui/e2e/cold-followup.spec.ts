@@ -19,6 +19,18 @@ const SPAWNED = {
 	metadata: { relation: 'followup' }
 };
 const INSTRUCTION = 'Carry on with the migration tests.';
+const OFFLINE_MACHINE = {
+	machine_id: 'm1',
+	name: 'workbench',
+	display_name: null,
+	hue: null,
+	liveness: 'offline',
+	connected: false,
+	last_seen_at: new Date(Date.now() - 2 * HOUR).toISOString(),
+	resources: null,
+	updated_at: null
+};
+const OFFLINE_NOTICE = 'workbench is offline — Send queues the follow-up until it reconnects';
 
 interface Stub {
 	followups: Request[];
@@ -27,7 +39,7 @@ interface Stub {
 	socket: () => WebSocketRoute;
 }
 
-async function stubCold(page: Page, opts: { refuse?: boolean } = {}): Promise<Stub> {
+async function stubCold(page: Page, opts: { refuse?: boolean; offline?: boolean } = {}): Promise<Stub> {
 	const sessions: unknown[] = [SOURCE];
 	await stubApi(page, sessions);
 	const stub: Stub = {
@@ -42,6 +54,11 @@ async function stubCold(page: Page, opts: { refuse?: boolean } = {}): Promise<St
 		ws.onMessage(() => {});
 		stub.socket = () => ws;
 	});
+	if (opts.offline)
+		await page.route(
+			(url) => url.pathname === '/api/v1/machines/resources',
+			(route) => route.fulfill({ json: [OFFLINE_MACHINE] })
+		);
 	await page.route(
 		(url) => url.pathname === `/api/v1/sessions/${SPAWNED.id}`,
 		(route) => route.fulfill({ json: SPAWNED })
@@ -51,6 +68,18 @@ async function stubCold(page: Page, opts: { refuse?: boolean } = {}): Promise<St
 		(route) => {
 			stub.followups.push(route.request());
 			if (opts.refuse) return route.fulfill({ status: 502, json: { error: 'no daemon on m1' } });
+			if (opts.offline)
+				return route.fulfill({
+					status: 202,
+					json: {
+						followup_id: 'f-1',
+						from: SOURCE.id,
+						to: null,
+						state: 'queued',
+						error: null,
+						queued_session_id: 'q-1'
+					}
+				});
 			sessions.push(SPAWNED);
 			return route.fulfill({
 				status: 202,
@@ -255,3 +284,73 @@ test.describe('mobile', () => {
 		await expectSwappedInPlace(page, stub, historyLength);
 	});
 });
+
+const toastList = (page: Page) => page.locator('[data-tsu="Toaster"] .toast');
+const offlineNotice = (page: Page) => page.getByTestId('machine-offline');
+
+async function expectQueued(page: Page, stub: Stub) {
+	await expect.poll(() => stub.followups.length, { timeout: 20_000 }).toBe(1);
+	await expect(message(page)).toHaveValue('');
+	await expect(toastList(page)).toHaveCount(1);
+	await expect(toastList(page)).toContainText('Follow-up queued until workbench reconnects');
+	await expect(markers(page)).toHaveCount(0);
+	await expect(page.locator('dialog[open]')).toHaveCount(0);
+	expect(stub.spawns).toEqual([]);
+	expect(stub.archived).toEqual([]);
+	expect(page.url()).toContain(SOURCE.id);
+}
+
+async function noSidewaysScroll(page: Page) {
+	const { scrollW, winW } = await page.evaluate(() => ({
+		scrollW: (document.scrollingElement ?? document.documentElement).scrollWidth,
+		winW: window.innerWidth
+	}));
+	expect(scrollW).toBeLessThanOrEqual(winW);
+}
+
+test.describe('offline machine', () => {
+	test.use({ viewport: { width: 1280, height: 800 } });
+
+	test('the composer says the machine is offline and Send queues the follow-up', async ({ page }, testInfo) => {
+		test.setTimeout(60_000);
+		const stub = await stubCold(page, { offline: true });
+		await openSource(page);
+		await expect(offlineNotice(page)).toHaveText(OFFLINE_NOTICE);
+		await message(page).fill(INSTRUCTION);
+		await expect(send(page)).toBeEnabled();
+		await page
+			.locator('[data-journey="composer"]')
+			.screenshot({ path: testInfo.outputPath('composer-offline-1280.png') });
+		await send(page).click();
+		await expectQueued(page, stub);
+		expect(stub.followups[0].postDataJSON()).toMatchObject({ instruction: INSTRUCTION, reason: 'cold' });
+	});
+
+	test('an online machine shows no offline notice', async ({ page }) => {
+		await stubCold(page);
+		await openSource(page);
+		await expect(send(page)).toContainText('Follow-up');
+		await expect(offlineNotice(page)).toHaveCount(0);
+	});
+});
+
+for (const width of [360, 390]) {
+	test.describe(`offline machine at ${width}px`, () => {
+		test.use({ viewport: { width, height: 844 }, isMobile: true, hasTouch: true });
+
+		test('the notice fits and tapping Send queues the follow-up', async ({ page }, testInfo) => {
+			test.setTimeout(60_000);
+			const stub = await stubCold(page, { offline: true });
+			await openSource(page);
+			await expect(offlineNotice(page)).toHaveText(OFFLINE_NOTICE);
+			await message(page).fill(INSTRUCTION);
+			await noSidewaysScroll(page);
+			await page
+				.locator('[data-journey="composer"]')
+				.screenshot({ path: testInfo.outputPath(`composer-offline-${width}.png`) });
+			await send(page).tap();
+			await expectQueued(page, stub);
+			await noSidewaysScroll(page);
+		});
+	});
+}
