@@ -1,6 +1,6 @@
 <script lang="ts">
-	// Session history and message filters on the left; auto-approve, the panels
-	// menu, context and pins right-aligned. One row at every width.
+	// Session history and message filters on the left; auto-approve, the panel
+	// toggles, context and pins right-aligned. One row at every width.
 	import {
 		MSG_CATEGORIES,
 		QUICK_FILTERS,
@@ -12,7 +12,7 @@
 	import FilterMenu from './FilterMenu.svelte';
 	import { quickFilterLabel, type MsgCategory, type QuickFilterId, type ViewOpts } from './types';
 	import { Icon, Menu, Popover, Switch, Toggle } from '@dorsk/tsumikit';
-	import { panelItems } from './toolbarPanels';
+	import { panelItems, splitPanels } from './toolbarPanels';
 	import { ComposerFocus } from './composerFocus.svelte';
 	import PinsPanel from './PinsPanel.svelte';
 	import SessionContextChip from './SessionContextChip.svelte';
@@ -62,16 +62,20 @@
 
 	// One pinned height for every control, so glyph fonts can't size them.
 	const CTL = 'height:var(--bar-ctl-h);box-sizing:border-box;padding-block:0;line-height:1';
-	const SQUARE = `${CTL};width:var(--bar-ctl-h);padding-inline:0;justify-content:center`;
+	const QUICK = `${CTL};min-width:var(--bar-ctl-h);justify-content:center;padding-inline:var(--quick-px)`;
+	const PANEL = `${CTL};min-width:var(--bar-ctl-h);justify-content:center;padding-inline:var(--panel-px)`;
+	const CHIP = `${CTL};min-width:var(--bar-ctl-h);justify-content:center;padding-inline:var(--chip-px)`;
 
 	let hostEl = $state<HTMLElement>();
 	const composer = new ComposerFocus();
 	$effect(() => (hostEl ? composer.attach(hostEl) : undefined));
 
 	const panels = $derived(
-		panelItems(
-			ontoggleTerminal && hasFeature('terminal') ? { open: terminalOpen, toggle: ontoggleTerminal } : null,
-			hasFeature('plugins') ? plugins : []
+		splitPanels(
+			panelItems(
+				ontoggleTerminal && hasFeature('terminal') ? { open: terminalOpen, toggle: ontoggleTerminal } : null,
+				hasFeature('plugins') ? plugins : []
+			)
 		)
 	);
 
@@ -103,7 +107,7 @@
 </script>
 
 <div class="tbhost" class:typing={composer.collapse} bind:this={hostEl}>
-<div class="toolbar">
+<div class="toolbar" class:spill={panels.menu.length > 0}>
 	{#if thread}
 		<ThreadMenu session={thread.session} box="xs" onjump={thread.onjump} />
 	{/if}
@@ -115,7 +119,7 @@
 				data-journey="quick"
 				data-journey-key={q.id}
 				pressed={quickOn(view.msgFilter, q.id)}
-				style={`${SQUARE};--accent: ${QUICK_TINT[q.id]}${quickPartial(view.msgFilter, q.id) ? ';border-style:dashed' : ''}`}
+				style={`${QUICK};--accent: ${QUICK_TINT[q.id]}${quickPartial(view.msgFilter, q.id) ? ';border-style:dashed' : ''}`}
 				aria-label={quickFilterLabel(q.id)}
 				title={quickTitle(q.id)}
 				onclick={() => toggleQuick(q.id)}
@@ -135,6 +139,7 @@
 						/></Icon
 					>
 				{/if}
+				<span class="qlbl">{quickFilterLabel(q.id)}</span>
 			</Toggle>
 		{/each}
 		<Popover
@@ -173,14 +178,19 @@
 				<span class="autolbl" aria-hidden="true">{autoLabel}</span>
 			</label>
 		{/if}
-		{#if panels.length}
+		{#each panels.buttons as p (p.attrs?.['data-plugin'] ?? p.attrs?.['data-journey'])}
+			<Toggle {...p.attrs} pressed={p.pressed} style={PANEL} aria-label={p.label} onclick={p.onselect}>
+				{#if p.icon}<Icon name={p.icon} size={12} />{/if}<span class="plbl">{p.label}</span>
+			</Toggle>
+		{/each}
+		{#if panels.menu.length}
 			<Menu
 				label={m.conversation_panels()}
-				items={panels}
+				items={panels.menu}
 				placement="bottom-end"
 				variant="toggle"
-				pressed={panels.some((i) => i.pressed)}
-				style={CTL}
+				pressed={panels.menu.some((i) => i.pressed)}
+				style={CHIP}
 				data-journey="panels"
 			>
 				{#snippet trigger()}
@@ -189,18 +199,18 @@
 			</Menu>
 		{/if}
 		{#if sessionId && hasFeature('context')}
-			<SessionContextChip {sessionId} canAttach={contextAttachable} style={CTL} />
+			<SessionContextChip {sessionId} canAttach={contextAttachable} style={CHIP} />
 		{/if}
 		{#if onjumpseq && onunpin}
 			<Popover
 				label={m.conversation_pins_aria()}
 				placement="bottom-end"
 				variant="toggle"
-				style={CTL}
+				style={CHIP}
 			>
 				{#snippet trigger()}
 					<Icon name="pin" size={12} filled={pins.length > 0} />
-					<span class="wide">{m.conversation_pins()}</span>{pins.length ? ` ${pins.length}` : ''}
+					<span class="wide">{m.conversation_pins()}</span>{#if pins.length}<span class="cnt">{pins.length}</span>{/if}
 				{/snippet}
 				<PinsPanel {pins} {lines} onjump={onjumpseq} {onunpin} />
 			</Popover>
@@ -231,6 +241,9 @@
 		--sp-1: 4px;
 		--sp-2: 8px;
 		--sp-3: 12px;
+		--quick-px: var(--control-px-sm);
+		--panel-px: var(--control-px-sm);
+		--chip-px: var(--control-px-sm);
 	}
 	.tagbar,
 	.behbar {
@@ -259,8 +272,9 @@
 	.narrow {
 		display: none;
 	}
-	/* The full form needs ~940px in the longest locale. */
-	@container drawer-toolbar (max-width: 1000px) {
+	/* Steps measured in fr with the history menu and two panel toggles; a Panels
+	   menu (.spill) needs ~35px more. */
+	@container drawer-toolbar (max-width: 1260px) {
 		.wide {
 			display: none;
 		}
@@ -268,8 +282,55 @@
 			display: inline;
 		}
 	}
-	@container drawer-toolbar (max-width: 25rem) {
+	@container drawer-toolbar (max-width: 905px) {
+		.spill {
+			--panel-px: 0;
+		}
+		.spill .plbl {
+			display: none;
+		}
+	}
+	@container drawer-toolbar (max-width: 870px) {
+		.toolbar {
+			--panel-px: 0;
+		}
+		.plbl {
+			display: none;
+		}
+	}
+	@container drawer-toolbar (max-width: 780px) {
+		.spill .autolbl {
+			display: none;
+		}
+	}
+	@container drawer-toolbar (max-width: 745px) {
 		.autolbl {
+			display: none;
+		}
+	}
+	@container drawer-toolbar (max-width: 605px) {
+		.spill {
+			--quick-px: 0;
+		}
+		.spill .qlbl {
+			display: none;
+		}
+	}
+	@container drawer-toolbar (max-width: 570px) {
+		.toolbar {
+			--quick-px: 0;
+		}
+		.qlbl {
+			display: none;
+		}
+	}
+	@container drawer-toolbar (max-width: 420px) {
+		.toolbar {
+			column-gap: var(--sp-1);
+			padding-inline: var(--sp-2);
+			--chip-px: 0;
+		}
+		.cnt {
 			display: none;
 		}
 	}

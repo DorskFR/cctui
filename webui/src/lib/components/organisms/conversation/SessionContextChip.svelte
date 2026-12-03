@@ -25,7 +25,7 @@
 	>
 		{#snippet trigger()}
 			<Icon name="book" size={12} />
-			<span class="wide">{m.conversation_context_chip({ rules, memories })}</span><span class="narrow"
+			<span class="wide">{m.conversation_context_chip({ rules, memories })}</span><span class="narrow cnt"
 				>{rules + memories}</span
 			>
 		{/snippet}
@@ -37,12 +37,17 @@
 	.narrow {
 		display: none;
 	}
-	@container drawer-toolbar (max-width: 1000px) {
+	@container drawer-toolbar (max-width: 1260px) {
 		.wide {
 			display: none;
 		}
 		.narrow {
 			display: inline;
+		}
+	}
+	@container drawer-toolbar (max-width: 420px) {
+		.cnt {
+			display: none;
 		}
 	}
 </style>

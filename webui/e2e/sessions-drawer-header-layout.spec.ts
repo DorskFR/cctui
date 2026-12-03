@@ -37,12 +37,44 @@ const fresh = {
 const CODEX = 'codex model editor session';
 const codex = { ...session(7), name: CODEX, adapter_id: 'codex', model: 'gpt-6.2-sol', effort: 'medium' };
 
-const SESSIONS = [stress, ...Array.from({ length: 5 }, (_, i) => session(i + 1)), fresh, codex];
+const PANELS = 'panel toggles session';
+const panelled = { ...session(8), name: PANELS, adapter_id: 'claude-code', next_session_id: session(1).id };
+
+const SESSIONS = [stress, ...Array.from({ length: 5 }, (_, i) => session(i + 1)), fresh, codex, panelled];
 
 type Box = { x: number; y: number; width: number; height: number };
 
-async function open(page: Page, viewport: { width: number; height: number }, name = NAME) {
-	await stubApi(page, SESSIONS, { conversation: (id) => transcript(id) });
+const pluginInfo = (id: string) => ({
+	id,
+	name: id,
+	description: '',
+	version: '0.0.1',
+	icon: 'eye',
+	web: `/plugins/${id}/web/index.js`,
+	page: null,
+	styles: [],
+	skills: [],
+	enabled: true,
+	settings: [],
+	config: {},
+	instanceSettings: [],
+	instanceSettingValues: {},
+	backend: false
+});
+
+async function open(
+	page: Page,
+	viewport: { width: number; height: number },
+	name = NAME,
+	{ plugins = [], drawer }: { plugins?: string[]; drawer?: number } = {}
+) {
+	const enabled = Object.fromEntries(plugins.map((id) => [id, true]));
+	await stubApi(page, SESSIONS, { conversation: (id) => transcript(id), settings: { plugins: { enabled } } });
+	await page.route('**/api/v1/plugins', (route) => route.fulfill({ json: plugins.map(pluginInfo) }));
+	await page.route('**/plugins/*/web/index.js', (route) =>
+		route.fulfill({ body: 'export default { cctuiApi: 1, sessionPane: function () {} };', contentType: 'text/javascript' })
+	);
+	if (drawer) await page.addInitScript((w) => localStorage.setItem('cctui_drawer_width', String(w)), drawer);
 	await page.setViewportSize(viewport);
 	await page.goto('/sessions');
 	await page.locator('[data-journey="search"]').waitFor();
@@ -89,7 +121,7 @@ const BAR = '[data-journey="header"] .dbar [data-tsu="Toolbar"] > :is(button, di
 const SUB = '[data-journey="header"] .tsub > *';
 const LINE = '[data-journey="header"] .tline > *';
 const TOOLS =
-	'.tbhost .toolbar :is([data-journey="head-thread"], [data-journey="quick"], [data-journey="filter-menu"], .auto, [data-journey="panels"], [data-journey="session-context"], [aria-label="Pins"])';
+	'.tbhost .toolbar :is([data-journey="head-thread"], [data-journey="quick"], [data-journey="filter-menu"], .auto, [data-journey="terminal"], [data-journey="plugin"], [data-journey="panels"], [data-journey="session-context"], [aria-label="Pins"])';
 
 async function checkLayout(page: Page, width: number) {
 	const bar = await boxes(page, BAR);
@@ -124,9 +156,41 @@ async function checkLayout(page: Page, width: number) {
 	);
 	expect(head, 'header holds only the bar').toBe(1);
 
+	await checkToolbarFits(page);
+}
+
+async function checkToolbarFits(page: Page) {
+	const spill = await page.locator('.tbhost .toolbar').evaluate((bar) => {
+		const tag = bar.querySelector('.tagbar') as HTMLElement;
+		const r = bar.getBoundingClientRect();
+		const right = r.right - parseFloat(getComputedStyle(bar).paddingRight);
+		const out = [...bar.querySelectorAll<HTMLElement>('.behbar > *')].filter((el) => el.getBoundingClientRect().right > right + 0.5);
+		return { bar: bar.scrollWidth - bar.clientWidth, tag: tag.scrollWidth - tag.clientWidth, out: out.length };
+	});
+	expect(spill, 'toolbar content fits, nothing clipped').toEqual({ bar: 0, tag: 0, out: 0 });
 	const overflow = await page.evaluate(() => document.scrollingElement!.scrollWidth - window.innerWidth);
 	expect(overflow).toBeLessThanOrEqual(1);
 }
+
+const QUICK = ['Assistant', 'User', 'Tools'];
+
+async function checkQuickLabels(page: Page, shown: boolean) {
+	for (const name of QUICK) {
+		const btn = page.locator('.tbhost [data-journey="quick"]', { has: page.locator('.qlbl', { hasText: name }) });
+		await expect(page.getByRole('button', { name, exact: true }).and(btn)).toBeVisible();
+		await expect(btn.locator('svg[data-tsu="Icon"]')).toBeVisible();
+		if (shown) await expect(btn.locator('.qlbl')).toBeVisible();
+		else await expect(btn.locator('.qlbl')).toBeHidden();
+	}
+	const square = await page.locator('.tbhost [data-journey="quick"]').evaluateAll((els) =>
+		els.map((el) => Math.round(el.getBoundingClientRect().width))
+	);
+	if (!shown) expect(square, 'icon-only toggles stay square').toEqual([24, 24, 24]);
+	else for (const w of square) expect(w).toBeGreaterThan(24);
+}
+
+const panelButtons = (page: Page) =>
+	page.locator('.tbhost .behbar > :is([data-journey="terminal"], [data-journey="plugin"])');
 
 async function shoot(page: Page, file: string, below?: string) {
 	const head = (await page.locator('[data-journey="header"]').boundingBox())!;
@@ -196,6 +260,7 @@ for (const viewport of [
 		await expect(pill.getByTestId('provider-pill-model')).toHaveCount(0);
 		await expect(page.locator('[data-journey="header"] .tsub')).toContainText('workbench');
 		await checkQuickToggles(page);
+		await checkQuickLabels(page, false);
 		await checkLayout(page, w);
 		await shoot(page, `drawer-header-${w}.png`);
 	});
@@ -244,6 +309,7 @@ test('1280px: header and toolbar are one row each, the pill spelled out', async 
 	await expect(pill.getByTestId('provider-pill-context')).toHaveText('28%');
 	await expect(pill.getByTestId('provider-pill-cost')).toHaveText('Σ30.2M');
 	await checkQuickToggles(page);
+	await checkQuickLabels(page, true);
 	await expect(page.locator('[data-journey="header"] .tsub')).toContainText('feature/a-really-long');
 	await shoot(page, 'drawer-header-1280.png');
 
@@ -292,6 +358,73 @@ for (const viewport of [
 		});
 		expect(spill.scroll, 'nothing in the popover scrolls sideways').toEqual([]);
 		expect(spill.out, 'nothing sticks out of the popover').toEqual([]);
-		await page.screenshot({ path: `../.qa/hscroll/popover-model-edit-${viewport.width}.png` });
+		await page.screenshot({ path: test.info().outputPath(`popover-model-edit-${viewport.width}.png`) });
+	});
+}
+
+test('a wide drawer labels every toolbar control', async ({ page }) => {
+	await open(page, { width: 1920, height: 900 }, PANELS, { plugins: ['yubisashi'], drawer: 1600 });
+	await expect(panelButtons(page)).toHaveCount(2);
+	const host = await page.locator('.tbhost').evaluate((el) => el.clientWidth);
+	expect(host, 'drawer width').toBeGreaterThan(1300);
+	await checkQuickLabels(page, true);
+	for (const b of await panelButtons(page).all()) await expect(b.locator('.plbl')).toBeVisible();
+	await expect(page.locator('.tbhost .autolbl')).toBeVisible();
+	await expect(page.locator('.tbhost [data-journey="filter-menu"] .wide')).toBeVisible();
+	await expect(page.locator('.tbhost [data-journey="session-context"] .wide')).toBeVisible();
+	await checkToolbarFits(page);
+	await shoot(page, 'drawer-toolbar-wide.png');
+});
+
+for (const viewport of [
+	{ width: 360, height: 800 },
+	{ width: 390, height: 844 },
+	{ width: 1280, height: 900 }
+]) {
+	const w = viewport.width;
+	const wide = w >= 1280;
+
+	test(`${w}px: two panels are two toggles and no Panels menu`, async ({ page }) => {
+		await open(page, viewport, PANELS, { plugins: ['yubisashi'] });
+		const buttons = panelButtons(page);
+		await expect(buttons).toHaveCount(2);
+		await expect(page.locator('.tbhost [data-journey="panels"]')).toHaveCount(0);
+		const term = page.getByRole('button', { name: 'Terminal', exact: true });
+		const plug = page.getByRole('button', { name: 'yubisashi', exact: true });
+		await expect(term).toHaveAttribute('data-journey', 'terminal');
+		await expect(plug).toHaveAttribute('data-plugin', 'yubisashi');
+		for (const b of [term, plug]) {
+			await expect(b).toBeVisible();
+			await expect(b.locator('svg[data-tsu="Icon"]')).toBeVisible();
+			if (wide) await expect(b.locator('.plbl')).toBeVisible();
+			else await expect(b.locator('.plbl')).toBeHidden();
+		}
+		await checkQuickLabels(page, wide);
+		await checkToolbarFits(page);
+		await shoot(page, `drawer-toolbar-2-panels-${w}.png`);
+		await expect(term).toHaveAttribute('aria-pressed', 'false');
+		await term.click();
+		await expect(term).toHaveAttribute('aria-pressed', 'true');
+		await term.click();
+		await expect(term).toHaveAttribute('aria-pressed', 'false');
+	});
+
+	test(`${w}px: three panels are two toggles plus a Panels menu with the third`, async ({ page }) => {
+		await open(page, viewport, PANELS, { plugins: ['yubisashi', 'ghreview'] });
+		const buttons = panelButtons(page);
+		await expect(buttons).toHaveCount(2);
+		await expect(buttons.nth(0)).toHaveAttribute('data-journey', 'terminal');
+		await expect(buttons.nth(1)).toHaveAttribute('data-plugin', 'yubisashi');
+		await expect(page.locator('.tbhost [data-plugin="ghreview"]')).toHaveCount(0);
+		await checkQuickLabels(page, wide);
+		await checkToolbarFits(page);
+		await shoot(page, `drawer-toolbar-3-panels-${w}.png`);
+		const menu = page.locator('.tbhost [data-journey="panels"]');
+		await expect(menu).toBeVisible();
+		await menu.click();
+		const third = page.getByRole('menuitemcheckbox', { name: 'ghreview' });
+		await expect(third).toBeVisible();
+		await expect(third).toHaveAttribute('data-plugin', 'ghreview');
+		await expect(page.getByRole('menuitemcheckbox')).toHaveCount(1);
 	});
 }

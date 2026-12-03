@@ -27,3 +27,11 @@ export function panelItems(terminal: TerminalPanel | null, plugins: PluginButton
 		}))
 	];
 }
+
+/** The first `inline` panels ride the bar as their own toggles; a Panels menu
+ *  holds the rest only once there are more than that. */
+export function splitPanels(items: MenuItem[], inline = 2): { buttons: MenuItem[]; menu: MenuItem[] } {
+	return items.length > inline
+		? { buttons: items.slice(0, inline), menu: items.slice(inline) }
+		: { buttons: items, menu: [] };
+}

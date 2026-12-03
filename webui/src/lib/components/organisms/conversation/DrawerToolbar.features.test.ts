@@ -56,7 +56,7 @@ async function render() {
 }
 
 const autoApprove = (bar: HTMLElement) => bar.querySelector('[data-journey="auto-approve"]');
-const panels = (bar: HTMLElement) => bar.querySelector('[data-journey="panels"]');
+const panels = (bar: HTMLElement) => bar.querySelector('[data-journey="terminal"], [data-journey="plugin"]');
 const context = (bar: HTMLElement) => bar.querySelector('[data-journey="session-context"]');
 
 describe('conversation toolbar feature gates', () => {
@@ -74,12 +74,12 @@ describe('conversation toolbar feature gates', () => {
 		expect(autoApprove(await render())).toBeNull();
 	});
 
-	it('gates the terminal and plugin rows of the Panels menu on their features', () => {
+	it('gates the terminal and plugin panels on their features', () => {
 		expect(toolbarSource).toContain("ontoggleTerminal && hasFeature('terminal') ? { open: terminalOpen, toggle: ontoggleTerminal } : null");
 		expect(toolbarSource).toContain("hasFeature('plugins') ? plugins : []");
 	});
 
-	it('drops the Panels menu once both terminal and plugins are off', async () => {
+	it('drops the panel toggles once both terminal and plugins are off', async () => {
 		off('terminal', 'plugins');
 		expect(panels(await render())).toBeNull();
 	});

@@ -6,7 +6,7 @@ import toolbarSource from './DrawerToolbar.svelte?raw';
 import lineSource from './LineActions.svelte?raw';
 import headerSource from './DrawerHeader.svelte?raw';
 import { allFilter } from './filters';
-import { panelItems } from './toolbarPanels';
+import { panelItems, splitPanels } from './toolbarPanels';
 import type { ViewOpts } from './types';
 import type { MessagePin } from '@bindings/MessagePin';
 
@@ -88,7 +88,7 @@ describe('popover triggers match their sibling toggles', () => {
 });
 
 describe('quick filter toggles', () => {
-	it('are three compact icon toggles tinted with their role colour', async () => {
+	it('are three icon toggles with their label, tinted with their role colour', async () => {
 		expect(toolbarSource).toContain("assistant: 'var(--role-assistant)'");
 		expect(toolbarSource).toContain("user: 'var(--role-user)'");
 		expect(toolbarSource).toContain("tools: 'var(--role-tool)'");
@@ -99,10 +99,11 @@ describe('quick filter toggles', () => {
 		expect(quick.map((q) => q.getAttribute('aria-label'))).toEqual(['Assistant', 'User', 'Tools']);
 		for (const q of quick) {
 			expect(q.tagName).toBe('BUTTON');
-			expect(q.textContent?.trim(), q.getAttribute('aria-label') ?? '').toBe('');
+			expect(q.querySelector('.qlbl')?.textContent).toBe(q.getAttribute('aria-label'));
 			expect(q.querySelector('svg[data-tsu="Icon"]')).not.toBeNull();
 			expect(q.getAttribute('style')).toContain('--accent: var(--role-');
-			expect(q.getAttribute('style')).toContain('width: var(--bar-ctl-h)');
+			expect(q.getAttribute('style')).toContain('min-width: var(--bar-ctl-h)');
+			expect(q.getAttribute('style')).toContain('padding-inline: var(--quick-px)');
 			expect(q.classList.contains('pill')).toBe(false);
 		}
 		expect(quick.map((q) => q.getAttribute('aria-pressed'))).toEqual(['true', 'false', 'true']);
@@ -183,21 +184,52 @@ describe('pin glyph', () => {
 	});
 });
 
-describe('panels menu', () => {
+describe('panel toggles', () => {
 	const demo = { id: 'demo', label: 'yubisashi', icon: 'eye' as const, open: false, onselect: vi.fn() };
+	const plugin = (id: string, open = false) => ({ id, label: id, icon: 'eye' as const, open, onselect: vi.fn() });
+	const rowButtons = (bar: HTMLElement) =>
+		[...bar.querySelectorAll<HTMLElement>('.behbar > [data-journey="terminal"], .behbar > [data-journey="plugin"]')];
 
-	it('is absent with no terminal handler and no plugin', async () => {
+	it('are absent with no terminal handler and no plugin', async () => {
 		const bar = await render({});
 		expect(bar.querySelector('[data-journey="panels"]')).toBeNull();
 		expect(bar.querySelector('[data-journey="terminal"]')).toBeNull();
 	});
 
-	it('replaces the inline terminal and plugin toggles with one labelled trigger', async () => {
-		const bar = await render({ ontoggleTerminal: vi.fn(), plugins: [demo] });
+	it('give the terminal and one plugin a labelled toggle each and no Panels menu', async () => {
+		const toggle = vi.fn();
+		const onselect = vi.fn();
+		const bar = await render({ ontoggleTerminal: toggle, terminalOpen: true, plugins: [{ ...demo, onselect }] });
+		expect(bar.querySelector('[data-journey="panels"]')).toBeNull();
+		const [term, plug] = rowButtons(bar);
+		expect(rowButtons(bar)).toHaveLength(2);
+		expect(term.tagName).toBe('BUTTON');
+		expect(term.getAttribute('aria-label')).toBe('Terminal');
+		expect(term.querySelector('.plbl')?.textContent).toBe('Terminal');
+		expect(term.querySelector('svg[data-tsu="Icon"]')).not.toBeNull();
+		expect(term.getAttribute('aria-pressed')).toBe('true');
+		expect(term.getAttribute('title')).toBe("Read-only live view of the session's terminal");
+		expect(plug.getAttribute('data-plugin')).toBe('demo');
+		expect(plug.getAttribute('aria-label')).toBe('yubisashi');
+		expect(plug.querySelector('.plbl')?.textContent).toBe('yubisashi');
+		expect(plug.getAttribute('aria-pressed')).toBe('false');
+		for (const b of [term, plug]) expect(b.getAttribute('style')).toContain('padding-inline: var(--panel-px)');
+		term.click();
+		plug.click();
+		expect(toggle).toHaveBeenCalledOnce();
+		expect(onselect).toHaveBeenCalledOnce();
+		expect(bar.classList.contains('spill')).toBe(false);
+	});
+
+	it('keep the first two on the bar and put the rest in the Panels menu from three on', async () => {
+		const bar = await render({ ontoggleTerminal: vi.fn(), plugins: [plugin('a'), plugin('b', true)] });
+		expect(rowButtons(bar).map((b) => b.getAttribute('aria-label'))).toEqual(['Terminal', 'a']);
 		const trigger = bar.querySelector('.behbar [data-journey="panels"]') as HTMLElement;
 		expect(trigger).not.toBeNull();
 		expect(trigger.querySelector('.wide')?.textContent).toBe('Panels');
-		expect(bar.querySelector('.behbar > [data-journey="terminal"], .behbar > [data-journey="plugin"]')).toBeNull();
+		expect(trigger.classList.contains('on')).toBe(true);
+		expect(bar.querySelector('[data-plugin="b"]')).toBeNull();
+		expect(bar.classList.contains('spill')).toBe(true);
 	});
 
 	it('lists the terminal first, then each plugin pane, pressed while open', () => {
@@ -216,6 +248,29 @@ describe('panels menu', () => {
 	it('drops the terminal row without a terminal', () => {
 		expect(panelItems(null, [demo]).map((i) => i.label)).toEqual(['yubisashi']);
 		expect(panelItems(null, [])).toEqual([]);
+	});
+
+	describe('splitPanels', () => {
+		const items = (n: number) => panelItems(null, Array.from({ length: n }, (_, i) => plugin(`p${i}`)));
+		const labels = (xs: { label: string }[]) => xs.map((x) => x.label);
+
+		it.each([
+			[0, [], []],
+			[1, ['p0'], []],
+			[2, ['p0', 'p1'], []],
+			[3, ['p0', 'p1'], ['p2']],
+			[4, ['p0', 'p1'], ['p2', 'p3']]
+		])('%i panels', (n, buttons, menu) => {
+			const split = splitPanels(items(n));
+			expect(labels(split.buttons)).toEqual(buttons);
+			expect(labels(split.menu)).toEqual(menu);
+		});
+
+		it('keeps each item as built, attrs and handler included', () => {
+			const all = items(3);
+			const split = splitPanels(all);
+			expect([...split.buttons, ...split.menu]).toEqual(all);
+		});
 	});
 });
 
@@ -258,7 +313,7 @@ describe('drawer toolbar sizing', () => {
 
 	it('switches form on the bar width, not the viewport', () => {
 		expect(css).toContain('container: drawer-toolbar / inline-size');
-		expect(css).toContain('@container drawer-toolbar (max-width: 1000px)');
+		expect(css).toContain('@container drawer-toolbar (max-width: 1260px)');
 		expect(css).not.toContain('@media');
 	});
 
@@ -290,21 +345,31 @@ describe('drawer toolbar sizing', () => {
 	it('gives every chip and trigger the same box construction', () => {
 		const toggles = toolbarSource.match(/<Toggle\b[\s\S]*?>/g) ?? [];
 		expect(toggles.length).toBeGreaterThanOrEqual(1);
-		for (const t of toggles) expect(t, t.slice(0, 60)).toMatch(/\$\{(CTL|SQUARE)\}|style=\{CTL\}/);
-		expect(toolbarSource).toMatch(/const SQUARE = `\$\{CTL\};/);
+		for (const t of toggles) expect(t, t.slice(0, 60)).toMatch(/\$\{QUICK\}|style=\{PANEL\}/);
+		for (const c of ['QUICK', 'PANEL', 'CHIP']) expect(toolbarSource).toMatch(new RegExp(`const ${c} = \`\\$\\{CTL\\};`));
 		const triggers = toolbarSource.match(/<Popover[\s\S]*?>/g) ?? [];
 		expect(triggers.length).toBe(2);
 		for (const p of triggers) expect(p).toContain('variant="toggle"');
-		for (const p of triggers) expect(p).toContain('style={CTL}');
+		for (const p of triggers) expect(p).toMatch(/style=\{(CTL|CHIP)\}/);
 		const panels = toolbarSource.slice(toolbarSource.indexOf('<Menu'), toolbarSource.indexOf('</Menu>'));
 		expect(panels).toContain('variant="toggle"');
-		expect(panels).toContain('style={CTL}');
+		expect(panels).toContain('style={CHIP}');
 	});
 
-	it('stays one row on a phone and hides the auto-approve text first', () => {
+	it('stays one row and drops the labels step by step as the bar narrows', () => {
 		expect(css).not.toContain('flex-wrap: wrap');
-		const tiny = css.slice(css.indexOf('@container drawer-toolbar (max-width: 25rem)'));
-		expect(tiny.slice(0, tiny.indexOf('\n\t}\n'))).toMatch(/\.autolbl \{\s*display: none;/);
+		const block = (q: string) => {
+			const at = css.indexOf(`@container drawer-toolbar (max-width: ${q})`);
+			expect(at, q).toBeGreaterThan(-1);
+			return css.slice(at, css.indexOf('\n\t}\n', at));
+		};
+		expect(block('870px')).toMatch(/\.plbl \{\s*display: none;/);
+		expect(block('905px')).toMatch(/\.spill \.plbl \{\s*display: none;/);
+		expect(block('745px')).toMatch(/\.autolbl \{\s*display: none;/);
+		expect(block('570px')).toMatch(/\.qlbl \{\s*display: none;/);
+		expect(block('570px')).toContain('--quick-px: 0');
+		expect(block('605px')).toMatch(/\.spill \.qlbl \{\s*display: none;/);
+		expect(block('420px')).toMatch(/\.cnt \{\s*display: none;/);
 	});
 
 	it('toggles auto-approve from its visible label too', async () => {
@@ -349,14 +414,16 @@ describe('plugin pane toggles', () => {
 		onselect
 	});
 
-	it('open the Panels menu instead of riding the bar', async () => {
+	it('ride the bar as their own toggle', async () => {
 		const bar = await render({ plugins: [plugin(false)] });
-		expect(bar.querySelector('[data-journey="panels"]')).not.toBeNull();
-		expect(bar.querySelector('.behbar > [data-journey="plugin"]')).toBeNull();
+		expect(bar.querySelector('[data-journey="panels"]')).toBeNull();
+		expect(bar.querySelector('.behbar > [data-journey="plugin"][data-plugin="demo"]')).not.toBeNull();
 	});
 
-	it('read as pressed while the pane is open', () => {
+	it('read as pressed while the pane is open', async () => {
 		expect(panelItems(null, [plugin(true)])[0].pressed).toBe(true);
+		const bar = await render({ plugins: [plugin(true)] });
+		expect(bar.querySelector('[data-plugin="demo"]')?.getAttribute('aria-pressed')).toBe('true');
 	});
 
 	// The header does import `#lib/plugins/*` for the per-session issue slot, so
