@@ -99,7 +99,8 @@ describe('provider pill', () => {
 			expect(pill, k).toContain(`m.drawer_details_${k}()`);
 		expect(pill).toContain('{@render costText()}');
 		expect(pill).toContain('{#if calls > 0}');
-		const snippet = markup.slice(markup.indexOf('{#snippet modelMeta'), markup.indexOf('{#snippet modelMeta') + 2000);
+		const start = markup.indexOf('{#snippet modelMeta');
+		const snippet = markup.slice(start, markup.indexOf('{/snippet}', start));
 		expect(snippet).toContain('<ModelPicker');
 		expect(snippet).toContain('onclick={applyModelChange}');
 		expect(snippet).toContain('onclick={() => (modelEditing = false)}');

@@ -170,17 +170,17 @@
 	{#if canSetModel && !archived}
 		{#if modelEditing}
 			<span class="model-edit">
-				<Badge class="row" style="gap:var(--sp-1);padding:0.05rem var(--sp-1)">
+				<Badge class="row" style="gap:var(--sp-1);padding:0.05rem var(--sp-1);flex:1 1 auto;min-width:0;max-width:100%">
 					<ModelPicker
 						id="drawer-details-model"
 						compact
 						variant="embedded"
-						width="auto"
+						width="full"
 						bind:value={pendingModel}
 						options={codexModelOptions}
 						aria-label={m.drawer_model_aria()}
 					/>
-					<CodexModelsRefresh machineId={session.machine_id} size={14} />
+					<span class="keep"><CodexModelsRefresh machineId={session.machine_id} size={14} /></span>
 					<Select
 						variant="embedded"
 						width="auto"
@@ -191,8 +191,10 @@
 					>
 						{#each codexEffortOptions as e (e)}<option value={e}>{e || m.drawer_default_effort()}</option>{/each}
 					</Select>
-					<IconButton chip variant="default" icon="check" label={m.common_apply()} onclick={applyModelChange} />
-					<IconButton chip variant="default" icon="x" label={m.common_cancel()} onclick={() => (modelEditing = false)} />
+					<span class="keep">
+						<IconButton chip variant="default" icon="check" label={m.common_apply()} onclick={applyModelChange} />
+						<IconButton chip variant="default" icon="x" label={m.common_cancel()} onclick={() => (modelEditing = false)} />
+					</span>
 				</Badge>
 			</span>
 		{:else}
@@ -238,7 +240,7 @@
 	data-journey="head-details"
 >
 	<div class="metapop">
-		<div class="mp-row mp-model">
+		<div class="mp-row mp-model" class:editing={modelEditing && canSetModel && !archived}>
 			<span class="mp-key"><Text size="xs" tone="faint">{m.drawer_details_model()}</Text></span>
 			<span class="mp-val" data-testid="details-model">
 				<span class="mp-brand"
@@ -370,6 +372,17 @@
 	}
 	.mp-key {
 		min-width: 0;
+	}
+	.mp-model.editing {
+		flex-wrap: wrap;
+	}
+	.mp-model.editing .mp-val {
+		flex: 1 1 100%;
+	}
+	.keep {
+		display: inline-flex;
+		flex: none;
+		gap: var(--sp-1);
 	}
 	.mp-num {
 		justify-self: end;

@@ -34,7 +34,10 @@ const fresh = {
 	token_usage: { tokens_in: 12, tokens_out: 4_000, cost_usd: 0, cache_read_tokens: 26_000, cache_creation_tokens: 4_000 }
 };
 
-const SESSIONS = [stress, ...Array.from({ length: 5 }, (_, i) => session(i + 1)), fresh];
+const CODEX = 'codex model editor session';
+const codex = { ...session(7), name: CODEX, adapter_id: 'codex', model: 'gpt-6.2-sol', effort: 'medium' };
+
+const SESSIONS = [stress, ...Array.from({ length: 5 }, (_, i) => session(i + 1)), fresh, codex];
 
 type Box = { x: number; y: number; width: number; height: number };
 
@@ -257,3 +260,38 @@ test('1280px: header and toolbar are one row each, the pill spelled out', async 
 	await checkPanel(page, 1280);
 	await shoot(page, 'drawer-header-1280-details.png', '[data-journey="head-details"] + [popover]');
 });
+
+for (const viewport of [
+	{ width: 360, height: 800 },
+	{ width: 390, height: 844 },
+	{ width: 1280, height: 900 }
+]) {
+	test(`${viewport.width}px: a long model option never scrolls the popover sideways`, async ({ page }) => {
+		await open(page, viewport, CODEX);
+		await page.locator('[data-journey="head-details"]').click();
+		const panel = page.locator('[data-journey="head-details"] + [popover]');
+		await expect(panel).toBeVisible();
+		await panel.getByTestId('details-model').getByRole('button').first().click();
+		const picker = panel.locator('#drawer-details-model');
+		await expect(picker).toBeVisible();
+		await picker.evaluate((el) => {
+			const select = el instanceof HTMLSelectElement ? el : el.querySelector('select');
+			if (!select) throw new Error('no select');
+			const o = new Option('GPT-6.2-Sol — needs codex ≥ 0.166.0, catalog is 0.150.0', 'gpt-6.2-sol-long');
+			select.add(o);
+			select.value = o.value;
+			select.dispatchEvent(new Event('change', { bubbles: true }));
+		});
+		const spill = await panel.evaluate((el) => {
+			const bad = [el, ...el.querySelectorAll<HTMLElement>('*')].filter(
+				(n) => n.scrollWidth - n.clientWidth > 1 && ['auto', 'scroll'].includes(getComputedStyle(n).overflowX)
+			);
+			const r = el.getBoundingClientRect();
+			const out = [...el.querySelectorAll<HTMLElement>('*')].filter((n) => n.getBoundingClientRect().right > r.right + 1);
+			return { scroll: bad.map((n) => n.className.toString()), out: out.map((n) => n.className.toString()) };
+		});
+		expect(spill.scroll, 'nothing in the popover scrolls sideways').toEqual([]);
+		expect(spill.out, 'nothing sticks out of the popover').toEqual([]);
+		await page.screenshot({ path: `../.qa/hscroll/popover-model-edit-${viewport.width}.png` });
+	});
+}
