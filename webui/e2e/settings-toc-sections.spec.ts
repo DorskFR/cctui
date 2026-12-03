@@ -22,7 +22,7 @@ test('the section links show which section is current and follow clicks and scro
 	expect(bar).not.toBe('rgba(0, 0, 0, 0)');
 	await expect(sub(page, 'theme')).toBeInViewport();
 	await expect(page.locator('[data-journey="settings-nav"][data-journey-key="appearance"]')).toBeInViewport();
-	await page.screenshot({ path: '../.qa/settings-toc/after-display-click.png' });
+	await page.screenshot({ path: test.info().outputPath('after-display-click.png') });
 
 	await theme.click();
 	await expect(theme).toHaveAttribute('aria-current', 'location');
