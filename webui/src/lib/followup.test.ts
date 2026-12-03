@@ -398,6 +398,12 @@ describe('launchFollowup', () => {
 		expect(refused).toEqual({ status: 'failed', error: 'spawn refused', instruction: 'keep me' });
 	});
 
+	it('a follow-up the server queued for an offline machine is queued, not failed', async () => {
+		const queued = response({ state: 'queued', queued_session_id: 'q-1' });
+		const out = await launchFollowup('src', 'keep me', 'cold', async () => queued);
+		expect(out).toEqual({ status: 'queued', followup: queued });
+	});
+
 	it('a 409 reports the follow-up in progress', async () => {
 		const err = Object.assign(new Error('a follow-up of this session is in progress'), { status: 409 });
 		const out = await launchFollowup('src', 'x', 'cold', async () => Promise.reject(err));

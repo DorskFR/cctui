@@ -36,6 +36,7 @@ mod followup {
 mod followup_op {
     pub use cctui_server_sessions::followup_op::*;
 
+    mod queued_tests;
     mod tests;
 }
 

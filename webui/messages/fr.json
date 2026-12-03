@@ -2815,6 +2815,8 @@
 	"composer_followup_modal_title": "Le cache est froid — Envoyer ouvre une session de suite à partir de cette conversation",
 	"composer_followup_launching": "Démarrage de la suite…",
 	"composer_followup_auto_offer": "Le cache est froid — Envoyer démarre une suite et archive cette session.",
+	"composer_followup_machine_offline": "{machine} est hors ligne — Envoyer met la suite en file jusqu’à sa reconnexion",
+	"composer_followup_queued_toast": "Suite en file jusqu’à la reconnexion de {machine}",
 	"composer_followup_send_here_link": "Envoyer ici quand même",
 	"composer_followup_options": "Suite avec options…",
 	"composer_send_here": "Envoyer ici (reconstruit le cache)",

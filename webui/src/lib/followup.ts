@@ -201,10 +201,12 @@ export function showColdOffer(setting: FollowupWhenCold, cold: boolean, dismisse
 	return cold && !dismissed && setting !== 'off';
 }
 
-/** What `POST /sessions/{id}/followup` made of a launch. `failed` hands the
- *  instruction back so the composer can restore it. */
+/** What `POST /sessions/{id}/followup` made of a launch. `queued` waits for
+ *  the machine's daemon to reconnect. `failed` hands the instruction back so
+ *  the composer can restore it. */
 export type FollowupLaunch =
 	| { status: 'accepted'; followup: FollowupResponse }
+	| { status: 'queued'; followup: FollowupResponse }
 	| { status: 'in_progress'; error: unknown }
 	| { status: 'failed'; error: unknown; instruction: string };
 
@@ -233,6 +235,7 @@ export async function launchFollowup(
 			() => post(sourceId, body)
 		);
 		if (followup.state === 'failed') return { status: 'failed', error: followup.error, instruction };
+		if (followup.state === 'queued') return { status: 'queued', followup };
 		return { status: 'accepted', followup };
 	} catch (error) {
 		if ((error as { status?: unknown } | null)?.status === 409) return { status: 'in_progress', error };

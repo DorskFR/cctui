@@ -12,16 +12,16 @@ use super::{BUSY, Begun, NOT_REGISTERED, NewOp, PINNED, begin, load, op_by_key, 
 use crate::state::AppState;
 use cctui_server_kernel::auth::AuthContext;
 
-struct Fixture {
-    state: AppState,
-    pool: PgPool,
-    user: Uuid,
-    machine: Uuid,
-    ctx: AuthContext,
-    source: String,
+pub(super) struct Fixture {
+    pub(super) state: AppState,
+    pub(super) pool: PgPool,
+    pub(super) user: Uuid,
+    pub(super) machine: Uuid,
+    pub(super) ctx: AuthContext,
+    pub(super) source: String,
 }
 
-async fn fixture(name: &str) -> Option<Fixture> {
+pub(super) async fn fixture(name: &str) -> Option<Fixture> {
     let url = cctui_server_kernel::test_support::db_url(name)?;
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(4)
@@ -54,28 +54,32 @@ async fn fixture(name: &str) -> Option<Fixture> {
     })
 }
 
-async fn session(pool: &PgPool, user: Uuid, machine: Uuid) -> String {
+pub(super) async fn session(pool: &PgPool, user: Uuid, machine: Uuid) -> String {
     let id = Uuid::new_v4().to_string();
+    session_with_id(pool, &id, user, machine).await;
+    id
+}
+
+pub(super) async fn session_with_id(pool: &PgPool, id: &str, user: Uuid, machine: Uuid) {
     sqlx::query(
         "INSERT INTO sessions (id, machine_id, machine_uuid, user_id, working_dir, status, \
          adapter_id) VALUES ($1, $2, $3, $4, '/w', 'active', 'claude-code')",
     )
-    .bind(&id)
+    .bind(id)
     .bind(machine.to_string())
     .bind(machine)
     .bind(user)
     .execute(pool)
     .await
     .unwrap();
-    id
 }
 
-async fn cleanup(f: &Fixture) {
+pub(super) async fn cleanup(f: &Fixture) {
     sqlx::query("DELETE FROM sessions WHERE user_id = $1").bind(f.user).execute(&f.pool).await.ok();
     sqlx::query("DELETE FROM users WHERE id = $1").bind(f.user).execute(&f.pool).await.ok();
 }
 
-fn request(key: &str, instruction: &str) -> FollowupRequest {
+pub(super) fn request(key: &str, instruction: &str) -> FollowupRequest {
     FollowupRequest {
         instruction: instruction.to_owned(),
         reason: FollowupReason::Cold,
@@ -111,7 +115,7 @@ async fn launched_to(f: &Fixture, op: &super::Op) -> String {
     to
 }
 
-async fn status(pool: &PgPool, id: &str) -> String {
+pub(super) async fn status(pool: &PgPool, id: &str) -> String {
     sqlx::query_scalar("SELECT status FROM sessions WHERE id = $1")
         .bind(id)
         .fetch_one(pool)
@@ -119,7 +123,7 @@ async fn status(pool: &PgPool, id: &str) -> String {
         .unwrap()
 }
 
-async fn launches(pool: &PgPool, machine: Uuid) -> i64 {
+pub(super) async fn launches(pool: &PgPool, machine: Uuid) -> i64 {
     sqlx::query_scalar("SELECT count(*) FROM machine_launches WHERE machine_id = $1")
         .bind(machine)
         .fetch_one(pool)
@@ -127,7 +131,7 @@ async fn launches(pool: &PgPool, machine: Uuid) -> i64 {
         .unwrap()
 }
 
-fn followup_events(rx: &mut Receiver<ServerFrame>) -> Vec<ServerEvent> {
+pub(super) fn followup_events(rx: &mut Receiver<ServerFrame>) -> Vec<ServerEvent> {
     let mut out = Vec::new();
     while let Ok(frame) = rx.try_recv() {
         if matches!(
@@ -324,10 +328,11 @@ async fn archive_failure_still_keeps_the_followup() {
 async fn spawn_failure_keeps_the_source_and_reports_failed() {
     let Some(f) = fixture("followup_op_spawn_failure").await else { return };
     let mut rx = f.state.bus.subscribe_server();
+    let auto = FollowupRequest { reason: FollowupReason::Auto, ..request("k1", "fix it") };
 
-    let sent = start(&f.state, &f.ctx, &f.source, &request("k1", "fix it")).await;
+    let sent = start(&f.state, &f.ctx, &f.source, &auto).await;
 
-    assert!(sent.is_err(), "no daemon: the spawn is refused at once");
+    assert!(sent.is_err(), "no daemon: an automatic follow-up is refused at once");
     let op = op_by_key(&f.pool, &f.source, "k1").await.unwrap().unwrap();
     assert_eq!(op.state(), FollowupState::Failed);
     assert!(op.error.is_some());

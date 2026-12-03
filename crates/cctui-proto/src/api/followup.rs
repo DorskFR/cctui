@@ -27,6 +27,7 @@ pub struct FollowupRequest {
 #[serde(rename_all = "snake_case")]
 pub enum FollowupState {
     Pending,
+    Queued,
     Registered,
     Failed,
 }
@@ -36,6 +37,7 @@ impl FollowupState {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Pending => "pending",
+            Self::Queued => "queued",
             Self::Registered => "registered",
             Self::Failed => "failed",
         }
@@ -45,6 +47,7 @@ impl FollowupState {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw {
             "pending" => Some(Self::Pending),
+            "queued" => Some(Self::Queued),
             "registered" => Some(Self::Registered),
             "failed" => Some(Self::Failed),
             _ => None,
@@ -60,6 +63,9 @@ pub struct FollowupResponse {
     pub to: Option<String>,
     pub state: FollowupState,
     pub error: Option<String>,
+    /// The `queued` session row holding the spawn while the follow-up is queued.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_session_id: Option<String>,
 }
 
 #[cfg(test)]
@@ -106,16 +112,41 @@ mod tests {
             to: None,
             state: FollowupState::Pending,
             error: None,
+            queued_session_id: None,
         };
         let json = serde_json::to_value(&res).unwrap();
         assert_eq!(json["state"], "pending");
         assert!(json["to"].is_null() && json["error"].is_null());
+        assert!(json.get("queued_session_id").is_none());
+        assert_eq!(serde_json::from_value::<FollowupResponse>(json).unwrap(), res);
+    }
+
+    #[test]
+    fn a_queued_response_names_its_queued_session() {
+        let res = FollowupResponse {
+            followup_id: Uuid::nil(),
+            from: "a".into(),
+            to: None,
+            state: FollowupState::Queued,
+            error: None,
+            queued_session_id: Some("q".into()),
+        };
+        let json = serde_json::to_value(&res).unwrap();
+        assert_eq!(
+            (json["state"].as_str(), json["queued_session_id"].as_str()),
+            (Some("queued"), Some("q"))
+        );
         assert_eq!(serde_json::from_value::<FollowupResponse>(json).unwrap(), res);
     }
 
     #[test]
     fn states_parse_back_from_their_names() {
-        for s in [FollowupState::Pending, FollowupState::Registered, FollowupState::Failed] {
+        for s in [
+            FollowupState::Pending,
+            FollowupState::Queued,
+            FollowupState::Registered,
+            FollowupState::Failed,
+        ] {
             assert_eq!(FollowupState::parse(s.as_str()), Some(s));
             assert_eq!(serde_json::to_value(s).unwrap(), s.as_str());
         }

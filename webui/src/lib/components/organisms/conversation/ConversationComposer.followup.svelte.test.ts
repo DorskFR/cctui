@@ -7,6 +7,12 @@ import { attachmentStore } from '#lib/attachmentStore.ts';
 import ConversationComposer from './ConversationComposer.svelte';
 
 const postFollowup = vi.hoisted(() => vi.fn());
+const machines = vi.hoisted(() => ({ data: undefined as unknown }));
+const toastInfo = vi.hoisted(() => vi.fn());
+vi.mock('#lib/toast.svelte.ts', async (importOriginal) => {
+	const orig = await importOriginal<typeof import('#lib/toast.svelte.ts')>();
+	return { ...orig, toasts: { ...orig.toasts, info: toastInfo, error: vi.fn() } };
+});
 
 vi.mock('#lib/queries/index.ts', async (importOriginal) => {
 	const orig = await importOriginal<typeof import('#lib/queries/index.ts')>();
@@ -15,6 +21,7 @@ vi.mock('#lib/queries/index.ts', async (importOriginal) => {
 		...orig,
 		endpoints: { ...orig.endpoints, followup: postFollowup },
 		useSessionAttachments: empty,
+		useMachineResources: () => machines,
 		useScheduledMessages: empty,
 		useScheduledActions: () => ({}),
 		useSessions: empty,
@@ -25,6 +32,8 @@ vi.mock('#lib/queries/index.ts', async (importOriginal) => {
 
 const coldSession = {
 	id: 'cccccccc-0000-0000-0000-000000000003',
+	machine_id: 'm1',
+	machine_name: 'workbench',
 	adapter_id: 'claude-code',
 	status: 'active',
 	last_activity_at: new Date(Date.now() - 24 * 3_600_000).toISOString()
@@ -40,6 +49,7 @@ beforeEach(async () => {
 afterEach(() => {
 	if (comp) unmount(comp);
 	comp = null;
+	machines.data = undefined;
 	vi.clearAllMocks();
 	document.body.innerHTML = '';
 });
@@ -48,7 +58,8 @@ const settle = () => new Promise((r) => setTimeout(r, 0));
 
 async function render(
 	onFollowup: (instruction?: string, files?: File[]) => void,
-	stageFiles: (files: File[]) => Promise<{ paths: string[] }> = async () => ({ paths: [] })
+	stageFiles: (files: File[]) => Promise<{ paths: string[] }> = async () => ({ paths: [] }),
+	onfollowupstarted = vi.fn()
 ) {
 	comp = mount(ConversationComposer, {
 		target: document.body,
@@ -61,7 +72,8 @@ async function render(
 			onsend: vi.fn(),
 			stageFiles,
 			onNewFromScript: vi.fn(),
-			onFollowup
+			onFollowup,
+			onfollowupstarted
 		}
 	}) as ReturnType<typeof mount> & Composer;
 	flushSync();
@@ -197,5 +209,43 @@ describe('ConversationComposer failed cold follow-up', () => {
 		expect(box.value).toBe(`${ask}\n\nsomething else`);
 		restore(ask);
 		expect(box.value).toBe(`${ask}\n\nsomething else`);
+	});
+});
+
+describe('ConversationComposer cold follow-up to an offline machine', () => {
+	const machine = (connected: boolean) => [
+		{ machine_id: 'm1', name: 'workbench', display_name: null, liveness: connected ? 'online' : 'offline', connected }
+	];
+	const notice = () => document.querySelector('[data-testid="machine-offline"]');
+
+	it('says before Send that the machine is offline', async () => {
+		machines.data = machine(false);
+		await render(vi.fn());
+		expect(notice()?.textContent).toContain('workbench is offline — Send queues the follow-up until it reconnects');
+	});
+
+	it('says nothing for a connected machine', async () => {
+		machines.data = machine(true);
+		await render(vi.fn());
+		expect(notice()).toBeNull();
+	});
+
+	it('a queued follow-up clears the box, toasts and waits for no session', async () => {
+		machines.data = machine(false);
+		postFollowup.mockResolvedValue({
+			followup_id: 'f1',
+			from: coldSession.id,
+			to: null,
+			state: 'queued',
+			error: null,
+			queued_session_id: 'q1'
+		});
+		const started = vi.fn();
+		const box = await render(vi.fn(), undefined, started);
+		launch(box);
+		await vi.waitFor(() => expect(toastInfo).toHaveBeenCalledWith('Follow-up queued until workbench reconnects'));
+		flushSync();
+		expect(box.value).toBe('');
+		expect(started).not.toHaveBeenCalled();
 	});
 });
