@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it } from 'vitest';
-import { mount, unmount } from 'svelte';
+import { flushSync, mount, unmount } from 'svelte';
+import type { SessionOutcome } from '@bindings/SessionOutcome';
 import ActivityBanner from './ActivityBanner.svelte';
 import type { ConversationStream } from './stream.svelte';
 
@@ -30,7 +31,12 @@ const stream = (over: Partial<ConversationStream> = {}) =>
 const render = (
 	s: ConversationStream,
 	archived = false,
-	extra: { needsInput?: boolean; waitingSince?: number | null } = {}
+	extra: {
+		needsInput?: boolean;
+		waitingSince?: number | null;
+		outcome?: SessionOutcome | null;
+		lines?: { role: string; text?: string; ts: number }[];
+	} = {}
 ) => {
 	comp = mount(ActivityBanner, { target: document.body, props: { stream: s, archived, ...extra } });
 	return document.body;
@@ -167,5 +173,121 @@ describe('ActivityBanner', () => {
 		});
 		expect(document.querySelector('.activity')?.classList.contains('waiting')).toBe(false);
 		expect(text()).toContain('Test passes.');
+	});
+});
+
+const AT = Date.parse('2026-11-16T10:00:00Z');
+const outcome = (over: Partial<SessionOutcome> = {}): SessionOutcome => ({
+	id: 'o-1',
+	session_id: 's-1',
+	status: 'result',
+	headline: 'The passkey code follows the reference service',
+	body: 'The **email templates** are still placeholders.',
+	evidence: ['https://example.test/pull/123', 'src/auth/passkey/templates/'],
+	source: 'tool',
+	created_at: new Date(AT).toISOString(),
+	...over
+});
+const before = [
+	{ role: 'user', text: 'check the passkey code', ts: AT - 60_000 },
+	{ role: 'assistant', text: 'Looked at it.', ts: AT - 1_000 }
+];
+const row = () => document.querySelector('[data-testid="outcome-status"]');
+const panel = () => document.querySelector('[data-testid="outcome-details"]');
+const details = () => row()?.querySelector('button') as HTMLButtonElement;
+const reset = () => {
+	if (comp) unmount(comp);
+	comp = null;
+	document.body.innerHTML = '';
+};
+const noGreen = () => {
+	expect(document.querySelector('.tone-success, .btn-tone-success')).toBeNull();
+	expect(document.body.innerHTML).not.toMatch(/var\(--(ok|success)\)/);
+};
+
+describe('ActivityBanner outcome', () => {
+	it('shows Idle when the session has no outcome', () => {
+		render(stream(), false, { outcome: null, lines: before });
+		expect(row()).toBeNull();
+		expect(text()).toContain('Idle');
+	});
+
+	it('replaces Idle with each status, its label and tone, never green', () => {
+		const cases = [
+			{ status: 'result', label: 'Done', tone: 'neutral' },
+			{ status: 'needs_input', label: 'Needs you', tone: 'warn' },
+			{ status: 'failed', label: 'Failed', tone: 'danger' }
+		] as const;
+		for (const c of cases) {
+			render(stream(), false, { outcome: outcome({ status: c.status }), lines: before });
+			expect(row()?.getAttribute('data-tone')).toBe(c.tone);
+			expect(row()?.textContent).toContain(c.label);
+			expect(row()?.textContent).toContain('·');
+			expect(row()?.textContent).toContain('The passkey code follows the reference service');
+			expect(text()).not.toContain('Idle');
+			expect(document.querySelector('.activity')?.getAttribute('data-journey-key')).toBe('outcome');
+			expect(details().textContent?.trim()).toBe('Details');
+			expect(panel()).toBeNull();
+			noGreen();
+			reset();
+		}
+	});
+
+	it('toggles the details panel above the bar with Details and Hide', () => {
+		render(stream(), false, { outcome: outcome(), lines: before });
+		details().click();
+		flushSync();
+		const p = panel() as HTMLElement;
+		const bar = document.querySelector('.activity') as HTMLElement;
+		expect(p).not.toBeNull();
+		expect(details().getAttribute('aria-expanded')).toBe('true');
+		expect(details().textContent?.trim()).toBe('Hide');
+		expect(p.compareDocumentPosition(bar) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+		expect(p.querySelector('strong')?.textContent).toBe('email templates');
+		const link = p.querySelector('a') as HTMLAnchorElement;
+		expect(link.getAttribute('href')).toBe('https://example.test/pull/123');
+		expect(link.getAttribute('target')).toBe('_blank');
+		expect(p.textContent).toContain('src/auth/passkey/templates/');
+		noGreen();
+		details().click();
+		flushSync();
+		expect(panel()).toBeNull();
+		expect(details().textContent?.trim()).toBe('Details');
+	});
+
+	it('leaves out a body the final reply already carries', () => {
+		const lines = [...before, { role: 'assistant', text: 'Done. The email templates are still placeholders.', ts: AT - 500 }];
+		render(stream(), false, { outcome: outcome(), lines });
+		details().click();
+		flushSync();
+		expect(panel()?.querySelector('[data-testid="outcome-body"]')).toBeNull();
+		expect(panel()?.textContent).toContain('The passkey code follows the reference service');
+	});
+
+	it('shows the live activity while a turn runs', () => {
+		render(stream({ working: true, turnStartedAt: Date.now(), lastAssistantLine: 'Test passes.' }), false, {
+			outcome: outcome(),
+			lines: before
+		});
+		expect(row()).toBeNull();
+		expect(text()).toContain('Test passes.');
+	});
+
+	it('shows the waiting state over the outcome', () => {
+		render(stream(), false, { outcome: outcome({ status: 'needs_input' }), lines: before, needsInput: true });
+		expect(row()).toBeNull();
+		expect(text()).toContain('Waiting for you');
+	});
+
+	it('hides an outcome a newer user message follows, and an inferred one', () => {
+		render(stream(), false, {
+			outcome: outcome(),
+			lines: [...before, { role: 'user', text: 'and the templates?', ts: AT + 5_000 }]
+		});
+		expect(row()).toBeNull();
+		expect(text()).toContain('Idle');
+		reset();
+		render(stream(), false, { outcome: outcome({ source: 'inferred' }), lines: before });
+		expect(row()).toBeNull();
 	});
 });

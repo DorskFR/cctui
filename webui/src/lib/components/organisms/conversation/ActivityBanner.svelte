@@ -1,4 +1,9 @@
 <script lang="ts">
+	import { Button, Icon, Text, type IconName } from '@dorsk/tsumikit';
+	import type { OutcomeStatus } from '@bindings/OutcomeStatus';
+	import type { SessionOutcome } from '@bindings/SessionOutcome';
+	import { outcomeAtTail, outcomeTone } from '#lib/outcome.ts';
+	import OutcomeDetails from './OutcomeDetails.svelte';
 	import { now as clockNow } from '#lib/clock.svelte.ts';
 	import type { ConversationStream } from './stream.svelte';
 	import { formatElapsed } from './activity';
@@ -8,12 +13,16 @@
 		stream,
 		archived = false,
 		needsInput = false,
-		waitingSince = null
+		waitingSince = null,
+		outcome = null,
+		lines = []
 	}: {
 		stream: ConversationStream;
 		archived?: boolean;
 		needsInput?: boolean;
 		waitingSince?: number | null;
+		outcome?: SessionOutcome | null;
+		lines?: readonly { role: string; text?: string; ts: number }[];
 	} = $props();
 
 	// The agent is blocked on the user while an ask/plan/permission is pending —
@@ -23,6 +32,36 @@
 	);
 
 	const waiting = $derived(!active && needsInput);
+
+	const shown = $derived(
+		!active &&
+			!waiting &&
+			!stream.working &&
+			!stream.ask &&
+			!stream.plan &&
+			stream.perms.length === 0 &&
+			!!outcome &&
+			outcome.source !== 'inferred' &&
+			outcomeAtTail(outcome, lines)
+			? outcome
+			: null
+	);
+	const LABEL: Record<OutcomeStatus, () => string> = {
+		result: m.outcome_status_result,
+		needs_input: m.outcome_status_needs_input,
+		failed: m.outcome_status_failed,
+		ended_without_outcome: m.outcome_status_ended_without_outcome
+	};
+	const ICON: Record<OutcomeStatus, IconName> = {
+		result: 'check',
+		needs_input: 'alert-circle',
+		failed: 'x',
+		ended_without_outcome: 'minus'
+	};
+	const tone = $derived(shown ? outcomeTone(shown.status) : 'neutral');
+	let openId = $state<string | null>(null);
+	const detailsOpen = $derived(!!shown && openId === shown.id);
+	const detailsId = $props.id();
 
 	// Ticks only while something is counting, so an idle drawer costs no timer.
 	const now = $derived(
@@ -54,28 +93,49 @@
 </script>
 
 {#if !archived}
+	{#if shown && detailsOpen}
+		<OutcomeDetails outcome={shown} {lines} id={detailsId} />
+	{/if}
 	<div
 		class="activity"
-		class:idle={!active && !waiting}
+		class:idle={!active && !waiting && !shown}
+		class:has-outcome={!!shown}
 		class:waiting
 		role="status"
 		aria-live="polite"
 		data-journey="activity"
-		data-journey-key={active ? 'live' : waiting ? 'waiting' : 'idle'}
+		data-journey-key={active ? 'live' : waiting ? 'waiting' : shown ? 'outcome' : 'idle'}
 	>
-		<div class="row">
-			<span class="dot" class:spin={active} aria-hidden="true"></span>
-			<span class="status" title={active ? status : undefined}>
-				{active ? status : idleLabel}
-			</span>
-			{#if active}
-				<span class="meta">
-					{#if turnElapsed}<span>{turnElapsed}</span>{/if}
-					{#if tokens > 0}<span>↓{stream.turnTokensIn} ↑{stream.turnTokensOut}</span>{/if}
-					{#if progress}<span>{progress.done}/{progress.total}</span>{/if}
+		{#if shown}
+			<div class="row outcome" data-testid="outcome-status" data-tone={tone}>
+				<Icon name={ICON[shown.status]} tone={tone === 'neutral' ? undefined : tone} />
+				<Text weight="semibold" tone={tone === 'neutral' ? 'default' : tone} nowrap>{LABEL[shown.status]()}</Text>
+				<span class="sep" aria-hidden="true">·</span>
+				<Text truncate grow tone="default" title={shown.headline}>{shown.headline}</Text>
+				<Button
+					variant="link"
+					size="sm"
+					aria-expanded={detailsOpen}
+					aria-controls={detailsId}
+					onclick={() => (openId = detailsOpen ? null : (shown?.id ?? null))}
+					>{detailsOpen ? m.outcome_hide() : m.outcome_details()}</Button
+				>
+			</div>
+		{:else}
+			<div class="row">
+				<span class="dot" class:spin={active} aria-hidden="true"></span>
+				<span class="status" title={active ? status : undefined}>
+					{active ? status : idleLabel}
 				</span>
-			{/if}
-		</div>
+				{#if active}
+					<span class="meta">
+						{#if turnElapsed}<span>{turnElapsed}</span>{/if}
+						{#if tokens > 0}<span>↓{stream.turnTokensIn} ↑{stream.turnTokensOut}</span>{/if}
+						{#if progress}<span>{progress.done}/{progress.total}</span>{/if}
+					</span>
+				{/if}
+			</div>
+		{/if}
 		{#if tool && tool.summary}
 			<div class="row sub">
 				<span class="branch" aria-hidden="true">└</span>
@@ -105,6 +165,16 @@
 	}
 	.activity.waiting {
 		color: var(--warn);
+	}
+	.activity.has-outcome {
+		color: var(--text);
+	}
+	.row.outcome {
+		align-items: center;
+	}
+	.sep {
+		flex: none;
+		color: var(--text-faint);
 	}
 	.waiting .dot {
 		background: var(--warn);

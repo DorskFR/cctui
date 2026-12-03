@@ -115,15 +115,9 @@ impl DeclareOutcomeRequest {
     /// An empty headline, or `ended_without_outcome` from anything but the
     /// server's inference.
     pub fn normalized(self) -> Result<Self, String> {
-        let headline: String = self
-            .headline
-            .lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty())
-            .unwrap_or_default()
-            .chars()
-            .take(OUTCOME_HEADLINE_MAX)
-            .collect();
+        let headline = cap_headline(
+            self.headline.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default(),
+        );
         if headline.is_empty() {
             return Err("headline is required and was empty".to_owned());
         }
@@ -180,6 +174,26 @@ impl DeclareOutcomeRequest {
             .unwrap_or_default();
         Self { status, headline, body, evidence, source: OutcomeSource::ResultFile }
     }
+}
+
+/// Cuts an over-long headline at the last word boundary that leaves room for
+/// "…"; a single word longer than that is cut where it must be.
+fn cap_headline(line: &str) -> String {
+    if line.chars().count() <= OUTCOME_HEADLINE_MAX {
+        return line.to_owned();
+    }
+    let keep = OUTCOME_HEADLINE_MAX - 1;
+    let mut chars = line.char_indices().skip(keep);
+    let (end, next) = chars.next().unwrap_or((line.len(), ' '));
+    let prefix = &line[..end];
+    let cut = if next.is_whitespace() {
+        prefix
+    } else {
+        prefix.rfind(char::is_whitespace).map_or(prefix, |i| &prefix[..i])
+    };
+    let cut = cut.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':'));
+    let cut = if cut.is_empty() { prefix } else { cut };
+    format!("{cut}…")
 }
 
 /// A string entry as written; a structured `{ kind, summary, … }` entry by its
@@ -337,8 +351,27 @@ mod tests {
         .normalized()
         .unwrap();
         assert_eq!(req.headline.chars().count(), OUTCOME_HEADLINE_MAX);
+        assert!(req.headline.ends_with("h…"));
         assert!(req.body.is_none());
         assert_eq!(req.evidence, ["a", "b"]);
+    }
+
+    #[test]
+    fn a_long_headline_ends_on_a_word_and_an_ellipsis() {
+        let words = "The real issue is that the 4 passkey email templates are still placeholders, ";
+        let long = words.repeat(4);
+        let capped = cap_headline(&long);
+        assert!(capped.chars().count() <= OUTCOME_HEADLINE_MAX);
+        let kept = capped.strip_suffix('…').unwrap();
+        assert!(long.starts_with(kept));
+        let after = long[kept.len()..].chars().next().unwrap();
+        assert!(after.is_whitespace() || after == ',', "cut mid-word: {capped}");
+        assert!(!kept.ends_with(char::is_whitespace));
+
+        let exact = "é".repeat(OUTCOME_HEADLINE_MAX);
+        assert_eq!(cap_headline(&exact), exact);
+        let boundary = format!("{} tail", "a".repeat(OUTCOME_HEADLINE_MAX - 1));
+        assert_eq!(cap_headline(&boundary), format!("{}…", "a".repeat(OUTCOME_HEADLINE_MAX - 1)));
     }
 
     #[test]

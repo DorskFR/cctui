@@ -3,14 +3,12 @@ import type { SessionListItem } from '@bindings/SessionListItem';
 import type { SessionOutcome } from '@bindings/SessionOutcome';
 import { groupOf } from '../routes/sessions/sessions.logic';
 import {
-	OUTCOME_VIEW_KEY,
 	bodyInLastReply,
 	freshResults,
 	outcomeAtTail,
 	outcomeBucket,
 	outcomeHeadline,
-	outcomeView,
-	setOutcomeView
+	outcomeTone
 } from './outcome';
 
 function outcome(over: Partial<SessionOutcome> = {}): SessionOutcome {
@@ -83,60 +81,12 @@ describe('outcome headline and completion alerts', () => {
 	});
 });
 
-function memoryStorage(): Storage {
-	const map = new Map<string, string>();
-	return {
-		get length() {
-			return map.size;
-		},
-		clear: () => map.clear(),
-		getItem: (k) => map.get(k) ?? null,
-		key: (i) => [...map.keys()][i] ?? null,
-		removeItem: (k) => void map.delete(k),
-		setItem: (k, v) => void map.set(k, v)
-	};
-}
-
-describe('outcome strip view state', () => {
-	it('starts shown', () => {
-		expect(outcomeView('s-1', 'o-1', memoryStorage())).toBe('shown');
-	});
-
-	it('remembers a dismissal per session', () => {
-		const store = memoryStorage();
-		setOutcomeView('s-1', 'o-1', 'dismissed', store);
-		expect(outcomeView('s-1', 'o-1', store)).toBe('dismissed');
-		expect(outcomeView('s-3', 'o-3', store)).toBe('shown');
-	});
-
-	it('reads a record from the expandable strip as shown', () => {
-		const store = memoryStorage();
-		store.setItem(OUTCOME_VIEW_KEY, JSON.stringify({ 's-1': { outcome: 'o-1', view: 'expanded' } }));
-		expect(outcomeView('s-1', 'o-1', store)).toBe('shown');
-	});
-
-	it('shows a newer outcome of a dismissed session again', () => {
-		const store = memoryStorage();
-		setOutcomeView('s-1', 'o-1', 'dismissed', store);
-		expect(outcomeView('s-1', 'o-2', store)).toBe('shown');
-	});
-
-	it('keeps only the newest sessions', () => {
-		const store = memoryStorage();
-		for (let i = 0; i < 205; i++) setOutcomeView(`s-${i}`, 'o', 'dismissed', store);
-		setOutcomeView('s-0', 'o', 'shown', store);
-		const kept = Object.keys(JSON.parse(store.getItem(OUTCOME_VIEW_KEY) ?? '{}'));
-		expect(kept).toHaveLength(200);
-		expect(kept).not.toContain('s-1');
-		expect(kept.at(-1)).toBe('s-0');
-	});
-
-	it('survives a corrupt record', () => {
-		const store = memoryStorage();
-		store.setItem(OUTCOME_VIEW_KEY, '{not json');
-		expect(outcomeView('s-1', 'o-1', store)).toBe('shown');
-		setOutcomeView('s-1', 'o-1', 'dismissed', store);
-		expect(outcomeView('s-1', 'o-1', store)).toBe('dismissed');
+describe('outcomeTone', () => {
+	it('keeps a result neutral and colours only what needs the user', () => {
+		expect(outcomeTone('result')).toBe('neutral');
+		expect(outcomeTone('ended_without_outcome')).toBe('neutral');
+		expect(outcomeTone('needs_input')).toBe('warn');
+		expect(outcomeTone('failed')).toBe('danger');
 	});
 });
 
