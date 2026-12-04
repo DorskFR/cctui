@@ -151,6 +151,12 @@ async function stub(page: Page) {
 		if (!path.startsWith('/context')) return route.fallback();
 		if (method !== 'GET') calls.push({ method, path, body });
 		if (path === '/context' && method === 'GET') return json(items);
+		if (path === '/context' && method === 'PATCH') {
+			const req = body as { ids: string[]; set?: { clear_machines?: boolean } };
+			const hit = items.filter((i) => req.ids.includes(i.id));
+			for (const it of hit) if (req.set?.clear_machines) it.match = { ...it.match, machines: [], groups: [] };
+			return json({ outcomes: hit.map((item) => ({ id: item.id, item })) });
+		}
 		if (path === '/context/groups') {
 			if (method === 'GET') return json(groups);
 			const g = { id: `g-${groups.length + 1}`, user_id: ME, created_at: at(0), updated_at: at(0), ...(body as Body) };
@@ -264,8 +270,27 @@ test('checked rows are enforced together from the header', async ({ page }) => {
 	await bulk.getByRole('button', { name: 'Enforce', exact: true }).click();
 	await expect.poll(() => calls.filter((c) => c.method === 'PATCH').length).toBe(2);
 	for (const c of calls) expect((c.body as { spec: { kind: string } }).spec.kind).toBe('rule');
-	await bulk.getByRole('button', { name: 'Clear' }).click();
+	await bulk.getByRole('button', { name: 'Clear selection' }).click();
 	await expect(bulk).toHaveCount(0);
+});
+
+test('checked rows have their targets cleared from the header', async ({ page }) => {
+	await page.setViewportSize({ width: 1600, height: 900 });
+	const { calls, items } = await stub(page);
+	await page.goto('/context');
+	await row(page, 'worker-bake-checklist').getByRole('checkbox').check({ force: true });
+	await row(page, 'release-pipeline').getByRole('checkbox').check({ force: true });
+	await page.locator('[data-bulk]').getByRole('button', { name: 'Clear targets' }).click();
+	const dialog = page.getByRole('dialog');
+	await expect(dialog).toContainText('Clear the targets of 2 entries?');
+	await dialog.getByRole('button', { name: 'Clear targets' }).click();
+	await expect.poll(() => calls.find((c) => c.method === 'PATCH' && c.path === '/context')?.body).toEqual({
+		ids: ['worker-bake-checklist', 'release-pipeline'].map((n) => items.find((i) => i.name === n)!.id),
+		set: { clear_machines: true }
+	});
+	await expect(row(page, 'worker-bake-checklist')).not.toContainText('Workers');
+	await expect(row(page, 'release-pipeline')).not.toContainText('box-a');
+	await expect(row(page, 'release-pipeline')).toContainText('My machines');
 });
 
 test('no text spills out of its box', async ({ page }) => {

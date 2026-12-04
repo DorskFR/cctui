@@ -18,7 +18,8 @@
 		busy,
 		onnew,
 		onbulk,
-		onaddtarget
+		onaddtarget,
+		oncleartargets
 	}: {
 		q: string;
 		filter: Filter;
@@ -34,6 +35,7 @@
 		onnew: () => void;
 		onbulk: (action: BulkAction) => Promise<void> | void;
 		onaddtarget: (target: TargetColumn) => void;
+		oncleartargets: () => Promise<boolean>;
 	} = $props();
 
 	const LABEL: Record<Filter, () => string> = {
@@ -59,6 +61,7 @@
 	]);
 	let pick = $state('');
 	let deleting = $state(false);
+	let clearing = $state(false);
 </script>
 
 <PageHead title={m.context_page_title()} info={m.context_page_info()}>
@@ -97,6 +100,7 @@
 					}}
 				/>
 			{/if}
+			<Button size="sm" disabled={busy} onclick={() => (clearing = true)}>{m.context_page_bulk_clear_targets()}</Button>
 			<Button size="sm" disabled={busy} onclick={() => onbulk('enforce')}>{m.context_page_bulk_enforce()}</Button>
 			<Button size="sm" disabled={busy} onclick={() => onbulk('unenforce')}>{m.context_page_bulk_unenforce()}</Button>
 			<Button size="sm" disabled={busy} onclick={() => onbulk('disable')}>{m.context_page_bulk_disable()}</Button>
@@ -122,6 +126,19 @@
 	onconfirm={async () => {
 		await onbulk('delete');
 		deleting = false;
+	}}
+/>
+
+<ConfirmModal
+	bind:open={clearing}
+	title={m.context_page_bulk_clear_targets_title({ count: checked })}
+	message={m.context_page_bulk_clear_targets_message()}
+	confirmLabel={m.context_page_bulk_clear_targets()}
+	cancelLabel={m.common_cancel()}
+	{busy}
+	onconfirm={async () => {
+		await oncleartargets();
+		clearing = false;
 	}}
 />
 
