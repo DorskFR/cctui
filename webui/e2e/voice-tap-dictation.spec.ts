@@ -11,7 +11,7 @@ test.use({
 
 test.skip(({ browserName }) => browserName !== 'chromium', 'fake media devices are Chromium flags');
 
-test('390px: dictation records inside the composer with one tap and sends from its confirm button', async ({
+test('390px: dictation records inside the composer with one tap and Send sends it', async ({
 	page
 }) => {
 	const errors = watch(page);
@@ -44,24 +44,24 @@ test('390px: dictation records inside the composer with one tap and sends from i
 
 	const recording = page.locator('[data-journey="composer"] [data-journey="voice-recording"]');
 	await expect(recording).toBeVisible();
-	const stop = recording.getByRole('button', { name: 'Stop and send' });
+	const stop = page.locator('[data-journey="composer"] .ig-trailing button');
+	await expect(stop).toHaveText('Send');
 	const field = await page.locator('[data-journey="composer"] .field').boundingBox();
 	const bar = await recording.boundingBox();
 	expect(field && bar).toBeTruthy();
 	expect(bar!.y).toBeGreaterThanOrEqual(field!.y - 1);
 	expect(bar!.y + bar!.height).toBeLessThanOrEqual(field!.y + field!.height + 1);
 	const box = await stop.boundingBox();
-	expect(box!.height).toBeGreaterThanOrEqual(40);
-	expect(box!.x + box!.width).toBeLessThanOrEqual(MOBILE.width);
+	expect(box!.height).toBe(field!.height - 2);
+	expect(box!.x + box!.width).toBe(field!.x + field!.width - 1);
 
 	// Under SILENT_CLIP_MS (1.5 s) a clip whose fake-device tone isn't heard as a voice is dropped.
 	await expect(recording).toContainText('0:02', { timeout: 5_000 });
 	await stop.click();
 
 	await expect(recording).toHaveCount(0);
-	await expect(page.locator('[data-journey="composer"] textarea')).toHaveValue(/hello from the microphone/, {
-		timeout: 10_000
-	});
+	await expect(page.getByText('hello from the microphone').first()).toBeVisible({ timeout: 10_000 });
+	await expect(page.locator('[data-journey="composer"] textarea')).toHaveValue('');
 	await expect(page.locator('.toaster-host .toast')).toHaveCount(0);
 	expect(errors).toEqual([]);
 });

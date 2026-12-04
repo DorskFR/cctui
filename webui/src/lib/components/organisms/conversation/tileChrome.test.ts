@@ -41,8 +41,10 @@ describe('a tile wears one row of header chrome', () => {
 });
 
 describe('a tile composer is one line until focused', () => {
-	it('folds only in a tile, and unfolds on focus', () => {
-		expect(composer).toContain('const folded = $derived(compact && !focused)');
+	it('folds only in a tile, and unfolds on focus or while voice runs', () => {
+		expect(composer).toContain(
+			'const folded = $derived.by(() => compact && !focused && !voiceLive && !dictation.active);'
+		);
 		expect(composer).toContain('onfocusin={() => (focused = true)}');
 		expect(composer).toContain('onfocusout={() => (focused = false)}');
 	});

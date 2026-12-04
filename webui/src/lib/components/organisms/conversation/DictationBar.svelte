@@ -1,16 +1,19 @@
 <script lang="ts">
 	import { IconButton } from '@dorsk/tsumikit';
-	import { WAVE_BARS, type DictationSession } from '#lib/voice/dictationSession.svelte.ts';
+	import type { DictationSession } from '#lib/voice/dictationSession.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
+	import VoiceWave from './VoiceWave.svelte';
 
-	let { dictation }: { dictation: DictationSession } = $props();
+	let {
+		dictation,
+		confirm = true
+	}: {
+		dictation: DictationSession;
+		/** False where the host ends the recording from its own Send. */
+		confirm?: boolean;
+	} = $props();
 
-	const DELAYS = Array.from({ length: WAVE_BARS }, (_, i) => ((i * 7) % 10) / 10);
 	const transcribing = $derived(dictation.phase === 'transcribing');
-	const metered = $derived(dictation.levels.length > 0);
-	const heights = $derived(
-		Array.from({ length: WAVE_BARS }, (_, i) => dictation.levels[i - (WAVE_BARS - dictation.levels.length)] ?? 0)
-	);
 </script>
 
 <div
@@ -33,25 +36,21 @@
 	{#if transcribing}
 		<span class="transcribing">{m.composer_voice_transcribing()}</span>
 	{:else}
-		<span class="wave" class:metered aria-hidden="true">
-			{#if metered}
-				{#each heights as h, i (i)}<i style:transform="scaleY({Math.max(0.08, h)})"></i>{/each}
-			{:else}
-				{#each DELAYS as delay, i (i)}<i style:animation-delay="-{delay}s"></i>{/each}
-			{/if}
-		</span>
+		<VoiceWave levels={dictation.levels} />
 		<span class="timer" aria-label={m.voice_dictate_recording()}>{dictation.timer}</span>
 	{/if}
-	<IconButton
-		icon="check"
-		box="md"
-		size={20}
-		variant="primary"
-		disabled={transcribing}
-		label={m.voice_dictate_stop()}
-		title={m.voice_dictate_stop()}
-		onclick={() => dictation.toggle()}
-	/>
+	{#if confirm}
+		<IconButton
+			icon="check"
+			box="md"
+			size={20}
+			variant="primary"
+			disabled={transcribing}
+			label={m.voice_dictate_stop()}
+			title={m.voice_dictate_stop()}
+			onclick={() => dictation.toggle()}
+		/>
+	{/if}
 </div>
 
 <style>
@@ -61,29 +60,6 @@
 		gap: var(--sp-2);
 		min-width: 0;
 		flex: 1;
-	}
-	.wave {
-		flex: 1;
-		display: flex;
-		align-items: center;
-		justify-content: center;
-		gap: 3px;
-		height: 1.5rem;
-		min-width: 0;
-		overflow: hidden;
-		color: var(--danger);
-	}
-	.wave i {
-		width: 3px;
-		height: 100%;
-		border-radius: 2px;
-		background: currentColor;
-		transform-origin: center;
-		animation: level 0.9s ease-in-out infinite alternate;
-	}
-	.wave.metered i {
-		animation: none;
-		transition: transform 60ms linear;
 	}
 	.timer {
 		font-variant-numeric: tabular-nums;
@@ -104,28 +80,14 @@
 		background-clip: text;
 		animation: shimmer 1.4s linear infinite;
 	}
-	@keyframes level {
-		from {
-			transform: scaleY(0.2);
-		}
-		to {
-			transform: scaleY(1);
-		}
-	}
 	@keyframes shimmer {
 		to {
 			background-position: -200% 0;
 		}
 	}
 	@media (prefers-reduced-motion: reduce) {
-		.wave i,
 		.transcribing {
 			animation: none;
-		}
-		.wave i {
-			transform: scaleY(0.5);
-		}
-		.transcribing {
 			color: var(--text-muted);
 		}
 	}

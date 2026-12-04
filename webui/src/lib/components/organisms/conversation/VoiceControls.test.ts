@@ -93,7 +93,7 @@ describe('VoiceControls dictation gestures', () => {
 		await settle();
 		expect(recordingPanel()).toBeNull();
 		expect(postForm).toHaveBeenCalledTimes(1);
-		expect(ondictated).toHaveBeenCalledWith('hello there');
+		expect(ondictated).toHaveBeenCalledWith('hello there', false);
 	});
 
 	it('a second tap on the mic stops and sends too', async () => {
@@ -101,7 +101,7 @@ describe('VoiceControls dictation gestures', () => {
 		vi.advanceTimersByTime(5000);
 		await press(80);
 		expect(recordingPanel()).toBeNull();
-		expect(ondictated).toHaveBeenCalledWith('hello there');
+		expect(ondictated).toHaveBeenCalledWith('hello there', false);
 	});
 
 	it('shows a running timer', async () => {
@@ -128,14 +128,14 @@ describe('VoiceControls dictation gestures', () => {
 		reply({ text: 'late words' });
 		await settle();
 		expect(recordingPanel()).toBeNull();
-		expect(ondictated).toHaveBeenCalledWith('late words');
+		expect(ondictated).toHaveBeenCalledWith('late words', false);
 	});
 
 	it('a hold past the threshold sends on release', async () => {
 		await press(HOLD_MS + 2000);
 		expect(recordingPanel()).toBeNull();
 		expect(postForm).toHaveBeenCalledTimes(1);
-		expect(ondictated).toHaveBeenCalledWith('hello there');
+		expect(ondictated).toHaveBeenCalledWith('hello there', false);
 	});
 
 	it('a hold ends on a release anywhere, even once the mic is covered', async () => {
@@ -145,7 +145,7 @@ describe('VoiceControls dictation gestures', () => {
 		fire(document.body, 'pointerup');
 		await settle();
 		expect(recordingPanel()).toBeNull();
-		expect(ondictated).toHaveBeenCalledWith('hello there');
+		expect(ondictated).toHaveBeenCalledWith('hello there', false);
 	});
 
 	it('a quick double tap sends nothing and shows no empty-clip notice', async () => {
@@ -181,7 +181,7 @@ describe('VoiceControls dictation gestures', () => {
 		await settle();
 		expect(recordingPanel()).toBeNull();
 		expect(postForm).toHaveBeenCalledTimes(1);
-		expect(ondictated).toHaveBeenCalledWith('hello there');
+		expect(ondictated).toHaveBeenCalledWith('hello there', false);
 	});
 
 	it('the keyboard toggles recording', async () => {
@@ -192,7 +192,7 @@ describe('VoiceControls dictation gestures', () => {
 		mic().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
 		await settle();
 		expect(recordingPanel()).toBeNull();
-		expect(ondictated).toHaveBeenCalledWith('hello there');
+		expect(ondictated).toHaveBeenCalledWith('hello there', false);
 	});
 
 	it('renders one mic and no caret menu', () => {
@@ -341,7 +341,7 @@ describe('VoiceControls one button: tap to record, tap again for live voice', ()
 		vi.advanceTimersByTime(3000);
 		fire(confirm(), 'click');
 		await settle();
-		expect(ondictated).toHaveBeenCalledWith('hello there');
+		expect(ondictated).toHaveBeenCalledWith('hello there', false);
 		expect(onlive).not.toHaveBeenCalled();
 		await tapVoice();
 		fire(document.querySelector('button[aria-label="Discard recording"]')!, 'click');
@@ -352,7 +352,7 @@ describe('VoiceControls one button: tap to record, tap again for live voice', ()
 
 	it('a hold still talks and sends on release, without going live', async () => {
 		await tapVoice(HOLD_MS + 2000);
-		expect(ondictated).toHaveBeenCalledWith('hello there');
+		expect(ondictated).toHaveBeenCalledWith('hello there', false);
 		expect(onlive).not.toHaveBeenCalled();
 	});
 
