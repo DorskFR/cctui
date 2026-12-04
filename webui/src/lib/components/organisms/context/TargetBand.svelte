@@ -1,5 +1,6 @@
 <script lang="ts">
-	import { Badge, Button, ConfirmModal, Input, Text } from '@dorsk/tsumikit';
+	import { Button, ConfirmModal, Input, Text } from '@dorsk/tsumikit';
+	import Pill from './Pill.svelte';
 	import type { ContextItem } from '@bindings/ContextItem';
 	import { m } from '#lib/paraglide/messages.js';
 	import { bodyBytes, formatSize, toggleIn } from './context.logic';
@@ -87,7 +88,7 @@
 	{#if kind === 'machine'}
 		{#if inGroups.length}
 			<Text size="xs" tone="faint">{m.context_page_band_in()}</Text>
-			{#each inGroups as g (g)}<Badge size="xs" tone="violet" truncate title={g}>{g}</Badge>{/each}
+			{#each inGroups as g (g)}<Pill kind="group" title={g}>{g}</Pill>{/each}
 		{/if}
 	{:else if kind === 'usergroup'}
 		<Text size="xs" tone="faint">{m.context_page_band_members()}</Text>
@@ -111,7 +112,7 @@
 		>
 	{:else}
 		<span class="chips">
-			{#each members as id (id)}<Badge size="xs" tone="info" truncate title={machineName(id)}>{machineName(id)}</Badge>{/each}
+			{#each members as id (id)}<Pill kind="machine" title={machineName(id)}>{machineName(id)}</Pill>{/each}
 		</span>
 	{/if}
 </div>

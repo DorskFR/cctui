@@ -1,7 +1,7 @@
 <script lang="ts">
-	import { Badge } from '@dorsk/tsumikit';
 	import type { ContextItem } from '@bindings/ContextItem';
 	import { m } from '#lib/paraglide/messages.js';
+	import Pill from './Pill.svelte';
 
 	let { item, title = true }: { item: Pick<ContextItem, 'name' | 'title' | 'kind' | 'pending' | 'enabled'>; title?: boolean } =
 		$props();
@@ -11,9 +11,9 @@
 	<span class="slug" data-slug>{item.name}</span>
 	{#if item.kind === 'prompt' || item.pending || !item.enabled}
 		<span class="tags">
-			{#if item.kind === 'prompt'}<Badge size="xs" tone="muted">{m.context_page_tag_prompt()}</Badge>{/if}
-			{#if item.pending}<Badge size="xs" tone="warn">{m.context_page_tag_proposed()}</Badge>{/if}
-			{#if !item.enabled}<Badge size="xs" tone="muted">{m.context_page_tag_disabled()}</Badge>{/if}
+			{#if item.kind === 'prompt'}<Pill>{m.context_page_tag_prompt()}</Pill>{/if}
+			{#if item.pending}<Pill kind="warn">{m.context_page_tag_proposed()}</Pill>{/if}
+			{#if !item.enabled}<Pill>{m.context_page_tag_disabled()}</Pill>{/if}
 		</span>
 	{/if}
 	{#if title}<span class="title" data-title>{item.title}</span>{/if}
@@ -28,8 +28,8 @@
 		overflow: hidden;
 	}
 	.slug {
-		flex: 0 1 auto;
-		min-width: 0;
+		flex: none;
+		max-width: 100%;
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;

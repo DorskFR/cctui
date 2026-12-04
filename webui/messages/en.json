@@ -3531,6 +3531,7 @@
 	"context_page_check_all": "Select every shown entry",
 	"context_page_check_one": "Select {slug}",
 	"context_page_enforce_one": "Enforce {slug}",
+	"context_page_enforced_off": "off",
 	"context_page_enforced_na": "n/a",
 	"context_page_by_you": "you",
 	"context_page_by_session": "session {session}",

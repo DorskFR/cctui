@@ -1,8 +1,8 @@
 <script lang="ts">
-	import { Checkbox, Switch, Text, Timestamp } from '@dorsk/tsumikit';
+	import { Checkbox, Text } from '@dorsk/tsumikit';
 	import type { ContextItem } from '@bindings/ContextItem';
 	import { m } from '#lib/paraglide/messages.js';
-	import { bodyBytes, formatSize } from './context.logic';
+	import { ago, bodyBytes, formatSize } from './context.logic';
 	import { coverTarget, type SortKey, type World } from './coverage.logic';
 	import EntryLabel from './EntryLabel.svelte';
 	import TargetPills from './TargetPills.svelte';
@@ -38,6 +38,7 @@
 		onenforce: (item: ContextItem, on: boolean) => void;
 	} = $props();
 
+	const now = Date.now();
 	const allChecked = $derived(rows.length > 0 && rows.every((r) => checked.has(r.id)));
 	const author = (i: ContextItem) => {
 		const by = i.updated_by_session ?? i.created_by_session;
@@ -104,11 +105,16 @@
 						{#if item.kind === 'prompt'}
 							<Text size="xs" tone="faint">{m.context_page_enforced_na()}</Text>
 						{:else}
-							<Switch
-								size="sm"
-								label={m.context_page_enforce_one({ slug: item.name })}
-								bind:checked={() => item.kind === 'rule', (v: boolean) => onenforce(item, v)}
-							/>
+							<button
+								type="button"
+								class="enf"
+								role="switch"
+								aria-checked={item.kind === 'rule'}
+								aria-label={m.context_page_enforce_one({ slug: item.name })}
+								onclick={() => onenforce(item, item.kind !== 'rule')}
+							>
+								{item.kind === 'rule' ? m.context_page_col_enforced() : m.context_page_enforced_off()}
+							</button>
 						{/if}
 					</td>
 					<td class="c-entry">
@@ -121,7 +127,7 @@
 					</td>
 					<td class="num hm">v{item.version}</td>
 					<td class="num hm hd">{formatSize(bodyBytes(item.body))}</td>
-					<td class="num hm"><Timestamp value={Date.parse(item.updated_at)} mode="relative" size="xs" tone="faint" /></td>
+					<td class="num hm"><time datetime={item.updated_at} title={new Date(item.updated_at).toLocaleString()}>{ago(item.updated_at, now)}</time></td>
 					<td class="by hm hd">{author(item)}</td>
 				</tr>
 			{/each}
@@ -191,6 +197,30 @@
 	tr.off .c-entry,
 	tr.off .c-ap {
 		opacity: 0.5;
+	}
+	.enf {
+		all: unset;
+		box-sizing: border-box;
+		display: block;
+		width: 4rem;
+		height: 1.125rem;
+		border-radius: var(--r-xs);
+		color: var(--text-faint);
+		font-size: var(--fs-2xs);
+		line-height: 1.125rem;
+		text-align: center;
+		cursor: pointer;
+	}
+	.enf[aria-checked='true'] {
+		background: color-mix(in srgb, var(--c-violet) 15%, transparent);
+		color: var(--c-violet);
+		font-weight: var(--fw-semibold);
+	}
+	.enf:hover {
+		box-shadow: inset 0 0 0 1px var(--border);
+	}
+	.enf:focus-visible {
+		outline: var(--focus-ring);
 	}
 	.c-check {
 		width: 2rem;

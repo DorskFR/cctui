@@ -1,12 +1,13 @@
 <script lang="ts">
-	import { Badge, Button, Link, Spinner, Text, Timestamp } from '@dorsk/tsumikit';
+	import { Button, Link, Spinner, Text } from '@dorsk/tsumikit';
+	import Pill from './Pill.svelte';
 	import type { ContextItem } from '@bindings/ContextItem';
 	import type { ContextItemSpec } from '@bindings/ContextItemSpec';
 	import type { ContextMatch } from '@bindings/ContextMatch';
 	import type { ContextRevision } from '@bindings/ContextRevision';
 	import { sessionHref } from '#lib/sessionFailureToast.ts';
 	import { m } from '#lib/paraglide/messages.js';
-	import { lineDiff, pendingChanges, toSpec } from './context.logic';
+	import { ago, lineDiff, pendingChanges, toSpec } from './context.logic';
 
 	let {
 		item,
@@ -59,6 +60,7 @@
 	);
 	const changes = $derived(view.prev ? pendingChanges(view.prev, view.cur, summary) : []);
 	const restorable = $derived(typeof sel === 'number' && sel !== item.version ? versions.find((r) => r.version === sel) : undefined);
+	const now = Date.now();
 </script>
 
 {#snippet author(by: string | null)}
@@ -69,7 +71,7 @@
 	<div class="list">
 		{#if item.pending}
 			<button type="button" class="rv" class:on={sel === 'pending'} data-rev="pending" onclick={() => (picked = 'pending')}>
-				<span class="top"><b>{m.context_page_rev_proposed()}</b><Badge size="xs" tone="warn" truncate title={m.context_page_rev_awaiting()}>{m.context_page_rev_awaiting()}</Badge></span>
+				<span class="top"><b>{m.context_page_rev_proposed()}</b><Pill kind="warn" title={m.context_page_rev_awaiting()}>{m.context_page_rev_awaiting()}</Pill></span>
 				<small>{@render author(item.updated_by_session)}</small>
 			</button>
 		{/if}
@@ -79,7 +81,7 @@
 				<span class="top"
 					><b>v{r.version}</b>{#if r.version === item.version}<Text as="span" size="xs" tone="faint">{m.context_page_rev_current()}</Text>{/if}</span
 				>
-				<small>{@render author(r.by_session)} · <Timestamp value={Date.parse(r.created_at)} mode="relative" size="xs" tone="faint" /></small>
+				<small>{@render author(r.by_session)} · <time datetime={r.created_at} title={new Date(r.created_at).toLocaleString()}>{ago(r.created_at, now)}</time></small>
 			</button>
 		{/each}
 	</div>
