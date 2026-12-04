@@ -1,6 +1,8 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
-	import { Badge, Button, ConfirmModal, IconButton, Input, Switch, Tabs, Text } from '@dorsk/tsumikit';
+	import { Button, ConfirmModal, IconButton, Input, Switch, Text } from '@dorsk/tsumikit';
+	import DetailTabs from './DetailTabs.svelte';
+	import Pill from './Pill.svelte';
 	import type { ContextItem } from '@bindings/ContextItem';
 	import type { ContextItemSpec } from '@bindings/ContextItemSpec';
 	import type { ContextMatch } from '@bindings/ContextMatch';
@@ -144,7 +146,7 @@
 		</div>
 		<div class="row">
 			{#if draft.kind === 'prompt'}
-				<Badge size="xs" tone="muted">{m.context_page_prompt_template()}</Badge>
+				<Pill>{m.context_page_prompt_template()}</Pill>
 			{:else}
 				<Switch size="sm" labelVisible label={m.context_page_col_enforced()} bind:checked={() => draft.kind === 'rule', enforce} />
 			{/if}
@@ -154,16 +156,16 @@
 				<Button size="sm" variant="ghost" hoverDanger disabled={busy} onclick={() => (confirming = true)}>{m.common_delete()}</Button>
 			{/if}
 		</div>
-		<Input
-			size="sm"
+		<input
+			class="title"
 			aria-label={m.context_page_field_title()}
 			placeholder={m.context_page_field_title()}
 			value={draft.title}
-			oninput={(e) => onTitle((e.currentTarget as HTMLInputElement).value)}
+			oninput={(e) => onTitle(e.currentTarget.value)}
 		/>
 		<TargetPills match={draft.match} {isGroup} {name} {labelName} wrap />
 	</div>
-	<Tabs tabs={tabs} label={m.context_page_tabs()} bind:value={() => tab, (v) => (tab = v as DetailTab)} />
+	<DetailTabs {tabs} label={m.context_page_tabs()} bind:value={() => tab, (v) => (tab = v as DetailTab)} />
 	<div class="db" class:fill={tab !== 'applies'}>
 		{#if tab === 'content'}
 			<ContentTab bind:body={draft.body} kind={draft.kind} {item} />
@@ -253,6 +255,25 @@
 		font-family: var(--font-mono);
 		font-size: var(--fs-md);
 		font-weight: var(--fw-semibold);
+	}
+	.title {
+		all: unset;
+		box-sizing: border-box;
+		width: 100%;
+		margin-left: calc(-1 * var(--sp-1));
+		padding: var(--sp-0-5) var(--sp-1);
+		border-radius: var(--r-xs);
+		box-shadow: inset 0 0 0 1px transparent;
+		color: var(--text-muted);
+		font-size: var(--fs-sm);
+		text-overflow: ellipsis;
+	}
+	.title:hover {
+		box-shadow: inset 0 0 0 1px var(--border);
+	}
+	.title:focus-visible {
+		box-shadow: inset 0 0 0 1px var(--accent);
+		color: var(--text);
 	}
 	.sp {
 		flex: 1;

@@ -65,6 +65,23 @@ export const bodyMax = (kind: string) => (kind === 'rule' ? RULE_BODY_MAX : BODY
 
 export const formatSize = (bytes: number) => (bytes < 1024 ? `${bytes} B` : `${(bytes / 1024).toFixed(1)} KB`);
 
+const AGES: [number, number, string][] = [
+	[3_600_000, 60_000, 'm'],
+	[86_400_000, 3_600_000, 'h'],
+	[7 * 86_400_000, 86_400_000, 'd'],
+	[60 * 86_400_000, 7 * 86_400_000, 'w'],
+	[365 * 86_400_000, 30 * 86_400_000, 'mo']
+];
+
+/** "3d ago", "5w ago", "4mo ago": always relative, never a calendar date. */
+export function ago(iso: string, now: number): string {
+	const ms = now - Date.parse(iso);
+	if (!Number.isFinite(ms)) return '';
+	if (ms < 60_000) return 'now';
+	const [, unit, word] = AGES.find(([below]) => ms < below) ?? [0, 365 * 86_400_000, 'y'];
+	return `${Math.floor(ms / unit)}${word} ago`;
+}
+
 export const parsePaths = (text: string) =>
 	text
 		.split('\n')

@@ -6,6 +6,7 @@ import {
 	cleanMatch,
 	emptyMatch,
 	foreignMachines,
+	ago,
 	formatSize,
 	lineDiff,
 	machinesByOwner,
@@ -198,6 +199,21 @@ describe('bulk editing', () => {
 				{ id: 'y', error: '404' }
 			]
 		});
+	});
+});
+
+describe('ago', () => {
+	const now = Date.parse('2026-11-20T00:00:00Z');
+	const back = (ms: number) => new Date(now - ms).toISOString();
+	it('stays relative at every age', () => {
+		expect(ago(back(20_000), now)).toBe('now');
+		expect(ago(back(5 * 60_000), now)).toBe('5m ago');
+		expect(ago(back(3 * 3_600_000), now)).toBe('3h ago');
+		expect(ago(back(6 * 86_400_000), now)).toBe('6d ago');
+		expect(ago(back(21 * 86_400_000), now)).toBe('3w ago');
+		expect(ago(back(90 * 86_400_000), now)).toBe('3mo ago');
+		expect(ago(back(800 * 86_400_000), now)).toBe('2y ago');
+		expect(ago('not a date', now)).toBe('');
 	});
 });
 

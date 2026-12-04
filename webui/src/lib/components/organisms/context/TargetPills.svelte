@@ -1,8 +1,8 @@
 <script lang="ts">
-	import { Badge } from '@dorsk/tsumikit';
 	import type { ContextMatch } from '@bindings/ContextMatch';
 	import { m } from '#lib/paraglide/messages.js';
 	import { isBuiltin, targetsOf } from './coverage.logic';
+	import Pill from './Pill.svelte';
 
 	let {
 		match,
@@ -29,17 +29,15 @@
 		...(match.dispatchers ?? []),
 		...(match.profiles ?? [])
 	]);
-	const tone = (id: string) => (isBuiltin(id) ? 'neutral' : isGroup(id) ? 'violet' : 'info');
+	const kind = (id: string) => (isBuiltin(id) ? 'builtin' : isGroup(id) ? 'group' : 'machine');
 </script>
 
 <span class="pills" class:wrap data-pills>
 	{#each targetsOf(match) as id (id)}
-		<Badge size="xs" truncate tone={tone(id)} active={why === id} border={why === id} title={name(id)} data-why={why === id ? '' : undefined}
-			>{name(id)}</Badge
-		>
+		<Pill kind={kind(id)} why={why === id} title={name(id)}>{name(id)}</Pill>
 	{/each}
 	{#each narrowing as cond, i (i)}
-		<Badge size="xs" truncate variant="text" border mono title={m.context_page_only_when({ cond })}>{cond}</Badge>
+		<Pill kind="when" title={m.context_page_only_when({ cond })}>{cond}</Pill>
 	{/each}
 </span>
 

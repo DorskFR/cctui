@@ -1,5 +1,6 @@
 <script lang="ts">
-	import { Button, ConfirmModal, Input, Kbd, SegmentedControl, Select, Text, type SelectOption } from '@dorsk/tsumikit';
+	import { Button, ConfirmModal, Input, Kbd, Select, Text, type SelectOption } from '@dorsk/tsumikit';
+	import Segments from './Segments.svelte';
 	import PageHead from '#lib/components/molecules/PageHead.svelte';
 	import { m } from '#lib/paraglide/messages.js';
 	import { FILTERS, type Filter } from './coverage.logic';
@@ -77,7 +78,7 @@
 		/>
 		{#if !narrow}<Kbd keys="/" size="sm" />{/if}
 	</div>
-	<SegmentedControl size="sm" scroll={narrow} options={filters} label={m.context_page_filter_label()} bind:value={() => filter, (v) => (filter = v as Filter)} />
+	<Segments scroll={narrow} options={filters} label={m.context_page_filter_label()} bind:value={() => filter, (v) => (filter = v as Filter)} />
 	{#if checked}
 		<div class="bulk" data-bulk>
 			<Text size="sm" tone="muted">{m.context_page_selected({ count: checked })}</Text>
@@ -104,7 +105,7 @@
 		</div>
 	{:else}
 		{#if !narrow}
-			<SegmentedControl size="sm" options={views} label={m.context_page_view_label()} bind:value={() => view, (v) => (view = v as 'list' | 'matrix')} />
+			<Segments options={views} label={m.context_page_view_label()} bind:value={() => view, (v) => (view = v as 'list' | 'matrix')} />
 		{/if}
 		<Button size="sm" variant="primary" onclick={onnew}>{m.context_page_new()}</Button>
 	{/if}
