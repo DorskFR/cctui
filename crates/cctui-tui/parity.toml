@@ -434,6 +434,36 @@ tui = "handled"
 module = "app/context_items.rs"
 
 [[route]]
+id = "get_context_by_id_revisions"
+# GET /context/{id}/revisions — The saved versions of a context item, newest first.
+tui = "waived"
+reason = "reading and restoring a revision is a side-by-side diff: the webui context page owns it, the TUI list shows the current version"
+
+[[route]]
+id = "get_context_groups"
+# GET /context/groups — List the caller's machine groups, or create one.
+tui = "waived"
+reason = "machine groups are edited beside the coverage matrix in the webui; the TUI list renders an item's filter as the server summarised it"
+
+[[route]]
+id = "post_context_groups"
+# POST /context/groups — List the caller's machine groups, or create one.
+tui = "waived"
+reason = "creating a group means picking machines from a list: a form the webui context page owns, not a keystroke"
+
+[[route]]
+id = "patch_context_groups_by_id"
+# PATCH /context/groups/{id} — Rename a machine group, change its members, or delete it.
+tui = "waived"
+reason = "editing a group's members is a multi-select the webui context page owns, not a keystroke"
+
+[[route]]
+id = "delete_context_groups_by_id"
+# DELETE /context/groups/{id} — Rename a machine group, change its members, or delete it.
+tui = "waived"
+reason = "groups are managed in the webui context page, where the items still naming one are visible"
+
+[[route]]
 id = "post_context_by_id_pending_approve"
 # POST /context/{id}/pending/approve — Make an agent's proposed change to a context item live.
 tui = "handled"

@@ -10,6 +10,15 @@ import type { ContextReach } from "./ContextReach";
  */
 export type ContextMatch = { machines: Array<string>, 
 /**
+ * Machine group ids of the owner's; a launch on any member matches the
+ * `machines` key.
+ */
+groups?: Array<string>, 
+/**
+ * The members of `groups` as the server read them. Ignored on write.
+ */
+group_machines?: Array<string>, 
+/**
  * Absolute working-dir prefixes, matched on whole path components.
  */
 paths: Array<string>, labels: Array<string>, adapters: Array<string>, reach?: ContextReach, 

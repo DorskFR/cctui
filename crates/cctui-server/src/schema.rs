@@ -256,6 +256,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "followup_queued",
         sql: include_str!("../schema/0040_followup_queued.sql"),
     },
+    Migration {
+        version: 41,
+        name: "context_revisions_and_groups",
+        sql: include_str!("../schema/0041_context_revisions_and_groups.sql"),
+    },
 ];
 
 /// Expand a core installation, or adopt the already migrated full schema.

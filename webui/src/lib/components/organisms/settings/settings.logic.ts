@@ -184,6 +184,14 @@ export function settingsHref(page: SettingsPage, section?: string): string {
 /** Guides moved out of Settings to their own page. */
 export const HELP_ROUTE = '/help';
 
+export const CONTEXT_ROUTE = '/context';
+
+/** The old `?review=<id>` deep link into Settings › Context, on the page that replaced it. */
+export function contextReviewHref(search: string): string | null {
+	const id = new URLSearchParams(search).get('review');
+	return id ? `${CONTEXT_ROUTE}?${new URLSearchParams({ review: id })}` : null;
+}
+
 export const LEGACY_PAGES: Record<string, string> = {
 	interface: settingsHref('appearance', 'theme'),
 	monitoring: settingsHref('layout', 'layout'),
@@ -192,7 +200,7 @@ export const LEGACY_PAGES: Record<string, string> = {
 	security: settingsHref('accounts', 'security'),
 	macros: settingsHref('sessions', 'launch'),
 	execution: settingsHref('sessions', 'launch'),
-	context: settingsHref('privacy', 'context'),
+	context: CONTEXT_ROUTE,
 	voice: settingsHref('notifications', 'voice'),
 	users: settingsHref('instance', 'instance-users'),
 	dispatchers: settingsHref('instance', 'instance-users'),
@@ -227,7 +235,7 @@ const HASH_ALIASES: Record<string, string> = {
 	macros: settingsHref('sessions', 'launch'),
 	redaction: settingsHref('privacy', 'privacy'),
 	secrets: settingsHref('privacy', 'privacy'),
-	memory: settingsHref('privacy', 'context'),
+	memory: CONTEXT_ROUTE,
 	notify: settingsHref('notifications', 'notifications'),
 	skills: settingsHref('plugins'),
 	'passkey-sign-in': settingsHref('instance', 'instance-general'),

@@ -65,7 +65,6 @@ const EDITORS: [string, string[]][] = [
 	['NotificationsSection.svelte', ['RouteMatrix', 'EndpointsGroup']],
 	['MacrosGroup.svelte', ['Textarea']],
 	['AutomationSection.svelte', ['Textarea']],
-	['ContextSection.svelte', ['Textarea']],
 	['InstanceSection.svelte', ['MachinePicker']]
 ];
 

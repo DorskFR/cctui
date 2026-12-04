@@ -45,7 +45,7 @@ pub fn hold_agent_reach(base: &ContextMatch, next: &mut ContextMatch) -> Result<
     if widens {
         return Err(AppError::new(
             StatusCode::FORBIDDEN,
-            "an agent cannot set reach or dispatch: a human sets them in Settings → Context",
+            "an agent cannot set reach or dispatch: a human sets them on the Context page",
         ));
     }
     keep_reach(base, next);
@@ -73,6 +73,7 @@ pub fn approved_spec(item: &ContextItem) -> Option<ContextItemSpec> {
 fn lists(l: ContextMatchLists) -> Result<ContextMatch, AppError> {
     clean_match(ContextMatch {
         machines: l.machines,
+        groups: l.groups,
         paths: l.paths,
         labels: l.labels,
         adapters: l.adapters,
@@ -98,9 +99,12 @@ pub fn apply_bulk(
     remove: &ContextMatch,
     set: &ContextMatchSet,
 ) -> ContextMatch {
-    let machines: &[String] = if set.clear_machines { &[] } else { &m.machines };
+    let (machines, groups): (&[String], &[String]) =
+        if set.clear_machines { (&[], &[]) } else { (&m.machines, &m.groups) };
     ContextMatch {
         machines: edit(machines, &add.machines, &remove.machines),
+        groups: edit(groups, &add.groups, &remove.groups),
+        group_machines: Vec::new(),
         paths: edit(&m.paths, &add.paths, &remove.paths),
         labels: edit(&m.labels, &add.labels, &remove.labels),
         adapters: edit(&m.adapters, &add.adapters, &remove.adapters),
@@ -132,7 +136,7 @@ pub async fn update_match(
     .bind(spec.scope_ref.as_deref())
     .fetch_optional(pool)
     .await?;
-    Ok(row.map(ContextItem::from))
+    super::revisions::kept(pool, row.map(ContextItem::from)).await
 }
 
 struct BulkEdit {
@@ -156,7 +160,7 @@ async fn bulk_one(
         ..spec_of(&item)
     };
     let spec = resolve_owned_spec(pool, ctx, clean_spec(next)?, &targets::kept(&item)).await?;
-    if spec.match_ == item.match_ {
+    if spec.match_ == spec_of(&item).match_ {
         return Ok(item);
     }
     update_match(pool, ctx.user_id, id, item.version, &spec).await.map_err(db_err)?.ok_or_else(

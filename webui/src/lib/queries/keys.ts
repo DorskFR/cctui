@@ -116,6 +116,8 @@ export const qk = {
   context: ["context"] as const,
   contextResolve: (coords: Record<string, string>) =>
     ["context", "resolve", coords] as const,
+  contextRevisions: (id: string) => ["context", "revisions", id] as const,
+  contextGroups: ["context", "groups"] as const,
   sessionContext: (sessionId: string) => ["session-context", sessionId] as const,
   webhooks: ["webhooks"] as const,
   activity: ["activity", "log"] as const,

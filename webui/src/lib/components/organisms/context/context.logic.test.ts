@@ -3,18 +3,19 @@ import {
 	bulkRequest,
 	bulkResult,
 	contextProblems,
+	cleanMatch,
 	emptyMatch,
 	foreignMachines,
-	groupMachines,
-	itemFilter,
+	formatSize,
 	lineDiff,
+	machinesByOwner,
 	matchSummary,
 	newContextItem,
 	parsePaths,
 	pendingChanges,
 	RULE_BODY_MAX,
+	sameSpec,
 	slugify,
-	toggleAll,
 	toSpec
 } from './context.logic';
 import type { ContextItem } from '@bindings/ContextItem';
@@ -96,6 +97,23 @@ describe('toSpec', () => {
 			enabled: true
 		});
 	});
+
+	it('never sends the server-resolved group members back', () => {
+		const spec = toSpec(item({ match: { ...emptyMatch(), groups: ['g1'], group_machines: ['m1', 'm2'] } }));
+		expect(spec.match).not.toHaveProperty('group_machines');
+		expect(spec.match.groups).toEqual(['g1']);
+		expect(cleanMatch({ machines: [], paths: [], labels: [], adapters: [] }).groups).toEqual([]);
+	});
+});
+
+describe('sameSpec', () => {
+	it('ignores defaults the server fills in and the resolved members', () => {
+		const a = toSpec(item({}));
+		const b = { ...a, match: { ...a.match, reach: 'owner' as const, dispatch: false, group_machines: ['m1'] } };
+		expect(sameSpec(a, b)).toBe(true);
+		expect(sameSpec(a, { ...a, body: 'other' })).toBe(false);
+		expect(sameSpec(a, { ...a, match: { ...a.match, groups: ['g1'] } })).toBe(false);
+	});
 });
 
 const words = { mine: 'my machines', allUsers: "all users' machines (admin)", dispatches: '+ my dispatches' };
@@ -117,10 +135,16 @@ describe('matchSummary', () => {
 		expect(matchSummary({ ...emptyMatch(), dispatch: true, dispatchers: ['kube'] }, words)).toBe(
 			'my machines + my dispatches · kube'
 		);
+		expect(
+			matchSummary({ ...emptyMatch(), groups: ['g1'], machines: ['m1'] }, words, {
+				group: () => 'Workers',
+				machine: () => 'box-a'
+			})
+		).toBe('my machines · Workers · box-a');
 	});
 });
 
-describe('groupMachines', () => {
+describe('machinesByOwner', () => {
 	const machines = [
 		{ id: 'b1', owner: 'bob', name: 'zeta' },
 		{ id: 'm2', owner: 'me', name: 'beta' },
@@ -128,7 +152,7 @@ describe('groupMachines', () => {
 		{ id: 'm1', owner: 'me', name: 'alpha' }
 	];
 	it('puts my machines first, then each other owner by name', () => {
-		const groups = groupMachines(machines, 'me', (id) => id.toUpperCase());
+		const groups = machinesByOwner(machines, 'me', (id) => id.toUpperCase());
 		expect(groups.map((g) => [g.owner, g.mine, g.machines.map((x) => x.id)])).toEqual([
 			['me', true, ['m1', 'm2']],
 			['amy', false, ['a1']],
@@ -153,6 +177,7 @@ describe('bulk editing', () => {
 		expect(bulkRequest(['a'], { op: 'reach', reach: 'all_users' })).toEqual({ ids: ['a'], set: { reach: 'all_users' } });
 		expect(bulkRequest(['a'], { op: 'dispatch', on: false })).toEqual({ ids: ['a'], set: { dispatch: false } });
 		expect(bulkRequest(['a'], { op: 'clear_machines' })).toEqual({ ids: ['a'], set: { clear_machines: true } });
+		expect(bulkRequest(['a'], { op: 'add', key: 'groups', values: ['g1'] })).toEqual({ ids: ['a'], add: { groups: ['g1'] } });
 	});
 	it('scales to many items in one request', () => {
 		const ids = Array.from({ length: 35 }, (_, i) => `id-${i}`);
@@ -174,17 +199,13 @@ describe('bulk editing', () => {
 			]
 		});
 	});
-	it('selects every shown row, or clears them when all are selected', () => {
-		const some = toggleAll(new Set(['a', 'z']), ['a', 'b']);
-		expect([...some].sort()).toEqual(['a', 'b', 'z']);
-		expect([...toggleAll(some, ['a', 'b'])]).toEqual(['z']);
-	});
-	it('filters by title or name', () => {
-		const keep = itemFilter('Deploy');
-		expect(keep({ title: 'Deploy runbook', name: 'x' })).toBe(true);
-		expect(keep({ title: 'Other', name: 'deploy-notes' })).toBe(true);
-		expect(keep({ title: 'Other', name: 'x' })).toBe(false);
-		expect(itemFilter('  ')({ title: 'a', name: 'b' })).toBe(true);
+});
+
+describe('formatSize', () => {
+	it('shows bytes under a kibibyte and one decimal above', () => {
+		expect(formatSize(512)).toBe('512 B');
+		expect(formatSize(4096)).toBe('4.0 KB');
+		expect(formatSize(1536)).toBe('1.5 KB');
 	});
 });
 
@@ -214,6 +235,13 @@ describe('pendingChanges', () => {
 		expect(pendingChanges(live, pending, (m) => matchSummary(m, words))).toEqual([
 			{ field: 'enabled', before: 'false', after: 'true' },
 			{ field: 'match', before: 'my machines', after: 'my machines · codex' }
+		]);
+	});
+
+	it('names a flip of the Enforced flag as a kind change', () => {
+		const live = item({ kind: 'memory' });
+		expect(pendingChanges(live, { ...toSpec(live), kind: 'rule' }, () => '')).toEqual([
+			{ field: 'kind', before: 'memory', after: 'rule' }
 		]);
 	});
 });

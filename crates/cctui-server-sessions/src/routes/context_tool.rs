@@ -307,7 +307,7 @@ async fn file_approval_card<S: SessionsContext>(state: &S, session_id: &str, ite
         title: approval_title(&item.kind, &item.name),
         detail: Some(format!(
             "An agent in this session proposed a {kind} for your cctui context. Review the diff \
-             in Settings → Context and approve or reject it; it does not apply until you \
+             on the Context page and approve or reject it; it does not apply until you \
              approve it.",
             kind = item.kind
         )),
@@ -434,6 +434,7 @@ mod tests {
     fn a_list_entry_renders_its_filter_with_machine_names() {
         let mid = "3d3d04a3-0000-4000-8000-000000000001";
         let targets = Targets {
+            groups: Vec::new(),
             machines: vec![targets::Target { id: mid.into(), names: vec!["dev1".into()] }],
             labels: Vec::new(),
         };

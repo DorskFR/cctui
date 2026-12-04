@@ -5,18 +5,14 @@ import type { BulkContextOutcome } from '@bindings/BulkContextOutcome';
 import type { BulkContextUpdate } from '@bindings/BulkContextUpdate';
 import type { ContextReach } from '@bindings/ContextReach';
 
-export const CONTEXT_KINDS = ['rule', 'memory', 'prompt'] as const;
-export const MATCH_KEYS = ['machines', 'paths', 'labels', 'adapters'] as const;
-
-export type ContextKind = (typeof CONTEXT_KINDS)[number];
-export type MatchKey = (typeof MATCH_KEYS)[number];
+export type ContextKind = 'rule' | 'memory' | 'prompt';
 
 /** Mirrors the server's `clean_name`: a slug that is also a safe filename. */
 const NAME_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 export const RULE_BODY_MAX = 4096;
 export const BODY_MAX = 65536;
 
-export const emptyMatch = (): ContextMatch => ({ machines: [], paths: [], labels: [], adapters: [] });
+export const emptyMatch = (): ContextMatch => ({ machines: [], groups: [], paths: [], labels: [], adapters: [] });
 
 export function newContextItem(kind: ContextKind): ContextItemSpec {
 	return {
@@ -32,6 +28,12 @@ export function newContextItem(kind: ContextKind): ContextItemSpec {
 	};
 }
 
+/** The match as it goes back to the server: `group_machines` is read-only. */
+export function cleanMatch(match: ContextMatch | null | undefined): ContextMatch {
+	const { group_machines: _resolved, ...rest } = { ...emptyMatch(), ...match };
+	return { ...rest, groups: rest.groups ?? [] };
+}
+
 export function toSpec(item: Pick<ContextItem, keyof ContextItemSpec>): ContextItemSpec {
 	return {
 		kind: item.kind,
@@ -39,14 +41,13 @@ export function toSpec(item: Pick<ContextItem, keyof ContextItemSpec>): ContextI
 		title: item.title,
 		body: item.body,
 		scope: item.scope,
-		scope_ref: item.scope_ref,
-		match: { ...emptyMatch(), ...item.match },
-		tags: item.tags,
+		scope_ref: item.scope_ref ?? null,
+		match: cleanMatch(item.match),
+		tags: item.tags ?? [],
 		enabled: item.enabled
 	};
 }
 
-/** Suggest a slug from a title, so the name field rarely needs typing. */
 export function slugify(title: string): string {
 	return title
 		.toLowerCase()
@@ -62,18 +63,18 @@ export function slugify(title: string): string {
 export const bodyBytes = (body: string) => new TextEncoder().encode(body).length;
 export const bodyMax = (kind: string) => (kind === 'rule' ? RULE_BODY_MAX : BODY_MAX);
 
+export const formatSize = (bytes: number) => (bytes < 1024 ? `${bytes} B` : `${(bytes / 1024).toFixed(1)} KB`);
+
 export const parsePaths = (text: string) =>
 	text
 		.split('\n')
 		.map((p) => p.trim())
 		.filter(Boolean);
 
-/**
- * Everything wrong with a draft, as message keys the section maps to copy.
- * Mirrors the server's validation so the form refuses before the round trip.
- */
-export function contextProblems(spec: ContextItemSpec): string[] {
-	const out: string[] = [];
+export type Problem = 'title' | 'name' | 'abs_path' | 'body' | 'body_size';
+
+export function contextProblems(spec: ContextItemSpec): Problem[] {
+	const out: Problem[] = [];
 	if (!spec.title?.trim()) out.push('title');
 	if (!NAME_RE.test(spec.name ?? '')) out.push('name');
 	if ((spec.match?.paths ?? []).some((p) => !p.startsWith('/'))) out.push('abs_path');
@@ -82,23 +83,20 @@ export function contextProblems(spec: ContextItemSpec): string[] {
 	return out;
 }
 
-export const matchIsEmpty = (m: ContextMatch | null | undefined) =>
-	!m || MATCH_KEYS.every((k) => !(m[k]?.length ?? 0));
-
 export const reachOf = (m: ContextMatch | null | undefined): ContextReach => m?.reach ?? 'owner';
 
-/** How a summary names the reach: never a bare "everywhere". */
 export type ReachWords = { mine: string; allUsers: string; dispatches: string };
 
 export function matchSummary(
 	m: ContextMatch | null | undefined,
 	words: ReachWords,
-	names: { machine?: (id: string) => string; label?: (id: string) => string } = {}
+	names: { machine?: (id: string) => string; group?: (id: string) => string; label?: (id: string) => string } = {}
 ): string {
 	const head = [reachOf(m) === 'all_users' ? words.allUsers : words.mine];
 	if (m?.dispatch) head.push(words.dispatches);
 	const parts = [head.join(' ')];
 	if (!m) return parts[0];
+	if (m.groups?.length) parts.push(m.groups.map(names.group ?? ((x) => x)).join(' | '));
 	if (m.machines.length) parts.push(m.machines.map(names.machine ?? ((x) => x)).join(' | '));
 	if (m.paths.length) parts.push(m.paths.join(' | '));
 	if (m.labels.length) parts.push(m.labels.map(names.label ?? ((x) => x)).join(' | '));
@@ -109,22 +107,21 @@ export function matchSummary(
 }
 
 export type OwnedMachine = { id: string; owner: string; name: string };
-export type MachineGroup = { owner: string; mine: boolean; machines: OwnedMachine[] };
+export type OwnerMachines<T extends OwnedMachine = OwnedMachine> = { owner: string; mine: boolean; machines: T[] };
 
-/** The caller's machines first, then one group per other owner by name. */
-export function groupMachines(
-	machines: readonly OwnedMachine[],
+export function machinesByOwner<T extends OwnedMachine>(
+	machines: readonly T[],
 	me: string | null | undefined,
 	ownerName: (id: string) => string = (id) => id
-): MachineGroup[] {
-	const byOwner = new Map<string, OwnedMachine[]>();
+): OwnerMachines<T>[] {
+	const byOwner = new Map<string, T[]>();
 	for (const mc of machines) byOwner.set(mc.owner, [...(byOwner.get(mc.owner) ?? []), mc]);
-	const groups = [...byOwner].map(([owner, list]) => ({
+	const buckets = [...byOwner].map(([owner, list]) => ({
 		owner,
 		mine: owner === me,
 		machines: [...list].sort((a, b) => a.name.localeCompare(b.name))
 	}));
-	return groups.sort(
+	return buckets.sort(
 		(a, b) => Number(b.mine) - Number(a.mine) || ownerName(a.owner).localeCompare(ownerName(b.owner))
 	);
 }
@@ -136,7 +133,7 @@ export const foreignMachines = (m: ContextMatch, machines: readonly OwnedMachine
 		return owner !== undefined && owner !== me;
 	});
 
-export type BulkKey = 'machines' | 'paths' | 'labels' | 'adapters';
+export type BulkKey = 'machines' | 'groups' | 'paths' | 'labels' | 'adapters';
 export type BulkOp =
 	| { op: 'add' | 'remove'; key: BulkKey; values: string[] }
 	| { op: 'clear_machines' }
@@ -172,22 +169,6 @@ export const bulkResult = (outcomes: readonly BulkContextOutcome[]): BulkResult 
 		.map((o) => ({ id: o.id, error: o.error ?? String(o.status ?? '') }))
 });
 
-export function toggleAll(selected: ReadonlySet<string>, shown: readonly string[]): Set<string> {
-	const all = shown.length > 0 && shown.every((id) => selected.has(id));
-	const next = new Set(selected);
-	for (const id of shown) {
-		if (all) next.delete(id);
-		else next.add(id);
-	}
-	return next;
-}
-
-export const itemFilter = (q: string) => {
-	const needle = q.trim().toLowerCase();
-	return (i: Pick<ContextItem, 'title' | 'name'>) =>
-		!needle || i.title.toLowerCase().includes(needle) || i.name.includes(needle);
-};
-
 export const toggleIn = (list: readonly string[], v: string) =>
 	list.includes(v) ? list.filter((x) => x !== v) : [...list, v];
 
@@ -216,19 +197,42 @@ export function lineDiff(before: string, after: string): DiffLine[] {
 	return out;
 }
 
-export type FieldChange = { field: 'title' | 'name' | 'enabled' | 'match' | 'tags'; before: string; after: string };
+export type FieldChange = {
+	field: 'kind' | 'title' | 'name' | 'enabled' | 'match' | 'tags';
+	before: string;
+	after: string;
+};
 
 export function pendingChanges(
-	live: ContextItem,
-	pending: ContextItemSpec,
+	live: Pick<ContextItemSpec, 'kind' | 'title' | 'name' | 'enabled' | 'match' | 'tags'>,
+	next: ContextItemSpec,
 	summary: (m: ContextMatch) => string
 ): FieldChange[] {
 	const rows: FieldChange[] = [
-		{ field: 'title', before: live.title, after: pending.title },
-		{ field: 'name', before: live.name, after: pending.name },
-		{ field: 'enabled', before: String(live.enabled), after: String(pending.enabled) },
-		{ field: 'match', before: summary(live.match), after: summary(pending.match ?? emptyMatch()) },
-		{ field: 'tags', before: (live.tags ?? []).join(', '), after: (pending.tags ?? []).join(', ') }
+		{ field: 'kind', before: live.kind, after: next.kind },
+		{ field: 'title', before: live.title, after: next.title },
+		{ field: 'name', before: live.name, after: next.name },
+		{ field: 'enabled', before: String(live.enabled), after: String(next.enabled) },
+		{ field: 'match', before: summary(cleanMatch(live.match)), after: summary(cleanMatch(next.match)) },
+		{ field: 'tags', before: (live.tags ?? []).join(', '), after: (next.tags ?? []).join(', ') }
 	];
 	return rows.filter((r) => r.before !== r.after);
+}
+
+export function sameSpec(a: ContextItemSpec, b: ContextItemSpec): boolean {
+	const norm = (s: ContextItemSpec) => {
+		const m = cleanMatch(s.match);
+		return JSON.stringify({
+			...s,
+			scope_ref: s.scope_ref ?? null,
+			match: {
+				...m,
+				reach: reachOf(m),
+				dispatch: !!m.dispatch,
+				dispatchers: m.dispatchers ?? [],
+				profiles: m.profiles ?? []
+			}
+		});
+	};
+	return norm(a) === norm(b);
 }
