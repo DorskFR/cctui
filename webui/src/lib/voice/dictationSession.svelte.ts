@@ -37,7 +37,8 @@ export class DictationSession {
 		}
 	);
 	readonly #gesture = new TapHold(() => this.#dictation.heard);
-	readonly #ondictated: (text: string) => void;
+	readonly #ondictated: (text: string, send: boolean) => void;
+	#send = false;
 	readonly #blocked: () => boolean;
 	readonly #live: () => (() => void) | undefined;
 	#startedAt = 0;
@@ -45,7 +46,7 @@ export class DictationSession {
 	#unlisten: (() => void) | null = null;
 
 	constructor(
-		ondictated: (text: string) => void,
+		ondictated: (text: string, send: boolean) => void,
 		blocked: () => boolean = () => false,
 		live: () => (() => void) | undefined = () => undefined
 	) {
@@ -86,7 +87,15 @@ export class DictationSession {
 		this.#act(this.#gesture.toggle(Date.now()));
 	}
 
+	/** Stop and hand the text over to be sent, whatever the auto-send pref says. */
+	send() {
+		if (this.phase !== 'recording') return;
+		this.#send = true;
+		this.toggle();
+	}
+
 	cancel() {
+		this.#send = false;
 		this.#gesture.reset();
 		this.#unlistenRelease();
 		this.#stopClock();
@@ -161,6 +170,8 @@ export class DictationSession {
 
 	async #finish() {
 		this.#stopClock();
+		const send = this.#send;
+		this.#send = false;
 		if (this.phase !== 'recording') {
 			this.#dictation.cancel();
 			return;
@@ -175,6 +186,6 @@ export class DictationSession {
 		} finally {
 			this.phase = 'idle';
 		}
-		if (text) this.#ondictated(text);
+		if (text) this.#ondictated(text, send);
 	}
 }

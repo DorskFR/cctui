@@ -32,7 +32,7 @@
 	}
 	.spawn-dictation.active {
 		width: min(22rem, 70vw);
-		padding-inline-end: var(--sp-1);
+		overflow: hidden;
 		box-shadow: 0 0 0 var(--sp-px) var(--accent);
 		border-radius: var(--r-md);
 		background: var(--bg-elevated);

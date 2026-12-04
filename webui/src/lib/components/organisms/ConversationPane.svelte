@@ -17,7 +17,6 @@
 	import ConversationComposer from './conversation/ConversationComposer.svelte';
 	import ConversationSearchBar from './conversation/ConversationSearchBar.svelte';
 	import PluginPaneHost from './conversation/PluginPaneHost.svelte';
-	import LiveVoiceBar from './conversation/LiveVoiceBar.svelte';
 	import PaneOverlays from './conversation/PaneOverlays.svelte';
 	import { PaneModel } from './conversation/paneModel.svelte';
 	import { guardEscape } from './conversation/escapeGuard';
@@ -248,13 +247,6 @@
 			/>
 			<AutoArchiveNotice {session} onpin={organising ? () => p.togglePin(session) : undefined} />
 
-			{#if voice.live.active}
-				<LiveVoiceBar
-					voice={voice.live}
-					onstop={voice.toggleLive}
-					landed={voiceTranscriptLanded(lines, voice.live.transcript)}
-				/>
-			{/if}
 			{#key p.viewKey}
 				<ConversationComposer
 					bind:this={p.composer}
@@ -262,7 +254,8 @@
 					{archived}
 					lastAgentAt={stream.lastAgentAt}
 					voiceEnabled={p.voiceEnabled}
-					voiceLive={voice.live.active}
+					live={voice.live}
+					liveLanded={voice.live.active && voiceTranscriptLanded(lines, voice.live.transcript)}
 					onvoicelive={voice.caps.live ? voice.toggleLive : undefined}
 					supportsAttachments={p.supportsAttachments}
 					scroll={p.scroll}

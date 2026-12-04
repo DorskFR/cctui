@@ -34,7 +34,8 @@
 	import { wrapRedacted } from '#lib/redactTag.ts';
 	import SendButton from './SendButton.svelte';
 	import VoiceControls from './VoiceControls.svelte';
-	import DictationBar from './DictationBar.svelte';
+	import ComposerVoiceOverlay from './ComposerVoiceOverlay.svelte';
+	import type { LiveVoice } from '#lib/voice/liveVoice.svelte.ts';
 	import { DictationSession } from '#lib/voice/dictationSession.svelte.ts';
 	import { CacheColdClock } from './cacheCold.svelte';
 	import { followupDue } from './contextMeter';
@@ -71,7 +72,8 @@
 		onfollowupstarted,
 		compact = false,
 		voiceEnabled = false,
-		voiceLive = false,
+		live,
+		liveLanded = false,
 		onvoicelive,
 		carriesDraft = () => false
 	}: {
@@ -95,8 +97,10 @@
 		compact?: boolean;
 		/** The instance transcribes speech: show dictation. */
 		voiceEnabled?: boolean;
-		voiceLive?: boolean;
-		/** Voice mode is available: show its toggle. */
+		live?: LiveVoice;
+		/** The live transcript already shows as a message in the conversation. */
+		liveLanded?: boolean;
+		/** Voice mode is available: toggles it. */
 		onvoicelive?: () => void;
 		/** Moving from one session to the other keeps the typed draft, unless
 		 *  the other already has one. */
@@ -104,8 +108,12 @@
 	} = $props();
 
 	let focused = $state(false);
+	const voiceLive = $derived(live?.active === true);
 	// Folded: a tile's composer before it takes focus — the input line alone.
-	const folded = $derived(compact && !focused);
+	const folded = $derived.by(() => compact && !focused && !voiceLive && !dictation.active);
+	$effect(() => {
+		if (archived && voiceLive) onvoicelive?.();
+	});
 
 	// svelte-ignore state_referenced_locally
 	let draftId = session.id;
@@ -382,22 +390,25 @@
 		el.setSelectionRange(next.caret, next.caret);
 	}
 
-	/** A finished dictation: into the draft, or out the way Send would route it
-	 *  when the pref says so, so a cold session gets its follow-up. */
-	async function dictated(text: string) {
-		if (settings.voice.autoSend && route === 'send') return sendText(text, true);
+	/** A finished dictation: out the way Send would route it when its Send ended
+	 *  it or the pref says so, so a cold session gets its follow-up; otherwise
+	 *  into the draft. */
+	async function dictated(text: string, send: boolean) {
+		const out = send || settings.voice.autoSend;
+		if (out && route === 'send') return sendText(text, true);
 		dictatedDraft = true;
 		await insertText(text);
-		if (settings.voice.autoSend) submit();
+		if (out) submit();
 	}
 
 	const dictation = new DictationSession(
-		(text) => void dictated(text),
+		(text, send) => void dictated(text, send),
 		() => voiceLive,
 		() => (voiceLive ? undefined : onvoicelive)
 	);
 	$effect(() => () => dictation.cancel());
 	let leadW = $state(0);
+	let trailW = $state(0);
 
 	/** Quote a message into the draft as a Markdown blockquote, keeping whatever
 	 *  is already typed and leaving the caret under the quote. */
@@ -491,7 +502,6 @@
 	{@attach pickGuard}
 	class:dropping={att.dragActive}
 	class:compact
-	class:live={voiceLive}
 	onfocusin={() => (focused = true)}
 	onfocusout={() => (focused = false)}
 >
@@ -537,6 +547,9 @@
 			<RedactedChips text={input} bind:revealed />
 			<SpeechCapsHint />
 		{/if}
+		{#if live && voiceLive && live.transcript && !liveLanded}
+			<div class="live-transcript"><Text size="sm" tone="muted" truncate>{live.transcript}</Text></div>
+		{/if}
 		{#snippet leadingTools()}
 			<span class="tools" bind:offsetWidth={leadW}>
 				{#if supportsAttachments}
@@ -544,6 +557,7 @@
 						box="md"
 						size={20}
 						variant="ghost"
+						disabled={voiceLive}
 						label={m.composer_attach_files()}
 						title={m.composer_attach_files()}
 						data-journey="attach"
@@ -566,7 +580,7 @@
 					/>
 				{/if}
 				{#if voiceEnabled}
-					<VoiceControls {dictation} disabled={voiceLive} live={!!onvoicelive} />
+					<VoiceControls {dictation} live={!!onvoicelive} onleavelive={voiceLive ? onvoicelive : undefined} />
 				{/if}
 			</span>
 		{/snippet}
@@ -596,32 +610,50 @@
 					oninput={() => resetHistoryNav()}
 				/>
 				{#snippet trailing()}
-					<SendButton
-						items={scheduleItems}
-						disabled={att.uploading ||
-							att.images.pending.length > 0 ||
-							(!input.trim() && att.files.length === 0)}
-						uploading={att.uploading}
-						cacheCold={cache.cold}
-						coldImminent={cache.imminent}
-						coldCountdownSecs={cache.countdownSecs}
-						{burstTokens}
-						{autoFollowupTokens}
-						{route}
-						{launching}
-						menu={schedulingOn || coldItems !== null || autoFollowupTokens !== null}
-						armed={focused || !!input.trim() || att.files.length > 0}
-						onclick={submit}
-					/>
+					<span class="trail" bind:offsetWidth={trailW}>
+						{#if live && voiceLive}
+							<Button
+								size="sm"
+								pressed={live.muted}
+								title={live.muted ? m.voice_live_unmute() : m.voice_live_mute()}
+								onclick={() => live.toggleMute()}
+							>
+								{live.muted ? m.composer_voice_unmute() : m.composer_voice_mute()}
+							</Button>
+						{:else if dictation.active}
+							<Button
+								variant="primary"
+								size="sm"
+								disabled={dictation.phase === 'transcribing'}
+								title={m.voice_dictate_stop()}
+								onclick={() => dictation.send()}
+							>
+								{m.composer_send()}
+							</Button>
+						{:else}
+							<SendButton
+								items={scheduleItems}
+								disabled={att.uploading ||
+									att.images.pending.length > 0 ||
+									(!input.trim() && att.files.length === 0)}
+								uploading={att.uploading}
+								cacheCold={cache.cold}
+								coldImminent={cache.imminent}
+								coldCountdownSecs={cache.countdownSecs}
+								{burstTokens}
+								{autoFollowupTokens}
+								{route}
+								{launching}
+								menu={schedulingOn || coldItems !== null || autoFollowupTokens !== null}
+								armed={focused || !!input.trim() || att.files.length > 0}
+								onclick={submit}
+							/>
+						{/if}
+					</span>
 				{/snippet}
 			</InputGroup>
-			{#if dictation.active}
-				<div class="dictating">
-					<div class="cover"></div>
-					<div class="strip" style:padding-inline-start="{leadW}px">
-						<div class="bar"><DictationBar {dictation} /></div>
-					</div>
-				</div>
+			{#if dictation.active || voiceLive}
+				<ComposerVoiceOverlay {dictation} {live} onstop={onvoicelive} lead={leadW} trail={trailW} />
 			{/if}
 		</div>
 	{/if}
@@ -676,9 +708,6 @@
 	.attachments {
 		width: 100%;
 	}
-	.composer.live {
-		display: none;
-	}
 	.tools {
 		display: inline-flex;
 		align-items: center;
@@ -686,35 +715,12 @@
 	.field {
 		position: relative;
 	}
-	/* Over the field but open above the leading tools, so the mic stays where it was. */
-	.dictating {
-		position: absolute;
-		inset: 0;
-		z-index: 2;
+	.trail {
 		display: flex;
-		flex-direction: column;
-		overflow: hidden;
-		border: var(--sp-px) solid var(--accent);
-		border-radius: var(--r-md);
-		pointer-events: none;
+		align-items: stretch;
 	}
-	.cover {
-		flex: 1;
-		min-height: 0;
-		background: var(--bg-elevated);
-	}
-	.strip {
-		flex: none;
-		display: flex;
-		height: min(100%, calc(var(--control-height-default) - var(--sp-px)));
-	}
-	.bar {
-		flex: 1;
+	.live-transcript {
 		min-width: 0;
-		display: flex;
-		align-items: center;
 		padding-inline: var(--sp-1);
-		background: var(--bg-elevated);
-		pointer-events: auto;
 	}
 </style>
