@@ -5,7 +5,7 @@ import { endpoints, qk, useContextActions, useMachineGroupActions, writableSpec 
 import { errMessage } from '#lib/api.ts';
 import { toasts } from '#lib/toast.svelte.ts';
 import { m } from '#lib/paraglide/messages.js';
-import { bulkRequest, bulkResult, toSpec } from './context.logic';
+import { bulkRequest, bulkResult, toSpec, type BulkOp } from './context.logic';
 import { isBuiltin } from './coverage.logic';
 import { setEnforced, toggleTarget, type BulkAction, type TargetColumn } from './targets.logic';
 
@@ -68,17 +68,20 @@ export function useContextOps() {
 		return failed.length === 0;
 	}
 
-	async function addTarget(picked: ContextItem[], target: TargetColumn) {
+	async function edit(picked: ContextItem[], change: BulkOp) {
 		busy = true;
-		const key = target.kind === 'group' ? 'groups' : 'machines';
 		const ok = await attempt(async () => {
-			const out = bulkResult(await actions.bulk(bulkRequest(picked.map((i) => i.id), { op: 'add', key, values: [target.id] })));
+			const out = bulkResult(await actions.bulk(bulkRequest(picked.map((i) => i.id), change)));
 			const name = (id: string) => picked.find((i) => i.id === id)?.name ?? id.slice(0, 8);
 			report(out.updated, out.failed.map((f) => `${name(f.id)}: ${f.error}`));
 		});
 		busy = false;
 		return ok;
 	}
+
+	const addTarget = (picked: ContextItem[], target: TargetColumn) =>
+		edit(picked, { op: 'add', key: target.kind === 'group' ? 'groups' : 'machines', values: [target.id] });
+	const clearTargets = (picked: ContextItem[]) => edit(picked, { op: 'clear_machines' });
 
 	function report(updated: number, failed: string[]) {
 		if (failed.length) toasts.error(m.context_page_bulk_failed({ updated, failed: failed.length, detail: failed.join('; ') }));
@@ -102,6 +105,7 @@ export function useContextOps() {
 		toggleCell,
 		bulk,
 		addTarget,
+		clearTargets,
 		createGroup,
 		saveGroup,
 		deleteGroup

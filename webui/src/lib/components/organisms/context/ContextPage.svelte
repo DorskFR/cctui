@@ -135,6 +135,7 @@
 		onnew={() => request(NEW, 'content')}
 		onbulk={bulk}
 		onaddtarget={(t: TargetColumn) => ops.addTarget(checkedItems, t)}
+		oncleartargets={() => ops.clearTargets(checkedItems)}
 	/>
 	<div class="body">
 		{#if w.spawn}
