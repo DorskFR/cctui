@@ -4,4 +4,4 @@
  * What `PATCH /context` changes on every listed item. List keys merge into
  * the item's filter; a missing key is left alone.
  */
-export type ContextMatchLists = { machines?: Array<string>, paths?: Array<string>, labels?: Array<string>, adapters?: Array<string>, dispatchers?: Array<string>, profiles?: Array<string>, };
+export type ContextMatchLists = { machines?: Array<string>, groups?: Array<string>, paths?: Array<string>, labels?: Array<string>, adapters?: Array<string>, dispatchers?: Array<string>, profiles?: Array<string>, };

@@ -37,6 +37,9 @@ import type { ConversationSearchResponse } from "@bindings/ConversationSearchRes
 import type { SpawnRequest } from "@bindings/SpawnRequest";
 import type { ContextItem } from "@bindings/ContextItem";
 import type { ContextItemSpec } from "@bindings/ContextItemSpec";
+import type { ContextRevision } from "@bindings/ContextRevision";
+import type { MachineGroup } from "@bindings/MachineGroup";
+import type { MachineGroupSpec } from "@bindings/MachineGroupSpec";
 import type { UpdateContextItemRequest } from "@bindings/UpdateContextItemRequest";
 import type { SettlePendingRequest } from "@bindings/SettlePendingRequest";
 import type { BulkContextUpdate } from "@bindings/BulkContextUpdate";
@@ -402,6 +405,15 @@ export const endpoints = {
         Object.entries(q).filter(([, v]) => !!v),
       ).toString()}`,
     ),
+  contextRevisions: (id: string) =>
+    api.get<ContextRevision[]>(`/context/${encodeURIComponent(id)}/revisions`),
+  machineGroups: () => api.get<MachineGroup[]>("/context/groups"),
+  createMachineGroup: (body: MachineGroupSpec) =>
+    api.post<MachineGroup>("/context/groups", body),
+  updateMachineGroup: (id: string, body: MachineGroupSpec) =>
+    api.patch<MachineGroup>(`/context/groups/${encodeURIComponent(id)}`, body),
+  deleteMachineGroup: (id: string) =>
+    api.del<void>(`/context/groups/${encodeURIComponent(id)}`),
   approveContextPending: (id: string, seen: SettlePendingRequest = {}) =>
     api.post<ContextItem>(`/context/${id}/pending/approve`, seen),
   rejectContextPending: (id: string, seen: SettlePendingRequest = {}) =>

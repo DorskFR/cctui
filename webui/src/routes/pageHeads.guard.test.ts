@@ -18,6 +18,10 @@ const HEADERS: Record<string, { route: string; head: string }> = {
 		route: './accounts/+page.svelte',
 		head: '../lib/components/organisms/accounts/AccountsPanel.svelte'
 	},
+	'/context': {
+		route: './context/+page.svelte',
+		head: '../lib/components/organisms/context/ContextHeader.svelte'
+	},
 	'/schedules': { route: './schedules/+page.svelte', head: './schedules/+page.svelte' },
 	'/webhooks': { route: './webhooks/+page.svelte', head: './webhooks/+page.svelte' },
 	'/settings': { route: './settings/[page]/+page.svelte', head: './settings/[page]/+page.svelte' },

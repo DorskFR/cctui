@@ -256,6 +256,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "followup_queued",
         sql: include_str!("../schema/0040_followup_queued.sql"),
     },
+    Migration {
+        version: 41,
+        name: "context_revisions_and_groups",
+        sql: include_str!("../schema/0041_context_revisions_and_groups.sql"),
+    },
 ];
 
 /// Expand a core installation, or adopt the already migrated full schema.
@@ -441,7 +446,8 @@ mod tests {
                     (37, "bootstrap".to_owned()),
                     (38, "bootstrap".to_owned()),
                     (39, "bootstrap".to_owned()),
-                    (40, "bootstrap".to_owned())
+                    (40, "bootstrap".to_owned()),
+                    (41, "bootstrap".to_owned())
                 ]
             );
 
@@ -555,7 +561,7 @@ mod tests {
             drop(conn);
             let versions: Vec<i64> =
                 installations(&pool, "workspace").await.into_iter().map(|(v, _)| v).collect();
-            assert_eq!(versions.last(), Some(&40));
+            assert_eq!(versions.last(), Some(&41));
             assert!(installations(&pool, super::SEARCH_PACKAGE).await.is_empty());
             assert_eq!(search_text_objects(&pool).await, (false, false, 0, false));
             assert_eq!(insert_and_read_plain_event(&pool).await, "t");
@@ -1133,7 +1139,8 @@ mod tests {
                     (37, "bootstrap".to_owned()),
                     (38, "bootstrap".to_owned()),
                     (39, "bootstrap".to_owned()),
-                    (40, "bootstrap".to_owned())
+                    (40, "bootstrap".to_owned()),
+                    (41, "bootstrap".to_owned())
                 ]
             );
             let rows: i64 =

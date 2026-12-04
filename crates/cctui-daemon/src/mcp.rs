@@ -632,10 +632,11 @@ pub fn context_tool_schema() -> Value {
                 "match": {
                     "type": "object",
                     "description": "When the item applies: keys are AND-ed, values within a key \
-    OR-ed, an empty or missing key matches anything. `machines` and `labels` take ids or \
-    unambiguous names, stored as ids.",
+    OR-ed, an empty or missing key matches anything. `machines`, `groups` (machine groups: a \
+    launch on any member matches) and `labels` take ids or unambiguous names, stored as ids.",
                     "properties": {
                         "machines": strings,
+                        "groups": strings,
                         "paths": strings,
                         "labels": strings,
                         "adapters": strings,
@@ -1404,7 +1405,7 @@ mod tests {
         assert_eq!(props["action"]["enum"], json!(["list", "show", "save", "attach"]));
         assert_eq!(props["mode"]["enum"], json!(["create", "replace", "append"]));
         assert_eq!(props["kind"]["enum"], json!(["memory", "rule", "prompt"]));
-        for key in ["machines", "paths", "labels", "adapters"] {
+        for key in ["machines", "groups", "paths", "labels", "adapters"] {
             assert_eq!(props["match"]["properties"][key]["type"], json!("array"), "{key}");
         }
         for key in ["name", "title", "body", "names"] {

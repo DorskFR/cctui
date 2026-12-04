@@ -9,6 +9,8 @@ import {
 	firstMatchingRow,
 	fuzzyMatches,
 	HELP_ROUTE,
+	CONTEXT_ROUTE,
+	contextReviewHref,
 	hrefForHash,
 	isFiltered,
 	isSettingsPage,
@@ -119,7 +121,7 @@ describe('old settings URLs', () => {
 		security: '/settings/accounts#security',
 		macros: '/settings/sessions#launch',
 		execution: '/settings/sessions#launch',
-		context: '/settings/privacy#context',
+		context: '/context',
 		voice: '/settings/notifications#voice',
 		users: '/settings/instance#instance-users',
 		dispatchers: '/settings/instance#instance-users',
@@ -133,7 +135,7 @@ describe('old settings URLs', () => {
 	it('covers every former page that is not a page any more', () => {
 		expect(Object.keys(LEGACY_PAGES).sort()).toEqual(Object.keys(OLD_PAGES).sort());
 		for (const target of Object.values(LEGACY_PAGES)) {
-			if (target === HELP_ROUTE) continue;
+			if (target === HELP_ROUTE || target === CONTEXT_ROUTE) continue;
 			const [path, hash] = target.replace('/settings/', '').split('#');
 			expect(isSettingsPage(path)).toBe(true);
 			expect(SETTINGS_SECTIONS[path as (typeof SETTINGS_PAGES)[number]]).toContain(hash);
@@ -177,7 +179,7 @@ describe('old /settings#anchor links', () => {
 		['#upstreams', '/settings/instance#instance-gateway'],
 		['#spawn-limits', '/settings/instance#instance-limits'],
 		['#redaction', '/settings/privacy#privacy'],
-		['#memory', '/settings/privacy#context'],
+		['#memory', '/context'],
 		['#skills', '/settings/plugins'],
 		['#resources', '/settings/layout#layout'],
 		['#access', '/settings/instance#instance-users'],
@@ -291,5 +293,14 @@ describe('settings pages by announced features and role', () => {
 		expect(settingsPageFeature('accounts')).toBeNull();
 		expect(settingsPageFeature('instance')).toBeNull();
 		expect(settingsPageFeature('nope')).toBeNull();
+	});
+});
+
+describe('the old Settings › Context review link', () => {
+	it('forwards ?review=<id> to the Context page', () => {
+		expect(contextReviewHref('?review=abc-123')).toBe('/context?review=abc-123');
+		expect(contextReviewHref('?q=1&review=a%2Fb')).toBe('/context?review=a%2Fb');
+		expect(contextReviewHref('')).toBeNull();
+		expect(contextReviewHref('?review=')).toBeNull();
 	});
 });

@@ -89,7 +89,7 @@
 		margin-inline: auto;
 		display: grid;
 		grid-auto-flow: column;
-		grid-auto-columns: 1fr;
+		grid-auto-columns: minmax(0, 1fr);
 		min-width: 0;
 	}
 	.nav.inline {
