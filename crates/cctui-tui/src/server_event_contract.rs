@@ -17,7 +17,7 @@ use uuid::Uuid;
 use crate::app::Action;
 use crate::app::server_event::to_actions;
 
-const VARIANT_COUNT: usize = 42;
+const VARIANT_COUNT: usize = 43;
 
 fn uuid() -> Uuid {
     Uuid::nil()
@@ -245,6 +245,7 @@ fn fleet_samples() -> Vec<ServerEvent> {
             rule: "no-curl".to_owned(),
         },
         ServerEvent::PtyChunk { session_id: "s-1".to_owned(), data: "AAAA".to_owned() },
+        ServerEvent::SignInLink { session_id: "s-1".to_owned(), url: "https://x".to_owned() },
         ServerEvent::GuardStepState {
             session_id: "s-1".to_owned(),
             state: cctui_proto::guard_step::GuardStepState {
@@ -324,6 +325,7 @@ fn variant_name(event: &ServerEvent) -> &'static str {
         ServerEvent::LimitResetRedeemed { .. } => "limit_reset_redeemed",
         ServerEvent::ToolCallBlocked { .. } => "tool_call_blocked",
         ServerEvent::PtyChunk { .. } => "pty_chunk",
+        ServerEvent::SignInLink { .. } => "sign_in_link",
         ServerEvent::GuardStepState { .. } => "guard_step_state",
         ServerEvent::TextDelta { .. } => "text_delta",
         ServerEvent::ScheduledLaunch { .. } => "scheduled_launch",

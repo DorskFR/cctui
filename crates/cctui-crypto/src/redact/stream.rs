@@ -9,8 +9,11 @@ const KEY_BLOCK_CLOSE: &str = "-----END ";
 
 /// `NAME =` and `label:` widen the hold to the line: the detector needs that
 /// prefix in the same haystack as the value.
-fn secret_hold_from(s: &str) -> usize {
+fn secret_hold_from(s: &str, unredacted: bool) -> usize {
     let floor = s.ceil_char_boundary(s.len().saturating_sub(STREAM_HOLD_MAX));
+    if unredacted && let Some(at) = super::unredacted::open_at(&s[floor..]) {
+        return floor + at;
+    }
     if let Some(at) = s[floor..].rfind(KEY_BLOCK_OPEN) {
         let open = floor + at;
         if !s[open..].contains(KEY_BLOCK_CLOSE) {
@@ -35,7 +38,7 @@ pub fn split_streamed_secrets(s: &str, patterns: &CompiledPatterns) -> (String, 
     if patterns.is_empty() {
         return (s.to_owned(), String::new());
     }
-    let cut = secret_hold_from(s);
+    let cut = secret_hold_from(s, patterns.honours_unredacted());
     let (ready, hold) = s.split_at(cut);
     let emit =
         redact_string(ready, patterns, &mut BTreeMap::new()).unwrap_or_else(|| ready.to_owned());
@@ -129,6 +132,16 @@ mod tests {
         let text = format!("{}é", "é".repeat(STREAM_HOLD_MAX));
         let (shown, held) = stream(&[&text]);
         assert_eq!(format!("{shown}{held}"), text);
+    }
+
+    #[test]
+    fn an_open_unredacted_span_is_held_until_it_closes() {
+        let p = compile(true, &[], KEY).honouring_unredacted();
+        let secret = "Zq8Lm2Vx9Rt4Kp7Wb3Nc6Hd1Fg5Js0Ye8Ua2Xo4Iq7Tv";
+        let (first, hold) = split_streamed_secrets(&format!("ok <unredacted>id {secret}"), &p);
+        assert_eq!(first, "ok ");
+        let (rest, _) = split_streamed_secrets(&format!("{hold}</unredacted> end"), &p);
+        assert!(rest.contains(secret), "{rest}");
     }
 
     #[test]

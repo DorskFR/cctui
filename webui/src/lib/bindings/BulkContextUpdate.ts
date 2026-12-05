@@ -6,4 +6,13 @@ import type { ContextMatchSet } from "./ContextMatchSet";
  * `PATCH /context`: one edit applied to many items, directly, with no
  * approval proposal.
  */
-export type BulkContextUpdate = { ids: string[], add?: ContextMatchLists, remove?: ContextMatchLists, set?: ContextMatchSet, };
+export type BulkContextUpdate = { ids: string[], add?: ContextMatchLists, remove?: ContextMatchLists, set?: ContextMatchSet, 
+/**
+ * `rule` or `memory`: turns Enforced on or off. A prompt is refused.
+ */
+kind?: string, enabled?: boolean, 
+/**
+ * Delete every item instead of editing it; each outcome carries the item
+ * as it was. Combined with any other change it is refused.
+ */
+delete?: boolean, };

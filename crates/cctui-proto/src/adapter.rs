@@ -602,6 +602,13 @@ pub enum AdapterEvent {
         local_id: String,
         data: String,
     },
+    /// An allow-listed sign-in URL printed in a watched terminal. Never
+    /// persisted. Send only to a server that advertises
+    /// [`crate::capability::SIGN_IN_LINKS`].
+    SignInLink {
+        local_id: String,
+        url: String,
+    },
     /// A slice of assistant text as the harness streams it, sent only while
     /// [`AdapterCommand::WatchText`] is on. The final `Message` stays the
     /// source of truth. Never persisted.

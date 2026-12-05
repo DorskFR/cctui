@@ -30,6 +30,12 @@ pub async fn on_relay_event<S: SessionsContext>(
                 data,
             });
         }
+        AdapterEvent::SignInLink { local_id, url } => {
+            state.bus().publish_server(cctui_proto::ws::ServerEvent::SignInLink {
+                session_id: local_id,
+                url,
+            });
+        }
         AdapterEvent::TextDelta { local_id, item_id, delta } => {
             state.bus().publish_server(cctui_proto::ws::ServerEvent::TextDelta {
                 session_id: local_id,

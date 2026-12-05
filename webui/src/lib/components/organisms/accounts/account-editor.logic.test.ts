@@ -124,13 +124,7 @@ describe('accountActions', () => {
 		expect(accountActions(true, false)).toEqual(['edit', 'delete']);
 	});
 
-	it('offers a non-owner no edit, delete or add-provider', () => {
-		for (const canAdd of [true, false]) {
-			const actions = accountActions(false, canAdd);
-			expect(actions).toEqual(['view']);
-			expect(actions).not.toContain('edit');
-			expect(actions).not.toContain('delete');
-			expect(actions).not.toContain('add-provider');
-		}
+	it('offers a non-owner no account action, not even a view of the page the card repeats', () => {
+		for (const canAdd of [true, false]) expect(accountActions(false, canAdd)).toEqual([]);
 	});
 });

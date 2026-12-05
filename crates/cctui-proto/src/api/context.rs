@@ -350,6 +350,18 @@ pub struct BulkContextUpdate {
     #[serde(default)]
     #[cfg_attr(test, ts(as = "Option<ContextMatchSet>", optional))]
     pub set: ContextMatchSet,
+    /// `rule` or `memory`: turns Enforced on or off. A prompt is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub enabled: Option<bool>,
+    /// Delete every item instead of editing it; each outcome carries the item
+    /// as it was. Combined with any other change it is refused.
+    #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    pub delete: bool,
 }
 
 /// One item's outcome in a bulk edit: the item as it now stands, or why it
@@ -386,6 +398,13 @@ pub struct ContextRevision {
     /// The agent session that wrote it; `None` for a human edit.
     #[serde(default)]
     pub by_session: Option<String>,
+    /// The user who saved or approved it; `None` for an agent's own write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(type = "string", optional))]
+    pub by_user: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub by_user_name: Option<String>,
     #[cfg_attr(test, ts(type = "string"))]
     pub created_at: DateTime<Utc>,
 }

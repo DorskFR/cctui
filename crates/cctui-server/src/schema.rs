@@ -261,6 +261,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "context_revisions_and_groups",
         sql: include_str!("../schema/0041_context_revisions_and_groups.sql"),
     },
+    Migration {
+        version: 42,
+        name: "context_revision_authors",
+        sql: include_str!("../schema/0042_context_revision_authors.sql"),
+    },
 ];
 
 /// Expand a core installation, or adopt the already migrated full schema.
@@ -447,7 +452,8 @@ mod tests {
                     (38, "bootstrap".to_owned()),
                     (39, "bootstrap".to_owned()),
                     (40, "bootstrap".to_owned()),
-                    (41, "bootstrap".to_owned())
+                    (41, "bootstrap".to_owned()),
+                    (42, "bootstrap".to_owned())
                 ]
             );
 
@@ -561,7 +567,7 @@ mod tests {
             drop(conn);
             let versions: Vec<i64> =
                 installations(&pool, "workspace").await.into_iter().map(|(v, _)| v).collect();
-            assert_eq!(versions.last(), Some(&41));
+            assert_eq!(versions.last(), Some(&42));
             assert!(installations(&pool, super::SEARCH_PACKAGE).await.is_empty());
             assert_eq!(search_text_objects(&pool).await, (false, false, 0, false));
             assert_eq!(insert_and_read_plain_event(&pool).await, "t");
@@ -1140,7 +1146,8 @@ mod tests {
                     (38, "bootstrap".to_owned()),
                     (39, "bootstrap".to_owned()),
                     (40, "bootstrap".to_owned()),
-                    (41, "bootstrap".to_owned())
+                    (41, "bootstrap".to_owned()),
+                    (42, "bootstrap".to_owned())
                 ]
             );
             let rows: i64 =

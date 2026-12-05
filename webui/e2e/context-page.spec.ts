@@ -261,15 +261,21 @@ test('the old settings review link opens the entry on its revisions', async ({ p
 
 test('checked rows are enforced together from the header', async ({ page }) => {
 	await page.setViewportSize({ width: 1600, height: 900 });
-	const { calls } = await stub(page);
+	const { calls, items } = await stub(page);
 	await page.goto('/context');
 	await row(page, 'house-note-01').getByRole('checkbox').check({ force: true });
 	await row(page, 'house-note-02').getByRole('checkbox').check({ force: true });
 	const bulk = page.locator('[data-bulk]');
 	await expect(bulk).toContainText('2 selected');
 	await bulk.getByRole('button', { name: 'Enforce', exact: true }).click();
-	await expect.poll(() => calls.filter((c) => c.method === 'PATCH').length).toBe(2);
-	for (const c of calls) expect((c.body as { spec: { kind: string } }).spec.kind).toBe('rule');
+	await expect.poll(() => calls.filter((c) => c.method === 'PATCH').length).toBe(1);
+	expect(calls).toEqual([
+		{
+			method: 'PATCH',
+			path: '/context',
+			body: { ids: ['house-note-01', 'house-note-02'].map((n) => items.find((i) => i.name === n)!.id), kind: 'rule' }
+		}
+	]);
 	await bulk.getByRole('button', { name: 'Clear selection' }).click();
 	await expect(bulk).toHaveCount(0);
 });

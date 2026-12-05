@@ -119,7 +119,9 @@ pub(super) fn driver() -> (Driver, mpsc::Receiver<AdapterEvent>) {
         hook_socket_path: tmp.join("hook.sock"),
         supervise_daemon: false,
     };
-    (Driver::new(cfg, tx, cmd_rx, CancellationToken::new()), rx)
+    let mut d = Driver::new(cfg, tx, cmd_rx, CancellationToken::new());
+    d.boot_grace = super::boot_grace::BootGrace::new(Duration::ZERO, |_| false);
+    (d, rx)
 }
 
 /// Write a subagent transcript under the parent's `subagents/` dir so a

@@ -102,6 +102,16 @@ describe('passkey sign-in', () => {
 		expect(auth.isAuthed).toBe(true);
 	});
 
+	it('opens the prompt before awaiting anything, with the timeout the caller set', async () => {
+		apiFetch.mockResolvedValueOnce(ok());
+		const answered = auth.answerPasskeyChallenge(
+			{ ceremony: 'c1', options: { publicKey: { timeout: 300_000 } } as never },
+			{ timeout: 60_000 }
+		);
+		expect(getPasskey).toHaveBeenLastCalledWith({ publicKey: { timeout: 60_000 } }, { signal: undefined });
+		expect(await answered).toBe(true);
+	});
+
 	it('does not probe when the server refuses the assertion', async () => {
 		apiFetch.mockResolvedValueOnce(challenge()).mockResolvedValueOnce(refused());
 		expect(await auth.loginWithPasskey()).toBe(false);

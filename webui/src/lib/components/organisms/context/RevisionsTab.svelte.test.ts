@@ -26,13 +26,14 @@ const item = (over: Partial<ContextItem> = {}): ContextItem => ({
 	updated_at: '2026-11-03T00:00:00Z',
 	...over
 });
-const rev = (version: number, body: string, by: string | null = null): ContextRevision => ({
+const rev = (version: number, body: string, by: string | null = null, user?: string): ContextRevision => ({
 	version,
 	spec: { ...toSpec(item()), body },
 	by_session: by,
+	...(user ? { by_user: `u-${user}`, by_user_name: user } : {}),
 	created_at: `2026-11-0${version}T00:00:00Z`
 });
-const revisions = [rev(3, 'use gh\nuse yt'), rev(2, 'use gh', 'aaaabbbb-cccc'), rev(1, 'use git')];
+const revisions = [rev(3, 'use gh\nuse yt', null, 'bob'), rev(2, 'use gh', 'aaaabbbb-cccc'), rev(1, 'use git')];
 
 let comp: ReturnType<typeof mount> | null = null;
 afterEach(() => {
@@ -72,6 +73,13 @@ describe('RevisionsTab', () => {
 		expect(document.querySelector('[data-rev="3"]')?.textContent).toContain('current');
 		expect(document.querySelector('[data-rev="1"]')?.textContent).toContain('you');
 		expect(document.querySelector('[data-rev="2"] a')?.getAttribute('href')).toBe('/sessions/aaaabbbb-cccc');
+	});
+
+	it('names the user who made a human revision', () => {
+		render();
+		const v3 = document.querySelector('[data-rev="3"] small')?.textContent ?? '';
+		expect(v3).toContain('bob');
+		expect(v3).not.toContain('you');
 	});
 
 	it('diffs the selected version against the one before and restores it', () => {

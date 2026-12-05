@@ -135,6 +135,7 @@ pub fn to_actions(event: ServerEvent) -> Vec<Action> {
             vec![Action::Terminal(TerminalAction::Chunk { session_id, data })]
         }
         ServerEvent::TextDelta { .. } => waived("the TUI never watches streamed text"),
+        ServerEvent::SignInLink { .. } => waived("the TUI terminal view shows the URL itself"),
         ServerEvent::ScheduledLaunch { .. } => {
             waived("a draft is a session row the list refresh carries")
         }

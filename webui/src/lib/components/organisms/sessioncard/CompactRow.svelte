@@ -93,101 +93,115 @@
 		if (!(e.currentTarget as HTMLElement).contains(e.relatedTarget as Node | null)) hovered = false;
 	}}
 	class:one={oneLine} class:child={view.child} class:idle={!live} class:stale={view.stale} class:draft={view.draft}>
-	<span class="gut">
-		{#if actions.selectable}
-			<Gutter child={false} selectable selected={actions.selected} subagentToggles={[]} />
-		{:else if pinnable && !view.child}
-			<span class="star" class:on={s.pinned}>
-				<IconButton
-					icon="star"
-					filled={s.pinned}
-					variant="ghost"
-					inline
-					size={14}
-					label={s.pinned ? m.sessions_unpin_aria() : m.sessions_pin_aria()}
-					title={s.pinned ? m.sessions_unpin_title() : m.sessions_pin_title()}
-					pressed={s.pinned}
-					onpointerdown={(e) => e.stopPropagation()}
-					onclick={pin}
-				/>
-			</span>
-		{/if}
-	</span>
-
-	<div class="l1">
-		{#if view.child}<span class="arrow" aria-hidden="true">↳</span>{/if}
-		<span
-			class="slot"
-			class:unread={view.unreadCount > 0}
-			title={view.unreadCount > 0 ? m.sessions_unread_title({ count: view.unreadCount }) : undefined}
-			><SessionDot session={s} livenessClass={view.livenessClass} now={view.now} /></span
-		>
-		<span class="title" data-journey="title">{view.title}</span>
-		{#if !view.child}
-			{@render subToggles()}
-			{#if actions.showLabels && (s.labels.length > 0 || (actions.labelEditable && showAddLabel))}
-				<span class="labels"
-					><LabelBadge
-						labels={s.labels}
-						editable={actions.labelEditable}
-						addHidden={!showAddLabel}
-						allLabels={actions.allLabels}
-						onCreate={actions.onCreateLabel}
-						onAttach={(lid) => actions.onAttachLabel?.(s.id, lid)}
-						onDetach={(lid) => actions.onDetachLabel?.(s.id, lid)}
-						onUpdate={actions.onUpdateLabel}
-						onDelete={actions.onDeleteLabel}
-						onOpenChange={(o) => (labelsOpen = o)}
-					/></span
-				>
+	<div class="body">
+		<span class="gut">
+			{#if actions.selectable}
+				<Gutter child={false} selectable selected={actions.selected} subagentToggles={[]} />
+			{:else if pinnable && !view.child}
+				<span class="star" class:on={s.pinned}>
+					<IconButton
+						icon="star"
+						filled={s.pinned}
+						variant="ghost"
+						inline
+						size={14}
+						label={s.pinned ? m.sessions_unpin_aria() : m.sessions_pin_aria()}
+						title={s.pinned ? m.sessions_unpin_title() : m.sessions_pin_title()}
+						pressed={s.pinned}
+						onpointerdown={(e) => e.stopPropagation()}
+						onclick={pin}
+					/>
+				</span>
 			{/if}
-		{/if}
-	</div>
+		</span>
 
-	<div class="m1">
-		{#if view.showStatusBadge}<Badge tone={statusBadgeTone(s.status)} size="xs" style="flex:none"
-				>{statusLabel(s.status)}</Badge
-			>{/if}
-		<Badges {view} compact />
-		{#if oneLine && model}<span class="model" title={s.model}>{model}</span>{/if}
-		{#if oneLine}{@render tokens()}{/if}
-		{@render time()}
-	</div>
-
-	<div class="l2">
-		{#if !view.child}
-			<span class="who">
-				<span class="slot" class:named={settings.accountNames}
-					><AccountBadge name={s.account_name} warn={accountTrafficWarning(s)} showName={settings.accountNames} /></span
-				>
-				{#if view.showMachine}<span class="machine" style:--mh={hashHue(machine)} title={machine}
-						><span class="m-full">{machine}</span><span class="m-initial">{machineInitial(machine)}</span></span
-					>{/if}
-			</span>
-			<span class="cwd" title={s.working_dir}>{projectOf(s.working_dir)}</span>
-			{#if branch}<span class="branch" title={m.sessions_branch_title({ branch })}>⑂ {branch}</span>{/if}
-		{/if}
-		{#if preview}<span class="preview" class:hit={!!s.match_snippet}>{preview}</span>{/if}
-	</div>
-
-	{#if !oneLine}
-		<div class="m2">
-			{#if model}<span class="model" title={s.model}>{model}</span>{/if}
-			{@render tokens()}
+		<div class="l1">
+			{#if view.child}<span class="arrow" aria-hidden="true">↳</span>{/if}
+			<span
+				class="slot"
+				class:unread={view.unreadCount > 0}
+				title={view.unreadCount > 0 ? m.sessions_unread_title({ count: view.unreadCount }) : undefined}
+				><SessionDot session={s} livenessClass={view.livenessClass} now={view.now} /></span
+			>
+			<span class="title" data-journey="title">{view.title}</span>
+			{#if !view.child}
+				{@render subToggles()}
+				{#if actions.showLabels && (s.labels.length > 0 || (actions.labelEditable && showAddLabel))}
+					<span class="labels"
+						><LabelBadge
+							labels={s.labels}
+							editable={actions.labelEditable}
+							addHidden={!showAddLabel}
+							allLabels={actions.allLabels}
+							onCreate={actions.onCreateLabel}
+							onAttach={(lid) => actions.onAttachLabel?.(s.id, lid)}
+							onDetach={(lid) => actions.onDetachLabel?.(s.id, lid)}
+							onUpdate={actions.onUpdateLabel}
+							onDelete={actions.onDeleteLabel}
+							onOpenChange={(o) => (labelsOpen = o)}
+						/></span
+					>
+				{/if}
+			{/if}
 		</div>
-	{/if}
+
+		<div class="m1">
+			{#if view.showStatusBadge}<Badge tone={statusBadgeTone(s.status)} size="xs" style="flex:none"
+					>{statusLabel(s.status)}</Badge
+				>{/if}
+			<Badges {view} compact />
+			{#if oneLine && model}<span class="model" title={s.model}>{model}</span>{/if}
+			{#if oneLine}{@render tokens()}{/if}
+			{@render time()}
+		</div>
+
+		<div class="l2">
+			{#if !view.child}
+				<span class="who">
+					<span class="slot" class:named={settings.accountNames}
+						><AccountBadge name={s.account_name} warn={accountTrafficWarning(s)} showName={settings.accountNames} /></span
+					>
+					{#if view.showMachine}<span class="machine" style:--mh={hashHue(machine)} title={machine}
+							><span class="m-full">{machine}</span><span class="m-initial">{machineInitial(machine)}</span></span
+						>{/if}
+				</span>
+				<span class="cwd" title={s.working_dir}>{projectOf(s.working_dir)}</span>
+				{#if branch}<span class="branch" title={m.sessions_branch_title({ branch })}>⑂ {branch}</span>{/if}
+			{/if}
+			{#if preview}<span class="preview" class:hit={!!s.match_snippet}>{preview}</span>{/if}
+		</div>
+
+		{#if !oneLine}
+			<div class="m2">
+				{#if model}<span class="model" title={s.model}>{model}</span>{/if}
+				{@render tokens()}
+			</div>
+		{/if}
+	</div>
 
 	{#if view.draft}<div class="act"><DraftActions {view} {actions} /></div>{/if}
 </div>
 
 <style>
 	.sr {
+		display: flex;
+		align-items: center;
+		gap: var(--sp-2);
+		min-width: 0;
+		font-size: var(--fs-xs);
+	}
+	.body {
+		flex: 1 1 0;
 		display: grid;
 		grid-template-columns: 14px minmax(0, 1fr) auto;
 		column-gap: 6px;
 		row-gap: 3px;
 		min-width: 0;
-		font-size: var(--fs-xs);
+	}
+	/* The actions own their column: row text that does not fit is cut at the
+	   body's edge rather than painted under the buttons. */
+	.draft .body {
+		overflow-x: clip;
 	}
 	.gut {
 		grid-row: 1;
@@ -212,16 +226,10 @@
 		grid-row: 2;
 		grid-column: 3;
 	}
-	.draft {
-		grid-template-columns: 14px minmax(0, 1fr) auto auto;
-	}
 	.act {
-		grid-row: 1 / span 2;
-		grid-column: 4;
-		align-self: center;
+		flex: none;
 		display: flex;
-		justify-content: flex-end;
-		min-width: 0;
+		align-items: center;
 	}
 	.l1,
 	.l2 {
@@ -380,7 +388,7 @@
 	}
 
 	/* One line: compact density and subagent children. */
-	.one {
+	.one .body {
 		display: flex;
 		align-items: center;
 		gap: var(--sp-2);
@@ -424,10 +432,7 @@
 	/* Zero block size, like .labels: the 2rem group fills the row's padding
 	   instead of making a one-line draft row taller than its neighbours. */
 	.one .act {
-		order: 3;
-		flex: none;
 		height: 0;
-		align-items: center;
 	}
 	.stale {
 		opacity: 0.6;

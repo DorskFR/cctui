@@ -69,7 +69,9 @@ impl Driver {
         // Status build below.
         let observed_efforts = super::super::envcheck::worker_efforts(&plan.now_shorts).await;
 
+        let now = Instant::now();
         for job in plan.visible.iter().filter(|j| plan.started.contains(&j.short)) {
+            self.boot_grace.note(&job.short, now);
             self.adopt_started(job).await;
         }
         for job in &plan.visible {
@@ -84,6 +86,7 @@ impl Driver {
         self.tail_transcripts().await;
         self.scan_task_lists(crate::servercaps::server_supports(cctui_proto::capability::TODOS))
             .await;
+        let held = self.hold_gone(&mut plan.gone, &plan.spare_sightings);
         for short in &plan.gone {
             self.reap_gone(short).await;
         }
@@ -104,6 +107,32 @@ impl Driver {
 
         self.liveness.retain(&plan.now_shorts);
         self.roster = plan.now_shorts;
+        self.roster.extend(held);
+    }
+
+    /// Removes from `gone` the shorts with no job state on disk that may still
+    /// be running, and returns them: they stay in the roster and are judged
+    /// again on the next poll.
+    fn hold_gone(&self, gone: &mut Vec<String>, spare_sightings: &[String]) -> Vec<String> {
+        let now = Instant::now();
+        let claimed: HashSet<String> =
+            spare_sightings.iter().filter_map(|id| self.short_by_session.get(id)).collect();
+        let mut held = Vec::new();
+        gone.retain(|short| {
+            if StateJson::read(&self.cfg.jobs_root, short).is_some() {
+                return true;
+            }
+            let why = if claimed.contains(short) {
+                Some("a listed spare still runs its session")
+            } else {
+                self.boot_grace.hold(short, now)
+            };
+            let Some(why) = why else { return true };
+            tracing::debug!(%short, why, "not ending a session that left the roster");
+            held.push(short.clone());
+            false
+        });
+        held
     }
 
     async fn adopt_started(&self, job: &LiveSnapshot) {
@@ -289,6 +318,13 @@ impl Driver {
         // Sticky: the caller skips transcript re-pin + Status for this poll.
         // The roster-disappearance branch still cleans up if it later drops
         // off; a revive clears `dead_shorts` so live status resumes.
+        if !state_on_disk
+            && !self.dead_shorts.contains(short)
+            && let Some(why) = self.boot_grace.hold(short, Instant::now())
+        {
+            tracing::debug!(%short, %local_id, why, "not ending a session listed dead");
+            return;
+        }
         if !self.dead_shorts.insert(short.to_owned()) {
             return;
         }
@@ -310,6 +346,8 @@ impl Driver {
             })
             .await;
         } else {
+            tracing::info!(%short, %local_id, "ending a session listed dead with no job state on disk");
+            self.boot_grace.forget(short);
             self.emit(AdapterEvent::SessionEnded {
                 local_id: local_id.to_owned(),
                 reason: EndReason::Completed,
@@ -600,6 +638,7 @@ impl Driver {
     }
 
     async fn reap_gone(&mut self, short: &str) {
+        self.boot_grace.forget(short);
         self.last_status.remove(short);
         if let Ok(mut watch) = self.auto_mode_watch.lock() {
             watch.forget(short);
@@ -649,6 +688,7 @@ impl Driver {
             if hibernated || was_dead {
                 return;
             }
+            tracing::info!(%short, local_id = %loc.local_id, "ending a session that left the roster with no job state on disk");
             self.emit(AdapterEvent::SessionEnded {
                 local_id: loc.local_id,
                 reason: EndReason::Completed,
@@ -656,11 +696,9 @@ impl Driver {
             .await;
             return;
         }
-        self.emit(AdapterEvent::SessionEnded {
-            local_id: announced.unwrap_or_else(|| short.to_owned()),
-            reason: EndReason::Completed,
-        })
-        .await;
+        let local_id = announced.unwrap_or_else(|| short.to_owned());
+        tracing::info!(%short, %local_id, "ending a session that left the roster before its transcript was found");
+        self.emit(AdapterEvent::SessionEnded { local_id, reason: EndReason::Completed }).await;
     }
 
     /// Feed the dispatch turn-complete watcher one roster snapshot
@@ -862,7 +900,10 @@ pub(super) fn parse_permission_needs(needs: &str) -> (String, String) {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::super::SPARE_SOURCE;
+    use super::super::boot_grace::BootGrace;
     use super::super::test_support::*;
     use super::*;
 
@@ -1047,6 +1088,105 @@ mod tests {
         d.apply_snapshot(vec![dead]).await;
         let evt = rx.recv().await.unwrap();
         assert!(matches!(evt, AdapterEvent::SessionEnded { .. }));
+    }
+
+    fn ended(rx: &mut tokio::sync::mpsc::Receiver<AdapterEvent>) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Ok(evt) = rx.try_recv() {
+            if let AdapterEvent::SessionEnded { local_id, .. } = evt {
+                out.push(local_id);
+            }
+        }
+        out
+    }
+
+    fn booting_driver(
+        worker_alive: fn(&str) -> bool,
+    ) -> (Driver, tokio::sync::mpsc::Receiver<AdapterEvent>) {
+        let (mut d, rx) = driver();
+        d.boot_grace = BootGrace::new(Duration::from_mins(3), worker_alive);
+        (d, rx)
+    }
+
+    #[tokio::test]
+    async fn a_booting_session_missing_from_the_roster_is_not_ended_until_the_grace_ends() {
+        let (mut d, mut rx) = booting_driver(|_| false);
+        d.apply_snapshot(vec![snap("b0071001", "working", None)]).await;
+        while rx.try_recv().is_ok() {}
+
+        d.apply_snapshot(vec![]).await;
+        assert!(ended(&mut rx).is_empty(), "no state.json and missing, but still booting");
+        assert!(d.roster.contains("b0071001"), "held for the next poll");
+
+        d.boot_grace.expire();
+        d.apply_snapshot(vec![]).await;
+        assert_eq!(ended(&mut rx), ["b0071001-uuid"]);
+        assert!(!d.roster.contains("b0071001"));
+    }
+
+    #[tokio::test]
+    async fn a_booting_session_listed_dead_is_not_ended_until_the_grace_ends() {
+        let (mut d, mut rx) = booting_driver(|_| false);
+        d.apply_snapshot(vec![snap("b0071002", "working", None)]).await;
+        while rx.try_recv().is_ok() {}
+
+        let mut dead = snap("b0071002", "working", None);
+        dead.dead = true;
+        d.apply_snapshot(vec![dead.clone()]).await;
+        assert!(ended(&mut rx).is_empty(), "no state.json and dead, but still booting");
+
+        d.boot_grace.expire();
+        d.apply_snapshot(vec![dead]).await;
+        assert_eq!(ended(&mut rx), ["b0071002-uuid"]);
+    }
+
+    #[tokio::test]
+    async fn a_held_session_that_comes_back_resumes_without_a_second_start() {
+        let (mut d, mut rx) = booting_driver(|_| false);
+        d.apply_snapshot(vec![snap("b0071003", "working", None)]).await;
+        while rx.try_recv().is_ok() {}
+        d.apply_snapshot(vec![]).await;
+
+        d.apply_snapshot(vec![snap("b0071003", "busy", None)]).await;
+        let mut events = Vec::new();
+        while let Ok(evt) = rx.try_recv() {
+            events.push(evt);
+        }
+        assert!(events.iter().all(|e| !matches!(
+            e,
+            AdapterEvent::SessionStarted { .. } | AdapterEvent::SessionEnded { .. }
+        )));
+        assert!(events.iter().any(|e| matches!(e, AdapterEvent::Status { .. })));
+    }
+
+    #[tokio::test]
+    async fn a_session_whose_worker_process_is_alive_is_not_ended_after_the_grace() {
+        let (mut d, mut rx) = driver();
+        d.boot_grace = BootGrace::new(Duration::ZERO, |short| short == "b0071004");
+        d.apply_snapshot(vec![snap("b0071004", "working", None)]).await;
+        while rx.try_recv().is_ok() {}
+
+        d.apply_snapshot(vec![]).await;
+        let mut dead = snap("b0071004", "working", None);
+        dead.dead = true;
+        d.apply_snapshot(vec![dead]).await;
+        assert!(ended(&mut rx).is_empty(), "the worker process is still running");
+    }
+
+    #[tokio::test]
+    async fn a_session_a_listed_spare_still_runs_is_not_ended() {
+        let (mut d, mut rx) = driver();
+        d.apply_snapshot(vec![snap("b0071005", "working", None)]).await;
+        while rx.try_recv().is_ok() {}
+
+        let mut spare = snap("5a5a0005", "working", None);
+        spare.source = Some(SPARE_SOURCE.into());
+        spare.session_id = Some("b0071005-uuid".into());
+        d.apply_snapshot(vec![spare]).await;
+        assert!(ended(&mut rx).is_empty(), "a claimed spare runs its session");
+
+        d.apply_snapshot(vec![]).await;
+        assert_eq!(ended(&mut rx), ["b0071005-uuid"]);
     }
 
     #[tokio::test]

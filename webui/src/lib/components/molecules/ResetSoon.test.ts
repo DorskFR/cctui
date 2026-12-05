@@ -104,7 +104,8 @@ describe('the reset chip', () => {
 		expect(c?.tagName).toBe('A');
 		expect(c?.getAttribute('href')).toBe('/accounts/a1/providers/p1/resets');
 		expect(c?.getAttribute('title')?.split('\n')[0]).toBe('Full reset (Weekly + 5 hr)');
-		expect(c?.textContent).toContain('reset expires in 2d');
+		expect(c?.textContent?.trim()).toMatch(/^1 reset · 2d \dh$/);
+		expect(c?.getAttribute('title')).toContain('reset expires in 2d');
 	});
 
 	it('stays muted beyond the threshold but names the soonest expiry', () => {
@@ -114,7 +115,7 @@ describe('the reset chip', () => {
 		});
 		flushSync();
 		expect(chip()?.getAttribute('data-reset-soon')).toBe('none');
-		expect(chip()?.textContent?.trim()).toBe('2 resets · next expires in 20d');
+		expect(chip()?.textContent?.trim()).toBe('2 resets · 20d');
 	});
 
 	it('renders nothing without a claimable reset', () => {

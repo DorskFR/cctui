@@ -7,7 +7,10 @@
 	import { DictationSession } from '#lib/voice/dictationSession.svelte.ts';
 	import { dictateIntoPrompt, type DictationTarget } from './spawnDictation';
 
-	let { sf }: { sf: DictationTarget & { busy: boolean } } = $props();
+	let {
+		sf,
+		active = $bindable(false)
+	}: { sf: DictationTarget & { busy: boolean }; active?: boolean } = $props();
 
 	const voiceConfig = useVoiceConfig();
 	const caps = $derived(voiceCaps(voiceConfig.data));
@@ -16,12 +19,18 @@
 		() => sf.busy
 	);
 	$effect(() => () => dictation.cancel());
+	$effect(() => {
+		active = dictation.active;
+	});
 </script>
 
 {#if caps.stt}
 	<div class="spawn-dictation" class:active={dictation.active} data-journey="spawn-dictation">
-		<VoiceControls {dictation} disabled={sf.busy} />
-		{#if dictation.active}<DictationBar {dictation} />{/if}
+		{#if dictation.active}
+			<DictationBar {dictation} />
+		{:else}
+			<VoiceControls {dictation} disabled={sf.busy} />
+		{/if}
 	</div>
 {/if}
 
@@ -31,7 +40,8 @@
 		align-items: center;
 	}
 	.spawn-dictation.active {
-		width: min(22rem, 70vw);
+		display: flex;
+		width: 100%;
 		overflow: hidden;
 		box-shadow: 0 0 0 var(--sp-px) var(--accent);
 		border-radius: var(--r-md);

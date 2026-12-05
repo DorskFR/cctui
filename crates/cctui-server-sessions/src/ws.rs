@@ -890,6 +890,7 @@ pub fn audience(event: &ServerEvent) -> Audience {
         | ServerEvent::PlanResolved { session_id }
         | ServerEvent::PromptsReplayed { session_id }
         | ServerEvent::PtyChunk { session_id, .. }
+        | ServerEvent::SignInLink { session_id, .. }
         | ServerEvent::TextDelta { session_id, .. }
         | ServerEvent::ToolCallBlocked { session_id, .. }
         | ServerEvent::GuardStepState { session_id, .. }

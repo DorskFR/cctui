@@ -59,6 +59,7 @@ pub mod sendguard;
 pub mod servercaps;
 pub mod serverfeatures;
 pub mod service;
+pub mod signin_link;
 pub mod supervisor;
 pub mod telemetry;
 pub mod text_deltas;

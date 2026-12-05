@@ -6,7 +6,9 @@ import { HOLD_MS, MIN_CLIP_MS } from '#lib/voice/tapHold.ts';
 import { WAVE_BARS, barHeight } from '#lib/voice/dictationSession.svelte.ts';
 
 const { postForm, toast } = vi.hoisted(() => ({
-	postForm: vi.fn(async () => ({ text: 'hello there' })),
+	postForm: vi.fn(async (_p: string, _f: FormData, _o?: { signal?: AbortSignal }) => ({
+		text: 'hello there'
+	})),
 	toast: { error: vi.fn(), info: vi.fn() }
 }));
 vi.mock('#lib/api.ts', () => ({ api: { postForm }, errMessage: (e: unknown) => String(e) }));
@@ -42,6 +44,7 @@ beforeEach(() => {
 	postForm.mockClear();
 	ondictated.mockClear();
 	toast.info.mockClear();
+	toast.error.mockClear();
 	comp = mount(Host, { target: document.body, props: { ondictated } });
 	flushSync();
 });
@@ -111,7 +114,7 @@ describe('VoiceControls dictation gestures', () => {
 		expect(recordingPanel()?.textContent).toContain('1:01');
 	});
 
-	it('shows a disabled "Transcribing…" state until the transcript is back', async () => {
+	it('shows a "Transcribing…" state until the transcript is back, with discard still enabled', async () => {
 		let reply: (v: { text: string }) => void = () => {};
 		postForm.mockImplementationOnce(() => new Promise<{ text: string }>((r) => (reply = r)));
 		await press(80);
@@ -122,13 +125,40 @@ describe('VoiceControls dictation gestures', () => {
 		expect(recordingPanel()?.textContent).toContain('Transcribing…');
 		expect(recordingPanel()?.querySelector('.wave')).toBeNull();
 		expect(confirm().disabled).toBe(true);
+		expect(confirm().classList.contains('btn-primary')).toBe(false);
+		expect(recordingPanel()?.querySelector('.busy [data-tsu="Spinner"]')).not.toBeNull();
+		expect(mic().getAttribute('aria-busy')).not.toBe('true');
 		expect(document.querySelector<HTMLButtonElement>('button[aria-label="Discard recording"]')?.disabled).toBe(
-			true
+			false
 		);
 		reply({ text: 'late words' });
 		await settle();
 		expect(recordingPanel()).toBeNull();
 		expect(ondictated).toHaveBeenCalledWith('late words', false);
+	});
+
+	it('discard while transcribing aborts the request and drops the late transcript', async () => {
+		let signal: AbortSignal | undefined;
+		let reply: (v: { text: string }) => void = () => {};
+		postForm.mockImplementationOnce(
+			(_p: string, _f: FormData, opts?: { signal?: AbortSignal }) =>
+				new Promise<{ text: string }>((r) => {
+					signal = opts?.signal;
+					reply = r;
+				})
+		);
+		await press(80);
+		vi.advanceTimersByTime(3000);
+		fire(confirm(), 'click');
+		await settle();
+		expect(recordingPanel()?.dataset.phase).toBe('transcribing');
+		fire(document.querySelector('button[aria-label="Discard recording"]')!, 'click');
+		expect(recordingPanel()).toBeNull();
+		expect(signal?.aborted).toBe(true);
+		reply({ text: 'too late' });
+		await settle();
+		expect(ondictated).not.toHaveBeenCalled();
+		expect(toast.error).not.toHaveBeenCalled();
 	});
 
 	it('a hold past the threshold sends on release', async () => {

@@ -35,7 +35,8 @@
 		dispatcherIds,
 		accounts,
 		onsubmit,
-		promptTools
+		promptTools,
+		promptToolsWide = false
 	}: {
 		form: Form;
 		dispatcherIds: string[];
@@ -44,6 +45,7 @@
 		// Submit the spawn form from the prompt textarea (Ctrl/⌘+Enter).
 		onsubmit?: () => void;
 		promptTools?: Snippet;
+		promptToolsWide?: boolean;
 	} = $props();
 
 	// `#` session-mention popover on the prompt (see SessionMention).
@@ -160,7 +162,7 @@
 			}}
 		/>
 		<label class="prompt-label" for="sp-prompt-d">{m.dispatch_prompt_label()}</label>
-		{#if promptTools}<span class="prompt-tools">{@render promptTools()}</span>{/if}
+		{#if promptTools}<span class="prompt-tools" class:wide={promptToolsWide}>{@render promptTools()}</span>{/if}
 	</div>
 	<SessionMention bind:value={form.prompt} el={promptEl} sessions={mentionSessions}>
 		<Textarea
@@ -287,11 +289,13 @@
 <style>
 	.prompt-head {
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
-		gap: var(--sp-2);
+		gap: var(--sp-1) var(--sp-2);
 		min-height: var(--box-sm);
 	}
 	.prompt-label {
+		white-space: nowrap;
 		font-size: var(--fs-sm);
 		font-weight: var(--fw-medium);
 		color: var(--text-muted);
@@ -321,5 +325,9 @@
 		display: inline-flex;
 		align-items: center;
 		margin-inline-start: auto;
+	}
+	.prompt-tools.wide {
+		flex-basis: 100%;
+		margin-inline-start: 0;
 	}
 </style>

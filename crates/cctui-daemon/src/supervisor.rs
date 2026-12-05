@@ -518,6 +518,7 @@ impl Supervisor {
                         if is_textless_thinking(&event) {
                             continue;
                         }
+                        crate::signin_link::observe(&adapter_id, &event, event_tx);
                         // Redact secrets before the event reaches the wire / DB.
                         let event = scrub_event(event, &scrub);
                         match lane(&adapter_id, &event)? {
@@ -1458,7 +1459,7 @@ fn compile_scrub(cfg: &SecretScrubConfig) -> CompiledPatterns {
     let user: Vec<(String, String)> =
         cfg.patterns.iter().map(|p| (p.name.clone(), p.regex.clone())).collect();
     crate::adapters::traffic_rings::set_ring_scrub(&user);
-    redact::compile(cfg.enabled, &user, &cctui_crypto::vault_key())
+    redact::compile(cfg.enabled, &user, &cctui_crypto::vault_key()).honouring_unredacted()
 }
 
 /// Redact secrets out of an event by round-tripping it through JSON and running
@@ -2104,6 +2105,29 @@ mod tests {
         assert!(!text.contains(&token), "secret leaked: {text}");
         assert!(text.starts_with("\x1b[1m$ export GH_TOKEN=[REDACTED:github_token"), "{text}");
         assert!(text.ends_with("\x1b[0m\r\n"), "{text}");
+    }
+
+    #[test]
+    fn scrub_event_keeps_a_pty_sign_in_url_and_unredacted_span_but_masks_tokens() {
+        use base64::Engine as _;
+        let scrub = compile_scrub(&cctui_proto::ws::SecretScrubConfig {
+            enabled: true,
+            ..Default::default()
+        });
+        let url = "https://claude.com/cai/oauth/authorize?code=true&client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e&code_challenge=Xk3vQ9pLm2RtYw8ZbNc4HdFg7JsKe1UaVo6IqTxyPz0&state=Qm8vT2xRk9LpWn3ZcYb7HdFs4JgKe1UaVo6IqTxyPzA";
+        let shielded = "<unredacted>Zq8Lm2Vx9Rt4Kp7Wb3Nc6Hd1Fg5Js0Ye8Ua2Xo4Iq7Tv</unredacted>";
+        let token = format!("{}{}", "ghp_ABCDEFGHIJKL", "MNOPQRSTUVWX0123");
+        let frame = format!("{url}\r\n{shielded}\r\n<unredacted>{token}</unredacted>\r\n");
+        let data = base64::engine::general_purpose::STANDARD.encode(&frame);
+        let out = scrub_event(AdapterEvent::PtyChunk { local_id: "s".to_owned(), data }, &scrub);
+        let text = String::from_utf8(pty_chunk_bytes(&out)).unwrap();
+        assert!(text.contains(url), "{text}");
+        assert!(text.contains(shielded), "{text}");
+        assert!(!text.contains(&token), "{text}");
+        let link = AdapterEvent::SignInLink { local_id: "s".to_owned(), url: url.to_owned() };
+        assert!(
+            matches!(scrub_event(link, &scrub), AdapterEvent::SignInLink { url: u, .. } if u == url)
+        );
     }
 
     #[test]
