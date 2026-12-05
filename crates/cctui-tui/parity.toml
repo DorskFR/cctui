@@ -413,7 +413,7 @@ reason = "creating an item means writing a body, scope and match filter: a form 
 id = "patch_context"
 # PATCH /context — List the caller's context items, create one, or edit the match of many at once.
 tui = "waived"
-reason = "a bulk match edit picks many items and machines at once: the webui multi-select owns it, not a keystroke"
+reason = "a bulk edit (match, enforced, enabled, delete) picks many items and machines at once: the webui multi-select owns it, not a keystroke"
 
 [[route]]
 id = "get_context_resolve"
@@ -437,7 +437,7 @@ module = "app/context_items.rs"
 id = "get_context_by_id_revisions"
 # GET /context/{id}/revisions — The saved versions of a context item, newest first.
 tui = "waived"
-reason = "reading and restoring a revision is a side-by-side diff: the webui context page owns it, the TUI list shows the current version"
+reason = "reading and restoring a revision (with its author) is a side-by-side diff: the webui context page owns it, the TUI list shows the current version"
 
 [[route]]
 id = "get_context_groups"

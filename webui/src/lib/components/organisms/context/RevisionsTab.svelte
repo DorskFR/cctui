@@ -63,8 +63,8 @@
 	const now = Date.now();
 </script>
 
-{#snippet author(by: string | null)}
-	{#if by}<Link href={sessionHref(by)}>{m.context_page_by_session({ session: by.slice(0, 8) })}</Link>{:else}{m.context_page_by_you()}{/if}
+{#snippet author(by: string | null, name?: string)}
+	{#if by}<Link href={sessionHref(by)}>{m.context_page_by_session({ session: by.slice(0, 8) })}</Link>{:else if name}{name}{:else}{m.context_page_by_you()}{/if}
 {/snippet}
 
 <div class="revs" data-revisions>
@@ -81,7 +81,7 @@
 				<span class="top"
 					><b>v{r.version}</b>{#if r.version === item.version}<Text as="span" size="xs" tone="faint">{m.context_page_rev_current()}</Text>{/if}</span
 				>
-				<small>{@render author(r.by_session)} · <time datetime={r.created_at} title={new Date(r.created_at).toLocaleString()}>{ago(r.created_at, now)}</time></small>
+				<small>{@render author(r.by_session, r.by_user_name)} · <time datetime={r.created_at} title={new Date(r.created_at).toLocaleString()}>{ago(r.created_at, now)}</time></small>
 			</button>
 		{/each}
 	</div>

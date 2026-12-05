@@ -602,7 +602,7 @@ pub async fn insert(
     .await?;
     let item: ContextItem = row.into();
     if pending.is_none() {
-        revisions::keep(pool, &item).await;
+        revisions::keep(pool, &item, by_session.is_none().then_some(user_id)).await;
     }
     Ok(item)
 }
@@ -637,7 +637,7 @@ pub async fn update(
     .bind(by_session)
     .fetch_optional(pool)
     .await?;
-    revisions::kept(pool, row.map(ContextItem::from)).await
+    revisions::kept(pool, row.map(ContextItem::from), by_session.is_none().then_some(user_id)).await
 }
 
 /// Park an agent's proposed spec beside the live one, which stays untouched.
@@ -707,7 +707,7 @@ pub async fn settle_pending(
             .bind(item.updated_at)
             .fetch_optional(pool)
             .await?;
-            return revisions::kept(pool, row.map(ContextItem::from)).await;
+            return revisions::kept(pool, row.map(ContextItem::from), Some(user_id)).await;
         }
         None if is_unborn_proposal(item) => {
             let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(

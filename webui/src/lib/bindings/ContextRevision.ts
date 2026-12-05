@@ -8,4 +8,8 @@ export type ContextRevision = { version: number, spec: ContextItemSpec,
 /**
  * The agent session that wrote it; `None` for a human edit.
  */
-by_session: string | null, created_at: string, };
+by_session: string | null, 
+/**
+ * The user who saved or approved it; `None` for an agent's own write.
+ */
+by_user?: string, by_user_name?: string, created_at: string, };

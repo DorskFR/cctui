@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+	bulkActionRequest,
 	bulkRequest,
 	bulkResult,
 	contextProblems,
@@ -179,6 +180,18 @@ describe('bulk editing', () => {
 		expect(bulkRequest(['a'], { op: 'dispatch', on: false })).toEqual({ ids: ['a'], set: { dispatch: false } });
 		expect(bulkRequest(['a'], { op: 'clear_machines' })).toEqual({ ids: ['a'], set: { clear_machines: true } });
 		expect(bulkRequest(['a'], { op: 'add', key: 'groups', values: ['g1'] })).toEqual({ ids: ['a'], add: { groups: ['g1'] } });
+	});
+	it('sends enforce, unenforce, disable and delete for every checked entry in one request', () => {
+		const picked = [
+			{ id: 'a', kind: 'memory' },
+			{ id: 'b', kind: 'rule' },
+			{ id: 'p', kind: 'prompt' }
+		];
+		expect(bulkActionRequest('enforce', picked)).toEqual({ ids: ['a', 'b'], kind: 'rule' });
+		expect(bulkActionRequest('unenforce', picked)).toEqual({ ids: ['a', 'b'], kind: 'memory' });
+		expect(bulkActionRequest('disable', picked)).toEqual({ ids: ['a', 'b', 'p'], enabled: false });
+		expect(bulkActionRequest('delete', picked)).toEqual({ ids: ['a', 'b', 'p'], delete: true });
+		expect(bulkActionRequest('enforce', [{ id: 'p', kind: 'prompt' }])).toBeNull();
 	});
 	it('scales to many items in one request', () => {
 		const ids = Array.from({ length: 35 }, (_, i) => `id-${i}`);

@@ -155,7 +155,10 @@ export type BulkOp =
 	| { op: 'add' | 'remove'; key: BulkKey; values: string[] }
 	| { op: 'clear_machines' }
 	| { op: 'reach'; reach: ContextReach }
-	| { op: 'dispatch'; on: boolean };
+	| { op: 'dispatch'; on: boolean }
+	| { op: 'enforce'; on: boolean }
+	| { op: 'disable' }
+	| { op: 'delete' };
 
 export function bulkRequest(ids: readonly string[], change: BulkOp): BulkContextUpdate {
 	const req: BulkContextUpdate = { ids: [...new Set(ids)] };
@@ -173,8 +176,31 @@ export function bulkRequest(ids: readonly string[], change: BulkOp): BulkContext
 		case 'dispatch':
 			req.set = { dispatch: change.on };
 			break;
+		case 'enforce':
+			req.kind = change.on ? 'rule' : 'memory';
+			break;
+		case 'disable':
+			req.enabled = false;
+			break;
+		case 'delete':
+			req.delete = true;
+			break;
 	}
 	return req;
+}
+
+export type BulkItemAction = 'enforce' | 'unenforce' | 'disable' | 'delete';
+
+/** A prompt has no Enforced flag, so an enforce leaves it out; `null` when nothing is left. */
+export function bulkActionRequest(
+	action: BulkItemAction,
+	picked: readonly Pick<ContextItem, 'id' | 'kind'>[]
+): BulkContextUpdate | null {
+	const enforce = action === 'enforce' || action === 'unenforce';
+	const ids = picked.filter((i) => !enforce || i.kind !== 'prompt').map((i) => i.id);
+	if (!ids.length) return null;
+	const op: BulkOp = enforce ? { op: 'enforce', on: action === 'enforce' } : { op: action };
+	return bulkRequest(ids, op);
 }
 
 export type BulkResult = { updated: number; failed: { id: string; error: string }[] };

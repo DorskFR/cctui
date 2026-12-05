@@ -1,16 +1,15 @@
-import { useQueryClient } from '@tanstack/svelte-query';
 import type { ContextItem } from '@bindings/ContextItem';
 import type { MachineGroup } from '@bindings/MachineGroup';
-import { endpoints, qk, useContextActions, useMachineGroupActions, writableSpec } from '#lib/queries/index.ts';
+import type { BulkContextUpdate } from '@bindings/BulkContextUpdate';
+import { useContextActions, useMachineGroupActions } from '#lib/queries/index.ts';
 import { errMessage } from '#lib/api.ts';
 import { toasts } from '#lib/toast.svelte.ts';
 import { m } from '#lib/paraglide/messages.js';
-import { bulkRequest, bulkResult, toSpec, type BulkOp } from './context.logic';
+import { bulkActionRequest, bulkRequest, bulkResult, toSpec, type BulkItemAction, type BulkOp } from './context.logic';
 import { isBuiltin } from './coverage.logic';
-import { setEnforced, toggleTarget, type BulkAction, type TargetColumn } from './targets.logic';
+import { setEnforced, toggleTarget, type TargetColumn } from './targets.logic';
 
 export function useContextOps() {
-	const qc = useQueryClient();
 	const actions = useContextActions();
 	const groups = useMachineGroupActions();
 	let busy = $state(false);
@@ -40,44 +39,29 @@ export function useContextOps() {
 		return attempt(() => actions.update(item.id, spec));
 	}
 
-	async function bulk(action: Exclude<BulkAction, 'clear'>, picked: ContextItem[]) {
+	async function send(picked: ContextItem[], req: BulkContextUpdate | null) {
+		if (!req) return true;
 		busy = true;
-		const failed: string[] = [];
-		for (const item of picked) {
-			try {
-				if (action === 'delete') {
-					await endpoints.deleteContextItem(item.id);
-					continue;
-				}
-				let spec = toSpec(item);
-				if (action === 'disable') spec = { ...spec, enabled: false };
-				else {
-					if (item.kind === 'prompt') continue;
-					const next = setEnforced(spec, action === 'enforce');
-					if (!next.ok) throw new Error(m.context_page_enforce_too_long());
-					spec = next.spec;
-				}
-				await endpoints.updateContextItem(item.id, { spec: writableSpec(spec) });
-			} catch (e) {
-				failed.push(`${item.name}: ${errMessage(e)}`);
-			}
-		}
-		await qc.invalidateQueries({ queryKey: qk.context });
-		busy = false;
-		report(picked.length - failed.length, failed);
-		return failed.length === 0;
-	}
-
-	async function edit(picked: ContextItem[], change: BulkOp) {
-		busy = true;
+		let clean = false;
 		const ok = await attempt(async () => {
-			const out = bulkResult(await actions.bulk(bulkRequest(picked.map((i) => i.id), change)));
+			const out = bulkResult(await actions.bulk(req));
 			const name = (id: string) => picked.find((i) => i.id === id)?.name ?? id.slice(0, 8);
 			report(out.updated, out.failed.map((f) => `${name(f.id)}: ${f.error}`));
+			clean = out.failed.length === 0;
 		});
 		busy = false;
-		return ok;
+		return ok && clean;
 	}
+
+	const bulk = (action: BulkItemAction, picked: ContextItem[]) => send(picked, bulkActionRequest(action, picked));
+	const edit = (picked: ContextItem[], change: BulkOp) =>
+		send(
+			picked,
+			bulkRequest(
+				picked.map((i) => i.id),
+				change
+			)
+		);
 
 	const addTarget = (picked: ContextItem[], target: TargetColumn) =>
 		edit(picked, { op: 'add', key: target.kind === 'group' ? 'groups' : 'machines', values: [target.id] });
