@@ -1,7 +1,8 @@
 <script lang="ts">
 	import { auth } from '#lib/auth.svelte.ts';
 	import { autofillSupported } from '@dorsk/kagi';
-	import { runPasskeyAttempt } from './login.logic';
+	import { untrack } from 'svelte';
+	import { autoPrompt, PasskeySignIn } from './login.logic';
 	import { Button, Card, Field, Input, Text } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
 	import type { PasskeyConfig } from '@bindings/PasskeyConfig';
@@ -9,61 +10,41 @@
 	let token = $state('');
 	let err = $state('');
 	let busy = $state(false);
-	let passkeyBusy = $state(false);
 	let passkeys = $state<PasskeyConfig | null>(null);
-	// Cancels a pending conditional-mediation request. A conditional `get()`
-	// stays open until it is used or aborted, and only one may be in flight, so
-	// the modal path has to close it first.
-	let conditional: AbortController | null = null;
+	const signIn = new PasskeySignIn({
+		challenge: () => auth.passkeyChallenge(),
+		answer: (challenge, opts) => auth.answerPasskeyChallenge(challenge, opts)
+	});
 
 	const offerPasskey = $derived(!!passkeys?.available && passkeys.enrolled);
 
-	// Probe the server once. When the passkey button is on offer we also arm the
-	// browser's autofill flow, so the key shows up in the token field's
-	// dropdown; that is silent and dismissible, unlike the modal, which we open
-	// only on a click or when the server says to.
+	// On a successful sign-in `auth.isAuthed` flips and the layout swaps this
+	// screen out on its own.
 	$effect(() => {
 		let cancelled = false;
 		void (async () => {
-			const cfg = await auth.passkeyConfig();
+			const cfg = await untrack(() => auth.passkeyConfig());
 			if (cancelled) return;
 			passkeys = cfg;
 			if (!cfg?.available || !cfg.enrolled) return;
-			if (cfg.auto_prompt) {
-				await signInWithPasskey(false);
-			} else if (await autofillSupported()) {
-				armConditional();
-			}
+			await signIn.prefetch();
+			const active = navigator.userActivation?.hasBeenActive ?? false;
+			const mode = autoPrompt(cfg.auto_prompt, active, await autofillSupported());
+			if (cancelled) return;
+			if (mode === 'modal') await signInWithPasskey(false);
+			else if (mode === 'conditional') void signIn.conditional();
 		})();
 		return () => {
 			cancelled = true;
-			conditional?.abort();
+			signIn.dispose();
 		};
 	});
 
-	/** Offer the passkey from the token field's autocomplete. Never interrupts:
-	 *  it resolves only if the user picks the key, and a failure leaves the form
-	 *  exactly as it was. On success `auth.isAuthed` flips and the layout swaps
-	 *  this screen out on its own. */
-	function armConditional() {
-		conditional = new AbortController();
-		void auth.loginWithPasskey('conditional', conditional.signal).catch(() => {});
-	}
-
 	async function signInWithPasskey(userInitiated: boolean) {
-		if (passkeyBusy) return;
-		// A conditional request already holds the authenticator; drop it or the
-		// modal call is rejected outright.
-		conditional?.abort();
-		conditional = null;
-		passkeyBusy = true;
 		err = '';
-		try {
-			const outcome = await runPasskeyAttempt(() => auth.loginWithPasskey(), userInitiated);
-			if (outcome === 'failed') err = m.login_passkey_failed();
-		} finally {
-			passkeyBusy = false;
-		}
+		const outcome = await signIn.modal(userInitiated);
+		if (outcome === 'failed') err = m.login_passkey_failed();
+		else if (outcome === 'timed-out') err = m.login_passkey_timed_out();
 	}
 
 	async function submit(e: SubmitEvent) {
@@ -103,7 +84,7 @@
 			{m.login_sign_in()}
 		</Button>
 		{#if offerPasskey}
-			<Button block type="button" loading={passkeyBusy} disabled={passkeyBusy} onclick={() => signInWithPasskey(true)}>
+			<Button block type="button" onclick={() => signInWithPasskey(true)}>
 				{m.login_passkey_button()}
 			</Button>
 		{/if}

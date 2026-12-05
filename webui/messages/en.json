@@ -1108,6 +1108,7 @@
 	"limits_using": "▲ using {pct}%",
 	"login_invalid_token": "Invalid or unauthorized token.",
 	"login_passkey_button": "Sign in with a passkey",
+	"login_passkey_timed_out": "The passkey prompt timed out. Tap the button to try again.",
 	"login_passkey_failed": "That passkey was not accepted. Try again, or sign in with your token.",
 	"login_server_unreachable": "Could not reach the server.",
 	"login_sign_in": "Sign in",
