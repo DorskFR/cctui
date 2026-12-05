@@ -190,11 +190,13 @@
 <style>
 	.prompt-head {
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
-		gap: var(--sp-2);
+		gap: var(--sp-1) var(--sp-2);
 		min-height: var(--box-sm);
 	}
 	.prompt-label {
+		white-space: nowrap;
 		font-size: var(--fs-sm);
 		font-weight: var(--fw-medium);
 		color: var(--text-muted);
@@ -231,5 +233,9 @@
 		display: inline-flex;
 		align-items: center;
 		margin-inline-start: auto;
+	}
+	.prompt-tools:has(:global([data-journey='voice-recording'])) {
+		flex-basis: 100%;
+		margin-inline-start: 0;
 	}
 </style>

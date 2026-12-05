@@ -49,7 +49,6 @@
 		size={20}
 		variant="ghost"
 		pressed={dictation.phase === 'recording' && !switching}
-		loading={dictation.phase === 'transcribing'}
 		{disabled}
 		{label}
 		title={label}

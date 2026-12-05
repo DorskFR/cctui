@@ -2964,6 +2964,7 @@
 	"voice_dictate_stop": "Arrêter et envoyer",
 	"voice_dictate_discard": "Abandonner l'enregistrement",
 	"voice_live_hint": "Conversation vocale en direct avec cette session",
+	"voice_transcribe_timeout": "La transcription a pris trop de temps, réessayez",
 	"voice_live_item": "Voix en direct",
 	"voice_live_connecting": "Connexion",
 	"voice_live_listening": "À l'écoute",

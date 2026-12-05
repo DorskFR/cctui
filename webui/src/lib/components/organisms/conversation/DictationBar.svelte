@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { IconButton } from '@dorsk/tsumikit';
+	import { IconButton, Spinner } from '@dorsk/tsumikit';
 	import type { DictationSession } from '#lib/voice/dictationSession.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
 	import VoiceWave from './VoiceWave.svelte';
@@ -28,13 +28,15 @@
 		box="md"
 		size={20}
 		variant="ghost"
-		disabled={transcribing}
 		label={m.voice_dictate_discard()}
 		title={m.voice_dictate_discard()}
 		onclick={() => dictation.cancel()}
 	/>
 	{#if transcribing}
-		<span class="transcribing">{m.composer_voice_transcribing()}</span>
+		<span class="busy">
+			<Spinner size={16} label="" />
+			<span class="transcribing">{m.composer_voice_transcribing()}</span>
+		</span>
 	{:else}
 		<VoiceWave levels={dictation.levels} />
 		<span class="timer" aria-label={m.voice_dictate_recording()}>{dictation.timer}</span>
@@ -44,7 +46,7 @@
 			icon="check"
 			box="md"
 			size={20}
-			variant="primary"
+			variant={transcribing ? 'ghost' : 'primary'}
 			disabled={transcribing}
 			label={m.voice_dictate_stop()}
 			title={m.voice_dictate_stop()}
@@ -66,9 +68,19 @@
 		color: var(--text-muted);
 		min-width: 3ch;
 	}
-	.transcribing {
+	.busy {
 		flex: 1;
-		text-align: center;
+		min-width: 0;
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		gap: var(--sp-2);
+		color: var(--text-muted);
+	}
+	.transcribing {
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
 		color: transparent;
 		background: linear-gradient(
 				90deg,

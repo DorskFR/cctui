@@ -206,8 +206,13 @@ export function apiBlob(href: string): Promise<Response> {
 /** Send a `multipart/form-data` body (file uploads). The browser sets
  *  the `Content-Type` boundary itself, so we must NOT set it here. Shares the
  *  auth + error handling of {@link request}. */
-async function sendForm<T>(method: 'POST' | 'PUT', path: string, form: FormData): Promise<T> {
-	const res = await apiFetch(buildUrl(apiBase(), path), { method, body: form });
+async function sendForm<T>(
+	method: 'POST' | 'PUT',
+	path: string,
+	form: FormData,
+	signal?: AbortSignal
+): Promise<T> {
+	const res = await apiFetch(buildUrl(apiBase(), path), { method, body: form, signal });
 	return handle<T>(res);
 }
 /** POST with no body, reading the answer as a `Blob` (audio samples). */
@@ -216,7 +221,8 @@ async function postBlob(path: string): Promise<Blob> {
 	if (!res.ok) await handle(res);
 	return res.blob();
 }
-const postForm = <T>(path: string, form: FormData) => sendForm<T>('POST', path, form);
+const postForm = <T>(path: string, form: FormData, opts?: { signal?: AbortSignal }) =>
+	sendForm<T>('POST', path, form, opts?.signal);
 const putForm = <T>(path: string, form: FormData) => sendForm<T>('PUT', path, form);
 
 export const api = {

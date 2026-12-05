@@ -10,11 +10,11 @@ export function pickMime(supported: (t: string) => boolean): string | undefined 
 	return PREFERRED.find(supported);
 }
 
-export async function transcribeBlob(blob: Blob, language?: string): Promise<string> {
+export async function transcribeBlob(blob: Blob, language?: string, signal?: AbortSignal): Promise<string> {
 	const form = new FormData();
 	form.append('file', blob, 'clip.webm');
 	if (language) form.append('language', language);
-	const res = await api.postForm<VoiceTranscript>('/voice/transcribe', form);
+	const res = await api.postForm<VoiceTranscript>('/voice/transcribe', form, { signal });
 	return res.text.trim();
 }
 
@@ -126,18 +126,23 @@ export class Dictation {
 		}
 	}
 
-	/** The transcript of what was recorded, empty when nothing was heard. */
-	async stop(): Promise<string> {
+	/** The transcript of what was recorded, empty when nothing was heard.
+	 *  Settles even when the recorder already stopped on its own (mic taken away). */
+	async stop(signal?: AbortSignal): Promise<string> {
 		const rec = this.recorder;
 		this.wanted = false;
 		if (!rec) return '';
 		this.recorder = null;
 		const clip = await new Promise<Blob>((resolve) => {
-			rec.onstop = () => resolve(new Blob(this.chunks, { type: rec.mimeType }));
+			const done = () => resolve(new Blob(this.chunks, { type: rec.mimeType }));
+			if (rec.state === 'inactive') return done();
+			rec.onstop = done;
+			signal?.addEventListener('abort', done, { once: true });
 			rec.stop();
 		});
 		this.release();
-		return clip.size ? transcribeBlob(clip, this.device().language) : '';
+		if (!clip.size || signal?.aborted) return '';
+		return transcribeBlob(clip, this.device().language, signal);
 	}
 
 	cancel() {

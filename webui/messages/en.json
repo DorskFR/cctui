@@ -2964,6 +2964,7 @@
 	"voice_dictate_stop": "Stop and send",
 	"voice_dictate_discard": "Discard recording",
 	"voice_live_hint": "Live voice conversation with this session",
+	"voice_transcribe_timeout": "Transcription took too long, try again",
 	"voice_live_item": "Live voice",
 	"voice_live_connecting": "Connecting",
 	"voice_live_listening": "Listening",

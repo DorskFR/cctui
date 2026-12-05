@@ -8,6 +8,7 @@ import { TapHold, type TapHoldAction } from './tapHold.ts';
 export type DictationPhase = 'idle' | 'recording' | 'transcribing';
 
 export const WAVE_BARS = 24;
+export const TRANSCRIBE_TIMEOUT_MS = 30_000;
 
 /** Speech RMS sits around 0.02–0.3; the square root spreads it over 0–1. */
 export function barHeight(rms: number): number {
@@ -43,6 +44,9 @@ export class DictationSession {
 	readonly #live: () => (() => void) | undefined;
 	#startedAt = 0;
 	#ticker: ReturnType<typeof setInterval> | null = null;
+	/** Bumped by every cancel: a transcript from an older generation is dropped. */
+	#generation = 0;
+	#inflight: AbortController | null = null;
 	#unlisten: (() => void) | null = null;
 
 	constructor(
@@ -99,7 +103,10 @@ export class DictationSession {
 		this.#gesture.reset();
 		this.#unlistenRelease();
 		this.#stopClock();
-		if (this.phase === 'recording') this.phase = 'idle';
+		this.#generation += 1;
+		this.#inflight?.abort();
+		this.#inflight = null;
+		this.phase = 'idle';
 		this.#dictation.cancel();
 	}
 
@@ -177,15 +184,25 @@ export class DictationSession {
 			return;
 		}
 		this.phase = 'transcribing';
+		const generation = this.#generation;
+		const inflight = new AbortController();
+		this.#inflight = inflight;
+		const timeout = setTimeout(() => inflight.abort(), TRANSCRIBE_TIMEOUT_MS);
 		let text = '';
+		let failure: string | null = null;
 		try {
-			text = await this.#dictation.stop();
-			if (!text) toasts.info(m.voice_dictation_empty());
+			text = await this.#dictation.stop(inflight.signal);
 		} catch (e) {
-			toasts.error(errMessage(e));
+			failure = errMessage(e);
 		} finally {
-			this.phase = 'idle';
+			clearTimeout(timeout);
 		}
-		if (text) this.#ondictated(text, send);
+		if (generation !== this.#generation) return;
+		if (inflight.signal.aborted) failure = m.voice_transcribe_timeout();
+		this.#inflight = null;
+		this.phase = 'idle';
+		if (failure !== null) toasts.error(failure);
+		else if (!text) toasts.info(m.voice_dictation_empty());
+		else this.#ondictated(text, send);
 	}
 }
