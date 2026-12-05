@@ -82,3 +82,10 @@ describe('MessageBubble clamp', () => {
 		expect(document.querySelector('button')).toBeNull();
 	});
 });
+
+describe('MessageBubble unclamped', () => {
+	it('leaves an assistant bubble whole with no toggle', () => {
+		expect(render({ html: '<p>long</p>', unclamped: true })?.classList.contains('clamped')).toBe(false);
+		expect(document.querySelector('button')).toBeNull();
+	});
+});

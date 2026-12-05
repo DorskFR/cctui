@@ -47,7 +47,8 @@
 		onpluginaction,
 		onquote,
 		onspeak,
-		speaking = false
+		speaking = false,
+		latest = false
 	}: {
 		ln: Line;
 		archived: boolean;
@@ -82,6 +83,8 @@
 		/** Read an assistant line aloud; omit to hide the action. */
 		onspeak?: (ln: Line) => void;
 		speaking?: boolean;
+		/** The newest assistant message: never folded. */
+		latest?: boolean;
 	} = $props();
 
 	const IMAGE_RESULT_TOOL = /(^|[_.])Cctui(Agent|Send)$/;
@@ -270,6 +273,7 @@
 			failed={!!ln.failed}
 			cancelled={ln.cancelled}
 			degraded={ln.degraded}
+			unclamped={latest}
 		/>
 		{#if resultImages}
 			<div class="result-images">{@html resultImages}</div>

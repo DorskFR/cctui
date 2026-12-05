@@ -42,7 +42,8 @@
 		queued = false,
 		failed = false,
 		cancelled = false,
-		degraded = false
+		degraded = false,
+		unclamped = false
 	}: {
 		role: Line['role'] | string;
 		mcp?: boolean;
@@ -57,15 +58,19 @@
 		cancelled?: boolean;
 		/** Runaway output was elided from this message. */
 		degraded?: boolean;
+		unclamped?: boolean;
 	} = $props();
 
-	const clampable = $derived(role === 'assistant');
+	const clampable = $derived(role === 'assistant' && !unclamped);
 	let el = $state<HTMLElement>();
 	let expanded = $state(false);
 	let overflows = $state(false);
 	$effect(() => {
 		void html;
-		if (!clampable || expanded || !el) return;
+		if (!clampable || expanded || !el) {
+			if (!clampable) overflows = false;
+			return;
+		}
 		overflows = el.scrollHeight > el.clientHeight + 1;
 	});
 </script>
