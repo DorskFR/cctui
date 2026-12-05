@@ -137,3 +137,12 @@ describe('conversation tail slot', () => {
 		expect(tailEl()).toBeNull();
 	});
 });
+
+describe('latest assistant message', () => {
+	it('is never folded, while older assistant messages are', async () => {
+		const user = { key: 'u3', seq: 3, role: 'user', text: 'q', html: '<p>q</p>', ts: 3 } as unknown as Line;
+		await render({ scroll: scrollStub(), lines: [line(1), line(2), user] });
+		const bubbles = [...document.querySelectorAll('.bubble.assistant')];
+		expect(bubbles.map((b) => b.classList.contains('clamped'))).toEqual([true, false]);
+	});
+});

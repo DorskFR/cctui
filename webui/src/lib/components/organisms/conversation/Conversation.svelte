@@ -205,6 +205,8 @@
 		);
 	});
 
+	const latestAssistant = $derived(lines.findLast((l) => l.role === 'assistant'));
+
 	let scrolledToTs = $state<number | null>(null);
 	$effect(() => {
 		if (focusTs == null) {
@@ -241,6 +243,7 @@
 		{onquote}
 		{onspeak}
 		speaking={speakingKey !== null && speakingKey === ln.key}
+		latest={ln === latestAssistant}
 	/>
 {/snippet}
 

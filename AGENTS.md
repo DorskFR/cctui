@@ -211,6 +211,10 @@ code is `crates/cctui-daemon/src/updatehook.rs` and
 Don't teach the server how any deployment updates. There are as many answers as
 there are installations, and the operator already knows theirs.
 
+Daemons self-update from the server's manifest, not from GitHub: machines stay
+on whatever version the server deployment runs, so a daemon fix reaches them
+only once the server is deployed at that version.
+
 ### Agent fallback: model floor
 
 With no hook on the target machine, the button spawns a YOLO agent there
