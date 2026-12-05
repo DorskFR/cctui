@@ -94,6 +94,16 @@ describe('draft row actions', () => {
 		expect(order.at(-1)).toBe(group(host));
 	});
 
+	it('live outside the row text box, beside it rather than over it', () => {
+		const { host } = render();
+		const row = host.querySelector<HTMLElement>('.sr')!;
+		const body = row.querySelector<HTMLElement>('.body')!;
+		expect(body.parentElement).toBe(row);
+		expect(body.contains(group(host))).toBe(false);
+		expect(body.querySelector('.title')).not.toBeNull();
+		expect(body.nextElementSibling?.contains(group(host))).toBe(true);
+	});
+
 	it('each button runs its own action and never the row', () => {
 		const { host, onLaunch, onEdit, onDiscard, onopen } = render();
 		button(host, 'Launch')!.click();

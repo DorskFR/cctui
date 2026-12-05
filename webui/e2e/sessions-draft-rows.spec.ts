@@ -30,13 +30,13 @@ function done(i: number, account: string | null) {
 	};
 }
 
-function draft(i: number, account: string | null) {
+function draft(i: number, account: string | null, name = TITLE) {
 	return {
 		...session(i),
 		status: 'draft',
 		liveness: 'offline',
 		bucket: 'done',
-		name: TITLE,
+		name,
 		model: null,
 		effort: null,
 		account_name: null,
@@ -49,13 +49,14 @@ function draft(i: number, account: string | null) {
 	};
 }
 
-function list(withAccount: boolean) {
+function list(withAccount: boolean, name = TITLE) {
 	const acc = withAccount ? ACCOUNT.name : null;
-	return [done(2, acc), done(5, acc), done(8, acc), draft(10, withAccount ? ACCOUNT.id : null), draft(11, withAccount ? ACCOUNT.id : null), draft(12, withAccount ? ACCOUNT.id : null)];
+	const id = withAccount ? ACCOUNT.id : null;
+	return [done(2, acc), done(5, acc), done(8, acc), draft(10, id, name), draft(11, id, name), draft(12, id, name)];
 }
 
-async function open(page: Page, density: 'compact' | 'normal', withAccount: boolean, width = 1280) {
-	await stubApi(page, list(withAccount), { settings: { sessionList: { density } } });
+async function open(page: Page, density: 'compact' | 'normal', withAccount: boolean, width = 1280, name = TITLE) {
+	await stubApi(page, list(withAccount, name), { settings: { sessionList: { density } } });
 	await page.route('**/api/v1/accounts', (route) => route.fulfill({ json: [ACCOUNT] }));
 	await page.addInitScript(() => localStorage.setItem('cctui_list_section', 'live,drafts'));
 	await page.setViewportSize({ width, height: 900 });
@@ -223,6 +224,62 @@ for (const density of ['compact', 'normal'] as const) {
 		await page.screenshot({ path: test.info().outputPath(`draft-rows-${density}-390.png`) });
 		expect(errors).toEqual([]);
 	});
+}
+
+const LONG_TITLE = 'stage the nightly rollout across every region and verify the canary dashboards before promoting it';
+
+const overlaps = (page: Page) =>
+	page.evaluate(() => {
+		type Box = { left: number; right: number; top: number; bottom: number };
+		const rect = (el: Element): Box => {
+			const r = el.getBoundingClientRect();
+			return { left: r.left, right: r.right, top: r.top, bottom: r.bottom };
+		};
+		const cut = (a: Box, b: Box): Box => ({
+			left: Math.max(a.left, b.left),
+			right: Math.min(a.right, b.right),
+			top: Math.max(a.top, b.top),
+			bottom: Math.min(a.bottom, b.bottom)
+		});
+		const meets = (a: Box, b: Box) => {
+			const c = cut(a, b);
+			return c.right - c.left > 0.5 && c.bottom - c.top > 0.5;
+		};
+		const rows = [...document.querySelectorAll<HTMLElement>('[data-journey-key="drafts"] [data-journey="session"]')];
+		return rows.map((row) => {
+			const group = rect(row.querySelector('[data-journey="draft-actions"]')!);
+			const body = rect(row.querySelector('.body')!);
+			const title = rect(row.querySelector('[data-journey="title"]')!);
+			const text = [...row.querySelectorAll<HTMLElement>('.title, .preview, .time, .model, .cwd, .machine, .tokens')]
+				.filter((el) => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden')
+				.map((el) => ({ cls: el.className, shown: cut(rect(el), body) }))
+				.filter((t) => t.shown.right - t.shown.left > 0.5);
+			return {
+				group,
+				title,
+				titleHit: meets(title, group),
+				textHits: text.filter((t) => meets(t.shown, group)).map((t) => t.cls)
+			};
+		});
+	});
+
+for (const width of [360, 412, 768, 1280]) {
+	for (const density of ['compact', 'normal'] as const) {
+		test(`${density} draft actions never overlap the row text at ${width}px`, async ({ page }) => {
+			const errors = watch(page);
+			await open(page, density, true, width, LONG_TITLE);
+			const rows = await overlaps(page);
+			const dump = JSON.stringify(rows);
+			expect(rows.length, dump).toBe(3);
+			for (const r of rows) {
+				expect(r.titleHit, dump).toBe(false);
+				expect(r.title.right, dump).toBeLessThanOrEqual(r.group.left);
+				expect(r.textHits, dump).toEqual([]);
+			}
+			await page.screenshot({ path: test.info().outputPath(`draft-rows-${density}-${width}-long.png`) });
+			expect(errors).toEqual([]);
+		});
+	}
 }
 
 test('clicking a draft row body opens the spawner prefilled with that draft', async ({ page }) => {
