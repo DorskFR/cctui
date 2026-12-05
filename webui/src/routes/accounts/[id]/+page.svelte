@@ -40,6 +40,10 @@
 		accountCrumbs(id, { accounts: m.accounts_title(), account: account?.name ?? m.common_loading() })
 	);
 
+	$effect(() => {
+		if (account && me.data && !owned) goto(ACCOUNTS_HREF, { replaceState: true });
+	});
+
 	let editor = $state<AccountEditorModal>();
 
 	let confirmingDelete = $state(false);
@@ -58,7 +62,7 @@
 <div class="page">
 	<Breadcrumb items={crumbs} />
 
-	{#if account}
+	{#if account && owned}
 		<AccountIdentity {account} {owner} {owned} />
 
 		<SettingGroup title={m.account_section_providers()}>
@@ -73,7 +77,7 @@
 					<div class="empty"><Text tone="faint" size="sm">{m.accounts_no_credentials()}</Text></div>
 				{/each}
 			</div>
-			{#if !managed && owned && availableKinds(account).length > 0}
+			{#if !managed && availableKinds(account).length > 0}
 				<div class="add">
 					<Button size="sm" variant="link" onclick={() => editor?.openAddProvider(account)}>
 						{m.accounts_add_provider()}
@@ -82,11 +86,9 @@
 			{/if}
 		</SettingGroup>
 
-		{#if owned}
-			<AccountSettingsSummary {account} {managed} />
-			<DangerSection {account} disabled={managed} ondelete={() => (confirmingDelete = true)} />
-		{/if}
-	{:else if accounts.isLoading}
+		<AccountSettingsSummary {account} {managed} />
+		<DangerSection {account} disabled={managed} ondelete={() => (confirmingDelete = true)} />
+	{:else if accounts.isLoading || account}
 		<Text tone="faint">{m.common_loading()}</Text>
 	{:else}
 		<Text tone="faint">{m.account_not_found()}</Text>

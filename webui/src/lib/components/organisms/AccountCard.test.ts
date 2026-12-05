@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
+import type { AccountPoolView } from '@bindings/AccountPoolView';
 import type { OAuthAccount } from '#lib/queries/index.ts';
 
 const degraded = {
@@ -97,11 +98,25 @@ describe('AccountCard menu ownership', () => {
 		expect(offers('View')).toBe(false);
 	});
 
-	it('offers a non-owner of a shared account no edit, delete or add-provider', async () => {
-		comp = mount(AccountCard, { target: document.body, props: { ...props, owned: false } });
+	it('gives a non-owner of a shared account no menu and no way to the account page', () => {
+		const onedit = vi.fn();
+		comp = mount(AccountCard, { target: document.body, props: { ...props, onedit, owned: false } });
+		flushSync();
+		expect(document.querySelector('[data-journey="account-menu"]')).toBeNull();
+		expect(document.querySelector('article.acct a[href^="/accounts/acct"]')).toBeNull();
+		const head = document.querySelector('header.head') as HTMLElement;
+		head.click();
+		head.querySelector('h2')?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+		expect(onedit).not.toHaveBeenCalled();
+	});
+
+	it('keeps a non-owner off the account page when the menu has pool moves', async () => {
+		const pools = [{ id: 'pl-2', name: 'team' }] as unknown as AccountPoolView[];
+		comp = mount(AccountCard, { target: document.body, props: { ...props, pools, owned: false } });
 		flushSync();
 		await openMenu();
-		expect(offers('View')).toBe(true);
+		expect(offers('team')).toBe(true);
+		expect(offers('View')).toBe(false);
 		expect(offers('Edit')).toBe(false);
 		expect(offers('Delete')).toBe(false);
 		expect(offers('Add provider')).toBe(false);
@@ -161,7 +176,8 @@ describe('AccountCard pool eligibility toggle', () => {
 	});
 
 	it('offers no pool toggle on an account shared with me', async () => {
-		comp = mount(AccountCard, { target: document.body, props: { account, owned: false } });
+		const pools = [{ id: 'pl-2', name: 'team' }] as unknown as AccountPoolView[];
+		comp = mount(AccountCard, { target: document.body, props: { account, pools, owned: false } });
 		flushSync();
 		await openMenu();
 		expect(offers('Exclude from pools')).toBe(false);

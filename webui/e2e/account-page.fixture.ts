@@ -73,7 +73,7 @@ export interface AccountStub {
 	policyPuts: unknown[];
 }
 
-export async function stub(page: Page): Promise<AccountStub> {
+export async function stub(page: Page, { userId = 'u1' }: { userId?: string } = {}): Promise<AccountStub> {
 	const seen: AccountStub = { policyPuts: [] };
 	await stubApi(page, [session(0)]);
 	await page.route(
@@ -81,7 +81,7 @@ export async function stub(page: Page): Promise<AccountStub> {
 		(route) => {
 			if (route.request().url().endsWith('/me'))
 				return route.fulfill({
-					json: { role: 'user', user_id: 'u1', user_name: 'dorsk', machine_id: null, scopes: [], token_preview: 'cctui_u_test' }
+					json: { role: 'user', user_id: userId, user_name: userId === 'u1' ? 'dorsk' : 'guest', machine_id: null, scopes: [], token_preview: 'cctui_u_test' }
 				});
 			return route.fulfill({
 				json: {

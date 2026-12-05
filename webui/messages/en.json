@@ -193,7 +193,6 @@
 	"accounts_intro": "Credentials sessions run through. Pooled accounts are interchangeable; failover only moves inside a pool.",
 	"accounts_manage_sharing": "Manage sharing",
 	"accounts_managed_readonly": "Managed (read-only)",
-	"acct_shared_view": "View",
 	"acct_shared_settings_readonly": "This account is shared with you. Only its owner can change provider settings.",
 	"accounts_modal_add_provider": "Add provider to \"{name}\"",
 	"accounts_modal_edit_account": "Edit account",

@@ -114,11 +114,11 @@ export function ownsAccount(
 	return me.role === 'admin' || (me.user_id !== null && me.user_id === a.user_id);
 }
 
-export type AccountAction = 'edit' | 'view' | 'add-provider' | 'delete';
+export type AccountAction = 'edit' | 'add-provider' | 'delete';
 
 /** Owner-only actions vanish for a non-owner, who can only open the account read-only. */
 export function accountActions(owned: boolean, canAddProvider: boolean): AccountAction[] {
-	if (!owned) return ['view'];
+	if (!owned) return [];
 	return canAddProvider ? ['edit', 'add-provider', 'delete'] : ['edit', 'delete'];
 }
 

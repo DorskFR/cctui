@@ -193,7 +193,6 @@
 	"accounts_intro": "Les identifiants par lesquels passent les sessions. Les comptes d’un pool sont interchangeables ; le basculement ne sort jamais du pool.",
 	"accounts_manage_sharing": "Gérer le partage",
 	"accounts_managed_readonly": "Géré (lecture seule)",
-	"acct_shared_view": "Voir",
 	"acct_shared_settings_readonly": "Ce compte est partagé avec vous. Seul son propriétaire peut modifier les réglages du fournisseur.",
 	"accounts_modal_add_provider": "Ajouter un fournisseur à « {name} »",
 	"accounts_modal_edit_account": "Modifier le compte",

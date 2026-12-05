@@ -20,14 +20,13 @@
 	const native = $derived(p.provider === 'anthropic' || p.provider === 'openai');
 </script>
 
-<div class="row" data-journey="account-provider-row" data-journey-key={p.provider}>
+<div class="prow" data-journey="account-provider-row" data-journey-key={p.provider}>
 	<a class="link" href={providerHref(p.account_id, p.id)} aria-label={m.account_page_open_provider({ provider: label })}>
 		<span class="mark"><AdapterIcon provider={p.provider} size={18} /></span>
 		<Text as="span" size="sm" weight="semibold">{label}</Text>
 		{#if models}
 			<span class="models" title={models}><Text as="span" tone="faint" size="xs">{models}</Text></span>
 		{/if}
-		<span class="spacer"></span>
 		<span class="chev"><Icon name="chevron-right" size={16} /></span>
 	</a>
 	{#if p.needs_reauth}
@@ -42,15 +41,16 @@
 </div>
 
 <style>
-	.row {
+	.prow {
 		display: flex;
 		flex-direction: column;
+		align-items: stretch;
 		gap: var(--sp-2);
 		padding: var(--sp-3) var(--sp-4);
 		border-top: 1px solid var(--border);
 		min-width: 0;
 	}
-	.row:first-child {
+	.prow:first-child {
 		border-top: 0;
 	}
 	.link {
@@ -66,6 +66,7 @@
 	.chev {
 		display: inline-flex;
 		flex: none;
+		margin-inline-start: auto;
 	}
 	.link:hover .chev,
 	.link:focus-visible .chev {
@@ -80,9 +81,6 @@
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
-	}
-	.spacer {
-		flex: 1;
 	}
 	.reauth {
 		display: flex;

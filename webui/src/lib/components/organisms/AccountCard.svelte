@@ -137,7 +137,6 @@
 	const allowed = $derived(accountActions(owned, canAddProvider));
 	const menu = $derived<MenuItem[]>([
 		...(allowed.includes('edit') ? [{ label: m.common_edit(), icon: 'edit' as const, onselect: () => onedit?.() }] : []),
-		...(allowed.includes('view') ? [{ label: m.acct_shared_view(), icon: 'eye' as const, onselect: () => onedit?.() }] : []),
 		...(allowed.includes('add-provider')
 			? [{ label: m.accounts_add_provider(), icon: 'plus' as const, onselect: () => onaddprovider?.() }]
 			: []),
@@ -246,7 +245,7 @@
 			<!-- gauges only -->
 		{:else if managed}
 			<Text as="span" tone="faint" size="xs">{m.accounts_managed_readonly()}</Text>
-		{:else}
+		{:else if menu.length > 0}
 			<span class="actions" data-journey="account-menu">
 				<Menu label={m.accounts_more()} items={menu} placement="bottom-end" box="sm">
 					{#snippet trigger()}<Icon name="more" size={16} />{/snippet}

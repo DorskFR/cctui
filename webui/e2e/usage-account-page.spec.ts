@@ -55,6 +55,75 @@ test.describe('account page', () => {
 		await expect(crumbs(page)).toContainText(/alpha.*Codex/);
 	});
 
+	test('provider rows span the panel: header and bars on its left padding, chevron on its right', async ({ page }) => {
+		await page.setViewportSize({ width: 1680, height: 1000 });
+		await stub(page);
+		await page.goto(`/accounts/${ACCT}`, { waitUntil: 'domcontentloaded' });
+		const rows = page.locator('[data-journey="account-provider-row"]');
+		await expect(rows).toHaveCount(2, { timeout: 30_000 });
+		await expect(rows.first().locator('.bars')).toBeVisible();
+		const boxes = await rows.evaluateAll((els) =>
+			els.map((row) => {
+				const box = (el: Element | null) => {
+					const r = el!.getBoundingClientRect();
+					return { left: r.left, right: r.right, width: r.width };
+				};
+				const pad = Number.parseFloat(getComputedStyle(row).paddingLeft);
+				return {
+					pad,
+					panel: box(row.closest('[data-setting-group]')),
+					row: box(row),
+					link: box(row.querySelector('a')),
+					chev: box(row.querySelector('a > :last-child')),
+					bars: box(row.querySelector('.bars'))
+				};
+			})
+		);
+		const dump = JSON.stringify(boxes);
+		for (const b of boxes) {
+			expect(b.panel.width, dump).toBeGreaterThanOrEqual(1100);
+			expect(Math.abs(b.row.left - b.panel.left), dump).toBeLessThanOrEqual(1);
+			expect(Math.abs(b.row.right - b.panel.right), dump).toBeLessThanOrEqual(1);
+			const inner = { left: b.row.left + b.pad, right: b.row.right - b.pad };
+			expect(Math.abs(b.link.left - inner.left), dump).toBeLessThanOrEqual(1);
+			expect(Math.abs(b.link.right - inner.right), dump).toBeLessThanOrEqual(1);
+			expect(Math.abs(b.chev.right - inner.right), dump).toBeLessThanOrEqual(1);
+			expect(Math.abs(b.bars.left - inner.left), dump).toBeLessThanOrEqual(1);
+			expect(b.bars.width, dump).toBeGreaterThanOrEqual((inner.right - inner.left) * 0.9);
+		}
+		if (SHOTS) await page.screenshot({ path: `${SHOTS}/account-1680.png`, fullPage: true });
+	});
+
+	test('a user the account is shared with gets no way to its page, and a direct link goes back to Accounts', async ({
+		page
+	}) => {
+		await page.setViewportSize({ width: 1400, height: 1000 });
+		await stub(page, { userId: 'u2' });
+		await page.goto('/accounts', { waitUntil: 'domcontentloaded' });
+		const card = page.locator('main article.acct').first();
+		await expect(card).toBeVisible({ timeout: 30_000 });
+		await expect(card.locator('[data-journey="account-menu"]')).toHaveCount(0);
+		await expect(card.locator(`a[href="/accounts/${ACCT}"]`)).toHaveCount(0);
+		await card.locator('header').click();
+		await expect(page).toHaveURL('/accounts');
+
+		await page.goto(`/accounts/${ACCT}`, { waitUntil: 'domcontentloaded' });
+		await expect(page).toHaveURL('/accounts', { timeout: 30_000 });
+		await expect(page.locator('[data-journey="account-provider-row"]')).toHaveCount(0);
+	});
+
+	test('the owner still reaches the account page from the card menu', async ({ page }) => {
+		await page.setViewportSize({ width: 1400, height: 1000 });
+		await stub(page);
+		await page.goto('/accounts', { waitUntil: 'domcontentloaded' });
+		const card = page.locator('main article.acct').first();
+		await expect(card).toBeVisible({ timeout: 30_000 });
+		await card.locator('[data-journey="account-menu"]').getByRole('button').click();
+		await page.getByRole('menuitem', { name: 'Edit', exact: true }).click();
+		await expect(page).toHaveURL(`/accounts/${ACCT}`);
+		await expect(page.locator('[data-journey="account-provider-row"]')).toHaveCount(2);
+	});
+
 	test('the account page summarises the account in at most two phone screens', async ({ page }) => {
 		await page.setViewportSize({ width: 390, height: 844 });
 		await stub(page);
