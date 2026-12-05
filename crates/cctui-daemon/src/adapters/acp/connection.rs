@@ -10,7 +10,8 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use agent_client_protocol::{Agent, ByteStreams, Client, ConnectionTo, Responder, UntypedMessage};
+use agent_client_protocol::v1::{ConnectionTo, Responder};
+use agent_client_protocol::{Agent, ByteStreams, Client, UntypedMessage};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, oneshot};
@@ -130,7 +131,7 @@ impl AcpConnection {
         let notify_inbox = inbox.clone();
         let request_inbox = inbox.clone();
         let builder = Client
-            .builder()
+            .v1()
             .name("cctui-acp")
             .on_receive_notification(
                 async move |n: UntypedMessage, _cx: ConnectionTo<Agent>| {

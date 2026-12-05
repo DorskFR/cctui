@@ -185,7 +185,9 @@ export default defineConfig({
 			project: './project.inlang',
 			outdir: './src/lib/paraglide',
 			strategy: ['localStorage', 'preferredLanguage', 'baseLocale'],
-			disableAsyncLocalStorage: true
+			disableAsyncLocalStorage: true,
+			// vitest and svelte-check run without this plugin, so they need the files the CLI writes.
+			outputStructure: 'message-modules'
 		}),
 
 		sveltekit(kit),
