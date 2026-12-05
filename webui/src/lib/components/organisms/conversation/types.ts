@@ -262,6 +262,8 @@ export interface Line {
 	// attachment encodings were stripped out of the displayed prose.
 	uploads?: UserUploadRefs;
 	messageId?: string;
+	/** Runaway output was elided from this assistant message. */
+	degraded?: boolean;
 	/** Set on an agent voice note: the audio to play beside `text`. */
 	voiceNoteId?: string;
 	/** A user turn that came in through the microphone. */

@@ -71,6 +71,13 @@ describe('cctui api calls', () => {
 		expect(new Headers(calls[0].init.headers).get('content-type')).toBeNull();
 	});
 
+	it('postForm hands its abort signal to fetch', async () => {
+		respond(200, {});
+		const ctl = new AbortController();
+		await api.postForm('/upload', new FormData(), { signal: ctl.signal });
+		expect(calls[0].init.signal).toBe(ctl.signal);
+	});
+
 	it('a 401 ends the cctui session', async () => {
 		const out = vi.spyOn(auth, 'markLoggedOut').mockImplementation(() => {});
 		respond(401);

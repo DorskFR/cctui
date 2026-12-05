@@ -272,9 +272,55 @@ struct ChatMessage {
     content: String,
 }
 
-const SUMMARY_PROMPT: &str = "Summarize the message for text-to-speech in at most three short \
-    spoken sentences, in the message's language. Plain prose: no markdown, no lists, no code, \
-    no URLs. Reply with the summary only.";
+/// Roughly a quarter of the input, as spoken words (about six characters each).
+const SUMMARY_SHARE_DIVISOR: usize = 4 * 6;
+pub const SUMMARY_MIN_WORDS: usize = 40;
+pub const SUMMARY_MAX_WORDS: usize = 250;
+
+/// Spoken length of a summary of `chars` characters of text.
+#[must_use]
+pub fn summary_words(chars: usize) -> usize {
+    (chars / SUMMARY_SHARE_DIVISOR).clamp(SUMMARY_MIN_WORDS, SUMMARY_MAX_WORDS)
+}
+
+#[must_use]
+pub fn summary_prompt(words: usize) -> String {
+    format!(
+        "Summarize the message for text-to-speech in about {words} words, in the message's \
+         language. Keep every decision, number, name, ticket or file identifier, and next step; \
+         drop greetings, repetition and detail that changes nothing. Plain spoken prose: no \
+         markdown, no lists, no code, no URLs. Reply with the summary only."
+    )
+}
+
+/// Formats whose segments play back to back when their bytes are appended.
+const CONCATENABLE_FORMATS: &[&str] = &["mp3", "pcm"];
+
+/// `text` in pieces of at most [`MAX_TTS_INPUT_CHARS`], cut at sentence or
+/// line ends where one fits.
+#[must_use]
+pub fn speech_parts(text: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut rest = text.trim();
+    while let Some((limit, _)) = rest.char_indices().nth(MAX_TTS_INPUT_CHARS) {
+        let head = &rest[..limit];
+        let cut = head
+            .rfind(['.', '!', '?', '\n'])
+            .map(|i| i + 1)
+            .or_else(|| head.rfind(char::is_whitespace))
+            .filter(|&i| i > 0)
+            .unwrap_or(limit);
+        let part = rest[..cut].trim();
+        if !part.is_empty() {
+            parts.push(part);
+        }
+        rest = rest[cut..].trim_start();
+    }
+    if !rest.is_empty() {
+        parts.push(rest);
+    }
+    parts
+}
 
 #[derive(Deserialize)]
 struct TranscriptBody {
@@ -373,6 +419,11 @@ impl SpeechClient {
         (model, language.or(self.config.stt_language.as_deref()))
     }
 
+    #[tracing::instrument(
+        target = "otel",
+        skip_all,
+        fields(code.function.name = "transcribe", audio_bytes = audio.len()),
+    )]
     pub async fn transcribe(
         &self,
         audio: Bytes,
@@ -414,6 +465,11 @@ impl SpeechClient {
     }
 
     /// A live transcription session with the model `language` routes to.
+    #[tracing::instrument(
+        target = "otel",
+        skip_all,
+        fields(code.function.name = "stream_transcription"),
+    )]
     pub async fn stream_transcription(
         &self,
         language: Option<&str>,
@@ -501,6 +557,7 @@ impl SpeechClient {
         Ok(self.request(reqwest::Method::POST, "audio/speech").timeout(AUDIO_TIMEOUT).json(&body))
     }
 
+    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "synthesize"))]
     pub async fn synthesize(
         &self,
         text: &str,
@@ -512,6 +569,11 @@ impl SpeechClient {
         Ok(Self::send(req).await?.bytes().await?)
     }
 
+    #[tracing::instrument(
+        target = "otel",
+        skip_all,
+        fields(code.function.name = "synthesize_stream"),
+    )]
     pub async fn synthesize_stream(
         &self,
         text: &str,
@@ -523,6 +585,42 @@ impl SpeechClient {
         Ok(Self::send(req).await?.bytes_stream().map_err(SpeechError::from).boxed())
     }
 
+    /// All of `text` as one audio stream and its format, synthesized part by
+    /// part. Several parts switch to mp3 unless the instance format already
+    /// concatenates: browsers stop at the end of the first chained Ogg stream.
+    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "synthesize_all"))]
+    pub async fn synthesize_all(
+        self,
+        text: &str,
+        voice: Option<String>,
+        speed: Option<f32>,
+    ) -> Result<(String, impl Stream<Item = Result<Bytes, SpeechError>> + use<>), SpeechError> {
+        let parts: Vec<String> = speech_parts(text).into_iter().map(str::to_owned).collect();
+        let Some((first, rest)) = parts.split_first() else {
+            return Err(SpeechError::Decode("nothing to read".into()));
+        };
+        let format =
+            if rest.is_empty() || CONCATENABLE_FORMATS.contains(&self.config.tts_format.as_str()) {
+                self.config.tts_format.clone()
+            } else {
+                "mp3".to_owned()
+            };
+        let head = self.synthesize_stream(first, voice.as_deref(), Some(&format), speed).await?;
+        let client = std::sync::Arc::new(self);
+        let fmt = format.clone();
+        let tail =
+            futures_util::stream::iter(rest.to_vec())
+                .then(move |part| {
+                    let (client, voice, fmt) = (client.clone(), voice.clone(), fmt.clone());
+                    async move {
+                        client.synthesize_stream(&part, voice.as_deref(), Some(&fmt), speed).await
+                    }
+                })
+                .try_flatten();
+        Ok((format, head.chain(tail).boxed()))
+    }
+
+    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "voices"))]
     pub async fn voices(&self) -> Result<Vec<String>, SpeechError> {
         let req = self.request(reqwest::Method::GET, "audio/voices").timeout(META_TIMEOUT);
         let body: VoicesBody = Self::send(req)
@@ -539,6 +637,7 @@ impl SpeechClient {
     }
 
     /// The models the service serves; doubles as the health check.
+    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "models"))]
     pub async fn models(&self) -> Result<Vec<ModelEntry>, SpeechError> {
         let req = self.request(reqwest::Method::GET, "models").timeout(META_TIMEOUT);
         let body: ModelsBody = Self::send(req)
@@ -558,18 +657,21 @@ impl SpeechClient {
         !self.config.summary_model.is_empty()
     }
 
-    /// A few spoken sentences standing in for `text`, from the summary model.
+    /// A spoken summary of `text` from the summary model, its length scaled
+    /// by [`summary_words`].
+    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "summarize"))]
     pub async fn summarize(&self, text: &str) -> Result<String, SpeechError> {
         if !self.can_summarize() {
             return Err(SpeechError::NotConfigured);
         }
+        let words = summary_words(text.chars().count());
         let body = serde_json::json!({
             "model": self.config.summary_model,
             "temperature": 0.3,
-            "max_tokens": 300,
+            "max_tokens": words * 3,
             "chat_template_kwargs": { "enable_thinking": false },
             "messages": [
-                { "role": "system", "content": SUMMARY_PROMPT },
+                { "role": "system", "content": summary_prompt(words) },
                 { "role": "user", "content": text },
             ],
         });
@@ -613,6 +715,7 @@ mod tests {
         auth: Vec<Option<String>>,
         fields: Vec<(String, String)>,
         speech: Option<serde_json::Value>,
+        speech_inputs: Vec<String>,
         chat: Option<serde_json::Value>,
     }
     type Shared = Arc<Mutex<Seen>>;
@@ -644,7 +747,11 @@ mod tests {
                 "/v1/audio/speech",
                 post(|State(s): State<Shared>, h: HeaderMap, Json(b): Json<serde_json::Value>| async move {
                     auth(&s, &h);
-                    s.lock().unwrap().speech = Some(b);
+                    let input = b["input"].as_str().unwrap_or_default().to_owned();
+                    let mut seen = s.lock().unwrap();
+                    seen.speech_inputs.push(input);
+                    seen.speech = Some(b);
+                    drop(seen);
                     vec![1u8, 2, 3, 4]
                 }),
             )
@@ -691,6 +798,22 @@ mod tests {
             ..SpeechConfig::default()
         };
         SpeechClient::new(http(), config, key.map(str::to_owned))
+    }
+
+    #[tokio::test]
+    async fn transcribe_emits_an_otel_span() {
+        use cctui_server_kernel::test_support::spans::SpanCapture;
+
+        let capture = SpanCapture::default();
+        let _guard = capture.install();
+        let config = SpeechConfig { stt_model: String::new(), ..SpeechConfig::default() };
+        let c = SpeechClient::new(http(), config, None);
+        let res = c.transcribe(Bytes::from_static(b"OggS"), "audio/ogg", None, None).await;
+        assert!(matches!(res, Err(SpeechError::NotConfigured)));
+        let span = capture.find("transcribe").expect("span emitted");
+        assert_eq!(span.target, "otel");
+        assert_eq!(span.field("code.function.name"), Some("transcribe"));
+        assert_eq!(span.field("audio_bytes"), Some("4"));
     }
 
     #[tokio::test]
@@ -854,6 +977,119 @@ mod tests {
         assert_eq!(body["model"], "qwen3-1.7b");
         assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
         assert_eq!(body["messages"][1]["content"], "a long message");
+    }
+
+    #[test]
+    fn summary_length_scales_with_the_message() {
+        assert_eq!(summary_words(600), SUMMARY_MIN_WORDS);
+        assert_eq!(summary_words(3_000), 125);
+        assert_eq!(summary_words(6_000), 250);
+        assert_eq!(summary_words(40_000), SUMMARY_MAX_WORDS);
+        let lengths: Vec<usize> = (1..=10).map(|k| summary_words(k * 600)).collect();
+        assert!(lengths.is_sorted(), "{lengths:?}");
+        let prompt = summary_prompt(125);
+        assert!(prompt.contains("about 125 words"), "{prompt}");
+        for kept in ["decision", "number", "identifier", "next step"] {
+            assert!(prompt.contains(kept), "{kept} missing from {prompt}");
+        }
+        assert!(!prompt.contains("three"), "{prompt}");
+    }
+
+    #[tokio::test]
+    async fn summarize_asks_for_a_length_matching_the_message() {
+        let (base, seen) = mock(serde_json::json!([])).await;
+        let mut c = client(&base, None);
+        c.config.summary_model = "qwen3-1.7b".into();
+        c.summarize(&"word ".repeat(600)).await.unwrap();
+        let body = seen.lock().unwrap().chat.take().unwrap();
+        let system = body["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("about 125 words"), "{system}");
+        assert_eq!(body["max_tokens"], 375);
+    }
+
+    #[test]
+    fn speech_parts_cut_long_text_at_sentence_ends() {
+        assert_eq!(speech_parts("  short. text "), vec!["short. text"]);
+        let sentence = format!("{}.", "é".repeat(1_299));
+        let long = [sentence.as_str(); 7].join(" ");
+        let parts = speech_parts(&long);
+        assert_eq!(parts.len(), 3);
+        assert!(parts.iter().all(|p| p.chars().count() <= MAX_TTS_INPUT_CHARS && p.ends_with('.')));
+        assert_eq!(parts.join(" "), long);
+        let unbroken = "y".repeat(MAX_TTS_INPUT_CHARS * 2 + 5);
+        let parts = speech_parts(&unbroken);
+        assert_eq!(parts.iter().map(|p| p.len()).collect::<Vec<_>>(), [4096, 4096, 5]);
+    }
+
+    #[tokio::test]
+    async fn synthesize_all_reads_past_the_input_cap_to_the_end() {
+        let (base, seen) = mock(serde_json::json!([])).await;
+        let mut c = client(&base, None);
+        c.config.tts_format = "opus".into();
+        let sentence = format!("{}.", "word ".repeat(260).trim_end());
+        let long = [sentence.as_str(); 10].join(" ");
+        assert!(long.chars().count() > 3 * MAX_TTS_INPUT_CHARS);
+        let (format, stream) = c.synthesize_all(&long, Some("af".into()), None).await.unwrap();
+        let audio: Vec<Bytes> = stream.try_collect().await.unwrap();
+        let expected = speech_parts(&long);
+        assert_eq!(expected.len(), 4);
+        assert_eq!(format, "mp3");
+        assert_eq!(audio.concat().len(), 4 * expected.len());
+        let (inputs, last) = {
+            let mut seen = seen.lock().unwrap();
+            (std::mem::take(&mut seen.speech_inputs), seen.speech.take().unwrap())
+        };
+        assert_eq!(inputs, expected);
+        assert_eq!((&last["response_format"], &last["voice"]), (&"mp3".into(), &"af".into()));
+    }
+
+    #[tokio::test]
+    async fn synthesize_all_streams_the_first_part_while_the_next_is_synthesized() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let held = gate.clone();
+        let app = Router::new().route(
+            "/v1/audio/speech",
+            post(move |Json(b): Json<serde_json::Value>| {
+                let held = held.clone();
+                async move {
+                    if b["input"].as_str().is_some_and(|s| s.starts_with("second")) {
+                        held.notified().await;
+                        return vec![5u8, 6];
+                    }
+                    vec![1u8, 2]
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let c = client(&format!("http://{addr}"), None);
+        let part = |head: &str| format!("{head} {}.", "word ".repeat(600).trim_end());
+        let text = format!("{} {}", part("first"), part("second"));
+        assert_eq!(speech_parts(&text).len(), 2);
+
+        let (_, mut stream) = c.synthesize_all(&text, None, None).await.unwrap();
+        let wait = Duration::from_secs(5);
+        let first = tokio::time::timeout(wait, stream.next()).await.expect("first part streams");
+        assert_eq!(first.unwrap().unwrap().as_ref(), [1, 2]);
+        let early = Duration::from_millis(200);
+        assert!(tokio::time::timeout(early, stream.next()).await.is_err());
+
+        gate.notify_one();
+        let tail: Vec<Bytes> =
+            tokio::time::timeout(wait, stream.try_collect()).await.unwrap().unwrap();
+        assert_eq!(tail.concat(), [5, 6]);
+    }
+
+    #[tokio::test]
+    async fn synthesize_all_keeps_the_instance_format_for_one_part() {
+        let (base, seen) = mock(serde_json::json!([])).await;
+        let mut c = client(&base, None);
+        c.config.tts_format = "opus".into();
+        let (format, stream) = c.synthesize_all("Hello there.", None, None).await.unwrap();
+        let audio: Vec<Bytes> = stream.try_collect().await.unwrap();
+        assert_eq!((format.as_str(), audio.concat().len()), ("opus", 4));
+        assert_eq!(seen.lock().unwrap().speech.as_ref().unwrap()["response_format"], "opus");
     }
 
     #[derive(Default)]

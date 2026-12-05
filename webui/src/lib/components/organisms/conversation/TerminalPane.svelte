@@ -11,6 +11,9 @@
 	import { resolveTerminalFont, resolveTerminalBg, BUNDLED_TERMINAL_FONT } from './terminalFont';
 	import { fitScale, PHONE_QUERY } from './terminalFit';
 	import { PtyStream, loadTerminalFont } from './terminalStream.svelte';
+	import { copyText } from '#lib/clipboard.ts';
+	import { linkProvider, logicalLine, onLongPress, rowAt } from './terminalLinks';
+	import SignInLinkCard from './SignInLinkCard.svelte';
 
 	// Past this the pane opens with fallback-font metrics rather than staying blank.
 	const FONT_LOAD_CAP_MS = 500;
@@ -23,6 +26,7 @@
 	let { sessionId, onclose }: { sessionId: string; onclose: () => void } = $props();
 
 	let host = $state<HTMLDivElement | null>(null);
+	let signIn = $state<string | null>(null);
 	const stream = new PtyStream();
 	let fit = $state<HTMLDivElement | null>(null);
 	let available = $state(0);
@@ -45,6 +49,8 @@
 		// attach is the only frame carrying the current screen. Chunks that beat
 		// the terminal are buffered and flushed by `attach`.
 		const offPty = ws.onPty(sessionId, stream.push);
+		const offSignIn = ws.onSignInLink(sessionId, (url) => (signIn = url));
+		let offPress: (() => void) | null = null;
 		ws.watchPty(sessionId);
 
 		// xterm and its CSS are browser-only; adapter-static SSRs, so load lazily.
@@ -74,6 +80,14 @@
 				theme: { background: resolveTerminalBg() }
 			});
 			term.open(host);
+			term.registerLinkProvider(linkProvider(term));
+			const el = host;
+			offPress = onLongPress(el, (_x, y) => {
+				const screen = el.querySelector('.xterm-screen');
+				if (!term || !screen) return;
+				const line = logicalLine(term, rowAt(term, screen, y));
+				if (line.trim()) void copyText(line, m.conversation_terminal_line_copied());
+			});
 			if (fit) natural = { width: fit.offsetWidth, height: fit.offsetHeight };
 			stream.attach(term);
 		})();
@@ -82,6 +96,8 @@
 			disposed = true;
 			mq.removeEventListener('change', onMq);
 			offPty();
+			offSignIn();
+			offPress?.();
 			stream.detach();
 			ws.unwatchPty(sessionId);
 			term?.dispose();
@@ -89,6 +105,9 @@
 	});
 </script>
 
+{#if signIn}
+	<SignInLinkCard url={signIn} ondismiss={() => (signIn = null)} />
+{/if}
 <div class="term-pane">
 	<div class="term-head">
 		<span class="term-title">
@@ -155,6 +174,7 @@
 	}
 	.term-host {
 		overflow: auto;
+		-webkit-touch-callout: none;
 	}
 	.term-sizer.scaled {
 		overflow: hidden;

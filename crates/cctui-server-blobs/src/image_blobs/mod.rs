@@ -14,6 +14,7 @@ use cctui_proto::blob::{BLOB_SOURCE_TYPE, BlobRef};
 use cctui_proto::media::sniff_media_type;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+use tracing::Instrument;
 
 use crate::routes::MAX_BLOB_BYTES;
 
@@ -183,6 +184,11 @@ pub struct Repair {
 
 /// Points refs to redacted data at the intact blob they were cut from; the
 /// redacted copy is then not stored.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "recover_redacted", session_id = %session_id),
+)]
 pub async fn recover_redacted(
     conn: &mut sqlx::PgConnection,
     session_id: &str,
@@ -211,6 +217,11 @@ pub async fn recover_redacted(
 
 /// Refs stored opaque before sources were validated carry no verdict: each is
 /// recovered or flagged corrupt.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "review_opaque", session_id = %session_id),
+)]
 pub async fn review_opaque(
     conn: &mut sqlx::PgConnection,
     session_id: &str,
@@ -243,6 +254,7 @@ pub async fn review_opaque(
 
 /// `Ok(None)` when a stored row does not hash to its key (a payload must never
 /// point at bytes that are not its own); otherwise the bytes newly written.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "store_verified"))]
 pub async fn store_verified(
     conn: &mut sqlx::PgConnection,
     blobs: &[Extracted],
@@ -295,6 +307,24 @@ async fn stored_inline(
     .await
 }
 
+/// The session's owner sent these bytes, so its daemon events may link them.
+async fn record_owner_uploads(
+    conn: &mut sqlx::PgConnection,
+    session_id: &str,
+    hashes: &[&str],
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO blob_uploaders (hash, user_id) \
+         SELECT h, s.user_id FROM sessions s CROSS JOIN UNNEST($2::text[]) AS h \
+         WHERE s.id = $1 AND s.user_id IS NOT NULL ON CONFLICT DO NOTHING",
+    )
+    .bind(session_id)
+    .bind(hashes)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// On any failure, or when the session already holds the event inline, the
 /// payload is left as it was.
 pub async fn externalize(
@@ -312,14 +342,29 @@ pub async fn externalize(
         if stored_inline(&mut conn, session_id, event_type, original).await? {
             return Ok(None);
         }
-        recover_redacted(&mut conn, session_id, &mut rewritten, &mut blobs).await?;
+        let intact = recover_redacted(&mut conn, session_id, &mut rewritten, &mut blobs).await?;
         for b in &blobs {
             if let Some(reason) = b.corrupt {
                 tracing::warn!(session_id, hash = %b.hash, reason, "stored a corrupt image source");
             }
         }
-        store_verified(&mut conn, &blobs).await
+        let verified = store_verified(&mut conn, &blobs).await?;
+        if verified.is_some() {
+            let hashes: Vec<&str> = blobs
+                .iter()
+                .map(|b| b.hash.as_str())
+                .chain(intact.iter().map(String::as_str))
+                .collect();
+            record_owner_uploads(&mut conn, session_id, &hashes).await?;
+        }
+        Ok(verified)
     }
+    .instrument(tracing::info_span!(
+        target: "otel",
+        "externalize",
+        code.function.name = "externalize",
+        session_id = %session_id
+    ))
     .await;
     match stored {
         Ok(Some(_)) => {
@@ -431,6 +476,11 @@ fn result_blocks(row: &Value) -> Option<Value> {
 
 /// Blobs past `budget` decoded bytes stay references, fetchable from
 /// `/sessions/{id}/blobs/{hash}`.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "inline_client_rows", session_id = %session_id),
+)]
 pub async fn inline_client_rows(
     pool: &sqlx::PgPool,
     session_id: &str,

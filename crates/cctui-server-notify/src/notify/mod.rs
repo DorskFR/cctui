@@ -10,6 +10,7 @@ pub mod dispatcher;
 pub mod email;
 pub mod expiry;
 pub mod in_app;
+pub mod limit_reset;
 pub mod ntfy_channel;
 pub mod prefs;
 pub mod producers;
@@ -40,7 +41,8 @@ impl Push {
             kind::SESSION_STUCK
             | kind::SYSTEM_ALERT
             | kind::INBOX_STUCK
-            | kind::DISPATCH_FAILED => Self::Now,
+            | kind::DISPATCH_FAILED
+            | kind::LIMIT_RESET => Self::Now,
             kind::APPROVAL => Self::AfterMinutes(5),
             kind::NEEDS_INPUT => Self::AfterMinutes(10),
             kind::USER_ACTION if blocking => Self::AfterMinutes(10),
@@ -81,6 +83,11 @@ pub async fn instance_owner(pool: &PgPool) -> Option<Uuid> {
     None
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "emit_now", user_id = %n.user_id, kind = n.kind),
+)]
 pub async fn emit_now(pool: &PgPool, routing: Routing, channels: &Channels, n: NewNotification) {
     match emit(pool, routing, n).await {
         Ok(record) => dispatcher::run(pool, channels, Some(record.id)).await,

@@ -12,7 +12,6 @@ import type { SpawnRequest } from '@bindings/SpawnRequest';
 import { normalizeDir, spawnSlotDirty, type SpawnSlotPayload } from '#lib/drafts.ts';
 import { NO_ACCOUNT } from '#lib/components/organisms/spawn/options.ts';
 import { SYSTEM_MACHINE_KINDS } from '#lib/queries/index.ts';
-import { relativeTime } from '@dorsk/tsumikit';
 import { hashHue } from '#lib/format.ts';
 import { labelHue } from '#lib/labels.ts';
 import { m } from '#lib/paraglide/messages.js';
@@ -768,6 +767,16 @@ export function sectionVisibility(i: SectionVisibilityInput): SectionVisibility 
 }
 
 // ── Draft payload + spawn prefills ─────────────────────────────────
+/** What a docked spawn form's prefill keeps across a fold: the follow-up link,
+ *  which only the prefill carries. The form fields are dropped so the remount
+ *  reads them back from the autosave slot, edits included; `null` when nothing
+ *  is left. */
+const FOLD_KEEP = ['relation', 'parent_session_id', 'followup_file', 'archive_source'];
+export function foldedPrefill(p: Record<string, string> | null): Record<string, string> | null {
+	if (!p) return null;
+	const kept = Object.fromEntries(Object.entries(p).filter(([k]) => FOLD_KEEP.includes(k)));
+	return Object.keys(kept).length > 0 ? kept : null;
+}
 export function draftPayload(s: SessionListItem): Record<string, unknown> {
 	const m = s.metadata as Record<string, unknown> | null;
 	const d = m?.draft;
@@ -799,13 +808,32 @@ export function draftSavedAt(s: SessionListItem): string | null {
 	return typeof at === 'string' ? at : (s.registered_at ?? null);
 }
 
-/** Card preview for a draft: "autosaved <when>" ahead of the staged prompt. */
+/** Card preview for a draft: its staged prompt. */
 export function draftPreview(s: SessionListItem): string {
-	const when = relativeTime(draftSavedAt(s));
-	const prompt = draftPromptPreview(s);
-	if (!when) return prompt;
-	const stamp = m.sessions_draft_autosaved({ when });
-	return prompt ? `${stamp} — ${prompt}` : stamp;
+	return draftPromptPreview(s);
+}
+
+/** Tooltip on a draft row's time column. */
+export function draftSavedTitle(s: SessionListItem): string | undefined {
+	const at = draftSavedAt(s);
+	const t = at ? new Date(at) : null;
+	return t && !Number.isNaN(t.getTime()) ? m.sessions_draft_autosaved({ when: t.toLocaleString() }) : undefined;
+}
+
+/** A draft shaped like a session row: the account it will launch on, its
+ *  model and effort, and its autosave time in the time column. */
+export function draftRowSession(s: SessionListItem, accounts: { id: string; name: string }[]): SessionListItem {
+	const d = draftPayload(s);
+	const str = (v: unknown) => (typeof v === 'string' && v ? v : null);
+	const account = str(d.account);
+	const named = account ? accounts.find((a) => a.id === account || a.name === account)?.name : undefined;
+	return {
+		...s,
+		account_name: s.account_name ?? named ?? null,
+		model: s.model ?? str(d.model),
+		effort: s.effort ?? str(d.effort),
+		last_message_at: draftSavedAt(s)
+	};
 }
 
 /** Prefill for editing a draft: its stored payload, falling back to the row.

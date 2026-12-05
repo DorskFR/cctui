@@ -24,6 +24,7 @@ const ROOM_SNAPSHOT: i64 = 50;
 
 type RoomRow = (i64, String, String, chrono::DateTime<chrono::Utc>);
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "fresh_nonce", link_id = %link_id))]
 pub async fn fresh_nonce(
     pool: &sqlx::PgPool,
     link_id: Uuid,
@@ -58,6 +59,7 @@ struct Request<'a> {
 
 /// IP gate, then the signature, then the link's own budget: an unsigned
 /// caller can neither spend a link's budget nor mint per-link limiter keys.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "verified"))]
 async fn verified(
     state: &impl ExtrasContext,
     req: &Request<'_>,
@@ -109,6 +111,7 @@ async fn verified(
 }
 
 /// `POST /cctuiverse/v1/join`.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "join"))]
 pub async fn join<S: ExtrasContext>(
     State(state): State<S>,
     PeerAddr(peer): PeerAddr,
@@ -181,6 +184,7 @@ fn delivery_status(d: Delivery) -> Result<(), AppError> {
 }
 
 /// Settle a claimed inbound row: `queued` lets the sender's retry redeliver.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "settle", row = row))]
 async fn settle(pool: &sqlx::PgPool, row: i64, status: &str) {
     let _ = sqlx::query(
         "UPDATE cctuiverse_messages SET status = $2, next_attempt_at = NULL, \
@@ -201,6 +205,7 @@ enum Claim {
 /// Record an inbound message and claim its delivery. A duplicate whose earlier
 /// delivery failed transiently (`queued`) or whose claim went stale is claimed
 /// again; any other duplicate reports how it ended.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "claim", link_id = %link_id))]
 async fn claim(
     pool: &sqlx::PgPool,
     link_id: Uuid,
@@ -256,6 +261,7 @@ enum Inbound {
 }
 
 /// `POST /cctuiverse/v1/links/{id}/messages`.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "messages", link_id = %id))]
 pub async fn messages<S: ExtrasContext>(
     State(state): State<S>,
     PeerAddr(peer): PeerAddr,
@@ -341,6 +347,7 @@ pub async fn messages<S: ExtrasContext>(
 }
 
 /// `POST /cctuiverse/v1/links/{id}/close`.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "close", link_id = %id))]
 pub async fn close<S: ExtrasContext>(
     State(state): State<S>,
     PeerAddr(peer): PeerAddr,
@@ -364,6 +371,7 @@ struct HistoryIn {
 }
 
 /// `POST /cctuiverse/v1/links/{id}/history`.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "history", link_id = %id))]
 pub async fn history<S: ExtrasContext>(
     State(state): State<S>,
     PeerAddr(peer): PeerAddr,
@@ -430,6 +438,7 @@ pub async fn history<S: ExtrasContext>(
 }
 
 /// `POST /cctuiverse/v1/links/{id}/room`.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "room", link_id = %id))]
 pub async fn room<S: ExtrasContext>(
     State(state): State<S>,
     PeerAddr(peer): PeerAddr,
@@ -487,6 +496,7 @@ pub async fn room<S: ExtrasContext>(
     Ok(Json(json!({ "room_name": name, "members": members, "messages": messages })))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "ask_peer", link_id = %link.id, route = %route))]
 async fn ask_peer(
     state: &impl ExtrasContext,
     link: &Link,
@@ -525,6 +535,7 @@ async fn ask_peer(
 }
 
 /// Signed history read from the peer (session links). Err carries the peer's refusal.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "peer_history", link_id = %link.id))]
 pub async fn peer_history(
     state: &impl ExtrasContext,
     link: &Link,
@@ -546,6 +557,7 @@ pub async fn peer_history(
 }
 
 /// Signed room snapshot from the host (joiner side of a room link).
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "peer_room", link_id = %link.id))]
 pub async fn peer_room(state: &impl ExtrasContext, link: &Link) -> Result<Value, AppError> {
     if link.kind != LinkKind::Room || link.role != LinkRole::Joiner {
         return Err(AppError::new(StatusCode::BAD_REQUEST, "this link is not a remote room"));

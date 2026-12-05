@@ -8,8 +8,9 @@ use serde::Deserialize;
 
 use cctui_proto::adapter::{RemoveInitiator, SessionChild};
 use cctui_proto::api::{
-    Label, MessageRequest, RegisterRequest, RegisterResponse, RenameRequest, SessionListItem,
-    SessionListResponse, SessionParentStub, SessionResult, SpawnRequest, SpawnResponse,
+    BatchArchiveResponse, Label, MessageRequest, RegisterRequest, RegisterResponse, RenameRequest,
+    SessionListItem, SessionListResponse, SessionParentStub, SessionResult, SpawnRequest,
+    SpawnResponse,
 };
 use cctui_proto::classifier::{Bucket, ClassifyInput, PrStatus, PrStatusCache, classify};
 use cctui_proto::features::Feature;
@@ -103,8 +104,8 @@ pub async fn deregister<S: SessionsContext>(
     State(state): State<S>,
     Path(session_id): Path<String>,
 ) -> Result<StatusCode, AppError> {
-    // Deregister just drops the live handle; the session stays in DB as
-    // `inactive` and can be revived by a future turn/message.
+    // The session stays in DB as `inactive`, or archived if it was, and a
+    // future turn/message can revive it.
     crate::store::sessions::set_inactive(state.pool(), &session_id, false).await?;
     {
         let mut registry = state.registry().write().await;
@@ -289,37 +290,87 @@ const SESSION_TOTALS_SQL: &str = "SELECT session_id, NULLIF(model, ''), \
             input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens \
      FROM session_usage_totals WHERE session_id = ANY($1)";
 
-/// Unread = completed turns: an assistant reply counts when the next user line
-/// or `turn_duration` annotation follows it, or when it is the newest and the
-/// agent is not mid-turn. The 400-row window bounds a never-read session.
-const UNREAD_COUNT_SQL: &str = "SELECT s.session_id, u.n \
-     FROM unnest($1::text[]) AS s(session_id) \
-     LEFT JOIN session_reads sr ON sr.session_id = s.session_id AND sr.user_id = $2 \
-     LEFT JOIN sessions ss ON ss.id = s.session_id \
-     CROSS JOIN LATERAL ( \
-         SELECT COUNT(*) FILTER (WHERE w.reply AND (NOT w.newer_reply \
-                    OR (w.newer_reply IS NULL \
-                        AND COALESCE(ss.agent_state, '') NOT IN ('working', 'running')))) AS n \
-         FROM ( \
-             SELECT k.reply, \
-                    lag(k.reply) OVER (ORDER BY k.created_at DESC, k.id DESC) AS newer_reply \
-             FROM ( \
-                 SELECT se.id, se.created_at, se.payload->>'role' = 'assistant' AS reply \
-                 FROM stream_events se \
-                 WHERE se.session_id = s.session_id AND se.event_type = 'message' \
-                   AND (sr.last_seen_at IS NULL OR se.created_at > sr.last_seen_at) \
-                   AND ((se.payload->>'role' = 'assistant' \
-                         AND (se.payload->'meta') IS DISTINCT FROM 'true'::jsonb \
-                         AND btrim(COALESCE(se.payload->>'text', se.payload->>'content', '')) \
-                             <> '') \
-                        OR se.payload->>'role' = 'user' \
-                        OR (se.payload->>'role' = 'turn_annotation' \
-                            AND se.payload->>'annotation' = 'turn_duration')) \
-                 ORDER BY se.created_at DESC, se.id DESC \
-                 LIMIT 400 \
-             ) k \
-         ) w \
-     ) u";
+/// A turn's closing reply: non-empty, non-meta assistant text. Must stay the
+/// predicate of `idx_stream_events_unread_reply`.
+macro_rules! unread_reply {
+    () => {
+        "se.event_type = 'message' \
+         AND se.payload->>'role' = 'assistant' \
+         AND (se.payload->'meta') IS DISTINCT FROM 'true'::jsonb \
+         AND btrim(COALESCE(se.payload->>'text', se.payload->>'content', '')) <> ''"
+    };
+}
+
+/// What ends a turn after a reply: a user line or the `turn_duration`
+/// annotation. Must stay the predicate of `idx_stream_events_unread_boundary`.
+macro_rules! unread_boundary {
+    () => {
+        "se.event_type = 'message' \
+         AND (se.payload->>'role' = 'user' \
+              OR (se.payload->>'role' = 'turn_annotation' \
+                  AND se.payload->>'annotation' = 'turn_duration'))"
+    };
+}
+
+/// Unread = completed turns over `k(created_at, id, reply)`, the newest 400
+/// replies and boundaries past the viewer's `last_seen_at`: a reply counts when
+/// a boundary follows it, or when it is the newest and the agent is not
+/// mid-turn. The 400-row window bounds a never-read session.
+macro_rules! unread_count_sql {
+    ($turn_rows:expr) => {
+        concat!(
+            "SELECT s.session_id, u.n \
+             FROM unnest($1::text[]) AS s(session_id) \
+             LEFT JOIN session_reads sr ON sr.session_id = s.session_id AND sr.user_id = $2 \
+             LEFT JOIN sessions ss ON ss.id = s.session_id \
+             CROSS JOIN LATERAL ( \
+                 SELECT COUNT(*) FILTER (WHERE w.reply AND (NOT w.newer_reply \
+                            OR (w.newer_reply IS NULL \
+                                AND COALESCE(ss.agent_state, '') NOT IN ('working', 'running')))) AS n \
+                 FROM ( \
+                     SELECT k.reply, \
+                            lag(k.reply) OVER (ORDER BY k.created_at DESC, k.id DESC) AS newer_reply \
+                     FROM (",
+            $turn_rows,
+            ") k \
+                 ) w \
+             ) u"
+        )
+    };
+}
+
+/// The unread count before the turn indexes exist: one walk of
+/// `idx_stream_events_latest_message`, reading each row's payload.
+const UNREAD_COUNT_SQL: &str = unread_count_sql!(concat!(
+    "SELECT se.created_at, se.id, se.payload->>'role' = 'assistant' AS reply \
+     FROM stream_events se \
+     WHERE se.session_id = s.session_id \
+       AND se.created_at > COALESCE(sr.last_seen_at, '-infinity') \
+       AND ((",
+    unread_reply!(),
+    ") OR (",
+    unread_boundary!(),
+    ")) ORDER BY se.created_at DESC, se.id DESC LIMIT 400"
+));
+
+/// The unread count once the turn indexes are valid: two index-only walks,
+/// merged, that never read a payload.
+const UNREAD_COUNT_INDEXED_SQL: &str = unread_count_sql!(concat!(
+    "(SELECT se.created_at, se.id, true AS reply \
+      FROM stream_events se \
+      WHERE se.session_id = s.session_id \
+        AND se.created_at > COALESCE(sr.last_seen_at, '-infinity') AND ",
+    unread_reply!(),
+    " ORDER BY se.created_at DESC, se.id DESC LIMIT 400) \
+     UNION ALL \
+     (SELECT se.created_at, se.id, false \
+      FROM stream_events se \
+      WHERE se.session_id = s.session_id \
+        AND se.created_at > COALESCE(sr.last_seen_at, '-infinity') AND ",
+    unread_boundary!(),
+    " ORDER BY se.created_at DESC, se.id DESC LIMIT 400) \
+     ORDER BY created_at DESC, id DESC LIMIT 400"
+));
 
 /// The two newest usage rows per listed session, `rn` 1 = newest: one short
 /// backwards walk of `(session_id, created_at DESC)` per session.
@@ -723,14 +774,56 @@ pub struct EnrichContext {
 }
 
 impl EnrichContext {
-    /// One batched query per signal over the listed sessions; nothing is
-    /// queried for an empty list.
+    /// One batched query per signal over the listed sessions, in three
+    /// concurrent lanes so a page holds at most three pool connections; nothing
+    /// is queried for an empty list.
     async fn fetch<S: SessionsContext>(
         state: &S,
         viewer: Option<uuid::Uuid>,
         with_ts: &[(DateTime<Utc>, SessionListItem)],
     ) -> Result<Self, AppError> {
         let session_ids: Vec<String> = with_ts.iter().map(|(_, s)| s.id.clone()).collect();
+        if session_ids.is_empty() {
+            return Ok(Self {
+                archive_after_secs: state.config().archive_after_secs,
+                ..Self::default()
+            });
+        }
+        let (people, transcript, rows) = tokio::try_join!(
+            Self::fetch_people(state, viewer, with_ts, &session_ids),
+            Self::fetch_transcript(state, &session_ids),
+            Self::fetch_rows(state, &session_ids),
+        )?;
+        let mut ctx = Self {
+            machines: people.machines,
+            unread: people.unread,
+            user_actions: people.user_actions,
+            auto_followup: people.auto_followup,
+            scheduled_launches: people.scheduled_launches,
+            token_usage: transcript.token_usage,
+            last_messages: transcript.last_messages,
+            last_turns: transcript.last_turns,
+            pr_snapshot: state.pr_status_cache().snapshot(),
+            automation: state.config().features.contains(Feature::Automation),
+            archive_after_secs: state.config().archive_after_secs,
+            ..rows
+        };
+        if state.config().features.contains(Feature::AutoApprove) {
+            let store = state.permission_store().read().await;
+            ctx.auto_approve =
+                session_ids.iter().filter(|id| store.is_auto_approve(id)).cloned().collect();
+        }
+        Ok(ctx)
+    }
+
+    /// Machines, the viewer's unread counts, open user actions, follow-up
+    /// preferences and queued draft launches.
+    async fn fetch_people<S: SessionsContext>(
+        state: &S,
+        viewer: Option<uuid::Uuid>,
+        with_ts: &[(DateTime<Utc>, SessionListItem)],
+        session_ids: &[String],
+    ) -> Result<Self, AppError> {
         let machine_ids: Vec<String> = with_ts
             .iter()
             .map(|(_, s)| s.machine_id.clone())
@@ -738,36 +831,12 @@ impl EnrichContext {
             .into_iter()
             .collect();
         let mut ctx =
-            Self { archive_after_secs: state.config().archive_after_secs, ..Self::default() };
-        if !machine_ids.is_empty() {
-            ctx.machines = fetch_machine_labels(state, &machine_ids).await?;
-        }
-        if session_ids.is_empty() {
-            return Ok(ctx);
-        }
-        ctx.token_usage = fetch_token_usage(state, &session_ids).await?;
-        ctx.last_messages = fetch_last_messages(state, &session_ids).await?;
+            Self { machines: fetch_machine_labels(state, &machine_ids).await?, ..Self::default() };
         if let Some(uid) = viewer {
-            ctx.unread = Some(fetch_unread_counts(state, &session_ids, uid).await?);
+            ctx.unread = Some(fetch_unread_counts(state, session_ids, uid).await?);
         }
-        ctx.todos = fetch_todos(state, &session_ids).await?;
-        ctx.user_actions = fetch_user_actions(state, &session_ids).await?;
-        ctx.latest_outcomes = crate::outcome::latest_of(state.pool(), &session_ids).await?;
-        ctx.context_counts = fetch_context_counts(state.pool(), &session_ids).await?;
-        ctx.signals = fetch_signals(state, &session_ids).await?;
-        ctx.pr_snapshot = state.pr_status_cache().snapshot();
-        ctx.labels = fetch_labels(state, &session_ids).await?;
-        ctx.account_names = fetch_account_names(state, &session_ids).await?;
-        ctx.with_credentials = fetch_token_holders(state, &session_ids).await?;
-        ctx.traffic_observed = fetch_traffic_observed(state, &session_ids).await?;
-        if state.config().features.contains(Feature::AutoApprove) {
-            let store = state.permission_store().read().await;
-            ctx.auto_approve =
-                session_ids.iter().filter(|id| store.is_auto_approve(id)).cloned().collect();
-        }
-        ctx.last_turns = fetch_last_turns(state, &session_ids).await?;
-        ctx.auto_followup = crate::auto_followup::prefs_for(state.pool(), &session_ids).await?;
-        ctx.automation = state.config().features.contains(Feature::Automation);
+        ctx.user_actions = fetch_user_actions(state, session_ids).await?;
+        ctx.auto_followup = crate::auto_followup::prefs_for(state.pool(), session_ids).await?;
         let draft_ids: Vec<String> = with_ts
             .iter()
             .filter(|(_, s)| s.status == SessionStatus::Draft)
@@ -778,6 +847,37 @@ impl EnrichContext {
                 crate::scheduled_spawns::pending_for(state.pool(), &draft_ids).await?;
         }
         Ok(ctx)
+    }
+
+    /// Token usage, the last message and the last two turns.
+    async fn fetch_transcript<S: SessionsContext>(
+        state: &S,
+        session_ids: &[String],
+    ) -> Result<Self, AppError> {
+        Ok(Self {
+            last_messages: fetch_last_messages(state, session_ids).await?,
+            token_usage: fetch_token_usage(state, session_ids).await?,
+            last_turns: fetch_last_turns(state, session_ids).await?,
+            ..Self::default()
+        })
+    }
+
+    /// Session-row signals, todos, outcomes, context, labels and accounts.
+    async fn fetch_rows<S: SessionsContext>(
+        state: &S,
+        session_ids: &[String],
+    ) -> Result<Self, AppError> {
+        Ok(Self {
+            signals: fetch_signals(state, session_ids).await?,
+            todos: fetch_todos(state, session_ids).await?,
+            latest_outcomes: crate::outcome::latest_of(state.pool(), session_ids).await?,
+            context_counts: fetch_context_counts(state.pool(), session_ids).await?,
+            labels: fetch_labels(state, session_ids).await?,
+            account_names: fetch_account_names(state, session_ids).await?,
+            with_credentials: fetch_token_holders(state, session_ids).await?,
+            traffic_observed: fetch_traffic_observed(state, session_ids).await?,
+            ..Self::default()
+        })
     }
 }
 
@@ -857,18 +957,42 @@ async fn fetch_last_messages<S: SessionsContext>(
         .collect())
 }
 
-/// [`UNREAD_COUNT_SQL`] for the viewer, past their `session_reads.last_seen_at`.
+/// Unread counts for the viewer, past their `session_reads.last_seen_at`.
 async fn fetch_unread_counts<S: SessionsContext>(
     state: &S,
     session_ids: &[String],
     viewer: uuid::Uuid,
 ) -> Result<HashMap<String, u32>, AppError> {
-    let rows: Vec<(String, i64)> = sqlx::query_as(UNREAD_COUNT_SQL)
-        .bind(session_ids)
-        .bind(viewer)
-        .fetch_all(state.pool())
-        .await?;
+    let sql = if unread_indexes_ready(state.pool()).await {
+        UNREAD_COUNT_INDEXED_SQL
+    } else {
+        UNREAD_COUNT_SQL
+    };
+    let rows: Vec<(String, i64)> =
+        sqlx::query_as(sql).bind(session_ids).bind(viewer).fetch_all(state.pool()).await?;
     Ok(rows.into_iter().map(|(sid, n)| (sid, cap_unread(n))).collect())
+}
+
+static UNREAD_INDEXES_READY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether both unread turn indexes are valid; remembered once they are.
+pub async fn unread_indexes_ready(pool: &sqlx::PgPool) -> bool {
+    use std::sync::atomic::Ordering;
+    if UNREAD_INDEXES_READY.load(Ordering::Relaxed) {
+        return true;
+    }
+    let ready = sqlx::query_scalar::<_, bool>(
+        "SELECT count(*) = 2 FROM pg_index \
+         WHERE indexrelid IN (to_regclass('public.idx_stream_events_unread_reply'), \
+                              to_regclass('public.idx_stream_events_unread_boundary')) \
+           AND indisvalid AND indisready",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap_or(false);
+    UNREAD_INDEXES_READY.store(ready, Ordering::Relaxed);
+    ready
 }
 
 /// Agent task lists. A separate round-trip rather than another [`SignalRow`]
@@ -1304,7 +1428,7 @@ const SEARCH_WINDOW: i64 = 200;
 pub const SEARCH_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
 /// Caps any one search statement, so a single window cannot outlive the budget
 /// by much.
-const SEARCH_STATEMENT_TIMEOUT: &str = "SET LOCAL statement_timeout = '5s'";
+const SEARCH_STATEMENT_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Newest matching chunks of a session ranked for its snippet.
 const SNIPPET_CANDIDATES: i64 = 50;
 
@@ -1371,6 +1495,8 @@ struct TermBinds {
     word: Option<usize>,
     /// Longest run of word characters, what a trigram can come from.
     word_run: usize,
+    /// The term again, for the junction index, when it spans a word junction.
+    junction: Option<usize>,
 }
 
 impl TermBinds {
@@ -1385,7 +1511,7 @@ impl TermBinds {
             .map(|w| w.chars().count())
             .max()
             .unwrap_or(0);
-        Self { like, word, word_run }
+        Self { like, word, word_run, junction: None }
     }
 
     fn test(self, col: &str) -> String {
@@ -1559,18 +1685,21 @@ fn filter_text(field: &str, value: &str) -> String {
 struct Compiler {
     params: Vec<SqlParam>,
     hoisted: Option<Vec<TermBinds>>,
+    /// Whether hoisted phrases may read the chunks through their junctions.
+    junctions: bool,
 }
 
 impl Compiler {
     fn text_leaf(&mut self, term: &str, anchor: Anchor) -> String {
-        let t = TermBinds::bind(
-            &mut self.params,
-            &cctui_server_kernel::search_text::fold(term),
-            anchor,
-        );
-        let Some(hoisted) = self.hoisted.as_mut() else {
+        let folded = cctui_server_kernel::search_text::fold(term);
+        let mut t = TermBinds::bind(&mut self.params, &folded, anchor);
+        if self.hoisted.is_none() {
             return free_text_predicate(t);
-        };
+        }
+        if self.junctions && spans_sure_junction(&folded) {
+            t.junction = Some(ph_text(&mut self.params, folded));
+        }
+        let hoisted = self.hoisted.get_or_insert_default();
         hoisted.push(t);
         format!(
             "(({}) OR ({}) OR ({}) OR s.id IN (SELECT session_id FROM hit_{}))",
@@ -1582,15 +1711,35 @@ impl Compiler {
     }
 }
 
+/// Whether `search_phrase_junctions` finds a key in `term`: two adjacent words
+/// whose ends the match cannot cut short of three characters.
+fn spans_sure_junction(term: &str) -> bool {
+    let words: Vec<usize> = term.to_lowercase().split(' ').map(|w| w.chars().count()).collect();
+    let last = words.len() - 1;
+    (0..last).any(|j| (j > 0 || words[0] >= 3) && (j + 1 < last || words[last] >= 3))
+}
+
 /// `WITH` items for a hoisting [`Compiler`]'s leaves: the sessions holding a
-/// chunk that matches each, found through the chunk trigram index.
+/// chunk that matches each, found through the chunk trigram index, or for a
+/// phrase through its word junctions, whose few rare keys cost far less than
+/// the trigram lists of its common words. `OFFSET 0` keeps the trigram index
+/// out of the junction lookup.
 fn hoisted_ctes(hoisted: &[TermBinds]) -> String {
     let items: Vec<String> = (1..)
         .zip(hoisted)
         .map(|(k, t)| {
+            let chunks = t.junction.map_or_else(
+                || "search_chunks c".to_owned(),
+                |j| {
+                    format!(
+                        "(SELECT session_id, body FROM search_chunks \
+                          WHERE search_junctions(body) @> search_phrase_junctions(${j}) \
+                          OFFSET 0) c"
+                    )
+                },
+            );
             format!(
-                "hit_{k} AS MATERIALIZED (SELECT DISTINCT c.session_id FROM search_chunks c \
-                 WHERE {})",
+                "hit_{k} AS MATERIALIZED (SELECT DISTINCT c.session_id FROM {chunks} WHERE {})",
                 t.test("c.body")
             )
         })
@@ -1602,11 +1751,16 @@ fn hoisted_ctes(hoisted: &[TermBinds]) -> String {
 /// correlation as a Param, and a plain `s.id` lets the planner hoist the
 /// sublink into a hashed subplan that rechecks every matching event in the
 /// table rather than probing one session (13 s vs 0.35 s on 600k events).
+///
+/// `OFFSET 0` keeps the text test out of the index condition, so the GIN only
+/// finds the session's chunks: a common term's trigram posting lists cost far
+/// more per session than reading its few hundred chunks.
 fn free_text_predicate(t: TermBinds) -> String {
     format!(
         "(({}) OR ({}) OR ({}) \
-          OR EXISTS (SELECT 1 FROM search_chunks c \
-                     WHERE c.session_id = (SELECT s.id) AND {}))",
+          OR EXISTS (SELECT 1 FROM (SELECT c.body FROM search_chunks c \
+                                    WHERE c.session_id = (SELECT s.id) OFFSET 0) c \
+                     WHERE {}))",
         t.test("s.id"),
         t.test("COALESCE(s.session_name, '')"),
         t.test("s.working_dir"),
@@ -1639,7 +1793,7 @@ fn compile_filter(filter: &cctui_query::Filter, c: &mut Compiler) -> String {
 /// predicates / join-EXISTS, free text takes the `pg_trgm` path, and the
 /// boolean/negation structure maps straight to `AND`/`OR`/`NOT`.
 pub fn compile_node(node: &cctui_query::Node, params: &mut Vec<SqlParam>) -> String {
-    let mut c = Compiler { params: std::mem::take(params), hoisted: None };
+    let mut c = Compiler { params: std::mem::take(params), hoisted: None, junctions: false };
     let sql = compile_node_at(node, &mut c, 0);
     *params = c.params;
     sql
@@ -1856,17 +2010,20 @@ pub async fn search_sessions<S: SessionsContext>(
     let mut with_ts: Vec<(DateTime<Utc>, SessionListItem)> =
         found.rows.into_iter().map(|row| (row.registered_at, db_list_item(row))).collect();
     screen_hidden(&state, &ctx, &mut with_ts).await?;
-    let mut sessions = enrich_and_sort(&state, Some(ctx.user_id), with_ts).await?;
 
-    // Attach a transcript snippet per session, windowed around the keyword.
     // Sessions matched only by id/name/dir have no transcript hit and keep
     // `match_snippet = None`.
     let terms = Terms::of_query(&root);
-    let ids: Vec<String> = sessions.iter().map(|s| s.id.clone()).collect();
-    if !browse && !ids.is_empty() && !terms.is_empty() {
-        let snippet_rows = fetch_snippets(state.pool(), &ids, &terms).await?;
-        attach_transcript_hits(&mut sessions, snippet_rows, &terms.anchored_needles());
-    }
+    let ids: Vec<String> = with_ts.iter().map(|(_, s)| s.id.clone()).collect();
+    let snippets = async {
+        if browse || ids.is_empty() || terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        fetch_snippets(state.pool(), &ids, &terms).await.map_err(AppError::from)
+    };
+    let (mut sessions, snippet_rows) =
+        tokio::try_join!(enrich_and_sort(&state, Some(ctx.user_id), with_ts), snippets)?;
+    attach_transcript_hits(&mut sessions, snippet_rows, &terms.anchored_needles());
 
     let parents = fetch_parent_stubs(state.pool(), &missing_parent_ids(&sessions), uid).await?;
     Ok(Json(SessionListResponse {
@@ -1910,7 +2067,7 @@ pub struct FoundPage {
 /// Matches counted past a full first page before the count reads "N+".
 const SEARCH_COUNT_CAP: usize = 500;
 /// Extra time the count may take once the page is full, within [`SEARCH_BUDGET`].
-const SEARCH_COUNT_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
+const SEARCH_COUNT_BUDGET: std::time::Duration = std::time::Duration::from_millis(300);
 
 fn search_total(count: usize, at_least: bool) -> SearchTotal {
     SearchTotal { count: u32::try_from(count).unwrap_or(u32::MAX), at_least }
@@ -2131,7 +2288,62 @@ pub async fn scan_matches(
     Ok(search_matches(pool, root, live_ids, page).await?.0)
 }
 
-/// Races the chunk index against [`window_matches`], keeping the first complete page.
+/// How long the winner of the search race waits to cancel the loser's statement.
+const CANCEL_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// The Postgres backend a search racer's transaction runs on. Dropping a racer
+/// does not stop its statement on the server, so the loser is cancelled.
+#[derive(Default)]
+pub struct Racer(std::sync::atomic::AtomicI32);
+
+impl Racer {
+    /// Sets the transaction's `statement_timeout` and records its backend.
+    async fn enlist(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        timeout: std::time::Duration,
+    ) -> Result<(), sqlx::Error> {
+        let pid = statement_timeout(conn, timeout).await?;
+        self.0.store(pid, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Cancels the racer's running statement, if any. Must run while the
+    /// racer still holds its connection, so the pid cannot have been handed
+    /// to another request.
+    pub async fn cancel(&self, pool: &sqlx::PgPool) -> bool {
+        let pid = self.0.load(std::sync::atomic::Ordering::Relaxed);
+        if pid == 0 {
+            return false;
+        }
+        let cancel = sqlx::query_scalar::<_, bool>("SELECT pg_cancel_backend($1)").bind(pid);
+        match tokio::time::timeout(CANCEL_WAIT, cancel.fetch_one(pool)).await {
+            Ok(Ok(sent)) => sent,
+            Ok(Err(e)) => {
+                tracing::debug!(error = %e, pid, "search: cancelling the losing statement failed");
+                false
+            }
+            Err(_) => {
+                tracing::debug!(pid, "search: cancelling the losing statement timed out");
+                false
+            }
+        }
+    }
+}
+
+/// Sets `statement_timeout` for the rest of the transaction; returns its backend pid.
+async fn statement_timeout(
+    conn: &mut sqlx::PgConnection,
+    timeout: std::time::Duration,
+) -> Result<i32, sqlx::Error> {
+    sqlx::query_scalar("SELECT pg_backend_pid() FROM set_config('statement_timeout', $1, true)")
+        .bind(format!("{}ms", timeout.as_millis().max(1)))
+        .fetch_one(conn)
+        .await
+}
+
+/// Races the chunk index against [`window_matches`], keeping the first
+/// complete page and cancelling the other racer's statement.
 pub async fn search_matches(
     pool: &sqlx::PgPool,
     root: &cctui_query::Node,
@@ -2139,45 +2351,72 @@ pub async fn search_matches(
     page: &SearchPage,
 ) -> Result<(FoundPage, SearchPath), AppError> {
     let started = std::time::Instant::now();
-    let mut scan = Box::pin(window_matches(pool, root, live_ids, page, started + SEARCH_BUDGET));
-    let query = IndexQuery::compile(root);
-    let found = if query.indexable() {
-        let mut index = Box::pin(query.run(pool, live_ids, page, SEARCH_BUDGET));
-        tokio::select! {
+    let (scan_racer, index_racer) = (Racer::default(), Racer::default());
+    let mut scan =
+        Box::pin(window_scan(pool, root, live_ids, page, started + SEARCH_BUDGET, &scan_racer));
+    let query = IndexQuery::for_pool(pool, root).await;
+    let (found, loser) = if query.indexable() {
+        let mut index = Box::pin(query.run(pool, live_ids, page, SEARCH_BUDGET, &index_racer));
+        let raced = tokio::select! {
             indexed = &mut index => match indexed {
-                Ok(Some(found)) => (found, SearchPath::Index),
-                Ok(None) => (scan.await?, SearchPath::Scan),
+                Ok(Some(found)) => ((found, SearchPath::Index), Some(&scan_racer)),
+                Ok(None) => ((scan.await?, SearchPath::Scan), None),
                 Err(e) => {
                     tracing::warn!(error = %e, "search: chunk index failed, keeping the scan");
-                    (scan.await?, SearchPath::Scan)
+                    ((scan.await?, SearchPath::Scan), None)
                 }
             },
             scanned = &mut scan => {
                 let scanned = scanned?;
                 if scanned.partial {
                     match index.await {
-                        Ok(Some(found)) => (found, SearchPath::Index),
-                        Ok(None) => (scanned, SearchPath::Scan),
+                        Ok(Some(found)) => ((found, SearchPath::Index), None),
+                        Ok(None) => ((scanned, SearchPath::Scan), None),
                         Err(e) => {
                             tracing::warn!(error = %e, "search: chunk index failed, keeping the scan");
-                            (scanned, SearchPath::Scan)
+                            ((scanned, SearchPath::Scan), None)
                         }
                     }
                 } else {
-                    (scanned, SearchPath::Scan)
+                    ((scanned, SearchPath::Scan), Some(&index_racer))
                 }
             }
+        };
+        if let Some(loser) = raced.1 {
+            loser.cancel(pool).await;
         }
+        raced
     } else {
-        (scan.await?, SearchPath::Scan)
+        ((scan.await?, SearchPath::Scan), None)
     };
     tracing::debug!(
         path = ?found.1,
         partial = found.0.partial,
+        cancelled = loser.is_some(),
         elapsed_ms = started.elapsed().as_millis(),
         "search page"
     );
     Ok(found)
+}
+
+static JUNCTIONS_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether `idx_search_chunks_junctions` is valid; remembered once it is.
+pub async fn junctions_ready(pool: &sqlx::PgPool) -> bool {
+    use std::sync::atomic::Ordering;
+    if JUNCTIONS_READY.load(Ordering::Relaxed) {
+        return true;
+    }
+    let ready = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM pg_index \
+          WHERE indexrelid = to_regclass('public.idx_search_chunks_junctions') \
+            AND indisvalid AND indisready)",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap_or(false);
+    JUNCTIONS_READY.store(ready, Ordering::Relaxed);
+    ready
 }
 
 /// A term shorter than this has no trigram to narrow the chunk index by.
@@ -2191,31 +2430,40 @@ struct IndexQuery {
 }
 
 impl IndexQuery {
-    fn compile(root: &cctui_query::Node) -> Self {
-        let mut c = Compiler { params: Vec::new(), hoisted: Some(Vec::new()) };
+    fn compile(root: &cctui_query::Node, junctions: bool) -> Self {
+        let mut c = Compiler { params: Vec::new(), hoisted: Some(Vec::new()), junctions };
         let where_sql = compile_node_at(root, &mut c, 0);
         Self { where_sql, params: c.params, terms: c.hoisted.unwrap_or_default() }
+    }
+
+    /// Phrases go through their junctions only once that index is valid: a
+    /// populated database builds it out of band.
+    async fn for_pool(pool: &sqlx::PgPool, root: &cctui_query::Node) -> Self {
+        let query = Self::compile(root, true);
+        if query.terms.iter().any(|t| t.junction.is_some()) && !junctions_ready(pool).await {
+            return Self::compile(root, false);
+        }
+        query
+    }
+
+    fn sql(&self, live_only: bool, page: &SearchPage) -> String {
+        index_sql(&hoisted_ctes(&self.terms), &self.where_sql, self.params.len(), live_only, page)
     }
 
     fn indexable(&self) -> bool {
         self.terms.iter().all(|t| t.word_run >= MIN_TRIGRAM_CHARS)
     }
 
-    /// `None` when the statement outlives `timeout`.
+    /// `None` when the statement outlives `timeout` or is cancelled.
     async fn run(
         &self,
         pool: &sqlx::PgPool,
         live_ids: Option<&[String]>,
         page: &SearchPage,
         timeout: std::time::Duration,
+        racer: &Racer,
     ) -> Result<Option<FoundPage>, AppError> {
-        let sql = index_sql(
-            &hoisted_ctes(&self.terms),
-            &self.where_sql,
-            self.params.len(),
-            live_ids.is_some(),
-            page,
-        );
+        let sql = self.sql(live_ids.is_some(), page);
         let mut q = sqlx::query(sqlx::AssertSqlSafe(sql));
         for p in &self.params {
             q = match p {
@@ -2233,10 +2481,7 @@ impl IndexQuery {
             q = q.bind(live);
         }
         let mut tx = pool.begin().await?;
-        sqlx::query("SELECT set_config('statement_timeout', $1, true)")
-            .bind(format!("{}ms", timeout.as_millis().max(1)))
-            .execute(&mut *tx)
-            .await?;
+        racer.enlist(&mut tx, timeout).await?;
         let rows = match q.fetch_all(&mut *tx).await {
             Ok(rows) => rows,
             Err(e) if is_statement_timeout(&e) => return Ok(None),
@@ -2247,6 +2492,18 @@ impl IndexQuery {
     }
 }
 
+/// The chunk-index statement of `root` and the binds of its query, which
+/// [`index_sql`]'s page binds follow.
+#[must_use]
+pub fn index_statement(
+    root: &cctui_query::Node,
+    live_only: bool,
+    page: &SearchPage,
+) -> (String, Vec<SqlParam>) {
+    let query = IndexQuery::compile(root, true);
+    (query.sql(live_only, page), query.params)
+}
+
 /// The chunk-index page alone; `None` when a term is too short for the
 /// trigram index or the statement outlives [`SEARCH_BUDGET`].
 pub async fn index_matches(
@@ -2255,11 +2512,11 @@ pub async fn index_matches(
     live_ids: Option<&[String]>,
     page: &SearchPage,
 ) -> Result<Option<FoundPage>, AppError> {
-    let query = IndexQuery::compile(root);
+    let query = IndexQuery::for_pool(pool, root).await;
     if !query.indexable() {
         return Ok(None);
     }
-    query.run(pool, live_ids, page, SEARCH_BUDGET).await
+    query.run(pool, live_ids, page, SEARCH_BUDGET, &Racer::default()).await
 }
 
 /// `$1…$n` are the compiled query's binds, then owner, cursor position, row
@@ -2313,6 +2570,17 @@ pub async fn window_matches(
     page: &SearchPage,
     deadline: std::time::Instant,
 ) -> Result<FoundPage, AppError> {
+    window_scan(pool, root, live_ids, page, deadline, &Racer::default()).await
+}
+
+async fn window_scan(
+    pool: &sqlx::PgPool,
+    root: &cctui_query::Node,
+    live_ids: Option<&[String]>,
+    page: &SearchPage,
+    deadline: std::time::Instant,
+    racer: &Racer,
+) -> Result<FoundPage, AppError> {
     let scan = Scan::compile(root, live_ids, page);
     let want = usize::try_from(page.limit).unwrap_or(1);
     let mut skip =
@@ -2320,7 +2588,7 @@ pub async fn window_matches(
     let mut cursor = page.cursor.clone();
     let mut rows: Vec<DbSession> = Vec::new();
     let mut tx = pool.begin().await?;
-    sqlx::query(SEARCH_STATEMENT_TIMEOUT).execute(&mut *tx).await?;
+    racer.enlist(&mut tx, SEARCH_STATEMENT_LIMIT).await?;
     let partial = |rows: Vec<DbSession>, cursor: Option<(DateTime<Utc>, String)>| FoundPage {
         total: page.total(rows.len(), true),
         rows,
@@ -3366,7 +3634,7 @@ async fn conv_window(
 }
 
 /// The candidate rows of a conversation search, scanned in event-id windows
-/// under [`SEARCH_STATEMENT_TIMEOUT`] each, so a timeout or the budget ends the
+/// under [`SEARCH_STATEMENT_LIMIT`] each, so a timeout or the budget ends the
 /// scan with the hits found so far instead of none.
 pub async fn conv_search_rows(
     pool: &sqlx::PgPool,
@@ -3377,7 +3645,7 @@ pub async fn conv_search_rows(
 ) -> Result<ConvScan, sqlx::Error> {
     let deadline = std::time::Instant::now() + limits.budget;
     let mut tx = pool.begin().await?;
-    sqlx::query(SEARCH_STATEMENT_TIMEOUT).execute(&mut *tx).await?;
+    statement_timeout(&mut tx, SEARCH_STATEMENT_LIMIT).await?;
     let sql = conv_search_sql(terms.len());
     let mut rows: Vec<ConvSearchRow> = Vec::new();
     let mut after = 0_i64;
@@ -4244,6 +4512,40 @@ pub async fn set_model<S: SessionsContext>(
     ))
 }
 
+/// `adapter_id, machine_uuid, working_dir, user_id` of the session a fork copies.
+type ForkParentRow = (Option<String>, Option<uuid::Uuid>, String, Option<uuid::Uuid>);
+
+fn fork_detail(
+    parent: &str,
+    child: Option<&str>,
+    command_id: uuid::Uuid,
+    adapter_id: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "parent_session_id": parent,
+        "child_session_id": child,
+        "command_id": command_id,
+        "adapter_id": adapter_id,
+    })
+}
+
+async fn fork_service_tier<S: SessionsContext>(
+    state: &S,
+    session_id: &str,
+    adapter_id: &str,
+) -> Option<String> {
+    if cctui_server_kernel::accounts_types::Family::from_adapter(adapter_id)
+        != Ok(cctui_server_kernel::accounts_types::Family::Openai)
+    {
+        return None;
+    }
+    let account_settings = state.resolve_session_settings(session_id).await;
+    Some(cctui_server_kernel::execution_settings::resolve_service_tier(
+        None,
+        account_settings.as_ref(),
+    ))
+}
+
 fn fork_frame(
     adapter_id: &str,
     parent_local_id: &str,
@@ -4295,12 +4597,13 @@ pub async fn fork_session<S: SessionsContext>(
     // Resolve the parent: adapter + machine + cwd. The fork inherits the
     // parent's working directory and adapter; only model/effort/name/prompt can
     // be overridden by the caller.
-    let row: Option<(Option<String>, Option<uuid::Uuid>, String)> =
-        sqlx::query_as("SELECT adapter_id, machine_uuid, working_dir FROM sessions WHERE id = $1")
-            .bind(&session_id)
-            .fetch_optional(state.pool())
-            .await?;
-    let Some((adapter_id, machine_uuid, working_dir)) = row else {
+    let row: Option<ForkParentRow> = sqlx::query_as(
+        "SELECT adapter_id, machine_uuid, working_dir, user_id FROM sessions WHERE id = $1",
+    )
+    .bind(&session_id)
+    .fetch_optional(state.pool())
+    .await?;
+    let Some((adapter_id, machine_uuid, working_dir, owner)) = row else {
         return Err(AppError::new(StatusCode::NOT_FOUND, "session not found"));
     };
     let Some(adapter_id) = adapter_id else {
@@ -4333,37 +4636,37 @@ pub async fn fork_session<S: SessionsContext>(
     let is_claude = adapter_id == "claude-code";
     let child_session_id = is_claude.then(|| uuid::Uuid::new_v4().to_string());
     let child_key = child_session_id.clone().unwrap_or_else(|| command_id.to_string());
-    let env = if is_claude {
-        state.fork_env_for_session(&session_id, &child_key).await?
-    } else {
-        std::collections::BTreeMap::new()
-    };
-    let service_tier = if cctui_server_kernel::accounts_types::Family::from_adapter(&adapter_id)
-        == Ok(cctui_server_kernel::accounts_types::Family::Openai)
-    {
-        let account_settings = state.resolve_session_settings(&session_id).await;
-        Some(cctui_server_kernel::execution_settings::resolve_service_tier(
-            None,
-            account_settings.as_ref(),
-        ))
-    } else {
-        None
-    };
     let mut spec = cctui_proto::adapter::SessionSpec {
         adapter_id: cctui_proto::adapter::AdapterId::new(&adapter_id),
-        working_dir: Some(working_dir),
+        working_dir: Some(working_dir.clone()),
         prompt: norm(req.prompt),
         name: norm(req.name),
         permission_mode: None,
         effort: norm(req.effort),
         model: norm(req.model),
-        service_tier,
-        env,
+        service_tier: fork_service_tier(&state, &session_id, &adapter_id).await,
+        env: if is_claude {
+            state.fork_env_for_session(&session_id, &child_key).await?
+        } else {
+            std::collections::BTreeMap::new()
+        },
         bootstrap: serde_json::Value::Null,
         parent_local_id: None,
         hook_policy: None,
     };
     state.inherit_for_launch(&session_id, &child_key, &mut spec).await?;
+    let failed = crate::commands::FailedSpawnRow {
+        session_id: child_key.clone(),
+        machine_id: machine_uuid,
+        user_id: owner.unwrap_or(ctx.user_id),
+        adapter_id: adapter_id.clone(),
+        working_dir,
+        name: spec.name.clone(),
+        model: spec.model.clone(),
+        effort: spec.effort.clone(),
+    };
+    let parent = Some(session_id.clone());
+    crate::commands::track_command(state.pending_commands(), command_id, parent, Some(failed));
     let frame = fork_frame(
         &adapter_id,
         &session_id,
@@ -4376,6 +4679,7 @@ pub async fn fork_session<S: SessionsContext>(
     state.remember_spawner(&child_key, ctx.user_id, None).await;
     if let Err(err) = state.bus().command_daemon_for_session(machine_uuid, &session_id, frame).await
     {
+        state.pending_commands().remove(&command_id);
         let detail = state.delivery_detail(machine_uuid, &err);
         return Err(AppError::new(StatusCode::SERVICE_UNAVAILABLE, detail.await));
     }
@@ -4385,12 +4689,7 @@ pub async fn fork_session<S: SessionsContext>(
         Event::new(kind::SESSION_FORKED, Actor::User(ctx.user_id))
             .session(&session_id)
             .machine(machine_uuid)
-            .detail(serde_json::json!({
-                "parent_session_id": session_id,
-                "child_session_id": child_session_id,
-                "command_id": command_id,
-                "adapter_id": adapter_id,
-            })),
+            .detail(fork_detail(&session_id, child_session_id.as_deref(), command_id, &adapter_id)),
     );
     Ok((
         StatusCode::ACCEPTED,
@@ -4526,6 +4825,63 @@ pub fn remove_command(
 /// [`ArchiveOutcome::SkippedPinned`]. `force` is the human's explicit
 /// single-session gesture; every automation passes `false`.
 pub async fn archive_one<S: SessionsContext>(
+    state: &S,
+    session_id: &str,
+    force: bool,
+    initiator: RemoveInitiator,
+    actor: Actor,
+) -> Result<ArchiveOutcome, sqlx::Error> {
+    let outcome = archive_single(state, session_id, force, initiator, actor.clone()).await?;
+    if outcome == ArchiveOutcome::Archived {
+        archive_ended_thread_root(state, session_id, initiator, actor).await;
+    }
+    Ok(outcome)
+}
+
+/// Once every follow-up of a thread is archived, its ended, unpinned root is
+/// archived too, or it would stay listed in Completed on its own.
+async fn archive_ended_thread_root<S: SessionsContext>(
+    state: &S,
+    session_id: &str,
+    initiator: RemoveInitiator,
+    actor: Actor,
+) {
+    let thread = match crate::followup::thread_of(state.pool(), session_id).await {
+        Ok(thread) => thread,
+        Err(err) => {
+            tracing::warn!(%session_id, %err, "thread lookup for the root archive failed");
+            return;
+        }
+    };
+    let Some(root) = thread.first().filter(|root| thread.len() > 1 && root.id != session_id) else {
+        return;
+    };
+    let ids: Vec<&str> = thread.iter().map(|t| t.id.as_str()).collect();
+    let ready: Result<Option<bool>, sqlx::Error> = sqlx::query_scalar(
+        "SELECT bool_and(CASE WHEN id = $2 \
+                    THEN status <> 'archived' AND NOT pinned \
+                         AND (status IN ('ended', 'failed') OR ended_at IS NOT NULL) \
+                    ELSE status = 'archived' END) \
+           FROM sessions WHERE id = ANY($1)",
+    )
+    .bind(&ids)
+    .bind(&root.id)
+    .fetch_one(state.pool())
+    .await;
+    match ready {
+        Ok(Some(true)) => {}
+        Ok(_) => return,
+        Err(err) => {
+            tracing::warn!(%session_id, %err, "thread state for the root archive failed");
+            return;
+        }
+    }
+    if let Err(err) = archive_single(state, &root.id, false, initiator, actor).await {
+        tracing::warn!(%session_id, root = %root.id, %err, "thread root archive failed");
+    }
+}
+
+async fn archive_single<S: SessionsContext>(
     state: &S,
     session_id: &str,
     force: bool,
@@ -4695,6 +5051,24 @@ pub async fn unarchive_session<S: SessionsContext>(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Whether `session_id`'s last archive is still inside its undo window, on
+/// any replica: its teardown may not have run yet.
+async fn archived_within_undo_window<S: SessionsContext>(
+    state: &S,
+    session_id: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM events \
+                         WHERE kind = $1 AND session_id = $2 \
+                           AND occurred_at > now() - make_interval(secs => $3))",
+    )
+    .bind(kind::SESSION_ARCHIVED)
+    .bind(session_id)
+    .bind(crate::undo_window::UNDO_WINDOW.as_secs_f64())
+    .fetch_one(state.pool())
+    .await
+}
+
 async fn unarchive_one<S: SessionsContext>(
     state: &S,
     session_id: &str,
@@ -4702,10 +5076,17 @@ async fn unarchive_one<S: SessionsContext>(
 ) -> Result<(), sqlx::Error> {
     let undone = crate::undo_window::PendingTeardowns::global().cancel(session_id);
     let descendants = crate::undo_window::archived_with(state, session_id).await?;
+    let torn_down = !undone && !archived_within_undo_window(state, session_id).await?;
     for child in &descendants {
         crate::store::sessions::set_inactive(state.pool(), child, true).await?;
     }
     if crate::store::sessions::set_inactive(state.pool(), session_id, true).await? {
+        if torn_down && state.registry().read().await.get(session_id).is_none() {
+            sqlx::query("UPDATE sessions SET agent_state = 'stopped' WHERE id = $1")
+                .bind(session_id)
+                .execute(state.pool())
+                .await?;
+        }
         tracing::info!(
             session_id = %session_id,
             undone,
@@ -4723,7 +5104,7 @@ async fn unarchive_one<S: SessionsContext>(
 /// Pin (star) a session: it sorts above everything in the live list
 /// and is exempt from the auto-archive reaper regardless of heartbeat age.
 ///
-/// Pinning an already-archived session also un-archives it so it reappears.
+/// An archived session stays archived; reviving it is an explicit unarchive.
 pub async fn pin_session<S: SessionsContext>(
     State(state): State<S>,
     Path(session_id): Path<String>,
@@ -4733,17 +5114,10 @@ pub async fn pin_session<S: SessionsContext>(
 }
 
 async fn pin_one<S: SessionsContext>(state: &S, session_id: &str) -> Result<(), sqlx::Error> {
-    // Pinning un-archives so a pinned session is always visible in the live
-    // list. `archived` -> `inactive`; other statuses are left untouched.
-    sqlx::query(
-        "UPDATE sessions \
-         SET pinned = true, pinned_at = now(), \
-             status = CASE WHEN status = 'archived' THEN 'inactive' ELSE status END \
-         WHERE id = $1",
-    )
-    .bind(session_id)
-    .execute(state.pool())
-    .await?;
+    sqlx::query("UPDATE sessions SET pinned = true, pinned_at = now() WHERE id = $1")
+        .bind(session_id)
+        .execute(state.pool())
+        .await?;
     tracing::info!(session_id = %session_id, "session pinned");
     Ok(())
 }
@@ -4846,40 +5220,40 @@ pub struct BatchIds {
 ///
 /// Each id is processed via [`archive_one`]; a per-id
 /// failure is logged but does not abort the rest of the batch. Idempotent:
-/// re-archiving an already-archived id is a no-op.
+/// re-archiving an already-archived id is a no-op. Answers with the ids it
+/// refused because they are pinned.
 // Linear batch loop with per-id error handling; complexity is per-id, not nesting.
 #[allow(clippy::cognitive_complexity)]
 pub async fn archive_sessions<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
     Json(req): Json<BatchIds>,
-) -> StatusCode {
+) -> Result<Json<BatchArchiveResponse>, StatusCode> {
     let ids = match filter_owned_ids(&state, &ctx, &req.ids).await {
         Ok(ids) => ids,
         Err(e) => {
             tracing::error!("db error (batch archive authz): {e}");
-            return StatusCode::INTERNAL_SERVER_ERROR;
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
         }
     };
     // A batch never touches a pinned session: a star means "do not lose this",
     // and a multi-select or a section sweep is exactly where one slips in.
-    let mut ok = 0usize;
-    let mut pinned = 0usize;
+    let mut out = BatchArchiveResponse::default();
     for id in &ids {
         match archive_one(&state, id, false, RemoveInitiator::User, Actor::User(ctx.user_id)).await
         {
-            Ok(ArchiveOutcome::Archived) => ok += 1,
-            Ok(ArchiveOutcome::SkippedPinned) => pinned += 1,
+            Ok(ArchiveOutcome::Archived) => out.archived += 1,
+            Ok(ArchiveOutcome::SkippedPinned) => out.skipped_pinned.push(id.clone()),
             Err(e) => tracing::error!(session_id = %id, "batch archive db error: {e}"),
         }
     }
     tracing::info!(
-        archived = ok,
-        skipped_pinned = pinned,
+        archived = out.archived,
+        skipped_pinned = out.skipped_pinned.len(),
         requested = req.ids.len(),
         "batch archive"
     );
-    StatusCode::NO_CONTENT
+    Ok(Json(out))
 }
 
 /// `POST /api/v1/sessions/unarchive` — the batch mirror of `unarchive_session`.
@@ -5960,15 +6334,31 @@ mod tests {
             .unwrap();
         }
 
+        /// The count both statements agree on.
         async fn unread(&self) -> i64 {
-            let rows: Vec<(String, i64)> = sqlx::query_as(super::UNREAD_COUNT_SQL)
+            let mut counts = Vec::new();
+            for sql in [super::UNREAD_COUNT_SQL, super::UNREAD_COUNT_INDEXED_SQL] {
+                let rows: Vec<(String, i64)> = sqlx::query_as(sql)
+                    .bind(vec![self.sid.clone()])
+                    .bind(self.uid)
+                    .fetch_all(&self.pool)
+                    .await
+                    .unwrap();
+                assert_eq!(rows.len(), 1);
+                counts.push(rows[0].1);
+            }
+            assert_eq!(counts[0], counts[1], "the indexed count differs from the scan");
+            counts[0]
+        }
+
+        async fn plan(&self, sql: &str) -> String {
+            sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!("EXPLAIN {sql}")))
                 .bind(vec![self.sid.clone()])
                 .bind(self.uid)
                 .fetch_all(&self.pool)
                 .await
-                .unwrap();
-            assert_eq!(rows.len(), 1);
-            rows[0].1
+                .unwrap()
+                .join("\n")
         }
 
         async fn drop_session(self) {
@@ -6064,6 +6454,60 @@ mod tests {
         f.tool().await;
         f.say("assistant", "third answer").await;
         assert_eq!(f.unread().await, 1);
+
+        f.drop_session().await;
+    }
+
+    #[test]
+    fn the_unread_branches_keep_the_turn_index_predicates() {
+        let norm = |sql: &str| {
+            sql.split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .replace("( ", "(")
+                .replace(" )", ")")
+        };
+        let migration =
+            norm(include_str!("../../../cctui-server/schema/0039_unread_turn_indexes.sql"));
+        for (index, predicate) in [
+            ("idx_stream_events_unread_reply", unread_reply!()),
+            ("idx_stream_events_unread_boundary", unread_boundary!()),
+        ] {
+            let predicate = norm(&predicate.replace("se.", ""));
+            let def = migration.split(index).nth(1).unwrap();
+            assert!(def.contains(&format!("WHERE {predicate};")), "{index}: {predicate}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unread_counts_walk_only_the_turn_indexes_past_the_last_read() {
+        let Some(f) = UnreadFixture::new("unread_walks_the_turn_indexes").await else {
+            return;
+        };
+        assert!(super::unread_indexes_ready(&f.pool).await, "the migration indexes a small table");
+        f.agent_state("idle").await;
+        f.say("user", "one").await;
+        f.say("assistant", "first answer").await;
+        f.read_now().await;
+        f.say("user", "two").await;
+        f.push("message", serde_json::json!({ "role": "assistant_thinking", "text": "hmm" })).await;
+        f.say("assistant", "second answer").await;
+        assert_eq!(f.unread().await, 1);
+
+        let plan = f.plan(super::UNREAD_COUNT_INDEXED_SQL).await;
+        assert!(plan.contains("idx_stream_events_unread_reply"), "{plan}");
+        for sql in [super::UNREAD_COUNT_SQL, super::UNREAD_COUNT_INDEXED_SQL] {
+            let plan = f.plan(sql).await;
+            let walks: Vec<&str> = plan
+                .lines()
+                .filter(|l| l.contains("Index Cond") && l.contains("created_at"))
+                .collect();
+            assert!(!walks.is_empty(), "{plan}");
+            assert!(
+                walks.iter().all(|l| l.contains("created_at > COALESCE(sr.last_seen_at")),
+                "the walk must stop at the last read: {plan}"
+            );
+        }
 
         f.drop_session().await;
     }
@@ -6423,6 +6867,45 @@ mod tests {
         for sql in sqls {
             assert!(!sql.contains("search_text"), "{sql}");
         }
+    }
+
+    #[tokio::test]
+    async fn search_racer_cancel_stops_the_losing_statement() {
+        let Some((pool, uid)) = search_owner("search_racer_cancel").await else {
+            return;
+        };
+        let racer = super::Racer::default();
+        assert!(!racer.cancel(&pool).await, "no backend enlisted yet");
+        let started = std::time::Instant::now();
+        let sleeper = async {
+            let mut tx = pool.begin().await.unwrap();
+            racer.enlist(&mut tx, std::time::Duration::from_secs(30)).await.unwrap();
+            sqlx::query("SELECT pg_sleep(20)").execute(&mut *tx).await
+        };
+        let canceller = async {
+            loop {
+                let pid = racer.0.load(std::sync::atomic::Ordering::Relaxed);
+                let sleeping: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                     WHERE pid = $1 AND state = 'active' AND query LIKE '%pg_sleep%')",
+                )
+                .bind(pid)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                if sleeping {
+                    break;
+                }
+                assert!(started.elapsed() < std::time::Duration::from_secs(10), "never slept");
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            racer.cancel(&pool).await
+        };
+        let (slept, sent) = tokio::join!(sleeper, canceller);
+        assert!(sent);
+        assert!(super::is_statement_timeout(&slept.unwrap_err()));
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        drop_owner(&pool, uid).await;
     }
 
     #[test]
@@ -7388,6 +7871,68 @@ mod tests {
         // `(SELECT s.id)` is what stops the planner hoisting the sublink into a
         // hashed subplan that rechecks every matching chunk in the table.
         assert!(sql.contains("c.session_id = (SELECT s.id)"), "{sql}");
+    }
+
+    #[test]
+    fn per_session_probe_tests_text_outside_the_chunk_index() {
+        let (sql, _) = compile("\"pull request\" migration");
+        let fenced = sql.matches("WHERE c.session_id = (SELECT s.id) OFFSET 0) c").count();
+        assert_eq!(fenced, 2, "{sql}");
+        assert!(sql.contains("OFFSET 0) c WHERE c.body ILIKE $1)"), "{sql}");
+        assert!(sql.contains("OFFSET 0) c WHERE c.body ILIKE $2 AND c.body ~* $3)"), "{sql}");
+        assert!(!sql.contains("(SELECT s.id) AND c.body"), "text test reaches the index: {sql}");
+    }
+
+    #[test]
+    fn a_junction_needs_both_end_words_whole_or_three_characters_long() {
+        for term in ["context pack", "pull request now", "out of it", "Été pré"] {
+            assert!(super::spans_sure_junction(term), "{term}");
+        }
+        for term in ["context", "xt pack", "pull re", "ab cd", "", "a b"] {
+            assert!(!super::spans_sure_junction(term), "{term}");
+        }
+    }
+
+    #[test]
+    fn only_phrases_reach_the_chunks_through_their_junctions() {
+        let page = super::SearchPage {
+            limit: 10,
+            offset: 0,
+            cursor: None,
+            uid: None,
+            exclude_dispatched: false,
+        };
+        let root = cctui_query::parse("\"context pack\" migration");
+        let (sql, params) = super::index_statement(&root, false, &page);
+        assert_eq!(params.len(), 4, "{sql}");
+        assert!(
+            sql.contains(
+                "hit_1 AS MATERIALIZED (SELECT DISTINCT c.session_id FROM (SELECT session_id, body \
+                 FROM search_chunks WHERE search_junctions(body) @> search_phrase_junctions($2) \
+                 OFFSET 0) c WHERE c.body ILIKE $1)"
+            ),
+            "{sql}"
+        );
+        assert!(
+            sql.contains(
+                "hit_2 AS MATERIALIZED (SELECT DISTINCT c.session_id FROM search_chunks c \
+                 WHERE c.body ILIKE $3 AND c.body ~* $4)"
+            ),
+            "{sql}"
+        );
+        assert!(matches!(&params[1], super::SqlParam::Text(t) if t == "context pack"));
+
+        let trigrams = super::IndexQuery::compile(&root, false);
+        assert_eq!(trigrams.params.len(), 3);
+        let sql = trigrams.sql(false, &page);
+        assert!(!sql.contains("junctions"), "{sql}");
+        assert!(
+            sql.contains(
+                "hit_1 AS MATERIALIZED (SELECT DISTINCT c.session_id FROM search_chunks c \
+                          WHERE c.body ILIKE $1)"
+            ),
+            "{sql}"
+        );
     }
 
     /// The persisted posture reaches the sessions payload and the

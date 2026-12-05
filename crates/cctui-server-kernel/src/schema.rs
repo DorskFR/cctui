@@ -52,6 +52,7 @@ impl DerefMut for MigrationConnection {
 }
 
 /// Serialize schema work without holding a waiting `PostgreSQL` snapshot.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "migration_connection"))]
 pub async fn migration_connection(pool: &PgPool) -> Result<MigrationConnection, sqlx::Error> {
     let mut conn = pool.acquire().await?.detach();
     while !sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock($1)")
@@ -128,6 +129,7 @@ pub async fn record(
 ///
 /// Only the baseline can be adopted from legacy storage. Forward migrations
 /// always execute their SQL and never alter the historical sqlx ledger.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "install_package", package = %package))]
 pub async fn install_package(
     conn: &mut MigrationConnection,
     package: &str,

@@ -115,6 +115,7 @@ impl Signer {
     }
 
     /// Validate a ticket and burn its nonce against the shared table.
+    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "redeem_ticket", preview_id = %preview_id))]
     pub async fn redeem_ticket(
         &self,
         pool: &sqlx::PgPool,

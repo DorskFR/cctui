@@ -2,7 +2,7 @@
 	import type { ServiceTokenRow } from '@bindings/ServiceTokenRow';
 	import {
 		Button,
-		Card,
+		Cluster,
 		type Column,
 		ConfirmModal,
 		DataTable,
@@ -70,11 +70,11 @@
 	<Text size="xs" tone="muted">{providerLabel(t.provider)}</Text>
 {/snippet}
 {#snippet colCreated(t: ServiceTokenRow)}
-	<Timestamp value={t.created_at} mode="short-iso" mono size="xs" tone="faint" />
+	<Timestamp value={t.created_at} mode="short-iso" size="xs" tone="faint" />
 {/snippet}
 {#snippet colUsed(t: ServiceTokenRow)}
 	{#if t.last_used_at}
-		<Timestamp value={t.last_used_at} mode="relative" mono size="xs" tone="faint" />
+		<Timestamp value={t.last_used_at} mode="relative" size="xs" tone="faint" />
 	{:else}
 		<Text size="xs" tone="faint">{m.service_tokens_never_used()}</Text>
 	{/if}
@@ -91,8 +91,8 @@
 	/>
 {/snippet}
 
-<Card title={m.service_tokens_title()} subtitle={m.service_tokens_help()}>
-	{#snippet actions()}
+<div class="tokens">
+	<Cluster gap="var(--sp-2)" justify="end">
 		{#if providers.length > 1}
 			<Select
 				size="sm"
@@ -110,7 +110,7 @@
 		>
 			{m.service_tokens_new()}
 		</Button>
-	{/snippet}
+	</Cluster>
 
 	<DataTable
 		{columns}
@@ -123,7 +123,7 @@
 		layout="fixed"
 		cellSnippets={{ provider: colProvider, created: colCreated, used: colUsed, actions: colActions }}
 	/>
-</Card>
+</div>
 
 {#if mintOpen}
 	<EditEntityModal
@@ -153,3 +153,11 @@
 		oncancel={() => (dropTarget = null)}
 	/>
 {/if}
+
+<style>
+	.tokens {
+		display: flex;
+		flex-direction: column;
+		gap: var(--sp-3);
+	}
+</style>

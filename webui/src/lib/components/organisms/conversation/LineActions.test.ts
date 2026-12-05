@@ -3,12 +3,17 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mount, unmount } from 'svelte';
 import LineActions from './LineActions.svelte';
 import actionsSource from './LineActions.svelte?raw';
+import lineSource from './ConversationLine.svelte?raw';
 import type { Line } from './types';
+import { READ_HOLD_MS, readAloud } from '#lib/voice/readAloud.svelte.ts';
 
 const flush = () => new Promise((r) => setTimeout(r, 0));
 
 let comp: ReturnType<typeof mount> | null = null;
 afterEach(() => {
+	vi.useRealTimers();
+	readAloud.key = null;
+	readAloud.mode = null;
 	if (comp) unmount(comp);
 	comp = null;
 	document.body.innerHTML = '';
@@ -36,57 +41,132 @@ async function render(props: Record<string, unknown> = {}) {
 const byLabel = (root: HTMLElement, label: string) =>
 	[...root.querySelectorAll('button')].find((b) => b.getAttribute('aria-label') === label) ?? null;
 
-describe('line action buttons', () => {
+describe('line action cluster', () => {
 	it('uses no raw buttons of its own', () => {
 		expect(actionsSource).not.toContain('<button');
 	});
 
-	it('exposes the bookmark toggle state via aria-pressed', async () => {
-		const off = await render({ bookmarked: false });
-		const b = byLabel(off, 'Save this message to bookmarks');
-		expect(b).not.toBeNull();
-		expect(b?.getAttribute('aria-pressed')).toBe('false');
+	it('shows every action inline, with no ⋯ menu', async () => {
+		const el = await render({ onquote: vi.fn(), onspeak: vi.fn() });
+		for (const label of ['Pin message', 'Save as image', 'Copy as Markdown', 'Quote reply', 'Read aloud', 'Save this message to bookmarks'])
+			expect(byLabel(el, label), label).not.toBeNull();
+		expect(el.querySelector('[aria-haspopup="menu"]')).toBeNull();
+		expect(actionsSource).not.toContain('<Menu');
 	});
 
-	it('marks a saved bookmark as pressed', async () => {
-		const on = await render({ bookmarked: true });
-		const b = byLabel(on, 'Save this message to bookmarks');
-		expect(b?.getAttribute('aria-pressed')).toBe('true');
+	it('reflects the pin and bookmark state as pressed buttons', async () => {
+		const el = await render({ pinned: true, bookmarked: true });
+		expect(byLabel(el, 'Unpin message')?.getAttribute('aria-pressed')).toBe('true');
+		expect(byLabel(el, 'Save this message to bookmarks')?.getAttribute('aria-pressed')).toBe('true');
 	});
 
-	it('renders the bookmark action as an outlined bookmark icon', async () => {
-		const b = byLabel(await render({ bookmarked: false }), 'Save this message to bookmarks');
-		expect(b?.textContent).not.toContain('◈');
-		const svg = b?.querySelector('svg[data-tsu="Icon"]');
-		expect(svg?.innerHTML).toContain('M17 3a2 2 0 0 1 2 2v15');
-		expect(svg?.getAttribute('fill')).toBe('none');
+	it('drops pin and bookmark when the line offers neither', async () => {
+		const el = await render({ pinnable: false, onbookmark: undefined });
+		expect([...el.querySelectorAll('button')].map((b) => b.getAttribute('aria-label'))).toEqual([
+			'Save as image',
+			'Copy as Markdown'
+		]);
 	});
 
-	it('fills the bookmark icon when the message is bookmarked', async () => {
-		const b = byLabel(await render({ bookmarked: true }), 'Save this message to bookmarks');
-		expect(b?.querySelector('svg[data-tsu="Icon"]')?.getAttribute('fill')).toBe('currentColor');
+	it('saves the image from the line the cluster sits in', async () => {
+		const onsaveimage = vi.fn();
+		const el = await render({ onsaveimage });
+		byLabel(el, 'Save as image')?.click();
+		expect(onsaveimage).toHaveBeenCalledWith(el, ln);
 	});
 
-	it('exposes the pin toggle state via aria-pressed', async () => {
-		const el = await render({ pinned: true });
-		const pressed = [...el.querySelectorAll('button')].filter(
-			(b) => b.getAttribute('aria-pressed') === 'true'
-		);
-		expect(pressed.length).toBeGreaterThan(0);
-	});
-
-	it('hides the pin when the line is not pinnable', async () => {
-		const el = await render({ pinnable: false });
-		expect(el.querySelectorAll('button').length).toBe(3);
+	it('turns read aloud into a pressed stop while the line is read', async () => {
+		const el = await render({ onspeak: vi.fn(), speaking: true });
+		expect(byLabel(el, 'Read aloud')).toBeNull();
+		expect(el.querySelector('button[aria-pressed="true"]')).not.toBeNull();
 	});
 });
 
-describe('read aloud', () => {
-	it('offers read aloud only when a speak handler is given', async () => {
-		expect(byLabel(await render(), 'Read aloud')).toBeNull();
-		if (comp) unmount(comp);
-		comp = null;
-		document.body.innerHTML = '';
-		expect(byLabel(await render({ onspeak: vi.fn() }), 'Read aloud')).not.toBeNull();
+describe('read aloud gestures', () => {
+	const line: Line = { ...ln, key: 'k1', text: 'hello' };
+	const speakBtn = (el: HTMLElement) => el.querySelector('.speak-btn') as HTMLButtonElement;
+
+	it('reads the quick version on a tap', async () => {
+		const onspeak = vi.fn();
+		const el = await render({ ln: line, onspeak });
+		speakBtn(el).click();
+		expect(onspeak).toHaveBeenCalledWith(line, 'tap');
+		expect(speakBtn(el).getAttribute('title')).toContain('long-press');
+	});
+
+	it('reads the full text on a long press, without the trailing click tapping again', async () => {
+		vi.useFakeTimers();
+		const onspeak = vi.fn();
+		comp = mount(LineActions, {
+			target: document.body,
+			props: { ln: line, pinnable: false, onsaveimage: vi.fn(), oncopymarkdown: vi.fn(), onspeak }
+		});
+		const btn = document.querySelector('.speak-btn') as HTMLButtonElement;
+		btn.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+		vi.advanceTimersByTime(READ_HOLD_MS - 1);
+		expect(onspeak).not.toHaveBeenCalled();
+		vi.advanceTimersByTime(1);
+		expect(onspeak).toHaveBeenCalledWith(line, 'hold');
+		btn.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }));
+		btn.click();
+		expect(onspeak).toHaveBeenCalledTimes(1);
+		btn.click();
+		expect(onspeak).toHaveBeenLastCalledWith(line, 'tap');
+	});
+
+	it('treats a short press as a tap', async () => {
+		vi.useFakeTimers();
+		const onspeak = vi.fn();
+		comp = mount(LineActions, {
+			target: document.body,
+			props: { ln: line, pinnable: false, onsaveimage: vi.fn(), oncopymarkdown: vi.fn(), onspeak }
+		});
+		const btn = document.querySelector('.speak-btn') as HTMLButtonElement;
+		btn.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+		vi.advanceTimersByTime(100);
+		btn.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }));
+		btn.click();
+		vi.advanceTimersByTime(READ_HOLD_MS);
+		expect(onspeak.mock.calls).toEqual([[line, 'tap']]);
+	});
+
+	it('reads the full text on Shift+click', async () => {
+		const onspeak = vi.fn();
+		const el = await render({ ln: line, onspeak });
+		speakBtn(el).dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey: true }));
+		expect(onspeak).toHaveBeenCalledWith(line, 'hold');
+	});
+
+	it('shows which mode is playing', async () => {
+		readAloud.key = 'k1';
+		readAloud.mode = 'quick';
+		const el = await render({ ln: line, onspeak: vi.fn(), speaking: true });
+		expect(el.querySelector('.read-mode')?.textContent?.trim()).toBe('Summary');
+		expect(speakBtn(el).dataset.readMode).toBe('quick');
+		expect(speakBtn(el).getAttribute('title')).toContain('full text');
+		readAloud.mode = 'full';
+		await flush();
+		expect(el.querySelector('.read-mode')?.textContent?.trim()).toBe('Full');
+		expect(speakBtn(el).getAttribute('title')).toContain('stop');
+	});
+
+	it('shows no mode on a line that is not playing', async () => {
+		readAloud.key = 'other';
+		readAloud.mode = 'quick';
+		const el = await render({ ln: line, onspeak: vi.fn() });
+		expect(el.querySelector('.read-mode')).toBeNull();
+	});
+});
+
+describe('line action reveal', () => {
+	it('fades the cluster until the line is hovered or focused, on hover pointers', () => {
+		const css = lineSource.slice(lineSource.indexOf('<style>'));
+		expect(css).toMatch(/@media \(hover: hover\) \{\s*\.line:not\(:hover, :focus-within\) \.acts:not\(\.keep\) \{\s*opacity: 0;/);
+	});
+
+	it('shows it on touch only for the tapped line', () => {
+		const css = lineSource.slice(lineSource.indexOf('<style>'));
+		expect(css).toMatch(/@media \(hover: none\) \{\s*\.line:not\(:focus-within\) \.acts:not\(\.keep\) \{\s*display: none;/);
+		expect(lineSource).toContain('tabindex="-1"');
 	});
 });

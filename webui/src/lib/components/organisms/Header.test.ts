@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mount, unmount, flushSync } from 'svelte';
 import type { SessionListItem } from '@bindings/SessionListItem';
+import type { ProviderStatus } from '@bindings/ProviderStatus';
 
 const versionData = {
 	version: '0.11.0',
@@ -14,6 +15,7 @@ const versionData = {
 	self_update_hook: null
 };
 const sessionsData = { sessions: [] as SessionListItem[] };
+const providerData = { list: [] as ProviderStatus[] };
 
 vi.mock('#lib/queries/index.ts', () => ({
 	qk: { sessions: (a: boolean) => ['sessions', a], sessionsAll: ['sessions'] },
@@ -22,7 +24,7 @@ vi.mock('#lib/queries/index.ts', () => ({
 	useSessions: () => ({ data: sessionsData }),
 	useAccounts: () => ({ data: [] }),
 	useAllAccountsUsage: () => ({ data: [] }),
-	useProviderStatus: () => ({ data: [] }),
+	useProviderStatus: () => ({ data: providerData.list }),
 	useRedirectChips: () => ({ data: [] }),
 	useMachineResources: () => ({ data: [] }),
 	usePlugins: () => ({ data: [] })
@@ -32,6 +34,11 @@ vi.mock('@tanstack/svelte-query', () => ({
 }));
 const { goto } = vi.hoisted(() => ({ goto: vi.fn() }));
 vi.mock('$app/navigation', () => ({ goto }));
+const updated = vi.hoisted(() => ({ current: false }));
+vi.mock('$app/state', async (importOriginal) => ({
+	...(await importOriginal<typeof import('$app/state')>()),
+	updated
+}));
 vi.mock('#lib/ws.svelte.ts', () => ({
 	ws: {
 		status: 'open',
@@ -50,6 +57,8 @@ vi.mock('#lib/toast.svelte.ts', () => ({
 vi.stubGlobal('__CLIENT_VERSION__', '0.11.0');
 
 import { notify } from '#lib/notify.svelte.ts';
+import { notifications } from '#lib/notifications.svelte.ts';
+import { setCapabilitiesForTest } from '#lib/features.svelte.ts';
 import Header from './Header.svelte';
 
 let comp: ReturnType<typeof mount> | null = null;
@@ -58,13 +67,19 @@ function cleanup() {
 	comp = null;
 	document.body.innerHTML = '';
 }
-afterEach(cleanup);
+afterEach(() => {
+	cleanup();
+	setCapabilitiesForTest(null);
+});
 
 beforeEach(() => {
 	goto.mockClear();
 	versionData.latest_version = null;
+	versionData.version = '0.11.0';
 	sessionsData.sessions = [];
+	providerData.list = [];
 	notify.enabled = false;
+	updated.current = false;
 });
 
 const render = () => {
@@ -89,23 +104,19 @@ describe('the system bar carries no ? button', () => {
 	it('has no standalone guides button in the tail', () => {
 		render();
 		const tail = document.querySelector('.tail') as HTMLElement;
-		expect(tail.textContent).not.toContain('?');
-		expect(tail.querySelector('a[href="/settings/guides"]')).toBeNull();
+		const controls = [...tail.querySelectorAll('button, a')].map((el) => el.textContent?.trim());
+		expect(controls).not.toContain('?');
+		expect(tail.querySelector('a[href="/help"]')).toBeNull();
 	});
 
-	it('leaves Getting started to Settings › Guides, not the user menu', async () => {
+	it('opens Help & guides from the user menu', async () => {
 		render();
 		await openUserMenu();
+		const help = rowByText('Help & guides');
+		expect(help).not.toBeNull();
 		expect(rowByText('Getting started')).toBeNull();
-	});
-
-	it('offers the notification toggle in the menu and reflects its pressed state', async () => {
-		render();
-		await openUserMenu();
-		const row = rowByText('Notify me when a session needs input');
-		expect(row).not.toBeNull();
-		expect(row?.getAttribute('role')).toBe('menuitemcheckbox');
-		expect(row?.getAttribute('aria-checked')).toBe('false');
+		help?.click();
+		expect(goto).toHaveBeenCalledWith('/help');
 	});
 
 	it('gives every menu row an icon', async () => {
@@ -123,25 +134,122 @@ describe('the system bar carries no ? button', () => {
 	});
 });
 
-describe('notifications', () => {
-	it('keep no indicator on the pill; the toggle lives in the user menu', async () => {
-		notify.enabled = false;
+describe('appearance', () => {
+	it('keeps the theme and text size pickers in the bar', () => {
 		render();
-		expect(document.querySelector('.pill .bell')).toBeNull();
+		const prefs = document.querySelector('header.hd .tail .prefs') as HTMLElement;
+		expect(prefs.querySelector('[data-tsu="ThemePicker"]')).not.toBeNull();
+		expect(prefs.querySelector('[data-tsu="FontScalePicker"]')).not.toBeNull();
+	});
+
+	it('drops the Appearance row from the account menu', async () => {
+		render();
 		await openUserMenu();
-		expect(rowByText('Notify me when a session needs input')).toBeTruthy();
+		expect(rowByText('Appearance')).toBeNull();
 	});
 });
 
-describe('the version block shows ui and srv only', () => {
-	it('renders ui and srv only, with the update state left to the avatar dot', () => {
+describe('notifications', () => {
+	afterEach(() => {
+		notifications.unread = 0;
+	});
+
+	it('puts the bell in the bar, between the pickers and the account menu', () => {
+		render();
+		const tail = document.querySelector('header.hd .tail') as HTMLElement;
+		const bell = tail.querySelector('[data-tsu="NotificationCenter"] [aria-haspopup="dialog"]');
+		expect(bell).not.toBeNull();
+		const kids = [...tail.children];
+		const at = (sel: string) => kids.findIndex((el) => el.matches(sel));
+		expect(at('.prefs')).toBeLessThan(at('[data-tsu="NotificationCenter"]'));
+		expect(at('[data-tsu="NotificationCenter"]')).toBeLessThan(at('.acct'));
+	});
+
+	it('badges the unread count on the bell, not the account pill', () => {
+		notifications.unread = 3;
+		render();
+		const bell = document.querySelector('[data-tsu="NotificationCenter"] [aria-haspopup="dialog"]') as HTMLElement;
+		expect(bell.textContent).toContain('3');
+		expect(document.querySelector('.pill [data-tsu="Badge"]')).toBeNull();
+	});
+
+	it('keeps notification rows out of the account menu', async () => {
+		notifications.unread = 2;
+		render();
+		await openUserMenu();
+		expect(menuRows().length).toBeGreaterThan(0);
+		for (const r of menuRows()) expect(r.textContent).not.toMatch(/notif/i);
+		expect(document.querySelector('[role="menuitemcheckbox"]')).toBeNull();
+	});
+});
+
+describe('versions stay out of the bar', () => {
+	it('prints no ui/srv version in the header', () => {
+		render();
+		const hd = document.querySelector('header.hd') as HTMLElement;
+		expect(hd.querySelector('.vers')).toBeNull();
+		expect(hd.textContent).not.toContain('srv v');
+		expect(hd.querySelector('.reload')).toBeNull();
+	});
+
+	it('shows no reload chip when the server runs another version but no newer ui was deployed', () => {
+		vi.stubGlobal('__CLIENT_VERSION__', '0.33.0-beta.1');
+		versionData.version = '0.32.0';
+		render();
+		expect(document.querySelector('header.hd .reload')).toBeNull();
+		vi.stubGlobal('__CLIENT_VERSION__', '0.11.0');
+	});
+
+	it('shows the reload chip once a newer ui build is deployed, and reloads on click', () => {
+		const reload = vi.fn();
+		vi.stubGlobal('location', { ...window.location, reload });
+		updated.current = true;
+		render();
+		const chip = document.querySelector('header.hd .reload') as HTMLButtonElement;
+		expect(chip).not.toBeNull();
+		chip.click();
+		expect(reload).toHaveBeenCalledOnce();
+		vi.unstubAllGlobals();
+		vi.stubGlobal('__CLIENT_VERSION__', '0.11.0');
+	});
+
+	it('names a ui and server mismatch as plain text in the account menu', async () => {
+		versionData.version = '0.12.0';
+		render();
+		await openUserMenu();
+		expect(rowByText('ui v0.11.0 · srv v0.12.0')).not.toBeNull();
+	});
+
+	it('keeps the version in the account menu', async () => {
+		render();
+		await openUserMenu();
+		expect(rowByText('v0.11.0')).not.toBeNull();
+	});
+
+	it('leaves an available update to the avatar dot', () => {
 		versionData.latest_version = '0.12.0';
 		render();
-		const vers = document.querySelector('.vers') as HTMLElement;
-		expect(vers.textContent).toContain('ui v');
-		expect(vers.textContent).toContain('srv v0.11.0');
-		expect(vers.textContent).not.toContain('v0.12.0');
 		expect(document.querySelector('.pill [data-tsu="Avatar"] [data-tsu="Dot"]')).not.toBeNull();
+	});
+
+	it('offers the update from the account menu when self-update is on', async () => {
+		versionData.latest_version = '0.12.0';
+		render();
+		await openUserMenu();
+		const row = rowByText('Newer version available: v0.12.0') as HTMLButtonElement;
+		expect(row).not.toBeNull();
+		expect(row.disabled).toBe(false);
+	});
+
+	it('still announces an update when self-update is off, as a plain row', async () => {
+		setCapabilitiesForTest({ features: [], switchable: ['self_update'] });
+		versionData.latest_version = '0.12.0';
+		render();
+		expect(document.querySelector('.pill [data-tsu="Avatar"] [data-tsu="Dot"]')).not.toBeNull();
+		await openUserMenu();
+		const row = rowByText('Newer version available: v0.12.0') as HTMLButtonElement;
+		expect(row).not.toBeNull();
+		expect(row.disabled).toBe(true);
 	});
 
 	it('drops the alert dot when there is no update', () => {
@@ -157,5 +265,59 @@ describe('the user pill avatar', () => {
 		expect(av.textContent?.trim()).toBe('D');
 		expect(av.getAttribute('aria-hidden')).toBe('true');
 		expect(av.getAttribute('role')).toBeNull();
+	});
+});
+
+const provider = (p: Partial<ProviderStatus>): ProviderStatus => ({
+	family: 'anthropic',
+	indicator: 'none',
+	description: '',
+	url: 'https://status.claude.com',
+	components: [],
+	incidents: [],
+	...p
+});
+
+describe('provider status', () => {
+	const alert = () => document.querySelector('[data-testid="provider-status-alert"]');
+
+	it('keeps no status trigger in the bar tail', () => {
+		providerData.list = [provider({ indicator: 'minor' })];
+		render();
+		const tail = document.querySelector('.tail') as HTMLElement;
+		expect(tail.querySelector('[data-testid="provider-status-alert"], .ind')).toBeNull();
+	});
+
+	it('shows a warning icon beside the logo when a provider is degraded', () => {
+		providerData.list = [
+			provider({ indicator: 'minor' }),
+			provider({ family: 'openai', indicator: 'minor' })
+		];
+		render();
+		const icon = alert() as HTMLElement;
+		expect(icon).not.toBeNull();
+		expect(icon.closest('.lead')).not.toBeNull();
+		expect(icon.dataset.tone).toBe('warn');
+		expect(icon.querySelector('svg')).not.toBeNull();
+		const button = icon.closest('button') as HTMLButtonElement;
+		expect(button.getAttribute('aria-label')).toBe(
+			'Provider status: Claude degraded, Codex degraded'
+		);
+	});
+
+	it('turns the icon to danger on a major outage', () => {
+		providerData.list = [provider({ indicator: 'major' })];
+		render();
+		expect((alert() as HTMLElement).dataset.tone).toBe('danger');
+	});
+
+	it('renders nothing when every provider is operational', () => {
+		providerData.list = [
+			provider({ indicator: 'none' }),
+			provider({ family: 'openai', indicator: 'unknown' })
+		];
+		render();
+		expect(alert()).toBeNull();
+		expect(document.querySelector('.lead button')).toBeNull();
 	});
 });

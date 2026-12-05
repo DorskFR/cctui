@@ -15,10 +15,33 @@ export { escapeHtml, stripAnsi };
 const BLOCK_L = "";
 const BLOCK_R = "";
 
-// Harness / system pseudo-tags that sometimes leak into model text as literal
-// markup. We render them as a muted inline chip rather than dropping them.
+// Harness pseudo-tags and text-form tool-call markup that leak into model text
+// as literal markup. We render them as a muted inline chip rather than dropping them.
 const PSEUDO_TAG =
-  /&lt;(\/?(?:system[- ]message|system-reminder|task-notification|command-name|command-message|local-command[^&]*|bash-input|bash-stdout|bash-stderr)[^&]*?)&gt;/gi;
+  /&lt;(\/?(?:system[- ]message|system-reminder|task-notification|command-name|command-message|local-command[^&]*|bash-input|bash-stdout|bash-stderr|(?:function_calls|function|invoke)(?![\w-]))(?:&quot;|&#39;|[^&])*?)&gt;/gi;
+
+const RUN_MIN = 5;
+
+/** Fold each run of at least `min` identical non-blank lines into its first
+ * line followed by `mark(count)`. */
+export function collapseRepeatedLines(
+  text: string,
+  mark: (count: number) => string,
+  min = RUN_MIN,
+): string {
+  const lines = text.split("\n");
+  const out: string[] = [];
+  for (let i = 0; i < lines.length; ) {
+    const line = lines[i] ?? "";
+    let j = i + 1;
+    while (j < lines.length && lines[j] === line) j++;
+    const n = j - i;
+    if (n >= min && line.trim()) out.push(`${line} ${mark(n)}`);
+    else for (let k = i; k < j; k++) out.push(line);
+    i = j;
+  }
+  return out.join("\n");
+}
 
 // Wrap a highlighted code body in a positioned figure carrying a copy button.
 // The button is plain markup; a single delegated listener
@@ -43,6 +66,18 @@ function codeBlockHtml(body: string, langAttr: string): string {
 const AUTO_L = "\x0E";
 const AUTO_R = "\x0F";
 
+// A URL stops at a placeholder: swallowing one would restore a whole tag
+// inside an href and let the text inject attributes.
+const SENTINELS = `${BLOCK_L}${BLOCK_R}${AUTO_L}${AUTO_R}`;
+const BARE_URL = new RegExp(
+  `\\bhttps?:\\/\\/(?:&amp;|[^\\s&<>"${SENTINELS}])+`,
+  "g",
+);
+const MD_LINK = new RegExp(
+  `\\[([^\\]]+)\\]\\((https?:\\/\\/[^\\s)<>"${SENTINELS}]+)\\)`,
+  "g",
+);
+
 // Turn bare http(s) URLs into clickable links. Runs LAST in inlineMd, after the
 // `[text](url)` and inline-code passes, so it can protect already-linked URLs
 // and code spans from being re-linked. Operates on already-escaped text, where a
@@ -57,7 +92,7 @@ function autolinkUrls(s: string): string {
     /<a\b[^>]*>[\s\S]*?<\/a>|<code\b[^>]*>[\s\S]*?<\/code>/g,
     stash,
   );
-  s = s.replace(/\bhttps?:\/\/(?:&amp;|[^\s&<>"])+/g, (raw) => {
+  s = s.replace(BARE_URL, (raw) => {
     let url = raw;
     let trail = "";
     // Trailing sentence punctuation usually isn't part of the URL.
@@ -143,7 +178,7 @@ function inlineMd(s: string, links?: LocalFileLinks): string {
   s = s.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
   // links [text](url)
   s = s.replace(
-    /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
+    MD_LINK,
     '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>',
   );
   // bare URLs -> links (after the markdown-link pass so they aren't double-linked)
@@ -252,6 +287,13 @@ export function renderMarkdown(
     },
   );
 
+  s = collapseRepeatedLines(s, (n) => {
+    const i =
+      blocks.push(
+        `<span class="md-meta-tag md-run" title="${escapeHtml(m.runaway_repeated({ count: n }))}">×${n}</span>`,
+      ) - 1;
+    return `${BLOCK_L}s${i}${BLOCK_R}`;
+  });
   s = escapeHtml(s);
 
   // GFM tables: a header row, a delimiter row (---|:--:|--- with

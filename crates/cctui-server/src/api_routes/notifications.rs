@@ -57,6 +57,14 @@ pub(super) fn register(r: Routes) -> Routes {
     )
     .add(
         &[Method::POST],
+        "/notifications/clear-all",
+        "Clear every notification from the list; ones a run waits on need confirm=true and expire.",
+        post(cctui_server_notify::routes::notifications::clear_all::<crate::state::AppState>),
+        Authn::Bearer,
+        Human,
+    )
+    .add(
+        &[Method::POST],
         "/notifications/{id}/read",
         "Mark one notification read.",
         post(cctui_server_notify::routes::notifications::read::<crate::state::AppState>),

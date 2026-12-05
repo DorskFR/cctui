@@ -8,6 +8,9 @@
 	import { isSchedule, withEnabled } from '#lib/schedules/presetForm.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
+	import SharingConfirmModal from '#lib/components/organisms/spawn/SharingConfirmModal.svelte';
+	import { SharingAsk } from '#lib/components/organisms/spawn/sharingAsk.svelte.ts';
+	import { runOrConfirm } from './presetRun';
 	import ScheduleRow from './ScheduleRow.svelte';
 
 	const presets = usePresets();
@@ -32,8 +35,12 @@
 
 	const toggle = (preset: LaunchPreset, enabled: boolean) =>
 		act(preset, () => actions.save(preset.id, withEnabled(preset, enabled)));
+	const sharing = new SharingAsk();
 	const run = (preset: LaunchPreset) =>
-		act(preset, () => actions.run(preset.id), m.schedules_run_queued_toast({ name: preset.name }));
+		act(preset, async () => {
+			const queued = await runOrConfirm(preset, actions.run, sharing.ask);
+			if (queued) toasts.ok(m.schedules_run_queued_toast({ name: preset.name }));
+		});
 	async function remove() {
 		const preset = deleting;
 		if (!preset) return;
@@ -43,10 +50,9 @@
 </script>
 
 <div class="page" data-journey="schedules">
-	<PageHead title={m.schedules_title()}>
+	<PageHead title={m.schedules_title()} info={m.schedules_subtitle()}>
 		<Button variant="primary" onclick={() => (editor = { preset: null })}>{m.schedules_new()}</Button>
 	</PageHead>
-	<Text size="sm" tone="faint">{m.schedules_subtitle()}</Text>
 
 	{#if presets.isLoading}
 		<div class="msg"><Spinner /></div>
@@ -90,15 +96,13 @@
 	onconfirm={remove}
 />
 
+<SharingConfirmModal answer={sharing.answer} />
+
 <style>
 	.page {
 		display: flex;
 		flex-direction: column;
 		gap: var(--sp-3);
-		padding: var(--sp-4);
-		max-width: 60rem;
-		width: 100%;
-		margin: 0 auto;
 	}
 	.list {
 		display: flex;

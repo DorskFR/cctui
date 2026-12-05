@@ -33,6 +33,15 @@ impl ContextReach {
 pub struct ContextMatch {
     #[serde(default)]
     pub machines: Vec<String>,
+    /// Machine group ids of the owner's; a launch on any member matches the
+    /// `machines` key.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
+    pub groups: Vec<String>,
+    /// The members of `groups` as the server read them. Ignored on write.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
+    pub group_machines: Vec<String>,
     /// Absolute working-dir prefixes, matched on whole path components.
     #[serde(default)]
     pub paths: Vec<String>,
@@ -62,6 +71,7 @@ impl ContextMatch {
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.machines.is_empty()
+            && self.groups.is_empty()
             && self.paths.is_empty()
             && self.labels.is_empty()
             && self.adapters.is_empty()
@@ -154,6 +164,19 @@ pub struct UpdateContextItemRequest {
     #[serde(default)]
     #[cfg_attr(test, ts(optional))]
     pub spec: Option<ContextItemSpec>,
+}
+
+/// `POST /context/{id}/pending/{approve,reject}` body: the item as the client
+/// rendered it. When given, the proposal is settled only if it is unchanged.
+#[derive(Debug, Default, serde::Deserialize, serde::Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+pub struct SettlePendingRequest {
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub version: Option<i32>,
+    #[serde(default)]
+    #[cfg_attr(test, ts(type = "string", optional))]
+    pub updated_at: Option<DateTime<Utc>>,
 }
 
 /// `GET /context/resolve`: what a launch into these coordinates gets.
@@ -278,6 +301,9 @@ pub struct ContextMatchLists {
     pub machines: Vec<String>,
     #[serde(default)]
     #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
+    pub groups: Vec<String>,
+    #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
     pub paths: Vec<String>,
     #[serde(default)]
     #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
@@ -302,7 +328,7 @@ pub struct ContextMatchSet {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub dispatch: Option<bool>,
-    /// Empty `machines` before `add` applies.
+    /// Empty `machines` and `groups` before `add` applies.
     #[serde(default)]
     #[cfg_attr(test, ts(as = "Option<bool>", optional))]
     pub clear_machines: bool,
@@ -324,6 +350,18 @@ pub struct BulkContextUpdate {
     #[serde(default)]
     #[cfg_attr(test, ts(as = "Option<ContextMatchSet>", optional))]
     pub set: ContextMatchSet,
+    /// `rule` or `memory`: turns Enforced on or off. A prompt is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub enabled: Option<bool>,
+    /// Delete every item instead of editing it; each outcome carries the item
+    /// as it was. Combined with any other change it is refused.
+    #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    pub delete: bool,
 }
 
 /// One item's outcome in a bulk edit: the item as it now stands, or why it
@@ -349,6 +387,52 @@ pub struct BulkContextOutcome {
 #[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 pub struct BulkContextResponse {
     pub outcomes: Vec<BulkContextOutcome>,
+}
+
+/// One saved version of an item. `GET /context/{id}/revisions`, newest first.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+pub struct ContextRevision {
+    pub version: i32,
+    pub spec: ContextItemSpec,
+    /// The agent session that wrote it; `None` for a human edit.
+    #[serde(default)]
+    pub by_session: Option<String>,
+    /// The user who saved or approved it; `None` for an agent's own write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(type = "string", optional))]
+    pub by_user: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub by_user_name: Option<String>,
+    #[cfg_attr(test, ts(type = "string"))]
+    pub created_at: DateTime<Utc>,
+}
+
+/// A named set of machines an item's `match.groups` can name.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+pub struct MachineGroup {
+    #[cfg_attr(test, ts(type = "string"))]
+    pub id: Uuid,
+    #[cfg_attr(test, ts(type = "string"))]
+    pub user_id: Uuid,
+    pub name: String,
+    pub machine_ids: Vec<String>,
+    #[cfg_attr(test, ts(type = "string"))]
+    pub created_at: DateTime<Utc>,
+    #[cfg_attr(test, ts(type = "string"))]
+    pub updated_at: DateTime<Utc>,
+}
+
+/// `POST /context/groups` and `PATCH /context/groups/{id}`. Only an admin may
+/// list another user's machine.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+pub struct MachineGroupSpec {
+    pub name: String,
+    #[serde(default)]
+    pub machine_ids: Vec<String>,
 }
 
 fn user_scope() -> String {

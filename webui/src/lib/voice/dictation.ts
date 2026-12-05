@@ -10,11 +10,11 @@ export function pickMime(supported: (t: string) => boolean): string | undefined 
 	return PREFERRED.find(supported);
 }
 
-export async function transcribeBlob(blob: Blob, language?: string): Promise<string> {
+export async function transcribeBlob(blob: Blob, language?: string, signal?: AbortSignal): Promise<string> {
 	const form = new FormData();
 	form.append('file', blob, 'clip.webm');
 	if (language) form.append('language', language);
-	const res = await api.postForm<VoiceTranscript>('/voice/transcribe', form);
+	const res = await api.postForm<VoiceTranscript>('/voice/transcribe', form, { signal });
 	return res.text.trim();
 }
 
@@ -42,14 +42,26 @@ export class Dictation {
 	private chunks: Blob[] = [];
 	private stream: MediaStream | null = null;
 	private wanted = false;
+	private lastLevel = 0;
 	private readonly device: () => { micId?: string; language?: string };
+	private readonly onlevel?: (level: number) => void;
 
-	constructor(device: () => { micId?: string; language?: string } = () => ({})) {
+	constructor(
+		device: () => { micId?: string; language?: string } = () => ({}),
+		onlevel?: (level: number) => void
+	) {
 		this.device = device;
+		this.onlevel = onlevel;
 	}
 
 	get recording(): boolean {
 		return this.recorder?.state === 'recording';
+	}
+
+	/** The input RMS of the last meter tick; null where the level cannot be read. */
+	get level(): number | null {
+		if (this.unmetered || !this.meter || this.meter.ctx.state !== 'running') return null;
+		return this.lastLevel;
 	}
 
 	/** Whether a voice was heard; always true where the level cannot be read. */
@@ -64,6 +76,7 @@ export class Dictation {
 		if (this.recorder || this.wanted) return;
 		this.wanted = true;
 		this.voicedTicks = 0;
+		this.lastLevel = 0;
 		let stream: MediaStream;
 		try {
 			stream = await navigator.mediaDevices.getUserMedia({
@@ -103,7 +116,9 @@ export class Dictation {
 			const frame = new Float32Array(analyser.fftSize);
 			const timer = setInterval(() => {
 				analyser.getFloatTimeDomainData(frame);
-				if (rms(frame) >= SPEECH_RMS) this.voicedTicks += 1;
+				this.lastLevel = rms(frame);
+				if (this.lastLevel >= SPEECH_RMS) this.voicedTicks += 1;
+				this.onlevel?.(this.lastLevel);
 			}, METER_TICK_MS);
 			this.meter = { ctx, timer };
 		} catch {
@@ -111,18 +126,23 @@ export class Dictation {
 		}
 	}
 
-	/** The transcript of what was recorded, empty when nothing was heard. */
-	async stop(): Promise<string> {
+	/** The transcript of what was recorded, empty when nothing was heard.
+	 *  Settles even when the recorder already stopped on its own (mic taken away). */
+	async stop(signal?: AbortSignal): Promise<string> {
 		const rec = this.recorder;
 		this.wanted = false;
 		if (!rec) return '';
 		this.recorder = null;
 		const clip = await new Promise<Blob>((resolve) => {
-			rec.onstop = () => resolve(new Blob(this.chunks, { type: rec.mimeType }));
+			const done = () => resolve(new Blob(this.chunks, { type: rec.mimeType }));
+			if (rec.state === 'inactive') return done();
+			rec.onstop = done;
+			signal?.addEventListener('abort', done, { once: true });
 			rec.stop();
 		});
 		this.release();
-		return clip.size ? transcribeBlob(clip, this.device().language) : '';
+		if (!clip.size || signal?.aborted) return '';
+		return transcribeBlob(clip, this.device().language, signal);
 	}
 
 	cancel() {

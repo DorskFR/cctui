@@ -3,6 +3,6 @@ import type { ContextReach } from "./ContextReach";
 
 export type ContextMatchSet = { reach?: ContextReach, dispatch?: boolean, 
 /**
- * Empty `machines` before `add` applies.
+ * Empty `machines` and `groups` before `add` applies.
  */
 clear_machines?: boolean, };

@@ -8,7 +8,7 @@ use cctui_server_kernel::authz::Authn;
 use cctui_server_kernel::authz::Authz::Human;
 
 pub(super) fn register(r: Routes) -> Routes {
-    r
+    history_and_groups(r)
         .add(
             &[GET, Method::POST, Method::PATCH],
             "/context",
@@ -76,4 +76,43 @@ pub(super) fn register(r: Routes) -> Routes {
             Authn::Bearer,
             sess_write(),
         )
+}
+
+fn history_and_groups(r: Routes) -> Routes {
+    r.add(
+        &[GET],
+        "/context/{id}/revisions",
+        "The saved versions of a context item, newest first.",
+        get(cctui_server_sessions::routes::context::revisions::list_revisions::<
+            crate::state::AppState,
+        >),
+        Authn::Bearer,
+        Human,
+    )
+    .add(
+        &[GET, Method::POST],
+        "/context/groups",
+        "List the caller's machine groups, or create one.",
+        get(cctui_server_sessions::routes::context::groups::list_groups::<crate::state::AppState>)
+            .post(
+                cctui_server_sessions::routes::context::groups::create_group::<
+                    crate::state::AppState,
+                >,
+            ),
+        Authn::Bearer,
+        Human,
+    )
+    .add(
+        &[Method::PATCH, Method::DELETE],
+        "/context/groups/{id}",
+        "Rename a machine group, change its members, or delete it.",
+        patch(
+            cctui_server_sessions::routes::context::groups::update_group::<crate::state::AppState>,
+        )
+        .delete(
+            cctui_server_sessions::routes::context::groups::delete_group::<crate::state::AppState>,
+        ),
+        Authn::Bearer,
+        Human,
+    )
 }

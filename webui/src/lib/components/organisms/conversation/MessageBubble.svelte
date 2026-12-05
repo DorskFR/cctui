@@ -27,6 +27,8 @@
 <script lang="ts">
 	// A message body as the conversation drawer draws it: rendered markdown, or
 	// highlighted code for tool calls and results, tinted by role.
+	import { Button } from '@dorsk/tsumikit';
+	import { m } from '#lib/paraglide/messages.js';
 	import './bubble.css';
 
 	let {
@@ -39,7 +41,9 @@
 		pending = false,
 		queued = false,
 		failed = false,
-		cancelled = false
+		cancelled = false,
+		degraded = false,
+		unclamped = false
 	}: {
 		role: Line['role'] | string;
 		mcp?: boolean;
@@ -52,15 +56,59 @@
 		queued?: boolean;
 		failed?: boolean;
 		cancelled?: boolean;
+		/** Runaway output was elided from this message. */
+		degraded?: boolean;
+		unclamped?: boolean;
 	} = $props();
+
+	const clampable = $derived(role === 'assistant' && !unclamped);
+	let el = $state<HTMLElement>();
+	let expanded = $state(false);
+	let overflows = $state(false);
+	$effect(() => {
+		void html;
+		if (!clampable || expanded || !el) {
+			if (!clampable) overflows = false;
+			return;
+		}
+		overflows = el.scrollHeight > el.clientHeight + 1;
+	});
 </script>
 
 {#if html}
-	<div class="bubble {role}" class:mcp class:tinted class:pending class:queued class:failed class:cancelled>{@html html}</div>
+	<div
+		class="bubble {role}"
+		class:mcp
+		class:tinted
+		class:pending
+		class:queued
+		class:failed
+		class:cancelled
+		class:clamped={clampable && !expanded}
+		class:cut={overflows && !expanded}
+		bind:this={el}
+	>
+		{@html html}
+	</div>
+	{#if overflows}
+		<Button
+			variant="link"
+			size="sm"
+			shrink={false}
+			style="margin-top:2px;color:var(--role-assistant)"
+			aria-expanded={expanded}
+			onclick={() => (expanded = !expanded)}
+		>
+			{expanded ? m.conversation_show_less() : m.conversation_show_more()}
+		</Button>
+	{/if}
 {:else if htmlCode}
 	<pre class="bubble mono code {role}" class:mcp class:tinted class:pending class:queued class:failed class:cancelled>{@html htmlCode}</pre>
 {:else if text}
 	<pre class="bubble mono code {role}" class:mcp class:tinted class:pending class:queued class:failed class:cancelled>{text}</pre>
+{/if}
+{#if degraded}
+	<span class="degraded" title={m.degraded_output_trimmed_title()}>{m.degraded_output_trimmed()}</span>
 {/if}
 
 <style>
@@ -87,36 +135,37 @@
 	/* Uniform role tints — all via --role-* tokens. */
 	.bubble.user {
 		background: color-mix(in srgb, var(--role-user) 14%, var(--bg-elevated));
-		border-color: color-mix(in srgb, var(--role-user) 45%, transparent);
 	}
 	.bubble.assistant {
 		border-left: 2px solid color-mix(in srgb, var(--role-assistant) 55%, transparent);
+	}
+	.bubble.assistant.clamped {
+		max-height: min(36rem, 70vh);
+		overflow: hidden;
+	}
+	.bubble.assistant.cut {
+		mask-image: linear-gradient(to bottom, black calc(min(36rem, 70vh) - 4rem), transparent);
 	}
 	/* System/agent-directed messages (harness wake-ups, task notifications,
 	   injected reminders) — purple, distinct from the green user bubbles so
 	   they don't read as something the human typed. */
 	.bubble.system {
 		background: color-mix(in srgb, var(--role-system) 12%, var(--bg-elevated));
-		border-color: color-mix(in srgb, var(--role-system) 40%, transparent);
 	}
 	.bubble.peer {
 		background: color-mix(in srgb, var(--role-peer) 12%, var(--bg-elevated));
-		border-color: color-mix(in srgb, var(--role-peer) 40%, transparent);
 	}
 	.bubble.poll {
 		background: color-mix(in srgb, var(--role-poll) 12%, var(--bg-elevated));
-		border-color: color-mix(in srgb, var(--role-poll) 40%, transparent);
 	}
 	/* Optimistic reply: muted/amber until the agent acknowledges, then it
 	   settles into the regular green user tint above. */
 	.bubble.user.pending {
 		background: color-mix(in srgb, var(--warn) 10%, var(--bg-elevated));
-		border-color: color-mix(in srgb, var(--warn) 35%, transparent);
 		opacity: 0.85;
 	}
 	.bubble.user.queued {
 		background: color-mix(in srgb, var(--role-queued) 12%, var(--bg-elevated));
-		border-color: color-mix(in srgb, var(--role-queued) 40%, transparent);
 	}
 	.bubble.user.cancelled {
 		opacity: 0.6;
@@ -134,6 +183,13 @@
 	}
 	.bubble.tool.mcp {
 		border-left-color: color-mix(in srgb, var(--role-mcp) 60%, transparent);
+	}
+	.degraded {
+		display: block;
+		margin-top: 2px;
+		color: var(--text-faint);
+		font-size: calc(var(--fs-sm) - 0.0625rem);
+		font-style: italic;
 	}
 	.code {
 		white-space: pre-wrap;

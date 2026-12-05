@@ -56,8 +56,18 @@ pub const GOOSE_GATEWAY: GatewayAliases = GatewayAliases {
 pub const GEMINI_GATEWAY: GatewayAliases =
     GatewayAliases { agent: "gemini", required: GOOGLE_GATEWAY_KEYS, aliases: &[], fixed: &[] };
 
+/// Antigravity on an API key or Vertex credentials reads the Google pair as
+/// gemini-cli does; its own login is never bound.
+pub const ANTIGRAVITY_GATEWAY: GatewayAliases = GatewayAliases {
+    agent: "antigravity",
+    required: GOOGLE_GATEWAY_KEYS,
+    aliases: &[],
+    fixed: &[],
+};
+
 /// Every ACP agent bound through a gateway family.
-pub const GATEWAY_ALIASES: &[GatewayAliases] = &[GEMINI_GATEWAY, QWEN_GATEWAY, GOOSE_GATEWAY];
+pub const GATEWAY_ALIASES: &[GatewayAliases] =
+    &[GEMINI_GATEWAY, QWEN_GATEWAY, GOOSE_GATEWAY, ANTIGRAVITY_GATEWAY];
 
 #[must_use]
 pub fn gateway_aliases(agent: &str) -> Option<&'static GatewayAliases> {
@@ -397,6 +407,34 @@ mod tests {
             launch_env_decision("gemini", "s1", &unbound, &hint, required_gateway_keys("gemini"))
                 .unwrap(),
             hint
+        );
+    }
+
+    #[test]
+    fn a_bound_antigravity_launch_fails_closed_and_an_unbound_one_keeps_its_login() {
+        let keys = required_gateway_keys("antigravity");
+        assert_eq!(keys, GOOGLE_GATEWAY_KEYS);
+        let stale = env_of(&[("GEMINI_API_KEY", "own-key")]);
+        let empty = GatewayEnvResponse { account_bound: true, ..Default::default() };
+        let err = launch_env_decision("antigravity", "s1", &empty, &stale, keys).unwrap_err();
+        assert!(err.to_string().contains("account-bound"), "{err}");
+        assert!(err.to_string().contains("antigravity"), "{err}");
+
+        let partial = bound(&[("GEMINI_API_KEY", "tok")]);
+        let err = launch_env_decision("antigravity", "s1", &partial, &stale, keys).unwrap_err();
+        assert!(err.to_string().contains("GOOGLE_GEMINI_BASE_URL"), "{err}");
+
+        let full = bound(&[
+            ("GOOGLE_GEMINI_BASE_URL", "https://gw/gateway/google"),
+            ("GEMINI_API_KEY", "tok"),
+        ]);
+        let got = launch_env_decision("antigravity", "s1", &full, &stale, keys).unwrap();
+        assert_eq!(got.get("GEMINI_API_KEY").map(String::as_str), Some("tok"));
+
+        let unbound = GatewayEnvResponse { account_bound: false, ..Default::default() };
+        assert_eq!(
+            launch_env_decision("antigravity", "s1", &unbound, &stale, keys).unwrap(),
+            stale
         );
     }
 

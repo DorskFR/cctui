@@ -13,6 +13,7 @@ pub trait SessionCredentialContext: Sync {
     ) -> impl std::future::Future<Output = Result<(), sqlx::Error>> + Send;
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "rebind_records", session_id = %session))]
 async fn rebind_records(
     state: &impl SessionCredentialContext,
     spawn: &str,
@@ -25,6 +26,7 @@ async fn rebind_records(
 
 /// Revoke every session token bound to a session — called when a
 /// session ends so the gateway can no longer be used under that token.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "revoke_session_tokens", session_id = %session_id))]
 pub async fn revoke_session_tokens(state: &impl SessionCredentialContext, session_id: &str) {
     if let Err(e) =
         cctui_server_kernel::store::tokens::revoke_by_session(state.token_pool(), session_id).await
@@ -53,6 +55,7 @@ pub use cctui_server_kernel::accounts_types::needs_rebind;
 /// harness names its own session (opencode returns `ses_…`) pulls gateway env
 /// under the spawn key, binding the token to an id no later lookup uses. Adapters
 /// whose local id IS the spawn key pass equal ids and no-op.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "rebind_spawn_key", session_id = %session_id))]
 pub async fn rebind_spawn_key(
     state: &impl SessionCredentialContext,
     spawn_key: SpawnKey,

@@ -2,10 +2,10 @@
 	import { errMessage } from '#lib/api.ts';
 	import { useToolPolicy, useToolPolicyActions, type OAuthAccount } from '#lib/queries/index.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
+	import SaveBar from '#lib/components/molecules/SaveBar.svelte';
 	import {
 		Badge,
 		Button,
-		Card,
 		Cluster,
 		Field,
 		IconButton,
@@ -33,7 +33,7 @@
 		type PolicyDraft
 	} from './tool-policy.logic';
 
-	let { account }: { account: OAuthAccount } = $props();
+	let { account, part }: { account: OAuthAccount; part: 'guard' | 'hooks' } = $props();
 
 	const policy = useToolPolicy(() => account.id);
 	const actions = useToolPolicyActions();
@@ -89,12 +89,16 @@
 		hookEdits = hooks.map((h, j) => (j === i ? { ...h, ...patch } : h));
 	}
 
+	function discard() {
+		edits = {};
+		hookEdits = null;
+	}
+
 	async function save() {
 		saving = true;
 		try {
 			await actions.put(account.id, fromDraft(draft, hooks));
-			edits = {};
-			hookEdits = null;
+			discard();
 			toasts.ok(m.tool_policy_saved());
 		} catch (e) {
 			toasts.error(errMessage(e));
@@ -104,17 +108,13 @@
 	}
 </script>
 
-<Card title={m.tool_policy_title()} subtitle={m.tool_policy_help()}>
-	{#snippet actions()}
-		<Badge tone={active ? 'accent' : 'neutral'}>
-			{active ? m.tool_policy_on() : m.tool_policy_off()}
-		</Badge>
-		<Button size="sm" variant="primary" disabled={!dirty || saving} onclick={save}>
-			{m.common_save()}
-		</Button>
-	{/snippet}
-
-	<Stack>
+<Stack>
+	{#if part === 'guard'}
+		<Cluster>
+			<Badge tone={active ? 'accent' : 'neutral'}>
+				{active ? m.tool_policy_on() : m.tool_policy_off()}
+			</Badge>
+		</Cluster>
 		{#each fields as f (f.key)}
 			<Field label={f.label} hint={f.help}>
 				<Textarea
@@ -128,59 +128,60 @@
 				/>
 			</Field>
 		{/each}
-		<Field label={m.hook_policy_title()} hint={m.hook_policy_help()}>
-			<Stack gap="var(--sp-2)" data-testid="hook-policy-editor">
-				{#each hooks as row, i (i)}
-					<Cluster gap="var(--sp-2)" wrap data-testid="hook-policy-row">
-						<Select
-							size="sm"
-							width="auto"
-							value={row.event}
-							options={eventOptions}
-							aria-label={m.hook_policy_event()}
-							onchange={(e) => setHook(i, { event: e.currentTarget.value as HookEvent })}
-						/>
-						<Select
-							size="sm"
-							width="auto"
-							value={takesTool(row.event) ? row.tool : 'any'}
-							options={toolOptions}
-							disabled={!takesTool(row.event)}
-							aria-label={m.hook_policy_tool()}
-							onchange={(e) => setHook(i, { tool: e.currentTarget.value as ToolClass })}
-						/>
-						<Input
-							mono
-							grow
-							size="sm"
-							value={row.command}
-							placeholder="/opt/guards/deny-rm.sh"
-							aria-label={m.hook_policy_command()}
-							oninput={(e) => setHook(i, { command: e.currentTarget.value })}
-						/>
-						<Input
-							size="sm"
-							width="6rem"
-							inputmode="numeric"
-							value={row.timeout}
-							placeholder={m.hook_policy_timeout()}
-							aria-label={m.hook_policy_timeout()}
-							oninput={(e) => setHook(i, { timeout: e.currentTarget.value })}
-						/>
-						<IconButton
-							icon="trash"
-							variant="ghost"
-							label={m.hook_policy_remove()}
-							onclick={() => (hookEdits = hooks.filter((_, j) => j !== i))}
-						/>
-					</Cluster>
-				{/each}
-				<Cluster>
-					<Button size="sm" onclick={() => (hookEdits = [...hooks, blankHook()])}>
-						{m.hook_policy_add()}
-					</Button>
+	{:else}
+		<Stack gap="var(--sp-2)" data-testid="hook-policy-editor">
+			{#each hooks as row, i (i)}
+				<Cluster gap="var(--sp-2)" wrap data-testid="hook-policy-row">
+					<Select
+						size="sm"
+						width="auto"
+						value={row.event}
+						options={eventOptions}
+						aria-label={m.hook_policy_event()}
+						onchange={(e) => setHook(i, { event: e.currentTarget.value as HookEvent })}
+					/>
+					<Select
+						size="sm"
+						width="auto"
+						value={takesTool(row.event) ? row.tool : 'any'}
+						options={toolOptions}
+						disabled={!takesTool(row.event)}
+						aria-label={m.hook_policy_tool()}
+						onchange={(e) => setHook(i, { tool: e.currentTarget.value as ToolClass })}
+					/>
+					<Input
+						mono
+						grow
+						size="sm"
+						value={row.command}
+						placeholder="/opt/guards/deny-rm.sh"
+						aria-label={m.hook_policy_command()}
+						oninput={(e) => setHook(i, { command: e.currentTarget.value })}
+					/>
+					<Input
+						size="sm"
+						width="6rem"
+						inputmode="numeric"
+						value={row.timeout}
+						placeholder={m.hook_policy_timeout()}
+						aria-label={m.hook_policy_timeout()}
+						oninput={(e) => setHook(i, { timeout: e.currentTarget.value })}
+					/>
+					<IconButton
+						icon="trash"
+						variant="ghost"
+						label={m.hook_policy_remove()}
+						onclick={() => (hookEdits = hooks.filter((_, j) => j !== i))}
+					/>
 				</Cluster>
-			</Stack>
-		</Field>
-	</Stack>
-</Card>
+			{/each}
+			<Cluster>
+				<Button size="sm" onclick={() => (hookEdits = [...hooks, blankHook()])}>
+					{m.hook_policy_add()}
+				</Button>
+			</Cluster>
+		</Stack>
+	{/if}
+</Stack>
+
+<SaveBar {dirty} {saving} onsave={save} ondiscard={discard} />

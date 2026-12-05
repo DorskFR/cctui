@@ -110,8 +110,8 @@ interface Stub {
 	socket: () => WebSocketRoute;
 }
 
-async function stubLine(page: Page): Promise<Stub> {
-	const list: unknown[] = [{ ...C }];
+async function stubLine(page: Page, { keptBesideD = false } = {}): Promise<Stub> {
+	const list: unknown[] = [{ ...C }, ...(keptBesideD ? [D] : [])];
 	await stubApi(page, list);
 	const stub: Stub = {
 		followups: [],
@@ -141,7 +141,8 @@ async function stubLine(page: Page): Promise<Stub> {
 						name: s.name,
 						working_dir: s.working_dir,
 						registered_at: s.registered_at,
-						parent_id: s.parent_id
+						parent_id: s.parent_id,
+						archived: s.status === 'archived'
 					}))
 				}
 			})
@@ -308,6 +309,17 @@ test.describe('desktop', () => {
 		await expect(markerB).toBeInViewport();
 		await expect(drawer(page).locator('[data-journey="header"]')).toContainText(C.name);
 		await expect(message(page)).toBeEditable();
+	});
+
+	test('opening a source kept beside its follow-up shows the source, not the follow-up', async ({ page }) => {
+		test.setTimeout(60_000);
+		await stubLine(page, { keptBesideD: true });
+		await openLine(page);
+		await expect(page).toHaveURL(new RegExp(`/sessions/${C.id}`));
+		const header = drawer(page).locator('[data-journey="header"]');
+		await expect(header).toContainText(C.name);
+		await expect(header).not.toContainText(D.name);
+		await expect(drawer(page).getByText(`gamma-tool-${TURNS - 1}`).first()).toBeAttached();
 	});
 });
 

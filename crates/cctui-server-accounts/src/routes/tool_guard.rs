@@ -39,6 +39,7 @@ impl SessionAccount {
 
 type BypassRow = (String, Option<DateTime<Utc>>, Option<Uuid>, Option<String>);
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "session_accounts", session_id = %id))]
 async fn session_accounts(
     state: &impl KernelContext,
     id: &str,
@@ -66,6 +67,7 @@ fn may_toggle(ctx: &AuthContext, accounts: &[SessionAccount]) -> bool {
     is_human(ctx) && (ctx.is_admin() || accounts.iter().all(|a| a.owner == ctx.user_id))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "load_state", user_id = %ctx.user_id, session_id = %id))]
 async fn load_state(
     state: &impl KernelContext,
     ctx: &AuthContext,
@@ -93,6 +95,7 @@ async fn load_state(
     })
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "get_tool_guard", user_id = %ctx.user_id, session_id = %id))]
 pub async fn get_tool_guard<S: KernelContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -101,6 +104,7 @@ pub async fn get_tool_guard<S: KernelContext>(
     Ok(Json(load_state(&state, &ctx, &id).await?))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "put_tool_guard", user_id = %ctx.user_id, session_id = %id))]
 pub async fn put_tool_guard<S: KernelContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,

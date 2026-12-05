@@ -61,6 +61,7 @@ impl Walk {
         }
     }
 
+    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "step"))]
     pub async fn step(
         &self,
         pool: &PgPool,
@@ -100,6 +101,7 @@ impl Walk {
         Ok(Step::default())
     }
 
+    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "batch", rule = ?rule, cursor = cursor, ceiling = ceiling))]
     async fn batch(
         &self,
         conn: &mut PgConnection,
@@ -159,6 +161,7 @@ impl Walk {
 }
 
 /// Bisects the primary key: no index covers `created_at` alone, and ids grow with it.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "ceiling_by_search"))]
 async fn ceiling_by_search(
     pool: &PgPool,
     cutoff: DateTime<Utc>,
@@ -274,6 +277,7 @@ async fn save(
 
 type Totals = (i64, i64, i64, i64, i64);
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "finish"))]
 async fn finish(conn: &mut PgConnection, name: &str) -> Result<(), sqlx::Error> {
     let closed: Option<Totals> = sqlx::query_as(
         "UPDATE storage_lifecycle_runs SET finished_at = now() \
@@ -289,6 +293,7 @@ async fn finish(conn: &mut PgConnection, name: &str) -> Result<(), sqlx::Error> 
     Ok(())
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "note_error"))]
 async fn note_error(pool: &PgPool, name: &str, err: &sqlx::Error) {
     let noted = sqlx::query(
         "WITH open AS (SELECT id FROM storage_lifecycle_runs \
@@ -308,6 +313,7 @@ async fn note_error(pool: &PgPool, name: &str, err: &sqlx::Error) {
 }
 
 /// With search off `search_chunks` stays empty, so only indexed events are rebuilt.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "reindex", count = ids.len()))]
 async fn reindex(pool: &PgPool, search: &impl SearchReindex, ids: &[i64]) {
     if ids.is_empty() {
         return;
@@ -345,6 +351,7 @@ pub async fn task(pool: PgPool, search: impl SearchReindex) {
     }
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "tick"))]
 async fn tick(
     pool: &PgPool,
     search: &impl SearchReindex,

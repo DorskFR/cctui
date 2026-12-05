@@ -14,14 +14,14 @@ describe('navItems', () => {
 		expect(hrefs.at(-1)).toBe('/settings');
 	});
 
-	it('ends the built-in run at accounts, the inbox, schedules and webhooks: the rest lives under Settings', () => {
+	it('ends the built-in run at accounts, context, schedules and webhooks: the rest lives under Settings', () => {
 		const hrefs = navItems().map((i) => i.href);
-		expect(hrefs).toEqual(['/', '/sessions', '/bookmarks', '/accounts', '/inbox', '/schedules', '/webhooks', '/settings']);
+		expect(hrefs).toEqual(['/', '/sessions', '/bookmarks', '/accounts', '/context', '/schedules', '/webhooks', '/settings']);
 	});
 
-	it('keeps access, dispatchers and events out of the nav', () => {
+	it('keeps access, dispatchers, events, the inbox and activity out of the nav', () => {
 		const hrefs = navItems().map((i) => i.href);
-		for (const gone of ['/access', '/dispatchers', '/events', '/users']) {
+		for (const gone of ['/access', '/dispatchers', '/events', '/users', '/inbox', '/activity']) {
 			expect(hrefs).not.toContain(gone);
 		}
 	});
@@ -62,7 +62,7 @@ describe('navItems by announced features', () => {
 			'/sessions',
 			'/bookmarks',
 			'/accounts',
-			'/inbox',
+			'/context',
 			'/schedules',
 			'/webhooks',
 			'/apps/ghreview',

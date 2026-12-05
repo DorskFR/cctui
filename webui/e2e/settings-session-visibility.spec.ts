@@ -134,7 +134,7 @@ const sameDocument = (page: Page) =>
 
 async function openInstance(page: Page) {
 	await page.locator('[data-journey="nav"][data-journey-key="settings"]').first().click();
-	await page.waitForURL(/\/settings\/interface/);
+	await page.waitForURL(/\/settings\/appearance/);
 	await page.locator('nav.toc [data-journey="settings-nav"][data-journey-key="instance"]').click();
 	await page.waitForURL(/\/settings\/instance/);
 }

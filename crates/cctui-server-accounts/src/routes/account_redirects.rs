@@ -23,6 +23,7 @@ type ApiErr = (StatusCode, Json<serde_json::Value>);
 
 /// `GET /redirects` — the caller's live rules (every user's for the admin
 /// token).
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "list_redirects", user_id = %ctx.user_id))]
 pub async fn list_redirects<S: KernelContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -41,6 +42,7 @@ pub async fn list_redirects<S: KernelContext>(
 
 /// `PUT /accounts/{id}/redirect` — create or overwrite the rule for
 /// `(owner, account, family, match_model)`.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "put_redirect", user_id = %ctx.user_id, account_id = %from_account))]
 pub async fn put_redirect<S: KernelContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -111,6 +113,7 @@ pub async fn put_redirect<S: KernelContext>(
 }
 
 /// `DELETE /redirects/{id}` — owner-scoped; the admin token may delete any.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "delete_redirect", user_id = %ctx.user_id, redirect_id = %id))]
 pub async fn delete_redirect<S: KernelContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -125,6 +128,7 @@ pub async fn delete_redirect<S: KernelContext>(
 }
 
 /// The same owned-or-shared predicate the launch-path name lookup applies.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "account_usable", user_id = %user_id, account_id = %account_id))]
 async fn account_usable(state: &impl KernelContext, user_id: Uuid, account_id: Uuid) -> bool {
     sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS (SELECT 1 FROM accounts a \
@@ -141,6 +145,7 @@ async fn account_usable(state: &impl KernelContext, user_id: Uuid, account_id: U
     .unwrap_or(false)
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "has_family_provider", account_id = %account_id, family = %family))]
 async fn has_family_provider(state: &impl KernelContext, account_id: Uuid, family: &str) -> bool {
     sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS (SELECT 1 FROM account_providers \

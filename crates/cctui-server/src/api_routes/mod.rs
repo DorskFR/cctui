@@ -2,6 +2,7 @@
 
 mod account_usage;
 mod accounts;
+mod activity;
 mod admin_instance;
 mod admin_users;
 mod catalog;
@@ -102,6 +103,7 @@ pub fn register(r: Routes) -> Routes {
     let r = presets::register(r);
     let r = hooks::register(r);
     let r = notifications::register(r);
+    let r = activity::register(r);
     let r = web_push::register(r);
     let r = drafts::register(r);
     let r = voice::register(r);

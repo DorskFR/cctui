@@ -59,7 +59,8 @@ async function open(page: Page) {
 const composer = (page: Page) => page.locator('[data-journey="composer"]');
 const send = (page: Page) => composer(page).locator('[data-tsu="SplitButton"] .split-main button');
 const message = (page: Page) => composer(page).locator('textarea').first();
-const meter = (page: Page) => page.locator('[data-journey="head-meta"]').getByTestId('context-meter');
+const meter = (page: Page) => page.locator('.metapop').getByTestId('context-meter');
+const details = (page: Page) => page.locator('[data-journey="head-details"]').click();
 const sent = (stub: Stub) => stub.frames.filter((f) => f.type === 'message');
 
 test.describe('auto follow-up', () => {
@@ -69,8 +70,10 @@ test.describe('auto follow-up', () => {
 		await stubAuto(page);
 		await open(page);
 		await expect(send(page)).toHaveText('Follow-up · 160k');
+		await expect(page.locator('[data-journey="head-details"]').getByTestId('provider-pill-context')).toHaveText('80%');
+		await details(page);
 		await expect(meter(page)).toContainText('160k / 200k · 80%');
-		await expect(meter(page).getByTestId('context-meter-mark')).toHaveCount(1);
+		await expect(meter(page).locator('.progress .marker')).toHaveCount(1);
 		await expect(meter(page)).toHaveAttribute('title', /150k/);
 	});
 
@@ -97,6 +100,7 @@ test.describe('auto follow-up', () => {
 		const stub = await stubAuto(page);
 		await open(page);
 		await expect(send(page)).toHaveText('Follow-up · 160k');
+		await details(page);
 		await meter(page).click();
 		const menu = page.getByTestId('context-meter-menu');
 		await menu.getByText('Off', { exact: true }).click();
@@ -104,6 +108,6 @@ test.describe('auto follow-up', () => {
 		await expect.poll(() => stub.overrides).toEqual([{ enabled: false, threshold: null }]);
 		await expect(composer(page)).not.toContainText('Follow-up');
 		await expect(composer(page).getByRole('button', { name: 'Send', exact: true })).toBeVisible();
-		await expect(meter(page).getByTestId('context-meter-mark')).toHaveCount(0);
+		await expect(meter(page).locator('.progress .marker')).toHaveCount(0);
 	});
 });

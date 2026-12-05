@@ -32,7 +32,7 @@
 		highlight?: string[];
 		focusSeq?: number | null;
 		onNewFromScript?: (s: SessionListItem) => void;
-		onFollowup?: (s: SessionListItem, instruction?: string) => void;
+		onFollowup?: (s: SessionListItem, instruction?: string, files?: File[]) => void;
 		onNavigate?: (sessionId: string) => void;
 	} = $props();
 

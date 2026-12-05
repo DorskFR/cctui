@@ -1,12 +1,14 @@
 import type { Notification as Notice } from '@bindings/Notification';
 import type { NotificationList } from '@bindings/NotificationList';
 import type { NotificationTransition } from '@bindings/NotificationTransition';
-import type { NotificationReadAll } from '@bindings/NotificationReadAll';
+import type { NotificationClearAll } from '@bindings/NotificationClearAll';
 import type { NotificationActRequest } from '@bindings/NotificationActRequest';
 import type { NotificationAction, NotificationData, NotificationTone } from '@dorsk/tsumikit';
-import { ApiError } from './api';
+import { ApiError, api } from './api';
+import { path } from '@bindings/routes';
 import { endpoints } from './queries/endpoints';
 import { m } from '#lib/paraglide/messages.js';
+import { providerHref } from '#lib/components/organisms/accounts/account-page/account-nav.logic.ts';
 
 const PAGE = 50;
 const UNREAD = new Set(['pending', 'delivered']);
@@ -20,7 +22,7 @@ export interface NotificationApi {
 	read(id: string): Promise<NotificationTransition>;
 	act(id: string, body: NotificationActRequest): Promise<NotificationTransition>;
 	dismiss(id: string, confirm?: boolean): Promise<NotificationTransition>;
-	readAll(): Promise<NotificationReadAll>;
+	clearAll(confirm?: boolean): Promise<NotificationClearAll>;
 }
 
 const http: NotificationApi = {
@@ -28,7 +30,8 @@ const http: NotificationApi = {
 	read: (id) => endpoints.readNotification(id),
 	act: (id, body) => endpoints.actNotification(id, body),
 	dismiss: (id, confirm) => endpoints.dismissNotification(id, confirm),
-	readAll: () => endpoints.readAllNotifications()
+	clearAll: (confirm) =>
+		api.post<NotificationClearAll>(path('post_notifications_clear_all') + (confirm ? '?confirm=true' : ''))
 };
 
 function pageOf(raw: unknown): NotificationList {
@@ -50,7 +53,7 @@ export type ActOutcome =
 	| { kind: 'elsewhere'; notification: Notice }
 	| { kind: 'failed'; error: unknown };
 
-export type DismissOutcome = 'dismissed' | 'blocking' | 'failed';
+export type DismissOutcome = 'dismissed' | 'blocking' | 'refused' | 'failed';
 
 type RawAction = { id?: unknown; label?: unknown; style?: unknown };
 
@@ -98,13 +101,22 @@ export function failedDispatchOf(n: Notice): string | null {
 export const failureHref = (record: string) =>
 	`/dispatch-failures?record=${encodeURIComponent(record)}`;
 
-/** Where a notice opens: its session at the message that raised it, else its failure record. */
+/** The account and credential a limit reset notice names. */
+function limitResetOf(n: Notice): [string, string] | null {
+	if (n.subject_kind !== 'limit_reset' || !n.subject_id) return null;
+	const [account, provider] = n.subject_id.split(':');
+	return account && provider ? [account, provider] : null;
+}
+
+/** Where a notice opens: its session at the message that raised it, else its subject's page. */
 export function noticeHref(n: Notice): string | undefined {
 	if (n.session_id) {
 		const q = new URLSearchParams({ session: n.session_id });
 		if (n.anchor_seq != null) q.set('seq', String(n.anchor_seq));
 		return `/sessions?${q}`;
 	}
+	const reset = limitResetOf(n);
+	if (reset) return providerHref(reset[0], reset[1], 'resets');
 	const record = failedDispatchOf(n);
 	return record ? failureHref(record) : undefined;
 }
@@ -233,17 +245,25 @@ export class NotificationStore {
 	/** `confirm` expires a notice a run still waits on, instead of refusing it. */
 	async dismiss(id: string, confirm = false): Promise<DismissOutcome> {
 		try {
-			this.upsert((await this.#api.dismiss(id, confirm)).notification);
-			return 'dismissed';
+			const t = await this.#api.dismiss(id, confirm);
+			this.upsert(t.notification);
+			return t.applied || isTerminal(t.notification) ? 'dismissed' : 'refused';
 		} catch (e) {
 			return e instanceof ApiError && e.status === 409 ? 'blocking' : 'failed';
 		}
 	}
 
-	async readAll() {
-		const done = await this.#api.readAll();
+	/** Without `confirm`, notices a run waits on stay listed and count as `kept`. */
+	async clearAll(confirm = false): Promise<NotificationClearAll> {
+		const done = await this.#api.clearAll(confirm);
 		this.setUnread(done.unread);
-		await this.load();
+		if (done.kept > 0) {
+			await this.load();
+		} else {
+			this.items = [];
+			this.hasMore = false;
+		}
+		return done;
 	}
 }
 

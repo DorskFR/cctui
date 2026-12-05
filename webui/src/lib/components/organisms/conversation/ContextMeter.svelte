@@ -2,7 +2,7 @@
 	import type { SessionListItem } from '@bindings/SessionListItem';
 	import type { AutoFollowupOverride } from '@bindings/AutoFollowupOverride';
 	import { useQueryClient } from '@tanstack/svelte-query';
-	import { Button, Popover, Text } from '@dorsk/tsumikit';
+	import { Button, Icon, Progress, Text } from '@dorsk/tsumikit';
 	import AutoFollowupOverrideFields from '#lib/components/molecules/AutoFollowupOverrideFields.svelte';
 	import { clampOverride, INHERIT } from '#lib/autoFollowup.ts';
 	import { endpoints } from '#lib/queries/index.ts';
@@ -16,6 +16,9 @@
 
 	const qc = useQueryClient();
 	const meter = $derived(contextMeter(session));
+	/** Percent drawn: never below a sliver, so a fresh window still shows a bar. */
+	const MIN_FILL = 8;
+	const shown = $derived(meter?.fill == null ? 0 : Math.max(MIN_FILL, meter.fill * 100));
 	const title = $derived.by(() => {
 		if (!meter) return '';
 		return meter.followupAt === null
@@ -26,19 +29,22 @@
 				});
 	});
 
+	const menuId = $props.id();
+	let open = $state(false);
 	let draft = $state<AutoFollowupOverride>({ ...INHERIT });
 	let saving = $state(false);
 
-	function seed() {
-		draft = clampOverride(session.auto_followup_override);
+	function toggle() {
+		if (!open) draft = clampOverride(session.auto_followup_override);
+		open = !open;
 	}
 
-	async function apply(close: () => void) {
+	async function apply() {
 		saving = true;
 		try {
 			await endpoints.setAutoFollowup(session.id, draft);
 			await qc.invalidateQueries({ queryKey: qk.sessionsAll });
-			close();
+			open = false;
 		} catch (e) {
 			toasts.error(m.autofollowup_save_failed({ error: errMessage(e) }));
 		} finally {
@@ -48,31 +54,36 @@
 </script>
 
 {#if meter}
-	<Popover
-		label={m.autofollowup_meter_aria({ label: meter.label })}
-		placement="bottom-end"
-		variant="ghost"
-		size="sm"
-		haspopup="dialog"
-		panelStyle="min-width: min(17rem, calc(100vw - 2 * var(--sp-3)))"
-		onopen={seed}
-	>
-		{#snippet trigger()}
-			<span class="meter" data-testid="context-meter" {title}>
+	<div class="cm">
+		<div class="cm-row">
+			<Text size="xs" tone="faint">{m.provider_pill_context()}</Text>
+			<button
+				type="button"
+				class="meter"
+				data-testid="context-meter"
+				{title}
+				aria-label={m.autofollowup_meter_aria({ label: meter.label })}
+				aria-expanded={open}
+				aria-controls={menuId}
+				onclick={toggle}
+			>
 				<Text variant="code" size="xs" tone="muted">{meter.label}</Text>
 				{#if meter.fill !== null}
 					<span class="bar" aria-hidden="true">
-						<span class="fill" style:width="{meter.fill * 100}%"></span>
-						{#if meter.mark !== null}
-							<span class="mark" data-testid="context-meter-mark" style:left="{meter.mark * 100}%"
-							></span>
-						{/if}
+						<Progress
+							value={shown}
+							toneAt={{ warn: 70, danger: 90 }}
+							markers={meter.mark === null ? [] : [{ at: meter.mark * 100, tone: 'warn' }]}
+							shrink={false}
+							style="width:4rem"
+						/>
 					</span>
 				{/if}
-			</span>
-		{/snippet}
-		{#snippet children({ close })}
-			<div class="menu" data-testid="context-meter-menu">
+				<Icon name={open ? 'chevron-up' : 'chevron-down'} size={12} />
+			</button>
+		</div>
+		{#if open}
+			<div class="menu" id={menuId} data-testid="context-meter-menu">
 				<Text size="xs" tone="faint" as="div">{title}</Text>
 				<Text size="sm" weight="semibold" as="div">{m.autofollowup_session_title()}</Text>
 				<AutoFollowupOverrideFields
@@ -81,46 +92,50 @@
 					windowKnown={(session.context_window ?? null) !== null}
 				/>
 				<div class="actions">
-					<Button
-						size="sm"
-						variant="primary"
-						disabled={saving || archived}
-						onclick={() => void apply(close)}>{m.common_apply()}</Button
+					<Button size="sm" variant="primary" disabled={saving || archived} onclick={() => void apply()}
+						>{m.common_apply()}</Button
 					>
 				</div>
 			</div>
-		{/snippet}
-	</Popover>
+		{/if}
+	</div>
 {/if}
 
 <style>
+	.cm {
+		display: flex;
+		flex-direction: column;
+		gap: var(--sp-2);
+		min-width: 0;
+	}
+	.cm-row {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: var(--sp-3);
+		min-width: 0;
+	}
 	.meter {
 		display: inline-flex;
 		align-items: center;
 		gap: var(--sp-1);
+		min-width: 0;
+		padding: var(--sp-0-5) var(--sp-1);
+		border: 0;
+		border-radius: var(--r-sm);
+		background: none;
+		color: var(--text-muted);
+		font: inherit;
 		white-space: nowrap;
+		cursor: pointer;
+	}
+	.meter:hover,
+	.meter[aria-expanded='true'] {
+		background: var(--bg-elevated-2);
 	}
 	.bar {
-		position: relative;
-		display: inline-block;
-		width: 2.5rem;
-		height: 4px;
-		border-radius: 2px;
-		background: var(--border);
-	}
-	.fill {
-		position: absolute;
-		inset: 0 auto 0 0;
-		border-radius: 2px;
-		background: var(--text-faint);
-	}
-	.mark {
-		position: absolute;
-		top: -2px;
-		bottom: -2px;
-		width: 2px;
-		margin-left: -1px;
-		background: var(--warn);
+		display: inline-flex;
+		align-items: center;
 	}
 	.menu {
 		display: flex;

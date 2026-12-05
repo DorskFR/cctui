@@ -66,8 +66,7 @@
 </script>
 
 <div class="page">
-	<PageHead title={m.bookmarks_title()} />
-	<Text size="sm" tone="faint">{m.bookmarks_subtitle()}</Text>
+	<PageHead title={m.bookmarks_title()} info={m.bookmarks_subtitle()} />
 
 	<Input
 		icon="search"
@@ -115,10 +114,11 @@
 
 <ConfirmModal
 	open={deleting !== null}
-	tone="warn"
+	tone="danger"
 	title={m.bookmarks_delete()}
 	message={m.bookmarks_delete_confirm()}
 	confirmLabel={m.bookmarks_delete()}
+	cancelLabel={m.common_cancel()}
 	onconfirm={confirmDelete}
 	oncancel={() => (deleting = null)}
 />
@@ -128,10 +128,6 @@
 		display: flex;
 		flex-direction: column;
 		gap: var(--sp-3);
-		padding: var(--sp-4);
-		max-width: 60rem;
-		width: 100%;
-		margin: 0 auto;
 	}
 	.cards {
 		display: flex;

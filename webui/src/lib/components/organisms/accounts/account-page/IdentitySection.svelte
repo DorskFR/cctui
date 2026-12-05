@@ -4,12 +4,17 @@
 	import { useAccountActions, type OAuthAccount, type UpdateAccount } from '#lib/queries/index.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { hasFeature } from '#lib/features.svelte.ts';
-	import AccountAvatar from '#lib/components/molecules/AccountAvatar.svelte';
 	import { isValidAccountEmoji } from '#lib/components/molecules/avatar.ts';
+	import SaveBar from '#lib/components/molecules/SaveBar.svelte';
 	import { Button, Card, EmojiPicker, Field, Input, Text } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
 
-	let { account, owner = null }: { account: OAuthAccount; owner?: string | null } = $props();
+	let {
+		account,
+		owner = null,
+		owned = false,
+		dirty = $bindable(false)
+	}: { account: OAuthAccount; owner?: string | null; owned?: boolean; dirty?: boolean } = $props();
 
 	const actions = useAccountActions();
 	// Seeded once: a refetch must not overwrite what the operator is typing.
@@ -25,11 +30,21 @@
 	const weightValue = $derived(Number.parseFloat(weight));
 	const weightOk = $derived(Number.isFinite(weightValue) && weightValue > 0);
 	const weightChanged = $derived(weightOk && weightValue !== (account.pool_weight ?? 1));
-	const dirty = $derived(
+	const changed = $derived(
 		name !== account.name || emoji !== (account.emoji ?? '') || weightChanged
 	);
+	$effect(() => {
+		dirty = changed;
+	});
+
+	function discard() {
+		name = account.name;
+		emoji = account.emoji ?? '';
+		weight = String(account.pool_weight ?? 1);
+	}
 
 	async function save() {
+		if (!owned) return;
 		if (!name.trim()) {
 			toasts.error(m.accounts_err_name_required());
 			return;
@@ -53,66 +68,77 @@
 </script>
 
 <Card title={m.account_section_identity()} subtitle={m.account_section_identity_help()}>
-	{#snippet actions()}
-		<Button size="sm" variant="primary" disabled={!dirty || saving} onclick={save}>
-			{m.common_save()}
-		</Button>
-	{/snippet}
-
 	<div class="body">
-		<Field label={m.accounts_field_name()}>
-			<Input bind:value={name} placeholder={m.accounts_field_name_placeholder()} />
-		</Field>
+		{#if owned}
+			<Field label={m.accounts_field_name()}>
+				<Input bind:value={name} placeholder={m.accounts_field_name_placeholder()} />
+			</Field>
 
-		<Field label={m.account_emoji_label()}>
-			<div class="emoji">
-				<AccountAvatar {emoji} {name} id={account.id} size={24} />
-				<EmojiPicker
-					value={emoji}
-					onselect={(v) => (emoji = v)}
-					label={m.emoji_picker_open()}
-					searchLabel={m.emoji_picker_search()}
-					emptyLabel={m.emoji_picker_empty()}
-				/>
-				<Input
-					bind:value={emoji}
-					placeholder={m.account_emoji_placeholder()}
-					maxlength={16}
-					aria-label={m.account_emoji_label()}
-					style="max-width: 8rem"
-				/>
-				<Button control onclick={() => (emoji = '')} disabled={!emoji}>
-					{m.account_emoji_clear()}
-				</Button>
-			</div>
-			{#if !emojiOk}
-				<Text tone="danger" size="xs">{m.account_emoji_invalid()}</Text>
-			{:else}
-				<Text tone="faint" size="xs">{m.account_emoji_hint()}</Text>
+			<Field label={m.account_emoji_label()}>
+				<div class="emoji">
+					<EmojiPicker
+						value={emoji}
+						onselect={(v) => (emoji = v)}
+						label={m.emoji_picker_open()}
+						searchLabel={m.emoji_picker_search()}
+						emptyLabel={m.emoji_picker_empty()}
+					/>
+					{#if emoji}
+						<Button size="sm" variant="ghost" onclick={() => (emoji = '')}>
+							{m.account_emoji_clear()}
+						</Button>
+					{/if}
+				</div>
+				{#if !emojiOk}
+					<Text tone="danger" size="xs">{m.account_emoji_invalid()}</Text>
+				{:else}
+					<Text tone="faint" size="xs">{m.account_emoji_hint()}</Text>
+				{/if}
+			</Field>
+
+			{#if hasFeature('account_sharing')}
+				<Field label={m.accounts_field_pool_weight()} hint={m.accounts_field_pool_weight_help()}>
+					<Input
+						type="number"
+						min="0.1"
+						step="0.1"
+						width="6rem"
+						bind:value={weight}
+						aria-label={m.accounts_field_pool_weight()}
+					/>
+				</Field>
 			{/if}
-		</Field>
 
-		{#if hasFeature('account_sharing')}
-			<Field label={m.accounts_field_pool_weight()} hint={m.accounts_field_pool_weight_help()}>
-				<Input
-					type="number"
-					min="0.1"
-					step="0.1"
-					mono
-					width="6rem"
-					bind:value={weight}
-					aria-label={m.accounts_field_pool_weight()}
-				/>
-			</Field>
-		{/if}
+			{#if owner}
+				<Field label={m.accounts_field_owner()}>
+					<Text as="div" size="sm">{owner}</Text>
+				</Field>
+			{/if}
 
-		{#if owner}
-			<Field label={m.accounts_field_owner()}>
-				<Text as="div" size="sm">{owner}</Text>
+		{:else}
+			<Field label={m.accounts_field_name()}>
+				<Text as="div" size="sm" data-journey="identity-name">{account.name}</Text>
 			</Field>
+			<Field label={m.account_emoji_label()}>
+				<Text as="div" size="sm">{account.emoji || m.common_none()}</Text>
+			</Field>
+			{#if hasFeature('account_sharing')}
+				<Field label={m.accounts_field_pool_weight()}>
+					<Text as="div" size="sm">{account.pool_weight ?? 1}</Text>
+				</Field>
+			{/if}
+			{#if owner}
+				<Field label={m.accounts_field_owner()}>
+					<Text as="div" size="sm">{owner}</Text>
+				</Field>
+			{/if}
 		{/if}
 	</div>
 </Card>
+
+{#if owned}
+	<SaveBar dirty={changed} {saving} invalid={!name.trim() || !emojiOk} onsave={save} ondiscard={discard} />
+{/if}
 
 <style>
 	.body {

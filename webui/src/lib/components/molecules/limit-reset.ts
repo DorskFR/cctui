@@ -1,6 +1,8 @@
 import { formatTimestamp } from '@dorsk/tsumikit';
-import type { LimitResetEntry, LimitResetStatus } from '#lib/queries/index.ts';
+import type { AccountUsageEntry, LimitResetEntry, LimitResetStatus } from '#lib/queries/index.ts';
 import { m } from '#lib/paraglide/messages.js';
+import { providerHref } from '#lib/components/organisms/accounts/account-page/account-nav.logic.ts';
+import { countdown } from './usage-battery.logic.ts';
 
 /** Button label: the Codex credit's title or the Claude grant's label when there
  *  is one, else the generic verb. */
@@ -107,3 +109,118 @@ export function limitResetTooltip(
 	if (lines.length === 0) return status ? limitResetLabel(status) : '';
 	return lines.join('\n');
 }
+
+const DAY_MS = 86_400_000;
+const AT_WALL = 'juniper_tide';
+
+export type ResetUrgency = 'none' | 'soon' | 'imminent';
+
+/** The claimable resets of one or more usage rows, as the chip shows them. */
+export interface ResetSummary {
+	/** Claims held: one per entry, or a grant's `resets_left`. */
+	count: number;
+	/** The reset the chip names: the soonest to expire, else the first. */
+	entry: LimitResetEntry;
+	accountId: string;
+	providerId: string;
+	msLeft: number | null;
+	urgency: ResetUrgency;
+}
+
+export function resetUrgency(msLeft: number | null, warnDays: number): ResetUrgency {
+	if (msLeft === null || msLeft <= 0) return 'none';
+	if (msLeft <= DAY_MS) return 'imminent';
+	return msLeft <= warnDays * DAY_MS ? 'soon' : 'none';
+}
+
+const expiryAt = (e: LimitResetEntry): number | null => {
+	const at = e.expires_at ? Date.parse(e.expires_at) : Number.NaN;
+	return Number.isFinite(at) ? at : null;
+};
+
+/** How close one entry is to expiring; the at-wall program never expires. */
+export function entryUrgency(e: LimitResetEntry, now: number, warnDays: number): ResetUrgency {
+	if (e.id === AT_WALL) return 'none';
+	const at = expiryAt(e);
+	return resetUrgency(at === null ? null : at - now, warnDays);
+}
+
+/** Null when the rows hold nothing to claim. The at-wall program recurs rather
+ *  than expires, so it is not counted; an already expired entry is gone. */
+export function resetSummary(
+	rows: AccountUsageEntry[],
+	now: number,
+	warnDays: number
+): ResetSummary | null {
+	let count = 0;
+	let best: { row: AccountUsageEntry; entry: LimitResetEntry; at: number | null } | null = null;
+	for (const row of rows) {
+		for (const entry of row.limit_resets ?? []) {
+			if (entry.id === AT_WALL) continue;
+			const at = expiryAt(entry);
+			if (at !== null && at <= now) continue;
+			count += Math.max(1, entry.resets_left ?? 1);
+			if (!best || (at !== null && (best.at === null || at < best.at))) best = { row, entry, at };
+		}
+	}
+	if (!best) return null;
+	const msLeft = best.at === null ? null : best.at - now;
+	return {
+		count,
+		entry: best.entry,
+		accountId: best.row.account,
+		providerId: best.row.account_id,
+		msLeft,
+		urgency: resetUrgency(msLeft, warnDays)
+	};
+}
+
+const RANK: Record<ResetUrgency, number> = { none: 0, soon: 1, imminent: 2 };
+
+/** The most pressing expiry across every account's usage rows. */
+export function worstResetUrgency(
+	rows: AccountUsageEntry[] | null | undefined,
+	now: number,
+	warnDays: number
+): ResetUrgency {
+	let worst: ResetUrgency = 'none';
+	for (const r of rows ?? []) {
+		const u = resetSummary([r], now, warnDays)?.urgency ?? 'none';
+		if (RANK[u] > RANK[worst]) worst = u;
+	}
+	return worst;
+}
+
+function timeLeft(s: ResetSummary): string | null {
+	if (s.msLeft === null) return null;
+	return s.urgency === 'none' ? `${Math.round(s.msLeft / DAY_MS)}d` : countdown(s.msLeft);
+}
+
+/** Always names the soonest expiry: "2d" and "41d" must not read the same. */
+export function resetChipText(s: ResetSummary): string {
+	const head = m.reset_soon_count({ n: s.count });
+	const time = timeLeft(s);
+	return time === null ? head : `${head} · ${time}`;
+}
+
+export function resetChipTitle(s: ResetSummary): string {
+	const lines = [resetTitle(s.entry)];
+	const restores = resetRestores(s.entry);
+	if (restores) lines.push(m.sessions_limit_reset_clears({ windows: restores }));
+	const time = timeLeft(s);
+	if (time !== null) {
+		lines.push(
+			s.count > 1
+				? m.reset_soon_next_expires({ count: m.reset_soon_count({ n: s.count }), time })
+				: m.reset_soon_expires({ time })
+		);
+	}
+	const expiry = resetExpiry(s.entry);
+	if (expiry) lines.push(expiry);
+	if (s.entry.requires_limit) lines.push(m.sessions_limit_reset_requires_limit());
+	if (s.count > 1 && time === null) lines.push(m.reset_soon_count({ n: s.count }));
+	return lines.join('\n');
+}
+
+/** The provider's Limit resets page. */
+export const resetsHref = (s: ResetSummary): string => providerHref(s.accountId, s.providerId, 'resets');

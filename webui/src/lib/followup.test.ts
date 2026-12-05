@@ -9,6 +9,7 @@ import {
 	followupName,
 	followupPrefill,
 	followupPrompt,
+	followupStart,
 	launchFollowup,
 	migrateFollowupWhenCold,
 	nestsUnderParent,
@@ -16,6 +17,7 @@ import {
 	resolveFollowupWhenCold,
 	routeEnter,
 	showColdOffer,
+	takeFollowupFiles,
 	type FollowupWhenCold,
 	type PostFollowup
 } from './followup';
@@ -239,6 +241,30 @@ describe('followupPrefill', () => {
 		const custom = { ...session, name: 'deploy fix 2', metadata: { name_source: 'user' } } as SessionListItem;
 		expect(followupPrefill(custom, 'brief').name).toBe('deploy fix 3');
 	});
+	it('hands the staged files to the spawn form once, with their tokens in the prompt', () => {
+		const shot = new File(['png'], 'shot.png', { type: 'image/png' });
+		const notes = new File(['md'], 'notes.md');
+		const p = followupPrefill(session, 'brief', { instruction: '[shot.png] why?', files: [shot, notes] });
+		expect(p.prompt).toContain('[shot.png] why?');
+		expect(takeFollowupFiles('s1')).toEqual([shot, notes]);
+		expect(takeFollowupFiles('s1')).toEqual([]);
+	});
+
+	it('drops files an earlier prefill of the same session left unclaimed', () => {
+		followupPrefill(session, 'brief', { files: [new File(['x'], 'old.txt')] });
+		followupPrefill(session, 'brief', { instruction: 'no files now' });
+		expect(takeFollowupFiles('s1')).toEqual([]);
+	});
+});
+
+describe('followupStart', () => {
+	it('launches directly, staged files or not', () => {
+		expect(followupStart(false)).toBe('launch');
+	});
+
+	it('waits while attachments are still uploading or compressing', () => {
+		expect(followupStart(true)).toBe('blocked');
+	});
 });
 
 describe('followupName parses the parent name, not the thread', () => {
@@ -370,6 +396,12 @@ describe('launchFollowup', () => {
 			response({ state: 'failed', error: 'spawn refused' })
 		);
 		expect(refused).toEqual({ status: 'failed', error: 'spawn refused', instruction: 'keep me' });
+	});
+
+	it('a follow-up the server queued for an offline machine is queued, not failed', async () => {
+		const queued = response({ state: 'queued', queued_session_id: 'q-1' });
+		const out = await launchFollowup('src', 'keep me', 'cold', async () => queued);
+		expect(out).toEqual({ status: 'queued', followup: queued });
 	});
 
 	it('a 409 reports the follow-up in progress', async () => {

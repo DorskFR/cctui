@@ -18,7 +18,7 @@
 	import ConversationDrawer from '#lib/components/organisms/ConversationDrawer.svelte';
 	import ConversationDock from '#lib/components/organisms/ConversationDock.svelte';
 	import SpawnModal from '#lib/components/organisms/SpawnModal.svelte';
-	import { dockLayout } from '#lib/spawnDock.svelte.ts';
+	import { dockLayout, expandSpawnDock, spawnDockHold } from '#lib/spawnDock.svelte.ts';
 	import StatsDock from '#lib/components/organisms/statsdock/StatsDock.svelte';
 	import SessionControls from '#lib/components/organisms/SessionControls.svelte';
 	import { Callout, ConfirmModal } from '@dorsk/tsumikit';
@@ -50,6 +50,7 @@
 		withoutViewParam
 	} from './sessions.logic';
 	import { SessionsPage } from './sessionsPage.svelte';
+	import SharingConfirmModal from '#lib/components/organisms/spawn/SharingConfirmModal.svelte';
 
 	// Live buckets always show non-archived sessions; the archive is a separate
 	// paginated section below.
@@ -81,8 +82,6 @@
 		invalidateSessions,
 		refetchLive: () => qc.invalidateQueries({ queryKey: qk.sessions(false) }),
 		dockLayout,
-		clearUrlSession: () => replaceUrlSession(null),
-		confirm: (message) => confirm(message),
 		spawnSlot: {
 			currentKey: currentSpawnSlot,
 			read: readSpawnSlot,
@@ -179,11 +178,6 @@
 		mounted = true;
 	});
 
-	function replaceUrlSession(id: string | null) {
-		const href = sessionHrefFor(location.href, id);
-		if (href !== null) goto(href, { shallow: true, replace: true });
-	}
-
 	function syncUrlSession(id: string | null, quiet: boolean) {
 		const urlId = sessionIdFromLocation(location.pathname, new URLSearchParams(location.search));
 		const { fromList } = sessionNavState(untrack(() => page.state));
@@ -266,6 +260,27 @@
 		drafts.clear(LAST_DOCKED_SESSION);
 		sp.openSession = null;
 	};
+
+	const chatOpen = $derived(!!sp.liveOpen);
+	$effect(() => {
+		const open = chatOpen;
+		untrack(() => {
+			spawnDockHold.chat = open;
+			if (!open) spawnDockHold.expanded = false;
+		});
+	});
+	$effect(() => () => {
+		spawnDockHold.chat = false;
+		spawnDockHold.expanded = false;
+	});
+	// A form asked for (follow-up, new from script, draft edit) shows expanded.
+	let seenDockEpoch = untrack(() => sp.dockEpoch);
+	$effect(() => {
+		const epoch = sp.dockEpoch;
+		if (epoch === seenDockEpoch) return;
+		seenDockEpoch = epoch;
+		untrack(expandSpawnDock);
+	});
 
 	// live status changes from the websocket → refetch the list
 	$effect(() => {
@@ -405,7 +420,9 @@
 			bind:this={sp.spawnModal}
 			docked={sp.dockSide}
 			stacked={sp.docks.stacked}
-			dockWidth={sp.docks[sp.dockSide] ?? undefined}
+			dockWidth={sp.docks.spawnWidth ?? undefined}
+			dockMinified={sp.docks.spawnMinified}
+			dockOffset={sp.docks.spawnOffset}
 			prefill={sp.spawnPrefill}
 			onclose={() => {
 				sp.spawnPrefill = null;
@@ -443,6 +460,20 @@
 	/>
 {/if}
 
-{#if sp.docks.stats && sp.docks[sp.docks.stats]}
-	<StatsDock side={sp.docks.stats} stacked={sp.docks.stacked} width={sp.docks[sp.docks.stats] ?? ''} />
+{#if sp.discardPending}
+	<ConfirmModal
+		open
+		tone="danger"
+		title={m.sessions_confirm_discard_draft()}
+		message={m.sessions_confirm_discard_draft_body({ name: displayNameOf(sp.discardPending) })}
+		confirmLabel={m.sessions_discard()}
+		onconfirm={sp.confirmDiscard}
+		oncancel={sp.cancelDiscard}
+	/>
+{/if}
+
+<SharingConfirmModal answer={sp.sharing.answer} />
+
+{#if sp.docks.stats && sp.docks.statsWidth}
+	<StatsDock side={sp.docks.stats} stacked={sp.docks.stacked} width={sp.docks.statsWidth ?? ''} />
 {/if}

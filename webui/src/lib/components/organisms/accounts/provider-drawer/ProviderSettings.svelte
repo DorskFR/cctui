@@ -12,7 +12,8 @@
 	} from '#lib/queries/index.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
-	import { Button, MasterDetail, NavItem, Text } from '@dorsk/tsumikit';
+	import { MasterDetail, NavItem, Text } from '@dorsk/tsumikit';
+	import SaveBar from '#lib/components/molecules/SaveBar.svelte';
 	import UsageNoticesEditor from '#lib/components/molecules/UsageNoticesEditor.svelte';
 	import AutoLimitResetEditor from '#lib/components/molecules/AutoLimitResetEditor.svelte';
 	import FireworksProviderEditor from '#lib/components/organisms/FireworksProviderEditor.svelte';
@@ -32,7 +33,9 @@
 		provider,
 		accounts = [],
 		initialPage,
-		onmoved
+		onmoved,
+		onpage,
+		stays
 	}: {
 		account: OAuthAccount;
 		provider: AccountProvider;
@@ -41,6 +44,8 @@
 		/** Deep-link target; ignored when this provider has no such page. */
 		initialPage?: PageId;
 		onmoved: () => void;
+		onpage?: (page: PageId) => void;
+		stays?: (to: URL) => boolean;
 	} = $props();
 
 	let p = $state.raw(untrack(() => provider));
@@ -80,7 +85,7 @@
 	const blockedKeys = $derived(new Set(catalog.data?.blocked ?? []));
 	const catalogLoading = $derived(edit.hasCatalog && !catalog.data && !catalog.error);
 	const catalogFailed = $derived(edit.hasCatalog && !!catalog.error);
-	const changes = $derived(edit.changes(groupsOn(edit.page)));
+	const changes = $derived(pages.reduce((n, id) => n + edit.changes(groupsOn(id), id), 0));
 
 	const LABELS: Record<PageId, () => string> = {
 		aliases: m.provider_page_aliases,
@@ -135,13 +140,17 @@
 		}
 	}
 
+	let saving = $state(false);
 	async function save() {
+		saving = true;
 		try {
 			p = await actions.updateProvider(account.id, p.id, edit.body());
 			edit = seed(p, edit.page);
 			toasts.ok(m.accounts_provider_updated());
 		} catch (e) {
 			toasts.error(errMessage(e));
+		} finally {
+			saving = false;
 		}
 	}
 
@@ -167,6 +176,7 @@
 						onclick={() => {
 							edit.page = id;
 							picked = true;
+							onpage?.(id);
 						}}
 					/>
 				{/each}
@@ -238,14 +248,7 @@
 		{/snippet}
 	</MasterDetail>
 
-	<div class="foot">
-		<Text as="span" size="xs" tone="faint">
-			{changes === 0 ? m.provider_drawer_no_changes() : m.provider_drawer_changes({ n: changes })}
-		</Text>
-		<span class="spacer"></span>
-		<Button size="sm" onclick={discard}>{m.common_reset()}</Button>
-		<Button size="sm" variant="primary" onclick={save}>{m.common_save()}</Button>
-	</div>
+	<SaveBar dirty={changes > 0} {changes} {saving} onsave={save} ondiscard={discard} {stays} />
 </div>
 
 <style>
@@ -261,16 +264,5 @@
 	}
 	.pane {
 		container-type: inline-size;
-	}
-	.foot {
-		display: flex;
-		align-items: center;
-		flex-wrap: wrap;
-		gap: var(--sp-2);
-		padding-top: var(--sp-3);
-		border-top: 1px solid var(--border);
-	}
-	.spacer {
-		flex: 1;
 	}
 </style>

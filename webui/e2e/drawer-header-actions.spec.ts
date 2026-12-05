@@ -2,37 +2,35 @@ import { expect, test, type Page } from '@playwright/test';
 import { NARROW, WIDE, openDrawer, rects } from './drawer-header.helpers';
 
 const trailing = (page: Page) =>
-	page.locator(
-		'[data-journey="header"] .dbar [data-tsu="Toolbar"] > button, [data-journey="header"] .dbar [data-tsu="Toolbar"] > [data-tsu="Popover"]'
-	);
+	page.locator('[data-journey="header"] .dbar [data-tsu="Toolbar"] > button:not(:has([data-testid="provider-pill"]))');
+const rowControls = (page: Page) =>
+	page.locator('[data-journey="header"] .dbar [data-tsu="Toolbar"] > button');
 
 for (const viewport of [WIDE, NARROW]) {
 	const w = viewport.width;
+	// Back, Stop and ⋯; the provider pill rides the same row.
+	const minControls = 3;
 
 	test(`${w}px: every trailing header control shares one height and top y`, async ({
 		page
 	}) => {
 		await openDrawer(page, viewport);
 
-		const controls = await rects(trailing(page));
-		expect(controls.length).toBeGreaterThan(2);
+		const controls = await rects(rowControls(page));
+		expect(controls.length).toBeGreaterThanOrEqual(minControls + 1);
 		for (const c of controls) console.log('control', c.label, JSON.stringify(c));
 
 		expect([...new Set(controls.map((c) => Math.round(c.height)))]).toHaveLength(1);
 		expect([...new Set(controls.map((c) => Math.round(c.y)))]).toHaveLength(1);
 	});
 
-	// `chip` and `box` disagreed in the kit: a chip action took its width from
-	// `--box-lg` and its height from `--btn-box`, so archive/stop/rename/search
-	// rendered 40x36 next to 36x36 popover triggers. Height and y alone did not
-	// catch it.
 	test(`${w}px: every trailing header control is square and the same width`, async ({
 		page
 	}) => {
 		await openDrawer(page, viewport);
 
 		const controls = await rects(trailing(page));
-		expect(controls.length).toBeGreaterThan(2);
+		expect(controls.length).toBeGreaterThanOrEqual(minControls);
 		for (const c of controls) console.log('control', c.label, JSON.stringify(c));
 
 		expect([...new Set(controls.map((c) => Math.round(c.width)))]).toHaveLength(1);
@@ -50,7 +48,7 @@ for (const viewport of [WIDE, NARROW]) {
 			JSON.stringify({
 				bar: await bar.boundingBox(),
 				overflow: await bar.evaluate((el) => el.scrollWidth - el.clientWidth),
-				controls: await rects(trailing(page))
+				controls: await rects(rowControls(page))
 			});
 		let previous = '';
 		await expect
@@ -85,4 +83,56 @@ test('the ⋯ menu is one button, so its tooltip cannot land on a sibling', asyn
 	await expect(trigger).toHaveCount(1);
 	expect(await trigger.evaluate((el) => el.tagName)).toBe('BUTTON');
 	expect(await trigger.locator('button').count()).toBe(0);
+});
+
+for (const viewport of [WIDE, NARROW]) {
+	test(`Archive stays inline next to Stop at ${viewport.width}px`, async ({ page }) => {
+		await openDrawer(page, viewport);
+		const header = page.locator('[data-journey="header"]');
+		const stop = header.locator('[data-journey="stop"]');
+		const archive = header.getByRole('button', { name: 'Archive' });
+		await expect(archive).toBeVisible();
+		const [s, a] = [await stop.boundingBox(), await archive.boundingBox()];
+		expect(a!.x).toBeGreaterThan(s!.x);
+		expect(a!.x + a!.width).toBeLessThanOrEqual(viewport.width);
+	});
+}
+
+test('an idle drawer keeps Stop and Archive inline, Archive also in ⋯, and renames from the title', async ({ page }) => {
+	await openDrawer(page, WIDE);
+	const header = page.locator('[data-journey="header"]');
+	await expect(header.locator('[data-journey="stop"]')).toBeVisible();
+	await expect(header.getByRole('button', { name: 'Archive' })).toBeVisible();
+	await header.locator('[data-journey="actions"]').click();
+	await expect(page.getByRole('menuitem', { name: 'Archive' })).toBeVisible();
+	await page.keyboard.press('Escape');
+	await expect(page.getByRole('menuitem', { name: 'Archive' })).toBeHidden();
+	await expect(header.getByRole('button', { name: 'Rename' })).toHaveCount(0);
+	await header.locator('[data-journey="rename"]').click();
+	await expect(header.getByRole('textbox', { name: 'Session name' })).toBeVisible();
+});
+
+test('nothing covers the drawer: a point on Back hits Back, not the scrim', async ({ page }) => {
+	await openDrawer(page, WIDE);
+	const back = page.locator('[data-journey="header"]').getByRole('button', { name: 'Back' });
+	const box = (await back.boundingBox())!;
+	const hit = await page.evaluate(
+		([x, y]) => {
+			const el = document.elementFromPoint(x, y);
+			return { back: el?.closest('button')?.getAttribute('aria-label') ?? null, scrim: !!el?.closest('[data-tsu="Scrim"]') };
+		},
+		[box.x + box.width / 2, box.y + box.height / 2]
+	);
+	expect(hit).toEqual({ back: 'Back', scrim: false });
+});
+
+test('Stop turns its own square while the interrupt is in flight', async ({ page }) => {
+	await openDrawer(page, WIDE);
+	await page.route('**/api/v1/sessions/*/interrupt', () => {});
+	const stop = page.locator('[data-journey="stop"]');
+	await stop.click();
+	await expect(stop.locator('svg.spin')).toHaveCount(1);
+	await expect(stop.locator('svg')).toHaveCount(1);
+	await expect(stop.locator('.btn-spinner')).toHaveCount(0);
+	expect(await stop.locator('svg').evaluate((el) => getComputedStyle(el).animationName)).not.toBe('none');
 });

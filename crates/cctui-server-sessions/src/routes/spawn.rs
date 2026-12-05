@@ -10,6 +10,7 @@
 //!   * Caller without the `dispatch` scope → 403.
 //!   * Machine neither owned by the caller nor shared to them with `spawn` → 403.
 //!   * Unknown machine → 404.
+//!   * A personal-entitlement harness on another user's machine, unconfirmed → 428.
 //!
 //! Mapping the returned `command_id` to the eventual `session_id` is the
 //! client's job: it watches `/sessions` (or the TUI WS) for a new live
@@ -39,6 +40,8 @@ use crate::registry::MachineCommand;
 use crate::store::sessions::SessionRowStatus;
 use crate::uploads::parse_upload_multipart;
 
+pub mod sharing;
+
 /// `POST /api/v1/sessions/spawn` — `multipart/form-data`.
 ///
 /// Parts:
@@ -54,6 +57,7 @@ use crate::uploads::parse_upload_multipart;
 pub async fn spawn_session<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
+    headers: axum::http::HeaderMap,
     multipart: Multipart,
 ) -> Result<(StatusCode, Json<SpawnResponse>), AppError> {
     let parsed = parse_upload_multipart(multipart, state.cached_upload_caps())
@@ -75,6 +79,11 @@ pub async fn spawn_session<S: SessionsContext>(
     if req.save_draft {
         return save_draft(&state, &ctx, &req, &parsed.raw).await;
     }
+    let confirmed_machine =
+        headers.get(sharing::SHARING_CONFIRM_HEADER).and_then(|v| v.to_str().ok());
+    sharing::confirm(&state, &ctx, &req, confirmed_machine)
+        .await
+        .map_err(|(code, Json(e))| AppError::new(code, e.error))?;
 
     let queueable = (req.clone(), copy_uploads(&parsed.raw));
     let failure = match try_dispatch_spawn(&state, &ctx, req, uploads, parsed.raw).await {
@@ -92,7 +101,7 @@ pub async fn spawn_session<S: SessionsContext>(
     })
 }
 
-fn copy_uploads(raw: &[crate::uploads::RawUpload]) -> Vec<crate::uploads::RawUpload> {
+pub fn copy_uploads(raw: &[crate::uploads::RawUpload]) -> Vec<crate::uploads::RawUpload> {
     raw.iter()
         .map(|u| crate::uploads::RawUpload {
             name: u.name.clone(),
@@ -158,6 +167,17 @@ pub async fn queue_spawn<S: SessionsContext>(
 ) -> Result<(StatusCode, Json<SpawnResponse>), AppError> {
     let queued_id =
         store_spawn_row(state, req, target.machine_uuid, uploads, SessionRowStatus::Queued).await?;
+    enqueue_spawn(state, ctx, target, req, queued_id).await
+}
+
+/// Put a stored `queued` row in its inbox lane.
+pub async fn enqueue_spawn<S: SessionsContext>(
+    state: &S,
+    ctx: &AuthContext,
+    target: QueueTarget,
+    req: &SpawnRequest,
+    queued_id: Uuid,
+) -> Result<(StatusCode, Json<SpawnResponse>), AppError> {
     let key = queued_id.to_string();
     crate::inbox::queued::enqueue(state.pool(), target.owner, ctx.user_id, &key).await?;
     tracing::info!(machine = %req.machine_id, queued = %key, "spawn queued until the daemon is back");
@@ -284,6 +304,8 @@ pub async fn validate_spawn<S: SessionsContext>(
     refuse_missing_cwd(state, machine_uuid, &req.working_dir).await?;
 
     let adapter_id = state.spawn_adapter_on(machine_uuid, req.adapter_id.as_deref()).await?;
+    sharing::refuse_unconfirmed(state.pool(), ctx.user_id, machine_uuid, owner, &adapter_id)
+        .await?;
     let (pre_session_id, token_key) = spawn_ids(&adapter_id, command_id);
     let token_session_id = token_key.to_string();
     // Every intent is written before this returns: a fast daemon's
@@ -609,6 +631,12 @@ async fn execute_spawn<S: SessionsContext>(
         hook_policy: None,
     };
     state.persist_spawn_capability(machine_uuid, req, permission_mode, &token_session_id).await;
+    if let Err(e) =
+        crate::store::tokens::record_spawn_cwd(state.pool(), &token_session_id, &req.working_dir)
+            .await
+    {
+        tracing::warn!(session = %token_session_id, "recording the spawn cwd: {e}");
+    }
     let launched = state
         .launch_durable(
             acting_user_id,
@@ -960,22 +988,40 @@ pub async fn launch_draft<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
     Path(session_id): Path<String>,
+    headers: axum::http::HeaderMap,
     Json(launch): Json<LaunchRequest>,
 ) -> Result<(StatusCode, Json<SpawnResponse>), AppError> {
-    launch_stored_draft(&state, &ctx, &session_id, launch.env).await
+    let confirmed_machine =
+        headers.get(sharing::SHARING_CONFIRM_HEADER).and_then(|v| v.to_str().ok());
+    launch_draft_confirmed(&state, &ctx, &session_id, launch.env, confirmed_machine).await
 }
 
 /// Shared with the scheduled-launch sweep: a due draft must go out through the
 /// same path as a hand-launched one.
-#[tracing::instrument(skip_all, fields(session_id = %session_id))]
 pub async fn launch_stored_draft<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
     session_id: &str,
     env: std::collections::BTreeMap<String, String>,
 ) -> Result<(StatusCode, Json<SpawnResponse>), AppError> {
+    launch_draft_confirmed(state, ctx, session_id, env, None).await
+}
+
+/// [`launch_stored_draft`], recording the sharing confirmation
+/// `confirmed_machine` carries first.
+#[tracing::instrument(skip_all, fields(session_id = %session_id))]
+pub async fn launch_draft_confirmed<S: SessionsContext>(
+    state: &S,
+    ctx: &AuthContext,
+    session_id: &str,
+    env: std::collections::BTreeMap<String, String>,
+    confirmed_machine: Option<&str>,
+) -> Result<(StatusCode, Json<SpawnResponse>), AppError> {
     let (mut req, uploads, raw_uploads) =
         stored_spawn(state, session_id, SessionRowStatus::Draft).await?;
+    sharing::confirm(state, ctx, &req, confirmed_machine)
+        .await
+        .map_err(|(code, Json(e))| AppError::new(code, e.error))?;
     // Account gateway env is minted in dispatch.
     req.env = crate::sealed_env::overlay(std::mem::take(&mut req.env), env);
     req.save_draft = false;
@@ -1068,7 +1114,19 @@ pub async fn launch_queued<S: SessionsContext>(
 ) -> Result<SpawnResponse, SpawnFailure> {
     let (req, uploads, raw_uploads) =
         stored_spawn(state, session_id, SessionRowStatus::Queued).await?;
-    let (_, Json(launched)) = try_dispatch_spawn(state, ctx, req, uploads, raw_uploads).await?;
+    let followup =
+        crate::followup_op::dequeue(state.pool(), session_id).await.map_err(AppError::from)?;
+    let command_id = followup.as_ref().map_or_else(Uuid::new_v4, |op| op.command_id);
+    let dispatched = try_dispatch_spawn_as(state, ctx, req, uploads, raw_uploads, command_id).await;
+    if let Some(op) = &followup {
+        crate::followup_op::queued_dispatched(
+            state,
+            op.id,
+            dispatched.as_ref().ok().map(|d| &d.1.0),
+        )
+        .await;
+    }
+    let (_, Json(launched)) = dispatched?;
     let deleted = traced("DELETE FROM sessions WHERE id = $1 AND status = 'queued'", |sql| {
         sqlx::query(sql).bind(session_id).execute(state.pool())
     })
@@ -1234,6 +1292,7 @@ pub async fn cancel_draft_launch<S: SessionsContext>(
     Ok(StatusCode::NO_CONTENT)
 }
 
+const CANCELLED_FOLLOWUP: &str = "the queued follow-up was cancelled";
 const DISCARD_SQL: &str = "DELETE FROM sessions WHERE id = $1 AND status IN ('draft', 'queued')";
 
 /// `POST /api/v1/sessions/{id}/discard`. Delete a draft, or cancel a queued
@@ -1248,6 +1307,8 @@ pub async fn discard_draft<S: SessionsContext>(
     if res.rows_affected() == 0 {
         return Err(AppError::new(StatusCode::NOT_FOUND, "draft not found"));
     }
+    crate::followup_op::fail_queued(&state, std::slice::from_ref(&session_id), CANCELLED_FOLLOWUP)
+        .await?;
     tracing::info!(draft = %session_id, "draft discarded");
     Ok(StatusCode::NO_CONTENT)
 }

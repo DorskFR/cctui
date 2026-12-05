@@ -35,6 +35,7 @@ fn refuse(r: Refusal) -> AppError {
 
 /// Authenticate the machine key, then authorize `caller → target`, recording
 /// every refusal with both session ids.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "authorized", caller_session_id = %caller_id, target_session_id = %target_id))]
 async fn authorized(
     state: &impl ExtrasContext,
     headers: &axum::http::HeaderMap,
@@ -68,6 +69,7 @@ pub use cctui_server_kernel::peer_session::envelope;
 /// The row has no `turn_id`, so `stream_events_dedup_turn_idx` keys it on the
 /// payload hash alone; `audit_id` keeps a repeated identical action from
 /// colliding with the previous one.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "audit", session_id = %session_id))]
 pub async fn audit(pool: &sqlx::PgPool, session_id: &str, text: &str) {
     let payload = json!({
         "role": "system_marker",
@@ -95,6 +97,7 @@ pub use cctui_server_kernel::peer_session::Delivery;
 /// so this is transport-agnostic. A session mid-turn is not special-cased:
 /// it receives the turn exactly as it would a message the human sent while it was
 /// working.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "deliver", session_id = %target_id))]
 pub async fn deliver(
     state: &impl ExtrasContext,
     target_id: &str,
@@ -113,6 +116,7 @@ pub async fn deliver(
 
 /// The caller's own session, owned by the machine key's user. Anything else is
 /// the uniform [`Refusal::Unknown`].
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "own_caller", session_id = %session_id))]
 async fn own_caller(
     state: &impl ExtrasContext,
     headers: &axum::http::HeaderMap,
@@ -130,6 +134,7 @@ async fn own_caller(
 
 /// The cctuiverse link `target` names, iff it is bound to the caller. A
 /// malformed id, another session's link and no link at all are the same 404.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "remote_link", session_id = %session_id))]
 async fn remote_link(
     state: &impl ExtrasContext,
     headers: &axum::http::HeaderMap,
@@ -147,6 +152,7 @@ async fn remote_link(
 
 /// Hostname of each link's peer URL, the only thing a roster says about where a
 /// remote peer lives.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "remote_hosts", link_count = link_ids.len()))]
 pub async fn remote_hosts(
     pool: &sqlx::PgPool,
     link_ids: &[uuid::Uuid],
@@ -167,6 +173,7 @@ fn host_of(url: &str) -> Option<String> {
 }
 
 /// One roster entry per cctuiverse link of `session_id`.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "remote_peers", session_id = %session_id))]
 async fn remote_peers(
     pool: &sqlx::PgPool,
     session_id: &str,
@@ -191,6 +198,7 @@ async fn remote_peers(
 }
 
 /// `GET /api/v1/daemon/sessions/{id}/peers`.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "list_peers", session_id = %session_id))]
 pub async fn list_peers<S: ExtrasContext>(
     State(state): State<S>,
     headers: axum::http::HeaderMap,
@@ -215,6 +223,7 @@ pub async fn list_peers<S: ExtrasContext>(
 }
 
 /// `POST /api/v1/daemon/sessions/{id}/message-peer`.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "message_peer", session_id = %session_id))]
 pub async fn message_peer<S: ExtrasContext>(
     State(state): State<S>,
     headers: axum::http::HeaderMap,
@@ -311,6 +320,7 @@ fn admit_send(session_id: &str) -> Result<(), AppError> {
     ))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "message_remote", session_id = %session_id))]
 async fn message_remote(
     state: &impl ExtrasContext,
     headers: &axum::http::HeaderMap,
@@ -348,6 +358,7 @@ async fn message_remote(
     })))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "history_remote", session_id = %session_id))]
 async fn history_remote(
     state: &impl ExtrasContext,
     headers: &axum::http::HeaderMap,
@@ -446,6 +457,7 @@ fn parse_roles(raw: Option<&str>) -> Vec<String> {
 ///
 /// Reads `stream_events` from Postgres only, so it works for an archived session
 /// and for one whose machine no longer exists.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "peer_conversation", session_id = %session_id))]
 pub async fn peer_conversation<S: ExtrasContext>(
     State(state): State<S>,
     headers: axum::http::HeaderMap,
@@ -542,6 +554,7 @@ pub async fn peer_conversation<S: ExtrasContext>(
 
 /// `thread=1`: the target's follow-up line, user and assistant turns unless
 /// `roles` says otherwise. Earlier generations must belong to the caller's owner.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "thread_history", owner = ?owner, session_id = %target.id))]
 pub async fn thread_history(
     state: &impl ExtrasContext,
     owner: Option<uuid::Uuid>,

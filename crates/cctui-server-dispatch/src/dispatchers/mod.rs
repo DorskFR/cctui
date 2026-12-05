@@ -40,6 +40,10 @@ pub enum DispatchError {
     InvalidIntent(String),
     #[error("backend error: {0}")]
     Backend(String),
+    /// The dispatcher received the dispatch but its reply never came: the
+    /// worker may or may not start.
+    #[error("dispatch outcome unknown: {0}")]
+    Unconfirmed(String),
     #[error("operation not supported by dispatcher: {0}")]
     Unsupported(String),
 }
@@ -65,6 +69,16 @@ pub trait Dispatcher: Send + Sync {
 
     /// The returned handle is opaque and persisted beside the session row.
     async fn dispatch(&self, spec: &DispatchSpec<'_>) -> Result<DispatchHandle, DispatchError>;
+
+    /// [`Self::dispatch`] sent under `request_id`, the key a late or replayed
+    /// reply is reconciled by.
+    async fn dispatch_tracked(
+        &self,
+        spec: &DispatchSpec<'_>,
+        _request_id: uuid::Uuid,
+    ) -> Result<DispatchHandle, DispatchError> {
+        self.dispatch(spec).await
+    }
 
     #[allow(dead_code)]
     async fn status(&self, handle: &str) -> Result<HandleStatus, DispatchError> {

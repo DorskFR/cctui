@@ -65,9 +65,9 @@ async function relayAllowed(cfg: OtelConfig): Promise<boolean> {
 }
 
 async function start(cfg: OtelConfig) {
-	const [api, web, core, resources, exporter, instrumentation, fetchInstr] = await Promise.all([
+	const [api, sdk, core, resources, exporter, instrumentation, fetchInstr] = await Promise.all([
 		import('@opentelemetry/api'),
-		import('@opentelemetry/sdk-trace-web'),
+		import('@opentelemetry/sdk-trace'),
 		import('@opentelemetry/core'),
 		import('@opentelemetry/resources'),
 		import('./otelExporter'),
@@ -75,15 +75,17 @@ async function start(cfg: OtelConfig) {
 		import('@opentelemetry/instrumentation-fetch')
 	]);
 	const url = new URL(tracesUrl(cfg.endpoint), window.location.href).toString();
-	const provider = new web.WebTracerProvider({
+	const provider = new sdk.TracerProvider({
 		resource: resources.resourceFromAttributes({
 			'service.name': cfg.serviceName ?? 'cctui-webui',
 			'service.version': __CLIENT_VERSION__
 		}),
-		sampler: new web.ParentBasedSampler({ root: new web.TraceIdRatioBasedSampler(cfg.sampleRatio ?? 1) }),
-		spanProcessors: [new web.BatchSpanProcessor(new exporter.OtlpJsonExporter(url))]
+		sampler: new sdk.ParentBasedSampler({ root: new sdk.TraceIdRatioBasedSampler(cfg.sampleRatio ?? 1) }),
+		spanProcessors: [new sdk.BatchSpanProcessor({ exporter: new exporter.OtlpJsonExporter(url) })]
 	});
-	provider.register({ propagator: new core.W3CTraceContextPropagator() });
+	api.trace.setGlobalTracerProvider(provider);
+	api.propagation.setGlobalPropagator(new core.W3CTraceContextPropagator());
+	api.context.setGlobalContextManager(new sdk.StackContextManager().enable());
 	instrumentation.registerInstrumentations({
 		tracerProvider: provider,
 		instrumentations: [
@@ -96,6 +98,48 @@ async function start(cfg: OtelConfig) {
 		]
 	});
 	otel = { api, tracer: api.trace.getTracer('cctui-webui') };
+}
+
+export interface SpanHandle {
+	setAttributes(attrs: Attributes): void;
+	end(error?: string): void;
+}
+
+export function startSpan(name: string, attrs: Attributes = {}): SpanHandle | null {
+	if (!otel) return null;
+	const { api, tracer } = otel;
+	const span = tracer.startSpan(name, { attributes: attrs });
+	return {
+		setAttributes: (a) => void span.setAttributes(a),
+		end(error) {
+			if (error !== undefined) span.setStatus({ code: api.SpanStatusCode.ERROR, message: error });
+			span.end();
+		}
+	};
+}
+
+/** Spans a WebSocket send, active while `send` runs so its frame can carry the
+ *  span's `traceparent`; a frame parked for reconnect is not a failure. */
+export function traceSend(name: string, attrs: Attributes, send: () => boolean): boolean {
+	if (!otel) return send();
+	return otel.tracer.startActiveSpan(name, { attributes: attrs }, (span) => {
+		try {
+			const sent = send();
+			span.setAttribute('cctui.ws.sent', sent);
+			return sent;
+		} finally {
+			span.end();
+		}
+	});
+}
+
+/** The W3C `traceparent` of the active span, for frames fetch instrumentation
+ *  does not see; undefined with telemetry off or no active span. */
+export function activeTraceparent(): string | undefined {
+	if (!otel) return undefined;
+	const carrier: Record<string, string> = {};
+	otel.api.propagation.inject(otel.api.context.active(), carrier);
+	return carrier.traceparent;
 }
 
 /** Runs `fn` inside an active span so the fetches it issues become children.

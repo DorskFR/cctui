@@ -16,6 +16,11 @@ use crate::dispatch::{
 use crate::dispatch::{DispatchContext, DispatchResult, Forwarded};
 use crate::hooks::DispatchNotify;
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "dispatch", user_id = %ctx.user_id, dispatcher = %req.dispatcher),
+)]
 pub async fn dispatch<S: DispatchCore + DispatchContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -35,6 +40,11 @@ pub async fn dispatch<S: DispatchCore + DispatchContext>(
 /// Ownership scoping matches [`crate::dispatch::resolve_dispatcher`]: a user sees its
 /// own enrolled dispatchers; the admin token (`user_id` is `None`) sees ALL of
 /// them, so the picker offers everything an admin can actually dispatch to.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "list_dispatchers", user_id = %ctx.user_id),
+)]
 pub async fn list_dispatchers<S: DispatchCore>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -67,6 +77,11 @@ pub struct FailedDispatchesQuery {
 ///
 /// The ones
 /// the caller dismissed are left out unless `history` is set.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "list_failed_dispatches", user_id = %ctx.user_id),
+)]
 pub async fn list_failed_dispatches<S: DispatchCore>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -84,6 +99,15 @@ pub async fn list_failed_dispatches<S: DispatchCore>(
 
 /// `POST /api/v1/dispatch-records/{id}/dismiss` — hide a failed dispatch from
 /// the caller's list, on every device.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(
+        code.function.name = "dismiss_failed_dispatch",
+        user_id = %ctx.user_id,
+        session_id = %session_id,
+    ),
+)]
 pub async fn dismiss_failed_dispatch<S: DispatchCore + DispatchNotify>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -109,6 +133,11 @@ pub async fn dismiss_failed_dispatch<S: DispatchCore + DispatchNotify>(
 
 /// `POST /api/v1/dispatch-records/dismiss-all` — dismiss every failed
 /// dispatch the caller's list shows.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "dismiss_all_failed_dispatches", user_id = %ctx.user_id),
+)]
 pub async fn dismiss_all_failed_dispatches<S: DispatchCore + DispatchNotify>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -157,6 +186,11 @@ fn rerun_refusal(
 ///
 /// Only stored
 /// fields are re-sent: no secret env, no reply or notify callback.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "redispatch", user_id = %ctx.user_id, session_id = %session_id),
+)]
 pub async fn redispatch<S: DispatchCore + DispatchContext + DispatchNotify>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -207,6 +241,11 @@ pub async fn redispatch<S: DispatchCore + DispatchContext + DispatchNotify>(
 /// Delete the workload of a killed dispatched session no daemon took the kill
 /// for, so a worker that never started (a `Pending` pod) stops holding its
 /// slot. `true` once the dispatcher dropped it.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "cancel_dispatched_workload", session_id = %session_id),
+)]
 pub async fn cancel_dispatched_workload(
     state: &(impl DispatchCore + DispatchContext),
     session_id: &str,
@@ -253,6 +292,11 @@ pub async fn cancel_dispatched_workload(
 
 /// The dispatcher a handle was forwarded to, resolved the way the liveness
 /// sweep does: the owner's, else across owners for an admin dispatch.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "killed_sessions_dispatcher", owner = ?owner, dispatcher = name),
+)]
 async fn killed_sessions_dispatcher(
     state: &impl DispatchContext,
     owner: Option<uuid::Uuid>,
@@ -519,6 +563,30 @@ mod tests {
         assert!(refused.is_err());
         assert_eq!(uses(&pool, uid).await, 3);
         assert_eq!(crate::store::dispatch_policies::dispatches_today(&pool, uid).await.unwrap(), 3);
+        sqlx::query("DELETE FROM users WHERE id = $1").bind(uid).execute(&pool).await.ok();
+    }
+
+    /// A dispatch the dispatcher took but never answered may be running, so its
+    /// use stays counted against the caps.
+    #[tokio::test]
+    async fn an_unconfirmed_dispatch_keeps_its_reserved_use() {
+        let Some(url) = cctui_server_kernel::test_support::db_url("dispatch_policy_unconfirmed")
+        else {
+            return;
+        };
+        let pool = sqlx::PgPool::connect(&url).await.expect("connect");
+        let uid = seed_user(&pool).await;
+        let sid = uuid::Uuid::new_v4().to_string();
+        let rules = cctui_proto::api::admin::DispatchPolicyRules::default();
+        let unknown = super::forward_within_policy(&pool, Some((uid, &rules)), &sid, || async {
+            Err((
+                axum::http::StatusCode::GATEWAY_TIMEOUT,
+                axum::Json(cctui_proto::api::ApiError { error: "no reply".into() }),
+            ))
+        })
+        .await;
+        assert_eq!(unknown.unwrap_err().0, axum::http::StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(uses(&pool, uid).await, 1);
         sqlx::query("DELETE FROM users WHERE id = $1").bind(uid).execute(&pool).await.ok();
     }
 

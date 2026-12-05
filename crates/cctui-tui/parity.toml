@@ -413,7 +413,7 @@ reason = "creating an item means writing a body, scope and match filter: a form 
 id = "patch_context"
 # PATCH /context — List the caller's context items, create one, or edit the match of many at once.
 tui = "waived"
-reason = "a bulk match edit picks many items and machines at once: the webui multi-select owns it, not a keystroke"
+reason = "a bulk edit (match, enforced, enabled, delete) picks many items and machines at once: the webui multi-select owns it, not a keystroke"
 
 [[route]]
 id = "get_context_resolve"
@@ -432,6 +432,36 @@ id = "delete_context_by_id"
 # DELETE /context/{id} — Edit or delete a context item.
 tui = "handled"
 module = "app/context_items.rs"
+
+[[route]]
+id = "get_context_by_id_revisions"
+# GET /context/{id}/revisions — The saved versions of a context item, newest first.
+tui = "waived"
+reason = "reading and restoring a revision (with its author) is a side-by-side diff: the webui context page owns it, the TUI list shows the current version"
+
+[[route]]
+id = "get_context_groups"
+# GET /context/groups — List the caller's machine groups, or create one.
+tui = "waived"
+reason = "machine groups are edited beside the coverage matrix in the webui; the TUI list renders an item's filter as the server summarised it"
+
+[[route]]
+id = "post_context_groups"
+# POST /context/groups — List the caller's machine groups, or create one.
+tui = "waived"
+reason = "creating a group means picking machines from a list: a form the webui context page owns, not a keystroke"
+
+[[route]]
+id = "patch_context_groups_by_id"
+# PATCH /context/groups/{id} — Rename a machine group, change its members, or delete it.
+tui = "waived"
+reason = "editing a group's members is a multi-select the webui context page owns, not a keystroke"
+
+[[route]]
+id = "delete_context_groups_by_id"
+# DELETE /context/groups/{id} — Rename a machine group, change its members, or delete it.
+tui = "waived"
+reason = "groups are managed in the webui context page, where the items still naming one are visible"
 
 [[route]]
 id = "post_context_by_id_pending_approve"
@@ -644,6 +674,12 @@ tui = "waived"
 reason = "administration, spawn drafts, profiles, bookmarks and dispatch live in the webui; the TUI keeps the operator loop"
 
 [[route]]
+id = "get_activity"
+# GET /activity — Inbox deliveries, dispatches, events and notifications merged newest first, filtered and keyset-paginated.
+tui = "waived"
+reason = "the activity log is a webui page; the TUI keeps the operator loop"
+
+[[route]]
 id = "get_harnesses"
 # GET /harnesses — The harness table: ids, families, capabilities and permission modes.
 tui = "waived"
@@ -808,6 +844,18 @@ reason = "WebAuthn passkeys need a browser authenticator"
 [[route]]
 id = "delete_passkeys_by_id"
 # DELETE /passkeys/{id} — Rename or revoke one of your passkeys.
+tui = "waived"
+reason = "WebAuthn passkeys need a browser authenticator"
+
+[[route]]
+id = "get_admin_users_by_id_passkeys"
+# GET /admin/users/{id}/passkeys — List a user's passkeys (admin).
+tui = "waived"
+reason = "WebAuthn passkeys need a browser authenticator"
+
+[[route]]
+id = "delete_admin_users_by_id_passkeys_by_passkey"
+# DELETE /admin/users/{id}/passkeys/{passkey} — Revoke a user's passkey and end the sessions it opened (admin).
 tui = "waived"
 reason = "WebAuthn passkeys need a browser authenticator"
 
@@ -1742,13 +1790,13 @@ reason = "the inbox is an automation ingress for n8n and webhooks; the TUI keeps
 
 [[route]]
 id = "get_inbox_events_by_id"
-# GET /inbox/events/{id} — Read one inbox event, or cancel it while pending.
+# GET /inbox/events/{id} — Read one inbox event, or cancel it while pending or dead.
 tui = "waived"
 reason = "the inbox is an automation ingress for n8n and webhooks; the TUI keeps the operator loop"
 
 [[route]]
 id = "delete_inbox_events_by_id"
-# DELETE /inbox/events/{id} — Read one inbox event, or cancel it while pending.
+# DELETE /inbox/events/{id} — Read one inbox event, or cancel it while pending or dead.
 tui = "waived"
 reason = "the inbox is an automation ingress for n8n and webhooks; the TUI keeps the operator loop"
 
@@ -1817,6 +1865,12 @@ id = "post_notifications_read_all"
 # POST /notifications/read-all — Mark every unread notification read.
 tui = "handled"
 module = "app/notifications.rs"
+
+[[route]]
+id = "post_notifications_clear_all"
+# POST /notifications/clear-all — Clear every notification from the list; ones a run waits on need confirm=true and expire.
+tui = "waived"
+reason = "clearing the whole list is a webui action; the TUI reads, answers and dismisses one notification at a time"
 
 [[route]]
 id = "post_notifications_by_id_read"
@@ -2070,6 +2124,11 @@ tui = "handled"
 module = "app/server_event.rs"
 
 [[ws_event]]
+name = "sign_in_link"
+tui = "waived"
+reason = "the TUI terminal view shows the URL itself"
+
+[[ws_event]]
 name = "guard_step_state"
 tui = "handled"
 module = "app/server_event.rs"
@@ -2143,6 +2202,16 @@ reason = "liveness tick with nothing to render"
 name = "resync"
 tui = "handled"
 module = "app/server_event.rs"
+
+[[ws_event]]
+name = "prompts_replayed"
+tui = "waived"
+reason = "the TUI applies each replayed prompt as it arrives"
+
+[[ws_event]]
+name = "prompts_synced"
+tui = "waived"
+reason = "the TUI applies each replayed prompt as it arrives"
 
 [[ws_event]]
 name = "limit_reset_redeemed"

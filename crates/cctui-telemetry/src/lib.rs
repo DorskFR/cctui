@@ -18,6 +18,8 @@ use tracing_subscriber::{EnvFilter, Layer};
 pub mod db;
 #[cfg(feature = "http")]
 pub mod http;
+#[doc(hidden)]
+pub mod testing;
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const TRACEPARENT: &str = "traceparent";
@@ -86,6 +88,14 @@ pub fn init(
         tracing::info!(service_name, "OTLP trace export enabled");
     }
     TelemetryGuard { provider }
+}
+
+impl TelemetryGuard {
+    /// Whether this guard holds a live OTLP exporter.
+    #[must_use]
+    pub const fn exporting(&self) -> bool {
+        self.provider.is_some()
+    }
 }
 
 /// Whether the OTLP exporter is active.
@@ -166,10 +176,11 @@ const EXPORTED_TARGETS: &[&str] = &[
     "cctui_server_accounts=info",
     "cctui_server_dispatch=info",
     "cctui_server_sessions=info",
+    "cctui_daemon=info",
     "otel=info",
 ];
 
-/// The log filter, widened so request and WS-frame spans are exported
+/// The log filter, widened so request, WS-frame and daemon spans are exported
 /// whatever the log targets are.
 fn otel_filter(default_filter: &str) -> EnvFilter {
     widen(env_filter(default_filter))

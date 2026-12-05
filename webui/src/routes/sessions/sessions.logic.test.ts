@@ -20,7 +20,9 @@ import {
 	draftPayload,
 	draftPreview,
 	draftPromptPreview,
+	draftRowSession,
 	draftSavedAt,
+	draftSavedTitle,
 	editDraftNeedsConfirm,
 	fmtWhen,
 	formatAgo,
@@ -819,9 +821,60 @@ describe('draft payload + prefills', () => {
 		expect(draftSavedAt(session({ registered_at: '2026-09-01T00:00:00Z', metadata: { draft: {} } }))).toBe('2026-09-01T00:00:00Z');
 	});
 
-	it('draftPreview leads with "autosaved <when>"', () => {
+	it('draftPreview is the staged prompt alone', () => {
 		const s = session({ registered_at: new Date(Date.now() - 120_000).toISOString(), metadata: { draft: { prompt: 'fix it' } } });
-		expect(draftPreview(s)).toMatch(/^autosaved .*ago — fix it$/);
+		expect(draftPreview(s)).toBe('fix it');
+		expect(draftPreview(session({ metadata: { draft: {} } }))).toBe('');
+	});
+
+	it('draftSavedTitle names the autosave time', () => {
+		const at = '2026-09-04T10:00:00Z';
+		expect(draftSavedTitle(session({ metadata: { draft_saved_at: at } }))).toBe(
+			`autosaved ${new Date(at).toLocaleString()}`
+		);
+		expect(draftSavedTitle(session({ registered_at: null, metadata: {} }))).toBeUndefined();
+	});
+
+	describe('draftRowSession', () => {
+		const accounts = [
+			{ id: 'acc-1', name: 'pumpkin' },
+			{ id: 'acc-2', name: 'melon' }
+		];
+
+		it('puts the autosave time in the time column', () => {
+			const at = '2026-09-04T10:00:00Z';
+			const s = session({ last_message_at: null, metadata: { draft_saved_at: at, draft: {} } });
+			expect(draftRowSession(s, accounts).last_message_at).toBe(at);
+		});
+
+		it('resolves the draft account by id or name', () => {
+			const byId = session({ account_name: null, metadata: { draft: { account: 'acc-2' } } });
+			const byName = session({ account_name: null, metadata: { draft: { account: 'pumpkin' } } });
+			expect(draftRowSession(byId, accounts).account_name).toBe('melon');
+			expect(draftRowSession(byName, accounts).account_name).toBe('pumpkin');
+		});
+
+		it('leaves the account empty when unknown or automatic', () => {
+			const unknown = session({ account_name: null, metadata: { draft: { account: 'gone' } } });
+			const auto = session({ account_name: null, metadata: { draft: { account: '' } } });
+			expect(draftRowSession(unknown, accounts).account_name).toBeNull();
+			expect(draftRowSession(auto, accounts).account_name).toBeNull();
+		});
+
+		it('keeps what the row already has over the payload', () => {
+			const s = session({
+				account_name: 'kiwi',
+				model: 'claude-opus-5-5',
+				effort: 'high',
+				metadata: { draft: { account: 'acc-1', model: 'opus', effort: 'low' } }
+			});
+			expect(draftRowSession(s, accounts)).toMatchObject({ account_name: 'kiwi', model: 'claude-opus-5-5', effort: 'high' });
+		});
+
+		it('falls back to the payload model and effort', () => {
+			const s = session({ model: null, effort: null, metadata: { draft: { model: 'opus', effort: 'high' } } });
+			expect(draftRowSession(s, accounts)).toMatchObject({ model: 'opus', effort: 'high' });
+		});
 	});
 });
 

@@ -136,6 +136,10 @@ export interface SpawnDockSettings {
   side: SpawnDockSide;
   /** Width in px once the user has dragged the panel's grip; unset = default. */
   width?: number;
+  /** Minify to the rail while a conversation is open. */
+  foldOnChat?: boolean;
+  /** Shown as the narrow rail instead of the form. */
+  minified?: boolean;
 }
 
 // Docked stats panel: the per-account usage gauges, the rolling token windows
@@ -192,6 +196,15 @@ export const DISPATCH_ARCHIVE_GRACE_DEFAULT = 180;
 export const DISPATCH_ARCHIVE_GRACE_MAX = 3600;
 
 /** Mirrors the server's clamp: whole seconds in `0..=3600`, else the default. */
+export const LIMIT_RESET_WARN_DAYS_DEFAULT = 7;
+export const LIMIT_RESET_WARN_DAYS_MAX = 60;
+
+export function clampLimitResetWarnDays(v: unknown): number {
+  if (typeof v !== "number" || !Number.isFinite(v))
+    return LIMIT_RESET_WARN_DAYS_DEFAULT;
+  return Math.min(LIMIT_RESET_WARN_DAYS_MAX, Math.max(1, Math.trunc(v)));
+}
+
 export function clampDispatchArchiveGrace(v: unknown): number {
   if (typeof v !== "number" || !Number.isFinite(v))
     return DISPATCH_ARCHIVE_GRACE_DEFAULT;
@@ -510,7 +523,7 @@ export interface VoiceSettings {
   /** How long after the user stops talking a held live reply starts. */
   replyDelayMs: number;
   spokenStyle: VoiceSpokenStyle;
-  /** Read a summary of long messages instead of all of them. */
+  /** The first tap on a line's play control reads a summary instead of the full text. */
   summarizeLong: boolean;
 }
 
@@ -603,6 +616,8 @@ export interface SettingsState {
   dispatchAutoArchive: boolean;
   dispatchAutoArchiveGraceSecs: number;
   dispatchAutoArchiveKeepProfiles: string[];
+  // A claimable limit reset expiring within this many days is flagged.
+  limitResetWarnDays: number;
   // Macros menu (off by default) and its entries. Serializes as `data.macros`.
   macros: MacrosSettings;
   plugins: PluginsSettings;
@@ -648,7 +663,7 @@ const DEFAULTS: SettingsState = {
     notifyEnabled: false,
     nav: DEFAULT_NAV_POSITION,
   },
-  spawnDock: { enabled: false, side: DEFAULT_SPAWN_DOCK_SIDE },
+  spawnDock: { enabled: false, side: DEFAULT_SPAWN_DOCK_SIDE, foldOnChat: true, minified: false },
   statsDock: { enabled: false, side: DEFAULT_SPAWN_DOCK_SIDE },
   conversationDock: { enabled: false, side: DEFAULT_SPAWN_DOCK_SIDE },
   resourceMonitor: { machines: [] },
@@ -664,6 +679,7 @@ const DEFAULTS: SettingsState = {
   dispatchAutoArchive: true,
   dispatchAutoArchiveGraceSecs: DISPATCH_ARCHIVE_GRACE_DEFAULT,
   dispatchAutoArchiveKeepProfiles: [],
+  limitResetWarnDays: LIMIT_RESET_WARN_DAYS_DEFAULT,
   macros: { enabled: false, items: [] },
   plugins: { enabled: {}, config: {} },
   toastPosition: DEFAULT_TOAST_POSITION,
@@ -730,6 +746,8 @@ export function mergeDefaults(
       enabled: p.spawnDock?.enabled === true,
       side: clampSpawnDockSide(p.spawnDock?.side),
       width: clampDockWidth(p.spawnDock?.width),
+      foldOnChat: p.spawnDock?.foldOnChat !== false,
+      minified: p.spawnDock?.minified === true,
     },
     statsDock: {
       enabled: p.statsDock?.enabled === true,
@@ -762,6 +780,7 @@ export function mergeDefaults(
     dispatchAutoArchiveKeepProfiles: clampProfileNames(
       p.dispatchAutoArchiveKeepProfiles,
     ),
+    limitResetWarnDays: clampLimitResetWarnDays(p.limitResetWarnDays),
     macros: mergeMacros(p.macros),
     plugins: {
       enabled: clampPluginsEnabled(p.plugins?.enabled),
@@ -1065,6 +1084,8 @@ class Settings {
       enabled: this.state.spawnDock.enabled === true,
       side: clampSpawnDockSide(this.state.spawnDock.side),
       width: clampDockWidth(this.state.spawnDock.width),
+      foldOnChat: this.state.spawnDock.foldOnChat !== false,
+      minified: this.state.spawnDock.minified === true,
     };
   }
 
@@ -1291,6 +1312,14 @@ class Settings {
   }
   get dispatchAutoArchiveKeepProfiles(): string[] {
     return this.state.dispatchAutoArchiveKeepProfiles;
+  }
+
+  setLimitResetWarnDays(days: number) {
+    this.state.limitResetWarnDays = clampLimitResetWarnDays(days);
+    this.persist();
+  }
+  get limitResetWarnDays(): number {
+    return this.state.limitResetWarnDays;
   }
 
   get pluginsEnabled(): Record<string, boolean> {

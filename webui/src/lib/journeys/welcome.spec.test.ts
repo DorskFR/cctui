@@ -77,7 +77,7 @@ describe('welcome spec', () => {
 
 	it('ends on the guides page, pointing at the guide to take next', () => {
 		const last = pub.steps.at(-1)!;
-		expect(last.route).toBe('/settings/interface');
+		expect(last.route).toBe('/help');
 		expect(last.target).toBe('guide[sessions-list]');
 	});
 

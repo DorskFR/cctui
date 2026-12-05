@@ -234,3 +234,20 @@ async fn a_disabled_endpoint_is_not_tested() {
     assert_eq!(status(refused), StatusCode::CONFLICT);
     drop_users(&state, &[u]).await;
 }
+
+#[tokio::test]
+async fn settings_emits_an_otel_span() {
+    use cctui_server_kernel::test_support::spans::SpanCapture;
+    use cctui_server_kernel::test_support::unreachable_pool;
+
+    let capture = SpanCapture::default();
+    let _guard = capture.install();
+    let user_id = Uuid::new_v4();
+    let state = TestHost::new(unreachable_pool());
+    let res = super::settings(State(state), Extension(caller(user_id))).await;
+    assert!(res.is_err(), "the unreachable pool fails the settings read");
+    let span = capture.find("settings").expect("span emitted");
+    assert_eq!(span.target, "otel");
+    assert_eq!(span.field("code.function.name"), Some("settings"));
+    assert_eq!(span.field("user_id"), Some(user_id.to_string().as_str()));
+}

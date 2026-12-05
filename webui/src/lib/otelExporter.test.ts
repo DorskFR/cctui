@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import type { ReadableSpan } from '@opentelemetry/sdk-trace-web';
+import type { ReadableSpan } from '@opentelemetry/sdk-trace';
 import { OtlpJsonExporter, nanos, otlpJson } from './otelExporter';
 
 const resource = { attributes: { 'service.name': 'cctui-webui', 'service.version': '1.2.3' } };

@@ -3,7 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 
 const { postForm, query, voice } = vi.hoisted(() => ({
-	postForm: vi.fn(async () => ({ text: 'fix the login bug' })),
+	postForm: vi.fn(async (_p: string, _f: FormData, _o?: { signal?: AbortSignal }) => ({
+		text: 'fix the login bug'
+	})),
 	query: { data: undefined as { stt: boolean; tts: boolean } | undefined },
 	voice: { micId: null, language: 'auto', autoSend: false }
 }));
@@ -80,13 +82,14 @@ const tap = async () => {
 	fire(mic()!, 'pointerdown');
 	await settle();
 	vi.advanceTimersByTime(80);
-	fire(mic()!, 'pointerup');
+	fire(document.body, 'pointerup');
 	await settle();
 };
 const dictate = async () => {
 	await tap();
 	vi.advanceTimersByTime(3000);
-	await tap();
+	fire(document.querySelector('button[aria-label="Stop and send"]')!, 'click');
+	await settle();
 };
 
 describe('spawn prompt dictation', () => {
@@ -100,7 +103,77 @@ describe('spawn prompt dictation', () => {
 		render({ stt: true, tts: true });
 		expect(mic()).not.toBeNull();
 		expect(document.querySelector('[data-journey="voice-controls"]')).not.toBeNull();
-		expect(document.querySelector('[aria-label="Live voice conversation with this session"]')).toBeNull();
+		expect(document.querySelector('button[aria-label="More voice options"]')).toBeNull();
+	});
+
+	it('records inside the prompt tools rather than in a floating panel', async () => {
+		render({ stt: true, tts: false });
+		await tap();
+		const host = document.querySelector('[data-journey="spawn-dictation"]') as HTMLElement;
+		const bar = host.querySelector<HTMLElement>('[data-journey="voice-recording"]');
+		expect(bar?.dataset.phase).toBe('recording');
+		expect(host.classList.contains('active')).toBe(true);
+		expect(bar?.querySelector('button[aria-label="Stop and send"]')).not.toBeNull();
+		bar?.querySelector<HTMLButtonElement>('button[aria-label="Discard recording"]')?.click();
+		await settle();
+		expect(host.querySelector('[data-journey="voice-recording"]')).toBeNull();
+		expect(mic()).not.toBeNull();
+		expect(mic()?.dataset.mode).toBe('dictate');
+		expect(postForm).not.toHaveBeenCalled();
+	});
+
+	it('shows only discard, the wave and confirm while recording: the mic is hidden', async () => {
+		render({ stt: true, tts: false });
+		await tap();
+		const host = document.querySelector('[data-journey="spawn-dictation"]') as HTMLElement;
+		expect(mic()).toBeNull();
+		const labels = [...host.querySelectorAll('button')].map((b) => b.getAttribute('aria-label'));
+		expect(labels).toEqual(['Discard recording', 'Stop and send']);
+	});
+
+	it('discards while transcribing: back to the mic, the transcript never lands', async () => {
+		let reply: (v: { text: string }) => void = () => {};
+		let signal: AbortSignal | undefined;
+		postForm.mockImplementationOnce(
+			(_p: string, _f: FormData, opts?: { signal?: AbortSignal }) =>
+				new Promise<{ text: string }>((r) => {
+					signal = opts?.signal;
+					reply = r;
+				})
+		);
+		voice.autoSend = true;
+		render({ stt: true, tts: false });
+		await dictate();
+		const bar = () => document.querySelector<HTMLElement>('[data-journey="voice-recording"]');
+		expect(bar()?.dataset.phase).toBe('transcribing');
+		expect(mic()).toBeNull();
+		const discard = bar()!.querySelector<HTMLButtonElement>('button[aria-label="Discard recording"]')!;
+		expect(discard.disabled).toBe(false);
+		fire(discard, 'click');
+		expect(bar()).toBeNull();
+		expect(mic()).not.toBeNull();
+		expect(signal?.aborted).toBe(true);
+		reply({ text: 'too late' });
+		await settle();
+		expect(sf.form.prompt).toBe('');
+		expect(sf.submit).not.toHaveBeenCalled();
+	});
+
+	it('never submits after the dialog closes mid-transcription with auto-send on', async () => {
+		let reply: (v: { text: string }) => void = () => {};
+		postForm.mockImplementationOnce(() => new Promise<{ text: string }>((r) => (reply = r)));
+		voice.autoSend = true;
+		render({ stt: true, tts: false });
+		await dictate();
+		expect(document.querySelector<HTMLElement>('[data-journey="voice-recording"]')?.dataset.phase).toBe(
+			'transcribing'
+		);
+		unmount(comp!);
+		comp = null;
+		reply({ text: 'spawn this anyway' });
+		await settle();
+		expect(sf.submit).not.toHaveBeenCalled();
+		expect(sf.form.prompt).toBe('');
 	});
 
 	it('lands the dictated transcript in the prompt', async () => {

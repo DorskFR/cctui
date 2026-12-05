@@ -1,7 +1,9 @@
 //! Per-user cctui credentials the host mints on a plugin's behalf.
 //!
-//! Enabling a plugin that declares `hostToken` mints a `read`-scoped user token
-//! labelled `plugin:<id>`, and the token dies with the enablement.
+//! Enabling a plugin that declares `hostToken` mints a `read`-scoped `plugin`
+//! key labelled `plugin:<id>`, and the token dies with the enablement. The auth
+//! layer reads the plugin id back from that label and refuses the key
+//! everywhere but `/api/v1/plugins/<id>/backend/*`.
 //!
 //! The plaintext is needed again on every session spawn, so it is sealed with
 //! the vault key into the owning user's `user_settings.data` under
@@ -19,9 +21,8 @@ use cctui_server_kernel::auth::{
     AuthConfig, NewKey, Scope, mint_secret, register_key, sha256_hex, token_preview, user_token,
 };
 
-/// The only scope a host token ever carries. A plugin's skill reaches cctui
-/// through one route — the backend proxy at `/api/v1/plugins/<id>/backend/*` —
-/// and that route asks for `read`, the narrowest scope the system has.
+/// The only scope a host token ever carries: the backend proxy, the one route
+/// the token reaches, asks for `read`.
 const GRANT: Scope = Scope::Read;
 
 const KIND: &str = "plugin";
@@ -92,6 +93,7 @@ fn write(data: &mut Value, plugin_id: &str, value: Option<String>) {
 /// Mint a fresh host token for `user_id`/`plugin_id` and return the plaintext.
 /// The grant is `read` intersected with the user's own ceiling, so a user who
 /// may not read cannot gain it through a plugin.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "mint", user_id = %user_id, plugin_id = %plugin_id))]
 async fn mint(pool: &PgPool, user_id: Uuid, plugin_id: &str) -> sqlx::Result<String> {
     let ceiling = cctui_server_kernel::store::acls::user_ceiling(pool, user_id).await?;
     let grant: BTreeSet<Scope> = ceiling.into_iter().filter(|scope| *scope == GRANT).collect();
@@ -134,6 +136,7 @@ async fn mint(pool: &PgPool, user_id: Uuid, plugin_id: &str) -> sqlx::Result<Str
 /// Destroy every host token `user_id` holds for `plugin_id`. Deleting the rows
 /// rather than flagging them keeps the surface at exactly one live token per
 /// (user, plugin); the auth cache is purged so the secret stops resolving now.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "revoke", user_id = %user_id, plugin_id = %plugin_id))]
 async fn revoke(
     pool: &PgPool,
     auth: &AuthConfig,
@@ -154,6 +157,7 @@ async fn revoke(
     Ok(hashes.len())
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "purge", count = hashes.len()))]
 async fn purge(pool: &PgPool, auth: &AuthConfig, hashes: &[String]) -> sqlx::Result<()> {
     if hashes.is_empty() {
         return Ok(());
@@ -171,6 +175,7 @@ async fn purge(pool: &PgPool, auth: &AuthConfig, hashes: &[String]) -> sqlx::Res
 /// Destroy every user's host token for `plugin_id` and forget the sealed copies.
 /// Called when the instance toggle goes off and when the plugin is uninstalled:
 /// a plugin nobody can use holds no credentials.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "revoke_for_all", plugin_id = %plugin_id))]
 pub async fn revoke_for_all(
     pool: &PgPool,
     auth: &AuthConfig,
@@ -236,6 +241,7 @@ fn plan(wanted: &[String], prev: Option<&Value>) -> Plan {
 
 /// Bring `next` — the settings blob about to be persisted for `user_id` — in
 /// line with what it enables, minting and revoking as the enablement changes.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "reconcile", user_id = %user_id))]
 pub async fn reconcile(
     pool: &PgPool,
     auth: &AuthConfig,
@@ -273,6 +279,7 @@ pub async fn reconcile(
 /// write that would have minted one. Idempotent: a user with a sealed copy is
 /// skipped, and a copy written concurrently by a settings save wins (the token
 /// minted here is destroyed).
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "reconcile_plugin", plugin_id = %plugin_id))]
 pub async fn reconcile_plugin(
     pool: &PgPool,
     auth: &AuthConfig,
@@ -332,6 +339,7 @@ pub async fn reconcile_plugin(
 }
 
 /// [`reconcile_plugin`] for every installed plugin; run once at server start.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "reconcile_installed"))]
 pub async fn reconcile_installed(pool: &PgPool, auth: &AuthConfig, registry: &PluginRegistry) {
     for plugin in registry.all() {
         if let Err(e) = reconcile_plugin(pool, auth, registry, &plugin.manifest.id).await {
@@ -499,6 +507,31 @@ mod db_tests {
             sealed(Some(&again), ID).as_deref(),
             Some(first.as_str()),
             "and carries the same sealed token across the write"
+        );
+
+        forget_user(&pool, user_id).await;
+    }
+
+    #[tokio::test]
+    async fn a_minted_host_token_resolves_as_its_plugin_and_never_as_a_person() {
+        use cctui_server_kernel::auth::{KeyKind, is_human_credential, plugin_backend_route};
+        const ID: &str = "host-token-confined";
+        install_test_vault_key();
+        let Some(pool) = connect("plugin_host_token_confined").await else { return };
+        let (_root, reg) = registry(ID);
+        let auth = AuthConfig::new(vec![], pool.clone());
+        let user_id = seed_user(&pool).await;
+
+        let mut data = enabled(ID, true);
+        reconcile(&pool, &auth, &reg, user_id, None, &mut data).await.unwrap();
+        let token = unsealed(Some(&data), ID).expect("a token was minted");
+        let principal = auth.validate_principal(&token).await.expect("the token resolves");
+        assert_eq!(principal.kind, KeyKind::Plugin(ID.to_owned()));
+        assert!(!is_human_credential(&pool, &principal.ctx).await.unwrap());
+        assert_eq!(
+            plugin_backend_route(&format!("/api/v1/plugins/{ID}/backend/v1/status")),
+            Some(ID),
+            "the one route the gate lets it through"
         );
 
         forget_user(&pool, user_id).await;

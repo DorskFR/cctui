@@ -68,6 +68,11 @@ fn bad_request(msg: impl Into<String>) -> (StatusCode, Json<ApiError>) {
 /// Resolve a user's display name for notifications. Falls back to the raw uuid
 /// (or `anonymous` for tokenless callers) so a notification always identifies
 /// the caller even if the lookup misses.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "caller_label", user_id = ?user_id),
+)]
 async fn caller_label(state: &impl DispatchContext, user_id: Option<uuid::Uuid>) -> String {
     let Some(uid) = user_id else {
         return "anonymous (admin token)".into();
@@ -112,6 +117,11 @@ fn summarize(payload: &serde_json::Value) -> String {
 /// dispatched session, so dispatchers must keep it out of anything readable
 /// beside the worker itself (the kube dispatcher puts it in a Job-owned Secret). Reused across concurrent pods:
 /// they share the machine row and key, and are told apart by `session_id`.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "ensure_dispatch_machine", user_id = %user_id),
+)]
 async fn ensure_dispatch_machine(
     state: &impl DispatchContext,
     user_id: uuid::Uuid,
@@ -168,6 +178,16 @@ async fn ensure_dispatch_machine(
 /// session's terminal state. It keeps only [`cctui_server_kernel::auth::worker_key_scopes`] of
 /// the owner's ceiling. Returns the plaintext token to inject as
 /// `CCTUI_MACHINE_KEY`.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(
+        code.function.name = "mint_ephemeral_dispatch_key",
+        user_id = %user_id,
+        machine_id = %machine_id,
+        session_id = %session_id,
+    ),
+)]
 async fn mint_ephemeral_dispatch_key(
     state: &impl DispatchContext,
     user_id: uuid::Uuid,
@@ -371,6 +391,15 @@ pub fn default_binding(
 /// points at a deleted row (the `ON DELETE SET NULL` FKs clear it). A DB error
 /// degrades to `None` so a lookup hiccup never blocks an otherwise-valid
 /// dispatch.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(
+        code.function.name = "dispatcher_default_binding",
+        dispatcher = dispatcher_name,
+        user_id = %user_id,
+    ),
+)]
 async fn dispatcher_default_binding(
     state: &impl DispatchContext,
     dispatcher_name: &str,
@@ -413,6 +442,11 @@ async fn dispatcher_default_binding(
 ///
 /// A user whose dispatch policy names `name` resolves it across owners too:
 /// that is how a service identity reaches a dispatcher another user enrolled.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "resolve_dispatcher", user_id = ?user_id, dispatcher = name),
+)]
 pub async fn resolve_dispatcher(
     state: &impl DispatchContext,
     user_id: Option<uuid::Uuid>,
@@ -425,8 +459,14 @@ pub async fn resolve_dispatcher(
 struct Target {
     dispatcher: std::sync::Arc<dyn Dispatcher>,
     enrolled: Option<std::sync::Arc<EnrolledDispatcher>>,
+    owner: Option<uuid::Uuid>,
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "resolve_target", user_id = ?user_id, dispatcher = name),
+)]
 async fn resolve_target(
     state: &impl DispatchContext,
     user_id: Option<uuid::Uuid>,
@@ -445,8 +485,8 @@ async fn resolve_target(
         }
         None => None,
     };
-    let row: Option<(uuid::Uuid, bool)> = sqlx::query_as(
-        "SELECT id, $3 = ANY(features) FROM dispatchers \
+    let row: Option<(uuid::Uuid, bool, Option<uuid::Uuid>)> = sqlx::query_as(
+        "SELECT id, $3 = ANY(features), user_id FROM dispatchers \
          WHERE ($1::uuid IS NULL OR user_id = $1) AND name = $2 \
          AND deleted_at IS NULL AND revoked_at IS NULL \
          ORDER BY created_at LIMIT 1",
@@ -457,16 +497,16 @@ async fn resolve_target(
     .fetch_optional(state.dispatch_pool())
     .await
     .map_err(|e| DispatchError::Backend(format!("dispatcher lookup: {e}")))?;
-    if let Some((dispatcher_id, dedup_check)) = row {
+    if let Some((dispatcher_id, dedup_check, owner)) = row {
         let enrolled = std::sync::Arc::new(
             EnrolledDispatcher::new(name, dispatcher_id, state.dispatch_bus().clone())
                 .with_dedup_check(dedup_check),
         );
-        return Ok(Some(Target { dispatcher: enrolled.clone(), enrolled: Some(enrolled) }));
+        return Ok(Some(Target { dispatcher: enrolled.clone(), enrolled: Some(enrolled), owner }));
     }
     // Fall back to a global env-configured http dispatcher (escape hatch).
     match state.dispatchers().get(name) {
-        Ok(dispatcher) => Ok(Some(Target { dispatcher, enrolled: None })),
+        Ok(dispatcher) => Ok(Some(Target { dispatcher, enrolled: None, owner: None })),
         Err(DispatchError::UnknownDispatcher(_)) => Ok(None),
         Err(e) => Err(e),
     }
@@ -507,9 +547,10 @@ async fn validate_dispatch(
     state: &impl DispatchContext,
     ctx: &AuthContext,
     req: &DispatchRequest,
+    granted_identities: &[String],
 ) -> DispatchResult<ValidatedDispatch> {
     let resolved = resolve_target(state, ctx.owner_filter(), &req.dispatcher).await;
-    let Target { dispatcher, enrolled } = match resolved {
+    let Target { dispatcher, enrolled, owner } = match resolved {
         Ok(Some(t)) => t,
         Ok(None) => {
             let known = state.dispatchers().ids().join(", ");
@@ -593,6 +634,17 @@ async fn validate_dispatch(
         )?;
     }
 
+    crate::dispatch_policy::check_identity(
+        ctx.owner_filter(),
+        owner,
+        granted_identities,
+        &req.payload,
+    )
+    .map_err(|(status, v)| {
+        tracing::warn!(uid = %ctx.user_id, dispatcher = %req.dispatcher, "dispatch refused: {v}");
+        (status, Json(ApiError { error: v.to_string() }))
+    })?;
+
     cctui_proto::worker_env::check_caller_payload_env(&req.payload).map_err(|e| {
         tracing::warn!(uid = %ctx.user_id, "dispatch rejected: {e}");
         (StatusCode::BAD_REQUEST, Json(ApiError { error: e }))
@@ -656,6 +708,8 @@ async fn inject_worker_credential(
     Ok(())
 }
 
+type RoutedAccounts = (Vec<(String, Option<String>)>, Option<uuid::Uuid>);
+
 /// The `(account, provider hint)` pairs a dispatch routes through, every pool
 /// name already elected to a member, plus the pool that owns the session's
 /// failover boundary. An explicit `req.accounts` list wins — it's the
@@ -663,13 +717,18 @@ async fn inject_worker_credential(
 /// provider hint. Otherwise the singular `req.account` (or the dispatcher's
 /// bound default identity) is used. A bare account name mints EVERY provider
 /// the identity carries. With no account either way, nothing is returned.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "resolve_routed_accounts", user_id = %uid),
+)]
 async fn resolve_routed_accounts(
     state: &impl DispatchContext,
     req: &DispatchRequest,
     uid: uuid::Uuid,
     requested_model: Option<&str>,
     payload_adapter: &str,
-) -> DispatchResult<(Vec<(String, Option<String>)>, Option<uuid::Uuid>)> {
+) -> DispatchResult<RoutedAccounts> {
     let mut bound_pool: Option<uuid::Uuid> = None;
     let accounts: Vec<(String, Option<String>)> = if !req.accounts.is_empty() {
         req.accounts.iter().map(|a| (a.account.clone(), a.provider.clone())).collect()
@@ -730,6 +789,11 @@ async fn resolve_routed_accounts(
 /// Map `payload.model` through the resolved account(s) aliases, mirroring the
 /// spawn path. Fails soft: a non-alias model or an unresolved account passes
 /// through untouched; `effort` is never touched.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "apply_model_aliases", user_id = %uid),
+)]
 async fn apply_model_aliases(
     state: &impl DispatchContext,
     uid: uuid::Uuid,
@@ -808,6 +872,11 @@ pub fn pick_model_alias(
 /// family's row only, or every row for a bare name. Two same-family rows would
 /// mint the same env keys (e.g. `ANTHROPIC_AUTH_TOKEN`) and silently repoint the
 /// session's family token; reject rather than clobber.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "expand_provider_rows", user_id = %uid),
+)]
 async fn expand_provider_rows(
     state: &impl DispatchContext,
     uid: uuid::Uuid,
@@ -1071,6 +1140,10 @@ pub fn dispatch_ceiling(payload: &serde_json::Value) -> cctui_proto::adapter::Pe
 
 /// Forward the prepared dispatch, persist the returned handle and map a
 /// placement failure onto the error surface.
+///
+/// The dispatch is tracked as pending under its request id until its reply
+/// confirms or refuses it; an unconfirmed one stays pending for
+/// [`reconcile_unconfirmed`].
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "forward_dispatch"))]
 async fn forward_dispatch(
     state: &impl DispatchContext,
@@ -1079,6 +1152,7 @@ async fn forward_dispatch(
 ) -> DispatchResult<(StatusCode, Json<DispatchResponse>)> {
     let ValidatedDispatch { dispatcher, session_id, dedup_key, caller, forwarded_payload, .. } = v;
     let origin = dispatcher.id();
+    let pool = state.dispatch_pool();
     let spec = DispatchSpec {
         session_id,
         timeout_minutes: req.timeout,
@@ -1086,64 +1160,347 @@ async fn forward_dispatch(
         dedup_key: dedup_key.as_deref(),
         payload: forwarded_payload,
     };
+    let request_id = uuid::Uuid::new_v4();
+    let pending = Pending {
+        request_id,
+        session_id,
+        dispatcher_name: origin,
+        dispatcher_id: v.enrolled.as_ref().map(|e| e.dispatcher_id()),
+        dedup_key: dedup_key.as_deref(),
+    };
+    if let Err(e) = track_pending(pool, &pending).await {
+        tracing::warn!(%session_id, "failed to track the pending dispatch: {e}");
+    }
 
-    let handle = match dispatcher.dispatch(&spec).instrument(step("dispatcher_round_trip")).await {
+    let sent = dispatcher
+        .dispatch_tracked(&spec, request_id)
+        .instrument(step("dispatcher_round_trip"))
+        .await;
+    if !matches!(sent, Err(DispatchError::Unconfirmed(_)))
+        && let Err(e) = clear_pending(pool, request_id).await
+    {
+        tracing::warn!(%session_id, "failed to clear the pending dispatch: {e}");
+    }
+    let handle = match sent {
         Ok(h) => {
             notify_forwarded(state, req, v, &h);
-            // Persist the opaque handle so the completion-webhook sweep can ask
-            // this dispatcher whether the workload later died without a
-            // conclusion. Owner-scoped re-resolution in the sweep uses
-            // the dispatcher *name* + the session's owning user, so only the
-            // name/handle/namespace are stored. Best-effort: a failure here must
-            // never block an otherwise-valid dispatch.
-            let store = sqlx::query(
-                "INSERT INTO dispatch_handles (session_id, dispatcher_name, handle, namespace) \
-                 VALUES ($1, $2, $3, $4) \
-                 ON CONFLICT (session_id) DO UPDATE SET \
-                   dispatcher_name = EXCLUDED.dispatcher_name, \
-                   handle = EXCLUDED.handle, \
-                   namespace = EXCLUDED.namespace, \
-                   created_at = now(), \
-                   gone_at = NULL",
-            )
-            .bind(session_id)
-            .bind(origin)
-            .bind(&h.handle)
-            .bind(h.namespace.as_deref())
-            .execute(state.dispatch_pool())
-            .await;
-            if let Err(e) = store {
+            // Best-effort: a failure here must never block an otherwise-valid dispatch.
+            if let Err(e) =
+                persist_handle(pool, session_id, origin, &h.handle, h.namespace.as_deref()).await
+            {
                 tracing::warn!(%session_id, "failed to persist dispatch handle: {e}");
             }
             h
         }
-        Err(e) => {
+        Err(e @ DispatchError::Unconfirmed(_)) => {
             tracing::error!(
                 dispatcher = %req.dispatcher,
                 session = %session_id,
                 error = %e,
-                "dispatch not placed — no worker exists for this session; any claim the \
-                 caller took (tag/assignee) is now stale"
+                "dispatch outcome unknown — the dispatcher took it and may still start the \
+                 worker; its late reply settles it, and a retry with the same session id \
+                 joins that run"
             );
             state.notify(DispatchNotification {
                 event: DispatchEvent::Failed,
                 session_id: session_id.clone(),
-                title: format!("Dispatch FAILED → {}", req.dispatcher),
+                title: format!("Dispatch UNCONFIRMED → {}", req.dispatcher),
                 message: format!("user: {caller}\nsession: {session_id}\nerror: {e}"),
                 owner: None,
                 registered: false,
             });
-            let (code, msg) = match &e {
-                DispatchError::InvalidIntent(_) => (StatusCode::BAD_REQUEST, e.to_string()),
-                DispatchError::UnknownDispatcher(_) => (StatusCode::NOT_FOUND, e.to_string()),
-                DispatchError::Backend(_) => (StatusCode::BAD_GATEWAY, e.to_string()),
-                DispatchError::Unsupported(_) => (StatusCode::NOT_IMPLEMENTED, e.to_string()),
-            };
-            return Err((code, Json(ApiError { error: msg })));
+            return Err(unconfirmed(session_id, &e));
         }
+        Err(e) => return Err(not_placed(state, req, v, &e)),
     };
 
     Ok(accepted(v, handle))
+}
+
+fn not_placed(
+    state: &impl DispatchContext,
+    req: &DispatchRequest,
+    v: &ValidatedDispatch,
+    e: &DispatchError,
+) -> (StatusCode, Json<ApiError>) {
+    let (session_id, caller) = (&v.session_id, &v.caller);
+    tracing::error!(
+        dispatcher = %req.dispatcher,
+        session = %session_id,
+        error = %e,
+        "dispatch not placed — no worker exists for this session; any claim the \
+         caller took (tag/assignee) is now stale"
+    );
+    state.notify(DispatchNotification {
+        event: DispatchEvent::Failed,
+        session_id: session_id.clone(),
+        title: format!("Dispatch FAILED → {}", req.dispatcher),
+        message: format!("user: {caller}\nsession: {session_id}\nerror: {e}"),
+        owner: None,
+        registered: false,
+    });
+    let code = match e {
+        DispatchError::InvalidIntent(_) => StatusCode::BAD_REQUEST,
+        DispatchError::UnknownDispatcher(_) => StatusCode::NOT_FOUND,
+        DispatchError::Backend(_) => StatusCode::BAD_GATEWAY,
+        DispatchError::Unsupported(_) => StatusCode::NOT_IMPLEMENTED,
+        DispatchError::Unconfirmed(_) => StatusCode::GATEWAY_TIMEOUT,
+    };
+    (code, Json(ApiError { error: e.to_string() }))
+}
+
+/// Persist the opaque handle so the completion-webhook sweep can ask this
+/// dispatcher whether the workload later died without a conclusion.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(
+        code.function.name = "persist_handle",
+        session_id = %session_id,
+        dispatcher = dispatcher_name,
+    ),
+)]
+async fn persist_handle(
+    exec: impl sqlx::PgExecutor<'_>,
+    session_id: &str,
+    dispatcher_name: &str,
+    handle: &str,
+    namespace: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO dispatch_handles (session_id, dispatcher_name, handle, namespace) \
+         VALUES ($1, $2, $3, $4) \
+         ON CONFLICT (session_id) DO UPDATE SET \
+           dispatcher_name = EXCLUDED.dispatcher_name, \
+           handle = EXCLUDED.handle, \
+           namespace = EXCLUDED.namespace, \
+           created_at = now(), \
+           gone_at = NULL",
+    )
+    .bind(session_id)
+    .bind(dispatcher_name)
+    .bind(handle)
+    .bind(namespace)
+    .execute(exec)
+    .await
+    .map(drop)
+}
+
+/// A dispatch about to be sent to a dispatcher under `request_id`.
+pub struct Pending<'a> {
+    pub request_id: uuid::Uuid,
+    pub session_id: &'a str,
+    pub dispatcher_name: &'a str,
+    /// The enrolled dispatcher it is sent to; `None` for an HTTP dispatcher.
+    pub dispatcher_id: Option<uuid::Uuid>,
+    pub dedup_key: Option<&'a str>,
+}
+
+/// Record a dispatch about to be sent, dropping pending rows no dispatcher
+/// answered within a day.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(
+        code.function.name = "track_pending",
+        session_id = %p.session_id,
+        request_id = %p.request_id,
+    ),
+)]
+pub async fn track_pending(
+    exec: impl sqlx::PgExecutor<'_>,
+    p: &Pending<'_>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "WITH stale AS ( \
+           DELETE FROM dispatch_pending WHERE created_at < now() - interval '1 day') \
+         INSERT INTO dispatch_pending \
+           (request_id, session_id, dispatcher_name, dispatcher_id, dedup_key) \
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(p.request_id)
+    .bind(p.session_id)
+    .bind(p.dispatcher_name)
+    .bind(p.dispatcher_id)
+    .bind(p.dedup_key)
+    .execute(exec)
+    .await
+    .map(drop)
+}
+
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "clear_pending", request_id = %request_id),
+)]
+async fn clear_pending(
+    exec: impl sqlx::PgExecutor<'_>,
+    request_id: uuid::Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM dispatch_pending WHERE request_id = $1")
+        .bind(request_id)
+        .execute(exec)
+        .await
+        .map(drop)
+}
+
+/// What a dispatch reply no caller was waiting for did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reconciled {
+    /// No pending dispatch has its request id: it was already settled.
+    Unknown,
+    /// The pending dispatch was sent to another dispatcher or session; it is
+    /// left pending.
+    Foreign,
+    /// The worker was placed after all, by the dispatcher named here.
+    Forwarded {
+        dispatcher: String,
+    },
+    Refused,
+}
+
+/// Settle a pending dispatch from a reply that arrived after its caller gave
+/// up, late on the same connection or replayed after a reconnect.
+///
+/// Only `dispatcher_id`, the dispatcher the dispatch was sent to, may settle
+/// it. The pending row is claimed atomically, so a reply settles it at most
+/// once, and nothing is ever sent again: the worker the reply names is the
+/// only one.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "reconcile_unconfirmed", dispatcher_id = %dispatcher_id),
+)]
+pub async fn reconcile_unconfirmed(
+    pool: &sqlx::PgPool,
+    dispatcher_id: uuid::Uuid,
+    reply: &cctui_proto::ws::DispatcherFrameUp,
+) -> Result<Reconciled, sqlx::Error> {
+    use crate::store::dispatch_records as records;
+    let cctui_proto::ws::DispatcherFrameUp::DispatchResult {
+        request_id,
+        session_id: sid,
+        handle,
+        namespace,
+        status,
+        exposure,
+        error,
+        ..
+    } = reply
+    else {
+        return Ok(Reconciled::Unknown);
+    };
+    let mut tx = pool.begin().await?;
+    let row: Option<(String, Option<uuid::Uuid>, String, Option<String>)> = sqlx::query_as(
+        "SELECT session_id, dispatcher_id, dispatcher_name, dedup_key FROM dispatch_pending \
+         WHERE request_id = $1 FOR UPDATE",
+    )
+    .bind(request_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((pending_sid, sent_to, dispatcher_name, dedup_key)) = row else {
+        return Ok(Reconciled::Unknown);
+    };
+    if pending_sid != *sid || sent_to != Some(dispatcher_id) {
+        return Ok(Reconciled::Foreign);
+    }
+    sqlx::query("DELETE FROM dispatch_pending WHERE request_id = $1")
+        .bind(request_id)
+        .execute(&mut *tx)
+        .await?;
+    let status = status.as_deref().unwrap_or("dispatched");
+    let refused = error.as_deref();
+    if refused.is_none() {
+        persist_handle(&mut *tx, sid, &dispatcher_name, handle, namespace.as_deref()).await?;
+    }
+    if refused.is_some() || !counts_as_use(status) {
+        sqlx::query(
+            "DELETE FROM dispatch_policy_uses WHERE id = \
+               (SELECT id FROM dispatch_policy_uses WHERE session_id = $1 \
+                ORDER BY id DESC LIMIT 1)",
+        )
+        .bind(sid)
+        .execute(&mut *tx)
+        .await?;
+    }
+    if refused.is_none() && !counts_as_use(status) && dedup_key.as_deref() != Some(sid.as_str()) {
+        records::delete(&mut *tx, sid).await?;
+    } else {
+        let advanced = sqlx::query(
+            "UPDATE dispatch_records SET outcome = $2, detail = $3 \
+             WHERE session_id = $1 AND outcome = 'pending'",
+        )
+        .bind(sid)
+        .bind(if refused.is_some() { "refused" } else { "forwarded" })
+        .bind(refused)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            > 0;
+        if advanced && refused.is_none() {
+            records::set_queued(&mut *tx, sid, status == "queued").await?;
+            if let Some(exposure) = exposure {
+                records::set_exposure(&mut *tx, sid, *exposure).await?;
+            }
+        }
+    }
+    tx.commit().await?;
+    Ok(if refused.is_some() {
+        Reconciled::Refused
+    } else {
+        Reconciled::Forwarded { dispatcher: dispatcher_name }
+    })
+}
+
+/// The notice the live path sends on a forward, for a dispatch confirmed only
+/// by a late or replayed reply.
+#[must_use]
+pub fn reconciled_notice(
+    dispatcher: &str,
+    reply: &cctui_proto::ws::DispatcherFrameUp,
+) -> Option<DispatchNotification> {
+    let cctui_proto::ws::DispatcherFrameUp::DispatchResult {
+        session_id,
+        handle,
+        namespace,
+        status,
+        error: None,
+        ..
+    } = reply
+    else {
+        return None;
+    };
+    Some(DispatchNotification {
+        event: DispatchEvent::Forwarded,
+        session_id: session_id.clone(),
+        title: format!("Dispatch forwarded → {dispatcher}"),
+        message: format!(
+            "session: {session_id}\nhandle: {handle}\nnamespace: {}\nstatus: {}\n\
+             confirmed by a reply that arrived after the dispatch was reported unconfirmed",
+            namespace.as_deref().unwrap_or("-"),
+            status.as_deref().unwrap_or("dispatched"),
+        ),
+        owner: None,
+        registered: false,
+    })
+}
+
+/// The answer to a dispatch that may have started a worker: a gateway timeout,
+/// never a refusal, naming the session a retry must reuse to join the run.
+fn unconfirmed(session_id: &str, e: &DispatchError) -> (StatusCode, Json<ApiError>) {
+    (
+        StatusCode::GATEWAY_TIMEOUT,
+        Json(ApiError {
+            error: format!(
+                "{e}; the worker may still start: retry with session_id {session_id} to join it"
+            ),
+        }),
+    )
+}
+
+/// Whether a forward failed without proof that no worker exists.
+fn outcome_unknown(out: &DispatchResult<Forwarded>) -> bool {
+    matches!(out, Err((StatusCode::GATEWAY_TIMEOUT, _)))
 }
 
 fn notify_forwarded(
@@ -1287,7 +1644,8 @@ pub async fn execute_dispatch(
         }
         None => None,
     };
-    let mut v = validate_dispatch(state, ctx, &req).await?;
+    let granted = policy.as_ref().map_or(&[][..], |p| p.rules.identities.as_slice());
+    let mut v = validate_dispatch(state, ctx, &req, granted).await?;
     let additions = cctui_server_kernel::accounts_types::dispatch_additions(&req.payload)
         .map_err(|e| bad_request(e.to_string()))?;
     if let Some(joined) = deduplicated_early(state, &req, &v).await {
@@ -1361,7 +1719,8 @@ fn cap_refused(
 /// Reserve policy capacity before forwarding and refund failed or deduplicated uses.
 ///
 /// Forward a policy-bound dispatch only once its use is reserved against the
-/// caps, refunding the use when the forward fails or joins a counted run.
+/// caps, refunding the use when the forward provably placed nothing or joins
+/// a counted run.
 ///
 /// The reservation is a short per-user locked transaction, so no connection
 /// is held across the forward. Without a policy, `forward` runs as is.
@@ -1413,6 +1772,7 @@ where
     };
     let out = forward().await;
     if !out.as_ref().is_ok_and(|(_, r)| counts_as_use(&r.status))
+        && !outcome_unknown(&out)
         && let Err(e) = release_use(pool, use_id).await
     {
         tracing::warn!(%uid, session = %session_id, error = %e, "dispatch policy use not refunded");
@@ -1454,6 +1814,15 @@ async fn forward_recorded(
                 (forwarded, _) => forwarded,
             }
         }
+        Err((StatusCode::GATEWAY_TIMEOUT, e)) => sqlx::query(
+            "UPDATE dispatch_records SET detail = $2 \
+                 WHERE session_id = $1 AND outcome = 'pending'",
+        )
+        .bind(sid)
+        .bind(&e.error)
+        .execute(state.dispatch_pool())
+        .await
+        .map(drop),
         Err((_, e)) => {
             records::set_outcome(state.dispatch_pool(), sid, "refused", Some(e.error.as_str()))
                 .await

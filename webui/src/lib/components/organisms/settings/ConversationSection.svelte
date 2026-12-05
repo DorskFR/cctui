@@ -18,10 +18,6 @@
 	];
 </script>
 
-{#snippet archiveHelp()}
-	{m.settings_archive_shortcut_help()}
-{/snippet}
-
 <SettingSection id="conversation" icon="◰" title={m.settings_group_conversation()}>
 	<SettingGroup>
 		{#if hasFeature('automation') && hasFeature('machine_spawn')}
@@ -60,7 +56,7 @@
 				/>
 			</SettingRow>
 		{/if}
-		<SettingRow label={m.settings_archive_shortcut_label()} helpSlot={archiveHelp}>
+		<SettingRow label={m.settings_archive_shortcut_label()} help={m.settings_archive_shortcut_help()}>
 			<Switch
 				bind:checked={() => settings.state.display.archiveShortcut, () => settings.toggleArchiveShortcut()}
 				label={m.settings_archive_shortcut_label()}

@@ -6,13 +6,11 @@
 	import AppearanceSection from './AppearanceSection.svelte';
 	import LayoutSection from './LayoutSection.svelte';
 	import ConversationDisplaySection from './ConversationDisplaySection.svelte';
-	import GuidesSection from './GuidesSection.svelte';
+	import AboutSection from './AboutSection.svelte';
 	import ProfileSection from './ProfileSection.svelte';
 	import SecuritySection from './SecuritySection.svelte';
 	import MachinesSection from './MachinesSection.svelte';
 	import ProviderAccountsSection from './ProviderAccountsSection.svelte';
-	import PoolsSection from './PoolsSection.svelte';
-	import SharingSection from './SharingSection.svelte';
 	import LaunchSection from './LaunchSection.svelte';
 	import ConversationSection from './ConversationSection.svelte';
 	import ContextSection from './ContextSection.svelte';
@@ -33,6 +31,8 @@
 	import PluginsAdminGroup from './PluginsAdminGroup.svelte';
 	import ServerStorageSection from './ServerStorageSection.svelte';
 	import RedteamSection from './RedteamSection.svelte';
+	import EditorRow from './EditorRow.svelte';
+	import SettingGroup from '#lib/components/molecules/SettingGroup.svelte';
 	import type { SettingsPage } from './settings.logic';
 	import { hasFeature } from '#lib/features.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
@@ -40,11 +40,13 @@
 	let { current, isAdmin }: { current: SettingsPage; isAdmin: boolean } = $props();
 </script>
 
-<div class="pg" class:on={current === 'interface'} data-settings-page="interface" data-journey="page" data-journey-key="interface">
+<div class="pg" class:on={current === 'appearance'} data-settings-page="appearance" data-journey="page" data-journey-key="appearance">
 	<AppearanceSection />
-	<LayoutSection />
 	<ConversationDisplaySection />
-	<GuidesSection />
+</div>
+
+<div class="pg" class:on={current === 'layout'} data-settings-page="layout" data-journey="page" data-journey-key="layout">
+	<LayoutSection />
 </div>
 
 <div class="pg" class:on={current === 'accounts'} data-settings-page="accounts" data-journey="page" data-journey-key="accounts">
@@ -54,20 +56,19 @@
 		<MachinesSection {isAdmin} />
 	{/if}
 	<ProviderAccountsSection active={current === 'accounts'} />
-	{#if hasFeature('account_sharing')}
-		<PoolsSection />
-		<SharingSection active={current === 'accounts'} />
-	{/if}
 </div>
 
 <div class="pg" class:on={current === 'sessions'} data-settings-page="sessions" data-journey="page" data-journey-key="sessions">
 	<LaunchSection />
 	<ConversationSection />
+	<AutomationSection />
+</div>
+
+<div class="pg" class:on={current === 'privacy'} data-settings-page="privacy" data-journey="page" data-journey-key="privacy">
 	{#if hasFeature('context')}
 		<ContextSection />
 	{/if}
 	<PrivacySection />
-	<AutomationSection />
 </div>
 
 <div class="pg" class:on={current === 'notifications'} data-settings-page="notifications" data-journey="page" data-journey-key="notifications">
@@ -83,33 +84,64 @@
 	</div>
 {/if}
 
+<div class="pg" class:on={current === 'about'} data-settings-page="about" data-journey="page" data-journey-key="about">
+	<AboutSection />
+</div>
+
 {#if isAdmin}
 	<div class="pg" class:on={current === 'instance'} data-settings-page="instance" data-journey="page" data-journey-key="instance">
 		<InstanceSection {isAdmin} />
 		<UsersAccessSection {isAdmin} active={current === 'instance'} />
 		<SettingSection id="instance-machines" icon="▣" title={m.settings_sec_instance_machines()} admin>
-			{#if hasFeature('machine_spawn')}
-				<MachineAdaptersGroup isAdmin />
-			{/if}
-			{#if hasFeature('self_update')}
-				<HarnessUpdateGroup />
-			{/if}
+			<SettingGroup>
+				{#if hasFeature('machine_spawn')}
+					<EditorRow label={m.settings_machine_adapters_label()} help={m.settings_machine_adapters_help()} admin>
+						<MachineAdaptersGroup isAdmin />
+					</EditorRow>
+				{/if}
+				{#if hasFeature('self_update')}
+					<EditorRow label={m.settings_harness_update_label()} help={m.settings_harness_update_help()} admin>
+						<HarnessUpdateGroup />
+					</EditorRow>
+				{/if}
+			</SettingGroup>
 		</SettingSection>
-		<SettingSection id="instance-limits" icon="⇪" title={m.settings_sec_limits()} description={m.settings_limits_desc()} admin>
-			{#if hasFeature('child_sessions')}
-				<SpawnLimitsGroup />
-			{/if}
-			{#if hasFeature('uploads')}
-				<UploadsSection {isAdmin} />
-			{/if}
-			<EventRetentionGroup />
+		<SettingSection id="instance-limits" icon="⇪" title={m.settings_sec_limits()} admin>
+			<SettingGroup>
+				{#if hasFeature('child_sessions')}
+					<EditorRow label={m.settings_spawn_limits_label()} help={m.settings_spawn_limits_help()} admin>
+						<SpawnLimitsGroup />
+					</EditorRow>
+				{/if}
+				{#if hasFeature('uploads')}
+					<EditorRow label={m.settings_nav_uploads()} help={m.settings_limits_desc()} admin>
+						<UploadsSection {isAdmin} />
+					</EditorRow>
+				{/if}
+				<EditorRow
+					label={m.settings_event_retention_title()}
+					help={m.settings_sheet_retention_help()}
+					server
+					admin
+				>
+					<EventRetentionGroup />
+				</EditorRow>
+			</SettingGroup>
 		</SettingSection>
 		<SettingSection id="instance-gateway" icon="⇆" title={m.settings_sec_gateway()} admin>
-			<UpstreamHostsGroup />
+			<SettingGroup>
+				<EditorRow label={m.settings_upstreams_label()} help={m.settings_upstreams_help()} admin>
+					<UpstreamHostsGroup />
+				</EditorRow>
+			</SettingGroup>
 		</SettingSection>
 		{#if hasFeature('voice')}
 			<SettingSection id="instance-integrations" icon="⚭" title={m.settings_sec_integrations()} admin>
-				<SpeechGroup />
+				<SettingGroup>
+					<EditorRow label={m.settings_speech_label()} help={m.settings_speech_help()} admin>
+						<SpeechGroup />
+					</EditorRow>
+				</SettingGroup>
 			</SettingSection>
 		{/if}
 		{#if hasFeature('plugins')}
@@ -117,10 +149,23 @@
 				<PluginsAdminGroup {isAdmin} />
 			</SettingSection>
 		{/if}
-		<ServerStorageSection />
-		{#if hasFeature('observability')}
-			<RedteamSection />
-		{/if}
+		<SettingSection id="instance-operations" icon="⛁" title={m.settings_sheet_sec_operations()} admin>
+			<SettingGroup>
+				<EditorRow
+					label={m.settings_server_storage_title()}
+					help={m.settings_sheet_storage_help()}
+					action={m.settings_sheet_open()}
+					admin
+				>
+					<ServerStorageSection />
+				</EditorRow>
+				{#if hasFeature('observability')}
+					<EditorRow label={m.redteam_title()} help={m.redteam_desc()} action={m.settings_sheet_open()} admin>
+						<RedteamSection />
+					</EditorRow>
+				{/if}
+			</SettingGroup>
+		</SettingSection>
 	</div>
 {/if}
 

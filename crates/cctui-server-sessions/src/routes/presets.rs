@@ -10,6 +10,7 @@ use crate::context::SessionsContext;
 use crate::error::AppError;
 use crate::presets::store::{self, WriteError};
 use crate::presets::{ValidPreset, validate};
+use crate::routes::spawn::sharing::{self, SHARING_CONFIRM_HEADER};
 
 type ApiResult<T> = Result<T, AppError>;
 
@@ -125,12 +126,37 @@ pub async fn run<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
     Path(id): Path<Uuid>,
+    headers: axum::http::HeaderMap,
 ) -> ApiResult<(StatusCode, Json<PresetRun>)> {
     ctx.requires(Scope::Dispatch)
         .map_err(|code| AppError::new(code, "running a preset needs the dispatch scope"))?;
+    let confirmed_machine = headers.get(SHARING_CONFIRM_HEADER).and_then(|v| v.to_str().ok());
+    run_confirmed(&state, &ctx, id, confirmed_machine).await
+}
+
+/// Queue a run of preset `id`, refused up front when it would run a personal
+/// harness login of another user that `ctx` has not confirmed sharing.
+pub async fn run_confirmed<S: SessionsContext>(
+    state: &S,
+    ctx: &AuthContext,
+    id: Uuid,
+    confirmed_machine: Option<&str>,
+) -> ApiResult<(StatusCode, Json<PresetRun>)> {
+    let preset = store::get(state.pool(), ctx.owner_filter(), id).await?.ok_or_else(not_found)?;
+    if let Some(machine) = preset.machine_id.filter(|_| preset.user_id == ctx.user_id) {
+        sharing::require_confirmed(
+            state,
+            ctx,
+            &machine.to_string(),
+            preset.adapter_id.as_deref(),
+            confirmed_machine,
+        )
+        .await
+        .map_err(|(code, Json(e))| AppError::new(code, e.error))?;
+    }
     let (lane_id, event) = crate::inbox::schedule::run_now(state.pool(), ctx.owner_filter(), id)
         .await?
         .ok_or_else(not_found)?;
-    crate::inbox::deliver::wake_lane(&state, lane_id);
+    crate::inbox::deliver::wake_lane(state, lane_id);
     Ok((StatusCode::ACCEPTED, Json(PresetRun { event_id: event.id, lane_id })))
 }

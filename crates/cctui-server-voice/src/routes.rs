@@ -15,7 +15,7 @@ use cctui_server_kernel::auth::AuthContext;
 use cctui_server_kernel::error::AppError;
 
 use crate::context::VoiceContext;
-use crate::speech::{MAX_TTS_INPUT_CHARS, SpeechConfig};
+use crate::speech::SpeechConfig;
 
 pub const MAX_AUDIO_BYTES: usize = 10 * 1024 * 1024;
 /// Body ceiling for `/voice/transcribe`: the audio cap plus multipart framing headroom.
@@ -51,9 +51,14 @@ fn config_info(c: SpeechConfig) -> VoiceConfigInfo {
     }
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "config", user_id = %ctx.user_id),
+)]
 pub async fn config<S: VoiceContext>(
     State(state): State<S>,
-    Extension(_ctx): Extension<AuthContext>,
+    Extension(ctx): Extension<AuthContext>,
 ) -> Result<Json<VoiceConfigInfo>, AppError> {
     Ok(Json(config_info(state.read_speech().await?.0)))
 }
@@ -67,6 +72,7 @@ struct AudioForm {
 
 /// The `file`, `language` and `model` parts of a transcribe request, the
 /// audio capped at [`MAX_AUDIO_BYTES`].
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "read_audio_form"))]
 async fn read_audio_form(mut multipart: Multipart) -> Result<AudioForm, AppError> {
     let bad = |msg: &str| AppError::new(StatusCode::BAD_REQUEST, msg);
     let (mut audio, mut mime, mut language, mut model) = (None, None, None, None);
@@ -107,9 +113,14 @@ async fn read_audio_form(mut multipart: Multipart) -> Result<AudioForm, AppError
     Ok(AudioForm { audio, mime, language: trimmed(language), model: trimmed(model) })
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "transcribe", user_id = %ctx.user_id),
+)]
 pub async fn transcribe<S: VoiceContext>(
     State(state): State<S>,
-    Extension(_ctx): Extension<AuthContext>,
+    Extension(ctx): Extension<AuthContext>,
     multipart: Multipart,
 ) -> Result<Json<VoiceTranscript>, AppError> {
     let form = read_audio_form(multipart).await?;
@@ -121,9 +132,14 @@ pub async fn transcribe<S: VoiceContext>(
     Ok(Json(VoiceTranscript { text }))
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "speak", user_id = %ctx.user_id),
+)]
 pub async fn speak<S: VoiceContext>(
     State(state): State<S>,
-    Extension(_ctx): Extension<AuthContext>,
+    Extension(ctx): Extension<AuthContext>,
     Json(req): Json<VoiceSpeakRequest>,
 ) -> Result<Response, AppError> {
     if req.text.trim().is_empty() {
@@ -147,27 +163,21 @@ pub async fn speak<S: VoiceContext>(
     } else {
         None
     };
-    let text = clip_for_speech(summary.as_deref().unwrap_or(text));
-    let stream = client
-        .synthesize_stream(text, req.voice.as_deref(), None, req.speed)
-        .await
-        .map_err(|e| speech_error(&e))?;
-    let mime = audio_mime(&client.config().tts_format);
-    Ok(([(http::header::CONTENT_TYPE, mime)], Body::from_stream(stream)).into_response())
+    let text = summary.as_deref().unwrap_or(text);
+    let (format, stream) =
+        client.synthesize_all(text, req.voice, req.speed).await.map_err(|e| speech_error(&e))?;
+    Ok(([(http::header::CONTENT_TYPE, audio_mime(&format))], Body::from_stream(stream))
+        .into_response())
 }
 
-/// `text` cut to what one synthesis takes, at the last sentence end that fits.
-fn clip_for_speech(text: &str) -> &str {
-    let Some((cut, _)) = text.char_indices().nth(MAX_TTS_INPUT_CHARS) else {
-        return text;
-    };
-    let head = &text[..cut];
-    head.rfind(['.', '!', '?', '\n']).map_or(head, |i| &head[..=i])
-}
-
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "voices", user_id = %ctx.user_id),
+)]
 pub async fn voices<S: VoiceContext>(
     State(state): State<S>,
-    Extension(_ctx): Extension<AuthContext>,
+    Extension(ctx): Extension<AuthContext>,
 ) -> Result<Json<VoiceVoices>, AppError> {
     let client = state.speech_client().await?;
     let voices = client.voices().await.map_err(|e| speech_error(&e))?;
@@ -276,17 +286,6 @@ mod tests {
         assert_eq!((no_tts.enabled, no_tts.stt, no_tts.tts), (true, true, false));
         let off = config_info(SpeechConfig { enabled: false, ..on });
         assert_eq!((off.stt, off.tts), (false, false));
-    }
-
-    #[test]
-    fn overlong_text_is_clipped_at_a_sentence_end() {
-        assert_eq!(clip_for_speech("short. text"), "short. text");
-        let long = format!("{}. {}", "é".repeat(MAX_TTS_INPUT_CHARS - 10), "x".repeat(50));
-        let clipped = clip_for_speech(&long);
-        assert!(clipped.ends_with('.'));
-        assert_eq!(clipped.chars().count(), MAX_TTS_INPUT_CHARS - 9);
-        let unbroken = "y".repeat(MAX_TTS_INPUT_CHARS + 5);
-        assert_eq!(clip_for_speech(&unbroken).len(), MAX_TTS_INPUT_CHARS);
     }
 
     #[test]

@@ -14,6 +14,9 @@ import type { Label } from "@bindings/Label";
 import type { LabelOwner } from "../labels";
 import type { KeepaliveState } from "@bindings/KeepaliveState";
 import type { SessionKeepaliveRequest } from "@bindings/SessionKeepaliveRequest";
+import { m } from "#lib/paraglide/messages.js";
+import { toasts } from "../toast.svelte";
+import type { BatchArchiveResponse } from "@bindings/BatchArchiveResponse";
 
 /** Build a placeholder card for an in-flight dispatch. Mirrors the
  * fields the worker will report once its daemon registers, so the optimistic
@@ -115,7 +118,7 @@ export function useSessionActions() {
       inval();
     },
     // Pin/unpin: pinned sessions sort to the top and are exempt
-    // from auto-archive. Pinning an archived session also un-archives it.
+    // from auto-archive. Pinning an archived session keeps it archived.
     pin: async (id: string) => {
       await api.post<void>(`/sessions/${id}/pin`);
       inval();
@@ -177,8 +180,11 @@ export function useSessionActions() {
     // Batch archive/unarchive. One request, one invalidation.
     archiveMany: async (ids: string[]) => {
       if (ids.length === 0) return;
-      await api.post<void>("/sessions/archive", { ids });
+      const res = await api.post<BatchArchiveResponse>("/sessions/archive", { ids });
+      const refused = res.skipped_pinned.length;
+      if (refused > 0) toasts.info(m.archive_refused_pinned({ count: refused }));
       inval();
+      return res;
     },
     unarchiveMany: async (ids: string[]) => {
       if (ids.length === 0) return;

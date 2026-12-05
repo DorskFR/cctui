@@ -1,27 +1,31 @@
 <script lang="ts">
 	import type { SessionListItem } from '@bindings/SessionListItem';
 	import SessionCard from '#lib/components/organisms/SessionCard.svelte';
-	import { draftPreview } from './sessions.logic';
+	import { useAccounts } from '#lib/queries/index.ts';
+	import RowFrame from './RowFrame.svelte';
+	import { draftPreview, draftRowSession } from './sessions.logic';
 	import type { SessionsPage } from './sessionsPage.svelte';
 
-	// Drafts render through the SAME SessionCard path as every other section, so
-	// they honor the card-view / compact toggles identically; the card surfaces
-	// Launch/Edit/Discard in place of the live-session affordances.
 	let { sp, rows }: { sp: SessionsPage; rows: SessionListItem[] } = $props();
+
+	const accounts = useAccounts();
+	const shaped = $derived(rows.map((s) => draftRowSession(s, accounts.data ?? [])));
 </script>
 
 {#if sp.cardView}
-	<div class="card-grid">{@render draftItems(rows, true)}</div>
-{:else}
-	{@render draftItems(rows, false)}
+	<div class="card-grid">{@render draftItems(shaped, true)}</div>
+{:else if shaped.length > 0}
+	<RowFrame>{@render draftItems(shaped, false)}</RowFrame>
 {/if}
 
 {#snippet draftItems(rows: SessionListItem[], grid: boolean)}
-	{#each rows as s (s.id)}
+	{#each rows as s, i (s.id)}
 		<div class="parent-row">
 			<SessionCard
 				session={s}
 				variant={grid ? 'card' : 'row'}
+				listTop={!grid && i === 0}
+				listBottom={!grid && i === rows.length - 1}
 				showMachine={sp.showMachine}
 				accentHue={sp.accentOf(s)}
 				draft

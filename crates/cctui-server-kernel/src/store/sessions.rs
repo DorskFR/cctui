@@ -85,16 +85,20 @@ impl SessionRowStatus {
     }
 }
 
-/// Whether a row changed.
+/// Mark the row `inactive`: with `unarchive` only an archived row, without it
+/// only a row that is not archived. Whether a row changed.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "set_inactive", session_id = %id))]
 pub async fn set_inactive(
     exec: impl PgExecutor<'_>,
     id: &str,
-    require_archived: bool,
+    unarchive: bool,
 ) -> Result<bool, sqlx::Error> {
-    let sql = if require_archived {
-        "UPDATE sessions SET status = 'inactive' WHERE id = $1 AND status = 'archived'"
+    let sql = if unarchive {
+        "UPDATE sessions SET status = 'inactive', archived_by = NULL \
+         WHERE id = $1 AND status = 'archived'"
     } else {
-        "UPDATE sessions SET status = 'inactive' WHERE id = $1"
+        "UPDATE sessions SET status = 'inactive', archived_by = NULL \
+         WHERE id = $1 AND status <> 'archived'"
     };
     let res = sqlx::query(sql).bind(id).execute(exec).await?;
     Ok(res.rows_affected() > 0)
@@ -103,8 +107,10 @@ pub async fn set_inactive(
 /// Insert a freshly registered session, or reset an existing row to `new`.
 ///
 /// An existing row is only touched when it belongs to `user_id` on
-/// `machine_uuid`; `None` when nothing was written, otherwise whether the row
-/// was inserted rather than reset.
+/// `machine_uuid`, and a parent of another user is dropped; `None` when
+/// nothing was written, otherwise whether the row was inserted rather than
+/// reset.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "upsert_registered", session_id = %session.id, machine_id = %machine_uuid, user_id = %user_id))]
 pub async fn upsert_registered(
     exec: impl PgExecutor<'_>,
     session: &cctui_proto::models::Session,
@@ -113,7 +119,7 @@ pub async fn upsert_registered(
 ) -> Result<Option<bool>, sqlx::Error> {
     let written: Option<bool> = sqlx::query_scalar(
         r"INSERT INTO sessions (id, parent_id, account_id, machine_id, machine_uuid, user_id, working_dir, status, registered_at, last_heartbeat, metadata, model)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, 'new', $8, $9, $10, NULLIF($10->>'model', ''))
+           VALUES ($1, (SELECT p.id FROM sessions p WHERE p.id = $2 AND p.user_id = $6), $3, $4, $5, $6, $7, 'new', $8, $9, $10, NULLIF($10->>'model', ''))
            ON CONFLICT (id) DO UPDATE SET status = 'new', last_heartbeat = $9, metadata = $10, model = COALESCE(sessions.model, EXCLUDED.model)
            WHERE sessions.user_id = EXCLUDED.user_id AND sessions.machine_uuid = EXCLUDED.machine_uuid
            RETURNING (xmax = 0)",
@@ -134,6 +140,7 @@ pub async fn upsert_registered(
 }
 
 /// The subset of `ids` whose session runs on a machine owned by `user_id`.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "visible_session_ids", user_id = %user_id, count = ids.len()))]
 pub async fn visible_session_ids(
     exec: impl PgExecutor<'_>,
     ids: &[String],
@@ -150,6 +157,7 @@ pub async fn visible_session_ids(
     .await
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "adapter_id", session_id = %id))]
 pub async fn adapter_id(
     exec: impl PgExecutor<'_>,
     id: &str,
@@ -160,6 +168,7 @@ pub async fn adapter_id(
         .await
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "working_dir", session_id = %id))]
 pub async fn working_dir(
     exec: impl PgExecutor<'_>,
     id: &str,
@@ -191,6 +200,7 @@ const MAX_DESCENDANT_DEPTH: i32 = 32;
 ///
 /// Depth order is what the caller needs: a live grandchild holds its parent's
 /// worktree, so it must be removed before that parent is.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "descendants", session_id = %root))]
 pub async fn descendants(exec: impl PgExecutor<'_>, root: &str) -> Result<Vec<Child>, sqlx::Error> {
     sqlx::query_as(concat!(
         "WITH RECURSIVE tree AS ( \

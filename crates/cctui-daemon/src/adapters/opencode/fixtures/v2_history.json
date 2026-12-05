@@ -1,0 +1,80 @@
+{
+  "data": [
+    { "id": "msg_h0u", "type": "user", "text": "hi", "time": { "created": 1 } },
+    {
+      "id": "msg_h0a",
+      "type": "assistant",
+      "time": { "created": 2 },
+      "finish": "stop",
+      "cost": 0,
+      "tokens": {
+        "input": 10,
+        "output": 2,
+        "reasoning": 0,
+        "cache": { "read": 0, "write": 0 }
+      },
+      "content": [{ "type": "text", "ordinal": 0, "text": "hello" }]
+    },
+    {
+      "id": "msg_h0i",
+      "type": "idle",
+      "outcome": "succeeded",
+      "time": { "created": 3 }
+    },
+    {
+      "id": "msg_h1u",
+      "type": "user",
+      "text": "list the files",
+      "time": { "created": 4 }
+    },
+    {
+      "id": "msg_h1a",
+      "type": "assistant",
+      "time": { "created": 5 },
+      "finish": "tool-calls",
+      "cost": 0,
+      "tokens": {
+        "input": 90,
+        "output": 10,
+        "reasoning": 0,
+        "cache": { "read": 0, "write": 0 }
+      },
+      "content": [
+        { "type": "text", "ordinal": 0, "text": "Listing the files." },
+        {
+          "type": "tool",
+          "id": "call_1",
+          "name": "shell",
+          "input": { "command": "ls -la", "description": "list files" },
+          "state": "success",
+          "content": [{ "type": "text", "text": "total 8\nREADME.md\n" }]
+        }
+      ]
+    },
+    {
+      "id": "msg_h1b",
+      "type": "assistant",
+      "time": { "created": 6 },
+      "finish": "stop",
+      "cost": 0,
+      "tokens": {
+        "input": 100,
+        "output": 5,
+        "reasoning": 0,
+        "cache": { "read": 0, "write": 0 }
+      },
+      "content": [
+        { "type": "reasoning", "ordinal": 0, "text": "The listing is short." },
+        { "type": "text", "ordinal": 0, "text": "All done." }
+      ]
+    },
+    {
+      "id": "msg_h1i",
+      "type": "idle",
+      "outcome": "succeeded",
+      "time": { "created": 7 }
+    },
+    { "id": "msg_h1m", "type": "model-switched", "time": { "created": 8 } }
+  ],
+  "cursor": { "previous": null, "next": null }
+}

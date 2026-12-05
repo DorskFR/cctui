@@ -36,6 +36,7 @@ const COLS: &str = "id, user_id, name, strategy, failover, created_at";
 ///
 /// `owner` scopes the read the same way `get` does: `None` (the admin token, which has no
 /// user identity of its own) lists every user's pools rather than nobody's.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "list_for_owner", owner = ?owner))]
 pub async fn list_for_owner(
     exec: impl PgExecutor<'_>,
     owner: Option<Uuid>,
@@ -50,6 +51,7 @@ pub async fn list_for_owner(
 }
 
 /// One pool by id. `owner` scopes the read; `None` (the admin token) reads any.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "get", pool_id = %id))]
 pub async fn get(
     exec: impl PgExecutor<'_>,
     id: Uuid,
@@ -67,6 +69,7 @@ pub async fn get(
 /// One pool by the name a spawn typed. Case-insensitive, matching the unique
 /// index, so `Perso` and `perso` are the same pool and neither can be created
 /// twice.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "by_name", user_id = %user_id))]
 pub async fn by_name(
     exec: impl PgExecutor<'_>,
     user_id: Uuid,
@@ -82,6 +85,7 @@ pub async fn by_name(
 }
 
 /// The members of `pool_id` as stored, in election order.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "members", pool_id = %pool_id))]
 pub async fn members(
     exec: impl PgExecutor<'_>,
     pool_id: Uuid,
@@ -100,6 +104,7 @@ pub async fn members(
     .await
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "create", user_id = %user_id))]
 pub async fn create(
     exec: impl PgExecutor<'_>,
     user_id: Uuid,
@@ -120,6 +125,7 @@ pub async fn create(
 }
 
 /// Patch a pool. Every field is optional; `None` leaves it as stored.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "update", pool_id = %id))]
 pub async fn update(
     exec: impl PgExecutor<'_>,
     id: Uuid,
@@ -146,6 +152,7 @@ pub async fn update(
     .await
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "delete", pool_id = %id))]
 pub async fn delete(
     exec: impl PgExecutor<'_>,
     id: Uuid,
@@ -166,6 +173,7 @@ pub async fn delete(
 /// Whole-list replacement rather than add/remove endpoints: order is part of
 /// the meaning under the `ordered` strategy, and a caller reordering members
 /// would otherwise have to guess how two concurrent edits interleave.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "set_members", pool_id = %pool_id))]
 pub async fn set_members(
     pool: &sqlx::PgPool,
     pool_id: Uuid,
@@ -219,6 +227,7 @@ pub struct UsableMember {
 /// fails either test simply is not returned — the pool shrinks quietly to what
 /// is genuinely allowed rather than erroring, and the UI shows why from
 /// [`members`].
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "usable_members", pool_id = %pool_id, user_id = %user_id, family = %family))]
 pub async fn usable_members(
     exec: impl PgExecutor<'_>,
     pool_id: Uuid,
@@ -250,6 +259,7 @@ pub async fn usable_members(
 /// Append a rebind to the session's history. Best-effort by contract: the
 /// caller has already moved the session, and losing the audit row must not
 /// turn a successful failover into a failure.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "record_rebind", session_id = %session_id, pool_id = ?pool_id))]
 pub async fn record_rebind(
     exec: impl PgExecutor<'_>,
     session_id: &str,
@@ -274,6 +284,7 @@ pub async fn record_rebind(
 }
 
 /// A session's account moves, newest first.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "rebinds_for_session", session_id = %session_id))]
 pub async fn rebinds_for_session(
     exec: impl PgExecutor<'_>,
     session_id: &str,

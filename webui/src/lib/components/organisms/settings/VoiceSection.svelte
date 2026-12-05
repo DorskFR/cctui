@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Button, Select, Switch } from '@dorsk/tsumikit';
+	import { Button, SegmentedControl, Select, Switch } from '@dorsk/tsumikit';
 	import SettingGroup from '#lib/components/molecules/SettingGroup.svelte';
 	import SettingRow from '#lib/components/molecules/SettingRow.svelte';
 	import SettingSection from '#lib/components/molecules/SettingSection.svelte';
@@ -50,6 +50,15 @@
 		['en', m.voice_live_language_en],
 		['fr', m.voice_live_language_fr]
 	];
+	const INPUT_MODES = [
+		{ value: 'push', label: m.settings_voice_input_push() },
+		{ value: 'handsfree', label: m.settings_voice_input_handsfree() }
+	];
+	const STYLES = [
+		{ value: 'brief', label: m.settings_voice_style_brief() },
+		{ value: 'normal', label: m.settings_voice_style_normal() },
+		{ value: 'verbose', label: m.settings_voice_style_verbose() }
+	];
 	const pick = (e: Event) => (e.currentTarget as HTMLSelectElement).value;
 
 	const voiceChoices = $derived.by(() => {
@@ -95,19 +104,19 @@
 				</SettingRow>
 			{/if}
 			{#if caps.tts && canPickSpeaker()}
-					<SettingRow label={m.settings_voice_speaker_label()} help={m.settings_voice_speaker_help()}>
-						<Select
-							value={settings.voice.speakerId ?? ''}
-							style="width:100%"
-							aria-label={m.settings_voice_speaker_label()}
-							onchange={(e: Event) => settings.setVoice({ speakerId: pick(e) })}
-						>
-							<option value="">{m.settings_voice_device_default()}</option>
-							{#each speakers as d (d.id)}
-								<option value={d.id}>{d.label}</option>
-							{/each}
-						</Select>
-					</SettingRow>
+				<SettingRow label={m.settings_voice_speaker_label()} help={m.settings_voice_speaker_help()}>
+					<Select
+						value={settings.voice.speakerId ?? ''}
+						style="width:100%"
+						aria-label={m.settings_voice_speaker_label()}
+						onchange={(e: Event) => settings.setVoice({ speakerId: pick(e) })}
+					>
+						<option value="">{m.settings_voice_device_default()}</option>
+						{#each speakers as d (d.id)}
+							<option value={d.id}>{d.label}</option>
+						{/each}
+					</Select>
+				</SettingRow>
 			{/if}
 			{#if caps.stt}
 				<SettingRow label={m.voice_live_language()} help={m.settings_voice_language_help()}>
@@ -163,18 +172,15 @@
 				</SettingRow>
 			{/if}
 			{#if caps.stt}
-				<SettingRow label={m.settings_voice_input_mode_label()}>
-					<Select
-						value={settings.voice.inputMode}
-						style="width:100%"
-						onchange={(e) =>
-							settings.setVoice({
-								inputMode: (e.currentTarget as HTMLSelectElement).value as VoiceInputMode
-							})}
-					>
-						<option value="push">{m.settings_voice_input_push()}</option>
-						<option value="handsfree">{m.settings_voice_input_handsfree()}</option>
-					</Select>
+				<SettingRow label={m.settings_voice_input_mode_label()} selfLabelled>
+					<SegmentedControl
+						options={INPUT_MODES}
+						label={m.settings_voice_input_mode_label()}
+						bind:value={
+							() => settings.voice.inputMode,
+							(v) => settings.setVoice({ inputMode: v as VoiceInputMode })
+						}
+					/>
 				</SettingRow>
 				<SettingRow label={m.settings_voice_autosend_label()} help={m.settings_voice_autosend_help()}>
 					<Switch
@@ -205,19 +211,15 @@
 						{/each}
 					</Select>
 				</SettingRow>
-				<SettingRow label={m.settings_voice_style_label()} help={m.settings_voice_style_help()}>
-					<Select
-						value={settings.voice.spokenStyle}
-						style="width:100%"
-						onchange={(e) =>
-							settings.setVoice({
-								spokenStyle: (e.currentTarget as HTMLSelectElement).value as VoiceSpokenStyle
-							})}
-					>
-						<option value="brief">{m.settings_voice_style_brief()}</option>
-						<option value="normal">{m.settings_voice_style_normal()}</option>
-						<option value="verbose">{m.settings_voice_style_verbose()}</option>
-					</Select>
+				<SettingRow label={m.settings_voice_style_label()} help={m.settings_voice_style_help()} selfLabelled>
+					<SegmentedControl
+						options={STYLES}
+						label={m.settings_voice_style_label()}
+						bind:value={
+							() => settings.voice.spokenStyle,
+							(v) => settings.setVoice({ spokenStyle: v as VoiceSpokenStyle })
+						}
+					/>
 				</SettingRow>
 			{/if}
 		</SettingGroup>

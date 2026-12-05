@@ -1,0 +1,141 @@
+<script lang="ts">
+	import type { SessionListItem } from '@bindings/SessionListItem';
+	import type { GuardStepState } from '@bindings/GuardStepState';
+	import { Badge, Icon, Text, WorkingDir } from '@dorsk/tsumikit';
+	import GuardStepChip from '#lib/components/molecules/GuardStepChip.svelte';
+	import { headerTitleOf } from '#lib/sessionName.ts';
+	import { statusBadgeTone } from '#lib/format.ts';
+	import { sessionEnd, sessionEndTitle } from '#lib/sessionEnd.ts';
+	import { branchOf } from '../../../../routes/sessions/sessions.logic';
+	import { guardOff } from '#lib/tool-guard-bypass.logic.ts';
+	import { useSessionActions } from '#lib/queries/index.ts';
+	import { ws } from '#lib/ws.svelte.ts';
+	import { toasts } from '#lib/toast.svelte.ts';
+	import { errMessage } from '#lib/api.ts';
+	import { m } from '#lib/paraglide/messages.js';
+
+	let {
+		session,
+		archived,
+		collapsed,
+		showStatusBadge
+	}: {
+		session: SessionListItem;
+		archived: boolean;
+		/** Narrow header: one plain line instead of the branch and cwd chips. */
+		collapsed: boolean;
+		showStatusBadge: boolean;
+	} = $props();
+
+	const end = $derived(sessionEnd(session));
+	const branch = $derived(branchOf(session));
+	const showDir = $derived(headerTitleOf(session) !== session.working_dir);
+	const machine = $derived(session.machine_name || session.machine_id.slice(0, 8));
+	const subLine = $derived(
+		[machine, branch, showDir ? session.working_dir.split('/').filter(Boolean).pop() : null].filter(Boolean).join(' · ')
+	);
+
+	// Workflow-guard step: seeded by one HTTP read, then live off the socket.
+	// The pod's guard stays authoritative; a request is answered by its verdict.
+	const sessionActions = useSessionActions();
+	let guardStep = $state<GuardStepState | null>(null);
+	let guardBusy = $state(false);
+	$effect(() => {
+		const id = session.id;
+		guardStep = ws.guardStep(id);
+		const off = ws.onGuardStep(id, (ev) => (guardStep = ev.state));
+		ws.seedGuardStep(id, sessionActions.guardStep(id)).catch(() => {});
+		return off;
+	});
+	async function requestGuardTransition(step: string) {
+		guardBusy = true;
+		try {
+			const res = await sessionActions.guardTransition(session.id, step);
+			const ack = await ws.awaitCommand(res.command_id, 30_000);
+			if (ack.ok) toasts.ok(m.guard_step_moved({ step }));
+			else if (ack.timedOut) toasts.info(m.guard_step_unconfirmed());
+			else toasts.error(m.guard_step_refused({ error: ack.error ?? '?' }));
+		} catch (e) {
+			toasts.error(errMessage(e));
+		} finally {
+			guardBusy = false;
+		}
+	}
+</script>
+
+<div class="tsub" class:collapsed data-journey="head-meta">
+	{#if showStatusBadge}<Badge tone={statusBadgeTone(session.status)}>{session.status}</Badge>{/if}
+	{#if end}<Badge tone={end.tone} title={sessionEndTitle(end)} style={end.muted ? 'opacity:0.6' : undefined}>{end.label}</Badge>{/if}
+	{#if collapsed}
+		<span class="subtext" title={[subLine, session.working_dir].join('\n')}
+			><Text variant="code" size="xs" tone="muted" truncate>{subLine}</Text></span
+		>
+	{:else}
+		{#if branch}
+			<span class="branch">
+				<Badge mono title={m.sessions_branch_title({ branch })} style="display:inline-flex;align-items:center;gap:0.25em;min-width:0;max-width:100%">
+					<Icon name="git-branch" size={12} label={m.sessions_branch_label()} />
+					<span class="ellipsis">{branch}</span>
+				</Badge>
+			</span>
+		{/if}
+		{#if showDir}
+			<span class="cwd">
+				<WorkingDir
+					path={session.working_dir}
+					copy
+					shrink
+					minLeaf={8}
+					title={m.sessions_workdir_copy_title({ path: session.working_dir })}
+				/>
+			</span>
+		{/if}
+	{/if}
+	{#if guardStep && !session.ended_at}
+		<GuardStepChip step={guardStep} disabled={guardBusy} ontransition={archived ? undefined : requestGuardTransition} />
+	{/if}
+	{#if guardOff(session)}
+		<Badge tone="warn" shrink={false} title={m.tool_guard_badge_title()} data-testid="tool-guard-off"
+			>{m.tool_guard_badge()}</Badge
+		>
+	{/if}
+</div>
+
+<style>
+	/* One line, never wrapping: the cwd abbreviates, then the branch gives way. */
+	.tsub {
+		display: flex;
+		align-items: center;
+		gap: var(--sp-2);
+		min-width: 0;
+		overflow: hidden;
+		font-size: var(--fs-xs);
+		white-space: nowrap;
+	}
+	.tsub.collapsed {
+		gap: var(--sp-1);
+	}
+	.subtext,
+	.branch,
+	.cwd {
+		display: inline-flex;
+		min-width: 0;
+		overflow: hidden;
+	}
+	.subtext {
+		flex: 0 1 auto;
+	}
+	.branch {
+		flex: 0 3 auto;
+		max-width: 14rem;
+	}
+	.cwd {
+		flex: 0 1 auto;
+	}
+	.ellipsis {
+		min-width: 0;
+		overflow: hidden;
+		white-space: nowrap;
+		text-overflow: ellipsis;
+	}
+</style>

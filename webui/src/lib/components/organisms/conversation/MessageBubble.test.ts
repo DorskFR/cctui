@@ -50,3 +50,42 @@ describe('MessageBubble', () => {
 		expect(roleColor('unknown')).toBe('var(--text-muted)');
 	});
 });
+
+describe('MessageBubble degraded', () => {
+	it('shows a muted output-trimmed marker on a degraded message', () => {
+		render({ html: '<p>Done.</p>', degraded: true });
+		const tag = document.querySelector('.degraded');
+		expect(tag?.textContent).toBe('output trimmed');
+		expect(tag?.getAttribute('title')).toBe('The model looped; repeated output was elided');
+	});
+
+	it('shows no marker on an ordinary message', () => {
+		render({ html: '<p>Done.</p>' });
+		expect(document.querySelector('.degraded')).toBeNull();
+	});
+});
+
+describe('MessageBubble clamp', () => {
+	it('clamps an assistant prose bubble until expanded', () => {
+		expect(render({ html: '<p>long</p>' })?.classList.contains('clamped')).toBe(true);
+	});
+
+	it('never clamps user bubbles or code bubbles', () => {
+		expect(render({ role: 'user', html: '<p>x</p>' })?.classList.contains('clamped')).toBe(false);
+		if (comp) unmount(comp);
+		comp = null;
+		expect(render({ htmlCode: '<span>x</span>' })?.classList.contains('clamped')).toBe(false);
+	});
+
+	it('offers no toggle when the content fits', () => {
+		render({ html: '<p>short</p>' });
+		expect(document.querySelector('button')).toBeNull();
+	});
+});
+
+describe('MessageBubble unclamped', () => {
+	it('leaves an assistant bubble whole with no toggle', () => {
+		expect(render({ html: '<p>long</p>', unclamped: true })?.classList.contains('clamped')).toBe(false);
+		expect(document.querySelector('button')).toBeNull();
+	});
+});

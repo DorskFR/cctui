@@ -31,7 +31,7 @@ describe('harness picker options', () => {
 
 	it('ships the ACP agents default-off, listed only where a machine enables them', () => {
 		const ids = table.map((h) => h.id);
-		expect(ids).toEqual(['claude-code', 'codex', 'opencode', 'gemini', 'qwen', 'goose']);
+		expect(ids).toEqual(['claude-code', 'codex', 'opencode', 'gemini', 'qwen', 'goose', 'antigravity']);
 		expect(pickableHarnesses(table, ['goose', 'codex']).map((h) => h.id)).toEqual([
 			'codex',
 			'goose'
@@ -41,6 +41,14 @@ describe('harness picker options', () => {
 			expect(harnessCapabilities(acp, table).resume).toBe(true);
 			expect(harnessCapabilities(acp, table).fork).toBe(false);
 		}
+	});
+
+	it('offers Antigravity default-off, on a Google key, in yolo only', () => {
+		expect(pickableHarnesses(table).map((h) => h.id)).not.toContain('antigravity');
+		expect(harnessPermissionModes('antigravity', table)).toEqual(['yolo']);
+		expect(harnessLabel('antigravity', table)).toBe('Antigravity');
+		expect(harnessesForProviders(['google'], table)).toEqual(['gemini', 'antigravity']);
+		expect(harnessForProvider('google', table)).toBe('gemini');
 	});
 
 	it('leaves a default-off row out until a machine enables it', () => {
@@ -102,6 +110,8 @@ describe('brand marks', () => {
 		expect(brandMark({ adapter: 'goose-acp' }, table)).toBe('goose');
 		expect(familyAccent('qwen')).not.toBe(familyAccent('neutral'));
 		expect(familyAccent('goose')).not.toBe(familyAccent('neutral'));
+		expect(brandMark({ adapter: 'antigravity' }, table)).toBe('antigravity');
+		expect(familyAccent('antigravity')).toBe(familyAccent('google'));
 	});
 
 	it('an unknown id or no id wears the neutral glyph, never the claude logo', () => {

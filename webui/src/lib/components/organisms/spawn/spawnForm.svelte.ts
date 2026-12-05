@@ -1,3 +1,4 @@
+import { untrack } from 'svelte';
 import { errMessage } from '#lib/api.ts';
 import type { SpawnRequest } from '@bindings/SpawnRequest';
 import type { SessionProfile } from '@bindings/SessionProfile';
@@ -15,7 +16,6 @@ import {
 	endpoints
 } from '#lib/queries/index.ts';
 import { toasts } from '#lib/toast.svelte.ts';
-import { submitChordLabel } from '#lib/platform.ts';
 import {
 	drafts,
 	promptHistory,
@@ -30,7 +30,7 @@ import {
 import { recordProfileUse, PROFILE_USES } from '#lib/spawnMemory.ts';
 import { attachmentStore } from '#lib/attachmentStore.ts';
 import { PromptAttachments } from '#lib/promptAttachments.svelte.ts';
-import { BRIEF_FILE_NAME, FOLLOWUP_RELATION } from '#lib/followup.ts';
+import { BRIEF_FILE_NAME, FOLLOWUP_RELATION, takeFollowupFiles } from '#lib/followup.ts';
 import { settings } from '#lib/settings.svelte.ts';
 import { m } from '#lib/paraglide/messages.js';
 import type { EnvRow, Form, SpawnPrefill, Target } from './types';
@@ -71,6 +71,7 @@ export interface SpawnFormOptions {
 	 *  caller that wants to show the session immediately needs it. */
 	onspawned: (sessionId: string | null) => void;
 	prefill?: SpawnPrefill | null;
+	files?: readonly File[];
 	autosaveDelay?: () => number;
 	docked?: () => boolean;
 }
@@ -154,6 +155,8 @@ export class SpawnForm {
 	contextPins = $state<string[]>([]);
 	usageRaw = $state(drafts.get(PROFILE_USES));
 	spawnFailure = $state<string | null>(null);
+	/** Settles the open sharing warning: true to spawn anyway. */
+	sharingAnswer = $state<((confirmed: boolean) => void) | null>(null);
 	joinLabel = $state('');
 	pendingDispatchId = $state<string | null>(null);
 
@@ -172,6 +175,8 @@ export class SpawnForm {
 	private autosaveSnapshot: string | null = null;
 	readonly followupParent: string | null;
 	private readonly followupFile: string;
+	/** Files handed over on open: a follow-up's staged files or a share's. */
+	private readonly carried: File[];
 
 	machineList = $derived(this.machines.data ?? []);
 	dispatcherIds = $derived(this.dispatchers.data ?? []);
@@ -250,9 +255,7 @@ export class SpawnForm {
 			this.spawnValid &&
 			this.att.images.pending.length === 0
 	);
-	spawnLabel = $derived(
-		`${this.target !== 'machine' ? m.spawn_action_dispatch() : m.spawn_action_spawn()} (${submitChordLabel()})`
-	);
+	spawnLabel = $derived(this.target !== 'machine' ? m.spawn_action_dispatch() : m.spawn_action_spawn());
 	noMachines = $derived(this.target === 'machine' && this.machineList.length === 0);
 	disabledReason = $derived(
 		this.noMachines
@@ -285,6 +288,8 @@ export class SpawnForm {
 		this.followupParent =
 			prefill?.relation === FOLLOWUP_RELATION ? (prefill.parent_session_id ?? null) : null;
 		this.followupFile = this.followupParent ? (prefill?.followup_file ?? '') : '';
+		this.carried = this.followupParent ? takeFollowupFiles(this.followupParent) : [...(opts.files ?? [])];
+		if (this.followupParent && !prefill?.draft_id) this.draftId = null;
 		this.archiveSource =
 			prefill?.archive_source === '1' || drafts.get(FOLLOWUP_ARCHIVE_SOURCE) === '1';
 		this.effects();
@@ -432,8 +437,13 @@ export class SpawnForm {
 	}
 
 	private restoreFiles() {
+		if (this.followupParent || this.carried.length) {
+			untrack(() => (this.files = this.withFollowupFiles(this.files)));
+			this.filesRestored = true;
+			return;
+		}
 		let live = true;
-		void this.att.restore(this.loadKey, (files) => this.withFollowupBrief(files)).then((ok) => {
+		void this.att.restore(this.loadKey).then((ok) => {
 			if (!live || !ok) return;
 			this.filesRestored = true;
 			if (this.loadKey !== this.slotKey) void attachmentStore.clear(this.loadKey);
@@ -443,9 +453,19 @@ export class SpawnForm {
 		};
 	}
 
-	private withFollowupBrief(files: File[]): File[] {
-		if (!this.followupFile || files.some((f) => f.name === BRIEF_FILE_NAME)) return files;
-		return [...files, new File([this.followupFile], BRIEF_FILE_NAME, { type: 'text/markdown' })];
+	private withFollowupFiles(files: File[]): File[] {
+		const names = new Set(files.map((f) => f.name));
+		const out = [...files, ...this.carried.filter((f) => !names.has(f.name))];
+		if (!this.followupFile || names.has(BRIEF_FILE_NAME)) return out;
+		return [...out, new File([this.followupFile], BRIEF_FILE_NAME, { type: 'text/markdown' })];
+	}
+
+	/** Carried files the prompt still names that this launch would not upload. */
+	droppedCarried(): string[] {
+		const shipped = new Set((this.target === 'machine' ? this.uploadFiles : []).map((f) => f.name));
+		return this.carried
+			.map((f) => f.name)
+			.filter((n) => !shipped.has(n) && this.form.prompt.includes(`[${n}]`));
 	}
 
 	cancelAutosave() {
@@ -505,6 +525,16 @@ export class SpawnForm {
 		this.draftId = null;
 		this.actions.discardDraft(id).catch(() => {});
 	}
+	/** Show the sharing warning and wait for the spawner's answer. */
+	askSharing(): Promise<boolean> {
+		this.sharingAnswer?.(false);
+		return new Promise((resolve) => {
+			this.sharingAnswer = (confirmed) => {
+				this.sharingAnswer = null;
+				resolve(confirmed);
+			};
+		});
+	}
 	/** The form is done with: reset it and hand back to the host. */
 	finish(sessionId: string | null = null) {
 		this.resetForm();
@@ -535,6 +565,11 @@ export class SpawnForm {
 
 	submit = async () => {
 		if (!this.valid || this.busy) return;
+		const dropped = this.droppedCarried();
+		if (dropped.length) {
+			toasts.error(m.followup_attach_dropped({ names: dropped.join(', ') }));
+			return;
+		}
 		this.busy = true;
 		promptHistory.push(this.form.prompt);
 		try {

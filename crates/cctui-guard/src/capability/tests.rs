@@ -5,6 +5,7 @@ use serde_json::json;
 
 use super::*;
 use crate::engine::{Verdict, WorkflowEngine};
+use crate::exec::ExecRequest;
 use crate::ir::Workflow;
 
 const TICKET_REGISTRY: &str = r#"
@@ -611,4 +612,17 @@ fn example_pack_denial_and_why_name_the_step_and_its_grants() {
     assert_eq!(exec(&engine, "/usr/bin/git", &["git", "push", "origin", "main"]), expected);
     assert_eq!(engine.check("Bash", &json!({ "command": "git push origin main" })), expected);
     assert_eq!(engine.why_header(), format!("step 1: {title}\ngranted: {granted}\n"));
+}
+
+#[test]
+fn every_effective_exec_must_be_granted() {
+    let dir = tempfile::tempdir().unwrap();
+    let reg = registry(&[(TICKET_REGISTRY, "--capabilities")]);
+    let engine = engine_for(&dir, GRANT_PROMPT, &reg);
+    let argv = names(&["cargo", "test"]);
+    let as_curl = [ExecRequest { path: "/usr/bin/curl".into(), argv: argv.clone() }];
+    let v = engine.check_exec_as("/work/bin/cargo", &argv, &[], &as_curl);
+    assert!(matches!(&v, Verdict::Deny { reason } if reason.contains("curl")), "{v:?}");
+    let as_cargo = [ExecRequest { path: "/usr/bin/cargo".into(), argv: argv.clone() }];
+    assert_eq!(engine.check_exec_as("/work/bin/cargo", &argv, &[], &as_cargo), Verdict::Allow);
 }

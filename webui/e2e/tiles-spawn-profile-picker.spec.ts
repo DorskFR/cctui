@@ -97,7 +97,7 @@ async function inViewport(locator: Locator) {
 const trigger = (dialog: Locator) => dialog.locator('[data-journey="profiles"] [data-journey="profile-trigger"]');
 const panel = (page: Page) => page.locator('[data-journey="profiles"] [popover]:popover-open');
 
-test('390px: closed, the picker is one card and Labels/Files/Env vars and Launch need no scroll', async ({ page }) => {
+test('390px: closed, the picker is one card and Labels/Files/Env vars/Context and Launch need no scroll', async ({ page }) => {
 	await stub(page);
 	const dialog = await openSpawn(page);
 
@@ -109,7 +109,18 @@ test('390px: closed, the picker is one card and Labels/Files/Env vars and Launch
 	await inViewport(dialog.getByText('Labels', { exact: true }).first());
 	await inViewport(dialog.getByText('Files', { exact: true }).first());
 	await inViewport(dialog.getByText('Env vars', { exact: true }).first());
+	const addonTops = await dialog
+		.locator('[data-journey="spawn-addons"] > *')
+		.evaluateAll((els) =>
+			els
+				.map((el) => el.getBoundingClientRect())
+				.filter((r) => r.height > 0)
+				.map((r) => r.top + r.height / 2)
+		);
+	expect(addonTops.length).toBe(4);
+	expect(Math.max(...addonTops) - Math.min(...addonTops)).toBeLessThan(4);
 	await inViewport(dialog.getByRole('button', { name: /^Launch/ }));
+	await expect(dialog.locator('.chord-hint').first()).toBeVisible();
 
 	const scrolled = await dialog.evaluate((root) =>
 		[root, ...root.querySelectorAll('*')]
@@ -263,4 +274,15 @@ test('New profile writes nothing until Create profile, and Cancel leaves the lis
 	await form.getByRole('button', { name: 'Create profile' }).click();
 	await expect.poll(() => writes).toEqual(['POST /api/v1/profiles']);
 	await expect(form).toHaveCount(0);
+});
+
+test.describe('coarse pointer', () => {
+	test.use({ hasTouch: true, isMobile: true });
+
+	test('390px: no keyboard hint, and the button reads Launch alone', async ({ page }) => {
+		await stub(page);
+		const dialog = await openSpawn(page);
+		await expect(dialog.locator('.chord-hint').first()).toBeHidden();
+		await expect(dialog.getByRole('button', { name: 'Launch', exact: true })).toBeVisible();
+	});
 });

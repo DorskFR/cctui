@@ -15,7 +15,8 @@ const KINDS: Record<string, () => string> = {
 	session_stuck: m.notif_kind_session_stuck,
 	system_alert: m.notif_kind_system_alert,
 	inbox_stuck: m.notif_kind_inbox_stuck,
-	dispatch_failed: m.notif_kind_dispatch_failed
+	dispatch_failed: m.notif_kind_dispatch_failed,
+	limit_reset: m.notif_kind_limit_reset
 };
 
 export const channelLabel = (channel: string): string => CHANNELS[channel]?.() ?? channel;

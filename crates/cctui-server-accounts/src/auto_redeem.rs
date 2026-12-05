@@ -173,6 +173,7 @@ fn decide_claude(policy: &Policy, usage: &Value) -> Decision {
 }
 
 /// `true` when a reset was claimed on the credential within `within_secs`.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "recently_redeemed", provider_id = %provider_id))]
 pub async fn recently_redeemed(pool: &PgPool, provider_id: Uuid, within_secs: i64) -> bool {
     sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS (SELECT 1 FROM account_limit_resets \
@@ -186,6 +187,7 @@ pub async fn recently_redeemed(pool: &PgPool, provider_id: Uuid, within_secs: i6
 }
 
 /// `true` when a named credit already settled as spent, by any replica or by hand.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "already_claimed", provider_id = %provider_id))]
 pub async fn already_claimed(pool: &PgPool, provider_id: Uuid, credit_id: &str) -> bool {
     sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS (SELECT 1 FROM account_limit_resets \
@@ -217,6 +219,7 @@ pub struct ClaimLock {
 }
 
 impl ClaimLock {
+    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "try_acquire", provider_id = %provider_id))]
     pub async fn try_acquire(pool: &PgPool, provider_id: Uuid) -> Option<Self> {
         let key = lock_key(provider_id);
         let mut conn = pool.acquire().await.ok()?;
@@ -230,6 +233,7 @@ impl ClaimLock {
 
     /// Unlock. A connection whose unlock failed is closed rather than returned
     /// to the pool, so a stale lock never rides along into another query.
+    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "release"))]
     pub async fn release(mut self) {
         let Some(mut conn) = self.conn.take() else { return };
         let unlocked = sqlx::query_scalar::<_, bool>("SELECT pg_advisory_unlock($1)")
@@ -256,6 +260,7 @@ struct Candidate {
 /// (refreshed at most once per cache TTL, never on demand here), and a credit
 /// is spent at most once across replicas. Best-effort: every failure is logged
 /// and the next tick retries.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "sweep"))]
 pub async fn sweep(state: &impl AccountsHost) {
     let rows: Vec<Candidate> = match sqlx::query_as(
         "SELECT p.id, p.provider, a.name AS account_name, p.provider_settings \
@@ -290,6 +295,7 @@ pub async fn sweep(state: &impl AccountsHost) {
     }
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "redeem_once", provider_id = %row.id))]
 async fn redeem_once(
     state: &impl AccountsHost,
     row: &Candidate,

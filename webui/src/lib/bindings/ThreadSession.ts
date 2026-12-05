@@ -4,4 +4,8 @@ export type ThreadSession = { id: string, name?: string | null, working_dir: str
 /**
  * The entry this one follows up on; `None` on the thread's root.
  */
-parent_id?: string | null, };
+parent_id?: string | null, 
+/**
+ * Put away: opening it lands on the follow-up that carried it on.
+ */
+archived?: boolean, };

@@ -7,6 +7,10 @@ import type { SessionContextResponse } from "@bindings/SessionContextResponse";
 import type { BulkContextUpdate } from "@bindings/BulkContextUpdate";
 import type { BulkContextOutcome } from "@bindings/BulkContextOutcome";
 import type { AttachedContextRef } from "@bindings/AttachedContextRef";
+import type { SettlePendingRequest } from "@bindings/SettlePendingRequest";
+import type { ContextRevision } from "@bindings/ContextRevision";
+import type { MachineGroup } from "@bindings/MachineGroup";
+import type { MachineGroupSpec } from "@bindings/MachineGroupSpec";
 import { endpoints } from "./endpoints";
 import { qk } from "./keys";
 import { hasFeature } from "#lib/features.svelte.ts";
@@ -14,6 +18,12 @@ import { hasFeature } from "#lib/features.svelte.ts";
 const list = <T>(v: unknown): T[] => (Array.isArray(v) ? v : []);
 const field = (v: unknown, key: string): unknown =>
   v && typeof v === "object" ? (v as Record<string, unknown>)[key] : undefined;
+
+/** The item as the user saw it, so the server refuses to settle a proposal
+ * that changed since. */
+export const renderedAs = (
+  item: Pick<ContextItem, "version" | "updated_at">,
+): SettlePendingRequest => ({ version: item.version, updated_at: item.updated_at });
 
 /** A server that predates these endpoints answers 404 or another shape; the
  * drawer and spawn modal must still render, so every body is coerced. */
@@ -43,12 +53,65 @@ export const asAttached = (v: unknown): AttachContextResponse => ({
   unknown: list(field(v, "unknown")),
 });
 
+export const asRevisions = (v: unknown): ContextRevision[] =>
+  list<ContextRevision>(v)
+    .filter((r) => !!r && typeof r === "object" && typeof r.version === "number" && !!r.spec)
+    .sort((a, b) => b.version - a.version);
+export const asGroups = (v: unknown): MachineGroup[] =>
+  list<MachineGroup>(v)
+    .filter((g) => !!g && typeof g === "object" && typeof g.id === "string")
+    .map((g) => ({ ...g, machine_ids: list<string>(g.machine_ids) }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+
+/** `group_machines` is the server's reading of `groups`; it is never written back. */
+export const writableSpec = (spec: ContextItemSpec): ContextItemSpec => {
+  const { group_machines: _resolved, ...match } = spec.match;
+  return { ...spec, match };
+};
+
 export const useContextItems = (enabled: () => boolean = () => true) =>
   createQuery(() => ({
     queryKey: qk.context,
     queryFn: async () => asItems(await endpoints.contextItems()),
     enabled: enabled() && hasFeature("context"),
   }));
+
+export const useContextRevisions = (id: () => string | null) =>
+  createQuery(() => ({
+    queryKey: qk.contextRevisions(id() ?? ""),
+    queryFn: async () => asRevisions(await endpoints.contextRevisions(id() ?? "")),
+    enabled: !!id() && hasFeature("context"),
+    retry: false,
+  }));
+
+export const useMachineGroups = (enabled: () => boolean = () => true) =>
+  createQuery(() => ({
+    queryKey: qk.contextGroups,
+    queryFn: async () => asGroups(await endpoints.machineGroups()),
+    enabled: enabled() && hasFeature("context"),
+    retry: false,
+  }));
+
+export function useMachineGroupActions() {
+  const qc = useQueryClient();
+  const invalidate = () => qc.invalidateQueries({ queryKey: qk.context });
+  return {
+    create: async (spec: MachineGroupSpec): Promise<MachineGroup> => {
+      const group = await endpoints.createMachineGroup(spec);
+      await invalidate();
+      return group;
+    },
+    update: async (id: string, spec: MachineGroupSpec): Promise<MachineGroup> => {
+      const group = await endpoints.updateMachineGroup(id, spec);
+      await invalidate();
+      return group;
+    },
+    remove: async (id: string): Promise<void> => {
+      await endpoints.deleteMachineGroup(id);
+      await invalidate();
+    },
+  };
+}
 
 export interface ContextCoords {
   machine_id?: string;
@@ -109,12 +172,12 @@ export function useContextActions() {
   const invalidate = () => qc.invalidateQueries({ queryKey: qk.context });
   return {
     create: async (spec: ContextItemSpec): Promise<ContextItem> => {
-      const item = await endpoints.createContextItem(spec);
+      const item = await endpoints.createContextItem(writableSpec(spec));
       await invalidate();
       return item;
     },
     update: async (id: string, spec: ContextItemSpec): Promise<ContextItem> => {
-      const item = await endpoints.updateContextItem(id, { spec });
+      const item = await endpoints.updateContextItem(id, { spec: writableSpec(spec) });
       await invalidate();
       return item;
     },
@@ -127,15 +190,19 @@ export function useContextActions() {
       await invalidate();
       return list<BulkContextOutcome>(field(res, "outcomes"));
     },
-    approvePending: async (id: string): Promise<ContextItem> => {
-      const item = await endpoints.approveContextPending(id);
-      await invalidate();
-      return item;
+    approvePending: async (seen: ContextItem): Promise<ContextItem> => {
+      try {
+        return await endpoints.approveContextPending(seen.id, renderedAs(seen));
+      } finally {
+        await invalidate();
+      }
     },
-    rejectPending: async (id: string): Promise<ContextItem> => {
-      const item = await endpoints.rejectContextPending(id);
-      await invalidate();
-      return item;
+    rejectPending: async (seen: ContextItem): Promise<ContextItem> => {
+      try {
+        return await endpoints.rejectContextPending(seen.id, renderedAs(seen));
+      } finally {
+        await invalidate();
+      }
     },
   };
 }

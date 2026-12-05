@@ -28,7 +28,6 @@ import type { UserActionList } from "@bindings/UserActionList";
 import type { UserActionStatus } from "@bindings/UserActionStatus";
 import type { NotificationList } from "@bindings/NotificationList";
 import type { NotificationTransition } from "@bindings/NotificationTransition";
-import type { NotificationReadAll } from "@bindings/NotificationReadAll";
 import type { NotificationActRequest } from "@bindings/NotificationActRequest";
 import type { NotificationSettings } from "@bindings/NotificationSettings";
 import type { NotificationEndpoint } from "@bindings/NotificationEndpoint";
@@ -38,7 +37,11 @@ import type { ConversationSearchResponse } from "@bindings/ConversationSearchRes
 import type { SpawnRequest } from "@bindings/SpawnRequest";
 import type { ContextItem } from "@bindings/ContextItem";
 import type { ContextItemSpec } from "@bindings/ContextItemSpec";
+import type { ContextRevision } from "@bindings/ContextRevision";
+import type { MachineGroup } from "@bindings/MachineGroup";
+import type { MachineGroupSpec } from "@bindings/MachineGroupSpec";
 import type { UpdateContextItemRequest } from "@bindings/UpdateContextItemRequest";
+import type { SettlePendingRequest } from "@bindings/SettlePendingRequest";
 import type { BulkContextUpdate } from "@bindings/BulkContextUpdate";
 import type { BulkContextResponse } from "@bindings/BulkContextResponse";
 import type { ResolvedContextResponse } from "@bindings/ResolvedContextResponse";
@@ -259,7 +262,7 @@ export const endpoints = {
     } satisfies DeviceAuthDecision),
   /** Passkeys enrolled on the caller's account. */
   passkeys: () => api.get<PasskeyListResponse>("/passkeys"),
-  /** Begin enrolling a passkey; the options go to `navigator.credentials.create()`. */
+  /** Begin enrolling a passkey; the options go to kagi's `createPasskey`. */
   passkeyRegisterStart: () => api.post<PasskeyChallenge>("/passkeys/register/start"),
   /** Store the credential the authenticator just produced. */
   passkeyRegisterFinish: (body: PasskeyRegisterFinish) =>
@@ -310,7 +313,6 @@ export const endpoints = {
     api.patch<Bookmark>(path("patch_bookmarks_by_id", { id }), body),
   deleteBookmark: (id: string) =>
     api.del<void>(path("delete_bookmarks_by_id", { id })),
-  inboxEvents: () => api.get<InboxEvent[]>(path("get_inbox_events")),
   inboxLaneEvents: (lane: string) =>
     api.get<InboxEvent[]>(path("get_inbox_events"), { lane }),
   presets: () => api.get<LaunchPreset[]>(path("get_presets")),
@@ -403,10 +405,19 @@ export const endpoints = {
         Object.entries(q).filter(([, v]) => !!v),
       ).toString()}`,
     ),
-  approveContextPending: (id: string) =>
-    api.post<ContextItem>(`/context/${id}/pending/approve`, {}),
-  rejectContextPending: (id: string) =>
-    api.post<ContextItem>(`/context/${id}/pending/reject`, {}),
+  contextRevisions: (id: string) =>
+    api.get<ContextRevision[]>(`/context/${encodeURIComponent(id)}/revisions`),
+  machineGroups: () => api.get<MachineGroup[]>("/context/groups"),
+  createMachineGroup: (body: MachineGroupSpec) =>
+    api.post<MachineGroup>("/context/groups", body),
+  updateMachineGroup: (id: string, body: MachineGroupSpec) =>
+    api.patch<MachineGroup>(`/context/groups/${encodeURIComponent(id)}`, body),
+  deleteMachineGroup: (id: string) =>
+    api.del<void>(`/context/groups/${encodeURIComponent(id)}`),
+  approveContextPending: (id: string, seen: SettlePendingRequest = {}) =>
+    api.post<ContextItem>(`/context/${id}/pending/approve`, seen),
+  rejectContextPending: (id: string, seen: SettlePendingRequest = {}) =>
+    api.post<ContextItem>(`/context/${id}/pending/reject`, seen),
   sessionContext: (sessionId: string) =>
     api.get<SessionContextResponse>(
       `/sessions/${encodeURIComponent(sessionId)}/context`,
@@ -550,8 +561,6 @@ export const endpoints = {
     api.post<NotificationTransition>(
       path("post_notifications_by_id_dismiss", { id }) + (confirm ? "?confirm=true" : ""),
     ),
-  readAllNotifications: () =>
-    api.post<NotificationReadAll>(path("post_notifications_read_all")),
   notificationSettings: () =>
     api.get<NotificationSettings>(path("get_notifications_settings")),
   notificationEndpoints: () =>
@@ -637,6 +646,8 @@ export const endpoints = {
     api.get<MachineRow[]>(`/admin/users/${userId}/machines`),
   tokens: (userId: string) =>
     api.get<UserTokenRow[]>(`/admin/users/${userId}/tokens`),
+  userPasskeys: (userId: string) =>
+    api.get<PasskeyListResponse>(`/admin/users/${userId}/passkeys`),
   /** A user's scope ceiling. Self or admin. */
   userAcls: (userId: string) =>
     api.get<UserAclsResponse>(`/users/${userId}/acls`),

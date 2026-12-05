@@ -5,7 +5,9 @@
 	import { hasFeature } from '#lib/features.svelte.ts';
 	import HeadlessServerNotice from '#lib/components/organisms/HeadlessServerNotice.svelte';
 	import MaintenanceScreen from '#lib/components/organisms/MaintenanceScreen.svelte';
-	import ReconnectBanner from '#lib/components/organisms/ReconnectBanner.svelte';
+	import { ReconnectToast } from '#lib/reconnectToast.ts';
+	import { now } from '#lib/clock.svelte.ts';
+	import { untrack } from 'svelte';
 	import { backendHealth } from '#lib/backendHealth.svelte.ts';
 	import '@dorsk/tsumikit/looks/depth.css';
 	import '@dorsk/tsumikit/looks/tactile.css';
@@ -49,12 +51,14 @@
 		if (updated.current && !willUnload && to?.url) location.href = to.url.href;
 	});
 
-	// A plugin's full page and the Sessions tiles mode manage their own
+	// A plugin's full page, the Context page and the Sessions tiles mode manage their own
 	// full-height layout, so they render outside the width-capped Container and
 	// without content padding.
 	const isApp = $derived(page.url.pathname.startsWith('/apps/'));
+	const isContext = $derived(/^\/context\/?$/.test(page.url.pathname));
+	const isFullPage = $derived(isApp || isContext);
 	const isTiles = $derived(page.url.pathname.startsWith('/sessions') && sessionsView.tiles);
-	const bleed = $derived(isApp || isTiles);
+	const bleed = $derived(isFullPage || isTiles);
 
 	// Every route renders in the --content-wide column; only the session list's
 	// width is user-settable (Settings › Session list), and the cap only bites
@@ -106,6 +110,18 @@
 	});
 	ws.bindQueryClient(queryClient);
 	const serverVersion = () => queryClient.getQueryData<VersionInfo>(qk.version)?.version;
+
+	const reconnectToast = new ReconnectToast(() => backendHealth.retryNow());
+	$effect(() => {
+		const view = {
+			outage: backendHealth.outage,
+			nextRetryAt: backendHealth.nextRetryAt,
+			probing: backendHealth.probing
+		};
+		const at = view.outage === 'reconnecting' ? now() : 0;
+		untrack(() => reconnectToast.sync(view, at));
+	});
+	$effect(() => () => reconnectToast.clear());
 
 	$effect(() =>
 		backendHealth.onRecover(() => {
@@ -203,13 +219,6 @@
 	<!-- Remount the tree on a language flip so labels captured in component-init
 	     `const`s (not just reactive template reads) re-localize live. -->
 	{#key locale.current}
-		{#if backendHealth.outage === 'reconnecting'}
-			<ReconnectBanner
-				nextRetryAt={backendHealth.nextRetryAt}
-				probing={backendHealth.probing}
-				onretry={() => backendHealth.retryNow()}
-			/>
-		{/if}
 		{#if backendHealth.outage === 'offline'}
 			<MaintenanceScreen
 				nextRetryAt={backendHealth.nextRetryAt}
@@ -223,8 +232,9 @@
 				<Header />
 				<main
 					class="content"
-					class:app={isApp}
+					class:app={isFullPage}
 					class:tiles={isTiles}
+					class:fit={isContext}
 					class:dock-left={!!docks?.left}
 					class:dock-right={!!docks?.right}
 					style:--dock-left-w={docks?.left ?? undefined}
@@ -302,7 +312,8 @@
 	/* `flex: 1` would make the flex basis 0 and let the automatic minimum size
 	   floor this at the tiles' min-content height — the window height is the
 	   whole point here, so opt out of flexing and let the panes scroll inside. */
-	.content.tiles {
+	.content.tiles,
+	.content.fit {
 		flex: none;
 		min-height: 0;
 		overflow: hidden;

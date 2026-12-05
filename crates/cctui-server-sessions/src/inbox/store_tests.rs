@@ -109,7 +109,7 @@ async fn a_missing_source_id_never_dedups() {
 }
 
 #[tokio::test]
-async fn only_a_pending_event_can_be_cancelled() {
+async fn only_a_pending_or_dead_event_can_be_cancelled() {
     let name = "inbox_cancel";
     let Some(pool) = pool(name).await else { return };
     let (uid, sid) = seed_session(&pool, name).await;
@@ -123,18 +123,43 @@ async fn only_a_pending_event_can_be_cancelled() {
     assert_eq!(cancel(&pool, Some(uid), pending).await.unwrap(), Cancel::Cancelled);
     assert_eq!(
         cancel(&pool, Some(uid), pending).await.unwrap(),
-        Cancel::NotPending("cancelled".to_owned())
+        Cancel::NotCancellable("cancelled".to_owned())
     );
     assert_eq!(
         cancel(&pool, Some(uid), delivered).await.unwrap(),
-        Cancel::NotPending("delivered".to_owned())
+        Cancel::NotCancellable("delivered".to_owned())
     );
     assert_eq!(cancel(&pool, Some(uid), Uuid::new_v4()).await.unwrap(), Cancel::NotFound);
     assert!(get(&pool, Some(stranger), pending).await.unwrap().is_none());
     assert_eq!(
         cancel(&pool, None, delivered).await.unwrap(),
-        Cancel::NotPending("delivered".to_owned()),
+        Cancel::NotCancellable("delivered".to_owned()),
         "an admin is refused too"
+    );
+}
+
+#[tokio::test]
+async fn a_dead_event_is_dismissed_by_its_owner_and_keeps_its_error() {
+    let name = "inbox_cancel_dead";
+    let Some(pool) = pool(name).await else { return };
+    let (uid, sid) = seed_session(&pool, name).await;
+    let (stranger, _) = seed_session(&pool, name).await;
+    let lane = session_lane(&pool, uid, &sid).await.unwrap();
+    let dead = insert_event(&pool, &event(lane, uid, Some("x"))).await.unwrap().id;
+    sqlx::query("UPDATE inbox_events SET status = 'dead', attempts = 11, last_error = 'offline' WHERE id = $1")
+        .bind(dead)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    assert_eq!(cancel(&pool, Some(stranger), dead).await.unwrap(), Cancel::NotFound);
+    assert_eq!(cancel(&pool, Some(uid), dead).await.unwrap(), Cancel::Cancelled);
+    let row = get(&pool, Some(uid), dead).await.unwrap().expect("kept for the history");
+    assert_eq!(row.status, "cancelled");
+    assert_eq!(row.last_error.as_deref(), Some("offline"));
+    assert_eq!(
+        retry(&pool, Some(uid), dead).await.unwrap(),
+        Retry::NotDead("cancelled".to_owned())
     );
 }
 

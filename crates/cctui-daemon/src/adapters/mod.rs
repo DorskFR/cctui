@@ -6,6 +6,7 @@ pub mod claude_code;
 pub mod codex;
 #[cfg(test)]
 mod conformance_tests;
+pub mod degenerate;
 pub mod gateway_env;
 pub mod opencode;
 pub(crate) mod pty_watch;

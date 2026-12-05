@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use cctui_daemon::adapter_runtime::{Adapter, AdapterCtx};
 use cctui_daemon::adapters::acp::AcpAdapter;
-use cctui_daemon::adapters::acp::modes::{GEMINI_STYLE, ModeTable};
+use cctui_daemon::adapters::acp::modes::{ANTIGRAVITY_STYLE, GEMINI_STYLE, ModeTable};
 use cctui_daemon::adapters::acp::persist::SessionStore;
 use cctui_daemon::adapters::acp::rows::AgentRow;
 use cctui_daemon::client::ServerClient;
@@ -715,10 +715,13 @@ struct Harness {
     server: Option<ServerClient>,
 }
 
+static YOLO_ONLY_ROW: AgentRow = AgentRow { modes: ANTIGRAVITY_STYLE, ..FAKE_ROW };
+
 static FAKE_ROW: AgentRow = AgentRow {
     id: "fake-acp",
     label: "Fake ACP agent",
     bin: "fake-acp-agent",
+    login: "fake-acp-agent",
     args: &[],
     update: None,
     modes: GEMINI_STYLE,
@@ -1072,8 +1075,8 @@ mod fake_guard {
 mod scenarios {
     use super::{
         AdapterCommand, AdapterEvent, DIAGNOSE, Duration, EndReason, FAKE_ROW, INTERRUPT,
-        PermissionMode, SPAWN, Value, catalog_scenarios, command_result, full_script, is_idle,
-        json, messages, pid_alive, start, started, tool_uses,
+        PermissionMode, SPAWN, Value, YOLO_ONLY_ROW, catalog_scenarios, command_result,
+        full_script, is_idle, json, messages, pid_alive, start, started, tool_uses,
     };
 
     type Run =
@@ -1094,6 +1097,7 @@ mod scenarios {
         scenario!(an_allow_always_pick_round_trips_its_option_id),
         scenario!(an_elicitation_form_is_answered_with_typed_values),
         scenario!(an_inexpressible_mode_is_refused_before_spawn),
+        scenario!(a_yolo_only_agent_refuses_ask_before_spawn_and_runs_yolo_without_asking),
         scenario!(a_missing_login_is_an_actionable_spawn_failure),
         scenario!(interrupt_cancels_a_stalled_turn),
         scenario!(an_interrupt_right_behind_a_prompt_still_cancels_it),
@@ -1111,6 +1115,7 @@ mod scenarios {
         scenario!(a_hung_server_does_not_hold_commands_behind_restores),
         scenario!(an_account_bound_launch_with_no_gateway_env_fails_closed),
         scenario!(an_account_bound_goose_launch_gets_its_provider_env_aliased),
+        scenario!(an_unbound_google_agent_gets_the_vertex_settings),
         scenario!(a_one_shot_dispatch_ends_on_the_stop_reason),
         scenario!(a_guard_deny_reaches_the_agent_as_reject_once_with_the_reason),
         scenario!(a_guard_allow_leaves_the_permission_flow_unchanged),
@@ -1184,6 +1189,10 @@ mod scenarios {
     pub async fn an_account_bound_goose_launch_gets_its_provider_env_aliased() -> anyhow::Result<()>
     {
         super::gateway::goose_aliases().await
+    }
+
+    pub async fn an_unbound_google_agent_gets_the_vertex_settings() -> anyhow::Result<()> {
+        super::gateway::vertex_settings().await
     }
 
     pub async fn concurrent_resumes_of_one_session_start_one_agent() -> anyhow::Result<()> {
@@ -1867,6 +1876,39 @@ mod scenarios {
         Ok(())
     }
 
+    pub async fn a_yolo_only_agent_refuses_ask_before_spawn_and_runs_yolo_without_asking()
+    -> anyhow::Result<()> {
+        let mut h = start(&YOLO_ONLY_ROW, &exe());
+        h.spawn(&full_script(), Some(PermissionMode::Ask), "x").await;
+        let events = h
+            .until(|e| matches!(e, AdapterEvent::CommandResult { .. }), Duration::from_secs(10))
+            .await?;
+        let (ok, error) = command_result(&events, SPAWN).unwrap();
+        let error = error.unwrap_or_default();
+        anyhow::ensure!(!ok && error.contains("`ask`"), "{error}");
+        anyhow::ensure!(started(&events).is_none(), "nothing may start: {events:#?}");
+
+        let mut script = full_script();
+        script["turn"] = json!("permission");
+        h.spawn(&script, Some(PermissionMode::Yolo), "do it").await;
+        let events = h.until(is_idle, Duration::from_secs(30)).await?;
+        let modes = modes(&events);
+        anyhow::ensure!(
+            modes.last() == Some(&("yolo".to_owned(), Some(PermissionMode::Yolo))),
+            "{modes:?}"
+        );
+        anyhow::ensure!(
+            !events.iter().any(|e| matches!(e, AdapterEvent::PermissionRequest { .. })),
+            "a yolo-only agent asks nothing: {events:#?}"
+        );
+        let local_id = started(&events).unwrap().to_owned();
+        h.send(AdapterCommand::Kill { local_id, signal: None }).await;
+        h.until(|e| matches!(e, AdapterEvent::SessionEnded { .. }), Duration::from_secs(15))
+            .await?;
+        h.finish().await;
+        Ok(())
+    }
+
     pub async fn a_missing_login_is_an_actionable_spawn_failure() -> anyhow::Result<()> {
         let mut h = start(&FAKE_ROW, &exe());
         let mut script = full_script();
@@ -2355,6 +2397,7 @@ mod real_agent {
         id: "opencode-acp-probe",
         label: "opencode over ACP (probe)",
         bin: "opencode",
+        login: "opencode",
         args: &["acp"],
         update: None,
         modes: ModeTable { ask: None, auto: None, yolo: None, whip: None },
@@ -2799,6 +2842,44 @@ mod gateway {
             );
         }
         h.finish().await;
+        Ok(())
+    }
+
+    /// An unbound gemini or antigravity launch runs on its own login: the
+    /// Vertex selection and project settings reach the agent alongside the
+    /// credential that goes with them.
+    pub async fn vertex_settings() -> anyhow::Result<()> {
+        const VERTEX: [(&str, &str); 4] = [
+            ("GOOGLE_CLOUD_PROJECT", "proj-1"),
+            ("GOOGLE_CLOUD_LOCATION", "us-central1"),
+            ("GOOGLE_GENAI_USE_VERTEXAI", "true"),
+            ("GOOGLE_APPLICATION_CREDENTIALS", "/tmp/adc.json"),
+        ];
+        for agent in ["gemini", "antigravity"] {
+            let mut script = super::full_script();
+            script["echoEnv"] = json!(VERTEX.map(|(k, _)| k));
+            let exe = std::env::current_exe().unwrap().display().to_string();
+            let tmp = tempfile::tempdir()?;
+            let store = Arc::new(SessionStore::at(tmp.path().join("acp-sessions.json")));
+            let mut h = start_in(as_agent(agent, &script), &exe, tmp, store, None);
+            let mut spec = h.spec(&script, None, "hello");
+            spec.env.extend(VERTEX.map(|(k, v)| (k.to_owned(), v.to_owned())));
+            h.commands
+                .send(AdapterCommand::Spawn { spec, command_id: Some(SPAWN), session_id: None })
+                .await
+                .unwrap();
+            let events = h.until(is_idle, Duration::from_secs(45)).await?;
+            anyhow::ensure!(command_result(&events, SPAWN) == Some((true, None)), "{events:#?}");
+            let assistant = messages(&events, "assistant");
+            let text = assistant.iter().filter_map(|m| m["text"].as_str()).collect::<String>();
+            for (key, value) in VERTEX {
+                anyhow::ensure!(
+                    text.contains(&format!("{key}={value}")),
+                    "{agent}: {key} missing from the agent env: {text}"
+                );
+            }
+            h.finish().await;
+        }
         Ok(())
     }
 }

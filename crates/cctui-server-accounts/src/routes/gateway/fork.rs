@@ -12,6 +12,7 @@ use cctui_server_kernel::error::AppError;
 ///
 /// Revoked parent tokens still identify an archived parent's account;
 /// they are never copied or revived. An unbound parent stays unbound.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "fork_env_for_session", parent_session_id = %parent, session_id = %child))]
 pub async fn fork_env_for_session(
     state: &impl AccountsHost,
     parent: &str,

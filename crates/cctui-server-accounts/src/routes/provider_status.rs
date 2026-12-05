@@ -13,6 +13,7 @@ use crate::context::AccountsHost;
 /// fail: a family with no reading answers `unknown`. `ETag`d because the answer
 /// changes at most once a minute and clients poll it.
 #[allow(clippy::unused_async)]
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "provider_status"))]
 pub async fn provider_status<S: AccountsHost>(
     State(state): State<S>,
     headers: HeaderMap,

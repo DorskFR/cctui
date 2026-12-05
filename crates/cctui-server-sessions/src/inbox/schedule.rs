@@ -18,6 +18,11 @@ pub fn source_id(preset_id: Uuid, fire_at: DateTime<Utc>) -> String {
     format!("{preset_id}@{}", fire_at.format("%Y-%m-%dT%H:%M:00Z"))
 }
 
+/// Backticks keep the cron's asterisks from rendering as markdown emphasis.
+fn scheduled_body(cron: &str, fire_at: DateTime<Utc>) -> String {
+    format!("Scheduled run (`{cron}`) for {}", fire_at.format("%Y-%m-%dT%H:%MZ"))
+}
+
 #[derive(sqlx::FromRow)]
 struct Due {
     id: Uuid,
@@ -84,7 +89,7 @@ async fn record_skip(
 async fn fire(pool: &PgPool, due: &Due, now: DateTime<Utc>) -> sqlx::Result<Option<Uuid>> {
     let lane_id = preset_lane(pool, due.user_id, due.id, DEFAULT_TOPIC).await?;
     let fire_at = due.next_fire_at;
-    let body = format!("Scheduled run ({}) for {}", due.cron, fire_at.format("%Y-%m-%dT%H:%MZ"));
+    let body = scheduled_body(&due.cron, fire_at);
     let source_id = source_id(due.id, fire_at);
     let written = if due.overlap == "skip" && run_is_live(pool, lane_id).await? {
         record_skip(pool, due, lane_id, &source_id, &body).await?;
@@ -240,7 +245,8 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        DEFAULT_TOPIC, SKIPPED, backfill_of, fire_due_of, preset_lane, run_now, source_id,
+        DEFAULT_TOPIC, SKIPPED, backfill_of, fire_due_of, preset_lane, run_now, scheduled_body,
+        source_id,
     };
     use crate::presets::store_tests::seed_owner;
     use crate::presets::{store, validate};
@@ -280,6 +286,15 @@ mod tests {
         let id = Uuid::nil();
         let at = Utc.with_ymd_and_hms(2026, 11, 16, 9, 5, 42).unwrap();
         assert_eq!(source_id(id, at), format!("{id}@2026-11-16T09:05:00Z"));
+    }
+
+    #[test]
+    fn the_scheduled_body_wraps_the_cron_in_backticks() {
+        let at = Utc.with_ymd_and_hms(2026, 12, 3, 1, 0, 0).unwrap();
+        assert_eq!(
+            scheduled_body("0 * * * *", at),
+            "Scheduled run (`0 * * * *`) for 2026-12-03T01:00Z"
+        );
     }
 
     #[tokio::test]

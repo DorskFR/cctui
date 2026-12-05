@@ -1,19 +1,19 @@
 <script lang="ts">
 	import type { AccountPoolView } from '@bindings/AccountPoolView';
 	import type { AccountProvider, OAuthAccount } from '#lib/queries/index.ts';
-	import { useAllAccountsUsage, useResourceShares } from '#lib/queries/index.ts';
+	import { useAccountActions, useAllAccountsUsage, useResourceShares } from '#lib/queries/index.ts';
+	import { hasFeature } from '#lib/features.svelte.ts';
+	import { errMessage } from '#lib/api.ts';
+	import { toasts } from '#lib/toast.svelte.ts';
 	import AccountAvatar from '#lib/components/molecules/AccountAvatar.svelte';
 	import ResourceShares from '#lib/components/molecules/ResourceShares.svelte';
+	import ResetSoonChip from '#lib/components/molecules/ResetSoonChip.svelte';
 	import ProviderColumn from '#lib/components/organisms/accounts/ProviderColumn.svelte';
-	import { canEditProvider } from '#lib/components/organisms/accounts/account-editor.logic.ts';
+	import { accountActions, canEditProvider } from '#lib/components/organisms/accounts/account-editor.logic.ts';
 	import { exhaustedWindow } from '#lib/components/organisms/accounts/pools.logic.ts';
 	import { accountHandleDrag } from '#lib/components/organisms/accounts/handleDrag.svelte.ts';
 	import { providerLabel } from '#lib/providers.ts';
-	import {
-		componentNames,
-		indicatorTone
-	} from '#lib/components/molecules/provider-status.logic.ts';
-	import { Badge, Button, Checkbox, Icon, Menu, Select, Text, Timestamp, type MenuItem } from '@dorsk/tsumikit';
+	import { Badge, Button, Checkbox, Icon, Menu, Select, Text, Timestamp, Tooltip, type MenuItem } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
 
 	let {
@@ -35,7 +35,6 @@
 		onaddprovider,
 		oneditprovider,
 		onreauthprovider,
-		onremoveprovider,
 		onsetredirect,
 		onclearredirect
 	}: {
@@ -63,7 +62,6 @@
 		onaddprovider?: () => void;
 		oneditprovider?: (p: AccountProvider) => void;
 		onreauthprovider?: (p: AccountProvider) => void;
-		onremoveprovider?: (p: AccountProvider) => void;
 		onsetredirect?: (targetId: string, untilHours: number | null, families: string[]) => void;
 		onclearredirect?: (ruleId: string) => void;
 	} = $props();
@@ -72,19 +70,13 @@
 
 	const usage = useAllAccountsUsage(() => enabled);
 	const exhausted = $derived(exhaustedWindow(usage.data, a.id));
+	const usageRows = $derived((usage.data ?? []).filter((e) => e.account === a.id));
 	const exhaustedLabel = $derived(
 		exhausted
 			? m.accounts_exhausted({
 					window: `${providerLabel(exhausted.provider)} ${exhausted.window.label}`
 				})
 			: null
-	);
-	// Read off the usage rows the card already fetches: the server attaches the
-	// family's incident reading to a credential only while it is degraded.
-	const upstream = $derived(
-		(usage.data ?? [])
-			.filter((e) => e.account === a.id && e.provider_status)
-			.map((e) => ({ provider: e.provider, status: e.provider_status! }))
 	);
 
 	const shares = useResourceShares(
@@ -94,6 +86,21 @@
 	);
 	const sharedWith = $derived((shares.data ?? []).map((s) => s.user_name).join(', '));
 	let sharingOpen = $state(false);
+	const sharedBy = $derived(!owned ? (a.user_name ?? null) : null);
+
+	const actions = useAccountActions();
+	const pooling = $derived(hasFeature('account_sharing'));
+	let poolBusy = $state(false);
+	async function togglePoolEligible() {
+		poolBusy = true;
+		try {
+			await actions.update(a.id, { pool_eligible: !a.pool_eligible });
+		} catch (e) {
+			toasts.error(errMessage(e));
+		} finally {
+			poolBusy = false;
+		}
+	}
 
 	const meta = $derived(
 		[
@@ -127,9 +134,10 @@
 	});
 	let redirectFamilies = $derived<string[]>(targetFamilies);
 
+	const allowed = $derived(accountActions(owned, canAddProvider));
 	const menu = $derived<MenuItem[]>([
-		{ label: m.common_edit(), icon: 'edit', onselect: () => onedit?.() },
-		...(canAddProvider
+		...(allowed.includes('edit') ? [{ label: m.common_edit(), icon: 'edit' as const, onselect: () => onedit?.() }] : []),
+		...(allowed.includes('add-provider')
 			? [{ label: m.accounts_add_provider(), icon: 'plus' as const, onselect: () => onaddprovider?.() }]
 			: []),
 		...(onsetredirect && openTargets.length > 0
@@ -145,7 +153,19 @@
 			.filter((p) => p.id !== pool?.id)
 			.map((p) => ({ label: m.pools_move_to({ name: p.name }), icon: 'life-buoy' as const, onselect: () => onmovepool?.(p) })),
 		...(pool ? [{ label: m.pools_leave(), onselect: () => onmovepool?.(null) }] : []),
-		{ label: m.common_delete(), icon: 'trash', danger: true, onselect: () => onremove?.() }
+		...(owned && pooling
+			? [
+					{
+						label: a.pool_eligible ? m.acct_footer_pool_exclude() : m.acct_footer_pool_include(),
+						icon: 'life-buoy' as const,
+						disabled: poolBusy,
+						onselect: () => void togglePoolEligible()
+					}
+				]
+			: []),
+		...(allowed.includes('delete')
+			? [{ label: m.common_delete(), icon: 'trash' as const, danger: true, onselect: () => onremove?.() }]
+			: [])
 	]);
 
 	function toggleFamily(f: string) {
@@ -167,7 +187,7 @@
 	}
 </script>
 
-<article class="acct" class:compact class:lifted={drag.touchDragging} id={a.id} data-journey="account" data-journey-key={a.name}>
+<article class="acct" class:compact class:lifted={drag.touchDragging} id={a.id} data-journey="account" data-usage-group data-journey-key={a.name}>
 	<header class="head">
 		{#if onmovepool && !managed && !compact}
 			<span
@@ -204,25 +224,7 @@
 				</Text>
 			</span>
 		{/if}
-		{#each upstream as u (u.provider)}
-			{@const detail = m.provider_status_account_badge({
-				provider: providerLabel(u.provider),
-				detail: componentNames(u.status).join(', ') || u.status.description || u.status.indicator
-			})}
-			<a
-				class="upstream"
-				class:dense={compact}
-				href={u.status.url}
-				target="_blank"
-				rel="noopener"
-				data-tone={indicatorTone(u.status.indicator)}
-				title={compact ? detail : u.status.description}
-				aria-label={detail}
-			>
-				<span class="dot"></span>
-				<Text as="span" size="xs" tone="inherit">{compact ? providerLabel(u.provider) : detail}</Text>
-			</a>
-		{/each}
+		<ResetSoonChip rows={usageRows} />
 		{#each redirects as r (r.id)}
 			<Badge
 				size="sm"
@@ -243,7 +245,7 @@
 			<!-- gauges only -->
 		{:else if managed}
 			<Text as="span" tone="faint" size="xs">{m.accounts_managed_readonly()}</Text>
-		{:else}
+		{:else if menu.length > 0}
 			<span class="actions" data-journey="account-menu">
 				<Menu label={m.accounts_more()} items={menu} placement="bottom-end" box="sm">
 					{#snippet trigger()}<Icon name="more" size={16} />{/snippet}
@@ -284,16 +286,16 @@
 
 	<div class="columns">
 		{#each a.providers as p (p.id)}
-			<ProviderColumn
-				provider={p}
-				usageEnabled={enabled}
-				canManage={canEditProvider(p, owned) && !compact}
-				canRemove={canEditProvider(p, owned) && !compact}
-				dense={compact}
-				onedit={() => oneditprovider?.(p)}
-				onreauth={() => onreauthprovider?.(p)}
-				onremove={() => onremoveprovider?.(p)}
-			/>
+			<div class="cell">
+				<ProviderColumn
+					provider={p}
+					usageEnabled={enabled}
+					canManage={canEditProvider(p, owned) && !compact}
+					dense={compact}
+					onedit={() => oneditprovider?.(p)}
+					onreauth={() => onreauthprovider?.(p)}
+				/>
+			</div>
 		{:else}
 			<div class="none"><Text tone="faint" size="sm">{m.accounts_no_credentials()}</Text></div>
 		{/each}
@@ -312,10 +314,21 @@
 			<Button variant="link" size="sm" style="font-size: var(--fs-xs)" onclick={() => (sharingOpen = !sharingOpen)}>
 				{m.accounts_manage_sharing()}
 			</Button>
+		{:else if sharedBy}
+			<Text as="span" size="xs" tone="muted" data-testid="acct-shared-by">
+				{m.acct_footer_shared_by_label()} <Text as="span" size="xs" weight="semibold" tone="default">{sharedBy}</Text>
+			</Text>
+		{/if}
+		{#if pooling && !a.pool_eligible}
+			<Tooltip text={m.acct_footer_pool_excluded_help()} inline>
+				{#snippet trigger()}
+					<Badge size="sm" data-testid="acct-pool-excluded">{m.acct_footer_pool_excluded()}</Badge>
+				{/snippet}
+			</Tooltip>
 		{/if}
 		<span class="spacer"></span>
 		<Text as="span" size="xs" tone="faint">
-			{m.accounts_created()} <Timestamp value={a.created_at} mode="short-iso" mono tone="inherit" />
+			{m.accounts_created()} <Timestamp value={a.created_at} mode="short-iso" tone="inherit" />
 		</Text>
 	</footer>
 	{/if}
@@ -332,7 +345,6 @@
 		display: flex;
 		flex-direction: column;
 		min-width: 0;
-		border: 1px solid var(--border);
 		border-radius: var(--r-lg);
 		background: var(--bg-elevated);
 		overflow: hidden;
@@ -348,7 +360,8 @@
 		align-items: center;
 		gap: var(--sp-2) var(--sp-3);
 		padding: var(--sp-3) var(--sp-4);
-		border-bottom: 1px solid var(--border);
+		background: var(--bg-elevated-2);
+		border-bottom: var(--edge-width) solid var(--surface-edge);
 		min-width: 0;
 	}
 	.handle {
@@ -389,30 +402,6 @@
 		border-radius: var(--r-pill);
 		background: var(--danger);
 	}
-	/* Wraps within the header row rather than widening it, like the exhausted
-	   chip beside it. */
-	.upstream {
-		display: inline-flex;
-		align-items: center;
-		gap: var(--sp-2);
-		flex-wrap: wrap;
-		text-decoration: none;
-		color: var(--danger);
-	}
-	.upstream[data-tone='warn'] {
-		color: var(--warn);
-	}
-	.upstream[data-tone='warn'] .dot {
-		background: var(--warn);
-	}
-	.upstream.dense {
-		flex-wrap: nowrap;
-		gap: var(--sp-1);
-		white-space: nowrap;
-	}
-	.upstream:hover {
-		text-decoration: underline;
-	}
 	.spacer {
 		flex: 1;
 	}
@@ -426,11 +415,18 @@
 		align-items: center;
 		gap: var(--sp-2);
 		padding: var(--sp-2) var(--sp-4);
-		border-bottom: 1px solid var(--border);
+		background: var(--bg-elevated-2);
 	}
 	.columns {
 		display: grid;
 		grid-template-columns: repeat(3, minmax(0, 1fr));
+	}
+	.cell {
+		display: grid;
+		min-width: 0;
+	}
+	.cell:not(:nth-child(3n + 1)) {
+		border-left: 1px solid var(--border);
 	}
 	.none {
 		padding: var(--sp-3) var(--sp-4);
@@ -440,16 +436,21 @@
 		align-items: center;
 		gap: var(--sp-4);
 		padding: var(--sp-2) var(--sp-4);
-		background: var(--bg);
-		border-top: 1px solid var(--border);
+		background: var(--bg-elevated-2);
 	}
 	.sharing {
 		padding: var(--sp-3) var(--sp-4);
-		border-top: 1px solid var(--border);
+		background: var(--bg-elevated-2);
 	}
 	@container acct-row (max-width: 66rem) {
 		.columns {
 			grid-template-columns: repeat(2, minmax(0, 1fr));
+		}
+		.cell:nth-child(3n + 1) {
+			border-left: 1px solid var(--border);
+		}
+		.cell:nth-child(2n + 1) {
+			border-left: none;
 		}
 	}
 	.actions {
@@ -460,6 +461,9 @@
 	@container acct-row (max-width: 34rem) {
 		.columns {
 			grid-template-columns: minmax(0, 1fr);
+		}
+		.cell:nth-child(n) {
+			border-left: none;
 		}
 	}
 </style>

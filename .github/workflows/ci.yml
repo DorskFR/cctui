@@ -430,7 +430,7 @@ jobs:
           save-if: ${{ env.SAVE_RELEASE_CACHE }}
 
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
-      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
         with:
           tool: cargo-zigbuild
 
@@ -606,7 +606,7 @@ jobs:
           save-if: ${{ env.SAVE_RUST_CACHE }}
 
       - name: Install cargo-audit
-        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
         with:
           tool: cargo-audit
 
@@ -632,6 +632,11 @@ jobs:
 
       - name: npm audit (webui)
         working-directory: webui
+        continue-on-error: true
+        run: npm audit --audit-level=high
+
+      - name: npm audit (site)
+        working-directory: site
         continue-on-error: true
         run: npm audit --audit-level=high
 
@@ -663,6 +668,7 @@ jobs:
             base="$head^"
           fi
           bash scripts/no-css-global.sh "$base...$head"
+          bash scripts/no-native-confirm.test.sh && bash scripts/no-native-confirm.sh "$base...$head"
 
   comment-refs:
     name: comment-refs

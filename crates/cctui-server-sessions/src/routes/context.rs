@@ -21,11 +21,13 @@ pub use cctui_proto::api::context::{
     AttachContextRequest, AttachContextResponse, AttachedContextRef, BulkContextOutcome,
     BulkContextResponse, BulkContextUpdate, ContextItem, ContextItemSpec, ContextMatch,
     ContextMatchLists, ContextMatchSet, ContextReach, ResolvedContextResponse,
-    SessionContextResponse, UpdateContextItemRequest,
+    SessionContextResponse, SettlePendingRequest, UpdateContextItemRequest,
 };
 
+pub mod groups;
 pub mod ownership;
 pub mod reach;
+pub mod revisions;
 pub mod targets;
 pub use ownership::StoredScope;
 
@@ -47,7 +49,11 @@ const MAX_ITEMS_PER_SPAWN: usize = 32;
 
 const COLS: &str = "id, user_id, kind, name, title, body, scope, scope_ref, filters, tags, \
                     enabled, version, pending, created_by_session, updated_by_session, \
-                    created_at, updated_at";
+                    created_at, updated_at, \
+                    (SELECT coalesce(array_agg(DISTINCT gm::text), '{}') \
+                       FROM machine_groups g CROSS JOIN LATERAL unnest(g.machine_ids) AS gm \
+                      WHERE g.user_id = context_items.user_id \
+                        AND context_items.filters->'groups' ? g.id::text) AS group_machines";
 
 #[derive(sqlx::FromRow)]
 struct Row {
@@ -68,6 +74,7 @@ struct Row {
     updated_by_session: Option<String>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
+    group_machines: Vec<String>,
 }
 
 impl From<Row> for ContextItem {
@@ -81,7 +88,7 @@ impl From<Row> for ContextItem {
             body: r.body,
             scope: r.scope,
             scope_ref: r.scope_ref,
-            match_: r.filters.0,
+            match_: ContextMatch { group_machines: r.group_machines, ..r.filters.0 },
             tags: r.tags,
             enabled: r.enabled,
             version: r.version,
@@ -140,6 +147,8 @@ fn clean_match(m: ContextMatch) -> Result<ContextMatch, AppError> {
     let paths = clean_list(m.paths).iter().map(|p| clean_path(p)).collect::<Result<_, _>>()?;
     Ok(ContextMatch {
         machines: clean_list(m.machines),
+        groups: clean_list(m.groups),
+        group_machines: Vec::new(),
         paths: clean_list(paths),
         labels: clean_list(m.labels),
         adapters: clean_list(m.adapters.into_iter().map(|a| a.to_ascii_lowercase()).collect()),
@@ -157,7 +166,7 @@ pub fn scope_of(m: &ContextMatch) -> (String, Option<String>) {
     let keys = [("machine", &m.machines), ("path", &m.paths), ("label", &m.labels)];
     let set: Vec<_> = keys.iter().filter(|(_, v)| !v.is_empty()).collect();
     match set.as_slice() {
-        [(scope, values)] if values.len() == 1 && m.adapters.is_empty() => {
+        [(scope, values)] if values.len() == 1 && m.adapters.is_empty() && m.groups.is_empty() => {
             ((*scope).to_owned(), Some(values[0].clone()))
         }
         _ => ("user".to_owned(), None),
@@ -247,7 +256,7 @@ pub fn spec_of(item: &ContextItem) -> ContextItemSpec {
         body: item.body.clone(),
         scope: item.scope.clone(),
         scope_ref: item.scope_ref.clone(),
-        match_: item.match_.clone(),
+        match_: ContextMatch { group_machines: Vec::new(), ..item.match_.clone() },
         tags: item.tags.clone(),
         enabled: item.enabled,
     }
@@ -309,7 +318,7 @@ pub fn filter_matches(m: &ContextMatch, owner: Uuid, scope: &SpawnScope) -> bool
     let reached = scope.dispatch.as_ref().map_or_else(
         || {
             scope.machine_owner.is_some_and(|o| o == owner || m.reach == ContextReach::AllUsers)
-                && any(&m.machines, &|v| scope.machine_id.as_deref() == Some(v))
+                && on_machine(m, scope.machine_id.as_deref())
         },
         |d| {
             m.dispatch
@@ -322,6 +331,13 @@ pub fn filter_matches(m: &ContextMatch, owner: Uuid, scope: &SpawnScope) -> bool
         && any(&m.paths, &|p| scope.working_dir.as_deref().is_some_and(|d| path_matches(p, d)))
         && any(&m.labels, &|l| scope.label_ids.iter().any(|id| id == l))
         && any(&m.adapters, &|a| scope.adapter.as_deref() == Some(a))
+}
+
+/// An item naming no machine and no group runs on every machine in its reach;
+/// otherwise on the machines it names and the members of its groups.
+fn on_machine(m: &ContextMatch, machine: Option<&str>) -> bool {
+    (m.machines.is_empty() && m.groups.is_empty())
+        || machine.is_some_and(|id| m.machines.iter().chain(&m.group_machines).any(|v| v == id))
 }
 
 /// Whether an enabled item's filter matches this launch.
@@ -467,11 +483,12 @@ pub async fn list_shared_rules(
     user_id: Uuid,
 ) -> Result<Vec<ContextItem>, sqlx::Error> {
     let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {COLS} FROM context_items c \
-          WHERE c.user_id <> $1 AND c.kind = 'rule' AND c.enabled \
-            AND c.filters->>'reach' = 'all_users' \
-            AND EXISTS (SELECT 1 FROM user_acls a WHERE a.user_id = c.user_id AND a.scope = 'admin') \
-          ORDER BY lower(c.title), c.name"
+        "SELECT {COLS} FROM context_items \
+          WHERE context_items.user_id <> $1 AND kind = 'rule' AND enabled \
+            AND filters->>'reach' = 'all_users' \
+            AND EXISTS (SELECT 1 FROM user_acls a \
+                         WHERE a.user_id = context_items.user_id AND a.scope = 'admin') \
+          ORDER BY lower(title), name"
     )))
     .bind(user_id)
     .fetch_all(pool)
@@ -583,7 +600,11 @@ pub async fn insert(
     .bind(by_session)
     .fetch_one(pool)
     .await?;
-    Ok(row.into())
+    let item: ContextItem = row.into();
+    if pending.is_none() {
+        revisions::keep(pool, &item, by_session.is_none().then_some(user_id)).await;
+    }
+    Ok(item)
 }
 
 /// Replace the item's live spec. `version` advances on every edit so a session
@@ -616,7 +637,7 @@ pub async fn update(
     .bind(by_session)
     .fetch_optional(pool)
     .await?;
-    Ok(row.map(ContextItem::from))
+    revisions::kept(pool, row.map(ContextItem::from), by_session.is_none().then_some(user_id)).await
 }
 
 /// Park an agent's proposed spec beside the live one, which stays untouched.
@@ -666,7 +687,7 @@ pub async fn settle_pending(
     }
     let row: Option<Row> = match approved {
         Some(spec) => {
-            sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "UPDATE context_items SET title = $3, body = $4, scope = $5, scope_ref = $6, \
                     filters = $7, tags = $8, enabled = $9, pending = NULL, \
                     version = version + 1, updated_at = now() \
@@ -685,16 +706,18 @@ pub async fn settle_pending(
             .bind(item.version)
             .bind(item.updated_at)
             .fetch_optional(pool)
-            .await?
+            .await?;
+            return revisions::kept(pool, row.map(ContextItem::from), Some(user_id)).await;
         }
         None if is_unborn_proposal(item) => {
             let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM context_items \
                  WHERE id = $1 AND user_id = $2 AND pending IS NOT NULL AND version = 1 \
-                 RETURNING {COLS}"
+                   AND updated_at = $3 RETURNING {COLS}"
             )))
             .bind(item.id)
             .bind(user_id)
+            .bind(item.updated_at)
             .fetch_optional(pool)
             .await?;
             return Ok(row.map(|r| ContextItem { pending: None, ..ContextItem::from(r) }));
@@ -702,10 +725,13 @@ pub async fn settle_pending(
         None => {
             sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "UPDATE context_items SET pending = NULL, updated_at = now() \
-                 WHERE id = $1 AND user_id = $2 AND pending IS NOT NULL RETURNING {COLS}"
+                 WHERE id = $1 AND user_id = $2 AND pending IS NOT NULL \
+                   AND version = $3 AND updated_at = $4 RETURNING {COLS}"
             )))
             .bind(item.id)
             .bind(user_id)
+            .bind(item.version)
+            .bind(item.updated_at)
             .fetch_optional(pool)
             .await?
         }
@@ -1229,16 +1255,29 @@ pub async fn delete_item<S: SessionsContext>(
     }
 }
 
+/// Refuses a settle aimed at a version of `item` other than the one the
+/// client rendered.
+fn check_rendered(item: &ContextItem, seen: &SettlePendingRequest) -> Result<(), AppError> {
+    let stale = seen.version.is_some_and(|v| v != item.version)
+        || seen.updated_at.is_some_and(|at| at != item.updated_at);
+    if stale {
+        return Err(AppError::new(StatusCode::CONFLICT, "the item changed; reload and retry"));
+    }
+    Ok(())
+}
+
 async fn settle<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
     id: Uuid,
     approve: bool,
+    seen: Option<Json<SettlePendingRequest>>,
 ) -> Result<Json<ContextItem>, AppError> {
     let before = get_one(state.pool(), ctx.user_id, id).await?;
     let Some(before) = before else {
         return Err(AppError::new(StatusCode::NOT_FOUND, "context item not found"));
     };
+    check_rendered(&before, &seen.map(|Json(seen)| seen).unwrap_or_default())?;
     let item = settle_item(state.pool(), ctx, &before, approve).await?;
     close_approval_card(state, &before, approve).await;
     Ok(Json(item))
@@ -1249,8 +1288,9 @@ pub async fn approve_pending<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
     Path(id): Path<Uuid>,
+    seen: Option<Json<SettlePendingRequest>>,
 ) -> Result<Json<ContextItem>, AppError> {
-    settle(&state, &ctx, id, true).await
+    settle(&state, &ctx, id, true, seen).await
 }
 
 /// `POST /context/{id}/pending/reject` — drop an agent's proposal; the live
@@ -1259,8 +1299,9 @@ pub async fn reject_pending<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
     Path(id): Path<Uuid>,
+    seen: Option<Json<SettlePendingRequest>>,
 ) -> Result<Json<ContextItem>, AppError> {
-    settle(&state, &ctx, id, false).await
+    settle(&state, &ctx, id, false, seen).await
 }
 
 /// Query for `GET /context/resolve`: what a launch into these coordinates
@@ -2304,6 +2345,64 @@ mod tests {
         decide(&pool, &me, kept.id, false).await.expect("reject");
         let after = get_one(&pool, uid, kept.id).await.expect("lookup").expect("still there");
         assert_eq!(after.body, "do the thing", "an approved rule survives a later rejection");
+
+        sqlx::query("DELETE FROM users WHERE id = $1").bind(uid).execute(&pool).await.ok();
+    }
+
+    #[tokio::test]
+    async fn rejecting_a_superseded_proposal_keeps_the_newer_one() {
+        let Some(pool) = test_pool("context_reject_stale").await else { return };
+        let uid = seed_user(&pool).await;
+        let v1 = rule_spec("fresh", "first idea", ContextMatch::default());
+        let v2 = rule_spec("fresh", "second idea", ContextMatch::default());
+        let placeholder = ContextItemSpec { body: String::new(), enabled: false, ..v1.clone() };
+
+        let unborn =
+            insert(&pool, uid, &placeholder, Some(&v1), Some("agent-1")).await.expect("insert");
+        propose(&pool, uid, unborn.id, &v2, "agent-1").await.expect("propose").expect("row");
+        let stale = settle_pending(&pool, uid, &unborn, None).await.expect("reject");
+        assert!(stale.is_none(), "a reject of v1 must not delete the item carrying v2");
+        let kept = get_one(&pool, uid, unborn.id).await.expect("lookup").expect("still there");
+        assert_eq!(kept.pending.expect("v2 pending").body, "second idea");
+
+        let me = human(uid, false);
+        decide(&pool, &me, unborn.id, true).await.expect("approve");
+        let seen =
+            propose(&pool, uid, unborn.id, &v1, "agent-1").await.expect("propose").expect("row");
+        propose(&pool, uid, unborn.id, &v2, "agent-1").await.expect("propose").expect("row");
+        let stale = settle_pending(&pool, uid, &seen, None).await.expect("reject");
+        assert!(stale.is_none(), "a reject of v1 must not drop v2");
+        let after = get_one(&pool, uid, unborn.id).await.expect("lookup").expect("still there");
+        assert_eq!(after.pending.expect("v2 pending").body, "second idea");
+
+        sqlx::query("DELETE FROM users WHERE id = $1").bind(uid).execute(&pool).await.ok();
+    }
+
+    #[tokio::test]
+    async fn a_settle_of_what_the_client_rendered_refuses_a_newer_proposal() {
+        let Some(pool) = test_pool("context_settle_rendered").await else { return };
+        let uid = seed_user(&pool).await;
+        let v1 = rule_spec("rendered", "first idea", ContextMatch::default());
+        let v2 = rule_spec("rendered", "second idea", ContextMatch::default());
+        let placeholder = ContextItemSpec { body: String::new(), enabled: false, ..v1.clone() };
+        let rendered =
+            insert(&pool, uid, &placeholder, Some(&v1), Some("agent-1")).await.expect("insert");
+        let current =
+            propose(&pool, uid, rendered.id, &v2, "agent-1").await.expect("propose").expect("row");
+
+        let seen = |item: &ContextItem| SettlePendingRequest {
+            version: Some(item.version),
+            updated_at: Some(item.updated_at),
+        };
+        let err = check_rendered(&current, &seen(&rendered)).expect_err("v1 was rendered");
+        assert!(matches!(err, AppError::Status(StatusCode::CONFLICT, _)), "{err:?}");
+        let newer_version =
+            SettlePendingRequest { version: Some(current.version + 1), updated_at: None };
+        assert!(check_rendered(&current, &newer_version).is_err());
+        assert!(check_rendered(&current, &seen(&current)).is_ok());
+        assert!(check_rendered(&current, &SettlePendingRequest::default()).is_ok(), "old clients");
+        let kept = get_one(&pool, uid, rendered.id).await.expect("lookup").expect("still there");
+        assert_eq!(kept.pending.expect("v2 pending").body, "second idea");
 
         sqlx::query("DELETE FROM users WHERE id = $1").bind(uid).execute(&pool).await.ok();
     }

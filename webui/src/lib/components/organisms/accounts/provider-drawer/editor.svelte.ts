@@ -115,9 +115,9 @@ export class ProviderEdit {
 		);
 	}
 
-	changes(groups: KnobGroup[]): number {
+	changes(groups: KnobGroup[], page: PageId = this.page): number {
 		const knobs = this.knobDiff(groups);
-		switch (this.page) {
+		switch (page) {
 			case 'aliases':
 				return diffCount(aliasObject(this.aliasRows), this.orig.aliases);
 			case 'limits':

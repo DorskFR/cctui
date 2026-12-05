@@ -37,9 +37,16 @@ const INSERT_KEY_SQL: &str = "INSERT INTO instance_settings (key, value, updated
 const ACTION_PATH: &str = "/api/v1/notifications/actions/";
 const CONFIRM_PATH: &str = "/n/";
 
+fn no_allowlist() -> Arc<Vec<AllowedHost>> {
+    static EMPTY: OnceLock<Arc<Vec<AllowedHost>>> = OnceLock::new();
+    EMPTY.get_or_init(Arc::default).clone()
+}
+
+/// Follows no redirect and re-checks every resolution, so the connection
+/// cannot reach an address [`validate_outbound_url`] would refuse.
 fn client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(cctui_server_kernel::client::build_http_client)
+    CLIENT.get_or_init(|| cctui_server_kernel::outbound::guarded_client(no_allowlist))
 }
 
 fn decode(field: &str, raw: &str) -> Result<Vec<u8>, String> {
@@ -253,6 +260,7 @@ async fn stored_or_generated(pool: &PgPool) -> Result<Vapid, String> {
     stored(pool).await?.ok_or_else(|| "VAPID key was not stored".to_owned())
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "load"))]
 async fn load(pool: &PgPool) -> Result<Vapid, String> {
     match std::env::var(ENV_KEY) {
         Ok(raw) if !raw.trim().is_empty() => Vapid::parse(&raw),
@@ -379,6 +387,7 @@ impl WebPush {
         vapid(&pool).await.map_err(SendError::Retry)
     }
 
+    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "push"))]
     async fn push(
         &self,
         to: &Endpoint,

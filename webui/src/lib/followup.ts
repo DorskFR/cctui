@@ -5,6 +5,7 @@ import type { FollowupResponse } from '@bindings/FollowupResponse';
 import type { SessionListItem } from '@bindings/SessionListItem';
 import { CCTUI_TAGS } from '#lib/components/organisms/conversation/format.ts';
 import { nameOf } from '#lib/sessionName.ts';
+import { withUserSpan } from '#lib/telemetry.ts';
 
 /** On a cold cache, Send: launches a follow-up and archives this session
  *  (`auto`), opens the prefilled spawn modal (`modal`), or sends in place with
@@ -141,11 +142,23 @@ export function followupPrompt(
 	return { prompt: `${open}\n${brief}\n${close}\n\n${ask}`, file: null };
 }
 
+const carried = new Map<string, File[]>();
+
+/** The files a follow-up of `parentId` starts with, handed over once. */
+export function takeFollowupFiles(parentId: string): File[] {
+	const files = carried.get(parentId) ?? [];
+	carried.delete(parentId);
+	return files;
+}
+
+/** `files` reach the spawn form opened for this prefill through `takeFollowupFiles`. */
 export function followupPrefill(
 	session: SessionListItem,
 	brief: Brief,
-	opts: { instruction?: string; archiveSource?: boolean } = {}
+	opts: { instruction?: string; archiveSource?: boolean; files?: readonly File[] } = {}
 ): Record<string, string> {
+	if (opts.files?.length) carried.set(session.id, [...opts.files]);
+	else carried.delete(session.id);
 	const adapter = session.adapter_id ?? 'claude-code';
 	const codex = adapter === 'codex';
 	const { prompt, file } = followupPrompt(session, brief, opts.instruction);
@@ -168,6 +181,12 @@ export function followupPrefill(
 	return Object.fromEntries(Object.entries(full).filter(([, v]) => v !== ''));
 }
 
+/** A half-staged attachment set waits; otherwise the follow-up launches, and
+ *  staged files ride along through the instruction's `Attached file` block. */
+export function followupStart(busy: boolean): 'blocked' | 'launch' {
+	return busy ? 'blocked' : 'launch';
+}
+
 /** `launch`: spawn the follow-up now; `followup`: open the prefilled modal. */
 export type EnterRoute = 'send' | 'followup' | 'launch';
 
@@ -182,10 +201,12 @@ export function showColdOffer(setting: FollowupWhenCold, cold: boolean, dismisse
 	return cold && !dismissed && setting !== 'off';
 }
 
-/** What `POST /sessions/{id}/followup` made of a launch. `failed` hands the
- *  instruction back so the composer can restore it. */
+/** What `POST /sessions/{id}/followup` made of a launch. `queued` waits for
+ *  the machine's daemon to reconnect. `failed` hands the instruction back so
+ *  the composer can restore it. */
 export type FollowupLaunch =
 	| { status: 'accepted'; followup: FollowupResponse }
+	| { status: 'queued'; followup: FollowupResponse }
 	| { status: 'in_progress'; error: unknown }
 	| { status: 'failed'; error: unknown; instruction: string };
 
@@ -208,8 +229,13 @@ export async function launchFollowup(
 		idempotency_key: idempotencyKey
 	};
 	try {
-		const followup = await post(sourceId, body);
+		const followup = await withUserSpan(
+			'ui.followup.launch',
+			{ 'cctui.session_id': sourceId, 'cctui.followup.reason': reason },
+			() => post(sourceId, body)
+		);
 		if (followup.state === 'failed') return { status: 'failed', error: followup.error, instruction };
+		if (followup.state === 'queued') return { status: 'queued', followup };
 		return { status: 'accepted', followup };
 	} catch (error) {
 		if ((error as { status?: unknown } | null)?.status === 409) return { status: 'in_progress', error };

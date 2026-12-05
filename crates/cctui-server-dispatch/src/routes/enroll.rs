@@ -6,6 +6,11 @@ use axum::extract::{Path, State};
 use cctui_server_kernel::error::AppError;
 use uuid::Uuid;
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "machine_status", machine_id = %machine_id),
+)]
 pub async fn machine_status<S: DispatchCore>(
     State(state): State<S>,
     Path(machine_id): Path<Uuid>,

@@ -119,9 +119,71 @@ describe('Dictation speech meter', () => {
 		expect(audio?.closed).toHaveBeenCalled();
 	});
 
+	it('exposes the input level and reports every meter tick', async () => {
+		vi.useFakeTimers();
+		const mic = stubMic();
+		stubAudio(0.1);
+		const onlevel = vi.fn();
+		const d = new Dictation(() => ({}), onlevel);
+		const started = d.start();
+		mic.grant();
+		await started;
+		expect(d.level).toBe(0);
+		vi.advanceTimersByTime(200);
+		expect(onlevel).toHaveBeenCalledTimes(4);
+		expect(onlevel.mock.calls[0][0]).toBeCloseTo(0.1);
+		expect(d.level).toBeCloseTo(0.1);
+		d.cancel();
+		expect(d.level).toBeNull();
+	});
+
+	it('has no level where it cannot be read', async () => {
+		const { d } = await opened(null);
+		expect(d.level).toBeNull();
+		d.cancel();
+	});
+
 	it('counts as heard where the level cannot be read', async () => {
 		const { d } = await opened(null);
 		expect(d.heard).toBe(true);
 		d.cancel();
+	});
+});
+
+describe('Dictation stop', () => {
+	afterEach(() => vi.unstubAllGlobals());
+
+	async function opened() {
+		const mic = stubMic();
+		const d = new Dictation();
+		const started = d.start();
+		mic.grant();
+		await started;
+		type Rec = { state: string; stop: ReturnType<typeof vi.fn>; onstop?: () => void };
+		return { d, rec: mic.recorders[0] as unknown as Rec };
+	}
+
+	it('settles when the recorder already stopped by itself', async () => {
+		const { d, rec } = await opened();
+		rec.state = 'inactive';
+		await expect(d.stop()).resolves.toBe('');
+		expect(rec.stop).not.toHaveBeenCalled();
+	});
+
+	it('listens for the stop before asking for it', async () => {
+		const { d, rec } = await opened();
+		rec.stop.mockImplementation(() => {
+			rec.state = 'inactive';
+			rec.onstop?.();
+		});
+		await expect(d.stop()).resolves.toBe('');
+	});
+
+	it('settles on abort when the recorder never reports its stop', async () => {
+		const { d } = await opened();
+		const ctl = new AbortController();
+		const stopped = d.stop(ctl.signal);
+		ctl.abort();
+		await expect(stopped).resolves.toBe('');
 	});
 });

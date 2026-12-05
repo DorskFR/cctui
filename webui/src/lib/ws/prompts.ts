@@ -21,6 +21,39 @@ export type ToolBlockCb = (b: ToolBlock | null) => void;
 /** The session's whole "needs you" list, empty when it has none. */
 export type UserActionsCb = (list: UserAction[]) => void;
 
+/** How long a replay waits for `prompts_replayed` or `prompts_synced` before
+ * applying what it got. */
+export const REPLAY_TIMEOUT_MS = 10_000;
+
+interface Staged {
+	perms: PermReq[];
+	ask: LiveAsk | null;
+	plan: LivePlan | null;
+}
+
+interface Replay extends Staged {
+	timer: ReturnType<typeof setTimeout>;
+}
+
+interface Sync {
+	sessions: Map<string, Staged>;
+	timer: ReturnType<typeof setTimeout>;
+}
+
+const emptyStaged = (): Staged => ({ perms: [], ask: null, plan: null });
+
+const PROMPT_FRAMES = new Set<ServerEvent['type']>([
+	'permission_request',
+	'permission_resolved',
+	'ask_question',
+	'ask_resolved',
+	'plan_request',
+	'plan_resolved'
+]);
+
+const samePerms = (a: PermReq[], b: PermReq[]) =>
+	a.length === b.length && a.every((p, i) => p.request_id === b[i].request_id);
+
 /** How prompt changes reach the session list. */
 export interface PromptListHost {
 	emitListPatch(p: SessionListPatch): void;
@@ -45,11 +78,14 @@ export class LivePrompts {
 	private softLimitCbs = new KeyedListeners<SoftLimitBlock | null>();
 	private toolBlockCbs = new KeyedListeners<ToolBlock | null>();
 	private userActionCbs = new KeyedListeners<UserAction[]>();
+	private replays = new Map<string, Replay>();
+	private sync: Sync | null = null;
 
 	constructor(private host: PromptListHost) {}
 
 	/** Apply a prompt frame. Returns false for frames this does not own. */
 	handleFrame(msg: ServerEvent): boolean {
+		if (this.stage(msg)) return true;
 		switch (msg.type) {
 			case 'permission_request': {
 				const { type: _, ...p } = msg;
@@ -94,6 +130,131 @@ export class LivePrompts {
 				return true;
 			case 'soft_limit_cleared':
 				this.setSoftLimit(msg.session_id, null);
+				return true;
+			default:
+				return false;
+		}
+	}
+
+	/** Collect the replay a subscribe sends aside and swap it in for the held
+	 * prompts on `prompts_replayed`, so a still-pending prompt never blinks out. */
+	beginReplay(sid: string) {
+		this.cancelReplay(sid);
+		const timer = setTimeout(() => this.commitReplay(sid), REPLAY_TIMEOUT_MS);
+		this.replays.set(sid, { perms: [], ask: null, plan: null, timer });
+	}
+
+	cancelReplay(sid: string) {
+		const replay = this.replays.get(sid);
+		if (!replay) return;
+		clearTimeout(replay.timer);
+		this.replays.delete(sid);
+	}
+
+	private commitReplay(sid: string) {
+		const replay = this.replays.get(sid);
+		if (!replay) return;
+		this.cancelReplay(sid);
+		this.swap(sid, replay);
+	}
+
+	/** Collect the prompts the server replays on connect for every session, and
+	 * on `prompts_synced` swap them in for all held ones: a prompt settled while
+	 * the socket was down clears and one raised meanwhile appears. Sessions in
+	 * their own subscribe replay are left to it. */
+	beginSync() {
+		if (this.sync) clearTimeout(this.sync.timer);
+		const timer = setTimeout(() => this.commitSync(false), REPLAY_TIMEOUT_MS);
+		this.sync = { sessions: new Map(), timer };
+	}
+
+	/** `complete` is false when the closing frame never came: what was staged is
+	 * then only added, since a missing prompt proves nothing. */
+	private commitSync(complete: boolean) {
+		const sync = this.sync;
+		if (!sync) return;
+		clearTimeout(sync.timer);
+		this.sync = null;
+		const sids = new Set(sync.sessions.keys());
+		if (complete) {
+			for (const map of [this.perms, this.asks, this.plans]) for (const sid of map.keys()) sids.add(sid);
+		}
+		for (const sid of sids) {
+			if (this.replays.has(sid)) continue;
+			const staged = sync.sessions.get(sid) ?? emptyStaged();
+			if (complete) this.swap(sid, staged);
+			else this.merge(sid, staged);
+		}
+	}
+
+	private swap(sid: string, staged: Staged) {
+		if (!samePerms(this.perms.get(sid) ?? [], staged.perms)) this.setPerms(sid, staged.perms);
+		if (staged.ask) this.setAsk(sid, staged.ask);
+		else this.clearAsk(sid);
+		if (staged.plan) this.setPlan(sid, staged.plan);
+		else this.clearPlan(sid);
+	}
+
+	private merge(sid: string, staged: Staged) {
+		const held = this.perms.get(sid) ?? [];
+		const added = staged.perms.filter((p) => !held.some((x) => x.request_id === p.request_id));
+		if (added.length) this.setPerms(sid, [...held, ...added]);
+		if (staged.ask) this.setAsk(sid, staged.ask);
+		if (staged.plan) this.setPlan(sid, staged.plan);
+	}
+
+	private staging(sid: string): Staged | undefined {
+		const replay = this.replays.get(sid);
+		if (replay || !this.sync) return replay;
+		let staged = this.sync.sessions.get(sid);
+		if (!staged) {
+			staged = emptyStaged();
+			this.sync.sessions.set(sid, staged);
+		}
+		return staged;
+	}
+
+	/** Route a frame into the replay staging its session. Resolutions also apply
+	 * live: they are real changes, not part of the swap. */
+	private stage(msg: ServerEvent): boolean {
+		if (msg.type === 'prompts_replayed') {
+			this.commitReplay(msg.session_id);
+			return true;
+		}
+		if (msg.type === 'prompts_synced') {
+			this.commitSync(true);
+			return true;
+		}
+		if (!PROMPT_FRAMES.has(msg.type) || !('session_id' in msg)) return false;
+		const replay = typeof msg.session_id === 'string' ? this.staging(msg.session_id) : undefined;
+		if (!replay) return false;
+		switch (msg.type) {
+			case 'permission_request': {
+				const { type: _, ...p } = msg;
+				if (!replay.perms.some((x) => x.request_id === p.request_id)) replay.perms.push(p);
+				return true;
+			}
+			case 'permission_resolved':
+				replay.perms = replay.perms.filter((x) => x.request_id !== msg.request_id);
+				this.removePerm(msg.session_id, msg.request_id);
+				return true;
+			case 'ask_question':
+				replay.ask = {
+					question: msg.question,
+					questions: msg.questions ?? null,
+					preamble: msg.preamble ?? null
+				};
+				return true;
+			case 'ask_resolved':
+				replay.ask = null;
+				this.clearAsk(msg.session_id);
+				return true;
+			case 'plan_request':
+				replay.plan = { plan: msg.plan, preamble: msg.preamble ?? null };
+				return true;
+			case 'plan_resolved':
+				replay.plan = null;
+				this.clearPlan(msg.session_id);
 				return true;
 			default:
 				return false;

@@ -132,6 +132,7 @@ const fixtures = {
 	},
 	tool_call_blocked: { type: 'tool_call_blocked', session_id: SID, tool_name: 'Bash', rule: 'rm -rf' },
 	pty_chunk: { type: 'pty_chunk', session_id: SID, data: 'aGk=' },
+	sign_in_link: { type: 'sign_in_link', session_id: SID, url: 'https://claude.com/cai/oauth/authorize?state=x' },
 	guard_step_state: {
 		type: 'guard_step_state',
 		session_id: SID,
@@ -184,6 +185,8 @@ const fixtures = {
 	},
 	heartbeat: { type: 'heartbeat' },
 	resync: { type: 'resync', session_id: SID },
+	prompts_replayed: { type: 'prompts_replayed', session_id: SID },
+	prompts_synced: { type: 'prompts_synced' },
 	cctuiverse_changed: { type: 'cctuiverse_changed', user_id: USER, session_id: SID, room_id: null },
 	hidden_owners_changed: { type: 'hidden_owners_changed', user_id: USER },
 	session_outcome: {
@@ -279,6 +282,7 @@ function setup() {
 	const sock = sockets.at(-1)!;
 	sock.readyState = 1;
 	sock.onopen?.();
+	sock.deliver({ type: 'prompts_synced' });
 	return { c, sock, qc };
 }
 
@@ -409,6 +413,15 @@ describe('onFrame, one fixture per ServerEvent variant', () => {
 		expect(plan).toEqual({ plan: '# Plan', preamble: null });
 		sock.deliver(fixtures.plan_resolved);
 		expect(plan).toBeNull();
+	});
+
+	it('prompts_replayed with no replay pending leaves the held prompts alone', () => {
+		const { c, sock } = setup();
+		let plan: unknown = 'unset';
+		c.onPlan(SID, (p) => (plan = p));
+		sock.deliver(fixtures.plan_request);
+		sock.deliver(fixtures.prompts_replayed);
+		expect(plan).toEqual({ plan: '# Plan', preamble: null });
 	});
 
 	it('command_result resolves the awaiting command', async () => {
@@ -599,6 +612,15 @@ describe('onFrame, one fixture per ServerEvent variant', () => {
 		c.onPty(SID, (d) => chunks.push(d));
 		sock.deliver(fixtures.pty_chunk);
 		expect(Array.from(chunks[0])).toEqual([104, 105]);
+	});
+
+	it('sign_in_link reaches only its session listener', () => {
+		const { c, sock } = setup();
+		const urls: string[] = [];
+		c.onSignInLink(SID, (u) => urls.push(u));
+		sock.deliver({ ...fixtures.sign_in_link, session_id: 'other' });
+		sock.deliver(fixtures.sign_in_link);
+		expect(urls).toEqual([fixtures.sign_in_link.url]);
 	});
 
 	it('user_actions reaches the per-session listener and flags the session as needing input', () => {

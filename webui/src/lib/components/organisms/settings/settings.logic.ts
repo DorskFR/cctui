@@ -104,20 +104,25 @@ export function applySettingsFilter(root: ParentNode, query: string): number {
 }
 
 export const SETTINGS_PAGES = [
-	'interface',
+	'appearance',
+	'layout',
 	'accounts',
 	'sessions',
+	'privacy',
 	'notifications',
 	'plugins',
+	'about',
 	'instance'
 ] as const;
 
 export type SettingsPage = (typeof SETTINGS_PAGES)[number];
 
 export const SETTINGS_SECTIONS: Record<SettingsPage, readonly string[]> = {
-	interface: ['theme', 'layout', 'conversation-display', 'help'],
-	accounts: ['profile', 'security', 'machines', 'provider-accounts', 'pools', 'sharing'],
-	sessions: ['launch', 'conversation', 'context', 'privacy', 'automation'],
+	appearance: ['theme', 'conversation-display'],
+	layout: ['layout'],
+	accounts: ['profile', 'security', 'machines', 'provider-accounts'],
+	sessions: ['launch', 'conversation', 'automation'],
+	privacy: ['context', 'privacy'],
 	notifications: ['notifications', 'voice'],
 	plugins: ['plugins'],
 	instance: [
@@ -127,8 +132,10 @@ export const SETTINGS_SECTIONS: Record<SettingsPage, readonly string[]> = {
 		'instance-limits',
 		'instance-gateway',
 		'instance-integrations',
-		'instance-plugins'
-	]
+		'instance-plugins',
+		'instance-operations'
+	],
+	about: ['about']
 };
 
 export const EVENTS_PAGE = 'events';
@@ -153,7 +160,7 @@ export function availableSettingsPages(
 	});
 }
 
-export const DEFAULT_SETTINGS_PAGE: SettingsPage = 'interface';
+export const DEFAULT_SETTINGS_PAGE: SettingsPage = 'appearance';
 
 export const SETTINGS_SCOPES = ['you', 'instance'] as const;
 export type SettingsScope = (typeof SETTINGS_SCOPES)[number];
@@ -174,16 +181,26 @@ export function settingsHref(page: SettingsPage, section?: string): string {
 	return section ? `/settings/${page}#${section}` : `/settings/${page}`;
 }
 
+/** Guides moved out of Settings to their own page. */
+export const HELP_ROUTE = '/help';
+
+export const CONTEXT_ROUTE = '/context';
+
+/** The old `?review=<id>` deep link into Settings › Context, on the page that replaced it. */
+export function contextReviewHref(search: string): string | null {
+	const id = new URLSearchParams(search).get('review');
+	return id ? `${CONTEXT_ROUTE}?${new URLSearchParams({ review: id })}` : null;
+}
+
 export const LEGACY_PAGES: Record<string, string> = {
-	appearance: settingsHref('interface', 'theme'),
-	monitoring: settingsHref('interface', 'layout'),
-	guides: settingsHref('interface', 'help'),
-	storage: settingsHref('interface', 'help'),
+	interface: settingsHref('appearance', 'theme'),
+	monitoring: settingsHref('layout', 'layout'),
+	guides: HELP_ROUTE,
+	storage: settingsHref('about', 'about'),
 	security: settingsHref('accounts', 'security'),
 	macros: settingsHref('sessions', 'launch'),
 	execution: settingsHref('sessions', 'launch'),
-	context: settingsHref('sessions', 'context'),
-	privacy: settingsHref('sessions', 'privacy'),
+	context: CONTEXT_ROUTE,
 	voice: settingsHref('notifications', 'voice'),
 	users: settingsHref('instance', 'instance-users'),
 	dispatchers: settingsHref('instance', 'instance-users'),
@@ -200,24 +217,25 @@ export function settingsRouteSlugs(): string[] {
 }
 
 const HASH_ALIASES: Record<string, string> = {
-	storage: settingsHref('interface', 'help'),
-	version: settingsHref('interface', 'help'),
-	'net-stats': settingsHref('interface', 'help'),
-	onboarding: settingsHref('interface', 'help'),
-	tour: settingsHref('interface', 'help'),
-	guides: settingsHref('interface', 'help'),
-	appearance: settingsHref('interface', 'theme'),
-	language: settingsHref('interface', 'theme'),
-	spawn: settingsHref('interface', 'layout'),
-	resources: settingsHref('interface', 'layout'),
-	monitoring: settingsHref('interface', 'layout'),
+	storage: settingsHref('about', 'about'),
+	version: settingsHref('about', 'about'),
+	'net-stats': settingsHref('about', 'about'),
+	diagnostics: settingsHref('about', 'about'),
+	onboarding: HELP_ROUTE,
+	tour: HELP_ROUTE,
+	guides: HELP_ROUTE,
+	interface: settingsHref('appearance', 'theme'),
+	language: settingsHref('appearance', 'theme'),
+	spawn: settingsHref('layout', 'layout'),
+	resources: settingsHref('layout', 'layout'),
+	monitoring: settingsHref('layout', 'layout'),
 	passkeys: settingsHref('accounts', 'security'),
 	harness: settingsHref('sessions', 'launch'),
 	execution: settingsHref('sessions', 'launch'),
 	macros: settingsHref('sessions', 'launch'),
-	redaction: settingsHref('sessions', 'privacy'),
-	secrets: settingsHref('sessions', 'privacy'),
-	memory: settingsHref('sessions', 'context'),
+	redaction: settingsHref('privacy', 'privacy'),
+	secrets: settingsHref('privacy', 'privacy'),
+	memory: CONTEXT_ROUTE,
 	notify: settingsHref('notifications', 'notifications'),
 	skills: settingsHref('plugins'),
 	'passkey-sign-in': settingsHref('instance', 'instance-general'),

@@ -42,6 +42,10 @@ import {
 import { SessionStreams, type StreamCb } from './stream';
 import { LiveSocket, type Status } from './socket.svelte';
 import { DeliveryTracker, type DeliverySnapshot } from './delivery';
+import { StreamCatchUp } from './catchup';
+import { endpoints } from '../queries/endpoints';
+import { conversationCursor, rewindConversation } from '../queries/sessions';
+import { activeTraceparent } from '../telemetry';
 
 export interface CctuiverseChangedEvent {
 	session_id: string | null;
@@ -55,6 +59,11 @@ type PtyCb = (data: Uint8Array) => void;
 export type TextDelta = { item_id: string; delta: string };
 type TextDeltaCb = (delta: TextDelta) => void;
 type GithubCb = (ev: GithubEvent) => void;
+
+function traced(): { traceparent?: string } {
+	const traceparent = activeTraceparent();
+	return traceparent ? { traceparent } : {};
+}
 
 /**
  * Single shared TUI websocket. Streams live AgentEvents for subscribed
@@ -71,10 +80,18 @@ type GithubCb = (ev: GithubEvent) => void;
  * from events that arrived before it registered.
  */
 export class WsClient {
+	private opened = false;
 	private link = new LiveSocket({
 		onOpen: () => {
-			// re-subscribe everything after a reconnect
-			for (const id of this.subscribed.keys()) this.send({ type: 'subscribe', session_id: id });
+			const reconnect = this.opened;
+			this.opened = true;
+			this.prompts.beginSync();
+			if (reconnect) this.markListDirty();
+			for (const id of this.subscribed.keys()) {
+				this.prompts.beginReplay(id);
+				if (reconnect) this.catchUp.begin(id, false);
+				this.send({ type: 'subscribe', session_id: id });
+			}
 			// re-arm live-terminal watches so the daemon PTY stream resumes
 			for (const id of this.ptyWatched)
 				this.send({ type: 'watch_terminal', session_id: id, watch: true });
@@ -96,6 +113,7 @@ export class WsClient {
 	 * bytes are never buffered — a terminal that mounts late relies on the fresh
 	 * attach's full-screen repaint, not replay. */
 	private ptyCbs = new KeyedListeners<Uint8Array>();
+	private signInCbs = new KeyedListeners<string>();
 	/** Sessions this client is watching the live terminal of, re-sent on
 	 * reconnect so the daemon stream resumes after a drop. */
 	private ptyWatched = new Set<string>();
@@ -120,6 +138,17 @@ export class WsClient {
 	});
 	private commands = new CommandWaiters();
 	private delivery = new DeliveryTracker(this);
+	private catchUp = new StreamCatchUp({
+		cursor: (sid) => {
+			const cached = this.queryClient?.getQueryData<AgentEvent[]>(qk.conversation(sid));
+			return cached ? conversationCursor(cached) : null;
+		},
+		fetchAfter: (sid, after) => endpoints.conversation(sid, { after }),
+		deliver: (sid, ev) => this.ingestStream(sid, ev),
+		recover: (sid, after) => {
+			if (this.queryClient) rewindConversation(this.queryClient, sid, after);
+		}
+	});
 
 	/** Subscribers per session, not a flat set: the drawer and any number of
 	 *  tiles can hold the same session open, and the last one out is the only
@@ -128,7 +157,7 @@ export class WsClient {
 	private listDirtyTimer: ReturnType<typeof setTimeout> | null = null;
 	private queryClient: QueryClient | null = null;
 
-	/** Lets a `resync` frame refetch the views whose live events were dropped. */
+	/** Lets a reconnect or `resync` frame catch up the views whose live events were dropped. */
 	bindQueryClient(qc: QueryClient) {
 		this.queryClient = qc;
 	}
@@ -163,18 +192,21 @@ export class WsClient {
 		} catch {
 			return;
 		}
+		if (msg.type === 'prompts_replayed') this.catchUp.attached(msg.session_id);
 		if (this.prompts.handleFrame(msg)) return;
 		switch (msg.type) {
 			case 'stream': {
 				const { session_id: sid, data } = msg;
 				this.commands.settleSpawn(sid, { ok: true });
-				this.streams.appendEvent(sid, data);
-				const patch = streamListPatch(sid, data);
-				if (patch) this.emitListPatch(patch);
+				if (!this.catchUp.hold(sid, data)) this.ingestStream(sid, data);
 				break;
 			}
 			case 'pty_chunk': {
 				if (this.ptyCbs.has(msg.session_id)) this.ptyCbs.emit(msg.session_id, decodeBase64(msg.data));
+				break;
+			}
+			case 'sign_in_link': {
+				this.signInCbs.emit(msg.session_id, msg.url);
 				break;
 			}
 			case 'text_delta': {
@@ -284,18 +316,34 @@ export class WsClient {
 				for (const cb of this.accountUsageCbs) cb(p);
 				break;
 			}
-			case 'resync': {
-				const sid = msg.session_id;
-				void this.queryClient?.invalidateQueries({
-					queryKey: sid ? qk.conversation(sid) : qk.conversationAll
-				});
-				if (!sid) {
-					void this.queryClient?.invalidateQueries({ queryKey: qk.sessionsAll });
-					this.markListDirty();
-				}
+			case 'resync':
+				this.resync(msg.session_id ?? null);
 				break;
-			}
 		}
+	}
+
+	/** The socket dropped live frames: subscribed sessions catch up like after
+	 * a reconnect; cached conversations nobody streams are just marked stale. */
+	private resync(sid: string | null) {
+		const qc = this.queryClient;
+		if (sid) {
+			if (this.subscribed.has(sid)) this.catchUp.begin(sid);
+			else void qc?.invalidateQueries({ queryKey: qk.conversation(sid) });
+			return;
+		}
+		for (const id of this.subscribed.keys()) this.catchUp.begin(id);
+		void qc?.invalidateQueries({
+			queryKey: qk.conversationAll,
+			predicate: (q) => !this.subscribed.has(String(q.queryKey[1]))
+		});
+		void qc?.invalidateQueries({ queryKey: qk.sessionsAll });
+		this.markListDirty();
+	}
+
+	private ingestStream(sid: string, ev: AgentEvent) {
+		this.streams.appendEvent(sid, ev);
+		const patch = streamListPatch(sid, ev);
+		if (patch) this.emitListPatch(patch);
 	}
 
 	/** Live host resource snapshots, one per daemon heartbeat, for the header
@@ -401,6 +449,8 @@ export class WsClient {
 			return;
 		}
 		this.subscribed.delete(id);
+		this.catchUp.cancel(id);
+		this.prompts.cancelReplay(id);
 		this.send({ type: 'unsubscribe', session_id: id });
 	}
 
@@ -482,6 +532,10 @@ export class WsClient {
 	 * unsubscribe fn. Bytes are raw terminal output to feed straight into xterm. */
 	onPty(id: string, cb: PtyCb): () => void {
 		return this.ptyCbs.add(id, cb);
+	}
+
+	onSignInLink(id: string, cb: (url: string) => void): () => void {
+		return this.signInCbs.add(id, cb);
 	}
 
 	/** Receive a session's assistant text as it streams. The first listener
@@ -616,7 +670,8 @@ export class WsClient {
 			...(clientMsgId ? { client_msg_id: clientMsgId } : {}),
 			...(askPicks ? { ask_picks: askPicks } : {}),
 			...(turnId ? { turn_id: turnId } : {}),
-			...(dictated ? { dictated } : {})
+			...(dictated ? { dictated } : {}),
+			...traced()
 		});
 	}
 
@@ -659,7 +714,8 @@ export class WsClient {
 			session_id: sessionId,
 			request_id: requestId,
 			behavior: allow ? 'allow' : 'deny',
-			...(optionId ? { option_id: optionId } : {})
+			...(optionId ? { option_id: optionId } : {}),
+			...traced()
 		});
 		this.prompts.removePerm(sessionId, requestId);
 	}

@@ -38,7 +38,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 FROM scratch AS bins
 COPY --from=builder /out/ /
 
-FROM debian:trixie-slim@sha256:a99cfc517144bc59b1978475ec53b46ecabec7e43635402ee5b77cc54cd1b20a
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 ARG CA_CERTS_REFRESH=2026-10-22
 
 #   curl, jq        — payload unpack, context-pack auth, result callback, health.
@@ -46,7 +46,7 @@ ARG CA_CERTS_REFRESH=2026-10-22
 #   iptables        — transparent-mode egress REDIRECT (entrypoint, net-init).
 #   rsync           — warm-repo workspace fallback when overlayfs is off.
 #   gnupg           — sidecar gpg-agent and the worker-side signing client.
-RUN echo "ca-certificates refresh ${CA_CERTS_REFRESH}" && apt-get update \
+RUN echo "ca-certificates refresh ${CA_CERTS_REFRESH}" && apt-get update && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \

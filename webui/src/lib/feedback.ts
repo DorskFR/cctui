@@ -9,7 +9,7 @@ export function feedbackContext(serverVersion: string | undefined, route: string
 	return context;
 }
 
-export const feedbackLabels = (): Labels => ({
+export const feedbackLabels = (): Partial<Labels> => ({
 	launcher: m.feedback_launcher(),
 	title: m.feedback_title(),
 	subtitle: m.feedback_subtitle(),

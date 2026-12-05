@@ -119,6 +119,11 @@ pub async fn sweep(pool: &PgPool, config: &Config) {
     run(pool, &Channels::from_config(config), None).await;
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "run", notification_id = ?scope),
+)]
 pub async fn run(pool: &PgPool, channels: &Channels, scope: Option<Uuid>) {
     let rows = match claim(pool, scope).await {
         Ok(rows) => rows,
@@ -132,6 +137,11 @@ pub async fn run(pool: &PgPool, channels: &Channels, scope: Option<Uuid>) {
         .await;
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "process", delivery_id = %row.id),
+)]
 async fn process(pool: &PgPool, channels: &Channels, row: Due) {
     let outcome = attempt(pool, channels, &row).await;
     if let Err(e) = settle(pool, &row, outcome).await {
@@ -139,8 +149,7 @@ async fn process(pool: &PgPool, channels: &Channels, row: Due) {
     }
 }
 
-/// What a notice opens: its session at the message that raised it, else the
-/// failure record of a dispatch that never registered.
+/// What a notice opens: its session at the message that raised it, else its subject's page.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Target<'a> {
     pub session_id: Option<&'a str>,
@@ -163,6 +172,7 @@ impl Target<'_> {
             (Some(super::producers::DISPATCH_SUBJECT), Some(id)) => {
                 Some(format!("/dispatch-failures?record={id}"))
             }
+            (Some(super::limit_reset::SUBJECT), Some(id)) => super::limit_reset::path(id),
             _ => None,
         }
     }

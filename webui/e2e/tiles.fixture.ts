@@ -136,7 +136,7 @@ export async function stubApi(page: Page, sessions: unknown[], opts: StubOptions
 		return json([]);
 	});
 	// The socket is not what we are testing; let it fail closed.
-	await page.route('**/ws**', (route) => route.abort());
+	await page.route('**/api/v1/ws**', (route) => route.abort());
 	return seen;
 }
 

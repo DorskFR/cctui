@@ -1,7 +1,7 @@
 {
 	"id": "settings-tour",
 	"version": 1,
-	"route": "/settings/interface",
+	"route": "/settings/appearance",
 	"level": "checked",
 	"steps": [
 		{
@@ -11,7 +11,7 @@
 			},
 			"guide": "next",
 			"timeout": 10000,
-			"route": "/settings/interface",
+			"route": "/settings/appearance",
 			"target": "theme",
 			"say": {
 				"title": {
@@ -75,8 +75,8 @@
 					"fr": "Les réglages : quelques pages, une par domaine"
 				},
 				"body": {
-					"en": "Interface, Accounts, Sessions, Notifications & Voice, Plugins — and Instance for admins. The highlighted switcher is how you move between them: a list beside the page on a wide screen, a strip of tabs along the top on a narrow one. Pick “Sessions” from it, not from the app’s own nav.",
-					"fr": "Interface, Comptes, Sessions, Notifications et voix, Plugins — et Instance pour les admins. Le sélecteur en surbrillance permet de passer de l’une à l’autre : une liste à côté de la page sur grand écran, une rangée d’onglets en haut sur écran étroit. Choisissez « Sessions » dedans, pas dans la navigation de l’application."
+					"en": "Appearance, Layout, Accounts, Sessions, Context & privacy, Notifications & Voice, Plugins, About — and Instance for admins. The highlighted switcher is how you move between them: a list beside the page on a wide screen, a strip of tabs along the top on a narrow one. Pick “Sessions” from it, not from the app’s own nav.",
+					"fr": "Apparence, Disposition, Comptes, Sessions, Contexte et confidentialité, Notifications et voix, Plugins, À propos — et Instance pour les admins. Le sélecteur en surbrillance permet de passer de l’une à l’autre : une liste à côté de la page sur grand écran, une rangée d’onglets en haut sur écran étroit. Choisissez « Sessions » dedans, pas dans la navigation de l’application."
 				}
 			}
 		},
@@ -143,7 +143,7 @@
 			},
 			"guide": "next",
 			"timeout": 10000,
-			"route": "/settings/sessions",
+			"route": "/settings/privacy",
 			"target": "redact-patterns",
 			"say": {
 				"title": {
@@ -172,7 +172,7 @@
 			"guide": "next",
 			"timeout": 10000,
 			"target": {
-				"css": ".toc [data-journey=\"settings-nav\"][data-journey-key=\"interface\"], .tabs [data-journey=\"settings-tab\"][data-journey-key=\"interface\"]"
+				"css": ".toc [data-journey=\"settings-nav\"][data-journey-key=\"about\"], .tabs [data-journey=\"settings-tab\"][data-journey-key=\"about\"]"
 			},
 			"say": {
 				"title": {
@@ -180,8 +180,27 @@
 					"fr": "Reste une page"
 				},
 				"body": {
-					"en": "Pick “Interface” from the highlighted switcher — its Help & guides section is where you started this from.",
-					"fr": "Choisissez « Interface » dans le sélecteur en surbrillance — sa section Aide et guides est celle d’où vous avez lancé ceci."
+					"en": "Pick “About” from the highlighted switcher: version, diagnostics, and the way to the guides.",
+					"fr": "Choisissez « À propos » dans le sélecteur en surbrillance : version, diagnostics, et le chemin vers les guides."
+				}
+			}
+		},
+		{
+			"id": "open-help",
+			"do": {
+				"kind": "click"
+			},
+			"guide": "next",
+			"timeout": 10000,
+			"target": "open-help",
+			"say": {
+				"title": {
+					"en": "Guides live on their own page",
+					"fr": "Les guides ont leur propre page"
+				},
+				"body": {
+					"en": "Help & guides is also in your user menu, top right. Settings only keeps the button that resets your progress.",
+					"fr": "Aide et guides est aussi dans votre menu utilisateur, en haut à droite. Les réglages ne gardent que le bouton qui remet votre progression à zéro."
 				}
 			}
 		},
@@ -192,7 +211,7 @@
 			},
 			"guide": "next",
 			"timeout": 10000,
-			"route": "/settings/interface",
+			"route": "/help",
 			"target": "guide[welcome]",
 			"say": {
 				"title": {

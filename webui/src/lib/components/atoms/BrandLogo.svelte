@@ -94,6 +94,24 @@
 		<path d="M7 20c-1.5-4 0-8 4-9.5V8a3 3 0 1 1 6 0v3l3 1-3 1.5" />
 		<path d="M11 10.5c4 0 7 2.5 7 6.5" />
 	</svg>
+{:else if mark === 'antigravity'}
+	<!-- Antigravity: an arch lifting off its baseline -->
+	<svg
+		width={size}
+		height={size}
+		viewBox="0 0 24 24"
+		fill="none"
+		stroke="currentColor"
+		stroke-width="2.2"
+		stroke-linecap="round"
+		stroke-linejoin="round"
+		aria-label="Antigravity"
+		role="img"
+	>
+		<path d="M5 20c0-8 3-14 7-14s7 6 7 14" />
+		<path d="M9 15h6" />
+		<path d="M12 2.5v1" />
+	</svg>
 {:else if mark === 'google'}
 	<!-- Gemini: the four-point spark -->
 	<svg

@@ -4,10 +4,17 @@ import { backendHealth, isNetworkError, isOutageStatus } from './backendHealth.s
 import { apiBase } from './config';
 import { clearCctuiStorage } from './drafts';
 import { hasFeature } from './features.svelte';
-import { getAssertion, passkeysSupported } from './passkeys';
+import { getPasskey, passkeysSupported, type RequestOptionsJSON } from '@dorsk/kagi';
 import { bootCapabilities, refreshCapabilities } from './workspaceSupport';
+import type { PasskeyAssertion } from '@bindings/PasskeyAssertion';
 import type { PasskeyChallenge } from '@bindings/PasskeyChallenge';
 import type { PasskeyConfig } from '@bindings/PasskeyConfig';
+
+export type PasskeyAnswerOptions = {
+	mediation?: CredentialMediationRequirement;
+	signal?: AbortSignal;
+	timeout?: number;
+};
 
 /**
  * Auth state backed by an `HttpOnly` cookie. The token is set
@@ -81,24 +88,42 @@ class Auth {
 	 *
 	 *  `mediation` picks the interaction — a modal by default, `'conditional'`
 	 *  to offer the key from the token field's autocomplete — and `signal`
-	 *  cancels a pending conditional request. Throws `PasskeyAborted` when the
-	 *  user dismisses the dialog; returns false when the server refuses. */
+	 *  cancels a pending request. Throws the browser's `NotAllowedError` when
+	 *  the user dismisses the dialog; returns false when the server refuses or
+	 *  a conditional request was cancelled. */
 	async loginWithPasskey(
 		mediation?: CredentialMediationRequirement,
 		signal?: AbortSignal
 	): Promise<boolean> {
-		const startRes = await apiFetch(`${apiBase()}/auth/passkey/login/start`, {
-			method: 'POST'
-		});
-		if (!startRes.ok) return false;
+		const challenge = await this.passkeyChallenge();
+		if (!challenge) return false;
+		return this.answerPasskeyChallenge(challenge, { mediation, signal });
+	}
 
-		const challenge = await startRes.json() as PasskeyChallenge;
-		const credential = await getAssertion(challenge.options as Record<string, unknown>, mediation, signal);
+	/** Start a sign-in ceremony. Fetched ahead of a tap so the browser prompt
+	 *  opens inside the tap's user activation. */
+	async passkeyChallenge(): Promise<PasskeyChallenge | null> {
+		const res = await apiFetch(`${apiBase()}/auth/passkey/login/start`, { method: 'POST' });
+		if (!res.ok) return null;
+		return await res.json() as PasskeyChallenge;
+	}
+
+	/** Answer a started ceremony. The browser prompt opens synchronously, before
+	 *  the first await. `timeout` overrides the server's authenticator timeout. */
+	async answerPasskeyChallenge(
+		challenge: PasskeyChallenge,
+		{ mediation, signal, timeout }: PasskeyAnswerOptions = {}
+	): Promise<boolean> {
+		const options = challenge.options as RequestOptionsJSON;
+		const publicKey = timeout === undefined ? options.publicKey : { ...options.publicKey, timeout };
+		const request = { ...options, publicKey, ...(mediation ? { mediation } : {}) };
+		const credential = await getPasskey(request, { signal });
+		if (!credential) return false;
 
 		const finishRes = await apiFetch(`${apiBase()}/auth/passkey/login/finish`, {
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ challenge_id: challenge.challenge_id, credential })
+			body: JSON.stringify({ ceremony: challenge.ceremony, credential } satisfies PasskeyAssertion)
 		});
 		if (finishRes.ok) await refreshCapabilities();
 		this.isAuthed = finishRes.ok;

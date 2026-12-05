@@ -60,6 +60,60 @@ When something doesn't fit a Tsumikit component:
 - Favour composition (small atoms/molecules) over configuration flags that make
   one component do many things.
 
+## Visual rules
+
+Check every screen against these before it ships.
+
+- **One filled primary per view.** The single main action gets
+  `variant="primary"`; everything else is default, ghost or link. An editing
+  page saves through one sticky `SaveBar` that appears only once there is
+  something to save, with Discard beside it; leaving with unsaved changes asks
+  first.
+- **Accent is not status.** The accent colour marks the current selection and
+  the primary action. Success, warning and failure use the `ok`, `warn` and
+  `danger` tones only.
+- **Mono for code only.** Use the monospace font for paths, hashes, ids,
+  commands and tool I/O. Dates, costs, counts, model and profile names are sans;
+  numbers that line up in columns get `font-variant-numeric: tabular-nums`.
+- **Shade over borders.** Separate regions with the elevation steps
+  (`--bg` → `--bg-elevated` → `--bg-elevated-2`), not outlines and rulings.
+  Keep 1px borders for inputs, focus rings and dense tables.
+- **Hit targets.** Anything clickable is at least 24px on a fine pointer and
+  44px on a coarse one, either visibly or through its hit box.
+- **Words over glyphs.** Icon-only for universal actions (search, close, more).
+  Data gets a word ("25M tokens"), not a symbol.
+- **Destructive actions confirm with `ConfirmModal`, `tone="danger"`.** Never
+  the native `confirm()`: `scripts/no-native-confirm.sh` and biome's
+  `noRestrictedGlobals` reject it. The message says what stops working.
+- **Spacing on the scale.** Gaps use `--sp-1`/`2`/`3`/`4`/`6`/`8`. A page
+  title sits 16px above its subtitle, and the title group 24px above the
+  content.
+
+## Settings rows
+
+Every setting is a `SettingRow` and reads the same way, so a page can be
+scanned top to bottom. `webui/src/lib/components/organisms/settings/rowPattern.test.ts`
+enforces the checkable parts, with empty allow-lists: a new exception needs a
+reason in that test.
+
+- **Label left, control right**, on one line. On a narrow screen the control
+  drops under the label, except a summary row's "Edit →" button, which stays
+  beside its label.
+- **One muted help line.** Anything longer goes behind the row's ⓘ
+  (`SettingRow`'s `info`) or a "Learn more" link, not into the row.
+- **Booleans are a `Switch`.** Never a `Checkbox` or a `Toggle` for an on/off
+  setting.
+- **Four choices or fewer: `SegmentedControl`. More: `Select`.** A select sits
+  in the control column; it never spans the row under the label on a wide
+  screen.
+- **A list of like items is a list of rows**, one `SettingRow` per item (one
+  per panel, one per machine), each with its own switch.
+- **A complex editor is a summary row**: the current state in the help line and
+  an "Edit →" button opening a sheet or sub-page. No inline tables, no
+  card-in-card.
+- **Pages stay short.** A settings page fits in three phone screens (390px
+  wide). One that does not is split, or its editors move behind summary rows.
+
 ## Z-scale and the top layer
 
 - We keep a z-index scale in `variables.css` (`--z-header/nav: 50`,

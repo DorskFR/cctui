@@ -42,6 +42,7 @@ pub fn record_and_broadcast_dispatcher(
 }
 /// Re-derive every live dispatcher's tier from its persisted `last_seen_at` and
 /// broadcast any transitions.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "sweep"))]
 pub async fn sweep(state: &impl DispatchCore) {
     let rows: Vec<(Uuid, chrono::DateTime<chrono::Utc>)> = match sqlx::query_as(
         "SELECT id, last_seen_at FROM dispatchers WHERE deleted_at IS NULL AND revoked_at IS NULL",

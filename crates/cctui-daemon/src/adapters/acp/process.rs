@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context as _;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 use crate::adapters::traffic_rings::TrafficRings;
@@ -51,16 +51,28 @@ pub fn spawn(launch: &Launch, rings: &Arc<TrafficRings>) -> anyhow::Result<Spawn
     let stdin = child.stdin.take().context("agent stdin")?;
     let stdout = child.stdout.take().context("agent stdout")?;
     if let Some(stderr) = child.stderr.take() {
-        let rings = Arc::clone(rings);
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                rings.note_stderr(&line);
-                tracing::debug!(target: "acp_agent_stderr", "{line}");
-            }
-        });
+        tokio::spawn(drain_stderr(stderr, Arc::clone(rings)));
     }
     Ok(Spawned { child, stdin, stdout })
+}
+
+/// Reads to EOF whatever the bytes are, so a noisy agent never blocks on a
+/// full stderr pipe.
+async fn drain_stderr(stderr: impl AsyncRead + Unpin, rings: Arc<TrafficRings>) {
+    let mut reader = BufReader::new(stderr);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {
+                let line = String::from_utf8_lossy(&buf);
+                let line = line.trim_end_matches(['\n', '\r']);
+                rings.note_stderr(line);
+                tracing::debug!(target: "acp_agent_stderr", "{line}");
+            }
+        }
+    }
 }
 
 /// Terminate the agent's whole process group: SIGTERM, a grace period, then
@@ -115,6 +127,19 @@ mod tests {
             panic!("a missing working dir must not spawn")
         };
         assert!(err.to_string().contains("working_dir does not exist"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn stderr_keeps_draining_past_bytes_that_are_not_utf8() {
+        let rings = Arc::new(TrafficRings::default());
+        let noise: &[u8] = b"warming up\n\xff\xfe broken \xc3\nstill here\r\nlast";
+        drain_stderr(noise, Arc::clone(&rings)).await;
+        let lines: Vec<String> = rings.stderr_tail().into_iter().map(|l| l.line).collect();
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert_eq!(lines[0], "warming up");
+        assert!(lines[1].contains("broken"), "{lines:?}");
+        assert_eq!(lines[2], "still here");
+        assert_eq!(lines[3], "last");
     }
 
     #[cfg(unix)]

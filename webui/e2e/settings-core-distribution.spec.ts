@@ -26,7 +26,7 @@ function isGated(method: string, path: string): boolean {
 }
 
 // The stubbed `/me` carries no role, so this is a non-admin: no Instance page.
-const CORE_SETTINGS_PAGES = ['interface', 'accounts', 'sessions', 'notifications'];
+const CORE_SETTINGS_PAGES = ['appearance', 'layout', 'accounts', 'sessions', 'privacy', 'notifications', 'about'];
 
 async function coreServer(page: Page, sessions: unknown[] = [session(1)], dispatchers: string[] = []) {
 	await stubApi(page, sessions);
@@ -91,7 +91,7 @@ test('a server with every switchable feature off renders the app without the not
 	await expect(nav.getByRole('link', { name: 'Accounts' })).toBeVisible();
 	await expect(page.getByRole('heading', { name: 'Unsupported server' })).toHaveCount(0);
 	await expect(nav.getByRole('link', { name: 'Bookmarks' })).toHaveCount(0);
-	await expect(page).toHaveURL(/\/settings\/accounts#provider-accounts$/);
+	await expect(page).toHaveURL(/\/accounts$/);
 	await page.goto('/settings/sessions');
 	await expect(page.locator('[data-settings-page="sessions"]')).toBeVisible();
 	await expect(page.locator('[data-settings-page="plugins"]')).toHaveCount(0);
@@ -134,8 +134,8 @@ test('the onboarding card on a core server asks for a dispatcher, then a dispatc
 test('the guides page on a core server offers no machine or search guide', async ({ page }) => {
 	const offRequests = await coreServer(page);
 	await page.goto('/settings/guides');
-	await expect(page).toHaveURL(/\/settings\/interface#help$/);
-	const guides = page.locator('[data-settings-page="interface"]');
+	await expect(page).toHaveURL(/\/help$/);
+	const guides = page.locator('[data-help-guides]');
 	await expect(guides.locator('[data-journey="guide"][data-journey-key="welcome"]')).toBeVisible();
 	for (const id of ['enroll-machine', 'spawn-session', 'search-sessions']) {
 		await expect(guides.locator(`[data-journey="guide"][data-journey-key="${id}"]`)).toHaveCount(0);
@@ -172,7 +172,7 @@ test('a conversation on a core server offers no fork', async ({ page }) => {
 
 test('Settings on a core server lists exactly the core pages', async ({ page }) => {
 	const offRequests = await coreServer(page);
-	await page.goto('/settings/interface');
+	await page.goto('/settings/appearance');
 	const toc = page.locator('nav.toc [data-journey="settings-nav"]');
 	await expect(toc.first()).toBeVisible();
 	const pages = await toc.evaluateAll((els) => els.map((el) => el.getAttribute('data-journey-key')));

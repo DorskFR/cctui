@@ -21,9 +21,9 @@ export function navItems(gates: NavGates = {}): NavItemSpec[] {
 			? [{ href: '/bookmarks', label: m.nav_bookmarks(), iconName: 'bookmark' as const }]
 			: []),
 		{ href: '/accounts', label: m.nav_accounts(), iconName: 'key-round' },
+		...(hasFeature('context') ? [{ href: '/context', label: m.nav_context(), iconName: 'book' as const }] : []),
 		...(hasFeature('automation')
 			? [
-					{ href: '/inbox', label: m.nav_inbox(), iconName: 'mail' as const },
 					{ href: '/schedules', label: m.nav_schedules(), iconName: 'calendar' as const },
 					{ href: '/webhooks', label: m.nav_webhooks(), iconName: 'link' as const }
 				]

@@ -7,7 +7,9 @@ import { BookmarkSaver } from './bookmarkSave.svelte';
 import type { ScrollController } from './scroll.svelte';
 import type { Line } from './types';
 import pane from '../ConversationPane.svelte?raw';
+import model from './paneModel.svelte.ts?raw';
 import header from './DrawerHeader.svelte?raw';
+import title from './DrawerTitle.svelte?raw';
 import notice from './AutoArchiveNotice.svelte?raw';
 
 const calls = vi.hoisted(() => ({
@@ -108,14 +110,15 @@ describe('conversation pane organising gates', () => {
 	});
 
 	it('lists an admin machines only with machine spawn', () => {
-		const at = pane.indexOf('const myMachines = useMachines(');
-		expect(pane.slice(at, pane.indexOf(');', at))).toContain("hasFeature('machine_spawn')");
+		const at = model.indexOf('readonly #machines = useMachines(');
+		expect(model.slice(at, model.indexOf(');', at))).toContain("hasFeature('machine_spawn')");
 	});
 
-	it('shows header label chips only with organising', () => {
+	it('offers the labels entry in ⋯ only with organising, never an inline picker on the title', () => {
 		expect(header).toContain("const showLabels = $derived(hasFeature('organising'));");
-		expect(header).toContain('{#if showLabels && session.labels.length === 0 && labelEditable}');
-		expect(header).toContain('{#if showLabels && session.labels.length > 0 && !compact}');
+		expect(header).toContain('labels={showLabels ? labels : undefined}');
+		expect(title).not.toContain('HeaderLabels');
+		expect(title).not.toContain('showLabels');
 	});
 
 	it('drops the keep action when no pin handler is given', () => {

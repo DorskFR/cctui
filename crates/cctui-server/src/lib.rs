@@ -1,4 +1,5 @@
 //! The server host: owns `AppState`, implements every domain context and mounts the routers.
+#![recursion_limit = "256"]
 pub mod schema;
 
 mod accounts_context;
@@ -38,7 +39,6 @@ mod update_check;
 use cctui_server_accounts::usage_history;
 use cctui_server_sessions::uploads;
 mod voice_context;
-use cctui_server_accounts::webauthn;
 use cctui_server_dispatch::webhook;
 use cctui_server_sessions::ws;
 
@@ -295,6 +295,19 @@ async fn build_state(
         ))
     });
     guard_step::init(guard_step::Durable::new(pool.clone(), guard_peers));
+    let passkeys = config
+        .features
+        .contains(Feature::Passkeys)
+        .then(|| {
+            cctui_server_accounts::relying_party::build(
+                &config.external_url,
+                config.rp_id.as_deref(),
+                pool.clone(),
+                &cctui_server_kernel::crypto::vault_key(),
+            )
+        })
+        .flatten()
+        .map(Arc::new);
 
     Ok(AppState {
         core: crate::core_state::CoreState::new(
@@ -306,11 +319,7 @@ async fn build_state(
         ),
         config: config.clone(),
         permission_store: cctui_server_sessions::routes::permissions::PermissionStore::shared(),
-        // Passkeys ride the deployment's own public URL: a server already
-        // configured with an https `CCTUI_EXTERNAL_URL` needs no new env.
-        webauthn: webauthn::build(&config.external_url, config.rp_id.as_deref())
-            .filter(|_| config.features.contains(Feature::Passkeys))
-            .map(Arc::new),
+        passkeys,
         skills,
         plugins: Arc::new(init_plugins(config)),
         preview: Arc::new(preview::Registry::new(
@@ -1512,6 +1521,7 @@ mod tests {
             "GET /accounts/{id}/usage Bearer Human",
             "GET /accounts/{id}/usage/closes Bearer Human",
             "GET /accounts/{id}/usage/history Bearer Human",
+            "GET /activity Bearer Human",
             "GET /admin/harness-autoupdate Bearer Scope(Admin)",
             "PUT /admin/harness-autoupdate Bearer Scope(Admin)",
             "PUT /admin/harness-autoupdate/{machine_id} Bearer Scope(Admin)",
@@ -1556,6 +1566,8 @@ mod tests {
             "GET /admin/users/{id}/dispatch-policy Bearer Scope(Admin)",
             "PUT /admin/users/{id}/dispatch-policy Bearer Scope(Admin)",
             "GET /admin/users/{id}/machines Bearer Scope(Admin)",
+            "GET /admin/users/{id}/passkeys Bearer Scope(Admin)",
+            "DELETE /admin/users/{id}/passkeys/{passkey} Bearer Scope(Admin)",
             "DELETE /admin/users/{id}/purge Bearer Scope(Admin)",
             "POST /admin/users/{id}/rotate Bearer Scope(Admin)",
             "GET /admin/users/{id}/tokens Bearer Scope(Admin)",
@@ -1580,11 +1592,16 @@ mod tests {
             "GET /context Bearer Human",
             "PATCH /context Bearer Human",
             "POST /context Bearer Human",
+            "GET /context/groups Bearer Human",
+            "POST /context/groups Bearer Human",
+            "DELETE /context/groups/{id} Bearer Human",
+            "PATCH /context/groups/{id} Bearer Human",
             "GET /context/resolve Bearer Human",
             "DELETE /context/{id} Bearer Human",
             "PATCH /context/{id} Bearer Human",
             "POST /context/{id}/pending/approve Bearer Human",
             "POST /context/{id}/pending/reject Bearer Human",
+            "GET /context/{id}/revisions Bearer Human",
             "GET /daemon/binary/{target} Bearer Authenticated",
             "POST /deenroll Bearer Authenticated",
             "POST /dispatch-records/dismiss-all Bearer Authenticated",
@@ -1639,6 +1656,7 @@ mod tests {
             "GET /models/codex/catalog Bearer Authenticated",
             "GET /models/{harness} Bearer Authenticated",
             "GET /notifications Bearer Human",
+            "POST /notifications/clear-all Bearer Human",
             "GET /notifications/endpoints Bearer Human",
             "POST /notifications/endpoints Bearer Human",
             "DELETE /notifications/endpoints/{id} Bearer Human",

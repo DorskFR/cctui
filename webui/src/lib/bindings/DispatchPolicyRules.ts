@@ -25,6 +25,11 @@ adapters: Array<string>,
  */
 models: Array<string>, context_packs: Array<ContextPackGrant>, 
 /**
+ * The only task identities the user may select, on any dispatcher it
+ * reaches; when empty, only a dispatcher's owner selects one.
+ */
+identities: Array<string>, 
+/**
  * Ceiling on the request `timeout`; a request without one gets it.
  */
 max_timeout_minutes?: number, 

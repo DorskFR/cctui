@@ -152,6 +152,7 @@ pub fn upstream_url(base: &str, path: &str, query: Option<&str>) -> String {
     url
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "backend", user_id = %ctx.user_id, plugin_id = %id))]
 pub async fn backend<S: ExtrasContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -236,6 +237,7 @@ pub async fn backend<S: ExtrasContext>(
         .unwrap_or_else(|_| text(StatusCode::BAD_GATEWAY, "malformed response from the backend"))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "caller_enabled", user_id = %ctx.user_id, plugin_id = %id))]
 async fn caller_enabled(state: &impl ExtrasContext, ctx: &AuthContext, id: &str) -> bool {
     let settings: Option<serde_json::Value> =
         match sqlx::query_scalar("SELECT data FROM user_settings WHERE user_id = $1")
@@ -252,6 +254,7 @@ async fn caller_enabled(state: &impl ExtrasContext, ctx: &AuthContext, id: &str)
     crate::plugins::enabled_ids(settings.as_ref()).iter().any(|e| e == id)
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "user_name", user_id = %ctx.user_id))]
 async fn user_name(state: &impl ExtrasContext, ctx: &AuthContext) -> String {
     sqlx::query_scalar::<_, String>("SELECT name FROM users WHERE id = $1")
         .bind(ctx.user_id)

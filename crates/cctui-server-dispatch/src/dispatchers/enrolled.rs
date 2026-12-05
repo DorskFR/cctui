@@ -72,6 +72,11 @@ const DEDUP_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 /// Record the features a dispatcher announced on its current connection.
 ///
 /// Stored on its row so a replica that does not hold the connection sees them.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "record_features", dispatcher_id = %dispatcher_id),
+)]
 pub async fn record_features(
     pool: &sqlx::PgPool,
     dispatcher_id: Uuid,
@@ -86,6 +91,11 @@ pub async fn record_features(
 }
 
 /// Forget what a dispatcher announced, as a new connection of it opens.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "clear_features", dispatcher_id = %dispatcher_id),
+)]
 pub async fn clear_features(pool: &sqlx::PgPool, dispatcher_id: Uuid) -> Result<(), sqlx::Error> {
     record_features(pool, dispatcher_id, &[]).await
 }
@@ -103,6 +113,11 @@ pub struct EnrolledDispatcher {
 impl EnrolledDispatcher {
     pub fn new(name: impl Into<String>, dispatcher_id: Uuid, bus: Bus) -> Self {
         Self { name: name.into(), dispatcher_id, bus, dedup_check: false }
+    }
+
+    #[must_use]
+    pub const fn dispatcher_id(&self) -> Uuid {
+        self.dispatcher_id
     }
 
     /// Mark the dispatcher as answering the dedup pre-check.
@@ -149,6 +164,16 @@ fn wire_spec(spec: &DispatchSpec<'_>) -> WireDispatchSpec {
     }
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(
+        code.function.name = "dedup_check",
+        dispatcher_id = %dispatcher_id,
+        dispatcher = name,
+        session_id = %spec.session_id,
+    ),
+)]
 async fn dedup_check(
     bus: &Bus,
     dispatcher_id: Uuid,
@@ -198,6 +223,16 @@ async fn dedup_check(
 /// fake dispatcher. The correlated send/await (parked oneshot, timeout) lives
 /// in [`Bus::request_dispatcher`]; this maps its errors onto the dispatcher's
 /// human-readable [`DispatchError::Backend`] messages.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(
+        code.function.name = "round_trip",
+        dispatcher_id = %dispatcher_id,
+        dispatcher = name,
+        request_id = %request_id,
+    ),
+)]
 async fn round_trip(
     bus: &Bus,
     dispatcher_id: Uuid,
@@ -217,7 +252,7 @@ fn backend_error(name: &str, err: &BusError) -> DispatchError {
         BusError::Disconnected => {
             format!("dispatcher '{name}' disconnected before replying")
         }
-        BusError::Timeout => format!("dispatcher '{name}' did not reply within 30s"),
+        BusError::Timeout => format!("dispatcher '{name}' did not reply in time"),
         other => format!("dispatcher '{name}' round-trip failed: {other}"),
     })
 }
@@ -228,6 +263,15 @@ const fn never_delivered(err: &BusError) -> bool {
     matches!(err, BusError::NoDispatcher(_) | BusError::Closed)
 }
 
+/// A dispatch that may have reached the dispatcher is unconfirmed, never
+/// refused: it can still start a worker.
+fn dispatch_error(name: &str, err: &BusError) -> DispatchError {
+    match backend_error(name, err) {
+        DispatchError::Backend(msg) if !never_delivered(err) => DispatchError::Unconfirmed(msg),
+        other => other,
+    }
+}
+
 /// Send a `Dispatch` frame, holding it across a dispatcher restart rather than
 /// failing the caller. At most [`MAX_HELD_DISPATCHES`] are held at once; beyond
 /// that a dispatch fails immediately with the same "nothing was dispatched"
@@ -236,14 +280,26 @@ const fn never_delivered(err: &BusError) -> bool {
 /// Retrying is safe only because a frame that never reached a dispatcher
 /// registered nothing — no dedup key, no Job — so nothing is duplicated and
 /// nothing is left claimed when the hold expires unplaced.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(
+        code.function.name = "dispatch_held",
+        dispatcher_id = %dispatcher_id,
+        dispatcher = name,
+        request_id = %request_id,
+        session_id = %spec.session_id,
+    ),
+)]
 async fn dispatch_held(
     bus: &Bus,
     dispatcher_id: Uuid,
     name: &str,
+    request_id: Uuid,
     spec: &WireDispatchSpec,
     hold: Duration,
 ) -> Result<DispatcherFrameUp, DispatchError> {
-    dispatch_held_with(&HELD, bus, dispatcher_id, name, spec, hold).await
+    dispatch_held_with(&HELD, bus, dispatcher_id, name, request_id, spec, hold).await
 }
 
 #[allow(clippy::significant_drop_tightening)]
@@ -252,6 +308,7 @@ async fn dispatch_held_with(
     bus: &Bus,
     dispatcher_id: Uuid,
     name: &str,
+    request_id: Uuid,
     spec: &WireDispatchSpec,
     hold: Duration,
 ) -> Result<DispatcherFrameUp, DispatchError> {
@@ -259,7 +316,6 @@ async fn dispatch_held_with(
     let mut attempt = 0usize;
     let mut permit = None;
     loop {
-        let request_id = Uuid::new_v4();
         let frame = DispatcherFrameDown::Dispatch { request_id, spec: spec.clone() };
         let err = match bus.request_dispatcher(dispatcher_id, request_id, frame).await {
             Ok(reply) => return Ok(reply),
@@ -293,7 +349,7 @@ async fn dispatch_held_with(
                      dispatched, the caller must retry or release the claim"
                 );
             }
-            return Err(backend_error(name, &err));
+            return Err(dispatch_error(name, &err));
         }
 
         let backoff = hold_schedule().delay_for(u32::try_from(attempt).unwrap_or(u32::MAX));
@@ -315,10 +371,39 @@ impl Dispatcher for EnrolledDispatcher {
         &self.name
     }
 
+    #[tracing::instrument(
+        target = "otel",
+        skip_all,
+        fields(code.function.name = "dispatch", session_id = %spec.session_id),
+    )]
     async fn dispatch(&self, spec: &DispatchSpec<'_>) -> Result<DispatchHandle, DispatchError> {
+        self.dispatch_tracked(spec, Uuid::new_v4()).await
+    }
+
+    #[tracing::instrument(
+        target = "otel",
+        skip_all,
+        fields(
+            code.function.name = "dispatch_tracked",
+            session_id = %spec.session_id,
+            request_id = %request_id,
+        ),
+    )]
+    async fn dispatch_tracked(
+        &self,
+        spec: &DispatchSpec<'_>,
+        request_id: Uuid,
+    ) -> Result<DispatchHandle, DispatchError> {
         let wire = wire_spec(spec);
-        let reply =
-            dispatch_held(&self.bus, self.dispatcher_id, &self.name, &wire, DISPATCH_HOLD).await?;
+        let reply = dispatch_held(
+            &self.bus,
+            self.dispatcher_id,
+            &self.name,
+            request_id,
+            &wire,
+            DISPATCH_HOLD,
+        )
+        .await?;
         match reply {
             DispatcherFrameUp::DispatchResult {
                 handle,
@@ -342,6 +427,7 @@ impl Dispatcher for EnrolledDispatcher {
         Ok(self.status_detail(handle).await?.0)
     }
 
+    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "status_detail"))]
     async fn status_detail(
         &self,
         handle: &str,
@@ -380,6 +466,7 @@ impl Dispatcher for EnrolledDispatcher {
         }
     }
 
+    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "cancel"))]
     async fn cancel(&self, handle: &str) -> Result<(), DispatchError> {
         let request_id = Uuid::new_v4();
         let reply = self
@@ -512,6 +599,7 @@ mod tests {
     async fn dispatch_survives_a_dispatcher_restart_within_the_hold() {
         let bus = bus();
         let id = Uuid::new_v4();
+        let tracked = Uuid::new_v4();
 
         let late = bus.clone();
         tokio::spawn(async move {
@@ -522,6 +610,7 @@ mod tests {
             let DispatcherFrameDown::Dispatch { request_id, spec } = frame else {
                 panic!("expected Dispatch");
             };
+            assert_eq!(request_id, tracked, "a held retry keeps the caller's request id");
             assert!(late.resolve_dispatcher_reply(
                 request_id,
                 DispatcherFrameUp::DispatchResult {
@@ -538,7 +627,8 @@ mod tests {
         });
 
         let reply =
-            dispatch_held(&bus, id, "k8s", &spec("sess-restart"), Duration::from_secs(10)).await;
+            dispatch_held(&bus, id, "k8s", tracked, &spec("sess-restart"), Duration::from_secs(10))
+                .await;
         match reply.unwrap() {
             DispatcherFrameUp::DispatchResult { handle, error, .. } => {
                 assert_eq!(handle, "job/worker-1");
@@ -556,9 +646,16 @@ mod tests {
         let id = Uuid::new_v4();
         let (tx, mut rx) = mpsc::channel::<DispatcherFrameDown>(8);
 
-        let err = dispatch_held(&bus, id, "k8s", &spec("sess-lost"), Duration::from_millis(1500))
-            .await
-            .unwrap_err();
+        let err = dispatch_held(
+            &bus,
+            id,
+            "k8s",
+            Uuid::new_v4(),
+            &spec("sess-lost"),
+            Duration::from_millis(1500),
+        )
+        .await
+        .unwrap_err();
         assert!(
             matches!(&err, DispatchError::Backend(m) if m.contains("k8s") && m.contains("offline"))
         );
@@ -579,18 +676,33 @@ mod tests {
         let holder = {
             let (held, bus) = (held.clone(), bus.clone());
             tokio::spawn(async move {
-                dispatch_held_with(&held, &bus, id, "k8s", &spec("sess-a"), Duration::from_secs(2))
-                    .await
+                dispatch_held_with(
+                    &held,
+                    &bus,
+                    id,
+                    "k8s",
+                    Uuid::new_v4(),
+                    &spec("sess-a"),
+                    Duration::from_secs(2),
+                )
+                .await
             })
         };
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(held.available_permits(), 0);
 
         let started = tokio::time::Instant::now();
-        let err =
-            dispatch_held_with(&held, &bus, id, "k8s", &spec("sess-b"), Duration::from_secs(10))
-                .await
-                .unwrap_err();
+        let err = dispatch_held_with(
+            &held,
+            &bus,
+            id,
+            "k8s",
+            Uuid::new_v4(),
+            &spec("sess-b"),
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap_err();
         assert!(started.elapsed() < Duration::from_secs(1), "over the cap must fail fast");
         assert!(matches!(&err, DispatchError::Backend(m) if m.contains("offline")));
 
@@ -620,9 +732,17 @@ mod tests {
             ));
         });
         let exhausted = std::sync::Arc::new(Semaphore::new(0));
-        dispatch_held_with(&exhausted, &bus, id, "k8s", &spec("sess-c"), Duration::from_secs(2))
-            .await
-            .expect("a present dispatcher needs no hold permit");
+        dispatch_held_with(
+            &exhausted,
+            &bus,
+            id,
+            "k8s",
+            Uuid::new_v4(),
+            &spec("sess-c"),
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("a present dispatcher needs no hold permit");
         fake.await.unwrap();
     }
 
@@ -758,6 +878,40 @@ mod tests {
         let announced = EnrolledDispatcher::new("k8s", id, bus).with_dedup_check(true);
         assert!(announced.dedup_check(&spec).await.is_none());
         fake.await.unwrap();
+    }
+
+    /// A dispatcher that took the frame and never answered may still start the
+    /// worker, so the dispatch is unconfirmed, not refused, and only after the
+    /// dispatch budget rather than the short status one.
+    #[tokio::test(start_paused = true)]
+    async fn a_delivered_dispatch_without_a_reply_is_unconfirmed() {
+        let bus = bus();
+        let id = Uuid::new_v4();
+        let (tx, mut rx) = mpsc::channel::<DispatcherFrameDown>(8);
+        bus.register_dispatcher(id, tx);
+        let silent = tokio::spawn(async move {
+            let frame = rx.recv().await;
+            assert!(matches!(frame, Some(DispatcherFrameDown::Dispatch { .. })));
+            std::future::pending::<()>().await;
+        });
+
+        let started = tokio::time::Instant::now();
+        let err = dispatch_held(
+            &bus,
+            id,
+            "k8s",
+            Uuid::new_v4(),
+            &spec("sess-slow"),
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(&err, DispatchError::Unconfirmed(m) if m.contains("k8s")), "{err}");
+        assert!(
+            started.elapsed() >= cctui_server_kernel::bus::DISPATCH_REPLY_TIMEOUT,
+            "a slow spawn must get the full dispatch budget"
+        );
+        silent.abort();
     }
 
     #[tokio::test(start_paused = true)]

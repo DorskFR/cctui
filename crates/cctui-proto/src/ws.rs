@@ -603,6 +603,10 @@ pub enum AgentEvent {
         /// `None` for assistant text and turns cctui did not originate.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         turn_id: Option<uuid::Uuid>,
+        /// Runaway output was elided from this assistant text. A `meta` row
+        /// carrying it is the warning that accompanies the elided text.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        degraded: bool,
     },
     ToolCall {
         tool: String,
@@ -775,6 +779,16 @@ pub enum TuiCommand {
     },
 }
 
+/// A [`TuiCommand`] frame with the W3C `traceparent` of the client span that
+/// sent it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TracedTuiCommand {
+    #[serde(flatten)]
+    pub command: TuiCommand,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traceparent: Option<String>,
+}
+
 // --- Server → TUI ---
 
 /// Transition a scheduled draft launch just made.
@@ -843,6 +857,15 @@ pub enum ServerEvent {
     PlanResolved {
         session_id: String,
     },
+    /// Ends a subscribe's replay of the session's pending prompts: what was
+    /// replayed is everything still pending. Sent once the session's live
+    /// stream is attached, so history fetched after it misses nothing.
+    PromptsReplayed {
+        session_id: String,
+    },
+    /// Ends the replay, on connect, of every pending prompt this socket may
+    /// see: what was replayed is everything still pending. Never broadcast.
+    PromptsSynced {},
     /// Outcome of a client-initiated command.
     CommandResult {
         command_id: String,
@@ -936,6 +959,11 @@ pub enum ServerEvent {
     PtyChunk {
         session_id: String,
         data: String,
+    },
+    /// A sign-in URL the session's terminal printed. Not persisted.
+    SignInLink {
+        session_id: String,
+        url: String,
     },
     /// The session's workflow-guard step changed (or was first reported).
     GuardStepState {
@@ -1051,6 +1079,7 @@ mod tests {
             usage: None,
             seq: None,
             turn_id: None,
+            degraded: false,
         };
         let json = serde_json::to_string(&event).unwrap();
         assert!(json.contains(r#""type":"text""#));
@@ -1075,6 +1104,7 @@ mod tests {
             usage: None,
             seq: None,
             turn_id: None,
+            degraded: false,
         };
         ev.set_seq(42);
         assert_eq!(ev.seq(), Some(42));
@@ -1100,6 +1130,7 @@ mod tests {
             usage: None,
             seq: Some(1),
             turn_id: None,
+            degraded: false,
         };
         let card = AgentEvent::ToolCall {
             tool: "AskUserQuestion".into(),
@@ -1119,6 +1150,7 @@ mod tests {
             usage: None,
             seq: Some(3),
             turn_id: None,
+            degraded: false,
         };
         // Deliberately shuffled so a stable ts-only sort would leave the answer
         // ahead of its own question.
@@ -1278,6 +1310,7 @@ mod tests {
                 usage: None,
                 seq: None,
                 turn_id: None,
+                degraded: false,
             },
             AgentEvent::ToolCall {
                 tool: "Read".into(),
@@ -1328,6 +1361,7 @@ mod tests {
                 usage: None,
                 seq: None,
                 turn_id: None,
+                degraded: false,
             },
         };
         let json = serde_json::to_string(&event).unwrap();
@@ -1666,6 +1700,34 @@ mod tests {
             }
             _ => panic!("expected ResumeMarks"),
         }
+    }
+
+    #[test]
+    fn traced_tui_command_carries_an_optional_traceparent() {
+        const TP: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        let traced: TracedTuiCommand = serde_json::from_str(&format!(
+            r#"{{"type":"message","session_id":"s1","content":"hi","ask_picks":[[1]],"dictated":true,"traceparent":"{TP}"}}"#
+        ))
+        .unwrap();
+        assert_eq!(traced.traceparent.as_deref(), Some(TP));
+        assert!(matches!(
+            traced.command,
+            TuiCommand::Message { ref ask_picks, dictated: true, .. } if ask_picks == &Some(vec![vec![1]])
+        ));
+        let plain: TracedTuiCommand = serde_json::from_str(
+            r#"{"type":"permission_response","session_id":"s1","request_id":"r1","behavior":"allow"}"#,
+        )
+        .unwrap();
+        assert_eq!(plain.traceparent, None);
+        assert!(matches!(plain.command, TuiCommand::PermissionResponse { .. }));
+        let json = serde_json::to_value(&plain).unwrap();
+        assert_eq!(json["type"], "permission_response");
+        assert!(json.get("traceparent").is_none());
+        let bare: TuiCommand = serde_json::from_str(&format!(
+            r#"{{"type":"subscribe","session_id":"s1","traceparent":"{TP}"}}"#
+        ))
+        .unwrap();
+        assert!(matches!(bare, TuiCommand::Subscribe { .. }));
     }
 
     #[test]
@@ -2140,6 +2202,23 @@ mod tests {
         assert_eq!(one, r#"{"type":"resync","session_id":"s"}"#);
         let back: ServerEvent = serde_json::from_str(&one).unwrap();
         assert!(matches!(back, ServerEvent::Resync { session_id: Some(s) } if s == "s"));
+    }
+
+    #[test]
+    fn server_event_prompts_replayed_is_tagged_with_its_session() {
+        let frame = ServerEvent::PromptsReplayed { session_id: "s".into() };
+        let json = serde_json::to_string(&frame).unwrap();
+        assert_eq!(json, r#"{"type":"prompts_replayed","session_id":"s"}"#);
+        let back: ServerEvent = serde_json::from_str(&json).unwrap();
+        assert!(matches!(back, ServerEvent::PromptsReplayed { session_id } if session_id == "s"));
+    }
+
+    #[test]
+    fn server_event_prompts_synced_carries_only_its_tag() {
+        let json = serde_json::to_string(&ServerEvent::PromptsSynced {}).unwrap();
+        assert_eq!(json, r#"{"type":"prompts_synced"}"#);
+        let back: ServerEvent = serde_json::from_str(&json).unwrap();
+        assert!(matches!(back, ServerEvent::PromptsSynced {}));
     }
 
     #[test]

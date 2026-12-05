@@ -97,6 +97,11 @@ pub async fn spawn_capability_for(
 /// `permission_mode`. A persist failure still serves the grant for this launch.
 /// A policy-bound owner's session may spawn no children; a failed policy
 /// lookup withholds the tool.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "grant_default", session_id = %session_id),
+)]
 async fn grant_default(
     state: &impl LaunchCredentialsContext,
     session_id: &str,
@@ -133,6 +138,11 @@ async fn grant_default(
 }
 
 /// A foreign session is unknown rather than invalid: false would trigger a destructive worker heal.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "token_valid", user_id = %user_id, session_id = %session_id),
+)]
 pub async fn token_valid(
     pool: &sqlx::PgPool,
     user_id: Uuid,

@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{
-    DismissQuery, ListQuery, NotificationActRequest, NotificationTransition, act, act_with_token,
-    confirm_page, dismiss, list, read, read_all,
+    DismissQuery, ListQuery, NotificationActRequest, NotificationClearAll, NotificationTransition,
+    act, act_with_token, clear_all, confirm_page, dismiss, list, read, read_all,
 };
 use crate::state::AppState;
 use cctui_server_accounts::routes::device_auth::PeerAddr;
@@ -262,6 +262,55 @@ async fn a_stale_approval_dismisses_without_confirm() {
 }
 
 #[tokio::test]
+async fn dismiss_removes_an_answered_notice_from_the_list() {
+    let Some(state) = state("notif_routes_dismiss_acted").await else { return };
+    let alice = user(&state).await;
+    let id = notice(&state, alice, "approval", approve_reject()).await;
+    assert!(act_as(&state, alice, id, "approve").await.unwrap().applied);
+
+    let done = dismiss_as(&state, alice, id, false).await.unwrap();
+    assert!(done.applied);
+    assert_eq!(done.notification.state, "resolved");
+    assert_eq!(done.notification.decision.as_deref(), Some("approve"));
+    assert!(listed(&state, alice, ListQuery::default()).await.notifications.is_empty());
+    drop_users(&state, &[alice]).await;
+}
+
+async fn clear_as(state: &AppState, who: Uuid, confirm: bool) -> NotificationClearAll {
+    let query = Query(DismissQuery { confirm });
+    clear_all(State(state.clone()), Extension(caller(who)), query).await.unwrap().0
+}
+
+#[tokio::test]
+async fn clear_all_keeps_a_live_approval_until_confirmed_then_expires_it() {
+    let Some(state) = state("notif_routes_clear_all").await else { return };
+    let (alice, sid) =
+        cctui_server_kernel::test_support::seed_session(&state.pool, "clear-all-live").await;
+    let approval = session_approval(&state, alice, &sid).await;
+    let info = notice(&state, alice, "outcome_result", json!([])).await;
+    let answered = notice(&state, alice, "approval", approve_reject()).await;
+    act_as(&state, alice, answered, "approve").await.unwrap();
+
+    let kept = clear_as(&state, alice, false).await;
+    assert_eq!((kept.cleared, kept.kept), (2, 1));
+    assert_eq!(kept.unread, 1);
+    assert_eq!(row(&state, info).await.state, "resolved");
+    assert_eq!(row(&state, answered).await.decision.as_deref(), Some("approve"));
+    assert_eq!(row(&state, approval).await.state, "pending");
+    assert!(decision_events(&state, approval).await.is_empty());
+    let left = listed(&state, alice, ListQuery::default()).await.notifications;
+    assert_eq!(left.iter().map(|n| n.id).collect::<Vec<_>>(), [approval]);
+
+    let all = clear_as(&state, alice, true).await;
+    assert_eq!((all.cleared, all.kept, all.unread), (1, 0, 0));
+    assert_eq!(row(&state, approval).await.state, "expired");
+    let events = decision_events(&state, approval).await;
+    assert_eq!(events.len(), 1, "the run hears the clear");
+    assert_eq!(events[0]["decision"], "expired");
+    assert!(listed(&state, alice, ListQuery::default()).await.notifications.is_empty());
+}
+
+#[tokio::test]
 async fn read_all_reads_every_notice_and_keeps_actions_answerable() {
     let Some(state) = state("notif_routes_read_all").await else { return };
     let alice = user(&state).await;
@@ -362,6 +411,34 @@ async fn shown_failures(state: &AppState, who: Uuid) -> Vec<String> {
     use cctui_server_dispatch::store::dispatch_records::Listing;
     let listing = Listing { owner: Some(who), viewer: Some(who), include_dismissed: false };
     list(&state.pool, listing).await.unwrap().into_iter().map(|f| f.session_id).collect()
+}
+
+#[tokio::test]
+async fn a_reconciled_dispatch_supersedes_its_unconfirmed_notice() {
+    use cctui_server_dispatch::dispatch::{DispatchEvent, DispatchNotification};
+    use cctui_server_dispatch::targets::dispatcher::DispatcherContext;
+    let Some(state) = state("notif_dispatch_reconciled_supersedes").await else { return };
+    let alice = user(&state).await;
+    let (sid, unconfirmed) = failed_dispatch(&state, alice).await;
+    let (other, untouched) = failed_dispatch(&state, alice).await;
+
+    let notice = DispatchNotification {
+        event: DispatchEvent::Forwarded,
+        session_id: sid.clone(),
+        title: "Dispatch forwarded → k8s".into(),
+        message: format!("session: {sid}"),
+        owner: Some(alice),
+        registered: false,
+    };
+    state.dispatch_reconciled(notice).await;
+
+    let closed = row(&state, unconfirmed).await;
+    assert_eq!(
+        (closed.state.as_str(), closed.resolved_reason.as_deref()),
+        ("resolved", Some("subject_closed"))
+    );
+    assert_eq!(row(&state, untouched).await.state, "pending", "only {sid}'s notice, not {other}'s");
+    drop_users(&state, &[alice]).await;
 }
 
 #[tokio::test]

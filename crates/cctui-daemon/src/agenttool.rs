@@ -373,6 +373,10 @@ fn parse_spawn_agent(args: &Value) -> Result<CallKind, String> {
     let Some(model) = string_arg(args, "model") else {
         return Err(missing_model_error());
     };
+    SpawnChildRequest::check_model_suffix(&model)?;
+    let effort = string_arg(args, "effort")
+        .map(|e| SpawnChildRequest::checked_effort(&adapter, &e))
+        .transpose()?;
     let hook_rules = match args.get("hook_rules") {
         None | Some(Value::Null) => Vec::new(),
         Some(raw) => serde_json::from_value(raw.clone())
@@ -382,6 +386,7 @@ fn parse_spawn_agent(args: &Value) -> Result<CallKind, String> {
         adapter,
         prompt,
         model: Some(model),
+        effort,
         agent_profile: string_arg(args, "agent_profile"),
         budget_usd: args.get("budget_usd").and_then(Value::as_f64),
         cwd: string_arg(args, "cwd"),
@@ -503,13 +508,28 @@ pub fn normalize_adapter(raw: &str) -> String {
     }
 }
 
+const CHILD_OUTPUT_CAP: usize = 64 * 1024;
+
+fn cap_child_output(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.len() <= CHILD_OUTPUT_CAP {
+        return text.into();
+    }
+    let mut cut = CHILD_OUTPUT_CAP;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let elided = text.len() - cut;
+    format!("{}\n\n… [child output truncated: {elided} bytes elided]", &text[..cut]).into()
+}
+
 fn reply_frame(outcome: &crate::childwatch::ChildOutcome) -> Value {
     let id_line = outcome
         .local_id
         .as_deref()
         .map(|id| format!("\n\n[child session id: {id} — pass it as session_id to follow up]"))
         .unwrap_or_default();
-    match (&outcome.error, &outcome.final_text) {
+    let final_text = outcome.final_text.as_deref().map(cap_child_output);
+    match (&outcome.error, final_text) {
         (Some(err), Some(text)) => json!({
             "ok": false,
             "error": format!("child agent failed: {err}\n\nlast output:\n{text}{id_line}"),
@@ -530,8 +550,9 @@ fn reply_frame(outcome: &crate::childwatch::ChildOutcome) -> Value {
 fn dispatch_note(kind: &CallKind, timeout: Duration) -> String {
     match kind {
         CallKind::Spawn(req) => format!(
-            "\n\n[spawned on model {} · adapter {} · follow window {}s]",
+            "\n\n[spawned on model {}{} · adapter {} · follow window {}s]",
             req.model.as_deref().unwrap_or("<unset>"),
+            effort_note(req),
             req.adapter,
             timeout.as_secs(),
         ),
@@ -560,6 +581,14 @@ fn dispatch_note(kind: &CallKind, timeout: Duration) -> String {
         | CallKind::PreviewOpen { .. }
         | CallKind::PreviewClose { .. } => String::new(),
     }
+}
+
+fn effort_note(req: &SpawnChildRequest) -> String {
+    req.effort.as_deref().map(|e| format!(" · effort {e}")).unwrap_or_default()
+}
+
+fn spawned_progress(req: &SpawnChildRequest, child: &str) -> String {
+    format!("spawned child session {child}{}", effort_note(req))
 }
 
 /// The roster as the compact lines a model reads before choosing a peer.
@@ -1541,8 +1570,7 @@ async fn start_or_join(
                 "CctuiAgent following spawned child",
             );
             if ctx.proto >= 2 {
-                let named =
-                    json!({ "progress": format!("spawned child session {child}"), "child": child });
+                let named = json!({ "progress": spawned_progress(req, &child), "child": child });
                 let _ = write_line(out, &named).await;
             }
             spawn_follow(ctx, handle, child)
@@ -1557,7 +1585,13 @@ async fn start_or_join(
                 child = %req.session_id,
                 "CctuiAgent following child after follow-up",
             );
-            spawn_follow(ctx, handle, req.session_id.clone())
+            let joined = spawn_follow(ctx, handle, req.session_id.clone());
+            if ctx.proto >= 2 {
+                let child = &req.session_id;
+                let delivered = json!({ "progress": format!("follow-up sent to child session {child}"), "child": child });
+                let _ = write_line(out, &delivered).await;
+            }
+            joined
         }
         CallKind::Attach { session_id } => attach(&ctx.parent, session_id),
         CallKind::Usage { .. }
@@ -2625,6 +2659,96 @@ mod tests {
         assert_eq!(req.adapter, "claude-code");
     }
 
+    fn spawn_args(args: &Value) -> Result<SpawnChildRequest, String> {
+        let line = json!({ "kind": "spawn_agent", "session_id": "p", "args": args }).to_string();
+        match parse_call(&line)?.kind {
+            CallKind::Spawn(req) => Ok(req),
+            other => panic!("expected a spawn, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_spawn_carries_a_valid_effort_for_claude_and_codex() {
+        let claude = spawn_args(&json!({
+            "adapter": "claude", "prompt": "go", "model": "claude-opus-5-5", "effort": " High ",
+        }))
+        .unwrap();
+        assert_eq!(claude.effort.as_deref(), Some("high"));
+        let codex = spawn_args(&json!({
+            "adapter": "codex", "prompt": "go", "model": "gpt-5.6-sol", "effort": "xhigh",
+        }))
+        .unwrap();
+        assert_eq!(codex.effort.as_deref(), Some("xhigh"));
+        let none =
+            spawn_args(&json!({ "adapter": "codex", "prompt": "go", "model": "gpt-5.6-sol" }))
+                .unwrap();
+        assert!(none.effort.is_none());
+    }
+
+    #[test]
+    fn an_invalid_effort_is_rejected_naming_the_allowed_levels() {
+        let err = spawn_args(&json!({
+            "adapter": "claude-code", "prompt": "go", "model": "claude-opus-5-5", "effort": "ultra",
+        }))
+        .unwrap_err();
+        assert!(err.contains("\"ultra\""), "{err}");
+        assert!(err.contains("low, medium, high, xhigh, max"), "{err}");
+        let err = spawn_args(&json!({
+            "adapter": "codex", "prompt": "go", "model": "gpt-5.6-sol", "effort": "huge",
+        }))
+        .unwrap_err();
+        assert!(err.contains("low, medium, high, xhigh, max, ultra"), "{err}");
+        let err = spawn_args(&json!({
+            "adapter": "opencode", "prompt": "go", "model": "kimi-k3", "effort": "high",
+        }))
+        .unwrap_err();
+        assert!(err.contains("takes no effort"), "{err}");
+    }
+
+    #[test]
+    fn a_model_with_an_effort_suffix_is_rejected_with_a_pointer_to_effort() {
+        let err = spawn_args(&json!({
+            "adapter": "claude-code", "prompt": "go", "model": "claude-opus-5-5[1m]:medium",
+        }))
+        .unwrap_err();
+        assert!(err.contains("\"claude-opus-5-5[1m]\""), "{err}");
+        assert!(err.contains("effort \"medium\""), "{err}");
+        let tagged = spawn_args(&json!({
+            "adapter": "opencode", "prompt": "go", "model": "ollama/qwen3:32b",
+        }))
+        .unwrap();
+        assert_eq!(tagged.model.as_deref(), Some("ollama/qwen3:32b"));
+    }
+
+    #[test]
+    fn effort_is_ignored_on_a_follow_up() {
+        let line = json!({
+            "kind": "spawn_agent",
+            "session_id": "p",
+            "args": { "session_id": "child-9", "prompt": "carry on", "effort": "bogus" },
+        })
+        .to_string();
+        assert!(matches!(parse_call(&line).unwrap().kind, CallKind::Message(_)));
+    }
+
+    #[test]
+    fn the_progress_line_and_note_show_the_childs_effort() {
+        let req = SpawnChildRequest {
+            adapter: "codex".to_owned(),
+            model: Some("gpt-5.6-sol".to_owned()),
+            effort: Some("high".to_owned()),
+            ..SpawnChildRequest::default()
+        };
+        assert_eq!(spawned_progress(&req, "c1"), "spawned child session c1 · effort high");
+        let note = dispatch_note(&CallKind::Spawn(req), Duration::from_mins(1));
+        assert!(
+            note.contains("spawned on model gpt-5.6-sol · effort high · adapter codex"),
+            "{note}"
+        );
+        let plain = SpawnChildRequest { effort: None, ..SpawnChildRequest::default() };
+        assert_eq!(spawned_progress(&plain, "c1"), "spawned child session c1");
+    }
+
     #[test]
     fn a_follow_up_needs_no_model() {
         let line = json!({
@@ -2642,6 +2766,7 @@ mod tests {
             adapter: "claude-code".to_owned(),
             prompt: "go".to_owned(),
             model: Some("claude-opus-5[1m]".to_owned()),
+            effort: None,
             agent_profile: None,
             budget_usd: None,
             cwd: None,
@@ -2720,6 +2845,35 @@ mod tests {
         let silent = reply_frame(&out(None, None));
         assert_eq!(silent["ok"], json!(true));
         assert!(silent["result"].as_str().unwrap().contains("without producing any output"));
+    }
+
+    #[test]
+    fn relayed_child_output_is_capped_with_a_marker() {
+        let out = |err: Option<&str>| ChildOutcome {
+            final_text: Some(format!("head{}", "</function>\n".repeat(20_000))),
+            error: err.map(str::to_owned),
+            local_id: Some("child-9".into()),
+            tail_is_thinking: false,
+        };
+        for (frame, key) in
+            [(reply_frame(&out(None)), "result"), (reply_frame(&out(Some("x"))), "error")]
+        {
+            let text = frame[key].as_str().unwrap();
+            assert!(text.len() < CHILD_OUTPUT_CAP + 256, "capped: {}", text.len());
+            assert!(text.contains("head"));
+            assert!(text.contains("[child output truncated: "), "marker present");
+            assert!(text.contains("child-9"), "the id line survives the cap");
+        }
+        let short = reply_frame(&ChildOutcome { final_text: Some("ok".into()), ..out(None) });
+        assert!(!short["result"].as_str().unwrap().contains("truncated"));
+    }
+
+    #[test]
+    fn the_child_output_cap_cuts_on_a_char_boundary() {
+        let text = "é".repeat(CHILD_OUTPUT_CAP);
+        let capped = cap_child_output(&text);
+        assert!(capped.ends_with("bytes elided]"));
+        assert!(capped.starts_with('é'));
     }
 
     #[tokio::test(start_paused = true)]
@@ -3848,6 +4002,37 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         false
+    }
+
+    #[tokio::test]
+    async fn a_follow_up_names_its_child_only_after_delivery_and_a_ledger_entry() {
+        let (base, request) = capture_one_request("200 OK").await;
+        let child = "child-follow-up-named";
+        let kind = CallKind::Message(MessageChildRequest {
+            session_id: child.to_owned(),
+            prompt: "now fix the tests".to_owned(),
+        });
+        let mut out = Vec::new();
+        let joined = start_or_join(&ctx_for(&base, "parent-f"), &kind, &mut out).await;
+        assert!(matches!(joined, Joined::Waiting { .. }));
+        assert!(request.await.unwrap().contains("now fix the tests"), "the prompt went out");
+        let line: Value = serde_json::from_slice(out.trim_ascii_end()).unwrap();
+        assert_eq!(line["child"], json!(child));
+        let entry = crate::followledger::get(child).expect("the follow is in the ledger");
+        assert!(entry.finished.is_none(), "a reattach must join this turn, not an older one");
+    }
+
+    #[tokio::test]
+    async fn a_follow_up_that_never_reached_the_server_names_no_child() {
+        let (base, _request) = capture_one_request("500 Internal Server Error").await;
+        let kind = CallKind::Message(MessageChildRequest {
+            session_id: "child-follow-up-failed".to_owned(),
+            prompt: "now fix the tests".to_owned(),
+        });
+        let mut out = Vec::new();
+        let joined = start_or_join(&ctx_for(&base, "parent-f"), &kind, &mut out).await;
+        assert!(matches!(joined, Joined::Ready(_)));
+        assert!(out.is_empty(), "no child frame for an undelivered follow-up");
     }
 
     #[tokio::test]

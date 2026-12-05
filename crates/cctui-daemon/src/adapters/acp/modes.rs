@@ -143,9 +143,29 @@ pub const GOOSE_STYLE: ModeTable = ModeTable {
     whip: None,
 };
 
+/// Antigravity's `agy_acp_server`: its headless backend runs allow-all and
+/// cannot answer an approval, so only yolo is expressible.
+pub const ANTIGRAVITY_STYLE: ModeTable =
+    ModeTable { ask: None, auto: None, yolo: Some(ModeApply::SessionMode("yolo")), whip: None };
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn antigravity_runs_yolo_only_and_refuses_every_other_posture() {
+        assert_eq!(
+            ANTIGRAVITY_STYLE.resolve("antigravity", PermissionMode::Yolo),
+            Ok(ModeApply::SessionMode("yolo"))
+        );
+        assert_eq!(ANTIGRAVITY_STYLE.expressible(), [PermissionMode::Yolo]);
+        assert_eq!(ANTIGRAVITY_STYLE.posture_of("yolo"), Some(PermissionMode::Yolo));
+        for mode in [PermissionMode::Ask, PermissionMode::Auto, PermissionMode::Whip] {
+            let err = ANTIGRAVITY_STYLE.resolve("antigravity", mode).unwrap_err();
+            assert_eq!(err, Inexpressible { mode, agent: "antigravity" });
+            assert!(err.to_string().contains("refusing to spawn"), "{err}");
+        }
+    }
 
     #[test]
     fn qwen_and_goose_map_the_three_postures_and_refuse_whip() {

@@ -2,11 +2,15 @@
 	import { Button, Modal, Text, Timestamp } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
 	import type { LimitResetEntry } from '#lib/queries/index.ts';
+	import { now as clockNow } from '#lib/clock.svelte.ts';
+	import { settings } from '#lib/settings.svelte.ts';
 	import {
+		entryUrgency,
 		resetReason,
 		resetRestores,
 		resetTitle
 	} from '#lib/components/molecules/limit-reset.ts';
+	import { countdown } from '#lib/components/molecules/usage-battery.logic.ts';
 
 	let {
 		entries = [],
@@ -20,6 +24,9 @@
 	} = $props();
 
 	let confirming = $state<LimitResetEntry | null>(null);
+
+	const now = $derived(clockNow(60_000));
+	const TONE = { none: 'muted', soon: 'warn', imminent: 'danger' } as const;
 
 	/** A program with no grant to spend and no expiry to name: a greyed row, not
 	 *  a dead button. */
@@ -42,6 +49,7 @@
 	{#each entries as entry (entry.id)}
 		{@const restores = resetRestores(entry)}
 		{@const reason = resetReason(entry)}
+		{@const urgency = entryUrgency(entry, now, settings.limitResetWarnDays)}
 		<div class="row" class:spent={isEmptyProgram(entry)}>
 			<div class="what">
 				<Text as="div" size="sm" weight="medium">{resetTitle(entry)}</Text>
@@ -53,10 +61,16 @@
 							<Text as="span" size="xs" tone="muted">{m.sessions_limit_reset_clears({ windows: restores })}</Text>
 						{/if}
 						{#if entry.expires_at}
-							<Text as="span" size="xs" tone="muted">
+							<Text as="span" size="xs" tone={TONE[urgency]} data-reset-soon={urgency}>
 								{m.limit_resets_expires_label()}
 								<Timestamp value={entry.expires_at} mode="date" utc tone="inherit" />
+								{#if urgency !== 'none'}
+									· {m.reset_soon_in({ time: countdown(Date.parse(entry.expires_at) - now) })}
+								{/if}
 							</Text>
+						{/if}
+						{#if entry.requires_limit && entry.id !== 'juniper_tide'}
+							<Text as="span" size="xs" tone="muted">{m.reset_soon_at_limit()}</Text>
 						{/if}
 						{#if entry.resets_left !== null && entry.resets_left > 1}
 							<Text as="span" size="xs" tone="muted">{m.limit_resets_claims_left({ n: entry.resets_left })}</Text>

@@ -14,7 +14,7 @@
 		onjump
 	}: {
 		session: SessionListItem;
-		box?: 'sm' | 'md';
+		box?: 'xs' | 'sm' | 'md';
 		/** Scrolls to a session already in the pane's thread; false → navigate. */
 		onjump?: (sessionId: string) => boolean;
 	} = $props();
@@ -53,7 +53,7 @@
 {#if entries.length > 0}
 	<span class="thread" data-journey="head-thread">
 		<Menu label={m.drawer_thread_menu()} {items} placement="bottom-start" {box} variant="ghost">
-			{#snippet trigger()}<Icon name="list" size={18} />{/snippet}
+			{#snippet trigger()}<Icon name="list" size={box === 'xs' ? 14 : 18} />{/snippet}
 		</Menu>
 	</span>
 {/if}

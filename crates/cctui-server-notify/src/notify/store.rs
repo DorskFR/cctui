@@ -38,6 +38,8 @@ impl State {
 }
 
 const OPEN: &[State] = &[State::Pending, State::Delivered, State::Read];
+/// What the in-app list shows: open notices and answered ones not yet dismissed.
+const LISTED: &[State] = &[State::Pending, State::Delivered, State::Read, State::Acted];
 
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, Copy)]
@@ -56,8 +58,8 @@ impl Edge<'_> {
         match self {
             Self::Deliver => &[State::Pending],
             Self::Read => &[State::Pending, State::Delivered],
-            Self::Act { .. } | Self::Dismiss | Self::Expire => OPEN,
-            Self::Resolve { .. } => &[State::Pending, State::Delivered, State::Read, State::Acted],
+            Self::Act { .. } | Self::Expire => OPEN,
+            Self::Dismiss | Self::Resolve { .. } => LISTED,
         }
     }
 
@@ -275,6 +277,11 @@ async fn env_endpoint(
     Ok(enabled.then_some(id))
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "seed_env_endpoint", user_id = %user_id),
+)]
 pub async fn seed_env_endpoint(
     conn: &mut PgConnection,
     user_id: Uuid,
@@ -365,6 +372,11 @@ async fn upsert_delivery(
     Ok(())
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "emit", user_id = %n.user_id, kind = n.kind),
+)]
 pub async fn emit(
     pool: &PgPool,
     routing: Routing,
@@ -395,6 +407,11 @@ pub async fn emit(
 }
 
 /// One send to one endpoint, past the user's routing, quiet hours and cap.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "emit_test", user_id = %user_id, endpoint_id = %endpoint_id),
+)]
 pub async fn emit_test(
     pool: &PgPool,
     user_id: Uuid,
@@ -427,13 +444,17 @@ const TRANSITION_SQL: &str = "\
                        ELSE read_at END, \
         acted_at = CASE WHEN $2 = 'acted' THEN now() ELSE acted_at END, \
         resolved_at = CASE WHEN $2 IN ('resolved', 'expired') THEN now() ELSE resolved_at END, \
-        decision = COALESCE($4, decision), \
+        decision = COALESCE(decision, $4), \
         decision_note = COALESCE($5, decision_note), \
         acted_channel = COALESCE($6, acted_channel), \
         acted_by = COALESCE($7, acted_by), \
         resolved_reason = COALESCE($8, resolved_reason) \
     WHERE id = $1 AND state = ANY($3) \
     RETURNING *";
+
+fn states(of: &[State]) -> Vec<&'static str> {
+    of.iter().copied().map(State::as_str).collect()
+}
 
 async fn guarded_update(
     conn: &mut PgConnection,
@@ -447,7 +468,7 @@ async fn guarded_update(
         Edge::Expire => (Some("expired"), None, None, None, Some("expired")),
         Edge::Deliver | Edge::Read => (None, None, None, None, None),
     };
-    let from: Vec<&str> = edge.sources().iter().copied().map(State::as_str).collect();
+    let from = states(edge.sources());
     sqlx::query_as(TRANSITION_SQL)
         .bind(id)
         .bind(edge.target().as_str())
@@ -461,22 +482,22 @@ async fn guarded_update(
         .await
 }
 
-async fn close_deliveries(conn: &mut PgConnection, id: Uuid) -> sqlx::Result<()> {
+async fn close_deliveries(conn: &mut PgConnection, ids: &[Uuid]) -> sqlx::Result<()> {
     sqlx::query(
         "UPDATE notification_deliveries SET \
            op = CASE WHEN state = 'sent' THEN 'retract' END, \
            state = CASE WHEN state = 'scheduled' THEN 'cancelled' ELSE state END, \
            attempts = 0, next_attempt_at = now() \
-         WHERE notification_id = $1 AND state IN ('scheduled', 'sent')",
+         WHERE notification_id = ANY($1) AND state IN ('scheduled', 'sent')",
     )
-    .bind(id)
+    .bind(ids)
     .execute(&mut *conn)
     .await?;
     sqlx::query(
         "UPDATE notification_action_tokens SET used_at = now() \
-         WHERE notification_id = $1 AND used_at IS NULL",
+         WHERE notification_id = ANY($1) AND used_at IS NULL",
     )
-    .bind(id)
+    .bind(ids)
     .execute(conn)
     .await?;
     Ok(())
@@ -487,6 +508,11 @@ async fn current(conn: &mut PgConnection, id: Uuid) -> sqlx::Result<Option<Notif
 }
 
 /// `applied: false` carries the row as the winner left it. `None` when the id is unknown.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "transition", notification_id = %id),
+)]
 pub async fn transition(
     pool: &PgPool,
     id: Uuid,
@@ -498,7 +524,7 @@ pub async fn transition(
         return Ok(now.map(|notification| Transitioned { notification, applied: false }));
     };
     if edge.target().closes() {
-        close_deliveries(&mut tx, id).await?;
+        close_deliveries(&mut tx, &[id]).await?;
     } else if matches!(edge, Edge::Read) {
         cancel_escalations(&mut tx, &[id]).await?;
     }
@@ -514,7 +540,7 @@ async fn transition_in(
 ) -> sqlx::Result<Option<NotificationRecord>> {
     let applied = guarded_update(&mut *conn, id, edge).await?;
     if applied.is_some() && edge.target().closes() {
-        close_deliveries(conn, id).await?;
+        close_deliveries(conn, &[id]).await?;
     }
     Ok(applied)
 }
@@ -573,6 +599,11 @@ async fn tick_subject(
 
 /// Locks the user-action row before the notice: the order a tick takes, so the two never
 /// deadlock.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "act", notification_id = %id),
+)]
 pub async fn act(pool: &PgPool, id: Uuid, edge: Edge<'_>) -> sqlx::Result<Option<Acted>> {
     let mut tx = pool.begin().await?;
     let subject: Option<Uuid> =
@@ -595,8 +626,6 @@ pub async fn act(pool: &PgPool, id: Uuid, edge: Edge<'_>) -> sqlx::Result<Option
     }))
 }
 
-const LISTED_OPEN_STATES: &[&str] = &["pending", "delivered", "read", "acted"];
-
 #[must_use]
 pub fn is_open(n: &NotificationRecord) -> bool {
     OPEN.iter().any(|s| s.as_str() == n.state)
@@ -613,6 +642,11 @@ async fn cancel_escalations(conn: &mut PgConnection, ids: &[Uuid]) -> sqlx::Resu
     Ok(())
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "unread_count", user_id = %user_id),
+)]
 pub async fn unread_count(pool: &PgPool, user_id: Uuid) -> sqlx::Result<i64> {
     sqlx::query_scalar(
         "SELECT count(*) FROM notifications \
@@ -623,11 +657,21 @@ pub async fn unread_count(pool: &PgPool, user_id: Uuid) -> sqlx::Result<i64> {
     .await
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "get", notification_id = %id),
+)]
 pub async fn get(pool: &PgPool, id: Uuid) -> sqlx::Result<Option<NotificationRecord>> {
     let mut conn = pool.acquire().await?;
     current(&mut conn, id).await
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "owned", user_id = %user_id, notification_id = %id),
+)]
 pub async fn owned(
     pool: &PgPool,
     user_id: Uuid,
@@ -648,12 +692,17 @@ pub struct Page {
 }
 
 /// One row past `limit` comes back when there is a next page.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "list", user_id = %user_id),
+)]
 pub async fn list(
     pool: &PgPool,
     user_id: Uuid,
     page: Page,
 ) -> sqlx::Result<Vec<NotificationRecord>> {
-    let states = page.open_only.then(|| LISTED_OPEN_STATES.to_vec());
+    let states = page.open_only.then(|| states(LISTED));
     sqlx::query_as(
         "SELECT * FROM notifications \
          WHERE user_id = $1 AND ($2::text[] IS NULL OR state = ANY($2)) \
@@ -669,6 +718,11 @@ pub async fn list(
 }
 
 /// Notices with actions stay open until answered and keep their escalations.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "read_all", user_id = %user_id),
+)]
 pub async fn read_all(pool: &PgPool, user_id: Uuid) -> sqlx::Result<Vec<NotificationRecord>> {
     let mut tx = pool.begin().await?;
     let read: Vec<NotificationRecord> = sqlx::query_as(
@@ -687,6 +741,58 @@ pub async fn read_all(pool: &PgPool, user_id: Uuid) -> sqlx::Result<Vec<Notifica
         super::in_app::changed_many(pool, user_id, &read).await;
     }
     Ok(read)
+}
+
+#[derive(Debug, Default)]
+pub struct Cleared {
+    pub cleared: Vec<NotificationRecord>,
+    /// Open notices a run still waits on, left for the caller to expire or keep.
+    pub awaiting: Vec<Uuid>,
+}
+
+const DISMISS_MANY_SQL: &str = "\
+    UPDATE notifications SET state = $2, updated_at = now(), resolved_at = now(), \
+        decision = COALESCE(decision, 'dismissed'), \
+        resolved_reason = COALESCE(resolved_reason, 'dismissed') \
+    WHERE id = ANY($1) AND state = ANY($3) \
+    RETURNING *";
+
+/// Dismisses every listed notice in one transaction, except the ones a run waits on.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "clear_all", user_id = %user_id),
+)]
+pub async fn clear_all(pool: &PgPool, user_id: Uuid) -> sqlx::Result<Cleared> {
+    let mut tx = pool.begin().await?;
+    let listed: Vec<NotificationRecord> =
+        sqlx::query_as("SELECT * FROM notifications WHERE user_id = $1 AND state = ANY($2)")
+            .bind(user_id)
+            .bind(states(LISTED))
+            .fetch_all(&mut *tx)
+            .await?;
+    let mut awaiting = Vec::new();
+    let mut dismiss = Vec::new();
+    for n in &listed {
+        if is_open(n) && awaits_decision(&mut *tx, n).await? {
+            awaiting.push(n.id);
+        } else {
+            dismiss.push(n.id);
+        }
+    }
+    let cleared: Vec<NotificationRecord> = sqlx::query_as(DISMISS_MANY_SQL)
+        .bind(&dismiss)
+        .bind(Edge::Dismiss.target().as_str())
+        .bind(states(Edge::Dismiss.sources()))
+        .fetch_all(&mut *tx)
+        .await?;
+    let closed: Vec<Uuid> = cleared.iter().map(|n| n.id).collect();
+    close_deliveries(&mut tx, &closed).await?;
+    tx.commit().await?;
+    if !cleared.is_empty() {
+        super::in_app::changed_many(pool, user_id, &cleared).await;
+    }
+    Ok(Cleared { cleared, awaiting })
 }
 
 #[must_use]
@@ -729,6 +835,11 @@ const LIVE_APPROVAL_SQL: &str =
 
 /// An approval its session still waits on, or a notice about a blocking user action,
 /// holds a run until answered.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "awaits_decision", notification_id = %n.id),
+)]
 pub async fn awaits_decision<'e>(
     conn: impl PgExecutor<'e>,
     n: &NotificationRecord,

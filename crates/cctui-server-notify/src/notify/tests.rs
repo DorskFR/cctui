@@ -7,8 +7,8 @@ use uuid::Uuid;
 use super::channel::{Capabilities, Channel, Channels, Endpoint, ProviderRef, Rendered, SendError};
 use super::dispatcher::{MAX_ATTEMPTS, run};
 use super::store::{
-    BODY_MAX_CHARS, Edge, NewNotification, Routing, Transitioned, clip, emit, needs_answer,
-    read_all, transition, unread_count,
+    BODY_MAX_CHARS, Edge, NewNotification, Page, Routing, Transitioned, clear_all, clip, emit,
+    list, needs_answer, read_all, transition, unread_count,
 };
 use super::{kind, retention};
 
@@ -132,6 +132,7 @@ async fn every_legal_edge_applies() {
         &[Edge::Dismiss],
         &[Edge::Deliver, Edge::Dismiss],
         &[Edge::Read, Edge::Dismiss],
+        &[APPROVE, Edge::Dismiss],
         &[Edge::Resolve { reason: "superseded" }],
         &[Edge::Expire],
         &[Edge::Deliver, Edge::Expire],
@@ -213,7 +214,7 @@ async fn an_illegal_edge_returns_the_current_row_unapplied() {
     assert_eq!(again.notification.state, "delivered");
 
     assert!(apply(&pool, id, APPROVE).await.applied);
-    for edge in [Edge::Read, Edge::Deliver, Edge::Dismiss, Edge::Expire, REJECT] {
+    for edge in [Edge::Read, Edge::Deliver, Edge::Expire, REJECT] {
         let t = apply(&pool, id, edge).await;
         assert!(!t.applied, "{edge:?}");
         assert_eq!(t.notification.state, "acted", "{edge:?}");
@@ -224,6 +225,82 @@ async fn an_illegal_edge_returns_the_current_row_unapplied() {
 
     assert!(transition(&pool, Uuid::new_v4(), Edge::Read).await.unwrap().is_none());
     drop_user(&pool, u).await;
+}
+
+const OPEN_PAGE: Page = Page { open_only: true, limit: 50, before: None };
+
+async fn listed(pool: &PgPool, user: Uuid) -> Vec<Uuid> {
+    list(pool, user, OPEN_PAGE).await.unwrap().into_iter().map(|n| n.id).collect()
+}
+
+#[tokio::test]
+async fn dismiss_hides_an_answered_notice_and_keeps_its_decision() {
+    let Some(pool) = db("notify_dismiss_acted").await else { return };
+    let u = user(&pool).await;
+    let acted = open(&pool, u).await;
+    assert!(apply(&pool, acted, APPROVE).await.applied);
+    assert_eq!(listed(&pool, u).await, [acted]);
+
+    let dismissed = apply(&pool, acted, Edge::Dismiss).await;
+    assert!(dismissed.applied);
+    assert_eq!(dismissed.notification.state, "resolved");
+    assert_eq!(dismissed.notification.decision.as_deref(), Some("approve"));
+    assert_eq!(dismissed.notification.resolved_reason.as_deref(), Some("dismissed"));
+    assert!(listed(&pool, u).await.is_empty());
+
+    for (closing, state) in
+        [(Edge::Resolve { reason: "superseded" }, "resolved"), (Edge::Expire, "expired")]
+    {
+        let id = open(&pool, u).await;
+        assert!(apply(&pool, id, closing).await.applied);
+        let again = apply(&pool, id, Edge::Dismiss).await;
+        assert!(!again.applied, "{state}");
+        assert_eq!(again.notification.state, state);
+        assert!(!listed(&pool, u).await.contains(&id), "{state}");
+    }
+    drop_user(&pool, u).await;
+}
+
+#[tokio::test]
+async fn clear_all_dismisses_every_listed_notice_and_cancels_reminders() {
+    let Some(pool) = db("notify_clear_all").await else { return };
+    let (u, other) = (user(&pool).await, user(&pool).await);
+    let pending = open(&pool, u).await;
+    let read = open(&pool, u).await;
+    apply(&pool, read, Edge::Read).await;
+    let mut ask = NewNotification::new(u, kind::APPROVAL, "Ship?".into());
+    ask.actions = json!([{ "id": "approve", "label": "Approve" }]);
+    let stale_ask = emit(&pool, Routing::default(), ask).await.unwrap().id;
+    let acted = open(&pool, u).await;
+    apply(&pool, acted, APPROVE).await;
+    let resolved = open(&pool, u).await;
+    apply(&pool, resolved, Edge::Resolve { reason: "superseded" }).await;
+    let theirs = open(&pool, other).await;
+    let reminder = escalation(&pool, pending).await;
+    let ask_reminder = escalation(&pool, stale_ask).await;
+    let sent = delivery(&pool, read, "ntfy", None, "sent", None).await;
+
+    let out = clear_all(&pool, u).await.unwrap();
+    let mut cleared: Vec<Uuid> = out.cleared.iter().map(|n| n.id).collect();
+    cleared.sort_unstable();
+    let mut want = vec![pending, read, stale_ask, acted];
+    want.sort_unstable();
+    assert_eq!(cleared, want);
+    assert!(out.awaiting.is_empty());
+    assert!(out.cleared.iter().all(|n| n.state == "resolved"));
+    let answered = out.cleared.iter().find(|n| n.id == acted).unwrap();
+    assert_eq!(answered.decision.as_deref(), Some("approve"));
+    assert!(listed(&pool, u).await.is_empty());
+    assert_eq!(unread_count(&pool, u).await.unwrap(), 0);
+    assert_eq!(delivery_row(&pool, reminder).await.state, "cancelled");
+    assert_eq!(delivery_row(&pool, ask_reminder).await.state, "cancelled");
+    assert_eq!(delivery_row(&pool, sent).await.op.as_deref(), Some("retract"));
+    assert_eq!(listed(&pool, other).await, [theirs]);
+
+    let again = clear_all(&pool, u).await.unwrap();
+    assert!(again.cleared.is_empty() && again.awaiting.is_empty());
+    drop_user(&pool, u).await;
+    drop_user(&pool, other).await;
 }
 
 #[tokio::test]
@@ -549,6 +626,53 @@ async fn aged(pool: &PgPool, user: Uuid, state: &str, days: i32) -> Uuid {
     .fetch_one(pool)
     .await
     .unwrap()
+}
+
+#[tokio::test]
+async fn retention_keeps_deliveries_the_push_cap_still_counts() {
+    let Some(pool) = db("notify_retention_cap").await else { return };
+    let u = user(&pool).await;
+    let just_resolved: Uuid = sqlx::query_scalar(
+        "INSERT INTO notifications (user_id, kind, title, state, resolved_at) \
+         VALUES ($1, 'test', 't', 'resolved', now() - interval '5 minutes') RETURNING id",
+    )
+    .bind(u)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let pushed = delivery(&pool, just_resolved, "ntfy", None, "retracted", None).await;
+
+    retention::purge(&pool, Some(u)).await.unwrap();
+
+    let kept: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM notification_deliveries WHERE id = $1)")
+            .bind(pushed)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(kept, "a push inside the cap window survives the sweep");
+    drop_user(&pool, u).await;
+}
+
+#[tokio::test]
+async fn retention_deletes_acted_notices_past_seven_days() {
+    let Some(pool) = db("notify_retention_acted").await else { return };
+    let u = user(&pool).await;
+    let insert = "INSERT INTO notifications (user_id, kind, title, state, acted_at) \
+         VALUES ($1, 'test', 't', 'acted', now() - make_interval(days => $2)) RETURNING id";
+    let old: Uuid = sqlx::query_scalar(insert).bind(u).bind(8).fetch_one(&pool).await.unwrap();
+    let fresh: Uuid = sqlx::query_scalar(insert).bind(u).bind(1).fetch_one(&pool).await.unwrap();
+
+    retention::purge(&pool, Some(u)).await.unwrap();
+
+    let left: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM notifications WHERE user_id = $1")
+        .bind(u)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, vec![fresh]);
+    assert!(!left.contains(&old));
+    drop_user(&pool, u).await;
 }
 
 #[tokio::test]

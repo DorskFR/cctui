@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { mount, unmount } from 'svelte';
 import type { PoolUsageView } from '@bindings/PoolUsageView';
 import type { PoolUsageWindow } from '@bindings/PoolUsageWindow';
+import type { AccountUsageEntry, LimitResetEntry } from '#lib/queries/index.ts';
 import PoolUsageGauges from './PoolUsageGauges.svelte';
 
 let comp: ReturnType<typeof mount> | null = null;
@@ -47,8 +48,34 @@ const view = (over: Partial<PoolUsageView> = {}, windows: PoolUsageWindow[] = [w
 	...over
 });
 
-const render = (usage: PoolUsageView) => {
-	comp = mount(PoolUsageGauges, { target: document.body, props: { usage } });
+const reset = (hours: number): LimitResetEntry => ({
+	kind: 'claude',
+	id: 'grant-1',
+	title: 'Full reset',
+	restores: ['five_hour', 'seven_day'],
+	expires_at: new Date(Date.now() + hours * 3_600_000).toISOString(),
+	resets_left: null,
+	requires_limit: null,
+	usable: true,
+	unusable_reason: null
+});
+
+const usageRow = (account: string, provider: string, limit_resets: LimitResetEntry[]): AccountUsageEntry => ({
+	account,
+	account_name: account,
+	account_emoji: null,
+	header_pin: true,
+	account_id: `prov-${account}`,
+	provider,
+	usage: null,
+	windows: [],
+	age_secs: 0,
+	limit_reset: null,
+	limit_resets
+});
+
+const render = (usage: PoolUsageView, accountUsage: AccountUsageEntry[] | null = null) => {
+	comp = mount(PoolUsageGauges, { target: document.body, props: { usage, accountUsage } });
 	return document.body.textContent?.replace(/\s+/g, ' ') ?? '';
 };
 
@@ -109,5 +136,24 @@ describe('PoolUsageGauges', () => {
 
 	it('says usage unknown for a family without windows', () => {
 		expect(render(view({}, []))).toContain('usage unknown');
+	});
+
+	it("flags a member's reset expiring within the warning window on its family", () => {
+		render(view(), [usageRow('a2', 'anthropic', [reset(50)])]);
+		const chip = document.querySelector('[data-reset-soon]');
+		expect(chip?.getAttribute('data-reset-soon')).toBe('soon');
+		expect(chip?.textContent).toContain('1 reset · 2d');
+		expect(chip?.getAttribute('title')).toContain('reset expires in 2d');
+		expect(chip?.getAttribute('href')).toMatch(/^\/accounts\/a2\b.*prov-a2.*resets/);
+	});
+
+	it('ignores resets held outside the pool or by another family', () => {
+		render(view(), [usageRow('a9', 'anthropic', [reset(50)]), usageRow('a1', 'openai', [reset(5)])]);
+		expect(document.querySelector('[data-reset-soon]')).toBeNull();
+	});
+
+	it('shows no reset chip without account usage', () => {
+		render(view());
+		expect(document.querySelector('[data-reset-soon]')).toBeNull();
 	});
 });

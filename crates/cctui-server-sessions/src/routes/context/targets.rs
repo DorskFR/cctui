@@ -1,7 +1,7 @@
-//! The machines and labels a filter can name.
+//! The machines, machine groups and labels a filter can name.
 //!
-//! [`super::filter_matches`] compares `match.machines` and `match.labels`
-//! against ids, so a save resolves names to the owner's ids and rejects
+//! [`super::filter_matches`] compares `match.machines`, `match.groups` and
+//! `match.labels` against ids, so a save resolves names to the owner's ids and rejects
 //! anything else. Only an all-users item may name another user's machine.
 
 use axum::http::StatusCode;
@@ -27,6 +27,7 @@ impl Target {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Targets {
     pub machines: Vec<Target>,
+    pub groups: Vec<Target>,
     pub labels: Vec<Target>,
 }
 
@@ -96,7 +97,7 @@ pub fn kept(item: &ContextItem) -> Vec<&ContextMatch> {
 }
 
 const fn names_targets(m: &ContextMatch) -> bool {
-    !m.machines.is_empty() || !m.labels.is_empty()
+    !m.machines.is_empty() || !m.groups.is_empty() || !m.labels.is_empty()
 }
 
 impl Targets {
@@ -124,6 +125,17 @@ impl Targets {
                 .bind(owner)
                 .fetch_all(pool)
                 .await?;
+        let groups: Vec<(Uuid, String)> = sqlx::query_as(
+            "SELECT id, name FROM machine_groups WHERE user_id = $1 ORDER BY lower(name)",
+        )
+        .bind(owner)
+        .fetch_all(pool)
+        .await?;
+        let named = |rows: Vec<(Uuid, String)>| {
+            rows.into_iter()
+                .map(|(id, name)| Target { id: id.to_string(), names: vec![name] })
+                .collect()
+        };
         let machine = |(id, name, display): (Uuid, String, Option<String>)| Target {
             id: id.to_string(),
             names: display
@@ -134,10 +146,8 @@ impl Targets {
         };
         Ok(Self {
             machines: machines.into_iter().map(machine).collect(),
-            labels: labels
-                .into_iter()
-                .map(|(id, name)| Target { id: id.to_string(), names: vec![name] })
-                .collect(),
+            groups: named(groups),
+            labels: named(labels),
         })
     }
 
@@ -152,6 +162,7 @@ impl Targets {
             keep.iter().flat_map(|k| k.labels.iter().map(String::as_str)).collect();
         Ok(ContextMatch {
             machines: resolve_all("machine", &m.machines, &self.machines, &kept_machines)?,
+            groups: resolve_all("machine group", &m.groups, &self.groups, &[])?,
             labels: resolve_all("label", &m.labels, &self.labels, &kept_labels)?,
             ..m
         })
@@ -203,6 +214,9 @@ impl Targets {
         let mut parts = Vec::new();
         if !m.machines.is_empty() {
             parts.push(format!("machines={}", named(&m.machines, &self.machines)));
+        }
+        if !m.groups.is_empty() {
+            parts.push(format!("groups={}", named(&m.groups, &self.groups)));
         }
         if !m.paths.is_empty() {
             parts.push(format!("paths={}", m.paths.join(" | ")));
@@ -287,6 +301,7 @@ mod tests {
 
     fn fleet() -> Targets {
         Targets {
+            groups: Vec::new(),
             machines: vec![
                 target(DEV1, &["dev1"]),
                 target(BOX_A, &["devbox"]),

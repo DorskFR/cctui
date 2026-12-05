@@ -45,7 +45,7 @@ pub fn hold_agent_reach(base: &ContextMatch, next: &mut ContextMatch) -> Result<
     if widens {
         return Err(AppError::new(
             StatusCode::FORBIDDEN,
-            "an agent cannot set reach or dispatch: a human sets them in Settings → Context",
+            "an agent cannot set reach or dispatch: a human sets them on the Context page",
         ));
     }
     keep_reach(base, next);
@@ -73,6 +73,7 @@ pub fn approved_spec(item: &ContextItem) -> Option<ContextItemSpec> {
 fn lists(l: ContextMatchLists) -> Result<ContextMatch, AppError> {
     clean_match(ContextMatch {
         machines: l.machines,
+        groups: l.groups,
         paths: l.paths,
         labels: l.labels,
         adapters: l.adapters,
@@ -98,9 +99,12 @@ pub fn apply_bulk(
     remove: &ContextMatch,
     set: &ContextMatchSet,
 ) -> ContextMatch {
-    let machines: &[String] = if set.clear_machines { &[] } else { &m.machines };
+    let (machines, groups): (&[String], &[String]) =
+        if set.clear_machines { (&[], &[]) } else { (&m.machines, &m.groups) };
     ContextMatch {
         machines: edit(machines, &add.machines, &remove.machines),
+        groups: edit(groups, &add.groups, &remove.groups),
+        group_machines: Vec::new(),
         paths: edit(&m.paths, &add.paths, &remove.paths),
         labels: edit(&m.labels, &add.labels, &remove.labels),
         adapters: edit(&m.adapters, &add.adapters, &remove.adapters),
@@ -111,8 +115,8 @@ pub fn apply_bulk(
     }
 }
 
-/// Body, title, tags, enabled and any pending proposal are left as they are.
-pub async fn update_match(
+/// Body, title, tags and any pending proposal are left as they are.
+pub async fn update_bulk(
     pool: &PgPool,
     user_id: Uuid,
     id: Uuid,
@@ -120,8 +124,8 @@ pub async fn update_match(
     spec: &ContextItemSpec,
 ) -> Result<Option<ContextItem>, sqlx::Error> {
     let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "UPDATE context_items SET filters = $4, scope = $5, scope_ref = $6, \
-            updated_by_session = NULL, version = version + 1, updated_at = now() \
+        "UPDATE context_items SET filters = $4, scope = $5, scope_ref = $6, kind = $7, \
+            enabled = $8, updated_by_session = NULL, version = version + 1, updated_at = now() \
          WHERE id = $1 AND user_id = $2 AND version = $3 RETURNING {COLS}"
     )))
     .bind(id)
@@ -130,15 +134,63 @@ pub async fn update_match(
     .bind(Jsonb(spec.match_.clone()))
     .bind(&spec.scope)
     .bind(spec.scope_ref.as_deref())
+    .bind(&spec.kind)
+    .bind(spec.enabled)
+    .fetch_optional(pool)
+    .await?;
+    super::revisions::kept(pool, row.map(ContextItem::from), Some(user_id)).await
+}
+
+async fn delete_returning(
+    pool: &PgPool,
+    user_id: Uuid,
+    id: Uuid,
+) -> Result<Option<ContextItem>, sqlx::Error> {
+    let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "DELETE FROM context_items WHERE id = $1 AND user_id = $2 RETURNING {COLS}"
+    )))
+    .bind(id)
+    .bind(user_id)
     .fetch_optional(pool)
     .await?;
     Ok(row.map(ContextItem::from))
 }
 
+#[derive(Default)]
 struct BulkEdit {
     add: ContextMatch,
     remove: ContextMatch,
     set: ContextMatchSet,
+    kind: Option<String>,
+    enabled: Option<bool>,
+    delete: bool,
+}
+
+impl BulkEdit {
+    fn from_request(req: BulkContextUpdate) -> Result<Self, AppError> {
+        let bad = |m: &'static str| AppError::new(StatusCode::BAD_REQUEST, m);
+        let kind = req.kind.map(|k| k.trim().to_owned());
+        if kind.as_deref().is_some_and(|k| k != "rule" && k != "memory") {
+            return Err(bad("kind must be rule or memory"));
+        }
+        let edit = Self {
+            add: lists(req.add)?,
+            remove: lists(req.remove)?,
+            set: req.set,
+            kind,
+            enabled: req.enabled,
+            delete: req.delete,
+        };
+        let edits = edit.add != ContextMatch::default()
+            || edit.remove != ContextMatch::default()
+            || edit.set != ContextMatchSet::default()
+            || edit.kind.is_some()
+            || edit.enabled.is_some();
+        if edit.delete && edits {
+            return Err(bad("delete cannot be combined with an edit"));
+        }
+        Ok(edit)
+    }
 }
 
 async fn bulk_one(
@@ -148,18 +200,30 @@ async fn bulk_one(
     edit: &BulkEdit,
 ) -> Result<ContextItem, AppError> {
     let not_found = || AppError::new(StatusCode::NOT_FOUND, "context item not found");
+    if edit.delete {
+        return delete_returning(pool, ctx.user_id, id)
+            .await
+            .map_err(db_err)?
+            .ok_or_else(not_found);
+    }
     let item = get_one(pool, ctx.user_id, id).await?.ok_or_else(not_found)?;
+    if edit.kind.is_some() && item.kind == "prompt" {
+        return Err(AppError::new(StatusCode::UNPROCESSABLE_ENTITY, "a prompt cannot be enforced"));
+    }
+    let before = spec_of(&item);
     let next = ContextItemSpec {
         scope: "user".to_owned(),
         scope_ref: None,
         match_: apply_bulk(&item.match_, &edit.add, &edit.remove, &edit.set),
-        ..spec_of(&item)
+        kind: edit.kind.clone().unwrap_or_else(|| before.kind.clone()),
+        enabled: edit.enabled.unwrap_or(before.enabled),
+        ..before.clone()
     };
     let spec = resolve_owned_spec(pool, ctx, clean_spec(next)?, &targets::kept(&item)).await?;
-    if spec.match_ == item.match_ {
+    if (&spec.match_, &spec.kind, spec.enabled) == (&before.match_, &before.kind, before.enabled) {
         return Ok(item);
     }
-    update_match(pool, ctx.user_id, id, item.version, &spec).await.map_err(db_err)?.ok_or_else(
+    update_bulk(pool, ctx.user_id, id, item.version, &spec).await.map_err(db_err)?.ok_or_else(
         || {
             AppError::new(
                 StatusCode::CONFLICT,
@@ -174,9 +238,9 @@ async fn bulk_one(
 pub async fn bulk_update<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
-    Json(req): Json<BulkContextUpdate>,
+    Json(mut req): Json<BulkContextUpdate>,
 ) -> Result<Json<BulkContextResponse>, AppError> {
-    let mut ids = req.ids;
+    let mut ids = std::mem::take(&mut req.ids);
     let mut seen = std::collections::HashSet::new();
     ids.retain(|id| seen.insert(*id));
     if ids.is_empty() {
@@ -190,7 +254,7 @@ pub async fn bulk_update<S: SessionsContext>(
     }
     let wide = ContextMatch { reach: req.set.reach.unwrap_or_default(), ..ContextMatch::default() };
     refuse_all_users(&ctx, &wide)?;
-    let edit = BulkEdit { add: lists(req.add)?, remove: lists(req.remove)?, set: req.set };
+    let edit = BulkEdit::from_request(req)?;
     let mut outcomes = Vec::with_capacity(ids.len());
     for id in ids {
         outcomes.push(match bulk_one(state.pool(), &ctx, id, &edit).await {
@@ -420,8 +484,8 @@ mod tests {
                 ..Default::default()
             })
             .unwrap(),
-            remove: ContextMatch::default(),
             set: ContextMatchSet { dispatch: Some(true), ..ContextMatchSet::default() },
+            ..BulkEdit::default()
         };
         for id in &ids {
             let item = bulk_one(&pool, &ctx, *id, &edit).await.expect("applied");
@@ -437,8 +501,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap(),
-            remove: ContextMatch::default(),
-            set: ContextMatchSet::default(),
+            ..BulkEdit::default()
         };
         let err = bulk_one(&pool, &ctx, ids[0], &bad).await.expect_err("a foreign machine");
         assert_eq!(err.status(), StatusCode::UNPROCESSABLE_ENTITY);
@@ -457,13 +520,12 @@ mod tests {
         }
 
         let cleared = BulkEdit {
-            add: ContextMatch::default(),
-            remove: ContextMatch::default(),
             set: ContextMatchSet {
                 clear_machines: true,
                 dispatch: Some(false),
                 ..Default::default()
             },
+            ..BulkEdit::default()
         };
         let item = bulk_one(&pool, &ctx, ids[2], &cleared).await.expect("cleared");
         assert!(item.match_.machines.is_empty());
@@ -484,5 +546,119 @@ mod tests {
             .execute(&pool)
             .await
             .ok();
+    }
+
+    async fn cleanup(pool: &PgPool, users: Vec<Uuid>) {
+        sqlx::query("DELETE FROM context_items WHERE user_id = ANY($1)")
+            .bind(&users)
+            .execute(pool)
+            .await
+            .ok();
+        sqlx::query("DELETE FROM users WHERE id = ANY($1)").bind(&users).execute(pool).await.ok();
+    }
+
+    fn request(ids: &[Uuid], f: impl FnOnce(&mut BulkContextUpdate)) -> BulkContextUpdate {
+        let mut req = BulkContextUpdate { ids: ids.to_vec(), ..BulkContextUpdate::default() };
+        f(&mut req);
+        req
+    }
+
+    #[test]
+    fn a_bulk_delete_takes_no_edit_and_kind_is_rule_or_memory() {
+        let id = [Uuid::new_v4()];
+        assert!(BulkEdit::from_request(request(&id, |r| r.delete = true)).unwrap().delete);
+        let mixed = request(&id, |r| {
+            r.delete = true;
+            r.enabled = Some(false);
+        });
+        let err = BulkEdit::from_request(mixed).err().expect("delete and edit");
+        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
+        let prompt = request(&id, |r| r.kind = Some("prompt".into()));
+        assert!(BulkEdit::from_request(prompt).is_err(), "only rule or memory");
+        let rule = BulkEdit::from_request(request(&id, |r| r.kind = Some(" rule ".into())));
+        assert_eq!(rule.unwrap().kind.as_deref(), Some("rule"));
+    }
+
+    #[tokio::test]
+    async fn one_bulk_request_enforces_disables_and_deletes_only_the_callers_items() {
+        let Some(pool) = test_pool("context_bulk_kind_enabled_delete").await else { return };
+        let (uid, other) = (seed_user(&pool).await, seed_user(&pool).await);
+        let ctx = human(uid, false);
+        let mut ids = Vec::new();
+        for i in 0..3 {
+            ids.push(insert(&pool, uid, &memory(&format!("k{i}")), None, None).await.unwrap().id);
+        }
+        let prompt = ContextItemSpec { kind: "prompt".into(), ..memory("p") };
+        let prompt = insert(&pool, uid, &prompt, None, None).await.unwrap().id;
+        let foreign = insert(&pool, other, &memory("theirs"), None, None).await.unwrap().id;
+
+        let enforce = BulkEdit::from_request(request(&ids, |r| {
+            r.kind = Some("rule".into());
+            r.enabled = Some(false);
+        }))
+        .unwrap();
+        for id in &ids {
+            let item = bulk_one(&pool, &ctx, *id, &enforce).await.expect("enforced");
+            assert_eq!((item.kind.as_str(), item.enabled, item.version), ("rule", false, 2));
+            assert_eq!(item.body, format!("body {}", item.name), "the body is untouched");
+        }
+        let err = bulk_one(&pool, &ctx, prompt, &enforce).await.expect_err("a prompt");
+        assert_eq!(err.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let err = bulk_one(&pool, &ctx, foreign, &enforce).await.expect_err("not theirs");
+        assert_eq!(err.status(), StatusCode::NOT_FOUND);
+        let theirs = get_one(&pool, other, foreign).await.unwrap().expect("still there");
+        assert_eq!((theirs.kind.as_str(), theirs.enabled), ("memory", true));
+
+        let again = bulk_one(&pool, &ctx, ids[0], &enforce).await.expect("no-op");
+        assert_eq!(again.version, 2, "an unchanged item is not rewritten");
+
+        let delete = BulkEdit::from_request(request(&ids, |r| r.delete = true)).unwrap();
+        let err = bulk_one(&pool, &ctx, foreign, &delete).await.expect_err("not theirs");
+        assert_eq!(err.status(), StatusCode::NOT_FOUND);
+        assert!(get_one(&pool, other, foreign).await.unwrap().is_some(), "foreign item kept");
+        for id in &ids {
+            let gone = bulk_one(&pool, &ctx, *id, &delete).await.expect("deleted");
+            assert_eq!(gone.id, *id);
+            assert!(get_one(&pool, uid, *id).await.unwrap().is_none());
+        }
+        let err = bulk_one(&pool, &ctx, ids[0], &delete).await.expect_err("already gone");
+        assert_eq!(err.status(), StatusCode::NOT_FOUND);
+
+        cleanup(&pool, vec![uid, other]).await;
+    }
+
+    #[tokio::test]
+    async fn a_human_revision_records_who_made_it() {
+        let Some(pool) = test_pool("context_revision_author").await else { return };
+        let uid = seed_user(&pool).await;
+        let ctx = human(uid, false);
+        let item = insert(&pool, uid, &memory("authored"), None, None).await.unwrap();
+        let agent = ContextItemSpec { body: "agent".into(), ..memory("authored") };
+        crate::routes::context::update(&pool, uid, item.id, &agent, Some("sess-1"))
+            .await
+            .unwrap()
+            .expect("agent write");
+        let disable = BulkEdit { enabled: Some(false), ..BulkEdit::default() };
+        bulk_one(&pool, &ctx, item.id, &disable).await.expect("human bulk edit");
+
+        let revs = super::super::revisions::list(&pool, uid, item.id).await.unwrap().unwrap();
+        let name = format!("ctx-bulk-{uid}");
+        let authors: Vec<_> = revs
+            .iter()
+            .map(|r| (r.version, r.by_session.as_deref(), r.by_user, r.by_user_name.as_deref()))
+            .collect();
+        assert_eq!(
+            authors,
+            [
+                (3, None, Some(uid), Some(name.as_str())),
+                (2, Some("sess-1"), None, None),
+                (1, None, Some(uid), Some(name.as_str())),
+            ]
+        );
+        assert!(
+            super::super::revisions::list(&pool, Uuid::new_v4(), item.id).await.unwrap().is_none()
+        );
+
+        cleanup(&pool, vec![uid]).await;
     }
 }

@@ -1,7 +1,7 @@
 <script lang="ts">
 	import type { Label } from '@bindings/Label';
 	import type { LabelOwner } from '#lib/labels.ts';
-	import { AutoGrid, Badge, Button, FileButton, Icon, Popover } from '@dorsk/tsumikit';
+	import { Badge, Button, FileButton, Icon, Popover } from '@dorsk/tsumikit';
 	import { labelTint, hueToColor } from '#lib/labels.ts';
 	import AttachmentList from '#lib/components/molecules/AttachmentList.svelte';
 	import type { PromptAttachments } from '#lib/promptAttachments.svelte.ts';
@@ -19,7 +19,8 @@
 		envInvalid,
 		attachments,
 		machineId,
-		labelActions
+		labelActions,
+		oncontext
 	}: {
 		labelIds: string[];
 		envRows: EnvRow[];
@@ -35,6 +36,8 @@
 			updateLabel: (id: string, patch: { name?: string; color?: string }) => Promise<Label>;
 			deleteLabel: (id: string) => Promise<void>;
 		};
+		/** Reveals the context picker; omitted when it is shown or unavailable. */
+		oncontext?: () => void;
 	} = $props();
 
 	const selectedLabels = $derived(allLabels.filter((l) => labelIds.includes(l.id)));
@@ -56,10 +59,7 @@
 </script>
 
 <div class="addons">
-	<span class="addon-title">{m.spawn_optional_settings()}</span>
-	<!-- Button labels never wrap, so the column floor must fit the longest localized
-	     label plus icon ("Fichiers" / "Env vars"); short labels let three fit on a phone. -->
-	<AutoGrid min="8rem" gap="var(--sp-2)" maxCols={3} align="stretch">
+	<div class="addon-row" data-journey="spawn-addons">
 		<!-- The panel renders in the browser top layer, so it is neither clipped by
 		     the Spawn Modal's <dialog> nor by its scrolling body. -->
 		{#if labelable}
@@ -68,14 +68,14 @@
 				placement="bottom-start"
 				role="menu"
 				haspopup="menu"
-				block
-				control
-				style="gap: var(--sp-2)"
+				variant="ghost"
+				size="sm"
+				style="gap: var(--sp-1)"
 				panelStyle="max-height:calc(100dvh - 1rem);overflow-y:auto;overflow-x:hidden"
 				onopen={() => panel?.focusSearch()}
 			>
 				{#snippet trigger()}
-					<Icon name="tag" />{m.spawn_add_label()}
+					<Icon name="plus" />{m.spawn_add_label()}
 				{/snippet}
 				<LabelMenu
 					bind:this={panel}
@@ -91,10 +91,22 @@
 			</Popover>
 		{/if}
 		{#if attachments}
-			<FileButton label={m.spawn_add_files()} icon="file-text" multiple onfiles={att.add} />
+			<FileButton
+				label={m.spawn_add_files()}
+				icon="plus"
+				variant="ghost"
+				size="sm"
+				multiple
+				onfiles={att.add}
+			/>
 		{/if}
-		<Button block onclick={addEnvRow}><Icon name="plus" />{m.spawn_add_env_vars()}</Button>
-	</AutoGrid>
+		<Button variant="ghost" size="sm" onclick={addEnvRow}><Icon name="plus" />{m.spawn_add_env_vars()}</Button>
+		{#if oncontext}
+			<Button variant="ghost" size="sm" data-journey="add-context" onclick={oncontext}
+				><Icon name="plus" />{m.spawn_add_context()}</Button
+			>
+		{/if}
+	</div>
 
 	{#if labelable && selectedLabels.length}
 		<div class="addon-labels">
@@ -120,11 +132,18 @@
 		display: flex;
 		flex-direction: column;
 		gap: var(--sp-2);
+		container: spawn-addons / inline-size;
 	}
-	.addon-title {
-		font-size: var(--fs-sm);
-		font-weight: var(--fw-medium);
-		color: var(--text-muted);
+	.addon-row {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: var(--sp-1);
+	}
+	@container spawn-addons (max-width: 24rem) {
+		.addon-row {
+			--btn-px-sm: var(--sp-2);
+		}
 	}
 	.addon-labels {
 		display: flex;

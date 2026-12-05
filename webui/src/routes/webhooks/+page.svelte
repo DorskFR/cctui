@@ -54,10 +54,9 @@
 </script>
 
 <div class="page" data-journey="webhooks">
-	<PageHead title={m.webhooks_title()}>
+	<PageHead title={m.webhooks_title()} info={m.webhooks_subtitle()}>
 		<Button variant="primary" onclick={() => (editor = { hook: null })}>{m.webhooks_new()}</Button>
 	</PageHead>
-	<Text size="sm" tone="faint">{m.webhooks_subtitle()}</Text>
 
 	{#if hooks.isLoading}
 		<div class="msg"><Spinner /></div>
@@ -122,10 +121,6 @@
 		display: flex;
 		flex-direction: column;
 		gap: var(--sp-3);
-		padding: var(--sp-4);
-		max-width: 60rem;
-		width: 100%;
-		margin: 0 auto;
 	}
 	.list {
 		display: flex;

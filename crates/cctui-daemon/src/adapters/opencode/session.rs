@@ -25,6 +25,7 @@ use super::normalize::{self, Kind};
 use super::persist::{self, SessionStore};
 use super::v2;
 use crate::adapter_runtime::InterruptQueue;
+use crate::adapters::degenerate::DEGRADED_DETAIL;
 use crate::adapters::traffic_rings::{TRANSPORT_HTTP, TRANSPORT_SSE, TrafficRings};
 
 /// A just-started server accepts the connection before its handlers are wired
@@ -293,6 +294,8 @@ pub struct OpenCodeSession {
     server_version: Option<String>,
     version_gate: crate::adapters::version_gate::VersionGate,
     pending_permissions: HashSet<String>,
+    /// Sessions whose current turn emitted elided runaway output.
+    degraded: HashSet<String>,
     /// Snapshotted at construction rather than read per turn.
     turn_end_supported: bool,
     client: Option<Arc<OpenCodeClient>>,
@@ -331,6 +334,7 @@ impl OpenCodeSession {
             server_version: None,
             version_gate: crate::adapters::version_gate::VersionGate::default(),
             pending_permissions: HashSet::new(),
+            degraded: HashSet::new(),
             turn_end_supported: crate::adapters::turn_end::supported(),
             client: None,
             interrupts: InterruptQueue::default(),
@@ -490,6 +494,7 @@ impl OpenCodeSession {
             evt_tx,
             self.shutdown.clone(),
             Arc::clone(&self.sse),
+            false,
         ));
 
         if let Some(id) = &created
@@ -540,8 +545,12 @@ impl OpenCodeSession {
                     break;
                 }
                 evt = evt_rx.recv() => {
-                    let Some(evt) = evt else { break };
-                    if !self.on_incoming(&client, evt).await {
+                    let keep = match evt {
+                        Some(Pumped::Event(evt)) => self.on_incoming(&client, *evt).await,
+                        Some(Pumped::Resync) => self.on_resync(&client).await,
+                        None => false,
+                    };
+                    if !keep {
                         break;
                     }
                 }
@@ -559,7 +568,7 @@ impl OpenCodeSession {
                     stream.abort();
                     let (tx, rx) = mpsc::channel(256);
                     evt_rx = rx;
-                    stream = tokio::spawn(pump_sse(client.clone(), tx, self.shutdown.clone(), Arc::clone(&self.sse)));
+                    stream = tokio::spawn(pump_sse(client.clone(), tx, self.shutdown.clone(), Arc::clone(&self.sse), true));
                 }
             }
         }
@@ -1058,10 +1067,14 @@ impl OpenCodeSession {
         // reports one.
         crate::adapters::turn_end::emit_gated(&self.events, session_id, self.turn_end_supported)
             .await;
+        let degraded = self.degraded.remove(session_id).then(|| DEGRADED_DETAIL.to_owned());
         if self.oneshot && self.saw_assistant {
+            if let Some(detail) = degraded {
+                self.end_session(session_id.to_owned(), EndReason::Other { detail }).await;
+            }
             return false;
         }
-        let _ = self.events.send(status(session_id, Some("idle".to_owned()), None, None)).await;
+        let _ = self.events.send(status(session_id, Some("idle".to_owned()), degraded, None)).await;
         true
     }
 
@@ -1091,6 +1104,49 @@ impl OpenCodeSession {
                 "opencode serve is older than the installed CLI; restart the session to pick it up"
             );
         }
+    }
+
+    /// The event stream came back after a gap: whatever it carried meanwhile
+    /// is read back over HTTP. Returns `false` when the driver should stop.
+    async fn on_resync(&mut self, client: &OpenCodeClient) -> bool {
+        let mut sessions: Vec<String> = self.owned.iter().cloned().collect();
+        sessions.sort();
+        for session_id in sessions {
+            let (signals, settled) = match client.generation() {
+                Generation::V1 => match client.messages(&session_id).await {
+                    Ok(messages) => (
+                        self.v1.catch_up(&session_id, &messages),
+                        normalize::turn_settled(&messages),
+                    ),
+                    Err(err) => {
+                        tracing::warn!(%err, %session_id, "opencode: catch-up read failed");
+                        continue;
+                    }
+                },
+                Generation::V2 => match client.v2_messages(&session_id).await {
+                    Ok(messages) => (
+                        self.v2.catch_up(&session_id, &messages),
+                        v2::normalize::turn_settled(&messages),
+                    ),
+                    Err(err) => {
+                        tracing::warn!(%err, %session_id, "opencode: catch-up read failed");
+                        continue;
+                    }
+                },
+            };
+            if !self.on_signals(&session_id, signals).await {
+                return false;
+            }
+            if settled && self.in_flight && self.owned.contains(&session_id) {
+                if client.generation() == Generation::V2 {
+                    self.v2.settled_by_catch_up(&session_id);
+                }
+                if !self.on_idle(&session_id).await {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     async fn on_incoming(&mut self, client: &OpenCodeClient, evt: Incoming) -> bool {
@@ -1151,6 +1207,7 @@ impl OpenCodeSession {
             Signal::TurnEnded => return self.on_idle(session_id).await,
             Signal::Failed(text) => {
                 self.in_flight = false;
+                self.degraded.remove(session_id);
                 self.emit_error(session_id, &text).await;
                 if self.oneshot {
                     return self.end_crashed(session_id.to_owned(), text).await;
@@ -1196,21 +1253,25 @@ impl OpenCodeSession {
     }
 
     async fn end_crashed(&mut self, session_id: String, detail: String) -> bool {
+        self.end_session(session_id, EndReason::Crashed { detail }).await;
+        false
+    }
+
+    async fn end_session(&mut self, session_id: String, reason: EndReason) {
         self.owned.remove(&session_id);
         self.unlist(&session_id).await;
         crate::adapters::emit(
             &self.events,
-            AdapterEvent::SessionEnded {
-                local_id: session_id,
-                reason: EndReason::Crashed { detail },
-            },
+            AdapterEvent::SessionEnded { local_id: session_id, reason },
         )
         .await;
-        false
     }
 
-    async fn emit_rows(&self, session_id: &str, rows: Vec<(Kind, serde_json::Value)>) {
+    async fn emit_rows(&mut self, session_id: &str, rows: Vec<(Kind, serde_json::Value)>) {
         for (kind, payload) in rows {
+            if payload.get("degraded").and_then(serde_json::Value::as_bool) == Some(true) {
+                self.degraded.insert(session_id.to_owned());
+            }
             let event = match kind {
                 Kind::Message => AdapterEvent::Message {
                     local_id: session_id.to_owned(),
@@ -1290,12 +1351,19 @@ fn status(
     }
 }
 
+enum Pumped {
+    Event(Box<Incoming>),
+    /// Sent ahead of the first event of a reconnected stream.
+    Resync,
+}
+
 #[allow(clippy::cognitive_complexity)]
 async fn pump_sse(
     client: Arc<OpenCodeClient>,
-    out: mpsc::Sender<Incoming>,
+    out: mpsc::Sender<Pumped>,
     shutdown: CancellationToken,
     sse: Arc<SseStatus>,
+    mut resync: bool,
 ) {
     use futures_util::StreamExt;
 
@@ -1306,6 +1374,11 @@ async fn pump_sse(
         match client.event_stream().await {
             Ok(resp) => {
                 sse.set_connected(true);
+                if resync && out.send(Pumped::Resync).await.is_err() {
+                    sse.set_connected(false);
+                    return;
+                }
+                resync = true;
                 let mut decoder = SseDecoder::new();
                 let mut stream = resp.bytes_stream();
                 loop {
@@ -1317,7 +1390,7 @@ async fn pump_sse(
                         chunk = stream.next() => {
                             let Some(chunk) = chunk else { break };
                             let Ok(bytes) = chunk else { break };
-                            for data in decoder.push(&String::from_utf8_lossy(&bytes)) {
+                            for data in decoder.push(&bytes) {
                                 sse.note_event();
                                 if let Some(rings) = client.rings() {
                                     rings.note_frame(
@@ -1329,7 +1402,7 @@ async fn pump_sse(
                                 }
                                 match client.decode_event(&data) {
                                     Ok(evt) => {
-                                        if out.send(evt).await.is_err() {
+                                        if out.send(Pumped::Event(Box::new(evt))).await.is_err() {
                                             sse.set_connected(false);
                                             return;
                                         }
@@ -1884,6 +1957,56 @@ mod tests {
         assert!(!session.on_event(&client, idle()).await, "idle after output must end");
     }
 
+    fn degraded_rows() -> Signal {
+        let looping = format!("the answer\n{}", "</function>\n".repeat(60));
+        let part = serde_json::from_value(serde_json::json!({
+            "type": "text", "id": "prt_1", "messageID": "msg_1", "text": looping,
+        }))
+        .unwrap();
+        Signal::Rows(normalize::part_payloads(&part, "assistant"))
+    }
+
+    fn idle_details(rx: &mut mpsc::Receiver<AdapterEvent>) -> Vec<Option<String>> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|event| match event {
+                AdapterEvent::Status { tempo, detail, .. } if tempo.as_deref() == Some("idle") => {
+                    Some(detail)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_turn_with_runaway_output_ends_degraded_not_plain_idle() {
+        let (mut session, mut rx, client) = test_session(None);
+        session.turn_end_supported = false;
+        assert!(session.on_signal("ses_1", degraded_rows()).await);
+        assert!(session.on_event(&client, idle()).await);
+        assert_eq!(idle_details(&mut rx), vec![Some(DEGRADED_DETAIL.to_owned())]);
+
+        assert!(session.on_event(&client, idle()).await);
+        assert_eq!(idle_details(&mut rx), vec![None], "the next clean turn is not degraded");
+    }
+
+    #[tokio::test]
+    async fn a_oneshot_child_with_runaway_output_ends_degraded_not_completed() {
+        let (mut session, mut rx, client) = test_session(Some("parent-1".to_owned()));
+        session.turn_end_supported = false;
+        assert!(session.on_signal("ses_1", degraded_rows()).await);
+        assert!(session.on_event(&client, assistant_message()).await);
+        assert!(!session.on_event(&client, idle()).await);
+        let ended = std::iter::from_fn(|| rx.try_recv().ok())
+            .find_map(|event| match event {
+                AdapterEvent::SessionEnded { local_id, reason } => Some((local_id, reason)),
+                _ => None,
+            })
+            .expect("a degraded child ends explicitly");
+        assert_eq!(ended.0, "ses_1");
+        assert_eq!(ended.1, EndReason::Other { detail: DEGRADED_DETAIL.to_owned() });
+        assert!(!session.owned.contains("ses_1"), "not ended a second time as completed");
+    }
+
     #[tokio::test]
     async fn interactive_session_stays_up_across_idles() {
         let (mut session, mut rx, client) = test_session(None);
@@ -2168,6 +2291,51 @@ mod tests {
         }
         assert!(saw_message, "the failure must reach the transcript");
         assert!(saw_status, "the failure must flip the session status to error");
+    }
+
+    fn gap_snapshot(_method: &str, path: &str) -> crate::adapters::opencode::fake_serve::Reply {
+        use crate::adapters::opencode::fake_serve::Reply;
+        if path != "/session/ses_1/message" {
+            return Reply::status(404);
+        }
+        Reply::json(
+            r#"[{"info":{"id":"msg_u","role":"user","time":{"created":1}},
+                 "parts":[{"type":"text","id":"prt_u","messageID":"msg_u","text":"go"}]},
+                {"info":{"id":"msg_a","role":"assistant","time":{"created":1,"completed":2},"finish":"stop"},
+                 "parts":[{"type":"text","id":"prt_a","messageID":"msg_a","text":"answered in the gap","time":{"start":1,"end":2}}]}]"#,
+        )
+    }
+
+    #[tokio::test]
+    async fn a_reconnect_replays_the_gap_and_settles_a_turn_that_ended_in_it() {
+        let (base, _log) = crate::adapters::opencode::fake_serve::serve(gap_snapshot).await;
+        let (mut session, mut rx, _) = test_session(None);
+        let client = OpenCodeClient::new(base, "pw".to_owned());
+        session.in_flight = true;
+        assert!(session.on_resync(&client).await);
+        assert!(!session.in_flight, "the turn that ended during the gap is closed");
+        let mut texts = Vec::new();
+        let mut idle = false;
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                AdapterEvent::Message { payload, .. } => {
+                    texts.push(payload["text"].as_str().unwrap_or_default().to_owned());
+                }
+                AdapterEvent::Status { tempo, .. } => idle |= tempo.as_deref() == Some("idle"),
+                _ => {}
+            }
+        }
+        assert_eq!(texts, vec!["go", "answered in the gap"]);
+        assert!(idle);
+    }
+
+    #[tokio::test]
+    async fn a_oneshot_child_whose_turn_ended_during_the_gap_ends_on_reconnect() {
+        let (base, _log) = crate::adapters::opencode::fake_serve::serve(gap_snapshot).await;
+        let (mut session, _rx, _) = test_session(Some("parent-1".to_owned()));
+        let client = OpenCodeClient::new(base, "pw".to_owned());
+        session.in_flight = true;
+        assert!(!session.on_resync(&client).await);
     }
 
     #[tokio::test]
@@ -2568,6 +2736,112 @@ mod tests {
         let other = r#"{"type":"session.execution.failed","data":{"sessionID":"ses_other"}}"#;
         assert!(session.on_v2_event(v2_event(other)).await);
         assert!(rx.try_recv().is_err());
+    }
+
+    fn v2_history(_method: &str, path: &str) -> crate::adapters::opencode::fake_serve::Reply {
+        use crate::adapters::opencode::fake_serve::Reply;
+        if path != "/api/session/ses_1/message?order=asc" {
+            return Reply::status(404);
+        }
+        Reply::json(include_str!("fixtures/v2_history.json"))
+    }
+
+    async fn v2_client() -> OpenCodeClient {
+        let (base, _log) = crate::adapters::opencode::fake_serve::serve(v2_history).await;
+        let mut client = OpenCodeClient::new(base, "pw");
+        client.set_generation(Generation::V2);
+        client
+    }
+
+    /// Transcript rows as `text` / `call <id>` / `result <output>`, plus the
+    /// count of idle statuses and turn ends.
+    fn drain_v2(rx: &mut mpsc::Receiver<AdapterEvent>) -> (Vec<String>, usize, usize) {
+        let (mut rows, mut idles, mut turn_ends) = (Vec::new(), 0, 0);
+        while let Ok(evt) = rx.try_recv() {
+            match evt {
+                AdapterEvent::Message { payload, .. } => {
+                    rows.push(payload["text"].as_str().unwrap_or_default().to_owned());
+                }
+                AdapterEvent::ToolUse { payload, .. } if payload["type"] == "tool_call" => {
+                    rows.push(format!("call {}", payload["tool_use_id"].as_str().unwrap()));
+                }
+                AdapterEvent::ToolUse { payload, .. } => {
+                    rows.push(format!("result {}", payload["content"].as_str().unwrap()));
+                }
+                AdapterEvent::Status { tempo, .. } if tempo.as_deref() == Some("idle") => {
+                    idles += 1;
+                }
+                AdapterEvent::TurnEnd { .. } => turn_ends += 1,
+                _ => {}
+            }
+        }
+        (rows, idles, turn_ends)
+    }
+
+    const V2_BEFORE_DROP: [&str; 4] = [
+        r#"{"type":"session.execution.started","data":{"sessionID":"ses_1"}}"#,
+        r#"{"type":"session.step.started","data":{"sessionID":"ses_1","assistantMessageID":"msg_h1a"}}"#,
+        r#"{"type":"session.text.ended","data":{"sessionID":"ses_1","assistantMessageID":"msg_h1a",
+            "ordinal":0,"text":"Listing the files."}}"#,
+        r#"{"type":"session.tool.called","data":{"sessionID":"ses_1","assistantMessageID":"msg_h1a",
+            "id":"call_1","name":"shell","input":{"command":"ls -la"}}}"#,
+    ];
+
+    #[tokio::test]
+    async fn a_v2_reconnect_recovers_the_gaps_text_and_tool_output_exactly_once() {
+        let client = v2_client().await;
+        let (mut session, mut rx, _) = test_session(None);
+        session.in_flight = true;
+        for raw in V2_BEFORE_DROP {
+            assert!(session.on_v2_event(v2_event(raw)).await, "{raw}");
+        }
+        let (before, _, _) = drain_v2(&mut rx);
+        assert_eq!(before, vec!["Listing the files."]);
+
+        assert!(session.on_resync(&client).await);
+        assert!(session.on_resync(&client).await, "a second reconnect over the same history");
+        let late = [
+            r#"{"type":"session.tool.success","data":{"sessionID":"ses_1","id":"call_1",
+                "content":[{"type":"text","text":"total 8\nREADME.md\n"}]}}"#,
+            r#"{"type":"session.text.ended","data":{"sessionID":"ses_1",
+                "assistantMessageID":"msg_h1b","ordinal":0,"text":"All done."}}"#,
+        ];
+        for raw in late {
+            assert!(session.on_v2_event(v2_event(raw)).await, "{raw}");
+        }
+        let (after, idles, _) = drain_v2(&mut rx);
+        assert_eq!(
+            after,
+            vec![
+                "call call_1",
+                "result total 8\nREADME.md\n",
+                "The listing is short.",
+                "All done."
+            ]
+        );
+        assert_eq!(idles, 1, "the turn that ended in the gap is closed once");
+        assert!(!session.in_flight);
+    }
+
+    #[tokio::test]
+    async fn a_v2_idle_on_the_new_stream_before_the_history_read_ends_the_turn_once() {
+        let client = v2_client().await;
+        let (mut session, mut rx, _) = test_session(None);
+        session.turn_end_supported = true;
+        session.in_flight = true;
+        for raw in V2_BEFORE_DROP {
+            assert!(session.on_v2_event(v2_event(raw)).await, "{raw}");
+        }
+        assert!(session.on_resync(&client).await);
+        assert!(session.on_v2_event(v2_bare("session.execution.succeeded")).await);
+        let (_, idles, turn_ends) = drain_v2(&mut rx);
+        assert_eq!((idles, turn_ends), (1, 1));
+
+        session.in_flight = true;
+        assert!(session.on_v2_event(v2_bare("session.execution.started")).await);
+        assert!(session.on_v2_event(v2_bare("session.execution.succeeded")).await);
+        let (_, idles, turn_ends) = drain_v2(&mut rx);
+        assert_eq!((idles, turn_ends), (1, 1), "the next turn still ends");
     }
 
     #[tokio::test]

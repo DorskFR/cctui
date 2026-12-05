@@ -208,7 +208,7 @@ export default defineJourney({
 		},
 		{
 			id: 'guides',
-			route: '/settings/interface',
+			route: '/help',
 			target: 'guide[sessions-list]',
 			say: {
 				title: { en: 'Now walk it for real', fr: 'Maintenant, parcourez-la pour de vrai' },

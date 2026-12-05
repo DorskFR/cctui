@@ -1,10 +1,12 @@
-use axum::Json;
+use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use axum::{Extension, Json};
 use cctui_proto::api::admin::{ContextPackGrant, DispatchPolicy, DispatchPolicyRules};
 use cctui_proto::api::{ApiError, DispatchRequest};
 use uuid::Uuid;
 
 use crate::state::AppState;
+use cctui_server_kernel::auth::{AuthContext, Scope};
 
 async fn enforce(
     state: &AppState,
@@ -268,4 +270,180 @@ async fn a_service_user_reads_only_its_own_sessions() {
     for uid in [service, other] {
         sqlx::query("DELETE FROM users WHERE id = $1").bind(uid).execute(&pool).await.ok();
     }
+}
+
+fn ctx(uid: uuid::Uuid, scopes: &[cctui_server_kernel::auth::Scope]) -> AuthContext {
+    AuthContext {
+        user_id: uid,
+        key_id: uid,
+        machine_id: None,
+        scopes: scopes.iter().copied().collect(),
+    }
+}
+
+fn dispatcher_ctx(uid: uuid::Uuid) -> AuthContext {
+    ctx(uid, &[Scope::Read, Scope::Dispatch])
+}
+
+/// Accepts every dispatch and records the identity each payload carried.
+#[derive(Default)]
+struct IdentityStub {
+    identities: std::sync::Mutex<Vec<Option<String>>>,
+}
+
+#[async_trait::async_trait]
+impl cctui_server_dispatch::dispatchers::Dispatcher for IdentityStub {
+    fn id(&self) -> &'static str {
+        "identity-stub"
+    }
+
+    async fn dispatch(
+        &self,
+        spec: &cctui_server_dispatch::dispatchers::DispatchSpec<'_>,
+    ) -> Result<
+        cctui_server_dispatch::dispatchers::DispatchHandle,
+        cctui_server_dispatch::dispatchers::DispatchError,
+    > {
+        let identity = spec.payload.get("identity").and_then(|v| v.as_str()).map(str::to_owned);
+        self.identities.lock().unwrap().push(identity);
+        Ok(cctui_server_dispatch::dispatchers::DispatchHandle {
+            handle: format!("jobs/{}", spec.session_id),
+            namespace: None,
+            status: None,
+            queue_position: None,
+            exposure: None,
+        })
+    }
+}
+
+async fn dispatch_as(
+    state: &AppState,
+    uid: uuid::Uuid,
+    dispatcher: &str,
+    identity: &str,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let req = req(dispatcher, serde_json::json!({"prompt": "go", "identity": identity}));
+    cctui_server_dispatch::routes::dispatch::dispatch(
+        State(state.clone()),
+        Extension(dispatcher_ctx(uid)),
+        Json(req),
+    )
+    .await
+    .map(|(code, _)| code)
+    .map_err(|(code, Json(e))| (code, e.error))
+}
+
+async fn drop_users(pool: &sqlx::PgPool, uids: &[uuid::Uuid]) {
+    for uid in uids {
+        for sql in [
+            "DELETE FROM auth_keys WHERE user_id = $1",
+            "DELETE FROM machines WHERE user_id = $1",
+            "DELETE FROM dispatchers WHERE user_id = $1",
+            "DELETE FROM users WHERE id = $1",
+        ] {
+            sqlx::query(sql).bind(uid).execute(pool).await.ok();
+        }
+    }
+}
+
+/// A non-owner whose policy lists identities dispatches with a listed one
+/// and is refused any other; an empty list keeps the owner-only rule.
+#[tokio::test]
+async fn a_policy_grants_listed_identities_to_a_non_owner_and_refuses_others() {
+    let Some(pool) =
+        connect("a_policy_grants_listed_identities_to_a_non_owner_and_refuses_others").await
+    else {
+        return;
+    };
+    let stub = std::sync::Arc::new(IdentityStub::default());
+    let mut state = AppState::for_test(pool.clone());
+    state.dispatchers =
+        std::sync::Arc::new(cctui_server_dispatch::dispatchers::Registry::new().with(stub.clone()));
+    let service = seed_user(&pool, "svc-identity").await;
+
+    let (code, error) = dispatch_as(&state, service, "identity-stub", "acme").await.unwrap_err();
+    assert_eq!(code, StatusCode::FORBIDDEN, "no policy: only the owner selects");
+    assert!(error.contains("dispatcher's owner"), "{error}");
+
+    let open = DispatchPolicyRules::default();
+    cctui_server_dispatch::store::dispatch_policies::upsert(&pool, service, &open).await.unwrap();
+    let (code, error) = dispatch_as(&state, service, "identity-stub", "acme").await.unwrap_err();
+    assert_eq!(code, StatusCode::FORBIDDEN, "an empty list grants nothing");
+    assert!(error.contains("dispatcher's owner"), "{error}");
+
+    let granted = DispatchPolicyRules { identities: vec!["acme".into()], ..Default::default() };
+    cctui_server_dispatch::store::dispatch_policies::upsert(&pool, service, &granted)
+        .await
+        .unwrap();
+    assert_eq!(
+        dispatch_as(&state, service, "identity-stub", "acme").await,
+        Ok(StatusCode::ACCEPTED)
+    );
+    let (code, error) = dispatch_as(&state, service, "identity-stub", "zephyr").await.unwrap_err();
+    assert_eq!(code, StatusCode::FORBIDDEN);
+    assert!(error.contains("(identity)") && error.contains("acme"), "{error}");
+    assert_eq!(*stub.identities.lock().unwrap(), [Some("acme".to_owned())], "only acme went out");
+
+    drop_users(&pool, &[service]).await;
+}
+
+/// A non-empty list restricts the dispatcher's own owner too: the refusal
+/// lands before anything is forwarded.
+#[tokio::test]
+async fn a_policy_identity_list_restricts_the_dispatchers_owner() {
+    let Some(pool) = connect("a_policy_identity_list_restricts_the_dispatchers_owner").await else {
+        return;
+    };
+    let state = AppState::for_test(pool.clone());
+    let owner = seed_user(&pool, "owner-identity").await;
+    let name = format!("kube-{}", uuid::Uuid::new_v4());
+    seed_dispatcher(&pool, owner, &name).await;
+
+    let listed = DispatchPolicyRules { identities: vec!["acme".into()], ..Default::default() };
+    cctui_server_dispatch::store::dispatch_policies::upsert(&pool, owner, &listed).await.unwrap();
+    let (code, error) = dispatch_as(&state, owner, &name, "zephyr").await.unwrap_err();
+    assert_eq!(code, StatusCode::FORBIDDEN);
+    assert!(error.contains("(identity)") && error.contains("acme"), "{error}");
+
+    drop_users(&pool, &[owner]).await;
+}
+
+/// `PUT /admin/users/{id}/dispatch-policy` trims, dedups and stores the
+/// identity list and refuses one that is not an identity slug.
+#[tokio::test]
+async fn the_policy_route_normalizes_and_stores_identities() {
+    use cctui_server_dispatch::routes::dispatch_policy::{get_policy, set_policy};
+    let Some(pool) = connect("the_policy_route_normalizes_and_stores_identities").await else {
+        return;
+    };
+    let state = AppState::for_test(pool.clone());
+    let uid = seed_user(&pool, "svc-normalize").await;
+    let admin = || Extension(ctx(uuid::Uuid::nil(), &[Scope::Read, Scope::Admin]));
+    let rules = |ids: &[&str]| DispatchPolicyRules {
+        identities: ids.iter().map(|&s| s.to_owned()).collect(),
+        ..Default::default()
+    };
+
+    let Json(set) = set_policy(
+        State(state.clone()),
+        admin(),
+        Path(uid),
+        Json(rules(&[" zephyr ", "acme", "acme", ""])),
+    )
+    .await
+    .unwrap();
+    assert_eq!(set.rules.identities, ["acme", "zephyr"]);
+    let Json(read) = get_policy(State(state.clone()), admin(), Path(uid)).await.unwrap();
+    assert_eq!(read.unwrap().rules.identities, ["acme", "zephyr"]);
+
+    for bad in ["Acme", "acme/x", "a_b"] {
+        let err = set_policy(State(state.clone()), admin(), Path(uid), Json(rules(&[bad])))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), StatusCode::BAD_REQUEST, "{bad}");
+    }
+    let Json(kept) = get_policy(State(state.clone()), admin(), Path(uid)).await.unwrap();
+    assert_eq!(kept.unwrap().rules.identities, ["acme", "zephyr"], "a refused PUT stores nothing");
+
+    drop_users(&pool, &[uid]).await;
 }

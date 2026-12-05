@@ -77,7 +77,7 @@
 		onDetachLabel?: (id: string, labelId: string) => void | Promise<void>;
 		onUpdateLabel?: (labelId: string, patch: { name?: string; color?: string }) => Promise<Label>;
 		onDeleteLabel?: (labelId: string) => void | Promise<void>;
-		/** Staged spawn: inert body, Launch/Edit/Discard in the trailing slot. */
+		/** Staged spawn: the body opens it like Edit; Launch/Edit/Discard in the trailing slot. */
 		draft?: boolean;
 		draftLaunching?: boolean;
 		/** Drafts show their staged prompt here (no last message yet). */
@@ -173,9 +173,9 @@
 
 	function handleClick(e?: MouseEvent | KeyboardEvent) {
 		if (e?.target instanceof Element && e.target.closest('[popovertarget],[popover]')) return;
-		if (draft) return;
 		if (swipe.consumeClick()) return;
-		if (selectable) {
+		if (draft) onEdit?.(session);
+		else if (selectable) {
 			if (e?.shiftKey) window.getSelection()?.removeAllRanges();
 			onToggleSelect?.(session, e?.shiftKey === true);
 		} else onopen(session);

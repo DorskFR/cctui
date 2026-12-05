@@ -1,6 +1,17 @@
 import { describe, expect, it } from 'vitest';
 import type { ContextItem } from '@bindings/ContextItem';
-import { asAttached, asItems, asResolved, asSessionContext, newerVersion, resolveParams } from './context';
+import {
+	asAttached,
+	asGroups,
+	asItems,
+	asRevisions,
+	asResolved,
+	asSessionContext,
+	newerVersion,
+	renderedAs,
+	resolveParams,
+	writableSpec
+} from './context';
 
 describe('resolveParams', () => {
 	it('drops empty coordinates and joins sorted label ids', () => {
@@ -50,5 +61,45 @@ describe('newerVersion', () => {
 		expect(newerVersion(delivered, undefined)).toBeNull();
 		expect(newerVersion(delivered, [])).toBeNull();
 		expect(newerVersion({ ...delivered, id: 'gone' }, at(9))).toBeNull();
+	});
+});
+
+describe('renderedAs', () => {
+	it('sends the version and timestamp the card showed so a newer proposal is refused', () => {
+		const item = { id: 'i1', version: 3, updated_at: '2026-11-28T01:02:03.456789Z' } as ContextItem;
+		expect(renderedAs(item)).toEqual({ version: 3, updated_at: '2026-11-28T01:02:03.456789Z' });
+	});
+});
+
+describe('revisions and groups coercion', () => {
+	const spec = { kind: 'memory', name: 'n', title: 't', body: 'b', scope: 'user', match: { machines: [], paths: [], labels: [], adapters: [] }, tags: [], enabled: true };
+
+	it('keeps well-formed revisions, newest first', () => {
+		const rows = [
+			{ version: 1, spec, by_session: null, created_at: '2026-11-01T00:00:00Z' },
+			{ version: 3, spec, by_session: 's-1', created_at: '2026-11-03T00:00:00Z' },
+			{ version: 2 },
+			null
+		];
+		expect(asRevisions(rows).map((r) => r.version)).toEqual([3, 1]);
+		expect(asRevisions({ nope: 1 })).toEqual([]);
+	});
+
+	it('keeps groups with an id, members always a list, sorted by name', () => {
+		const groups = asGroups([
+			{ id: 'g2', name: 'Workers', machine_ids: ['box-a'] },
+			{ id: 'g1', name: 'Personal' },
+			{ name: 'no id' }
+		]);
+		expect(groups.map((g) => [g.id, g.machine_ids])).toEqual([
+			['g1', []],
+			['g2', ['box-a']]
+		]);
+		expect(asGroups(undefined)).toEqual([]);
+	});
+
+	it('never writes the server-resolved group members back', () => {
+		const out = writableSpec({ ...spec, match: { ...spec.match, groups: ['g1'], group_machines: ['box-a'] } });
+		expect(out.match).toEqual({ ...spec.match, groups: ['g1'] });
 	});
 });

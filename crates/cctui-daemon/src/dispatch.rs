@@ -572,7 +572,7 @@ mod tests {
         assert_eq!(DispatchAdapter::select("codex").unwrap(), DispatchAdapter::Codex);
         assert_eq!(DispatchAdapter::select("codex-cli").unwrap(), DispatchAdapter::Codex);
         assert_eq!(DispatchAdapter::select("opencode").unwrap(), DispatchAdapter::OpenCode);
-        for id in ["gemini", "qwen", "goose"] {
+        for id in ["gemini", "qwen", "goose", "antigravity"] {
             let DispatchAdapter::Acp(row) = DispatchAdapter::select(id).unwrap() else {
                 panic!("{id} is an ACP agent")
             };

@@ -2,6 +2,7 @@
 
 use uuid::Uuid;
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "granted", resource_type = %resource_type, resource_id = %resource_id, user_id = %grantee))]
 pub async fn granted(
     pool: &sqlx::PgPool,
     resource_type: &str,
@@ -21,6 +22,7 @@ pub async fn granted(
     Ok(row.is_some())
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "granted_action", resource_type = %resource_type, resource_id = %resource_id, user_id = %grantee))]
 pub async fn granted_action(
     pool: &sqlx::PgPool,
     resource_type: &str,

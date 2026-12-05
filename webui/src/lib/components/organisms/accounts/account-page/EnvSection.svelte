@@ -4,7 +4,7 @@
 	import { toasts } from '#lib/toast.svelte.ts';
 	import FreeFormEnvEditor from '#lib/components/organisms/FreeFormEnvEditor.svelte';
 	import { envObject } from '../account-editor.logic';
-	import { Button, Card } from '@dorsk/tsumikit';
+	import SaveBar from '#lib/components/molecules/SaveBar.svelte';
 	import { m } from '#lib/paraglide/messages.js';
 
 	let { account }: { account: OAuthAccount } = $props();
@@ -17,6 +17,12 @@
 
 	const dirty = $derived(replaceEnv || envRemove.length > 0);
 
+	function discard() {
+		envRows = [];
+		replaceEnv = false;
+		envRemove = [];
+	}
+
 	async function save() {
 		saving = true;
 		try {
@@ -25,9 +31,7 @@
 			else if (envRemove.length) body.env_remove = envRemove;
 			await actions.update(account.id, body);
 			toasts.ok(m.accounts_account_updated());
-			envRows = [];
-			replaceEnv = false;
-			envRemove = [];
+			discard();
 		} catch (e) {
 			toasts.error(errMessage(e));
 		} finally {
@@ -36,17 +40,11 @@
 	}
 </script>
 
-<Card title={m.account_section_env()} subtitle={m.account_section_env_help()}>
-	{#snippet actions()}
-		<Button size="sm" variant="primary" disabled={!dirty || saving} onclick={save}>
-			{m.common_save()}
-		</Button>
-	{/snippet}
+<FreeFormEnvEditor
+	bind:envRows
+	bind:replaceEnv
+	bind:envRemove
+	storedNames={account.env_names ?? []}
+/>
 
-	<FreeFormEnvEditor
-		bind:envRows
-		bind:replaceEnv
-		bind:envRemove
-		storedNames={account.env_names ?? []}
-	/>
-</Card>
+<SaveBar {dirty} {saving} onsave={save} ondiscard={discard} />

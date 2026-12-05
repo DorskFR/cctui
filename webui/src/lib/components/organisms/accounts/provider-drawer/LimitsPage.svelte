@@ -21,7 +21,7 @@
 	const live = $derived(new Map(windows.map((w) => [w.key, w])));
 </script>
 
-<div class="page">
+<div class="page" data-usage-group>
 	<Text as="p" tone="muted" size="sm">{m.limits_intro()}</Text>
 
 	{#each rows as row (row.key)}
@@ -50,7 +50,6 @@
 				min="0"
 				step="1"
 				size="sm"
-				mono
 				bind:value={rate.rpm}
 				placeholder={m.limits_unlimited()}
 			/>
@@ -62,7 +61,6 @@
 				min="0"
 				step="1"
 				size="sm"
-				mono
 				bind:value={rate.tpm}
 				placeholder={m.limits_unlimited()}
 			/>

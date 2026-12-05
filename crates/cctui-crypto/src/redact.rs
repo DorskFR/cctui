@@ -7,7 +7,17 @@
 //! idempotent because the `[REDACTED:...]` marker matches no anchored pattern.
 
 mod entropy;
+mod signin;
+mod stream;
+mod unredacted;
 mod user;
+
+pub use self::signin::{is_sign_in_url, is_url_char, sign_in_urls};
+pub use self::unredacted::{
+    CLOSE as UNREDACTED_CLOSE, MAX_SPAN as UNREDACTED_MAX_SPAN, OPEN as UNREDACTED_OPEN,
+};
+
+pub use self::stream::{STREAM_HOLD_MAX, split_streamed_secrets};
 
 pub use self::user::{
     MIN_ECHO_LITERAL_LEN, USER_CATEGORY, USER_PLACEHOLDER, UserLiterals, collect_user_literals,
@@ -45,6 +55,12 @@ struct Compiled {
     validate: Option<Validator>,
 }
 
+impl Compiled {
+    const fn heuristic(&self) -> bool {
+        self.builtin && self.validate.is_some()
+    }
+}
+
 /// The precompiled effective detector set (built-in defaults + enabled user
 /// patterns) plus the correlation-suffix key. Build once, reuse per event.
 pub struct CompiledPatterns {
@@ -55,13 +71,34 @@ pub struct CompiledPatterns {
     prefilter: Option<RegexSet>,
     key: Vec<u8>,
     allow: BTreeSet<String>,
+    honour_unredacted: bool,
 }
 
 impl CompiledPatterns {
     /// An empty set — redaction is disabled, [`redact_json`] is a no-op.
     #[must_use]
     pub const fn disabled() -> Self {
-        Self { patterns: Vec::new(), prefilter: None, key: Vec::new(), allow: BTreeSet::new() }
+        Self {
+            patterns: Vec::new(),
+            prefilter: None,
+            key: Vec::new(),
+            allow: BTreeSet::new(),
+            honour_unredacted: false,
+        }
+    }
+
+    /// Let `<unredacted>…</unredacted>` spans shield their body from the
+    /// heuristic detectors. Display paths only: text bound for a model
+    /// provider must never be compiled with this.
+    #[must_use]
+    pub const fn honouring_unredacted(mut self) -> Self {
+        self.honour_unredacted = true;
+        self
+    }
+
+    #[must_use]
+    pub const fn honours_unredacted(&self) -> bool {
+        self.honour_unredacted
     }
 
     /// Values the user vetted as not secret: a match equal to one is kept as is.
@@ -560,7 +597,7 @@ const BUILTINS: &[Builtin] = &[
     B {
         category: "db_url_password",
         family: "generic",
-        regex: r"[a-zA-Z][a-zA-Z0-9+.\-]*://[^:/@\s]+:([^@/\s]+)@",
+        regex: r"[a-zA-Z][a-zA-Z0-9+.\-]*://[^:/@\s]+:([^@/\s\[\]]+)@",
         group: 1,
         high_entropy: false,
     },
@@ -750,7 +787,13 @@ pub fn compile(enabled: bool, user: &[(String, String)], key: &[u8]) -> Compiled
         }
     }
     let prefilter = RegexSet::new(patterns.iter().map(|c| c.re.as_str())).ok();
-    CompiledPatterns { patterns, prefilter, key: key.to_vec(), allow: BTreeSet::new() }
+    CompiledPatterns {
+        patterns,
+        prefilter,
+        key: key.to_vec(),
+        allow: BTreeSet::new(),
+        honour_unredacted: false,
+    }
 }
 
 /// The built-in detector categories with their UI family, so the webui renders
@@ -801,9 +844,14 @@ fn apply(input: &str, c: &Compiled, patterns: &CompiledPatterns) -> (String, usi
     let mut out = String::with_capacity(input.len());
     let mut last = 0usize;
     let mut count = 0usize;
+    let shielded = if patterns.honour_unredacted && c.heuristic() {
+        unredacted::spans(input)
+    } else {
+        Vec::new()
+    };
     for caps in c.re.captures_iter(input) {
         let Some(g) = caps.get(c.group).or_else(|| caps.get(0)) else { continue };
-        if !patterns.masks(c, input, &g) {
+        if !patterns.masks(c, input, &g) || unredacted::covers(&shielded, g.start(), g.end()) {
             continue;
         }
         out.push_str(&input[last..g.start()]);
@@ -1576,6 +1624,21 @@ mod tests {
     }
 
     #[test]
+    fn corpus_second_pass_counts_no_substitutions() {
+        for (cat, input) in fixtures() {
+            let mut v = json!(input);
+            assert!(redact_json(&mut v, &p()) > 0, "{cat} did not fire");
+            assert_eq!(redact_json(&mut v, &p()), 0, "{cat} re-matches its placeholder: {v}");
+        }
+    }
+
+    #[test]
+    fn db_url_placeholder_is_not_a_password() {
+        let mut v = json!("postgres://u:[REDACTED:db_url_password]@h/db");
+        assert_eq!(redact_json(&mut v, &p()), 0);
+    }
+
+    #[test]
     fn multi_mb_field_is_fast_and_correct() {
         let mut s = "a".repeat(4 * 1024 * 1024);
         s.push_str("ghp_ABCDEFGHIJKLMNOPQRSTUVWX0123");
@@ -2063,5 +2126,76 @@ mod tests {
         for secret in [&payload[8..40], &hex_secret[8..40], "JBSWY3DP"] {
             assert!(!dumped.contains(secret), "sample leaked {secret}: {dumped}");
         }
+    }
+
+    fn shown(s: &str) -> String {
+        let mut v = json!(s);
+        redact_json(&mut v, &p().honouring_unredacted());
+        v.as_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn unredacted_marker_shields_a_heuristic_match_and_stays_in_the_text() {
+        let run = b64(&rand_bytes("unredacted", 45));
+        let text = format!("id <unredacted>{run}</unredacted> ok");
+        assert!(redact_str(&format!("id {run} ok")).contains("[REDACTED:high_entropy_base64"));
+        assert_eq!(shown(&text), text);
+    }
+
+    #[test]
+    fn known_credentials_inside_the_marker_are_still_redacted() {
+        let gitlab = gitlab_fixture();
+        let inner = [
+            "ghp_ABCDEFGHIJKLMNOPQRSTUVWX0123",
+            "sk-ant-api03-abcDEF0123456789xyz",
+            "AKIAIOSFODNN7EXAMPLE",
+            "cctui_m_ABCDEFGHIJKLMNOPQRSTUV",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJlMTIz",
+            "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----",
+            gitlab.as_str(),
+        ];
+        for secret in inner {
+            let out = shown(&format!("<unredacted>{secret}</unredacted>"));
+            assert!(out.contains("[REDACTED:"), "{secret}: {out}");
+        }
+        let custom = compile(true, &[("acme".to_owned(), r"ACME-\d{4}".to_owned())], KEY)
+            .honouring_unredacted();
+        let mut v = json!("<unredacted>ACME-1234</unredacted>");
+        redact_json(&mut v, &custom);
+        assert_eq!(v, json!("<unredacted>[REDACTED:acme]</unredacted>"));
+    }
+
+    #[test]
+    fn an_unterminated_or_oversized_marker_shields_nothing() {
+        let run = b64(&rand_bytes("unterminated", 45));
+        assert!(shown(&format!("<unredacted>{run}")).contains("[REDACTED:high_entropy_base64"));
+        let pad = "x ".repeat(UNREDACTED_MAX_SPAN / 2);
+        let big = format!("<unredacted>{pad}{run}</unredacted>");
+        assert!(shown(&big).contains("[REDACTED:high_entropy_base64"));
+    }
+
+    #[test]
+    fn the_default_compile_ignores_the_marker() {
+        let run = b64(&rand_bytes("outbound", 45));
+        let outbound = compile(true, &[], KEY);
+        assert!(!outbound.honours_unredacted());
+        let mut v = json!(format!("<unredacted>{run}</unredacted>"));
+        redact_json(&mut v, &outbound);
+        assert!(v.as_str().unwrap().contains("[REDACTED:high_entropy_base64"), "{v}");
+    }
+
+    #[test]
+    fn a_sign_in_url_keeps_its_pkce_params_but_not_its_secrets() {
+        let challenge = "Xk3vQ9pLm2RtYw8ZbNc4HdFg7JsKe1UaVo6IqTxyPz0";
+        let state = "Qm8vT2xRk9LpWn3ZcYb7HdFs4JgKe1UaVo6IqTxyPzA";
+        let url = format!(
+            "https://claude.com/cai/oauth/authorize?code=true&client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e&response_type=code&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback&scope=user%3Aprofile&code_challenge={challenge}&code_challenge_method=S256&state={state}"
+        );
+        assert_eq!(redact_str(&format!("open {url}\n")), format!("open {url}\n"));
+        let elsewhere =
+            redact_str(&format!("https://evil.example/oauth/authorize?code_challenge={challenge}"));
+        assert!(elsewhere.contains("[REDACTED:high_entropy_base64"), "{elsewhere}");
+        let leaky = redact_str(&format!("{url}&access_token=ghp_ABCDEFGHIJKLMNOPQRSTUVWX0123"));
+        assert!(!leaky.contains("ghp_ABCDEF"), "{leaky}");
     }
 }

@@ -8,7 +8,7 @@ use std::io::Read;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
@@ -102,7 +102,7 @@ pub fn install() -> Result<OwnedFd> {
 /// Send `listener` to the guard at `socket` and wait for its verdict on the
 /// hand-off. The caller's copy is closed on return either way.
 pub fn hand_off(socket: &Path, listener: OwnedFd, timeout: Duration) -> Result<()> {
-    let stream = UnixStream::connect(socket)
+    let stream = connect(socket, timeout)
         .with_context(|| format!("connecting to guard exec socket {}", socket.display()))?;
     stream.set_read_timeout(Some(timeout)).context("set_read_timeout")?;
     stream.set_write_timeout(Some(timeout)).context("set_write_timeout")?;
@@ -111,6 +111,23 @@ pub fn hand_off(socket: &Path, listener: OwnedFd, timeout: Duration) -> Result<(
     let mut reply = Vec::new();
     (&stream).take(4096).read_to_end(&mut reply).context("reading guard hand-off reply")?;
     parse_ack(&reply)
+}
+
+/// The guard's socket file exists from `bind`, before it listens: retry a
+/// refused connect until `timeout`.
+fn connect(socket: &Path, timeout: Duration) -> std::io::Result<UnixStream> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match UnixStream::connect(socket) {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::ConnectionRefused
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            other => return other,
+        }
+    }
 }
 
 /// Interpret the guard's hand-off reply: [`ACK_OK`] or a refusal reason.
@@ -281,6 +298,61 @@ mod tests {
         let (_dir, path) = fake_guard(b"refused: no policy\n");
         let err = hand_off(&path, some_fd(), Duration::from_secs(5)).unwrap_err();
         assert!(format!("{err:#}").contains("no policy"), "{err:#}");
+    }
+
+    /// A unix socket bound at `path` that does not listen yet.
+    #[allow(unsafe_code)]
+    fn bound_not_listening(path: &Path) -> OwnedFd {
+        let mut addr = libc::sockaddr_un {
+            sun_family: libc::AF_UNIX as libc::sa_family_t,
+            sun_path: [0; 108],
+        };
+        for (dst, src) in addr.sun_path.iter_mut().zip(path.as_os_str().as_encoded_bytes()) {
+            *dst = libc::c_char::from_ne_bytes([*src]);
+        }
+        // SAFETY: plain socket(2) and bind(2) on a fd we own, with `addr` alive for the call.
+        unsafe {
+            let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+            assert!(fd >= 0, "socket: {}", std::io::Error::last_os_error());
+            let len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+            let ret = libc::bind(fd, (&raw const addr).cast(), len);
+            assert_eq!(ret, 0, "bind: {}", std::io::Error::last_os_error());
+            OwnedFd::from_raw_fd(fd)
+        }
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn hand_off_waits_for_a_bound_socket_to_listen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("exec.sock");
+        let fd = bound_not_listening(&path);
+        assert_eq!(
+            UnixStream::connect(&path).unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionRefused
+        );
+        let guard = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            // SAFETY: listen(2) on a bound socket we own.
+            assert_eq!(unsafe { libc::listen(fd.as_raw_fd(), 1) }, 0);
+            let (mut conn, _) = UnixListener::from(fd).accept().unwrap();
+            let mut byte = [0u8; 1];
+            conn.read_exact(&mut byte).unwrap();
+            conn.write_all(b"ok\n").unwrap();
+        });
+        hand_off(&path, some_fd(), Duration::from_secs(5)).unwrap();
+        guard.join().unwrap();
+    }
+
+    #[test]
+    fn hand_off_gives_up_on_a_socket_that_never_listens() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("exec.sock");
+        let _fd = bound_not_listening(&path);
+        let started = Instant::now();
+        let err = hand_off(&path, some_fd(), Duration::from_millis(300)).unwrap_err();
+        assert!(started.elapsed() >= Duration::from_millis(300), "gave up early: {err:#}");
+        assert!(format!("{err:#}").contains("refused"), "{err:#}");
     }
 
     #[test]

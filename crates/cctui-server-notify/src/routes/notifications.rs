@@ -9,7 +9,8 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 pub use cctui_proto::api::notifications::{
-    NotificationActRequest, NotificationList, NotificationReadAll, NotificationTransition,
+    NotificationActRequest, NotificationClearAll, NotificationList, NotificationReadAll,
+    NotificationTransition,
 };
 
 use crate::context::NotifyContext;
@@ -88,6 +89,11 @@ pub fn page(query: &ListQuery) -> Result<Page, String> {
     Ok(Page { open_only, limit, before: query.before })
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "list", user_id = %ctx.user_id),
+)]
 pub async fn list<S: KernelContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -101,6 +107,11 @@ pub async fn list<S: KernelContext>(
     Ok(Json(NotificationList { notifications, unread, has_more }))
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "read", user_id = %ctx.user_id, notification_id = %id),
+)]
 pub async fn read<S: KernelContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -110,13 +121,18 @@ pub async fn read<S: KernelContext>(
     apply(&state, id, Edge::Read).await
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "read_all", user_id = %ctx.user_id),
+)]
 pub async fn read_all<S: KernelContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
 ) -> ApiResult<Json<NotificationReadAll>> {
     let read = store::read_all(state.pool(), ctx.user_id).await?;
     let unread = store::unread_count(state.pool(), ctx.user_id).await?;
-    Ok(Json(NotificationReadAll { read: i64::try_from(read.len()).unwrap_or(i64::MAX), unread }))
+    Ok(Json(NotificationReadAll { read: count(read.len()), unread }))
 }
 
 pub fn validate_act<'a>(
@@ -142,6 +158,11 @@ pub fn validate_act<'a>(
     Ok((action, note, channel))
 }
 
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "act", user_id = %ctx.user_id, notification_id = %id),
+)]
 pub async fn act<S: NotifyContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -161,6 +182,11 @@ pub struct DismissQuery {
 }
 
 /// A notice a run still waits on needs `?confirm=true`, and then expires so the run hears.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "dismiss", user_id = %ctx.user_id, notification_id = %id),
+)]
 pub async fn dismiss<S: NotifyContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -182,6 +208,39 @@ pub async fn dismiss<S: NotifyContext>(
         dismiss_failed_dispatch(&state, &ctx, &out.notification).await;
     }
     Ok(out)
+}
+
+fn count(n: usize) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
+}
+
+/// Notices a run waits on are kept unless `confirm=true`, which expires them.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "clear_all", user_id = %ctx.user_id),
+)]
+pub async fn clear_all<S: NotifyContext>(
+    State(state): State<S>,
+    Extension(ctx): Extension<AuthContext>,
+    Query(query): Query<DismissQuery>,
+) -> ApiResult<Json<NotificationClearAll>> {
+    let out = store::clear_all(state.pool(), ctx.user_id).await?;
+    for n in &out.cleared {
+        dismiss_failed_dispatch(&state, &ctx, n).await;
+    }
+    let mut cleared = out.cleared.len();
+    let mut kept = 0;
+    for id in out.awaiting {
+        let expired = if query.confirm { decide(&state, id, Edge::Expire).await? } else { None };
+        if expired.is_some_and(|t| t.applied) {
+            cleared += 1;
+        } else {
+            kept += 1;
+        }
+    }
+    let unread = store::unread_count(state.pool(), ctx.user_id).await?;
+    Ok(Json(NotificationClearAll { cleared: count(cleared), kept: count(kept), unread }))
 }
 
 /// A dismissed dispatch notice dismisses its failure record too.
@@ -225,6 +284,7 @@ async fn token_transition(
 }
 
 /// A burnt or expired token answers with the notice as it stands, not an error.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "act_with_token"))]
 pub async fn act_with_token<S: NotifyContext>(
     State(state): State<S>,
     PeerAddr(peer): PeerAddr,
@@ -249,6 +309,7 @@ fn unknown_link(html: bool) -> ApiResult<Response> {
 }
 
 /// Never mutates: link previews and mail scanners fetch it.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "confirm_page"))]
 pub async fn confirm_page<S: KernelContext>(
     State(state): State<S>,
     Path(token): Path<String>,

@@ -7,16 +7,13 @@
 
 	// Σ ↑ ↓ ⚡ $ · model · effort · adapter logo. As the container tightens the
 	// model sheds its effort, then its version ("opus"), then all but two letters
-	// ("Op."); at the last step the adapter logo goes too. The chip's tooltip
-	// carries the full id at every step.
+	// ("Op."); at the last step the adapter logo goes too. The title carries the
+	// full id at every step.
 	let {
 		view,
-		compact = false,
 		spread = false
 	}: {
 		view: SessionView;
-		/** Σ + $ only (the compact row). */
-		compact?: boolean;
 		/** Push the model and logo to the far end of the line. */
 		spread?: boolean;
 	} = $props();
@@ -28,7 +25,7 @@
 </script>
 
 {#if !view.draft}
-	<TokenUsage usage={s.token_usage} cold={s.cache_cold} sum={view.rollup ? view.rollup.tokens : null} {compact} />
+	<TokenUsage usage={s.token_usage} cold={s.cache_cold} sum={view.rollup ? view.rollup.tokens : null} />
 {/if}
 {#if spread}<span class="gap"></span>{/if}
 {#if s.model}
@@ -36,7 +33,7 @@
 		<Text tone="muted" size="xs" style="white-space:nowrap">
 			<span class="full">{modelShort(s.model)}</span><span class="fam">{modelFamily(s.model)}</span
 			><span class="abbr">{modelAbbrev(s.model)}</span
-			>{#if s.effort}<span class="effort"> · {s.effort}</span>{/if}
+			>{#if s.effort}<span class="effort">{` · ${s.effort}`}</span>{/if}
 		</Text>
 	</span>
 {/if}

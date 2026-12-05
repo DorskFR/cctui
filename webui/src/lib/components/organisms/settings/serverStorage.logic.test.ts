@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import type { StorageLifecycleRules } from '@bindings/StorageLifecycleRules';
-import { canSave, draftFrom, draftValid, enablesAnything, fmtBytes, rulesFrom, rulesKey } from './serverStorage.logic';
+import {
+	asStorageOverview,
+	canSave,
+	draftFrom, draftValid, enablesAnything, fmtBytes, rulesFrom, rulesKey
+} from './serverStorage.logic';
 
 const none: StorageLifecycleRules = { trim: null, drop: null };
 
@@ -62,4 +66,26 @@ describe('canSave', () => {
 		const saved = rulesFrom(on);
 		expect(canSave(on, saved, rulesKey(saved))).toBe(false);
 	});
+});
+
+describe('asStorageOverview', () => {
+	const real = {
+		database_bytes: 1,
+		tables: [],
+		images: { blobs: 0, image_bytes: 0, table_bytes: 0 },
+		sample: null,
+		sample_error: null,
+		lifecycle: { rules: none, last_run: null, bytes_freed_total: 0 }
+	};
+
+	it('passes a real overview through', () => {
+		expect(asStorageOverview(real)).toBe(real);
+	});
+
+	it.each([[[]], [{}], [null], ['<html>'], [{ ...real, images: null }], [{ ...real, lifecycle: {} }]])(
+		'rejects %j',
+		(body) => {
+			expect(asStorageOverview(body)).toBeNull();
+		}
+	);
 });

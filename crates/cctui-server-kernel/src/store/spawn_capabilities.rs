@@ -1,6 +1,7 @@
 use cctui_proto::api::SpawnCapability;
 use sqlx::PgExecutor;
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "upsert", session_id = %session_id))]
 pub async fn upsert(
     exec: impl PgExecutor<'_>,
     session_id: &str,
@@ -16,6 +17,7 @@ pub async fn upsert(
     Ok(())
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "get", session_id = %session_id))]
 pub async fn get(
     exec: impl PgExecutor<'_>,
     session_id: &str,
@@ -31,6 +33,7 @@ pub async fn get(
 
 /// Re-key a capability from the spawn key onto the id the harness registered
 /// under, mirroring the token rebind so a rebound session keeps its capability.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "rebind", session_id = %session_id))]
 pub async fn rebind(
     exec: impl PgExecutor<'_>,
     spawn_key: &str,
@@ -47,6 +50,7 @@ pub async fn rebind(
     Ok(())
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "delete", session_id = %session_id))]
 pub async fn delete(exec: impl PgExecutor<'_>, session_id: &str) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM session_spawn_capabilities WHERE session_id = $1")
         .bind(session_id)

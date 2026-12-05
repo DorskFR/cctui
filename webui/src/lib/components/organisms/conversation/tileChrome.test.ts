@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { MIN_PANE_CHROME, MIN_PANE_HEIGHT } from '#lib/tiles.ts';
 import header from './DrawerHeader.svelte?raw';
+import menu from './DrawerMenu.svelte?raw';
 import composer from './ConversationComposer.svelte?raw';
 import pane from '../ConversationPane.svelte?raw';
 
@@ -8,21 +9,22 @@ const markup = header.slice(header.indexOf('</script>'));
 
 describe('a tile wears one row of header chrome', () => {
 	it('is the pane that asks for it, drawer untouched', () => {
-		expect(pane).toContain("compact={chrome === 'tile'}");
+		expect(pane).toContain("const tile = $derived(chrome === 'tile');");
+		expect(pane).toContain('compact={tile}');
 		expect(header).toContain('compact = false');
 		expect(composer).toContain('compact = false');
 	});
 
-	it('drops the meta row and the label strip', () => {
+	it('drops the subtitle and the provider pill', () => {
 		expect(markup).toMatch(/\{#if !compact\}\s*<HeaderMeta/);
-		expect(markup).toContain('{#if showLabels && session.labels.length > 0 && !compact}');
+		expect(markup).toMatch(/\{#if !compact\}\s*<HeaderSubtitle/);
 	});
 
 	it('puts interrupt and archive behind the ⋯ menu instead of the bar', () => {
-		expect(markup).toContain('{#if !archived && !compact}');
-		const start = header.indexOf('const overflowItems');
-		const items = header.slice(start, header.indexOf(']);', start));
-		expect(items).toContain('...(compact && !archived');
+		expect(header).toContain('{#if !archived && !compact}');
+		const start = menu.indexOf('const overflowItems');
+		const items = menu.slice(start, menu.indexOf(']);', start));
+		expect(items).toContain("...(!archived\n\t\t\t\t? [\n\t\t\t\t\t\t{\n\t\t\t\t\t\t\tlabel: m.drawer_interrupt_label()");
 		expect(items).toContain("icon: 'stop' as const");
 		expect(items).toContain("icon: 'archive' as const");
 	});
@@ -32,15 +34,17 @@ describe('a tile wears one row of header chrome', () => {
 	});
 
 	it('drops the Assistant/User/Tools filter bar', () => {
-		expect(pane).toContain("{#if chrome !== 'tile'}");
-		const gated = pane.slice(pane.indexOf("{#if chrome !== 'tile'}"));
+		expect(pane).toContain('{#if !tile}');
+		const gated = pane.slice(pane.indexOf('{#if !tile}'));
 		expect(gated.slice(0, gated.indexOf('{/if}'))).toContain('<DrawerToolbar');
 	});
 });
 
 describe('a tile composer is one line until focused', () => {
-	it('folds only in a tile, and unfolds on focus', () => {
-		expect(composer).toContain('const folded = $derived(compact && !focused)');
+	it('folds only in a tile, and unfolds on focus or while voice runs', () => {
+		expect(composer).toContain(
+			'const folded = $derived.by(() => compact && !focused && !voiceLive && !dictation.active);'
+		);
 		expect(composer).toContain('onfocusin={() => (focused = true)}');
 		expect(composer).toContain('onfocusout={() => (focused = false)}');
 	});

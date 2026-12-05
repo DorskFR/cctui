@@ -6,7 +6,7 @@ import { feedbackConfig } from './config';
 const envelope = { v: 1, id: 'report-1', kind: 'feedback', comment: 'hello' } as unknown as Envelope;
 
 function receiver(status: number) {
-	const fetcher = vi.fn(async (_url: string, _init: RequestInit) => ({ ok: status < 300, status }));
+	const fetcher = vi.fn(async (_url: string, _init: RequestInit) => ({ ok: status < 300, status, headers: new Headers() }));
 	vi.stubGlobal('fetch', fetcher);
 	return fetcher;
 }

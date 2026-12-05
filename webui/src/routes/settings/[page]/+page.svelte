@@ -24,6 +24,7 @@
 		type SettingsPage
 	} from '#lib/components/organisms/settings/settings.logic.ts';
 	import { sectionTitle } from '#lib/components/organisms/settings/sectionTitles.ts';
+	import { latestSave, serverSave } from '#lib/components/organisms/settings/serverSave.svelte.ts';
 	import { settings } from '#lib/settings.svelte.ts';
 	import { useMe } from '#lib/queries/index.ts';
 	import { hasFeature } from '#lib/features.svelte.ts';
@@ -41,11 +42,14 @@
 	});
 
 	const PAGE_NAV: Record<SettingsPage, { icon: TocEntry['icon']; label: () => string }> = {
-		interface: { icon: 'palette', label: () => m.settings_nav_interface() },
+		appearance: { icon: 'palette', label: () => m.settings_row_nav_appearance() },
+		layout: { icon: 'layout-grid', label: () => m.settings_row_nav_layout() },
 		accounts: { icon: 'key-round', label: () => m.settings_nav_accounts() },
 		sessions: { icon: 'list', label: () => m.settings_nav_sessions() },
+		privacy: { icon: 'lock', label: () => m.settings_sheet_page_privacy() },
 		notifications: { icon: 'bell', label: () => m.settings_nav_notifications_voice() },
 		plugins: { icon: 'grid', label: () => m.settings_nav_plugins() },
+		about: { icon: 'info', label: () => m.settings_row_nav_about() },
 		instance: { icon: 'settings', label: () => m.settings_nav_instance() }
 	};
 	const entries = $derived<TocEntry[]>(
@@ -86,21 +90,36 @@
 		return () => clearTimeout(timer);
 	});
 
-	// "Saved just now" for a short while after the server acknowledged the PUT,
+	// "Saved just now" for a short while after the server acknowledged a write,
 	// then plain "Saved"; "Saving…" while a write is debounced or in flight.
+	// Covers the per-user blob and the auto-saved instance settings alike.
 	let now = $state(Date.now());
 	$effect(() => {
 		const t = setInterval(() => (now = Date.now()), 5_000);
 		return () => clearInterval(t);
 	});
+	// The per-user store keeps no change time of its own: stamp one whenever
+	// its status, success time or error moves.
+	const userAt = $derived.by(() => {
+		void settings.saveStatus;
+		void settings.savedAt;
+		void settings.saveError;
+		return Date.now();
+	});
+	const save = $derived(
+		latestSave(
+			{ status: settings.saveStatus, savedAt: settings.savedAt, error: settings.saveError, at: userAt },
+			serverSave
+		)
+	);
 	const saveLabel = $derived.by(() => {
-		switch (settings.saveStatus) {
+		switch (save.status) {
 			case 'pending':
 				return m.settings_saving();
 			case 'error':
-				return settings.saveError ?? m.settings_save_failed();
+				return save.error ?? m.settings_save_failed();
 			case 'saved':
-				return settings.savedAt && now - settings.savedAt < 15_000
+				return save.savedAt && now - save.savedAt < 15_000
 					? m.settings_saved_now()
 					: m.settings_saved();
 			default:
@@ -130,15 +149,15 @@
 
 		<main class="main">
 			{#if saveLabel}
-				<span class="saved" class:ok={settings.saveStatus === 'saved'} aria-live="polite">
-					{#if settings.saveStatus === 'saved'}
+				<span class="saved" class:ok={save.status === 'saved'} aria-live="polite">
+					{#if save.status === 'saved'}
 						<Icon name="check" size={14} />
-					{:else if settings.saveStatus === 'pending'}
+					{:else if save.status === 'pending'}
 						<Icon name="loader" size={14} spin />
 					{:else}
 						<Icon name="alert-circle" size={14} />
 					{/if}
-					<Text size="xs" tone={settings.saveStatus === 'error' ? 'danger' : 'faint'}>{saveLabel}</Text>
+					<Text size="xs" tone={save.status === 'error' ? 'danger' : 'faint'}>{saveLabel}</Text>
 				</span>
 			{/if}
 
@@ -173,6 +192,7 @@
 		align-items: start;
 	}
 	.side {
+		align-self: stretch;
 		display: flex;
 		flex-direction: column;
 		gap: var(--sp-3);

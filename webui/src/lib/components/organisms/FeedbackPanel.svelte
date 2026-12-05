@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { feedbackConfig } from '#lib/config.ts';
 	import { feedbackContext, feedbackLabels } from '#lib/feedback.ts';
+	import { getLocale } from '#lib/paraglide/runtime.js';
 
 	let {
 		serverVersion,
@@ -25,7 +26,7 @@
 					endpoint={config.endpoint}
 					projectKey={config.projectKey}
 					launcher={{ form: 'edge', side: 'right', align: 'end' }}
-					{labels}
+					labels={{ ...(getLocale() === 'fr' ? mod.LABELS_FR : mod.LABELS), ...labels }}
 					context={() => feedbackContext(serverVersion(), route())}
 				/>
 			</div>

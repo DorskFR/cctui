@@ -77,6 +77,15 @@ pub struct NotificationReadAll {
     pub unread: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct NotificationClearAll {
+    pub cleared: i64,
+    /// Notices a run still waits on, left in the list without `confirm=true`.
+    pub kept: i64,
+    pub unread: i64,
+}
+
 /// Per-user settings under `user_settings.data.notifications`. Stored sparse: a channel or
 /// a `routes` cell left out takes the server default.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

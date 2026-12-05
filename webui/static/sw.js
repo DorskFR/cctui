@@ -1,5 +1,15 @@
 const FALLBACK_TITLE = 'cctui';
 const RESOLVED_TITLE = 'Resolved';
+const SHELL_PREFIX = 'cctui-shell-';
+const SHELL_PATH = '/_app/immutable/';
+const VERSION_URL = '/_app/version.json';
+const SHARE_PATH = '/share';
+const SHARE_CACHE = 'cctui-share';
+const SHARE_STASH = '/__share/';
+const SHARE_FIELDS = ['title', 'text', 'url'];
+
+let shellName = null;
+let syncing = null;
 
 // WebKit revokes a subscription whose pushes show nothing, so a retract there
 // leaves a quiet "resolved" line in place of the closed notice.
@@ -57,8 +67,106 @@ async function focusOrOpen(raw) {
 	return self.clients.openWindow(url);
 }
 
+function isShellAsset(request) {
+	if (request.method !== 'GET') return false;
+	const url = new URL(request.url);
+	return url.origin === self.location.origin && url.pathname.startsWith(SHELL_PATH);
+}
+
+async function adoptVersion(version) {
+	shellName = SHELL_PREFIX + version;
+	const names = await caches.keys();
+	const stale = names.filter((n) => n.startsWith(SHELL_PREFIX) && n !== shellName);
+	await Promise.all(stale.map((n) => caches.delete(n)));
+}
+
+async function syncVersion() {
+	try {
+		const res = await fetch(VERSION_URL, { cache: 'no-store' });
+		const body = res.ok ? await res.json() : null;
+		if (body && typeof body.version === 'string') await adoptVersion(body.version);
+	} catch {
+		/* offline: keep serving the cache we have */
+	}
+}
+
+function startSync() {
+	syncing = syncVersion().finally(() => {
+		syncing = null;
+	});
+	return syncing;
+}
+
+async function currentShell() {
+	if (syncing) await syncing;
+	if (shellName) return shellName;
+	const names = (await caches.keys()).filter((n) => n.startsWith(SHELL_PREFIX));
+	return names.length === 1 ? names[0] : null;
+}
+
+async function fromShell(request) {
+	const name = await currentShell();
+	if (!name) return fetch(request);
+	const cache = await caches.open(name);
+	const hit = await cache.match(request);
+	if (hit) return hit;
+	const res = await fetch(request);
+	if (res.status === 200) await cache.put(request, res.clone()).catch(() => {});
+	return res;
+}
+
+function isShare(request) {
+	if (request.method !== 'POST') return false;
+	const url = new URL(request.url);
+	return url.origin === self.location.origin && url.pathname === SHARE_PATH;
+}
+
+async function receiveShare(request) {
+	const target = new URL(SHARE_PATH, self.location.origin);
+	let form = null;
+	try {
+		form = await request.formData();
+	} catch {
+		return Response.redirect(target.href, 303);
+	}
+	for (const key of SHARE_FIELDS) {
+		const v = form.get(key);
+		if (typeof v === 'string' && v.trim()) target.searchParams.set(key, v);
+	}
+	const files = form.getAll('files').filter((f) => typeof f !== 'string' && f.size > 0);
+	if (files.length) {
+		const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+		await caches.delete(SHARE_CACHE);
+		const cache = await caches.open(SHARE_CACHE);
+		await Promise.all(
+			files.map((f, i) =>
+				cache.put(
+					new URL(`${SHARE_STASH}${id}/${i}`, self.location.origin).href,
+					new Response(f, {
+						headers: {
+							'content-type': f.type || 'application/octet-stream',
+							'x-share-name': encodeURIComponent(f.name || `shared-${i + 1}`)
+						}
+					})
+				)
+			)
+		);
+		target.searchParams.set('files', id);
+	}
+	return Response.redirect(target.href, 303);
+}
+
 self.addEventListener('install', () => self.skipWaiting());
-self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()));
+self.addEventListener('activate', (event) =>
+	event.waitUntil(Promise.all([self.clients.claim(), startSync()]))
+);
+
+self.addEventListener('fetch', (event) => {
+	const { request } = event;
+	if (isShare(request)) event.respondWith(receiveShare(request));
+	else if (request.mode === 'navigate') event.waitUntil(startSync());
+	else if (isShellAsset(request)) event.respondWith(fromShell(request));
+});
 
 self.addEventListener('push', (event) => {
 	const msg = parse(event);

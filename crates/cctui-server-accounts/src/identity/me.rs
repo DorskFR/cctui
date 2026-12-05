@@ -13,6 +13,7 @@ use super::IdentityContext;
 use cctui_server_kernel::auth::{AuthContext, token_preview};
 use cctui_server_kernel::error::AppError;
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "me", user_id = %ctx.user_id))]
 pub async fn me<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -59,6 +60,7 @@ pub async fn me<S: IdentityContext>(
 ///
 /// A machine key is refused: the daemon's credential is not a session a human
 /// may end from a client, and the env admin token has no row to revoke.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "revoke_current_key", user_id = %ctx.user_id))]
 pub async fn revoke_current_key<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -98,6 +100,7 @@ pub async fn revoke_current_key<S: IdentityContext>(
 /// All three are needed: `resolve` falls back from `auth_keys` to the legacy
 /// tables, so revoking only the first leaves the credential working with the
 /// owner's full ceiling.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "revoke_by_hash"))]
 pub async fn revoke_by_hash(pool: &sqlx::PgPool, hash: &str) -> Result<u64, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let keys = sqlx::query(

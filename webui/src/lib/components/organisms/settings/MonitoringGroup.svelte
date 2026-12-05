@@ -1,8 +1,8 @@
 <script lang="ts">
-	// One checkbox per machine with a daemon: a ticked machine gets a CPU /
+	// One switch per machine with a daemon: a machine switched on gets a CPU /
 	// memory / disk gauge in the header strip (ResourceBattery). Same query as
 	// the strip, so the figures shown here are the live ones.
-	import { Checkbox, Text } from '@dorsk/tsumikit';
+	import { Switch, Text } from '@dorsk/tsumikit';
 	import SettingGroup from '#lib/components/molecules/SettingGroup.svelte';
 	import SettingRow from '#lib/components/molecules/SettingRow.svelte';
 	import { useMachineResources } from '#lib/queries/index.ts';
@@ -24,64 +24,35 @@
 </script>
 
 <SettingGroup title={m.settings_monitoring_title()}>
-	<SettingRow
-		label={m.settings_monitoring_machines_label()}
-		help={m.settings_monitoring_machines_help()}
-		wide
-		selfLabelled
-	>
-		{#if q.isPending}
-			<Text size="sm" tone="faint">{m.settings_monitoring_loading()}</Text>
-		{:else if q.isError}
-			<Text size="sm" tone="danger">{m.settings_monitoring_error()}</Text>
-		{:else if rows.length === 0}
-			<Text size="sm" tone="faint">{m.settings_monitoring_empty()}</Text>
-		{:else}
-			<ul class="list">
-				{#each rows as r (r.machine_id)}
-					<li class="item" data-setting-row>
-						<Checkbox
-							label={machineLabel(r)}
-							checked={pinned.includes(r.machine_id)}
-							onchange={(e) =>
-								settings.setMonitoredMachine(
-									r.machine_id,
-									(e.currentTarget as HTMLInputElement).checked
-								)}
-						/>
-						<span class="meta">
-							<Text size="xs" tone="faint" variant="code">{r.name}</Text>
-							<Text size="xs" tone={r.liveness === 'online' ? 'faint' : 'danger'}
-								>{r.liveness}</Text
-							>
-							<Text size="xs" tone="faint">{summary(r)}</Text>
-						</span>
-					</li>
-				{/each}
-			</ul>
-		{/if}
-	</SettingRow>
+	{#if q.isPending || q.isError || rows.length === 0}
+		<SettingRow label={m.settings_monitoring_machines_label()} help={m.settings_monitoring_machines_help()} selfLabelled>
+			{#if q.isPending}
+				<Text size="sm" tone="faint">{m.settings_monitoring_loading()}</Text>
+			{:else if q.isError}
+				<Text size="sm" tone="danger">{m.settings_monitoring_error()}</Text>
+			{:else}
+				<Text size="sm" tone="faint">{m.settings_monitoring_empty()}</Text>
+			{/if}
+		</SettingRow>
+	{:else}
+		{#each rows as r (r.machine_id)}
+			{#snippet meta()}
+				<span class:offline={r.liveness !== 'online'}>{r.liveness}</span> · {summary(r)}
+			{/snippet}
+			<SettingRow label={machineLabel(r)} helpSlot={meta} info={m.settings_monitoring_machines_help()}>
+				<Switch
+					label={m.settings_row_monitor_machine({ machine: machineLabel(r) })}
+					bind:checked={
+						() => pinned.includes(r.machine_id), (on) => settings.setMonitoredMachine(r.machine_id, on)
+					}
+				/>
+			</SettingRow>
+		{/each}
+	{/if}
 </SettingGroup>
 
 <style>
-	.list {
-		list-style: none;
-		margin: 0;
-		padding: 0;
-		display: flex;
-		flex-direction: column;
-		gap: var(--sp-2);
-	}
-	.item {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: center;
-		gap: var(--sp-1) var(--sp-3);
-	}
-	.meta {
-		display: inline-flex;
-		flex-wrap: wrap;
-		gap: var(--sp-2);
-		padding-left: var(--sp-4);
+	.offline {
+		color: var(--danger);
 	}
 </style>

@@ -17,8 +17,14 @@
 	$effect(() => {
 		void loadCctuiverseConfig();
 	});
+	let dictating = $state(false);
+	const promptTools = $derived(hasFeature('voice') ? dictation : undefined);
 	const hasInvite = $derived(hasFeature('federation') && findInvite(sf.form.prompt) !== null);
 </script>
+
+{#snippet dictation()}
+	<SpawnDictation {sf} bind:active={dictating} />
+{/snippet}
 
 {#if sf.target === 'dispatch'}
 	{#if hasInvite}
@@ -29,10 +35,9 @@
 		dispatcherIds={sf.dispatcherIds}
 		accounts={sf.allAccounts}
 		onsubmit={sf.submit}
+		{promptTools}
+		promptToolsWide={dictating}
 	/>
-	{#if hasFeature('voice')}
-		<SpawnDictation {sf} />
-	{/if}
 {:else}
 	<MachineFields
 		bind:form={sf.form}
@@ -43,10 +48,9 @@
 		bind:promptEl={sf.promptEl}
 		cwdCheck={sf.cwdCheck}
 		machineName={sf.machineName}
+		{promptTools}
+		promptToolsWide={dictating}
 	/>
-	{#if hasFeature('voice')}
-		<SpawnDictation {sf} />
-	{/if}
 	{#if hasInvite && !cctuiverseConfig.enabled}
 		<Callout tone="warn" style="flex-basis:100%">{m.cctuiverse_disabled_invite()}</Callout>
 	{:else if hasInvite}

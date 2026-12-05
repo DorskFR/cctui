@@ -14,12 +14,14 @@ vi.mock('#lib/queries/index.ts', () => ({
 	useSettingsCatalog: () => ({ data: undefined, error: null }),
 	useUsageProbes: () => ({})
 }));
+vi.mock('$app/navigation', () => ({ beforeNavigate: vi.fn(), goto: vi.fn() }));
 vi.mock('#lib/paraglide/messages.js', async (importOriginal) => {
 	const real = (await importOriginal<{ m: Record<string, unknown> }>()).m;
 	return { m: new Proxy(real, { get: (t, k: string) => t[k] ?? (() => k) }) };
 });
 
 import ProviderSettingsSection from './ProviderSettingsSection.svelte';
+import { m } from '#lib/paraglide/messages.js';
 
 const prov = (id: string, provider: string): AccountProvider =>
 	({
@@ -45,14 +47,14 @@ afterEach(() => {
 });
 
 function render(props: Record<string, unknown>) {
-	const onselect = vi.fn();
+	const onpage = vi.fn();
 	const onmoved = vi.fn();
 	comp = mount(ProviderSettingsSection, {
 		target: document.body,
-		props: { account, providers: [claude, codex], selected: claude, onselect, onmoved, ...props }
+		props: { account, selected: claude, owned: true, onpage, onmoved, ...props }
 	});
 	flushSync();
-	return { onselect, onmoved };
+	return { onpage, onmoved };
 }
 
 const tabs = () => [...document.querySelectorAll<HTMLElement>('[role="tab"]')];
@@ -61,24 +63,43 @@ const button = (label: string) =>
 const activeNav = () =>
 	[...document.querySelectorAll('[aria-current="page"], .active')].map((e) => e.textContent?.trim());
 
+function fill(label: string, value: string) {
+	const input = [...document.querySelectorAll<HTMLInputElement>(`input[aria-label="${label}"]`)].at(-1);
+	if (!input) throw new Error(`no input ${label}`);
+	input.value = value;
+	input.dispatchEvent(new Event('input', { bubbles: true }));
+	flushSync();
+}
+
+function addAlias() {
+	button(m.accounts_add_alias()).click();
+	flushSync();
+	fill(m.a11y_alias_name(), 'fast');
+	fill(m.a11y_alias_model(), 'model-a');
+}
+
+const saveBar = () => document.querySelector('[data-journey="save-bar"]');
+
 describe('ProviderSettingsSection', () => {
 	it('renders the settings inline on the account page, not in a dialog', () => {
 		render({});
-		expect(document.getElementById('provider-settings')).not.toBeNull();
-		expect(document.querySelector('dialog')).toBeNull();
+		const section = document.getElementById('provider-settings');
+		expect(section).not.toBeNull();
+		expect(section?.closest('dialog')).toBeNull();
+		expect(document.querySelector('dialog[open]')).toBeNull();
 	});
 
-	it('offers one tab per editable provider and selects through onselect', () => {
-		const { onselect } = render({});
-		expect(tabs()).toHaveLength(2);
-		tabs()[1].click();
-		flushSync();
-		expect(onselect).toHaveBeenCalledWith(codex);
-	});
-
-	it('shows no tabs when the account has a single editable provider', () => {
-		render({ providers: [claude] });
+	it('offers no switch to the other provider of the account', () => {
+		render({});
 		expect(tabs()).toHaveLength(0);
+		expect(document.body.textContent).not.toContain('Codex');
+	});
+
+	it('reports the picked section so the page can put it in the URL', () => {
+		const { onpage } = render({});
+		[...document.querySelectorAll('button')].find((b) => b.textContent?.includes('Aliases'))?.click();
+		flushSync();
+		expect(onpage).toHaveBeenCalledWith('aliases');
 	});
 
 	it('opens on Limits by default', () => {
@@ -93,12 +114,49 @@ describe('ProviderSettingsSection', () => {
 		expect(activeNav().some((t) => t?.includes('Limits'))).toBe(false);
 	});
 
+	it('shows no save bar until a setting changes, then counts the changes', () => {
+		render({ initialPage: 'aliases' });
+		expect(saveBar()).toBeNull();
+		addAlias();
+		expect(saveBar()?.textContent).toContain('1');
+	});
+
+	it('discard drops the edits and hides the save bar', () => {
+		render({ initialPage: 'aliases' });
+		addAlias();
+		button('Discard').click();
+		flushSync();
+		expect(saveBar()).toBeNull();
+	});
+
 	it('saving keeps the page open instead of navigating away', async () => {
-		const { onmoved } = render({});
+		const { onmoved } = render({ initialPage: 'aliases' });
+		addAlias();
 		button('Save').click();
 		await vi.waitFor(() => expect(actions.updateProvider).toHaveBeenCalledOnce());
 		expect(actions.updateProvider.mock.calls[0].slice(0, 2)).toEqual(['a1', 'p1']);
 		expect(onmoved).not.toHaveBeenCalled();
 		expect(document.getElementById('provider-settings')).not.toBeNull();
+	});
+});
+
+describe('ProviderSettingsSection ownership', () => {
+	const onremove = () => Promise.resolve();
+	const saveButton = () => [...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Save');
+	const readonlyNote = () => document.querySelector('[data-journey="provider-settings-readonly"]');
+
+	it('gives the owner the settings editor and the remove action', () => {
+		render({ onremove, initialPage: 'aliases' });
+		expect(button(m.accounts_add_alias())).toBeDefined();
+		expect(document.querySelector('[data-journey="provider-danger"]')).not.toBeNull();
+		expect(readonlyNote()).toBeNull();
+	});
+
+	it('shows a non-owner read-only settings with no save or remove action', () => {
+		render({ owned: false, onremove });
+		expect(saveButton()).toBeUndefined();
+		expect(document.querySelector('[data-journey="provider-danger"]')).toBeNull();
+		expect(readonlyNote()).not.toBeNull();
+		expect(actions.updateProvider).not.toHaveBeenCalled();
 	});
 });

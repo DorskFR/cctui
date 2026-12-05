@@ -36,6 +36,7 @@ mod followup {
 mod followup_op {
     pub use cctui_server_sessions::followup_op::*;
 
+    mod queued_tests;
     mod tests;
 }
 
@@ -306,6 +307,7 @@ mod routes {
 
         use cctui_server_kernel::sessions_types::ArchiveOutcome;
 
+        mod archive_pin_tests;
         mod switch_account_tests;
         mod tests;
     }
@@ -343,6 +345,7 @@ mod routes {
         mod launch_gate_tests;
         mod missing_cwd_tests;
         mod queue_tests;
+        mod sharing_tests;
         mod spawn_share_tests;
         mod tests;
     }

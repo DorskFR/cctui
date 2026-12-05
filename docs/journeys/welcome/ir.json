@@ -330,7 +330,7 @@
 			},
 			"guide": "next",
 			"timeout": 10000,
-			"route": "/settings/interface",
+			"route": "/help",
 			"target": "guide[sessions-list]",
 			"say": {
 				"title": {

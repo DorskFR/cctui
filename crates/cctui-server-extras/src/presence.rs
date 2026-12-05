@@ -64,6 +64,16 @@ impl PodIdentity {
         Self { pod, ip, owned: DashMap::new(), withdrawn: AtomicBool::new(false) }
     }
 
+    /// Pass `entity_id`'s row from connection `from` to `to`, if `from` still
+    /// owns it, so the row goes with whichever connection closes last.
+    pub fn hand_off(&self, kind: Kind, entity_id: Uuid, from: Uuid, to: Uuid) -> bool {
+        self.owned
+            .get_mut(&(kind, entity_id))
+            .filter(|owner| **owner == from)
+            .map(|mut owner| *owner = to)
+            .is_some()
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn for_test(pod: &str, ip: &str) -> Self {
@@ -82,17 +92,20 @@ impl PodIdentity {
 /// cross-pod reconnect the newest connection wins, exactly like the in-memory
 /// registries. No-op without a pod IP. Best-effort — a presence write failure
 /// must never break the WS itself.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "register", kind = ?kind, entity_id = %entity_id))]
 pub async fn register(state: &impl ExtrasContext, kind: Kind, entity_id: Uuid) {
     register_conn(state, kind, entity_id, Uuid::nil()).await;
 }
 
 /// [`register`] on behalf of connection `conn`, which alone may unregister it.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "register_conn", kind = ?kind, entity_id = %entity_id))]
 pub async fn register_conn(state: &impl ExtrasContext, kind: Kind, entity_id: Uuid, conn: Uuid) {
     let Some(ip) = state.presence().ip.as_deref() else { return };
     state.presence().owned.insert((kind, entity_id), conn);
     upsert(state, kind, entity_id, ip).await;
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "upsert", kind = ?kind, entity_id = %entity_id))]
 async fn upsert(state: &impl ExtrasContext, kind: Kind, entity_id: Uuid, ip: &str) {
     if let Err(err) = sqlx::query(
         "INSERT INTO ws_presence (kind, entity_id, pod, pod_ip, connected_at, heartbeat_at) \
@@ -118,6 +131,7 @@ async fn upsert(state: &impl ExtrasContext, kind: Kind, entity_id: Uuid, ip: &st
 /// the entity already reconnected to a peer (which upserted the row over to
 /// itself), our late disconnect cleanup must not delete the new owner's row —
 /// the cross-pod twin of the `remove_if(same_channel)` guard.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "unregister", kind = ?kind, entity_id = %entity_id))]
 pub async fn unregister(state: &impl ExtrasContext, kind: Kind, entity_id: Uuid) {
     unregister_conn(state, kind, entity_id, Uuid::nil()).await;
 }
@@ -128,6 +142,7 @@ pub async fn unregister(state: &impl ExtrasContext, kind: Kind, entity_id: Uuid)
 /// this pod registered the entity, so a late close never deletes a
 /// reconnect's row. A registration landing while the delete is in flight is
 /// written back after it.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "unregister_conn", kind = ?kind, entity_id = %entity_id))]
 pub async fn unregister_conn(state: &impl ExtrasContext, kind: Kind, entity_id: Uuid, conn: Uuid) {
     let Some(ip) = state.presence().ip.as_deref() else { return };
     let key = (kind, entity_id);
@@ -155,6 +170,7 @@ pub async fn unregister_conn(state: &impl ExtrasContext, kind: Kind, entity_id: 
 /// router that found the owner unreachable forgets it without clobbering a
 /// reconnect that has since moved the row to another pod. Returns whether a
 /// row was dropped.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "forget_owner", kind = ?kind, entity_id = %entity_id))]
 pub async fn forget_owner(pool: &PgPool, kind: Kind, entity_id: Uuid, pod_ip: &str) -> bool {
     sqlx::query("DELETE FROM ws_presence WHERE kind = $1 AND entity_id = $2 AND pod_ip = $3")
         .bind(kind.as_str())
@@ -169,6 +185,7 @@ pub async fn forget_owner(pool: &PgPool, kind: Kind, entity_id: Uuid, pod_ip: &s
 /// Shutdown: remove every row naming this pod and mute its heartbeat, so peers
 /// stop routing here the moment the listener closes instead of after the
 /// heartbeat window expires. No-op without a pod IP.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "withdraw", pod = %me.pod))]
 pub async fn withdraw(pool: &PgPool, me: &PodIdentity) {
     if me.ip.is_none() {
         return;
@@ -190,6 +207,7 @@ pub async fn withdraw(pool: &PgPool, me: &PodIdentity) {
 ///
 /// Pool-level (the bus transport holds a pool + pod name, not the whole
 /// `AppState` — the bus is built before it).
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "peer_owner_ip", kind = ?kind, entity_id = %entity_id))]
 pub async fn peer_owner_ip(
     pool: &PgPool,
     self_pod: &str,
@@ -217,6 +235,7 @@ pub async fn peer_owner_ip(
 /// the pod that announced the
 /// session, else the pod owning the machine (a machine id can be shared by
 /// several daemons, so the session row is the precise answer).
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "preview_owner_ip", preview_id = %preview.id))]
 pub async fn preview_owner_ip(
     state: &impl ExtrasContext,
     preview: &crate::preview::Preview,
@@ -235,6 +254,7 @@ pub async fn preview_owner_ip(
 /// Best-effort: a lookup failure logs and returns empty — DB
 /// persistence remains the source of truth for refetch, so a missed relay
 /// degrades to today's single-pod visibility rather than an error.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "live_peer_pods"))]
 pub async fn live_peer_pods(pool: &PgPool, self_pod: &str) -> Vec<String> {
     sqlx::query_scalar::<_, String>(
         "SELECT pod_ip FROM pods \
@@ -269,6 +289,7 @@ pub async fn heartbeat_task(state: impl ExtrasContext) {
 /// Boot-time presence bookkeeping: drop stale `ws_presence` rows from a prior
 /// incarnation of this pod name and self-register in `pods`.
 /// Upsert: a restarted pod with the same name simply takes its row over.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "boot_register"))]
 async fn boot_register(state: &impl ExtrasContext) {
     if let Err(err) = sqlx::query("DELETE FROM ws_presence WHERE pod = $1")
         .bind(&state.presence().pod)
@@ -301,6 +322,7 @@ async fn boot_register(state: &impl ExtrasContext) {
 /// our rows; an UPDATE would then match nothing forever and this replica would
 /// silently vanish from fan-out until restarted. The reaps exclude our own rows
 /// so a replica can never delete itself.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "heartbeat_tick", pod = %me.pod))]
 pub async fn heartbeat_tick(pool: &PgPool, me: &PodIdentity) {
     let Some(ip) = me.ip.as_deref() else { return };
     if me.withdrawn.load(Ordering::SeqCst) {
@@ -543,5 +565,18 @@ mod tests {
         assert!(!pod_exists(&pool, &a.pod).await, "a withdrawn pod stays gone");
         assert_eq!(ws_owner(&pool, Kind::Daemon, machine).await, None);
         wipe(&pool, &prefix).await;
+    }
+
+    #[test]
+    fn a_hand_off_moves_only_a_row_the_closing_connection_owns() {
+        let me = PodIdentity::for_test("pod", "10.0.5.1");
+        let (machine, closing, survivor, other) =
+            (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        me.owned.insert((Kind::Daemon, machine), closing);
+        assert!(me.hand_off(Kind::Daemon, machine, closing, survivor));
+        assert_eq!(me.owned.get(&(Kind::Daemon, machine)).map(|r| *r), Some(survivor));
+        assert!(!me.hand_off(Kind::Daemon, machine, closing, other));
+        assert_eq!(me.owned.get(&(Kind::Daemon, machine)).map(|r| *r), Some(survivor));
+        assert!(!me.hand_off(Kind::Daemon, Uuid::new_v4(), closing, survivor));
     }
 }

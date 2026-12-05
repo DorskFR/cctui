@@ -15,7 +15,12 @@ operation?: string | null, ts: number, message_id?: string | null, usage?: Token
 /**
  * `None` for assistant text and turns cctui did not originate.
  */
-turn_id?: string | null, } | { "type": "tool_call", tool: string, input: JsonValue, 
+turn_id?: string | null, 
+/**
+ * Runaway output was elided from this assistant text. A `meta` row
+ * carrying it is the warning that accompanies the elided text.
+ */
+degraded?: boolean, } | { "type": "tool_call", tool: string, input: JsonValue, 
 /**
  * `server_tool_use` for provider-executed tools.
  */

@@ -115,6 +115,12 @@ pub fn to_actions(event: ServerEvent) -> Vec<Action> {
         ServerEvent::PlanResolved { session_id } => {
             vec![Action::Prompt(PromptAction::PlanResolved { session_id })]
         }
+        ServerEvent::PromptsReplayed { .. } => {
+            waived("the TUI applies each replayed prompt as it arrives")
+        }
+        ServerEvent::PromptsSynced {} => {
+            waived("the connect snapshot's prompts already arrived as frames")
+        }
         ServerEvent::MachineResources { .. } => waived("the machines view refetches over REST"),
         ServerEvent::DispatcherLiveness { .. } => {
             waived("the dispatchers view refetches over REST")
@@ -129,6 +135,7 @@ pub fn to_actions(event: ServerEvent) -> Vec<Action> {
             vec![Action::Terminal(TerminalAction::Chunk { session_id, data })]
         }
         ServerEvent::TextDelta { .. } => waived("the TUI never watches streamed text"),
+        ServerEvent::SignInLink { .. } => waived("the TUI terminal view shows the URL itself"),
         ServerEvent::ScheduledLaunch { .. } => {
             waived("a draft is a session row the list refresh carries")
         }

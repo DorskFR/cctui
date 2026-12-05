@@ -81,6 +81,26 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "oauth_pending_logins",
         sql: include_str!("../../schema/core/0015_oauth_pending_logins.sql"),
     },
+    Migration {
+        version: 16,
+        name: "auth_key_signed_in_at",
+        sql: include_str!("../../schema/core/0016_auth_key_signed_in_at.sql"),
+    },
+    Migration {
+        version: 17,
+        name: "session_token_spawn_cwd",
+        sql: include_str!("../../schema/core/0017_session_token_spawn_cwd.sql"),
+    },
+    Migration {
+        version: 18,
+        name: "dispatch_policy_identities",
+        sql: include_str!("../../schema/core/0018_dispatch_policy_identities.sql"),
+    },
+    Migration {
+        version: 19,
+        name: "dispatch_pending",
+        sql: include_str!("../../schema/core/0019_dispatch_pending.sql"),
+    },
 ];
 
 const LEGACY_LAST: &str = include_str!("../../../../migrations/191_file_blobs.up.sql");
@@ -120,6 +140,7 @@ async fn verify_legacy(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
 }
 
 /// Provision an empty core database or adopt a supported legacy full database.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "provision"))]
 pub async fn provision(conn: &mut MigrationConnection) -> Result<(), sqlx::Error> {
     if let Some(origin) = origin(conn).await? {
         if origin == Origin::LegacyFull {
@@ -163,6 +184,7 @@ pub async fn provision(conn: &mut MigrationConnection) -> Result<(), sqlx::Error
 }
 
 /// Core startup entry point; all changes share the full host's coordination lock.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "bootstrap"))]
 pub async fn bootstrap(pool: &PgPool) -> Result<(), sqlx::Error> {
     let mut conn = migration_connection(pool).await?;
     provision(&mut conn).await

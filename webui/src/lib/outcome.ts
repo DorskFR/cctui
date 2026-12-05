@@ -30,14 +30,14 @@ export function outcomeHeadline(o: SessionOutcome | null | undefined): string | 
 	return `${GLYPH[o.status]} ${o.headline}`;
 }
 
-export function outcomeTone(status: OutcomeStatus): 'ok' | 'warn' | 'danger' {
+export function outcomeTone(status: OutcomeStatus): 'neutral' | 'warn' | 'danger' {
 	switch (status) {
-		case 'result':
-			return 'ok';
+		case 'needs_input':
+			return 'warn';
 		case 'failed':
 			return 'danger';
 		default:
-			return 'warn';
+			return 'neutral';
 	}
 }
 
@@ -51,4 +51,34 @@ export function freshResults(seen: Set<string>, sessions: SessionListItem[]): Se
 		fresh.push(s);
 	}
 	return fresh;
+}
+
+const squash = (s: string) => s.replace(/[\s*_`#>-]+/g, ' ').trim().toLowerCase();
+
+/** The newest assistant reply already carries the outcome body. */
+export function bodyInLastReply(
+	body: string | null | undefined,
+	lines: readonly { role: string; text?: string }[]
+): boolean {
+	if (!body?.trim()) return false;
+	for (let i = lines.length - 1; i >= 0; i--) {
+		const l = lines[i];
+		if (l.role !== 'assistant' || !l.text?.trim()) continue;
+		return squash(l.text).includes(squash(body));
+	}
+	return false;
+}
+
+/** No user prompt came after the outcome, so it still closes the transcript. */
+export function outcomeAtTail(
+	outcome: Pick<SessionOutcome, 'created_at'> | null | undefined,
+	lines: readonly { role: string; ts: number }[]
+): boolean {
+	if (!outcome) return false;
+	const at = Date.parse(outcome.created_at);
+	if (Number.isNaN(at)) return false;
+	for (let i = lines.length - 1; i >= 0; i--) {
+		if (lines[i].role === 'user') return lines[i].ts <= at;
+	}
+	return true;
 }

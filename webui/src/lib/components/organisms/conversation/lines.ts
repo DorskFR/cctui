@@ -398,6 +398,7 @@ function buildLine(
         text: e.content,
         messageId: e.message_id ?? undefined,
         usage: e.usage ?? undefined,
+        degraded: e.degraded || undefined,
       };
     }
     case "reply":
@@ -523,6 +524,27 @@ function ownerLine(
     if (stopAt.includes(ln.role)) break;
   }
   return null;
+}
+
+/** Identifies the warning row on events stored without the `degraded` flag. */
+export const DEGRADED_NOTICE_PREFIX = "· degenerate model output:";
+
+function isDegradedNotice(e: AgentEvent): e is AgentEvent & { type: "text" } {
+  if (e.type !== "text" || e.kind) return false;
+  if (e.degraded) return e.meta;
+  return e.content.startsWith(DEGRADED_NOTICE_PREFIX);
+}
+
+function markDegraded(out: Line[], messageId?: string | null): boolean {
+  let owner: Line | null = null;
+  for (let i = out.length - 1; messageId && i >= 0 && !owner; i--) {
+    const ln = out[i];
+    if (ln.role === "assistant" && ln.messageId === messageId) owner = ln;
+  }
+  owner ??= ownerLine(out, ["assistant"], ["user", "poll", "peer", "reset"]);
+  if (!owner) return false;
+  owner.degraded = true;
+  return true;
 }
 
 function attachAnnotation(out: Line[], content: string): void {
@@ -802,6 +824,7 @@ export function buildLines(
       attachAnnotation(out, e.content);
       continue;
     }
+    if (isDegradedNotice(e) && markDegraded(out, e.message_id)) continue;
     if (e.type === "turn_summary") {
       if (!ctx.visible("summary")) continue;
       const orphan = attachSummary(out, e);

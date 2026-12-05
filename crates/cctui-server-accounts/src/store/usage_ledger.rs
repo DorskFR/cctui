@@ -18,6 +18,7 @@ pub struct LedgerClose {
 }
 
 /// `account` matches a credential id or an account identity id.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "closes", account_id = ?account))]
 pub async fn closes(
     pool: &sqlx::PgPool,
     owner: Option<Uuid>,

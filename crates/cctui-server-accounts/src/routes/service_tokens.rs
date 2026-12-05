@@ -17,6 +17,7 @@ use cctui_server_kernel::store::tokens;
 
 const MAX_LABEL: usize = 80;
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "owned", user_id = %ctx.user_id, account_id = %id))]
 async fn owned(state: &impl KernelContext, ctx: &AuthContext, id: Uuid) -> Result<(), AppError> {
     let found: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM accounts WHERE id = $1 AND ($2::uuid IS NULL OR user_id = $2)",
@@ -39,6 +40,7 @@ fn label_of(raw: &str) -> Result<&str, AppError> {
     Ok(label)
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "list_service_tokens", user_id = %ctx.user_id, account_id = %id))]
 pub async fn list_service_tokens<S: KernelContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -48,6 +50,7 @@ pub async fn list_service_tokens<S: KernelContext>(
     Ok(Json(tokens::list_service(state.pool(), id).await?))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "mint_service_token", user_id = %ctx.user_id, account_id = %id))]
 pub async fn mint_service_token<S: KernelContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -69,6 +72,7 @@ pub async fn mint_service_token<S: KernelContext>(
     Ok((StatusCode::CREATED, Json(MintServiceTokenResponse { token, row })))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "revoke_service_token", user_id = %ctx.user_id, account_id = %id, token_id = %token_id))]
 pub async fn revoke_service_token<S: KernelContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,

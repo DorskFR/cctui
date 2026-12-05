@@ -27,12 +27,23 @@ pub struct Runner<D: Dispatcher> {
     /// reconnect.
     key: cctui_secrets::Secret,
     spawner: Arc<D>,
+    /// Replies outlive the connection their frame came in on: one still
+    /// queued when it closes goes out on the next.
+    replies_tx: mpsc::UnboundedSender<DispatcherFrameUp>,
+    replies: tokio::sync::Mutex<mpsc::UnboundedReceiver<DispatcherFrameUp>>,
 }
 
 impl<D: Dispatcher + 'static> Runner<D> {
     #[must_use]
     pub fn new(client: ServerClient, key: cctui_secrets::Secret, spawner: D) -> Self {
-        Self { client, key, spawner: Arc::new(spawner) }
+        let (replies_tx, replies) = mpsc::unbounded_channel();
+        Self {
+            client,
+            key,
+            spawner: Arc::new(spawner),
+            replies_tx,
+            replies: tokio::sync::Mutex::new(replies),
+        }
     }
 
     /// Connect/reconnect until `shutdown` fires.
@@ -60,7 +71,7 @@ impl<D: Dispatcher + 'static> Runner<D> {
 
     /// Each frame runs on its own task, so a slow dispatch never holds back
     /// the frames behind it; a task outlives a dropped connection, and its
-    /// reply is lost with it.
+    /// dispatch reply goes out on the next one.
     async fn run_once(&self, shutdown: CancellationToken) -> anyhow::Result<()> {
         let request = self.client.dispatcher_ws_request(&self.key.get())?;
         tracing::info!("connecting to dispatcher WS");
@@ -81,29 +92,39 @@ impl<D: Dispatcher + 'static> Runner<D> {
         ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ping.tick().await;
         let mut last_rx = tokio::time::Instant::now();
-        let (replies_tx, mut replies) = mpsc::unbounded_channel::<DispatcherFrameUp>();
+        let mut replies = self.replies.lock().await;
+        let (alive, mut in_flight) = mpsc::channel::<()>(1);
 
         loop {
             tokio::select! {
                 biased;
                 () = shutdown.cancelled() => {
-                    drop(replies_tx);
-                    while let Some(up) = replies.recv().await {
-                        send_frame(&mut sink, &up).await?;
+                    drop(alive);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            Some(up) = replies.recv() => self.send_or_keep(&mut sink, up).await?,
+                            None = in_flight.recv() => break,
+                        }
+                    }
+                    while let Ok(up) = replies.try_recv() {
+                        self.send_or_keep(&mut sink, up).await?;
                     }
                     let _ = sink.send(Message::Close(None)).await;
                     return Ok(());
                 }
-                Some(up) = replies.recv() => send_frame(&mut sink, &up).await?,
+                Some(up) = replies.recv() => self.send_or_keep(&mut sink, up).await?,
                 msg = stream.next() => {
                     let Some(msg) = msg else { return Ok(()); };
                     let msg = msg?;
                     last_rx = tokio::time::Instant::now();
                     if let Some(frame) = parse_frame(msg) {
                         let spawner = Arc::clone(&self.spawner);
-                        let tx = replies_tx.clone();
+                        let tx = self.replies_tx.clone();
+                        let alive = alive.clone();
                         tokio::spawn(async move {
                             let _ = tx.send(handle_frame(spawner.as_ref(), frame).await);
+                            drop(alive);
                         });
                     }
                 }
@@ -120,6 +141,21 @@ impl<D: Dispatcher + 'static> Runner<D> {
                 }
             }
         }
+    }
+
+    /// Send a reply, keeping a dispatch reply that could not be sent for the
+    /// next connection: the server settles a dispatch it never saw confirmed
+    /// by its request id, while any other reply is moot once its request has
+    /// timed out.
+    async fn send_or_keep<S>(&self, sink: &mut S, up: DispatcherFrameUp) -> anyhow::Result<()>
+    where
+        S: Sink<Message, Error = tungstenite::Error> + Unpin,
+    {
+        let sent = send_frame(sink, &up).await;
+        if sent.is_err() && matches!(up, DispatcherFrameUp::DispatchResult { .. }) {
+            let _ = self.replies_tx.send(up);
+        }
+        sent
     }
 }
 
@@ -388,6 +424,158 @@ mod tests {
 
         shutdown.cancel();
         tokio::time::timeout(std::time::Duration::from_secs(5), run).await.unwrap().unwrap();
+    }
+
+    /// Counts dispatches, signals `started`, and holds each until `release`
+    /// fires.
+    struct CountedDispatch {
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Dispatcher for CountedDispatch {
+        fn kind(&self) -> &'static str {
+            "test"
+        }
+
+        async fn dispatch(&self, spec: &WireDispatchSpec) -> anyhow::Result<SpawnOutcome> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.started.notify_one();
+            self.release.notified().await;
+            Ok(SpawnOutcome {
+                handle: format!("jobs/{}", spec.session_id),
+                status: "dispatched".into(),
+                namespace: None,
+                exposure: None,
+            })
+        }
+
+        async fn status(&self, _handle: &str) -> anyhow::Result<(HandleState, Option<String>)> {
+            Ok((HandleState::Running, None))
+        }
+
+        async fn cancel(&self, _handle: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dispatch_reply_lost_with_its_connection_is_replayed_once_on_reconnect() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let runner = Runner::new(
+            ServerClient::new(format!("http://{addr}"), "test"),
+            cctui_secrets::Secret::fixed("dispatcher-key", "dk-test"),
+            CountedDispatch {
+                started: started.clone(),
+                release: release.clone(),
+                calls: calls.clone(),
+            },
+        );
+        let shutdown = CancellationToken::new();
+        let run = tokio::spawn(runner.run(shutdown.clone()));
+
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut first = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        assert!(matches!(next_up(&mut first).await, DispatcherFrameUp::Hello { .. }));
+        let dispatch_id = uuid::Uuid::new_v4();
+        let spec = WireDispatchSpec {
+            session_id: "lost-ack".into(),
+            timeout_minutes: None,
+            reply_url: None,
+            dedup_key: None,
+            profile: None,
+            payload: serde_json::json!({}),
+            traceparent: None,
+        };
+        send_down(&mut first, &DispatcherFrameDown::Dispatch { request_id: dispatch_id, spec })
+            .await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), started.notified()).await.unwrap();
+        first.close(None).await.unwrap();
+        let closed = async { while first.next().await.is_some() {} };
+        tokio::time::timeout(std::time::Duration::from_secs(5), closed).await.unwrap();
+        drop(first);
+
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut second = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        assert!(matches!(next_up(&mut second).await, DispatcherFrameUp::Hello { .. }));
+        release.notify_one();
+        let replayed = next_up(&mut second).await;
+        let DispatcherFrameUp::DispatchResult { request_id, handle, error, .. } = &replayed else {
+            panic!("the lost dispatch reply is replayed on the new connection: {replayed:?}");
+        };
+        assert_eq!(
+            (*request_id, handle.as_str(), error.as_deref()),
+            (dispatch_id, "jobs/lost-ack", None)
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "replaying never respawns");
+
+        shutdown.cancel();
+        let rest = async {
+            loop {
+                match second.next().await {
+                    Some(Ok(Message::Text(text))) => {
+                        let up: DispatcherFrameUp = serde_json::from_str(text.as_str()).unwrap();
+                        assert!(
+                            matches!(up, DispatcherFrameUp::Heartbeat { .. }),
+                            "the reply is sent only once: {up:?}"
+                        );
+                    }
+                    Some(Ok(_)) => {}
+                    _ => return,
+                }
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), rest).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), run).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_a_dispatch_reply_that_failed_to_send_is_kept_for_the_next_connection() {
+        let runner = Runner::new(
+            ServerClient::new("http://127.0.0.1:9", "test"),
+            cctui_secrets::Secret::fixed("dispatcher-key", "dk-test"),
+            HeldDispatch { release: Arc::new(Notify::new()) },
+        );
+        let dead = || {
+            Box::pin(futures_util::sink::unfold((), |(), _: Message| async {
+                Err::<(), _>(tokio_tungstenite::tungstenite::Error::ConnectionClosed)
+            }))
+        };
+        let request_id = uuid::Uuid::new_v4();
+        let dispatched = DispatcherFrameUp::DispatchResult {
+            request_id,
+            session_id: "s".into(),
+            handle: "jobs/s".into(),
+            namespace: None,
+            status: Some("dispatched".into()),
+            queue_position: None,
+            exposure: None,
+            error: None,
+        };
+        let status = DispatcherFrameUp::StatusResult {
+            request_id: uuid::Uuid::new_v4(),
+            handle: "jobs/s".into(),
+            state: Some("running".into()),
+            error: None,
+            worker_exit: None,
+        };
+        assert!(runner.send_or_keep(&mut dead(), dispatched).await.is_err());
+        assert!(runner.send_or_keep(&mut dead(), status).await.is_err());
+
+        let (first, rest) = {
+            let mut kept = runner.replies.lock().await;
+            (kept.try_recv(), kept.try_recv())
+        };
+        let Ok(DispatcherFrameUp::DispatchResult { request_id: again, .. }) = first else {
+            panic!("the unsent dispatch reply is kept");
+        };
+        assert_eq!(again, request_id);
+        assert!(rest.is_err(), "a status reply is dropped");
     }
 
     /// A live worker for dedup key `live`, a failing read for `broken`, none

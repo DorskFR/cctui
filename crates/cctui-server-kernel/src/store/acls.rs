@@ -10,6 +10,7 @@ fn parse(rows: &[String]) -> BTreeSet<Scope> {
 }
 
 /// A user's ceiling: the most any of its keys may be granted.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "user_ceiling", user_id = %user_id))]
 pub async fn user_ceiling(
     exec: impl PgExecutor<'_>,
     user_id: Uuid,
@@ -22,6 +23,7 @@ pub async fn user_ceiling(
 }
 
 /// Replace a user's ceiling. Run inside the caller's transaction.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "set_user_ceiling", user_id = %user_id))]
 pub async fn set_user_ceiling(
     conn: &mut sqlx::PgConnection,
     user_id: Uuid,
@@ -41,6 +43,7 @@ pub async fn set_user_ceiling(
 }
 
 /// A key's own grant, before intersecting with its owner's ceiling.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "key_grant", key_id = %key_id))]
 pub async fn key_grant(
     exec: impl PgExecutor<'_>,
     key_id: Uuid,
@@ -53,6 +56,7 @@ pub async fn key_grant(
 }
 
 /// Add `scopes` to a key's grant in one round-trip. Idempotent.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "grant_key", key_id = %key_id))]
 pub async fn grant_key(
     exec: impl PgExecutor<'_>,
     key_id: Uuid,

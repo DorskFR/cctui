@@ -10,7 +10,7 @@ doctest = false
 workspace = true
 
 [features]
-test-support = ["dep:tower"]
+test-support = ["dep:tower", "dep:tracing-subscriber"]
 
 [dependencies]
 cctui-proto = { workspace = true, features = ["sqlx"] }
@@ -38,9 +38,14 @@ thiserror.workspace = true
 tokio.workspace = true
 tower = { workspace = true, optional = true }
 tracing.workspace = true
+tracing-subscriber = { workspace = true, optional = true }
 uuid.workspace = true
 
 [dev-dependencies]
+tracing-subscriber.workspace = true
+opentelemetry.workspace = true
+opentelemetry_sdk.workspace = true
+tracing-opentelemetry.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tower.workspace = true
 tempfile.workspace = true

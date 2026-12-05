@@ -7,6 +7,7 @@ export interface PolicyForm {
 	profiles: string;
 	adapters: string;
 	models: string;
+	identities: string;
 	packs: ContextPackGrant[];
 	maxTimeout: string;
 	maxConcurrent: string;
@@ -42,6 +43,7 @@ export function formFromRules(rules: DispatchPolicyRules | null | undefined): Po
 		profiles: (rules?.profiles ?? []).join(', '),
 		adapters: (rules?.adapters ?? []).join(', '),
 		models: (rules?.models ?? []).join(', '),
+		identities: (rules?.identities ?? []).join(', '),
 		packs: (rules?.context_packs ?? []).map((p) => ({
 			name: p.name,
 			url: p.url,
@@ -69,6 +71,7 @@ export function rulesFromForm(form: PolicyForm): DispatchPolicyRules {
 		profiles: parseList(form.profiles),
 		adapters: parseList(form.adapters),
 		models: parseList(form.models),
+		identities: parseList(form.identities),
 		context_packs,
 		max_timeout_minutes: parseLimit(form.maxTimeout),
 		max_concurrent: parseLimit(form.maxConcurrent),
@@ -87,4 +90,12 @@ export type LimitField = 'maxTimeout' | 'maxConcurrent' | 'dailyCap';
 export function invalidLimits(form: PolicyForm): LimitField[] {
 	const fields: LimitField[] = ['maxTimeout', 'maxConcurrent', 'dailyCap'];
 	return fields.filter((f) => form[f].trim() !== '' && parseLimit(form[f]) === undefined);
+}
+
+/** Mirrors the server's identity slug: lowercase letters, digits and `-`, 1-32 long. */
+const IDENTITY = /^[a-z0-9-]{1,32}$/;
+
+/** Listed identities the server would refuse. */
+export function invalidIdentities(form: PolicyForm): string[] {
+	return parseList(form.identities).filter((i) => !IDENTITY.test(i));
 }

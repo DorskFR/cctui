@@ -159,6 +159,7 @@ pub fn totals(rows: &[AccountLedgerRow]) -> Vec<AccountLedgerTotal> {
 }
 
 /// `GET /accounts/usage/ledger?from=&account=&window=`
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "account_usage_ledger", user_id = %ctx.user_id))]
 pub async fn account_usage_ledger<S: KernelContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,

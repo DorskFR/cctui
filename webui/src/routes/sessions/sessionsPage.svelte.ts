@@ -1,4 +1,5 @@
 import { untrack } from "svelte";
+import { goto } from "$app/navigation";
 import {
   createInfiniteQuery,
   type CreateInfiniteQueryResult,
@@ -68,6 +69,11 @@ import { stableTileOrder } from "#lib/tiles.ts";
 import { sessionsView, type ViewMode } from "#lib/sessionsView.svelte.ts";
 import { SessionsListController } from "./SessionsListController.svelte";
 import { ArchiveConfirm } from "./archiveConfirm.svelte";
+import { SharingAsk } from "#lib/components/organisms/spawn/sharingAsk.svelte.ts";
+import {
+  launchDraftConfirmed,
+  sendOrConfirm,
+} from "#lib/components/organisms/spawn/sharingConfirm.ts";
 
 export type SessionActions = ReturnType<typeof useSessionActions>;
 
@@ -112,8 +118,6 @@ export interface SessionsPageDeps {
   invalidateSessions: () => void;
   refetchLive: () => Promise<unknown>;
   dockLayout: () => DockLayout;
-  clearUrlSession: () => void;
-  confirm: (message: string) => boolean;
   spawnSlot: {
     currentKey: () => string;
     read: (key: string) => SpawnSlotPayload | null;
@@ -517,7 +521,11 @@ export class SessionsPage {
     this.openSession = null;
     this.openSpawn(scriptPrefill(s));
   };
-  followUp = async (s: SessionListItem, instruction?: string) => {
+  followUp = async (
+    s: SessionListItem,
+    instruction?: string,
+    files?: File[],
+  ) => {
     try {
       const brief = await this.#d.api.brief(s.id, BRIEF_FETCH_MAX_BYTES, {
         chain: true,
@@ -527,7 +535,7 @@ export class SessionsPage {
       const archiveSource =
         this.#d.store.get(FOLLOWUP_ARCHIVE_SOURCE) !== "0";
       this.openSpawn(
-        followupPrefill(s, brief, { instruction, archiveSource }),
+        followupPrefill(s, brief, { instruction, archiveSource, files }),
       );
     } catch (e) {
       this.#d.toasts.error(m.followup_brief_failed({ error: errMessage(e) }));
@@ -569,13 +577,11 @@ export class SessionsPage {
       if (req === this.#openReq) this.#open = row;
     } catch (e) {
       if (req !== this.#openReq) return;
-      // Archived/ended sessions resolve from the DB, so a 404 means the
-      // session was actually DELETED — only then toast + drop the id.
-      // Transient errors leave the URL intact so a retry/refresh can recover.
+      // A full navigation runs the session route's load, whose 404 renders
+      // the error page under the same URL.
       if (e instanceof ApiError && e.status === 404) {
-        this.#d.toasts.error(m.sessions_toast_not_found());
         this.#open = null;
-        this.#d.clearUrlSession();
+        void goto(`/sessions/${encodeURIComponent(id)}`, { replaceState: true, invalidateAll: true });
       } else {
         this.#d.toasts.error(
           m.sessions_toast_open_failed({ error: errMessage(e) }),
@@ -627,12 +633,15 @@ export class SessionsPage {
   });
 
   runArchive = async (ids: string[]) => {
-    await this.#d.actions.archiveMany(ids);
-    this.#d.toasts.ok(
-      m.sessions_toast_archived({ count: ids.length }),
-      undefined,
-      this.#undoArchive(ids),
-    );
+    const res = await this.#d.actions.archiveMany(ids);
+    const refused = new Set(res?.skipped_pinned);
+    const archived = ids.filter((id) => !refused.has(id));
+    if (res && res.archived > 0)
+      this.#d.toasts.ok(
+        m.sessions_toast_archived({ count: res.archived }),
+        undefined,
+        this.#undoArchive(archived),
+      );
     this.#d.invalidateSessions();
   };
 
@@ -704,12 +713,23 @@ export class SessionsPage {
     }
   };
 
+  sharing = new SharingAsk();
+
   // Launch a draft: the server mints account env fresh at dispatch and removes
   // the draft row; the live session appears via the daemon's registration.
   launchDraft = async (s: SessionListItem) => {
     this.launchingDraft = s.id;
     try {
-      await this.#d.actions.launchDraft(s.id);
+      const res = await sendOrConfirm(
+        () => this.#d.actions.launchDraft(s.id),
+        async () => {
+          const launched = await launchDraftConfirmed(s.id, s.machine_id);
+          this.#d.invalidateSessions();
+          return launched;
+        },
+        this.sharing.ask,
+      );
+      if (res === null) return;
       this.#d.spawnSlot.clear(s.machine_id, s.working_dir);
       this.#d.toasts.ok(m.sessions_toast_draft_launched());
     } catch (e) {
@@ -731,14 +751,24 @@ export class SessionsPage {
     }
   };
 
-  discardDraft = async (s: SessionListItem) => {
-    if (!this.#d.confirm(m.sessions_confirm_discard_draft())) return;
+  discardPending = $state<SessionListItem | null>(null);
+  discardDraft = (s: SessionListItem) => {
+    this.discardPending = s;
+  };
+  cancelDiscard = () => {
+    this.discardPending = null;
+  };
+  confirmDiscard = async () => {
+    const s = this.discardPending;
+    if (!s) return;
     try {
       await this.#d.actions.discardDraft(s.id);
       this.#d.spawnSlot.clear(s.machine_id, s.working_dir);
       this.#d.toasts.ok(m.sessions_toast_draft_discarded());
     } catch (e) {
       this.#d.toasts.error(errMessage(e));
+    } finally {
+      this.discardPending = null;
     }
   };
 

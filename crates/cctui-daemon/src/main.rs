@@ -322,6 +322,12 @@ async fn run_daemon(path: &std::path::Path, no_auto_update: bool) -> anyhow::Res
     let health_server_url = cfg.server_url.clone();
     let update_channel = cfg.update_channel();
     let supervisor = Supervisor::new(client, cfg.machine_key, adapters::registry());
+    cctui_daemon::loopwatch::arm();
+    let disarm_on = shutdown.clone();
+    tokio::spawn(async move {
+        disarm_on.cancelled().await;
+        cctui_daemon::loopwatch::disarm();
+    });
     if auto_update_enabled(no_auto_update) {
         let interval = selfupdate::poll_interval();
         tracing::info!(interval_secs = interval.as_secs(), "auto-update enabled");
@@ -487,13 +493,7 @@ fn main() -> anyhow::Result<()> {
 
 async fn async_main(cli: Cli) -> anyhow::Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    // `codex_app_server_stderr` is its own target, outside the `cctui_daemon`
-    // tree, so journald keeps codex's stderr.
-    let _telemetry = cctui_telemetry::init(
-        "cctui-daemon",
-        env!("CARGO_PKG_VERSION"),
-        "cctui_daemon=info,codex_app_server_stderr=info",
-    );
+    let _telemetry = cctui_daemon::telemetry::init();
 
     let path = cli.config.unwrap_or_else(Config::default_path);
 

@@ -20,6 +20,7 @@ use crate::error::AppError;
 use crate::events::Actor;
 use crate::followup::FollowupPrompt;
 use crate::inbox::preset::{MACHINE_GONE, Plan, REGISTER_WAIT_SECS};
+use crate::ports::SessionsBlobs;
 use crate::routes::sessions::ArchiveOutcome;
 use crate::routes::spawn::SpawnFailure;
 
@@ -32,7 +33,8 @@ const SWEEP_GRACE_SECS: i64 = 60;
 macro_rules! op_columns {
     () => {
         "id, source_session_id, owner_id, reason, instruction, archive_source, command_id, \
-         target_session_id, state, error, archive_error, archived, registered_at"
+         target_session_id, state, error, archive_error, archived, registered_at, \
+         queued_session_id"
     };
 }
 
@@ -51,6 +53,7 @@ pub struct Op {
     pub archive_error: Option<String>,
     pub archived: bool,
     pub registered_at: Option<DateTime<Utc>>,
+    pub queued_session_id: Option<String>,
 }
 
 impl Op {
@@ -72,6 +75,10 @@ impl Op {
             to: self.target_session_id.clone(),
             state: self.state(),
             error: self.error.clone(),
+            queued_session_id: self
+                .queued_session_id
+                .clone()
+                .filter(|_| self.state() == FollowupState::Queued),
         }
     }
 }
@@ -121,7 +128,7 @@ async fn pending_op(pool: &PgPool, source: &str) -> sqlx::Result<Option<Op>> {
     sqlx::query_as(concat!(
         "SELECT ",
         op_columns!(),
-        " FROM session_followup_ops WHERE source_session_id = $1 AND state = 'pending'"
+        " FROM session_followup_ops WHERE source_session_id = $1 AND state IN ('pending', 'queued')"
     ))
     .bind(source)
     .fetch_optional(pool)
@@ -178,7 +185,7 @@ pub async fn begin(pool: &PgPool, new: &NewOp<'_>) -> sqlx::Result<Begun> {
 pub async fn in_progress(pool: &PgPool, session_id: &str) -> sqlx::Result<bool> {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM session_followup_ops \
-         WHERE source_session_id = $1 AND state = 'pending')",
+         WHERE source_session_id = $1 AND state IN ('pending', 'queued'))",
     )
     .bind(session_id)
     .fetch_one(pool)
@@ -264,7 +271,7 @@ pub async fn fail<S: SessionsContext>(
     let failed: Option<Op> = sqlx::query_as(concat!(
         "UPDATE session_followup_ops SET state = 'failed', error = $2, settled_at = now(), \
              updated_at = now() \
-         WHERE id = $1 AND state = 'pending' RETURNING ",
+         WHERE id = $1 AND state IN ('pending', 'queued') RETURNING ",
         op_columns!()
     ))
     .bind(id)
@@ -275,6 +282,86 @@ pub async fn fail<S: SessionsContext>(
         publish_failed(state, op);
     }
     Ok(failed)
+}
+
+/// The daemon refused the op's spawn: fail it now with the daemon's reason
+/// instead of waiting out the registration timeout.
+pub async fn fail_launch<S: SessionsContext>(
+    state: &S,
+    command_id: Uuid,
+    error: &str,
+) -> sqlx::Result<Option<Op>> {
+    let id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM session_followup_ops WHERE command_id = $1 AND state = 'pending'",
+    )
+    .bind(command_id)
+    .fetch_optional(state.pool())
+    .await?;
+    match id {
+        Some(id) => fail(state, id, error).await,
+        None => Ok(None),
+    }
+}
+
+/// The queued follow-ups `queued_session_ids` hold, failed with `error`.
+pub async fn fail_queued<S: SessionsContext>(
+    state: &S,
+    queued_session_ids: &[String],
+    error: &str,
+) -> sqlx::Result<()> {
+    if queued_session_ids.is_empty() {
+        return Ok(());
+    }
+    let failed: Vec<Op> = sqlx::query_as(concat!(
+        "UPDATE session_followup_ops SET state = 'failed', error = $2, settled_at = now(), \
+             updated_at = now() \
+         WHERE queued_session_id = ANY($1) AND state = 'queued' RETURNING ",
+        op_columns!()
+    ))
+    .bind(queued_session_ids)
+    .bind(error)
+    .fetch_all(state.pool())
+    .await?;
+    for op in &failed {
+        publish_failed(state, op);
+    }
+    Ok(())
+}
+
+/// The queued follow-up `queued_session_id` holds, pending again under a fresh
+/// command id for the launch about to go out.
+pub async fn dequeue(pool: &PgPool, queued_session_id: &str) -> sqlx::Result<Option<Op>> {
+    sqlx::query_as(concat!(
+        "UPDATE session_followup_ops SET state = 'pending', command_id = gen_random_uuid(), \
+             dispatched_at = now(), updated_at = now() \
+         WHERE queued_session_id = $1 AND state = 'queued' RETURNING ",
+        op_columns!()
+    ))
+    .bind(queued_session_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// A dequeued op's launch went out, or it did not and the op waits again.
+pub async fn queued_dispatched<S: SessionsContext>(
+    state: &S,
+    id: Uuid,
+    spawned: Option<&SpawnResponse>,
+) {
+    let done = match spawned {
+        Some(spawned) => launched(state, id, spawned).await,
+        None => sqlx::query(
+            "UPDATE session_followup_ops SET state = 'queued', updated_at = now() \
+             WHERE id = $1 AND state = 'pending'",
+        )
+        .bind(id)
+        .execute(state.pool())
+        .await
+        .map(|_| ()),
+    };
+    if let Err(e) = done {
+        tracing::warn!(followup = %id, error = %e, "recording the queued follow-up's launch");
+    }
 }
 
 fn publish_failed<S: SessionsContext>(state: &S, op: &Op) {
@@ -382,7 +469,8 @@ pub async fn sweep<S: SessionsContext>(state: &S) {
     let timed_out: sqlx::Result<Vec<Op>> = sqlx::query_as(concat!(
         "UPDATE session_followup_ops SET state = 'failed', error = $2, settled_at = now(), \
              updated_at = now() \
-         WHERE state = 'pending' AND created_at < now() - $1::bigint * interval '1 second' \
+         WHERE state = 'pending' \
+           AND COALESCE(dispatched_at, created_at) < now() - $1::bigint * interval '1 second' \
          RETURNING ",
         op_columns!()
     ))
@@ -466,11 +554,130 @@ type Prepared = (
     Vec<crate::uploads::RawUpload>,
 );
 
-async fn prepare(
+pub const UNCARRIED: &str =
+    "These files were attached in the previous session but could not be carried over:";
+
+pub struct Found {
+    pub name: String,
+    pub bytes: Vec<u8>,
+    pub content_type: Option<String>,
+}
+
+#[derive(Default)]
+pub struct Collected {
+    pub text: String,
+    pub found: Vec<Found>,
+    pub kept: Vec<String>,
+    pub lost: Vec<String>,
+}
+
+#[derive(Default)]
+pub struct Carry {
+    pub instruction: String,
+    pub files: Vec<cctui_proto::adapter::BootstrapFile>,
+    pub raw: Vec<crate::uploads::RawUpload>,
+}
+
+async fn stored_upload<B: SessionsBlobs>(
+    pool: &PgPool,
+    source: &str,
+    rows: &[crate::routes::attachments::SessionAttachment],
+    name: &str,
+) -> Option<Found> {
+    let row = rows.iter().rev().find(|r| r.name == name)?;
+    match B::fetch_session_blob(pool, source, &row.hash).await {
+        Ok(found) => found.map(|(_, bytes)| Found {
+            name: name.to_owned(),
+            bytes,
+            content_type: row.content_type.clone(),
+        }),
+        Err(e) => {
+            tracing::warn!(%source, %name, error = %e, "follow-up attachment fetch failed");
+            None
+        }
+    }
+}
+
+/// `None` when the instruction lists no attachments.
+async fn collect_attachments<B: SessionsBlobs>(
+    pool: &PgPool,
+    source: &str,
+    instruction: &str,
+) -> Option<Collected> {
+    let block = crate::followup::split_attached(instruction)?;
+    let rows = crate::routes::attachments::list_session_attachments(pool, source)
+        .await
+        .inspect_err(|e| tracing::warn!(%source, error = %e, "follow-up attachments lookup failed"))
+        .unwrap_or_default();
+    let mut collected = Collected { text: block.text, ..Collected::default() };
+    for path in block.paths {
+        let Some(name) = crate::followup::upload_of(&path, source) else {
+            collected.kept.push(path);
+            continue;
+        };
+        if collected.found.iter().any(|f| f.name == name)
+            || collected.lost.iter().any(|l| l == name)
+        {
+            continue;
+        }
+        match stored_upload::<B>(pool, source, &rows, name).await {
+            Some(found) => collected.found.push(found),
+            None => collected.lost.push(name.to_owned()),
+        }
+    }
+    Some(collected)
+}
+
+/// What fits `caps` beside the brief is carried, in order; the rest is named.
+///
+/// The daemon lists carried files under the child's own dir, so their paths
+/// leave the text.
+#[must_use]
+pub fn fit_attachments(
+    collected: Collected,
+    caps: crate::uploads::UploadCaps,
+    brief_bytes: Option<usize>,
+) -> Carry {
+    use base64::Engine;
+    let Collected { mut text, found, kept, mut lost } = collected;
+    let mut files_left = u64::from(caps.max_files).saturating_sub(u64::from(brief_bytes.is_some()));
+    let mut bytes_left = caps.max_total_bytes.saturating_sub(brief_bytes.map_or(0, |b| b as u64));
+    let mut carry = Carry::default();
+    for file in found {
+        let size = file.bytes.len() as u64;
+        if files_left == 0 || size > caps.max_file_bytes || size > bytes_left {
+            lost.push(file.name);
+            continue;
+        }
+        files_left -= 1;
+        bytes_left -= size;
+        carry.files.push(cctui_proto::adapter::BootstrapFile {
+            name: file.name.clone(),
+            content_b64: base64::engine::general_purpose::STANDARD.encode(&file.bytes),
+        });
+        carry.raw.push(crate::uploads::RawUpload {
+            name: file.name,
+            bytes: file.bytes.into(),
+            content_type: file.content_type,
+        });
+    }
+    if !kept.is_empty() {
+        text = format!("{text}\n\n{}", crate::followup::attached_block(&kept));
+    }
+    if !lost.is_empty() {
+        let list: Vec<String> = lost.iter().map(|n| format!("- {n}")).collect();
+        text = format!("{text}\n\n{UNCARRIED}\n{}", list.join("\n"));
+    }
+    carry.instruction = text;
+    carry
+}
+
+async fn prepare<B: SessionsBlobs>(
     pool: &PgPool,
     ctx: &AuthContext,
     source: &str,
     instruction: &str,
+    caps: crate::uploads::UploadCaps,
 ) -> Result<Prepared, AppError> {
     let owner = crate::authz::session_owner(source, pool).await?.unwrap_or(ctx.user_id);
     let Some(target) = crate::inbox::preset::from_session(pool, owner, source).await? else {
@@ -479,10 +686,21 @@ async fn prepare(
     if !target.machine_live {
         return Err(AppError::new(StatusCode::CONFLICT, MACHINE_GONE));
     }
-    let FollowupPrompt { prompt, file } =
-        crate::followup::followup_for(pool, crate::brief::Reader::Caller(ctx), source, instruction)
-            .await?
-            .unwrap_or_else(|| FollowupPrompt { prompt: ask(instruction), file: None });
+    let chain =
+        crate::followup::chain_brief(pool, crate::brief::Reader::Caller(ctx), source).await?;
+    let brief_bytes = chain.as_ref().and_then(|c| {
+        crate::brief::followup_envelope(c.sessions.as_deref().unwrap_or_default())
+            .file
+            .map(|f| f.len())
+    });
+    let carry = collect_attachments::<B>(pool, source, instruction).await.map_or_else(
+        || Carry { instruction: instruction.to_owned(), ..Carry::default() },
+        |collected| fit_attachments(collected, caps, brief_bytes),
+    );
+    let FollowupPrompt { prompt, file } = chain.map_or_else(
+        || FollowupPrompt { prompt: ask(&carry.instruction), file: None },
+        |chain| crate::followup::followup_from_brief(&chain, &carry.instruction),
+    );
     let plan = Plan::Followup { parent: source.to_owned() };
     let Some(mut req) = crate::inbox::preset::spawn_request(&target, &plan, &prompt) else {
         return Err(AppError::new(StatusCode::CONFLICT, MACHINE_GONE));
@@ -491,21 +709,93 @@ async fn prepare(
     req.name = followup_name(carried.session_name.as_deref(), carried.user_named);
     req.effort = carried.effort;
     req.label_ids = carried.label_ids;
-    let (files, raw) = file.map(crate::inbox::preset::brief_upload).into_iter().unzip();
+    let (mut files, mut raw): (Vec<_>, Vec<_>) =
+        file.map(crate::inbox::preset::brief_upload).into_iter().unzip();
+    files.extend(carry.files);
+    raw.extend(carry.raw);
     Ok((req, files, raw))
+}
+
+/// Only a follow-up the user asked for waits for an offline machine.
+const fn queues_offline(reason: FollowupReason) -> bool {
+    matches!(reason, FollowupReason::Cold | FollowupReason::Manual)
+}
+
+enum Launch {
+    Spawned(SpawnResponse),
+    Queued(Op),
 }
 
 async fn launch<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
     op: &Op,
-) -> Result<SpawnResponse, SpawnFailure> {
+) -> Result<Launch, SpawnFailure> {
+    let caps = state.cached_upload_caps();
     let (req, files, raw) =
-        prepare(state.pool(), ctx, &op.source_session_id, &op.instruction).await?;
-    let (_, Json(launched)) =
-        crate::routes::spawn::try_dispatch_spawn_as(state, ctx, req, files, raw, op.command_id)
+        prepare::<S>(state.pool(), ctx, &op.source_session_id, &op.instruction, caps).await?;
+    let queueable = queues_offline(op.reason())
+        .then(|| (req.clone(), crate::routes::spawn::copy_uploads(&raw)));
+    let failure = match crate::routes::spawn::try_dispatch_spawn_as(
+        state,
+        ctx,
+        req,
+        files,
+        raw,
+        op.command_id,
+    )
+    .await
+    {
+        Ok((_, Json(launched))) => return Ok(Launch::Spawned(launched)),
+        Err(failure) => failure,
+    };
+    let (Some(target), Some((req, raw))) = (failure.queue, queueable) else { return Err(failure) };
+    match queue(state, ctx, op, target, &req, &raw).await {
+        Ok(queued) => Ok(Launch::Queued(queued)),
+        Err(e) => {
+            tracing::warn!(followup = %op.id, error = %e, "queueing the undelivered follow-up");
+            Err(failure)
+        }
+    }
+}
+
+/// Holds the follow-up's spawn as a `queued` session the machine's inbox lane
+/// launches once its daemon is back. The op points at the row before the lane
+/// can deliver it.
+async fn queue<S: SessionsContext>(
+    state: &S,
+    ctx: &AuthContext,
+    op: &Op,
+    target: crate::routes::spawn::QueueTarget,
+    req: &cctui_proto::api::SpawnRequest,
+    raw: &[crate::uploads::RawUpload],
+) -> Result<Op, AppError> {
+    let queued_id = crate::routes::spawn::store_spawn_row(
+        state,
+        req,
+        target.machine_uuid,
+        raw,
+        crate::store::sessions::SessionRowStatus::Queued,
+    )
+    .await?;
+    let queued: Op = sqlx::query_as(concat!(
+        "UPDATE session_followup_ops SET state = 'queued', queued_session_id = $2, \
+             updated_at = now() \
+         WHERE id = $1 RETURNING ",
+        op_columns!()
+    ))
+    .bind(op.id)
+    .bind(queued_id.to_string())
+    .fetch_one(state.pool())
+    .await?;
+    if let Err(e) = crate::routes::spawn::enqueue_spawn(state, ctx, target, req, queued_id).await {
+        sqlx::query("DELETE FROM sessions WHERE id = $1 AND status = 'queued'")
+            .bind(queued_id.to_string())
+            .execute(state.pool())
             .await?;
-    Ok(launched)
+        return Err(e);
+    }
+    Ok(queued)
 }
 
 fn validated_key(raw: &str) -> Result<&str, AppError> {
@@ -542,12 +832,13 @@ pub async fn start<S: SessionsContext>(
         Begun::NoSource => return Err(AppError::new(StatusCode::NOT_FOUND, "session not found")),
     };
     match launch(state, ctx, &op).await {
-        Ok(spawned) => {
+        Ok(Launch::Spawned(spawned)) => {
             launched(state, op.id, &spawned).await?;
             let mut response = op.response();
             response.to = spawned.session_id.map(|s| s.to_string());
             Ok((StatusCode::ACCEPTED, response))
         }
+        Ok(Launch::Queued(queued)) => Ok((StatusCode::ACCEPTED, queued.response())),
         Err(failure) => {
             let (code, Json(e)) = failure.response;
             fail(state, op.id, &e.error).await?;

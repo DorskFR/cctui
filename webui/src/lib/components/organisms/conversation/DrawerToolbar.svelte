@@ -1,7 +1,6 @@
 <script lang="ts">
-	// Conversation toolbar, one row at every width: message filters on the left,
-	// auto-approve, terminal, plugin panes and pins right-aligned. Narrow drawers
-	// drop every label and keep the icons.
+	// Session history and message filters on the left; auto-approve, the panel
+	// toggles, context and pins right-aligned. One row at every width.
 	import {
 		MSG_CATEGORIES,
 		QUICK_FILTERS,
@@ -12,9 +11,13 @@
 	} from './filters';
 	import FilterMenu from './FilterMenu.svelte';
 	import { quickFilterLabel, type MsgCategory, type QuickFilterId, type ViewOpts } from './types';
-	import { Icon, Popover, Toggle } from '@dorsk/tsumikit';
+	import { Icon, Menu, Popover, Switch, Toggle } from '@dorsk/tsumikit';
+	import { panelItems, splitPanels } from './toolbarPanels';
+	import { ComposerFocus } from './composerFocus.svelte';
 	import PinsPanel from './PinsPanel.svelte';
 	import SessionContextChip from './SessionContextChip.svelte';
+	import ThreadMenu from './ThreadMenu.svelte';
+	import type { SessionListItem } from '@bindings/SessionListItem';
 	import type { MessagePin } from '@bindings/MessagePin';
 	import type { Line } from './types';
 	import type { PluginButton } from '#lib/plugins/types.ts';
@@ -33,7 +36,8 @@
 		onjumpseq,
 		onunpin,
 		sessionId,
-		contextAttachable = false
+		contextAttachable = false,
+		thread
 	}: {
 		view: ViewOpts;
 		autoApprove: boolean;
@@ -51,10 +55,29 @@
 		/** Omit to hide the session context chip. */
 		sessionId?: string;
 		contextAttachable?: boolean;
+		/** Omit to hide the session history menu. `onjump` scrolls to a session
+		 *  already in the pane's thread; false → navigate. */
+		thread?: { session: SessionListItem; onjump?: (sessionId: string) => boolean };
 	} = $props();
 
 	// One pinned height for every control, so glyph fonts can't size them.
 	const CTL = 'height:var(--bar-ctl-h);box-sizing:border-box;padding-block:0;line-height:1';
+	const QUICK = `${CTL};min-width:var(--bar-ctl-h);justify-content:center;padding-inline:var(--quick-px)`;
+	const PANEL = `${CTL};min-width:var(--bar-ctl-h);justify-content:center;padding-inline:var(--panel-px)`;
+	const CHIP = `${CTL};min-width:var(--bar-ctl-h);justify-content:center;padding-inline:var(--chip-px)`;
+
+	let hostEl = $state<HTMLElement>();
+	const composer = new ComposerFocus();
+	$effect(() => (hostEl ? composer.attach(hostEl) : undefined));
+
+	const panels = $derived(
+		splitPanels(
+			panelItems(
+				ontoggleTerminal && hasFeature('terminal') ? { open: terminalOpen, toggle: ontoggleTerminal } : null,
+				hasFeature('plugins') ? plugins : []
+			)
+		)
+	);
 
 	const QUICK_TINT: Record<QuickFilterId, string> = {
 		assistant: 'var(--role-assistant)',
@@ -83,22 +106,40 @@
 	}
 </script>
 
-<div class="toolbar">
-	<!-- Quick category toggles + the full per-category picker. A quick chip is
-	     "on" only when every category it covers is on; a partly-on group gets a
-	     dashed border instead. -->
+<div class="tbhost" class:typing={composer.collapse} bind:this={hostEl}>
+<div class="toolbar" class:spill={panels.menu.length > 0}>
+	{#if thread}
+		<ThreadMenu session={thread.session} box="xs" onjump={thread.onjump} />
+	{/if}
+	<!-- A quick toggle is on only when every category it covers is on; a partly-on
+	     group gets a dashed border. -->
 	<div class="tagbar row" data-journey="filters" role="group" aria-label={m.conversation_msg_filter_aria()}>
 		{#each QUICK_FILTERS as q (q.id)}
 			<Toggle
-				pill
 				data-journey="quick"
 				data-journey-key={q.id}
 				pressed={quickOn(view.msgFilter, q.id)}
-				style={`${CTL};--accent: ${QUICK_TINT[q.id]}${quickPartial(view.msgFilter, q.id) ? ';border-style:dashed' : ''}`}
+				style={`${QUICK};--accent: ${QUICK_TINT[q.id]}${quickPartial(view.msgFilter, q.id) ? ';border-style:dashed' : ''}`}
+				aria-label={quickFilterLabel(q.id)}
 				title={quickTitle(q.id)}
 				onclick={() => toggleQuick(q.id)}
 			>
-				{quickFilterLabel(q.id)}
+				{#if q.id === 'user'}
+					<Icon name="user" size={14} />
+				{:else if q.id === 'assistant'}
+					<Icon size={14}
+						><path d="M12 8V4H8" /><rect width="16" height="12" x="4" y="8" rx="2" /><path d="M2 14h2" /><path
+							d="M20 14h2"
+						/><path d="M15 13v2" /><path d="M9 13v2" /></Icon
+					>
+				{:else}
+					<Icon size={14}
+						><path
+							d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"
+						/></Icon
+					>
+				{/if}
+				<span class="qlbl">{quickFilterLabel(q.id)}</span>
 			</Toggle>
 		{/each}
 		<Popover
@@ -126,71 +167,73 @@
 	</div>
 	<div class="behbar row" role="group" aria-label={m.conversation_behavior_aria()}>
 		{#if hasFeature('auto_approve')}
-			<Toggle
-				pressed={autoApprove}
-				tone="warn"
-				style={CTL}
-				title={m.conversation_auto_approve_title()}
-				aria-label={m.conversation_auto_approve_aria()}
-				onclick={ontoggleAuto}
-				><span class="glyph" aria-hidden="true">⚡</span><span class="wide"
-					>{m.conversation_auto_approve_btn()}</span
-				></Toggle
-			>
+			{@const autoLabel = autoApprove ? m.conversation_auto_approve_on() : m.conversation_auto_approve_off()}
+			<label class="auto" title={m.conversation_auto_approve_title()}>
+				<Switch
+					size="sm"
+					label={autoLabel}
+					data-journey="auto-approve"
+					bind:checked={() => autoApprove, () => ontoggleAuto()}
+				/>
+				<span class="autolbl" aria-hidden="true">{autoLabel}</span>
+			</label>
 		{/if}
-		{#if ontoggleTerminal && hasFeature('terminal')}
-			<Toggle
-				pressed={terminalOpen}
-				style={CTL}
-				title={m.conversation_terminal_title()}
-				aria-label={m.drawer_terminal_label()}
-				data-journey="terminal"
-				onclick={ontoggleTerminal}
-				><Icon name="tv" size={12} /><span class="wide">{m.drawer_terminal_label()}</span></Toggle
-			>
-		{/if}
-		{#each hasFeature('plugins') ? plugins : [] as p (p.id)}
-			<Toggle
-				pressed={p.open}
-				style={CTL}
-				title={m.drawer_plugin_toggle({ name: p.label })}
-				aria-label={p.label}
-				data-journey="plugin"
-				data-plugin={p.id}
-				onclick={p.onselect}
-				><Icon name={p.icon} size={12} /><span class="wide">{p.label}</span></Toggle
-			>
+		{#each panels.buttons as p (p.attrs?.['data-plugin'] ?? p.attrs?.['data-journey'])}
+			<Toggle {...p.attrs} pressed={p.pressed} style={PANEL} aria-label={p.label} onclick={p.onselect}>
+				{#if p.icon}<Icon name={p.icon} size={12} />{/if}<span class="plbl">{p.label}</span>
+			</Toggle>
 		{/each}
+		{#if panels.menu.length}
+			<Menu
+				label={m.conversation_panels()}
+				items={panels.menu}
+				placement="bottom-end"
+				variant="toggle"
+				pressed={panels.menu.some((i) => i.pressed)}
+				style={CHIP}
+				data-journey="panels"
+			>
+				{#snippet trigger()}
+					<Icon name="layout-grid" size={12} /><span class="wide">{m.conversation_panels()}</span>
+				{/snippet}
+			</Menu>
+		{/if}
 		{#if sessionId && hasFeature('context')}
-			<SessionContextChip {sessionId} canAttach={contextAttachable} style={CTL} />
+			<SessionContextChip {sessionId} canAttach={contextAttachable} style={CHIP} />
 		{/if}
 		{#if onjumpseq && onunpin}
 			<Popover
 				label={m.conversation_pins_aria()}
 				placement="bottom-end"
 				variant="toggle"
-				style={CTL}
+				style={CHIP}
 			>
 				{#snippet trigger()}
 					<Icon name="pin" size={12} filled={pins.length > 0} />
-					<span class="wide">{m.conversation_pins()}</span>{pins.length ? ` ${pins.length}` : ''}
+					<span class="wide">{m.conversation_pins()}</span>{#if pins.length}<span class="cnt">{pins.length}</span>{/if}
 				{/snippet}
 				<PinsPanel {pins} {lines} onjump={onjumpseq} {onunpin} />
 			</Popover>
 		{/if}
 	</div>
 </div>
+</div>
 
 <style>
+	.tbhost {
+		container: drawer-toolbar / inline-size;
+	}
+	.tbhost.typing {
+		display: none;
+	}
 	.toolbar {
 		display: flex;
 		flex-wrap: nowrap;
 		align-items: center;
 		gap: var(--sp-2) var(--sp-3);
 		padding: var(--sp-2) var(--sp-3);
-		border-bottom: 1px solid var(--border);
+		background: var(--bg-elevated);
 		font-size: var(--fs-xs);
-		container: drawer-toolbar / inline-size;
 		/* Px, not rem: the text-size control must not shift the bar under the cursor. */
 		--bar-ctl-h: 24px;
 		--fs-xs: 12px;
@@ -198,6 +241,9 @@
 		--sp-1: 4px;
 		--sp-2: 8px;
 		--sp-3: 12px;
+		--quick-px: var(--control-px-sm);
+		--panel-px: var(--control-px-sm);
+		--chip-px: var(--control-px-sm);
 	}
 	.tagbar,
 	.behbar {
@@ -205,12 +251,13 @@
 		flex-wrap: nowrap;
 		align-items: center;
 	}
-	.glyph {
+	.auto {
 		display: inline-flex;
 		align-items: center;
-		justify-content: center;
-		min-width: 1em;
-		line-height: 1;
+		gap: var(--sp-1);
+		height: var(--bar-ctl-h);
+		white-space: nowrap;
+		cursor: pointer;
 	}
 	/* Overflow is absorbed by the filters group, never by auto-approve or pins. */
 	.tagbar {
@@ -221,23 +268,70 @@
 	.behbar {
 		flex: none;
 		margin-left: auto;
-		padding-left: var(--sp-3);
-		border-left: 1px solid var(--border);
 	}
 	.narrow {
 		display: none;
 	}
-	/* The full form needs ~940px in the longest locale. */
-	@container drawer-toolbar (max-width: 1000px) {
+	/* Steps measured in fr with the history menu and two panel toggles; a Panels
+	   menu (.spill) needs ~35px more. */
+	@container drawer-toolbar (max-width: 1260px) {
 		.wide {
 			display: none;
 		}
 		.narrow {
 			display: inline;
 		}
-		.behbar {
-			padding-left: 0;
-			border-left: none;
+	}
+	@container drawer-toolbar (max-width: 905px) {
+		.spill {
+			--panel-px: 0;
+		}
+		.spill .plbl {
+			display: none;
+		}
+	}
+	@container drawer-toolbar (max-width: 870px) {
+		.toolbar {
+			--panel-px: 0;
+		}
+		.plbl {
+			display: none;
+		}
+	}
+	@container drawer-toolbar (max-width: 780px) {
+		.spill .autolbl {
+			display: none;
+		}
+	}
+	@container drawer-toolbar (max-width: 745px) {
+		.autolbl {
+			display: none;
+		}
+	}
+	@container drawer-toolbar (max-width: 605px) {
+		.spill {
+			--quick-px: 0;
+		}
+		.spill .qlbl {
+			display: none;
+		}
+	}
+	@container drawer-toolbar (max-width: 570px) {
+		.toolbar {
+			--quick-px: 0;
+		}
+		.qlbl {
+			display: none;
+		}
+	}
+	@container drawer-toolbar (max-width: 420px) {
+		.toolbar {
+			column-gap: var(--sp-1);
+			padding-inline: var(--sp-2);
+			--chip-px: 0;
+		}
+		.cnt {
+			display: none;
 		}
 	}
 </style>
