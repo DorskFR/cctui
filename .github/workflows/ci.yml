@@ -430,7 +430,7 @@ jobs:
           save-if: ${{ env.SAVE_RELEASE_CACHE }}
 
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-zigbuild
 
@@ -606,7 +606,7 @@ jobs:
           save-if: ${{ env.SAVE_RUST_CACHE }}
 
       - name: Install cargo-audit
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-audit
 
