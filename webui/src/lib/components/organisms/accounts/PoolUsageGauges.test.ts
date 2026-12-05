@@ -142,7 +142,8 @@ describe('PoolUsageGauges', () => {
 		render(view(), [usageRow('a2', 'anthropic', [reset(50)])]);
 		const chip = document.querySelector('[data-reset-soon]');
 		expect(chip?.getAttribute('data-reset-soon')).toBe('soon');
-		expect(chip?.textContent).toContain('reset expires in 2d');
+		expect(chip?.textContent).toContain('1 reset · 2d');
+		expect(chip?.getAttribute('title')).toContain('reset expires in 2d');
 		expect(chip?.getAttribute('href')).toMatch(/^\/accounts\/a2\b.*prov-a2.*resets/);
 	});
 

@@ -191,27 +191,34 @@ export function worstResetUrgency(
 	return worst;
 }
 
-/** Always names the soonest expiry: "in 2d" and "in 41d" must not read the same. */
+function timeLeft(s: ResetSummary): string | null {
+	if (s.msLeft === null) return null;
+	return s.urgency === 'none' ? `${Math.round(s.msLeft / DAY_MS)}d` : countdown(s.msLeft);
+}
+
+/** Always names the soonest expiry: "2d" and "41d" must not read the same. */
 export function resetChipText(s: ResetSummary): string {
-	let head = m.reset_soon_count({ n: s.count });
-	if (s.msLeft !== null) {
-		const time = s.urgency === 'none' ? `${Math.round(s.msLeft / DAY_MS)}d` : countdown(s.msLeft);
-		head =
-			s.count > 1
-				? m.reset_soon_next_expires({ count: head, time })
-				: m.reset_soon_expires({ time });
-	}
-	return s.entry.requires_limit ? `${head} · ${m.reset_soon_at_limit()}` : head;
+	const head = m.reset_soon_count({ n: s.count });
+	const time = timeLeft(s);
+	return time === null ? head : `${head} · ${time}`;
 }
 
 export function resetChipTitle(s: ResetSummary): string {
 	const lines = [resetTitle(s.entry)];
 	const restores = resetRestores(s.entry);
 	if (restores) lines.push(m.sessions_limit_reset_clears({ windows: restores }));
+	const time = timeLeft(s);
+	if (time !== null) {
+		lines.push(
+			s.count > 1
+				? m.reset_soon_next_expires({ count: m.reset_soon_count({ n: s.count }), time })
+				: m.reset_soon_expires({ time })
+		);
+	}
 	const expiry = resetExpiry(s.entry);
 	if (expiry) lines.push(expiry);
 	if (s.entry.requires_limit) lines.push(m.sessions_limit_reset_requires_limit());
-	if (s.count > 1) lines.push(m.reset_soon_count({ n: s.count }));
+	if (s.count > 1 && time === null) lines.push(m.reset_soon_count({ n: s.count }));
 	return lines.join('\n');
 }
 

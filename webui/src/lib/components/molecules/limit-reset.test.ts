@@ -254,22 +254,24 @@ describe('resetSummary', () => {
 		const s = resetSummary([row([codex({ expires_at: at(48) })])], NOW, 7);
 		expect(s?.urgency).toBe('soon');
 		expect(s?.count).toBe(1);
-		expect(resetChipText(must(s))).toBe('reset expires in 2d 0h');
+		expect(resetChipText(must(s))).toBe('1 reset · 2d 0h');
 		expect(resetChipTitle(must(s)).split('\n')[0]).toBe('Full reset (Weekly + 5 hr)');
+		expect(resetChipTitle(must(s))).toContain('reset expires in 2d 0h');
 	});
 
 	it('red chip within 24h', () => {
 		const s = resetSummary([row([codex({ expires_at: at(5) })])], NOW, 7);
 		expect(s?.urgency).toBe('imminent');
-		expect(resetChipText(must(s))).toBe('reset expires in 5h00');
+		expect(resetChipText(must(s))).toBe('1 reset · 5h00');
 	});
 
 	it('beyond 7 days the chip stays muted but still names the expiry in days', () => {
 		const s = resetSummary([row([codex({ expires_at: at(24 * 9 + 5) })])], NOW, 7);
 		expect(s?.urgency).toBe('none');
-		expect(resetChipText(must(s))).toBe('reset expires in 9d');
+		expect(resetChipText(must(s))).toBe('1 reset · 9d');
 		const far = resetSummary([row([codex({ expires_at: at(24 * 90) }), codex({ id: 'cr_2', expires_at: at(24 * 120) })])], NOW, 7);
-		expect(resetChipText(must(far))).toBe('2 resets · next expires in 90d');
+		expect(resetChipText(must(far))).toBe('2 resets · 90d');
+		expect(resetChipTitle(must(far))).toContain('2 resets · next expires in 90d');
 	});
 
 	it('no-expiry resets get the count and never a warning', () => {
@@ -296,16 +298,17 @@ describe('resetSummary', () => {
 		expect(s?.urgency).toBe('soon');
 	});
 
-	it('labels a use-at-limit grant so the warning does not push an early claim', () => {
+	it('keeps the use-at-limit rule in the tooltip, not the chip', () => {
 		const s = resetSummary([row([entry({ requires_limit: true, resets_left: 1, expires_at: at(48) })])], NOW, 7);
-		expect(resetChipText(must(s))).toBe('reset expires in 2d 0h · use at limit');
+		expect(resetChipText(must(s))).toBe('1 reset · 2d 0h');
 		expect(resetChipTitle(must(s))).toContain('Only when you hit a limit');
 		const counted = resetSummary(
 			[row([entry({ requires_limit: true, resets_left: 1, expires_at: at(24 * 30) })])],
 			NOW,
 			7
 		);
-		expect(resetChipText(must(counted))).toBe('reset expires in 30d · use at limit');
+		expect(resetChipText(must(counted))).toBe('1 reset · 30d');
+		expect(resetChipTitle(must(counted))).toContain('Only when you hit a limit');
 	});
 
 	it('ignores the at-wall program and already expired entries', () => {
