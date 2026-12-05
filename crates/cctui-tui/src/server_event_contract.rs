@@ -17,7 +17,7 @@ use uuid::Uuid;
 use crate::app::Action;
 use crate::app::server_event::to_actions;
 
-const VARIANT_COUNT: usize = 42;
+const VARIANT_COUNT: usize = 43;
 
 fn uuid() -> Uuid {
     Uuid::nil()

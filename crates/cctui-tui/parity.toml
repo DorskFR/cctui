@@ -2124,6 +2124,11 @@ tui = "handled"
 module = "app/server_event.rs"
 
 [[ws_event]]
+name = "sign_in_link"
+tui = "waived"
+reason = "the TUI terminal view shows the URL itself"
+
+[[ws_event]]
 name = "guard_step_state"
 tui = "handled"
 module = "app/server_event.rs"

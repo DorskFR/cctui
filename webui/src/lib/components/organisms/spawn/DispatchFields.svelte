@@ -35,7 +35,8 @@
 		dispatcherIds,
 		accounts,
 		onsubmit,
-		promptTools
+		promptTools,
+		promptToolsWide = false
 	}: {
 		form: Form;
 		dispatcherIds: string[];
@@ -44,6 +45,7 @@
 		// Submit the spawn form from the prompt textarea (Ctrl/⌘+Enter).
 		onsubmit?: () => void;
 		promptTools?: Snippet;
+		promptToolsWide?: boolean;
 	} = $props();
 
 	// `#` session-mention popover on the prompt (see SessionMention).
@@ -160,7 +162,7 @@
 			}}
 		/>
 		<label class="prompt-label" for="sp-prompt-d">{m.dispatch_prompt_label()}</label>
-		{#if promptTools}<span class="prompt-tools">{@render promptTools()}</span>{/if}
+		{#if promptTools}<span class="prompt-tools" class:wide={promptToolsWide}>{@render promptTools()}</span>{/if}
 	</div>
 	<SessionMention bind:value={form.prompt} el={promptEl} sessions={mentionSessions}>
 		<Textarea
@@ -324,7 +326,7 @@
 		align-items: center;
 		margin-inline-start: auto;
 	}
-	.prompt-tools:has(:global([data-journey='voice-recording'])) {
+	.prompt-tools.wide {
 		flex-basis: 100%;
 		margin-inline-start: 0;
 	}

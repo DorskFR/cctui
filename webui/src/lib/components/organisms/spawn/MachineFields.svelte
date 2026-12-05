@@ -39,7 +39,8 @@
 		promptEl = $bindable(null),
 		cwdCheck = 'unknown',
 		machineName = '',
-		promptTools
+		promptTools,
+		promptToolsWide = false
 	}: {
 		form: Form;
 		machines: MachineResourcesRow[];
@@ -50,6 +51,7 @@
 		cwdCheck?: CwdCheck;
 		machineName?: string;
 		promptTools?: Snippet;
+		promptToolsWide?: boolean;
 	} = $props();
 
 	let revealed = $state<ReadonlySet<string>>(new Set());
@@ -166,7 +168,7 @@
 			}}
 		/>
 		<label class="prompt-label" for="sp-prompt">{m.spawn_prompt_label()}</label>
-		{#if promptTools}<span class="prompt-tools">{@render promptTools()}</span>{/if}
+		{#if promptTools}<span class="prompt-tools" class:wide={promptToolsWide}>{@render promptTools()}</span>{/if}
 	</div>
 	<PromptField
 		{att}
@@ -234,7 +236,7 @@
 		align-items: center;
 		margin-inline-start: auto;
 	}
-	.prompt-tools:has(:global([data-journey='voice-recording'])) {
+	.prompt-tools.wide {
 		flex-basis: 100%;
 		margin-inline-start: 0;
 	}

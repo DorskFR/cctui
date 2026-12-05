@@ -2,7 +2,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 
-const copyText = vi.fn(async () => undefined);
+const { copyText } = vi.hoisted(() => ({ copyText: vi.fn(async () => undefined) }));
 vi.mock('#lib/clipboard.ts', () => ({ copyText }));
 
 import SignInLinkCard from './SignInLinkCard.svelte';
