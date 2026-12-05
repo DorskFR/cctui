@@ -18,7 +18,7 @@ const { h, tracked } = vi.hoisted(() => {
 });
 
 vi.mock('@opentelemetry/api', tracked('@opentelemetry/api'));
-vi.mock('@opentelemetry/sdk-trace-web', tracked('@opentelemetry/sdk-trace-web'));
+vi.mock('@opentelemetry/sdk-trace', tracked('@opentelemetry/sdk-trace'));
 vi.mock('@opentelemetry/core', tracked('@opentelemetry/core'));
 vi.mock('@opentelemetry/resources', tracked('@opentelemetry/resources'));
 vi.mock('./otelExporter', () => {
