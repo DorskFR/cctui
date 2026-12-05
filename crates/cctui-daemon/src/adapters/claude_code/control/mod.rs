@@ -34,6 +34,7 @@ use super::transcript::{self, OffsetStore, default_projects_root};
 use super::{SessionMap, socket};
 use crate::adapter_runtime::{CommandOutcome, Handled, Interrupter, SessionDriver};
 
+mod boot_grace;
 mod delivered;
 mod diagnose;
 mod hookless_turn;
@@ -416,6 +417,7 @@ pub struct Driver {
     /// off the roster.
     dead_shorts: HashSet<String>,
     liveness: liveness::Liveness,
+    boot_grace: boot_grace::BootGrace,
     /// Shorts the last `list` reported with a non-fleet `source`. No automatic
     /// path may attach to, kill or `claude rm` one of these.
     foreign_shorts: HashSet<String>,
@@ -843,6 +845,7 @@ impl Driver {
             transcript_reads: HashMap::new(),
             dead_shorts: HashSet::new(),
             liveness: liveness::Liveness::default(),
+            boot_grace: boot_grace::BootGrace::default(),
             foreign_shorts: HashSet::new(),
             native_live: false,
             session_to_local: Arc::new(Mutex::new(HashMap::new())),
