@@ -66,6 +66,7 @@ pub async fn handle_event<S: SessionsContext>(
         }
         e @ (AdapterEvent::Diagnose { .. }
         | AdapterEvent::PtyChunk { .. }
+        | AdapterEvent::SignInLink { .. }
         | AdapterEvent::TextDelta { .. }
         | AdapterEvent::GuardStepState { .. }
         | AdapterEvent::CommandResult { .. }) => {

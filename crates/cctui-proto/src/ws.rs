@@ -960,6 +960,11 @@ pub enum ServerEvent {
         session_id: String,
         data: String,
     },
+    /// A sign-in URL the session's terminal printed. Not persisted.
+    SignInLink {
+        session_id: String,
+        url: String,
+    },
     /// The session's workflow-guard step changed (or was first reported).
     GuardStepState {
         session_id: String,

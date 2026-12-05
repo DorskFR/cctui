@@ -237,6 +237,7 @@ pub fn session_scope(frame: &DaemonFrameUp) -> Option<&str> {
                 | AdapterEvent::PlanResolved { local_id }
                 | AdapterEvent::Diagnose { local_id, .. }
                 | AdapterEvent::PtyChunk { local_id, .. }
+                | AdapterEvent::SignInLink { local_id, .. }
                 | AdapterEvent::TextDelta { local_id, .. }
                 | AdapterEvent::GuardStepState { local_id, .. }
                 | AdapterEvent::TranscriptMark { local_id, .. }

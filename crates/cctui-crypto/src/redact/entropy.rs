@@ -2,6 +2,7 @@
 //! every long identifier, path and digest.
 
 use super::floor_boundary;
+use super::signin::in_public_oauth_param;
 
 pub const MIN_BASE64_LEN: usize = 40;
 pub const MIN_BASE64_ENTROPY: f64 = 4.5;
@@ -65,7 +66,10 @@ fn in_pem_block(hay: &str, start: usize, end: usize) -> bool {
 pub fn base64_secret(hay: &str, start: usize, end: usize) -> bool {
     let run = hay[start..end].trim_end_matches('=');
     let b = run.as_bytes();
-    if b.len() < MIN_BASE64_LEN || SRI_PREFIXES.iter().any(|p| run.starts_with(p)) {
+    if b.len() < MIN_BASE64_LEN
+        || SRI_PREFIXES.iter().any(|p| run.starts_with(p))
+        || in_public_oauth_param(hay, start, end)
+    {
         return false;
     }
     let count = |f: fn(&u8) -> bool| b.iter().filter(|c| f(c)).count();
@@ -91,7 +95,10 @@ pub fn base64_secret(hay: &str, start: usize, end: usize) -> bool {
 /// A long random hex run that is not digest-sized and not labelled as a digest.
 pub fn hex_secret(hay: &str, start: usize, end: usize) -> bool {
     let b = &hay.as_bytes()[start..end];
-    if b.len() < MIN_HEX_LEN || DIGEST_HEX_LENS.contains(&b.len()) {
+    if b.len() < MIN_HEX_LEN
+        || DIGEST_HEX_LENS.contains(&b.len())
+        || in_public_oauth_param(hay, start, end)
+    {
         return false;
     }
     let label = hay[floor_boundary(hay, start.saturating_sub(DIGEST_LABEL_WINDOW))..start]

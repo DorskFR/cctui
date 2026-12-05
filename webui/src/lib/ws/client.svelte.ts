@@ -113,6 +113,7 @@ export class WsClient {
 	 * bytes are never buffered — a terminal that mounts late relies on the fresh
 	 * attach's full-screen repaint, not replay. */
 	private ptyCbs = new KeyedListeners<Uint8Array>();
+	private signInCbs = new KeyedListeners<string>();
 	/** Sessions this client is watching the live terminal of, re-sent on
 	 * reconnect so the daemon stream resumes after a drop. */
 	private ptyWatched = new Set<string>();
@@ -202,6 +203,10 @@ export class WsClient {
 			}
 			case 'pty_chunk': {
 				if (this.ptyCbs.has(msg.session_id)) this.ptyCbs.emit(msg.session_id, decodeBase64(msg.data));
+				break;
+			}
+			case 'sign_in_link': {
+				this.signInCbs.emit(msg.session_id, msg.url);
 				break;
 			}
 			case 'text_delta': {
@@ -527,6 +532,10 @@ export class WsClient {
 	 * unsubscribe fn. Bytes are raw terminal output to feed straight into xterm. */
 	onPty(id: string, cb: PtyCb): () => void {
 		return this.ptyCbs.add(id, cb);
+	}
+
+	onSignInLink(id: string, cb: (url: string) => void): () => void {
+		return this.signInCbs.add(id, cb);
 	}
 
 	/** Receive a session's assistant text as it streams. The first listener

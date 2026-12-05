@@ -132,6 +132,7 @@ const fixtures = {
 	},
 	tool_call_blocked: { type: 'tool_call_blocked', session_id: SID, tool_name: 'Bash', rule: 'rm -rf' },
 	pty_chunk: { type: 'pty_chunk', session_id: SID, data: 'aGk=' },
+	sign_in_link: { type: 'sign_in_link', session_id: SID, url: 'https://claude.com/cai/oauth/authorize?state=x' },
 	guard_step_state: {
 		type: 'guard_step_state',
 		session_id: SID,
@@ -611,6 +612,15 @@ describe('onFrame, one fixture per ServerEvent variant', () => {
 		c.onPty(SID, (d) => chunks.push(d));
 		sock.deliver(fixtures.pty_chunk);
 		expect(Array.from(chunks[0])).toEqual([104, 105]);
+	});
+
+	it('sign_in_link reaches only its session listener', () => {
+		const { c, sock } = setup();
+		const urls: string[] = [];
+		c.onSignInLink(SID, (u) => urls.push(u));
+		sock.deliver({ ...fixtures.sign_in_link, session_id: 'other' });
+		sock.deliver(fixtures.sign_in_link);
+		expect(urls).toEqual([fixtures.sign_in_link.url]);
 	});
 
 	it('user_actions reaches the per-session listener and flags the session as needing input', () => {
