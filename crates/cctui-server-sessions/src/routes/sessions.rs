@@ -3382,11 +3382,12 @@ pub async fn get_result<S: SessionsContext>(
     State(state): State<S>,
     Path(session_id): Path<String>,
 ) -> Result<Json<SessionResult>, AppError> {
-    let row: Option<ResultRow> = sqlx::query_as(
+    let row: Option<ResultRow> = sqlx::query_as(concat!(
         "SELECT adapter_id, end_reason, ended_at, status, tempo, agent_state, activity, \
-                soft_limit_reason \
-         FROM sessions WHERE id = $1",
-    )
+                soft_limit_reason, ",
+        crate::results::turn_outcome_column!(),
+        " FROM sessions WHERE id = $1",
+    ))
     .bind(&session_id)
     .fetch_optional(state.pool())
     .await?;
@@ -5565,6 +5566,7 @@ mod tests {
             agent_state: agent_state.map(str::to_owned),
             activity: None,
             soft_limit_reason: None,
+            turn_outcome: false,
         }
     }
 
@@ -5603,6 +5605,30 @@ mod tests {
         let mut ended = result_row("codex", Some("active"), Some("working"));
         ended.ended_at = Some(Utc::now());
         assert!(ended.done());
+    }
+
+    #[test]
+    fn an_outcome_for_the_newest_turn_is_done_unless_the_session_is_busy() {
+        for adapter in ["claude-code", "codex", "opencode"] {
+            let mut hookless = result_row(adapter, None, None);
+            assert!(!hookless.done(), "{adapter}");
+            hookless.turn_outcome = true;
+            assert!(hookless.done(), "{adapter}");
+        }
+        for (tempo, state) in [
+            (Some("active"), None),
+            (Some("blocked"), None),
+            (None, Some("working")),
+            (None, Some("running")),
+        ] {
+            let mut busy = result_row("claude-code", tempo, state);
+            busy.turn_outcome = true;
+            assert!(!busy.done(), "{tempo:?} {state:?}");
+        }
+        let mut locked = result_row("claude-code", None, None);
+        locked.turn_outcome = true;
+        locked.soft_limit_reason = Some("switch account".to_owned());
+        assert!(!locked.done());
     }
 
     fn contents(rows: &[super::RenderableRow]) -> Vec<String> {

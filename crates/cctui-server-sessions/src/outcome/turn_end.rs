@@ -39,13 +39,23 @@ pub fn decide(facts: &TurnFacts) -> Option<DeclareOutcomeRequest> {
 
 /// The turn starts at the newest non-meta user message; an outcome whose
 /// `turn_seq` is at or past it belongs to this turn.
-pub(super) const FACTS_SQL: &str = "\
-    WITH turn AS ( \
-        SELECT COALESCE(( \
-            SELECT id FROM stream_events \
-            WHERE session_id = $1 AND event_type = 'message' AND payload->>'role' = 'user' \
-              AND (payload->'meta') IS DISTINCT FROM 'true'::jsonb \
-            ORDER BY id DESC LIMIT 1), 0) AS start) \
+macro_rules! turn_start {
+    ($session:literal) => {
+        concat!(
+            "COALESCE((SELECT id FROM stream_events WHERE session_id = ",
+            $session,
+            " AND event_type = 'message' AND payload->>'role' = 'user' \
+               AND (payload->'meta') IS DISTINCT FROM 'true'::jsonb \
+             ORDER BY id DESC LIMIT 1), 0)"
+        )
+    };
+}
+pub(crate) use turn_start;
+
+pub(super) const FACTS_SQL: &str = concat!(
+    "WITH turn AS (SELECT ",
+    turn_start!("$1"),
+    " AS start) \
     SELECT \
         EXISTS (SELECT 1 FROM session_outcomes o \
                 WHERE o.session_id = $1 AND COALESCE(o.turn_seq, 0) >= turn.start) AS declared, \
@@ -64,7 +74,8 @@ pub(super) const FACTS_SQL: &str = "\
         (SELECT count(*) FROM sessions \
          WHERE parent_id = $1 AND status IN ('active', 'inactive') \
            AND tempo IN ('active', 'blocked')) AS live_children \
-    FROM turn";
+    FROM turn"
+);
 
 pub async fn evaluate<S: SessionsContext>(state: &S, session_id: &str) -> Result<(), AppError> {
     let mut tx = state.pool().begin().await?;

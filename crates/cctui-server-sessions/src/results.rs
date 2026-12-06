@@ -26,6 +26,19 @@ fn bucket_from_signals(
     classify(&input, pr_cache)
 }
 
+/// Selected from `sessions`: whether its newest turn has an outcome.
+macro_rules! turn_outcome_column {
+    () => {
+        concat!(
+            "EXISTS (SELECT 1 FROM session_outcomes o WHERE o.session_id = sessions.id \
+               AND COALESCE(o.turn_seq, 0) >= ",
+            crate::outcome::turn_end::turn_start!("sessions.id"),
+            ") AS turn_outcome"
+        )
+    };
+}
+pub(crate) use turn_outcome_column;
+
 #[derive(sqlx::FromRow)]
 pub struct ResultRow {
     pub adapter_id: Option<String>,
@@ -36,21 +49,26 @@ pub struct ResultRow {
     pub agent_state: Option<String>,
     pub activity: Option<String>,
     pub soft_limit_reason: Option<String>,
+    pub turn_outcome: bool,
 }
 
 impl ResultRow {
-    /// Ended, archived, or idle after a finished turn: the bucket the list
-    /// files as `Done`, never while the adapter still reports the turn busy.
+    /// Ended, archived, idle after a finished turn (the bucket the list files
+    /// as `Done`), or holding an outcome for its newest turn; never while the
+    /// adapter still reports the turn busy.
     #[must_use]
     pub fn done(&self) -> bool {
         if self.ended_at.is_some() || self.status == SessionRowStatus::Archived.as_str() {
             return true;
         }
+        let busy = matches!(self.tempo.as_deref(), Some("active" | "blocked"))
+            || matches!(self.agent_state.as_deref(), Some("working" | "running"));
+        if self.turn_outcome && !busy && self.soft_limit_reason.is_none() {
+            return true;
+        }
         if matches!(self.adapter_id.as_deref(), Some("codex" | "opencode")) {
             return self.idle_after_turn();
         }
-        let busy = matches!(self.tempo.as_deref(), Some("active" | "blocked"))
-            || matches!(self.agent_state.as_deref(), Some("working" | "running"));
         let bucket = bucket_from_signals(
             self.tempo.as_deref(),
             self.agent_state.as_deref(),

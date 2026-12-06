@@ -305,6 +305,104 @@ async fn a_finished_turn_on_a_live_session_is_done() {
     assert_eq!(result.final_assistant_text.as_deref(), Some("answer"));
 }
 
+fn declared_result() -> cctui_proto::api::outcome::DeclareOutcomeRequest {
+    cctui_proto::api::outcome::DeclareOutcomeRequest {
+        status: cctui_proto::api::outcome::OutcomeStatus::Result,
+        headline: "answered".to_owned(),
+        body: None,
+        evidence: Vec::new(),
+        source: cctui_proto::api::outcome::OutcomeSource::Tool,
+    }
+}
+
+#[tokio::test]
+async fn a_hookless_turn_end_with_an_inferred_outcome_is_done() {
+    let Some((state, _, sid)) =
+        result_session("a_hookless_turn_end_with_an_inferred_outcome_is_done").await
+    else {
+        return;
+    };
+    store_answer(&state.pool, &sid).await;
+    set_signals(&state.pool, &sid, "status = 'inactive'").await;
+    assert!(!result_of(&state, &sid).await.unwrap().done, "no turn end yet");
+    cctui_server_sessions::outcome::turn_end::evaluate(&state, &sid).await.unwrap();
+    let result = result_of(&state, &sid).await.unwrap();
+    assert!(result.done);
+    assert_eq!(result.end_reason, None);
+    assert_eq!(result.final_assistant_text.as_deref(), Some("answer"));
+}
+
+#[tokio::test]
+async fn a_declared_result_on_the_newest_turn_is_done() {
+    let Some((state, _, sid)) =
+        result_session("a_declared_result_on_the_newest_turn_is_done").await
+    else {
+        return;
+    };
+    store_answer(&state.pool, &sid).await;
+    cctui_server_sessions::outcome::declare(&state, &sid, &declared_result()).await.unwrap();
+    let result = result_of(&state, &sid).await.unwrap();
+    assert!(result.done);
+    assert_eq!(result.final_assistant_text.as_deref(), Some("answer"));
+}
+
+#[tokio::test]
+async fn a_follow_up_message_reopens_the_result_until_its_turn_has_an_outcome() {
+    let Some((state, _, sid)) =
+        result_session("a_follow_up_message_reopens_the_result_until_its_turn_has_an_outcome")
+            .await
+    else {
+        return;
+    };
+    store_answer(&state.pool, &sid).await;
+    cctui_server_sessions::outcome::declare(&state, &sid, &declared_result()).await.unwrap();
+    assert!(result_of(&state, &sid).await.unwrap().done);
+    store_rows(
+        &state.pool,
+        &sid,
+        &[
+            ("message", serde_json::json!({"role": "user", "text": "fix the summary"})),
+            ("message", serde_json::json!({"role": "user", "text": "<reminder>", "meta": true})),
+        ],
+    )
+    .await;
+    assert!(!result_of(&state, &sid).await.unwrap().done, "the new turn has no outcome");
+    store_rows(
+        &state.pool,
+        &sid,
+        &[(
+            "message",
+            serde_json::json!({"role": "assistant", "text": "fixed", "message_id": "m2"}),
+        )],
+    )
+    .await;
+    cctui_server_sessions::outcome::turn_end::evaluate(&state, &sid).await.unwrap();
+    let result = result_of(&state, &sid).await.unwrap();
+    assert!(result.done);
+    assert_eq!(result.final_assistant_text.as_deref(), Some("fixed"));
+}
+
+#[tokio::test]
+async fn a_busy_session_with_an_older_turn_outcome_is_not_done() {
+    let Some((state, _, sid)) =
+        result_session("a_busy_session_with_an_older_turn_outcome_is_not_done").await
+    else {
+        return;
+    };
+    store_answer(&state.pool, &sid).await;
+    cctui_server_sessions::outcome::declare(&state, &sid, &declared_result()).await.unwrap();
+    store_rows(
+        &state.pool,
+        &sid,
+        &[("message", serde_json::json!({"role": "user", "text": "one more thing"}))],
+    )
+    .await;
+    for busy in ["tempo = 'active'", "tempo = 'blocked'", "tempo = NULL, agent_state = 'working'"] {
+        set_signals(&state.pool, &sid, busy).await;
+        assert!(!result_of(&state, &sid).await.unwrap().done, "{busy}");
+    }
+}
+
 #[tokio::test]
 async fn a_turn_waiting_on_input_is_not_done() {
     let Some((state, _, sid)) = result_session("a_turn_waiting_on_input_is_not_done").await else {
