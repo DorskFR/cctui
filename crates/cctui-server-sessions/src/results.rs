@@ -26,14 +26,19 @@ fn bucket_from_signals(
     classify(&input, pr_cache)
 }
 
-/// Selected from `sessions`: whether its newest turn has an outcome.
+/// Selected from `sessions`: whether its newest turn has an outcome, and
+/// whether one was written by the turn-end evaluation (`text`/`inferred`).
 macro_rules! turn_outcome_column {
     () => {
         concat!(
             "EXISTS (SELECT 1 FROM session_outcomes o WHERE o.session_id = sessions.id \
                AND COALESCE(o.turn_seq, 0) >= ",
             crate::outcome::turn_end::turn_start!("sessions.id"),
-            ") AS turn_outcome"
+            ") AS turn_outcome, \
+             EXISTS (SELECT 1 FROM session_outcomes o WHERE o.session_id = sessions.id \
+               AND o.source IN ('text', 'inferred') AND COALESCE(o.turn_seq, 0) >= ",
+            crate::outcome::turn_end::turn_start!("sessions.id"),
+            ") AS turn_ended_outcome"
         )
     };
 }
@@ -50,20 +55,29 @@ pub struct ResultRow {
     pub activity: Option<String>,
     pub soft_limit_reason: Option<String>,
     pub turn_outcome: bool,
+    pub turn_ended_outcome: bool,
 }
 
 impl ResultRow {
     /// Ended, archived, idle after a finished turn (the bucket the list files
     /// as `Done`), or holding an outcome for its newest turn; never while the
-    /// adapter still reports the turn busy.
+    /// adapter still reports the turn busy. `blocked` after the turn-end
+    /// outcome is Claude Code reading the final message as a question, not a
+    /// live prompt: a prompt keeps the turn open, so no turn-end outcome exists.
     #[must_use]
     pub fn done(&self) -> bool {
         if self.ended_at.is_some() || self.status == SessionRowStatus::Archived.as_str() {
             return true;
         }
-        let busy = matches!(self.tempo.as_deref(), Some("active" | "blocked"))
+        let working = self.tempo.as_deref() == Some("active")
             || matches!(self.agent_state.as_deref(), Some("working" | "running"));
-        if self.turn_outcome && !busy && self.soft_limit_reason.is_none() {
+        let blocked = self.tempo.as_deref() == Some("blocked");
+        let busy = working || blocked;
+        if self.turn_outcome
+            && !working
+            && (!blocked || self.turn_ended_outcome)
+            && self.soft_limit_reason.is_none()
+        {
             return true;
         }
         if matches!(self.adapter_id.as_deref(), Some("codex" | "opencode")) {
