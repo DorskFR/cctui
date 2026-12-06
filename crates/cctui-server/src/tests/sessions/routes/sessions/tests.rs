@@ -413,6 +413,37 @@ async fn a_turn_waiting_on_input_is_not_done() {
 }
 
 #[tokio::test]
+async fn a_turn_end_outcome_is_done_though_the_final_message_reads_as_blocked() {
+    let Some((state, _, sid)) =
+        result_session("a_turn_end_outcome_is_done_though_the_final_message_reads_as_blocked")
+            .await
+    else {
+        return;
+    };
+    store_answer(&state.pool, &sid).await;
+    set_signals(&state.pool, &sid, "tempo = 'blocked', agent_state = 'blocked'").await;
+    assert!(!result_of(&state, &sid).await.unwrap().done, "no turn end yet");
+    cctui_server_sessions::outcome::turn_end::evaluate(&state, &sid).await.unwrap();
+    let result = result_of(&state, &sid).await.unwrap();
+    assert!(result.done);
+    assert_eq!(result.final_assistant_text.as_deref(), Some("answer"));
+}
+
+#[tokio::test]
+async fn a_blocked_turn_without_a_turn_end_outcome_is_not_done() {
+    let Some((state, _, sid)) =
+        result_session("a_blocked_turn_without_a_turn_end_outcome_is_not_done").await
+    else {
+        return;
+    };
+    store_answer(&state.pool, &sid).await;
+    set_signals(&state.pool, &sid, "tempo = 'blocked', agent_state = 'blocked'").await;
+    assert!(!result_of(&state, &sid).await.unwrap().done, "no outcome for the newest turn");
+    cctui_server_sessions::outcome::declare(&state, &sid, &declared_result()).await.unwrap();
+    assert!(!result_of(&state, &sid).await.unwrap().done, "declared mid-turn, prompt still open");
+}
+
+#[tokio::test]
 async fn codex_and_opencode_turns_read_done_only_after_going_idle() {
     let turns = [
         ("codex", "tempo = 'active', agent_state = 'working'", "agent_state = 'idle'"),

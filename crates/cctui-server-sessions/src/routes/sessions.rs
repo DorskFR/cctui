@@ -5567,6 +5567,7 @@ mod tests {
             activity: None,
             soft_limit_reason: None,
             turn_outcome: false,
+            turn_ended_outcome: false,
         }
     }
 
@@ -5627,6 +5628,29 @@ mod tests {
         }
         let mut locked = result_row("claude-code", None, None);
         locked.turn_outcome = true;
+        locked.soft_limit_reason = Some("switch account".to_owned());
+        assert!(!locked.done());
+    }
+
+    #[test]
+    fn blocked_after_a_turn_end_outcome_is_done_but_not_during_a_live_prompt() {
+        let mut answered = result_row("claude-code", Some("blocked"), Some("blocked"));
+        answered.turn_outcome = true;
+        answered.turn_ended_outcome = true;
+        assert!(answered.done());
+
+        let mut waiting = result_row("claude-code", Some("blocked"), Some("blocked"));
+        assert!(!waiting.done(), "no outcome for the newest turn");
+        waiting.turn_outcome = true;
+        assert!(!waiting.done(), "an outcome declared mid-turn does not end it");
+
+        for (tempo, state) in [(Some("active"), None), (Some("blocked"), Some("working"))] {
+            let mut busy = result_row("claude-code", tempo, state);
+            busy.turn_outcome = true;
+            busy.turn_ended_outcome = true;
+            assert!(!busy.done(), "{tempo:?} {state:?}");
+        }
+        let mut locked = answered;
         locked.soft_limit_reason = Some("switch account".to_owned());
         assert!(!locked.done());
     }
