@@ -620,6 +620,9 @@ install_transparent_rules() {
             else
                 iptables -t nat -A OUTPUT -p "$_p" -d "$_dns" --dport 53 \
                     -j DNAT --to-destination "$_rdns:53"
+                iptables -t raw -A OUTPUT -m owner --uid-owner "$PROXY_UID" -p "$_p" \
+                    -d "$_dns" --dport 53 -j NOTRACK
+                iptables -t raw -A PREROUTING -p "$_p" -s "$_dns" --sport 53 -j NOTRACK
             fi
         done
         log "iptables: DNS to $_dns:53 -> $_rdns:53"

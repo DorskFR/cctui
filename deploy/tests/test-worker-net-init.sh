@@ -54,10 +54,11 @@ before "proxy RETURN precedes the REDIRECT" \
     "iptables -t nat -A OUTPUT -m owner --uid-owner 1337 -j RETURN" "$REDIRECT"
 before "proxy ACCEPT precedes the REJECT" \
     "iptables -A OUTPUT -m owner --uid-owner 1337 -j ACCEPT" "$REJECT"
-if grep -- '--uid-owner' <<<"$OUT" | grep -qvE -- '-m owner --uid-owner 1337 -j (RETURN|ACCEPT)$'; then
-  bad "an owner match other than the proxy's RETURN/ACCEPT: $(grep -- '--uid-owner' <<<"$OUT" | grep -vE -- '--uid-owner 1337 ')"
+owner_ok='-m owner --uid-owner 1337 (-j (RETURN|ACCEPT)|-p (udp|tcp) -d 10\.43\.0\.10 --dport 53 -j NOTRACK)$'
+if grep -- '--uid-owner' <<<"$OUT" | grep -qvE -- "$owner_ok"; then
+  bad "an owner match other than the proxy's RETURN/ACCEPT/DNS NOTRACK: $(grep -- '--uid-owner' <<<"$OUT" | grep -vE -- "$owner_ok")"
 else
-  ok "every owner match is the proxy's RETURN/ACCEPT"
+  ok "every owner match is the proxy's RETURN/ACCEPT/DNS NOTRACK"
 fi
 if grep -qE -- '! --uid-owner|! -m owner' <<<"$OUT"; then
   bad "negated owner match (also matches socketless packets)"
@@ -89,10 +90,21 @@ before "DNS DNAT precedes the REDIRECT" \
 has "UDP/53 to the restricted resolver accepted" "iptables -A OUTPUT -p udp -d $R --dport 53 -j ACCEPT"
 has "TCP/53 to the restricted resolver accepted" "iptables -A OUTPUT -p tcp -d $R --dport 53 -j ACCEPT"
 before "DNS accept precedes the REJECT" "iptables -A OUTPUT -p udp -d $R --dport 53 -j ACCEPT" "$REJECT"
-if grep -E '^iptables .*10\.43\.0\.10' <<<"$OUT" | grep -qv -- '--dport 53 -j DNAT'; then
-  bad "the recursing pod resolver is reachable: $(grep -E '^iptables .*10\.43\.0\.10' <<<"$OUT" | grep -v DNAT)"
+if grep -E '^iptables .*10\.43\.0\.10' <<<"$OUT" | grep -v -- '^iptables -t raw ' | grep -qv -- '--dport 53 -j DNAT'; then
+  bad "the recursing pod resolver is reachable: $(grep -E '^iptables .*10\.43\.0\.10' <<<"$OUT" | grep -v -e DNAT -e '-t raw')"
 else
   ok "the pod resolver is only a DNAT source"
+fi
+for p in udp tcp; do
+  has "proxy $p DNS to the pod resolver untracked" \
+      "iptables -t raw -A OUTPUT -m owner --uid-owner 1337 -p $p -d 10.43.0.10 --dport 53 -j NOTRACK"
+  has "$p DNS replies from the pod resolver untracked" \
+      "iptables -t raw -A PREROUTING -p $p -s 10.43.0.10 --sport 53 -j NOTRACK"
+done
+if grep -E -- '-t raw ' <<<"$OUT" | grep -qvE -- '(--dport|--sport) 53 -j NOTRACK$'; then
+  bad "raw rule other than the DNS NOTRACK: $(grep -E -- '-t raw ' <<<"$OUT" | grep -vE -- 'NOTRACK$')"
+else
+  ok "raw rules are only the DNS NOTRACK"
 fi
 accepts=$(grep -E '^iptables -A OUTPUT .*-j ACCEPT$' <<<"$OUT" \
   | grep -vxF -e "iptables -A OUTPUT -m owner --uid-owner 1337 -j ACCEPT" \
@@ -112,6 +124,7 @@ run_ok "$TMP/resolv.conf"
 has "UDP DNS RETURNed to the pod resolver" "iptables -t nat -A OUTPUT -p udp -d 10.43.0.10 --dport 53 -j RETURN"
 has "UDP/53 to the pod resolver accepted" "iptables -A OUTPUT -p udp -d 10.43.0.10 --dport 53 -j ACCEPT"
 not "no any-port RETURN to the pod resolver" "iptables -t nat -A OUTPUT -d 10.43.0.10 -j RETURN"
+if grep -q -- '-t raw ' <<<"$OUT"; then bad "NOTRACK without a DNS redirect"; else ok "no NOTRACK without a DNS redirect"; fi
 if grep -q 'WARNING: no restricted resolver' <<<"$OUT"; then ok "warning logged"; else bad "no warning"; fi
 
 echo "== 5. explicit resolver unresolvable: hard failure =="
@@ -134,6 +147,7 @@ run_ok "$TMP/resolv.conf" WORKER_DNS_RESOLVER="$R" PROXY_UID=4242 PROXY_PORT=999
 has "custom proxy uid RETURN" "iptables -t nat -A OUTPUT -m owner --uid-owner 4242 -j RETURN"
 has "custom proxy uid ACCEPT" "iptables -A OUTPUT -m owner --uid-owner 4242 -j ACCEPT"
 has "custom port REDIRECT" "iptables -t nat -A OUTPUT -p tcp -j REDIRECT --to-port 9999"
+has "custom proxy uid DNS NOTRACK" "iptables -t raw -A OUTPUT -m owner --uid-owner 4242 -p udp -d 10.43.0.10 --dport 53 -j NOTRACK"
 not "default proxy uid gone" "iptables -t nat -A OUTPUT -m owner --uid-owner 1337 -j RETURN"
 
 echo "== 8. exempt hosts bypass the REDIRECT =="

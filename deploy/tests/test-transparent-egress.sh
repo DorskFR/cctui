@@ -46,6 +46,7 @@ before "proxy accept precedes the metadata REJECT" \
     "iptables -A OUTPUT -d 169.254.0.0/16 -j REJECT"
 has "loopback accepted" "iptables -A OUTPUT -o lo -j ACCEPT"
 has "resolver kept as is" "iptables -t nat -A OUTPUT -p udp -d 192.168.65.7 --dport 53 -j RETURN"
+if grep -q -- '-t raw ' <<<"$OUT"; then bad "NOTRACK without a DNS redirect"; else ok "no NOTRACK without a DNS redirect"; fi
 has "UDP/53 to the resolver accepted" "iptables -A OUTPUT -p udp -d 192.168.65.7 --dport 53 -j ACCEPT"
 has "TCP/53 to the resolver accepted" "iptables -A OUTPUT -p tcp -d 192.168.65.7 --dport 53 -j ACCEPT"
 has "everything non-TCP REJECTed" "iptables -A OUTPUT ! -p tcp -j REJECT"
@@ -72,6 +73,12 @@ has "UDP DNATed" "iptables -t nat -A OUTPUT -p udp -d 192.168.65.7 --dport 53 -j
 has "TCP DNATed" "iptables -t nat -A OUTPUT -p tcp -d 192.168.65.7 --dport 53 -j DNAT --to-destination 10.9.9.53:53"
 has "restricted resolver accepted" "iptables -A OUTPUT -p udp -d 10.9.9.53 --dport 53 -j ACCEPT"
 not "pod resolver not accepted" "iptables -A OUTPUT -p udp -d 192.168.65.7 --dport 53 -j ACCEPT"
+for p in udp tcp; do
+  has "proxy $p DNS to the pod resolver untracked" \
+      "iptables -t raw -A OUTPUT -m owner --uid-owner 1337 -p $p -d 192.168.65.7 --dport 53 -j NOTRACK"
+  has "$p DNS replies from the pod resolver untracked" \
+      "iptables -t raw -A PREROUTING -p $p -s 192.168.65.7 --sport 53 -j NOTRACK"
+done
 WORKER_DNS_RESOLVER=dns.example
 OUT=$(install_transparent_rules "$TMP/resolv.conf")
 has "a resolver name is resolved" "iptables -A OUTPUT -p udp -d 203.0.113.7 --dport 53 -j ACCEPT"
