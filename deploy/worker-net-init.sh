@@ -75,6 +75,10 @@ if [ -n "$_dns" ]; then
             ipt -t nat -A OUTPUT -p "$_p" -d "$_dns" --dport 53 -j RETURN
         else
             ipt -t nat -A OUTPUT -p "$_p" -d "$_dns" --dport 53 -j DNAT --to-destination "$_rdns:53"
+            # NAT is decided per conntrack entry: untracked, a proxy query from
+            # a port an agent query just used can't inherit that entry's DNAT.
+            ipt -t raw -A OUTPUT -m owner --uid-owner "$PROXY_UID" -p "$_p" -d "$_dns" --dport 53 -j NOTRACK
+            ipt -t raw -A PREROUTING -p "$_p" -s "$_dns" --sport 53 -j NOTRACK
         fi
     done
     log "iptables: DNS to $_dns:53 -> $_rdns:53"
