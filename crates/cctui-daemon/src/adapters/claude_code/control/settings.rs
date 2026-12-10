@@ -487,15 +487,17 @@ fn write_hook_settings_in(
             "timeout": 5,
         }],
     });
-    let worktree_guard = json!({
-        "matcher": "Agent|Task",
-        "hooks": [{
-            "type": "command",
-            "command": ask_hook_command(&exe, "pre", &sock, false),
-            "timeout": 5,
-        }],
-    });
-    let pre_hooks = json!([hook("pre"), perm_hook, plan_guard, worktree_guard]);
+    let mut pre_hooks = vec![hook("pre"), perm_hook, plan_guard];
+    if denies_worktrees(account_settings) {
+        pre_hooks.push(json!({
+            "matcher": "Agent|Task",
+            "hooks": [{
+                "type": "command",
+                "command": ask_hook_command(&exe, "pre", &sock, false),
+                "timeout": 5,
+            }],
+        }));
+    }
     // The whip Stop hook gets the user's phrase override via a per-session file
     // it reads with `--phrases`; absent/cleared → the hook falls back to its
     // compiled defaults, so a stale file from a prior spawn is removed.
@@ -552,7 +554,6 @@ fn write_hook_settings_in(
     // (hooks, gateway env, model/effort) always win so they can never be
     // clobbered.
     let mut settings = merge_account_under_managed(managed, account_settings);
-    deny_worktrees(&mut settings);
     approve_project_mcp_servers(&mut settings);
     accept_auto_mode_opt_in(&mut settings);
     if let Some(dir) = path.parent() {
@@ -930,31 +931,13 @@ impl HookPosture {
     }
 }
 
-/// Rules every managed session denies. Deny rules hold even in
-/// `bypassPermissions`.
-const MANAGED_DENY: [&str; 2] = ["EnterWorktree", "Bash(git worktree add:*)"];
-
-/// Add [`MANAGED_DENY`] to `settings.permissions.deny`, keeping any rules the
-/// account settings already deny: the array merge in [`deep_merge`] would
-/// otherwise replace them wholesale.
-fn deny_worktrees(settings: &mut serde_json::Value) {
-    if !settings.is_object() {
-        return;
-    }
-    let permissions = &mut settings["permissions"];
-    if !permissions.is_object() {
-        *permissions = json!({});
-    }
-    let deny = &mut permissions["deny"];
-    if !deny.is_array() {
-        *deny = json!([]);
-    }
-    let Some(rules) = deny.as_array_mut() else { return };
-    for rule in MANAGED_DENY {
-        if !rules.iter().any(|r| r.as_str() == Some(rule)) {
-            rules.push(json!(rule));
-        }
-    }
+/// Whether the account settings deny `EnterWorktree`; the `Agent`
+/// `isolation: "worktree"` guard follows that choice.
+fn denies_worktrees(account_settings: Option<&serde_json::Value>) -> bool {
+    account_settings
+        .and_then(|a| a.pointer("/permissions/deny"))
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|rules| rules.iter().any(|r| r.as_str() == Some("EnterWorktree")))
 }
 
 /// Approve the trusted folder's `.mcp.json` servers up front, unless the
@@ -1326,50 +1309,14 @@ mod tests {
         assert_eq!(mode_of(&path), 0o600, "a rewrite must restore 0600");
     }
 
-    #[test]
-    fn every_session_denies_worktrees_and_keeps_the_account_denies() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("cctui");
-        let account = json!({ "permissions": { "deny": ["Bash(rm:*)", "EnterWorktree"] } });
-        let write = |short: &str, account: Option<&serde_json::Value>| {
-            let path = ensure_hook_settings_in(
-                &root,
-                std::path::Path::new("/run/hook.sock"),
-                false,
-                short,
-                account,
-                &std::collections::BTreeMap::new(),
-                None,
-                None,
-                None,
-                None,
-            )
-            .expect("written");
-            serde_json::from_slice::<serde_json::Value>(&std::fs::read(path).unwrap()).unwrap()
-        };
-
-        let plain = write("fffffff6", None);
-        assert_eq!(
-            plain["permissions"]["deny"],
-            json!(["EnterWorktree", "Bash(git worktree add:*)"])
-        );
-
-        let merged = write("ggggggg7", Some(&account));
-        assert_eq!(
-            merged["permissions"]["deny"],
-            json!(["Bash(rm:*)", "EnterWorktree", "Bash(git worktree add:*)"])
-        );
-    }
-
-    #[test]
-    fn the_agent_tool_rides_the_pre_hook_for_the_worktree_guard() {
+    fn written_settings(short: &str, account: Option<&serde_json::Value>) -> serde_json::Value {
         let tmp = tempfile::tempdir().unwrap();
         let path = ensure_hook_settings_in(
             &tmp.path().join("cctui"),
             std::path::Path::new("/run/hook.sock"),
             false,
-            "hhhhhhh8",
-            None,
+            short,
+            account,
             &std::collections::BTreeMap::new(),
             None,
             None,
@@ -1377,14 +1324,40 @@ mod tests {
             None,
         )
         .expect("written");
-        let written: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        let guard = written["hooks"]["PreToolUse"]
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    fn worktree_guard(written: &serde_json::Value) -> Option<&serde_json::Value> {
+        written["hooks"]["PreToolUse"]
             .as_array()
             .unwrap()
             .iter()
             .find(|h| h["matcher"] == json!("Agent|Task"))
-            .expect("an Agent|Task PreToolUse hook");
+    }
+
+    #[test]
+    fn worktrees_are_allowed_unless_the_account_denies_them() {
+        let plain = written_settings("fffffff6", None);
+        assert_eq!(plain["permissions"].get("deny"), None, "{plain}");
+        assert!(worktree_guard(&plain).is_none(), "{plain}");
+
+        let other = json!({ "permissions": { "deny": ["Bash(rm:*)"] } });
+        let merged = written_settings("ggggggg7", Some(&other));
+        assert_eq!(merged["permissions"]["deny"], json!(["Bash(rm:*)"]));
+        assert!(worktree_guard(&merged).is_none(), "{merged}");
+    }
+
+    #[test]
+    fn denying_enter_worktree_in_the_account_also_guards_agent_isolation() {
+        let account = json!({
+            "permissions": { "deny": ["EnterWorktree", "Bash(git worktree add:*)"] }
+        });
+        let written = written_settings("hhhhhhh8", Some(&account));
+        assert_eq!(
+            written["permissions"]["deny"],
+            json!(["EnterWorktree", "Bash(git worktree add:*)"])
+        );
+        let guard = worktree_guard(&written).expect("an Agent|Task PreToolUse hook");
         let command = guard["hooks"][0]["command"].as_str().unwrap();
         assert!(command.contains("ask-hook --event pre"), "{command}");
         assert!(!command.contains("--deny"), "{command}");
@@ -1885,10 +1858,6 @@ mod tests {
         let starts = session_start_commands(&merged);
         assert!(starts[0].ends_with("ask-hook --event start --sock '/run/c.sock'"), "canary first");
         assert_eq!(starts.last().map(String::as_str), Some("p-start"));
-        assert!(
-            merged["permissions"]["deny"].as_array().unwrap().contains(&json!("EnterWorktree")),
-            "managed denies survive"
-        );
     }
 
     fn stop_policy() -> HookPolicy {
