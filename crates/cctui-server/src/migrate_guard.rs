@@ -1,6 +1,6 @@
 //! Releases before the `cctui-server/<version>` `application_name` label set
 //! none, so an unlabelled client connection of the same role on the same
-//! database counts as an older server.
+//! database may be an older server: it holds migrations for a bounded grace.
 
 use std::time::{Duration, Instant};
 
@@ -9,6 +9,8 @@ use cctui_server_kernel::schema::Origin;
 use sqlx::PgPool;
 
 pub const OVERRIDE_ENV: &str = "CCTUI_MIGRATE_WITH_OLD_SERVERS";
+pub const GRACE_ENV: &str = "CCTUI_MIGRATE_UNLABELLED_GRACE_SECS";
+const UNLABELLED_GRACE_SECS: u64 = 180;
 const LABEL_PREFIX: &str = "cctui-server/";
 const POLL: Duration = Duration::from_secs(2);
 const LOG_EVERY: Duration = Duration::from_secs(30);
@@ -72,20 +74,49 @@ pub struct Blocked {
 }
 
 impl Blocked {
-    fn message(&self) -> String {
+    fn labelled(&self) -> bool {
+        self.peers.iter().any(|p| !p.application_name.is_empty())
+    }
+
+    fn peer_list(&self) -> String {
         let mut peers: Vec<String> =
             self.peers.iter().take(LISTED_PEERS).map(Peer::describe).collect();
         if self.peers.len() > LISTED_PEERS {
             peers.push(format!("and {} more", self.peers.len() - LISTED_PEERS));
         }
+        peers.join("; ")
+    }
+
+    fn message(&self, grace: Duration) -> String {
+        let (pending, count, peers) = (self.pending.join(", "), self.peers.len(), self.peer_list());
+        let way_out = "Scale the old version down (or deploy the server with strategy Recreate)";
+        if self.labelled() {
+            format!(
+                "schema migrations are pending ({pending}) but {count} connection(s) from another \
+                 cctui-server version are open on this database: {peers}. Waiting for them to \
+                 close before migrating, so the running servers keep working. {way_out}; set \
+                 {OVERRIDE_ENV}=1 to migrate anyway"
+            )
+        } else {
+            format!(
+                "schema migrations are pending ({pending}) and {count} unlabelled connection(s) of \
+                 this role are open on this database, possibly an older cctui-server: {peers}. \
+                 Waiting up to {}s ({GRACE_ENV}) for them to close before migrating. {way_out}; \
+                 name other clients with an application_name, or set {OVERRIDE_ENV}=1 to migrate \
+                 anyway",
+                grace.as_secs()
+            )
+        }
+    }
+
+    fn migrating_now(&self, grace: Duration) -> String {
         format!(
-            "schema migrations are pending ({}) but {} connection(s) from another cctui-server \
-             version are open on this database: {}. Waiting for them to close before migrating, \
-             so the running servers keep working. Scale the old version down (or deploy the \
-             server with strategy Recreate); set {OVERRIDE_ENV}=1 to migrate anyway",
-            self.pending.join(", "),
+            "MIGRATING NOW with {} unlabelled connection(s) still open after the {}s grace \
+             ({GRACE_ENV}): {}. If one of them is an older cctui-server, it fails on the new \
+             schema: stop it",
             self.peers.len(),
-            peers.join("; "),
+            grace.as_secs(),
+            self.peer_list()
         )
     }
 }
@@ -162,7 +193,9 @@ pub async fn blocked(pool: &PgPool, known: &Known) -> Result<Option<Blocked>, sq
 pub struct Guard {
     pub known: Known,
     pub proceed_anyway: bool,
+    pub unlabelled_grace: Duration,
     pub poll: Duration,
+    pub started: Instant,
 }
 
 impl Guard {
@@ -170,23 +203,42 @@ impl Guard {
     pub fn from_env(known: Known) -> Self {
         let proceed_anyway = std::env::var(OVERRIDE_ENV)
             .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
-        Self { known, proceed_anyway, poll: POLL }
+        let grace = std::env::var(GRACE_ENV).ok().and_then(|v| v.trim().parse().ok());
+        Self {
+            known,
+            proceed_anyway,
+            unlabelled_grace: Duration::from_secs(grace.unwrap_or(UNLABELLED_GRACE_SECS)),
+            poll: POLL,
+            started: Instant::now(),
+        }
     }
 
-    /// Returns once nothing is pending or no other server version is connected.
+    /// Labelled servers of another version hold migrations indefinitely;
+    /// unlabelled connections only until the grace ends.
+    fn holds(&self, blocked: &Blocked) -> bool {
+        !self.proceed_anyway
+            && (blocked.labelled() || self.started.elapsed() < self.unlabelled_grace)
+    }
+
+    /// Returns once nothing is pending or no other server version holds the migration.
     pub async fn wait(&self, pool: &PgPool) -> Result<(), sqlx::Error> {
-        let started = Instant::now();
         let mut logged: Option<Instant> = None;
         loop {
             let Some(blocked) = blocked(pool, &self.known).await? else {
                 if logged.is_some() {
-                    let waited = started.elapsed();
+                    let waited = self.started.elapsed();
                     tracing::info!(?waited, "other cctui-server versions are gone; migrating");
                 }
                 return Ok(());
             };
-            if self.proceed_anyway {
-                tracing::warn!("{}; {OVERRIDE_ENV} is set: migrating anyway", blocked.message());
+            if !self.holds(&blocked) {
+                let grace = self.unlabelled_grace;
+                if self.proceed_anyway {
+                    let message = blocked.message(grace);
+                    tracing::warn!("{message}; {OVERRIDE_ENV} is set: migrating anyway");
+                } else {
+                    tracing::warn!("{}", blocked.migrating_now(grace));
+                }
                 return Ok(());
             }
             if logged.is_none_or(|at| at.elapsed() >= LOG_EVERY) {
@@ -194,7 +246,7 @@ impl Guard {
                     pending = ?blocked.pending,
                     peers = blocked.peers.len(),
                     "{}",
-                    blocked.message()
+                    blocked.message(self.unlabelled_grace)
                 );
                 logged = Some(Instant::now());
             }
@@ -203,7 +255,7 @@ impl Guard {
     }
 
     pub async fn clear(&self, pool: &PgPool) -> Result<bool, sqlx::Error> {
-        Ok(self.proceed_anyway || blocked(pool, &self.known).await?.is_none())
+        Ok(blocked(pool, &self.known).await?.is_none_or(|b| !self.holds(&b)))
     }
 }
 

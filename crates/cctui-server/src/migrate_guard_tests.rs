@@ -13,12 +13,12 @@ fn guard() -> Guard {
     Guard {
         known: crate::db::known_streams(true),
         proceed_anyway: false,
+        unlabelled_grace: Duration::from_hours(1),
         poll: Duration::from_millis(50),
+        started: std::time::Instant::now(),
     }
 }
 
-/// The isolated pool is unlabelled, like an older server: closed here so only
-/// the connections a test opens count.
 async fn ours(isolated: PgPool) -> (PgPool, PgConnectOptions) {
     let base = (*isolated.connect_options()).clone();
     isolated.close().await;
@@ -31,7 +31,7 @@ async fn ours(isolated: PgPool) -> (PgPool, PgConnectOptions) {
 }
 
 async fn connect_as(base: &PgConnectOptions, name: Option<&str>) -> PgConnection {
-    let options = name.map_or_else(|| base.clone(), |n| base.clone().application_name(n));
+    let options = base.clone().application_name(name.unwrap_or_default());
     PgConnection::connect_with(&options).await.unwrap()
 }
 
@@ -41,7 +41,7 @@ async fn older_server_blocks_pending_migrations_until_it_leaves() {
         let (pool, base) = ours(isolated).await;
         let unlabelled = connect_as(&base, None).await;
         let labelled_older = connect_as(&base, Some("cctui-server/0.0.1")).await;
-        let guard = guard();
+        let guard = Guard { unlabelled_grace: Duration::ZERO, ..guard() };
         assert!(!pending(&pool, &guard.known).await.unwrap().is_empty());
         let peers = other_servers(&pool).await.unwrap();
         let names: Vec<&str> = peers.iter().map(|p| p.application_name.as_str()).collect();
@@ -53,16 +53,38 @@ async fn older_server_blocks_pending_migrations_until_it_leaves() {
             async move { guard.wait(&pool).await }
         });
         tokio::time::sleep(SETTLE).await;
-        assert!(!waiting.is_finished(), "waits while older servers are connected");
-        unlabelled.close().await.unwrap();
-        tokio::time::sleep(SETTLE).await;
-        assert!(!waiting.is_finished(), "waits for every older server");
+        assert!(!waiting.is_finished(), "a labelled older server holds past any grace");
         labelled_older.close().await.unwrap();
         tokio::time::timeout(PROMPT, waiting)
             .await
-            .expect("proceeds once the older servers are gone")
+            .expect("proceeds once the labelled older server is gone")
             .unwrap()
             .unwrap();
+        unlabelled.close().await.unwrap();
+        pool.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_unlabelled_connection_only_delays_migration_for_the_grace() {
+    with_isolated_database("guard_unlabelled_grace", |isolated| async move {
+        let (pool, base) = ours(isolated).await;
+        let unlabelled = connect_as(&base, None).await;
+        let grace = Duration::from_secs(1);
+        let held = Guard { unlabelled_grace: grace, ..guard() };
+        assert!(!held.clear(&pool).await.unwrap(), "held during the grace");
+        tokio::time::timeout(PROMPT, held.wait(&pool))
+            .await
+            .expect("an unlabelled connection never holds past the grace")
+            .unwrap();
+        assert!(held.started.elapsed() >= grace, "proceeded before the grace ended");
+        assert!(held.clear(&pool).await.unwrap());
+        assert_eq!(other_servers(&pool).await.unwrap().len(), 1, "still connected");
+
+        let no_grace = Guard { unlabelled_grace: Duration::ZERO, ..guard() };
+        assert!(no_grace.clear(&pool).await.unwrap(), "a zero grace never waits");
+        unlabelled.close().await.unwrap();
         pool.close().await;
     })
     .await;
@@ -144,23 +166,34 @@ fn the_wait_log_names_the_older_servers_and_the_way_out() {
         client: "10.0.0.7".to_owned(),
         since: "2026-12-11 01:02:03 UTC".to_owned(),
     };
-    let blocked = Blocked {
+    let mut blocked = Blocked {
         pending: vec!["workspace 30→31".to_owned()],
         peers: (1..=7).map(peer).collect(),
     };
-    let message = blocked.message();
+    let grace = Duration::from_mins(3);
+    let unlabelled = blocked.message(grace);
     for part in [
         "workspace 30→31",
-        "7 connection(s)",
+        "7 unlabelled connection(s)",
         "pid 1 unlabelled",
         "from 10.0.0.7",
         "and 2 more",
+        "up to 180s (CCTUI_MIGRATE_UNLABELLED_GRACE_SECS)",
         "Recreate",
         "CCTUI_MIGRATE_WITH_OLD_SERVERS=1",
     ] {
-        assert!(message.contains(part), "{part} missing from: {message}");
+        assert!(unlabelled.contains(part), "{part} missing from: {unlabelled}");
     }
-    assert!(!message.contains("pid 6 "), "{message}");
+    assert!(!unlabelled.contains("pid 6 "), "{unlabelled}");
+    let now = blocked.migrating_now(grace);
+    assert!(now.starts_with("MIGRATING NOW with 7 unlabelled"), "{now}");
+    assert!(now.contains("pid 1 unlabelled"), "{now}");
+
+    blocked.peers[0].application_name = "cctui-server/0.34.0-beta.8".to_owned();
+    let labelled = blocked.message(grace);
+    assert!(labelled.contains("from another cctui-server version"), "{labelled}");
+    assert!(labelled.contains("cctui-server/0.34.0-beta.8"), "{labelled}");
+    assert!(!labelled.contains("180s"), "{labelled}");
 }
 
 #[tokio::test]
