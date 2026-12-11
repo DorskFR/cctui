@@ -38,6 +38,7 @@
 		planPreambleHtml,
 		onedit,
 		onrespondperm,
+		onopenterminal,
 		forkable = false,
 		selectMode = false,
 		selected = new Set<string>(),
@@ -80,6 +81,7 @@
 		planPreambleHtml: string | null;
 		onedit: (text: string, ts: number) => void;
 		onrespondperm: (requestId: string, allow: boolean, optionId?: string) => void;
+		onopenterminal?: () => void;
 		// Subset-fork affordances; off for codex/archived sessions.
 		forkable?: boolean;
 		selectMode?: boolean;
@@ -344,6 +346,7 @@
 			{askPreambleHtml}
 			{planPreambleHtml}
 			{onrespondperm}
+			{onopenterminal}
 		/>
 	</div>
 

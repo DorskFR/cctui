@@ -220,6 +220,7 @@
 						{ 'cctui.session_id': id, 'cctui.permission.behavior': allow ? 'allow' : 'deny' },
 						() => ws.respondPermission(id, rid, allow, optionId)
 					)}
+				onopenterminal={canTerminal ? () => (p.terminalOpen = true) : undefined}
 				{forkable}
 				selectMode={forkSelect.active}
 				selected={forkSelect.selected}
