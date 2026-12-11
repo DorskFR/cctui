@@ -1574,10 +1574,11 @@ impl SessionDriver for Driver {
     async fn recover_auth(
         &mut self,
         local_id: &str,
+        self.recover_auth_for_reply(&sock, &local_id, &env, false).await?;
         env: &std::collections::BTreeMap<String, String>,
     ) -> CommandOutcome {
         let sock = self.ensure_socket().await?;
-        self.recover_gateway_auth(&sock, local_id, env).await?;
+        self.recover_auth_for_reply(&sock, local_id, env, true).await?;
         Ok(Handled::Done)
     }
 
