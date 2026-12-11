@@ -166,4 +166,51 @@ next connection to the server. It never edits system plists. If no prompt
 appears, open the app from Finder (Local Network → right-click ClaudeCode → Show
 in Finder → double-click), or set the machine's claude-code adapter to
 `mode: "sdk"`, which runs `claude` under cctui-daemon's grant. A claude update
-ships a new UUID: re-run `doctor` after one.
+ships a new UUID: the daemon re-runs the check when it sees a new claude CLI
+version and logs a warning naming the fix, and the spawn watchdog's Local
+Network hint points at `doctor --grant`.
+
+#### Capturing the real plists for the test fixtures
+
+The fixtures in `crates/cctui-daemon/tests/fixtures/local_network/` are
+synthesized. To replace them, on a Mac whose server is on the LAN and whose
+`claude` is not yet registered (fresh install, or right after a claude update):
+
+```sh
+mkdir -p ~/ln-capture && cd ~/ln-capture
+claude_bin=$(realpath "$(command -v claude)")
+dwarfdump --uuid "$claude_bin" > uuid.txt
+for f in com.apple.networkextension com.apple.networkextension.uuidcache; do
+  p=/Library/Preferences/$f.plist
+  [ -e "$p" ] && plutil -convert xml1 -o - "$p" > "before-$f.xml"
+done
+cctui-daemon doctor > doctor-before.txt 2>&1
+```
+
+Then register it (`cctui-daemon doctor --grant`, or double-click
+`ClaudeCode.app` in Finder), allow the prompt on claude's next connection, and
+capture the after state:
+
+```sh
+cd ~/ln-capture
+for f in com.apple.networkextension com.apple.networkextension.uuidcache; do
+  p=/Library/Preferences/$f.plist
+  [ -e "$p" ] && plutil -convert xml1 -o - "$p" > "after-$f.xml"
+done
+cctui-daemon doctor > doctor-after.txt 2>&1
+```
+
+Copy the files into the repo and point the tests at claude's UUID from
+`uuid.txt`:
+
+```sh
+cp ~/ln-capture/before-com.apple.networkextension.xml \
+  crates/cctui-daemon/tests/fixtures/local_network/unregistered.plist
+cp ~/ln-capture/after-com.apple.networkextension.xml \
+  crates/cctui-daemon/tests/fixtures/local_network/registered.plist
+```
+
+Set `CLAUDE_UUID` in `doctor/local_network.rs`'s tests to that UUID. If an
+`*-uuidcache.xml` was captured, the mapping may live there: add it as a
+fixture and assess it together with the main plist. Strip rules for other apps
+before committing if they reveal anything private.

@@ -227,9 +227,10 @@ fn log_shows_denial<'a>(tails: impl Iterator<Item = &'a str>) -> bool {
     })
 }
 
-const GRANT_FIX: &str = "Grant it in System Settings → Privacy & Security → Local Network, and \
-                         re-grant after any binary update: an auto-update or ad-hoc codesign \
-                         change invalidates existing grants.";
+const GRANT_FIX: &str = "Run `cctui-daemon doctor --grant` on this machine, then allow the Local \
+                         Network prompt; if none appears, grant it in System Settings → Privacy & \
+                         Security → Local Network. A claude update or an ad-hoc codesign change \
+                         drops the grant: re-run it after one.";
 
 /// The grant model is macOS-only; elsewhere the hint would mislead.
 fn local_network_hint(macos: bool, lan: Option<&LanProbe>, logged: bool) -> Option<String> {
@@ -412,6 +413,21 @@ mod tests {
         assert!(hint.contains("Local Network permission denied for cctui-daemon"), "{hint}");
         assert!(hint.contains("192.168.1.10:8443"), "{hint}");
         assert!(hint.contains("Privacy & Security → Local Network"), "{hint}");
+    }
+
+    #[test]
+    fn watchdog_local_network_hint_names_doctor_grant() {
+        let denied =
+            LanProbe::Denied(addr(), std::io::Error::from(std::io::ErrorKind::HostUnreachable));
+        let reachable = LanProbe::Reachable(addr());
+        for hint in [
+            local_network_hint(true, Some(&denied), false),
+            local_network_hint(true, Some(&reachable), true),
+            local_network_hint(true, None, true),
+        ] {
+            let hint = hint.expect("every macOS denial carries a hint");
+            assert!(hint.contains("`cctui-daemon doctor --grant`"), "{hint}");
+        }
     }
 
     #[test]

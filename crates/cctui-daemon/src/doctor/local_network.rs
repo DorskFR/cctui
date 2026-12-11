@@ -570,12 +570,19 @@ pub struct Check {
 
 /// `None` off macOS, or when the Local Network rules cannot be read.
 pub async fn check(server_url: Option<&str>) -> Option<Check> {
+    let check = inspect(server_url).await;
+    if cfg!(target_os = "macos") && check.is_none() {
+        println!("local network (claude): {} unreadable", RULE_PLISTS[0]);
+    }
+    check
+}
+
+async fn inspect(server_url: Option<&str>) -> Option<Check> {
     if !cfg!(target_os = "macos") {
         return None;
     }
     let trees = read_rules().await;
     if trees.is_empty() {
-        println!("local network (claude): {} unreadable", RULE_PLISTS[0]);
         return None;
     }
     let binary = claude_binary();
@@ -608,6 +615,46 @@ const fn needs_registration(check: &Check) -> bool {
     check.server_on_lan && matches!(check.verdict, Verdict::Unregistered | Verdict::NoRule)
 }
 
+const GRANT_FIX: &str = "`cctui-daemon doctor --grant` registers ClaudeCode.app; then allow the \
+                         Local Network prompt on claude's next connection. Adding the app by \
+                         hand in System Settings does nothing";
+
+/// The action a user must take, `None` when claude can reach the server.
+#[must_use]
+pub const fn fix(check: &Check) -> Option<&'static str> {
+    match (check.verdict, check.server_on_lan) {
+        (Verdict::Allowed, _) | (_, false) => None,
+        (Verdict::Denied, true) => {
+            Some("System Settings → Privacy & Security → Local Network: turn ClaudeCode on")
+        }
+        (Verdict::Pending, true) => {
+            Some("allow the Local Network prompt for ClaudeCode on claude's next connection")
+        }
+        (Verdict::Unregistered | Verdict::NoRule, true) => Some(GRANT_FIX),
+    }
+}
+
+/// A new claude binary carries a new Mach-O UUID that macOS has not mapped
+/// yet: re-run the check and log what the user must do.
+pub async fn recheck(server_url: Option<&str>) {
+    let Some(check) = inspect(server_url).await else { return };
+    let uuids = check.uuids.iter().map(|u| u.hyphenated().to_string()).collect::<Vec<_>>();
+    if let Some(fix) = fix(&check) {
+        tracing::warn!(
+            verdict = describe(check.verdict),
+            uuid = %uuids.join(" "),
+            %fix,
+            "claude changed: macOS Local Network blocks it from the server"
+        );
+    } else {
+        tracing::info!(
+            verdict = describe(check.verdict),
+            uuid = %uuids.join(" "),
+            "claude changed: Local Network check passed"
+        );
+    }
+}
+
 pub fn print(check: &Check) {
     let binary =
         check.binary.as_ref().map_or_else(|| "not found".to_owned(), |p| p.display().to_string());
@@ -618,20 +665,10 @@ pub fn print(check: &Check) {
         uuids.join(" "),
         describe(check.verdict)
     );
-    match (check.verdict, check.server_on_lan) {
-        (Verdict::Allowed, _) => {}
-        (_, false) => println!("  the server is not on the local network: no grant needed"),
-        (Verdict::Denied, true) => println!(
-            "  fix: System Settings → Privacy & Security → Local Network: turn ClaudeCode on"
-        ),
-        (Verdict::Pending, true) => {
-            println!("  allow the Local Network prompt for ClaudeCode on claude's next connection");
-        }
-        (Verdict::Unregistered | Verdict::NoRule, true) => println!(
-            "  fix: `cctui-daemon doctor --grant` registers ClaudeCode.app; then allow the Local \
-             Network prompt on claude's next connection. Adding the app by hand in System \
-             Settings does nothing"
-        ),
+    match (fix(check), check.verdict) {
+        (Some(fix), _) => println!("  fix: {fix}"),
+        (None, Verdict::Allowed) => {}
+        (None, _) => println!("  the server is not on the local network: no grant needed"),
     }
 }
 
