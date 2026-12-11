@@ -26,6 +26,9 @@
 {/if}
 
 <style>
+	* {
+		touch-action: pan-y;
+	}
 	.chip {
 		display: inline-flex;
 		flex: none;

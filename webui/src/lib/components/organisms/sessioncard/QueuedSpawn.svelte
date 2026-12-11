@@ -37,6 +37,9 @@
 </span>
 
 <style>
+	* {
+		touch-action: pan-y;
+	}
 	.queued {
 		display: inline-flex;
 		align-items: center;

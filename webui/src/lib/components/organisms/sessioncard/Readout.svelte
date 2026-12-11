@@ -40,6 +40,9 @@
 <span class="logo"><AdapterIcon adapter={s.adapter_id} size={14} /></span>
 
 <style>
+	* {
+		touch-action: pan-y;
+	}
 	.model {
 		flex: none;
 		display: inline-flex;

@@ -42,6 +42,9 @@
 </Stack>
 
 <style>
+	* {
+		touch-action: pan-y;
+	}
 	.lead {
 		display: flex;
 		flex-wrap: wrap;

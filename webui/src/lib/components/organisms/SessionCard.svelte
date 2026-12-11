@@ -160,6 +160,7 @@
 	const cardStyle = $derived(
 		[
 			row ? rowStyle : '',
+			'touch-action: pan-y',
 			swipe.x !== 0 ? `transform: translateX(${swipe.x}px)` : '',
 			`transition: ${swipe.active ? 'none' : 'transform 0.2s var(--ease)'}`,
 			!row && rail ? `border-left: 3px solid ${rail}` : '',
@@ -233,8 +234,10 @@
 		position: relative;
 		width: 100%;
 		height: 100%;
-		touch-action: pan-y;
 		container: sess-card / inline-size;
+	}
+	* {
+		touch-action: pan-y;
 	}
 	/* Rows and cards degrade at different widths, so each names its own container. */
 	.sc-wrap.compact {
