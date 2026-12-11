@@ -78,9 +78,25 @@ describe('SessionSectionHeader', () => {
 	});
 
 	it('the sort trigger names the active field and the direction', () => {
-		render({ sort: 'name', sortDir: 'asc' });
-		expect(document.body.textContent).toContain('Sort: Name');
-		expect(document.querySelector('[aria-label="Ascending"]')).not.toBeNull();
+		const wide = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(1200);
+		try {
+			render({ sort: 'name', sortDir: 'asc' });
+			expect(document.body.textContent).toContain('Sort: Name');
+			expect(document.querySelector('[aria-label="Ascending"]')).not.toBeNull();
+		} finally {
+			wide.mockRestore();
+		}
+	});
+
+	it('a tight row keeps only the labelled direction icon on the sort trigger', () => {
+		const narrow = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(120);
+		try {
+			render({ sort: 'name', sortDir: 'desc' });
+			expect(document.body.textContent).not.toContain('Sort:');
+			expect(document.querySelector('[aria-label="Descending"]')).not.toBeNull();
+		} finally {
+			narrow.mockRestore();
+		}
 	});
 
 	// happy-dom implements no Popover API, so the panel neither fires its own

@@ -38,6 +38,7 @@
 		onCancelSelect,
 		onNew,
 		trailing,
+		sort,
 		onUpdateLabel,
 		onDeleteLabel,
 		scopeMachine = null,
@@ -67,6 +68,8 @@
 		// Bar-level extras the page owns, e.g. the tiles overflow chip, which must
 		// cost no vertical space of its own above the grid.
 		trailing?: Snippet;
+		// The page's sort control; `true` renders it as ⋯ menu rows below the fold.
+		sort?: Snippet<[boolean]>;
 		// Tiles measure their own area: the bar must not leave a gap below it.
 		flush?: boolean;
 		onUpdateLabel?: (labelId: string, patch: { name?: string; color?: string }) => Promise<Label>;
@@ -144,6 +147,7 @@
 		</div>
 	{/if}
 	<span class="ctl-item lead"><SectionFilter bind:sections /></span>
+	{#if sort && !narrow}<span class="ctl-item">{@render sort(false)}</span>{/if}
 	{#if trailing}<span class="ctl-item">{@render trailing()}</span>{/if}
 	<!-- Above the fold the foldable controls render inline as bar-level flex items
 	     (display:contents); below it they move into the ⋯ menu instead. -->
@@ -167,6 +171,7 @@
 			{/snippet}
 			<div class="menu" data-journey="display-options">
 				{#if narrow}{@render foldControls(true)}{/if}
+				{#if sort && narrow}{@render sort(true)}{/if}
 				{@render selectControl()}
 				<DimensionPicker menu kind="group" value={groupBy} onchange={onGroupBy} />
 				<DimensionPicker menu kind="color" value={colorBy} onchange={onColorBy} />

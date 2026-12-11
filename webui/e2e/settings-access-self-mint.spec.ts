@@ -14,7 +14,6 @@ const ADMIN_ONLY = [
 	/^GET \/users\/[^/]+\/(machines|passkeys|dispatch-policy)$/,
 	/^(GET|POST|PATCH|PUT|DELETE) \/admin\//
 ];
-const JOURNEY_PROBE = `GET /admin/users/${ME}/machines`;
 
 type Key = { id: string; label: string | null; scopes: string[]; secret: string };
 
@@ -107,5 +106,5 @@ test('a plain user mints their own key with dispatch, and the key holds exactly 
 		return (await r.json()) as { scopes: string[] };
 	}, secret);
 	expect(me.scopes.sort()).toEqual([...CEILING].sort());
-	expect(server.refused.filter((call) => call !== JOURNEY_PROBE)).toEqual([]);
+	expect(server.refused).toEqual([]);
 });

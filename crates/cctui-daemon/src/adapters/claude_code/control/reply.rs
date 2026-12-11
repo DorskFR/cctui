@@ -30,6 +30,38 @@ async fn still_asking(sock: &std::path::Path, short: &str) -> bool {
 }
 
 impl Driver {
+    /// A deferred recovery lets the reply through; a failed one ends the
+    /// session with its reason, so the turn is never dropped silently.
+    pub(super) async fn recover_auth_for_reply(
+        &self,
+        sock: &std::path::Path,
+        local_id: &str,
+        env: &std::collections::BTreeMap<String, String>,
+        requested: bool,
+    ) -> anyhow::Result<()> {
+        if !requested && !self.held_token_revoked(local_id, env).await {
+            return Ok(());
+        }
+        match self.recover_gateway_auth(sock, local_id, env).await {
+            Ok(()) => Ok(()),
+            Err(err) if err.is::<RecoveryDeferred>() => {
+                tracing::info!(%local_id, %err, "auth recovery deferred; delivering the reply");
+                Ok(())
+            }
+            Err(err) => {
+                tracing::warn!(%local_id, %err, "auth recovery failed");
+                let detail = format!(
+                    "the session token was revoked and cctui could not restart the worker with a \
+                     fresh one: {err:#}. Resume the session to continue."
+                );
+                let reason = super::EndReason::Crashed { detail };
+                let ended = AdapterEvent::SessionEnded { local_id: local_id.to_owned(), reason };
+                let _ = self.events.send(ended).await;
+                Err(err)
+            }
+        }
+    }
+
     /// Repair only the idle worker named by a recovery request. Resolve its
     /// durable gateway binding BEFORE stopping it, then resume the same saved
     /// conversation. Never delete job metadata or emit a terminal session event.
@@ -40,42 +72,92 @@ impl Driver {
         hint: &std::collections::BTreeMap<String, String>,
     ) -> anyhow::Result<()> {
         let short = self.resolve_short_for_removal(local_id)?;
-        anyhow::ensure!(
-            self.auth_recovery_quiescent(&short),
-            "auth recovery refused: worker is busy"
-        );
-        let st = super::StateJson::read(&self.cfg.jobs_root, &short)
-            .ok_or_else(|| anyhow::anyhow!("auth recovery: missing saved job identity"))?;
-        let cwd = st.cwd.as_deref().ok_or_else(|| anyhow::anyhow!("auth recovery: missing cwd"))?;
-        let session_id = st
-            .resume_session_id
-            .as_deref()
-            .or(st.session_id.as_deref())
-            .ok_or_else(|| anyhow::anyhow!("auth recovery: missing transcript identity"))?;
+        if !self.auth_recovery_quiescent(&short) {
+            return Err(RecoveryDeferred("worker is busy").into());
+        }
+        let (cwd, session_id) = self.recovery_identity(&short, local_id)?;
         // Resolved once: both tail checks must read the same file.
-        let path = self.recovery_transcript_path(&short, cwd, session_id);
-        anyhow::ensure!(
-            tail_has_gateway_auth_error(&path)?,
-            "auth recovery refused: transcript has advanced beyond the authentication failure"
-        );
+        let path = self.recovery_transcript_path(&short, &cwd, &session_id);
+        let failed_at_tail = tail_has_gateway_auth_error(&path).unwrap_or(false);
+        if !failed_at_tail && !self.held_token_revoked(local_id, hint).await {
+            return Err(RecoveryDeferred(
+                "transcript has advanced beyond the authentication failure",
+            )
+            .into());
+        }
         let launch = self.resolve_launch_env(local_id, hint).await?;
         anyhow::ensure!(
             valid_recovery_env(&launch.env),
             "auth recovery refused: no complete gateway credential"
         );
         // Recheck after the server round-trip; a user may have resumed meanwhile.
-        anyhow::ensure!(
-            self.auth_recovery_quiescent(&short) && tail_has_gateway_auth_error(&path)?,
-            "auth recovery refused: worker made progress"
-        );
+        let progressed = failed_at_tail && !tail_has_gateway_auth_error(&path).unwrap_or(false);
+        if !self.auth_recovery_quiescent(&short) || progressed {
+            return Err(RecoveryDeferred("worker made progress").into());
+        }
         self.remover().stop_worker(sock, &short).await;
         anyhow::ensure!(
             super::removal::Remover::await_worker_exit(sock, &short).await,
             "auth recovery aborted: old worker did not exit"
         );
-        self.resume_if_hibernated(sock, &short, local_id, &launch.env).await?;
+        self.resume_worker(sock, &short, local_id, Some(&session_id), Some(&cwd), &launch.env)
+            .await?;
         tracing::info!(%local_id, "recovered gateway authentication in a fresh worker");
         Ok(())
+    }
+
+    /// `(cwd, transcript session id)` of the worker to resume: its `state.json`,
+    /// else the transcript this daemon tails for it, else the session's own
+    /// transcript. A spare-served worker may have no `state.json`.
+    fn recovery_identity(&self, short: &str, local_id: &str) -> anyhow::Result<(String, String)> {
+        let st = super::StateJson::read(&self.cfg.jobs_root, short);
+        let saved = st.as_ref().and_then(|st| {
+            let session = st.resume_session_id.as_deref().or(st.session_id.as_deref())?;
+            Some((st.cwd.clone()?, session.to_owned()))
+        });
+        if let Some(saved) = saved {
+            return Ok(saved);
+        }
+        if let Some(loc) = self.transcript_locations.get(short).filter(|loc| loc.path.exists()) {
+            return Ok((loc.cwd.clone(), loc.offset_key.clone()));
+        }
+        transcript::newest_transcript_for_session(&self.cfg.projects_root, local_id)
+            .and_then(|path| transcript_cwd(&path))
+            .map(|cwd| (cwd, local_id.to_owned()))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "auth recovery: worker {short} has no saved job identity (no state.json, no \
+                     transcript for {local_id})"
+                )
+            })
+    }
+
+    /// Whether the server reports the token `local_id`'s worker runs with as
+    /// revoked, while `env` carries a different, complete credential. An
+    /// unreachable server or an unknown held token answers `false`.
+    async fn held_token_revoked(
+        &self,
+        local_id: &str,
+        env: &std::collections::BTreeMap<String, String>,
+    ) -> bool {
+        let (Some(server), Some(key)) = (self.server.as_ref(), self.machine_key.as_deref()) else {
+            return false;
+        };
+        let Ok(short) = self.resolve_short_for_removal(local_id) else { return false };
+        let Some(held) = held_gateway_token(&short) else { return false };
+        if !valid_recovery_env(env)
+            || env.get("ANTHROPIC_AUTH_TOKEN").is_some_and(|fresh| *fresh == held)
+        {
+            return false;
+        }
+        let hash = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(held.as_bytes()));
+        match server.session_token_valid(key, local_id, &hash).await {
+            Ok(resp) => !resp.valid,
+            Err(err) => {
+                tracing::debug!(%local_id, %err, "token validity unknown");
+                false
+            }
+        }
     }
 
     /// The live transcript of the worker being repaired. `EnterWorktree`
@@ -464,6 +546,35 @@ fn working_since(state: Option<&super::StateJson>, since_ms: i64) -> bool {
             .as_deref()
             .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
             .is_some_and(|at| at.timestamp_millis() >= since_ms)
+}
+
+/// A refusal that leaves the worker as it is and lets the reply through.
+#[derive(Debug)]
+struct RecoveryDeferred(&'static str);
+
+impl std::fmt::Display for RecoveryDeferred {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "auth recovery refused: {}", self.0)
+    }
+}
+
+impl std::error::Error for RecoveryDeferred {}
+
+/// The gateway token the worker was launched with, from its managed settings.
+fn held_gateway_token(short: &str) -> Option<String> {
+    let path = super::settings::hook_settings_path(&format!("hook-settings-{short}.json"))?;
+    let value: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    value["env"]["ANTHROPIC_AUTH_TOKEN"].as_str().map(str::to_owned)
+}
+
+/// The working directory a transcript records on its first line that has one.
+fn transcript_cwd(path: &std::path::Path) -> Option<String> {
+    use std::io::BufRead as _;
+    let file = std::fs::File::open(path).ok()?;
+    std::io::BufReader::new(file).lines().map_while(Result::ok).take(200).find_map(|line| {
+        let value: serde_json::Value = serde_json::from_str(&line).ok()?;
+        value["cwd"].as_str().filter(|cwd| !cwd.is_empty()).map(str::to_owned)
+    })
 }
 
 fn valid_recovery_env(env: &std::collections::BTreeMap<String, String>) -> bool {
@@ -1309,5 +1420,274 @@ mod hookless_form_tests {
         assert!(result.unwrap_err().is::<AskOpened>());
         assert_eq!(ops, ["has", "list"]);
         assert!(typed.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod live_after_end_recovery_tests {
+    use super::super::settings::ConfigRootOverride;
+    use super::*;
+
+    type Seen = std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>;
+
+    const AUTH_FAILURE: &str = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"API Error: 401 Invalid bearer token"}]}}"#;
+    const GATEWAY: &str = "https://gateway.test/gateway/anthropic";
+
+    fn fresh_env() -> std::collections::BTreeMap<String, String> {
+        super::super::test_support::env_of(&[
+            ("ANTHROPIC_AUTH_TOKEN", "cctui_s_fresh"),
+            ("ANTHROPIC_BASE_URL", GATEWAY),
+        ])
+    }
+
+    /// A claude control socket whose worker reads dead until a `dispatch`
+    /// arrives. Every request is kept.
+    fn worker_socket(sock: &std::path::Path) -> Seen {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::UnixListener::bind(sock).unwrap();
+        let seen = Seen::default();
+        let log = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (read, mut write) = stream.into_split();
+                let mut line = String::new();
+                if tokio::io::BufReader::new(read).read_line(&mut line).await.is_err() {
+                    continue;
+                }
+                let req: serde_json::Value = serde_json::from_str(line.trim()).unwrap_or_default();
+                let dispatched = {
+                    let mut log = log.lock().unwrap();
+                    log.push(req.clone());
+                    log.iter().any(|r| r["op"] == "dispatch")
+                };
+                let reply = match req["op"].as_str() {
+                    Some("has") => json!({"ok": true, "alive": dispatched}),
+                    _ => json!({"ok": true}),
+                };
+                let _ = write.write_all(format!("{reply}\n").as_bytes()).await;
+            }
+        });
+        seen
+    }
+
+    /// A server answering `token-valid` with `valid` and any other call with an
+    /// unbound gateway env. Every request line is kept.
+    fn fake_server(valid: bool) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            while let Ok((mut sock, _)) = listener.accept() {
+                let mut buf = [0u8; 8192];
+                let n = sock.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let line = request.lines().next().unwrap_or_default().to_owned();
+                let body = if line.contains("/token-valid") {
+                    json!({ "valid": valid }).to_string()
+                } else {
+                    serde_json::to_string(&cctui_proto::api::GatewayEnvResponse::default()).unwrap()
+                };
+                log.lock().unwrap().push(request);
+                let _ = write!(
+                    sock,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    fn write_state(driver: &Driver, short: &str, session: &str) {
+        let job = driver.cfg.jobs_root.join(short);
+        std::fs::create_dir_all(&job).unwrap();
+        std::fs::write(
+            job.join("state.json"),
+            json!({"sessionId": session, "cwd": "/project"}).to_string(),
+        )
+        .unwrap();
+    }
+
+    fn write_transcript(driver: &Driver, session: &str, lines: &[&str]) {
+        let path = transcript::transcript_path(&driver.cfg.projects_root, "/project", session);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, lines.join("\n")).unwrap();
+    }
+
+    fn hold_token(cfg: &std::path::Path, short: &str, token: &str) {
+        std::fs::create_dir_all(cfg).unwrap();
+        std::fs::write(
+            cfg.join(format!("hook-settings-{short}.json")),
+            json!({"env": {"ANTHROPIC_AUTH_TOKEN": token, "ANTHROPIC_BASE_URL": GATEWAY}})
+                .to_string(),
+        )
+        .unwrap();
+    }
+
+    fn crash_detail(
+        events: &mut tokio::sync::mpsc::Receiver<AdapterEvent>,
+        local_id: &str,
+    ) -> String {
+        match events.try_recv() {
+            Ok(AdapterEvent::SessionEnded {
+                local_id: ended,
+                reason: super::super::EndReason::Crashed { detail },
+            }) if ended == local_id => detail,
+            other => panic!("expected a crashed end for {local_id}, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn first_turn_after_idle_end_recovers_with_fresh_token() {
+        let (mut driver, mut events) = super::super::test_support::driver();
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("cfg");
+        let _root = ConfigRootOverride::set(&cfg);
+        let (url, requests) = fake_server(false);
+        driver.server = Some(crate::client::ServerClient::new(url));
+        driver.machine_key = Some("machine-key".to_owned());
+        let session = uuid::Uuid::new_v4().to_string();
+        let short = session[..8].to_owned();
+        write_state(&driver, &short, &session);
+        write_transcript(
+            &driver,
+            &session,
+            &[
+                r#"{"type":"user","message":{"content":"hi"}}"#,
+                r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Done"}]}}"#,
+            ],
+        );
+        hold_token(&cfg, &short, "cctui_s_revoked");
+        let sock = tmp.path().join("claude.sock");
+        let ops = worker_socket(&sock);
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            driver.recover_auth_for_reply(&sock, &session, &fresh_env(), false),
+        )
+        .await
+        .expect("recovery finishes")
+        .expect("the first turn after the end recovers");
+
+        let ops = ops.lock().unwrap().clone();
+        assert!(ops.iter().any(|r| r["op"] == "kill" && r["short"] == short.as_str()), "{ops:?}");
+        let dispatch = ops.iter().find(|r| r["op"] == "dispatch").expect("the worker was resumed");
+        assert_eq!(dispatch["d"]["sessionId"], session.as_str());
+        assert_eq!(dispatch["d"]["env"]["ANTHROPIC_AUTH_TOKEN"], "cctui_s_fresh");
+        let held_hash = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"cctui_s_revoked"));
+        let requests = requests.lock().unwrap().clone();
+        let asked = requests
+            .iter()
+            .find(|r| r.contains("/token-valid"))
+            .expect("the held token was checked");
+        assert!(asked.contains(&held_hash), "{asked}");
+        assert!(requests.iter().all(|r| !r.contains("cctui_s_revoked")), "the token never travels");
+        assert!(events.try_recv().is_err(), "a recovered session does not end");
+    }
+
+    #[tokio::test]
+    async fn a_held_token_the_server_still_accepts_is_left_alone() {
+        let (mut driver, _events) = super::super::test_support::driver();
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("cfg");
+        let _root = ConfigRootOverride::set(&cfg);
+        let (url, _requests) = fake_server(true);
+        driver.server = Some(crate::client::ServerClient::new(url));
+        driver.machine_key = Some("machine-key".to_owned());
+        let session = uuid::Uuid::new_v4().to_string();
+        let short = session[..8].to_owned();
+        write_state(&driver, &short, &session);
+        hold_token(&cfg, &short, "cctui_s_live");
+
+        driver
+            .recover_auth_for_reply(
+                std::path::Path::new("/nonexistent/socket"),
+                &session,
+                &fresh_env(),
+                false,
+            )
+            .await
+            .expect("a valid token needs no recovery");
+    }
+
+    #[tokio::test]
+    async fn refused_recovery_surfaces_a_visible_failure() {
+        let (mut driver, mut events) = super::super::test_support::driver();
+        let session = uuid::Uuid::new_v4().to_string();
+        let short = session[..8].to_owned();
+        write_state(&driver, &short, &session);
+        write_transcript(&driver, &session, &[AUTH_FAILURE]);
+        let sock = std::path::Path::new("/nonexistent/socket");
+
+        let err = driver
+            .recover_auth_for_reply(sock, &session, &std::collections::BTreeMap::new(), true)
+            .await
+            .expect_err("no credential, no recovery");
+        assert!(err.to_string().contains("no complete gateway credential"), "{err}");
+        let detail = crash_detail(&mut events, &session);
+        assert!(detail.contains("no complete gateway credential"), "{detail}");
+        assert!(driver.cfg.jobs_root.join(&short).join("state.json").exists());
+
+        driver.last_status.insert(
+            short,
+            super::super::StatusSnapshot {
+                tempo: Some("active".into()),
+                state: None,
+                detail: None,
+                name: None,
+                activity: None,
+                model: None,
+                effort: None,
+                source: None,
+                started_at: None,
+                asking: false,
+            },
+        );
+        driver
+            .recover_auth_for_reply(sock, &session, &fresh_env(), true)
+            .await
+            .expect("a busy worker still gets the reply");
+        assert!(events.try_recv().is_err(), "a deferred recovery does not end the session");
+    }
+
+    #[tokio::test]
+    async fn spare_worker_without_state_json_recovers_or_fails_visibly() {
+        let (driver, mut events) = super::super::test_support::driver();
+        let tmp = tempfile::tempdir().unwrap();
+        let _root = ConfigRootOverride::set(&tmp.path().join("cfg"));
+        let session = uuid::Uuid::new_v4().to_string();
+        let short = session[..8].to_owned();
+        let first =
+            json!({"type":"user","cwd":"/project","sessionId":session,"message":{"content":"hi"}})
+                .to_string();
+        write_transcript(&driver, &session, &[&first, AUTH_FAILURE]);
+        assert!(!driver.cfg.jobs_root.join(&short).join("state.json").exists());
+        let sock = tmp.path().join("claude.sock");
+        let ops = worker_socket(&sock);
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            driver.recover_auth_for_reply(&sock, &session, &fresh_env(), true),
+        )
+        .await
+        .expect("recovery finishes")
+        .expect("the identity comes from the session's transcript");
+        let ops = ops.lock().unwrap().clone();
+        let dispatch = ops.iter().find(|r| r["op"] == "dispatch").expect("the worker was resumed");
+        assert_eq!(dispatch["d"]["short"], short.as_str());
+        assert_eq!(dispatch["d"]["sessionId"], session.as_str());
+        assert_eq!(dispatch["d"]["cwd"], "/project");
+        assert!(events.try_recv().is_err());
+
+        let orphan = uuid::Uuid::new_v4().to_string();
+        let err = driver
+            .recover_auth_for_reply(&sock, &orphan, &fresh_env(), true)
+            .await
+            .expect_err("nothing identifies the worker");
+        assert!(err.to_string().contains("no saved job identity"), "{err}");
+        let detail = crash_detail(&mut events, &orphan);
+        assert!(detail.contains("no saved job identity"), "{detail}");
     }
 }

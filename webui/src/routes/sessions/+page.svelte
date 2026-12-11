@@ -26,6 +26,7 @@
 	import SessionSections from './SessionSections.svelte';
 	import SessionTiles from './SessionTiles.svelte';
 	import TilesOverflowChip from './TilesOverflowChip.svelte';
+	import SessionSortMenu from '#lib/components/molecules/SessionSortMenu.svelte';
 	import SessionsBulkBar from './SessionsBulkBar.svelte';
 	import EditDraftModal from './EditDraftModal.svelte';
 	import {
@@ -329,13 +330,34 @@
 </script>
 
 
-{#snippet trailingControls()}
-	{#if sp.tiles && tilesOverflow.length}
-		<TilesOverflowChip
-			items={tilesOverflow}
-			onOpen={(s) => sp.openSession = s}
+{#snippet sortControl(menu: boolean)}
+	{#if sp.tiles}
+		<SessionSortMenu
+			{menu}
+			sort={sp.tileSort.sort}
+			sortDir={sp.tileSort.sortDir}
+			onsort={sp.selectTileSort}
+			label={m.sessions_sort_tiles_label()}
+			journey="tiles-sort"
+		/>
+	{:else}
+		<SessionSortMenu
+			{menu}
+			sort={sp.sortState.sort}
+			sortDir={sp.sortState.sortDir}
+			onsort={sp.selectDefaultSort}
+			words={(sort) => m.sessions_sort_default_menu({ sort })}
+			label={m.sessions_sort_default_label()}
+			journey="default-sort"
 		/>
 	{/if}
+{/snippet}
+
+{#snippet trailingControls()}
+	<TilesOverflowChip
+		items={tilesOverflow}
+		onOpen={(s) => sp.openSession = s}
+	/>
 {/snippet}
 
 <SessionControls
@@ -357,6 +379,7 @@
 	onStartSelect={() => sp.list.selecting = true}
 	onCancelSelect={sp.list.exitSelect}
 	onNew={sp.dockSide ? undefined : () => sp.showSpawn = true}
+	sort={sortControl}
 	trailing={sp.tiles && tilesOverflow.length ? trailingControls : undefined}
 	onUpdateLabel={sp.updateLabel}
 	onDeleteLabel={sp.deleteLabel}

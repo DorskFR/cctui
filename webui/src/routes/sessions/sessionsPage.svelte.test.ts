@@ -401,6 +401,47 @@ describe('SessionsPage — sort', () => {
 		expect(rows(y)).toEqual(yBefore);
 	});
 
+	it('tiles_sort_can_be_changed_and_survives_reload', () => {
+		const tileIds = (sp: SessionsPage) => sp.tileSessions.map((s) => s.id);
+		const first = make();
+		sessionsView.mode = 'tiles';
+		first.setItems(twoBuckets());
+		flushSync();
+		expect(tileIds(first.sp)).toEqual(['wb', 'wa', 'bb', 'ba']);
+		first.sp.selectTileSort('name');
+		flushSync();
+		expect(first.sp.tileSort).toEqual({ sort: 'name', sortDir: 'asc' });
+		expect(tileIds(first.sp).slice(0, 2).sort()).toEqual(['ba', 'wa']);
+		expect(first.sessionList).toMatchObject({ sort: 'activity', sortDir: 'desc' });
+		expect(first.sp.sortOf('working')).toEqual({ sort: 'activity', sortDir: 'desc' });
+		const persisted = JSON.parse(JSON.stringify({ sessionList: first.sessionList }));
+
+		const { sp, setItems, sessionList } = make();
+		Object.assign(sessionList, mergeDefaults(persisted).sessionList);
+		setItems(twoBuckets());
+		flushSync();
+		expect(sp.tileSort).toEqual({ sort: 'name', sortDir: 'asc' });
+		expect(tileIds(sp).slice(0, 2).sort()).toEqual(['ba', 'wa']);
+		expect(tileIds(sp).slice(2).sort()).toEqual(['bb', 'wb']);
+	});
+
+	it('changing_default_sort_resorts_only_sections_without_their_own', () => {
+		const { sp, setItems, sessionList } = make();
+		setItems(twoBuckets());
+		sp.selectSort('working', 'created');
+		expect(ids(sp, 'working')).toEqual(['wb', 'wa']);
+		expect(ids(sp, 'blocked')).toEqual(['bb', 'ba']);
+		sp.selectDefaultSort('name');
+		expect(sessionList).toMatchObject({ sort: 'name', sortDir: 'asc' });
+		expect(sp.sortOf('blocked')).toEqual({ sort: 'name', sortDir: 'asc' });
+		expect(ids(sp, 'blocked')).toEqual(['ba', 'bb']);
+		expect(sp.sortOf('working')).toEqual({ sort: 'created', sortDir: 'desc' });
+		expect(ids(sp, 'working')).toEqual(['wb', 'wa']);
+		sp.selectDefaultSort('name');
+		expect(sessionList).toMatchObject({ sort: 'name', sortDir: 'desc' });
+		expect(ids(sp, 'blocked')).toEqual(['bb', 'ba']);
+	});
+
 	it('maps the color-by "status" choice to none', () => {
 		const { sp, sessionList } = make();
 		sp.setColorBy('status');

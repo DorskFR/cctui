@@ -107,6 +107,12 @@ fn relaunch_self(yes: bool) {
     }
 }
 
+/// Re-run the Local Network check for `claude` after its binary changed.
+/// Logs only; does nothing off macOS.
+pub async fn recheck_local_network() {
+    local_network::recheck(machine_health::server_url()).await;
+}
+
 pub async fn run_doctor(config_path: &Path, opts: Opts) -> anyhow::Result<()> {
     let server_url = Config::load_from(&config_path.to_path_buf()).ok().map(|c| c.server_url);
     match &server_url {

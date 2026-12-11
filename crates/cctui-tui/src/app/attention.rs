@@ -4,12 +4,14 @@
 
 use std::collections::BTreeSet;
 
+use cctui_proto::adapter::WORKSPACE_TRUST_TOOL;
 use cctui_proto::api::SessionListItem;
 use cctui_proto::classifier::Bucket;
 use cctui_proto::models::{Attention, SessionEndReason, SessionStatus};
 use cctui_proto::session_end::{EndTone, end_badge_detail};
 
 use super::action::Effect;
+use super::controls::{self, Confirm};
 use super::conversation;
 use super::state::{App, PendingPermission};
 use super::toast::Level;
@@ -220,11 +222,26 @@ pub fn reduce_attention(app: &mut App, action: AttentionAction) -> Vec<Effect> {
 
 /// A keystroke only ever answers the session on screen, so a request that
 /// arrives for another session cannot hijack the answer.
+///
+/// Cancelling a folder-trust card stops the session, so it asks first; trusting
+/// a folder never turns on auto-approve.
 fn respond(app: &mut App, decision: Decision) -> Vec<Effect> {
     let Some(session_id) = app.selected_session_id() else { return Vec::new() };
-    let Some(request_id) = app.permissions.head(&session_id).map(|p| p.request_id.clone()) else {
+    let Some((request_id, trust)) = app
+        .permissions
+        .head(&session_id)
+        .map(|p| (p.request_id.clone(), p.tool_name == WORKSPACE_TRUST_TOOL))
+    else {
         return Vec::new();
     };
+    if trust
+        && decision == Decision::Deny
+        && !controls::second_press(app, Confirm::DeclineTrust, &session_id)
+    {
+        return Vec::new();
+    }
+    let decision =
+        if trust && decision == Decision::AllowAlways { Decision::Allow } else { decision };
     app.permissions.resolve(&session_id, &request_id);
 
     let mut effects = vec![Effect::RespondPermission {
@@ -484,7 +501,7 @@ mod tests {
 
     use super::{
         Activity, AttentionAction, Decision, EndBadge, Level, Mode, PermissionInbox,
-        SILENT_AFTER_SECS,
+        SILENT_AFTER_SECS, WORKSPACE_TRUST_TOOL, controls,
     };
     use crate::app::action::Effect;
     use crate::app::{Action, App, reduce};
@@ -553,6 +570,50 @@ mod tests {
         }
         assert!(!app.permissions.has("s-a"), "the card is gone");
         assert!(attention(&mut app, AttentionAction::Respond(Decision::Deny)).is_empty());
+    }
+
+    #[test]
+    fn trust_cancel_asks_for_confirmation() {
+        let mut app = app();
+        let mut card = request("s-a", "r1");
+        card.tool_name = WORKSPACE_TRUST_TOOL.to_owned();
+        card.input_preview = r#"{"cwd":"/home/user/project"}"#.to_owned();
+        attention(&mut app, AttentionAction::PermissionRequested(card));
+        let banner = |app: &App| {
+            let session = app.selected_session().unwrap().clone();
+            crate::views::banner::line(app, &session).to_string()
+        };
+
+        assert!(attention(&mut app, AttentionAction::Respond(Decision::Deny)).is_empty());
+        assert!(app.permissions.has("s-a"), "one press only asks");
+        assert!(banner(&app).contains("press again to cancel"), "{}", banner(&app));
+
+        app.clock_ms += controls::CONFIRM_MS + 1;
+        assert!(
+            attention(&mut app, AttentionAction::Respond(Decision::Deny)).is_empty(),
+            "a late second press asks again"
+        );
+        match attention(&mut app, AttentionAction::Respond(Decision::Deny)).as_slice() {
+            [Effect::RespondPermission { request_id, behavior, .. }] => {
+                assert_eq!(request_id, "r1");
+                assert_eq!(*behavior, "deny");
+            }
+            other => panic!("expected one deny, got {}", other.len()),
+        }
+        assert!(!app.permissions.has("s-a"));
+        assert!(!banner(&app).contains("press again to cancel"), "{}", banner(&app));
+    }
+
+    #[test]
+    fn trusting_a_folder_never_turns_on_auto_approve() {
+        let mut app = app();
+        let mut card = request("s-a", "r1");
+        card.tool_name = WORKSPACE_TRUST_TOOL.to_owned();
+        attention(&mut app, AttentionAction::PermissionRequested(card));
+        match attention(&mut app, AttentionAction::Respond(Decision::AllowAlways)).as_slice() {
+            [Effect::RespondPermission { behavior, .. }] => assert_eq!(*behavior, "allow"),
+            other => panic!("expected only an allow, got {}", other.len()),
+        }
     }
 
     #[test]

@@ -236,16 +236,6 @@ fn served_by_spare(resp: &serde_json::Value) -> bool {
 }
 
 impl Driver {
-    pub(super) async fn resume_if_hibernated(
-        &self,
-        sock: &std::path::Path,
-        short: &str,
-        local_id: &str,
-        env: &std::collections::BTreeMap<String, String>,
-    ) -> anyhow::Result<()> {
-        self.launcher().resume_if_hibernated(sock, short, local_id, env).await
-    }
-
     pub(super) async fn resolve_launch_env(
         &self,
         local_id: &str,
