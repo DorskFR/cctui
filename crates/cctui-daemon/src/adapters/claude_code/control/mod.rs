@@ -56,6 +56,8 @@ mod tasks;
 mod test_support;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod trust_tests;
 mod voice;
 
 use settings::{BG_ISOLATION_ENV, agent_relay_config, build_session_context, with_bg_isolation};
@@ -1096,9 +1098,6 @@ impl Driver {
         request_id: &str,
         allow: bool,
     ) -> anyhow::Result<()> {
-        if let Some(short) = self.pending_trust_short(request_id) {
-            return self.answer_trust(sock, local_id, &short, allow).await;
-        }
         // Preferred path: a bidirectional `PreToolUse` hook is
         // blocked in the listener long-polling for this decision. Hand
         // it the human's allow/deny straight back — the hook returns the
@@ -1137,29 +1136,38 @@ impl Driver {
             .map(|(short, _)| short.clone())
     }
 
-    /// Trust presses the dialog's confirm key, so Claude Code records the
-    /// trust itself; Cancel stops the worker.
+    /// Trust moves the dialog onto its accept option and confirms, so Claude
+    /// Code records the trust itself. Cancel stops the worker and clears its
+    /// job the way Remove does, so no later reply can revive it.
     async fn answer_trust(
-        &self,
-        sock: &Path,
+        &mut self,
+        sock: PathBuf,
         local_id: &str,
-        short: &str,
+        short: String,
         allow: bool,
-    ) -> anyhow::Result<()> {
+    ) -> CommandOutcome {
         if allow {
-            let keys = [super::trust_prompt::CONFIRM_KEYS.to_vec()];
-            socket::attach_answer_keys(sock, short, &keys).await?;
+            let keys = self
+                .attach
+                .snapshot(&short)
+                .map(|s| s.trust_keys)
+                .filter(|k| !k.is_empty())
+                .unwrap_or(super::trust_prompt::DEFAULT_ACCEPT);
+            let chunks: Vec<Vec<u8>> = keys.iter().map(|k| k.to_vec()).collect();
+            socket::attach_answer_keys(&sock, &short, &chunks).await?;
             tracing::info!(%short, %local_id, "accepted the folder-trust dialog");
-            return Ok(());
+            return Ok(Handled::Done);
         }
-        let resp = socket::one_shot(sock, &json!({"proto":1,"op":"kill","short":short})).await?;
-        tracing::info!(%short, %local_id, ?resp, "folder trust declined; worker stopped");
-        self.emit(AdapterEvent::SessionEnded {
-            local_id: local_id.to_owned(),
-            reason: EndReason::Other { detail: super::trust_prompt::DECLINED.to_owned() },
-        })
-        .await;
-        Ok(())
+        let (remover, events, id) = (self.remover(), self.events.clone(), local_id.to_owned());
+        self.run_in_lane(local_id, None, async move {
+            let rm = remover.remove_job(&sock, &short, &id, RemoveInitiator::User).await;
+            crate::configsweep::remove_session_files(&short);
+            tracing::info!(%short, local_id = %id, ok = rm.is_ok(), "folder trust declined; job cleared");
+            let reason = EndReason::Other { detail: super::trust_prompt::DECLINED.to_owned() };
+            let _ = events.send(AdapterEvent::SessionEnded { local_id: id, reason }).await;
+            rm.into()
+        });
+        Ok(Handled::Deferred)
     }
 
     fn remover(&self) -> removal::Remover {
@@ -1566,6 +1574,7 @@ impl SessionDriver for Driver {
         self.voice.start(&local_id, &text, command_id);
         let sock = self.ensure_socket().await?;
         self.voice.hop(&local_id, "control socket located");
+        self.recover_auth_for_reply(&sock, &local_id, &env, false).await?;
         let job = self.reply_job(&sock, &local_id, &text, ask_picks, env, turn_id)?;
         self.enqueue_reply(job, command_id);
         Ok(Handled::Deferred)
@@ -1574,7 +1583,6 @@ impl SessionDriver for Driver {
     async fn recover_auth(
         &mut self,
         local_id: &str,
-        self.recover_auth_for_reply(&sock, &local_id, &env, false).await?;
         env: &std::collections::BTreeMap<String, String>,
     ) -> CommandOutcome {
         let sock = self.ensure_socket().await?;
@@ -1627,6 +1635,9 @@ impl SessionDriver for Driver {
         allow: bool,
     ) -> CommandOutcome {
         let sock = self.ensure_socket().await?;
+        if let Some(short) = self.pending_trust_short(&request_id) {
+            return self.answer_trust(sock, &local_id, short, allow).await;
+        }
         self.answer_permission(&sock, &local_id, &request_id, allow).await?;
         Ok(Handled::Done)
     }

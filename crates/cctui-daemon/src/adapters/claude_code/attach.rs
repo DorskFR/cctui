@@ -86,6 +86,8 @@ pub(super) struct AttachSnapshot {
     pub idle_confirmations: u32,
     /// The folder-trust dialog is on the worker's screen.
     pub trust_prompt: bool,
+    /// The keys that accept that dialog.
+    pub trust_keys: super::trust_prompt::Keys,
     /// When the current/most recent state was recorded.
     pub updated_at: Option<SystemTime>,
 }
@@ -244,7 +246,11 @@ impl AttachTask {
     fn note_trust_prompt(&self, detector: &mut TrustPromptDetector, bytes: &[u8]) {
         let Some(visible) = detector.feed(bytes) else { return };
         tracing::info!(short = %self.short, visible, "folder-trust dialog");
-        self.note(|s| s.trust_prompt = visible);
+        let keys = detector.accept_keys();
+        self.note(|s| {
+            s.trust_prompt = visible;
+            s.trust_keys = keys;
+        });
     }
 
     /// Count one idle confirmation for the hysteresis gate: a probe
@@ -640,6 +646,7 @@ mod tests {
                      \x1b[36m❯ 1. Yes, I\x1b[1Ctrust this folder\x1b[39m\r\n  2. No, exit\r\n";
         task.note_trust_prompt(&mut detector, frame.as_bytes());
         assert!(status.lock().unwrap()["aaaaaaaa"].trust_prompt);
+        assert_eq!(status.lock().unwrap()["aaaaaaaa"].trust_keys, [b"\r".as_slice()]);
         task.note_trust_prompt(&mut detector, "─".repeat(200).as_bytes());
         assert!(!status.lock().unwrap()["aaaaaaaa"].trust_prompt);
     }

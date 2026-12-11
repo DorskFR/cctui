@@ -10,11 +10,18 @@ const CLEAR_AFTER: usize = 256;
 
 const QUESTIONS: &[&[u8]] =
     &[b"isthisaprojectyoucreatedoroneyoutrust", b"doyoutrustthefilesinthisfolder"];
-const CONFIRMS: &[&[u8]] = &[b"1.yes,itrustthisfolder", b"1.yes,proceed"];
-const EXIT: &[u8] = b"2.no,exit";
+const ACCEPTS: &[&[u8]] = &[b"yes,itrustthisfolder", b"yes,proceed"];
+const EXIT: &[u8] = b"no,exit";
+const CURSOR: &[u8] = "\u{276f}".as_bytes();
 
-/// The keys that accept the dialog: its first option is preselected.
-pub(super) const CONFIRM_KEYS: &[u8] = b"\r";
+/// Keystroke chunks that accept the dialog, sent one at a time.
+pub(super) type Keys = &'static [&'static [u8]];
+const ENTER: &[u8] = b"\r";
+const ACCEPT_SELECTED: Keys = &[ENTER];
+const ACCEPT_BELOW: Keys = &[b"\x1b[B", ENTER];
+const ACCEPT_ABOVE: Keys = &[b"\x1b[A", ENTER];
+/// Claude Code 2.1.345 lists "No, exit" first and preselects it.
+pub(super) const DEFAULT_ACCEPT: Keys = ACCEPT_BELOW;
 
 /// `PendingPerm::needs` prefix of a pending trust prompt, followed by the cwd.
 pub(super) const NEEDS_PREFIX: &str = "trust ";
@@ -56,6 +63,7 @@ pub(super) struct TrustPromptDetector {
     window: Vec<u8>,
     since_match: usize,
     visible: Option<bool>,
+    accept: Keys,
 }
 
 impl TrustPromptDetector {
@@ -64,7 +72,8 @@ impl TrustPromptDetector {
     /// moved past it. A fresh detector stays silent until it knows either way.
     pub(super) fn feed(&mut self, bytes: &[u8]) -> Option<bool> {
         let added = self.normalize(bytes);
-        let now = if dialog_in(&self.window) {
+        let now = if let Some(accept) = dialog_in(&self.window) {
+            self.accept = accept;
             self.window.clear();
             self.since_match = 0;
             true
@@ -80,6 +89,11 @@ impl TrustPromptDetector {
             false
         };
         (self.visible.replace(now) != Some(now)).then_some(now)
+    }
+
+    /// The keys that accept the dialog last seen.
+    pub(super) const fn accept_keys(&self) -> Keys {
+        if self.accept.is_empty() { DEFAULT_ACCEPT } else { self.accept }
     }
 
     fn normalize(&mut self, bytes: &[u8]) -> usize {
@@ -109,44 +123,50 @@ impl TrustPromptDetector {
     }
 }
 
-fn contains(hay: &[u8], needle: &[u8]) -> bool {
-    hay.windows(needle.len()).any(|w| w == needle)
+fn last(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).rposition(|w| w == needle)
 }
 
-fn dialog_in(window: &[u8]) -> bool {
-    QUESTIONS.iter().any(|q| contains(window, q))
-        && CONFIRMS.iter().any(|c| contains(window, c))
-        && contains(window, EXIT)
+/// The keys that move the cursor onto the accept option and confirm it, when
+/// the whole dialog is in `window`.
+fn dialog_in(window: &[u8]) -> Option<Keys> {
+    QUESTIONS.iter().find_map(|q| last(window, q))?;
+    let yes = ACCEPTS.iter().find_map(|a| last(window, a))?;
+    let no = last(window, EXIT)?;
+    let marks = |option: usize| {
+        last(&window[..option], CURSOR).is_some_and(|c| {
+            window[c + CURSOR.len()..option].iter().all(|b| b.is_ascii_digit() || *b == b'.')
+        })
+    };
+    let yes_below = yes > no;
+    Some(match (marks(yes), marks(no), yes_below) {
+        (true, _, _) | (false, false, false) => ACCEPT_SELECTED,
+        (false, _, true) => ACCEPT_BELOW,
+        (false, true, false) => ACCEPT_ABOVE,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A repaint of the dialog as Claude Code 2.1.341 draws it on attach:
-    /// cursor moves for spacing, SGR colours, an OSC title, box borders.
-    fn captured_dialog_frame() -> Vec<u8> {
+    /// Claude Code 2.1.345's first paint of the dialog in a 120x40 PTY, the
+    /// folder path replaced with `/home/user/project`.
+    const RECORDED: &[u8] = include_bytes!("fixtures/trust_dialog_2.1.345.bin");
+    /// Its repaint after one Down arrow: the cursor moves onto "Yes".
+    const RECORDED_DOWN: &[u8] = include_bytes!("fixtures/trust_dialog_2.1.345_down.bin");
+
+    /// A layout with numbered options and "Yes" preselected.
+    fn numbered_dialog_frame() -> Vec<u8> {
         let mut f = Vec::new();
-        f.extend_from_slice(b"\x1b[?25l\x1b]0;claude\x07\x1b[2J\x1b[H");
-        f.extend_from_slice("\x1b[38;2;215;119;87m╭".as_bytes());
-        f.extend_from_slice("─".repeat(118).as_bytes());
-        f.extend_from_slice("╮\x1b[39m\r\n".as_bytes());
+        f.extend_from_slice(b"\x1b[2J\x1b[H");
         f.extend_from_slice(
-            "│\x1b[1C\x1b[1mQuick safety check:\x1b[22m Is this a project you created or one\x1b[1Cyou trust?\r\n"
-                .as_bytes(),
-        );
-        f.extend_from_slice(b"\x1b[2C\x1b[2m/home/alice/widgets\x1b[22m\r\n\r\n");
-        f.extend_from_slice(
-            b"\x1b[2CClaude Code'll be able to read, edit, and execute files here.\r\n\r\n",
+            b"\x1b[1mQuick safety check:\x1b[22m Is this a project you created or one\x1b[1Cyou trust?\r\n",
         );
         f.extend_from_slice(
-            "\x1b[2C\x1b[36m❯ 1.\x1b[1CYes, I trust\x1b[1Cthis folder\x1b[39m\r\n".as_bytes(),
+            "\x1b[36m\u{276f} 1.\x1b[1CYes, I trust\x1b[1Cthis folder\x1b[39m\r\n".as_bytes(),
         );
-        f.extend_from_slice(b"\x1b[4C2. No, exit\r\n\r\n");
-        f.extend_from_slice(b"\x1b[2C\x1b[2mEnter to confirm \xc2\xb7 Esc to cancel\x1b[22m\r\n");
-        f.extend_from_slice("╰".as_bytes());
-        f.extend_from_slice("─".repeat(118).as_bytes());
-        f.extend_from_slice("╯\x1b[?25h".as_bytes());
+        f.extend_from_slice(b"\x1b[4C2. No, exit\r\n");
         f
     }
 
@@ -158,22 +178,41 @@ mod tests {
         f.extend_from_slice(
             b"> Do you trust the plan? Yes, I think the folder layout is fine.\r\n",
         );
-        f.extend_from_slice("╭".as_bytes());
-        f.extend_from_slice("─".repeat(118).as_bytes());
-        f.extend_from_slice("╮\r\n│ > \x1b[7m \x1b[27m".as_bytes());
+        f.extend_from_slice("\u{256d}".as_bytes());
+        f.extend_from_slice("\u{2500}".repeat(118).as_bytes());
+        f.extend_from_slice("\u{256e}\r\n\u{2502} > \x1b[7m \x1b[27m".as_bytes());
         f.extend_from_slice(" ".repeat(114).as_bytes());
-        f.extend_from_slice("│\r\n╰".as_bytes());
-        f.extend_from_slice("─".repeat(118).as_bytes());
-        f.extend_from_slice("╯\r\n  ? for shortcuts\r\n".as_bytes());
+        f.extend_from_slice("\u{2502}\r\n\u{2570}".as_bytes());
+        f.extend_from_slice("\u{2500}".repeat(118).as_bytes());
+        f.extend_from_slice("\u{256f}\r\n  ? for shortcuts\r\n".as_bytes());
         f
     }
 
     #[test]
-    fn trust_prompt_matches_captured_dialog_frame() {
+    fn trust_prompt_matches_recorded_dialog() {
         let mut d = TrustPromptDetector::default();
-        assert_eq!(d.feed(&captured_dialog_frame()), Some(true));
-        assert_eq!(d.feed(&captured_dialog_frame()), None, "a repaint is not a new prompt");
+        assert_eq!(d.feed(RECORDED), Some(true));
+        assert_eq!(d.accept_keys(), [b"\x1b[B".as_slice(), b"\r"], "No is preselected");
+        assert_eq!(d.feed(RECORDED_DOWN), None, "moving the cursor keeps the dialog up");
+        assert_eq!(d.feed(RECORDED), None, "a repaint is not a new prompt");
         assert_eq!(d.feed(&ordinary_frame()), Some(false), "the main screen clears it");
+    }
+
+    #[test]
+    fn trust_prompt_matches_recorded_dialog_split_anywhere() {
+        for mid in 1..RECORDED.len() {
+            let mut d = TrustPromptDetector::default();
+            let seen = [d.feed(&RECORDED[..mid]), d.feed(&RECORDED[mid..])];
+            assert_eq!(seen.iter().flatten().collect::<Vec<_>>(), [&true], "split at {mid}");
+            assert_eq!(d.accept_keys(), DEFAULT_ACCEPT, "split at {mid}");
+        }
+    }
+
+    #[test]
+    fn trust_prompt_accepts_a_preselected_yes_with_enter() {
+        let mut d = TrustPromptDetector::default();
+        assert_eq!(d.feed(&numbered_dialog_frame()), Some(true));
+        assert_eq!(d.accept_keys(), [b"\r".as_slice()]);
     }
 
     #[test]
@@ -185,21 +224,6 @@ mod tests {
         }
         assert!(!seen.contains(&Some(true)), "{seen:?}");
         assert_eq!(seen.iter().flatten().copied().collect::<Vec<_>>(), vec![false]);
-    }
-
-    #[test]
-    fn trust_prompt_matches_across_split_chunks() {
-        let frame = captured_dialog_frame();
-        let needle = b"I trust";
-        let mid = frame.windows(needle.len()).position(|w| w == needle).unwrap() + 3;
-        let mut d = TrustPromptDetector::default();
-        assert_eq!(d.feed(&frame[..mid]), None);
-        assert_eq!(d.feed(&frame[mid..]), Some(true));
-
-        let esc = frame.windows(2).position(|w| w == b"\x1b[").unwrap() + 1;
-        let mut d = TrustPromptDetector::default();
-        assert_eq!(d.feed(&frame[..esc]), None, "a split escape sequence is held over");
-        assert_eq!(d.feed(&frame[esc..]), Some(true));
     }
 
     #[test]
@@ -219,7 +243,7 @@ mod tests {
     #[test]
     fn trust_prompt_survives_small_output_after_it() {
         let mut d = TrustPromptDetector::default();
-        assert_eq!(d.feed(&captured_dialog_frame()), Some(true));
+        assert_eq!(d.feed(RECORDED), Some(true));
         assert_eq!(d.feed(b"\x1b[?25l\x1b[3;3H\x1b[?25h"), None);
     }
 }
