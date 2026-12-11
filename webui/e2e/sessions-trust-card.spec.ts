@@ -55,7 +55,7 @@ test.describe('folder-trust card', () => {
 
 		await expect(card(page)).toBeVisible();
 		await expect(card(page)).toContainText('Claude is asking whether to trust');
-		await expect(card(page).locator('[data-tsu="Text"]', { hasText: CWD })).toBeVisible();
+		await expect(card(page).getByText(CWD, { exact: true })).toHaveAttribute('class', /\bv-code\b/);
 		await expect(card(page).getByRole('button', { name: 'Trust', exact: true })).toBeVisible();
 		await expect(card(page).getByRole('button', { name: 'Cancel', exact: true })).toBeVisible();
 		await expect(page.getByText('No events yet.')).toHaveCount(0);
@@ -79,7 +79,7 @@ test.describe('folder-trust card', () => {
 		await expect(dialog).toContainText('Stop this session?');
 		expect(responses(socket)).toHaveLength(0);
 
-		await dialog.getByRole('button', { name: 'Stop session' }).click();
+		await dialog.getByRole('button', { name: 'Stop session', exact: true }).click();
 		await expect.poll(() => responses(socket).length).toBe(1);
 		expect(responses(socket)[0]).toMatchObject({
 			request_id: REQUEST_ID,
