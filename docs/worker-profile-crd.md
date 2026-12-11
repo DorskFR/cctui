@@ -160,10 +160,10 @@ start).
 `untrustedInput` (it reads text others wrote: tickets, PR comments, web
 pages), `sensitiveData` (private repos, usable credentials, internal
 services) and `outward` (push, comments, chat posts, any shared write). An
-unattended agent may hold at most two. When the orchestrator runs with
-`CCTUI_ORCH_REQUIRE_HUMAN_GATE=true`, a profile that declares all three needs a
-`spec.humanGate`, or the validating webhook denies its pods; the setting is off
-by default. `outwardHeldForApproval` on a profile that declares all three is
+unattended agent may hold at most two. A profile that declares all three needs
+a `spec.humanGate`, or the validating webhook denies its pods. The operator can
+turn this off with `CCTUI_ORCH_REQUIRE_HUMAN_GATE=false` on the orchestrator,
+which logs a warning at startup. `outwardHeldForApproval` on a profile that declares all three is
 denied either way. A profile with no `exposure` is admitted with an "exposure
 undeclared" warning.
 
