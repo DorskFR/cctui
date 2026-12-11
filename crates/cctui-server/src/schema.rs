@@ -7,7 +7,7 @@
 use cctui_server_search::schema::{SEARCH, SEARCH_PACKAGE};
 use std::sync::LazyLock;
 
-use cctui_server_kernel::schema::{Migration, MigrationConnection, Origin, Superseded};
+use cctui_server_kernel::schema::{Migration, MigrationConnection, Origin};
 use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
 
@@ -66,6 +66,9 @@ fn without_blocks(sql: &str, headers: &[&str]) -> String {
     }
     out
 }
+
+mod superseded;
+pub use superseded::SUPERSEDED;
 
 pub const MIGRATIONS: &[Migration] = &[
     Migration { version: 1, name: "workspace", sql: BOOTSTRAP },
@@ -265,18 +268,6 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 42,
         name: "context_revision_authors",
         sql: include_str!("../schema/0042_context_revision_authors.sql"),
-    },
-];
-
-/// Earlier texts of amended workspace migrations.
-pub const SUPERSEDED: &[Superseded] = &[
-    Superseded {
-        version: 16,
-        checksum: "8d913d93b32a1b1f4ddb08e1b3e4024da96477d53e3f65d26797e0e571d472a9",
-    },
-    Superseded {
-        version: 32,
-        checksum: "ca1f8de96e7797b8b953c4133b46191962eccf534e5d65491120c49333ee37b0",
     },
 ];
 
