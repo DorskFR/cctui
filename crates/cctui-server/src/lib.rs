@@ -11,6 +11,7 @@ mod bus;
 pub mod core_state;
 mod crypto;
 mod db;
+mod migrate_guard;
 use cctui_server_dispatch::dispatch_archive;
 mod dispatch_context;
 mod dispatch_hooks;
@@ -158,7 +159,7 @@ async fn bootstrap(
 
     let config = Config::from_env(secrets).await?;
     let (pool, migrations) =
-        db::connect_reporting_for(&config.database_url, config.features).await?;
+        db::connect_for_server(&config.database_url, config.features, &config.bind_addr()).await?;
     install_vault_key(&pool).await?;
     // One-release back-compat shim: if the retired
     // CCTUI_CLAUDE_LITELLM_* env vars are set, synthesize a managed (read-only)
