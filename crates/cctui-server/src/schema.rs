@@ -67,6 +67,9 @@ fn without_blocks(sql: &str, headers: &[&str]) -> String {
     out
 }
 
+mod superseded;
+pub use superseded::SUPERSEDED;
+
 pub const MIGRATIONS: &[Migration] = &[
     Migration { version: 1, name: "workspace", sql: BOOTSTRAP },
     Migration {
@@ -278,7 +281,14 @@ pub async fn provision(conn: &mut MigrationConnection, search: bool) -> Result<(
             .await?;
         cctui_server_kernel::schema::adopt(conn, "workspace", migrations[1]).await?;
     }
-    cctui_server_kernel::schema::install_package(conn, "workspace", &migrations, adopted).await?;
+    cctui_server_kernel::schema::install_package_accepting(
+        conn,
+        "workspace",
+        &migrations,
+        adopted,
+        SUPERSEDED,
+    )
+    .await?;
     if search {
         let stream = search_stream(conn).await?;
         cctui_server_kernel::schema::install_package(conn, SEARCH_PACKAGE, &stream, false).await?;
@@ -326,6 +336,9 @@ async fn core_created_dispatch_identities(conn: &mut PgConnection) -> Result<boo
     .fetch_one(conn)
     .await
 }
+
+#[cfg(test)]
+mod upgrade_tests;
 
 #[cfg(test)]
 mod tests {
@@ -911,7 +924,7 @@ mod tests {
             assert_eq!(by("admins")["filters"]["machines"], serde_json::json!([mb]), "the admin decides");
             assert_eq!(by("own")["filters"]["machines"], serde_json::json!([ma]));
             assert_eq!(by("ghost")["filters"]["machines"], serde_json::json!([ghost]));
-            assert_eq!(by("open")["filters"], serde_json::json!({}));
+            assert_eq!(by("open")["filters"], serde_json::json!({"dispatch": true}));
         })
         .await;
     }

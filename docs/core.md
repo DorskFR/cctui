@@ -88,6 +88,8 @@ Leave these unset:
 | Variable | Why |
 |---|---|
 | `CCTUI_POD_IP` | It joins the replica mesh. The example runs one replica, whose command bus stays in process. |
+| `CCTUI_MIGRATE_WITH_OLD_SERVERS` | It lets a new release change the schema while an older one still serves on the database; see [Upgrading](#upgrading). |
+| `CCTUI_MIGRATE_UNLABELLED_GRACE_SECS` | Default `180`: how long schema changes wait for unlabelled connections, which may be an older server; `0` does not wait for them. See [Upgrading](#upgrading). |
 | `CCTUI_PLUGINS_DIR`, `CCTUI_PREVIEW_HOST`, `CCTUI_CCTUIVERSE`, `CCTUI_LANGFUSE_*` | Their features are off, and an off feature wins over its variable. |
 | `CCTUI_EMOJI_ENDPOINT`, `CCTUI_EMOJI_MODEL`, `CCTUI_EMOJI_TOKEN` | The session emoji picker sends each session title, which is derived from the prompt, to that external model. It belongs to `organising`, which is off, so the server ignores the endpoint and logs it once at boot. |
 | `CCTUI_NTFY_URL`, `CCTUI_NTFY_TOKEN` | Together they post a notification to that ntfy topic on every dispatch received or failed (dispatcher, user and session id) and on a crashlooping daemon. Nothing switches them off but leaving them unset. |
@@ -304,3 +306,29 @@ on the change. Check the second line of `/readyz` afterwards.
    Connected dispatchers and workers reconnect on their own.
 4. Check `/readyz`: `ok`, and the feature set you expect. A new release may
    add switchable features; under `default = false` they start off.
+
+### Rolling updates
+
+A release with schema changes does not apply them while a server of another
+version is still connected to the database: the change can drop objects that
+server still uses. The new pod answers `/health`, fails `/readyz`, and logs
+every 30 seconds which connections it waits for:
+
+```
+schema migrations are pending (workspace 30→31) but 2 connection(s) from another cctui-server version are open on this database: ...
+```
+
+It migrates as soon as they close. A `RollingUpdate` keeps the old pods until
+the new one is ready, so it waits until you scale the old ReplicaSet to zero;
+the `Recreate` strategy avoids the wait. Restarting a release, or adding
+replicas of the same version, never waits.
+
+Servers identify themselves to Postgres as `cctui-server/<version>`
+(`application_name`) and wait for another version without limit. Releases
+before 0.34.0-beta.8 set no name, and neither do some other clients, so a
+connection of the same database role with an empty `application_name` holds
+the schema change only for `CCTUI_MIGRATE_UNLABELLED_GRACE_SECS` (default 180
+seconds). The server then migrates and logs `MIGRATING NOW` with the
+connections still open; an older server among them fails on the new schema.
+Give other clients of that role an `application_name` to skip the grace.
+`CCTUI_MIGRATE_WITH_OLD_SERVERS=1` migrates at once, whoever is connected.

@@ -346,8 +346,8 @@ async fn the_drop_removes_both_outboxes_once_every_live_row_is_in_the_inbox() {
 }
 
 #[tokio::test]
-async fn the_drop_refuses_and_keeps_both_outboxes_while_a_live_row_is_unfolded() {
-    let name = "the_drop_refuses_and_keeps_both_outboxes_while_a_live_row_is_unfolded";
+async fn the_drop_folds_what_no_fold_carried_then_removes_both_outboxes() {
+    let name = "the_drop_folds_what_no_fold_carried_then_removes_both_outboxes";
     let Some(pool) = pool(name).await else { return };
     let (owner, machine) = seed_owner(&pool).await;
     let sid = seed_session(&pool, owner, machine, "active").await;
@@ -358,14 +358,22 @@ async fn the_drop_refuses_and_keeps_both_outboxes_while_a_live_row_is_unfolded()
     old_message(&mut tx, &sid, owner, "scheduled", "0").await;
     old_draft(&mut tx, &folded, owner, "scheduled").await;
     sqlx::raw_sql(FOLD).execute(&mut *tx).await.unwrap();
-    old_message(&mut tx, &sid, owner, "sending", "0").await;
+    let (sending, turn) = old_message(&mut tx, &sid, owner, "sending", "0").await;
     old_draft(&mut tx, &late, owner, "dead").await;
 
-    sqlx::raw_sql("SAVEPOINT guard").execute(&mut *tx).await.unwrap();
-    let err = sqlx::raw_sql(DROP).execute(&mut *tx).await.unwrap_err().to_string();
-    assert!(err.contains("1 scheduled messages and 1 draft launches"), "{err}");
-    sqlx::raw_sql("ROLLBACK TO SAVEPOINT guard").execute(&mut *tx).await.unwrap();
-    assert_eq!(outboxes_exist(&mut tx).await, (true, true));
+    sqlx::raw_sql(DROP).execute(&mut *tx).await.unwrap();
+    assert_eq!(outboxes_exist(&mut tx).await, (false, false));
+    let message = folded_message(&mut tx, sending).await.expect("the late message is in the inbox");
+    assert_eq!((message.status.as_str(), message.batch_id), ("claimed", Some(turn)));
+    let draft: String = sqlx::query_scalar(
+        "SELECT e.status FROM inbox_events e JOIN inbox_lanes l ON l.id = e.lane_id \
+         WHERE e.source = 'timer' AND e.source_id = $1 AND l.key = 'draft:' || $1",
+    )
+    .bind(&late)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(draft, "dead");
     tx.rollback().await.unwrap();
 }
 
