@@ -1934,25 +1934,25 @@ reason = "administration, spawn drafts, profiles, bookmarks and dispatch live in
 
 [[route]]
 id = "get_users_by_id_acls"
-# GET /users/{id}/acls — Get or set a user's scope ceiling (admin).
+# GET /users/{id}/acls — Get a user's scope ceiling (self or admin).
 tui = "waived"
 reason = "administration, spawn drafts, profiles, bookmarks and dispatch live in the webui; the TUI keeps the operator loop"
 
 [[route]]
 id = "patch_users_by_id_acls"
-# PATCH /users/{id}/acls — Get or set a user's scope ceiling (admin).
+# PATCH /users/{id}/acls — Set a user's scope ceiling (admin).
 tui = "waived"
 reason = "administration, spawn drafts, profiles, bookmarks and dispatch live in the webui; the TUI keeps the operator loop"
 
 [[route]]
 id = "get_users_by_id_keys"
-# GET /users/{id}/keys — List or mint a user's API keys (admin).
+# GET /users/{id}/keys — List or mint a user's API keys (self or admin).
 tui = "waived"
 reason = "administration, spawn drafts, profiles, bookmarks and dispatch live in the webui; the TUI keeps the operator loop"
 
 [[route]]
 id = "post_users_by_id_keys"
-# POST /users/{id}/keys — List or mint a user's API keys (admin).
+# POST /users/{id}/keys — List or mint a user's API keys (self or admin).
 tui = "waived"
 reason = "administration, spawn drafts, profiles, bookmarks and dispatch live in the webui; the TUI keeps the operator loop"
 

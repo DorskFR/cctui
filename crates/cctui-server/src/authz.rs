@@ -158,23 +158,61 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn spawn_route_needs_the_dispatch_scope() {
-        let spawn = descriptors()
+    fn scope_gated(method: &Method, path: &str) -> Authz {
+        descriptors()
             .into_iter()
-            .find(|d| d.method == Method::POST && d.path == "/sessions/spawn")
-            .expect("spawn route registered");
-        assert!(matches!(spawn.authz, Authz::Scope(Scope::Dispatch)), "{:?}", spawn.authz);
+            .find(|d| d.method == *method && d.path == path)
+            .unwrap_or_else(|| panic!("{} {path} registered", method.as_str()))
+            .authz
+    }
 
-        let read_only = one_route_app(spawn.authz.clone(), Some(user(Uuid::new_v4())));
+    const DISPATCH_ROUTES: &[(Method, &str)] = &[
+        (Method::POST, "/sessions/dispatch"),
+        (Method::POST, "/dispatch-records/{id}/redispatch"),
+        (Method::POST, "/inbox/events"),
+        (Method::POST, "/inbox/events/{id}/retry"),
+        (Method::POST, "/inbox/lanes/{id}/pause"),
+        (Method::POST, "/inbox/lanes/{id}/resume"),
+        (Method::POST, "/redteam/runs"),
+    ];
+
+    fn principal(scopes: &[Scope]) -> cctui_server_kernel::auth::AuthContext {
+        let mut ctx = user(Uuid::new_v4());
+        ctx.scopes = scopes.iter().copied().collect();
+        ctx
+    }
+
+    #[tokio::test]
+    async fn spawn_scope_gates_start_session_routes() {
+        let spawn = scope_gated(&Method::POST, "/sessions/spawn");
+        assert!(matches!(spawn, Authz::Scope(Scope::Spawn)), "{spawn:?}");
+
+        let read_only = one_route_app(spawn.clone(), Some(user(Uuid::new_v4())));
         assert_eq!(status_of(read_only, "/r").await, StatusCode::FORBIDDEN);
-
-        let mut human = user(Uuid::new_v4());
-        human.scopes = [Scope::Read, Scope::Enroll, Scope::Dispatch].into_iter().collect();
-        let webui = one_route_app(spawn.authz.clone(), Some(human));
+        let spawner = principal(&[Scope::Read, Scope::Spawn]);
+        let webui = one_route_app(spawn.clone(), Some(spawner.clone()));
         assert_eq!(status_of(webui, "/r").await, StatusCode::OK);
-        let admin = one_route_app(spawn.authz, Some(admin()));
+        let admin = one_route_app(spawn, Some(admin()));
         assert_eq!(status_of(admin, "/r").await, StatusCode::OK);
+
+        for (method, path) in DISPATCH_ROUTES {
+            let authz = scope_gated(method, path);
+            assert!(matches!(authz, Authz::Scope(Scope::Dispatch)), "{path}: {authz:?}");
+            let app = one_route_app(authz, Some(spawner.clone()));
+            assert_eq!(status_of(app, "/r").await, StatusCode::FORBIDDEN, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_scope_no_longer_grants_spawn() {
+        let dispatcher = principal(&[Scope::Read, Scope::Dispatch]);
+        let spawn = scope_gated(&Method::POST, "/sessions/spawn");
+        let app = one_route_app(spawn, Some(dispatcher.clone()));
+        assert_eq!(status_of(app, "/r").await, StatusCode::FORBIDDEN);
+        for (method, path) in DISPATCH_ROUTES {
+            let app = one_route_app(scope_gated(method, path), Some(dispatcher.clone()));
+            assert_eq!(status_of(app, "/r").await, StatusCode::OK, "{path}");
+        }
     }
 
     #[test]
@@ -194,11 +232,14 @@ mod tests {
         scoped.sort();
         scoped.dedup();
         assert!(
-            scoped.iter().all(|(_, s)| matches!(s.as_str(), "dispatch" | "enroll" | "admin")),
+            scoped
+                .iter()
+                .all(|(_, s)| matches!(s.as_str(), "spawn" | "dispatch" | "enroll" | "admin")),
             "unexpected scope on a route: {scoped:?}"
         );
         assert!(scoped.iter().any(|(_, s)| s == "admin"), "no admin-scoped route registered");
         assert!(scoped.iter().any(|(_, s)| s == "dispatch"), "no dispatch-scoped route");
+        assert!(scoped.iter().any(|(_, s)| s == "spawn"), "no spawn-scoped route");
         assert!(scoped.iter().any(|(_, s)| s == "enroll"), "no enroll-scoped route");
     }
 
@@ -213,6 +254,8 @@ mod tests {
             // The caller IS the id: the handler matches it against the principal.
             "/auth/device/{user_code}",
             "/auth/device/{user_code}/decision",
+            "/users/{id}/acls",
+            "/users/{id}/keys",
             "/users/{id}/tokens",
             // `user_id`-filtered SQL in the handler.
             "/bookmarks/{id}",

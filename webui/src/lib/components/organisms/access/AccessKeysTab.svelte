@@ -16,16 +16,23 @@
 	import { errMessage } from '#lib/api.ts';
 	import { m } from '#lib/paraglide/messages.js';
 	import KeyScopesModal from './KeyScopesModal.svelte';
-	import { keyIcon, scopeCells, splitRevoked, visibleRows } from './access.logic';
+	import { keyIcon, lacking, scopeCells, splitRevoked, visibleRows } from './access.logic';
 
 	let {
 		userId,
 		ceiling,
+		mintable,
+		mintHelp,
+		canMint,
 		canManage,
 		onsecret
 	}: {
 		userId: string;
 		ceiling: ReadonlySet<string>;
+		/** What a key minted from this sign-in can carry. */
+		mintable: ReadonlySet<string>;
+		mintHelp?: string;
+		canMint: boolean;
 		canManage: boolean;
 		onsecret: (title: string, value: string) => void;
 	} = $props();
@@ -84,9 +91,17 @@
 	<span class="mono faint">{k.key_preview ?? '••••'}</span>
 {/snippet}
 {#snippet colScopes(k: ApiKeyRow)}
+	{@const gaps = k.revoked_at ? [] : lacking(k.scopes, ceiling)}
 	<span class="scopes">
 		{#each scopeCells(k.scopes) as s (s.name)}
-			<span class:missing={!s.granted}>{s.name}</span>
+			{@const lacks = gaps.includes(s.name)}
+			<span
+				class:missing={!s.granted}
+				class:lacks
+				data-scope={s.name}
+				data-lacks={lacks || undefined}
+				title={lacks ? m.access_scope_key_lacks({ scope: s.name }) : undefined}>{s.name}</span
+			>
 		{/each}
 	</span>
 {/snippet}
@@ -135,8 +150,10 @@
 				{showRevoked ? m.access_hide_revoked() : m.access_show_revoked()}
 			</Button>
 		{/if}
-		{#if canManage}
-			<Button variant="primary" size="sm" onclick={() => (mintOpen = true)}>{m.users_mint_key()}</Button>
+		{#if canMint}
+			<Button variant="primary" size="sm" data-journey="mint-key" onclick={() => (mintOpen = true)}
+				>{m.users_mint_key()}</Button
+			>
 		{/if}
 	</div>
 	<DataTable
@@ -165,7 +182,8 @@
 	<KeyScopesModal
 		title={m.access_mint_key_title()}
 		withLabel
-		{ceiling}
+		ceiling={mintable}
+		help={mintHelp}
 		saveLabel={m.users_mint_key()}
 		onsave={mint}
 		onclose={() => (mintOpen = false)}
@@ -253,5 +271,9 @@
 	.scopes .missing {
 		color: var(--text-faint);
 		text-decoration: line-through;
+	}
+	.scopes .lacks {
+		color: var(--warn);
+		text-decoration-style: dashed;
 	}
 </style>

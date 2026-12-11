@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
 	ALL_SCOPES,
+	delegable,
 	filterByName,
 	keyIcon,
+	lacking,
+	mayLaunch,
 	scopeCells,
 	splitRevoked,
 	visibleRows
@@ -11,14 +14,14 @@ import {
 const row = (id: string, revoked_at: string | null) => ({ id, revoked_at });
 
 describe('scopeCells', () => {
-	it('always returns the four scopes in ladder order', () => {
+	it('always returns every scope in ladder order', () => {
 		expect(scopeCells([]).map((c) => c.name)).toEqual([...ALL_SCOPES]);
 	});
 
 	it('flags the granted ones and leaves the rest missing', () => {
 		const cells = scopeCells(['dispatch', 'read']);
 		expect(cells.filter((c) => c.granted).map((c) => c.name)).toEqual(['read', 'dispatch']);
-		expect(cells.filter((c) => !c.granted).map((c) => c.name)).toEqual(['enroll', 'admin']);
+		expect(cells.filter((c) => !c.granted).map((c) => c.name)).toEqual(['spawn', 'enroll', 'admin']);
 	});
 
 	it('ignores scopes outside the ladder', () => {
@@ -53,5 +56,26 @@ describe('row glyphs', () => {
 	it('marks machine keys with a screen and everything else with a person', () => {
 		expect(keyIcon('machine')).toBe('tv');
 		expect(keyIcon('user')).toBe('user');
+	});
+});
+
+describe('launch and delegation scopes', () => {
+	it('a machine spawn needs spawn, a dispatch needs dispatch', () => {
+		expect(mayLaunch(['read', 'spawn'], 'machine')).toBe(true);
+		expect(mayLaunch(['read', 'spawn'], 'dispatch')).toBe(false);
+		expect(mayLaunch(['read', 'dispatch'], 'machine')).toBe(false);
+		expect(mayLaunch(['read', 'dispatch'], 'dispatch')).toBe(true);
+		expect(mayLaunch(undefined, 'machine')).toBe(true);
+	});
+
+	it('a key never carries more than the ceiling or the sign-in', () => {
+		const ceiling = new Set(['read', 'spawn', 'dispatch']);
+		expect([...delegable(ceiling, ['read', 'dispatch', 'admin'])]).toEqual(['read', 'dispatch']);
+		expect([...delegable(ceiling, undefined)]).toEqual(['read', 'spawn', 'dispatch']);
+	});
+
+	it('lists the ceiling scopes a key lacks, in ladder order', () => {
+		expect(lacking(['read'], new Set(['dispatch', 'read', 'spawn']))).toEqual(['spawn', 'dispatch']);
+		expect(lacking(['read', 'admin'], new Set(['read']))).toEqual([]);
 	});
 });

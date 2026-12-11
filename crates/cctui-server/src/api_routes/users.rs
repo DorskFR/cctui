@@ -18,25 +18,33 @@ pub(super) fn register(r: Routes) -> Routes {
         // In-handler: admin may mint for anyone; a user only for itself.
         Authenticated,
     )
-    // per-user scope (ceiling) + per-key (grant) management — all
-    // admin-only (`forbid_or`).
     .add(
-        &[GET, Method::PATCH],
+        &[GET],
         "/users/{id}/acls",
-        "Get or set a user's scope ceiling (admin).",
-        get(cctui_server_accounts::identity::admin::get_user_acls::<crate::state::AppState>)
-            .patch(cctui_server_accounts::identity::admin::set_user_acls::<crate::state::AppState>),
+        "Get a user's scope ceiling (self or admin).",
+        get(cctui_server_accounts::identity::admin::get_user_acls::<crate::state::AppState>),
+        Authn::Bearer,
+        // In-handler: self or admin.
+        Authenticated,
+    )
+    .add(
+        &[Method::PATCH],
+        "/users/{id}/acls",
+        "Set a user's scope ceiling (admin).",
+        patch(cctui_server_accounts::identity::admin::set_user_acls::<crate::state::AppState>),
         Authn::Bearer,
         ScopeAz(auth::Scope::Admin),
     )
     .add(
         &[GET, Method::POST],
         "/users/{id}/keys",
-        "List or mint a user's API keys (admin).",
+        "List or mint a user's API keys (self or admin).",
         get(cctui_server_accounts::identity::admin::list_user_keys::<crate::state::AppState>)
             .post(cctui_server_accounts::identity::admin::mint_user_key::<crate::state::AppState>),
         Authn::Bearer,
-        ScopeAz(auth::Scope::Admin),
+        // In-handler: self or admin; a mint needs a human credential and is
+        // capped at the ceiling ∩ the caller's scopes.
+        Authenticated,
     )
     .add(
         &[Method::DELETE],
