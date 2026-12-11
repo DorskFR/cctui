@@ -16,6 +16,31 @@ pub struct Migration {
     pub sql: &'static str,
 }
 
+/// A checksum `version` shipped with before its SQL was amended.
+///
+/// A database that recorded it ran the earlier text: it is accepted as applied
+/// and keeps its recorded checksum, so a binary from before the amendment
+/// still boots.
+#[derive(Debug, Clone, Copy)]
+pub struct Superseded {
+    pub version: i64,
+    /// Hex sha256 of the earlier SQL.
+    pub checksum: &'static str,
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    bytes.iter().fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+fn applied_as(migration: &Migration, checksum: &[u8], superseded: &[Superseded]) -> bool {
+    checksum == Sha256::digest(migration.sql.as_bytes()).as_slice()
+        || superseded.iter().any(|s| s.version == migration.version && s.checksum == hex(checksum))
+}
+
 const LOCK_KEY: i64 = 0x6363_7475_695f_6d67;
 pub const TRACKING: &str = "\
     CREATE TABLE _cctui_schema_lineage ( \
@@ -129,12 +154,23 @@ pub async fn record(
 ///
 /// Only the baseline can be adopted from legacy storage. Forward migrations
 /// always execute their SQL and never alter the historical sqlx ledger.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "install_package", package = %package))]
 pub async fn install_package(
     conn: &mut MigrationConnection,
     package: &str,
     migrations: &[Migration],
     adopted: bool,
+) -> Result<(), sqlx::Error> {
+    install_package_accepting(conn, package, migrations, adopted, &[]).await
+}
+
+/// [`install_package`], also accepting the `superseded` checksums.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "install_package", package = %package))]
+pub async fn install_package_accepting(
+    conn: &mut MigrationConnection,
+    package: &str,
+    migrations: &[Migration],
+    adopted: bool,
+    superseded: &[Superseded],
 ) -> Result<(), sqlx::Error> {
     if migrations.is_empty()
         || migrations
@@ -152,8 +188,7 @@ pub async fn install_package(
     .await?;
     if rows.len() > migrations.len()
         || rows.iter().zip(migrations).any(|((version, checksum), migration)| {
-            *version != migration.version
-                || *checksum != Sha256::digest(migration.sql.as_bytes()).to_vec()
+            *version != migration.version || !applied_as(migration, checksum, superseded)
         })
     {
         return Err(incompatible(format!("unsupported or altered {package} schema migration")));
@@ -212,4 +247,24 @@ pub async fn adopt(
     migration: Migration,
 ) -> Result<(), sqlx::Error> {
     record(conn, package, migration, true).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Migration, Sha256, Superseded, applied_as, hex};
+    use sha2::Digest;
+
+    #[test]
+    fn a_superseded_checksum_counts_only_for_its_version() {
+        let migration = Migration { version: 2, name: "m", sql: "SELECT 2;" };
+        let earlier = Sha256::digest(b"SELECT 1;");
+        let hex_earlier = hex(&earlier);
+        let superseded =
+            [Superseded { version: 2, checksum: Box::leak(hex_earlier.into_boxed_str()) }];
+        assert!(applied_as(&migration, &Sha256::digest(b"SELECT 2;"), &[]));
+        assert!(!applied_as(&migration, &earlier, &[]));
+        assert!(applied_as(&migration, &earlier, &superseded));
+        let other = Migration { version: 3, ..migration };
+        assert!(!applied_as(&other, &earlier, &superseded), "another version's text");
+    }
 }

@@ -7,7 +7,7 @@
 use cctui_server_search::schema::{SEARCH, SEARCH_PACKAGE};
 use std::sync::LazyLock;
 
-use cctui_server_kernel::schema::{Migration, MigrationConnection, Origin};
+use cctui_server_kernel::schema::{Migration, MigrationConnection, Origin, Superseded};
 use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
 
@@ -268,6 +268,18 @@ pub const MIGRATIONS: &[Migration] = &[
     },
 ];
 
+/// Earlier texts of amended workspace migrations.
+pub const SUPERSEDED: &[Superseded] = &[
+    Superseded {
+        version: 16,
+        checksum: "8d913d93b32a1b1f4ddb08e1b3e4024da96477d53e3f65d26797e0e571d472a9",
+    },
+    Superseded {
+        version: 32,
+        checksum: "ca1f8de96e7797b8b953c4133b46191962eccf534e5d65491120c49333ee37b0",
+    },
+];
+
 /// Expand a core installation, or adopt the already migrated full schema.
 pub async fn provision(conn: &mut MigrationConnection, search: bool) -> Result<(), sqlx::Error> {
     let adopted = cctui_server_kernel::schema::origin(conn).await? == Some(Origin::LegacyFull);
@@ -278,7 +290,14 @@ pub async fn provision(conn: &mut MigrationConnection, search: bool) -> Result<(
             .await?;
         cctui_server_kernel::schema::adopt(conn, "workspace", migrations[1]).await?;
     }
-    cctui_server_kernel::schema::install_package(conn, "workspace", &migrations, adopted).await?;
+    cctui_server_kernel::schema::install_package_accepting(
+        conn,
+        "workspace",
+        &migrations,
+        adopted,
+        SUPERSEDED,
+    )
+    .await?;
     if search {
         let stream = search_stream(conn).await?;
         cctui_server_kernel::schema::install_package(conn, SEARCH_PACKAGE, &stream, false).await?;
@@ -326,6 +345,9 @@ async fn core_created_dispatch_identities(conn: &mut PgConnection) -> Result<boo
     .fetch_one(conn)
     .await
 }
+
+#[cfg(test)]
+mod upgrade_tests;
 
 #[cfg(test)]
 mod tests {
@@ -911,7 +933,7 @@ mod tests {
             assert_eq!(by("admins")["filters"]["machines"], serde_json::json!([mb]), "the admin decides");
             assert_eq!(by("own")["filters"]["machines"], serde_json::json!([ma]));
             assert_eq!(by("ghost")["filters"]["machines"], serde_json::json!([ghost]));
-            assert_eq!(by("open")["filters"], serde_json::json!({}));
+            assert_eq!(by("open")["filters"], serde_json::json!({"dispatch": true}));
         })
         .await;
     }
