@@ -107,7 +107,7 @@ async fn handle<S: SessionsContext>(
         crate::inbox::deliver::wake_machine(&conn.state, machine_id);
     }
     let outbound = tokio::spawn(outbound_pump(sink, rx, priority_rx));
-    let flusher = spawn_bump_flusher(&conn.bumps, conn.state.pool());
+    let flusher = spawn_bump_flusher(&conn.bumps, conn.state.pool(), conn.state.bus());
     tokio::select! {
         () = conn.read_loop(&mut stream, &tx) => {}
         () = guard.evicted() => {
@@ -120,7 +120,7 @@ async fn handle<S: SessionsContext>(
     conn.close(&tx).await;
     outbound.abort();
     flusher.abort();
-    conn.bumps.flush(conn.state.pool()).await;
+    conn.bumps.flush_reviving(conn.state.pool(), conn.state.bus()).await;
 }
 
 /// One daemon WS connection.
@@ -417,14 +417,18 @@ fn features_frame(features: cctui_proto::features::FeatureSet) -> DaemonFrameDow
     DaemonFrameDown::Features { off: features.disabled().map(|f| f.name().to_owned()).collect() }
 }
 
-fn spawn_bump_flusher(bumps: &Arc<Bumps>, pool: &sqlx::PgPool) -> tokio::task::JoinHandle<()> {
-    let (bumps, pool) = (Arc::clone(bumps), pool.clone());
+fn spawn_bump_flusher(
+    bumps: &Arc<Bumps>,
+    pool: &sqlx::PgPool,
+    bus: &crate::bus::Bus,
+) -> tokio::task::JoinHandle<()> {
+    let (bumps, pool, bus) = (Arc::clone(bumps), pool.clone(), bus.clone());
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(BUMP_FLUSH);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
-            bumps.flush(&pool).await;
+            bumps.flush_reviving(&pool, &bus).await;
         }
     })
 }

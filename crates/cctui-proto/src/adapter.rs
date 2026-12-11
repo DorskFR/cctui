@@ -659,6 +659,11 @@ fn codex_adapter_id() -> String {
     "codex".to_owned()
 }
 
+/// [`AdapterEvent::PermissionRequest`] `tool` for a harness parked on its
+/// folder-trust dialog, with `input` `{"cwd": …}`. Allowing accepts the
+/// dialog; denying stops the session.
+pub const WORKSPACE_TRUST_TOOL: &str = "WorkspaceTrust";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RateLimitWindow {
     pub used_percent: f64,

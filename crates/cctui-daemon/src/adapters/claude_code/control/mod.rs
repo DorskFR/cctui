@@ -58,10 +58,10 @@ mod test_support;
 mod tests;
 mod voice;
 
-pub(super) use settings::HookPosture;
 use settings::{BG_ISOLATION_ENV, agent_relay_config, build_session_context, with_bg_isolation};
 #[cfg(test)]
 pub(super) use settings::{ConfigRootOverride, HookSettingsError};
+pub(super) use settings::{HookPosture, with_daemon_path};
 pub use settings::{forget_session_file, stage_mid_chat_files};
 
 /// How often a session with a text watcher has its transcript tailed
@@ -1096,6 +1096,9 @@ impl Driver {
         request_id: &str,
         allow: bool,
     ) -> anyhow::Result<()> {
+        if let Some(short) = self.pending_trust_short(request_id) {
+            return self.answer_trust(sock, local_id, &short, allow).await;
+        }
         // Preferred path: a bidirectional `PreToolUse` hook is
         // blocked in the listener long-polling for this decision. Hand
         // it the human's allow/deny straight back — the hook returns the
@@ -1122,6 +1125,40 @@ impl Driver {
         let short = self.resolve_short(local_id)?;
         socket::attach_permission_response(sock, &short, allow).await?;
         tracing::info!(%short, %request_id, allow, "answered permission prompt via attach (fallback)");
+        Ok(())
+    }
+
+    fn pending_trust_short(&self, request_id: &str) -> Option<String> {
+        self.pending_perms
+            .iter()
+            .find(|(_, p)| {
+                p.request_id == request_id && p.needs.starts_with(super::trust_prompt::NEEDS_PREFIX)
+            })
+            .map(|(short, _)| short.clone())
+    }
+
+    /// Trust presses the dialog's confirm key, so Claude Code records the
+    /// trust itself; Cancel stops the worker.
+    async fn answer_trust(
+        &self,
+        sock: &Path,
+        local_id: &str,
+        short: &str,
+        allow: bool,
+    ) -> anyhow::Result<()> {
+        if allow {
+            let keys = [super::trust_prompt::CONFIRM_KEYS.to_vec()];
+            socket::attach_answer_keys(sock, short, &keys).await?;
+            tracing::info!(%short, %local_id, "accepted the folder-trust dialog");
+            return Ok(());
+        }
+        let resp = socket::one_shot(sock, &json!({"proto":1,"op":"kill","short":short})).await?;
+        tracing::info!(%short, %local_id, ?resp, "folder trust declined; worker stopped");
+        self.emit(AdapterEvent::SessionEnded {
+            local_id: local_id.to_owned(),
+            reason: EndReason::Other { detail: super::trust_prompt::DECLINED.to_owned() },
+        })
+        .await;
         Ok(())
     }
 

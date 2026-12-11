@@ -1,5 +1,7 @@
 use crate::git::{read_git_branch, read_git_remote};
 
+use super::super::trust_prompt;
+
 use super::{
     AdapterEvent, DispatchDoneTracker, Driver, EndReason, HashMap, HashSet, Instant, LiveSnapshot,
     Path, PendingPerm, SessionMeta, StateJson, StatusSnapshot, TranscriptLocation, dispatch_done,
@@ -291,11 +293,17 @@ impl Driver {
 
         // Surface (or clear) a tool-permission prompt from the live
         // `tempo`/`needs` signal, before the Status emit below.
+        let trust_cwd = self
+            .attach
+            .snapshot(&job.short)
+            .is_some_and(|a| a.trust_prompt)
+            .then(|| job.cwd.as_deref().unwrap_or_default());
         self.reconcile_permission(
             &job.short,
             &local_id,
             job.tempo.as_deref(),
             job.needs.as_deref(),
+            trust_cwd,
         )
         .await;
 
@@ -803,12 +811,16 @@ impl Driver {
         local_id: &str,
         tempo: Option<&str>,
         needs: Option<&str>,
+        trust_cwd: Option<&str>,
     ) {
-        let pending_needs = match needs.map(str::trim) {
+        let pending_needs = match (trust_cwd, needs.map(str::trim)) {
+            (Some(cwd), _) => Some(format!("{}{cwd}", trust_prompt::NEEDS_PREFIX)),
             // `tempo:"blocked"` + an `approve …` need is the interactive
             // tool-permission prompt. Other `needs`/blocked states (e.g. a
             // background "needs input") are not permission prompts.
-            Some(n) if tempo == Some("blocked") && n.starts_with("approve ") => Some(n.to_owned()),
+            (None, Some(n)) if tempo == Some("blocked") && n.starts_with("approve ") => {
+                Some(n.to_owned())
+            }
             _ => None,
         };
 
@@ -829,7 +841,6 @@ impl Driver {
                 }
                 self.perm_seq += 1;
                 let request_id = format!("{short}#perm{}", self.perm_seq);
-                let (tool, description) = parse_permission_needs(&n);
                 self.pending_perms.insert(
                     short.to_owned(),
                     PendingPerm {
@@ -838,14 +849,20 @@ impl Driver {
                         needs: n.clone(),
                     },
                 );
-                self.emit(AdapterEvent::PermissionRequest {
-                    local_id: local_id.to_owned(),
-                    request_id,
-                    tool,
-                    input: json!({ "description": description, "needs": n }),
-                    options: Vec::new(),
-                })
-                .await;
+                let evt = n.strip_prefix(trust_prompt::NEEDS_PREFIX).map_or_else(
+                    || {
+                        let (tool, description) = parse_permission_needs(&n);
+                        AdapterEvent::PermissionRequest {
+                            local_id: local_id.to_owned(),
+                            request_id: request_id.clone(),
+                            tool,
+                            input: json!({ "description": description, "needs": n }),
+                            options: Vec::new(),
+                        }
+                    },
+                    |cwd| trust_prompt::permission_request(local_id, request_id.clone(), cwd),
+                );
+                self.emit(evt).await;
             }
             None => {
                 if let Some(prev) = self.pending_perms.remove(short) {
@@ -1351,6 +1368,44 @@ mod tests {
             }
         }
         assert_eq!(resolved, 1, "clearing the prompt resolves it exactly once");
+    }
+
+    #[tokio::test]
+    async fn trust_dialog_on_screen_emits_a_trust_request_then_resolves() {
+        let (mut d, mut rx) = driver();
+        d.apply_snapshot(vec![snap("abcd1234", "running", None)]).await;
+        while rx.try_recv().is_ok() {}
+
+        d.attach.set_trust_prompt("abcd1234", true);
+        d.apply_snapshot(vec![snap("abcd1234", "running", None)]).await;
+        let mut request = None;
+        while let Ok(evt) = rx.try_recv() {
+            if let AdapterEvent::PermissionRequest { request_id, tool, input, .. } = evt {
+                assert_eq!(tool, cctui_proto::adapter::WORKSPACE_TRUST_TOOL);
+                assert_eq!(input, json!({ "cwd": "/tmp" }));
+                request = Some(request_id);
+            }
+        }
+        let request_id = request.expect("a trust request while the dialog is on screen");
+        assert_eq!(d.pending_trust_short(&request_id).as_deref(), Some("abcd1234"));
+
+        d.apply_snapshot(vec![snap("abcd1234", "running", None)]).await;
+        assert!(
+            !std::iter::from_fn(|| rx.try_recv().ok())
+                .any(|e| matches!(e, AdapterEvent::PermissionRequest { .. })),
+            "an unchanged dialog is not re-announced"
+        );
+
+        d.attach.set_trust_prompt("abcd1234", false);
+        d.apply_snapshot(vec![snap("abcd1234", "working", None)]).await;
+        let resolved: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|e| match e {
+                AdapterEvent::PermissionResolved { request_id, .. } => Some(request_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(resolved, [request_id]);
+        assert!(d.pending_trust_short("abcd1234#perm1").is_none());
     }
 
     #[tokio::test]

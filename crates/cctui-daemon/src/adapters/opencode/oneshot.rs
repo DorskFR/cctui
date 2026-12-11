@@ -12,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::persist::SessionStore;
 use super::session::{LiveRegistry, OpenCodeConfig, OpenCodeSession, SpawnParams};
+use crate::adapters::agent_mcp::AgentMcp;
 use crate::dispatch::{self, DispatchAdapter, EventSink, Outcome};
 
 const EVENT_BUFFER: usize = 256;
@@ -26,6 +27,7 @@ pub struct OneShot {
     pub model: String,
     pub agent: Option<String>,
     pub timeout: Duration,
+    pub agent_mcp: Option<AgentMcp>,
 }
 
 impl OneShot {
@@ -62,7 +64,14 @@ impl OneShot {
             model,
             agent,
             timeout: Duration::from_secs(dispatch::timeout_secs(DispatchAdapter::OpenCode)),
+            agent_mcp: None,
         })
+    }
+
+    #[must_use]
+    pub fn with_agent_mcp(mut self, agent_mcp: Option<AgentMcp>) -> Self {
+        self.agent_mcp = agent_mcp;
+        self
     }
 
     /// Run the turn and distil the verdict. Events are forwarded to `sink`
@@ -104,7 +113,7 @@ impl OneShot {
             attachments: Vec::new(),
             command_id: None,
             parent_local_id: None,
-            agent_mcp: None,
+            agent_mcp: self.agent_mcp.clone(),
             skill_roots: Vec::new(),
             context: Vec::new(),
             preflight: None,
@@ -118,6 +127,14 @@ impl OneShot {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn relay() -> AgentMcp {
+        AgentMcp::new(
+            "/usr/bin/cctui-daemon".to_owned(),
+            "sess-1".to_owned(),
+            "/run/cctui-agent.sock".into(),
+        )
+    }
 
     #[test]
     fn from_payload_needs_a_model_and_reads_the_agent_from_the_env() {
@@ -141,5 +158,18 @@ mod tests {
             .to_string();
         assert!(err.contains("payload.model"), "{err}");
         assert!(OneShot::from_payload(&json!({ "adapter": "opencode", "model": "m" })).is_err());
+    }
+
+    #[test]
+    fn the_params_carry_the_agent_relay_only_when_granted() {
+        let one = OneShot::from_payload(&json!({
+            "adapter": "opencode",
+            "prompt": "review",
+            "model": "fireworks/kimi-k2",
+        }))
+        .unwrap();
+        assert!(one.params().agent_mcp.is_none(), "no grant, no relay");
+        let granted = one.with_agent_mcp(Some(relay()));
+        assert_eq!(granted.params().agent_mcp, Some(relay()));
     }
 }

@@ -39,6 +39,7 @@ pub(crate) mod state;
 mod streamjson;
 pub(crate) mod stuck_turn;
 mod transcript;
+mod trust_prompt;
 pub(crate) mod version_gate;
 
 use mode::Mode;

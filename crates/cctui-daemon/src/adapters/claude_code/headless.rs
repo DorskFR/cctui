@@ -522,13 +522,19 @@ impl SdkDriver {
         local_id: &str,
         hint: &BTreeMap<String, String>,
     ) -> anyhow::Result<super::control::LaunchEnv> {
-        super::control::resolve_launch_env_for(
+        let mut launch = super::control::resolve_launch_env_for(
             self.server.as_ref(),
             self.machine_key.as_ref(),
             local_id,
             hint,
         )
-        .await
+        .await?;
+        super::control::with_daemon_path(
+            &mut launch.env,
+            &crate::childenv::child_path(),
+            launch.settings.as_ref(),
+        );
+        Ok(launch)
     }
 
     /// Terminate the persistent child for `local_id` but keep the session

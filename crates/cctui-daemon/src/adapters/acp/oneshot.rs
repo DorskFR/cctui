@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 use super::persist::SessionStore;
 use super::rows::AgentRow;
 use super::session::{AcpSession, LiveRegistry, SpawnParams};
+use crate::adapters::agent_mcp::AgentMcp;
 use crate::dispatch::{self, DispatchAdapter, EventSink, Outcome};
 
 const EVENT_BUFFER: usize = 256;
@@ -29,6 +30,7 @@ pub struct OneShot {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub timeout: Duration,
+    pub agent_mcp: Option<AgentMcp>,
 }
 
 impl OneShot {
@@ -65,7 +67,14 @@ impl OneShot {
             model: string("model"),
             effort: string("effort"),
             timeout: Duration::from_secs(dispatch::timeout_secs(DispatchAdapter::Acp(row))),
+            agent_mcp: None,
         })
+    }
+
+    #[must_use]
+    pub fn with_agent_mcp(mut self, agent_mcp: Option<AgentMcp>) -> Self {
+        self.agent_mcp = agent_mcp;
+        self
     }
 
     /// Run the turn to its stop reason and distil the verdict. Events are
@@ -106,7 +115,7 @@ impl OneShot {
             attachments: Vec::new(),
             command_id: None,
             parent_local_id: None,
-            agent_mcp: None,
+            agent_mcp: self.agent_mcp.clone(),
             preflight: None,
             context: Vec::new(),
             resume: None,
@@ -119,6 +128,14 @@ impl OneShot {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn relay() -> AgentMcp {
+        AgentMcp::new(
+            "/usr/bin/cctui-daemon".to_owned(),
+            "sess-1".to_owned(),
+            "/run/cctui-agent.sock".into(),
+        )
+    }
 
     #[test]
     fn from_payload_binds_the_gateway_aliases_and_reads_model_and_effort() {
@@ -141,6 +158,9 @@ mod tests {
         let params = one.params();
         assert_eq!(params.permission_mode, Some(PermissionMode::Yolo));
         assert!(params.agent_mcp.is_none() && params.preflight.is_none());
+        let granted = one.with_agent_mcp(Some(relay())).params();
+        assert_eq!(granted.agent_mcp, Some(relay()));
+        assert!(granted.preflight.is_none());
     }
 
     #[test]

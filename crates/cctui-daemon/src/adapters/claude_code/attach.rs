@@ -20,6 +20,7 @@ use tokio::net::UnixStream;
 use tokio_util::sync::CancellationToken;
 
 use super::discovery::Discovery;
+use super::trust_prompt::TrustPromptDetector;
 
 /// PTY geometry reported on attach. The worker only cares that *some* attacher
 /// exists; the dispatch path uses the same 120x40, so we match it.
@@ -83,6 +84,8 @@ pub(super) struct AttachSnapshot {
     /// Consecutive probe ticks observed with the PTY quiet — hysteresis input
     /// before state derivation flips the session to idle.
     pub idle_confirmations: u32,
+    /// The folder-trust dialog is on the worker's screen.
+    pub trust_prompt: bool,
     /// When the current/most recent state was recorded.
     pub updated_at: Option<SystemTime>,
 }
@@ -126,6 +129,13 @@ impl AttachManager {
     /// (or recently was) running for it.
     pub(super) fn snapshot(&self, short: &str) -> Option<AttachSnapshot> {
         self.status.lock().ok().and_then(|m| m.get(short).cloned())
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_trust_prompt(&self, short: &str, visible: bool) {
+        if let Ok(mut m) = self.status.lock() {
+            m.entry(short.to_owned()).or_default().trust_prompt = visible;
+        }
     }
 
     /// Spawn attach tasks for newly-seen shorts and cancel tasks for shorts
@@ -229,6 +239,12 @@ impl AttachTask {
             snap.idle_confirmations = 0;
             snap.updated_at = Some(now);
         }
+    }
+
+    fn note_trust_prompt(&self, detector: &mut TrustPromptDetector, bytes: &[u8]) {
+        let Some(visible) = detector.feed(bytes) else { return };
+        tracing::info!(short = %self.short, visible, "folder-trust dialog");
+        self.note(|s| s.trust_prompt = visible);
     }
 
     /// Count one idle confirmation for the hysteresis gate: a probe
@@ -357,9 +373,10 @@ impl AttachTask {
             s.backoff = None;
         });
 
-        // Attached. Drain and discard the raw PTY byte stream until the server
-        // closes the connection (detach/settle) or we're cancelled. We never
-        // write to the socket — any bytes written would be injected as keys.
+        // Attached. Drain the raw PTY byte stream, watching only for the
+        // folder-trust dialog, until the server closes the connection
+        // (detach/settle) or we're cancelled. We never write to the socket —
+        // any bytes written would be injected as keys.
         //
         // Holding open is not trusted blind. A periodic `has`
         // probe verifies the worker we believe held is actually alive, and a
@@ -367,6 +384,7 @@ impl AttachTask {
         // without a FIN — either maps to a `HeldDead` reconnect instead of
         // blocking on `read` forever over a worker that already slept.
         let mut buf = [0_u8; 8192];
+        let mut trust = TrustPromptDetector::default();
         let mut probe = tokio::time::interval(LIVENESS_PROBE_INTERVAL);
         // First tick fires immediately; skip it so we don't probe a worker we
         // just confirmed reachable by attaching.
@@ -387,7 +405,10 @@ impl AttachTask {
                 read = tokio::time::timeout(READ_STALL_TIMEOUT, reader.read(&mut buf)) => {
                     match read {
                         Ok(Ok(0)) => return Ok(AttachOutcome::Detached), // server FIN
-                        Ok(Ok(n)) => self.note_output(n), // record activity, discard bytes
+                        Ok(Ok(n)) => {
+                            self.note_output(n);
+                            self.note_trust_prompt(&mut trust, &buf[..n]);
+                        }
                         Ok(Err(err)) => {
                             tracing::debug!(short = %self.short, %err, "attach stream read error");
                             return Ok(AttachOutcome::Retry);
@@ -603,6 +624,24 @@ mod tests {
         // A zero-length read is not output; counters unchanged.
         task.note_output(0);
         assert_eq!(status.lock().unwrap()["aaaaaaaa"].window_bytes, 4096);
+    }
+
+    #[test]
+    fn note_trust_prompt_flags_the_snapshot() {
+        let status = AttachStatusMap::default();
+        let task = AttachTask {
+            discovery: Discovery::with_base(std::env::temp_dir()),
+            short: "aaaaaaaa".to_owned(),
+            cancel: CancellationToken::new(),
+            status: status.clone(),
+        };
+        let mut detector = TrustPromptDetector::default();
+        let frame = "Is this a project you created or one\x1b[1Cyou trust?\r\n\
+                     \x1b[36m❯ 1. Yes, I\x1b[1Ctrust this folder\x1b[39m\r\n  2. No, exit\r\n";
+        task.note_trust_prompt(&mut detector, frame.as_bytes());
+        assert!(status.lock().unwrap()["aaaaaaaa"].trust_prompt);
+        task.note_trust_prompt(&mut detector, "─".repeat(200).as_bytes());
+        assert!(!status.lock().unwrap()["aaaaaaaa"].trust_prompt);
     }
 
     /// Reconcile spawns one task per live short and cancels tasks whose session
