@@ -330,9 +330,10 @@
 </script>
 
 
-{#snippet trailingControls()}
+{#snippet sortControl(menu: boolean)}
 	{#if sp.tiles}
 		<SessionSortMenu
+			{menu}
 			sort={sp.tileSort.sort}
 			sortDir={sp.tileSort.sortDir}
 			onsort={sp.selectTileSort}
@@ -341,6 +342,7 @@
 		/>
 	{:else}
 		<SessionSortMenu
+			{menu}
 			sort={sp.sortState.sort}
 			sortDir={sp.sortState.sortDir}
 			onsort={sp.selectDefaultSort}
@@ -349,12 +351,13 @@
 			journey="default-sort"
 		/>
 	{/if}
-	{#if sp.tiles && tilesOverflow.length}
-		<TilesOverflowChip
-			items={tilesOverflow}
-			onOpen={(s) => sp.openSession = s}
-		/>
-	{/if}
+{/snippet}
+
+{#snippet trailingControls()}
+	<TilesOverflowChip
+		items={tilesOverflow}
+		onOpen={(s) => sp.openSession = s}
+	/>
 {/snippet}
 
 <SessionControls
@@ -376,7 +379,8 @@
 	onStartSelect={() => sp.list.selecting = true}
 	onCancelSelect={sp.list.exitSelect}
 	onNew={sp.dockSide ? undefined : () => sp.showSpawn = true}
-	trailing={trailingControls}
+	sort={sortControl}
+	trailing={sp.tiles && tilesOverflow.length ? trailingControls : undefined}
 	onUpdateLabel={sp.updateLabel}
 	onDeleteLabel={sp.deleteLabel}
 	scopeMachine={sp.openSession
