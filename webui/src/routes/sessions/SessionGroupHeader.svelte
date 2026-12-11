@@ -30,6 +30,8 @@
 		archiveIds?: string[];
 	} = $props();
 
+	const sectionSort = $derived(sp.sortOf(key));
+
 	function bucketColor(key: string | null | undefined): string {
 		switch (key) {
 			case 'blocked':
@@ -52,9 +54,9 @@
 	{count}
 	hue={machine || hue == null ? undefined : hue}
 	lead={headerLead}
-	sort={sp.sortState.sort}
-	sortDir={sp.sortState.sortDir}
-	onsort={sp.selectSort}
+	sort={sectionSort.sort}
+	sortDir={sectionSort.sortDir}
+	onsort={(field) => sp.selectSort(key, field)}
 	hidden={sp.hiddenSections.has(key)}
 	ontogglehidden={() => sp.toggleSection(key)}
 	onarchive={archiveIds ? () => sp.archiveSection(label, archiveIds) : undefined}

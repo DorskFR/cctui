@@ -54,8 +54,10 @@ export const CURRENT_VERSION = 1;
 const SAVE_DEBOUNCE_MS = 400;
 
 export interface SessionListSettings {
-  sort: "activity" | "created" | "name";
+  sort: SessionSortField;
   sortDir: SortDir;
+  // Per section key; a section without an entry uses `sort`/`sortDir`.
+  sectionSorts: Record<string, { sort: SessionSortField; sortDir: SortDir }>;
   density: "compact" | "normal";
   section: string;
   labelFilter: string[];
@@ -78,6 +80,18 @@ export type SortDir = (typeof SORT_DIRS)[number];
 export const DEFAULT_SORT_DIR: SortDir = "desc";
 export function clampSortDir(v: unknown): SortDir {
   return (SORT_DIRS as readonly unknown[]).includes(v) ? v as SortDir : DEFAULT_SORT_DIR;
+}
+export const SESSION_SORT_FIELDS = ["activity", "created", "name"] as const;
+export type SessionSortField = (typeof SESSION_SORT_FIELDS)[number];
+export function clampSectionSorts(v: unknown): SessionListSettings["sectionSorts"] {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return {};
+  const out: SessionListSettings["sectionSorts"] = {};
+  for (const [key, entry] of Object.entries(v as Record<string, unknown>)) {
+    const e = entry as { sort?: unknown; sortDir?: unknown } | null;
+    if (!e || !(SESSION_SORT_FIELDS as readonly unknown[]).includes(e.sort)) continue;
+    out[key] = { sort: e.sort as SessionSortField, sortDir: clampSortDir(e.sortDir) };
+  }
+  return out;
 }
 
 // Session-list column widths, as the `size` handed to the layout Container.
@@ -645,6 +659,7 @@ const DEFAULTS: SettingsState = {
   sessionList: {
     sort: "activity",
     sortDir: DEFAULT_SORT_DIR,
+    sectionSorts: {},
     density: "normal",
     section: "",
     labelFilter: [],
@@ -723,6 +738,7 @@ export function mergeDefaults(
       // width rather than an invalid CSS length.
       width: clampSessionListWidth(p.sessionList?.width),
       sortDir: clampSortDir(p.sessionList?.sortDir),
+      sectionSorts: clampSectionSorts(p.sessionList?.sectionSorts),
       groupBy: clampGroupBy(p.sessionList?.groupBy),
       colorBy: clampColorBy(p.sessionList?.colorBy),
       accountNames: p.sessionList?.accountNames === true,

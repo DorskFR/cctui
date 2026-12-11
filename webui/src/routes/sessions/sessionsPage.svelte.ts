@@ -50,6 +50,8 @@ import {
   matchCountLabel,
   type SearchPageParam,
   nextSort,
+  sectionSort,
+  withSectionSort,
   archivedDescendantsOf,
   mergeParentStubs,
   inEnabledSections,
@@ -63,6 +65,7 @@ import {
   spawnRequestFromSlot,
   type Section,
   type SessionSort,
+  type SessionSortState,
   type Dimension,
 } from "./sessions.logic";
 import { stableTileOrder } from "#lib/tiles.ts";
@@ -263,6 +266,7 @@ export class SessionsPage {
       groupBy: () => this.groupBy,
       sort: () => d.settings.state.sessionList.sort,
       sortDir: () => d.settings.state.sessionList.sortDir,
+      sectionSort: (key) => this.sortOf(key),
       matchesLabel: this.matchesLabelFilter,
       matchesClient: this.matchesClient,
       renderedOrder: d.renderedOrder,
@@ -462,8 +466,20 @@ export class SessionsPage {
   );
 
   accentOf = (s: SessionListItem) => colorHueOf(s, this.colorBy);
-  selectSort = (sort: SessionSort) =>
-    this.#d.settings.setSessionList(nextSort(this.sortState, sort));
+  sortOf = (key: string): SessionSortState =>
+    sectionSort(
+      this.#d.settings.state.sessionList.sectionSorts,
+      key,
+      this.sortState,
+    );
+  selectSort = (key: string, sort: SessionSort) =>
+    this.#d.settings.setSessionList({
+      sectionSorts: withSectionSort(
+        this.#d.settings.state.sessionList.sectionSorts,
+        key,
+        nextSort(this.sortOf(key), sort),
+      ),
+    });
   setColorBy = (v: Dimension) =>
     this.#d.settings.setSessionList({ colorBy: v === "status" ? "none" : v });
   toggleSection = (key: string) => {
