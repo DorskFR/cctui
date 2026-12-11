@@ -3,6 +3,7 @@ use crate::bus::Bus;
 use crate::commands::FailedSpawnRow;
 use crate::{ended_signals, live_sessions_predicate};
 use cctui_proto::adapter::EndReason;
+use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 /// SQL: the stored metadata merged with the announced one. The relation a
@@ -16,6 +17,127 @@ macro_rules! merged_metadata {
                   THEN jsonb_build_object('relation', sessions.metadata->'relation') \
                   ELSE '{}'::jsonb END)"
     };
+}
+
+/// A claude worker seen this long after its session ended `completed` is the
+/// same live process, not trailing output of the end.
+pub const LIVE_AFTER_END_GRACE_SECS: i64 = 30;
+/// Past this, a sign of life no longer revives the ended session.
+pub const LIVE_AFTER_END_WINDOW_SECS: i64 = 30 * 60;
+/// `origin` of the `session.resumed` event a live-after-end revive records.
+pub const LIVE_AFTER_END: &str = "live-after-end";
+
+/// SQL: the row ended `completed` while its claude worker kept running.
+macro_rules! live_after_end {
+    ($alias:literal) => {
+        concat!(
+            "(",
+            $alias,
+            ".status = 'ended' AND ",
+            $alias,
+            ".end_reason = 'completed' AND ",
+            $alias,
+            ".adapter_id = 'claude-code' AND ",
+            $alias,
+            ".last_heartbeat >= ",
+            $alias,
+            ".ended_at + interval '30 seconds')"
+        )
+    };
+}
+pub(crate) use live_after_end;
+
+/// Whether a sign of life at `seen_at` revives a session that ended at
+/// `ended_at`: only a `completed` claude-code end, only once the grace has
+/// passed and only within the window.
+#[must_use]
+pub fn revives_live_after_end(
+    adapter_id: &str,
+    end_reason: Option<&str>,
+    ended_at: DateTime<Utc>,
+    seen_at: DateTime<Utc>,
+) -> bool {
+    let since = (seen_at - ended_at).num_seconds();
+    adapter_id == "claude-code"
+        && end_reason == Some("completed")
+        && (LIVE_AFTER_END_GRACE_SECS..=LIVE_AFTER_END_WINDOW_SECS).contains(&since)
+}
+
+type Candidate = (String, Option<String>, Option<String>, DateTime<Utc>, DateTime<Utc>);
+type RevivedRow = (String, Option<Uuid>, Option<Uuid>, DateTime<Utc>);
+
+/// Revive every listed session [`revives_live_after_end`] admits now, and
+/// record one `session.resumed` per revived row. Returns the revived ids.
+pub async fn revive_live_after_end(
+    pool: &sqlx::PgPool,
+    bus: &Bus,
+    ids: &[String],
+) -> Result<Vec<String>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let candidates: Vec<Candidate> = sqlx::query_as(
+        "SELECT id, adapter_id, end_reason, ended_at, now() FROM sessions \
+         WHERE id = ANY($1) AND status = 'ended' AND ended_at IS NOT NULL",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    let due: Vec<(String, DateTime<Utc>)> = candidates
+        .into_iter()
+        .filter(|(_, adapter, reason, ended_at, now)| {
+            revives_live_after_end(
+                adapter.as_deref().unwrap_or_default(),
+                reason.as_deref(),
+                *ended_at,
+                *now,
+            )
+        })
+        .map(|(id, _, _, ended_at, _)| (id, ended_at))
+        .collect();
+    if due.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (due_ids, due_ends): (Vec<String>, Vec<DateTime<Utc>>) = due.into_iter().unzip();
+    let revived: Vec<RevivedRow> = sqlx::query_as(
+        "WITH due AS (SELECT * FROM unnest($1::text[], $2::timestamptz[]) AS d(id, ended_at)), \
+              prior AS ( \
+             SELECT s.id, s.ended_at FROM sessions s JOIN due ON due.id = s.id \
+             WHERE s.status = 'ended' AND s.end_reason = 'completed' \
+               AND s.ended_at = due.ended_at \
+             FOR UPDATE OF s) \
+         UPDATE sessions s SET status = 'active', ended_at = NULL, end_reason = NULL, \
+                end_detail = NULL \
+         FROM prior WHERE s.id = prior.id \
+         RETURNING s.id, s.user_id, s.machine_uuid, prior.ended_at",
+    )
+    .bind(&due_ids)
+    .bind(&due_ends)
+    .fetch_all(pool)
+    .await?;
+    let mut out = Vec::with_capacity(revived.len());
+    for (id, user_id, machine_id, ended_at) in revived {
+        tracing::info!(session_id = %id, %ended_at, "ended session is still live: revived");
+        let mut event = cctui_server_kernel::events::Event::new(
+            cctui_server_kernel::events::kind::SESSION_RESUMED,
+            cctui_server_kernel::events::Actor::Daemon,
+        )
+        .session(&id)
+        .detail(serde_json::json!({
+            "origin": LIVE_AFTER_END,
+            "prior_end_reason": "completed",
+            "ended_at": ended_at,
+        }));
+        if let Some(user_id) = user_id {
+            event = event.user(user_id);
+        }
+        if let Some(machine_id) = machine_id {
+            event = event.machine(machine_id);
+        }
+        cctui_server_kernel::events::record(pool, bus, event);
+        out.push(id);
+    }
+    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -125,6 +247,9 @@ pub async fn upsert_session(
                 "prior_end_reason": prior_end_reason,
             })),
         );
+    }
+    if adapter_id == "claude-code" {
+        revive_live_after_end(pool, bus, &[local_id.to_owned()]).await?;
     }
     // Repair the durable account binding: the dispatch path mints the
     // gateway token BEFORE the daemon registers the session, so mint-time's
@@ -277,4 +402,49 @@ pub async fn persist_session_end(
     .await?
     .rows_affected();
     Ok(flipped > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LIVE_AFTER_END_GRACE_SECS, LIVE_AFTER_END_WINDOW_SECS, revives_live_after_end};
+    use chrono::{Duration, Utc};
+
+    #[test]
+    fn the_sql_predicate_uses_the_same_grace() {
+        let grace = format!("interval '{LIVE_AFTER_END_GRACE_SECS} seconds'");
+        assert!(live_after_end!("s").contains(&grace));
+    }
+
+    #[test]
+    fn a_heartbeat_within_the_window_after_a_completed_end_revives() {
+        let ended = Utc::now();
+        for secs in [LIVE_AFTER_END_GRACE_SECS, 120, LIVE_AFTER_END_WINDOW_SECS] {
+            let seen = ended + Duration::seconds(secs);
+            assert!(
+                revives_live_after_end("claude-code", Some("completed"), ended, seen),
+                "{secs}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_heartbeat_outside_the_window_does_not_revive() {
+        let ended = Utc::now();
+        for secs in [-5, 0, LIVE_AFTER_END_GRACE_SECS - 1, LIVE_AFTER_END_WINDOW_SECS + 1] {
+            let seen = ended + Duration::seconds(secs);
+            assert!(
+                !revives_live_after_end("claude-code", Some("completed"), ended, seen),
+                "{secs}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_completed_claude_end_is_revived() {
+        let ended = Utc::now();
+        let seen = ended + Duration::seconds(120);
+        assert!(!revives_live_after_end("claude-code", Some("killed"), ended, seen));
+        assert!(!revives_live_after_end("claude-code", None, ended, seen));
+        assert!(!revives_live_after_end("codex", Some("completed"), ended, seen));
+    }
 }

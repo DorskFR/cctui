@@ -56,14 +56,32 @@ impl Bumps {
         self.0.lock().map(|mut pending| std::mem::take(&mut *pending)).unwrap_or_default()
     }
 
+    #[cfg(test)]
+    pub(super) async fn flush(&self, pool: &sqlx::PgPool) -> u64 {
+        self.flush_ids(pool).await.0
+    }
+
+    /// [`Self::flush_ids`], then revive the flushed sessions whose worker
+    /// outlived a `completed` end (see [`crate::lifecycle::revive_live_after_end`]).
+    pub(super) async fn flush_reviving(&self, pool: &sqlx::PgPool, bus: &crate::bus::Bus) -> u64 {
+        let (done, ids) = self.flush_ids(pool).await;
+        if done > 0
+            && let Err(err) = crate::lifecycle::revive_live_after_end(pool, bus, &ids).await
+        {
+            tracing::warn!(%err, sessions = ids.len(), "live-after-end revive failed");
+        }
+        done
+    }
+
     /// Write every pending bump in one statement. Each session and its whole
     /// `parent_id` chain get `last_heartbeat` (so a grinding subagent keeps its
     /// parent fresh; the chain stops at a fork or follow-up) and, after a tool call, `last_tool_at`/`last_tool_name`;
-    /// `tool_use_count` is the leaf's own per-turn count. Returns rows updated.
-    pub(super) async fn flush(&self, pool: &sqlx::PgPool) -> u64 {
+    /// `tool_use_count` is the leaf's own per-turn count. Returns rows updated
+    /// and the flushed session ids.
+    async fn flush_ids(&self, pool: &sqlx::PgPool) -> (u64, Vec<String>) {
         let pending = self.take();
         if pending.is_empty() {
-            return 0;
+            return (0, Vec::new());
         }
         let mut ids = Vec::with_capacity(pending.len());
         let mut tools = Vec::with_capacity(pending.len());
@@ -110,10 +128,10 @@ impl Bumps {
         .execute(pool)
         .await;
         match done {
-            Ok(done) => done.rows_affected(),
+            Ok(done) => (done.rows_affected(), ids),
             Err(err) => {
                 tracing::warn!(%err, sessions = ids.len(), "activity bump failed");
-                0
+                (0, ids)
             }
         }
     }

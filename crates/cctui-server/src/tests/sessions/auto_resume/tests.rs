@@ -170,3 +170,172 @@ async fn login_error_requires_opt_in_and_stays_bounded_until_real_progress() {
     message(&pool, &sid, "assistant", "API Error: 401 Invalid bearer token").await;
     assert!(selected(&pool, &sid).await.unwrap().made_progress);
 }
+
+async fn seed_anthropic_account(pool: &sqlx::PgPool, user: uuid::Uuid) -> String {
+    let account = uuid::Uuid::new_v4();
+    let name = format!("acct-{account}");
+    sqlx::query("INSERT INTO accounts (id, user_id, name) VALUES ($1, $2, $3)")
+        .bind(account)
+        .bind(user)
+        .bind(&name)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO account_providers \
+           (id, user_id, account_id, provider, auth_scheme, encrypted_access_token) \
+         VALUES ($1, $2, $3, 'anthropic', 'api_key', 'x')",
+    )
+    .bind(uuid::Uuid::new_v4())
+    .bind(user)
+    .bind(account)
+    .execute(pool)
+    .await
+    .unwrap();
+    name
+}
+
+async fn token_valid(pool: &sqlx::PgPool, user: uuid::Uuid, sid: &str, token: &str) -> bool {
+    let hash = cctui_server_kernel::auth::sha256_hex(token);
+    cctui_server_dispatch::launch_credentials::token_valid(pool, user, sid, &hash)
+        .await
+        .unwrap()
+        .expect("the session is the user's")
+}
+
+/// The daemon ends the session `completed` and its tokens are revoked, but the
+/// worker lives on: it hits the gateway 401 and is seen two minutes later.
+async fn end_while_live(state: &crate::state::AppState, sid: &str, machine: uuid::Uuid) {
+    use cctui_proto::adapter::EndReason;
+    use cctui_server_sessions::lifecycle::{NoopSessionEndJournal, persist_session_end};
+    let pool = &state.pool;
+    let uid: uuid::Uuid = sqlx::query_scalar("SELECT user_id FROM sessions WHERE id = $1")
+        .bind(sid)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let journal = NoopSessionEndJournal;
+    let completed = EndReason::Completed;
+    assert!(persist_session_end(pool, &journal, machine, uid, sid, &completed).await.unwrap());
+    cctui_server_accounts::routes::gateway::revoke_session_tokens(state, sid).await;
+    message(
+        pool,
+        sid,
+        "assistant",
+        "Please run /login · API Error: 401 cctui gateway rejected the session token: the \
+         cctui_s_ credential is unknown, revoked, or not bound to an account.",
+    )
+    .await;
+    sqlx::query(
+        "UPDATE sessions SET ended_at = now() - interval '2 minutes', last_heartbeat = now() \
+         WHERE id = $1",
+    )
+    .bind(sid)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// Send a user turn and return the `(recover_auth, env)` of the Reply the
+/// daemon receives.
+async fn next_turn(
+    state: &crate::state::AppState,
+    sid: &str,
+    uid: uuid::Uuid,
+    rx: &mut tokio::sync::mpsc::Receiver<cctui_proto::ws::DaemonFrameDown>,
+) -> (bool, std::collections::BTreeMap<String, String>) {
+    use axum::extract::{Path, State};
+    use axum::{Extension, Json};
+    use cctui_proto::adapter::AdapterCommand;
+    use cctui_proto::ws::DaemonFrameDown;
+    use cctui_server_kernel::auth::{AuthContext, Scope};
+    let ctx = AuthContext {
+        user_id: uid,
+        key_id: uuid::Uuid::new_v4(),
+        machine_id: None,
+        scopes: [Scope::Read, Scope::Dispatch].into_iter().collect(),
+    };
+    let body = serde_json::json!({ "content": "logged in ?" });
+    let _accepted = cctui_server_sessions::routes::sessions::send_message(
+        State(state.clone()),
+        Extension(ctx),
+        Path(sid.to_owned()),
+        Json(serde_json::from_value(body).unwrap()),
+    )
+    .await
+    .unwrap();
+    let Ok(DaemonFrameDown::Command { command, .. }) = rx.try_recv() else {
+        panic!("the turn reaches the daemon")
+    };
+    let AdapterCommand::Reply { recover_auth, env, text, .. } = *command else {
+        panic!("expected a reply")
+    };
+    assert_eq!(text, "logged in ?");
+    (recover_auth, env)
+}
+
+#[tokio::test]
+async fn live_worker_after_end_gets_fresh_token() {
+    let name = "live_worker_after_end_gets_fresh_token";
+    let Some(url) = cctui_server_kernel::test_support::db_url(name) else { return };
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let sid = seed_session(&pool, "live-after-end").await;
+    let (uid, machine): (uuid::Uuid, uuid::Uuid) =
+        sqlx::query_as("SELECT user_id, machine_uuid FROM sessions WHERE id = $1")
+            .bind(&sid)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let account = seed_anthropic_account(&pool, uid).await;
+    let state = crate::state::AppState::for_test(pool.clone());
+    state.auth_recovery_daemons.insert(machine, ());
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    state.bus.register_daemon(machine, uuid::Uuid::new_v4(), tx);
+
+    let launched = cctui_server_accounts::routes::gateway::mint_session_env(
+        &state,
+        uid,
+        &account,
+        cctui_server_kernel::accounts_types::Family::Anthropic,
+        &sid,
+    )
+    .await
+    .unwrap();
+    let held = launched["ANTHROPIC_AUTH_TOKEN"].clone();
+    assert!(token_valid(&pool, uid, &sid, &held).await);
+    end_while_live(&state, &sid, machine).await;
+    assert!(!token_valid(&pool, uid, &sid, &held).await, "the end revoked the worker's token");
+    assert!(
+        super::should_recover_gateway_auth(&state, &sid).await,
+        "a turn to an ended session whose worker is alive recovers its credential"
+    );
+    opt_in(&pool, &sid).await;
+    assert!(selected(&pool, &sid).await.is_some(), "auto-resume sees the live ended session");
+
+    let mut frames = state.bus.subscribe_server();
+    let ids = std::slice::from_ref(&sid);
+    let revived = cctui_server_sessions::lifecycle::revive_live_after_end(&pool, &state.bus, ids)
+        .await
+        .unwrap();
+    assert_eq!(revived, ids);
+    let status: String = sqlx::query_scalar("SELECT status FROM sessions WHERE id = $1")
+        .bind(&sid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "active");
+    let event = tokio::time::timeout(std::time::Duration::from_secs(2), frames.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(event.json.contains("session.resumed"), "{}", event.json);
+    let origin = cctui_server_sessions::lifecycle::LIVE_AFTER_END;
+    assert!(event.json.contains(origin), "{}", event.json);
+
+    let (recover_auth, env) = next_turn(&state, &sid, uid, &mut rx).await;
+    assert!(recover_auth, "the daemon re-keys the live worker before delivering the turn");
+    let fresh = &env["ANTHROPIC_AUTH_TOKEN"];
+    assert_ne!(fresh, &held);
+    assert!(token_valid(&pool, uid, &sid, fresh).await, "the turn carries a live credential");
+    assert!(!token_valid(&pool, uid, &sid, &held).await, "a revoked token is never resurrected");
+}

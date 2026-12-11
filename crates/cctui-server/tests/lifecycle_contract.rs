@@ -4,8 +4,8 @@ use cctui_server_kernel::bus::{Bus, NoopTransport};
 use cctui_server_kernel::commands::FailedSpawnRow;
 use cctui_server_kernel::events::{Actor, Event, kind, record_now};
 use cctui_server_sessions::lifecycle::{
-    NoopSessionEndJournal, SessionEndJournal, persist_failed_spawn, persist_session_end,
-    upsert_session,
+    LIVE_AFTER_END, NoopSessionEndJournal, SessionEndJournal, persist_failed_spawn,
+    persist_session_end, upsert_session,
 };
 use serde_json::json;
 use sqlx::PgPool;
@@ -280,4 +280,47 @@ async fn audit_record_is_published_only_after_it_is_persisted() {
         serde_json::from_str(&frames.try_recv().unwrap().json).unwrap();
     assert_eq!(published["event"]["id"], event.id);
     assert_eq!(event.user_id, Some(f.user));
+}
+
+#[tokio::test]
+async fn a_claude_worker_seen_after_a_completed_end_revives_only_within_the_window() {
+    let Some(f) = Fixture::new().await else { return };
+    let mut frames = f.bus.subscribe_server();
+    for (adapter, reason, ended_ago, expected) in [
+        ("claude-code", "completed", "2 minutes", "active"),
+        ("claude-code", "completed", "5 seconds", "ended"),
+        ("claude-code", "completed", "2 hours", "ended"),
+        ("claude-code", "killed", "2 minutes", "ended"),
+        ("codex", "completed", "2 minutes", "ended"),
+    ] {
+        let session = Uuid::new_v4().to_string();
+        let register = || {
+            upsert_session(
+                &f.pool, &f.bus, f.machine, f.user, adapter, &session, None, None, None, None,
+            )
+        };
+        register().await.unwrap();
+        sqlx::query(
+            "UPDATE sessions SET status = 'ended', end_reason = $2, \
+                    ended_at = now() - $3::interval WHERE id = $1",
+        )
+        .bind(&session)
+        .bind(reason)
+        .bind(ended_ago)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+        register().await.unwrap();
+        let case = format!("{adapter} {reason} {ended_ago} ago");
+        assert_eq!(f.status(&session).await, expected, "{case}");
+        if expected == "active" {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(2), frames.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(event.json.contains(kind::SESSION_RESUMED), "{case}: {}", event.json);
+            assert!(event.json.contains(LIVE_AFTER_END), "{case}: {}", event.json);
+        }
+    }
+    assert!(frames.try_recv().is_err(), "only the revived session records an event");
 }
