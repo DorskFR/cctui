@@ -592,7 +592,7 @@ const BUILTINS: &[Builtin] = &[
         group: 0,
         high_entropy: true,
     },
-    // `group: 1` on the next three: mask only the credential span so the
+    // `group: 1` on the next two: mask only the credential span so the
     // connection string / endpoint / variable name stays legible.
     B {
         category: "db_url_password",
@@ -600,13 +600,6 @@ const BUILTINS: &[Builtin] = &[
         regex: r"[a-zA-Z][a-zA-Z0-9+.\-]*://[^:/@\s]+:([^@/\s\[\]]+)@",
         group: 1,
         high_entropy: false,
-    },
-    B {
-        category: "url_signed_param",
-        family: "generic",
-        regex: r#"(?i)[?&](?:signature|sig|token|access_token|api_?key|auth|password|secret|sas|x-amz-signature)=([^&\s"'\[\]]{8,})"#,
-        group: 1,
-        high_entropy: true,
     },
     B {
         category: "env_assignment",
@@ -1364,19 +1357,6 @@ mod tests {
     }
 
     #[test]
-    fn signed_callback_url_keeps_the_endpoint_and_masks_the_signature() {
-        let out = redact_str(
-            "https://n8n.dorsk.dev/webhook-waiting/181134?signature=5ce8ef8a82455572f3e483e6b67a25ca",
-        );
-        assert!(
-            out.starts_with("https://n8n.dorsk.dev/webhook-waiting/181134?signature="),
-            "{out}"
-        );
-        assert!(out.contains("[REDACTED:url_signed_param:"), "{out}");
-        assert!(!out.contains("5ce8ef8a"));
-    }
-
-    #[test]
     fn env_assignment_in_plain_text_is_masked() {
         let out = redact_str("export FIREWORKS_API_KEY=zX9qLmNb2v8Kd4Rt\nnext line");
         assert!(out.starts_with("export FIREWORKS_API_KEY=[REDACTED:env_assignment:"), "{out}");
@@ -1536,7 +1516,6 @@ mod tests {
             ),
             ("jwt", "eyJhbGciOi.eyJzdWI6MTIz.SflKxwRJSM_abc123".into()),
             ("db_url_password", "postgres://admin:s3cr3tPass@db.example.com/app".into()),
-            ("url_signed_param", "https://n8n.example/wait/1?signature=5ce8ef8a8245".into()),
             ("env_assignment", "export FIREWORKS_API_KEY=zX9qLmNb2v8Kd4Rt".into()),
             ("vault_cipher_string", cipher_string("fixture")),
             ("otpauth_uri", otpauth_fixture()),
@@ -1978,6 +1957,40 @@ mod tests {
         assert!(out.starts_with("decrypt with key [REDACTED:high_entropy_hex:"), "{out}");
         assert!(out.ends_with(" failed"), "{out}");
         assert!(!out.contains(&secret[..16]), "{out}");
+    }
+
+    #[test]
+    fn ordinary_links_with_token_params_pass_through() {
+        for link in [
+            "https://n8n.dorsk.dev/webhook-waiting/181134?signature=5ce8ef8a82455572f3e483e6b67a25ca",
+            "https://cdn.example.com/img/a.png?sig=9f3k2LmQ8xZ&w=640",
+            "https://app.example.com/invite?token=welcome2026&ref=mail",
+            "https://docs.example.com/api?auth=required&api_key=YOUR_API_KEY",
+            "https://store.blob.core.windows.net/c/f.zip?sas=readonly1&secret=placeholder",
+            "https://example.com/reset?password=forgotten&access_token=redacted0",
+        ] {
+            let out = redact_str(&format!("open {link} now"));
+            assert_eq!(out, format!("open {link} now"));
+        }
+    }
+
+    #[test]
+    fn leaked_tokens_in_urls_are_still_caught() {
+        let gh = format!("ghp_{}", "ABCDEFGHIJKLMNOPQRSTUVWX0123");
+        let out = redact_str(&format!("https://api.example.com/x?access_token={gh}&page=2"));
+        assert!(out.starts_with("https://api.example.com/x?access_token=[REDACTED:github_token:"));
+        assert!(out.ends_with("&page=2"), "{out}");
+        assert!(!out.contains(&gh), "{out}");
+
+        let hex = hex::encode(rand_bytes("url-hex", 24));
+        let out = redact_str(&format!("https://h.example/cb?signature={hex}&x=1"));
+        assert!(out.contains("?signature=[REDACTED:high_entropy_hex:"), "{out}");
+        assert!(!out.contains(&hex[..16]), "{out}");
+
+        let b64 = b64(&rand_bytes("url-b64", 45));
+        let out = redact_str(&format!("https://b.example/dl?token={b64}&x=1"));
+        assert!(out.contains("?token=[REDACTED:high_entropy_base64:"), "{out}");
+        assert!(!out.contains(&b64[..16]), "{out}");
     }
 
     #[test]
