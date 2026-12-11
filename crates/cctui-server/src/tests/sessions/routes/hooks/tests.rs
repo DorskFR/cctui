@@ -671,7 +671,7 @@ async fn the_webhook_response_carries_the_url_the_server_builds() {
     let owner = seed_owner(&state.pool, "hookurl").await;
     let (made, preset_id) = hook(&state, &owner, None).await;
     let id = made.webhook.id;
-    let want = format!("https://hooks.example/cctui/hooks/{id}");
+    let want = format!("https://hooks.example/cctui/api/v1/hooks/{id}");
     assert_eq!(made.webhook.url, want, "create");
 
     let Json(one) =
@@ -687,4 +687,25 @@ async fn the_webhook_response_carries_the_url_the_server_builds() {
         rotate_secret(State(state.clone()), Extension(writer(&owner)), Path(id)).await.unwrap();
     assert_eq!(rotated.webhook.url, want, "rotate");
     assert_eq!(serde_json::to_value(&one).unwrap()["url"], json!(want));
+}
+
+#[tokio::test]
+async fn the_returned_webhook_url_routes_to_the_hook_handler() {
+    use tower::ServiceExt;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgres://u:p@127.0.0.1:1/none")
+        .unwrap();
+    let features = cctui_proto::features::FeatureSet::all();
+    let public = crate::build_api_routes_with(features).into_parts().1;
+    let app = public.with_state(AppState::for_test(pool));
+    let id = Uuid::new_v4();
+    let post = |uri: String| {
+        let huge = vec![b' '; cctui_server_sessions::hooks::MAX_BODY_BYTES + 1];
+        axum::http::Request::post(uri).body(axum::body::Body::from(huge)).unwrap()
+    };
+    let served = cctui_server_sessions::hooks::url("", id);
+    let reached = app.clone().oneshot(post(served.clone())).await.unwrap().status();
+    assert_eq!(reached, StatusCode::PAYLOAD_TOO_LARGE, "{served} reaches the hook route");
+    let bare = app.oneshot(post(format!("/hooks/{id}"))).await.unwrap().status();
+    assert_eq!(bare, StatusCode::NOT_FOUND, "the hook is not served outside /api/v1");
 }
