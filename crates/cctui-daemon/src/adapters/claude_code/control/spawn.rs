@@ -1,4 +1,4 @@
-use super::settings::{LaunchPolicy, ensure_hook_settings};
+use super::settings::{LaunchPolicy, ensure_hook_settings, with_daemon_path};
 use super::{
     AdapterEvent, Arc, Context, DeferredDispatch, DispatchDoneTracker, Driver, Duration, EndReason,
     ForkParents, HookPosture, JobIds, LaunchArgs, LaunchEnv, Path, PathBuf, SpawnWatchdog,
@@ -70,7 +70,12 @@ impl Launcher {
         )
         .await
         {
-            Ok(launch) => {
+            Ok(mut launch) => {
+                with_daemon_path(
+                    &mut launch.env,
+                    &crate::childenv::child_path(),
+                    launch.settings.as_ref(),
+                );
                 if launch.pulled {
                     self.pulls.note(local_id);
                 }

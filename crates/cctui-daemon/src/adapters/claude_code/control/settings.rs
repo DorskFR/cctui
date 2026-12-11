@@ -1147,6 +1147,23 @@ pub(super) fn with_bg_isolation(
     }
 }
 
+/// Sessions get this daemon's `PATH` rather than the claude supervisor's, which
+/// loses its unit's `PATH` when it respawns itself on a CLI update. A `PATH` in
+/// the launch env or the account settings' `env` wins.
+pub(super) fn with_daemon_path(
+    env: &mut std::collections::BTreeMap<String, String>,
+    daemon_path: &str,
+    settings: Option<&serde_json::Value>,
+) {
+    if daemon_path.trim().is_empty()
+        || env.contains_key("PATH")
+        || settings.and_then(|s| s.pointer("/env/PATH")).is_some()
+    {
+        return;
+    }
+    env.insert("PATH".to_owned(), daemon_path.to_owned());
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::test_support::*;
@@ -1160,6 +1177,43 @@ mod tests {
         let mut env = env_of(env);
         with_bg_isolation(&mut env, inherited.map(str::to_owned), settings);
         env.get(BG_ISOLATION_ENV).cloned()
+    }
+
+    const MISE_PATH: &str =
+        "/home/u/.local/share/mise/shims:/home/u/.cargo/bin:/home/u/.local/bin:/usr/bin:/bin";
+
+    #[test]
+    fn session_env_carries_daemon_path() {
+        let mut env = env_of(&[("ANTHROPIC_AUTH_TOKEN", "cctui_s_tok")]);
+        with_daemon_path(&mut env, MISE_PATH, Some(&json!({"env": {"DISABLE_TELEMETRY": "1"}})));
+        assert_eq!(env.get("PATH").map(String::as_str), Some(MISE_PATH));
+        let settings = merge_account_under_managed(
+            managed_settings(json!({}), &env, None, None),
+            Some(&json!({"env": {"DISABLE_TELEMETRY": "1"}})),
+        );
+        assert_eq!(settings["env"]["PATH"], json!(MISE_PATH), "mise shims stay first, in order");
+        assert_eq!(settings["env"]["ANTHROPIC_AUTH_TOKEN"], json!("cctui_s_tok"));
+
+        let mut env = env_of(&[]);
+        with_daemon_path(&mut env, "  ", None);
+        assert!(!env.contains_key("PATH"), "an empty daemon PATH is not handed on");
+    }
+
+    #[test]
+    fn session_env_keeps_explicit_path_override() {
+        let mut env = env_of(&[("PATH", "/opt/explicit/bin")]);
+        with_daemon_path(&mut env, MISE_PATH, None);
+        assert_eq!(env.get("PATH").map(String::as_str), Some("/opt/explicit/bin"));
+
+        let account = json!({"env": {"PATH": "/opt/account/bin"}});
+        let mut env = env_of(&[]);
+        with_daemon_path(&mut env, MISE_PATH, Some(&account));
+        assert!(!env.contains_key("PATH"));
+        let settings = merge_account_under_managed(
+            managed_settings(json!({}), &env, None, None),
+            Some(&account),
+        );
+        assert_eq!(settings["env"]["PATH"], json!("/opt/account/bin"));
     }
 
     #[test]
