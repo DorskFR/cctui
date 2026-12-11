@@ -76,6 +76,7 @@ export type * from './ContextMatchSet';
 export type * from './ContextPackGrant';
 export type * from './ContextReach';
 export type * from './ContextRevision';
+export type * from './ContextSource';
 export type * from './ConversationHit';
 export type * from './ConversationSearchResponse';
 export type * from './CreateAccount';

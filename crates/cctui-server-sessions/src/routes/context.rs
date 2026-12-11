@@ -20,7 +20,7 @@ use uuid::Uuid;
 pub use cctui_proto::api::context::{
     AttachContextRequest, AttachContextResponse, AttachedContextRef, BulkContextOutcome,
     BulkContextResponse, BulkContextUpdate, ContextItem, ContextItemSpec, ContextMatch,
-    ContextMatchLists, ContextMatchSet, ContextReach, ResolvedContextResponse,
+    ContextMatchLists, ContextMatchSet, ContextReach, ContextSource, ResolvedContextResponse,
     SessionContextResponse, SettlePendingRequest, UpdateContextItemRequest,
 };
 
@@ -451,6 +451,7 @@ pub fn attached_ref(item: &ContextItem) -> AttachedContextRef {
         name: item.name.clone(),
         title: item.title.clone(),
         version: item.version,
+        source: None,
     }
 }
 
@@ -1403,12 +1404,53 @@ pub async fn session_context<S: SessionsContext>(
     State(state): State<S>,
     Path(session_id): Path<String>,
 ) -> Result<Json<SessionContextResponse>, AppError> {
-    let Some(intent) = intent_of(state.pool(), &session_id).await? else {
-        return Ok(Json(SessionContextResponse::default()));
+    Ok(Json(received_context(state.pool(), &session_id).await?))
+}
+
+/// What `session_id` received, each entry with its [`ContextSource`].
+pub async fn received_context(
+    pool: &PgPool,
+    session_id: &str,
+) -> Result<SessionContextResponse, sqlx::Error> {
+    let Some(intent) = intent_of(pool, session_id).await? else {
+        return Ok(SessionContextResponse::default());
     };
-    let current = get_many(state.pool(), &intent.item_ids).await?;
-    let memories = held_memories(&intent.item_ids, &current, &intent.memories);
-    Ok(Json(SessionContextResponse { rules: intent.rules, memories }))
+    let rule_ids = intent.rules.iter().filter_map(|r| Uuid::parse_str(&r.id).ok());
+    let ids: Vec<Uuid> = intent.item_ids.iter().copied().chain(rule_ids).collect();
+    let current = get_many(pool, &ids).await?;
+    let memories = held_memories(&intent.item_ids, &current, &intent.memories)
+        .into_iter()
+        .map(|m| AttachedContextRef { source: Some(ContextSource::Attached), ..m })
+        .collect();
+    Ok(SessionContextResponse { rules: sourced_rules(intent.rules, &current), memories })
+}
+
+/// A rule naming no machine and no group reached the session as an
+/// all-machines rule; one naming either reached it on this machine.
+#[must_use]
+pub const fn rule_source(m: &ContextMatch) -> ContextSource {
+    if m.machines.is_empty() && m.groups.is_empty() {
+        ContextSource::AllMachines
+    } else {
+        ContextSource::ThisMachine
+    }
+}
+
+#[must_use]
+pub fn sourced_rules(
+    delivered: Vec<AttachedContextRef>,
+    current: &[ContextItem],
+) -> Vec<AttachedContextRef> {
+    delivered
+        .into_iter()
+        .map(|r| {
+            let source = current
+                .iter()
+                .find(|i| i.kind == "rule" && i.id.to_string() == r.id)
+                .map(|i| rule_source(&i.match_));
+            AttachedContextRef { source, ..r }
+        })
+        .collect()
 }
 
 /// `POST /sessions/{id}/context` — stage memories into a live session and tell
@@ -2102,6 +2144,133 @@ mod tests {
         sqlx::query("DELETE FROM users WHERE id = $1").bind(uid).execute(&pool).await.ok();
     }
 
+    #[test]
+    fn a_rule_naming_no_machine_is_an_all_machines_rule() {
+        let all = rule("all", ContextMatch::default());
+        let pathed =
+            rule("pathed", ContextMatch { paths: vec!["/w".into()], ..ContextMatch::default() });
+        let here =
+            rule("here", ContextMatch { machines: vec!["m-1".into()], ..ContextMatch::default() });
+        let grouped =
+            rule("grouped", ContextMatch { groups: vec!["g".into()], ..ContextMatch::default() });
+        let gone = AttachedContextRef { id: Uuid::new_v4().to_string(), ..attached_ref(&all) };
+        let delivered: Vec<AttachedContextRef> =
+            [&all, &pathed, &here, &grouped].into_iter().map(attached_ref).chain([gone]).collect();
+        let got: Vec<Option<ContextSource>> =
+            sourced_rules(delivered, &[all, pathed, here, grouped])
+                .into_iter()
+                .map(|r| r.source)
+                .collect();
+        assert_eq!(
+            got,
+            [
+                Some(ContextSource::AllMachines),
+                Some(ContextSource::AllMachines),
+                Some(ContextSource::ThisMachine),
+                Some(ContextSource::ThisMachine),
+                None,
+            ]
+        );
+    }
+
+    /// An all-machines rule reaches every machine in its reach: the owner's
+    /// own, and another user's only with an admin's all-users reach. The
+    /// session lists every rule its launch received, with its source.
+    #[tokio::test]
+    async fn session_context_lists_all_machines_entries() {
+        let Some(pool) = test_pool("session_context_all_machines").await else { return };
+        let (owner, other) = (seed_user(&pool).await, seed_user(&pool).await);
+        let everywhere = insert(
+            &pool,
+            owner,
+            &rule_spec("everywhere", "b", ContextMatch::default()),
+            None,
+            None,
+        )
+        .await
+        .expect("rule");
+        let here = ContextMatch { machines: vec!["m-1".into()], ..ContextMatch::default() };
+        let pinned =
+            insert(&pool, owner, &rule_spec("pinned", "b", here), None, None).await.expect("rule");
+        let note = note_spec("note", "remember", ContextMatch::default());
+        let memory = insert(&pool, owner, &note, None, None).await.expect("memory");
+        let ids = [everywhere.id, pinned.id, memory.id];
+        let received = async |key: &str| {
+            let got = received_context(&pool, key).await.expect("read");
+            let mut all: Vec<(String, Option<ContextSource>)> = own_refs(got.rules, &ids)
+                .into_iter()
+                .chain(own_refs(got.memories, &ids))
+                .map(|r| (r.name, r.source))
+                .collect();
+            all.sort_by(|a, b| a.0.cmp(&b.0));
+            all
+        };
+
+        let mine = format!("ctx-session-{}", Uuid::new_v4());
+        let home = StoredScope {
+            user_id: owner,
+            coords: owned_at(owner, "claude-code", "/w"),
+            dispatched: false,
+        };
+        remember_intent(&pool, &mine, std::slice::from_ref(&memory), &home).await;
+        for_launch(&pool, &mine, true).await;
+        assert_eq!(
+            received(&mine).await,
+            [
+                ("everywhere".to_owned(), Some(ContextSource::AllMachines)),
+                ("note".to_owned(), Some(ContextSource::Attached)),
+                ("pinned".to_owned(), Some(ContextSource::ThisMachine)),
+            ]
+        );
+
+        let theirs = format!("ctx-session-{}", Uuid::new_v4());
+        let away = StoredScope {
+            user_id: other,
+            coords: owned_at(other, "claude-code", "/w"),
+            dispatched: false,
+        };
+        remember_intent(&pool, &theirs, &[], &away).await;
+        assert!(
+            only(for_launch(&pool, &theirs, true).await, &[owner]).is_empty(),
+            "an owner-reach rule is not delivered on another user's machine"
+        );
+        assert!(received(&theirs).await.is_empty(), "so the session lists none");
+
+        sqlx::query("INSERT INTO user_acls (user_id, scope) VALUES ($1, 'admin')")
+            .bind(owner)
+            .execute(&pool)
+            .await
+            .expect("owner is an admin");
+        let mut wide = spec_of(&everywhere);
+        wide.match_.reach = ContextReach::AllUsers;
+        update(&pool, owner, everywhere.id, &wide, None).await.expect("edit").expect("found");
+        let delivered = only(for_launch(&pool, &theirs, true).await, &[owner]);
+        assert_eq!(names(&delivered), ["everywhere"]);
+        assert_eq!(
+            received(&theirs).await,
+            [("everywhere".to_owned(), Some(ContextSource::AllMachines))],
+            "a delivered all-users rule is listed with its source"
+        );
+
+        assert!(received_context(&pool, "never-launched").await.expect("read").rules.is_empty());
+
+        sqlx::query("DELETE FROM session_context WHERE spawn_key = ANY($1)")
+            .bind(vec![mine, theirs])
+            .execute(&pool)
+            .await
+            .ok();
+        sqlx::query("DELETE FROM user_acls WHERE user_id = $1")
+            .bind(owner)
+            .execute(&pool)
+            .await
+            .ok();
+        sqlx::query("DELETE FROM users WHERE id = ANY($1)")
+            .bind(vec![owner, other])
+            .execute(&pool)
+            .await
+            .ok();
+    }
+
     #[tokio::test]
     async fn a_proposal_leaves_the_live_rule_until_approved() {
         let Some(pool) = test_pool("context_rule_proposal").await else { return };
@@ -2267,6 +2436,7 @@ mod tests {
             name: title.to_lowercase(),
             title: title.into(),
             version,
+            source: None,
         }
     }
 
