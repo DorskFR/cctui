@@ -1102,7 +1102,10 @@ mod tests {
             provisioned(&pool).await;
             let core: Vec<i64> =
                 installations(&pool, "core").await.into_iter().map(|(v, _)| v).collect();
-            assert_eq!(core, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]);
+            assert_eq!(
+                core,
+                [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+            );
             assert_eq!(
                 installations(&pool, "workspace").await,
                 [

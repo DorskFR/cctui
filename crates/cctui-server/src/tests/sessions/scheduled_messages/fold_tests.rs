@@ -38,7 +38,7 @@ async fn seed_owner(pool: &sqlx::PgPool) -> (Uuid, Uuid) {
     cctui_server_kernel::store::acls::set_user_ceiling(
         &mut conn,
         uid,
-        &[Scope::Read, Scope::Dispatch],
+        &[Scope::Read, Scope::Spawn, Scope::Dispatch],
     )
     .await
     .unwrap();
@@ -380,7 +380,7 @@ async fn send_now_claims_a_message_once_and_a_failed_send_keeps_its_turn_id() {
         user_id: owner,
         key_id: Uuid::new_v4(),
         machine_id: None,
-        scopes: [Scope::Read, Scope::Dispatch].into_iter().collect(),
+        scopes: [Scope::Read, Scope::Spawn, Scope::Dispatch].into_iter().collect(),
     };
     let at = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
     let (code, Json(resp)) = cctui_server_sessions::routes::scheduled_messages::schedule(

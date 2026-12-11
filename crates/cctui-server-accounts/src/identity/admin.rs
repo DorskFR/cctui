@@ -46,10 +46,8 @@ pub async fn create_user<S: IdentityContext>(
         .bind(&hash)
         .execute(state.pool())
         .await?;
-    // Seed the new user's ceiling: the default capability set a fresh
-    // user gets — read + enroll + dispatch (NOT admin). Matches the legacy
-    // default where can_dispatch=TRUE and any user token could enroll/dispatch.
-    let default_ceiling = [Scope::Read, Scope::Enroll, Scope::Dispatch];
+    // A fresh user's ceiling: everything but admin.
+    let default_ceiling = [Scope::Read, Scope::Enroll, Scope::Spawn, Scope::Dispatch];
     for scope in default_ceiling {
         let _ = sqlx::query(
             "INSERT INTO user_acls (user_id, scope) VALUES ($1, $2) ON CONFLICT DO NOTHING",

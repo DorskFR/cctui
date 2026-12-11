@@ -1370,7 +1370,7 @@ missed while the server was down fires once, then the schedule resumes.
 | `overlap: "skip"` | a fire is dropped while the previous run is live (its event still waits, its spawn has not registered, or its session is mid-turn). The drop is recorded as a `cancelled` event whose `last_error` starts `skipped:`. |
 | `overlap: "allow"` (default) | the fire queues behind the live run, like any inbox event. |
 
-`POST /presets/{id}/run` (`dispatch` scope) queues a run now, paused or not,
+`POST /presets/{id}/run` (`spawn` scope) queues a run now, paused or not,
 and replies `202 {event_id, lane_id}`. `next_fire_at` and `last_fire_at` are
 on the preset. A session spawned by a schedule or a webhook carries a label
 named after its preset, so `label:<preset name>` lists the preset's history;

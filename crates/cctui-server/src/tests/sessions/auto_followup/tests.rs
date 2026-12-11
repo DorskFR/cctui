@@ -39,7 +39,7 @@ async fn fixture(name: &str, setting: serde_json::Value) -> Option<Fixture> {
         .await
         .expect("connect test db");
     let owner = cctui_server_sessions::presets::test_support::seed_owner(&pool, name).await;
-    sqlx::query("INSERT INTO user_acls (user_id, scope) VALUES ($1, 'read'), ($1, 'dispatch')")
+    sqlx::query("INSERT INTO user_acls (user_id, scope) VALUES ($1, 'read'), ($1, 'spawn'), ($1, 'dispatch')")
         .bind(owner.user)
         .execute(&pool)
         .await

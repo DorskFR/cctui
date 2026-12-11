@@ -1,7 +1,7 @@
 //! The access panel's row logic, shared with the web UI's `access.logic.ts`.
 
 /// The scope set a key may be granted, in the order both clients list it.
-pub const ALL_SCOPES: [&str; 4] = ["read", "dispatch", "enroll", "admin"];
+pub const ALL_SCOPES: [&str; 5] = ["read", "spawn", "dispatch", "enroll", "admin"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScopeCell {

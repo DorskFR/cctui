@@ -251,7 +251,7 @@ async fn pool(name: &str) -> Option<PgPool> {
 }
 
 async fn grant_dispatch(pool: &PgPool, user: Uuid) {
-    sqlx::query("INSERT INTO user_acls (user_id, scope) VALUES ($1, 'read'), ($1, 'dispatch')")
+    sqlx::query("INSERT INTO user_acls (user_id, scope) VALUES ($1, 'read'), ($1, 'spawn'), ($1, 'dispatch')")
         .bind(user)
         .execute(pool)
         .await

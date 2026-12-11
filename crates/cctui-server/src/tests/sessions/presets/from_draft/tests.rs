@@ -46,7 +46,7 @@ async fn a_repeat_schedule_carries_the_drafts_whole_payload_and_sealed_env() {
     cctui_server_kernel::crypto::install_vault_key(vec![7u8; 32]);
     let pool = sqlx::PgPool::connect(&url).await.expect("connect test db");
     let owner = cctui_server_sessions::presets::test_support::seed_owner(&pool, "repeat").await;
-    sqlx::query("INSERT INTO user_acls (user_id, scope) VALUES ($1, 'read'), ($1, 'dispatch')")
+    sqlx::query("INSERT INTO user_acls (user_id, scope) VALUES ($1, 'read'), ($1, 'spawn'), ($1, 'dispatch')")
         .bind(owner.user)
         .execute(&pool)
         .await
@@ -63,7 +63,7 @@ async fn a_repeat_schedule_carries_the_drafts_whole_payload_and_sealed_env() {
         user_id: owner.user,
         key_id: uuid::Uuid::new_v4(),
         machine_id: None,
-        scopes: [Scope::Read, Scope::Dispatch].into_iter().collect(),
+        scopes: [Scope::Read, Scope::Spawn, Scope::Dispatch].into_iter().collect(),
     };
     let (draft, draft_env) = seed_draft(&state, owner.machine).await;
 

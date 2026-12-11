@@ -142,10 +142,10 @@ pub async fn enroll<S: DispatchCore + crate::hooks::DispatchAccountStore>(
         None => None,
     };
 
-    // Grant {read, dispatch} ∩ ceiling, read before anything is written so a
+    // Grant {read, spawn, dispatch} ∩ ceiling, read before anything is written so a
     // DB error fails the enroll rather than minting a scopeless key.
     let mut grant = cctui_server_kernel::store::acls::user_ceiling(state.pool(), user_id).await?;
-    grant.retain(|s| matches!(s, Scope::Read | Scope::Dispatch));
+    grant.retain(|s| matches!(s, Scope::Read | Scope::Spawn | Scope::Dispatch));
 
     insert_dispatcher(
         state.pool(),
