@@ -19,6 +19,10 @@ mod notifications {
     mod tests;
 }
 
+mod session_archive {
+    mod tests;
+}
+
 mod producers {
     pub use cctui_server_notify::notify::producers::*;
 

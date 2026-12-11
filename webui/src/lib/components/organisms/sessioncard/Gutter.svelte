@@ -38,6 +38,9 @@
 {/if}
 
 <style>
+	* {
+		touch-action: pan-y;
+	}
 	.check {
 		flex: none;
 		display: inline-flex;

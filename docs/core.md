@@ -157,7 +157,17 @@ reach a model. Use it only to create users.
    user's key is shown once: copy it.
 2. Optionally, open the user, the **Keys** tab, **New key**, to mint a key
    with chosen scopes, for example one for an API caller that only needs
-   `dispatch`.
+   `dispatch`. A user mints their own keys the same way, from **Settings**,
+   **Accounts**, **Profile**: a key carries at most the user's ceiling and the
+   scopes of the sign-in that minted it.
+
+   | Scope | Grants |
+   |---|---|
+   | `read` | sessions, machines and history |
+   | `spawn` | starting sessions: spawn, resume, fork, follow-ups that wake a worker, drafts, presets |
+   | `dispatch` | routing work: `/sessions/dispatch`, redispatch, webhooks, the inbox, red-team runs |
+   | `enroll` | enrolling machines and dispatchers |
+   | `admin` | every user's objects and instance settings |
 3. Open the account menu, **Log out**, and sign in again with that key.
 
 Everything below is done as that user.

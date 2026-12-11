@@ -100,11 +100,11 @@ mod tests {
     }
 
     #[test]
-    fn a_signed_url_keeps_its_query_anchor() {
-        let (shown, _) =
+    fn a_signed_url_flows_unredacted() {
+        let (shown, held) =
             stream(&["see https://n8n.example/wait/1?sig", "nature=5ce8ef8a", "8245 now"]);
-        assert!(!shown.contains("5ce8ef8a"), "{shown}");
-        assert!(shown.contains("[REDACTED:url_signed_param"), "{shown}");
+        assert_eq!(shown, "see https://n8n.example/wait/1?signature=5ce8ef8a8245 ");
+        assert_eq!(held, "now");
     }
 
     #[test]

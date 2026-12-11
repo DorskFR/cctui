@@ -1192,6 +1192,11 @@ async fn auto_archive_stale(state: &AppState) -> usize {
     {
         Ok(ids) if !ids.is_empty() => {
             tracing::info!(count = ids.len(), "auto-archived stale sessions");
+            if let Err(err) =
+                cctui_server_notify::notify::store::session_archived(&state.pool, &ids).await
+            {
+                tracing::warn!(%err, "archiving the stale sessions' notifications failed");
+            }
             for id in &ids {
                 // Same as the explicit archive route: the sweep ends the
                 // session, so its gateway credential goes with it instead of
@@ -1718,7 +1723,7 @@ mod tests {
             "POST /sessions/register Bearer Authenticated",
             "GET /sessions/search Bearer Authenticated",
             "GET /sessions/search/values Bearer Authenticated",
-            "POST /sessions/spawn Bearer Scope(Dispatch)",
+            "POST /sessions/spawn Bearer Scope(Spawn)",
             "GET /sessions/stats Bearer Authenticated",
             "GET /sessions/stats/cache-busts Bearer Authenticated",
             "GET /sessions/stats/tokens Bearer Authenticated",
@@ -1803,10 +1808,10 @@ mod tests {
             "PUT /skills/{name} Bearer Authenticated",
             "GET /spawn-memory Bearer Authenticated",
             "PUT /spawn-memory Bearer Authenticated",
-            "GET /users/{id}/acls Bearer Scope(Admin)",
+            "GET /users/{id}/acls Bearer Authenticated",
             "PATCH /users/{id}/acls Bearer Scope(Admin)",
-            "GET /users/{id}/keys Bearer Scope(Admin)",
-            "POST /users/{id}/keys Bearer Scope(Admin)",
+            "GET /users/{id}/keys Bearer Authenticated",
+            "POST /users/{id}/keys Bearer Authenticated",
             "DELETE /users/{id}/keys/{kid} Bearer Scope(Admin)",
             "PATCH /users/{id}/keys/{kid}/acls Bearer Scope(Admin)",
             "POST /users/{id}/tokens Bearer Authenticated",

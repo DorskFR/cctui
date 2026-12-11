@@ -19,7 +19,7 @@ fn caller(user_id: Uuid, scopes: &[Scope]) -> AuthContext {
 }
 
 fn writer(owner: &Owner) -> AuthContext {
-    caller(owner.user, &[Scope::Read, Scope::Dispatch])
+    caller(owner.user, &[Scope::Read, Scope::Spawn, Scope::Dispatch])
 }
 
 async fn state(name: &str) -> Option<AppState> {

@@ -75,7 +75,6 @@ export const BUILTIN_SCRUB_DETECTORS: ScrubDetector[] = [
 	{ category: 'private_key', family: 'generic' },
 	{ category: 'jwt', family: 'generic' },
 	{ category: 'db_url_password', family: 'generic' },
-	{ category: 'url_signed_param', family: 'generic' },
 	{ category: 'env_assignment', family: 'generic' },
 	{ category: 'vault_cipher_string', family: 'generic' },
 	{ category: 'otpauth_uri', family: 'generic' },

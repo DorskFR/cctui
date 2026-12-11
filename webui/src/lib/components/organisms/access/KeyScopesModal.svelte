@@ -4,12 +4,20 @@
 	import { m } from '#lib/paraglide/messages.js';
 	import { ALL_SCOPES, type ScopeName } from './access.logic';
 
+	const describe: Record<ScopeName, () => string> = {
+		read: m.access_scope_desc_read,
+		spawn: m.access_scope_desc_spawn,
+		dispatch: m.access_scope_desc_dispatch,
+		enroll: m.access_scope_desc_enroll,
+		admin: m.access_scope_desc_admin
+	};
+
 	let {
 		title,
 		label: initialLabel = '',
 		scopes: initialScopes = ['read'],
 		ceiling,
-		help = m.access_key_scopes_help(),
+		help: helpText,
 		withLabel = false,
 		saveLabel = m.common_save(),
 		onsave,
@@ -27,8 +35,11 @@
 		onclose: () => void;
 	} = $props();
 
+	const help = $derived(helpText ?? m.access_key_scopes_help());
 	let label = $state(untrack(() => initialLabel) ?? '');
-	let picked = $state(new Set<ScopeName>(untrack(() => initialScopes) as ScopeName[]));
+	let picked = $state(
+		new Set<ScopeName>((untrack(() => initialScopes) as ScopeName[]).filter((s) => untrack(() => ceiling).has(s)))
+	);
 
 	function toggle(s: ScopeName) {
 		const next = new Set(picked);
@@ -58,7 +69,10 @@
 					class:out-of-ceiling={!allowed}
 					title={allowed ? m.users_scope_grant({ scope: s }) : m.users_scope_not_in_ceiling()}
 				>
-					<span class="scope-name"><Text as="span" size="sm" variant="code">{s}</Text></span>
+					<span class="scope-name">
+						<Text as="span" size="sm" variant="code">{s}</Text>
+						<Text as="span" size="xs" tone="faint">{describe[s]()}</Text>
+					</span>
 					<Switch
 						bind:checked={() => picked.has(s), () => toggle(s)}
 						label={s}
@@ -96,5 +110,7 @@
 	}
 	.scope-name {
 		min-width: 0;
+		display: flex;
+		flex-direction: column;
 	}
 </style>

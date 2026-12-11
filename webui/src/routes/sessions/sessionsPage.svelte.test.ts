@@ -19,7 +19,7 @@ import {
 	LIST_TILE_SECTION,
 	type SpawnSlotPayload
 } from '#lib/drafts.ts';
-import type { SessionListSettings } from '#lib/settings.svelte.ts';
+import { mergeDefaults, type SessionListSettings } from '#lib/settings.svelte.ts';
 import { sessionsView } from '#lib/sessionsView.svelte.ts';
 import { SessionsPage, type SessionsPageDeps, type SpawnForm } from './sessionsPage.svelte';
 import { setCapabilitiesForTest } from '#lib/features.svelte.ts';
@@ -45,6 +45,7 @@ const defaultSettings = (): SessionListSettings =>
 	({
 		sort: 'activity',
 		sortDir: 'desc',
+		sectionSorts: {},
 		view: 'list',
 		density: 'normal',
 		section: '',
@@ -318,13 +319,86 @@ describe('SessionsPage — sort', () => {
 	});
 
 	it('selectSort picks a new field at its natural direction and flips the active one', () => {
+		const { sp } = make();
+		sp.selectSort('working', 'name');
+		expect(sp.sortOf('working')).toEqual({ sort: 'name', sortDir: 'asc' });
+		sp.selectSort('working', 'name');
+		expect(sp.sortOf('working')).toEqual({ sort: 'name', sortDir: 'desc' });
+		sp.selectSort('working', 'created');
+		expect(sp.sortOf('working')).toEqual({ sort: 'created', sortDir: 'desc' });
+	});
+
+	const ids = (sp: SessionsPage, key: string) =>
+		sp.list.groups.find((g) => g.key === key)!.sessions.map((s) => s.id);
+	const twoBuckets = () => [
+		session({ id: 'wb', name: 'beta', bucket: 'working', registered_at: '2024-01-01T00:00:00Z' }),
+		session({ id: 'wa', name: 'alpha', bucket: 'working', registered_at: '2020-01-01T00:00:00Z' }),
+		session({ id: 'bb', name: 'beta', bucket: 'blocked', registered_at: '2024-01-01T00:00:00Z' }),
+		session({ id: 'ba', name: 'alpha', bucket: 'blocked', registered_at: '2020-01-01T00:00:00Z' })
+	];
+
+	it('selecting_a_sort_in_one_section_leaves_others_unchanged', () => {
+		const { sp, setItems, sessionList } = make();
+		setItems(twoBuckets());
+		const blockedBefore = ids(sp, 'blocked');
+		sp.selectSort('working', 'name');
+		expect(sp.sortOf('working')).toEqual({ sort: 'name', sortDir: 'asc' });
+		expect(ids(sp, 'working')).toEqual(['wa', 'wb']);
+		expect(sp.sortOf('blocked')).toEqual({ sort: 'activity', sortDir: 'desc' });
+		expect(ids(sp, 'blocked')).toEqual(blockedBefore);
+		expect(sessionList).toMatchObject({ sort: 'activity', sortDir: 'desc' });
+	});
+
+	it('per_section_sort_survives_reload', () => {
+		const first = make();
+		first.sp.selectSort('working', 'created');
+		const persisted = JSON.parse(JSON.stringify({ sessionList: first.sessionList }));
+
+		const { sp, setItems, sessionList } = make();
+		Object.assign(sessionList, mergeDefaults(persisted).sessionList);
+		setItems(twoBuckets());
+		expect(sp.sortOf('working')).toEqual({ sort: 'created', sortDir: 'desc' });
+		expect(ids(sp, 'working')).toEqual(['wb', 'wa']);
+		expect(sp.sortOf('blocked')).toEqual({ sort: 'activity', sortDir: 'desc' });
+	});
+
+	it('reselecting_active_field_toggles_direction_in_that_section_only', () => {
+		const { sp, setItems } = make();
+		setItems(twoBuckets());
+		sp.selectSort('working', 'name');
+		sp.selectSort('blocked', 'name');
+		sp.selectSort('working', 'name');
+		expect(sp.sortOf('working')).toEqual({ sort: 'name', sortDir: 'desc' });
+		expect(ids(sp, 'working')).toEqual(['wb', 'wa']);
+		expect(sp.sortOf('blocked')).toEqual({ sort: 'name', sortDir: 'asc' });
+		expect(ids(sp, 'blocked')).toEqual(['ba', 'bb']);
+	});
+
+	it('a section without its own sort follows the global default', () => {
 		const { sp, sessionList } = make();
-		sp.selectSort('name');
-		expect(sessionList).toMatchObject({ sort: 'name', sortDir: 'asc' });
-		sp.selectSort('name');
-		expect(sessionList).toMatchObject({ sort: 'name', sortDir: 'desc' });
-		sp.selectSort('created');
-		expect(sessionList).toMatchObject({ sort: 'created', sortDir: 'desc' });
+		sp.selectSort('working', 'name');
+		sessionList.sort = 'created';
+		sessionList.sortDir = 'asc';
+		expect(sp.sortOf('done')).toEqual({ sort: 'created', sortDir: 'asc' });
+		expect(sp.sortOf('working')).toEqual({ sort: 'name', sortDir: 'asc' });
+	});
+
+	it('group-by sections sort by their own key', () => {
+		const { sp, setItems, sessionList } = make();
+		sessionList.groupBy = 'working_dir';
+		setItems([
+			session({ id: 'xb', name: 'beta', working_dir: '/x' }),
+			session({ id: 'xa', name: 'alpha', working_dir: '/x' }),
+			session({ id: 'yb', name: 'beta', working_dir: '/y' }),
+			session({ id: 'ya', name: 'alpha', working_dir: '/y' })
+		]);
+		const rows = (k: string) =>
+			sp.list.groupedSections.find((g) => `dim:${g.key}` === k)!.sessions.map((s) => s.id);
+		const [x, y] = sp.list.groupedSections.map((g) => `dim:${g.key}`);
+		const yBefore = rows(y);
+		sp.selectSort(x, 'name');
+		expect(rows(x)).toEqual(['xa', 'xb']);
+		expect(rows(y)).toEqual(yBefore);
 	});
 
 	it('maps the color-by "status" choice to none', () => {

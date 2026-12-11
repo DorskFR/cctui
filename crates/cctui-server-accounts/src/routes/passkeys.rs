@@ -840,8 +840,8 @@ mod tests {
             return;
         };
         let pool = PgPool::connect(&url).await.expect("connect test db");
-        let uid = user(&pool, "'read', 'dispatch'").await;
-        let full = [Scope::Read, Scope::Dispatch];
+        let uid = user(&pool, "'read', 'spawn', 'dispatch'").await;
+        let full = [Scope::Read, Scope::Spawn, Scope::Dispatch];
         let refused = |r: ApiResult<()>| matches!(r, Err(AppError::Status(code, _)) if code == StatusCode::FORBIDDEN);
 
         let (_, user_key) = key(&pool, uid, "user", &full).await;

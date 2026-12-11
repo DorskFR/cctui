@@ -103,12 +103,15 @@ pub trait PurgeRelay: Send + Sync {
     fn relay(&self, purge: CachePurge);
 }
 
-/// The deliberately small scope set. Split later if needed; can't
-/// easily un-split. `admin` implies the cross-user god-view; the rest are
-/// capability flags intersected per request.
+/// The deliberately small scope set; can't easily un-split.
+///
+/// `admin` implies the cross-user god-view; the rest are capability flags
+/// intersected per request. `spawn` starts, resumes and forks sessions;
+/// `dispatch` routes work through dispatchers, webhooks, the inbox and redteam runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Scope {
     Read,
+    Spawn,
     Dispatch,
     Enroll,
     Admin,
@@ -119,6 +122,7 @@ impl Scope {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Read => "read",
+            Self::Spawn => "spawn",
             Self::Dispatch => "dispatch",
             Self::Enroll => "enroll",
             Self::Admin => "admin",
@@ -129,6 +133,7 @@ impl Scope {
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "read" => Some(Self::Read),
+            "spawn" => Some(Self::Spawn),
             "dispatch" => Some(Self::Dispatch),
             "enroll" => Some(Self::Enroll),
             "admin" => Some(Self::Admin),
@@ -138,8 +143,8 @@ impl Scope {
 
     /// Every scope, for the seeded admin ceiling/grant and for building UI lists.
     #[must_use]
-    pub const fn all() -> [Self; 4] {
-        [Self::Read, Self::Dispatch, Self::Enroll, Self::Admin]
+    pub const fn all() -> [Self; 5] {
+        [Self::Read, Self::Spawn, Self::Dispatch, Self::Enroll, Self::Admin]
     }
 }
 
@@ -1063,6 +1068,65 @@ mod tests {
                 .unwrap();
             assert_eq!(response.status(), expected);
             config.purge(&hash);
+        }
+    }
+
+    #[tokio::test]
+    async fn migration_grants_spawn_to_dispatch_holders() {
+        let name = "migration_grants_spawn_to_dispatch_holders";
+        let Some(url) = crate::test_support::db_url(name) else { return };
+        let pool = PgPool::connect(&url).await.expect("connect test db");
+        let sql = crate::schema::core::MIGRATIONS
+            .iter()
+            .find(|m| m.name == "spawn_scope")
+            .expect("the spawn_scope migration is registered")
+            .sql;
+        let mut seeded = Vec::new();
+        for scopes in [&["read", "dispatch"][..], &["read"], &["read", "spawn", "dispatch"]] {
+            let uid = Uuid::new_v4();
+            sqlx::query("INSERT INTO users (id, name, key_hash) VALUES ($1, $2, $3)")
+                .bind(uid)
+                .bind(format!("spawn-mig-{uid}"))
+                .bind(format!("hsm-{uid}"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO user_acls (user_id, scope) SELECT $1, unnest($2::text[])")
+                .bind(uid)
+                .bind(scopes)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let key: Uuid = sqlx::query_scalar(
+                "INSERT INTO auth_keys (user_id, key_hash, kind) VALUES ($1, $2, 'user') \
+                 RETURNING id",
+            )
+            .bind(uid)
+            .bind(format!("kh-{uid}"))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            sqlx::query("INSERT INTO key_acls (key_id, scope) SELECT $1, unnest($2::text[])")
+                .bind(key)
+                .bind(scopes)
+                .execute(&pool)
+                .await
+                .unwrap();
+            seeded.push((uid, key));
+        }
+
+        for _ in 0..2 {
+            sqlx::raw_sql(sql).execute(&pool).await.expect("the migration reruns cleanly");
+        }
+
+        let both: BTreeSet<Scope> = [Scope::Read, Scope::Spawn, Scope::Dispatch].into();
+        let read: BTreeSet<Scope> = [Scope::Read].into();
+        for ((uid, key), want) in seeded.iter().zip([&both, &read, &both]) {
+            assert_eq!(&crate::store::acls::user_ceiling(&pool, *uid).await.unwrap(), want);
+            assert_eq!(&crate::store::acls::key_grant(&pool, *key).await.unwrap(), want);
+        }
+        for (uid, _) in seeded {
+            sqlx::query("DELETE FROM users WHERE id = $1").bind(uid).execute(&pool).await.ok();
         }
     }
 

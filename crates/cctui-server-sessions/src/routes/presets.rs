@@ -30,8 +30,8 @@ pub fn write_error(e: WriteError) -> AppError {
 }
 
 fn writable(ctx: &AuthContext, req: &LaunchPresetRequest) -> ApiResult<ValidPreset> {
-    ctx.requires(Scope::Dispatch)
-        .map_err(|code| AppError::new(code, "changing a preset needs the dispatch scope"))?;
+    ctx.requires(Scope::Spawn)
+        .map_err(|code| AppError::new(code, "changing a preset needs the spawn scope"))?;
     validate(req).map_err(|msg| AppError::new(StatusCode::BAD_REQUEST, msg))
 }
 
@@ -79,8 +79,8 @@ pub async fn delete<S: SessionsContext>(
     Extension(ctx): Extension<AuthContext>,
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
-    ctx.requires(Scope::Dispatch)
-        .map_err(|code| AppError::new(code, "deleting a preset needs the dispatch scope"))?;
+    ctx.requires(Scope::Spawn)
+        .map_err(|code| AppError::new(code, "deleting a preset needs the spawn scope"))?;
     if store::delete(state.pool(), ctx.owner_filter(), id).await? {
         Ok(StatusCode::NO_CONTENT)
     } else {
@@ -96,8 +96,8 @@ pub async fn put_attachments<S: SessionsContext>(
     Path(id): Path<Uuid>,
     multipart: Multipart,
 ) -> ApiResult<Json<LaunchPreset>> {
-    ctx.requires(Scope::Dispatch)
-        .map_err(|code| AppError::new(code, "changing a preset needs the dispatch scope"))?;
+    ctx.requires(Scope::Spawn)
+        .map_err(|code| AppError::new(code, "changing a preset needs the spawn scope"))?;
     let caps = state.cached_upload_caps();
     let parsed = crate::uploads::parse_upload_multipart(multipart, caps)
         .await
@@ -116,8 +116,8 @@ pub async fn repeat_draft<S: SessionsContext>(
     Path(draft_id): Path<String>,
     Json(body): Json<RepeatDraftRequest>,
 ) -> ApiResult<(StatusCode, Json<LaunchPreset>)> {
-    ctx.requires(Scope::Dispatch)
-        .map_err(|code| AppError::new(code, "scheduling a draft needs the dispatch scope"))?;
+    ctx.requires(Scope::Spawn)
+        .map_err(|code| AppError::new(code, "scheduling a draft needs the spawn scope"))?;
     let preset = crate::presets::from_draft::repeat(&state, &ctx, &draft_id, &body).await?;
     Ok((StatusCode::CREATED, Json(preset)))
 }
@@ -128,8 +128,8 @@ pub async fn run<S: SessionsContext>(
     Path(id): Path<Uuid>,
     headers: axum::http::HeaderMap,
 ) -> ApiResult<(StatusCode, Json<PresetRun>)> {
-    ctx.requires(Scope::Dispatch)
-        .map_err(|code| AppError::new(code, "running a preset needs the dispatch scope"))?;
+    ctx.requires(Scope::Spawn)
+        .map_err(|code| AppError::new(code, "running a preset needs the spawn scope"))?;
     let confirmed_machine = headers.get(SHARING_CONFIRM_HEADER).and_then(|v| v.to_str().ok());
     run_confirmed(&state, &ctx, id, confirmed_machine).await
 }

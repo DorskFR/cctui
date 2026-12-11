@@ -6,5 +6,6 @@ mod extras_tests;
 mod login_key_kinds;
 #[path = "notify/mod.rs"]
 mod notify_tests;
+mod self_mint;
 #[path = "sessions/mod.rs"]
 mod sessions_tests;

@@ -131,7 +131,7 @@ pub fn build_openapi() -> Value {
             "version": env!("CARGO_PKG_VERSION"),
             "description": "Self-describing surface for cctui. Generated at \
                 runtime from the route descriptor table. Auth: `Authorization: Bearer \
-                <token>` (or HttpOnly cookie). Scopes: Read < Dispatch / Enroll < Admin; \
+                <token>` (or HttpOnly cookie). Scopes: Read < Spawn / Dispatch / Enroll < Admin; \
                 effective scope = key ACL ∩ user ACL. See /llms.txt for the agent index."
         },
         "servers": [{ "url": "/" }],
@@ -192,9 +192,9 @@ pub fn build_llms_txt() -> String {
         "- Send `Authorization: Bearer <token>` on every request (the web UI may instead \
          present an HttpOnly auth cookie).\n\
          - Tokens are one of: a machine key, an agent/user token, or the admin token.\n\
-         - Scopes form four tiers: `Read` (list/get), `Dispatch` (dispatch sessions), \
-         `Enroll` (enroll/manage machines + dispatchers), `Admin` (user/machine/token \
-         management, ACLs).\n\
+         - Scopes: `Read` (list/get), `Spawn` (start, resume and fork sessions), \
+         `Dispatch` (dispatchers, inbox lanes, webhooks), `Enroll` (enroll/manage \
+         machines + dispatchers), `Admin` (user/machine/token management, ACLs).\n\
          - Effective scope = key ACL ∩ user ACL: a key can only ever exercise scopes its \
          owning user also holds.\n\
          - Per-object routes (e.g. `/sessions/{id}`) additionally require you to own (or \

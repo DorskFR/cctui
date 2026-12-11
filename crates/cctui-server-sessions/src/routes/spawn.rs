@@ -196,7 +196,7 @@ pub async fn enqueue_spawn<S: SessionsContext>(
 ///
 /// Shared by the immediate spawn path
 /// and the draft-launch path so account env is minted + the command
-/// dispatched identically. Validates the `dispatch` scope, env keys and machine
+/// dispatched identically. Validates the `spawn` scope, env keys and machine
 /// access, mints any account gateway env, and pushes `AdapterCommand::Spawn`
 /// over the WS.
 #[tracing::instrument(skip_all, fields(user_id = %ctx.user_id, machine = %req.machine_id))]
@@ -231,17 +231,16 @@ pub async fn try_dispatch_spawn_as<S: SessionsContext>(
     raw_uploads: Vec<crate::uploads::RawUpload>,
     command_id: Uuid,
 ) -> Result<(StatusCode, Json<SpawnResponse>), SpawnFailure> {
-    require_dispatch(ctx)?;
+    require_spawn(ctx)?;
     let target = validate_spawn(state, ctx, &req, command_id).await?;
     let bound = resolve_spawn_account(state, &target, &req).await?;
     execute_spawn(state, target, bound, &req, uploads, raw_uploads).await
 }
 
-/// Starting a run needs the `dispatch` scope: a read-only key may watch, not launch.
-fn require_dispatch(ctx: &AuthContext) -> Result<(), (StatusCode, Json<ApiError>)> {
-    ctx.requires(crate::auth::Scope::Dispatch).map_err(|code| {
-        (code, Json(ApiError { error: "spawning needs the dispatch scope".into() }))
-    })
+/// Starting a run needs the `spawn` scope: a read-only key may watch, not launch.
+fn require_spawn(ctx: &AuthContext) -> Result<(), (StatusCode, Json<ApiError>)> {
+    ctx.requires(crate::auth::Scope::Spawn)
+        .map_err(|code| (code, Json(ApiError { error: "spawning needs the spawn scope".into() })))
 }
 
 use cctui_server_kernel::dispatch_types::BoundAccount;
@@ -741,7 +740,7 @@ fn dispatch_error(
 }
 
 /// [`authorize_launch`] on the machine `session_id` runs on. A session with no
-/// machine still needs the `dispatch` scope.
+/// machine still needs the `spawn` scope.
 pub async fn authorize_session_launch<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -754,7 +753,7 @@ pub async fn authorize_session_launch<S: SessionsContext>(
         .await?;
     match machine.flatten() {
         Some(machine_uuid) => state.authorize_launch(ctx, machine_uuid).await,
-        None => require_dispatch(ctx).map_err(|(code, Json(e))| AppError::new(code, e.error)),
+        None => require_spawn(ctx).map_err(|(code, Json(e))| AppError::new(code, e.error)),
     }
 }
 
@@ -1251,7 +1250,7 @@ pub async fn schedule_draft_launch<S: SessionsContext>(
     Path(session_id): Path<String>,
     Json(body): Json<ScheduleLaunchRequest>,
 ) -> Result<StatusCode, AppError> {
-    require_dispatch(&ctx).map_err(|(code, Json(e))| AppError::new(code, e.error))?;
+    require_spawn(&ctx).map_err(|(code, Json(e))| AppError::new(code, e.error))?;
     let at = crate::scheduled_messages::parse_deliver_at(&body.launch_at, chrono::Utc::now())
         .map_err(|e| AppError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
     let status: Option<String> = traced("SELECT status FROM sessions WHERE id = $1", |sql| {

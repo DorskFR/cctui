@@ -1,4 +1,4 @@
-export const ALL_SCOPES = ['read', 'dispatch', 'enroll', 'admin'] as const;
+export const ALL_SCOPES = ['read', 'spawn', 'dispatch', 'enroll', 'admin'] as const;
 export type ScopeName = (typeof ALL_SCOPES)[number];
 
 export interface ScopeCell {
@@ -35,3 +35,25 @@ export function filterByName<T extends { name: string }>(rows: readonly T[], que
 }
 
 export const keyIcon = (kind: string): 'tv' | 'user' => (kind === 'machine' ? 'tv' : 'user');
+
+/** The scope a launch needs: a machine spawn needs `spawn`, a dispatch `dispatch`. */
+export const launchScope = (target: 'machine' | 'dispatch'): 'spawn' | 'dispatch' =>
+	target === 'machine' ? 'spawn' : 'dispatch';
+
+/** Unknown scopes (still loading) never block: the server still decides. */
+export function mayLaunch(scopes: readonly string[] | undefined, target: 'machine' | 'dispatch'): boolean {
+	return !scopes || scopes.includes(launchScope(target));
+}
+
+/** What a key may be granted from this credential: the ceiling, capped by the caller's own scopes. */
+export function delegable(ceiling: ReadonlySet<string>, mine: readonly string[] | undefined): Set<string> {
+	if (!mine) return new Set(ceiling);
+	const held = new Set(mine);
+	return new Set([...ceiling].filter((s) => held.has(s)));
+}
+
+/** In the ceiling but not on this key: the key's holder cannot use it. */
+export function lacking(keyScopes: readonly string[], ceiling: ReadonlySet<string>): string[] {
+	const held = new Set(keyScopes);
+	return ALL_SCOPES.filter((s) => ceiling.has(s) && !held.has(s));
+}

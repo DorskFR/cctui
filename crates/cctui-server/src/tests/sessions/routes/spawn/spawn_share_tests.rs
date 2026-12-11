@@ -49,11 +49,11 @@ pub(super) async fn share(pool: &sqlx::PgPool, machine: Uuid, grantee: Uuid, act
     .unwrap();
 }
 
-pub(super) const SPAWNER: &[Scope] = &[Scope::Read, Scope::Enroll, Scope::Dispatch];
-pub(super) const ADMIN: &[Scope] = &[Scope::Read, Scope::Enroll, Scope::Dispatch, Scope::Admin];
+pub(super) const SPAWNER: &[Scope] = &[Scope::Read, Scope::Enroll, Scope::Spawn];
+pub(super) const ADMIN: &[Scope] = &Scope::all();
 
 #[tokio::test]
-async fn a_spawn_needs_the_dispatch_scope() {
+async fn a_spawn_needs_the_spawn_scope() {
     let pool = sqlx::PgPool::connect_lazy("postgres://invalid").unwrap();
     let state = crate::state::AppState::for_test(pool);
     let req: cctui_proto::api::SpawnRequest = serde_json::from_value(serde_json::json!({
@@ -62,9 +62,17 @@ async fn a_spawn_needs_the_dispatch_scope() {
         "permission_mode": "yolo",
     }))
     .unwrap();
-    let read_only = caller(Uuid::new_v4(), &[Scope::Read]);
-    let refused = super::dispatch_spawn(&state, &read_only, req, Vec::new(), Vec::new()).await;
-    assert_eq!(refused.err().map(|(code, _)| code), Some(StatusCode::FORBIDDEN));
+    for scopes in [&[Scope::Read][..], &[Scope::Read, Scope::Dispatch]] {
+        let refused = super::dispatch_spawn(
+            &state,
+            &caller(Uuid::new_v4(), scopes),
+            req.clone(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(refused.err().map(|(code, _)| code), Some(StatusCode::FORBIDDEN), "{scopes:?}");
+    }
 }
 
 #[tokio::test]

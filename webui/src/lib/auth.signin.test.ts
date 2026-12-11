@@ -71,24 +71,29 @@ describe('token sign-in', () => {
 describe('passkey sign-in', () => {
 	const challenge = () => Response.json({ ceremony: 'c1', options: { publicKey: {} } });
 
-	it('answers the ceremony it was given, in the mediation the caller picked', async () => {
+	it('answers the ceremony it was given with the modal prompt', async () => {
 		apiFetch.mockResolvedValueOnce(challenge()).mockResolvedValueOnce(ok());
 		const signal = new AbortController().signal;
-		expect(await auth.loginWithPasskey('conditional', signal)).toBe(true);
-		expect(getPasskey).toHaveBeenLastCalledWith(
-			{ publicKey: {}, mediation: 'conditional' },
-			{ signal }
-		);
+		expect(await auth.loginWithPasskey(signal)).toBe(true);
+		expect(getPasskey).toHaveBeenLastCalledWith({ publicKey: {} }, { signal });
 		const finish = apiFetch.mock.calls[1];
 		expect(JSON.parse(String(finish[1]?.body))).toEqual({ ceremony: 'c1', credential: { id: 'cred' } });
 	});
 
-	it('stops quietly when a pending autofill is cancelled', async () => {
+	it('stops quietly when the request gave way', async () => {
 		apiFetch.mockResolvedValueOnce(challenge());
 		getPasskey.mockResolvedValueOnce(null);
-		expect(await auth.loginWithPasskey('conditional')).toBe(false);
+		expect(await auth.loginWithPasskey()).toBe(false);
 		expect(apiFetch).toHaveBeenCalledOnce();
 		expect(auth.isAuthed).toBe(false);
+	});
+
+	it('finishes an autofill pick on the ceremony it was started for', async () => {
+		apiFetch.mockResolvedValueOnce(ok());
+		const credential = { id: 'picked' } as never;
+		expect(await auth.finishPasskey({ ceremony: 'c9', options: { publicKey: {} } as never }, credential)).toBe(true);
+		expect(JSON.parse(String(apiFetch.mock.calls[0][1]?.body))).toEqual({ ceremony: 'c9', credential: { id: 'picked' } });
+		expect(auth.isAuthed).toBe(true);
 	});
 
 	it('reads the capabilities before the session counts as signed in', async () => {

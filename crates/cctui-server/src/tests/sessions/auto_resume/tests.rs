@@ -253,7 +253,7 @@ async fn next_turn(
         user_id: uid,
         key_id: uuid::Uuid::new_v4(),
         machine_id: None,
-        scopes: [Scope::Read, Scope::Dispatch].into_iter().collect(),
+        scopes: [Scope::Read, Scope::Spawn, Scope::Dispatch].into_iter().collect(),
     };
     let body = serde_json::json!({ "content": "logged in ?" });
     let _accepted = cctui_server_sessions::routes::sessions::send_message(
