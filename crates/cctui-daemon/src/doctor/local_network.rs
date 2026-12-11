@@ -397,6 +397,20 @@ fn read_at<R: Read + Seek>(r: &mut R, offset: u64, buf: &mut [u8]) -> io::Result
     r.read_exact(buf)
 }
 
+fn read_prefix<R: Read + Seek>(r: &mut R, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+    r.seek(SeekFrom::Start(offset))?;
+    let mut filled = 0;
+    while filled < buf.len() {
+        match r.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
 fn u32_at(bytes: &[u8], offset: usize, big_endian: bool) -> Option<u32> {
     let b: [u8; 4] = bytes.get(offset..offset + 4)?.try_into().ok()?;
     Some(if big_endian { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) })
@@ -404,12 +418,13 @@ fn u32_at(bytes: &[u8], offset: usize, big_endian: bool) -> Option<u32> {
 
 fn thin_uuid<R: Read + Seek>(r: &mut R, base: u64) -> io::Result<Option<Uuid>> {
     let mut header = [0u8; 28];
-    read_at(r, base, &mut header)?;
-    let header_len: u64 = match u32_at(&header, 0, false) {
+    let read = read_prefix(r, base, &mut header[..4])?;
+    let header_len: u64 = match u32_at(&header[..read], 0, false) {
         Some(0xfeed_facf) => 32,
         Some(0xfeed_face) => 28,
         _ => return Ok(None),
     };
+    read_at(r, base, &mut header)?;
     let ncmds = u32_at(&header, 16, false).unwrap_or(0);
     let size = u32_at(&header, 20, false).unwrap_or(0).min(MAX_LOAD_COMMANDS_BYTES);
     let mut cmds = vec![0u8; size as usize];
@@ -438,11 +453,12 @@ fn thin_uuid<R: Read + Seek>(r: &mut R, base: u64) -> io::Result<Option<Uuid>> {
 /// When the file is shorter than its headers claim.
 pub fn macho_uuids<R: Read + Seek>(r: &mut R) -> io::Result<Vec<Uuid>> {
     let mut head = [0u8; 8];
-    read_at(r, 0, &mut head)?;
-    let magic = u32_at(&head, 0, true).unwrap_or(0);
+    let read = read_prefix(r, 0, &mut head)?;
+    let magic = u32_at(&head[..read], 0, true).unwrap_or(0);
     if magic != 0xcafe_babe && magic != 0xcafe_babf {
         return Ok(thin_uuid(r, 0)?.into_iter().collect());
     }
+    read_at(r, 0, &mut head)?;
     let wide = magic == 0xcafe_babf;
     let entry_len: u64 = if wide { 32 } else { 20 };
     let mut out = Vec::new();
@@ -782,6 +798,15 @@ mod tests {
         assert!(
             macho_uuids(&mut Cursor::new(b"#!/bin/sh\nexec claude\n".to_vec())).unwrap().is_empty()
         );
+        assert!(macho_uuids(&mut Cursor::new(b"ab".to_vec())).unwrap().is_empty());
+        assert!(macho_uuids(&mut Cursor::new(Vec::new())).unwrap().is_empty());
+        let truncated = thin_macho(arm)[..20].to_vec();
+        assert!(macho_uuids(&mut Cursor::new(truncated)).is_err());
+        let mut truncated_fat = Vec::new();
+        for word in [0xcafe_babe_u32, 2] {
+            truncated_fat.extend(word.to_be_bytes());
+        }
+        assert!(macho_uuids(&mut Cursor::new(truncated_fat)).is_err());
     }
 
     #[test]
