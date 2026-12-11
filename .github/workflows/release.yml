@@ -352,7 +352,7 @@ jobs:
             dist/cctui-daemon-darwin-arm64
 
   # cctui-server is a glibc build: the runner's glibc must not be newer than
-  # the trixie-slim runtime of deploy/Dockerfile (2.41); the build script
+  # base-glibc, the runtime of deploy/Dockerfile (2.44); the build script
   # enforces it.
   build-server:
     needs: [meta, ci-bins]
@@ -636,9 +636,49 @@ jobs:
           retention-days: 1
           path: digest/
 
+  # No secrets and a read-only token: trivy is third-party code. Its hash is
+  # pinned here, taken once from a checksums.txt whose sigstore bundle was
+  # verified; never fetch checksums at run time.
+  images-scan:
+    name: scan ${{ matrix.image }}
+    needs: [meta, image-ui, images]
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && needs.meta.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      MODE: ${{ fromJSON(needs.meta.outputs.modes)[matrix.image] }}
+      IMAGE: ghcr.io/dorskfr/${{ matrix.image }}
+      TRIVY_VERSION: "0.77.0"
+      TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [cctui, cctui-dispatcher-kube, cctui-orchestrator, cctui-ui]
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: env.MODE != 'retag'
+        with:
+          name: digest-${{ matrix.image }}
+          path: digest
+
+      - name: Install trivy
+        if: env.MODE != 'retag'
+        run: |
+          cd "$RUNNER_TEMP"
+          tarball="trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          curl -sSfLO "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/$tarball"
+          echo "$TRIVY_SHA256  $tarball" | sha256sum -c -
+          tar -xzf "$tarball" trivy
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - name: Gate on zero vulnerabilities
+        if: env.MODE != 'retag'
+        run: trivy image --scanners vuln --exit-code 1 --format table "$IMAGE@$(cat "digest/${{ matrix.image }}")"
+
   images-push:
     name: push ${{ matrix.image }}
-    needs: [meta, ci-green, plugin-catalog, image-ui, images]
+    needs: [meta, ci-green, plugin-catalog, image-ui, images, images-scan]
     if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && needs.ci-green.result == 'success' }}
     runs-on: ubuntu-latest
     env:
