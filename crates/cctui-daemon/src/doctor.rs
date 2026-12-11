@@ -2,7 +2,10 @@
 //! split, run in the foreground.
 //!
 //! `--grant` relaunches the launchd agents so macOS re-asks for the privacy
-//! grants their last binary change dropped.
+//! grants their last binary change dropped, and registers `ClaudeCode.app`
+//! when macOS cannot attribute `claude` for Local Network.
+
+mod local_network;
 
 use std::path::Path;
 use std::time::Duration;
@@ -129,6 +132,10 @@ pub async fn run_doctor(config_path: &Path, opts: Opts) -> anyhow::Result<()> {
     }
     let verdict = machine_health::probe(folders, server_url.as_deref()).await;
     print_health(&verdict);
+    let local_network = local_network::check(server_url.as_deref()).await;
+    if let Some(check) = &local_network {
+        local_network::print(check);
+    }
 
     if !opts.grant {
         return Ok(());
@@ -136,6 +143,9 @@ pub async fn run_doctor(config_path: &Path, opts: Opts) -> anyhow::Result<()> {
     if !cfg!(target_os = "macos") {
         println!("--grant is macOS-only: there is no privacy grant to re-request here");
         return Ok(());
+    }
+    if let Some(check) = &local_network {
+        local_network::register(check).await;
     }
     relaunch_claude_daemon(&claude).await;
     relaunch_self(opts.yes);
@@ -147,6 +157,11 @@ pub async fn run_doctor(config_path: &Path, opts: Opts) -> anyhow::Result<()> {
             "still denied: open System Settings → Privacy & Security and allow cctui-daemon and \
              claude under Local Network and the listed folders"
         );
+    }
+    if local_network.is_some()
+        && let Some(check) = local_network::check(server_url.as_deref()).await
+    {
+        local_network::print_after(&check);
     }
     Ok(())
 }
