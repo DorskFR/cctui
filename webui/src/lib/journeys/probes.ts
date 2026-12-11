@@ -1,5 +1,4 @@
 import type { QueryClient } from '@tanstack/svelte-query';
-import type { MachineRow } from '@bindings/MachineRow';
 import { endpoints } from '#lib/queries/endpoints.ts';
 import { qk } from '#lib/queries/keys.ts';
 import { hasFeature } from '#lib/features.svelte.ts';
@@ -22,23 +21,16 @@ export function createProbes(qc: QueryClient): Probes {
 	const sessions = () =>
 		qc.fetchQuery({ queryKey: qk.sessions(false), queryFn: () => endpoints.sessions(false) });
 	const dispatchers = () => qc.fetchQuery({ queryKey: qk.dispatchers, queryFn: endpoints.dispatchers });
-	const machines = async (): Promise<MachineRow[]> => {
-		if (!hasFeature('machine_spawn')) return [];
-		const who = await me();
-		if (who.role === 'admin') {
-			return qc.fetchQuery({ queryKey: qk.machinesAll, queryFn: endpoints.allMachines });
-		}
-		const userId = who.user_id;
-		if (!userId) return [];
-		return qc.fetchQuery({ queryKey: qk.machines(userId), queryFn: () => endpoints.machines(userId) });
-	};
+	const machines = () =>
+		hasFeature('machine_spawn')
+			? qc.fetchQuery({ queryKey: qk.machineResources, queryFn: endpoints.machineResources })
+			: Promise.resolve([]);
 	return {
 		'me.admin': async () => (await me()).role === 'admin',
 		accounts: async () => (await accounts()).length > 0,
 		pools: async () => (await pools()).length > 0,
-		'machines.online': async () => (await machines()).some((m) => !m.revoked_at && m.liveness === 'online'),
-		'machines.enrolled': async () =>
-			(await machines()).filter((m) => m.kind !== 'ephemeral' && !m.revoked_at).length,
+		'machines.online': async () => (await machines()).some((m) => m.liveness === 'online'),
+		'machines.enrolled': async () => (await machines()).length,
 		dispatchers: async () => (await dispatchers()).length > 0,
 		sessions: async () => (await sessions()).sessions.length > 0,
 		'sessions.drafts': async () => (await sessions()).sessions.filter((s) => s.status === 'draft').length,
