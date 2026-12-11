@@ -19,6 +19,7 @@ use cctui_server_dispatch::dispatchers;
 #[cfg(test)]
 mod events;
 mod extras_context;
+mod index_backfill;
 use cctui_server_dispatch::machine_liveness;
 use cctui_server_sessions::{followup, guard_step, inbox, keepalive};
 mod metrics;
@@ -420,6 +421,7 @@ async fn start_background_tasks(state: &AppState) {
         tokio::spawn(blob_move::task(state.pool.clone(), config));
     }
     tokio::spawn(storage_stats::task(state.pool.clone(), state.clone()));
+    tokio::spawn(index_backfill::task(state.pool.clone()));
 
     // Off the startup path: every replica sweeps, and the scan is IO over a
     // shared volume.
