@@ -1407,11 +1407,17 @@ mod tests {
             "e143d90d",
             "7b19aa04",
             "Wm4TzPq9Lx2Kd7Rb5Nv8Hc3Ju6Ye1Gs",
-            "5ce8ef8a",
         ] {
             assert!(!dumped.contains(secret), "leaked {secret}: {dumped}");
         }
         let env = &v["spec"]["containers"][0]["env"];
+        assert_eq!(
+            env[4]["value"],
+            json!(
+                "https://n8n.dorsk.dev/webhook-waiting/181134?signature=5ce8ef8a82455572f3e483e6b67a25ca"
+            ),
+            "signed reply link rewritten",
+        );
         assert_eq!(env[5]["value"], json!("https://cctui.dorsk.dev"), "benign env rewritten");
         assert_eq!(
             v["spec"]["containers"][0]["image"],
