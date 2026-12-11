@@ -553,6 +553,13 @@ impl SessionsNotify for AppState {
     async fn on_outcome(&self, outcome: &SessionOutcome) {
         cctui_server_notify::notify::producers::on_outcome(self, outcome).await;
     }
+    async fn session_archived(&self, session_ids: &[String]) {
+        if let Err(err) =
+            cctui_server_notify::notify::store::session_archived(&self.pool, session_ids).await
+        {
+            tracing::warn!(?session_ids, %err, "archiving the sessions' notifications failed");
+        }
+    }
     fn migrate_sound(&self, data: &mut Value) {
         cctui_server_notify::notify::prefs::migrate_sound(data);
     }

@@ -439,6 +439,8 @@ pub trait SessionsNotify: Send + Sync + 'static {
     fn alert(&self, notice: NewNotification);
     /// `notify::producers::on_outcome`.
     fn on_outcome(&self, outcome: &SessionOutcome) -> impl Future<Output = ()> + Send;
+    /// `notify::store::session_archived`.
+    fn session_archived(&self, session_ids: &[String]) -> impl Future<Output = ()> + Send;
     /// `notify::prefs::migrate_sound`.
     fn migrate_sound(&self, data: &mut Value);
     /// `notify::prefs::clamp_settings`.

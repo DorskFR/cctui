@@ -1192,6 +1192,11 @@ async fn auto_archive_stale(state: &AppState) -> usize {
     {
         Ok(ids) if !ids.is_empty() => {
             tracing::info!(count = ids.len(), "auto-archived stale sessions");
+            if let Err(err) =
+                cctui_server_notify::notify::store::session_archived(&state.pool, &ids).await
+            {
+                tracing::warn!(%err, "archiving the stale sessions' notifications failed");
+            }
             for id in &ids {
                 // Same as the explicit archive route: the sweep ends the
                 // session, so its gateway credential goes with it instead of

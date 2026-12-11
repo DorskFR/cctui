@@ -4942,6 +4942,7 @@ async fn archive_single<S: SessionsContext>(
         }
     }
     tx.commit().await?;
+    state.session_archived(&archived).await;
     let teardown = ArchiveTeardown {
         session_id: session_id.to_owned(),
         job_children: crate::store::sessions::job_children(&children, &archived)
