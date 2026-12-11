@@ -1150,7 +1150,7 @@ pub(super) fn with_bg_isolation(
 /// Sessions get this daemon's `PATH` rather than the claude supervisor's, which
 /// loses its unit's `PATH` when it respawns itself on a CLI update. A `PATH` in
 /// the launch env or the account settings' `env` wins.
-pub(super) fn with_daemon_path(
+pub(in crate::adapters::claude_code) fn with_daemon_path(
     env: &mut std::collections::BTreeMap<String, String>,
     daemon_path: &str,
     settings: Option<&serde_json::Value>,
