@@ -4,14 +4,18 @@ import { backendHealth, isNetworkError, isOutageStatus } from './backendHealth.s
 import { apiBase } from './config';
 import { clearCctuiStorage } from './drafts';
 import { hasFeature } from './features.svelte';
-import { getPasskey, passkeysSupported, type RequestOptionsJSON } from '@dorsk/kagi';
+import {
+	getPasskey,
+	passkeysSupported,
+	type AuthenticationResponseJSON,
+	type RequestOptionsJSON
+} from '@dorsk/kagi';
 import { bootCapabilities, refreshCapabilities } from './workspaceSupport';
 import type { PasskeyAssertion } from '@bindings/PasskeyAssertion';
 import type { PasskeyChallenge } from '@bindings/PasskeyChallenge';
 import type { PasskeyConfig } from '@bindings/PasskeyConfig';
 
 export type PasskeyAnswerOptions = {
-	mediation?: CredentialMediationRequirement;
 	signal?: AbortSignal;
 	timeout?: number;
 };
@@ -86,18 +90,12 @@ class Auth {
 	 *  server mints a session key and sets the same `HttpOnly` cookie the token
 	 *  login sets, so nothing downstream can tell the two apart.
 	 *
-	 *  `mediation` picks the interaction — a modal by default, `'conditional'`
-	 *  to offer the key from the token field's autocomplete — and `signal`
-	 *  cancels a pending request. Throws the browser's `NotAllowedError` when
-	 *  the user dismisses the dialog; returns false when the server refuses or
-	 *  a conditional request was cancelled. */
-	async loginWithPasskey(
-		mediation?: CredentialMediationRequirement,
-		signal?: AbortSignal
-	): Promise<boolean> {
+	 *  Throws the browser's `NotAllowedError` when the user dismisses the
+	 *  dialog; returns false when the server refuses. */
+	async loginWithPasskey(signal?: AbortSignal): Promise<boolean> {
 		const challenge = await this.passkeyChallenge();
 		if (!challenge) return false;
-		return this.answerPasskeyChallenge(challenge, { mediation, signal });
+		return this.answerPasskeyChallenge(challenge, { signal });
 	}
 
 	/** Start a sign-in ceremony. Fetched ahead of a tap so the browser prompt
@@ -108,18 +106,22 @@ class Auth {
 		return await res.json() as PasskeyChallenge;
 	}
 
-	/** Answer a started ceremony. The browser prompt opens synchronously, before
-	 *  the first await. `timeout` overrides the server's authenticator timeout. */
+	/** Answer a started ceremony with the modal prompt. With no autofill request
+	 *  open the prompt opens synchronously, before the first await; an open one
+	 *  is withdrawn first. `timeout` overrides the server's authenticator timeout. */
 	async answerPasskeyChallenge(
 		challenge: PasskeyChallenge,
-		{ mediation, signal, timeout }: PasskeyAnswerOptions = {}
+		{ signal, timeout }: PasskeyAnswerOptions = {}
 	): Promise<boolean> {
 		const options = challenge.options as RequestOptionsJSON;
 		const publicKey = timeout === undefined ? options.publicKey : { ...options.publicKey, timeout };
-		const request = { ...options, publicKey, ...(mediation ? { mediation } : {}) };
-		const credential = await getPasskey(request, { signal });
+		const credential = await getPasskey({ ...options, publicKey }, { signal });
 		if (!credential) return false;
+		return this.finishPasskey(challenge, credential);
+	}
 
+	/** Send the assertion for a started ceremony; true once the session is open. */
+	async finishPasskey(challenge: PasskeyChallenge, credential: AuthenticationResponseJSON): Promise<boolean> {
 		const finishRes = await apiFetch(`${apiBase()}/auth/passkey/login/finish`, {
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },

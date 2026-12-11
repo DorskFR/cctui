@@ -1,5 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+	getPasskey,
+	startAutofill,
+	type AuthenticationResponseJSON,
+	type Authenticator,
+	type RequestOptionsJSON
+} from '@dorsk/kagi';
+import {
 	AUTO_PROMPT_TIMEOUT_MS,
 	autoPrompt,
 	CHALLENGE_FRESH_MS,
@@ -57,6 +64,8 @@ describe('PasskeySignIn', () => {
 		options: { publicKey: { challenge: 'x', timeout } }
 	});
 
+	const finish = async () => true;
+
 	/** A prompt that only ends when aborted, like one the browser never showed. */
 	const hangs = (_c: PasskeyChallenge, { signal }: PasskeyAnswerOptions) =>
 		new Promise<boolean>((_, reject) =>
@@ -65,7 +74,7 @@ describe('PasskeySignIn', () => {
 
 	it('opens the prompt before the first await when a challenge was prefetched', async () => {
 		const answer = vi.fn(async (_c: PasskeyChallenge, _o: PasskeyAnswerOptions) => true);
-		const flow = new PasskeySignIn({ challenge: async () => ch('pre'), answer });
+		const flow = new PasskeySignIn({ challenge: async () => ch('pre'), answer, finish });
 		await flow.prefetch();
 		const outcome = flow.modal(true);
 		expect(answer).toHaveBeenCalledOnce();
@@ -82,7 +91,7 @@ describe('PasskeySignIn', () => {
 			if (opts.signal) signals.push(opts.signal);
 			return answer.mock.calls.length === 1 ? hangs(c, opts) : Promise.resolve(true);
 		});
-		const flow = new PasskeySignIn({ challenge, answer });
+		const flow = new PasskeySignIn({ challenge, answer, finish });
 
 		const auto = flow.modal(false);
 		await vi.waitFor(() => expect(answer).toHaveBeenCalledOnce());
@@ -99,36 +108,11 @@ describe('PasskeySignIn', () => {
 		flow.dispose();
 	});
 
-	it('waits for an aborted autofill request to settle before opening the modal', async () => {
-		const order: string[] = [];
-		const answer = vi.fn((c: PasskeyChallenge, opts: PasskeyAnswerOptions) => {
-			if (opts.mediation === 'conditional') {
-				return new Promise<boolean>((resolve) =>
-					opts.signal?.addEventListener('abort', () =>
-						setTimeout(() => {
-							order.push('conditional settled');
-							resolve(false);
-						}, 20)
-					)
-				);
-			}
-			order.push(`modal ${c.ceremony}`);
-			return Promise.resolve(true);
-		});
-		let n = 0;
-		const flow = new PasskeySignIn({ challenge: async () => ch(`c${++n}`), answer });
-		const autofill = flow.conditional();
-		await vi.waitFor(() => expect(answer).toHaveBeenCalledOnce());
-		expect(await flow.modal(true)).toBe('signed-in');
-		await autofill;
-		expect(order).toEqual(['conditional settled', 'modal c2']);
-		flow.dispose();
-	});
-
 	it('aborts the pending request on dispose', async () => {
 		let signal: AbortSignal | undefined;
 		const flow = new PasskeySignIn({
 			challenge: async () => ch('c'),
+			finish,
 			answer: (c, opts) => {
 				signal = opts.signal;
 				return hangs(c, opts);
@@ -148,15 +132,15 @@ describe('PasskeySignIn', () => {
 			clock += ms;
 			throw notAllowed;
 		};
-		const timedOut = new PasskeySignIn({ challenge: async () => ch('c', 300_000), answer: closesAfter(300_000), now: () => clock });
+		const timedOut = new PasskeySignIn({ challenge: async () => ch('c', 300_000), answer: closesAfter(300_000), finish, now: () => clock });
 		expect(await timedOut.modal(true)).toBe('timed-out');
 		timedOut.dispose();
 
-		const auto = new PasskeySignIn({ challenge: async () => ch('c', 300_000), answer: closesAfter(60_000), now: () => clock });
+		const auto = new PasskeySignIn({ challenge: async () => ch('c', 300_000), answer: closesAfter(60_000), finish, now: () => clock });
 		expect(await auto.modal(false)).toBe('timed-out');
 		auto.dispose();
 
-		const dismissed = new PasskeySignIn({ challenge: async () => ch('c', 300_000), answer: closesAfter(3_000), now: () => clock });
+		const dismissed = new PasskeySignIn({ challenge: async () => ch('c', 300_000), answer: closesAfter(3_000), finish, now: () => clock });
 		expect(await dismissed.modal(true)).toBe('quiet');
 		dismissed.dispose();
 	});
@@ -165,7 +149,7 @@ describe('PasskeySignIn', () => {
 		let clock = 0;
 		let n = 0;
 		const answer = vi.fn(async (_c: PasskeyChallenge, _o: PasskeyAnswerOptions) => true);
-		const flow = new PasskeySignIn({ challenge: async () => ch(`c${++n}`), answer, now: () => clock });
+		const flow = new PasskeySignIn({ challenge: async () => ch(`c${++n}`), answer, finish, now: () => clock });
 		await flow.prefetch();
 		clock += CHALLENGE_FRESH_MS;
 		expect(await flow.modal(true)).toBe('signed-in');
@@ -175,10 +159,151 @@ describe('PasskeySignIn', () => {
 
 	it('reports a refused challenge only to a tap', async () => {
 		const answer = vi.fn(async (_c: PasskeyChallenge, _o: PasskeyAnswerOptions) => true);
-		const flow = new PasskeySignIn({ challenge: async () => null, answer });
+		const flow = new PasskeySignIn({ challenge: async () => null, answer, finish });
 		expect(await flow.modal(false)).toBe('quiet');
 		expect(await flow.modal(true)).toBe('failed');
 		expect(answer).not.toHaveBeenCalled();
 		flow.dispose();
+	});
+});
+
+/** A browser that tears an aborted autofill request down a little later, as
+ *  Firefox on Android does, and logs every request it opens. */
+function browserStub() {
+	const log: string[] = [];
+	let autofillOpen = 0;
+	let pick: (() => void) | null = null;
+	const credential = { toJSON: () => ({ id: 'cred' }) };
+	const prompts: Array<() => Promise<unknown>> = [];
+	const credentials = {
+		create: async () => null,
+		get: (o?: CredentialRequestOptions) => {
+			if (o?.mediation === 'conditional') {
+				autofillOpen++;
+				log.push('autofill');
+				return new Promise((resolve, reject) => {
+					pick = () => {
+						autofillOpen--;
+						resolve(credential);
+					};
+					o.signal?.addEventListener('abort', () =>
+						setTimeout(() => {
+							autofillOpen--;
+							log.push('autofill settled');
+							reject(new DOMException('aborted', 'AbortError'));
+						}, 20)
+					);
+				});
+			}
+			log.push(autofillOpen ? 'prompt over autofill' : 'prompt');
+			return (prompts.shift() ?? (async () => credential))();
+		}
+	} as unknown as Pick<CredentialsContainer, 'create' | 'get'>;
+	const parsers = {
+		isConditionalMediationAvailable: async () => true,
+		parseRequestOptionsFromJSON: (json: unknown) => json as PublicKeyCredentialRequestOptions
+	};
+	const env: Authenticator = { credentials, parsers };
+	return {
+		env,
+		log,
+		pickFromAutofill: () => pick?.(),
+		nextPrompt: (answer: () => Promise<unknown>) => prompts.push(answer)
+	};
+}
+
+describe('PasskeySignIn on kagi', () => {
+	const ch = (ceremony: string): PasskeyChallenge => ({
+		ceremony,
+		options: { publicKey: { challenge: 'x' } }
+	});
+
+	function signIn(refused = 0) {
+		const browser = browserStub();
+		const finished: string[] = [];
+		const finish = vi.fn(async (c: PasskeyChallenge, _cred: AuthenticationResponseJSON) => {
+			finished.push(c.ceremony);
+			return finished.length > refused;
+		});
+		let n = 0;
+		const flow = new PasskeySignIn({
+			challenge: async () => ch(`c${++n}`),
+			answer: async (c, { signal }) => {
+				const credential = await getPasskey(c.options as RequestOptionsJSON, { signal }, browser.env);
+				return credential ? finish(c, credential) : false;
+			},
+			finish,
+			autofill: (start, done, failed) => startAutofill(start, done, failed, browser.env)
+		});
+		return { flow, finished, ...browser };
+	}
+
+	const autofills = (log: string[]) => log.filter((l) => l === 'autofill').length;
+	const idle = () => new Promise((r) => setTimeout(r, 50));
+
+	it('a_button_press_while_autofill_is_open_opens_one_prompt', async () => {
+		const { flow, log, finished } = signIn();
+		await flow.prefetch();
+		flow.autofill();
+		await vi.waitFor(() => expect(log).toEqual(['autofill']));
+
+		expect(await flow.modal(true)).toBe('signed-in');
+		expect(log).toEqual(['autofill', 'autofill settled', 'prompt']);
+		expect(finished).toEqual(['c1']);
+
+		await idle();
+		expect(autofills(log)).toBe(1);
+		flow.dispose();
+	});
+
+	it('opens the prompt before the first await when no autofill is open', async () => {
+		const { flow, log } = signIn();
+		await flow.prefetch();
+		const outcome = flow.modal(true);
+		expect(log).toEqual(['prompt']);
+		expect(await outcome).toBe('signed-in');
+		flow.dispose();
+	});
+
+	it('offers autofill again after a dismissed or refused button sign-in', async () => {
+		const { flow, log, nextPrompt, finished } = signIn(1);
+		flow.autofill();
+		await vi.waitFor(() => expect(autofills(log)).toBe(1));
+
+		nextPrompt(async () => {
+			throw new DOMException('closed', 'NotAllowedError');
+		});
+		expect(await flow.modal(true)).toBe('quiet');
+		await vi.waitFor(() => expect(autofills(log)).toBe(2));
+
+		expect(await flow.modal(true)).toBe('failed');
+		expect(finished).toHaveLength(1);
+		await vi.waitFor(() => expect(autofills(log)).toBe(3));
+		expect(log.filter((l) => l === 'prompt over autofill')).toEqual([]);
+		flow.dispose();
+	});
+
+	it('signs in from autofill, and offers it again when the server refuses the key', async () => {
+		const { flow, log, finished, pickFromAutofill } = signIn(1);
+		flow.autofill();
+		await vi.waitFor(() => expect(autofills(log)).toBe(1));
+		pickFromAutofill();
+		await vi.waitFor(() => expect(autofills(log)).toBe(2));
+		pickFromAutofill();
+		await vi.waitFor(() => expect(finished).toEqual(['c1', 'c2']));
+		await idle();
+		expect(autofills(log)).toBe(2);
+		flow.dispose();
+	});
+
+	it('withdraws autofill when the page leaves', async () => {
+		const { flow, log } = signIn();
+		flow.autofill();
+		await vi.waitFor(() => expect(autofills(log)).toBe(1));
+		flow.dispose();
+		await vi.waitFor(() => expect(log).toEqual(['autofill', 'autofill settled']));
+		flow.autofill();
+		await idle();
+		expect(autofills(log)).toBe(1);
 	});
 });

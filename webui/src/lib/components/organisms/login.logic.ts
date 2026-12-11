@@ -1,4 +1,5 @@
 import { passkeyDismissed, passkeyTimedOut } from '#lib/passkeys.ts';
+import { startAutofill, type AuthenticationResponseJSON, type RequestOptionsJSON } from '@dorsk/kagi';
 import type { PasskeyAnswerOptions } from '#lib/auth.svelte.ts';
 import type { PasskeyChallenge } from '@bindings/PasskeyChallenge';
 
@@ -31,28 +32,35 @@ export const AUTO_PROMPT_TIMEOUT_MS = 60_000;
 export const DEFAULT_PROMPT_TIMEOUT_MS = 300_000;
 /** Below the server's ceremony lifetime of five minutes. */
 export const CHALLENGE_FRESH_MS = 4 * 60_000;
-/** How long a new request waits for an aborted one to let go of the authenticator. */
+/** How long a tap waits for an aborted prompt to let go of the authenticator. */
 export const SETTLE_MS = 500;
+
+export type Autofill = typeof startAutofill;
 
 export type PasskeyDeps = {
 	challenge: () => Promise<PasskeyChallenge | null>;
 	answer: (challenge: PasskeyChallenge, opts: PasskeyAnswerOptions) => Promise<boolean>;
+	finish: (challenge: PasskeyChallenge, credential: AuthenticationResponseJSON) => Promise<boolean>;
+	autofill?: Autofill;
 	now?: () => number;
 };
 
+type AutofillChallenge = PasskeyChallenge & { options: RequestOptionsJSON };
 type Pending = { controller: AbortController; settled: Promise<void> };
 
 const settleWithin = (p: Promise<void>, ms: number) =>
 	Promise.race([p, new Promise<void>((r) => setTimeout(r, ms))]);
 
-/** Owns the one passkey request the browser allows at a time. A new request
- *  always aborts the pending one, waits for it to settle, and then opens its
- *  own, so a tap is never locked out by an earlier prompt that never showed. */
+/** The login screen's passkey requests. kagi keeps the browser to one request
+ *  at a time and withdraws autofill for a prompt; this adds the prefetched
+ *  challenge, a tap that replaces an automatic prompt, and autofill offered
+ *  again after a prompt that did not sign in. */
 export class PasskeySignIn {
 	private pending: Pending | null = null;
 	private ready: { challenge: PasskeyChallenge; at: number } | null = null;
 	private disposed = false;
 	private refresh: ReturnType<typeof setTimeout> | undefined;
+	private stopAutofill: (() => void) | null = null;
 	private readonly now: () => number;
 
 	constructor(private readonly deps: PasskeyDeps) {
@@ -80,6 +88,22 @@ export class PasskeySignIn {
 		return ready && this.now() - ready.at < CHALLENGE_FRESH_MS ? ready.challenge : null;
 	}
 
+	/** Offer the key from the token field's autocomplete until `dispose`. A
+	 *  failure leaves the form as it was; a refused key is offered again. */
+	autofill(): void {
+		if (this.disposed) return;
+		this.stopAutofill?.();
+		const start = async (): Promise<AutofillChallenge> => {
+			const challenge = await this.deps.challenge();
+			if (!challenge) throw new Error('no sign-in ceremony');
+			return challenge as AutofillChallenge;
+		};
+		const finish = async (challenge: AutofillChallenge, credential: AuthenticationResponseJSON) => {
+			if (!(await this.deps.finish(challenge, credential))) this.autofill();
+		};
+		this.stopAutofill = (this.deps.autofill ?? startAutofill)(start, finish, () => {});
+	}
+
 	private begin(): { controller: AbortController; previous: Pending | null; done: () => void } {
 		const previous = this.pending;
 		previous?.controller.abort();
@@ -98,25 +122,15 @@ export class PasskeySignIn {
 		};
 	}
 
-	/** Offer the key from the token field's autocomplete. Resolves only if the
-	 *  user picks it; a failure leaves the form as it was. */
-	async conditional(): Promise<void> {
-		const { controller, previous, done } = this.begin();
-		try {
-			if (previous) await settleWithin(previous.settled, SETTLE_MS);
-			const challenge = await this.deps.challenge();
-			if (!challenge || controller.signal.aborted) return;
-			await this.deps.answer(challenge, { mediation: 'conditional', signal: controller.signal });
-		} catch {
-			/* autofill never interrupts */
-		} finally {
-			done();
-		}
-	}
-
-	/** Open the modal prompt. With a prefetched challenge and nothing pending,
+	/** Open the modal prompt. With a prefetched challenge and no request open,
 	 *  the browser is asked before the first await. */
 	async modal(userInitiated: boolean): Promise<PasskeyOutcome> {
+		const outcome = await this.prompt(userInitiated);
+		if (outcome !== 'signed-in' && this.stopAutofill && !this.pending) this.autofill();
+		return outcome;
+	}
+
+	private async prompt(userInitiated: boolean): Promise<PasskeyOutcome> {
 		const { controller, previous, done } = this.begin();
 		const timeout = userInitiated ? undefined : AUTO_PROMPT_TIMEOUT_MS;
 		let started: number | undefined;
@@ -144,6 +158,8 @@ export class PasskeySignIn {
 		this.disposed = true;
 		this.ready = null;
 		clearTimeout(this.refresh);
+		this.stopAutofill?.();
+		this.stopAutofill = null;
 		this.pending?.controller.abort();
 		this.pending = null;
 	}
