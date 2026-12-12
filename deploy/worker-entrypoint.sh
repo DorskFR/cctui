@@ -78,7 +78,7 @@ landlock_strict_flags() {
 
 # Must match the adapters' default binaries (deploy/tests/test-agent-probe.sh)
 # and the daemon's lookup dirs (childenv::child_path).
-AGENT_BINS="claude codex opencode gemini qwen goose agy_acp_server"
+AGENT_BINS="claude codex opencode gemini qwen goose agy"
 AGENT_DIRS="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 NO_AGENT_MSG="no agent CLI installed in this image; build FROM cctui-worker with one (see deploy/examples/worker-agents)"
 

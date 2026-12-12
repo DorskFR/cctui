@@ -199,7 +199,7 @@ const HARNESS_ROWS: &[HarnessRow] = &[
         capabilities: ACP_CAPABILITIES,
         default_enabled: false,
         models_source: ModelsSource::Catalog,
-        permission_modes: &[PermissionMode::Yolo],
+        permission_modes: ACP_PERMISSION_MODES,
         needs_model: false,
         gateway_metered: true,
     },
@@ -1198,12 +1198,12 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_is_an_opt_in_google_row_that_only_runs_yolo() {
+    fn antigravity_is_an_opt_in_google_row_with_acp_modes() {
         assert!(!is_default_enabled("antigravity"));
         let row = harness("antigravity").expect("listed");
         assert_eq!(row.label, "Antigravity");
         assert_eq!(row.family, crate::provider::ProviderFamily::Google);
-        assert_eq!(row.permission_modes, [PermissionMode::Yolo]);
+        assert_eq!(row.permission_modes, ACP_PERMISSION_MODES);
         assert_eq!(row.capabilities, ACP_CAPABILITIES);
         assert!(!needs_model("antigravity"));
         assert_eq!(harness_for_provider("google"), Some("gemini"));

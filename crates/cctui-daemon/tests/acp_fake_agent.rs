@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use cctui_daemon::adapter_runtime::{Adapter, AdapterCtx};
 use cctui_daemon::adapters::acp::AcpAdapter;
-use cctui_daemon::adapters::acp::modes::{ANTIGRAVITY_STYLE, GEMINI_STYLE, ModeTable};
+use cctui_daemon::adapters::acp::modes::{GEMINI_STYLE, ModeTable};
 use cctui_daemon::adapters::acp::persist::SessionStore;
 use cctui_daemon::adapters::acp::rows::AgentRow;
 use cctui_daemon::client::ServerClient;
@@ -358,7 +358,21 @@ mod fake_agent {
                     if caps.get("resume").and_then(Value::as_bool) == Some(true) {
                         result["agentCapabilities"]["sessionCapabilities"]["resume"] = json!({});
                     }
+                    if self.script.flag("agyKey") {
+                        result["authMethods"] = json!([{ "id": "gemini-api-key" }]);
+                    }
                     self.respond(id, result).await;
+                }
+                "authenticate" if self.script.flag("agyKey") => {
+                    let args: Vec<_> = std::env::args().skip(1).collect();
+                    if *params == json!({ "methodId": "gemini-api-key" })
+                        && args == ["acp", "--app-data-dir", "cctui-antigravity"]
+                    {
+                        self.script.0["authRequired"] = json!(false);
+                        self.respond(id, json!({})).await;
+                    } else {
+                        self.respond_error(id, -32602, "Unexpected auth request or argv").await;
+                    }
                 }
                 "session/new" => {
                     if self.script.flag("authRequired") {
@@ -715,7 +729,8 @@ struct Harness {
     server: Option<ServerClient>,
 }
 
-static YOLO_ONLY_ROW: AgentRow = AgentRow { modes: ANTIGRAVITY_STYLE, ..FAKE_ROW };
+static YOLO_ONLY_ROW: AgentRow =
+    AgentRow { modes: ModeTable { ask: None, auto: None, ..GEMINI_STYLE }, ..FAKE_ROW };
 
 static FAKE_ROW: AgentRow = AgentRow {
     id: "fake-acp",
@@ -1094,6 +1109,8 @@ mod scenarios {
         scenario!(a_permission_request_is_answered_from_the_ui_path),
         scenario!(a_rejected_permission_fails_the_tool),
         scenario!(yolo_answers_permissions_itself),
+        scenario!(antigravity_distinguishes_ask_auto_and_yolo_and_records_prompts),
+        scenario!(antigravity_authenticates_keys_without_falling_back_to_the_owner),
         scenario!(an_allow_always_pick_round_trips_its_option_id),
         scenario!(an_elicitation_form_is_answered_with_typed_values),
         scenario!(an_inexpressible_mode_is_refused_before_spawn),
@@ -1837,6 +1854,88 @@ mod scenarios {
         h.until(|e| matches!(e, AdapterEvent::SessionEnded { .. }), Duration::from_secs(15))
             .await?;
         h.finish().await;
+        Ok(())
+    }
+
+    pub async fn antigravity_distinguishes_ask_auto_and_yolo_and_records_prompts()
+    -> anyhow::Result<()> {
+        use cctui_daemon::adapters::acp::rows::ANTIGRAVITY;
+
+        for (posture, mode) in [
+            (PermissionMode::Ask, "default"),
+            (PermissionMode::Auto, "accept-edits"),
+            (PermissionMode::Yolo, "default"),
+        ] {
+            let mut h = start(&ANTIGRAVITY, &exe());
+            let script = json!({ "turn": "permission" });
+            h.spawn(
+                &script,
+                Some(posture),
+                "<cctui-session-context>rules</cctui-session-context>\n\ndo it",
+            )
+            .await;
+            let events = h
+                .until(
+                    |e| {
+                        is_idle(e)
+                            || matches!(
+                                e,
+                                AdapterEvent::PermissionRequest { .. }
+                                    | AdapterEvent::SessionEnded { .. }
+                            )
+                    },
+                    Duration::from_secs(10),
+                )
+                .await?;
+            anyhow::ensure!(
+                modes(&events).last() == Some(&(mode.to_owned(), Some(posture))),
+                "{events:#?}"
+            );
+            let user = messages(&events, "user");
+            anyhow::ensure!(user.len() == 1 && user[0]["text"] == "do it", "{user:?}");
+            if posture == PermissionMode::Yolo {
+                anyhow::ensure!(events.last().is_some_and(is_idle), "{events:#?}");
+                anyhow::ensure!(
+                    tool_uses(&events, "tool_result").iter().any(|r| r["is_error"] == false)
+                );
+            } else {
+                anyhow::ensure!(
+                    matches!(events.last(), Some(AdapterEvent::PermissionRequest { .. })),
+                    "{events:#?}"
+                );
+            }
+            h.finish().await;
+        }
+        Ok(())
+    }
+
+    pub async fn antigravity_authenticates_keys_without_falling_back_to_the_owner()
+    -> anyhow::Result<()> {
+        use cctui_daemon::adapters::acp::rows::ANTIGRAVITY;
+
+        for supported in [true, false] {
+            let mut h = start(&ANTIGRAVITY, &exe());
+            let script = json!({ "agyKey": supported, "authRequired": supported });
+            let mut spec = h.spec(&script, None, "hello");
+            spec.env.insert("GEMINI_API_KEY".to_owned(), "test-key".to_owned());
+            spec.env
+                .insert("GOOGLE_GEMINI_BASE_URL".to_owned(), "https://gw.test/google".to_owned());
+            h.send(AdapterCommand::Spawn { spec, command_id: Some(SPAWN), session_id: None }).await;
+            let events = h
+                .until(
+                    |e| is_idle(e) || matches!(e, AdapterEvent::SessionEnded { .. }),
+                    Duration::from_secs(10),
+                )
+                .await?;
+            anyhow::ensure!(started(&events).is_some() == supported, "{events:#?}");
+            if !supported {
+                let Some((false, Some(detail))) = command_result(&events, SPAWN) else {
+                    anyhow::bail!("expected an authentication failure: {events:#?}");
+                };
+                anyhow::ensure!(detail.contains("gemini-api-key"), "{detail}");
+            }
+            h.finish().await;
+        }
         Ok(())
     }
 
