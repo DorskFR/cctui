@@ -428,6 +428,7 @@
 	"scheduled_pending_label": "Scheduled for",
 	"scheduled_retrying": "Retrying after {attempts} failed attempts: {reason}",
 	"scheduled_dead": "Not delivered: {reason}",
+	"scheduled_unconfirmed": "Sent, but the agent never confirmed it. Not resent automatically: check the session before sending it again.",
 	"scheduled_edit": "Edit",
 	"scheduled_send_now": "Send now",
 	"scheduled_cancel": "Cancel",

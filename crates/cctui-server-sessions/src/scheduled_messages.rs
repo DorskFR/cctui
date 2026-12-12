@@ -222,35 +222,16 @@ pub async fn deliver<S: SessionsContext>(state: &S, mut row: ClaimedRow) -> Outc
         }
         Err(e) => return Outcome::RetryKept(e.into_parts().1.0.error),
     }
-    let env = state.resume_env_for_session(&row.session_id).await;
-    let command_id = uuid::Uuid::new_v4();
-    crate::commands::track_command(
-        state.pending_commands(),
-        command_id,
-        Some(row.session_id.clone()),
-        None,
-    );
     let ask_picks = row.ask_picks.take().and_then(|v| serde_json::from_value(v).ok());
-    let dispatch = crate::bus::dispatch(
-        state,
-        &row.session_id,
-        cctui_proto::adapter::AdapterCommand::Reply {
-            local_id: row.session_id.clone(),
-            recover_auth: false,
-            text,
-            ask_picks,
-            env,
-            command_id: Some(command_id),
-            turn_id: Some(row.turn_id),
-        },
-    )
-    .await;
+    let reply = crate::inbox::verdict::Reply { text, ask_picks };
+    let (command_id, dispatch) =
+        crate::inbox::verdict::dispatch(state, &row.session_id, row.turn_id, reply).await;
     match dispatch {
         Ok(()) => {
             if let Err(e) = record_turn(state.pool(), &row).await {
                 tracing::warn!(event_id = %row.id, "scheduled turn not recorded: {e}");
             }
-            Outcome::Delivered { session_id: row.session_id, delivered_as: "reply" }
+            Outcome::Sent { session_id: row.session_id, command_id }
         }
         Err(err) => Outcome::RetryKept(err.to_string()),
     }
@@ -281,6 +262,20 @@ pub async fn settle(
         Outcome::Delivered { session_id, delivered_as } => {
             claim::mark_delivered(pool, turn_id, &session_id, delivered_as).await?;
             Ok(())
+        }
+        Outcome::Sent { session_id, command_id } => {
+            match crate::inbox::verdict::settle_sent(
+                pool,
+                turn_id,
+                attempts,
+                &session_id,
+                command_id,
+            )
+            .await?
+            {
+                None => Ok(()),
+                Some(_) => Err(crate::inbox::verdict::REFUSED.to_owned()),
+            }
         }
         Outcome::Skip => {
             claim::defer(pool, turn_id).await?;

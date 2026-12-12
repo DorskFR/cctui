@@ -428,6 +428,7 @@
 	"scheduled_pending_label": "Programmé pour",
 	"scheduled_retrying": "Nouvel essai après {attempts} échecs : {reason}",
 	"scheduled_dead": "Non envoyé : {reason}",
+	"scheduled_unconfirmed": "Envoyé, mais l’agent n’a jamais confirmé la réception. Pas de renvoi automatique : vérifiez la session avant de le renvoyer.",
 	"scheduled_edit": "Modifier",
 	"scheduled_send_now": "Envoyer maintenant",
 	"scheduled_cancel": "Annuler",

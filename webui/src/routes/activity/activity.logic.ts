@@ -66,15 +66,19 @@ function inboxSource(e: InboxEvent, names: Names): { source: string; session: st
 
 export function fromInbox(e: InboxEvent, names: Names = NO_NAMES): ActivityEntry {
 	const { source, session } = inboxSource(e, names);
+	const unconfirmed = e.status === 'delivered' && e.delivery_verdict === 'unconfirmed';
 	const state: ActivityState =
 		e.status === 'dead'
 			? 'failed'
-			: e.status === 'delivered'
-				? 'ok'
-				: e.status === 'cancelled'
-					? 'cancelled'
-					: 'pending';
+			: unconfirmed
+				? 'pending'
+				: e.status === 'delivered'
+					? 'ok'
+					: e.status === 'cancelled'
+						? 'cancelled'
+						: 'pending';
 	const landed = e.delivered_session_id ?? session;
+	const outcome = [e.status, e.delivered_as, unconfirmed ? 'unconfirmed' : null].filter(Boolean).join(' · ');
 	return {
 		...base,
 		key: `inbox:${e.id}`,
@@ -82,7 +86,7 @@ export function fromInbox(e: InboxEvent, names: Names = NO_NAMES): ActivityEntry
 		id: e.id,
 		at: Date.parse(e.created_at),
 		state,
-		outcome: e.delivered_as ? `${e.status} · ${e.delivered_as}` : e.status,
+		outcome,
 		source,
 		sourceId: [e.lane_key, e.source_id].filter(Boolean).join('\n'),
 		summary: e.body,
@@ -90,7 +94,7 @@ export function fromInbox(e: InboxEvent, names: Names = NO_NAMES): ActivityEntry
 		href: landed ? sessionHref(landed) : null,
 		retry: state === 'failed',
 		dismiss: state === 'failed',
-		cancel: state === 'pending'
+		cancel: state === 'pending' && !unconfirmed
 	};
 }
 

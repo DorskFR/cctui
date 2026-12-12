@@ -59,6 +59,7 @@ mod inbox {
 
     mod guards_tests;
     mod preset_tests;
+    mod verdict_tests;
 
     mod timer {
         pub use cctui_server_sessions::inbox::timer::*;

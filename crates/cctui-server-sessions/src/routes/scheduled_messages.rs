@@ -16,8 +16,10 @@ type ApiResult<T> = Result<T, AppError>;
 /// The queue's state names over the inbox's.
 macro_rules! legacy_state {
     () => {
-        "CASE e.status WHEN 'pending' THEN 'scheduled' WHEN 'claimed' THEN 'sending' \
-              WHEN 'delivered' THEN 'sent' ELSE e.status END"
+        "CASE WHEN e.status = 'delivered' AND e.delivery_verdict = 'unconfirmed' \
+              THEN 'unconfirmed' \
+              ELSE CASE e.status WHEN 'pending' THEN 'scheduled' WHEN 'claimed' THEN 'sending' \
+                   WHEN 'delivered' THEN 'sent' ELSE e.status END END"
     };
 }
 
