@@ -4,7 +4,7 @@ use sqlx::{Connection, PgConnection, PgPool};
 
 use super::{
     Compat, LEGACY_BASELINE, Migration, MigrationConnection, Origin, TRACKING, incompatible,
-    install_package, installed, migration_connection, origin, record,
+    install_package_accepting, installed, migration_connection, origin, record, upgrade_tracking,
 };
 
 /// Immutable execution baseline corresponding to legacy schema 191.
@@ -151,13 +151,14 @@ async fn verify_legacy(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "provision"))]
 pub async fn provision(conn: &mut MigrationConnection) -> Result<(), sqlx::Error> {
     if let Some(origin) = origin(conn).await? {
+        upgrade_tracking(conn).await?;
         if origin == Origin::LegacyFull {
             verify_legacy(conn).await?;
         }
         if !installed(conn, "core", BOOTSTRAP).await? {
             return Err(incompatible("core schema tracking is incomplete"));
         }
-        return install_package(conn, "core", MIGRATIONS, false).await;
+        return install_package_accepting(conn, "core", MIGRATIONS, false, &[], COMPAT).await;
     }
     let legacy: bool = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NOT NULL")
         .fetch_one(&mut **conn)
@@ -188,7 +189,7 @@ pub async fn provision(conn: &mut MigrationConnection) -> Result<(), sqlx::Error
         .await?;
     record(&mut tx, "core", MIGRATIONS[0], legacy).await?;
     tx.commit().await?;
-    install_package(conn, "core", MIGRATIONS, false).await
+    install_package_accepting(conn, "core", MIGRATIONS, false, &[], COMPAT).await
 }
 
 /// Core startup entry point; all changes share the full host's coordination lock.

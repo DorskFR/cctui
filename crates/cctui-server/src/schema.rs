@@ -4,7 +4,7 @@
 //! while the feature is on. A database created with search off records the
 //! [`searchless_bootstrap`] as its workspace baseline and never needs the
 //! trigram extensions.
-use cctui_server_search::schema::{SEARCH, SEARCH_PACKAGE};
+use cctui_server_search::schema::{SEARCH, SEARCH_COMPAT, SEARCH_PACKAGE};
 use std::sync::LazyLock;
 
 use cctui_server_kernel::schema::{Compat, Migration, MigrationConnection, Origin};
@@ -305,11 +305,20 @@ pub async fn provision(conn: &mut MigrationConnection, search: bool) -> Result<(
         &migrations,
         adopted,
         SUPERSEDED,
+        COMPAT,
     )
     .await?;
     if search {
         let stream = search_stream(conn).await?;
-        cctui_server_kernel::schema::install_package(conn, SEARCH_PACKAGE, &stream, false).await?;
+        cctui_server_kernel::schema::install_package_accepting(
+            conn,
+            SEARCH_PACKAGE,
+            &stream,
+            false,
+            &[],
+            SEARCH_COMPAT,
+        )
+        .await?;
     }
     Ok(())
 }

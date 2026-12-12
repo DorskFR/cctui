@@ -292,3 +292,34 @@ async fn probes_pass_liveness_fail_readiness_and_release_the_address() {
     probes.stop().await;
     tokio::net::TcpListener::bind(addr).await.expect("the address is free for the server");
 }
+
+#[tokio::test]
+async fn a_rolled_back_server_refuses_a_newer_breaking_migration_and_boots_on_an_additive_one() {
+    with_isolated_database("guard_newer_breaking", |pool| async move {
+        crate::db::migrate(&pool, true).await.unwrap();
+        let newer = cctui_server_kernel::schema::core::MIGRATIONS.len() + 1;
+        let newer = i64::try_from(newer).unwrap();
+        sqlx::query(
+            "INSERT INTO _cctui_schema_migrations (package,version,checksum,installation) \
+             VALUES ('core', $1, '\\x00'::bytea, 'bootstrap')",
+        )
+        .bind(newer)
+        .execute(&pool)
+        .await
+        .unwrap();
+        crate::db::migrate(&pool, true).await.expect("an unknown additive migration is tolerated");
+
+        sqlx::query("UPDATE _cctui_schema_migrations SET breaking = true WHERE package='core' AND version=$1")
+            .bind(newer)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let refused = crate::db::migrate(&pool, true)
+            .await
+            .expect_err("the schema step fails, so the server never becomes ready");
+        let reason = refused.to_string();
+        assert!(reason.contains(&format!("breaking core migrations [{newer}]")), "{reason}");
+        assert!(reason.contains("newer release"), "{reason}");
+    })
+    .await;
+}

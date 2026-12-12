@@ -7,7 +7,7 @@ use sqlx::postgres::PgPoolOptions;
 
 use super::core::{self, bootstrap};
 use super::{
-    LockWait, Migration, Superseded, hex, install_package, install_package_accepting,
+    Compat, LockWait, Migration, Superseded, hex, install_package, install_package_accepting,
     migration_connection, migration_connection_reporting,
 };
 use crate::test_support::with_isolated_database;
@@ -107,9 +107,109 @@ async fn superseded_checksum_is_accepted_with_a_newer_history() {
         assert!(install_package(&mut conn, "fixture", &[FIRST, SECOND], false).await.is_err());
         let checksum: &'static str = Box::leak(hex(&earlier).into_boxed_str());
         let superseded = [Superseded { version: 2, checksum }];
-        install_package_accepting(&mut conn, "fixture", &[FIRST, SECOND], false, &superseded)
+        install_package_accepting(&mut conn, "fixture", &[FIRST, SECOND], false, &superseded, &[])
             .await
             .expect("the earlier text of an amended migration still counts");
+    })
+    .await;
+}
+
+const THIRD_BREAKING: &[(i64, Compat)] = &[(3, Compat::Breaking)];
+
+async fn flags(pool: &PgPool, package: &str) -> Vec<(i64, bool)> {
+    sqlx::query_as(
+        "SELECT version,breaking FROM _cctui_schema_migrations WHERE package=$1 ORDER BY version",
+    )
+    .bind(package)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_breaking_migration_records_its_flag_in_its_own_transaction() {
+    with_isolated_database("schema_breaking_flag", |pool| async move {
+        bootstrap(&pool).await.unwrap();
+        let mut conn = migration_connection(&pool).await.unwrap();
+        let stream = [FIRST, SECOND, THIRD];
+        install_package_accepting(&mut conn, "fixture", &stream, false, &[], THIRD_BREAKING)
+            .await
+            .unwrap();
+        drop(conn);
+        assert_eq!(flags(&pool, "fixture").await, [(1, false), (2, false), (3, true)]);
+        let same_transaction: bool = sqlx::query_scalar(
+            "SELECT m.xmin::text = c.xmin::text FROM _cctui_schema_migrations m, pg_class c \
+             WHERE m.package='fixture' AND m.version=3 AND c.oid='fixture_newer'::regclass",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(same_transaction, "the flag commits with the migration that it describes");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_older_binary_refuses_a_newer_breaking_migration_and_tolerates_an_additive_one() {
+    with_isolated_database("schema_newer_breaking", |pool| async move {
+        bootstrap(&pool).await.unwrap();
+        let mut conn = migration_connection(&pool).await.unwrap();
+        let stream = [FIRST, SECOND, THIRD];
+        install_package_accepting(&mut conn, "fixture", &stream, false, &[], THIRD_BREAKING)
+            .await
+            .unwrap();
+        let noops = [1, 2, 3].map(|version| Migration { version, name: "noop", sql: "SELECT 1;" });
+        install_package(&mut conn, "additive", &noops, false).await.unwrap();
+
+        let refused = install_package(&mut conn, "fixture", &[FIRST, SECOND], false)
+            .await
+            .expect_err("an unknown breaking migration refuses the older binary");
+        let reason = refused.to_string();
+        assert!(reason.contains("breaking fixture migrations [3]"), "{reason}");
+        assert!(install_package(&mut conn, "fixture", &[FIRST], false).await.is_err());
+        install_package(&mut conn, "fixture", &stream, false)
+            .await
+            .expect("a binary that knows the breaking migration runs");
+        install_package(&mut conn, "additive", &noops[..2], false)
+            .await
+            .expect("an unknown additive migration keeps the older binary running");
+    })
+    .await;
+}
+
+const BETA9_MIGRATIONS_TRACKING: &str = "\
+    CREATE TABLE _cctui_schema_migrations ( \
+        package text NOT NULL, version bigint NOT NULL, checksum bytea NOT NULL, \
+        installation text NOT NULL CHECK (installation IN ('bootstrap', 'adopted')), \
+        installed_on timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (package, version));";
+
+#[tokio::test]
+async fn tracking_created_by_an_older_release_gains_the_breaking_flag_idempotently() {
+    with_isolated_database("schema_tracking_upgrade", |pool| async move {
+        bootstrap(&pool).await.unwrap();
+        for sql in [
+            "CREATE TABLE beta9_rows AS SELECT package,version,checksum,installation,installed_on \
+               FROM _cctui_schema_migrations; DROP TABLE _cctui_schema_migrations;",
+            BETA9_MIGRATIONS_TRACKING,
+            "INSERT INTO _cctui_schema_migrations SELECT * FROM beta9_rows; DROP TABLE beta9_rows;",
+        ] {
+            sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+        }
+        let recorded = versions(&pool, "core").await;
+
+        bootstrap(&pool).await.expect("upgrades the tracking of an older release");
+        bootstrap(&pool).await.expect("the upgrade is idempotent");
+        assert_eq!(versions(&pool, "core").await, recorded, "no migration is re-applied");
+        assert!(flags(&pool, "core").await.iter().all(|(_, breaking)| !breaking));
+
+        sqlx::query(
+            "INSERT INTO _cctui_schema_migrations (package,version,checksum,installation) \
+             VALUES ('fixture', 1, '\\x00'::bytea, 'bootstrap')",
+        )
+        .execute(&pool)
+        .await
+        .expect("an older binary's insert still works");
+        assert_eq!(flags(&pool, "fixture").await, [(1, false)], "unflagged rows are additive");
     })
     .await;
 }

@@ -68,7 +68,29 @@ pub const TRACKING: &str = "\
     CREATE TABLE _cctui_schema_migrations ( \
         package text NOT NULL, version bigint NOT NULL, checksum bytea NOT NULL, \
         installation text NOT NULL CHECK (installation IN ('bootstrap', 'adopted')), \
-        installed_on timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (package, version));";
+        installed_on timestamptz NOT NULL DEFAULT now(), \
+        breaking boolean NOT NULL DEFAULT false, PRIMARY KEY (package, version));";
+
+/// Adds what [`TRACKING`] gained since a database was created, without
+/// changing what an older binary reads or writes.
+const TRACKING_UPGRADE: &str = "\
+    ALTER TABLE _cctui_schema_migrations \
+        ADD COLUMN IF NOT EXISTS breaking boolean NOT NULL DEFAULT false;";
+
+/// Bring the tracking tables of an existing database up to [`TRACKING`].
+pub async fn upgrade_tracking(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+    let current: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_attribute \
+         WHERE attrelid = '_cctui_schema_migrations'::regclass AND attname = 'breaking' \
+           AND NOT attisdropped)",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if !current {
+        sqlx::raw_sql(TRACKING_UPGRADE).execute(conn).await?;
+    }
+    Ok(())
+}
 
 /// The schema's original provisioning path, retained after core-to-full expansion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,19 +253,58 @@ pub async fn record(
     migration: Migration,
     adopted: bool,
 ) -> Result<(), sqlx::Error> {
+    record_compat(conn, package, migration, adopted, Compat::Additive).await
+}
+
+async fn record_compat(
+    conn: &mut PgConnection,
+    package: &str,
+    migration: Migration,
+    adopted: bool,
+    compat: Compat,
+) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO _cctui_schema_migrations (package,version,checksum,installation) VALUES ($1,$2,$3,$4)"
-    ).bind(package).bind(migration.version)
-        .bind(Sha256::digest(migration.sql.as_bytes()).to_vec())
-        .bind(if adopted { "adopted" } else { "bootstrap" })
-        .execute(conn).await?;
+        "INSERT INTO _cctui_schema_migrations (package,version,checksum,installation,breaking) \
+         VALUES ($1,$2,$3,$4,$5)",
+    )
+    .bind(package)
+    .bind(migration.version)
+    .bind(Sha256::digest(migration.sql.as_bytes()).to_vec())
+    .bind(if adopted { "adopted" } else { "bootstrap" })
+    .bind(compat == Compat::Breaking)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+fn compat_of(compat: &[(i64, Compat)], version: i64) -> Compat {
+    compat.iter().find(|(v, _)| *v == version).map_or(Compat::Additive, |(_, c)| *c)
+}
+
+fn newer_history(package: &str, newer: &[(i64, bool)]) -> Result<(), sqlx::Error> {
+    let breaking: Vec<i64> = newer.iter().filter(|(_, b)| *b).map(|(v, _)| *v).collect();
+    if !breaking.is_empty() {
+        return Err(incompatible(format!(
+            "the database recorded breaking {package} migrations {breaking:?} from a newer \
+             release; this older binary cannot run on that schema: deploy the newer release, or \
+             restore the database backup taken before the upgrade"
+        )));
+    }
+    let newer: Vec<i64> = newer.iter().map(|(v, _)| *v).collect();
+    tracing::warn!(
+        package,
+        ?newer,
+        "the database recorded {package} migrations {newer:?} from a newer release; this \
+         older binary runs on that schema without them"
+    );
     Ok(())
 }
 
 /// Validate immutable history and apply each missing migration transactionally.
 ///
 /// A history longer than `migrations` is a newer release's: tolerated when the
-/// known prefix matches, so a rollback boots.
+/// known prefix matches and none of the newer rows is breaking, so a rollback
+/// boots. Records every migration as additive: see [`install_package_accepting`].
 ///
 /// Only the baseline can be adopted from legacy storage. Forward migrations
 /// always execute their SQL and never alter the historical sqlx ledger.
@@ -253,10 +314,11 @@ pub async fn install_package(
     migrations: &[Migration],
     adopted: bool,
 ) -> Result<(), sqlx::Error> {
-    install_package_accepting(conn, package, migrations, adopted, &[]).await
+    install_package_accepting(conn, package, migrations, adopted, &[], &[]).await
 }
 
-/// [`install_package`], also accepting the `superseded` checksums.
+/// [`install_package`], also accepting the `superseded` checksums and recording
+/// each migration's `compat` verdict with it.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "install_package", package = %package))]
 pub async fn install_package_accepting(
     conn: &mut MigrationConnection,
@@ -264,6 +326,7 @@ pub async fn install_package_accepting(
     migrations: &[Migration],
     adopted: bool,
     superseded: &[Superseded],
+    compat: &[(i64, Compat)],
 ) -> Result<(), sqlx::Error> {
     if migrations.is_empty()
         || migrations
@@ -273,26 +336,22 @@ pub async fn install_package_accepting(
     {
         return Err(incompatible("package migrations must be contiguous from version one"));
     }
-    let rows: Vec<(i64, Vec<u8>)> = sqlx::query_as(
-        "SELECT version,checksum FROM _cctui_schema_migrations WHERE package=$1 ORDER BY version",
+    let rows: Vec<(i64, Vec<u8>, bool)> = sqlx::query_as(
+        "SELECT version,checksum,breaking FROM _cctui_schema_migrations WHERE package=$1 \
+         ORDER BY version",
     )
     .bind(package)
     .fetch_all(&mut **conn)
     .await?;
-    if rows.iter().zip(migrations).any(|((version, checksum), migration)| {
+    if rows.iter().zip(migrations).any(|((version, checksum, _), migration)| {
         *version != migration.version || !applied_as(migration, checksum, superseded)
     }) {
         return Err(incompatible(format!("unsupported or altered {package} schema migration")));
     }
     if rows.len() > migrations.len() {
-        let newer: Vec<i64> = rows[migrations.len()..].iter().map(|(v, _)| *v).collect();
-        tracing::warn!(
-            package,
-            ?newer,
-            "the database recorded {package} migrations {newer:?} from a newer release; this \
-             older binary runs on that schema without them"
-        );
-        return Ok(());
+        let newer: Vec<(i64, bool)> =
+            rows[migrations.len()..].iter().map(|(v, _, b)| (*v, *b)).collect();
+        return newer_history(package, &newer);
     }
     let pending = &migrations[rows.len()..];
     if pending.is_empty() {
@@ -317,7 +376,7 @@ pub async fn install_package_accepting(
         if !adopting {
             sqlx::raw_sql(migration.sql).execute(&mut *tx).await?;
         }
-        record(&mut tx, package, *migration, adopting).await?;
+        record_compat(&mut tx, package, *migration, adopting, compat_of(compat, version)).await?;
         tx.commit().await?;
         if !adopting {
             let elapsed = applying.elapsed();
