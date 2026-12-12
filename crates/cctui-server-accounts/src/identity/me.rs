@@ -121,33 +121,61 @@ pub struct Retired {
 
 /// Retire `hash` everywhere auth reads it, inside the caller's transaction.
 ///
-/// Covers `auth_keys`, `user_tokens`, `machines`, `users.key_hash` and
-/// `dispatchers`. Every revoke path goes through here: a mirror left live
-/// would keep the credential working.
+/// Covers `auth_keys`, `user_tokens`, `machines`, `users.key_hash` and, for a
+/// dispatcher's key, its `dispatchers` row. Every revoke path goes through
+/// here: a mirror left live would keep the credential working.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "retire_hash"))]
 pub async fn retire_hash(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     hash: &str,
 ) -> Result<Retired, sqlx::Error> {
-    let mut rows = 0;
-    for sql in [
-        "UPDATE auth_keys SET revoked_at = now() WHERE key_hash = $1 AND revoked_at IS NULL",
-        "UPDATE user_tokens SET revoked_at = now() WHERE token_hash = $1 AND revoked_at IS NULL",
-        "UPDATE machines SET revoked_at = now() WHERE key_hash = $1 AND revoked_at IS NULL",
-        // `users.key_hash` is NOT NULL: rotate it to a value no sha256 can equal.
-        "UPDATE users SET key_hash = 'revoked-' || gen_random_uuid()::text WHERE key_hash = $1",
-    ] {
-        rows += sqlx::query(sql).bind(hash).execute(&mut **tx).await?.rows_affected();
-    }
-    let dispatchers: Vec<uuid::Uuid> = sqlx::query_scalar(
-        "UPDATE dispatchers SET revoked_at = now() \
-         WHERE key_hash = $1 AND revoked_at IS NULL RETURNING id",
+    let logged = |table: &'static str| move |e: &sqlx::Error| tracing::error!(table, error = %e, "retiring a key failed");
+    let owners: Vec<Option<uuid::Uuid>> = sqlx::query_scalar(
+        "UPDATE auth_keys SET revoked_at = now() \
+         WHERE key_hash = $1 AND revoked_at IS NULL RETURNING dispatcher_id",
     )
     .bind(hash)
     .fetch_all(&mut **tx)
-    .await?;
+    .await
+    .inspect_err(logged("auth_keys"))?;
+    let mut rows = owners.len() as u64;
+    for (table, sql) in [
+        (
+            "user_tokens",
+            "UPDATE user_tokens SET revoked_at = now() \
+             WHERE token_hash = $1 AND revoked_at IS NULL",
+        ),
+        (
+            "machines",
+            "UPDATE machines SET revoked_at = now() WHERE key_hash = $1 AND revoked_at IS NULL",
+        ),
+        // `users.key_hash` is NOT NULL: rotate it to a value no sha256 can equal.
+        (
+            "users",
+            "UPDATE users SET key_hash = 'revoked-' || gen_random_uuid()::text WHERE key_hash = $1",
+        ),
+    ] {
+        rows += sqlx::query(sql)
+            .bind(hash)
+            .execute(&mut **tx)
+            .await
+            .inspect_err(logged(table))?
+            .rows_affected();
+    }
+    let owners: Vec<uuid::Uuid> = owners.into_iter().flatten().collect();
+    if owners.is_empty() {
+        return Ok(Retired { rows, dispatchers: Vec::new() });
+    }
+    let dispatchers: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "UPDATE dispatchers SET revoked_at = now() \
+         WHERE id = ANY($1) AND revoked_at IS NULL RETURNING id",
+    )
+    .bind(&owners)
+    .fetch_all(&mut **tx)
+    .await
+    .inspect_err(logged("dispatchers"))?;
     rows += dispatchers.len() as u64;
-    Ok(Retired { rows, dispatchers })
+    Ok(Retired { rows, dispatchers: owners })
 }
 
 #[cfg(test)]

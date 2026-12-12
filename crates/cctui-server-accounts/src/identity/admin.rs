@@ -1198,6 +1198,12 @@ mod tests {
         .await
         .unwrap();
         let key_id = register(&pool, user_id, &hash, "dispatcher").await;
+        sqlx::query("UPDATE auth_keys SET dispatcher_id = $1 WHERE id = $2")
+            .bind(dispatcher_id)
+            .bind(key_id)
+            .execute(&pool)
+            .await
+            .unwrap();
 
         let (_, retired) = revoke_key_rows(&pool, user_id, key_id).await.unwrap();
         assert_eq!(retired.dispatchers, vec![dispatcher_id], "its live socket gets evicted");
