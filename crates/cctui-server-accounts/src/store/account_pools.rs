@@ -256,9 +256,7 @@ pub async fn usable_members(
     .await
 }
 
-/// Append a rebind to the session's history. Best-effort by contract: the
-/// caller has already moved the session, and losing the audit row must not
-/// turn a successful failover into a failure.
+/// Append a rebind to the session's history.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "record_rebind", session_id = %session_id, pool_id = ?pool_id))]
 pub async fn record_rebind(
     exec: impl PgExecutor<'_>,
