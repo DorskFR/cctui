@@ -711,6 +711,14 @@ impl AuthConfig {
         self.cache_put(hash.to_owned(), principal.into(), self.epoch.load(Ordering::SeqCst));
     }
 
+    /// Make `hash` resolve as the database refusing it: not found, revoked,
+    /// expired or disabled.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn seed_denial(&self, hash: &str) {
+        self.purge_local(&CachePurge::Key { key_hash: hash.to_owned() });
+        self.miss_put(hash, self.epoch.load(Ordering::SeqCst));
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn is_cached(&self, hash: &str) -> bool {
@@ -836,13 +844,43 @@ impl AuthConfig {
 
     /// The principal, and whether finding out reached the database.
     async fn principal_for(&self, token: &str, hash: &str) -> (Option<Principal>, bool) {
+        let (found, queried) = self.lookup(token, hash).await;
+        let principal = found.unwrap_or_else(|e| {
+            tracing::warn!("auth lookup failed: {e}");
+            // Only here is revocation state unknowable, so only here may an env
+            // admin token break the glass.
+            self.is_env_admin(hash).then(|| {
+                let ctx = AuthContext {
+                    user_id: Uuid::nil(),
+                    key_id: Uuid::nil(),
+                    machine_id: None,
+                    scopes: Scope::all().into_iter().collect(),
+                };
+                Principal { ctx, bound: None, kind: KeyKind::Human }
+            })
+        });
+        (principal, queried)
+    }
+
+    /// [`Self::validate_principal`] for an open socket's re-check: a lookup
+    /// error is returned rather than refused, and never breaks the glass.
+    pub async fn recheck(&self, token: &str) -> Result<Option<Principal>, sqlx::Error> {
+        self.lookup(token, &sha256_hex(token)).await.0
+    }
+
+    /// The principal or the lookup error, and whether finding out reached the database.
+    async fn lookup(
+        &self,
+        token: &str,
+        hash: &str,
+    ) -> (Result<Option<Principal>, sqlx::Error>, bool) {
         self.lookups.fetch_add(1, Ordering::Relaxed);
         if let Some(entry) = self.cache_entry(hash) {
-            return (Some(entry.principal), false);
+            return (Ok(Some(entry.principal)), false);
         }
         let env_admin = self.is_env_admin(hash);
         if !env_admin && (!token.starts_with(TOKEN_PREFIX) || self.missed(hash)) {
-            return (None, false);
+            return (Ok(None), false);
         }
 
         let epoch = self.epoch.load(Ordering::SeqCst);
@@ -851,34 +889,19 @@ impl AuthConfig {
         if matches!(resolved, Ok(None)) && env_admin {
             resolved = self.reseed_env_admin(hash).await;
         }
-        let principal = match resolved {
-            Ok(Some(lookup)) => {
+        let found = resolved.map(|resolved| {
+            if let Some(lookup) = resolved {
                 let principal = lookup.principal.clone();
                 self.cache_put(hash.to_owned(), lookup, epoch);
                 Some(principal)
-            }
-            Ok(None) => {
+            } else {
                 if !env_admin {
                     self.miss_put(hash, epoch);
                 }
                 None
             }
-            // Only here is revocation state unknowable, so only here may an env
-            // admin token break the glass.
-            Err(e) => {
-                tracing::warn!("auth lookup failed: {e}");
-                env_admin.then(|| {
-                    let ctx = AuthContext {
-                        user_id: Uuid::nil(),
-                        key_id: Uuid::nil(),
-                        machine_id: None,
-                        scopes: Scope::all().into_iter().collect(),
-                    };
-                    Principal { ctx, bound: None, kind: KeyKind::Human }
-                })
-            }
-        };
-        (principal, true)
+        });
+        (found, true)
     }
 
     /// An env admin token with no `auth_keys` row at all was never seeded (DB
@@ -1259,9 +1282,30 @@ pub fn token_preview(token: &str) -> String {
 pub const CREDENTIAL_LAPSED_CODE: u16 = 1008;
 pub const CREDENTIAL_LAPSED_REASON: &str = "credential revoked or changed";
 
+/// Where a socket's credential stands on a re-check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    Holds,
+    /// Definitely gone: not found, revoked, expired, disabled, or re-scoped.
+    Lapsed,
+    /// The lookup failed; ask again on the next tick.
+    Unknown,
+}
+
+impl Standing {
+    /// Holds when `resolved` is `admitted`, lapsed when it is anything else.
+    pub fn of<T: PartialEq, E>(resolved: Result<Option<T>, E>, admitted: &T) -> Self {
+        match resolved {
+            Ok(Some(now)) if now == *admitted => Self::Holds,
+            Ok(_) => Self::Lapsed,
+            Err(_) => Self::Unknown,
+        }
+    }
+}
+
 /// A check that the credential a socket authenticated with at upgrade still holds.
 pub trait CredentialCheck: Send + Sync + 'static {
-    fn holds(&self) -> impl std::future::Future<Output = bool> + Send;
+    fn standing(&self) -> impl std::future::Future<Output = Standing> + Send;
 }
 
 /// A key or cookie a socket was admitted with: it holds while it still resolves,
@@ -1282,11 +1326,10 @@ impl SocketCredential {
 }
 
 impl CredentialCheck for SocketCredential {
-    async fn holds(&self) -> bool {
-        self.auth
-            .validate_principal(&self.token)
-            .await
-            .is_some_and(|p| p.ctx.user_id == self.user_id && p.ctx.scopes == self.scopes)
+    async fn standing(&self) -> Standing {
+        let resolved = self.auth.recheck(&self.token).await;
+        let resolved = resolved.map(|p| p.map(|p| (p.ctx.user_id, p.ctx.scopes)));
+        Standing::of(resolved, &(self.user_id, self.scopes.clone()))
     }
 }
 
@@ -1296,6 +1339,8 @@ pub struct Keepalive<C> {
     ticks: tokio::time::Interval,
     credential: C,
     lapsed: tokio::sync::watch::Sender<bool>,
+    /// The last re-check failed to reach an answer, so the next failure is not logged.
+    unknown: bool,
 }
 
 impl<C: CredentialCheck> Keepalive<C> {
@@ -1306,7 +1351,7 @@ impl<C: CredentialCheck> Keepalive<C> {
         let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let (lapsed, rx) = tokio::sync::watch::channel(false);
-        (Self { ticks, credential, lapsed }, Lapse(rx))
+        (Self { ticks, credential, lapsed, unknown: false }, Lapse(rx))
     }
 
     /// The next tick. Cancel-safe, so it can sit in a `select!` beside the
@@ -1315,14 +1360,25 @@ impl<C: CredentialCheck> Keepalive<C> {
         self.ticks.tick().await;
     }
 
-    /// Check the credential. If it no longer holds, send the close frame, fire
-    /// the [`Lapse`] and return `true`: the writer must stop.
-    pub async fn close_if_lapsed<S>(&self, sink: &mut S) -> bool
+    /// Check the credential. If it definitely lapsed, send the close frame,
+    /// fire the [`Lapse`] and return `true`: the writer must stop. A check that
+    /// could not reach an answer keeps the socket, logged once per streak.
+    pub async fn close_if_lapsed<S>(&mut self, sink: &mut S) -> bool
     where
         S: futures_util::Sink<axum::extract::ws::Message> + Unpin,
     {
-        if self.credential.holds().await {
-            return false;
+        match self.credential.standing().await {
+            Standing::Holds => {
+                self.unknown = false;
+                return false;
+            }
+            Standing::Unknown => {
+                if !std::mem::replace(&mut self.unknown, true) {
+                    tracing::warn!("socket credential re-check failed; keeping the socket open");
+                }
+                return false;
+            }
+            Standing::Lapsed => {}
         }
         tracing::info!("closing a socket whose credential was revoked or changed");
         let _ = futures_util::SinkExt::send(sink, credential_lapsed_close()).await;
@@ -1358,8 +1414,8 @@ pub struct AlwaysHolds;
 
 #[cfg(any(test, feature = "test-support"))]
 impl CredentialCheck for AlwaysHolds {
-    async fn holds(&self) -> bool {
-        true
+    async fn standing(&self) -> Standing {
+        Standing::Holds
     }
 }
 
@@ -2547,22 +2603,43 @@ mod tests {
         let ctx = admin_ctx();
         cfg.seed_principal(&hash, human(ctx.clone()));
         let credential = SocketCredential::new(cfg.clone(), token.into(), &ctx);
-        assert!(credential.holds().await, "unchanged");
+        assert_eq!(credential.standing().await, Standing::Holds, "unchanged");
 
         let mut demoted = ctx.clone();
         demoted.scopes.remove(&Scope::Admin);
         cfg.seed_principal(&hash, human(demoted));
-        assert!(!credential.holds().await, "admin dropped");
+        assert_eq!(credential.standing().await, Standing::Lapsed, "admin dropped");
 
         let mut other = ctx.clone();
         other.user_id = Uuid::new_v4();
         cfg.seed_principal(&hash, human(other));
-        assert!(!credential.holds().await, "another user");
+        assert_eq!(credential.standing().await, Standing::Lapsed, "another user");
 
-        cfg.seed_principal(&hash, human(ctx));
-        assert!(credential.holds().await, "restored");
-        cfg.purge_local(&CachePurge::Key { key_hash: hash });
-        assert!(!credential.holds().await, "no longer resolves");
+        cfg.seed_principal(&hash, human(ctx.clone()));
+        assert_eq!(credential.standing().await, Standing::Holds, "restored");
+        cfg.purge_local(&CachePurge::Key { key_hash: hash.clone() });
+        assert_eq!(credential.standing().await, Standing::Unknown, "the database is down");
+
+        cfg.seed_denial(&hash);
+        assert_eq!(credential.standing().await, Standing::Lapsed, "refused");
+    }
+
+    #[test]
+    fn a_standing_tells_a_denial_from_a_lookup_error() {
+        assert_eq!(Standing::of(Ok::<_, ()>(Some(1)), &1), Standing::Holds);
+        assert_eq!(Standing::of(Ok::<_, ()>(Some(2)), &1), Standing::Lapsed);
+        assert_eq!(Standing::of(Ok::<Option<i32>, ()>(None), &1), Standing::Lapsed);
+        assert_eq!(Standing::of(Err::<Option<i32>, _>(()), &1), Standing::Unknown);
+    }
+
+    #[tokio::test]
+    async fn a_lookup_error_is_unknown_to_a_socket_and_still_refused_over_http() {
+        let pool = PgPool::connect_lazy("postgres://invalid").unwrap();
+        pool.close().await;
+        let cfg = AuthConfig::new(Vec::new(), pool);
+        assert!(cfg.recheck("cctui_u_any").await.is_err());
+        assert!(cfg.validate_principal("cctui_u_any").await.is_none());
+        assert!(matches!(cfg.recheck("not-ours").await, Ok(None)));
     }
 
     #[tokio::test(start_paused = true)]
@@ -2583,6 +2660,13 @@ mod tests {
         assert!(sent.try_recv().is_err(), "nothing sent while the key holds");
 
         cfg.purge_local(&CachePurge::Key { key_hash: sha256_hex(token) });
+        for _ in 0..3 {
+            keepalive.tick().await;
+            assert!(!keepalive.close_if_lapsed(&mut sink).await, "a lookup error keeps it");
+        }
+        assert!(sent.try_recv().is_err(), "nothing sent while the answer is unknown");
+
+        cfg.seed_denial(&sha256_hex(token));
         keepalive.tick().await;
         assert!(keepalive.close_if_lapsed(&mut sink).await);
         let Ok(axum::extract::ws::Message::Close(Some(frame))) = sent.try_recv() else {
@@ -2610,14 +2694,18 @@ mod tests {
         let (_, revoked) = seeded_key(&pool, &all, None).await;
         let ctx = cfg.validate(&revoked).await.expect("the key resolves");
         let credential = SocketCredential::new(cfg.clone(), revoked.clone(), &ctx);
-        assert!(credential.holds().await);
+        assert_eq!(credential.standing().await, Standing::Holds);
         sqlx::query("UPDATE auth_keys SET revoked_at = now() WHERE key_hash = $1")
             .bind(sha256_hex(&revoked))
             .execute(&pool)
             .await
             .unwrap();
         cfg.purge(&sha256_hex(&revoked));
-        assert!(!credential.holds().await, "a revoked key closes its socket");
+        assert_eq!(
+            credential.standing().await,
+            Standing::Lapsed,
+            "a revoked key closes its socket"
+        );
 
         let (uid, demoted) = seeded_key(&pool, &all, None).await;
         let ctx = cfg.validate(&demoted).await.expect("the key resolves");
@@ -2629,6 +2717,10 @@ mod tests {
             .unwrap();
         drop(conn);
         cfg.purge_all();
-        assert!(!credential.holds().await, "a demoted admin's socket closes");
+        assert_eq!(
+            credential.standing().await,
+            Standing::Lapsed,
+            "a demoted admin's socket closes"
+        );
     }
 }

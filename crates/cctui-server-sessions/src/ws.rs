@@ -2320,7 +2320,25 @@ mod tests {
         #[tokio::test(start_paused = true)]
         async fn a_revoked_keys_socket_is_closed_within_one_keepalive() {
             let socket = open(&ctx(&[Scope::Read])).await;
+            socket.auth.seed_denial(&sha256_hex(TOKEN));
+            closed_with_lapse(socket).await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_socket_survives_a_transient_database_error_on_recheck() {
+            let mut socket = open(&ctx(&[Scope::Read])).await;
             socket.auth.purge_local(&CachePurge::Key { key_hash: sha256_hex(TOKEN) });
+            tokio::time::sleep(TICK * 3 + TICK / 2).await;
+            assert!(!socket.writer.is_finished(), "the writer still runs");
+            assert!(!socket.reader.is_finished(), "the command loop still runs");
+            let mut pings = 0;
+            while let Ok(msg) = socket.sent.try_recv() {
+                assert!(!matches!(msg, Message::Close(_)), "no close frame");
+                pings += usize::from(matches!(msg, Message::Ping(_)));
+            }
+            assert_eq!(pings, 3, "pings go on through the failing re-checks");
+
+            socket.auth.seed_denial(&sha256_hex(TOKEN));
             closed_with_lapse(socket).await;
         }
 

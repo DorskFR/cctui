@@ -27,8 +27,8 @@ use uuid::Uuid;
 
 use crate::context::DispatchCore;
 use cctui_server_kernel::auth::{
-    AuthContext, CredentialCheck, Keepalive, Scope, machine_token, mint_secret, sha256_hex,
-    token_preview,
+    AuthContext, CredentialCheck, Keepalive, Scope, Standing, machine_token, mint_secret,
+    sha256_hex, token_preview,
 };
 use cctui_server_kernel::error::AppError;
 
@@ -388,9 +388,9 @@ pub(crate) struct DispatcherKey {
 }
 
 impl CredentialCheck for DispatcherKey {
-    async fn holds(&self) -> bool {
-        live_dispatcher(&self.pool, &self.key).await.ok().flatten()
-            == Some((self.dispatcher_id, self.user_id))
+    async fn standing(&self) -> Standing {
+        let resolved = live_dispatcher(&self.pool, &self.key).await;
+        Standing::of(resolved, &(self.dispatcher_id, self.user_id))
     }
 }
 

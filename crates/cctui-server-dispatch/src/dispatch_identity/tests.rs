@@ -335,7 +335,7 @@ async fn revoked_dispatcher_key_is_refused_on_register_and_socket() {
 
 #[tokio::test]
 async fn a_dispatcher_sockets_key_stops_holding_once_revoked() {
-    use cctui_server_kernel::auth::CredentialCheck;
+    use cctui_server_kernel::auth::{CredentialCheck, Standing};
     let name = "a_dispatcher_sockets_key_stops_holding_once_revoked";
     let Some(url) = cctui_server_kernel::test_support::db_url(name) else { return };
     let pool = PgPool::connect(&url).await.expect("connect test db");
@@ -350,12 +350,12 @@ async fn a_dispatcher_sockets_key_stops_holding_once_revoked() {
         dispatcher_id,
         user_id,
     };
-    assert!(key.holds().await, "a live key holds");
+    assert_eq!(key.standing().await, Standing::Holds, "a live key holds");
 
     sqlx::query("UPDATE auth_keys SET revoked_at = now() WHERE dispatcher_id = $1")
         .bind(dispatcher_id)
         .execute(&pool)
         .await
         .unwrap();
-    assert!(!key.holds().await, "a revoked key closes its socket");
+    assert_eq!(key.standing().await, Standing::Lapsed, "a revoked key closes its socket");
 }
