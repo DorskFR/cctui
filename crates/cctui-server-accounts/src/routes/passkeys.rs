@@ -579,16 +579,17 @@ pub async fn set_auto_prompt<S: KernelContext>(
 /// Called from logout so a passkey session leaves nothing
 /// behind; a token session is untouched (its key is the user's, not ours).
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "revoke_session_key"))]
-pub async fn revoke_session_key(pool: &PgPool, token: &str) {
+pub async fn revoke_session_key(pool: &PgPool, token: &str) -> Result<(), sqlx::Error> {
     let hash = auth::sha256_hex(token);
-    let _ = sqlx::query(
+    sqlx::query(
         "UPDATE auth_keys SET revoked_at = now() \
          WHERE key_hash = $1 AND kind = $2 AND revoked_at IS NULL",
     )
     .bind(&hash)
     .bind(SESSION_KIND)
     .execute(pool)
-    .await;
+    .await
+    .map(|_| ())
 }
 
 #[cfg(test)]

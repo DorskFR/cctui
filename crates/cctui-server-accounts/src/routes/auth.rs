@@ -51,19 +51,48 @@ pub async fn login<S: KernelContext>(
     ([(header::SET_COOKIE, cookie)], StatusCode::NO_CONTENT).into_response()
 }
 
-/// `POST /api/v1/auth/logout` — expire the auth cookie. Always succeeds; the
-/// cookie is the only browser-side state to clear.
+/// `POST /api/v1/auth/logout` — expire the auth cookie.
 ///
 /// A session opened with a passkey also holds a server-side key minted for that
 /// session alone, so logout revokes it too — otherwise signing out would leave a
 /// live credential behind. A token session is untouched: its key is the user's,
-/// and they did not ask us to throw it away.
+/// and they did not ask us to throw it away. The cookie is cleared either way;
+/// a failed revocation answers 500 so the browser does not report a clean
+/// sign-out.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "logout"))]
 pub async fn logout<S: KernelContext>(State(state): State<S>, headers: HeaderMap) -> Response {
+    let mut status = StatusCode::NO_CONTENT;
     if let Some(token) = auth::bearer_or_cookie(&headers) {
-        crate::routes::passkeys::revoke_session_key(state.pool(), &token).await;
+        if let Err(e) = crate::routes::passkeys::revoke_session_key(state.pool(), &token).await {
+            tracing::error!(error = %e, "logout could not revoke the passkey session key");
+            status = StatusCode::INTERNAL_SERVER_ERROR;
+        }
         state.auth_config().purge(&auth::sha256_hex(&token));
     }
     let cookie = auth::clear_auth_cookie(auth::request_is_https(&headers));
-    ([(header::SET_COOKIE, cookie)], StatusCode::NO_CONTENT).into_response()
+    ([(header::SET_COOKIE, cookie)], status).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cctui_server_kernel::test_support::{TestHost, unreachable_pool};
+
+    #[tokio::test]
+    async fn logout_answers_500_and_still_clears_the_cookie_when_revocation_fails() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, "cctui_auth=some-token".parse().unwrap());
+        let resp = logout(State(TestHost::new(unreachable_pool())), headers).await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let cookie = resp.headers()[header::SET_COOKIE].to_str().unwrap();
+        assert!(cookie.starts_with("cctui_auth=;"), "{cookie}");
+        assert!(cookie.contains("Max-Age=0"), "{cookie}");
+    }
+
+    #[tokio::test]
+    async fn logout_without_a_credential_clears_the_cookie_with_204() {
+        let resp = logout(State(TestHost::new(unreachable_pool())), HeaderMap::new()).await;
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        assert!(resp.headers()[header::SET_COOKIE].to_str().unwrap().contains("Max-Age=0"));
+    }
 }
