@@ -16,6 +16,7 @@ use crate::store::account_redirects::{self, AccountRedirect};
 use cctui_server_kernel::auth::AuthContext;
 use cctui_server_kernel::context::KernelContext;
 use cctui_server_kernel::error::err;
+use cctui_server_kernel::events::Actor;
 
 pub use cctui_proto::api::account_redirects::PutRedirectRequest;
 
@@ -93,6 +94,7 @@ pub async fn put_redirect<S: KernelContext>(
 
     let rule = account_redirects::upsert(
         state.pool(),
+        &Actor::User(ctx.user_id),
         account_redirects::NewRedirect {
             user_id: owner,
             from_account,
@@ -120,10 +122,12 @@ pub async fn delete_redirect<S: KernelContext>(
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, ApiErr> {
     let owner = if ctx.is_admin() { None } else { Some(ctx.user_id) };
-    let gone = account_redirects::delete(state.pool(), id, owner).await.map_err(|e| {
-        tracing::error!("deleting account redirect: {e}");
-        err(StatusCode::INTERNAL_SERVER_ERROR, "could not delete redirect")
-    })?;
+    let gone = account_redirects::delete(state.pool(), &Actor::User(ctx.user_id), id, owner)
+        .await
+        .map_err(|e| {
+            tracing::error!("deleting account redirect: {e}");
+            err(StatusCode::INTERNAL_SERVER_ERROR, "could not delete redirect")
+        })?;
     if gone { Ok(StatusCode::NO_CONTENT) } else { Err(err(StatusCode::NOT_FOUND, "no such rule")) }
 }
 

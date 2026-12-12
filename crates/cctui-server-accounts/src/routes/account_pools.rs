@@ -28,6 +28,7 @@ use crate::store::account_pools::{self, SessionRebind};
 use crate::store::usage_samples;
 use cctui_server_kernel::auth::AuthContext;
 use cctui_server_kernel::error::err;
+use cctui_server_kernel::events::Actor;
 
 pub use cctui_proto::api::account_pools::{
     AccountPoolView, CreatePoolRequest, PoolFamilyUsage, PoolUsageMember, PoolUsageView,
@@ -246,10 +247,14 @@ pub async fn create_pool<S: AccountsHost>(
 
     let pool = account_pools::create(
         state.kernel_pool(),
-        owner,
-        name,
-        strategy,
-        req.failover.unwrap_or(false),
+        &Actor::User(ctx.user_id),
+        account_pools::NewPool {
+            user_id: owner,
+            name,
+            strategy,
+            failover: req.failover.unwrap_or(false),
+            members: &accounts,
+        },
     )
     .await
     .map_err(|e| match &e {
@@ -260,10 +265,6 @@ pub async fn create_pool<S: AccountsHost>(
             tracing::error!("creating account pool: {e}");
             err(StatusCode::INTERNAL_SERVER_ERROR, "could not create pool")
         }
-    })?;
-    account_pools::set_members(state.kernel_pool(), pool.id, &accounts).await.map_err(|e| {
-        tracing::error!("setting pool members: {e}");
-        err(StatusCode::INTERNAL_SERVER_ERROR, "could not set pool members")
     })?;
     let members = account_pools::members(state.kernel_pool(), pool.id).await.unwrap_or_default();
     Ok((StatusCode::CREATED, Json(AccountPoolView { pool, members })))
@@ -296,22 +297,22 @@ pub async fn update_pool<S: AccountsHost>(
         })?
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "no such pool"))?;
 
-    if let Some(accounts) = req.accounts.as_deref() {
-        let accounts = dedup(accounts);
-        check_members(&state, existing.user_id, &accounts).await?;
-        account_pools::set_members(state.kernel_pool(), id, &accounts).await.map_err(|e| {
-            tracing::error!("setting pool members: {e}");
-            err(StatusCode::INTERNAL_SERVER_ERROR, "could not set pool members")
-        })?;
+    let accounts = req.accounts.as_deref().map(dedup);
+    if let Some(accounts) = &accounts {
+        check_members(&state, existing.user_id, accounts).await?;
     }
 
     let pool = account_pools::update(
         state.kernel_pool(),
+        &Actor::User(ctx.user_id),
         id,
         owner,
-        name,
-        req.strategy.as_deref(),
-        req.failover,
+        account_pools::PoolPatch {
+            name,
+            strategy: req.strategy.as_deref(),
+            failover: req.failover,
+            members: accounts.as_deref(),
+        },
     )
     .await
     .map_err(|e| match &e {
@@ -337,11 +338,17 @@ pub async fn delete_pool<S: AccountsHost>(
     Extension(ctx): Extension<AuthContext>,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, ApiErr> {
-    let gone =
-        account_pools::delete(state.kernel_pool(), id, ctx.owner_filter()).await.map_err(|e| {
-            tracing::error!("deleting account pool: {e}");
-            err(StatusCode::INTERNAL_SERVER_ERROR, "could not delete pool")
-        })?;
+    let gone = account_pools::delete(
+        state.kernel_pool(),
+        &Actor::User(ctx.user_id),
+        id,
+        ctx.owner_filter(),
+    )
+    .await
+    .map_err(|e| {
+        tracing::error!("deleting account pool: {e}");
+        err(StatusCode::INTERNAL_SERVER_ERROR, "could not delete pool")
+    })?;
     if gone { Ok(StatusCode::NO_CONTENT) } else { Err(err(StatusCode::NOT_FOUND, "no such pool")) }
 }
 

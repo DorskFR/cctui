@@ -559,7 +559,7 @@ async fn reset_rows(pool: &PgPool, provider: Uuid) -> Vec<ResetRow> {
     .expect("read limit resets")
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn a_limit_reset_is_recorded_pending_before_the_claim_and_completed_after() {
     let Some(pool) =
         shared_pool("a_limit_reset_is_recorded_pending_before_the_claim_and_completed_after").await
