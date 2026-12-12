@@ -334,6 +334,18 @@ mod fake_agent {
             self.on_request(id, &method, &params).await
         }
 
+        async fn authenticate_agy(&mut self, id: Value, params: &Value) {
+            let args: Vec<_> = std::env::args().skip(1).collect();
+            if *params == json!({ "methodId": "gemini-api-key" })
+                && args == ["acp", "--app-data-dir", "cctui-antigravity"]
+            {
+                self.script.0["authRequired"] = json!(false);
+                self.respond(id, json!({})).await;
+            } else {
+                self.respond_error(id, -32602, "Unexpected auth request or argv").await;
+            }
+        }
+
         async fn on_request(&mut self, id: Value, method: &str, params: &Value) -> bool {
             match method {
                 "initialize" => {
@@ -364,15 +376,7 @@ mod fake_agent {
                     self.respond(id, result).await;
                 }
                 "authenticate" if self.script.flag("agyKey") => {
-                    let args: Vec<_> = std::env::args().skip(1).collect();
-                    if *params == json!({ "methodId": "gemini-api-key" })
-                        && args == ["acp", "--app-data-dir", "cctui-antigravity"]
-                    {
-                        self.script.0["authRequired"] = json!(false);
-                        self.respond(id, json!({})).await;
-                    } else {
-                        self.respond_error(id, -32602, "Unexpected auth request or argv").await;
-                    }
+                    self.authenticate_agy(id, params).await;
                 }
                 "session/new" => {
                     if self.script.flag("authRequired") {
