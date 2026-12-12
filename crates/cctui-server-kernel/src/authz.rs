@@ -653,7 +653,12 @@ pub mod test_support {
         kind: KeyKind,
         cfg: crate::auth::AuthConfig,
     ) -> Router {
-        let route = axum::routing::any(|| async { "ok" })
+        let ok = || async { "ok" };
+        let route = axum::routing::get(ok)
+            .post(ok)
+            .put(ok)
+            .patch(ok)
+            .delete(ok)
             .route_layer(middleware::from_fn_with_state(Arc::new(policy), enforce_route));
         Router::new().route(path, route).layer(middleware::from_fn(
             move |mut req: Request, next: Next| {
