@@ -1528,6 +1528,26 @@ mod tests {
         ));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_command_to_a_connection_that_stopped_draining_gives_up_within_a_bound() {
+        let bus = bus();
+        let (machine, conn) = (Uuid::new_v4(), Uuid::new_v4());
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send(reply("s0")).unwrap();
+        bus.register_daemon(machine, conn, tx);
+        bus.bind_session_conn("s1", conn);
+
+        let sent = tokio::time::timeout(
+            std::time::Duration::from_mins(1),
+            bus.command_daemon_for_session(machine, "s1", reply("s1")),
+        )
+        .await
+        .expect("a send to a connection that never drains must not wait forever");
+        assert!(matches!(sent, Err(BusError::Timeout)), "{sent:?}");
+        assert_eq!(replied_to(&rx.try_recv().unwrap()), "s0");
+        assert!(rx.try_recv().is_err(), "the refused command was not queued behind the stall");
+    }
+
     #[tokio::test]
     async fn without_a_priority_lane_an_interrupt_keeps_the_ordinary_channel() {
         let bus = bus();

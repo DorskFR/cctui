@@ -435,6 +435,54 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), pump).await.unwrap().unwrap();
     }
 
+    struct StalledSocket;
+
+    impl futures_util::Sink<Message> for StalledSocket {
+        type Error = ();
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), ()>> {
+            std::task::Poll::Pending
+        }
+
+        fn start_send(self: std::pin::Pin<&mut Self>, _: Message) -> Result<(), ()> {
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), ()>> {
+            std::task::Poll::Pending
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), ()>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_pump_gives_up_on_a_socket_that_never_accepts_a_write() {
+        use cctui_proto::adapter::AdapterCommand;
+        let (tx, rx) = mpsc::channel(8);
+        let (_priority_tx, priority_rx) = mpsc::channel(8);
+        tx.try_send(command(AdapterCommand::Rename { local_id: "s1".into(), name: "a".into() }))
+            .unwrap();
+        let (keepalive, _) =
+            Keepalive::new(DAEMON_KEEPALIVE, cctui_server_kernel::auth::AlwaysHolds);
+        let pump = tokio::spawn(outbound_pump(StalledSocket, rx, priority_rx, keepalive));
+        tokio::time::timeout(DAEMON_READ_TIMEOUT * 2, pump)
+            .await
+            .expect("a write that never completes must end the connection")
+            .unwrap();
+        assert!(tx.is_closed(), "the stalled connection stops taking commands");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn half_open_peer_is_evicted() {
         let stream = futures_util::stream::pending::<Result<Message, axum::Error>>();
