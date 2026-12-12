@@ -74,7 +74,8 @@ class Auth {
 				const res = await apiFetch(`${apiBase()}/me`);
 				if (!isOutageStatus(res.status)) {
 					if (res.ok && !await bootCapabilities()) await refreshCapabilities();
-					this.isAuthed = res.ok;
+					if (res.ok) this.isAuthed = true;
+					else this.#signOut();
 					break;
 				}
 			} catch (e) {

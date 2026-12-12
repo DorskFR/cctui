@@ -167,3 +167,34 @@ describe('unconfirmed logout', () => {
 		expect(localStorage.getItem('cctui_logout_pending')).toBeNull();
 	});
 });
+
+describe('startup session check', () => {
+	it('a 401 at startup purges the query cache, its persisted copy and cctui storage', async () => {
+		apiFetch.mockImplementation(async () => new Response('', { status: 401 }));
+		localStorage.setItem('cctui_draft_a-session', 'previous account draft');
+		auth.isAuthed = false;
+		const { disk, client, off } = cacheOnDisk();
+		unhook = off;
+
+		await auth.init();
+
+		expect(auth.isAuthed).toBe(false);
+		expect(auth.checking).toBe(false);
+		expect(client.getQueryCache().getAll()).toEqual([]);
+		expect(localStorage.getItem('cctui_draft_a-session')).toBeNull();
+		await vi.waitFor(() => expect(disk.has(CACHE_KEY)).toBe(false));
+	});
+
+	it('keeps the cache when the startup check confirms the session', async () => {
+		apiFetch.mockImplementation(async () => Response.json({}));
+		auth.isAuthed = false;
+		const { disk, client, off } = cacheOnDisk();
+		unhook = off;
+
+		await auth.init();
+
+		expect(auth.isAuthed).toBe(true);
+		expect(client.getQueryData(['conversation', 'a-session'])).toEqual({ messages: ['secret'] });
+		expect(disk.has(CACHE_KEY)).toBe(true);
+	});
+});

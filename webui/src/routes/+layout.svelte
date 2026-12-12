@@ -152,6 +152,10 @@
 	// attachment records, whose session is archived or no longer in the
 	// restored list (plus, for attachments, anything long untouched).
 	function purgeStaleConversations() {
+		if (!auth.checking && !auth.isAuthed) {
+			void purgeQueryCache(queryClient, persister);
+			return;
+		}
 		const live = queryClient.getQueryData<SessionListResponse>(qk.sessions(false));
 		void attachmentStore.sweep(live?.sessions ?? null);
 		if (!live) return;
