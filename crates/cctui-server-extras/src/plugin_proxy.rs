@@ -152,6 +152,20 @@ pub fn upstream_url(base: &str, path: &str, query: Option<&str>) -> String {
     url
 }
 
+/// A transport error with its cause chain, without the URL: the URL carries the
+/// caller's query and any credentials in the configured base.
+fn transport_error(e: reqwest::Error) -> String {
+    let e = e.without_url();
+    let mut out = e.to_string();
+    let mut source = std::error::Error::source(&e);
+    while let Some(cause) = source {
+        out.push_str(": ");
+        out.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    out
+}
+
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "backend", user_id = %ctx.user_id, plugin_id = %id))]
 pub async fn backend<S: ExtrasContext>(
     State(state): State<S>,
@@ -221,7 +235,7 @@ pub async fn backend<S: ExtrasContext>(
     let upstream = match sent {
         Ok(r) => r,
         Err(e) => {
-            tracing::warn!(plugin = %id, "plugin backend unreachable: {e}");
+            tracing::warn!(plugin = %id, "plugin backend unreachable: {}", transport_error(e));
             return text(StatusCode::BAD_GATEWAY, "the plugin's backend did not answer");
         }
     };
@@ -269,9 +283,22 @@ async fn user_name(state: &impl ExtrasContext, ctx: &AuthContext) -> String {
 mod tests {
     use super::{
         PLUGIN_HEADER, SIG_HEADER, TS_HEADER, USER_ID_HEADER, USER_NAME_HEADER, canonical,
-        forwarded_headers, response_strip, sign, signed_path, strip, upstream_url,
+        forwarded_headers, response_strip, sign, signed_path, strip, transport_error, upstream_url,
     };
     use axum::http::header::{HeaderMap, HeaderValue};
+
+    #[tokio::test]
+    async fn an_unreachable_backend_is_logged_without_its_query_or_credentials() {
+        let url =
+            upstream_url("http://plugin-user:plugin-pass@127.0.0.1:1", "v1/x", Some("t=q-marker"));
+        let err = reqwest::Client::new().get(&url).send().await.unwrap_err();
+        assert!(err.to_string().contains("q-marker"), "the raw error carries the URL: {err}");
+        let logged = transport_error(err);
+        for leak in ["q-marker", "plugin-pass", "plugin-user"] {
+            assert!(!logged.contains(leak), "{leak} leaked into {logged:?}");
+        }
+        assert!(logged.contains("error sending request"), "{logged}");
+    }
 
     #[test]
     fn the_canonical_string_is_method_path_ts_user_joined_by_newlines() {
