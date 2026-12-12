@@ -113,18 +113,19 @@ async fn handle<S: SessionsContext>(
     }
     let mut outbound = tokio::spawn(outbound_pump(sink, rx, priority_rx, keepalive));
     let flusher = spawn_bump_flusher(&conn.bumps, conn.state.pool(), conn.state.bus());
-    tokio::select! {
-        () = conn.read_loop(&mut stream, &tx) => {}
-        _ = &mut outbound => {
+    let read = conn.read_loop(&mut stream, &tx);
+    match until_ended(read, &mut outbound, guard.evicted(), lapse.wait()).await {
+        Ended::Reader => {}
+        Ended::Outbound => {
             tracing::warn!(%machine_id, "daemon WS closed: its outbound socket stopped");
         }
-        () = guard.evicted() => {
+        Ended::Displaced => {
             tracing::warn!(
                 %machine_id,
                 "daemon WS displaced by a newer connection from the same machine",
             );
         }
-        () = lapse.wait() => {
+        Ended::Lapsed => {
             tracing::warn!(%machine_id, "daemon WS closed: its key was revoked or changed");
         }
     }
@@ -132,6 +133,28 @@ async fn handle<S: SessionsContext>(
     outbound.abort();
     flusher.abort();
     conn.bumps.flush_reviving(conn.state.pool(), conn.state.bus()).await;
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Ended {
+    Reader,
+    Outbound,
+    Displaced,
+    Lapsed,
+}
+
+async fn until_ended(
+    read: impl Future<Output = ()>,
+    outbound: &mut tokio::task::JoinHandle<()>,
+    displaced: impl Future<Output = ()>,
+    lapsed: impl Future<Output = ()>,
+) -> Ended {
+    tokio::select! {
+        () = read => Ended::Reader,
+        _ = outbound => Ended::Outbound,
+        () = displaced => Ended::Displaced,
+        () = lapsed => Ended::Lapsed,
+    }
 }
 
 /// One daemon WS connection.
@@ -478,5 +501,32 @@ mod tests {
         assert!(core.iter().any(|f| f == "files"));
         let set = FeatureSet::all().without(Feature::Rooms).without(Feature::Voice);
         assert_eq!(off_of(set), ["rooms", "voice"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_ends_when_its_socket_stops_taking_writes() {
+        use super::{DAEMON_KEEPALIVE, DAEMON_WRITE_TIMEOUT, Ended, outbound_pump, until_ended};
+        use axum::extract::ws::Message;
+        use std::future::pending;
+
+        let socket =
+            Box::pin(futures_util::sink::unfold((), |(), _: Message| pending::<Result<(), ()>>()));
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let (_priority_tx, priority_rx) = tokio::sync::mpsc::channel(4);
+        tx.try_send(DaemonFrameDown::Features { off: Vec::new() }).unwrap();
+        let (keepalive, _lapse) = cctui_server_kernel::auth::Keepalive::new(
+            DAEMON_KEEPALIVE,
+            cctui_server_kernel::auth::AlwaysHolds,
+        );
+        let mut outbound = tokio::spawn(outbound_pump(socket, rx, priority_rx, keepalive));
+
+        let ended = tokio::time::timeout(
+            DAEMON_WRITE_TIMEOUT * 2,
+            until_ended(pending(), &mut outbound, pending(), pending()),
+        )
+        .await
+        .expect("a connection whose socket stopped taking writes must end");
+        assert_eq!(ended, Ended::Outbound);
+        assert!(tx.is_closed(), "the bus can no longer queue on the dead connection");
     }
 }
