@@ -15,7 +15,8 @@
 //! secret is loaded and the endpoints refuse everything.
 
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{FromRequestParts, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use chrono::Utc;
@@ -76,6 +77,17 @@ fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<(), StatusCode>
     if constant_time_eq(bearer, secret) { Ok(()) } else { Err(StatusCode::UNAUTHORIZED) }
 }
 
+/// [`authenticate`] as an extractor, so it runs before the body is read.
+pub struct InternalAuth;
+
+impl FromRequestParts<AppState> for InternalAuth {
+    type Rejection = StatusCode;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, StatusCode> {
+        authenticate(state, &parts.headers).map(|()| Self)
+    }
+}
+
 fn daemon_response(response: DaemonResponse) -> RouteResponse {
     match response {
         DaemonResponse::StagedFiles(paths) => RouteResponse::StagedFiles { paths },
@@ -95,10 +107,10 @@ fn daemon_response(response: DaemonResponse) -> RouteResponse {
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "bus_route"))]
 pub async fn bus_route(
     State(state): State<AppState>,
+    _: InternalAuth,
     headers: HeaderMap,
     Json(request): Json<RouteRequest>,
 ) -> Result<Json<RouteResponse>, StatusCode> {
-    authenticate(&state, &headers)?;
     let held = if headers.contains_key(crate::bus::peer::PROBE_HEADER) {
         held_rows(&state, &request)
     } else {
@@ -228,10 +240,9 @@ async fn deliver_local(state: &AppState, request: RouteRequest) -> Result<RouteR
 /// first, so replay-on-subscribe works on any pod (§store sync).
 pub async fn bus_publish(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _: InternalAuth,
     Json(events): Json<Vec<WireBusEvent>>,
 ) -> Result<StatusCode, StatusCode> {
-    authenticate(&state, &headers)?;
     for event in events {
         if let WireBusEvent::Server { event } = &event {
             apply_server_event(&state, event).await;
@@ -247,10 +258,9 @@ pub async fn bus_publish(
 /// Local only, never re-broadcast.
 pub async fn auth_purge(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _: InternalAuth,
     Json(purge): Json<cctui_server_kernel::auth::CachePurge>,
 ) -> Result<StatusCode, StatusCode> {
-    authenticate(&state, &headers)?;
     state.auth_config.purge_local(&purge);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -259,11 +269,9 @@ pub async fn auth_purge(
 /// pod's mirror after it ended, was killed or archived on the sending pod.
 /// Local only, never re-broadcast.
 pub async fn guard_forget(
-    State(state): State<AppState>,
-    headers: HeaderMap,
+    _: InternalAuth,
     Json(forget): Json<cctui_server_sessions::guard_step::GuardForget>,
 ) -> Result<StatusCode, StatusCode> {
-    authenticate(&state, &headers)?;
     cctui_server_sessions::guard_step::forget_local(&forget.session_id);
     Ok(StatusCode::NO_CONTENT)
 }

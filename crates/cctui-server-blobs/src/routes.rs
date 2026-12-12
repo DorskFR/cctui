@@ -14,7 +14,8 @@
 //! knowing a hash is not by itself a capability across tenants.
 
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{FromRequestParts, Path, State};
+use axum::http::request::Parts;
 use axum::http::{StatusCode, header};
 use axum::response::Response;
 use cctui_proto::media::sniff_media_type;
@@ -33,7 +34,21 @@ pub fn is_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
-/// The machine key's user.
+/// Unlinked blobs a user may hold: bytes uploaded that nothing references yet.
+pub const MAX_UNLINKED_BLOB_BYTES_PER_USER: i64 = 1024 * 1024 * 1024;
+pub const MAX_UNLINKED_BLOBS_PER_USER: i64 = 1000;
+
+/// The machine key's user, resolved before the body is read.
+pub struct MachineUser(pub uuid::Uuid);
+
+impl<S: KernelContext> FromRequestParts<S> for MachineUser {
+    type Rejection = StatusCode;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, StatusCode> {
+        require_machine(state, &parts.headers).await.map(Self)
+    }
+}
+
 async fn require_machine<S: KernelContext>(
     state: &S,
     headers: &header::HeaderMap,
@@ -57,12 +72,10 @@ async fn require_machine<S: KernelContext>(
 )]
 pub async fn put_blob<S: KernelContext>(
     State(state): State<S>,
-    headers: header::HeaderMap,
+    MachineUser(user_id): MachineUser,
     Path(hash): Path<String>,
     body: Bytes,
 ) -> Result<StatusCode, StatusCode> {
-    let user_id = require_machine(&state, &headers).await?;
-
     if !is_sha256_hex(&hash) {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -71,6 +84,15 @@ pub async fn put_blob<S: KernelContext>(
     }
     if hex::encode(Sha256::digest(&body)) != hash {
         return Err(StatusCode::BAD_REQUEST);
+    }
+
+    match admits_upload(state.pool(), user_id, &hash, body.len()).await {
+        Ok(true) => {}
+        Ok(false) => return Err(StatusCode::TOO_MANY_REQUESTS),
+        Err(e) => {
+            tracing::error!("blob quota: {e}");
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
     }
 
     let media_type = sniff_media_type("", &body);
@@ -83,6 +105,31 @@ pub async fn put_blob<S: KernelContext>(
             Err(StatusCode::INTERNAL_SERVER_ERROR)
         }
     }
+}
+
+/// A hash already stored costs nothing new. Only blobs inside the sweep's grace
+/// period count: older unlinked ones are on their way out.
+async fn admits_upload(
+    pool: &sqlx::PgPool,
+    user_id: uuid::Uuid,
+    hash: &str,
+    len: usize,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar(concat!(
+        "SELECT EXISTS (SELECT 1 FROM daemon_blobs WHERE hash = $2) \
+           OR (count(*) < $3 AND COALESCE(sum(b.byte_len), 0) + $4 <= $5) \
+         FROM blob_uploaders u JOIN daemon_blobs b ON b.hash = u.hash \
+         WHERE u.user_id = $1 AND b.created_at > now() - make_interval(secs => $6) AND ",
+        crate::unreferenced_blob!(),
+    ))
+    .bind(user_id)
+    .bind(hash)
+    .bind(MAX_UNLINKED_BLOBS_PER_USER)
+    .bind(i64::try_from(len).unwrap_or(i64::MAX))
+    .bind(MAX_UNLINKED_BLOB_BYTES_PER_USER)
+    .bind(blob_store::UNLINKED_BLOB_GRACE.as_secs_f64())
+    .fetch_one(pool)
+    .await
 }
 
 pub use cctui_server_kernel::blobs_types::StoredBlob;
@@ -144,16 +191,14 @@ pub async fn store_blob_with(
     let byte_len = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
     let external = store.is_external();
     let mut tx = sqlx::Connection::begin(conn).await?;
-    let created = sqlx::query(STORE_SQL)
+    let created: bool = sqlx::query_scalar(STORE_SQL)
         .bind(&hash)
         .bind(media_type)
         .bind(byte_len)
         .bind(if external { &[][..] } else { bytes })
         .bind(external)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected()
-        == 1;
+        .fetch_one(&mut *tx)
+        .await?;
     if external {
         store.write_external(&hash, bytes).await?;
     }
@@ -161,12 +206,14 @@ pub async fn store_blob_with(
     Ok(StoredBlob { hash, created })
 }
 
-/// Inserts the row or, when it exists, locks it without rewriting it, so the
-/// external bytes are written under the same row lock that
-/// [`blob_store::delete_unreferenced_with`] takes before removing them.
+/// Inserts the row or, when it exists, locks it and restarts its sweep grace
+/// period, so the external bytes are written under the same row lock that
+/// [`blob_store::delete_unreferenced_with`] takes before removing them. Yields
+/// whether the row is new.
 const STORE_SQL: &str = "INSERT INTO daemon_blobs (hash, media_type, byte_len, bytes, file_stored) \
      VALUES ($1, $2, $3, $4, $5) \
-     ON CONFLICT (hash) DO UPDATE SET media_type = daemon_blobs.media_type WHERE FALSE";
+     ON CONFLICT (hash) DO UPDATE SET created_at = now() \
+     RETURNING xmax = 0";
 
 pub type SessionBlob = (Option<String>, Vec<u8>);
 
@@ -347,10 +394,9 @@ mod tests {
         let _guard = capture.install();
         let hash = "c".repeat(64);
         let state = TestHost::new(unreachable_pool());
-        let status =
-            put_blob(State(state), header::HeaderMap::new(), Path(hash.clone()), Bytes::new())
-                .await;
-        assert_eq!(status, Err(StatusCode::UNAUTHORIZED));
+        let user = MachineUser(uuid::Uuid::nil());
+        let status = put_blob(State(state), user, Path(hash.clone()), Bytes::new()).await;
+        assert_eq!(status, Err(StatusCode::BAD_REQUEST), "the body does not hash to the path");
         let span = capture.find("put_blob").expect("span emitted");
         assert_eq!(span.target, "otel");
         assert_eq!(span.field("code.function.name"), Some("put_blob"));
@@ -496,7 +542,11 @@ mod tests {
 
     async fn uploader(pool: &sqlx::PgPool) -> Uploader {
         let (user, machine) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
-        let token = format!("blob-quota-{}", uuid::Uuid::new_v4());
+        let token = format!(
+            "{}blob-quota-{}",
+            cctui_server_kernel::auth::TOKEN_PREFIX,
+            uuid::Uuid::new_v4()
+        );
         sqlx::query("INSERT INTO users (id, name, key_hash) VALUES ($1, $2, $3)")
             .bind(user)
             .bind(format!("blob-quota-{user}"))
@@ -521,11 +571,16 @@ mod tests {
         use cctui_server_kernel::test_support::TestHost;
         let bytes = format!("blob-quota-upload-{}", uuid::Uuid::new_v4()).into_bytes();
         let hash = hex::encode(Sha256::digest(&bytes));
-        let mut headers = header::HeaderMap::new();
-        headers.insert(header::AUTHORIZATION, format!("Bearer {}", who.token).parse().unwrap());
-        let status =
-            put_blob(State(TestHost::new(pool.clone())), headers, Path(hash.clone()), bytes.into())
-                .await;
+        let state = TestHost::new(pool.clone());
+        let (mut parts, ()) = axum::http::Request::builder()
+            .header(header::AUTHORIZATION, format!("Bearer {}", who.token))
+            .body(())
+            .unwrap()
+            .into_parts();
+        let status = match MachineUser::from_request_parts(&mut parts, &state).await {
+            Ok(user) => put_blob(State(state), user, Path(hash.clone()), bytes.into()).await,
+            Err(refused) => Err(refused),
+        };
         (status, hash)
     }
 

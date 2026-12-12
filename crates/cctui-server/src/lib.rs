@@ -1348,6 +1348,13 @@ fn spawn_reaper_sweeps(state: &AppState) {
         |state| async move { notify::expiry::sweep(&state.pool).await },
     );
     spawn_sweep(state, "inbox_deliver", |state| async move { inbox::deliver::sweep(&state).await });
+    spawn_periodic("blob_gc", blob_store::SWEEP_PERIOD, {
+        let pool = state.pool.clone();
+        move || {
+            let pool = pool.clone();
+            async move { blob_store::sweep(&pool).await }
+        }
+    });
     spawn_sweep(
         state,
         "inbox_schedule",

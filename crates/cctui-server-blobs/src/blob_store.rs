@@ -234,14 +234,49 @@ pub async fn delete_unreferenced_with(pool: &sqlx::PgPool, store: &BlobStore, ha
     }
 }
 
-#[expect(clippy::unused_async, reason = "phase-1 stub")]
+/// How long an uploaded blob may stay unreferenced before the sweep collects
+/// it: the daemon links what it uploads within seconds.
+pub const UNLINKED_BLOB_GRACE: std::time::Duration = std::time::Duration::from_hours(24);
+
+pub const SWEEP_PERIOD: std::time::Duration = std::time::Duration::from_mins(10);
+const SWEEP_BATCH: i64 = 100;
+
+pub async fn sweep(pool: &sqlx::PgPool) {
+    let result = match current() {
+        Ok(store) => sweep_unreferenced_with(pool, store, UNLINKED_BLOB_GRACE).await,
+        Err(e) => Err(e),
+    };
+    match result {
+        Ok(0) => {}
+        Ok(collected) => tracing::info!(collected, "unreferenced blobs collected"),
+        Err(e) => tracing::warn!("blob sweep: {e}"),
+    }
+}
+
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "sweep_unreferenced"))]
 pub async fn sweep_unreferenced_with(
     pool: &sqlx::PgPool,
     store: &BlobStore,
     grace: std::time::Duration,
 ) -> sqlx::Result<u64> {
-    let _ = (pool, store, grace);
-    Ok(0)
+    let grace = grace.as_secs_f64();
+    let stale: Vec<String> = sqlx::query_scalar(concat!(
+        "SELECT b.hash FROM daemon_blobs b \
+         WHERE b.created_at < now() - make_interval(secs => $1) AND ",
+        crate::unreferenced_blob!(),
+        " ORDER BY b.created_at LIMIT $2",
+    ))
+    .bind(grace)
+    .bind(SWEEP_BATCH)
+    .fetch_all(pool)
+    .await?;
+    let mut collected = 0;
+    for hash in stale {
+        if collect(pool, store, &hash, Some(grace)).await? {
+            collected += 1;
+        }
+    }
+    Ok(collected)
 }
 
 /// Every table that points at a `daemon_blobs` row.
@@ -262,12 +297,26 @@ async fn collect_unreferenced(
     store: &BlobStore,
     hash: &str,
 ) -> sqlx::Result<bool> {
+    collect(pool, store, hash, None).await
+}
+
+/// With `older_than`, the age is checked on the locked row, so a re-upload
+/// that restarted its grace period while the sweep waited keeps it.
+async fn collect(
+    pool: &sqlx::PgPool,
+    store: &BlobStore,
+    hash: &str,
+    older_than: Option<f64>,
+) -> sqlx::Result<bool> {
     let mut tx = pool.begin().await?;
-    let row: Option<bool> =
-        sqlx::query_scalar("SELECT file_stored FROM daemon_blobs WHERE hash = $1 FOR UPDATE")
-            .bind(hash)
-            .fetch_optional(&mut *tx)
-            .await?;
+    let row: Option<bool> = sqlx::query_scalar(
+        "SELECT file_stored FROM daemon_blobs WHERE hash = $1 \
+         AND ($2::float8 IS NULL OR created_at < now() - make_interval(secs => $2)) FOR UPDATE",
+    )
+    .bind(hash)
+    .bind(older_than)
+    .fetch_optional(&mut *tx)
+    .await?;
     let Some(file_stored) = row else { return Ok(false) };
     let referenced: bool =
         sqlx::query_scalar(REFERENCED_SQL).bind(hash).fetch_one(&mut *tx).await?;
@@ -579,6 +628,72 @@ mod tests {
                 .await
                 .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn uploading_an_old_unlinked_blob_again_restarts_its_grace_period() {
+        let Some(pool) = gc_pool("blob_sweep_reupload").await else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let store_ = BlobStore::File(dir.path().to_owned());
+        let hash = store(&pool, &store_, "uploaded again").await;
+        sqlx::query(
+            "UPDATE daemon_blobs SET created_at = now() - interval '2 days' WHERE hash = $1",
+        )
+        .bind(&hash)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let bytes = tokio::fs::read(dir.path().join(&hash)).await.unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        let again = crate::routes::store_blob_with(&mut conn, &store_, &bytes, None).await.unwrap();
+        drop(conn);
+        assert!(!again.created, "the second store finds the row");
+
+        sweep_unreferenced_with(&pool, &store_, std::time::Duration::from_hours(1)).await.unwrap();
+        let kept = row_exists(&pool, &hash).await;
+        sqlx::query("DELETE FROM daemon_blobs WHERE hash = $1")
+            .bind(&hash)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(kept, "the re-upload restarted the grace period");
+        assert!(dir.path().join(&hash).exists());
+    }
+
+    #[tokio::test]
+    async fn a_stale_candidate_uploaded_again_while_the_sweep_waits_is_kept() {
+        let Some(pool) = gc_pool("blob_sweep_races_reupload").await else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let store_ = BlobStore::File(dir.path().to_owned());
+        let hash = store(&pool, &store_, "raced").await;
+        sqlx::query(
+            "UPDATE daemon_blobs SET created_at = now() - interval '2 days' WHERE hash = $1",
+        )
+        .bind(&hash)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let bytes = tokio::fs::read(dir.path().join(&hash)).await.unwrap();
+
+        let mut tx = pool.begin().await.unwrap();
+        crate::routes::store_blob_with(&mut tx, &store_, &bytes, None).await.unwrap();
+        let gc = tokio::spawn({
+            let (pool, root, hash) = (pool.clone(), dir.path().to_owned(), hash.clone());
+            async move { collect(&pool, &BlobStore::File(root), &hash, Some(3600.0)).await.unwrap() }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!gc.is_finished(), "the collection waits for the storing transaction");
+        tx.commit().await.unwrap();
+
+        let collected = gc.await.unwrap();
+        let kept = row_exists(&pool, &hash).await;
+        sqlx::query("DELETE FROM daemon_blobs WHERE hash = $1")
+            .bind(&hash)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(!collected && kept, "the age is checked on the row the re-upload committed");
+        assert!(dir.path().join(&hash).exists());
     }
 
     #[tokio::test]
