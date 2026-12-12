@@ -199,7 +199,7 @@ async fn handle_message<S: SessionsContext>(
     let mut claimed = None;
     if let Some(turn_id) = turn_id {
         match crate::turn_dedupe::claim(state.pool(), &session_id, turn_id).await {
-            Ok(crate::turn_dedupe::Claim::Granted) => claimed = Some(turn_id),
+            Ok(crate::turn_dedupe::Claim::Granted { token }) => claimed = Some((turn_id, token)),
             Ok(crate::turn_dedupe::Claim::AlreadyDispatched { command_id }) => {
                 tracing::debug!(%session_id, %turn_id, "resend of an already dispatched turn");
                 ack_message(event_tx, session_id, client_msg_id, None, Some(command_id)).await;
@@ -228,12 +228,13 @@ async fn handle_message<S: SessionsContext>(
         }
         err.to_string()
     });
-    if let Some(turn_id) = claimed {
+    if let Some((turn_id, token)) = claimed {
         if err_reason.is_none() {
             let _ =
-                crate::turn_dedupe::confirm(state.pool(), &session_id, turn_id, command_id).await;
+                crate::turn_dedupe::confirm(state.pool(), &session_id, turn_id, token, command_id)
+                    .await;
         } else {
-            let _ = crate::turn_dedupe::release(state.pool(), &session_id, turn_id).await;
+            let _ = crate::turn_dedupe::release(state.pool(), &session_id, turn_id, token).await;
         }
     }
     ack_message(event_tx, session_id, client_msg_id, err_reason, Some(command_id)).await;

@@ -207,9 +207,9 @@ pub async fn send_now<S: SessionsContext>(
 ) -> ApiResult<StatusCode> {
     crate::routes::sessions::authorize_reply(&state, &ctx, &session_id).await?;
     let row = claim_one(state.pool(), &session_id, queue_id).await?.ok_or_else(not_pending)?;
-    let (turn_id, attempts) = (row.turn_id, row.attempts);
+    let held = row.held();
     let outcome = deliver(&state, row).await;
-    settle(state.pool(), turn_id, attempts, outcome)
+    settle(state.pool(), held, outcome)
         .await?
         .map_err(|e| AppError::new(StatusCode::SERVICE_UNAVAILABLE, e))?;
     Ok(StatusCode::ACCEPTED)

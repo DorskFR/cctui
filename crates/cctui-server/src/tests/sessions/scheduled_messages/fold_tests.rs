@@ -406,7 +406,8 @@ async fn send_now_claims_a_message_once_and_a_failed_send_keeps_its_turn_id() {
     assert_eq!(queue_state(&pool, id).await.0, "sending");
     assert!(claim_one(&pool, &sid, id).await.unwrap().is_none(), "leased");
 
-    let failed = settle(&pool, turn_id, 0, Outcome::RetryKept("no daemon".into())).await.unwrap();
+    let held = claims[0].held();
+    let failed = settle(&pool, held, Outcome::RetryKept("no daemon".into())).await.unwrap();
     assert_eq!(failed, Err("no daemon".to_owned()));
     let (st, attempts, err, batch): (String, i32, Option<String>, Option<Uuid>) = sqlx::query_as(
         "SELECT status, attempts, last_error, batch_id FROM inbox_events WHERE id = $1",
@@ -420,9 +421,13 @@ async fn send_now_claims_a_message_once_and_a_failed_send_keeps_its_turn_id() {
 
     let again = claim_one(&pool, &sid, id).await.unwrap().expect("claimable again");
     assert_eq!(again.turn_id, turn_id);
-    let dead = settle(&pool, turn_id, MAX_ATTEMPTS - 1, Outcome::RetryKept("offline".into()))
+    sqlx::query("UPDATE inbox_events SET attempts = $2 WHERE id = $1")
+        .bind(id)
+        .bind(MAX_ATTEMPTS - 1)
+        .execute(&pool)
         .await
         .unwrap();
+    let dead = settle(&pool, again.held(), Outcome::RetryKept("offline".into())).await.unwrap();
     assert!(dead.is_err());
     assert_eq!(queue_state(&pool, id).await.0, "dead");
 

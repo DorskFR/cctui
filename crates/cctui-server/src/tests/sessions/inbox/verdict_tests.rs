@@ -250,7 +250,7 @@ async fn a_refusal_that_beats_the_settle_still_sends_the_batch_back() {
     let Some(lane) = Fixture::seed("inbox_verdict_before_settle").await else { return };
     let pool = &lane.state.pool;
     let events = super::claim::claim_batch(pool, lane.lane).await.unwrap();
-    let batch = events[0].batch_id;
+    let batch = events[0].held();
     let reply = super::verdict::Reply { text: "hi".into(), ask_picks: None };
     let (command, sent) = super::verdict::dispatch(&lane.state, &lane.session, batch, reply).await;
     sent.unwrap();
@@ -258,7 +258,7 @@ async fn a_refusal_that_beats_the_settle_still_sends_the_batch_back() {
     lane.verdict_on(&lane.state, command, false).await;
     assert_eq!(lane.row().await.verdict.as_deref(), Some("refused"));
 
-    let retry = super::verdict::settle_sent(pool, batch, 0, &lane.session, command).await.unwrap();
+    let retry = super::verdict::settle_sent(pool, batch, &lane.session, command).await.unwrap();
     assert!(retry.is_some());
     let row = lane.row().await;
     assert_eq!(

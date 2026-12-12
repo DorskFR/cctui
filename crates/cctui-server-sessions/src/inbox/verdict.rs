@@ -9,6 +9,7 @@ use std::time::Duration;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use super::claim::Held;
 use crate::context::SessionsContext;
 use crate::outbox::Retry;
 
@@ -27,11 +28,12 @@ pub struct Reply {
 pub async fn dispatch<S: SessionsContext>(
     state: &S,
     session_id: &str,
-    batch_id: Uuid,
+    held: Held,
     reply: Reply,
 ) -> (Uuid, Result<(), crate::bus::BusError>) {
+    let Held { batch_id, .. } = held;
     let command_id = Uuid::new_v4();
-    if let Err(e) = stamp(state.pool(), batch_id, command_id).await {
+    if let Err(e) = stamp(state.pool(), held, command_id).await {
         tracing::warn!(%batch_id, %command_id, "inbox: stamping the command failed: {e}");
     }
     let env = state.resume_env_for_session(session_id).await;
@@ -58,12 +60,13 @@ pub async fn dispatch<S: SessionsContext>(
     (command_id, dispatch)
 }
 
-async fn stamp(pool: &PgPool, batch_id: Uuid, command_id: Uuid) -> sqlx::Result<()> {
+async fn stamp(pool: &PgPool, held: Held, command_id: Uuid) -> sqlx::Result<()> {
     sqlx::query(
-        "UPDATE inbox_events SET command_id = $2, delivery_verdict = NULL \
-         WHERE batch_id = $1 AND status = 'claimed'",
+        "UPDATE inbox_events SET command_id = $3, delivery_verdict = NULL \
+         WHERE batch_id = $1 AND status = 'claimed' AND claim_token = $2",
     )
-    .bind(batch_id)
+    .bind(held.batch_id)
+    .bind(held.token)
     .bind(command_id)
     .execute(pool)
     .await
@@ -74,27 +77,27 @@ async fn stamp(pool: &PgPool, batch_id: Uuid, command_id: Uuid) -> sqlx::Result<
 /// daemon already refused it: the batch went back to retry.
 pub async fn settle_sent(
     pool: &PgPool,
-    batch_id: Uuid,
-    attempts: i32,
+    held: Held,
     session_id: &str,
     command_id: Uuid,
 ) -> sqlx::Result<Option<Retry>> {
+    let batch_id = held.batch_id;
     let mut tx = pool.begin().await?;
     let verdicts: Vec<(Option<Uuid>, Option<String>)> = sqlx::query_as(
         "SELECT command_id, delivery_verdict FROM inbox_events \
-         WHERE batch_id = $1 AND status = 'claimed' FOR UPDATE",
+         WHERE batch_id = $1 AND status = 'claimed' AND claim_token = $2 FOR UPDATE",
     )
     .bind(batch_id)
+    .bind(held.token)
     .fetch_all(&mut *tx)
     .await?;
     let refused =
         verdicts.iter().any(|(cmd, v)| *cmd == Some(command_id) && v.as_deref() == Some("refused"));
     if refused {
-        let retry =
-            super::claim::record_ambiguous_failure(&mut *tx, batch_id, attempts, REFUSED).await?;
+        let retry = super::claim::record_ambiguous_failure(&mut *tx, held, REFUSED).await?;
         tx.commit().await?;
         release_turn(pool, session_id, batch_id, command_id).await;
-        return Ok(Some(retry));
+        return Ok(retry);
     }
     sqlx::query(
         "UPDATE inbox_events \
@@ -103,11 +106,12 @@ pub async fn settle_sent(
              delivery_verdict = CASE WHEN command_id = $3 AND delivery_verdict = 'confirmed' \
                                      THEN 'confirmed' ELSE 'awaiting' END, \
              command_id = $3 \
-         WHERE batch_id = $1 AND status = 'claimed'",
+         WHERE batch_id = $1 AND status = 'claimed' AND claim_token = $4",
     )
     .bind(batch_id)
     .bind(session_id)
     .bind(command_id)
+    .bind(held.token)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -166,8 +170,8 @@ async fn refuse(
     error: &str,
 ) -> sqlx::Result<Applied> {
     let mut tx = pool.begin().await?;
-    let rows: Vec<(Uuid, String, i32, String)> = sqlx::query_as(
-        "SELECT e.batch_id, e.status, e.attempts, l.session_id \
+    let rows: Vec<(Uuid, String, String)> = sqlx::query_as(
+        "SELECT e.batch_id, e.status, l.session_id \
          FROM inbox_events e JOIN inbox_lanes l ON l.id = e.lane_id \
          JOIN sessions s ON s.id = l.session_id \
          WHERE e.command_id = $1 AND s.machine_uuid = $2 AND e.batch_id IS NOT NULL \
@@ -178,10 +182,10 @@ async fn refuse(
     .bind(machine_id)
     .fetch_all(&mut *tx)
     .await?;
-    let Some((batch_id, _, _, session_id)) = rows.first().cloned() else {
+    let Some((batch_id, _, session_id)) = rows.first().cloned() else {
         return Ok(Applied::Unknown);
     };
-    if rows.iter().any(|(_, status, _, _)| status == "claimed") {
+    if rows.iter().any(|(_, status, _)| status == "claimed") {
         sqlx::query(
             "UPDATE inbox_events SET delivery_verdict = 'refused' \
              WHERE command_id = $1 AND status = 'claimed'",
@@ -192,17 +196,20 @@ async fn refuse(
         tx.commit().await?;
         return Ok(Applied::RefusedInFlight);
     }
-    let attempts = rows.iter().map(|(_, _, a, _)| *a).max().unwrap_or_default();
+    let held = Held { batch_id, token: Uuid::new_v4() };
     sqlx::query(
         "UPDATE inbox_events \
          SET status = 'claimed', delivered_at = NULL, delivered_session_id = NULL, \
-             delivered_as = NULL, command_id = NULL, delivery_verdict = NULL \
+             delivered_as = NULL, command_id = NULL, delivery_verdict = NULL, claim_token = $2 \
          WHERE command_id = $1 AND status = 'delivered'",
     )
     .bind(command_id)
+    .bind(held.token)
     .execute(&mut *tx)
     .await?;
-    let retry = super::claim::record_ambiguous_failure(&mut *tx, batch_id, attempts, error).await?;
+    let Some(retry) = super::claim::record_ambiguous_failure(&mut *tx, held, error).await? else {
+        return Ok(Applied::Unknown);
+    };
     tx.commit().await?;
     release_turn(pool, &session_id, batch_id, command_id).await;
     Ok(Applied::Retried(retry))

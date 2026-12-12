@@ -225,6 +225,7 @@ fn scheduled_row(
         deliver_at: chrono::Utc::now(),
         session_status: Some("active".into()),
         session_tempo: None,
+        claim_token: Uuid::nil(),
     }
 }
 
@@ -239,6 +240,7 @@ fn inbox_event(f: &Fixture, batch: Uuid) -> cctui_server_sessions::inbox::claim:
         attempts: 0,
         batch_id: batch,
         created_at: chrono::Utc::now(),
+        claim_token: Uuid::nil(),
     }
 }
 

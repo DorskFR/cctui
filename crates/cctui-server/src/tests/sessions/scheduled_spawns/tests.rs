@@ -92,7 +92,9 @@ async fn claim(pool: &sqlx::PgPool, draft: &str) -> Vec<BatchEvent> {
         return Vec::new();
     }
     let events = cctui_server_sessions::inbox::claim::claim_batch(pool, lane).await.unwrap();
-    cctui_server_sessions::inbox::claim::release_lane(pool, lane).await.unwrap();
+    cctui_server_sessions::inbox::claim::release_lane(pool, lane, lanes[0].claim_token)
+        .await
+        .unwrap();
     events
 }
 

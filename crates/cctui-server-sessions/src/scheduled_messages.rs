@@ -101,12 +101,21 @@ pub struct ClaimedRow {
     pub deliver_at: DateTime<Utc>,
     pub session_status: Option<String>,
     pub session_tempo: Option<String>,
+    pub claim_token: uuid::Uuid,
+}
+
+impl ClaimedRow {
+    #[must_use]
+    pub const fn held(&self) -> claim::Held {
+        claim::Held { batch_id: self.turn_id, token: self.claim_token }
+    }
 }
 
 const CLAIMED_SQL: &str = "\
     SELECT e.id, substr(l.key, 9) AS session_id, e.body, e.sealed_body, \
            e.payload->'ask_picks' AS ask_picks, e.attempts, e.batch_id AS turn_id, e.user_id, \
-           e.not_before AS deliver_at, s.status AS session_status, s.tempo AS session_tempo \
+           e.not_before AS deliver_at, s.status AS session_status, s.tempo AS session_tempo, \
+           e.claim_token \
     FROM inbox_events e \
     JOIN inbox_lanes l ON l.id = e.lane_id \
     LEFT JOIN sessions s ON s.id = l.session_id \
@@ -116,15 +125,17 @@ const CLAIM_ONE_SQL: &str = "\
     WITH claimed AS ( \
         UPDATE inbox_events e \
         SET status = 'claimed', batch_id = COALESCE(e.batch_id, gen_random_uuid()), \
+            claim_token = gen_random_uuid(), \
             next_attempt_at = now() + $3::bigint * interval '1 second' \
         FROM inbox_lanes l \
         WHERE l.id = e.lane_id AND e.id = $1 AND l.key = 'session:' || $2::text \
           AND e.status = 'pending' AND e.payload->>'kind' = 'scheduled_message' \
         RETURNING e.id, l.session_id AS lane_session, e.body, e.sealed_body, e.payload, \
-                  e.attempts, e.batch_id, e.user_id, e.not_before) \
+                  e.attempts, e.batch_id, e.user_id, e.not_before, e.claim_token) \
     SELECT c.id, $2::text AS session_id, c.body, c.sealed_body, \
            c.payload->'ask_picks' AS ask_picks, c.attempts, c.batch_id AS turn_id, c.user_id, \
-           c.not_before AS deliver_at, s.status AS session_status, s.tempo AS session_tempo \
+           c.not_before AS deliver_at, s.status AS session_status, s.tempo AS session_tempo, \
+           c.claim_token \
     FROM claimed c LEFT JOIN sessions s ON s.id = c.lane_session";
 
 /// The scheduled message a lane worker just claimed, when it is the whole batch.
@@ -225,7 +236,7 @@ pub async fn deliver<S: SessionsContext>(state: &S, mut row: ClaimedRow) -> Outc
     let ask_picks = row.ask_picks.take().and_then(|v| serde_json::from_value(v).ok());
     let reply = crate::inbox::verdict::Reply { text, ask_picks };
     let (command_id, dispatch) =
-        crate::inbox::verdict::dispatch(state, &row.session_id, row.turn_id, reply).await;
+        crate::inbox::verdict::dispatch(state, &row.session_id, row.held(), reply).await;
     match dispatch {
         Ok(()) => {
             if let Err(e) = record_turn(state.pool(), &row).await {
@@ -254,40 +265,32 @@ async fn record_turn(pool: &sqlx::PgPool, row: &ClaimedRow) -> sqlx::Result<()> 
 /// Settle a send-now claim, which no lane worker holds.
 pub async fn settle(
     pool: &sqlx::PgPool,
-    turn_id: uuid::Uuid,
-    attempts: i32,
+    held: claim::Held,
     outcome: Outcome,
 ) -> sqlx::Result<Result<(), String>> {
+    let turn_id = held.batch_id;
     Ok(match outcome {
         Outcome::Delivered { session_id, delivered_as } => {
-            claim::mark_delivered(pool, turn_id, &session_id, delivered_as).await?;
+            claim::mark_delivered(pool, held, &session_id, delivered_as).await?;
             Ok(())
         }
         Outcome::Sent { session_id, command_id } => {
-            match crate::inbox::verdict::settle_sent(
-                pool,
-                turn_id,
-                attempts,
-                &session_id,
-                command_id,
-            )
-            .await?
-            {
+            match crate::inbox::verdict::settle_sent(pool, held, &session_id, command_id).await? {
                 None => Ok(()),
                 Some(_) => Err(crate::inbox::verdict::REFUSED.to_owned()),
             }
         }
         Outcome::Skip => {
-            claim::defer(pool, turn_id).await?;
+            claim::defer(pool, held).await?;
             Ok(())
         }
         Outcome::Dead(reason) => {
-            claim::mark_dead(pool, turn_id, attempts + 1, &reason).await?;
+            claim::mark_dead(pool, held, &reason).await?;
             Err(reason)
         }
         Outcome::Retry(err) | Outcome::RetryKept(err) => {
-            if let Retry::Dead { attempts } =
-                claim::record_ambiguous_failure(pool, turn_id, attempts, &err).await?
+            if let Some(Retry::Dead { attempts }) =
+                claim::record_ambiguous_failure(pool, held, &err).await?
             {
                 tracing::error!(%turn_id, attempts, "scheduled message dead-lettered: {err}");
             }

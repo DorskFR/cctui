@@ -22,6 +22,9 @@ pub const DAEMON_LIVENESS_CHECK: std::time::Duration = std::time::Duration::from
 /// How often the server pings a daemon and re-checks its key.
 pub const DAEMON_KEEPALIVE: Duration = Duration::from_secs(20);
 
+/// A socket write that has not completed by then ends the connection.
+pub const DAEMON_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub fn bearer_token(headers: &axum::http::HeaderMap) -> Option<String> {
     headers
         .get(axum::http::header::AUTHORIZATION)
@@ -146,26 +149,34 @@ pub async fn outbound_pump<S, C>(
                     continue;
                 };
                 let Ok(json) = serde_json::to_string(&frame) else { continue };
-                if sink.send(Message::Text(json.into())).await.is_err() {
+                if !write(&mut sink, Message::Text(json.into())).await {
                     break;
                 }
             }
             frame = rx.recv() => {
                 let Some(frame) = frame else { break };
                 let Ok(json) = serde_json::to_string(&frame) else { continue };
-                if sink.send(Message::Text(json.into())).await.is_err() {
+                if !write(&mut sink, Message::Text(json.into())).await {
                     break;
                 }
             }
             () = keepalive.tick() => {
                 if keepalive.close_if_lapsed(&mut sink).await
-                    || sink.send(Message::Ping(Vec::new().into())).await.is_err()
+                    || !write(&mut sink, Message::Ping(Vec::new().into())).await
                 {
                     break;
                 }
             }
         }
     }
+}
+
+async fn write<S: futures_util::Sink<Message> + Unpin>(sink: &mut S, msg: Message) -> bool {
+    let Ok(sent) = tokio::time::timeout(DAEMON_WRITE_TIMEOUT, sink.send(msg)).await else {
+        tracing::warn!("closing a daemon connection whose socket stopped taking writes");
+        return false;
+    };
+    sent.is_ok()
 }
 
 #[must_use]
@@ -433,6 +444,54 @@ mod tests {
         drop(tx);
         drop(priority_tx);
         tokio::time::timeout(Duration::from_secs(1), pump).await.unwrap().unwrap();
+    }
+
+    struct StalledSocket;
+
+    impl futures_util::Sink<Message> for StalledSocket {
+        type Error = ();
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), ()>> {
+            std::task::Poll::Pending
+        }
+
+        fn start_send(self: std::pin::Pin<&mut Self>, _: Message) -> Result<(), ()> {
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), ()>> {
+            std::task::Poll::Pending
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), ()>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_pump_gives_up_on_a_socket_that_never_accepts_a_write() {
+        use cctui_proto::adapter::AdapterCommand;
+        let (tx, rx) = mpsc::channel(8);
+        let (_priority_tx, priority_rx) = mpsc::channel(8);
+        tx.try_send(command(AdapterCommand::Rename { local_id: "s1".into(), name: "a".into() }))
+            .unwrap();
+        let (keepalive, _) =
+            Keepalive::new(DAEMON_KEEPALIVE, cctui_server_kernel::auth::AlwaysHolds);
+        let pump = tokio::spawn(outbound_pump(StalledSocket, rx, priority_rx, keepalive));
+        tokio::time::timeout(DAEMON_READ_TIMEOUT * 2, pump)
+            .await
+            .expect("a write that never completes must end the connection")
+            .unwrap();
+        assert!(tx.is_closed(), "the stalled connection stops taking commands");
     }
 
     #[tokio::test(start_paused = true)]

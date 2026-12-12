@@ -28,8 +28,9 @@ pub const CLAIM_TTL: Duration = Duration::from_hours(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Claim {
-    /// The caller owns this turn and must dispatch it, then confirm or release.
-    Granted,
+    /// The caller owns this turn and must dispatch it, then confirm or release
+    /// it with `token`.
+    Granted { token: Uuid },
     /// A previous attempt already reached the agent, under this command.
     AlreadyDispatched { command_id: Uuid },
     /// Another attempt is dispatching right now. Not an error and not a
@@ -39,16 +40,18 @@ pub enum Claim {
 
 /// Reserves `turn_id` for `session_id`.
 pub async fn claim(pool: &PgPool, session_id: &str, turn_id: Uuid) -> Result<Claim, sqlx::Error> {
+    let token = Uuid::new_v4();
     let inserted = sqlx::query(
-        "INSERT INTO dispatched_turns (session_id, turn_id) VALUES ($1, $2) \
+        "INSERT INTO dispatched_turns (session_id, turn_id, claim_token) VALUES ($1, $2, $3) \
          ON CONFLICT (session_id, turn_id) DO NOTHING",
     )
     .bind(session_id)
     .bind(turn_id)
+    .bind(token)
     .execute(pool)
     .await?;
     if inserted.rows_affected() == 1 {
-        return Ok(Claim::Granted);
+        return Ok(Claim::Granted { token });
     }
 
     let existing: Option<(Option<Uuid>, bool)> = sqlx::query_as(
@@ -73,17 +76,19 @@ pub async fn claim(pool: &PgPool, session_id: &str, turn_id: Uuid) -> Result<Cla
 /// Steals an abandoned claim. The `command_id IS NULL` guard is what makes the
 /// steal atomic: only one caller can win it.
 async fn take_over(pool: &PgPool, session_id: &str, turn_id: Uuid) -> Result<Claim, sqlx::Error> {
+    let token = Uuid::new_v4();
     let stolen = sqlx::query(
-        "UPDATE dispatched_turns SET claimed_at = now() \
+        "UPDATE dispatched_turns SET claimed_at = now(), claim_token = $4 \
          WHERE session_id = $1 AND turn_id = $2 AND command_id IS NULL \
            AND claimed_at < now() - $3::interval",
     )
     .bind(session_id)
     .bind(turn_id)
     .bind(IN_FLIGHT_TTL)
+    .bind(token)
     .execute(pool)
     .await?;
-    Ok(if stolen.rows_affected() == 1 { Claim::Granted } else { Claim::InFlight })
+    Ok(if stolen.rows_affected() == 1 { Claim::Granted { token } } else { Claim::InFlight })
 }
 
 /// Marks the claim as actually delivered, so later retries are deduped against
@@ -92,32 +97,40 @@ pub async fn confirm(
     pool: &PgPool,
     session_id: &str,
     turn_id: Uuid,
+    token: Uuid,
     command_id: Uuid,
-) -> Result<(), sqlx::Error> {
+) -> Result<u64, sqlx::Error> {
     sqlx::query(
-        "UPDATE dispatched_turns SET command_id = $3, claimed_at = now() \
-         WHERE session_id = $1 AND turn_id = $2",
+        "UPDATE dispatched_turns SET command_id = $4, claimed_at = now() \
+         WHERE session_id = $1 AND turn_id = $2 AND claim_token = $3",
     )
     .bind(session_id)
     .bind(turn_id)
+    .bind(token)
     .bind(command_id)
     .execute(pool)
     .await
-    .map(|_| ())
+    .map(|done| done.rows_affected())
 }
 
 /// Drops a claim whose dispatch was refused, so the client's retry is dispatched
 /// rather than acked as a duplicate of something that never ran.
-pub async fn release(pool: &PgPool, session_id: &str, turn_id: Uuid) -> Result<(), sqlx::Error> {
+pub async fn release(
+    pool: &PgPool,
+    session_id: &str,
+    turn_id: Uuid,
+    token: Uuid,
+) -> Result<u64, sqlx::Error> {
     sqlx::query(
         "DELETE FROM dispatched_turns \
-         WHERE session_id = $1 AND turn_id = $2 AND command_id IS NULL",
+         WHERE session_id = $1 AND turn_id = $2 AND claim_token = $3 AND command_id IS NULL",
     )
     .bind(session_id)
     .bind(turn_id)
+    .bind(token)
     .execute(pool)
     .await
-    .map(|_| ())
+    .map(|done| done.rows_affected())
 }
 
 /// Drops a confirmed claim whose command the daemon refused.
@@ -176,6 +189,13 @@ mod tests {
         id
     }
 
+    async fn granted(pool: &PgPool, session: &str, turn: Uuid) -> Uuid {
+        match claim(pool, session, turn).await.unwrap() {
+            Claim::Granted { token } => token,
+            other => panic!("expected the turn to be granted, got {other:?}"),
+        }
+    }
+
     async fn pool_for(name: &str) -> Option<PgPool> {
         let url = cctui_server_kernel::test_support::db_url(name)?;
         Some(
@@ -196,25 +216,21 @@ mod tests {
         let session = seed(&pool, name).await;
         let turn = Uuid::new_v4();
 
-        assert_eq!(claim(&pool, &session, turn).await.unwrap(), Claim::Granted);
+        let first = granted(&pool, &session, turn).await;
         // The daemon was offline: the attempt delivered nothing.
-        release(&pool, &session, turn).await.unwrap();
+        release(&pool, &session, turn, first).await.unwrap();
 
-        assert_eq!(
-            claim(&pool, &session, turn).await.unwrap(),
-            Claim::Granted,
-            "a refused turn must be dispatchable again"
-        );
+        let token = granted(&pool, &session, turn).await;
 
         let command = Uuid::new_v4();
-        confirm(&pool, &session, turn, command).await.unwrap();
+        confirm(&pool, &session, turn, token, command).await.unwrap();
         assert_eq!(
             claim(&pool, &session, turn).await.unwrap(),
             Claim::AlreadyDispatched { command_id: command },
             "once it really went out, a resend is a duplicate"
         );
         // A confirmed claim is not released by a late refusal of another attempt.
-        release(&pool, &session, turn).await.unwrap();
+        release(&pool, &session, turn, token).await.unwrap();
         assert_eq!(
             claim(&pool, &session, turn).await.unwrap(),
             Claim::AlreadyDispatched { command_id: command }
@@ -231,8 +247,8 @@ mod tests {
         let turn = Uuid::new_v4();
         let command = Uuid::new_v4();
 
-        assert_eq!(claim(&replica_a, &session, turn).await.unwrap(), Claim::Granted);
-        confirm(&replica_a, &session, turn, command).await.unwrap();
+        let token = granted(&replica_a, &session, turn).await;
+        confirm(&replica_a, &session, turn, token, command).await.unwrap();
 
         assert_eq!(
             claim(&replica_b, &session, turn).await.unwrap(),
@@ -252,8 +268,10 @@ mod tests {
 
         let (a, b) =
             tokio::join!(claim(&replica_a, &session, turn), claim(&replica_b, &session, turn));
-        let granted =
-            [a.unwrap(), b.unwrap()].into_iter().filter(|c| matches!(c, Claim::Granted)).count();
+        let granted = [a.unwrap(), b.unwrap()]
+            .into_iter()
+            .filter(|c| matches!(c, Claim::Granted { .. }))
+            .count();
         assert_eq!(granted, 1, "the loser must not dispatch its own copy");
     }
 
@@ -264,8 +282,8 @@ mod tests {
         let session = seed(&pool, name).await;
         let turn = Uuid::new_v4();
 
-        claim(&pool, &session, turn).await.unwrap();
-        confirm(&pool, &session, turn, Uuid::new_v4()).await.unwrap();
+        let token = granted(&pool, &session, turn).await;
+        confirm(&pool, &session, turn, token, Uuid::new_v4()).await.unwrap();
         sqlx::query(
             "UPDATE dispatched_turns SET claimed_at = now() - interval '2 days' \
              WHERE session_id = $1",
@@ -276,11 +294,82 @@ mod tests {
         .unwrap();
 
         sweep(&pool).await;
-        assert_eq!(
-            claim(&pool, &session, turn).await.unwrap(),
-            Claim::Granted,
+        assert!(
+            matches!(claim(&pool, &session, turn).await.unwrap(), Claim::Granted { .. }),
             "a swept turn is forgotten, not blocked"
         );
+    }
+
+    async fn abandon(pool: &PgPool, session: &str) {
+        sqlx::query(
+            "UPDATE dispatched_turns SET claimed_at = now() - interval '10 minutes' \
+             WHERE session_id = $1",
+        )
+        .bind(session)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn command_of(pool: &PgPool, session: &str, turn: Uuid) -> Option<Option<Uuid>> {
+        sqlx::query_scalar(
+            "SELECT command_id FROM dispatched_turns WHERE session_id = $1 AND turn_id = $2",
+        )
+        .bind(session)
+        .bind(turn)
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+    }
+
+    struct TakenOver {
+        session: String,
+        turn: Uuid,
+        stale: Uuid,
+        owner: Uuid,
+    }
+
+    /// Owner 1 claims, stalls past the in-flight TTL, and owner 2 takes over.
+    async fn taken_over(pool: &PgPool, name: &str) -> TakenOver {
+        let session = seed(pool, name).await;
+        let turn = Uuid::new_v4();
+        let stale = granted(pool, &session, turn).await;
+        abandon(pool, &session).await;
+        let owner = granted(pool, &session, turn).await;
+        assert_ne!(stale, owner, "each claim is its own generation");
+        TakenOver { session, turn, stale, owner }
+    }
+
+    #[tokio::test]
+    async fn a_stale_turn_owner_cannot_release_its_successors_claim() {
+        let name = "turn_dedupe_stale_release";
+        let Some(pool) = pool_for(name).await else { return };
+        let TakenOver { session, turn, stale, .. } = taken_over(&pool, name).await;
+
+        assert_eq!(release(&pool, &session, turn, stale).await.unwrap(), 0);
+        assert_eq!(command_of(&pool, &session, turn).await, Some(None), "owner 2's claim stays");
+        assert_eq!(
+            claim(&pool, &session, turn).await.unwrap(),
+            Claim::InFlight,
+            "a third attempt must not dispatch while owner 2 does"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stale_turn_owner_cannot_confirm_over_its_successors_claim() {
+        let name = "turn_dedupe_stale_confirm";
+        let Some(pool) = pool_for(name).await else { return };
+        let TakenOver { session, turn, stale, owner } = taken_over(&pool, name).await;
+
+        assert_eq!(confirm(&pool, &session, turn, stale, Uuid::new_v4()).await.unwrap(), 0);
+        assert_eq!(
+            command_of(&pool, &session, turn).await,
+            Some(None),
+            "a stale confirmation touches no row"
+        );
+        let owner_two = Uuid::new_v4();
+        confirm(&pool, &session, turn, owner, owner_two).await.unwrap();
+        assert_eq!(command_of(&pool, &session, turn).await, Some(Some(owner_two)));
     }
 
     /// A replica that died mid-dispatch must not wedge the turn forever.
@@ -291,7 +380,7 @@ mod tests {
         let session = seed(&pool, name).await;
         let turn = Uuid::new_v4();
 
-        assert_eq!(claim(&pool, &session, turn).await.unwrap(), Claim::Granted);
+        granted(&pool, &session, turn).await;
         assert_eq!(
             claim(&pool, &session, turn).await.unwrap(),
             Claim::InFlight,
@@ -307,9 +396,8 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(
-            claim(&pool, &session, turn).await.unwrap(),
-            Claim::Granted,
+        assert!(
+            matches!(claim(&pool, &session, turn).await.unwrap(), Claim::Granted { .. }),
             "an abandoned claim is reclaimed, not a permanent block"
         );
     }
