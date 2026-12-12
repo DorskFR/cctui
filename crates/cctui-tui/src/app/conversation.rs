@@ -1,6 +1,7 @@
 use super::action::Effect;
 use super::conversation_store::{ConversationStore, PageKind};
 use super::state::{App, ConversationLine, View};
+use super::toast::Level;
 
 pub enum ConversationAction {
     Loaded {
@@ -22,6 +23,10 @@ pub enum ConversationAction {
         session_id: String,
         kind: PageKind,
         claim: Option<u64>,
+    },
+    /// The socket dropped frames for this session.
+    Resync {
+        session_id: String,
     },
     ToggleLineCursor,
     MoveCursor {
@@ -77,8 +82,12 @@ pub fn reduce(app: &mut App, action: ConversationAction) -> Vec<Effect> {
             app.conversation_mut(&session_id).page_not_modified(kind, claim);
             Vec::new()
         }
+        ConversationAction::Resync { session_id } => resync(app, &session_id),
         ConversationAction::Failed { session_id, kind, claim } => {
             app.conversation_mut(&session_id).page_failed(kind, claim);
+            if kind == PageKind::Gap && app.subscribed.as_deref() == Some(session_id.as_str()) {
+                app.toast(Level::Warn, "missed conversation output could not be fetched");
+            }
             super::pins::page_failed(app);
             Vec::new()
         }
@@ -138,9 +147,25 @@ pub fn leave(app: &mut App) -> Vec<Effect> {
         .unwrap_or_default()
 }
 
+/// A closed conversation needs nothing: the next open fetches the newest page.
+fn resync(app: &mut App, session_id: &str) -> Vec<Effect> {
+    if app.subscribed.as_deref() != Some(session_id) {
+        return Vec::new();
+    }
+    let Some(page) = app.conversation_mut(session_id).begin_gap() else { return Vec::new() };
+    vec![Effect::LoadConversationPage {
+        session_id: session_id.to_owned(),
+        kind: PageKind::Gap,
+        claim: None,
+        page,
+        etag: None,
+    }]
+}
+
 pub fn reconnect(app: &mut App) -> Vec<Effect> {
     let Some(session_id) = app.subscribed.clone() else { return Vec::new() };
-    let page = app.conversation_mut(&session_id).gap_request();
+    let store = app.conversation_mut(&session_id);
+    let page = store.begin_gap().unwrap_or_else(|| store.gap_request());
     vec![
         Effect::Subscribe { session_id: session_id.clone() },
         Effect::LoadConversationPage {

@@ -103,6 +103,8 @@ pub struct ConversationStore {
     /// Minted per claim, so a reply identifies the request it answers and not
     /// merely the state the store was in when it was issued.
     next_claim: u64,
+    /// The gap refetch in flight, if any.
+    gap_outstanding: Option<PageRequest>,
     /// Value of the app's access counter when this store was last read or
     /// written: the eviction order.
     pub touched: u64,
@@ -230,6 +232,17 @@ impl ConversationStore {
     #[must_use]
     pub fn gap_request(&self) -> PageRequest {
         self.newest_seq().map_or_else(Self::latest_request, PageRequest::after)
+    }
+
+    /// Claims the gap refetch. `None` while one is already in flight, so a
+    /// burst of resyncs asks once.
+    pub fn begin_gap(&mut self) -> Option<PageRequest> {
+        if self.gap_outstanding.is_some() {
+            return None;
+        }
+        let page = self.gap_request();
+        self.gap_outstanding = Some(page);
+        Some(page)
     }
 
     /// Claims the older-page fetch, returning the window to ask for. `None`
@@ -361,6 +374,9 @@ impl ConversationStore {
             self.loading_older = false;
             self.older_claim = None;
         }
+        if matches!(kind, PageKind::Gap) {
+            self.gap_outstanding = None;
+        }
     }
 
     fn finish_page(&mut self, kind: PageKind, etag: Option<String>, has_more: bool) {
@@ -377,7 +393,10 @@ impl ConversationStore {
                 self.older_claim = None;
                 self.has_more_older = has_more;
             }
-            PageKind::Gap => self.loaded = true,
+            PageKind::Gap => {
+                self.loaded = true;
+                self.gap_outstanding = None;
+            }
         }
     }
 
