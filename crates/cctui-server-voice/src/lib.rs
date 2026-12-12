@@ -31,7 +31,7 @@ use tracing::Instrument;
 
 use crate::context::VoiceContext;
 use crate::speech::{SpeechClient, SpeechError, SttStream};
-use cctui_server_kernel::auth::{AuthContext, KeyKind};
+use cctui_server_kernel::auth::{AuthContext, Keepalive, KeyKind, SocketCredential};
 use cctui_server_kernel::bus::{VOICE_WATCH_REFRESH, VoiceEvent};
 pub use engine::{
     AudioStream, Block, Inbound, Outbound, Prefs, Signal, VoiceBackend, picked_language,
@@ -89,6 +89,7 @@ pub async fn voice_ws<S: VoiceContext>(
         state.auth_config().validate_principal(&token).await.ok_or(StatusCode::UNAUTHORIZED)?;
     principal_permitted(&principal.ctx, &principal.kind)?;
     let ctx = principal.ctx;
+    let credential = SocketCredential::new(state.auth_config().clone(), token, &ctx);
     let session_id = query.session.trim().to_owned();
     if session_id.is_empty() {
         return Err(StatusCode::BAD_REQUEST);
@@ -97,7 +98,9 @@ pub async fn voice_ws<S: VoiceContext>(
     state.authorize_reply(&ctx, &session_id).await.map_err(|_| StatusCode::FORBIDDEN)?;
     let language = query.language.as_deref().and_then(picked_language);
     let ws = ws.max_message_size(MAX_WS_MESSAGE_BYTES).max_frame_size(MAX_WS_MESSAGE_BYTES);
-    Ok(ws.on_upgrade(move |socket| handle_voice_ws(socket, state, ctx, session_id, language)))
+    Ok(ws.on_upgrade(move |socket| {
+        handle_voice_ws(socket, state, Admitted { ctx, credential }, session_id, language)
+    }))
 }
 
 /// Speech through the instance speech service, the session through the same
@@ -174,14 +177,18 @@ impl<S: VoiceContext> VoiceBackend for ServerBackend<S> {
     }
 }
 
+/// Who a voice socket was admitted as, and the credential its keepalive re-checks.
+struct Admitted {
+    ctx: AuthContext,
+    credential: SocketCredential,
+}
+
 fn spawn_writer(
     mut sink: futures_util::stream::SplitSink<WebSocket, Message>,
     mut rx: mpsc::Receiver<Outbound>,
+    mut keepalive: Keepalive<SocketCredential>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut keepalive = tokio::time::interval(KEEPALIVE);
-        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        keepalive.tick().await;
         loop {
             let msg = tokio::select! {
                 frame = rx.recv() => match frame {
@@ -192,7 +199,12 @@ fn spawn_writer(
                     },
                     None => break,
                 },
-                _ = keepalive.tick() => Message::Ping(Vec::new().into()),
+                () = keepalive.tick() => {
+                    if keepalive.close_if_lapsed(&mut sink).await {
+                        break;
+                    }
+                    Message::Ping(Vec::new().into())
+                }
             };
             if sink.send(msg).await.is_err() {
                 break;
@@ -202,7 +214,7 @@ fn spawn_writer(
 }
 
 async fn read_socket(
-    mut stream: futures_util::stream::SplitStream<WebSocket>,
+    mut stream: impl futures_util::Stream<Item = Result<Message, axum::Error>> + Unpin,
     inbound: mpsc::Sender<Inbound>,
 ) {
     let mut part_next = false;
@@ -334,19 +346,22 @@ async fn relay_signals<S: VoiceContext>(
     fields(
         code.function.name = "handle_voice_ws",
         session_id = %session_id,
-        user_id = %ctx.user_id,
+        user_id = %admitted.ctx.user_id,
     ),
 )]
 async fn handle_voice_ws<S: VoiceContext>(
     socket: WebSocket,
     state: S,
-    ctx: AuthContext,
+    admitted: Admitted,
     session_id: String,
     language: Option<String>,
 ) {
+    let Admitted { ctx, credential } = admitted;
     let (sink, stream) = socket.split();
+    let (keepalive, lapse) = Keepalive::new(KEEPALIVE, credential);
+    let stream = stream.take_until(Box::pin(lapse.wait()));
     let (out_tx, out_rx) = mpsc::channel::<Outbound>(256);
-    let writer = spawn_writer(sink, out_rx);
+    let writer = spawn_writer(sink, out_rx, keepalive);
 
     let client = match state.speech_client().await {
         Ok(c) => c,

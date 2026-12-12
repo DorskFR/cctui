@@ -27,7 +27,8 @@ use uuid::Uuid;
 
 use crate::context::DispatchCore;
 use cctui_server_kernel::auth::{
-    AuthContext, Scope, machine_token, mint_secret, sha256_hex, token_preview,
+    AuthContext, CredentialCheck, Keepalive, Scope, machine_token, mint_secret, sha256_hex,
+    token_preview,
 };
 use cctui_server_kernel::error::AppError;
 
@@ -368,9 +369,29 @@ pub async fn ws<C: DispatcherContext>(
     headers: HeaderMap,
 ) -> Result<response::Response, StatusCode> {
     let token = ws_credential(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
-    let (dispatcher_id, _user_id) =
+    let (dispatcher_id, user_id) =
         resolve_dispatcher_key(&state, &token).await.ok_or(StatusCode::UNAUTHORIZED)?;
-    Ok(ws.on_upgrade(move |socket| handle(socket, state, dispatcher_id)).into_response())
+    let key = DispatcherKey { pool: state.pool().clone(), key: token, dispatcher_id, user_id };
+    Ok(ws.on_upgrade(move |socket| handle(socket, state, key)).into_response())
+}
+
+/// How often the server pings a dispatcher and re-checks its key.
+const DISPATCHER_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// The key a dispatcher socket was admitted with: it holds while it still
+/// resolves to the same dispatcher and owner.
+pub(crate) struct DispatcherKey {
+    pub(crate) pool: sqlx::PgPool,
+    pub(crate) key: String,
+    pub(crate) dispatcher_id: Uuid,
+    pub(crate) user_id: Uuid,
+}
+
+impl CredentialCheck for DispatcherKey {
+    async fn holds(&self) -> bool {
+        live_dispatcher(&self.pool, &self.key).await.ok().flatten()
+            == Some((self.dispatcher_id, self.user_id))
+    }
 }
 
 /// The dispatcher key from `Authorization: Bearer`. Header only — a `?token=`
@@ -455,10 +476,13 @@ where
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(code.function.name = "handle", dispatcher_id = %dispatcher_id),
+    fields(code.function.name = "handle", dispatcher_id = %key.dispatcher_id),
 )]
-async fn handle(socket: WebSocket, state: impl DispatcherContext, dispatcher_id: Uuid) {
-    let (mut sink, mut stream) = socket.split();
+async fn handle(socket: WebSocket, state: impl DispatcherContext, key: DispatcherKey) {
+    let dispatcher_id = key.dispatcher_id;
+    let (mut sink, stream) = socket.split();
+    let (mut keepalive, lapse) = Keepalive::new(DISPATCHER_KEEPALIVE, key);
+    let mut stream = stream.take_until(Box::pin(lapse.wait()));
     let (tx, mut rx) = mpsc::channel::<DispatcherFrameDown>(64);
 
     // Newest connection wins (mirrors the daemon hub); registered with the
@@ -483,9 +507,6 @@ async fn handle(socket: WebSocket, state: impl DispatcherContext, dispatcher_id:
     // Outbound pump: forward DispatcherFrameDown frames + a periodic Ping so the
     // dispatcher always hears from us within its liveness window.
     let outbound = tokio::spawn(async move {
-        let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(20));
-        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        keepalive.tick().await;
         loop {
             tokio::select! {
                 frame = rx.recv() => {
@@ -495,8 +516,10 @@ async fn handle(socket: WebSocket, state: impl DispatcherContext, dispatcher_id:
                         break;
                     }
                 }
-                _ = keepalive.tick() => {
-                    if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
+                () = keepalive.tick() => {
+                    if keepalive.close_if_lapsed(&mut sink).await
+                        || sink.send(Message::Ping(Vec::new().into())).await.is_err()
+                    {
                         break;
                     }
                 }

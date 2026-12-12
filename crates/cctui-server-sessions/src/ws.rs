@@ -12,7 +12,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, mpsc};
 use tracing::Instrument;
 
-use crate::auth::AuthContext;
+use crate::auth::{AuthContext, CredentialCheck, Keepalive, SocketCredential};
 use crate::context::SessionsContext;
 use crate::routes::hidden_owners::{self, HiddenSet, SessionPlacement};
 
@@ -92,8 +92,9 @@ pub async fn tui_ws<S: SessionsContext>(
         return Err(StatusCode::FORBIDDEN);
     }
     let auth_ctx = principal.ctx;
+    let credential = SocketCredential::new(state.auth_config().clone(), token, &auth_ctx);
 
-    Ok(ws.on_upgrade(move |socket| handle_tui_ws(socket, state, auth_ctx)))
+    Ok(ws.on_upgrade(move |socket| handle_tui_ws(socket, state, auth_ctx, credential)))
 }
 
 pub use cctui_server_kernel::config::origin_permitted;
@@ -107,15 +108,18 @@ const TUI_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(20);
 /// only a write failure retires this task and releases its relays. The paired
 /// [`ServerEvent::Heartbeat`] carries the same tick to the browser, which cannot
 /// observe a `Ping`; it is written per-socket here rather than broadcast, so it
-/// reaches every client whether or not any daemon is online.
-fn spawn_send_task(
-    mut sink: futures_util::stream::SplitSink<WebSocket, Message>,
+/// reaches every client whether or not any daemon is online. Each tick also
+/// re-checks the socket's credential, and closes the socket once it lapsed.
+fn spawn_send_task<K, C>(
+    mut sink: K,
     mut rx: mpsc::Receiver<Frame>,
-) {
+    mut keepalive: Keepalive<C>,
+) -> tokio::task::JoinHandle<()>
+where
+    K: futures_util::Sink<Message> + Unpin + Send + 'static,
+    C: CredentialCheck,
+{
     tokio::spawn(async move {
-        let mut keepalive = tokio::time::interval(TUI_KEEPALIVE);
-        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        keepalive.tick().await;
         loop {
             tokio::select! {
                 frame = rx.recv() => {
@@ -124,8 +128,10 @@ fn spawn_send_task(
                         break;
                     }
                 }
-                _ = keepalive.tick() => {
-                    if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
+                () = keepalive.tick() => {
+                    if keepalive.close_if_lapsed(&mut sink).await
+                        || sink.send(Message::Ping(Vec::new().into())).await.is_err()
+                    {
                         break;
                     }
                     let beat = serde_json::to_string(&ServerEvent::Heartbeat {})
@@ -136,7 +142,7 @@ fn spawn_send_task(
                 }
             }
         }
-    });
+    })
 }
 
 #[must_use]
@@ -446,7 +452,7 @@ pub async fn sync_then_relay(
 
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 async fn run_tui_socket<S: SessionsContext>(
-    mut stream: futures_util::stream::SplitStream<WebSocket>,
+    mut stream: impl futures_util::Stream<Item = Result<Message, axum::Error>> + Unpin,
     state: S,
     ctx: AuthContext,
     event_tx: FrameTx,
@@ -1280,8 +1286,15 @@ pub async fn relay_server_frames(
     }
 }
 
-async fn handle_tui_ws<S: SessionsContext>(socket: WebSocket, state: S, ctx: AuthContext) {
+async fn handle_tui_ws<S: SessionsContext>(
+    socket: WebSocket,
+    state: S,
+    ctx: AuthContext,
+    credential: SocketCredential,
+) {
     let (sink, stream) = socket.split();
+    let (keepalive, lapse) = Keepalive::new(TUI_KEEPALIVE, credential);
+    let stream = stream.take_until(Box::pin(lapse.wait()));
     let (tx, rx) = mpsc::channel::<Frame>(256);
 
     let text_watches = TextWatches::default();
@@ -1306,7 +1319,7 @@ async fn handle_tui_ws<S: SessionsContext>(socket: WebSocket, state: S, ctx: Aut
     let replays = Replays { store: state.permission_store().clone(), requests };
     tokio::spawn(sync_then_relay(state.bus().subscribe_server(), filter, replays, tx.clone()));
 
-    spawn_send_task(sink, rx);
+    spawn_send_task(sink, rx, keepalive);
     run_tui_socket(stream, state, ctx, tx, replay_tx, text_watches, viewing).await;
 
     tracing::debug!("TUI WebSocket disconnected");
@@ -2226,5 +2239,116 @@ mod tests {
         assert_eq!(super::reply_content(spoken.to_owned(), false), spoken);
         assert_eq!(super::reply_content(spoken.to_owned(), true), spoken);
         assert!(!cctui_proto::injected::is_dictated_prompt(spoken));
+    }
+
+    mod credential {
+        use super::super::{Frame, spawn_send_task};
+        use crate::auth::{
+            AuthConfig, AuthContext, CREDENTIAL_LAPSED_CODE, CachePurge, Keepalive, KeyKind,
+            Principal, Scope, SocketCredential, sha256_hex,
+        };
+        use axum::extract::ws::Message;
+        use futures_util::StreamExt;
+        use std::time::Duration;
+        use tokio::sync::mpsc;
+        use uuid::Uuid;
+
+        const TICK: Duration = Duration::from_millis(50);
+        const TOKEN: &str = "cctui_u_browser";
+
+        struct Socket {
+            auth: AuthConfig,
+            frames: mpsc::Sender<Frame>,
+            sent: mpsc::UnboundedReceiver<Message>,
+            writer: tokio::task::JoinHandle<()>,
+            reader: tokio::task::JoinHandle<()>,
+        }
+
+        fn ctx(scopes: &[Scope]) -> AuthContext {
+            AuthContext {
+                user_id: Uuid::new_v4(),
+                key_id: Uuid::new_v4(),
+                machine_id: None,
+                scopes: scopes.iter().copied().collect(),
+            }
+        }
+
+        fn principal(ctx: AuthContext) -> Principal {
+            Principal { ctx, bound: None, kind: KeyKind::Human }
+        }
+
+        /// An admitted socket: its writer under the keepalive, and a reader
+        /// that, like the command loop, runs until the stream ends.
+        async fn open(admitted: &AuthContext) -> Socket {
+            let pool = sqlx::PgPool::connect_lazy("postgres://invalid").unwrap();
+            pool.close().await;
+            let auth = AuthConfig::new(Vec::new(), pool);
+            auth.seed_principal(&sha256_hex(TOKEN), principal(admitted.clone()));
+            let credential = SocketCredential::new(auth.clone(), TOKEN.into(), admitted);
+            let (keepalive, lapse) = Keepalive::new(TICK, credential);
+            let (tx, sent) = mpsc::unbounded_channel();
+            let sink = Box::pin(futures_util::sink::unfold(tx, |tx, msg| async move {
+                tx.send(msg).map_err(|_| ())?;
+                Ok::<_, ()>(tx)
+            }));
+            let (frames, rx) = mpsc::channel(8);
+            let writer = spawn_send_task(sink, rx, keepalive);
+            let inbound = futures_util::stream::pending::<Result<Message, axum::Error>>();
+            let mut inbound = inbound.take_until(Box::pin(lapse.wait()));
+            let reader = tokio::spawn(async move { while inbound.next().await.is_some() {} });
+            Socket { auth, frames, sent, writer, reader }
+        }
+
+        async fn closed_with_lapse(mut socket: Socket) {
+            tokio::time::timeout(TICK * 2, &mut socket.writer)
+                .await
+                .expect("the writer stops within one keepalive")
+                .unwrap();
+            tokio::time::timeout(TICK, &mut socket.reader)
+                .await
+                .expect("the command loop ends with the writer")
+                .unwrap();
+            let mut close = None;
+            while let Ok(msg) = socket.sent.try_recv() {
+                if let Message::Close(frame) = msg {
+                    close = frame;
+                }
+            }
+            assert_eq!(close.expect("a close frame was sent").code, CREDENTIAL_LAPSED_CODE);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_revoked_keys_socket_is_closed_within_one_keepalive() {
+            let socket = open(&ctx(&[Scope::Read])).await;
+            socket.auth.purge_local(&CachePurge::Key { key_hash: sha256_hex(TOKEN) });
+            closed_with_lapse(socket).await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_demoted_admins_socket_is_closed_on_the_next_keepalive() {
+            let admin = ctx(&[Scope::Read, Scope::Admin]);
+            let socket = open(&admin).await;
+            let mut demoted = admin;
+            demoted.scopes.remove(&Scope::Admin);
+            socket.auth.seed_principal(&sha256_hex(TOKEN), principal(demoted));
+            closed_with_lapse(socket).await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_still_valid_socket_stays_open_across_keepalives() {
+            let mut socket = open(&ctx(&[Scope::Read, Scope::Admin])).await;
+            tokio::time::sleep(TICK * 3 + TICK / 2).await;
+            assert!(!socket.writer.is_finished(), "the writer still runs");
+            assert!(!socket.reader.is_finished(), "the command loop still runs");
+            let mut pings = 0;
+            while let Ok(msg) = socket.sent.try_recv() {
+                assert!(!matches!(msg, Message::Close(_)), "no close frame");
+                pings += usize::from(matches!(msg, Message::Ping(_)));
+            }
+            assert_eq!(pings, 3, "one ping per keepalive");
+            socket.frames.send("{}".into()).await.unwrap();
+            tokio::time::sleep(TICK / 4).await;
+            assert!(matches!(socket.sent.try_recv(), Ok(Message::Text(_))), "frames still flow");
+        }
     }
 }
