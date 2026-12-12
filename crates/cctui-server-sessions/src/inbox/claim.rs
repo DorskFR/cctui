@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::outbox::{CLAIM_LEASE_SECS, Retry, retry_after_failure};
+use crate::outbox::{CLAIM_LEASE_SECS, MAX_ATTEMPTS, Retry, retry_after_failure};
 
 pub const MAX_BATCH: i64 = 20;
 
@@ -15,6 +15,7 @@ pub struct ClaimedLane {
     pub session_id: Option<String>,
     pub session_status: Option<String>,
     pub spawn_command_id: Option<Uuid>,
+    pub claim_token: Uuid,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
@@ -28,6 +29,22 @@ pub struct BatchEvent {
     pub attempts: i32,
     pub batch_id: Uuid,
     pub created_at: DateTime<Utc>,
+    pub claim_token: Uuid,
+}
+
+/// One claim of a batch: `batch_id` names the delivery, `token` this attempt
+/// at it. Settling needs both, so a stalled owner cannot settle its successor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Held {
+    pub batch_id: Uuid,
+    pub token: Uuid,
+}
+
+impl BatchEvent {
+    #[must_use]
+    pub const fn held(&self) -> Held {
+        Held { batch_id: self.batch_id, token: self.claim_token }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -59,12 +76,13 @@ const CLAIM_LANES_SQL: &str = "\
         ORDER BY l.claimed_until NULLS FIRST \
         LIMIT $1 \
         FOR UPDATE OF l SKIP LOCKED) \
-    UPDATE inbox_lanes l SET claimed_until = now() + $5::bigint * interval '1 second' \
+    UPDATE inbox_lanes l SET claimed_until = now() + $5::bigint * interval '1 second', \
+                             claim_token = gen_random_uuid() \
     FROM due \
     WHERE l.id = due.id AND (l.claimed_until IS NULL OR l.claimed_until < now()) \
     RETURNING l.id, l.user_id, l.key, l.preset_id, l.session_id, \
               (SELECT status FROM sessions WHERE id = l.session_id) AS session_status, \
-              l.spawn_command_id";
+              l.spawn_command_id, l.claim_token";
 
 pub async fn claim_lanes(
     pool: &PgPool,
@@ -99,11 +117,11 @@ const CLAIM_BATCH_SQL: &str = "\
         ORDER BY seq LIMIT $2 \
         FOR UPDATE SKIP LOCKED) \
     UPDATE inbox_events e \
-    SET status = 'claimed', batch_id = COALESCE(e.batch_id, $3), \
+    SET status = 'claimed', batch_id = COALESCE(e.batch_id, $3), claim_token = $5, \
         next_attempt_at = now() + $4::bigint * interval '1 second' \
     FROM pick WHERE e.id = pick.id \
     RETURNING e.seq, e.user_id, e.source, e.body, e.sealed_body, e.parent_session_id, \
-              e.attempts, e.batch_id, e.created_at";
+              e.attempts, e.batch_id, e.created_at, e.claim_token";
 
 pub async fn claim_batch(pool: &PgPool, lane_id: Uuid) -> sqlx::Result<Vec<BatchEvent>> {
     let mut events: Vec<BatchEvent> = sqlx::query_as(CLAIM_BATCH_SQL)
@@ -111,33 +129,39 @@ pub async fn claim_batch(pool: &PgPool, lane_id: Uuid) -> sqlx::Result<Vec<Batch
         .bind(MAX_BATCH)
         .bind(Uuid::new_v4())
         .bind(CLAIM_LEASE_SECS)
+        .bind(Uuid::new_v4())
         .fetch_all(pool)
         .await?;
     events.sort_by_key(|e| e.seq);
     Ok(events)
 }
 
-pub async fn release_lane(pool: &PgPool, lane_id: Uuid) -> sqlx::Result<()> {
-    sqlx::query("UPDATE inbox_lanes SET claimed_until = NULL WHERE id = $1")
-        .bind(lane_id)
-        .execute(pool)
-        .await
-        .map(|_| ())
+pub async fn release_lane(pool: &PgPool, lane_id: Uuid, token: Uuid) -> sqlx::Result<u64> {
+    sqlx::query(
+        "UPDATE inbox_lanes SET claimed_until = NULL, claim_token = NULL \
+         WHERE id = $1 AND claim_token = $2",
+    )
+    .bind(lane_id)
+    .bind(token)
+    .execute(pool)
+    .await
+    .map(|done| done.rows_affected())
 }
 
 pub async fn mark_delivered(
     pool: &PgPool,
-    batch_id: Uuid,
+    held: Held,
     session_id: &str,
     delivered_as: &str,
 ) -> sqlx::Result<u64> {
     sqlx::query(
         "UPDATE inbox_events \
-         SET status = 'delivered', delivered_at = now(), delivered_session_id = $2, \
-             delivered_as = $3, last_error = NULL \
-         WHERE batch_id = $1 AND status = 'claimed'",
+         SET status = 'delivered', delivered_at = now(), delivered_session_id = $3, \
+             delivered_as = $4, last_error = NULL \
+         WHERE batch_id = $1 AND status = 'claimed' AND claim_token = $2",
     )
-    .bind(batch_id)
+    .bind(held.batch_id)
+    .bind(held.token)
     .bind(session_id)
     .bind(delivered_as)
     .execute(pool)
@@ -145,89 +169,105 @@ pub async fn mark_delivered(
     .map(|done| done.rows_affected())
 }
 
-pub async fn defer(pool: &PgPool, batch_id: Uuid) -> sqlx::Result<()> {
+pub async fn defer(pool: &PgPool, held: Held) -> sqlx::Result<u64> {
     sqlx::query(
-        "UPDATE inbox_events SET status = 'pending', next_attempt_at = now() \
-         WHERE batch_id = $1 AND status = 'claimed'",
+        "UPDATE inbox_events SET status = 'pending', next_attempt_at = now(), claim_token = NULL \
+         WHERE batch_id = $1 AND status = 'claimed' AND claim_token = $2",
     )
-    .bind(batch_id)
+    .bind(held.batch_id)
+    .bind(held.token)
     .execute(pool)
     .await
-    .map(|_| ())
+    .map(|done| done.rows_affected())
 }
 
+/// Each event counts the attempt against its own budget.
 pub async fn mark_dead(
     pool: impl sqlx::PgExecutor<'_>,
-    batch_id: Uuid,
-    attempts: i32,
+    held: Held,
     reason: &str,
-) -> sqlx::Result<()> {
+) -> sqlx::Result<u64> {
     sqlx::query(
-        "UPDATE inbox_events SET status = 'dead', attempts = $2, last_error = $3 \
-         WHERE batch_id = $1 AND status = 'claimed'",
+        "UPDATE inbox_events SET status = 'dead', attempts = attempts + 1, last_error = $3 \
+         WHERE batch_id = $1 AND status = 'claimed' AND claim_token = $2",
     )
-    .bind(batch_id)
-    .bind(attempts)
+    .bind(held.batch_id)
+    .bind(held.token)
     .bind(reason)
     .execute(pool)
     .await
-    .map(|_| ())
+    .map(|done| done.rows_affected())
 }
 
 /// A retried batch is dissolved so newer events can join the next one.
-pub async fn record_failure(
-    pool: &PgPool,
-    batch_id: Uuid,
-    attempts: i32,
-    err: &str,
-) -> sqlx::Result<Retry> {
-    retry_batch(pool, batch_id, attempts, err, false).await
+/// `None` when the claim was no longer held.
+pub async fn record_failure(pool: &PgPool, held: Held, err: &str) -> sqlx::Result<Option<Retry>> {
+    retry_batch(pool, held, err, false).await
 }
 
 /// A batch whose delivery may have landed keeps its `batch_id`, so the next
 /// attempt can look the earlier one up before sending again.
 pub async fn record_ambiguous_failure(
     pool: impl sqlx::PgExecutor<'_>,
-    batch_id: Uuid,
-    attempts: i32,
+    held: Held,
     err: &str,
-) -> sqlx::Result<Retry> {
-    retry_batch(pool, batch_id, attempts, err, true).await
+) -> sqlx::Result<Option<Retry>> {
+    retry_batch(pool, held, err, true).await
 }
+
+/// Every event spends one of its own attempts: only those out of budget are
+/// dead-lettered. The survivors share one delay, set by the most-tried of them.
+const RETRY_BATCH_SQL: &str = "\
+    WITH live AS ( \
+        SELECT max(attempts) AS attempts FROM inbox_events \
+        WHERE batch_id = $1 AND status = 'claimed' AND claim_token = $2 \
+          AND attempts + 1 < $6) \
+    UPDATE inbox_events e \
+    SET attempts = e.attempts + 1, last_error = $3, \
+        status = CASE WHEN e.attempts + 1 >= $6 THEN 'dead' ELSE 'pending' END, \
+        batch_id = CASE WHEN $4 OR e.attempts + 1 >= $6 THEN e.batch_id END, \
+        claim_token = NULL, \
+        next_attempt_at = CASE WHEN e.attempts + 1 >= $6 THEN e.next_attempt_at \
+            ELSE now() + ($5::bigint[])[(SELECT attempts FROM live) + 1] \
+                         * interval '1 second' END \
+    WHERE e.batch_id = $1 AND e.status = 'claimed' AND e.claim_token = $2 \
+    RETURNING e.attempts, e.status = 'dead'";
 
 async fn retry_batch(
     pool: impl sqlx::PgExecutor<'_>,
-    batch_id: Uuid,
-    attempts: i32,
+    held: Held,
     err: &str,
     keep_batch: bool,
-) -> sqlx::Result<Retry> {
-    let retry = retry_after_failure(attempts);
-    match retry {
-        Retry::Dead { attempts } => mark_dead(pool, batch_id, attempts, err).await?,
-        Retry::After { attempts, secs } => {
-            sqlx::query(
-                "UPDATE inbox_events \
-                 SET status = 'pending', batch_id = CASE WHEN $5 THEN batch_id END, \
-                     attempts = $2, last_error = $3, \
-                     next_attempt_at = now() + $4::bigint * interval '1 second' \
-                 WHERE batch_id = $1 AND status = 'claimed'",
-            )
-            .bind(batch_id)
-            .bind(attempts)
-            .bind(err)
-            .bind(secs)
-            .bind(keep_batch)
-            .execute(pool)
-            .await?;
+) -> sqlx::Result<Option<Retry>> {
+    let delays: Vec<i64> = (0..MAX_ATTEMPTS - 1)
+        .map(|attempts| match retry_after_failure(attempts) {
+            Retry::After { secs, .. } => secs,
+            Retry::Dead { .. } => 0,
+        })
+        .collect();
+    let rows: Vec<(i32, bool)> = sqlx::query_as(RETRY_BATCH_SQL)
+        .bind(held.batch_id)
+        .bind(held.token)
+        .bind(err)
+        .bind(keep_batch)
+        .bind(&delays)
+        .bind(MAX_ATTEMPTS)
+        .fetch_all(pool)
+        .await?;
+    let most = |dead: bool| rows.iter().filter(|r| r.1 == dead).map(|r| r.0).max();
+    Ok(match (most(true), most(false)) {
+        (Some(attempts), _) => Some(Retry::Dead { attempts }),
+        (None, Some(attempts)) => {
+            let secs = usize::try_from(attempts - 1).ok().and_then(|i| delays.get(i)).copied();
+            Some(Retry::After { attempts, secs: secs.unwrap_or_default() })
         }
-    }
-    Ok(retry)
+        (None, None) => None,
+    })
 }
 
 pub async fn reclaim_stranded(pool: &PgPool) -> sqlx::Result<u64> {
     sqlx::query(
-        "UPDATE inbox_events SET status = 'pending' \
+        "UPDATE inbox_events SET status = 'pending', claim_token = NULL \
          WHERE status = 'claimed' AND next_attempt_at < now()",
     )
     .execute(pool)

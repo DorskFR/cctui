@@ -325,7 +325,7 @@ async fn a_preset_lane_without_a_session_is_claimable() {
     assert_eq!(claimed[0].preset_id, Some(preset_id));
     assert_eq!((claimed[0].user_id, claimed[0].session_id.clone()), (owner.user, None));
     assert_eq!(claimed[0].key, format!("preset:{preset_id}:ci"));
-    release_lane(&pool, lane_id).await.unwrap();
+    release_lane(&pool, lane_id, claimed[0].claim_token).await.unwrap();
 }
 
 fn spawning_lane(lane_id: Uuid, user: Uuid, command: Uuid) -> ClaimedLane {
@@ -337,6 +337,7 @@ fn spawning_lane(lane_id: Uuid, user: Uuid, command: Uuid) -> ClaimedLane {
         session_id: None,
         session_status: None,
         spawn_command_id: Some(command),
+        claim_token: Uuid::nil(),
     }
 }
 

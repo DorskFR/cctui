@@ -3,8 +3,8 @@ use uuid::Uuid;
 
 use super::Source;
 use super::claim::{
-    LaneFilter, claim_batch, claim_lanes, defer, mark_delivered, reclaim_stranded, record_failure,
-    release_lane,
+    BatchEvent, Held, LaneFilter, claim_batch, claim_lanes, defer, mark_delivered,
+    reclaim_stranded, record_failure, release_lane,
 };
 use super::store::{NewEvent, insert_event, session_lane};
 use super::store_tests::seed_session;
@@ -51,10 +51,8 @@ const fn only(lane: Uuid) -> LaneFilter {
 
 async fn claimable(pool: &PgPool, lane: Uuid) -> bool {
     let claimed = claim_lanes(pool, 10, only(lane)).await.unwrap();
-    if claimed.is_empty() {
-        return false;
-    }
-    release_lane(pool, lane).await.unwrap();
+    let Some(held) = claimed.first() else { return false };
+    assert_eq!(release_lane(pool, lane, held.claim_token).await.unwrap(), 1);
     true
 }
 
@@ -78,10 +76,10 @@ async fn two_concurrent_lane_claims_have_one_winner() {
     let (lane, _) = lane_with_events(&pool, "claim-race", &["one"]).await;
     let (a, b) =
         tokio::join!(claim_lanes(&pool, 10, only(lane)), claim_lanes(&pool, 10, only(lane)));
-    let won = a.unwrap().len() + b.unwrap().len();
-    assert_eq!(won, 1, "exactly one replica holds the lane");
+    let won: Vec<_> = a.unwrap().into_iter().chain(b.unwrap()).collect();
+    assert_eq!(won.len(), 1, "exactly one replica holds the lane");
     assert!(claim_lanes(&pool, 10, only(lane)).await.unwrap().is_empty(), "lease still held");
-    release_lane(&pool, lane).await.unwrap();
+    release_lane(&pool, lane, won[0].claim_token).await.unwrap();
     assert!(claimable(&pool, lane).await, "released lanes are claimable again");
 }
 
@@ -132,8 +130,9 @@ async fn a_queued_spawn_is_claimable_only_while_its_machine_is_reachable() {
     assert!(!claimable(&pool, lane).await, "offline machine");
 
     let woke = LaneFilter { lane: Some(lane), machine: Some(machine) };
-    assert_eq!(claim_lanes(&pool, 10, woke).await.unwrap().len(), 1, "daemon just connected");
-    release_lane(&pool, lane).await.unwrap();
+    let woken = claim_lanes(&pool, 10, woke).await.unwrap();
+    assert_eq!(woken.len(), 1, "daemon just connected");
+    release_lane(&pool, lane, woken[0].claim_token).await.unwrap();
     let other = LaneFilter { lane: Some(lane), machine: Some(Uuid::new_v4()) };
     assert!(claim_lanes(&pool, 10, other).await.unwrap().is_empty(), "another machine woke");
 
@@ -169,9 +168,9 @@ async fn three_due_events_batch_into_one_marked_turn() {
 async fn a_failing_batch_backs_off_then_dead_letters() {
     let Some(pool) = pool("inbox_retry_dead").await else { return };
     let (lane, _) = lane_with_events(&pool, "retry", &["flaky"]).await;
-    let batch = claim_batch(&pool, lane).await.unwrap()[0].batch_id;
-    let retry = record_failure(&pool, batch, 0, "daemon offline").await.unwrap();
-    assert!(matches!(retry, Retry::After { attempts: 1, .. }), "{retry:?}");
+    let held = claim_batch(&pool, lane).await.unwrap()[0].held();
+    let retry = record_failure(&pool, held, "daemon offline").await.unwrap();
+    assert!(matches!(retry, Some(Retry::After { attempts: 1, .. })), "{retry:?}");
     assert_eq!(event_rows(&pool, lane).await, [("pending".to_owned(), 1, None)]);
     assert!(claim_batch(&pool, lane).await.unwrap().is_empty(), "backing off");
 
@@ -184,9 +183,8 @@ async fn a_failing_batch_backs_off_then_dead_letters() {
     .await
     .unwrap();
     let events = claim_batch(&pool, lane).await.unwrap();
-    let retry =
-        record_failure(&pool, events[0].batch_id, events[0].attempts, "daemon offline").await;
-    assert_eq!(retry.unwrap(), Retry::Dead { attempts: MAX_ATTEMPTS });
+    let retry = record_failure(&pool, events[0].held(), "daemon offline").await;
+    assert_eq!(retry.unwrap(), Some(Retry::Dead { attempts: MAX_ATTEMPTS }));
     let rows = event_rows(&pool, lane).await;
     assert_eq!((rows[0].0.as_str(), rows[0].1), ("dead", MAX_ATTEMPTS));
 }
@@ -311,16 +309,16 @@ async fn a_new_event_keeps_its_own_retry_budget_beside_an_exhausted_one() {
 
     let events = claim_batch(&pool, lane).await.unwrap();
     assert_eq!(events.len(), 2, "both due events are delivered together");
-    let batch = events[0].batch_id;
-    let attempts = events.iter().map(|e| e.attempts).max().unwrap_or_default();
+    let held = events[0].held();
+    assert!(events.iter().all(|e| e.held() == held), "one claim of one batch");
     let command = Uuid::new_v4();
     sqlx::query("UPDATE inbox_events SET command_id = $2 WHERE batch_id = $1")
-        .bind(batch)
+        .bind(held.batch_id)
         .bind(command)
         .execute(&pool)
         .await
         .unwrap();
-    let settled = settle_sent(&pool, batch, attempts, &session, command).await.unwrap();
+    let settled = settle_sent(&pool, held, &session, command).await.unwrap();
     assert_eq!(settled, None, "the reply was queued for the daemon");
 
     let refused = apply(&pool, machine, command, false, Some("session not running")).await;
@@ -333,19 +331,42 @@ async fn a_new_event_keeps_its_own_retry_budget_beside_an_exhausted_one() {
         ],
         "one transient refusal exhausts only the event that had used its budget"
     );
+    let kept: Vec<Option<Uuid>> =
+        event_rows(&pool, lane).await.into_iter().map(|(.., batch)| batch).collect();
+    assert_eq!(kept, [Some(held.batch_id); 2], "an ambiguous retry keeps the batch identity");
+}
+
+#[tokio::test]
+async fn a_retry_counts_against_each_events_own_budget() {
+    let Some(pool) = pool("inbox_retry_own_budget").await else { return };
+    let (lane, _) = lane_with_events(&pool, "retry-own-budget", &["old", "new"]).await;
+    age_attempts(&pool, lane, "old", MAX_ATTEMPTS - 1).await;
+    let events = claim_batch(&pool, lane).await.unwrap();
+    assert_eq!(events.len(), 2);
+    let retry = record_failure(&pool, events[0].held(), "daemon offline").await.unwrap();
+    assert_eq!(retry, Some(Retry::Dead { attempts: MAX_ATTEMPTS }), "the old event died");
+    assert_eq!(
+        by_body(&pool, lane).await,
+        [
+            ("old".to_owned(), "dead".to_owned(), MAX_ATTEMPTS),
+            ("new".to_owned(), "pending".to_owned(), 1),
+        ]
+    );
 }
 
 struct Overlap {
     lane: Uuid,
     session: String,
-    batch: Uuid,
+    stale_lane: Uuid,
+    stale: Held,
 }
 
 /// Owner 1 claims the lane and a batch, stalls past both leases, and owner 2
 /// takes the lane and the stranded batch over.
 async fn overlap(pool: &PgPool, name: &str) -> Overlap {
     let (lane, session) = lane_with_events(pool, name, &["a", "b"]).await;
-    assert_eq!(claim_lanes(pool, 10, only(lane)).await.unwrap().len(), 1, "owner 1");
+    let owner_one = claim_lanes(pool, 10, only(lane)).await.unwrap();
+    assert_eq!(owner_one.len(), 1, "owner 1");
     let first = claim_batch(pool, lane).await.unwrap();
     sqlx::query("UPDATE inbox_lanes SET claimed_until = now() - interval '1 second' WHERE id = $1")
         .bind(lane)
@@ -361,11 +382,19 @@ async fn overlap(pool: &PgPool, name: &str) -> Overlap {
     .await
     .unwrap();
     assert!(reclaim_stranded(pool).await.unwrap() >= 2);
-    assert_eq!(claim_lanes(pool, 10, only(lane)).await.unwrap().len(), 1, "owner 2");
+    let owner_two = claim_lanes(pool, 10, only(lane)).await.unwrap();
+    assert_eq!(owner_two.len(), 1, "owner 2");
+    assert_ne!(owner_one[0].claim_token, owner_two[0].claim_token, "a new lane generation");
     let second = claim_batch(pool, lane).await.unwrap();
     assert_eq!(second.len(), 2);
     assert!(second.iter().all(|e| e.batch_id == first[0].batch_id), "same logical batch");
-    Overlap { lane, session, batch: first[0].batch_id }
+    assert_ne!(second[0].claim_token, first[0].claim_token, "a new batch generation");
+    Overlap {
+        lane,
+        session,
+        stale_lane: owner_one[0].claim_token,
+        stale: BatchEvent::held(&first[0]),
+    }
 }
 
 async fn lease_held(pool: &PgPool, lane: Uuid) -> bool {
@@ -390,7 +419,7 @@ async fn still_claimed(pool: &PgPool, lane: Uuid) -> Vec<(String, i32, Option<Uu
 async fn a_stale_lane_owner_cannot_release_its_successors_lease() {
     let Some(pool) = pool("inbox_stale_release").await else { return };
     let o = overlap(&pool, "stale-release").await;
-    release_lane(&pool, o.lane).await.unwrap();
+    assert_eq!(release_lane(&pool, o.lane, o.stale_lane).await.unwrap(), 0);
     assert!(lease_held(&pool, o.lane).await, "owner 2 still holds the lane");
     assert!(
         claim_lanes(&pool, 10, only(o.lane)).await.unwrap().is_empty(),
@@ -402,7 +431,7 @@ async fn a_stale_lane_owner_cannot_release_its_successors_lease() {
 async fn a_stale_owner_cannot_mark_its_successors_batch_delivered() {
     let Some(pool) = pool("inbox_stale_delivered").await else { return };
     let o = overlap(&pool, "stale-delivered").await;
-    let rows = mark_delivered(&pool, o.batch, &o.session, "reply").await.unwrap();
+    let rows = mark_delivered(&pool, o.stale, &o.session, "reply").await.unwrap();
     assert_eq!(rows, 0, "a stale settlement touches no row");
     assert_eq!(still_claimed(&pool, o.lane).await, [], "owner 2's batch is intact");
 }
@@ -411,9 +440,9 @@ async fn a_stale_owner_cannot_mark_its_successors_batch_delivered() {
 async fn a_stale_owner_cannot_retry_or_defer_its_successors_batch() {
     let Some(pool) = pool("inbox_stale_retry").await else { return };
     let o = overlap(&pool, "stale-retry").await;
-    record_failure(&pool, o.batch, 0, "stale owner failed").await.unwrap();
+    assert_eq!(record_failure(&pool, o.stale, "stale owner failed").await.unwrap(), None);
     assert_eq!(still_claimed(&pool, o.lane).await, [], "a stale retry leaves owner 2's batch");
-    defer(&pool, o.batch).await.unwrap();
+    assert_eq!(defer(&pool, o.stale).await.unwrap(), 0);
     assert_eq!(still_claimed(&pool, o.lane).await, [], "a stale skip leaves owner 2's batch");
 }
 
@@ -422,6 +451,6 @@ async fn a_stale_owner_cannot_settle_its_successors_reply() {
     let Some(pool) = pool("inbox_stale_settle").await else { return };
     let o = overlap(&pool, "stale-settle").await;
     let stale_command = Uuid::new_v4();
-    settle_sent(&pool, o.batch, 0, &o.session, stale_command).await.unwrap();
+    settle_sent(&pool, o.stale, &o.session, stale_command).await.unwrap();
     assert_eq!(still_claimed(&pool, o.lane).await, [], "owner 2's batch is still its to settle");
 }

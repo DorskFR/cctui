@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use super::Source;
 use super::claim::LaneFilter;
-use super::deliver::deliver_due;
+use super::deliver::{deliver_due, deliver_due_within};
 use super::store::{NewEvent, insert_event, session_lane};
 use crate::state::AppState;
 
@@ -138,6 +138,21 @@ impl Fixture {
         })
     }
 
+    async fn pass_within(&self, wait: Duration) {
+        let filter = LaneFilter { lane: None, machine: Some(self.machine) };
+        deliver_due_within(&self.state, 50, filter, wait).await;
+    }
+
+    async fn lease_held(&self, lane: Uuid) -> bool {
+        sqlx::query_scalar(
+            "SELECT COALESCE(claimed_until > now(), false) FROM inbox_lanes WHERE id = $1",
+        )
+        .bind(lane)
+        .fetch_one(&self.state.pool)
+        .await
+        .unwrap()
+    }
+
     async fn rows(&self, lane: Uuid) -> Vec<Row> {
         let rows: Vec<(String, Option<Uuid>, i32)> = sqlx::query_as(
             "SELECT status, batch_id, attempts FROM inbox_events WHERE lane_id = $1 ORDER BY seq",
@@ -200,4 +215,48 @@ async fn a_daemon_that_stopped_draining_does_not_hold_back_the_others() {
     tokio::time::timeout(PASS_WITHIN, retry).await.expect("the retry pass finishes").unwrap();
     assert!(fx.stalled.daemon.try_recv().is_err(), "the stalled batch is sent once");
     assert_eq!(fx.rows(fx.stalled.lane).await[0].status, "delivered");
+}
+
+#[tokio::test]
+async fn a_pass_ends_without_waiting_for_a_lane_still_delivering() {
+    let Some(mut fx) = Fixture::seed("inbox_slow_lane_detached").await else { return };
+    let wait = Duration::from_secs(1);
+
+    let started = tokio::time::Instant::now();
+    tokio::time::timeout(PASS_WITHIN, fx.pass_within(wait)).await.expect("the pass ends");
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "the pass waited for the stalled send: {:?}",
+        started.elapsed()
+    );
+    next_turn(&mut fx.healthy.daemon).await;
+
+    let in_flight = fx.rows(fx.stalled.lane).await;
+    assert_eq!(in_flight[0].status, "claimed", "the stalled lane is still delivering");
+    let batch = in_flight[0].batch_id.expect("the in-flight batch has its identity");
+    assert!(fx.lease_held(fx.stalled.lane).await, "the detached lane keeps its claim");
+
+    fx.enqueue(fx.healthy.lane, "a later batch").await;
+    tokio::time::timeout(PASS_WITHIN, fx.pass_within(wait)).await.expect("the next pass ends");
+    next_turn(&mut fx.healthy.daemon).await;
+    assert!(fx.lease_held(fx.stalled.lane).await, "the next pass did not take the stalled lane");
+    assert_eq!(fx.rows(fx.stalled.lane).await[0].status, "claimed");
+
+    let settled = tokio::time::timeout(PASS_WITHIN, async {
+        loop {
+            let rows = fx.rows(fx.stalled.lane).await;
+            if rows[0].status != "claimed" {
+                break rows;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the detached lane settles on its own");
+    assert_eq!(
+        settled,
+        [Row { status: "pending".into(), batch_id: Some(batch), attempts: 1 }],
+        "the detached lane settles once, keeping its batch"
+    );
+    assert!(!fx.lease_held(fx.stalled.lane).await, "and releases its claim");
 }

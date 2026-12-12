@@ -265,6 +265,7 @@ fn spawning_lane(lane_id: Uuid, user: Uuid, command: Uuid) -> ClaimedLane {
         session_id: None,
         session_status: None,
         spawn_command_id: Some(command),
+        claim_token: Uuid::nil(),
     }
 }
 
@@ -475,6 +476,7 @@ fn batch_event(user: Uuid, source: &str) -> BatchEvent {
         attempts: 0,
         batch_id: Uuid::new_v4(),
         created_at: chrono::Utc::now(),
+        claim_token: Uuid::nil(),
     }
 }
 

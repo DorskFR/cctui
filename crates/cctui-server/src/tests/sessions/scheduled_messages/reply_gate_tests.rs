@@ -124,9 +124,9 @@ pub(super) async fn queue_state(pool: &sqlx::PgPool, id: Uuid) -> (String, Optio
 }
 
 async fn due(state: &AppState, row: ClaimedRow) {
-    let (turn_id, attempts) = (row.turn_id, row.attempts);
+    let held = row.held();
     let outcome = deliver_due(state, row).await;
-    let _ = settle(&state.pool, turn_id, attempts, outcome).await.unwrap();
+    let _ = settle(&state.pool, held, outcome).await.unwrap();
 }
 
 #[tokio::test]

@@ -339,7 +339,7 @@ mod tests {
             return Vec::new();
         }
         let events = crate::inbox::claim::claim_batch(pool, lane).await.unwrap();
-        crate::inbox::claim::release_lane(pool, lane).await.unwrap();
+        crate::inbox::claim::release_lane(pool, lane, lanes[0].claim_token).await.unwrap();
         events
     }
 
@@ -370,9 +370,9 @@ mod tests {
         let (a, b) = tokio::join!(claim(&pool, &due), claim(&pool, &due));
         assert_eq!(a.len() + b.len(), 1, "a reschedule replaced the event; it is claimed once");
         assert!(claim(&pool, &later).await.is_empty(), "the future draft is not due");
-        let batch = a.iter().chain(&b).map(|e| e.batch_id).next().unwrap();
+        let batch = a.iter().chain(&b).map(BatchEvent::held).next().unwrap();
 
-        crate::inbox::claim::record_failure(&pool, batch, 0, "machine offline").await.unwrap();
+        crate::inbox::claim::record_failure(&pool, batch, "machine offline").await.unwrap();
         assert_eq!(
             event_of(&pool, &due).await,
             ("pending".to_owned(), 1, Some("machine offline".to_owned()))
@@ -380,15 +380,15 @@ mod tests {
         assert!(claim(&pool, &due).await.is_empty(), "backing off");
 
         sqlx::query(
-            "UPDATE inbox_events SET next_attempt_at = now() \
+            "UPDATE inbox_events SET next_attempt_at = now(), attempts = 10 \
              WHERE source = 'timer' AND source_id = $1",
         )
         .bind(&due)
         .execute(&pool)
         .await
         .unwrap();
-        let batch = claim(&pool, &due).await.first().map(|e| e.batch_id).expect("due again");
-        crate::inbox::claim::record_failure(&pool, batch, 10, "still offline").await.unwrap();
+        let batch = claim(&pool, &due).await.first().map(BatchEvent::held).expect("due again");
+        crate::inbox::claim::record_failure(&pool, batch, "still offline").await.unwrap();
         let dead = event_of(&pool, &due).await.0;
         assert_eq!(dead, "dead", "a dead-lettered schedule keeps its draft");
         let still_there: i64 =
