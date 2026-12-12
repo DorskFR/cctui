@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use cctui_proto::backoff::Backoff;
 use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -13,7 +14,7 @@ use super::tokens;
 use cctui_server_kernel::config::Config;
 
 const CLAIM_LEASE_SECS: i64 = 300;
-const SWEEP_LIMIT: i64 = 50;
+const SWEEP_LIMIT: usize = 50;
 const CONCURRENCY: usize = 8;
 pub const MAX_ATTEMPTS: i32 = 11;
 
@@ -29,14 +30,15 @@ const CLAIM_SQL: &str = "\
             SELECT id FROM notification_deliveries \
             WHERE op IS NOT NULL AND next_attempt_at <= now() \
               AND ($3::uuid IS NULL OR notification_id = $3) \
+              AND NOT (id = ANY($4)) \
             ORDER BY next_attempt_at \
             LIMIT $2 \
             FOR UPDATE SKIP LOCKED) \
         RETURNING d.id, d.notification_id, d.channel, d.endpoint_id, d.op, d.state, \
-                  d.attempts, d.provider_ref) \
+                  d.attempts, d.provider_ref, d.next_attempt_at) \
     SELECT c.id, c.notification_id, c.channel, c.endpoint_id, c.op, c.state, c.attempts, \
-           c.provider_ref, n.title, n.body, n.severity, n.tags, n.actions, n.session_id, \
-           n.repeat_count, n.subject_kind, n.subject_id, n.anchor_seq, \
+           c.provider_ref, c.next_attempt_at AS lease, n.title, n.body, n.severity, n.tags, \
+           n.actions, n.session_id, n.repeat_count, n.subject_kind, n.subject_id, n.anchor_seq, \
            e.config AS endpoint_config, e.enabled AS endpoint_enabled \
     FROM claimed c \
     JOIN notifications n ON n.id = c.notification_id \
@@ -52,6 +54,7 @@ struct Due {
     state: String,
     attempts: i32,
     provider_ref: Option<serde_json::Value>,
+    lease: chrono::DateTime<chrono::Utc>,
     title: String,
     body: Option<String>,
     severity: String,
@@ -106,13 +109,37 @@ enum Outcome {
     Failed(SendError),
 }
 
-async fn claim(pool: &PgPool, scope: Option<Uuid>) -> sqlx::Result<Vec<Due>> {
+async fn claim(
+    pool: &PgPool,
+    scope: Option<Uuid>,
+    limit: usize,
+    seen: &[Uuid],
+) -> sqlx::Result<Vec<Due>> {
     sqlx::query_as(CLAIM_SQL)
         .bind(CLAIM_LEASE_SECS.to_string())
-        .bind(SWEEP_LIMIT)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
         .bind(scope)
+        .bind(seen)
         .fetch_all(pool)
         .await
+}
+
+/// Takes the lease again only if no one changed the row since it was claimed.
+const RENEW_SQL: &str = "\
+    UPDATE notification_deliveries \
+    SET next_attempt_at = now() + ($5 || ' seconds')::interval \
+    WHERE id = $1 AND op = $2 AND state = $3 AND next_attempt_at = $4";
+
+async fn still_ours(pool: &PgPool, row: &Due) -> sqlx::Result<bool> {
+    let renewed = sqlx::query(RENEW_SQL)
+        .bind(row.id)
+        .bind(&row.op)
+        .bind(&row.state)
+        .bind(row.lease)
+        .bind(CLAIM_LEASE_SECS.to_string())
+        .execute(pool)
+        .await?;
+    Ok(renewed.rows_affected() == 1)
 }
 
 pub async fn sweep(pool: &PgPool, config: &Config) {
@@ -125,16 +152,30 @@ pub async fn sweep(pool: &PgPool, config: &Config) {
     fields(code.function.name = "run", notification_id = ?scope),
 )]
 pub async fn run(pool: &PgPool, channels: &Channels, scope: Option<Uuid>) {
-    let rows = match claim(pool, scope).await {
-        Ok(rows) => rows,
-        Err(e) => {
-            tracing::warn!("notification dispatch claim failed: {e}");
-            return;
+    let mut in_flight = FuturesUnordered::new();
+    let mut seen = Vec::new();
+    let mut more = true;
+    loop {
+        let free = (CONCURRENCY - in_flight.len()).min(SWEEP_LIMIT - seen.len());
+        if more && free > 0 {
+            match claim(pool, scope, free, &seen).await {
+                Ok(rows) => {
+                    more = rows.len() == free;
+                    for row in rows {
+                        seen.push(row.id);
+                        in_flight.push(process(pool, channels, row));
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("notification dispatch claim failed: {e}");
+                    more = false;
+                }
+            }
         }
-    };
-    futures_util::stream::iter(rows)
-        .for_each_concurrent(CONCURRENCY, |row| process(pool, channels, row))
-        .await;
+        if in_flight.next().await.is_none() {
+            break;
+        }
+    }
 }
 
 #[tracing::instrument(
@@ -143,6 +184,17 @@ pub async fn run(pool: &PgPool, channels: &Channels, scope: Option<Uuid>) {
     fields(code.function.name = "process", delivery_id = %row.id),
 )]
 async fn process(pool: &PgPool, channels: &Channels, row: Due) {
+    match still_ours(pool, &row).await {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::debug!(delivery_id = %row.id, "notification delivery changed since claim");
+            return;
+        }
+        Err(e) => {
+            tracing::warn!(delivery_id = %row.id, "notification delivery recheck failed: {e}");
+            return;
+        }
+    }
     let outcome = attempt(pool, channels, &row).await;
     if let Err(e) = settle(pool, &row, outcome).await {
         tracing::warn!(delivery_id = %row.id, "notification delivery update failed: {e}");
