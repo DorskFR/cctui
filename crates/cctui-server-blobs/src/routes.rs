@@ -86,20 +86,12 @@ pub async fn put_blob<S: KernelContext>(
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    match admits_upload(state.pool(), user_id, &hash, body.len()).await {
-        Ok(true) => {}
-        Ok(false) => return Err(StatusCode::TOO_MANY_REQUESTS),
-        Err(e) => {
-            tracing::error!("blob quota: {e}");
-            return Err(StatusCode::INTERNAL_SERVER_ERROR);
-        }
-    }
-
     let media_type = sniff_media_type("", &body);
 
     match store_upload(state.pool(), &body, Some(media_type), user_id).await {
-        Ok(StoredBlob { created: true, .. }) => Ok(StatusCode::CREATED),
-        Ok(StoredBlob { created: false, .. }) => Ok(StatusCode::OK),
+        Ok(Some(StoredBlob { created: true, .. })) => Ok(StatusCode::CREATED),
+        Ok(Some(StoredBlob { created: false, .. })) => Ok(StatusCode::OK),
+        Ok(None) => Err(StatusCode::TOO_MANY_REQUESTS),
         Err(e) => {
             tracing::error!("blob store: {e}");
             Err(StatusCode::INTERNAL_SERVER_ERROR)
@@ -107,35 +99,24 @@ pub async fn put_blob<S: KernelContext>(
     }
 }
 
-/// A hash already stored costs nothing new. Only blobs inside the sweep's grace
-/// period count: older unlinked ones are on their way out.
-async fn admits_upload(
-    pool: &sqlx::PgPool,
-    user_id: uuid::Uuid,
-    hash: &str,
-    len: usize,
-) -> sqlx::Result<bool> {
-    sqlx::query_scalar(concat!(
-        "SELECT EXISTS (SELECT 1 FROM daemon_blobs WHERE hash = $2) \
-           OR (count(*) < $3 AND COALESCE(sum(b.byte_len), 0) + $4 <= $5) \
-         FROM blob_uploaders u JOIN daemon_blobs b ON b.hash = u.hash \
-         WHERE u.user_id = $1 AND b.created_at > now() - make_interval(secs => $6) AND ",
-        crate::unreferenced_blob!(),
-    ))
-    .bind(user_id)
-    .bind(hash)
-    .bind(MAX_UNLINKED_BLOBS_PER_USER)
-    .bind(i64::try_from(len).unwrap_or(i64::MAX))
-    .bind(MAX_UNLINKED_BLOB_BYTES_PER_USER)
-    .bind(blob_store::UNLINKED_BLOB_GRACE.as_secs_f64())
-    .fetch_one(pool)
-    .await
-}
+/// A hash already stored costs nothing new. Every unreferenced blob the user
+/// uploaded counts until it is collected.
+const ADMITS_UPLOAD_SQL: &str = concat!(
+    "SELECT EXISTS (SELECT 1 FROM daemon_blobs WHERE hash = $2) \
+       OR (count(*) < $3 AND COALESCE(sum(b.byte_len), 0) + $4 <= $5) \
+     FROM blob_uploaders u JOIN daemon_blobs b ON b.hash = u.hash \
+     WHERE u.user_id = $1 AND ",
+    crate::unreferenced_blob!(),
+);
 
 pub use cctui_server_kernel::blobs_types::StoredBlob;
 
-/// [`store_blob`] that records `user_id` as an uploader, also when the hash
-/// was already stored: the upload proves the user holds the bytes.
+/// [`store_blob`] that records `user_id` as an uploader, or `None` past the
+/// user's unlinked-blob quota.
+///
+/// The uploader is recorded also when the hash was already stored: the upload
+/// proves the user holds the bytes. One user's uploads are serialized across
+/// replicas so the quota holds under concurrency.
 #[tracing::instrument(
     target = "otel",
     skip_all,
@@ -146,8 +127,23 @@ pub async fn store_upload(
     bytes: &[u8],
     media_type: Option<&str>,
     user_id: uuid::Uuid,
-) -> Result<StoredBlob, sqlx::Error> {
+) -> Result<Option<StoredBlob>, sqlx::Error> {
     let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('blob_quota'), hashtext($1::uuid::text))")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    let admitted: bool = sqlx::query_scalar(ADMITS_UPLOAD_SQL)
+        .bind(user_id)
+        .bind(hex::encode(Sha256::digest(bytes)))
+        .bind(MAX_UNLINKED_BLOBS_PER_USER)
+        .bind(i64::try_from(bytes.len()).unwrap_or(i64::MAX))
+        .bind(MAX_UNLINKED_BLOB_BYTES_PER_USER)
+        .fetch_one(&mut *tx)
+        .await?;
+    if !admitted {
+        return Ok(None);
+    }
     let stored = store_blob_in(&mut tx, bytes, media_type).await?;
     sqlx::query(
         "INSERT INTO blob_uploaders (hash, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
@@ -157,7 +153,7 @@ pub async fn store_upload(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(stored)
+    Ok(Some(stored))
 }
 
 /// Idempotent: an existing hash is left as is (`created: false`).
@@ -826,9 +822,9 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let created = store_upload(&pool, &bytes, Some("image/png"), first).await.unwrap();
+        let created = store_upload(&pool, &bytes, Some("image/png"), first).await.unwrap().unwrap();
         assert!(created.created);
-        let again = store_upload(&pool, &bytes, Some("image/png"), second).await.unwrap();
+        let again = store_upload(&pool, &bytes, Some("image/png"), second).await.unwrap().unwrap();
         assert!(!again.created, "the second upload finds the blob stored");
         let mut uploaders: Vec<uuid::Uuid> =
             sqlx::query_scalar("SELECT user_id FROM blob_uploaders WHERE hash = $1")
