@@ -10,6 +10,8 @@ use uuid::Uuid;
 pub enum SkillError {
     #[error("invalid skill name")]
     InvalidName,
+    #[error("skill bundle larger than {MAX_SKILL_BYTES} bytes")]
+    TooLarge,
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
@@ -192,13 +194,16 @@ impl SkillStore {
                 if n == 0 {
                     break;
                 }
-                hasher.update(&buf[..n]);
                 size += n as u64;
+                if size > MAX_SKILL_BYTES {
+                    return Err(SkillError::TooLarge);
+                }
+                hasher.update(&buf[..n]);
                 file.write_all(&buf[..n]).await?;
             }
             file.flush().await?;
             drop(file);
-            Ok::<_, std::io::Error>(SkillStats {
+            Ok::<_, SkillError>(SkillStats {
                 sha256: hex::encode(hasher.finalize()),
                 size_bytes: size,
             })
@@ -212,7 +217,7 @@ impl SkillStore {
             }
             Err(e) => {
                 let _ = fs::remove_file(&partial_path).await;
-                Err(e.into())
+                Err(e)
             }
         }
     }

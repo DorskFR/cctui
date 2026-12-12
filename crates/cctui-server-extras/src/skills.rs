@@ -177,6 +177,7 @@ async fn store_upload<R: tokio::io::AsyncRead + Unpin>(
 ) -> Result<Row, StatusCode> {
     let stats = store.write(u.user_id, u.name, reader).await.map_err(|e| match e {
         SkillError::InvalidName => StatusCode::BAD_REQUEST,
+        SkillError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
         SkillError::Io(err) => {
             tracing::error!("skill write io error: {err}");
             StatusCode::INTERNAL_SERVER_ERROR

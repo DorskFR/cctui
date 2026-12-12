@@ -8,7 +8,7 @@ use uuid::Uuid;
 use crate::auth::{AuthContext, Scope};
 use crate::bus::Bus;
 use crate::context::SessionsContext;
-use crate::inbox::claim::BatchEvent;
+use crate::inbox::claim::{BatchEvent, Held};
 use crate::inbox::deliver::Outcome;
 use crate::store::sessions::SessionRowStatus;
 
@@ -166,14 +166,14 @@ pub async fn launch<S: SessionsContext>(
     draft_id: &str,
     events: &[BatchEvent],
 ) -> Outcome {
-    let Some(batch_id) = events.first().map(|e| e.batch_id) else { return Outcome::Skip };
+    let Some(held) = events.first().map(BatchEvent::held) else { return Outcome::Skip };
     let facts = match draft_facts(state.pool(), draft_id).await {
         Ok(facts) => facts,
         Err(e) => return Outcome::Retry(e.to_string()),
     };
     let Some((status, owner)) = facts else {
-        return match drop_batch(state.pool(), batch_id).await {
-            Ok(()) => Outcome::Skip,
+        return match drop_batch(state.pool(), held).await {
+            Ok(_) => Outcome::Skip,
             Err(e) => Outcome::Retry(e.to_string()),
         };
     };
@@ -205,16 +205,17 @@ pub async fn launch<S: SessionsContext>(
     }
 }
 
-async fn drop_batch(pool: &sqlx::PgPool, batch_id: Uuid) -> sqlx::Result<()> {
+async fn drop_batch(pool: &sqlx::PgPool, held: Held) -> sqlx::Result<u64> {
     sqlx::query(
-        "UPDATE inbox_events SET status = 'cancelled', last_error = $2 \
-         WHERE batch_id = $1 AND status = 'claimed'",
+        "UPDATE inbox_events SET status = 'cancelled', last_error = $3 \
+         WHERE batch_id = $1 AND status = 'claimed' AND claim_token = $2",
     )
-    .bind(batch_id)
+    .bind(held.batch_id)
+    .bind(held.token)
     .bind(GONE)
     .execute(pool)
     .await
-    .map(|_| ())
+    .map(|done| done.rows_affected())
 }
 
 /// Announce where a lane worker's attempt left the draft's schedule.
@@ -454,7 +455,11 @@ mod tests {
         schedule(&pool, &test_bus(), &draft, None, now()).await.unwrap();
         let (stale, live) = stale_and_live_claims(&pool, &draft).await;
 
-        drop_batch(&pool, stale.batch_id).await.unwrap();
+        assert_eq!(
+            drop_batch(&pool, stale.held()).await.unwrap(),
+            0,
+            "a stale drop changes no row"
+        );
 
         let (status, token): (String, Option<Uuid>) = sqlx::query_as(
             "SELECT e.status, e.claim_token FROM inbox_events e \
@@ -469,5 +474,9 @@ mod tests {
             ("claimed", Some(live.claim_token)),
             "a stale drop leaves owner 2's claimed batch untouched"
         );
+
+        assert_eq!(drop_batch(&pool, live.held()).await.unwrap(), 1, "the holder drops its batch");
+        let (status, _, error) = event_of(&pool, &draft).await;
+        assert_eq!((status.as_str(), error.as_deref()), ("cancelled", Some(GONE)));
     }
 }
