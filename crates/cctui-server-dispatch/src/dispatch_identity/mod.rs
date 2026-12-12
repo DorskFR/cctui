@@ -141,7 +141,8 @@ async fn hold_queued(
     dispatch_id: Uuid,
     dispatcher_id: Uuid,
 ) -> Result<bool, sqlx::Error> {
-    let held: i64 = sqlx::query_scalar(
+    let mut tx = pool.begin().await?;
+    let held: Vec<(String, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
         "WITH reg AS ( \
              SELECT d.dispatch_id, COALESCE(d.key_lifetime, ( \
                  SELECT k.expires_at - k.created_at FROM auth_keys k \
@@ -149,25 +150,24 @@ async fn hold_queued(
              FROM dispatch_identities d \
              WHERE d.dispatch_id = $1 AND d.dispatcher_id = $2 \
              AND d.redeemed_at IS NULL AND d.expires_at > now() \
-         ), held AS ( \
-             UPDATE dispatch_identities d SET held_at = now(), key_lifetime = reg.lifetime, \
-             expires_at = GREATEST(d.expires_at, now() + make_interval(days => $3)) \
-             FROM reg WHERE d.dispatch_id = reg.dispatch_id \
-             AND d.redeemed_at IS NULL AND d.expires_at > now() \
-             RETURNING d.machine_key_hash, d.expires_at \
-         ), kept AS ( \
-             UPDATE auth_keys k SET expires_at = GREATEST(k.expires_at, held.expires_at) \
-             FROM held WHERE k.key_hash = held.machine_key_hash AND k.kind = 'ephemeral' \
-             AND k.revoked_at IS NULL AND k.expires_at > now() \
-             RETURNING k.id \
-         ) SELECT count(*) FROM held",
+         ) \
+         UPDATE dispatch_identities d SET held_at = now(), key_lifetime = reg.lifetime, \
+         expires_at = GREATEST(d.expires_at, now() + make_interval(days => $3)) \
+         FROM reg WHERE d.dispatch_id = reg.dispatch_id \
+         AND d.redeemed_at IS NULL AND d.expires_at > now() \
+         RETURNING d.machine_key_hash, d.expires_at",
     )
     .bind(dispatch_id)
     .bind(dispatcher_id)
     .bind(REGISTRATION_TTL_DAYS)
-    .fetch_one(pool)
+    .fetch_all(&mut *tx)
     .await?;
-    Ok(held > 0)
+    for (key_hash, until) in &held {
+        cctui_server_kernel::key_authority::extend_ephemeral_key(&mut *tx, key_hash, *until)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(!held.is_empty())
 }
 
 /// Give a held registration's key back its own lifetime, counted from redeem.
@@ -177,15 +177,18 @@ async fn hold_queued(
     fields(code.function.name = "rearm_held_key", dispatch_id = %dispatch_id),
 )]
 async fn rearm_held_key(pool: &PgPool, dispatch_id: Uuid) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "UPDATE auth_keys k SET expires_at = now() + d.key_lifetime \
-         FROM dispatch_identities d \
-         WHERE d.dispatch_id = $1 AND d.held_at IS NOT NULL AND d.key_lifetime IS NOT NULL \
-         AND k.key_hash = d.machine_key_hash AND k.kind = 'ephemeral' AND k.revoked_at IS NULL",
+    let held: Option<(String, f64)> = sqlx::query_as(
+        "SELECT machine_key_hash, EXTRACT(EPOCH FROM key_lifetime)::float8 \
+         FROM dispatch_identities \
+         WHERE dispatch_id = $1 AND held_at IS NOT NULL AND key_lifetime IS NOT NULL",
     )
     .bind(dispatch_id)
-    .execute(pool)
+    .fetch_optional(pool)
     .await?;
+    if let Some((key_hash, lifetime_secs)) = held {
+        cctui_server_kernel::key_authority::rearm_ephemeral_key(pool, &key_hash, lifetime_secs)
+            .await?;
+    }
     Ok(())
 }
 

@@ -84,7 +84,13 @@ async fn mk_session(pool: &PgPool, user: Uuid) -> String {
 }
 
 fn ctx(user_id: Uuid) -> AuthContext {
-    AuthContext { user_id, key_id: Uuid::new_v4(), machine_id: None, scopes: BTreeSet::new() }
+    AuthContext {
+        user_id,
+        key_id: Uuid::new_v4(),
+        machine_id: None,
+        scopes: BTreeSet::new(),
+        expires_at: None,
+    }
 }
 
 async fn events_for_user(pool: &PgPool, kind: &str, user: Uuid) -> Vec<(String, Value)> {

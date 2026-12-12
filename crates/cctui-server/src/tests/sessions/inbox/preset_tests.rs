@@ -319,6 +319,7 @@ async fn a_chain_followup_stages_the_same_file_as_the_webui_path() {
         key_id: Uuid::new_v4(),
         machine_id: None,
         scopes: std::collections::BTreeSet::new(),
+        expires_at: None,
     };
     let q =
         cctui_server_sessions::brief::BriefQuery { chain: Some("1".into()), ..Default::default() };

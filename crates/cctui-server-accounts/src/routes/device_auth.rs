@@ -79,6 +79,7 @@ struct RequestRow {
     last_polled_at: Option<DateTime<Utc>>,
     approved_at: Option<DateTime<Utc>>,
     approved_by: Option<Uuid>,
+    approver_expires_at: Option<DateTime<Utc>>,
     denied_at: Option<DateTime<Utc>>,
     claimed_at: Option<DateTime<Utc>>,
 }
@@ -102,11 +103,13 @@ impl RequestRow {
 }
 
 const SELECT_BY_DEVICE_CODE: &str = "SELECT id, user_code, client_name, client_ip, user_agent, \
-     created_at, expires_at, last_polled_at, approved_at, approved_by, denied_at, claimed_at \
+     created_at, expires_at, last_polled_at, approved_at, approved_by, approver_expires_at, \
+     denied_at, claimed_at \
      FROM device_auth_requests WHERE device_code_hash = $1";
 
 const SELECT_BY_USER_CODE: &str = "SELECT id, user_code, client_name, client_ip, user_agent, \
-     created_at, expires_at, last_polled_at, approved_at, approved_by, denied_at, claimed_at \
+     created_at, expires_at, last_polled_at, approved_at, approved_by, approver_expires_at, \
+     denied_at, claimed_at \
      FROM device_auth_requests WHERE user_code = $1";
 
 #[must_use]
@@ -282,7 +285,9 @@ pub async fn poll<S: KernelContext>(
     if !claim(&mut *tx, row.id).await? {
         return Ok(Json(DeviceAuthPoll { status: DeviceAuthStatus::Expired, token: None }));
     }
-    let token = mint_device_token(&mut tx, user_id, row.client_name.as_deref()).await?;
+    let token =
+        mint_device_token(&mut tx, user_id, row.approver_expires_at, row.client_name.as_deref())
+            .await?;
     tx.commit().await?;
     tracing::info!(%user_id, user_code = %row.user_code, "device auth claimed");
     Ok(Json(DeviceAuthPoll { status: DeviceAuthStatus::Approved, token: Some(token) }))
@@ -310,16 +315,19 @@ async fn set_decision(
     pool: &PgPool,
     code: &str,
     user_id: Uuid,
+    approver_expires_at: Option<DateTime<Utc>>,
     approve: bool,
 ) -> Result<u64, sqlx::Error> {
     let result = if approve {
         sqlx::query(
-            "UPDATE device_auth_requests SET approved_at = now(), approved_by = $2 \
+            "UPDATE device_auth_requests \
+             SET approved_at = now(), approved_by = $2, approver_expires_at = $3 \
              WHERE user_code = $1 AND approved_at IS NULL AND denied_at IS NULL \
              AND claimed_at IS NULL AND expires_at > now()",
         )
         .bind(code)
         .bind(user_id)
+        .bind(approver_expires_at)
         .execute(pool)
         .await?
     } else {
@@ -337,11 +345,13 @@ async fn set_decision(
 
 /// The same credential shape `POST /users/{id}/tokens` mints, with the
 /// approving user's own ceiling. [`may_approve`] holds the approver to that
-/// ceiling, so a device login grants nothing extra.
+/// ceiling, so a device login grants nothing extra, and the key never outlives
+/// the one that approved it.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "mint_device_token", user_id = %user_id))]
 async fn mint_device_token(
     conn: &mut sqlx::PgConnection,
     user_id: Uuid,
+    approver_expires_at: Option<DateTime<Utc>>,
     client_name: Option<&str>,
 ) -> Result<String, AppError> {
     let token = auth::user_token(&auth::mint_secret());
@@ -349,7 +359,12 @@ async fn mint_device_token(
     let preview = auth::token_preview(&token);
     let scopes = cctui_server_kernel::store::acls::user_ceiling(&mut *conn, user_id).await?;
     let label = format!("device: {}", client_name.unwrap_or("cctui"));
-    let expires_at = Utc::now() + Duration::days(DEVICE_KEY_DAYS);
+    let grant = cctui_server_kernel::key_authority::Grant::device_login(
+        scopes,
+        Utc::now() + Duration::days(DEVICE_KEY_DAYS),
+        approver_expires_at,
+    );
+    let expires_at = grant.expires_at();
     sqlx::query(
         "INSERT INTO user_tokens (user_id, token_hash, label, token_preview, expires_at) \
          VALUES ($1, $2, $3, $4, $5)",
@@ -371,10 +386,10 @@ async fn mint_device_token(
             kind: "user",
             machine_id: None,
             dispatcher_id: None,
-            expires_at: Some(expires_at),
+            session_id: None,
             passkey_id: None,
         },
-        scopes,
+        grant,
     )
     .await?;
     Ok(token)
@@ -415,7 +430,7 @@ pub async fn decide<S: KernelContext>(
 ) -> Result<StatusCode, AppError> {
     may_approve(state.pool(), &ctx).await?;
     let code = normalize_user_code(&user_code);
-    if set_decision(state.pool(), &code, ctx.user_id, req.approve).await? == 0 {
+    if set_decision(state.pool(), &code, ctx.user_id, ctx.expires_at, req.approve).await? == 0 {
         return Err(AppError::new(StatusCode::CONFLICT, "code is unknown, expired or decided"));
     }
     tracing::info!(user_id = %ctx.user_id, %code, approve = req.approve, "device auth decided");
@@ -476,6 +491,7 @@ mod tests {
             last_polled_at: None,
             approved_at: None,
             approved_by: None,
+            approver_expires_at: None,
             denied_at: None,
             claimed_at: None,
         }
@@ -651,11 +667,13 @@ mod tests {
             kind,
             machine_id: None,
             dispatcher_id: None,
-            expires_at: None,
+            session_id: None,
             passkey_id: None,
         };
         let grant: Vec<Scope> = scopes.iter().filter_map(|s| Scope::parse(s)).collect();
-        register_key(pool, new, grant).await.unwrap();
+        register_key(pool, new, cctui_server_kernel::key_authority::Grant::fixture(grant, None))
+            .await
+            .unwrap();
         cctui_server_kernel::auth::AuthConfig::new(Vec::new(), pool.clone())
             .validate(&token)
             .await
@@ -688,9 +706,9 @@ mod tests {
         let code = super::generate_user_code();
         let (id, user_id) = seed(&pool, &code, Duration::minutes(10)).await;
 
-        assert_eq!(super::set_decision(&pool, &code, user_id, true).await.unwrap(), 1);
+        assert_eq!(super::set_decision(&pool, &code, user_id, None, true).await.unwrap(), 1);
         assert_eq!(
-            super::set_decision(&pool, &code, user_id, true).await.unwrap(),
+            super::set_decision(&pool, &code, user_id, None, true).await.unwrap(),
             0,
             "a decided request cannot be decided again"
         );
@@ -698,7 +716,8 @@ mod tests {
         assert!(!super::claim(&pool, id).await.unwrap(), "the claim is one-time");
 
         let mut conn = pool.acquire().await.unwrap();
-        let token = super::mint_device_token(&mut conn, user_id, Some("cctui test")).await.unwrap();
+        let token =
+            super::mint_device_token(&mut conn, user_id, None, Some("cctui test")).await.unwrap();
         drop(conn);
         assert!(token.starts_with("cctui_u_"));
         let scopes: Vec<(String,)> = sqlx::query_as(
@@ -721,7 +740,7 @@ mod tests {
         let Some(pool) = test_pool(name).await else { return };
         let code = super::generate_user_code();
         let (id, user_id) = seed(&pool, &code, Duration::minutes(10)).await;
-        assert_eq!(super::set_decision(&pool, &code, user_id, true).await.unwrap(), 1);
+        assert_eq!(super::set_decision(&pool, &code, user_id, None, true).await.unwrap(), 1);
 
         // Claiming on the pool, as the code did before the mint joined the
         // transaction: the UPDATE commits on its own and a rollback around it
@@ -758,7 +777,8 @@ mod tests {
         // And the device's next poll can still complete the login.
         let mut tx = pool.begin().await.unwrap();
         assert!(super::claim(&mut *tx, id).await.unwrap(), "the approval survived");
-        let token = super::mint_device_token(&mut tx, user_id, Some("cctui test")).await.unwrap();
+        let token =
+            super::mint_device_token(&mut tx, user_id, None, Some("cctui test")).await.unwrap();
         tx.commit().await.unwrap();
         assert!(token.starts_with("cctui_u_"));
     }
@@ -772,7 +792,8 @@ mod tests {
         let (_id, user_id) = seed(&pool, &code, Duration::minutes(10)).await;
 
         let mut conn = pool.acquire().await.unwrap();
-        let token = super::mint_device_token(&mut conn, user_id, Some("cctui test")).await.unwrap();
+        let token =
+            super::mint_device_token(&mut conn, user_id, None, Some("cctui test")).await.unwrap();
         drop(conn);
         let hash = cctui_server_kernel::auth::sha256_hex(&token);
 
@@ -835,7 +856,7 @@ mod tests {
         let code = super::generate_user_code();
         let (id, user_id) = seed(&pool, &code, Duration::seconds(-1)).await;
 
-        assert_eq!(super::set_decision(&pool, &code, user_id, true).await.unwrap(), 0);
+        assert_eq!(super::set_decision(&pool, &code, user_id, None, true).await.unwrap(), 0);
         let _ = sqlx::query(
             "UPDATE device_auth_requests SET approved_at = now(), approved_by = $2 WHERE id = $1",
         )
@@ -854,8 +875,8 @@ mod tests {
         let code = super::generate_user_code();
         let (id, user_id) = seed(&pool, &code, Duration::minutes(10)).await;
 
-        assert_eq!(super::set_decision(&pool, &code, user_id, false).await.unwrap(), 1);
-        assert_eq!(super::set_decision(&pool, &code, user_id, true).await.unwrap(), 0);
+        assert_eq!(super::set_decision(&pool, &code, user_id, None, false).await.unwrap(), 1);
+        assert_eq!(super::set_decision(&pool, &code, user_id, None, true).await.unwrap(), 0);
         assert!(!super::claim(&pool, id).await.unwrap());
     }
 

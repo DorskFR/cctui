@@ -34,10 +34,12 @@ async fn sign_in(pool: &sqlx::PgPool, uid: Uuid) -> String {
         kind: "user",
         machine_id: None,
         dispatcher_id: None,
-        expires_at: None,
+        session_id: None,
         passkey_id: None,
     };
-    register_key(pool, key, CEILING).await.unwrap();
+    register_key(pool, key, cctui_server_kernel::key_authority::Grant::fixture(CEILING, None))
+        .await
+        .unwrap();
     token
 }
 

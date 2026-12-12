@@ -34,6 +34,7 @@ fn caller(user_id: Uuid) -> AuthContext {
         key_id: Uuid::new_v4(),
         machine_id: None,
         scopes: [Scope::Read, Scope::Dispatch].into_iter().collect(),
+        expires_at: None,
     }
 }
 

@@ -1,7 +1,8 @@
 use std::path::{Path, PathBuf};
 
 const KERNEL: &str = "cctui-server-kernel";
-const FORBIDDEN: [&str; 2] = ["insert into auth_keys", "insert into key_acls"];
+const FORBIDDEN: [&str; 4] =
+    ["insert into auth_keys", "insert into key_acls", "delete from key_acls", "grant::fixture("];
 
 fn crates_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..")
@@ -74,7 +75,11 @@ fn offenders_in(source: &str) -> Vec<(usize, String)> {
         .enumerate()
         .filter_map(|(i, line)| {
             let flat = line.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
-            FORBIDDEN.iter().any(|f| flat.contains(f)).then(|| (i + 1, line.trim().to_owned()))
+            let expiry_edit = flat
+                .split_once("update auth_keys")
+                .is_some_and(|(_, rest)| rest.contains("expires_at"));
+            (expiry_edit || FORBIDDEN.iter().any(|f| flat.contains(f)))
+                .then(|| (i + 1, line.trim().to_owned()))
         })
         .collect()
 }
@@ -98,7 +103,7 @@ fn only_the_kernel_writes_key_rows() {
     }
     assert!(
         offenders.is_empty(),
-        "auth_keys / key_acls rows are written only by the kernel (register_key):\n{}",
+        "key rows, grants and expiries are written only by the kernel's key_authority:\n{}",
         offenders.join("\n")
     );
 }
@@ -112,7 +117,10 @@ fn the_scan_sees_the_kernel_insert_and_skips_test_items() {
     let sample = "fn a() {\n    q(\"INSERT INTO  auth_keys (x)\");\n}\n\
                   #[cfg(test)]\nmod tests {\n    fn b() { q(\"INSERT INTO key_acls\"); }\n}\n\
                   #[cfg(test)]\nuse x::y;\n\
-                  fn c() { q(\"insert into key_acls\"); }\n";
+                  fn c() { q(\"insert into key_acls\"); }\n\
+                  fn d() { q(\"UPDATE auth_keys k SET expires_at = now()\"); }\n\
+                  fn e() { q(\"UPDATE auth_keys SET revoked_at = now()\"); }\n\
+                  fn f() { Grant::fixture([], None); }\n";
     let found: Vec<usize> = offenders_in(sample).into_iter().map(|(line, _)| line).collect();
-    assert_eq!(found, [2, 10]);
+    assert_eq!(found, [2, 10, 11, 13]);
 }

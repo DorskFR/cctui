@@ -518,10 +518,13 @@ pub async fn login_finish<S: AccountsHost>(
             kind: SESSION_KIND,
             machine_id: None,
             dispatcher_id: None,
-            expires_at: Some(Utc::now() + Duration::days(SESSION_DAYS)),
+            session_id: None,
             passkey_id: Some(signed_in.passkey),
         },
-        scopes,
+        cctui_server_kernel::key_authority::Grant::passkey_login(
+            scopes,
+            Utc::now() + Duration::days(SESSION_DAYS),
+        ),
     )
     .await?;
     record_sign_in(pool, key_id, signed_in.at.into()).await?;
@@ -674,10 +677,10 @@ mod tests {
                 kind,
                 machine_id: None,
                 dispatcher_id: None,
-                expires_at: None,
+                session_id: None,
                 passkey_id: None,
             },
-            scopes.iter().copied(),
+            cctui_server_kernel::key_authority::Grant::fixture(scopes.iter().copied(), None),
         )
         .await
         .expect("register key");
@@ -686,6 +689,7 @@ mod tests {
             key_id,
             machine_id: None,
             scopes: scopes.iter().copied().collect(),
+            expires_at: None,
         };
         (token, ctx)
     }
@@ -726,10 +730,13 @@ mod tests {
                 kind: SESSION_KIND,
                 machine_id: None,
                 dispatcher_id: None,
-                expires_at: Some(Utc::now() + Duration::days(SESSION_DAYS)),
+                session_id: None,
                 passkey_id: Some(passkey_id),
             },
-            [Scope::Read],
+            cctui_server_kernel::key_authority::Grant::fixture(
+                [Scope::Read],
+                Some(Utc::now() + Duration::days(SESSION_DAYS)),
+            ),
         )
         .await
         .expect("register key");
@@ -776,10 +783,13 @@ mod tests {
                 kind: SESSION_KIND,
                 machine_id: None,
                 dispatcher_id: None,
-                expires_at: Some(Utc::now() + Duration::days(SESSION_DAYS)),
+                session_id: None,
                 passkey_id: Some(passkey_id),
             },
-            [Scope::Read],
+            cctui_server_kernel::key_authority::Grant::fixture(
+                [Scope::Read],
+                Some(Utc::now() + Duration::days(SESSION_DAYS)),
+            ),
         )
         .await
         .expect("register key");

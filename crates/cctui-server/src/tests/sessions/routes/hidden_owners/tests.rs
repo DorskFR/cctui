@@ -20,7 +20,7 @@ fn ctx(user_id: Uuid, admin: bool) -> AuthContext {
     if admin {
         scopes.insert(Scope::Admin);
     }
-    AuthContext { user_id, key_id: Uuid::new_v4(), machine_id: None, scopes }
+    AuthContext { user_id, key_id: Uuid::new_v4(), machine_id: None, scopes, expires_at: None }
 }
 
 async fn test_state(test_name: &str) -> Option<AppState> {

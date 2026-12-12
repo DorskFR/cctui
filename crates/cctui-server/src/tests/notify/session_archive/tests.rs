@@ -64,6 +64,7 @@ fn ctx(uid: Uuid) -> AuthContext {
         key_id: Uuid::new_v4(),
         machine_id: None,
         scopes: std::collections::BTreeSet::new(),
+        expires_at: None,
     }
 }
 

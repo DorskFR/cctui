@@ -1,0 +1,343 @@
+//! A key is always a subset of the credential that issued it. [`Grant`] is the
+//! only input [`crate::auth::register_key`] accepts.
+
+use std::collections::BTreeSet;
+
+use chrono::{DateTime, Utc};
+use sqlx::PgExecutor;
+use uuid::Uuid;
+
+use crate::auth::{AuthContext, KeyKind, Scope, credential_ceiling, worker_key_scopes};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Grant {
+    scopes: BTreeSet<Scope>,
+    expires_at: Option<DateTime<Utc>>,
+}
+
+/// The earlier of two expiries, where `None` never expires.
+fn earliest(a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, None) => a,
+        (None, b) => b,
+    }
+}
+
+/// Whether a key expiring at `inner` ends no later than one expiring at `outer`.
+fn ends_within(inner: Option<DateTime<Utc>>, outer: Option<DateTime<Utc>>) -> bool {
+    match (inner, outer) {
+        (_, None) => true,
+        (None, Some(_)) => false,
+        (Some(inner), Some(outer)) => inner <= outer,
+    }
+}
+
+impl Grant {
+    /// A key the caller's credential issues for `ceiling`'s owner.
+    ///
+    /// Scopes: requested ∩ issuer ∩ ceiling (an admin issuer: requested ∩
+    /// ceiling). Expiry: the requested one, or the issuer's when omitted,
+    /// never later than the issuer's.
+    #[must_use]
+    pub fn delegated(
+        issuer: &AuthContext,
+        ceiling: &BTreeSet<Scope>,
+        requested: impl IntoIterator<Item = Scope>,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Self {
+        let scopes = requested
+            .into_iter()
+            .filter(|s| ceiling.contains(s) && (issuer.is_admin() || issuer.has(*s)))
+            .collect();
+        let expires_at = earliest(expires_at.or(issuer.expires_at), issuer.expires_at);
+        Self { scopes, expires_at }
+    }
+
+    /// The env admin tokens seeded at startup.
+    pub(crate) fn bootstrap_admin() -> Self {
+        Self { scopes: Scope::all().into_iter().collect(), expires_at: None }
+    }
+
+    /// A user's primary key, on creation or rotation by an admin.
+    #[must_use]
+    pub const fn primary(ceiling: BTreeSet<Scope>) -> Self {
+        Self { scopes: ceiling, expires_at: None }
+    }
+
+    /// The session key a passkey sign-in opens.
+    #[must_use]
+    pub const fn passkey_login(ceiling: BTreeSet<Scope>, expires_at: DateTime<Utc>) -> Self {
+        Self { scopes: ceiling, expires_at: Some(expires_at) }
+    }
+
+    /// The key a device login receives, never outliving the credential that
+    /// approved it.
+    #[must_use]
+    pub fn device_login(
+        ceiling: BTreeSet<Scope>,
+        expires_at: DateTime<Utc>,
+        approver_expires_at: Option<DateTime<Utc>>,
+    ) -> Self {
+        Self { scopes: ceiling, expires_at: earliest(Some(expires_at), approver_expires_at) }
+    }
+
+    /// A machine's key, enrolled by a credential holding `enroll`.
+    #[must_use]
+    pub fn machine_enrollment(enroller: &AuthContext, ceiling: BTreeSet<Scope>) -> Option<Self> {
+        enroller.has(Scope::Enroll).then(|| Self::machine(ceiling))
+    }
+
+    /// A dispatcher's key, enrolled by a credential holding `enroll`.
+    #[must_use]
+    pub fn dispatcher_enrollment(
+        enroller: &AuthContext,
+        ceiling: &BTreeSet<Scope>,
+    ) -> Option<Self> {
+        enroller.has(Scope::Enroll).then(|| Self {
+            scopes: ceiling
+                .iter()
+                .copied()
+                .filter(|s| matches!(s, Scope::Read | Scope::Spawn | Scope::Dispatch))
+                .collect(),
+            expires_at: None,
+        })
+    }
+
+    /// A machine's replacement key, rotated by an admin.
+    #[must_use]
+    pub fn machine_rotation(ceiling: BTreeSet<Scope>) -> Self {
+        Self::machine(ceiling)
+    }
+
+    fn machine(ceiling: BTreeSet<Scope>) -> Self {
+        Self { scopes: credential_ceiling(&KeyKind::Machine, ceiling), expires_at: None }
+    }
+
+    /// A plugin backend's host token: `read`, the one scope its proxy route asks
+    /// for, if the owner holds it.
+    #[must_use]
+    pub fn plugin_host(ceiling: &BTreeSet<Scope>) -> Self {
+        Self {
+            scopes: ceiling.intersection(&[Scope::Read].into()).copied().collect(),
+            expires_at: None,
+        }
+    }
+
+    /// A dispatched worker's session-bound key.
+    #[must_use]
+    pub fn ephemeral_dispatch(ceiling: &BTreeSet<Scope>, expires_at: DateTime<Utc>) -> Self {
+        Self { scopes: worker_key_scopes(ceiling), expires_at: Some(expires_at) }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn fixture(
+        scopes: impl IntoIterator<Item = Scope>,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Self {
+        Self { scopes: scopes.into_iter().collect(), expires_at }
+    }
+
+    #[must_use]
+    pub const fn scopes(&self) -> &BTreeSet<Scope> {
+        &self.scopes
+    }
+
+    #[must_use]
+    pub const fn expires_at(&self) -> Option<DateTime<Utc>> {
+        self.expires_at
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ManagedKey {
+    pub id: Uuid,
+    pub user_id: Uuid,
+    /// Its grant ∩ its owner's ceiling.
+    pub scopes: BTreeSet<Scope>,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+impl ManagedKey {
+    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "ManagedKey::load", user_id = %user_id, key_id = %key_id))]
+    pub async fn load(
+        pool: &sqlx::PgPool,
+        user_id: Uuid,
+        key_id: Uuid,
+    ) -> Result<Option<Self>, sqlx::Error> {
+        let row: Option<(Option<DateTime<Utc>>,)> =
+            sqlx::query_as("SELECT expires_at FROM auth_keys WHERE id = $1 AND user_id = $2")
+                .bind(key_id)
+                .bind(user_id)
+                .fetch_optional(pool)
+                .await?;
+        let Some((expires_at,)) = row else { return Ok(None) };
+        let grant = crate::store::acls::key_grant(pool, key_id).await?;
+        let ceiling = crate::store::acls::user_ceiling(pool, user_id).await?;
+        let scopes = grant.intersection(&ceiling).copied().collect();
+        Ok(Some(Self { id: key_id, user_id, scopes, expires_at }))
+    }
+}
+
+/// Whether `caller` may revoke or edit `target`: an admin, the key itself, or
+/// a person's key of the same owner that could have issued it (every scope it
+/// holds and an expiry no later than its own).
+#[must_use]
+pub fn may_manage(caller: &AuthContext, caller_is_human: bool, target: &ManagedKey) -> bool {
+    if caller.is_admin() || caller.key_id == target.id {
+        return true;
+    }
+    caller_is_human
+        && caller.user_id == target.user_id
+        && target.scopes.is_subset(&caller.scopes)
+        && ends_within(target.expires_at, caller.expires_at)
+}
+
+/// Replace a key's scopes with `grant`'s. Its expiry is left alone.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "replace_key_scopes", key_id = %key_id))]
+pub async fn replace_key_scopes(
+    conn: &mut sqlx::PgConnection,
+    key_id: Uuid,
+    grant: &Grant,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM key_acls WHERE key_id = $1").bind(key_id).execute(&mut *conn).await?;
+    crate::store::acls::grant_key(&mut *conn, key_id, grant.scopes.iter().copied()).await
+}
+
+/// Keep a live worker key alive at least until `until`.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "extend_ephemeral_key"))]
+pub async fn extend_ephemeral_key(
+    exec: impl PgExecutor<'_>,
+    key_hash: &str,
+    until: DateTime<Utc>,
+) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query(
+        "UPDATE auth_keys SET expires_at = GREATEST(expires_at, $2) \
+         WHERE key_hash = $1 AND kind = 'ephemeral' \
+         AND revoked_at IS NULL AND expires_at > now()",
+    )
+    .bind(key_hash)
+    .bind(until)
+    .execute(exec)
+    .await?
+    .rows_affected())
+}
+
+/// Give a live worker key `lifetime_secs` from now.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "rearm_ephemeral_key"))]
+pub async fn rearm_ephemeral_key(
+    exec: impl PgExecutor<'_>,
+    key_hash: &str,
+    lifetime_secs: f64,
+) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query(
+        "UPDATE auth_keys SET expires_at = now() + make_interval(secs => $2) \
+         WHERE key_hash = $1 AND kind = 'ephemeral' AND revoked_at IS NULL",
+    )
+    .bind(key_hash)
+    .bind(lifetime_secs)
+    .execute(exec)
+    .await?
+    .rows_affected())
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Duration;
+
+    use super::*;
+
+    fn ctx(scopes: &[Scope], expires_at: Option<DateTime<Utc>>) -> AuthContext {
+        AuthContext {
+            user_id: Uuid::nil(),
+            key_id: Uuid::new_v4(),
+            machine_id: None,
+            scopes: scopes.iter().copied().collect(),
+            expires_at,
+        }
+    }
+
+    fn set(scopes: &[Scope]) -> BTreeSet<Scope> {
+        scopes.iter().copied().collect()
+    }
+
+    #[test]
+    fn a_delegated_grant_is_the_request_within_issuer_and_ceiling() {
+        let ceiling = set(&[Scope::Read, Scope::Spawn, Scope::Admin]);
+        let reader = ctx(&[Scope::Read, Scope::Dispatch], None);
+        let grant = Grant::delegated(&reader, &ceiling, Scope::all(), None);
+        assert_eq!(grant.scopes(), &set(&[Scope::Read]));
+
+        let admin = ctx(&[Scope::Admin], None);
+        let grant = Grant::delegated(&admin, &ceiling, [Scope::Spawn, Scope::Dispatch], None);
+        assert_eq!(grant.scopes(), &set(&[Scope::Spawn]), "an admin is held to the ceiling only");
+    }
+
+    #[test]
+    fn a_delegated_grant_never_outlives_its_issuer() {
+        let now = Utc::now();
+        let issuer = ctx(&[Scope::Read], Some(now + Duration::days(1)));
+        let ceiling = set(&[Scope::Read]);
+        let at = |req| Grant::delegated(&issuer, &ceiling, [Scope::Read], req).expires_at();
+        assert_eq!(at(None), issuer.expires_at, "an omitted expiry inherits the issuer's");
+        assert_eq!(at(Some(now + Duration::days(9))), issuer.expires_at, "a later one is clamped");
+        assert_eq!(at(Some(now + Duration::hours(1))), Some(now + Duration::hours(1)));
+
+        let lasting = ctx(&[Scope::Read], None);
+        let at = |req| Grant::delegated(&lasting, &ceiling, [Scope::Read], req).expires_at();
+        assert_eq!(at(None), None);
+        assert_eq!(at(Some(now)), Some(now));
+    }
+
+    #[test]
+    fn a_device_key_ends_with_its_approver() {
+        let now = Utc::now();
+        let ninety = now + Duration::days(90);
+        let soon = now + Duration::days(1);
+        assert_eq!(Grant::device_login(set(&[]), ninety, None).expires_at(), Some(ninety));
+        assert_eq!(Grant::device_login(set(&[]), ninety, Some(soon)).expires_at(), Some(soon));
+    }
+
+    #[test]
+    fn enrollment_needs_the_enroll_scope() {
+        let ceiling = set(&[Scope::Read, Scope::Spawn, Scope::Admin, Scope::Enroll]);
+        assert!(Grant::machine_enrollment(&ctx(&[Scope::Read], None), ceiling.clone()).is_none());
+        let enroller = ctx(&[Scope::Enroll], None);
+        let machine = Grant::machine_enrollment(&enroller, ceiling.clone()).unwrap();
+        assert!(!machine.scopes().contains(&Scope::Admin));
+        let dispatcher = Grant::dispatcher_enrollment(&enroller, &ceiling).unwrap();
+        assert_eq!(dispatcher.scopes(), &set(&[Scope::Read, Scope::Spawn]));
+    }
+
+    fn target(
+        caller: &AuthContext,
+        scopes: &[Scope],
+        expires_at: Option<DateTime<Utc>>,
+    ) -> ManagedKey {
+        ManagedKey { id: Uuid::new_v4(), user_id: caller.user_id, scopes: set(scopes), expires_at }
+    }
+
+    #[test]
+    fn only_a_credential_that_could_have_issued_a_key_manages_it() {
+        let now = Utc::now();
+        let full = [Scope::Read, Scope::Spawn];
+        let reader = ctx(&[Scope::Read], None);
+        assert!(!may_manage(&reader, true, &target(&reader, &full, None)), "wider");
+        assert!(may_manage(&reader, true, &target(&reader, &[Scope::Read], None)));
+
+        let brief = ctx(&full, Some(now + Duration::days(1)));
+        assert!(!may_manage(&brief, true, &target(&brief, &full, None)), "non-expiring target");
+        assert!(!may_manage(&brief, true, &target(&brief, &full, Some(now + Duration::days(2)))));
+        assert!(may_manage(&brief, true, &target(&brief, &full, Some(now))));
+
+        let own = ManagedKey { id: reader.key_id, ..target(&reader, &full, None) };
+        assert!(may_manage(&reader, false, &own), "a key may always manage itself");
+        assert!(!may_manage(&reader, false, &target(&reader, &[], None)), "not a person's key");
+
+        let mut stranger = target(&reader, &[], None);
+        stranger.user_id = Uuid::new_v4();
+        assert!(!may_manage(&reader, true, &stranger), "another owner's key");
+        assert!(may_manage(&ctx(&[Scope::Admin], None), false, &stranger), "admin");
+    }
+}

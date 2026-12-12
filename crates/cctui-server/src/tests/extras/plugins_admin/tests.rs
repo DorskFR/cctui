@@ -15,6 +15,7 @@ fn user() -> AuthContext {
         key_id: Uuid::nil(),
         machine_id: None,
         scopes: std::iter::once(cctui_server_kernel::auth::Scope::Read).collect(),
+        expires_at: None,
     }
 }
 

@@ -575,6 +575,7 @@ mod tests {
             key_id: Uuid::new_v4(),
             machine_id: None,
             scopes: if admin { [Scope::Admin].into() } else { std::collections::BTreeSet::new() },
+            expires_at: None,
         };
         assert_eq!(
             cctui_server_kernel::authz::authorize_session_read(&caller(false), &sid, &pool).await,

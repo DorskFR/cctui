@@ -241,6 +241,7 @@ fn user_ctx(uid: uuid::Uuid) -> cctui_server_kernel::auth::AuthContext {
         ]
         .into_iter()
         .collect(),
+        expires_at: None,
     }
 }
 
@@ -520,6 +521,7 @@ async fn killing_a_dispatched_session_with_no_live_worker_deletes_its_job() {
         ]
         .into_iter()
         .collect(),
+        expires_at: None,
     });
     let code = cctui_server_sessions::routes::sessions::kill_session(
         State(state.clone()),

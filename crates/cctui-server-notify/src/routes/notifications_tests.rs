@@ -18,6 +18,7 @@ fn caller(user_id: Uuid) -> AuthContext {
         key_id: Uuid::new_v4(),
         machine_id: None,
         scopes: std::iter::once(Scope::Read).collect(),
+        expires_at: None,
     }
 }
 

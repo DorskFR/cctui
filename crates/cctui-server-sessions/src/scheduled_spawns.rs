@@ -58,6 +58,7 @@ pub(crate) fn scheduled_ctx(owner: Uuid) -> AuthContext {
         key_id: Uuid::nil(),
         machine_id: None,
         scopes: [Scope::Read, Scope::Spawn, Scope::Dispatch].into_iter().collect(),
+        expires_at: None,
     }
 }
 

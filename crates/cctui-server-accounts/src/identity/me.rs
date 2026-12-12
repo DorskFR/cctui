@@ -243,10 +243,10 @@ mod tests {
                 kind: "user",
                 machine_id: None,
                 dispatcher_id: None,
-                expires_at: None,
+                session_id: None,
                 passkey_id: None,
             },
-            std::iter::once(Scope::Read),
+            cctui_server_kernel::key_authority::Grant::fixture(std::iter::once(Scope::Read), None),
         )
         .await
         .unwrap();

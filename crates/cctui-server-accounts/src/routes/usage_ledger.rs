@@ -360,6 +360,7 @@ mod tests {
             key_id: Uuid::new_v4(),
             machine_id: None,
             scopes: if admin { BTreeSet::from([Scope::Admin]) } else { BTreeSet::new() },
+            expires_at: None,
         }
     }
 

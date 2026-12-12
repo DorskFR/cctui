@@ -442,6 +442,7 @@ fn caller(user_id: Uuid, admin: bool) -> cctui_server_kernel::auth::AuthContext 
         } else {
             [Scope::Read, Scope::Spawn].into()
         },
+        expires_at: None,
     }
 }
 

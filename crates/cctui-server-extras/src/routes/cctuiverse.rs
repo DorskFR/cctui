@@ -604,6 +604,7 @@ mod tests {
             key_id: Uuid::nil(),
             machine_id: machine,
             scopes: std::collections::BTreeSet::new(),
+            expires_at: None,
         };
         assert!(refuse_machine(&ctx(None)).is_ok());
         let err = refuse_machine(&ctx(Some(Uuid::nil()))).unwrap_err();

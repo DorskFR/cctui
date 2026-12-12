@@ -140,6 +140,7 @@ mod chain {
             key_id: Uuid::new_v4(),
             machine_id: None,
             scopes: std::collections::BTreeSet::new(),
+            expires_at: None,
         };
         let q = BriefQuery { chain: chain.then(|| "1".to_owned()), ..BriefQuery::default() };
         session_brief(State(state.clone()), Extension(ctx), Path(id.to_owned()), Query(q))

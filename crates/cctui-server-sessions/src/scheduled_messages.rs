@@ -201,6 +201,7 @@ async fn authorize_wake<S: SessionsContext>(state: &S, row: &ClaimedRow) -> Resu
         key_id: uuid::Uuid::nil(),
         machine_id: None,
         scopes: crate::store::acls::user_ceiling(state.pool(), row.user_id).await?,
+        expires_at: None,
     };
     crate::routes::spawn::authorize_session_launch(state, &ctx, &row.session_id).await
 }

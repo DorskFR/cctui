@@ -109,10 +109,16 @@ mod tests {
             kind,
             machine_id,
             dispatcher_id: None,
-            expires_at: None,
+            session_id: None,
             passkey_id: None,
         };
-        register_key(pool, key, scopes.iter().copied()).await.unwrap()
+        register_key(
+            pool,
+            key,
+            cctui_server_kernel::key_authority::Grant::fixture(scopes.iter().copied(), None),
+        )
+        .await
+        .unwrap()
     }
 
     async fn machine(pool: &sqlx::PgPool, uid: Uuid, token: &str) -> Uuid {

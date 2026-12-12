@@ -10,20 +10,14 @@
 //! `plugins.hostTokens`. That sub-object is server-owned: a settings write
 //! cannot set it and a settings read never returns it.
 
-use std::collections::BTreeSet;
-
 use serde_json::{Map, Value};
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::plugins::PluginRegistry;
 use cctui_server_kernel::auth::{
-    AuthConfig, NewKey, Scope, mint_secret, register_key, sha256_hex, token_preview, user_token,
+    AuthConfig, NewKey, mint_secret, register_key, sha256_hex, token_preview, user_token,
 };
-
-/// The only scope a host token ever carries: the backend proxy, the one route
-/// the token reaches, asks for `read`.
-const GRANT: Scope = Scope::Read;
 
 const KIND: &str = "plugin";
 
@@ -96,7 +90,7 @@ fn write(data: &mut Value, plugin_id: &str, value: Option<String>) {
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "mint", user_id = %user_id, plugin_id = %plugin_id))]
 async fn mint(pool: &PgPool, user_id: Uuid, plugin_id: &str) -> sqlx::Result<String> {
     let ceiling = cctui_server_kernel::store::acls::user_ceiling(pool, user_id).await?;
-    let grant: BTreeSet<Scope> = ceiling.into_iter().filter(|scope| *scope == GRANT).collect();
+    let grant = cctui_server_kernel::key_authority::Grant::plugin_host(&ceiling);
     let token = user_token(&mint_secret());
     let hash = sha256_hex(&token);
     let preview = token_preview(&token);
@@ -122,7 +116,7 @@ async fn mint(pool: &PgPool, user_id: Uuid, plugin_id: &str) -> sqlx::Result<Str
             kind: KIND,
             machine_id: None,
             dispatcher_id: None,
-            expires_at: None,
+            session_id: None,
             passkey_id: None,
         },
         grant,

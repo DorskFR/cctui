@@ -69,6 +69,7 @@ mod tests {
             key_id: Uuid::new_v4(),
             machine_id: None,
             scopes: BTreeSet::new(),
+            expires_at: None,
         };
         let result = overview(State(TestHost::new(unreachable_pool())), Extension(ctx)).await;
         assert!(result.is_err());

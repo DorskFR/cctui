@@ -53,10 +53,16 @@ async fn key(
         kind: "user",
         machine_id: None,
         dispatcher_id: None,
-        expires_at,
+        session_id: None,
         passkey_id: None,
     };
-    let id = register_key(pool, new, scopes.iter().copied()).await.unwrap();
+    let id = register_key(
+        pool,
+        new,
+        cctui_server_kernel::key_authority::Grant::fixture(scopes.iter().copied(), expires_at),
+    )
+    .await
+    .unwrap();
     Key { token, id }
 }
 

@@ -56,7 +56,7 @@ pub async fn enroll<S: DispatchCore>(
         Some("ephemeral") => "ephemeral",
         _ => "persistent",
     };
-    let (machine_id, token) = enroll_machine(state.pool(), user_id, &req.hostname, kind).await?;
+    let (machine_id, token) = enroll_machine(state.pool(), &ctx, &req.hostname, kind).await?;
     cctui_server_kernel::events::record(
         state.pool(),
         state.bus(),
@@ -90,18 +90,18 @@ pub async fn enroll<S: DispatchCore>(
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(code.function.name = "enroll_machine", user_id = %user_id),
+    fields(code.function.name = "enroll_machine", user_id = %enroller.user_id),
 )]
 async fn enroll_machine(
     pool: &sqlx::PgPool,
-    user_id: Uuid,
+    enroller: &AuthContext,
     hostname: &str,
     kind: &str,
-) -> Result<(Uuid, String), sqlx::Error> {
-    let grant = cctui_server_kernel::auth::credential_ceiling(
-        &cctui_server_kernel::auth::KeyKind::Machine,
-        cctui_server_kernel::store::acls::user_ceiling(pool, user_id).await?,
-    );
+) -> Result<(Uuid, String), AppError> {
+    let user_id = enroller.user_id;
+    let ceiling = cctui_server_kernel::store::acls::user_ceiling(pool, user_id).await?;
+    let grant = cctui_server_kernel::key_authority::Grant::machine_enrollment(enroller, ceiling)
+        .ok_or_else(|| AppError::new(StatusCode::FORBIDDEN, "the enroll scope is required"))?;
     let machine_id = Uuid::new_v4();
     let token = machine_token(&mint_secret());
     let key_hash = sha256_hex(&token);
@@ -131,7 +131,7 @@ async fn enroll_machine(
             kind: "machine",
             machine_id: Some(machine_id),
             dispatcher_id: None,
-            expires_at: None,
+            session_id: None,
             passkey_id: None,
         },
         grant,
@@ -214,9 +214,21 @@ mod tests {
     async fn enroll_fails_on_db_error_instead_of_minting_a_scopeless_key() {
         let pool = sqlx::PgPool::connect_lazy("postgres://invalid").unwrap();
         pool.close().await;
-        let err = enroll_machine(&pool, Uuid::new_v4(), "host", "persistent").await.unwrap_err();
-        let status = axum::response::IntoResponse::into_response(AppError::from(err)).status();
+        let err = enroll_machine(&pool, &enroller(Uuid::new_v4()), "host", "persistent")
+            .await
+            .unwrap_err();
+        let status = axum::response::IntoResponse::into_response(err).status();
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    fn enroller(user_id: Uuid) -> AuthContext {
+        AuthContext {
+            user_id,
+            key_id: Uuid::new_v4(),
+            machine_id: None,
+            scopes: std::iter::once(Scope::Enroll).collect(),
+            expires_at: None,
+        }
     }
 
     async fn seed_admin_user(pool: &sqlx::PgPool) -> Uuid {
@@ -266,7 +278,8 @@ mod tests {
         let pool = sqlx::PgPool::connect(&url).await.expect("connect test db");
         let admin = seed_admin_user(&pool).await;
 
-        let (machine_id, token) = enroll_machine(&pool, admin, "host", "persistent").await.unwrap();
+        let (machine_id, token) =
+            enroll_machine(&pool, &enroller(admin), "host", "persistent").await.unwrap();
         let granted: Vec<String> = sqlx::query_scalar(
             "SELECT a.scope FROM key_acls a JOIN auth_keys k ON k.id = a.key_id \
              WHERE k.machine_id = $1",
@@ -293,10 +306,10 @@ mod tests {
                 kind: "machine",
                 machine_id: Some(old_machine),
                 dispatcher_id: None,
-                expires_at: None,
+                session_id: None,
                 passkey_id: None,
             },
-            Scope::all(),
+            cctui_server_kernel::key_authority::Grant::fixture(Scope::all(), None),
         )
         .await
         .unwrap();

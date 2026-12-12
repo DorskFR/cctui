@@ -235,6 +235,8 @@ pub struct AuthContext {
     /// machine paths keep working. `None` for user/dispatcher/admin keys.
     pub machine_id: Option<Uuid>,
     pub scopes: BTreeSet<Scope>,
+    /// When the resolved key stops authenticating; `None` never expires.
+    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl AuthContext {
@@ -604,21 +606,20 @@ impl AuthConfig {
         }
         for token in &admin.tokens {
             let hash = sha256_hex(token);
-            let key_id: Option<(Uuid,)> = sqlx::query_as(
-                "INSERT INTO auth_keys (user_id, key_hash, label, kind) \
-                 VALUES ($1, $2, 'admin (env)', 'admin') \
-                 ON CONFLICT (key_hash) DO UPDATE SET label = EXCLUDED.label \
-                 RETURNING id",
-            )
-            .bind(admin_user_id)
-            .bind(&hash)
-            .fetch_optional(&self.pool)
-            .await
-            .unwrap_or(None);
-            if let Some((kid,)) = key_id
-                && let Err(e) = crate::store::acls::grant_key(&self.pool, kid, Scope::all()).await
-            {
-                tracing::warn!("seed_admin: grant env key failed: {e}");
+            let key = NewKey {
+                user_id: admin_user_id,
+                key_hash: &hash,
+                key_preview: None,
+                label: Some("admin (env)"),
+                kind: "admin",
+                machine_id: None,
+                dispatcher_id: None,
+                session_id: None,
+                passkey_id: None,
+            };
+            let grant = crate::key_authority::Grant::bootstrap_admin();
+            if let Err(e) = register_key(&self.pool, key, grant).await {
+                tracing::warn!("seed_admin: registering env key failed: {e}");
             }
         }
         tracing::info!(count = admin.tokens.len(), "seeded admin user + env keys");
@@ -855,6 +856,7 @@ impl AuthConfig {
                     key_id: Uuid::nil(),
                     machine_id: None,
                     scopes: Scope::all().into_iter().collect(),
+                    expires_at: None,
                 };
                 Principal { ctx, bound: None, kind: KeyKind::Human }
             })
@@ -957,12 +959,13 @@ impl AuthConfig {
             label: Option<String>,
             dispatcher: bool,
             expires_in: Option<f64>,
+            expires_at: Option<chrono::DateTime<chrono::Utc>>,
         }
         let row = sqlx::query_as::<_, KeyRow>(
             "SELECT k.id, k.user_id, k.machine_id, \
              CASE WHEN k.kind = 'ephemeral' THEN k.session_id END AS bound, \
              k.kind, k.label, k.dispatcher_id IS NOT NULL AS dispatcher, \
-             EXTRACT(EPOCH FROM k.expires_at - now())::float8 AS expires_in \
+             EXTRACT(EPOCH FROM k.expires_at - now())::float8 AS expires_in, k.expires_at \
              FROM auth_keys k \
              JOIN users u ON u.id = k.user_id \
              WHERE k.key_hash = $1 \
@@ -982,6 +985,7 @@ impl AuthConfig {
             label,
             dispatcher,
             expires_in,
+            expires_at,
         }) = row
         else {
             return Ok(None);
@@ -992,7 +996,7 @@ impl AuthConfig {
             scopes = worker_key_scopes(&scopes);
         }
         self.touch_key(key_id);
-        let ctx = AuthContext { user_id, key_id, machine_id, scopes };
+        let ctx = AuthContext { user_id, key_id, machine_id, scopes, expires_at };
         Ok(Some(Lookup {
             principal: Principal { ctx, bound, kind },
             expires_in: expires_in.map(remaining),
@@ -1004,6 +1008,8 @@ impl AuthConfig {
     /// Synthesizes a key identity from the legacy row and scopes from the owner's ceiling so
     /// a not-yet-backfilled token behaves identically.
     async fn validate_legacy(&self, hash: &str) -> Result<Option<Lookup>, sqlx::Error> {
+        type TokenRow =
+            (Uuid, Uuid, Option<String>, Option<f64>, Option<chrono::DateTime<chrono::Utc>>);
         // Machine key.
         let row: Option<(Uuid, Uuid)> = sqlx::query_as(
             "SELECT m.id, m.user_id FROM machines m \
@@ -1017,8 +1023,13 @@ impl AuthConfig {
         if let Some((machine_id, user_id)) = row {
             let ceiling = crate::store::acls::user_ceiling(&self.pool, user_id).await?;
             let scopes = credential_ceiling(&KeyKind::Machine, ceiling);
-            let ctx =
-                AuthContext { user_id, key_id: machine_id, machine_id: Some(machine_id), scopes };
+            let ctx = AuthContext {
+                user_id,
+                key_id: machine_id,
+                machine_id: Some(machine_id),
+                scopes,
+                expires_at: None,
+            };
             return Ok(Some(Principal { ctx, bound: None, kind: KeyKind::Machine }.into()));
         }
 
@@ -1032,14 +1043,20 @@ impl AuthConfig {
         .await?;
         if let Some((user_id,)) = row {
             let scopes = crate::store::acls::user_ceiling(&self.pool, user_id).await?;
-            let ctx = AuthContext { user_id, key_id: user_id, machine_id: None, scopes };
+            let ctx = AuthContext {
+                user_id,
+                key_id: user_id,
+                machine_id: None,
+                scopes,
+                expires_at: None,
+            };
             return Ok(Some(Principal { ctx, bound: None, kind: KeyKind::Human }.into()));
         }
 
         // user_tokens.
-        let row: Option<(Uuid, Uuid, Option<String>, Option<f64>)> = sqlx::query_as(
+        let row: Option<TokenRow> = sqlx::query_as(
             "SELECT t.id, t.user_id, t.label, \
-             EXTRACT(EPOCH FROM t.expires_at - now())::float8 \
+             EXTRACT(EPOCH FROM t.expires_at - now())::float8, t.expires_at \
              FROM user_tokens t \
              JOIN users u ON u.id = t.user_id \
              WHERE t.token_hash = $1 \
@@ -1050,12 +1067,13 @@ impl AuthConfig {
         .bind(hash)
         .fetch_optional(&self.pool)
         .await?;
-        if let Some((token_id, user_id, label, expires_in)) = row {
+        if let Some((token_id, user_id, label, expires_in, expires_at)) = row {
             let kind = plugin_of_label(label.as_deref())
                 .map_or(KeyKind::Human, |id| KeyKind::Plugin(id.to_owned()));
             let ceiling = crate::store::acls::user_ceiling(&self.pool, user_id).await?;
             let scopes = if kind.is_human() { ceiling } else { worker_key_scopes(&ceiling) };
-            let ctx = AuthContext { user_id, key_id: token_id, machine_id: None, scopes };
+            let ctx =
+                AuthContext { user_id, key_id: token_id, machine_id: None, scopes, expires_at };
             let principal = Principal { ctx, bound: None, kind };
             return Ok(Some(Lookup { principal, expires_in: expires_in.map(remaining) }));
         }
@@ -1090,12 +1108,7 @@ pub fn credential_ceiling(kind: &KeyKind, mut scopes: BTreeSet<Scope>) -> BTreeS
     scopes
 }
 
-/// Register a freshly-minted key into the unified `auth_keys` table with a `key_acls` grant.
-///
-/// Returns the new key id. Used by the enroll / mint flows so new credentials live in the new
-/// model from day one (the legacy tables are still written by those flows during the cutover
-/// window). `key ⊆ user` is the caller's responsibility — pass scopes already intersected
-/// with the owner's ceiling. A key to insert into `auth_keys`, minus the scope grant.
+/// A key to insert into `auth_keys`, minus its [`Grant`](crate::key_authority::Grant).
 pub struct NewKey<'a> {
     pub user_id: Uuid,
     pub key_hash: &'a str,
@@ -1104,22 +1117,25 @@ pub struct NewKey<'a> {
     pub kind: &'a str,
     pub machine_id: Option<Uuid>,
     pub dispatcher_id: Option<Uuid>,
-    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// A dispatched worker's session, for an `ephemeral` key.
+    pub session_id: Option<&'a str>,
     pub passkey_id: Option<Uuid>,
 }
+
+/// Register a freshly-minted key and its grant. Returns the key id.
 
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "register_key", user_id = %key.user_id, machine_id = ?key.machine_id))]
 pub async fn register_key<'c>(
     exec: impl sqlx::Acquire<'c, Database = sqlx::Postgres>,
     key: NewKey<'_>,
-    scopes: impl IntoIterator<Item = Scope>,
+    grant: crate::key_authority::Grant,
 ) -> Result<Uuid, sqlx::Error> {
     let mut tx = exec.begin().await?;
     let key_id: (Uuid,) = sqlx::query_as(
         "INSERT INTO auth_keys \
            (user_id, key_hash, key_preview, label, kind, machine_id, dispatcher_id, expires_at, \
-            passkey_id) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+            passkey_id, session_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
          ON CONFLICT (key_hash) DO UPDATE SET label = EXCLUDED.label \
          RETURNING id",
     )
@@ -1130,11 +1146,12 @@ pub async fn register_key<'c>(
     .bind(key.kind)
     .bind(key.machine_id)
     .bind(key.dispatcher_id)
-    .bind(key.expires_at)
+    .bind(grant.expires_at())
     .bind(key.passkey_id)
+    .bind(key.session_id)
     .fetch_one(&mut *tx)
     .await?;
-    crate::store::acls::grant_key(&mut *tx, key_id.0, scopes).await?;
+    crate::store::acls::grant_key(&mut *tx, key_id.0, grant.scopes().iter().copied()).await?;
     tx.commit().await?;
     forget_miss(key.key_hash);
     Ok(key_id.0)
@@ -1453,6 +1470,7 @@ mod tests {
             key_id: Uuid::new_v4(),
             machine_id: Some(Uuid::new_v4()),
             scopes: std::iter::once(Scope::Dispatch).collect(),
+            expires_at: None,
         };
         let expected = format!("{}:{}:{:?}", ctx.user_id, ctx.key_id, ctx.machine_id);
         config.seed_cache(&sha256_hex("worker-key"), ctx);
@@ -1574,6 +1592,7 @@ mod tests {
             key_id: Uuid::nil(),
             machine_id: None,
             scopes: Scope::all().into_iter().collect(),
+            expires_at: None,
         };
         assert!(admin.is_admin());
         assert_eq!(admin.owner_filter(), None);
@@ -1585,6 +1604,7 @@ mod tests {
             key_id: Uuid::new_v4(),
             machine_id: None,
             scopes: std::iter::once(Scope::Read).collect(),
+            expires_at: None,
         };
         assert!(!user.is_admin());
         assert_eq!(user.owner_filter(), Some(uid));
@@ -1845,6 +1865,7 @@ mod tests {
             key_id: Uuid::nil(),
             machine_id: None,
             scopes: std::iter::once(Scope::Read).collect(),
+            expires_at: None,
         };
         cfg.cache_put("h".into(), human(ctx).into(), 0);
         assert!(cfg.cache_get("h").is_some());
@@ -1858,6 +1879,7 @@ mod tests {
             key_id: Uuid::nil(),
             machine_id: None,
             scopes: std::iter::once(Scope::Read).collect(),
+            expires_at: None,
         }
     }
 
@@ -1973,6 +1995,7 @@ mod tests {
             key_id: Uuid::new_v4(),
             machine_id: Some(Uuid::new_v4()),
             scopes: Scope::all().into_iter().collect(),
+            expires_at: None,
         }
     }
 
@@ -2098,10 +2121,12 @@ mod tests {
             kind: "user",
             machine_id: None,
             dispatcher_id: None,
-            expires_at: None,
+            session_id: None,
             passkey_id: None,
         };
-        register_key(&pool, key, [Scope::Read]).await.unwrap();
+        register_key(&pool, key, crate::key_authority::Grant::fixture([Scope::Read], None))
+            .await
+            .unwrap();
         let ctx = config.validate(&token).await.expect("the new key works at once");
         assert_eq!(ctx.user_id, uid);
     }
@@ -2320,10 +2345,12 @@ mod tests {
                 kind,
                 machine_id: None,
                 dispatcher_id: None,
-                expires_at: None,
+                session_id: None,
                 passkey_id: None,
             };
-            register_key(&pool, key, [Scope::Read]).await.unwrap();
+            register_key(&pool, key, crate::key_authority::Grant::fixture([Scope::Read], None))
+                .await
+                .unwrap();
             let principal = config.validate_principal(&token).await.expect("the key resolves");
             let human = is_human_credential(&pool, &principal.ctx).await.unwrap();
             kinds.push((principal.kind, human));
@@ -2590,6 +2617,7 @@ mod tests {
             key_id: Uuid::new_v4(),
             machine_id: None,
             scopes: [Scope::Read, Scope::Spawn, Scope::Admin].into(),
+            expires_at: None,
         }
     }
 
