@@ -234,6 +234,16 @@ pub async fn delete_unreferenced_with(pool: &sqlx::PgPool, store: &BlobStore, ha
     }
 }
 
+#[expect(clippy::unused_async, reason = "phase-1 stub")]
+pub async fn sweep_unreferenced_with(
+    pool: &sqlx::PgPool,
+    store: &BlobStore,
+    grace: std::time::Duration,
+) -> sqlx::Result<u64> {
+    let _ = (pool, store, grace);
+    Ok(0)
+}
+
 /// Every table that points at a `daemon_blobs` row.
 const REFERENCED_SQL: &str = "SELECT EXISTS (SELECT 1 FROM plugins WHERE archive_hash = $1) \
      OR EXISTS (SELECT 1 FROM session_attachments WHERE hash = $1) \
@@ -525,6 +535,50 @@ mod tests {
         assert!(row_exists(&pool, &hash).await);
         assert!(dir.path().join(&hash).exists(), "a linked blob keeps its bytes");
         drop_session(&pool, uid, &hash).await;
+    }
+
+    #[tokio::test]
+    async fn the_sweep_collects_a_stale_unlinked_blob_and_keeps_linked_and_fresh_ones() {
+        let name = "blob_sweep_grace";
+        let Some(pool) = gc_pool(name).await else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let store_ = BlobStore::File(dir.path().to_owned());
+        let (uid, sid) = cctui_server_kernel::test_support::seed_session(&pool, name).await;
+        let stale = store(&pool, &store_, "stale unlinked").await;
+        let linked = store(&pool, &store_, "stale linked").await;
+        let fresh = store(&pool, &store_, "fresh unlinked").await;
+        sqlx::query("INSERT INTO session_blob_links (session_id, hash) VALUES ($1, $2)")
+            .bind(&sid)
+            .bind(&linked)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE daemon_blobs SET created_at = now() - interval '2 days' WHERE hash = ANY($1)",
+        )
+        .bind(vec![stale.clone(), linked.clone()])
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let swept =
+            sweep_unreferenced_with(&pool, &store_, std::time::Duration::from_hours(1)).await;
+        assert!(swept.unwrap() >= 1, "the stale unlinked blob is counted as collected");
+        assert!(!row_exists(&pool, &stale).await, "a stale unlinked blob is collected");
+        assert!(!dir.path().join(&stale).exists(), "its external bytes go with it");
+        assert!(row_exists(&pool, &linked).await, "a linked blob is kept past the grace");
+        assert!(dir.path().join(&linked).exists());
+        assert!(row_exists(&pool, &fresh).await, "an unlinked blob inside the grace is kept");
+        assert!(dir.path().join(&fresh).exists());
+
+        drop_session(&pool, uid, &linked).await;
+        for hash in [&stale, &fresh] {
+            sqlx::query("DELETE FROM daemon_blobs WHERE hash = $1")
+                .bind(hash)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
     }
 
     #[tokio::test]

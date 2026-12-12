@@ -385,6 +385,9 @@ async fn apply_server_event(state: &AppState, event: &cctui_proto::ws::ServerEve
 }
 
 #[cfg(test)]
+mod unauthenticated_body_tests;
+
+#[cfg(test)]
 mod tests {
     use super::constant_time_eq;
 

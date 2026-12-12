@@ -489,6 +489,125 @@ mod tests {
             .unwrap();
     }
 
+    struct Uploader {
+        user: uuid::Uuid,
+        token: String,
+    }
+
+    async fn uploader(pool: &sqlx::PgPool) -> Uploader {
+        let (user, machine) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let token = format!("blob-quota-{}", uuid::Uuid::new_v4());
+        sqlx::query("INSERT INTO users (id, name, key_hash) VALUES ($1, $2, $3)")
+            .bind(user)
+            .bind(format!("blob-quota-{user}"))
+            .bind(format!("blob-quota-{user}-hash"))
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO machines (id, user_id, name, key_hash) VALUES ($1, $2, 'm', $3)")
+            .bind(machine)
+            .bind(user)
+            .bind(cctui_server_kernel::auth::sha256_hex(&token))
+            .execute(pool)
+            .await
+            .unwrap();
+        Uploader { user, token }
+    }
+
+    async fn upload(
+        pool: &sqlx::PgPool,
+        who: &Uploader,
+    ) -> (Result<StatusCode, StatusCode>, String) {
+        use cctui_server_kernel::test_support::TestHost;
+        let bytes = format!("blob-quota-upload-{}", uuid::Uuid::new_v4()).into_bytes();
+        let hash = hex::encode(Sha256::digest(&bytes));
+        let mut headers = header::HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, format!("Bearer {}", who.token).parse().unwrap());
+        let status =
+            put_blob(State(TestHost::new(pool.clone())), headers, Path(hash.clone()), bytes.into())
+                .await;
+        (status, hash)
+    }
+
+    /// Metadata-only rows, so a quota far past any cap costs no bytes.
+    async fn seed_unlinked(
+        pool: &sqlx::PgPool,
+        who: &Uploader,
+        count: i32,
+        each: i64,
+    ) -> Vec<String> {
+        let hashes: Vec<String> = sqlx::query_scalar(
+            "INSERT INTO daemon_blobs (hash, byte_len, bytes, file_stored) \
+             SELECT encode(sha256(convert_to($1 || g::text, 'UTF8')), 'hex'), $2, '', true \
+             FROM generate_series(1, $3) g RETURNING hash",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(each)
+        .bind(count)
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO blob_uploaders (hash, user_id) SELECT unnest($1::text[]), $2")
+            .bind(&hashes)
+            .bind(who.user)
+            .execute(pool)
+            .await
+            .unwrap();
+        hashes
+    }
+
+    async fn drop_uploader(pool: &sqlx::PgPool, who: &Uploader, mut hashes: Vec<String>) {
+        let uploaded: Vec<String> =
+            sqlx::query_scalar("SELECT hash FROM blob_uploaders WHERE user_id = $1")
+                .bind(who.user)
+                .fetch_all(pool)
+                .await
+                .unwrap();
+        hashes.extend(uploaded);
+        sqlx::query("DELETE FROM daemon_blobs WHERE hash = ANY($1)")
+            .bind(&hashes)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM machines WHERE user_id = $1")
+            .bind(who.user)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM users WHERE id = $1").bind(who.user).execute(pool).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_upload_past_the_unlinked_byte_quota_is_refused() {
+        let Some(pool) = test_pool("blob_upload_past_unlinked_byte_quota").await else { return };
+        let who = uploader(&pool).await;
+        let (under, _) = upload(&pool, &who).await;
+        assert_eq!(under, Ok(StatusCode::CREATED), "an upload under the quota is stored");
+        let seeded = seed_unlinked(&pool, &who, 1, 2 * 1024 * 1024 * 1024).await;
+
+        let (over, hash) = upload(&pool, &who).await;
+        let stored: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM daemon_blobs WHERE hash = $1)")
+                .bind(&hash)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        drop_uploader(&pool, &who, seeded).await;
+        assert_eq!(over, Err(StatusCode::TOO_MANY_REQUESTS), "2 GiB unlinked is past the quota");
+        assert!(!stored, "a refused upload stores nothing");
+    }
+
+    #[tokio::test]
+    async fn an_upload_past_the_unlinked_count_quota_is_refused() {
+        let Some(pool) = test_pool("blob_upload_past_unlinked_count_quota").await else { return };
+        let who = uploader(&pool).await;
+        let seeded = seed_unlinked(&pool, &who, 1000, 1).await;
+
+        let (over, _) = upload(&pool, &who).await;
+        drop_uploader(&pool, &who, seeded).await;
+        assert_eq!(over, Err(StatusCode::TOO_MANY_REQUESTS), "1000 unlinked blobs is the cap");
+    }
+
     #[tokio::test]
     async fn every_upload_records_its_uploader_even_when_the_blob_exists() {
         let Some(pool) = test_pool("every_upload_records_its_uploader").await else { return };
