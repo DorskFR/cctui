@@ -1303,7 +1303,7 @@ fn spawn_reaper_sweeps(state: &AppState) {
     spawn_sweep(state, "reaper", |state| async move { reaper_sweep(&state).await });
     if Task::LabelIntentSweep.enabled(features) {
         spawn_sweep(state, "label_intents", |state| async move {
-            spawn_labels::sweep(&state.pool).await
+            spawn_labels::sweep(&state.pool).await;
         });
     }
     spawn_sweep(state, "usage_history", |state| async move { usage_history::sweep(&state) });
@@ -1339,7 +1339,7 @@ fn spawn_reaper_sweeps(state: &AppState) {
         notify::dispatcher::sweep(&state.pool, &state.config).await;
     });
     spawn_sweep(state, "notify_retention", |state| async move {
-        notify::retention::sweep(&state.pool).await
+        notify::retention::sweep(&state.pool).await;
     });
     spawn_sweep(
         state,
