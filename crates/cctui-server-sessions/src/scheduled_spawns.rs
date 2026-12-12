@@ -407,4 +407,67 @@ mod tests {
         assert!(!cancel(&pool, &bus, &later).await.unwrap());
         assert!(pending_for(&pool, std::slice::from_ref(&later)).await.unwrap().is_empty());
     }
+
+    /// Owner 1 claims the draft lane's batch and stalls past its leases; owner 2
+    /// retakes the lane and the same batch under a new claim token.
+    async fn stale_and_live_claims(pool: &sqlx::PgPool, draft: &str) -> (BatchEvent, BatchEvent) {
+        let lane = lane_of(pool, draft).await;
+        let filter = crate::inbox::claim::LaneFilter { lane: Some(lane), machine: None };
+        let owner_one = crate::inbox::claim::claim_lanes(pool, 1, filter).await.unwrap();
+        assert_eq!(owner_one.len(), 1, "owner 1");
+        let first = crate::inbox::claim::claim_batch(pool, lane).await.unwrap();
+        assert_eq!(first.len(), 1);
+        sqlx::query(
+            "UPDATE inbox_lanes SET claimed_until = now() - interval '1 second' WHERE id = $1",
+        )
+        .bind(lane)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE inbox_events SET status = 'pending', claim_token = NULL, \
+             next_attempt_at = now() - interval '1 second' WHERE lane_id = $1",
+        )
+        .bind(lane)
+        .execute(pool)
+        .await
+        .unwrap();
+        let owner_two = crate::inbox::claim::claim_lanes(pool, 1, filter).await.unwrap();
+        assert_eq!(owner_two.len(), 1, "owner 2");
+        let second = crate::inbox::claim::claim_batch(pool, lane).await.unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].batch_id, first[0].batch_id, "same logical batch");
+        assert_ne!(second[0].claim_token, first[0].claim_token, "a new batch generation");
+        (first[0].clone(), second[0].clone())
+    }
+
+    #[tokio::test]
+    async fn a_stale_launch_owner_cannot_drop_its_successors_claimed_batch() {
+        let name = "scheduled_spawn_stale_drop";
+        let Some(url) = cctui_server_kernel::test_support::db_url(name) else { return };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+            .expect("connect test db");
+        let draft = seed_draft(&pool, name).await;
+        schedule(&pool, &test_bus(), &draft, None, now()).await.unwrap();
+        let (stale, live) = stale_and_live_claims(&pool, &draft).await;
+
+        drop_batch(&pool, stale.batch_id).await.unwrap();
+
+        let (status, token): (String, Option<Uuid>) = sqlx::query_as(
+            "SELECT e.status, e.claim_token FROM inbox_events e \
+             JOIN inbox_lanes l ON l.id = e.lane_id WHERE l.key = $1",
+        )
+        .bind(lane_key(&draft))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (status.as_str(), token),
+            ("claimed", Some(live.claim_token)),
+            "a stale drop leaves owner 2's claimed batch untouched"
+        );
+    }
 }
