@@ -245,6 +245,11 @@ impl ConversationStore {
         Some(page)
     }
 
+    /// Forgets an in-flight gap whose reply may never land here.
+    pub const fn release_gap(&mut self) {
+        self.gap_outstanding = None;
+    }
+
     /// Claims the older-page fetch, returning the window to ask for. `None`
     /// when there is nothing older, a fetch is already in flight, or no page
     /// has landed yet — so holding the scroll at the top cannot stack requests.

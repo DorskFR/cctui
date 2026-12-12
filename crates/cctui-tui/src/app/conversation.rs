@@ -112,6 +112,7 @@ pub fn open(app: &mut App, session_id: String) -> Vec<Effect> {
     evict_cold_stores(app);
 
     let store = app.conversation_mut(&session_id);
+    store.release_gap();
     let page = ConversationStore::latest_request();
     let etag = store.etag().map(str::to_owned);
     vec![
@@ -886,6 +887,19 @@ mod tests {
                 gap_fetches(&resync(&mut app, "s-a")),
                 vec![("s-a".to_owned(), PageRequest::after(6))],
                 "the failure releases the debounce"
+            );
+        }
+
+        #[test]
+        fn reopening_releases_a_gap_fetch_left_in_flight() {
+            let mut app = opened_at_seq_six();
+            assert_eq!(gap_fetches(&resync(&mut app, "s-a")).len(), 1);
+            reduce(&mut app, Action::LeaveConversation);
+            open(&mut app, "s-a".to_owned());
+
+            assert_eq!(
+                gap_fetches(&resync(&mut app, "s-a")),
+                vec![("s-a".to_owned(), PageRequest::after(6))],
             );
         }
 
