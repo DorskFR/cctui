@@ -97,6 +97,7 @@ fn read_ctx(user_id: uuid::Uuid) -> cctui_server_kernel::auth::AuthContext {
         key_id: uuid::Uuid::nil(),
         machine_id: None,
         scopes: std::iter::once(cctui_server_kernel::auth::Scope::Read).collect(),
+        expires_at: None,
     }
 }
 

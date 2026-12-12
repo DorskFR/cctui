@@ -143,10 +143,11 @@ pub async fn enroll<S: DispatchCore + crate::hooks::DispatchAccountStore>(
         None => None,
     };
 
-    // Grant {read, spawn, dispatch} ∩ ceiling, read before anything is written so a
-    // DB error fails the enroll rather than minting a scopeless key.
-    let mut grant = cctui_server_kernel::store::acls::user_ceiling(state.pool(), user_id).await?;
-    grant.retain(|s| matches!(s, Scope::Read | Scope::Spawn | Scope::Dispatch));
+    // Read before anything is written so a DB error fails the enroll rather
+    // than minting a scopeless key.
+    let ceiling = cctui_server_kernel::store::acls::user_ceiling(state.pool(), user_id).await?;
+    let grant = cctui_server_kernel::key_authority::Grant::dispatcher_enrollment(&ctx, &ceiling)
+        .ok_or_else(|| AppError::new(StatusCode::FORBIDDEN, "the enroll scope is required"))?;
 
     insert_dispatcher(
         state.pool(),
@@ -178,7 +179,7 @@ pub async fn enroll<S: DispatchCore + crate::hooks::DispatchAccountStore>(
             kind: "dispatcher",
             machine_id: None,
             dispatcher_id: Some(dispatcher_id),
-            expires_at: None,
+            session_id: None,
             passkey_id: None,
         },
         grant,

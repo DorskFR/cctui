@@ -4,4 +4,4 @@ export type MintKeyResponse = { id: string,
 /**
  * The plaintext token — returned ONCE, never recoverable after.
  */
-key: string, scopes: Array<string>, };
+key: string, scopes: Array<string>, expires_at: string | null, };

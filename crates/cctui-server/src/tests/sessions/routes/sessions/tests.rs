@@ -516,6 +516,7 @@ async fn the_result_route_is_owner_only_and_unknown_ids_are_404() {
         key_id: uuid::Uuid::new_v4(),
         machine_id: None,
         scopes: std::collections::BTreeSet::new(),
+        expires_at: None,
     };
     assert_eq!(
         cctui_server_kernel::authz::authorize_session_read(&ctx(owner), &sid, &state.pool).await,
@@ -1557,6 +1558,7 @@ async fn an_undo_inside_the_window_keeps_the_session_alive() {
         key_id: uuid::Uuid::new_v4(),
         machine_id: None,
         scopes: std::collections::BTreeSet::new(),
+        expires_at: None,
     };
     let status = super::unarchive_session(
         axum::extract::State(state.clone()),
@@ -1594,6 +1596,7 @@ async fn search_without_transcript_search(
         key_id: uuid::Uuid::new_v4(),
         machine_id: None,
         scopes: std::collections::BTreeSet::new(),
+        expires_at: None,
     };
     super::search_sessions(
         axum::extract::State(state),
@@ -1749,6 +1752,7 @@ async fn an_undo_on_another_replica_restores_the_children() {
         key_id: uuid::Uuid::new_v4(),
         machine_id: None,
         scopes: std::collections::BTreeSet::new(),
+        expires_at: None,
     };
     super::unarchive_session(
         axum::extract::State(state.clone()),

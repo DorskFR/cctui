@@ -189,6 +189,21 @@ async fn a_failing_batch_backs_off_then_dead_letters() {
     assert_eq!((rows[0].0.as_str(), rows[0].1), ("dead", MAX_ATTEMPTS));
 }
 
+/// Reclaim stranded events and check `lane`'s are back to pending: other tests
+/// share the database and may reclaim them first, so the global count is no
+/// signal.
+async fn reclaim_lane(pool: &PgPool, lane: Uuid) {
+    reclaim_stranded(pool).await.unwrap();
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM inbox_events WHERE lane_id = $1 AND status = 'pending'",
+    )
+    .bind(lane)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(pending, 2, "both stranded events are back to pending");
+}
+
 #[tokio::test]
 async fn a_stranded_batch_is_retaken_whole_under_its_batch_id() {
     let Some(pool) = pool("inbox_stranded").await else { return };
@@ -202,7 +217,7 @@ async fn a_stranded_batch_is_retaken_whole_under_its_batch_id() {
     .execute(&pool)
     .await
     .unwrap();
-    assert!(reclaim_stranded(&pool).await.unwrap() >= 2);
+    reclaim_lane(&pool, lane).await;
     let owner: Uuid = sqlx::query_scalar("SELECT user_id FROM inbox_lanes WHERE id = $1")
         .bind(lane)
         .fetch_one(&pool)
@@ -381,7 +396,7 @@ async fn overlap(pool: &PgPool, name: &str) -> Overlap {
     .execute(pool)
     .await
     .unwrap();
-    assert!(reclaim_stranded(pool).await.unwrap() >= 2);
+    reclaim_lane(pool, lane).await;
     let owner_two = claim_lanes(pool, 10, only(lane)).await.unwrap();
     assert_eq!(owner_two.len(), 1, "owner 2");
     assert_ne!(owner_one[0].claim_token, owner_two[0].claim_token, "a new lane generation");

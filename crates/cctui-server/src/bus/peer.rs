@@ -1215,6 +1215,7 @@ mod tests {
             key_id: Uuid::new_v4(),
             machine_id: None,
             scopes: std::iter::once(cctui_server_kernel::auth::Scope::Read).collect(),
+            expires_at: None,
         }
     }
 
@@ -1677,6 +1678,7 @@ mod tests {
             key_id: Uuid::new_v4(),
             machine_id: None,
             scopes: [Scope::Read, Scope::Dispatch].into_iter().collect(),
+            expires_at: None,
         };
         let request = cctui_proto::api::DispatchRequest {
             dispatcher: name.clone(),

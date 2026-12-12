@@ -41,7 +41,13 @@ pub async fn enqueue(
 /// Acts with the scopes `user` holds now, not those of the key that queued the work.
 pub async fn acting_as(pool: &PgPool, user: Uuid) -> sqlx::Result<AuthContext> {
     let scopes = crate::store::acls::user_ceiling(pool, user).await?;
-    Ok(AuthContext { user_id: user, key_id: Uuid::nil(), machine_id: None, scopes })
+    Ok(AuthContext {
+        user_id: user,
+        key_id: Uuid::nil(),
+        machine_id: None,
+        scopes,
+        expires_at: None,
+    })
 }
 
 /// Launch as whoever queued the spawn.

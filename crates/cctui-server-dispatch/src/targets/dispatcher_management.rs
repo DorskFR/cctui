@@ -388,10 +388,13 @@ mod tests {
                 kind: "dispatcher",
                 machine_id: None,
                 dispatcher_id: Some(dispatcher_id),
-                expires_at: None,
+                session_id: None,
                 passkey_id: None,
             },
-            std::iter::once(Scope::Dispatch),
+            cctui_server_kernel::key_authority::Grant::fixture(
+                std::iter::once(Scope::Dispatch),
+                None,
+            ),
         )
         .await
         .unwrap();

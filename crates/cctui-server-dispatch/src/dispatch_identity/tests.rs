@@ -294,10 +294,16 @@ async fn seed_dispatcher(pool: &PgPool) -> (Uuid, String) {
         kind: "dispatcher",
         machine_id: None,
         dispatcher_id: Some(dispatcher_id),
-        expires_at: None,
+        session_id: None,
         passkey_id: None,
     };
-    register_key(pool, key, std::iter::once(Scope::Dispatch)).await.unwrap();
+    register_key(
+        pool,
+        key,
+        cctui_server_kernel::key_authority::Grant::fixture(std::iter::once(Scope::Dispatch), None),
+    )
+    .await
+    .unwrap();
     (dispatcher_id, token)
 }
 

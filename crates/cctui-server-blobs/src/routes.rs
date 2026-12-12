@@ -86,20 +86,12 @@ pub async fn put_blob<S: KernelContext>(
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    match admits_upload(state.pool(), user_id, &hash, body.len()).await {
-        Ok(true) => {}
-        Ok(false) => return Err(StatusCode::TOO_MANY_REQUESTS),
-        Err(e) => {
-            tracing::error!("blob quota: {e}");
-            return Err(StatusCode::INTERNAL_SERVER_ERROR);
-        }
-    }
-
     let media_type = sniff_media_type("", &body);
 
     match store_upload(state.pool(), &body, Some(media_type), user_id).await {
-        Ok(StoredBlob { created: true, .. }) => Ok(StatusCode::CREATED),
-        Ok(StoredBlob { created: false, .. }) => Ok(StatusCode::OK),
+        Ok(Some(StoredBlob { created: true, .. })) => Ok(StatusCode::CREATED),
+        Ok(Some(StoredBlob { created: false, .. })) => Ok(StatusCode::OK),
+        Ok(None) => Err(StatusCode::TOO_MANY_REQUESTS),
         Err(e) => {
             tracing::error!("blob store: {e}");
             Err(StatusCode::INTERNAL_SERVER_ERROR)
@@ -107,35 +99,24 @@ pub async fn put_blob<S: KernelContext>(
     }
 }
 
-/// A hash already stored costs nothing new. Only blobs inside the sweep's grace
-/// period count: older unlinked ones are on their way out.
-async fn admits_upload(
-    pool: &sqlx::PgPool,
-    user_id: uuid::Uuid,
-    hash: &str,
-    len: usize,
-) -> sqlx::Result<bool> {
-    sqlx::query_scalar(concat!(
-        "SELECT EXISTS (SELECT 1 FROM daemon_blobs WHERE hash = $2) \
-           OR (count(*) < $3 AND COALESCE(sum(b.byte_len), 0) + $4 <= $5) \
-         FROM blob_uploaders u JOIN daemon_blobs b ON b.hash = u.hash \
-         WHERE u.user_id = $1 AND b.created_at > now() - make_interval(secs => $6) AND ",
-        crate::unreferenced_blob!(),
-    ))
-    .bind(user_id)
-    .bind(hash)
-    .bind(MAX_UNLINKED_BLOBS_PER_USER)
-    .bind(i64::try_from(len).unwrap_or(i64::MAX))
-    .bind(MAX_UNLINKED_BLOB_BYTES_PER_USER)
-    .bind(blob_store::UNLINKED_BLOB_GRACE.as_secs_f64())
-    .fetch_one(pool)
-    .await
-}
+/// A hash already stored costs nothing new. Every unreferenced blob the user
+/// uploaded counts until it is collected.
+const ADMITS_UPLOAD_SQL: &str = concat!(
+    "SELECT EXISTS (SELECT 1 FROM daemon_blobs WHERE hash = $2) \
+       OR (count(*) < $3 AND COALESCE(sum(b.byte_len), 0) + $4 <= $5) \
+     FROM blob_uploaders u JOIN daemon_blobs b ON b.hash = u.hash \
+     WHERE u.user_id = $1 AND ",
+    crate::unreferenced_blob!(),
+);
 
 pub use cctui_server_kernel::blobs_types::StoredBlob;
 
-/// [`store_blob`] that records `user_id` as an uploader, also when the hash
-/// was already stored: the upload proves the user holds the bytes.
+/// [`store_blob`] that records `user_id` as an uploader, or `None` past the
+/// user's unlinked-blob quota.
+///
+/// The uploader is recorded also when the hash was already stored: the upload
+/// proves the user holds the bytes. One user's uploads are serialized across
+/// replicas so the quota holds under concurrency.
 #[tracing::instrument(
     target = "otel",
     skip_all,
@@ -146,8 +127,23 @@ pub async fn store_upload(
     bytes: &[u8],
     media_type: Option<&str>,
     user_id: uuid::Uuid,
-) -> Result<StoredBlob, sqlx::Error> {
+) -> Result<Option<StoredBlob>, sqlx::Error> {
     let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('blob_quota'), hashtext($1::uuid::text))")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    let admitted: bool = sqlx::query_scalar(ADMITS_UPLOAD_SQL)
+        .bind(user_id)
+        .bind(hex::encode(Sha256::digest(bytes)))
+        .bind(MAX_UNLINKED_BLOBS_PER_USER)
+        .bind(i64::try_from(bytes.len()).unwrap_or(i64::MAX))
+        .bind(MAX_UNLINKED_BLOB_BYTES_PER_USER)
+        .fetch_one(&mut *tx)
+        .await?;
+    if !admitted {
+        return Ok(None);
+    }
     let stored = store_blob_in(&mut tx, bytes, media_type).await?;
     sqlx::query(
         "INSERT INTO blob_uploaders (hash, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
@@ -157,7 +153,7 @@ pub async fn store_upload(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(stored)
+    Ok(Some(stored))
 }
 
 /// Idempotent: an existing hash is left as is (`created: false`).
@@ -564,16 +560,27 @@ mod tests {
         Uploader { user, token }
     }
 
+    fn upload_payload() -> Vec<u8> {
+        format!("blob-quota-upload-{}", uuid::Uuid::new_v4()).into_bytes()
+    }
+
     async fn upload(
         pool: &sqlx::PgPool,
         who: &Uploader,
     ) -> (Result<StatusCode, StatusCode>, String) {
+        upload_bytes(pool.clone(), who.token.clone(), upload_payload()).await
+    }
+
+    async fn upload_bytes(
+        pool: sqlx::PgPool,
+        token: String,
+        bytes: Vec<u8>,
+    ) -> (Result<StatusCode, StatusCode>, String) {
         use cctui_server_kernel::test_support::TestHost;
-        let bytes = format!("blob-quota-upload-{}", uuid::Uuid::new_v4()).into_bytes();
         let hash = hex::encode(Sha256::digest(&bytes));
-        let state = TestHost::new(pool.clone());
+        let state = TestHost::new(pool);
         let (mut parts, ()) = axum::http::Request::builder()
-            .header(header::AUTHORIZATION, format!("Bearer {}", who.token))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
             .body(())
             .unwrap()
             .into_parts();
@@ -663,6 +670,144 @@ mod tests {
         assert_eq!(over, Err(StatusCode::TOO_MANY_REQUESTS), "1000 unlinked blobs is the cap");
     }
 
+    const RACERS: usize = 4;
+
+    /// Fires every payload at once while the user's row is held `FOR UPDATE`.
+    /// Storing an upload records its uploader, whose foreign key waits on that
+    /// row, so every racer is parked past its admission or behind whatever
+    /// serializes admission. The row is released once all racers wait on a
+    /// lock, or after a bound, so the outcome is checked either way.
+    async fn race_uploads(
+        pool: &sqlx::PgPool,
+        who: &Uploader,
+        payloads: Vec<Vec<u8>>,
+    ) -> Vec<Result<StatusCode, StatusCode>> {
+        use std::str::FromStr;
+        let url = cctui_server_kernel::test_support::db_url("blob_quota_race").unwrap();
+        let app = format!("blob-quota-race-{}", uuid::Uuid::new_v4().simple());
+        let racers = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(u32::try_from(payloads.len()).unwrap() + 1)
+            .connect_with(
+                sqlx::postgres::PgConnectOptions::from_str(&url).unwrap().application_name(&app),
+            )
+            .await
+            .expect("connect test db");
+        let mut hold = pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE")
+            .bind(who.user)
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        let racing = payloads.len();
+        let tasks: Vec<_> = payloads
+            .into_iter()
+            .map(|bytes| tokio::spawn(upload_bytes(racers.clone(), who.token.clone(), bytes)))
+            .collect();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity \
+                 WHERE application_name = $1 AND wait_event_type = 'Lock'",
+            )
+            .bind(&app)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if usize::try_from(waiting).unwrap() >= racing || tokio::time::Instant::now() > deadline
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        hold.commit().await.unwrap();
+        let mut statuses = Vec::with_capacity(racing);
+        for task in tasks {
+            statuses.push(task.await.unwrap().0);
+        }
+        racers.close().await;
+        statuses
+    }
+
+    async fn unlinked_held(pool: &sqlx::PgPool, who: &Uploader) -> (i64, i64) {
+        sqlx::query_as(
+            "SELECT count(*), COALESCE(sum(b.byte_len), 0)::bigint \
+             FROM blob_uploaders u JOIN daemon_blobs b ON b.hash = u.hash WHERE u.user_id = $1",
+        )
+        .bind(who.user)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    fn created(statuses: &[Result<StatusCode, StatusCode>]) -> usize {
+        statuses.iter().filter(|s| **s == Ok(StatusCode::CREATED)).count()
+    }
+
+    #[tokio::test]
+    async fn concurrent_uploads_at_the_edge_of_the_count_quota_store_only_one() {
+        let Some(pool) = test_pool("blob_concurrent_uploads_count_quota").await else { return };
+        let who = uploader(&pool).await;
+        let cap = usize::try_from(MAX_UNLINKED_BLOBS_PER_USER).unwrap();
+        let seeded = seed_unlinked(&pool, &who, i32::try_from(cap - 1).unwrap(), 1).await;
+
+        let statuses =
+            race_uploads(&pool, &who, (0..RACERS).map(|_| upload_payload()).collect()).await;
+        let (held, _) = unlinked_held(&pool, &who).await;
+        drop_uploader(&pool, &who, seeded).await;
+        assert_eq!(created(&statuses), 1, "one slot left admits one upload: {statuses:?}");
+        assert!(held <= MAX_UNLINKED_BLOBS_PER_USER, "{held} unlinked blobs held past the cap");
+    }
+
+    #[tokio::test]
+    async fn concurrent_uploads_at_the_edge_of_the_byte_quota_store_only_one() {
+        let Some(pool) = test_pool("blob_concurrent_uploads_byte_quota").await else { return };
+        let who = uploader(&pool).await;
+        let payloads: Vec<Vec<u8>> = (0..RACERS).map(|_| upload_payload()).collect();
+        let each = i64::try_from(payloads[0].len()).unwrap();
+        assert!(payloads.iter().all(|p| i64::try_from(p.len()).unwrap() == each));
+        let seeded = seed_unlinked(&pool, &who, 1, MAX_UNLINKED_BLOB_BYTES_PER_USER - each).await;
+
+        let statuses = race_uploads(&pool, &who, payloads).await;
+        let (_, bytes) = unlinked_held(&pool, &who).await;
+        drop_uploader(&pool, &who, seeded).await;
+        assert_eq!(created(&statuses), 1, "room for one payload admits one: {statuses:?}");
+        assert!(bytes <= MAX_UNLINKED_BLOB_BYTES_PER_USER, "{bytes} unlinked bytes past the cap");
+    }
+
+    #[tokio::test]
+    async fn unlinked_blobs_past_the_grace_still_count_until_collected() {
+        let Some(pool) = test_pool("blob_quota_counts_uncollected_stale_blobs").await else {
+            return;
+        };
+        let who = uploader(&pool).await;
+        let cap = i32::try_from(MAX_UNLINKED_BLOBS_PER_USER).unwrap();
+        let seeded = seed_unlinked(&pool, &who, cap, 1).await;
+        // Another test's sweep would collect the aged rows; the share lock holds
+        // them off without blocking the age update.
+        let mut pinned = pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM daemon_blobs WHERE hash = ANY($1) FOR KEY SHARE")
+            .bind(&seeded)
+            .execute(&mut *pinned)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE daemon_blobs SET created_at = now() - interval '2 days' WHERE hash = ANY($1)",
+        )
+        .bind(&seeded)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let (over, _) = upload(&pool, &who).await;
+        pinned.commit().await.unwrap();
+        drop_uploader(&pool, &who, seeded).await;
+        assert_eq!(
+            over,
+            Err(StatusCode::TOO_MANY_REQUESTS),
+            "stale unlinked blobs the sweep has not collected still hold their quota"
+        );
+    }
+
     #[tokio::test]
     async fn every_upload_records_its_uploader_even_when_the_blob_exists() {
         let Some(pool) = test_pool("every_upload_records_its_uploader").await else { return };
@@ -677,9 +822,9 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let created = store_upload(&pool, &bytes, Some("image/png"), first).await.unwrap();
+        let created = store_upload(&pool, &bytes, Some("image/png"), first).await.unwrap().unwrap();
         assert!(created.created);
-        let again = store_upload(&pool, &bytes, Some("image/png"), second).await.unwrap();
+        let again = store_upload(&pool, &bytes, Some("image/png"), second).await.unwrap().unwrap();
         assert!(!again.created, "the second upload finds the blob stored");
         let mut uploaders: Vec<uuid::Uuid> =
             sqlx::query_scalar("SELECT user_id FROM blob_uploaders WHERE hash = $1")

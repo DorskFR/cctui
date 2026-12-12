@@ -210,24 +210,24 @@ async fn mint_ephemeral_dispatch_key(
 
     let ceiling =
         cctui_server_kernel::store::acls::user_ceiling(state.dispatch_pool(), user_id).await?;
-    let scopes = cctui_server_kernel::auth::worker_key_scopes(&ceiling);
-    let key_id: (uuid::Uuid,) = sqlx::query_as(
-        "INSERT INTO auth_keys \
-           (user_id, key_hash, key_preview, label, kind, machine_id, session_id, expires_at) \
-         VALUES ($1, $2, $3, $4, 'ephemeral', $5, $6, $7) \
-         ON CONFLICT (key_hash) DO UPDATE SET label = EXCLUDED.label \
-         RETURNING id",
+    let preview = cctui_server_kernel::auth::token_preview(&token);
+    let label = format!("dispatch session {session_id}");
+    cctui_server_kernel::auth::register_key(
+        state.dispatch_pool(),
+        cctui_server_kernel::auth::NewKey {
+            user_id,
+            key_hash: &key_hash,
+            key_preview: Some(&preview),
+            label: Some(&label),
+            kind: "ephemeral",
+            machine_id: Some(machine_id),
+            dispatcher_id: None,
+            session_id: Some(session_id),
+            passkey_id: None,
+        },
+        cctui_server_kernel::key_authority::Grant::ephemeral_dispatch(&ceiling, expires_at),
     )
-    .bind(user_id)
-    .bind(&key_hash)
-    .bind(cctui_server_kernel::auth::token_preview(&token))
-    .bind(format!("dispatch session {session_id}"))
-    .bind(machine_id)
-    .bind(session_id)
-    .bind(expires_at)
-    .fetch_one(state.dispatch_pool())
     .await?;
-    cctui_server_kernel::store::acls::grant_key(state.dispatch_pool(), key_id.0, scopes).await?;
     tracing::info!(%user_id, %machine_id, %session_id, "minted ephemeral dispatch key");
     Ok(token)
 }

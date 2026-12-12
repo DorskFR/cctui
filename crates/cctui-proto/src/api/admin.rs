@@ -165,6 +165,7 @@ pub struct MintKeyResponse {
     /// The plaintext token — returned ONCE, never recoverable after.
     pub key: String,
     pub scopes: Vec<String>,
+    pub expires_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Deserialize)]

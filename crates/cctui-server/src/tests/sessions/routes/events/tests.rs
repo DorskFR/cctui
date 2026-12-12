@@ -19,7 +19,7 @@ fn ctx(uid: Uuid, admin: bool) -> Extension<AuthContext> {
     if admin {
         scopes.insert(cctui_server_kernel::auth::Scope::Admin);
     }
-    Extension(AuthContext { user_id: uid, key_id: uid, machine_id: None, scopes })
+    Extension(AuthContext { user_id: uid, key_id: uid, machine_id: None, scopes, expires_at: None })
 }
 
 /// Every route shows a user only their own rows; system rows need admin.

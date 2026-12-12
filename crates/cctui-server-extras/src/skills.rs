@@ -425,6 +425,7 @@ mod tests {
             key_id: Uuid::new_v4(),
             machine_id: Some(machine_id),
             scopes: std::collections::BTreeSet::new(),
+            expires_at: None,
         };
         let chunk = bytes::Bytes::from(vec![0u8; 64 * 1024]);
         let chunks = crate::skill_store::MAX_SKILL_BYTES / chunk.len() as u64 + 1;

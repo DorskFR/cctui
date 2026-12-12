@@ -64,6 +64,7 @@ async fn a_repeat_schedule_carries_the_drafts_whole_payload_and_sealed_env() {
         key_id: uuid::Uuid::new_v4(),
         machine_id: None,
         scopes: [Scope::Read, Scope::Spawn, Scope::Dispatch].into_iter().collect(),
+        expires_at: None,
     };
     let (draft, draft_env) = seed_draft(&state, owner.machine).await;
 

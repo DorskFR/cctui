@@ -52,6 +52,7 @@ mod tests {
             key_id: Uuid::new_v4(),
             machine_id: machine.then(Uuid::new_v4),
             scopes: scopes.iter().copied().collect(),
+            expires_at: None,
         };
         Principal { ctx, bound: None, kind }
     }

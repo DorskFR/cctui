@@ -355,7 +355,13 @@ fn clamp_macros_keeps_well_formed_items_and_drops_an_empty_off_block() {
 }
 
 fn ctx(user_id: Uuid) -> AuthContext {
-    AuthContext { user_id, key_id: Uuid::new_v4(), machine_id: None, scopes: BTreeSet::new() }
+    AuthContext {
+        user_id,
+        key_id: Uuid::new_v4(),
+        machine_id: None,
+        scopes: BTreeSet::new(),
+        expires_at: None,
+    }
 }
 
 #[tokio::test]

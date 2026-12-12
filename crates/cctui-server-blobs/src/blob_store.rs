@@ -179,11 +179,12 @@ impl BlobStore {
         skip_all,
         fields(code.function.name = "delete_external", hash = %hash),
     )]
-    pub async fn delete_external(&self, hash: &str) {
+    /// An object that is already gone counts as deleted.
+    pub async fn delete_external(&self, hash: &str) -> anyhow::Result<()> {
         if !is_sha256_hex(hash) {
-            return;
+            anyhow::bail!("invalid blob key");
         }
-        let result = match self {
+        match self {
             Self::Postgres => Ok(()),
             Self::File(root) => tokio::fs::remove_file(root.join(hash)).await.or_else(|e| {
                 if e.kind() == std::io::ErrorKind::NotFound {
@@ -193,9 +194,6 @@ impl BlobStore {
                 }
             }),
             Self::S3 { client, prefix } => client.delete_object(&format!("{prefix}{hash}")).await,
-        };
-        if let Err(e) = result {
-            tracing::warn!(hash, "external blob delete failed: {e:#}");
         }
     }
 }
@@ -301,7 +299,8 @@ async fn collect_unreferenced(
 }
 
 /// With `older_than`, the age is checked on the locked row, so a re-upload
-/// that restarted its grace period while the sweep waited keeps it.
+/// that restarted its grace period while the sweep waited keeps it. A failed
+/// object delete rolls back and keeps the row for the next sweep.
 async fn collect(
     pool: &sqlx::PgPool,
     store: &BlobStore,
@@ -324,8 +323,9 @@ async fn collect(
         return Ok(false);
     }
     sqlx::query("DELETE FROM daemon_blobs WHERE hash = $1").bind(hash).execute(&mut *tx).await?;
-    if file_stored {
-        store.delete_external(hash).await;
+    if file_stored && let Err(e) = store.delete_external(hash).await {
+        tracing::warn!(hash, "external blob delete failed, kept for the next sweep: {e:#}");
+        return Ok(false);
     }
     tx.commit().await?;
     Ok(true)
@@ -483,8 +483,8 @@ mod tests {
         tokio::fs::write(dir.path().join(&hash), b"damaged").await.unwrap();
         assert!(store.read_external(&hash, len).await.is_err());
         assert!(store.write_external(&hash, bytes).await.is_err());
-        store.delete_external(&hash).await;
-        store.delete_external(&hash).await;
+        store.delete_external(&hash).await.unwrap();
+        store.delete_external(&hash).await.unwrap();
         assert!(!dir.path().join(&hash).exists());
     }
 
@@ -694,6 +694,118 @@ mod tests {
             .unwrap();
         assert!(!collected && kept, "the age is checked on the row the re-upload committed");
         assert!(dir.path().join(&hash).exists());
+    }
+
+    /// Older than `COLLECT_GRACE` but younger than the hour other tests sweep
+    /// with, so only the test that aged the row collects it.
+    const AGED: &str = "now() - interval '30 minutes'";
+    const COLLECT_GRACE: Option<f64> = Some(600.0);
+
+    async fn age(pool: &sqlx::PgPool, hash: &str) {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE daemon_blobs SET created_at = {AGED} WHERE hash = $1"
+        )))
+        .bind(hash)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn forget(pool: &sqlx::PgPool, hash: &str) {
+        sqlx::query("DELETE FROM daemon_blobs WHERE hash = $1")
+            .bind(hash)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_external_delete_keeps_the_row_until_the_store_recovers() {
+        let Some(pool) = gc_pool("blob_gc_failed_external_delete").await else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let store_ = BlobStore::File(dir.path().to_owned());
+        let hash = store(&pool, &store_, "undeletable").await;
+        let object = dir.path().join(&hash);
+        let bytes = tokio::fs::read(&object).await.unwrap();
+        age(&pool, &hash).await;
+        // A non-empty directory cannot be unlinked, also by root.
+        tokio::fs::remove_file(&object).await.unwrap();
+        tokio::fs::create_dir(&object).await.unwrap();
+        tokio::fs::write(object.join("pinned"), b"").await.unwrap();
+
+        let failed = collect(&pool, &store_, &hash, COLLECT_GRACE).await;
+        let kept = row_exists(&pool, &hash).await;
+        tokio::fs::remove_dir_all(&object).await.unwrap();
+        tokio::fs::write(&object, &bytes).await.unwrap();
+        let recovered = collect(&pool, &store_, &hash, COLLECT_GRACE).await;
+        let row_gone = !row_exists(&pool, &hash).await;
+        forget(&pool, &hash).await;
+
+        assert!(!matches!(failed, Ok(true)), "a failed delete is not collected: {failed:?}");
+        assert!(kept, "the row stays for the next sweep to retry");
+        assert!(matches!(recovered, Ok(true)), "the next sweep collects it: {recovered:?}");
+        assert!(row_gone && !object.exists(), "row and object both go once the store recovers");
+    }
+
+    /// Makes the commit of any transaction that deletes `hash`'s row fail.
+    struct FailingCommit {
+        name: String,
+    }
+
+    impl FailingCommit {
+        async fn install(pool: &sqlx::PgPool, hash: &str) -> Self {
+            assert!(is_sha256_hex(hash));
+            let name = format!("blob_commit_fails_{}", uuid::Uuid::new_v4().simple());
+            for sql in [
+                format!(
+                    "CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS \
+                     $$BEGIN RAISE EXCEPTION 'commit refused'; END$$"
+                ),
+                format!(
+                    "CREATE CONSTRAINT TRIGGER {name} AFTER DELETE ON daemon_blobs \
+                     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW \
+                     WHEN (OLD.hash = '{hash}') EXECUTE FUNCTION {name}()"
+                ),
+            ] {
+                sqlx::query(sqlx::AssertSqlSafe(sql)).execute(pool).await.unwrap();
+            }
+            Self { name }
+        }
+
+        async fn remove(self, pool: &sqlx::PgPool) {
+            let name = self.name;
+            for sql in
+                [format!("DROP TRIGGER {name} ON daemon_blobs"), format!("DROP FUNCTION {name}()")]
+            {
+                sqlx::query(sqlx::AssertSqlSafe(sql)).execute(pool).await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_object_lost_to_a_failed_collection_commit_is_rewritten_by_the_next_upload() {
+        let Some(pool) = gc_pool("blob_gc_failed_commit").await else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let store_ = BlobStore::File(dir.path().to_owned());
+        let hash = store(&pool, &store_, "commit refused").await;
+        let object = dir.path().join(&hash);
+        let bytes = tokio::fs::read(&object).await.unwrap();
+        age(&pool, &hash).await;
+
+        let failing = FailingCommit::install(&pool, &hash).await;
+        let collected = collect(&pool, &store_, &hash, COLLECT_GRACE).await;
+        failing.remove(&pool).await;
+        let kept = row_exists(&pool, &hash).await;
+        let mut conn = pool.acquire().await.unwrap();
+        let again = crate::routes::store_blob_with(&mut conn, &store_, &bytes, None).await;
+        let read = crate::routes::read_blob_with(&mut conn, &store_, &hash).await;
+        drop(conn);
+        forget(&pool, &hash).await;
+
+        assert!(!matches!(collected, Ok(true)), "a refused commit is not collected: {collected:?}");
+        assert!(kept, "the refused commit keeps the row");
+        assert!(again.is_ok_and(|s| !s.created), "the upload finds the kept row");
+        assert_eq!(read.unwrap(), Some(bytes), "the kept row serves its bytes again");
     }
 
     #[tokio::test]

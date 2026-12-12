@@ -21,6 +21,7 @@ fn caller(user_id: Uuid, scopes: &[Scope]) -> AuthContext {
         key_id: Uuid::new_v4(),
         machine_id: None,
         scopes: scopes.iter().copied().collect(),
+        expires_at: None,
     }
 }
 

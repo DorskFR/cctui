@@ -15,6 +15,7 @@ use cctui_server_kernel::auth::{
     AuthContext, Scope, machine_token, mint_secret, sha256_hex, user_token,
 };
 use cctui_server_kernel::error::AppError;
+use cctui_server_kernel::key_authority::{Grant, ManagedKey};
 
 pub use cctui_proto::api::admin::{
     ApiKeyRow, CreateUserRequest, CreateUserResponse, MachineRow, MintKeyRequest, MintKeyResponse,
@@ -86,10 +87,10 @@ pub async fn create_user<S: IdentityContext>(
             kind: "user",
             machine_id: None,
             dispatcher_id: None,
-            expires_at: None,
+            session_id: None,
             passkey_id: None,
         },
-        default_ceiling,
+        Grant::primary(default_ceiling.into()),
     )
     .await
     {
@@ -151,25 +152,26 @@ pub async fn rotate_user<S: IdentityContext>(
 
 /// Replace a user's primary credential: retire the old secret everywhere auth
 /// would accept it, then mint the replacement with the owner's current ceiling
-/// as its grant. One transaction, so the user is never left with two live keys
-/// or none. Returns the new plaintext token.
+/// as its grant. One transaction holding the user row, so even concurrent
+/// rotations never leave two live keys or none. Returns the new plaintext token.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "rotate_primary_key", target_user_id = %id))]
 async fn rotate_primary_key(pool: &sqlx::PgPool, id: Uuid) -> Result<String, AppError> {
-    let old_hash: Option<(String,)> =
-        sqlx::query_as("SELECT key_hash FROM users WHERE id = $1 AND revoked_at IS NULL")
-            .bind(id)
-            .fetch_optional(pool)
-            .await?;
-    let Some((old_hash,)) = old_hash else {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "user not found"));
-    };
     let secret = mint_secret();
     let token = user_token(&secret);
     let hash = sha256_hex(&token);
     let preview = cctui_server_kernel::auth::token_preview(&token);
-    let ceiling = cctui_server_kernel::store::acls::user_ceiling(pool, id).await?;
 
     let mut tx = pool.begin().await?;
+    let old_hash: Option<String> = sqlx::query_scalar(
+        "SELECT key_hash FROM users WHERE id = $1 AND revoked_at IS NULL FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(old_hash) = old_hash else {
+        return Err(AppError::new(StatusCode::NOT_FOUND, "user not found"));
+    };
+    let ceiling = cctui_server_kernel::store::acls::user_ceiling(&mut *tx, id).await?;
     crate::identity::me::retire_hash(&mut tx, &old_hash).await?;
     sqlx::query("UPDATE users SET key_hash = $1 WHERE id = $2")
         .bind(&hash)
@@ -186,10 +188,10 @@ async fn rotate_primary_key(pool: &sqlx::PgPool, id: Uuid) -> Result<String, App
             kind: "user",
             machine_id: None,
             dispatcher_id: None,
-            expires_at: None,
+            session_id: None,
             passkey_id: None,
         },
-        ceiling,
+        Grant::primary(ceiling),
     )
     .await?;
     tx.commit().await?;
@@ -586,8 +588,7 @@ pub async fn rotate_machine<S: IdentityContext>(
                 .fetch_optional(state.pool())
                 .await?;
         if let Some((user_id, name)) = owner {
-            let grant = cctui_server_kernel::auth::credential_ceiling(
-                &cctui_server_kernel::auth::KeyKind::Machine,
+            let grant = Grant::machine_rotation(
                 cctui_server_kernel::store::acls::user_ceiling(state.pool(), user_id).await?,
             );
             if let Err(e) = cctui_server_kernel::auth::register_key(
@@ -600,7 +601,7 @@ pub async fn rotate_machine<S: IdentityContext>(
                     kind: "machine",
                     machine_id: Some(id),
                     dispatcher_id: None,
-                    expires_at: None,
+                    session_id: None,
                     passkey_id: None,
                 },
                 grant,
@@ -617,11 +618,9 @@ pub async fn rotate_machine<S: IdentityContext>(
 }
 
 // ===========================================================================
-// per-user scope (ceiling) + per-key (grant) management for the
-// Users page. Cross-user actions require the `admin` scope; a user may always
-// manage its OWN ceiling (read-only) and its OWN keys (mint/revoke/edit scopes).
-// Edits are plain INSERT/DELETE on the acl tables, constrained key ⊆ user, and
-// the auth cache is purged so a change takes effect immediately for live keys.
+// Per-user ceiling and per-key grant management for the Users page. Every key
+// a caller mints, edits or revokes is held to `key_authority`: never more than
+// the credential that could have issued it.
 // ===========================================================================
 
 /// Allow if the caller is admin, or is acting on its own account.
@@ -630,6 +629,27 @@ fn self_or_admin(ctx: &AuthContext, target: Uuid) -> Result<(), AppError> {
         Ok(())
     } else {
         Err(AppError::new(StatusCode::FORBIDDEN, "admin scope required"))
+    }
+}
+
+/// 404 unless `user_id` owns `key_id`; 403 unless the caller could have issued it.
+async fn may_manage(
+    pool: &sqlx::PgPool,
+    ctx: &AuthContext,
+    user_id: Uuid,
+    key_id: Uuid,
+) -> Result<(), AppError> {
+    let Some(target) = ManagedKey::load(pool, user_id, key_id).await? else {
+        return Err(AppError::new(StatusCode::NOT_FOUND, "key not found"));
+    };
+    let human = cctui_server_kernel::auth::is_human_credential(pool, ctx).await?;
+    if cctui_server_kernel::key_authority::may_manage(ctx, human, &target) {
+        Ok(())
+    } else {
+        Err(AppError::new(
+            StatusCode::FORBIDDEN,
+            "this key cannot manage a key with more scopes or a later expiry than its own",
+        ))
     }
 }
 
@@ -717,9 +737,9 @@ pub async fn list_user_keys<S: IdentityContext>(
 
 /// Mint a scoped key for the user (self or admin).
 ///
-/// `POST /users/{id}/keys`: the
-/// grant is intersected with the owner's ceiling (`key ⊆ user`, the drift
-/// rule): requesting a scope the user doesn't hold is silently dropped.
+/// `POST /users/{id}/keys`: a scope beyond the caller or the owner's ceiling
+/// is dropped, and the key never outlives the caller's; the response carries
+/// the effective expiry.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "mint_user_key", user_id = %ctx.user_id, target_user_id = %user_id))]
 pub async fn mint_user_key<S: IdentityContext>(
     State(state): State<S>,
@@ -736,8 +756,9 @@ pub async fn mint_user_key<S: IdentityContext>(
     }
     let requested = parse_scopes(&req.scopes)?;
     let ceiling = cctui_server_kernel::store::acls::user_ceiling(state.pool(), user_id).await?;
-    let granted: Vec<Scope> =
-        requested.into_iter().filter(|s| ceiling.contains(s) && ctx.scopes.contains(s)).collect();
+    let grant = Grant::delegated(&ctx, &ceiling, requested, req.expires_at);
+    let granted: Vec<String> = grant.scopes().iter().map(ToString::to_string).collect();
+    let expires_at = grant.expires_at();
 
     let token = user_token(&mint_secret());
     let hash = sha256_hex(&token);
@@ -751,7 +772,7 @@ pub async fn mint_user_key<S: IdentityContext>(
     .bind(user_id)
     .bind(&hash)
     .bind(req.label.as_deref())
-    .bind(req.expires_at)
+    .bind(expires_at)
     .bind(&preview)
     .execute(&mut *tx)
     .await?;
@@ -766,26 +787,21 @@ pub async fn mint_user_key<S: IdentityContext>(
             kind: "user",
             machine_id: None,
             dispatcher_id: None,
-            expires_at: req.expires_at,
+            session_id: None,
             passkey_id: None,
         },
-        granted.clone(),
+        grant,
     )
     .await?;
     tx.commit().await?;
-    tracing::info!(%user_id, %key_id, ?granted, "key minted");
-    Ok(Json(MintKeyResponse {
-        id: key_id,
-        key: token,
-        scopes: granted.iter().map(ToString::to_string).collect(),
-    }))
+    tracing::info!(%user_id, %key_id, ?granted, ?expires_at, "key minted");
+    Ok(Json(MintKeyResponse { id: key_id, key: token, scopes: granted, expires_at }))
 }
 
 /// Edit a key's granted scopes in place.
 ///
-/// `PATCH /users/{id}/keys/{kid}/acls` edits the grant
-/// (the secret/hash is untouched, so the token keeps working). Self or admin.
-/// Constrained `key ⊆ user` at edit time; cache purged so it takes effect now.
+/// `PATCH /users/{id}/keys/{kid}/acls` edits the grant (the secret/hash is
+/// untouched, so the token keeps working); cache purged so it takes effect now.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "set_key_acls", user_id = %ctx.user_id, target_user_id = %user_id, key_id = %key_id))]
 pub async fn set_key_acls<S: IdentityContext>(
     State(state): State<S>,
@@ -794,23 +810,14 @@ pub async fn set_key_acls<S: IdentityContext>(
     Json(req): Json<SetAclsRequest>,
 ) -> Result<StatusCode, AppError> {
     self_or_admin(&ctx, user_id)?;
-    // The key must belong to the named user.
-    let owns: Option<(Uuid,)> =
-        sqlx::query_as("SELECT id FROM auth_keys WHERE id = $1 AND user_id = $2")
-            .bind(key_id)
-            .bind(user_id)
-            .fetch_optional(state.pool())
-            .await?;
-    if owns.is_none() {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "key not found"));
-    }
+    may_manage(state.pool(), &ctx, user_id, key_id).await?;
     let requested = parse_scopes(&req.scopes)?;
     let ceiling = cctui_server_kernel::store::acls::user_ceiling(state.pool(), user_id).await?;
-    let granted: Vec<Scope> = requested.into_iter().filter(|s| ceiling.contains(s)).collect();
+    let grant = Grant::delegated(&ctx, &ceiling, requested, None);
+    let granted = grant.scopes();
 
     let mut tx = state.pool().begin().await?;
-    sqlx::query("DELETE FROM key_acls WHERE key_id = $1").bind(key_id).execute(&mut *tx).await?;
-    cctui_server_kernel::store::acls::grant_key(&mut *tx, key_id, granted.iter().copied()).await?;
+    cctui_server_kernel::key_authority::replace_key_scopes(&mut tx, key_id, &grant).await?;
     tx.commit().await?;
     state.auth_config().purge_all();
     tracing::info!(%user_id, %key_id, ?granted, "key scopes edited");
@@ -820,8 +827,9 @@ pub async fn set_key_acls<S: IdentityContext>(
 /// Revoke a key (self or admin).
 ///
 /// `DELETE /users/{id}/keys/{kid}` retires the key's secret everywhere auth
-/// would accept it, keeping the audit row. Only a person may revoke, so a
-/// machine key cannot lock its owner out.
+/// would accept it, keeping the audit row. Only a person's key that could have
+/// issued the target may revoke it, so a narrower or shorter-lived key cannot
+/// lock its owner out.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "revoke_user_key", user_id = %ctx.user_id, target_user_id = %user_id, key_id = %key_id))]
 pub async fn revoke_user_key<S: IdentityContext>(
     State(state): State<S>,
@@ -830,6 +838,7 @@ pub async fn revoke_user_key<S: IdentityContext>(
 ) -> Result<StatusCode, AppError> {
     self_or_admin(&ctx, user_id)?;
     require_human(state.pool(), &ctx).await?;
+    may_manage(state.pool(), &ctx, user_id, key_id).await?;
     let (hash, retired) = revoke_key_rows(state.pool(), user_id, key_id).await?;
     state.auth_config().purge(&hash);
     for dispatcher in retired.dispatchers {
@@ -874,6 +883,7 @@ mod tests {
             key_id: Uuid::new_v4(),
             machine_id: None,
             scopes: scopes.iter().copied().collect::<BTreeSet<_>>(),
+            expires_at: None,
         }
     }
 
@@ -979,10 +989,10 @@ mod tests {
                 kind: "user",
                 machine_id: None,
                 dispatcher_id: None,
-                expires_at: None,
+                session_id: None,
                 passkey_id: None,
             },
-            std::iter::once(Scope::Read),
+            cctui_server_kernel::key_authority::Grant::fixture(std::iter::once(Scope::Read), None),
         )
         .await
         .unwrap();
@@ -1067,10 +1077,10 @@ mod tests {
                 kind: "user",
                 machine_id: None,
                 dispatcher_id: None,
-                expires_at: None,
+                session_id: None,
                 passkey_id: None,
             },
-            std::iter::once(Scope::Read),
+            cctui_server_kernel::key_authority::Grant::fixture(std::iter::once(Scope::Read), None),
         )
         .await
         .unwrap();
@@ -1088,6 +1098,80 @@ mod tests {
         assert!(!ctx.has(Scope::Admin));
     }
 
+    async fn waiting_behind(pool: &sqlx::PgPool, holder: i32) -> i64 {
+        sqlx::query_scalar(
+            "WITH RECURSIVE blocked(pid) AS ( \
+                 SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) \
+                 UNION \
+                 SELECT a.pid FROM pg_stat_activity a, blocked b \
+                 WHERE b.pid = ANY(pg_blocking_pids(a.pid)) \
+             ) SELECT count(*) FROM blocked",
+        )
+        .bind(holder)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    /// Both rotations must have done their unlocked reads before either commits:
+    /// the user row stays locked until both are queued behind it.
+    #[tokio::test]
+    async fn concurrent_rotations_leave_exactly_one_live_primary_key() {
+        let name = "concurrent_rotations_leave_exactly_one_live_primary_key";
+        let Some(url) = cctui_server_kernel::test_support::db_url(name) else { return };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&url)
+            .await
+            .expect("connect test db");
+        let old = user_token(&mint_secret());
+        let old_hash = sha256_hex(&old);
+        let user_id = seed_user(&pool, &old_hash).await;
+        register(&pool, user_id, &old_hash, "user").await;
+
+        let mut lock = pool.begin().await.unwrap();
+        let holder: i32 =
+            sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *lock).await.unwrap();
+        sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+            .bind(user_id)
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+
+        let rotations: Vec<_> = (0..2)
+            .map(|_| {
+                let pool = pool.clone();
+                tokio::spawn(async move { rotate_primary_key(&pool, user_id).await.unwrap() })
+            })
+            .collect();
+        let probe = sqlx::PgPool::connect(&url).await.expect("connect test db");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while waiting_behind(&probe, holder).await < 2 {
+            assert!(std::time::Instant::now() < deadline, "both rotations queue on the user row");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        lock.commit().await.unwrap();
+
+        let mut tokens = Vec::new();
+        for rotation in rotations {
+            tokens.push(rotation.await.unwrap());
+        }
+        assert!(!resolves(&pool, &old).await, "the original key is retired");
+        let mut live = Vec::new();
+        for token in &tokens {
+            if resolves(&pool, token).await {
+                live.push(sha256_hex(token));
+            }
+        }
+        assert_eq!(live.len(), 1, "two concurrent rotations left {} live primary keys", live.len());
+        let primary: String = sqlx::query_scalar("SELECT key_hash FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(live[0], primary, "the live key is the one users.key_hash names");
+    }
+
     async fn register(pool: &sqlx::PgPool, user_id: Uuid, hash: &str, kind: &str) -> Uuid {
         cctui_server_kernel::auth::register_key(
             pool,
@@ -1099,10 +1183,10 @@ mod tests {
                 kind,
                 machine_id: None,
                 dispatcher_id: None,
-                expires_at: None,
+                session_id: None,
                 passkey_id: None,
             },
-            std::iter::once(Scope::Read),
+            cctui_server_kernel::key_authority::Grant::fixture(std::iter::once(Scope::Read), None),
         )
         .await
         .unwrap()

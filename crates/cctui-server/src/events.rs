@@ -269,6 +269,7 @@ pub mod tests {
             ]
             .into_iter()
             .collect(),
+            expires_at: None,
         })
     }
 
