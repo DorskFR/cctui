@@ -352,6 +352,7 @@ mod tests {
 
     #[test]
     fn blob_store_debug_redacts_the_key_id() {
+        cctui_server_kernel::client::install_crypto_provider();
         let store = BlobStore::from_config(lookup(&S3_VARS).unwrap()).unwrap();
         let described = store.describe();
         assert_eq!(
