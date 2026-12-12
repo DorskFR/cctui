@@ -437,10 +437,8 @@ fn write_hook_settings_in(
     hook_policy: LaunchPolicy<'_>,
 ) -> Result<PathBuf, HookSettingsError> {
     let path = root.join(format!("hook-settings-{short}.json"));
-    let exe = std::env::current_exe().map_err(|err| {
-        HookSettingsError::at(&path, format_args!("cannot resolve the daemon executable: {err}"))
-    })?;
-    let exe = exe.to_string_lossy();
+    let exe = crate::hook_policy::daemon_exe()
+        .ok_or_else(|| HookSettingsError::at(&path, "cannot resolve the daemon executable"))?;
     let sock = sock.to_string_lossy();
     let hook = |event: &str| {
         json!({
@@ -1044,11 +1042,12 @@ fn ensure_agent_mcp_config_in(
         return None;
     }
     let path = root.join(format!("mcp-agent-{short}.json"));
-    let exe = std::env::current_exe()
-        .map_err(|err| tracing::warn!(%err, "CctuiAgent: cannot resolve current_exe"))
-        .ok()?;
+    let Some(exe) = crate::hook_policy::daemon_exe() else {
+        tracing::warn!("CctuiAgent: cannot resolve the daemon executable");
+        return None;
+    };
     let config = crate::mcp::mcp_config(
-        &exe.to_string_lossy(),
+        &exe,
         session_id,
         crate::agenttool::socket_for_launch(),
         crate::mcp::tools_arg(crate::serverfeatures::current()).as_deref(),
