@@ -1088,6 +1088,80 @@ mod tests {
         assert!(!ctx.has(Scope::Admin));
     }
 
+    async fn waiting_behind(pool: &sqlx::PgPool, holder: i32) -> i64 {
+        sqlx::query_scalar(
+            "WITH RECURSIVE blocked(pid) AS ( \
+                 SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) \
+                 UNION \
+                 SELECT a.pid FROM pg_stat_activity a, blocked b \
+                 WHERE b.pid = ANY(pg_blocking_pids(a.pid)) \
+             ) SELECT count(*) FROM blocked",
+        )
+        .bind(holder)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    /// Both rotations must have done their unlocked reads before either commits:
+    /// the user row stays locked until both are queued behind it.
+    #[tokio::test]
+    async fn concurrent_rotations_leave_exactly_one_live_primary_key() {
+        let name = "concurrent_rotations_leave_exactly_one_live_primary_key";
+        let Some(url) = cctui_server_kernel::test_support::db_url(name) else { return };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&url)
+            .await
+            .expect("connect test db");
+        let old = user_token(&mint_secret());
+        let old_hash = sha256_hex(&old);
+        let user_id = seed_user(&pool, &old_hash).await;
+        register(&pool, user_id, &old_hash, "user").await;
+
+        let mut lock = pool.begin().await.unwrap();
+        let holder: i32 =
+            sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *lock).await.unwrap();
+        sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+            .bind(user_id)
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+
+        let rotations: Vec<_> = (0..2)
+            .map(|_| {
+                let pool = pool.clone();
+                tokio::spawn(async move { rotate_primary_key(&pool, user_id).await.unwrap() })
+            })
+            .collect();
+        let probe = sqlx::PgPool::connect(&url).await.expect("connect test db");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while waiting_behind(&probe, holder).await < 2 {
+            assert!(std::time::Instant::now() < deadline, "both rotations queue on the user row");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        lock.commit().await.unwrap();
+
+        let mut tokens = Vec::new();
+        for rotation in rotations {
+            tokens.push(rotation.await.unwrap());
+        }
+        assert!(!resolves(&pool, &old).await, "the original key is retired");
+        let mut live = Vec::new();
+        for token in &tokens {
+            if resolves(&pool, token).await {
+                live.push(sha256_hex(token));
+            }
+        }
+        assert_eq!(live.len(), 1, "two concurrent rotations left {} live primary keys", live.len());
+        let primary: String = sqlx::query_scalar("SELECT key_hash FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(live[0], primary, "the live key is the one users.key_hash names");
+    }
+
     async fn register(pool: &sqlx::PgPool, user_id: Uuid, hash: &str, kind: &str) -> Uuid {
         cctui_server_kernel::auth::register_key(
             pool,
