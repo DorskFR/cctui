@@ -1,5 +1,7 @@
-use std::time::Instant;
+use std::future::Future;
+use std::time::{Duration, Instant};
 
+use sqlx::postgres::PgConnectOptions;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
 
 #[derive(Debug, Clone, Copy)]
@@ -61,16 +63,64 @@ enum State {
     Valid,
 }
 
+const RETRY_FIRST: Duration = Duration::from_secs(30);
+const RETRY_MAX: Duration = Duration::from_mins(15);
+
 pub async fn task(pool: PgPool) {
     let options = pool.connect_options();
-    let result = async {
-        let mut conn = PgConnection::connect_with(&options).await?;
-        run(&mut conn, "public", &SPECS, LOCK_KEY).await
+    repair(&options, "public", &SPECS, LOCK_KEY, tokio::time::sleep).await;
+}
+
+/// Runs [`run`] until no index of `specs` is missing or invalid, backing off
+/// between attempts that were busy, failed, or left an index unbuilt.
+async fn repair<S, F>(
+    options: &PgConnectOptions,
+    schema: &str,
+    specs: &[IndexSpec],
+    key: i64,
+    sleep: S,
+) where
+    S: FnMut(Duration) -> F,
+    F: Future<Output = ()>,
+{
+    let attempt = || async {
+        let mut conn = PgConnection::connect_with(options).await?;
+        run(&mut conn, schema, specs, key).await?;
+        pending(&mut conn, schema, specs).await.map(|left| !left)
+    };
+    retry(attempt, sleep).await;
+}
+
+async fn retry<A, AF, S, SF>(mut attempt: A, mut sleep: S)
+where
+    A: FnMut() -> AF,
+    AF: Future<Output = Result<bool, sqlx::Error>>,
+    S: FnMut(Duration) -> SF,
+    SF: Future<Output = ()>,
+{
+    let mut wait = RETRY_FIRST;
+    loop {
+        match attempt().await {
+            Ok(true) => return,
+            Ok(false) => tracing::info!(retry_secs = wait.as_secs(), "indexes still missing"),
+            Err(err) => tracing::warn!(%err, retry_secs = wait.as_secs(), "index backfill failed"),
+        }
+        sleep(wait).await;
+        wait = (wait * 2).min(RETRY_MAX);
     }
-    .await;
-    if let Err(err) = result {
-        tracing::warn!(%err, "index backfill could not run; next start retries");
+}
+
+async fn pending(
+    conn: &mut PgConnection,
+    schema: &str,
+    specs: &[IndexSpec],
+) -> Result<bool, sqlx::Error> {
+    for spec in specs {
+        if matches!(state(conn, schema, spec).await?, State::Missing | State::Invalid) {
+            return Ok(true);
+        }
     }
+    Ok(false)
 }
 
 /// Builds each missing or invalid index of `specs` unless another connection
@@ -130,7 +180,7 @@ async fn build(conn: &mut PgConnection, schema: &str, spec: &IndexSpec) -> Resul
         }
         result => {
             let err = result.err().map_or_else(|| "left invalid".to_owned(), |e| e.to_string());
-            tracing::error!(index = spec.name, secs, %err, "index backfill failed; next start retries");
+            tracing::error!(index = spec.name, secs, %err, "index build failed");
             if state(conn, schema, spec).await? == State::Invalid {
                 drop_index(conn, schema, spec).await?;
             }
@@ -177,6 +227,9 @@ async fn state(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
+
     use super::*;
     use crate::routes::gateway::test_db_url;
 
@@ -302,6 +355,75 @@ mod tests {
             db.index("idx_stream_events_unread_reply").await.expect("rebuilt");
         assert!(valid && !unique, "{def}");
         assert!(def.contains("created_at DESC"), "{def}");
+        db.drop().await;
+    }
+
+    #[tokio::test]
+    async fn the_backfill_retries_busy_and_failed_attempts_with_capped_backoff() {
+        let script = RefCell::new(VecDeque::from([
+            Ok(false),
+            Err(sqlx::Error::PoolTimedOut),
+            Ok(false),
+            Ok(false),
+            Ok(false),
+            Ok(false),
+            Ok(true),
+        ]));
+        let slept = RefCell::new(Vec::new());
+        retry(
+            || {
+                let next = script.borrow_mut().pop_front().expect("no attempt after success");
+                async move { next }
+            },
+            |d| {
+                slept.borrow_mut().push(d);
+                async {}
+            },
+        )
+        .await;
+        assert!(script.borrow().is_empty());
+        let secs: Vec<u64> = slept.borrow().iter().map(Duration::as_secs).collect();
+        assert_eq!(secs, [30, 60, 120, 240, 480, 900]);
+    }
+
+    #[tokio::test]
+    async fn a_busy_replica_builds_the_indexes_once_the_holder_lets_go() {
+        let Some(db) =
+            Scratch::new("a_busy_replica_builds_the_indexes_once_the_holder_lets_go").await
+        else {
+            return;
+        };
+        let mut holder = db.connect().await;
+        assert!(
+            sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock($1)")
+                .bind(db.key)
+                .fetch_one(&mut holder)
+                .await
+                .unwrap()
+        );
+        let options: PgConnectOptions = db.url.parse().expect("test db url");
+        let holder = RefCell::new(Some(holder));
+        let slept = Cell::new(0u32);
+        repair(&options, &db.schema, &SPECS, db.key, |_| {
+            slept.set(slept.get() + 1);
+            assert!(slept.get() < 200, "the loop never stopped");
+            let held = holder.borrow_mut().take();
+            async move {
+                match held {
+                    Some(conn) => conn.close().await.expect("release the lock"),
+                    None => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            }
+        })
+        .await;
+        assert!(slept.get() >= 1, "the busy attempt was retried");
+        for name in ["idx_stream_events_unread_reply", "idx_stream_events_unread_boundary"] {
+            assert!(db.index(name).await.is_some_and(|(v, ..)| v), "{name} is valid");
+        }
+        repair(&options, &db.schema, &SPECS, db.key, |_| async {
+            panic!("nothing is left to build")
+        })
+        .await;
         db.drop().await;
     }
 
