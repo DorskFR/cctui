@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use axum::extract::Request;
@@ -72,6 +72,49 @@ fn plugin_of_label(label: Option<&str>) -> Option<&str> {
 /// Cache TTL for positive auth lookups. Bounds revocation latency when a
 /// peer replica misses the purge broadcast.
 const CACHE_TTL: Duration = Duration::from_secs(30);
+
+/// Cache TTL for misses. A purge on this replica drops them, and a mint here
+/// clears its own hash, so this only bounds a replica that cached a miss for a
+/// hash later minted elsewhere — a token nobody could have presented before it
+/// was minted.
+const MISS_TTL: Duration = Duration::from_secs(10);
+
+/// Misses one replica keeps; the hash space is the caller's to choose.
+const MISS_CAP: usize = 10_000;
+
+/// Every token this server mints starts with it; anything else, bar an env
+/// admin token, is refused before the database is asked.
+pub const TOKEN_PREFIX: &str = "cctui_";
+
+/// Failed credential checks one caller may make per minute before the next
+/// unknown credential is answered `429` without a lookup.
+pub const AUTH_FAILURES_PER_MIN: usize = 30;
+
+const LOGIN_PATH: &str = "/api/v1/auth/login";
+
+#[derive(Clone, Copy)]
+struct Miss {
+    expires: Instant,
+    epoch: u64,
+}
+
+type MissCache = Mutex<HashMap<String, Miss>>;
+
+/// Every live [`AuthConfig`]'s miss cache, so [`register_key`] can clear the
+/// hash it mints from all of them.
+static MISS_CACHES: Mutex<Vec<Weak<MissCache>>> = Mutex::new(Vec::new());
+
+fn forget_miss(hash: &str) {
+    let caches = MISS_CACHES.lock().unwrap_or_else(PoisonError::into_inner);
+    for cache in caches.iter().filter_map(Weak::upgrade) {
+        cache.lock().unwrap_or_else(PoisonError::into_inner).remove(hash);
+    }
+}
+
+/// The principal [`worker_key_gate`] resolved, so [`auth_middleware`] does not
+/// resolve the same credential again.
+#[derive(Clone)]
+struct Resolved(Option<Principal>);
 
 /// What to drop from a replica's caches.
 ///
@@ -297,22 +340,50 @@ pub async fn session_descends_from(
     .await
 }
 
-/// Confines a dispatched worker's key to its own session's daemon routes and a
-/// plugin host token to its plugin's backend proxy. Every other credential
-/// passes through untouched.
+/// Resolves the request's credential once for every layer below it.
+///
+/// Throttles callers that keep presenting bad ones (including to `POST
+/// /auth/login`), and confines a dispatched worker's key to its own session's
+/// daemon routes and a plugin host token to its plugin's backend proxy.
 pub async fn worker_key_gate(
     axum::extract::State(config): axum::extract::State<AuthConfig>,
+    request: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    if request.uri().path().starts_with("/gateway/") {
+        return Ok(next.run(request).await);
+    }
+    let peer = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|info| info.0);
+    let caller = crate::client_addr::caller_key(request.headers(), peer, config.trusted_hops);
+    if !(request.method() == http::Method::POST && request.uri().path() == LOGIN_PATH) {
+        return confine(&config, &caller, request, next).await;
+    }
+    if config.failures_saturated(&caller) {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
+    let response = confine(&config, &caller, request, next).await?;
+    if response.status() == StatusCode::UNAUTHORIZED {
+        config.record_failure(&caller);
+    }
+    Ok(response)
+}
+
+async fn confine(
+    config: &AuthConfig,
+    caller: &str,
     mut request: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
     let path = request.uri().path().to_owned();
-    if path.starts_with("/gateway/") {
-        return Ok(next.run(request).await);
-    }
     let Some(token) = bearer_or_cookie(request.headers()) else {
         return Ok(next.run(request).await);
     };
-    let Some(principal) = config.validate_principal(&token).await else {
+    let principal = config.validate_for(&token, caller).await?;
+    request.extensions_mut().insert(Resolved(principal.clone()));
+    let Some(principal) = principal else {
         return Ok(next.run(request).await);
     };
     if let KeyKind::Plugin(plugin) = &principal.kind {
@@ -370,18 +441,41 @@ pub struct AuthConfig {
     /// pre-revoke answer.
     epoch: Arc<AtomicU64>,
     peers: Arc<OnceLock<Arc<dyn PurgeRelay>>>,
+    misses: Arc<MissCache>,
+    failures: Arc<crate::peer_limits::Limiter>,
+    trusted_hops: usize,
+    lookups: Arc<AtomicU64>,
+    db_lookups: Arc<AtomicU64>,
 }
 
 impl AuthConfig {
     #[must_use]
     pub fn new(admin_tokens: Vec<String>, pool: PgPool) -> Self {
+        let misses = Arc::new(Mutex::new(HashMap::new()));
+        let mut caches = MISS_CACHES.lock().unwrap_or_else(PoisonError::into_inner);
+        caches.retain(|cache| cache.strong_count() > 0);
+        caches.push(Arc::downgrade(&misses));
+        drop(caches);
         Self {
             admin: Arc::new(RwLock::new(Arc::new(AdminTokens::new(admin_tokens)))),
             pool,
             cache: Arc::new(Mutex::new(HashMap::new())),
             epoch: Arc::new(AtomicU64::new(0)),
             peers: Arc::new(OnceLock::new()),
+            misses,
+            failures: Arc::default(),
+            trusted_hops: 0,
+            lookups: Arc::default(),
+            db_lookups: Arc::default(),
         }
+    }
+
+    /// How many proxies sit in front of this server, to find the caller the
+    /// failure throttle charges (`CCTUI_TRUSTED_PROXY_HOPS`).
+    #[must_use]
+    pub const fn with_trusted_proxy_hops(mut self, hops: usize) -> Self {
+        self.trusted_hops = hops;
+        self
     }
 
     fn admin(&self) -> Arc<AdminTokens> {
@@ -551,12 +645,17 @@ impl AuthConfig {
             CachePurge::Key { .. } | CachePurge::All => {}
         }
         self.epoch.fetch_add(1, Ordering::SeqCst);
+        let mut misses = self.misses.lock().unwrap_or_else(PoisonError::into_inner);
         if let Ok(mut cache) = self.cache.lock() {
             match purge {
                 CachePurge::Key { key_hash } => {
                     cache.remove(key_hash);
+                    misses.remove(key_hash);
                 }
-                CachePurge::All => cache.clear(),
+                CachePurge::All => {
+                    cache.clear();
+                    misses.clear();
+                }
                 CachePurge::ToolGuardSession { .. } | CachePurge::ToolPolicy { .. } => {}
             }
         }
@@ -595,6 +694,49 @@ impl AuthConfig {
         self.cache_get(hash).is_some()
     }
 
+    fn missed(&self, hash: &str) -> bool {
+        let mut misses = self.misses.lock().unwrap_or_else(PoisonError::into_inner);
+        let epoch = self.epoch.load(Ordering::SeqCst);
+        match misses.get(hash) {
+            Some(miss) if miss.expires > Instant::now() && miss.epoch == epoch => true,
+            Some(_) => {
+                misses.remove(hash);
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Remember a miss unless a purge landed since `epoch` was read.
+    fn miss_put(&self, hash: &str, epoch: u64) {
+        let mut misses = self.misses.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.epoch.load(Ordering::SeqCst) != epoch {
+            return;
+        }
+        let now = Instant::now();
+        if misses.len() >= MISS_CAP {
+            misses.retain(|_, miss| miss.expires > now && miss.epoch == epoch);
+            if misses.len() >= MISS_CAP {
+                misses.clear();
+            }
+        }
+        misses.insert(hash.to_owned(), Miss { expires: now + MISS_TTL, epoch });
+    }
+
+    /// Calls of [`Self::validate_principal`] and its variants.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn lookups(&self) -> u64 {
+        self.lookups.load(Ordering::Relaxed)
+    }
+
+    /// Lookups that reached the database.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn db_lookups(&self) -> u64 {
+        self.db_lookups.load(Ordering::Relaxed)
+    }
+
     /// Cache `principal` unless a purge landed since `epoch` was read.
     fn cache_put(&self, hash: String, principal: Principal, epoch: u64) {
         if let Ok(mut cache) = self.cache.lock()
@@ -629,27 +771,76 @@ impl AuthConfig {
 
     /// [`Self::validate`], plus the credential's kind and bound session.
     pub async fn validate_principal(&self, token: &str) -> Option<Principal> {
+        self.principal_for(token, &sha256_hex(token)).await.0
+    }
+
+    /// [`Self::validate_principal`] charged to `caller`: a lookup that reaches
+    /// the database and fails counts against [`AUTH_FAILURES_PER_MIN`], and a
+    /// caller who spent it gets `429` instead of the next one. Cache answers are
+    /// free, so a browser holding a revoked cookie is not throttled by its own
+    /// page loads.
+    async fn validate_for(
+        &self,
+        token: &str,
+        caller: &str,
+    ) -> Result<Option<Principal>, StatusCode> {
         let hash = sha256_hex(token);
-        if let Some(entry) = self.cache_entry(&hash) {
-            return Some(entry.principal);
+        if self.needs_lookup(token, &hash) && self.failures_saturated(caller) {
+            return Err(StatusCode::TOO_MANY_REQUESTS);
+        }
+        let (principal, queried) = self.principal_for(token, &hash).await;
+        if queried && principal.is_none() {
+            self.record_failure(caller);
+        }
+        Ok(principal)
+    }
+
+    fn needs_lookup(&self, token: &str, hash: &str) -> bool {
+        self.cache_entry(hash).is_none()
+            && (self.is_env_admin(hash) || (token.starts_with(TOKEN_PREFIX) && !self.missed(hash)))
+    }
+
+    fn failures_saturated(&self, caller: &str) -> bool {
+        self.failures.saturated(caller, AUTH_FAILURES_PER_MIN, Instant::now())
+    }
+
+    fn record_failure(&self, caller: &str) {
+        self.failures.admit(caller, AUTH_FAILURES_PER_MIN, Instant::now());
+    }
+
+    /// The principal, and whether finding out reached the database.
+    async fn principal_for(&self, token: &str, hash: &str) -> (Option<Principal>, bool) {
+        self.lookups.fetch_add(1, Ordering::Relaxed);
+        if let Some(entry) = self.cache_entry(hash) {
+            return (Some(entry.principal), false);
+        }
+        let env_admin = self.is_env_admin(hash);
+        if !env_admin && (!token.starts_with(TOKEN_PREFIX) || self.missed(hash)) {
+            return (None, false);
         }
 
         let epoch = self.epoch.load(Ordering::SeqCst);
-        let mut resolved = self.resolve(&hash).await;
-        if matches!(resolved, Ok(None)) && self.is_env_admin(&hash) {
-            resolved = self.reseed_env_admin(&hash).await;
+        self.db_lookups.fetch_add(1, Ordering::Relaxed);
+        let mut resolved = self.resolve(hash).await;
+        if matches!(resolved, Ok(None)) && env_admin {
+            resolved = self.reseed_env_admin(hash).await;
         }
-        match resolved {
+        let principal = match resolved {
             Ok(Some(principal)) => {
-                self.cache_put(hash, principal.clone(), epoch);
+                self.cache_put(hash.to_owned(), principal.clone(), epoch);
                 Some(principal)
             }
-            Ok(None) => None,
+            Ok(None) => {
+                if !env_admin {
+                    self.miss_put(hash, epoch);
+                }
+                None
+            }
             // Only here is revocation state unknowable, so only here may an env
             // admin token break the glass.
             Err(e) => {
                 tracing::warn!("auth lookup failed: {e}");
-                self.is_env_admin(&hash).then(|| {
+                env_admin.then(|| {
                     let ctx = AuthContext {
                         user_id: Uuid::nil(),
                         key_id: Uuid::nil(),
@@ -659,7 +850,8 @@ impl AuthConfig {
                     Principal { ctx, bound: None, kind: KeyKind::Human }
                 })
             }
-        }
+        };
+        (principal, true)
     }
 
     /// An env admin token with no `auth_keys` row at all was never seeded (DB
@@ -678,12 +870,22 @@ impl AuthConfig {
         self.resolve(hash).await
     }
 
-    /// The unified `auth_keys` table first, then the legacy tables so a
-    /// credential that hasn't been backfilled still resolves.
+    /// The unified `auth_keys` table first, then the legacy tables.
+    ///
+    /// A hash with an `auth_keys` row in any state never falls back to the
+    /// legacy tables, so a revoked or expired key stays dead.
     #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "resolve"))]
     async fn resolve(&self, hash: &str) -> Result<Option<Principal>, sqlx::Error> {
         if let Some(resolved) = self.validate_api_key(hash).await? {
             return Ok(Some(resolved));
+        }
+        let known: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM auth_keys WHERE key_hash = $1)")
+                .bind(hash)
+                .fetch_one(&self.pool)
+                .await?;
+        if known {
+            return Ok(None);
         }
         self.validate_legacy(hash).await
     }
@@ -724,7 +926,7 @@ impl AuthConfig {
             return Ok(None);
         };
         let kind = KeyKind::classify(&kind, label.as_deref(), machine_id.is_some(), dispatcher);
-        let mut scopes = self.effective_scopes(key_id, user_id).await?;
+        let mut scopes = credential_ceiling(&kind, self.effective_scopes(key_id, user_id).await?);
         if bound.is_some() {
             scopes = worker_key_scopes(&scopes);
         }
@@ -749,7 +951,8 @@ impl AuthConfig {
         .fetch_optional(&self.pool)
         .await?;
         if let Some((machine_id, user_id)) = row {
-            let scopes = crate::store::acls::user_ceiling(&self.pool, user_id).await?;
+            let ceiling = crate::store::acls::user_ceiling(&self.pool, user_id).await?;
+            let scopes = credential_ceiling(&KeyKind::Machine, ceiling);
             let ctx =
                 AuthContext { user_id, key_id: machine_id, machine_id: Some(machine_id), scopes };
             return Ok(Some(Principal { ctx, bound: None, kind: KeyKind::Machine }));
@@ -808,6 +1011,18 @@ impl AuthConfig {
     }
 }
 
+/// The scopes a credential of `kind` may hold.
+///
+/// `admin` is for people only: a machine, dispatcher, worker or plugin key
+/// never carries it, even when its owner does.
+#[must_use]
+pub fn credential_ceiling(kind: &KeyKind, mut scopes: BTreeSet<Scope>) -> BTreeSet<Scope> {
+    if !kind.is_human() {
+        scopes.remove(&Scope::Admin);
+    }
+    scopes
+}
+
 /// Register a freshly-minted key into the unified `auth_keys` table with a `key_acls` grant.
 ///
 /// Returns the new key id. Used by the enroll / mint flows so new credentials live in the new
@@ -854,6 +1069,7 @@ pub async fn register_key<'c>(
     .await?;
     crate::store::acls::grant_key(&mut *tx, key_id.0, scopes).await?;
     tx.commit().await?;
+    forget_miss(key.key_hash);
     Ok(key_id.0)
 }
 
@@ -888,9 +1104,13 @@ pub async fn auth_middleware(request: Request, next: Next) -> Result<Response, S
     // token; the cookie keeps it out of URLs and JS-readable storage.
     let token = bearer_or_cookie(request.headers()).ok_or(StatusCode::UNAUTHORIZED)?;
 
-    let principal = auth_config.validate_principal(&token).await.ok_or(StatusCode::UNAUTHORIZED)?;
-
     let mut request = request;
+    let principal = match request.extensions_mut().remove::<Resolved>() {
+        Some(Resolved(principal)) => principal,
+        None => auth_config.validate_principal(&token).await,
+    }
+    .ok_or(StatusCode::UNAUTHORIZED)?;
+
     request.extensions_mut().insert(principal.ctx);
     request.extensions_mut().insert(principal.kind);
     Ok(next.run(request).await)
@@ -1562,6 +1782,197 @@ mod tests {
         Principal { ctx, bound: None, kind: KeyKind::Plugin(plugin.to_owned()) }
     }
 
+    async fn closed_pool() -> PgPool {
+        let pool = PgPool::connect_lazy("postgres://invalid").unwrap();
+        pool.close().await;
+        pool
+    }
+
+    async fn closed_config() -> AuthConfig {
+        AuthConfig::new(Vec::new(), closed_pool().await)
+    }
+
+    /// The production layering: the gate outside everything, `auth_middleware`
+    /// on the API, login and the dispatcher routes beside it.
+    fn layered_app(config: AuthConfig) -> axum::Router {
+        axum::Router::new()
+            .route("/api/v1/me", axum::routing::get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn(auth_middleware))
+            .layer(axum::Extension(config.clone()))
+            .route("/api/v1/auth/login", axum::routing::post(|| async { StatusCode::UNAUTHORIZED }))
+            .route("/api/v1/dispatch/register", axum::routing::post(|| async { "ok" }))
+            .route("/api/v1/dispatcher/ws", axum::routing::get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn_with_state(config, worker_key_gate))
+    }
+
+    async fn send(
+        app: &axum::Router,
+        method: &str,
+        uri: &str,
+        token: Option<&str>,
+        peer: &str,
+    ) -> StatusCode {
+        use tower::ServiceExt;
+        let mut request = Request::builder().method(method).uri(uri);
+        if let Some(token) = token {
+            request = request.header("Authorization", format!("Bearer {token}"));
+        }
+        let mut request = request.body(axum::body::Body::empty()).unwrap();
+        let addr = std::net::SocketAddr::new(peer.parse().unwrap(), 4000);
+        request.extensions_mut().insert(axum::extract::ConnectInfo(addr));
+        app.clone().oneshot(request).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn malformed_token_hits_no_database() {
+        let config = closed_config().await;
+        for token in ["", "garbage", "Bearer cctui_u_x", "CCTUI_U_abc", "cctui-u-abc", "ghp_abc"] {
+            assert!(config.validate(token).await.is_none(), "{token:?}");
+        }
+        let app = layered_app(config.clone());
+        assert_eq!(send(&app, "GET", "/api/v1/me", Some("garbage"), "10.0.0.1").await, 401);
+        assert_eq!(config.db_lookups(), 0, "no malformed token may reach the database");
+
+        assert!(config.validate("cctui_u_unknown").await.is_none());
+        assert_eq!(config.db_lookups(), 1, "a well-formed token is looked up");
+    }
+
+    #[tokio::test]
+    async fn an_env_admin_token_needs_no_prefix() {
+        let config = AuthConfig::new(vec!["break-glass".into()], closed_pool().await);
+        assert!(config.validate("break-glass").await.is_some_and(|ctx| ctx.is_admin()));
+        assert_eq!(config.db_lookups(), 1);
+    }
+
+    #[tokio::test]
+    async fn unknown_token_is_negatively_cached() {
+        let name = "unknown_token_is_negatively_cached";
+        let Some(url) = crate::test_support::db_url(name) else { return };
+        let pool = PgPool::connect(&url).await.expect("connect test db");
+        let config = AuthConfig::new(Vec::new(), pool);
+        let token = user_token(&mint_secret());
+        for _ in 0..3 {
+            assert!(config.validate(&token).await.is_none());
+        }
+        assert_eq!(config.db_lookups(), 1, "repeats of a miss are answered from the cache");
+        config.purge_all();
+        assert!(config.validate(&token).await.is_none());
+        assert_eq!(config.db_lookups(), 2, "a purge drops cached misses");
+    }
+
+    #[tokio::test]
+    async fn key_minted_after_a_cached_miss_works_immediately() {
+        let name = "key_minted_after_a_cached_miss_works_immediately";
+        let Some(url) = crate::test_support::db_url(name) else { return };
+        let pool = PgPool::connect(&url).await.expect("connect test db");
+        let uid = Uuid::new_v4();
+        sqlx::query("INSERT INTO users (id, name, key_hash) VALUES ($1, $2, $3)")
+            .bind(uid)
+            .bind(format!("miss-then-mint-{uid}"))
+            .bind(format!("kh-{uid}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        crate::store::acls::set_user_ceiling(&mut conn, uid, &[Scope::Read]).await.unwrap();
+        drop(conn);
+        let config = AuthConfig::new(Vec::new(), pool.clone());
+        let token = user_token(&mint_secret());
+        assert!(config.validate(&token).await.is_none());
+
+        let hash = sha256_hex(&token);
+        let key = NewKey {
+            user_id: uid,
+            key_hash: &hash,
+            key_preview: None,
+            label: Some("minted after a miss"),
+            kind: "user",
+            machine_id: None,
+            dispatcher_id: None,
+            expires_at: None,
+            passkey_id: None,
+        };
+        register_key(&pool, key, [Scope::Read]).await.unwrap();
+        let ctx = config.validate(&token).await.expect("the new key works at once");
+        assert_eq!(ctx.user_id, uid);
+    }
+
+    #[tokio::test]
+    async fn auth_resolves_once_per_request() {
+        let config = closed_config().await;
+        let mut ctx = full_ctx();
+        ctx.machine_id = None;
+        config.seed_principal(&sha256_hex("cctui_u_once"), human(ctx));
+        let app = layered_app(config.clone());
+        assert_eq!(send(&app, "GET", "/api/v1/me", Some("cctui_u_once"), "10.0.0.1").await, 200);
+        assert_eq!(config.lookups(), 1, "the gate's answer is reused by auth_middleware");
+        assert_eq!(send(&app, "GET", "/api/v1/me", Some("cctui_u_nobody"), "10.0.0.1").await, 401);
+        assert_eq!((config.lookups(), config.db_lookups()), (2, 1));
+    }
+
+    #[tokio::test]
+    async fn repeated_auth_failures_are_throttled_per_caller() {
+        let config = closed_config().await;
+        config.seed_principal(&sha256_hex("cctui_u_good"), human(full_ctx()));
+        let app = layered_app(config.clone());
+        let attacker = "203.0.113.9";
+        for i in 0..AUTH_FAILURES_PER_MIN {
+            let token = format!("cctui_u_bad{i}");
+            assert_eq!(send(&app, "GET", "/api/v1/me", Some(&token), attacker).await, 401);
+        }
+        let spent = config.db_lookups();
+        assert_eq!(send(&app, "GET", "/api/v1/me", Some("cctui_u_more"), attacker).await, 429);
+        assert_eq!(config.db_lookups(), spent, "a throttled caller costs no lookup");
+        assert_eq!(
+            send(&app, "GET", "/api/v1/me", Some("cctui_u_good"), attacker).await,
+            200,
+            "a known key still works from that address"
+        );
+        let other = "198.51.100.7";
+        assert_eq!(send(&app, "GET", "/api/v1/me", Some("cctui_u_x"), other).await, 401);
+    }
+
+    #[tokio::test]
+    async fn a_dead_cookie_is_not_throttled_by_its_own_page_loads() {
+        let name = "a_dead_cookie_is_not_throttled_by_its_own_page_loads";
+        let Some(url) = crate::test_support::db_url(name) else { return };
+        let pool = PgPool::connect(&url).await.expect("connect test db");
+        let config = AuthConfig::new(Vec::new(), pool);
+        let app = layered_app(config.clone());
+        let token = user_token(&mint_secret());
+        for _ in 0..AUTH_FAILURES_PER_MIN + 10 {
+            assert_eq!(send(&app, "GET", "/api/v1/me", Some(&token), "10.0.0.1").await, 401);
+        }
+        assert_eq!(config.db_lookups(), 1);
+    }
+
+    #[tokio::test]
+    async fn login_failures_are_throttled_per_caller() {
+        let app = layered_app(closed_config().await);
+        for _ in 0..AUTH_FAILURES_PER_MIN {
+            assert_eq!(send(&app, "POST", "/api/v1/auth/login", None, "203.0.113.9").await, 401);
+        }
+        assert_eq!(send(&app, "POST", "/api/v1/auth/login", None, "203.0.113.9").await, 429);
+        assert_eq!(send(&app, "POST", "/api/v1/auth/login", None, "198.51.100.7").await, 401);
+    }
+
+    #[tokio::test]
+    async fn dispatcher_key_passes_the_gate_to_its_routes() {
+        let config = closed_config().await;
+        let mut ctx = full_ctx();
+        ctx.machine_id = None;
+        ctx.scopes = [Scope::Read, Scope::Spawn, Scope::Dispatch].into();
+        let dispatcher = Principal { ctx, bound: None, kind: KeyKind::Dispatcher };
+        config.seed_principal(&sha256_hex("cctui_m_dispatcher"), dispatcher);
+        let app = layered_app(config);
+        for (method, uri) in
+            [("POST", "/api/v1/dispatch/register"), ("GET", "/api/v1/dispatcher/ws")]
+        {
+            let status = send(&app, method, uri, Some("cctui_m_dispatcher"), "10.0.0.1").await;
+            assert_eq!(status, 200, "{uri}");
+        }
+    }
+
     #[test]
     fn plugin_backend_route_names_only_the_proxy_prefix() {
         assert_eq!(
@@ -1691,7 +2102,7 @@ mod tests {
         for (kind, label) in
             [("plugin", Some("plugin:ghreview")), ("dispatcher", None), ("user", None)]
         {
-            let token = format!("{kind}-{uid}");
+            let token = format!("cctui_u_{kind}-{uid}");
             let key = NewKey {
                 user_id: uid,
                 key_hash: &sha256_hex(&token),
@@ -1834,7 +2245,7 @@ mod tests {
         drop(conn);
         let own = format!("own-{uid}");
         let (child, grandchild) = (format!("child-{uid}"), format!("grandchild-{uid}"));
-        let token = format!("worker-{uid}");
+        let token = format!("cctui_m_worker-{uid}");
         let key_id: Uuid = sqlx::query_scalar(
             "INSERT INTO auth_keys (user_id, key_hash, kind, session_id, expires_at) \
              VALUES ($1, $2, 'ephemeral', $3, now() + interval '1 hour') RETURNING id",

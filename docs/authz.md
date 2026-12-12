@@ -49,16 +49,23 @@ Two orthogonal, declarative axes are demanded per route:
     `None` is `/health` only; everything else proves a principal. `Bearer`
     resolves from the `Authorization` header or the `HttpOnly` auth cookie.
   * **Authz** — what the principal may do: [`Authz`] `{Public, Authenticated,
-    Human, Scope, Resource, Custom}`.
+    Write, Human, Scope, Resource, Custom}`.
+
+Scopes are checked before any object lookup, in one place
+([`Authz::permits_scopes`]): `Authenticated` and `Resource` need `read`;
+`Write` and `Resource(.., Write | Admin, ..)` also need a write-class scope
+(`spawn` or `dispatch`, [`WRITE_SCOPES`]); `Scope(s)` needs exactly `s`;
+`admin` implies all of them. The `/api/v1/ws` socket applies the same write
+rule to messages and permission answers.
 
 For an [`Authz::Resource(kind, action, id)`] route the guard
 ([`authorize_resource`]) evaluates THREE composable steps, all in one place so
 no endpoint ever re-implements authorization:
 
   1. **RBAC capability** ([`role_permits`]): may the principal's role exercise
-     `(ResourceKind, Action)` at all? Today the coarse [`Scope`] enforced
-     upstream is the only capability, so this is `true` for any authenticated
-     principal. A future role→`(kind, action)` table slots in HERE with no
+     `(ResourceKind, Action)` at all? A write needs a write-class scope; this
+     also covers the in-handler write gates (voice socket, body-named
+     sessions). A future role→`(kind, action)` table slots in HERE with no
      per-endpoint change — the descriptor already names `kind` and `action`.
   2. **Resource authorization** ([`Resource::authorize`]): may the principal
      act on THIS object? The default rule is `admin || owner(id) == principal`.

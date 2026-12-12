@@ -175,7 +175,8 @@ async fn bootstrap(
             .as_ref()
             .map_or_else(Vec::new, |s| cctui_server_kernel::auth::parse_admin_tokens(&s.get())),
         pool.clone(),
-    );
+    )
+    .with_trusted_proxy_hops(config.trusted_proxy_hops);
     // resolve CCTUI_ADMIN_TOKENS to a seeded admin user + api_keys rows
     // with {admin} ceiling/grant, so the break-glass token is a real identity
     // rather than a user_id=None ghost. Idempotent, best-effort.

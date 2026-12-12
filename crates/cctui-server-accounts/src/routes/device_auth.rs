@@ -641,7 +641,7 @@ mod tests {
 
     async fn key(pool: &sqlx::PgPool, user_id: Uuid, kind: &str, scopes: &[&str]) -> AuthContext {
         use cctui_server_kernel::auth::{NewKey, Scope, register_key, sha256_hex};
-        let token = format!("{kind}-{}", Uuid::new_v4());
+        let token = format!("cctui_u_{kind}-{}", Uuid::new_v4());
         let label = (kind == "plugin").then_some("plugin:ghreview");
         let new = NewKey {
             user_id,
