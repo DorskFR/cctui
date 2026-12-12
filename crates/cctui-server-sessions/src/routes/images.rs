@@ -13,7 +13,8 @@
 //! + the same-origin `HttpOnly` cookie, so a plain `<img src>` works.
 
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{FromRequestParts, Path, State};
+use axum::http::request::Parts;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use cctui_proto::api::SessionImageUploadResponse;
@@ -77,14 +78,23 @@ pub async fn machine_user<S: SessionsContext>(
     Ok(ctx.user_id)
 }
 
+/// [`machine_user`] as an extractor, so it runs before the body is read.
+pub struct MachineUser(pub Uuid);
+
+impl<S: SessionsContext> FromRequestParts<S> for MachineUser {
+    type Rejection = ApiErr;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, ApiErr> {
+        machine_user(state, &parts.headers).await.map(Self)
+    }
+}
+
 pub async fn upload_session_image<S: SessionsContext>(
     State(state): State<S>,
-    headers: header::HeaderMap,
+    MachineUser(user_id): MachineUser,
     Path(session_id): Path<String>,
     body: Bytes,
 ) -> Result<axum::Json<SessionImageUploadResponse>, ApiErr> {
-    let user_id = machine_user(&state, &headers).await?;
-
     if body.len() > MAX_IMAGE_BYTES {
         return Err(err(
             StatusCode::PAYLOAD_TOO_LARGE,

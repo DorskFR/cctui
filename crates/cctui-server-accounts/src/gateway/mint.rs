@@ -544,31 +544,7 @@ async fn mint_env_trusted(
     let key = state.vault_key();
     let token =
         if let Some(existing) = existing_session_token(state, session_id, family, &key).await {
-            // Repoint only THIS family's live token to the requested account (and
-            // un-revoke, defensively) so an account switch reuses the same string
-            // — the worker's `ANTHROPIC_AUTH_TOKEN`/`OPENAI_API_KEY` never
-            // changes, the gateway just resolves it to the new account. The
-            // `account_providers` join + family predicate confine the repoint to the
-            // same-family token, leaving the other family's token untouched.
-            let _ = traced(
-                "UPDATE session_tokens AS st \
-                    SET account_id = $2, revoked_at = NULL, expires_at = $4, \
-                        user_id = COALESCE($5::uuid, st.user_id) \
-                 FROM account_providers AS oa \
-                 WHERE st.session_id = $1 AND st.revoked_at IS NULL \
-                   AND st.account_id = oa.id \
-                   AND oa.family = $3",
-                |sql| {
-                    sqlx::query(sql)
-                        .bind(session_id)
-                        .bind(account_id)
-                        .bind(family.label())
-                        .bind(Utc::now() + session_token_ttl())
-                        .bind(acting)
-                        .execute(state.pool())
-                },
-            )
-            .await;
+            repoint_family_token(state, session_id, account_id, family, acting).await?;
             // The reused token's fingerprint may have been flagged as a
             // spamming orphan while its binding was broken — the
             // rebind keeps the SAME token string, so clear the block now
@@ -599,17 +575,14 @@ async fn mint_env_trusted(
                 },
             )
             .await?;
+            // The session row may not exist yet at spawn-time mint (registration
+            // races); the token row is the live binding, so this stays best effort.
+            let _ = traced("UPDATE sessions SET account_id = $2 WHERE id = $1", |sql| {
+                sqlx::query(sql).bind(session_id).bind(account_id.to_string()).execute(state.pool())
+            })
+            .await;
             token
         };
-
-    // Persist the account on the session row so it survives id rotation and
-    // server restart — the resume path re-mints from here. Best
-    // effort: a session row may not exist yet at spawn-time mint (registration
-    // races), so a no-op update is fine; the token row is the live binding.
-    let _ = traced("UPDATE sessions SET account_id = $2 WHERE id = $1", |sql| {
-        sqlx::query(sql).bind(session_id).bind(account_id.to_string()).execute(state.pool())
-    })
-    .await;
 
     let base = state.external_url().trim_end_matches('/');
     let mut env = std::collections::BTreeMap::new();
@@ -641,6 +614,75 @@ async fn mint_env_trusted(
     }
     apply_gateway_env(&mut env, family, base, token);
     Ok(env)
+}
+
+/// Repoint the session's live `family` token to `account_id` and persist the
+/// account on the session row, so it survives id rotation and restart.
+///
+/// A move off another account records `session.account_switched` in the same
+/// transaction: a move whose record fails does not happen. The `account_providers`
+/// join confines the repoint to the same-family token, so a worker carrying
+/// claude + codex keeps its other family's binding.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "repoint_family_token", account_id = %account_id, session_id = %session_id))]
+async fn repoint_family_token(
+    state: &impl MintContext,
+    session_id: &str,
+    account_id: Uuid,
+    family: Family,
+    acting: Option<Uuid>,
+) -> Result<(), sqlx::Error> {
+    use cctui_server_kernel::events::{self, Actor, Event, kind};
+
+    let mut tx = state.pool().begin().await?;
+    let from: Option<Uuid> = sqlx::query_scalar(
+        "SELECT st.account_id FROM session_tokens st \
+           JOIN account_providers oa ON oa.id = st.account_id \
+          WHERE st.session_id = $1 AND st.revoked_at IS NULL AND oa.family = $2 \
+          LIMIT 1 FOR UPDATE OF st",
+    )
+    .bind(session_id)
+    .bind(family.label())
+    .fetch_optional(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE session_tokens AS st \
+            SET account_id = $2, revoked_at = NULL, expires_at = $4, \
+                user_id = COALESCE($5::uuid, st.user_id) \
+         FROM account_providers AS oa \
+         WHERE st.session_id = $1 AND st.revoked_at IS NULL \
+           AND st.account_id = oa.id \
+           AND oa.family = $3",
+    )
+    .bind(session_id)
+    .bind(account_id)
+    .bind(family.label())
+    .bind(Utc::now() + session_token_ttl())
+    .bind(acting)
+    .execute(&mut *tx)
+    .await?;
+    let stamped = sqlx::query("UPDATE sessions SET account_id = $2 WHERE id = $1")
+        .bind(session_id)
+        .bind(account_id.to_string())
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    if let Some(from) = from.filter(|from| *from != account_id) {
+        let actor = acting.map_or(Actor::System, Actor::User);
+        let mut event =
+            Event::new(kind::SESSION_ACCOUNT_SWITCHED, actor).detail(serde_json::json!({
+                "session_id": session_id,
+                "from_account_id": from,
+                "to_account_id": account_id,
+                "family": family.label(),
+                "reason": "remint",
+            }));
+        // An unregistered session id would violate the event's foreign key.
+        if stamped > 0 {
+            event = event.session(session_id);
+        }
+        events::insert(state.pool(), &mut *tx, event).await?;
+    }
+    tx.commit().await
 }
 
 /// Render this openai account's curated `config.toml` settings for the launch env.
@@ -1245,6 +1287,7 @@ mod db_tests {
 
         crate::store::account_redirects::upsert(
             &pool,
+            &cctui_server_kernel::events::Actor::User(owner),
             crate::store::account_redirects::NewRedirect {
                 user_id: owner,
                 from_account: alpha,
@@ -1274,6 +1317,7 @@ mod db_tests {
             .unwrap();
         crate::store::account_redirects::upsert(
             &pool,
+            &cctui_server_kernel::events::Actor::User(owner),
             crate::store::account_redirects::NewRedirect {
                 user_id: stranger,
                 from_account: alpha,
@@ -1334,6 +1378,7 @@ mod db_tests {
 
         crate::store::account_redirects::upsert(
             &pool,
+            &cctui_server_kernel::events::Actor::User(user),
             crate::store::account_redirects::NewRedirect {
                 user_id: user,
                 from_account: alpha,
@@ -1358,6 +1403,7 @@ mod db_tests {
         // An inaccessible target (no ownership, no share) never applies.
         crate::store::account_redirects::upsert(
             &pool,
+            &cctui_server_kernel::events::Actor::User(user),
             crate::store::account_redirects::NewRedirect {
                 user_id: user,
                 from_account: alpha,

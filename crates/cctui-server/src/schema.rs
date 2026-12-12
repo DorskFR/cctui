@@ -292,6 +292,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "claim_tokens",
         sql: include_str!("../schema/0044_claim_tokens.sql"),
     },
+    Migration {
+        version: 45,
+        name: "blob_reference_hash_indexes",
+        sql: include_str!("../schema/0045_blob_reference_hash_indexes.sql"),
+    },
 ];
 
 /// Expand a core installation, or adopt the already migrated full schema.
@@ -500,7 +505,8 @@ mod tests {
                     (41, "bootstrap".to_owned()),
                     (42, "bootstrap".to_owned()),
                     (43, "bootstrap".to_owned()),
-                    (44, "bootstrap".to_owned())
+                    (44, "bootstrap".to_owned()),
+                    (45, "bootstrap".to_owned())
                 ]
             );
 
@@ -614,7 +620,7 @@ mod tests {
             drop(conn);
             let versions: Vec<i64> =
                 installations(&pool, "workspace").await.into_iter().map(|(v, _)| v).collect();
-            assert_eq!(versions.last(), Some(&44));
+            assert_eq!(versions.last(), Some(&45));
             assert!(installations(&pool, super::SEARCH_PACKAGE).await.is_empty());
             assert_eq!(search_text_objects(&pool).await, (false, false, 0, false));
             assert_eq!(insert_and_read_plain_event(&pool).await, "t");
@@ -1199,7 +1205,8 @@ mod tests {
                     (41, "bootstrap".to_owned()),
                     (42, "bootstrap".to_owned()),
                     (43, "bootstrap".to_owned()),
-                    (44, "bootstrap".to_owned())
+                    (44, "bootstrap".to_owned()),
+                    (45, "bootstrap".to_owned())
                 ]
             );
             let rows: i64 =

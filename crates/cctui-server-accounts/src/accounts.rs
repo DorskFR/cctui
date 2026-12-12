@@ -1518,20 +1518,10 @@ pub async fn move_provider(
             "provider can only move between accounts of the same owner",
         ));
     }
-    let moved = sqlx::query(
-        "UPDATE account_providers SET account_id = $1 \
-         WHERE id = $2 AND account_id = $3 AND NOT managed",
-    )
-    .bind(req.target_account_id)
-    .bind(provider_id)
-    .bind(id)
-    .execute(state.pool())
-    .await;
+    let moved = commit_provider_move(state.pool(), ctx, (id, provider_id), req, src_owner).await;
     match moved {
-        Ok(done) if done.rows_affected() == 0 => {
-            Err(AppError::new(StatusCode::NOT_FOUND, "no such provider"))
-        }
-        Ok(_) => {
+        Ok(false) => Err(AppError::new(StatusCode::NOT_FOUND, "no such provider")),
+        Ok(true) => {
             let info = fetch_provider_info(state.pool(), provider_id)
                 .await?
                 .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "no such provider"))?;
@@ -1543,6 +1533,50 @@ pub async fn move_provider(
         )),
         Err(e) => Err(AppError::from(e)),
     }
+}
+
+/// Re-parent the provider and record the move in one transaction. `false` when
+/// no unmanaged provider `provider_id` sits under account `id`.
+async fn commit_provider_move(
+    pool: &sqlx::PgPool,
+    ctx: &AuthContext,
+    (id, provider_id): (Uuid, Uuid),
+    req: MoveProvider,
+    owner: Uuid,
+) -> Result<bool, sqlx::Error> {
+    use crate::store::account_audit;
+    use cctui_server_kernel::events::Actor;
+
+    let mut tx = pool.begin().await?;
+    let family: Option<String> = sqlx::query_scalar(
+        "UPDATE account_providers SET account_id = $1 \
+         WHERE id = $2 AND account_id = $3 AND NOT managed RETURNING family",
+    )
+    .bind(req.target_account_id)
+    .bind(provider_id)
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(family) = family else {
+        return Ok(false);
+    };
+    let detail = serde_json::json!({
+        "provider_id": provider_id,
+        "family": family,
+        "from_account_id": id,
+        "to_account_id": req.target_account_id,
+    });
+    account_audit::record(
+        pool,
+        &mut tx,
+        account_audit::PROVIDER_MOVED,
+        &Actor::User(ctx.user_id),
+        owner,
+        detail,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
 // ----------------------------------------------------------------------------

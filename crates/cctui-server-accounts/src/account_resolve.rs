@@ -609,8 +609,16 @@ mod host_boundary_tests {
         .fetch_one(&pool)
         .await
         .unwrap();
-        let group =
-            account_pools::create(&pool, owner, "workers", STRATEGY_ORDERED, false).await.unwrap();
+        let group: AccountPool = sqlx::query_as(
+            "INSERT INTO account_pools (user_id, name, strategy, failover) \
+             VALUES ($1, 'workers', $2, false) \
+             RETURNING id, user_id, name, strategy, failover, created_at",
+        )
+        .bind(owner)
+        .bind(STRATEGY_ORDERED)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         sqlx::query(
             "INSERT INTO account_pool_members (pool_id, account_id, position) VALUES ($1, $2, 0)",
         )

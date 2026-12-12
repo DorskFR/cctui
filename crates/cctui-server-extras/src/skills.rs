@@ -177,6 +177,7 @@ async fn store_upload<R: tokio::io::AsyncRead + Unpin>(
 ) -> Result<Row, StatusCode> {
     let stats = store.write(u.user_id, u.name, reader).await.map_err(|e| match e {
         SkillError::InvalidName => StatusCode::BAD_REQUEST,
+        SkillError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
         SkillError::Io(err) => {
             tracing::error!("skill write io error: {err}");
             StatusCode::INTERNAL_SERVER_ERROR
@@ -405,6 +406,46 @@ mod tests {
         let mut out = Vec::new();
         f.read_to_end(&mut out).await.unwrap();
         out
+    }
+
+    #[tokio::test]
+    async fn an_upload_streaming_past_the_cap_is_refused_with_413_and_stores_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(200))
+            .connect_lazy("postgres://cctui@127.0.0.1:1/unreachable")
+            .unwrap();
+        let state = SkillState {
+            pool,
+            skills: std::sync::Arc::new(SkillStore::new(dir.path().to_path_buf())),
+        };
+        let (user_id, machine_id) = (Uuid::new_v4(), Uuid::new_v4());
+        let ctx = AuthContext {
+            user_id,
+            key_id: Uuid::new_v4(),
+            machine_id: Some(machine_id),
+            scopes: std::collections::BTreeSet::new(),
+        };
+        let chunk = bytes::Bytes::from(vec![0u8; 64 * 1024]);
+        let chunks = crate::skill_store::MAX_SKILL_BYTES / chunk.len() as u64 + 1;
+        let stream = futures_util::stream::iter(
+            (0..chunks).map(move |_| Ok::<_, std::io::Error>(chunk.clone())),
+        );
+
+        let outcome = put(
+            State(state.clone()),
+            Extension(ctx),
+            Path("too-big".to_owned()),
+            HeaderMap::new(),
+            Body::from_stream(stream),
+        )
+        .await;
+
+        assert_eq!(outcome.err(), Some(StatusCode::PAYLOAD_TOO_LARGE));
+        assert!(!state.skills.path_of(user_id, "too-big").exists(), "no stored bundle");
+        let owner_dir = dir.path().join(user_id.to_string());
+        let left = std::fs::read_dir(&owner_dir).map_or(0, Iterator::count);
+        assert_eq!(left, 0, "no partial file under {}", owner_dir.display());
     }
 
     #[tokio::test]
