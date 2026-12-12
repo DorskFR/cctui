@@ -126,6 +126,16 @@ else
   failures=$((failures + 1))
 fi
 
+publish="$(awk '/^  release:$/ { p = 1; next } p && /^  [a-z-]+:$/ { exit } p' "$here/../.github/workflows/release.yml")"
+if grep -Eq '^    needs: \[.*\bimages-push\b.*\]$' <<<"$publish" &&
+  grep -Fq "needs.images-push.result == 'success'" <<<"$publish"; then
+  echo "ok   — the release is published only once every image is scanned and tagged"
+else
+  echo "FAIL — the release is published only once every image is scanned and tagged"
+  printf '%s\n' "$publish" | sed 's/^/       /'
+  failures=$((failures + 1))
+fi
+
 if [ "$failures" -gt 0 ]; then
   echo "$failures failure(s)" >&2
   exit 1

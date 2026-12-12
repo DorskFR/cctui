@@ -9,6 +9,7 @@ use axum::response;
 use axum::response::IntoResponse;
 use cctui_proto::chunk::Reassembler;
 use cctui_proto::ws::{DaemonFrameDown, DaemonFrameUp};
+use cctui_server_kernel::auth::{Keepalive, SocketCredential};
 use futures_util::StreamExt;
 use futures_util::stream::SplitStream;
 use tokio::sync::mpsc;
@@ -40,6 +41,7 @@ pub async fn ws<S: SessionsContext>(
     let token = bearer_token(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
     let principal =
         state.auth_config().validate_principal(&token).await.ok_or(StatusCode::UNAUTHORIZED)?;
+    let credential = SocketCredential::new(state.auth_config().clone(), token, &principal.ctx);
     let (ctx, bound) = (principal.ctx, principal.bound);
     let Some(machine_id) = ctx.machine_id else {
         return Err(StatusCode::FORBIDDEN);
@@ -62,7 +64,8 @@ pub async fn ws<S: SessionsContext>(
     };
     Ok(ws
         .on_upgrade(move |socket| {
-            handle(socket, state, Identity { machine_id, user_id, bound }, shared, guard)
+            let identity = Identity { machine_id, user_id, bound };
+            handle(socket, state, identity, shared, guard, credential)
         })
         .into_response())
 }
@@ -95,8 +98,10 @@ async fn handle<S: SessionsContext>(
     identity: Identity,
     shared: bool,
     guard: ConnGuard,
+    credential: SocketCredential,
 ) {
     let machine_id = identity.machine_id;
+    let (keepalive, lapse) = Keepalive::new(DAEMON_KEEPALIVE, credential);
     let (sink, mut stream) = socket.split();
     let (tx, rx) = mpsc::channel::<DaemonFrameDown>(64);
     let (priority_tx, priority_rx) = mpsc::channel::<DaemonFrameDown>(PRIORITY_CAPACITY);
@@ -106,7 +111,7 @@ async fn handle<S: SessionsContext>(
     if !shared {
         crate::inbox::deliver::wake_machine(&conn.state, machine_id);
     }
-    let outbound = tokio::spawn(outbound_pump(sink, rx, priority_rx));
+    let outbound = tokio::spawn(outbound_pump(sink, rx, priority_rx, keepalive));
     let flusher = spawn_bump_flusher(&conn.bumps, conn.state.pool(), conn.state.bus());
     tokio::select! {
         () = conn.read_loop(&mut stream, &tx) => {}
@@ -115,6 +120,9 @@ async fn handle<S: SessionsContext>(
                 %machine_id,
                 "daemon WS displaced by a newer connection from the same machine",
             );
+        }
+        () = lapse.wait() => {
+            tracing::warn!(%machine_id, "daemon WS closed: its key was revoked or changed");
         }
     }
     conn.close(&tx).await;

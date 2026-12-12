@@ -157,7 +157,8 @@ pub async fn inbox(pool: &PgPool, viewer: Viewer, f: &Filter, on: bool) -> sqlx:
         "SELECT e.id, e.lane_id, l.key AS lane_key, e.source, e.source_id, e.body, \
                 e.payload - 'raw' AS payload, \
                 e.status, e.not_before, e.expires_at, e.attempts, e.last_error, e.batch_id, \
-                e.delivered_session_id, e.delivered_as, e.created_at, e.delivered_at \
+                e.delivered_session_id, e.delivered_as, e.created_at, e.delivered_at, \
+                e.delivery_verdict \
          FROM inbox_events e JOIN inbox_lanes l ON l.id = e.lane_id \
          LEFT JOIN presets p ON p.id = l.preset_id \
          LEFT JOIN sessions s ON s.id = l.session_id \

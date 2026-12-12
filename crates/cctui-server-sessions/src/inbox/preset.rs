@@ -713,7 +713,7 @@ async fn track_followup<S: SessionsContext>(
         (Outcome::Retry(error) | Outcome::Dead(error), None) => {
             crate::followup_op::fail(state, op, error).await.map(|_| ())
         }
-        (Outcome::Delivered { .. } | Outcome::Skip, None) => {
+        (Outcome::Delivered { .. } | Outcome::Sent { .. } | Outcome::Skip, None) => {
             crate::followup_op::fail(state, op, UNDELIVERED).await.map(|_| ())
         }
     }

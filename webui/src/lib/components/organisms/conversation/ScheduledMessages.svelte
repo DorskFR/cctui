@@ -2,7 +2,7 @@
 	import { Button, Cluster, Input, Text, Textarea, Timestamp } from '@dorsk/tsumikit';
 	import { errMessage } from '#lib/api.ts';
 	import {
-		pendingScheduled,
+		shownScheduled,
 		useScheduledActions,
 		useScheduledMessages,
 		type ScheduledMessage
@@ -15,7 +15,7 @@
 
 	const query = useScheduledMessages(() => sessionId);
 	const actions = useScheduledActions(() => sessionId);
-	const pending = $derived(pendingScheduled(query.data));
+	const pending = $derived(shownScheduled(query.data));
 
 	let editing = $state<string | null>(null);
 	let draftBody = $state('');
@@ -55,7 +55,7 @@
 {#if pending.length}
 	<section class="scheduled" aria-label={m.scheduled_panel_title()} data-journey="scheduled-messages">
 		{#each pending as row (row.id)}
-			<div class="pending" class:dead={row.state === 'dead'}>
+			<div class="pending" class:dead={row.state === 'dead' || row.state === 'unconfirmed'}>
 				{#if editing === row.id}
 					<Textarea rows={2} autoresize maxHeight="30vh" bind:value={draftBody} />
 					<Cluster>
@@ -79,6 +79,8 @@
 						<Text tone="faint" size="xs">
 							{#if row.state === 'dead'}
 								{m.scheduled_dead({ reason: row.last_error ?? '' })}
+							{:else if row.state === 'unconfirmed'}
+								{m.scheduled_unconfirmed()}
 							{:else if row.attempts > 0}
 								{m.scheduled_retrying({
 									attempts: String(row.attempts),
@@ -103,7 +105,7 @@
 										>{m.scheduled_send_now()}</Button
 									>
 								{/if}
-								{#if row.state !== 'sending'}
+								{#if row.state !== 'sending' && row.state !== 'unconfirmed'}
 									<Button
 										size="sm"
 										variant="ghost"

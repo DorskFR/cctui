@@ -8,6 +8,8 @@ import { redactUserSpans } from './redactTag';
 export interface DraftRemote {
 	put(key: string, text: string): void;
 	del(key: string): void;
+	/** Forget everything queued or in flight for the account signing out. */
+	reset?(): void;
 }
 
 let remote: DraftRemote | null = null;
@@ -150,6 +152,7 @@ export function clearCctuiStorage() {
 	if (!browser) return;
 	// Detach the remote first: logging out empties this browser, it must not
 	// delete the server-side drafts the user is about to log back in to.
+	remote?.reset?.();
 	setDraftRemote(null);
 	for (const store of [localStorage, sessionStorage]) {
 		const doomed: string[] = [];

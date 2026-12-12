@@ -464,25 +464,16 @@ fn elect_among(
 /// Repoint the session's live token row from `from_provider` to the elected
 /// target.
 ///
-/// Returns whether
-/// the retry can be expected to land on a different account: a concurrent
-/// request may have rebound first (0 rows), which is just as good.
+/// Returns whether the retry can be expected to land on a different account: a
+/// concurrent request may have rebound first (0 rows), which is just as good.
+/// A move whose audit row cannot be written is not made.
 pub async fn rebind_session(
     state: &impl FailoverContext,
     target: &FailoverTarget,
     from_provider: Uuid,
 ) -> bool {
-    let updated = sqlx::query(
-        "UPDATE session_tokens SET account_id = $3 \
-         WHERE session_id = $1 AND revoked_at IS NULL AND account_id = $2",
-    )
-    .bind(&target.session_id)
-    .bind(from_provider)
-    .bind(target.provider_id)
-    .execute(state.failover_pool())
-    .await;
-    let rebound = match updated {
-        Ok(res) => res.rows_affected() > 0,
+    let rebound = match commit_rebind(state.failover_pool(), target, from_provider).await {
+        Ok(rebound) => rebound,
         Err(e) => {
             tracing::warn!(session_id = %target.session_id, error = %e, "failover rebind failed");
             return false;
@@ -493,23 +484,6 @@ pub async fn rebind_session(
         // The token string is unchanged — clear any orphan-spam block on its
         // fingerprint, and dismiss the per-chat soft-limit banner.
         state.clear_failover_signals(&target.session_id).await;
-        // The audit row is the whole reason a user can trust this feature:
-        // the session says, afterwards, that it moved and why. Best-effort —
-        // the move already happened, and losing the record must not turn a
-        // successful failover into a failed request.
-        if let Err(e) = crate::store::account_pools::record_rebind(
-            state.failover_pool(),
-            &target.session_id,
-            target.pool_id,
-            &target.from_account_name,
-            &target.account_name,
-            &target.reason,
-        )
-        .await
-        {
-            tracing::warn!(session_id = %target.session_id, error = %e,
-                "could not record the session rebind");
-        }
         tracing::warn!(
             session_id = %target.session_id,
             from = %from_provider,
@@ -522,6 +496,40 @@ pub async fn rebind_session(
     // 0 rows = a concurrent failover won the race; the retry still lands on
     // the fresh binding, so the caller should answer retry-shortly either way.
     true
+}
+
+/// Move the token row and write its audit row in one transaction.
+///
+/// `Ok(false)` when no live row was still bound to `from_provider`.
+async fn commit_rebind(
+    pool: &sqlx::PgPool,
+    target: &FailoverTarget,
+    from_provider: Uuid,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let updated = sqlx::query(
+        "UPDATE session_tokens SET account_id = $3 \
+         WHERE session_id = $1 AND revoked_at IS NULL AND account_id = $2",
+    )
+    .bind(&target.session_id)
+    .bind(from_provider)
+    .bind(target.provider_id)
+    .execute(&mut *tx)
+    .await?;
+    if updated.rows_affected() == 0 {
+        return Ok(false);
+    }
+    crate::store::account_pools::record_rebind(
+        &mut *tx,
+        &target.session_id,
+        target.pool_id,
+        &target.from_account_name,
+        &target.account_name,
+        &target.reason,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
 /// The response that sends the worker back around: 429 with an immediate
@@ -958,5 +966,113 @@ mod tests {
         let t = elect(&p, &candidates, &providers, &[Some("openai"), None]).unwrap();
         assert_eq!(t.account_name, "down");
         assert_eq!(t.reason, REASON_POOL);
+    }
+
+    async fn seed_bound_session(pool: &sqlx::PgPool) -> (String, Uuid, Uuid) {
+        let uid = Uuid::new_v4();
+        let session_id = format!("rebind-{uid}");
+        sqlx::query("INSERT INTO users (id, name, key_hash) VALUES ($1, $2, $3)")
+            .bind(uid)
+            .bind(&session_id)
+            .bind(format!("kh-{uid}"))
+            .execute(pool)
+            .await
+            .expect("seed user");
+        let mut providers = Vec::new();
+        for name in ["from", "to"] {
+            let (acct, prov) = (Uuid::new_v4(), Uuid::new_v4());
+            sqlx::query("INSERT INTO accounts (id, user_id, name) VALUES ($1, $2, $3)")
+                .bind(acct)
+                .bind(uid)
+                .bind(format!("{name}-{uid}"))
+                .execute(pool)
+                .await
+                .expect("seed account");
+            sqlx::query(
+                "INSERT INTO account_providers \
+                     (id, user_id, provider, encrypted_refresh_token, account_id) \
+                 VALUES ($1, $2, 'anthropic', 'x', $3)",
+            )
+            .bind(prov)
+            .bind(uid)
+            .bind(acct)
+            .execute(pool)
+            .await
+            .expect("seed provider");
+            providers.push(prov);
+        }
+        sqlx::query(
+            "INSERT INTO sessions (id, machine_id, working_dir, user_id, status) \
+             VALUES ($1, 'm1', '/w', $2, 'active')",
+        )
+        .bind(&session_id)
+        .bind(uid)
+        .execute(pool)
+        .await
+        .expect("seed session");
+        sqlx::query(
+            "INSERT INTO session_tokens (token_hash, session_id, account_id) VALUES ($1, $2, $3)",
+        )
+        .bind(format!("th-{uid}"))
+        .bind(&session_id)
+        .bind(providers[0])
+        .execute(pool)
+        .await
+        .expect("seed token");
+        (session_id, providers[0], providers[1])
+    }
+
+    async fn bound_provider(pool: &sqlx::PgPool, session_id: &str) -> Uuid {
+        sqlx::query_scalar("SELECT account_id FROM session_tokens WHERE session_id = $1")
+            .bind(session_id)
+            .fetch_one(pool)
+            .await
+            .expect("token row")
+    }
+
+    #[tokio::test]
+    async fn a_rebind_whose_audit_row_fails_is_rolled_back() {
+        let Some(url) = cctui_server_kernel::test_support::db_url(
+            "a_rebind_whose_audit_row_fails_is_rolled_back",
+        ) else {
+            return;
+        };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+            .expect("connect test db");
+        let (session_id, from, to) = seed_bound_session(&pool).await;
+        let mut target = FailoverTarget {
+            session_id: session_id.clone(),
+            provider_id: to,
+            account_name: "to".to_owned(),
+            from_account_name: "from".to_owned(),
+            // No such pool: the audit insert violates its foreign key.
+            pool_id: Some(Uuid::new_v4()),
+            reason: REASON_POOL.to_owned(),
+        };
+
+        assert!(commit_rebind(&pool, &target, from).await.is_err());
+        assert_eq!(bound_provider(&pool, &session_id).await, from, "the move must not survive");
+        let rebinds =
+            crate::store::account_pools::rebinds_for_session(&pool, &session_id).await.unwrap();
+        assert!(rebinds.is_empty());
+
+        target.pool_id = None;
+        assert!(commit_rebind(&pool, &target, from).await.unwrap());
+        assert_eq!(bound_provider(&pool, &session_id).await, to);
+        let rebinds =
+            crate::store::account_pools::rebinds_for_session(&pool, &session_id).await.unwrap();
+        assert_eq!(rebinds.len(), 1, "one move, one audit row");
+        assert!(!commit_rebind(&pool, &target, from).await.unwrap(), "already moved");
+        assert_eq!(
+            crate::store::account_pools::rebinds_for_session(&pool, &session_id)
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "a lost race writes no audit row"
+        );
     }
 }

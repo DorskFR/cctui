@@ -167,6 +167,19 @@ describe('mapping each log onto one row shape', () => {
 		expect(fromInbox(inbox()).dismiss).toBe(false);
 	});
 
+	it('shows a reply the daemon never confirmed as unresolved, with nothing to cancel', () => {
+		const e = fromInbox(
+			inbox({
+				delivered_as: 'reply',
+				delivery_verdict: 'unconfirmed',
+				last_error: 'the daemon never confirmed this delivery; it was not resent automatically'
+			})
+		);
+		expect([e.state, e.outcome, e.cancel, e.retry]).toEqual(['pending', 'delivered · reply · unconfirmed', false, false]);
+		expect(e.detail).toContain('never confirmed');
+		expect(fromInbox(inbox({ delivered_as: 'reply', delivery_verdict: 'confirmed' })).state).toBe('ok');
+	});
+
 	it('marks a dispatch failed until it is rerun or dismissed', () => {
 		const d = fromDispatch(dispatch());
 		expect([d.state, d.retry, d.dismiss]).toEqual(['failed', true, true]);

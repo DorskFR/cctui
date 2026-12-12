@@ -4218,19 +4218,21 @@ pub async fn switch_account<S: SessionsContext>(
     // Repoint only this family's row: touching the other family's would hand
     // e.g. the worker's OPENAI_API_KEY an anthropic credential. The row acts for
     // the user the target was found through, so the gateway accepts it.
-    let updated = sqlx::query(
-        "UPDATE session_tokens SET account_id = $3, user_id = $4 \
-         WHERE session_id = $1 AND revoked_at IS NULL AND account_id = $2",
-    )
-    .bind(&session_id)
-    .bind(current_account_id)
-    .bind(target_id)
-    .bind(bind_to)
-    .execute(state.pool())
-    .await?;
-    if updated.rows_affected() == 0 {
+    let event = Event::new(kind::SESSION_ACCOUNT_SWITCHED, Actor::User(ctx.user_id))
+        .session(&session_id)
+        .detail(serde_json::json!({
+            "from_account_id": current_account_id,
+            "to_account_id": target_id,
+            "family": target_family,
+            "takeover": takeover,
+        }));
+    let Some(recorded) =
+        commit_switch(state.pool(), &session_id, current_account_id, target_id, bind_to, event)
+            .await?
+    else {
         return Err(AppError::new(StatusCode::NOT_FOUND, "no active token row to rebind"));
-    }
+    };
+    state.bus().publish_server(cctui_proto::ws::ServerEvent::Event { event: recorded });
 
     // The rebind reuses the SAME token string — clear any orphan-spam block on
     // its fingerprint so the fixed binding resolves immediately instead of
@@ -4246,18 +4248,39 @@ pub async fn switch_account<S: SessionsContext>(
         family = %target_family,
         "switched session account (soft-limit rebind)"
     );
-    events::record(
-        &state,
-        Event::new(kind::SESSION_ACCOUNT_SWITCHED, Actor::User(ctx.user_id))
-            .session(&session_id)
-            .detail(serde_json::json!({
-                "from_account_id": current_account_id,
-                "to_account_id": target_id,
-                "family": target_family,
-                "takeover": takeover,
-            })),
-    );
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Repoint the session's live token row from `from` to `to` and insert its
+/// audit `event` in one transaction.
+///
+/// `None` when no live row was still bound to `from`. The returned row is
+/// committed but not yet published.
+async fn commit_switch(
+    pool: &sqlx::PgPool,
+    session_id: &str,
+    from: uuid::Uuid,
+    to: uuid::Uuid,
+    bind_to: uuid::Uuid,
+    event: Event,
+) -> Result<Option<cctui_server_kernel::events::EventRecord>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let updated = sqlx::query(
+        "UPDATE session_tokens SET account_id = $3, user_id = $4 \
+         WHERE session_id = $1 AND revoked_at IS NULL AND account_id = $2",
+    )
+    .bind(session_id)
+    .bind(from)
+    .bind(to)
+    .bind(bind_to)
+    .execute(&mut *tx)
+    .await?;
+    if updated.rows_affected() == 0 {
+        return Ok(None);
+    }
+    let recorded = cctui_server_kernel::events::insert(pool, &mut *tx, event).await?;
+    tx.commit().await?;
+    Ok(Some(recorded))
 }
 
 /// Whose accounts a switch may target, in preference order, and whether a
@@ -8161,5 +8184,77 @@ mod tests {
             .execute(&pool)
             .await
             .expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn a_switch_whose_audit_event_fails_is_rolled_back() {
+        use crate::events::{Actor, Event, kind};
+
+        let Some(url) = cctui_server_kernel::test_support::db_url(
+            "a_switch_whose_audit_event_fails_is_rolled_back",
+        ) else {
+            return;
+        };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+            .expect("connect test db");
+        let uid = uuid::Uuid::new_v4();
+        sqlx::query("INSERT INTO users (id, name, key_hash) VALUES ($1, $2, $3)")
+            .bind(uid)
+            .bind(format!("u-{uid}"))
+            .bind(format!("k-{uid}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let sid = format!("switch-{uid}");
+        sqlx::query(
+            "INSERT INTO sessions (id, machine_id, user_id, working_dir, status) \
+             VALUES ($1, 'm', $2, '/w', 'active')",
+        )
+        .bind(&sid)
+        .bind(uid)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let from = account_on(&pool, uid, &format!("from-{uid}")).await;
+        let to = account_on(&pool, uid, &format!("to-{uid}")).await;
+        token(&pool, &sid, from, false, 0).await;
+        let bound = || async {
+            sqlx::query_scalar::<_, uuid::Uuid>(
+                "SELECT account_id FROM session_tokens WHERE session_id = $1",
+            )
+            .bind(&sid)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+        let audited = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM events WHERE session_id = $1 AND kind = $2",
+            )
+            .bind(&sid)
+            .bind(kind::SESSION_ACCOUNT_SWITCHED)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+        let event = || Event::new(kind::SESSION_ACCOUNT_SWITCHED, Actor::User(uid)).session(&sid);
+
+        let mut broken = event();
+        // No such user: the audit insert violates its foreign key.
+        broken.user_id = Some(uuid::Uuid::new_v4());
+        assert!(super::commit_switch(&pool, &sid, from, to, uid, broken).await.is_err());
+        assert_eq!(bound().await, from, "the move must not survive its audit row");
+        assert_eq!(audited().await, 0);
+
+        let recorded = super::commit_switch(&pool, &sid, from, to, uid, event()).await.unwrap();
+        assert!(recorded.is_some());
+        assert_eq!(bound().await, to);
+        assert_eq!(audited().await, 1, "one move, one audit row");
+
+        assert!(super::commit_switch(&pool, &sid, from, to, uid, event()).await.unwrap().is_none());
+        assert_eq!(audited().await, 1, "a move that did not happen writes no audit row");
     }
 }

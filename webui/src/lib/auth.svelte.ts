@@ -1,6 +1,6 @@
 import { browser } from '$app/env';
 import { apiFetch } from './api';
-import { backendHealth, isNetworkError, isOutageStatus } from './backendHealth.svelte';
+import { backendHealth, isNetworkError, isOutageStatus, retryDelay } from './backendHealth.svelte';
 import { apiBase } from './config';
 import { clearCctuiStorage } from './drafts';
 import { hasFeature } from './features.svelte';
@@ -11,9 +11,32 @@ import {
 	type RequestOptionsJSON
 } from '@dorsk/kagi';
 import { bootCapabilities, refreshCapabilities } from './workspaceSupport';
+import { toasts } from './toast.svelte';
+import { m } from './paraglide/messages.js';
 import type { PasskeyAssertion } from '@bindings/PasskeyAssertion';
 import type { PasskeyChallenge } from '@bindings/PasskeyChallenge';
 import type { PasskeyConfig } from '@bindings/PasskeyConfig';
+
+/** Survives the storage wipe and a reload: until the server confirms the
+ *  sign-out, its cookie would sign the previous user back in. */
+const LOGOUT_PENDING = 'cctui_logout_pending';
+
+function logoutPending(): boolean {
+	try {
+		return localStorage.getItem(LOGOUT_PENDING) !== null;
+	} catch {
+		return false;
+	}
+}
+
+function setLogoutPending(on: boolean) {
+	try {
+		if (on) localStorage.setItem(LOGOUT_PENDING, '1');
+		else localStorage.removeItem(LOGOUT_PENDING);
+	} catch {
+		/* blocked storage: the in-tab retry still runs */
+	}
+}
 
 export type PasskeyAnswerOptions = {
 	signal?: AbortSignal;
@@ -40,12 +63,19 @@ class Auth {
 	 *  shell and its feature-gated fetches only start once the list is known. */
 	async init(): Promise<void> {
 		if (!browser) return;
+		if (logoutPending()) {
+			this.isAuthed = false;
+			this.checking = false;
+			void this.#confirmLogout();
+			return;
+		}
 		for (;;) {
 			try {
 				const res = await apiFetch(`${apiBase()}/me`);
 				if (!isOutageStatus(res.status)) {
 					if (res.ok && !await bootCapabilities()) await refreshCapabilities();
-					this.isAuthed = res.ok;
+					if (res.ok) this.isAuthed = true;
+					else this.#signOut();
 					break;
 				}
 			} catch (e) {
@@ -66,7 +96,10 @@ class Auth {
 			headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify({ token })
 		});
-		if (res.ok) await refreshCapabilities();
+		if (res.ok) {
+			this.#signedIn();
+			await refreshCapabilities();
+		}
 		this.isAuthed = res.ok;
 		return res.ok;
 	}
@@ -127,26 +160,74 @@ class Auth {
 			headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify({ ceremony: challenge.ceremony, credential } satisfies PasskeyAssertion)
 		});
-		if (finishRes.ok) await refreshCapabilities();
+		if (finishRes.ok) {
+			this.#signedIn();
+			await refreshCapabilities();
+		}
 		this.isAuthed = finishRes.ok;
 		return finishRes.ok;
 	}
 
-	/** Clear the cookie server-side and drop back to the login screen. */
-	async logout(): Promise<void> {
-		try {
-			await apiFetch(`${apiBase()}/auth/logout`, { method: 'POST' });
-		} catch {
-			/* clear locally regardless of network outcome */
-		}
-		this.isAuthed = false;
-		clearCctuiStorage();
+	#signOutHooks = new Set<() => void>();
+	#logoutRun = 0;
+
+	/** Run `fn` on every sign-out, whichever way it happens. */
+	onSignOut(fn: () => void): () => void {
+		this.#signOutHooks.add(fn);
+		return () => this.#signOutHooks.delete(fn);
+	}
+
+	/** Drop back to the login screen at once; the server's confirmation that
+	 *  the cookie is gone is chased in the background. */
+	logout(): void {
+		this.#signOut();
+		setLogoutPending(true);
+		void this.#confirmLogout();
 	}
 
 	/** Called by the API/WS layer on a 401 so the UI returns to login. */
 	markLoggedOut(): void {
+		this.#signOut();
+	}
+
+	#signOut() {
 		this.isAuthed = false;
 		clearCctuiStorage();
+		for (const fn of this.#signOutHooks) fn();
+	}
+
+	#signedIn() {
+		this.#logoutRun++;
+		setLogoutPending(false);
+	}
+
+	/** POST the logout until the server confirms it, warning once. A sign-in
+	 *  meanwhile ends the loop: its cookie must not be cleared. */
+	async #confirmLogout(): Promise<void> {
+		const run = ++this.#logoutRun;
+		let warned = false;
+		for (let attempt = 0; ; attempt++) {
+			let outage = false;
+			try {
+				const res = await apiFetch(`${apiBase()}/auth/logout`, { method: 'POST' });
+				if (run !== this.#logoutRun) return;
+				if (res.ok || res.status === 401) {
+					setLogoutPending(false);
+					return;
+				}
+				outage = isOutageStatus(res.status);
+			} catch {
+				if (run !== this.#logoutRun) return;
+				outage = true;
+			}
+			if (!warned) {
+				warned = true;
+				toasts.error(m.auth_logout_unconfirmed());
+			}
+			if (outage) await backendHealth.waitUntilUp();
+			else await new Promise((resolve) => setTimeout(resolve, retryDelay(attempt)));
+			if (run !== this.#logoutRun) return;
+		}
 	}
 }
 

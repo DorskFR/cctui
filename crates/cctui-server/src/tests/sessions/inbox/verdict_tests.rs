@@ -1,0 +1,268 @@
+use cctui_proto::adapter::{AdapterCommand, AdapterEvent};
+use cctui_proto::ws::DaemonFrameDown;
+use cctui_server_kernel::context::KernelContext;
+use cctui_server_sessions::routes::daemon::events::relay::on_relay_event;
+use tokio::sync::mpsc::Receiver;
+use uuid::Uuid;
+
+use super::Source;
+use super::claim::LaneFilter;
+use super::deliver::deliver_due;
+use super::store::{NewEvent, insert_event, session_lane};
+use super::verdict::{REFUSED, UNCONFIRMED, mark_unconfirmed};
+use crate::state::AppState;
+
+async fn replica(name: &str) -> Option<AppState> {
+    let url = cctui_server_kernel::test_support::db_url(name)?;
+    let pool = sqlx::PgPool::connect(&url).await.expect("connect test db");
+    Some(AppState::for_test(pool))
+}
+
+struct Fixture {
+    state: AppState,
+    owner: Uuid,
+    machine: Uuid,
+    session: String,
+    lane: Uuid,
+    daemon: Receiver<DaemonFrameDown>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Row {
+    status: String,
+    verdict: Option<String>,
+    attempts: i32,
+    last_error: Option<String>,
+}
+
+impl Fixture {
+    async fn seed(name: &str) -> Option<Self> {
+        let state = replica(name).await?;
+        let pool = state.pool.clone();
+        let owner = Uuid::new_v4();
+        sqlx::query("INSERT INTO users (id, name, key_hash) VALUES ($1, $2, $3)")
+            .bind(owner)
+            .bind(format!("verdict-{owner}"))
+            .bind(format!("hv-{owner}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let machine = Uuid::new_v4();
+        sqlx::query("INSERT INTO machines (id, user_id, name, key_hash) VALUES ($1, $2, 'm', $3)")
+            .bind(machine)
+            .bind(owner)
+            .bind(format!("mkv-{machine}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let session = Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO sessions (id, machine_id, machine_uuid, user_id, working_dir, status, \
+             adapter_id, tempo) VALUES ($1, $2, $3, $4, '/w', 'inactive', 'claude-code', 'idle')",
+        )
+        .bind(&session)
+        .bind(machine.to_string())
+        .bind(machine)
+        .bind(owner)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let lane = session_lane(&pool, owner, &session).await.unwrap();
+        insert_event(
+            &pool,
+            &NewEvent {
+                lane_id: lane,
+                user_id: owner,
+                source: Source::N8n,
+                source_id: Some(&Uuid::new_v4().to_string()),
+                body: "ticket moved",
+                payload: None,
+                not_before: None,
+                expires_at: None,
+            },
+        )
+        .await
+        .unwrap();
+        let (tx, daemon) = tokio::sync::mpsc::channel(8);
+        state.bus.register_daemon(machine, Uuid::new_v4(), tx);
+        Some(Self { state, owner, machine, session, lane, daemon })
+    }
+
+    async fn deliver(&self) {
+        deliver_due(&self.state, 1, LaneFilter { lane: Some(self.lane), machine: None }).await;
+    }
+
+    fn handed(&mut self) -> Option<(Uuid, Uuid)> {
+        let Ok(DaemonFrameDown::Command { command, .. }) = self.daemon.try_recv() else {
+            return None;
+        };
+        match *command {
+            AdapterCommand::Reply { command_id, turn_id, .. } => command_id.zip(turn_id),
+            _ => None,
+        }
+    }
+
+    async fn row(&self) -> Row {
+        let (status, verdict, attempts, last_error) = sqlx::query_as(
+            "SELECT status, delivery_verdict, attempts, last_error FROM inbox_events \
+             WHERE lane_id = $1",
+        )
+        .bind(self.lane)
+        .fetch_one(&self.state.pool)
+        .await
+        .unwrap();
+        Row { status, verdict, attempts, last_error }
+    }
+
+    async fn verdict_on(&self, replica: &AppState, command_id: Uuid, ok: bool) {
+        let error = (!ok).then(|| "session not running".to_owned());
+        let event = AdapterEvent::CommandResult { command_id, ok, error };
+        on_relay_event(replica, self.machine, self.owner, event).await;
+    }
+
+    async fn exec(&self, sql: &'static str) {
+        sqlx::query(sql).bind(self.lane).execute(&self.state.pool).await.unwrap();
+    }
+
+    async fn turn_claimed(&self, turn: Uuid) -> bool {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM dispatched_turns WHERE session_id = $1 AND turn_id = $2)",
+        )
+        .bind(&self.session)
+        .bind(turn)
+        .fetch_one(&self.state.pool)
+        .await
+        .unwrap()
+    }
+}
+
+const DUE_NOW: &str = "UPDATE inbox_events SET next_attempt_at = now() WHERE lane_id = $1";
+
+#[tokio::test]
+async fn a_refused_reply_goes_back_to_retry_and_releases_its_turn() {
+    let Some(mut lane) = Fixture::seed("inbox_verdict_refused").await else { return };
+    lane.deliver().await;
+    let (command, turn) = lane.handed().expect("the reply reached the daemon");
+    assert_eq!(lane.row().await.verdict.as_deref(), Some("awaiting"));
+    assert!(lane.turn_claimed(turn).await);
+
+    lane.verdict_on(&lane.state, command, false).await;
+    let row = lane.row().await;
+    assert_eq!(
+        (row.status.as_str(), row.verdict, row.attempts),
+        ("pending", None, 1),
+        "a refused reply is a failed attempt, not a delivery"
+    );
+    assert_eq!(row.last_error.as_deref(), Some("session not running"));
+    assert!(!lane.turn_claimed(turn).await, "the dedupe claim is released");
+
+    lane.exec(DUE_NOW).await;
+    lane.deliver().await;
+    let (again, same_turn) = lane.handed().expect("the retry is dispatched, not deduped");
+    assert_eq!(same_turn, turn, "the retry keeps its turn");
+    assert_ne!(again, command);
+    assert_eq!(lane.row().await.verdict.as_deref(), Some("awaiting"));
+}
+
+#[tokio::test]
+async fn a_reply_with_no_verdict_is_marked_unconfirmed_and_not_resent() {
+    let Some(mut lane) = Fixture::seed("inbox_verdict_unconfirmed").await else { return };
+    lane.deliver().await;
+    let (command, _) = lane.handed().expect("the reply reached the daemon");
+
+    mark_unconfirmed(&lane.state.pool).await.unwrap();
+    assert_eq!(lane.row().await.verdict.as_deref(), Some("awaiting"), "inside the bound");
+
+    lane.exec(
+        "UPDATE inbox_events SET delivered_at = now() - interval '11 minutes' WHERE lane_id = $1",
+    )
+    .await;
+    mark_unconfirmed(&lane.state.pool).await.unwrap();
+    let row = lane.row().await;
+    assert_eq!(
+        (row.status.as_str(), row.verdict.as_deref(), row.last_error.as_deref()),
+        ("delivered", Some("unconfirmed"), Some(UNCONFIRMED))
+    );
+
+    lane.exec(DUE_NOW).await;
+    lane.deliver().await;
+    assert!(lane.handed().is_none(), "an unconfirmed reply is never resent");
+    assert_eq!(lane.row().await.verdict.as_deref(), Some("unconfirmed"));
+
+    lane.verdict_on(&lane.state, command, true).await;
+    let row = lane.row().await;
+    assert_eq!((row.verdict.as_deref(), row.last_error), (Some("confirmed"), None));
+}
+
+#[tokio::test]
+async fn an_accepted_reply_is_confirmed_delivered() {
+    let Some(mut lane) = Fixture::seed("inbox_verdict_accepted").await else { return };
+    lane.deliver().await;
+    let (command, turn) = lane.handed().expect("the reply reached the daemon");
+
+    lane.verdict_on(&lane.state, command, true).await;
+    let row = lane.row().await;
+    assert_eq!(
+        (row.status.as_str(), row.verdict.as_deref(), row.attempts),
+        ("delivered", Some("confirmed"), 0)
+    );
+    assert!(lane.turn_claimed(turn).await, "a delivered turn stays deduped");
+
+    lane.exec(
+        "UPDATE inbox_events SET delivered_at = now() - interval '1 hour' WHERE lane_id = $1",
+    )
+    .await;
+    mark_unconfirmed(&lane.state.pool).await.unwrap();
+    assert_eq!(lane.row().await.verdict.as_deref(), Some("confirmed"));
+
+    let stranger = Uuid::new_v4();
+    let event = AdapterEvent::CommandResult { command_id: command, ok: false, error: None };
+    on_relay_event(&lane.state, stranger, lane.owner, event).await;
+    assert_eq!(lane.row().await.status, "delivered", "another machine cannot reopen it");
+}
+
+#[tokio::test]
+async fn a_verdict_landing_on_another_replica_settles_the_row() {
+    let name = "inbox_verdict_other_replica";
+    let Some(mut lane) = Fixture::seed(name).await else { return };
+    let Some(other) = replica(name).await else { return };
+    lane.deliver().await;
+    let (command, turn) = lane.handed().expect("the reply reached the daemon");
+
+    lane.verdict_on(&other, command, false).await;
+    let row = lane.row().await;
+    assert_eq!((row.status.as_str(), row.attempts), ("pending", 1));
+    assert!(!lane.turn_claimed(turn).await);
+    assert!(
+        lane.state.pending_commands().contains_key(&command),
+        "the sending replica's memory played no part"
+    );
+
+    lane.exec(DUE_NOW).await;
+    lane.deliver().await;
+    let (again, _) = lane.handed().expect("redelivered");
+    lane.verdict_on(&other, again, true).await;
+    assert_eq!(lane.row().await.verdict.as_deref(), Some("confirmed"));
+}
+
+#[tokio::test]
+async fn a_refusal_that_beats_the_settle_still_sends_the_batch_back() {
+    let Some(lane) = Fixture::seed("inbox_verdict_before_settle").await else { return };
+    let pool = &lane.state.pool;
+    let events = super::claim::claim_batch(pool, lane.lane).await.unwrap();
+    let batch = events[0].batch_id;
+    let reply = super::verdict::Reply { text: "hi".into(), ask_picks: None };
+    let (command, sent) = super::verdict::dispatch(&lane.state, &lane.session, batch, reply).await;
+    sent.unwrap();
+
+    lane.verdict_on(&lane.state, command, false).await;
+    assert_eq!(lane.row().await.verdict.as_deref(), Some("refused"));
+
+    let retry = super::verdict::settle_sent(pool, batch, 0, &lane.session, command).await.unwrap();
+    assert!(retry.is_some());
+    let row = lane.row().await;
+    assert_eq!(
+        (row.status.as_str(), row.attempts, row.last_error.as_deref()),
+        ("pending", 1, Some(REFUSED))
+    );
+}

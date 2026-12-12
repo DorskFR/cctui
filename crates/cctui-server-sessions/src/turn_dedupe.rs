@@ -120,6 +120,25 @@ pub async fn release(pool: &PgPool, session_id: &str, turn_id: Uuid) -> Result<(
     .map(|_| ())
 }
 
+/// Drops a confirmed claim whose command the daemon refused.
+pub async fn release_refused(
+    pool: &PgPool,
+    session_id: &str,
+    turn_id: Uuid,
+    command_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM dispatched_turns \
+         WHERE session_id = $1 AND turn_id = $2 AND command_id = $3",
+    )
+    .bind(session_id)
+    .bind(turn_id)
+    .bind(command_id)
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
 /// Prunes claims past their keep window.
 pub async fn sweep(pool: &PgPool) {
     let deleted =

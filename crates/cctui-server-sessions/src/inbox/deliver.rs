@@ -52,6 +52,11 @@ pub enum Outcome {
         session_id: String,
         delivered_as: &'static str,
     },
+    /// Queued for the daemon as a reply; its verdict settles the batch.
+    Sent {
+        session_id: String,
+        command_id: Uuid,
+    },
     /// Not attempted: the events go back to pending with no attempt counted.
     Skip,
     Retry(String),
@@ -134,26 +139,25 @@ pub async fn reply<S: SessionsContext>(
         }
         Err(e) => return Outcome::Retry(e.into_parts().1.0.error),
     }
-    let delivered =
-        || Outcome::Delivered { session_id: session_id.to_owned(), delivered_as: "reply" };
+    let sent = |command_id| Outcome::Sent { session_id: session_id.to_owned(), command_id };
     let claimed = match crate::turn_dedupe::claim(state.pool(), session_id, batch_id).await {
         Ok(Claim::Granted) => true,
-        Ok(Claim::AlreadyDispatched { .. }) => return delivered(),
+        Ok(Claim::AlreadyDispatched { command_id }) => return sent(command_id),
         Ok(Claim::InFlight) => return Outcome::Skip,
         Err(e) => {
             tracing::warn!(%e, %session_id, %batch_id, "inbox: claiming the turn failed");
             false
         }
     };
-    let (command_id, dispatch) =
-        crate::ws::dispatch_reply(state, session_id, text, None, Some(batch_id)).await;
+    let reply = super::verdict::Reply { text, ask_picks: None };
+    let (command_id, dispatch) = super::verdict::dispatch(state, session_id, batch_id, reply).await;
     match dispatch {
         Ok(()) => {
             if claimed {
                 let _ = crate::turn_dedupe::confirm(state.pool(), session_id, batch_id, command_id)
                     .await;
             }
-            delivered()
+            sent(command_id)
         }
         Err(err) => {
             if claimed {
@@ -187,6 +191,12 @@ async fn settle<S: SessionsContext>(
         Outcome::Delivered { session_id, delivered_as } => {
             claim::mark_delivered(pool, batch_id, &session_id, delivered_as).await?;
             None
+        }
+        Outcome::Sent { session_id, command_id } => {
+            let refused =
+                super::verdict::settle_sent(pool, batch_id, attempts, &session_id, command_id)
+                    .await?;
+            refused.and_then(|retry| retried(&retry, batch_id, super::verdict::REFUSED.to_owned()))
         }
         Outcome::Skip => {
             claim::defer(pool, batch_id).await?;
@@ -321,6 +331,7 @@ pub async fn sweep<S: SessionsContext>(state: &S) {
         expired.map(|ids| u64::try_from(ids.len()).unwrap_or(u64::MAX)),
     );
     log_step("cancelled expired events", claim::cancel_expired(state.pool()).await);
+    log_step("marked replies unconfirmed", super::verdict::mark_unconfirmed(state.pool()).await);
     super::guards::sweep(state).await;
     deliver_due(state, CLAIM_BATCH, LaneFilter::default()).await;
 }

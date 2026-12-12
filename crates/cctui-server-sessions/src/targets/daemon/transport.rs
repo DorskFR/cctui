@@ -6,6 +6,7 @@ use axum::extract::ws::Message;
 use cctui_proto::adapter::AdapterEvent;
 use cctui_proto::chunk::Reassembler;
 use cctui_proto::ws::{DaemonFrameDown, DaemonFrameUp};
+use cctui_server_kernel::auth::{CredentialCheck, Keepalive};
 use futures_util::{SinkExt, StreamExt};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -17,6 +18,9 @@ use tokio::sync::mpsc;
 /// truly half-open one leaves no dead entry in the bus registry.
 pub const DAEMON_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(1);
 pub const DAEMON_LIVENESS_CHECK: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How often the server pings a daemon and re-checks its key.
+pub const DAEMON_KEEPALIVE: Duration = Duration::from_secs(20);
 
 pub fn bearer_token(headers: &axum::http::HeaderMap) -> Option<String> {
     headers
@@ -122,16 +126,15 @@ pub enum Leaves {
 /// half-open detector tears the WS down every 60s and flaps forever.
 /// The interval mirrors the daemon's 20s ping cadence and stays
 /// well under both sides' 60s timeouts.
-pub async fn outbound_pump<S>(
+pub async fn outbound_pump<S, C>(
     mut sink: S,
     mut rx: mpsc::Receiver<DaemonFrameDown>,
     mut priority: mpsc::Receiver<DaemonFrameDown>,
+    mut keepalive: Keepalive<C>,
 ) where
     S: futures_util::Sink<Message> + Unpin,
+    C: CredentialCheck,
 {
-    let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(20));
-    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    keepalive.tick().await; // discard the immediate first tick
     let mut priority_open = true;
     loop {
         tokio::select! {
@@ -154,8 +157,10 @@ pub async fn outbound_pump<S>(
                     break;
                 }
             }
-            _ = keepalive.tick() => {
-                if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
+            () = keepalive.tick() => {
+                if keepalive.close_if_lapsed(&mut sink).await
+                    || sink.send(Message::Ping(Vec::new().into())).await.is_err()
+                {
                     break;
                 }
             }
@@ -415,7 +420,9 @@ mod tests {
                 command_id: None,
             }))
             .unwrap();
-        let pump = tokio::spawn(outbound_pump(sink, rx, priority_rx));
+        let (keepalive, _) =
+            Keepalive::new(DAEMON_KEEPALIVE, cctui_server_kernel::auth::AlwaysHolds);
+        let pump = tokio::spawn(outbound_pump(sink, rx, priority_rx, keepalive));
         let first = tokio::time::timeout(Duration::from_secs(1), out_rx.recv()).await.unwrap();
         let Some(Message::Text(text)) = first else { panic!("expected a text frame") };
         assert!(text.as_str().contains("interrupt"), "{}", text.as_str());

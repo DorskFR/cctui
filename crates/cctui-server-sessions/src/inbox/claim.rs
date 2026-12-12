@@ -157,7 +157,7 @@ pub async fn defer(pool: &PgPool, batch_id: Uuid) -> sqlx::Result<()> {
 }
 
 pub async fn mark_dead(
-    pool: &PgPool,
+    pool: impl sqlx::PgExecutor<'_>,
     batch_id: Uuid,
     attempts: i32,
     reason: &str,
@@ -187,7 +187,7 @@ pub async fn record_failure(
 /// A batch whose delivery may have landed keeps its `batch_id`, so the next
 /// attempt can look the earlier one up before sending again.
 pub async fn record_ambiguous_failure(
-    pool: &PgPool,
+    pool: impl sqlx::PgExecutor<'_>,
     batch_id: Uuid,
     attempts: i32,
     err: &str,
@@ -196,7 +196,7 @@ pub async fn record_ambiguous_failure(
 }
 
 async fn retry_batch(
-    pool: &PgPool,
+    pool: impl sqlx::PgExecutor<'_>,
     batch_id: Uuid,
     attempts: i32,
     err: &str,
