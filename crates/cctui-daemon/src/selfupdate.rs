@@ -25,6 +25,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::counters::{BandwidthCounters, Subsystem};
 
+mod retry;
+
 /// Default auto-update poll cadence. Kept short so a pushed release reaches
 /// daemons within minutes; override with `CCTUI_DAEMON_AUTOUPDATE_INTERVAL_SECS`.
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_mins(5);
@@ -338,7 +340,7 @@ fn install_dir() -> Result<PathBuf> {
 
 /// Swap the new binary into `target`, keeping the previous image as a
 /// `.{name}-old` sibling so a failed health check can restore it. Returns the
-/// backup path when one was made.
+/// backup path when one was made; a failed backup aborts before the swap.
 fn swap_in_place(target: &Path, bytes: &[u8]) -> Result<Option<PathBuf>> {
     use std::os::unix::fs::PermissionsExt;
     let dir = target.parent().context("target has no parent")?;
@@ -347,9 +349,13 @@ fn swap_in_place(target: &Path, bytes: &[u8]) -> Result<Option<PathBuf>> {
     std::fs::write(&tmp, bytes).with_context(|| format!("write {}", tmp.display()))?;
     std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
     let backup = dir.join(format!(".{name}-old"));
-    let backed_up = target.exists() && std::fs::copy(target, &backup).is_ok();
+    let had_target = target.exists();
+    if had_target && let Err(err) = std::fs::copy(target, &backup) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("back up {} first", target.display()));
+    }
     std::fs::rename(&tmp, target).with_context(|| format!("rename into {}", target.display()))?;
-    Ok(backed_up.then_some(backup))
+    Ok(had_target.then_some(backup))
 }
 
 const HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -402,130 +408,245 @@ pub async fn check_and_apply(
         server_url,
         machine_key,
         channel,
-        &mut None,
+        &mut UpdateState::default(),
         &BandwidthCounters::new(),
     )
     .await
 }
 
-/// [`check_and_apply`] against a caller-owned client + `ETag` cache, so the
-/// auto-update loop can pool connections and skip unchanged manifests.
-///
-/// A failed apply keeps the previous `ETag`, so the same manifest is retried.
+/// What the auto-update loop carries between cycles.
+#[derive(Debug, Default)]
+pub struct UpdateState {
+    etag: Option<String>,
+    retry: retry::ReleaseRetry,
+}
+
+/// [`check_and_apply`] against a caller-owned client + [`UpdateState`], so the
+/// auto-update loop can pool connections, skip unchanged manifests and retry
+/// a release that failed its health check.
 pub async fn check_and_apply_with(
     client: &reqwest::Client,
     server_url: &str,
     machine_key: &str,
     channel: Channel,
-    etag: &mut Option<String>,
+    state: &mut UpdateState,
     counters: &BandwidthCounters,
 ) -> Result<Option<PathBuf>> {
-    let previous = etag.clone();
-    let out = apply_manifest(client, server_url, machine_key, channel, etag, counters).await;
-    if out.is_err() {
-        *etag = previous;
-    }
-    out
+    let env = Live { client, server_url, machine_key, counters };
+    run_cycle(&env, channel, state, std::time::Instant::now()).await
 }
 
-#[allow(clippy::cognitive_complexity)]
-async fn apply_manifest(
-    client: &reqwest::Client,
-    server_url: &str,
-    machine_key: &str,
-    channel: Channel,
-    etag: &mut Option<String>,
-    counters: &BandwidthCounters,
-) -> Result<Option<PathBuf>> {
-    let asset = asset_basename();
-    let target = target_name();
-    if asset.is_empty() || target.is_empty() {
-        tracing::debug!("no pre-built asset for this target; skipping update");
-        return Ok(None);
+trait UpdateEnv: Sync {
+    fn manifest(
+        &self,
+        channel: Channel,
+        etag: &mut Option<String>,
+    ) -> impl Future<Output = Result<Option<DaemonManifest>>> + Send;
+    /// The downloaded and verified release binary.
+    fn release(&self) -> impl Future<Output = Result<Vec<u8>>> + Send;
+    fn install_path(&self) -> Result<PathBuf>;
+    fn health(&self, path: &Path, version: &str) -> impl Future<Output = Result<()>> + Send;
+}
+
+struct Live<'a> {
+    client: &'a reqwest::Client,
+    server_url: &'a str,
+    machine_key: &'a str,
+    counters: &'a BandwidthCounters,
+}
+
+impl UpdateEnv for Live<'_> {
+    async fn manifest(
+        &self,
+        channel: Channel,
+        etag: &mut Option<String>,
+    ) -> Result<Option<DaemonManifest>> {
+        fetch_manifest_conditional(self.client, self.server_url, self.machine_key, channel, etag)
+            .await
     }
 
-    let Some(manifest) =
-        fetch_manifest_conditional(client, server_url, machine_key, channel, etag).await?
-    else {
-        tracing::debug!("daemon manifest unchanged (304); skipping update");
-        return Ok(None);
-    };
+    async fn release(&self) -> Result<Vec<u8>> {
+        let (client, server_url, key) = (self.client, self.server_url, self.machine_key);
+        let bin_url = binary_url(server_url, target_name());
+        let sig_url = format!("{bin_url}{}", cctui_proto::release_sig::SIG_SUFFIX);
+        let sums_bytes = download(client, server_url, &sha256sums_url(server_url), key)
+            .await
+            .context("download SHA256SUMS")?;
+        self.counters.add(Subsystem::SelfUpdate, sums_bytes.len() as u64);
+        let sums_text = std::str::from_utf8(&sums_bytes).context("SHA256SUMS not UTF-8")?;
+        let sig_bytes =
+            download(client, server_url, &sig_url, key).await.context("download signature")?;
+        self.counters.add(Subsystem::SelfUpdate, sig_bytes.len() as u64);
+        let bin_bytes =
+            download(client, server_url, &bin_url, key).await.context("download binary")?;
+        self.counters.add(Subsystem::SelfUpdate, bin_bytes.len() as u64);
+        verify_release(asset_basename(), &bin_bytes, sums_text, &sig_bytes)?;
+        Ok(bin_bytes)
+    }
+
+    fn install_path(&self) -> Result<PathBuf> {
+        Ok(install_dir()?.join("cctui-daemon"))
+    }
+
+    async fn health(&self, path: &Path, version: &str) -> Result<()> {
+        let out = verify_binary(path).await?;
+        if out.split_whitespace().any(|w| w == version) {
+            Ok(())
+        } else {
+            Err(anyhow!("new binary reports {:?}, expected {version}", out.trim()))
+        }
+    }
+}
+
+enum Cycle {
+    Done,
+    Applied(PathBuf),
+    /// Forget this manifest's `ETag` so the next poll offers it again.
+    Retry,
+}
+
+async fn run_cycle(
+    env: &impl UpdateEnv,
+    channel: Channel,
+    state: &mut UpdateState,
+    now: std::time::Instant,
+) -> Result<Option<PathBuf>> {
+    let previous = state.etag.clone();
+    match apply_manifest(env, channel, &mut state.etag, &mut state.retry, now).await {
+        Ok(Cycle::Done) => Ok(None),
+        Ok(Cycle::Applied(path)) => Ok(Some(path)),
+        Ok(Cycle::Retry) => {
+            state.etag = previous;
+            Ok(None)
+        }
+        Err(err) => {
+            state.etag = previous;
+            Err(err)
+        }
+    }
+}
+
+fn wants_install(latest: &str, channel: Channel) -> bool {
     let running = env!("CARGO_PKG_VERSION");
-    let latest = manifest.version.clone();
-    match cctui_proto::release_sig::update_decision(running, &latest, channel, allow_downgrade()) {
-        UpdateDecision::Install => {}
+    match cctui_proto::release_sig::update_decision(running, latest, channel, allow_downgrade()) {
+        UpdateDecision::Install => true,
         UpdateDecision::UpToDate => {
             tracing::debug!(running, "daemon already on latest release");
-            return Ok(None);
+            false
         }
         UpdateDecision::WrongChannel => {
             tracing::info!(
                 running, %latest, %channel,
                 "server offers a beta cctui-daemon; this machine follows stable"
             );
-            return Ok(None);
+            false
         }
         UpdateDecision::Downgrade => {
             tracing::warn!(running, %latest, "server offers an older cctui-daemon; not downgrading");
-            return Ok(None);
+            false
         }
     }
-    tracing::info!(running, %latest, "cctui-daemon release available");
+}
 
+#[allow(clippy::cognitive_complexity)]
+async fn apply_manifest(
+    env: &impl UpdateEnv,
+    channel: Channel,
+    etag: &mut Option<String>,
+    retry: &mut retry::ReleaseRetry,
+    now: std::time::Instant,
+) -> Result<Cycle> {
+    let target = target_name();
+    if asset_basename().is_empty() || target.is_empty() {
+        tracing::debug!("no pre-built asset for this target; skipping update");
+        return Ok(Cycle::Done);
+    }
+    let Some(manifest) = env.manifest(channel, etag).await? else {
+        tracing::debug!("daemon manifest unchanged (304); skipping update");
+        return Ok(Cycle::Done);
+    };
+    let latest = manifest.version;
+    if !wants_install(&latest, channel) {
+        return Ok(Cycle::Done);
+    }
+    let attempt = match retry.gate(&latest, now) {
+        retry::Gate::Attempt(n) => n,
+        retry::Gate::Wait(wait) => {
+            tracing::debug!(version = %latest, wait_secs = wait.as_secs(), "cctui-daemon release retry backing off");
+            return Ok(Cycle::Retry);
+        }
+        retry::Gate::GaveUp => {
+            tracing::debug!(version = %latest, "cctui-daemon release already given up on");
+            return Ok(Cycle::Done);
+        }
+    };
+    tracing::info!(
+        running = env!("CARGO_PKG_VERSION"), %latest, attempt, max = retry::MAX_ATTEMPTS,
+        "cctui-daemon release available"
+    );
     if !manifest.assets.iter().any(|a| a.target == target) {
         bail!("manifest {latest} has no asset for target {target}");
     }
-    let bin_url = binary_url(server_url, target);
-    let sig_url = format!("{bin_url}{}", cctui_proto::release_sig::SIG_SUFFIX);
-
-    let sums_bytes = download(client, server_url, &sha256sums_url(server_url), machine_key)
-        .await
-        .context("download SHA256SUMS")?;
-    counters.add(Subsystem::SelfUpdate, sums_bytes.len() as u64);
-    let sums_text = std::str::from_utf8(&sums_bytes).context("SHA256SUMS not UTF-8")?;
-
-    let sig_bytes =
-        download(client, server_url, &sig_url, machine_key).await.context("download signature")?;
-    counters.add(Subsystem::SelfUpdate, sig_bytes.len() as u64);
-
-    let bin_bytes =
-        download(client, server_url, &bin_url, machine_key).await.context("download binary")?;
-    counters.add(Subsystem::SelfUpdate, bin_bytes.len() as u64);
-    verify_release(asset, &bin_bytes, sums_text, &sig_bytes)?;
-
-    let dir = install_dir()?;
-    let target_path = dir.join("cctui-daemon");
+    let bin_bytes = env.release().await?;
+    let target_path = env.install_path()?;
     let backup = swap_in_place(&target_path, &bin_bytes)?;
-    let health = verify_binary(&target_path).await.and_then(|out| {
-        if out.split_whitespace().any(|w| w == latest) {
-            Ok(())
-        } else {
-            Err(anyhow!("new binary reports {:?}, expected {latest}", out.trim()))
-        }
-    });
-    if let Err(err) = health {
-        match backup.map(|b| std::fs::rename(&b, &target_path)) {
-            Some(Ok(())) => tracing::error!(
-                %err, version = %latest,
-                "upgraded binary failed its health check — previous binary restored, \
-                 staying on the running image"
-            ),
-            Some(Err(restore_err)) => tracing::error!(
-                %err, %restore_err, version = %latest,
-                "upgraded binary failed its health check AND restoring the previous \
-                 binary failed — staying on the running image"
-            ),
-            None => tracing::error!(
-                %err, version = %latest,
-                "upgraded binary failed its health check and no backup exists — \
-                 staying on the running image"
-            ),
-        }
-        return Ok(None);
+    if let Err(err) = env.health(&target_path, &latest).await {
+        restore_after_failed_health(backup, &target_path, &err, &latest);
+        return Ok(after_failed_health(retry, &latest, attempt, now));
     }
     let _ = backup.map(std::fs::remove_file);
     tracing::info!(version = %latest, target = %target_path.display(), "cctui-daemon binary upgraded");
-    Ok(Some(target_path))
+    Ok(Cycle::Applied(target_path))
+}
+
+fn after_failed_health(
+    retry: &mut retry::ReleaseRetry,
+    latest: &str,
+    attempt: u32,
+    now: std::time::Instant,
+) -> Cycle {
+    retry.failed(latest, now).map_or_else(
+        || {
+            tracing::error!(
+                version = %latest, attempts = retry::MAX_ATTEMPTS,
+                "cctui-daemon release failed every health check; giving up on this version \
+                 until another is offered or the daemon restarts"
+            );
+            Cycle::Done
+        },
+        |wait| {
+            tracing::warn!(
+                version = %latest, attempt, max = retry::MAX_ATTEMPTS, retry_in_secs = wait.as_secs(),
+                "cctui-daemon release failed its health check; retrying after backoff"
+            );
+            Cycle::Retry
+        },
+    )
+}
+
+fn restore_after_failed_health(
+    backup: Option<PathBuf>,
+    target_path: &Path,
+    err: &anyhow::Error,
+    latest: &str,
+) {
+    match backup.map(|b| std::fs::rename(&b, target_path)) {
+        Some(Ok(())) => tracing::error!(
+            %err, version = %latest,
+            "upgraded binary failed its health check — previous binary restored, \
+             staying on the running image"
+        ),
+        Some(Err(restore_err)) => tracing::error!(
+            %err, %restore_err, version = %latest,
+            "upgraded binary failed its health check AND restoring the previous \
+             binary failed — staying on the running image"
+        ),
+        None => tracing::error!(
+            %err, version = %latest,
+            "upgraded binary failed its health check and no backup exists — \
+             staying on the running image"
+        ),
+    }
 }
 
 /// Re-exec into the freshly-swapped binary at `exe`, preserving argv/env.
@@ -593,7 +714,7 @@ pub fn spawn_loop(
                 return;
             }
         };
-        let mut etag: Option<String> = None;
+        let mut state = UpdateState::default();
         let mut tick = tokio::time::interval(interval);
         // Skip the immediate first tick — the daemon just started and we
         // do not want the very first action of a fresh process to be a
@@ -613,7 +734,7 @@ pub fn spawn_loop(
                 &server_url,
                 &machine_key,
                 channel,
-                &mut etag,
+                &mut state,
                 &counters,
             )
             .await
@@ -792,13 +913,13 @@ mod tests {
         // The mock serves a single 304; a version compare or download would
         // need a second request and thus fail. Ok(None) proves neither ran.
         let (url, _req) = serve_once("HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\n\r\n").await;
-        let mut etag = Some("\"v1\"".to_string());
+        let mut state = UpdateState { etag: Some("\"v1\"".to_string()), ..UpdateState::default() };
         let out = check_and_apply_with(
             &client().unwrap(),
             &url,
             "key",
             Channel::Stable,
-            &mut etag,
+            &mut state,
             &BandwidthCounters::new(),
         )
         .await;
@@ -819,18 +940,18 @@ mod tests {
             .into_boxed_str(),
         );
         let (url, _req) = serve_once(response).await;
-        let mut etag = None;
+        let mut state = UpdateState::default();
         let out = check_and_apply_with(
             &client().unwrap(),
             &url,
             "key",
             Channel::Stable,
-            &mut etag,
+            &mut state,
             &BandwidthCounters::new(),
         )
         .await;
         assert!(out.is_err(), "the SHA256SUMS download has no server: {out:?}");
-        assert_eq!(etag, None);
+        assert_eq!(state.etag, None);
     }
 
     fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
@@ -908,6 +1029,167 @@ mod tests {
     }
 
     #[test]
+    fn swap_in_place_refuses_to_swap_without_a_backup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("cctui-daemon");
+        std::fs::write(&target, b"old").unwrap();
+        std::fs::create_dir(tmp.path().join(".cctui-daemon-old")).unwrap();
+        swap_in_place(&target, b"new").expect_err("a failed backup must abort the swap");
+        assert_eq!(std::fs::read(&target).unwrap(), b"old");
+        assert!(!tmp.path().join(".cctui-daemon-new").exists());
+    }
+
+    struct FakeEnv {
+        offer: std::sync::Mutex<(String, String)>,
+        install: PathBuf,
+        healthy: std::sync::Mutex<Vec<bool>>,
+        downloads: AtomicUsize,
+        health_checks: AtomicUsize,
+    }
+
+    impl FakeEnv {
+        fn new(dir: &Path, version: &str, healthy: &[bool]) -> Self {
+            let install = dir.join("cctui-daemon");
+            std::fs::write(&install, b"old").unwrap();
+            Self {
+                offer: std::sync::Mutex::new((version.to_owned(), format!("\"{version}\""))),
+                install,
+                healthy: std::sync::Mutex::new(healthy.iter().rev().copied().collect()),
+                downloads: AtomicUsize::new(0),
+                health_checks: AtomicUsize::new(0),
+            }
+        }
+
+        fn offer(&self, version: &str) {
+            *self.offer.lock().unwrap() = (version.to_owned(), format!("\"{version}\""));
+        }
+
+        fn downloads(&self) -> usize {
+            self.downloads.load(Ordering::SeqCst)
+        }
+    }
+
+    impl UpdateEnv for FakeEnv {
+        async fn manifest(
+            &self,
+            _channel: Channel,
+            etag: &mut Option<String>,
+        ) -> Result<Option<DaemonManifest>> {
+            let (version, tag) = self.offer.lock().unwrap().clone();
+            if etag.as_deref() == Some(tag.as_str()) {
+                return Ok(None);
+            }
+            *etag = Some(tag);
+            let asset =
+                DaemonAsset { target: target_name().into(), url: "x".into(), sig_url: None };
+            Ok(Some(DaemonManifest { version, assets: vec![asset] }))
+        }
+
+        async fn release(&self) -> Result<Vec<u8>> {
+            self.downloads.fetch_add(1, Ordering::SeqCst);
+            Ok(b"new".to_vec())
+        }
+
+        fn install_path(&self) -> Result<PathBuf> {
+            Ok(self.install.clone())
+        }
+
+        async fn health(&self, path: &Path, _version: &str) -> Result<()> {
+            self.health_checks.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(std::fs::read(path).unwrap(), b"new", "checks the swapped-in binary");
+            if self.healthy.lock().unwrap().pop().unwrap_or(false) {
+                Ok(())
+            } else {
+                Err(anyhow!("unhealthy"))
+            }
+        }
+    }
+
+    const MIN: Duration = Duration::from_mins(1);
+
+    #[tokio::test]
+    async fn a_failed_backup_copy_aborts_the_update_and_restores_the_etag() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = FakeEnv::new(tmp.path(), "999.0.0", &[true]);
+        std::fs::create_dir(tmp.path().join(".cctui-daemon-old")).unwrap();
+        let mut state = UpdateState { etag: Some("\"prev\"".into()), ..UpdateState::default() };
+        let out = run_cycle(&env, Channel::Stable, &mut state, std::time::Instant::now()).await;
+        let err = out.expect_err("a failed backup is an error");
+        assert!(format!("{err:#}").contains("back up"), "got: {err:#}");
+        assert_eq!(std::fs::read(&env.install).unwrap(), b"old");
+        assert_eq!(state.etag.as_deref(), Some("\"prev\""));
+        assert_eq!(env.health_checks.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_failed_health_check_restores_the_etag_and_retries_after_the_backoff() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = FakeEnv::new(tmp.path(), "999.0.0", &[false, true]);
+        let mut state = UpdateState::default();
+        let t0 = std::time::Instant::now();
+        assert!(run_cycle(&env, Channel::Stable, &mut state, t0).await.unwrap().is_none());
+        assert_eq!(std::fs::read(&env.install).unwrap(), b"old", "previous binary restored");
+        assert_eq!(state.etag, None, "the manifest is offered again");
+        assert_eq!(env.downloads(), 1);
+
+        assert!(run_cycle(&env, Channel::Stable, &mut state, t0 + MIN).await.unwrap().is_none());
+        assert_eq!(env.downloads(), 1, "no download inside the backoff");
+        assert_eq!(state.etag, None);
+
+        let applied = run_cycle(&env, Channel::Stable, &mut state, t0 + 5 * MIN).await.unwrap();
+        assert_eq!(applied.as_deref(), Some(env.install.as_path()));
+        assert_eq!(env.downloads(), 2);
+        assert_eq!(std::fs::read(&env.install).unwrap(), b"new");
+    }
+
+    async fn fail_three_times(env: &FakeEnv, state: &mut UpdateState, t0: std::time::Instant) {
+        for at in [0, 5, 15] {
+            let out = run_cycle(env, Channel::Stable, state, t0 + at * MIN).await;
+            assert!(out.unwrap().is_none());
+        }
+        assert_eq!(env.downloads(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_release_that_fails_three_health_checks_is_not_retried() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = FakeEnv::new(tmp.path(), "999.0.0", &[]);
+        let mut state = UpdateState::default();
+        let t0 = std::time::Instant::now();
+        fail_three_times(&env, &mut state, t0).await;
+        assert_eq!(
+            state.etag.as_deref(),
+            Some("\"999.0.0\""),
+            "the given-up manifest stays cached"
+        );
+        for hours in [1, 24] {
+            let later = t0 + Duration::from_hours(hours);
+            assert!(run_cycle(&env, Channel::Stable, &mut state, later).await.unwrap().is_none());
+        }
+        state.etag = None;
+        let later = t0 + Duration::from_hours(48);
+        assert!(run_cycle(&env, Channel::Stable, &mut state, later).await.unwrap().is_none());
+        assert_eq!(env.downloads(), 3);
+        assert_eq!(std::fs::read(&env.install).unwrap(), b"old");
+    }
+
+    #[tokio::test]
+    async fn a_new_version_resets_the_retry_counter() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = FakeEnv::new(tmp.path(), "999.0.0", &[false, false, false, false, true]);
+        let mut state = UpdateState::default();
+        let t0 = std::time::Instant::now();
+        fail_three_times(&env, &mut state, t0).await;
+        env.offer("999.0.1");
+        let t1 = t0 + Duration::from_hours(1);
+        assert!(run_cycle(&env, Channel::Stable, &mut state, t1).await.unwrap().is_none());
+        assert_eq!(env.downloads(), 4, "a different version is attempted at once");
+        let applied = run_cycle(&env, Channel::Stable, &mut state, t1 + 5 * MIN).await.unwrap();
+        assert_eq!(applied.as_deref(), Some(env.install.as_path()));
+        assert_eq!(env.downloads(), 5);
+    }
+
+    #[test]
     fn forged_binary_with_matching_sha256sums_is_rejected() {
         let forged = b"#!/bin/sh\necho pwned\n";
         let sums = format!("{}  cctui-daemon-linux-amd64\n", hex_sha256(forged));
@@ -938,7 +1220,7 @@ mod tests {
             &url,
             "key",
             Channel::Stable,
-            &mut None,
+            &mut UpdateState::default(),
             &BandwidthCounters::new(),
         )
         .await;
@@ -958,7 +1240,7 @@ mod tests {
             &url,
             "key",
             Channel::Stable,
-            &mut None,
+            &mut UpdateState::default(),
             &BandwidthCounters::new(),
         )
         .await;
