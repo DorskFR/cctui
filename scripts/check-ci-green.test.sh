@@ -7,17 +7,19 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/bin" "$tmp/stub"
 
-# `runs` holds one answer per poll; other endpoints answer from a fixed file.
+# `runs` holds one push-run answer per poll; a query for any event gets the
+# newest run of any event, `runs-any`. Other endpoints answer from a fixed file.
 cat > "$tmp/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 url="$2"
 case "$url" in
-  *"/runs?head_sha="*)
+  *"/runs?head_sha="*"&event=push"*)
     n="$(cat "$GH_STUB/runs.n")"
     n=$((n + 1)); echo "$n" > "$GH_STUB/runs.n"
     sed -n "${n}p" "$GH_STUB/runs"
     exit 0
     ;;
+  *"/runs?head_sha="*) key=runs-any ;;
   */git/commits/*) key=tree ;;
   *"/actions/artifacts?name=ci-tree-"*) key="artifacts-${url#*name=ci-tree-}"; key="${key%%&*}" ;;
   */actions/runs/*) key="run-${url##*/}" ;;
@@ -98,6 +100,15 @@ stub tree T1; stub artifacts-T1 "8
 stub run-8 "completed failure .github/workflows/ci.yml https://x/8"
 stub run-7 "completed success .github/workflows/ci.yml https://x/7"
 expect 0 "any green run among several on the same tree passes" "https://x/7"
+
+reset; runs "completed failure https://x/1"; stub runs-any "completed success https://x/2"
+expect 1 "a green pull request run does not mask the commit's red push run"
+
+reset; runs "completed skipped https://x/1"; stub runs-any "completed success https://x/2"
+expect 1 "a skipped push run refuses"
+
+reset; stub runs-any "completed success https://x/2"
+expect 1 "a green pull request run on the commit is not a push run"
 
 [ "$failures" -eq 0 ] || exit 1
 echo "all ci-green cases passed"

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Usage: check-ci-green.sh <owner/repo> <sha>
-# A finished run on <sha> is authoritative; until it finishes, a green run on
-# the same tree passes too.
+# The newest push run on <sha> is authoritative once finished; until then, or
+# without one, a green run on the same tree passes, e.g. the pull request run a
+# squash merge reproduces.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -14,7 +15,7 @@ waited=0
 tree="$(gh api "repos/$repo/git/commits/$sha" --jq .tree.sha)" || tree=""
 
 while :; do
-  run="$(gh api "repos/$repo/actions/workflows/$workflow/runs?head_sha=$sha&per_page=1" \
+  run="$(gh api "repos/$repo/actions/workflows/$workflow/runs?head_sha=$sha&event=push&per_page=1" \
     --jq '.workflow_runs[0] | select(.) | "\(.status) \(.conclusion) \(.html_url)"')"
   status="" url=""
   if [ -n "$run" ]; then
@@ -33,7 +34,7 @@ while :; do
     exit 0
   fi
   if [ -z "$run" ]; then
-    echo "no $workflow run found for $sha or its tree; refusing to publish" >&2
+    echo "no $workflow push run found for $sha nor a green run on its tree; refusing to publish" >&2
     exit 1
   fi
   if [ "$waited" -ge "$timeout" ]; then
