@@ -32,6 +32,16 @@ impl fmt::Debug for S3Client {
 }
 
 impl S3Client {
+    #[must_use]
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    #[must_use]
+    pub fn bucket(&self) -> &str {
+        &self.bucket
+    }
+
     pub fn new(
         endpoint: &str,
         bucket: &str,

@@ -96,6 +96,7 @@ pub struct Snapshot {
     pub sessions_by_status: Vec<(String, i64)>,
     pub sessions_live: i64,
     pub machines_live: i64,
+    pub background: Vec<(&'static str, crate::background::Stats)>,
 }
 
 pub struct ProviderSnapshot {
@@ -179,6 +180,7 @@ pub async fn snapshot(state: &AppState, owner: Option<Uuid>) -> Snapshot {
         sessions_by_status,
         sessions_live,
         machines_live,
+        background: crate::background::snapshot(),
     }
 }
 
@@ -412,7 +414,32 @@ pub fn render(snap: &Snapshot) -> String {
     let _ = writeln!(out, "# TYPE cctui_machines_live gauge");
     let _ = writeln!(out, "cctui_machines_live {}", snap.machines_live);
 
+    render_background(snap, &mut out);
     out
+}
+
+fn render_background(snap: &Snapshot, out: &mut String) {
+    let _ = writeln!(
+        out,
+        "# HELP cctui_background_panics_total Panics caught in a background task or sweep pass."
+    );
+    let _ = writeln!(out, "# TYPE cctui_background_panics_total counter");
+    for (task, stats) in &snap.background {
+        let _ = writeln!(out, "cctui_background_panics_total{{task=\"{task}\"}} {}", stats.panics);
+    }
+    let _ = writeln!(
+        out,
+        "# HELP cctui_background_last_completed_timestamp_seconds When a periodic sweep last finished a pass."
+    );
+    let _ = writeln!(out, "# TYPE cctui_background_last_completed_timestamp_seconds gauge");
+    for (task, stats) in &snap.background {
+        if let Some(at) = stats.last_completed {
+            let _ = writeln!(
+                out,
+                "cctui_background_last_completed_timestamp_seconds{{task=\"{task}\"}} {at}"
+            );
+        }
+    }
 }
 
 /// Walk every cached window of every credential, letting `emit` decide what to
@@ -469,6 +496,7 @@ mod tests {
             sessions_by_status: Vec::new(),
             sessions_live: 0,
             machines_live: 0,
+            background: Vec::new(),
         }
     }
 
@@ -608,5 +636,26 @@ mod tests {
         openai.family = "openai".to_owned();
         assert!((openai.est_cost_usd() - 1.25).abs() < 1e-9);
         assert_eq!(anthropic.total_tokens(), 1_000_000);
+    }
+
+    #[test]
+    fn background_tasks_export_panics_and_last_completion() {
+        use crate::background::Stats;
+        let snap = Snapshot {
+            background: vec![
+                ("reaper", Stats { panics: 2, last_completed: Some(1_700_000_000) }),
+                ("blob_move", Stats { panics: 0, last_completed: None }),
+            ],
+            ..empty()
+        };
+        let text = render(&snap);
+        assert!(text.contains("cctui_background_panics_total{task=\"reaper\"} 2"));
+        assert!(text.contains("cctui_background_panics_total{task=\"blob_move\"} 0"));
+        assert!(text.contains(
+            "cctui_background_last_completed_timestamp_seconds{task=\"reaper\"} 1700000000"
+        ));
+        assert!(
+            !text.contains("cctui_background_last_completed_timestamp_seconds{task=\"blob_move\"}")
+        );
     }
 }

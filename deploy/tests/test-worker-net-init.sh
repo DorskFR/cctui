@@ -150,9 +150,23 @@ has "custom port REDIRECT" "iptables -t nat -A OUTPUT -p tcp -j REDIRECT --to-po
 has "custom proxy uid DNS NOTRACK" "iptables -t raw -A OUTPUT -m owner --uid-owner 4242 -p udp -d 10.43.0.10 --dport 53 -j NOTRACK"
 not "default proxy uid gone" "iptables -t nat -A OUTPUT -m owner --uid-owner 1337 -j RETURN"
 
-echo "== 8. exempt hosts bypass the REDIRECT =="
-run_ok "$TMP/resolv.conf" WORKER_DNS_RESOLVER="$R" WORKER_NET_EXEMPT="10.9.9.9:443,gone.invalid:443"
-before "exempt RETURN precedes the REDIRECT" "iptables -t nat -A OUTPUT -d 10.9.9.9 -j RETURN" "$REDIRECT"
+echo "== 8. exempt hosts bypass the REDIRECT, on their port only =="
+run_ok "$TMP/resolv.conf" WORKER_DNS_RESOLVER="$R" FAKE_HOSTS="db.internal=10.8.8.8" \
+    WORKER_NET_EXEMPT="10.9.9.9:443,gone.invalid:443, db.internal:5432,10.7.7.7,10.6.6.6:http,10.5.5.5:70000"
+before "exempt RETURN precedes the REDIRECT" \
+    "iptables -t nat -A OUTPUT -p tcp -d 10.9.9.9 --dport 443 -j RETURN" "$REDIRECT"
+has "resolved exempt host keeps its port" "iptables -t nat -A OUTPUT -p tcp -d 10.8.8.8 --dport 5432 -j RETURN"
+not "a host:port entry is not an all-ports RETURN" "iptables -t nat -A OUTPUT -d 10.8.8.8 -j RETURN"
+not "an IP:port entry is not an all-ports RETURN" "iptables -t nat -A OUTPUT -d 10.9.9.9 -j RETURN"
+has "a port-less entry exempts every port" "iptables -t nat -A OUTPUT -d 10.7.7.7 -j RETURN"
+if grep -qE -- '-d 10\.(6\.6\.6|5\.5\.5) ' <<<"$OUT"; then
+  bad "an entry with an invalid port was exempted"
+else
+  ok "entries with an invalid port are not exempted"
+fi
+for e in 10.6.6.6:http 10.5.5.5:70000; do
+  if grep -q "WORKER_NET_EXEMPT entry $e has no valid port" <<<"$OUT"; then ok "$e warned"; else bad "$e not warned"; fi
+done
 if grep -q 'could not resolve WORKER_NET_EXEMPT host gone.invalid' <<<"$OUT"; then ok "unresolvable exempt warned"; else bad "no exempt warning"; fi
 
 echo "== 9. dry run never invokes iptables =="

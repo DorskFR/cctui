@@ -24,7 +24,7 @@ type install_transparent_rules >/dev/null 2>&1 || { bad "install_transparent_rul
 log() { :; }
 iptables()  { [ "${1:-}" = -L ] && return 0; echo "iptables $*"; }
 ip6tables() { [ "${1:-}" = -L ] && return "${IP6_RC:-0}"; echo "ip6tables $*"; }
-getent() { echo "203.0.113.7 STREAM $2"; }
+getent() { [ "$2" = gone.invalid ] && return 2; echo "203.0.113.7 STREAM $2"; }
 PROXY_UID=1337
 PROXY_PORT=15001
 
@@ -113,11 +113,17 @@ OUT=$(install_transparent_rules "$TMP/resolv.conf")
 if grep -q -- '--dport 53' <<<"$OUT"; then bad "DNS accepted without a resolver"; else ok "no DNS accept"; fi
 has "non-TCP still REJECTed" "iptables -A OUTPUT ! -p tcp -j REJECT"
 
-echo "== 4b. operator exemptions are RETURNed =="
+echo "== 4b. operator exemptions are RETURNed, on their port only =="
 printf 'nameserver 127.0.0.11\n' > "$TMP/resolv.conf"
-WORKER_NET_EXEMPT=exempt.example:443
+WORKER_NET_EXEMPT="exempt.example:443,gone.invalid:443,10.6.6.6:http"
 OUT=$(install_transparent_rules "$TMP/resolv.conf")
-has "exempt host RETURNed" "iptables -t nat -A OUTPUT -d 203.0.113.7 -j RETURN"
+has "exempt host RETURNed on its port" "iptables -t nat -A OUTPUT -p tcp -d 203.0.113.7 --dport 443 -j RETURN"
+not "a host:port entry is not an all-ports RETURN" "iptables -t nat -A OUTPUT -d 203.0.113.7 -j RETURN"
+if grep -qE -- '-d 10\.6\.6\.6 ' <<<"$OUT"; then bad "an invalid port was exempted"; else ok "an invalid port is not exempted"; fi
+has "resolver still RETURNed after the exemptions" "iptables -A OUTPUT -p udp -d 127.0.0.11 --dport 53 -j ACCEPT"
+WORKER_NET_EXEMPT=exempt.example
+OUT=$(install_transparent_rules "$TMP/resolv.conf")
+has "a port-less entry exempts every port" "iptables -t nat -A OUTPUT -d 203.0.113.7 -j RETURN"
 unset WORKER_NET_EXEMPT
 
 echo "== 5. the transparent branch never falls back to forward =="
