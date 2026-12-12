@@ -21,7 +21,7 @@ impl IndexSpec {
     }
 }
 
-pub const SPECS: [IndexSpec; 3] = [
+pub const SPECS: [IndexSpec; 5] = [
     IndexSpec {
         name: "idx_stream_events_unread_reply",
         table: "stream_events",
@@ -44,6 +44,12 @@ pub const SPECS: [IndexSpec; 3] = [
         name: "idx_search_chunks_junctions",
         table: "search_chunks",
         tail: "USING gin (public.search_junctions(body)) WITH (fastupdate=off)",
+    },
+    IndexSpec { name: "idx_session_blob_links_hash", table: "session_blob_links", tail: "(hash)" },
+    IndexSpec {
+        name: "idx_session_attachments_hash",
+        table: "session_attachments",
+        tail: "(hash)",
     },
 ];
 
@@ -243,10 +249,15 @@ mod tests {
         let search = normalize(include_str!(
             "../../cctui-server-search/schema/search/0003_phrase_junction_index.sql"
         ));
+        let blob_refs = normalize(include_str!("../schema/0045_blob_reference_hash_indexes.sql"));
         for spec in SPECS {
             let definition =
                 normalize(&format!("{} ON public.{} {}", spec.name, spec.table, spec.tail));
-            let migration = if spec.table == "search_chunks" { &search } else { &unread };
+            let migration = match spec.table {
+                "search_chunks" => &search,
+                "stream_events" => &unread,
+                _ => &blob_refs,
+            };
             assert!(migration.contains(&definition), "{} drifted from its migration", spec.name);
             assert!(spec.create("public").starts_with("CREATE INDEX CONCURRENTLY IF NOT EXISTS "));
         }

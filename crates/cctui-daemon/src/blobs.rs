@@ -1,8 +1,9 @@
 //! extract oversized embedded base64 attachments from transcript event
 //! payloads onto the HTTP blob store before the event rides the WS.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use cctui_proto::adapter::AdapterEvent;
@@ -12,11 +13,30 @@ use sha2::{Digest, Sha256};
 
 use crate::client::ServerClient;
 
-/// Hashes already confirmed present on the server, so a repeated screenshot is
-/// not re-uploaded. The server PUT is idempotent regardless; this is a cheap
-/// short-circuit shared across every session in the process.
-static KNOWN_PRESENT: LazyLock<Mutex<HashSet<String>>> =
-    LazyLock::new(|| Mutex::new(HashSet::new()));
+/// Must stay well inside the server's 24 h grace before it collects an
+/// unlinked blob: a re-upload of a present hash is cheap and restarts that
+/// grace, while a skipped one the server already collected can no longer be
+/// linked.
+const KNOWN_PRESENT_TTL: Duration = Duration::from_hours(6);
+
+/// Hashes recently confirmed present on the server, so a repeated screenshot
+/// is not re-uploaded; shared across every session in the process.
+static KNOWN_PRESENT: LazyLock<Mutex<KnownPresent>> =
+    LazyLock::new(|| Mutex::new(KnownPresent::default()));
+
+#[derive(Default)]
+struct KnownPresent(HashMap<String, Instant>);
+
+impl KnownPresent {
+    fn fresh(&self, hash: &str, now: Instant) -> bool {
+        self.0.get(hash).is_some_and(|at| now.saturating_duration_since(*at) < KNOWN_PRESENT_TTL)
+    }
+
+    fn record(&mut self, hash: &str, now: Instant) {
+        self.0.retain(|_, at| now.saturating_duration_since(*at) < KNOWN_PRESENT_TTL);
+        self.0.insert(hash.to_owned(), now);
+    }
+}
 
 struct Candidate {
     hash: String,
@@ -82,16 +102,20 @@ fn replace(value: &mut Value, uploaded: &HashSet<String>) {
     }
 }
 
-async fn ensure_uploaded(client: &ServerClient, machine_key: &str, c: &Candidate) -> bool {
-    if KNOWN_PRESENT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&c.hash) {
+async fn ensure_uploaded(
+    client: &ServerClient,
+    machine_key: &str,
+    c: &Candidate,
+    known: &Mutex<KnownPresent>,
+    now: Instant,
+) -> bool {
+    let lock = || known.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if lock().fresh(&c.hash, now) {
         return true;
     }
     match client.put_blob(machine_key, &c.hash, c.bytes.clone(), c.media_type.as_deref()).await {
         Ok(()) => {
-            KNOWN_PRESENT
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(c.hash.clone());
+            lock().record(&c.hash, now);
             true
         }
         Err(err) => {
@@ -128,7 +152,7 @@ pub async fn extract_blobs(
         if !seen.insert(c.hash.clone()) {
             continue;
         }
-        if ensure_uploaded(client, machine_key, c).await {
+        if ensure_uploaded(client, machine_key, c, &KNOWN_PRESENT, Instant::now()).await {
             uploaded.insert(c.hash.clone());
         }
     }
@@ -257,6 +281,53 @@ mod tests {
         let AdapterEvent::ToolUse { payload, .. } = out else { panic!("wrong variant") };
         assert_eq!(payload["content"][0]["source"]["type"], "base64");
         assert_eq!(payload["content"][0]["source"]["data"], big);
+    }
+
+    fn one_candidate(byte: u8) -> Candidate {
+        let mut out = Vec::new();
+        collect(&image_payload(&big_b64(byte, BLOB_THRESHOLD_BYTES + 10)), &mut out);
+        out.pop().expect("oversized blob")
+    }
+
+    #[tokio::test]
+    async fn a_hash_uploaded_within_the_ttl_is_skipped() {
+        let known = Mutex::new(KnownPresent::default());
+        let c = one_candidate(8);
+        let uploaded_at = Instant::now();
+        known.lock().unwrap().record(&c.hash, uploaded_at);
+        let refusing = ServerClient::new("http://127.0.0.1:1");
+        let later = uploaded_at + KNOWN_PRESENT_TTL.saturating_sub(Duration::from_secs(1));
+        assert!(
+            ensure_uploaded(&refusing, "mkey", &c, &known, later).await,
+            "a recent upload short-circuits without reaching the server"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hash_uploaded_longer_ago_than_the_ttl_is_uploaded_again() {
+        let known = Mutex::new(KnownPresent::default());
+        let c = one_candidate(9);
+        let uploaded_at = Instant::now();
+        known.lock().unwrap().record(&c.hash, uploaded_at);
+        let (url, req) = serve_put("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
+        let later = uploaded_at + KNOWN_PRESENT_TTL + Duration::from_secs(1);
+        assert!(ensure_uploaded(&ServerClient::new(url), "mkey", &c, &known, later).await);
+        let request = req.lock().await.clone();
+        assert!(
+            request.starts_with(&format!("PUT /api/v1/daemon/blobs/{} ", c.hash)),
+            "an expired entry is uploaded again: {request:?}"
+        );
+        assert!(known.lock().unwrap().fresh(&c.hash, later), "the re-upload refreshes the entry");
+    }
+
+    #[test]
+    fn recording_drops_expired_entries() {
+        let mut known = KnownPresent::default();
+        let start = Instant::now();
+        known.record("old", start);
+        known.record("new", start + KNOWN_PRESENT_TTL);
+        assert_eq!(known.0.len(), 1);
+        assert!(known.fresh("new", start + KNOWN_PRESENT_TTL));
     }
 
     #[tokio::test]
