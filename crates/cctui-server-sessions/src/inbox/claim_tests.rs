@@ -3,10 +3,12 @@ use uuid::Uuid;
 
 use super::Source;
 use super::claim::{
-    LaneFilter, claim_batch, claim_lanes, reclaim_stranded, record_failure, release_lane,
+    LaneFilter, claim_batch, claim_lanes, defer, mark_delivered, reclaim_stranded, record_failure,
+    release_lane,
 };
 use super::store::{NewEvent, insert_event, session_lane};
 use super::store_tests::seed_session;
+use super::verdict::{Applied, apply, settle_sent};
 use crate::outbox::{MAX_ATTEMPTS, Retry};
 
 async fn pool(name: &str) -> Option<PgPool> {
@@ -274,4 +276,152 @@ async fn cancelling_touches_only_a_queued_spawns_events() {
     exec(&pool, "UPDATE sessions SET status = 'queued' WHERE id = $1", &live).await;
     assert_eq!(super::queued::cancel(&pool, &live).await.unwrap(), 1);
     assert_eq!(event_rows(&pool, live_lane).await[0].0, "cancelled");
+}
+
+async fn age_attempts(pool: &PgPool, lane: Uuid, body: &str, attempts: i32) {
+    sqlx::query("UPDATE inbox_events SET attempts = $3 WHERE lane_id = $1 AND body = $2")
+        .bind(lane)
+        .bind(body)
+        .bind(attempts)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn by_body(pool: &PgPool, lane: Uuid) -> Vec<(String, String, i32)> {
+    sqlx::query_as(
+        "SELECT body, status, attempts FROM inbox_events WHERE lane_id = $1 ORDER BY seq",
+    )
+    .bind(lane)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_new_event_keeps_its_own_retry_budget_beside_an_exhausted_one() {
+    let Some(pool) = pool("inbox_retry_budget").await else { return };
+    let (lane, session) = lane_with_events(&pool, "retry-budget", &["old", "new"]).await;
+    age_attempts(&pool, lane, "old", MAX_ATTEMPTS - 1).await;
+    let machine: Uuid = sqlx::query_scalar("SELECT machine_uuid FROM sessions WHERE id = $1")
+        .bind(&session)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    let events = claim_batch(&pool, lane).await.unwrap();
+    assert_eq!(events.len(), 2, "both due events are delivered together");
+    let batch = events[0].batch_id;
+    let attempts = events.iter().map(|e| e.attempts).max().unwrap_or_default();
+    let command = Uuid::new_v4();
+    sqlx::query("UPDATE inbox_events SET command_id = $2 WHERE batch_id = $1")
+        .bind(batch)
+        .bind(command)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let settled = settle_sent(&pool, batch, attempts, &session, command).await.unwrap();
+    assert_eq!(settled, None, "the reply was queued for the daemon");
+
+    let refused = apply(&pool, machine, command, false, Some("session not running")).await;
+    assert!(matches!(refused, Ok(Applied::Retried(_))), "{refused:?}");
+    assert_eq!(
+        by_body(&pool, lane).await,
+        [
+            ("old".to_owned(), "dead".to_owned(), MAX_ATTEMPTS),
+            ("new".to_owned(), "pending".to_owned(), 1),
+        ],
+        "one transient refusal exhausts only the event that had used its budget"
+    );
+}
+
+struct Overlap {
+    lane: Uuid,
+    session: String,
+    batch: Uuid,
+}
+
+/// Owner 1 claims the lane and a batch, stalls past both leases, and owner 2
+/// takes the lane and the stranded batch over.
+async fn overlap(pool: &PgPool, name: &str) -> Overlap {
+    let (lane, session) = lane_with_events(pool, name, &["a", "b"]).await;
+    assert_eq!(claim_lanes(pool, 10, only(lane)).await.unwrap().len(), 1, "owner 1");
+    let first = claim_batch(pool, lane).await.unwrap();
+    sqlx::query("UPDATE inbox_lanes SET claimed_until = now() - interval '1 second' WHERE id = $1")
+        .bind(lane)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE inbox_events SET next_attempt_at = now() - interval '1 second' \
+         WHERE lane_id = $1",
+    )
+    .bind(lane)
+    .execute(pool)
+    .await
+    .unwrap();
+    assert!(reclaim_stranded(pool).await.unwrap() >= 2);
+    assert_eq!(claim_lanes(pool, 10, only(lane)).await.unwrap().len(), 1, "owner 2");
+    let second = claim_batch(pool, lane).await.unwrap();
+    assert_eq!(second.len(), 2);
+    assert!(second.iter().all(|e| e.batch_id == first[0].batch_id), "same logical batch");
+    Overlap { lane, session, batch: first[0].batch_id }
+}
+
+async fn lease_held(pool: &PgPool, lane: Uuid) -> bool {
+    sqlx::query_scalar(
+        "SELECT COALESCE(claimed_until > now(), false) FROM inbox_lanes WHERE id = $1",
+    )
+    .bind(lane)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn still_claimed(pool: &PgPool, lane: Uuid) -> Vec<(String, i32, Option<Uuid>)> {
+    event_rows(pool, lane)
+        .await
+        .into_iter()
+        .filter(|(status, attempts, _)| status != "claimed" || *attempts != 0)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_stale_lane_owner_cannot_release_its_successors_lease() {
+    let Some(pool) = pool("inbox_stale_release").await else { return };
+    let o = overlap(&pool, "stale-release").await;
+    release_lane(&pool, o.lane).await.unwrap();
+    assert!(lease_held(&pool, o.lane).await, "owner 2 still holds the lane");
+    assert!(
+        claim_lanes(&pool, 10, only(o.lane)).await.unwrap().is_empty(),
+        "no third owner while owner 2 works"
+    );
+}
+
+#[tokio::test]
+async fn a_stale_owner_cannot_mark_its_successors_batch_delivered() {
+    let Some(pool) = pool("inbox_stale_delivered").await else { return };
+    let o = overlap(&pool, "stale-delivered").await;
+    let rows = mark_delivered(&pool, o.batch, &o.session, "reply").await.unwrap();
+    assert_eq!(rows, 0, "a stale settlement touches no row");
+    assert_eq!(still_claimed(&pool, o.lane).await, [], "owner 2's batch is intact");
+}
+
+#[tokio::test]
+async fn a_stale_owner_cannot_retry_or_defer_its_successors_batch() {
+    let Some(pool) = pool("inbox_stale_retry").await else { return };
+    let o = overlap(&pool, "stale-retry").await;
+    record_failure(&pool, o.batch, 0, "stale owner failed").await.unwrap();
+    assert_eq!(still_claimed(&pool, o.lane).await, [], "a stale retry leaves owner 2's batch");
+    defer(&pool, o.batch).await.unwrap();
+    assert_eq!(still_claimed(&pool, o.lane).await, [], "a stale skip leaves owner 2's batch");
+}
+
+#[tokio::test]
+async fn a_stale_owner_cannot_settle_its_successors_reply() {
+    let Some(pool) = pool("inbox_stale_settle").await else { return };
+    let o = overlap(&pool, "stale-settle").await;
+    let stale_command = Uuid::new_v4();
+    settle_sent(&pool, o.batch, 0, &o.session, stale_command).await.unwrap();
+    assert_eq!(still_claimed(&pool, o.lane).await, [], "owner 2's batch is still its to settle");
 }

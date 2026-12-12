@@ -283,6 +283,70 @@ mod tests {
         );
     }
 
+    async fn abandon(pool: &PgPool, session: &str) {
+        sqlx::query(
+            "UPDATE dispatched_turns SET claimed_at = now() - interval '10 minutes' \
+             WHERE session_id = $1",
+        )
+        .bind(session)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn command_of(pool: &PgPool, session: &str, turn: Uuid) -> Option<Option<Uuid>> {
+        sqlx::query_scalar(
+            "SELECT command_id FROM dispatched_turns WHERE session_id = $1 AND turn_id = $2",
+        )
+        .bind(session)
+        .bind(turn)
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+    }
+
+    /// Owner 1 claims, stalls past the in-flight TTL, and owner 2 takes over.
+    async fn taken_over(pool: &PgPool, name: &str) -> (String, Uuid) {
+        let session = seed(pool, name).await;
+        let turn = Uuid::new_v4();
+        assert_eq!(claim(pool, &session, turn).await.unwrap(), Claim::Granted, "owner 1");
+        abandon(pool, &session).await;
+        assert_eq!(claim(pool, &session, turn).await.unwrap(), Claim::Granted, "owner 2");
+        (session, turn)
+    }
+
+    #[tokio::test]
+    async fn a_stale_turn_owner_cannot_release_its_successors_claim() {
+        let name = "turn_dedupe_stale_release";
+        let Some(pool) = pool_for(name).await else { return };
+        let (session, turn) = taken_over(&pool, name).await;
+
+        release(&pool, &session, turn).await.unwrap();
+        assert_eq!(command_of(&pool, &session, turn).await, Some(None), "owner 2's claim stays");
+        assert_eq!(
+            claim(&pool, &session, turn).await.unwrap(),
+            Claim::InFlight,
+            "a third attempt must not dispatch while owner 2 does"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stale_turn_owner_cannot_confirm_over_its_successors_claim() {
+        let name = "turn_dedupe_stale_confirm";
+        let Some(pool) = pool_for(name).await else { return };
+        let (session, turn) = taken_over(&pool, name).await;
+
+        confirm(&pool, &session, turn, Uuid::new_v4()).await.unwrap();
+        assert_eq!(
+            command_of(&pool, &session, turn).await,
+            Some(None),
+            "a stale confirmation touches no row"
+        );
+        let owner_two = Uuid::new_v4();
+        confirm(&pool, &session, turn, owner_two).await.unwrap();
+        assert_eq!(command_of(&pool, &session, turn).await, Some(Some(owner_two)));
+    }
+
     /// A replica that died mid-dispatch must not wedge the turn forever.
     #[tokio::test]
     async fn an_abandoned_in_flight_claim_is_reclaimable() {
