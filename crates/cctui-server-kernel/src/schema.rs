@@ -16,6 +16,24 @@ pub struct Migration {
     pub sql: &'static str,
 }
 
+/// Whether older servers still running keep working once a migration is applied.
+///
+/// A stream lists its verdicts in `COMPAT` next to its migrations; an unlisted
+/// version is additive. `scripts/check-migrations.sh` requires a verdict for any
+/// migration that drops, renames or tightens to NOT NULL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Compat {
+    /// Older servers keep working: rolling updates migrate while they run.
+    Additive,
+    /// Removes or tightens what older servers use: migration waits for them to stop.
+    Breaking,
+}
+
+/// Breaking versions of a stream's `compat` list.
+pub fn breaking(compat: &[(i64, Compat)]) -> impl Iterator<Item = i64> + '_ {
+    compat.iter().filter(|(_, c)| *c == Compat::Breaking).map(|(v, _)| *v)
+}
+
 /// A checksum `version` shipped with before its SQL was amended.
 ///
 /// A database that recorded it ran the earlier text: it is accepted as applied
@@ -76,18 +94,90 @@ impl DerefMut for MigrationConnection {
     }
 }
 
+const LOCK_POLL: Duration = Duration::from_millis(250);
+const LOCK_LOG_EVERY: Duration = Duration::from_secs(30);
+
+/// A wait for the migration lock, reported on the first miss and periodically.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockWait {
+    pub waited: Duration,
+    /// The session holding the lock, when `pg_locks` shows it.
+    pub holder: Option<String>,
+}
+
+impl LockWait {
+    #[must_use]
+    pub fn message(&self) -> String {
+        let holder = self.holder.as_deref().unwrap_or("a session this role cannot see");
+        format!(
+            "waiting {:?} for the schema migration lock held by {holder}; another server is \
+             migrating, this one starts once it finishes",
+            self.waited
+        )
+    }
+}
+
 /// Serialize schema work without holding a waiting `PostgreSQL` snapshot.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "migration_connection"))]
 pub async fn migration_connection(pool: &PgPool) -> Result<MigrationConnection, sqlx::Error> {
+    migration_connection_reporting(pool, LOCK_LOG_EVERY, |wait| {
+        if wait.waited < LOCK_LOG_EVERY {
+            tracing::info!(holder = ?wait.holder, "{}", wait.message());
+        } else {
+            tracing::warn!(holder = ?wait.holder, waited = ?wait.waited, "{}", wait.message());
+        }
+    })
+    .await
+}
+
+/// [`migration_connection`], calling `report` on the first miss and every `every` after.
+pub async fn migration_connection_reporting(
+    pool: &PgPool,
+    every: Duration,
+    mut report: impl FnMut(&LockWait),
+) -> Result<MigrationConnection, sqlx::Error> {
     let mut conn = pool.acquire().await?.detach();
+    let started = Instant::now();
+    let mut reported: Option<Instant> = None;
     while !sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock($1)")
         .bind(LOCK_KEY)
         .fetch_one(&mut conn)
         .await?
     {
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        if reported.is_none_or(|at| at.elapsed() >= every) {
+            let holder = lock_holder(&mut conn).await.unwrap_or_else(|err| {
+                tracing::debug!(%err, "cannot read the migration lock holder");
+                None
+            });
+            report(&LockWait { waited: started.elapsed(), holder });
+            reported = Some(Instant::now());
+        }
+        tokio::time::sleep(LOCK_POLL).await;
+    }
+    if reported.is_some() {
+        let waited = started.elapsed();
+        tracing::info!(?waited, "acquired the schema migration lock after {waited:?}");
     }
     Ok(MigrationConnection(conn))
+}
+
+async fn lock_holder(conn: &mut PgConnection) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT format('pid %s %s from %s since %s', l.pid, \
+                COALESCE(NULLIF(a.application_name, ''), 'unlabelled'), \
+                COALESCE(host(a.client_addr), 'a local socket'), \
+                COALESCE(to_char(a.backend_start AT TIME ZONE 'UTC', \
+                                 'YYYY-MM-DD HH24:MI:SS \"UTC\"'), '?')) \
+         FROM pg_locks l LEFT JOIN pg_stat_activity a ON a.pid = l.pid \
+         WHERE l.locktype = 'advisory' AND l.granted \
+           AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+           AND l.classid = ($1 >> 32)::oid AND l.objid = ($1 & 4294967295)::oid \
+           AND l.objsubid = 1 \
+         LIMIT 1",
+    )
+    .bind(LOCK_KEY)
+    .fetch_optional(conn)
+    .await
 }
 
 pub fn incompatible(message: impl Into<String>) -> sqlx::Error {
@@ -152,6 +242,9 @@ pub async fn record(
 
 /// Validate immutable history and apply each missing migration transactionally.
 ///
+/// A history longer than `migrations` is a newer release's: tolerated when the
+/// known prefix matches, so a rollback boots.
+///
 /// Only the baseline can be adopted from legacy storage. Forward migrations
 /// always execute their SQL and never alter the historical sqlx ledger.
 pub async fn install_package(
@@ -186,12 +279,20 @@ pub async fn install_package_accepting(
     .bind(package)
     .fetch_all(&mut **conn)
     .await?;
-    if rows.len() > migrations.len()
-        || rows.iter().zip(migrations).any(|((version, checksum), migration)| {
-            *version != migration.version || !applied_as(migration, checksum, superseded)
-        })
-    {
+    if rows.iter().zip(migrations).any(|((version, checksum), migration)| {
+        *version != migration.version || !applied_as(migration, checksum, superseded)
+    }) {
         return Err(incompatible(format!("unsupported or altered {package} schema migration")));
+    }
+    if rows.len() > migrations.len() {
+        let newer: Vec<i64> = rows[migrations.len()..].iter().map(|(v, _)| *v).collect();
+        tracing::warn!(
+            package,
+            ?newer,
+            "the database recorded {package} migrations {newer:?} from a newer release; this \
+             older binary runs on that schema without them"
+        );
+        return Ok(());
     }
     let pending = &migrations[rows.len()..];
     if pending.is_empty() {
@@ -248,6 +349,10 @@ pub async fn adopt(
 ) -> Result<(), sqlx::Error> {
     record(conn, package, migration, true).await
 }
+
+#[cfg(test)]
+#[path = "schema_tests.rs"]
+mod db_tests;
 
 #[cfg(test)]
 mod tests {

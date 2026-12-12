@@ -5,7 +5,7 @@
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
-use cctui_server_kernel::schema::Origin;
+use cctui_server_kernel::schema::{self as schema, Compat, Migration, Origin};
 use sqlx::PgPool;
 
 pub const OVERRIDE_ENV: &str = "CCTUI_MIGRATE_WITH_OLD_SERVERS";
@@ -21,30 +21,60 @@ pub fn application_name() -> String {
     format!("{LABEL_PREFIX}{}", env!("CARGO_PKG_VERSION"))
 }
 
-/// The latest migration this binary knows, per stream.
+/// A package stream this binary knows: its latest version and the breaking ones.
+#[derive(Debug, Clone)]
+pub struct Stream {
+    pub package: &'static str,
+    pub latest: i64,
+    pub breaking: Vec<i64>,
+}
+
+impl Stream {
+    fn of(package: &'static str, migrations: &[Migration], compat: &[(i64, Compat)]) -> Self {
+        Self {
+            package,
+            latest: migrations.last().map_or(0, |m| m.version),
+            breaking: schema::breaking(compat).collect(),
+        }
+    }
+}
+
+/// The migrations this binary knows, per stream.
 #[derive(Debug, Clone)]
 pub struct Known {
     pub legacy: Vec<i64>,
-    pub packages: Vec<(&'static str, i64)>,
+    pub packages: Vec<Stream>,
 }
 
 impl Known {
     #[must_use]
     pub fn for_server(legacy: Vec<i64>, search: bool) -> Self {
-        let latest = |migrations: &[cctui_server_kernel::schema::Migration]| {
-            migrations.last().map_or(0, |m| m.version)
-        };
         let mut packages = vec![
-            ("core", latest(cctui_server_kernel::schema::core::MIGRATIONS)),
-            ("workspace", latest(crate::schema::MIGRATIONS)),
+            Stream::of("core", schema::core::MIGRATIONS, schema::core::COMPAT),
+            Stream::of("workspace", crate::schema::MIGRATIONS, crate::schema::COMPAT),
         ];
         if search {
-            packages.push((
+            packages.push(Stream::of(
                 cctui_server_search::schema::SEARCH_PACKAGE,
-                latest(cctui_server_search::schema::SEARCH),
+                cctui_server_search::schema::SEARCH,
+                cctui_server_search::schema::SEARCH_COMPAT,
             ));
         }
         Self { legacy, packages }
+    }
+}
+
+/// A stream this binary would migrate; `breaking` when an older server
+/// still running fails once it is applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pending {
+    pub stream: String,
+    pub breaking: bool,
+}
+
+impl Pending {
+    const fn breaking(stream: String) -> Self {
+        Self { stream, breaking: true }
     }
 }
 
@@ -92,14 +122,14 @@ impl Blocked {
         let way_out = "Scale the old version down (or deploy the server with strategy Recreate)";
         if self.labelled() {
             format!(
-                "schema migrations are pending ({pending}) but {count} connection(s) from another \
+                "breaking schema migrations are pending ({pending}) but {count} connection(s) from another \
                  cctui-server version are open on this database: {peers}. Waiting for them to \
                  close before migrating, so the running servers keep working. {way_out}; set \
                  {OVERRIDE_ENV}=1 to migrate anyway"
             )
         } else {
             format!(
-                "schema migrations are pending ({pending}) and {count} unlabelled connection(s) of \
+                "breaking schema migrations are pending ({pending}) and {count} unlabelled connection(s) of \
                  this role are open on this database, possibly an older cctui-server: {peers}. \
                  Waiting up to {}s ({GRACE_ENV}) for them to close before migrating. {way_out}; \
                  name other clients with an application_name, or set {OVERRIDE_ENV}=1 to migrate \
@@ -122,14 +152,14 @@ impl Blocked {
 }
 
 /// Streams this binary would migrate, as `name recorded→latest`.
-pub async fn pending(pool: &PgPool, known: &Known) -> Result<Vec<String>, sqlx::Error> {
+pub async fn pending(pool: &PgPool, known: &Known) -> Result<Vec<Pending>, sqlx::Error> {
     let mut conn = pool.acquire().await?;
     let tracked: bool =
         sqlx::query_scalar("SELECT to_regclass('_cctui_schema_migrations') IS NOT NULL")
             .fetch_one(&mut *conn)
             .await?;
     if !tracked {
-        return Ok(vec!["package schema tracking".to_owned()]);
+        return Ok(vec![Pending::breaking("package schema tracking".to_owned())]);
     }
     let recorded: Vec<(String, i64)> = sqlx::query_as(
         "SELECT package, max(version) FROM _cctui_schema_migrations GROUP BY package",
@@ -137,13 +167,21 @@ pub async fn pending(pool: &PgPool, known: &Known) -> Result<Vec<String>, sqlx::
     .fetch_all(&mut *conn)
     .await?;
     let mut pending = Vec::new();
-    for &(package, latest) in &known.packages {
+    for stream in &known.packages {
+        let (package, latest) = (stream.package, stream.latest);
         let at = recorded.iter().find(|(p, _)| p == package).map_or(0, |(_, v)| *v);
-        if at < latest {
-            pending.push(format!("{package} {at}→{latest}"));
+        if at >= latest {
+            continue;
         }
+        let breaking: Vec<i64> =
+            stream.breaking.iter().copied().filter(|v| (at + 1..=latest).contains(v)).collect();
+        pending.push(if breaking.is_empty() {
+            Pending { stream: format!("{package} {at}→{latest}"), breaking: false }
+        } else {
+            Pending::breaking(format!("{package} {at}→{latest} (breaking: {breaking:?})"))
+        });
     }
-    if cctui_server_kernel::schema::origin(&mut conn).await? != Some(Origin::Core) {
+    if schema::origin(&mut conn).await? != Some(Origin::Core) {
         let ledger: bool = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NOT NULL")
             .fetch_one(&mut *conn)
             .await?;
@@ -156,7 +194,7 @@ pub async fn pending(pool: &PgPool, known: &Known) -> Result<Vec<String>, sqlx::
         };
         let missing = known.legacy.iter().filter(|v| !applied.contains(v)).count();
         if missing > 0 {
-            pending.push(format!("{missing} legacy"));
+            pending.push(Pending::breaking(format!("{missing} legacy")));
         }
     }
     Ok(pending)
@@ -181,8 +219,11 @@ pub async fn other_servers(pool: &PgPool) -> Result<Vec<Peer>, sqlx::Error> {
     .await
 }
 
+/// Only a breaking migration waits for other server versions: additive ones
+/// apply while they run, as a rolling update needs.
 pub async fn blocked(pool: &PgPool, known: &Known) -> Result<Option<Blocked>, sqlx::Error> {
-    let pending = pending(pool, known).await?;
+    let pending: Vec<String> =
+        pending(pool, known).await?.into_iter().filter(|p| p.breaking).map(|p| p.stream).collect();
     if pending.is_empty() {
         return Ok(None);
     }
@@ -220,7 +261,7 @@ impl Guard {
             && (blocked.labelled() || self.started.elapsed() < self.unlabelled_grace)
     }
 
-    /// Returns once nothing is pending or no other server version holds the migration.
+    /// Returns once nothing breaking is pending or no other server version holds the migration.
     pub async fn wait(&self, pool: &PgPool) -> Result<(), sqlx::Error> {
         let mut logged: Option<Instant> = None;
         loop {
