@@ -99,6 +99,9 @@ const CHANNEL_CAPACITY: usize = 256;
 /// which only fills while the socket itself is not draining.
 const PRIORITY_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How long an ordinary command may wait for room on a connection's queue.
+const COMMAND_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Delivery failures surfaced by the bus.
 ///
 /// Preserves the retired dispatch errors and their client-facing messages.
@@ -118,7 +121,7 @@ pub enum BusError {
     Closed,
     #[error("peer disconnected before replying")]
     Disconnected,
-    #[error("timed out waiting for the daemon to stage files")]
+    #[error("timed out waiting for the daemon")]
     Timeout,
     #[error("daemon could not stage files: {0}")]
     Staging(String),
@@ -605,7 +608,10 @@ impl Bus {
                 Err(mpsc::error::TrySendError::Closed(_)) => Err(BusError::Closed),
             };
         }
-        tx.send(frame).await.map_err(|_| BusError::Closed)
+        tokio::time::timeout(COMMAND_SEND_TIMEOUT, tx.send(frame))
+            .await
+            .map_err(|_| BusError::Timeout)?
+            .map_err(|_| BusError::Closed)
     }
 
     /// Whether THIS pod terminates `machine`'s daemon WS.

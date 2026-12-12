@@ -111,10 +111,13 @@ async fn handle<S: SessionsContext>(
     if !shared {
         crate::inbox::deliver::wake_machine(&conn.state, machine_id);
     }
-    let outbound = tokio::spawn(outbound_pump(sink, rx, priority_rx, keepalive));
+    let mut outbound = tokio::spawn(outbound_pump(sink, rx, priority_rx, keepalive));
     let flusher = spawn_bump_flusher(&conn.bumps, conn.state.pool(), conn.state.bus());
     tokio::select! {
         () = conn.read_loop(&mut stream, &tx) => {}
+        _ = &mut outbound => {
+            tracing::warn!(%machine_id, "daemon WS closed: its outbound socket stopped");
+        }
         () = guard.evicted() => {
             tracing::warn!(
                 %machine_id,

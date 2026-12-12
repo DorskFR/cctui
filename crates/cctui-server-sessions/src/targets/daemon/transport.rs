@@ -22,6 +22,9 @@ pub const DAEMON_LIVENESS_CHECK: std::time::Duration = std::time::Duration::from
 /// How often the server pings a daemon and re-checks its key.
 pub const DAEMON_KEEPALIVE: Duration = Duration::from_secs(20);
 
+/// A socket write that has not completed by then ends the connection.
+pub const DAEMON_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub fn bearer_token(headers: &axum::http::HeaderMap) -> Option<String> {
     headers
         .get(axum::http::header::AUTHORIZATION)
@@ -146,26 +149,34 @@ pub async fn outbound_pump<S, C>(
                     continue;
                 };
                 let Ok(json) = serde_json::to_string(&frame) else { continue };
-                if sink.send(Message::Text(json.into())).await.is_err() {
+                if !write(&mut sink, Message::Text(json.into())).await {
                     break;
                 }
             }
             frame = rx.recv() => {
                 let Some(frame) = frame else { break };
                 let Ok(json) = serde_json::to_string(&frame) else { continue };
-                if sink.send(Message::Text(json.into())).await.is_err() {
+                if !write(&mut sink, Message::Text(json.into())).await {
                     break;
                 }
             }
             () = keepalive.tick() => {
                 if keepalive.close_if_lapsed(&mut sink).await
-                    || sink.send(Message::Ping(Vec::new().into())).await.is_err()
+                    || !write(&mut sink, Message::Ping(Vec::new().into())).await
                 {
                     break;
                 }
             }
         }
     }
+}
+
+async fn write<S: futures_util::Sink<Message> + Unpin>(sink: &mut S, msg: Message) -> bool {
+    let Ok(sent) = tokio::time::timeout(DAEMON_WRITE_TIMEOUT, sink.send(msg)).await else {
+        tracing::warn!("closing a daemon connection whose socket stopped taking writes");
+        return false;
+    };
+    sent.is_ok()
 }
 
 #[must_use]
