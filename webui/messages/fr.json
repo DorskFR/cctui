@@ -1161,6 +1161,7 @@
 	"nav_font_size": "Taille de police",
 	"nav_harness_mode_tooltip": "Mode d'exécution Claude : {mode} — modifiable dans les Réglages (les sessions Codex l'ignorent)",
 	"nav_instance_name": "Nom de l'instance",
+	"auth_logout_unconfirmed": "Le serveur n'a pas encore confirmé la déconnexion. Nouvel essai jusqu'à confirmation.",
 	"nav_log_out": "Se déconnecter",
 	"header_status_label": "Machines et utilisation",
 	"header_status_label_usage": "Machines et utilisation, pire valeur {usage}",

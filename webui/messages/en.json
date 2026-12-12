@@ -1161,6 +1161,7 @@
 	"nav_font_size": "UI font size",
 	"nav_harness_mode_tooltip": "Claude harness mode: {mode} — change in Settings (Codex sessions ignore this)",
 	"nav_instance_name": "Instance name",
+	"auth_logout_unconfirmed": "Sign-out not confirmed by the server yet. Retrying until it is.",
 	"nav_log_out": "Log out",
 	"header_status_label": "Machines and usage",
 	"header_status_label_usage": "Machines and usage, worst {usage}",

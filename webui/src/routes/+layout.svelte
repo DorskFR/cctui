@@ -16,7 +16,7 @@
 	import { createAsyncStoragePersister } from '@tanstack/query-async-storage-persister';
 	import { get as idbGet, set as idbSet, del as idbDel } from 'idb-keyval';
 	import { qk } from '#lib/queries/index.ts';
-	import { shouldPersistQuery } from '#lib/queries/persist.ts';
+	import { purgeQueryCache, shouldPersistQuery } from '#lib/queries/persist.ts';
 	import { attachmentStore } from '#lib/attachmentStore.ts';
 	import type { SessionListResponse } from '@bindings/SessionListResponse';
 	import { page, updated } from '$app/state';
@@ -145,6 +145,8 @@
 		maxAge: 24 * 60 * 60 * 1000,
 		dehydrateOptions: { shouldDehydrateQuery: shouldPersistQuery }
 	};
+
+	$effect(() => auth.onSignOut(() => void purgeQueryCache(queryClient, persister)));
 
 	// Restore-time reconciliation: drop persisted conversations, and IndexedDB
 	// attachment records, whose session is archived or no longer in the
