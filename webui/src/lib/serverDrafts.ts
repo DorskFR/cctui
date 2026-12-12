@@ -22,6 +22,8 @@ class ServerDrafts implements DraftRemote {
 	#timers = new Map<string, ReturnType<typeof setTimeout>>();
 	#pending = new Map<string, string>();
 	#loading: Promise<void> | null = null;
+	/** Bumped on sign-out, so an answer for the previous account is dropped. */
+	#generation = 0;
 
 	/** Push a roaming key, debounced per key so a keystroke is not a request. */
 	put(key: string, text: string) {
@@ -70,10 +72,19 @@ class ServerDrafts implements DraftRemote {
 		}
 	}
 
+	reset() {
+		for (const t of this.#timers.values()) clearTimeout(t);
+		this.#timers.clear();
+		this.#pending.clear();
+		this.#loading = null;
+		this.#generation++;
+	}
+
 	/** Adopt the server's drafts into the local mirror, then push up whatever
-	 *  this browser had first. Safe to call repeatedly; runs once. */
+	 *  this browser had first. Safe to call repeatedly; runs once per sign-in. */
 	load(): Promise<void> {
 		if (!browser || !hasFeature('drafts')) return Promise.resolve();
+		setDraftRemote(this);
 		this.#loading ??= this.#pull();
 		return this.#loading;
 	}
@@ -86,12 +97,15 @@ class ServerDrafts implements DraftRemote {
 		// Snapshot before hydrating: afterwards a server key is indistinguishable
 		// from one this browser already had.
 		const local = localRoamingKeys();
+		const generation = this.#generation;
 		let list: DraftList;
 		try {
 			list = await api.get<DraftList>('/drafts');
 		} catch {
+			if (generation === this.#generation) this.#loading = null;
 			return;
 		}
+		if (generation !== this.#generation) return;
 		const onServer = new Set<string>();
 		for (const d of list.drafts) {
 			onServer.add(d.key);
