@@ -437,7 +437,11 @@ fn caller(user_id: Uuid, admin: bool) -> cctui_server_kernel::auth::AuthContext 
         user_id,
         key_id: Uuid::new_v4(),
         machine_id: None,
-        scopes: if admin { Scope::all().into_iter().collect() } else { [Scope::Read].into() },
+        scopes: if admin {
+            Scope::all().into_iter().collect()
+        } else {
+            [Scope::Read, Scope::Spawn].into()
+        },
     }
 }
 

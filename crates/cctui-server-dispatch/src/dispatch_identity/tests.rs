@@ -261,3 +261,74 @@ async fn a_held_queued_registration_outlives_the_ttl_while_an_unheld_one_still_e
     })
     .await;
 }
+
+async fn seed_dispatcher(pool: &PgPool) -> (Uuid, String) {
+    use cctui_server_kernel::auth::{NewKey, Scope, machine_token, mint_secret, register_key};
+    let user_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO users (id, name, key_hash) VALUES ($1, $2, $3)")
+        .bind(user_id)
+        .bind(format!("dispatcher-key-test-{user_id}"))
+        .bind(format!("not-a-sha-{user_id}"))
+        .execute(pool)
+        .await
+        .unwrap();
+    let dispatcher_id = Uuid::new_v4();
+    let token = machine_token(&mint_secret());
+    let hash = cctui_server_kernel::auth::sha256_hex(&token);
+    sqlx::query(
+        "INSERT INTO dispatchers (id, user_id, name, kind, key_hash, key_preview) \
+         VALUES ($1, $2, $3, 'http', $4, 'prev')",
+    )
+    .bind(dispatcher_id)
+    .bind(user_id)
+    .bind(format!("d-{dispatcher_id}"))
+    .bind(&hash)
+    .execute(pool)
+    .await
+    .unwrap();
+    let key = NewKey {
+        user_id,
+        key_hash: &hash,
+        key_preview: Some("prev"),
+        label: Some("d"),
+        kind: "dispatcher",
+        machine_id: None,
+        dispatcher_id: Some(dispatcher_id),
+        expires_at: None,
+        passkey_id: None,
+    };
+    register_key(pool, key, std::iter::once(Scope::Dispatch)).await.unwrap();
+    (dispatcher_id, token)
+}
+
+/// `/dispatch/register|hold` resolve through `dispatcher_of`, the dispatcher
+/// auth and socket through `live_dispatcher`. A key revoked in `auth_keys` is
+/// refused by both, even while its `dispatchers` row is still live.
+#[tokio::test]
+async fn revoked_dispatcher_key_is_refused_on_register_and_socket() {
+    let name = "revoked_dispatcher_key_is_refused_on_register_and_socket";
+    let Some(url) = cctui_server_kernel::test_support::db_url(name) else { return };
+    let pool = PgPool::connect(&url).await.expect("connect test db");
+    let (dispatcher_id, token) = seed_dispatcher(&pool).await;
+    let socket = || crate::targets::dispatcher::live_dispatcher(&pool, &token);
+
+    assert_eq!(dispatcher_of(&pool, &token).await.unwrap().map(|d| d.0), Some(dispatcher_id));
+    assert_eq!(socket().await.unwrap().map(|d| d.0), Some(dispatcher_id));
+
+    sqlx::query("UPDATE auth_keys SET revoked_at = now() WHERE dispatcher_id = $1")
+        .bind(dispatcher_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let live: bool = sqlx::query_scalar(
+        "SELECT revoked_at IS NULL AND deleted_at IS NULL FROM dispatchers WHERE id = $1",
+    )
+    .bind(dispatcher_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(live, "the dispatchers row alone still looks live");
+
+    assert!(dispatcher_of(&pool, &token).await.unwrap().is_none(), "register/hold refuse it");
+    assert!(socket().await.unwrap().is_none(), "the dispatcher socket refuses it");
+}

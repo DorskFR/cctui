@@ -149,6 +149,66 @@ touch "$core/schema/0003_execution_stops.sql"
 core_entries "$(entry 3 0003_execution_stops.sql)"
 check "the next package version passes" passes
 
+compat() { echo "pub const COMPAT: &[(i64, Compat)] = &[$1];" >>"$core/src/schema.rs"; }
+
+fresh
+echo 'DROP TABLE public.sessions;' >"$core/schema/0003_drop_sessions.sql"
+core_entries "$(entry 3 0003_drop_sessions.sql)"
+check "an unmarked DROP fails" fails
+check "the unmarked DROP names the file, line and verdict" \
+  says "0003_drop_sessions.sql: drops, renames or tightens (line 1: DROP TABLE public.sessions;); declare (3, Compat::Breaking)"
+
+fresh
+echo 'DROP TABLE public.sessions;' >"$core/schema/0003_drop_sessions.sql"
+core_entries "$(entry 3 0003_drop_sessions.sql)"
+compat "(3, Compat::Breaking)"
+check "a DROP marked breaking passes" passes
+
+fresh
+echo 'DROP INDEX IF EXISTS public.idx_old;' >"$core/schema/0003_drop_index.sql"
+core_entries "$(entry 3 0003_drop_index.sql)"
+compat "(3, Compat::Additive)"
+check "a DROP reviewed as additive passes" passes
+
+fresh
+echo 'DROP TABLE public.sessions;' >"$core/schema/0003_drop_sessions.sql"
+core_entries "$(entry 3 0003_drop_sessions.sql)"
+compat "(2, Compat::Breaking)"
+check "a verdict for another version does not cover the DROP" fails
+
+fresh
+printf 'ALTER TABLE public.sessions\n    RENAME COLUMN name TO title;\n' >"$core/schema/0003_rename.sql"
+core_entries "$(entry 3 0003_rename.sql)"
+check "an unmarked RENAME fails" fails
+check "the RENAME names its line" says "(line 2: RENAME COLUMN name TO title;)"
+
+fresh
+echo 'ALTER TABLE public.sessions ALTER COLUMN name SET NOT NULL;' >"$core/schema/0003_tighten.sql"
+core_entries "$(entry 3 0003_tighten.sql)"
+check "an unmarked SET NOT NULL fails" fails
+
+fresh
+echo 'ALTER TABLE public.sessions ADD COLUMN owner uuid NOT NULL;' >"$core/schema/0003_owner.sql"
+core_entries "$(entry 3 0003_owner.sql)"
+check "an unmarked NOT NULL column without a default fails" fails
+
+fresh
+echo 'ALTER TABLE public.sessions ALTER COLUMN name TYPE varchar(64);' >"$core/schema/0003_retype.sql"
+core_entries "$(entry 3 0003_retype.sql)"
+check "an unmarked column type change fails" fails
+
+fresh
+printf '%s\n' "-- drop nothing: rename nothing" \
+  "ALTER TABLE public.sessions ADD COLUMN state text NOT NULL DEFAULT 'drop'" \
+  "    CHECK (state IN ('keep', 'drop'));" >"$core/schema/0003_additive.sql"
+core_entries "$(entry 3 0003_additive.sql)"
+check "an additive migration needs no verdict, whatever its comments and strings say" passes
+
+fresh
+compat "(9, Compat::Breaking)"
+check "a verdict for a version without a migration fails" fails
+check "the stray verdict is named" says "COMPAT declares version 9, which has no migration"
+
 ws="crates/cctui-server"
 
 fresh

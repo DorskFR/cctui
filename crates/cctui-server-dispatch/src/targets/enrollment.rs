@@ -84,9 +84,9 @@ pub async fn enroll<S: DispatchCore>(
     }))
 }
 
-/// Create the machine row and its key, granted the owner's full ceiling so it
-/// behaves exactly like the owner. The ceiling is read before anything is
-/// written: a DB error fails the enroll instead of minting a scopeless key.
+/// Create the machine row and its key, granted the owner's ceiling minus
+/// `admin`. The ceiling is read before anything is written: a DB error fails
+/// the enroll instead of minting a scopeless key.
 #[tracing::instrument(
     target = "otel",
     skip_all,
@@ -98,7 +98,10 @@ async fn enroll_machine(
     hostname: &str,
     kind: &str,
 ) -> Result<(Uuid, String), sqlx::Error> {
-    let grant = cctui_server_kernel::store::acls::user_ceiling(pool, user_id).await?;
+    let grant = cctui_server_kernel::auth::credential_ceiling(
+        &cctui_server_kernel::auth::KeyKind::Machine,
+        cctui_server_kernel::store::acls::user_ceiling(pool, user_id).await?,
+    );
     let machine_id = Uuid::new_v4();
     let token = machine_token(&mint_secret());
     let key_hash = sha256_hex(&token);
@@ -214,5 +217,99 @@ mod tests {
         let err = enroll_machine(&pool, Uuid::new_v4(), "host", "persistent").await.unwrap_err();
         let status = axum::response::IntoResponse::into_response(AppError::from(err)).status();
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    async fn seed_admin_user(pool: &sqlx::PgPool) -> Uuid {
+        let user_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO users (id, name, key_hash) VALUES ($1, $2, $3)")
+            .bind(user_id)
+            .bind(format!("machine-scope-test-{user_id}"))
+            .bind(format!("not-a-sha-{user_id}"))
+            .execute(pool)
+            .await
+            .unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        cctui_server_kernel::store::acls::set_user_ceiling(&mut conn, user_id, &Scope::all())
+            .await
+            .unwrap();
+        user_id
+    }
+
+    async fn insert_machine(pool: &sqlx::PgPool, user_id: Uuid, hash: &str) -> Uuid {
+        let machine_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO machines (id, user_id, name, key_hash, kind, key_preview) \
+             VALUES ($1, $2, $3, $4, 'persistent', 'prev')",
+        )
+        .bind(machine_id)
+        .bind(user_id)
+        .bind(format!("host-{machine_id}"))
+        .bind(hash)
+        .execute(pool)
+        .await
+        .unwrap();
+        machine_id
+    }
+
+    async fn scopes_of(pool: &sqlx::PgPool, token: &str) -> std::collections::BTreeSet<Scope> {
+        cctui_server_kernel::auth::AuthConfig::new(vec![], pool.clone())
+            .validate(token)
+            .await
+            .expect("the machine key authenticates")
+            .scopes
+    }
+
+    #[tokio::test]
+    async fn machine_key_scopes_never_include_admin() {
+        let name = "machine_key_scopes_never_include_admin";
+        let Some(url) = cctui_server_kernel::test_support::db_url(name) else { return };
+        let pool = sqlx::PgPool::connect(&url).await.expect("connect test db");
+        let admin = seed_admin_user(&pool).await;
+
+        let (machine_id, token) = enroll_machine(&pool, admin, "host", "persistent").await.unwrap();
+        let granted: Vec<String> = sqlx::query_scalar(
+            "SELECT a.scope FROM key_acls a JOIN auth_keys k ON k.id = a.key_id \
+             WHERE k.machine_id = $1",
+        )
+        .bind(machine_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert!(granted.iter().any(|s| s == "read"), "the grant keeps the owner's other scopes");
+        assert!(!granted.iter().any(|s| s == "admin"), "a fresh enroll does not grant admin");
+        let scopes = scopes_of(&pool, &token).await;
+        assert!(scopes.contains(&Scope::Enroll) && !scopes.contains(&Scope::Admin));
+
+        let enrolled_before = machine_token(&mint_secret());
+        let hash = sha256_hex(&enrolled_before);
+        let old_machine = insert_machine(&pool, admin, &hash).await;
+        cctui_server_kernel::auth::register_key(
+            &pool,
+            cctui_server_kernel::auth::NewKey {
+                user_id: admin,
+                key_hash: &hash,
+                key_preview: Some("prev"),
+                label: Some("host"),
+                kind: "machine",
+                machine_id: Some(old_machine),
+                dispatcher_id: None,
+                expires_at: None,
+                passkey_id: None,
+            },
+            Scope::all(),
+        )
+        .await
+        .unwrap();
+        let scopes = scopes_of(&pool, &enrolled_before).await;
+        assert!(scopes.contains(&Scope::Read));
+        assert!(!scopes.contains(&Scope::Admin), "an already-granted admin is not honoured");
+
+        let legacy = machine_token(&mint_secret());
+        insert_machine(&pool, admin, &sha256_hex(&legacy)).await;
+        let scopes = scopes_of(&pool, &legacy).await;
+        assert!(scopes.contains(&Scope::Read));
+        assert!(!scopes.contains(&Scope::Admin), "a legacy machine key gets no admin either");
+
+        sqlx::query("DELETE FROM users WHERE id = $1").bind(admin).execute(&pool).await.ok();
     }
 }

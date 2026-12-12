@@ -182,7 +182,7 @@ async fn failed_forward_sql_keeps_prior_migrations_and_can_resume() {
         install_package(&mut conn,"fixture",&[baseline,fixed],false).await.unwrap();
         let value:String=sqlx::query_scalar("SELECT value FROM fixture_forward").fetch_one(&mut *conn).await.unwrap();
         assert_eq!(value,"keep");
-        assert!(install_package(&mut conn,"fixture",&[baseline],false).await.is_err(),"unknown newer versions are refused");
+        install_package(&mut conn,"fixture",&[baseline],false).await.expect("a newer recorded history is tolerated");
     }).await;
 }
 

@@ -39,6 +39,8 @@ jobs:
       VENDORED: crates/cctui-server-accounts/src/settings_catalog/claude-code-settings.schema.json
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Fetch upstream schema
         run: curl -fsSL "$SCHEMA_URL" -o /tmp/upstream-schema.json
@@ -85,6 +87,8 @@ jobs:
       SCHEMA_PATH: codex-rs/core/config.schema.json
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Resolve the floor and upstream latest versions
         run: |

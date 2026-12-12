@@ -5,6 +5,7 @@ pub mod schema;
 mod accounts_context;
 mod api_routes;
 mod authz;
+mod background;
 use cctui_server_accounts::auto_redeem;
 use cctui_server_sessions::{auto_archive, auto_resume, bandwidth_watch};
 mod bus;
@@ -65,6 +66,7 @@ use axum::extract::DefaultBodyLimit;
 use axum::http::Method;
 use axum::routing::{MethodRouter, any, get, post, put};
 use axum::{Extension, Router, middleware};
+use background::{spawn_periodic, spawn_supervised};
 use cctui_proto::features::{Feature, FeatureSet};
 use cctui_server_kernel::config::Config;
 use cctui_server_kernel::live_sessions_predicate;
@@ -173,7 +175,8 @@ async fn bootstrap(
             .as_ref()
             .map_or_else(Vec::new, |s| cctui_server_kernel::auth::parse_admin_tokens(&s.get())),
         pool.clone(),
-    );
+    )
+    .with_trusted_proxy_hops(config.trusted_proxy_hops);
     // resolve CCTUI_ADMIN_TOKENS to a seeded admin user + api_keys rows
     // with {admin} ceiling/grant, so the break-glass token is a real identity
     // rather than a user_id=None ghost. Idempotent, best-effort.
@@ -376,23 +379,32 @@ async fn init_bus(
 
 async fn start_background_tasks(state: &AppState) {
     routes::server_settings::refresh_upstream_allowlist(&state.pool).await;
-    tokio::spawn(routes::server_settings::upstream_allowlist_task(state.pool.clone()));
+    spawn_supervised("upstream_allowlist", REAPER_PERIOD, {
+        let pool = state.pool.clone();
+        move || routes::server_settings::upstream_allowlist_task(pool.clone())
+    });
     routes::server_settings::refresh_upload_caps(state).await;
-    tokio::spawn(routes::server_settings::upload_caps_task(state.clone()));
+    spawn_supervised("upload_caps", REAPER_PERIOD, {
+        let state = state.clone();
+        move || routes::server_settings::upload_caps_task(state.clone())
+    });
 
     // Slow upstream release probe feeding `/version.latest_version`;
     // `CCTUI_UPDATE_CHECK=0` keeps air-gapped deployments quiet.
     if update_check::enabled_from_env() && Task::UpdateProbe.enabled(state.config.features) {
-        tokio::spawn(update_check::task(state.update_check.clone(), state.http_client.clone()));
+        spawn_supervised("update_check", REAPER_PERIOD, {
+            let (check, http) = (state.update_check.clone(), state.http_client.clone());
+            move || update_check::task(check.clone(), http.clone())
+        });
     }
 
     // Statuspage poller behind `GET /provider-status` and the usage payloads;
     // `CCTUI_PROVIDER_STATUS=0` keeps every family on `unknown`.
     if cctui_server_accounts::provider_status::enabled_from_env() {
-        tokio::spawn(cctui_server_accounts::provider_status::task(
-            state.provider_status.clone(),
-            state.http_client.clone(),
-        ));
+        spawn_supervised("provider_status", REAPER_PERIOD, {
+            let (cache, http) = (state.provider_status.clone(), state.http_client.clone());
+            move || cctui_server_accounts::provider_status::task(cache.clone(), http.clone())
+        });
     }
 
     // Warm the reauth gate from the persisted flag so a restart doesn't
@@ -410,26 +422,47 @@ async fn start_background_tasks(state: &AppState) {
 
     cctui_server_sessions::routes::codex_models::warm_cache(state).await;
 
-    if let Some(config) = search_index::BackfillConfig::from_env()
+    if search_index::BackfillConfig::from_env().is_some()
         && Task::SearchBackfill.enabled(state.config.features)
     {
-        tokio::spawn(search_index::task(state.pool.clone(), config));
+        let pool = state.pool.clone();
+        spawn_supervised("search_backfill", REAPER_PERIOD, move || {
+            let pool = pool.clone();
+            async move {
+                if let Some(config) = search_index::BackfillConfig::from_env() {
+                    search_index::task(pool, config).await;
+                }
+            }
+        });
     }
     if let Some(config) = image_blobs::backfill::Config::from_env() {
-        tokio::spawn(image_blobs::backfill::task(state.pool.clone(), config));
+        let pool = state.pool.clone();
+        spawn_supervised("image_blob_backfill", REAPER_PERIOD, move || {
+            image_blobs::backfill::task(pool.clone(), config)
+        });
     }
     if let Some(config) = blob_move::Config::from_env() {
-        tokio::spawn(blob_move::task(state.pool.clone(), config));
+        let pool = state.pool.clone();
+        spawn_supervised("blob_move", REAPER_PERIOD, move || blob_move::task(pool.clone(), config));
     }
-    tokio::spawn(storage_stats::task(state.pool.clone(), state.clone()));
-    tokio::spawn(index_backfill::task(state.pool.clone()));
+    spawn_supervised("storage_stats", REAPER_PERIOD, {
+        let state = state.clone();
+        move || storage_stats::task(state.pool.clone(), state.clone())
+    });
+    spawn_supervised("index_backfill", REAPER_PERIOD, {
+        let pool = state.pool.clone();
+        move || index_backfill::task(pool.clone())
+    });
 
     // Off the startup path: every replica sweeps, and the scan is IO over a
     // shared volume.
     if Task::SkillStoreSweep.enabled(state.config.features) {
-        tokio::spawn({
+        spawn_supervised("skill_store_sweep", REAPER_PERIOD, {
             let (pool, skills) = (state.pool.clone(), state.skills.clone());
-            async move { skill_store::sweep_orphans_or_warn(&pool, &skills).await }
+            move || {
+                let (pool, skills) = (pool.clone(), skills.clone());
+                async move { skill_store::sweep_orphans_or_warn(&pool, &skills).await }
+            }
         });
     }
 
@@ -437,7 +470,10 @@ async fn start_background_tasks(state: &AppState) {
     // its routable IP; the heartbeat task keeps this pod's rows trusted and
     // reaps rows crashed pods left behind.
     if state.presence.ip.is_some() {
-        tokio::spawn(presence::heartbeat_task(state.clone()));
+        spawn_supervised("presence_heartbeat", REAPER_PERIOD, {
+            let state = state.clone();
+            move || presence::heartbeat_task(state.clone())
+        });
     }
 }
 
@@ -931,7 +967,7 @@ impl Task {
 fn spawn_sweeps(state: &AppState) {
     let features = state.config.features;
     if Task::FederationOutbox.enabled(features) {
-        spawn_periodic(CCTUIVERSE_SWEEP_PERIOD, {
+        spawn_periodic("cctuiverse_outbox", CCTUIVERSE_SWEEP_PERIOD, {
             let state = state.clone();
             move || {
                 let state = state.clone();
@@ -939,17 +975,17 @@ fn spawn_sweeps(state: &AppState) {
             }
         });
     }
-    spawn_periodic(REAPER_PERIOD, {
+    spawn_periodic("webhook", REAPER_PERIOD, {
         let state = state.clone();
         move || webhook_sweep(state.clone())
     });
     if Task::Keepalive.enabled(features) {
-        spawn_periodic(REAPER_PERIOD, {
+        spawn_periodic("keepalive", REAPER_PERIOD, {
             let state = state.clone();
             move || keepalive_sweep(state.clone())
         });
     }
-    spawn_periodic(session_viewers::HEARTBEAT, {
+    spawn_periodic("session_viewers", session_viewers::HEARTBEAT, {
         let state = state.clone();
         move || {
             let state = state.clone();
@@ -957,7 +993,7 @@ fn spawn_sweeps(state: &AppState) {
         }
     });
     if Task::PreviewSweep.enabled(features) {
-        spawn_periodic(REAPER_PERIOD, {
+        spawn_periodic("preview", REAPER_PERIOD, {
             let pool = state.pool.clone();
             let tracked = state.presence.ip.is_some();
             move || {
@@ -968,7 +1004,7 @@ fn spawn_sweeps(state: &AppState) {
             }
         });
     }
-    spawn_periodic(REAPER_PERIOD, {
+    spawn_periodic("turn_dedupe", REAPER_PERIOD, {
         let pool = state.pool.clone();
         move || {
             let pool = pool.clone();
@@ -976,7 +1012,7 @@ fn spawn_sweeps(state: &AppState) {
         }
     });
     if Task::PluginSync.enabled(features) {
-        spawn_periodic(PLUGIN_SYNC_PERIOD, {
+        spawn_periodic("plugin_sync", PLUGIN_SYNC_PERIOD, {
             let state = state.clone();
             move || {
                 let state = state.clone();
@@ -1254,22 +1290,6 @@ async fn reaper_sweep(state: &AppState) {
 const REAPER_PERIOD: std::time::Duration = std::time::Duration::from_secs(30);
 const PLUGIN_SYNC_PERIOD: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Runs `job` every `period` on its own task, so a slow pass delays only itself.
-fn spawn_periodic<F, Fut>(period: std::time::Duration, mut job: F) -> tokio::task::JoinHandle<()>
-where
-    F: FnMut() -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = ()> + Send + 'static,
-{
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(period);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            interval.tick().await;
-            job().await;
-        }
-    })
-}
-
 async fn webhook_sweep(state: AppState) {
     webhook::sweep(&state).await;
 }
@@ -1281,55 +1301,67 @@ async fn keepalive_sweep(state: AppState) {
 /// Each sweep runs on its own task so a slow pass delays only itself.
 fn spawn_reaper_sweeps(state: &AppState) {
     let features = state.config.features;
-    spawn_sweep(state, |state| async move { reaper_sweep(&state).await });
+    spawn_sweep(state, "reaper", |state| async move { reaper_sweep(&state).await });
     if Task::LabelIntentSweep.enabled(features) {
-        spawn_sweep(state, |state| async move { spawn_labels::sweep(&state.pool).await });
+        spawn_sweep(state, "label_intents", |state| async move {
+            spawn_labels::sweep(&state.pool).await;
+        });
     }
-    spawn_sweep(state, |state| async move { usage_history::sweep(&state) });
+    spawn_sweep(state, "usage_history", |state| async move { usage_history::sweep(&state) });
     if Task::FollowUp.enabled(features) {
-        spawn_sweep(state, |state| async move { followup::sweep(&state).await });
+        spawn_sweep(state, "followup", |state| async move { followup::sweep(&state).await });
     }
-    spawn_sweep(state, |state| async move {
+    spawn_sweep(state, "spawner_intents", |state| async move {
         cctui_server_dispatch::machine_policy::purge_spawner_intents(&state.pool).await;
     });
-    spawn_sweep(state, |state| async move {
+    spawn_sweep(state, "ephemeral_reaper", |state| async move {
         reap_ephemeral_machines(&state).await;
         reap_ephemeral_keys(&state).await;
     });
-    spawn_sweep(state, |state| async move {
+    spawn_sweep(state, "machine_liveness", |state| async move {
         machine_liveness::sweep(&state).await;
         machine_liveness::sweep_dispatchers(&state).await;
     });
-    spawn_sweep(state, |state| async move {
+    spawn_sweep(state, "dispatch_liveness", |state| async move {
         cctui_server_dispatch::dispatch_liveness::sweep(&state).await;
     });
     if Task::AutoResume.enabled(features) {
-        spawn_sweep(state, |state| async move { auto_resume::sweep(&state).await });
+        spawn_sweep(state, "auto_resume", |state| async move { auto_resume::sweep(&state).await });
     }
     if Task::AutoRedeem.enabled(features) {
-        spawn_sweep(state, |state| async move { auto_redeem::sweep(&state).await });
+        spawn_sweep(state, "auto_redeem", |state| async move { auto_redeem::sweep(&state).await });
     }
-    spawn_sweep(state, |state| async move {
+    spawn_sweep(state, "permission_store", |state| async move {
         state.permission_store.write().await.reap_stale(300); // seconds
     });
     notify::install(&state.pool);
     notify::in_app::install(&state.bus);
-    spawn_sweep(state, |state| async move {
+    spawn_sweep(state, "notify_dispatch", |state| async move {
         notify::dispatcher::sweep(&state.pool, &state.config).await;
     });
-    spawn_sweep(state, |state| async move { notify::retention::sweep(&state.pool).await });
-    spawn_sweep(state, |state| async move { notify::expiry::sweep(&state.pool).await });
-    spawn_sweep(state, |state| async move { inbox::deliver::sweep(&state).await });
-    spawn_sweep(state, |state| async move { inbox::schedule::sweep(&state).await });
+    spawn_sweep(state, "notify_retention", |state| async move {
+        notify::retention::sweep(&state.pool).await;
+    });
+    spawn_sweep(
+        state,
+        "notify_expiry",
+        |state| async move { notify::expiry::sweep(&state.pool).await },
+    );
+    spawn_sweep(state, "inbox_deliver", |state| async move { inbox::deliver::sweep(&state).await });
+    spawn_sweep(
+        state,
+        "inbox_schedule",
+        |state| async move { inbox::schedule::sweep(&state).await },
+    );
 }
 
-fn spawn_sweep<F, Fut>(state: &AppState, job: F)
+fn spawn_sweep<F, Fut>(state: &AppState, name: &'static str, job: F)
 where
     F: Fn(AppState) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
     let state = state.clone();
-    spawn_periodic(REAPER_PERIOD, move || job(state.clone()));
+    spawn_periodic(name, REAPER_PERIOD, move || job(state.clone()));
 }
 
 async fn demote_idle_registered(state: &AppState) {
@@ -1363,7 +1395,8 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    use super::{REAPER_PERIOD, db_ready, serve_until, spawn_periodic};
+    use super::background::spawn_periodic;
+    use super::{REAPER_PERIOD, db_ready, serve_until};
 
     #[test]
     fn init_db_resolves_the_feature_file_like_the_server() {
@@ -1473,10 +1506,10 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_hung_periodic_job_does_not_stall_the_others() {
-        let hung = spawn_periodic(REAPER_PERIOD, std::future::pending::<()>);
+        let hung = spawn_periodic("test_hung", REAPER_PERIOD, std::future::pending::<()>);
         let ticks = Arc::new(AtomicU32::new(0));
         let counter = ticks.clone();
-        let reaper = spawn_periodic(REAPER_PERIOD, move || {
+        let reaper = spawn_periodic("test_reaper", REAPER_PERIOD, move || {
             counter.fetch_add(1, Ordering::SeqCst);
             async {}
         });
@@ -1718,10 +1751,10 @@ mod tests {
             "POST /rooms/{id}/cctuiverse/invites Bearer Human",
             "GET /rooms/{id}/cctuiverse/links Bearer Human",
             "GET /sessions Bearer Authenticated",
-            "POST /sessions/archive Bearer Authenticated",
+            "POST /sessions/archive Bearer Write",
             "POST /sessions/dispatch Bearer Scope(Dispatch)",
             "GET /sessions/dispatchers Bearer Authenticated",
-            "POST /sessions/pin Bearer Authenticated",
+            "POST /sessions/pin Bearer Write",
             "GET /sessions/recent-dirs Bearer Authenticated",
             "POST /sessions/register Bearer Authenticated",
             "GET /sessions/search Bearer Authenticated",
@@ -1731,8 +1764,8 @@ mod tests {
             "GET /sessions/stats/cache-busts Bearer Authenticated",
             "GET /sessions/stats/tokens Bearer Authenticated",
             "GET /sessions/stats/usage Bearer Authenticated",
-            "POST /sessions/unarchive Bearer Authenticated",
-            "POST /sessions/unpin Bearer Authenticated",
+            "POST /sessions/unarchive Bearer Write",
+            "POST /sessions/unpin Bearer Write",
             r#"GET /sessions/{id} Bearer Resource(Session, Read, Path("id"))"#,
             r#"PATCH /sessions/{id} Bearer Resource(Session, Write, Path("id"))"#,
             r#"POST /sessions/{id}/archive Bearer Resource(Session, Write, Path("id"))"#,
@@ -1802,10 +1835,10 @@ mod tests {
             r#"POST /sessions/{id}/user-actions/{aid}/tick Bearer Resource(Session, Write, Path("id"))"#,
             r#"GET /sessions/{id}/voice-notes/{note_id} Bearer Resource(Session, Read, Path("id"))"#,
             "GET /settings Bearer Authenticated",
-            "PUT /settings Bearer Authenticated",
+            "PUT /settings Bearer Write",
             "GET /settings/rescrub Bearer Authenticated",
-            "POST /settings/rescrub Bearer Authenticated",
-            "POST /settings/rescrub/cancel Bearer Authenticated",
+            "POST /settings/rescrub Bearer Write",
+            "POST /settings/rescrub/cancel Bearer Write",
             "GET /skills/index Bearer Authenticated",
             "GET /skills/{name} Bearer Authenticated",
             "PUT /skills/{name} Bearer Authenticated",
@@ -1815,7 +1848,7 @@ mod tests {
             "PATCH /users/{id}/acls Bearer Scope(Admin)",
             "GET /users/{id}/keys Bearer Authenticated",
             "POST /users/{id}/keys Bearer Authenticated",
-            "DELETE /users/{id}/keys/{kid} Bearer Scope(Admin)",
+            "DELETE /users/{id}/keys/{kid} Bearer Authenticated",
             "PATCH /users/{id}/keys/{kid}/acls Bearer Scope(Admin)",
             "POST /users/{id}/tokens Bearer Authenticated",
             "GET /version None Public",

@@ -88,6 +88,9 @@ pub(super) struct AttachSnapshot {
     pub trust_prompt: bool,
     /// The keys that accept that dialog.
     pub trust_keys: super::trust_prompt::Keys,
+    /// The session is past its startup, so the folder-trust dialog cannot
+    /// appear any more and the PTY stream is no longer searched for it.
+    pub trust_disarmed: bool,
     /// When the current/most recent state was recorded.
     pub updated_at: Option<SystemTime>,
 }
@@ -131,6 +134,19 @@ impl AttachManager {
     /// (or recently was) running for it.
     pub(super) fn snapshot(&self, short: &str) -> Option<AttachSnapshot> {
         self.status.lock().ok().and_then(|m| m.get(short).cloned())
+    }
+
+    /// Stop looking for the folder-trust dialog on `short` for as long as it
+    /// stays live, and drop a dialog already seen.
+    pub(super) fn disarm_trust(&self, short: &str) {
+        if let Ok(mut m) = self.status.lock()
+            && let Some(s) = m.get_mut(short)
+            && !s.trust_disarmed
+        {
+            tracing::debug!(%short, "folder-trust detection disarmed");
+            s.trust_disarmed = true;
+            s.trust_prompt = false;
+        }
     }
 
     #[cfg(test)]
@@ -244,12 +260,21 @@ impl AttachTask {
     }
 
     fn note_trust_prompt(&self, detector: &mut TrustPromptDetector, bytes: &[u8]) {
+        let disarmed = self
+            .status
+            .lock()
+            .ok()
+            .is_some_and(|m| m.get(&self.short).is_some_and(|s| s.trust_disarmed));
+        if disarmed {
+            return;
+        }
         let Some(visible) = detector.feed(bytes) else { return };
         tracing::info!(short = %self.short, visible, "folder-trust dialog");
         let keys = detector.accept_keys();
         self.note(|s| {
             s.trust_prompt = visible;
             s.trust_keys = keys;
+            s.trust_disarmed = !visible;
         });
     }
 
@@ -649,6 +674,52 @@ mod tests {
         assert_eq!(status.lock().unwrap()["aaaaaaaa"].trust_keys, [b"\r".as_slice()]);
         task.note_trust_prompt(&mut detector, "─".repeat(200).as_bytes());
         assert!(!status.lock().unwrap()["aaaaaaaa"].trust_prompt);
+    }
+
+    fn trust_task(status: &AttachStatusMap) -> AttachTask {
+        AttachTask {
+            discovery: Discovery::with_base(std::env::temp_dir()),
+            short: "aaaaaaaa".to_owned(),
+            cancel: CancellationToken::new(),
+            status: status.clone(),
+        }
+    }
+
+    #[test]
+    fn recorded_startup_dialog_flags_the_snapshot() {
+        let status = AttachStatusMap::default();
+        let task = trust_task(&status);
+        let mut detector = TrustPromptDetector::default();
+        task.note_trust_prompt(&mut detector, include_bytes!("fixtures/trust_dialog_2.1.345.bin"));
+        let snap = status.lock().unwrap()["aaaaaaaa"].clone();
+        assert!(snap.trust_prompt && !snap.trust_disarmed);
+        assert_eq!(snap.trust_keys, [b"\x1b[B".as_slice(), b"\r"]);
+    }
+
+    #[test]
+    fn spoofed_dialog_after_startup_is_ignored_across_reconnects() {
+        let status = AttachStatusMap::default();
+        let task = trust_task(&status);
+        let mut detector = TrustPromptDetector::default();
+        task.note_trust_prompt(&mut detector, "\u{2500}".repeat(9000).as_bytes());
+        assert!(status.lock().unwrap()["aaaaaaaa"].trust_disarmed);
+
+        let mut reconnected = TrustPromptDetector::default();
+        let spoof = super::super::trust_prompt::spoofed_permission_frame();
+        task.note_trust_prompt(&mut reconnected, &spoof);
+        assert!(!status.lock().unwrap()["aaaaaaaa"].trust_prompt);
+    }
+
+    #[test]
+    fn disarm_trust_drops_a_seen_dialog() {
+        let mgr = AttachManager::new(
+            Discovery::with_base(std::env::temp_dir()),
+            CancellationToken::new(),
+        );
+        mgr.set_trust_prompt("aaaaaaaa", true);
+        mgr.disarm_trust("aaaaaaaa");
+        let snap = mgr.snapshot("aaaaaaaa").unwrap();
+        assert!(snap.trust_disarmed && !snap.trust_prompt);
     }
 
     /// Reconcile spawns one task per live short and cancels tasks whose session

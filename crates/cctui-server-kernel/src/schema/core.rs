@@ -3,12 +3,15 @@ use sha2::{Digest, Sha384};
 use sqlx::{Connection, PgConnection, PgPool};
 
 use super::{
-    LEGACY_BASELINE, Migration, MigrationConnection, Origin, TRACKING, incompatible,
+    Compat, LEGACY_BASELINE, Migration, MigrationConnection, Origin, TRACKING, incompatible,
     install_package, installed, migration_connection, origin, record,
 };
 
 /// Immutable execution baseline corresponding to legacy schema 191.
 pub const BOOTSTRAP: &str = include_str!("../../schema/core/0001_execution.sql");
+/// Verdicts for the migrations below that drop, rename or tighten; any other is
+/// [`Compat::Additive`]. Declare each new one that does: see [`Compat`].
+pub const COMPAT: &[(i64, Compat)] = &[(11, Compat::Additive)];
 pub const MIGRATIONS: &[Migration] = &[
     Migration { version: 1, name: "execution", sql: BOOTSTRAP },
     Migration {

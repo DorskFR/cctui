@@ -36,7 +36,7 @@ impl fmt::Debug for S3Config {
             .field("endpoint", &self.endpoint)
             .field("bucket", &self.bucket)
             .field("region", &self.region)
-            .field("access_key_id", &self.access_key_id)
+            .field("access_key_id", &"<redacted>")
             .field("prefix", &self.prefix)
             .finish_non_exhaustive()
     }
@@ -108,7 +108,13 @@ impl BlobStore {
         match self {
             Self::Postgres => "postgres".to_owned(),
             Self::File(root) => format!("file {}", root.display()),
-            Self::S3 { client, prefix } => format!("s3 {client:?} prefix {prefix:?}"),
+            Self::S3 { client, prefix } => {
+                format!(
+                    "s3 origin {} bucket {} prefix {prefix:?}",
+                    client.origin(),
+                    client.bucket()
+                )
+            }
         }
     }
 
@@ -337,10 +343,26 @@ mod tests {
             }
         );
         assert!(!format!("{s3:?}").contains("s3-secret"));
+        assert!(!format!("{s3:?}").contains("AKID"));
         let mut vars = S3_VARS.to_vec();
         vars.extend([("CCTUI_BLOB_S3_REGION", "eu-west-3"), ("CCTUI_BLOB_S3_PREFIX", "blobs/")]);
         let Config::S3(s3) = lookup(&vars).unwrap() else { panic!("expected s3") };
         assert_eq!((s3.region.as_str(), s3.prefix.as_str()), ("eu-west-3", "blobs/"));
+    }
+
+    #[test]
+    fn blob_store_debug_redacts_the_key_id() {
+        cctui_server_kernel::client::install_crypto_provider();
+        let store = BlobStore::from_config(lookup(&S3_VARS).unwrap()).unwrap();
+        let described = store.describe();
+        assert_eq!(
+            described,
+            "s3 origin http://versitygw.storage.svc:7070 bucket cctui-1 prefix \"\""
+        );
+        for shown in [described, format!("{store:?}")] {
+            assert!(!shown.contains("AKID"), "{shown}");
+            assert!(!shown.contains("s3-secret"), "{shown}");
+        }
     }
 
     #[test]

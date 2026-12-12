@@ -19,8 +19,7 @@ on:
         default: false
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 # mlugg/setup-zig still ships as a node20 action; opt into the node24 runtime
 # now so we don't emit the deprecation warning (GitHub forces node24 from
@@ -63,6 +62,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: ${{ inputs.candidate && github.sha || inputs.tag || github.ref }}
 
       - name: Resolve release commit
@@ -115,6 +115,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: ${{ needs.meta.outputs.sha }}
           sparse-checkout: scripts
 
@@ -136,6 +137,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: ${{ needs.meta.outputs.sha }}
           sparse-checkout: scripts
 
@@ -197,6 +199,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: ${{ needs.meta.outputs.sha }}
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
@@ -237,6 +240,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: ${{ needs.meta.outputs.sha }}
 
       - name: Install Rust toolchain
@@ -310,6 +314,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: ${{ needs.meta.outputs.sha }}
 
       - name: Install Rust toolchain
@@ -361,6 +366,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: ${{ needs.meta.outputs.sha }}
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
@@ -388,9 +394,12 @@ jobs:
     needs: [meta, ci-green, plugin-catalog, ci-bins, build, build-darwin]
     if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && needs.ci-green.result == 'success' }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: ${{ needs.meta.outputs.sha }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         if: needs.meta.outputs.rust == 'true'
@@ -487,9 +496,13 @@ jobs:
     needs: [meta]
     if: fromJSON(needs.meta.outputs.modes)['cctui-ui'] != 'retag'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: ${{ needs.meta.outputs.sha }}
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       - name: Log in to ghcr
@@ -529,6 +542,9 @@ jobs:
     needs: [meta, ci-bins, build, build-server]
     if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && needs.meta.result == 'success' }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     env:
       MODE: ${{ fromJSON(needs.meta.outputs.modes)[matrix.image] }}
       IMAGE: ghcr.io/dorskfr/${{ matrix.image }}
@@ -552,6 +568,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: env.MODE != 'retag'
         with:
+          persist-credentials: false
           ref: ${{ needs.meta.outputs.sha }}
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -639,6 +656,10 @@ jobs:
   # No secrets and a read-only token: trivy is third-party code. Its hash is
   # pinned here, taken once from a checksums.txt whose sigstore bundle was
   # verified; never fetch checksums at run time.
+  # A carried image is scanned too, by the digest images-push then tags. The
+  # distroless images gate on every finding; the worker's Debian base on fixable
+  # HIGH and CRITICAL ones. Exceptions go in .trivyignore with a reason and an
+  # `exp:` date.
   images-scan:
     name: scan ${{ matrix.image }}
     needs: [meta, image-ui, images]
@@ -654,35 +675,83 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: [cctui, cctui-dispatcher-kube, cctui-orchestrator, cctui-ui]
+        include:
+          - image: cctui
+          - image: cctui-worker
+            policy: --severity HIGH,CRITICAL --ignore-unfixed
+          - image: cctui-dispatcher-kube
+          - image: cctui-orchestrator
+          - image: cctui-ui
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.meta.outputs.sha }}
+          sparse-checkout: .trivyignore
+          sparse-checkout-cone-mode: false
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         if: env.MODE != 'retag'
         with:
           name: digest-${{ matrix.image }}
           path: digest
 
+      - name: Resolve the digest to scan and publish
+        env:
+          NAME: ${{ matrix.image }}
+          PREV_VERSION: ${{ needs.meta.outputs.prev_version }}
+        run: |
+          if [ "$MODE" = retag ]; then
+            [ -n "$PREV_VERSION" ] || { echo "no previous release to carry $IMAGE from" >&2; exit 1; }
+            digest="$(docker buildx imagetools inspect "$IMAGE:$PREV_VERSION" --format '{{.Manifest.Digest}}')"
+          else
+            digest="$(cat "digest/$NAME")"
+          fi
+          case "$digest" in sha256:*) ;; *) echo "no digest for $IMAGE: '$digest'" >&2; exit 1 ;; esac
+          mkdir -p scanned && echo "$digest" > "scanned/$NAME"
+          echo "scanning $IMAGE@$digest ($MODE)"
+
       - name: Install trivy
-        if: env.MODE != 'retag'
         run: |
           cd "$RUNNER_TEMP"
           tarball="trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
-          curl -sSfLO "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/$tarball"
+          curl -sSfLO --retry 3 "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/$tarball"
           echo "$TRIVY_SHA256  $tarball" | sha256sum -c -
           tar -xzf "$tarball" trivy
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
 
-      - name: Gate on zero vulnerabilities
-        if: env.MODE != 'retag'
-        run: trivy image --scanners vuln --exit-code 1 --format table "$IMAGE@$(cat "digest/${{ matrix.image }}")"
+      # trivy falls back from mirror.gcr.io to ghcr.io on its own; retry for rate limits.
+      - name: Fetch the vulnerability database
+        run: |
+          for attempt in 1 2 3 4; do
+            trivy image --download-db-only && exit 0
+            [ "$attempt" -lt 4 ] && sleep $((attempt * 30))
+          done
+          exit 1
+
+      - name: Gate on vulnerabilities
+        env:
+          NAME: ${{ matrix.image }}
+          POLICY: ${{ matrix.policy }}
+        run: |
+          read -ra flags <<<"$POLICY"
+          trivy image --skip-db-update --scanners vuln --ignorefile .trivyignore "${flags[@]}" \
+            --exit-code 1 --format table "$IMAGE@$(cat "scanned/$NAME")"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: scanned-${{ matrix.image }}
+          retention-days: 1
+          path: scanned/
 
   images-push:
     name: push ${{ matrix.image }}
     needs: [meta, ci-green, plugin-catalog, image-ui, images, images-scan]
     if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && needs.ci-green.result == 'success' }}
     runs-on: ubuntu-latest
+    permissions:
+      packages: write
     env:
-      MODE: ${{ fromJSON(needs.meta.outputs.modes)[matrix.image] }}
       IMAGE: ghcr.io/dorskfr/${{ matrix.image }}
     strategy:
       fail-fast: false
@@ -690,10 +759,9 @@ jobs:
         image: [cctui, cctui-worker, cctui-dispatcher-kube, cctui-orchestrator, cctui-ui]
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        if: env.MODE != 'retag'
         with:
-          name: digest-${{ matrix.image }}
-          path: digest
+          name: scanned-${{ matrix.image }}
+          path: scanned
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
@@ -706,17 +774,12 @@ jobs:
 
       - name: Tag
         env:
+          NAME: ${{ matrix.image }}
           VERSION: ${{ needs.meta.outputs.version }}
-          PREV_VERSION: ${{ needs.meta.outputs.prev_version }}
           FLOATING: ${{ needs.meta.outputs.floating_tag }}
           MINOR: ${{ needs.meta.outputs.minor_tag }}
         run: |
-          if [ "$MODE" = retag ]; then
-            [ -n "$PREV_VERSION" ] || { echo "no previous release to carry $IMAGE from" >&2; exit 1; }
-            src="$IMAGE:$PREV_VERSION"
-          else
-            src="$IMAGE@$(cat "digest/${{ matrix.image }}")"
-          fi
+          src="$IMAGE@$(cat "scanned/$NAME")"
           args=()
           for t in "$VERSION" "$FLOATING" "$MINOR"; do
             [ -n "$t" ] && args+=(--tag "$IMAGE:$t")

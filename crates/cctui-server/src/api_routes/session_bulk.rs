@@ -4,20 +4,19 @@ use crate::authz::Routes;
 use axum::http::Method;
 use axum::routing::post;
 use cctui_server_kernel::authz::Authn;
-use cctui_server_kernel::authz::Authz::Authenticated;
+use cctui_server_kernel::authz::Authz::Write;
 
 pub(super) fn register(r: Routes) -> Routes {
     r
         // Batch session mutations: owner-filtered in the handler
-        // (`filter_owned_ids`), so any authenticated principal is allowed and
-        // only their own ids are acted on.
+        // (`filter_owned_ids`), so only the caller's own ids are acted on.
         .add(
             &[Method::POST],
             "/sessions/archive",
             "Archive a batch of sessions by id.",
             post(cctui_server_sessions::routes::sessions::archive_sessions::<crate::state::AppState>),
             Authn::Bearer,
-            Authenticated,
+            Write,
         )
         .add(
             &[Method::POST],
@@ -25,7 +24,7 @@ pub(super) fn register(r: Routes) -> Routes {
             "Unarchive a batch of sessions by id.",
             post(cctui_server_sessions::routes::sessions::unarchive_sessions::<crate::state::AppState>),
             Authn::Bearer,
-            Authenticated,
+            Write,
         )
         .add(
             &[Method::POST],
@@ -33,7 +32,7 @@ pub(super) fn register(r: Routes) -> Routes {
             "Pin a batch of sessions by id.",
             post(cctui_server_sessions::routes::sessions::pin_sessions::<crate::state::AppState>),
             Authn::Bearer,
-            Authenticated,
+            Write,
         )
         .add(
             &[Method::POST],
@@ -41,6 +40,6 @@ pub(super) fn register(r: Routes) -> Routes {
             "Unpin a batch of sessions by id.",
             post(cctui_server_sessions::routes::sessions::unpin_sessions::<crate::state::AppState>),
             Authn::Bearer,
-            Authenticated,
+            Write,
         )
 }

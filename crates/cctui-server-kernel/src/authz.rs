@@ -93,8 +93,11 @@ pub type AuthzFn = fn(&AuthContext, Option<&str>) -> Result<(), StatusCode>;
 #[allow(dead_code)]
 pub enum Authz {
     Public,
-    /// Any valid principal. Self-scoped list/filter endpoints keep their SQL filter.
+    /// Any principal holding `read`. Self-scoped list/filter endpoints keep their SQL filter.
     Authenticated,
+    /// [`Authz::Authenticated`] plus a write-class scope ([`WRITE_SCOPES`]): a
+    /// self-scoped endpoint that changes the caller's sessions or settings.
+    Write,
     /// A human principal: a user or admin token with `Read`, never a machine,
     /// dispatcher, worker or plugin key.
     Human,
@@ -110,6 +113,7 @@ impl std::fmt::Debug for Authz {
         match self {
             Self::Public => write!(f, "Public"),
             Self::Authenticated => write!(f, "Authenticated"),
+            Self::Write => write!(f, "Write"),
             Self::Human => write!(f, "Human"),
             Self::Scope(s) => write!(f, "Scope({s:?})"),
             Self::Resource(k, a, i) => write!(f, "Resource({k:?}, {a:?}, {i:?})"),
@@ -118,27 +122,53 @@ impl std::fmt::Debug for Authz {
     }
 }
 
+/// The scopes that let a principal message, kill, fork or reconfigure a
+/// session, or edit settings.
+///
+/// Both already confer making an agent run: `spawn` starts sessions,
+/// `dispatch` routes work into them.
+pub const WRITE_SCOPES: [Scope; 2] = [Scope::Spawn, Scope::Dispatch];
+
+/// Whether `ctx` may read what it owns. `admin` implies every capability.
+#[must_use]
+pub fn can_read(ctx: &AuthContext) -> bool {
+    ctx.is_admin() || ctx.has(Scope::Read)
+}
+
+/// Whether `ctx` holds a [`WRITE_SCOPES`] member. `admin` implies every capability.
+#[must_use]
+pub fn can_write(ctx: &AuthContext) -> bool {
+    ctx.is_admin() || WRITE_SCOPES.iter().any(|s| ctx.has(*s))
+}
+
 impl Authz {
-    /// Evaluate this policy. The resource id is pre-resolved by the caller so
-    /// this future borrows nothing from the (non-`Send`) request body.
+    /// The scope half of this policy, before any ownership lookup.
+    #[must_use]
+    pub fn permits_scopes(&self, ctx: &AuthContext, kind: &KeyKind) -> bool {
+        match self {
+            Self::Public | Self::Custom(_) => true,
+            Self::Authenticated => can_read(ctx),
+            Self::Write => can_read(ctx) && can_write(ctx),
+            Self::Human => crate::auth::human_reader(ctx, kind),
+            Self::Scope(s) => ctx.has(*s),
+            Self::Resource(resource, action, _) => {
+                can_read(ctx) && role_permits(ctx, *resource, *action)
+            }
+        }
+    }
+
+    /// The object half only: the caller has checked [`Self::permits_scopes`].
+    /// The id is pre-resolved so this future borrows nothing from the request body.
     async fn enforce(
         &self,
         ctx: &AuthContext,
-        kind: &KeyKind,
         id: Option<String>,
         pool: Option<&PgPool>,
     ) -> Result<(), StatusCode> {
         match self {
-            // `/health` is the only genuinely public route and lives outside this layer.
-            Self::Public | Self::Authenticated => Ok(()),
-            Self::Human => {
-                if crate::auth::human_reader(ctx, kind) {
-                    Ok(())
-                } else {
-                    Err(StatusCode::FORBIDDEN)
-                }
+            Self::Public | Self::Authenticated | Self::Write | Self::Human | Self::Scope(_) => {
+                Ok(())
             }
-            Self::Scope(s) => ctx.requires(*s),
             Self::Resource(kind, action, _id_from) => {
                 // The caller supplies the pool for every `Resource` policy; its
                 // absence is a wiring bug, not a client error.
@@ -156,18 +186,19 @@ impl Authz {
         }
     }
 
-    /// The minimum [`Scope`] advertised in `OpenAPI`/`llms.txt`: `s` for
-    /// `Scope(s)`, otherwise `Read` (per-object routes additionally require
-    /// ownership).
     #[must_use]
     pub const fn human_only(&self) -> bool {
         matches!(self, Self::Human)
     }
 
+    /// The minimum [`Scope`] advertised in `OpenAPI`/`llms.txt`: `s` for
+    /// `Scope(s)`, `spawn` (or `dispatch`) for a write, otherwise `read`.
+    /// Per-object routes additionally require ownership.
     #[must_use]
     pub const fn doc_scope(&self) -> Scope {
         match self {
             Self::Scope(s) => *s,
+            Self::Write | Self::Resource(_, Action::Write | Action::Admin, _) => Scope::Spawn,
             _ => Scope::Read,
         }
     }
@@ -182,11 +213,17 @@ async fn resolve_id(req: &mut Request, id_from: IdFrom) -> Option<String> {
     raw.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string())
 }
 
-/// RBAC capability gate, the first step of an [`Authz::Resource`] evaluation.
-/// Permits every authenticated principal; a role → `(ResourceKind, Action)`
-/// table belongs here. Returning `false` makes the guard deny with `403`.
-const fn role_permits(_ctx: &AuthContext, _kind: ResourceKind, _action: Action) -> bool {
-    true
+/// RBAC capability gate, the first step of every per-object decision, route
+/// guard and in-handler gate alike. Returning `false` denies with `403`.
+///
+/// Writes need a [`WRITE_SCOPES`] member. Reads pass here: `read` is required by
+/// the route policy, and every in-handler read gate sits behind such a route or
+/// a socket that checks it.
+fn role_permits(ctx: &AuthContext, _kind: ResourceKind, action: Action) -> bool {
+    match action {
+        Action::Read => true,
+        Action::Write | Action::Admin => can_write(ctx),
+    }
 }
 
 /// The outcome of a per-object authorization decision; the guard maps it to
@@ -537,6 +574,10 @@ async fn enforce_route(
     let kind =
         request.extensions().get::<KeyKind>().cloned().unwrap_or_else(|| KeyKind::inferred(&ctx));
 
+    if !policy.permits_scopes(&ctx, &kind) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
     let id = match policy.id_from() {
         Some(id_from) => resolve_id(&mut request, id_from).await,
         None => None,
@@ -553,15 +594,15 @@ async fn enforce_route(
         _ => None,
     };
 
-    policy.enforce(&ctx, &kind, id, pool.as_ref()).await?;
+    policy.enforce(&ctx, id, pool.as_ref()).await?;
     Ok(next.run(request).await)
 }
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support {
     use super::{
-        Arc, AuthContext, Authz, Next, Request, Router, Scope, StatusCode, Uuid, enforce_route,
-        middleware,
+        Arc, AuthContext, Authz, KeyKind, Next, Request, Router, Scope, StatusCode, Uuid,
+        enforce_route, middleware,
     };
 
     #[must_use]
@@ -601,6 +642,42 @@ pub mod test_support {
             })),
             None => app,
         }
+    }
+
+    /// A one-route router at `path`, so `{id}` resolves, carrying the key kind
+    /// and the [`crate::auth::AuthConfig`] a `Resource` policy reads its pool from.
+    pub fn route_app(
+        path: &str,
+        policy: Authz,
+        ctx: AuthContext,
+        kind: KeyKind,
+        cfg: crate::auth::AuthConfig,
+    ) -> Router {
+        let ok = || async { "ok" };
+        let route = axum::routing::get(ok)
+            .post(ok)
+            .put(ok)
+            .patch(ok)
+            .delete(ok)
+            .route_layer(middleware::from_fn_with_state(Arc::new(policy), enforce_route));
+        Router::new().route(path, route).layer(middleware::from_fn(
+            move |mut req: Request, next: Next| {
+                let (ctx, kind, cfg) = (ctx.clone(), kind.clone(), cfg.clone());
+                async move {
+                    req.extensions_mut().insert(ctx);
+                    req.extensions_mut().insert(kind);
+                    req.extensions_mut().insert(cfg);
+                    next.run(req).await
+                }
+            },
+        ))
+    }
+
+    pub async fn call(app: Router, method: &str, uri: &str) -> StatusCode {
+        use axum::body::Body;
+        use tower::ServiceExt;
+        let request = Request::builder().method(method).uri(uri).body(Body::empty()).unwrap();
+        app.oneshot(request).await.unwrap().status()
     }
 
     pub async fn status_of(app: Router, uri: &str) -> StatusCode {
@@ -732,7 +809,8 @@ mod tests {
     async fn resource_guard_user_kind_full_matrix() {
         let pool = sqlx::PgPool::connect_lazy("postgres://invalid").unwrap();
         let uid = Uuid::new_v4();
-        let me = user(uid);
+        let mut me = user(uid);
+        me.scopes.insert(Scope::Spawn);
         assert!(
             authorize_resource(
                 ResourceKind::User,
@@ -762,7 +840,10 @@ mod tests {
             !(kind == ResourceKind::Account && action == Action::Write)
         }
 
-        assert!(role_permits(&user(Uuid::new_v4()), ResourceKind::Account, Action::Write));
+        let mut writer = user(Uuid::new_v4());
+        assert!(!role_permits(&writer, ResourceKind::Account, Action::Write));
+        writer.scopes.insert(Scope::Spawn);
+        assert!(role_permits(&writer, ResourceKind::Account, Action::Write));
 
         let pool = sqlx::PgPool::connect_lazy("postgres://invalid").unwrap();
         let me = user(Uuid::new_v4());
@@ -995,6 +1076,64 @@ mod tests {
                 "authz SHARE_TYPE {st:?} must be a shares CRUD/table shareable type"
             );
         }
+    }
+
+    fn holding(scopes: &[Scope]) -> AuthContext {
+        let mut ctx = user(Uuid::new_v4());
+        ctx.scopes = scopes.iter().copied().collect();
+        ctx
+    }
+
+    #[test]
+    fn reads_need_read_and_writes_need_a_write_class_scope() {
+        let read = Authz::Resource(ResourceKind::Session, Action::Read, IdFrom::Path("id"));
+        let write = Authz::Resource(ResourceKind::Session, Action::Write, IdFrom::Path("id"));
+        let kind = KeyKind::Human;
+        for (scopes, reads, writes) in [
+            (&[][..], false, false),
+            (&[Scope::Enroll], false, false),
+            (&[Scope::Spawn], false, false),
+            (&[Scope::Read], true, false),
+            (&[Scope::Read, Scope::Enroll], true, false),
+            (&[Scope::Read, Scope::Spawn], true, true),
+            (&[Scope::Read, Scope::Dispatch], true, true),
+            (&[Scope::Admin], true, true),
+        ] {
+            let ctx = holding(scopes);
+            assert_eq!(Authz::Authenticated.permits_scopes(&ctx, &kind), reads, "{scopes:?}");
+            assert_eq!(read.permits_scopes(&ctx, &kind), reads, "{scopes:?}");
+            assert_eq!(write.permits_scopes(&ctx, &kind), writes, "{scopes:?}");
+            assert_eq!(Authz::Write.permits_scopes(&ctx, &kind), writes, "{scopes:?}");
+        }
+        let enroll = holding(&[Scope::Enroll]);
+        assert!(
+            Authz::Scope(Scope::Enroll).permits_scopes(&enroll, &kind),
+            "a named scope suffices"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_scope_denial_never_reaches_the_pool() {
+        let write = Authz::Resource(ResourceKind::Session, Action::Write, IdFrom::Path("id"));
+        let app = one_route_app(write, Some(user(Uuid::new_v4())));
+        assert_eq!(status_of(app, "/r").await, StatusCode::FORBIDDEN);
+
+        let pool = crate::test_support::unreachable_pool();
+        assert_eq!(
+            authorize_session_write(&user(Uuid::new_v4()), "s-1", &pool).await,
+            Err(StatusCode::FORBIDDEN),
+            "an in-handler write gate refuses a read-only key before any lookup"
+        );
+    }
+
+    #[test]
+    fn write_policies_document_spawn() {
+        let write = Authz::Resource(ResourceKind::Session, Action::Write, IdFrom::Path("id"));
+        let read = Authz::Resource(ResourceKind::Session, Action::Read, IdFrom::Path("id"));
+        assert_eq!(write.doc_scope(), Scope::Spawn);
+        assert_eq!(Authz::Write.doc_scope(), Scope::Spawn);
+        assert_eq!(read.doc_scope(), Scope::Read);
+        assert_eq!(Authz::Authenticated.doc_scope(), Scope::Read);
     }
 
     #[tokio::test]

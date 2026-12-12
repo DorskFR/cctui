@@ -1,0 +1,3 @@
+# Read by the release images-scan gate at the release commit.
+# One ID per line, each with a comment giving the reason, and an expiry:
+#   CVE-YYYY-NNNNN exp:YYYY-MM-DD

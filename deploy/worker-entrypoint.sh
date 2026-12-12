@@ -628,21 +628,32 @@ install_transparent_rules() {
         log "iptables: DNS to $_dns:53 -> $_rdns:53"
     fi
 
-    # Operator-plane direct exemptions: comma-separated host:port, resolved to
-    # IPv4 (getent ahostsv4: dual-stack hosts return AAAA first) and RETURNed.
+    # Operator-plane direct exemptions: comma-separated host[:port], resolved
+    # to IPv4 (getent ahostsv4: dual-stack hosts return AAAA first) and
+    # RETURNed; an entry without a port exempts every port.
     if [ -n "${WORKER_NET_EXEMPT:-}" ]; then
         _OLDIFS=$IFS; IFS=,
         for _e in $WORKER_NET_EXEMPT; do
             IFS=$_OLDIFS
-            _h=$(printf '%s' "$_e" | sed 's,:.*$,,')
+            _e=$(printf '%s' "$_e" | tr -d '[:space:]')
+            _h=${_e%%:*}
+            _port=""
+            case $_e in *:*) _port=${_e#*:} ;; esac
             [ -n "$_h" ] || continue
+            case $_port in
+                '') ;;
+                *[!0-9]* | 0*) _port=bad ;;
+                *) [ "$_port" -le 65535 ] || _port=bad ;;
+            esac
             _ip=$(getent ahostsv4 "$_h" 2>/dev/null | awk '{print $1; exit}' || true)
-            if [ -n "$_ip" ]; then
+            if [ "$_port" = bad ]; then
+                log "WARNING: WORKER_NET_EXEMPT entry $_e has no valid port; not exempted"
+            elif [ -n "$_ip" ]; then
                 # One unreachable exempt host must not abort the setup (set -e).
-                if iptables -t nat -A OUTPUT -d "$_ip" -j RETURN 2>/dev/null; then
-                    log "iptables: RETURN exempt $_h ($_ip)"
+                if iptables -t nat -A OUTPUT ${_port:+-p tcp} -d "$_ip" ${_port:+--dport "$_port"} -j RETURN 2>/dev/null; then
+                    log "iptables: RETURN exempt $_h ($_ip${_port:+:$_port})"
                 else
-                    log "WARNING: iptables exempt rule failed for $_h ($_ip)"
+                    log "WARNING: iptables exempt rule failed for $_h ($_ip${_port:+:$_port})"
                 fi
             else
                 log "WARNING: could not resolve WORKER_NET_EXEMPT host $_h"

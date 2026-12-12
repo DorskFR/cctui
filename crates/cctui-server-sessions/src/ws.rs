@@ -44,6 +44,16 @@ pub async fn ws_owns_session<S: SessionsContext>(
     owner == Some(ctx.user_id)
 }
 
+/// The socket counterpart of a `Resource(Session, Write)` route: answering or
+/// messaging a session drives its agent, which `read` alone must not allow.
+async fn ws_drives_session<S: SessionsContext>(
+    state: &S,
+    ctx: &AuthContext,
+    session_id: &str,
+) -> bool {
+    crate::authz::can_write(ctx) && ws_owns_session(state, ctx, session_id).await
+}
+
 // --- TUI WebSocket ---
 
 /// A JSON-encoded [`ServerEvent`] queued on one socket's outbound channel.
@@ -575,8 +585,8 @@ async fn on_message<S: SessionsContext>(
     else {
         return;
     };
-    if !ws_owns_session(state, ctx, &session_id).await {
-        tracing::debug!(session_id = %session_id, user_id = %ctx.user_id, "tui_ws: message denied (not owner)");
+    if !ws_drives_session(state, ctx, &session_id).await {
+        tracing::debug!(session_id = %session_id, user_id = %ctx.user_id, "tui_ws: message denied (not owner or no write scope)");
         // Ack the failure when the client opted in, so it doesn't
         // hang waiting on a delivery state for a denied send.
         if let Some(client_msg_id) = client_msg_id {
@@ -641,8 +651,8 @@ async fn on_permission_response<S: SessionsContext>(
     else {
         return;
     };
-    if !ws_owns_session(state, ctx, &session_id).await {
-        tracing::debug!(session_id = %session_id, user_id = %ctx.user_id, "tui_ws: permission-response denied (not owner)");
+    if !ws_drives_session(state, ctx, &session_id).await {
+        tracing::debug!(session_id = %session_id, user_id = %ctx.user_id, "tui_ws: permission-response denied (not owner or no write scope)");
         return;
     }
     tracing::info!(

@@ -215,13 +215,22 @@ fn gate_admission(require: Option<&str>, rules: Option<&str>) -> anyhow::Result<
     gates.with_rules(&json).map_err(|e| anyhow::anyhow!("{path}: {e}"))
 }
 
+fn log_filter(rust_log: Option<&str>) -> tracing_subscriber::EnvFilter {
+    rust_log
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .and_then(|d| tracing_subscriber::EnvFilter::try_new(d).ok())
+        .unwrap_or_else(|| tracing_subscriber::EnvFilter::new("info"))
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     rustls::crypto::ring::default_provider()
         .install_default()
         .map_err(|_| anyhow::anyhow!("rustls crypto provider already installed"))?;
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_env_filter(log_filter(std::env::var("RUST_LOG").ok().as_deref()))
+        .with_writer(std::io::stdout)
         .init();
 
     let sidecar_image =
@@ -283,6 +292,27 @@ mod tests {
         ) -> anyhow::Result<Option<WorkerProfileSpec>> {
             Ok(None)
         }
+    }
+
+    fn info_and_warn_enabled(rust_log: Option<&str>) -> (bool, bool) {
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(log_filter(rust_log))
+            .with_writer(std::io::sink)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            (
+                tracing::enabled!(target: "cctui_orchestrator", tracing::Level::INFO),
+                tracing::enabled!(target: "cctui_orchestrator", tracing::Level::WARN),
+            )
+        })
+    }
+
+    #[test]
+    fn orchestrator_logs_at_info_by_default_and_rust_log_overrides() {
+        assert_eq!(info_and_warn_enabled(None), (true, true));
+        assert_eq!(info_and_warn_enabled(Some("  ")), (true, true), "blank means unset");
+        assert_eq!(info_and_warn_enabled(Some("warn")), (false, true));
+        assert_eq!(info_and_warn_enabled(Some("error")), (false, false));
     }
 
     fn test_state() -> Arc<AppState> {

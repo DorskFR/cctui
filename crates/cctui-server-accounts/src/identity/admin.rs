@@ -1,6 +1,6 @@
 //! Admin-only CRUD for users and machines.
 //!
-//! All handlers require `TokenRole::Admin` (bootstrap env token).
+//! Admin handlers require the `admin` scope on a person's credential.
 //! Keys are returned in plaintext exactly once — on create or rotate —
 //! and stored only as `sha256(token)`.
 
@@ -26,13 +26,30 @@ fn forbid_or(ctx: &AuthContext) -> Result<(), AppError> {
     ctx.requires(Scope::Admin).map_err(|s| AppError::new(s, "admin token required"))
 }
 
+/// The admin scope, held by a person.
+///
+/// These handlers hand out credentials, so a machine or dispatcher key never
+/// reaches them.
+async fn human_admin(pool: &sqlx::PgPool, ctx: &AuthContext) -> Result<(), AppError> {
+    forbid_or(ctx)?;
+    require_human(pool, ctx).await
+}
+
+async fn require_human(pool: &sqlx::PgPool, ctx: &AuthContext) -> Result<(), AppError> {
+    if cctui_server_kernel::auth::is_human_credential(pool, ctx).await? {
+        Ok(())
+    } else {
+        Err(AppError::new(StatusCode::FORBIDDEN, "a user credential is required"))
+    }
+}
+
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "create_user", user_id = %ctx.user_id))]
 pub async fn create_user<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
     Json(req): Json<CreateUserRequest>,
 ) -> Result<Json<CreateUserResponse>, AppError> {
-    forbid_or(&ctx)?;
+    human_admin(state.pool(), &ctx).await?;
     if req.name.trim().is_empty() {
         return Err(AppError::new(StatusCode::BAD_REQUEST, "name required"));
     }
@@ -87,7 +104,7 @@ pub async fn list_users<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
 ) -> Result<Json<Vec<UserRow>>, AppError> {
-    forbid_or(&ctx)?;
+    human_admin(state.pool(), &ctx).await?;
     let rows: Vec<UserRow> = sqlx::query_as(
         "SELECT u.id, u.name, u.created_at, u.revoked_at, u.disabled_at, u.can_dispatch, \
          (SELECT max(k.last_used_at) FROM auth_keys k WHERE k.user_id = u.id) AS last_seen_at \
@@ -104,7 +121,7 @@ pub async fn revoke_user<S: IdentityContext>(
     Extension(ctx): Extension<AuthContext>,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, AppError> {
-    forbid_or(&ctx)?;
+    human_admin(state.pool(), &ctx).await?;
     let res =
         sqlx::query("UPDATE users SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL")
             .bind(id)
@@ -125,7 +142,7 @@ pub async fn rotate_user<S: IdentityContext>(
     Extension(ctx): Extension<AuthContext>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<RotateResponse>, AppError> {
-    forbid_or(&ctx)?;
+    human_admin(state.pool(), &ctx).await?;
     let token = rotate_primary_key(state.pool(), id).await?;
     state.auth_config().purge_all();
     tracing::info!(user_id = %id, "user key rotated");
@@ -153,12 +170,7 @@ async fn rotate_primary_key(pool: &sqlx::PgPool, id: Uuid) -> Result<String, App
     let ceiling = cctui_server_kernel::store::acls::user_ceiling(pool, id).await?;
 
     let mut tx = pool.begin().await?;
-    sqlx::query(
-        "UPDATE auth_keys SET revoked_at = now() WHERE key_hash = $1 AND revoked_at IS NULL",
-    )
-    .bind(&old_hash)
-    .execute(&mut *tx)
-    .await?;
+    crate::identity::me::retire_hash(&mut tx, &old_hash).await?;
     sqlx::query("UPDATE users SET key_hash = $1 WHERE id = $2")
         .bind(&hash)
         .bind(id)
@@ -190,7 +202,7 @@ pub async fn list_user_machines<S: IdentityContext>(
     Extension(ctx): Extension<AuthContext>,
     Path(user_id): Path<Uuid>,
 ) -> Result<Json<Vec<MachineRow>>, AppError> {
-    forbid_or(&ctx)?;
+    human_admin(state.pool(), &ctx).await?;
     let mut rows: Vec<MachineRow> = sqlx::query_as(
         "SELECT id, user_id, name, display_name, first_seen_at, last_seen_at, revoked_at, kind, \
                 hue, key_preview \
@@ -219,7 +231,7 @@ pub async fn delete_machine<S: IdentityContext>(
     Extension(ctx): Extension<AuthContext>,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, AppError> {
-    forbid_or(&ctx)?;
+    human_admin(state.pool(), &ctx).await?;
     let res = sqlx::query(
         "UPDATE machines SET deleted_at = now() \
          WHERE id = $1 AND revoked_at IS NOT NULL AND deleted_at IS NULL",
@@ -249,7 +261,7 @@ pub async fn revoke_machine<S: IdentityContext>(
     Extension(ctx): Extension<AuthContext>,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, AppError> {
-    forbid_or(&ctx)?;
+    human_admin(state.pool(), &ctx).await?;
     let old_hash: Option<(String,)> =
         sqlx::query_as("SELECT key_hash FROM machines WHERE id = $1 AND revoked_at IS NULL")
             .bind(id)
@@ -258,18 +270,19 @@ pub async fn revoke_machine<S: IdentityContext>(
     let Some((old_hash,)) = old_hash else {
         return Err(AppError::new(StatusCode::NOT_FOUND, "machine not found"));
     };
+    let mut tx = state.pool().begin().await?;
     sqlx::query("UPDATE machines SET revoked_at = now() WHERE id = $1")
         .bind(id)
-        .execute(state.pool())
+        .execute(&mut *tx)
         .await?;
-    // Auth resolves against auth_keys first; revoke the mirror row too or the
-    // key keeps authenticating.
     sqlx::query(
         "UPDATE auth_keys SET revoked_at = now() WHERE machine_id = $1 AND revoked_at IS NULL",
     )
     .bind(id)
-    .execute(state.pool())
+    .execute(&mut *tx)
     .await?;
+    crate::identity::me::retire_hash(&mut tx, &old_hash).await?;
+    tx.commit().await?;
     state.auth_config().purge(&old_hash);
     tracing::info!(machine_id = %id, "machine revoked");
     cctui_server_kernel::events::record(
@@ -292,7 +305,7 @@ pub async fn rename_machine<S: IdentityContext>(
     Path(id): Path<Uuid>,
     Json(req): Json<RenameMachineRequest>,
 ) -> Result<StatusCode, AppError> {
-    forbid_or(&ctx)?;
+    human_admin(state.pool(), &ctx).await?;
     let trimmed = req.display_name.as_ref().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     if let Some(h) = req.hue
         && !(0..360).contains(&h)
@@ -324,7 +337,7 @@ pub async fn update_user<S: IdentityContext>(
     Path(id): Path<Uuid>,
     Json(req): Json<UpdateUserRequest>,
 ) -> Result<StatusCode, AppError> {
-    forbid_or(&ctx)?;
+    human_admin(state.pool(), &ctx).await?;
     let name = match req.name.as_deref().map(str::trim) {
         Some("") => {
             return Err(AppError::new(StatusCode::BAD_REQUEST, "name required"));
@@ -377,7 +390,7 @@ pub async fn purge_user<S: IdentityContext>(
     Extension(ctx): Extension<AuthContext>,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, AppError> {
-    forbid_or(&ctx)?;
+    human_admin(state.pool(), &ctx).await?;
     let mut tx = state.pool().begin().await?;
     let revoked: Option<(Option<DateTime<Utc>>,)> =
         sqlx::query_as("SELECT revoked_at FROM users WHERE id = $1 FOR UPDATE")
@@ -421,7 +434,7 @@ pub async fn list_user_tokens<S: IdentityContext>(
     Extension(ctx): Extension<AuthContext>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Vec<UserTokenRow>>, AppError> {
-    forbid_or(&ctx)?;
+    human_admin(state.pool(), &ctx).await?;
     let rows: Vec<UserTokenRow> = sqlx::query_as(
         "SELECT id, label, created_at, expires_at, revoked_at, token_preview \
          FROM user_tokens WHERE user_id = $1 ORDER BY created_at",
@@ -440,7 +453,7 @@ pub async fn relabel_user_token<S: IdentityContext>(
     Path((user_id, token_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<RelabelTokenRequest>,
 ) -> Result<StatusCode, AppError> {
-    forbid_or(&ctx)?;
+    human_admin(state.pool(), &ctx).await?;
     let trimmed = req.label.as_ref().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let outcome = sqlx::query("UPDATE user_tokens SET label = $1 WHERE id = $2 AND user_id = $3")
         .bind(&trimmed)
@@ -480,7 +493,7 @@ pub async fn revoke_user_token<S: IdentityContext>(
     Extension(ctx): Extension<AuthContext>,
     Path((user_id, token_id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, AppError> {
-    forbid_or(&ctx)?;
+    human_admin(state.pool(), &ctx).await?;
     let hash = user_token_hash(state.pool(), user_id, token_id).await?;
     crate::identity::me::revoke_by_hash(state.pool(), &hash).await?;
     state.auth_config().purge_all();
@@ -501,7 +514,7 @@ pub async fn delete_user_token<S: IdentityContext>(
     Extension(ctx): Extension<AuthContext>,
     Path((user_id, token_id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, AppError> {
-    forbid_or(&ctx)?;
+    human_admin(state.pool(), &ctx).await?;
     let hash = user_token_hash(state.pool(), user_id, token_id).await?;
     delete_token_rows(state.pool(), user_id, token_id, &hash).await?;
     state.auth_config().purge_all();
@@ -536,7 +549,7 @@ pub async fn rotate_machine<S: IdentityContext>(
     Extension(ctx): Extension<AuthContext>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<RotateResponse>, AppError> {
-    forbid_or(&ctx)?;
+    human_admin(state.pool(), &ctx).await?;
     let old_hash: Option<(String,)> =
         sqlx::query_as("SELECT key_hash FROM machines WHERE id = $1 AND revoked_at IS NULL")
             .bind(id)
@@ -573,8 +586,10 @@ pub async fn rotate_machine<S: IdentityContext>(
                 .fetch_optional(state.pool())
                 .await?;
         if let Some((user_id, name)) = owner {
-            let grant =
-                cctui_server_kernel::store::acls::user_ceiling(state.pool(), user_id).await?;
+            let grant = cctui_server_kernel::auth::credential_ceiling(
+                &cctui_server_kernel::auth::KeyKind::Machine,
+                cctui_server_kernel::store::acls::user_ceiling(state.pool(), user_id).await?,
+            );
             if let Err(e) = cctui_server_kernel::auth::register_key(
                 state.pool(),
                 cctui_server_kernel::auth::NewKey {
@@ -653,7 +668,7 @@ pub async fn set_user_acls<S: IdentityContext>(
     Path(user_id): Path<Uuid>,
     Json(req): Json<SetAclsRequest>,
 ) -> Result<StatusCode, AppError> {
-    forbid_or(&ctx)?; // admin only
+    human_admin(state.pool(), &ctx).await?;
     let scopes = parse_scopes(&req.scopes)?;
     let mut tx = state.pool().begin().await?;
     cctui_server_kernel::store::acls::set_user_ceiling(&mut tx, user_id, &scopes).await?;
@@ -804,11 +819,9 @@ pub async fn set_key_acls<S: IdentityContext>(
 
 /// Revoke a key (self or admin).
 ///
-/// `DELETE /users/{id}/keys/{kid}` sets `revoked_at`; cascades
-/// drop its `key_acls` on hard-delete, but revoke preserves the audit row. Self
-/// or admin. Also revokes the legacy mirror rows by hash so the dual-read path
-/// stops accepting it. Cache purged so it stops working immediately.
-#[allow(clippy::cognitive_complexity)]
+/// `DELETE /users/{id}/keys/{kid}` retires the key's secret everywhere auth
+/// would accept it, keeping the audit row. Only a person may revoke, so a
+/// machine key cannot lock its owner out.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "revoke_user_key", user_id = %ctx.user_id, target_user_id = %user_id, key_id = %key_id))]
 pub async fn revoke_user_key<S: IdentityContext>(
     State(state): State<S>,
@@ -816,45 +829,37 @@ pub async fn revoke_user_key<S: IdentityContext>(
     Path((user_id, key_id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, AppError> {
     self_or_admin(&ctx, user_id)?;
-    let row: Option<(String,)> = sqlx::query_as(
-        "UPDATE auth_keys SET revoked_at = now() \
-         WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL RETURNING key_hash",
+    require_human(state.pool(), &ctx).await?;
+    let (hash, retired) = revoke_key_rows(state.pool(), user_id, key_id).await?;
+    state.auth_config().purge(&hash);
+    for dispatcher in retired.dispatchers {
+        state.bus().evict_dispatcher(dispatcher);
+    }
+    tracing::info!(%user_id, %key_id, "key revoked");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "revoke_key_rows", target_user_id = %user_id, key_id = %key_id))]
+async fn revoke_key_rows(
+    pool: &sqlx::PgPool,
+    user_id: Uuid,
+    key_id: Uuid,
+) -> Result<(String, crate::identity::me::Retired), AppError> {
+    let mut tx = pool.begin().await?;
+    let hash: Option<String> = sqlx::query_scalar(
+        "SELECT key_hash FROM auth_keys \
+         WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL FOR UPDATE",
     )
     .bind(key_id)
     .bind(user_id)
-    .fetch_optional(state.pool())
+    .fetch_optional(&mut *tx)
     .await?;
-    let Some((hash,)) = row else {
+    let Some(hash) = hash else {
         return Err(AppError::new(StatusCode::NOT_FOUND, "key not found"));
     };
-    // Revoke the legacy mirrors sharing this hash (transparency cutover).
-    if let Err(e) = sqlx::query("UPDATE user_tokens SET revoked_at = now() WHERE token_hash = $1")
-        .bind(&hash)
-        .execute(state.pool())
-        .await
-    {
-        tracing::error!(
-            %user_id,
-            %key_id,
-            error = %e,
-            "failed to revoke legacy user_tokens mirror — the key may still authenticate via the dual-read path"
-        );
-    }
-    if let Err(e) = sqlx::query("UPDATE machines SET revoked_at = now() WHERE key_hash = $1")
-        .bind(&hash)
-        .execute(state.pool())
-        .await
-    {
-        tracing::error!(
-            %user_id,
-            %key_id,
-            error = %e,
-            "failed to revoke legacy machines mirror — the key may still authenticate via the dual-read path"
-        );
-    }
-    state.auth_config().purge(&hash);
-    tracing::info!(%user_id, %key_id, "key revoked");
-    Ok(StatusCode::NO_CONTENT)
+    let retired = crate::identity::me::retire_hash(&mut tx, &hash).await?;
+    tx.commit().await?;
+    Ok((hash, retired))
 }
 
 #[cfg(test)]
@@ -1081,5 +1086,134 @@ mod tests {
         assert_eq!(ctx.user_id, user_id);
         assert!(ctx.has(Scope::Read), "the replacement carries the owner's ceiling");
         assert!(!ctx.has(Scope::Admin));
+    }
+
+    async fn register(pool: &sqlx::PgPool, user_id: Uuid, hash: &str, kind: &str) -> Uuid {
+        cctui_server_kernel::auth::register_key(
+            pool,
+            cctui_server_kernel::auth::NewKey {
+                user_id,
+                key_hash: hash,
+                key_preview: Some("prev"),
+                label: Some("primary"),
+                kind,
+                machine_id: None,
+                dispatcher_id: None,
+                expires_at: None,
+                passkey_id: None,
+            },
+            std::iter::once(Scope::Read),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// `create_user` stores the primary secret in `users.key_hash` and in
+    /// `auth_keys`; revoking the key row must retire both.
+    #[tokio::test]
+    async fn revoked_primary_key_stops_authenticating() {
+        let name = "revoked_primary_key_stops_authenticating";
+        let Some(pool) = test_pool(name).await else { return };
+        let token = user_token(&mint_secret());
+        let hash = sha256_hex(&token);
+        let user_id = seed_user(&pool, &hash).await;
+        let key_id = register(&pool, user_id, &hash, "user").await;
+        assert!(resolves(&pool, &token).await, "the primary key works before revoke");
+
+        let (retired_hash, retired) = revoke_key_rows(&pool, user_id, key_id).await.unwrap();
+        assert_eq!(retired_hash, hash);
+        assert!(retired.rows >= 2, "auth_keys and users.key_hash are both retired");
+
+        assert!(!resolves(&pool, &token).await, "a revoked primary key must not authenticate");
+        let still_primary: bool =
+            sqlx::query_scalar("SELECT key_hash = $1 FROM users WHERE id = $2")
+                .bind(&hash)
+                .bind(user_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(!still_primary, "users.key_hash no longer holds the secret");
+        let again = revoke_key_rows(&pool, user_id, key_id).await;
+        assert_eq!(again.err().map(|e| e.status()), Some(StatusCode::NOT_FOUND));
+    }
+
+    /// Keys revoked before every revoke path retired the mirrors leave live
+    /// legacy rows behind. An `auth_keys` row in any state wins over them.
+    #[tokio::test]
+    async fn a_key_revoked_in_auth_keys_never_falls_back_to_legacy_rows() {
+        let name = "a_key_revoked_in_auth_keys_never_falls_back_to_legacy_rows";
+        let Some(pool) = test_pool(name).await else { return };
+        let primary = user_token(&mint_secret());
+        let primary_hash = sha256_hex(&primary);
+        let user_id = seed_user(&pool, &primary_hash).await;
+        register(&pool, user_id, &primary_hash, "user").await;
+        let (minted, _) = mint_dual_written_token(&pool, user_id).await;
+        let machine = machine_token(&mint_secret());
+        let machine_hash = sha256_hex(&machine);
+        sqlx::query(
+            "INSERT INTO machines (id, user_id, name, key_hash, kind, key_preview) \
+             VALUES ($1, $2, 'host', $3, 'persistent', 'prev')",
+        )
+        .bind(Uuid::new_v4())
+        .bind(user_id)
+        .bind(&machine_hash)
+        .execute(&pool)
+        .await
+        .unwrap();
+        register(&pool, user_id, &machine_hash, "machine").await;
+        for token in [&primary, &minted, &machine] {
+            assert!(resolves(&pool, token).await, "each key works before revoke");
+        }
+
+        sqlx::query("UPDATE auth_keys SET revoked_at = now() WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        for (token, which) in
+            [(&primary, "users.key_hash"), (&minted, "user_tokens"), (&machine, "machines")]
+        {
+            assert!(!resolves(&pool, token).await, "a live {which} row must not revive the key");
+        }
+    }
+
+    #[tokio::test]
+    async fn revoking_a_dispatcher_key_retires_the_dispatcher() {
+        let name = "revoking_a_dispatcher_key_retires_the_dispatcher";
+        let Some(pool) = test_pool(name).await else { return };
+        let user_id = seed_user(&pool, &format!("not-a-sha-{}", Uuid::new_v4())).await;
+        let token = machine_token(&mint_secret());
+        let hash = sha256_hex(&token);
+        let dispatcher_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO dispatchers (id, user_id, name, kind, key_hash, key_preview) \
+             VALUES ($1, $2, $3, 'http', $4, 'prev')",
+        )
+        .bind(dispatcher_id)
+        .bind(user_id)
+        .bind(format!("d-{dispatcher_id}"))
+        .bind(&hash)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let key_id = register(&pool, user_id, &hash, "dispatcher").await;
+        sqlx::query("UPDATE auth_keys SET dispatcher_id = $1 WHERE id = $2")
+            .bind(dispatcher_id)
+            .bind(key_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let (_, retired) = revoke_key_rows(&pool, user_id, key_id).await.unwrap();
+        assert_eq!(retired.dispatchers, vec![dispatcher_id], "its live socket gets evicted");
+        let revoked: bool =
+            sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM dispatchers WHERE id = $1")
+                .bind(dispatcher_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(revoked, "the dispatcher row the socket authenticates against is revoked");
+        assert!(!resolves(&pool, &token).await);
     }
 }

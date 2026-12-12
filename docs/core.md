@@ -294,10 +294,11 @@ on the change. Check the second line of `/readyz` afterwards.
 
 ## Upgrading
 
-1. Back up the database. Schema changes only move forward: going back to an
-   older release means restoring that backup. A database created with
-   `transcript_search` off cannot be opened by a release older than 0.30.0
-   at all.
+1. Back up the database. Schema changes only move forward. An older release
+   still boots on the newer schema (it logs the migrations it does not know)
+   unless a breaking change removed something it uses: then going back means
+   restoring that backup. A database created with `transcript_search` off
+   cannot be opened by a release older than 0.30.0 at all.
 2. Change the image tags in your overlay (`images:`, `newTag`) for both
    `ghcr.io/dorskfr/cctui` and `ghcr.io/dorskfr/cctui-ui`, to the same
    release.
@@ -309,26 +310,40 @@ on the change. Check the second line of `/readyz` afterwards.
 
 ### Rolling updates
 
-A release with schema changes does not apply them while a server of another
-version is still connected to the database: the change can drop objects that
-server still uses. The new pod answers `/health`, fails `/readyz`, and logs
-every 30 seconds which connections it waits for:
+Most schema changes are additive (new tables, columns with a default,
+indexes): the new pod applies them at boot while the old pods keep serving, so
+a `RollingUpdate` with `maxUnavailable: 0` proceeds as usual.
+
+A **breaking** change drops or renames something an older server uses, or
+tightens a column to NOT NULL. The new pod does not apply it while a server of
+another version is still connected to the database. It answers `/health`, fails
+`/readyz`, and logs every 30 seconds which connections it waits for:
 
 ```
-schema migrations are pending (workspace 30→31) but 2 connection(s) from another cctui-server version are open on this database: ...
+breaking schema migrations are pending (workspace 30→31 (breaking: [31])) but 2 connection(s) from another cctui-server version are open on this database: ...
 ```
 
 It migrates as soon as they close. A `RollingUpdate` keeps the old pods until
-the new one is ready, so it waits until you scale the old ReplicaSet to zero;
-the `Recreate` strategy avoids the wait. Restarting a release, or adding
-replicas of the same version, never waits.
+the new one is ready, so for a release with a breaking change it waits until
+you scale the old ReplicaSet to zero; the `Recreate` strategy avoids the wait.
+Restarting a release, or adding replicas of the same version, never waits.
 
 Servers identify themselves to Postgres as `cctui-server/<version>`
-(`application_name`) and wait for another version without limit. Releases
-before 0.34.0-beta.8 set no name, and neither do some other clients, so a
-connection of the same database role with an empty `application_name` holds
-the schema change only for `CCTUI_MIGRATE_UNLABELLED_GRACE_SECS` (default 180
-seconds). The server then migrates and logs `MIGRATING NOW` with the
-connections still open; an older server among them fails on the new schema.
-Give other clients of that role an `application_name` to skip the grace.
-`CCTUI_MIGRATE_WITH_OLD_SERVERS=1` migrates at once, whoever is connected.
+(`application_name`) and a breaking change waits for another version without
+limit. Releases before 0.34.0-beta.8 set no name, and neither do some other
+clients, so a connection of the same database role with an empty
+`application_name` holds a breaking change only for
+`CCTUI_MIGRATE_UNLABELLED_GRACE_SECS` (default 180 seconds). The server then
+migrates and logs `MIGRATING NOW` with the connections still open; an older
+server among them fails on the new schema. Give other clients of that role an
+`application_name` to skip the grace. `CCTUI_MIGRATE_WITH_OLD_SERVERS=1`
+migrates at once, whoever is connected.
+
+Only one server migrates at a time. Another one starting meanwhile logs that it
+waits for the schema migration lock, naming the session that holds it, and
+again every 30 seconds; it keeps answering `/health` and starts once the
+migration finishes.
+
+Each package migration that drops, renames or tightens carries a verdict in its
+stream's `COMPAT` list (`Compat::Breaking` or `Compat::Additive`);
+`scripts/check-migrations.sh` fails on one without.

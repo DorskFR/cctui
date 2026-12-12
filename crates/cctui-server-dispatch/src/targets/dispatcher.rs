@@ -384,29 +384,31 @@ fn ws_credential(headers: &HeaderMap) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Resolve a dispatcher enrollment key to `(dispatcher_id, user_id)`. A
-/// dispatcher key is NOT a machine key, so it does not flow through
-/// [`cctui_server_kernel::auth::AuthConfig::validate`] — it resolves against the
-/// `dispatchers` table directly. Revoked dispatchers and disabled/revoked
-/// owners are rejected.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "resolve_dispatcher_key"),
-)]
 async fn resolve_dispatcher_key(state: &impl DispatchCore, key: &str) -> Option<(Uuid, Uuid)> {
-    let hash = sha256_hex(key);
+    live_dispatcher(state.pool(), key).await.ok().flatten()
+}
+
+/// Resolve a dispatcher key to `(dispatcher_id, user_id)`.
+///
+/// It reads `dispatchers` rather than `AuthConfig::validate`, so a key whose
+/// `auth_keys` row was revoked is refused here too, as are revoked dispatchers
+/// and disabled or revoked owners.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "live_dispatcher"))]
+pub(crate) async fn live_dispatcher(
+    pool: &sqlx::PgPool,
+    key: &str,
+) -> Result<Option<(Uuid, Uuid)>, sqlx::Error> {
     sqlx::query_as::<_, (Uuid, Uuid)>(
         "SELECT d.id, d.user_id FROM dispatchers d \
          JOIN users u ON u.id = d.user_id \
          WHERE d.key_hash = $1 AND d.revoked_at IS NULL AND d.deleted_at IS NULL \
-         AND u.revoked_at IS NULL AND u.disabled_at IS NULL",
+         AND u.revoked_at IS NULL AND u.disabled_at IS NULL \
+         AND NOT EXISTS (SELECT 1 FROM auth_keys k \
+                         WHERE k.key_hash = d.key_hash AND k.revoked_at IS NOT NULL)",
     )
-    .bind(&hash)
-    .fetch_optional(state.pool())
+    .bind(sha256_hex(key))
+    .fetch_optional(pool)
     .await
-    .ok()
-    .flatten()
 }
 
 enum Inbound {

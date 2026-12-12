@@ -4,7 +4,9 @@ use cctui_server_kernel::test_support::with_isolated_database;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{Connection, PgConnection, PgPool};
 
-use super::{Blocked, Guard, Peer, Probes, application_name, other_servers, pending};
+use super::{
+    Blocked, Guard, Known, Peer, Pending, Probes, Stream, application_name, other_servers, pending,
+};
 
 const SETTLE: Duration = Duration::from_millis(300);
 const PROMPT: Duration = Duration::from_secs(5);
@@ -115,12 +117,95 @@ async fn nothing_pending_starts_immediately_even_with_an_older_server() {
         crate::db::migrate(&pool, true).await.unwrap();
         let older = connect_as(&base, None).await;
         let guard = guard();
-        assert_eq!(pending(&pool, &guard.known).await.unwrap(), Vec::<String>::new());
+        assert_eq!(pending(&pool, &guard.known).await.unwrap(), Vec::<Pending>::new());
         assert_eq!(other_servers(&pool).await.unwrap().len(), 1);
         tokio::time::timeout(PROMPT, guard.wait(&pool))
             .await
             .expect("nothing to migrate, nothing to wait for")
             .unwrap();
+        older.close().await.unwrap();
+        pool.close().await;
+    })
+    .await;
+}
+
+/// A migrated database plus one fixture stream the database has not recorded.
+fn with_fixture(breaking: Vec<i64>) -> Known {
+    let mut known = crate::db::known_streams(true);
+    known.packages.push(Stream { package: "fixture", latest: 2, breaking });
+    known
+}
+
+#[tokio::test]
+async fn additive_pending_migration_proceeds_with_an_older_server() {
+    with_isolated_database("guard_additive_pending", |isolated| async move {
+        let (pool, base) = ours(isolated).await;
+        crate::db::migrate(&pool, true).await.unwrap();
+        let older = connect_as(&base, Some("cctui-server/0.0.1")).await;
+        let unlabelled = connect_as(&base, None).await;
+        let guard = Guard { known: with_fixture(Vec::new()), ..guard() };
+        let pending = pending(&pool, &guard.known).await.unwrap();
+        assert_eq!(pending, [Pending { stream: "fixture 0→2".to_owned(), breaking: false }]);
+        assert_eq!(other_servers(&pool).await.unwrap().len(), 2);
+        assert!(guard.clear(&pool).await.unwrap());
+        tokio::time::timeout(PROMPT, guard.wait(&pool))
+            .await
+            .expect("additive migrations apply while an older server runs")
+            .unwrap();
+        older.close().await.unwrap();
+        unlabelled.close().await.unwrap();
+        pool.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn breaking_pending_migration_waits_for_an_older_server() {
+    with_isolated_database("guard_breaking_pending", |isolated| async move {
+        let (pool, base) = ours(isolated).await;
+        crate::db::migrate(&pool, true).await.unwrap();
+        let older = connect_as(&base, Some("cctui-server/0.0.1")).await;
+        let guard = Guard { known: with_fixture(vec![2]), ..guard() };
+        let pending = pending(&pool, &guard.known).await.unwrap();
+        assert_eq!(
+            pending,
+            [Pending { stream: "fixture 0→2 (breaking: [2])".to_owned(), breaking: true }]
+        );
+        assert!(!guard.clear(&pool).await.unwrap());
+        let waiting = tokio::spawn({
+            let pool = pool.clone();
+            async move { guard.wait(&pool).await }
+        });
+        tokio::time::sleep(SETTLE).await;
+        assert!(!waiting.is_finished(), "a breaking migration waits for the older server");
+        older.close().await.unwrap();
+        tokio::time::timeout(PROMPT, waiting)
+            .await
+            .expect("proceeds once the older server is gone")
+            .unwrap()
+            .unwrap();
+        pool.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_breaking_version_already_applied_does_not_hold_later_additive_ones() {
+    with_isolated_database("guard_breaking_applied", |isolated| async move {
+        let (pool, base) = ours(isolated).await;
+        crate::db::migrate(&pool, true).await.unwrap();
+        sqlx::query(
+            "INSERT INTO _cctui_schema_migrations (package,version,checksum,installation) \
+             VALUES ('fixture', 1, '\\x00'::bytea, 'bootstrap')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let older = connect_as(&base, Some("cctui-server/0.0.1")).await;
+        let guard = Guard { known: with_fixture(vec![1]), ..guard() };
+        let pending = pending(&pool, &guard.known).await.unwrap();
+        assert_eq!(pending, [Pending { stream: "fixture 1→2".to_owned(), breaking: false }]);
+        assert!(guard.clear(&pool).await.unwrap());
         older.close().await.unwrap();
         pool.close().await;
     })

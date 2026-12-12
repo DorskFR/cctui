@@ -7,7 +7,7 @@
 use cctui_server_search::schema::{SEARCH, SEARCH_PACKAGE};
 use std::sync::LazyLock;
 
-use cctui_server_kernel::schema::{Migration, MigrationConnection, Origin};
+use cctui_server_kernel::schema::{Compat, Migration, MigrationConnection, Origin};
 use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
 
@@ -69,6 +69,19 @@ fn without_blocks(sql: &str, headers: &[&str]) -> String {
 
 mod superseded;
 pub use superseded::SUPERSEDED;
+
+/// Verdicts for the migrations below that drop, rename or tighten; any other is
+/// [`Compat::Additive`]. Declare each new one that does: see [`Compat`].
+pub const COMPAT: &[(i64, Compat)] = &[
+    (6, Compat::Additive),
+    (10, Compat::Additive),
+    (16, Compat::Breaking),
+    (24, Compat::Additive),
+    (30, Compat::Additive),
+    (31, Compat::Breaking),
+    (34, Compat::Breaking),
+    (40, Compat::Additive),
+];
 
 pub const MIGRATIONS: &[Migration] = &[
     Migration { version: 1, name: "workspace", sql: BOOTSTRAP },

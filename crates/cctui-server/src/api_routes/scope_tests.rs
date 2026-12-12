@@ -1,0 +1,255 @@
+use axum::Router;
+use axum::body::Body;
+use axum::extract::Request;
+use axum::http::{Method, StatusCode};
+use axum::middleware::{self, Next};
+use cctui_server_kernel::auth::{AuthContext, KeyKind, Scope};
+use cctui_server_kernel::authz::Authz;
+use cctui_server_kernel::authz::test_support::{call, route_app};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+use crate::state::AppState;
+
+fn policy(method: &Method, path: &str) -> Authz {
+    crate::build_api_routes()
+        .into_parts()
+        .2
+        .into_iter()
+        .find(|d| d.method == *method && d.path == path)
+        .unwrap_or_else(|| panic!("{method} {path} is registered"))
+        .authz
+}
+
+fn principal(user_id: Uuid, scopes: &[Scope]) -> AuthContext {
+    AuthContext {
+        user_id,
+        key_id: Uuid::new_v4(),
+        machine_id: None,
+        scopes: scopes.iter().copied().collect(),
+    }
+}
+
+/// The real route table on a pool that fails every query: a `403` here was
+/// decided before the database was asked.
+fn real_router(ctx: AuthContext, kind: KeyKind) -> Router {
+    let state = AppState::for_test(cctui_server_kernel::test_support::unreachable_pool());
+    let cfg = state.auth_config.clone();
+    crate::build_api_routes()
+        .into_parts()
+        .0
+        .layer(middleware::from_fn(move |mut req: Request, next: Next| {
+            let (ctx, kind, cfg) = (ctx.clone(), kind.clone(), cfg.clone());
+            async move {
+                req.extensions_mut().insert(ctx);
+                req.extensions_mut().insert(kind);
+                req.extensions_mut().insert(cfg);
+                next.run(req).await
+            }
+        }))
+        .with_state(state)
+}
+
+async fn status(app: &Router, method: &str, uri: &str) -> StatusCode {
+    let request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json")
+        .body(Body::from("{}"))
+        .unwrap();
+    app.clone().oneshot(request).await.unwrap().status()
+}
+
+#[tokio::test]
+async fn read_only_key_cannot_message_or_kill_a_session() {
+    let app = real_router(principal(Uuid::new_v4(), &[Scope::Read]), KeyKind::Human);
+    for (method, uri) in [
+        ("POST", "/sessions/s-1/message"),
+        ("POST", "/sessions/s-1/kill"),
+        ("POST", "/sessions/s-1/auto-approve"),
+        ("POST", "/sessions/s-1/interrupt"),
+        ("POST", "/sessions/s-1/fork"),
+        ("PUT", "/settings"),
+        ("POST", "/settings/rescrub"),
+        ("POST", "/sessions/archive"),
+    ] {
+        assert_eq!(status(&app, method, uri).await, StatusCode::FORBIDDEN, "{method} {uri}");
+    }
+}
+
+#[tokio::test]
+async fn enroll_only_key_cannot_read_transcripts() {
+    for scopes in [&[][..], &[Scope::Enroll]] {
+        let app = real_router(principal(Uuid::new_v4(), scopes), KeyKind::Human);
+        for uri in [
+            "/sessions/s-1/conversation",
+            "/sessions/s-1/search",
+            "/sessions/s-1/events",
+            "/sessions/s-1",
+            "/sessions",
+            "/sessions/search",
+            "/settings",
+        ] {
+            assert_eq!(status(&app, "GET", uri).await, StatusCode::FORBIDDEN, "{scopes:?} {uri}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn spawn_key_can_drive_its_sessions() {
+    let name = "spawn_key_can_drive_its_sessions";
+    let Some(url) = cctui_server_kernel::test_support::db_url(name) else { return };
+    let pool = sqlx::PgPool::connect(&url).await.expect("connect test db");
+    let (owner, sid) = cctui_server_kernel::test_support::seed_session(&pool, name).await;
+    let cfg = cctui_server_kernel::auth::AuthConfig::new(Vec::new(), pool.clone());
+    let app = |path: &str, method: &Method, ctx: AuthContext| {
+        route_app(path, policy(method, path), ctx, KeyKind::Human, cfg.clone())
+    };
+    for path in ["/sessions/{id}/message", "/sessions/{id}/kill", "/sessions/{id}/auto-approve"] {
+        let uri = path.replace("{id}", &sid);
+        for scopes in [&[Scope::Read, Scope::Spawn][..], &[Scope::Read, Scope::Dispatch]] {
+            let mine = app(path, &Method::POST, principal(owner, scopes));
+            assert_eq!(call(mine, "POST", &uri).await, StatusCode::OK, "{scopes:?} {path}");
+        }
+        let theirs =
+            app(path, &Method::POST, principal(Uuid::new_v4(), &[Scope::Read, Scope::Spawn]));
+        assert_eq!(call(theirs, "POST", &uri).await, StatusCode::FORBIDDEN, "{path}");
+        let read_only = app(path, &Method::POST, principal(owner, &[Scope::Read]));
+        assert_eq!(call(read_only, "POST", &uri).await, StatusCode::FORBIDDEN, "{path}");
+    }
+    let path = "/sessions/{id}/conversation";
+    let reader = app(path, &Method::GET, principal(owner, &[Scope::Read]));
+    assert_eq!(call(reader, "GET", &path.replace("{id}", &sid)).await, StatusCode::OK);
+}
+
+fn reaches(kind: &KeyKind, ctx: &AuthContext, routes: &[(Method, &str)]) {
+    for (method, path) in routes {
+        assert!(
+            policy(method, path).permits_scopes(ctx, kind),
+            "{kind:?} with {:?} must reach {method} {path}",
+            ctx.scopes
+        );
+    }
+}
+
+fn refused(kind: &KeyKind, ctx: &AuthContext, routes: &[(Method, &str)]) {
+    for (method, path) in routes {
+        assert!(
+            !policy(method, path).permits_scopes(ctx, kind),
+            "{kind:?} with {:?} must not reach {method} {path}",
+            ctx.scopes
+        );
+    }
+}
+
+const DAEMON_ROUTES: &[(Method, &str)] = &[
+    (Method::GET, "/manifest/daemon"),
+    (Method::GET, "/daemon/binary/{target}"),
+    (Method::GET, "/machines/{machine_id}/status"),
+    (Method::POST, "/sessions/register"),
+    (Method::POST, "/deenroll"),
+];
+
+/// An owner from before `spawn` existed may hold only `{read, enroll}`.
+#[test]
+fn daemon_machine_key_reaches_its_routes() {
+    let kind = KeyKind::Machine;
+    for ceiling in [
+        &[Scope::Read, Scope::Enroll][..],
+        &[Scope::Read, Scope::Enroll, Scope::Spawn, Scope::Dispatch],
+    ] {
+        let mut ctx = principal(Uuid::new_v4(), ceiling);
+        ctx.machine_id = Some(Uuid::new_v4());
+        reaches(&kind, &ctx, DAEMON_ROUTES);
+        refused(&kind, &ctx, &[(Method::GET, "/accounts"), (Method::GET, "/notifications")]);
+    }
+}
+
+#[test]
+fn dispatcher_key_reaches_its_routes() {
+    let kind = KeyKind::Dispatcher;
+    let ctx = principal(Uuid::new_v4(), &[Scope::Read, Scope::Spawn, Scope::Dispatch]);
+    reaches(
+        &kind,
+        &ctx,
+        &[
+            (Method::POST, "/sessions/dispatch"),
+            (Method::GET, "/sessions/dispatchers"),
+            (Method::POST, "/inbox/events"),
+        ],
+    );
+}
+
+#[test]
+fn worker_key_reaches_its_routes() {
+    let kind = KeyKind::Worker;
+    let mut ctx = principal(Uuid::new_v4(), &[Scope::Read]);
+    ctx.machine_id = Some(Uuid::new_v4());
+    reaches(
+        &kind,
+        &ctx,
+        &[
+            (Method::GET, "/sessions"),
+            (Method::GET, "/manifest/daemon"),
+            (Method::GET, "/daemon/binary/{target}"),
+        ],
+    );
+    refused(
+        &kind,
+        &ctx,
+        &[(Method::POST, "/sessions/{id}/message"), (Method::POST, "/sessions/{id}/kill")],
+    );
+}
+
+#[test]
+fn browser_session_reaches_the_web_ui_routes() {
+    let kind = KeyKind::Human;
+    let ctx =
+        principal(Uuid::new_v4(), &[Scope::Read, Scope::Enroll, Scope::Spawn, Scope::Dispatch]);
+    reaches(
+        &kind,
+        &ctx,
+        &[
+            (Method::GET, "/me"),
+            (Method::GET, "/sessions"),
+            (Method::GET, "/sessions/{id}/conversation"),
+            (Method::POST, "/sessions/{id}/message"),
+            (Method::POST, "/sessions/{id}/kill"),
+            (Method::POST, "/sessions/{id}/auto-approve"),
+            (Method::POST, "/sessions/{id}/seen"),
+            (Method::POST, "/sessions/archive"),
+            (Method::GET, "/settings"),
+            (Method::PUT, "/settings"),
+            (Method::GET, "/accounts"),
+            (Method::GET, "/notifications"),
+            (Method::POST, "/sessions/spawn"),
+            (Method::POST, "/enroll"),
+        ],
+    );
+    assert!(cctui_server_kernel::auth::human_reader(&ctx, &kind), "the browser socket");
+}
+
+#[test]
+fn plugin_token_reaches_its_backend() {
+    let kind = KeyKind::Plugin("ghreview".to_owned());
+    let ctx = principal(Uuid::new_v4(), &[Scope::Read]);
+    for method in [Method::GET, Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
+        reaches(&kind, &ctx, &[(method, "/plugins/{id}/backend/{*path}")]);
+    }
+}
+
+#[test]
+fn self_scoped_writes_declare_the_write_policy() {
+    for (method, path) in [
+        (Method::PUT, "/settings"),
+        (Method::POST, "/settings/rescrub"),
+        (Method::POST, "/settings/rescrub/cancel"),
+        (Method::POST, "/sessions/archive"),
+        (Method::POST, "/sessions/unarchive"),
+        (Method::POST, "/sessions/pin"),
+        (Method::POST, "/sessions/unpin"),
+    ] {
+        let authz = policy(&method, path);
+        assert!(matches!(authz, Authz::Write), "{method} {path}: {authz:?}");
+    }
+}
