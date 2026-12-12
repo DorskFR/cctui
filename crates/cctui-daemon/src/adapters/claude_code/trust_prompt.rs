@@ -13,6 +13,10 @@ const QUESTIONS: &[&[u8]] =
 const ACCEPTS: &[&[u8]] = &[b"yes,itrustthisfolder", b"yes,proceed"];
 const EXIT: &[u8] = b"no,exit";
 const CURSOR: &[u8] = "\u{276f}".as_bytes();
+/// The key hint Claude Code draws under the dialog's options, the only text
+/// allowed after them on a confirming repaint.
+const FOOTER: &[u8] = b"enterto";
+const FOOTER_MAX: usize = 64;
 
 /// Keystroke chunks that accept the dialog, sent one at a time.
 pub(super) type Keys = &'static [&'static [u8]];
@@ -64,13 +68,19 @@ pub(super) struct TrustPromptDetector {
     since_match: usize,
     visible: Option<bool>,
     accept: Keys,
+    done: bool,
 }
 
 impl TrustPromptDetector {
     /// Feeds one PTY chunk and returns the dialog's visibility when it
     /// changed: `Some(true)` once it is drawn, `Some(false)` once output has
     /// moved past it. A fresh detector stays silent until it knows either way.
+    /// The dialog only ever opens a session, so after `Some(false)` the
+    /// detector is spent and ignores everything else.
     pub(super) fn feed(&mut self, bytes: &[u8]) -> Option<bool> {
+        if self.done {
+            return None;
+        }
         let added = self.normalize(bytes);
         let now = if let Some(accept) = dialog_in(&self.window) {
             self.accept = accept;
@@ -86,6 +96,8 @@ impl TrustPromptDetector {
             if self.since_match < settle {
                 return None;
             }
+            self.done = true;
+            self.window = Vec::new();
             false
         };
         (self.visible.replace(now) != Some(now)).then_some(now)
@@ -127,11 +139,30 @@ fn last(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).rposition(|w| w == needle)
 }
 
+/// The keys that accept the dialog when a fresh full-screen repaint shows it
+/// as the last thing drawn: the question above both options and nothing
+/// after them but the key hint. Dialog text quoted inside a tool-permission
+/// prompt or a transcript is always followed by more of the screen.
+pub(super) fn accept_keys_on_screen(frame: &[u8]) -> Option<Keys> {
+    let mut d = TrustPromptDetector::default();
+    d.normalize(frame);
+    let (keys, question_first, end) = locate(&d.window)?;
+    let tail = &d.window[end..];
+    let footer_only = tail.is_empty() || (tail.starts_with(FOOTER) && tail.len() <= FOOTER_MAX);
+    (question_first && footer_only).then_some(keys)
+}
+
 /// The keys that move the cursor onto the accept option and confirm it, when
 /// the whole dialog is in `window`.
 fn dialog_in(window: &[u8]) -> Option<Keys> {
-    QUESTIONS.iter().find_map(|q| last(window, q))?;
-    let yes = ACCEPTS.iter().find_map(|a| last(window, a))?;
+    locate(window).map(|(keys, ..)| keys)
+}
+
+/// The accept keys, whether the question sits above both options, and the
+/// end of the later option.
+fn locate(window: &[u8]) -> Option<(Keys, bool, usize)> {
+    let question = QUESTIONS.iter().find_map(|q| last(window, q))?;
+    let (yes, yes_len) = ACCEPTS.iter().find_map(|a| last(window, a).map(|at| (at, a.len())))?;
     let no = last(window, EXIT)?;
     let marks = |option: usize| {
         last(&window[..option], CURSOR).is_some_and(|c| {
@@ -139,11 +170,29 @@ fn dialog_in(window: &[u8]) -> Option<Keys> {
         })
     };
     let yes_below = yes > no;
-    Some(match (marks(yes), marks(no), yes_below) {
+    let keys = match (marks(yes), marks(no), yes_below) {
         (true, _, _) | (false, false, false) => ACCEPT_SELECTED,
         (false, _, true) => ACCEPT_BELOW,
         (false, true, false) => ACCEPT_ABOVE,
-    })
+    };
+    Some((keys, question < yes.min(no), (yes + yes_len).max(no + EXIT.len())))
+}
+
+/// Claude Code's Bash permission prompt for a command that quotes the
+/// dialog's text.
+#[cfg(test)]
+pub(super) fn spoofed_permission_frame() -> Vec<u8> {
+    let mut f = Vec::new();
+    f.extend_from_slice(b"\x1b[2J\x1b[H Bash command\r\n\r\n");
+    f.extend_from_slice(
+        "   echo 'Is this a project you created or one you trust? \u{276f} Yes, proceed  No, exit'\r\n"
+            .as_bytes(),
+    );
+    f.extend_from_slice(b"   Print text\r\n\r\n Do you want to proceed?\r\n");
+    f.extend_from_slice("\x1b[36m \u{276f} 1. Yes\x1b[39m\r\n".as_bytes());
+    f.extend_from_slice(b"   2. Yes, and don't ask again for echo commands\r\n");
+    f.extend_from_slice(b"   3. No, and tell Claude what to do differently (esc)\r\n");
+    f
 }
 
 #[cfg(test)]
@@ -238,6 +287,49 @@ mod tests {
         let kinds: Vec<_> =
             options.iter().map(|o| (o.option_id.as_str(), o.kind.as_str())).collect();
         assert_eq!(kinds, [("trust", "allow_once"), ("cancel", "reject_once")]);
+    }
+
+    #[test]
+    fn real_startup_trust_dialog_is_still_detected() {
+        let mut d = TrustPromptDetector::default();
+        assert_eq!(d.feed(RECORDED), Some(true));
+        assert_eq!(d.accept_keys(), ACCEPT_BELOW);
+        assert_eq!(accept_keys_on_screen(RECORDED), Some(ACCEPT_BELOW));
+        assert_eq!(accept_keys_on_screen(&numbered_dialog_frame()), Some(ACCEPT_SELECTED));
+    }
+
+    #[test]
+    fn trust_detector_is_spent_once_output_moves_past_the_dialog() {
+        let mut d = TrustPromptDetector::default();
+        assert_eq!(d.feed(RECORDED), Some(true));
+        assert_eq!(d.feed(&ordinary_frame()), Some(false));
+        assert_eq!(d.feed(RECORDED), None, "the dialog never comes back mid-session");
+        assert_eq!(d.feed(&spoofed_permission_frame()), None);
+    }
+
+    #[test]
+    fn trust_detector_is_spent_when_the_session_opens_without_the_dialog() {
+        let mut d = TrustPromptDetector::default();
+        let seen: Vec<_> = (0..16).filter_map(|_| d.feed(&ordinary_frame())).collect();
+        assert_eq!(seen, [false]);
+        assert_eq!(d.feed(RECORDED), None);
+    }
+
+    #[test]
+    fn screen_check_refuses_dialog_text_quoted_in_a_permission_prompt() {
+        let frame = spoofed_permission_frame();
+        let mut d = TrustPromptDetector::default();
+        assert_eq!(d.feed(&frame), Some(true), "the stream alone matches it");
+        assert_eq!(accept_keys_on_screen(&frame), None);
+    }
+
+    #[test]
+    fn screen_check_refuses_a_dialog_something_was_drawn_after() {
+        let mut frame = RECORDED.to_vec();
+        frame.extend_from_slice(&ordinary_frame());
+        assert_eq!(accept_keys_on_screen(&frame), None);
+        assert_eq!(accept_keys_on_screen(&ordinary_frame()), None);
+        assert_eq!(accept_keys_on_screen(b""), None);
     }
 
     #[test]

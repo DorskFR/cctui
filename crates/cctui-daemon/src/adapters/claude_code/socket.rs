@@ -454,6 +454,17 @@ async fn attach_screen(
     quiet: Duration,
 ) -> Result<String> {
     let (mut reader, _write_half) = attach_handshake(socket, short).await?;
+    let frame = read_frame(&mut reader, window, quiet).await?;
+    Ok(composer::strip_ansi(&frame))
+}
+
+/// The raw repaint a fresh attach produces: bytes coalesced within `window`,
+/// or until `quiet` passes with no new byte after the first.
+async fn read_frame(
+    reader: &mut BufReader<OwnedReadHalf>,
+    window: Duration,
+    quiet: Duration,
+) -> Result<Vec<u8>> {
     let mut frame: Vec<u8> = Vec::new();
     let mut buf = vec![0_u8; READ_BUF];
     let deadline = tokio::time::Instant::now() + window;
@@ -470,7 +481,43 @@ async fn attach_screen(
             Err(_) => break,
         }
     }
-    Ok(composer::strip_ansi(&frame))
+    Ok(frame)
+}
+
+/// What a fresh repaint showed when a folder-trust answer probed the screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrustScreen {
+    /// Claude Code's startup folder-trust dialog is the last thing drawn; with
+    /// `accept`, its accept keys were sent on the same attach.
+    Dialog,
+    /// Anything else: no key was sent.
+    Other,
+}
+
+/// Probe the screen for Claude Code's folder-trust dialog, and with `accept`
+/// press its accept option on the same attach, so nothing the worker draws
+/// can slip in between the check and the keys. Keys only ever go to a screen
+/// whose last drawn text is that dialog.
+pub async fn attach_trust_dialog(socket: &Path, short: &str, accept: bool) -> Result<TrustScreen> {
+    const WINDOW: Duration = wait_ms(1500);
+    const QUIET: Duration = wait_ms(300);
+    const BOUND: Duration = wait_ms(5000);
+
+    tokio::time::timeout(BOUND, async {
+        let (mut reader, mut write_half) = attach_handshake(socket, short).await?;
+        let frame = read_frame(&mut reader, WINDOW, QUIET).await?;
+        let Some(keys) = super::trust_prompt::accept_keys_on_screen(&frame) else {
+            return Ok(TrustScreen::Other);
+        };
+        if accept {
+            note_foreign_keys(short);
+            let chunks: Vec<Vec<u8>> = keys.iter().map(|k| k.to_vec()).collect();
+            write_paced(&mut write_half, &chunks).await?;
+        }
+        Ok(TrustScreen::Dialog)
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("folder-trust screen probe timed out"))?
 }
 
 /// Submit a draft in a worker that is mid-turn. The quiet-screen heuristic
@@ -666,7 +713,10 @@ async fn attach_handshake(
 /// has always needed.
 async fn attach_send_chunks(socket: &Path, short: &str, chunks: &[Vec<u8>]) -> Result<()> {
     let (_reader, mut write_half) = attach_handshake(socket, short).await?;
+    write_paced(&mut write_half, chunks).await
+}
 
+async fn write_paced(write_half: &mut OwnedWriteHalf, chunks: &[Vec<u8>]) -> Result<()> {
     for (i, keys) in chunks.iter().enumerate() {
         if i > 0 {
             // Pace successive steps so the form renderer keeps up (verified

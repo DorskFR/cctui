@@ -1,45 +1,76 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
 use super::test_support::*;
 use super::*;
 
 type Ops = Arc<Mutex<Vec<String>>>;
+type Typed = Arc<Mutex<Vec<u8>>>;
 
 const BOUND: Duration = Duration::from_secs(5);
 const SHORT: &str = "abcd1234";
+/// Claude Code 2.1.345's folder-trust dialog, as an attach repaints it.
+const STARTUP_DIALOG: &[u8] = include_bytes!("../fixtures/trust_dialog_2.1.345.bin");
 
-fn fake_daemon(d: &Driver) -> Ops {
+/// A claude daemon whose `attach` repaints `screen` and records what the
+/// attacher types.
+fn fake_daemon(d: &Driver, screen: Vec<u8>) -> (Ops, Typed) {
     let dir = d.cfg.jobs_root.parent().unwrap().join("daemon").join("00000000");
     std::fs::create_dir_all(&dir).unwrap();
     let listener = tokio::net::UnixListener::bind(dir.join("control.sock")).unwrap();
     let ops = Ops::default();
-    let seen = Arc::clone(&ops);
+    let typed = Typed::default();
+    let (seen, keys) = (Arc::clone(&ops), Arc::clone(&typed));
     tokio::spawn(async move {
         loop {
             let Ok((stream, _)) = listener.accept().await else { return };
-            let seen = Arc::clone(&seen);
+            let (seen, keys, screen) = (Arc::clone(&seen), Arc::clone(&keys), screen.clone());
             tokio::spawn(async move {
                 let (read, mut write) = stream.into_split();
+                let mut read = tokio::io::BufReader::new(read);
                 let mut line = String::new();
-                if tokio::io::BufReader::new(read).read_line(&mut line).await.is_err() {
+                if read.read_line(&mut line).await.is_err() {
                     return;
                 }
                 let req: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
                 let op = req["op"].as_str().unwrap_or_default().to_owned();
                 let killed = {
                     let mut seen = seen.lock().unwrap();
-                    seen.push(op);
+                    seen.push(op.clone());
                     seen.iter().any(|o| o == "kill")
                 };
                 let answer = json!({ "ok": true, "alive": !killed, "jobs": [] });
                 let _ = write.write_all(format!("{answer}\n").as_bytes()).await;
+                if op != "attach" {
+                    return;
+                }
+                let _ = write.write_all(&screen).await;
+                let mut buf = [0_u8; 256];
+                while let Ok(n @ 1..) = read.read(&mut buf).await {
+                    keys.lock().unwrap().extend_from_slice(&buf[..n]);
+                }
             });
         }
     });
-    ops
+    (ops, typed)
+}
+
+async fn raise_trust_card(
+    d: &mut Driver,
+    rx: &mut mpsc::Receiver<AdapterEvent>,
+) -> (String, String) {
+    d.apply_snapshot(vec![snap(SHORT, "running", None)]).await;
+    d.attach.set_trust_prompt(SHORT, true);
+    d.apply_snapshot(vec![snap(SHORT, "running", None)]).await;
+    next_event(rx, |e| match e {
+        AdapterEvent::PermissionRequest { local_id, request_id, .. } => {
+            Some((local_id, request_id))
+        }
+        _ => None,
+    })
+    .await
 }
 
 /// A `claude` whose `rm <short>` deletes that job's state, as the CLI does.
@@ -74,19 +105,10 @@ async fn next_event<T>(
 async fn cancelled_trust_session_stays_ended_after_a_reply() {
     let (mut d, mut rx) = driver();
     fake_claude(&mut d);
-    let ops = fake_daemon(&d);
+    let (ops, _) = fake_daemon(&d, STARTUP_DIALOG.to_vec());
     let events = d.events.clone();
 
-    d.apply_snapshot(vec![snap(SHORT, "running", None)]).await;
-    d.attach.set_trust_prompt(SHORT, true);
-    d.apply_snapshot(vec![snap(SHORT, "running", None)]).await;
-    let (local_id, request_id) = next_event(&mut rx, |e| match e {
-        AdapterEvent::PermissionRequest { local_id, request_id, .. } => {
-            Some((local_id, request_id))
-        }
-        _ => None,
-    })
-    .await;
+    let (local_id, request_id) = raise_trust_card(&mut d, &mut rx).await;
     let state = d.cfg.jobs_root.join(SHORT).join("state.json");
     std::fs::create_dir_all(state.parent().unwrap()).unwrap();
     std::fs::write(&state, "{}").unwrap();
@@ -143,5 +165,112 @@ async fn cancelled_trust_session_stays_ended_after_a_reply() {
     assert!(
         !seen.iter().any(|e| matches!(e, AdapterEvent::PermissionRequest { .. })),
         "the trust card does not come back"
+    );
+}
+
+fn transcript_of(d: &Driver) -> std::path::PathBuf {
+    let path = super::super::transcript::transcript_path(
+        &d.cfg.projects_root,
+        "/tmp",
+        &format!("{SHORT}-uuid"),
+    );
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    path
+}
+
+#[tokio::test]
+async fn trust_text_after_first_turn_does_not_raise_a_card() {
+    let (mut d, mut rx) = driver();
+    d.apply_snapshot(vec![snap(SHORT, "running", None)]).await;
+    std::fs::write(transcript_of(&d), "{\"type\":\"user\"}\n").unwrap();
+    d.attach.set_trust_prompt(SHORT, true);
+    d.apply_snapshot(vec![snap(SHORT, "running", None)]).await;
+    d.apply_snapshot(vec![snap(SHORT, "running", None)]).await;
+    assert!(
+        !std::iter::from_fn(|| rx.try_recv().ok())
+            .any(|e| matches!(e, AdapterEvent::PermissionRequest { .. })),
+        "dialog text drawn after a prompt ran is not Claude Code's startup dialog"
+    );
+    assert!(d.attach.snapshot(SHORT).unwrap().trust_disarmed);
+}
+
+#[tokio::test]
+async fn resumed_worker_with_an_old_transcript_still_gets_its_trust_card() {
+    let (mut d, mut rx) = driver();
+    std::fs::write(transcript_of(&d), "{\"type\":\"user\"}\n").unwrap();
+    let (_, request_id) = raise_trust_card(&mut d, &mut rx).await;
+    assert_eq!(d.pending_trust_short(&request_id).as_deref(), Some(SHORT));
+}
+
+#[tokio::test]
+async fn trust_answer_presses_accept_on_the_startup_dialog() {
+    let (mut d, mut rx) = driver();
+    let (_, typed) = fake_daemon(&d, STARTUP_DIALOG.to_vec());
+    let (local_id, request_id) = raise_trust_card(&mut d, &mut rx).await;
+    let short = d.pending_trust_short(&request_id).unwrap();
+    let sock = d.ensure_socket().await.unwrap();
+
+    let outcome = d.answer_trust(sock, &local_id, short, true).await;
+    assert!(matches!(outcome, Ok(Handled::Done)), "{:?}", outcome.err());
+    let want: &[u8] = b"\x1b[B\r";
+    tokio::time::timeout(BOUND, async {
+        while typed.lock().unwrap().as_slice() != want {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("typed {:?}", typed.lock().unwrap()));
+}
+
+#[tokio::test]
+async fn trust_answer_refuses_when_screen_changed_since_the_dialog() {
+    let (mut d, mut rx) = driver();
+    let (_, typed) = fake_daemon(&d, super::super::trust_prompt::spoofed_permission_frame());
+    let (local_id, request_id) = raise_trust_card(&mut d, &mut rx).await;
+    let short = d.pending_trust_short(&request_id).unwrap();
+    let sock = d.ensure_socket().await.unwrap();
+
+    let outcome = d.answer_trust(sock, &local_id, short, true).await;
+    assert!(outcome.is_err(), "Trust over a changed screen must be refused");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(typed.lock().unwrap().is_empty(), "no key reaches the worker");
+
+    d.apply_snapshot(vec![snap(SHORT, "running", None)]).await;
+    let resolved = next_event(&mut rx, |e| match e {
+        AdapterEvent::PermissionResolved { request_id, .. } => Some(request_id),
+        _ => None,
+    })
+    .await;
+    assert_eq!(resolved, request_id, "the stale card is withdrawn");
+}
+
+#[tokio::test]
+async fn unconfirmed_trust_cancel_keeps_job_files() {
+    let (mut d, mut rx) = driver();
+    fake_claude(&mut d);
+    let (ops, typed) = fake_daemon(&d, super::super::trust_prompt::spoofed_permission_frame());
+    let events = d.events.clone();
+    let (local_id, request_id) = raise_trust_card(&mut d, &mut rx).await;
+    let state = d.cfg.jobs_root.join(SHORT).join("state.json");
+    std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+    std::fs::write(&state, "{}").unwrap();
+
+    let cancel = AdapterCommand::PermissionResponse {
+        local_id,
+        request_id,
+        allow: false,
+        option_id: Some("cancel".to_owned()),
+    };
+    d.route_command(&events, cancel).await;
+    let done = tokio::time::timeout(BOUND, d.lanes.done_rx.recv()).await.unwrap().unwrap();
+    d.finish_lane(&events, done).await;
+
+    assert!(ops.lock().unwrap().contains(&"kill".to_owned()), "the worker is stopped");
+    assert!(state.exists(), "the job state survives, so the session can be resumed");
+    assert!(typed.lock().unwrap().is_empty(), "no key reaches the worker");
+    assert!(
+        !std::iter::from_fn(|| rx.try_recv().ok())
+            .any(|e| matches!(e, AdapterEvent::SessionEnded { .. })),
+        "the session is not ended as declined"
     );
 }
