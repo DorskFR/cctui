@@ -125,8 +125,11 @@ when the previous release's images are missing or broken.
 
 Builds start as soon as their own inputs exist: `cctui-ui` right after the scope
 is resolved, the Rust images once the binaries are built. Every image is pushed
-by digest only, untagged. The `ci-green` gate holds back only the GitHub Release
-and the tagging, which is a manifest copy that takes seconds.
+by digest only, untagged. The `ci-green` gate holds back only the tagging, a
+manifest copy that takes seconds, and the GitHub Release. The release is
+published last, once every image has passed the trivy gate and been tagged: a
+vulnerable image holds back the signed binaries too, and the next release never
+carries from a release whose images are missing.
 
 ## macOS code signing and privacy grants
 

@@ -390,9 +390,12 @@ jobs:
           path: image-bins/
 
 
+  # Published last, once every image passed its scan and is tagged: a published
+  # release is what the next one carries unchanged components from. A failed
+  # scan skips images-push rather than failing it, hence the explicit success.
   release:
-    needs: [meta, ci-green, plugin-catalog, ci-bins, build, build-darwin]
-    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && needs.ci-green.result == 'success' }}
+    needs: [meta, ci-green, plugin-catalog, ci-bins, build, build-darwin, images-push]
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && needs.ci-green.result == 'success' && needs.images-push.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
