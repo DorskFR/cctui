@@ -245,18 +245,17 @@ async fn a_pass_ends_without_waiting_for_a_lane_still_delivering() {
     let settled = tokio::time::timeout(PASS_WITHIN, async {
         loop {
             let rows = fx.rows(fx.stalled.lane).await;
-            if rows[0].status != "claimed" {
+            if rows[0].status != "claimed" && !fx.lease_held(fx.stalled.lane).await {
                 break rows;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
     .await
-    .expect("the detached lane settles on its own");
+    .expect("the detached lane settles and releases its claim on its own");
     assert_eq!(
         settled,
         [Row { status: "pending".into(), batch_id: Some(batch), attempts: 1 }],
         "the detached lane settles once, keeping its batch"
     );
-    assert!(!fx.lease_held(fx.stalled.lane).await, "and releases its claim");
 }
