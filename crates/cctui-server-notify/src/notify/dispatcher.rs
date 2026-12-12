@@ -415,3 +415,7 @@ async fn dead(pool: &PgPool, row: &Due, err: &str) -> sqlx::Result<()> {
     );
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "dispatcher_tests.rs"]
+mod tests;
