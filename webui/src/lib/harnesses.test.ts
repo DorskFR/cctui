@@ -36,16 +36,15 @@ describe('harness picker options', () => {
 			'codex',
 			'goose'
 		]);
-		for (const acp of ['gemini', 'qwen', 'goose']) {
+		for (const acp of ['gemini', 'qwen', 'goose', 'antigravity']) {
 			expect(harnessPermissionModes(acp, table)).toEqual(['ask', 'auto', 'yolo']);
 			expect(harnessCapabilities(acp, table).resume).toBe(true);
 			expect(harnessCapabilities(acp, table).fork).toBe(false);
 		}
 	});
 
-	it('offers Antigravity default-off, on a Google key, in yolo only', () => {
+	it('offers Antigravity default-off, on a Google key', () => {
 		expect(pickableHarnesses(table).map((h) => h.id)).not.toContain('antigravity');
-		expect(harnessPermissionModes('antigravity', table)).toEqual(['yolo']);
 		expect(harnessLabel('antigravity', table)).toBe('Antigravity');
 		expect(harnessesForProviders(['google'], table)).toEqual(['gemini', 'antigravity']);
 		expect(harnessForProvider('google', table)).toBe('gemini');

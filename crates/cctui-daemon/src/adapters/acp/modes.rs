@@ -143,28 +143,30 @@ pub const GOOSE_STYLE: ModeTable = ModeTable {
     whip: None,
 };
 
-/// Antigravity's `agy_acp_server`: its headless backend runs allow-all and
-/// cannot answer an approval, so only yolo is expressible.
-pub const ANTIGRAVITY_STYLE: ModeTable =
-    ModeTable { ask: None, auto: None, yolo: Some(ModeApply::SessionMode("yolo")), whip: None };
+/// `agy acp` asks in `default` mode. For Yolo the daemon answers those
+/// requests after the guard check. `accept-edits` leaves commands interactive.
+pub const ANTIGRAVITY_STYLE: ModeTable = ModeTable {
+    ask: Some(ModeApply::SessionMode("default")),
+    auto: Some(ModeApply::SessionMode("accept-edits")),
+    yolo: Some(ModeApply::SessionMode("default")),
+    whip: None,
+};
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn antigravity_runs_yolo_only_and_refuses_every_other_posture() {
-        assert_eq!(
-            ANTIGRAVITY_STYLE.resolve("antigravity", PermissionMode::Yolo),
-            Ok(ModeApply::SessionMode("yolo"))
-        );
-        assert_eq!(ANTIGRAVITY_STYLE.expressible(), [PermissionMode::Yolo]);
-        assert_eq!(ANTIGRAVITY_STYLE.posture_of("yolo"), Some(PermissionMode::Yolo));
-        for mode in [PermissionMode::Ask, PermissionMode::Auto, PermissionMode::Whip] {
-            let err = ANTIGRAVITY_STYLE.resolve("antigravity", mode).unwrap_err();
-            assert_eq!(err, Inexpressible { mode, agent: "antigravity" });
-            assert!(err.to_string().contains("refusing to spawn"), "{err}");
+    fn antigravity_keeps_yolo_in_the_daemon_and_refuses_whip() {
+        for mode in [PermissionMode::Ask, PermissionMode::Yolo] {
+            assert_eq!(
+                ANTIGRAVITY_STYLE.resolve("antigravity", mode),
+                Ok(ModeApply::SessionMode("default"))
+            );
         }
+        assert_eq!(ANTIGRAVITY_STYLE.posture_of("accept-edits"), Some(PermissionMode::Auto));
+        assert_eq!(ANTIGRAVITY_STYLE.posture_of("default"), Some(PermissionMode::Ask));
+        assert!(ANTIGRAVITY_STYLE.resolve("antigravity", PermissionMode::Whip).is_err());
     }
 
     #[test]

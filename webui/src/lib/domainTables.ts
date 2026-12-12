@@ -184,7 +184,7 @@ export const HARNESSES: HarnessDescriptor[] = [
 		capabilities: caps(false, false, true, true, true, false, true, true),
 		default_enabled: false,
 		models_source: 'catalog',
-		permission_modes: ['yolo']
+		permission_modes: ['ask', 'auto', 'yolo']
 	}
 ];
 

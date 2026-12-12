@@ -164,7 +164,7 @@ mod tests {
     }
 
     #[test]
-    fn an_antigravity_dispatch_runs_in_the_one_posture_it_can_express() {
+    fn an_antigravity_dispatch_uses_yolo_on_a_google_key() {
         let one = OneShot::from_payload(
             &super::super::rows::ANTIGRAVITY,
             &json!({

@@ -243,15 +243,22 @@ fn emit_chunk(slot: Slot, chunk: &Chunk, seq: u64) -> Vec<Out> {
             "text": text,
             "message_id": message_id,
         }),
-        Slot::User => json!({
-            "type": "text",
-            "content": format!("▷ User: {text}"),
-            "role": "user",
-            "text": text,
-            "meta": false,
-            "line_id": message_id.map_or_else(|| format!("acp-user-{seq}"), str::to_owned),
-        }),
+        Slot::User => {
+            let line_id = message_id.map_or_else(|| format!("acp-user-{seq}"), str::to_owned);
+            return vec![user_message(text, &line_id)];
+        }
     })]
+}
+
+pub(super) fn user_message(text: &str, line_id: &str) -> Out {
+    Out::Message(json!({
+        "type": "text",
+        "content": format!("▷ User: {text}"),
+        "role": "user",
+        "text": text,
+        "meta": false,
+        "line_id": line_id,
+    }))
 }
 
 /// Some agents announce a call with `rawInput: {}` and fill it in later.

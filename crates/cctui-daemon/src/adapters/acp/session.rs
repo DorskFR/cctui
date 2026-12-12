@@ -317,10 +317,20 @@ impl AcpSession {
         self.serve().await;
     }
 
+    fn agy_api_key(&self) -> bool {
+        self.params.row.id == super::rows::ANTIGRAVITY.id
+            && self.params.env.contains_key("GEMINI_API_KEY")
+    }
+
     fn launch(&self) -> Result<Launch, super::modes::Inexpressible> {
         let mut args: Vec<String> = self.params.row.args.iter().map(|a| (*a).to_owned()).collect();
         if let Some(ModeApply::LaunchFlag(flag)) = self.agent_mode()? {
             args.push(flag.to_owned());
+        }
+        // agy persists the selected auth method. Keep the owner's login intact
+        // and make the same session store available on resume.
+        if self.agy_api_key() {
+            args.extend(["--app-data-dir".to_owned(), "cctui-antigravity".to_owned()]);
         }
         let mut env = self.params.env.clone();
         if let (Some(key), Some(model)) = (self.params.row.model_env, self.params.model.as_deref())
@@ -359,6 +369,17 @@ impl AcpSession {
         }
         super::report_agent_version(self.params.row.id, self.init.agent_version.as_deref());
 
+        if self.agy_api_key() {
+            let method = "gemini-api-key";
+            anyhow::ensure!(
+                self.init.auth_methods.iter().any(|id| id == method),
+                "agy acp does not advertise {method} authentication"
+            );
+            self.request("authenticate", serde_json::json!({ "methodId": method }), RPC_TIMEOUT)
+                .await
+                .map_err(|_| anyhow::anyhow!("agy acp could not authenticate with {method}"))?;
+        }
+
         let session = match self.params.resume.clone() {
             Some(resume) => self.reattach(&resume.session_id).await?,
             None => self.create().await?,
@@ -384,7 +405,7 @@ impl AcpSession {
         }
         let first = if self.params.resume.is_some() { None } else { self.first_turn() };
         if let Some(first) = first {
-            self.begin_turn(&session_id, &first, self.params.command_id, None);
+            self.begin_turn(&session_id, &first, self.params.command_id, None).await;
         } else if let Some(command_id) = self.params.command_id {
             crate::adapters::emit(
                 &self.events,
@@ -471,10 +492,12 @@ impl AcpSession {
         }
     }
 
-    /// Under a guard the agent's asking mode stands for the cctui posture.
+    /// The agent can be asking on behalf of a guard or a daemon-side posture.
     fn posture(&self, agent_mode: &str) -> Option<PermissionMode> {
         let posture = normalize::posture(&self.params.row.modes, agent_mode);
-        if self.guard.is_some() && posture == Some(PermissionMode::Ask) {
+        if posture == Some(PermissionMode::Ask)
+            && self.agent_mode().ok().flatten() == self.params.row.modes.ask
+        {
             self.params.permission_mode.or(posture)
         } else {
             posture
@@ -685,7 +708,7 @@ impl AcpSession {
                 if self.turn.is_some() {
                     self.queued.push_back((text, command_id, turn_id));
                 } else {
-                    self.begin_turn(&local_id, &text, command_id, turn_id);
+                    self.begin_turn(&local_id, &text, command_id, turn_id).await;
                 }
             }
             SessionCommand::Interrupt { command_id } => {
@@ -765,6 +788,11 @@ impl AcpSession {
             if let Some(tokens) = protocol::quota_tokens(meta) {
                 self.quota = Some(tokens);
             }
+        }
+        if self.params.row.id == super::rows::ANTIGRAVITY.id
+            && update["sessionUpdate"] == "user_message_chunk"
+        {
+            return;
         }
         for out in self.coalescer.update(update) {
             self.emit_out(local_id, out).await;
@@ -953,7 +981,7 @@ impl AcpSession {
         let _ = self.events.send(AdapterEvent::AskResolved { local_id: self.local_id() }).await;
     }
 
-    fn begin_turn(
+    async fn begin_turn(
         &mut self,
         local_id: &str,
         text: &str,
@@ -961,6 +989,18 @@ impl AcpSession {
         turn_id: Option<Uuid>,
     ) {
         let Some(cx) = self.connection.as_ref().map(AcpConnection::requester) else { return };
+        // agy does not echo live prompts. Record just the visible text once,
+        // before any response, even for queued turns. Resume sends no prompt.
+        if self.params.row.id == super::rows::ANTIGRAVITY.id {
+            let (_, visible) = cctui_proto::injected::split_injected(text);
+            if !visible.trim().is_empty() {
+                self.emit_out(
+                    local_id,
+                    normalize::user_message(visible, &Uuid::new_v4().to_string()),
+                )
+                .await;
+            }
+        }
         self.turns += 1;
         let images = if self.turns == 1 { self.images() } else { Vec::new() };
         let params = protocol::prompt_params(local_id, text, &images);
@@ -1047,7 +1087,7 @@ impl AcpSession {
             return false;
         }
         if let Some((text, command_id, turn_id)) = self.queued.pop_front() {
-            self.begin_turn(&local_id, &text, command_id, turn_id);
+            self.begin_turn(&local_id, &text, command_id, turn_id).await;
         }
         true
     }
