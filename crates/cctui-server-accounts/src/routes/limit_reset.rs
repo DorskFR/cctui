@@ -27,8 +27,26 @@ use cctui_server_kernel::error::AppError;
 /// codex's own `/api/codex/rate-limit-reset-credits/consume` answers `{outcome}`.
 #[must_use]
 pub fn openai_consume_url() -> String {
-    std::env::var("CCTUI_OPENAI_RESET_CREDITS_CONSUME_URL")
-        .unwrap_or_else(|_| format!("{}/consume", gateway::openai_reset_credits_url()))
+    consume_url_override().unwrap_or_else(|| {
+        std::env::var("CCTUI_OPENAI_RESET_CREDITS_CONSUME_URL")
+            .unwrap_or_else(|_| format!("{}/consume", gateway::openai_reset_credits_url()))
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static CONSUME_URL: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn consume_url_override() -> Option<String> {
+    CONSUME_URL.with_borrow(Clone::clone)
+}
+
+#[cfg(not(test))]
+const fn consume_url_override() -> Option<String> {
+    None
 }
 
 #[must_use]
