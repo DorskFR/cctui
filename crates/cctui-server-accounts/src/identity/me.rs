@@ -84,51 +84,70 @@ pub async fn revoke_current_key<S: IdentityContext>(
     };
     let hash = cctui_server_kernel::auth::sha256_hex(&token);
 
-    if revoke_by_hash(state.pool(), &hash).await? == 0 {
+    let mut tx = state.pool().begin().await?;
+    let retired = retire_hash(&mut tx, &hash).await?;
+    tx.commit().await?;
+    if retired.rows == 0 {
         return Err(AppError::new(StatusCode::NOT_FOUND, "this credential is already revoked"));
     }
 
     // The positive-auth cache would otherwise keep the dead key working for its TTL.
     state.auth_config().purge(&hash);
+    for dispatcher in retired.dispatchers {
+        state.bus().evict_dispatcher(dispatcher);
+    }
     tracing::info!(user_id = %ctx.user_id, key_id = %ctx.key_id, "key revoked by its holder");
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Retire every row `AuthConfig::resolve` would accept this hash from, in one
-/// transaction. Returns how many rows stopped being usable.
+/// Retire every row auth would accept this hash from, in one transaction.
 ///
-/// All three are needed: `resolve` falls back from `auth_keys` to the legacy
-/// tables, so revoking only the first leaves the credential working with the
-/// owner's full ceiling.
+/// Returns how many rows stopped being usable.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "revoke_by_hash"))]
 pub async fn revoke_by_hash(pool: &sqlx::PgPool, hash: &str) -> Result<u64, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    let keys = sqlx::query(
-        "UPDATE auth_keys SET revoked_at = now() WHERE key_hash = $1 AND revoked_at IS NULL",
-    )
-    .bind(hash)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-    let tokens = sqlx::query(
-        "UPDATE user_tokens SET revoked_at = now() WHERE token_hash = $1 AND revoked_at IS NULL",
-    )
-    .bind(hash)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-    // `users.key_hash` is NOT NULL, so a legacy single-token credential is
-    // retired by rotating the column to a value no sha256 can equal, the way
-    // `seed_admin` keeps the seeded row off that path.
-    let legacy = sqlx::query(
-        "UPDATE users SET key_hash = 'revoked-' || gen_random_uuid()::text WHERE key_hash = $1",
-    )
-    .bind(hash)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
+    let retired = retire_hash(&mut tx, hash).await?;
     tx.commit().await?;
-    Ok(keys + tokens + legacy)
+    Ok(retired.rows)
+}
+
+/// What [`retire_hash`] stopped.
+#[derive(Debug, Default)]
+pub struct Retired {
+    pub rows: u64,
+    /// Dispatchers whose key this was: their live sockets must be evicted.
+    pub dispatchers: Vec<uuid::Uuid>,
+}
+
+/// Retire `hash` everywhere auth reads it, inside the caller's transaction.
+///
+/// Covers `auth_keys`, `user_tokens`, `machines`, `users.key_hash` and
+/// `dispatchers`. Every revoke path goes through here: a mirror left live
+/// would keep the credential working.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "retire_hash"))]
+pub async fn retire_hash(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    hash: &str,
+) -> Result<Retired, sqlx::Error> {
+    let mut rows = 0;
+    for sql in [
+        "UPDATE auth_keys SET revoked_at = now() WHERE key_hash = $1 AND revoked_at IS NULL",
+        "UPDATE user_tokens SET revoked_at = now() WHERE token_hash = $1 AND revoked_at IS NULL",
+        "UPDATE machines SET revoked_at = now() WHERE key_hash = $1 AND revoked_at IS NULL",
+        // `users.key_hash` is NOT NULL: rotate it to a value no sha256 can equal.
+        "UPDATE users SET key_hash = 'revoked-' || gen_random_uuid()::text WHERE key_hash = $1",
+    ] {
+        rows += sqlx::query(sql).bind(hash).execute(&mut **tx).await?.rows_affected();
+    }
+    let dispatchers: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "UPDATE dispatchers SET revoked_at = now() \
+         WHERE key_hash = $1 AND revoked_at IS NULL RETURNING id",
+    )
+    .bind(hash)
+    .fetch_all(&mut **tx)
+    .await?;
+    rows += dispatchers.len() as u64;
+    Ok(Retired { rows, dispatchers })
 }
 
 #[cfg(test)]
@@ -225,7 +244,7 @@ mod tests {
     async fn revoking_a_legacy_users_key_hash_credential_retires_it() {
         let name = "revoking_a_legacy_users_key_hash_credential_retires_it";
         let Some(pool) = test_pool(name).await else { return };
-        let token = format!("legacy-{}", Uuid::new_v4());
+        let token = format!("cctui_u_legacy-{}", Uuid::new_v4());
         let hash = sha256_hex(&token);
         let user_id = seed_user(&pool, &hash).await;
 

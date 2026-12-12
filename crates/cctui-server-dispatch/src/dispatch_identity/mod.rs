@@ -80,17 +80,8 @@ fn check_register(req: &RegisterRequest) -> Result<(), String> {
     Ok(())
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "dispatcher_of"))]
 async fn dispatcher_of(pool: &PgPool, key: &str) -> Result<Option<(Uuid, Uuid)>, sqlx::Error> {
-    sqlx::query_as::<_, (Uuid, Uuid)>(
-        "SELECT d.id, d.user_id FROM dispatchers d \
-         JOIN users u ON u.id = d.user_id \
-         WHERE d.key_hash = $1 AND d.revoked_at IS NULL AND d.deleted_at IS NULL \
-         AND u.revoked_at IS NULL AND u.disabled_at IS NULL",
-    )
-    .bind(cctui_server_kernel::auth::sha256_hex(key))
-    .fetch_optional(pool)
-    .await
+    crate::targets::dispatcher::live_dispatcher(pool, key).await
 }
 
 struct Registration<'a> {
