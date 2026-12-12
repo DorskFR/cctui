@@ -750,4 +750,131 @@ mod tests {
             Some(2)
         );
     }
+
+    mod resync {
+        use cctui_proto::ws::ServerEvent;
+
+        use super::{App, ConversationAction, PageKind, line, open, page};
+        use crate::app::action::Effect;
+        use crate::app::conversation_store::PageRequest;
+        use crate::app::server_event::to_actions;
+        use crate::app::toast::Level;
+        use crate::app::{Action, reduce};
+
+        fn resync(app: &mut App, session_id: &str) -> Vec<Effect> {
+            let event = ServerEvent::Resync { session_id: Some(session_id.to_owned()) };
+            to_actions(event).into_iter().flat_map(|action| reduce(app, action)).collect()
+        }
+
+        fn live(app: &mut App, seq: i64, text: &str) {
+            reduce(
+                app,
+                Action::StreamLine {
+                    session_id: "s-a".to_owned(),
+                    seq: Some(seq),
+                    line: Some(Box::new(line(text))),
+                    usage: None,
+                },
+            );
+        }
+
+        fn gap_fetches(effects: &[Effect]) -> Vec<(String, PageRequest)> {
+            effects
+                .iter()
+                .filter_map(|e| match e {
+                    Effect::LoadConversationPage {
+                        session_id, kind: PageKind::Gap, page, ..
+                    } => Some((session_id.clone(), *page)),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn texts(app: &App) -> Vec<String> {
+            app.conversation("s-a")
+                .map(|store| store.lines().map(|l| l.text.clone()).collect())
+                .unwrap_or_default()
+        }
+
+        fn opened_at_seq_six() -> App {
+            let mut app = super::app();
+            open(&mut app, "s-a".to_owned());
+            page(&mut app, PageKind::Latest, &[(4, "a"), (5, "b")], false);
+            live(&mut app, 6, "c");
+            app
+        }
+
+        #[test]
+        fn a_resync_for_the_open_conversation_fetches_the_gap_once_from_the_last_event() {
+            let mut app = opened_at_seq_six();
+
+            let mut effects = resync(&mut app, "s-a");
+            effects.extend(resync(&mut app, "s-a"));
+
+            assert_eq!(
+                gap_fetches(&effects),
+                vec![("s-a".to_owned(), PageRequest::after(6))],
+                "one gap fetch from the last event held, however many resyncs arrive"
+            );
+        }
+
+        #[test]
+        fn the_resync_gap_merges_in_order_and_keeps_the_viewport() {
+            let mut app = opened_at_seq_six();
+            app.follow_tail = false;
+            app.scroll_offset = 1;
+            app.line_cursor = Some(1);
+
+            assert_eq!(gap_fetches(&resync(&mut app, "s-a")).len(), 1);
+            live(&mut app, 9, "f");
+            page(&mut app, PageKind::Gap, &[(7, "d"), (8, "e"), (9, "f")], false);
+
+            assert_eq!(texts(&app), ["a", "b", "c", "d", "e", "f"]);
+            assert!(!app.follow_tail);
+            assert_eq!(app.scroll_offset, 1);
+            assert_eq!(app.line_cursor, Some(1));
+            assert!(!app.pending_prepend, "a tail merge must not shift the viewport");
+        }
+
+        #[test]
+        fn a_failed_resync_gap_is_shown_and_a_later_resync_retries_it() {
+            let mut app = opened_at_seq_six();
+            assert_eq!(gap_fetches(&resync(&mut app, "s-a")).len(), 1);
+            let before = app.toasts.latest().cloned();
+
+            reduce(
+                &mut app,
+                Action::Conversation(ConversationAction::Failed {
+                    session_id: "s-a".to_owned(),
+                    kind: PageKind::Gap,
+                    claim: None,
+                }),
+            );
+
+            let shown =
+                app.toasts.latest().filter(|t| matches!(t.level, Level::Warn | Level::Error));
+            assert!(
+                shown.is_some() && shown.map(|t| &t.text) != before.as_ref().map(|t| &t.text),
+                "a lost gap must be visible, not silent"
+            );
+            assert_eq!(
+                gap_fetches(&resync(&mut app, "s-a")),
+                vec![("s-a".to_owned(), PageRequest::after(6))],
+                "the failure releases the debounce"
+            );
+        }
+
+        #[test]
+        fn a_resync_for_a_conversation_that_is_not_open_fetches_no_conversation() {
+            let mut app = opened_at_seq_six();
+            assert!(gap_fetches(&resync(&mut app, "s-b")).is_empty());
+
+            reduce(&mut app, Action::LeaveConversation);
+            let effects = resync(&mut app, "s-a");
+            assert!(
+                !effects.iter().any(|e| matches!(e, Effect::LoadConversationPage { .. })),
+                "a closed conversation is caught up by the next open"
+            );
+        }
+    }
 }
