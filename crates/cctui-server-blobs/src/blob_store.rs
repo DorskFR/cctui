@@ -747,6 +747,94 @@ mod tests {
         assert!(row_gone && !object.exists(), "row and object both go once the store recovers");
     }
 
+    /// Between the half hour `AGED` rows sit at and the hour other sweeps use,
+    /// so concurrent tests never see these rows.
+    const FAIR_GRACE: std::time::Duration = std::time::Duration::from_mins(35);
+
+    async fn pin(root: &Path, hash: &str) -> Vec<u8> {
+        let object = root.join(hash);
+        let bytes = tokio::fs::read(&object).await.unwrap();
+        tokio::fs::remove_file(&object).await.unwrap();
+        tokio::fs::create_dir(&object).await.unwrap();
+        tokio::fs::write(object.join("pinned"), b"").await.unwrap();
+        bytes
+    }
+
+    async fn sweep_until_gone(pool: &sqlx::PgPool, store: &BlobStore, hashes: &[String]) -> i64 {
+        let mut sweeps = 0;
+        loop {
+            let left: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM daemon_blobs WHERE hash = ANY($1)")
+                    .bind(hashes)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+            if left == 0 || sweeps == 4 {
+                return left;
+            }
+            sweep_unreferenced_with(pool, store, FAIR_GRACE).await.unwrap();
+            sweeps += 1;
+        }
+    }
+
+    #[tokio::test]
+    async fn blobs_that_keep_failing_to_delete_do_not_starve_newer_ones() {
+        let Some(pool) = gc_pool("blob_sweep_fair").await else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let store_ = BlobStore::File(dir.path().to_owned());
+        let mut stuck = Vec::new();
+        let mut bytes = Vec::new();
+        for i in 0..SWEEP_BATCH {
+            let hash = store(&pool, &store_, "stuck").await;
+            sqlx::query(
+                "UPDATE daemon_blobs SET created_at = \
+                 now() - interval '55 minutes' + make_interval(secs => $2::float8) \
+                 WHERE hash = $1",
+            )
+            .bind(&hash)
+            .bind(i)
+            .execute(&pool)
+            .await
+            .unwrap();
+            bytes.push(pin(dir.path(), &hash).await);
+            stuck.push(hash);
+        }
+        let newer = store(&pool, &store_, "newer").await;
+        sqlx::query(
+            "UPDATE daemon_blobs SET created_at = now() - interval '45 minutes' WHERE hash = $1",
+        )
+        .bind(&newer)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let newer_left = sweep_until_gone(&pool, &store_, std::slice::from_ref(&newer)).await;
+        let stuck_kept: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM daemon_blobs WHERE hash = ANY($1)")
+                .bind(&stuck)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        for (hash, bytes) in stuck.iter().zip(&bytes) {
+            let object = dir.path().join(hash);
+            tokio::fs::remove_dir_all(&object).await.unwrap();
+            tokio::fs::write(&object, bytes).await.unwrap();
+        }
+        let stuck_left = sweep_until_gone(&pool, &store_, &stuck).await;
+        let mut all = stuck.clone();
+        all.push(newer.clone());
+        sqlx::query("DELETE FROM daemon_blobs WHERE hash = ANY($1)")
+            .bind(&all)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        assert_eq!(newer_left, 0, "sweeps reach the newer blob past the failing ones");
+        assert!(!dir.path().join(&newer).exists(), "its bytes go with it");
+        assert_eq!(stuck_kept, SWEEP_BATCH, "every failed delete keeps its row");
+        assert_eq!(stuck_left, 0, "the sweep comes back to the failed ones once they recover");
+    }
+
     /// Makes the commit of any transaction that deletes `hash`'s row fail.
     struct FailingCommit {
         name: String,
