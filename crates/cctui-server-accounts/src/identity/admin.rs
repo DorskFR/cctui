@@ -15,7 +15,7 @@ use cctui_server_kernel::auth::{
     AuthContext, Scope, machine_token, mint_secret, sha256_hex, user_token,
 };
 use cctui_server_kernel::error::AppError;
-use cctui_server_kernel::key_authority::{Grant, ManagedKey};
+use cctui_server_kernel::key_authority::{Grant, Locked, ManagedKey};
 
 pub use cctui_proto::api::admin::{
     ApiKeyRow, CreateUserRequest, CreateUserResponse, MachineRow, MintKeyRequest, MintKeyResponse,
@@ -632,17 +632,23 @@ fn self_or_admin(ctx: &AuthContext, target: Uuid) -> Result<(), AppError> {
     }
 }
 
-/// 404 unless `user_id` owns `key_id`; 403 unless the caller could have issued it.
+/// 401 if the caller's key died since it authenticated, 404 unless `user_id`
+/// owns a live `key_id`, 403 unless the caller could have issued it. Both keys
+/// stay locked until `tx` ends.
 async fn may_manage(
-    pool: &sqlx::PgPool,
+    tx: &mut sqlx::PgConnection,
     ctx: &AuthContext,
+    human: bool,
     user_id: Uuid,
     key_id: Uuid,
 ) -> Result<(), AppError> {
-    let Some(target) = ManagedKey::load(pool, user_id, key_id).await? else {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "key not found"));
+    let target = match ManagedKey::lock(tx, ctx.key_id, user_id, key_id).await? {
+        Locked::CallerGone => {
+            return Err(AppError::new(StatusCode::UNAUTHORIZED, "this key is no longer valid"));
+        }
+        Locked::Missing => return Err(AppError::new(StatusCode::NOT_FOUND, "key not found")),
+        Locked::Target(target) => target,
     };
-    let human = cctui_server_kernel::auth::is_human_credential(pool, ctx).await?;
     if cctui_server_kernel::key_authority::may_manage(ctx, human, &target) {
         Ok(())
     } else {
@@ -810,13 +816,13 @@ pub async fn set_key_acls<S: IdentityContext>(
     Json(req): Json<SetAclsRequest>,
 ) -> Result<StatusCode, AppError> {
     self_or_admin(&ctx, user_id)?;
-    may_manage(state.pool(), &ctx, user_id, key_id).await?;
+    let human = cctui_server_kernel::auth::is_human_credential(state.pool(), &ctx).await?;
+    let mut tx = state.pool().begin().await?;
+    may_manage(&mut tx, &ctx, human, user_id, key_id).await?;
     let requested = parse_scopes(&req.scopes)?;
-    let ceiling = cctui_server_kernel::store::acls::user_ceiling(state.pool(), user_id).await?;
+    let ceiling = cctui_server_kernel::store::acls::user_ceiling(&mut *tx, user_id).await?;
     let grant = Grant::delegated(&ctx, &ceiling, requested, None);
     let granted = grant.scopes();
-
-    let mut tx = state.pool().begin().await?;
     cctui_server_kernel::key_authority::replace_key_scopes(&mut tx, key_id, &grant).await?;
     tx.commit().await?;
     state.auth_config().purge_all();
@@ -838,8 +844,10 @@ pub async fn revoke_user_key<S: IdentityContext>(
 ) -> Result<StatusCode, AppError> {
     self_or_admin(&ctx, user_id)?;
     require_human(state.pool(), &ctx).await?;
-    may_manage(state.pool(), &ctx, user_id, key_id).await?;
-    let (hash, retired) = revoke_key_rows(state.pool(), user_id, key_id).await?;
+    let mut tx = state.pool().begin().await?;
+    may_manage(&mut tx, &ctx, true, user_id, key_id).await?;
+    let (hash, retired) = revoke_key_rows(&mut tx, user_id, key_id).await?;
+    tx.commit().await?;
     state.auth_config().purge(&hash);
     for dispatcher in retired.dispatchers {
         state.bus().evict_dispatcher(dispatcher);
@@ -850,24 +858,22 @@ pub async fn revoke_user_key<S: IdentityContext>(
 
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "revoke_key_rows", target_user_id = %user_id, key_id = %key_id))]
 async fn revoke_key_rows(
-    pool: &sqlx::PgPool,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     user_id: Uuid,
     key_id: Uuid,
 ) -> Result<(String, crate::identity::me::Retired), AppError> {
-    let mut tx = pool.begin().await?;
     let hash: Option<String> = sqlx::query_scalar(
         "SELECT key_hash FROM auth_keys \
          WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL FOR UPDATE",
     )
     .bind(key_id)
     .bind(user_id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await?;
     let Some(hash) = hash else {
         return Err(AppError::new(StatusCode::NOT_FOUND, "key not found"));
     };
-    let retired = crate::identity::me::retire_hash(&mut tx, &hash).await?;
-    tx.commit().await?;
+    let retired = crate::identity::me::retire_hash(tx, &hash).await?;
     Ok((hash, retired))
 }
 
@@ -1098,6 +1104,17 @@ mod tests {
         assert!(!ctx.has(Scope::Admin));
     }
 
+    async fn revoke_rows(
+        pool: &sqlx::PgPool,
+        user_id: Uuid,
+        key_id: Uuid,
+    ) -> Result<(String, crate::identity::me::Retired), AppError> {
+        let mut tx = pool.begin().await?;
+        let revoked = revoke_key_rows(&mut tx, user_id, key_id).await?;
+        tx.commit().await?;
+        Ok(revoked)
+    }
+
     async fn waiting_behind(pool: &sqlx::PgPool, holder: i32) -> i64 {
         sqlx::query_scalar(
             "WITH RECURSIVE blocked(pid) AS ( \
@@ -1204,7 +1221,7 @@ mod tests {
         let key_id = register(&pool, user_id, &hash, "user").await;
         assert!(resolves(&pool, &token).await, "the primary key works before revoke");
 
-        let (retired_hash, retired) = revoke_key_rows(&pool, user_id, key_id).await.unwrap();
+        let (retired_hash, retired) = revoke_rows(&pool, user_id, key_id).await.unwrap();
         assert_eq!(retired_hash, hash);
         assert!(retired.rows >= 2, "auth_keys and users.key_hash are both retired");
 
@@ -1217,7 +1234,7 @@ mod tests {
                 .await
                 .unwrap();
         assert!(!still_primary, "users.key_hash no longer holds the secret");
-        let again = revoke_key_rows(&pool, user_id, key_id).await;
+        let again = revoke_rows(&pool, user_id, key_id).await;
         assert_eq!(again.err().map(|e| e.status()), Some(StatusCode::NOT_FOUND));
     }
 
@@ -1289,7 +1306,7 @@ mod tests {
             .await
             .unwrap();
 
-        let (_, retired) = revoke_key_rows(&pool, user_id, key_id).await.unwrap();
+        let (_, retired) = revoke_rows(&pool, user_id, key_id).await.unwrap();
         assert_eq!(retired.dispatchers, vec![dispatcher_id], "its live socket gets evicted");
         let revoked: bool =
             sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM dispatchers WHERE id = $1")

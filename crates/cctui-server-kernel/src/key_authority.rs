@@ -159,24 +159,55 @@ pub struct ManagedKey {
     pub expires_at: Option<DateTime<Utc>>,
 }
 
+#[derive(Debug, Clone)]
+pub enum Locked {
+    /// The caller's key, or its owner, was revoked or expired since it authenticated.
+    CallerGone,
+    Missing,
+    Target(ManagedKey),
+}
+
 impl ManagedKey {
-    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "ManagedKey::load", user_id = %user_id, key_id = %key_id))]
-    pub async fn load(
-        pool: &sqlx::PgPool,
+    /// Lock the caller's and the target's `auth_keys` rows until `conn`'s
+    /// transaction ends, then load the target. A caller without a row (a legacy
+    /// credential) has nothing to re-check.
+    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "ManagedKey::lock", user_id = %user_id, key_id = %key_id))]
+    pub async fn lock(
+        conn: &mut sqlx::PgConnection,
+        caller: Uuid,
         user_id: Uuid,
         key_id: Uuid,
-    ) -> Result<Option<Self>, sqlx::Error> {
-        let row: Option<(Option<DateTime<Utc>>,)> =
-            sqlx::query_as("SELECT expires_at FROM auth_keys WHERE id = $1 AND user_id = $2")
-                .bind(key_id)
-                .bind(user_id)
-                .fetch_optional(pool)
-                .await?;
-        let Some((expires_at,)) = row else { return Ok(None) };
-        let grant = crate::store::acls::key_grant(pool, key_id).await?;
-        let ceiling = crate::store::acls::user_ceiling(pool, user_id).await?;
+    ) -> Result<Locked, sqlx::Error> {
+        #[derive(sqlx::FromRow)]
+        struct Row {
+            id: Uuid,
+            user_id: Uuid,
+            expires_at: Option<DateTime<Utc>>,
+            revoked: bool,
+            live: bool,
+        }
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT k.id, k.user_id, k.expires_at, k.revoked_at IS NOT NULL AS revoked, \
+             k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at > now()) \
+             AND u.revoked_at IS NULL AND u.disabled_at IS NULL AS live \
+             FROM auth_keys k JOIN users u ON u.id = k.user_id \
+             WHERE k.id = ANY($1) ORDER BY k.id FOR UPDATE OF k",
+        )
+        .bind([caller, key_id].as_slice())
+        .fetch_all(&mut *conn)
+        .await?;
+        if rows.iter().any(|r| r.id == caller && !r.live) {
+            return Ok(Locked::CallerGone);
+        }
+        let Some(row) =
+            rows.into_iter().find(|r| r.id == key_id && r.user_id == user_id && !r.revoked)
+        else {
+            return Ok(Locked::Missing);
+        };
+        let grant = crate::store::acls::key_grant(&mut *conn, key_id).await?;
+        let ceiling = crate::store::acls::user_ceiling(&mut *conn, user_id).await?;
         let scopes = grant.intersection(&ceiling).copied().collect();
-        Ok(Some(Self { id: key_id, user_id, scopes, expires_at }))
+        Ok(Locked::Target(Self { id: key_id, user_id, scopes, expires_at: row.expires_at }))
     }
 }
 
@@ -310,37 +341,6 @@ mod tests {
         assert_eq!(dispatcher.scopes(), &set(&[Scope::Read, Scope::Spawn]));
     }
 
-    fn target(
-        caller: &AuthContext,
-        scopes: &[Scope],
-        expires_at: Option<DateTime<Utc>>,
-    ) -> ManagedKey {
-        ManagedKey { id: Uuid::new_v4(), user_id: caller.user_id, scopes: set(scopes), expires_at }
-    }
-
-    #[test]
-    fn only_a_credential_that_could_have_issued_a_key_manages_it() {
-        let now = Utc::now();
-        let full = [Scope::Read, Scope::Spawn];
-        let reader = ctx(&[Scope::Read], None);
-        assert!(!may_manage(&reader, true, &target(&reader, &full, None)), "wider");
-        assert!(may_manage(&reader, true, &target(&reader, &[Scope::Read], None)));
-
-        let brief = ctx(&full, Some(now + Duration::days(1)));
-        assert!(!may_manage(&brief, true, &target(&brief, &full, None)), "non-expiring target");
-        assert!(!may_manage(&brief, true, &target(&brief, &full, Some(now + Duration::days(2)))));
-        assert!(may_manage(&brief, true, &target(&brief, &full, Some(now))));
-
-        let own = ManagedKey { id: reader.key_id, ..target(&reader, &full, None) };
-        assert!(may_manage(&reader, false, &own), "a key may always manage itself");
-        assert!(!may_manage(&reader, false, &target(&reader, &[], None)), "not a person's key");
-
-        let mut stranger = target(&reader, &[], None);
-        stranger.user_id = Uuid::new_v4();
-        assert!(!may_manage(&reader, true, &stranger), "another owner's key");
-        assert!(may_manage(&ctx(&[Scope::Admin], None), false, &stranger), "admin");
-    }
-
     #[test]
     fn an_enrolled_key_holds_nothing_its_enroller_lacks() {
         let ceiling = set(&[Scope::Read, Scope::Spawn, Scope::Dispatch, Scope::Enroll]);
@@ -374,5 +374,36 @@ mod tests {
             None
         );
         assert_eq!(Grant::dispatcher_enrollment(&lasting, &ceiling).unwrap().expires_at(), None);
+    }
+
+    fn target(
+        caller: &AuthContext,
+        scopes: &[Scope],
+        expires_at: Option<DateTime<Utc>>,
+    ) -> ManagedKey {
+        ManagedKey { id: Uuid::new_v4(), user_id: caller.user_id, scopes: set(scopes), expires_at }
+    }
+
+    #[test]
+    fn only_a_credential_that_could_have_issued_a_key_manages_it() {
+        let now = Utc::now();
+        let full = [Scope::Read, Scope::Spawn];
+        let reader = ctx(&[Scope::Read], None);
+        assert!(!may_manage(&reader, true, &target(&reader, &full, None)), "wider");
+        assert!(may_manage(&reader, true, &target(&reader, &[Scope::Read], None)));
+
+        let brief = ctx(&full, Some(now + Duration::days(1)));
+        assert!(!may_manage(&brief, true, &target(&brief, &full, None)), "non-expiring target");
+        assert!(!may_manage(&brief, true, &target(&brief, &full, Some(now + Duration::days(2)))));
+        assert!(may_manage(&brief, true, &target(&brief, &full, Some(now))));
+
+        let own = ManagedKey { id: reader.key_id, ..target(&reader, &full, None) };
+        assert!(may_manage(&reader, false, &own), "a key may always manage itself");
+        assert!(!may_manage(&reader, false, &target(&reader, &[], None)), "not a person's key");
+
+        let mut stranger = target(&reader, &[], None);
+        stranger.user_id = Uuid::new_v4();
+        assert!(!may_manage(&reader, true, &stranger), "another owner's key");
+        assert!(may_manage(&ctx(&[Scope::Admin], None), false, &stranger), "admin");
     }
 }
