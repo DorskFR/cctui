@@ -17,11 +17,12 @@ use axum::extract::{State, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::{Extension, Json, response};
+use cctui_proto::api::enroll::EnrollDispatcherResponse;
 use cctui_proto::api::{DaemonAuthRequest, DaemonAuthResponse};
 use cctui_proto::ws::{DispatcherFrameDown, DispatcherFrameUp};
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -86,13 +87,6 @@ pub struct EnrollRequest {
     pub pool: Option<String>,
 }
 
-#[derive(Serialize)]
-pub struct EnrollResponse {
-    pub dispatcher_id: Uuid,
-    pub dispatcher_key: String,
-    pub server_version: &'static str,
-}
-
 /// `POST /api/v1/dispatcher/enroll` — user token mints a dispatcher identity.
 /// The key is returned ONCE and only its hash + a preview are persisted (same
 /// discipline as the machine enroll).
@@ -105,7 +99,7 @@ pub async fn enroll<S: DispatchCore + crate::hooks::DispatchAccountStore>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
     Json(req): Json<EnrollRequest>,
-) -> Result<Json<EnrollResponse>, AppError> {
+) -> Result<Json<EnrollDispatcherResponse>, AppError> {
     // Enrolling a dispatcher requires the `enroll` scope; admin holds
     // it by ceiling. The dispatcher is owned by the caller's user.
     ctx.requires(Scope::Enroll).map_err(|s| AppError::new(s, "the enroll scope is required"))?;
@@ -149,6 +143,7 @@ pub async fn enroll<S: DispatchCore + crate::hooks::DispatchAccountStore>(
     let grant = cctui_server_kernel::key_authority::Grant::dispatcher_enrollment(&ctx, &ceiling)
         .ok_or_else(|| AppError::new(StatusCode::FORBIDDEN, "the enroll scope is required"))?;
 
+    let expires_at = grant.expires_at();
     insert_dispatcher(
         state.pool(),
         NewDispatcher {
@@ -162,39 +157,17 @@ pub async fn enroll<S: DispatchCore + crate::hooks::DispatchAccountStore>(
             default_account_provider: provider,
             default_pool_id,
         },
+        grant,
     )
     .await?;
 
-    // Mirror the enrollment key into the unified api_keys table. The
-    // dispatcher WS still authenticates via the dispatchers.key_hash path, so
-    // this is for inventory/management parity.
-    let preview = token_preview(&token);
-    if let Err(e) = cctui_server_kernel::auth::register_key(
-        state.pool(),
-        cctui_server_kernel::auth::NewKey {
-            user_id,
-            key_hash: &key_hash,
-            key_preview: Some(&preview),
-            label: Some(name),
-            kind: "dispatcher",
-            machine_id: None,
-            dispatcher_id: Some(dispatcher_id),
-            session_id: None,
-            passkey_id: None,
-        },
-        grant,
-    )
-    .await
-    {
-        tracing::warn!("failed to register dispatcher key in api_keys: {e}");
-    }
+    tracing::info!(%user_id, %dispatcher_id, name, kind, ?expires_at, "dispatcher enrolled");
 
-    tracing::info!(%user_id, %dispatcher_id, name, kind, "dispatcher enrolled");
-
-    Ok(Json(EnrollResponse {
+    Ok(Json(EnrollDispatcherResponse {
         dispatcher_id,
         dispatcher_key: token,
-        server_version: env!("CARGO_PKG_VERSION"),
+        server_version: env!("CARGO_PKG_VERSION").to_owned(),
+        expires_at,
     }))
 }
 
@@ -307,7 +280,12 @@ struct NewDispatcher<'a> {
         user_id = %row.user_id,
     ),
 )]
-async fn insert_dispatcher(pool: &sqlx::PgPool, row: NewDispatcher<'_>) -> Result<(), AppError> {
+async fn insert_dispatcher(
+    pool: &sqlx::PgPool,
+    row: NewDispatcher<'_>,
+    grant: cctui_server_kernel::key_authority::Grant,
+) -> Result<(), AppError> {
+    let mut tx = pool.begin().await?;
     sqlx::query(
         "INSERT INTO dispatchers \
            (id, user_id, name, kind, key_hash, key_preview, \
@@ -319,11 +297,11 @@ async fn insert_dispatcher(pool: &sqlx::PgPool, row: NewDispatcher<'_>) -> Resul
     .bind(row.name)
     .bind(row.kind)
     .bind(row.key_hash)
-    .bind(row.key_preview)
+    .bind(&row.key_preview)
     .bind(row.default_account_id)
     .bind(row.default_account_provider)
     .bind(row.default_pool_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| {
         if let sqlx::Error::Database(dbe) = &e
@@ -336,6 +314,23 @@ async fn insert_dispatcher(pool: &sqlx::PgPool, row: NewDispatcher<'_>) -> Resul
         }
         AppError::from(e)
     })?;
+    cctui_server_kernel::auth::register_key(
+        &mut *tx,
+        cctui_server_kernel::auth::NewKey {
+            user_id: row.user_id,
+            key_hash: row.key_hash,
+            key_preview: Some(&row.key_preview),
+            label: Some(row.name),
+            kind: "dispatcher",
+            machine_id: None,
+            dispatcher_id: Some(row.id),
+            session_id: None,
+            passkey_id: None,
+        },
+        grant,
+    )
+    .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -413,7 +408,7 @@ async fn resolve_dispatcher_key(state: &impl DispatchCore, key: &str) -> Option<
 /// Resolve a dispatcher key to `(dispatcher_id, user_id)`.
 ///
 /// It reads `dispatchers` rather than `AuthConfig::validate`, so a key whose
-/// `auth_keys` row was revoked is refused here too, as are revoked dispatchers
+/// `auth_keys` row was revoked or has expired is refused here too, as are revoked dispatchers
 /// and disabled or revoked owners.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "live_dispatcher"))]
 pub(crate) async fn live_dispatcher(
@@ -425,8 +420,8 @@ pub(crate) async fn live_dispatcher(
          JOIN users u ON u.id = d.user_id \
          WHERE d.key_hash = $1 AND d.revoked_at IS NULL AND d.deleted_at IS NULL \
          AND u.revoked_at IS NULL AND u.disabled_at IS NULL \
-         AND NOT EXISTS (SELECT 1 FROM auth_keys k \
-                         WHERE k.key_hash = d.key_hash AND k.revoked_at IS NOT NULL)",
+         AND NOT EXISTS (SELECT 1 FROM auth_keys k WHERE k.key_hash = d.key_hash \
+                         AND (k.revoked_at IS NOT NULL OR k.expires_at <= now()))",
     )
     .bind(sha256_hex(key))
     .fetch_optional(pool)

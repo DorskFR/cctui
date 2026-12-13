@@ -1,6 +1,7 @@
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::{Extension, Json};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -29,6 +30,7 @@ pub struct EnrollResponse {
     pub machine_id: Uuid,
     pub machine_key: String,
     pub server_version: &'static str,
+    pub expires_at: Option<DateTime<Utc>>,
 }
 
 #[tracing::instrument(
@@ -56,7 +58,8 @@ pub async fn enroll<S: DispatchCore>(
         Some("ephemeral") => "ephemeral",
         _ => "persistent",
     };
-    let (machine_id, token) = enroll_machine(state.pool(), &ctx, &req.hostname, kind).await?;
+    let (machine_id, token, expires_at) =
+        enroll_machine(state.pool(), &ctx, &req.hostname, kind).await?;
     cctui_server_kernel::events::record(
         state.pool(),
         state.bus(),
@@ -74,6 +77,7 @@ pub async fn enroll<S: DispatchCore>(
         machine_id = %machine_id,
         hostname = %req.hostname,
         kind,
+        ?expires_at,
         "machine enrolled"
     );
 
@@ -81,12 +85,13 @@ pub async fn enroll<S: DispatchCore>(
         machine_id,
         machine_key: token,
         server_version: env!("CARGO_PKG_VERSION"),
+        expires_at,
     }))
 }
 
-/// Create the machine row and its key, granted the owner's ceiling minus
-/// `admin`. The ceiling is read before anything is written: a DB error fails
-/// the enroll instead of minting a scopeless key.
+/// Create the machine row and its key, delegated by `enroller`. The ceiling is
+/// read before anything is written: a DB error fails the enroll instead of
+/// minting a scopeless key.
 #[tracing::instrument(
     target = "otel",
     skip_all,
@@ -97,11 +102,12 @@ async fn enroll_machine(
     enroller: &AuthContext,
     hostname: &str,
     kind: &str,
-) -> Result<(Uuid, String), AppError> {
+) -> Result<(Uuid, String, Option<DateTime<Utc>>), AppError> {
     let user_id = enroller.user_id;
     let ceiling = cctui_server_kernel::store::acls::user_ceiling(pool, user_id).await?;
     let grant = cctui_server_kernel::key_authority::Grant::machine_enrollment(enroller, ceiling)
         .ok_or_else(|| AppError::new(StatusCode::FORBIDDEN, "the enroll scope is required"))?;
+    let expires_at = grant.expires_at();
     let machine_id = Uuid::new_v4();
     let token = machine_token(&mint_secret());
     let key_hash = sha256_hex(&token);
@@ -138,7 +144,7 @@ async fn enroll_machine(
     )
     .await?;
     tx.commit().await?;
-    Ok((machine_id, token))
+    Ok((machine_id, token, expires_at))
 }
 
 /// Remove a machine using its own credential.
@@ -226,7 +232,7 @@ mod tests {
             user_id,
             key_id: Uuid::new_v4(),
             machine_id: None,
-            scopes: std::iter::once(Scope::Enroll).collect(),
+            scopes: Scope::all().into_iter().collect(),
             expires_at: None,
         }
     }
@@ -278,7 +284,7 @@ mod tests {
         let pool = sqlx::PgPool::connect(&url).await.expect("connect test db");
         let admin = seed_admin_user(&pool).await;
 
-        let (machine_id, token) =
+        let (machine_id, token, _) =
             enroll_machine(&pool, &enroller(admin), "host", "persistent").await.unwrap();
         let granted: Vec<String> = sqlx::query_scalar(
             "SELECT a.scope FROM key_acls a JOIN auth_keys k ON k.id = a.key_id \

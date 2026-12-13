@@ -28,12 +28,7 @@ export interface UserDispatcher {
 
 export type { RenameDispatcher } from "@bindings/RenameDispatcher";
 
-/** Response to a dispatcher enroll — `dispatcher_key` is shown ONCE. */
-export interface EnrollDispatcherResponse {
-  dispatcher_id: string;
-  dispatcher_key: string;
-  server_version: string;
-}
+export type { EnrollDispatcherResponse } from "@bindings/EnrollDispatcherResponse";
 
 export const useDispatchers = (enabled: () => boolean) =>
   createQuery(() => ({

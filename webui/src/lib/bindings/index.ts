@@ -126,6 +126,7 @@ export type * from './DraftStatus';
 export type * from './EffectiveState';
 export type * from './EndReasonInfo';
 export type * from './EndTone';
+export type * from './EnrollDispatcherResponse';
 export type * from './EnvKind';
 export type * from './EnvVar';
 export type * from './EventPage';

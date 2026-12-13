@@ -1,6 +1,21 @@
 use std::path::{Path, PathBuf};
 
 const KERNEL: &str = "cctui-server-kernel";
+const KEY_AUTHORITY: &str = "cctui-server-kernel/src/key_authority.rs";
+
+/// Grants no caller's credential bounds: each is minted only where its policy lives.
+const SERVER_ISSUED: [(&str, &[&str]); 7] = [
+    ("bootstrap_admin", &["cctui-server-kernel/src/auth.rs"]),
+    ("primary", &["cctui-server-accounts/src/identity/admin.rs"]),
+    ("passkey_login", &["cctui-server-accounts/src/routes/passkeys.rs"]),
+    ("device_login", &["cctui-server-accounts/src/routes/device_auth.rs"]),
+    ("machine_rotation", &["cctui-server-accounts/src/identity/admin.rs"]),
+    ("plugin_host", &["cctui-server-extras/src/plugin_host_token.rs"]),
+    ("ephemeral_dispatch", &["cctui-server-dispatch/src/dispatch.rs"]),
+];
+/// Bounded by the issuing credential; any route may call these.
+const DELEGATED: [&str; 3] = ["delegated", "machine_enrollment", "dispatcher_enrollment"];
+const TEST_ONLY: [&str; 1] = ["fixture"];
 const FORBIDDEN: [&str; 4] =
     ["insert into auth_keys", "insert into key_acls", "delete from key_acls", "grant::fixture("];
 
@@ -123,4 +138,119 @@ fn the_scan_sees_the_kernel_insert_and_skips_test_items() {
                   fn f() { Grant::fixture([], None); }\n";
     let found: Vec<usize> = offenders_in(sample).into_iter().map(|(line, _)| line).collect();
     assert_eq!(found, [2, 10, 11, 13]);
+}
+
+fn relative(path: &Path) -> String {
+    let path = path.strip_prefix(crates_dir()).unwrap_or(path);
+    path.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/")
+}
+
+/// Each `Grant` constructor: its name and its whole text, signature and body.
+fn grant_constructors(source: &str) -> Vec<(String, String)> {
+    let start = source.find("impl Grant {").expect("impl Grant");
+    let block = &source[start..];
+    let block = &block[..block.find("\n}\n").expect("end of impl Grant")];
+    let mut fns: Vec<(String, String)> = Vec::new();
+    for line in block.lines().skip(1) {
+        let head = line.strip_prefix("    ").filter(|l| !l.starts_with(' '));
+        let name = head.and_then(|l| {
+            let rest = l.trim_start_matches("pub(crate) ").trim_start_matches("pub ");
+            let rest = rest.trim_start_matches("const ");
+            rest.strip_prefix("fn ").map(|r| r[..r.find(['(', '<']).unwrap_or(r.len())].to_owned())
+        });
+        if let Some(name) = name {
+            fns.push((name, String::new()));
+        }
+        if let Some((_, text)) = fns.last_mut() {
+            text.push_str(line);
+            text.push('\n');
+        }
+    }
+    fns.retain(|(_, text)| {
+        let signature = &text[..text.find('{').unwrap_or(text.len())];
+        signature.contains("-> Self") || signature.contains("-> Option<Self>")
+    });
+    fns
+}
+
+fn call_sites(source: &str, name: &str) -> usize {
+    let call = format!("Grant::{name}(");
+    production_lines(source).iter().filter(|l| l.contains(&call)).count()
+}
+
+#[test]
+fn every_grant_constructor_is_classified_and_enrollment_is_delegated() {
+    let source = std::fs::read_to_string(crates_dir().join(KEY_AUTHORITY)).unwrap();
+    let constructors = grant_constructors(&source);
+    assert!(constructors.len() >= SERVER_ISSUED.len(), "found {constructors:?}");
+    let server: Vec<&str> = SERVER_ISSUED.iter().map(|(name, _)| *name).collect();
+    for (name, text) in &constructors {
+        let classes = [&server[..], &DELEGATED[..], &TEST_ONLY[..]];
+        assert_eq!(
+            classes.iter().filter(|c| c.contains(&name.as_str())).count(),
+            1,
+            "Grant::{name} must be listed once: SERVER_ISSUED (with the files allowed to call \
+             it), DELEGATED or TEST_ONLY"
+        );
+        if DELEGATED.contains(&name.as_str()) && name != "delegated" {
+            assert!(text.contains("Self::delegated("), "Grant::{name} must build on delegated");
+        }
+    }
+    for name in server.iter().chain(&DELEGATED).chain(&TEST_ONLY) {
+        assert!(constructors.iter().any(|(n, _)| n == name), "Grant::{name} no longer exists");
+    }
+}
+
+#[test]
+fn server_issued_grants_are_minted_only_where_allowed() {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(crates_dir()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            rust_sources(&path.join("src"), &mut files);
+        }
+    }
+    let mut stray = Vec::new();
+    let mut seen: Vec<(&str, String)> = Vec::new();
+    for file in files.iter().filter(|f| !is_test_path(f)) {
+        let source = std::fs::read_to_string(file).unwrap();
+        let rel = relative(file);
+        for (name, allowed) in SERVER_ISSUED {
+            if call_sites(&source, name) == 0 {
+                continue;
+            }
+            if allowed.contains(&rel.as_str()) {
+                seen.push((name, rel.clone()));
+            } else {
+                stray.push(format!("Grant::{name} in {rel}"));
+            }
+        }
+    }
+    assert!(
+        stray.is_empty(),
+        "server-issued grants outside their allowlist:\n{}",
+        stray.join("\n")
+    );
+    for (name, allowed) in SERVER_ISSUED {
+        for file in allowed {
+            assert!(
+                seen.iter().any(|(n, f)| *n == name && f == file),
+                "{file} no longer calls Grant::{name}: drop it from the allowlist"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_constructor_scan_reads_signatures_and_skips_test_items() {
+    let sample = "impl Grant {\n    pub fn a(x: u8) -> Self {\n        Self::delegated(x)\n    }\n\n    \
+                  pub const fn b(\n        y: u8,\n    ) -> Option<Self> {\n        None\n    }\n\n    \
+                  pub fn scopes(&self) -> &Set {\n        &self.s\n    }\n}\n";
+    let found = grant_constructors(sample);
+    let names: Vec<&str> = found.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["a", "b"]);
+    assert!(found[0].1.contains("Self::delegated("));
+
+    let calls = "fn f() { Grant::primary(c); }\n#[cfg(test)]\nmod t {\n    fn g() { Grant::primary(c); }\n}\n";
+    assert_eq!(call_sites(calls, "primary"), 1);
 }

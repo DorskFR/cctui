@@ -154,6 +154,8 @@ async fn enroll<B: Backend>(
     let resp = client
         .enroll(&common.token, &common.name, common.account.as_deref(), common.provider.as_deref())
         .await?;
+    let warning =
+        resp.expires_at.map(|at| cctui_proto::api::enroll::expiry_warning("dispatcher", at));
     let cfg = B::config(
         backend,
         Enrolled {
@@ -165,6 +167,9 @@ async fn enroll<B: Backend>(
     );
     cfg.save_to(path)?;
     println!("enrolled as {} → {}", resp.dispatcher_id, path.display());
+    if let Some(warning) = warning {
+        eprintln!("{warning}");
+    }
     Ok(())
 }
 

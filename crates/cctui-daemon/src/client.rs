@@ -29,6 +29,8 @@ struct EnrollBody<'a> {
 pub struct EnrollResponse {
     pub machine_id: Uuid,
     pub machine_key: String,
+    #[serde(default)]
+    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// `GET /api/v1/machines/{id}/status`: connectivity snapshot used
@@ -780,6 +782,19 @@ async fn race_connect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_enroll_reply_reads_the_key_expiry_and_tolerates_an_older_server() {
+        let id = "00000000-0000-0000-0000-000000000001";
+        let old = format!(r#"{{"machine_id":"{id}","machine_key":"k","server_version":"x"}}"#);
+        let parsed: EnrollResponse = serde_json::from_str(&old).unwrap();
+        assert_eq!(parsed.expires_at, None);
+        let new = format!(
+            r#"{{"machine_id":"{id}","machine_key":"k","expires_at":"2027-01-02T03:04:05Z"}}"#
+        );
+        let parsed: EnrollResponse = serde_json::from_str(&new).unwrap();
+        assert_eq!(parsed.expires_at.map(|at| at.timestamp()), Some(1_798_859_045));
+    }
 
     fn addr(s: &str) -> std::net::SocketAddr {
         s.parse().unwrap()

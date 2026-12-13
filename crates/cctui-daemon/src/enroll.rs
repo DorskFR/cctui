@@ -338,6 +338,9 @@ pub async fn run(opts: RemoteEnrollOpts) -> Result<()> {
             .enroll(&opts.token, &name, kind_arg)
             .await
             .context("enrolling the machine (does the token have the enroll scope?)")?;
+        if let Some(at) = resp.expires_at {
+            println!("      {}", cctui_proto::api::enroll::expiry_warning("machine", at));
+        }
         let cfg = Config {
             server_url: server_url.clone(),
             machine_key: resp.machine_key,

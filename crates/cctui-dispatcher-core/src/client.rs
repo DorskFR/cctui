@@ -7,8 +7,7 @@
 //! it.
 
 use cctui_proto::api::{DaemonAuthRequest, DaemonAuthResponse};
-use serde::{Deserialize, Serialize};
-use uuid::Uuid;
+use serde::Serialize;
 
 #[derive(Debug, Clone)]
 pub struct ServerClient {
@@ -27,11 +26,7 @@ struct EnrollBody<'a> {
     provider: Option<&'a str>,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct EnrollResponse {
-    pub dispatcher_id: Uuid,
-    pub dispatcher_key: String,
-}
+pub use cctui_proto::api::enroll::EnrollDispatcherResponse as EnrollResponse;
 
 impl ServerClient {
     #[must_use]

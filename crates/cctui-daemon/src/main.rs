@@ -517,6 +517,8 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             // Send `kind` only when non-default so older servers are unaffected.
             let kind_arg = (kind != "persistent").then_some(kind.as_str());
             let resp = client.enroll(&token, &name, kind_arg).await?;
+            let warning =
+                resp.expires_at.map(|at| cctui_proto::api::enroll::expiry_warning("machine", at));
             let old = Config::load_from(&path).ok();
             let cfg = Config {
                 server_url,
@@ -527,6 +529,9 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             };
             cfg.save_to(&path)?;
             println!("enrolled as {} → {}", resp.machine_id, path.display());
+            if let Some(warning) = warning {
+                eprintln!("{warning}");
+            }
             Ok(())
         }
         Cmd::Run { no_auto_update } => match run_daemon(&path, no_auto_update).await {

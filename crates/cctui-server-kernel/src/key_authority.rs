@@ -71,46 +71,44 @@ impl Grant {
         Self { scopes: ceiling, expires_at: Some(expires_at) }
     }
 
-    /// The key a device login receives, never outliving the credential that
-    /// approved it.
+    /// The key a device login receives: what its approver authorized, within
+    /// the owner's current ceiling, never outliving the approver.
     #[must_use]
     pub fn device_login(
-        ceiling: BTreeSet<Scope>,
+        approved: &BTreeSet<Scope>,
+        ceiling: &BTreeSet<Scope>,
         expires_at: DateTime<Utc>,
         approver_expires_at: Option<DateTime<Utc>>,
     ) -> Self {
-        Self { scopes: ceiling, expires_at: earliest(Some(expires_at), approver_expires_at) }
+        Self {
+            scopes: approved.intersection(ceiling).copied().collect(),
+            expires_at: earliest(Some(expires_at), approver_expires_at),
+        }
     }
 
-    /// A machine's key, enrolled by a credential holding `enroll`.
+    /// A machine's key, delegated by a credential holding `enroll`.
     #[must_use]
     pub fn machine_enrollment(enroller: &AuthContext, ceiling: BTreeSet<Scope>) -> Option<Self> {
-        enroller.has(Scope::Enroll).then(|| Self::machine(ceiling))
+        let ceiling = credential_ceiling(&KeyKind::Machine, ceiling);
+        enroller
+            .has(Scope::Enroll)
+            .then(|| Self::delegated(enroller, &ceiling, ceiling.iter().copied(), None))
     }
 
-    /// A dispatcher's key, enrolled by a credential holding `enroll`.
+    /// A dispatcher's key, delegated by a credential holding `enroll`.
     #[must_use]
     pub fn dispatcher_enrollment(
         enroller: &AuthContext,
         ceiling: &BTreeSet<Scope>,
     ) -> Option<Self> {
-        enroller.has(Scope::Enroll).then(|| Self {
-            scopes: ceiling
-                .iter()
-                .copied()
-                .filter(|s| matches!(s, Scope::Read | Scope::Spawn | Scope::Dispatch))
-                .collect(),
-            expires_at: None,
+        enroller.has(Scope::Enroll).then(|| {
+            Self::delegated(enroller, ceiling, [Scope::Read, Scope::Spawn, Scope::Dispatch], None)
         })
     }
 
     /// A machine's replacement key, rotated by an admin.
     #[must_use]
     pub fn machine_rotation(ceiling: BTreeSet<Scope>) -> Self {
-        Self::machine(ceiling)
-    }
-
-    fn machine(ceiling: BTreeSet<Scope>) -> Self {
         Self { scopes: credential_ceiling(&KeyKind::Machine, ceiling), expires_at: None }
     }
 
@@ -326,15 +324,26 @@ mod tests {
         let now = Utc::now();
         let ninety = now + Duration::days(90);
         let soon = now + Duration::days(1);
-        assert_eq!(Grant::device_login(set(&[]), ninety, None).expires_at(), Some(ninety));
-        assert_eq!(Grant::device_login(set(&[]), ninety, Some(soon)).expires_at(), Some(soon));
+        let none = set(&[]);
+        assert_eq!(Grant::device_login(&none, &none, ninety, None).expires_at(), Some(ninety));
+        assert_eq!(Grant::device_login(&none, &none, ninety, Some(soon)).expires_at(), Some(soon));
+    }
+
+    #[test]
+    fn a_device_key_holds_what_was_approved_within_the_current_ceiling() {
+        let approved = set(&[Scope::Read, Scope::Spawn]);
+        let ceiling = set(&[Scope::Read, Scope::Enroll]);
+        let grant = Grant::device_login(&approved, &ceiling, Utc::now(), None);
+        assert_eq!(grant.scopes(), &set(&[Scope::Read]));
     }
 
     #[test]
     fn enrollment_needs_the_enroll_scope() {
         let ceiling = set(&[Scope::Read, Scope::Spawn, Scope::Admin, Scope::Enroll]);
-        assert!(Grant::machine_enrollment(&ctx(&[Scope::Read], None), ceiling.clone()).is_none());
-        let enroller = ctx(&[Scope::Enroll], None);
+        let reader = ctx(&[Scope::Read, Scope::Spawn], None);
+        assert!(Grant::machine_enrollment(&reader, ceiling.clone()).is_none());
+        assert!(Grant::dispatcher_enrollment(&reader, &ceiling).is_none());
+        let enroller = ctx(&[Scope::Read, Scope::Spawn, Scope::Enroll], None);
         let machine = Grant::machine_enrollment(&enroller, ceiling.clone()).unwrap();
         assert!(!machine.scopes().contains(&Scope::Admin));
         let dispatcher = Grant::dispatcher_enrollment(&enroller, &ceiling).unwrap();
