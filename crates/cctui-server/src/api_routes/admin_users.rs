@@ -5,8 +5,8 @@ use crate::authz::Routes;
 use axum::http::Method;
 use axum::routing::{delete, get, patch, post};
 use cctui_server_kernel::auth;
-use cctui_server_kernel::authz::Authn;
 use cctui_server_kernel::authz::Authz::Scope as ScopeAz;
+use cctui_server_kernel::authz::{Authn, Authz};
 
 pub(super) fn register(r: Routes) -> Routes {
     let r = r.add(
@@ -51,13 +51,20 @@ pub(super) fn register(r: Routes) -> Routes {
         ScopeAz(auth::Scope::Admin),
     )
     .add(
-        &[Method::PATCH, Method::DELETE],
+        &[Method::PATCH],
         "/admin/users/{id}/tokens/{token_id}",
-        "Relabel or revoke a user's token (admin).",
-        patch(cctui_server_accounts::identity::admin::relabel_user_token::<crate::state::AppState>)
-            .delete(
-                cctui_server_accounts::identity::admin::revoke_user_token::<crate::state::AppState>,
-            ),
+        "Relabel a user's token (owner or admin).",
+        patch(cctui_server_accounts::identity::admin::relabel_user_token::<crate::state::AppState>),
+        Authn::Bearer,
+        // In-handler: its owner or an admin, a person's credential holding every
+        // scope of the token.
+        Authz::Human,
+    )
+    .add(
+        &[Method::DELETE],
+        "/admin/users/{id}/tokens/{token_id}",
+        "Revoke a user's token (admin).",
+        delete(cctui_server_accounts::identity::admin::revoke_user_token::<crate::state::AppState>),
         Authn::Bearer,
         ScopeAz(auth::Scope::Admin),
     )

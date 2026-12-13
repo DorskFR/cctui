@@ -46,6 +46,12 @@ describe('UsersAccessSection', () => {
 		expect(sheet()?.querySelector('#instance-dispatchers')).not.toBeNull();
 	});
 
+	it('leaves the dispatchers title to the sheet header, not the panel too', () => {
+		render('#instance-dispatchers');
+		const panel = sheet()?.querySelector<HTMLElement>('#instance-dispatchers [data-panel-stub]');
+		expect(panel?.dataset.heading).toBe('false');
+	});
+
 	it('opens the users sheet for a #instance-users-list link', () => {
 		render('#instance-users-list');
 		expect(sheet()?.querySelector('#instance-users-list')).not.toBeNull();

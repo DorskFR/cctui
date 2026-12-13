@@ -38,16 +38,29 @@ pub async fn enqueue(
     .await
 }
 
-/// Acts with the scopes `user` holds now, not those of the key that queued the work.
-pub async fn acting_as(pool: &PgPool, user: Uuid) -> sqlx::Result<AuthContext> {
+pub const OWNER_GONE: &str = "the owner of this work is disabled or no longer exists";
+
+/// Acts with the scopes `user` holds now, not those of the key that queued the
+/// work; `None` once `user` is revoked or disabled.
+pub async fn acting_as(pool: &PgPool, user: Uuid) -> sqlx::Result<Option<AuthContext>> {
+    let live: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM users \
+         WHERE id = $1 AND revoked_at IS NULL AND disabled_at IS NULL)",
+    )
+    .bind(user)
+    .fetch_one(pool)
+    .await?;
+    if !live {
+        return Ok(None);
+    }
     let scopes = crate::store::acls::user_ceiling(pool, user).await?;
-    Ok(AuthContext {
+    Ok(Some(AuthContext {
         user_id: user,
         key_id: Uuid::nil(),
         machine_id: None,
         scopes,
         expires_at: None,
-    })
+    }))
 }
 
 /// Launch as whoever queued the spawn.
@@ -58,7 +71,8 @@ pub async fn launch<S: SessionsContext>(
 ) -> Outcome {
     let Some(actor) = events.first().map(|e| e.user_id) else { return Outcome::Skip };
     let ctx = match acting_as(state.pool(), actor).await {
-        Ok(ctx) => ctx,
+        Ok(Some(ctx)) => ctx,
+        Ok(None) => return Outcome::Dead(OWNER_GONE.to_owned()),
         Err(e) => return Outcome::Retry(e.to_string()),
     };
     match crate::routes::spawn::launch_queued(state, &ctx, session_id).await {

@@ -45,6 +45,11 @@ pub async fn me<S: IdentityContext>(
         })?
         .map(|(n,)| n);
 
+    let (sign_in, full_scopes) = standing(state.pool(), &ctx, &headers).await.map_err(|e| {
+        tracing::error!("db error: {e}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+
     Ok(Json(MeResponse {
         role: role.into(),
         user_id: Some(ctx.user_id),
@@ -52,14 +57,38 @@ pub async fn me<S: IdentityContext>(
         machine_id: ctx.machine_id,
         scopes: ctx.scopes.iter().map(std::string::ToString::to_string).collect(),
         token_preview: preview,
+        can_provision: sign_in && ctx.has(cctui_server_kernel::auth::Scope::Enroll),
+        sign_in,
+        full_scopes,
+        key_expires_at: ctx.expires_at,
     }))
+}
+
+/// Whether the presented credential is a person's, and whether it is a
+/// person's holding every scope of its account.
+async fn standing(
+    pool: &sqlx::PgPool,
+    ctx: &AuthContext,
+    headers: &HeaderMap,
+) -> Result<(bool, bool), sqlx::Error> {
+    let Some(token) = cctui_server_kernel::auth::bearer_or_cookie(headers) else {
+        return Ok((false, false));
+    };
+    let hash = cctui_server_kernel::auth::sha256_hex(&token);
+    let mut conn = pool.acquire().await?;
+    let person = ctx.machine_id.is_none()
+        && cctui_server_kernel::key_authority::is_person_credential(&mut conn, ctx.user_id, &hash)
+            .await?;
+    let ceiling = cctui_server_kernel::store::acls::user_ceiling(&mut *conn, ctx.user_id).await?;
+    Ok((person, person && ceiling.is_subset(&ctx.scopes)))
 }
 
 /// `DELETE /api/v1/me/key` — revoke the credential the caller is holding, so
 /// `cctui logout --revoke` leaves nothing live behind.
 ///
 /// A machine key is refused: the daemon's credential is not a session a human
-/// may end from a client, and the env admin token has no row to revoke.
+/// may end from a client. So is the env admin token: it is retired by removing
+/// it from the server's configuration.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "revoke_current_key", user_id = %ctx.user_id))]
 pub async fn revoke_current_key<S: IdentityContext>(
     State(state): State<S>,
@@ -69,12 +98,6 @@ pub async fn revoke_current_key<S: IdentityContext>(
     if ctx.machine_id.is_some() {
         return Err(AppError::new(StatusCode::FORBIDDEN, "a machine key cannot revoke itself"));
     }
-    if ctx.key_id.is_nil() {
-        return Err(AppError::new(
-            StatusCode::FORBIDDEN,
-            "the environment admin token cannot be revoked",
-        ));
-    }
     // Revoke by hash, not by id: `ctx.key_id` is the `auth_keys` row, and the
     // mirrors `resolve` falls back on key off the hash under their own ids. A
     // revoke that misses one of them leaves the credential working through the
@@ -83,6 +106,20 @@ pub async fn revoke_current_key<S: IdentityContext>(
         return Err(AppError::new(StatusCode::BAD_REQUEST, "no bearer credential to revoke"));
     };
     let hash = cctui_server_kernel::auth::sha256_hex(&token);
+    let env_admin: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM auth_keys WHERE key_hash = $1 AND kind = $2)",
+    )
+    .bind(&hash)
+    .bind(cctui_server_kernel::key_authority::ENV_ADMIN_KIND)
+    .fetch_one(state.pool())
+    .await?;
+    if env_admin || ctx.key_id.is_nil() {
+        return Err(AppError::new(
+            StatusCode::FORBIDDEN,
+            "the environment admin token is configured on the server: remove it from \
+             CCTUI_ADMIN_TOKENS to retire it",
+        ));
+    }
 
     let mut tx = state.pool().begin().await?;
     let retired = retire_hash(&mut tx, &hash).await?;
@@ -92,7 +129,7 @@ pub async fn revoke_current_key<S: IdentityContext>(
     }
 
     // The positive-auth cache would otherwise keep the dead key working for its TTL.
-    state.auth_config().purge(&hash);
+    purge_retired(state.auth_config(), &hash, &retired);
     for dispatcher in retired.dispatchers {
         state.bus().evict_dispatcher(dispatcher);
     }
@@ -111,71 +148,16 @@ pub async fn revoke_by_hash(pool: &sqlx::PgPool, hash: &str) -> Result<u64, sqlx
     Ok(retired.rows)
 }
 
-/// What [`retire_hash`] stopped.
-#[derive(Debug, Default)]
-pub struct Retired {
-    pub rows: u64,
-    /// Dispatchers whose key this was: their live sockets must be evicted.
-    pub dispatchers: Vec<uuid::Uuid>,
-}
+pub use cctui_server_kernel::key_authority::{Retired, retire_hash};
 
-/// Retire `hash` everywhere auth reads it, inside the caller's transaction.
-///
-/// Covers `auth_keys`, `user_tokens`, `machines`, `users.key_hash` and, for a
-/// dispatcher's key, its `dispatchers` row. Every revoke path goes through
-/// here: a mirror left live would keep the credential working.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "retire_hash"))]
-pub async fn retire_hash(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    hash: &str,
-) -> Result<Retired, sqlx::Error> {
-    let logged = |table: &'static str| move |e: &sqlx::Error| tracing::error!(table, error = %e, "retiring a key failed");
-    let owners: Vec<Option<uuid::Uuid>> = sqlx::query_scalar(
-        "UPDATE auth_keys SET revoked_at = now() \
-         WHERE key_hash = $1 AND revoked_at IS NULL RETURNING dispatcher_id",
-    )
-    .bind(hash)
-    .fetch_all(&mut **tx)
-    .await
-    .inspect_err(logged("auth_keys"))?;
-    let mut rows = owners.len() as u64;
-    for (table, sql) in [
-        (
-            "user_tokens",
-            "UPDATE user_tokens SET revoked_at = now() \
-             WHERE token_hash = $1 AND revoked_at IS NULL",
-        ),
-        (
-            "machines",
-            "UPDATE machines SET revoked_at = now() WHERE key_hash = $1 AND revoked_at IS NULL",
-        ),
-        // `users.key_hash` is NOT NULL: rotate it to a value no sha256 can equal.
-        (
-            "users",
-            "UPDATE users SET key_hash = 'revoked-' || gen_random_uuid()::text WHERE key_hash = $1",
-        ),
-    ] {
-        rows += sqlx::query(sql)
-            .bind(hash)
-            .execute(&mut **tx)
-            .await
-            .inspect_err(logged(table))?
-            .rows_affected();
+/// Drop `hash` from the auth cache; everything when it was a dispatcher's key or
+/// issued live worker keys, whose cached principals are not indexed by it.
+pub fn purge_retired(auth: &cctui_server_kernel::auth::AuthConfig, hash: &str, retired: &Retired) {
+    if retired.dispatchers.is_empty() && !retired.issued_workers {
+        auth.purge(hash);
+    } else {
+        auth.purge_all();
     }
-    let owners: Vec<uuid::Uuid> = owners.into_iter().flatten().collect();
-    if owners.is_empty() {
-        return Ok(Retired { rows, dispatchers: Vec::new() });
-    }
-    let dispatchers: Vec<uuid::Uuid> = sqlx::query_scalar(
-        "UPDATE dispatchers SET revoked_at = now() \
-         WHERE id = ANY($1) AND revoked_at IS NULL RETURNING id",
-    )
-    .bind(&owners)
-    .fetch_all(&mut **tx)
-    .await
-    .inspect_err(logged("dispatchers"))?;
-    rows += dispatchers.len() as u64;
-    Ok(Retired { rows, dispatchers: owners })
 }
 
 #[cfg(test)]

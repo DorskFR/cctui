@@ -3,6 +3,7 @@ use std::fmt::Write as _;
 use uuid::Uuid;
 
 use super::claim::{self, BatchEvent, ClaimedLane, Held, LaneFilter};
+use crate::auth::AuthContext;
 use crate::context::SessionsContext;
 use crate::outbox::{CLAIM_BATCH, Retry};
 use crate::store::sessions::SessionRowStatus;
@@ -113,8 +114,10 @@ async fn usage_too_high<S: SessionsContext>(state: &S, session_id: &str) -> bool
     false
 }
 
+/// `caller` caps a follow-up the reply turns into; `None` acts as the session's owner.
 pub async fn reply<S: SessionsContext>(
     state: &S,
+    caller: Option<&AuthContext>,
     session_id: &str,
     events: &[BatchEvent],
 ) -> Outcome {
@@ -134,7 +137,7 @@ pub async fn reply<S: SessionsContext>(
     };
     let key = batch_id.to_string();
     let auto = cctui_proto::api::auto_followup::SendFollowup::Auto;
-    match crate::auto_followup::route(state, None, session_id, auto, &text, Some(&key)).await {
+    match crate::auto_followup::route(state, caller, session_id, auto, &text, Some(&key)).await {
         Ok(None) => {}
         Ok(Some(followed)) => {
             return Outcome::Delivered {
@@ -256,7 +259,7 @@ async fn deliver_claimed<S: SessionsContext>(state: &S, lane: &ClaimedLane) -> s
         Route::Reply(session_id) => {
             match crate::scheduled_messages::claimed(state.pool(), &events).await? {
                 Some(message) => crate::scheduled_messages::deliver_due(state, message).await,
-                None => reply(state, session_id, &events).await,
+                None => reply(state, None, session_id, &events).await,
             }
         }
         Route::Draft(draft_id) => crate::scheduled_spawns::launch(state, draft_id, &events).await,

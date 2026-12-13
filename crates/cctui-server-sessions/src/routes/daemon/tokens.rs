@@ -1,5 +1,5 @@
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::{Extension, Json};
 use uuid::Uuid;
 
@@ -28,15 +28,28 @@ pub async fn mint_user_token<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
     Path(user_id): Path<Uuid>,
+    headers: HeaderMap,
     Json(req): Json<MintTokenRequest>,
 ) -> Result<Json<MintTokenResponse>, AppError> {
-    let human = crate::auth::is_human_credential(state.pool(), &ctx).await?;
-    authorize_token_mint(&ctx, human, user_id)
+    authorize_token_mint(&ctx, ctx.machine_id.is_none(), user_id)
         .map_err(|msg| AppError::new(StatusCode::FORBIDDEN, msg))?;
+    let credential = crate::auth::bearer_or_cookie(&headers)
+        .map(|token| sha256_hex(&token))
+        .ok_or_else(|| AppError::new(StatusCode::UNAUTHORIZED, "no credential presented"))?;
 
-    let ceiling = crate::store::acls::user_ceiling(state.pool(), user_id).await?;
+    let mut tx = state.pool().begin().await?;
+    let caller =
+        cctui_server_kernel::key_authority::lock_caller(&mut tx, &ctx, &credential, user_id)
+            .await?
+            .ok_or_else(|| {
+                AppError::new(StatusCode::UNAUTHORIZED, "this key is no longer valid")
+            })?;
+    authorize_token_mint(&caller, caller.is_person(), user_id)
+        .map_err(|msg| AppError::new(StatusCode::FORBIDDEN, msg))?;
+    let ceiling = crate::store::acls::user_ceiling(&mut *tx, user_id).await?;
     let grant = cctui_server_kernel::key_authority::Grant::delegated(
-        &ctx,
+        &caller,
+        user_id,
         &ceiling,
         ceiling.iter().copied(),
         req.expires_at,
@@ -45,34 +58,19 @@ pub async fn mint_user_token<S: SessionsContext>(
     let token = user_token(&mint_secret());
     let hash = sha256_hex(&token);
     let preview = crate::auth::token_preview(&token);
-    let mut tx = state.pool().begin().await?;
-    sqlx::query(
-        "INSERT INTO user_tokens (user_id, token_hash, label, expires_at, token_preview) \
-         VALUES ($1, $2, $3, $4, $5)",
-    )
-    .bind(user_id)
-    .bind(&hash)
-    .bind(req.label.as_deref())
-    .bind(expires_at)
-    .bind(&preview)
-    .execute(&mut *tx)
-    .await?;
-    crate::auth::register_key(
-        &mut *tx,
-        crate::auth::NewKey {
-            user_id,
-            key_hash: &hash,
-            key_preview: Some(&preview),
-            label: req.label.as_deref(),
-            kind: "user",
-            machine_id: None,
-            dispatcher_id: None,
-            session_id: None,
-            passkey_id: None,
-        },
-        grant,
-    )
-    .await?;
+    let key = crate::auth::NewKey {
+        user_id,
+        key_hash: &hash,
+        key_preview: Some(&preview),
+        label: req.label.as_deref(),
+        kind: "user",
+        machine_id: None,
+        dispatcher_id: None,
+        session_id: None,
+        passkey_id: None,
+    };
+    cctui_server_kernel::key_authority::mirror_user_token(&mut *tx, &key, &grant).await?;
+    crate::auth::register_key(&mut *tx, key, grant).await?;
     tx.commit().await?;
 
     Ok(Json(MintTokenResponse { token, label: req.label, expires_at }))

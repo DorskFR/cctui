@@ -1,19 +1,19 @@
 //! Dispatch endpoints and the failed-dispatch records.
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::{Extension, Json};
 use cctui_proto::api::{ApiError, DispatchRequest, DispatchResponse};
 use cctui_server_kernel::auth::AuthContext;
 
 use crate::context::DispatchCore;
 pub use crate::dispatch::payload_adapter;
+use crate::dispatch::{Credential, DispatchContext, DispatchResult, Forwarded};
 #[cfg(test)]
 use crate::dispatch::{
     DefaultBinding, binding_family, colliding_family, default_binding, dispatch_ceiling,
     forward_within_policy, merge_server_env, resolve_dispatch_account, resolve_dispatch_session_id,
     rewrite_model_if_aliased,
 };
-use crate::dispatch::{DispatchContext, DispatchResult, Forwarded};
 use crate::hooks::DispatchNotify;
 
 #[tracing::instrument(
@@ -24,9 +24,19 @@ use crate::hooks::DispatchNotify;
 pub async fn dispatch<S: DispatchCore + DispatchContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
+    headers: HeaderMap,
     Json(req): Json<DispatchRequest>,
 ) -> Result<(StatusCode, Json<DispatchResponse>), (StatusCode, Json<ApiError>)> {
-    crate::dispatch::execute_dispatch(&state, &ctx, req).await
+    let credential = presented(&headers)?;
+    crate::dispatch::execute_dispatch(&state, &ctx, Credential::Presented(&credential), req).await
+}
+
+fn presented(headers: &HeaderMap) -> Result<String, (StatusCode, Json<ApiError>)> {
+    cctui_server_kernel::auth::bearer_or_cookie(headers)
+        .map(|token| cctui_server_kernel::auth::sha256_hex(&token))
+        .ok_or_else(|| {
+            (StatusCode::UNAUTHORIZED, Json(ApiError { error: "no credential presented".into() }))
+        })
 }
 
 /// `GET /api/v1/sessions/dispatchers` — the names of every dispatcher the
@@ -194,6 +204,7 @@ fn rerun_refusal(
 pub async fn redispatch<S: DispatchCore + DispatchContext + DispatchNotify>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
+    headers: HeaderMap,
     axum::extract::Path(session_id): axum::extract::Path<String>,
 ) -> DispatchResult<Forwarded> {
     use crate::store::dispatch_records as records;
@@ -225,7 +236,7 @@ pub async fn redispatch<S: DispatchCore + DispatchContext + DispatchNotify>(
         return Err(already());
     }
     let caller = ctx.user_id;
-    let out = dispatch(State(state.clone()), Extension(ctx), Json(req)).await;
+    let out = dispatch(State(state.clone()), Extension(ctx), headers, Json(req)).await;
     let new_id = out.as_ref().ok().map(|(_, r)| r.session_id.as_str());
     if let Err(e) =
         records::finish_redispatch(DispatchCore::pool(&state), &session_id, new_id).await

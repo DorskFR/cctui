@@ -3,7 +3,8 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use cctui_aws::AwsCredentials;
 use cctui_aws::s3::S3Client;
@@ -238,43 +239,279 @@ pub const UNLINKED_BLOB_GRACE: std::time::Duration = std::time::Duration::from_h
 
 pub const SWEEP_PERIOD: std::time::Duration = std::time::Duration::from_mins(10);
 const SWEEP_BATCH: i64 = 100;
+const SWEEP_RETRY_BATCH: i64 = 10;
 
-pub async fn sweep(pool: &sqlx::PgPool) {
-    let result = match current() {
-        Ok(store) => sweep_unreferenced_with(pool, store, UNLINKED_BLOB_GRACE).await,
-        Err(e) => Err(e),
-    };
-    match result {
-        Ok(0) => {}
-        Ok(collected) => tracing::info!(collected, "unreferenced blobs collected"),
-        Err(e) => tracing::warn!("blob sweep: {e}"),
+/// One [`sweep`] pass keeps paging while pages come back full, up to either
+/// bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SweepBudget {
+    pub rows: u64,
+    pub time: std::time::Duration,
+}
+
+pub const SWEEP_PASS_BUDGET: SweepBudget =
+    SweepBudget { rows: 5_000, time: std::time::Duration::from_secs(30) };
+
+type Timestamp = sqlx::types::chrono::DateTime<sqlx::types::chrono::Utc>;
+type SweepKey = (Timestamp, String);
+
+/// Where the next sweep resumes, so blobs whose collection keeps failing
+/// cannot hold back the ones after them.
+#[derive(Default)]
+pub struct SweepCursor(Mutex<CursorState>);
+
+/// A lap runs from the oldest eligible blob to a short page. Mid-lap, each
+/// sweep also retries a few blobs behind `after` from its own rotating
+/// `retry_after`, so a backlog that keeps every page full cannot hold failed
+/// blobs back until it clears. `high_water` is the newest key ever examined:
+/// an eligible blob at or before it is one a sweep passed without collecting.
+#[derive(Default, Clone)]
+struct CursorState {
+    after: Option<SweepKey>,
+    retry_after: Option<SweepKey>,
+    high_water: Option<SweepKey>,
+}
+
+impl SweepCursor {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(Mutex::new(CursorState { after: None, retry_after: None, high_water: None }))
+    }
+
+    fn get(&self) -> CursorState {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    fn set(&self, state: CursorState) {
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = state;
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SweepOutcome {
+    pub collected: u64,
+    pub failed: u64,
+    /// Age of the oldest eligible blob that sweeps have passed without
+    /// collecting, 0 when there is none; `None` before any blob was examined.
+    pub oldest_age_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SweepMetrics {
+    pub failed_collections_total: u64,
+    pub oldest_uncollected_age_secs: Option<u64>,
+}
+
+static CURSOR: SweepCursor = SweepCursor::new();
+static ORPHAN_CURSOR: crate::blob_orphans::OrphanCursor = crate::blob_orphans::OrphanCursor::new();
+static FAILED_COLLECTIONS: AtomicU64 = AtomicU64::new(0);
+static OLDEST_UNCOLLECTED_AGE: AtomicU64 = AtomicU64::new(u64::MAX);
+
+#[must_use]
+pub fn sweep_metrics() -> SweepMetrics {
+    let age = OLDEST_UNCOLLECTED_AGE.load(Ordering::Relaxed);
+    SweepMetrics {
+        failed_collections_total: FAILED_COLLECTIONS.load(Ordering::Relaxed),
+        oldest_uncollected_age_secs: (age != u64::MAX).then_some(age),
+    }
+}
+
+pub async fn sweep(pool: &sqlx::PgPool) {
+    let store = match current() {
+        Ok(store) => store,
+        Err(e) => return tracing::warn!("blob sweep: {e}"),
+    };
+    match sweep_pass_with(pool, store, UNLINKED_BLOB_GRACE, &CURSOR, SWEEP_PASS_BUDGET).await {
+        Ok(outcome) => record(&outcome),
+        Err(e) => tracing::warn!("blob sweep: {e}"),
+    }
+    match crate::blob_orphans::reconcile_with(pool, store, UNLINKED_BLOB_GRACE, &ORPHAN_CURSOR)
+        .await
+    {
+        Ok(removed) if removed.any() => tracing::info!(
+            temp_files = removed.temp_files,
+            objects = removed.objects,
+            "orphaned blob files removed"
+        ),
+        Ok(_) => {}
+        Err(e) => tracing::warn!("blob orphan pass: {e}"),
+    }
+}
+
+fn record(outcome: &SweepOutcome) {
+    FAILED_COLLECTIONS.fetch_add(outcome.failed, Ordering::Relaxed);
+    if let Some(age) = outcome.oldest_age_secs {
+        OLDEST_UNCOLLECTED_AGE.store(age, Ordering::Relaxed);
+    }
+    if outcome.collected > 0 {
+        tracing::info!(collected = outcome.collected, "unreferenced blobs collected");
+    }
+    if outcome.failed > 0 {
+        tracing::warn!(
+            failed = outcome.failed,
+            oldest_age_secs = outcome.oldest_age_secs,
+            "unreferenced blobs kept after failed collections"
+        );
+    }
+}
+
+/// Steps while main pages come back full, within `budget`.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "sweep_pass"))]
+pub async fn sweep_pass_with(
+    pool: &sqlx::PgPool,
+    store: &BlobStore,
+    grace: std::time::Duration,
+    cursor: &SweepCursor,
+    budget: SweepBudget,
+) -> sqlx::Result<SweepOutcome> {
+    let started = tokio::time::Instant::now();
+    let mut outcome = SweepOutcome::default();
+    let mut examined = 0;
+    loop {
+        let step = sweep_step(pool, store, grace.as_secs_f64(), cursor, &mut outcome).await?;
+        examined += step.examined;
+        if !step.full || examined >= budget.rows || started.elapsed() >= budget.time {
+            break;
+        }
+    }
+    outcome.oldest_age_secs = oldest_passed_age(pool, grace.as_secs_f64(), cursor).await?;
+    Ok(outcome)
+}
+
+/// One step: a retry page behind the cursor, then one main page.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "sweep_unreferenced"))]
 pub async fn sweep_unreferenced_with(
     pool: &sqlx::PgPool,
     store: &BlobStore,
     grace: std::time::Duration,
-) -> sqlx::Result<u64> {
-    let grace = grace.as_secs_f64();
-    let stale: Vec<String> = sqlx::query_scalar(concat!(
-        "SELECT b.hash FROM daemon_blobs b \
-         WHERE b.created_at < now() - make_interval(secs => $1) AND ",
+    cursor: &SweepCursor,
+) -> sqlx::Result<SweepOutcome> {
+    let mut outcome = SweepOutcome::default();
+    sweep_step(pool, store, grace.as_secs_f64(), cursor, &mut outcome).await?;
+    outcome.oldest_age_secs = oldest_passed_age(pool, grace.as_secs_f64(), cursor).await?;
+    Ok(outcome)
+}
+
+struct Step {
+    examined: u64,
+    full: bool,
+}
+
+async fn sweep_step(
+    pool: &sqlx::PgPool,
+    store: &BlobStore,
+    grace: f64,
+    cursor: &SweepCursor,
+    outcome: &mut SweepOutcome,
+) -> sqlx::Result<Step> {
+    let mut state = cursor.get();
+    let mut examined = 0;
+    if let Some(behind) = state.after.clone() {
+        let retry = eligible_page(
+            pool,
+            grace,
+            state.retry_after.as_ref(),
+            Some(&behind),
+            SWEEP_RETRY_BATCH,
+        )
+        .await?;
+        state.retry_after = full_page_end(&retry, SWEEP_RETRY_BATCH);
+        examined += collect_page(pool, store, grace, &retry, outcome).await;
+    }
+    let page = eligible_page(pool, grace, state.after.as_ref(), None, SWEEP_BATCH).await?;
+    examined += collect_page(pool, store, grace, &page, outcome).await;
+    if let Some(last) = page.last()
+        && state.high_water.as_ref().is_none_or(|high| last > high)
+    {
+        state.high_water = Some(last.clone());
+    }
+    state.after = full_page_end(&page, SWEEP_BATCH);
+    if state.after.is_none() {
+        state.retry_after = None;
+    }
+    let full = state.after.is_some();
+    cursor.set(state);
+    Ok(Step { examined, full })
+}
+
+const PAGE_SQL: &str = concat!(
+    "SELECT b.created_at, b.hash FROM daemon_blobs b \
+     WHERE b.created_at < now() - make_interval(secs => $1) \
+     AND ($3::timestamptz IS NULL OR (b.created_at, b.hash) > ($3, $4)) \
+     AND ($5::timestamptz IS NULL OR (b.created_at, b.hash) < ($5, $6)) AND ",
+    crate::unreferenced_blob!(),
+    " ORDER BY b.created_at, b.hash LIMIT $2",
+);
+
+/// Unreferenced blobs past the grace, in `(created_at, hash)` order, strictly
+/// between `after` and `before`.
+async fn eligible_page(
+    pool: &sqlx::PgPool,
+    grace: f64,
+    after: Option<&SweepKey>,
+    before: Option<&SweepKey>,
+    limit: i64,
+) -> sqlx::Result<Vec<SweepKey>> {
+    let (after_at, after_hash) = after.cloned().unzip();
+    let (before_at, before_hash) = before.cloned().unzip();
+    sqlx::query_as(PAGE_SQL)
+        .bind(grace)
+        .bind(limit)
+        .bind(after_at)
+        .bind(after_hash)
+        .bind(before_at)
+        .bind(before_hash)
+        .fetch_all(pool)
+        .await
+}
+
+async fn oldest_passed_age(
+    pool: &sqlx::PgPool,
+    grace: f64,
+    cursor: &SweepCursor,
+) -> sqlx::Result<Option<u64>> {
+    let Some((high_at, high_hash)) = cursor.get().high_water else { return Ok(None) };
+    let age: Option<i64> = sqlx::query_scalar(concat!(
+        "SELECT EXTRACT(EPOCH FROM now() - b.created_at)::bigint FROM daemon_blobs b \
+         WHERE b.created_at < now() - make_interval(secs => $1) \
+         AND (b.created_at, b.hash) <= ($2, $3) AND ",
         crate::unreferenced_blob!(),
-        " ORDER BY b.created_at LIMIT $2",
+        " ORDER BY b.created_at, b.hash LIMIT 1",
     ))
     .bind(grace)
-    .bind(SWEEP_BATCH)
-    .fetch_all(pool)
+    .bind(high_at)
+    .bind(high_hash)
+    .fetch_optional(pool)
     .await?;
-    let mut collected = 0;
-    for hash in stale {
-        if collect(pool, store, &hash, Some(grace)).await? {
-            collected += 1;
+    Ok(Some(age.map_or(0, |secs| u64::try_from(secs).unwrap_or(0))))
+}
+
+fn full_page_end(page: &[SweepKey], limit: i64) -> Option<SweepKey> {
+    if i64::try_from(page.len()).is_ok_and(|n| n >= limit) { page.last().cloned() } else { None }
+}
+
+async fn collect_page(
+    pool: &sqlx::PgPool,
+    store: &BlobStore,
+    grace: f64,
+    page: &[SweepKey],
+    outcome: &mut SweepOutcome,
+) -> u64 {
+    for (_, hash) in page {
+        let collection = match collect_outcome(pool, store, hash, Some(grace)).await {
+            Ok(collection) => collection,
+            Err(e) => {
+                tracing::warn!(hash, "blob collection failed, kept for the next sweep: {e}");
+                Collection::Failed
+            }
+        };
+        match collection {
+            Collection::Collected => outcome.collected += 1,
+            Collection::Failed => outcome.failed += 1,
+            Collection::Kept => {}
         }
     }
-    Ok(collected)
+    u64::try_from(page.len()).unwrap_or(u64::MAX)
 }
 
 /// Every table that points at a `daemon_blobs` row.
@@ -298,15 +535,31 @@ async fn collect_unreferenced(
     collect(pool, store, hash, None).await
 }
 
-/// With `older_than`, the age is checked on the locked row, so a re-upload
-/// that restarted its grace period while the sweep waited keeps it. A failed
-/// object delete rolls back and keeps the row for the next sweep.
 async fn collect(
     pool: &sqlx::PgPool,
     store: &BlobStore,
     hash: &str,
     older_than: Option<f64>,
 ) -> sqlx::Result<bool> {
+    Ok(collect_outcome(pool, store, hash, older_than).await? == Collection::Collected)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Collection {
+    Collected,
+    Kept,
+    Failed,
+}
+
+/// With `older_than`, the age is checked on the locked row, so a re-upload
+/// that restarted its grace period while the sweep waited keeps it. A failed
+/// object delete rolls back and keeps the row for the next sweep.
+async fn collect_outcome(
+    pool: &sqlx::PgPool,
+    store: &BlobStore,
+    hash: &str,
+    older_than: Option<f64>,
+) -> sqlx::Result<Collection> {
     let mut tx = pool.begin().await?;
     let row: Option<bool> = sqlx::query_scalar(
         "SELECT file_stored FROM daemon_blobs WHERE hash = $1 \
@@ -316,19 +569,19 @@ async fn collect(
     .bind(older_than)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some(file_stored) = row else { return Ok(false) };
+    let Some(file_stored) = row else { return Ok(Collection::Kept) };
     let referenced: bool =
         sqlx::query_scalar(REFERENCED_SQL).bind(hash).fetch_one(&mut *tx).await?;
     if referenced {
-        return Ok(false);
+        return Ok(Collection::Kept);
     }
     sqlx::query("DELETE FROM daemon_blobs WHERE hash = $1").bind(hash).execute(&mut *tx).await?;
     if file_stored && let Err(e) = store.delete_external(hash).await {
         tracing::warn!(hash, "external blob delete failed, kept for the next sweep: {e:#}");
-        return Ok(false);
+        return Ok(Collection::Failed);
     }
     tx.commit().await?;
-    Ok(true)
+    Ok(Collection::Collected)
 }
 
 fn protocol(msg: &str) -> sqlx::Error {
@@ -351,22 +604,26 @@ async fn write_file(root: &Path, hash: &str, bytes: &[u8]) -> sqlx::Result<()> {
     // A unique temporary inode and atomic publication keep concurrent uploads
     // and interrupted writes from exposing partial content.
     let tmp = root.join(format!(".{}.{}", hash, uuid::Uuid::new_v4()));
-    let result = async {
-        use tokio::io::AsyncWriteExt;
-        let mut file =
-            tokio::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).await?;
-        file.write_all(bytes).await?;
-        file.sync_all().await?;
-        tokio::fs::rename(&tmp, &path).await?;
-        // Persist the directory entry before a database commit references it.
-        let dir = tokio::fs::File::open(root).await?;
-        dir.sync_all().await
+    let mut guard = TempFile(Some(tmp.clone()));
+    let mut file = tokio::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).await?;
+    tokio::io::AsyncWriteExt::write_all(&mut file, bytes).await?;
+    file.sync_all().await?;
+    tokio::fs::rename(&tmp, &path).await?;
+    guard.0 = None;
+    // Persist the directory entry before a database commit references it.
+    let dir = tokio::fs::File::open(root).await?;
+    Ok(dir.sync_all().await?)
+}
+
+/// Removes the temporary file also when the writing future is dropped.
+struct TempFile(Option<PathBuf>);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
     }
-    .await;
-    if result.is_err() {
-        let _ = tokio::fs::remove_file(&tmp).await;
-    }
-    Ok(result?)
 }
 
 #[cfg(test)]
@@ -505,6 +762,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_file_write_dropped_mid_way_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = vec![7; 32 * 1024 * 1024];
+        let hash = hex::encode(Sha256::digest(&bytes));
+        let temporary = |root: &Path| {
+            std::fs::read_dir(root)
+                .unwrap()
+                .filter_map(Result::ok)
+                .any(|e| e.file_name().to_string_lossy().starts_with('.'))
+        };
+        let started = async {
+            while !temporary(dir.path()) {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        };
+        tokio::select! {
+            result = write_file(dir.path(), &hash, &bytes) => panic!("finished first: {result:?}"),
+            () = started => {}
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!temporary(dir.path()), "the dropped write removed its temporary file");
+    }
+
+    #[tokio::test]
     async fn postgres_backend_refuses_external_io() {
         let hash = hex::encode(Sha256::digest(b"x"));
         assert!(BlobStore::Postgres.write_external(&hash, b"x").await.is_err());
@@ -589,20 +870,20 @@ mod tests {
     #[tokio::test]
     async fn the_sweep_collects_a_stale_unlinked_blob_and_keeps_linked_and_fresh_ones() {
         let name = "blob_sweep_grace";
-        let Some(pool) = gc_pool(name).await else { return };
-        let dir = tempfile::tempdir().unwrap();
-        let store_ = BlobStore::File(dir.path().to_owned());
-        let (uid, sid) = cctui_server_kernel::test_support::seed_session(&pool, name).await;
-        let stale = store(&pool, &store_, "stale unlinked").await;
-        let linked = store(&pool, &store_, "stale linked").await;
-        let fresh = store(&pool, &store_, "fresh unlinked").await;
-        sqlx::query("INSERT INTO session_blob_links (session_id, hash) VALUES ($1, $2)")
-            .bind(&sid)
-            .bind(&linked)
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query(
+        crate::test_db::with_isolated_blobs(name, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let store_ = BlobStore::File(dir.path().to_owned());
+            let (uid, sid) = cctui_server_kernel::test_support::seed_session(&pool, name).await;
+            let stale = store(&pool, &store_, "stale unlinked").await;
+            let linked = store(&pool, &store_, "stale linked").await;
+            let fresh = store(&pool, &store_, "fresh unlinked").await;
+            sqlx::query("INSERT INTO session_blob_links (session_id, hash) VALUES ($1, $2)")
+                .bind(&sid)
+                .bind(&linked)
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(
             "UPDATE daemon_blobs SET created_at = now() - interval '2 days' WHERE hash = ANY($1)",
         )
         .bind(vec![stale.clone(), linked.clone()])
@@ -610,54 +891,74 @@ mod tests {
         .await
         .unwrap();
 
-        let swept =
-            sweep_unreferenced_with(&pool, &store_, std::time::Duration::from_hours(1)).await;
-        assert!(swept.unwrap() >= 1, "the stale unlinked blob is counted as collected");
-        assert!(!row_exists(&pool, &stale).await, "a stale unlinked blob is collected");
-        assert!(!dir.path().join(&stale).exists(), "its external bytes go with it");
-        assert!(row_exists(&pool, &linked).await, "a linked blob is kept past the grace");
-        assert!(dir.path().join(&linked).exists());
-        assert!(row_exists(&pool, &fresh).await, "an unlinked blob inside the grace is kept");
-        assert!(dir.path().join(&fresh).exists());
+            let swept = sweep_unreferenced_with(
+                &pool,
+                &store_,
+                std::time::Duration::from_hours(1),
+                &SweepCursor::new(),
+            )
+            .await;
+            assert!(
+                swept.unwrap().collected >= 1,
+                "the stale unlinked blob is counted as collected"
+            );
+            assert!(!row_exists(&pool, &stale).await, "a stale unlinked blob is collected");
+            assert!(!dir.path().join(&stale).exists(), "its external bytes go with it");
+            assert!(row_exists(&pool, &linked).await, "a linked blob is kept past the grace");
+            assert!(dir.path().join(&linked).exists());
+            assert!(row_exists(&pool, &fresh).await, "an unlinked blob inside the grace is kept");
+            assert!(dir.path().join(&fresh).exists());
 
-        drop_session(&pool, uid, &linked).await;
-        for hash in [&stale, &fresh] {
-            sqlx::query("DELETE FROM daemon_blobs WHERE hash = $1")
-                .bind(hash)
-                .execute(&pool)
-                .await
-                .unwrap();
-        }
+            drop_session(&pool, uid, &linked).await;
+            for hash in [&stale, &fresh] {
+                sqlx::query("DELETE FROM daemon_blobs WHERE hash = $1")
+                    .bind(hash)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn uploading_an_old_unlinked_blob_again_restarts_its_grace_period() {
-        let Some(pool) = gc_pool("blob_sweep_reupload").await else { return };
-        let dir = tempfile::tempdir().unwrap();
-        let store_ = BlobStore::File(dir.path().to_owned());
-        let hash = store(&pool, &store_, "uploaded again").await;
-        sqlx::query(
-            "UPDATE daemon_blobs SET created_at = now() - interval '2 days' WHERE hash = $1",
-        )
-        .bind(&hash)
-        .execute(&pool)
-        .await
-        .unwrap();
-        let bytes = tokio::fs::read(dir.path().join(&hash)).await.unwrap();
-        let mut conn = pool.acquire().await.unwrap();
-        let again = crate::routes::store_blob_with(&mut conn, &store_, &bytes, None).await.unwrap();
-        drop(conn);
-        assert!(!again.created, "the second store finds the row");
-
-        sweep_unreferenced_with(&pool, &store_, std::time::Duration::from_hours(1)).await.unwrap();
-        let kept = row_exists(&pool, &hash).await;
-        sqlx::query("DELETE FROM daemon_blobs WHERE hash = $1")
+        crate::test_db::with_isolated_blobs("blob_sweep_reupload", |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let store_ = BlobStore::File(dir.path().to_owned());
+            let hash = store(&pool, &store_, "uploaded again").await;
+            sqlx::query(
+                "UPDATE daemon_blobs SET created_at = now() - interval '2 days' WHERE hash = $1",
+            )
             .bind(&hash)
             .execute(&pool)
             .await
             .unwrap();
-        assert!(kept, "the re-upload restarted the grace period");
-        assert!(dir.path().join(&hash).exists());
+            let bytes = tokio::fs::read(dir.path().join(&hash)).await.unwrap();
+            let mut conn = pool.acquire().await.unwrap();
+            let again =
+                crate::routes::store_blob_with(&mut conn, &store_, &bytes, None).await.unwrap();
+            drop(conn);
+            assert!(!again.created, "the second store finds the row");
+
+            sweep_unreferenced_with(
+                &pool,
+                &store_,
+                std::time::Duration::from_hours(1),
+                &SweepCursor::new(),
+            )
+            .await
+            .unwrap();
+            let kept = row_exists(&pool, &hash).await;
+            sqlx::query("DELETE FROM daemon_blobs WHERE hash = $1")
+                .bind(&hash)
+                .execute(&pool)
+                .await
+                .unwrap();
+            assert!(kept, "the re-upload restarted the grace period");
+            assert!(dir.path().join(&hash).exists());
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -747,6 +1048,126 @@ mod tests {
         assert!(row_gone && !object.exists(), "row and object both go once the store recovers");
     }
 
+    const FAIR_GRACE: std::time::Duration = std::time::Duration::from_mins(35);
+    static FAIR_CURSOR: SweepCursor = SweepCursor::new();
+
+    async fn pin(root: &Path, hash: &str) -> Vec<u8> {
+        let object = root.join(hash);
+        let bytes = tokio::fs::read(&object).await.unwrap();
+        tokio::fs::remove_file(&object).await.unwrap();
+        tokio::fs::create_dir(&object).await.unwrap();
+        tokio::fs::write(object.join("pinned"), b"").await.unwrap();
+        bytes
+    }
+
+    async fn sweep_until_gone(pool: &sqlx::PgPool, store: &BlobStore, hashes: &[String]) -> i64 {
+        let mut sweeps = 0;
+        loop {
+            let left: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM daemon_blobs WHERE hash = ANY($1)")
+                    .bind(hashes)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+            if left == 0 || sweeps == 4 {
+                return left;
+            }
+            sweep_unreferenced_with(pool, store, FAIR_GRACE, &FAIR_CURSOR).await.unwrap();
+            sweeps += 1;
+        }
+    }
+
+    #[tokio::test]
+    async fn blobs_that_keep_failing_to_delete_do_not_starve_newer_ones() {
+        crate::test_db::with_isolated_blobs("blob_sweep_fair", |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let store_ = BlobStore::File(dir.path().to_owned());
+            let mut stuck = Vec::new();
+            let mut bytes = Vec::new();
+            for i in 0..SWEEP_BATCH {
+                let hash = store(&pool, &store_, "stuck").await;
+                sqlx::query(
+                    "UPDATE daemon_blobs SET created_at = \
+                 now() - interval '55 minutes' + make_interval(secs => $2::float8) \
+                 WHERE hash = $1",
+                )
+                .bind(&hash)
+                .bind(i)
+                .execute(&pool)
+                .await
+                .unwrap();
+                bytes.push(pin(dir.path(), &hash).await);
+                stuck.push(hash);
+            }
+            let newer = store(&pool, &store_, "newer").await;
+            sqlx::query(
+            "UPDATE daemon_blobs SET created_at = now() - interval '45 minutes' WHERE hash = $1",
+        )
+        .bind(&newer)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+            let newer_left = sweep_until_gone(&pool, &store_, std::slice::from_ref(&newer)).await;
+            let stuck_kept: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM daemon_blobs WHERE hash = ANY($1)")
+                    .bind(&stuck)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            for (hash, bytes) in stuck.iter().zip(&bytes) {
+                let object = dir.path().join(hash);
+                tokio::fs::remove_dir_all(&object).await.unwrap();
+                tokio::fs::write(&object, bytes).await.unwrap();
+            }
+            let stuck_left = sweep_until_gone(&pool, &store_, &stuck).await;
+            let mut all = stuck.clone();
+            all.push(newer.clone());
+            sqlx::query("DELETE FROM daemon_blobs WHERE hash = ANY($1)")
+                .bind(&all)
+                .execute(&pool)
+                .await
+                .unwrap();
+
+            assert_eq!(newer_left, 0, "sweeps reach the newer blob past the failing ones");
+            assert!(!dir.path().join(&newer).exists(), "its bytes go with it");
+            assert_eq!(stuck_kept, SWEEP_BATCH, "every failed delete keeps its row");
+            assert_eq!(stuck_left, 0, "the sweep comes back to the failed ones once they recover");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_sweep_counts_failed_collections_and_the_oldest_uncollected_age() {
+        crate::test_db::with_isolated_blobs("blob_sweep_failed_count", |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let store_ = BlobStore::File(dir.path().to_owned());
+            let hash = store(&pool, &store_, "counted").await;
+            sqlx::query(
+            "UPDATE daemon_blobs SET created_at = now() - interval '59 minutes' WHERE hash = $1",
+        )
+        .bind(&hash)
+        .execute(&pool)
+        .await
+        .unwrap();
+            pin(dir.path(), &hash).await;
+
+            let outcome =
+                sweep_unreferenced_with(&pool, &store_, FAIR_GRACE, &SweepCursor::new()).await;
+            let kept = row_exists(&pool, &hash).await;
+            forget(&pool, &hash).await;
+
+            let outcome = outcome.unwrap();
+            assert!(kept);
+            assert!(outcome.failed >= 1, "the pinned blob counts as failed: {outcome:?}");
+            assert!(
+                outcome.oldest_age_secs.is_some_and(|secs| secs >= 59 * 60),
+                "the kept blob is the oldest left: {outcome:?}"
+            );
+        })
+        .await;
+    }
+
     /// Makes the commit of any transaction that deletes `hash`'s row fail.
     struct FailingCommit {
         name: String,
@@ -780,6 +1201,187 @@ mod tests {
                 sqlx::query(sqlx::AssertSqlSafe(sql)).execute(pool).await.unwrap();
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_failed_blob_is_retried_while_a_backlog_keeps_every_page_full() {
+        crate::test_db::with_isolated_blobs("blob_sweep_backlog_retry", |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let store_ = BlobStore::File(dir.path().to_owned());
+            let failing = store(&pool, &store_, "fails once").await;
+            sqlx::query(
+                "UPDATE daemon_blobs SET created_at = now() - interval '59 minutes' \
+                 WHERE hash = $1",
+            )
+            .bind(&failing)
+            .execute(&pool)
+            .await
+            .unwrap();
+            let bytes = pin(dir.path(), &failing).await;
+            sqlx::query(
+                "INSERT INTO daemon_blobs (hash, byte_len, bytes, file_stored, created_at) \
+                 SELECT encode(sha256(convert_to($1 || g::text, 'UTF8')), 'hex'), 0, '', false, \
+                        now() - interval '50 minutes' \
+                 FROM generate_series(1, $2) g",
+            )
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(2 * SWEEP_BATCH - 1)
+            .execute(&pool)
+            .await
+            .unwrap();
+            let cursor = SweepCursor::new();
+
+            let first = sweep_unreferenced_with(&pool, &store_, FAIR_GRACE, &cursor).await.unwrap();
+            let object = dir.path().join(&failing);
+            tokio::fs::remove_dir_all(&object).await.unwrap();
+            tokio::fs::write(&object, &bytes).await.unwrap();
+            let second =
+                sweep_unreferenced_with(&pool, &store_, FAIR_GRACE, &cursor).await.unwrap();
+            let kept = row_exists(&pool, &failing).await;
+
+            assert_eq!((first.collected, first.failed), (99, 1), "{first:?}");
+            assert!(second.collected >= 100, "the backlog page still advances: {second:?}");
+            assert!(!kept, "the recovered blob is retried before the backlog clears");
+        })
+        .await;
+    }
+
+    async fn seed_metadata_rows(pool: &sqlx::PgPool, count: i64, age: &str) {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO daemon_blobs (hash, byte_len, bytes, file_stored, created_at) \
+             SELECT encode(sha256(convert_to($1 || g::text, 'UTF8')), 'hex'), 0, '', false, \
+                    now() - interval '{age}' \
+             FROM generate_series(1, $2) g"
+        )))
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(count)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn one_sweep_pass_works_through_a_backlog_of_several_pages() {
+        crate::test_db::with_isolated_blobs("blob_sweep_pass_pages", |pool| async move {
+            seed_metadata_rows(&pool, 2 * SWEEP_BATCH + 50, "2 days").await;
+
+            sweep(&pool).await;
+            let left: i64 = sqlx::query_scalar("SELECT count(*) FROM daemon_blobs")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(left, 0, "one pass keeps paging while pages come back full");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_sweep_page_reads_daemon_blobs_in_index_order() {
+        crate::test_db::with_isolated_blobs("blob_sweep_page_index", |pool| async move {
+            seed_metadata_rows(&pool, 2_000, "2 days").await;
+            let mut conn = pool.acquire().await.unwrap();
+            sqlx::raw_sql(
+                "ANALYZE daemon_blobs; SET enable_seqscan = off; \
+                 SET enable_hashjoin = off; SET enable_mergejoin = off",
+            )
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+            let plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "EXPLAIN {}",
+                PAGE_SQL
+                    .replace("$1", "86400::float8")
+                    .replace("$2", "100")
+                    .replace("$3::timestamptz", "'2000-01-01'::timestamptz")
+                    .replace("$3", "'2000-01-01'::timestamptz")
+                    .replace("$4", "''")
+                    .replace("$5::timestamptz", "NULL::timestamptz")
+                    .replace("($5, $6)", "(NULL::timestamptz, NULL::text)")
+            )))
+            .fetch_all(&mut *conn)
+            .await
+            .unwrap();
+            sqlx::raw_sql("RESET enable_seqscan; RESET enable_hashjoin; RESET enable_mergejoin")
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+            let plan = plan.join("\n");
+
+            let scan = plan
+                .lines()
+                .position(|l| l.contains("Scan using") && l.contains("on daemon_blobs b"));
+            let keyset = scan.and_then(|i| plan.lines().nth(i + 1)).is_some_and(|l| {
+                l.contains("Index Cond") && l.contains("ROW(created_at, hash) > ROW(")
+            });
+            assert!(keyset, "the cursor's keyset is an index condition: {plan}");
+            assert!(!plan.contains("Sort Key: b.created_at"), "{plan}");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn the_oldest_age_forgets_a_failed_blob_collected_mid_lap() {
+        crate::test_db::with_isolated_blobs("blob_sweep_gauge_mid_lap", |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let store_ = BlobStore::File(dir.path().to_owned());
+            let failing = store(&pool, &store_, "fails then recovers").await;
+            sqlx::query(
+                "UPDATE daemon_blobs SET created_at = now() - interval '59 minutes' \
+                 WHERE hash = $1",
+            )
+            .bind(&failing)
+            .execute(&pool)
+            .await
+            .unwrap();
+            let bytes = pin(dir.path(), &failing).await;
+            seed_metadata_rows(&pool, 2 * SWEEP_BATCH - 1, "50 minutes").await;
+            let cursor = SweepCursor::new();
+
+            let first = sweep_unreferenced_with(&pool, &store_, FAIR_GRACE, &cursor).await.unwrap();
+            let object = dir.path().join(&failing);
+            tokio::fs::remove_dir_all(&object).await.unwrap();
+            tokio::fs::write(&object, &bytes).await.unwrap();
+            let second =
+                sweep_unreferenced_with(&pool, &store_, FAIR_GRACE, &cursor).await.unwrap();
+            let kept = row_exists(&pool, &failing).await;
+
+            assert!(first.oldest_age_secs.is_some_and(|secs| secs >= 59 * 60), "{first:?}");
+            assert!(!kept, "the retry collected it while the lap is still open");
+            assert_eq!(second.oldest_age_secs, Some(0), "nothing failed is left: {second:?}");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_row_whose_collection_errors_does_not_stop_the_rest_of_the_page() {
+        crate::test_db::with_isolated_blobs("blob_sweep_row_error", |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let store_ = BlobStore::File(dir.path().to_owned());
+            let erroring = store(&pool, &store_, "commit refused in a sweep").await;
+            let after = store(&pool, &store_, "after the refused one").await;
+            let failing = FailingCommit::install(&pool, &erroring).await;
+            for (hash, age) in [(&erroring, "58 minutes"), (&after, "57 minutes")] {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "UPDATE daemon_blobs SET created_at = now() - interval '{age}' WHERE hash = $1"
+                )))
+                .bind(hash)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+
+            let outcome =
+                sweep_unreferenced_with(&pool, &store_, FAIR_GRACE, &SweepCursor::new()).await;
+            failing.remove(&pool).await;
+            let after_kept = row_exists(&pool, &after).await;
+            forget(&pool, &erroring).await;
+            forget(&pool, &after).await;
+
+            let outcome = outcome.expect("a per-row error does not abort the sweep");
+            assert!(outcome.failed >= 1, "the refused commit counts as failed: {outcome:?}");
+            assert!(!after_kept, "the blob after the erroring one is still collected");
+        })
+        .await;
     }
 
     #[tokio::test]

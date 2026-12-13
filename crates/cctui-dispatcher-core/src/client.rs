@@ -7,8 +7,7 @@
 //! it.
 
 use cctui_proto::api::{DaemonAuthRequest, DaemonAuthResponse};
-use serde::{Deserialize, Serialize};
-use uuid::Uuid;
+use serde::Serialize;
 
 #[derive(Debug, Clone)]
 pub struct ServerClient {
@@ -25,13 +24,11 @@ struct EnrollBody<'a> {
     account: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     provider: Option<&'a str>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    permanent: bool,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct EnrollResponse {
-    pub dispatcher_id: Uuid,
-    pub dispatcher_key: String,
-}
+pub use cctui_proto::api::enroll::EnrollDispatcherResponse as EnrollResponse;
 
 impl ServerClient {
     #[must_use]
@@ -50,18 +47,22 @@ impl ServerClient {
         name: &str,
         account: Option<&str>,
         provider: Option<&str>,
+        permanent: bool,
     ) -> anyhow::Result<EnrollResponse> {
         let url = format!("{}/api/v1/dispatcher/enroll", self.base_url.trim_end_matches('/'));
         let resp = self
             .http
             .post(&url)
             .bearer_auth(user_token)
-            .json(&EnrollBody { name, kind: self.kind, account, provider })
+            .json(&EnrollBody { name, kind: self.kind, account, provider, permanent })
             .send()
             .await?;
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
+            if permanent && status == reqwest::StatusCode::FORBIDDEN {
+                anyhow::bail!("the server refused a permanent key ({status}): {text}");
+            }
             anyhow::bail!("enroll failed ({status}): {text}");
         }
         Ok(resp.json().await?)

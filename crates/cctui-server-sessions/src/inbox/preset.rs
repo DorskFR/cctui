@@ -14,6 +14,13 @@ pub const PRESET_GONE: &str = "the lane's preset no longer exists";
 pub const MACHINE_GONE: &str = "the preset's machine no longer exists or was revoked";
 pub const DISPATCHER_GONE: &str = "the preset's dispatcher no longer exists or was revoked";
 pub const UNDELIVERED: &str = "an earlier attempt of this batch never reached the daemon";
+pub const WRITER_GONE: &str =
+    "the key that saved this preset no longer exists; save the preset again to run it";
+pub const NO_SPAWN: &str = "this preset's scopes do not include spawn";
+pub const RESAVED: &str = "the preset was saved again while its run started";
+const RELOADS: u8 = 3;
+
+pub type RunAs = Result<crate::auth::AuthContext, &'static str>;
 const LABELLED_SOURCES: &[&str] = &["schedule", "webhook"];
 const RUN_LABEL_COLOR: &str = "210";
 const MAX_BATCH_FILE_BYTES: usize = 1024 * 1024;
@@ -42,6 +49,8 @@ pub struct Preset {
     pub sealed_env: Option<String>,
     pub sealed_prompt: Option<String>,
     pub template: sqlx::types::Json<cctui_proto::api::presets::SpawnTemplate>,
+    pub writer_key_id: Option<Uuid>,
+    pub writer_scopes: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
@@ -203,7 +212,8 @@ const FROM_SESSION_SQL: &str = concat!(
                 NULL::text AS profile, 0 AS fresh_secs, \
                 'followup' AS on_stale, NULL::text AS notify_url, \
                 m.id IS NOT NULL AS machine_live, NULL::text AS dispatcher_name, \
-                NULL::text AS sealed_env, NULL::text AS sealed_prompt, '{}'::jsonb AS template, ",
+                NULL::text AS sealed_env, NULL::text AS sealed_prompt, '{}'::jsonb AS template, \
+                NULL::uuid AS writer_key_id, NULL::text[] AS writer_scopes, ",
     crate::followup::launched_model_sql!(),
     " AS launched_model \
      FROM sessions s \
@@ -246,7 +256,67 @@ pub async fn follow_up_orphan<S: SessionsContext>(
         return Ok(None);
     };
     let plan = Plan::Followup { parent: parent.to_owned() };
-    spawn(state, lane, &target, &plan, events, Vec::new()).await.map(Some)
+    let ctx = run_as(state.pool(), &target).await?;
+    spawn(state, lane, &target, ctx, &plan, events, Vec::new()).await.map(Some)
+}
+
+/// The owner a run of `preset` acts as, within the scopes it was saved with.
+///
+/// A preset saved before those were recorded takes them from its recorded
+/// writer's grant, and is refused once that key is gone; one with no recorded
+/// writer runs within the owner's ceiling. [`RESAVED`]: `preset` is stale, load it again.
+pub async fn run_as(pool: &PgPool, preset: &Preset) -> sqlx::Result<RunAs> {
+    let Some(mut ctx) = super::queued::acting_as(pool, preset.user_id).await? else {
+        return Ok(Err(super::queued::OWNER_GONE));
+    };
+    let saved = match (&preset.writer_scopes, preset.writer_key_id, preset.id) {
+        (Some(saved), ..) => Some(saved.clone()),
+        (None, Some(writer), Some(id)) => match backfill(pool, id, preset.user_id, writer).await? {
+            Ok(saved) => Some(saved),
+            Err(reason) => return Ok(Err(reason)),
+        },
+        _ => None,
+    };
+    if let Some(saved) = saved {
+        ctx.scopes.retain(|scope| saved.iter().any(|s| s == scope.as_str()));
+    }
+    Ok(Ok(ctx))
+}
+
+async fn backfill(
+    pool: &PgPool,
+    preset_id: Uuid,
+    owner: Uuid,
+    writer: Uuid,
+) -> sqlx::Result<Result<Vec<String>, &'static str>> {
+    let Some(granted) = crate::auth::granted_scopes(pool, owner, writer).await? else {
+        return Ok(Err(WRITER_GONE));
+    };
+    let mut granted: Vec<String> = granted.iter().map(|s| s.as_str().to_owned()).collect();
+    granted.sort_unstable();
+    let stored = sqlx::query(
+        "UPDATE presets SET writer_scopes = $2 \
+         WHERE id = $1 AND writer_key_id = $3 AND writer_scopes IS NULL",
+    )
+    .bind(preset_id)
+    .bind(&granted)
+    .bind(writer)
+    .execute(pool)
+    .await?;
+    Ok(if stored.rows_affected() == 1 { Ok(granted) } else { Err(RESAVED) })
+}
+
+/// `preset_id` with the context its run acts as, loaded together.
+pub async fn load_run(pool: &PgPool, preset_id: Uuid) -> sqlx::Result<Option<(Preset, RunAs)>> {
+    let mut attempt = 0;
+    loop {
+        let Some(preset) = load(pool, preset_id).await? else { return Ok(None) };
+        let ctx = run_as(pool, &preset).await?;
+        attempt += 1;
+        if !matches!(ctx, Err(RESAVED)) || attempt == RELOADS {
+            return Ok(Some((preset, ctx)));
+        }
+    }
 }
 
 pub async fn load(pool: &PgPool, preset_id: Uuid) -> sqlx::Result<Option<Preset>> {
@@ -256,7 +326,7 @@ pub async fn load(pool: &PgPool, preset_id: Uuid) -> sqlx::Result<Option<Preset>
                 p.model, p.permission_mode, a.name AS account_name, ap.name AS pool_name, \
                 p.no_account, p.profile, p.fresh_secs, p.on_stale, p.notify_url, \
                 m.id IS NOT NULL AS machine_live, d.name AS dispatcher_name, p.sealed_env, \
-                p.sealed_prompt, p.template \
+                p.sealed_prompt, p.template, p.writer_key_id, p.writer_scopes \
          FROM presets p \
          LEFT JOIN accounts a ON a.id = p.account_id \
          LEFT JOIN account_pools ap ON ap.id = p.pool_id \
@@ -572,6 +642,7 @@ async fn spawn<S: SessionsContext>(
     state: &S,
     lane: &ClaimedLane,
     preset: &Preset,
+    ctx: RunAs,
     plan: &Plan,
     events: &[BatchEvent],
     files_in: Vec<PayloadFile>,
@@ -625,9 +696,9 @@ async fn spawn<S: SessionsContext>(
     let (batch_files, batch_raw) = uploads(files_in);
     files.extend(batch_files);
     raw_files.extend(batch_raw);
-    let ctx = match super::queued::acting_as(state.pool(), preset.user_id).await {
+    let ctx = match ctx {
         Ok(ctx) => ctx,
-        Err(e) => return Ok(Outcome::Retry(e.to_string())),
+        Err(reason) => return Ok(Outcome::Dead(reason.to_owned())),
     };
     let op = match begin_followup(state.pool(), preset, plan, batch_id, &ask).await? {
         Ok(op) => op,
@@ -724,6 +795,7 @@ async fn track_followup<S: SessionsContext>(
 async fn dispatch<S: SessionsContext>(
     state: &S,
     preset: &Preset,
+    ctx: RunAs,
     events: &[BatchEvent],
     batch_id: Uuid,
 ) -> Outcome {
@@ -734,16 +806,16 @@ async fn dispatch<S: SessionsContext>(
         Ok(text) => text,
         Err(reason) => return Outcome::Dead(reason.to_owned()),
     };
-    let ctx = match super::queued::acting_as(state.pool(), preset.user_id).await {
+    let ctx = match ctx {
         Ok(ctx) => ctx,
-        Err(e) => return Outcome::Retry(e.to_string()),
+        Err(reason) => return Outcome::Dead(reason.to_owned()),
     };
     let env = match run_env(preset, crate::crypto::vault_key) {
         Ok(env) => env,
         Err(reason) => return Outcome::Dead(reason.to_owned()),
     };
     let req = dispatch_request(preset, dispatcher, batch_id, &instruction(preset, &text), &env);
-    match state.execute_dispatch(&ctx, req).await {
+    match state.execute_preset_dispatch(&ctx, req).await {
         Ok((_, Json(done))) => {
             Outcome::Delivered { session_id: done.session_id, delivered_as: "dispatch" }
         }
@@ -759,15 +831,18 @@ pub async fn deliver<S: SessionsContext>(
     events: &[BatchEvent],
 ) -> sqlx::Result<Outcome> {
     let Some(batch_id) = events.first().map(|e| e.batch_id) else { return Ok(Outcome::Skip) };
-    let Some(preset) = load(state.pool(), preset_id).await? else {
+    let Some((preset, ctx)) = load_run(state.pool(), preset_id).await? else {
         return Ok(Outcome::Dead(PRESET_GONE.to_owned()));
     };
+    if matches!(ctx, Err(RESAVED)) {
+        return Ok(Outcome::Retry(RESAVED.to_owned()));
+    }
     let preset = match opened(preset, crate::crypto::vault_key) {
         Ok(preset) => preset,
         Err(reason) => return Ok(Outcome::Dead(reason.to_owned())),
     };
     if preset.machine_id.is_none() {
-        return Ok(dispatch(state, &preset, events, batch_id).await);
+        return Ok(dispatch(state, &preset, ctx, events, batch_id).await);
     }
     let current = match resolve(state.pool(), lane).await? {
         Resolved::Wait => return Ok(Outcome::Skip),
@@ -777,7 +852,13 @@ pub async fn deliver<S: SessionsContext>(
     let files = payload_files(state.pool(), batch_id).await?;
     let planned = plan(preset.fresh_secs, on_stale, current.as_ref(), parent_override(events));
     match with_files(planned, on_stale, !files.is_empty()) {
-        Plan::Reply(session_id) => Ok(super::deliver::reply(state, &session_id, events).await),
-        plan => spawn(state, lane, &preset, &plan, events, files).await,
+        Plan::Reply(session_id) => match ctx {
+            Ok(ctx) if ctx.has(crate::auth::Scope::Spawn) => {
+                Ok(super::deliver::reply(state, Some(&ctx), &session_id, events).await)
+            }
+            Ok(_) => Ok(Outcome::Dead(NO_SPAWN.to_owned())),
+            Err(reason) => Ok(Outcome::Dead(reason.to_owned())),
+        },
+        plan => spawn(state, lane, &preset, ctx, &plan, events, files).await,
     }
 }

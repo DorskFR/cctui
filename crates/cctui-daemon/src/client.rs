@@ -23,12 +23,16 @@ struct EnrollBody<'a> {
     /// don't know the field are unaffected; sent as `ephemeral` for worker pods.
     #[serde(skip_serializing_if = "Option::is_none")]
     kind: Option<&'a str>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    permanent: bool,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct EnrollResponse {
     pub machine_id: Uuid,
     pub machine_key: String,
+    #[serde(default)]
+    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// `GET /api/v1/machines/{id}/status`: connectivity snapshot used
@@ -126,18 +130,22 @@ impl ServerClient {
         user_token: &str,
         hostname: &str,
         kind: Option<&str>,
+        permanent: bool,
     ) -> anyhow::Result<EnrollResponse> {
         let url = format!("{}/api/v1/enroll", self.base_url.trim_end_matches('/'));
         let resp = self
             .http
             .post(&url)
             .bearer_auth(user_token)
-            .json(&EnrollBody { hostname, kind })
+            .json(&EnrollBody { hostname, kind, permanent })
             .send()
             .await?;
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
+            if permanent && status == reqwest::StatusCode::FORBIDDEN {
+                anyhow::bail!("the server refused a permanent key ({status}): {text}");
+            }
             anyhow::bail!("enroll failed ({status}): {text}");
         }
         Ok(resp.json().await?)
@@ -780,6 +788,19 @@ async fn race_connect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_enroll_reply_reads_the_key_expiry_and_tolerates_an_older_server() {
+        let id = "00000000-0000-0000-0000-000000000001";
+        let old = format!(r#"{{"machine_id":"{id}","machine_key":"k","server_version":"x"}}"#);
+        let parsed: EnrollResponse = serde_json::from_str(&old).unwrap();
+        assert_eq!(parsed.expires_at, None);
+        let new = format!(
+            r#"{{"machine_id":"{id}","machine_key":"k","expires_at":"2027-01-02T03:04:05Z"}}"#
+        );
+        let parsed: EnrollResponse = serde_json::from_str(&new).unwrap();
+        assert_eq!(parsed.expires_at.map(|at| at.timestamp()), Some(1_798_859_045));
+    }
 
     fn addr(s: &str) -> std::net::SocketAddr {
         s.parse().unwrap()

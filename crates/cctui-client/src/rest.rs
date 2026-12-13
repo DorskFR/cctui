@@ -212,6 +212,10 @@ pub struct EnrollDispatcher {
     pub account: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pool: Option<String>,
+    /// Ask for a key that never expires; refused unless the credential is a
+    /// sign-in holding all of the account's scopes.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub permanent: bool,
 }
 
 /// The one-shot reply to an enrollment.
@@ -220,6 +224,17 @@ pub struct EnrolledDispatcher {
     pub dispatcher_id: String,
     /// Shown once and never persisted: the server keeps only a hash.
     pub dispatcher_key: String,
+    /// When the key stops working; `None` never expires.
+    #[serde(default)]
+    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl EnrolledDispatcher {
+    /// The line to show when the key will expire, as the enroll CLIs print it.
+    #[must_use]
+    pub fn expiry_warning(&self) -> Option<String> {
+        self.expires_at.map(|at| cctui_proto::api::enroll::expiry_warning("dispatcher", at))
+    }
 }
 
 /// A rename or a rebind; an omitted field is left alone.
@@ -1342,6 +1357,20 @@ fn truncate(body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_enrollment_warns_only_when_its_key_expires() {
+        let old = r#"{"dispatcher_id":"d","dispatcher_key":"k","server_version":"x"}"#;
+        let permanent: EnrolledDispatcher = serde_json::from_str(old).unwrap();
+        assert_eq!(permanent.expiry_warning(), None);
+
+        let new =
+            r#"{"dispatcher_id":"d","dispatcher_key":"k","expires_at":"2027-01-02T03:04:05Z"}"#;
+        let expiring: EnrolledDispatcher = serde_json::from_str(new).unwrap();
+        let line = expiring.expiry_warning().expect("an expiring key warns");
+        assert!(line.contains("2027-01-02T03:04:05Z"), "{line}");
+        assert!(line.contains("permanent dispatcher"), "{line}");
+    }
 
     fn test_client(base_url: &str, token: &str) -> Client {
         let _ = rustls::crypto::ring::default_provider().install_default();

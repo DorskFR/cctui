@@ -53,7 +53,7 @@ impl KeyKind {
             _ if dispatcher || kind == "dispatcher" => Self::Dispatcher,
             "plugin" => Self::Plugin(plugin_of_label(label).unwrap_or_default().to_owned()),
             _ if machine || kind == "machine" => Self::Machine,
-            _ => Self::Human,
+            _ => plugin_of_label(label).map_or(Self::Human, |id| Self::Plugin(id.to_owned())),
         }
     }
 }
@@ -65,7 +65,7 @@ pub fn human_reader(ctx: &AuthContext, kind: &KeyKind) -> bool {
     kind.is_human() && ctx.machine_id.is_none() && ctx.has(Scope::Read)
 }
 
-fn plugin_of_label(label: Option<&str>) -> Option<&str> {
+pub(crate) fn plugin_of_label(label: Option<&str>) -> Option<&str> {
     label?.strip_prefix("plugin:")
 }
 
@@ -111,27 +111,40 @@ fn forget_miss(hash: &str) {
     }
 }
 
-/// A principal and how long its key has left to live, if it expires.
+/// A principal and the instant its key stops authenticating, if it expires.
 struct Lookup {
     principal: Principal,
-    expires_in: Option<Duration>,
+    deadline: Option<Instant>,
 }
 
 impl From<Principal> for Lookup {
     fn from(principal: Principal) -> Self {
-        Self { principal, expires_in: None }
+        Self { principal, deadline: None }
     }
 }
 
-/// How long a positive lookup may be cached: [`CACHE_TTL`], or less when the
-/// key expires sooner.
-fn cache_ttl(expires_in: Option<Duration>) -> Duration {
-    expires_in.map_or(CACHE_TTL, |left| left.min(CACHE_TTL))
+impl Lookup {
+    fn live(&self, now: Instant) -> bool {
+        self.deadline.is_none_or(|deadline| deadline > now)
+    }
 }
 
-/// Seconds a key has left, as the database computed them; past expiry is zero.
-fn remaining(secs: f64) -> Duration {
-    Duration::try_from_secs_f64(secs).unwrap_or(Duration::ZERO)
+/// When a lookup made at `now` leaves the cache: after [`CACHE_TTL`], or at
+/// its key's deadline if that comes first.
+fn cache_expiry(now: Instant, deadline: Option<Instant>) -> Instant {
+    deadline.map_or(now + CACHE_TTL, |deadline| deadline.min(now + CACHE_TTL))
+}
+
+/// The deadline of a key the database gave `secs` left to live, counted from
+/// `asked`, taken before the query so the deadline is never late.
+fn deadline(asked: Instant, secs: f64) -> Instant {
+    asked + Duration::try_from_secs_f64(secs).unwrap_or(Duration::ZERO)
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// A pause between reading a key's row and reading its grants.
+    static SLOW_GRANTS: Duration;
 }
 
 /// The principal [`worker_key_gate`] resolved, so [`auth_middleware`] does not
@@ -606,12 +619,20 @@ impl AuthConfig {
         }
         for token in &admin.tokens {
             let hash = sha256_hex(token);
+            match self.reseed_admin_key(&hash).await {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!("seed_admin: refreshing env key failed: {e}");
+                    continue;
+                }
+            }
             let key = NewKey {
                 user_id: admin_user_id,
                 key_hash: &hash,
                 key_preview: None,
                 label: Some("admin (env)"),
-                kind: "admin",
+                kind: crate::key_authority::ENV_ADMIN_KIND,
                 machine_id: None,
                 dispatcher_id: None,
                 session_id: None,
@@ -623,6 +644,24 @@ impl AuthConfig {
             }
         }
         tracing::info!(count = admin.tokens.len(), "seeded admin user + env keys");
+    }
+
+    /// Give an already seeded env admin key every current scope. `false` when it
+    /// is not registered yet.
+    async fn reseed_admin_key(&self, hash: &str) -> Result<bool, sqlx::Error> {
+        let Some(id) = sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM auth_keys WHERE key_hash = $1 AND user_id = $2 AND kind = 'admin'",
+        )
+        .bind(hash)
+        .bind(Uuid::nil())
+        .fetch_optional(&self.pool)
+        .await?
+        else {
+            return Ok(false);
+        };
+        let grant = crate::key_authority::Grant::bootstrap_admin();
+        crate::store::acls::grant_key(&self.pool, id, grant.scopes().iter().copied()).await?;
+        Ok(true)
     }
 
     /// Purge a cached entry by its key hash, here and on every peer replica.
@@ -772,11 +811,13 @@ impl AuthConfig {
     /// Cache `lookup` unless a purge landed since `epoch` was read, no longer
     /// than its key has left to live.
     fn cache_put(&self, hash: String, lookup: Lookup, epoch: u64) {
-        let Lookup { principal, expires_in } = lookup;
+        let Lookup { principal, deadline } = lookup;
+        let now = Instant::now();
         if let Ok(mut cache) = self.cache.lock()
             && self.epoch.load(Ordering::SeqCst) == epoch
+            && deadline.is_none_or(|deadline| deadline > now)
         {
-            let expires = Instant::now() + cache_ttl(expires_in);
+            let expires = cache_expiry(now, deadline);
             cache.insert(hash, CacheEntry { principal, expires });
         }
     }
@@ -892,7 +933,7 @@ impl AuthConfig {
             resolved = self.reseed_env_admin(hash).await;
         }
         let found = resolved.map(|resolved| {
-            if let Some(lookup) = resolved {
+            if let Some(lookup) = resolved.filter(|lookup| lookup.live(Instant::now())) {
                 let principal = lookup.principal.clone();
                 self.cache_put(hash.to_owned(), lookup, epoch);
                 Some(principal)
@@ -943,8 +984,9 @@ impl AuthConfig {
     }
 
     /// Resolve a token hash against the unified `auth_keys` table, gating on the owning user
-    /// being live (revoked/disabled cascades) and the key itself being live (not
-    /// revoked/expired).
+    /// being live (revoked/disabled cascades), the key itself being live (not
+    /// revoked/expired), and a worker key's dispatcher still authenticating.
+    /// A worker key ends no later than its issuer's key and its dispatcher's key.
     ///
     /// Scopes = `key_acls` ∩ `user_acls`, narrowed to [`worker_key_scopes`] for a
     /// session-bound worker key.
@@ -960,19 +1002,24 @@ impl AuthConfig {
             dispatcher: bool,
             expires_in: Option<f64>,
             expires_at: Option<chrono::DateTime<chrono::Utc>>,
+            issuer_key_id: Option<Uuid>,
         }
-        let row = sqlx::query_as::<_, KeyRow>(
-            "SELECT k.id, k.user_id, k.machine_id, \
+        let asked = Instant::now();
+        let row = sqlx::query_as::<_, KeyRow>(concat!(
+            "SELECT k.id, k.user_id, k.machine_id, k.issuer_key_id, \
              CASE WHEN k.kind = 'ephemeral' THEN k.session_id END AS bound, \
              k.kind, k.label, k.dispatcher_id IS NOT NULL AS dispatcher, \
-             EXTRACT(EPOCH FROM k.expires_at - now())::float8 AS expires_in, k.expires_at \
+             EXTRACT(EPOCH FROM e.ends - now())::float8 AS expires_in, e.ends AS expires_at \
              FROM auth_keys k \
              JOIN users u ON u.id = k.user_id \
-             WHERE k.key_hash = $1 \
-             AND k.revoked_at IS NULL \
-             AND (k.expires_at IS NULL OR k.expires_at > now()) \
-             AND u.revoked_at IS NULL AND u.disabled_at IS NULL",
-        )
+             CROSS JOIN LATERAL (SELECT LEAST(k.expires_at, \
+                 (SELECT ik.expires_at FROM auth_keys ik WHERE ik.id = k.issuer_key_id), \
+                 (SELECT min(dk.expires_at) FROM dispatchers d \
+                  JOIN auth_keys dk ON dk.key_hash = d.key_hash \
+                  WHERE d.id = k.worker_dispatcher_id)) AS ends) e \
+             WHERE k.key_hash = $1 AND ",
+            crate::live_key_sql!(),
+        ))
         .bind(hash)
         .fetch_optional(&self.pool)
         .await?;
@@ -986,12 +1033,21 @@ impl AuthConfig {
             dispatcher,
             expires_in,
             expires_at,
+            issuer_key_id,
         }) = row
         else {
             return Ok(None);
         };
+        #[cfg(test)]
+        if let Ok(pause) = SLOW_GRANTS.try_with(|pause| *pause) {
+            tokio::time::sleep(pause).await;
+        }
         let kind = KeyKind::classify(&kind, label.as_deref(), machine_id.is_some(), dispatcher);
         let mut scopes = credential_ceiling(&kind, self.effective_scopes(key_id, user_id).await?);
+        if let Some(issuer) = issuer_key_id {
+            let issuer = crate::store::acls::key_grant(&self.pool, issuer).await?;
+            scopes.retain(|scope| issuer.contains(scope));
+        }
         if bound.is_some() {
             scopes = worker_key_scopes(&scopes);
         }
@@ -999,7 +1055,7 @@ impl AuthConfig {
         let ctx = AuthContext { user_id, key_id, machine_id, scopes, expires_at };
         Ok(Some(Lookup {
             principal: Principal { ctx, bound, kind },
-            expires_in: expires_in.map(remaining),
+            deadline: expires_in.map(|secs| deadline(asked, secs)),
         }))
     }
 
@@ -1014,7 +1070,7 @@ impl AuthConfig {
         let row: Option<(Uuid, Uuid)> = sqlx::query_as(
             "SELECT m.id, m.user_id FROM machines m \
              JOIN users u ON u.id = m.user_id \
-             WHERE m.key_hash = $1 AND m.revoked_at IS NULL \
+             WHERE m.key_hash = $1 AND m.revoked_at IS NULL AND m.kind <> 'dispatch' \
              AND u.revoked_at IS NULL AND u.disabled_at IS NULL",
         )
         .bind(hash)
@@ -1054,6 +1110,7 @@ impl AuthConfig {
         }
 
         // user_tokens.
+        let asked = Instant::now();
         let row: Option<TokenRow> = sqlx::query_as(
             "SELECT t.id, t.user_id, t.label, \
              EXTRACT(EPOCH FROM t.expires_at - now())::float8, t.expires_at \
@@ -1075,7 +1132,10 @@ impl AuthConfig {
             let ctx =
                 AuthContext { user_id, key_id: token_id, machine_id: None, scopes, expires_at };
             let principal = Principal { ctx, bound: None, kind };
-            return Ok(Some(Lookup { principal, expires_in: expires_in.map(remaining) }));
+            return Ok(Some(Lookup {
+                principal,
+                deadline: expires_in.map(|secs| deadline(asked, secs)),
+            }));
         }
 
         Ok(None)
@@ -1098,14 +1158,81 @@ impl AuthConfig {
 
 /// The scopes a credential of `kind` may hold.
 ///
-/// `admin` is for people only: a machine, dispatcher, worker or plugin key
-/// never carries it, even when its owner does.
+/// `admin` and `enroll` are for people only: a machine, dispatcher, worker or
+/// plugin key never carries them, even when its owner does. A plugin key only
+/// reads.
 #[must_use]
 pub fn credential_ceiling(kind: &KeyKind, mut scopes: BTreeSet<Scope>) -> BTreeSet<Scope> {
-    if !kind.is_human() {
-        scopes.remove(&Scope::Admin);
+    match kind {
+        KeyKind::Human => scopes,
+        KeyKind::Plugin(_) => worker_key_scopes(&scopes),
+        KeyKind::Machine | KeyKind::Dispatcher | KeyKind::Worker => {
+            scopes.remove(&Scope::Admin);
+            scopes.remove(&Scope::Enroll);
+            scopes
+        }
     }
-    scopes
+}
+
+/// What `user_id`'s key `key_id` was granted, narrowed by its kind and issuer
+/// as authentication narrows it, whether or not it still authenticates; `None`
+/// once its row is gone.
+pub async fn granted_scopes(
+    pool: &PgPool,
+    user_id: Uuid,
+    key_id: Uuid,
+) -> Result<Option<BTreeSet<Scope>>, sqlx::Error> {
+    #[derive(sqlx::FromRow)]
+    struct Granted {
+        kind: String,
+        label: Option<String>,
+        machine: bool,
+        dispatcher: bool,
+        issuer: Option<Uuid>,
+    }
+    let row: Option<Granted> = sqlx::query_as(
+        "SELECT kind, label, machine_id IS NOT NULL AS machine, \
+         dispatcher_id IS NOT NULL AS dispatcher, issuer_key_id AS issuer \
+         FROM auth_keys WHERE id = $1 AND user_id = $2",
+    )
+    .bind(key_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some(Granted { kind, label, machine, dispatcher, issuer }) = row else { return Ok(None) };
+    let kind = KeyKind::classify(&kind, label.as_deref(), machine, dispatcher);
+    let mut scopes = credential_ceiling(&kind, crate::store::acls::key_grant(pool, key_id).await?);
+    if let Some(issuer) = issuer {
+        let issuer = crate::store::acls::key_grant(pool, issuer).await?;
+        scopes.retain(|scope| issuer.contains(scope));
+    }
+    if kind == KeyKind::Worker {
+        scopes = worker_key_scopes(&scopes);
+    }
+    Ok(Some(scopes))
+}
+
+/// SQL true when the `auth_keys k` row joined to its owner `users u` still
+/// authenticates. Shared by every check of a presented key.
+#[macro_export]
+macro_rules! live_key_sql {
+    () => {
+        "k.revoked_at IS NULL \
+         AND (k.expires_at IS NULL OR k.expires_at > now()) \
+         AND u.revoked_at IS NULL AND u.disabled_at IS NULL \
+         AND (k.worker_dispatcher_id IS NULL OR EXISTS ( \
+             SELECT 1 FROM dispatchers d JOIN users o ON o.id = d.user_id \
+             WHERE d.id = k.worker_dispatcher_id \
+             AND d.revoked_at IS NULL AND d.deleted_at IS NULL \
+             AND o.revoked_at IS NULL AND o.disabled_at IS NULL \
+             AND NOT EXISTS (SELECT 1 FROM auth_keys dk WHERE dk.key_hash = d.key_hash \
+                 AND (dk.revoked_at IS NOT NULL OR dk.expires_at <= now())))) \
+         AND (k.issuer_key_id IS NULL OR EXISTS ( \
+             SELECT 1 FROM auth_keys ik WHERE ik.id = k.issuer_key_id \
+             AND ik.revoked_at IS NULL AND (ik.expires_at IS NULL OR ik.expires_at > now()))) \
+         AND (k.kind = 'ephemeral' OR k.machine_id IS NULL OR NOT EXISTS ( \
+             SELECT 1 FROM machines dm WHERE dm.id = k.machine_id AND dm.kind = 'dispatch'))"
+    };
 }
 
 /// A key to insert into `auth_keys`, minus its [`Grant`](crate::key_authority::Grant).
@@ -1122,8 +1249,8 @@ pub struct NewKey<'a> {
     pub passkey_id: Option<Uuid>,
 }
 
-/// Register a freshly-minted key and its grant. Returns the key id.
-
+/// Register a freshly-minted key and its grant. Returns the key id; a hash
+/// that is already registered is an error, never merged into the existing key.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "register_key", user_id = %key.user_id, machine_id = ?key.machine_id))]
 pub async fn register_key<'c>(
     exec: impl sqlx::Acquire<'c, Database = sqlx::Postgres>,
@@ -1131,12 +1258,12 @@ pub async fn register_key<'c>(
     grant: crate::key_authority::Grant,
 ) -> Result<Uuid, sqlx::Error> {
     let mut tx = exec.begin().await?;
-    let key_id: (Uuid,) = sqlx::query_as(
+    let key_id: Option<(Uuid,)> = sqlx::query_as(
         "INSERT INTO auth_keys \
            (user_id, key_hash, key_preview, label, kind, machine_id, dispatcher_id, expires_at, \
             passkey_id, session_id) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
-         ON CONFLICT (key_hash) DO UPDATE SET label = EXCLUDED.label \
+         ON CONFLICT (key_hash) DO NOTHING \
          RETURNING id",
     )
     .bind(key.user_id)
@@ -1149,12 +1276,15 @@ pub async fn register_key<'c>(
     .bind(grant.expires_at())
     .bind(key.passkey_id)
     .bind(key.session_id)
-    .fetch_one(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
-    crate::store::acls::grant_key(&mut *tx, key_id.0, grant.scopes().iter().copied()).await?;
+    let (key_id,) = key_id.ok_or_else(|| {
+        sqlx::Error::InvalidArgument("this key hash is already registered".to_owned())
+    })?;
+    crate::store::acls::grant_key(&mut *tx, key_id, grant.scopes().iter().copied()).await?;
     tx.commit().await?;
     forget_miss(key.key_hash);
-    Ok(key_id.0)
+    Ok(key_id)
 }
 
 /// Whether the credential behind `ctx` belongs to a person rather than a
@@ -2523,23 +2653,28 @@ mod tests {
     }
 
     #[test]
-    fn the_cache_ttl_is_capped_at_the_keys_remaining_life() {
-        assert_eq!(cache_ttl(None), CACHE_TTL);
-        assert_eq!(cache_ttl(Some(Duration::from_secs(5))), Duration::from_secs(5));
-        assert_eq!(cache_ttl(Some(Duration::from_mins(10))), CACHE_TTL);
-        assert_eq!(remaining(-3.0), Duration::ZERO);
-        assert_eq!(remaining(2.5), Duration::from_millis(2500));
+    fn the_cache_ttl_is_capped_at_the_keys_deadline() {
+        let now = Instant::now();
+        let soon = now + Duration::from_secs(5);
+        assert_eq!(cache_expiry(now, None), now + CACHE_TTL);
+        assert_eq!(cache_expiry(now, Some(soon)), soon);
+        assert_eq!(cache_expiry(now, Some(now + Duration::from_mins(10))), now + CACHE_TTL);
+        assert_eq!(deadline(now, -3.0), now);
+        assert_eq!(deadline(now, 2.5), now + Duration::from_millis(2500));
     }
 
     #[tokio::test]
     async fn a_cache_entry_is_refused_once_its_key_expires_inside_the_ttl() {
         let pool = PgPool::connect_lazy("postgres://invalid").unwrap();
         let cfg = AuthConfig::new(vec![], pool);
-        let expires_in = Some(Duration::from_millis(50));
-        cfg.cache_put("h".into(), Lookup { principal: human(read_ctx()), expires_in }, 0);
+        let deadline = Some(Instant::now() + Duration::from_millis(50));
+        cfg.cache_put("h".into(), Lookup { principal: human(read_ctx()), deadline }, 0);
         assert!(cfg.cache_get("h").is_some());
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert!(cfg.cache_get("h").is_none());
+        let deadline = Some(Instant::now());
+        cfg.cache_put("past".into(), Lookup { principal: human(read_ctx()), deadline }, 0);
+        assert!(cfg.cache_get("past").is_none(), "a key past its deadline is never cached");
     }
 
     async fn seeded_key(
@@ -2597,6 +2732,127 @@ mod tests {
         let lookups = cfg.db_lookups();
         assert!(cfg.validate(&token).await.is_none(), "the expired key is refused");
         assert_eq!(cfg.db_lookups(), lookups + 1, "the refusal came from the database");
+    }
+
+    #[tokio::test]
+    async fn a_worker_whose_issuer_expires_during_a_slow_lookup_is_refused_and_not_cached() {
+        let name = "a_worker_whose_issuer_expires_during_a_slow_lookup_is_refused_and_not_cached";
+        let Some(pool) = test_pool(name).await else { return };
+        let (uid, issuer) = seeded_key(&pool, &[Scope::Read], Some(1.0)).await;
+        let issuer_id: Uuid = sqlx::query_scalar("SELECT id FROM auth_keys WHERE key_hash = $1")
+            .bind(sha256_hex(&issuer))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let worker = user_token(&mint_secret());
+        let worker_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO auth_keys (user_id, key_hash, kind, issuer_key_id, expires_at) \
+             VALUES ($1, $2, 'user', $3, now() + interval '1 hour') RETURNING id",
+        )
+        .bind(uid)
+        .bind(sha256_hex(&worker))
+        .bind(issuer_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        crate::store::acls::grant_key(&pool, worker_id, [Scope::Read]).await.unwrap();
+
+        let cfg = AuthConfig::new(Vec::new(), pool);
+        let resolved = SLOW_GRANTS.scope(Duration::from_millis(1500), cfg.validate(&worker)).await;
+        assert!(resolved.is_none(), "the issuer expired while the grants were read");
+        assert!(!cfg.is_cached(&sha256_hex(&worker)), "an expired worker is never cached");
+    }
+
+    /// A worker key living an hour, issued by a requester key living an hour,
+    /// bound to a running dispatcher whose key expires in `dispatcher_secs`.
+    async fn dispatched_worker(pool: &PgPool, dispatcher_secs: f64) -> String {
+        let (uid, requester) = seeded_key(pool, &[Scope::Read], Some(3600.0)).await;
+        let requester: Uuid = sqlx::query_scalar("SELECT id FROM auth_keys WHERE key_hash = $1")
+            .bind(sha256_hex(&requester))
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        let dispatcher = Uuid::new_v4();
+        let dispatcher_hash = sha256_hex(&mint_secret());
+        sqlx::query(
+            "INSERT INTO dispatchers (id, user_id, name, kind, key_hash) \
+             VALUES ($1, $2, $3, 'kubernetes', $4)",
+        )
+        .bind(dispatcher)
+        .bind(uid)
+        .bind(format!("deadline-{dispatcher}"))
+        .bind(&dispatcher_hash)
+        .execute(pool)
+        .await
+        .unwrap();
+        let soon =
+            chrono::Utc::now() + chrono::TimeDelta::milliseconds((dispatcher_secs * 1e3) as i64);
+        let key = |key_hash, kind, dispatcher_id, session_id| NewKey {
+            user_id: uid,
+            key_hash,
+            key_preview: None,
+            label: None,
+            kind,
+            machine_id: None,
+            dispatcher_id,
+            session_id,
+            passkey_id: None,
+        };
+        let grant =
+            crate::key_authority::Grant::fixture([Scope::Read, Scope::Dispatch], Some(soon));
+        register_key(pool, key(&dispatcher_hash, "dispatcher", Some(dispatcher), None), grant)
+            .await
+            .unwrap();
+        let worker = user_token(&mint_secret());
+        let hour = chrono::Utc::now() + chrono::TimeDelta::hours(1);
+        let grant = crate::key_authority::Grant::fixture([Scope::Read], Some(hour));
+        let worker_hash = sha256_hex(&worker);
+        let id = register_key(
+            pool,
+            key(&worker_hash, "ephemeral", None, Some("deadline-worker")),
+            grant,
+        )
+        .await
+        .unwrap();
+        crate::key_authority::bind_worker_key(pool, id, dispatcher).await.unwrap();
+        crate::key_authority::bind_worker_issuer(pool, id, requester).await.unwrap();
+        worker
+    }
+
+    #[tokio::test]
+    async fn a_worker_is_refused_on_a_fresh_lookup_once_its_dispatchers_key_expires() {
+        let name = "a_worker_is_refused_on_a_fresh_lookup_once_its_dispatchers_key_expires";
+        let Some(pool) = test_pool(name).await else { return };
+        let worker = dispatched_worker(&pool, 1.0).await;
+        assert!(AuthConfig::new(Vec::new(), pool.clone()).validate(&worker).await.is_some());
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let cfg = AuthConfig::new(Vec::new(), pool);
+        assert!(cfg.validate(&worker).await.is_none(), "the dispatcher's key expired");
+    }
+
+    #[tokio::test]
+    async fn a_cached_worker_is_refused_once_its_dispatchers_key_expires() {
+        let name = "a_cached_worker_is_refused_once_its_dispatchers_key_expires";
+        let Some(pool) = test_pool(name).await else { return };
+        let worker = dispatched_worker(&pool, 1.0).await;
+        let cfg = AuthConfig::new(Vec::new(), pool);
+        assert!(cfg.validate(&worker).await.is_some(), "the worker resolves");
+        assert!(cfg.is_cached(&sha256_hex(&worker)), "and is cached");
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(!cfg.is_cached(&sha256_hex(&worker)), "the entry died with the dispatcher's key");
+        assert!(cfg.validate(&worker).await.is_none(), "the dispatcher's key expired");
+    }
+
+    #[tokio::test]
+    async fn a_worker_whose_dispatcher_expires_during_a_slow_lookup_is_refused_and_not_cached() {
+        let name =
+            "a_worker_whose_dispatcher_expires_during_a_slow_lookup_is_refused_and_not_cached";
+        let Some(pool) = test_pool(name).await else { return };
+        let worker = dispatched_worker(&pool, 1.0).await;
+        let cfg = AuthConfig::new(Vec::new(), pool);
+        let resolved = SLOW_GRANTS.scope(Duration::from_millis(1500), cfg.validate(&worker)).await;
+        assert!(resolved.is_none(), "the dispatcher's key expired while the grants were read");
+        assert!(!cfg.is_cached(&sha256_hex(&worker)), "an expired worker is never cached");
     }
 
     fn socket_sink() -> (

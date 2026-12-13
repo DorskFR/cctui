@@ -43,7 +43,8 @@ pub(super) async fn fixture(name: &str) -> Option<Fixture> {
     .execute(&pool)
     .await
     .unwrap();
-    let ctx = cctui_server_sessions::inbox::queued::acting_as(&pool, owner.user).await.unwrap();
+    let ctx =
+        cctui_server_sessions::inbox::queued::acting_as(&pool, owner.user).await.unwrap().unwrap();
     Some(Fixture {
         state: AppState::for_test(pool.clone()),
         pool,

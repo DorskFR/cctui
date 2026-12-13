@@ -302,6 +302,36 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "device_auth_approver_expiry",
         sql: include_str!("../schema/0046_device_auth_approver_expiry.sql"),
     },
+    Migration {
+        version: 47,
+        name: "device_auth_approved_authority",
+        sql: include_str!("../schema/0047_device_auth_approved_authority.sql"),
+    },
+    Migration {
+        version: 48,
+        name: "retire_dispatch_machine_keys",
+        sql: include_str!("../schema/0048_retire_dispatch_machine_keys.sql"),
+    },
+    Migration {
+        version: 49,
+        name: "revoke_dispatch_machine_auth_keys",
+        sql: include_str!("../schema/0049_revoke_dispatch_machine_auth_keys.sql"),
+    },
+    Migration {
+        version: 50,
+        name: "preset_writer_key",
+        sql: include_str!("../schema/0050_preset_writer_key.sql"),
+    },
+    Migration {
+        version: 51,
+        name: "blob_sweep_order_index",
+        sql: include_str!("../schema/0051_blob_sweep_order_index.sql"),
+    },
+    Migration {
+        version: 52,
+        name: "preset_writer_scopes",
+        sql: include_str!("../schema/0052_preset_writer_scopes.sql"),
+    },
 ];
 
 /// Expand a core installation, or adopt the already migrated full schema.
@@ -512,7 +542,13 @@ mod tests {
                     (43, "bootstrap".to_owned()),
                     (44, "bootstrap".to_owned()),
                     (45, "bootstrap".to_owned()),
-                    (46, "bootstrap".to_owned())
+                    (46, "bootstrap".to_owned()),
+                    (47, "bootstrap".to_owned()),
+                    (48, "bootstrap".to_owned()),
+                    (49, "bootstrap".to_owned()),
+                    (50, "bootstrap".to_owned()),
+                    (51, "bootstrap".to_owned()),
+                    (52, "bootstrap".to_owned())
                 ]
             );
 
@@ -626,7 +662,7 @@ mod tests {
             drop(conn);
             let versions: Vec<i64> =
                 installations(&pool, "workspace").await.into_iter().map(|(v, _)| v).collect();
-            assert_eq!(versions.last(), Some(&46));
+            assert_eq!(versions.last(), Some(&52));
             assert!(installations(&pool, super::SEARCH_PACKAGE).await.is_empty());
             assert_eq!(search_text_objects(&pool).await, (false, false, 0, false));
             assert_eq!(insert_and_read_plain_event(&pool).await, "t");
@@ -1163,7 +1199,7 @@ mod tests {
                 installations(&pool, "core").await.into_iter().map(|(v, _)| v).collect();
             assert_eq!(
                 core,
-                [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+                [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]
             );
             assert_eq!(
                 installations(&pool, "workspace").await,
@@ -1213,7 +1249,13 @@ mod tests {
                     (43, "bootstrap".to_owned()),
                     (44, "bootstrap".to_owned()),
                     (45, "bootstrap".to_owned()),
-                    (46, "bootstrap".to_owned())
+                    (46, "bootstrap".to_owned()),
+                    (47, "bootstrap".to_owned()),
+                    (48, "bootstrap".to_owned()),
+                    (49, "bootstrap".to_owned()),
+                    (50, "bootstrap".to_owned()),
+                    (51, "bootstrap".to_owned()),
+                    (52, "bootstrap".to_owned())
                 ]
             );
             let rows: i64 =

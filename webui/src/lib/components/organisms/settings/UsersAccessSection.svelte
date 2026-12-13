@@ -48,7 +48,7 @@
 			journeyKey="dispatchers"
 		>
 			{#if active}
-				<div id="instance-dispatchers"><DispatchersPanel /></div>
+				<div id="instance-dispatchers"><DispatchersPanel heading={false} /></div>
 			{/if}
 		</EditorRow>
 	</SettingGroup>

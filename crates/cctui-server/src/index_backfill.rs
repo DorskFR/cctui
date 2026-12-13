@@ -21,7 +21,7 @@ impl IndexSpec {
     }
 }
 
-pub const SPECS: [IndexSpec; 5] = [
+pub const SPECS: [IndexSpec; 6] = [
     IndexSpec {
         name: "idx_stream_events_unread_reply",
         table: "stream_events",
@@ -50,6 +50,11 @@ pub const SPECS: [IndexSpec; 5] = [
         name: "idx_session_attachments_hash",
         table: "session_attachments",
         tail: "(hash)",
+    },
+    IndexSpec {
+        name: "idx_daemon_blobs_created_at_hash",
+        table: "daemon_blobs",
+        tail: "(created_at, hash)",
     },
 ];
 
@@ -250,12 +255,14 @@ mod tests {
             "../../cctui-server-search/schema/search/0003_phrase_junction_index.sql"
         ));
         let blob_refs = normalize(include_str!("../schema/0045_blob_reference_hash_indexes.sql"));
+        let blob_order = normalize(include_str!("../schema/0051_blob_sweep_order_index.sql"));
         for spec in SPECS {
             let definition =
                 normalize(&format!("{} ON public.{} {}", spec.name, spec.table, spec.tail));
             let migration = match spec.table {
                 "search_chunks" => &search,
                 "stream_events" => &unread,
+                "daemon_blobs" => &blob_order,
                 _ => &blob_refs,
             };
             assert!(migration.contains(&definition), "{} drifted from its migration", spec.name);

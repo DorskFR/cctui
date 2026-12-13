@@ -50,7 +50,8 @@ async fn fixture(name: &str, setting: serde_json::Value) -> Option<Fixture> {
         .execute(&pool)
         .await
         .unwrap();
-    let ctx = cctui_server_sessions::inbox::queued::acting_as(&pool, owner.user).await.unwrap();
+    let ctx =
+        cctui_server_sessions::inbox::queued::acting_as(&pool, owner.user).await.unwrap().unwrap();
     Some(Fixture {
         state: AppState::for_test(pool.clone()),
         pool,
@@ -270,9 +271,13 @@ async fn a_scheduled_message_and_an_inbox_event_above_the_threshold_follow_up() 
 
     let _daemon =
         cctui_server_sessions::routes::fs::answer_list_dirs(&f.state, f.machine, Ok(Vec::new()));
-    let replied =
-        cctui_server_sessions::inbox::deliver::reply(&f.state, &inboxed, &[inbox_event(&f, batch)])
-            .await;
+    let replied = cctui_server_sessions::inbox::deliver::reply(
+        &f.state,
+        None,
+        &inboxed,
+        &[inbox_event(&f, batch)],
+    )
+    .await;
     assert!(
         matches!(replied, Outcome::Delivered { delivered_as: "followup", .. }),
         "inbox: {replied:?}"

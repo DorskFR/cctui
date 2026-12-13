@@ -47,6 +47,8 @@ fn preset(machine: bool) -> Preset {
         sealed_env: None,
         sealed_prompt: None,
         template: sqlx::types::Json(SpawnTemplate::default()),
+        writer_key_id: None,
+        writer_scopes: None,
     }
 }
 

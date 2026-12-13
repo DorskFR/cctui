@@ -62,12 +62,19 @@ async fn execution_state() -> Option<CoreState> {
         "CREATE TEMP TABLE user_acls (LIKE public.user_acls INCLUDING ALL)",
         "CREATE TEMP TABLE key_acls (LIKE public.key_acls INCLUDING ALL)",
         "CREATE TEMP TABLE machines (LIKE public.machines INCLUDING ALL)",
+        "CREATE TEMP TABLE dispatchers (LIKE public.dispatchers INCLUDING ALL)",
         "CREATE TEMP TABLE events (LIKE public.events INCLUDING ALL)",
     ] {
         sqlx::query(ddl).execute(&pool).await.unwrap();
     }
     let auth = AuthConfig::new(vec!["fixture-admin".into()], pool.clone());
     auth.seed_admin().await;
+    let resolved = auth.recheck("fixture-admin").await;
+    assert!(
+        matches!(resolved, Ok(Some(_))),
+        "the env admin must resolve from the execution tables, not break the glass: {:?}",
+        resolved.map(|p| p.map(|p| p.ctx.key_id))
+    );
     Some(CoreState::new(
         pool,
         auth.clone(),
@@ -92,12 +99,18 @@ async fn headless_admin_provisions_scoped_identity_and_revokes_cached_credential
         .route("/me/key", delete(me::revoke_current_key::<CoreState>))
         .with_state(state)
         .layer(axum::middleware::from_fn(auth_middleware))
-        .layer(Extension(auth));
+        .layer(Extension(auth.clone()));
     let (status, user) =
         request(&app, "POST", "/admin/users", "fixture-admin", json!({"name":"automation"})).await;
     assert_eq!(status, StatusCode::OK);
     let primary = user["key"].as_str().unwrap();
     let uid = user["id"].as_str().unwrap();
+    let fresh = auth.recheck(primary).await;
+    assert!(
+        matches!(fresh, Ok(Some(_))),
+        "a fresh primary key authenticates: {:?}",
+        fresh.map(|p| p.map(|p| p.ctx.key_id))
+    );
     let (status, _) =
         request(&app, "POST", "/admin/users", primary, json!({"name":"denied"})).await;
     assert_eq!(status, StatusCode::FORBIDDEN);

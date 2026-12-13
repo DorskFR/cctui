@@ -97,6 +97,7 @@ pub struct Snapshot {
     pub sessions_live: i64,
     pub machines_live: i64,
     pub background: Vec<(&'static str, crate::background::Stats)>,
+    pub blob_sweep: cctui_server_blobs::blob_store::SweepMetrics,
 }
 
 pub struct ProviderSnapshot {
@@ -181,6 +182,7 @@ pub async fn snapshot(state: &AppState, owner: Option<Uuid>) -> Snapshot {
         sessions_live,
         machines_live,
         background: crate::background::snapshot(),
+        blob_sweep: cctui_server_blobs::blob_store::sweep_metrics(),
     }
 }
 
@@ -415,7 +417,28 @@ pub fn render(snap: &Snapshot) -> String {
     let _ = writeln!(out, "cctui_machines_live {}", snap.machines_live);
 
     render_background(snap, &mut out);
+    render_blob_sweep(snap, &mut out);
     out
+}
+
+fn render_blob_sweep(snap: &Snapshot, out: &mut String) {
+    let _ = writeln!(
+        out,
+        "# HELP cctui_blob_sweep_failed_collections_total Unreferenced blobs a sweep failed to collect."
+    );
+    let _ = writeln!(out, "# TYPE cctui_blob_sweep_failed_collections_total counter");
+    let _ = writeln!(
+        out,
+        "cctui_blob_sweep_failed_collections_total {}",
+        snap.blob_sweep.failed_collections_total
+    );
+    let Some(age) = snap.blob_sweep.oldest_uncollected_age_secs else { return };
+    let _ = writeln!(
+        out,
+        "# HELP cctui_blob_sweep_oldest_uncollected_age_seconds Age of the oldest unreferenced blob past the grace that sweeps passed without collecting."
+    );
+    let _ = writeln!(out, "# TYPE cctui_blob_sweep_oldest_uncollected_age_seconds gauge");
+    let _ = writeln!(out, "cctui_blob_sweep_oldest_uncollected_age_seconds {age}");
 }
 
 fn render_background(snap: &Snapshot, out: &mut String) {
@@ -497,6 +520,7 @@ mod tests {
             sessions_live: 0,
             machines_live: 0,
             background: Vec::new(),
+            blob_sweep: cctui_server_blobs::blob_store::SweepMetrics::default(),
         }
     }
 
@@ -602,23 +626,24 @@ mod tests {
 
     #[test]
     fn a_hostile_account_name_cannot_break_the_exposition_format() {
-        let mut r = row("prod\"; evil\nmore\\x");
-        r.provider = "anthropic".to_owned();
-        let snap = Snapshot {
-            providers: vec![ProviderSnapshot {
-                row: r,
-                caps: SoftLimits::default(),
-                windows: None,
-                age_secs: None,
-                paces: Vec::new(),
-            }],
-            ..empty()
+        let render_named = |name: &str| {
+            let mut r = row(name);
+            r.provider = "anthropic".to_owned();
+            render(&Snapshot {
+                providers: vec![ProviderSnapshot {
+                    row: r,
+                    caps: SoftLimits::default(),
+                    windows: None,
+                    age_secs: None,
+                    paces: Vec::new(),
+                }],
+                ..empty()
+            })
         };
-        let text = render(&snap);
-        // The name's quote, newline and backslash must not split or terminate a
-        // line: one sample line per emitted series, no more.
-        let samples = text.lines().filter(|l| !l.starts_with('#') && !l.is_empty()).count();
-        assert_eq!(samples, 6, "{text}");
+        let samples =
+            |text: &str| text.lines().filter(|l| !l.starts_with('#') && !l.is_empty()).count();
+        let text = render_named("prod\"; evil\nmore\\x");
+        assert_eq!(samples(&text), samples(&render_named("prod")), "{text}");
         assert!(text.contains("account=\"prod\\\"; evil\\nmore\\\\x\""));
     }
 
@@ -636,6 +661,24 @@ mod tests {
         openai.family = "openai".to_owned();
         assert!((openai.est_cost_usd() - 1.25).abs() < 1e-9);
         assert_eq!(anthropic.total_tokens(), 1_000_000);
+    }
+
+    #[test]
+    fn blob_sweep_exports_failed_collections_and_the_oldest_uncollected_age() {
+        use cctui_server_blobs::blob_store::SweepMetrics;
+        let unknown = render(&empty());
+        assert!(unknown.contains("cctui_blob_sweep_failed_collections_total 0"));
+        assert!(!unknown.contains("cctui_blob_sweep_oldest_uncollected_age_seconds"));
+        let snap = Snapshot {
+            blob_sweep: SweepMetrics {
+                failed_collections_total: 7,
+                oldest_uncollected_age_secs: Some(90_000),
+            },
+            ..empty()
+        };
+        let text = render(&snap);
+        assert!(text.contains("cctui_blob_sweep_failed_collections_total 7"));
+        assert!(text.contains("cctui_blob_sweep_oldest_uncollected_age_seconds 90000"));
     }
 
     #[test]

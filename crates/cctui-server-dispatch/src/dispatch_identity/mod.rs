@@ -122,11 +122,56 @@ async fn insert(pool: &PgPool, r: &Registration<'_>) -> Result<bool, sqlx::Error
     Ok(done.rows_affected() == 1)
 }
 
+/// The latest a registration's sealed worker key may live: no later than the
+/// dispatcher's current key or the key that minted it.
+struct LockedWorker {
+    cap: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// The live worker key `key_hash` names, when it was minted for `dispatcher_id`.
+/// The keys capping it are share-locked, then the worker key, until `tx` ends.
+async fn locked_worker(
+    tx: &mut sqlx::PgConnection,
+    key_hash: &str,
+    dispatcher_id: Uuid,
+) -> Result<Option<LockedWorker>, sqlx::Error> {
+    let issuer: Option<Option<Uuid>> = sqlx::query_scalar(
+        "SELECT issuer_key_id FROM auth_keys \
+         WHERE key_hash = $1 AND kind = 'ephemeral' AND worker_dispatcher_id = $2",
+    )
+    .bind(key_hash)
+    .bind(dispatcher_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(issuer) = issuer else { return Ok(None) };
+    let caps: Vec<Option<chrono::DateTime<chrono::Utc>>> = sqlx::query_scalar(
+        "SELECT expires_at FROM auth_keys \
+         WHERE id = $1 OR key_hash = (SELECT key_hash FROM dispatchers WHERE id = $2) \
+         ORDER BY id FOR SHARE",
+    )
+    .bind(issuer)
+    .bind(dispatcher_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let live: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM auth_keys \
+         WHERE key_hash = $1 AND kind = 'ephemeral' AND worker_dispatcher_id = $2 \
+         AND revoked_at IS NULL AND expires_at > now() FOR UPDATE",
+    )
+    .bind(key_hash)
+    .bind(dispatcher_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    Ok(live.map(|_| LockedWorker { cap: caps.into_iter().flatten().min() }))
+}
+
 /// Keep a queued registration and its sealed worker key alive.
 ///
-/// Only a live, unredeemed registration of `dispatcher_id` is held, for
-/// [`REGISTRATION_TTL_DAYS`] ahead. The key's own lifetime is kept aside so
-/// redeem can re-arm it from the pod's start. `false` when nothing was held.
+/// Only a live, unredeemed registration of `dispatcher_id` sealing a worker key
+/// minted for that dispatcher is held, for [`REGISTRATION_TTL_DAYS`] ahead; the
+/// key is held no longer than [`locked_worker`] allows. The key's own lifetime is
+/// kept aside so redeem can re-arm it from the pod's start. `false` when nothing
+/// was held.
 #[tracing::instrument(
     target = "otel",
     skip_all,
@@ -142,54 +187,68 @@ async fn hold_queued(
     dispatcher_id: Uuid,
 ) -> Result<bool, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    let held: Vec<(String, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
-        "WITH reg AS ( \
-             SELECT d.dispatch_id, COALESCE(d.key_lifetime, ( \
-                 SELECT k.expires_at - k.created_at FROM auth_keys k \
-                 WHERE k.key_hash = d.machine_key_hash AND k.kind = 'ephemeral')) AS lifetime \
-             FROM dispatch_identities d \
-             WHERE d.dispatch_id = $1 AND d.dispatcher_id = $2 \
-             AND d.redeemed_at IS NULL AND d.expires_at > now() \
-         ) \
-         UPDATE dispatch_identities d SET held_at = now(), key_lifetime = reg.lifetime, \
-         expires_at = GREATEST(d.expires_at, now() + make_interval(days => $3)) \
-         FROM reg WHERE d.dispatch_id = reg.dispatch_id \
-         AND d.redeemed_at IS NULL AND d.expires_at > now() \
-         RETURNING d.machine_key_hash, d.expires_at",
+    let key_hash: Option<String> = sqlx::query_scalar(
+        "SELECT machine_key_hash FROM dispatch_identities \
+         WHERE dispatch_id = $1 AND dispatcher_id = $2 \
+         AND redeemed_at IS NULL AND expires_at > now() FOR UPDATE",
     )
     .bind(dispatch_id)
     .bind(dispatcher_id)
-    .bind(REGISTRATION_TTL_DAYS)
-    .fetch_all(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
-    for (key_hash, until) in &held {
-        cctui_server_kernel::key_authority::extend_ephemeral_key(&mut *tx, key_hash, *until)
-            .await?;
-    }
+    let Some(key_hash) = key_hash else { return Ok(false) };
+    let Some(worker) = locked_worker(&mut tx, &key_hash, dispatcher_id).await? else {
+        return Ok(false);
+    };
+    let until: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+        "UPDATE dispatch_identities d SET held_at = now(), \
+         key_lifetime = COALESCE(d.key_lifetime, ( \
+             SELECT k.expires_at - k.created_at FROM auth_keys k \
+             WHERE k.key_hash = d.machine_key_hash AND k.kind = 'ephemeral')), \
+         expires_at = GREATEST(d.expires_at, now() + make_interval(days => $2)) \
+         WHERE d.dispatch_id = $1 RETURNING d.expires_at",
+    )
+    .bind(dispatch_id)
+    .bind(REGISTRATION_TTL_DAYS)
+    .fetch_one(&mut *tx)
+    .await?;
+    let until = worker.cap.map_or(until, |cap| cap.min(until));
+    cctui_server_kernel::key_authority::extend_ephemeral_key(&mut *tx, &key_hash, until).await?;
     tx.commit().await?;
-    Ok(!held.is_empty())
+    Ok(true)
 }
 
-/// Give a held registration's key back its own lifetime, counted from redeem.
+/// Give a held registration's key back its own lifetime, counted from redeem,
+/// no longer than [`locked_worker`] allows.
 #[tracing::instrument(
     target = "otel",
     skip_all,
     fields(code.function.name = "rearm_held_key", dispatch_id = %dispatch_id),
 )]
 async fn rearm_held_key(pool: &PgPool, dispatch_id: Uuid) -> Result<(), sqlx::Error> {
-    let held: Option<(String, f64)> = sqlx::query_as(
-        "SELECT machine_key_hash, EXTRACT(EPOCH FROM key_lifetime)::float8 \
+    let mut tx = pool.begin().await?;
+    let held: Option<(String, Uuid, f64)> = sqlx::query_as(
+        "SELECT machine_key_hash, dispatcher_id, EXTRACT(EPOCH FROM key_lifetime)::float8 \
          FROM dispatch_identities \
          WHERE dispatch_id = $1 AND held_at IS NOT NULL AND key_lifetime IS NOT NULL",
     )
     .bind(dispatch_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await?;
-    if let Some((key_hash, lifetime_secs)) = held {
-        cctui_server_kernel::key_authority::rearm_ephemeral_key(pool, &key_hash, lifetime_secs)
-            .await?;
-    }
-    Ok(())
+    let Some((key_hash, dispatcher_id, lifetime)) = held else { return Ok(()) };
+    let Some(worker) = locked_worker(&mut tx, &key_hash, dispatcher_id).await? else {
+        return Ok(());
+    };
+    let lifetime_secs: f64 = sqlx::query_scalar(
+        "SELECT EXTRACT(EPOCH FROM LEAST(make_interval(secs => $1), $2 - now()))::float8",
+    )
+    .bind(lifetime)
+    .bind(worker.cap)
+    .fetch_one(&mut *tx)
+    .await?;
+    cctui_server_kernel::key_authority::rearm_ephemeral_key(&mut *tx, &key_hash, lifetime_secs)
+        .await?;
+    tx.commit().await
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -252,7 +311,8 @@ async fn claim(
     .await
 }
 
-/// Single read, by the holder of the redeemed key only.
+/// Single read, by the holder of the redeemed key only, while that key
+/// still authenticates.
 #[tracing::instrument(
     target = "otel",
     skip_all,
@@ -263,18 +323,39 @@ async fn take_env(
     dispatch_id: Uuid,
     machine_key: &str,
 ) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar(
+    sqlx::query_scalar(concat!(
         "UPDATE dispatch_identities d SET env_read_at = now(), encrypted_env = NULL \
          FROM (SELECT dispatch_id, encrypted_env FROM dispatch_identities \
                WHERE dispatch_id = $1 FOR UPDATE) old \
          WHERE d.dispatch_id = old.dispatch_id AND d.machine_key_hash = $2 \
          AND d.redeemed_at IS NOT NULL AND d.env_read_at IS NULL \
          AND old.encrypted_env IS NOT NULL \
-         RETURNING old.encrypted_env",
-    )
+         AND EXISTS (SELECT 1 FROM auth_keys k JOIN users u ON u.id = k.user_id \
+                     WHERE k.key_hash = d.machine_key_hash AND k.kind = 'ephemeral' AND ",
+        cctui_server_kernel::live_key_sql!(),
+        ") RETURNING old.encrypted_env",
+    ))
     .bind(dispatch_id)
     .bind(cctui_server_kernel::auth::sha256_hex(machine_key))
     .fetch_optional(pool)
+    .await
+}
+
+/// Whether `key_hash` is a live worker key minted for `dispatcher_id`.
+async fn minted_for(
+    pool: &PgPool,
+    key_hash: &str,
+    dispatcher_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(concat!(
+        "SELECT EXISTS (SELECT 1 FROM auth_keys k JOIN users u ON u.id = k.user_id \
+         WHERE k.key_hash = $1 AND k.kind = 'ephemeral' AND k.worker_dispatcher_id = $2 AND ",
+        cctui_server_kernel::live_key_sql!(),
+        ")"
+    ))
+    .bind(key_hash)
+    .bind(dispatcher_id)
+    .fetch_one(pool)
     .await
 }
 
@@ -293,6 +374,13 @@ pub async fn register<S: CredentialContext + Clone + Send + Sync + 'static>(
         .map_err(|e| db_err(&e))?
         .ok_or_else(|| api_err(StatusCode::UNAUTHORIZED, "invalid dispatcher key"))?;
     check_register(&req).map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    let key_hash = cctui_server_kernel::auth::sha256_hex(&req.machine_key);
+    if !minted_for(state.pool(), &key_hash, dispatcher_id).await.map_err(|e| db_err(&e))? {
+        return Err(api_err(
+            StatusCode::FORBIDDEN,
+            "machine_key is not a live worker key dispatched through this dispatcher",
+        ));
+    }
     let vault = state.vault_key();
     let env = serde_json::to_string(&req.env)
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, format!("env: {e}")))?;

@@ -124,6 +124,17 @@ impl<'a> Mover<'a> {
                 self.skip_blob(hash, "bytes do not match their hash");
                 continue;
             }
+            let mut tx = pool.begin().await?;
+            let inline: Option<i32> = sqlx::query_scalar(
+                "SELECT 1 FROM daemon_blobs WHERE hash = $1 AND NOT file_stored \
+                 FOR NO KEY UPDATE",
+            )
+            .bind(&hash)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if inline.is_none() {
+                continue;
+            }
             self.store.write_external(&hash, &bytes).await?;
             match self.store.read_external(&hash, byte_len).await {
                 Ok(back) if back == bytes => {}
@@ -136,7 +147,9 @@ impl<'a> Mover<'a> {
                     continue;
                 }
             }
-            if mark_external(pool, &hash).await? {
+            let marked = mark_external(&mut tx, &hash).await?;
+            tx.commit().await?;
+            if marked {
                 self.progress.moved += 1;
                 self.progress.bytes += bytes.len() as u64;
                 if self.progress.moved.is_multiple_of(PROGRESS_EVERY) {
@@ -159,17 +172,20 @@ impl<'a> Mover<'a> {
     skip_all,
     fields(code.function.name = "mark_external", hash = %hash),
 )]
-async fn mark_external(pool: &PgPool, hash: &str) -> sqlx::Result<bool> {
-    let mut tx = pool.begin().await?;
+/// The row was locked before the object was written, so a collector waits
+/// and then finds `file_stored` set and removes the object with the row.
+async fn mark_external(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    hash: &str,
+) -> sqlx::Result<bool> {
     let updated = sqlx::query(
         "UPDATE daemon_blobs SET file_stored = true, bytes = ''::bytea \
          WHERE hash = $1 AND NOT file_stored",
     )
     .bind(hash)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?
     .rows_affected();
-    tx.commit().await?;
     Ok(updated == 1)
 }
 
@@ -362,6 +378,60 @@ mod tests {
             .execute(pool)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_blob_collected_while_it_moves_leaves_no_object_behind() {
+        crate::test_db::with_isolated_blobs("blob_move_races_collection", |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let store: &'static BlobStore =
+                Box::leak(Box::new(BlobStore::File(dir.path().to_owned())));
+            let bytes = format!("moved while collected {}", uuid::Uuid::new_v4()).into_bytes();
+            let hash = hex::encode(Sha256::digest(&bytes));
+            insert_raw(&pool, &hash, &bytes).await;
+
+            let mut collector = pool.begin().await.unwrap();
+            let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *collector)
+                .await
+                .unwrap();
+            sqlx::query("SELECT 1 FROM daemon_blobs WHERE hash = $1 FOR UPDATE")
+                .bind(&hash)
+                .execute(&mut *collector)
+                .await
+                .unwrap();
+            let moving = tokio::spawn({
+                let (pool, scope) = (pool.clone(), vec![hash.clone()]);
+                async move { mover(store, &scope, &TEST_CONFIG).step(&pool).await.unwrap() }
+            });
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            let mut blocked = false;
+            while !blocked && tokio::time::Instant::now() < deadline {
+                blocked = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                     WHERE $1 = ANY(pg_blocking_pids(pid)))",
+                )
+                .bind(pid)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            sqlx::query("DELETE FROM daemon_blobs WHERE hash = $1")
+                .bind(&hash)
+                .execute(&mut *collector)
+                .await
+                .unwrap();
+            collector.commit().await.unwrap();
+            moving.await.unwrap();
+
+            assert!(blocked, "the mover waits on the collecting transaction");
+            assert!(
+                !dir.path().join(&hash).exists(),
+                "no object outlives the row the collector removed"
+            );
+        })
+        .await;
     }
 
     #[tokio::test]

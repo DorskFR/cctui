@@ -94,6 +94,8 @@ pub async fn run() -> anyhow::Result<()> {
     let (config, pool, auth_config, migrations) = bootstrap(&secrets).await?;
     tracing::info!("features: {}", config.features);
     let state = build_state(&config, pool, auth_config.clone(), &secrets).await?;
+    // A migration may have revoked keys that replicas still running have cached.
+    state.auth_config.purge_all();
     follow_database_url(&secrets, &state.pool);
     secrets.spawn_reloader();
     record_boot_events(&state, &migrations);
@@ -1620,7 +1622,7 @@ mod tests {
             "POST /admin/users/{id}/rotate Bearer Scope(Admin)",
             "GET /admin/users/{id}/tokens Bearer Scope(Admin)",
             "DELETE /admin/users/{id}/tokens/{token_id} Bearer Scope(Admin)",
-            "PATCH /admin/users/{id}/tokens/{token_id} Bearer Scope(Admin)",
+            "PATCH /admin/users/{id}/tokens/{token_id} Bearer Human",
             "DELETE /admin/users/{id}/tokens/{token_id}/purge Bearer Scope(Admin)",
             "GET /auth/device/{user_code} Bearer Authenticated",
             "POST /auth/device/{user_code}/decision Bearer Authenticated",

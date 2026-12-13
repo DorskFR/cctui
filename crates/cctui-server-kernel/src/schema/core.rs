@@ -11,7 +11,7 @@ use super::{
 pub const BOOTSTRAP: &str = include_str!("../../schema/core/0001_execution.sql");
 /// Verdicts for the migrations below that drop, rename or tighten; any other is
 /// [`Compat::Additive`]. Declare each new one that does: see [`Compat`].
-pub const COMPAT: &[(i64, Compat)] = &[(11, Compat::Additive)];
+pub const COMPAT: &[(i64, Compat)] = &[(11, Compat::Additive), (23, Compat::Additive)];
 pub const MIGRATIONS: &[Migration] = &[
     Migration { version: 1, name: "execution", sql: BOOTSTRAP },
     Migration {
@@ -108,6 +108,21 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 20,
         name: "spawn_scope",
         sql: include_str!("../../schema/core/0020_spawn_scope.sql"),
+    },
+    Migration {
+        version: 21,
+        name: "worker_key_dispatcher",
+        sql: include_str!("../../schema/core/0021_worker_key_dispatcher.sql"),
+    },
+    Migration {
+        version: 22,
+        name: "worker_key_issuer",
+        sql: include_str!("../../schema/core/0022_worker_key_issuer.sql"),
+    },
+    Migration {
+        version: 23,
+        name: "end_bound_worker_keys",
+        sql: include_str!("../../schema/core/0023_end_bound_worker_keys.sql"),
     },
 ];
 
