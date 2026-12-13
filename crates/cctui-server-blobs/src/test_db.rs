@@ -1,19 +1,13 @@
-//! Only the blob tables are isolated: users, machines and sessions stay in
-//! `public`.
+//! Only the blob tables are isolated; users, machines and sessions stay in
+//! `public`. No foreign key may point into a shared table: dropping its
+//! triggers there would wait on other tests' deletes, which cascade back into
+//! this schema, a deadlock. Each statement runs alone, so setup holds at most
+//! one lock on a shared table at a time.
 
 use futures_util::FutureExt;
 
-const BLOB_TABLES: &str = "\
-    CREATE TABLE daemon_blobs (LIKE public.daemon_blobs INCLUDING ALL); \
-    CREATE TABLE blob_uploaders (LIKE public.blob_uploaders INCLUDING ALL); \
-    ALTER TABLE blob_uploaders \
-        ADD FOREIGN KEY (hash) REFERENCES daemon_blobs(hash) ON DELETE CASCADE, \
-        ADD FOREIGN KEY (user_id) REFERENCES public.users(id) ON DELETE CASCADE; \
-    CREATE TABLE session_blob_links (LIKE public.session_blob_links INCLUDING ALL); \
-    ALTER TABLE session_blob_links \
-        ADD FOREIGN KEY (session_id) REFERENCES public.sessions(id) ON DELETE CASCADE; \
-    CREATE TABLE session_attachments (LIKE public.session_attachments INCLUDING ALL); \
-    CREATE TABLE plugins (LIKE public.plugins INCLUDING ALL);";
+const BLOB_TABLES: [&str; 5] =
+    ["daemon_blobs", "blob_uploaders", "session_blob_links", "session_attachments", "plugins"];
 
 pub async fn with_isolated_blobs<F, Fut>(name: &str, test: F)
 where
@@ -27,11 +21,20 @@ where
         .connect(&url)
         .await
         .expect("connect test db");
+    let mut setup = vec![format!("CREATE SCHEMA {schema}")];
+    setup.extend(
+        BLOB_TABLES.map(|table| {
+            format!("CREATE TABLE {schema}.{table} (LIKE public.{table} INCLUDING ALL)")
+        }),
+    );
+    setup.push(format!(
+        "ALTER TABLE {schema}.blob_uploaders ADD FOREIGN KEY (hash) \
+         REFERENCES {schema}.daemon_blobs(hash) ON DELETE CASCADE"
+    ));
+    for sql in setup {
+        sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&admin).await.unwrap();
+    }
     let path = format!("SET search_path = {schema}, public");
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}; {path}; {BLOB_TABLES}")))
-        .execute(&admin)
-        .await
-        .unwrap();
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(4)
         .after_connect(move |conn, _| {
@@ -46,7 +49,7 @@ where
         .expect("connect test db");
     let result = std::panic::AssertUnwindSafe(test(pool.clone())).catch_unwind().await;
     pool.close().await;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&admin)
         .await
         .unwrap();
