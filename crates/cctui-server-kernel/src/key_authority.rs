@@ -340,4 +340,39 @@ mod tests {
         assert!(!may_manage(&reader, true, &stranger), "another owner's key");
         assert!(may_manage(&ctx(&[Scope::Admin], None), false, &stranger), "admin");
     }
+
+    #[test]
+    fn an_enrolled_key_holds_nothing_its_enroller_lacks() {
+        let ceiling = set(&[Scope::Read, Scope::Spawn, Scope::Dispatch, Scope::Enroll]);
+        let enroller = ctx(&[Scope::Read, Scope::Enroll], None);
+        let machine = Grant::machine_enrollment(&enroller, ceiling.clone()).unwrap();
+        assert_eq!(machine.scopes(), &set(&[Scope::Read, Scope::Enroll]));
+        let dispatcher = Grant::dispatcher_enrollment(&enroller, &ceiling).unwrap();
+        assert_eq!(dispatcher.scopes(), &set(&[Scope::Read]));
+
+        let admin = ctx(&[Scope::Admin, Scope::Enroll], None);
+        let machine = Grant::machine_enrollment(&admin, ceiling.clone()).unwrap();
+        assert_eq!(machine.scopes(), &ceiling, "an admin is held to kind ∩ ceiling only");
+        let dispatcher = Grant::dispatcher_enrollment(&admin, &ceiling).unwrap();
+        assert_eq!(dispatcher.scopes(), &set(&[Scope::Read, Scope::Spawn, Scope::Dispatch]));
+    }
+
+    #[test]
+    fn an_enrolled_key_never_outlives_its_enroller() {
+        let soon = Some(Utc::now() + Duration::days(1));
+        let ceiling = set(&[Scope::Read, Scope::Enroll, Scope::Admin]);
+        for scopes in [&[Scope::Read, Scope::Enroll][..], &[Scope::Admin, Scope::Enroll]] {
+            let enroller = ctx(scopes, soon);
+            let machine = Grant::machine_enrollment(&enroller, ceiling.clone()).unwrap();
+            assert_eq!(machine.expires_at(), soon, "{scopes:?}");
+            let dispatcher = Grant::dispatcher_enrollment(&enroller, &ceiling).unwrap();
+            assert_eq!(dispatcher.expires_at(), soon, "{scopes:?}");
+        }
+        let lasting = ctx(&[Scope::Enroll], None);
+        assert_eq!(
+            Grant::machine_enrollment(&lasting, ceiling.clone()).unwrap().expires_at(),
+            None
+        );
+        assert_eq!(Grant::dispatcher_enrollment(&lasting, &ceiling).unwrap().expires_at(), None);
+    }
 }

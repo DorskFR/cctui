@@ -1,6 +1,7 @@
 mod core_schema;
 #[path = "dispatch/mod.rs"]
 mod dispatch_tests;
+mod enroll_authority;
 #[path = "extras/mod.rs"]
 mod extras_tests;
 mod key_authority;
