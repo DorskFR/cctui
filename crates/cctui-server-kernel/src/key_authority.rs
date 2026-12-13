@@ -159,44 +159,91 @@ pub struct ManagedKey {
 
 #[derive(Debug, Clone)]
 pub enum Locked {
-    /// The caller's key, or its owner, was revoked or expired since it authenticated.
+    /// The caller's credential, or its owner, was revoked or expired since it authenticated.
     CallerGone,
     Missing,
-    Target(ManagedKey),
+    /// `caller` is the authenticated context narrowed to its credential's current grant.
+    Target {
+        target: ManagedKey,
+        caller: AuthContext,
+    },
+}
+
+#[derive(sqlx::FromRow)]
+struct KeyRow {
+    id: Uuid,
+    user_id: Uuid,
+    expires_at: Option<DateTime<Utc>>,
+    revoked: bool,
+    live: bool,
+}
+
+struct Standing {
+    scopes: BTreeSet<Scope>,
+    expires_at: Option<DateTime<Utc>>,
 }
 
 impl ManagedKey {
-    /// Lock the caller's and the target's `auth_keys` rows until `conn`'s
-    /// transaction ends, then load the target. A caller without a row (a legacy
-    /// credential) has nothing to re-check.
+    /// Lock the caller's and the owner's `users` rows, then the caller's and the
+    /// target's `auth_keys` rows by id, until `conn`'s transaction ends; this
+    /// order is shared with every ceiling change. `credential_hash` is the
+    /// presented secret's: legacy credentials carry no `auth_keys` id.
     #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "ManagedKey::lock", user_id = %user_id, key_id = %key_id))]
     pub async fn lock(
         conn: &mut sqlx::PgConnection,
-        caller: Uuid,
+        caller: &AuthContext,
+        credential_hash: &str,
         user_id: Uuid,
         key_id: Uuid,
     ) -> Result<Locked, sqlx::Error> {
-        #[derive(sqlx::FromRow)]
-        struct Row {
-            id: Uuid,
-            user_id: Uuid,
-            expires_at: Option<DateTime<Utc>>,
-            revoked: bool,
-            live: bool,
-        }
-        let rows: Vec<Row> = sqlx::query_as(
+        let users: Vec<(Uuid, bool)> = sqlx::query_as(
+            "SELECT id, revoked_at IS NULL AND disabled_at IS NULL FROM users \
+             WHERE id = ANY($1) ORDER BY id FOR UPDATE",
+        )
+        .bind([caller.user_id, user_id].as_slice())
+        .fetch_all(&mut *conn)
+        .await?;
+        let caller_user_live = users.iter().any(|&(id, live)| id == caller.user_id && live);
+        let caller_key: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM auth_keys WHERE key_hash = $1")
+                .bind(credential_hash)
+                .fetch_optional(&mut *conn)
+                .await?;
+        let ids: Vec<Uuid> = std::iter::once(key_id).chain(caller_key).collect();
+        let rows: Vec<KeyRow> = sqlx::query_as(
             "SELECT k.id, k.user_id, k.expires_at, k.revoked_at IS NOT NULL AS revoked, \
              k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at > now()) \
              AND u.revoked_at IS NULL AND u.disabled_at IS NULL AS live \
              FROM auth_keys k JOIN users u ON u.id = k.user_id \
              WHERE k.id = ANY($1) ORDER BY k.id FOR UPDATE OF k",
         )
-        .bind([caller, key_id].as_slice())
+        .bind(&ids)
         .fetch_all(&mut *conn)
         .await?;
-        if rows.iter().any(|r| r.id == caller && !r.live) {
-            return Ok(Locked::CallerGone);
-        }
+
+        let standing = if !caller_user_live {
+            None
+        } else if let Some(id) = caller_key {
+            match rows.iter().find(|r| r.id == id) {
+                Some(row) if row.live && row.user_id == caller.user_id => {
+                    let grant = crate::store::acls::key_grant(&mut *conn, id).await?;
+                    let ceiling =
+                        crate::store::acls::user_ceiling(&mut *conn, caller.user_id).await?;
+                    let scopes = grant.intersection(&ceiling).copied().collect();
+                    Some(Standing { scopes, expires_at: row.expires_at })
+                }
+                _ => None,
+            }
+        } else {
+            legacy_standing(conn, caller.user_id, credential_hash).await?
+        };
+        let Some(standing) = standing else { return Ok(Locked::CallerGone) };
+        let caller = AuthContext {
+            scopes: caller.scopes.intersection(&standing.scopes).copied().collect(),
+            expires_at: earliest(caller.expires_at, standing.expires_at),
+            ..caller.clone()
+        };
+
         let Some(row) =
             rows.into_iter().find(|r| r.id == key_id && r.user_id == user_id && !r.revoked)
         else {
@@ -205,8 +252,52 @@ impl ManagedKey {
         let grant = crate::store::acls::key_grant(&mut *conn, key_id).await?;
         let ceiling = crate::store::acls::user_ceiling(&mut *conn, user_id).await?;
         let scopes = grant.intersection(&ceiling).copied().collect();
-        Ok(Locked::Target(Self { id: key_id, user_id, scopes, expires_at: row.expires_at }))
+        let target = Self { id: key_id, user_id, scopes, expires_at: row.expires_at };
+        Ok(Locked::Target { target, caller })
     }
+}
+
+/// A credential that predates `auth_keys`, resolved as authentication does:
+/// machine key, then the user's primary hash, then a user token.
+async fn legacy_standing(
+    conn: &mut sqlx::PgConnection,
+    user_id: Uuid,
+    hash: &str,
+) -> Result<Option<Standing>, sqlx::Error> {
+    let machine: Option<bool> = sqlx::query_scalar(
+        "SELECT revoked_at IS NULL FROM machines WHERE key_hash = $1 AND user_id = $2 FOR SHARE",
+    )
+    .bind(hash)
+    .bind(user_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let live = if let Some(live) = machine {
+        live.then_some(None)
+    } else {
+        let primary: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM users WHERE id = $1 AND key_hash = $2)",
+        )
+        .bind(user_id)
+        .bind(hash)
+        .fetch_one(&mut *conn)
+        .await?;
+        if primary {
+            Some(None)
+        } else {
+            let token: Option<(bool, Option<DateTime<Utc>>)> = sqlx::query_as(
+                "SELECT revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now()), \
+                 expires_at FROM user_tokens WHERE token_hash = $1 AND user_id = $2 FOR SHARE",
+            )
+            .bind(hash)
+            .bind(user_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+            token.and_then(|(live, expires_at)| live.then_some(expires_at))
+        }
+    };
+    let Some(expires_at) = live else { return Ok(None) };
+    let scopes = crate::store::acls::user_ceiling(&mut *conn, user_id).await?;
+    Ok(Some(Standing { scopes, expires_at }))
 }
 
 /// Whether `caller` may revoke or edit `target`: an admin, the key itself, or

@@ -5,7 +5,7 @@
 //! and stored only as `sha256(token)`.
 
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::{Extension, Json};
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
@@ -632,25 +632,34 @@ fn self_or_admin(ctx: &AuthContext, target: Uuid) -> Result<(), AppError> {
     }
 }
 
-/// 401 if the caller's key died since it authenticated, 404 unless `user_id`
-/// owns a live `key_id`, 403 unless the caller could have issued it. Both keys
+fn credential_hash(headers: &HeaderMap) -> Result<String, AppError> {
+    cctui_server_kernel::auth::bearer_or_cookie(headers)
+        .map(|token| sha256_hex(&token))
+        .ok_or_else(|| AppError::new(StatusCode::UNAUTHORIZED, "no credential presented"))
+}
+
+/// 401 if the caller's credential died since it authenticated, 404 unless
+/// `user_id` owns a live `key_id`, 403 unless the caller could have issued it.
+/// Returns the caller narrowed to its current grant; the owners and both keys
 /// stay locked until `tx` ends.
 async fn may_manage(
     tx: &mut sqlx::PgConnection,
     ctx: &AuthContext,
+    headers: &HeaderMap,
     human: bool,
     user_id: Uuid,
     key_id: Uuid,
-) -> Result<(), AppError> {
-    let target = match ManagedKey::lock(tx, ctx.key_id, user_id, key_id).await? {
+) -> Result<AuthContext, AppError> {
+    let credential = credential_hash(headers)?;
+    let (target, caller) = match ManagedKey::lock(tx, ctx, &credential, user_id, key_id).await? {
         Locked::CallerGone => {
             return Err(AppError::new(StatusCode::UNAUTHORIZED, "this key is no longer valid"));
         }
         Locked::Missing => return Err(AppError::new(StatusCode::NOT_FOUND, "key not found")),
-        Locked::Target(target) => target,
+        Locked::Target { target, caller } => (target, caller),
     };
-    if cctui_server_kernel::key_authority::may_manage(ctx, human, &target) {
-        Ok(())
+    if cctui_server_kernel::key_authority::may_manage(&caller, human, &target) {
+        Ok(caller)
     } else {
         Err(AppError::new(
             StatusCode::FORBIDDEN,
@@ -697,6 +706,10 @@ pub async fn set_user_acls<S: IdentityContext>(
     human_admin(state.pool(), &ctx).await?;
     let scopes = parse_scopes(&req.scopes)?;
     let mut tx = state.pool().begin().await?;
+    sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
     cctui_server_kernel::store::acls::set_user_ceiling(&mut tx, user_id, &scopes).await?;
     // Keep the legacy can_dispatch flag in sync: the dispatch scope
     // supersedes it, but other code paths / older clients may still read it.
@@ -813,15 +826,16 @@ pub async fn set_key_acls<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
     Path((user_id, key_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
     Json(req): Json<SetAclsRequest>,
 ) -> Result<StatusCode, AppError> {
     self_or_admin(&ctx, user_id)?;
     let human = cctui_server_kernel::auth::is_human_credential(state.pool(), &ctx).await?;
     let mut tx = state.pool().begin().await?;
-    may_manage(&mut tx, &ctx, human, user_id, key_id).await?;
+    let caller = may_manage(&mut tx, &ctx, &headers, human, user_id, key_id).await?;
     let requested = parse_scopes(&req.scopes)?;
     let ceiling = cctui_server_kernel::store::acls::user_ceiling(&mut *tx, user_id).await?;
-    let grant = Grant::delegated(&ctx, &ceiling, requested, None);
+    let grant = Grant::delegated(&caller, &ceiling, requested, None);
     let granted = grant.scopes();
     cctui_server_kernel::key_authority::replace_key_scopes(&mut tx, key_id, &grant).await?;
     tx.commit().await?;
@@ -841,11 +855,12 @@ pub async fn revoke_user_key<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
     Path((user_id, key_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
 ) -> Result<StatusCode, AppError> {
     self_or_admin(&ctx, user_id)?;
     require_human(state.pool(), &ctx).await?;
     let mut tx = state.pool().begin().await?;
-    may_manage(&mut tx, &ctx, true, user_id, key_id).await?;
+    may_manage(&mut tx, &ctx, &headers, true, user_id, key_id).await?;
     let (hash, retired) = revoke_key_rows(&mut tx, user_id, key_id).await?;
     tx.commit().await?;
     state.auth_config().purge(&hash);
