@@ -160,32 +160,30 @@ async fn wait_behind(url: &str, holder: i32) {
 }
 
 #[tokio::test]
-async fn a_passkey_session_holding_the_ceiling_enrolls_a_permanent_key_on_request() {
-    let name = "a_passkey_session_holding_the_ceiling_enrolls_a_permanent_key_on_request";
+async fn a_passkey_session_enrolls_a_permanent_key_whether_or_not_it_asks() {
+    let name = "a_passkey_session_enrolls_a_permanent_key_whether_or_not_it_asks";
     let Some(db) = db(name).await else { return };
     let me = seed_user(&db.pool, &USER).await;
     let session = passkey_session(&db.pool, me, &USER).await;
 
     for what in Enrolled::BOTH {
-        let (code, body) = enroll_permanent(&db.state, &session.token, what).await;
-        assert_eq!(code, StatusCode::OK, "{what:?}: {body}");
-        let (grant, stored) = enrolled_key(&db.pool, &what.secret(&body)).await;
-        assert_eq!(grant, what.kind_set(), "{what:?}");
-        assert_eq!(stored, None, "{what:?}: a permanent key was asked for, got {stored:?}");
-        assert_eq!(returned_expiry(&body), None, "{what:?}");
+        for (code, body) in [
+            enroll_permanent(&db.state, &session.token, what).await,
+            enroll(&db.state, &session.token, what).await,
+        ] {
+            assert_eq!(code, StatusCode::OK, "{what:?}: {body}");
+            let (grant, stored) = enrolled_key(&db.pool, &what.secret(&body)).await;
+            assert_eq!(grant, what.kind_set(), "{what:?}");
+            assert_eq!(stored, None, "{what:?}: the session's expiry reached the key");
+            assert_eq!(returned_expiry(&body), None, "{what:?}");
+        }
     }
-    let (code, body) = enroll(&db.state, &session.token, Enrolled::Dispatcher).await;
-    assert_eq!(code, StatusCode::OK, "{body}");
-    assert!(
-        returned_expiry(&body).is_some(),
-        "without the flag the session's expiry still applies"
-    );
     cleanup(&db.pool, &[me]).await;
 }
 
 #[tokio::test]
-async fn a_device_login_approved_by_a_sign_in_enrolls_a_permanent_key_on_request() {
-    let name = "a_device_login_approved_by_a_sign_in_enrolls_a_permanent_key_on_request";
+async fn a_device_login_approved_by_a_sign_in_enrolls_a_permanent_key() {
+    let name = "a_device_login_approved_by_a_sign_in_enrolls_a_permanent_key";
     let Some(db) = db(name).await else { return };
     let me = seed_user(&db.pool, &USER).await;
     let primary = primary_key(&db.pool, me).await;
@@ -193,49 +191,39 @@ async fn a_device_login_approved_by_a_sign_in_enrolls_a_permanent_key_on_request
 
     for (approver, label) in [(&primary, "primary key"), (&session, "passkey session")] {
         let device = device_login(&db.state, &db.pool, approver).await;
-        assert_eq!(kind_of(&db.pool, &device).await, "device", "approved by the {label}");
-        let (code, body) = enroll_permanent(&db.state, &device, Enrolled::Machine).await;
+        let (code, body) = enroll(&db.state, &device, Enrolled::Machine).await;
         assert_eq!(code, StatusCode::OK, "approved by the {label}: {body}");
         let (_, stored) = enrolled_key(&db.pool, &Enrolled::Machine.secret(&body)).await;
-        assert_eq!(stored, None, "approved by the {label}: asked permanent, got {stored:?}");
+        assert_eq!(stored, None, "approved by the {label}: got {stored:?}");
     }
     cleanup(&db.pool, &[me]).await;
 }
 
 #[tokio::test]
-async fn a_device_login_approved_by_a_delegated_key_cannot_enroll_a_permanent_key() {
-    let name = "a_device_login_approved_by_a_delegated_key_cannot_enroll_a_permanent_key";
+async fn a_device_login_approved_by_a_minted_key_enrolls_a_permanent_key() {
+    let name = "a_device_login_approved_by_a_minted_key_enrolls_a_permanent_key";
     let Some(db) = db(name).await else { return };
     let me = seed_user(&db.pool, &USER).await;
     let session = passkey_session(&db.pool, me, &USER).await;
     let minted = mint(&db, me, &session, Some(Utc::now() + Duration::days(1))).await;
     let lasting = key(&db.pool, me, &USER, None).await;
 
-    for (approver, label) in [(&minted, "minted 1-day key"), (&lasting, "permanent delegated key")]
-    {
+    for (approver, label) in [(&minted, "minted 1-day key"), (&lasting, "permanent minted key")] {
         let device = device_login(&db.state, &db.pool, approver).await;
-        assert_eq!(kind_of(&db.pool, &device).await, "user", "approved by a {label}");
-        let device_id = key_id(&db.pool, &device).await;
-        let (expiry, approver_expiry) =
-            (expiry_of(&db.pool, device_id).await, expiry_of(&db.pool, approver.id).await);
-        assert!(expiry.is_some(), "approved by a {label}: the device key never expires");
-        assert!(
-            approver_expiry.is_none_or(|end| expiry.is_some_and(|at| at <= end)),
-            "approved by a {label}: {expiry:?} outlives {approver_expiry:?}"
-        );
-        assert_eq!(device_grant(&db.pool, &device).await, names(&USER), "{label}");
         for what in Enrolled::BOTH {
             let (code, body) = enroll_permanent(&db.state, &device, what).await;
-            assert_eq!(code, StatusCode::FORBIDDEN, "{label}, {what:?}: got {body}");
+            assert_eq!(code, StatusCode::OK, "{label}, {what:?}: got {body}");
+            let (grant, stored) = enrolled_key(&db.pool, &what.secret(&body)).await;
+            assert_eq!(grant, what.kind_set(), "{label}, {what:?}");
+            assert_eq!(stored, None, "{label}, {what:?}: got {stored:?}");
         }
     }
-    assert_eq!(enrolled_count(&db.pool, me).await, 0, "nothing was enrolled");
     cleanup(&db.pool, &[me]).await;
 }
 
 #[tokio::test]
-async fn a_delegated_key_cannot_enroll_a_permanent_key_even_labelled_as_a_device() {
-    let name = "a_delegated_key_cannot_enroll_a_permanent_key_even_labelled_as_a_device";
+async fn a_short_lived_minted_key_enrolls_a_permanent_key() {
+    let name = "a_short_lived_minted_key_enrolls_a_permanent_key";
     let Some(db) = db(name).await else { return };
     let me = seed_user(&db.pool, &USER).await;
     let session = passkey_session(&db.pool, me, &USER).await;
@@ -247,38 +235,46 @@ async fn a_delegated_key_cannot_enroll_a_permanent_key_even_labelled_as_a_device
 
     for what in Enrolled::BOTH {
         let (code, body) = enroll_permanent(&db.state, &child, what).await;
-        assert_eq!(code, StatusCode::FORBIDDEN, "{what:?}: a delegated key got {body}");
+        assert_eq!(code, StatusCode::OK, "{what:?}: {body}");
+        let (_, stored) = enrolled_key(&db.pool, &what.secret(&body)).await;
+        assert_eq!(stored, None, "{what:?}: got {stored:?}");
     }
-    assert_eq!(enrolled_count(&db.pool, me).await, 0, "nothing was enrolled");
     cleanup(&db.pool, &[me]).await;
 }
 
 #[tokio::test]
-async fn a_session_narrower_than_its_owner_cannot_enroll_a_permanent_key() {
-    let name = "a_session_narrower_than_its_owner_cannot_enroll_a_permanent_key";
+async fn a_session_narrower_than_its_owner_enrolls_only_what_it_holds() {
+    let name = "a_session_narrower_than_its_owner_enrolls_only_what_it_holds";
     let Some(db) = db(name).await else { return };
     let me = seed_user(&db.pool, &USER).await;
     let session = passkey_session(&db.pool, me, &[Scope::Read, Scope::Enroll]).await;
 
     for what in Enrolled::BOTH {
         let (code, body) = enroll_permanent(&db.state, &session.token, what).await;
-        assert_eq!(code, StatusCode::FORBIDDEN, "{what:?}: a narrowed session got {body}");
+        assert_eq!(code, StatusCode::OK, "{what:?}: {body}");
+        let (grant, stored) = enrolled_key(&db.pool, &what.secret(&body)).await;
+        assert_eq!(grant, ["read"], "{what:?}: a read+enroll session enrolled {grant:?}");
+        assert_eq!(stored, None, "{what:?}");
     }
-    assert_eq!(enrolled_count(&db.pool, me).await, 0, "nothing was enrolled");
     cleanup(&db.pool, &[me]).await;
 }
 
 #[tokio::test]
-async fn me_says_whether_the_credential_may_enroll_permanently() {
-    let name = "me_says_whether_the_credential_may_enroll_permanently";
+async fn me_says_any_persons_credential_holding_enroll_enrolls_permanently() {
+    let name = "me_says_any_persons_credential_holding_enroll_enrolls_permanently";
     let Some(db) = db(name).await else { return };
     let me = seed_user(&db.pool, &USER).await;
     let full = passkey_session(&db.pool, me, &USER).await;
     let narrow = passkey_session(&db.pool, me, &[Scope::Read, Scope::Enroll]).await;
     let delegated = key(&db.pool, me, &USER, Some(Utc::now() + Duration::days(1))).await;
+    let reader = key(&db.pool, me, &[Scope::Read], None).await;
 
-    for (token, wanted) in [(&full.token, true), (&narrow.token, false), (&delegated.token, false)]
-    {
+    for (token, wanted) in [
+        (&full.token, true),
+        (&narrow.token, true),
+        (&delegated.token, true),
+        (&reader.token, false),
+    ] {
         let (code, body) = call(&db.state, token, Method::GET, "/me", None).await;
         assert_eq!(code, StatusCode::OK, "{body}");
         assert_eq!(body["can_provision"], json!(wanted), "{body}");
@@ -287,8 +283,8 @@ async fn me_says_whether_the_credential_may_enroll_permanently() {
 }
 
 #[tokio::test]
-async fn me_reports_the_key_expiry_and_which_provisioning_condition_fails() {
-    let name = "me_reports_the_key_expiry_and_which_provisioning_condition_fails";
+async fn me_reports_the_key_expiry_and_whether_it_holds_the_whole_ceiling() {
+    let name = "me_reports_the_key_expiry_and_whether_it_holds_the_whole_ceiling";
     let Some(db) = db(name).await else { return };
     let me = seed_user(&db.pool, &USER).await;
     let full = passkey_session(&db.pool, me, &USER).await;
@@ -299,8 +295,8 @@ async fn me_reports_the_key_expiry_and_which_provisioning_condition_fails() {
     for (token, id, sign_in, full_scopes) in [
         (&full.token, full.id, true, true),
         (&narrow.token, narrow.id, true, false),
-        (&minted.token, minted.id, false, true),
-        (&lasting.token, lasting.id, false, true),
+        (&minted.token, minted.id, true, true),
+        (&lasting.token, lasting.id, true, true),
     ] {
         let (code, body) = call(&db.state, token, Method::GET, "/me", None).await;
         assert_eq!(code, StatusCode::OK, "{body}");
@@ -390,11 +386,7 @@ async fn a_device_login_holds_no_more_than_its_approver_still_does() {
     let token = poll_once(&db.state, device_code).await.token.expect("the device key");
     let grant = device_grant(&db.pool, &token).await;
     assert_eq!(grant, names(&[Scope::Read]), "the approver now holds only read: {grant:?}");
-    assert_eq!(
-        kind_of(&db.pool, &token).await,
-        "user",
-        "an approver no longer holding the ceiling issues no sign-in"
-    );
+    assert_eq!(kind_of(&db.pool, &token).await, "device", "still a sign-in, narrowed");
     cleanup(&db.pool, &[me]).await;
 }
 
@@ -420,12 +412,19 @@ async fn auth_never_advertises_a_session_past_the_key_it_returns() {
     let name = "auth_never_advertises_a_session_past_the_key_it_returns";
     let Some(db) = db(name).await else { return };
     let me = seed_user(&db.pool, &USER).await;
-    let brief = key(&db.pool, me, &USER, Some(Utc::now() + Duration::hours(1))).await;
-    let ceiling = expiry_of(&db.pool, brief.id).await.unwrap();
+    let primary = key(&db.pool, me, &USER, None).await;
 
     for what in Enrolled::BOTH {
-        let (code, body) = enroll(&db.state, &brief.token, what).await;
+        let (code, body) = enroll(&db.state, &primary.token, what).await;
         assert_eq!(code, StatusCode::OK, "{what:?}: {body}");
+        let ceiling: DateTime<Utc> = sqlx::query_scalar(
+            "UPDATE auth_keys SET expires_at = now() + interval '1 hour' WHERE key_hash = $1 \
+             RETURNING expires_at",
+        )
+        .bind(sha256_hex(&what.secret(&body)))
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
         let at = advertised(&db, what, what.secret(&body)).await;
         assert!(at <= ceiling, "{what:?}: a key ending at {ceiling} was advertised until {at}");
     }
@@ -528,21 +527,18 @@ async fn register(state: &AppState, token: &str) -> [(StatusCode, Value); 2] {
 }
 
 #[tokio::test]
-async fn a_delegated_key_signed_in_to_the_browser_cannot_add_a_passkey() {
-    let name = "a_delegated_key_signed_in_to_the_browser_cannot_add_a_passkey";
+async fn a_key_narrower_than_its_owner_cannot_add_a_passkey() {
+    let name = "a_key_narrower_than_its_owner_cannot_add_a_passkey";
     let Some(db) = db(name).await else { return };
     let state = with_passkeys(&db);
     let me = seed_user(&db.pool, &USER).await;
-    let session = passkey_session(&db.pool, me, &USER).await;
-    let minted = mint(&db, me, &session, Some(Utc::now() + Duration::hours(1))).await;
-    let lasting = key(&db.pool, me, &USER, None).await;
+    let narrowed = key(&db.pool, me, &[Scope::Read, Scope::Spawn], None).await;
+    let narrowed_session = passkey_session(&db.pool, me, &[Scope::Read]).await;
 
-    for (delegated, label) in
-        [(&minted, "minted 1-hour key"), (&lasting, "permanent delegated key")]
-    {
-        browser_sign_in(&state, &delegated.token).await;
+    for (key, label) in [(&narrowed, "narrowed key"), (&narrowed_session, "narrowed session")] {
+        browser_sign_in(&state, &key.token).await;
         for (step, (code, body)) in
-            ["start", "finish"].into_iter().zip(register(&state, &delegated.token).await)
+            ["start", "finish"].into_iter().zip(register(&state, &key.token).await)
         {
             assert_eq!(code, StatusCode::FORBIDDEN, "{label}, register {step}: {body}");
         }
@@ -558,18 +554,29 @@ async fn a_delegated_key_signed_in_to_the_browser_cannot_add_a_passkey() {
 }
 
 #[tokio::test]
-async fn a_primary_key_signed_in_to_the_browser_may_add_its_first_passkey() {
-    let name = "a_primary_key_signed_in_to_the_browser_may_add_its_first_passkey";
+async fn any_key_holding_the_whole_ceiling_signed_in_to_the_browser_may_add_a_passkey() {
+    let name = "any_key_holding_the_whole_ceiling_signed_in_to_the_browser_may_add_a_passkey";
     let Some(db) = db(name).await else { return };
     let state = with_passkeys(&db);
     let me = seed_user(&db.pool, &USER).await;
     let primary = primary_key(&db.pool, me).await;
-    browser_sign_in(&state, &primary.token).await;
+    let session = passkey_session(&db.pool, me, &USER).await;
+    let minted = mint(&db, me, &session, Some(Utc::now() + Duration::hours(1))).await;
+    let lasting = key(&db.pool, me, &USER, None).await;
+    let device = device_login(&db.state, &db.pool, &lasting).await;
 
-    let [(started, options), (finished, body)] = register(&state, &primary.token).await;
-    assert_eq!(started, StatusCode::OK, "register start: {options}");
-    assert!(options["ceremony"].is_string(), "{options}");
-    assert_eq!(finished, StatusCode::BAD_REQUEST, "past the gate to the credential: {body}");
+    for (token, label) in [
+        (&primary.token, "primary key"),
+        (&minted.token, "minted 1-hour key"),
+        (&lasting.token, "permanent minted key"),
+        (&device, "device login"),
+    ] {
+        browser_sign_in(&state, token).await;
+        let [(started, options), (finished, body)] = register(&state, token).await;
+        assert_eq!(started, StatusCode::OK, "{label}, register start: {options}");
+        assert!(options["ceremony"].is_string(), "{label}: {options}");
+        assert_eq!(finished, StatusCode::BAD_REQUEST, "{label}, past the gate: {body}");
+    }
     cleanup(&db.pool, &[me]).await;
 }
 

@@ -4,7 +4,7 @@ const KERNEL: &str = "cctui-server-kernel";
 const KEY_AUTHORITY: &str = "cctui-server-kernel/src/key_authority.rs";
 
 /// Grants no caller's credential bounds: each is minted only where its policy lives.
-const SERVER_ISSUED: [(&str, &[&str]); 8] = [
+const SERVER_ISSUED: [(&str, &[&str]); 7] = [
     ("bootstrap_admin", &["cctui-server-kernel/src/auth.rs"]),
     ("primary", &["cctui-server-accounts/src/identity/admin.rs"]),
     ("passkey_login", &["cctui-server-accounts/src/routes/passkeys.rs"]),
@@ -12,7 +12,6 @@ const SERVER_ISSUED: [(&str, &[&str]); 8] = [
     ("machine_rotation", &["cctui-server-accounts/src/identity/admin.rs"]),
     ("plugin_host", &["cctui-server-extras/src/plugin_host_token.rs"]),
     ("ephemeral_dispatch", &["cctui-server-dispatch/src/dispatch.rs"]),
-    ("provisioned", &["cctui-server-dispatch/src/targets/enrollment.rs"]),
 ];
 /// Bounded by the issuing credential; any route may call these.
 const DELEGATED: [&str; 3] = ["delegated", "machine_enrollment", "dispatcher_enrollment"];
@@ -234,7 +233,7 @@ const ALLOWED: &[(&str, &str, &str, &str)] = &[
     (
         "cctui-server-accounts/src/routes/device_auth.rs",
         "device_auth_requests write",
-        "update device_auth_requests set approved_at = now(), approved_by = $2, approver_expires_at = $3, approver_key_id = $4, approved_scopes = $5 where user_code = $1 and approved_at is null and denied_at is null and claimed_at is null and expires_at > now()",
+        "update device_auth_requests set approved_at = now(), approved_by = $2, approver_key_id = $3, approved_scopes = $4 where user_code = $1 and approved_at is null and denied_at is null and claimed_at is null and expires_at > now()",
         "the approver's decision records its key and scopes for the claim-time re-check",
     ),
     (
@@ -818,13 +817,12 @@ fn an_allowed_entry_covers_only_its_own_statement() {
     assert_eq!(allowed(file, "key_acls write", statement), None, "another rule");
 }
 
-const ISSUER_CONSTRUCTORS: [&str; 6] = [
+const ISSUER_CONSTRUCTORS: [&str; 5] = [
     "delegated",
     "machine_enrollment",
     "dispatcher_enrollment",
     "device_login",
     "ephemeral_dispatch",
-    "provisioned",
 ];
 
 #[test]
@@ -838,7 +836,7 @@ fn grants_take_only_a_locked_caller_as_issuer() {
                 signature.contains("&DispatchIssuer"),
                 "Grant::{name} must take a DispatchIssuer"
             );
-        } else if ISSUER_CONSTRUCTORS.contains(&name.as_str()) && name != "provisioned" {
+        } else if ISSUER_CONSTRUCTORS.contains(&name.as_str()) {
             assert!(signature.contains("&LockedCaller"), "Grant::{name} must take a LockedCaller");
         }
     }
@@ -854,7 +852,7 @@ fn grants_take_only_a_locked_caller_as_issuer() {
     }
     assert_eq!(
         pub_fns(&source, "impl LockedCaller {"),
-        ["fixture"],
+        ["fixture", "is_person"],
         "only lock_rows and lock_approver build one"
     );
     assert_eq!(pub_fns(&source, "impl ServerIssuer {"), ["lock"]);
@@ -866,7 +864,7 @@ fn grants_take_only_a_locked_caller_as_issuer() {
     );
     assert!(
         !verify.contains("hash"),
-        "Provisioner::verify must use the hash the caller was locked with"
+        "Provisioner::verify judges the locked caller, never a presented hash"
     );
 }
 

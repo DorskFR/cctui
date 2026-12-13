@@ -339,13 +339,13 @@ reason = "administration, spawn drafts, profiles, bookmarks and dispatch live in
 
 [[route]]
 id = "patch_admin_users_by_id_tokens_by_token"
-# PATCH /admin/users/{id}/tokens/{token_id} — Relabel or revoke a user's token (admin).
+# PATCH /admin/users/{id}/tokens/{token_id} — Relabel a user's token (owner or admin).
 tui = "waived"
 reason = "administration, spawn drafts, profiles, bookmarks and dispatch live in the webui; the TUI keeps the operator loop"
 
 [[route]]
 id = "delete_admin_users_by_id_tokens_by_token"
-# DELETE /admin/users/{id}/tokens/{token_id} — Relabel or revoke a user's token (admin).
+# DELETE /admin/users/{id}/tokens/{token_id} — Revoke a user's token (admin).
 tui = "waived"
 reason = "administration, spawn drafts, profiles, bookmarks and dispatch live in the webui; the TUI keeps the operator loop"
 

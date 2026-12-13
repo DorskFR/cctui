@@ -24,34 +24,26 @@ fn earliest(a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>) -> Option<DateTi
     }
 }
 
-/// Whether a key expiring at `inner` ends no later than one expiring at `outer`.
-#[must_use]
-pub fn ends_within(inner: Option<DateTime<Utc>>, outer: Option<DateTime<Utc>>) -> bool {
-    match (inner, outer) {
-        (_, None) => true,
-        (None, Some(_)) => false,
-        (Some(inner), Some(outer)) => inner <= outer,
-    }
-}
-
 impl Grant {
-    /// A key the caller's credential issues for `ceiling`'s owner.
+    /// A key the caller's credential issues for `owner`, whose ceiling is
+    /// `ceiling`.
     ///
-    /// Scopes: requested ∩ issuer ∩ ceiling (an admin issuer: requested ∩
-    /// ceiling). Expiry: the requested one, or the issuer's when omitted,
-    /// never later than the issuer's.
+    /// Scopes: requested ∩ ceiling ∩ issuer; an admin issuing for another
+    /// owner is held to that owner's ceiling only. Expiry: the requested one,
+    /// never the issuer's: a key outlives the sign-in that created it.
     #[must_use]
     pub fn delegated(
         issuer: &LockedCaller,
+        owner: Uuid,
         ceiling: &BTreeSet<Scope>,
         requested: impl IntoIterator<Item = Scope>,
         expires_at: Option<DateTime<Utc>>,
     ) -> Self {
+        let for_another = issuer.person && issuer.is_admin() && issuer.user_id != owner;
         let scopes = requested
             .into_iter()
-            .filter(|s| ceiling.contains(s) && (issuer.is_admin() || issuer.has(*s)))
+            .filter(|s| ceiling.contains(s) && (for_another || issuer.has(*s)))
             .collect();
-        let expires_at = earliest(expires_at.or(issuer.expires_at), issuer.expires_at);
         Self { scopes, expires_at }
     }
 
@@ -73,7 +65,7 @@ impl Grant {
     }
 
     /// The key a device login receives: what its approver authorized, within
-    /// the owner's current ceiling, never outliving the approver.
+    /// the owner's current ceiling.
     #[must_use]
     pub fn device_login(
         approver: &LockedCaller,
@@ -82,36 +74,31 @@ impl Grant {
     ) -> Self {
         Self {
             scopes: approver.scopes.intersection(ceiling).copied().collect(),
-            expires_at: earliest(Some(expires_at), approver.expires_at),
+            expires_at: Some(expires_at),
         }
     }
 
-    /// A machine's key, delegated by a credential holding `enroll`.
+    /// A permanent machine key for the enroller's own account, delegated by a
+    /// person's credential holding `enroll`.
     #[must_use]
     pub fn machine_enrollment(enroller: &LockedCaller, ceiling: BTreeSet<Scope>) -> Option<Self> {
         let ceiling = credential_ceiling(&KeyKind::Machine, ceiling);
-        enroller
-            .has(Scope::Enroll)
-            .then(|| Self::delegated(enroller, &ceiling, ceiling.iter().copied(), None))
+        let owner = enroller.user_id;
+        (enroller.person && enroller.has(Scope::Enroll))
+            .then(|| Self::delegated(enroller, owner, &ceiling, ceiling.iter().copied(), None))
     }
 
-    /// A dispatcher's key, delegated by a credential holding `enroll`.
+    /// A permanent dispatcher key for the enroller's own account, delegated by
+    /// a person's credential holding `enroll`.
     #[must_use]
     pub fn dispatcher_enrollment(
         enroller: &LockedCaller,
         ceiling: &BTreeSet<Scope>,
     ) -> Option<Self> {
         let kind = Enrollee::Dispatcher.kind_set(ceiling);
-        enroller
-            .has(Scope::Enroll)
-            .then(|| Self::delegated(enroller, ceiling, kind.iter().copied(), None))
-    }
-
-    /// A permanent machine or dispatcher key, provisioned by a person's
-    /// sign-in holding the owner's whole ceiling.
-    #[must_use]
-    pub fn provisioned(_: &Provisioner, ceiling: &BTreeSet<Scope>, enrollee: Enrollee) -> Self {
-        Self { scopes: enrollee.kind_set(ceiling), expires_at: None }
+        let owner = enroller.user_id;
+        (enroller.person && enroller.has(Scope::Enroll))
+            .then(|| Self::delegated(enroller, owner, ceiling, kind.iter().copied(), None))
     }
 
     /// A machine's replacement key, rotated by an admin.
@@ -133,13 +120,15 @@ impl Grant {
     /// A dispatched worker's session-bound key.
     #[must_use]
     pub fn ephemeral_dispatch(
-        dispatcher: &DispatchIssuer,
+        requester: &DispatchIssuer,
+        runner_expires_at: Option<DateTime<Utc>>,
         ceiling: &BTreeSet<Scope>,
         deadline: DateTime<Utc>,
     ) -> Self {
-        let expires_at = dispatcher.expires_at.map_or(deadline, |own| own.min(deadline));
-        let held = ceiling.intersection(&dispatcher.scopes).copied().collect();
-        Self { scopes: worker_key_scopes(&held), expires_at: Some(expires_at) }
+        let expires_at =
+            earliest(earliest(Some(deadline), requester.expires_at), runner_expires_at);
+        let held = ceiling.intersection(&requester.scopes).copied().collect();
+        Self { scopes: worker_key_scopes(&held), expires_at }
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -190,57 +179,57 @@ impl Enrollee {
     }
 }
 
-/// Proof that a credential may provision permanent keys: the environment
-/// admin token, or a person's sign-in (primary key, passkey session or device
-/// login), holding the owner's whole ceiling.
+/// Proof that a person's credential holds its own account's whole ceiling.
+///
+/// Creating a user, rotating a primary key, registering a passkey, changing
+/// one's own ceiling, raising a ceiling and re-enabling a user need it.
 #[derive(Debug)]
 pub struct Provisioner(());
 
 impl Provisioner {
-    /// Check the credential `caller` presented against its own `ceiling`, on a
-    /// caller narrowed and locked by [`lock_caller`] when a key is about to be
-    /// written.
+    /// Check `caller`, narrowed and locked by [`lock_caller`], against the
+    /// ceiling of its own account.
+    #[allow(clippy::unused_async)]
     pub async fn verify(
-        conn: &mut sqlx::PgConnection,
+        _conn: &mut sqlx::PgConnection,
         caller: &LockedCaller,
         ceiling: &BTreeSet<Scope>,
     ) -> Result<Option<Self>, sqlx::Error> {
-        if !Self::holds_ceiling(caller, ceiling) {
-            return Ok(None);
-        }
-        let sign_in = Self::is_sign_in(conn, caller, &caller.hash).await?;
-        Ok(sign_in.then_some(Self(())))
+        Ok((caller.person && ceiling.is_subset(&caller.scopes)).then_some(Self(())))
     }
+}
 
-    /// Whether `caller` is a person's credential holding all of `ceiling`.
-    #[must_use]
-    pub fn holds_ceiling(caller: &AuthContext, ceiling: &BTreeSet<Scope>) -> bool {
-        caller.machine_id.is_none() && ceiling.is_subset(&caller.scopes)
-    }
+/// `auth_keys` rows a person holds: never a machine's, dispatcher's, worker's
+/// or plugin's, including plugin tokens backfilled as `user` rows.
+macro_rules! person_key {
+    () => {
+        "(k.kind IN ('user', 'admin', 'passkey', 'device') \
+         AND k.machine_id IS NULL AND k.dispatcher_id IS NULL \
+         AND COALESCE(k.label, '') NOT LIKE 'plugin:%')"
+    };
+}
 
-    /// Whether `credential_hash` is a sign-in of `caller`'s owner: its primary
-    /// key, an env admin token, a passkey session or a device login.
-    pub async fn is_sign_in(
-        conn: &mut sqlx::PgConnection,
-        caller: &AuthContext,
-        credential_hash: &str,
-    ) -> Result<bool, sqlx::Error> {
-        if caller.machine_id.is_some() {
-            return Ok(false);
-        }
-        sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM users WHERE id = $1 AND key_hash = $2) \
-             OR EXISTS (SELECT 1 FROM auth_keys WHERE user_id = $1 AND key_hash = $2 \
-                        AND (kind = $3 OR kind = $5 OR (kind = $4 AND passkey_id IS NOT NULL)))",
-        )
-        .bind(caller.user_id)
-        .bind(credential_hash)
-        .bind(DEVICE_LOGIN_KIND)
-        .bind(PASSKEY_SESSION_KIND)
-        .bind(ENV_ADMIN_KIND)
-        .fetch_one(&mut *conn)
-        .await
+/// Whether the credential hashing to `hash` is a person's, classified as
+/// [`lock_caller`] does but without locking.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "is_person_credential", user_id = %user_id))]
+pub async fn is_person_credential(
+    conn: &mut sqlx::PgConnection,
+    user_id: Uuid,
+    hash: &str,
+) -> Result<bool, sqlx::Error> {
+    let keyed: Option<bool> = sqlx::query_scalar(concat!(
+        "SELECT ",
+        person_key!(),
+        " FROM auth_keys k WHERE k.key_hash = $1 AND k.user_id = $2"
+    ))
+    .bind(hash)
+    .bind(user_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some(person) = keyed {
+        return Ok(person);
     }
+    Ok(matches!(legacy_kind(conn, user_id, hash, false).await?, Some((KeyKind::Human, ..))))
 }
 
 /// Write the legacy `user_tokens` row beside a person's token.
@@ -281,7 +270,7 @@ pub struct ManagedKey {
 #[derive(Debug, Clone)]
 pub struct LockedCaller {
     ctx: AuthContext,
-    hash: String,
+    person: bool,
 }
 
 impl std::ops::Deref for LockedCaller {
@@ -296,7 +285,15 @@ impl LockedCaller {
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub const fn fixture(ctx: AuthContext) -> Self {
-        Self { ctx, hash: String::new() }
+        let person = ctx.machine_id.is_none();
+        Self { ctx, person }
+    }
+
+    /// A person's credential: never a machine's, dispatcher's, worker's or
+    /// plugin's, whatever scopes it holds.
+    #[must_use]
+    pub const fn is_person(&self) -> bool {
+        self.person
     }
 }
 
@@ -364,15 +361,17 @@ pub async fn lock_approver(
     if owner_live != Some(true) {
         return Ok(None);
     }
-    let live: Option<(String, Option<Uuid>, Option<DateTime<Utc>>)> = sqlx::query_as(
-        "SELECT key_hash, machine_id, expires_at FROM auth_keys WHERE id = $1 AND user_id = $2 \
-         AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now()) FOR SHARE",
-    )
+    let live: Option<(Option<Uuid>, Option<DateTime<Utc>>, bool)> = sqlx::query_as(concat!(
+        "SELECT k.machine_id, k.expires_at, ",
+        person_key!(),
+        " FROM auth_keys k WHERE k.id = $1 AND k.user_id = $2 AND k.revoked_at IS NULL \
+             AND (k.expires_at IS NULL OR k.expires_at > now()) FOR SHARE"
+    ))
     .bind(key_id)
     .bind(user_id)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some((key_hash, machine_id, expires_at)) = live else { return Ok(None) };
+    let Some((machine_id, expires_at, person)) = live else { return Ok(None) };
     let held = crate::store::acls::key_grant(&mut *conn, key_id).await?;
     let ctx = AuthContext {
         user_id,
@@ -381,7 +380,7 @@ pub async fn lock_approver(
         scopes: authorized.intersection(&held).copied().collect(),
         expires_at,
     };
-    Ok(Some(LockedCaller { ctx, hash: key_hash }))
+    Ok(Some(LockedCaller { ctx, person }))
 }
 
 #[derive(Debug, Clone)]
@@ -403,11 +402,13 @@ struct KeyRow {
     expires_at: Option<DateTime<Utc>>,
     revoked: bool,
     live: bool,
+    person: bool,
 }
 
 struct Standing {
     scopes: BTreeSet<Scope>,
     expires_at: Option<DateTime<Utc>>,
+    person: bool,
 }
 
 impl ManagedKey {
@@ -457,6 +458,55 @@ impl ManagedKey {
         }
         Ok(Some((caller, keys)))
     }
+
+    /// One of `user_id`'s tokens by its `user_tokens` id, revoked or not: its
+    /// `auth_keys` grant, or what its legacy row holds when it has none.
+    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "ManagedKey::lock_token", user_id = %user_id, token_id = %token_id))]
+    pub async fn lock_token(
+        conn: &mut sqlx::PgConnection,
+        caller: &AuthContext,
+        credential_hash: &str,
+        user_id: Uuid,
+        token_id: Uuid,
+    ) -> Result<Locked, sqlx::Error> {
+        let hash: Option<String> =
+            sqlx::query_scalar("SELECT token_hash FROM user_tokens WHERE id = $1 AND user_id = $2")
+                .bind(token_id)
+                .bind(user_id)
+                .fetch_optional(&mut *conn)
+                .await?;
+        let Some(hash) = hash else { return Ok(Locked::Missing) };
+        let key_id: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM auth_keys WHERE key_hash = $1 AND user_id = $2")
+                .bind(&hash)
+                .bind(user_id)
+                .fetch_optional(&mut *conn)
+                .await?;
+        let (caller, rows) =
+            lock_rows(conn, caller, credential_hash, user_id, key_id.as_slice()).await?;
+        let Some(caller) = caller else { return Ok(Locked::CallerGone) };
+        let ceiling = crate::store::acls::user_ceiling(&mut *conn, user_id).await?;
+        let keyed = key_id.and_then(|id| rows.into_iter().find(|r| r.id == id));
+        let target = if let Some(row) = keyed {
+            let grant = crate::store::acls::key_grant(&mut *conn, row.id).await?;
+            let scopes = grant.intersection(&ceiling).copied().collect();
+            Self { id: row.id, user_id, scopes, expires_at: row.expires_at }
+        } else {
+            let legacy: Option<(Option<String>, Option<DateTime<Utc>>)> = sqlx::query_as(
+                "SELECT label, expires_at FROM user_tokens \
+                 WHERE id = $1 AND user_id = $2 FOR UPDATE",
+            )
+            .bind(token_id)
+            .bind(user_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+            let Some((label, expires_at)) = legacy else { return Ok(Locked::Missing) };
+            let kind = crate::auth::plugin_of_label(label.as_deref())
+                .map_or(KeyKind::Human, |id| KeyKind::Plugin(id.to_owned()));
+            Self { id: token_id, user_id, scopes: legacy_scopes(&kind, ceiling), expires_at }
+        };
+        Ok(Locked::Target { target, caller })
+    }
 }
 
 /// The caller acting on `owner`'s keys, narrowed to its credential's current
@@ -496,13 +546,14 @@ async fn lock_rows(
             .fetch_optional(&mut *conn)
             .await?;
     let ids: Vec<Uuid> = targets.iter().copied().chain(caller_key).collect();
-    let rows: Vec<KeyRow> = sqlx::query_as(
+    let rows: Vec<KeyRow> = sqlx::query_as(concat!(
         "SELECT k.id, k.user_id, k.expires_at, k.revoked_at IS NOT NULL AS revoked, \
          k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at > now()) \
-         AND u.revoked_at IS NULL AND u.disabled_at IS NULL AS live \
-         FROM auth_keys k JOIN users u ON u.id = k.user_id \
-         WHERE k.id = ANY($1) ORDER BY k.id FOR UPDATE OF k",
-    )
+         AND u.revoked_at IS NULL AND u.disabled_at IS NULL AS live, ",
+        person_key!(),
+        " AS person FROM auth_keys k JOIN users u ON u.id = k.user_id \
+         WHERE k.id = ANY($1) ORDER BY k.id FOR UPDATE OF k"
+    ))
     .bind(&ids)
     .fetch_all(&mut *conn)
     .await?;
@@ -516,7 +567,7 @@ async fn lock_rows(
                 let grant = crate::store::acls::key_grant(&mut *conn, id).await?;
                 let ceiling = crate::store::acls::user_ceiling(&mut *conn, caller.user_id).await?;
                 let scopes = grant.intersection(&ceiling).copied().collect();
-                Some(Standing { scopes, expires_at: row.expires_at })
+                Some(Standing { scopes, expires_at: row.expires_at, person: row.person })
             }
             _ => None,
         }
@@ -530,63 +581,81 @@ async fn lock_rows(
             expires_at: earliest(caller.expires_at, standing.expires_at),
             ..caller.clone()
         },
-        hash: credential_hash.to_owned(),
+        person: standing.person && caller.machine_id.is_none(),
     });
     Ok((caller, rows))
 }
 
-/// A credential that predates `auth_keys`, resolved and narrowed to its kind as
-/// authentication does: machine key, then the user's primary hash, then a user
-/// token (a plugin's when its label names one).
+type Legacy = (KeyKind, bool, Option<DateTime<Utc>>);
+
+/// A credential that predates `auth_keys`, classified as authentication does:
+/// machine key, then the user's primary hash, then a user token (a plugin's
+/// when its label names one). Returns its kind, whether it is live, and its
+/// expiry; `lock` share-locks the row read.
+async fn legacy_kind(
+    conn: &mut sqlx::PgConnection,
+    user_id: Uuid,
+    hash: &str,
+    lock: bool,
+) -> Result<Option<Legacy>, sqlx::Error> {
+    macro_rules! machine {
+        () => {
+            "SELECT revoked_at IS NULL FROM machines \
+             WHERE key_hash = $1 AND user_id = $2 AND kind <> 'dispatch'"
+        };
+    }
+    macro_rules! token {
+        () => {
+            "SELECT revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now()), \
+             label, expires_at FROM user_tokens WHERE token_hash = $1 AND user_id = $2"
+        };
+    }
+    let (machine, token) = if lock {
+        (concat!(machine!(), " FOR SHARE"), concat!(token!(), " FOR SHARE"))
+    } else {
+        (machine!(), token!())
+    };
+    let machine: Option<bool> =
+        sqlx::query_scalar(machine).bind(hash).bind(user_id).fetch_optional(&mut *conn).await?;
+    if let Some(live) = machine {
+        return Ok(Some((KeyKind::Machine, live, None)));
+    }
+    let primary: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE id = $1 AND key_hash = $2)")
+            .bind(user_id)
+            .bind(hash)
+            .fetch_one(&mut *conn)
+            .await?;
+    if primary {
+        return Ok(Some((KeyKind::Human, true, None)));
+    }
+    let token: Option<(bool, Option<String>, Option<DateTime<Utc>>)> =
+        sqlx::query_as(token).bind(hash).bind(user_id).fetch_optional(&mut *conn).await?;
+    Ok(token.map(|(live, label, expires_at)| {
+        let kind = crate::auth::plugin_of_label(label.as_deref())
+            .map_or(KeyKind::Human, |id| KeyKind::Plugin(id.to_owned()));
+        (kind, live, expires_at)
+    }))
+}
+
+fn legacy_scopes(kind: &KeyKind, ceiling: BTreeSet<Scope>) -> BTreeSet<Scope> {
+    match kind {
+        KeyKind::Plugin(_) => worker_key_scopes(&ceiling),
+        kind => credential_ceiling(kind, ceiling),
+    }
+}
+
 async fn legacy_standing(
     conn: &mut sqlx::PgConnection,
     user_id: Uuid,
     hash: &str,
 ) -> Result<Option<Standing>, sqlx::Error> {
-    let machine: Option<bool> = sqlx::query_scalar(
-        "SELECT revoked_at IS NULL FROM machines \
-         WHERE key_hash = $1 AND user_id = $2 AND kind <> 'dispatch' FOR SHARE",
-    )
-    .bind(hash)
-    .bind(user_id)
-    .fetch_optional(&mut *conn)
-    .await?;
-    let live = if let Some(live) = machine {
-        live.then_some((KeyKind::Machine, None))
-    } else {
-        let primary: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM users WHERE id = $1 AND key_hash = $2)",
-        )
-        .bind(user_id)
-        .bind(hash)
-        .fetch_one(&mut *conn)
-        .await?;
-        if primary {
-            Some((KeyKind::Human, None))
-        } else {
-            let token: Option<(bool, Option<String>, Option<DateTime<Utc>>)> = sqlx::query_as(
-                "SELECT revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now()), \
-                 label, expires_at \
-                 FROM user_tokens WHERE token_hash = $1 AND user_id = $2 FOR SHARE",
-            )
-            .bind(hash)
-            .bind(user_id)
-            .fetch_optional(&mut *conn)
-            .await?;
-            token.and_then(|(live, label, expires_at)| {
-                let kind = crate::auth::plugin_of_label(label.as_deref())
-                    .map_or(KeyKind::Human, |id| KeyKind::Plugin(id.to_owned()));
-                live.then_some((kind, expires_at))
-            })
-        }
+    let Some((kind, true, expires_at)) = legacy_kind(conn, user_id, hash, true).await? else {
+        return Ok(None);
     };
-    let Some((kind, expires_at)) = live else { return Ok(None) };
     let ceiling = crate::store::acls::user_ceiling(&mut *conn, user_id).await?;
-    let scopes = match kind {
-        KeyKind::Plugin(_) => worker_key_scopes(&ceiling),
-        kind => credential_ceiling(&kind, ceiling),
-    };
-    Ok(Some(Standing { scopes, expires_at }))
+    let scopes = legacy_scopes(&kind, ceiling);
+    Ok(Some(Standing { scopes, expires_at, person: kind.is_human() }))
 }
 
 /// Create a user whose primary key's secret hashes to `key_hash`. The key's
@@ -695,6 +764,9 @@ pub struct LockedMachine {
     pub deleted: bool,
     /// Its unrevoked `auth_keys` rows.
     pub keys: Vec<MachineKey>,
+    /// It has `auth_keys` rows, revoked or not: false only for a machine
+    /// enrolled before them.
+    pub keyed: bool,
 }
 
 /// Lock a machine's owner, then its unrevoked `auth_keys` rows by id, then its
@@ -721,6 +793,11 @@ pub async fn lock_machine(
     .bind(machine_id)
     .fetch_all(&mut *conn)
     .await?;
+    let keyed: bool = !keys.is_empty()
+        || sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM auth_keys WHERE machine_id = $1)")
+            .bind(machine_id)
+            .fetch_one(&mut *conn)
+            .await?;
     let row: Option<(String, String, String, bool, bool)> = sqlx::query_as(
         "SELECT name, kind, key_hash, revoked_at IS NOT NULL, deleted_at IS NOT NULL \
          FROM machines WHERE id = $1 FOR UPDATE",
@@ -736,6 +813,7 @@ pub async fn lock_machine(
         revoked,
         deleted,
         keys,
+        keyed,
     }))
 }
 
@@ -938,25 +1016,29 @@ pub async fn issued_live_workers(
     .await
 }
 
-/// Whether `caller` may revoke `target`: an admin, the key itself, or
-/// a person's key of the same owner that could have issued it (every scope it
-/// holds and an expiry no later than its own).
+/// Whether `caller` may issue, edit or retire a credential of `owner` holding `scopes`.
+///
+/// A person's credential of that owner holding all of them, whatever either
+/// expires; for another owner, a person's credential holding `admin`.
 #[must_use]
-pub fn may_manage(caller: &AuthContext, caller_is_human: bool, target: &ManagedKey) -> bool {
-    if caller.is_admin() || caller.key_id == target.id {
-        return true;
-    }
-    caller_is_human
-        && caller.user_id == target.user_id
-        && target.scopes.is_subset(&caller.scopes)
-        && ends_within(target.expires_at, caller.expires_at)
+pub fn may_issue(caller: &LockedCaller, owner: Uuid, scopes: &BTreeSet<Scope>) -> bool {
+    caller.person
+        && if caller.user_id == owner {
+            scopes.is_subset(&caller.scopes)
+        } else {
+            caller.is_admin()
+        }
 }
 
-/// Whether `caller` may change `target`'s scopes: [`may_manage`], and even an
-/// admin only for a key that ends no later than its own.
+/// Whether `caller` may revoke `target`: the key itself, or [`may_edit`].
 #[must_use]
-pub fn may_edit(caller: &AuthContext, caller_is_human: bool, target: &ManagedKey) -> bool {
-    may_manage(caller, caller_is_human, target) && ends_within(target.expires_at, caller.expires_at)
+pub fn may_manage(caller: &LockedCaller, target: &ManagedKey) -> bool {
+    caller.key_id == target.id || may_edit(caller, target)
+}
+
+#[must_use]
+pub fn may_edit(caller: &LockedCaller, target: &ManagedKey) -> bool {
+    may_issue(caller, target.user_id, &target.scopes)
 }
 
 /// Replace a key's scopes with `grant`'s. Its expiry is left alone.
@@ -1058,6 +1140,10 @@ mod tests {
         })
     }
 
+    fn non_person(scopes: &[Scope]) -> LockedCaller {
+        LockedCaller { person: false, ..ctx(scopes, None) }
+    }
+
     fn set(scopes: &[Scope]) -> BTreeSet<Scope> {
         scopes.iter().copied().collect()
     }
@@ -1066,40 +1152,42 @@ mod tests {
     fn a_delegated_grant_is_the_request_within_issuer_and_ceiling() {
         let ceiling = set(&[Scope::Read, Scope::Spawn, Scope::Admin]);
         let reader = ctx(&[Scope::Read, Scope::Dispatch], None);
-        let grant = Grant::delegated(&reader, &ceiling, Scope::all(), None);
+        let own = reader.user_id;
+        let grant = Grant::delegated(&reader, own, &ceiling, Scope::all(), None);
         assert_eq!(grant.scopes(), &set(&[Scope::Read]));
 
         let admin = ctx(&[Scope::Admin], None);
-        let grant = Grant::delegated(&admin, &ceiling, [Scope::Spawn, Scope::Dispatch], None);
-        assert_eq!(grant.scopes(), &set(&[Scope::Spawn]), "an admin is held to the ceiling only");
+        let other = Uuid::new_v4();
+        let grant =
+            Grant::delegated(&admin, other, &ceiling, [Scope::Spawn, Scope::Dispatch], None);
+        assert_eq!(grant.scopes(), &set(&[Scope::Spawn]), "for another owner: the ceiling only");
+        let grant = Grant::delegated(&admin, own, &ceiling, [Scope::Spawn, Scope::Admin], None);
+        assert_eq!(grant.scopes(), &set(&[Scope::Admin]), "on its own account: capped by itself");
+        let grant =
+            Grant::delegated(&non_person(&[Scope::Admin]), other, &ceiling, [Scope::Spawn], None);
+        assert!(grant.scopes().is_empty(), "only a person's admin credential takes the exception");
     }
 
     #[test]
-    fn a_delegated_grant_never_outlives_its_issuer() {
+    fn a_delegated_grant_outlives_its_issuer() {
         let now = Utc::now();
         let issuer = ctx(&[Scope::Read], Some(now + Duration::days(1)));
         let ceiling = set(&[Scope::Read]);
-        let at = |req| Grant::delegated(&issuer, &ceiling, [Scope::Read], req).expires_at();
-        assert_eq!(at(None), issuer.expires_at, "an omitted expiry inherits the issuer's");
-        assert_eq!(at(Some(now + Duration::days(9))), issuer.expires_at, "a later one is clamped");
-        assert_eq!(at(Some(now + Duration::hours(1))), Some(now + Duration::hours(1)));
-
-        let lasting = ctx(&[Scope::Read], None);
-        let at = |req| Grant::delegated(&lasting, &ceiling, [Scope::Read], req).expires_at();
-        assert_eq!(at(None), None);
-        assert_eq!(at(Some(now)), Some(now));
+        let at = |req| Grant::delegated(&issuer, issuer.user_id, &ceiling, [Scope::Read], req);
+        assert_eq!(at(None).expires_at(), None, "an omitted expiry is permanent");
+        let later = Some(now + Duration::days(9));
+        assert_eq!(at(later).expires_at(), later, "an explicit one is kept past the issuer's");
     }
 
     #[test]
-    fn a_device_key_ends_with_its_approver() {
+    fn a_device_key_keeps_its_lifetime_past_its_approver() {
         let now = Utc::now();
-        let ninety = now + Duration::days(90);
-        let soon = now + Duration::days(1);
+        let thirty = now + Duration::days(30);
         let none = set(&[]);
         let lasting = ctx(&[], None);
-        assert_eq!(Grant::device_login(&lasting, &none, ninety).expires_at(), Some(ninety));
-        let brief = ctx(&[], Some(soon));
-        assert_eq!(Grant::device_login(&brief, &none, ninety).expires_at(), Some(soon));
+        assert_eq!(Grant::device_login(&lasting, &none, thirty).expires_at(), Some(thirty));
+        let brief = ctx(&[], Some(now + Duration::days(1)));
+        assert_eq!(Grant::device_login(&brief, &none, thirty).expires_at(), Some(thirty));
     }
 
     #[test]
@@ -1111,11 +1199,14 @@ mod tests {
     }
 
     #[test]
-    fn enrollment_needs_the_enroll_scope() {
+    fn enrollment_needs_a_person_holding_the_enroll_scope() {
         let ceiling = set(&[Scope::Read, Scope::Spawn, Scope::Admin, Scope::Enroll]);
         let reader = ctx(&[Scope::Read, Scope::Spawn], None);
         assert!(Grant::machine_enrollment(&reader, ceiling.clone()).is_none());
         assert!(Grant::dispatcher_enrollment(&reader, &ceiling).is_none());
+        let machine = non_person(&[Scope::Read, Scope::Spawn, Scope::Enroll]);
+        assert!(Grant::machine_enrollment(&machine, ceiling.clone()).is_none());
+        assert!(Grant::dispatcher_enrollment(&machine, &ceiling).is_none());
         let enroller = ctx(&[Scope::Read, Scope::Spawn, Scope::Enroll], None);
         let machine = Grant::machine_enrollment(&enroller, ceiling.clone()).unwrap();
         assert!(!machine.scopes().contains(&Scope::Admin));
@@ -1128,50 +1219,33 @@ mod tests {
         let ceiling = set(&[Scope::Read, Scope::Spawn, Scope::Dispatch, Scope::Enroll]);
         let enroller = ctx(&[Scope::Read, Scope::Enroll], None);
         let machine = Grant::machine_enrollment(&enroller, ceiling.clone()).unwrap();
-        assert_eq!(machine.scopes(), &set(&[Scope::Read, Scope::Enroll]));
+        assert!(machine.scopes().contains(&Scope::Read));
+        assert!(machine.scopes().is_subset(&set(&[Scope::Read, Scope::Enroll])));
         let dispatcher = Grant::dispatcher_enrollment(&enroller, &ceiling).unwrap();
         assert_eq!(dispatcher.scopes(), &set(&[Scope::Read]));
 
         let admin = ctx(&[Scope::Admin, Scope::Enroll], None);
         let machine = Grant::machine_enrollment(&admin, ceiling.clone()).unwrap();
-        assert_eq!(machine.scopes(), &ceiling, "an admin is held to kind ∩ ceiling only");
-        let dispatcher = Grant::dispatcher_enrollment(&admin, &ceiling).unwrap();
-        assert_eq!(dispatcher.scopes(), &set(&[Scope::Read, Scope::Spawn, Scope::Dispatch]));
-    }
-
-    #[test]
-    fn a_provisioned_key_is_the_kind_set_within_the_ceiling_and_never_expires() {
-        let ceiling =
-            set(&[Scope::Read, Scope::Spawn, Scope::Dispatch, Scope::Enroll, Scope::Admin]);
-        let proof = Provisioner(());
-        let machine = Grant::provisioned(&proof, &ceiling, Enrollee::Machine);
-        assert_eq!(
-            machine.scopes(),
-            &set(&[Scope::Read, Scope::Spawn, Scope::Dispatch, Scope::Enroll])
+        let held = set(&[Scope::Enroll]);
+        assert!(
+            machine.scopes().is_subset(&held),
+            "an admin enrolling on its own account is capped by itself"
         );
-        assert_eq!(machine.expires_at(), None);
-        let dispatcher = Grant::provisioned(&proof, &ceiling, Enrollee::Dispatcher);
-        assert_eq!(dispatcher.scopes(), &set(&[Scope::Read, Scope::Spawn, Scope::Dispatch]));
-        assert_eq!(dispatcher.expires_at(), None);
+        let dispatcher = Grant::dispatcher_enrollment(&admin, &ceiling).unwrap();
+        assert!(dispatcher.scopes().is_empty());
     }
 
     #[test]
-    fn an_enrolled_key_never_outlives_its_enroller() {
+    fn an_enrolled_key_outlives_its_enroller() {
         let soon = Some(Utc::now() + Duration::days(1));
         let ceiling = set(&[Scope::Read, Scope::Enroll, Scope::Admin]);
         for scopes in [&[Scope::Read, Scope::Enroll][..], &[Scope::Admin, Scope::Enroll]] {
             let enroller = ctx(scopes, soon);
             let machine = Grant::machine_enrollment(&enroller, ceiling.clone()).unwrap();
-            assert_eq!(machine.expires_at(), soon, "{scopes:?}");
+            assert_eq!(machine.expires_at(), None, "{scopes:?}");
             let dispatcher = Grant::dispatcher_enrollment(&enroller, &ceiling).unwrap();
-            assert_eq!(dispatcher.expires_at(), soon, "{scopes:?}");
+            assert_eq!(dispatcher.expires_at(), None, "{scopes:?}");
         }
-        let lasting = ctx(&[Scope::Enroll], None);
-        assert_eq!(
-            Grant::machine_enrollment(&lasting, ceiling.clone()).unwrap().expires_at(),
-            None
-        );
-        assert_eq!(Grant::dispatcher_enrollment(&lasting, &ceiling).unwrap().expires_at(), None);
     }
 
     fn target(
@@ -1183,25 +1257,57 @@ mod tests {
     }
 
     #[test]
-    fn only_a_credential_that_could_have_issued_a_key_manages_it() {
+    fn a_person_manages_the_keys_of_its_owner_it_contains_whatever_they_expire() {
         let now = Utc::now();
         let full = [Scope::Read, Scope::Spawn];
         let reader = ctx(&[Scope::Read], None);
-        assert!(!may_manage(&reader, true, &target(&reader, &full, None)), "wider");
-        assert!(may_manage(&reader, true, &target(&reader, &[Scope::Read], None)));
+        assert!(!may_manage(&reader, &target(&reader, &full, None)), "wider");
+        assert!(!may_edit(&reader, &target(&reader, &full, None)), "wider");
+        assert!(may_manage(&reader, &target(&reader, &[Scope::Read], None)));
+        assert!(may_edit(&reader, &target(&reader, &[Scope::Read], None)));
 
         let brief = ctx(&full, Some(now + Duration::days(1)));
-        assert!(!may_manage(&brief, true, &target(&brief, &full, None)), "non-expiring target");
-        assert!(!may_manage(&brief, true, &target(&brief, &full, Some(now + Duration::days(2)))));
-        assert!(may_manage(&brief, true, &target(&brief, &full, Some(now))));
+        for expires_at in [None, Some(now + Duration::days(2)), Some(now)] {
+            assert!(may_manage(&brief, &target(&brief, &full, expires_at)), "{expires_at:?}");
+            assert!(may_edit(&brief, &target(&brief, &full, expires_at)), "{expires_at:?}");
+        }
 
-        let own = ManagedKey { id: reader.key_id, ..target(&reader, &full, None) };
-        assert!(may_manage(&reader, false, &own), "a key may always manage itself");
-        assert!(!may_manage(&reader, false, &target(&reader, &[], None)), "not a person's key");
+        let admin = ctx(&[Scope::Admin], None);
+        assert!(
+            !may_manage(&admin, &target(&admin, &full, None)),
+            "no admin shortcut on its own account"
+        );
+        assert!(may_issue(&admin, admin.user_id, &set(&[Scope::Admin])));
+    }
 
+    #[test]
+    fn a_key_revokes_itself_but_edits_itself_only_within_containment() {
+        let reader = ctx(&[Scope::Read], None);
+        let own =
+            ManagedKey { id: reader.key_id, ..target(&reader, &[Scope::Read, Scope::Spawn], None) };
+        assert!(may_manage(&reader, &own), "a key may always revoke itself");
+        assert!(!may_edit(&reader, &own), "but not widen or edit past its own scopes");
+        let machine = non_person(&[Scope::Read]);
+        let own = ManagedKey { id: machine.key_id, ..target(&machine, &[Scope::Read], None) };
+        assert!(may_manage(&machine, &own), "a non-person key too");
+        assert!(!may_edit(&machine, &own));
+    }
+
+    #[test]
+    fn only_a_person_manages_another_key_and_only_an_admin_another_owners() {
+        let machine = non_person(&[Scope::Read, Scope::Admin]);
+        assert!(!may_manage(&machine, &target(&machine, &[Scope::Read], None)));
+        assert!(!may_issue(&machine, machine.user_id, &set(&[])));
+
+        let reader = ctx(&[Scope::Read], None);
         let mut stranger = target(&reader, &[], None);
         stranger.user_id = Uuid::new_v4();
-        assert!(!may_manage(&reader, true, &stranger), "another owner's key");
-        assert!(may_manage(&ctx(&[Scope::Admin], None), false, &stranger), "admin");
+        assert!(!may_manage(&reader, &stranger), "another owner's key");
+        let admin = ctx(&[Scope::Admin], None);
+        let mut wide = target(&admin, &[Scope::Read, Scope::Spawn, Scope::Dispatch], None);
+        wide.user_id = stranger.user_id;
+        assert!(may_manage(&admin, &wide), "an admin manages another owner's keys");
+        assert!(may_edit(&admin, &wide));
+        assert!(!may_manage(&machine, &wide), "only a person's admin credential");
     }
 }

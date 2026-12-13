@@ -148,9 +148,9 @@ impl CeremonyStore<Uuid> for PgCeremonies {
     }
 }
 
-/// Whether `caller`, presented as `credential_hash`, is a provisioning sign-in
-/// of `owner`, locked until `conn`'s transaction ends.
-pub async fn provisions(
+/// Whether `caller`, presented as `credential_hash`, is a person's key of
+/// `owner` holding its whole ceiling, locked until `conn`'s transaction ends.
+pub async fn holds_whole_ceiling(
     conn: &mut sqlx::PgConnection,
     caller: &AuthContext,
     credential_hash: &str,
@@ -171,7 +171,7 @@ struct Refused;
 
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a passkey is only added by a provisioning sign-in")
+        f.write_str("a passkey is only added by a key holding the account's whole ceiling")
     }
 }
 
@@ -197,8 +197,8 @@ impl<'a> PgCredentials<'a> {
     }
 
     /// Credentials that store a new passkey only while `caller`, presented as
-    /// `credential_hash`, is a provisioning sign-in, checked in the transaction
-    /// that writes it.
+    /// `credential_hash`, holds the account's whole ceiling, checked in the
+    /// transaction that writes it.
     #[must_use]
     pub const fn registering(
         pool: &'a PgPool,
@@ -213,7 +213,8 @@ impl<'a> PgCredentials<'a> {
         }
     }
 
-    /// Whether a passkey was refused because its registrar no longer provisions.
+    /// Whether a passkey was refused because its registrar no longer holds the
+    /// whole ceiling.
     pub fn refused(&self) -> bool {
         self.refused.load(Ordering::Relaxed)
     }
@@ -265,7 +266,7 @@ impl CredentialStore for PgCredentials<'_> {
     async fn add(&self, user: &Uuid, passkey: &Passkey, label: &str) -> Result<Uuid, StoreError> {
         let mut tx = self.pool.begin().await?;
         let allowed = match &self.registrar {
-            Some((caller, hash)) => provisions(&mut tx, caller, hash, *user).await?,
+            Some((caller, hash)) => holds_whole_ceiling(&mut tx, caller, hash, *user).await?,
             None => false,
         };
         if !allowed {

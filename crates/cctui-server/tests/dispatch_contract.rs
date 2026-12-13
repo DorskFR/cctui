@@ -1232,24 +1232,6 @@ async fn a_presented_key_revoked_since_it_authenticated_mints_nothing() {
     assert_eq!(workers, 0);
 }
 
-async fn writer_key(f: &Fixture, scopes: &[Scope]) -> Uuid {
-    use cctui_server_kernel::auth::{NewKey, mint_secret, register_key, sha256_hex, user_token};
-    let hash = sha256_hex(&user_token(&mint_secret()));
-    let key = NewKey {
-        user_id: f.ctx.user_id,
-        key_hash: &hash,
-        key_preview: None,
-        label: Some("preset-writer"),
-        kind: "user",
-        machine_id: None,
-        dispatcher_id: None,
-        session_id: None,
-        passkey_id: None,
-    };
-    let grant = cctui_server_kernel::key_authority::Grant::fixture(scopes.iter().copied(), None);
-    register_key(&f.host.pool, key, grant).await.unwrap()
-}
-
 async fn worker_row(f: &mut Fixture) -> (Option<Uuid>, Vec<String>) {
     let (_, forwarded) = f.requests.try_recv().unwrap();
     let token = forwarded["payload"]["cctui_machine_key"].as_str().unwrap();
@@ -1271,49 +1253,27 @@ async fn worker_row(f: &mut Fixture) -> (Option<Uuid>, Vec<String>) {
 }
 
 #[tokio::test]
-async fn a_preset_dispatches_within_its_writers_key_and_binds_it() {
+async fn a_server_issued_worker_holds_nothing_its_acting_scopes_lack_and_binds_no_key() {
     let Some(mut f) = Fixture::new(StatusCode::OK, json!({"handle":"job/review"})).await else {
         return;
     };
-    let writer = writer_key(&f, &[Scope::Dispatch]).await;
-    let preset = Credential::Preset { writer_key_id: Some(writer) };
-    let _ = execute_dispatch(&f.host, &f.ctx, preset, Fixture::request(json!({}))).await.unwrap();
-    let (issuer, scopes) = worker_row(&mut f).await;
-    assert_eq!(issuer, Some(writer), "the worker key ends with the preset's writer key");
-    assert!(scopes.is_empty(), "the writer never held read: {scopes:?}");
-}
-
-#[tokio::test]
-async fn a_preset_whose_writer_lacks_dispatch_never_dispatches() {
-    let Some(f) = Fixture::new(StatusCode::OK, json!({"handle":"job/review"})).await else {
-        return;
-    };
-    let writer = writer_key(&f, &[Scope::Read]).await;
-    let preset = Credential::Preset { writer_key_id: Some(writer) };
-    let error =
-        execute_dispatch(&f.host, &f.ctx, preset, Fixture::request(json!({}))).await.unwrap_err();
-    assert_eq!(error.0, StatusCode::FORBIDDEN);
-}
-
-#[tokio::test]
-async fn a_preset_whose_writer_key_ended_follows_the_preset_writer_rule() {
-    let Some(mut f) = Fixture::new(StatusCode::OK, json!({"handle":"job/review"})).await else {
-        return;
-    };
-    let writer = writer_key(&f, &[Scope::Dispatch]).await;
-    sqlx::query("UPDATE auth_keys SET revoked_at = now() WHERE id = $1")
-        .bind(writer)
-        .execute(&f.host.pool)
+    f.ctx.scopes = [Scope::Dispatch].into();
+    let _ = execute_dispatch(&f.host, &f.ctx, Credential::Server, Fixture::request(json!({})))
         .await
         .unwrap();
-    let preset = Credential::Preset { writer_key_id: Some(writer) };
-    let outcome = execute_dispatch(&f.host, &f.ctx, preset, Fixture::request(json!({}))).await;
-    if cctui_server_dispatch::dispatch::preset_runs_after_its_writer_key_ends() {
-        assert_eq!(outcome.unwrap().0, StatusCode::ACCEPTED);
-        let (issuer, scopes) = worker_row(&mut f).await;
-        assert_eq!(issuer, None, "an ended writer cannot bound the worker key");
-        assert!(scopes.is_empty(), "still within the writer's recorded grant: {scopes:?}");
-    } else {
-        assert_eq!(outcome.unwrap_err().0, StatusCode::FORBIDDEN);
-    }
+    let (issuer, scopes) = worker_row(&mut f).await;
+    assert_eq!(issuer, None, "a server-issued worker ends with its dispatcher, not a key");
+    assert!(scopes.is_empty(), "the acting scopes never held read: {scopes:?}");
+}
+
+#[tokio::test]
+async fn a_server_issued_run_without_dispatch_never_dispatches() {
+    let Some(mut f) = Fixture::new(StatusCode::OK, json!({"handle":"job/review"})).await else {
+        return;
+    };
+    f.ctx.scopes = [Scope::Read].into();
+    let error = execute_dispatch(&f.host, &f.ctx, Credential::Server, Fixture::request(json!({})))
+        .await
+        .unwrap_err();
+    assert_eq!(error.0, StatusCode::FORBIDDEN);
 }

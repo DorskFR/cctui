@@ -17,7 +17,7 @@ use uuid::Uuid;
 use crate::state::AppState;
 
 pub(super) const USER: [Scope; 4] = [Scope::Read, Scope::Spawn, Scope::Dispatch, Scope::Enroll];
-pub(super) const MACHINE_KIND: [&str; 4] = ["dispatch", "enroll", "read", "spawn"];
+pub(super) const MACHINE_KIND: [&str; 3] = ["dispatch", "read", "spawn"];
 pub(super) const DISPATCHER_KIND: [&str; 3] = ["dispatch", "read", "spawn"];
 
 pub(super) async fn state(name: &str) -> Option<(sqlx::PgPool, AppState)> {
@@ -201,39 +201,37 @@ async fn a_read_enroll_key_enrolls_nothing_wider_than_itself() {
 }
 
 #[tokio::test]
-async fn a_one_day_key_enrolls_nothing_that_outlives_it() {
-    let name = "a_one_day_key_enrolls_nothing_that_outlives_it";
+async fn a_one_day_key_enrolls_a_permanent_key() {
+    let name = "a_one_day_key_enrolls_a_permanent_key";
     let Some((pool, state)) = state(name).await else { return };
     let me = seed_user(&pool, &USER).await;
     let enroller =
         key(&pool, me, &[Scope::Read, Scope::Enroll], Some(Utc::now() + Duration::days(1))).await;
-    let ceiling = expiry_of(&pool, enroller.id).await;
 
     for what in Enrolled::BOTH {
         let (code, body) = enroll(&state, &enroller.token, what).await;
         assert_eq!(code, StatusCode::OK, "{what:?}: {body}");
         let (_, stored) = enrolled_key(&pool, &what.secret(&body)).await;
-        assert_eq!(stored, ceiling, "{what:?}: a 1-day key enrolled a key expiring at {stored:?}");
-        assert_eq!(returned_expiry(&body), stored, "{what:?}: the applied expiry is returned");
+        assert_eq!(stored, None, "{what:?}: a 1-day key enrolled a key expiring at {stored:?}");
+        assert_eq!(returned_expiry(&body), None, "{what:?}");
     }
     cleanup(&pool, &[me]).await;
 }
 
 #[tokio::test]
-async fn an_expiring_admin_session_enrolls_nothing_permanent() {
-    let name = "an_expiring_admin_session_enrolls_nothing_permanent";
+async fn an_expiring_admin_session_enrolls_a_permanent_key_within_the_kind() {
+    let name = "an_expiring_admin_session_enrolls_a_permanent_key_within_the_kind";
     let Some((pool, state)) = state(name).await else { return };
     let admin = seed_user(&pool, &Scope::all()).await;
     let session = key(&pool, admin, &Scope::all(), Some(Utc::now() + Duration::hours(12))).await;
-    let ceiling = expiry_of(&pool, session.id).await;
 
     for what in Enrolled::BOTH {
         let (code, body) = enroll(&state, &session.token, what).await;
         assert_eq!(code, StatusCode::OK, "{what:?}: {body}");
         let (grant, stored) = enrolled_key(&pool, &what.secret(&body)).await;
         assert_eq!(grant, what.kind_set(), "{what:?}: an admin is held to kind ∩ ceiling");
-        assert_eq!(stored, ceiling, "{what:?}: an admin's 12-hour session enrolled {stored:?}");
-        assert_eq!(returned_expiry(&body), stored, "{what:?}: the applied expiry is returned");
+        assert_eq!(stored, None, "{what:?}: an admin's 12-hour session enrolled {stored:?}");
+        assert_eq!(returned_expiry(&body), None, "{what:?}");
     }
     cleanup(&pool, &[admin]).await;
 }
@@ -475,15 +473,21 @@ async fn the_dispatcher_list_shows_when_each_key_expires() {
     let Some((pool, state)) = state(name).await else { return };
     let me = seed_user(&pool, &USER).await;
     let lasting = key(&pool, me, &USER, None).await;
-    let brief = key(&pool, me, &USER, Some(Utc::now() + Duration::days(1))).await;
 
     let mut wanted = Vec::new();
-    for enroller in [&lasting, &brief] {
-        let (code, body) = enroll(&state, &enroller.token, Enrolled::Dispatcher).await;
+    for ends in [None, Some(Utc::now() + Duration::days(1))] {
+        let (code, body) = enroll(&state, &lasting.token, Enrolled::Dispatcher).await;
         assert_eq!(code, StatusCode::OK, "{body}");
-        wanted.push((body["dispatcher_id"].clone(), returned_expiry(&body)));
+        let ends: Option<DateTime<Utc>> = sqlx::query_scalar(
+            "UPDATE auth_keys SET expires_at = $2 WHERE key_hash = $1 RETURNING expires_at",
+        )
+        .bind(sha256_hex(&Enrolled::Dispatcher.secret(&body)))
+        .bind(ends)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        wanted.push((body["dispatcher_id"].clone(), ends));
     }
-    assert!(wanted[1].1.is_some(), "the 1-day enroller's dispatcher expires");
 
     let (code, list) = call(&state, &lasting.token, Method::GET, "/dispatchers", None).await;
     assert_eq!(code, StatusCode::OK, "{list}");

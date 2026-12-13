@@ -151,31 +151,30 @@ async fn require_full_human_credential(pool: &PgPool, ctx: &AuthContext) -> ApiR
     Ok(())
 }
 
-/// A passkey opens a provisioning sign-in, so only a provisioning sign-in may
-/// add one: the account's primary key, an existing passkey session or a device
-/// login approved by one, holding the account's whole ceiling.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "require_provisioning_sign_in", user_id = %ctx.user_id))]
-async fn require_provisioning_sign_in(
+/// A passkey signs in with the account's whole ceiling, so only a person's key
+/// holding all of it, re-read under lock, may add one.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "require_whole_ceiling", user_id = %ctx.user_id))]
+async fn require_whole_ceiling(
     pool: &PgPool,
     ctx: &AuthContext,
     headers: &HeaderMap,
 ) -> ApiResult<()> {
     let hash = credential_hash(headers)?;
     let mut tx = pool.begin().await?;
-    let provisions = crate::relying_party::provisions(&mut tx, ctx, &hash, ctx.user_id).await?;
+    let holds = crate::relying_party::holds_whole_ceiling(&mut tx, ctx, &hash, ctx.user_id).await?;
     tx.commit().await?;
-    if provisions { Ok(()) } else { Err(not_provisioning()) }
+    if holds { Ok(()) } else { Err(narrower_than_account()) }
 }
 
-fn not_provisioning() -> AppError {
+fn narrower_than_account() -> AppError {
     AppError::new(
         StatusCode::FORBIDDEN,
-        "only your account key or a passkey can add a passkey: sign in with one",
+        "adding a passkey needs a key holding all of your account's scopes: sign in with one",
     )
 }
 
 fn credential_hash(headers: &HeaderMap) -> ApiResult<String> {
-    auth::bearer_or_cookie(headers).map(|t| auth::sha256_hex(&t)).ok_or_else(not_provisioning)
+    auth::bearer_or_cookie(headers).map(|t| auth::sha256_hex(&t)).ok_or_else(narrower_than_account)
 }
 
 /// Marks the interactive sign-in a key was presented with.
@@ -225,7 +224,7 @@ pub async fn register_start<S: AccountsHost>(
 ) -> ApiResult<Json<PasskeyChallenge>> {
     let pool = state.kernel_pool();
     require_full_human_credential(pool, &ctx).await?;
-    require_provisioning_sign_in(pool, &ctx, &headers).await?;
+    require_whole_ceiling(pool, &ctx, &headers).await?;
     let passkeys = relying_party(&state)?;
     let proof = registration_proof(pool, &ctx, &headers).await?;
     let name = sqlx::query_scalar::<_, String>("SELECT name FROM users WHERE id = $1")
@@ -260,7 +259,7 @@ pub async fn register_finish<S: AccountsHost>(
 ) -> ApiResult<Json<PasskeyRow>> {
     let pool = state.kernel_pool();
     require_full_human_credential(pool, &ctx).await?;
-    require_provisioning_sign_in(pool, &ctx, &headers).await?;
+    require_whole_ceiling(pool, &ctx, &headers).await?;
     let passkeys = relying_party(&state)?;
     let label = normalize_label(req.label.as_deref())?;
     let credential: RegisterPublicKeyCredential = parse(req.credential)?;
@@ -274,7 +273,9 @@ pub async fn register_finish<S: AccountsHost>(
             &label,
         )
         .await
-        .map_err(|e| if credentials.refused() { not_provisioning() } else { passkey_error(e) })?;
+        .map_err(
+            |e| if credentials.refused() { narrower_than_account() } else { passkey_error(e) },
+        )?;
     // Absent `credProps` means the browser did not say; the key probably works.
     let discoverable = registered.discoverable.unwrap_or(true);
     let created_at: DateTime<Utc> = sqlx::query_scalar(
@@ -1053,9 +1054,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_passkey_is_stored_only_while_its_registrar_provisions() {
+    async fn a_passkey_is_stored_only_while_its_registrar_holds_the_whole_ceiling() {
         use kagi::CredentialStore;
-        let name = "a_passkey_is_stored_only_while_its_registrar_provisions";
+        let name = "a_passkey_is_stored_only_while_its_registrar_holds_the_whole_ceiling";
         let Some(url) = cctui_server_kernel::test_support::db_url(name) else { return };
         let pool = PgPool::connect(&url).await.expect("connect test db");
         let uid = user(&pool, "'read', 'spawn'").await;
@@ -1069,9 +1070,21 @@ mod tests {
 
         let (minted, delegated) = key(&pool, uid, "user", &full).await;
         let credentials = PgCredentials::registering(&pool, &delegated, auth::sha256_hex(&minted));
-        assert!(credentials.add(&uid, &new_passkey(), "delegated").await.is_err());
-        assert!(credentials.refused(), "a delegated key is refused, not failed");
-        assert_eq!(stored_passkeys(&pool, uid).await, 1, "a delegated key stored a passkey");
+        credentials.add(&uid, &new_passkey(), "minted").await.expect("a minted whole-ceiling key");
+        assert_eq!(stored_passkeys(&pool, uid).await, 2);
+
+        for (kind, scopes) in
+            [("user", &[Scope::Read][..]), ("dispatcher", &full[..]), ("plugin", &full[..])]
+        {
+            let (token, ctx) = key(&pool, uid, kind, scopes).await;
+            let credentials = PgCredentials::registering(&pool, &ctx, auth::sha256_hex(&token));
+            assert!(
+                credentials.add(&uid, &new_passkey(), kind).await.is_err(),
+                "{kind} {scopes:?}"
+            );
+            assert!(credentials.refused(), "{kind} {scopes:?} is refused, not failed");
+        }
+        assert_eq!(stored_passkeys(&pool, uid).await, 2, "a refused registrar stored a passkey");
 
         let (mut lock, pid) =
             holder(&pool, "SELECT id FROM users WHERE id = $1 FOR UPDATE", uid).await;
@@ -1091,7 +1104,7 @@ mod tests {
             .unwrap();
         lock.commit().await.unwrap();
         assert_eq!(write.await.unwrap(), (false, true), "a registrar revoked mid-write is refused");
-        assert_eq!(stored_passkeys(&pool, uid).await, 1, "the revoked registrar stored a passkey");
+        assert_eq!(stored_passkeys(&pool, uid).await, 2, "the revoked registrar stored a passkey");
 
         sqlx::query("DELETE FROM users WHERE id = $1").bind(uid).execute(&pool).await.ok();
     }

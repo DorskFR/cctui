@@ -335,10 +335,9 @@ pub async fn run(opts: RemoteEnrollOpts) -> Result<()> {
         let name = opts.name.clone().unwrap_or_else(|| facts.hostname.clone());
         println!("[4/6] enrolling '{name}' with {server_url}");
         let kind_arg = (opts.kind != "persistent").then_some(opts.kind.as_str());
-        let resp = client
-            .enroll(&opts.token, &name, kind_arg, opts.permanent)
-            .await
-            .context("enrolling the machine (does the token have the enroll scope?)")?;
+        let resp = client.enroll(&opts.token, &name, kind_arg, opts.permanent).await.context(
+            "enrolling the machine (the token must be a user or admin key with the enroll scope)",
+        )?;
         if let Some(at) = resp.expires_at {
             println!("      {}", cctui_proto::api::enroll::expiry_warning("machine", at));
         }

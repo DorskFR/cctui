@@ -85,10 +85,6 @@ pub struct EnrollRequest {
     /// the account is the more specific instruction.
     #[serde(default)]
     pub pool: Option<String>,
-    /// Ask for a key that never expires instead of one that ends with the
-    /// enrolling credential.
-    #[serde(default)]
-    pub permanent: bool,
 }
 
 /// `POST /api/v1/dispatcher/enroll` — user token mints a dispatcher identity.
@@ -105,7 +101,8 @@ pub async fn enroll<S: DispatchCore + crate::hooks::DispatchAccountStore>(
     headers: HeaderMap,
     Json(req): Json<EnrollRequest>,
 ) -> Result<Json<EnrollDispatcherResponse>, AppError> {
-    ctx.requires(Scope::Enroll).map_err(|s| AppError::new(s, "the enroll scope is required"))?;
+    ctx.requires(Scope::Enroll)
+        .map_err(|s| AppError::new(s, crate::targets::enrollment::ENROLL_REQUIRED))?;
     let user_id = ctx.user_id;
 
     let name = req.name.trim();
@@ -141,11 +138,7 @@ pub async fn enroll<S: DispatchCore + crate::hooks::DispatchAccountStore>(
     };
 
     let credential = crate::targets::enrollment::credential_hash(&headers)?;
-    let enroller = crate::targets::enrollment::Enroller {
-        ctx: &ctx,
-        credential: &credential,
-        permanent: req.permanent,
-    };
+    let enroller = crate::targets::enrollment::Enroller { ctx: &ctx, credential: &credential };
     let expires_at = insert_dispatcher(
         state.pool(),
         NewDispatcher {

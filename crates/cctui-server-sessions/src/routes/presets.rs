@@ -58,7 +58,7 @@ pub async fn create<S: SessionsContext>(
     Json(req): Json<LaunchPresetRequest>,
 ) -> ApiResult<(StatusCode, Json<LaunchPreset>)> {
     let preset = writable(&ctx, &req)?;
-    let created = store::create_written(state.pool(), ctx.user_id, &preset, Some(ctx.key_id))
+    let created = store::create_written(state.pool(), ctx.user_id, &preset, Some(&ctx))
         .await
         .map_err(write_error)?;
     Ok((StatusCode::CREATED, Json(created)))
@@ -79,7 +79,7 @@ pub async fn update<S: SessionsContext>(
     Json(req): Json<LaunchPresetRequest>,
 ) -> ApiResult<Json<LaunchPreset>> {
     let preset = writable(&ctx, &req)?;
-    store::update_written(state.pool(), ctx.owner_filter(), id, &preset, Some(ctx.key_id))
+    store::update_written(state.pool(), ctx.owner_filter(), id, &preset, Some(&ctx))
         .await
         .map_err(write_error)?
         .map(Json)

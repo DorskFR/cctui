@@ -8,6 +8,28 @@ use cctui_proto::api::presets::{LaunchPreset, OnStale, Overlap, SpawnTemplate};
 
 use super::{AccountPick, EnvEdit, Target, ValidPreset};
 
+/// The scopes a preset is saved with: the writer's, within its key's stored
+/// grant when the key is one of the owner's; `NULL` with no writer.
+macro_rules! writer_scopes_sql {
+    ($key:literal, $scopes:literal) => {
+        concat!(
+            "CASE WHEN ",
+            $scopes,
+            "::text[] IS NULL THEN NULL ELSE ARRAY(",
+            "SELECT s FROM unnest(",
+            $scopes,
+            "::text[]) s ",
+            "WHERE NOT EXISTS (SELECT 1 FROM auth_keys w WHERE w.id = ",
+            $key,
+            ") ",
+            "OR s IN (SELECT a.scope FROM key_acls a WHERE a.key_id = ",
+            $key,
+            ") ",
+            "ORDER BY s) END"
+        )
+    };
+}
+
 macro_rules! columns {
     () => {
         "id, user_id, name, prompt, machine_id, working_dir, adapter_id, model, \
@@ -346,13 +368,13 @@ pub async fn create(
     create_written(pool, user_id, preset, None).await
 }
 
-/// [`create`], recording `writer`, the key saving it, when it is one of the
-/// owner's keys.
+/// [`create`], recording `writer`, the credential saving it: its key when it is
+/// one of the owner's, and the scopes the preset's runs are held to.
 pub async fn create_written(
     pool: &PgPool,
     user_id: Uuid,
     preset: &ValidPreset,
-    writer: Option<Uuid>,
+    writer: Option<&crate::auth::AuthContext>,
 ) -> Result<LaunchPreset, WriteError> {
     check_refs(pool, user_id, None, preset).await?;
     let env = sealed_env(&preset.env, None, &[])?.unwrap_or_default();
@@ -364,11 +386,12 @@ pub async fn create_written(
            permission_mode, dispatcher_id, profile, external_sources, fresh_secs, on_stale, \
            max_batch, cron, then_preset_id, notify_url, next_fire_at, timezone, enabled, \
            overlap, account_id, pool_id, no_account, env_keys, sealed_env, sealed_prompt, \
-           template, writer_key_id) \
+           template, writer_key_id, writer_scopes) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, \
            $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, \
-           (SELECT id FROM auth_keys WHERE id = $29 AND user_id = $1)) \
-         RETURNING ",
+           (SELECT id FROM auth_keys WHERE id = $29 AND user_id = $1), ",
+        writer_scopes_sql!("$29", "$30"),
+        ") RETURNING ",
         columns!()
     ))
     .bind(user_id)
@@ -399,10 +422,15 @@ pub async fn create_written(
     .bind(env.sealed.as_deref())
     .bind(prompt_seal.as_deref())
     .bind(&template)
-    .bind(writer)
+    .bind(writer.map(|w| w.key_id))
+    .bind(writer.map(writer_scopes))
     .fetch_one(pool)
     .await?;
     Ok(row.into())
+}
+
+fn writer_scopes(writer: &crate::auth::AuthContext) -> Vec<&'static str> {
+    writer.scopes.iter().map(|s| s.as_str()).collect()
 }
 
 #[derive(sqlx::FromRow)]
@@ -431,7 +459,7 @@ pub async fn update_written(
     owner: Option<Uuid>,
     id: Uuid,
     preset: &ValidPreset,
-    writer: Option<Uuid>,
+    writer: Option<&crate::auth::AuthContext>,
 ) -> Result<Option<LaunchPreset>, WriteError> {
     let Some(stored): Option<Stored> = sqlx::query_as(
         "SELECT user_id, sealed_env, env_keys, prompt, sealed_prompt FROM presets \
@@ -471,7 +499,9 @@ pub async fn update_written(
                            ELSE jsonb_set($30::jsonb, '{attachment_names}', \
                                 COALESCE(template -> 'attachment_names', '[]'::jsonb)) END, \
            writer_key_id = (SELECT k.id FROM auth_keys k WHERE k.id = $31 AND k.user_id = $2), \
-           updated_at = now() \
+           writer_scopes = ",
+        writer_scopes_sql!("$31", "$32"),
+        ", updated_at = now() \
          WHERE id = $1 AND user_id = $2 \
          RETURNING ",
         columns!()
@@ -506,7 +536,8 @@ pub async fn update_written(
     .bind(env_sealed.as_deref())
     .bind(prompt_seal.as_deref())
     .bind(template.as_ref())
-    .bind(writer)
+    .bind(writer.map(|w| w.key_id))
+    .bind(writer.map(writer_scopes))
     .fetch_optional(pool)
     .await?;
     Ok(row.map(Into::into))

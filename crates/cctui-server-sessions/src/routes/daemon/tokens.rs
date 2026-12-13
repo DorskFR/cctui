@@ -31,8 +31,7 @@ pub async fn mint_user_token<S: SessionsContext>(
     headers: HeaderMap,
     Json(req): Json<MintTokenRequest>,
 ) -> Result<Json<MintTokenResponse>, AppError> {
-    let human = crate::auth::is_human_credential(state.pool(), &ctx).await?;
-    authorize_token_mint(&ctx, human, user_id)
+    authorize_token_mint(&ctx, ctx.machine_id.is_none(), user_id)
         .map_err(|msg| AppError::new(StatusCode::FORBIDDEN, msg))?;
     let credential = crate::auth::bearer_or_cookie(&headers)
         .map(|token| sha256_hex(&token))
@@ -45,11 +44,12 @@ pub async fn mint_user_token<S: SessionsContext>(
             .ok_or_else(|| {
                 AppError::new(StatusCode::UNAUTHORIZED, "this key is no longer valid")
             })?;
-    authorize_token_mint(&caller, human, user_id)
+    authorize_token_mint(&caller, caller.is_person(), user_id)
         .map_err(|msg| AppError::new(StatusCode::FORBIDDEN, msg))?;
     let ceiling = crate::store::acls::user_ceiling(&mut *tx, user_id).await?;
     let grant = cctui_server_kernel::key_authority::Grant::delegated(
         &caller,
+        user_id,
         &ceiling,
         ceiling.iter().copied(),
         req.expires_at,

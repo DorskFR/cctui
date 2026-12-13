@@ -259,9 +259,6 @@ pub async fn delete_dispatcher<S: DispatchCore>(
     let credential = cctui_server_kernel::auth::bearer_or_cookie(&headers)
         .map(|token| cctui_server_kernel::auth::sha256_hex(&token))
         .ok_or_else(|| refuse(StatusCode::UNAUTHORIZED, "no credential presented"))?;
-    let human = cctui_server_kernel::auth::is_human_credential(state.pool(), &ctx)
-        .await
-        .map_err(|e| db_err(&e))?;
 
     let mut tx = state.pool().begin().await.map_err(|e| db_err(&e))?;
     let owner: Option<Uuid> = sqlx::query_scalar(
@@ -298,10 +295,10 @@ pub async fn delete_dispatcher<S: DispatchCore>(
     } else {
         keys
     };
-    if !keys.iter().all(|key| may_manage(&caller, human, key)) {
+    if !keys.iter().all(|key| may_manage(&caller, key)) {
         return Err(refuse(
             StatusCode::FORBIDDEN,
-            "this key cannot retire a dispatcher with more scopes or a later expiry than its own",
+            "this key cannot retire a dispatcher with more scopes than its own",
         ));
     }
 

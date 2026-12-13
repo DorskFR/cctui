@@ -151,21 +151,22 @@ async fn a_read_only_key_can_revoke_itself() {
 }
 
 #[tokio::test]
-async fn an_expiring_key_cannot_revoke_a_non_expiring_sibling_with_the_same_scopes() {
-    let name = "an_expiring_key_cannot_revoke_a_non_expiring_sibling_with_the_same_scopes";
+async fn an_expiring_key_revokes_a_non_expiring_sibling_with_the_same_scopes() {
+    let name = "an_expiring_key_revokes_a_non_expiring_sibling_with_the_same_scopes";
     let Some((pool, state)) = state(name).await else { return };
     let me = seed_user(&pool, &USER).await;
     let lasting = key(&pool, me, &USER, None).await;
     let brief = key(&pool, me, &USER, Some(Utc::now() + Duration::days(1))).await;
+    let other = key(&pool, me, &USER, Some(Utc::now() + Duration::days(1))).await;
 
     let uri = format!("/users/{me}/keys/{}", lasting.id);
     let (code, body) = call(&state, &brief.token, Method::DELETE, &uri, None).await;
-    assert_eq!(code, StatusCode::FORBIDDEN, "a 1-day key revoked a non-expiring one: {body}");
-    assert!(live(&state, &lasting.token).await, "the non-expiring key is still live");
+    assert_eq!(code, StatusCode::NO_CONTENT, "expiry is no condition: {body}");
+    assert!(!live(&state, &lasting.token).await);
 
-    let uri = format!("/users/{me}/keys/{}", brief.id);
-    let (code, body) = call(&state, &lasting.token, Method::DELETE, &uri, None).await;
-    assert_eq!(code, StatusCode::NO_CONTENT, "the longer-lived key may revoke it: {body}");
+    let uri = format!("/users/{me}/keys/{}", other.id);
+    let (code, body) = call(&state, &brief.token, Method::DELETE, &uri, None).await;
+    assert_eq!(code, StatusCode::NO_CONTENT, "{body}");
     cleanup(&pool, &[me]).await;
 }
 
@@ -184,40 +185,37 @@ fn minted_token(body: &Value) -> String {
 }
 
 #[tokio::test]
-async fn a_key_minted_without_an_expiry_inherits_its_issuers() {
-    let name = "a_key_minted_without_an_expiry_inherits_its_issuers";
+async fn a_key_minted_without_an_expiry_never_expires_whatever_its_issuer() {
+    let name = "a_key_minted_without_an_expiry_never_expires_whatever_its_issuer";
     let Some((pool, state)) = state(name).await else { return };
     let me = seed_user(&pool, &USER).await;
     let issuer = key(&pool, me, &USER, Some(Utc::now() + Duration::days(1))).await;
-    let ceiling = expiry_of(&pool, &issuer.token).await.unwrap();
 
     for (uri, body) in mint_routes(me, None) {
         let (code, minted) = call(&state, &issuer.token, Method::POST, &uri, Some(body)).await;
         assert_eq!(code, StatusCode::OK, "{uri}: {minted}");
         let stored = expiry_of(&pool, &minted_token(&minted)).await;
-        assert!(
-            stored.is_some_and(|at| at <= ceiling),
-            "{uri}: a 1-day key minted a key expiring at {stored:?}, past {ceiling}"
-        );
+        assert_eq!(stored, None, "{uri}: a 1-day key minted a key expiring at {stored:?}");
         assert_eq!(returned_expiry(&minted), stored, "{uri}: the effective expiry is returned");
     }
     cleanup(&pool, &[me]).await;
 }
 
 #[tokio::test]
-async fn a_later_expiry_is_clamped_to_the_issuers() {
-    let name = "a_later_expiry_is_clamped_to_the_issuers";
+async fn a_later_expiry_is_kept_past_the_issuers() {
+    let name = "a_later_expiry_is_kept_past_the_issuers";
     let Some((pool, state)) = state(name).await else { return };
     let me = seed_user(&pool, &USER).await;
     let issuer = key(&pool, me, &USER, Some(Utc::now() + Duration::days(1))).await;
-    let ceiling = expiry_of(&pool, &issuer.token).await.unwrap();
+    let wanted = Utc::now() + Duration::days(365);
 
-    for (uri, body) in mint_routes(me, Some(Utc::now() + Duration::days(365))) {
+    for (uri, body) in mint_routes(me, Some(wanted)) {
         let (code, minted) = call(&state, &issuer.token, Method::POST, &uri, Some(body)).await;
         assert_eq!(code, StatusCode::OK, "{uri}: {minted}");
-        let stored = expiry_of(&pool, &minted_token(&minted)).await;
-        assert_eq!(stored, Some(ceiling), "{uri}: a year-long request is clamped to the issuer");
-        assert_eq!(returned_expiry(&minted), stored, "{uri}: the effective expiry is returned");
+        let stored = expiry_of(&pool, &minted_token(&minted)).await.expect("an expiry");
+        assert!((stored - wanted).num_seconds().abs() < 1, "{uri}: {stored} != {wanted}");
+        let returned = returned_expiry(&minted).expect("the expiry is returned");
+        assert!((returned - stored).num_milliseconds().abs() < 1, "{uri}: {returned} != {stored}");
     }
     cleanup(&pool, &[me]).await;
 }
@@ -316,15 +314,16 @@ async fn an_admin_key_acl_edit_stays_within_the_owners_ceiling() {
 }
 
 #[tokio::test]
-async fn a_device_login_never_outlives_the_key_that_approved_it() {
+async fn a_device_login_lasts_thirty_days_past_a_shorter_lived_approver() {
     use cctui_proto::api::device_auth::DeviceAuthPollRequest;
-    use cctui_server_accounts::routes::device_auth::{PeerAddr, generate_user_code, poll};
+    use cctui_server_accounts::routes::device_auth::{
+        DEVICE_KEY_DAYS, PeerAddr, generate_user_code, poll,
+    };
 
-    let name = "a_device_login_never_outlives_the_key_that_approved_it";
+    let name = "a_device_login_lasts_thirty_days_past_a_shorter_lived_approver";
     let Some((pool, state)) = state(name).await else { return };
     let me = seed_user(&pool, &USER).await;
-    let approver = key(&pool, me, &USER, Some(Utc::now() + Duration::days(1))).await;
-    let ceiling = expiry_of(&pool, &approver.token).await.unwrap();
+    let approver = key(&pool, me, &[Scope::Read], Some(Utc::now() + Duration::days(1))).await;
 
     let device_code = mint_secret();
     let user_code = generate_user_code();
@@ -341,20 +340,22 @@ async fn a_device_login_never_outlives_the_key_that_approved_it() {
     let uri = format!("/auth/device/{user_code}/decision");
     let decision = Some(json!({ "approve": true }));
     let (code, out) = call(&state, &approver.token, Method::POST, &uri, decision).await;
-    if code == StatusCode::FORBIDDEN {
-        cleanup(&pool, &[me]).await;
-        return;
-    }
-    assert_eq!(code, StatusCode::NO_CONTENT, "{out}");
+    assert_eq!(code, StatusCode::NO_CONTENT, "a narrowed 1-day key approves: {out}");
+    let approved_at: DateTime<Utc> =
+        sqlx::query_scalar("SELECT approved_at FROM device_auth_requests WHERE user_code = $1")
+            .bind(&user_code)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
 
     let request = DeviceAuthPollRequest { device_code };
     let Json(polled) =
         poll(State(state.clone()), PeerAddr(None), HeaderMap::new(), Json(request)).await.unwrap();
     let token = polled.token.expect("the approved device gets its key");
-    let stored = expiry_of(&pool, &token).await;
-    assert!(
-        stored.is_some_and(|at| at <= ceiling),
-        "a 1-day key approved a device key expiring at {stored:?}, past {ceiling}"
+    assert_eq!(
+        expiry_of(&pool, &token).await,
+        Some(approved_at + Duration::days(DEVICE_KEY_DAYS)),
+        "the device key is not cut to its approver's day"
     );
     cleanup(&pool, &[me]).await;
 }

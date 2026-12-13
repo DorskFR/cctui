@@ -14,6 +14,9 @@ pub const PRESET_GONE: &str = "the lane's preset no longer exists";
 pub const MACHINE_GONE: &str = "the preset's machine no longer exists or was revoked";
 pub const DISPATCHER_GONE: &str = "the preset's dispatcher no longer exists or was revoked";
 pub const UNDELIVERED: &str = "an earlier attempt of this batch never reached the daemon";
+pub const WRITER_GONE: &str =
+    "the key that saved this preset no longer exists; save the preset again to run it";
+pub const NO_SPAWN: &str = "this preset's scopes do not include spawn";
 const LABELLED_SOURCES: &[&str] = &["schedule", "webhook"];
 const RUN_LABEL_COLOR: &str = "210";
 const MAX_BATCH_FILE_BYTES: usize = 1024 * 1024;
@@ -43,6 +46,7 @@ pub struct Preset {
     pub sealed_prompt: Option<String>,
     pub template: sqlx::types::Json<cctui_proto::api::presets::SpawnTemplate>,
     pub writer_key_id: Option<Uuid>,
+    pub writer_scopes: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
@@ -205,7 +209,7 @@ const FROM_SESSION_SQL: &str = concat!(
                 'followup' AS on_stale, NULL::text AS notify_url, \
                 m.id IS NOT NULL AS machine_live, NULL::text AS dispatcher_name, \
                 NULL::text AS sealed_env, NULL::text AS sealed_prompt, '{}'::jsonb AS template, \
-                NULL::uuid AS writer_key_id, ",
+                NULL::uuid AS writer_key_id, NULL::text[] AS writer_scopes, ",
     crate::followup::launched_model_sql!(),
     " AS launched_model \
      FROM sessions s \
@@ -251,6 +255,52 @@ pub async fn follow_up_orphan<S: SessionsContext>(
     spawn(state, lane, &target, &plan, events, Vec::new()).await.map(Some)
 }
 
+/// The owner a run of `preset` acts as, within the scopes it was saved with.
+///
+/// A preset saved before those were recorded takes them from its recorded
+/// writer's grant, and is refused once that key is gone; one with no recorded
+/// writer runs within the owner's ceiling.
+pub async fn run_as(
+    pool: &PgPool,
+    preset: &Preset,
+) -> sqlx::Result<Result<crate::auth::AuthContext, &'static str>> {
+    let mut ctx = super::queued::acting_as(pool, preset.user_id).await?;
+    let saved = match (&preset.writer_scopes, preset.writer_key_id, preset.id) {
+        (Some(saved), ..) => Some(saved.clone()),
+        (None, Some(writer), Some(id)) => match backfill(pool, id, preset.user_id, writer).await? {
+            Some(saved) => Some(saved),
+            None => return Ok(Err(WRITER_GONE)),
+        },
+        _ => None,
+    };
+    if let Some(saved) = saved {
+        ctx.scopes.retain(|scope| saved.iter().any(|s| s == scope.as_str()));
+    }
+    Ok(Ok(ctx))
+}
+
+async fn backfill(
+    pool: &PgPool,
+    preset_id: Uuid,
+    owner: Uuid,
+    writer: Uuid,
+) -> sqlx::Result<Option<Vec<String>>> {
+    let Some(granted) = crate::auth::granted_scopes(pool, owner, writer).await? else {
+        return Ok(None);
+    };
+    let mut granted: Vec<String> = granted.iter().map(|s| s.as_str().to_owned()).collect();
+    granted.sort_unstable();
+    let stored: Option<Vec<String>> = sqlx::query_scalar(
+        "UPDATE presets SET writer_scopes = COALESCE(writer_scopes, $2) \
+         WHERE id = $1 RETURNING writer_scopes",
+    )
+    .bind(preset_id)
+    .bind(&granted)
+    .fetch_optional(pool)
+    .await?;
+    Ok(Some(stored.unwrap_or(granted)))
+}
+
 pub async fn load(pool: &PgPool, preset_id: Uuid) -> sqlx::Result<Option<Preset>> {
     sqlx::query_as(
         "SELECT p.id, p.user_id, p.name, p.prompt, p.machine_id, p.working_dir, \
@@ -258,7 +308,7 @@ pub async fn load(pool: &PgPool, preset_id: Uuid) -> sqlx::Result<Option<Preset>
                 p.model, p.permission_mode, a.name AS account_name, ap.name AS pool_name, \
                 p.no_account, p.profile, p.fresh_secs, p.on_stale, p.notify_url, \
                 m.id IS NOT NULL AS machine_live, d.name AS dispatcher_name, p.sealed_env, \
-                p.sealed_prompt, p.template, p.writer_key_id \
+                p.sealed_prompt, p.template, p.writer_key_id, p.writer_scopes \
          FROM presets p \
          LEFT JOIN accounts a ON a.id = p.account_id \
          LEFT JOIN account_pools ap ON ap.id = p.pool_id \
@@ -627,8 +677,9 @@ async fn spawn<S: SessionsContext>(
     let (batch_files, batch_raw) = uploads(files_in);
     files.extend(batch_files);
     raw_files.extend(batch_raw);
-    let ctx = match super::queued::acting_as(state.pool(), preset.user_id).await {
-        Ok(ctx) => ctx,
+    let ctx = match run_as(state.pool(), preset).await {
+        Ok(Ok(ctx)) => ctx,
+        Ok(Err(reason)) => return Ok(Outcome::Dead(reason.to_owned())),
         Err(e) => return Ok(Outcome::Retry(e.to_string())),
     };
     let op = match begin_followup(state.pool(), preset, plan, batch_id, &ask).await? {
@@ -736,8 +787,9 @@ async fn dispatch<S: SessionsContext>(
         Ok(text) => text,
         Err(reason) => return Outcome::Dead(reason.to_owned()),
     };
-    let ctx = match super::queued::acting_as(state.pool(), preset.user_id).await {
-        Ok(ctx) => ctx,
+    let ctx = match run_as(state.pool(), preset).await {
+        Ok(Ok(ctx)) => ctx,
+        Ok(Err(reason)) => return Outcome::Dead(reason.to_owned()),
         Err(e) => return Outcome::Retry(e.to_string()),
     };
     let env = match run_env(preset, crate::crypto::vault_key) {
@@ -745,7 +797,7 @@ async fn dispatch<S: SessionsContext>(
         Err(reason) => return Outcome::Dead(reason.to_owned()),
     };
     let req = dispatch_request(preset, dispatcher, batch_id, &instruction(preset, &text), &env);
-    match state.execute_preset_dispatch(&ctx, preset.writer_key_id, req).await {
+    match state.execute_preset_dispatch(&ctx, req).await {
         Ok((_, Json(done))) => {
             Outcome::Delivered { session_id: done.session_id, delivered_as: "dispatch" }
         }
@@ -779,7 +831,13 @@ pub async fn deliver<S: SessionsContext>(
     let files = payload_files(state.pool(), batch_id).await?;
     let planned = plan(preset.fresh_secs, on_stale, current.as_ref(), parent_override(events));
     match with_files(planned, on_stale, !files.is_empty()) {
-        Plan::Reply(session_id) => Ok(super::deliver::reply(state, &session_id, events).await),
+        Plan::Reply(session_id) => match run_as(state.pool(), &preset).await? {
+            Ok(ctx) if ctx.has(crate::auth::Scope::Spawn) => {
+                Ok(super::deliver::reply(state, &session_id, events).await)
+            }
+            Ok(_) => Ok(Outcome::Dead(NO_SPAWN.to_owned())),
+            Err(reason) => Ok(Outcome::Dead(reason.to_owned())),
+        },
         plan => spawn(state, lane, &preset, &plan, events, files).await,
     }
 }

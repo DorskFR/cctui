@@ -153,71 +153,17 @@ async fn ensure_dispatch_machine(
 pub enum Credential<'a> {
     /// The hash of the secret the caller presented, re-read under lock at mint.
     Presented(&'a str),
-    /// The server acting on a user's behalf from that user's current ceiling.
+    /// The server acting on a user's behalf, within the acting scopes and that
+    /// user's current ceiling.
     Server,
-    /// A preset's run, within the key that last wrote the preset: `None` when
-    /// no writer was recorded.
-    Preset { writer_key_id: Option<uuid::Uuid> },
-}
-
-/// Whether a preset still runs once the key that last saved it has ended.
-///
-/// Also decides presets with no recorded writer. Such a run dispatches within
-/// the writer's recorded grant and the owner's ceiling, with worker keys bound
-/// to no writer. `false` refuses those runs until a live key saves the preset.
-#[must_use]
-pub const fn preset_runs_after_its_writer_key_ends() -> bool {
-    true
 }
 
 fn refused(status: StatusCode, error: &str) -> (StatusCode, Json<ApiError>) {
     (status, Json(ApiError { error: error.into() }))
 }
 
-/// A preset run's issuer: its writer key as it stands now, else (when
-/// [`preset_runs_after_its_writer_key_ends`]) the owner within that key's grant.
-async fn preset_issuer(
-    tx: &mut sqlx::PgConnection,
-    acting: &AuthContext,
-    writer_key_id: Option<uuid::Uuid>,
-) -> DispatchResult<(DispatchIssuer, Option<uuid::Uuid>)> {
-    let writer: Option<String> = match writer_key_id {
-        Some(id) => {
-            sqlx::query_scalar("SELECT key_hash FROM auth_keys WHERE id = $1 AND user_id = $2")
-                .bind(id)
-                .bind(acting.user_id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|e| mint_failed(&e))?
-        }
-        None => None,
-    };
-    if let (Some(id), Some(hash)) = (writer_key_id, writer.as_deref()) {
-        let as_writer = AuthContext { key_id: id, ..acting.clone() };
-        let locked =
-            cctui_server_kernel::key_authority::lock_caller(tx, &as_writer, hash, acting.user_id)
-                .await
-                .map_err(|e| mint_failed(&e))?;
-        if let Some(writer) = locked {
-            return Ok((DispatchIssuer::Caller(writer), Some(id)));
-        }
-    }
-    if !preset_runs_after_its_writer_key_ends() {
-        return Err(refused(
-            StatusCode::FORBIDDEN,
-            "the key that saved this preset no longer works; save it again to run it",
-        ));
-    }
-    let mut within = acting.clone();
-    if let (Some(id), Some(_)) = (writer_key_id, writer) {
-        let grant = cctui_server_kernel::store::acls::key_grant(&mut *tx, id)
-            .await
-            .map_err(|e| mint_failed(&e))?;
-        within.scopes.retain(|scope| grant.contains(scope));
-    }
-    let server = ServerIssuer::lock(tx, &within).await.map_err(|e| mint_failed(&e))?;
-    Ok((DispatchIssuer::Server(server), None))
-}
+const UNMANAGED_ISSUER: &str = "this credential predates managed keys and cannot issue a \
+     worker; enroll the machine again or dispatch with a current key";
 
 struct WorkerKey<'a> {
     machine_id: uuid::Uuid,
@@ -235,7 +181,7 @@ fn mint_failed(e: &sqlx::Error) -> (StatusCode, Json<ApiError>) {
 }
 
 /// The caller as it stands now, locked until `tx` ends, and its `auth_keys` row:
-/// `None` for the server and for a legacy credential.
+/// `None` for the server. A presented credential without one issues nothing.
 async fn standing_issuer(
     tx: &mut sqlx::PgConnection,
     issuer: &AuthContext,
@@ -259,13 +205,13 @@ async fn standing_issuer(
                     .fetch_optional(&mut *tx)
                     .await
                     .map_err(|e| mint_failed(&e))?;
-            (DispatchIssuer::Caller(standing), key_id)
+            let key_id = key_id.ok_or_else(|| refused(StatusCode::FORBIDDEN, UNMANAGED_ISSUER))?;
+            (DispatchIssuer::Caller(standing), Some(key_id))
         }
         Credential::Server => {
             let server = ServerIssuer::lock(tx, issuer).await.map_err(|e| mint_failed(&e))?;
             (DispatchIssuer::Server(server), None)
         }
-        Credential::Preset { writer_key_id } => preset_issuer(tx, issuer, writer_key_id).await?,
     };
     if !issuer.has(Scope::Dispatch) {
         return Err((
@@ -314,6 +260,16 @@ async fn mint_ephemeral_dispatch_key(
     let ceiling = cctui_server_kernel::store::acls::user_ceiling(&mut *tx, user_id)
         .await
         .map_err(|e| mint_failed(&e))?;
+    let runner_expires_at = match worker.dispatcher_id {
+        Some(id) => runner_expiry(&mut tx, id).await.map_err(|e| mint_failed(&e))?,
+        None => None,
+    };
+    let grant = cctui_server_kernel::key_authority::Grant::ephemeral_dispatch(
+        &issuer,
+        runner_expires_at,
+        &ceiling,
+        deadline,
+    );
     let preview = cctui_server_kernel::auth::token_preview(&token);
     let label = format!("dispatch session {}", worker.session_id);
     let key_id = cctui_server_kernel::auth::register_key(
@@ -329,7 +285,7 @@ async fn mint_ephemeral_dispatch_key(
             session_id: Some(worker.session_id),
             passkey_id: None,
         },
-        cctui_server_kernel::key_authority::Grant::ephemeral_dispatch(&issuer, &ceiling, deadline),
+        grant,
     )
     .await
     .map_err(|e| mint_failed(&e))?;
@@ -347,6 +303,20 @@ async fn mint_ephemeral_dispatch_key(
     tracing::info!(%user_id, machine_id = %worker.machine_id, session_id = %worker.session_id,
         "minted ephemeral dispatch key");
     Ok(token)
+}
+
+/// When the key of the enrolled dispatcher running a worker expires.
+async fn runner_expiry(
+    tx: &mut sqlx::PgConnection,
+    dispatcher_id: uuid::Uuid,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT min(k.expires_at) FROM dispatchers d \
+         JOIN auth_keys k ON k.key_hash = d.key_hash WHERE d.id = $1",
+    )
+    .bind(dispatcher_id)
+    .fetch_one(&mut *tx)
+    .await
 }
 
 /// Choose the provider family for a pool election.

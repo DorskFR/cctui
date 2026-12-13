@@ -53,7 +53,7 @@ impl KeyKind {
             _ if dispatcher || kind == "dispatcher" => Self::Dispatcher,
             "plugin" => Self::Plugin(plugin_of_label(label).unwrap_or_default().to_owned()),
             _ if machine || kind == "machine" => Self::Machine,
-            _ => Self::Human,
+            _ => plugin_of_label(label).map_or(Self::Human, |id| Self::Plugin(id.to_owned())),
         }
     }
 }
@@ -971,6 +971,7 @@ impl AuthConfig {
     /// Resolve a token hash against the unified `auth_keys` table, gating on the owning user
     /// being live (revoked/disabled cascades), the key itself being live (not
     /// revoked/expired), and a worker key's dispatcher still authenticating.
+    /// A worker key ends no later than its issuer's key and its dispatcher's key.
     ///
     /// Scopes = `key_acls` ∩ `user_acls`, narrowed to [`worker_key_scopes`] for a
     /// session-bound worker key.
@@ -992,9 +993,14 @@ impl AuthConfig {
             "SELECT k.id, k.user_id, k.machine_id, k.issuer_key_id, \
              CASE WHEN k.kind = 'ephemeral' THEN k.session_id END AS bound, \
              k.kind, k.label, k.dispatcher_id IS NOT NULL AS dispatcher, \
-             EXTRACT(EPOCH FROM k.expires_at - now())::float8 AS expires_in, k.expires_at \
+             EXTRACT(EPOCH FROM e.ends - now())::float8 AS expires_in, e.ends AS expires_at \
              FROM auth_keys k \
              JOIN users u ON u.id = k.user_id \
+             CROSS JOIN LATERAL (SELECT LEAST(k.expires_at, \
+                 (SELECT ik.expires_at FROM auth_keys ik WHERE ik.id = k.issuer_key_id), \
+                 (SELECT min(dk.expires_at) FROM dispatchers d \
+                  JOIN auth_keys dk ON dk.key_hash = d.key_hash \
+                  WHERE d.id = k.worker_dispatcher_id)) AS ends) e \
              WHERE k.key_hash = $1 AND ",
             crate::live_key_sql!(),
         ))
@@ -1128,14 +1134,58 @@ impl AuthConfig {
 
 /// The scopes a credential of `kind` may hold.
 ///
-/// `admin` is for people only: a machine, dispatcher, worker or plugin key
-/// never carries it, even when its owner does.
+/// `admin` and `enroll` are for people only: a machine, dispatcher, worker or
+/// plugin key never carries them, even when its owner does. A plugin key only
+/// reads.
 #[must_use]
 pub fn credential_ceiling(kind: &KeyKind, mut scopes: BTreeSet<Scope>) -> BTreeSet<Scope> {
-    if !kind.is_human() {
-        scopes.remove(&Scope::Admin);
+    match kind {
+        KeyKind::Human => scopes,
+        KeyKind::Plugin(_) => worker_key_scopes(&scopes),
+        KeyKind::Machine | KeyKind::Dispatcher | KeyKind::Worker => {
+            scopes.remove(&Scope::Admin);
+            scopes.remove(&Scope::Enroll);
+            scopes
+        }
     }
-    scopes
+}
+
+/// What `user_id`'s key `key_id` was granted, narrowed by its kind and issuer
+/// as authentication narrows it, whether or not it still authenticates; `None`
+/// once its row is gone.
+pub async fn granted_scopes(
+    pool: &PgPool,
+    user_id: Uuid,
+    key_id: Uuid,
+) -> Result<Option<BTreeSet<Scope>>, sqlx::Error> {
+    #[derive(sqlx::FromRow)]
+    struct Granted {
+        kind: String,
+        label: Option<String>,
+        machine: bool,
+        dispatcher: bool,
+        issuer: Option<Uuid>,
+    }
+    let row: Option<Granted> = sqlx::query_as(
+        "SELECT kind, label, machine_id IS NOT NULL AS machine, \
+         dispatcher_id IS NOT NULL AS dispatcher, issuer_key_id AS issuer \
+         FROM auth_keys WHERE id = $1 AND user_id = $2",
+    )
+    .bind(key_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some(Granted { kind, label, machine, dispatcher, issuer }) = row else { return Ok(None) };
+    let kind = KeyKind::classify(&kind, label.as_deref(), machine, dispatcher);
+    let mut scopes = credential_ceiling(&kind, crate::store::acls::key_grant(pool, key_id).await?);
+    if let Some(issuer) = issuer {
+        let issuer = crate::store::acls::key_grant(pool, issuer).await?;
+        scopes.retain(|scope| issuer.contains(scope));
+    }
+    if kind == KeyKind::Worker {
+        scopes = worker_key_scopes(&scopes);
+    }
+    Ok(Some(scopes))
 }
 
 /// SQL true when the `auth_keys k` row joined to its owner `users u` still

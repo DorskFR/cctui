@@ -45,7 +45,7 @@ pub async fn me<S: IdentityContext>(
         })?
         .map(|(n,)| n);
 
-    let (sign_in, full_scopes) = provisioning(state.pool(), &ctx, &headers).await.map_err(|e| {
+    let (sign_in, full_scopes) = standing(state.pool(), &ctx, &headers).await.map_err(|e| {
         tracing::error!("db error: {e}");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
@@ -57,29 +57,30 @@ pub async fn me<S: IdentityContext>(
         machine_id: ctx.machine_id,
         scopes: ctx.scopes.iter().map(std::string::ToString::to_string).collect(),
         token_preview: preview,
-        can_provision: sign_in && full_scopes && ctx.has(cctui_server_kernel::auth::Scope::Enroll),
+        can_provision: sign_in && ctx.has(cctui_server_kernel::auth::Scope::Enroll),
         sign_in,
         full_scopes,
         key_expires_at: ctx.expires_at,
     }))
 }
 
-/// Whether the presented credential is a sign-in, and whether it holds every
-/// scope of its account: the two conditions a permanent enrollment needs.
-async fn provisioning(
+/// Whether the presented credential is a person's, and whether it is a
+/// person's holding every scope of its account.
+async fn standing(
     pool: &sqlx::PgPool,
     ctx: &AuthContext,
     headers: &HeaderMap,
 ) -> Result<(bool, bool), sqlx::Error> {
-    use cctui_server_kernel::key_authority::Provisioner;
-    let mut conn = pool.acquire().await?;
-    let ceiling = cctui_server_kernel::store::acls::user_ceiling(&mut *conn, ctx.user_id).await?;
-    let full_scopes = Provisioner::holds_ceiling(ctx, &ceiling);
     let Some(token) = cctui_server_kernel::auth::bearer_or_cookie(headers) else {
-        return Ok((false, full_scopes));
+        return Ok((false, false));
     };
     let hash = cctui_server_kernel::auth::sha256_hex(&token);
-    Ok((Provisioner::is_sign_in(&mut conn, ctx, &hash).await?, full_scopes))
+    let mut conn = pool.acquire().await?;
+    let person = ctx.machine_id.is_none()
+        && cctui_server_kernel::key_authority::is_person_credential(&mut conn, ctx.user_id, &hash)
+            .await?;
+    let ceiling = cctui_server_kernel::store::acls::user_ceiling(&mut *conn, ctx.user_id).await?;
+    Ok((person, person && ceiling.is_subset(&ctx.scopes)))
 }
 
 /// `DELETE /api/v1/me/key` — revoke the credential the caller is holding, so

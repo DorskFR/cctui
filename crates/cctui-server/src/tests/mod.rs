@@ -6,9 +6,12 @@ mod enroll_authority;
 mod extras_tests;
 mod key_authority;
 mod key_management_tx;
+mod key_model_rules;
 mod login_key_kinds;
+mod non_person_issuance;
 #[path = "notify/mod.rs"]
 mod notify_tests;
+mod preset_writer_scopes;
 mod provisioning;
 mod self_mint;
 #[path = "sessions/mod.rs"]

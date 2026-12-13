@@ -16,7 +16,7 @@ use cctui_server_kernel::auth::{
 };
 use cctui_server_kernel::error::AppError;
 use cctui_server_kernel::key_authority::{
-    self, Grant, Locked, LockedCaller, ManagedKey, Provisioner, ends_within,
+    self, Grant, Locked, LockedCaller, ManagedKey, Provisioner, may_issue,
 };
 
 pub use cctui_proto::api::admin::{
@@ -267,11 +267,15 @@ pub async fn revoke_machine<S: IdentityContext>(
     human_admin(state.pool(), &ctx).await?;
     let owner = machine_owner(state.pool(), id).await?;
     let mut tx = state.pool().begin().await?;
-    admin_caller(&mut tx, &ctx, &headers, owner).await?;
+    let caller = admin_caller(&mut tx, &ctx, &headers, owner).await?;
     let machine = key_authority::lock_machine(&mut tx, id).await?.filter(|m| !m.revoked);
     let Some(machine) = machine else {
         return Err(AppError::new(StatusCode::NOT_FOUND, "machine not found"));
     };
+    let held = machine_scopes(&mut tx, owner, &machine).await?;
+    if !may_issue(&caller, owner, &held) {
+        return Err(AppError::new(StatusCode::FORBIDDEN, WIDER));
+    }
     sqlx::query("UPDATE machines SET revoked_at = now() WHERE id = $1")
         .bind(id)
         .execute(&mut *tx)
@@ -463,17 +467,19 @@ pub async fn list_user_tokens<S: IdentityContext>(
     Ok(Json(rows))
 }
 
-/// Relabel a token. `None`/blank clears the label.
+/// Relabel a token (its owner or an admin). `None`/blank clears the label.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "relabel_user_token", user_id = %ctx.user_id, target_user_id = %user_id, token_id = %token_id))]
 pub async fn relabel_user_token<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
     Path((user_id, token_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
     Json(req): Json<RelabelTokenRequest>,
 ) -> Result<StatusCode, AppError> {
-    human_admin(state.pool(), &ctx).await?;
+    self_or_admin(&ctx, user_id)?;
     let trimmed = req.label.as_ref().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let mut tx = state.pool().begin().await?;
+    may_manage_token(&mut tx, &ctx, &headers, key_authority::may_edit, user_id, token_id).await?;
     match key_authority::relabel_token(&mut tx, user_id, token_id, trimmed.as_deref()).await? {
         key_authority::Relabel::Done => tx.commit().await?,
         key_authority::Relabel::Missing => {
@@ -518,7 +524,7 @@ pub async fn revoke_user_token<S: IdentityContext>(
 ) -> Result<StatusCode, AppError> {
     human_admin(state.pool(), &ctx).await?;
     let mut tx = state.pool().begin().await?;
-    admin_caller(&mut tx, &ctx, &headers, user_id).await?;
+    may_manage_token(&mut tx, &ctx, &headers, key_authority::may_manage, user_id, token_id).await?;
     let hash = user_token_hash(&mut *tx, user_id, token_id).await?;
     key_authority::retire_hash(&mut tx, &hash).await?;
     tx.commit().await?;
@@ -543,7 +549,7 @@ pub async fn delete_user_token<S: IdentityContext>(
 ) -> Result<StatusCode, AppError> {
     human_admin(state.pool(), &ctx).await?;
     let mut tx = state.pool().begin().await?;
-    admin_caller(&mut tx, &ctx, &headers, user_id).await?;
+    may_manage_token(&mut tx, &ctx, &headers, key_authority::may_manage, user_id, token_id).await?;
     let hash = user_token_hash(&mut *tx, user_id, token_id).await?;
     key_authority::delete_token(&mut tx, user_id, token_id, &hash).await?;
     tx.commit().await?;
@@ -555,9 +561,10 @@ pub async fn delete_user_token<S: IdentityContext>(
 /// Rotate a machine's key (admin only).
 ///
 /// `POST /admin/machines/{id}/rotate` issues a fresh key and retires the old
-/// one in one transaction. A live key's lifetime carries over; a key outliving
-/// the caller, or the renewal of an expired or pre-`auth_keys` one (permanent),
-/// needs a sign-in holding its whole ceiling.
+/// one in one transaction, refused before anything is retired unless the
+/// caller holds every scope the replacement would. A live key's scopes and
+/// lifetime carry over; an expired one renews as permanent with what the key
+/// the machine points at held.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "rotate_machine", user_id = %ctx.user_id, machine_id = %id))]
 pub async fn rotate_machine<S: IdentityContext>(
     State(state): State<S>,
@@ -582,13 +589,16 @@ pub async fn rotate_machine<S: IdentityContext>(
         ));
     }
     let mut tx = state.pool().begin().await?;
-    let (caller, proof) = provisioner(&mut tx, &ctx, &headers, owner).await?;
+    let caller = admin_caller(&mut tx, &ctx, &headers, owner).await?;
     let machine = key_authority::lock_machine(&mut tx, id).await?.filter(|m| !m.revoked);
     let Some(machine) = machine else {
         return Err(AppError::new(StatusCode::NOT_FOUND, "machine not found"));
     };
-    let expires_at = rotation_lifetime(&caller, proof.is_some(), &machine.keys)?;
-    let scopes = rotation_scopes(&mut tx, owner, &machine.keys).await?;
+    let grant = rotation_grant(&mut tx, owner, &machine).await?;
+    if !may_issue(&caller, owner, grant.scopes()) {
+        return Err(AppError::new(StatusCode::FORBIDDEN, WIDER));
+    }
+    let expires_at = grant.expires_at();
     let key_ids: Vec<Uuid> = machine.keys.iter().map(|k| k.id).collect();
     let issued_workers = key_authority::issued_live_workers(&mut *tx, &key_ids).await?;
 
@@ -610,7 +620,7 @@ pub async fn rotate_machine<S: IdentityContext>(
             session_id: None,
             passkey_id: None,
         },
-        Grant::machine_rotation(scopes, expires_at),
+        grant,
     )
     .await?;
     tx.commit().await?;
@@ -622,32 +632,39 @@ pub async fn rotate_machine<S: IdentityContext>(
     Ok(Json(RotateResponse { id, key: token }))
 }
 
-/// The replacement key's expiry, from the machine's locked keys: a live key's
-/// own, else a renewal bounded by `caller`.
-fn rotation_lifetime(
-    caller: &AuthContext,
-    provisioner: bool,
-    keys: &[key_authority::MachineKey],
-) -> Result<Option<DateTime<Utc>>, AppError> {
-    let live: Vec<Option<DateTime<Utc>>> =
-        keys.iter().filter(|k| k.live).map(|k| k.expires_at).collect();
-    if live.is_empty() {
-        return if provisioner {
-            Ok(None)
-        } else {
-            Err(AppError::new(
-                StatusCode::CONFLICT,
-                "this machine's key has expired: re-enroll the machine, or renew it from a \
-                 sign-in holding your whole ceiling",
-            ))
-        };
-    }
-    let kept = if live.contains(&None) { None } else { live.into_iter().max().flatten() };
-    if provisioner || (kept.is_some() && ends_within(kept, caller.expires_at)) {
-        Ok(kept)
+const REENROLL: &str = "every key of this machine was revoked: re-enroll it";
+const AMBIGUOUS: &str = "this machine's expired keys do not include the one it points at: \
+     re-enroll it";
+
+/// The replacement key, from the machine's locked keys within the owner's
+/// current ceiling: the live keys' scopes and latest expiry; else, all of them
+/// expired, the scopes of the one `machines.key_hash` names, permanently; the
+/// whole ceiling only for a machine enrolled before `auth_keys`.
+async fn rotation_grant(
+    tx: &mut sqlx::PgConnection,
+    owner: Uuid,
+    machine: &key_authority::LockedMachine,
+) -> Result<Grant, AppError> {
+    let ceiling = cctui_server_kernel::store::acls::user_ceiling(&mut *tx, owner).await?;
+    let live: Vec<&key_authority::MachineKey> = machine.keys.iter().filter(|k| k.live).collect();
+    let (keys, expires_at) = if !live.is_empty() {
+        let lasting = live.iter().any(|k| k.expires_at.is_none());
+        let latest = live.iter().filter_map(|k| k.expires_at).max();
+        (live, if lasting { None } else { latest })
+    } else if let Some(current) = machine.keys.iter().find(|k| k.key_hash == machine.key_hash) {
+        (vec![current], None)
+    } else if !machine.keys.is_empty() {
+        return Err(AppError::new(StatusCode::CONFLICT, AMBIGUOUS));
+    } else if machine.keyed {
+        return Err(AppError::new(StatusCode::CONFLICT, REENROLL));
     } else {
-        Err(AppError::new(StatusCode::FORBIDDEN, OUTLIVES))
+        return Ok(Grant::machine_rotation(ceiling, None));
+    };
+    let mut held = std::collections::BTreeSet::new();
+    for key in keys {
+        held.extend(cctui_server_kernel::store::acls::key_grant(&mut *tx, key.id).await?);
     }
+    Ok(Grant::machine_rotation(held.intersection(&ceiling).copied().collect(), expires_at))
 }
 
 /// Drop a machine's retired hashes from the auth cache; everything when its
@@ -667,20 +684,19 @@ fn purge_machine(
     }
 }
 
-/// The replacement key's scopes: what the machine's keys held, within the
-/// owner's current ceiling; the whole ceiling for a machine that predates
-/// `auth_keys`.
-async fn rotation_scopes(
+/// What a machine's unrevoked keys hold within the owner's current ceiling; a
+/// machine enrolled before `auth_keys` holds its kind's share of the ceiling.
+async fn machine_scopes(
     tx: &mut sqlx::PgConnection,
     owner: Uuid,
-    keys: &[key_authority::MachineKey],
+    machine: &key_authority::LockedMachine,
 ) -> Result<std::collections::BTreeSet<Scope>, AppError> {
     let ceiling = cctui_server_kernel::store::acls::user_ceiling(&mut *tx, owner).await?;
-    if keys.is_empty() {
-        return Ok(ceiling);
+    if !machine.keyed {
+        return Ok(key_authority::Enrollee::Machine.kind_set(&ceiling));
     }
     let mut held = std::collections::BTreeSet::new();
-    for key in keys {
+    for key in &machine.keys {
         held.extend(cctui_server_kernel::store::acls::key_grant(&mut *tx, key.id).await?);
     }
     Ok(held.intersection(&ceiling).copied().collect())
@@ -701,25 +717,41 @@ fn self_or_admin(ctx: &AuthContext, target: Uuid) -> Result<(), AppError> {
     }
 }
 
-const WIDENS: &str = "only a sign-in holding its whole ceiling can raise a user's ceiling \
-     or re-enable a user";
-const OUTLIVES: &str =
-    "only a sign-in holding its whole ceiling can issue a key that outlives the caller's own";
+const WIDENS: &str = "only a person's credential holding its account's whole ceiling can \
+     raise a user's ceiling or re-enable a user";
+const WHOLE_CEILING: &str = "only a person's credential holding its account's whole ceiling can \
+     create a user or rotate a primary key";
+const WIDER: &str = "this credential does not hold every scope of what it would manage";
 
 const ENV_ADMIN: &str = "the environment admin is configured on the server: remove its token \
      from CCTUI_ADMIN_TOKENS to retire it";
-const OWN_ACCOUNT: &str = "only a sign-in holding its whole ceiling can change its own account's \
-     ceiling or keys";
+const OWN_ACCOUNT: &str = "only a person's credential holding its account's whole ceiling can \
+     change its own ceiling";
 
-/// The caller, locked with `owner` and narrowed to its live grant, still an admin.
+/// The caller, locked with `owner` and narrowed to its live grant, still a
+/// person's admin credential.
 async fn admin_caller(
     tx: &mut sqlx::PgConnection,
     ctx: &AuthContext,
     headers: &HeaderMap,
     owner: Uuid,
 ) -> Result<LockedCaller, AppError> {
-    let caller = live_caller(tx, ctx, headers, owner).await?;
+    let caller = person_caller(tx, ctx, headers, owner).await?;
     forbid_or(&caller)?;
+    Ok(caller)
+}
+
+/// [`live_caller`], refused unless it is a person's credential.
+async fn person_caller(
+    tx: &mut sqlx::PgConnection,
+    ctx: &AuthContext,
+    headers: &HeaderMap,
+    owner: Uuid,
+) -> Result<LockedCaller, AppError> {
+    let caller = live_caller(tx, ctx, headers, owner).await?;
+    if !caller.is_person() {
+        return Err(AppError::new(StatusCode::FORBIDDEN, "a user credential is required"));
+    }
     Ok(caller)
 }
 
@@ -739,7 +771,7 @@ async fn machine_owner(pool: &sqlx::PgPool, id: Uuid) -> Result<Uuid, AppError> 
 }
 
 /// The admin caller, locked with `owner` and narrowed to its live grant, and
-/// whether it may provision permanent keys.
+/// whether it holds its own account's whole ceiling.
 async fn provisioner(
     tx: &mut sqlx::PgConnection,
     ctx: &AuthContext,
@@ -761,7 +793,7 @@ async fn provisioning(
     provisioner(tx, ctx, headers, owner)
         .await?
         .1
-        .ok_or_else(|| AppError::new(StatusCode::FORBIDDEN, OUTLIVES))
+        .ok_or_else(|| AppError::new(StatusCode::FORBIDDEN, WHOLE_CEILING))
 }
 
 fn credential_hash(headers: &HeaderMap) -> Result<String, AppError> {
@@ -784,36 +816,50 @@ async fn live_caller(
         .ok_or_else(|| AppError::new(StatusCode::UNAUTHORIZED, "this key is no longer valid"))
 }
 
-/// 401 if the caller's credential died since it authenticated, 404 unless
-/// `user_id` owns a live `key_id`, 403 unless the caller could have issued it.
-/// Returns the caller narrowed to its current grant; the owners and both keys
-/// stay locked until `tx` ends.
-type Allowed = fn(&AuthContext, bool, &ManagedKey) -> bool;
+type Allowed = fn(&LockedCaller, &ManagedKey) -> bool;
 
+/// 401 if the caller's credential died since it authenticated, 404 unless
+/// `user_id` owns `key_id` (live, or any `user_tokens` row for a token), 403
+/// unless `allowed`. Returns the caller narrowed to its current grant; the
+/// owners and both keys stay locked until `tx` ends.
 async fn may_manage(
     tx: &mut sqlx::PgConnection,
     ctx: &AuthContext,
     headers: &HeaderMap,
-    human: bool,
     allowed: Allowed,
     user_id: Uuid,
     key_id: Uuid,
 ) -> Result<LockedCaller, AppError> {
     let credential = credential_hash(headers)?;
-    let (target, caller) = match ManagedKey::lock(tx, ctx, &credential, user_id, key_id).await? {
+    let locked = ManagedKey::lock(tx, ctx, &credential, user_id, key_id).await?;
+    permitted(locked, allowed, "key not found")
+}
+
+async fn may_manage_token(
+    tx: &mut sqlx::PgConnection,
+    ctx: &AuthContext,
+    headers: &HeaderMap,
+    allowed: Allowed,
+    user_id: Uuid,
+    token_id: Uuid,
+) -> Result<LockedCaller, AppError> {
+    let credential = credential_hash(headers)?;
+    let locked = ManagedKey::lock_token(tx, ctx, &credential, user_id, token_id).await?;
+    permitted(locked, allowed, "token not found")
+}
+
+fn permitted(locked: Locked, allowed: Allowed, missing: &str) -> Result<LockedCaller, AppError> {
+    let (target, caller) = match locked {
         Locked::CallerGone => {
             return Err(AppError::new(StatusCode::UNAUTHORIZED, "this key is no longer valid"));
         }
-        Locked::Missing => return Err(AppError::new(StatusCode::NOT_FOUND, "key not found")),
+        Locked::Missing => return Err(AppError::new(StatusCode::NOT_FOUND, missing)),
         Locked::Target { target, caller } => (target, caller),
     };
-    if allowed(&caller, human, &target) {
+    if allowed(&caller, &target) {
         Ok(caller)
     } else {
-        Err(AppError::new(
-            StatusCode::FORBIDDEN,
-            "this key cannot manage a key with more scopes or a later expiry than its own",
-        ))
+        Err(AppError::new(StatusCode::FORBIDDEN, WIDER))
     }
 }
 
@@ -911,8 +957,7 @@ pub async fn list_user_keys<S: IdentityContext>(
 /// Mint a scoped key for the user (self or admin).
 ///
 /// `POST /users/{id}/keys`: a scope beyond the caller or the owner's ceiling
-/// is dropped, and the key never outlives the caller's; the response carries
-/// the effective expiry.
+/// is dropped; the key expires only when asked to.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "mint_user_key", user_id = %ctx.user_id, target_user_id = %user_id))]
 pub async fn mint_user_key<S: IdentityContext>(
     State(state): State<S>,
@@ -922,18 +967,12 @@ pub async fn mint_user_key<S: IdentityContext>(
     Json(req): Json<MintKeyRequest>,
 ) -> Result<Json<MintKeyResponse>, AppError> {
     self_or_admin(&ctx, user_id)?;
-    if !cctui_server_kernel::auth::is_human_credential(state.pool(), &ctx).await? {
-        return Err(AppError::new(
-            StatusCode::FORBIDDEN,
-            "only a user credential can mint user keys",
-        ));
-    }
     let requested = parse_scopes(&req.scopes)?;
     let mut tx = state.pool().begin().await?;
-    let caller = live_caller(&mut tx, &ctx, &headers, user_id).await?;
+    let caller = person_caller(&mut tx, &ctx, &headers, user_id).await?;
     self_or_admin(&caller, user_id)?;
     let ceiling = cctui_server_kernel::store::acls::user_ceiling(&mut *tx, user_id).await?;
-    let grant = Grant::delegated(&caller, &ceiling, requested, req.expires_at);
+    let grant = Grant::delegated(&caller, user_id, &ceiling, requested, req.expires_at);
     let granted: Vec<String> = grant.scopes().iter().map(ToString::to_string).collect();
     let expires_at = grant.expires_at();
 
@@ -972,18 +1011,12 @@ pub async fn set_key_acls<S: IdentityContext>(
     Json(req): Json<SetAclsRequest>,
 ) -> Result<StatusCode, AppError> {
     self_or_admin(&ctx, user_id)?;
-    let human = cctui_server_kernel::auth::is_human_credential(state.pool(), &ctx).await?;
+    let requested = parse_scopes(&req.scopes)?;
     let mut tx = state.pool().begin().await?;
     let caller =
-        may_manage(&mut tx, &ctx, &headers, human, key_authority::may_edit, user_id, key_id)
-            .await?;
+        may_manage(&mut tx, &ctx, &headers, key_authority::may_edit, user_id, key_id).await?;
     let ceiling = cctui_server_kernel::store::acls::user_ceiling(&mut *tx, user_id).await?;
-    if caller.user_id == user_id && Provisioner::verify(&mut tx, &caller, &ceiling).await?.is_none()
-    {
-        return Err(AppError::new(StatusCode::FORBIDDEN, OWN_ACCOUNT));
-    }
-    let requested = parse_scopes(&req.scopes)?;
-    let grant = Grant::delegated(&caller, &ceiling, requested, None);
+    let grant = Grant::delegated(&caller, user_id, &ceiling, requested, None);
     let granted = grant.scopes();
     cctui_server_kernel::key_authority::replace_key_scopes(&mut tx, key_id, &grant).await?;
     tx.commit().await?;
@@ -995,9 +1028,9 @@ pub async fn set_key_acls<S: IdentityContext>(
 /// Revoke a key (self or admin).
 ///
 /// `DELETE /users/{id}/keys/{kid}` retires the key's secret everywhere auth
-/// would accept it, keeping the audit row. Only a person's key that could have
-/// issued the target may revoke it, so a narrower or shorter-lived key cannot
-/// lock its owner out.
+/// would accept it, keeping the audit row. Besides the key itself, only a
+/// person's key holding every scope of the target may revoke it, so a narrower
+/// key cannot lock its owner out.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "revoke_user_key", user_id = %ctx.user_id, target_user_id = %user_id, key_id = %key_id))]
 pub async fn revoke_user_key<S: IdentityContext>(
     State(state): State<S>,
@@ -1008,7 +1041,7 @@ pub async fn revoke_user_key<S: IdentityContext>(
     self_or_admin(&ctx, user_id)?;
     require_human(state.pool(), &ctx).await?;
     let mut tx = state.pool().begin().await?;
-    may_manage(&mut tx, &ctx, &headers, true, key_authority::may_manage, user_id, key_id).await?;
+    may_manage(&mut tx, &ctx, &headers, key_authority::may_manage, user_id, key_id).await?;
     if key_authority::is_env_admin_key(&mut *tx, key_id).await? {
         return Err(AppError::new(StatusCode::FORBIDDEN, ENV_ADMIN));
     }

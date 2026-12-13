@@ -122,8 +122,8 @@ async fn migration_48_retires_every_plaintext_dispatch_machine_key() {
 }
 
 #[derive(Default)]
-struct Accept {
-    worker_keys: std::sync::Mutex<Vec<String>>,
+pub(super) struct Accept {
+    pub(super) worker_keys: std::sync::Mutex<Vec<String>>,
 }
 
 #[async_trait::async_trait]
