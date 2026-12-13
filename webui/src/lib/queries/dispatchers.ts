@@ -3,28 +3,7 @@ import { createQuery, useQueryClient } from "@tanstack/svelte-query";
 import { endpoints } from "./endpoints";
 import type { RenameDispatcher } from "@bindings/RenameDispatcher";
 
-/** An enrolled dispatcher: a standalone executor service enrolled per
- *  account that dials out over `/api/v1/dispatcher/ws`. Identity record only —
- *  the enrollment key is shown once at enroll time and never echoed here. */
-export interface UserDispatcher {
-  id: string;
-  name: string;
-  /** Reported by the binary at enroll: `kubernetes` | `docker` | `http`. */
-  kind: string;
-  /** Non-secret fragment of the enrollment key, for display. */
-  key_preview: string | null;
-  /** Liveness tier derived from `last_seen_at`: `online` | `stale` | `offline`. */
-  liveness: string;
-  /** Whether a live WS connection is currently registered. */
-  connected: boolean;
-  last_seen_at: string;
-  created_at: string;
-  updated_at: string;
-  /** The account a dispatch that names none routes through. */
-  default_account: string | null;
-  /** The pool such a dispatch elects within; only consulted with no account. */
-  default_pool: string | null;
-}
+export type { DispatcherInfo as UserDispatcher } from "@bindings/DispatcherInfo";
 
 export type { RenameDispatcher } from "@bindings/RenameDispatcher";
 

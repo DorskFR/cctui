@@ -25,3 +25,11 @@ export function livenessTone(d: UserDispatcher): 'ok' | 'warn' | 'neutral' {
 	if (d.liveness === 'stale') return 'warn';
 	return 'neutral';
 }
+
+export type KeyExpiry = { state: 'never' } | { state: 'expiring' | 'expired'; at: string };
+
+/** Where a dispatcher key stands against its expiry at `now`. */
+export function keyExpiry(expiresAt: string | null, now: number = Date.now()): KeyExpiry {
+	if (expiresAt === null) return { state: 'never' };
+	return { state: Date.parse(expiresAt) <= now ? 'expired' : 'expiring', at: expiresAt };
+}

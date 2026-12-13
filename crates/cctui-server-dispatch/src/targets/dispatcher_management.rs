@@ -16,29 +16,7 @@ use uuid::Uuid;
 use crate::context::DispatchCore;
 use cctui_server_kernel::auth::{AuthContext, Scope};
 
-pub use cctui_proto::api::dispatchers::RenameDispatcher;
-
-#[derive(Debug, serde::Serialize)]
-pub struct DispatcherInfo {
-    pub id: Uuid,
-    pub name: String,
-    /// Reported by the binary at enroll: `kubernetes` | `docker` | `http`.
-    pub kind: String,
-    /// Non-secret fragment of the enrollment key, for display.
-    pub key_preview: Option<String>,
-    /// Liveness tier derived from `last_seen_at` age.
-    pub liveness: cctui_proto::models::MachineLiveness,
-    /// Whether a live WS connection is currently registered for this dispatcher.
-    pub connected: bool,
-    pub last_seen_at: DateTime<Utc>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-    /// The account a dispatch that names none routes through.
-    pub default_account: Option<String>,
-    /// The pool such a dispatch elects within. Set with no `default_account`,
-    /// or the account wins.
-    pub default_pool: Option<String>,
-}
+pub use cctui_proto::api::dispatchers::{DispatcherInfo, RenameDispatcher};
 
 #[derive(sqlx::FromRow)]
 struct DispatcherRow {
@@ -46,6 +24,7 @@ struct DispatcherRow {
     name: String,
     kind: String,
     key_preview: Option<String>,
+    key_expires_at: Option<DateTime<Utc>>,
     last_seen_at: DateTime<Utc>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
@@ -62,6 +41,7 @@ impl DispatcherRow {
             name: self.name,
             kind: self.kind,
             key_preview: self.key_preview,
+            key_expires_at: self.key_expires_at,
             liveness,
             connected,
             last_seen_at: self.last_seen_at,
@@ -86,9 +66,10 @@ fn db_err(e: &sqlx::Error) -> (StatusCode, Json<serde_json::Value>) {
     (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": "db error" })))
 }
 
-const SELECT_COLS: &str = "d.id, d.name, d.kind, d.key_preview, d.last_seen_at, \
-     d.created_at, d.updated_at, a.name AS default_account, p.name AS default_pool \
+const SELECT_COLS: &str = "d.id, d.name, d.kind, d.key_preview, k.expires_at AS key_expires_at, \
+     d.last_seen_at, d.created_at, d.updated_at, a.name AS default_account, p.name AS default_pool \
      FROM dispatchers d \
+     LEFT JOIN auth_keys k ON k.key_hash = d.key_hash \
      LEFT JOIN accounts a ON a.id = d.default_account_id \
      LEFT JOIN account_pools p ON p.id = d.default_pool_id";
 

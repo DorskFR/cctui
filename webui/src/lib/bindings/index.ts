@@ -118,6 +118,7 @@ export type * from './DispatchPolicyRules';
 export type * from './DispatchRequest';
 export type * from './DispatchResponse';
 export type * from './DispatchStatus';
+export type * from './DispatcherInfo';
 export type * from './Draft';
 export type * from './DraftAuthorKind';
 export type * from './DraftCommentInfo';

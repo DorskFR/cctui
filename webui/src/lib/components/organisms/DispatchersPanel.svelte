@@ -10,9 +10,9 @@
 	} from '#lib/queries/index.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { copyText } from '#lib/clipboard.ts';
-	import { Badge, Button, ConfirmModal, DataTable, Field, Heading, Input, Modal, Select, Text, Timestamp } from '@dorsk/tsumikit';
+	import { Badge, Button, Callout, ConfirmModal, DataTable, Field, Heading, Input, Modal, Select, Text, Timestamp, formatTimestamp } from '@dorsk/tsumikit';
 	import type { Column } from '@dorsk/tsumikit';
-	import { livenessLabel, livenessTone } from '#lib/dispatchers.logic.ts';
+	import { keyExpiry, livenessLabel, livenessTone } from '#lib/dispatchers.logic.ts';
 	import InlineCode, { SLOT } from '#lib/components/atoms/InlineCode.svelte';
 	import { m } from '#lib/paraglide/messages.js';
 
@@ -69,6 +69,7 @@
 
 	// One-shot key reveal after enroll — the server never echoes it again.
 	let newKey = $state<string | null>(null);
+	let newKeyExpiresAt = $state<string | null>(null);
 
 	function resetForm() {
 		name = '';
@@ -113,6 +114,7 @@
 				toasts.ok(m.dispatch_toast_enrolled());
 				close();
 				newKey = r.dispatcher_key;
+				newKeyExpiresAt = r.expires_at;
 			}
 		} catch (e) {
 			toasts.error(errMessage(e));
@@ -139,6 +141,7 @@
 		{ key: 'kind', label: m.dispatch_col_type(), width: '8rem' },
 		{ key: 'status', label: m.dispatch_col_status(), width: '8rem' },
 		{ key: 'key', label: m.dispatch_col_key(), hideBelow: 'md', truncate: true },
+		{ key: 'expires', label: m.dispatch_col_expires(), width: '9rem' },
 		{ key: 'seen', label: m.dispatch_col_last_seen(), width: '9rem', hideBelow: 'md' }
 	];
 </script>
@@ -154,6 +157,16 @@
 {/snippet}
 {#snippet colKey(d: UserDispatcher)}
 	<Text tone="faint" truncate>{d.key_preview ?? '—'}</Text>
+{/snippet}
+{#snippet colExpires(d: UserDispatcher)}
+	{@const expiry = keyExpiry(d.key_expires_at)}
+	{#if expiry.state === 'never'}
+		<Text tone="faint">{m.dispatch_key_never()}</Text>
+	{:else if expiry.state === 'expired'}
+		<Badge tone="danger">{m.dispatch_key_expired()}</Badge>
+	{:else}
+		<Badge tone="warn"><Timestamp value={expiry.at} mode="relative" tone="inherit" /></Badge>
+	{/if}
 {/snippet}
 {#snippet colSeen(d: UserDispatcher)}
 	<Text tone="faint"><Timestamp value={d.last_seen_at} mode="relative" tone="inherit" /></Text>
@@ -187,7 +200,7 @@
 	empty={m.dispatch_empty()}
 	rowActions={colActions}
 	rowActionsLabel={m.dispatch_col_actions()}
-	cellSnippets={{ name: colName, kind: colKind, status: colStatus, key: colKey, seen: colSeen }}
+	cellSnippets={{ name: colName, kind: colKind, status: colStatus, key: colKey, expires: colExpires, seen: colSeen }}
 />
 
 {#if editing !== undefined}
@@ -243,6 +256,11 @@
 					{m.dispatch_key_reveal_hint()}
 				</Text>
 				<div class="keybox"><code>{newKey}</code></div>
+				{#if newKeyExpiresAt}
+					<Callout tone="warn" title={m.dispatch_key_expiring_title({ at: formatTimestamp(newKeyExpiresAt, 'datetime') })}>
+						{m.dispatch_key_expiring_hint()}
+					</Callout>
+				{/if}
 			</div>
 		{/snippet}
 		{#snippet footer()}

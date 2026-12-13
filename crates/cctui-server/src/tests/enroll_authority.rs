@@ -460,3 +460,28 @@ async fn a_login_approved_by_an_older_replica_keeps_issuing_the_ceiling() {
     assert_eq!(device_grant(&pool, &token).await, names(&USER));
     cleanup(&pool, &[me]).await;
 }
+
+#[tokio::test]
+async fn the_dispatcher_list_shows_when_each_key_expires() {
+    let name = "the_dispatcher_list_shows_when_each_key_expires";
+    let Some((pool, state)) = state(name).await else { return };
+    let me = seed_user(&pool, &USER).await;
+    let lasting = key(&pool, me, &USER, None).await;
+    let brief = key(&pool, me, &USER, Some(Utc::now() + Duration::days(1))).await;
+
+    let mut wanted = Vec::new();
+    for enroller in [&lasting, &brief] {
+        let (code, body) = enroll(&state, &enroller.token, Enrolled::Dispatcher).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        wanted.push((body["dispatcher_id"].clone(), returned_expiry(&body)));
+    }
+    assert!(wanted[1].1.is_some(), "the 1-day enroller's dispatcher expires");
+
+    let (code, list) = call(&state, &lasting.token, Method::GET, "/dispatchers", None).await;
+    assert_eq!(code, StatusCode::OK, "{list}");
+    for (id, expires_at) in wanted {
+        let row = list.as_array().unwrap().iter().find(|r| r["id"] == id).expect("listed");
+        assert_eq!(returned_expiry(&json!({ "expires_at": row["key_expires_at"] })), expires_at);
+    }
+    cleanup(&pool, &[me]).await;
+}
