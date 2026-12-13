@@ -240,6 +240,10 @@ pub async fn deenroll<S: DispatchCore>(
     .bind(machine_id)
     .execute(&mut *tx)
     .await?;
+    let key_ids: Vec<Uuid> =
+        machine.as_ref().map(|m| m.keys.iter().map(|k| k.id).collect()).unwrap_or_default();
+    let issued_workers =
+        cctui_server_kernel::key_authority::issued_live_workers(&mut *tx, &key_ids).await?;
     tx.commit().await?;
 
     if dropped > 0 {
@@ -255,7 +259,9 @@ pub async fn deenroll<S: DispatchCore>(
             .detail(serde_json::json!({ "reason": "deenrolled" })),
         );
     }
-    if let Some(machine) = machine {
+    if issued_workers {
+        state.auth_config().purge_all();
+    } else if let Some(machine) = machine {
         state.auth_config().purge(&machine.key_hash);
         for key in &machine.keys {
             state.auth_config().purge(&key.key_hash);

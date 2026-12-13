@@ -628,6 +628,22 @@ pub async fn lock_machine(
     }))
 }
 
+/// Whether any of `key_ids` issued a worker key that is otherwise still live:
+/// its cached principal outlives the issuer until the whole cache is purged.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "issued_live_workers"))]
+pub async fn issued_live_workers(
+    exec: impl PgExecutor<'_>,
+    key_ids: &[Uuid],
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM auth_keys WHERE issuer_key_id = ANY($1) \
+         AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now()))",
+    )
+    .bind(key_ids)
+    .fetch_one(exec)
+    .await
+}
+
 /// Whether `caller` may revoke `target`: an admin, the key itself, or
 /// a person's key of the same owner that could have issued it (every scope it
 /// holds and an expiry no later than its own).

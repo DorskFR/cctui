@@ -153,12 +153,14 @@ pub struct Retired {
     pub rows: u64,
     /// Dispatchers whose key this was: their live sockets must be evicted.
     pub dispatchers: Vec<uuid::Uuid>,
+    /// The key issued live worker keys, which authenticate only while it does.
+    pub issued_workers: bool,
 }
 
-/// Drop `hash` from the auth cache; everything when it was a dispatcher's key,
-/// whose workers' cached principals are not indexed by it.
+/// Drop `hash` from the auth cache; everything when it was a dispatcher's key or
+/// issued live worker keys, whose cached principals are not indexed by it.
 pub fn purge_retired(auth: &cctui_server_kernel::auth::AuthConfig, hash: &str, retired: &Retired) {
-    if retired.dispatchers.is_empty() {
+    if retired.dispatchers.is_empty() && !retired.issued_workers {
         auth.purge(hash);
     } else {
         auth.purge_all();
@@ -190,19 +192,22 @@ pub async fn retire_hash(
     .execute(&mut **tx)
     .await
     .inspect_err(logged("users"))?;
-    let owners: Vec<Option<uuid::Uuid>> = sqlx::query_scalar(
+    let revoked: Vec<(uuid::Uuid, Option<uuid::Uuid>)> = sqlx::query_as(
         "UPDATE auth_keys SET revoked_at = now() \
-         WHERE key_hash = $1 AND revoked_at IS NULL RETURNING dispatcher_id",
+         WHERE key_hash = $1 AND revoked_at IS NULL RETURNING id, dispatcher_id",
     )
     .bind(hash)
     .fetch_all(&mut **tx)
     .await
     .inspect_err(logged("auth_keys"))?;
-    let rows = owners.len() as u64
+    let rows = revoked.len() as u64
         + cctui_server_kernel::key_authority::retire_legacy_hash(tx, hash).await?;
-    let owners: Vec<uuid::Uuid> = owners.into_iter().flatten().collect();
+    let ids: Vec<uuid::Uuid> = revoked.iter().map(|(id, _)| *id).collect();
+    let issued_workers =
+        cctui_server_kernel::key_authority::issued_live_workers(&mut **tx, &ids).await?;
+    let owners: Vec<uuid::Uuid> = revoked.into_iter().filter_map(|(_, d)| d).collect();
     if owners.is_empty() {
-        return Ok(Retired { rows, dispatchers: Vec::new() });
+        return Ok(Retired { rows, dispatchers: Vec::new(), issued_workers });
     }
     let dispatchers: Vec<uuid::Uuid> = sqlx::query_scalar(
         "UPDATE dispatchers SET revoked_at = now() \
@@ -212,7 +217,7 @@ pub async fn retire_hash(
     .fetch_all(&mut **tx)
     .await
     .inspect_err(logged("dispatchers"))?;
-    Ok(Retired { rows: rows + dispatchers.len() as u64, dispatchers: owners })
+    Ok(Retired { rows: rows + dispatchers.len() as u64, dispatchers: owners, issued_workers })
 }
 
 #[cfg(test)]

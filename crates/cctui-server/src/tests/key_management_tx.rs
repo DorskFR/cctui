@@ -1701,3 +1701,79 @@ async fn the_env_admin_token_cannot_revoke_itself() {
     assert!(authenticates(&db.pool, &env.token).await, "break-glass still works");
     cleanup(&db.pool, &[root]).await;
 }
+
+async fn issued_worker(pool: &sqlx::PgPool, me: Uuid, issuer: Uuid) -> String {
+    let worker = cctui_server_kernel::auth::machine_token(&mint_secret());
+    let new = NewKey {
+        user_id: me,
+        key_hash: &sha256_hex(&worker),
+        key_preview: None,
+        label: Some("worker"),
+        kind: "ephemeral",
+        machine_id: None,
+        dispatcher_id: None,
+        session_id: Some("key-mgmt-tx-issued"),
+        passkey_id: None,
+    };
+    let expires = Some(chrono::Utc::now() + chrono::Duration::hours(1));
+    let grant = cctui_server_kernel::key_authority::Grant::fixture([Scope::Read], expires);
+    let id = register_key(pool, new, grant).await.unwrap();
+    cctui_server_kernel::key_authority::bind_worker_issuer(pool, id, issuer).await.unwrap();
+    worker
+}
+
+#[tokio::test]
+async fn revoking_an_issuing_key_drops_its_cached_workers() {
+    let name = "revoking_an_issuing_key_drops_its_cached_workers";
+    let Some(db) = db(name).await else { return };
+    let me = seed_user(&db.pool, &USER).await;
+    let owner = key(&db.pool, me, &USER).await;
+    let auth = db.state.auth_config().clone();
+
+    for by_owner in [true, false] {
+        let issuer = key(&db.pool, me, &USER).await;
+        let worker = issued_worker(&db.pool, me, issuer.id).await;
+        assert!(auth.validate(&worker).await.is_some(), "the worker is cached while live");
+        let (token, uri) = if by_owner {
+            (owner.token.clone(), format!("/users/{me}/keys/{}", issuer.id))
+        } else {
+            (issuer.token.clone(), "/me/key".to_owned())
+        };
+        let (code, out) = call(db.state.clone(), token, Method::DELETE, uri, None).await;
+        assert_eq!(code, StatusCode::NO_CONTENT, "{out}");
+        assert!(
+            auth.validate(&worker).await.is_none(),
+            "by_owner={by_owner}: a cached worker outlived the key that issued it"
+        );
+    }
+    cleanup(&db.pool, &[me]).await;
+}
+
+#[tokio::test]
+async fn revoking_an_issuing_machine_drops_its_cached_workers() {
+    let name = "revoking_an_issuing_machine_drops_its_cached_workers";
+    let Some(db) = db(name).await else { return };
+    let admin = seed_user(&db.pool, &Scope::all()).await;
+    let admin_key = key(&db.pool, admin, &Scope::all()).await;
+    let me = seed_user(&db.pool, &USER).await;
+    let auth = db.state.auth_config().clone();
+
+    for by_admin in [true, false] {
+        let host = machine(&db.pool, me, None).await;
+        let host_key = machine_key_id(&db.pool, host.id).await;
+        let worker = issued_worker(&db.pool, me, host_key).await;
+        assert!(auth.validate(&worker).await.is_some(), "the worker is cached while live");
+        let (token, method, uri) = if by_admin {
+            (admin_key.token.clone(), Method::DELETE, format!("/admin/machines/{}", host.id))
+        } else {
+            (host.token.clone(), Method::POST, "/deenroll".to_owned())
+        };
+        let (code, out) = call(db.state.clone(), token, method, uri, None).await;
+        assert_eq!(code, StatusCode::NO_CONTENT, "{out}");
+        assert!(
+            auth.validate(&worker).await.is_none(),
+            "by_admin={by_admin}: a cached worker outlived the machine that issued it"
+        );
+    }
+    cleanup(&db.pool, &[admin, me]).await;
+}

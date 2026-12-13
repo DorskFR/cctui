@@ -268,12 +268,11 @@ pub async fn revoke_machine<S: IdentityContext>(
     .bind(id)
     .execute(&mut *tx)
     .await?;
+    let key_ids: Vec<Uuid> = machine.keys.iter().map(|k| k.id).collect();
+    let issued_workers = key_authority::issued_live_workers(&mut *tx, &key_ids).await?;
     crate::identity::me::retire_hash(&mut tx, &machine.key_hash).await?;
     tx.commit().await?;
-    state.auth_config().purge(&machine.key_hash);
-    for key in &machine.keys {
-        state.auth_config().purge(&key.key_hash);
-    }
+    purge_machine(state.auth_config(), &machine, issued_workers);
     tracing::info!(machine_id = %id, "machine revoked");
     cctui_server_kernel::events::record(
         state.pool(),
@@ -584,7 +583,8 @@ pub async fn rotate_machine<S: IdentityContext>(
     };
     let expires_at = rotation_lifetime(&caller, proof.is_some(), &machine.keys)?;
     let scopes = rotation_scopes(&mut tx, owner, &machine.keys).await?;
-    let (name, old_hash) = (machine.name, machine.key_hash);
+    let key_ids: Vec<Uuid> = machine.keys.iter().map(|k| k.id).collect();
+    let issued_workers = key_authority::issued_live_workers(&mut *tx, &key_ids).await?;
 
     let retired: Vec<String> = sqlx::query_scalar(
         "UPDATE auth_keys SET revoked_at = now() \
@@ -603,7 +603,7 @@ pub async fn rotate_machine<S: IdentityContext>(
             user_id: owner,
             key_hash: &hash,
             key_preview: Some(&preview),
-            label: Some(&name),
+            label: Some(&machine.name),
             kind: "machine",
             machine_id: Some(id),
             dispatcher_id: None,
@@ -614,7 +614,7 @@ pub async fn rotate_machine<S: IdentityContext>(
     )
     .await?;
     tx.commit().await?;
-    state.auth_config().purge(&old_hash);
+    purge_machine(state.auth_config(), &machine, issued_workers);
     for retired in &retired {
         state.auth_config().purge(retired);
     }
@@ -647,6 +647,23 @@ fn rotation_lifetime(
         Ok(kept)
     } else {
         Err(AppError::new(StatusCode::FORBIDDEN, OUTLIVES))
+    }
+}
+
+/// Drop a machine's retired hashes from the auth cache; everything when its
+/// keys issued live worker keys, whose cached principals are not indexed by them.
+fn purge_machine(
+    auth: &cctui_server_kernel::auth::AuthConfig,
+    machine: &key_authority::LockedMachine,
+    issued_workers: bool,
+) {
+    if issued_workers {
+        auth.purge_all();
+        return;
+    }
+    auth.purge(&machine.key_hash);
+    for key in &machine.keys {
+        auth.purge(&key.key_hash);
     }
 }
 
