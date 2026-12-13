@@ -84,9 +84,13 @@ describe('the Expires column clock', () => {
 		list.data = [row('soon', '2027-01-01T00:00:20Z')];
 		comp = mount(DispatchersPanel, { target: document.body });
 		flushSync();
-		const expires = () =>
-			[...document.querySelectorAll('tbody td')].find((td) => td.querySelector('.badge-warn, .badge-danger'));
+		const expires = () => document.querySelector('td[data-label="Expires"]');
 		expect(expires()?.querySelector('.badge-warn')).not.toBeNull();
+
+		vi.advanceTimersByTime(25_000);
+		flushSync();
+		const warn = expires()?.querySelector('.badge-warn');
+		expect(warn?.textContent?.trim(), 'the badge text and the expiry flip share one clock').toBe('in 20s');
 
 		vi.advanceTimersByTime(30_000);
 		flushSync();
@@ -121,6 +125,14 @@ describe('the stacked layout', () => {
 
 	it('stacks into cards in the 48–60rem band where the fixed columns leave the name no room', () => {
 		expect(measured(55 * 16).hasAttribute('data-stacked')).toBe(true);
+	});
+
+	it('keeps Rename and Remove as direct buttons on a card, with no one-item menu', () => {
+		measured(24 * 16);
+		const cell = document.querySelector('tbody td.dt-actions');
+		const labels = [...(cell?.querySelectorAll('button') ?? [])].map((b) => b.textContent?.trim());
+		expect(labels).toEqual(['Rename', 'Remove']);
+		expect(cell?.querySelector('[aria-label^="More actions"]')).toBeNull();
 	});
 
 	it('keeps the table above 60rem', () => {

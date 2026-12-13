@@ -5,8 +5,11 @@ import type { MeResponse } from '@bindings/MeResponse';
 import type { UserDispatcher } from '#lib/queries/index.ts';
 import { m } from '#lib/paraglide/messages.js';
 
-/** Human-readable liveness label, factoring in whether a WS is connected. */
-export function livenessLabel(d: UserDispatcher): string {
+/** Human-readable liveness label, factoring in whether a WS is connected. A
+ *  dispatcher whose key expired cannot take a dispatch, so that wins over a
+ *  socket the server has not closed yet. */
+export function livenessLabel(d: UserDispatcher, keyExpired = false): string {
+	if (keyExpired) return m.dispatch_liveness_key_expired();
 	if (d.connected) return m.dispatch_liveness_connected();
 	switch (d.liveness) {
 		case 'online':
@@ -20,9 +23,10 @@ export function livenessLabel(d: UserDispatcher): string {
 	}
 }
 
-/** Tone for the liveness badge — `connected`/`online` positive, `stale`
- *  cautionary, `offline` neutral. */
-export function livenessTone(d: UserDispatcher): 'ok' | 'warn' | 'neutral' {
+/** Tone for the liveness badge — an expired key danger, `connected`/`online`
+ *  positive, `stale` cautionary, `offline` neutral. */
+export function livenessTone(d: UserDispatcher, keyExpired = false): 'ok' | 'warn' | 'neutral' | 'danger' {
+	if (keyExpired) return 'danger';
 	if (d.connected || d.liveness === 'online') return 'ok';
 	if (d.liveness === 'stale') return 'warn';
 	return 'neutral';
@@ -42,8 +46,10 @@ export function keyExpiry(expiresAt: string | null | undefined, now: number = Da
 	return { state: at <= now ? 'expired' : 'expiring', at: expiresAt as string };
 }
 
-/** An expiry instant in the UI language, with its zone. */
+/** An expiry instant in the UI language, with its zone; a value the browser
+ *  cannot read is shown as given rather than thrown on. */
 export function formatExpiry(at: string, locale: string, timeZone?: string): string {
+	if (Number.isNaN(Date.parse(at))) return at;
 	return new Intl.DateTimeFormat(locale, {
 		year: 'numeric',
 		month: 'short',
@@ -65,20 +71,30 @@ const UNITS: [Intl.RelativeTimeFormatUnit, number, number][] = [
 /** "in 29d" / "1m ago" in the UI language, rounded to the nearest unit (so
  *  59m40s reads "1h"); past a month, the date. English keeps the narrow form
  *  the rest of the UI uses; narrow French writes signs ("+29 j"), so French
- *  takes the short one ("dans 29 j"). */
-export function relativeLabel(at: string, now: number, locale: string): string {
-	const seconds = (Date.parse(at) - now) / 1_000;
+ *  takes the short one ("dans 29 j"). An unreadable value is shown as given.
+ *  `pastOnly` clamps a time that can only be past (last seen) at `now`, so a
+ *  server clock running ahead never reads "in 2s". */
+export function relativeLabel(
+	at: string,
+	now: number,
+	locale: string,
+	{ pastOnly = false }: { pastOnly?: boolean } = {}
+): string {
+	const parsed = Date.parse(at);
+	if (Number.isNaN(parsed)) return at;
+	const instant = pastOnly ? Math.min(parsed, now) : parsed;
+	const seconds = (instant - now) / 1_000;
 	const style = locale.startsWith('en') ? 'narrow' : 'short';
 	const rtf = new Intl.RelativeTimeFormat(locale, { style, numeric: 'always' });
 	for (const [unit, size, limit] of UNITS) {
 		const n = Math.round(seconds / size);
-		if (Math.abs(n) < limit) return rtf.format(n, unit);
+		if (Math.abs(n) < limit) return rtf.format(pastOnly && n === 0 ? -0 : n, unit);
 	}
 	return new Intl.DateTimeFormat(locale, { dateStyle: 'medium' }).format(new Date(at));
 }
 
 /** Why the session may not enroll a permanent key. */
-export type Refusal = 'not_sign_in' | 'missing_scopes' | 'both';
+export type Refusal = 'not_sign_in' | 'missing_scopes' | 'missing_enroll' | 'both';
 export type PermanentChoice = { available: boolean; preselect: boolean; refusal: Refusal | null };
 type MeFacts = Partial<Pick<MeResponse, 'can_provision' | 'sign_in' | 'full_scopes' | 'key_expires_at'>>;
 
@@ -88,7 +104,13 @@ export function permanentChoice(me: MeFacts | undefined): PermanentChoice {
 	const available = me?.can_provision === true;
 	if (available || !me) return { available, preselect: available, refusal: null };
 	const refusal: Refusal =
-		!me.sign_in && !me.full_scopes ? 'both' : me.sign_in ? 'missing_scopes' : 'not_sign_in';
+		!me.sign_in && !me.full_scopes
+			? 'both'
+			: !me.sign_in
+				? 'not_sign_in'
+				: me.full_scopes
+					? 'missing_enroll'
+					: 'missing_scopes';
 	return { available, preselect: false, refusal };
 }
 

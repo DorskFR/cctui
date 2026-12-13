@@ -1,5 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import { dispatcherColumns, enrolledLifetime, formatExpiry, keyExpiry, permanentChoice, relativeLabel } from './dispatchers.logic.ts';
+import {
+	dispatcherColumns,
+	enrolledLifetime,
+	formatExpiry,
+	keyExpiry,
+	livenessLabel,
+	livenessTone,
+	permanentChoice,
+	relativeLabel
+} from './dispatchers.logic.ts';
+import type { UserDispatcher } from '#lib/queries/index.ts';
 
 describe('keyExpiry', () => {
 	const now = Date.parse('2027-01-01T00:00:00Z');
@@ -36,6 +46,12 @@ describe('permanentChoice', () => {
 		expect(refusal(false, true)).toBe('not_sign_in');
 		expect(refusal(true, false)).toBe('missing_scopes');
 		expect(refusal(false, false)).toBe('both');
+	});
+
+	it('names the enroll scope when the sign-in holds the whole ceiling but the account lacks it', () => {
+		expect(permanentChoice({ can_provision: false, sign_in: true, full_scopes: true }).refusal).toBe(
+			'missing_enroll'
+		);
 	});
 
 	it('withholds it before /me answers', () => {
@@ -79,6 +95,8 @@ describe('dispatcherColumns', () => {
 	it('keeps the expiry and status on a narrow card and drops only key and last seen', () => {
 		expect(byKey.expires.hideBelow).toBeUndefined();
 		expect(byKey.status.hideBelow).toBeUndefined();
+		expect(byKey.expires.role).toBe('meta');
+		expect(byKey.status.role).toBe('meta');
 		const hidden = cols.filter((c) => c.hideBelow).map((c) => c.key);
 		expect(hidden).toEqual(['key', 'seen']);
 	});
@@ -87,10 +105,17 @@ describe('dispatcherColumns', () => {
 describe('formatExpiry', () => {
 	const at = '2027-01-11T03:52:50Z';
 
+	const flat = (s: string) => s.replace(/\s/g, ' ');
+
 	it('writes the date in the UI language and names the zone', () => {
-		expect(formatExpiry(at, 'en', 'UTC')).toBe('Jan 11, 2027, 3:52 AM UTC');
-		expect(formatExpiry(at, 'fr', 'UTC')).toBe('11 janv. 2027, 03:52 UTC');
-		expect(formatExpiry(at, 'en', 'Asia/Tokyo')).toBe('Jan 11, 2027, 12:52 PM GMT+9');
+		expect(flat(formatExpiry(at, 'en', 'UTC'))).toBe('Jan 11, 2027, 3:52 AM UTC');
+		expect(flat(formatExpiry(at, 'fr', 'UTC'))).toBe('11 janv. 2027, 03:52 UTC');
+		expect(flat(formatExpiry(at, 'en', 'Asia/Tokyo'))).toBe('Jan 11, 2027, 12:52 PM GMT+9');
+	});
+
+	it('never throws on a date it cannot read, and shows it as given', () => {
+		expect(formatExpiry('2027-13-45T99:00:00Z', 'en')).toBe('2027-13-45T99:00:00Z');
+		expect(relativeLabel('soon', Date.now(), 'en')).toBe('soon');
 	});
 });
 
@@ -117,7 +142,26 @@ describe('relativeLabel', () => {
 		expect(label(23 * 60 * MIN + 40 * MIN, 'en')).toBe('in 1d');
 	});
 
+	it('clamps a past-only time at now when the server clock runs ahead', () => {
+		expect(relativeLabel(at(2_000), now, 'en', { pastOnly: true })).toBe('0s ago');
+		expect(label(2_000, 'en')).toBe('in 2s');
+	});
+
 	it('falls back to the date beyond a month', () => {
 		expect(label(70 * DAY, 'fr')).toBe('12 mars 2027');
+	});
+});
+
+describe('status of a dispatcher whose key expired', () => {
+	const connected = { connected: true, liveness: 'online' } as UserDispatcher;
+
+	it('says the key expired, in danger, even while its socket is still open', () => {
+		expect(livenessLabel(connected, true)).toBe('key expired');
+		expect(livenessTone(connected, true)).toBe('danger');
+	});
+
+	it('is the live status otherwise', () => {
+		expect(livenessLabel(connected, false)).toBe('connected');
+		expect(livenessTone(connected, false)).toBe('ok');
 	});
 });

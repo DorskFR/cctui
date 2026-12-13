@@ -11,7 +11,6 @@
 	} from '#lib/queries/index.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { copyText } from '#lib/clipboard.ts';
-	import type { RowAction } from '@dorsk/tsumikit';
 	import { Badge, Button, Callout, Checkbox, ConfirmModal, DataTable, Field, Heading, Input, Modal, Select, Text } from '@dorsk/tsumikit';
 	import { STACK_BELOW, dispatcherColumns, enrolledLifetime, formatExpiry, keyExpiry, relativeLabel, livenessLabel, livenessTone, permanentChoice, type Refusal } from '#lib/dispatchers.logic.ts';
 	import InlineCode, { SLOT } from '#lib/components/atoms/InlineCode.svelte';
@@ -39,6 +38,7 @@
 	const refusalText: Record<Refusal, () => string> = {
 		not_sign_in: m.dispatch_permanent_needs_sign_in,
 		missing_scopes: m.dispatch_permanent_needs_scopes,
+		missing_enroll: m.dispatch_permanent_needs_enroll,
 		both: m.dispatch_permanent_needs_both
 	};
 
@@ -155,20 +155,22 @@
 
 	const cols = dispatcherColumns();
 
-	const rowActions = (d: UserDispatcher): RowAction[] => [
-		{ id: 'rename', label: m.dispatch_rename(), onselect: () => openRename(d) },
-		{ id: 'remove', label: m.common_remove(), danger: true, onselect: () => remove(d) }
-	];
+	const expiringHint = $derived(m.dispatch_key_expiring_hint({ flag: SLOT }).split(SLOT));
 </script>
 
 {#snippet colName(d: UserDispatcher)}
-	<Text weight="semibold">{d.name}</Text>
+	<Text weight="semibold" title={d.name}>{d.name}</Text>
+{/snippet}
+{#snippet colActions(d: UserDispatcher)}
+	<Button size="sm" variant="ghost" onclick={() => openRename(d)}>{m.dispatch_rename()}</Button>
+	<Button size="sm" variant="ghost" tone="danger" onclick={() => remove(d)}>{m.common_remove()}</Button>
 {/snippet}
 {#snippet colKind(d: UserDispatcher)}
 	<span class="cell"><Badge>{d.kind}</Badge></span>
 {/snippet}
 {#snippet colStatus(d: UserDispatcher)}
-	<span class="cell"><Badge tone={livenessTone(d)}>{livenessLabel(d)}</Badge></span>
+	{@const expired = keyExpiry(d.key_expires_at, clockNow(30_000)).state === 'expired'}
+	<span class="cell"><Badge tone={livenessTone(d, expired)}>{livenessLabel(d, expired)}</Badge></span>
 {/snippet}
 {#snippet colKey(d: UserDispatcher)}
 	<span class="key">{d.key_preview ?? '—'}</span>
@@ -187,23 +189,22 @@
 		{/if}
 	</span>
 {/snippet}
-{#snippet ago(at: string)}
-	<time datetime={at} title={expiryText(at)}>{relativeLabel(at, clockNow(30_000), getLocale())}</time>
+{#snippet ago(at: string, pastOnly = false)}
+	<time datetime={at} title={expiryText(at)}>{relativeLabel(at, clockNow(30_000), getLocale(), { pastOnly })}</time>
 {/snippet}
 {#snippet colSeen(d: UserDispatcher)}
-	<span class="cell"><Text tone="faint">{@render ago(d.last_seen_at)}</Text></span>
+	<span class="cell"><Text tone="faint">{@render ago(d.last_seen_at, true)}</Text></span>
 {/snippet}
 
-<div class="bar row">
-	{#if heading}<Heading level={1}>{m.dispatch_heading()}</Heading>{/if}
-	<div class="spacer"></div>
-	<Button control variant="primary" onclick={openEnroll}>{m.dispatch_enroll_button()}</Button>
-</div>
+{#if heading}<div class="bar"><Heading level={1}>{m.dispatch_heading()}</Heading></div>{/if}
 
 <div class="intro">
-	<Text as="p" tone="muted" size="sm">
-		<InlineCode text={m.dispatch_intro({ command: SLOT })} code="/dispatch" />
-	</Text>
+	<div class="intro-text">
+		<Text as="p" tone="muted" size="sm">
+			<InlineCode text={m.dispatch_intro({ command: SLOT })} code="/dispatch" />
+		</Text>
+	</div>
+	<Button control variant="primary" onclick={openEnroll}>{m.dispatch_enroll_button()}</Button>
 </div>
 
 <div class="table">
@@ -217,8 +218,7 @@
 	loading={dispatchers.isLoading}
 	loadingLabel={m.common_loading()}
 	empty={m.dispatch_empty()}
-	actions={rowActions}
-	inlineActions={2}
+	rowActions={colActions}
 	rowActionsLabel={m.dispatch_col_actions()}
 	cellSnippets={{ name: colName, kind: colKind, status: colStatus, key: colKey, expires: colExpires, seen: colSeen }}
 />
@@ -304,7 +304,7 @@
 				<div class="keybox"><code>{newKey}</code></div>
 				{#if newKeyExpiresAt}
 					<Callout tone="warn" title={m.dispatch_key_expiring_title({ at: expiryText(newKeyExpiresAt) })}>
-						{m.dispatch_key_expiring_hint()}
+						{expiringHint[0]}<Text variant="code" nowrap>--permanent</Text>{expiringHint[1]}
 					</Callout>
 				{/if}
 			</div>
@@ -334,13 +334,26 @@
 		margin-bottom: var(--sp-2);
 	}
 	.intro {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: flex-start;
+		gap: var(--sp-3) var(--sp-4);
 		margin-bottom: var(--sp-4);
+	}
+	.intro-text {
+		flex: 1 1 20rem;
+		min-width: 0;
 	}
 	.cell {
 		font-family: var(--font-sans);
 	}
 	.table :global(td.dt-actions) {
 		opacity: 1;
+	}
+	/* French sets a narrow no-break space before a colon; the kit writes the
+	   card's "Key:" label itself. */
+	.table :global([data-stacked] tr td[data-role='detail']:lang(fr)::before) {
+		content: attr(data-label) '\202F: ';
 	}
 	/* The kit gives a card title at least 12rem and lets it push the actions to
 	   their own line; here the name truncates so Rename and Remove keep its row. */
