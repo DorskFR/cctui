@@ -453,14 +453,18 @@ pub async fn relabel_user_token<S: IdentityContext>(
 ) -> Result<StatusCode, AppError> {
     human_admin(state.pool(), &ctx).await?;
     let trimmed = req.label.as_ref().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    let outcome = sqlx::query("UPDATE user_tokens SET label = $1 WHERE id = $2 AND user_id = $3")
-        .bind(&trimmed)
-        .bind(token_id)
-        .bind(user_id)
-        .execute(state.pool())
-        .await?;
-    if outcome.rows_affected() == 0 {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "token not found"));
+    let mut tx = state.pool().begin().await?;
+    match key_authority::relabel_token(&mut tx, user_id, token_id, trimmed.as_deref()).await? {
+        key_authority::Relabel::Done => tx.commit().await?,
+        key_authority::Relabel::Missing => {
+            return Err(AppError::new(StatusCode::NOT_FOUND, "token not found"));
+        }
+        key_authority::Relabel::CrossesPlugin => {
+            return Err(AppError::new(
+                StatusCode::CONFLICT,
+                "a plugin's token keeps its plugin: label, and a person's token cannot take one",
+            ));
+        }
     }
     tracing::info!(%user_id, %token_id, label = ?trimmed, "token relabeled");
     Ok(StatusCode::NO_CONTENT)

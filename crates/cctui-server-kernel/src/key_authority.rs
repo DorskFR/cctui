@@ -740,6 +740,43 @@ pub async fn revoke_dispatcher_keys(
     .await
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Relabel {
+    Done,
+    Missing,
+    /// The new label would turn a plugin's token into a person's, or back.
+    CrossesPlugin,
+}
+
+/// Rename one of `user_id`'s tokens. A `plugin:` label decides how a token
+/// without an `auth_keys` row authenticates, so a rename never adds or drops one.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "relabel_token", user_id = %user_id, token_id = %token_id))]
+pub async fn relabel_token(
+    conn: &mut sqlx::PgConnection,
+    user_id: Uuid,
+    token_id: Uuid,
+    label: Option<&str>,
+) -> Result<Relabel, sqlx::Error> {
+    let current: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT label FROM user_tokens WHERE id = $1 AND user_id = $2 FOR UPDATE",
+    )
+    .bind(token_id)
+    .bind(user_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(current) = current else { return Ok(Relabel::Missing) };
+    let plugin = |label: Option<&str>| crate::auth::plugin_of_label(label).is_some();
+    if plugin(current.as_deref()) != plugin(label) {
+        return Ok(Relabel::CrossesPlugin);
+    }
+    sqlx::query("UPDATE user_tokens SET label = $1 WHERE id = $2")
+        .bind(label)
+        .bind(token_id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(Relabel::Done)
+}
+
 /// Hard-delete one of `user_id`'s tokens: its listing row and its `auth_keys`
 /// row, so no legacy row is left for auth to fall back on.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "delete_token", user_id = %user_id, token_id = %token_id))]

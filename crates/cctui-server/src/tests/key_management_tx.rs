@@ -1777,3 +1777,68 @@ async fn revoking_an_issuing_machine_drops_its_cached_workers() {
     }
     cleanup(&db.pool, &[admin, me]).await;
 }
+
+async fn labelled_token(pool: &sqlx::PgPool, uid: Uuid, label: &str) -> (String, Uuid) {
+    let token = user_token(&mint_secret());
+    let id = sqlx::query_scalar(
+        "INSERT INTO user_tokens (user_id, token_hash, label) VALUES ($1, $2, $3) RETURNING id",
+    )
+    .bind(uid)
+    .bind(sha256_hex(&token))
+    .bind(label)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    (token, id)
+}
+
+async fn label_of(pool: &sqlx::PgPool, token_id: Uuid) -> Option<String> {
+    sqlx::query_scalar("SELECT label FROM user_tokens WHERE id = $1")
+        .bind(token_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_relabel_never_moves_a_token_into_or_out_of_a_plugin() {
+    let name = "a_relabel_never_moves_a_token_into_or_out_of_a_plugin";
+    let Some(db) = db(name).await else { return };
+    let admin = seed_user(&db.pool, &Scope::all()).await;
+    let admin_key = key(&db.pool, admin, &Scope::all()).await;
+    let me = seed_user(&db.pool, &USER).await;
+    let (plugin, plugin_id) = labelled_token(&db.pool, me, "plugin:ghreview").await;
+    let (_, human_id) = labelled_token(&db.pool, me, "laptop").await;
+    let relabel = |id: Uuid, label: &str| {
+        let uri = format!("/admin/users/{me}/tokens/{id}");
+        call(
+            db.state.clone(),
+            admin_key.token.clone(),
+            Method::PATCH,
+            uri,
+            Some(json!({ "label": label })),
+        )
+    };
+
+    let (code, out) = relabel(plugin_id, "laptop").await;
+    assert_eq!(code, StatusCode::CONFLICT, "a plugin token was relabelled as a person's: {out}");
+    assert_eq!(label_of(&db.pool, plugin_id).await.as_deref(), Some("plugin:ghreview"));
+    let resolved = cctui_server_kernel::auth::AuthConfig::new(vec![], db.pool.clone())
+        .validate_principal(&plugin)
+        .await
+        .expect("the plugin token authenticates");
+    assert!(
+        matches!(resolved.kind, cctui_server_kernel::auth::KeyKind::Plugin(_)),
+        "the token is still its plugin's: {:?}",
+        resolved.kind
+    );
+
+    let (code, out) = relabel(human_id, "plugin:ghreview").await;
+    assert_eq!(code, StatusCode::CONFLICT, "a person's token was relabelled as a plugin's: {out}");
+    assert_eq!(label_of(&db.pool, human_id).await.as_deref(), Some("laptop"));
+
+    let (code, out) = relabel(human_id, "desktop").await;
+    assert_eq!(code, StatusCode::NO_CONTENT, "{out}");
+    assert_eq!(label_of(&db.pool, human_id).await.as_deref(), Some("desktop"));
+    cleanup(&db.pool, &[admin, me]).await;
+}

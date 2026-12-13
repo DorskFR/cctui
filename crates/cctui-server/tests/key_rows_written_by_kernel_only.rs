@@ -46,12 +46,6 @@ const ALLOWED: &[(&str, &str, &str, &str)] = &[
         "update_user sets disabled_at; re-enabling needs a provisioning sign-in checked in the same transaction",
     ),
     (
-        "cctui-server-accounts/src/identity/admin.rs",
-        "user_tokens write",
-        "update user_tokens set label = $1 where id = $2 and user_id = $3",
-        "relabel_user_token renames a token's listing row (admin only); a key with an auth_keys row is classified by its kind, not this label",
-    ),
-    (
         "cctui-server-accounts/src/relying_party.rs",
         "auth_keys write",
         "update auth_keys set revoked_at = now() where user_id = $1 and kind = $2 and revoked_at is null and (passkey_id = $3 or passkey_id is null) returning key_hash",
