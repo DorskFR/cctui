@@ -12,3 +12,4 @@ mod notify_tests;
 mod self_mint;
 #[path = "sessions/mod.rs"]
 mod sessions_tests;
+mod worker_key_caps;

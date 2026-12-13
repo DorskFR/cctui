@@ -106,17 +106,10 @@ fn summarize(payload: &serde_json::Value) -> String {
     if parts.is_empty() { "(no recognized fields)".into() } else { parts.join("  ") }
 }
 
-/// Lazily fetch (or create) the caller's single persistent "dispatch" machine
-/// and return its `(machine_id, machine_key)`.
-///
-/// Every dispatched worker pod runs a `cctui-daemon` that authenticates with
-/// THIS one key, so all dispatched sessions register under one stable machine
-/// — no per-pod enroll/deenroll churn and no `dispatch:<origin>` placeholder.
-/// The key is stored plaintext (`machines.dispatch_key`) because the server
-/// must hand it to pods verbatim. It is long-lived and shared by every
-/// dispatched session, so dispatchers must keep it out of anything readable
-/// beside the worker itself (the kube dispatcher puts it in a Job-owned Secret). Reused across concurrent pods:
-/// they share the machine row and key, and are told apart by `session_id`.
+/// The caller's single `dispatch` machine, which groups every dispatched
+/// session. It holds no usable credential: workers authenticate with their own
+/// ephemeral key, so the row's `key_hash` never resolves and any plaintext
+/// `dispatch_key` an older replica wrote is cleared.
 #[tracing::instrument(
     target = "otel",
     skip_all,
@@ -125,59 +118,38 @@ fn summarize(payload: &serde_json::Value) -> String {
 async fn ensure_dispatch_machine(
     state: &impl DispatchContext,
     user_id: uuid::Uuid,
-) -> Result<(uuid::Uuid, String), sqlx::Error> {
-    if let Some((id, Some(key))) = sqlx::query_as::<_, (uuid::Uuid, Option<String>)>(
-        "SELECT id, dispatch_key FROM machines \
+) -> Result<uuid::Uuid, sqlx::Error> {
+    if let Some(id) = sqlx::query_scalar::<_, uuid::Uuid>(
+        "SELECT id FROM machines \
          WHERE user_id = $1 AND kind = 'dispatch' AND deleted_at IS NULL \
+         AND dispatch_key IS NULL AND key_hash LIKE 'retired:%' \
          ORDER BY first_seen_at LIMIT 1",
     )
     .bind(user_id)
     .fetch_optional(state.dispatch_pool())
     .await?
     {
-        return Ok((id, key));
+        return Ok(id);
     }
-
     let machine_id = uuid::Uuid::new_v4();
-    let secret = mint_secret();
-    let token = machine_token(&secret);
-    let key_hash = sha256_hex(&token);
-    // Concurrent first dispatches must converge on one machine and key.
-    // Preserve an installed key; repair a legacy row only while its key is NULL.
-    let machine: (uuid::Uuid, String) = sqlx::query_as(
-        "INSERT INTO machines (id, user_id, name, key_hash, kind, dispatch_key) \
-         VALUES ($1, $2, 'dispatch', $3, 'dispatch', $4) \
+    let id = sqlx::query_scalar(
+        "INSERT INTO machines (id, user_id, name, key_hash, kind) \
+         VALUES ($1, $2, 'dispatch', 'retired:' || $1::text, 'dispatch') \
          ON CONFLICT (user_id) WHERE kind = 'dispatch' AND deleted_at IS NULL \
-         DO UPDATE SET \
-           dispatch_key = COALESCE(machines.dispatch_key, EXCLUDED.dispatch_key), \
-           key_hash = CASE WHEN machines.dispatch_key IS NULL THEN EXCLUDED.key_hash \
-                           ELSE machines.key_hash END \
-         RETURNING id, dispatch_key",
+         DO UPDATE SET dispatch_key = NULL, key_hash = 'retired:' || machines.id::text \
+         RETURNING id",
     )
     .bind(machine_id)
     .bind(user_id)
-    .bind(&key_hash)
-    .bind(&token)
     .fetch_one(state.dispatch_pool())
     .await?;
-    tracing::debug!(%user_id, machine_id = %machine.0, "resolved dispatch machine");
-    Ok(machine)
+    tracing::debug!(%user_id, machine_id = %id, "resolved dispatch machine");
+    Ok(id)
 }
 
-/// Mint a per-session EPHEMERAL machine credential for a dispatched worker,
-/// bound to the pre-minted `session_id` and the user's shared
-/// `dispatch` machine (`machine_id`), expiring at the session deadline + grace.
-///
-/// This replaces the shared per-user `dispatch_key` as the credential
-/// handed to the worker pod: a leaked worker key now authenticates only its own
-/// session and dies with it, instead of impersonating every dispatched session
-/// of the user. It is an additive `auth_keys` row — the auth path
-/// already enforces `expires_at` and carries `machine_id` transparently, so the
-/// daemon accepts it exactly like any other machine key — with `kind`
-/// `'ephemeral'` and `session_id` set so the reaper can revoke it on the
-/// session's terminal state. It keeps only [`cctui_server_kernel::auth::worker_key_scopes`] of
-/// the owner's ceiling. Returns the plaintext token to inject as
-/// `CCTUI_MACHINE_KEY`.
+/// Mint a dispatched worker's machine key, bound to its pre-minted `session_id`
+/// and the user's `dispatch` machine, so a leaked key authenticates only that
+/// session. Returns the plaintext token to inject as `CCTUI_MACHINE_KEY`.
 #[tracing::instrument(
     target = "otel",
     skip_all,
@@ -191,6 +163,7 @@ async fn ensure_dispatch_machine(
 async fn mint_ephemeral_dispatch_key(
     state: &impl DispatchContext,
     user_id: uuid::Uuid,
+    issuer: &AuthContext,
     machine_id: uuid::Uuid,
     session_id: &str,
     timeout_minutes: Option<u32>,
@@ -206,7 +179,7 @@ async fn mint_ephemeral_dispatch_key(
     let lifetime = timeout_minutes
         .map_or(DEFAULT_TTL_SECS, |m| i64::from(m).saturating_mul(60))
         .saturating_add(GRACE_SECS);
-    let expires_at = chrono::Utc::now() + chrono::Duration::seconds(lifetime);
+    let deadline = chrono::Utc::now() + chrono::Duration::seconds(lifetime);
 
     let ceiling =
         cctui_server_kernel::store::acls::user_ceiling(state.dispatch_pool(), user_id).await?;
@@ -225,7 +198,7 @@ async fn mint_ephemeral_dispatch_key(
             session_id: Some(session_id),
             passkey_id: None,
         },
-        cctui_server_kernel::key_authority::Grant::ephemeral_dispatch(&ceiling, expires_at),
+        cctui_server_kernel::key_authority::Grant::ephemeral_dispatch(issuer, &ceiling, deadline),
     )
     .await?;
     tracing::info!(%user_id, %machine_id, %session_id, "minted ephemeral dispatch key");
@@ -672,8 +645,7 @@ async fn validate_dispatch(
 /// the worker's daemon runs AS this one machine without a per-pod enroll. The
 /// shared `dispatch` machine still groups every dispatched session under one
 /// logical machine, but a leaked worker key only impersonates its own session
-/// and expires with it. `ensure_dispatch_machine` is kept for the row (and
-/// `dispatch_key` rotation) it owns.
+/// and expires with it.
 #[tracing::instrument(
     target = "otel",
     skip_all,
@@ -681,27 +653,29 @@ async fn validate_dispatch(
 )]
 async fn inject_worker_credential(
     state: &impl DispatchContext,
-    uid: uuid::Uuid,
+    caller: &AuthContext,
     session_id: &str,
     timeout_minutes: Option<u32>,
     forwarded_payload: &mut serde_json::Value,
 ) -> DispatchResult<()> {
-    let (machine_id, _shared_key) = ensure_dispatch_machine(state, uid).await.map_err(|e| {
+    let uid = caller.user_id;
+    let machine_id = ensure_dispatch_machine(state, uid).await.map_err(|e| {
         tracing::error!("ensure_dispatch_machine failed: {e}");
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ApiError { error: "could not resolve dispatch machine".into() }),
         )
     })?;
-    let key = mint_ephemeral_dispatch_key(state, uid, machine_id, session_id, timeout_minutes)
-        .await
-        .map_err(|e| {
-            tracing::error!("mint_ephemeral_dispatch_key failed: {e}");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiError { error: "could not mint dispatch credential".into() }),
-            )
-        })?;
+    let key =
+        mint_ephemeral_dispatch_key(state, uid, caller, machine_id, session_id, timeout_minutes)
+            .await
+            .map_err(|e| {
+                tracing::error!("mint_ephemeral_dispatch_key failed: {e}");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ApiError { error: "could not mint dispatch credential".into() }),
+                )
+            })?;
     if let Some(obj) = forwarded_payload.as_object_mut() {
         obj.insert("cctui_machine_key".into(), serde_json::Value::String(key));
     }
@@ -1655,7 +1629,7 @@ pub async fn execute_dispatch(
     if let Some(uid) = real_user {
         let routing = resolve_account_routing(state, &req, uid, &mut v.forwarded_payload).await?;
         refuse_weakened_account_rules(state, uid, &routing.mints, additions).await?;
-        inject_worker_credential(state, uid, &v.session_id, req.timeout, &mut v.forwarded_payload)
+        inject_worker_credential(state, ctx, &v.session_id, req.timeout, &mut v.forwarded_payload)
             .await?;
         mint_gateway_env(state, routing.mints, &v.session_id, &mut v.forwarded_payload).await?;
         if let Some(pool_id) = routing.bound_pool {

@@ -365,3 +365,92 @@ async fn a_dispatcher_sockets_key_stops_holding_once_revoked() {
         .unwrap();
     assert_eq!(key.standing().await, Standing::Lapsed, "a revoked key closes its socket");
 }
+
+async fn seed_expiring_dispatcher(pool: &PgPool, user: Uuid, lifetime: &str) -> Uuid {
+    let dispatcher_id = Uuid::new_v4();
+    let hash = cctui_server_kernel::auth::sha256_hex(&format!("dispatcher-{dispatcher_id}"));
+    sqlx::query(
+        "INSERT INTO dispatchers (id, user_id, name, kind, key_hash) \
+         VALUES ($1, $2, $3, 'http', $4)",
+    )
+    .bind(dispatcher_id)
+    .bind(user)
+    .bind(format!("d-{dispatcher_id}"))
+    .bind(&hash)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO auth_keys (user_id, key_hash, kind, dispatcher_id, expires_at) \
+         VALUES ($1, $2, 'dispatcher', $3, now() + $4::interval)",
+    )
+    .bind(user)
+    .bind(&hash)
+    .bind(dispatcher_id)
+    .bind(lifetime)
+    .execute(pool)
+    .await
+    .unwrap();
+    dispatcher_id
+}
+
+async fn worker_key_outlives_dispatcher(pool: &PgPool, worker: &str, dispatcher: Uuid) -> bool {
+    sqlx::query_scalar(
+        "SELECT w.expires_at > d.expires_at FROM auth_keys w, auth_keys d \
+         WHERE w.key_hash = $1 AND d.dispatcher_id = $2",
+    )
+    .bind(cctui_server_kernel::auth::sha256_hex(worker))
+    .bind(dispatcher)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn holding_and_rearming_never_extend_a_worker_key_past_its_dispatchers_key() {
+    with_isolated_database("dispatch_identity_hold_capped", |pool| async move {
+        provisioned(&pool).await;
+        let user = Uuid::new_v4();
+        sqlx::query("INSERT INTO users (id, name, key_hash) VALUES ($1, 'dispatch-owner', 'h')")
+            .bind(user)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let dispatcher = seed_expiring_dispatcher(&pool, user, "2 days").await;
+        let mut queued = request(Uuid::new_v4());
+        queued.machine_key = "cctui_m_capped".to_owned();
+        register_by(&pool, &queued, dispatcher, user).await;
+        sqlx::query(
+            "INSERT INTO auth_keys (user_id, key_hash, kind, session_id, expires_at) \
+             VALUES ($1, $2, 'ephemeral', 'sess-1', now() + interval '31 minutes')",
+        )
+        .bind(user)
+        .bind(cctui_server_kernel::auth::sha256_hex(&queued.machine_key))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert!(hold_queued(&pool, queued.dispatch_id, dispatcher).await.unwrap());
+        assert!(
+            !worker_key_outlives_dispatcher(&pool, &queued.machine_key, dispatcher).await,
+            "a hold stops at the dispatcher key's expiry"
+        );
+
+        sqlx::query(
+            "UPDATE auth_keys SET expires_at = now() + interval '10 minutes' \
+             WHERE dispatcher_id = $1",
+        )
+        .bind(dispatcher)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let pod = pod("cctui-worker-0123456789ab-x7k2p");
+        assert!(claim(&pool, queued.dispatch_id, &pod).await.unwrap().is_some());
+        rearm_held_key(&pool, queued.dispatch_id).await.unwrap();
+        assert!(
+            !worker_key_outlives_dispatcher(&pool, &queued.machine_key, dispatcher).await,
+            "a re-armed key stops at the dispatcher key's expiry"
+        );
+    })
+    .await;
+}

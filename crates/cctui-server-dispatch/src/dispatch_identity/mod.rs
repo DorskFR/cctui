@@ -125,8 +125,9 @@ async fn insert(pool: &PgPool, r: &Registration<'_>) -> Result<bool, sqlx::Error
 /// Keep a queued registration and its sealed worker key alive.
 ///
 /// Only a live, unredeemed registration of `dispatcher_id` is held, for
-/// [`REGISTRATION_TTL_DAYS`] ahead. The key's own lifetime is kept aside so
-/// redeem can re-arm it from the pod's start. `false` when nothing was held.
+/// [`REGISTRATION_TTL_DAYS`] ahead; its key is held no longer than the
+/// dispatcher's own key. The key's own lifetime is kept aside so redeem can
+/// re-arm it from the pod's start. `false` when nothing was held.
 #[tracing::instrument(
     target = "otel",
     skip_all,
@@ -155,7 +156,9 @@ async fn hold_queued(
          expires_at = GREATEST(d.expires_at, now() + make_interval(days => $3)) \
          FROM reg WHERE d.dispatch_id = reg.dispatch_id \
          AND d.redeemed_at IS NULL AND d.expires_at > now() \
-         RETURNING d.machine_key_hash, d.expires_at",
+         RETURNING d.machine_key_hash, LEAST(d.expires_at, ( \
+             SELECT k.expires_at FROM dispatchers r JOIN auth_keys k ON k.key_hash = r.key_hash \
+             WHERE r.id = d.dispatcher_id))",
     )
     .bind(dispatch_id)
     .bind(dispatcher_id)
@@ -177,19 +180,22 @@ async fn hold_queued(
     fields(code.function.name = "rearm_held_key", dispatch_id = %dispatch_id),
 )]
 async fn rearm_held_key(pool: &PgPool, dispatch_id: Uuid) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
     let held: Option<(String, f64)> = sqlx::query_as(
-        "SELECT machine_key_hash, EXTRACT(EPOCH FROM key_lifetime)::float8 \
-         FROM dispatch_identities \
-         WHERE dispatch_id = $1 AND held_at IS NOT NULL AND key_lifetime IS NOT NULL",
+        "SELECT d.machine_key_hash, EXTRACT(EPOCH FROM LEAST(d.key_lifetime, ( \
+             SELECT k.expires_at - now() FROM dispatchers r \
+             JOIN auth_keys k ON k.key_hash = r.key_hash WHERE r.id = d.dispatcher_id)))::float8 \
+         FROM dispatch_identities d \
+         WHERE d.dispatch_id = $1 AND d.held_at IS NOT NULL AND d.key_lifetime IS NOT NULL",
     )
     .bind(dispatch_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await?;
     if let Some((key_hash, lifetime_secs)) = held {
-        cctui_server_kernel::key_authority::rearm_ephemeral_key(pool, &key_hash, lifetime_secs)
+        cctui_server_kernel::key_authority::rearm_ephemeral_key(&mut *tx, &key_hash, lifetime_secs)
             .await?;
     }
-    Ok(())
+    tx.commit().await
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

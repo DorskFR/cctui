@@ -363,34 +363,59 @@ async fn concurrent_dispatches_cannot_forward_past_the_daily_cap() {
 }
 
 #[tokio::test]
-async fn repeated_dispatch_preserves_the_machine_key_and_repairs_a_legacy_missing_key() {
+async fn dispatch_keeps_one_machine_without_a_standing_credential() {
     let Some(f) = Fixture::new(StatusCode::OK, json!({"handle":"job/review"})).await else {
         return;
     };
-    let mut first = None;
-    for _ in 0..2 {
-        let _ = execute_dispatch(&f.host, &f.ctx, Fixture::request(json!({}))).await.unwrap();
-        let machine: (Uuid, String, String) = sqlx::query_as(
+    let machine = || async {
+        sqlx::query_as::<_, (Uuid, Option<String>, String)>(
             "SELECT id, dispatch_key, key_hash FROM machines WHERE kind = 'dispatch'",
         )
         .fetch_one(&f.host.pool)
         .await
-        .unwrap();
-        if let Some(prior) = &first {
-            assert_eq!(prior, &machine);
-        } else {
-            first = Some(machine);
-        }
-    }
-    sqlx::query("UPDATE machines SET dispatch_key = NULL").execute(&f.host.pool).await.unwrap();
+        .unwrap()
+    };
     let _ = execute_dispatch(&f.host, &f.ctx, Fixture::request(json!({}))).await.unwrap();
-    let repaired: (Uuid, String, String) =
-        sqlx::query_as("SELECT id, dispatch_key, key_hash FROM machines WHERE kind = 'dispatch'")
-            .fetch_one(&f.host.pool)
-            .await
-            .unwrap();
-    assert_eq!(repaired.0, first.unwrap().0);
-    assert_eq!(repaired.2, cctui_server_kernel::auth::sha256_hex(&repaired.1));
+    let first = machine().await;
+    assert_eq!(first.1, None, "no plaintext machine key is stored");
+    let _ = execute_dispatch(&f.host, &f.ctx, Fixture::request(json!({}))).await.unwrap();
+    assert_eq!(machine().await.0, first.0, "every dispatch shares one machine");
+
+    let legacy = "cctui_m_left_by_an_older_replica";
+    sqlx::query("UPDATE machines SET dispatch_key = $1, key_hash = $2 WHERE kind = 'dispatch'")
+        .bind(legacy)
+        .bind(cctui_server_kernel::auth::sha256_hex(legacy))
+        .execute(&f.host.pool)
+        .await
+        .unwrap();
+    let _ = execute_dispatch(&f.host, &f.ctx, Fixture::request(json!({}))).await.unwrap();
+    let retired = machine().await;
+    assert_eq!(retired.0, first.0);
+    assert_eq!(retired.1, None, "a key an older replica wrote is cleared");
+    assert_ne!(retired.2, cctui_server_kernel::auth::sha256_hex(legacy), "and stops resolving");
+}
+
+#[tokio::test]
+async fn a_worker_key_never_outlives_the_dispatching_key() {
+    let Some(mut f) = Fixture::new(StatusCode::OK, json!({"handle":"job/review"})).await else {
+        return;
+    };
+    let caller_expiry = chrono::Utc::now() + chrono::Duration::minutes(10);
+    f.ctx.expires_at = Some(caller_expiry);
+    let mut request = Fixture::request(json!({}));
+    request.timeout = Some(600);
+    let _ = execute_dispatch(&f.host, &f.ctx, request).await.unwrap();
+    let (_, forwarded) = f.requests.try_recv().unwrap();
+    let token = forwarded["payload"]["cctui_machine_key"].as_str().unwrap();
+    let within: bool = sqlx::query_scalar(
+        "SELECT expires_at <= $2 FROM auth_keys WHERE key_hash = $1 AND kind = 'ephemeral'",
+    )
+    .bind(cctui_server_kernel::auth::sha256_hex(token))
+    .bind(caller_expiry)
+    .fetch_one(&f.host.pool)
+    .await
+    .unwrap();
+    assert!(within, "the worker key expires with the key that dispatched it");
 }
 
 #[tokio::test]

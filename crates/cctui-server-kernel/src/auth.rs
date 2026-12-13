@@ -606,6 +606,14 @@ impl AuthConfig {
         }
         for token in &admin.tokens {
             let hash = sha256_hex(token);
+            match self.reseed_admin_key(&hash).await {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!("seed_admin: refreshing env key failed: {e}");
+                    continue;
+                }
+            }
             let key = NewKey {
                 user_id: admin_user_id,
                 key_hash: &hash,
@@ -623,6 +631,24 @@ impl AuthConfig {
             }
         }
         tracing::info!(count = admin.tokens.len(), "seeded admin user + env keys");
+    }
+
+    /// Give an already seeded env admin key every current scope. `false` when it
+    /// is not registered yet.
+    async fn reseed_admin_key(&self, hash: &str) -> Result<bool, sqlx::Error> {
+        let Some(id) = sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM auth_keys WHERE key_hash = $1 AND user_id = $2 AND kind = 'admin'",
+        )
+        .bind(hash)
+        .bind(Uuid::nil())
+        .fetch_optional(&self.pool)
+        .await?
+        else {
+            return Ok(false);
+        };
+        let grant = crate::key_authority::Grant::bootstrap_admin();
+        crate::store::acls::grant_key(&self.pool, id, grant.scopes().iter().copied()).await?;
+        Ok(true)
     }
 
     /// Purge a cached entry by its key hash, here and on every peer replica.
@@ -1122,8 +1148,8 @@ pub struct NewKey<'a> {
     pub passkey_id: Option<Uuid>,
 }
 
-/// Register a freshly-minted key and its grant. Returns the key id.
-
+/// Register a freshly-minted key and its grant. Returns the key id; a hash
+/// that is already registered is an error, never merged into the existing key.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "register_key", user_id = %key.user_id, machine_id = ?key.machine_id))]
 pub async fn register_key<'c>(
     exec: impl sqlx::Acquire<'c, Database = sqlx::Postgres>,
@@ -1131,12 +1157,12 @@ pub async fn register_key<'c>(
     grant: crate::key_authority::Grant,
 ) -> Result<Uuid, sqlx::Error> {
     let mut tx = exec.begin().await?;
-    let key_id: (Uuid,) = sqlx::query_as(
+    let key_id: Option<(Uuid,)> = sqlx::query_as(
         "INSERT INTO auth_keys \
            (user_id, key_hash, key_preview, label, kind, machine_id, dispatcher_id, expires_at, \
             passkey_id, session_id) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
-         ON CONFLICT (key_hash) DO UPDATE SET label = EXCLUDED.label \
+         ON CONFLICT (key_hash) DO NOTHING \
          RETURNING id",
     )
     .bind(key.user_id)
@@ -1149,12 +1175,15 @@ pub async fn register_key<'c>(
     .bind(grant.expires_at())
     .bind(key.passkey_id)
     .bind(key.session_id)
-    .fetch_one(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
-    crate::store::acls::grant_key(&mut *tx, key_id.0, grant.scopes().iter().copied()).await?;
+    let (key_id,) = key_id.ok_or_else(|| {
+        sqlx::Error::InvalidArgument("this key hash is already registered".to_owned())
+    })?;
+    crate::store::acls::grant_key(&mut *tx, key_id, grant.scopes().iter().copied()).await?;
     tx.commit().await?;
     forget_miss(key.key_hash);
-    Ok(key_id.0)
+    Ok(key_id)
 }
 
 /// Whether the credential behind `ctx` belongs to a person rather than a
