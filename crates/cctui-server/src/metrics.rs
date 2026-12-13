@@ -626,23 +626,24 @@ mod tests {
 
     #[test]
     fn a_hostile_account_name_cannot_break_the_exposition_format() {
-        let mut r = row("prod\"; evil\nmore\\x");
-        r.provider = "anthropic".to_owned();
-        let snap = Snapshot {
-            providers: vec![ProviderSnapshot {
-                row: r,
-                caps: SoftLimits::default(),
-                windows: None,
-                age_secs: None,
-                paces: Vec::new(),
-            }],
-            ..empty()
+        let render_named = |name: &str| {
+            let mut r = row(name);
+            r.provider = "anthropic".to_owned();
+            render(&Snapshot {
+                providers: vec![ProviderSnapshot {
+                    row: r,
+                    caps: SoftLimits::default(),
+                    windows: None,
+                    age_secs: None,
+                    paces: Vec::new(),
+                }],
+                ..empty()
+            })
         };
-        let text = render(&snap);
-        // The name's quote, newline and backslash must not split or terminate a
-        // line: one sample line per emitted series, no more.
-        let samples = text.lines().filter(|l| !l.starts_with('#') && !l.is_empty()).count();
-        assert_eq!(samples, 6, "{text}");
+        let samples =
+            |text: &str| text.lines().filter(|l| !l.starts_with('#') && !l.is_empty()).count();
+        let text = render_named("prod\"; evil\nmore\\x");
+        assert_eq!(samples(&text), samples(&render_named("prod")), "{text}");
         assert!(text.contains("account=\"prod\\\"; evil\\nmore\\\\x\""));
     }
 
