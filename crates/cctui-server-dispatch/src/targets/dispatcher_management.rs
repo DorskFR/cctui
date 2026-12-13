@@ -307,11 +307,9 @@ pub async fn delete_dispatcher<S: DispatchCore>(
     if res.rows_affected() == 0 {
         return Err(refuse(StatusCode::NOT_FOUND, "dispatcher not found"));
     }
-    let revoked = revoke_dispatcher_keys(&mut *tx, id).await.map_err(|e| db_err(&e))?;
+    revoke_dispatcher_keys(&mut *tx, id).await.map_err(|e| db_err(&e))?;
     tx.commit().await.map_err(|e| db_err(&e))?;
-    for hash in &revoked {
-        state.auth_config().purge(hash);
-    }
+    state.auth_config().purge_all();
 
     // Drop any live connection so the dispatcher can't keep operating under a
     // removed identity (it'll fail to re-auth on reconnect).

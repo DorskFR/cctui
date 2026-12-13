@@ -969,8 +969,8 @@ impl AuthConfig {
     }
 
     /// Resolve a token hash against the unified `auth_keys` table, gating on the owning user
-    /// being live (revoked/disabled cascades) and the key itself being live (not
-    /// revoked/expired).
+    /// being live (revoked/disabled cascades), the key itself being live (not
+    /// revoked/expired), and a worker key's dispatcher still authenticating.
     ///
     /// Scopes = `key_acls` ∩ `user_acls`, narrowed to [`worker_key_scopes`] for a
     /// session-bound worker key.
@@ -997,7 +997,14 @@ impl AuthConfig {
              WHERE k.key_hash = $1 \
              AND k.revoked_at IS NULL \
              AND (k.expires_at IS NULL OR k.expires_at > now()) \
-             AND u.revoked_at IS NULL AND u.disabled_at IS NULL",
+             AND u.revoked_at IS NULL AND u.disabled_at IS NULL \
+             AND (k.worker_dispatcher_id IS NULL OR EXISTS ( \
+                 SELECT 1 FROM dispatchers d JOIN users o ON o.id = d.user_id \
+                 WHERE d.id = k.worker_dispatcher_id \
+                 AND d.revoked_at IS NULL AND d.deleted_at IS NULL \
+                 AND o.revoked_at IS NULL AND o.disabled_at IS NULL \
+                 AND NOT EXISTS (SELECT 1 FROM auth_keys dk WHERE dk.key_hash = d.key_hash \
+                     AND (dk.revoked_at IS NOT NULL OR dk.expires_at <= now()))))",
         )
         .bind(hash)
         .fetch_optional(&self.pool)

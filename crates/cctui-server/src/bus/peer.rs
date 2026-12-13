@@ -1637,7 +1637,7 @@ mod tests {
     /// and answers `deduplicated` before minting, registering or recording.
     #[tokio::test]
     async fn a_dispatch_on_the_replica_without_the_dispatcher_is_deduplicated_before_any_prep() {
-        use cctui_server_dispatch::dispatch::execute_dispatch;
+        use cctui_server_dispatch::dispatch::{Credential, execute_dispatch};
         use cctui_server_kernel::auth::{AuthContext, Scope};
         let Some(pool) = presence_pool().await else { return };
         let pod_a = format!("cct1749-a-{}", Uuid::new_v4().simple());
@@ -1692,7 +1692,7 @@ mod tests {
             provider: None,
             accounts: Vec::new(),
         };
-        let outcome = execute_dispatch(&replica_b, &ctx, request).await;
+        let outcome = execute_dispatch(&replica_b, &ctx, Credential::Server, request).await;
         let asked = tokio::time::timeout(std::time::Duration::from_secs(5), fake).await;
 
         let session = outcome.as_ref().map(|(_, r)| r.session_id.clone()).unwrap_or_default();

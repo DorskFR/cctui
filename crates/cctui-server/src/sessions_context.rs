@@ -445,7 +445,8 @@ impl SessionsDispatch for AppState {
         ctx: &AuthContext,
         req: DispatchRequest,
     ) -> DispatchResult<Forwarded> {
-        cctui_server_dispatch::dispatch::execute_dispatch(self, ctx, req).await
+        let server = cctui_server_dispatch::dispatch::Credential::Server;
+        cctui_server_dispatch::dispatch::execute_dispatch(self, ctx, server, req).await
     }
     fn dispatch_archive_clamp(&self, data: &mut Value) {
         cctui_server_dispatch::dispatch_archive::clamp(data);

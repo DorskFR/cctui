@@ -109,6 +109,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "spawn_scope",
         sql: include_str!("../../schema/core/0020_spawn_scope.sql"),
     },
+    Migration {
+        version: 21,
+        name: "worker_key_dispatcher",
+        sql: include_str!("../../schema/core/0021_worker_key_dispatcher.sql"),
+    },
 ];
 
 const LEGACY_LAST: &str = include_str!("../../../../migrations/191_file_blobs.up.sql");

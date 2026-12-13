@@ -485,6 +485,24 @@ pub async fn rearm_ephemeral_key(
     .rows_affected())
 }
 
+/// Tie a worker key to the enrolled dispatcher running it: from then on it
+/// authenticates only while that dispatcher does.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "bind_worker_key"))]
+pub async fn bind_worker_key(
+    exec: impl PgExecutor<'_>,
+    key_id: Uuid,
+    dispatcher_id: Uuid,
+) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query(
+        "UPDATE auth_keys SET worker_dispatcher_id = $2 WHERE id = $1 AND kind = 'ephemeral'",
+    )
+    .bind(key_id)
+    .bind(dispatcher_id)
+    .execute(exec)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::Duration;

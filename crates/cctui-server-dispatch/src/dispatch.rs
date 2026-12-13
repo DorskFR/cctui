@@ -6,7 +6,7 @@ use axum::Json;
 use axum::http::StatusCode;
 use cctui_proto::api::{ApiError, DispatchRequest, DispatchResponse};
 use cctui_server_kernel::accounts_types::{AccountResolutionContext, MintContext};
-use cctui_server_kernel::auth::{AuthContext, machine_token, mint_secret, sha256_hex};
+use cctui_server_kernel::auth::{AuthContext, Scope, machine_token, mint_secret, sha256_hex};
 use tracing::Instrument;
 
 /// What a dispatch notice reports; the host routes each event its own way.
@@ -147,6 +147,59 @@ async fn ensure_dispatch_machine(
     Ok(id)
 }
 
+/// Who a dispatch acts as when it mints its worker key.
+#[derive(Debug, Clone, Copy)]
+pub enum Credential<'a> {
+    /// The hash of the secret the caller presented, re-read under lock at mint.
+    Presented(&'a str),
+    /// The server acting on a user's behalf from that user's current ceiling.
+    Server,
+}
+
+struct WorkerKey<'a> {
+    machine_id: uuid::Uuid,
+    session_id: &'a str,
+    timeout_minutes: Option<u32>,
+    dispatcher_id: Option<uuid::Uuid>,
+}
+
+fn mint_failed(e: &sqlx::Error) -> (StatusCode, Json<ApiError>) {
+    tracing::error!("mint_ephemeral_dispatch_key failed: {e}");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(ApiError { error: "could not mint dispatch credential".into() }),
+    )
+}
+
+/// The caller as it stands now, locked until `tx` ends.
+async fn standing_issuer(
+    tx: &mut sqlx::PgConnection,
+    issuer: &AuthContext,
+    credential: Credential<'_>,
+) -> DispatchResult<AuthContext> {
+    let issuer = match credential {
+        Credential::Presented(hash) => {
+            cctui_server_kernel::key_authority::lock_caller(tx, issuer, hash, issuer.user_id)
+                .await
+                .map_err(|e| mint_failed(&e))?
+                .ok_or_else(|| {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        Json(ApiError { error: "this key is no longer valid".into() }),
+                    )
+                })?
+        }
+        Credential::Server => issuer.clone(),
+    };
+    if !issuer.has(Scope::Dispatch) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(ApiError { error: "this key no longer holds the dispatch scope".into() }),
+        ));
+    }
+    Ok(issuer)
+}
+
 /// Mint a dispatched worker's machine key, bound to its pre-minted `session_id`
 /// and the user's `dispatch` machine, so a leaked key authenticates only that
 /// session. Returns the plaintext token to inject as `CCTUI_MACHINE_KEY`.
@@ -155,53 +208,63 @@ async fn ensure_dispatch_machine(
     skip_all,
     fields(
         code.function.name = "mint_ephemeral_dispatch_key",
-        user_id = %user_id,
-        machine_id = %machine_id,
-        session_id = %session_id,
+        user_id = %issuer.user_id,
+        machine_id = %worker.machine_id,
+        session_id = %worker.session_id,
     ),
 )]
 async fn mint_ephemeral_dispatch_key(
     state: &impl DispatchContext,
-    user_id: uuid::Uuid,
     issuer: &AuthContext,
-    machine_id: uuid::Uuid,
-    session_id: &str,
-    timeout_minutes: Option<u32>,
-) -> Result<String, sqlx::Error> {
+    credential: Credential<'_>,
+    worker: &WorkerKey<'_>,
+) -> DispatchResult<String> {
     // TTL = session deadline + grace. Fall back to a generous default when the
     // dispatch carries no timeout so the key still outlives a long run, then is
     // swept by the reaper. Grace covers post-deadline teardown/heartbeat.
     const GRACE_SECS: i64 = 30 * 60;
     const DEFAULT_TTL_SECS: i64 = 24 * 60 * 60;
-    let secret = mint_secret();
-    let token = machine_token(&secret);
+    let token = machine_token(&mint_secret());
     let key_hash = sha256_hex(&token);
-    let lifetime = timeout_minutes
+    let lifetime = worker
+        .timeout_minutes
         .map_or(DEFAULT_TTL_SECS, |m| i64::from(m).saturating_mul(60))
         .saturating_add(GRACE_SECS);
     let deadline = chrono::Utc::now() + chrono::Duration::seconds(lifetime);
 
-    let ceiling =
-        cctui_server_kernel::store::acls::user_ceiling(state.dispatch_pool(), user_id).await?;
+    let user_id = issuer.user_id;
+    let mut tx = state.dispatch_pool().begin().await.map_err(|e| mint_failed(&e))?;
+    let issuer = standing_issuer(&mut tx, issuer, credential).await?;
+    let ceiling = cctui_server_kernel::store::acls::user_ceiling(&mut *tx, user_id)
+        .await
+        .map_err(|e| mint_failed(&e))?;
     let preview = cctui_server_kernel::auth::token_preview(&token);
-    let label = format!("dispatch session {session_id}");
-    cctui_server_kernel::auth::register_key(
-        state.dispatch_pool(),
+    let label = format!("dispatch session {}", worker.session_id);
+    let key_id = cctui_server_kernel::auth::register_key(
+        &mut *tx,
         cctui_server_kernel::auth::NewKey {
             user_id,
             key_hash: &key_hash,
             key_preview: Some(&preview),
             label: Some(&label),
             kind: "ephemeral",
-            machine_id: Some(machine_id),
+            machine_id: Some(worker.machine_id),
             dispatcher_id: None,
-            session_id: Some(session_id),
+            session_id: Some(worker.session_id),
             passkey_id: None,
         },
-        cctui_server_kernel::key_authority::Grant::ephemeral_dispatch(issuer, &ceiling, deadline),
+        cctui_server_kernel::key_authority::Grant::ephemeral_dispatch(&issuer, &ceiling, deadline),
     )
-    .await?;
-    tracing::info!(%user_id, %machine_id, %session_id, "minted ephemeral dispatch key");
+    .await
+    .map_err(|e| mint_failed(&e))?;
+    if let Some(dispatcher_id) = worker.dispatcher_id {
+        cctui_server_kernel::key_authority::bind_worker_key(&mut *tx, key_id, dispatcher_id)
+            .await
+            .map_err(|e| mint_failed(&e))?;
+    }
+    tx.commit().await.map_err(|e| mint_failed(&e))?;
+    tracing::info!(%user_id, machine_id = %worker.machine_id, session_id = %worker.session_id,
+        "minted ephemeral dispatch key");
     Ok(token)
 }
 
@@ -654,28 +717,20 @@ async fn validate_dispatch(
 async fn inject_worker_credential(
     state: &impl DispatchContext,
     caller: &AuthContext,
+    credential: Credential<'_>,
     session_id: &str,
-    timeout_minutes: Option<u32>,
+    (timeout_minutes, dispatcher_id): (Option<u32>, Option<uuid::Uuid>),
     forwarded_payload: &mut serde_json::Value,
 ) -> DispatchResult<()> {
-    let uid = caller.user_id;
-    let machine_id = ensure_dispatch_machine(state, uid).await.map_err(|e| {
+    let machine_id = ensure_dispatch_machine(state, caller.user_id).await.map_err(|e| {
         tracing::error!("ensure_dispatch_machine failed: {e}");
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ApiError { error: "could not resolve dispatch machine".into() }),
         )
     })?;
-    let key =
-        mint_ephemeral_dispatch_key(state, uid, caller, machine_id, session_id, timeout_minutes)
-            .await
-            .map_err(|e| {
-                tracing::error!("mint_ephemeral_dispatch_key failed: {e}");
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ApiError { error: "could not mint dispatch credential".into() }),
-                )
-            })?;
+    let worker = WorkerKey { machine_id, session_id, timeout_minutes, dispatcher_id };
+    let key = mint_ephemeral_dispatch_key(state, caller, credential, &worker).await?;
     if let Some(obj) = forwarded_payload.as_object_mut() {
         obj.insert("cctui_machine_key".into(), serde_json::Value::String(key));
     }
@@ -1607,6 +1662,7 @@ async fn refuse_weakened_account_rules(
 pub async fn execute_dispatch(
     state: &impl DispatchContext,
     ctx: &AuthContext,
+    credential: Credential<'_>,
     mut req: DispatchRequest,
 ) -> DispatchResult<Forwarded> {
     let real_user = (ctx.user_id != uuid::Uuid::nil()).then_some(ctx.user_id);
@@ -1629,8 +1685,9 @@ pub async fn execute_dispatch(
     if let Some(uid) = real_user {
         let routing = resolve_account_routing(state, &req, uid, &mut v.forwarded_payload).await?;
         refuse_weakened_account_rules(state, uid, &routing.mints, additions).await?;
-        inject_worker_credential(state, ctx, &v.session_id, req.timeout, &mut v.forwarded_payload)
-            .await?;
+        let worker = (req.timeout, v.enrolled.as_ref().map(|e| e.dispatcher_id()));
+        let payload = &mut v.forwarded_payload;
+        inject_worker_credential(state, ctx, credential, &v.session_id, worker, payload).await?;
         mint_gateway_env(state, routing.mints, &v.session_id, &mut v.forwarded_payload).await?;
         if let Some(pool_id) = routing.bound_pool {
             crate::hooks::DispatchAccountResolution::stamp_pool(state, &v.session_id, pool_id)

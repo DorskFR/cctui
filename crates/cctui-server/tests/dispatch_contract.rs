@@ -6,7 +6,9 @@ use axum::http::{HeaderMap, StatusCode};
 use cctui_proto::api::{DispatchRequest, SpawnCapability};
 use cctui_server_accounts::account_resolve::AccountResolutionContext;
 use cctui_server_accounts::gateway::mint::MintContext;
-use cctui_server_dispatch::dispatch::{DispatchContext, DispatchNotification, execute_dispatch};
+use cctui_server_dispatch::dispatch::{
+    Credential, DispatchContext, DispatchNotification, execute_dispatch,
+};
 use cctui_server_dispatch::dispatchers::Registry;
 use cctui_server_dispatch::dispatchers::http::HttpDispatcher;
 use cctui_server_kernel::auth::{AuthContext, Scope};
@@ -217,7 +219,8 @@ async fn dispatch_mints_scoped_worker_identity_and_records_the_forward_without_w
     };
     let request =
         Fixture::request(json!({"prompt_file":"review", "env":{"FEATURE_FLAG":"fixture"}}));
-    let (status, reply) = execute_dispatch(&f.host, &f.ctx, request).await.unwrap();
+    let (status, reply) =
+        execute_dispatch(&f.host, &f.ctx, Credential::Server, request).await.unwrap();
     assert_eq!(status, StatusCode::ACCEPTED);
     let (headers, forwarded) = f.requests.try_recv().unwrap();
     assert_eq!(headers["authorization"], "Bearer fixture-token");
@@ -260,12 +263,15 @@ async fn dispatch_rejects_scope_and_reserved_environment_before_minting_a_worker
         return;
     };
     f.ctx.scopes.remove(&Scope::Dispatch);
-    let error = execute_dispatch(&f.host, &f.ctx, Fixture::request(json!({}))).await.unwrap_err();
+    let error = execute_dispatch(&f.host, &f.ctx, Credential::Server, Fixture::request(json!({})))
+        .await
+        .unwrap_err();
     assert_eq!(error.0, StatusCode::FORBIDDEN);
     f.ctx.scopes.insert(Scope::Dispatch);
     let error = execute_dispatch(
         &f.host,
         &f.ctx,
+        Credential::Server,
         Fixture::request(json!({"env":{"TASK_VALUE":"spoofed"}})),
     )
     .await
@@ -301,7 +307,7 @@ async fn refusal_and_deduplication_refund_policy_capacity_and_keep_children_disa
         for _ in 0..2 {
             let mut request = Fixture::request(json!({"spawn_capability":{"max_children":10}}));
             request.session_id = Some("logical-review".into());
-            let outcome = execute_dispatch(&f.host, &f.ctx, request).await;
+            let outcome = execute_dispatch(&f.host, &f.ctx, Credential::Server, request).await;
             assert_eq!(outcome.as_ref().map_or_else(|e| e.0, |ok| ok.0), expected);
             let (_, delivered) = f.requests.try_recv().unwrap();
             assert!(delivered["payload"].get("spawn_capability").is_none());
@@ -347,8 +353,8 @@ async fn concurrent_dispatches_cannot_forward_past_the_daily_cap() {
     .await
     .unwrap();
     let (a, b) = tokio::join!(
-        execute_dispatch(&f.host, &f.ctx, Fixture::request(json!({}))),
-        execute_dispatch(&f.host, &f.ctx, Fixture::request(json!({}))),
+        execute_dispatch(&f.host, &f.ctx, Credential::Server, Fixture::request(json!({}))),
+        execute_dispatch(&f.host, &f.ctx, Credential::Server, Fixture::request(json!({}))),
     );
     assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1);
     let rejected = if let Err(e) = a { e } else { b.unwrap_err() };
@@ -375,10 +381,14 @@ async fn dispatch_keeps_one_machine_without_a_standing_credential() {
         .await
         .unwrap()
     };
-    let _ = execute_dispatch(&f.host, &f.ctx, Fixture::request(json!({}))).await.unwrap();
+    let _ = execute_dispatch(&f.host, &f.ctx, Credential::Server, Fixture::request(json!({})))
+        .await
+        .unwrap();
     let first = machine().await;
     assert_eq!(first.1, None, "no plaintext machine key is stored");
-    let _ = execute_dispatch(&f.host, &f.ctx, Fixture::request(json!({}))).await.unwrap();
+    let _ = execute_dispatch(&f.host, &f.ctx, Credential::Server, Fixture::request(json!({})))
+        .await
+        .unwrap();
     assert_eq!(machine().await.0, first.0, "every dispatch shares one machine");
 
     let legacy = "cctui_m_left_by_an_older_replica";
@@ -388,7 +398,9 @@ async fn dispatch_keeps_one_machine_without_a_standing_credential() {
         .execute(&f.host.pool)
         .await
         .unwrap();
-    let _ = execute_dispatch(&f.host, &f.ctx, Fixture::request(json!({}))).await.unwrap();
+    let _ = execute_dispatch(&f.host, &f.ctx, Credential::Server, Fixture::request(json!({})))
+        .await
+        .unwrap();
     let retired = machine().await;
     assert_eq!(retired.0, first.0);
     assert_eq!(retired.1, None, "a key an older replica wrote is cleared");
@@ -404,7 +416,7 @@ async fn a_worker_key_never_outlives_the_dispatching_key() {
     f.ctx.expires_at = Some(caller_expiry);
     let mut request = Fixture::request(json!({}));
     request.timeout = Some(600);
-    let _ = execute_dispatch(&f.host, &f.ctx, request).await.unwrap();
+    let _ = execute_dispatch(&f.host, &f.ctx, Credential::Server, request).await.unwrap();
     let (_, forwarded) = f.requests.try_recv().unwrap();
     let token = forwarded["payload"]["cctui_machine_key"].as_str().unwrap();
     let within: bool = sqlx::query_scalar(
@@ -429,7 +441,8 @@ async fn a_dispatched_worker_payload_carries_the_effective_hook_policy() {
         "hook_policy": {"rules": []},
         "hook_rules": [{"event": "PreToolUse", "tool": "shell", "command": "audit"}],
     }));
-    let (status, reply) = execute_dispatch(&f.host, &f.ctx, request).await.unwrap();
+    let (status, reply) =
+        execute_dispatch(&f.host, &f.ctx, Credential::Server, request).await.unwrap();
     assert_eq!(status, StatusCode::ACCEPTED);
     let (_, forwarded) = f.requests.try_recv().unwrap();
     assert!(forwarded["payload"].get("hook_rules").is_none());
@@ -450,6 +463,7 @@ async fn a_dispatched_worker_payload_carries_the_effective_hook_policy() {
     let refused = execute_dispatch(
         &f.host,
         &f.ctx,
+        Credential::Server,
         Fixture::request(json!({"prompt_file": "review", "hook_rules": [{
             "event": "PreToolUse", "tool": "shell",
             "command": no_direct_harness_rule().command, "timeout_secs": 1,
@@ -498,7 +512,7 @@ async fn weakening_an_account_hook_rule_is_refused_before_any_worker_credential_
         "event": "PreToolUse", "tool": "shell", "command": "account-audit", "timeout_secs": 1,
     }]}));
     request.account = Some("reviewer".into());
-    let refused = execute_dispatch(&f.host, &f.ctx, request).await.unwrap_err();
+    let refused = execute_dispatch(&f.host, &f.ctx, Credential::Server, request).await.unwrap_err();
     assert_eq!(refused.0, StatusCode::BAD_REQUEST);
     assert!(refused.1.error.contains("add-only"), "{}", refused.1.error);
     let count = |sql: &'static str| {
@@ -514,7 +528,7 @@ async fn weakening_an_account_hook_rule_is_refused_before_any_worker_credential_
         "event": "PreToolUse", "tool": "shell", "command": "account-audit",
     }]}));
     request.account = Some("reviewer".into());
-    let (status, _) = execute_dispatch(&f.host, &f.ctx, request).await.unwrap();
+    let (status, _) = execute_dispatch(&f.host, &f.ctx, Credential::Server, request).await.unwrap();
     assert_eq!(status, StatusCode::ACCEPTED);
     assert_eq!(count("SELECT count(*) FROM session_tokens").await, 1);
 }
@@ -564,7 +578,8 @@ async fn an_enrolled_dispatchers_reported_exposure_lands_on_the_dispatch_record(
         });
         let mut request = Fixture::request(json!({"prompt_file": "review"}));
         request.dispatcher = "enrolled".into();
-        let (status, reply) = execute_dispatch(&f.host, &f.ctx, request).await.unwrap();
+        let (status, reply) =
+            execute_dispatch(&f.host, &f.ctx, Credential::Server, request).await.unwrap();
         fake.await.unwrap();
         assert_eq!(status, StatusCode::ACCEPTED);
         assert_eq!(reply.exposure, reported);
@@ -673,7 +688,8 @@ async fn count(pool: &PgPool, sql: &'static str) -> i64 {
 async fn a_dispatch_onto_a_live_worker_is_deduplicated_before_any_key_token_or_record() {
     let Some(f) = Fixture::new(StatusCode::OK, json!({})).await else { return };
     let seen = enrolled_dispatcher(&f, Probe::Live).await;
-    let (status, reply) = execute_dispatch(&f.host, &f.ctx, logical_request()).await.unwrap();
+    let (status, reply) =
+        execute_dispatch(&f.host, &f.ctx, Credential::Server, logical_request()).await.unwrap();
     assert_eq!(status, StatusCode::ACCEPTED);
     assert_eq!(reply.status, "deduplicated");
     assert_eq!(reply.handle, "jobs/worker/first-session");
@@ -702,7 +718,8 @@ async fn a_terminal_unanswered_or_unannounced_check_takes_the_full_dispatch_path
         let Some(f) = Fixture::new(StatusCode::OK, json!({})).await else { return };
         let seen = enrolled_dispatcher(&f, probe).await;
         let started = std::time::Instant::now();
-        let (status, reply) = execute_dispatch(&f.host, &f.ctx, logical_request()).await.unwrap();
+        let (status, reply) =
+            execute_dispatch(&f.host, &f.ctx, Credential::Server, logical_request()).await.unwrap();
         assert_eq!(status, StatusCode::ACCEPTED, "{probe:?}");
         assert_eq!(reply.status, "redispatched", "{probe:?}");
         assert_eq!(*seen.lock().unwrap(), frames, "{probe:?}");
@@ -926,7 +943,9 @@ async fn a_dispatch_whose_ack_is_lost_is_reconciled_once_on_dispatcher_reconnect
     let Some(mut f) = Fixture::new(StatusCode::OK, json!({})).await else { return };
     let sent = scripted(&mut f, || None);
     let refused =
-        execute_dispatch(&f.host, &f.ctx, scripted_request("lost-ack")).await.unwrap_err();
+        execute_dispatch(&f.host, &f.ctx, Credential::Server, scripted_request("lost-ack"))
+            .await
+            .unwrap_err();
     assert_eq!(refused.0, StatusCode::GATEWAY_TIMEOUT);
     let (request_id, sid) = sent.lock().unwrap()[0].clone();
     let pool = &f.host.pool;
@@ -985,7 +1004,9 @@ async fn a_reply_from_another_dispatcher_is_refused_and_leaves_the_dispatch_pend
     let Some(mut f) = Fixture::new(StatusCode::OK, json!({})).await else { return };
     let sent = scripted(&mut f, || None);
     let unconfirmed =
-        execute_dispatch(&f.host, &f.ctx, scripted_request("foreign")).await.unwrap_err();
+        execute_dispatch(&f.host, &f.ctx, Credential::Server, scripted_request("foreign"))
+            .await
+            .unwrap_err();
     assert_eq!(unconfirmed.0, StatusCode::GATEWAY_TIMEOUT);
     let (request_id, sid) = sent.lock().unwrap()[0].clone();
     let pool = &f.host.pool;
@@ -1055,7 +1076,8 @@ async fn an_enrolled_dispatch_is_pending_under_its_dispatcher_until_confirmed() 
     });
     let mut request = Fixture::request(json!({"prompt_file": "review"}));
     request.dispatcher = "enrolled".into();
-    let (status, reply) = execute_dispatch(&f.host, &f.ctx, request).await.unwrap();
+    let (status, reply) =
+        execute_dispatch(&f.host, &f.ctx, Credential::Server, request).await.unwrap();
     assert_eq!(status, StatusCode::ACCEPTED);
     assert_eq!(fake.await.unwrap(), (reply.0.session_id, Some(id)));
     assert_eq!(count(&f.host.pool, "SELECT count(*) FROM dispatch_pending").await, 0);
@@ -1067,7 +1089,9 @@ async fn a_confirmed_dispatch_clears_its_pending_handle_and_is_not_replayed() {
     let Some(mut f) = Fixture::new(StatusCode::OK, json!({})).await else { return };
     let sent = scripted(&mut f, || Some(Ok("jobs/confirmed")));
     let (status, _) =
-        execute_dispatch(&f.host, &f.ctx, scripted_request("confirmed")).await.unwrap();
+        execute_dispatch(&f.host, &f.ctx, Credential::Server, scripted_request("confirmed"))
+            .await
+            .unwrap();
     assert_eq!(status, StatusCode::ACCEPTED);
     let pool = &f.host.pool;
     assert_eq!(count(pool, "SELECT count(*) FROM dispatch_pending").await, 0);
@@ -1093,14 +1117,18 @@ async fn a_failed_dispatch_or_a_refused_replay_clears_the_pending_handle() {
     use cctui_server_dispatch::dispatch::{Reconciled, reconcile_unconfirmed};
     let Some(mut f) = Fixture::new(StatusCode::OK, json!({})).await else { return };
     scripted(&mut f, || Some(Err("no capacity")));
-    let refused = execute_dispatch(&f.host, &f.ctx, scripted_request("failed")).await.unwrap_err();
+    let refused = execute_dispatch(&f.host, &f.ctx, Credential::Server, scripted_request("failed"))
+        .await
+        .unwrap_err();
     assert_eq!(refused.0, StatusCode::BAD_GATEWAY);
     let pool = &f.host.pool.clone();
     assert_eq!(count(pool, "SELECT count(*) FROM dispatch_pending").await, 0);
 
     let sent = scripted(&mut f, || None);
     let unconfirmed =
-        execute_dispatch(&f.host, &f.ctx, scripted_request("refused-late")).await.unwrap_err();
+        execute_dispatch(&f.host, &f.ctx, Credential::Server, scripted_request("refused-late"))
+            .await
+            .unwrap_err();
     assert_eq!(unconfirmed.0, StatusCode::GATEWAY_TIMEOUT);
     let (request_id, sid) = sent.lock().unwrap()[0].clone();
     let dispatcher = Uuid::new_v4();
