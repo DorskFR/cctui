@@ -867,34 +867,19 @@ pub async fn mint_user_key<S: IdentityContext>(
     let hash = sha256_hex(&token);
     let preview = cctui_server_kernel::auth::token_preview(&token);
 
-    sqlx::query(
-        "INSERT INTO user_tokens (user_id, token_hash, label, expires_at, token_preview) \
-         VALUES ($1, $2, $3, $4, $5)",
-    )
-    .bind(user_id)
-    .bind(&hash)
-    .bind(req.label.as_deref())
-    .bind(expires_at)
-    .bind(&preview)
-    .execute(&mut *tx)
-    .await?;
-
-    let key_id = cctui_server_kernel::auth::register_key(
-        &mut *tx,
-        cctui_server_kernel::auth::NewKey {
-            user_id,
-            key_hash: &hash,
-            key_preview: Some(&preview),
-            label: req.label.as_deref(),
-            kind: "user",
-            machine_id: None,
-            dispatcher_id: None,
-            session_id: None,
-            passkey_id: None,
-        },
-        grant,
-    )
-    .await?;
+    let key = cctui_server_kernel::auth::NewKey {
+        user_id,
+        key_hash: &hash,
+        key_preview: Some(&preview),
+        label: req.label.as_deref(),
+        kind: "user",
+        machine_id: None,
+        dispatcher_id: None,
+        session_id: None,
+        passkey_id: None,
+    };
+    key_authority::mirror_user_token(&mut *tx, &key, &grant).await?;
+    let key_id = cctui_server_kernel::auth::register_key(&mut *tx, key, grant).await?;
     tx.commit().await?;
     tracing::info!(%user_id, %key_id, ?granted, ?expires_at, "key minted");
     Ok(Json(MintKeyResponse { id: key_id, key: token, scopes: granted, expires_at }))

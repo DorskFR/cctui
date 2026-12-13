@@ -22,12 +22,6 @@ const TEST_ONLY: [&str; 1] = ["fixture"];
 /// where it is: `(file, rule, reason)`.
 const ALLOWED: &[(&str, &str, &str)] = &[
     (
-        "cctui-server-accounts/src/identity/admin.rs",
-        "user_tokens insert",
-        "mint_user_key writes the token listing row beside register_key; \
-         key_authority::mirror_user_token is the kernel writer to move it to",
-    ),
-    (
         "cctui-server-dispatch/src/targets/enrollment.rs",
         "machines.key_hash",
         "the machine row carries the hash its auth_keys row authenticates, inserted in the \
