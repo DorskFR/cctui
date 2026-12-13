@@ -100,6 +100,12 @@ describe('dispatcherColumns', () => {
 		const hidden = cols.filter((c) => c.hideBelow).map((c) => c.key);
 		expect(hidden).toEqual(['key', 'seen']);
 	});
+
+	it('labels the key on the card meta line, and gives it a fixed width the name can count on', () => {
+		expect(byKey.key.role).toBe('meta');
+		expect(byKey.key.width).toBe('10rem');
+		expect(byKey.key.hideBelow).toBe('lg');
+	});
 });
 
 describe('formatExpiry', () => {

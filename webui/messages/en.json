@@ -716,7 +716,6 @@
 	"dispatch_binding_group_accounts": "Accounts",
 	"dispatch_binding_group_pools": "Pools",
 	"dispatch_binding_hint": "A dispatch that names no account routes through this. A pool elects one of its members per dispatch, so a member that runs out is skipped instead of failing the job.",
-	"dispatch_col_actions": "Actions",
 	"dispatch_col_key": "Key",
 	"dispatch_col_last_seen": "Last seen",
 	"dispatch_col_name": "Name",

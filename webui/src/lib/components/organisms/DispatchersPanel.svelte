@@ -159,11 +159,13 @@
 </script>
 
 {#snippet colName(d: UserDispatcher)}
-	<Text weight="semibold" title={d.name}>{d.name}</Text>
-{/snippet}
-{#snippet colActions(d: UserDispatcher)}
-	<Button size="sm" variant="ghost" onclick={() => openRename(d)}>{m.dispatch_rename()}</Button>
-	<Button size="sm" variant="ghost" tone="danger" onclick={() => remove(d)}>{m.common_remove()}</Button>
+	<span class="title-row">
+		<span class="name" title={d.name}><Text weight="semibold">{d.name}</Text></span>
+		<span class="acts">
+			<Button size="sm" variant="ghost" onclick={() => openRename(d)}>{m.dispatch_rename()}</Button>
+			<Button size="sm" variant="ghost" tone="danger" onclick={() => remove(d)}>{m.common_remove()}</Button>
+		</span>
+	</span>
 {/snippet}
 {#snippet colKind(d: UserDispatcher)}
 	<span class="cell"><Badge>{d.kind}</Badge></span>
@@ -207,7 +209,6 @@
 	<Button control variant="primary" onclick={openEnroll}>{m.dispatch_enroll_button()}</Button>
 </div>
 
-<div class="table">
 <DataTable
 	columns={cols}
 	rows={rows}
@@ -218,11 +219,8 @@
 	loading={dispatchers.isLoading}
 	loadingLabel={m.common_loading()}
 	empty={m.dispatch_empty()}
-	rowActions={colActions}
-	rowActionsLabel={m.dispatch_col_actions()}
 	cellSnippets={{ name: colName, kind: colKind, status: colStatus, key: colKey, expires: colExpires, seen: colSeen }}
 />
-</div>
 
 {#if editing !== undefined}
 	<Modal title={editing ? m.dispatch_modal_rename_title() : m.dispatch_modal_enroll_title()} onclose={close}>
@@ -347,19 +345,25 @@
 	.cell {
 		font-family: var(--font-sans);
 	}
-	.table :global(td.dt-actions) {
-		opacity: 1;
-	}
-	/* French sets a narrow no-break space before a colon; the kit writes the
-	   card's "Key:" label itself. */
-	.table :global([data-stacked] tr td[data-role='detail']:lang(fr)::before) {
-		content: attr(data-label) '\202F: ';
-	}
-	/* The kit gives a card title at least 12rem and lets it push the actions to
-	   their own line; here the name truncates so Rename and Remove keep its row. */
-	.table :global([data-stacked] tr td[data-role='title']) {
-		flex-basis: 0;
+	/* Rename and Remove live in the name's cell: always visible, and on a card
+	   they keep the title row while the name truncates. */
+	.title-row {
+		display: flex;
+		align-items: center;
+		gap: var(--sp-2);
 		min-width: 0;
+	}
+	.name {
+		flex: 1 1 0;
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+	.acts {
+		display: flex;
+		flex: none;
+		gap: var(--sp-1);
 	}
 	.key {
 		font-family: var(--font-mono);

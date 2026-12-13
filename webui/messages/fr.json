@@ -716,7 +716,6 @@
 	"dispatch_binding_group_accounts": "Comptes",
 	"dispatch_binding_group_pools": "Pools",
 	"dispatch_binding_hint": "Un dispatch sans compte explicite est acheminé via cette liaison. Un pool élit un de ses membres à chaque dispatch : un membre à court d'allocation est ignoré au lieu de faire échouer le job.",
-	"dispatch_col_actions": "Actions",
 	"dispatch_col_key": "Clé",
 	"dispatch_col_last_seen": "Vu pour la dernière fois",
 	"dispatch_col_name": "Nom",

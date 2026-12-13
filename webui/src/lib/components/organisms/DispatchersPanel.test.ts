@@ -62,15 +62,16 @@ describe('DispatchersPanel renders a kit DataTable', () => {
 		expect(document.querySelector('table.disp, .placeholder')).toBeNull();
 	});
 
-	it('renders rows with a rowActions cell and the empty string when there are none', () => {
+	it('renders rows with their actions, and the empty string when there are none', () => {
 		list.isLoading = false;
 		list.data = [row('a'), row('b')];
 		comp = mount(DispatchersPanel, { target: document.body });
 		const rows = document.querySelectorAll('tbody tr');
 		expect(rows).toHaveLength(2);
-		const buttons = [...rows[0].querySelectorAll('td:last-child button')];
+		const buttons = [...rows[0].querySelectorAll('td[data-label="Name"] button')];
 		expect(buttons.map((b) => b.textContent?.trim())).toEqual(['Rename', 'Remove']);
-		expect(rows[0].querySelector('td:last-child [aria-label^="More actions"]')).toBeNull();
+		expect(rows[0].querySelector('[aria-label^="More actions"]')).toBeNull();
+		expect(rows[0].querySelector('td.dt-actions'), 'no hover-hidden kit actions cell').toBeNull();
 		cleanup();
 
 		list.data = [];
@@ -86,7 +87,7 @@ describe('the default binding picker', () => {
 		pools.data = [{ id: 'p1', name: 'work' }];
 		comp = mount(DispatchersPanel, { target: document.body });
 
-		click(byText('td:last-child button', 'Rename'));
+		click(byText('tbody button', 'Rename'));
 		await Promise.resolve();
 
 		const groups = [...document.querySelectorAll('optgroup')].map((g) => g.label);

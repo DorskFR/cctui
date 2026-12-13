@@ -127,9 +127,9 @@ describe('the stacked layout', () => {
 		expect(measured(55 * 16).hasAttribute('data-stacked')).toBe(true);
 	});
 
-	it('keeps Rename and Remove as direct buttons on a card, with no one-item menu', () => {
+	it('keeps Rename and Remove as direct buttons in the card title, with no one-item menu', () => {
 		measured(24 * 16);
-		const cell = document.querySelector('tbody td.dt-actions');
+		const cell = document.querySelector('tbody td[data-role="title"]');
 		const labels = [...(cell?.querySelectorAll('button') ?? [])].map((b) => b.textContent?.trim());
 		expect(labels).toEqual(['Rename', 'Remove']);
 		expect(cell?.querySelector('[aria-label^="More actions"]')).toBeNull();

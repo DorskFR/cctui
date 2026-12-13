@@ -128,13 +128,14 @@ export function enrolledLifetime(me: MeFacts | undefined, permanent: boolean): L
 export const STACK_BELOW = '60rem';
 
 /** The dispatcher table's columns. Under `STACK_BELOW` the rows stack into cards: the
- *  name titles the card and status and expiry stay on its meta line. */
+ *  name, with Rename and Remove beside it, titles the card, and the rest stays on
+ *  its meta line. */
 export function dispatcherColumns(): Column<UserDispatcher>[] {
 	return [
 		{ key: 'name', label: m.dispatch_col_name(), role: 'title', truncate: true },
 		{ key: 'kind', label: m.dispatch_col_type(), width: '8rem', role: 'meta' },
 		{ key: 'status', label: m.dispatch_col_status(), width: '8rem', role: 'meta' },
-		{ key: 'key', label: m.dispatch_col_key(), hideBelow: 'md', truncate: true, role: 'detail' },
+		{ key: 'key', label: m.dispatch_col_key(), width: '10rem', hideBelow: 'lg', truncate: true, role: 'meta' },
 		{ key: 'expires', label: m.dispatch_col_expires(), width: '9rem', role: 'meta' },
 		{ key: 'seen', label: m.dispatch_col_last_seen(), width: '9rem', hideBelow: 'md', role: 'meta' }
 	];
