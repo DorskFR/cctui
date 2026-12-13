@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { dispatcherColumns, enrolledLifetime, keyExpiry, permanentChoice } from './dispatchers.logic.ts';
+import { dispatcherColumns, enrolledLifetime, formatExpiry, keyExpiry, permanentChoice } from './dispatchers.logic.ts';
 
 describe('keyExpiry', () => {
 	const now = Date.parse('2027-01-01T00:00:00Z');
@@ -11,6 +11,11 @@ describe('keyExpiry', () => {
 	it('reads a future expiry as expiring and keeps the instant', () => {
 		const at = '2027-01-31T00:00:00Z';
 		expect(keyExpiry(at, now)).toEqual({ state: 'expiring', at });
+	});
+
+	it('reads a missing or unparsable expiry as unknown, not expiring', () => {
+		expect(keyExpiry(undefined, now)).toEqual({ state: 'unknown' });
+		expect(keyExpiry('not a date', now)).toEqual({ state: 'unknown' });
 	});
 
 	it('reads an expiry at or before now as expired', () => {
@@ -63,9 +68,10 @@ describe('dispatcherColumns', () => {
 	const cols = dispatcherColumns();
 	const byKey = Object.fromEntries(cols.map((c) => [c.key, c]));
 
-	it('stacks every column into a card on a narrow screen, titled by the name', () => {
+	it('gives every column a card role, the name titling the card and truncating in the table', () => {
 		expect(cols.every((c) => c.role !== undefined)).toBe(true);
 		expect(byKey.name.role).toBe('title');
+		expect(byKey.name.truncate).toBe(true);
 		expect(byKey.name.hideBelow).toBeUndefined();
 		expect(byKey.name.width).toBeUndefined();
 	});
@@ -75,5 +81,15 @@ describe('dispatcherColumns', () => {
 		expect(byKey.status.hideBelow).toBeUndefined();
 		const hidden = cols.filter((c) => c.hideBelow).map((c) => c.key);
 		expect(hidden).toEqual(['key', 'seen']);
+	});
+});
+
+describe('formatExpiry', () => {
+	const at = '2027-01-11T03:52:50Z';
+
+	it('writes the date in the UI language and names the zone', () => {
+		expect(formatExpiry(at, 'en', 'UTC')).toBe('Jan 11, 2027, 03:52 AM UTC');
+		expect(formatExpiry(at, 'fr', 'UTC')).toBe('11 janv. 2027, 03:52 UTC');
+		expect(formatExpiry(at, 'en', 'Asia/Tokyo')).toBe('Jan 11, 2027, 12:52 PM GMT+9');
 	});
 });

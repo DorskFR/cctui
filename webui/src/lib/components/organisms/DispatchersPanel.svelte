@@ -12,10 +12,12 @@
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { copyText } from '#lib/clipboard.ts';
 	import type { RowAction } from '@dorsk/tsumikit';
-	import { Badge, Button, Callout, Checkbox, ConfirmModal, DataTable, Field, Heading, Input, Modal, Select, Text, Timestamp, formatTimestamp } from '@dorsk/tsumikit';
-	import { dispatcherColumns, enrolledLifetime, keyExpiry, livenessLabel, livenessTone, permanentChoice, type Refusal } from '#lib/dispatchers.logic.ts';
+	import { Badge, Button, Callout, Checkbox, ConfirmModal, DataTable, Field, Heading, Input, Modal, Select, Text, Timestamp } from '@dorsk/tsumikit';
+	import { STACK_BELOW, dispatcherColumns, enrolledLifetime, formatExpiry, keyExpiry, livenessLabel, livenessTone, permanentChoice, type Refusal } from '#lib/dispatchers.logic.ts';
 	import InlineCode, { SLOT } from '#lib/components/atoms/InlineCode.svelte';
 	import { m } from '#lib/paraglide/messages.js';
+	import { getLocale } from '#lib/paraglide/runtime.js';
+	import { now as clockNow } from '#lib/clock.svelte.ts';
 
 	type Ask = { title: string; message?: string; label: string; run: () => void };
 	let ask = $state<Ask | null>(null);
@@ -60,6 +62,9 @@
 	// safe. One control, because the two bindings are mutually exclusive.
 	let binding = $state('');
 	let permanent = $state(false);
+	const permanentShown = $derived(permanent && lifetime.available);
+
+	const expiryText = (at: string) => formatExpiry(at, getLocale());
 	const outcome = $derived(enrolledLifetime(me.data, permanent));
 
 	const bindingOf = (d: UserDispatcher) =>
@@ -122,7 +127,7 @@
 					kind,
 					...(kindTag === 'acct' ? { account: first, provider } : {}),
 					...(kindTag === 'pool' ? { pool: first } : {}),
-					permanent: permanent && lifetime.available,
+					permanent: permanentShown,
 				});
 				close();
 				newKey = r.dispatcher_key;
@@ -169,10 +174,12 @@
 	<span class="key">{d.key_preview ?? '—'}</span>
 {/snippet}
 {#snippet colExpires(d: UserDispatcher)}
-	{@const expiry = keyExpiry(d.key_expires_at)}
+	{@const expiry = keyExpiry(d.key_expires_at, clockNow(30_000))}
 	<span class="cell">
 		{#if expiry.state === 'never'}
 			<Text tone="faint">{m.dispatch_key_never()}</Text>
+		{:else if expiry.state === 'unknown'}
+			<Text tone="faint">{m.dispatch_key_unknown()}</Text>
 		{:else if expiry.state === 'expired'}
 			<Badge tone="danger">{m.dispatch_key_expired()}</Badge>
 		{:else}
@@ -202,6 +209,7 @@
 	rowKey={(d) => d.id}
 	layout="fixed"
 	responsive="stack"
+	stackBelow={STACK_BELOW}
 	loading={dispatchers.isLoading}
 	loadingLabel={m.common_loading()}
 	empty={m.dispatch_empty()}
@@ -231,7 +239,8 @@
 					</Text>
 					<div class="lifetime">
 						<Checkbox
-							bind:checked={permanent}
+							checked={permanentShown}
+							onchange={(e) => (permanent = e.currentTarget.checked)}
 							disabled={!lifetime.available}
 							label={m.dispatch_permanent_label()}
 							aria-describedby="{uid}-lifetime"
@@ -244,7 +253,7 @@
 									{:else if outcome.kind === 'never'}
 										{m.dispatch_lifetime_never()}
 									{:else}
-										{m.dispatch_lifetime_expires({ at: formatTimestamp(outcome.at, 'datetime') })}
+										{m.dispatch_lifetime_expires({ at: expiryText(outcome.at) })}
 									{/if}
 								</Text>
 							{/if}
@@ -289,7 +298,7 @@
 				</Text>
 				<div class="keybox"><code>{newKey}</code></div>
 				{#if newKeyExpiresAt}
-					<Callout tone="warn" title={m.dispatch_key_expiring_title({ at: formatTimestamp(newKeyExpiresAt, 'datetime') })}>
+					<Callout tone="warn" title={m.dispatch_key_expiring_title({ at: expiryText(newKeyExpiresAt) })}>
 						{m.dispatch_key_expiring_hint()}
 					</Callout>
 				{/if}

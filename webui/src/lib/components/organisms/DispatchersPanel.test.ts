@@ -41,6 +41,7 @@ const row = (id: string, binding: Partial<UserDispatcher> = {}): UserDispatcher 
 		enabled: true,
 		default_account: null,
 		default_pool: null,
+		key_expires_at: null,
 		...binding
 	}) as unknown as UserDispatcher;
 
@@ -217,5 +218,48 @@ describe('the expiring-key warning', () => {
 		expect(document.body.textContent).toContain('“Permanent key” ticked');
 		expect(document.body.textContent).toContain('--permanent');
 		expect(document.body.textContent).not.toContain('such as the dispatcher CLI with your primary key');
+	});
+});
+
+describe('the Expires column', () => {
+	it('shows Never, a warning countdown, Expired, or Unknown for each key', () => {
+		list.isLoading = false;
+		const day = 86_400_000;
+		list.data = [
+			row('never'),
+			row('soon', { key_expires_at: new Date(Date.now() + 3 * day).toISOString() }),
+			row('gone', { key_expires_at: new Date(Date.now() - day).toISOString() }),
+			row('odd', { key_expires_at: 'not a date' }),
+			row('absent', { key_expires_at: undefined } as unknown as Partial<UserDispatcher>)
+		];
+		comp = mount(DispatchersPanel, { target: document.body });
+		const cell = (id: string) => {
+			const tr = [...document.querySelectorAll('tbody tr')].find((r) => r.textContent?.includes(`worker-${id}`));
+			return tr?.querySelector('td[data-label="Expires"]') as HTMLElement;
+		};
+		expect(cell('never').textContent?.trim()).toBe('Never');
+		expect(cell('soon').querySelector('.badge-warn')?.textContent).toMatch(/in 3d|in 2d/);
+		expect(cell('gone').querySelector('.badge-danger')?.textContent?.trim()).toBe('Expired');
+		for (const id of ['odd', 'absent']) {
+			expect(cell(id).querySelector('.badge-warn')).toBeNull();
+			expect(cell(id).textContent?.trim()).toBe('Unknown');
+		}
+	});
+});
+
+describe('the one-time key modal callout', () => {
+	it('stays hidden when the enrolled key never expires', async () => {
+		list.isLoading = false;
+		list.data = [];
+		me.data = signedIn;
+		comp = mount(DispatchersPanel, { target: document.body });
+		click(byText('button', 'Enroll dispatcher'));
+		await Promise.resolve();
+		const name = document.querySelector('[data-tsu="Modal"] input:not([type="checkbox"])') as HTMLInputElement;
+		name.value = 'worker';
+		name.dispatchEvent(new Event('input', { bubbles: true }));
+		click(byText('[data-tsu="Modal"] button', 'Enroll'));
+		await vi.waitFor(() => expect(document.body.textContent).toContain('Dispatcher enrolled'));
+		expect(document.body.textContent).not.toContain('This key expires on');
 	});
 });

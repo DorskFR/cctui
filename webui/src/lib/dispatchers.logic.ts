@@ -28,12 +28,31 @@ export function livenessTone(d: UserDispatcher): 'ok' | 'warn' | 'neutral' {
 	return 'neutral';
 }
 
-export type KeyExpiry = { state: 'never' } | { state: 'expiring' | 'expired'; at: string };
+export type KeyExpiry =
+	| { state: 'never' }
+	| { state: 'unknown' }
+	| { state: 'expiring' | 'expired'; at: string };
 
-/** Where a dispatcher key stands against its expiry at `now`. */
-export function keyExpiry(expiresAt: string | null, now: number = Date.now()): KeyExpiry {
+/** Where a dispatcher key stands against its expiry at `now`. `null` never
+ *  expires; a missing or unparsable value is unknown, never "expiring". */
+export function keyExpiry(expiresAt: string | null | undefined, now: number = Date.now()): KeyExpiry {
 	if (expiresAt === null) return { state: 'never' };
-	return { state: Date.parse(expiresAt) <= now ? 'expired' : 'expiring', at: expiresAt };
+	const at = expiresAt === undefined ? Number.NaN : Date.parse(expiresAt);
+	if (Number.isNaN(at)) return { state: 'unknown' };
+	return { state: at <= now ? 'expired' : 'expiring', at: expiresAt as string };
+}
+
+/** An expiry instant in the UI language, with its zone. */
+export function formatExpiry(at: string, locale: string, timeZone?: string): string {
+	return new Intl.DateTimeFormat(locale, {
+		year: 'numeric',
+		month: 'short',
+		day: 'numeric',
+		hour: '2-digit',
+		minute: '2-digit',
+		timeZoneName: 'short',
+		timeZone
+	}).format(new Date(at));
 }
 
 /** Why the session may not enroll a permanent key. */
@@ -61,11 +80,14 @@ export function enrolledLifetime(me: MeFacts | undefined, permanent: boolean): L
 	return me.key_expires_at ? { kind: 'expires', at: me.key_expires_at } : { kind: 'never' };
 }
 
-/** The dispatcher table's columns. Under 48rem the rows stack into cards: the
+/** Below this the fixed columns leave the name too little room, so rows stack. */
+export const STACK_BELOW = '60rem';
+
+/** The dispatcher table's columns. Under `STACK_BELOW` the rows stack into cards: the
  *  name titles the card and status and expiry stay on its meta line. */
 export function dispatcherColumns(): Column<UserDispatcher>[] {
 	return [
-		{ key: 'name', label: m.dispatch_col_name(), role: 'title' },
+		{ key: 'name', label: m.dispatch_col_name(), role: 'title', truncate: true },
 		{ key: 'kind', label: m.dispatch_col_type(), width: '8rem', role: 'meta' },
 		{ key: 'status', label: m.dispatch_col_status(), width: '8rem', role: 'meta' },
 		{ key: 'key', label: m.dispatch_col_key(), hideBelow: 'md', truncate: true, role: 'detail' },
