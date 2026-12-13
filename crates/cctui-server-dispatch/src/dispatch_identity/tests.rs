@@ -122,7 +122,14 @@ async fn the_env_is_read_once_by_the_redeemed_key_only() {
     with_isolated_database("dispatch_identity_env", |pool| async move {
         provisioned(&pool).await;
         let req = request(Uuid::new_v4());
-        register_row(&pool, &req).await;
+        let user = Uuid::new_v4();
+        sqlx::query("INSERT INTO users (id, name, key_hash) VALUES ($1, 'env-reader', 'h')")
+            .bind(user)
+            .execute(&pool)
+            .await
+            .unwrap();
+        register_by(&pool, &req, Uuid::new_v4(), user).await;
+        worker_key(&pool, user, &req.machine_key).await;
         assert_eq!(
             take_env(&pool, req.dispatch_id, &req.machine_key).await.unwrap(),
             None,
@@ -451,6 +458,57 @@ async fn holding_and_rearming_never_extend_a_worker_key_past_its_dispatchers_key
             !worker_key_outlives_dispatcher(&pool, &queued.machine_key, dispatcher).await,
             "a re-armed key stops at the dispatcher key's expiry"
         );
+    })
+    .await;
+}
+
+async fn worker_key(pool: &PgPool, user: Uuid, machine_key: &str) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO auth_keys (user_id, key_hash, kind, session_id, expires_at) \
+         VALUES ($1, $2, 'ephemeral', 'sess-1', now() + interval '1 hour') RETURNING id",
+    )
+    .bind(user)
+    .bind(cctui_server_kernel::auth::sha256_hex(machine_key))
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn the_env_is_served_only_to_a_worker_key_that_still_authenticates() {
+    with_isolated_database("dispatch_identity_env_live_key", |pool| async move {
+        provisioned(&pool).await;
+        let user = Uuid::new_v4();
+        sqlx::query("INSERT INTO users (id, name, key_hash) VALUES ($1, 'env-owner', 'h')")
+            .bind(user)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let dispatcher = seed_expiring_dispatcher(&pool, user, "1 day").await;
+        let req = request(Uuid::new_v4());
+        register_by(&pool, &req, dispatcher, user).await;
+        let key = worker_key(&pool, user, &req.machine_key).await;
+        cctui_server_kernel::key_authority::bind_worker_key(&pool, key, dispatcher).await.unwrap();
+        claim(&pool, req.dispatch_id, &pod("cctui-worker-0123456789ab-x7k2p")).await.unwrap();
+        let set = |sql: &'static str, id: Uuid| {
+            let pool = pool.clone();
+            async move { sqlx::query(sql).bind(id).execute(&pool).await.unwrap() }
+        };
+        let take = || take_env(&pool, req.dispatch_id, &req.machine_key);
+
+        set("UPDATE auth_keys SET revoked_at = now() WHERE id = $1", key).await;
+        assert_eq!(take().await.unwrap(), None, "a revoked worker key");
+        set("UPDATE auth_keys SET revoked_at = NULL, expires_at = now() WHERE id = $1", key).await;
+        assert_eq!(take().await.unwrap(), None, "an expired worker key");
+        set("UPDATE auth_keys SET expires_at = now() + interval '1 hour' WHERE id = $1", key).await;
+        set("UPDATE auth_keys SET revoked_at = now() WHERE dispatcher_id = $1", dispatcher).await;
+        assert_eq!(take().await.unwrap(), None, "a worker key whose dispatcher is revoked");
+        set("UPDATE users SET disabled_at = now() WHERE id = $1", user).await;
+        set("UPDATE auth_keys SET revoked_at = NULL WHERE dispatcher_id = $1", dispatcher).await;
+        assert_eq!(take().await.unwrap(), None, "a worker key whose owner is disabled");
+        set("UPDATE users SET disabled_at = NULL WHERE id = $1", user).await;
+
+        assert_eq!(take().await.unwrap().as_deref(), Some("sealed-env"), "kept until then");
     })
     .await;
 }

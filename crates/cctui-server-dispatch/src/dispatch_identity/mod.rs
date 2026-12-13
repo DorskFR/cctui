@@ -258,7 +258,8 @@ async fn claim(
     .await
 }
 
-/// Single read, by the holder of the redeemed key only.
+/// Single read, by the holder of the redeemed key only, while that key
+/// still authenticates.
 #[tracing::instrument(
     target = "otel",
     skip_all,
@@ -269,15 +270,18 @@ async fn take_env(
     dispatch_id: Uuid,
     machine_key: &str,
 ) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar(
+    sqlx::query_scalar(concat!(
         "UPDATE dispatch_identities d SET env_read_at = now(), encrypted_env = NULL \
          FROM (SELECT dispatch_id, encrypted_env FROM dispatch_identities \
                WHERE dispatch_id = $1 FOR UPDATE) old \
          WHERE d.dispatch_id = old.dispatch_id AND d.machine_key_hash = $2 \
          AND d.redeemed_at IS NOT NULL AND d.env_read_at IS NULL \
          AND old.encrypted_env IS NOT NULL \
-         RETURNING old.encrypted_env",
-    )
+         AND EXISTS (SELECT 1 FROM auth_keys k JOIN users u ON u.id = k.user_id \
+                     WHERE k.key_hash = d.machine_key_hash AND ",
+        cctui_server_kernel::live_key_sql!(),
+        ") RETURNING old.encrypted_env",
+    ))
     .bind(dispatch_id)
     .bind(cctui_server_kernel::auth::sha256_hex(machine_key))
     .fetch_optional(pool)

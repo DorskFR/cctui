@@ -619,7 +619,7 @@ impl AuthConfig {
                 key_hash: &hash,
                 key_preview: None,
                 label: Some("admin (env)"),
-                kind: "admin",
+                kind: crate::key_authority::ENV_ADMIN_KIND,
                 machine_id: None,
                 dispatcher_id: None,
                 session_id: None,
@@ -987,25 +987,16 @@ impl AuthConfig {
             expires_in: Option<f64>,
             expires_at: Option<chrono::DateTime<chrono::Utc>>,
         }
-        let row = sqlx::query_as::<_, KeyRow>(
+        let row = sqlx::query_as::<_, KeyRow>(concat!(
             "SELECT k.id, k.user_id, k.machine_id, \
              CASE WHEN k.kind = 'ephemeral' THEN k.session_id END AS bound, \
              k.kind, k.label, k.dispatcher_id IS NOT NULL AS dispatcher, \
              EXTRACT(EPOCH FROM k.expires_at - now())::float8 AS expires_in, k.expires_at \
              FROM auth_keys k \
              JOIN users u ON u.id = k.user_id \
-             WHERE k.key_hash = $1 \
-             AND k.revoked_at IS NULL \
-             AND (k.expires_at IS NULL OR k.expires_at > now()) \
-             AND u.revoked_at IS NULL AND u.disabled_at IS NULL \
-             AND (k.worker_dispatcher_id IS NULL OR EXISTS ( \
-                 SELECT 1 FROM dispatchers d JOIN users o ON o.id = d.user_id \
-                 WHERE d.id = k.worker_dispatcher_id \
-                 AND d.revoked_at IS NULL AND d.deleted_at IS NULL \
-                 AND o.revoked_at IS NULL AND o.disabled_at IS NULL \
-                 AND NOT EXISTS (SELECT 1 FROM auth_keys dk WHERE dk.key_hash = d.key_hash \
-                     AND (dk.revoked_at IS NOT NULL OR dk.expires_at <= now()))))",
-        )
+             WHERE k.key_hash = $1 AND ",
+            crate::live_key_sql!(),
+        ))
         .bind(hash)
         .fetch_optional(&self.pool)
         .await?;
@@ -1139,6 +1130,24 @@ pub fn credential_ceiling(kind: &KeyKind, mut scopes: BTreeSet<Scope>) -> BTreeS
         scopes.remove(&Scope::Admin);
     }
     scopes
+}
+
+/// SQL true when the `auth_keys k` row joined to its owner `users u` still
+/// authenticates. Shared by every check of a presented key.
+#[macro_export]
+macro_rules! live_key_sql {
+    () => {
+        "k.revoked_at IS NULL \
+         AND (k.expires_at IS NULL OR k.expires_at > now()) \
+         AND u.revoked_at IS NULL AND u.disabled_at IS NULL \
+         AND (k.worker_dispatcher_id IS NULL OR EXISTS ( \
+             SELECT 1 FROM dispatchers d JOIN users o ON o.id = d.user_id \
+             WHERE d.id = k.worker_dispatcher_id \
+             AND d.revoked_at IS NULL AND d.deleted_at IS NULL \
+             AND o.revoked_at IS NULL AND o.disabled_at IS NULL \
+             AND NOT EXISTS (SELECT 1 FROM auth_keys dk WHERE dk.key_hash = d.key_hash \
+                 AND (dk.revoked_at IS NOT NULL OR dk.expires_at <= now()))))"
+    };
 }
 
 /// A key to insert into `auth_keys`, minus its [`Grant`](crate::key_authority::Grant).
