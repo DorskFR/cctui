@@ -110,6 +110,9 @@
 {/if}
 
 <style>
+	* {
+		touch-action: pan-y;
+	}
 	.labels {
 		display: contents;
 	}

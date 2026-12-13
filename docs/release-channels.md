@@ -125,8 +125,11 @@ when the previous release's images are missing or broken.
 
 Builds start as soon as their own inputs exist: `cctui-ui` right after the scope
 is resolved, the Rust images once the binaries are built. Every image is pushed
-by digest only, untagged. The `ci-green` gate holds back only the GitHub Release
-and the tagging, which is a manifest copy that takes seconds.
+by digest only, untagged. The `ci-green` gate holds back only the tagging, a
+manifest copy that takes seconds, and the GitHub Release. The release is
+published last, once every image has passed the trivy gate and been tagged: a
+vulnerable image holds back the signed binaries too, and the next release never
+carries from a release whose images are missing.
 
 ## macOS code signing and privacy grants
 
@@ -142,3 +145,75 @@ The daemon detects the resulting denials with its machine-health probe and
 `cctui-daemon doctor --grant` re-requests them. A stable Developer ID identity
 would make them survive too; that (Apple Developer Program membership,
 notarization in CI, secret handling for the identity) has not been done yet.
+
+### Local Network for `claude`
+
+A `claude` started by launchd (`dev.claude.daemon`) is judged on its own: macOS
+maps its Mach-O UUID to a bundle id and looks up the Local Network rule for
+`com.anthropic.claude-code`. When the UUID is registered only to another bundle
+(the Claude Code URL Handler embeds the same binary), macOS denies every
+connection to a LAN server without a prompt, and `bg` sessions report a firewall
+or proxy error. Adding `ClaudeCode.app` by hand in System Settings → Local
+Network changes nothing.
+
+`cctui-daemon doctor` reads the claude binary's `LC_UUID` and the rules in
+`/Library/Preferences/com.apple.networkextension.plist` (world-readable, via
+`plutil`) and prints one of: allowed, denied, unregistered, registered but
+undecided, or no rule. It only asks for a fix when the server resolves to a
+private or link-local address.
+
+`doctor --grant` opens `~/.local/share/claude/ClaudeCode.app` through Launch
+Services (`open -g`), which registers the UUID, relaunches an idle claude daemon and
+re-reads the rules. Allow the Local Network prompt for ClaudeCode on claude's
+next connection to the server. It never edits system plists. If no prompt
+appears, open the app from Finder (Local Network → right-click ClaudeCode → Show
+in Finder → double-click), or set the machine's claude-code adapter to
+`mode: "sdk"`, which runs `claude` under cctui-daemon's grant. A claude update
+ships a new UUID: the daemon re-runs the check when it sees a new claude CLI
+version and logs a warning naming the fix, and the spawn watchdog's Local
+Network hint points at `doctor --grant`.
+
+#### Capturing the real plists for the test fixtures
+
+The fixtures in `crates/cctui-daemon/tests/fixtures/local_network/` are
+synthesized. To replace them, on a Mac whose server is on the LAN and whose
+`claude` is not yet registered (fresh install, or right after a claude update):
+
+```sh
+mkdir -p ~/ln-capture && cd ~/ln-capture
+claude_bin=$(realpath "$(command -v claude)")
+dwarfdump --uuid "$claude_bin" > uuid.txt
+for f in com.apple.networkextension com.apple.networkextension.uuidcache; do
+  p=/Library/Preferences/$f.plist
+  [ -e "$p" ] && plutil -convert xml1 -o - "$p" > "before-$f.xml"
+done
+cctui-daemon doctor > doctor-before.txt 2>&1
+```
+
+Then register it (`cctui-daemon doctor --grant`, or double-click
+`ClaudeCode.app` in Finder), allow the prompt on claude's next connection, and
+capture the after state:
+
+```sh
+cd ~/ln-capture
+for f in com.apple.networkextension com.apple.networkextension.uuidcache; do
+  p=/Library/Preferences/$f.plist
+  [ -e "$p" ] && plutil -convert xml1 -o - "$p" > "after-$f.xml"
+done
+cctui-daemon doctor > doctor-after.txt 2>&1
+```
+
+Copy the files into the repo and point the tests at claude's UUID from
+`uuid.txt`:
+
+```sh
+cp ~/ln-capture/before-com.apple.networkextension.xml \
+  crates/cctui-daemon/tests/fixtures/local_network/unregistered.plist
+cp ~/ln-capture/after-com.apple.networkextension.xml \
+  crates/cctui-daemon/tests/fixtures/local_network/registered.plist
+```
+
+Set `CLAUDE_UUID` in `doctor/local_network.rs`'s tests to that UUID. If an
+`*-uuidcache.xml` was captured, the mapping may live there: add it as a
+fixture and assess it together with the main plist. Strip rules for other apps
+before committing if they reveal anything private.

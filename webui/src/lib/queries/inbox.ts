@@ -21,6 +21,7 @@ export interface InboxEvent {
   delivered_as: string | null;
   created_at: string;
   delivered_at: string | null;
+  delivery_verdict?: "awaiting" | "confirmed" | "unconfirmed" | "refused" | null;
 }
 
 function useInboxAction(run: (id: string) => Promise<void>) {

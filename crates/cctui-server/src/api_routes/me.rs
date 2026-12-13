@@ -40,7 +40,7 @@ pub(super) fn register(r: Routes) -> Routes {
         "Replace your user settings.",
         put(cctui_server_sessions::routes::settings::put_settings::<crate::state::AppState>),
         Authn::Bearer,
-        Authenticated,
+        Authz::Write,
     )
     .add(
         &[Method::POST],
@@ -48,7 +48,7 @@ pub(super) fn register(r: Routes) -> Routes {
         "Start a privacy scan over your stored events; returns its job.",
         post(cctui_server_sessions::routes::privacy_scan::start::<crate::state::AppState>),
         Authn::Bearer,
-        Authenticated,
+        Authz::Write,
     )
     .add(
         &[GET],
@@ -64,7 +64,7 @@ pub(super) fn register(r: Routes) -> Routes {
         "Cancel your running privacy scan.",
         post(cctui_server_sessions::routes::privacy_scan::cancel::<crate::state::AppState>),
         Authn::Bearer,
-        Authenticated,
+        Authz::Write,
     )
     .add(
         &[GET],

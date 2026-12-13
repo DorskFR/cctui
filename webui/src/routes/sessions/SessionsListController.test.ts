@@ -36,6 +36,7 @@ function make(over: Partial<SessionsListInputs> = {}) {
 		groupBy: () => groupBy,
 		sort: () => sort,
 		sortDir: () => 'desc',
+		sectionSort: () => ({ sort: inputs.sort(), sortDir: inputs.sortDir() }),
 		matchesLabel: () => true,
 		matchesClient: () => true,
 		renderedOrder: () => order,

@@ -92,6 +92,11 @@ pub struct EnrollCommon {
     /// (e.g. `anthropic` vs `openai`). Only meaningful with `--account`.
     #[arg(long)]
     pub provider: Option<String>,
+    /// Ask for a dispatcher key that never expires. Needs a sign-in holding
+    /// all of your scopes (primary key, passkey session or device login);
+    /// without it the key expires with the token that enrolls it.
+    #[arg(long)]
+    pub permanent: bool,
 }
 
 #[must_use]
@@ -152,8 +157,16 @@ async fn enroll<B: Backend>(
 ) -> anyhow::Result<()> {
     let client = ServerClient::new(&common.server_url, B::KIND);
     let resp = client
-        .enroll(&common.token, &common.name, common.account.as_deref(), common.provider.as_deref())
+        .enroll(
+            &common.token,
+            &common.name,
+            common.account.as_deref(),
+            common.provider.as_deref(),
+            common.permanent,
+        )
         .await?;
+    let warning =
+        resp.expires_at.map(|at| cctui_proto::api::enroll::expiry_warning("dispatcher", at));
     let cfg = B::config(
         backend,
         Enrolled {
@@ -165,6 +178,9 @@ async fn enroll<B: Backend>(
     );
     cfg.save_to(path)?;
     println!("enrolled as {} → {}", resp.dispatcher_id, path.display());
+    if let Some(warning) = warning {
+        eprintln!("{warning}");
+    }
     Ok(())
 }
 

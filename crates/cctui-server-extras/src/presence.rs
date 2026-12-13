@@ -256,6 +256,18 @@ pub async fn preview_owner_ip(
 /// degrades to today's single-pod visibility rather than an error.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "live_peer_pods"))]
 pub async fn live_peer_pods(pool: &PgPool, self_pod: &str) -> Vec<String> {
+    read_live_peer_pods(pool, self_pod)
+        .await
+        .map_err(|err| tracing::warn!(%err, "pods lookup failed"))
+        .unwrap_or_default()
+}
+
+/// [`live_peer_pods`], failing instead of reading as no peers.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "read_live_peer_pods"))]
+pub async fn read_live_peer_pods(
+    pool: &PgPool,
+    self_pod: &str,
+) -> Result<Vec<String>, sqlx::Error> {
     sqlx::query_scalar::<_, String>(
         "SELECT pod_ip FROM pods \
          WHERE pod <> $1 AND heartbeat_at > now() - make_interval(secs => $2)",
@@ -264,8 +276,6 @@ pub async fn live_peer_pods(pool: &PgPool, self_pod: &str) -> Vec<String> {
     .bind(f64::from(LIVE_WITHIN_SECS))
     .fetch_all(pool)
     .await
-    .map_err(|err| tracing::warn!(%err, "pods lookup failed"))
-    .unwrap_or_default()
 }
 
 /// Boot cleanup + heartbeat loop.

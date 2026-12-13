@@ -38,7 +38,7 @@ async fn seed_owner(pool: &sqlx::PgPool) -> (Uuid, Uuid) {
     cctui_server_kernel::store::acls::set_user_ceiling(
         &mut conn,
         uid,
-        &[Scope::Read, Scope::Dispatch],
+        &[Scope::Read, Scope::Spawn, Scope::Dispatch],
     )
     .await
     .unwrap();
@@ -346,8 +346,8 @@ async fn the_drop_removes_both_outboxes_once_every_live_row_is_in_the_inbox() {
 }
 
 #[tokio::test]
-async fn the_drop_refuses_and_keeps_both_outboxes_while_a_live_row_is_unfolded() {
-    let name = "the_drop_refuses_and_keeps_both_outboxes_while_a_live_row_is_unfolded";
+async fn the_drop_folds_what_no_fold_carried_then_removes_both_outboxes() {
+    let name = "the_drop_folds_what_no_fold_carried_then_removes_both_outboxes";
     let Some(pool) = pool(name).await else { return };
     let (owner, machine) = seed_owner(&pool).await;
     let sid = seed_session(&pool, owner, machine, "active").await;
@@ -358,14 +358,22 @@ async fn the_drop_refuses_and_keeps_both_outboxes_while_a_live_row_is_unfolded()
     old_message(&mut tx, &sid, owner, "scheduled", "0").await;
     old_draft(&mut tx, &folded, owner, "scheduled").await;
     sqlx::raw_sql(FOLD).execute(&mut *tx).await.unwrap();
-    old_message(&mut tx, &sid, owner, "sending", "0").await;
+    let (sending, turn) = old_message(&mut tx, &sid, owner, "sending", "0").await;
     old_draft(&mut tx, &late, owner, "dead").await;
 
-    sqlx::raw_sql("SAVEPOINT guard").execute(&mut *tx).await.unwrap();
-    let err = sqlx::raw_sql(DROP).execute(&mut *tx).await.unwrap_err().to_string();
-    assert!(err.contains("1 scheduled messages and 1 draft launches"), "{err}");
-    sqlx::raw_sql("ROLLBACK TO SAVEPOINT guard").execute(&mut *tx).await.unwrap();
-    assert_eq!(outboxes_exist(&mut tx).await, (true, true));
+    sqlx::raw_sql(DROP).execute(&mut *tx).await.unwrap();
+    assert_eq!(outboxes_exist(&mut tx).await, (false, false));
+    let message = folded_message(&mut tx, sending).await.expect("the late message is in the inbox");
+    assert_eq!((message.status.as_str(), message.batch_id), ("claimed", Some(turn)));
+    let draft: String = sqlx::query_scalar(
+        "SELECT e.status FROM inbox_events e JOIN inbox_lanes l ON l.id = e.lane_id \
+         WHERE e.source = 'timer' AND e.source_id = $1 AND l.key = 'draft:' || $1",
+    )
+    .bind(&late)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(draft, "dead");
     tx.rollback().await.unwrap();
 }
 
@@ -380,7 +388,8 @@ async fn send_now_claims_a_message_once_and_a_failed_send_keeps_its_turn_id() {
         user_id: owner,
         key_id: Uuid::new_v4(),
         machine_id: None,
-        scopes: [Scope::Read, Scope::Dispatch].into_iter().collect(),
+        scopes: [Scope::Read, Scope::Spawn, Scope::Dispatch].into_iter().collect(),
+        expires_at: None,
     };
     let at = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
     let (code, Json(resp)) = cctui_server_sessions::routes::scheduled_messages::schedule(
@@ -398,7 +407,8 @@ async fn send_now_claims_a_message_once_and_a_failed_send_keeps_its_turn_id() {
     assert_eq!(queue_state(&pool, id).await.0, "sending");
     assert!(claim_one(&pool, &sid, id).await.unwrap().is_none(), "leased");
 
-    let failed = settle(&pool, turn_id, 0, Outcome::RetryKept("no daemon".into())).await.unwrap();
+    let held = claims[0].held();
+    let failed = settle(&pool, held, Outcome::RetryKept("no daemon".into())).await.unwrap();
     assert_eq!(failed, Err("no daemon".to_owned()));
     let (st, attempts, err, batch): (String, i32, Option<String>, Option<Uuid>) = sqlx::query_as(
         "SELECT status, attempts, last_error, batch_id FROM inbox_events WHERE id = $1",
@@ -412,9 +422,13 @@ async fn send_now_claims_a_message_once_and_a_failed_send_keeps_its_turn_id() {
 
     let again = claim_one(&pool, &sid, id).await.unwrap().expect("claimable again");
     assert_eq!(again.turn_id, turn_id);
-    let dead = settle(&pool, turn_id, MAX_ATTEMPTS - 1, Outcome::RetryKept("offline".into()))
+    sqlx::query("UPDATE inbox_events SET attempts = $2 WHERE id = $1")
+        .bind(id)
+        .bind(MAX_ATTEMPTS - 1)
+        .execute(&pool)
         .await
         .unwrap();
+    let dead = settle(&pool, again.held(), Outcome::RetryKept("offline".into())).await.unwrap();
     assert!(dead.is_err());
     assert_eq!(queue_state(&pool, id).await.0, "dead");
 

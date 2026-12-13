@@ -39,7 +39,8 @@
 	import AccessPolicyTab from './AccessPolicyTab.svelte';
 	import AccessTokensTab from './AccessTokensTab.svelte';
 	import KeyScopesModal from './KeyScopesModal.svelte';
-	import { ALL_SCOPES } from './access.logic';
+	import { ALL_SCOPES, delegable } from './access.logic';
+	import { myScopes } from './myScopes.svelte';
 
 	let {
 		user,
@@ -81,6 +82,7 @@
 	const guard = (p: Promise<unknown>) => p.catch((e: unknown) => toasts.error(errMessage(e)));
 
 	const ceiling = $derived(new Set(acls.data?.scopes ?? []));
+	const mintable = $derived(delegable(ceiling, myScopes()));
 	const canManageKeys = $derived(isAdmin || isSelf);
 	const machineCount = $derived((machines.data ?? []).filter((mc) => mc.kind !== 'ephemeral').length);
 	const keyCount = $derived((keys.data ?? []).filter((k) => !k.revoked_at).length);
@@ -214,7 +216,7 @@
 			<div class="meta">
 				<Text size="xs" tone="faint">{m.access_since()}</Text>
 				<Timestamp value={user.created_at} mode="short-iso" size="xs" tone="faint" />
-				<Text size="xs" tone="faint">
+				<Text size="xs" tone="faint" data-journey="ceiling">
 					· {m.access_ceiling()}
 					{[...ALL_SCOPES].filter((s) => ceiling.has(s)).join(' · ') || m.access_ceiling_none()}
 					{#if isAdmin && hasFeature('machine_spawn')}
@@ -248,7 +250,15 @@
 		{#snippet panel(id)}
 			<div data-journey="tab" data-journey-key={id}>
 			{#if id === 'keys'}
-				<AccessKeysTab userId={user.id} {ceiling} canManage={canManageKeys && !user.revoked_at} {onsecret} />
+				<AccessKeysTab
+					userId={user.id}
+					{ceiling}
+					{mintable}
+					mintHelp={isAdmin ? undefined : m.access_key_self_help()}
+					canMint={canManageKeys && !user.revoked_at}
+					canManage={isAdmin && !user.revoked_at}
+					{onsecret}
+				/>
 			{:else if id === 'machines'}
 				<AccessMachinesTab userId={user.id} canManage={isAdmin} canShare={canManageKeys && !user.revoked_at} />
 			{:else if id === 'tokens'}

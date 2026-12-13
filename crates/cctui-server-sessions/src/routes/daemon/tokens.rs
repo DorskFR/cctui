@@ -1,5 +1,5 @@
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::{Extension, Json};
 use uuid::Uuid;
 
@@ -24,67 +24,62 @@ fn authorize_token_mint(ctx: &AuthContext, human: bool, user_id: Uuid) -> Result
     Ok(())
 }
 
-/// The minted token never carries more than the caller holds.
-fn token_grant(
-    ctx: &AuthContext,
-    ceiling: &std::collections::BTreeSet<crate::auth::Scope>,
-) -> std::collections::BTreeSet<crate::auth::Scope> {
-    ceiling.intersection(&ctx.scopes).copied().collect()
-}
-
 pub async fn mint_user_token<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
     Path(user_id): Path<Uuid>,
+    headers: HeaderMap,
     Json(req): Json<MintTokenRequest>,
 ) -> Result<Json<MintTokenResponse>, AppError> {
-    let human = crate::auth::is_human_credential(state.pool(), &ctx).await?;
-    authorize_token_mint(&ctx, human, user_id)
+    authorize_token_mint(&ctx, ctx.machine_id.is_none(), user_id)
         .map_err(|msg| AppError::new(StatusCode::FORBIDDEN, msg))?;
+    let credential = crate::auth::bearer_or_cookie(&headers)
+        .map(|token| sha256_hex(&token))
+        .ok_or_else(|| AppError::new(StatusCode::UNAUTHORIZED, "no credential presented"))?;
 
-    let ceiling = crate::store::acls::user_ceiling(state.pool(), user_id).await?;
-    let grant = token_grant(&ctx, &ceiling);
+    let mut tx = state.pool().begin().await?;
+    let caller =
+        cctui_server_kernel::key_authority::lock_caller(&mut tx, &ctx, &credential, user_id)
+            .await?
+            .ok_or_else(|| {
+                AppError::new(StatusCode::UNAUTHORIZED, "this key is no longer valid")
+            })?;
+    authorize_token_mint(&caller, caller.is_person(), user_id)
+        .map_err(|msg| AppError::new(StatusCode::FORBIDDEN, msg))?;
+    let ceiling = crate::store::acls::user_ceiling(&mut *tx, user_id).await?;
+    let grant = cctui_server_kernel::key_authority::Grant::delegated(
+        &caller,
+        user_id,
+        &ceiling,
+        ceiling.iter().copied(),
+        req.expires_at,
+    );
+    let expires_at = grant.expires_at();
     let token = user_token(&mint_secret());
     let hash = sha256_hex(&token);
     let preview = crate::auth::token_preview(&token);
-    let mut tx = state.pool().begin().await?;
-    sqlx::query(
-        "INSERT INTO user_tokens (user_id, token_hash, label, expires_at, token_preview) \
-         VALUES ($1, $2, $3, $4, $5)",
-    )
-    .bind(user_id)
-    .bind(&hash)
-    .bind(req.label.as_deref())
-    .bind(req.expires_at)
-    .bind(&preview)
-    .execute(&mut *tx)
-    .await?;
-    crate::auth::register_key(
-        &mut *tx,
-        crate::auth::NewKey {
-            user_id,
-            key_hash: &hash,
-            key_preview: Some(&preview),
-            label: req.label.as_deref(),
-            kind: "user",
-            machine_id: None,
-            dispatcher_id: None,
-            expires_at: req.expires_at,
-            passkey_id: None,
-        },
-        grant,
-    )
-    .await?;
+    let key = crate::auth::NewKey {
+        user_id,
+        key_hash: &hash,
+        key_preview: Some(&preview),
+        label: req.label.as_deref(),
+        kind: "user",
+        machine_id: None,
+        dispatcher_id: None,
+        session_id: None,
+        passkey_id: None,
+    };
+    cctui_server_kernel::key_authority::mirror_user_token(&mut *tx, &key, &grant).await?;
+    crate::auth::register_key(&mut *tx, key, grant).await?;
     tx.commit().await?;
 
-    Ok(Json(MintTokenResponse { token, label: req.label, expires_at: req.expires_at }))
+    Ok(Json(MintTokenResponse { token, label: req.label, expires_at }))
 }
 
 #[cfg(test)]
 mod mint_token_tests {
-    use std::collections::BTreeSet;
 
-    use super::{AuthContext, Uuid, authorize_token_mint, token_grant};
+    use super::{AuthContext, Uuid, authorize_token_mint};
     use crate::auth::Scope;
 
     fn ctx(user_id: Uuid, machine: bool, scopes: &[Scope]) -> AuthContext {
@@ -93,6 +88,7 @@ mod mint_token_tests {
             key_id: Uuid::new_v4(),
             machine_id: machine.then(Uuid::new_v4),
             scopes: scopes.iter().copied().collect(),
+            expires_at: None,
         }
     }
 
@@ -116,19 +112,5 @@ mod mint_token_tests {
         let other = Uuid::new_v4();
         assert!(authorize_token_mint(&ctx(other, false, &[Scope::Read]), true, target).is_err());
         assert!(authorize_token_mint(&ctx(other, false, &Scope::all()), true, target).is_ok());
-    }
-
-    #[test]
-    fn minted_grant_is_within_the_callers_scopes() {
-        let uid = Uuid::new_v4();
-        let ceiling: BTreeSet<Scope> = Scope::all().into_iter().collect();
-        let caller = ctx(uid, false, &[Scope::Read, Scope::Dispatch]);
-        let grant = token_grant(&caller, &ceiling);
-        assert!(grant.is_subset(&caller.scopes));
-        assert_eq!(grant, [Scope::Read, Scope::Dispatch].into_iter().collect());
-
-        let narrow: BTreeSet<Scope> = std::iter::once(Scope::Read).collect();
-        let admin = ctx(Uuid::new_v4(), false, &Scope::all());
-        assert_eq!(token_grant(&admin, &narrow), narrow);
     }
 }

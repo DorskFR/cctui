@@ -11,10 +11,9 @@ use uuid::Uuid;
 fn bad_request(message: impl Into<String>) -> (StatusCode, Json<ApiError>) {
     (StatusCode::BAD_REQUEST, Json(ApiError { error: message.into() }))
 }
-pub fn require_dispatch(ctx: &AuthContext) -> Result<(), (StatusCode, Json<ApiError>)> {
-    ctx.requires(cctui_server_kernel::auth::Scope::Dispatch).map_err(|code| {
-        (code, Json(ApiError { error: "spawning needs the dispatch scope".into() }))
-    })
+pub fn require_spawn(ctx: &AuthContext) -> Result<(), (StatusCode, Json<ApiError>)> {
+    ctx.requires(cctui_server_kernel::auth::Scope::Spawn)
+        .map_err(|code| (code, Json(ApiError { error: "spawning needs the spawn scope".into() })))
 }
 pub fn validate_env(req: &SpawnRequest) -> Result<(), (StatusCode, Json<ApiError>)> {
     for key in req.env.keys() {
@@ -253,7 +252,7 @@ async fn launch_gate(
     ctx: &AuthContext,
     machine_uuid: Uuid,
 ) -> Result<(), (StatusCode, Json<ApiError>)> {
-    require_dispatch(ctx)?;
+    require_spawn(ctx)?;
     let (_, owner) = machine_and_owner(state, &machine_uuid.to_string()).await?;
     may_spawn_on(state, ctx, machine_uuid, owner).await
 }

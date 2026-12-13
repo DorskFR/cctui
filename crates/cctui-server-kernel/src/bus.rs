@@ -99,6 +99,9 @@ const CHANNEL_CAPACITY: usize = 256;
 /// which only fills while the socket itself is not draining.
 const PRIORITY_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How long an ordinary command may wait for room on a connection's queue.
+const COMMAND_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Delivery failures surfaced by the bus.
 ///
 /// Preserves the retired dispatch errors and their client-facing messages.
@@ -118,7 +121,7 @@ pub enum BusError {
     Closed,
     #[error("peer disconnected before replying")]
     Disconnected,
-    #[error("timed out waiting for the daemon to stage files")]
+    #[error("timed out waiting for the daemon")]
     Timeout,
     #[error("daemon could not stage files: {0}")]
     Staging(String),
@@ -605,7 +608,10 @@ impl Bus {
                 Err(mpsc::error::TrySendError::Closed(_)) => Err(BusError::Closed),
             };
         }
-        tx.send(frame).await.map_err(|_| BusError::Closed)
+        tokio::time::timeout(COMMAND_SEND_TIMEOUT, tx.send(frame))
+            .await
+            .map_err(|_| BusError::Timeout)?
+            .map_err(|_| BusError::Closed)
     }
 
     /// Whether THIS pod terminates `machine`'s daemon WS.
@@ -1526,6 +1532,26 @@ mod tests {
             Ok(DaemonFrameDown::Command { command, .. })
                 if matches!(*command, AdapterCommand::Interrupt { .. })
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_command_to_a_connection_that_stopped_draining_gives_up_within_a_bound() {
+        let bus = bus();
+        let (machine, conn) = (Uuid::new_v4(), Uuid::new_v4());
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send(reply("s0")).unwrap();
+        bus.register_daemon(machine, conn, tx);
+        bus.bind_session_conn("s1", conn);
+
+        let sent = tokio::time::timeout(
+            std::time::Duration::from_mins(1),
+            bus.command_daemon_for_session(machine, "s1", reply("s1")),
+        )
+        .await
+        .expect("a send to a connection that never drains must not wait forever");
+        assert!(matches!(sent, Err(BusError::Timeout)), "{sent:?}");
+        assert_eq!(replied_to(&rx.try_recv().unwrap()), "s0");
+        assert!(rx.try_recv().is_err(), "the refused command was not queued behind the stall");
     }
 
     #[tokio::test]

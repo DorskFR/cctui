@@ -15,11 +15,12 @@ fn caller(user_id: Uuid, scopes: &[Scope]) -> AuthContext {
         key_id: Uuid::new_v4(),
         machine_id: None,
         scopes: scopes.iter().copied().collect(),
+        expires_at: None,
     }
 }
 
 fn writer(owner: &Owner) -> AuthContext {
-    caller(owner.user, &[Scope::Read, Scope::Dispatch])
+    caller(owner.user, &[Scope::Read, Scope::Spawn, Scope::Dispatch])
 }
 
 async fn state(name: &str) -> Option<AppState> {

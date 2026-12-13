@@ -4,10 +4,10 @@
 //! while the feature is on. A database created with search off records the
 //! [`searchless_bootstrap`] as its workspace baseline and never needs the
 //! trigram extensions.
-use cctui_server_search::schema::{SEARCH, SEARCH_PACKAGE};
+use cctui_server_search::schema::{SEARCH, SEARCH_COMPAT, SEARCH_PACKAGE};
 use std::sync::LazyLock;
 
-use cctui_server_kernel::schema::{Migration, MigrationConnection, Origin};
+use cctui_server_kernel::schema::{Compat, Migration, MigrationConnection, Origin};
 use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
 
@@ -66,6 +66,22 @@ fn without_blocks(sql: &str, headers: &[&str]) -> String {
     }
     out
 }
+
+mod superseded;
+pub use superseded::SUPERSEDED;
+
+/// Verdicts for the migrations below that drop, rename or tighten; any other is
+/// [`Compat::Additive`]. Declare each new one that does: see [`Compat`].
+pub const COMPAT: &[(i64, Compat)] = &[
+    (6, Compat::Additive),
+    (10, Compat::Additive),
+    (16, Compat::Breaking),
+    (24, Compat::Additive),
+    (30, Compat::Additive),
+    (31, Compat::Breaking),
+    (34, Compat::Breaking),
+    (40, Compat::Additive),
+];
 
 pub const MIGRATIONS: &[Migration] = &[
     Migration { version: 1, name: "workspace", sql: BOOTSTRAP },
@@ -266,6 +282,56 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "context_revision_authors",
         sql: include_str!("../schema/0042_context_revision_authors.sql"),
     },
+    Migration {
+        version: 43,
+        name: "inbox_delivery_verdicts",
+        sql: include_str!("../schema/0043_inbox_delivery_verdicts.sql"),
+    },
+    Migration {
+        version: 44,
+        name: "claim_tokens",
+        sql: include_str!("../schema/0044_claim_tokens.sql"),
+    },
+    Migration {
+        version: 45,
+        name: "blob_reference_hash_indexes",
+        sql: include_str!("../schema/0045_blob_reference_hash_indexes.sql"),
+    },
+    Migration {
+        version: 46,
+        name: "device_auth_approver_expiry",
+        sql: include_str!("../schema/0046_device_auth_approver_expiry.sql"),
+    },
+    Migration {
+        version: 47,
+        name: "device_auth_approved_authority",
+        sql: include_str!("../schema/0047_device_auth_approved_authority.sql"),
+    },
+    Migration {
+        version: 48,
+        name: "retire_dispatch_machine_keys",
+        sql: include_str!("../schema/0048_retire_dispatch_machine_keys.sql"),
+    },
+    Migration {
+        version: 49,
+        name: "revoke_dispatch_machine_auth_keys",
+        sql: include_str!("../schema/0049_revoke_dispatch_machine_auth_keys.sql"),
+    },
+    Migration {
+        version: 50,
+        name: "preset_writer_key",
+        sql: include_str!("../schema/0050_preset_writer_key.sql"),
+    },
+    Migration {
+        version: 51,
+        name: "blob_sweep_order_index",
+        sql: include_str!("../schema/0051_blob_sweep_order_index.sql"),
+    },
+    Migration {
+        version: 52,
+        name: "preset_writer_scopes",
+        sql: include_str!("../schema/0052_preset_writer_scopes.sql"),
+    },
 ];
 
 /// Expand a core installation, or adopt the already migrated full schema.
@@ -278,10 +344,26 @@ pub async fn provision(conn: &mut MigrationConnection, search: bool) -> Result<(
             .await?;
         cctui_server_kernel::schema::adopt(conn, "workspace", migrations[1]).await?;
     }
-    cctui_server_kernel::schema::install_package(conn, "workspace", &migrations, adopted).await?;
+    cctui_server_kernel::schema::install_package_accepting(
+        conn,
+        "workspace",
+        &migrations,
+        adopted,
+        SUPERSEDED,
+        COMPAT,
+    )
+    .await?;
     if search {
         let stream = search_stream(conn).await?;
-        cctui_server_kernel::schema::install_package(conn, SEARCH_PACKAGE, &stream, false).await?;
+        cctui_server_kernel::schema::install_package_accepting(
+            conn,
+            SEARCH_PACKAGE,
+            &stream,
+            false,
+            &[],
+            SEARCH_COMPAT,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -326,6 +408,9 @@ async fn core_created_dispatch_identities(conn: &mut PgConnection) -> Result<boo
     .fetch_one(conn)
     .await
 }
+
+#[cfg(test)]
+mod upgrade_tests;
 
 #[cfg(test)]
 mod tests {
@@ -453,7 +538,17 @@ mod tests {
                     (39, "bootstrap".to_owned()),
                     (40, "bootstrap".to_owned()),
                     (41, "bootstrap".to_owned()),
-                    (42, "bootstrap".to_owned())
+                    (42, "bootstrap".to_owned()),
+                    (43, "bootstrap".to_owned()),
+                    (44, "bootstrap".to_owned()),
+                    (45, "bootstrap".to_owned()),
+                    (46, "bootstrap".to_owned()),
+                    (47, "bootstrap".to_owned()),
+                    (48, "bootstrap".to_owned()),
+                    (49, "bootstrap".to_owned()),
+                    (50, "bootstrap".to_owned()),
+                    (51, "bootstrap".to_owned()),
+                    (52, "bootstrap".to_owned())
                 ]
             );
 
@@ -567,7 +662,7 @@ mod tests {
             drop(conn);
             let versions: Vec<i64> =
                 installations(&pool, "workspace").await.into_iter().map(|(v, _)| v).collect();
-            assert_eq!(versions.last(), Some(&42));
+            assert_eq!(versions.last(), Some(&52));
             assert!(installations(&pool, super::SEARCH_PACKAGE).await.is_empty());
             assert_eq!(search_text_objects(&pool).await, (false, false, 0, false));
             assert_eq!(insert_and_read_plain_event(&pool).await, "t");
@@ -911,7 +1006,7 @@ mod tests {
             assert_eq!(by("admins")["filters"]["machines"], serde_json::json!([mb]), "the admin decides");
             assert_eq!(by("own")["filters"]["machines"], serde_json::json!([ma]));
             assert_eq!(by("ghost")["filters"]["machines"], serde_json::json!([ghost]));
-            assert_eq!(by("open")["filters"], serde_json::json!({}));
+            assert_eq!(by("open")["filters"], serde_json::json!({"dispatch": true}));
         })
         .await;
     }
@@ -1102,7 +1197,10 @@ mod tests {
             provisioned(&pool).await;
             let core: Vec<i64> =
                 installations(&pool, "core").await.into_iter().map(|(v, _)| v).collect();
-            assert_eq!(core, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]);
+            assert_eq!(
+                core,
+                [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]
+            );
             assert_eq!(
                 installations(&pool, "workspace").await,
                 [
@@ -1147,7 +1245,17 @@ mod tests {
                     (39, "bootstrap".to_owned()),
                     (40, "bootstrap".to_owned()),
                     (41, "bootstrap".to_owned()),
-                    (42, "bootstrap".to_owned())
+                    (42, "bootstrap".to_owned()),
+                    (43, "bootstrap".to_owned()),
+                    (44, "bootstrap".to_owned()),
+                    (45, "bootstrap".to_owned()),
+                    (46, "bootstrap".to_owned()),
+                    (47, "bootstrap".to_owned()),
+                    (48, "bootstrap".to_owned()),
+                    (49, "bootstrap".to_owned()),
+                    (50, "bootstrap".to_owned()),
+                    (51, "bootstrap".to_owned()),
+                    (52, "bootstrap".to_owned())
                 ]
             );
             let rows: i64 =

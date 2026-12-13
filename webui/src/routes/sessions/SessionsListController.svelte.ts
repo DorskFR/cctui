@@ -14,6 +14,7 @@ import {
 	type Section,
 	type SessionSort,
 	type SessionSortDir,
+	type SessionSortState,
 	type SubGroup
 } from './sessions.logic';
 
@@ -27,6 +28,7 @@ export interface SessionsListInputs {
 	groupBy: () => Dimension;
 	sort: () => SessionSort;
 	sortDir: () => SessionSortDir;
+	sectionSort: (key: string) => SessionSortState;
 	matchesLabel: (s: SessionListItem) => boolean;
 	matchesClient: (s: SessionListItem) => boolean;
 	// Visual document order of the rendered rows, for shift-range selection.
@@ -48,6 +50,10 @@ export class SessionsListController {
 	}
 
 	#sort = (rows: SessionListItem[]) => sortSessions(rows, this.#in.sort(), this.#in.sortDir());
+	#sortIn = (key: string, rows: SessionListItem[]) => {
+		const { sort, sortDir } = this.#in.sectionSort(key);
+		return sortSessions(rows, sort, sortDir);
+	};
 	#keep = (s: SessionListItem): boolean =>
 		this.#in.matchesLabel(s) &&
 		this.#in.matchesClient(s) &&
@@ -69,7 +75,8 @@ export class SessionsListController {
 		BUCKETS.filter((b) => bucketInSection(b.key, this.#in.sections()))
 			.map((b) => ({
 				...b,
-				sessions: this.#sort(
+				sessions: this.#sortIn(
+					b.key,
 					this.#liveNest.topLevel.filter((s) => groupOf(s) === b.key && this.#keep(s))
 				)
 			}))
@@ -89,7 +96,10 @@ export class SessionsListController {
 	groupedSections = $derived.by(() =>
 		bucketed(this.#in.groupBy())
 			? []
-			: groupRows(this.#sort(this.#liveTopFiltered), this.#in.groupBy())
+			: groupRows(this.#liveTopFiltered, this.#in.groupBy()).map((g) => ({
+					...g,
+					sessions: this.#sortIn(`dim:${g.key}`, g.sessions)
+				}))
 	);
 	get hasLiveRows(): boolean {
 		return this.liveSectionCounts.some((g) => g.count > 0);

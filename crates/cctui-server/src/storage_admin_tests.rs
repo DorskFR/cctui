@@ -14,6 +14,7 @@ fn ctx(scopes: &[Scope]) -> AuthContext {
         key_id: Uuid::nil(),
         machine_id: None,
         scopes: scopes.iter().copied().collect(),
+        expires_at: None,
     }
 }
 

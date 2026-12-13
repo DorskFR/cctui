@@ -65,6 +65,7 @@ async fn only_the_owner_drains_a_machine_queue() {
         key_id: uuid::Uuid::new_v4(),
         machine_id: None,
         scopes: std::iter::once(cctui_server_kernel::auth::Scope::Read).collect(),
+        expires_at: None,
     };
 
     let denied = super::get_machine_commands(

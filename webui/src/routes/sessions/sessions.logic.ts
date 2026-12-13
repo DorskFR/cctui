@@ -697,6 +697,20 @@ export function nextSort(current: SessionSortState, sort: SessionSort): SessionS
 	return { sort, sortDir: naturalSortDir(sort) };
 }
 
+export type SectionSorts = Record<string, SessionSortState>;
+
+export const sectionSort = (
+	sorts: SectionSorts | undefined,
+	key: string,
+	fallback: SessionSortState
+): SessionSortState => sorts?.[key] ?? fallback;
+
+export const withSectionSort = (
+	sorts: SectionSorts | undefined,
+	key: string,
+	next: SessionSortState
+): SectionSorts => ({ ...sorts, [key]: next });
+
 // 'activity' desc is the server order and returns the input untouched; every
 // other combination reorders a copy.
 export function sortSessions(

@@ -463,6 +463,45 @@ mod tests {
         }
     }
 
+    /// The storage lifecycle deletes the chunks of the rows it rewrites and the
+    /// backfill never revisits ids behind its cursor, so these must stay empty.
+    #[test]
+    fn retention_rewritten_tool_output_yields_no_chunks() {
+        let mark = json!({"action": "drop", "original_bytes": 50_000});
+        let removed = "[tool output removed by the storage lifecycle]";
+        let rows = [
+            (
+                "claude-code",
+                "tool_use",
+                json!({"kind": "tool_result", "tool_use_id": "t1",
+                "content": removed, "is_error": false, "cctui_lifecycle": mark}),
+            ),
+            (
+                "claude-code",
+                "tool_use",
+                json!({"kind": "server_tool_result",
+                "tool_use_id": "s1", "content": removed, "cctui_lifecycle": mark}),
+            ),
+            (
+                "opencode",
+                "tool_use",
+                json!({"type": "tool_result", "kind": "tool_result",
+                "content": removed, "output_summary": removed, "tool_use_id": "o1",
+                "cctui_lifecycle": mark}),
+            ),
+            (
+                "codex",
+                "message",
+                json!({"type": "response_item", "payload": {
+                "type": "custom_tool_call_output", "call_id": "c1", "output": removed},
+                "cctui_lifecycle": mark}),
+            ),
+        ];
+        for (adapter, event_type, payload) in rows {
+            assert!(chunk_event(adapter, event_type, payload.clone()).is_empty(), "{payload}");
+        }
+    }
+
     #[test]
     fn markers_annotations_and_summaries_yield_no_chunks() {
         let message = |p: Value| chunk_event("claude-code", "message", p);

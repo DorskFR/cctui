@@ -23,6 +23,7 @@ pub mod extras_types;
 pub mod gateway_trace;
 pub mod headers;
 pub mod http_cache;
+pub mod key_authority;
 mod live_sessions;
 pub mod normalize;
 pub mod notify_types;

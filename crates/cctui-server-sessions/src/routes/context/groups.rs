@@ -288,6 +288,7 @@ mod tests {
             key_id: Uuid::nil(),
             machine_id: None,
             scopes: scopes.into_iter().collect(),
+            expires_at: None,
         }
     }
 

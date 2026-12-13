@@ -357,8 +357,9 @@ pub trait SessionsDispatch: Send + Sync + 'static {
         machine: Uuid,
         owner: Uuid,
     ) -> impl Future<Output = Result<(), sqlx::Error>> + Send;
-    /// `dispatch::execute_dispatch`.
-    fn execute_dispatch(
+    /// `dispatch::execute_dispatch` for a preset run of `ctx.user_id`, issued by
+    /// the server within `ctx`'s scopes.
+    fn execute_preset_dispatch(
         &self,
         ctx: &AuthContext,
         req: DispatchRequest,
@@ -439,6 +440,8 @@ pub trait SessionsNotify: Send + Sync + 'static {
     fn alert(&self, notice: NewNotification);
     /// `notify::producers::on_outcome`.
     fn on_outcome(&self, outcome: &SessionOutcome) -> impl Future<Output = ()> + Send;
+    /// `notify::store::session_archived`.
+    fn session_archived(&self, session_ids: &[String]) -> impl Future<Output = ()> + Send;
     /// `notify::prefs::migrate_sound`.
     fn migrate_sound(&self, data: &mut Value);
     /// `notify::prefs::clamp_settings`.

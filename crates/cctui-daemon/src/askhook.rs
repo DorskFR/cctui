@@ -272,7 +272,7 @@ fn worktree_isolation_decision(payload: &Value) -> Option<Value> {
                 "hookEventName": "PreToolUse",
                 "permissionDecision": "deny",
                 "permissionDecisionReason":
-                    "Worktrees are disabled in cctui sessions: drop `isolation` and run the \
+                    "This account's settings deny worktrees: drop `isolation` and run the \
                      subagent in the shared checkout.",
             },
         })

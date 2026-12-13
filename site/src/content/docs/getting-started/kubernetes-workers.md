@@ -1,4 +1,5 @@
 ---
+
 title: Run on Kubernetes workers
 description: Dispatch agent tasks to throwaway Kubernetes pods with the kube dispatcher and WorkerProfile CRD.
 ---
@@ -11,13 +12,13 @@ The Kubernetes dispatcher is the one that ships today. Docker and Apple-containe
 
 ## Pieces
 
-| Component | Image / resource | Role |
-|---|---|---|
-| `cctui-dispatcher-kube` | `ghcr.io/dorskfr/cctui-dispatcher-kube` | Enrolled dispatcher: connects out to the server, creates Jobs, reports status and exit diagnosis |
-| `WorkerProfile` | CRD `cctui.dev/v1alpha1`, `deploy/workerprofile-crd.yaml` | Operator-authored pod shape: image, command, resources, env, mounts, guard settings |
-| `cctui-orchestrator` | `ghcr.io/dorskfr/cctui-orchestrator` | Mutating webhook that injects the sandbox envelope, and a validating webhook that rejects unsafe pods and requests |
-| worker image | `ghcr.io/dorskfr/cctui-worker` (`deploy/worker.Dockerfile`) | Barebone base implementing the worker contract v1, with no agent installed; build your worker `FROM` it with the agents you run (sample: `deploy/examples/worker-agents`) |
-| `cctui-guard-proxy` | sidecar | Egress policy and phantom-token credential injection |
+| Component               | Image / resource                                            | Role                                                                                                                                                                      |
+| ----------------------- | ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `cctui-dispatcher-kube` | `ghcr.io/dorskfr/cctui-dispatcher-kube`                     | Enrolled dispatcher: connects out to the server, creates Jobs, reports status and exit diagnosis                                                                          |
+| `WorkerProfile`         | CRD `cctui.dev/v1alpha1`, `deploy/workerprofile-crd.yaml`   | Operator-authored pod shape: image, command, resources, env, mounts, guard settings                                                                                       |
+| `cctui-orchestrator`    | `ghcr.io/dorskfr/cctui-orchestrator`                        | Mutating webhook that injects the sandbox envelope, and a validating webhook that rejects unsafe pods and requests                                                        |
+| worker image            | `ghcr.io/dorskfr/cctui-worker` (`deploy/worker.Dockerfile`) | Barebone base implementing the worker contract v1, with no agent installed; build your worker `FROM` it with the agents you run (sample: `deploy/examples/worker-agents`) |
+| `cctui-guard-proxy`     | sidecar                                                     | Egress policy and phantom-token credential injection                                                                                                                      |
 
 ## Steps
 
@@ -47,7 +48,7 @@ The Kubernetes dispatcher is the one that ships today. Docker and Apple-containe
 
    A dispatch request selects a profile by name only; it never sets any field of the spec. Guard-proxy settings are layered over the cluster-wide `guard-proxy-env` ConfigMap; widening private egress requires `guard.allowPrivateEgress: true` so it is explicit in review.
 
-3. **Enroll the dispatcher.** The dispatcher is enrolled like a machine: its key, namespace and default profile live in its config file (`CCTUI_DISPATCHER_CONFIG`, default `~/.config/cctui/dispatcher.toml`). Run the dispatcher image in the workers namespace with a service account that can create Jobs and Secrets. It shows up under **Settings › Dispatchers** once connected.
+3. **Enroll the dispatcher.** The dispatcher is enrolled like a machine, with a user or admin key: its key, namespace and default profile live in its config file (`CCTUI_DISPATCHER_CONFIG`, default `~/.config/cctui/dispatcher.toml`). Run the dispatcher image in the workers namespace with a service account that can create Jobs and Secrets. It shows up under **Settings › Dispatchers** once connected.
 
 4. **Dispatch.** In the spawn panel choose the dispatcher instead of a machine, pick a profile, and launch. Agents can do the same through `CctuiAgent`. Failed dispatches land on the **Dispatch failures** page with the exit reason and the last log lines, and a one-click re-run.
 

@@ -17,6 +17,7 @@ use cctui_proto::backoff::Backoff;
 use chrono::{DateTime, Duration, Utc};
 
 use crate::context::SessionsContext;
+use crate::lifecycle::live_after_end;
 use crate::live_sessions::live_sessions_predicate;
 use crate::store::sessions::SessionRowStatus;
 
@@ -178,7 +179,9 @@ pub const STUCK_SELECT: &str = concat!(
      LEFT JOIN session_auto_resume r ON r.session_id = le.session_id \
      WHERE ",
     live_sessions_predicate!("s"),
-    " AND s.machine_uuid IS NOT NULL AND s.status <> ALL($3) AND ($5::text IS NULL OR s.id = $5) \
+    " AND s.machine_uuid IS NOT NULL AND (s.status <> ALL($3) OR ",
+    live_after_end!("s"),
+    ") AND ($5::text IS NULL OR s.id = $5) \
        AND COALESCE((SELECT us.data->'autoResumeOnConnectionLoss' = 'true'::jsonb \
                      FROM user_settings us WHERE us.user_id = s.user_id), false) \
        AND NOT EXISTS (SELECT 1 FROM events ev WHERE ev.session_id = s.id \
@@ -225,20 +228,22 @@ pub struct StuckRow {
 /// The daemon rechecks its live turn and local transcript
 /// before touching the worker; a cached server error alone never authorizes it.
 pub async fn should_recover_gateway_auth<S: SessionsContext>(state: &S, session_id: &str) -> bool {
-    let row: Option<(uuid::Uuid, String)> = sqlx::query_as(
+    let row: Option<(uuid::Uuid, String)> = sqlx::query_as(concat!(
         "SELECT s.machine_uuid, e.payload->>'text' FROM sessions s \
          JOIN LATERAL (SELECT event_type, payload FROM stream_events \
                        WHERE session_id = s.id AND (event_type = 'tool_use' OR \
                              (event_type = 'message' AND payload->>'role' IN ('assistant','user'))) \
                        ORDER BY id DESC LIMIT 1) e ON true \
          WHERE s.id = $1 AND s.machine_uuid IS NOT NULL AND s.adapter_id = 'claude-code' \
-           AND s.status IN ('new','active','inactive') \
+           AND (s.status IN ('new','active','inactive') OR ",
+        live_after_end!("s"),
+        ") \
            AND e.event_type = 'message' AND e.payload->>'role' = 'assistant' \
            AND e.payload->>'text' IS NOT NULL \
            AND EXISTS (SELECT 1 FROM session_tokens st \
                        JOIN account_providers ap ON ap.id = st.account_id \
                        WHERE st.session_id=s.id AND ap.family='anthropic')"
-    ).bind(session_id).fetch_optional(state.pool()).await.unwrap_or(None);
+    )).bind(session_id).fetch_optional(state.pool()).await.unwrap_or(None);
     row.is_some_and(|(machine, text)| {
         state.auth_recovery_daemons().contains_key(&machine) && is_gateway_auth_error(&text)
     })
@@ -250,8 +255,9 @@ pub async fn should_recover_gateway_auth<S: SessionsContext>(state: &S, session_
 /// (see [`is_connection_loss`]) and no message or tool call was recorded after
 /// it: the worker neither continued on its own (a cut reply that still carried
 /// a complete tool call does) nor received a human reply. Archived, ended and
-/// draft sessions are never touched, nor are sessions of users who did not opt
-/// in. Best-effort: every failure is logged and retried on the next tick.
+/// draft sessions are never touched (except an end its live worker outlived),
+/// nor are sessions of users who did not opt in. Best-effort: every failure is
+/// logged and retried on the next tick.
 pub async fn sweep<S: SessionsContext>(state: &S) {
     let rows: Vec<StuckRow> = match sqlx::query_as(STUCK_SELECT)
         .bind(LOOKBACK_SECS.to_string())

@@ -12,7 +12,8 @@ const DAEMON_TOKEN: &str = "cctui-daemon ";
 pub const UNRESOLVED_DAEMON: &str =
     "echo 'cctui: the cctui-daemon binary is unresolved, this hook blocks' >&2; exit 2";
 
-/// This daemon's binary, as rules calling `cctui-daemon` must run it.
+/// Use the path captured at startup for hooks and relays. During an update,
+/// the daemon still accepts launches after its running binary has been unlinked.
 #[must_use]
 pub fn daemon_exe() -> Option<String> {
     crate::selfupdate::install_path().map(|p| p.to_string_lossy().into_owned())

@@ -25,10 +25,31 @@ use cctui_server_kernel::error::AppError;
 /// the
 /// `wham` default performs the reset but answers in the credits shape, while
 /// codex's own `/api/codex/rate-limit-reset-credits/consume` answers `{outcome}`.
+/// The audit outcome of a claim sent upstream and not yet answered.
+pub const OUTCOME_PENDING: &str = "pending";
+
 #[must_use]
 pub fn openai_consume_url() -> String {
-    std::env::var("CCTUI_OPENAI_RESET_CREDITS_CONSUME_URL")
-        .unwrap_or_else(|_| format!("{}/consume", gateway::openai_reset_credits_url()))
+    consume_url_override().unwrap_or_else(|| {
+        std::env::var("CCTUI_OPENAI_RESET_CREDITS_CONSUME_URL")
+            .unwrap_or_else(|_| format!("{}/consume", gateway::openai_reset_credits_url()))
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static CONSUME_URL: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn consume_url_override() -> Option<String> {
+    CONSUME_URL.with_borrow(Clone::clone)
+}
+
+#[cfg(not(test))]
+const fn consume_url_override() -> Option<String> {
+    None
 }
 
 #[must_use]
@@ -478,14 +499,14 @@ pub async fn redeem(
         .await
         .map_err(|s| AppError::new(s, "could not obtain an access token for this account"))?;
 
-    let out = match provider {
-        "openai" => claim_codex(state, &acct, &access_token, credit_id).await,
-        "anthropic" => claim_claude(state, &acct, &access_token, credit_id).await,
+    let (out, pending) = match provider {
+        "openai" => claim_codex(state, &acct, &access_token, credit_id, requested_by).await?,
+        "anthropic" => claim_claude(state, &acct, &access_token, credit_id, requested_by).await?,
         _ => {
             return Err(AppError::new(StatusCode::BAD_REQUEST, "this provider has no limit reset"));
         }
     };
-    record(state, id, &out, requested_by).await;
+    record(state, id, &out, requested_by, pending).await;
     if invalidates_usage(&out.outcome) {
         state.usage_cache().remove(&id);
         // Net-zero upstream: the eviction above already forced the next reader
@@ -498,26 +519,78 @@ pub async fn redeem(
     Ok(LimitResetResponse { account_id: id, provider: provider.to_owned(), ..out })
 }
 
+/// Open the audit row of a claim about to reach upstream, committed before the
+/// request is sent, so a claim that never settles still leaves its record.
+///
+/// A retry under the same key reopens that key's unsettled row rather than
+/// adding a second one.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "open_claim", account_id = %id))]
+async fn open_claim(
+    state: &impl AccountsHost,
+    id: Uuid,
+    idempotency_key: &str,
+    credit_id: Option<&str>,
+    requested_by: Option<Uuid>,
+) -> Result<Uuid, sqlx::Error> {
+    let reopened: Option<Uuid> = sqlx::query_scalar(
+        "UPDATE account_limit_resets SET requested_by = $3, at = now() \
+          WHERE provider_id = $1 AND idempotency_key = $2 AND outcome = $4 \
+          RETURNING id",
+    )
+    .bind(id)
+    .bind(idempotency_key)
+    .bind(requested_by)
+    .bind(OUTCOME_PENDING)
+    .fetch_optional(state.kernel_pool())
+    .await?;
+    if let Some(row) = reopened {
+        return Ok(row);
+    }
+    sqlx::query_scalar(
+        "INSERT INTO account_limit_resets \
+             (provider_id, idempotency_key, credit_id, outcome, requested_by) \
+         VALUES ($1, $2, $3, $4, $5) RETURNING id",
+    )
+    .bind(id)
+    .bind(idempotency_key)
+    .bind(credit_id)
+    .bind(OUTCOME_PENDING)
+    .bind(requested_by)
+    .fetch_one(state.kernel_pool())
+    .await
+}
+
+/// Settle the claim's audit row: complete the `pending` row when the claim
+/// reached upstream, else write the local answer.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "record", account_id = %id))]
 async fn record(
     state: &impl AccountsHost,
     id: Uuid,
     out: &LimitResetResponse,
     requested_by: Option<Uuid>,
+    pending: Option<Uuid>,
 ) {
-    if let Err(e) = sqlx::query(
-        "INSERT INTO account_limit_resets \
-             (provider_id, idempotency_key, credit_id, outcome, requested_by) \
-         VALUES ($1, $2, $3, $4, $5)",
-    )
-    .bind(id)
-    .bind(&out.idempotency_key)
-    .bind(&out.credit_id)
-    .bind(&out.outcome)
-    .bind(requested_by)
-    .execute(state.kernel_pool())
-    .await
-    {
+    let written = if let Some(row) = pending {
+        sqlx::query("UPDATE account_limit_resets SET outcome = $2 WHERE id = $1")
+            .bind(row)
+            .bind(&out.outcome)
+            .execute(state.kernel_pool())
+            .await
+    } else {
+        sqlx::query(
+            "INSERT INTO account_limit_resets \
+                 (provider_id, idempotency_key, credit_id, outcome, requested_by) \
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(id)
+        .bind(&out.idempotency_key)
+        .bind(&out.credit_id)
+        .bind(&out.outcome)
+        .bind(requested_by)
+        .execute(state.kernel_pool())
+        .await
+    };
+    if let Err(e) = written {
         tracing::warn!(account = %id, "limit reset audit row failed: {e}");
     }
 }
@@ -541,7 +614,8 @@ async fn claim_codex(
     acct: &Account,
     access_token: &str,
     credit_id: Option<String>,
-) -> LimitResetResponse {
+    requested_by: Option<Uuid>,
+) -> Result<(LimitResetResponse, Option<Uuid>), sqlx::Error> {
     let credit_id = credit_id.or_else(|| {
         state
             .usage_cache()
@@ -565,7 +639,7 @@ async fn claim_codex(
             let mut r = blank("already_redeemed", idempotency_key);
             r.credit_id = credit_id;
             r.reused = true;
-            return r;
+            return Ok((r, None));
         }
         ClaimPlan::Send { idempotency_key, reused } => (idempotency_key, reused),
     };
@@ -573,12 +647,16 @@ async fn claim_codex(
     out.credit_id = credit_id.clone();
     out.reused = reused;
     let Some(account_id) = acct.provider_account_id.as_deref() else {
-        return out;
+        return Ok((out, None));
     };
     let mut body = serde_json::json!({ "redeem_request_id": key });
     if let Some(c) = &credit_id {
         body["credit_id"] = serde_json::Value::String(c.clone());
     }
+    let pending = Some(
+        open_claim(state, acct.id, &out.idempotency_key, out.credit_id.as_deref(), requested_by)
+            .await?,
+    );
     let resp = KernelContext::http_client(state)
         .post(openai_consume_url())
         .header(reqwest::header::AUTHORIZATION, format!("Bearer {access_token}"))
@@ -591,11 +669,11 @@ async fn claim_codex(
         Ok(r) if r.status().is_success() => r,
         Ok(r) => {
             tracing::warn!(account = %acct.id, status = %r.status(), "codex limit reset rejected");
-            return out;
+            return Ok((out, pending));
         }
         Err(e) => {
             tracing::warn!(account = %acct.id, "codex limit reset transport error: {e}");
-            return out;
+            return Ok((out, pending));
         }
     };
     let json: serde_json::Value = resp.json().await.unwrap_or_default();
@@ -603,7 +681,7 @@ async fn claim_codex(
         tracing::warn!(account = %acct.id, body = %json, "codex limit reset: 2xx body carries no outcome");
     }
     out.outcome = consume_outcome(credit_id.as_deref(), &json);
-    out
+    Ok((out, pending))
 }
 
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "organization_uuid", account_id = %acct.id))]
@@ -720,7 +798,8 @@ async fn claim_claude(
     acct: &Account,
     access_token: &str,
     credit_id: Option<String>,
-) -> LimitResetResponse {
+    requested_by: Option<Uuid>,
+) -> Result<(LimitResetResponse, Option<Uuid>), sqlx::Error> {
     let status = fresh_reset_status(state, acct, access_token).await;
     let target = status
         .as_ref()
@@ -732,12 +811,12 @@ async fn claim_claude(
         ClaudeTarget::AtWall => None,
         ClaudeTarget::Unavailable => {
             out.credit_id = credit_id;
-            return out;
+            return Ok((out, None));
         }
     };
     let Some(org) = organization_uuid(state, acct, access_token).await else {
         tracing::warn!(account = %acct.id, "claude limit reset: organization uuid unknown");
-        return out;
+        return Ok((out, None));
     };
     let body = if let Some(grant_id) = &grant_id {
         let prior: Option<(String, String)> = sqlx::query_as(
@@ -755,7 +834,7 @@ async fn claim_claude(
                 let mut r = blank("already_used", idempotency_key);
                 r.credit_id = Some(grant_id.clone());
                 r.reused = true;
-                return r;
+                return Ok((r, None));
             }
             ClaimPlan::Send { idempotency_key, reused } => (idempotency_key, reused),
         };
@@ -765,7 +844,7 @@ async fn claim_claude(
         let Some(body) = cedar_ember_claim_body(grant_id, &request_id) else {
             tracing::warn!(account = %acct.id, "claude limit reset: malformed cedar_ember ids");
             out.outcome = "error".into();
-            return out;
+            return Ok((out, None));
         };
         body
     } else {
@@ -777,6 +856,10 @@ async fn claim_claude(
         .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
         .clone();
     let _guard = lock.lock().await;
+    let pending = Some(
+        open_claim(state, acct.id, &out.idempotency_key, out.credit_id.as_deref(), requested_by)
+            .await?,
+    );
     let resp = KernelContext::http_client(state)
         .post(anthropic_reset_url(&org))
         .header(reqwest::header::AUTHORIZATION, format!("Bearer {access_token}"))
@@ -790,12 +873,12 @@ async fn claim_claude(
         Ok(r) => {
             tracing::warn!(account = %acct.id, status = %r.status(), "claude limit reset rejected");
             out.outcome = "error".into();
-            return out;
+            return Ok((out, pending));
         }
         Err(e) => {
             tracing::warn!(account = %acct.id, "claude limit reset transport error: {e}");
             out.outcome = "error".into();
-            return out;
+            return Ok((out, pending));
         }
     };
     let json: serde_json::Value = resp.json().await.unwrap_or_default();
@@ -803,7 +886,7 @@ async fn claim_claude(
     out.outcome = s("result").map_or_else(|| "error".to_owned(), |r| normalize_outcome(&r));
     out.next_available_at = s("next_available_at");
     out.weekly_resets_at = s("weekly_resets_at");
-    out
+    Ok((out, pending))
 }
 
 #[cfg(test)]

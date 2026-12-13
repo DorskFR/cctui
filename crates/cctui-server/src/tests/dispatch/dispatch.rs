@@ -230,20 +230,6 @@ impl cctui_server_dispatch::dispatchers::Dispatcher for RefuseFirst {
     }
 }
 
-fn user_ctx(uid: uuid::Uuid) -> cctui_server_kernel::auth::AuthContext {
-    cctui_server_kernel::auth::AuthContext {
-        user_id: uid,
-        key_id: uid,
-        machine_id: None,
-        scopes: [
-            cctui_server_kernel::auth::Scope::Read,
-            cctui_server_kernel::auth::Scope::Dispatch,
-        ]
-        .into_iter()
-        .collect(),
-    }
-}
-
 /// A dispatch the dispatcher refused is listed with its stored fields; a
 /// re-dispatch sends them as a new dispatch without the callback, once,
 /// and only for its own user.
@@ -263,6 +249,8 @@ async fn a_refused_dispatch_is_listed_and_re_dispatched_with_its_stored_fields()
     state.dispatchers =
         std::sync::Arc::new(cctui_server_dispatch::dispatchers::Registry::new().with(stub.clone()));
     let (uid, other) = (seed_user(&pool).await, seed_user(&pool).await);
+    let (user, user_headers) = super::dispatching_key(&pool, uid).await;
+    let (other_user, other_headers) = super::dispatching_key(&pool, other).await;
     let req: cctui_proto::api::DispatchRequest = serde_json::from_value(serde_json::json!({
         "dispatcher": "refuse-first",
         "session_id": "triage-PROJ-9",
@@ -273,7 +261,8 @@ async fn a_refused_dispatch_is_listed_and_re_dispatched_with_its_stored_fields()
     .unwrap();
     let (code, _) = cctui_server_dispatch::routes::dispatch::dispatch(
         State(state.clone()),
-        Extension(user_ctx(uid)),
+        Extension(user.clone()),
+        user_headers.clone(),
         Json(req),
     )
     .await
@@ -293,7 +282,8 @@ async fn a_refused_dispatch_is_listed_and_re_dispatched_with_its_stored_fields()
 
     let (code, _) = cctui_server_dispatch::routes::dispatch::redispatch(
         State(state.clone()),
-        Extension(user_ctx(other)),
+        Extension(other_user),
+        other_headers,
         Path(original.clone()),
     )
     .await
@@ -302,7 +292,8 @@ async fn a_refused_dispatch_is_listed_and_re_dispatched_with_its_stored_fields()
 
     let (code, Json(resp)) = cctui_server_dispatch::routes::dispatch::redispatch(
         State(state.clone()),
-        Extension(user_ctx(uid)),
+        Extension(user.clone()),
+        user_headers.clone(),
         Path(original.clone()),
     )
     .await
@@ -332,7 +323,8 @@ async fn a_refused_dispatch_is_listed_and_re_dispatched_with_its_stored_fields()
     );
     let (code, _) = cctui_server_dispatch::routes::dispatch::redispatch(
         State(state.clone()),
-        Extension(user_ctx(uid)),
+        Extension(user),
+        user_headers,
         Path(original),
     )
     .await
@@ -520,6 +512,7 @@ async fn killing_a_dispatched_session_with_no_live_worker_deletes_its_job() {
         ]
         .into_iter()
         .collect(),
+        expires_at: None,
     });
     let code = cctui_server_sessions::routes::sessions::kill_session(
         State(state.clone()),

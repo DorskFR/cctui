@@ -20,6 +20,8 @@ pub const CONFIRM_MS: i64 = 2_000;
 pub enum Confirm {
     Interrupt,
     Fork,
+    /// Cancel on a folder-trust card: it stops the session.
+    DeclineTrust,
 }
 
 impl Confirm {
@@ -27,6 +29,7 @@ impl Confirm {
         match self {
             Self::Interrupt => "press again to interrupt",
             Self::Fork => "press again to fork this session",
+            Self::DeclineTrust => "press again to cancel: the session stops",
         }
     }
 }
@@ -190,13 +193,21 @@ pub fn reduce_controls(app: &mut App, action: ControlsAction) -> Vec<Effect> {
 /// arms afresh rather than acting on a stale intent.
 fn confirm(app: &mut App, what: Confirm) -> Vec<Effect> {
     let Some(session_id) = app.selected_session_id() else { return Vec::new() };
-    if app.controls.armed_for(&session_id, app.clock_ms) == Some(what) {
+    if !second_press(app, what, &session_id) {
+        return Vec::new();
+    }
+    fire(app, what, session_id)
+}
+
+/// Whether this press confirms `what` for `session_id`; when not, it arms.
+pub fn second_press(app: &mut App, what: Confirm, session_id: &str) -> bool {
+    if app.controls.armed_for(session_id, app.clock_ms) == Some(what) {
         app.controls.armed = None;
-        return fire(app, what, session_id);
+        return true;
     }
     let expires_ms = app.clock_ms + CONFIRM_MS;
-    app.controls.armed = Some(Armed { what, session_id, expires_ms });
-    Vec::new()
+    app.controls.armed = Some(Armed { what, session_id: session_id.to_owned(), expires_ms });
+    false
 }
 
 /// Fork now, no confirmation: typing `:fork` and pressing Enter is already
@@ -216,6 +227,7 @@ fn fire(app: &mut App, what: Confirm, session_id: String) -> Vec<Effect> {
             app.toast(Level::Info, "forking…");
             vec![Effect::Fork { session_id, request: Box::new(ForkRequest::default()) }]
         }
+        Confirm::DeclineTrust => Vec::new(),
     }
 }
 

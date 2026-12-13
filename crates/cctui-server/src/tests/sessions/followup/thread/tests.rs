@@ -123,6 +123,7 @@ impl Fixture {
             key_id: self.owner,
             machine_id: None,
             scopes: std::iter::once(Scope::Read).collect(),
+            expires_at: None,
         }
     }
 }

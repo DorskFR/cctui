@@ -85,12 +85,12 @@ pub const GOOSE: AgentRow = AgentRow {
 pub const ANTIGRAVITY: AgentRow = AgentRow {
     id: "antigravity",
     label: "Antigravity",
-    bin: "agy_acp_server",
+    bin: "agy",
     login: "agy",
-    args: &[],
+    args: &["acp"],
     update: Some(&["agy", "update"]),
     modes: ANTIGRAVITY_STYLE,
-    legacy_models: true,
+    legacy_models: false,
     context_file: "AGENTS.md",
     auth_env: &["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS"],
     model_env: None,
@@ -136,7 +136,7 @@ mod tests {
         assert_eq!(row("gemini").map(|r| r.bin), Some("gemini"));
         assert_eq!(row("qwen").map(|r| r.args), Some(&["--acp"][..]));
         assert_eq!(row("goose").map(|r| r.args), Some(&["acp"][..]));
-        assert_eq!(row("antigravity").map(|r| r.bin), Some("agy_acp_server"));
+        assert_eq!(row("antigravity").map(|r| r.bin), Some("agy"));
         assert_eq!(row("opencode"), None, "opencode stays native");
     }
 
@@ -169,9 +169,9 @@ mod tests {
             ROWS.iter().map(|r| r.id).collect::<Vec<_>>(),
             ["gemini", "qwen", "goose", "antigravity"]
         );
-        assert_eq!(ANTIGRAVITY.bin, "agy_acp_server");
+        assert_eq!(ANTIGRAVITY.bin, "agy");
         assert_eq!(ANTIGRAVITY.login, "agy");
-        assert!(ANTIGRAVITY.args.is_empty());
+        assert_eq!(ANTIGRAVITY.args, &["acp"]);
         assert_eq!(ANTIGRAVITY.label, "Antigravity");
         assert_eq!(ANTIGRAVITY.auth_env, GEMINI.auth_env);
         assert_eq!(ANTIGRAVITY.modes, ANTIGRAVITY_STYLE);

@@ -85,6 +85,7 @@ async fn journey(server: &Server, pool: &sqlx::PgPool) {
     its_transcript_is_stored_without_search_chunks(pool, &session).await;
     kill_the_session(server, &operator, &mut worker, &session).await;
     the_archive_lists_it_but_a_text_search_is_refused(server, &operator, &session).await;
+    deleting_the_dispatcher_ends_its_workers_keys(server, &operator, &mut dispatcher).await;
     logout_clears_the_cookie(server, &operator).await;
     every_route_outside_core_answers_404_or_405(server).await;
 }
@@ -675,6 +676,38 @@ async fn the_archive_lists_it_but_a_text_search_is_refused(
     assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
     let body = refused.text().await.unwrap();
     assert!(body.contains("transcript search is turned off"), "{body}");
+}
+
+async fn worker_key_authenticates(server: &Server, machine_key: &str) -> bool {
+    let mut request = server.ws_url("/api/v1/daemon/ws").into_client_request().unwrap();
+    request.headers_mut().insert("authorization", format!("Bearer {machine_key}").parse().unwrap());
+    tokio_tungstenite::connect_async(request).await.is_ok()
+}
+
+async fn deleting_the_dispatcher_ends_its_workers_keys(
+    server: &Server,
+    operator: &Operator,
+    dispatcher: &mut Ws,
+) {
+    let (_, machine_key) = dispatch_a_session(server, operator, dispatcher).await;
+    assert!(worker_key_authenticates(server, &machine_key).await, "the worker key works");
+    let cookie = &Auth::Cookie(&operator.cookie);
+    let rows = server.get("/api/v1/dispatchers", cookie).await;
+    let id = rows.as_array().unwrap().iter().find(|r| r["name"] == DISPATCHER).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let deleted = server
+        .request(Method::DELETE, &format!("/api/v1/dispatchers/{id}"), cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+    let key = machine_key.as_str();
+    eventually("the worker key to stop authenticating", || async move {
+        (!worker_key_authenticates(server, key).await).then_some(())
+    })
+    .await;
 }
 
 async fn logout_clears_the_cookie(server: &Server, operator: &Operator) {

@@ -42,7 +42,7 @@ pub(super) fn register(r: Routes) -> Routes {
             .layer(DefaultBodyLimit::max(body_limit())),
         Authn::Bearer,
         // In-handler: the machine's owner, an admin, or a `spawn` share grantee.
-        ScopeAz(auth::Scope::Dispatch),
+        ScopeAz(auth::Scope::Spawn),
     )
     .add(
         // Mid-chat file attachments — same multipart shape + caps

@@ -57,6 +57,9 @@
 </span>
 
 <style>
+	* {
+		touch-action: pan-y;
+	}
 	.draft-actions {
 		display: inline-flex;
 		align-items: center;

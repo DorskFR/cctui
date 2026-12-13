@@ -1,6 +1,10 @@
-use cctui_server_kernel::schema::Migration;
+use cctui_server_kernel::schema::{Compat, Migration};
 
 pub const SEARCH_PACKAGE: &str = "workspace_search";
+
+/// Verdicts for the migrations below that drop, rename or tighten; any other is
+/// [`Compat::Additive`]. Declare each new one that does: see [`Compat`].
+pub const SEARCH_COMPAT: &[(i64, Compat)] = &[(2, Compat::Additive)];
 
 pub const SEARCH: &[Migration] = &[
     Migration {

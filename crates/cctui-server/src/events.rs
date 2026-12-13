@@ -264,10 +264,12 @@ pub mod tests {
             machine_id: None,
             scopes: [
                 cctui_server_kernel::auth::Scope::Read,
+                cctui_server_kernel::auth::Scope::Spawn,
                 cctui_server_kernel::auth::Scope::Dispatch,
             ]
             .into_iter()
             .collect(),
+            expires_at: None,
         })
     }
 

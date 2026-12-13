@@ -332,9 +332,9 @@ async fn fork_refuses_an_inaccessible_or_deleted_account() {
 }
 
 #[tokio::test]
-async fn fork_and_resume_need_dispatch_and_a_machine_the_caller_may_spawn_on() {
+async fn fork_and_resume_need_spawn_and_a_machine_the_caller_may_spawn_on() {
     let Some(url) = cctui_server_kernel::test_support::db_url(
-        "fork_and_resume_need_dispatch_and_a_machine_the_caller_may_spawn_on",
+        "fork_and_resume_need_spawn_and_a_machine_the_caller_may_spawn_on",
     ) else {
         return;
     };
@@ -363,6 +363,7 @@ async fn fork_and_resume_need_dispatch_and_a_machine_the_caller_may_spawn_on() {
     assert_eq!(gate(reader, SPAWNER).await, Err(StatusCode::FORBIDDEN));
     assert_eq!(gate(stranger, SPAWNER).await, Err(StatusCode::FORBIDDEN));
     assert_eq!(gate(owner, READ_ONLY).await, Err(StatusCode::FORBIDDEN));
+    assert_eq!(gate(owner, &[Scope::Read, Scope::Dispatch]).await, Err(StatusCode::FORBIDDEN));
 
     let _daemon = daemon(&state, machine);
     let child = fork(&state, caller(owner, SPAWNER), &sid)

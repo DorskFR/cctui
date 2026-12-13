@@ -24,7 +24,7 @@ type install_transparent_rules >/dev/null 2>&1 || { bad "install_transparent_rul
 log() { :; }
 iptables()  { [ "${1:-}" = -L ] && return 0; echo "iptables $*"; }
 ip6tables() { [ "${1:-}" = -L ] && return "${IP6_RC:-0}"; echo "ip6tables $*"; }
-getent() { echo "203.0.113.7 STREAM $2"; }
+getent() { [ "$2" = gone.invalid ] && return 2; echo "203.0.113.7 STREAM $2"; }
 PROXY_UID=1337
 PROXY_PORT=15001
 
@@ -46,6 +46,7 @@ before "proxy accept precedes the metadata REJECT" \
     "iptables -A OUTPUT -d 169.254.0.0/16 -j REJECT"
 has "loopback accepted" "iptables -A OUTPUT -o lo -j ACCEPT"
 has "resolver kept as is" "iptables -t nat -A OUTPUT -p udp -d 192.168.65.7 --dport 53 -j RETURN"
+if grep -q -- '-t raw ' <<<"$OUT"; then bad "NOTRACK without a DNS redirect"; else ok "no NOTRACK without a DNS redirect"; fi
 has "UDP/53 to the resolver accepted" "iptables -A OUTPUT -p udp -d 192.168.65.7 --dport 53 -j ACCEPT"
 has "TCP/53 to the resolver accepted" "iptables -A OUTPUT -p tcp -d 192.168.65.7 --dport 53 -j ACCEPT"
 has "everything non-TCP REJECTed" "iptables -A OUTPUT ! -p tcp -j REJECT"
@@ -72,6 +73,12 @@ has "UDP DNATed" "iptables -t nat -A OUTPUT -p udp -d 192.168.65.7 --dport 53 -j
 has "TCP DNATed" "iptables -t nat -A OUTPUT -p tcp -d 192.168.65.7 --dport 53 -j DNAT --to-destination 10.9.9.53:53"
 has "restricted resolver accepted" "iptables -A OUTPUT -p udp -d 10.9.9.53 --dport 53 -j ACCEPT"
 not "pod resolver not accepted" "iptables -A OUTPUT -p udp -d 192.168.65.7 --dport 53 -j ACCEPT"
+for p in udp tcp; do
+  has "proxy $p DNS to the pod resolver untracked" \
+      "iptables -t raw -A OUTPUT -m owner --uid-owner 1337 -p $p -d 192.168.65.7 --dport 53 -j NOTRACK"
+  has "$p DNS replies from the pod resolver untracked" \
+      "iptables -t raw -A PREROUTING -p $p -s 192.168.65.7 --sport 53 -j NOTRACK"
+done
 WORKER_DNS_RESOLVER=dns.example
 OUT=$(install_transparent_rules "$TMP/resolv.conf")
 has "a resolver name is resolved" "iptables -A OUTPUT -p udp -d 203.0.113.7 --dport 53 -j ACCEPT"
@@ -106,11 +113,17 @@ OUT=$(install_transparent_rules "$TMP/resolv.conf")
 if grep -q -- '--dport 53' <<<"$OUT"; then bad "DNS accepted without a resolver"; else ok "no DNS accept"; fi
 has "non-TCP still REJECTed" "iptables -A OUTPUT ! -p tcp -j REJECT"
 
-echo "== 4b. operator exemptions are RETURNed =="
+echo "== 4b. operator exemptions are RETURNed, on their port only =="
 printf 'nameserver 127.0.0.11\n' > "$TMP/resolv.conf"
-WORKER_NET_EXEMPT=exempt.example:443
+WORKER_NET_EXEMPT="exempt.example:443,gone.invalid:443,10.6.6.6:http"
 OUT=$(install_transparent_rules "$TMP/resolv.conf")
-has "exempt host RETURNed" "iptables -t nat -A OUTPUT -d 203.0.113.7 -j RETURN"
+has "exempt host RETURNed on its port" "iptables -t nat -A OUTPUT -p tcp -d 203.0.113.7 --dport 443 -j RETURN"
+not "a host:port entry is not an all-ports RETURN" "iptables -t nat -A OUTPUT -d 203.0.113.7 -j RETURN"
+if grep -qE -- '-d 10\.6\.6\.6 ' <<<"$OUT"; then bad "an invalid port was exempted"; else ok "an invalid port is not exempted"; fi
+has "resolver still RETURNed after the exemptions" "iptables -A OUTPUT -p udp -d 127.0.0.11 --dport 53 -j ACCEPT"
+WORKER_NET_EXEMPT=exempt.example
+OUT=$(install_transparent_rules "$TMP/resolv.conf")
+has "a port-less entry exempts every port" "iptables -t nat -A OUTPUT -d 203.0.113.7 -j RETURN"
 unset WORKER_NET_EXEMPT
 
 echo "== 5. the transparent branch never falls back to forward =="

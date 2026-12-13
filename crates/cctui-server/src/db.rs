@@ -33,7 +33,8 @@ pub fn connect_options(database_url: &str) -> Result<PgConnectOptions, sqlx::Err
 }
 
 fn connect_options_with(database_url: &str, slow_ms: u32) -> Result<PgConnectOptions, sqlx::Error> {
-    let options = PgConnectOptions::from_str(database_url)?;
+    let options = PgConnectOptions::from_str(database_url)?
+        .application_name(&crate::migrate_guard::application_name());
     let threshold = Duration::from_millis(u64::from(slow_ms));
     Ok(options.log_slow_statements(log::LevelFilter::Warn, threshold))
 }
@@ -63,6 +64,23 @@ pub async fn connect_reporting_for(
     database_url: &str,
     features: FeatureSet,
 ) -> Result<(PgPool, Vec<i64>), sqlx::Error> {
+    connect_and_migrate(database_url, features, None).await
+}
+
+/// [`connect_reporting_for`], answering probes on `bind_addr` until the schema is ready.
+pub async fn connect_for_server(
+    database_url: &str,
+    features: FeatureSet,
+    bind_addr: &str,
+) -> Result<(PgPool, Vec<i64>), sqlx::Error> {
+    connect_and_migrate(database_url, features, Some(bind_addr)).await
+}
+
+async fn connect_and_migrate(
+    database_url: &str,
+    features: FeatureSet,
+    probes: Option<&str>,
+) -> Result<(PgPool, Vec<i64>), sqlx::Error> {
     // Pool sizing is env-tunable without a rebuild. The default keeps two
     // replicas plus a rolling-update surge (4 pods) under Postgres' default
     // max_connections of 100; acquire_timeout fails fast instead of hanging requests.
@@ -76,7 +94,17 @@ pub async fn connect_reporting_for(
         .connect_with(connect_options)
         .await?;
 
-    let applied = migrate(&pool, features.contains(Feature::TranscriptSearch)).await?;
+    let probes = match probes {
+        Some(addr) => Some(crate::migrate_guard::Probes::serve(addr).await),
+        None => None,
+    };
+    let search = features.contains(Feature::TranscriptSearch);
+    let guard = crate::migrate_guard::Guard::from_env(known_streams(search));
+    let applied = migrate_guarded(&pool, search, &guard).await;
+    if let Some(probes) = probes {
+        probes.stop().await;
+    }
+    let applied = applied?;
 
     tracing::info!(
         max_connections,
@@ -89,14 +117,45 @@ pub async fn connect_reporting_for(
     Ok((pool, applied))
 }
 
-/// Serializes migrations across replicas with a polled advisory lock. A
-/// blocking `pg_advisory_lock` waiter holds a snapshot that a concurrent
+#[cfg(test)]
+pub async fn migrate(pool: &PgPool, search: bool) -> Result<Vec<i64>, sqlx::Error> {
+    let conn = cctui_server_kernel::schema::migration_connection(pool).await?;
+    migrate_locked(pool, conn, search).await
+}
+
+pub fn known_streams(search: bool) -> crate::migrate_guard::Known {
+    let legacy =
+        MIGRATOR.iter().filter(|m| m.migration_type.is_up_migration()).map(|m| m.version).collect();
+    crate::migrate_guard::Known::for_server(legacy, search)
+}
+
+/// The guard waits without the lock, so an older server restarting meanwhile
+/// can still take it, then checks again once it holds it.
+async fn migrate_guarded(
+    pool: &PgPool,
+    search: bool,
+    guard: &crate::migrate_guard::Guard,
+) -> Result<Vec<i64>, sqlx::Error> {
+    loop {
+        guard.wait(pool).await?;
+        let conn = cctui_server_kernel::schema::migration_connection(pool).await?;
+        if guard.clear(pool).await? {
+            return migrate_locked(pool, conn, search).await;
+        }
+    }
+}
+
+/// Runs under the polled advisory lock of `migration_connection`: a blocking
+/// `pg_advisory_lock` waiter holds a snapshot that a concurrent
 /// `CREATE INDEX CONCURRENTLY` must wait out, which deadlocks the two.
 ///
 /// The legacy stream creates the search extensions, so without `search` an
 /// empty database is provisioned through the package streams instead.
-async fn migrate(pool: &PgPool, search: bool) -> Result<Vec<i64>, sqlx::Error> {
-    let mut conn = cctui_server_kernel::schema::migration_connection(pool).await?;
+async fn migrate_locked(
+    pool: &PgPool,
+    mut conn: cctui_server_kernel::schema::MigrationConnection,
+    search: bool,
+) -> Result<Vec<i64>, sqlx::Error> {
     if cctui_server_kernel::schema::origin(&mut conn).await?
         == Some(cctui_server_kernel::schema::Origin::Core)
         || (!search && is_empty(&mut conn).await?)

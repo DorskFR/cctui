@@ -55,9 +55,9 @@ dependencies = [
 
 [[package]]
 name = "agent-client-protocol"
-version = "5.4.0"
+version = "5.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5480352b071301dfa2ba98d36d02132ad95c336116b469548feca2f45eaf0b3d"
+checksum = "e2889673b9bc92e57857cb780f5431b684840c78a95a8edaa4afc00293d10dda"
 dependencies = [
  "agent-client-protocol-derive",
  "agent-client-protocol-schema",
@@ -73,9 +73,9 @@ dependencies = [
 
 [[package]]
 name = "agent-client-protocol-derive"
-version = "5.4.0"
+version = "5.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a2ff29b1cc0de7ea56df8971f559741872119ddf8d2245bce264a9fb2f577aaf"
+checksum = "28022fad62329e9d350c3ddf818b6966b91196ef948e772d9a4d27f441f955f3"
 dependencies = [
  "quote",
  "syn 3.0.10",
@@ -83,12 +83,13 @@ dependencies = [
 
 [[package]]
 name = "agent-client-protocol-schema"
-version = "1.19.0"
+version = "1.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d27fec60e79b5682eae06f9c94e028eb7043dfc972a4a38e7008701b4408d21"
+checksum = "650e76dae0c8d3e772acb35184e6dd4defa0e15e130c96bf4c4586597f1f2d91"
 dependencies = [
  "anyhow",
  "derive_more",
+ "indexmap 2.14.0",
  "serde",
  "serde_json",
  "serde_with",
@@ -718,7 +719,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-admin"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "anyhow",
  "cctui-proto",
@@ -734,7 +735,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-aws"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -754,7 +755,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-client"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "async-trait",
  "cctui-proto",
@@ -773,7 +774,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-clientcore"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "cctui-proto",
  "serde",
@@ -783,7 +784,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-crypto"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "anyhow",
  "cctui-secrets",
@@ -799,7 +800,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-daemon"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -834,7 +835,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-dispatcher-apple"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "anyhow",
  "cctui-dispatcher-core",
@@ -855,7 +856,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-dispatcher-core"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "anyhow",
  "cctui-proto",
@@ -881,7 +882,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-dispatcher-docker"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "anyhow",
  "bollard",
@@ -902,7 +903,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-dispatcher-kube"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "anyhow",
  "cctui-dispatcher-core",
@@ -925,7 +926,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-guard"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -947,7 +948,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-guard-proxy"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -976,7 +977,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-orchestrator"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -999,7 +1000,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-proto"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -1020,7 +1021,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-query"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "cctui-proto",
  "serde",
@@ -1028,7 +1029,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-redteam"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1043,7 +1044,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-secrets"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1062,7 +1063,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-server"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1119,7 +1120,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-server-accounts"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -1151,7 +1152,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-server-blobs"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1174,7 +1175,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-server-dispatch"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -1205,7 +1206,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-server-extras"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1240,7 +1241,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-server-kernel"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1277,7 +1278,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-server-notify"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -1303,7 +1304,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-server-search"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "cctui-server-kernel",
  "serde_json",
@@ -1315,7 +1316,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-server-sessions"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1346,7 +1347,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-server-voice"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "axum",
  "bytes",
@@ -1368,7 +1369,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-supervisor"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "anyhow",
  "caps",
@@ -1384,7 +1385,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-telemetry"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "axum",
  "http",
@@ -1401,7 +1402,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-tui"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -1506,9 +1507,9 @@ dependencies = [
 
 [[package]]
 name = "clap"
-version = "4.6.9"
+version = "4.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "844c5c0b65be192cb68d570cca1b21a6444431d24e39c084dc0336177015337c"
+checksum = "50066ca966813ca8957ee15361752f19424a8ff620dbe9c8993d9f99d99b04b3"
 dependencies = [
  "clap_builder",
  "clap_derive",
@@ -1516,9 +1517,9 @@ dependencies = [
 
 [[package]]
 name = "clap_builder"
-version = "4.6.7"
+version = "4.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec0797fb7aeb1406c84efac526901f7ec3ead2124f946b494e72879d4b54704d"
+checksum = "a0ed97c96ef4efb3cc84e09fa388df4463e7cc3224ec38d7b1d9e45749333590"
 dependencies = [
  "anstream",
  "anstyle",
@@ -2186,9 +2187,9 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "ecdsa"
-version = "0.17.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0"
+checksum = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
 dependencies = [
  "der",
  "digest 0.11.3",
@@ -2232,9 +2233,9 @@ dependencies = [
 
 [[package]]
 name = "email-encoding"
-version = "0.4.3"
+version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f690ae2169f2ceb3f45b28b6fcd8fa16839f2f5c8818546774b9425f5f71004"
+checksum = "3a39e1f97267413d1585683852a5abb1dd99046e53ad175512f193565a1edc2b"
 dependencies = [
  "base64 0.23.1",
  "memchr",
@@ -3513,9 +3514,9 @@ dependencies = [
 
 [[package]]
 name = "kube"
-version = "5.2.0"
+version = "5.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f95e1a9107878bef32cfbe2e5e084584db832c9616df9981adc4673f9fb1c853"
+checksum = "80838aff27ae31537a5f7ace71cb4e1e775b204e47ecedda689430cf71064a7e"
 dependencies = [
  "k8s-openapi",
  "kube-client",
@@ -3525,9 +3526,9 @@ dependencies = [
 
 [[package]]
 name = "kube-client"
-version = "5.2.0"
+version = "5.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "703ee17477c86501627e83492895c06ab6fc2c55a319bb2fbc582ccae739ba67"
+checksum = "ea04e294f96ee1e769da75b406c09876fa8d1308b92783ec41de0f0ad0bff3b5"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -3562,9 +3563,9 @@ dependencies = [
 
 [[package]]
 name = "kube-core"
-version = "5.2.0"
+version = "5.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5e9a9aa533b2f4106ac1ac45e168bb452325eb9e918d57335444f60bef34ffc"
+checksum = "219eef5af57a0a471a9d9ceb284210ecf6ad22136f65c6c856d28aeff8b57b84"
 dependencies = [
  "derive_more",
  "form_urlencoded",
@@ -3572,6 +3573,7 @@ dependencies = [
  "jiff",
  "json-patch",
  "k8s-openapi",
+ "percent-encoding",
  "schemars 1.2.3",
  "serde",
  "serde-value",
@@ -3581,9 +3583,9 @@ dependencies = [
 
 [[package]]
 name = "kube-derive"
-version = "5.2.0"
+version = "5.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cedc991dbe7757a646098dead35e070e13ce66e2996b02162ac7f97eb97f4d6e"
+checksum = "7e69d550b771dde254bc203cf5292fd0193f00abb4c325b37230d317b21a53af"
 dependencies = [
  "darling 0.24.1",
  "proc-macro2",
@@ -3618,9 +3620,9 @@ checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 
 [[package]]
 name = "lettre"
-version = "0.11.24"
+version = "0.11.26"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f294f3d7cdb313e578acef7d7727d4e8d897e0fcd0d6d58c19959cec95073f19"
+checksum = "35263186e88019728d6587ceb8f70b0ce8fd1b9eb53de5b0707fbf9aecff237e"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -4252,9 +4254,9 @@ dependencies = [
 
 [[package]]
 name = "p521"
-version = "0.14.0"
+version = "0.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ad64cc32c2dc466317c12ee5853e61f159f9eab1fe7efade0395dc2e7b43449"
+checksum = "8e6634cd83c1e13e476d1ffefb06c9c070ec60c3f556cd6f5191fe495759dc08"
 dependencies = [
  "base16ct",
  "ecdsa",
@@ -4991,9 +4993,9 @@ dependencies = [
 
 [[package]]
 name = "ratatui-textarea"
-version = "0.9.4"
+version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6cf7263fbb7f37caa4bcfd00fc604ff1409f70456a833fbdff99282e88fdfe92"
+checksum = "81f352556099c227d581a48fc7791c8f8569ad9a472a85fa8e4910c33fe1b19a"
 dependencies = [
  "ratatui-core",
  "ratatui-crossterm",
@@ -5568,9 +5570,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "foldhash",
  "indexmap 2.14.0",
@@ -6814,9 +6816,9 @@ dependencies = [
 
 [[package]]
 name = "two-face"
-version = "0.5.2+bat-0.26.1"
+version = "0.5.3+bat-0.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "915be7adc2ff6f4338acbf71f3eda0a146f46003b992a1669c674308610efdac"
+checksum = "8476eba391d01c32d3ef40325aa305a890d797aa57d906d14ac632479ceb22b5"
 dependencies = [
  "serde",
  "serde_derive",

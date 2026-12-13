@@ -103,7 +103,7 @@ The webhook process reads these env vars:
 | `CCTUI_ORCH_LISTEN` | listen address | `0.0.0.0:8443` |
 | `CCTUI_ORCH_SIDECAR_IMAGE` | override the injected sidecar/init image | `ghcr.io/dorskfr/cctui-worker:<version>` |
 | `CCTUI_ORCH_DNS_RESOLVER` | restricted DNS resolver rendered as `WORKER_DNS_RESOLVER` on `net-init` when the profile sets no `spec.dnsResolver` (IPv4 or pod-search-relative name; blank is unset) | `cctui-worker-dns` |
-| `CCTUI_ORCH_REQUIRE_HUMAN_GATE` | `true` denies a profile declaring all three exposures without a `spec.humanGate` | `false` |
+| `CCTUI_ORCH_REQUIRE_HUMAN_GATE` | `true`, unset or blank denies a profile declaring all three exposures without a `spec.humanGate`; `false` turns the check off (logged as a warning at startup). Any other value fails startup | `true` |
 | `CCTUI_ORCH_GATE_RULES` | path of the guard-proxy gate rules file; its gate names are admitted as `spec.humanGate` besides the built-ins. Unreadable or unparseable fails startup | — (built-ins only) |
 
 Per-namespace, operator/Argo-managed resources the injected envelope references

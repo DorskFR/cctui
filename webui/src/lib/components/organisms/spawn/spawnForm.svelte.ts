@@ -15,6 +15,8 @@ import {
 	useProfileActions,
 	endpoints
 } from '#lib/queries/index.ts';
+import { launchScope, mayLaunch } from '#lib/components/organisms/access/access.logic.ts';
+import { myScopes } from '#lib/components/organisms/access/myScopes.svelte.ts';
 import { toasts } from '#lib/toast.svelte.ts';
 import {
 	drafts,
@@ -240,9 +242,11 @@ export class SpawnForm {
 	);
 	// Drafts stay allowed: the directory may exist by the time one launches.
 	cwdMissing = $derived(this.target === 'machine' && this.cwdCheck === 'missing');
+	scopeMissing = $derived(!mayLaunch(myScopes(), this.target));
 	valid = $derived(
 		(this.target === 'machine' ? this.spawnValid && !this.cwdMissing : this.dispatchValid) &&
-			this.secretsValid
+			this.secretsValid &&
+			!this.scopeMissing
 	);
 	autosaveReady = $derived(
 		this.canDraft && this.target === 'machine' && this.spawnValid && !!this.form.prompt.trim()
@@ -253,12 +257,15 @@ export class SpawnForm {
 		this.canDraft &&
 			this.target === 'machine' &&
 			this.spawnValid &&
+			!this.scopeMissing &&
 			this.att.images.pending.length === 0
 	);
 	spawnLabel = $derived(this.target !== 'machine' ? m.spawn_action_dispatch() : m.spawn_action_spawn());
 	noMachines = $derived(this.target === 'machine' && this.machineList.length === 0);
 	disabledReason = $derived(
-		this.noMachines
+		this.scopeMissing
+			? m.access_launch_scope_missing({ scope: launchScope(this.target) })
+			: this.noMachines
 			? m.spawn_no_machines_hint()
 			: this.cwdMissing
 				? m.spawn_cwd_missing({ machine: this.machineName })

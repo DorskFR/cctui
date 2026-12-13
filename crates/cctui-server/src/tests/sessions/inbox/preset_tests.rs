@@ -37,6 +37,8 @@ fn preset(machine: bool) -> Preset {
         sealed_env: None,
         sealed_prompt: None,
         template: sqlx::types::Json(SpawnTemplate::default()),
+        writer_key_id: None,
+        writer_scopes: None,
     }
 }
 
@@ -52,7 +54,7 @@ async fn pool(name: &str) -> Option<PgPool> {
 }
 
 async fn grant_dispatch(pool: &PgPool, user: Uuid) {
-    sqlx::query("INSERT INTO user_acls (user_id, scope) VALUES ($1, 'read'), ($1, 'dispatch')")
+    sqlx::query("INSERT INTO user_acls (user_id, scope) VALUES ($1, 'read'), ($1, 'spawn'), ($1, 'dispatch')")
         .bind(user)
         .execute(pool)
         .await
@@ -265,6 +267,7 @@ fn spawning_lane(lane_id: Uuid, user: Uuid, command: Uuid) -> ClaimedLane {
         session_id: None,
         session_status: None,
         spawn_command_id: Some(command),
+        claim_token: Uuid::nil(),
     }
 }
 
@@ -318,6 +321,7 @@ async fn a_chain_followup_stages_the_same_file_as_the_webui_path() {
         key_id: Uuid::new_v4(),
         machine_id: None,
         scopes: std::collections::BTreeSet::new(),
+        expires_at: None,
     };
     let q =
         cctui_server_sessions::brief::BriefQuery { chain: Some("1".into()), ..Default::default() };
@@ -475,6 +479,7 @@ fn batch_event(user: Uuid, source: &str) -> BatchEvent {
         attempts: 0,
         batch_id: Uuid::new_v4(),
         created_at: chrono::Utc::now(),
+        claim_token: Uuid::nil(),
     }
 }
 

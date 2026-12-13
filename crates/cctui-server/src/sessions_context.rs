@@ -440,12 +440,13 @@ impl SessionsDispatch for AppState {
         )
         .await
     }
-    async fn execute_dispatch(
+    async fn execute_preset_dispatch(
         &self,
         ctx: &AuthContext,
         req: DispatchRequest,
     ) -> DispatchResult<Forwarded> {
-        cctui_server_dispatch::dispatch::execute_dispatch(self, ctx, req).await
+        let server = cctui_server_dispatch::dispatch::Credential::Server;
+        cctui_server_dispatch::dispatch::execute_dispatch(self, ctx, server, req).await
     }
     fn dispatch_archive_clamp(&self, data: &mut Value) {
         cctui_server_dispatch::dispatch_archive::clamp(data);
@@ -552,6 +553,13 @@ impl SessionsNotify for AppState {
     }
     async fn on_outcome(&self, outcome: &SessionOutcome) {
         cctui_server_notify::notify::producers::on_outcome(self, outcome).await;
+    }
+    async fn session_archived(&self, session_ids: &[String]) {
+        if let Err(err) =
+            cctui_server_notify::notify::store::session_archived(&self.pool, session_ids).await
+        {
+            tracing::warn!(?session_ids, %err, "archiving the sessions' notifications failed");
+        }
     }
     fn migrate_sound(&self, data: &mut Value) {
         cctui_server_notify::notify::prefs::migrate_sound(data);

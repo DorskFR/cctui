@@ -43,6 +43,7 @@ async fn a_freshly_seen_machine_without_a_live_socket_is_not_connected() {
                 key_id: Uuid::new_v4(),
                 machine_id: None,
                 scopes: BTreeSet::<Scope>::new(),
+                expires_at: None,
             };
             let Json(rows) = list(State(state), Extension(ctx)).await.unwrap();
             rows.into_iter().find(|r| r.machine_id == machine).expect("machine listed")
@@ -144,6 +145,7 @@ async fn resource_list_scopes_owners_and_hides_revoked_users() {
             key_id: Uuid::new_v4(),
             machine_id: None,
             scopes: if admin { BTreeSet::from([Scope::Admin]) } else { BTreeSet::new() },
+            expires_at: None,
         })
     };
     let Json(own_rows) = list(State(state.clone()), caller(owner, false)).await.unwrap();

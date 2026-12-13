@@ -86,6 +86,8 @@ pub struct CodexDispatch {
     /// Hard wall-clock bound, seconds (`CODEX_TIMEOUT`, default 3h). The k8s Job
     /// `activeDeadlineSeconds` is the outer bound; this is the inner guard.
     pub timeout_secs: u64,
+    /// The `CctuiAgent` relay, present only when the session holds a spawn grant.
+    pub agent_mcp: Option<crate::adapters::agent_mcp::AgentMcp>,
 }
 
 impl CodexDispatch {
@@ -131,7 +133,17 @@ impl CodexDispatch {
             last_message_file: "/tmp/cctui-codex-last-message.txt".to_owned(),
             result_file,
             timeout_secs,
+            agent_mcp: None,
         })
+    }
+
+    #[must_use]
+    pub fn with_agent_mcp(
+        mut self,
+        agent_mcp: Option<crate::adapters::agent_mcp::AgentMcp>,
+    ) -> Self {
+        self.agent_mcp = agent_mcp;
+        self
     }
 
     /// The `codex exec` argument vector (everything after the `codex` program).
@@ -143,6 +155,18 @@ impl CodexDispatch {
     /// per-pod config.toml.
     #[must_use]
     pub fn build_argv(&self) -> Vec<String> {
+        self.argv(false)
+    }
+
+    /// The argument vector for the `codex` at `bin`: a codex whose `exec`
+    /// rejects `bypass_hook_trust` as a `-c` key takes the dedicated flag.
+    async fn exec_argv(&self, bin: &str) -> Vec<String> {
+        let trust_flag = self.hook_overrides.iter().any(|c| c == HOOK_TRUST_OVERRIDE)
+            && exec_takes_hook_trust_flag(bin).await;
+        self.argv(trust_flag)
+    }
+
+    fn argv(&self, trust_flag: bool) -> Vec<String> {
         let mut argv = vec![
             "exec".to_owned(),
             "--json".to_owned(),
@@ -165,8 +189,18 @@ impl CodexDispatch {
             argv.push(format!("service_tier=\"{tier}\""));
         }
         for config in &self.hook_overrides {
-            argv.push("-c".to_owned());
-            argv.push(config.clone());
+            if trust_flag && config == HOOK_TRUST_OVERRIDE {
+                argv.push(HOOK_TRUST_FLAG.to_owned());
+            } else {
+                argv.push("-c".to_owned());
+                argv.push(config.clone());
+            }
+        }
+        if let Some(agent_mcp) = &self.agent_mcp {
+            for (key, value) in agent_mcp.codex_config_overrides() {
+                argv.push("-c".to_owned());
+                argv.push(format!("{key}={value}"));
+            }
         }
         // Prompt last, as a positional arg (stdin is closed at spawn).
         argv.push(self.prompt.clone());
@@ -177,7 +211,7 @@ impl CodexDispatch {
     /// Best-effort: every failure path still writes a `failed` result so the
     /// entrypoint callback trap has a valid envelope to POST.
     pub async fn run(&self) -> anyhow::Result<()> {
-        let argv = self.build_argv();
+        let argv = self.exec_argv("codex").await;
         tracing::info!(
             task_id = %self.task_id,
             model = ?self.model,
@@ -287,6 +321,9 @@ impl CodexDispatch {
 
         cmd.kill_on_drop(true);
         let mut child = cmd.spawn().context("spawning codex exec")?;
+        if let (Some(relay), Some(pid)) = (&self.agent_mcp, child.id()) {
+            crate::agenttool::bind_session_root(relay.session_key(), pid);
+        }
         let stdout = child.stdout.take().context("codex exec stdout missing")?;
         let stderr_task = child.stderr.take().map(|pipe| tokio::spawn(drain_stderr_tail(pipe)));
         let session_id = std::env::var("SESSION_ID").ok().filter(|s| !s.is_empty());
@@ -364,6 +401,19 @@ impl CodexDispatch {
             obj.insert("usage".to_owned(), usage.clone());
         }
         Value::Object(obj)
+    }
+}
+
+const HOOK_TRUST_OVERRIDE: &str = "bypass_hook_trust=true";
+const HOOK_TRUST_FLAG: &str = "--dangerously-bypass-hook-trust";
+
+async fn exec_takes_hook_trust_flag(bin: &str) -> bool {
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.args(["exec", "--help"]).stdin(Stdio::null()).kill_on_drop(true);
+    crate::childenv::ScrubChildEnv::scrub_child_env(&mut cmd);
+    match tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output()).await {
+        Ok(Ok(out)) => String::from_utf8_lossy(&out.stdout).contains(HOOK_TRUST_FLAG),
+        _ => false,
     }
 }
 
@@ -601,7 +651,101 @@ mod tests {
             last_message_file: "/tmp/last.txt".to_owned(),
             result_file: "/tmp/cctui-result.json".to_owned(),
             timeout_secs: 500,
+            agent_mcp: None,
         }
+    }
+
+    fn relay_overrides(argv: &[String]) -> Vec<&str> {
+        let prefix = format!("mcp_servers.{}.", crate::adapters::agent_mcp::SERVER_NAME);
+        argv.windows(2)
+            .filter(|w| w[0] == "-c" && w[1].starts_with(&prefix))
+            .map(|w| w[1].as_str())
+            .collect()
+    }
+
+    #[test]
+    fn build_argv_includes_agent_relay_when_granted() {
+        let relay = crate::adapters::agent_mcp::AgentMcp::new(
+            "/usr/bin/cctui-daemon".to_owned(),
+            "sess-1".to_owned(),
+            "/run/cctui-agent.sock".into(),
+        );
+        let argv = dispatch("go").with_agent_mcp(Some(relay)).build_argv();
+        let server = crate::adapters::agent_mcp::SERVER_NAME;
+        let overrides = relay_overrides(&argv);
+        assert_eq!(overrides.len(), 2, "{argv:?}");
+        let command = overrides
+            .iter()
+            .find_map(|o| o.strip_prefix(&format!("mcp_servers.{server}.command=")))
+            .expect("relay command override");
+        assert_eq!(command, "\"/usr/bin/cctui-daemon\"");
+        let relay_list = overrides
+            .iter()
+            .find_map(|o| o.strip_prefix(&format!("mcp_servers.{server}.args=")))
+            .expect("relay args override");
+        let parsed: toml::Table =
+            toml::from_str(&format!("args = {relay_list}")).expect("valid TOML");
+        let relay_argv: Vec<&str> =
+            parsed["args"].as_array().unwrap().iter().filter_map(toml::Value::as_str).collect();
+        assert_eq!(relay_argv[..3], ["mcp-agent", "--session", "sess-1"], "{relay_argv:?}");
+        assert_eq!(argv.last().unwrap(), "go", "the prompt stays last");
+    }
+
+    #[test]
+    fn build_argv_omits_agent_relay_without_grant() {
+        let argv = dispatch("go").with_agent_mcp(None).build_argv();
+        assert!(relay_overrides(&argv).is_empty(), "{argv:?}");
+        assert!(!argv.iter().any(|a| a.contains("mcp_servers")), "{argv:?}");
+    }
+
+    fn hooked(prompt: &str) -> CodexDispatch {
+        let policy = cctui_proto::hook_policy::HookPolicy {
+            rules: vec![cctui_proto::hook_policy::no_direct_harness_rule()],
+        };
+        let mut d = dispatch(prompt);
+        d.hook_overrides = hook_overrides(&policy);
+        d
+    }
+
+    fn fake_codex(dir: &std::path::Path, help: &str) -> String {
+        use std::os::unix::fs::PermissionsExt as _;
+        let bin = dir.join("codex");
+        let script = format!(
+            "#!/bin/sh\n\
+             if [ \"$2\" = --help ]; then echo '{help}'; exit 0; fi\n\
+             for a in \"$@\"; do case \"$a\" in bypass_hook_trust=*) \
+             echo 'Error: unknown configuration field `bypass_hook_trust` for -c/--config.' >&2; exit 1;; esac; done\n\
+             echo '{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"done\"}}}}'\n"
+        );
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        bin.display().to_string()
+    }
+
+    #[tokio::test]
+    async fn a_codex_with_the_hook_trust_flag_runs_a_hooked_dispatch() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin = fake_codex(temp.path(), "      --dangerously-bypass-hook-trust");
+        let d = hooked("go");
+        let argv = d.exec_argv(&bin).await;
+        assert!(argv.iter().any(|a| a == HOOK_TRUST_FLAG), "{argv:?}");
+        assert!(!argv.iter().any(|a| a.starts_with("bypass_hook_trust")), "{argv:?}");
+        assert!(argv.iter().any(|a| a == "features.hooks=true"), "{argv:?}");
+        assert_eq!(argv.last().unwrap(), "go", "the prompt stays last");
+
+        let mut cmd = tokio::process::Command::new(&bin);
+        cmd.args(&argv).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let outcome = d.run_inner(cmd).await.unwrap();
+        assert_ne!(outcome.status, "failed", "{:?}", outcome.error);
+    }
+
+    #[tokio::test]
+    async fn a_codex_without_the_flag_keeps_the_config_override() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin = fake_codex(temp.path(), "      --json");
+        let argv = hooked("go").exec_argv(&bin).await;
+        assert!(!argv.iter().any(|a| a == HOOK_TRUST_FLAG), "{argv:?}");
+        assert!(argv.windows(2).any(|w| w[0] == "-c" && w[1] == "bypass_hook_trust=true"));
     }
 
     fn sh(script: &str) -> tokio::process::Command {

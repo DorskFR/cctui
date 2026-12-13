@@ -70,6 +70,8 @@ Labels: `account` (identity name), `provider` (`anthropic`, `openai`,
 | `cctui_sessions` | gauge | `status` | Sessions by persisted status. |
 | `cctui_sessions_live` | gauge | — | Sessions currently in the live registry. |
 | `cctui_machines_live` | gauge | — | Machines whose daemon was seen in the last 5 minutes. |
+| `cctui_background_panics_total` | counter | `task` | Panics caught in a background task or periodic sweep pass. The sweep keeps running; a long-lived task restarts 30 s later. |
+| `cctui_background_last_completed_timestamp_seconds` | gauge | `task` | When a periodic sweep last finished a pass. Absent until the first pass completes; alert on `time() - value` against the sweep's period. Long-lived tasks (backfills, pollers) have no series. |
 
 ## `cctui-admin usage`
 

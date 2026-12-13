@@ -32,6 +32,16 @@ impl fmt::Debug for S3Client {
 }
 
 impl S3Client {
+    #[must_use]
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    #[must_use]
+    pub fn bucket(&self) -> &str {
+        &self.bucket
+    }
+
     pub fn new(
         endpoint: &str,
         bucket: &str,
@@ -111,6 +121,36 @@ impl S3Client {
         Err(failure(resp, "DELETE", key).await)
     }
 
+    /// One page of keys under `prefix` after `start_after`, in key order; S3
+    /// caps `max_keys` at 1000.
+    pub async fn list_objects(
+        &self,
+        prefix: &str,
+        start_after: Option<&str>,
+        max_keys: u16,
+    ) -> anyhow::Result<Vec<ListedObject>> {
+        let mut pairs = vec![
+            ("list-type", "2".to_owned()),
+            ("max-keys", max_keys.min(1000).to_string()),
+            ("prefix", prefix.to_owned()),
+        ];
+        if let Some(after) = start_after {
+            pairs.push(("start-after", after.to_owned()));
+        }
+        let query = pairs
+            .iter()
+            .map(|(k, v)| format!("{k}={}", sigv4::uri_encode(v, false)))
+            .collect::<Vec<_>>()
+            .join("&");
+        let path = sigv4::s3_canonical_uri(&format!("/{}", self.bucket));
+        let resp = self.request(Method::GET, &path, &query, None, "LIST", prefix).await?;
+        if !resp.status().is_success() {
+            return Err(failure(resp, "LIST", prefix).await);
+        }
+        let body = resp.text().await.map_err(|e| transport("LIST", prefix, e))?;
+        parse_listing(&body).ok_or_else(|| anyhow::anyhow!("s3 LIST {prefix}: unreadable listing"))
+    }
+
     async fn send(
         &self,
         method: Method,
@@ -119,32 +159,106 @@ impl S3Client {
     ) -> anyhow::Result<reqwest::Response> {
         check_key(key)?;
         let path = sigv4::s3_canonical_uri(&format!("/{}/{key}", self.bucket));
+        let op = method.as_str().to_owned();
+        self.request(method, &path, "", body, &op, key).await
+    }
+
+    async fn request(
+        &self,
+        method: Method,
+        path: &str,
+        query: &str,
+        body: Option<(&[u8], &str)>,
+        op: &str,
+        key: &str,
+    ) -> anyhow::Result<reqwest::Response> {
         let payload_hash = body.map_or(UNSIGNED_PAYLOAD, |(_, hash)| hash);
         let headers = [("x-amz-content-sha256", payload_hash)];
         let req = Request {
             method: method.as_str(),
             host: &self.host,
-            path: &path,
-            query: "",
+            path,
+            query,
             headers: &headers,
             body: b"",
         };
         let scope = Scope { region: &self.region, service: "s3" };
         let now = SystemTime::now();
         let signed = sigv4::sign_with_payload_hash(&self.creds, scope, &req, payload_hash, now);
-        let op = method.as_str().to_owned();
-        let mut builder = self
-            .http
-            .request(method, format!("{}{path}", self.origin))
-            .header("x-amz-content-sha256", payload_hash);
+        let url = if query.is_empty() {
+            format!("{}{path}", self.origin)
+        } else {
+            format!("{}{path}?{query}", self.origin)
+        };
+        let mut builder =
+            self.http.request(method, url).header("x-amz-content-sha256", payload_hash);
         for (k, v) in signed {
             builder = builder.header(k, v);
         }
         if let Some((bytes, _)) = body {
             builder = builder.body(bytes.to_vec());
         }
-        builder.send().await.map_err(|e| transport(&op, key, e))
+        builder.send().await.map_err(|e| transport(op, key, e))
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedObject {
+    pub key: String,
+    pub last_modified: SystemTime,
+}
+
+fn parse_listing(xml: &str) -> Option<Vec<ListedObject>> {
+    if !xml.contains("<ListBucketResult") {
+        return None;
+    }
+    let mut objects = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find("<Contents>") {
+        let tail = &rest[start + "<Contents>".len()..];
+        let end = tail.find("</Contents>")?;
+        let entry = &tail[..end];
+        let key = xml_unescape(xml_element(entry, "Key")?)?;
+        let modified = chrono::DateTime::parse_from_rfc3339(xml_element(entry, "LastModified")?);
+        objects.push(ListedObject { key, last_modified: modified.ok()?.into() });
+        rest = &tail[end..];
+    }
+    Some(objects)
+}
+
+fn xml_element<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
+    let open = format!("<{name}>");
+    let start = xml.find(&open)? + open.len();
+    let len = xml[start..].find(&format!("</{name}>"))?;
+    Some(&xml[start..start + len])
+}
+
+fn xml_unescape(text: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let semi = rest[amp..].find(';')? + amp;
+        let entity = &rest[amp + 1..semi];
+        let ch = match entity {
+            "amp" => '&',
+            "lt" => '<',
+            "gt" => '>',
+            "quot" => '"',
+            "apos" => '\'',
+            _ => {
+                let code = entity.strip_prefix("#x").map_or_else(
+                    || entity.strip_prefix('#').and_then(|d| d.parse().ok()),
+                    |h| u32::from_str_radix(h, 16).ok(),
+                )?;
+                char::from_u32(code)?
+            }
+        };
+        out.push(ch);
+        rest = &rest[semi + 1..];
+    }
+    out.push_str(rest);
+    Some(out)
 }
 
 fn parse_endpoint(endpoint: &str) -> anyhow::Result<(String, String)> {
@@ -238,7 +352,7 @@ mod tests {
 
     /// Recomputes the signature from what arrived on the wire, so a path that
     /// differs from the signed one is rejected like a real S3 would.
-    fn signature_matches(method: &str, path: &str, headers: &HeaderMap) -> bool {
+    fn signature_matches(method: &str, path: &str, query: &str, headers: &HeaderMap) -> bool {
         let amz_date = header_str(headers, "x-amz-date");
         let Ok(date) = chrono::NaiveDateTime::parse_from_str(amz_date, "%Y%m%dT%H%M%SZ") else {
             return false;
@@ -250,7 +364,7 @@ mod tests {
             method,
             host: header_str(headers, "host"),
             path,
-            query: "",
+            query: &sigv4::canonical_query(query),
             headers: &signed_headers,
             body: b"",
         };
@@ -274,9 +388,12 @@ mod tests {
             path: path.clone(),
             content_sha256: content_sha256.clone(),
         });
-        if !signature_matches(method.as_str(), &path, &headers) {
+        if !signature_matches(method.as_str(), &path, uri.query().unwrap_or(""), &headers) {
             return (StatusCode::FORBIDDEN, "<Error><Code>SignatureDoesNotMatch</Code></Error>")
                 .into_response();
+        }
+        if method == axum::http::Method::GET && path == format!("/{BUCKET}") {
+            return list(&fake, &uri).into_response();
         }
         let Some(key) = path.strip_prefix(&format!("/{BUCKET}/")).map(str::to_owned) else {
             return (StatusCode::NOT_FOUND, "<Error><Code>NoSuchBucket</Code></Error>")
@@ -316,6 +433,62 @@ mod tests {
             }
             _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
         }
+    }
+
+    const LISTED_AT: &str = "2026-01-02T03:04:05.000Z";
+
+    /// Stored keys are the encoded request paths; a listing shows them decoded,
+    /// XML-escaped.
+    fn list(fake: &Fake, uri: &Uri) -> String {
+        let url = reqwest::Url::parse(&format!("http://fake{uri}")).unwrap();
+        let param =
+            |name: &str| url.query_pairs().find(|(k, _)| k == name).map(|(_, v)| v.into_owned());
+        let prefix = param("prefix").unwrap_or_default();
+        let after = param("start-after").unwrap_or_default();
+        let max: usize = param("max-keys").and_then(|m| m.parse().ok()).unwrap_or(1000);
+        let mut keys: Vec<String> = fake
+            .objects
+            .lock()
+            .unwrap()
+            .keys()
+            .map(|k| percent_decode(k))
+            .filter(|k| k.starts_with(&prefix) && *k > after)
+            .collect();
+        keys.sort();
+        let truncated = keys.len() > max;
+        keys.truncate(max);
+        let contents = keys.iter().fold(String::new(), |mut out, k| {
+            use std::fmt::Write as _;
+            let escaped = k.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+            let _ = write!(
+                out,
+                "<Contents><Key>{escaped}</Key><LastModified>{LISTED_AT}</LastModified>\
+                 <Size>1</Size></Contents>"
+            );
+            out
+        });
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult>\
+             <Name>{BUCKET}</Name><IsTruncated>{truncated}</IsTruncated>{contents}\
+             </ListBucketResult>"
+        )
+    }
+
+    fn percent_decode(encoded: &str) -> String {
+        let bytes = encoded.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap();
+                out.push(u8::from_str_radix(hex, 16).unwrap());
+                i += 3;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        String::from_utf8(out).unwrap()
     }
 
     async fn serve(fake: Fake) -> String {
@@ -369,6 +542,74 @@ mod tests {
             ]
         );
         assert_eq!(fake.objects.lock().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn listing_pages_through_keys_under_a_prefix_in_order() {
+        let fake = Fake::default();
+        let s3 = client(&serve(fake.clone()).await, SECRET);
+        for key in ["blobs/c", "blobs/a&b", "blobs/b", "other/a", "blobs/d e"] {
+            s3.put_object(key, b"x", &sha256_hex(b"x")).await.unwrap();
+        }
+
+        let keys = |page: &[ListedObject]| page.iter().map(|o| o.key.clone()).collect::<Vec<_>>();
+        let first = s3.list_objects("blobs/", None, 2).await.unwrap();
+        assert_eq!(keys(&first), ["blobs/a&b", "blobs/b"]);
+        let rest = s3.list_objects("blobs/", Some("blobs/b"), 1000).await.unwrap();
+        assert_eq!(keys(&rest), ["blobs/c", "blobs/d e"]);
+        assert!(s3.list_objects("blobs/", Some("blobs/d e"), 10).await.unwrap().is_empty());
+        let at: SystemTime = chrono::DateTime::parse_from_rfc3339(LISTED_AT).unwrap().into();
+        assert!(first.iter().all(|o| o.last_modified == at));
+
+        let wrong = client(&serve(fake.clone()).await, "wrong-secret-value");
+        let err = format!("{:#}", wrong.list_objects("blobs/", None, 10).await.unwrap_err());
+        assert!(err.contains("SignatureDoesNotMatch") && !err.contains("wrong-secret"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_listing_query_is_part_of_the_signature() {
+        let endpoint = serve(Fake::default()).await;
+        let (_, host) = parse_endpoint(&endpoint).unwrap();
+        let path = sigv4::s3_canonical_uri(&format!("/{BUCKET}"));
+        let signed = "list-type=2&max-keys=10&prefix=blobs%2F";
+        let content = [("x-amz-content-sha256", UNSIGNED_PAYLOAD)];
+        let req = Request {
+            method: "GET",
+            host: &host,
+            path: &path,
+            query: signed,
+            headers: &content,
+            body: b"",
+        };
+        let creds = AwsCredentials::new(KEY_ID, SECRET);
+        let scope = Scope { region: "us-east-1", service: "s3" };
+        let headers =
+            sigv4::sign_with_payload_hash(&creds, scope, &req, UNSIGNED_PAYLOAD, SystemTime::now());
+        let send = |query: &str| {
+            let mut builder = reqwest::Client::new()
+                .get(format!("{endpoint}{path}?{query}"))
+                .header("x-amz-content-sha256", UNSIGNED_PAYLOAD);
+            for (k, v) in &headers {
+                builder = builder.header(*k, v.as_str());
+            }
+            builder.send()
+        };
+        assert_eq!(send(signed).await.unwrap().status(), StatusCode::OK);
+        let forged = send("list-type=2&max-keys=10&prefix=other%2F").await.unwrap();
+        assert_eq!(forged.status(), StatusCode::FORBIDDEN, "a changed query breaks the signature");
+    }
+
+    #[test]
+    fn a_listing_is_parsed_with_its_entities() {
+        let xml = "<ListBucketResult><Contents><Key>p/a&amp;b&#x26;c&#38;d&lt;</Key>\
+                   <LastModified>2026-01-02T03:04:05.000Z</LastModified></Contents>\
+                   </ListBucketResult>";
+        let listed = parse_listing(xml).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].key, "p/a&b&c&d<");
+        assert!(parse_listing("<Error><Code>AccessDenied</Code></Error>").is_none());
+        assert!(parse_listing("<ListBucketResult><Contents><Key>x</Key></Contents>").is_none());
+        assert_eq!(parse_listing("<ListBucketResult></ListBucketResult>"), Some(vec![]));
     }
 
     #[tokio::test]

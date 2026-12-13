@@ -50,13 +50,14 @@ impl AgentMcp {
             tracing::warn!("CctuiAgent: no session key for the launch; not offering the tool");
             return None;
         }
-        let exe = std::env::current_exe()
-            .map_err(|err| tracing::warn!(%err, "CctuiAgent: cannot resolve current_exe"))
-            .ok()?;
+        let Some(exe) = crate::hook_policy::daemon_exe() else {
+            tracing::warn!("CctuiAgent: cannot resolve the daemon executable");
+            return None;
+        };
         let tools = crate::mcp::tools_arg(crate::serverfeatures::current());
         Some(
             Self::new(
-                exe.to_string_lossy().into_owned(),
+                exe,
                 session_key.to_owned(),
                 crate::agenttool::socket_for_launch().to_path_buf(),
             )

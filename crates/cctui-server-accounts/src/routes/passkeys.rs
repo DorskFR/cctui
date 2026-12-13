@@ -151,17 +151,65 @@ async fn require_full_human_credential(pool: &PgPool, ctx: &AuthContext) -> ApiR
     Ok(())
 }
 
+/// A passkey signs in with the account's whole ceiling, so only a person's key
+/// holding all of it, re-read under lock, may add one.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "require_whole_ceiling", user_id = %ctx.user_id))]
+async fn require_whole_ceiling(
+    pool: &PgPool,
+    ctx: &AuthContext,
+    headers: &HeaderMap,
+) -> ApiResult<()> {
+    let hash = credential_hash(headers)?;
+    let mut tx = pool.begin().await?;
+    let holds = crate::relying_party::holds_whole_ceiling(&mut tx, ctx, &hash, ctx.user_id).await?;
+    tx.commit().await?;
+    if holds { Ok(()) } else { Err(narrower_than_account()) }
+}
+
+fn narrower_than_account() -> AppError {
+    AppError::new(
+        StatusCode::FORBIDDEN,
+        "adding a passkey needs a key holding all of your account's scopes: sign in with one",
+    )
+}
+
+fn credential_hash(headers: &HeaderMap) -> ApiResult<String> {
+    auth::bearer_or_cookie(headers).map(|t| auth::sha256_hex(&t)).ok_or_else(narrower_than_account)
+}
+
+fn removal_refused() -> AppError {
+    AppError::new(
+        StatusCode::FORBIDDEN,
+        "removing a passkey needs a key holding all of your account's scopes: sign in with one",
+    )
+}
+
+/// Credentials removing one of the caller's own passkeys: a removal ends its
+/// sign-ins, so it takes the same person's key holding the whole ceiling as
+/// adding one, re-read under lock when the passkey is dropped.
+async fn own_removal<'a>(
+    pool: &'a PgPool,
+    ctx: &'a AuthContext,
+    headers: &HeaderMap,
+) -> ApiResult<PgCredentials<'a>> {
+    require_full_human_credential(pool, ctx).await?;
+    let hash = auth::bearer_or_cookie(headers)
+        .map(|t| auth::sha256_hex(&t))
+        .ok_or_else(removal_refused)?;
+    Ok(PgCredentials::held_by(pool, ctx, hash))
+}
+
 /// Marks the interactive sign-in a key was presented with.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "record_sign_in", key_id = %key_id))]
 pub async fn record_sign_in(
-    pool: &PgPool,
+    exec: impl sqlx::PgExecutor<'_>,
     key_id: Uuid,
     at: DateTime<Utc>,
 ) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE auth_keys SET signed_in_at = $2 WHERE id = $1")
         .bind(key_id)
         .bind(at)
-        .execute(pool)
+        .execute(exec)
         .await
         .map(drop)
 }
@@ -198,6 +246,7 @@ pub async fn register_start<S: AccountsHost>(
 ) -> ApiResult<Json<PasskeyChallenge>> {
     let pool = state.kernel_pool();
     require_full_human_credential(pool, &ctx).await?;
+    require_whole_ceiling(pool, &ctx, &headers).await?;
     let passkeys = relying_party(&state)?;
     let proof = registration_proof(pool, &ctx, &headers).await?;
     let name = sqlx::query_scalar::<_, String>("SELECT name FROM users WHERE id = $1")
@@ -227,23 +276,28 @@ pub async fn register_start<S: AccountsHost>(
 pub async fn register_finish<S: AccountsHost>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
+    headers: HeaderMap,
     Json(req): Json<PasskeyRegisterFinish>,
 ) -> ApiResult<Json<PasskeyRow>> {
     let pool = state.kernel_pool();
     require_full_human_credential(pool, &ctx).await?;
+    require_whole_ceiling(pool, &ctx, &headers).await?;
     let passkeys = relying_party(&state)?;
     let label = normalize_label(req.label.as_deref())?;
     let credential: RegisterPublicKeyCredential = parse(req.credential)?;
+    let credentials = PgCredentials::held_by(pool, &ctx, credential_hash(&headers)?);
     let registered = passkeys
         .finish_registration(
-            &PgCredentials::new(pool),
+            &credentials,
             &req.ceremony,
             &ctx.key_id.to_string(),
             &credential,
             &label,
         )
         .await
-        .map_err(passkey_error)?;
+        .map_err(
+            |e| if credentials.refused() { narrower_than_account() } else { passkey_error(e) },
+        )?;
     // Absent `credProps` means the browser did not say; the key probably works.
     let discoverable = registered.discoverable.unwrap_or(true);
     let created_at: DateTime<Utc> = sqlx::query_scalar(
@@ -336,19 +390,33 @@ async fn revoke_passkey(
     passkeys: &Passkeys,
     pool: &PgPool,
     auth_config: &auth::AuthConfig,
+    credentials: &PgCredentials<'_>,
     user_id: Uuid,
     id: Uuid,
 ) -> ApiResult<usize> {
-    let credentials = PgCredentials::new(pool);
     passkeys
-        .remove(&credentials, &user_id, &id, PasskeyRole::Alternative, true)
+        .remove(credentials, &user_id, &id, PasskeyRole::Alternative, true)
         .await
-        .map_err(passkey_error)?;
+        .map_err(|e| if credentials.refused() { removal_refused() } else { passkey_error(e) })?;
     let hashes = credentials.revoked();
-    for hash in &hashes {
-        auth_config.purge(hash);
+    if issued_live_workers(pool, &hashes).await? {
+        auth_config.purge_all();
+    } else {
+        for hash in &hashes {
+            auth_config.purge(hash);
+        }
     }
     Ok(hashes.len())
+}
+
+/// Whether any key of `hashes` issued a live worker key, whose cached
+/// principal is not indexed by its issuer's hash.
+pub async fn issued_live_workers(pool: &PgPool, hashes: &[String]) -> Result<bool, sqlx::Error> {
+    let ids: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM auth_keys WHERE key_hash = ANY($1)")
+        .bind(hashes)
+        .fetch_all(pool)
+        .await?;
+    cctui_server_kernel::key_authority::issued_live_workers(pool, &ids).await
 }
 
 /// `DELETE /passkeys/{id}` — drop one of the caller's keys and end the sessions
@@ -357,28 +425,37 @@ async fn revoke_passkey(
 pub async fn revoke<S: AccountsHost>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
+    headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
     let pool = state.kernel_pool();
-    require_full_human_credential(pool, &ctx).await?;
+    let credentials = own_removal(pool, &ctx, &headers).await?;
+    let (passkeys, auth_config) = (relying_party(&state)?, state.auth_config());
     let sessions =
-        revoke_passkey(relying_party(&state)?, pool, state.auth_config(), ctx.user_id, id).await?;
+        revoke_passkey(passkeys, pool, auth_config, &credentials, ctx.user_id, id).await?;
     tracing::info!(user_id = %ctx.user_id, passkey_id = %id, sessions, "passkey revoked");
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `DELETE /admin/users/{id}/passkeys/{passkey}` — drop another user's key and
-/// end the sessions it opened.
+/// `DELETE /admin/users/{id}/passkeys/{passkey}` — drop a user's key and end
+/// the sessions it opened. On the admin's own account the own-account rule
+/// applies.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "admin_revoke", user_id = %ctx.user_id, target_user_id = %user_id, passkey_id = %id))]
 pub async fn admin_revoke<S: AccountsHost>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
+    headers: HeaderMap,
     Path((user_id, id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<StatusCode> {
     ctx.requires(Scope::Admin).map_err(|s| AppError::new(s, "admin token required"))?;
     let pool = state.kernel_pool();
-    let sessions =
-        revoke_passkey(relying_party(&state)?, pool, state.auth_config(), user_id, id).await?;
+    let credentials = if user_id == ctx.user_id {
+        own_removal(pool, &ctx, &headers).await?
+    } else {
+        PgCredentials::new(pool)
+    };
+    let (passkeys, auth_config) = (relying_party(&state)?, state.auth_config());
+    let sessions = revoke_passkey(passkeys, pool, auth_config, &credentials, user_id, id).await?;
     tracing::info!(
         admin_id = %ctx.user_id, %user_id, passkey_id = %id, sessions,
         "passkey revoked by an admin"
@@ -503,28 +580,11 @@ pub async fn login_finish<S: AccountsHost>(
     let Asserted { signed_in, label } =
         finish_assertion(&state, req, StatusCode::UNAUTHORIZED).await?;
     let pool = state.kernel_pool();
-    let token = auth::user_token(&auth::mint_secret());
-    let hash = auth::sha256_hex(&token);
-    let preview = auth::token_preview(&token);
-    let scopes = cctui_server_kernel::store::acls::user_ceiling(pool, signed_in.user).await?;
     let label = format!("passkey: {label}");
-    let key_id = auth::register_key(
-        pool,
-        auth::NewKey {
-            user_id: signed_in.user,
-            key_hash: &hash,
-            key_preview: Some(&preview),
-            label: Some(&label),
-            kind: SESSION_KIND,
-            machine_id: None,
-            dispatcher_id: None,
-            expires_at: Some(Utc::now() + Duration::days(SESSION_DAYS)),
-            passkey_id: Some(signed_in.passkey),
-        },
-        scopes,
-    )
-    .await?;
-    record_sign_in(pool, key_id, signed_in.at.into()).await?;
+    let (token, key_id) =
+        issue_session(pool, signed_in.user, signed_in.passkey, &label, signed_in.at.into())
+            .await?
+            .ok_or_else(|| AppError::new(StatusCode::UNAUTHORIZED, "unknown passkey"))?;
 
     let _ = sqlx::query(
         "DELETE FROM auth_keys WHERE kind = $1 AND expires_at < now() - interval '7 days'",
@@ -536,6 +596,62 @@ pub async fn login_finish<S: AccountsHost>(
     tracing::info!(user_id = %signed_in.user, %key_id, "passkey login");
     let cookie = auth::set_auth_cookie(&token, auth::request_is_https(&headers));
     Ok(([(header::SET_COOKIE, cookie)], StatusCode::NO_CONTENT).into_response())
+}
+
+/// Register a session key for `passkey`, `None` once the passkey or its user is
+/// gone: both rows stay share-locked until the key exists, so a removal either
+/// lands first or revokes it.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "issue_session", user_id = %user, passkey_id = %passkey))]
+async fn issue_session(
+    pool: &PgPool,
+    user: Uuid,
+    passkey: Uuid,
+    label: &str,
+    at: DateTime<Utc>,
+) -> ApiResult<Option<(String, Uuid)>> {
+    let mut tx = pool.begin().await?;
+    let live: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM users WHERE id = $1 AND revoked_at IS NULL AND disabled_at IS NULL \
+         FOR SHARE",
+    )
+    .bind(user)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let present: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM webauthn_credentials WHERE id = $1 AND user_id = $2 FOR SHARE",
+    )
+    .bind(passkey)
+    .bind(user)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if live.is_none() || present.is_none() {
+        return Ok(None);
+    }
+    let token = auth::user_token(&auth::mint_secret());
+    let preview = auth::token_preview(&token);
+    let scopes = cctui_server_kernel::store::acls::user_ceiling(&mut *tx, user).await?;
+    let key_id = auth::register_key(
+        &mut *tx,
+        auth::NewKey {
+            user_id: user,
+            key_hash: &auth::sha256_hex(&token),
+            key_preview: Some(&preview),
+            label: Some(label),
+            kind: SESSION_KIND,
+            machine_id: None,
+            dispatcher_id: None,
+            session_id: None,
+            passkey_id: Some(passkey),
+        },
+        cctui_server_kernel::key_authority::Grant::passkey_login(
+            scopes,
+            Utc::now() + Duration::days(SESSION_DAYS),
+        ),
+    )
+    .await?;
+    record_sign_in(&mut *tx, key_id, at).await?;
+    tx.commit().await?;
+    Ok(Some((token, key_id)))
 }
 
 /// The stored auto-prompt flag, defaulting to off — a modal that opens itself
@@ -574,21 +690,25 @@ pub async fn set_auto_prompt<S: KernelContext>(
 }
 
 /// Revoke the `auth_keys` row a passkey login minted, if that is what the
-/// presented token is.
+/// presented token is, and say whether it issued live worker keys.
 ///
 /// Called from logout so a passkey session leaves nothing
 /// behind; a token session is untouched (its key is the user's, not ours).
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "revoke_session_key"))]
-pub async fn revoke_session_key(pool: &PgPool, token: &str) {
+pub async fn revoke_session_key(pool: &PgPool, token: &str) -> Result<bool, sqlx::Error> {
     let hash = auth::sha256_hex(token);
-    let _ = sqlx::query(
+    let revoked = sqlx::query(
         "UPDATE auth_keys SET revoked_at = now() \
          WHERE key_hash = $1 AND kind = $2 AND revoked_at IS NULL",
     )
     .bind(&hash)
     .bind(SESSION_KIND)
     .execute(pool)
-    .await;
+    .await?;
+    if revoked.rows_affected() == 0 {
+        return Ok(false);
+    }
+    issued_live_workers(pool, &[hash]).await
 }
 
 #[cfg(test)]
@@ -673,10 +793,10 @@ mod tests {
                 kind,
                 machine_id: None,
                 dispatcher_id: None,
-                expires_at: None,
+                session_id: None,
                 passkey_id: None,
             },
-            scopes.iter().copied(),
+            cctui_server_kernel::key_authority::Grant::fixture(scopes.iter().copied(), None),
         )
         .await
         .expect("register key");
@@ -685,6 +805,7 @@ mod tests {
             key_id,
             machine_id: None,
             scopes: scopes.iter().copied().collect(),
+            expires_at: None,
         };
         (token, ctx)
     }
@@ -725,10 +846,13 @@ mod tests {
                 kind: SESSION_KIND,
                 machine_id: None,
                 dispatcher_id: None,
-                expires_at: Some(Utc::now() + Duration::days(SESSION_DAYS)),
+                session_id: None,
                 passkey_id: Some(passkey_id),
             },
-            [Scope::Read],
+            cctui_server_kernel::key_authority::Grant::fixture(
+                [Scope::Read],
+                Some(Utc::now() + Duration::days(SESSION_DAYS)),
+            ),
         )
         .await
         .expect("register key");
@@ -775,10 +899,13 @@ mod tests {
                 kind: SESSION_KIND,
                 machine_id: None,
                 dispatcher_id: None,
-                expires_at: Some(Utc::now() + Duration::days(SESSION_DAYS)),
+                session_id: None,
                 passkey_id: Some(passkey_id),
             },
-            [Scope::Read],
+            cctui_server_kernel::key_authority::Grant::fixture(
+                [Scope::Read],
+                Some(Utc::now() + Duration::days(SESSION_DAYS)),
+            ),
         )
         .await
         .expect("register key");
@@ -813,14 +940,16 @@ mod tests {
             Err(AppError::Status(code, _)) if code == StatusCode::FORBIDDEN
         ));
 
-        let wrong_owner = revoke_passkey(&passkeys, &pool, cfg, bystander, passkey_id).await;
+        let unchecked = PgCredentials::new(&pool);
+        let wrong_owner =
+            revoke_passkey(&passkeys, &pool, cfg, &unchecked, bystander, passkey_id).await;
         assert!(matches!(
             wrong_owner,
             Err(AppError::Status(code, _)) if code == StatusCode::NOT_FOUND
         ));
         assert!(cfg.validate(&token).await.is_some(), "a refused revoke ends nothing");
 
-        let ended = revoke_passkey(&passkeys, &pool, cfg, target, passkey_id).await;
+        let ended = revoke_passkey(&passkeys, &pool, cfg, &unchecked, target, passkey_id).await;
         assert_eq!(ended.expect("admin revokes"), 1);
         assert!(cfg.validate(&token).await.is_none(), "the passkey's session is dead");
         assert!(listed(admin_ctx).await.expect("admin lists").0.passkeys.is_empty());
@@ -840,8 +969,8 @@ mod tests {
             return;
         };
         let pool = PgPool::connect(&url).await.expect("connect test db");
-        let uid = user(&pool, "'read', 'dispatch'").await;
-        let full = [Scope::Read, Scope::Dispatch];
+        let uid = user(&pool, "'read', 'spawn', 'dispatch'").await;
+        let full = [Scope::Read, Scope::Spawn, Scope::Dispatch];
         let refused = |r: ApiResult<()>| matches!(r, Err(AppError::Status(code, _)) if code == StatusCode::FORBIDDEN);
 
         let (_, user_key) = key(&pool, uid, "user", &full).await;
@@ -898,6 +1027,164 @@ mod tests {
 
         record_sign_in(&pool, ctx.key_id, Utc::now() - Duration::minutes(11)).await.unwrap();
         assert!(step_up(start(cookie(&token)).await), "a sign-in older than the window");
+
+        sqlx::query("DELETE FROM users WHERE id = $1").bind(uid).execute(&pool).await.ok();
+    }
+
+    fn new_passkey() -> Passkey {
+        let cred_id = Uuid::new_v4().simple().to_string();
+        let stored = format!(
+            r#"{{"cred":{{"attestation":{{"data":"None","metadata":"None"}},"attestation_format":"none","backup_eligible":true,"backup_state":true,"counter":0,"cred":{{"key":{{"EC_EC2":{{"curve":"SECP256R1","x":"AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA","y":"ISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0-P0A"}}}},"type_":"ES256"}},"cred_id":"{cred_id}","extensions":{{"appid":"NotRequested","cred_props":"NotRequested","cred_protect":"NotRequested","hmac_create_secret":"NotRequested"}},"registration_policy":"required","transports":["internal"],"user_verified":true}}}}"#
+        );
+        serde_json::from_str(&stored).expect("a passkey")
+    }
+
+    async fn make_primary(pool: &PgPool, uid: Uuid, token: &str) {
+        sqlx::query("UPDATE users SET key_hash = $2 WHERE id = $1")
+            .bind(uid)
+            .bind(auth::sha256_hex(token))
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    async fn stored_passkeys(pool: &PgPool, uid: Uuid) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM webauthn_credentials WHERE user_id = $1")
+            .bind(uid)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn holder(
+        pool: &PgPool,
+        lock: &str,
+        id: Uuid,
+    ) -> (sqlx::Transaction<'static, sqlx::Postgres>, i32) {
+        let mut tx = pool.begin().await.unwrap();
+        let pid: i32 =
+            sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *tx).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(lock.to_owned())).bind(id).execute(&mut *tx).await.unwrap();
+        (tx, pid)
+    }
+
+    async fn wait_behind(pool: &PgPool, holder: i32) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let queued: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+            )
+            .bind(holder)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if queued > 0 {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "nothing queued behind the held row");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_passkey_is_stored_only_while_its_registrar_holds_the_whole_ceiling() {
+        use kagi::CredentialStore;
+        let name = "a_passkey_is_stored_only_while_its_registrar_holds_the_whole_ceiling";
+        let Some(url) = cctui_server_kernel::test_support::db_url(name) else { return };
+        let pool = PgPool::connect(&url).await.expect("connect test db");
+        let uid = user(&pool, "'read', 'spawn'").await;
+        let full = [Scope::Read, Scope::Spawn];
+
+        let (token, primary) = key(&pool, uid, "user", &full).await;
+        make_primary(&pool, uid, &token).await;
+        let credentials = PgCredentials::held_by(&pool, &primary, auth::sha256_hex(&token));
+        credentials.add(&uid, &new_passkey(), "primary").await.expect("the primary key adds one");
+        assert_eq!(stored_passkeys(&pool, uid).await, 1);
+
+        let (minted, delegated) = key(&pool, uid, "user", &full).await;
+        let credentials = PgCredentials::held_by(&pool, &delegated, auth::sha256_hex(&minted));
+        credentials.add(&uid, &new_passkey(), "minted").await.expect("a minted whole-ceiling key");
+        assert_eq!(stored_passkeys(&pool, uid).await, 2);
+
+        for (kind, scopes) in
+            [("user", &[Scope::Read][..]), ("dispatcher", &full[..]), ("plugin", &full[..])]
+        {
+            let (token, ctx) = key(&pool, uid, kind, scopes).await;
+            let credentials = PgCredentials::held_by(&pool, &ctx, auth::sha256_hex(&token));
+            assert!(
+                credentials.add(&uid, &new_passkey(), kind).await.is_err(),
+                "{kind} {scopes:?}"
+            );
+            assert!(credentials.refused(), "{kind} {scopes:?} is refused, not failed");
+        }
+        assert_eq!(stored_passkeys(&pool, uid).await, 2, "a refused registrar stored a passkey");
+
+        let (mut lock, pid) =
+            holder(&pool, "SELECT id FROM users WHERE id = $1 FOR UPDATE", uid).await;
+        let write = {
+            let (pool, primary, hash) = (pool.clone(), primary.clone(), auth::sha256_hex(&token));
+            tokio::spawn(async move {
+                let credentials = PgCredentials::held_by(&pool, &primary, hash);
+                let added = credentials.add(&uid, &new_passkey(), "raced").await;
+                (added.is_ok(), credentials.refused())
+            })
+        };
+        wait_behind(&pool, pid).await;
+        sqlx::query("UPDATE auth_keys SET revoked_at = now() WHERE id = $1")
+            .bind(primary.key_id)
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        lock.commit().await.unwrap();
+        assert_eq!(write.await.unwrap(), (false, true), "a registrar revoked mid-write is refused");
+        assert_eq!(stored_passkeys(&pool, uid).await, 2, "the revoked registrar stored a passkey");
+
+        sqlx::query("DELETE FROM users WHERE id = $1").bind(uid).execute(&pool).await.ok();
+    }
+
+    #[tokio::test]
+    async fn a_passkey_removed_mid_login_opens_no_session() {
+        let name = "a_passkey_removed_mid_login_opens_no_session";
+        let Some(url) = cctui_server_kernel::test_support::db_url(name) else { return };
+        let pool = PgPool::connect(&url).await.expect("connect test db");
+        let uid = user(&pool, "'read'").await;
+        let (kept, _) = passkey_with_session(&pool, uid).await;
+        let (removed, _) = passkey_with_session(&pool, uid).await;
+        let sessions = |passkey: Uuid| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT count(*) FROM auth_keys WHERE passkey_id = $1 AND revoked_at IS NULL",
+                )
+                .bind(passkey)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            }
+        };
+
+        let opened = issue_session(&pool, uid, kept, "passkey: kept", Utc::now()).await.unwrap();
+        assert!(opened.is_some(), "a present passkey opens a session");
+        assert_eq!(sessions(kept).await, 2);
+
+        let (mut lock, pid) =
+            holder(&pool, "SELECT id FROM webauthn_credentials WHERE id = $1 FOR UPDATE", removed)
+                .await;
+        let login = {
+            let pool = pool.clone();
+            tokio::spawn(async move {
+                issue_session(&pool, uid, removed, "passkey: removed", Utc::now()).await.unwrap()
+            })
+        };
+        wait_behind(&pool, pid).await;
+        sqlx::query("DELETE FROM webauthn_credentials WHERE id = $1")
+            .bind(removed)
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        lock.commit().await.unwrap();
+        assert!(login.await.unwrap().is_none(), "a removed passkey opened a session");
+        assert_eq!(sessions(removed).await, 1, "only the session that predates the race");
 
         sqlx::query("DELETE FROM users WHERE id = $1").bind(uid).execute(&pool).await.ok();
     }

@@ -136,9 +136,14 @@ pub async fn probe(folders: Vec<PathBuf>, server_url: Option<&str>) -> MachineHe
     verdict
 }
 
+#[must_use]
+pub fn server_url() -> Option<&'static str> {
+    SERVER_URL.get().map(String::as_str)
+}
+
 /// Re-run the probe with the daemon's configured server.
 pub async fn refresh() -> MachineHealth {
-    probe(probe_folders(), SERVER_URL.get().map(String::as_str)).await
+    probe(probe_folders(), server_url()).await
 }
 
 /// A working WS to the server disproves a Local Network denial.

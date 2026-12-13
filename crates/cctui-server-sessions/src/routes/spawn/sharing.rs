@@ -125,8 +125,8 @@ async fn record<S: SessionsContext>(
     confirmed_machine: Option<&str>,
 ) -> Result<(), Refusal> {
     let Some(confirmed) = confirmed_machine.map(str::trim) else { return Ok(()) };
-    ctx.requires(crate::auth::Scope::Dispatch).map_err(|code| {
-        (code, Json(ApiError { error: "spawning needs the dispatch scope".into() }))
+    ctx.requires(crate::auth::Scope::Spawn).map_err(|code| {
+        (code, Json(ApiError { error: "spawning needs the spawn scope".into() }))
     })?;
     let (machine, owner) = state.resolve_spawn_machine(ctx, machine_id).await?;
     if confirmed != machine_id.trim() && confirmed != machine.to_string() {

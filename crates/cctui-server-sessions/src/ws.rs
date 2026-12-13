@@ -12,7 +12,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, mpsc};
 use tracing::Instrument;
 
-use crate::auth::AuthContext;
+use crate::auth::{AuthContext, CredentialCheck, Keepalive, SocketCredential};
 use crate::context::SessionsContext;
 use crate::routes::hidden_owners::{self, HiddenSet, SessionPlacement};
 
@@ -42,6 +42,16 @@ pub async fn ws_owns_session<S: SessionsContext>(
         None
     });
     owner == Some(ctx.user_id)
+}
+
+/// The socket counterpart of a `Resource(Session, Write)` route: answering or
+/// messaging a session drives its agent, which `read` alone must not allow.
+async fn ws_drives_session<S: SessionsContext>(
+    state: &S,
+    ctx: &AuthContext,
+    session_id: &str,
+) -> bool {
+    crate::authz::can_write(ctx) && ws_owns_session(state, ctx, session_id).await
 }
 
 // --- TUI WebSocket ---
@@ -82,8 +92,9 @@ pub async fn tui_ws<S: SessionsContext>(
         return Err(StatusCode::FORBIDDEN);
     }
     let auth_ctx = principal.ctx;
+    let credential = SocketCredential::new(state.auth_config().clone(), token, &auth_ctx);
 
-    Ok(ws.on_upgrade(move |socket| handle_tui_ws(socket, state, auth_ctx)))
+    Ok(ws.on_upgrade(move |socket| handle_tui_ws(socket, state, auth_ctx, credential)))
 }
 
 pub use cctui_server_kernel::config::origin_permitted;
@@ -97,15 +108,18 @@ const TUI_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(20);
 /// only a write failure retires this task and releases its relays. The paired
 /// [`ServerEvent::Heartbeat`] carries the same tick to the browser, which cannot
 /// observe a `Ping`; it is written per-socket here rather than broadcast, so it
-/// reaches every client whether or not any daemon is online.
-fn spawn_send_task(
-    mut sink: futures_util::stream::SplitSink<WebSocket, Message>,
+/// reaches every client whether or not any daemon is online. Each tick also
+/// re-checks the socket's credential, and closes the socket once it lapsed.
+fn spawn_send_task<K, C>(
+    mut sink: K,
     mut rx: mpsc::Receiver<Frame>,
-) {
+    mut keepalive: Keepalive<C>,
+) -> tokio::task::JoinHandle<()>
+where
+    K: futures_util::Sink<Message> + Unpin + Send + 'static,
+    C: CredentialCheck,
+{
     tokio::spawn(async move {
-        let mut keepalive = tokio::time::interval(TUI_KEEPALIVE);
-        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        keepalive.tick().await;
         loop {
             tokio::select! {
                 frame = rx.recv() => {
@@ -114,8 +128,10 @@ fn spawn_send_task(
                         break;
                     }
                 }
-                _ = keepalive.tick() => {
-                    if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
+                () = keepalive.tick() => {
+                    if keepalive.close_if_lapsed(&mut sink).await
+                        || sink.send(Message::Ping(Vec::new().into())).await.is_err()
+                    {
                         break;
                     }
                     let beat = serde_json::to_string(&ServerEvent::Heartbeat {})
@@ -126,7 +142,7 @@ fn spawn_send_task(
                 }
             }
         }
-    });
+    })
 }
 
 #[must_use]
@@ -183,7 +199,7 @@ async fn handle_message<S: SessionsContext>(
     let mut claimed = None;
     if let Some(turn_id) = turn_id {
         match crate::turn_dedupe::claim(state.pool(), &session_id, turn_id).await {
-            Ok(crate::turn_dedupe::Claim::Granted) => claimed = Some(turn_id),
+            Ok(crate::turn_dedupe::Claim::Granted { token }) => claimed = Some((turn_id, token)),
             Ok(crate::turn_dedupe::Claim::AlreadyDispatched { command_id }) => {
                 tracing::debug!(%session_id, %turn_id, "resend of an already dispatched turn");
                 ack_message(event_tx, session_id, client_msg_id, None, Some(command_id)).await;
@@ -212,12 +228,13 @@ async fn handle_message<S: SessionsContext>(
         }
         err.to_string()
     });
-    if let Some(turn_id) = claimed {
+    if let Some((turn_id, token)) = claimed {
         if err_reason.is_none() {
             let _ =
-                crate::turn_dedupe::confirm(state.pool(), &session_id, turn_id, command_id).await;
+                crate::turn_dedupe::confirm(state.pool(), &session_id, turn_id, token, command_id)
+                    .await;
         } else {
-            let _ = crate::turn_dedupe::release(state.pool(), &session_id, turn_id).await;
+            let _ = crate::turn_dedupe::release(state.pool(), &session_id, turn_id, token).await;
         }
     }
     ack_message(event_tx, session_id, client_msg_id, err_reason, Some(command_id)).await;
@@ -436,7 +453,7 @@ pub async fn sync_then_relay(
 
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 async fn run_tui_socket<S: SessionsContext>(
-    mut stream: futures_util::stream::SplitStream<WebSocket>,
+    mut stream: impl futures_util::Stream<Item = Result<Message, axum::Error>> + Unpin,
     state: S,
     ctx: AuthContext,
     event_tx: FrameTx,
@@ -575,8 +592,8 @@ async fn on_message<S: SessionsContext>(
     else {
         return;
     };
-    if !ws_owns_session(state, ctx, &session_id).await {
-        tracing::debug!(session_id = %session_id, user_id = %ctx.user_id, "tui_ws: message denied (not owner)");
+    if !ws_drives_session(state, ctx, &session_id).await {
+        tracing::debug!(session_id = %session_id, user_id = %ctx.user_id, "tui_ws: message denied (not owner or no write scope)");
         // Ack the failure when the client opted in, so it doesn't
         // hang waiting on a delivery state for a denied send.
         if let Some(client_msg_id) = client_msg_id {
@@ -641,8 +658,8 @@ async fn on_permission_response<S: SessionsContext>(
     else {
         return;
     };
-    if !ws_owns_session(state, ctx, &session_id).await {
-        tracing::debug!(session_id = %session_id, user_id = %ctx.user_id, "tui_ws: permission-response denied (not owner)");
+    if !ws_drives_session(state, ctx, &session_id).await {
+        tracing::debug!(session_id = %session_id, user_id = %ctx.user_id, "tui_ws: permission-response denied (not owner or no write scope)");
         return;
     }
     tracing::info!(
@@ -1270,8 +1287,15 @@ pub async fn relay_server_frames(
     }
 }
 
-async fn handle_tui_ws<S: SessionsContext>(socket: WebSocket, state: S, ctx: AuthContext) {
+async fn handle_tui_ws<S: SessionsContext>(
+    socket: WebSocket,
+    state: S,
+    ctx: AuthContext,
+    credential: SocketCredential,
+) {
     let (sink, stream) = socket.split();
+    let (keepalive, lapse) = Keepalive::new(TUI_KEEPALIVE, credential);
+    let stream = stream.take_until(Box::pin(lapse.wait()));
     let (tx, rx) = mpsc::channel::<Frame>(256);
 
     let text_watches = TextWatches::default();
@@ -1296,7 +1320,7 @@ async fn handle_tui_ws<S: SessionsContext>(socket: WebSocket, state: S, ctx: Aut
     let replays = Replays { store: state.permission_store().clone(), requests };
     tokio::spawn(sync_then_relay(state.bus().subscribe_server(), filter, replays, tx.clone()));
 
-    spawn_send_task(sink, rx);
+    spawn_send_task(sink, rx, keepalive);
     run_tui_socket(stream, state, ctx, tx, replay_tx, text_watches, viewing).await;
 
     tracing::debug!("TUI WebSocket disconnected");
@@ -2216,5 +2240,135 @@ mod tests {
         assert_eq!(super::reply_content(spoken.to_owned(), false), spoken);
         assert_eq!(super::reply_content(spoken.to_owned(), true), spoken);
         assert!(!cctui_proto::injected::is_dictated_prompt(spoken));
+    }
+
+    mod credential {
+        use super::super::{Frame, spawn_send_task};
+        use crate::auth::{
+            AuthConfig, AuthContext, CREDENTIAL_LAPSED_CODE, CachePurge, Keepalive, KeyKind,
+            Principal, Scope, SocketCredential, sha256_hex,
+        };
+        use axum::extract::ws::Message;
+        use futures_util::StreamExt;
+        use std::time::Duration;
+        use tokio::sync::mpsc;
+        use uuid::Uuid;
+
+        const TICK: Duration = Duration::from_millis(50);
+        const TOKEN: &str = "cctui_u_browser";
+
+        struct Socket {
+            auth: AuthConfig,
+            frames: mpsc::Sender<Frame>,
+            sent: mpsc::UnboundedReceiver<Message>,
+            writer: tokio::task::JoinHandle<()>,
+            reader: tokio::task::JoinHandle<()>,
+        }
+
+        fn ctx(scopes: &[Scope]) -> AuthContext {
+            AuthContext {
+                user_id: Uuid::new_v4(),
+                key_id: Uuid::new_v4(),
+                machine_id: None,
+                scopes: scopes.iter().copied().collect(),
+                expires_at: None,
+            }
+        }
+
+        fn principal(ctx: AuthContext) -> Principal {
+            Principal { ctx, bound: None, kind: KeyKind::Human }
+        }
+
+        /// An admitted socket: its writer under the keepalive, and a reader
+        /// that, like the command loop, runs until the stream ends.
+        async fn open(admitted: &AuthContext) -> Socket {
+            let pool = sqlx::PgPool::connect_lazy("postgres://invalid").unwrap();
+            pool.close().await;
+            let auth = AuthConfig::new(Vec::new(), pool);
+            auth.seed_principal(&sha256_hex(TOKEN), principal(admitted.clone()));
+            let credential = SocketCredential::new(auth.clone(), TOKEN.into(), admitted);
+            let (keepalive, lapse) = Keepalive::new(TICK, credential);
+            let (tx, sent) = mpsc::unbounded_channel();
+            let sink = Box::pin(futures_util::sink::unfold(tx, |tx, msg| async move {
+                tx.send(msg).map_err(|_| ())?;
+                Ok::<_, ()>(tx)
+            }));
+            let (frames, rx) = mpsc::channel(8);
+            let writer = spawn_send_task(sink, rx, keepalive);
+            let inbound = futures_util::stream::pending::<Result<Message, axum::Error>>();
+            let mut inbound = inbound.take_until(Box::pin(lapse.wait()));
+            let reader = tokio::spawn(async move { while inbound.next().await.is_some() {} });
+            Socket { auth, frames, sent, writer, reader }
+        }
+
+        async fn closed_with_lapse(mut socket: Socket) {
+            tokio::time::timeout(TICK * 2, &mut socket.writer)
+                .await
+                .expect("the writer stops within one keepalive")
+                .unwrap();
+            tokio::time::timeout(TICK, &mut socket.reader)
+                .await
+                .expect("the command loop ends with the writer")
+                .unwrap();
+            let mut close = None;
+            while let Ok(msg) = socket.sent.try_recv() {
+                if let Message::Close(frame) = msg {
+                    close = frame;
+                }
+            }
+            assert_eq!(close.expect("a close frame was sent").code, CREDENTIAL_LAPSED_CODE);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_revoked_keys_socket_is_closed_within_one_keepalive() {
+            let socket = open(&ctx(&[Scope::Read])).await;
+            socket.auth.seed_denial(&sha256_hex(TOKEN));
+            closed_with_lapse(socket).await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_socket_survives_a_transient_database_error_on_recheck() {
+            let mut socket = open(&ctx(&[Scope::Read])).await;
+            socket.auth.purge_local(&CachePurge::Key { key_hash: sha256_hex(TOKEN) });
+            tokio::time::sleep(TICK * 3 + TICK / 2).await;
+            assert!(!socket.writer.is_finished(), "the writer still runs");
+            assert!(!socket.reader.is_finished(), "the command loop still runs");
+            let mut pings = 0;
+            while let Ok(msg) = socket.sent.try_recv() {
+                assert!(!matches!(msg, Message::Close(_)), "no close frame");
+                pings += usize::from(matches!(msg, Message::Ping(_)));
+            }
+            assert_eq!(pings, 3, "pings go on through the failing re-checks");
+
+            socket.auth.seed_denial(&sha256_hex(TOKEN));
+            closed_with_lapse(socket).await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_demoted_admins_socket_is_closed_on_the_next_keepalive() {
+            let admin = ctx(&[Scope::Read, Scope::Admin]);
+            let socket = open(&admin).await;
+            let mut demoted = admin;
+            demoted.scopes.remove(&Scope::Admin);
+            socket.auth.seed_principal(&sha256_hex(TOKEN), principal(demoted));
+            closed_with_lapse(socket).await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_still_valid_socket_stays_open_across_keepalives() {
+            let mut socket = open(&ctx(&[Scope::Read, Scope::Admin])).await;
+            tokio::time::sleep(TICK * 3 + TICK / 2).await;
+            assert!(!socket.writer.is_finished(), "the writer still runs");
+            assert!(!socket.reader.is_finished(), "the command loop still runs");
+            let mut pings = 0;
+            while let Ok(msg) = socket.sent.try_recv() {
+                assert!(!matches!(msg, Message::Close(_)), "no close frame");
+                pings += usize::from(matches!(msg, Message::Ping(_)));
+            }
+            assert_eq!(pings, 3, "one ping per keepalive");
+            socket.frames.send("{}".into()).await.unwrap();
+            tokio::time::sleep(TICK / 4).await;
+            assert!(matches!(socket.sent.try_recv(), Ok(Message::Text(_))), "frames still flow");
+        }
     }
 }

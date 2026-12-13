@@ -1,3 +1,6 @@
+import type { QueryClient } from "@tanstack/svelte-query";
+import type { Persister } from "@tanstack/svelte-query-persist-client";
+
 const PERSISTED = new Set(["sessions", "conversation", "labels"]);
 
 /** Which successful queries are written to the IndexedDB cache. Search and
@@ -12,4 +15,15 @@ export function shouldPersistQuery(q: {
     PERSISTED.has(root as string) &&
     !(root === "sessions" && sub === "search")
   );
+}
+
+/** Forget every cached answer, in memory and on disk, so the next account
+ *  never paints from the previous one's sessions or transcripts. */
+export function purgeQueryCache(
+  client: QueryClient,
+  persister: Pick<Persister, "removeClient">,
+): Promise<void> {
+  void client.cancelQueries();
+  client.clear();
+  return Promise.resolve(persister.removeClient()).catch(() => {});
 }

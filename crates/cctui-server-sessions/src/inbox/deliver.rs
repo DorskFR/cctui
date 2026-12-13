@@ -2,7 +2,8 @@ use std::fmt::Write as _;
 
 use uuid::Uuid;
 
-use super::claim::{self, BatchEvent, ClaimedLane, LaneFilter};
+use super::claim::{self, BatchEvent, ClaimedLane, Held, LaneFilter};
+use crate::auth::AuthContext;
 use crate::context::SessionsContext;
 use crate::outbox::{CLAIM_BATCH, Retry};
 use crate::store::sessions::SessionRowStatus;
@@ -52,6 +53,11 @@ pub enum Outcome {
         session_id: String,
         delivered_as: &'static str,
     },
+    /// Queued for the daemon as a reply; its verdict settles the batch.
+    Sent {
+        session_id: String,
+        command_id: Uuid,
+    },
     /// Not attempted: the events go back to pending with no attempt counted.
     Skip,
     Retry(String),
@@ -59,6 +65,10 @@ pub enum Outcome {
     RetryKept(String),
     Dead(String),
 }
+
+/// How long a pass waits for its lanes; a slower lane finishes detached,
+/// keeping its claim so later passes skip it.
+const LANE_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 
 const UNSEALABLE: &str = "a sealed inbox event could not be decrypted with the vault key";
 
@@ -104,12 +114,15 @@ async fn usage_too_high<S: SessionsContext>(state: &S, session_id: &str) -> bool
     false
 }
 
+/// `caller` caps a follow-up the reply turns into; `None` acts as the session's owner.
 pub async fn reply<S: SessionsContext>(
     state: &S,
+    caller: Option<&AuthContext>,
     session_id: &str,
     events: &[BatchEvent],
 ) -> Outcome {
-    let Some(batch_id) = events.first().map(|e| e.batch_id) else { return Outcome::Skip };
+    let Some(held) = events.first().map(BatchEvent::held) else { return Outcome::Skip };
+    let batch_id = held.batch_id;
     if usage_too_high(state, session_id).await {
         return Outcome::Skip;
     }
@@ -124,7 +137,7 @@ pub async fn reply<S: SessionsContext>(
     };
     let key = batch_id.to_string();
     let auto = cctui_proto::api::auto_followup::SendFollowup::Auto;
-    match crate::auto_followup::route(state, None, session_id, auto, &text, Some(&key)).await {
+    match crate::auto_followup::route(state, caller, session_id, auto, &text, Some(&key)).await {
         Ok(None) => {}
         Ok(Some(followed)) => {
             return Outcome::Delivered {
@@ -134,32 +147,36 @@ pub async fn reply<S: SessionsContext>(
         }
         Err(e) => return Outcome::Retry(e.into_parts().1.0.error),
     }
-    let delivered =
-        || Outcome::Delivered { session_id: session_id.to_owned(), delivered_as: "reply" };
+    let sent = |command_id| Outcome::Sent { session_id: session_id.to_owned(), command_id };
     let claimed = match crate::turn_dedupe::claim(state.pool(), session_id, batch_id).await {
-        Ok(Claim::Granted) => true,
-        Ok(Claim::AlreadyDispatched { .. }) => return delivered(),
+        Ok(Claim::Granted { token }) => Some(token),
+        Ok(Claim::AlreadyDispatched { command_id }) => return sent(command_id),
         Ok(Claim::InFlight) => return Outcome::Skip,
         Err(e) => {
             tracing::warn!(%e, %session_id, %batch_id, "inbox: claiming the turn failed");
-            false
+            None
         }
     };
-    let (command_id, dispatch) =
-        crate::ws::dispatch_reply(state, session_id, text, None, Some(batch_id)).await;
+    let reply = super::verdict::Reply { text, ask_picks: None };
+    let (command_id, dispatch) = super::verdict::dispatch(state, session_id, held, reply).await;
     match dispatch {
         Ok(()) => {
-            if claimed {
-                let _ = crate::turn_dedupe::confirm(state.pool(), session_id, batch_id, command_id)
+            if let Some(token) = claimed {
+                let pool = state.pool();
+                let _ = crate::turn_dedupe::confirm(pool, session_id, batch_id, token, command_id)
                     .await;
             }
-            delivered()
+            sent(command_id)
         }
         Err(err) => {
-            if claimed {
-                let _ = crate::turn_dedupe::release(state.pool(), session_id, batch_id).await;
+            if let Some(token) = claimed {
+                let _ =
+                    crate::turn_dedupe::release(state.pool(), session_id, batch_id, token).await;
             }
-            Outcome::Retry(err.to_string())
+            match err {
+                crate::bus::BusError::Timeout => Outcome::RetryKept(err.to_string()),
+                err => Outcome::Retry(err.to_string()),
+            }
         }
     }
 }
@@ -178,31 +195,34 @@ async fn settle<S: SessionsContext>(
     state: &S,
     lane: &ClaimedLane,
     route: &Route,
-    batch: (Uuid, i32),
+    held: Held,
     outcome: Outcome,
 ) -> sqlx::Result<()> {
-    let (batch_id, attempts) = batch;
+    let batch_id = held.batch_id;
     let pool = state.pool();
     let dead = match outcome {
         Outcome::Delivered { session_id, delivered_as } => {
-            claim::mark_delivered(pool, batch_id, &session_id, delivered_as).await?;
+            claim::mark_delivered(pool, held, &session_id, delivered_as).await?;
             None
         }
+        Outcome::Sent { session_id, command_id } => {
+            let refused = super::verdict::settle_sent(pool, held, &session_id, command_id).await?;
+            refused.and_then(|retry| retried(&retry, batch_id, super::verdict::REFUSED.to_owned()))
+        }
         Outcome::Skip => {
-            claim::defer(pool, batch_id).await?;
+            claim::defer(pool, held).await?;
             None
         }
         Outcome::Dead(reason) => {
-            claim::mark_dead(pool, batch_id, attempts + 1, &reason).await?;
-            Some(reason)
+            (claim::mark_dead(pool, held, &reason).await? > 0).then_some(reason)
         }
         Outcome::Retry(err) => {
-            let retry = claim::record_failure(pool, batch_id, attempts, &err).await?;
-            retried(&retry, batch_id, err)
+            let retry = claim::record_failure(pool, held, &err).await?;
+            retry.and_then(|retry| retried(&retry, batch_id, err))
         }
         Outcome::RetryKept(err) => {
-            let retry = claim::record_ambiguous_failure(pool, batch_id, attempts, &err).await?;
-            retried(&retry, batch_id, err)
+            let retry = claim::record_ambiguous_failure(pool, held, &err).await?;
+            retry.and_then(|retry| retried(&retry, batch_id, err))
         }
     };
     if let Some(reason) = dead {
@@ -234,13 +254,12 @@ async fn deliver_claimed<S: SessionsContext>(state: &S, lane: &ClaimedLane) -> s
     }
     let route = route(lane);
     let events = claim::claim_batch(state.pool(), lane.id).await?;
-    let Some(batch_id) = events.first().map(|e| e.batch_id) else { return Ok(()) };
-    let attempts = events.iter().map(|e| e.attempts).max().unwrap_or_default();
+    let Some(held) = events.first().map(BatchEvent::held) else { return Ok(()) };
     let outcome = match &route {
         Route::Reply(session_id) => {
             match crate::scheduled_messages::claimed(state.pool(), &events).await? {
                 Some(message) => crate::scheduled_messages::deliver_due(state, message).await,
-                None => reply(state, session_id, &events).await,
+                None => reply(state, None, session_id, &events).await,
             }
         }
         Route::Draft(draft_id) => crate::scheduled_spawns::launch(state, draft_id, &events).await,
@@ -256,7 +275,7 @@ async fn deliver_claimed<S: SessionsContext>(state: &S, lane: &ClaimedLane) -> s
         },
         Route::Undeliverable(reason) => orphaned(state, lane, &events, reason).await?,
     };
-    settle(state, lane, &route, (batch_id, attempts), outcome).await?;
+    settle(state, lane, &route, held, outcome).await?;
     if let Route::Draft(draft_id) = &route {
         crate::scheduled_spawns::announce_settled(state, lane.id, draft_id).await?;
     }
@@ -267,12 +286,22 @@ pub async fn deliver_lane<S: SessionsContext>(state: &S, lane: &ClaimedLane) {
     if let Err(e) = deliver_claimed(state, lane).await {
         tracing::warn!(lane = %lane.key, "inbox delivery failed: {e}");
     }
-    if let Err(e) = claim::release_lane(state.pool(), lane.id).await {
+    if let Err(e) = claim::release_lane(state.pool(), lane.id, lane.claim_token).await {
         tracing::warn!(lane = %lane.key, "inbox lane release failed: {e}");
     }
 }
 
 pub async fn deliver_due<S: SessionsContext>(state: &S, limit: i64, filter: LaneFilter) {
+    deliver_due_within(state, limit, filter, LANE_WAIT).await;
+}
+
+/// [`deliver_due`] waiting at most `wait` for its lanes.
+pub async fn deliver_due_within<S: SessionsContext>(
+    state: &S,
+    limit: i64,
+    filter: LaneFilter,
+    wait: std::time::Duration,
+) {
     let lanes = match claim::claim_lanes(state.pool(), limit, filter).await {
         Ok(lanes) => lanes,
         Err(e) => {
@@ -280,7 +309,20 @@ pub async fn deliver_due<S: SessionsContext>(state: &S, limit: i64, filter: Lane
             return;
         }
     };
-    futures_util::future::join_all(lanes.iter().map(|lane| deliver_lane(state, lane))).await;
+    let lanes = lanes.into_iter().map(|lane| {
+        let state = state.clone();
+        tokio::spawn(async move { deliver_lane(&state, &lane).await })
+    });
+    let all = futures_util::future::join_all(lanes);
+    let Ok(done) = tokio::time::timeout(wait, all).await else {
+        tracing::warn!("inbox: a lane is still delivering; the pass ends without it");
+        return;
+    };
+    if let Some(err) = done.into_iter().find_map(Result::err)
+        && err.is_panic()
+    {
+        std::panic::resume_unwind(err.into_panic());
+    }
 }
 
 pub fn wake_lane<S: SessionsContext>(state: &S, lane_id: Uuid) {
@@ -321,6 +363,7 @@ pub async fn sweep<S: SessionsContext>(state: &S) {
         expired.map(|ids| u64::try_from(ids.len()).unwrap_or(u64::MAX)),
     );
     log_step("cancelled expired events", claim::cancel_expired(state.pool()).await);
+    log_step("marked replies unconfirmed", super::verdict::mark_unconfirmed(state.pool()).await);
     super::guards::sweep(state).await;
     deliver_due(state, CLAIM_BATCH, LaneFilter::default()).await;
 }
@@ -340,6 +383,7 @@ mod tests {
             session_id: session_status.map(|_| "s-1".to_owned()),
             session_status: session_status.map(ToOwned::to_owned),
             spawn_command_id: None,
+            claim_token: Uuid::nil(),
         }
     }
 
@@ -354,6 +398,7 @@ mod tests {
             attempts: 0,
             batch_id: Uuid::nil(),
             created_at: chrono::Utc.with_ymd_and_hms(2026, 11, 16, 9, 2, 30).unwrap(),
+            claim_token: Uuid::nil(),
         }
     }
 

@@ -82,7 +82,8 @@ pub fn validate(req: &WebhookRequest) -> Result<ValidHook, String> {
 /// when none is configured.
 #[must_use]
 pub fn url(external_url: &str, id: Uuid) -> String {
-    format!("{}/hooks/{id}", external_url.trim().trim_end_matches('/'))
+    let base = external_url.trim().trim_end_matches('/');
+    format!("{base}{}/hooks/{id}", cctui_server_kernel::authz::API_PREFIX)
 }
 
 #[must_use]
@@ -369,9 +370,9 @@ mod tests {
     }
 
     #[test]
-    fn the_hook_url_hangs_off_the_external_url() {
+    fn webhook_url_is_served_under_api_v1() {
         let id = Uuid::nil();
-        let path = "/hooks/00000000-0000-0000-0000-000000000000";
+        let path = "/api/v1/hooks/00000000-0000-0000-0000-000000000000";
         assert_eq!(url("https://cctui.example/", id), format!("https://cctui.example{path}"));
         assert_eq!(url("https://x.example/base//", id), format!("https://x.example/base{path}"));
         assert_eq!(url("", id), path);

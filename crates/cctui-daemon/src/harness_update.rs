@@ -185,9 +185,30 @@ fn record(harness: &str, outcome: String) {
 /// ACP session after `initialize`, the periodic version refresh. Only a
 /// change bumps the report revision.
 pub fn record_version(harness: &str, version: HarnessVersion) {
-    if with_state(|s| s.record_version(harness, version)) {
-        bump_revision();
+    let recheck = with_state(|s| {
+        let recheck = local_network_recheck_due(harness, s.versions.get(harness), &version);
+        s.record_version(harness, version).then_some(recheck)
+    });
+    let Some(recheck) = recheck else { return };
+    bump_revision();
+    if recheck
+        && cfg!(target_os = "macos")
+        && let Ok(rt) = tokio::runtime::Handle::try_current()
+    {
+        rt.spawn(crate::doctor::recheck_local_network());
     }
+}
+
+/// macOS keys claude's Local Network rule on its Mach-O UUID, which every
+/// new claude CLI changes.
+fn local_network_recheck_due(
+    harness: &str,
+    previous: Option<&HarnessVersion>,
+    next: &HarnessVersion,
+) -> bool {
+    harness == HARNESS_CLAUDE_CODE
+        && next.cli.is_some()
+        && previous.is_some_and(|p| p.cli.is_some() && p.cli != next.cli)
 }
 
 #[must_use]
@@ -624,6 +645,35 @@ esac
             1,
             "not due, in sync: nothing"
         );
+    }
+
+    #[test]
+    fn version_change_triggers_local_network_recheck() {
+        let v = |cli: Option<&str>, daemon: Option<&str>| HarnessVersion {
+            cli: cli.map(str::to_owned),
+            daemon: daemon.map(str::to_owned),
+        };
+        let old = v(Some("2.1.0"), Some("2.1.0"));
+        let updated = v(Some("2.1.1"), Some("2.1.0"));
+        assert!(local_network_recheck_due(HARNESS_CLAUDE_CODE, Some(&old), &updated));
+        assert!(
+            !local_network_recheck_due(HARNESS_CLAUDE_CODE, Some(&old), &old),
+            "same binary: the UUID is unchanged"
+        );
+        assert!(
+            !local_network_recheck_due(
+                HARNESS_CLAUDE_CODE,
+                Some(&updated),
+                &v(Some("2.1.1"), Some("2.1.1"))
+            ),
+            "a daemon relaunch onto the same CLI ships no new binary"
+        );
+        assert!(
+            !local_network_recheck_due(HARNESS_CLAUDE_CODE, None, &old),
+            "the first sighting is not a change"
+        );
+        assert!(!local_network_recheck_due(HARNESS_CLAUDE_CODE, Some(&old), &v(None, None)));
+        assert!(!local_network_recheck_due(HARNESS_CODEX, Some(&old), &updated));
     }
 
     /// The heartbeat carries `report()` on every ping; the revision is what

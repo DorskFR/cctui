@@ -49,6 +49,13 @@ impl Limiter {
         admitted
     }
 
+    /// [`Self::admit`]'s refusal, without recording a call.
+    pub fn saturated(&self, key: &str, max: usize, now: Instant) -> bool {
+        self.0.get(key).is_some_and(|hits| {
+            hits.iter().filter(|t| now.duration_since(**t) < WINDOW).count() >= max
+        })
+    }
+
     /// Drop every key whose window has fully elapsed: an idle key carries no
     /// information, so keeping it only leaks memory.
     pub fn sweep(&self, now: Instant) {
@@ -99,6 +106,19 @@ mod tests {
             limiter.admit("send:a", SEND_PER_MIN, t0 + WINDOW + Duration::from_secs(1)),
             "the window must slide"
         );
+    }
+
+    #[test]
+    fn saturated_peeks_without_recording() {
+        let limiter = Limiter::default();
+        let t0 = Instant::now();
+        assert!(!limiter.saturated("k", 2, t0));
+        assert!(limiter.admit("k", 2, t0));
+        assert!(!limiter.saturated("k", 2, t0));
+        assert!(!limiter.saturated("k", 2, t0), "a peek must not spend the window");
+        assert!(limiter.admit("k", 2, t0));
+        assert!(limiter.saturated("k", 2, t0));
+        assert!(!limiter.saturated("k", 2, t0 + WINDOW), "the window slides");
     }
 
     #[test]

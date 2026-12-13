@@ -199,12 +199,13 @@ fn app(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-/// `require` is `CCTUI_ORCH_REQUIRE_HUMAN_GATE`, `rules` the path of the
-/// guard-proxy gate rules file in `CCTUI_ORCH_GATE_RULES`.
+/// `require` is `CCTUI_ORCH_REQUIRE_HUMAN_GATE` (unset or blank requires a
+/// gate, only `false` turns it off), `rules` the path of the guard-proxy gate
+/// rules file in `CCTUI_ORCH_GATE_RULES`.
 fn gate_admission(require: Option<&str>, rules: Option<&str>) -> anyhow::Result<GateAdmission> {
     let require_gate = match require.map(str::trim) {
-        None | Some("" | "false") => false,
-        Some("true") => true,
+        None | Some("" | "true") => true,
+        Some("false") => false,
         Some(other) => anyhow::bail!("CCTUI_ORCH_REQUIRE_HUMAN_GATE={other:?}: want true or false"),
     };
     let gates = GateAdmission { require_gate, ..GateAdmission::default() };
@@ -214,13 +215,22 @@ fn gate_admission(require: Option<&str>, rules: Option<&str>) -> anyhow::Result<
     gates.with_rules(&json).map_err(|e| anyhow::anyhow!("{path}: {e}"))
 }
 
+fn log_filter(rust_log: Option<&str>) -> tracing_subscriber::EnvFilter {
+    rust_log
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .and_then(|d| tracing_subscriber::EnvFilter::try_new(d).ok())
+        .unwrap_or_else(|| tracing_subscriber::EnvFilter::new("info"))
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     rustls::crypto::ring::default_provider()
         .install_default()
         .map_err(|_| anyhow::anyhow!("rustls crypto provider already installed"))?;
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_env_filter(log_filter(std::env::var("RUST_LOG").ok().as_deref()))
+        .with_writer(std::io::stdout)
         .init();
 
     let sidecar_image =
@@ -234,6 +244,12 @@ async fn main() -> anyhow::Result<()> {
         std::env::var("CCTUI_ORCH_REQUIRE_HUMAN_GATE").ok().as_deref(),
         std::env::var("CCTUI_ORCH_GATE_RULES").ok().as_deref(),
     )?;
+    if !gates.require_gate {
+        tracing::warn!(
+            "CCTUI_ORCH_REQUIRE_HUMAN_GATE=false: profiles declaring all three exposures \
+             are admitted without a spec.humanGate"
+        );
+    }
     let client = Client::try_default().await?;
     let profile_source: Arc<dyn ProfileSource> = Arc::new(KubeProfileSource { client });
     let state = Arc::new(AppState { sidecar_image, dns_resolver, profile_source, gates });
@@ -276,6 +292,27 @@ mod tests {
         ) -> anyhow::Result<Option<WorkerProfileSpec>> {
             Ok(None)
         }
+    }
+
+    fn info_and_warn_enabled(rust_log: Option<&str>) -> (bool, bool) {
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(log_filter(rust_log))
+            .with_writer(std::io::sink)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            (
+                tracing::enabled!(target: "cctui_orchestrator", tracing::Level::INFO),
+                tracing::enabled!(target: "cctui_orchestrator", tracing::Level::WARN),
+            )
+        })
+    }
+
+    #[test]
+    fn orchestrator_logs_at_info_by_default_and_rust_log_overrides() {
+        assert_eq!(info_and_warn_enabled(None), (true, true));
+        assert_eq!(info_and_warn_enabled(Some("  ")), (true, true), "blank means unset");
+        assert_eq!(info_and_warn_enabled(Some("warn")), (false, true));
+        assert_eq!(info_and_warn_enabled(Some("error")), (false, false));
     }
 
     fn test_state() -> Arc<AppState> {
@@ -345,12 +382,25 @@ mod tests {
     }
 
     #[test]
-    fn gate_admission_is_off_unless_required_and_reads_the_rules_file() {
-        let off = gate_admission(None, None).unwrap();
-        assert!(!off.require_gate && off.rule_sets.is_empty());
-        assert!(!gate_admission(Some("false"), Some(" ")).unwrap().require_gate);
+    fn human_gate_is_required_when_unset() {
+        let unset = gate_admission(None, None).unwrap();
+        assert!(unset.require_gate && unset.rule_sets.is_empty());
+        assert!(gate_admission(Some(""), None).unwrap().require_gate);
+        assert!(gate_admission(Some("  "), Some(" ")).unwrap().require_gate);
         assert!(gate_admission(Some(" true "), None).unwrap().require_gate);
+    }
+
+    #[test]
+    fn human_gate_can_be_turned_off_explicitly() {
+        assert!(!gate_admission(Some("false"), None).unwrap().require_gate);
+        assert!(!gate_admission(Some(" false "), Some(" ")).unwrap().require_gate);
+    }
+
+    #[test]
+    fn gate_admission_refuses_other_values_and_reads_the_rules_file() {
         assert!(gate_admission(Some("yes"), None).is_err());
+        assert!(gate_admission(Some("FALSE"), None).is_err());
+        assert!(gate_admission(Some("0"), None).is_err());
         let name = format!("cctui-orch-gates-{}.json", std::process::id());
         let path = std::env::temp_dir().join(name);
         std::fs::write(&path, r#"{"gates": {"reviewer": {"extends": "draftPrOnly"}}}"#).unwrap();

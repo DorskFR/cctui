@@ -20,6 +20,7 @@ fn app(state: &AppState, viewer: Uuid) -> Router {
         key_id: Uuid::new_v4(),
         machine_id: None,
         scopes: std::iter::once(Scope::Read).collect(),
+        expires_at: None,
     };
     let cfg = state.auth_config.clone();
     let (api, _, _) = crate::build_api_routes().into_parts();

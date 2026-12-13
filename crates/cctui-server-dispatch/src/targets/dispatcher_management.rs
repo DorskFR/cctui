@@ -8,37 +8,16 @@
 //! (no owning user) may list across all users.
 
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::{Extension, Json};
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use crate::context::DispatchCore;
 use cctui_server_kernel::auth::{AuthContext, Scope};
+use cctui_server_kernel::key_authority::{ManagedKey, may_manage};
 
-pub use cctui_proto::api::dispatchers::RenameDispatcher;
-
-#[derive(Debug, serde::Serialize)]
-pub struct DispatcherInfo {
-    pub id: Uuid,
-    pub name: String,
-    /// Reported by the binary at enroll: `kubernetes` | `docker` | `http`.
-    pub kind: String,
-    /// Non-secret fragment of the enrollment key, for display.
-    pub key_preview: Option<String>,
-    /// Liveness tier derived from `last_seen_at` age.
-    pub liveness: cctui_proto::models::MachineLiveness,
-    /// Whether a live WS connection is currently registered for this dispatcher.
-    pub connected: bool,
-    pub last_seen_at: DateTime<Utc>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-    /// The account a dispatch that names none routes through.
-    pub default_account: Option<String>,
-    /// The pool such a dispatch elects within. Set with no `default_account`,
-    /// or the account wins.
-    pub default_pool: Option<String>,
-}
+pub use cctui_proto::api::dispatchers::{DispatcherInfo, RenameDispatcher};
 
 #[derive(sqlx::FromRow)]
 struct DispatcherRow {
@@ -46,6 +25,7 @@ struct DispatcherRow {
     name: String,
     kind: String,
     key_preview: Option<String>,
+    key_expires_at: Option<DateTime<Utc>>,
     last_seen_at: DateTime<Utc>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
@@ -62,6 +42,7 @@ impl DispatcherRow {
             name: self.name,
             kind: self.kind,
             key_preview: self.key_preview,
+            key_expires_at: self.key_expires_at,
             liveness,
             connected,
             last_seen_at: self.last_seen_at,
@@ -86,9 +67,10 @@ fn db_err(e: &sqlx::Error) -> (StatusCode, Json<serde_json::Value>) {
     (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": "db error" })))
 }
 
-const SELECT_COLS: &str = "d.id, d.name, d.kind, d.key_preview, d.last_seen_at, \
-     d.created_at, d.updated_at, a.name AS default_account, p.name AS default_pool \
+const SELECT_COLS: &str = "d.id, d.name, d.kind, d.key_preview, k.expires_at AS key_expires_at, \
+     d.last_seen_at, d.created_at, d.updated_at, a.name AS default_account, p.name AS default_pool \
      FROM dispatchers d \
+     LEFT JOIN auth_keys k ON k.key_hash = d.key_hash \
      LEFT JOIN accounts a ON a.id = d.default_account_id \
      LEFT JOIN account_pools p ON p.id = d.default_pool_id";
 
@@ -267,33 +249,75 @@ pub async fn delete_dispatcher<S: DispatchCore>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
     Path(id): Path<Uuid>,
+    headers: HeaderMap,
 ) -> Result<StatusCode, (StatusCode, Json<serde_json::Value>)> {
     ctx.requires(Scope::Enroll).map_err(|s| {
         (s, Json(serde_json::json!({ "error": "the enroll scope is required to delete dispatchers" })))
     })?;
+    let refuse =
+        |status: StatusCode, msg: &str| (status, Json(serde_json::json!({ "error": msg })));
+    let credential = cctui_server_kernel::auth::bearer_or_cookie(&headers)
+        .map(|token| cctui_server_kernel::auth::sha256_hex(&token))
+        .ok_or_else(|| refuse(StatusCode::UNAUTHORIZED, "no credential presented"))?;
 
     let mut tx = state.pool().begin().await.map_err(|e| db_err(&e))?;
-    let res = sqlx::query(
-        "UPDATE dispatchers SET revoked_at = COALESCE(revoked_at, now()), deleted_at = now() \
+    let owner: Option<Uuid> = sqlx::query_scalar(
+        "SELECT user_id FROM dispatchers \
          WHERE id = $1 AND ($2::uuid IS NULL OR user_id = $2) AND deleted_at IS NULL",
     )
     .bind(id)
     .bind(ctx.owner_filter())
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| db_err(&e))?;
+    let Some(owner) = owner else {
+        return Err(refuse(StatusCode::NOT_FOUND, "dispatcher not found"));
+    };
+    let key_ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM auth_keys WHERE dispatcher_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|e| db_err(&e))?;
+    let Some((caller, keys)) = ManagedKey::lock_all(&mut tx, &ctx, &credential, owner, &key_ids)
+        .await
+        .map_err(|e| db_err(&e))?
+    else {
+        return Err(refuse(StatusCode::UNAUTHORIZED, "this key is no longer valid"));
+    };
+    // A dispatcher with no key rows stands for a permanent key holding the whole ceiling.
+    let keys = if keys.is_empty() {
+        let ceiling = cctui_server_kernel::store::acls::user_ceiling(&mut *tx, owner)
+            .await
+            .map_err(|e| db_err(&e))?;
+        vec![ManagedKey { id: Uuid::nil(), user_id: owner, scopes: ceiling, expires_at: None }]
+    } else {
+        keys
+    };
+    if !keys.iter().all(|key| may_manage(&caller, key)) {
+        return Err(refuse(
+            StatusCode::FORBIDDEN,
+            "this key cannot retire a dispatcher with more scopes than its own",
+        ));
+    }
+
+    let res = sqlx::query(
+        "UPDATE dispatchers SET revoked_at = COALESCE(revoked_at, now()), deleted_at = now() \
+         WHERE id = $1 AND deleted_at IS NULL",
+    )
+    .bind(id)
     .execute(&mut *tx)
     .await
     .map_err(|e| db_err(&e))?;
-
     if res.rows_affected() == 0 {
-        return Err((
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": "dispatcher not found" })),
-        ));
+        return Err(refuse(StatusCode::NOT_FOUND, "dispatcher not found"));
     }
-    let revoked = revoke_dispatcher_keys(&mut *tx, id).await.map_err(|e| db_err(&e))?;
+    cctui_server_kernel::key_authority::revoke_dispatcher_keys(&mut *tx, id)
+        .await
+        .map_err(|e| db_err(&e))?;
     tx.commit().await.map_err(|e| db_err(&e))?;
-    for hash in &revoked {
-        state.auth_config().purge(hash);
-    }
+    state.auth_config().purge_all();
 
     // Drop any live connection so the dispatcher can't keep operating under a
     // removed identity (it'll fail to re-auth on reconnect).
@@ -301,30 +325,10 @@ pub async fn delete_dispatcher<S: DispatchCore>(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Retire a dispatcher's `auth_keys` rows, returning their hashes so the caller
-/// can evict them from the positive-auth cache.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "revoke_dispatcher_keys", dispatcher_id = %dispatcher_id),
-)]
-async fn revoke_dispatcher_keys(
-    exec: impl sqlx::PgExecutor<'_>,
-    dispatcher_id: Uuid,
-) -> Result<Vec<String>, sqlx::Error> {
-    let rows: Vec<(String,)> = sqlx::query_as(
-        "UPDATE auth_keys SET revoked_at = now() \
-         WHERE dispatcher_id = $1 AND revoked_at IS NULL RETURNING key_hash",
-    )
-    .bind(dispatcher_id)
-    .fetch_all(exec)
-    .await?;
-    Ok(rows.into_iter().map(|(h,)| h).collect())
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Change, Scope, Uuid, parse_change, revoke_dispatcher_keys};
+    use super::{Change, Scope, Uuid, parse_change};
+    use cctui_server_kernel::key_authority::revoke_dispatcher_keys;
 
     #[test]
     fn an_absent_field_keeps_a_binding_and_a_blank_one_clears_it() {
@@ -388,10 +392,13 @@ mod tests {
                 kind: "dispatcher",
                 machine_id: None,
                 dispatcher_id: Some(dispatcher_id),
-                expires_at: None,
+                session_id: None,
                 passkey_id: None,
             },
-            std::iter::once(Scope::Dispatch),
+            cctui_server_kernel::key_authority::Grant::fixture(
+                std::iter::once(Scope::Dispatch),
+                None,
+            ),
         )
         .await
         .unwrap();

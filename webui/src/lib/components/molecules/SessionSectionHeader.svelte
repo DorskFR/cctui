@@ -1,8 +1,8 @@
 <script lang="ts">
 	import type { Snippet } from 'svelte';
-	import { Icon, IconButton, Menu, SectionHeader, Text, type IconName } from '@dorsk/tsumikit';
-	import type { MenuItem } from '@dorsk/tsumikit';
+	import { IconButton, SectionHeader } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
+	import SessionSortMenu from './SessionSortMenu.svelte';
 
 	type SortField = 'activity' | 'created' | 'name';
 	type SortDir = 'asc' | 'desc';
@@ -36,23 +36,6 @@
 		archiving?: boolean;
 	} = $props();
 
-	const FIELDS: SortField[] = ['activity', 'created', 'name'];
-	const fieldLabel = (f: SortField): string =>
-		f === 'created'
-			? m.settings_sort_created()
-			: f === 'name'
-				? m.settings_sort_name()
-				: m.settings_sort_activity();
-	const dirIcon = $derived<IconName>(sortDir === 'asc' ? 'arrow-up' : 'arrow-down');
-	const dirLabel = $derived(sortDir === 'asc' ? m.sessions_sort_asc() : m.sessions_sort_desc());
-	const sortItems = $derived<MenuItem[]>(
-		FIELDS.map((f) => ({
-			label: fieldLabel(f),
-			pressed: f === sort,
-			icon: f === sort ? dirIcon : undefined,
-			onselect: () => onsort(f)
-		}))
-	);
 	const eyeLabel = $derived(
 		hidden ? m.sessions_section_show({ section: label }) : m.sessions_section_hide({ section: label })
 	);
@@ -61,7 +44,7 @@
 	let el = $state<HTMLElement>();
 	let width = $state(Infinity);
 	let height = $state(0);
-	// Mirrors the `ssh` container query: a bare number once the row is tight.
+	// A narrow row drops the sort words and shows a bare count.
 	// In em, so the text-size control moves the step with the text; a size
 	// change shows up as a new height.
 	const tight = $derived.by(() => {
@@ -86,20 +69,7 @@
 </div>
 
 {#snippet headerActions()}
-	<Menu label={m.sessions_sort_menu_label()} items={sortItems} bare placement="bottom-end">
-		{#snippet trigger()}
-			<Text
-				data-journey="group-sort"
-				size="xs"
-				tone="faint"
-				style="white-space:nowrap; display:inline-flex; align-items:center; gap: var(--sp-1)"
-				><span class="sort-words">{m.sessions_sort_menu({ sort: fieldLabel(sort) })}</span><Icon
-					name={dirIcon}
-					label={dirLabel}
-				/></Text
-			>
-		{/snippet}
-	</Menu>
+	<SessionSortMenu {sort} {sortDir} {onsort} compact={tight} journey="group-sort" />
 	<IconButton
 		inline
 		data-journey="group-hide"
@@ -123,14 +93,3 @@
 		/>
 	{/if}
 {/snippet}
-
-<style>
-	.ssh {
-		container: ssh / inline-size;
-	}
-	@container ssh (max-width: 27.75em) {
-		.sort-words {
-			display: none;
-		}
-	}
-</style>

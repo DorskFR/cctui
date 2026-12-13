@@ -57,7 +57,7 @@ pub async fn key_grant(
 
 /// Add `scopes` to a key's grant in one round-trip. Idempotent.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "grant_key", key_id = %key_id))]
-pub async fn grant_key(
+pub(crate) async fn grant_key(
     exec: impl PgExecutor<'_>,
     key_id: Uuid,
     scopes: impl IntoIterator<Item = Scope>,

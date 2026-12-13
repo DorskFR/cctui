@@ -8,9 +8,12 @@ use uuid::Uuid;
 const KEY: &[u8] = &[42; 32];
 
 async fn seed_execution(pool: &PgPool) {
-    cctui_server_kernel::auth::AuthConfig::new(vec!["fixture-upgrade-admin".into()], pool.clone())
-        .seed_admin()
-        .await;
+    cctui_server_kernel::auth::AuthConfig::new(
+        vec!["cctui_u_fixture-upgrade-admin".into()],
+        pool.clone(),
+    )
+    .seed_admin()
+    .await;
     let uid: Uuid =
         sqlx::query_scalar("SELECT id FROM users LIMIT 1").fetch_one(pool).await.unwrap();
     let account = Uuid::new_v4();
@@ -66,7 +69,7 @@ async fn execution_data(pool: &PgPool) -> Value {
 async fn assert_credentials(pool: &PgPool) {
     assert!(
         cctui_server_kernel::auth::AuthConfig::new(vec![], pool.clone())
-            .validate("fixture-upgrade-admin")
+            .validate("cctui_u_fixture-upgrade-admin")
             .await
             .is_some()
     );
@@ -479,7 +482,7 @@ async fn an_adopted_legacy_schema_ends_without_the_search_text_column() {
             .fetch_all(&pool)
             .await
             .unwrap();
-            assert_eq!(versions.last(), Some(&42), "search={search}");
+            assert_eq!(versions.last(), Some(&52), "search={search}");
 
             let next: i64 = sqlx::query_scalar(
                 "INSERT INTO stream_events (session_id,event_type,payload) \

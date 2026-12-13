@@ -2,6 +2,7 @@ use cctui_proto::ws::{AgentEvent, ServerEvent};
 
 use super::action::{Action, HeartbeatUsage};
 use super::attention::AttentionAction;
+use super::conversation::ConversationAction;
 use super::diagnose::DiagnoseAction;
 use super::line::agent_event_to_line;
 use super::notifications::NotificationAction;
@@ -88,7 +89,14 @@ pub fn to_actions(event: ServerEvent) -> Vec<Action> {
         }
         // The socket lagged: the REST refresh is the TUI's whole-state resync,
         // so ask for one now rather than waiting for the poll.
-        ServerEvent::Resync { .. } => vec![Action::RefreshSessions],
+        ServerEvent::Resync { session_id } => {
+            let mut actions: Vec<Action> = session_id
+                .map(|session_id| Action::Conversation(ConversationAction::Resync { session_id }))
+                .into_iter()
+                .collect();
+            actions.push(Action::RefreshSessions);
+            actions
+        }
 
         ServerEvent::ArchiveManifest { .. } => waived("the TUI has no archive browser"),
         ServerEvent::ArchiveUploaded { .. } => waived("the TUI does not browse archives"),

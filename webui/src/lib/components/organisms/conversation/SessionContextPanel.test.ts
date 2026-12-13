@@ -65,4 +65,34 @@ describe('SessionContextPanel', () => {
 		expect(flags[0].closest('li')?.textContent).toContain('Notes');
 		expect(rows()[0]).toBe('House v3');
 	});
+
+	it('lists each entry with its source and says all-machines entries apply everywhere', () => {
+		items.data = undefined;
+		const sourced = (r: ReturnType<typeof ref>, source: string) =>
+			({ ...r, source }) as SessionContextResponse['rules'][number];
+		comp = mount(SessionContextPanel, {
+			target: document.body,
+			props: {
+				sessionId: 's1',
+				attached: {
+					rules: [
+						sourced(ref('r1', 'rule', 'Everywhere', 2), 'all_machines'),
+						sourced(ref('r2', 'rule', 'Pinned', 1), 'this_machine'),
+						ref('r3', 'rule', 'Deleted', 1)
+					],
+					memories: [sourced(ref('m1', 'memory', 'Notes', 1), 'attached')]
+				},
+				canAttach: false
+			}
+		});
+		expect(rows()).toEqual([
+			'Everywhere v2 all machines',
+			'Pinned v1 this machine',
+			'Deleted v1',
+			'Notes v1 attached'
+		]);
+		expect(document.querySelector('[data-part="all-machines-note"]')?.textContent).toContain(
+			'apply to every session'
+		);
+	});
 });

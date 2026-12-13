@@ -8,16 +8,16 @@ const api = vi.hoisted(() => ({
 	accountPools: vi.fn(),
 	allMachines: vi.fn(),
 	machines: vi.fn(),
+	machineResources: vi.fn(),
 	dispatchers: vi.fn(),
 	sessions: vi.fn()
 }));
 vi.mock('#lib/queries/endpoints.ts', () => ({ endpoints: api }));
 
 const machine = (over: Record<string, unknown> = {}) => ({
-	id: 'm1',
-	kind: 'persistent',
+	machine_id: 'm1',
+	name: 'm1',
 	liveness: 'online',
-	revoked_at: null,
 	...over
 });
 const session = (over: Record<string, unknown> = {}) => ({
@@ -36,6 +36,7 @@ beforeEach(() => {
 	api.accountPools.mockResolvedValue([]);
 	api.allMachines.mockResolvedValue([]);
 	api.machines.mockResolvedValue([]);
+	api.machineResources.mockResolvedValue([]);
 	api.dispatchers.mockResolvedValue([]);
 	api.sessions.mockResolvedValue({ sessions: [] });
 	probes = createProbes(new QueryClient({ defaultOptions: { queries: { retry: false } } }));
@@ -53,23 +54,20 @@ describe('probes', () => {
 		expect(await probes['sessions.live']()).toBe(false);
 	});
 
-	it('reads the fleet-wide machine list as admin', async () => {
-		api.allMachines.mockResolvedValue([machine(), machine({ id: 'm2', liveness: 'offline' })]);
+	it('machines_probe_uses_a_route_non_admins_can_read', async () => {
+		api.me.mockResolvedValue({ role: 'user', user_id: 'u2', user_name: 'bob' });
+		api.machineResources.mockResolvedValue([machine({ liveness: 'stale' }), machine({ machine_id: 'm2' })]);
 		expect(await probes['machines.online']()).toBe(true);
 		expect(await probes['machines.enrolled']()).toBe(2);
 		expect(api.machines).not.toHaveBeenCalled();
+		expect(api.allMachines).not.toHaveBeenCalled();
 	});
 
-	it('reads only the caller machines otherwise', async () => {
-		api.me.mockResolvedValue({ role: 'user', user_id: 'u2', user_name: 'bob' });
-		api.machines.mockResolvedValue([
-			machine({ liveness: 'stale' }),
-			machine({ id: 'e', kind: 'ephemeral', liveness: 'offline' }),
-			machine({ id: 'r', revoked_at: 'x' })
-		]);
+	it('reads the same caller-scoped list as admin', async () => {
+		api.machineResources.mockResolvedValue([machine({ liveness: 'offline' })]);
 		expect(await probes['machines.online']()).toBe(false);
 		expect(await probes['machines.enrolled']()).toBe(1);
-		expect(api.machines).toHaveBeenCalledWith('u2');
+		expect(api.machines).not.toHaveBeenCalled();
 		expect(api.allMachines).not.toHaveBeenCalled();
 	});
 

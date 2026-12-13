@@ -4,11 +4,16 @@ import { qk } from "./keys";
 import { setUsageProbes } from "#lib/usageProbes.svelte.ts";
 import { setHarnesses } from "#lib/harnesses.svelte.ts";
 import { hasFeature, setCapabilities } from "#lib/features.svelte.ts";
+import { setMyScopes } from "#lib/components/organisms/access/myScopes.svelte.ts";
 
 export const useMe = () =>
   createQuery(() => ({
     queryKey: qk.me,
-    queryFn: endpoints.me,
+    queryFn: async () => {
+      const me = await endpoints.me();
+      setMyScopes(me.scopes);
+      return me;
+    },
     staleTime: 5 * 60_000,
   }));
 

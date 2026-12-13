@@ -13,7 +13,8 @@
 	let passkeys = $state<PasskeyConfig | null>(null);
 	const signIn = new PasskeySignIn({
 		challenge: () => auth.passkeyChallenge(),
-		answer: (challenge, opts) => auth.answerPasskeyChallenge(challenge, opts)
+		answer: (challenge, opts) => auth.answerPasskeyChallenge(challenge, opts),
+		finish: (challenge, credential) => auth.finishPasskey(challenge, credential)
 	});
 
 	const offerPasskey = $derived(!!passkeys?.available && passkeys.enrolled);
@@ -32,7 +33,7 @@
 			const mode = autoPrompt(cfg.auto_prompt, active, await autofillSupported());
 			if (cancelled) return;
 			if (mode === 'modal') await signInWithPasskey(false);
-			else if (mode === 'conditional') void signIn.conditional();
+			else if (mode === 'conditional') signIn.autofill();
 		})();
 		return () => {
 			cancelled = true;

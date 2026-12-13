@@ -57,6 +57,9 @@
 </Stack>
 
 <style>
+	* {
+		touch-action: pan-y;
+	}
 	.where {
 		display: inline-flex;
 		min-width: 0;

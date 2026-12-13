@@ -47,7 +47,7 @@ impl AwsCredentials {
 impl fmt::Debug for AwsCredentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AwsCredentials")
-            .field("key_id", &self.key_id)
+            .field("key_id", &"<redacted>")
             .field("expiry", &self.expiry)
             .finish_non_exhaustive()
     }
@@ -642,5 +642,6 @@ mod tests {
         let shown = format!("{c:?}");
         assert!(!shown.contains("hunter2"), "{shown}");
         assert!(!shown.contains("tok-secret"), "{shown}");
+        assert!(!shown.contains("AKID"), "{shown}");
     }
 }

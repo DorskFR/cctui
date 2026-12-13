@@ -15,8 +15,12 @@
 //!     `pool_eligible` takes the account out of every election immediately,
 //!     the owner's own pools included.
 
+use cctui_server_kernel::events::Actor;
+use serde_json::json;
 use sqlx::PgExecutor;
 use uuid::Uuid;
+
+use crate::store::account_audit;
 
 pub use cctui_proto::api::account_pools::{AccountPool, AccountPoolMember, SessionRebind};
 
@@ -104,68 +108,157 @@ pub async fn members(
     .await
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "create", user_id = %user_id))]
+/// A pool to create, with its members in election order.
+pub struct NewPool<'a> {
+    pub user_id: Uuid,
+    pub name: &'a str,
+    pub strategy: &'a str,
+    pub failover: bool,
+    pub members: &'a [Uuid],
+}
+
+/// A patch to a pool. Every field is optional; `None` leaves it as stored.
+/// `members` replaces the membership wholesale, in the given order.
+#[derive(Default)]
+pub struct PoolPatch<'a> {
+    pub name: Option<&'a str>,
+    pub strategy: Option<&'a str>,
+    pub failover: Option<bool>,
+    pub members: Option<&'a [Uuid]>,
+}
+
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "create", user_id = %new.user_id))]
 pub async fn create(
-    exec: impl PgExecutor<'_>,
-    user_id: Uuid,
-    name: &str,
-    strategy: &str,
-    failover: bool,
+    pool: &sqlx::PgPool,
+    actor: &Actor,
+    new: NewPool<'_>,
 ) -> Result<AccountPool, sqlx::Error> {
-    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+    let mut tx = pool.begin().await?;
+    let created: AccountPool = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "INSERT INTO account_pools (user_id, name, strategy, failover) \
          VALUES ($1, $2, $3, $4) RETURNING {COLS}"
     )))
-    .bind(user_id)
-    .bind(name)
-    .bind(strategy)
-    .bind(failover)
-    .fetch_one(exec)
-    .await
+    .bind(new.user_id)
+    .bind(new.name)
+    .bind(new.strategy)
+    .bind(new.failover)
+    .fetch_one(&mut *tx)
+    .await?;
+    set_members(&mut tx, created.id, new.members).await?;
+    let to = snapshot(&mut tx, &created).await?;
+    let detail = json!({ "pool_id": created.id, "from": null, "to": to });
+    account_audit::record(
+        pool,
+        &mut tx,
+        account_audit::POOL_CREATED,
+        actor,
+        created.user_id,
+        detail,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(created)
 }
 
-/// Patch a pool. Every field is optional; `None` leaves it as stored.
+/// Patch a pool and record the change. `None` when `owner` has no such pool.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "update", pool_id = %id))]
 pub async fn update(
-    exec: impl PgExecutor<'_>,
+    pool: &sqlx::PgPool,
+    actor: &Actor,
     id: Uuid,
     owner: Option<Uuid>,
-    name: Option<&str>,
-    strategy: Option<&str>,
-    failover: Option<bool>,
+    patch: PoolPatch<'_>,
 ) -> Result<Option<AccountPool>, sqlx::Error> {
-    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+    let mut tx = pool.begin().await?;
+    let Some(before) = locked(&mut tx, id, owner).await? else {
+        return Ok(None);
+    };
+    let from = snapshot(&mut tx, &before).await?;
+    if let Some(members) = patch.members {
+        set_members(&mut tx, id, members).await?;
+    }
+    let after: AccountPool = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "UPDATE account_pools SET \
-             name     = COALESCE($3, name), \
-             strategy = COALESCE($4, strategy), \
-             failover = COALESCE($5, failover), \
+             name     = COALESCE($2, name), \
+             strategy = COALESCE($3, strategy), \
+             failover = COALESCE($4, failover), \
              updated_at = now() \
-          WHERE id = $1 AND ($2::uuid IS NULL OR user_id = $2) \
+          WHERE id = $1 \
           RETURNING {COLS}"
     )))
     .bind(id)
-    .bind(owner)
-    .bind(name)
-    .bind(strategy)
-    .bind(failover)
-    .fetch_optional(exec)
-    .await
+    .bind(patch.name)
+    .bind(patch.strategy)
+    .bind(patch.failover)
+    .fetch_one(&mut *tx)
+    .await?;
+    let to = snapshot(&mut tx, &after).await?;
+    let detail = json!({ "pool_id": id, "from": from, "to": to });
+    account_audit::record(pool, &mut tx, account_audit::POOL_UPDATED, actor, after.user_id, detail)
+        .await?;
+    tx.commit().await?;
+    Ok(Some(after))
 }
 
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "delete", pool_id = %id))]
 pub async fn delete(
-    exec: impl PgExecutor<'_>,
+    pool: &sqlx::PgPool,
+    actor: &Actor,
     id: Uuid,
     owner: Option<Uuid>,
 ) -> Result<bool, sqlx::Error> {
-    let res = sqlx::query(
-        "DELETE FROM account_pools WHERE id = $1 AND ($2::uuid IS NULL OR user_id = $2)",
+    let mut tx = pool.begin().await?;
+    let Some(before) = locked(&mut tx, id, owner).await? else {
+        return Ok(false);
+    };
+    let from = snapshot(&mut tx, &before).await?;
+    sqlx::query("DELETE FROM account_pools WHERE id = $1").bind(id).execute(&mut *tx).await?;
+    let detail = json!({ "pool_id": id, "from": from, "to": null });
+    account_audit::record(
+        pool,
+        &mut tx,
+        account_audit::POOL_DELETED,
+        actor,
+        before.user_id,
+        detail,
     )
+    .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+async fn locked(
+    tx: &mut sqlx::PgConnection,
+    id: Uuid,
+    owner: Option<Uuid>,
+) -> Result<Option<AccountPool>, sqlx::Error> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLS} FROM account_pools \
+          WHERE id = $1 AND ($2::uuid IS NULL OR user_id = $2) FOR UPDATE"
+    )))
     .bind(id)
     .bind(owner)
-    .execute(exec)
+    .fetch_optional(tx)
+    .await
+}
+
+/// The audited state of a pool: its settings and its members in election order.
+async fn snapshot(
+    tx: &mut sqlx::PgConnection,
+    pool: &AccountPool,
+) -> Result<serde_json::Value, sqlx::Error> {
+    let members: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT account_id FROM account_pool_members WHERE pool_id = $1 ORDER BY position",
+    )
+    .bind(pool.id)
+    .fetch_all(tx)
     .await?;
-    Ok(res.rows_affected() > 0)
+    Ok(json!({
+        "name": pool.name,
+        "strategy": pool.strategy,
+        "failover": pool.failover,
+        "members": members,
+    }))
 }
 
 /// Replace the membership of `pool_id` with `account_ids`, in the given order.
@@ -173,13 +266,11 @@ pub async fn delete(
 /// Whole-list replacement rather than add/remove endpoints: order is part of
 /// the meaning under the `ordered` strategy, and a caller reordering members
 /// would otherwise have to guess how two concurrent edits interleave.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "set_members", pool_id = %pool_id))]
-pub async fn set_members(
-    pool: &sqlx::PgPool,
+async fn set_members(
+    tx: &mut sqlx::PgConnection,
     pool_id: Uuid,
     account_ids: &[Uuid],
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
     sqlx::query("DELETE FROM account_pool_members WHERE pool_id = $1")
         .bind(pool_id)
         .execute(&mut *tx)
@@ -195,7 +286,7 @@ pub async fn set_members(
         .execute(&mut *tx)
         .await?;
     }
-    tx.commit().await
+    Ok(())
 }
 
 /// One member a launch or a failover may actually bind right now.
@@ -256,9 +347,7 @@ pub async fn usable_members(
     .await
 }
 
-/// Append a rebind to the session's history. Best-effort by contract: the
-/// caller has already moved the session, and losing the audit row must not
-/// turn a successful failover into a failure.
+/// Append a rebind to the session's history.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "record_rebind", session_id = %session_id, pool_id = ?pool_id))]
 pub async fn record_rebind(
     exec: impl PgExecutor<'_>,

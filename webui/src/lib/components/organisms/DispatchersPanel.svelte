@@ -10,11 +10,12 @@
 	} from '#lib/queries/index.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { copyText } from '#lib/clipboard.ts';
-	import { Badge, Button, ConfirmModal, DataTable, Field, Heading, Input, Modal, Select, Text, Timestamp } from '@dorsk/tsumikit';
-	import type { Column } from '@dorsk/tsumikit';
-	import { livenessLabel, livenessTone } from '#lib/dispatchers.logic.ts';
+	import { Badge, Button, Callout, ConfirmModal, DataTable, Field, Heading, Input, Modal, Select, Text } from '@dorsk/tsumikit';
+	import { STACK_BELOW, dispatcherColumns, formatExpiry, keyExpiry, relativeLabel, livenessLabel, livenessTone } from '#lib/dispatchers.logic.ts';
 	import InlineCode, { SLOT } from '#lib/components/atoms/InlineCode.svelte';
 	import { m } from '#lib/paraglide/messages.js';
+	import { getLocale } from '#lib/paraglide/runtime.js';
+	import { now as clockNow } from '#lib/clock.svelte.ts';
 
 	type Ask = { title: string; message?: string; label: string; run: () => void };
 	let ask = $state<Ask | null>(null);
@@ -51,6 +52,8 @@
 	// safe. One control, because the two bindings are mutually exclusive.
 	let binding = $state('');
 
+	const expiryText = (at: string) => formatExpiry(at, getLocale());
+
 	const bindingOf = (d: UserDispatcher) =>
 		d.default_account
 			? `acct\0${d.default_account}\0`
@@ -69,6 +72,7 @@
 
 	// One-shot key reveal after enroll — the server never echoes it again.
 	let newKey = $state<string | null>(null);
+	let newKeyExpiresAt = $state<string | null>(null);
 
 	function resetForm() {
 		name = '';
@@ -110,9 +114,9 @@
 					...(kindTag === 'acct' ? { account: first, provider } : {}),
 					...(kindTag === 'pool' ? { pool: first } : {}),
 				});
-				toasts.ok(m.dispatch_toast_enrolled());
 				close();
 				newKey = r.dispatcher_key;
+				newKeyExpiresAt = r.expires_at;
 			}
 		} catch (e) {
 			toasts.error(errMessage(e));
@@ -134,47 +138,58 @@
 
 	const rows = $derived([...(dispatchers.data ?? [])]);
 
-	const cols: Column<UserDispatcher>[] = [
-		{ key: 'name', label: m.dispatch_col_name() },
-		{ key: 'kind', label: m.dispatch_col_type(), width: '8rem' },
-		{ key: 'status', label: m.dispatch_col_status(), width: '8rem' },
-		{ key: 'key', label: m.dispatch_col_key(), hideBelow: 'md', truncate: true },
-		{ key: 'seen', label: m.dispatch_col_last_seen(), width: '9rem', hideBelow: 'md' }
-	];
+	const cols = dispatcherColumns();
 </script>
 
 {#snippet colName(d: UserDispatcher)}
-	<Text weight="semibold">{d.name}</Text>
+	<span class="title-row">
+		<span class="name" title={d.name}><Text weight="semibold">{d.name}</Text></span>
+		<span class="acts">
+			<Button size="sm" variant="ghost" onclick={() => openRename(d)}>{m.dispatch_rename()}</Button>
+			<Button size="sm" variant="ghost" tone="danger" onclick={() => remove(d)}>{m.common_remove()}</Button>
+		</span>
+	</span>
 {/snippet}
 {#snippet colKind(d: UserDispatcher)}
-	<Badge>{d.kind}</Badge>
+	<span class="cell"><Badge>{d.kind}</Badge></span>
 {/snippet}
 {#snippet colStatus(d: UserDispatcher)}
-	<Badge tone={livenessTone(d)}>{livenessLabel(d)}</Badge>
+	{@const expired = keyExpiry(d.key_expires_at, clockNow(30_000)).state === 'expired'}
+	<span class="cell"><Badge tone={livenessTone(d, expired)}>{livenessLabel(d, expired)}</Badge></span>
 {/snippet}
 {#snippet colKey(d: UserDispatcher)}
-	<Text tone="faint" truncate>{d.key_preview ?? '—'}</Text>
+	<span class="key">{d.key_preview ?? '—'}</span>
+{/snippet}
+{#snippet colExpires(d: UserDispatcher)}
+	{@const expiry = keyExpiry(d.key_expires_at, clockNow(30_000))}
+	<span class="cell">
+		{#if expiry.state === 'never'}
+			<Text tone="faint">{m.dispatch_key_never()}</Text>
+		{:else if expiry.state === 'unknown'}
+			<Text tone="faint">{m.dispatch_key_unknown()}</Text>
+		{:else if expiry.state === 'expired'}
+			<Badge tone="danger">{m.dispatch_key_expired()}</Badge>
+		{:else}
+			<Badge tone="warn">{@render ago(expiry.at)}</Badge>
+		{/if}
+	</span>
+{/snippet}
+{#snippet ago(at: string, pastOnly = false)}
+	<time datetime={at} title={expiryText(at)}>{relativeLabel(at, clockNow(30_000), getLocale(), { pastOnly })}</time>
 {/snippet}
 {#snippet colSeen(d: UserDispatcher)}
-	<Text tone="faint"><Timestamp value={d.last_seen_at} mode="relative" tone="inherit" /></Text>
-{/snippet}
-{#snippet colActions(d: UserDispatcher)}
-	<div class="row acts">
-		<Button onclick={() => openRename(d)}>{m.dispatch_rename()}</Button>
-		<Button variant="danger" onclick={() => remove(d)}>{m.common_remove()}</Button>
-	</div>
+	<span class="cell"><Text tone="faint">{@render ago(d.last_seen_at, true)}</Text></span>
 {/snippet}
 
-<div class="bar row">
-	{#if heading}<Heading level={1}>{m.dispatch_heading()}</Heading>{/if}
-	<div class="spacer"></div>
-	<Button control variant="primary" onclick={openEnroll}>{m.dispatch_enroll_button()}</Button>
-</div>
+{#if heading}<div class="bar"><Heading level={1}>{m.dispatch_heading()}</Heading></div>{/if}
 
 <div class="intro">
-	<Text as="p" tone="muted" size="sm">
-		<InlineCode text={m.dispatch_intro({ command: SLOT })} code="/dispatch" />
-	</Text>
+	<div class="intro-text">
+		<Text as="p" tone="muted" size="sm">
+			<InlineCode text={m.dispatch_intro({ command: SLOT })} code="/dispatch" />
+		</Text>
+	</div>
+	<Button control variant="primary" onclick={openEnroll}>{m.dispatch_enroll_button()}</Button>
 </div>
 
 <DataTable
@@ -182,12 +197,12 @@
 	rows={rows}
 	rowKey={(d) => d.id}
 	layout="fixed"
+	responsive="stack"
+	stackBelow={STACK_BELOW}
 	loading={dispatchers.isLoading}
 	loadingLabel={m.common_loading()}
 	empty={m.dispatch_empty()}
-	rowActions={colActions}
-	rowActionsLabel={m.dispatch_col_actions()}
-	cellSnippets={{ name: colName, kind: colKind, status: colStatus, key: colKey, seen: colSeen }}
+	cellSnippets={{ name: colName, kind: colKind, status: colStatus, key: colKey, expires: colExpires, seen: colSeen }}
 />
 
 {#if editing !== undefined}
@@ -208,6 +223,7 @@
 					<Text as="p" tone="muted" size="sm">
 						{m.dispatch_enroll_hint()}
 					</Text>
+					<Text as="p" tone="muted" size="sm">{m.dispatch_lifetime_never()}</Text>
 				{/if}
 				<Field label={m.dispatch_field_default_binding()}>
 					<Select bind:value={binding}>
@@ -243,6 +259,11 @@
 					{m.dispatch_key_reveal_hint()}
 				</Text>
 				<div class="keybox"><code>{newKey}</code></div>
+				{#if newKeyExpiresAt}
+					<Callout tone="warn" title={m.dispatch_key_expiring_title({ at: expiryText(newKeyExpiresAt) })} />
+				{:else}
+					<Text as="p" tone="muted" size="sm">{m.dispatch_key_never_expires()}</Text>
+				{/if}
 			</div>
 		{/snippet}
 		{#snippet footer()}
@@ -270,10 +291,43 @@
 		margin-bottom: var(--sp-2);
 	}
 	.intro {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: flex-start;
+		gap: var(--sp-3) var(--sp-4);
 		margin-bottom: var(--sp-4);
 	}
+	.intro-text {
+		flex: 1 1 20rem;
+		min-width: 0;
+	}
+	.cell {
+		font-family: var(--font-sans);
+	}
+	/* Rename and Remove live in the name's cell: always visible, and on a card
+	   they keep the title row while the name truncates. */
+	.title-row {
+		display: flex;
+		align-items: center;
+		gap: var(--sp-2);
+		min-width: 0;
+	}
+	.name {
+		flex: 1 1 0;
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
 	.acts {
+		display: flex;
+		flex: none;
 		gap: var(--sp-1);
+	}
+	.key {
+		font-family: var(--font-mono);
+		font-size: var(--fs-sm);
+		color: var(--text-faint);
 	}
 	.editor-body {
 		display: flex;

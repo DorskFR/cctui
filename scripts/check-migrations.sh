@@ -26,6 +26,14 @@ for path in "$root"/migrations/*; do
   fi
 done
 
+# Statements an older server still running may fail on once applied. Each
+# match needs an explicit verdict in the stream's COMPAT list.
+uncommented() { sed -e 's/--.*$//' -e "s/'[^']*'/''/g" "$1"; }
+risky() {
+  uncommented "$1" | grep -niE '\bdrop\b|\brename\b|set[[:space:]]+not[[:space:]]+null|alter[[:space:]]+column[^;]*[[:space:]]type\b' ||
+    uncommented "$1" | grep -niE 'add[[:space:]]+column.*not[[:space:]]+null' | grep -viE '\bdefault\b'
+}
+
 # One stream per directory: crates/<c>/schema/ is registered in src/schema.rs,
 # crates/<c>/schema/<stream>/ in src/schema/<stream>.rs. Each registration file
 # holds exactly its own stream's `version:` entries.
@@ -43,7 +51,7 @@ check_stream() {
 
   unset seen
   declare -A seen=()
-  local path name version count
+  local path name version count first
   for path in "${files[@]}"; do
     name="${path##*/}"
     if [[ ! "$name" =~ ^([0-9]{4})_[a-z0-9_]+\.sql$ ]]; then
@@ -55,6 +63,10 @@ check_stream() {
       fail "$schema_rel: version $version is used by both ${seen[$version]} and $name"
     else
       seen[$version]="$name"
+    fi
+    if [ "$version" -gt 1 ] && first="$(risky "$path" | head -n1)" && [ -n "$first" ] &&
+      ! grep -qE "\($version, *Compat::(Breaking|Additive)\)" "$src"; then
+      fail "$schema_rel/$name: drops, renames or tightens (line ${first%%:*}: $(sed -E 's/^[0-9]+:[[:space:]]*//' <<<"$first")); declare ($version, Compat::Breaking) in the COMPAT list of $rel/$src_rel if an older server still running fails once it is applied, else ($version, Compat::Additive)"
     fi
     count="$(grep -cF "include_str!(\"$include$name\")" "$src" || true)"
     if [ "$count" -eq 0 ]; then
@@ -70,6 +82,11 @@ check_stream() {
   done
   for ((version = 1; version <= max; version++)); do
     [ -n "${seen[$version]:-}" ] || fail "$schema_rel: version $version is missing"
+  done
+
+  local declared
+  for declared in $(grep -oE "\([0-9]+, *Compat::" "$src" | grep -oE '[0-9]+' || true); do
+    [ -n "${seen[$declared]:-}" ] || fail "$rel/$src_rel: COMPAT declares version $declared, which has no migration"
   done
 
   local on_disk registered

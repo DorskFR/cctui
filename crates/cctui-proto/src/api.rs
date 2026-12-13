@@ -12,6 +12,7 @@ pub mod cctuiverse;
 pub mod context;
 pub mod device_auth;
 pub mod dispatchers;
+pub mod enroll;
 pub mod events;
 pub mod followup;
 pub mod gateway;

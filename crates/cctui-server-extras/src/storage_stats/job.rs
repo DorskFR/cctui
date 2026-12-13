@@ -79,7 +79,8 @@ impl Walk {
             if cursor >= ceiling {
                 continue;
             }
-            let (next, step, updated) = self.batch(&mut tx, rule, cursor, ceiling, cutoff).await?;
+            let (next, step, unindexed) =
+                self.batch(&mut tx, rule, cursor, ceiling, cutoff).await?;
             save(&mut tx, &self.name, rule, next, &step).await?;
             tx.commit().await?;
             if step.trimmed + step.dropped > 0 {
@@ -93,7 +94,7 @@ impl Walk {
                     "storage lifecycle batch"
                 );
             }
-            reindex(pool, search, &updated).await;
+            reindex(pool, search, &unindexed).await;
             return Ok(Step { more: true, ..step });
         }
         finish(&mut tx, &self.name).await?;
@@ -101,6 +102,7 @@ impl Walk {
         Ok(Step::default())
     }
 
+    /// Also returns the rewritten events whose search chunks it deleted.
     #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "batch", rule = ?rule, cursor = cursor, ceiling = ceiling))]
     async fn batch(
         &self,
@@ -156,7 +158,14 @@ impl Walk {
             Rule::Drop { .. } => step.dropped = changed,
         }
         step.freed = (before - after).max(0);
-        Ok((end, step, updated))
+        let unindexed = sqlx::query_scalar(
+            "WITH gone AS (DELETE FROM search_chunks WHERE event_id = ANY($1) RETURNING event_id) \
+             SELECT DISTINCT event_id FROM gone",
+        )
+        .bind(&updated)
+        .fetch_all(&mut *conn)
+        .await?;
+        Ok((end, step, unindexed))
     }
 }
 
@@ -312,23 +321,15 @@ async fn note_error(pool: &PgPool, name: &str, err: &sqlx::Error) {
     }
 }
 
-/// With search off `search_chunks` stays empty, so only indexed events are rebuilt.
+/// Best effort: the old chunks are already gone, so a failure only leaves the
+/// events unindexed.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "reindex", count = ids.len()))]
 async fn reindex(pool: &PgPool, search: &impl SearchReindex, ids: &[i64]) {
     if ids.is_empty() {
         return;
     }
-    let rebuilt = async {
-        let chunked: Vec<i64> = sqlx::query_scalar(
-            "SELECT DISTINCT event_id FROM search_chunks WHERE event_id = ANY($1)",
-        )
-        .bind(ids)
-        .fetch_all(pool)
-        .await?;
-        search.reindex_search(pool, &chunked).await
-    };
-    if let Err(err) = rebuilt.await {
-        tracing::warn!(%err, "storage lifecycle left stale search chunks");
+    if let Err(err) = search.reindex_search(pool, ids).await {
+        tracing::warn!(%err, "storage lifecycle left rewritten events unindexed");
     }
 }
 

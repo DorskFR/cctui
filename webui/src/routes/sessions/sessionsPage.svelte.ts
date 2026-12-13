@@ -50,6 +50,8 @@ import {
   matchCountLabel,
   type SearchPageParam,
   nextSort,
+  sectionSort,
+  withSectionSort,
   archivedDescendantsOf,
   mergeParentStubs,
   inEnabledSections,
@@ -63,9 +65,12 @@ import {
   spawnRequestFromSlot,
   type Section,
   type SessionSort,
+  type SessionSortState,
   type Dimension,
 } from "./sessions.logic";
 import { stableTileOrder } from "#lib/tiles.ts";
+
+export const TILES_SORT_KEY = "view:tiles";
 import { sessionsView, type ViewMode } from "#lib/sessionsView.svelte.ts";
 import { SessionsListController } from "./SessionsListController.svelte";
 import { ArchiveConfirm } from "./archiveConfirm.svelte";
@@ -261,8 +266,9 @@ export class SessionsPage {
       pinnedArchivedKids: () => this.pinnedArchivedKids,
       sections: () => this.sections,
       groupBy: () => this.groupBy,
-      sort: () => d.settings.state.sessionList.sort,
-      sortDir: () => d.settings.state.sessionList.sortDir,
+      sort: () => this.tileSort.sort,
+      sortDir: () => this.tileSort.sortDir,
+      sectionSort: (key) => this.sortOf(key),
       matchesLabel: this.matchesLabelFilter,
       matchesClient: this.matchesClient,
       renderedOrder: d.renderedOrder,
@@ -276,7 +282,7 @@ export class SessionsPage {
     });
     // Tiles reflow on add/remove only; picking another sort re-seeds them.
     $effect(() => {
-      const key = `${this.sortState.sort}:${this.sortState.sortDir}`;
+      const key = `${this.tileSort.sort}:${this.tileSort.sortDir}`;
       const ids = this.tiles ? this.list.tileRows.map((r) => r.id) : [];
       const prev = untrack(() =>
         key === this.#tileSortKey ? this.tileOrder : [],
@@ -462,8 +468,24 @@ export class SessionsPage {
   );
 
   accentOf = (s: SessionListItem) => colorHueOf(s, this.colorBy);
-  selectSort = (sort: SessionSort) =>
+  sortOf = (key: string): SessionSortState =>
+    sectionSort(
+      this.#d.settings.state.sessionList.sectionSorts,
+      key,
+      this.sortState,
+    );
+  tileSort = $derived.by(() => this.sortOf(TILES_SORT_KEY));
+  selectTileSort = (sort: SessionSort) => this.selectSort(TILES_SORT_KEY, sort);
+  selectDefaultSort = (sort: SessionSort) =>
     this.#d.settings.setSessionList(nextSort(this.sortState, sort));
+  selectSort = (key: string, sort: SessionSort) =>
+    this.#d.settings.setSessionList({
+      sectionSorts: withSectionSort(
+        this.#d.settings.state.sessionList.sectionSorts,
+        key,
+        nextSort(this.sortOf(key), sort),
+      ),
+    });
   setColorBy = (v: Dimension) =>
     this.#d.settings.setSessionList({ colorBy: v === "status" ? "none" : v });
   toggleSection = (key: string) => {

@@ -253,6 +253,7 @@ async fn a_service_user_reads_only_its_own_sessions() {
         ]
         .into_iter()
         .collect(),
+        expires_at: None,
     };
     assert_eq!(
         cctui_server_kernel::authz::authorize_session_read(&ctx, &sids[0].0, &pool).await,
@@ -278,11 +279,8 @@ fn ctx(uid: uuid::Uuid, scopes: &[cctui_server_kernel::auth::Scope]) -> AuthCont
         key_id: uid,
         machine_id: None,
         scopes: scopes.iter().copied().collect(),
+        expires_at: None,
     }
-}
-
-fn dispatcher_ctx(uid: uuid::Uuid) -> AuthContext {
-    ctx(uid, &[Scope::Read, Scope::Dispatch])
 }
 
 /// Accepts every dispatch and records the identity each payload carried.
@@ -323,9 +321,11 @@ async fn dispatch_as(
     identity: &str,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let req = req(dispatcher, serde_json::json!({"prompt": "go", "identity": identity}));
+    let (ctx, headers) = super::dispatching_key(&state.pool, uid).await;
     cctui_server_dispatch::routes::dispatch::dispatch(
         State(state.clone()),
-        Extension(dispatcher_ctx(uid)),
+        Extension(ctx),
+        headers,
         Json(req),
     )
     .await

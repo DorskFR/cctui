@@ -53,7 +53,7 @@ impl Codex {
 
     #[must_use]
     pub fn current() -> Self {
-        Self { exe: std::env::current_exe().ok().map(|p| p.to_string_lossy().into_owned()) }
+        Self { exe: super::daemon_exe() }
     }
 }
 
@@ -166,6 +166,51 @@ mod tests {
 
     fn sink() -> Codex {
         Codex { exe: Some("/opt/cctui daemon".into()) }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn codex_hooks_survive_a_daemon_swap() {
+        use std::process::Command;
+        use std::{env, fs};
+
+        // Use a private link to the test binary. Never replace the Cargo artifact.
+        const CHILD: &str = "CCTUI_TEST_HOOK_SWAP_DIR";
+        let exe = env::current_exe().unwrap();
+        if let Some(dir) = env::var_os(CHILD) {
+            let dir = std::path::PathBuf::from(dir);
+            assert_eq!(exe, dir.join("cctui-daemon"));
+            let installed = crate::selfupdate::install_path().unwrap();
+            assert_eq!(installed, exe);
+            fs::rename(dir.join("replacement"), &exe).unwrap();
+            assert_ne!(env::current_exe().unwrap(), installed);
+            let policy =
+                HookPolicy { rules: vec![cctui_proto::hook_policy::no_direct_harness_rule()] };
+            let mut config = json!({});
+            Codex::current().apply(&policy, &mut config).unwrap();
+            let prefix = shell_quote(&installed.to_string_lossy());
+            let hooks = config["hooks"]["PreToolUse"].as_array().unwrap();
+            assert_eq!(hooks.len(), 2);
+            let relay = crate::adapters::agent_mcp::AgentMcp::for_session("test").unwrap();
+            assert_eq!(relay.acp_server()["command"], installed.to_str().unwrap());
+            for group in hooks {
+                let cmd = group["hooks"][0]["command"].as_str().unwrap();
+                assert!(cmd.starts_with(&prefix), "{cmd}");
+            }
+            return;
+        }
+
+        let dir = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
+        let link = dir.path().join("cctui-daemon");
+        fs::hard_link(&exe, &link).unwrap();
+        fs::write(dir.path().join("replacement"), b"new").unwrap();
+        let status = Command::new(link)
+            .arg("codex_hooks_survive_a_daemon_swap")
+            .env(CHILD, dir.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(fs::read(dir.path().join("cctui-daemon")).unwrap(), b"new");
     }
 
     #[test]

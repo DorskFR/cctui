@@ -8,7 +8,7 @@ use uuid::Uuid;
 use crate::auth::{AuthContext, Scope};
 use crate::bus::Bus;
 use crate::context::SessionsContext;
-use crate::inbox::claim::BatchEvent;
+use crate::inbox::claim::{BatchEvent, Held};
 use crate::inbox::deliver::Outcome;
 use crate::store::sessions::SessionRowStatus;
 
@@ -57,7 +57,8 @@ pub(crate) fn scheduled_ctx(owner: Uuid) -> AuthContext {
         user_id: owner,
         key_id: Uuid::nil(),
         machine_id: None,
-        scopes: [Scope::Read, Scope::Dispatch].into_iter().collect(),
+        scopes: [Scope::Read, Scope::Spawn, Scope::Dispatch].into_iter().collect(),
+        expires_at: None,
     }
 }
 
@@ -166,14 +167,14 @@ pub async fn launch<S: SessionsContext>(
     draft_id: &str,
     events: &[BatchEvent],
 ) -> Outcome {
-    let Some(batch_id) = events.first().map(|e| e.batch_id) else { return Outcome::Skip };
+    let Some(held) = events.first().map(BatchEvent::held) else { return Outcome::Skip };
     let facts = match draft_facts(state.pool(), draft_id).await {
         Ok(facts) => facts,
         Err(e) => return Outcome::Retry(e.to_string()),
     };
     let Some((status, owner)) = facts else {
-        return match drop_batch(state.pool(), batch_id).await {
-            Ok(()) => Outcome::Skip,
+        return match drop_batch(state.pool(), held).await {
+            Ok(_) => Outcome::Skip,
             Err(e) => Outcome::Retry(e.to_string()),
         };
     };
@@ -205,16 +206,17 @@ pub async fn launch<S: SessionsContext>(
     }
 }
 
-async fn drop_batch(pool: &sqlx::PgPool, batch_id: Uuid) -> sqlx::Result<()> {
+async fn drop_batch(pool: &sqlx::PgPool, held: Held) -> sqlx::Result<u64> {
     sqlx::query(
-        "UPDATE inbox_events SET status = 'cancelled', last_error = $2 \
-         WHERE batch_id = $1 AND status = 'claimed'",
+        "UPDATE inbox_events SET status = 'cancelled', last_error = $3 \
+         WHERE batch_id = $1 AND status = 'claimed' AND claim_token = $2",
     )
-    .bind(batch_id)
+    .bind(held.batch_id)
+    .bind(held.token)
     .bind(GONE)
     .execute(pool)
     .await
-    .map(|_| ())
+    .map(|done| done.rows_affected())
 }
 
 /// Announce where a lane worker's attempt left the draft's schedule.
@@ -339,7 +341,7 @@ mod tests {
             return Vec::new();
         }
         let events = crate::inbox::claim::claim_batch(pool, lane).await.unwrap();
-        crate::inbox::claim::release_lane(pool, lane).await.unwrap();
+        crate::inbox::claim::release_lane(pool, lane, lanes[0].claim_token).await.unwrap();
         events
     }
 
@@ -370,9 +372,9 @@ mod tests {
         let (a, b) = tokio::join!(claim(&pool, &due), claim(&pool, &due));
         assert_eq!(a.len() + b.len(), 1, "a reschedule replaced the event; it is claimed once");
         assert!(claim(&pool, &later).await.is_empty(), "the future draft is not due");
-        let batch = a.iter().chain(&b).map(|e| e.batch_id).next().unwrap();
+        let batch = a.iter().chain(&b).map(BatchEvent::held).next().unwrap();
 
-        crate::inbox::claim::record_failure(&pool, batch, 0, "machine offline").await.unwrap();
+        crate::inbox::claim::record_failure(&pool, batch, "machine offline").await.unwrap();
         assert_eq!(
             event_of(&pool, &due).await,
             ("pending".to_owned(), 1, Some("machine offline".to_owned()))
@@ -380,15 +382,15 @@ mod tests {
         assert!(claim(&pool, &due).await.is_empty(), "backing off");
 
         sqlx::query(
-            "UPDATE inbox_events SET next_attempt_at = now() \
+            "UPDATE inbox_events SET next_attempt_at = now(), attempts = 10 \
              WHERE source = 'timer' AND source_id = $1",
         )
         .bind(&due)
         .execute(&pool)
         .await
         .unwrap();
-        let batch = claim(&pool, &due).await.first().map(|e| e.batch_id).expect("due again");
-        crate::inbox::claim::record_failure(&pool, batch, 10, "still offline").await.unwrap();
+        let batch = claim(&pool, &due).await.first().map(BatchEvent::held).expect("due again");
+        crate::inbox::claim::record_failure(&pool, batch, "still offline").await.unwrap();
         let dead = event_of(&pool, &due).await.0;
         assert_eq!(dead, "dead", "a dead-lettered schedule keeps its draft");
         let still_there: i64 =
@@ -406,5 +408,76 @@ mod tests {
         assert!(cancel(&pool, &bus, &later).await.unwrap());
         assert!(!cancel(&pool, &bus, &later).await.unwrap());
         assert!(pending_for(&pool, std::slice::from_ref(&later)).await.unwrap().is_empty());
+    }
+
+    /// Owner 1 claims the draft lane's batch and stalls past its leases; owner 2
+    /// retakes the lane and the same batch under a new claim token.
+    async fn stale_and_live_claims(pool: &sqlx::PgPool, draft: &str) -> (BatchEvent, BatchEvent) {
+        let lane = lane_of(pool, draft).await;
+        let filter = crate::inbox::claim::LaneFilter { lane: Some(lane), machine: None };
+        let owner_one = crate::inbox::claim::claim_lanes(pool, 1, filter).await.unwrap();
+        assert_eq!(owner_one.len(), 1, "owner 1");
+        let first = crate::inbox::claim::claim_batch(pool, lane).await.unwrap();
+        assert_eq!(first.len(), 1);
+        sqlx::query(
+            "UPDATE inbox_lanes SET claimed_until = now() - interval '1 second' WHERE id = $1",
+        )
+        .bind(lane)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE inbox_events SET status = 'pending', claim_token = NULL, \
+             next_attempt_at = now() - interval '1 second' WHERE lane_id = $1",
+        )
+        .bind(lane)
+        .execute(pool)
+        .await
+        .unwrap();
+        let owner_two = crate::inbox::claim::claim_lanes(pool, 1, filter).await.unwrap();
+        assert_eq!(owner_two.len(), 1, "owner 2");
+        let second = crate::inbox::claim::claim_batch(pool, lane).await.unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].batch_id, first[0].batch_id, "same logical batch");
+        assert_ne!(second[0].claim_token, first[0].claim_token, "a new batch generation");
+        (first[0].clone(), second[0].clone())
+    }
+
+    #[tokio::test]
+    async fn a_stale_launch_owner_cannot_drop_its_successors_claimed_batch() {
+        let name = "scheduled_spawn_stale_drop";
+        let Some(url) = cctui_server_kernel::test_support::db_url(name) else { return };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+            .expect("connect test db");
+        let draft = seed_draft(&pool, name).await;
+        schedule(&pool, &test_bus(), &draft, None, now()).await.unwrap();
+        let (stale, live) = stale_and_live_claims(&pool, &draft).await;
+
+        assert_eq!(
+            drop_batch(&pool, stale.held()).await.unwrap(),
+            0,
+            "a stale drop changes no row"
+        );
+
+        let (status, token): (String, Option<Uuid>) = sqlx::query_as(
+            "SELECT e.status, e.claim_token FROM inbox_events e \
+             JOIN inbox_lanes l ON l.id = e.lane_id WHERE l.key = $1",
+        )
+        .bind(lane_key(&draft))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (status.as_str(), token),
+            ("claimed", Some(live.claim_token)),
+            "a stale drop leaves owner 2's claimed batch untouched"
+        );
+
+        assert_eq!(drop_batch(&pool, live.held()).await.unwrap(), 1, "the holder drops its batch");
+        let (status, _, error) = event_of(&pool, &draft).await;
+        assert_eq!((status.as_str(), error.as_deref()), ("cancelled", Some(GONE)));
     }
 }

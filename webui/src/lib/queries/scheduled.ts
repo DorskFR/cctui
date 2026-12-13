@@ -3,7 +3,7 @@ import type { SpawnResponse } from "@bindings/SpawnResponse";
 import { api } from "../api";
 import { hasFeature } from "#lib/features.svelte.ts";
 
-export type ScheduledState = "scheduled" | "sending" | "sent" | "cancelled" | "dead";
+export type ScheduledState = "scheduled" | "sending" | "sent" | "unconfirmed" | "cancelled" | "dead";
 
 export interface ScheduledMessage {
   id: string;
@@ -39,9 +39,16 @@ export const scheduledEndpoints = {
 export const pendingScheduled = (rows: ScheduledMessage[] | undefined) =>
   (rows ?? []).filter((r) => r.state === "scheduled" || r.state === "sending" || r.state === "dead");
 
+export const shownScheduled = (rows: ScheduledMessage[] | undefined) =>
+  (rows ?? []).filter((r) => r.state !== "sent" && r.state !== "cancelled");
+
 /** turn_id → deliver_at for delivered scheduled messages. */
 export const scheduledTurns = (rows: ScheduledMessage[] | undefined) =>
-  new Map((rows ?? []).filter((r) => r.state === "sent").map((r) => [r.turn_id, r.deliver_at]));
+  new Map(
+    (rows ?? [])
+      .filter((r) => r.state === "sent" || r.state === "unconfirmed")
+      .map((r) => [r.turn_id, r.deliver_at]),
+  );
 
 export const useScheduledMessages = (sessionId: () => string) =>
   createQuery(() => ({

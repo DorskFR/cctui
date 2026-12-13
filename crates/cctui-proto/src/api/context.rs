@@ -205,6 +205,19 @@ pub struct AttachContextResponse {
     pub unknown: Vec<String>,
 }
 
+/// Why a session holds an item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum ContextSource {
+    /// A rule naming no machine: every machine in its reach.
+    AllMachines,
+    /// A rule naming the session's machine, directly or through a group.
+    ThisMachine,
+    /// A memory granted at spawn or attached since.
+    Attached,
+}
+
 /// One item a session received, at the version it received.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS), ts(export))]
@@ -214,6 +227,10 @@ pub struct AttachedContextRef {
     pub name: String,
     pub title: String,
     pub version: i32,
+    /// Set on `GET /sessions/{id}/context`; unknown for a deleted rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub source: Option<ContextSource>,
 }
 
 /// `GET /sessions/{id}/context`.

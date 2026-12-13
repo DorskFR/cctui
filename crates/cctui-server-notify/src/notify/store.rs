@@ -795,6 +795,48 @@ pub async fn clear_all(pool: &PgPool, user_id: Uuid) -> sqlx::Result<Cleared> {
     Ok(Cleared { cleared, awaiting })
 }
 
+pub const SESSION_ARCHIVED: &str = "session_archived";
+
+const ARCHIVE_SESSIONS_SQL: &str = "\
+    UPDATE notifications SET state = $2, updated_at = now(), resolved_at = now(), \
+        resolved_reason = COALESCE(resolved_reason, $4) \
+    WHERE session_id = ANY($1) AND state = ANY($3) \
+    RETURNING *";
+
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "session_archived", sessions = session_ids.len()),
+)]
+pub async fn session_archived(
+    pool: &PgPool,
+    session_ids: &[String],
+) -> sqlx::Result<Vec<NotificationRecord>> {
+    if session_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut tx = pool.begin().await?;
+    let archived: Vec<NotificationRecord> = sqlx::query_as(ARCHIVE_SESSIONS_SQL)
+        .bind(session_ids)
+        .bind(State::Resolved.as_str())
+        .bind(states(LISTED))
+        .bind(SESSION_ARCHIVED)
+        .fetch_all(&mut *tx)
+        .await?;
+    let ids: Vec<Uuid> = archived.iter().map(|n| n.id).collect();
+    close_deliveries(&mut tx, &ids).await?;
+    tx.commit().await?;
+    let mut users: Vec<Uuid> = archived.iter().map(|n| n.user_id).collect();
+    users.sort_unstable();
+    users.dedup();
+    for user in users {
+        let mine: Vec<NotificationRecord> =
+            archived.iter().filter(|n| n.user_id == user).cloned().collect();
+        super::in_app::changed_many(pool, user, &mine).await;
+    }
+    Ok(archived)
+}
+
 #[must_use]
 pub fn needs_answer(n: &NotificationRecord) -> bool {
     is_open(n) && n.actions.as_array().is_some_and(|a| !a.is_empty())

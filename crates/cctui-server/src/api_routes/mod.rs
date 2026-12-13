@@ -44,6 +44,9 @@ mod version;
 mod voice;
 mod web_push;
 
+#[cfg(test)]
+mod scope_tests;
+
 use axum::http::Method;
 
 use crate::authz::Routes;

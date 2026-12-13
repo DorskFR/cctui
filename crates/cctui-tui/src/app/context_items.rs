@@ -490,6 +490,7 @@ mod tests {
             name: item.name.clone(),
             title: item.title.clone(),
             version,
+            source: None,
         }
     }
 

@@ -171,6 +171,67 @@ describe('load', () => {
 	});
 });
 
+describe('account boundary', () => {
+	const listOf = (key: string, text: string) => ({
+		drafts: [{ key, text, updated_at: '2026-01-01T00:00:00Z' }]
+	});
+
+	it('re-registers the remote and pulls again after logout then login', async () => {
+		const { drafts, composerKey, clearCctuiStorage, serverDrafts } = await fresh();
+		await serverDrafts.load();
+		clearCctuiStorage();
+
+		await serverDrafts.load();
+		const key = composerKey('second-account');
+		drafts.set(key, 'typed after signing back in');
+		vi.runAllTimers();
+
+		expect(get).toHaveBeenCalledTimes(2);
+		expect(put).toHaveBeenCalledTimes(1);
+		expect(put.mock.calls[0][0]).toBe(`/drafts/${encodeURIComponent(key)}`);
+	});
+
+	it('drops a late pull from the previous account after logout then login', async () => {
+		const { drafts, composerKey, clearCctuiStorage, serverDrafts } = await fresh();
+		const previous = composerKey('previous-account');
+		const next = composerKey('next-account');
+		let answerPrevious!: (list: unknown) => void;
+		get.mockImplementationOnce(() => new Promise((resolve) => (answerPrevious = resolve)));
+		const late = serverDrafts.load();
+
+		clearCctuiStorage();
+		get.mockResolvedValueOnce(listOf(next, 'next text'));
+		await serverDrafts.load();
+		answerPrevious(listOf(previous, 'previous text'));
+		await late;
+		vi.runAllTimers();
+
+		expect(drafts.get(next)).toBe('next text');
+		expect(drafts.get(previous)).toBe('');
+		expect(put).not.toHaveBeenCalled();
+	});
+
+	it('cancels writes queued before sign-out', async () => {
+		const { drafts, composerKey, clearCctuiStorage, serverDrafts } = await fresh();
+		drafts.set(composerKey('previous-account'), 'not yet sent');
+		clearCctuiStorage();
+
+		await serverDrafts.load();
+		vi.runAllTimers();
+
+		expect(put).not.toHaveBeenCalled();
+	});
+
+	it('pulls again after a failed pull', async () => {
+		const { serverDrafts } = await fresh();
+		get.mockRejectedValueOnce(new Error('offline'));
+		await serverDrafts.load();
+		await serverDrafts.load();
+
+		expect(get).toHaveBeenCalledTimes(2);
+	});
+});
+
 describe('redacted spans', () => {
 	it('syncs the masked form while the local copy keeps the real value', async () => {
 		const { drafts, composerKey } = await fresh();

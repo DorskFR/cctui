@@ -180,16 +180,17 @@ pub async fn mark_finished_dispatches(
     machine_id: Uuid,
     sessions: &[String],
 ) -> Vec<String> {
-    let candidates = sqlx::query_as::<_, DispatchedRow>(
+    let candidates = sqlx::query_as::<_, DispatchedRow>(concat!(
         "SELECT id, adapter_id, end_reason, ended_at, status, tempo, agent_state, activity, \
-                soft_limit_reason \
-         FROM sessions \
+                soft_limit_reason, ",
+        crate::results::turn_outcome_column!(),
+        " FROM sessions \
          WHERE machine_uuid = $1 AND id = ANY($2) AND status IN ('new', 'active', 'inactive') \
            AND end_reason IS NULL \
            AND EXISTS (SELECT 1 FROM dispatch_records r WHERE r.session_id = sessions.id) \
            AND NOT EXISTS (SELECT 1 FROM guard_steps g \
                 WHERE g.session_id = sessions.id AND (g.state->>'step')::bigint >= 0)",
-    )
+    ))
     .bind(machine_id)
     .bind(sessions)
     .fetch_all(pool)

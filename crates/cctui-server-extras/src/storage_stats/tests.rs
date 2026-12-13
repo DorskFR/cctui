@@ -20,6 +20,17 @@ impl SearchReindex for Unchunked {
     }
 }
 
+/// Fails every rebuild and records the events it was asked to rebuild.
+#[derive(Default)]
+struct FailingReindex(std::sync::Mutex<Vec<i64>>);
+
+impl SearchReindex for FailingReindex {
+    async fn reindex_search(&self, _pool: &PgPool, ids: &[i64]) -> Result<(), sqlx::Error> {
+        self.0.lock().unwrap().extend_from_slice(ids);
+        Err(sqlx::Error::PoolTimedOut)
+    }
+}
+
 const TRIM: Rule = Rule::Trim { after_days: 7, above_bytes: 4096 };
 const DROP: Rule = Rule::Drop { after_days: 7 };
 
@@ -239,6 +250,30 @@ impl Seeded {
         .unwrap()
     }
 
+    async fn chunk(&self, event_id: i64, body: &str) {
+        sqlx::query(
+            "INSERT INTO search_chunks (event_id, ord, session_id, body) VALUES ($1, 0, $2, $3)",
+        )
+        .bind(event_id)
+        .bind(&self.sid)
+        .bind(body)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+    }
+
+    async fn chunks_matching(&self, needle: &str) -> Vec<i64> {
+        sqlx::query_scalar(
+            "SELECT event_id FROM search_chunks WHERE session_id = $1 \
+             AND strpos(body, $2) > 0 ORDER BY event_id",
+        )
+        .bind(&self.sid)
+        .bind(needle)
+        .fetch_all(&self.pool)
+        .await
+        .unwrap()
+    }
+
     fn walk(&self, rules: Vec<Rule>) -> Walk {
         Walk { scope: Some(vec![self.sid.clone()]), ..Walk::new(&self.name, rules) }
     }
@@ -433,5 +468,29 @@ async fn the_sample_names_each_tool_result_from_its_sampled_call() {
     assert_eq!(claude_tool.results, 2);
     assert!(claude_tool.bytes > 0);
     assert_eq!(tool(&codex).map(|t| t.results), Some(1), "{:?}", sample.tools);
+    s.cleanup().await;
+}
+
+/// Search matches and snippets both read `search_chunks.body`.
+#[tokio::test]
+async fn a_failed_reindex_after_the_rewrite_leaves_no_removed_text_searchable() {
+    let Some(s) = Seeded::new("storage_failed_reindex").await else { return };
+    let secret = format!("removed-{}", Uuid::new_v4());
+    let kept = format!("kept-{}", Uuid::new_v4());
+    let output =
+        s.event("tool_use", &result("t1", &json!(format!("{secret} {}", noise(20_000)))), 30).await;
+    s.chunk(output, &secret).await;
+    let said = s.event("message", &json!({ "role": "assistant", "text": &kept }), 30).await;
+    s.chunk(said, &kept).await;
+
+    let search = FailingReindex::default();
+    let step = s.walk(vec![DROP]).step(&s.pool, &search).await.expect("the rewrite commits");
+    assert_eq!(step.dropped, 1);
+    assert_eq!(*search.0.lock().unwrap(), [output], "the rebuild ran and failed");
+
+    let payload = &s.payloads().await.into_iter().find(|(id, _)| *id == output).unwrap().1;
+    assert_eq!(payload[MARK]["action"], "drop");
+    assert!(s.chunks_matching(&secret).await.is_empty(), "the removed text is unsearchable");
+    assert_eq!(s.chunks_matching(&kept).await, [said], "the conversation stays searchable");
     s.cleanup().await;
 }

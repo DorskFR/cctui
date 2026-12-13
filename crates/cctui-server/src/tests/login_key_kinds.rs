@@ -14,6 +14,7 @@ fn principal(kind: KeyKind) -> Principal {
         key_id: Uuid::new_v4(),
         machine_id,
         scopes: Scope::all().into_iter().collect(),
+        expires_at: None,
     };
     let bound = (kind == KeyKind::Worker).then(|| "sess-1".to_owned());
     Principal { ctx, bound, kind }

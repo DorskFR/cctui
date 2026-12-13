@@ -1,21 +1,25 @@
 {
-  "allScopes": ["read", "dispatch", "enroll", "admin"],
+  "allScopes": ["read", "spawn", "dispatch", "enroll", "admin"],
   "scopeCells": [
     {
       "granted": [],
-      "out": [false, false, false, false]
+      "out": [false, false, false, false, false]
     },
     {
       "granted": ["read", "admin"],
-      "out": [true, false, false, true]
+      "out": [true, false, false, false, true]
     },
     {
       "granted": ["admin", "enroll", "dispatch", "read"],
-      "out": [true, true, true, true]
+      "out": [true, false, true, true, true]
+    },
+    {
+      "granted": ["spawn", "read"],
+      "out": [true, true, false, false, false]
     },
     {
       "granted": ["nonsense"],
-      "out": [false, false, false, false]
+      "out": [false, false, false, false, false]
     }
   ],
   "visibleOrder": [

@@ -97,9 +97,13 @@
 		width: 100%;
 		min-width: 0;
 	}
-	/* Only the height differs: the header owns it. Everything else is the bar's. */
+	/* In the header the height is the header's, and each item sizes to its
+	   label before sharing what is left, so a long label ("Planifications")
+	   only truncates once the row is genuinely full. The phone bar keeps equal
+	   cells. */
 	.nav.inline .nav-inner {
 		height: 100%;
+		grid-auto-columns: minmax(0, auto);
 	}
 	.lbl {
 		max-width: 100%;

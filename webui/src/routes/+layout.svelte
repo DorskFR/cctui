@@ -16,7 +16,7 @@
 	import { createAsyncStoragePersister } from '@tanstack/query-async-storage-persister';
 	import { get as idbGet, set as idbSet, del as idbDel } from 'idb-keyval';
 	import { qk } from '#lib/queries/index.ts';
-	import { shouldPersistQuery } from '#lib/queries/persist.ts';
+	import { purgeQueryCache, shouldPersistQuery } from '#lib/queries/persist.ts';
 	import { attachmentStore } from '#lib/attachmentStore.ts';
 	import type { SessionListResponse } from '@bindings/SessionListResponse';
 	import { page, updated } from '$app/state';
@@ -146,10 +146,16 @@
 		dehydrateOptions: { shouldDehydrateQuery: shouldPersistQuery }
 	};
 
+	$effect(() => auth.onSignOut(() => void purgeQueryCache(queryClient, persister)));
+
 	// Restore-time reconciliation: drop persisted conversations, and IndexedDB
 	// attachment records, whose session is archived or no longer in the
 	// restored list (plus, for attachments, anything long untouched).
 	function purgeStaleConversations() {
+		if (!auth.checking && !auth.isAuthed) {
+			void purgeQueryCache(queryClient, persister);
+			return;
+		}
 		const live = queryClient.getQueryData<SessionListResponse>(qk.sessions(false));
 		void attachmentStore.sweep(live?.sessions ?? null);
 		if (!live) return;

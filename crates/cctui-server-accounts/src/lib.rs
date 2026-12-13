@@ -20,3 +20,8 @@ pub mod settings_catalog;
 pub mod store;
 pub mod usage_history;
 pub mod usage_probe;
+
+#[cfg(test)]
+mod account_audit_tests;
+#[cfg(test)]
+mod test_host;

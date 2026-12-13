@@ -183,6 +183,9 @@
 </div>
 
 <style>
+	* {
+		touch-action: pan-y;
+	}
 	.sr {
 		display: flex;
 		align-items: center;

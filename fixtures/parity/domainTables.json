@@ -254,7 +254,7 @@
       },
       "default_enabled": false,
       "models_source": "catalog",
-      "permission_modes": ["yolo"]
+      "permission_modes": ["ask", "auto", "yolo"]
     }
   ]
 }

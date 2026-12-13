@@ -3,12 +3,15 @@ use sha2::{Digest, Sha384};
 use sqlx::{Connection, PgConnection, PgPool};
 
 use super::{
-    LEGACY_BASELINE, Migration, MigrationConnection, Origin, TRACKING, incompatible,
-    install_package, installed, migration_connection, origin, record,
+    Compat, LEGACY_BASELINE, Migration, MigrationConnection, Origin, TRACKING, incompatible,
+    install_package_accepting, installed, migration_connection, origin, record, upgrade_tracking,
 };
 
 /// Immutable execution baseline corresponding to legacy schema 191.
 pub const BOOTSTRAP: &str = include_str!("../../schema/core/0001_execution.sql");
+/// Verdicts for the migrations below that drop, rename or tighten; any other is
+/// [`Compat::Additive`]. Declare each new one that does: see [`Compat`].
+pub const COMPAT: &[(i64, Compat)] = &[(11, Compat::Additive), (23, Compat::Additive)];
 pub const MIGRATIONS: &[Migration] = &[
     Migration { version: 1, name: "execution", sql: BOOTSTRAP },
     Migration {
@@ -101,6 +104,26 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "dispatch_pending",
         sql: include_str!("../../schema/core/0019_dispatch_pending.sql"),
     },
+    Migration {
+        version: 20,
+        name: "spawn_scope",
+        sql: include_str!("../../schema/core/0020_spawn_scope.sql"),
+    },
+    Migration {
+        version: 21,
+        name: "worker_key_dispatcher",
+        sql: include_str!("../../schema/core/0021_worker_key_dispatcher.sql"),
+    },
+    Migration {
+        version: 22,
+        name: "worker_key_issuer",
+        sql: include_str!("../../schema/core/0022_worker_key_issuer.sql"),
+    },
+    Migration {
+        version: 23,
+        name: "end_bound_worker_keys",
+        sql: include_str!("../../schema/core/0023_end_bound_worker_keys.sql"),
+    },
 ];
 
 const LEGACY_LAST: &str = include_str!("../../../../migrations/191_file_blobs.up.sql");
@@ -143,13 +166,14 @@ async fn verify_legacy(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "provision"))]
 pub async fn provision(conn: &mut MigrationConnection) -> Result<(), sqlx::Error> {
     if let Some(origin) = origin(conn).await? {
+        upgrade_tracking(conn).await?;
         if origin == Origin::LegacyFull {
             verify_legacy(conn).await?;
         }
         if !installed(conn, "core", BOOTSTRAP).await? {
             return Err(incompatible("core schema tracking is incomplete"));
         }
-        return install_package(conn, "core", MIGRATIONS, false).await;
+        return install_package_accepting(conn, "core", MIGRATIONS, false, &[], COMPAT).await;
     }
     let legacy: bool = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NOT NULL")
         .fetch_one(&mut **conn)
@@ -180,7 +204,7 @@ pub async fn provision(conn: &mut MigrationConnection) -> Result<(), sqlx::Error
         .await?;
     record(&mut tx, "core", MIGRATIONS[0], legacy).await?;
     tx.commit().await?;
-    install_package(conn, "core", MIGRATIONS, false).await
+    install_package_accepting(conn, "core", MIGRATIONS, false, &[], COMPAT).await
 }
 
 /// Core startup entry point; all changes share the full host's coordination lock.

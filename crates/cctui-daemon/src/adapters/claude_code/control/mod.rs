@@ -56,12 +56,14 @@ mod tasks;
 mod test_support;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod trust_tests;
 mod voice;
 
-pub(super) use settings::HookPosture;
 use settings::{BG_ISOLATION_ENV, agent_relay_config, build_session_context, with_bg_isolation};
 #[cfg(test)]
 pub(super) use settings::{ConfigRootOverride, HookSettingsError};
+pub(super) use settings::{HookPosture, with_daemon_path};
 pub use settings::{forget_session_file, stage_mid_chat_files};
 
 /// How often a session with a text watcher has its transcript tailed
@@ -468,6 +470,10 @@ pub struct Driver {
     /// emits `PermissionResolved`. Dedups so a still-pending prompt isn't
     /// re-emitted on every poll.
     pending_perms: HashMap<String, PendingPerm>,
+    /// Transcript size per worker when it was first seen while the
+    /// folder-trust dialog could still appear. Growth past it means a prompt
+    /// ran, so the session is past its startup.
+    trust_baseline: HashMap<String, u64>,
     /// Monotonic counter minting synthesized permission `request_id`s. Claude's
     /// control socket exposes no id for an interactive prompt (the `needs`
     /// string is all we get), so we mint our own purely as a correlation token
@@ -858,6 +864,7 @@ impl Driver {
             version_gate,
             attach,
             pending_perms: HashMap::new(),
+            trust_baseline: HashMap::new(),
             perm_seq: 0,
             pending_asks: super::PendingAsks::default(),
             pending_perm_hooks: super::PendingPermHooks::default(),
@@ -1123,6 +1130,68 @@ impl Driver {
         socket::attach_permission_response(sock, &short, allow).await?;
         tracing::info!(%short, %request_id, allow, "answered permission prompt via attach (fallback)");
         Ok(())
+    }
+
+    fn pending_trust_short(&self, request_id: &str) -> Option<String> {
+        self.pending_perms
+            .iter()
+            .find(|(_, p)| {
+                p.request_id == request_id && p.needs.starts_with(super::trust_prompt::NEEDS_PREFIX)
+            })
+            .map(|(short, _)| short.clone())
+    }
+
+    /// Trust moves the dialog onto its accept option and confirms, so Claude
+    /// Code records the trust itself. Cancel stops the worker and clears its
+    /// job the way Remove does, so no later reply can revive it. Either acts
+    /// on the dialog only while the session is still at its startup and a
+    /// fresh repaint shows the dialog as the last thing drawn: otherwise Trust
+    /// is refused without a key, and Cancel only stops the worker.
+    async fn answer_trust(
+        &mut self,
+        sock: PathBuf,
+        local_id: &str,
+        short: String,
+        allow: bool,
+    ) -> CommandOutcome {
+        let at_startup = self.trust_still_at_startup(&short);
+        if !at_startup {
+            self.attach.disarm_trust(&short);
+        }
+        if allow {
+            anyhow::ensure!(
+                at_startup,
+                "session {short} is past its startup; not answering a folder-trust dialog"
+            );
+            let screen = socket::attach_trust_dialog(&sock, &short, true).await?;
+            if screen != socket::TrustScreen::Dialog {
+                self.attach.disarm_trust(&short);
+                anyhow::bail!(
+                    "the folder-trust dialog is no longer what {short} shows; no key was sent"
+                );
+            }
+            tracing::info!(%short, %local_id, "accepted the folder-trust dialog");
+            return Ok(Handled::Done);
+        }
+        let (remover, events, id) = (self.remover(), self.events.clone(), local_id.to_owned());
+        self.run_in_lane(local_id, None, async move {
+            let confirmed = at_startup
+                && socket::attach_trust_dialog(&sock, &short, false)
+                    .await
+                    .is_ok_and(|s| s == socket::TrustScreen::Dialog);
+            if !confirmed {
+                remover.stop_worker(&sock, &short).await;
+                tracing::warn!(%short, local_id = %id, "unconfirmed folder-trust card declined; worker stopped, job kept");
+                return Ok(()).into();
+            }
+            let rm = remover.remove_job(&sock, &short, &id, RemoveInitiator::User).await;
+            crate::configsweep::remove_session_files(&short);
+            tracing::info!(%short, local_id = %id, ok = rm.is_ok(), "folder trust declined; job cleared");
+            let reason = EndReason::Other { detail: super::trust_prompt::DECLINED.to_owned() };
+            let _ = events.send(AdapterEvent::SessionEnded { local_id: id, reason }).await;
+            rm.into()
+        });
+        Ok(Handled::Deferred)
     }
 
     fn remover(&self) -> removal::Remover {
@@ -1529,6 +1598,7 @@ impl SessionDriver for Driver {
         self.voice.start(&local_id, &text, command_id);
         let sock = self.ensure_socket().await?;
         self.voice.hop(&local_id, "control socket located");
+        self.recover_auth_for_reply(&sock, &local_id, &env, false).await?;
         let job = self.reply_job(&sock, &local_id, &text, ask_picks, env, turn_id)?;
         self.enqueue_reply(job, command_id);
         Ok(Handled::Deferred)
@@ -1540,7 +1610,7 @@ impl SessionDriver for Driver {
         env: &std::collections::BTreeMap<String, String>,
     ) -> CommandOutcome {
         let sock = self.ensure_socket().await?;
-        self.recover_gateway_auth(&sock, local_id, env).await?;
+        self.recover_auth_for_reply(&sock, local_id, env, true).await?;
         Ok(Handled::Done)
     }
 
@@ -1589,6 +1659,9 @@ impl SessionDriver for Driver {
         allow: bool,
     ) -> CommandOutcome {
         let sock = self.ensure_socket().await?;
+        if let Some(short) = self.pending_trust_short(&request_id) {
+            return self.answer_trust(sock, &local_id, short, allow).await;
+        }
         self.answer_permission(&sock, &local_id, &request_id, allow).await?;
         Ok(Handled::Done)
     }

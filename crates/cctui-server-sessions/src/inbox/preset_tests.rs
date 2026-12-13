@@ -47,6 +47,8 @@ fn preset(machine: bool) -> Preset {
         sealed_env: None,
         sealed_prompt: None,
         template: sqlx::types::Json(SpawnTemplate::default()),
+        writer_key_id: None,
+        writer_scopes: None,
     }
 }
 
@@ -251,7 +253,7 @@ async fn pool(name: &str) -> Option<PgPool> {
 }
 
 async fn grant_dispatch(pool: &PgPool, user: Uuid) {
-    sqlx::query("INSERT INTO user_acls (user_id, scope) VALUES ($1, 'read'), ($1, 'dispatch')")
+    sqlx::query("INSERT INTO user_acls (user_id, scope) VALUES ($1, 'read'), ($1, 'spawn'), ($1, 'dispatch')")
         .bind(user)
         .execute(pool)
         .await
@@ -325,7 +327,7 @@ async fn a_preset_lane_without_a_session_is_claimable() {
     assert_eq!(claimed[0].preset_id, Some(preset_id));
     assert_eq!((claimed[0].user_id, claimed[0].session_id.clone()), (owner.user, None));
     assert_eq!(claimed[0].key, format!("preset:{preset_id}:ci"));
-    release_lane(&pool, lane_id).await.unwrap();
+    release_lane(&pool, lane_id, claimed[0].claim_token).await.unwrap();
 }
 
 fn spawning_lane(lane_id: Uuid, user: Uuid, command: Uuid) -> ClaimedLane {
@@ -337,6 +339,7 @@ fn spawning_lane(lane_id: Uuid, user: Uuid, command: Uuid) -> ClaimedLane {
         session_id: None,
         session_status: None,
         spawn_command_id: Some(command),
+        claim_token: Uuid::nil(),
     }
 }
 

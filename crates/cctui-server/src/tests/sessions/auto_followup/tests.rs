@@ -39,7 +39,7 @@ async fn fixture(name: &str, setting: serde_json::Value) -> Option<Fixture> {
         .await
         .expect("connect test db");
     let owner = cctui_server_sessions::presets::test_support::seed_owner(&pool, name).await;
-    sqlx::query("INSERT INTO user_acls (user_id, scope) VALUES ($1, 'read'), ($1, 'dispatch')")
+    sqlx::query("INSERT INTO user_acls (user_id, scope) VALUES ($1, 'read'), ($1, 'spawn'), ($1, 'dispatch')")
         .bind(owner.user)
         .execute(&pool)
         .await
@@ -50,7 +50,8 @@ async fn fixture(name: &str, setting: serde_json::Value) -> Option<Fixture> {
         .execute(&pool)
         .await
         .unwrap();
-    let ctx = cctui_server_sessions::inbox::queued::acting_as(&pool, owner.user).await.unwrap();
+    let ctx =
+        cctui_server_sessions::inbox::queued::acting_as(&pool, owner.user).await.unwrap().unwrap();
     Some(Fixture {
         state: AppState::for_test(pool.clone()),
         pool,
@@ -225,6 +226,7 @@ fn scheduled_row(
         deliver_at: chrono::Utc::now(),
         session_status: Some("active".into()),
         session_tempo: None,
+        claim_token: Uuid::nil(),
     }
 }
 
@@ -239,6 +241,7 @@ fn inbox_event(f: &Fixture, batch: Uuid) -> cctui_server_sessions::inbox::claim:
         attempts: 0,
         batch_id: batch,
         created_at: chrono::Utc::now(),
+        claim_token: Uuid::nil(),
     }
 }
 
@@ -268,9 +271,13 @@ async fn a_scheduled_message_and_an_inbox_event_above_the_threshold_follow_up() 
 
     let _daemon =
         cctui_server_sessions::routes::fs::answer_list_dirs(&f.state, f.machine, Ok(Vec::new()));
-    let replied =
-        cctui_server_sessions::inbox::deliver::reply(&f.state, &inboxed, &[inbox_event(&f, batch)])
-            .await;
+    let replied = cctui_server_sessions::inbox::deliver::reply(
+        &f.state,
+        None,
+        &inboxed,
+        &[inbox_event(&f, batch)],
+    )
+    .await;
     assert!(
         matches!(replied, Outcome::Delivered { delivered_as: "followup", .. }),
         "inbox: {replied:?}"

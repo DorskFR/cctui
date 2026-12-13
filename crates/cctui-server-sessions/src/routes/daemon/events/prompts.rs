@@ -1,4 +1,4 @@
-use cctui_proto::adapter::AdapterEvent;
+use cctui_proto::adapter::{AdapterEvent, WORKSPACE_TRUST_TOOL};
 use cctui_proto::features::Feature;
 
 use crate::context::SessionsContext;
@@ -9,7 +9,7 @@ use crate::routes::daemon::bumps::Bumps;
 /// the user, so they are excluded from the auto-approve short-circuit even when
 /// the session flag is set.
 fn is_auto_approve_excluded(tool: &str) -> bool {
-    tool == "ExitPlanMode" || tool == "AskUserQuestion"
+    tool == "ExitPlanMode" || tool == "AskUserQuestion" || tool == WORKSPACE_TRUST_TOOL
 }
 
 fn should_auto_approve(tool: &str, auto_approve_enabled: bool) -> bool {
@@ -142,7 +142,7 @@ pub async fn on_permission_request<S: SessionsContext>(
             session_id = %local_id,
             request_id = %request_id,
             tool = %tool,
-            "skipping auto-approve for plan/ask decision prompt"
+            "skipping auto-approve for plan/ask/trust decision prompt"
         );
     }
     if should_auto_approve(&tool, auto_approve_enabled) {
@@ -199,6 +199,11 @@ mod tests {
         assert!(should_auto_approve("Write", true));
         assert!(!should_auto_approve("ExitPlanMode", true));
         assert!(!should_auto_approve("AskUserQuestion", true));
+    }
+
+    #[test]
+    fn auto_approve_never_trusts_a_folder() {
+        assert!(!should_auto_approve(WORKSPACE_TRUST_TOOL, true));
     }
 
     #[test]

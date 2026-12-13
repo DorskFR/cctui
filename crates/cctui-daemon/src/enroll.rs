@@ -33,6 +33,7 @@ pub struct RemoteEnrollOpts {
     /// Machine name for a fresh enrolment; defaults to the remote hostname.
     pub name: Option<String>,
     pub kind: String,
+    pub permanent: bool,
     pub verify_timeout: Duration,
 }
 
@@ -334,10 +335,12 @@ pub async fn run(opts: RemoteEnrollOpts) -> Result<()> {
         let name = opts.name.clone().unwrap_or_else(|| facts.hostname.clone());
         println!("[4/6] enrolling '{name}' with {server_url}");
         let kind_arg = (opts.kind != "persistent").then_some(opts.kind.as_str());
-        let resp = client
-            .enroll(&opts.token, &name, kind_arg)
-            .await
-            .context("enrolling the machine (does the token have the enroll scope?)")?;
+        let resp = client.enroll(&opts.token, &name, kind_arg, opts.permanent).await.context(
+            "enrolling the machine (the token must be a user or admin key with the enroll scope)",
+        )?;
+        if let Some(at) = resp.expires_at {
+            println!("      {}", cctui_proto::api::enroll::expiry_warning("machine", at));
+        }
         let cfg = Config {
             server_url: server_url.clone(),
             machine_key: resp.machine_key,

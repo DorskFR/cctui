@@ -20,6 +20,10 @@ pub fn db_url(test_name: &str) -> Option<String> {
     url
 }
 
+/// Labels test connections so a server started against the same database
+/// does not wait for them as for an older server.
+pub const TEST_APPLICATION: &str = "cctui-test";
+
 /// Run a schema contract in an isolated database and clean it up after panics.
 pub async fn with_isolated_database<F, Fut>(name: &str, test: F)
 where
@@ -30,7 +34,9 @@ where
     use std::str::FromStr;
 
     let Some(url) = db_url(name) else { return };
-    let options = sqlx::postgres::PgConnectOptions::from_str(&url).unwrap();
+    let options = sqlx::postgres::PgConnectOptions::from_str(&url)
+        .unwrap()
+        .application_name(TEST_APPLICATION);
     let admin = sqlx::postgres::PgPoolOptions::new()
         .max_connections(2)
         .connect_with(options.clone())

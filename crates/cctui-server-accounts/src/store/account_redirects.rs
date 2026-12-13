@@ -1,9 +1,13 @@
+use cctui_server_kernel::events::Actor;
 use chrono::{DateTime, Utc};
+use serde_json::json;
 use sqlx::PgExecutor;
 use uuid::Uuid;
 
 pub use cctui_proto::api::account_redirects::AccountRedirect;
 pub use cctui_server_kernel::accounts_types::follow_account_chain;
+
+use crate::store::account_audit;
 
 const COLS: &str = "id, user_id, from_account, to_account, family, match_model, to_model, \
                     expires_at, reason, created_at";
@@ -87,12 +91,28 @@ pub struct NewRedirect<'a> {
     pub reason: Option<&'a str>,
 }
 
+/// Create or overwrite the rule for `(owner, account, family, match_model)`
+/// and record it, with the rule it replaced.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "upsert", user_id = %r.user_id, account_id = %r.from_account))]
 pub async fn upsert(
-    exec: impl PgExecutor<'_>,
+    pool: &sqlx::PgPool,
+    actor: &Actor,
     r: NewRedirect<'_>,
 ) -> Result<AccountRedirect, sqlx::Error> {
-    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+    let mut tx = pool.begin().await?;
+    let replaced: Option<AccountRedirect> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLS} FROM account_redirects \
+          WHERE user_id = $1 AND from_account = $2 AND family = $3 \
+            AND COALESCE(match_model, '') = COALESCE($4, '') \
+          FOR UPDATE"
+    )))
+    .bind(r.user_id)
+    .bind(r.from_account)
+    .bind(r.family)
+    .bind(r.match_model)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let rule: AccountRedirect = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "INSERT INTO account_redirects \
            (user_id, from_account, to_account, family, match_model, to_model, expires_at, reason) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
@@ -109,27 +129,49 @@ pub async fn upsert(
     .bind(r.to_model)
     .bind(r.expires_at)
     .bind(r.reason)
-    .fetch_one(exec)
-    .await
+    .fetch_one(&mut *tx)
+    .await?;
+    let detail = json!({ "redirect_id": rule.id, "from": replaced, "to": rule });
+    account_audit::record(pool, &mut tx, account_audit::REDIRECT_SET, actor, rule.user_id, detail)
+        .await?;
+    tx.commit().await?;
+    Ok(rule)
 }
 
-/// Delete a rule by id. `owner` scopes the delete to that user's rules; `None`
-/// (the admin token) deletes regardless of owner. Returns whether a row went
-/// away.
+/// Delete a rule by id and record it. `owner` scopes the delete to that user's
+/// rules; `None` (the admin token) deletes regardless of owner. Returns whether
+/// a row went away.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "delete", redirect_id = %id))]
 pub async fn delete(
-    exec: impl PgExecutor<'_>,
+    pool: &sqlx::PgPool,
+    actor: &Actor,
     id: Uuid,
     owner: Option<Uuid>,
 ) -> Result<bool, sqlx::Error> {
-    let res = sqlx::query(
-        "DELETE FROM account_redirects WHERE id = $1 AND ($2::uuid IS NULL OR user_id = $2)",
-    )
+    let mut tx = pool.begin().await?;
+    let removed: Option<AccountRedirect> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "DELETE FROM account_redirects WHERE id = $1 AND ($2::uuid IS NULL OR user_id = $2) \
+         RETURNING {COLS}"
+    )))
     .bind(id)
     .bind(owner)
-    .execute(exec)
+    .fetch_optional(&mut *tx)
     .await?;
-    Ok(res.rows_affected() > 0)
+    let Some(removed) = removed else {
+        return Ok(false);
+    };
+    let detail = json!({ "redirect_id": id, "from": removed, "to": null });
+    account_audit::record(
+        pool,
+        &mut tx,
+        account_audit::REDIRECT_DELETED,
+        actor,
+        removed.user_id,
+        detail,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
 /// Every live rule regardless of owner — the admin token's list view.

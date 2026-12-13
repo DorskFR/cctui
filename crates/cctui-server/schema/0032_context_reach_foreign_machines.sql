@@ -1,3 +1,13 @@
+-- Before reach, a dispatched worker carried every enabled item of its owner
+-- that named no machine; reach makes that an explicit dispatch flag.
+UPDATE public.context_items
+   SET filters = filters || '{"dispatch": true}'::jsonb
+ WHERE enabled
+   AND CASE jsonb_typeof(filters->'machines')
+           WHEN 'array' THEN jsonb_array_length(filters->'machines') = 0
+           ELSE true
+       END;
+
 -- A non-admin item can never reach another user's machine, so those ids are
 -- dropped. An item left with no machine is disabled: an empty list would
 -- widen it to every machine of its owner. Admin items keep theirs until the

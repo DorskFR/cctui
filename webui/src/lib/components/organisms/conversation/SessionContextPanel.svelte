@@ -3,6 +3,7 @@
 	import ContextPicker from '#lib/components/molecules/ContextPicker.svelte';
 	import { newerVersion, useAttachContext, useContextItems } from '#lib/queries/index.ts';
 	import type { SessionContextResponse } from '@bindings/SessionContextResponse';
+	import type { ContextSource } from '@bindings/ContextSource';
 	import { errMessage } from '#lib/api.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
@@ -16,6 +17,12 @@
 		attached: SessionContextResponse | undefined;
 		canAttach: boolean;
 	} = $props();
+
+	const SOURCE: Record<ContextSource, () => string> = {
+		all_machines: m.context_chip_source_all_machines,
+		this_machine: m.context_chip_source_this_machine,
+		attached: m.context_chip_source_attached
+	};
 
 	const items = useContextItems(() => canAttach);
 	const attach = useAttachContext();
@@ -42,6 +49,7 @@
 </script>
 
 <div class="panel">
+	<Text size="xs" tone="faint" data-part="all-machines-note">{m.context_chip_all_machines_note()}</Text>
 	{#each [{ title: m.conversation_context_rules(), rows: attached?.rules ?? [] }, { title: m.conversation_context_memories(), rows: attached?.memories ?? [] }] as group (group.title)}
 		<div class="group">
 			<Text size="xs" weight="medium">{group.title}</Text>
@@ -52,6 +60,11 @@
 						<li>
 							<span class="title">{r.title}</span>
 							<span class="version">v{r.version}</span>
+							{#if r.source}
+								<span class="source" data-part="source" data-source={r.source}
+									>{SOURCE[r.source]()}</span
+								>
+							{/if}
 							{#if newer !== null}
 								<span class="newer" data-part="newer"
 									>{m.conversation_context_newer({ version: newer })}</span
@@ -102,12 +115,14 @@
 	li {
 		overflow-wrap: anywhere;
 	}
-	.version {
+	.version,
+	.source {
 		color: var(--text-faint);
 	}
 	.newer {
 		color: var(--warn);
 	}
+	.source::before,
 	.newer::before {
 		content: '· ';
 	}

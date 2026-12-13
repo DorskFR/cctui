@@ -17,17 +17,19 @@ use axum::extract::{State, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::{Extension, Json, response};
+use cctui_proto::api::enroll::EnrollDispatcherResponse;
 use cctui_proto::api::{DaemonAuthRequest, DaemonAuthResponse};
 use cctui_proto::ws::{DispatcherFrameDown, DispatcherFrameUp};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::context::DispatchCore;
 use cctui_server_kernel::auth::{
-    AuthContext, Scope, machine_token, mint_secret, sha256_hex, token_preview,
+    AuthContext, CredentialCheck, Keepalive, Scope, Standing, machine_token, mint_secret,
+    sha256_hex, token_preview,
 };
 use cctui_server_kernel::error::AppError;
 
@@ -85,13 +87,6 @@ pub struct EnrollRequest {
     pub pool: Option<String>,
 }
 
-#[derive(Serialize)]
-pub struct EnrollResponse {
-    pub dispatcher_id: Uuid,
-    pub dispatcher_key: String,
-    pub server_version: &'static str,
-}
-
 /// `POST /api/v1/dispatcher/enroll` — user token mints a dispatcher identity.
 /// The key is returned ONCE and only its hash + a preview are persisted (same
 /// discipline as the machine enroll).
@@ -103,11 +98,11 @@ pub struct EnrollResponse {
 pub async fn enroll<S: DispatchCore + crate::hooks::DispatchAccountStore>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
+    headers: HeaderMap,
     Json(req): Json<EnrollRequest>,
-) -> Result<Json<EnrollResponse>, AppError> {
-    // Enrolling a dispatcher requires the `enroll` scope; admin holds
-    // it by ceiling. The dispatcher is owned by the caller's user.
-    ctx.requires(Scope::Enroll).map_err(|s| AppError::new(s, "the enroll scope is required"))?;
+) -> Result<Json<EnrollDispatcherResponse>, AppError> {
+    ctx.requires(Scope::Enroll)
+        .map_err(|s| AppError::new(s, crate::targets::enrollment::ENROLL_REQUIRED))?;
     let user_id = ctx.user_id;
 
     let name = req.name.trim();
@@ -142,12 +137,9 @@ pub async fn enroll<S: DispatchCore + crate::hooks::DispatchAccountStore>(
         None => None,
     };
 
-    // Grant {read, dispatch} ∩ ceiling, read before anything is written so a
-    // DB error fails the enroll rather than minting a scopeless key.
-    let mut grant = cctui_server_kernel::store::acls::user_ceiling(state.pool(), user_id).await?;
-    grant.retain(|s| matches!(s, Scope::Read | Scope::Dispatch));
-
-    insert_dispatcher(
+    let credential = crate::targets::enrollment::credential_hash(&headers)?;
+    let enroller = crate::targets::enrollment::Enroller { ctx: &ctx, credential: &credential };
+    let expires_at = insert_dispatcher(
         state.pool(),
         NewDispatcher {
             id: dispatcher_id,
@@ -160,39 +152,17 @@ pub async fn enroll<S: DispatchCore + crate::hooks::DispatchAccountStore>(
             default_account_provider: provider,
             default_pool_id,
         },
+        &enroller,
     )
     .await?;
 
-    // Mirror the enrollment key into the unified api_keys table. The
-    // dispatcher WS still authenticates via the dispatchers.key_hash path, so
-    // this is for inventory/management parity.
-    let preview = token_preview(&token);
-    if let Err(e) = cctui_server_kernel::auth::register_key(
-        state.pool(),
-        cctui_server_kernel::auth::NewKey {
-            user_id,
-            key_hash: &key_hash,
-            key_preview: Some(&preview),
-            label: Some(name),
-            kind: "dispatcher",
-            machine_id: None,
-            dispatcher_id: Some(dispatcher_id),
-            expires_at: None,
-            passkey_id: None,
-        },
-        grant,
-    )
-    .await
-    {
-        tracing::warn!("failed to register dispatcher key in api_keys: {e}");
-    }
+    tracing::info!(%user_id, %dispatcher_id, name, kind, ?expires_at, "dispatcher enrolled");
 
-    tracing::info!(%user_id, %dispatcher_id, name, kind, "dispatcher enrolled");
-
-    Ok(Json(EnrollResponse {
+    Ok(Json(EnrollDispatcherResponse {
         dispatcher_id,
         dispatcher_key: token,
-        server_version: env!("CARGO_PKG_VERSION"),
+        server_version: env!("CARGO_PKG_VERSION").to_owned(),
+        expires_at,
     }))
 }
 
@@ -305,7 +275,21 @@ struct NewDispatcher<'a> {
         user_id = %row.user_id,
     ),
 )]
-async fn insert_dispatcher(pool: &sqlx::PgPool, row: NewDispatcher<'_>) -> Result<(), AppError> {
+/// Write the dispatcher and its key in one transaction with the grant;
+/// returns the key's expiry.
+async fn insert_dispatcher(
+    pool: &sqlx::PgPool,
+    row: NewDispatcher<'_>,
+    enroller: &crate::targets::enrollment::Enroller<'_>,
+) -> Result<Option<DateTime<Utc>>, AppError> {
+    let mut tx = pool.begin().await?;
+    let grant = crate::targets::enrollment::enrollment_grant(
+        &mut tx,
+        enroller,
+        cctui_server_kernel::key_authority::Enrollee::Dispatcher,
+    )
+    .await?;
+    let expires_at = grant.expires_at();
     sqlx::query(
         "INSERT INTO dispatchers \
            (id, user_id, name, kind, key_hash, key_preview, \
@@ -317,11 +301,11 @@ async fn insert_dispatcher(pool: &sqlx::PgPool, row: NewDispatcher<'_>) -> Resul
     .bind(row.name)
     .bind(row.kind)
     .bind(row.key_hash)
-    .bind(row.key_preview)
+    .bind(&row.key_preview)
     .bind(row.default_account_id)
     .bind(row.default_account_provider)
     .bind(row.default_pool_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| {
         if let sqlx::Error::Database(dbe) = &e
@@ -334,7 +318,24 @@ async fn insert_dispatcher(pool: &sqlx::PgPool, row: NewDispatcher<'_>) -> Resul
         }
         AppError::from(e)
     })?;
-    Ok(())
+    cctui_server_kernel::auth::register_key(
+        &mut *tx,
+        cctui_server_kernel::auth::NewKey {
+            user_id: row.user_id,
+            key_hash: row.key_hash,
+            key_preview: Some(&row.key_preview),
+            label: Some(row.name),
+            kind: "dispatcher",
+            machine_id: None,
+            dispatcher_id: Some(row.id),
+            session_id: None,
+            passkey_id: None,
+        },
+        grant,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(expires_at)
 }
 
 // ---- /api/v1/dispatcher/auth ----
@@ -350,9 +351,16 @@ pub async fn auth<S: DispatchCore>(
     let (dispatcher_id, user_id) = resolve_dispatcher_key(&state, &req.machine_key)
         .await
         .ok_or_else(|| AppError::new(StatusCode::UNAUTHORIZED, "invalid dispatcher key"))?;
+    let key_expires_at: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT expires_at FROM auth_keys WHERE key_hash = $1")
+            .bind(sha256_hex(&req.machine_key))
+            .fetch_optional(state.pool())
+            .await?
+            .flatten();
+    let day = Utc::now() + chrono::Duration::hours(24);
     Ok(Json(DaemonAuthResponse {
         session_token: req.machine_key,
-        expires_at: Utc::now() + chrono::Duration::hours(24),
+        expires_at: key_expires_at.map_or(day, |at| at.min(day)),
         machine_id: dispatcher_id,
         user_id,
         capabilities: cctui_proto::capability::ALL.iter().map(|c| (*c).to_owned()).collect(),
@@ -368,9 +376,29 @@ pub async fn ws<C: DispatcherContext>(
     headers: HeaderMap,
 ) -> Result<response::Response, StatusCode> {
     let token = ws_credential(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
-    let (dispatcher_id, _user_id) =
+    let (dispatcher_id, user_id) =
         resolve_dispatcher_key(&state, &token).await.ok_or(StatusCode::UNAUTHORIZED)?;
-    Ok(ws.on_upgrade(move |socket| handle(socket, state, dispatcher_id)).into_response())
+    let key = DispatcherKey { pool: state.pool().clone(), key: token, dispatcher_id, user_id };
+    Ok(ws.on_upgrade(move |socket| handle(socket, state, key)).into_response())
+}
+
+/// How often the server pings a dispatcher and re-checks its key.
+const DISPATCHER_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// The key a dispatcher socket was admitted with: it holds while it still
+/// resolves to the same dispatcher and owner.
+pub(crate) struct DispatcherKey {
+    pub(crate) pool: sqlx::PgPool,
+    pub(crate) key: String,
+    pub(crate) dispatcher_id: Uuid,
+    pub(crate) user_id: Uuid,
+}
+
+impl CredentialCheck for DispatcherKey {
+    async fn standing(&self) -> Standing {
+        let resolved = live_dispatcher(&self.pool, &self.key).await;
+        Standing::of(resolved, &(self.dispatcher_id, self.user_id))
+    }
 }
 
 /// The dispatcher key from `Authorization: Bearer`. Header only — a `?token=`
@@ -384,29 +412,31 @@ fn ws_credential(headers: &HeaderMap) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Resolve a dispatcher enrollment key to `(dispatcher_id, user_id)`. A
-/// dispatcher key is NOT a machine key, so it does not flow through
-/// [`cctui_server_kernel::auth::AuthConfig::validate`] — it resolves against the
-/// `dispatchers` table directly. Revoked dispatchers and disabled/revoked
-/// owners are rejected.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "resolve_dispatcher_key"),
-)]
 async fn resolve_dispatcher_key(state: &impl DispatchCore, key: &str) -> Option<(Uuid, Uuid)> {
-    let hash = sha256_hex(key);
+    live_dispatcher(state.pool(), key).await.ok().flatten()
+}
+
+/// Resolve a dispatcher key to `(dispatcher_id, user_id)`.
+///
+/// It reads `dispatchers` rather than `AuthConfig::validate`, so a key whose
+/// `auth_keys` row was revoked or has expired is refused here too, as are revoked dispatchers
+/// and disabled or revoked owners.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "live_dispatcher"))]
+pub(crate) async fn live_dispatcher(
+    pool: &sqlx::PgPool,
+    key: &str,
+) -> Result<Option<(Uuid, Uuid)>, sqlx::Error> {
     sqlx::query_as::<_, (Uuid, Uuid)>(
         "SELECT d.id, d.user_id FROM dispatchers d \
          JOIN users u ON u.id = d.user_id \
          WHERE d.key_hash = $1 AND d.revoked_at IS NULL AND d.deleted_at IS NULL \
-         AND u.revoked_at IS NULL AND u.disabled_at IS NULL",
+         AND u.revoked_at IS NULL AND u.disabled_at IS NULL \
+         AND NOT EXISTS (SELECT 1 FROM auth_keys k WHERE k.key_hash = d.key_hash \
+                         AND (k.revoked_at IS NOT NULL OR k.expires_at <= now()))",
     )
-    .bind(&hash)
-    .fetch_optional(state.pool())
+    .bind(sha256_hex(key))
+    .fetch_optional(pool)
     .await
-    .ok()
-    .flatten()
 }
 
 enum Inbound {
@@ -453,10 +483,13 @@ where
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(code.function.name = "handle", dispatcher_id = %dispatcher_id),
+    fields(code.function.name = "handle", dispatcher_id = %key.dispatcher_id),
 )]
-async fn handle(socket: WebSocket, state: impl DispatcherContext, dispatcher_id: Uuid) {
-    let (mut sink, mut stream) = socket.split();
+async fn handle(socket: WebSocket, state: impl DispatcherContext, key: DispatcherKey) {
+    let dispatcher_id = key.dispatcher_id;
+    let (mut sink, stream) = socket.split();
+    let (mut keepalive, lapse) = Keepalive::new(DISPATCHER_KEEPALIVE, key);
+    let mut stream = stream.take_until(Box::pin(lapse.wait()));
     let (tx, mut rx) = mpsc::channel::<DispatcherFrameDown>(64);
 
     // Newest connection wins (mirrors the daemon hub); registered with the
@@ -481,9 +514,6 @@ async fn handle(socket: WebSocket, state: impl DispatcherContext, dispatcher_id:
     // Outbound pump: forward DispatcherFrameDown frames + a periodic Ping so the
     // dispatcher always hears from us within its liveness window.
     let outbound = tokio::spawn(async move {
-        let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(20));
-        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        keepalive.tick().await;
         loop {
             tokio::select! {
                 frame = rx.recv() => {
@@ -493,8 +523,10 @@ async fn handle(socket: WebSocket, state: impl DispatcherContext, dispatcher_id:
                         break;
                     }
                 }
-                _ = keepalive.tick() => {
-                    if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
+                () = keepalive.tick() => {
+                    if keepalive.close_if_lapsed(&mut sink).await
+                        || sink.send(Message::Ping(Vec::new().into())).await.is_err()
+                    {
                         break;
                     }
                 }

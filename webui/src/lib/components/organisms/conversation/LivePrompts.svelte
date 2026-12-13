@@ -1,8 +1,10 @@
 <script lang="ts">
 	// Prompts awaiting the user at the tail of the transcript: the live
 	// AskUserQuestion, the live ExitPlanMode plan, the current task list and any
-	// pending permission requests.
+	// pending permission requests (a folder-trust prompt is one).
 	import PermissionCard from '#lib/components/organisms/PermissionCard.svelte';
+	import TrustCard from '#lib/components/organisms/TrustCard.svelte';
+	import { isTrustRequest } from '#lib/components/organisms/trustCard.ts';
 	import AskQuestionCard from '#lib/components/organisms/AskQuestionCard.svelte';
 	import PlanCard from '#lib/components/organisms/PlanCard.svelte';
 	import TodoCard from '#lib/components/organisms/TodoCard.svelte';
@@ -16,7 +18,8 @@
 		archived,
 		askPreambleHtml,
 		planPreambleHtml,
-		onrespondperm
+		onrespondperm,
+		onopenterminal
 	}: {
 		stream: ConversationStream;
 		lines: Line[];
@@ -24,6 +27,7 @@
 		askPreambleHtml: string | null;
 		planPreambleHtml: string | null;
 		onrespondperm: (requestId: string, allow: boolean, optionId?: string) => void;
+		onopenterminal?: () => void;
 	} = $props();
 
 	// Suppress the live preamble block when the same assistant prose has already
@@ -94,7 +98,11 @@
 {/if}
 
 {#each stream.perms as p (p.request_id)}
-	<PermissionCard req={p} onrespond={(rid, allow, optionId) => onrespondperm(rid, allow, optionId)} />
+	{#if isTrustRequest(p)}
+		<TrustCard req={p} onrespond={onrespondperm} {onopenterminal} />
+	{:else}
+		<PermissionCard req={p} onrespond={(rid, allow, optionId) => onrespondperm(rid, allow, optionId)} />
+	{/if}
 {/each}
 
 <style>

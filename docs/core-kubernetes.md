@@ -35,7 +35,8 @@ supplies the trigger and dispatches through `POST /api/v1/sessions/dispatch`.
    values. Create the named ServiceAccount before dispatching. Pin images by
    digest for production. A toleration permits placement on a tainted node;
    the matching node selector confines the workload to the intended group.
-6. Enroll the dispatcher with `cctui-dispatcher-kube enroll`, including
+6. Enroll the dispatcher with `cctui-dispatcher-kube enroll` and a user or
+   admin key, including
    `--namespace`, `--default-profile` and a worker-reachable
    `--worker-cctui-url`. Persist its returned configuration as a Secret and
    run `ghcr.io/dorskfr/cctui-dispatcher-kube:0.30.0`. Its RBAC needs Jobs,

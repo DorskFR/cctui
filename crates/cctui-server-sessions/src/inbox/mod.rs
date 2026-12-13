@@ -15,6 +15,7 @@ pub mod store;
 #[cfg(test)]
 pub mod store_tests;
 pub mod timer;
+pub mod verdict;
 
 pub use cctui_server_kernel::sessions_types::{Source, session_lane_key};
 use serde::{Deserialize, Serialize};

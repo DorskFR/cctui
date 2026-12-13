@@ -386,6 +386,20 @@ pub use cctui_proto::api::events::EventRecord;
 pub async fn record_now(
     pool: &sqlx::PgPool,
     bus: &Bus,
+    event: Event,
+) -> Result<EventRecord, sqlx::Error> {
+    let row = insert(pool, pool, event).await?;
+    bus.publish_server(cctui_proto::ws::ServerEvent::Event { event: row.clone() });
+    Ok(row)
+}
+
+/// Enrich `event` from `pool` and insert it on `exec`, without publishing.
+///
+/// For a caller whose change and audit row share a transaction: publish the
+/// returned row once it commits.
+pub async fn insert(
+    pool: &sqlx::PgPool,
+    exec: impl sqlx::PgExecutor<'_>,
     mut event: Event,
 ) -> Result<EventRecord, sqlx::Error> {
     enrich(pool, &mut event).await;
@@ -404,10 +418,9 @@ pub async fn record_now(
     .bind(event.actor.to_string())
     .bind(&summary)
     .bind(&event.detail)
-    .fetch_one(pool)
+    .fetch_one(exec)
     .await?;
     tracing::debug!(id = row.id, kind = %event.kind, %summary, "lifecycle event recorded");
-    bus.publish_server(cctui_proto::ws::ServerEvent::Event { event: row.clone() });
     Ok(row)
 }
 

@@ -10,6 +10,8 @@ use uuid::Uuid;
 pub enum SkillError {
     #[error("invalid skill name")]
     InvalidName,
+    #[error("skill bundle larger than {MAX_SKILL_BYTES} bytes")]
+    TooLarge,
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
@@ -21,6 +23,9 @@ pub struct SkillStats {
 }
 
 const BUNDLE_SUFFIX: &str = ".tar.zst";
+
+/// Largest bundle an upload may store.
+pub const MAX_SKILL_BYTES: u64 = 50 * 1024 * 1024;
 
 /// Everything `skill_registry` still points at, for [`SkillStore::sweep_orphans`].
 #[derive(Debug, Default)]
@@ -189,13 +194,16 @@ impl SkillStore {
                 if n == 0 {
                     break;
                 }
-                hasher.update(&buf[..n]);
                 size += n as u64;
+                if size > MAX_SKILL_BYTES {
+                    return Err(SkillError::TooLarge);
+                }
+                hasher.update(&buf[..n]);
                 file.write_all(&buf[..n]).await?;
             }
             file.flush().await?;
             drop(file);
-            Ok::<_, std::io::Error>(SkillStats {
+            Ok::<_, SkillError>(SkillStats {
                 sha256: hex::encode(hasher.finalize()),
                 size_bytes: size,
             })
@@ -209,7 +217,7 @@ impl SkillStore {
             }
             Err(e) => {
                 let _ = fs::remove_file(&partial_path).await;
-                Err(e.into())
+                Err(e)
             }
         }
     }
@@ -263,6 +271,37 @@ pub fn validate_name(s: &str) -> Result<(), SkillError> {
 mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
+
+    async fn files_under(dir: &Path) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            let mut entries = tokio::fs::read_dir(&d).await.unwrap();
+            while let Some(entry) = entries.next_entry().await.unwrap() {
+                if entry.file_type().await.unwrap().is_dir() {
+                    stack.push(entry.path());
+                } else {
+                    found.push(entry.path());
+                }
+            }
+        }
+        found
+    }
+
+    #[tokio::test]
+    async fn a_bundle_past_the_cap_is_refused_and_leaves_no_partial_file() {
+        assert_eq!(MAX_SKILL_BYTES, 50 * 1024 * 1024);
+        let dir = tempfile::tempdir().unwrap();
+        let store = SkillStore::new(dir.path().to_path_buf());
+        let owner = Uuid::new_v4();
+        let body = tokio::io::repeat(0).take(MAX_SKILL_BYTES + 1);
+
+        let outcome = store.write(owner, "too-big", body).await;
+
+        assert!(outcome.is_err(), "a bundle past the cap is stored: {outcome:?}");
+        assert!(!store.path_of(owner, "too-big").exists(), "no stored bundle");
+        assert_eq!(files_under(dir.path()).await, Vec::<PathBuf>::new(), "no partial file");
+    }
 
     #[tokio::test]
     async fn write_roundtrip_hashes_and_renames() {

@@ -11,7 +11,7 @@ use crate::state::AppState;
 use cctui_server_kernel::auth::{AuthContext, Scope};
 
 const READ_ONLY: &[Scope] = &[Scope::Read];
-const DISPATCH: &[Scope] = &[Scope::Read, Scope::Dispatch];
+const SPAWN: &[Scope] = &[Scope::Read, Scope::Spawn];
 
 fn caller(user_id: Uuid, scopes: &[Scope]) -> AuthContext {
     AuthContext {
@@ -19,6 +19,7 @@ fn caller(user_id: Uuid, scopes: &[Scope]) -> AuthContext {
         key_id: Uuid::new_v4(),
         machine_id: None,
         scopes: scopes.iter().copied().collect(),
+        expires_at: None,
     }
 }
 
@@ -101,7 +102,7 @@ async fn queue(state: &AppState, sid: &str, user: Uuid) -> Uuid {
     let at = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
     let (_, Json(resp)) = cctui_server_sessions::routes::scheduled_messages::schedule(
         state,
-        &caller(user, DISPATCH),
+        &caller(user, SPAWN),
         sid,
         "later",
         &at,
@@ -124,17 +125,17 @@ pub(super) async fn queue_state(pool: &sqlx::PgPool, id: Uuid) -> (String, Optio
 }
 
 async fn due(state: &AppState, row: ClaimedRow) {
-    let (turn_id, attempts) = (row.turn_id, row.attempts);
+    let held = row.held();
     let outcome = deliver_due(state, row).await;
-    let _ = settle(&state.pool, turn_id, attempts, outcome).await.unwrap();
+    let _ = settle(&state.pool, held, outcome).await.unwrap();
 }
 
 #[tokio::test]
-async fn a_reply_that_wakes_the_worker_needs_dispatch_a_live_one_does_not() {
-    let name = "a_reply_that_wakes_the_worker_needs_dispatch_a_live_one_does_not";
+async fn a_reply_that_wakes_the_worker_needs_spawn_a_live_one_does_not() {
+    let name = "a_reply_that_wakes_the_worker_needs_spawn_a_live_one_does_not";
     let Some(state) = state(name).await else { return };
     let pool = state.pool.clone();
-    let (owner, machine) = seed_owner(&pool, DISPATCH).await;
+    let (owner, machine) = seed_owner(&pool, SPAWN).await;
     let mut rx = daemon(&state, machine);
     let asleep = seed_session(&pool, owner, machine, "hibernated").await;
     let live = seed_session(&pool, owner, machine, "idle").await;
@@ -155,8 +156,8 @@ async fn a_reply_that_wakes_the_worker_needs_dispatch_a_live_one_does_not() {
     assert!(rx.try_recv().is_err());
     assert_eq!(queue_state(&pool, scheduled).await.0, "scheduled", "left for its owner");
 
-    assert_eq!(reply(&state, caller(owner, DISPATCH), &asleep).await, Ok(()));
-    assert!(replied(&mut rx), "a dispatch key wakes the worker");
+    assert_eq!(reply(&state, caller(owner, SPAWN), &asleep).await, Ok(()));
+    assert!(replied(&mut rx), "a spawn key wakes the worker");
 
     assert_eq!(reply(&state, caller(owner, READ_ONLY), &live).await, Ok(()));
     assert!(replied(&mut rx), "typing into a live session is unchanged");
@@ -173,7 +174,7 @@ async fn send_at(state: &AppState, sid: &str, at: &str) -> cctui_server_kernel::
     let body = serde_json::json!({ "content": "later", "deliver_at": at });
     let sent = cctui_server_sessions::routes::sessions::send_message(
         State(state.clone()),
-        Extension(caller(Uuid::new_v4(), DISPATCH)),
+        Extension(caller(Uuid::new_v4(), SPAWN)),
         Path(sid.to_owned()),
         Json(serde_json::from_value(body).unwrap()),
     )
@@ -207,11 +208,11 @@ async fn with_scheduling_off_a_send_goes_out_now_and_queues_nothing() {
     let Some(mut state) = state(name).await else { return };
     state.config.features = FeatureSet::all().without(Feature::Scheduling);
     let pool = state.pool.clone();
-    let (owner, machine) = seed_owner(&pool, DISPATCH).await;
+    let (owner, machine) = seed_owner(&pool, SPAWN).await;
     let mut rx = daemon(&state, machine);
     let live = seed_session(&pool, owner, machine, "idle").await;
 
-    assert_eq!(reply(&state, caller(owner, DISPATCH), &live).await, Ok(()));
+    assert_eq!(reply(&state, caller(owner, SPAWN), &live).await, Ok(()));
     assert!(replied(&mut rx), "a plain send is dispatched immediately");
 
     let at = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
@@ -235,7 +236,7 @@ async fn a_scheduled_redacted_span_is_stored_sealed_and_delivered_real() {
     let Some(state) = state(name).await else { return };
     cctui_server_kernel::crypto::install_vault_key(vec![7u8; 32]);
     let pool = state.pool.clone();
-    let (owner, machine) = seed_owner(&pool, DISPATCH).await;
+    let (owner, machine) = seed_owner(&pool, SPAWN).await;
     let mut rx = daemon(&state, machine);
     let live = seed_session(&pool, owner, machine, "idle").await;
     let content = "log in with <redacted>hunter2-xyz</redacted> please";
@@ -243,7 +244,7 @@ async fn a_scheduled_redacted_span_is_stored_sealed_and_delivered_real() {
 
     let (_, Json(resp)) = cctui_server_sessions::routes::scheduled_messages::schedule(
         &state,
-        &caller(owner, DISPATCH),
+        &caller(owner, SPAWN),
         &live,
         content,
         &at,
@@ -282,11 +283,11 @@ async fn a_scheduled_redacted_span_is_stored_sealed_and_delivered_real() {
 }
 
 #[tokio::test]
-async fn a_due_wake_is_refused_once_its_scheduler_lost_dispatch() {
-    let name = "a_due_wake_is_refused_once_its_scheduler_lost_dispatch";
+async fn a_due_wake_is_refused_once_its_scheduler_lost_spawn() {
+    let name = "a_due_wake_is_refused_once_its_scheduler_lost_spawn";
     let Some(state) = state(name).await else { return };
     let pool = state.pool.clone();
-    let (owner, machine) = seed_owner(&pool, DISPATCH).await;
+    let (owner, machine) = seed_owner(&pool, SPAWN).await;
     let mut rx = daemon(&state, machine);
     let asleep = seed_session(&pool, owner, machine, "hibernated").await;
     let live = seed_session(&pool, owner, machine, "idle").await;
@@ -298,7 +299,7 @@ async fn a_due_wake_is_refused_once_its_scheduler_lost_dispatch() {
     due(&state, row).await;
     let (st, err) = queue_state(&pool, to_asleep).await;
     assert_eq!(st, "dead");
-    assert!(err.is_some_and(|e| e.contains("dispatch")), "the refusal is recorded");
+    assert!(err.is_some_and(|e| e.contains("spawn scope")), "the refusal is recorded");
     assert!(rx.try_recv().is_err(), "the worker is not woken");
 
     let row = claim_one(&pool, &live, to_live).await.unwrap().expect("claimed");
@@ -306,10 +307,10 @@ async fn a_due_wake_is_refused_once_its_scheduler_lost_dispatch() {
     assert_eq!(queue_state(&pool, to_live).await.0, "sent", "a live worker still gets it");
     assert!(replied(&mut rx));
 
-    set_ceiling(&pool, owner, DISPATCH).await;
+    set_ceiling(&pool, owner, SPAWN).await;
     let again = queue(&state, &asleep, owner).await;
     let row = claim_one(&pool, &asleep, again).await.unwrap().expect("claimed");
     due(&state, row).await;
     assert_eq!(queue_state(&pool, again).await.0, "sent");
-    assert!(replied(&mut rx), "with dispatch the due message wakes the worker");
+    assert!(replied(&mut rx), "with spawn the due message wakes the worker");
 }

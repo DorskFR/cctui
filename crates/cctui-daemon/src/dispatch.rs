@@ -17,9 +17,9 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::client::ServerClient;
-
 use crate::adapters::acp::rows::{self, AgentRow};
+use crate::adapters::agent_mcp::AgentMcp;
+use crate::client::ServerClient;
 
 /// Default result-file path the worker entrypoint's callback trap reads
 /// (`RESULT_FILE`, matching `deploy/worker-entrypoint.sh`).
@@ -398,30 +398,60 @@ fn stop_reason_of(detail: Option<&str>) -> String {
     }
 }
 
+static SERVER_LINK: OnceLock<(ServerClient, String)> = OnceLock::new();
+
+/// The server and machine key a one-shot resolves its launch grant with.
+fn register_server(server: &ServerClient, machine_key: &str) {
+    let _ = SERVER_LINK.set((server.clone(), machine_key.to_owned()));
+}
+
+/// The `CctuiAgent` relay for the dispatched session `session_key`: present
+/// only when the server grants it a spawn capability.
+pub async fn agent_relay(session_key: &str) -> Option<AgentMcp> {
+    let (server, machine_key) = SERVER_LINK.get()?;
+    if session_key.trim().is_empty() || !crate::agenttool::is_available(machine_key) {
+        return None;
+    }
+    let capability = match server.gateway_env(machine_key, session_key).await {
+        Ok(resp) => resp.spawn_capability,
+        Err(err) => {
+            tracing::warn!(%err, session_key, "dispatch: spawn grant unavailable, no CctuiAgent");
+            None
+        }
+    };
+    let relay = AgentMcp::for_capability(session_key, capability.as_ref());
+    tracing::info!(session_key, relay = relay.is_some(), "dispatch: resolved the CctuiAgent relay");
+    relay
+}
+
 /// Run one dispatched turn on a one-shot adapter and write its verdict.
 ///
 /// # Errors
 /// The verdict could not be written; every harness failure is still a
 /// written `failed` verdict.
 pub async fn run_one_shot(adapter: DispatchAdapter, payload: &Value) -> anyhow::Result<()> {
+    const NOT_ONE_SHOT: &str = "claude-code is dispatched through the control socket, not one-shot";
+    if !adapter.is_one_shot() {
+        anyhow::bail!(NOT_ONE_SHOT);
+    }
     let flow = format!("{}-dispatch", adapter.id());
+    let relay = agent_relay(&std::env::var("SESSION_ID").unwrap_or_default()).await;
     let outcome = match adapter {
-        DispatchAdapter::ClaudeCode => {
-            anyhow::bail!("claude-code is dispatched through the control socket, not one-shot")
-        }
+        DispatchAdapter::ClaudeCode => anyhow::bail!(NOT_ONE_SHOT),
         DispatchAdapter::Codex => {
-            let dispatch = crate::dispatch_codex::CodexDispatch::from_payload(payload)?;
+            let dispatch =
+                crate::dispatch_codex::CodexDispatch::from_payload(payload)?.with_agent_mcp(relay);
             return dispatch.run().await;
         }
         DispatchAdapter::OpenCode => {
             match crate::adapters::opencode::oneshot::OneShot::from_payload(payload) {
-                Ok(one) => one.run(event_sink()).await,
+                Ok(one) => one.with_agent_mcp(relay).run(event_sink()).await,
                 Err(err) => Outcome::failed(err.to_string()),
             }
         }
         DispatchAdapter::Acp(row) => {
             match crate::adapters::acp::oneshot::OneShot::from_payload(row, payload) {
-                Ok(one) => one.run(event_sink()).await,
+                Ok(one) => one.with_agent_mcp(relay).run(event_sink()).await,
                 Err(err) => Outcome::failed(err.to_string()),
             }
         }
@@ -498,6 +528,7 @@ pub fn start_result_relay(server: ServerClient, machine_key: String, shutdown: C
     if !std::env::var("TASK_PAYLOAD_JSON").is_ok_and(|p| !p.is_empty()) {
         return;
     }
+    register_server(&server, &machine_key);
     let path = PathBuf::from(result_file());
     tokio::spawn(async move {
         let mut relay = ResultRelay::default();
