@@ -470,30 +470,47 @@ async fn the_env_is_served_only_to_a_worker_key_that_still_authenticates() {
             .await
             .unwrap();
         let dispatcher = seed_expiring_dispatcher(&pool, user, "1 day").await;
-        let req = request(Uuid::new_v4());
-        register_by(&pool, &req, dispatcher, user).await;
-        let key = worker_key(&pool, user, &req.machine_key).await;
-        cctui_server_kernel::key_authority::bind_worker_key(&pool, key, dispatcher).await.unwrap();
-        claim(&pool, req.dispatch_id, &pod("cctui-worker-0123456789ab-x7k2p")).await.unwrap();
+        let pod = pod("cctui-worker-0123456789ab-x7k2p");
+        let registered = |machine_key: &'static str| {
+            let pool = pool.clone();
+            let pod = pod.clone();
+            async move {
+                let mut req = request(Uuid::new_v4());
+                req.machine_key = machine_key.to_owned();
+                register_by(&pool, &req, dispatcher, user).await;
+                let key = worker_key(&pool, user, &req.machine_key).await;
+                cctui_server_kernel::key_authority::bind_worker_key(&pool, key, dispatcher)
+                    .await
+                    .unwrap();
+                claim(&pool, req.dispatch_id, &pod).await.unwrap();
+                (req, key)
+            }
+        };
         let set = |sql: &'static str, id: Uuid| {
             let pool = pool.clone();
             async move { sqlx::query(sql).bind(id).execute(&pool).await.unwrap() }
         };
-        let take = || take_env(&pool, req.dispatch_id, &req.machine_key);
+        let take = |req: &RegisterRequest| {
+            let (pool, id, key) = (pool.clone(), req.dispatch_id, req.machine_key.clone());
+            async move { take_env(&pool, id, &key).await.unwrap() }
+        };
 
+        let (req, key) = registered("cctui_m_reversible").await;
         set("UPDATE auth_keys SET revoked_at = now() WHERE id = $1", key).await;
-        assert_eq!(take().await.unwrap(), None, "a revoked worker key");
+        assert_eq!(take(&req).await, None, "a revoked worker key");
         set("UPDATE auth_keys SET revoked_at = NULL, expires_at = now() WHERE id = $1", key).await;
-        assert_eq!(take().await.unwrap(), None, "an expired worker key");
+        assert_eq!(take(&req).await, None, "an expired worker key");
         set("UPDATE auth_keys SET expires_at = now() + interval '1 hour' WHERE id = $1", key).await;
-        set("UPDATE auth_keys SET revoked_at = now() WHERE dispatcher_id = $1", dispatcher).await;
-        assert_eq!(take().await.unwrap(), None, "a worker key whose dispatcher is revoked");
         set("UPDATE users SET disabled_at = now() WHERE id = $1", user).await;
-        set("UPDATE auth_keys SET revoked_at = NULL WHERE dispatcher_id = $1", dispatcher).await;
-        assert_eq!(take().await.unwrap(), None, "a worker key whose owner is disabled");
+        assert_eq!(take(&req).await, None, "a worker key whose owner is disabled");
         set("UPDATE users SET disabled_at = NULL WHERE id = $1", user).await;
+        assert_eq!(take(&req).await.as_deref(), Some("sealed-env"), "kept until then");
 
-        assert_eq!(take().await.unwrap().as_deref(), Some("sealed-env"), "kept until then");
+        let (req, _) = registered("cctui_m_dispatcher_revoked").await;
+        set("UPDATE auth_keys SET revoked_at = now() WHERE dispatcher_id = $1", dispatcher).await;
+        assert_eq!(take(&req).await, None, "a worker key whose dispatcher is revoked");
+        set("UPDATE auth_keys SET revoked_at = NULL WHERE dispatcher_id = $1", dispatcher).await;
+        assert_eq!(take(&req).await, None, "and it stays revoked when the dispatcher returns");
     })
     .await;
 }

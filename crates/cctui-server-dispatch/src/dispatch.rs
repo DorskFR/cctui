@@ -193,8 +193,9 @@ async fn preset_issuer(
         None => None,
     };
     if let (Some(id), Some(hash)) = (writer_key_id, writer.as_deref()) {
+        let as_writer = AuthContext { key_id: id, ..acting.clone() };
         let locked =
-            cctui_server_kernel::key_authority::lock_caller(tx, acting, hash, acting.user_id)
+            cctui_server_kernel::key_authority::lock_caller(tx, &as_writer, hash, acting.user_id)
                 .await
                 .map_err(|e| mint_failed(&e))?;
         if let Some(writer) = locked {

@@ -357,14 +357,8 @@ async fn a_worker_key_authenticates_only_while_its_dispatcher_does() {
     let name = "a_worker_key_authenticates_only_while_its_dispatcher_does";
     cctui_server_kernel::test_support::with_isolated_database(name, |pool| async move {
         cctui_server_kernel::schema::core::bootstrap(&pool).await.unwrap();
-        let w = Worker::new(pool).await;
+        let w = Worker::new(pool.clone()).await;
         w.check("a live dispatcher", true).await;
-
-        let key = "UPDATE auth_keys SET revoked_at = now() WHERE id = $1";
-        w.set(key, w.dispatcher_key).await;
-        w.check("its dispatcher key revoked", false).await;
-        w.set("UPDATE auth_keys SET revoked_at = NULL WHERE id = $1", w.dispatcher_key).await;
-        w.check("its dispatcher key restored", true).await;
 
         w.set("UPDATE auth_keys SET expires_at = now() WHERE id = $1", w.dispatcher_key).await;
         w.check("its dispatcher key expired", false).await;
@@ -387,6 +381,14 @@ async fn a_worker_key_authenticates_only_while_its_dispatcher_does() {
         let delete = "UPDATE dispatchers SET revoked_at = now(), deleted_at = now() WHERE id = $1";
         w.set(delete, w.dispatcher).await;
         w.check("its dispatcher deleted", false).await;
+
+        let revoked = Worker::new(pool).await;
+        let key = "UPDATE auth_keys SET revoked_at = now() WHERE id = $1";
+        revoked.set(key, revoked.dispatcher_key).await;
+        revoked.check("its dispatcher key revoked", false).await;
+        let restore = "UPDATE auth_keys SET revoked_at = NULL WHERE id = $1";
+        revoked.set(restore, revoked.dispatcher_key).await;
+        revoked.check("its dispatcher key restored: the worker key stays revoked", false).await;
     })
     .await;
 }
@@ -617,6 +619,7 @@ impl PresetOwner {
             name: format!("machine-{}", Uuid::new_v4()),
             prompt: "triage the feed".into(),
             machine_id: Some(self.owner.machine),
+            working_dir: Some("/w".into()),
             ..Default::default()
         }
     }

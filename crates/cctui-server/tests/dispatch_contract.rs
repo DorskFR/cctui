@@ -1156,7 +1156,8 @@ async fn a_failed_dispatch_or_a_refused_replay_clears_the_pending_handle() {
     assert_eq!(detail, ("refused".to_owned(), Some("image pull failed".to_owned())));
 }
 
-async fn presented_key(f: &Fixture, expires_in: Option<chrono::Duration>) -> String {
+/// A stored key `f` now authenticates as, and its hash.
+async fn presented_key(f: &mut Fixture, expires_in: Option<chrono::Duration>) -> String {
     use cctui_server_kernel::auth::{NewKey, mint_secret, register_key, sha256_hex, user_token};
     let token = user_token(&mint_secret());
     let hash = sha256_hex(&token);
@@ -1175,7 +1176,7 @@ async fn presented_key(f: &Fixture, expires_in: Option<chrono::Duration>) -> Str
         [Scope::Read, Scope::Dispatch],
         expires_in.map(|d| chrono::Utc::now() + d),
     );
-    register_key(&f.host.pool, key, grant).await.unwrap();
+    f.ctx.key_id = register_key(&f.host.pool, key, grant).await.unwrap();
     hash
 }
 
@@ -1184,7 +1185,7 @@ async fn a_presented_key_bounds_the_worker_key_by_its_stored_expiry_and_binds_it
     let Some(mut f) = Fixture::new(StatusCode::OK, json!({"handle":"job/review"})).await else {
         return;
     };
-    let hash = presented_key(&f, Some(chrono::Duration::minutes(10))).await;
+    let hash = presented_key(&mut f, Some(chrono::Duration::minutes(10))).await;
     let mut request = Fixture::request(json!({}));
     request.timeout = Some(600);
     let _ = execute_dispatch(&f.host, &f.ctx, Credential::Presented(&hash), request).await.unwrap();
@@ -1205,10 +1206,10 @@ async fn a_presented_key_bounds_the_worker_key_by_its_stored_expiry_and_binds_it
 
 #[tokio::test]
 async fn a_presented_key_revoked_since_it_authenticated_mints_nothing() {
-    let Some(f) = Fixture::new(StatusCode::OK, json!({"handle":"job/review"})).await else {
+    let Some(mut f) = Fixture::new(StatusCode::OK, json!({"handle":"job/review"})).await else {
         return;
     };
-    let hash = presented_key(&f, None).await;
+    let hash = presented_key(&mut f, None).await;
     sqlx::query("UPDATE auth_keys SET revoked_at = now() WHERE key_hash = $1")
         .bind(&hash)
         .execute(&f.host.pool)
