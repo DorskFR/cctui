@@ -86,7 +86,8 @@ async fn provisioning(
 /// `cctui logout --revoke` leaves nothing live behind.
 ///
 /// A machine key is refused: the daemon's credential is not a session a human
-/// may end from a client, and the env admin token has no row to revoke.
+/// may end from a client. So is the env admin token: it is retired by removing
+/// it from the server's configuration.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "revoke_current_key", user_id = %ctx.user_id))]
 pub async fn revoke_current_key<S: IdentityContext>(
     State(state): State<S>,
@@ -96,12 +97,6 @@ pub async fn revoke_current_key<S: IdentityContext>(
     if ctx.machine_id.is_some() {
         return Err(AppError::new(StatusCode::FORBIDDEN, "a machine key cannot revoke itself"));
     }
-    if ctx.key_id.is_nil() {
-        return Err(AppError::new(
-            StatusCode::FORBIDDEN,
-            "the environment admin token cannot be revoked",
-        ));
-    }
     // Revoke by hash, not by id: `ctx.key_id` is the `auth_keys` row, and the
     // mirrors `resolve` falls back on key off the hash under their own ids. A
     // revoke that misses one of them leaves the credential working through the
@@ -110,6 +105,20 @@ pub async fn revoke_current_key<S: IdentityContext>(
         return Err(AppError::new(StatusCode::BAD_REQUEST, "no bearer credential to revoke"));
     };
     let hash = cctui_server_kernel::auth::sha256_hex(&token);
+    let env_admin: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM auth_keys WHERE key_hash = $1 AND kind = $2)",
+    )
+    .bind(&hash)
+    .bind(cctui_server_kernel::key_authority::ENV_ADMIN_KIND)
+    .fetch_one(state.pool())
+    .await?;
+    if env_admin || ctx.key_id.is_nil() {
+        return Err(AppError::new(
+            StatusCode::FORBIDDEN,
+            "the environment admin token is configured on the server: remove it from \
+             CCTUI_ADMIN_TOKENS to retire it",
+        ));
+    }
 
     let mut tx = state.pool().begin().await?;
     let retired = retire_hash(&mut tx, &hash).await?;

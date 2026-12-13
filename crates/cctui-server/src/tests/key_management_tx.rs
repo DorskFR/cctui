@@ -1462,3 +1462,242 @@ async fn a_dispatcher_revoking_its_own_key_drops_its_cached_workers() {
     assert!(auth.validate(&crew.worker).await.is_none(), "a cached worker outlived its dispatcher");
     cleanup(&db.pool, &[me]).await;
 }
+
+async fn ceiling_of(pool: &sqlx::PgPool, uid: Uuid) -> Vec<String> {
+    sqlx::query_scalar("SELECT scope FROM user_acls WHERE user_id = $1 ORDER BY scope")
+        .bind(uid)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn only_a_provisioning_sign_in_widens_a_ceiling() {
+    let name = "only_a_provisioning_sign_in_widens_a_ceiling";
+    let Some(db) = db(name).await else { return };
+    let admin = seed_user(&db.pool, &Scope::all()).await;
+    let brief = expiring(&db.pool, admin, &Scope::all()).await;
+    let target = seed_user(&db.pool, &USER).await;
+    let uri = format!("/users/{target}/acls");
+    let set = |scopes: Value| Some(json!({ "scopes": scopes }));
+
+    let wide = json!(["read", "spawn", "dispatch", "admin"]);
+    let (code, out) =
+        call(db.state.clone(), brief.token.clone(), Method::PATCH, uri.clone(), set(wide.clone()))
+            .await;
+    assert_eq!(code, StatusCode::FORBIDDEN, "a 1-day admin key raised a ceiling: {out}");
+    assert_eq!(ceiling_of(&db.pool, target).await, ["dispatch", "read", "spawn"]);
+
+    let (code, out) = call(
+        db.state.clone(),
+        brief.token.clone(),
+        Method::PATCH,
+        uri.clone(),
+        set(json!(["read"])),
+    )
+    .await;
+    assert_eq!(code, StatusCode::NO_CONTENT, "narrowing needs only an admin: {out}");
+    assert_eq!(ceiling_of(&db.pool, target).await, ["read"]);
+
+    let signed_in = primary(&db.pool, admin).await;
+    let (code, out) =
+        call(db.state.clone(), signed_in.token.clone(), Method::PATCH, uri, set(wide)).await;
+    assert_eq!(code, StatusCode::NO_CONTENT, "{out}");
+    assert_eq!(ceiling_of(&db.pool, target).await, ["admin", "dispatch", "read", "spawn"]);
+    cleanup(&db.pool, &[admin, target]).await;
+}
+
+async fn disabled(pool: &sqlx::PgPool, uid: Uuid) -> bool {
+    sqlx::query_scalar("SELECT disabled_at IS NOT NULL FROM users WHERE id = $1")
+        .bind(uid)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn only_a_provisioning_sign_in_re_enables_a_user() {
+    let name = "only_a_provisioning_sign_in_re_enables_a_user";
+    let Some(db) = db(name).await else { return };
+    let admin = seed_user(&db.pool, &Scope::all()).await;
+    let brief = expiring(&db.pool, admin, &Scope::all()).await;
+    let target = seed_user(&db.pool, &USER).await;
+    let uri = format!("/admin/users/{target}");
+    let flag = |on: bool| Some(json!({ "disabled": on }));
+
+    let (code, out) =
+        call(db.state.clone(), brief.token.clone(), Method::PATCH, uri.clone(), flag(true)).await;
+    assert_eq!(code, StatusCode::NO_CONTENT, "disabling needs only an admin: {out}");
+    assert!(disabled(&db.pool, target).await);
+    let (code, out) =
+        call(db.state.clone(), brief.token.clone(), Method::PATCH, uri.clone(), flag(false)).await;
+    assert_eq!(code, StatusCode::FORBIDDEN, "a 1-day admin key re-enabled a user: {out}");
+    assert!(disabled(&db.pool, target).await, "the user stays disabled");
+
+    let signed_in = primary(&db.pool, admin).await;
+    let (code, out) =
+        call(db.state.clone(), signed_in.token.clone(), Method::PATCH, uri, flag(false)).await;
+    assert_eq!(code, StatusCode::NO_CONTENT, "{out}");
+    assert!(!disabled(&db.pool, target).await);
+    cleanup(&db.pool, &[admin, target]).await;
+}
+
+async fn machine_key_id(pool: &sqlx::PgPool, machine: Uuid) -> Uuid {
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM auth_keys WHERE machine_id = $1")
+        .bind(machine)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE auth_keys SET last_used_at = now() WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    id
+}
+
+async fn machine_row_free(pool: &sqlx::PgPool, machine: Uuid) -> Result<(), sqlx::Error> {
+    let mut probe = pool.begin().await.unwrap();
+    let free = sqlx::query("SELECT id FROM machines WHERE id = $1 FOR UPDATE NOWAIT")
+        .bind(machine)
+        .execute(&mut *probe)
+        .await
+        .map(drop);
+    probe.rollback().await.unwrap();
+    free
+}
+
+#[tokio::test]
+async fn revoking_a_machine_takes_its_keys_before_its_row() {
+    let name = "revoking_a_machine_takes_its_keys_before_its_row";
+    let Some(db) = db(name).await else { return };
+    let admin = seed_user(&db.pool, &Scope::all()).await;
+    let admin_key = key(&db.pool, admin, &Scope::all()).await;
+    let owner = seed_user(&db.pool, &USER).await;
+    let host = machine(&db.pool, owner, None).await;
+    let host_key = machine_key_id(&db.pool, host.id).await;
+
+    let (lock, holder) = hold(&db.pool, &[host_key]).await;
+    let uri = format!("/admin/machines/{}", host.id);
+    let revoke = spawn_call(&db, &admin_key.token, Method::DELETE, uri, None);
+    wait_behind(&db.url, holder).await;
+    let free = machine_row_free(&db.pool, host.id).await;
+    assert!(free.is_ok(), "the revoke held the machine row while waiting for its key: {free:?}");
+    lock.commit().await.unwrap();
+
+    let (code, out) = revoke.await.unwrap();
+    assert_eq!(code, StatusCode::NO_CONTENT, "{out}");
+    assert!(!authenticates(&db.pool, &host.token).await);
+    cleanup(&db.pool, &[admin, owner]).await;
+}
+
+#[tokio::test]
+async fn deenrolling_takes_the_keys_before_the_machine_row() {
+    let name = "deenrolling_takes_the_keys_before_the_machine_row";
+    let Some(db) = db(name).await else { return };
+    let owner = seed_user(&db.pool, &USER).await;
+    let host = machine(&db.pool, owner, None).await;
+    let host_key = machine_key_id(&db.pool, host.id).await;
+    assert!(authenticates(&db.pool, &host.token).await);
+
+    let (lock, holder) = hold(&db.pool, &[host_key]).await;
+    let deenroll = spawn_call(&db, &host.token, Method::POST, "/deenroll".into(), None);
+    wait_behind(&db.url, holder).await;
+    let free = machine_row_free(&db.pool, host.id).await;
+    assert!(free.is_ok(), "deenroll held the machine row while waiting for its key: {free:?}");
+    let gone: bool =
+        sqlx::query_scalar("SELECT deleted_at IS NOT NULL FROM machines WHERE id = $1")
+            .bind(host.id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert!(!gone, "the machine was deleted while its key still authenticated");
+    lock.commit().await.unwrap();
+
+    let (code, out) = deenroll.await.unwrap();
+    assert_eq!(code, StatusCode::NO_CONTENT, "{out}");
+    assert!(!authenticates(&db.pool, &host.token).await);
+    cleanup(&db.pool, &[owner]).await;
+}
+
+#[tokio::test]
+async fn rotation_keeps_a_machine_keys_narrower_grant() {
+    let name = "rotation_keeps_a_machine_keys_narrower_grant";
+    let Some(db) = db(name).await else { return };
+    let admin = seed_user(&db.pool, &Scope::all()).await;
+    let admin_key = key(&db.pool, admin, &Scope::all()).await;
+    let owner = seed_user(&db.pool, &USER).await;
+    let host =
+        machine(&db.pool, owner, Some(chrono::Utc::now() + chrono::Duration::days(10))).await;
+
+    let (code, out) = rotate(&db, &admin_key.token, host.id).await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    let fresh: Uuid = sqlx::query_scalar("SELECT id FROM auth_keys WHERE key_hash = $1")
+        .bind(sha256_hex(out["key"].as_str().unwrap()))
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(grant_of(&db.pool, fresh).await, ["read"], "rotation widened a read-only machine");
+    cleanup(&db.pool, &[admin, owner]).await;
+}
+
+async fn keyless_dispatcher(pool: &sqlx::PgPool, uid: Uuid) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO dispatchers (id, user_id, name, kind, key_hash, key_preview) \
+         VALUES ($1, $2, $3, 'http', $4, 'prev')",
+    )
+    .bind(id)
+    .bind(uid)
+    .bind(format!("legacy-{id}"))
+    .bind(sha256_hex(&mint_secret()))
+    .execute(pool)
+    .await
+    .unwrap();
+    id
+}
+
+#[tokio::test]
+async fn a_keyless_dispatcher_is_retired_only_by_a_full_permanent_key() {
+    let name = "a_keyless_dispatcher_is_retired_only_by_a_full_permanent_key";
+    let Some(db) = db(name).await else { return };
+    let me = seed_user(&db.pool, &ENROLLER).await;
+    let narrow = key(&db.pool, me, &[Scope::Read, Scope::Enroll]).await;
+    let brief = expiring(&db.pool, me, &ENROLLER).await;
+    let full = key(&db.pool, me, &ENROLLER).await;
+    let target = keyless_dispatcher(&db.pool, me).await;
+    let uri = format!("/dispatchers/{target}");
+
+    for caller in [&narrow, &brief] {
+        let (code, out) =
+            call(db.state.clone(), caller.token.clone(), Method::DELETE, uri.clone(), None).await;
+        assert_eq!(
+            code,
+            StatusCode::FORBIDDEN,
+            "a partial key retired a keyless dispatcher: {out}"
+        );
+        assert!(!deleted(&db.pool, target).await);
+    }
+    let (code, out) = call(db.state.clone(), full.token.clone(), Method::DELETE, uri, None).await;
+    assert_eq!(code, StatusCode::NO_CONTENT, "{out}");
+    assert!(deleted(&db.pool, target).await);
+    cleanup(&db.pool, &[me]).await;
+}
+
+#[tokio::test]
+async fn the_env_admin_token_cannot_revoke_itself() {
+    let name = "the_env_admin_token_cannot_revoke_itself";
+    let Some(db) = db(name).await else { return };
+    let root = seed_user(&db.pool, &Scope::all()).await;
+    let env = signed_in(&db.pool, root, "admin", &Scope::all()).await;
+
+    let (code, out) =
+        call(db.state.clone(), env.token.clone(), Method::DELETE, "/me/key".into(), None).await;
+    assert_eq!(code, StatusCode::FORBIDDEN, "the configured env token revoked its own row: {out}");
+    assert!(
+        out.to_string().contains("CCTUI_ADMIN_TOKENS"),
+        "the refusal says where the token lives: {out}"
+    );
+    assert!(authenticates(&db.pool, &env.token).await, "break-glass still works");
+    cleanup(&db.pool, &[root]).await;
+}

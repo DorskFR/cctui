@@ -565,6 +565,69 @@ pub async fn retire_legacy_hash(
     Ok(rows)
 }
 
+#[derive(Debug, sqlx::FromRow)]
+pub struct MachineKey {
+    pub id: Uuid,
+    pub key_hash: String,
+    pub expires_at: Option<DateTime<Utc>>,
+    /// Not yet expired.
+    pub live: bool,
+}
+
+#[derive(Debug)]
+pub struct LockedMachine {
+    pub owner: Uuid,
+    pub name: String,
+    pub kind: String,
+    pub key_hash: String,
+    pub revoked: bool,
+    pub deleted: bool,
+    /// Its unrevoked `auth_keys` rows.
+    pub keys: Vec<MachineKey>,
+}
+
+/// Lock a machine's owner, then its unrevoked `auth_keys` rows by id, then its
+/// own row, until `conn`'s transaction ends: the users → `auth_keys` → others
+/// order every key transaction takes.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "lock_machine", machine_id = %machine_id))]
+pub async fn lock_machine(
+    conn: &mut sqlx::PgConnection,
+    machine_id: Uuid,
+) -> Result<Option<LockedMachine>, sqlx::Error> {
+    let owner: Option<Uuid> = sqlx::query_scalar("SELECT user_id FROM machines WHERE id = $1")
+        .bind(machine_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    let Some(owner) = owner else { return Ok(None) };
+    sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+        .bind(owner)
+        .execute(&mut *conn)
+        .await?;
+    let keys: Vec<MachineKey> = sqlx::query_as(
+        "SELECT id, key_hash, expires_at, (expires_at IS NULL OR expires_at > now()) AS live \
+         FROM auth_keys WHERE machine_id = $1 AND revoked_at IS NULL ORDER BY id FOR UPDATE",
+    )
+    .bind(machine_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let row: Option<(String, String, String, bool, bool)> = sqlx::query_as(
+        "SELECT name, kind, key_hash, revoked_at IS NOT NULL, deleted_at IS NOT NULL \
+         FROM machines WHERE id = $1 FOR UPDATE",
+    )
+    .bind(machine_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(row.map(|(name, kind, key_hash, revoked, deleted)| LockedMachine {
+        owner,
+        name,
+        kind,
+        key_hash,
+        revoked,
+        deleted,
+        keys,
+    }))
+}
+
 /// Whether `caller` may revoke `target`: an admin, the key itself, or
 /// a person's key of the same owner that could have issued it (every scope it
 /// holds and an expiry no later than its own).

@@ -289,6 +289,15 @@ pub async fn delete_dispatcher<S: DispatchCore>(
     else {
         return Err(refuse(StatusCode::UNAUTHORIZED, "this key is no longer valid"));
     };
+    // A dispatcher with no key rows stands for a permanent key holding the whole ceiling.
+    let keys = if keys.is_empty() {
+        let ceiling = cctui_server_kernel::store::acls::user_ceiling(&mut *tx, owner)
+            .await
+            .map_err(|e| db_err(&e))?;
+        vec![ManagedKey { id: Uuid::nil(), user_id: owner, scopes: ceiling, expires_at: None }]
+    } else {
+        keys
+    };
     if !keys.iter().all(|key| may_manage(&caller, human, key)) {
         return Err(refuse(
             StatusCode::FORBIDDEN,

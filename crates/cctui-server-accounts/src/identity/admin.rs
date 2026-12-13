@@ -253,15 +253,11 @@ pub async fn revoke_machine<S: IdentityContext>(
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, AppError> {
     human_admin(state.pool(), &ctx).await?;
-    let old_hash: Option<(String,)> =
-        sqlx::query_as("SELECT key_hash FROM machines WHERE id = $1 AND revoked_at IS NULL")
-            .bind(id)
-            .fetch_optional(state.pool())
-            .await?;
-    let Some((old_hash,)) = old_hash else {
+    let mut tx = state.pool().begin().await?;
+    let machine = key_authority::lock_machine(&mut tx, id).await?.filter(|m| !m.revoked);
+    let Some(machine) = machine else {
         return Err(AppError::new(StatusCode::NOT_FOUND, "machine not found"));
     };
-    let mut tx = state.pool().begin().await?;
     sqlx::query("UPDATE machines SET revoked_at = now() WHERE id = $1")
         .bind(id)
         .execute(&mut *tx)
@@ -272,9 +268,12 @@ pub async fn revoke_machine<S: IdentityContext>(
     .bind(id)
     .execute(&mut *tx)
     .await?;
-    crate::identity::me::retire_hash(&mut tx, &old_hash).await?;
+    crate::identity::me::retire_hash(&mut tx, &machine.key_hash).await?;
     tx.commit().await?;
-    state.auth_config().purge(&old_hash);
+    state.auth_config().purge(&machine.key_hash);
+    for key in &machine.keys {
+        state.auth_config().purge(&key.key_hash);
+    }
     tracing::info!(machine_id = %id, "machine revoked");
     cctui_server_kernel::events::record(
         state.pool(),
@@ -326,6 +325,7 @@ pub async fn update_user<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
     Path(id): Path<Uuid>,
+    headers: HeaderMap,
     Json(req): Json<UpdateUserRequest>,
 ) -> Result<StatusCode, AppError> {
     human_admin(state.pool(), &ctx).await?;
@@ -337,6 +337,18 @@ pub async fn update_user<S: IdentityContext>(
     };
     if name.is_none() && req.can_dispatch.is_none() && req.disabled.is_none() {
         return Err(AppError::new(StatusCode::BAD_REQUEST, "nothing to update"));
+    }
+    let mut tx = state.pool().begin().await?;
+    let (_, proof) = provisioner(&mut tx, &ctx, &headers, id).await?;
+    if req.disabled == Some(false) && proof.is_none() {
+        let disabled: Option<bool> =
+            sqlx::query_scalar("SELECT disabled_at IS NOT NULL FROM users WHERE id = $1")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if disabled == Some(true) {
+            return Err(AppError::new(StatusCode::FORBIDDEN, WIDENS));
+        }
     }
     // COALESCE keeps the existing value when a field is NULL (not supplied).
     // `disabled` maps to the timestamp: true → now() (kept if already set so
@@ -355,11 +367,12 @@ pub async fn update_user<S: IdentityContext>(
     .bind(req.can_dispatch)
     .bind(req.disabled)
     .bind(id)
-    .execute(state.pool())
+    .execute(&mut *tx)
     .await?;
     if outcome.rows_affected() == 0 {
         return Err(AppError::new(StatusCode::NOT_FOUND, "user not found"));
     }
+    tx.commit().await?;
     // Disabling must take effect immediately, not after the auth-cache TTL.
     if req.disabled == Some(true) {
         state.auth_config().purge_all();
@@ -565,16 +578,13 @@ pub async fn rotate_machine<S: IdentityContext>(
     }
     let mut tx = state.pool().begin().await?;
     let (caller, proof) = provisioner(&mut tx, &ctx, &headers, owner).await?;
-    let expires_at = rotation_lifetime(&mut tx, &caller, proof.is_some(), id).await?;
-    let machine: Option<(String, String)> = sqlx::query_as(
-        "SELECT name, key_hash FROM machines WHERE id = $1 AND revoked_at IS NULL FOR UPDATE",
-    )
-    .bind(id)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some((name, old_hash)) = machine else {
+    let machine = key_authority::lock_machine(&mut tx, id).await?.filter(|m| !m.revoked);
+    let Some(machine) = machine else {
         return Err(AppError::new(StatusCode::NOT_FOUND, "machine not found"));
     };
+    let expires_at = rotation_lifetime(&caller, proof.is_some(), &machine.keys)?;
+    let scopes = rotation_scopes(&mut tx, owner, &machine.keys).await?;
+    let (name, old_hash) = (machine.name, machine.key_hash);
 
     let retired: Vec<String> = sqlx::query_scalar(
         "UPDATE auth_keys SET revoked_at = now() \
@@ -587,7 +597,6 @@ pub async fn rotate_machine<S: IdentityContext>(
     let hash = sha256_hex(&token);
     let preview = cctui_server_kernel::auth::token_preview(&token);
     key_authority::set_machine_hash(&mut tx, id, &hash, &preview).await?;
-    let ceiling = cctui_server_kernel::store::acls::user_ceiling(&mut *tx, owner).await?;
     cctui_server_kernel::auth::register_key(
         &mut *tx,
         cctui_server_kernel::auth::NewKey {
@@ -601,7 +610,7 @@ pub async fn rotate_machine<S: IdentityContext>(
             session_id: None,
             passkey_id: None,
         },
-        Grant::machine_rotation(ceiling, expires_at),
+        Grant::machine_rotation(scopes, expires_at),
     )
     .await?;
     tx.commit().await?;
@@ -613,23 +622,15 @@ pub async fn rotate_machine<S: IdentityContext>(
     Ok(Json(RotateResponse { id, key: token }))
 }
 
-/// The replacement key's expiry, with the machine's keys locked: a live key's
+/// The replacement key's expiry, from the machine's locked keys: a live key's
 /// own, else a renewal bounded by `caller`.
-async fn rotation_lifetime(
-    tx: &mut sqlx::PgConnection,
+fn rotation_lifetime(
     caller: &AuthContext,
     provisioner: bool,
-    machine_id: Uuid,
+    keys: &[key_authority::MachineKey],
 ) -> Result<Option<DateTime<Utc>>, AppError> {
-    let keys: Vec<(Option<DateTime<Utc>>, bool)> = sqlx::query_as(
-        "SELECT expires_at, expires_at IS NULL OR expires_at > now() FROM auth_keys \
-         WHERE machine_id = $1 AND revoked_at IS NULL ORDER BY id FOR UPDATE",
-    )
-    .bind(machine_id)
-    .fetch_all(&mut *tx)
-    .await?;
     let live: Vec<Option<DateTime<Utc>>> =
-        keys.into_iter().filter_map(|(at, live)| live.then_some(at)).collect();
+        keys.iter().filter(|k| k.live).map(|k| k.expires_at).collect();
     if live.is_empty() {
         return if provisioner {
             Ok(None)
@@ -649,6 +650,25 @@ async fn rotation_lifetime(
     }
 }
 
+/// The replacement key's scopes: what the machine's keys held, within the
+/// owner's current ceiling; the whole ceiling for a machine that predates
+/// `auth_keys`.
+async fn rotation_scopes(
+    tx: &mut sqlx::PgConnection,
+    owner: Uuid,
+    keys: &[key_authority::MachineKey],
+) -> Result<std::collections::BTreeSet<Scope>, AppError> {
+    let ceiling = cctui_server_kernel::store::acls::user_ceiling(&mut *tx, owner).await?;
+    if keys.is_empty() {
+        return Ok(ceiling);
+    }
+    let mut held = std::collections::BTreeSet::new();
+    for key in keys {
+        held.extend(cctui_server_kernel::store::acls::key_grant(&mut *tx, key.id).await?);
+    }
+    Ok(held.intersection(&ceiling).copied().collect())
+}
+
 // ===========================================================================
 // Per-user ceiling and per-key grant management for the Users page. Every key
 // a caller mints, edits or revokes is held to `key_authority`: never more than
@@ -664,6 +684,8 @@ fn self_or_admin(ctx: &AuthContext, target: Uuid) -> Result<(), AppError> {
     }
 }
 
+const WIDENS: &str = "only a sign-in holding its whole ceiling can raise a user's ceiling \
+     or re-enable a user";
 const OUTLIVES: &str =
     "only a sign-in holding its whole ceiling can issue a key that outlives the caller's own";
 
@@ -781,15 +803,17 @@ pub async fn set_user_acls<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
     Path(user_id): Path<Uuid>,
+    headers: HeaderMap,
     Json(req): Json<SetAclsRequest>,
 ) -> Result<StatusCode, AppError> {
     human_admin(state.pool(), &ctx).await?;
     let scopes = parse_scopes(&req.scopes)?;
     let mut tx = state.pool().begin().await?;
-    sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE")
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await?;
+    let (_, proof) = provisioner(&mut tx, &ctx, &headers, user_id).await?;
+    let current = cctui_server_kernel::store::acls::user_ceiling(&mut *tx, user_id).await?;
+    if proof.is_none() && !scopes.iter().all(|s| current.contains(s)) {
+        return Err(AppError::new(StatusCode::FORBIDDEN, WIDENS));
+    }
     cctui_server_kernel::store::acls::set_user_ceiling(&mut tx, user_id, &scopes).await?;
     // Keep the legacy can_dispatch flag in sync: the dispatch scope
     // supersedes it, but other code paths / older clients may still read it.

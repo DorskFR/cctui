@@ -222,19 +222,26 @@ pub async fn deenroll<S: DispatchCore>(
         .machine_id
         .ok_or_else(|| AppError::new(StatusCode::FORBIDDEN, "machine token required"))?;
 
-    let old_hash: Option<(String,)> = sqlx::query_as("SELECT key_hash FROM machines WHERE id = $1")
-        .bind(machine_id)
-        .fetch_optional(state.pool())
-        .await?;
-
+    let mut tx = state.pool().begin().await?;
+    let machine = cctui_server_kernel::key_authority::lock_machine(&mut tx, machine_id).await?;
     let dropped = sqlx::query(
         "UPDATE machines SET revoked_at = COALESCE(revoked_at, now()), deleted_at = now() \
          WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(machine_id)
-    .execute(state.pool())
+    .execute(&mut *tx)
     .await?
     .rows_affected();
+    // Auth resolves against auth_keys first; revoke the mirror row too or the
+    // key keeps authenticating.
+    sqlx::query(
+        "UPDATE auth_keys SET revoked_at = now() WHERE machine_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(machine_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
     if dropped > 0 {
         cctui_server_kernel::events::record(
             state.pool(),
@@ -248,18 +255,11 @@ pub async fn deenroll<S: DispatchCore>(
             .detail(serde_json::json!({ "reason": "deenrolled" })),
         );
     }
-
-    // Auth resolves against auth_keys first; revoke the mirror row too or the
-    // key keeps authenticating.
-    sqlx::query(
-        "UPDATE auth_keys SET revoked_at = now() WHERE machine_id = $1 AND revoked_at IS NULL",
-    )
-    .bind(machine_id)
-    .execute(state.pool())
-    .await?;
-
-    if let Some((hash,)) = old_hash {
-        state.auth_config().purge(&hash);
+    if let Some(machine) = machine {
+        state.auth_config().purge(&machine.key_hash);
+        for key in &machine.keys {
+            state.auth_config().purge(&key.key_hash);
+        }
     }
 
     tracing::info!(machine_id = %machine_id, "machine deenrolled (self)");
