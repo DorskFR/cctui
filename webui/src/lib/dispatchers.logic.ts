@@ -1,5 +1,6 @@
 // Pure helpers for the dispatchers page — no Svelte/reactive state, so they live
 // outside the component and are unit-testable on their own.
+import type { Column } from '@dorsk/tsumikit';
 import type { UserDispatcher } from '#lib/queries/index.ts';
 import { m } from '#lib/paraglide/messages.js';
 
@@ -41,4 +42,17 @@ export type PermanentChoice = { available: boolean; preselect: boolean };
 export function permanentChoice(canProvision: boolean | undefined): PermanentChoice {
 	const available = canProvision === true;
 	return { available, preselect: available };
+}
+
+/** The dispatcher table's columns. Under 48rem the rows stack into cards: the
+ *  name titles the card and status and expiry stay on its meta line. */
+export function dispatcherColumns(): Column<UserDispatcher>[] {
+	return [
+		{ key: 'name', label: m.dispatch_col_name(), role: 'title' },
+		{ key: 'kind', label: m.dispatch_col_type(), width: '8rem', role: 'meta' },
+		{ key: 'status', label: m.dispatch_col_status(), width: '8rem', role: 'meta' },
+		{ key: 'key', label: m.dispatch_col_key(), hideBelow: 'md', truncate: true, role: 'detail' },
+		{ key: 'expires', label: m.dispatch_col_expires(), width: '9rem', role: 'meta' },
+		{ key: 'seen', label: m.dispatch_col_last_seen(), width: '9rem', hideBelow: 'md', role: 'meta' }
+	];
 }

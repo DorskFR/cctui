@@ -19,6 +19,7 @@ vi.mock('#lib/queries/index.ts', () => ({
 vi.mock('#lib/toast.svelte.ts', () => ({ toasts: { ok: vi.fn(), error: vi.fn() } }));
 
 import DispatchersPanel from './DispatchersPanel.svelte';
+import { toasts } from '#lib/toast.svelte.ts';
 
 let comp: ReturnType<typeof mount> | null = null;
 function cleanup() {
@@ -133,5 +134,25 @@ describe('the enroll form offers a permanent key only to a session that may prov
 		click(byText('[data-tsu="Modal"] button', 'Enroll'));
 		await Promise.resolve();
 		expect(enroll).toHaveBeenCalledWith(expect.objectContaining({ permanent: false }));
+	});
+});
+
+describe('the one-time key modal', () => {
+	it('opens after an enroll with no toast over its Copy and Close buttons', async () => {
+		list.isLoading = false;
+		list.data = [];
+		me.data = { can_provision: true };
+		vi.mocked(toasts.ok).mockClear();
+		comp = mount(DispatchersPanel, { target: document.body });
+		click(byText('button', 'Enroll dispatcher'));
+		await Promise.resolve();
+		const name = document.querySelector('[data-tsu="Modal"] input:not([type="checkbox"])') as HTMLInputElement;
+		name.value = 'worker';
+		name.dispatchEvent(new Event('input', { bubbles: true }));
+		click(byText('[data-tsu="Modal"] button', 'Enroll'));
+		await vi.waitFor(() => expect(document.body.textContent).toContain('Dispatcher enrolled'));
+
+		expect(byText('[data-tsu="Modal"] button', 'Copy')).toBeDefined();
+		expect(toasts.ok).not.toHaveBeenCalled();
 	});
 });

@@ -333,3 +333,32 @@ async fn auth_for_a_permanent_key_still_advertises_a_day() {
     }
     cleanup(&db.pool, &[me]).await;
 }
+
+#[tokio::test]
+async fn a_device_claim_queues_on_the_owner_before_locking_the_approver_key() {
+    let name = "a_device_claim_queues_on_the_owner_before_locking_the_approver_key";
+    let Some(db) = db(name).await else { return };
+    let me = seed_user(&db.pool, &USER).await;
+    let approver = key(&db.pool, me, &USER, None).await;
+    let (device_code, user_code) = pending_device_login(&db.pool).await;
+    approve(&db.state, &approver, &user_code).await;
+
+    let (mut lock, holder) = hold_user(&db.pool, me).await;
+    let state = db.state.clone();
+    let claim = tokio::spawn(async move { poll_once(&state, device_code).await });
+    wait_behind(&db.url, holder).await;
+    let approver_key = sqlx::query("SELECT id FROM auth_keys WHERE id = $1 FOR UPDATE")
+        .bind(approver.id)
+        .execute(&mut *lock)
+        .await;
+    assert!(
+        approver_key.is_ok(),
+        "the claim held the approver key while queued on its owner, a users → auth_keys \
+         locker deadlocked against it: {approver_key:?}"
+    );
+    lock.commit().await.unwrap();
+
+    let polled = claim.await.expect("the claim was not aborted as a deadlock victim");
+    assert!(polled.token.is_some(), "the approved device gets its key: {:?}", polled.status);
+    cleanup(&db.pool, &[me]).await;
+}

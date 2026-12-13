@@ -778,7 +778,6 @@
 	"dispatch_ticket_label": "Ticket (optional)",
 	"dispatch_timeout_label": "Timeout min",
 	"dispatch_timeout_placeholder": "default",
-	"dispatch_toast_enrolled": "Dispatcher enrolled",
 	"dispatch_toast_key_copied": "Key copied",
 	"dispatch_toast_removed": "Removed",
 	"dispatch_toast_renamed": "Dispatcher renamed",

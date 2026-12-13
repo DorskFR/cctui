@@ -58,33 +58,19 @@ pub async fn mint_user_token<S: SessionsContext>(
     let token = user_token(&mint_secret());
     let hash = sha256_hex(&token);
     let preview = crate::auth::token_preview(&token);
-    sqlx::query(
-        "INSERT INTO user_tokens (user_id, token_hash, label, expires_at, token_preview) \
-         VALUES ($1, $2, $3, $4, $5)",
-    )
-    .bind(user_id)
-    .bind(&hash)
-    .bind(req.label.as_deref())
-    .bind(expires_at)
-    .bind(&preview)
-    .execute(&mut *tx)
-    .await?;
-    crate::auth::register_key(
-        &mut *tx,
-        crate::auth::NewKey {
-            user_id,
-            key_hash: &hash,
-            key_preview: Some(&preview),
-            label: req.label.as_deref(),
-            kind: "user",
-            machine_id: None,
-            dispatcher_id: None,
-            session_id: None,
-            passkey_id: None,
-        },
-        grant,
-    )
-    .await?;
+    let key = crate::auth::NewKey {
+        user_id,
+        key_hash: &hash,
+        key_preview: Some(&preview),
+        label: req.label.as_deref(),
+        kind: "user",
+        machine_id: None,
+        dispatcher_id: None,
+        session_id: None,
+        passkey_id: None,
+    };
+    cctui_server_kernel::key_authority::mirror_user_token(&mut *tx, &key, &grant).await?;
+    crate::auth::register_key(&mut *tx, key, grant).await?;
     tx.commit().await?;
 
     Ok(Json(MintTokenResponse { token, label: req.label, expires_at }))

@@ -12,8 +12,7 @@
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { copyText } from '#lib/clipboard.ts';
 	import { Badge, Button, Callout, Checkbox, ConfirmModal, DataTable, Field, Heading, Input, Modal, Select, Text, Timestamp, formatTimestamp } from '@dorsk/tsumikit';
-	import type { Column } from '@dorsk/tsumikit';
-	import { keyExpiry, livenessLabel, livenessTone, permanentChoice } from '#lib/dispatchers.logic.ts';
+	import { dispatcherColumns, keyExpiry, livenessLabel, livenessTone, permanentChoice } from '#lib/dispatchers.logic.ts';
 	import InlineCode, { SLOT } from '#lib/components/atoms/InlineCode.svelte';
 	import { m } from '#lib/paraglide/messages.js';
 
@@ -118,7 +117,6 @@
 					...(kindTag === 'pool' ? { pool: first } : {}),
 					permanent: permanent && lifetime.available,
 				});
-				toasts.ok(m.dispatch_toast_enrolled());
 				close();
 				newKey = r.dispatcher_key;
 				newKeyExpiresAt = r.expires_at;
@@ -143,14 +141,7 @@
 
 	const rows = $derived([...(dispatchers.data ?? [])]);
 
-	const cols: Column<UserDispatcher>[] = [
-		{ key: 'name', label: m.dispatch_col_name() },
-		{ key: 'kind', label: m.dispatch_col_type(), width: '8rem' },
-		{ key: 'status', label: m.dispatch_col_status(), width: '8rem' },
-		{ key: 'key', label: m.dispatch_col_key(), hideBelow: 'md', truncate: true },
-		{ key: 'expires', label: m.dispatch_col_expires(), width: '9rem' },
-		{ key: 'seen', label: m.dispatch_col_last_seen(), width: '9rem', hideBelow: 'md' }
-	];
+	const cols = dispatcherColumns();
 </script>
 
 {#snippet colName(d: UserDispatcher)}
@@ -202,6 +193,7 @@
 	rows={rows}
 	rowKey={(d) => d.id}
 	layout="fixed"
+	responsive="stack"
 	loading={dispatchers.isLoading}
 	loadingLabel={m.common_loading()}
 	empty={m.dispatch_empty()}

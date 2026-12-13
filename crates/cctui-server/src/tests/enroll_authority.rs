@@ -447,8 +447,8 @@ async fn a_device_login_approved_by_a_since_expired_key_is_not_issued() {
 }
 
 #[tokio::test]
-async fn a_login_approved_by_an_older_replica_keeps_issuing_the_ceiling() {
-    let name = "a_login_approved_by_an_older_replica_keeps_issuing_the_ceiling";
+async fn a_login_approved_without_a_recorded_approver_is_not_issued() {
+    let name = "a_login_approved_without_a_recorded_approver_is_not_issued";
     let Some((pool, state)) = state(name).await else { return };
     let me = seed_user(&pool, &USER).await;
     let (device_code, user_code) = pending_device_login(&pool).await;
@@ -463,8 +463,9 @@ async fn a_login_approved_by_an_older_replica_keeps_issuing_the_ceiling() {
     .unwrap();
 
     let polled = poll_once(&state, device_code).await;
-    let token = polled.token.expect("a row without the approved authority still issues");
-    assert_eq!(device_grant(&pool, &token).await, names(&USER));
+    assert!(polled.token.is_none(), "a row with no recorded approver was issued a key");
+    assert_eq!(polled.status, DeviceAuthStatus::Expired);
+    assert_eq!(device_keys(&pool, me).await, 0, "no device key was minted");
     cleanup(&pool, &[me]).await;
 }
 

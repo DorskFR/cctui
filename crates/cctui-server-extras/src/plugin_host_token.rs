@@ -96,32 +96,19 @@ async fn mint(pool: &PgPool, user_id: Uuid, plugin_id: &str) -> sqlx::Result<Str
     let preview = token_preview(&token);
     let label = label(plugin_id);
     let mut tx = pool.begin().await?;
-    sqlx::query(
-        "INSERT INTO user_tokens (user_id, token_hash, label, token_preview) \
-         VALUES ($1, $2, $3, $4)",
-    )
-    .bind(user_id)
-    .bind(&hash)
-    .bind(&label)
-    .bind(&preview)
-    .execute(&mut *tx)
-    .await?;
-    register_key(
-        &mut *tx,
-        NewKey {
-            user_id,
-            key_hash: &hash,
-            key_preview: Some(&preview),
-            label: Some(&label),
-            kind: KIND,
-            machine_id: None,
-            dispatcher_id: None,
-            session_id: None,
-            passkey_id: None,
-        },
-        grant,
-    )
-    .await?;
+    let key = NewKey {
+        user_id,
+        key_hash: &hash,
+        key_preview: Some(&preview),
+        label: Some(&label),
+        kind: KIND,
+        machine_id: None,
+        dispatcher_id: None,
+        session_id: None,
+        passkey_id: None,
+    };
+    cctui_server_kernel::key_authority::mirror_user_token(&mut *tx, &key, &grant).await?;
+    register_key(&mut *tx, key, grant).await?;
     tx.commit().await?;
     tracing::info!(%user_id, plugin_id, "plugin host token minted");
     Ok(token)

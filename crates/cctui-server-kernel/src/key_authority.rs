@@ -225,6 +225,30 @@ impl Provisioner {
     }
 }
 
+/// Write the legacy `user_tokens` row beside a person's token.
+///
+/// The token listing, rename and revoke paths still read it. Call it in the
+/// transaction that registers `key` with `grant`.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "mirror_user_token", user_id = %key.user_id))]
+pub async fn mirror_user_token(
+    exec: impl PgExecutor<'_>,
+    key: &crate::auth::NewKey<'_>,
+    grant: &Grant,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO user_tokens (user_id, token_hash, label, token_preview, expires_at) \
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(key.user_id)
+    .bind(key.key_hash)
+    .bind(key.label)
+    .bind(key.key_preview)
+    .bind(grant.expires_at())
+    .execute(exec)
+    .await?;
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct ManagedKey {
     pub id: Uuid,
