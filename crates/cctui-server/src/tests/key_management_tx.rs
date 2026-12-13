@@ -1,0 +1,321 @@
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode, header};
+use cctui_server_kernel::auth::{NewKey, Scope, mint_secret, register_key, sha256_hex, user_token};
+use cctui_server_kernel::context::KernelContext;
+use serde_json::{Value, json};
+use sqlx::postgres::PgPoolOptions;
+use std::time::{Duration, Instant};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+use crate::state::AppState;
+
+const USER: [Scope; 3] = [Scope::Read, Scope::Spawn, Scope::Dispatch];
+
+struct Db {
+    url: String,
+    pool: sqlx::PgPool,
+    state: AppState,
+}
+
+async fn db(name: &str) -> Option<Db> {
+    let url = cctui_server_kernel::test_support::db_url(name)?;
+    let pool =
+        PgPoolOptions::new().max_connections(8).connect(&url).await.expect("connect test db");
+    let state = AppState::for_test(pool.clone());
+    Some(Db { url, pool, state })
+}
+
+async fn seed_user(pool: &sqlx::PgPool, ceiling: &[Scope]) -> Uuid {
+    let uid = Uuid::new_v4();
+    sqlx::query("INSERT INTO users (id, name, key_hash) VALUES ($1, $2, $3)")
+        .bind(uid)
+        .bind(format!("key-mgmt-tx-{uid}"))
+        .bind(format!("not-a-sha-{uid}"))
+        .execute(pool)
+        .await
+        .unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    cctui_server_kernel::store::acls::set_user_ceiling(&mut conn, uid, ceiling).await.unwrap();
+    uid
+}
+
+struct Key {
+    token: String,
+    id: Uuid,
+}
+
+/// `last_used_at` is set so the auth layer's touch does not queue on a held row.
+async fn key(pool: &sqlx::PgPool, uid: Uuid, scopes: &[Scope]) -> Key {
+    let token = user_token(&mint_secret());
+    let new = NewKey {
+        user_id: uid,
+        key_hash: &sha256_hex(&token),
+        key_preview: None,
+        label: Some("key-mgmt-tx"),
+        kind: "user",
+        machine_id: None,
+        dispatcher_id: None,
+        session_id: None,
+        passkey_id: None,
+    };
+    let grant = cctui_server_kernel::key_authority::Grant::fixture(scopes.iter().copied(), None);
+    let id = register_key(pool, new, grant).await.unwrap();
+    sqlx::query("UPDATE auth_keys SET last_used_at = now() WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    Key { token, id }
+}
+
+async fn call(
+    state: AppState,
+    token: String,
+    method: Method,
+    uri: String,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let (api, _, _) = crate::build_api_routes().into_parts();
+    let app = api
+        .layer(axum::middleware::from_fn(cctui_server_kernel::auth::auth_middleware))
+        .layer(axum::Extension(state.auth_config().clone()))
+        .with_state(state);
+    let request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body.map_or_else(Body::empty, |json| Body::from(json.to_string())));
+    let response = app.oneshot(request.unwrap()).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+async fn live(pool: &sqlx::PgPool, token: &str) -> bool {
+    let fresh = AppState::for_test(pool.clone());
+    call(fresh, token.to_owned(), Method::GET, "/me".to_owned(), None).await.0 == StatusCode::OK
+}
+
+async fn grant_of(pool: &sqlx::PgPool, key_id: Uuid) -> Vec<String> {
+    sqlx::query_scalar("SELECT scope FROM key_acls WHERE key_id = $1 ORDER BY scope")
+        .bind(key_id)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+async fn cleanup(pool: &sqlx::PgPool, users: &[Uuid]) {
+    for uid in users {
+        sqlx::query("DELETE FROM users WHERE id = $1").bind(uid).execute(pool).await.ok();
+    }
+}
+
+async fn hold(
+    pool: &sqlx::PgPool,
+    keys: &[Uuid],
+) -> (sqlx::Transaction<'static, sqlx::Postgres>, i32) {
+    let mut tx = pool.begin().await.unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *tx).await.unwrap();
+    sqlx::query("SELECT id FROM auth_keys WHERE id = ANY($1) ORDER BY id FOR UPDATE")
+        .bind(keys)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    (tx, pid)
+}
+
+async fn wait_behind(url: &str, holder: i32) {
+    let probe = sqlx::PgPool::connect(url).await.expect("connect test db");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+        )
+        .bind(holder)
+        .fetch_one(&probe)
+        .await
+        .unwrap();
+        if waiting > 0 {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the request never queued on the held key row");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+fn spawn_call(
+    db: &Db,
+    token: &str,
+    method: Method,
+    uri: String,
+    body: Option<Value>,
+) -> tokio::task::JoinHandle<(StatusCode, Value)> {
+    tokio::spawn(call(db.state.clone(), token.to_owned(), method, uri, body))
+}
+
+#[tokio::test]
+async fn a_revoke_is_refused_when_the_target_is_widened_past_the_caller_mid_flight() {
+    let name = "a_revoke_is_refused_when_the_target_is_widened_past_the_caller_mid_flight";
+    let Some(db) = db(name).await else { return };
+    let me = seed_user(&db.pool, &USER).await;
+    let caller = key(&db.pool, me, &[Scope::Read]).await;
+    let sibling = key(&db.pool, me, &[Scope::Read]).await;
+
+    let (mut lock, holder) = hold(&db.pool, &[caller.id, sibling.id]).await;
+    let uri = format!("/users/{me}/keys/{}", sibling.id);
+    let revoke = spawn_call(&db, &caller.token, Method::DELETE, uri, None);
+    wait_behind(&db.url, holder).await;
+    let wide =
+        cctui_server_kernel::key_authority::Grant::fixture([Scope::Read, Scope::Spawn], None);
+    cctui_server_kernel::key_authority::replace_key_scopes(&mut lock, sibling.id, &wide)
+        .await
+        .unwrap();
+    lock.commit().await.unwrap();
+
+    let (code, body) = revoke.await.unwrap();
+    assert_eq!(
+        code,
+        StatusCode::FORBIDDEN,
+        "a read-only key revoked a sibling widened to read+spawn on a stale check: {body}"
+    );
+    assert!(live(&db.pool, &sibling.token).await, "the widened sibling is still live");
+    cleanup(&db.pool, &[me]).await;
+}
+
+#[tokio::test]
+async fn a_caller_revoked_mid_flight_cannot_complete_its_revoke() {
+    let name = "a_caller_revoked_mid_flight_cannot_complete_its_revoke";
+    let Some(db) = db(name).await else { return };
+    let me = seed_user(&db.pool, &USER).await;
+    let caller = key(&db.pool, me, &USER).await;
+    let sibling = key(&db.pool, me, &[Scope::Read]).await;
+
+    let (mut lock, holder) = hold(&db.pool, &[caller.id, sibling.id]).await;
+    let uri = format!("/users/{me}/keys/{}", sibling.id);
+    let revoke = spawn_call(&db, &caller.token, Method::DELETE, uri, None);
+    wait_behind(&db.url, holder).await;
+    sqlx::query("UPDATE auth_keys SET revoked_at = now() WHERE id = $1")
+        .bind(caller.id)
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    lock.commit().await.unwrap();
+
+    let (code, body) = revoke.await.unwrap();
+    assert!(!code.is_success(), "a key revoked mid-request still revoked a sibling: {code} {body}");
+    assert!(live(&db.pool, &sibling.token).await, "the sibling is still live");
+    cleanup(&db.pool, &[me]).await;
+}
+
+#[tokio::test]
+async fn an_admin_revoked_mid_flight_cannot_complete_a_scope_edit() {
+    let name = "an_admin_revoked_mid_flight_cannot_complete_a_scope_edit";
+    let Some(db) = db(name).await else { return };
+    let admin = seed_user(&db.pool, &Scope::all()).await;
+    let admin_key = key(&db.pool, admin, &Scope::all()).await;
+    let owner = seed_user(&db.pool, &USER).await;
+    let target = key(&db.pool, owner, &[Scope::Read]).await;
+
+    let (mut lock, holder) = hold(&db.pool, &[admin_key.id, target.id]).await;
+    let uri = format!("/users/{owner}/keys/{}/acls", target.id);
+    let body = Some(json!({ "scopes": ["read", "spawn", "dispatch"] }));
+    let edit = spawn_call(&db, &admin_key.token, Method::PATCH, uri, body);
+    wait_behind(&db.url, holder).await;
+    sqlx::query("UPDATE auth_keys SET revoked_at = now() WHERE id = $1")
+        .bind(admin_key.id)
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    lock.commit().await.unwrap();
+
+    let (code, out) = edit.await.unwrap();
+    assert!(!code.is_success(), "a revoked admin key widened a key mid-request: {code} {out}");
+    assert_eq!(grant_of(&db.pool, target.id).await, ["read"]);
+    cleanup(&db.pool, &[admin, owner]).await;
+}
+
+#[tokio::test]
+async fn a_scope_edit_does_not_land_on_a_key_revoked_mid_flight() {
+    let name = "a_scope_edit_does_not_land_on_a_key_revoked_mid_flight";
+    let Some(db) = db(name).await else { return };
+    let admin = seed_user(&db.pool, &Scope::all()).await;
+    let admin_key = key(&db.pool, admin, &Scope::all()).await;
+    let owner = seed_user(&db.pool, &USER).await;
+    let target = key(&db.pool, owner, &[Scope::Read]).await;
+
+    let (mut lock, holder) = hold(&db.pool, &[admin_key.id, target.id]).await;
+    let uri = format!("/users/{owner}/keys/{}/acls", target.id);
+    let body = Some(json!({ "scopes": ["read", "spawn"] }));
+    let edit = spawn_call(&db, &admin_key.token, Method::PATCH, uri, body);
+    wait_behind(&db.url, holder).await;
+    sqlx::query("UPDATE auth_keys SET revoked_at = now() WHERE id = $1")
+        .bind(target.id)
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    lock.commit().await.unwrap();
+
+    let (code, out) = edit.await.unwrap();
+    assert_eq!(code, StatusCode::NOT_FOUND, "an edit landed on a key revoked under it: {out}");
+    assert_eq!(grant_of(&db.pool, target.id).await, ["read"]);
+    cleanup(&db.pool, &[admin, owner]).await;
+}
+
+#[tokio::test]
+async fn a_delegated_key_still_revokes_a_narrower_sibling() {
+    let name = "a_delegated_key_still_revokes_a_narrower_sibling";
+    let Some(db) = db(name).await else { return };
+    let me = seed_user(&db.pool, &USER).await;
+    let caller = key(&db.pool, me, &[Scope::Read, Scope::Spawn]).await;
+    let sibling = key(&db.pool, me, &[Scope::Read]).await;
+    let wider = key(&db.pool, me, &USER).await;
+
+    let uri = format!("/users/{me}/keys/{}", wider.id);
+    let (code, body) =
+        call(db.state.clone(), caller.token.clone(), Method::DELETE, uri, None).await;
+    assert_eq!(code, StatusCode::FORBIDDEN, "{body}");
+
+    let uri = format!("/users/{me}/keys/{}", sibling.id);
+    let (code, body) =
+        call(db.state.clone(), caller.token.clone(), Method::DELETE, uri.clone(), None).await;
+    assert_eq!(code, StatusCode::NO_CONTENT, "{body}");
+    assert!(!live(&db.pool, &sibling.token).await);
+    assert!(live(&db.pool, &wider.token).await);
+
+    let (code, body) =
+        call(db.state.clone(), caller.token.clone(), Method::DELETE, uri, None).await;
+    assert_eq!(code, StatusCode::NOT_FOUND, "a second revoke finds nothing: {body}");
+
+    let uri = format!("/users/{me}/keys/{}", Uuid::new_v4());
+    let (code, body) =
+        call(db.state.clone(), caller.token.clone(), Method::DELETE, uri, None).await;
+    assert_eq!(code, StatusCode::NOT_FOUND, "{body}");
+    cleanup(&db.pool, &[me]).await;
+}
+
+#[tokio::test]
+async fn an_admin_still_edits_a_live_key_and_misses_an_unknown_one() {
+    let name = "an_admin_still_edits_a_live_key_and_misses_an_unknown_one";
+    let Some(db) = db(name).await else { return };
+    let admin = seed_user(&db.pool, &Scope::all()).await;
+    let admin_key = key(&db.pool, admin, &Scope::all()).await;
+    let owner = seed_user(&db.pool, &USER).await;
+    let target = key(&db.pool, owner, &[Scope::Read]).await;
+
+    let uri = format!("/users/{owner}/keys/{}/acls", target.id);
+    let body = Some(json!({ "scopes": ["read", "spawn"] }));
+    let (code, out) =
+        call(db.state.clone(), admin_key.token.clone(), Method::PATCH, uri, body).await;
+    assert_eq!(code, StatusCode::NO_CONTENT, "{out}");
+    assert_eq!(grant_of(&db.pool, target.id).await, ["read", "spawn"]);
+    assert!(live(&db.pool, &target.token).await, "an edit keeps the secret working");
+
+    let uri = format!("/users/{owner}/keys/{}/acls", Uuid::new_v4());
+    let body = Some(json!({ "scopes": ["read"] }));
+    let (code, out) =
+        call(db.state.clone(), admin_key.token.clone(), Method::PATCH, uri, body).await;
+    assert_eq!(code, StatusCode::NOT_FOUND, "{out}");
+    cleanup(&db.pool, &[admin, owner]).await;
+}
