@@ -241,6 +241,17 @@ pub const SWEEP_PERIOD: std::time::Duration = std::time::Duration::from_mins(10)
 const SWEEP_BATCH: i64 = 100;
 const SWEEP_RETRY_BATCH: i64 = 10;
 
+/// One [`sweep`] pass keeps paging while pages come back full, up to either
+/// bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SweepBudget {
+    pub rows: u64,
+    pub time: std::time::Duration,
+}
+
+pub const SWEEP_PASS_BUDGET: SweepBudget =
+    SweepBudget { rows: 5_000, time: std::time::Duration::from_secs(30) };
+
 type Timestamp = sqlx::types::chrono::DateTime<sqlx::types::chrono::Utc>;
 type SweepKey = (Timestamp, String);
 
@@ -252,26 +263,19 @@ pub struct SweepCursor(Mutex<CursorState>);
 /// A lap runs from the oldest eligible blob to a short page. Mid-lap, each
 /// sweep also retries a few blobs behind `after` from its own rotating
 /// `retry_after`, so a backlog that keeps every page full cannot hold failed
-/// blobs back until it clears.
+/// blobs back until it clears. `high_water` is the newest key ever examined:
+/// an eligible blob at or before it is one a sweep passed without collecting.
 #[derive(Default, Clone)]
 struct CursorState {
     after: Option<SweepKey>,
     retry_after: Option<SweepKey>,
-    lap_oldest_failure: Option<Timestamp>,
-    last_lap_oldest_failure: Option<Timestamp>,
-    lap_completed: bool,
+    high_water: Option<SweepKey>,
 }
 
 impl SweepCursor {
     #[must_use]
     pub const fn new() -> Self {
-        Self(Mutex::new(CursorState {
-            after: None,
-            retry_after: None,
-            lap_oldest_failure: None,
-            last_lap_oldest_failure: None,
-            lap_completed: false,
-        }))
+        Self(Mutex::new(CursorState { after: None, retry_after: None, high_water: None }))
     }
 
     fn get(&self) -> CursorState {
@@ -287,8 +291,8 @@ impl SweepCursor {
 pub struct SweepOutcome {
     pub collected: u64,
     pub failed: u64,
-    /// Age of the oldest blob that failed to collect in the current or the
-    /// last complete lap, 0 when none did; `None` until anything is known.
+    /// Age of the oldest eligible blob that sweeps have passed without
+    /// collecting, 0 when there is none; `None` before any blob was examined.
     pub oldest_age_secs: Option<u64>,
 }
 
@@ -299,6 +303,7 @@ pub struct SweepMetrics {
 }
 
 static CURSOR: SweepCursor = SweepCursor::new();
+static ORPHAN_CURSOR: crate::blob_orphans::OrphanCursor = crate::blob_orphans::OrphanCursor::new();
 static FAILED_COLLECTIONS: AtomicU64 = AtomicU64::new(0);
 static OLDEST_UNCOLLECTED_AGE: AtomicU64 = AtomicU64::new(u64::MAX);
 
@@ -312,14 +317,28 @@ pub fn sweep_metrics() -> SweepMetrics {
 }
 
 pub async fn sweep(pool: &sqlx::PgPool) {
-    let result = match current() {
-        Ok(store) => sweep_unreferenced_with(pool, store, UNLINKED_BLOB_GRACE, &CURSOR).await,
-        Err(e) => Err(e),
-    };
-    let outcome = match result {
-        Ok(outcome) => outcome,
+    let store = match current() {
+        Ok(store) => store,
         Err(e) => return tracing::warn!("blob sweep: {e}"),
     };
+    match sweep_pass_with(pool, store, UNLINKED_BLOB_GRACE, &CURSOR, SWEEP_PASS_BUDGET).await {
+        Ok(outcome) => record(&outcome),
+        Err(e) => tracing::warn!("blob sweep: {e}"),
+    }
+    match crate::blob_orphans::reconcile_with(pool, store, UNLINKED_BLOB_GRACE, &ORPHAN_CURSOR)
+        .await
+    {
+        Ok(removed) if removed.any() => tracing::info!(
+            temp_files = removed.temp_files,
+            objects = removed.objects,
+            "orphaned blob files removed"
+        ),
+        Ok(_) => {}
+        Err(e) => tracing::warn!("blob orphan pass: {e}"),
+    }
+}
+
+fn record(outcome: &SweepOutcome) {
     FAILED_COLLECTIONS.fetch_add(outcome.failed, Ordering::Relaxed);
     if let Some(age) = outcome.oldest_age_secs {
         OLDEST_UNCOLLECTED_AGE.store(age, Ordering::Relaxed);
@@ -336,6 +355,30 @@ pub async fn sweep(pool: &sqlx::PgPool) {
     }
 }
 
+/// Steps while main pages come back full, within `budget`.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "sweep_pass"))]
+pub async fn sweep_pass_with(
+    pool: &sqlx::PgPool,
+    store: &BlobStore,
+    grace: std::time::Duration,
+    cursor: &SweepCursor,
+    budget: SweepBudget,
+) -> sqlx::Result<SweepOutcome> {
+    let started = tokio::time::Instant::now();
+    let mut outcome = SweepOutcome::default();
+    let mut examined = 0;
+    loop {
+        let step = sweep_step(pool, store, grace.as_secs_f64(), cursor, &mut outcome).await?;
+        examined += step.examined;
+        if !step.full || examined >= budget.rows || started.elapsed() >= budget.time {
+            break;
+        }
+    }
+    outcome.oldest_age_secs = oldest_passed_age(pool, grace.as_secs_f64(), cursor).await?;
+    Ok(outcome)
+}
+
+/// One step: a retry page behind the cursor, then one main page.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "sweep_unreferenced"))]
 pub async fn sweep_unreferenced_with(
     pool: &sqlx::PgPool,
@@ -343,9 +386,26 @@ pub async fn sweep_unreferenced_with(
     grace: std::time::Duration,
     cursor: &SweepCursor,
 ) -> sqlx::Result<SweepOutcome> {
-    let grace = grace.as_secs_f64();
-    let mut state = cursor.get();
     let mut outcome = SweepOutcome::default();
+    sweep_step(pool, store, grace.as_secs_f64(), cursor, &mut outcome).await?;
+    outcome.oldest_age_secs = oldest_passed_age(pool, grace.as_secs_f64(), cursor).await?;
+    Ok(outcome)
+}
+
+struct Step {
+    examined: u64,
+    full: bool,
+}
+
+async fn sweep_step(
+    pool: &sqlx::PgPool,
+    store: &BlobStore,
+    grace: f64,
+    cursor: &SweepCursor,
+    outcome: &mut SweepOutcome,
+) -> sqlx::Result<Step> {
+    let mut state = cursor.get();
+    let mut examined = 0;
     if let Some(behind) = state.after.clone() {
         let retry = eligible_page(
             pool,
@@ -356,19 +416,22 @@ pub async fn sweep_unreferenced_with(
         )
         .await?;
         state.retry_after = full_page_end(&retry, SWEEP_RETRY_BATCH);
-        collect_page(pool, store, grace, &retry, &mut outcome, &mut state).await;
+        examined += collect_page(pool, store, grace, &retry, outcome).await;
     }
     let page = eligible_page(pool, grace, state.after.as_ref(), None, SWEEP_BATCH).await?;
-    collect_page(pool, store, grace, &page, &mut outcome, &mut state).await;
+    examined += collect_page(pool, store, grace, &page, outcome).await;
+    if let Some(last) = page.last()
+        && state.high_water.as_ref().is_none_or(|high| last > high)
+    {
+        state.high_water = Some(last.clone());
+    }
     state.after = full_page_end(&page, SWEEP_BATCH);
     if state.after.is_none() {
         state.retry_after = None;
-        state.last_lap_oldest_failure = state.lap_oldest_failure.take();
-        state.lap_completed = true;
     }
-    outcome.oldest_age_secs = oldest_failure_age(&state);
+    let full = state.after.is_some();
     cursor.set(state);
-    Ok(outcome)
+    Ok(Step { examined, full })
 }
 
 /// Unreferenced blobs past the grace, in `(created_at, hash)` order, strictly
@@ -400,6 +463,27 @@ async fn eligible_page(
     .await
 }
 
+async fn oldest_passed_age(
+    pool: &sqlx::PgPool,
+    grace: f64,
+    cursor: &SweepCursor,
+) -> sqlx::Result<Option<u64>> {
+    let Some((high_at, high_hash)) = cursor.get().high_water else { return Ok(None) };
+    let age: Option<i64> = sqlx::query_scalar(concat!(
+        "SELECT EXTRACT(EPOCH FROM now() - b.created_at)::bigint FROM daemon_blobs b \
+         WHERE b.created_at < now() - make_interval(secs => $1) \
+         AND (b.created_at, b.hash) <= ($2, $3) AND ",
+        crate::unreferenced_blob!(),
+        " ORDER BY b.created_at, b.hash LIMIT 1",
+    ))
+    .bind(grace)
+    .bind(high_at)
+    .bind(high_hash)
+    .fetch_optional(pool)
+    .await?;
+    Ok(Some(age.map_or(0, |secs| u64::try_from(secs).unwrap_or(0))))
+}
+
 fn full_page_end(page: &[SweepKey], limit: i64) -> Option<SweepKey> {
     if i64::try_from(page.len()).is_ok_and(|n| n >= limit) { page.last().cloned() } else { None }
 }
@@ -410,9 +494,8 @@ async fn collect_page(
     grace: f64,
     page: &[SweepKey],
     outcome: &mut SweepOutcome,
-    state: &mut CursorState,
-) {
-    for (created_at, hash) in page {
+) -> u64 {
+    for (_, hash) in page {
         let collection = match collect_outcome(pool, store, hash, Some(grace)).await {
             Ok(collection) => collection,
             Err(e) => {
@@ -422,23 +505,11 @@ async fn collect_page(
         };
         match collection {
             Collection::Collected => outcome.collected += 1,
-            Collection::Failed => {
-                outcome.failed += 1;
-                let oldest = state.lap_oldest_failure.map_or(*created_at, |at| at.min(*created_at));
-                state.lap_oldest_failure = Some(oldest);
-            }
+            Collection::Failed => outcome.failed += 1,
             Collection::Kept => {}
         }
     }
-}
-
-fn oldest_failure_age(state: &CursorState) -> Option<u64> {
-    if !state.lap_completed && state.lap_oldest_failure.is_none() {
-        return None;
-    }
-    let oldest = state.last_lap_oldest_failure.into_iter().chain(state.lap_oldest_failure).min();
-    let now = sqlx::types::chrono::Utc::now();
-    Some(oldest.map_or(0, |at| u64::try_from((now - at).num_seconds()).unwrap_or(0)))
+    u64::try_from(page.len()).unwrap_or(u64::MAX)
 }
 
 /// Every table that points at a `daemon_blobs` row.
@@ -531,22 +602,26 @@ async fn write_file(root: &Path, hash: &str, bytes: &[u8]) -> sqlx::Result<()> {
     // A unique temporary inode and atomic publication keep concurrent uploads
     // and interrupted writes from exposing partial content.
     let tmp = root.join(format!(".{}.{}", hash, uuid::Uuid::new_v4()));
-    let result = async {
-        use tokio::io::AsyncWriteExt;
-        let mut file =
-            tokio::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).await?;
-        file.write_all(bytes).await?;
-        file.sync_all().await?;
-        tokio::fs::rename(&tmp, &path).await?;
-        // Persist the directory entry before a database commit references it.
-        let dir = tokio::fs::File::open(root).await?;
-        dir.sync_all().await
+    let mut guard = TempFile(Some(tmp.clone()));
+    let mut file = tokio::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).await?;
+    tokio::io::AsyncWriteExt::write_all(&mut file, bytes).await?;
+    file.sync_all().await?;
+    tokio::fs::rename(&tmp, &path).await?;
+    guard.0 = None;
+    // Persist the directory entry before a database commit references it.
+    let dir = tokio::fs::File::open(root).await?;
+    Ok(dir.sync_all().await?)
+}
+
+/// Removes the temporary file also when the writing future is dropped.
+struct TempFile(Option<PathBuf>);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
     }
-    .await;
-    if result.is_err() {
-        let _ = tokio::fs::remove_file(&tmp).await;
-    }
-    Ok(result?)
 }
 
 #[cfg(test)]
@@ -682,6 +757,30 @@ mod tests {
         let len = i64::try_from(bytes.len()).unwrap();
         assert_eq!(store.read_external(&hash, len).await.unwrap(), bytes);
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_file_write_dropped_mid_way_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = vec![7; 32 * 1024 * 1024];
+        let hash = hex::encode(Sha256::digest(&bytes));
+        let temporary = |root: &Path| {
+            std::fs::read_dir(root)
+                .unwrap()
+                .filter_map(Result::ok)
+                .any(|e| e.file_name().to_string_lossy().starts_with('.'))
+        };
+        let started = async {
+            while !temporary(dir.path()) {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        };
+        tokio::select! {
+            result = write_file(dir.path(), &hash, &bytes) => panic!("finished first: {result:?}"),
+            () = started => {}
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!temporary(dir.path()), "the dropped write removed its temporary file");
     }
 
     #[tokio::test]
@@ -1141,6 +1240,68 @@ mod tests {
             assert_eq!((first.collected, first.failed), (99, 1), "{first:?}");
             assert!(second.collected >= 100, "the backlog page still advances: {second:?}");
             assert!(!kept, "the recovered blob is retried before the backlog clears");
+        })
+        .await;
+    }
+
+    async fn seed_metadata_rows(pool: &sqlx::PgPool, count: i64, age: &str) {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO daemon_blobs (hash, byte_len, bytes, file_stored, created_at) \
+             SELECT encode(sha256(convert_to($1 || g::text, 'UTF8')), 'hex'), 0, '', false, \
+                    now() - interval '{age}' \
+             FROM generate_series(1, $2) g"
+        )))
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(count)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn one_sweep_pass_works_through_a_backlog_of_several_pages() {
+        crate::test_db::with_isolated_blobs("blob_sweep_pass_pages", |pool| async move {
+            seed_metadata_rows(&pool, 2 * SWEEP_BATCH + 50, "2 days").await;
+
+            sweep(&pool).await;
+            let left: i64 = sqlx::query_scalar("SELECT count(*) FROM daemon_blobs")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(left, 0, "one pass keeps paging while pages come back full");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn the_oldest_age_forgets_a_failed_blob_collected_mid_lap() {
+        crate::test_db::with_isolated_blobs("blob_sweep_gauge_mid_lap", |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let store_ = BlobStore::File(dir.path().to_owned());
+            let failing = store(&pool, &store_, "fails then recovers").await;
+            sqlx::query(
+                "UPDATE daemon_blobs SET created_at = now() - interval '59 minutes' \
+                 WHERE hash = $1",
+            )
+            .bind(&failing)
+            .execute(&pool)
+            .await
+            .unwrap();
+            let bytes = pin(dir.path(), &failing).await;
+            seed_metadata_rows(&pool, 2 * SWEEP_BATCH - 1, "50 minutes").await;
+            let cursor = SweepCursor::new();
+
+            let first = sweep_unreferenced_with(&pool, &store_, FAIR_GRACE, &cursor).await.unwrap();
+            let object = dir.path().join(&failing);
+            tokio::fs::remove_dir_all(&object).await.unwrap();
+            tokio::fs::write(&object, &bytes).await.unwrap();
+            let second =
+                sweep_unreferenced_with(&pool, &store_, FAIR_GRACE, &cursor).await.unwrap();
+            let kept = row_exists(&pool, &failing).await;
+
+            assert!(first.oldest_age_secs.is_some_and(|secs| secs >= 59 * 60), "{first:?}");
+            assert!(!kept, "the retry collected it while the lap is still open");
+            assert_eq!(second.oldest_age_secs, Some(0), "nothing failed is left: {second:?}");
         })
         .await;
     }

@@ -9,6 +9,7 @@ macro_rules! unreferenced_blob {
 pub(crate) use unreferenced_blob;
 
 pub mod blob_move;
+pub mod blob_orphans;
 pub mod blob_store;
 pub mod image_blobs;
 pub mod routes;

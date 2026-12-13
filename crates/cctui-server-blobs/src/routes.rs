@@ -128,6 +128,35 @@ pub async fn store_upload(
     media_type: Option<&str>,
     user_id: uuid::Uuid,
 ) -> Result<Option<StoredBlob>, sqlx::Error> {
+    store_upload_with(pool, blob_store::current()?, bytes, media_type, user_id).await
+}
+
+/// Runs in its own task: a dropped request must not stop between writing
+/// the bytes and committing the row that owns them.
+pub async fn store_upload_with(
+    pool: &sqlx::PgPool,
+    store: &'static BlobStore,
+    bytes: &[u8],
+    media_type: Option<&str>,
+    user_id: uuid::Uuid,
+) -> Result<Option<StoredBlob>, sqlx::Error> {
+    use tracing::Instrument;
+    let (pool, bytes, media_type) = (pool.clone(), bytes.to_vec(), media_type.map(str::to_owned));
+    tokio::spawn(
+        async move { admit_and_store(&pool, store, &bytes, media_type.as_deref(), user_id).await }
+            .in_current_span(),
+    )
+    .await
+    .map_err(|e| sqlx::Error::Protocol(format!("blob upload task: {e}")))?
+}
+
+async fn admit_and_store(
+    pool: &sqlx::PgPool,
+    store: &BlobStore,
+    bytes: &[u8],
+    media_type: Option<&str>,
+    user_id: uuid::Uuid,
+) -> Result<Option<StoredBlob>, sqlx::Error> {
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext('blob_quota'), hashtext($1::uuid::text))")
         .bind(user_id)
@@ -150,7 +179,7 @@ pub async fn store_upload(
     if !admitted {
         return Ok(None);
     }
-    let stored = store_blob_in(&mut tx, bytes, media_type).await?;
+    let stored = store_blob_with(&mut tx, store, bytes, media_type).await?;
     sqlx::query(
         "INSERT INTO blob_uploaders (hash, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
     )
@@ -193,6 +222,12 @@ pub async fn store_blob_with(
     let byte_len = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
     let external = store.is_external();
     let mut tx = sqlx::Connection::begin(conn).await?;
+    if external {
+        sqlx::query(crate::blob_orphans::OBJECT_LOCK_SHARED_SQL)
+            .bind(&hash)
+            .execute(&mut *tx)
+            .await?;
+    }
     let created: bool = sqlx::query_scalar(STORE_SQL)
         .bind(&hash)
         .bind(media_type)
@@ -847,6 +882,68 @@ mod tests {
                 "the collected hash is new again and past the quota: {stored:?}"
             );
             assert!(!row, "a refused upload stores nothing");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_upload_dropped_after_writing_its_bytes_still_commits_them() {
+        let name = "blob_upload_dropped_mid_store";
+        crate::test_db::with_isolated_blobs(name, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let store: &'static BlobStore =
+                Box::leak(Box::new(BlobStore::File(dir.path().to_owned())));
+            let bytes = format!("blob-dropped-upload-{}", uuid::Uuid::new_v4()).into_bytes();
+            let hash = hex::encode(Sha256::digest(&bytes));
+            let who = uploader(&pool).await;
+
+            let gate = i64::from(uuid::Uuid::new_v4().as_fields().0);
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                "CREATE FUNCTION hold_uploads() RETURNS trigger LANGUAGE plpgsql AS \
+                 $$BEGIN PERFORM pg_advisory_xact_lock({gate}); RETURN NEW; END$$; \
+                 CREATE TRIGGER hold_uploads BEFORE INSERT ON blob_uploaders \
+                 FOR EACH ROW EXECUTE FUNCTION hold_uploads();"
+            )))
+            .execute(&pool)
+            .await
+            .unwrap();
+            let mut hold = pool.begin().await.unwrap();
+            let holder: i32 =
+                sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *hold).await.unwrap();
+            sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                .bind(gate)
+                .execute(&mut *hold)
+                .await
+                .unwrap();
+            let request = tokio::spawn({
+                let (pool, user) = (pool.clone(), who.user);
+                async move { store_upload_with(&pool, store, &bytes, None, user).await }
+            });
+            let blocked = wait_behind(&pool, holder).await;
+            let written = dir.path().join(&hash).exists();
+            request.abort();
+            let _ = request.await;
+            hold.commit().await.unwrap();
+
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            let mut row = false;
+            while !row && tokio::time::Instant::now() < deadline {
+                row = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM blob_uploaders WHERE hash = $1 AND user_id = $2)",
+                )
+                .bind(&hash)
+                .bind(who.user)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            let file = dir.path().join(&hash).exists();
+            drop_uploader(&pool, &who, vec![hash]).await;
+
+            assert!(blocked && written, "the upload wrote its bytes and waits to commit");
+            assert!(row, "a dropped request does not cancel the commit of bytes it wrote");
+            assert!(file);
         })
         .await;
     }
