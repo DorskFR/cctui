@@ -102,7 +102,7 @@ pub async fn put_blob<S: KernelContext>(
 /// A hash already stored costs nothing new. Every unreferenced blob the user
 /// uploaded counts until it is collected.
 const ADMITS_UPLOAD_SQL: &str = concat!(
-    "SELECT EXISTS (SELECT 1 FROM daemon_blobs WHERE hash = $2) \
+    "SELECT $2 \
        OR (count(*) < $3 AND COALESCE(sum(b.byte_len), 0) + $4 <= $5) \
      FROM blob_uploaders u JOIN daemon_blobs b ON b.hash = u.hash \
      WHERE u.user_id = $1 AND ",
@@ -133,9 +133,15 @@ pub async fn store_upload(
         .bind(user_id)
         .execute(&mut *tx)
         .await?;
+    // Held to commit, so the sweep cannot delete a row admitted as stored.
+    let existing: Option<i32> =
+        sqlx::query_scalar("SELECT 1 FROM daemon_blobs WHERE hash = $1 FOR KEY SHARE")
+            .bind(hex::encode(Sha256::digest(bytes)))
+            .fetch_optional(&mut *tx)
+            .await?;
     let admitted: bool = sqlx::query_scalar(ADMITS_UPLOAD_SQL)
         .bind(user_id)
-        .bind(hex::encode(Sha256::digest(bytes)))
+        .bind(existing.is_some())
         .bind(MAX_UNLINKED_BLOBS_PER_USER)
         .bind(i64::try_from(bytes.len()).unwrap_or(i64::MAX))
         .bind(MAX_UNLINKED_BLOB_BYTES_PER_USER)
@@ -776,36 +782,92 @@ mod tests {
 
     #[tokio::test]
     async fn unlinked_blobs_past_the_grace_still_count_until_collected() {
-        let Some(pool) = test_pool("blob_quota_counts_uncollected_stale_blobs").await else {
-            return;
-        };
-        let who = uploader(&pool).await;
-        let cap = i32::try_from(MAX_UNLINKED_BLOBS_PER_USER).unwrap();
-        let seeded = seed_unlinked(&pool, &who, cap, 1).await;
-        // Another test's sweep would collect the aged rows; the share lock holds
-        // them off without blocking the age update.
-        let mut pinned = pool.begin().await.unwrap();
-        sqlx::query("SELECT 1 FROM daemon_blobs WHERE hash = ANY($1) FOR KEY SHARE")
+        let name = "blob_quota_counts_uncollected_stale_blobs";
+        crate::test_db::with_isolated_blobs(name, |pool| async move {
+            let who = uploader(&pool).await;
+            let cap = i32::try_from(MAX_UNLINKED_BLOBS_PER_USER).unwrap();
+            let seeded = seed_unlinked(&pool, &who, cap, 1).await;
+            sqlx::query(
+                "UPDATE daemon_blobs SET created_at = now() - interval '2 days' \
+                 WHERE hash = ANY($1)",
+            )
             .bind(&seeded)
-            .execute(&mut *pinned)
+            .execute(&pool)
             .await
             .unwrap();
-        sqlx::query(
-            "UPDATE daemon_blobs SET created_at = now() - interval '2 days' WHERE hash = ANY($1)",
-        )
-        .bind(&seeded)
-        .execute(&pool)
-        .await
-        .unwrap();
 
-        let (over, _) = upload(&pool, &who).await;
-        pinned.commit().await.unwrap();
-        drop_uploader(&pool, &who, seeded).await;
-        assert_eq!(
-            over,
-            Err(StatusCode::TOO_MANY_REQUESTS),
-            "stale unlinked blobs the sweep has not collected still hold their quota"
-        );
+            let (over, _) = upload(&pool, &who).await;
+            drop_uploader(&pool, &who, seeded).await;
+            assert_eq!(
+                over,
+                Err(StatusCode::TOO_MANY_REQUESTS),
+                "stale unlinked blobs the sweep has not collected still hold their quota"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_stored_blob_collected_while_its_upload_is_admitted_is_counted() {
+        let name = "blob_quota_races_the_sweep";
+        crate::test_db::with_isolated_blobs(name, |pool| async move {
+            let bytes = format!("blob-quota-swept-{}", uuid::Uuid::new_v4()).into_bytes();
+            let hash = store_blob(&pool, &bytes, None).await.unwrap().hash;
+            let who = uploader(&pool).await;
+            let seeded = seed_unlinked(&pool, &who, 1, MAX_UNLINKED_BLOB_BYTES_PER_USER).await;
+
+            let mut sweep = pool.begin().await.unwrap();
+            let sweeper: i32 =
+                sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *sweep).await.unwrap();
+            sqlx::query("DELETE FROM daemon_blobs WHERE hash = $1")
+                .bind(&hash)
+                .execute(&mut *sweep)
+                .await
+                .unwrap();
+            let upload = tokio::spawn({
+                let (pool, user) = (pool.clone(), who.user);
+                async move { store_upload(&pool, &bytes, None, user).await }
+            });
+            let blocked = wait_behind(&pool, sweeper).await;
+            sweep.commit().await.unwrap();
+            let stored = upload.await.unwrap();
+            let row = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM daemon_blobs WHERE hash = $1)",
+            )
+            .bind(&hash)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            drop_uploader(&pool, &who, seeded).await;
+
+            assert!(blocked, "the upload waits on the collecting transaction");
+            let stored = stored.map(|s| s.map(|s| s.created));
+            assert!(
+                matches!(stored, Ok(None)),
+                "the collected hash is new again and past the quota: {stored:?}"
+            );
+            assert!(!row, "a refused upload stores nothing");
+        })
+        .await;
+    }
+
+    /// Whether a backend ends up waiting on `pid`'s locks within a bound.
+    async fn wait_behind(pool: &sqlx::PgPool, pid: i32) -> bool {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(pid)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if waiting {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        false
     }
 
     #[tokio::test]
