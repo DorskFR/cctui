@@ -610,3 +610,161 @@ async fn a_legacy_machine_key_stands_until_revoked() {
     assert_eq!(standing(&db.pool, &machine, &token, target.id).await, None);
     cleanup(&db.pool, &[me]).await;
 }
+
+async fn keys_of(pool: &sqlx::PgPool, uid: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM auth_keys WHERE user_id = $1")
+        .bind(uid)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_admin_demoted_mid_mint_cannot_mint_for_another_user() {
+    let name = "an_admin_demoted_mid_mint_cannot_mint_for_another_user";
+    let Some(db) = db(name).await else { return };
+    let admin = seed_user(&db.pool, &Scope::all()).await;
+    let admin_key = key(&db.pool, admin, &Scope::all()).await;
+    let owner = seed_user(&db.pool, &USER).await;
+
+    for (uri, body) in [
+        (format!("/users/{owner}/keys"), json!({ "label": "x", "scopes": ["read", "spawn"] })),
+        (format!("/users/{owner}/tokens"), json!({ "label": "x" })),
+    ] {
+        cctui_server_kernel::store::acls::set_user_ceiling(
+            &mut db.pool.acquire().await.unwrap(),
+            admin,
+            &Scope::all(),
+        )
+        .await
+        .unwrap();
+        let before = keys_of(&db.pool, owner).await;
+        let (mut lock, holder) = hold_users(&db.pool, &[admin, owner], &[admin_key.id]).await;
+        let mint = spawn_call(&db, &admin_key.token, Method::POST, uri.clone(), Some(body));
+        wait_behind(&db.url, holder).await;
+        cctui_server_kernel::store::acls::set_user_ceiling(&mut lock, admin, &USER).await.unwrap();
+        lock.commit().await.unwrap();
+
+        let (code, out) = mint.await.unwrap();
+        assert_eq!(
+            code,
+            StatusCode::FORBIDDEN,
+            "{uri}: a demoted admin minted for another user: {out}"
+        );
+        assert_eq!(keys_of(&db.pool, owner).await, before, "{uri}: nothing was minted");
+    }
+    cleanup(&db.pool, &[admin, owner]).await;
+}
+
+#[tokio::test]
+async fn a_caller_revoked_mid_mint_cannot_mint() {
+    let name = "a_caller_revoked_mid_mint_cannot_mint";
+    let Some(db) = db(name).await else { return };
+    let me = seed_user(&db.pool, &USER).await;
+
+    for (uri, body) in [
+        (format!("/users/{me}/keys"), json!({ "label": "x", "scopes": ["read"] })),
+        (format!("/users/{me}/tokens"), json!({ "label": "x" })),
+    ] {
+        let caller = key(&db.pool, me, &USER).await;
+        let before = keys_of(&db.pool, me).await;
+        let (mut lock, holder) = hold_users(&db.pool, &[me], &[caller.id]).await;
+        let mint = spawn_call(&db, &caller.token, Method::POST, uri.clone(), Some(body));
+        wait_behind(&db.url, holder).await;
+        sqlx::query("UPDATE auth_keys SET revoked_at = now() WHERE id = $1")
+            .bind(caller.id)
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        lock.commit().await.unwrap();
+
+        let (code, out) = mint.await.unwrap();
+        assert_eq!(
+            code,
+            StatusCode::UNAUTHORIZED,
+            "{uri}: a key revoked mid-request minted: {out}"
+        );
+        assert_eq!(keys_of(&db.pool, me).await, before, "{uri}: nothing was minted");
+    }
+    cleanup(&db.pool, &[me]).await;
+}
+
+#[tokio::test]
+async fn a_legacy_token_revoked_mid_mint_cannot_mint() {
+    let name = "a_legacy_token_revoked_mid_mint_cannot_mint";
+    let Some(db) = db(name).await else { return };
+    let me = seed_user(&db.pool, &USER).await;
+    let (token, token_id) = legacy_token(&db.pool, me).await;
+
+    let (mut lock, holder) = hold_users(&db.pool, &[me], &[]).await;
+    let uri = format!("/users/{me}/keys");
+    let body = Some(json!({ "label": "x", "scopes": ["read"] }));
+    let mint = spawn_call(&db, &token, Method::POST, uri, body);
+    wait_behind(&db.url, holder).await;
+    sqlx::query("UPDATE user_tokens SET revoked_at = now() WHERE id = $1")
+        .bind(token_id)
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    lock.commit().await.unwrap();
+
+    let (code, out) = mint.await.unwrap();
+    assert_eq!(code, StatusCode::UNAUTHORIZED, "a revoked legacy token minted: {out}");
+    assert_eq!(keys_of(&db.pool, me).await, 0, "nothing was minted");
+    cleanup(&db.pool, &[me]).await;
+}
+
+#[tokio::test]
+async fn a_mint_is_capped_by_a_ceiling_lowered_mid_flight() {
+    let name = "a_mint_is_capped_by_a_ceiling_lowered_mid_flight";
+    let Some(db) = db(name).await else { return };
+    let me = seed_user(&db.pool, &USER).await;
+    let caller = key(&db.pool, me, &USER).await;
+
+    let (mut lock, holder) = hold_users(&db.pool, &[me], &[caller.id]).await;
+    let uri = format!("/users/{me}/keys");
+    let body = Some(json!({ "label": "x", "scopes": ["read", "spawn", "dispatch"] }));
+    let mint = spawn_call(&db, &caller.token, Method::POST, uri, body);
+    wait_behind(&db.url, holder).await;
+    cctui_server_kernel::store::acls::set_user_ceiling(&mut lock, me, &[Scope::Read])
+        .await
+        .unwrap();
+    lock.commit().await.unwrap();
+
+    let (code, out) = mint.await.unwrap();
+    assert_eq!(code, StatusCode::OK, "{out}");
+    let kid: Uuid = serde_json::from_value(out["id"].clone()).unwrap();
+    assert_eq!(
+        grant_of(&db.pool, kid).await,
+        ["read"],
+        "granted past the ceiling it committed under"
+    );
+    assert_eq!(out["scopes"], json!(["read"]), "the response reports what was granted");
+    cleanup(&db.pool, &[me]).await;
+}
+
+#[tokio::test]
+async fn live_callers_still_mint_on_both_routes() {
+    let name = "live_callers_still_mint_on_both_routes";
+    let Some(db) = db(name).await else { return };
+    let primary = user_token(&mint_secret());
+    let me = seed_legacy_user(&db.pool, &USER, &primary).await;
+    let (token, _) = legacy_token(&db.pool, me).await;
+    let modern = key(&db.pool, me, &[Scope::Read, Scope::Spawn]).await;
+
+    for caller in [&primary, &token, &modern.token] {
+        let uri = format!("/users/{me}/keys");
+        let body = Some(json!({ "label": "x", "scopes": ["read", "spawn", "dispatch"] }));
+        let (code, out) = call(db.state.clone(), caller.clone(), Method::POST, uri, body).await;
+        assert_eq!(code, StatusCode::OK, "{out}");
+        let uri = format!("/users/{me}/tokens");
+        let body = Some(json!({ "label": "x" }));
+        let (code, out) = call(db.state.clone(), caller.clone(), Method::POST, uri, body).await;
+        assert_eq!(code, StatusCode::OK, "{out}");
+    }
+    let uri = format!("/users/{me}/keys");
+    let body = Some(json!({ "label": "x", "scopes": ["read", "spawn", "dispatch"] }));
+    let (_, out) = call(db.state.clone(), modern.token.clone(), Method::POST, uri, body).await;
+    assert_eq!(out["scopes"], json!(["read", "spawn"]), "still capped by the issuer");
+    cleanup(&db.pool, &[me]).await;
+}
