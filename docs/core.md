@@ -23,13 +23,13 @@ kustomize build deploy/core
 
 renders
 
-| Kind | Name | What |
-|---|---|---|
-| ConfigMap | `cctui-core-features-<hash>` | `core.toml`, mounted at `/etc/cctui/features/core.toml` |
-| Deployment | `cctui-core` | The server, `ghcr.io/dorskfr/cctui`, one replica, port 8700 |
-| Service | `cctui-core` | Port 8700 |
-| Deployment | `cctui-core-ui` | The web UI, `ghcr.io/dorskfr/cctui-ui`, port 8080 |
-| Service | `cctui-core-ui` | Port 8080 |
+| Kind       | Name                         | What                                                        |
+| ---------- | ---------------------------- | ----------------------------------------------------------- |
+| ConfigMap  | `cctui-core-features-<hash>` | `core.toml`, mounted at `/etc/cctui/features/core.toml`     |
+| Deployment | `cctui-core`                 | The server, `ghcr.io/dorskfr/cctui`, one replica, port 8700 |
+| Service    | `cctui-core`                 | Port 8700                                                   |
+| Deployment | `cctui-core-ui`              | The web UI, `ghcr.io/dorskfr/cctui-ui`, port 8080           |
+| Service    | `cctui-core-ui`              | Port 8080                                                   |
 
 It creates no database, no volume and no Secret. Provide them:
 
@@ -70,37 +70,37 @@ It creates no database, no volume and no Secret. Provide them:
 
 The server environment in the example:
 
-| Variable | Value |
-|---|---|
-| `CCTUI_FEATURES_FILE` | `/etc/cctui/features/core.toml` |
-| `CCTUI_HOST`, `CCTUI_PORT` | `0.0.0.0`, `8700` |
-| `CCTUI_EXTERNAL_URL` | The public origin. Replace `https://cctui.example.com`. |
+| Variable                   | Value                                                                                                                               |
+| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `CCTUI_FEATURES_FILE`      | `/etc/cctui/features/core.toml`                                                                                                     |
+| `CCTUI_HOST`, `CCTUI_PORT` | `0.0.0.0`, `8700`                                                                                                                   |
+| `CCTUI_EXTERNAL_URL`       | The public origin. Replace `https://cctui.example.com`.                                                                             |
 | `CCTUI_TRUSTED_PROXY_HOPS` | `1`: the number of proxies in front of the pod. Rate limits key on the client address this recovers; set it to your real hop count. |
-| `DATABASE_URL` | Secret `cctui-core`, key `database-url` |
-| `CCTUI_VAULT_KEY` | Secret `cctui-core`, key `vault-key` |
-| `CCTUI_ADMIN_TOKENS` | Secret `cctui-core`, key `admin-tokens` |
+| `DATABASE_URL`             | Secret `cctui-core`, key `database-url`                                                                                             |
+| `CCTUI_VAULT_KEY`          | Secret `cctui-core`, key `vault-key`                                                                                                |
+| `CCTUI_ADMIN_TOKENS`       | Secret `cctui-core`, key `admin-tokens`                                                                                             |
 
 `DATABASE_URL`, `CCTUI_VAULT_KEY` and `CCTUI_ADMIN_TOKENS` may hold a
 [secret ref](./secret-refs.md) instead of the value.
 
 Leave these unset:
 
-| Variable | Why |
-|---|---|
-| `CCTUI_POD_IP` | It joins the replica mesh. The example runs one replica, whose command bus stays in process. |
-| `CCTUI_MIGRATE_WITH_OLD_SERVERS` | It lets a new release change the schema while an older one still serves on the database; see [Upgrading](#upgrading). |
-| `CCTUI_MIGRATE_UNLABELLED_GRACE_SECS` | Default `180`: how long schema changes wait for unlabelled connections, which may be an older server; `0` does not wait for them. See [Upgrading](#upgrading). |
-| `CCTUI_PLUGINS_DIR`, `CCTUI_PREVIEW_HOST`, `CCTUI_CCTUIVERSE`, `CCTUI_LANGFUSE_*` | Their features are off, and an off feature wins over its variable. |
-| `CCTUI_EMOJI_ENDPOINT`, `CCTUI_EMOJI_MODEL`, `CCTUI_EMOJI_TOKEN` | The session emoji picker sends each session title, which is derived from the prompt, to that external model. It belongs to `organising`, which is off, so the server ignores the endpoint and logs it once at boot. |
-| `CCTUI_NTFY_URL`, `CCTUI_NTFY_TOKEN` | Together they post a notification to that ntfy topic on every dispatch received or failed (dispatcher, user and session id) and on a crashlooping daemon. Nothing switches them off but leaving them unset. |
-| `CCTUI_SMTP_URL`, `CCTUI_SMTP_FROM` | Together they turn on the email channel, which mails a notification's title, its one-line body and its action links to each user's email endpoint through that relay. |
-| `CCTUI_METRICS_PUBLIC` | `1`, `true`, `on` or `yes` serves `/metrics` without a token. Unset, a scrape authenticates like an API call. |
-| `CCTUI_PROVIDER_STATUS` | Unset, the server polls the providers' public status pages for `GET /provider-status`. Set it to `0` to keep a core server from making those calls; every provider then reads `unknown`. |
-| `CCTUI_DISPATCHERS`, `CCTUI_HTTP_DISPATCHERS` | Enroll dispatchers instead (below). |
-| `CCTUI_CLAUDE_LITELLM_*` | A retired compatibility path. Add an account with a compatible provider instead. |
-| `CCTUI_SPAWN_MAX_CHILDREN`, `CCTUI_SPAWN_MAX_DEPTH`, `CCTUI_SPAWN_MAX_TREE_BUDGET_USD` | Child sessions are off. |
-| `CCTUI_BLOB_PATH` | Unset keeps transcript images in Postgres. Set it only to a directory every replica shares durably. |
-| `CCTUI_BLOB_S3_*` | Unset keeps transcript images in Postgres. `CCTUI_BLOB_S3_BUCKET` stores them in an S3 bucket instead, and cannot be combined with `CCTUI_BLOB_PATH`; see [External blob stores](./image-blobs.md#external-blob-stores). |
+| Variable                                                                               | Why                                                                                                                                                                                                                      |
+| -------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `CCTUI_POD_IP`                                                                         | It joins the replica mesh. The example runs one replica, whose command bus stays in process.                                                                                                                             |
+| `CCTUI_MIGRATE_WITH_OLD_SERVERS`                                                       | It lets a new release change the schema while an older one still serves on the database; see [Upgrading](#upgrading).                                                                                                    |
+| `CCTUI_MIGRATE_UNLABELLED_GRACE_SECS`                                                  | Default `180`: how long schema changes wait for unlabelled connections, which may be an older server; `0` does not wait for them. See [Upgrading](#upgrading).                                                           |
+| `CCTUI_PLUGINS_DIR`, `CCTUI_PREVIEW_HOST`, `CCTUI_CCTUIVERSE`, `CCTUI_LANGFUSE_*`      | Their features are off, and an off feature wins over its variable.                                                                                                                                                       |
+| `CCTUI_EMOJI_ENDPOINT`, `CCTUI_EMOJI_MODEL`, `CCTUI_EMOJI_TOKEN`                       | The session emoji picker sends each session title, which is derived from the prompt, to that external model. It belongs to `organising`, which is off, so the server ignores the endpoint and logs it once at boot.      |
+| `CCTUI_NTFY_URL`, `CCTUI_NTFY_TOKEN`                                                   | Together they post a notification to that ntfy topic on every dispatch received or failed (dispatcher, user and session id) and on a crashlooping daemon. Nothing switches them off but leaving them unset.              |
+| `CCTUI_SMTP_URL`, `CCTUI_SMTP_FROM`                                                    | Together they turn on the email channel, which mails a notification's title, its one-line body and its action links to each user's email endpoint through that relay.                                                    |
+| `CCTUI_METRICS_PUBLIC`                                                                 | `1`, `true`, `on` or `yes` serves `/metrics` without a token. Unset, a scrape authenticates like an API call.                                                                                                            |
+| `CCTUI_PROVIDER_STATUS`                                                                | Unset, the server polls the providers' public status pages for `GET /provider-status`. Set it to `0` to keep a core server from making those calls; every provider then reads `unknown`.                                 |
+| `CCTUI_DISPATCHERS`, `CCTUI_HTTP_DISPATCHERS`                                          | Enroll dispatchers instead (below).                                                                                                                                                                                      |
+| `CCTUI_CLAUDE_LITELLM_*`                                                               | A retired compatibility path. Add an account with a compatible provider instead.                                                                                                                                         |
+| `CCTUI_SPAWN_MAX_CHILDREN`, `CCTUI_SPAWN_MAX_DEPTH`, `CCTUI_SPAWN_MAX_TREE_BUDGET_USD` | Child sessions are off.                                                                                                                                                                                                  |
+| `CCTUI_BLOB_PATH`                                                                      | Unset keeps transcript images in Postgres. Set it only to a directory every replica shares durably.                                                                                                                      |
+| `CCTUI_BLOB_S3_*`                                                                      | Unset keeps transcript images in Postgres. `CCTUI_BLOB_S3_BUCKET` stores them in an S3 bucket instead, and cannot be combined with `CCTUI_BLOB_PATH`; see [External blob stores](./image-blobs.md#external-blob-stores). |
 
 The server is a single replica with the `Recreate` strategy: two pods would
 each hold their own command bus, and a command sent through one would not
@@ -163,13 +163,13 @@ reach a model. Use it only to create users.
    **Accounts**, **Profile**: a key carries at most the user's ceiling and the
    scopes of the sign-in that minted it.
 
-   | Scope | Grants |
-   |---|---|
-   | `read` | sessions, machines and history |
-   | `spawn` | starting sessions: spawn, resume, fork, follow-ups that wake a worker, drafts, presets |
-   | `dispatch` | routing work: `/sessions/dispatch`, redispatch, webhooks, the inbox, red-team runs |
-   | `enroll` | enrolling machines and dispatchers |
-   | `admin` | every user's objects and instance settings |
+   | Scope      | Grants                                                                                              |
+   | ---------- | --------------------------------------------------------------------------------------------------- |
+   | `read`     | sessions, machines and history                                                                      |
+   | `spawn`    | starting sessions: spawn, resume, fork, follow-ups that wake a worker, drafts, presets              |
+   | `dispatch` | routing work: `/sessions/dispatch`, redispatch, webhooks, the inbox, red-team runs                  |
+   | `enroll`   | enrolling machines and dispatchers; only a person's key holds it, never a machine or dispatcher key |
+   | `admin`    | every user's objects and instance settings                                                          |
 3. Open the account menu, **Log out**, and sign in again with that key.
 
 Everything below is done as that user.
@@ -213,19 +213,19 @@ connected in the same list.
 
 **Sessions**, **New session**. On a core server this opens the dispatch form:
 
-| Field | What it sets |
-|---|---|
-| **Dispatcher** | The enrolled dispatcher to run on (listed once one is enrolled). |
-| **Harness** | The agent the worker runs, Claude or Codex. |
-| **Name (optional)** | The session's label. |
-| **Identity (optional)** | Which credential set the worker acts as; empty is the worker's default. |
-| **Repo** | A repository checked out under the worker's `/workspace` (optional). |
-| **Ticket (optional)** | An issue id handed to the flow's prompt. |
-| **Prompt** | The task. |
-| **Prompt file (optional)** | A file under the worker's `/prompts`; it overrides **Prompt**. |
-| **Account (optional)** | The account whose gateway the worker's model traffic goes through. **Default (no account)** leaves it to the dispatcher's default account. |
-| **Model**, **Timeout min** | The model to launch and the run's time limit. |
-| **Context pack (optional)** | **Context pack URL**, and under **Advanced** its ref, subdirectory and token. |
+| Field                       | What it sets                                                                                                                               |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| **Dispatcher**              | The enrolled dispatcher to run on (listed once one is enrolled).                                                                           |
+| **Harness**                 | The agent the worker runs, Claude or Codex.                                                                                                |
+| **Name (optional)**         | The session's label.                                                                                                                       |
+| **Identity (optional)**     | Which credential set the worker acts as; empty is the worker's default.                                                                    |
+| **Repo**                    | A repository checked out under the worker's `/workspace` (optional).                                                                       |
+| **Ticket (optional)**       | An issue id handed to the flow's prompt.                                                                                                   |
+| **Prompt**                  | The task.                                                                                                                                  |
+| **Prompt file (optional)**  | A file under the worker's `/prompts`; it overrides **Prompt**.                                                                             |
+| **Account (optional)**      | The account whose gateway the worker's model traffic goes through. **Default (no account)** leaves it to the dispatcher's default account. |
+| **Model**, **Timeout min**  | The model to launch and the run's time limit.                                                                                              |
+| **Context pack (optional)** | **Context pack URL**, and under **Advanced** its ref, subdirectory and token.                                                              |
 
 Press **Dispatch**. The session appears under **Sessions** once its worker
 connects; open it to read the conversation live. **Archive**, in the session's
