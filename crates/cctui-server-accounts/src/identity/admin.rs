@@ -16,7 +16,7 @@ use cctui_server_kernel::auth::{
 };
 use cctui_server_kernel::error::AppError;
 use cctui_server_kernel::key_authority::{
-    self, Grant, Locked, ManagedKey, Provisioner, ends_within,
+    self, Grant, Locked, LockedCaller, ManagedKey, Provisioner, ends_within,
 };
 
 pub use cctui_proto::api::admin::{
@@ -262,12 +262,7 @@ pub async fn revoke_machine<S: IdentityContext>(
         .bind(id)
         .execute(&mut *tx)
         .await?;
-    sqlx::query(
-        "UPDATE auth_keys SET revoked_at = now() WHERE machine_id = $1 AND revoked_at IS NULL",
-    )
-    .bind(id)
-    .execute(&mut *tx)
-    .await?;
+    key_authority::revoke_machine_keys(&mut *tx, id).await?;
     let key_ids: Vec<Uuid> = machine.keys.iter().map(|k| k.id).collect();
     let issued_workers = key_authority::issued_live_workers(&mut *tx, &key_ids).await?;
     crate::identity::me::retire_hash(&mut tx, &machine.key_hash).await?;
@@ -533,16 +528,7 @@ async fn delete_token_rows(
     hash: &str,
 ) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
-    sqlx::query("DELETE FROM user_tokens WHERE id = $1 AND user_id = $2")
-        .bind(token_id)
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("DELETE FROM auth_keys WHERE key_hash = $1 AND user_id = $2")
-        .bind(hash)
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await?;
+    key_authority::delete_token(&mut tx, user_id, token_id, hash).await?;
     tx.commit().await
 }
 
@@ -586,13 +572,7 @@ pub async fn rotate_machine<S: IdentityContext>(
     let key_ids: Vec<Uuid> = machine.keys.iter().map(|k| k.id).collect();
     let issued_workers = key_authority::issued_live_workers(&mut *tx, &key_ids).await?;
 
-    let retired: Vec<String> = sqlx::query_scalar(
-        "UPDATE auth_keys SET revoked_at = now() \
-         WHERE machine_id = $1 AND revoked_at IS NULL RETURNING key_hash",
-    )
-    .bind(id)
-    .fetch_all(&mut *tx)
-    .await?;
+    let retired = key_authority::revoke_machine_keys(&mut *tx, id).await?;
     let token = machine_token(&mint_secret());
     let hash = sha256_hex(&token);
     let preview = cctui_server_kernel::auth::token_preview(&token);
@@ -713,7 +693,7 @@ async fn provisioner(
     ctx: &AuthContext,
     headers: &HeaderMap,
     owner: Uuid,
-) -> Result<(AuthContext, Option<Provisioner>), AppError> {
+) -> Result<(LockedCaller, Option<Provisioner>), AppError> {
     let caller = live_caller(tx, ctx, headers, owner).await?;
     forbid_or(&caller)?;
     let credential = credential_hash(headers)?;
@@ -747,7 +727,7 @@ async fn live_caller(
     ctx: &AuthContext,
     headers: &HeaderMap,
     owner: Uuid,
-) -> Result<AuthContext, AppError> {
+) -> Result<LockedCaller, AppError> {
     let credential = credential_hash(headers)?;
     cctui_server_kernel::key_authority::lock_caller(tx, ctx, &credential, owner)
         .await?
@@ -768,7 +748,7 @@ async fn may_manage(
     allowed: Allowed,
     user_id: Uuid,
     key_id: Uuid,
-) -> Result<AuthContext, AppError> {
+) -> Result<LockedCaller, AppError> {
     let credential = credential_hash(headers)?;
     let (target, caller) = match ManagedKey::lock(tx, ctx, &credential, user_id, key_id).await? {
         Locked::CallerGone => {

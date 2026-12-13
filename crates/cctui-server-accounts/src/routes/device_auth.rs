@@ -25,7 +25,7 @@ pub use cctui_proto::api::device_auth::{
 use cctui_server_kernel::auth::{self, AuthContext, Scope};
 use cctui_server_kernel::context::KernelContext;
 use cctui_server_kernel::error::AppError;
-use cctui_server_kernel::key_authority::{DEVICE_LOGIN_KIND, Provisioner};
+use cctui_server_kernel::key_authority::{DEVICE_LOGIN_KIND, LockedCaller, Provisioner};
 
 pub const TTL_MINUTES: i64 = 10;
 pub const INTERVAL_SECS: i64 = 5;
@@ -82,7 +82,6 @@ struct RequestRow {
     last_polled_at: Option<DateTime<Utc>>,
     approved_at: Option<DateTime<Utc>>,
     approved_by: Option<Uuid>,
-    approver_expires_at: Option<DateTime<Utc>>,
     approver_key_id: Option<Uuid>,
     approved_scopes: Option<Vec<String>>,
     denied_at: Option<DateTime<Utc>>,
@@ -108,12 +107,12 @@ impl RequestRow {
 }
 
 const SELECT_BY_DEVICE_CODE: &str = "SELECT id, user_code, client_name, client_ip, user_agent, \
-     created_at, expires_at, last_polled_at, approved_at, approved_by, approver_expires_at, \
+     created_at, expires_at, last_polled_at, approved_at, approved_by, \
      approver_key_id, approved_scopes, denied_at, claimed_at \
      FROM device_auth_requests WHERE device_code_hash = $1";
 
 const SELECT_BY_USER_CODE: &str = "SELECT id, user_code, client_name, client_ip, user_agent, \
-     created_at, expires_at, last_polled_at, approved_at, approved_by, approver_expires_at, \
+     created_at, expires_at, last_polled_at, approved_at, approved_by, \
      approver_key_id, approved_scopes, denied_at, claimed_at \
      FROM device_auth_requests WHERE user_code = $1";
 
@@ -290,8 +289,8 @@ pub async fn poll<S: KernelContext>(
     if !claim(&mut *tx, row.id).await? {
         return Ok(Json(DeviceAuthPoll { status: DeviceAuthStatus::Expired, token: None }));
     }
-    let (approved, provisions) = match approved_authority(&mut tx, user_id, &row).await? {
-        Approval::Live { scopes, provisions } => (scopes, provisions),
+    let (approver, provisions) = match approved_authority(&mut tx, user_id, &row).await? {
+        Approval::Live { approver, provisions } => (approver, provisions),
         Approval::Lapsed => {
             sqlx::query("UPDATE device_auth_requests SET expires_at = now() WHERE id = $1")
                 .bind(row.id)
@@ -302,15 +301,9 @@ pub async fn poll<S: KernelContext>(
             return Ok(Json(DeviceAuthPoll { status: DeviceAuthStatus::Expired, token: None }));
         }
     };
-    let token = mint_device_token(
-        &mut tx,
-        user_id,
-        &approved,
-        row.approver_expires_at,
-        row.client_name.as_deref(),
-        provisions,
-    )
-    .await?;
+    let token =
+        mint_device_token(&mut tx, user_id, &approver, row.client_name.as_deref(), provisions)
+            .await?;
     tx.commit().await?;
     tracing::info!(%user_id, user_code = %row.user_code, "device auth claimed");
     Ok(Json(DeviceAuthPoll { status: DeviceAuthStatus::Approved, token: Some(token) }))
@@ -319,7 +312,7 @@ pub async fn poll<S: KernelContext>(
 enum Approval {
     /// The approver is still live: what it authorized, narrowed to what its
     /// key holds now, and whether it is still a provisioning sign-in.
-    Live { scopes: BTreeSet<Scope>, provisions: bool },
+    Live { approver: LockedCaller, provisions: bool },
     /// The approving key was revoked or expired, its owner disabled, or no
     /// approver was recorded.
     Lapsed,
@@ -338,38 +331,16 @@ async fn approved_authority(
     let (Some(key_id), Some(scopes)) = (row.approver_key_id, row.approved_scopes.as_ref()) else {
         return Ok(Approval::Lapsed);
     };
-    let owner_live: Option<bool> = sqlx::query_scalar(
-        "SELECT revoked_at IS NULL AND disabled_at IS NULL FROM users WHERE id = $1 FOR SHARE",
-    )
-    .bind(user_id)
-    .fetch_optional(&mut *conn)
-    .await?;
-    if owner_live != Some(true) {
+    let authorized: BTreeSet<Scope> = scopes.iter().filter_map(|s| Scope::parse(s)).collect();
+    let Some((approver, key_hash)) =
+        cctui_server_kernel::key_authority::lock_approver(conn, user_id, key_id, &authorized)
+            .await?
+    else {
         return Ok(Approval::Lapsed);
-    }
-    let live: Option<(String, Option<Uuid>, Option<DateTime<Utc>>)> = sqlx::query_as(
-        "SELECT key_hash, machine_id, expires_at FROM auth_keys WHERE id = $1 AND user_id = $2 \
-         AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now()) FOR SHARE",
-    )
-    .bind(key_id)
-    .bind(user_id)
-    .fetch_optional(&mut *conn)
-    .await?;
-    let Some((key_hash, machine_id, expires_at)) = live else {
-        return Ok(Approval::Lapsed);
-    };
-    let held = cctui_server_kernel::store::acls::key_grant(&mut *conn, key_id).await?;
-    let approved: BTreeSet<Scope> = scopes.iter().filter_map(|s| Scope::parse(s)).collect();
-    let signer = AuthContext {
-        user_id,
-        key_id,
-        machine_id,
-        scopes: approved.intersection(&held).copied().collect(),
-        expires_at,
     };
     let ceiling = cctui_server_kernel::store::acls::user_ceiling(&mut *conn, user_id).await?;
-    let provisions = Provisioner::verify(conn, &signer, &key_hash, &ceiling).await?.is_some();
-    Ok(Approval::Live { scopes: signer.scopes, provisions })
+    let provisions = Provisioner::verify(conn, &approver, &key_hash, &ceiling).await?.is_some();
+    Ok(Approval::Live { approver, provisions })
 }
 
 /// The one-time claim: the conditional UPDATE is the whole guard, so two polls
@@ -432,8 +403,7 @@ async fn set_decision(
 async fn mint_device_token(
     conn: &mut sqlx::PgConnection,
     user_id: Uuid,
-    approved: &BTreeSet<Scope>,
-    approver_expires_at: Option<DateTime<Utc>>,
+    approver: &LockedCaller,
     client_name: Option<&str>,
     provisions: bool,
 ) -> Result<String, AppError> {
@@ -443,10 +413,9 @@ async fn mint_device_token(
     let ceiling = cctui_server_kernel::store::acls::user_ceiling(&mut *conn, user_id).await?;
     let label = format!("device: {}", client_name.unwrap_or("cctui"));
     let grant = cctui_server_kernel::key_authority::Grant::device_login(
-        approved,
+        approver,
         &ceiling,
         Utc::now() + Duration::days(DEVICE_KEY_DAYS),
-        approver_expires_at,
     );
     let key = auth::NewKey {
         user_id,
@@ -555,8 +524,8 @@ async fn reap_expired(pool: &PgPool) {
 #[cfg(test)]
 mod tests {
     use super::{
-        AuthContext, CODE_ALPHABET, DeviceAuthStatus, RequestRow, Utc, generate_user_code,
-        normalize_user_code,
+        AuthContext, CODE_ALPHABET, DeviceAuthStatus, LockedCaller, RequestRow, Utc,
+        generate_user_code, normalize_user_code,
     };
     use axum::http::StatusCode;
     use chrono::Duration;
@@ -574,7 +543,6 @@ mod tests {
             last_polled_at: None,
             approved_at: None,
             approved_by: None,
-            approver_expires_at: None,
             approver_key_id: None,
             approved_scopes: None,
             denied_at: None,
@@ -769,6 +737,10 @@ mod tests {
         cctui_server_kernel::auth::Scope::all().into_iter().collect()
     }
 
+    fn full_approver(user_id: Uuid) -> LockedCaller {
+        LockedCaller::fixture(AuthContext { scopes: everything(), ..approver(user_id) })
+    }
+
     fn approver(user_id: Uuid) -> AuthContext {
         AuthContext {
             user_id,
@@ -823,8 +795,7 @@ mod tests {
         let token = super::mint_device_token(
             &mut conn,
             user_id,
-            &everything(),
-            None,
+            &full_approver(user_id),
             Some("cctui test"),
             true,
         )
@@ -892,8 +863,7 @@ mod tests {
         let token = super::mint_device_token(
             &mut tx,
             user_id,
-            &everything(),
-            None,
+            &full_approver(user_id),
             Some("cctui test"),
             true,
         )
@@ -915,8 +885,7 @@ mod tests {
         let token = super::mint_device_token(
             &mut conn,
             user_id,
-            &everything(),
-            None,
+            &full_approver(user_id),
             Some("cctui test"),
             true,
         )

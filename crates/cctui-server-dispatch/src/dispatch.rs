@@ -7,6 +7,7 @@ use axum::http::StatusCode;
 use cctui_proto::api::{ApiError, DispatchRequest, DispatchResponse};
 use cctui_server_kernel::accounts_types::{AccountResolutionContext, MintContext};
 use cctui_server_kernel::auth::{AuthContext, Scope, machine_token, mint_secret, sha256_hex};
+use cctui_server_kernel::key_authority::LockedCaller;
 use tracing::Instrument;
 
 /// What a dispatch notice reports; the host routes each event its own way.
@@ -177,7 +178,7 @@ async fn standing_issuer(
     tx: &mut sqlx::PgConnection,
     issuer: &AuthContext,
     credential: Credential<'_>,
-) -> DispatchResult<(AuthContext, Option<uuid::Uuid>)> {
+) -> DispatchResult<(LockedCaller, Option<uuid::Uuid>)> {
     let (issuer, key_id) = match credential {
         Credential::Presented(hash) => {
             let standing =
@@ -198,7 +199,9 @@ async fn standing_issuer(
                     .map_err(|e| mint_failed(&e))?;
             (standing, key_id)
         }
-        Credential::Server => (issuer.clone(), None),
+        Credential::Server => {
+            (LockedCaller::server(tx, issuer).await.map_err(|e| mint_failed(&e))?, None)
+        }
     };
     if !issuer.has(Scope::Dispatch) {
         return Err((

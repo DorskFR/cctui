@@ -316,7 +316,9 @@ pub async fn delete_dispatcher<S: DispatchCore>(
     if res.rows_affected() == 0 {
         return Err(refuse(StatusCode::NOT_FOUND, "dispatcher not found"));
     }
-    revoke_dispatcher_keys(&mut *tx, id).await.map_err(|e| db_err(&e))?;
+    cctui_server_kernel::key_authority::revoke_dispatcher_keys(&mut *tx, id)
+        .await
+        .map_err(|e| db_err(&e))?;
     tx.commit().await.map_err(|e| db_err(&e))?;
     state.auth_config().purge_all();
 
@@ -326,30 +328,10 @@ pub async fn delete_dispatcher<S: DispatchCore>(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Retire a dispatcher's `auth_keys` rows, returning their hashes so the caller
-/// can evict them from the positive-auth cache.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "revoke_dispatcher_keys", dispatcher_id = %dispatcher_id),
-)]
-async fn revoke_dispatcher_keys(
-    exec: impl sqlx::PgExecutor<'_>,
-    dispatcher_id: Uuid,
-) -> Result<Vec<String>, sqlx::Error> {
-    let rows: Vec<(String,)> = sqlx::query_as(
-        "UPDATE auth_keys SET revoked_at = now() \
-         WHERE dispatcher_id = $1 AND revoked_at IS NULL RETURNING key_hash",
-    )
-    .bind(dispatcher_id)
-    .fetch_all(exec)
-    .await?;
-    Ok(rows.into_iter().map(|(h,)| h).collect())
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Change, Scope, Uuid, parse_change, revoke_dispatcher_keys};
+    use super::{Change, Scope, Uuid, parse_change};
+    use cctui_server_kernel::key_authority::revoke_dispatcher_keys;
 
     #[test]
     fn an_absent_field_keeps_a_binding_and_a_blank_one_clears_it() {

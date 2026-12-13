@@ -234,12 +234,7 @@ pub async fn deenroll<S: DispatchCore>(
     .rows_affected();
     // Auth resolves against auth_keys first; revoke the mirror row too or the
     // key keeps authenticating.
-    sqlx::query(
-        "UPDATE auth_keys SET revoked_at = now() WHERE machine_id = $1 AND revoked_at IS NULL",
-    )
-    .bind(machine_id)
-    .execute(&mut *tx)
-    .await?;
+    cctui_server_kernel::key_authority::revoke_machine_keys(&mut *tx, machine_id).await?;
     let key_ids: Vec<Uuid> =
         machine.as_ref().map(|m| m.keys.iter().map(|k| k.id).collect()).unwrap_or_default();
     let issued_workers =

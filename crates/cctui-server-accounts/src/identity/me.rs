@@ -147,15 +147,7 @@ pub async fn revoke_by_hash(pool: &sqlx::PgPool, hash: &str) -> Result<u64, sqlx
     Ok(retired.rows)
 }
 
-/// What [`retire_hash`] stopped.
-#[derive(Debug, Default)]
-pub struct Retired {
-    pub rows: u64,
-    /// Dispatchers whose key this was: their live sockets must be evicted.
-    pub dispatchers: Vec<uuid::Uuid>,
-    /// The key issued live worker keys, which authenticate only while it does.
-    pub issued_workers: bool,
-}
+pub use cctui_server_kernel::key_authority::{Retired, retire_hash};
 
 /// Drop `hash` from the auth cache; everything when it was a dispatcher's key or
 /// issued live worker keys, whose cached principals are not indexed by it.
@@ -165,59 +157,6 @@ pub fn purge_retired(auth: &cctui_server_kernel::auth::AuthConfig, hash: &str, r
     } else {
         auth.purge_all();
     }
-}
-
-/// Retire `hash` everywhere auth reads it, inside the caller's transaction.
-///
-/// Locks the owners' `users` rows before any `auth_keys` row, the order every
-/// key-management transaction takes.
-///
-/// Covers `auth_keys`, `user_tokens`, `machines`, `users.key_hash` and, for a
-/// dispatcher's key, its `dispatchers` row. Every revoke path goes through
-/// here: a mirror left live would keep the credential working.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "retire_hash"))]
-pub async fn retire_hash(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    hash: &str,
-) -> Result<Retired, sqlx::Error> {
-    let logged = |table: &'static str| move |e: &sqlx::Error| tracing::error!(table, error = %e, "retiring a key failed");
-    sqlx::query(
-        "SELECT id FROM users WHERE key_hash = $1 \
-            OR id IN (SELECT user_id FROM auth_keys WHERE key_hash = $1 \
-                      UNION SELECT user_id FROM user_tokens WHERE token_hash = $1 \
-                      UNION SELECT user_id FROM machines WHERE key_hash = $1) \
-         ORDER BY id FOR UPDATE",
-    )
-    .bind(hash)
-    .execute(&mut **tx)
-    .await
-    .inspect_err(logged("users"))?;
-    let revoked: Vec<(uuid::Uuid, Option<uuid::Uuid>)> = sqlx::query_as(
-        "UPDATE auth_keys SET revoked_at = now() \
-         WHERE key_hash = $1 AND revoked_at IS NULL RETURNING id, dispatcher_id",
-    )
-    .bind(hash)
-    .fetch_all(&mut **tx)
-    .await
-    .inspect_err(logged("auth_keys"))?;
-    let rows = revoked.len() as u64
-        + cctui_server_kernel::key_authority::retire_legacy_hash(tx, hash).await?;
-    let ids: Vec<uuid::Uuid> = revoked.iter().map(|(id, _)| *id).collect();
-    let issued_workers =
-        cctui_server_kernel::key_authority::issued_live_workers(&mut **tx, &ids).await?;
-    let owners: Vec<uuid::Uuid> = revoked.into_iter().filter_map(|(_, d)| d).collect();
-    if owners.is_empty() {
-        return Ok(Retired { rows, dispatchers: Vec::new(), issued_workers });
-    }
-    let dispatchers: Vec<uuid::Uuid> = sqlx::query_scalar(
-        "UPDATE dispatchers SET revoked_at = now() \
-         WHERE id = ANY($1) AND revoked_at IS NULL RETURNING id",
-    )
-    .bind(&owners)
-    .fetch_all(&mut **tx)
-    .await
-    .inspect_err(logged("dispatchers"))?;
-    Ok(Retired { rows: rows + dispatchers.len() as u64, dispatchers: owners, issued_workers })
 }
 
 #[cfg(test)]

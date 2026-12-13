@@ -534,7 +534,7 @@ async fn standing(
         .await
         .unwrap()
     {
-        Locked::Target { caller, .. } => Some(caller.scopes),
+        Locked::Target { caller, .. } => Some(caller.scopes.clone()),
         Locked::CallerGone => None,
         Locked::Missing => panic!("the target is live"),
     }

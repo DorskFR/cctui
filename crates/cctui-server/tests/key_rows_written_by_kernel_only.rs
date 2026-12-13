@@ -19,24 +19,139 @@ const DELEGATED: [&str; 3] = ["delegated", "machine_enrollment", "dispatcher_enr
 const TEST_ONLY: [&str; 1] = ["fixture"];
 
 /// Credential writes the kernel does not make itself, each with why it stays
-/// where it is: `(file, rule, reason)`.
-const ALLOWED: &[(&str, &str, &str)] = &[
+/// where it is: `(file, rule, normalised statement, reason)`.
+const ALLOWED: &[(&str, &str, &str, &str)] = &[
+    (
+        "cctui-server-accounts/src/identity/admin.rs",
+        "users credential",
+        "update users set revoked_at = now() where id = $1 and revoked_at is null",
+        "revoke_user ends a whole account; it only ever stops authentication",
+    ),
+    (
+        "cctui-server-accounts/src/identity/admin.rs",
+        "machines credential",
+        "update machines set deleted_at = now() where id = $1 and revoked_at is not null and deleted_at is null",
+        "delete_machine hides a machine that is already revoked",
+    ),
+    (
+        "cctui-server-accounts/src/identity/admin.rs",
+        "machines credential",
+        "update machines set revoked_at = now() where id = $1",
+        "revoke_machine marks the row revoked inside the lock_machine transaction, beside revoke_machine_keys and retire_hash",
+    ),
+    (
+        "cctui-server-accounts/src/identity/admin.rs",
+        "users credential",
+        "update users set name = coalesce($1, name), can_dispatch = coalesce($2, can_dispatch), disabled_at = case when $3::bool is null then disabled_at when $3 then coalesce(disabled_at, now()) else null end where id = $4",
+        "update_user sets disabled_at; re-enabling needs a provisioning sign-in checked in the same transaction",
+    ),
+    (
+        "cctui-server-accounts/src/identity/admin.rs",
+        "user_tokens write",
+        "update user_tokens set label = $1 where id = $2 and user_id = $3",
+        "relabel_user_token renames a token's listing row (admin only); a key with an auth_keys row is classified by its kind, not this label",
+    ),
+    (
+        "cctui-server-accounts/src/relying_party.rs",
+        "auth_keys write",
+        "update auth_keys set revoked_at = now() where user_id = $1 and kind = $2 and revoked_at is null and (passkey_id = $3 or passkey_id is null) returning key_hash",
+        "removing a passkey revokes the sessions it opened",
+    ),
+    (
+        "cctui-server-accounts/src/routes/passkeys.rs",
+        "auth_keys write",
+        "update auth_keys set signed_in_at = $2 where id = $1",
+        "a passkey sign-in stamps signed_in_at on the session key it just registered; no credential column",
+    ),
+    (
+        "cctui-server-accounts/src/routes/passkeys.rs",
+        "auth_keys write",
+        "delete from auth_keys where kind = $1 and expires_at < now() - interval '7 days'",
+        "the sweep deletes passkey session keys a week past expiry; they have no legacy rows to fall back on",
+    ),
+    (
+        "cctui-server-accounts/src/routes/passkeys.rs",
+        "auth_keys write",
+        "update auth_keys set revoked_at = now() where key_hash = $1 and kind = $2 and revoked_at is null",
+        "logout revokes the passkey session it presents",
+    ),
     (
         "cctui-server-dispatch/src/targets/enrollment.rs",
-        "machines.key_hash",
-        "the machine row carries the hash its auth_keys row authenticates, inserted in the \
-         enroll transaction after enrollment_grant",
+        "machines credential",
+        "insert into machines (id, user_id, name, key_hash, kind, key_preview) values ($1, $2, $3, $4, $5, $6)",
+        "the machine row carries the hash its auth_keys row authenticates, inserted in the enroll transaction after enrollment_grant",
+    ),
+    (
+        "cctui-server-dispatch/src/targets/enrollment.rs",
+        "machines credential",
+        "update machines set revoked_at = coalesce(revoked_at, now()), deleted_at = now() where id = $1 and deleted_at is null",
+        "deenroll retires the machine's own row inside the lock_machine transaction, beside revoke_machine_keys",
     ),
     (
         "cctui-server-dispatch/src/targets/dispatcher.rs",
-        "dispatchers.key_hash",
-        "the dispatcher row carries the hash live_dispatcher authenticates, inserted in the \
-         enroll transaction after enrollment_grant",
+        "dispatchers credential",
+        "insert into dispatchers (id, user_id, name, kind, key_hash, key_preview, default_account_id, default_account_provider, default_pool_id) values ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        "the dispatcher row carries the hash live_dispatcher authenticates, inserted in the enroll transaction after enrollment_grant",
+    ),
+    (
+        "cctui-server-dispatch/src/targets/dispatcher_management.rs",
+        "dispatchers credential",
+        "update dispatchers set revoked_at = coalesce(revoked_at, now()), deleted_at = now() where id = $1 and deleted_at is null",
+        "delete_dispatcher retires the row after the locked may_manage check, beside revoke_dispatcher_keys",
+    ),
+    (
+        "cctui-server-dispatch/src/worker_retirement.rs",
+        "auth_keys write",
+        "with retired as ( update machines set revoked_at = coalesce(revoked_at, now()), deleted_at = now() where kind = 'ephemeral' and deleted_at is null and last_seen_at < $1 returning id ), revoked as ( update auth_keys set revoked_at = coalesce(revoked_at, now()) where machine_id in (select id from retired) returning id ) select id from retired",
+        "the idle-worker sweep retires ephemeral machines and their keys together",
+    ),
+    (
+        "cctui-server-dispatch/src/worker_retirement.rs",
+        "machines credential",
+        "with retired as ( update machines set revoked_at = coalesce(revoked_at, now()), deleted_at = now() where kind = 'ephemeral' and deleted_at is null and last_seen_at < $1 returning id ), revoked as ( update auth_keys set revoked_at = coalesce(revoked_at, now()) where machine_id in (select id from retired) returning id ) select id from retired",
+        "the idle-worker sweep retires ephemeral machines and their keys together",
+    ),
+    (
+        "cctui-server-dispatch/src/worker_retirement.rs",
+        "auth_keys write",
+        "update auth_keys set revoked_at = now() where kind = 'ephemeral' and revoked_at is null and session_id in (select id from sessions where status = 'archived')",
+        "archiving a session revokes its worker keys",
+    ),
+    (
+        "cctui-server-dispatch/src/worker_retirement.rs",
+        "auth_keys write",
+        "delete from auth_keys where kind = 'ephemeral' and expires_at is not null and expires_at < now()",
+        "the sweep deletes worker keys already expired; worker keys have no legacy rows",
     ),
     (
         "cctui-server-dispatch/src/dispatch.rs",
-        "machines.key_hash",
+        "machines credential",
+        "insert into machines (id, user_id, name, key_hash, kind) values ($1, $2, 'dispatch', 'retired:' || $1::text, 'dispatch') on conflict (user_id) where kind = 'dispatch' and deleted_at is null do update set dispatch_key = null, key_hash = 'retired:' || machines.id::text returning id",
         "the per-user dispatch machine row only ever holds an unusable 'retired:' hash",
+    ),
+    (
+        "cctui-server-extras/src/plugin_host_token.rs",
+        "user_tokens write",
+        "delete from user_tokens where user_id = $1 and label = $2 returning token_hash",
+        "revoking one user's host token for a plugin drops its listing rows; their keys are deleted next",
+    ),
+    (
+        "cctui-server-extras/src/plugin_host_token.rs",
+        "auth_keys write",
+        "delete from auth_keys where key_hash = any($1)",
+        "the keys of host tokens whose listing rows were just dropped",
+    ),
+    (
+        "cctui-server-extras/src/plugin_host_token.rs",
+        "user_tokens write",
+        "delete from user_tokens where label = $1 returning token_hash",
+        "disabling a plugin drops every user's host token",
+    ),
+    (
+        "cctui-server-extras/src/plugin_host_token.rs",
+        "user_tokens write",
+        "delete from user_tokens where token_hash = $1",
+        "a host token minted for a user whose plugin turned out disabled is dropped again",
     ),
 ];
 
@@ -105,10 +220,16 @@ fn production_lines(source: &str) -> Vec<String> {
     out
 }
 
-/// Every string literal in `source`, whitespace-collapsed and lowercased, with
-/// the line it starts on. Comments and char literals are skipped; a `\` line
-/// continuation joins the lines it splits.
-fn string_literals(source: &str) -> Vec<(usize, String)> {
+/// A string literal: the line it starts on, the char range it spans (quotes
+/// included) and its unescaped, whitespace-collapsed, lowercased text.
+struct Literal {
+    line: usize,
+    start: usize,
+    end: usize,
+    text: String,
+}
+
+fn literal_spans(source: &str) -> Vec<Literal> {
     let chars: Vec<char> = source.chars().collect();
     let mut out = Vec::new();
     let (mut i, mut line) = (0, 1);
@@ -146,7 +267,7 @@ fn string_literals(source: &str) -> Vec<(usize, String)> {
                 i += 1;
                 continue;
             }
-            let start = line;
+            let (start, from) = (line, i);
             let mut text = String::new();
             i += hashes + 2;
             while i < chars.len()
@@ -159,9 +280,9 @@ fn string_literals(source: &str) -> Vec<(usize, String)> {
                 i += 1;
             }
             i += hashes + 1;
-            out.push((start, collapse(&text)));
+            out.push(Literal { line: start, start: from, end: i, text: collapse(&text) });
         } else if c == '"' {
-            let start = line;
+            let (start, from) = (line, i);
             let mut text = String::new();
             i += 1;
             while i < chars.len() && chars[i] != '"' {
@@ -180,7 +301,7 @@ fn string_literals(source: &str) -> Vec<(usize, String)> {
                 i += 1;
             }
             i += 1;
-            out.push((start, collapse(&text)));
+            out.push(Literal { line: start, start: from, end: i, text: collapse(&text) });
         } else {
             i += 1;
         }
@@ -196,16 +317,56 @@ fn collapse(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
+/// Each SQL statement in `source` with the line it starts on: literals are
+/// joined when only whitespace, commas or `name!()` calls separate them, as
+/// `concat!` pieces are; quotes and the `public.` prefix are dropped.
+fn statements(source: &str) -> Vec<(usize, String)> {
+    let chars: Vec<char> = source.chars().collect();
+    let mut out: Vec<(usize, String)> = Vec::new();
+    let mut last_end: Option<usize> = None;
+    for literal in literal_spans(source) {
+        let joined = last_end.is_some_and(|end| only_glue(&chars[end..literal.start]));
+        let text = literal.text.replace('"', "").replace("public.", "");
+        match out.last_mut() {
+            Some((_, sql)) if joined => {
+                sql.push(' ');
+                sql.push_str(&text);
+            }
+            _ => out.push((literal.line, text)),
+        }
+        last_end = Some(literal.end);
+    }
+    out.into_iter().map(|(line, sql)| (line, collapse(&sql))).collect()
+}
+
+/// Whether `gap` holds nothing but whitespace, commas and `path::name!()` calls.
+fn only_glue(gap: &[char]) -> bool {
+    let mut rest: String = gap.iter().filter(|c| !c.is_whitespace() && **c != ',').collect();
+    while let Some(at) = rest.find("!()") {
+        let head = rest[..at].trim_end_matches(|c: char| ident(c) || c == ':');
+        rest = format!("{head}{}", &rest[at + 3..]);
+    }
+    rest.is_empty()
+}
+
 /// What follows each `<verb> <table>` in `sql`, where the table name ends there.
 fn after<'a>(sql: &'a str, verb: &str, table: &str) -> Vec<&'a str> {
     let head = format!("{verb} {table}");
     sql.match_indices(&head)
+        .filter(|(at, _)| *at == 0 || !ident(sql[..*at].chars().next_back().unwrap_or(' ')))
         .map(|(at, _)| &sql[at + head.len()..])
         .filter(|rest| rest.is_empty() || rest.starts_with([' ', '(']))
         .collect()
 }
 
-/// Whether `sql` sets any of `columns` on `table`, by INSERT or UPDATE.
+const VERBS: [&str; 4] = ["insert into", "update", "delete from", "merge into"];
+
+/// Whether `sql` inserts, updates, deletes or merges rows of `table`.
+fn any_write(sql: &str, table: &str) -> bool {
+    VERBS.iter().any(|verb| !after(sql, verb, table).is_empty())
+}
+
+/// Whether `sql` sets any of `columns` on `table` by INSERT or UPDATE, or merges into it.
 fn writes(sql: &str, table: &str, columns: &[&str]) -> bool {
     let inserted = after(sql, "insert into", table)
         .into_iter()
@@ -213,33 +374,28 @@ fn writes(sql: &str, table: &str, columns: &[&str]) -> bool {
     let updated = after(sql, "update", table)
         .into_iter()
         .any(|rest| columns.iter().any(|c| rest.split(" where ").next().unwrap_or("").contains(c)));
-    inserted || updated
+    inserted || updated || !after(sql, "merge into", table).is_empty()
 }
+
+/// The columns that make a `users`, `machines` or `dispatchers` row authenticate.
+const LIVENESS: [&str; 4] = ["key_hash", "revoked_at", "disabled_at", "deleted_at"];
 
 type Rule = (&'static str, fn(&str) -> bool);
 
 const RULES: [Rule; 7] = [
-    ("auth_keys insert", |sql| !after(sql, "insert into", "auth_keys").is_empty()),
-    ("auth_keys expiry or hash", |sql| {
-        after(sql, "update", "auth_keys").into_iter().any(|rest| {
-            let set = rest.split(" where ").next().unwrap_or("");
-            set.contains("expires_at") || set.contains("key_hash")
-        })
-    }),
-    ("key_acls write", |sql| {
-        !after(sql, "insert into", "key_acls").is_empty()
-            || !after(sql, "delete from", "key_acls").is_empty()
-    }),
-    ("user_tokens insert", |sql| !after(sql, "insert into", "user_tokens").is_empty()),
-    ("users.key_hash", |sql| writes(sql, "users", &["key_hash"])),
-    ("machines.key_hash", |sql| writes(sql, "machines", &["key_hash"])),
-    ("dispatchers.key_hash", |sql| writes(sql, "dispatchers", &["key_hash"])),
+    ("auth_keys write", |sql| any_write(sql, "auth_keys")),
+    ("key_acls write", |sql| any_write(sql, "key_acls")),
+    ("user_acls write", |sql| any_write(sql, "user_acls")),
+    ("user_tokens write", |sql| any_write(sql, "user_tokens")),
+    ("users credential", |sql| writes(sql, "users", &LIVENESS)),
+    ("machines credential", |sql| writes(sql, "machines", &LIVENESS)),
+    ("dispatchers credential", |sql| writes(sql, "dispatchers", &LIVENESS)),
 ];
 
-/// `(line, rule, text)` for each credential write in `source`'s production code.
+/// `(line, rule, statement)` for each credential write in `source`'s production code.
 fn offenders_in(source: &str) -> Vec<(usize, &'static str, String)> {
     let production = production_lines(source);
-    let mut found: Vec<(usize, &'static str, String)> = string_literals(&production.join("\n"))
+    let mut found: Vec<(usize, &'static str, String)> = statements(&production.join("\n"))
         .into_iter()
         .flat_map(|(line, sql)| {
             RULES
@@ -250,12 +406,18 @@ fn offenders_in(source: &str) -> Vec<(usize, &'static str, String)> {
         })
         .collect();
     for (i, line) in production.iter().enumerate() {
-        if collapse(line).contains("grant::fixture(") {
-            found.push((i + 1, "Grant::fixture", line.trim().to_owned()));
+        let flat = collapse(line);
+        if flat.contains("grant::fixture(") || flat.contains("lockedcaller::fixture(") {
+            found.push((i + 1, "test-only constructor", line.trim().to_owned()));
         }
     }
     found.sort_by_key(|(line, _, _)| *line);
     found
+}
+
+/// Whether `ALLOWED` lets `rel` make this write: same file, rule and statement.
+fn allowed(rel: &str, rule: &str, sql: &str) -> Option<usize> {
+    ALLOWED.iter().position(|(f, r, statement, _)| *f == rel && *r == rule && *statement == sql)
 }
 
 #[test]
@@ -274,7 +436,7 @@ fn only_the_kernel_writes_credentials() {
         let source = std::fs::read_to_string(file).unwrap();
         let rel = relative(file);
         for (line, rule, text) in offenders_in(&source) {
-            match ALLOWED.iter().position(|(f, r, _)| *f == rel && *r == rule) {
+            match allowed(&rel, rule, &text) {
                 Some(i) => used[i] = true,
                 None => offenders.push(format!("{rel}:{line}: [{rule}] {text}")),
             }
@@ -289,7 +451,7 @@ fn only_the_kernel_writes_credentials() {
         .iter()
         .zip(used)
         .filter(|(_, used)| !used)
-        .map(|((file, rule, _), _)| format!("{file} [{rule}]"))
+        .map(|((file, rule, statement, _), _)| format!("{file} [{rule}] {statement}"))
         .collect();
     assert!(stale.is_empty(), "ALLOWED entries that no longer match:\n{}", stale.join("\n"));
 }
@@ -321,16 +483,17 @@ fn the_scan_reads_whole_literals_and_skips_test_items() {
     assert_eq!(
         found,
         [
-            (2, "auth_keys insert"),
+            (2, "auth_keys write"),
             (10, "key_acls write"),
-            (11, "auth_keys expiry or hash"),
-            (13, "Grant::fixture"),
-            (14, "auth_keys insert"),
-            (16, "auth_keys expiry or hash"),
-            (18, "user_tokens insert"),
-            (19, "users.key_hash"),
-            (20, "machines.key_hash"),
-            (21, "dispatchers.key_hash"),
+            (11, "auth_keys write"),
+            (12, "auth_keys write"),
+            (13, "test-only constructor"),
+            (14, "auth_keys write"),
+            (16, "auth_keys write"),
+            (18, "user_tokens write"),
+            (19, "users credential"),
+            (20, "machines credential"),
+            (21, "dispatchers credential"),
         ]
     );
 }
@@ -448,4 +611,141 @@ fn the_constructor_scan_reads_signatures_and_skips_test_items() {
 
     let calls = "fn f() { Grant::primary(c); }\n#[cfg(test)]\nmod t {\n    fn g() { Grant::primary(c); }\n}\n";
     assert_eq!(call_sites(calls, "primary"), 1);
+}
+
+fn rules_hit(sql: &str) -> Vec<&'static str> {
+    statements(sql)
+        .iter()
+        .flat_map(|(_, sql)| RULES.iter().filter(|(_, hit)| hit(sql)).map(|(rule, _)| *rule))
+        .collect()
+}
+
+#[test]
+fn the_scan_sees_every_credential_write() {
+    let caught = [
+        (r#"q("UPDATE public.auth_keys SET kind = 'passkey' WHERE id = $1")"#, "auth_keys write"),
+        (r#"q("UPDATE \"auth_keys\" SET passkey_id = $1")"#, "auth_keys write"),
+        (r#"q("update auth_keys set revoked_at = NULL where id = $1")"#, "auth_keys write"),
+        (
+            r#"q("UPDATE auth_keys SET issuer_key_id = $2, worker_dispatcher_id = $3")"#,
+            "auth_keys write",
+        ),
+        (r#"q("DELETE FROM auth_keys WHERE id = $1")"#, "auth_keys write"),
+        (
+            r#"q("MERGE INTO auth_keys k USING x ON true WHEN MATCHED THEN DELETE")"#,
+            "auth_keys write",
+        ),
+        (r#"q(concat!("UPDATE auth_keys ", "SET user_id = $1"))"#, "auth_keys write"),
+        (
+            r#"q(concat!("UPDATE ", crate::live_key_sql!(), "auth_keys SET machine_id = $1"))"#,
+            "auth_keys write",
+        ),
+        (r#"q("UPDATE key_acls SET scope = 'admin'")"#, "key_acls write"),
+        (
+            r#"q("INSERT INTO public.user_acls (user_id, scope) VALUES ($1, 'admin')")"#,
+            "user_acls write",
+        ),
+        (r#"q("DELETE FROM user_acls WHERE user_id = $1")"#, "user_acls write"),
+        (r#"q("UPDATE user_tokens SET label = 'plugin:x'")"#, "user_tokens write"),
+        (
+            r#"q("UPDATE user_tokens SET expires_at = NULL, revoked_at = NULL")"#,
+            "user_tokens write",
+        ),
+        (r#"q("UPDATE users SET disabled_at = NULL WHERE id = $1")"#, "users credential"),
+        (r#"q("UPDATE machines SET revoked_at = NULL")"#, "machines credential"),
+        (r#"q("UPDATE dispatchers SET deleted_at = NULL")"#, "dispatchers credential"),
+        (
+            r#"q("MERGE INTO users u USING x ON true WHEN MATCHED THEN UPDATE SET name = x")"#,
+            "users credential",
+        ),
+    ];
+    for (source, rule) in caught {
+        assert_eq!(rules_hit(source), [rule], "{source}");
+    }
+    let clean = [
+        r#"q("UPDATE users SET name = $1 WHERE key_hash = $2")"#,
+        r#"q("UPDATE machines SET display_name = $1, hue = $2 WHERE id = $3")"#,
+        r#"q("SELECT revoked_at FROM auth_keys WHERE id = $1 FOR UPDATE")"#,
+        r#"q("UPDATE user_tokens_archive SET label = $1")"#,
+        r#"q("DELETE FROM users WHERE id = $1")"#,
+        r#"q("UPDATE users SET name = $1"); r("key_hash = $2")"#,
+    ];
+    for source in clean {
+        assert!(rules_hit(source).is_empty(), "{source}: {:?}", rules_hit(source));
+    }
+}
+
+#[test]
+fn an_allowed_entry_covers_only_its_own_statement() {
+    let (file, rule, statement, _) = ALLOWED[0];
+    assert_eq!(allowed(file, rule, statement), Some(0));
+    assert_eq!(allowed(file, rule, &format!("{statement} and true")), None, "another statement");
+    assert_eq!(allowed("cctui-server/src/elsewhere.rs", rule, statement), None, "another file");
+    assert_eq!(allowed(file, "key_acls write", statement), None, "another rule");
+}
+
+const ISSUER_CONSTRUCTORS: [&str; 6] = [
+    "delegated",
+    "machine_enrollment",
+    "dispatcher_enrollment",
+    "device_login",
+    "ephemeral_dispatch",
+    "provisioned",
+];
+
+#[test]
+fn grants_take_only_a_locked_caller_as_issuer() {
+    let source = std::fs::read_to_string(crates_dir().join(KEY_AUTHORITY)).unwrap();
+    for (name, text) in grant_constructors(&source) {
+        let signature = &text[..text.find('{').unwrap_or(text.len())];
+        assert!(!signature.contains("AuthContext"), "Grant::{name} takes a forgeable AuthContext");
+        if ISSUER_CONSTRUCTORS.contains(&name.as_str()) && name != "provisioned" {
+            assert!(signature.contains("&LockedCaller"), "Grant::{name} must take a LockedCaller");
+        }
+    }
+    assert!(
+        source.contains("pub struct LockedCaller(AuthContext);"),
+        "LockedCaller's context must stay private to the kernel"
+    );
+    let block = &source[source.find("impl LockedCaller {").expect("impl LockedCaller")..];
+    let block = &block[..block.find("\n}\n").expect("end of impl LockedCaller")];
+    let public: Vec<&str> = block
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("pub "))
+        .filter_map(|l| {
+            l.trim_start_matches("const ").trim_start_matches("async ").strip_prefix("fn ")
+        })
+        .map(|l| &l[..l.find('(').unwrap_or(l.len())])
+        .collect();
+    assert_eq!(
+        public,
+        ["server", "fixture"],
+        "the only ways to build a LockedCaller outside lock_rows"
+    );
+    let verify = &source[source.find("pub async fn verify(").expect("Provisioner::verify")..];
+    assert!(
+        verify[..verify.find('{').unwrap()].contains("caller: &LockedCaller"),
+        "Provisioner::verify must check a locked caller"
+    );
+}
+
+#[test]
+fn the_server_issuer_is_built_only_for_server_dispatch() {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(crates_dir()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() && path.file_name().is_some_and(|n| n != KERNEL) {
+            rust_sources(&path.join("src"), &mut files);
+        }
+    }
+    let callers: Vec<String> = files
+        .iter()
+        .filter(|f| !is_test_path(f))
+        .filter(|f| {
+            let source = std::fs::read_to_string(f).unwrap();
+            production_lines(&source).iter().any(|l| l.contains("LockedCaller::server("))
+        })
+        .map(|f| relative(f))
+        .collect();
+    assert_eq!(callers, ["cctui-server-dispatch/src/dispatch.rs"]);
 }

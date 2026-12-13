@@ -42,7 +42,7 @@ impl Grant {
     /// never later than the issuer's.
     #[must_use]
     pub fn delegated(
-        issuer: &AuthContext,
+        issuer: &LockedCaller,
         ceiling: &BTreeSet<Scope>,
         requested: impl IntoIterator<Item = Scope>,
         expires_at: Option<DateTime<Utc>>,
@@ -76,20 +76,19 @@ impl Grant {
     /// the owner's current ceiling, never outliving the approver.
     #[must_use]
     pub fn device_login(
-        approved: &BTreeSet<Scope>,
+        approver: &LockedCaller,
         ceiling: &BTreeSet<Scope>,
         expires_at: DateTime<Utc>,
-        approver_expires_at: Option<DateTime<Utc>>,
     ) -> Self {
         Self {
-            scopes: approved.intersection(ceiling).copied().collect(),
-            expires_at: earliest(Some(expires_at), approver_expires_at),
+            scopes: approver.scopes.intersection(ceiling).copied().collect(),
+            expires_at: earliest(Some(expires_at), approver.expires_at),
         }
     }
 
     /// A machine's key, delegated by a credential holding `enroll`.
     #[must_use]
-    pub fn machine_enrollment(enroller: &AuthContext, ceiling: BTreeSet<Scope>) -> Option<Self> {
+    pub fn machine_enrollment(enroller: &LockedCaller, ceiling: BTreeSet<Scope>) -> Option<Self> {
         let ceiling = credential_ceiling(&KeyKind::Machine, ceiling);
         enroller
             .has(Scope::Enroll)
@@ -99,7 +98,7 @@ impl Grant {
     /// A dispatcher's key, delegated by a credential holding `enroll`.
     #[must_use]
     pub fn dispatcher_enrollment(
-        enroller: &AuthContext,
+        enroller: &LockedCaller,
         ceiling: &BTreeSet<Scope>,
     ) -> Option<Self> {
         let kind = Enrollee::Dispatcher.kind_set(ceiling);
@@ -134,7 +133,7 @@ impl Grant {
     /// A dispatched worker's session-bound key.
     #[must_use]
     pub fn ephemeral_dispatch(
-        dispatcher: &AuthContext,
+        dispatcher: &LockedCaller,
         ceiling: &BTreeSet<Scope>,
         deadline: DateTime<Utc>,
     ) -> Self {
@@ -203,7 +202,7 @@ impl Provisioner {
     /// [`lock_caller`] when a key is about to be written.
     pub async fn verify(
         conn: &mut sqlx::PgConnection,
-        caller: &AuthContext,
+        caller: &LockedCaller,
         credential_hash: &str,
         ceiling: &BTreeSet<Scope>,
     ) -> Result<Option<Self>, sqlx::Error> {
@@ -278,6 +277,87 @@ pub struct ManagedKey {
     pub expires_at: Option<DateTime<Utc>>,
 }
 
+/// A caller re-read and locked inside the current transaction: the only issuer
+/// a `Grant` accepts. Only the kernel's locking functions build one.
+#[derive(Debug, Clone)]
+pub struct LockedCaller(AuthContext);
+
+impl std::ops::Deref for LockedCaller {
+    type Target = AuthContext;
+
+    fn deref(&self) -> &AuthContext {
+        &self.0
+    }
+}
+
+impl LockedCaller {
+    /// The server acting for `acting`'s user, with no credential of its own:
+    /// `acting`'s scopes within that user's current ceiling, its row locked
+    /// until `conn`'s transaction ends.
+    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "LockedCaller::server", user_id = %acting.user_id))]
+    pub async fn server(
+        conn: &mut sqlx::PgConnection,
+        acting: &AuthContext,
+    ) -> Result<Self, sqlx::Error> {
+        sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+            .bind(acting.user_id)
+            .execute(&mut *conn)
+            .await?;
+        let ceiling = crate::store::acls::user_ceiling(&mut *conn, acting.user_id).await?;
+        Ok(Self(AuthContext {
+            scopes: acting.scopes.intersection(&ceiling).copied().collect(),
+            ..acting.clone()
+        }))
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub const fn fixture(ctx: AuthContext) -> Self {
+        Self(ctx)
+    }
+}
+
+/// The key that approved a device login, with its hash; `None` once it or its
+/// owner no longer authenticates.
+///
+/// Share-locked after its owner's row until `conn`'s transaction ends, it holds
+/// what it `authorized` that it still holds.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "lock_approver", user_id = %user_id, key_id = %key_id))]
+pub async fn lock_approver(
+    conn: &mut sqlx::PgConnection,
+    user_id: Uuid,
+    key_id: Uuid,
+    authorized: &BTreeSet<Scope>,
+) -> Result<Option<(LockedCaller, String)>, sqlx::Error> {
+    let owner_live: Option<bool> = sqlx::query_scalar(
+        "SELECT revoked_at IS NULL AND disabled_at IS NULL FROM users WHERE id = $1 FOR SHARE",
+    )
+    .bind(user_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if owner_live != Some(true) {
+        return Ok(None);
+    }
+    let live: Option<(String, Option<Uuid>, Option<DateTime<Utc>>)> = sqlx::query_as(
+        "SELECT key_hash, machine_id, expires_at FROM auth_keys WHERE id = $1 AND user_id = $2 \
+         AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now()) FOR SHARE",
+    )
+    .bind(key_id)
+    .bind(user_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((key_hash, machine_id, expires_at)) = live else { return Ok(None) };
+    let held = crate::store::acls::key_grant(&mut *conn, key_id).await?;
+    let approver = LockedCaller(AuthContext {
+        user_id,
+        key_id,
+        machine_id,
+        scopes: authorized.intersection(&held).copied().collect(),
+        expires_at,
+    });
+    Ok(Some((approver, key_hash)))
+}
+
 #[derive(Debug, Clone)]
 pub enum Locked {
     /// The caller's credential, or its owner, was revoked or expired since it authenticated.
@@ -286,7 +366,7 @@ pub enum Locked {
     /// `caller` is the authenticated context narrowed to its credential's current grant.
     Target {
         target: ManagedKey,
-        caller: AuthContext,
+        caller: LockedCaller,
     },
 }
 
@@ -336,7 +416,7 @@ impl ManagedKey {
         credential_hash: &str,
         user_id: Uuid,
         key_ids: &[Uuid],
-    ) -> Result<Option<(AuthContext, Vec<Self>)>, sqlx::Error> {
+    ) -> Result<Option<(LockedCaller, Vec<Self>)>, sqlx::Error> {
         let (caller, rows) = lock_rows(conn, caller, credential_hash, user_id, key_ids).await?;
         let Some(caller) = caller else { return Ok(None) };
         let ceiling = crate::store::acls::user_ceiling(&mut *conn, user_id).await?;
@@ -361,7 +441,7 @@ pub async fn lock_caller(
     caller: &AuthContext,
     credential_hash: &str,
     owner: Uuid,
-) -> Result<Option<AuthContext>, sqlx::Error> {
+) -> Result<Option<LockedCaller>, sqlx::Error> {
     Ok(lock_rows(conn, caller, credential_hash, owner, &[]).await?.0)
 }
 
@@ -375,7 +455,7 @@ async fn lock_rows(
     credential_hash: &str,
     owner: Uuid,
     targets: &[Uuid],
-) -> Result<(Option<AuthContext>, Vec<KeyRow>), sqlx::Error> {
+) -> Result<(Option<LockedCaller>, Vec<KeyRow>), sqlx::Error> {
     let users: Vec<(Uuid, bool)> = sqlx::query_as(
         "SELECT id, revoked_at IS NULL AND disabled_at IS NULL FROM users \
          WHERE id = ANY($1) ORDER BY id FOR UPDATE",
@@ -416,10 +496,12 @@ async fn lock_rows(
     } else {
         legacy_standing(conn, caller.user_id, credential_hash).await?
     };
-    let caller = standing.map(|standing| AuthContext {
-        scopes: caller.scopes.intersection(&standing.scopes).copied().collect(),
-        expires_at: earliest(caller.expires_at, standing.expires_at),
-        ..caller.clone()
+    let caller = standing.map(|standing| {
+        LockedCaller(AuthContext {
+            scopes: caller.scopes.intersection(&standing.scopes).copied().collect(),
+            expires_at: earliest(caller.expires_at, standing.expires_at),
+            ..caller.clone()
+        })
     });
     Ok((caller, rows))
 }
@@ -628,6 +710,119 @@ pub async fn lock_machine(
     }))
 }
 
+/// Revoke a machine's live keys; returns their hashes.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "revoke_machine_keys", machine_id = %machine_id))]
+pub async fn revoke_machine_keys(
+    exec: impl PgExecutor<'_>,
+    machine_id: Uuid,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "UPDATE auth_keys SET revoked_at = now() \
+         WHERE machine_id = $1 AND revoked_at IS NULL RETURNING key_hash",
+    )
+    .bind(machine_id)
+    .fetch_all(exec)
+    .await
+}
+
+/// Revoke a dispatcher's live keys; returns their hashes.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "revoke_dispatcher_keys", dispatcher_id = %dispatcher_id))]
+pub async fn revoke_dispatcher_keys(
+    exec: impl PgExecutor<'_>,
+    dispatcher_id: Uuid,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "UPDATE auth_keys SET revoked_at = now() \
+         WHERE dispatcher_id = $1 AND revoked_at IS NULL RETURNING key_hash",
+    )
+    .bind(dispatcher_id)
+    .fetch_all(exec)
+    .await
+}
+
+/// Hard-delete one of `user_id`'s tokens: its listing row and its `auth_keys`
+/// row, so no legacy row is left for auth to fall back on.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "delete_token", user_id = %user_id, token_id = %token_id))]
+pub async fn delete_token(
+    conn: &mut sqlx::PgConnection,
+    user_id: Uuid,
+    token_id: Uuid,
+    hash: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM user_tokens WHERE id = $1 AND user_id = $2")
+        .bind(token_id)
+        .bind(user_id)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("DELETE FROM auth_keys WHERE key_hash = $1 AND user_id = $2")
+        .bind(hash)
+        .bind(user_id)
+        .execute(&mut *conn)
+        .await
+        .map(drop)
+}
+
+/// What [`retire_hash`] stopped.
+#[derive(Debug, Default)]
+pub struct Retired {
+    pub rows: u64,
+    /// Dispatchers whose key this was: their live sockets must be evicted.
+    pub dispatchers: Vec<uuid::Uuid>,
+    /// The key issued live worker keys, which authenticate only while it does.
+    pub issued_workers: bool,
+}
+
+/// Retire `hash` everywhere auth reads it, inside `conn`'s transaction.
+///
+/// Locks the owners' `users` rows before any `auth_keys` row, the order every
+/// key-management transaction takes.
+///
+/// Covers `auth_keys`, `user_tokens`, `machines`, `users.key_hash` and, for a
+/// dispatcher's key, its `dispatchers` row. Every revoke path goes through
+/// here: a mirror left live would keep the credential working.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "retire_hash"))]
+pub async fn retire_hash(
+    conn: &mut sqlx::PgConnection,
+    hash: &str,
+) -> Result<Retired, sqlx::Error> {
+    let logged = |table: &'static str| move |e: &sqlx::Error| tracing::error!(table, error = %e, "retiring a key failed");
+    sqlx::query(
+        "SELECT id FROM users WHERE key_hash = $1 \
+            OR id IN (SELECT user_id FROM auth_keys WHERE key_hash = $1 \
+                      UNION SELECT user_id FROM user_tokens WHERE token_hash = $1 \
+                      UNION SELECT user_id FROM machines WHERE key_hash = $1) \
+         ORDER BY id FOR UPDATE",
+    )
+    .bind(hash)
+    .execute(&mut *conn)
+    .await
+    .inspect_err(logged("users"))?;
+    let revoked: Vec<(uuid::Uuid, Option<uuid::Uuid>)> = sqlx::query_as(
+        "UPDATE auth_keys SET revoked_at = now() \
+         WHERE key_hash = $1 AND revoked_at IS NULL RETURNING id, dispatcher_id",
+    )
+    .bind(hash)
+    .fetch_all(&mut *conn)
+    .await
+    .inspect_err(logged("auth_keys"))?;
+    let rows = revoked.len() as u64 + retire_legacy_hash(conn, hash).await?;
+    let ids: Vec<uuid::Uuid> = revoked.iter().map(|(id, _)| *id).collect();
+    let issued_workers = issued_live_workers(&mut *conn, &ids).await?;
+    let owners: Vec<uuid::Uuid> = revoked.into_iter().filter_map(|(_, d)| d).collect();
+    if owners.is_empty() {
+        return Ok(Retired { rows, dispatchers: Vec::new(), issued_workers });
+    }
+    let dispatchers: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "UPDATE dispatchers SET revoked_at = now() \
+         WHERE id = ANY($1) AND revoked_at IS NULL RETURNING id",
+    )
+    .bind(&owners)
+    .fetch_all(&mut *conn)
+    .await
+    .inspect_err(logged("dispatchers"))?;
+    Ok(Retired { rows: rows + dispatchers.len() as u64, dispatchers: owners, issued_workers })
+}
+
 /// Whether any of `key_ids` issued a worker key that is otherwise still live:
 /// its cached principal outlives the issuer until the whole cache is purged.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "issued_live_workers"))]
@@ -754,14 +949,14 @@ mod tests {
 
     use super::*;
 
-    fn ctx(scopes: &[Scope], expires_at: Option<DateTime<Utc>>) -> AuthContext {
-        AuthContext {
+    fn ctx(scopes: &[Scope], expires_at: Option<DateTime<Utc>>) -> LockedCaller {
+        LockedCaller::fixture(AuthContext {
             user_id: Uuid::nil(),
             key_id: Uuid::new_v4(),
             machine_id: None,
             scopes: scopes.iter().copied().collect(),
             expires_at,
-        }
+        })
     }
 
     fn set(scopes: &[Scope]) -> BTreeSet<Scope> {
@@ -802,15 +997,17 @@ mod tests {
         let ninety = now + Duration::days(90);
         let soon = now + Duration::days(1);
         let none = set(&[]);
-        assert_eq!(Grant::device_login(&none, &none, ninety, None).expires_at(), Some(ninety));
-        assert_eq!(Grant::device_login(&none, &none, ninety, Some(soon)).expires_at(), Some(soon));
+        let lasting = ctx(&[], None);
+        assert_eq!(Grant::device_login(&lasting, &none, ninety).expires_at(), Some(ninety));
+        let brief = ctx(&[], Some(soon));
+        assert_eq!(Grant::device_login(&brief, &none, ninety).expires_at(), Some(soon));
     }
 
     #[test]
     fn a_device_key_holds_what_was_approved_within_the_current_ceiling() {
-        let approved = set(&[Scope::Read, Scope::Spawn]);
+        let approver = ctx(&[Scope::Read, Scope::Spawn], None);
         let ceiling = set(&[Scope::Read, Scope::Enroll]);
-        let grant = Grant::device_login(&approved, &ceiling, Utc::now(), None);
+        let grant = Grant::device_login(&approver, &ceiling, Utc::now());
         assert_eq!(grant.scopes(), &set(&[Scope::Read]));
     }
 
