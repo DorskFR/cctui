@@ -433,6 +433,93 @@ async fn legacy_standing(
     Ok(Some(Standing { scopes, expires_at }))
 }
 
+/// Create a user whose primary key's secret hashes to `key_hash`. The key's
+/// `auth_keys` row is registered beside it, in the same transaction.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "insert_user", user_id = %id))]
+pub async fn insert_user(
+    conn: &mut sqlx::PgConnection,
+    id: Uuid,
+    name: &str,
+    key_hash: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("INSERT INTO users (id, name, key_hash) VALUES ($1, $2, $3)")
+        .bind(id)
+        .bind(name)
+        .bind(key_hash)
+        .execute(conn)
+        .await
+        .map(drop)
+}
+
+/// Point a user's primary key at `key_hash`, in the transaction that retires
+/// the old one and registers the new `auth_keys` row.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "set_primary_hash", user_id = %user_id))]
+pub async fn set_primary_hash(
+    conn: &mut sqlx::PgConnection,
+    user_id: Uuid,
+    key_hash: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE users SET key_hash = $1 WHERE id = $2")
+        .bind(key_hash)
+        .bind(user_id)
+        .execute(conn)
+        .await
+        .map(drop)
+}
+
+/// Point a machine's row at its rotated key, in the transaction that registers
+/// the new `auth_keys` row.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "set_machine_hash", machine_id = %machine_id))]
+pub async fn set_machine_hash(
+    conn: &mut sqlx::PgConnection,
+    machine_id: Uuid,
+    key_hash: &str,
+    key_preview: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE machines SET key_hash = $1, key_preview = $2 WHERE id = $3")
+        .bind(key_hash)
+        .bind(key_preview)
+        .bind(machine_id)
+        .execute(conn)
+        .await
+        .map(drop)
+}
+
+/// Retire `hash` from the rows auth falls back on when it has no `auth_keys`
+/// row: `user_tokens`, `machines` and `users.key_hash`. Returns how many rows
+/// stopped being usable.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "retire_legacy_hash"))]
+pub async fn retire_legacy_hash(
+    conn: &mut sqlx::PgConnection,
+    hash: &str,
+) -> Result<u64, sqlx::Error> {
+    let mut rows = 0;
+    for (table, sql) in [
+        (
+            "user_tokens",
+            "UPDATE user_tokens SET revoked_at = now() \
+             WHERE token_hash = $1 AND revoked_at IS NULL",
+        ),
+        (
+            "machines",
+            "UPDATE machines SET revoked_at = now() WHERE key_hash = $1 AND revoked_at IS NULL",
+        ),
+        // `users.key_hash` is NOT NULL: rotate it to a value no sha256 can equal.
+        (
+            "users",
+            "UPDATE users SET key_hash = 'revoked-' || gen_random_uuid()::text WHERE key_hash = $1",
+        ),
+    ] {
+        rows += sqlx::query(sql)
+            .bind(hash)
+            .execute(&mut *conn)
+            .await
+            .inspect_err(|e| tracing::error!(table, error = %e, "retiring a key failed"))?
+            .rows_affected();
+    }
+    Ok(rows)
+}
+
 /// Whether `caller` may revoke `target`: an admin, the key itself, or
 /// a person's key of the same owner that could have issued it (every scope it
 /// holds and an expiry no later than its own).

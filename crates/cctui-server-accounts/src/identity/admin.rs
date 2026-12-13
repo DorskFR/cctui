@@ -62,12 +62,7 @@ pub async fn create_user<S: IdentityContext>(
     let id = Uuid::new_v4();
     let token = user_token(&mint_secret());
     let hash = sha256_hex(&token);
-    sqlx::query("INSERT INTO users (id, name, key_hash) VALUES ($1, $2, $3)")
-        .bind(id)
-        .bind(&req.name)
-        .bind(&hash)
-        .execute(&mut *tx)
-        .await?;
+    key_authority::insert_user(&mut tx, id, &req.name, &hash).await?;
     // A fresh user's ceiling: everything but admin.
     let default_ceiling = [Scope::Read, Scope::Enroll, Scope::Spawn, Scope::Dispatch];
     cctui_server_kernel::store::acls::set_user_ceiling(&mut tx, id, &default_ceiling).await?;
@@ -172,11 +167,7 @@ async fn rotate_primary_key(
     };
     let ceiling = cctui_server_kernel::store::acls::user_ceiling(&mut **tx, id).await?;
     crate::identity::me::retire_hash(tx, &old_hash).await?;
-    sqlx::query("UPDATE users SET key_hash = $1 WHERE id = $2")
-        .bind(&hash)
-        .bind(id)
-        .execute(&mut **tx)
-        .await?;
+    key_authority::set_primary_hash(tx, id, &hash).await?;
     cctui_server_kernel::auth::register_key(
         &mut **tx,
         cctui_server_kernel::auth::NewKey {
@@ -595,12 +586,7 @@ pub async fn rotate_machine<S: IdentityContext>(
     let token = machine_token(&mint_secret());
     let hash = sha256_hex(&token);
     let preview = cctui_server_kernel::auth::token_preview(&token);
-    sqlx::query("UPDATE machines SET key_hash = $1, key_preview = $2 WHERE id = $3")
-        .bind(&hash)
-        .bind(&preview)
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
+    key_authority::set_machine_hash(&mut tx, id, &hash, &preview).await?;
     let ceiling = cctui_server_kernel::store::acls::user_ceiling(&mut *tx, owner).await?;
     cctui_server_kernel::auth::register_key(
         &mut *tx,
@@ -962,7 +948,7 @@ pub async fn revoke_user_key<S: IdentityContext>(
     may_manage(&mut tx, &ctx, &headers, true, key_authority::may_manage, user_id, key_id).await?;
     let (hash, retired) = revoke_key_rows(&mut tx, user_id, key_id).await?;
     tx.commit().await?;
-    state.auth_config().purge(&hash);
+    crate::identity::me::purge_retired(state.auth_config(), &hash, &retired);
     for dispatcher in retired.dispatchers {
         state.bus().evict_dispatcher(dispatcher);
     }

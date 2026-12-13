@@ -1386,3 +1386,79 @@ async fn a_dispatch_machine_is_never_given_a_key_by_rotation() {
     assert_eq!(keys, 0, "no credential was registered");
     cleanup(&db.pool, &[admin, owner]).await;
 }
+
+struct Workforce {
+    owner: Key,
+    dispatcher_key: Uuid,
+    dispatcher_token: String,
+    worker: String,
+}
+
+async fn workforce(pool: &sqlx::PgPool, me: Uuid) -> Workforce {
+    let owner = key(pool, me, &USER).await;
+    let dispatcher = dispatcher(pool, me, &USER).await;
+    let dispatcher_key: Uuid =
+        sqlx::query_scalar("SELECT id FROM auth_keys WHERE dispatcher_id = $1")
+            .bind(dispatcher.id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let worker = cctui_server_kernel::auth::machine_token(&mint_secret());
+    let new = NewKey {
+        user_id: me,
+        key_hash: &sha256_hex(&worker),
+        key_preview: None,
+        label: Some("worker"),
+        kind: "ephemeral",
+        machine_id: None,
+        dispatcher_id: None,
+        session_id: Some("key-mgmt-tx-worker"),
+        passkey_id: None,
+    };
+    let expires = Some(chrono::Utc::now() + chrono::Duration::hours(1));
+    let grant = cctui_server_kernel::key_authority::Grant::fixture([Scope::Read], expires);
+    let worker_id = register_key(pool, new, grant).await.unwrap();
+    cctui_server_kernel::key_authority::bind_worker_key(pool, worker_id, dispatcher.id)
+        .await
+        .unwrap();
+    Workforce { owner, dispatcher_key, dispatcher_token: dispatcher.token, worker }
+}
+
+#[tokio::test]
+async fn revoking_a_dispatcher_key_drops_its_cached_workers() {
+    let name = "revoking_a_dispatcher_key_drops_its_cached_workers";
+    let Some(db) = db(name).await else { return };
+    let me = seed_user(&db.pool, &USER).await;
+    let crew = workforce(&db.pool, me).await;
+    let auth = db.state.auth_config().clone();
+    assert!(auth.validate(&crew.worker).await.is_some(), "the worker is cached while live");
+
+    let uri = format!("/users/{me}/keys/{}", crew.dispatcher_key);
+    let (code, out) =
+        call(db.state.clone(), crew.owner.token.clone(), Method::DELETE, uri, None).await;
+    assert_eq!(code, StatusCode::NO_CONTENT, "{out}");
+    assert!(auth.validate(&crew.worker).await.is_none(), "a cached worker outlived its dispatcher");
+    cleanup(&db.pool, &[me]).await;
+}
+
+#[tokio::test]
+async fn a_dispatcher_revoking_its_own_key_drops_its_cached_workers() {
+    let name = "a_dispatcher_revoking_its_own_key_drops_its_cached_workers";
+    let Some(db) = db(name).await else { return };
+    let me = seed_user(&db.pool, &USER).await;
+    let crew = workforce(&db.pool, me).await;
+    let auth = db.state.auth_config().clone();
+    assert!(auth.validate(&crew.worker).await.is_some(), "the worker is cached while live");
+
+    let (code, out) = call(
+        db.state.clone(),
+        crew.dispatcher_token.clone(),
+        Method::DELETE,
+        "/me/key".into(),
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::NO_CONTENT, "{out}");
+    assert!(auth.validate(&crew.worker).await.is_none(), "a cached worker outlived its dispatcher");
+    cleanup(&db.pool, &[me]).await;
+}

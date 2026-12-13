@@ -115,7 +115,7 @@ pub async fn revoke_current_key<S: IdentityContext>(
     }
 
     // The positive-auth cache would otherwise keep the dead key working for its TTL.
-    state.auth_config().purge(&hash);
+    purge_retired(state.auth_config(), &hash, &retired);
     for dispatcher in retired.dispatchers {
         state.bus().evict_dispatcher(dispatcher);
     }
@@ -140,6 +140,16 @@ pub struct Retired {
     pub rows: u64,
     /// Dispatchers whose key this was: their live sockets must be evicted.
     pub dispatchers: Vec<uuid::Uuid>,
+}
+
+/// Drop `hash` from the auth cache; everything when it was a dispatcher's key,
+/// whose workers' cached principals are not indexed by it.
+pub fn purge_retired(auth: &cctui_server_kernel::auth::AuthConfig, hash: &str, retired: &Retired) {
+    if retired.dispatchers.is_empty() {
+        auth.purge(hash);
+    } else {
+        auth.purge_all();
+    }
 }
 
 /// Retire `hash` everywhere auth reads it, inside the caller's transaction.
@@ -175,30 +185,8 @@ pub async fn retire_hash(
     .fetch_all(&mut **tx)
     .await
     .inspect_err(logged("auth_keys"))?;
-    let mut rows = owners.len() as u64;
-    for (table, sql) in [
-        (
-            "user_tokens",
-            "UPDATE user_tokens SET revoked_at = now() \
-             WHERE token_hash = $1 AND revoked_at IS NULL",
-        ),
-        (
-            "machines",
-            "UPDATE machines SET revoked_at = now() WHERE key_hash = $1 AND revoked_at IS NULL",
-        ),
-        // `users.key_hash` is NOT NULL: rotate it to a value no sha256 can equal.
-        (
-            "users",
-            "UPDATE users SET key_hash = 'revoked-' || gen_random_uuid()::text WHERE key_hash = $1",
-        ),
-    ] {
-        rows += sqlx::query(sql)
-            .bind(hash)
-            .execute(&mut **tx)
-            .await
-            .inspect_err(logged(table))?
-            .rows_affected();
-    }
+    let rows = owners.len() as u64
+        + cctui_server_kernel::key_authority::retire_legacy_hash(tx, hash).await?;
     let owners: Vec<uuid::Uuid> = owners.into_iter().flatten().collect();
     if owners.is_empty() {
         return Ok(Retired { rows, dispatchers: Vec::new() });
@@ -211,8 +199,7 @@ pub async fn retire_hash(
     .fetch_all(&mut **tx)
     .await
     .inspect_err(logged("dispatchers"))?;
-    rows += dispatchers.len() as u64;
-    Ok(Retired { rows, dispatchers: owners })
+    Ok(Retired { rows: rows + dispatchers.len() as u64, dispatchers: owners })
 }
 
 #[cfg(test)]
