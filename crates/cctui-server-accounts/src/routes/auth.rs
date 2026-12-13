@@ -63,11 +63,15 @@ pub async fn login<S: KernelContext>(
 pub async fn logout<S: KernelContext>(State(state): State<S>, headers: HeaderMap) -> Response {
     let mut status = StatusCode::NO_CONTENT;
     if let Some(token) = auth::bearer_or_cookie(&headers) {
-        if let Err(e) = crate::routes::passkeys::revoke_session_key(state.pool(), &token).await {
-            tracing::error!(error = %e, "logout could not revoke the passkey session key");
-            status = StatusCode::INTERNAL_SERVER_ERROR;
+        match crate::routes::passkeys::revoke_session_key(state.pool(), &token).await {
+            Ok(true) => state.auth_config().purge_all(),
+            Ok(false) => state.auth_config().purge(&auth::sha256_hex(&token)),
+            Err(e) => {
+                tracing::error!(error = %e, "logout could not revoke the passkey session key");
+                status = StatusCode::INTERNAL_SERVER_ERROR;
+                state.auth_config().purge(&auth::sha256_hex(&token));
+            }
         }
-        state.auth_config().purge(&auth::sha256_hex(&token));
     }
     let cookie = auth::clear_auth_cookie(auth::request_is_https(&headers));
     ([(header::SET_COOKIE, cookie)], status).into_response()

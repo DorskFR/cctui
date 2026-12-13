@@ -1,4 +1,5 @@
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
@@ -9,6 +10,9 @@ use kagi::{
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
+
+use cctui_server_kernel::auth::AuthContext;
+use cctui_server_kernel::key_authority::{Provisioner, lock_caller};
 
 pub const SESSION_KIND: &str = "passkey";
 
@@ -144,16 +148,74 @@ impl CeremonyStore<Uuid> for PgCeremonies {
     }
 }
 
+/// Whether `caller`, presented as `credential_hash`, is a provisioning sign-in
+/// of `owner`, locked until `conn`'s transaction ends.
+pub async fn provisions(
+    conn: &mut sqlx::PgConnection,
+    caller: &AuthContext,
+    credential_hash: &str,
+    owner: Uuid,
+) -> Result<bool, sqlx::Error> {
+    if caller.user_id != owner {
+        return Ok(false);
+    }
+    let Some(caller) = lock_caller(conn, caller, credential_hash, owner).await? else {
+        return Ok(false);
+    };
+    let ceiling = cctui_server_kernel::store::acls::user_ceiling(&mut *conn, owner).await?;
+    Ok(Provisioner::verify(conn, &caller, &ceiling).await?.is_some())
+}
+
+#[derive(Debug)]
+struct Refused;
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a passkey is only added by a provisioning sign-in")
+    }
+}
+
+impl std::error::Error for Refused {}
+
 /// The user handle is `users.id` itself: every stored passkey was registered with it.
 pub struct PgCredentials<'a> {
     pool: &'a PgPool,
+    registrar: Option<(&'a AuthContext, String)>,
+    refused: AtomicBool,
     revoked: Mutex<Vec<String>>,
 }
 
 impl<'a> PgCredentials<'a> {
     #[must_use]
     pub const fn new(pool: &'a PgPool) -> Self {
-        Self { pool, revoked: Mutex::new(Vec::new()) }
+        Self {
+            pool,
+            registrar: None,
+            refused: AtomicBool::new(false),
+            revoked: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Credentials that store a new passkey only while `caller`, presented as
+    /// `credential_hash`, is a provisioning sign-in, checked in the transaction
+    /// that writes it.
+    #[must_use]
+    pub const fn registering(
+        pool: &'a PgPool,
+        caller: &'a AuthContext,
+        credential_hash: String,
+    ) -> Self {
+        Self {
+            pool,
+            registrar: Some((caller, credential_hash)),
+            refused: AtomicBool::new(false),
+            revoked: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Whether a passkey was refused because its registrar no longer provisions.
+    pub fn refused(&self) -> bool {
+        self.refused.load(Ordering::Relaxed)
     }
 
     pub fn revoked(&self) -> Vec<String> {
@@ -201,7 +263,16 @@ impl CredentialStore for PgCredentials<'_> {
 
     #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "add", user_id = %user))]
     async fn add(&self, user: &Uuid, passkey: &Passkey, label: &str) -> Result<Uuid, StoreError> {
-        Ok(sqlx::query_scalar(
+        let mut tx = self.pool.begin().await?;
+        let allowed = match &self.registrar {
+            Some((caller, hash)) => provisions(&mut tx, caller, hash, *user).await?,
+            None => false,
+        };
+        if !allowed {
+            self.refused.store(true, Ordering::Relaxed);
+            return Err(Refused.into());
+        }
+        let id = sqlx::query_scalar(
             "INSERT INTO webauthn_credentials (user_id, credential_id, passkey, label) \
              VALUES ($1, $2, $3, $4) RETURNING id",
         )
@@ -209,8 +280,10 @@ impl CredentialStore for PgCredentials<'_> {
         .bind(passkey.cred_id().as_slice())
         .bind(serde_json::to_value(passkey)?)
         .bind(label)
-        .fetch_one(self.pool)
-        .await?)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(id)
     }
 
     #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "update", passkey_id = %id))]

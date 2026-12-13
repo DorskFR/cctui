@@ -572,3 +572,118 @@ async fn a_primary_key_signed_in_to_the_browser_may_add_its_first_passkey() {
     assert_eq!(finished, StatusCode::BAD_REQUEST, "past the gate to the credential: {body}");
     cleanup(&db.pool, &[me]).await;
 }
+
+#[tokio::test]
+async fn a_device_claim_racing_a_user_purge_answers_expired() {
+    let name = "a_device_claim_racing_a_user_purge_answers_expired";
+    let Some(db) = db(name).await else { return };
+    let me = seed_user(&db.pool, &USER).await;
+    let approver = primary_key(&db.pool, me).await;
+    let (device_code, user_code) = pending_device_login(&db.pool).await;
+    approve(&db.state, &approver, &user_code).await;
+
+    let (mut purge, holder) = hold_user(&db.pool, me).await;
+    let state = db.state.clone();
+    let claim = tokio::spawn(async move { poll_once(&state, device_code).await });
+    wait_behind(&db.url, holder).await;
+    let purged = sqlx::query("DELETE FROM users WHERE id = $1").bind(me).execute(&mut *purge).await;
+    assert!(
+        purged.is_ok(),
+        "the claim held its request while queued on the owner, and a purge cascading \
+         users → device_auth_requests deadlocked against it: {purged:?}"
+    );
+    purge.commit().await.unwrap();
+
+    let polled = claim.await.expect("the claim was not aborted as a deadlock victim");
+    assert_eq!(polled.status, cctui_proto::api::device_auth::DeviceAuthStatus::Expired);
+    assert!(polled.token.is_none(), "a purged user's device got a key");
+}
+
+async fn passkey(pool: &sqlx::PgPool, uid: Uuid) -> (Uuid, Key) {
+    let passkey_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO webauthn_credentials (user_id, credential_id, passkey, label) \
+         VALUES ($1, gen_random_uuid()::text::bytea, '{}', 'provisioning') RETURNING id",
+    )
+    .bind(uid)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let token = user_token(&mint_secret());
+    let new = NewKey {
+        user_id: uid,
+        key_hash: &sha256_hex(&token),
+        key_preview: None,
+        label: Some("passkey: provisioning"),
+        kind: "passkey",
+        machine_id: None,
+        dispatcher_id: None,
+        session_id: None,
+        passkey_id: Some(passkey_id),
+    };
+    let grant = Grant::fixture(USER, Some(Utc::now() + Duration::days(30)));
+    let id = register_key(pool, new, grant).await.unwrap();
+    (passkey_id, Key { token, id })
+}
+
+async fn issued_worker(pool: &sqlx::PgPool, uid: Uuid, issuer: Uuid) -> String {
+    let worker = cctui_server_kernel::auth::machine_token(&mint_secret());
+    let new = NewKey {
+        user_id: uid,
+        key_hash: &sha256_hex(&worker),
+        key_preview: None,
+        label: Some("worker"),
+        kind: "ephemeral",
+        machine_id: None,
+        dispatcher_id: None,
+        session_id: Some("provisioning-issued"),
+        passkey_id: None,
+    };
+    let grant = Grant::fixture([Scope::Read], Some(Utc::now() + Duration::hours(1)));
+    let id = register_key(pool, new, grant).await.unwrap();
+    cctui_server_kernel::key_authority::bind_worker_issuer(pool, id, issuer).await.unwrap();
+    worker
+}
+
+#[tokio::test]
+async fn logging_out_of_a_passkey_session_drops_its_cached_workers() {
+    let name = "logging_out_of_a_passkey_session_drops_its_cached_workers";
+    let Some(db) = db(name).await else { return };
+    let me = seed_user(&db.pool, &USER).await;
+    let (_, session) = passkey(&db.pool, me).await;
+    let worker = issued_worker(&db.pool, me, session.id).await;
+    let auth = db.state.auth_config().clone();
+    assert!(auth.validate(&worker).await.is_some(), "the worker is cached while live");
+
+    let mut headers = HeaderMap::new();
+    headers.insert(header::COOKIE, format!("{AUTH_COOKIE}={}", session.token).parse().unwrap());
+    let response =
+        cctui_server_accounts::routes::auth::logout(State(db.state.clone()), headers).await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert!(
+        auth.validate(&worker).await.is_none(),
+        "a cached worker outlived the passkey session that issued it"
+    );
+    cleanup(&db.pool, &[me]).await;
+}
+
+#[tokio::test]
+async fn removing_a_passkey_drops_the_workers_its_sessions_issued() {
+    let name = "removing_a_passkey_drops_the_workers_its_sessions_issued";
+    let Some(db) = db(name).await else { return };
+    let state = with_passkeys(&db);
+    let me = seed_user(&db.pool, &USER).await;
+    let primary = primary_key(&db.pool, me).await;
+    let (passkey_id, session) = passkey(&db.pool, me).await;
+    let worker = issued_worker(&db.pool, me, session.id).await;
+    let auth = state.auth_config().clone();
+    assert!(auth.validate(&worker).await.is_some(), "the worker is cached while live");
+
+    let uri = format!("/passkeys/{passkey_id}");
+    let (code, out) = call(&state, &primary.token, Method::DELETE, &uri, None).await;
+    assert_eq!(code, StatusCode::NO_CONTENT, "{out}");
+    assert!(
+        auth.validate(&worker).await.is_none(),
+        "a cached worker outlived the removed passkey's session that issued it"
+    );
+    cleanup(&db.pool, &[me]).await;
+}
