@@ -116,8 +116,21 @@ async fn hold(
     pool: &sqlx::PgPool,
     keys: &[Uuid],
 ) -> (sqlx::Transaction<'static, sqlx::Postgres>, i32) {
+    hold_users(pool, &[], keys).await
+}
+
+async fn hold_users(
+    pool: &sqlx::PgPool,
+    users: &[Uuid],
+    keys: &[Uuid],
+) -> (sqlx::Transaction<'static, sqlx::Postgres>, i32) {
     let mut tx = pool.begin().await.unwrap();
     let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *tx).await.unwrap();
+    sqlx::query("SELECT id FROM users WHERE id = ANY($1) ORDER BY id FOR UPDATE")
+        .bind(users)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
     sqlx::query("SELECT id FROM auth_keys WHERE id = ANY($1) ORDER BY id FOR UPDATE")
         .bind(keys)
         .execute(&mut *tx)
@@ -126,21 +139,26 @@ async fn hold(
     (tx, pid)
 }
 
+async fn waiting_behind(probe: &sqlx::PgPool, holder: i32) -> i64 {
+    sqlx::query_scalar(
+        "WITH RECURSIVE blocked(pid) AS ( \
+             SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) \
+             UNION \
+             SELECT a.pid FROM pg_stat_activity a, blocked b \
+             WHERE b.pid = ANY(pg_blocking_pids(a.pid)) \
+         ) SELECT count(*) FROM blocked",
+    )
+    .bind(holder)
+    .fetch_one(probe)
+    .await
+    .unwrap()
+}
+
 async fn wait_behind(url: &str, holder: i32) {
     let probe = sqlx::PgPool::connect(url).await.expect("connect test db");
     let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let waiting: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
-        )
-        .bind(holder)
-        .fetch_one(&probe)
-        .await
-        .unwrap();
-        if waiting > 0 {
-            return;
-        }
-        assert!(Instant::now() < deadline, "the request never queued on the held key row");
+    while waiting_behind(&probe, holder).await == 0 {
+        assert!(Instant::now() < deadline, "the request never queued on the held row");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
@@ -319,3 +337,188 @@ async fn an_admin_still_edits_a_live_key_and_misses_an_unknown_one() {
     assert_eq!(code, StatusCode::NOT_FOUND, "{out}");
     cleanup(&db.pool, &[admin, owner]).await;
 }
+
+async fn seed_legacy_user(pool: &sqlx::PgPool, ceiling: &[Scope], token: &str) -> Uuid {
+    let uid = seed_user(pool, ceiling).await;
+    sqlx::query("UPDATE users SET key_hash = $1 WHERE id = $2")
+        .bind(sha256_hex(token))
+        .bind(uid)
+        .execute(pool)
+        .await
+        .unwrap();
+    uid
+}
+
+async fn legacy_token(pool: &sqlx::PgPool, uid: Uuid) -> (String, Uuid) {
+    let token = user_token(&mint_secret());
+    let id = sqlx::query_scalar(
+        "INSERT INTO user_tokens (user_id, token_hash, label) VALUES ($1, $2, NULL) RETURNING id",
+    )
+    .bind(uid)
+    .bind(sha256_hex(&token))
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    (token, id)
+}
+
+#[tokio::test]
+async fn an_admin_demoted_mid_flight_cannot_widen_a_key() {
+    let name = "an_admin_demoted_mid_flight_cannot_widen_a_key";
+    let Some(db) = db(name).await else { return };
+    let admin = seed_user(&db.pool, &Scope::all()).await;
+    let admin_key = key(&db.pool, admin, &Scope::all()).await;
+    let owner = seed_user(&db.pool, &USER).await;
+    let target = key(&db.pool, owner, &[Scope::Read]).await;
+
+    let (mut lock, holder) = hold_users(&db.pool, &[admin], &[admin_key.id, target.id]).await;
+    let uri = format!("/users/{owner}/keys/{}/acls", target.id);
+    let body = Some(json!({ "scopes": ["read", "spawn", "dispatch"] }));
+    let edit = spawn_call(&db, &admin_key.token, Method::PATCH, uri, body);
+    wait_behind(&db.url, holder).await;
+    cctui_server_kernel::store::acls::set_user_ceiling(&mut lock, admin, &USER).await.unwrap();
+    lock.commit().await.unwrap();
+
+    let (code, out) = edit.await.unwrap();
+    assert_eq!(code, StatusCode::FORBIDDEN, "a demoted admin widened a key mid-request: {out}");
+    assert_eq!(grant_of(&db.pool, target.id).await, ["read"]);
+    cleanup(&db.pool, &[admin, owner]).await;
+}
+
+#[tokio::test]
+async fn a_caller_narrowed_mid_flight_cannot_revoke_a_wider_sibling() {
+    let name = "a_caller_narrowed_mid_flight_cannot_revoke_a_wider_sibling";
+    let Some(db) = db(name).await else { return };
+    let me = seed_user(&db.pool, &USER).await;
+    let caller = key(&db.pool, me, &[Scope::Read, Scope::Spawn]).await;
+    let sibling = key(&db.pool, me, &[Scope::Read, Scope::Spawn]).await;
+
+    let (mut lock, holder) = hold(&db.pool, &[caller.id, sibling.id]).await;
+    let uri = format!("/users/{me}/keys/{}", sibling.id);
+    let revoke = spawn_call(&db, &caller.token, Method::DELETE, uri, None);
+    wait_behind(&db.url, holder).await;
+    let narrow = cctui_server_kernel::key_authority::Grant::fixture([Scope::Read], None);
+    cctui_server_kernel::key_authority::replace_key_scopes(&mut lock, caller.id, &narrow)
+        .await
+        .unwrap();
+    lock.commit().await.unwrap();
+
+    let (code, body) = revoke.await.unwrap();
+    assert_eq!(
+        code,
+        StatusCode::FORBIDDEN,
+        "a key narrowed to read revoked a read+spawn one: {body}"
+    );
+    assert!(live(&db.pool, &sibling.token).await, "the sibling is still live");
+    cleanup(&db.pool, &[me]).await;
+}
+
+#[tokio::test]
+async fn a_ceiling_change_queues_behind_an_in_flight_key_edit() {
+    let name = "a_ceiling_change_queues_behind_an_in_flight_key_edit";
+    let Some(db) = db(name).await else { return };
+    let admin = seed_user(&db.pool, &Scope::all()).await;
+    let admin_key = key(&db.pool, admin, &Scope::all()).await;
+    let owner = seed_user(&db.pool, &USER).await;
+    let target = key(&db.pool, owner, &[Scope::Read]).await;
+
+    let (lock, holder) = hold(&db.pool, &[target.id]).await;
+    let uri = format!("/users/{owner}/keys/{}/acls", target.id);
+    let body = Some(json!({ "scopes": ["read", "spawn"] }));
+    let edit = spawn_call(&db, &admin_key.token, Method::PATCH, uri, body);
+    wait_behind(&db.url, holder).await;
+    let uri = format!("/users/{owner}/acls");
+    let ceiling =
+        spawn_call(&db, &admin_key.token, Method::PATCH, uri, Some(json!({ "scopes": ["read"] })));
+
+    let probe = sqlx::PgPool::connect(&db.url).await.expect("connect test db");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while waiting_behind(&probe, holder).await < 2 {
+        assert!(
+            !ceiling.is_finished(),
+            "the owner's ceiling changed while an edit of its key was between check and commit"
+        );
+        assert!(Instant::now() < deadline, "the ceiling change never queued behind the edit");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    lock.commit().await.unwrap();
+
+    let (code, out) = edit.await.unwrap();
+    assert_eq!(code, StatusCode::NO_CONTENT, "{out}");
+    let (code, out) = ceiling.await.unwrap();
+    assert_eq!(code, StatusCode::NO_CONTENT, "{out}");
+    let (code, who) =
+        call(db.state.clone(), target.token.clone(), Method::GET, "/me".into(), None).await;
+    assert_eq!(code, StatusCode::OK, "{who}");
+    assert_eq!(who["scopes"], json!(["read"]), "the later ceiling bounds the edited key");
+    cleanup(&db.pool, &[admin, owner]).await;
+}
+
+#[tokio::test]
+async fn a_legacy_token_revoked_mid_flight_cannot_complete_its_revoke() {
+    let name = "a_legacy_token_revoked_mid_flight_cannot_complete_its_revoke";
+    let Some(db) = db(name).await else { return };
+    let me = seed_user(&db.pool, &USER).await;
+    let (token, token_id) = legacy_token(&db.pool, me).await;
+    let sibling = key(&db.pool, me, &[Scope::Read]).await;
+
+    let (mut lock, holder) = hold_users(&db.pool, &[me], &[sibling.id]).await;
+    let uri = format!("/users/{me}/keys/{}", sibling.id);
+    let revoke = spawn_call(&db, &token, Method::DELETE, uri, None);
+    wait_behind(&db.url, holder).await;
+    sqlx::query("UPDATE user_tokens SET revoked_at = now() WHERE id = $1")
+        .bind(token_id)
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    lock.commit().await.unwrap();
+
+    let (code, body) = revoke.await.unwrap();
+    assert_eq!(code, StatusCode::UNAUTHORIZED, "a revoked legacy token revoked a key: {body}");
+    assert!(live(&db.pool, &sibling.token).await, "the sibling is still live");
+    cleanup(&db.pool, &[me]).await;
+}
+
+#[tokio::test]
+async fn a_legacy_primary_rotated_mid_flight_cannot_complete_its_revoke() {
+    let name = "a_legacy_primary_rotated_mid_flight_cannot_complete_its_revoke";
+    let Some(db) = db(name).await else { return };
+    let primary = user_token(&mint_secret());
+    let me = seed_legacy_user(&db.pool, &USER, &primary).await;
+    let sibling = key(&db.pool, me, &[Scope::Read]).await;
+
+    let (mut lock, holder) = hold_users(&db.pool, &[me], &[sibling.id]).await;
+    let uri = format!("/users/{me}/keys/{}", sibling.id);
+    let revoke = spawn_call(&db, &primary, Method::DELETE, uri, None);
+    wait_behind(&db.url, holder).await;
+    sqlx::query("UPDATE users SET key_hash = 'rotated-' || gen_random_uuid()::text WHERE id = $1")
+        .bind(me)
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    lock.commit().await.unwrap();
+
+    let (code, body) = revoke.await.unwrap();
+    assert_eq!(code, StatusCode::UNAUTHORIZED, "a rotated-out primary revoked a key: {body}");
+    assert!(live(&db.pool, &sibling.token).await, "the sibling is still live");
+    cleanup(&db.pool, &[me]).await;
+}
+
+#[tokio::test]
+async fn live_legacy_credentials_still_revoke_a_sibling() {
+    let name = "live_legacy_credentials_still_revoke_a_sibling";
+    let Some(db) = db(name).await else { return };
+    let primary = user_token(&mint_secret());
+    let me = seed_legacy_user(&db.pool, &USER, &primary).await;
+    let (token, _) = legacy_token(&db.pool, me).await;
+
+    for caller in [&primary, &token] {
+        let sibling = key(&db.pool, me, &[Scope::Read]).await;
+        let uri = format!("/users/{me}/keys/{}", sibling.id);
+        let (code, body) = call(db.state.clone(), caller.clone(), Method::DELETE, uri, None).await;
+        assert_eq!(code, StatusCode::NO_CONTENT, "{body}");
+        assert!(!live(&db.pool, &sibling.token).await);
+    }
+    cleanup(&db.pool, &[me]).await;
+}
+
