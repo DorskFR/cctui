@@ -28,4 +28,18 @@ token_preview: string,
  * Whether this credential may enroll a machine or dispatcher whose key
  * never expires: a sign-in holding all of the account's scopes.
  */
-can_provision: boolean, };
+can_provision: boolean, 
+/**
+ * The two conditions `can_provision` needs. A sign-in is the primary key,
+ * a passkey session or a device login, not a minted key.
+ */
+sign_in: boolean, 
+/**
+ * This credential holds every scope of the account.
+ */
+full_scopes: boolean, 
+/**
+ * When this credential stops working; `None` never expires. A key it
+ * enrolls without asking for a permanent one ends then too.
+ */
+key_expires_at: string | null, };

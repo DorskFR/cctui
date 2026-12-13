@@ -26,4 +26,15 @@ pub struct MeResponse {
     /// never expires: a sign-in holding all of the account's scopes.
     #[serde(default)]
     pub can_provision: bool,
+    /// The two conditions `can_provision` needs. A sign-in is the primary key,
+    /// a passkey session or a device login, not a minted key.
+    #[serde(default)]
+    pub sign_in: bool,
+    /// This credential holds every scope of the account.
+    #[serde(default)]
+    pub full_scopes: bool,
+    /// When this credential stops working; `None` never expires. A key it
+    /// enrolls without asking for a permanent one ends then too.
+    #[serde(default)]
+    pub key_expires_at: Option<chrono::DateTime<chrono::Utc>>,
 }

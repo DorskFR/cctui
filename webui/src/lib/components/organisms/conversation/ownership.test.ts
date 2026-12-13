@@ -13,7 +13,10 @@ const who = (role: string): MeResponse =>
 		machine_id: null,
 		scopes: [],
 		token_preview: '',
-		can_provision: false
+		can_provision: false,
+		sign_in: false,
+		full_scopes: false,
+		key_expires_at: null
 	}) as MeResponse;
 const machine = (id: string) => ({ id, user_id: 'u1' }) as MachineRow;
 

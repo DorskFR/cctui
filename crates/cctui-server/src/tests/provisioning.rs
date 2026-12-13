@@ -204,6 +204,32 @@ async fn me_says_whether_the_credential_may_enroll_permanently() {
 }
 
 #[tokio::test]
+async fn me_reports_the_key_expiry_and_which_provisioning_condition_fails() {
+    let name = "me_reports_the_key_expiry_and_which_provisioning_condition_fails";
+    let Some(db) = db(name).await else { return };
+    let me = seed_user(&db.pool, &USER).await;
+    let full = passkey_session(&db.pool, me, &USER).await;
+    let narrow = passkey_session(&db.pool, me, &[Scope::Read, Scope::Enroll]).await;
+    let minted = key(&db.pool, me, &USER, Some(Utc::now() + Duration::days(1))).await;
+    let lasting = key(&db.pool, me, &USER, None).await;
+
+    for (token, id, sign_in, full_scopes) in [
+        (&full.token, full.id, true, true),
+        (&narrow.token, narrow.id, true, false),
+        (&minted.token, minted.id, false, true),
+        (&lasting.token, lasting.id, false, true),
+    ] {
+        let (code, body) = call(&db.state, token, Method::GET, "/me", None).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body["sign_in"], json!(sign_in), "{body}");
+        assert_eq!(body["full_scopes"], json!(full_scopes), "{body}");
+        let stored = expiry_of(&db.pool, id).await;
+        assert_eq!(returned_expiry(&json!({ "expires_at": body["key_expires_at"] })), stored);
+    }
+    cleanup(&db.pool, &[me]).await;
+}
+
+#[tokio::test]
 async fn an_enroller_narrowed_mid_flight_enrolls_only_what_it_still_holds() {
     let name = "an_enroller_narrowed_mid_flight_enrolls_only_what_it_still_holds";
     let Some(db) = db(name).await else { return };

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { dispatcherColumns, keyExpiry, permanentChoice } from './dispatchers.logic.ts';
+import { dispatcherColumns, enrolledLifetime, keyExpiry, permanentChoice } from './dispatchers.logic.ts';
 
 describe('keyExpiry', () => {
 	const now = Date.parse('2027-01-01T00:00:00Z');
@@ -21,12 +21,41 @@ describe('keyExpiry', () => {
 
 describe('permanentChoice', () => {
 	it('offers and preselects a permanent key when the session may provision', () => {
-		expect(permanentChoice(true)).toEqual({ available: true, preselect: true });
+		const me = { can_provision: true, sign_in: true, full_scopes: true };
+		expect(permanentChoice(me)).toEqual({ available: true, preselect: true, refusal: null });
 	});
 
-	it('withholds it when the session may not, or before /me answers', () => {
-		expect(permanentChoice(false)).toEqual({ available: false, preselect: false });
-		expect(permanentChoice(undefined)).toEqual({ available: false, preselect: false });
+	it('names the condition that fails', () => {
+		const refusal = (sign_in: boolean, full_scopes: boolean) =>
+			permanentChoice({ can_provision: false, sign_in, full_scopes }).refusal;
+		expect(refusal(false, true)).toBe('not_sign_in');
+		expect(refusal(true, false)).toBe('missing_scopes');
+		expect(refusal(false, false)).toBe('both');
+	});
+
+	it('withholds it before /me answers', () => {
+		expect(permanentChoice(undefined)).toEqual({ available: false, preselect: false, refusal: null });
+	});
+});
+
+describe('enrolledLifetime', () => {
+	const at = '2027-01-11T03:52:50Z';
+
+	it('is permanent only when ticked and allowed', () => {
+		expect(enrolledLifetime({ can_provision: true, key_expires_at: at }, true)).toEqual({ kind: 'permanent' });
+		expect(enrolledLifetime({ can_provision: false, key_expires_at: at }, true)).toEqual({ kind: 'expires', at });
+	});
+
+	it('never expires when the session key never does, even when it may not provision', () => {
+		expect(enrolledLifetime({ can_provision: false, key_expires_at: null }, false)).toEqual({ kind: 'never' });
+	});
+
+	it('expires with the session key otherwise', () => {
+		expect(enrolledLifetime({ can_provision: true, key_expires_at: at }, false)).toEqual({ kind: 'expires', at });
+	});
+
+	it('says nothing before /me answers', () => {
+		expect(enrolledLifetime(undefined, false)).toBeNull();
 	});
 });
 

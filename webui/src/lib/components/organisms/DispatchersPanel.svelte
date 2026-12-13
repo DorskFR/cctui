@@ -11,8 +11,9 @@
 	} from '#lib/queries/index.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { copyText } from '#lib/clipboard.ts';
+	import type { RowAction } from '@dorsk/tsumikit';
 	import { Badge, Button, Callout, Checkbox, ConfirmModal, DataTable, Field, Heading, Input, Modal, Select, Text, Timestamp, formatTimestamp } from '@dorsk/tsumikit';
-	import { dispatcherColumns, keyExpiry, livenessLabel, livenessTone, permanentChoice } from '#lib/dispatchers.logic.ts';
+	import { dispatcherColumns, enrolledLifetime, keyExpiry, livenessLabel, livenessTone, permanentChoice, type Refusal } from '#lib/dispatchers.logic.ts';
 	import InlineCode, { SLOT } from '#lib/components/atoms/InlineCode.svelte';
 	import { m } from '#lib/paraglide/messages.js';
 
@@ -32,7 +33,12 @@
 	const dispatchers = useUserDispatchers();
 	const actions = useDispatcherActions();
 	const me = useMe();
-	const lifetime = $derived(permanentChoice(me.data?.can_provision));
+	const lifetime = $derived(permanentChoice(me.data));
+	const refusalText: Record<Refusal, () => string> = {
+		not_sign_in: m.dispatch_permanent_needs_sign_in,
+		missing_scopes: m.dispatch_permanent_needs_scopes,
+		both: m.dispatch_permanent_needs_both
+	};
 
 	// Enroll editor state. `editing` holds the id when renaming, null when
 	// enrolling fresh, undefined when the editor is closed. Declared before
@@ -54,6 +60,7 @@
 	// safe. One control, because the two bindings are mutually exclusive.
 	let binding = $state('');
 	let permanent = $state(false);
+	const outcome = $derived(enrolledLifetime(me.data, permanent));
 
 	const bindingOf = (d: UserDispatcher) =>
 		d.default_account
@@ -142,38 +149,39 @@
 	const rows = $derived([...(dispatchers.data ?? [])]);
 
 	const cols = dispatcherColumns();
+
+	const rowActions = (d: UserDispatcher): RowAction[] => [
+		{ id: 'rename', label: m.dispatch_rename(), onselect: () => openRename(d) },
+		{ id: 'remove', label: m.common_remove(), danger: true, onselect: () => remove(d) }
+	];
 </script>
 
 {#snippet colName(d: UserDispatcher)}
 	<Text weight="semibold">{d.name}</Text>
 {/snippet}
 {#snippet colKind(d: UserDispatcher)}
-	<Badge>{d.kind}</Badge>
+	<span class="cell"><Badge>{d.kind}</Badge></span>
 {/snippet}
 {#snippet colStatus(d: UserDispatcher)}
-	<Badge tone={livenessTone(d)}>{livenessLabel(d)}</Badge>
+	<span class="cell"><Badge tone={livenessTone(d)}>{livenessLabel(d)}</Badge></span>
 {/snippet}
 {#snippet colKey(d: UserDispatcher)}
-	<Text tone="faint" truncate>{d.key_preview ?? '—'}</Text>
+	<span class="key">{d.key_preview ?? '—'}</span>
 {/snippet}
 {#snippet colExpires(d: UserDispatcher)}
 	{@const expiry = keyExpiry(d.key_expires_at)}
-	{#if expiry.state === 'never'}
-		<Text tone="faint">{m.dispatch_key_never()}</Text>
-	{:else if expiry.state === 'expired'}
-		<Badge tone="danger">{m.dispatch_key_expired()}</Badge>
-	{:else}
-		<Badge tone="warn"><Timestamp value={expiry.at} mode="relative" tone="inherit" /></Badge>
-	{/if}
+	<span class="cell">
+		{#if expiry.state === 'never'}
+			<Text tone="faint">{m.dispatch_key_never()}</Text>
+		{:else if expiry.state === 'expired'}
+			<Badge tone="danger">{m.dispatch_key_expired()}</Badge>
+		{:else}
+			<Badge tone="warn"><Timestamp value={expiry.at} mode="relative" tone="inherit" /></Badge>
+		{/if}
+	</span>
 {/snippet}
 {#snippet colSeen(d: UserDispatcher)}
-	<Text tone="faint"><Timestamp value={d.last_seen_at} mode="relative" tone="inherit" /></Text>
-{/snippet}
-{#snippet colActions(d: UserDispatcher)}
-	<div class="row acts">
-		<Button onclick={() => openRename(d)}>{m.dispatch_rename()}</Button>
-		<Button variant="danger" onclick={() => remove(d)}>{m.common_remove()}</Button>
-	</div>
+	<span class="cell"><Text tone="faint"><Timestamp value={d.last_seen_at} mode="relative" tone="inherit" /></Text></span>
 {/snippet}
 
 <div class="bar row">
@@ -197,7 +205,8 @@
 	loading={dispatchers.isLoading}
 	loadingLabel={m.common_loading()}
 	empty={m.dispatch_empty()}
-	rowActions={colActions}
+	actions={rowActions}
+	moreLabel={m.dispatch_more_actions()}
 	rowActionsLabel={m.dispatch_col_actions()}
 	cellSnippets={{ name: colName, kind: colKind, status: colStatus, key: colKey, expires: colExpires, seen: colSeen }}
 />
@@ -227,9 +236,22 @@
 							label={m.dispatch_permanent_label()}
 							aria-describedby="{uid}-lifetime"
 						/>
-						<Text as="p" tone="muted" size="sm" id="{uid}-lifetime">
-							{lifetime.available ? m.dispatch_permanent_hint() : m.dispatch_permanent_unavailable()}
-						</Text>
+						<div id="{uid}-lifetime" class="lifetime-hints">
+							{#if outcome}
+								<Text as="p" tone="muted" size="sm">
+									{#if outcome.kind === 'permanent'}
+										{m.dispatch_lifetime_permanent()}
+									{:else if outcome.kind === 'never'}
+										{m.dispatch_lifetime_never()}
+									{:else}
+										{m.dispatch_lifetime_expires({ at: formatTimestamp(outcome.at, 'datetime') })}
+									{/if}
+								</Text>
+							{/if}
+							{#if lifetime.refusal}
+								<Text as="p" tone="muted" size="sm">{refusalText[lifetime.refusal]()}</Text>
+							{/if}
+						</div>
 					</div>
 				{/if}
 				<Field label={m.dispatch_field_default_binding()}>
@@ -300,7 +322,17 @@
 	.intro {
 		margin-bottom: var(--sp-4);
 	}
-	.acts {
+	.cell {
+		font-family: var(--font-sans);
+	}
+	.key {
+		font-family: var(--font-mono);
+		font-size: var(--fs-sm);
+		color: var(--text-faint);
+	}
+	.lifetime-hints {
+		display: flex;
+		flex-direction: column;
 		gap: var(--sp-1);
 	}
 	.lifetime {

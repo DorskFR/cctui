@@ -6,8 +6,10 @@ import type { UserDispatcher } from '#lib/queries/index.ts';
 const list = { isLoading: true, data: undefined as UserDispatcher[] | undefined };
 const pools = { data: [] as { id: string; name: string }[] };
 const rename = vi.fn();
-const enroll = vi.fn(async () => ({ dispatcher_id: 'd', dispatcher_key: 'k', server_version: 'x', expires_at: null }));
-const me = { data: undefined as { can_provision: boolean } | undefined };
+const enroll = vi.fn(async () => ({ dispatcher_id: 'd', dispatcher_key: 'k', server_version: 'x', expires_at: null as string | null }));
+type Me = { can_provision: boolean; sign_in: boolean; full_scopes: boolean; key_expires_at: string | null };
+const me = { data: undefined as Me | undefined };
+const signedIn: Me = { can_provision: true, sign_in: true, full_scopes: true, key_expires_at: '2027-01-11T03:52:50Z' };
 vi.mock('#lib/queries/index.ts', () => ({
 	useUserDispatchers: () => list,
 	useDispatcherActions: () => ({ enroll, rename, remove: vi.fn() }),
@@ -63,8 +65,9 @@ describe('DispatchersPanel renders a kit DataTable', () => {
 		comp = mount(DispatchersPanel, { target: document.body });
 		const rows = document.querySelectorAll('tbody tr');
 		expect(rows).toHaveLength(2);
-		const actions = [...rows[0].querySelectorAll('td:last-child button')].map((b) => b.textContent?.trim());
-		expect(actions).toEqual(['Rename', 'Remove']);
+		const buttons = [...rows[0].querySelectorAll('td:last-child button')];
+		expect(buttons.map((b) => b.textContent?.trim())[0]).toBe('Rename');
+		expect(buttons.at(-1)?.getAttribute('aria-label')).toBe('More actions: worker-a');
 		cleanup();
 
 		list.data = [];
@@ -112,7 +115,7 @@ describe('the enroll form offers a permanent key only to a session that may prov
 	}
 
 	it('preselects it for a qualifying session and sends it', async () => {
-		me.data = { can_provision: true };
+		me.data = signedIn;
 		enroll.mockClear();
 		const permanent = await openEnroll();
 		expect(permanent.checked).toBe(true);
@@ -124,12 +127,14 @@ describe('the enroll form offers a permanent key only to a session that may prov
 	});
 
 	it('disables it with the reason otherwise, and enrolls a key that expires', async () => {
-		me.data = { can_provision: false };
+		me.data = { can_provision: false, sign_in: false, full_scopes: true, key_expires_at: null };
 		enroll.mockClear();
 		const permanent = await openEnroll();
 		expect(permanent.checked).toBe(false);
 		expect(permanent.disabled).toBe(true);
-		expect(document.body.textContent).toContain('Not available from this session');
+		expect(document.body.textContent).toContain('This key was minted, not signed in with.');
+		expect(document.body.textContent).toContain('never expires, like the key you are signed in with');
+		expect(document.body.textContent).not.toContain('expire with your session');
 
 		click(byText('[data-tsu="Modal"] button', 'Enroll'));
 		await Promise.resolve();
@@ -141,7 +146,7 @@ describe('the one-time key modal', () => {
 	it('opens after an enroll with no toast over its Copy and Close buttons', async () => {
 		list.isLoading = false;
 		list.data = [];
-		me.data = { can_provision: true };
+		me.data = signedIn;
 		vi.mocked(toasts.ok).mockClear();
 		comp = mount(DispatchersPanel, { target: document.body });
 		click(byText('button', 'Enroll dispatcher'));
@@ -154,5 +159,63 @@ describe('the one-time key modal', () => {
 
 		expect(byText('[data-tsu="Modal"] button', 'Copy')).toBeDefined();
 		expect(toasts.ok).not.toHaveBeenCalled();
+	});
+});
+
+describe('the enroll form states the lifetime of the key it will enroll', () => {
+	async function openWith(data: Me) {
+		me.data = data;
+		list.isLoading = false;
+		list.data = [];
+		comp = mount(DispatchersPanel, { target: document.body });
+		click(byText('button', 'Enroll dispatcher'));
+		await Promise.resolve();
+		return document.querySelector('[data-tsu="Modal"] input[type="checkbox"]') as HTMLInputElement;
+	}
+
+	it('says permanent when ticked, and the session expiry once unticked', async () => {
+		const permanent = await openWith(signedIn);
+		expect(document.body.textContent).toContain('Its key never expires: the dispatcher keeps working');
+		click(permanent);
+		await Promise.resolve();
+		expect(document.body.textContent).toContain('Its key expires on');
+		expect(document.body.textContent).toContain('2027');
+	});
+
+	it('names the missing scopes for a narrowed sign-in, and the date it will expire', async () => {
+		await openWith({ can_provision: false, sign_in: true, full_scopes: false, key_expires_at: '2027-01-11T03:52:50Z' });
+		expect(document.body.textContent).toContain('needs all of your account’s scopes, and this sign-in holds fewer');
+		expect(document.body.textContent).toContain('Its key expires on');
+	});
+
+	it('names both conditions when neither holds', async () => {
+		await openWith({ can_provision: false, sign_in: false, full_scopes: false, key_expires_at: null });
+		expect(document.body.textContent).toContain('This key is neither.');
+	});
+});
+
+describe('the expiring-key warning', () => {
+	it('points at the Permanent key option and the CLI flag', async () => {
+		list.isLoading = false;
+		list.data = [];
+		me.data = { ...signedIn, can_provision: false, sign_in: false };
+		enroll.mockResolvedValueOnce({
+			dispatcher_id: 'd',
+			dispatcher_key: 'k',
+			server_version: 'x',
+			expires_at: '2027-01-11T03:52:50Z'
+		});
+		comp = mount(DispatchersPanel, { target: document.body });
+		click(byText('button', 'Enroll dispatcher'));
+		await Promise.resolve();
+		const name = document.querySelector('[data-tsu="Modal"] input:not([type="checkbox"])') as HTMLInputElement;
+		name.value = 'worker';
+		name.dispatchEvent(new Event('input', { bubbles: true }));
+		click(byText('[data-tsu="Modal"] button', 'Enroll'));
+		await vi.waitFor(() => expect(document.body.textContent).toContain('This key expires on'));
+
+		expect(document.body.textContent).toContain('“Permanent key” ticked');
+		expect(document.body.textContent).toContain('--permanent');
+		expect(document.body.textContent).not.toContain('such as the dispatcher CLI with your primary key');
 	});
 });

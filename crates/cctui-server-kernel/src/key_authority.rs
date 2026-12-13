@@ -206,10 +206,30 @@ impl Provisioner {
         credential_hash: &str,
         ceiling: &BTreeSet<Scope>,
     ) -> Result<Option<Self>, sqlx::Error> {
-        if caller.machine_id.is_some() || !ceiling.is_subset(&caller.scopes) {
+        if !Self::holds_ceiling(caller, ceiling) {
             return Ok(None);
         }
-        let sign_in: bool = sqlx::query_scalar(
+        let sign_in = Self::is_sign_in(conn, caller, credential_hash).await?;
+        Ok(sign_in.then_some(Self(())))
+    }
+
+    /// Whether `caller` is a person's credential holding all of `ceiling`.
+    #[must_use]
+    pub fn holds_ceiling(caller: &AuthContext, ceiling: &BTreeSet<Scope>) -> bool {
+        caller.machine_id.is_none() && ceiling.is_subset(&caller.scopes)
+    }
+
+    /// Whether `credential_hash` is a sign-in of `caller`'s owner: its primary
+    /// key, an env admin token, a passkey session or a device login.
+    pub async fn is_sign_in(
+        conn: &mut sqlx::PgConnection,
+        caller: &AuthContext,
+        credential_hash: &str,
+    ) -> Result<bool, sqlx::Error> {
+        if caller.machine_id.is_some() {
+            return Ok(false);
+        }
+        sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM users WHERE id = $1 AND key_hash = $2) \
              OR EXISTS (SELECT 1 FROM auth_keys WHERE user_id = $1 AND key_hash = $2 \
                         AND (kind = $3 OR kind = $5 OR (kind = $4 AND passkey_id IS NOT NULL)))",
@@ -220,8 +240,7 @@ impl Provisioner {
         .bind(PASSKEY_SESSION_KIND)
         .bind(ENV_ADMIN_KIND)
         .fetch_one(&mut *conn)
-        .await?;
-        Ok(sign_in.then_some(Self(())))
+        .await
     }
 }
 

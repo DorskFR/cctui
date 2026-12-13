@@ -22,6 +22,9 @@ const me = (over: Partial<MeResponse> = {}): MeResponse => ({
 	scopes: [],
 	token_preview: 'cctui_u_ab…34',
 	can_provision: false,
+	sign_in: false,
+	full_scopes: false,
+	key_expires_at: null,
 	...over
 });
 
