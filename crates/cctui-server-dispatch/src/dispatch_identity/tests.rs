@@ -202,26 +202,19 @@ async fn age_by_days(pool: &PgPool, days: i32) {
 async fn a_held_queued_registration_outlives_the_ttl_while_an_unheld_one_still_expires() {
     with_isolated_database("dispatch_identity_hold", |pool| async move {
         provisioned(&pool).await;
-        let (dispatcher, user) = (Uuid::new_v4(), Uuid::new_v4());
+        let user = Uuid::new_v4();
         sqlx::query("INSERT INTO users (id, name, key_hash) VALUES ($1, 'dispatch-owner', 'h')")
             .bind(user)
             .execute(&pool)
             .await
             .unwrap();
+        let dispatcher = seed_expiring_dispatcher(&pool, user, "100 years").await;
         let mut queued = request(Uuid::new_v4());
         queued.machine_key = "cctui_m_queued".to_owned();
         let idle = request(Uuid::new_v4());
         register_by(&pool, &queued, dispatcher, user).await;
         register_by(&pool, &idle, dispatcher, user).await;
-        sqlx::query(
-            "INSERT INTO auth_keys (user_id, key_hash, kind, session_id, expires_at) \
-             VALUES ($1, $2, 'ephemeral', 'sess-1', now() + interval '31 minutes')",
-        )
-        .bind(user)
-        .bind(cctui_server_kernel::auth::sha256_hex(&queued.machine_key))
-        .execute(&pool)
-        .await
-        .unwrap();
+        bound_worker_key(&pool, user, &queued.machine_key, dispatcher).await;
 
         assert!(hold_queued(&pool, queued.dispatch_id, dispatcher).await.unwrap());
         assert!(
@@ -427,15 +420,7 @@ async fn holding_and_rearming_never_extend_a_worker_key_past_its_dispatchers_key
         let mut queued = request(Uuid::new_v4());
         queued.machine_key = "cctui_m_capped".to_owned();
         register_by(&pool, &queued, dispatcher, user).await;
-        sqlx::query(
-            "INSERT INTO auth_keys (user_id, key_hash, kind, session_id, expires_at) \
-             VALUES ($1, $2, 'ephemeral', 'sess-1', now() + interval '31 minutes')",
-        )
-        .bind(user)
-        .bind(cctui_server_kernel::auth::sha256_hex(&queued.machine_key))
-        .execute(&pool)
-        .await
-        .unwrap();
+        bound_worker_key(&pool, user, &queued.machine_key, dispatcher).await;
 
         assert!(hold_queued(&pool, queued.dispatch_id, dispatcher).await.unwrap());
         assert!(
@@ -531,18 +516,11 @@ async fn holding_and_rearming_never_extend_a_worker_key_past_its_issuer() {
         .fetch_one(&pool)
         .await
         .unwrap();
-        let dispatcher = Uuid::new_v4();
+        let dispatcher = seed_expiring_dispatcher(&pool, user, "30 days").await;
         let mut queued = request(Uuid::new_v4());
         queued.machine_key = "cctui_m_issued".to_owned();
         register_by(&pool, &queued, dispatcher, user).await;
-        let worker = worker_key(&pool, user, &queued.machine_key).await;
-        sqlx::query(
-            "UPDATE auth_keys SET expires_at = now() + interval '31 minutes' WHERE id = $1",
-        )
-        .bind(worker)
-        .execute(&pool)
-        .await
-        .unwrap();
+        let worker = bound_worker_key(&pool, user, &queued.machine_key, dispatcher).await;
         cctui_server_kernel::key_authority::bind_worker_issuer(&pool, worker, issuer)
             .await
             .unwrap();
@@ -572,6 +550,92 @@ async fn holding_and_rearming_never_extend_a_worker_key_past_its_issuer() {
         assert!(claim(&pool, queued.dispatch_id, &pod).await.unwrap().is_some());
         rearm_held_key(&pool, queued.dispatch_id).await.unwrap();
         assert!(!outlives().await, "a re-armed key stops at the issuer's expiry");
+    })
+    .await;
+}
+
+async fn bound_worker_key(pool: &PgPool, user: Uuid, machine_key: &str, dispatcher: Uuid) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO auth_keys (user_id, key_hash, kind, session_id, expires_at, \
+         worker_dispatcher_id) \
+         VALUES ($1, $2, 'ephemeral', 'sess-1', now() + interval '31 minutes', $3) RETURNING id",
+    )
+    .bind(user)
+    .bind(cctui_server_kernel::auth::sha256_hex(machine_key))
+    .bind(dispatcher)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn expiry(pool: &PgPool, machine_key: &str) -> chrono::DateTime<chrono::Utc> {
+    sqlx::query_scalar("SELECT expires_at FROM auth_keys WHERE key_hash = $1")
+        .bind(cctui_server_kernel::auth::sha256_hex(machine_key))
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_hold_extends_only_a_worker_key_bound_to_the_holding_dispatcher() {
+    with_isolated_database("dispatch_identity_hold_bound_only", |pool| async move {
+        provisioned(&pool).await;
+        let user = Uuid::new_v4();
+        sqlx::query("INSERT INTO users (id, name, key_hash) VALUES ($1, 'hold-owner', 'h')")
+            .bind(user)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (holder, other) = (
+            seed_expiring_dispatcher(&pool, user, "30 days").await,
+            seed_expiring_dispatcher(&pool, user, "30 days").await,
+        );
+        let mut unbound = request(Uuid::new_v4());
+        unbound.machine_key = "cctui_m_unbound".to_owned();
+        register_by(&pool, &unbound, holder, user).await;
+        worker_key(&pool, user, &unbound.machine_key).await;
+        let before = expiry(&pool, &unbound.machine_key).await;
+        assert!(!hold_queued(&pool, unbound.dispatch_id, holder).await.unwrap());
+        assert_eq!(expiry(&pool, &unbound.machine_key).await, before, "an unbound key is kept");
+
+        let mut elsewhere = request(Uuid::new_v4());
+        elsewhere.machine_key = "cctui_m_elsewhere".to_owned();
+        register_by(&pool, &elsewhere, holder, user).await;
+        bound_worker_key(&pool, user, &elsewhere.machine_key, other).await;
+        assert!(!hold_queued(&pool, elsewhere.dispatch_id, holder).await.unwrap());
+
+        let mut own = request(Uuid::new_v4());
+        own.machine_key = "cctui_m_own".to_owned();
+        register_by(&pool, &own, holder, user).await;
+        bound_worker_key(&pool, user, &own.machine_key, holder).await;
+        assert!(hold_queued(&pool, own.dispatch_id, holder).await.unwrap());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_env_is_never_served_to_a_non_worker_key() {
+    with_isolated_database("dispatch_identity_env_non_worker", |pool| async move {
+        provisioned(&pool).await;
+        let user = Uuid::new_v4();
+        sqlx::query("INSERT INTO users (id, name, key_hash) VALUES ($1, 'env-user', 'h')")
+            .bind(user)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let req = request(Uuid::new_v4());
+        register_by(&pool, &req, Uuid::new_v4(), user).await;
+        sqlx::query(
+            "INSERT INTO auth_keys (user_id, key_hash, kind, expires_at) \
+             VALUES ($1, $2, 'user', now() + interval '1 hour')",
+        )
+        .bind(user)
+        .bind(cctui_server_kernel::auth::sha256_hex(&req.machine_key))
+        .execute(&pool)
+        .await
+        .unwrap();
+        claim(&pool, req.dispatch_id, &pod("cctui-worker-0123456789ab-x7k2p")).await.unwrap();
+        assert_eq!(take_env(&pool, req.dispatch_id, &req.machine_key).await.unwrap(), None);
     })
     .await;
 }

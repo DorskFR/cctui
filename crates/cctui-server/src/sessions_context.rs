@@ -440,13 +440,14 @@ impl SessionsDispatch for AppState {
         )
         .await
     }
-    async fn execute_dispatch(
+    async fn execute_preset_dispatch(
         &self,
         ctx: &AuthContext,
+        writer_key_id: Option<Uuid>,
         req: DispatchRequest,
     ) -> DispatchResult<Forwarded> {
-        let server = cctui_server_dispatch::dispatch::Credential::Server;
-        cctui_server_dispatch::dispatch::execute_dispatch(self, ctx, server, req).await
+        let preset = cctui_server_dispatch::dispatch::Credential::Preset { writer_key_id };
+        cctui_server_dispatch::dispatch::execute_dispatch(self, ctx, preset, req).await
     }
     fn dispatch_archive_clamp(&self, data: &mut Value) {
         cctui_server_dispatch::dispatch_archive::clamp(data);

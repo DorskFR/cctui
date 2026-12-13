@@ -343,6 +343,17 @@ pub async fn create(
     user_id: Uuid,
     preset: &ValidPreset,
 ) -> Result<LaunchPreset, WriteError> {
+    create_written(pool, user_id, preset, None).await
+}
+
+/// [`create`], recording `writer`, the key saving it, when it is one of the
+/// owner's keys.
+pub async fn create_written(
+    pool: &PgPool,
+    user_id: Uuid,
+    preset: &ValidPreset,
+    writer: Option<Uuid>,
+) -> Result<LaunchPreset, WriteError> {
     check_refs(pool, user_id, None, preset).await?;
     let env = sealed_env(&preset.env, None, &[])?.unwrap_or_default();
     let (prompt, prompt_seal) = sealed_prompt(&preset.prompt, None)?;
@@ -353,9 +364,10 @@ pub async fn create(
            permission_mode, dispatcher_id, profile, external_sources, fresh_secs, on_stale, \
            max_batch, cron, then_preset_id, notify_url, next_fire_at, timezone, enabled, \
            overlap, account_id, pool_id, no_account, env_keys, sealed_env, sealed_prompt, \
-           template) \
+           template, writer_key_id) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, \
-           $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28) \
+           $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, \
+           (SELECT id FROM auth_keys WHERE id = $29 AND user_id = $1)) \
          RETURNING ",
         columns!()
     ))
@@ -387,6 +399,7 @@ pub async fn create(
     .bind(env.sealed.as_deref())
     .bind(prompt_seal.as_deref())
     .bind(&template)
+    .bind(writer)
     .fetch_one(pool)
     .await?;
     Ok(row.into())
@@ -408,6 +421,17 @@ pub async fn update(
     owner: Option<Uuid>,
     id: Uuid,
     preset: &ValidPreset,
+) -> Result<Option<LaunchPreset>, WriteError> {
+    update_written(pool, owner, id, preset, None).await
+}
+
+/// [`update`], recording `writer` as [`create_written`] does.
+pub async fn update_written(
+    pool: &PgPool,
+    owner: Option<Uuid>,
+    id: Uuid,
+    preset: &ValidPreset,
+    writer: Option<Uuid>,
 ) -> Result<Option<LaunchPreset>, WriteError> {
     let Some(stored): Option<Stored> = sqlx::query_as(
         "SELECT user_id, sealed_env, env_keys, prompt, sealed_prompt FROM presets \
@@ -446,6 +470,7 @@ pub async fn update(
            template = CASE WHEN $30::jsonb IS NULL THEN template \
                            ELSE jsonb_set($30::jsonb, '{attachment_names}', \
                                 COALESCE(template -> 'attachment_names', '[]'::jsonb)) END, \
+           writer_key_id = (SELECT k.id FROM auth_keys k WHERE k.id = $31 AND k.user_id = $2), \
            updated_at = now() \
          WHERE id = $1 AND user_id = $2 \
          RETURNING ",
@@ -481,6 +506,7 @@ pub async fn update(
     .bind(env_sealed.as_deref())
     .bind(prompt_seal.as_deref())
     .bind(template.as_ref())
+    .bind(writer)
     .fetch_optional(pool)
     .await?;
     Ok(row.map(Into::into))

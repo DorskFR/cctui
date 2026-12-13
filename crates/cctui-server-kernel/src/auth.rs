@@ -986,9 +986,10 @@ impl AuthConfig {
             dispatcher: bool,
             expires_in: Option<f64>,
             expires_at: Option<chrono::DateTime<chrono::Utc>>,
+            issuer_key_id: Option<Uuid>,
         }
         let row = sqlx::query_as::<_, KeyRow>(concat!(
-            "SELECT k.id, k.user_id, k.machine_id, \
+            "SELECT k.id, k.user_id, k.machine_id, k.issuer_key_id, \
              CASE WHEN k.kind = 'ephemeral' THEN k.session_id END AS bound, \
              k.kind, k.label, k.dispatcher_id IS NOT NULL AS dispatcher, \
              EXTRACT(EPOCH FROM k.expires_at - now())::float8 AS expires_in, k.expires_at \
@@ -1010,12 +1011,17 @@ impl AuthConfig {
             dispatcher,
             expires_in,
             expires_at,
+            issuer_key_id,
         }) = row
         else {
             return Ok(None);
         };
         let kind = KeyKind::classify(&kind, label.as_deref(), machine_id.is_some(), dispatcher);
         let mut scopes = credential_ceiling(&kind, self.effective_scopes(key_id, user_id).await?);
+        if let Some(issuer) = issuer_key_id {
+            let issuer = crate::store::acls::key_grant(&self.pool, issuer).await?;
+            scopes.retain(|scope| issuer.contains(scope));
+        }
         if bound.is_some() {
             scopes = worker_key_scopes(&scopes);
         }
@@ -1149,7 +1155,9 @@ macro_rules! live_key_sql {
                  AND (dk.revoked_at IS NOT NULL OR dk.expires_at <= now())))) \
          AND (k.issuer_key_id IS NULL OR EXISTS ( \
              SELECT 1 FROM auth_keys ik WHERE ik.id = k.issuer_key_id \
-             AND ik.revoked_at IS NULL AND (ik.expires_at IS NULL OR ik.expires_at > now())))"
+             AND ik.revoked_at IS NULL AND (ik.expires_at IS NULL OR ik.expires_at > now()))) \
+         AND (k.kind = 'ephemeral' OR k.machine_id IS NULL OR NOT EXISTS ( \
+             SELECT 1 FROM machines dm WHERE dm.id = k.machine_id AND dm.kind = 'dispatch'))"
     };
 }
 

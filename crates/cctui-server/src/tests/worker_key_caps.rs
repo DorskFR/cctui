@@ -573,3 +573,296 @@ async fn rearming_never_revives_an_expired_worker_key() {
     })
     .await;
 }
+
+struct PresetOwner {
+    state: crate::state::AppState,
+    owner: cctui_server_sessions::presets::test_support::Owner,
+}
+
+impl PresetOwner {
+    async fn new(name: &str) -> Option<Self> {
+        let pool = pool(name).await?;
+        let owner = cctui_server_sessions::presets::test_support::seed_owner(&pool, name).await;
+        let mut conn = pool.acquire().await.unwrap();
+        let all = [Scope::Read, Scope::Spawn, Scope::Dispatch];
+        cctui_server_kernel::store::acls::set_user_ceiling(&mut conn, owner.user, &all)
+            .await
+            .unwrap();
+        drop(conn);
+        Some(Self { state: crate::state::AppState::for_test(pool), owner })
+    }
+
+    fn ctx(&self, scopes: &[Scope]) -> cctui_server_kernel::auth::AuthContext {
+        cctui_server_kernel::auth::AuthContext {
+            user_id: self.owner.user,
+            key_id: Uuid::new_v4(),
+            machine_id: None,
+            scopes: scopes.iter().copied().collect(),
+            expires_at: None,
+        }
+    }
+
+    fn container(&self) -> cctui_proto::api::presets::LaunchPresetRequest {
+        cctui_proto::api::presets::LaunchPresetRequest {
+            name: format!("container-{}", Uuid::new_v4()),
+            prompt: "triage the feed".into(),
+            dispatcher_id: Some(self.owner.dispatcher),
+            profile: Some("default".into()),
+            ..Default::default()
+        }
+    }
+
+    fn machine(&self) -> cctui_proto::api::presets::LaunchPresetRequest {
+        cctui_proto::api::presets::LaunchPresetRequest {
+            name: format!("machine-{}", Uuid::new_v4()),
+            prompt: "triage the feed".into(),
+            machine_id: Some(self.owner.machine),
+            ..Default::default()
+        }
+    }
+
+    async fn create(
+        &self,
+        scopes: &[Scope],
+        req: cctui_proto::api::presets::LaunchPresetRequest,
+    ) -> Result<Uuid, axum::http::StatusCode> {
+        use axum::extract::State;
+        use axum::{Extension, Json};
+        cctui_server_sessions::routes::presets::create(
+            State(self.state.clone()),
+            Extension(self.ctx(scopes)),
+            Json(req),
+        )
+        .await
+        .map(|(_, Json(p))| p.id)
+        .map_err(|e| e.status())
+    }
+}
+
+#[tokio::test]
+async fn a_spawn_only_key_cannot_create_a_dispatcher_preset() {
+    let Some(p) = PresetOwner::new("spawn_only_cannot_create_dispatcher_preset").await else {
+        return;
+    };
+    assert_eq!(
+        p.create(&[Scope::Spawn], p.container()).await,
+        Err(axum::http::StatusCode::FORBIDDEN)
+    );
+    assert!(p.create(&[Scope::Spawn], p.machine()).await.is_ok(), "a machine preset needs spawn");
+    assert!(p.create(&[Scope::Spawn, Scope::Dispatch], p.container()).await.is_ok());
+}
+
+#[tokio::test]
+async fn a_spawn_only_key_cannot_retarget_a_preset_at_a_dispatcher() {
+    use axum::extract::{Path, State};
+    use axum::{Extension, Json};
+    let Some(p) = PresetOwner::new("spawn_only_cannot_retarget_preset").await else { return };
+    let id = p.create(&[Scope::Spawn], p.machine()).await.unwrap();
+    let retargeted = cctui_server_sessions::routes::presets::update(
+        State(p.state.clone()),
+        Extension(p.ctx(&[Scope::Spawn])),
+        Path(id),
+        Json(p.container()),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|e| e.status());
+    assert_eq!(retargeted, Err(axum::http::StatusCode::FORBIDDEN));
+}
+
+#[tokio::test]
+async fn a_spawn_only_key_cannot_run_a_dispatcher_preset() {
+    use axum::Extension;
+    use axum::extract::{Path, State};
+    let Some(p) = PresetOwner::new("spawn_only_cannot_run_dispatcher_preset").await else {
+        return;
+    };
+    let id = p.create(&[Scope::Spawn, Scope::Dispatch], p.container()).await.unwrap();
+    let ran = cctui_server_sessions::routes::presets::run(
+        State(p.state.clone()),
+        Extension(p.ctx(&[Scope::Spawn])),
+        Path(id),
+        axum::http::HeaderMap::new(),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|e| e.status());
+    assert_eq!(ran, Err(axum::http::StatusCode::FORBIDDEN));
+}
+
+#[tokio::test]
+async fn a_non_worker_key_on_a_dispatch_machine_never_authenticates() {
+    let name = "a_non_worker_key_on_a_dispatch_machine_never_authenticates";
+    cctui_server_kernel::test_support::with_isolated_database(name, |pool| async move {
+        cctui_server_kernel::schema::core::bootstrap(&pool).await.unwrap();
+        let (uid, _) = legacy_dispatch_machine(&pool).await;
+        let machine: Uuid =
+            sqlx::query_scalar("SELECT id FROM machines WHERE user_id = $1 AND kind = 'dispatch'")
+                .bind(uid)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let token = format!("cctui_m_{}", mint_secret());
+        let hash = sha256_hex(&token);
+        let mut key = new_key(uid, &hash);
+        key.kind = "machine";
+        key.machine_id = Some(machine);
+        register_key(&pool, key, Grant::fixture([Scope::Read], None)).await.unwrap();
+        assert!(AuthConfig::new(vec![], pool.clone()).validate(&token).await.is_none());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_worker_key_loses_a_scope_its_issuer_loses() {
+    let Some(d) = Dispatching::new("a_worker_key_loses_a_scope_its_issuer_loses").await else {
+        return;
+    };
+    assert_eq!(d.dispatch().await.0, axum::http::StatusCode::ACCEPTED);
+    let worker = d.last_worker_key();
+    sqlx::query("DELETE FROM key_acls WHERE key_id = $1 AND scope = 'read'")
+        .bind(d.key_id)
+        .execute(&d.pool)
+        .await
+        .unwrap();
+    let ctx = AuthConfig::new(vec![], d.pool.clone()).validate(&worker).await;
+    let scopes = ctx.map(|c| c.scopes).unwrap_or_default();
+    assert!(!scopes.contains(&Scope::Read), "the issuer no longer holds read: {scopes:?}");
+}
+
+async fn revoked(pool: &sqlx::PgPool, token: &str) -> bool {
+    sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM auth_keys WHERE key_hash = $1")
+        .bind(sha256_hex(token))
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn revoking_an_issuer_by_any_path_revokes_its_worker_rows() {
+    let Some(d) = Dispatching::new("revoking_an_issuer_revokes_its_worker_rows").await else {
+        return;
+    };
+    assert_eq!(d.dispatch().await.0, axum::http::StatusCode::ACCEPTED);
+    let worker = d.last_worker_key();
+    sqlx::query("UPDATE auth_keys SET revoked_at = now() WHERE id = $1")
+        .bind(d.key_id)
+        .execute(&d.pool)
+        .await
+        .unwrap();
+    assert!(revoked(&d.pool, &worker).await, "the worker row is revoked with its issuer");
+}
+
+#[tokio::test]
+async fn ending_a_dispatcher_by_any_path_revokes_its_worker_rows() {
+    let name = "ending_a_dispatcher_by_any_path_revokes_its_worker_rows";
+    cctui_server_kernel::test_support::with_isolated_database(name, |pool| async move {
+        cctui_server_kernel::schema::core::bootstrap(&pool).await.unwrap();
+        for end in [
+            "UPDATE dispatchers SET deleted_at = now() WHERE id = $1",
+            "UPDATE dispatchers SET revoked_at = now() WHERE id = $1",
+            "UPDATE auth_keys SET revoked_at = now() WHERE dispatcher_id = $1",
+            "DELETE FROM auth_keys WHERE dispatcher_id = $1",
+        ] {
+            let w = Worker::new(pool.clone()).await;
+            sqlx::query(end).bind(w.dispatcher).execute(&pool).await.unwrap();
+            assert!(revoked(&pool, &w.bound).await, "{end}");
+            assert!(!revoked(&pool, &w.unbound).await, "{end}: an unbound worker is kept");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn core_migration_23_binds_held_workers_to_their_registering_dispatcher() {
+    let name = "core_migration_23_binds_held_workers";
+    cctui_server_kernel::test_support::with_isolated_database(name, |pool| async move {
+        cctui_server_kernel::schema::core::bootstrap(&pool).await.unwrap();
+        let migration = cctui_server_kernel::schema::core::MIGRATIONS
+            .iter()
+            .find(|m| m.version == 23)
+            .expect("core migration 23 binds worker keys");
+        let uid = seed_user(&pool).await;
+        let token = format!("cctui_m_{}", mint_secret());
+        let hash = sha256_hex(&token);
+        let mut key = new_key(uid, &hash);
+        key.kind = "ephemeral";
+        key.session_id = Some("backfill");
+        let worker = register_key(&pool, key, Grant::fixture([Scope::Read], None)).await.unwrap();
+        let dispatcher = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO dispatch_identities (dispatch_id, dispatcher_id, user_id, session_id, \
+             namespace, job_name, machine_key_hash, expires_at) \
+             VALUES (gen_random_uuid(), $1, $2, 'backfill', 'ns', 'job', $3, \
+                     now() + interval '1 day')",
+        )
+        .bind(dispatcher)
+        .bind(uid)
+        .bind(&hash)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::raw_sql(migration.sql).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        let bound: Option<Uuid> =
+            sqlx::query_scalar("SELECT worker_dispatcher_id FROM auth_keys WHERE id = $1")
+                .bind(worker)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(bound, Some(dispatcher));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_dispatcher_registers_only_its_own_worker_keys() {
+    use axum::Json;
+    use axum::extract::State;
+    let name = "a_dispatcher_registers_only_its_own_worker_keys";
+    let Some(pool) = pool(name).await else { return };
+    cctui_server_kernel::crypto::install_vault_key(vec![7u8; 32]);
+    let state = crate::state::AppState::for_test(pool.clone());
+    let owner = seed_user(&pool).await;
+    let dispatcher = Uuid::new_v4();
+    let dispatcher_token = format!("cctui_m_{}", mint_secret());
+    let dispatcher_hash = sha256_hex(&dispatcher_token);
+    sqlx::query(
+        "INSERT INTO dispatchers (id, user_id, name, kind, key_hash) \
+         VALUES ($1, $2, $3, 'kubernetes', $4)",
+    )
+    .bind(dispatcher)
+    .bind(owner)
+    .bind(format!("register-own-{dispatcher}"))
+    .bind(&dispatcher_hash)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut key = new_key(owner, &dispatcher_hash);
+    key.kind = "dispatcher";
+    key.dispatcher_id = Some(dispatcher);
+    register_key(&pool, key, Grant::fixture([Scope::Dispatch], None)).await.unwrap();
+
+    let user_token = cctui_server_kernel::auth::user_token(&mint_secret());
+    let user_hash = sha256_hex(&user_token);
+    register_key(&pool, new_key(owner, &user_hash), Grant::fixture([Scope::Read], None))
+        .await
+        .unwrap();
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::AUTHORIZATION,
+        format!("Bearer {dispatcher_token}").parse().unwrap(),
+    );
+    let req = cctui_proto::dispatch_identity::RegisterRequest {
+        dispatch_id: Uuid::new_v4(),
+        session_id: "register-own".into(),
+        namespace: "cctui".into(),
+        job_name: "cctui-worker-0123456789ab".into(),
+        machine_key: user_token,
+        env: std::collections::BTreeMap::new(),
+    };
+    let registered =
+        cctui_server_dispatch::dispatch_identity::register(State(state), headers, Json(req)).await;
+    assert!(registered.is_err(), "a user key is not this dispatcher's worker key");
+}

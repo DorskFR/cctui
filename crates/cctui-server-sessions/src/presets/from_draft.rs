@@ -158,7 +158,7 @@ pub async fn repeat<S: SessionsContext>(
     let card_labels = crate::spawn_labels::draft_label_ids(state.pool(), draft_id).await;
     let req = request_of(&draft, machine, account, card_labels, body);
     let valid = super::validate(&req).map_err(|e| AppError::new(StatusCode::BAD_REQUEST, e))?;
-    let created = super::store::create(state.pool(), owner, &valid)
+    let created = super::store::create_written(state.pool(), owner, &valid, Some(ctx.key_id))
         .await
         .map_err(crate::routes::presets::write_error)?;
     let from = super::store::FromDraft {

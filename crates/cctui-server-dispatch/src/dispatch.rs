@@ -7,7 +7,7 @@ use axum::http::StatusCode;
 use cctui_proto::api::{ApiError, DispatchRequest, DispatchResponse};
 use cctui_server_kernel::accounts_types::{AccountResolutionContext, MintContext};
 use cctui_server_kernel::auth::{AuthContext, Scope, machine_token, mint_secret, sha256_hex};
-use cctui_server_kernel::key_authority::LockedCaller;
+use cctui_server_kernel::key_authority::{DispatchIssuer, ServerIssuer};
 use tracing::Instrument;
 
 /// What a dispatch notice reports; the host routes each event its own way.
@@ -155,6 +155,67 @@ pub enum Credential<'a> {
     Presented(&'a str),
     /// The server acting on a user's behalf from that user's current ceiling.
     Server,
+    /// A preset's run, within the key that last wrote the preset: `None` when
+    /// no writer was recorded.
+    Preset { writer_key_id: Option<uuid::Uuid> },
+}
+
+/// Whether a preset still runs once the key that last saved it has ended.
+///
+/// Also decides presets with no recorded writer. Such a run dispatches within
+/// the writer's recorded grant and the owner's ceiling, with worker keys bound
+/// to no writer. `false` refuses those runs until a live key saves the preset.
+#[must_use]
+pub const fn preset_runs_after_its_writer_key_ends() -> bool {
+    true
+}
+
+fn refused(status: StatusCode, error: &str) -> (StatusCode, Json<ApiError>) {
+    (status, Json(ApiError { error: error.into() }))
+}
+
+/// A preset run's issuer: its writer key as it stands now, else (when
+/// [`preset_runs_after_its_writer_key_ends`]) the owner within that key's grant.
+async fn preset_issuer(
+    tx: &mut sqlx::PgConnection,
+    acting: &AuthContext,
+    writer_key_id: Option<uuid::Uuid>,
+) -> DispatchResult<(DispatchIssuer, Option<uuid::Uuid>)> {
+    let writer: Option<String> = match writer_key_id {
+        Some(id) => {
+            sqlx::query_scalar("SELECT key_hash FROM auth_keys WHERE id = $1 AND user_id = $2")
+                .bind(id)
+                .bind(acting.user_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| mint_failed(&e))?
+        }
+        None => None,
+    };
+    if let (Some(id), Some(hash)) = (writer_key_id, writer.as_deref()) {
+        let locked =
+            cctui_server_kernel::key_authority::lock_caller(tx, acting, hash, acting.user_id)
+                .await
+                .map_err(|e| mint_failed(&e))?;
+        if let Some(writer) = locked {
+            return Ok((DispatchIssuer::Caller(writer), Some(id)));
+        }
+    }
+    if !preset_runs_after_its_writer_key_ends() {
+        return Err(refused(
+            StatusCode::FORBIDDEN,
+            "the key that saved this preset no longer works; save it again to run it",
+        ));
+    }
+    let mut within = acting.clone();
+    if let (Some(id), Some(_)) = (writer_key_id, writer) {
+        let grant = cctui_server_kernel::store::acls::key_grant(&mut *tx, id)
+            .await
+            .map_err(|e| mint_failed(&e))?;
+        within.scopes.retain(|scope| grant.contains(scope));
+    }
+    let server = ServerIssuer::lock(tx, &within).await.map_err(|e| mint_failed(&e))?;
+    Ok((DispatchIssuer::Server(server), None))
 }
 
 struct WorkerKey<'a> {
@@ -178,7 +239,7 @@ async fn standing_issuer(
     tx: &mut sqlx::PgConnection,
     issuer: &AuthContext,
     credential: Credential<'_>,
-) -> DispatchResult<(LockedCaller, Option<uuid::Uuid>)> {
+) -> DispatchResult<(DispatchIssuer, Option<uuid::Uuid>)> {
     let (issuer, key_id) = match credential {
         Credential::Presented(hash) => {
             let standing =
@@ -197,11 +258,13 @@ async fn standing_issuer(
                     .fetch_optional(&mut *tx)
                     .await
                     .map_err(|e| mint_failed(&e))?;
-            (standing, key_id)
+            (DispatchIssuer::Caller(standing), key_id)
         }
         Credential::Server => {
-            (LockedCaller::server(tx, issuer).await.map_err(|e| mint_failed(&e))?, None)
+            let server = ServerIssuer::lock(tx, issuer).await.map_err(|e| mint_failed(&e))?;
+            (DispatchIssuer::Server(server), None)
         }
+        Credential::Preset { writer_key_id } => preset_issuer(tx, issuer, writer_key_id).await?,
     };
     if !issuer.has(Scope::Dispatch) {
         return Err((

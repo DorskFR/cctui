@@ -357,10 +357,12 @@ pub trait SessionsDispatch: Send + Sync + 'static {
         machine: Uuid,
         owner: Uuid,
     ) -> impl Future<Output = Result<(), sqlx::Error>> + Send;
-    /// `dispatch::execute_dispatch` by the server, acting for `ctx.user_id`.
-    fn execute_dispatch(
+    /// `dispatch::execute_dispatch` for a preset run of `ctx.user_id`, within the
+    /// key that last wrote the preset.
+    fn execute_preset_dispatch(
         &self,
         ctx: &AuthContext,
+        writer_key_id: Option<Uuid>,
         req: DispatchRequest,
     ) -> impl Future<Output = DispatchResult<Forwarded>> + Send;
     /// `dispatch_archive::clamp`.

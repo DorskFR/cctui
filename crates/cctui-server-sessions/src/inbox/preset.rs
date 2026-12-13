@@ -42,6 +42,7 @@ pub struct Preset {
     pub sealed_env: Option<String>,
     pub sealed_prompt: Option<String>,
     pub template: sqlx::types::Json<cctui_proto::api::presets::SpawnTemplate>,
+    pub writer_key_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
@@ -203,7 +204,8 @@ const FROM_SESSION_SQL: &str = concat!(
                 NULL::text AS profile, 0 AS fresh_secs, \
                 'followup' AS on_stale, NULL::text AS notify_url, \
                 m.id IS NOT NULL AS machine_live, NULL::text AS dispatcher_name, \
-                NULL::text AS sealed_env, NULL::text AS sealed_prompt, '{}'::jsonb AS template, ",
+                NULL::text AS sealed_env, NULL::text AS sealed_prompt, '{}'::jsonb AS template, \
+                NULL::uuid AS writer_key_id, ",
     crate::followup::launched_model_sql!(),
     " AS launched_model \
      FROM sessions s \
@@ -256,7 +258,7 @@ pub async fn load(pool: &PgPool, preset_id: Uuid) -> sqlx::Result<Option<Preset>
                 p.model, p.permission_mode, a.name AS account_name, ap.name AS pool_name, \
                 p.no_account, p.profile, p.fresh_secs, p.on_stale, p.notify_url, \
                 m.id IS NOT NULL AS machine_live, d.name AS dispatcher_name, p.sealed_env, \
-                p.sealed_prompt, p.template \
+                p.sealed_prompt, p.template, p.writer_key_id \
          FROM presets p \
          LEFT JOIN accounts a ON a.id = p.account_id \
          LEFT JOIN account_pools ap ON ap.id = p.pool_id \
@@ -743,7 +745,7 @@ async fn dispatch<S: SessionsContext>(
         Err(reason) => return Outcome::Dead(reason.to_owned()),
     };
     let req = dispatch_request(preset, dispatcher, batch_id, &instruction(preset, &text), &env);
-    match state.execute_dispatch(&ctx, req).await {
+    match state.execute_preset_dispatch(&ctx, preset.writer_key_id, req).await {
         Ok((_, Json(done))) => {
             Outcome::Delivered { session_id: done.session_id, delivered_as: "dispatch" }
         }
