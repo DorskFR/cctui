@@ -133,7 +133,7 @@ impl Grant {
     /// A dispatched worker's session-bound key.
     #[must_use]
     pub fn ephemeral_dispatch(
-        dispatcher: &LockedCaller,
+        dispatcher: &DispatchIssuer,
         ceiling: &BTreeSet<Scope>,
         deadline: DateTime<Utc>,
     ) -> Self {
@@ -197,19 +197,18 @@ impl Enrollee {
 pub struct Provisioner(());
 
 impl Provisioner {
-    /// Check `caller`, presented as `credential_hash`, against its own
-    /// `ceiling`. Run it on a caller already narrowed and locked by
-    /// [`lock_caller`] when a key is about to be written.
+    /// Check the credential `caller` presented against its own `ceiling`, on a
+    /// caller narrowed and locked by [`lock_caller`] when a key is about to be
+    /// written.
     pub async fn verify(
         conn: &mut sqlx::PgConnection,
         caller: &LockedCaller,
-        credential_hash: &str,
         ceiling: &BTreeSet<Scope>,
     ) -> Result<Option<Self>, sqlx::Error> {
         if !Self::holds_ceiling(caller, ceiling) {
             return Ok(None);
         }
-        let sign_in = Self::is_sign_in(conn, caller, credential_hash).await?;
+        let sign_in = Self::is_sign_in(conn, caller, &caller.hash).await?;
         Ok(sign_in.then_some(Self(())))
     }
 
@@ -280,22 +279,37 @@ pub struct ManagedKey {
 /// A caller re-read and locked inside the current transaction: the only issuer
 /// a `Grant` accepts. Only the kernel's locking functions build one.
 #[derive(Debug, Clone)]
-pub struct LockedCaller(AuthContext);
+pub struct LockedCaller {
+    ctx: AuthContext,
+    hash: String,
+}
 
 impl std::ops::Deref for LockedCaller {
     type Target = AuthContext;
 
     fn deref(&self) -> &AuthContext {
-        &self.0
+        &self.ctx
     }
 }
 
 impl LockedCaller {
-    /// The server acting for `acting`'s user, with no credential of its own:
-    /// `acting`'s scopes within that user's current ceiling, its row locked
-    /// until `conn`'s transaction ends.
-    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "LockedCaller::server", user_id = %acting.user_id))]
-    pub async fn server(
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub const fn fixture(ctx: AuthContext) -> Self {
+        Self { ctx, hash: String::new() }
+    }
+}
+
+/// The server dispatching for a user with no credential of its own (inbox
+/// presets). Only [`Grant::ephemeral_dispatch`] accepts it.
+#[derive(Debug, Clone)]
+pub struct ServerIssuer(AuthContext);
+
+impl ServerIssuer {
+    /// `acting`'s scopes within its user's current ceiling, that user's row
+    /// locked until `conn`'s transaction ends.
+    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "ServerIssuer::lock", user_id = %acting.user_id))]
+    pub async fn lock(
         conn: &mut sqlx::PgConnection,
         acting: &AuthContext,
     ) -> Result<Self, sqlx::Error> {
@@ -309,16 +323,28 @@ impl LockedCaller {
             ..acting.clone()
         }))
     }
+}
 
-    #[cfg(any(test, feature = "test-support"))]
-    #[must_use]
-    pub const fn fixture(ctx: AuthContext) -> Self {
-        Self(ctx)
+/// Who mints a dispatched worker's key.
+#[derive(Debug, Clone)]
+pub enum DispatchIssuer {
+    Caller(LockedCaller),
+    Server(ServerIssuer),
+}
+
+impl std::ops::Deref for DispatchIssuer {
+    type Target = AuthContext;
+
+    fn deref(&self) -> &AuthContext {
+        match self {
+            Self::Caller(caller) => &caller.ctx,
+            Self::Server(ServerIssuer(ctx)) => ctx,
+        }
     }
 }
 
-/// The key that approved a device login, with its hash; `None` once it or its
-/// owner no longer authenticates.
+/// The key that approved a device login; `None` once it or its owner no longer
+/// authenticates.
 ///
 /// Share-locked after its owner's row until `conn`'s transaction ends, it holds
 /// what it `authorized` that it still holds.
@@ -328,7 +354,7 @@ pub async fn lock_approver(
     user_id: Uuid,
     key_id: Uuid,
     authorized: &BTreeSet<Scope>,
-) -> Result<Option<(LockedCaller, String)>, sqlx::Error> {
+) -> Result<Option<LockedCaller>, sqlx::Error> {
     let owner_live: Option<bool> = sqlx::query_scalar(
         "SELECT revoked_at IS NULL AND disabled_at IS NULL FROM users WHERE id = $1 FOR SHARE",
     )
@@ -348,14 +374,14 @@ pub async fn lock_approver(
     .await?;
     let Some((key_hash, machine_id, expires_at)) = live else { return Ok(None) };
     let held = crate::store::acls::key_grant(&mut *conn, key_id).await?;
-    let approver = LockedCaller(AuthContext {
+    let ctx = AuthContext {
         user_id,
         key_id,
         machine_id,
         scopes: authorized.intersection(&held).copied().collect(),
         expires_at,
-    });
-    Ok(Some((approver, key_hash)))
+    };
+    Ok(Some(LockedCaller { ctx, hash: key_hash }))
 }
 
 #[derive(Debug, Clone)]
@@ -484,8 +510,9 @@ async fn lock_rows(
     let standing = if !caller_user_live {
         None
     } else if let Some(id) = caller_key {
+        let presented = caller.key_id == id || caller.key_id.is_nil();
         match rows.iter().find(|r| r.id == id) {
-            Some(row) if row.live && row.user_id == caller.user_id => {
+            Some(row) if presented && row.live && row.user_id == caller.user_id => {
                 let grant = crate::store::acls::key_grant(&mut *conn, id).await?;
                 let ceiling = crate::store::acls::user_ceiling(&mut *conn, caller.user_id).await?;
                 let scopes = grant.intersection(&ceiling).copied().collect();
@@ -496,12 +523,14 @@ async fn lock_rows(
     } else {
         legacy_standing(conn, caller.user_id, credential_hash).await?
     };
-    let caller = standing.map(|standing| {
-        LockedCaller(AuthContext {
+    let caller = standing.map(|standing| LockedCaller {
+        ctx: AuthContext {
+            key_id: caller_key.unwrap_or(caller.key_id),
             scopes: caller.scopes.intersection(&standing.scopes).copied().collect(),
             expires_at: earliest(caller.expires_at, standing.expires_at),
             ..caller.clone()
-        })
+        },
+        hash: credential_hash.to_owned(),
     });
     Ok((caller, rows))
 }
@@ -616,7 +645,7 @@ pub async fn set_machine_hash(
 /// row: `user_tokens`, `machines` and `users.key_hash`. Returns how many rows
 /// stopped being usable.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "retire_legacy_hash"))]
-pub async fn retire_legacy_hash(
+pub(crate) async fn retire_legacy_hash(
     conn: &mut sqlx::PgConnection,
     hash: &str,
 ) -> Result<u64, sqlx::Error> {
@@ -858,6 +887,33 @@ pub async fn retire_hash(
     .await
     .inspect_err(logged("dispatchers"))?;
     Ok(Retired { rows: rows + dispatchers.len() as u64, dispatchers: owners, issued_workers })
+}
+
+/// Whether `user_id` holds an environment admin token: that account and its
+/// key are configured on the server, not retired through the API.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "is_env_admin_user", user_id = %user_id))]
+pub async fn is_env_admin_user(
+    exec: impl PgExecutor<'_>,
+    user_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM auth_keys WHERE user_id = $1 AND kind = $2)")
+        .bind(user_id)
+        .bind(ENV_ADMIN_KIND)
+        .fetch_one(exec)
+        .await
+}
+
+/// Whether `key_id` is an environment admin token's row.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "is_env_admin_key", key_id = %key_id))]
+pub async fn is_env_admin_key(
+    exec: impl PgExecutor<'_>,
+    key_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM auth_keys WHERE id = $1 AND kind = $2)")
+        .bind(key_id)
+        .bind(ENV_ADMIN_KIND)
+        .fetch_one(exec)
+        .await
 }
 
 /// Whether any of `key_ids` issued a worker key that is otherwise still live:

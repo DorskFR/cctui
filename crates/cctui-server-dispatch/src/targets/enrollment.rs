@@ -135,7 +135,7 @@ pub(crate) async fn enrollment_grant(
         if !caller.has(Scope::Enroll) {
             return Err(AppError::new(StatusCode::FORBIDDEN, "the enroll scope is required"));
         }
-        let provisioner = Provisioner::verify(tx, &caller, enroller.credential, &ceiling)
+        let provisioner = Provisioner::verify(tx, &caller, &ceiling)
             .await?
             .ok_or_else(|| AppError::new(StatusCode::FORBIDDEN, NOT_A_PROVISIONER))?;
         return Ok(Grant::provisioned(&provisioner, &ceiling, kind));

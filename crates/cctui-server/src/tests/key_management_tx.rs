@@ -1116,6 +1116,11 @@ async fn only_a_provisioning_sign_in_rotates_a_primary_key() {
     let (code, out) =
         call(db.state.clone(), brief.token.clone(), Method::POST, uri.clone(), None).await;
     assert_eq!(code, StatusCode::FORBIDDEN, "a 1-day key minted a permanent primary: {out}");
+    for refused in non_provisioners(&db.pool, admin).await {
+        let (code, out) =
+            call(db.state.clone(), refused.token, Method::POST, uri.clone(), None).await;
+        assert_eq!(code, StatusCode::FORBIDDEN, "a non-provisioning admin minted a primary: {out}");
+    }
     let signed_in = primary(&db.pool, admin).await;
     let (code, out) =
         call(db.state.clone(), signed_in.token.clone(), Method::POST, uri, None).await;
@@ -1150,6 +1155,13 @@ async fn only_a_provisioning_sign_in_creates_a_user() {
         "a 1-day key created a user with a permanent key: {out}"
     );
     assert!(users_named(&db.pool, &wanted).await.is_empty(), "no half-created user");
+    for refused in non_provisioners(&db.pool, admin).await {
+        let (code, out) =
+            call(db.state.clone(), refused.token, Method::POST, "/admin/users".into(), body())
+                .await;
+        assert_eq!(code, StatusCode::FORBIDDEN, "a non-provisioning admin created a user: {out}");
+        assert!(users_named(&db.pool, &wanted).await.is_empty(), "no half-created user");
+    }
 
     let signed_in = primary(&db.pool, admin).await;
     let (code, out) = call(
@@ -1191,6 +1203,15 @@ async fn only_a_provisioning_sign_in_rotates_a_permanent_machine_key() {
     let (code, out) = rotate(&db, &brief.token, host.id).await;
     assert_eq!(code, StatusCode::FORBIDDEN, "a 1-day key rotated a permanent machine key: {out}");
     assert!(authenticates(&db.pool, &host.token).await, "the machine key is untouched");
+    for refused in non_provisioners(&db.pool, admin).await {
+        let (code, out) = rotate(&db, &refused.token, host.id).await;
+        assert_eq!(
+            code,
+            StatusCode::FORBIDDEN,
+            "a non-provisioning admin replaced a permanent machine key: {out}"
+        );
+        assert!(authenticates(&db.pool, &host.token).await, "the machine key is untouched");
+    }
 
     let signed_in = primary(&db.pool, admin).await;
     let (code, out) = rotate(&db, &signed_in.token, host.id).await;
@@ -1487,6 +1508,13 @@ async fn only_a_provisioning_sign_in_widens_a_ceiling() {
             .await;
     assert_eq!(code, StatusCode::FORBIDDEN, "a 1-day admin key raised a ceiling: {out}");
     assert_eq!(ceiling_of(&db.pool, target).await, ["dispatch", "read", "spawn"]);
+    for refused in non_provisioners(&db.pool, admin).await {
+        let (code, out) =
+            call(db.state.clone(), refused.token, Method::PATCH, uri.clone(), set(wide.clone()))
+                .await;
+        assert_eq!(code, StatusCode::FORBIDDEN, "a non-provisioning admin raised a ceiling: {out}");
+        assert_eq!(ceiling_of(&db.pool, target).await, ["dispatch", "read", "spawn"]);
+    }
 
     let (code, out) = call(
         db.state.clone(),
@@ -1533,6 +1561,16 @@ async fn only_a_provisioning_sign_in_re_enables_a_user() {
         call(db.state.clone(), brief.token.clone(), Method::PATCH, uri.clone(), flag(false)).await;
     assert_eq!(code, StatusCode::FORBIDDEN, "a 1-day admin key re-enabled a user: {out}");
     assert!(disabled(&db.pool, target).await, "the user stays disabled");
+    for refused in non_provisioners(&db.pool, admin).await {
+        let (code, out) =
+            call(db.state.clone(), refused.token, Method::PATCH, uri.clone(), flag(false)).await;
+        assert_eq!(
+            code,
+            StatusCode::FORBIDDEN,
+            "a non-provisioning admin re-enabled a user: {out}"
+        );
+        assert!(disabled(&db.pool, target).await, "the user stays disabled");
+    }
 
     let signed_in = primary(&db.pool, admin).await;
     let (code, out) =
@@ -1841,4 +1879,170 @@ async fn a_relabel_never_moves_a_token_into_or_out_of_a_plugin() {
     assert_eq!(code, StatusCode::NO_CONTENT, "{out}");
     assert_eq!(label_of(&db.pool, human_id).await.as_deref(), Some("desktop"));
     cleanup(&db.pool, &[admin, me]).await;
+}
+
+/// Admin keys that are not provisioning sign-ins: a permanent delegated key,
+/// and a sign-in narrower than its owner's ceiling.
+async fn non_provisioners(pool: &sqlx::PgPool, admin: Uuid) -> [Key; 2] {
+    let lasting = key(pool, admin, &Scope::all()).await;
+    let narrowed = signed_in(
+        pool,
+        admin,
+        "device",
+        &[Scope::Read, Scope::Spawn, Scope::Dispatch, Scope::Admin],
+    )
+    .await;
+    [lasting, narrowed]
+}
+
+#[tokio::test]
+async fn a_narrowed_sign_in_cannot_reshape_its_own_ceiling() {
+    let name = "a_narrowed_sign_in_cannot_reshape_its_own_ceiling";
+    let Some(db) = db(name).await else { return };
+    let admin = seed_user(&db.pool, &Scope::all()).await;
+    let device = signed_in(&db.pool, admin, "device", &[Scope::Admin, Scope::Read]).await;
+    sqlx::query("UPDATE auth_keys SET expires_at = now() + interval '30 days' WHERE id = $1")
+        .bind(device.id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let uri = format!("/users/{admin}/acls");
+    let set = |scopes: Value| Some(json!({ "scopes": scopes }));
+
+    let (code, out) = call(
+        db.state.clone(),
+        device.token.clone(),
+        Method::PATCH,
+        uri.clone(),
+        set(json!(["admin", "read"])),
+    )
+    .await;
+    assert_eq!(code, StatusCode::FORBIDDEN, "a narrowed sign-in shrank its ceiling to fit: {out}");
+    assert_eq!(ceiling_of(&db.pool, admin).await.len(), Scope::all().len());
+
+    let signed_in = primary(&db.pool, admin).await;
+    let narrower = json!(["read", "spawn", "dispatch", "enroll", "admin"]);
+    let (code, out) =
+        call(db.state.clone(), signed_in.token.clone(), Method::PATCH, uri, set(narrower)).await;
+    assert_eq!(
+        code,
+        StatusCode::NO_CONTENT,
+        "a provisioning sign-in reshapes its own ceiling: {out}"
+    );
+    cleanup(&db.pool, &[admin]).await;
+}
+
+#[tokio::test]
+async fn an_admin_key_cannot_rewiden_itself() {
+    let name = "an_admin_key_cannot_rewiden_itself";
+    let Some(db) = db(name).await else { return };
+    let admin = seed_user(&db.pool, &Scope::all()).await;
+    let narrow = key(&db.pool, admin, &[Scope::Admin, Scope::Read]).await;
+    let all = json!(["read", "spawn", "dispatch", "enroll", "admin"]);
+
+    let uri = format!("/users/{admin}/keys/{}/acls", narrow.id);
+    let body = Some(json!({ "scopes": all }));
+    let (code, out) = call(db.state.clone(), narrow.token.clone(), Method::PATCH, uri, body).await;
+    assert_eq!(code, StatusCode::FORBIDDEN, "an admin key widened itself: {out}");
+    assert_eq!(grant_of(&db.pool, narrow.id).await, ["admin", "read"]);
+
+    let signed_in = primary(&db.pool, admin).await;
+    let uri = format!("/users/{admin}/keys/{}/acls", signed_in.id);
+    let body = Some(json!({ "scopes": all }));
+    let (code, out) =
+        call(db.state.clone(), signed_in.token.clone(), Method::PATCH, uri, body).await;
+    assert_eq!(code, StatusCode::NO_CONTENT, "a provisioning sign-in edits its own key: {out}");
+    cleanup(&db.pool, &[admin]).await;
+}
+
+#[tokio::test]
+async fn a_locked_caller_is_the_key_it_presented() {
+    let name = "a_locked_caller_is_the_key_it_presented";
+    let Some(db) = db(name).await else { return };
+    let me = seed_user(&db.pool, &USER).await;
+    let shown = key(&db.pool, me, &[Scope::Read]).await;
+    let other = key(&db.pool, me, &USER).await;
+    let ctx = cctui_server_kernel::auth::AuthContext {
+        user_id: me,
+        key_id: shown.id,
+        machine_id: None,
+        scopes: USER.into_iter().collect(),
+        expires_at: None,
+    };
+    let mut tx = db.pool.begin().await.unwrap();
+    let locked = cctui_server_kernel::key_authority::lock_caller(
+        &mut tx,
+        &ctx,
+        &sha256_hex(&other.token),
+        me,
+    )
+    .await
+    .unwrap();
+    assert!(locked.is_none(), "another key's hash stood in for the caller's");
+    tx.rollback().await.unwrap();
+    cleanup(&db.pool, &[me]).await;
+}
+
+#[tokio::test]
+async fn a_revoked_admin_cannot_complete_a_destructive_request() {
+    let name = "a_revoked_admin_cannot_complete_a_destructive_request";
+    let Some(db) = db(name).await else { return };
+    let admin = seed_user(&db.pool, &Scope::all()).await;
+    let owner = seed_user(&db.pool, &USER).await;
+    let host = machine(&db.pool, owner, None).await;
+    let target = seed_user(&db.pool, &USER).await;
+
+    for (held, method, uri) in [
+        (target, Method::DELETE, format!("/admin/users/{target}")),
+        (owner, Method::DELETE, format!("/admin/machines/{}", host.id)),
+    ] {
+        let admin_key = key(&db.pool, admin, &Scope::all()).await;
+        let (mut lock, holder) = hold_users(&db.pool, &[held], &[]).await;
+        let request = spawn_call(&db, &admin_key.token, method, uri.clone(), None);
+        wait_behind(&db.url, holder).await;
+        sqlx::query("UPDATE auth_keys SET revoked_at = now() WHERE id = $1")
+            .bind(admin_key.id)
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        lock.commit().await.unwrap();
+        let (code, out) = request.await.unwrap();
+        assert_eq!(code, StatusCode::UNAUTHORIZED, "{uri}: a revoked admin key still acted: {out}");
+    }
+    let revoked: bool =
+        sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM users WHERE id = $1")
+            .bind(target)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert!(!revoked, "the user is untouched");
+    assert!(authenticates(&db.pool, &host.token).await, "the machine is untouched");
+    cleanup(&db.pool, &[admin, owner, target]).await;
+}
+
+#[tokio::test]
+async fn the_env_admin_cannot_be_retired_through_the_api() {
+    let name = "the_env_admin_cannot_be_retired_through_the_api";
+    let Some(db) = db(name).await else { return };
+    let root = seed_user(&db.pool, &Scope::all()).await;
+    let env = signed_in(&db.pool, root, "admin", &Scope::all()).await;
+    let admin = seed_user(&db.pool, &Scope::all()).await;
+    let admin_key = key(&db.pool, admin, &Scope::all()).await;
+
+    for (method, uri, body) in [
+        (Method::DELETE, format!("/users/{root}/keys/{}", env.id), None),
+        (Method::PATCH, format!("/admin/users/{root}"), Some(json!({ "disabled": true }))),
+        (Method::DELETE, format!("/admin/users/{root}"), None),
+        (Method::DELETE, format!("/admin/users/{root}/purge"), None),
+    ] {
+        let (code, out) =
+            call(db.state.clone(), admin_key.token.clone(), method, uri.clone(), body).await;
+        assert_eq!(
+            code,
+            StatusCode::FORBIDDEN,
+            "{uri}: the env admin was retired through the API: {out}"
+        );
+        assert!(authenticates(&db.pool, &env.token).await, "{uri}: break-glass still works");
+    }
+    cleanup(&db.pool, &[root, admin]).await;
 }

@@ -109,17 +109,22 @@ pub async fn revoke_user<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
     Path(id): Path<Uuid>,
+    headers: HeaderMap,
 ) -> Result<StatusCode, AppError> {
     human_admin(state.pool(), &ctx).await?;
+    let mut tx = state.pool().begin().await?;
+    admin_caller(&mut tx, &ctx, &headers, id).await?;
+    refuse_env_admin(&mut tx, id).await?;
     let res =
         sqlx::query("UPDATE users SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL")
             .bind(id)
-            .execute(state.pool())
+            .execute(&mut *tx)
             .await?;
     if res.rows_affected() == 0 {
         return Err(AppError::new(StatusCode::NOT_FOUND, "user not found"));
     }
-    cctui_server_kernel::store::tokens::revoke_by_user(state.pool(), id).await?;
+    cctui_server_kernel::store::tokens::revoke_by_user(&mut *tx, id).await?;
+    tx.commit().await?;
     state.auth_config().purge_all();
     tracing::info!(user_id = %id, "user revoked");
     Ok(StatusCode::NO_CONTENT)
@@ -221,18 +226,24 @@ pub async fn delete_machine<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
     Path(id): Path<Uuid>,
+    headers: HeaderMap,
 ) -> Result<StatusCode, AppError> {
     human_admin(state.pool(), &ctx).await?;
+    let owner = machine_owner(state.pool(), id).await?;
+    let mut tx = state.pool().begin().await?;
+    admin_caller(&mut tx, &ctx, &headers, owner).await?;
+    key_authority::lock_machine(&mut tx, id).await?;
     let res = sqlx::query(
         "UPDATE machines SET deleted_at = now() \
          WHERE id = $1 AND revoked_at IS NOT NULL AND deleted_at IS NULL",
     )
     .bind(id)
-    .execute(state.pool())
+    .execute(&mut *tx)
     .await?;
     if res.rows_affected() == 0 {
         return Err(AppError::new(StatusCode::CONFLICT, "machine must be revoked before delete"));
     }
+    tx.commit().await?;
     tracing::info!(machine_id = %id, "machine deleted (soft)");
     cctui_server_kernel::events::record(
         state.pool(),
@@ -251,9 +262,12 @@ pub async fn revoke_machine<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
     Path(id): Path<Uuid>,
+    headers: HeaderMap,
 ) -> Result<StatusCode, AppError> {
     human_admin(state.pool(), &ctx).await?;
+    let owner = machine_owner(state.pool(), id).await?;
     let mut tx = state.pool().begin().await?;
+    admin_caller(&mut tx, &ctx, &headers, owner).await?;
     let machine = key_authority::lock_machine(&mut tx, id).await?.filter(|m| !m.revoked);
     let Some(machine) = machine else {
         return Err(AppError::new(StatusCode::NOT_FOUND, "machine not found"));
@@ -334,6 +348,9 @@ pub async fn update_user<S: IdentityContext>(
     }
     let mut tx = state.pool().begin().await?;
     let (_, proof) = provisioner(&mut tx, &ctx, &headers, id).await?;
+    if req.disabled == Some(true) {
+        refuse_env_admin(&mut tx, id).await?;
+    }
     if req.disabled == Some(false) && proof.is_none() {
         let disabled: Option<bool> =
             sqlx::query_scalar("SELECT disabled_at IS NOT NULL FROM users WHERE id = $1")
@@ -387,9 +404,12 @@ pub async fn purge_user<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
     Path(id): Path<Uuid>,
+    headers: HeaderMap,
 ) -> Result<StatusCode, AppError> {
     human_admin(state.pool(), &ctx).await?;
     let mut tx = state.pool().begin().await?;
+    admin_caller(&mut tx, &ctx, &headers, id).await?;
+    refuse_env_admin(&mut tx, id).await?;
     let revoked: Option<(Option<DateTime<Utc>>,)> =
         sqlx::query_as("SELECT revoked_at FROM users WHERE id = $1 FOR UPDATE")
             .bind(id)
@@ -475,7 +495,7 @@ pub async fn relabel_user_token<S: IdentityContext>(
 /// id, and auth resolves that one first.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "user_token_hash", target_user_id = %user_id, token_id = %token_id))]
 async fn user_token_hash(
-    pool: &sqlx::PgPool,
+    exec: impl sqlx::PgExecutor<'_>,
     user_id: Uuid,
     token_id: Uuid,
 ) -> Result<String, AppError> {
@@ -483,7 +503,7 @@ async fn user_token_hash(
         sqlx::query_as("SELECT token_hash FROM user_tokens WHERE id = $1 AND user_id = $2")
             .bind(token_id)
             .bind(user_id)
-            .fetch_optional(pool)
+            .fetch_optional(exec)
             .await?;
     row.map(|(h,)| h).ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "token not found"))
 }
@@ -494,10 +514,14 @@ pub async fn revoke_user_token<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
     Path((user_id, token_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
 ) -> Result<StatusCode, AppError> {
     human_admin(state.pool(), &ctx).await?;
-    let hash = user_token_hash(state.pool(), user_id, token_id).await?;
-    crate::identity::me::revoke_by_hash(state.pool(), &hash).await?;
+    let mut tx = state.pool().begin().await?;
+    admin_caller(&mut tx, &ctx, &headers, user_id).await?;
+    let hash = user_token_hash(&mut *tx, user_id, token_id).await?;
+    key_authority::retire_hash(&mut tx, &hash).await?;
+    tx.commit().await?;
     state.auth_config().purge_all();
     tracing::info!(%user_id, %token_id, "token revoked");
     Ok(StatusCode::NO_CONTENT)
@@ -515,25 +539,17 @@ pub async fn delete_user_token<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
     Path((user_id, token_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
 ) -> Result<StatusCode, AppError> {
     human_admin(state.pool(), &ctx).await?;
-    let hash = user_token_hash(state.pool(), user_id, token_id).await?;
-    delete_token_rows(state.pool(), user_id, token_id, &hash).await?;
+    let mut tx = state.pool().begin().await?;
+    admin_caller(&mut tx, &ctx, &headers, user_id).await?;
+    let hash = user_token_hash(&mut *tx, user_id, token_id).await?;
+    key_authority::delete_token(&mut tx, user_id, token_id, &hash).await?;
+    tx.commit().await?;
     state.auth_config().purge_all();
     tracing::info!(%user_id, %token_id, "token purged");
     Ok(StatusCode::NO_CONTENT)
-}
-
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "delete_token_rows", target_user_id = %user_id, token_id = %token_id))]
-async fn delete_token_rows(
-    pool: &sqlx::PgPool,
-    user_id: Uuid,
-    token_id: Uuid,
-    hash: &str,
-) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    key_authority::delete_token(&mut tx, user_id, token_id, hash).await?;
-    tx.commit().await
 }
 
 /// Rotate a machine's key (admin only).
@@ -627,7 +643,7 @@ fn rotation_lifetime(
         };
     }
     let kept = if live.contains(&None) { None } else { live.into_iter().max().flatten() };
-    if provisioner || ends_within(kept, caller.expires_at) {
+    if provisioner || (kept.is_some() && ends_within(kept, caller.expires_at)) {
         Ok(kept)
     } else {
         Err(AppError::new(StatusCode::FORBIDDEN, OUTLIVES))
@@ -690,6 +706,38 @@ const WIDENS: &str = "only a sign-in holding its whole ceiling can raise a user'
 const OUTLIVES: &str =
     "only a sign-in holding its whole ceiling can issue a key that outlives the caller's own";
 
+const ENV_ADMIN: &str = "the environment admin is configured on the server: remove its token \
+     from CCTUI_ADMIN_TOKENS to retire it";
+const OWN_ACCOUNT: &str = "only a sign-in holding its whole ceiling can change its own account's \
+     ceiling or keys";
+
+/// The caller, locked with `owner` and narrowed to its live grant, still an admin.
+async fn admin_caller(
+    tx: &mut sqlx::PgConnection,
+    ctx: &AuthContext,
+    headers: &HeaderMap,
+    owner: Uuid,
+) -> Result<LockedCaller, AppError> {
+    let caller = live_caller(tx, ctx, headers, owner).await?;
+    forbid_or(&caller)?;
+    Ok(caller)
+}
+
+async fn refuse_env_admin(tx: &mut sqlx::PgConnection, user_id: Uuid) -> Result<(), AppError> {
+    if key_authority::is_env_admin_user(&mut *tx, user_id).await? {
+        return Err(AppError::new(StatusCode::FORBIDDEN, ENV_ADMIN));
+    }
+    Ok(())
+}
+
+async fn machine_owner(pool: &sqlx::PgPool, id: Uuid) -> Result<Uuid, AppError> {
+    sqlx::query_scalar("SELECT user_id FROM machines WHERE id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "machine not found"))
+}
+
 /// The admin caller, locked with `owner` and narrowed to its live grant, and
 /// whether it may provision permanent keys.
 async fn provisioner(
@@ -698,11 +746,9 @@ async fn provisioner(
     headers: &HeaderMap,
     owner: Uuid,
 ) -> Result<(LockedCaller, Option<Provisioner>), AppError> {
-    let caller = live_caller(tx, ctx, headers, owner).await?;
-    forbid_or(&caller)?;
-    let credential = credential_hash(headers)?;
+    let caller = admin_caller(tx, ctx, headers, owner).await?;
     let ceiling = cctui_server_kernel::store::acls::user_ceiling(&mut *tx, caller.user_id).await?;
-    let proof = Provisioner::verify(tx, &caller, &credential, &ceiling).await?;
+    let proof = Provisioner::verify(tx, &caller, &ceiling).await?;
     Ok((caller, proof))
 }
 
@@ -810,7 +856,10 @@ pub async fn set_user_acls<S: IdentityContext>(
     human_admin(state.pool(), &ctx).await?;
     let scopes = parse_scopes(&req.scopes)?;
     let mut tx = state.pool().begin().await?;
-    let (_, proof) = provisioner(&mut tx, &ctx, &headers, user_id).await?;
+    let (caller, proof) = provisioner(&mut tx, &ctx, &headers, user_id).await?;
+    if proof.is_none() && caller.user_id == user_id {
+        return Err(AppError::new(StatusCode::FORBIDDEN, OWN_ACCOUNT));
+    }
     let current = cctui_server_kernel::store::acls::user_ceiling(&mut *tx, user_id).await?;
     if proof.is_none() && !scopes.iter().all(|s| current.contains(s)) {
         return Err(AppError::new(StatusCode::FORBIDDEN, WIDENS));
@@ -928,8 +977,12 @@ pub async fn set_key_acls<S: IdentityContext>(
     let caller =
         may_manage(&mut tx, &ctx, &headers, human, key_authority::may_edit, user_id, key_id)
             .await?;
-    let requested = parse_scopes(&req.scopes)?;
     let ceiling = cctui_server_kernel::store::acls::user_ceiling(&mut *tx, user_id).await?;
+    if caller.user_id == user_id && Provisioner::verify(&mut tx, &caller, &ceiling).await?.is_none()
+    {
+        return Err(AppError::new(StatusCode::FORBIDDEN, OWN_ACCOUNT));
+    }
+    let requested = parse_scopes(&req.scopes)?;
     let grant = Grant::delegated(&caller, &ceiling, requested, None);
     let granted = grant.scopes();
     cctui_server_kernel::key_authority::replace_key_scopes(&mut tx, key_id, &grant).await?;
@@ -956,6 +1009,9 @@ pub async fn revoke_user_key<S: IdentityContext>(
     require_human(state.pool(), &ctx).await?;
     let mut tx = state.pool().begin().await?;
     may_manage(&mut tx, &ctx, &headers, true, key_authority::may_manage, user_id, key_id).await?;
+    if key_authority::is_env_admin_key(&mut *tx, key_id).await? {
+        return Err(AppError::new(StatusCode::FORBIDDEN, ENV_ADMIN));
+    }
     let (hash, retired) = revoke_key_rows(&mut tx, user_id, key_id).await?;
     tx.commit().await?;
     crate::identity::me::purge_retired(state.auth_config(), &hash, &retired);
@@ -1153,7 +1209,9 @@ mod tests {
         assert!(resolves(&pool, &token).await, "the token works before delete");
 
         let hash = user_token_hash(&pool, user_id, token_id).await.unwrap();
-        delete_token_rows(&pool, user_id, token_id, &hash).await.unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        key_authority::delete_token(&mut tx, user_id, token_id, &hash).await.unwrap();
+        tx.commit().await.unwrap();
 
         assert!(!resolves(&pool, &token).await, "a deleted token must not authenticate");
         let remaining: i64 = sqlx::query_scalar(

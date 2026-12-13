@@ -147,6 +147,132 @@ const ALLOWED: &[(&str, &str, &str, &str)] = &[
         "delete from user_tokens where token_hash = $1",
         "a host token minted for a user whose plugin turned out disabled is dropped again",
     ),
+    (
+        "cctui-server-accounts/src/gateway/failover.rs",
+        "session_tokens write",
+        "update session_tokens set account_id = $3 where session_id = $1 and revoked_at is null and account_id = $2",
+        "failover moves a session's provider token to the account it fails over to",
+    ),
+    (
+        "cctui-server-accounts/src/gateway/mint.rs",
+        "session_tokens write",
+        "update session_tokens set revoked_at = now() where session_id = $1 and account_id = $2 and revoked_at is null",
+        "a session's provider tokens for an account are revoked when that account is dropped from it",
+    ),
+    (
+        "cctui-server-accounts/src/gateway/mint.rs",
+        "session_tokens write",
+        "insert into session_tokens (token_hash, session_id, account_id, encrypted_token, expires_at, user_id) values ($1, $2, $3, $4, $5, $6)",
+        "minting a session's provider token: the gateway credential, not a cctui login",
+    ),
+    (
+        "cctui-server-accounts/src/gateway/mint.rs",
+        "session_tokens write",
+        "update session_tokens as st set account_id = $2, revoked_at = null, expires_at = $4, user_id = coalesce($5::uuid, st.user_id) from account_providers as oa where st.session_id = $1 and st.revoked_at is null and st.account_id = oa.id and oa.family = $3",
+        "a stable family token is repointed to the account it now serves",
+    ),
+    (
+        "cctui-server-accounts/src/gateway/mint.rs",
+        "session_tokens write",
+        "update session_tokens st set revoked_at = now() where st.revoked_at is null and st.user_id = $2 and st.account_id in (select id from account_providers where account_id = $1)",
+        "revoking a share revokes the grantee's provider tokens for that account",
+    ),
+    (
+        "cctui-server-accounts/src/relying_party.rs",
+        "webauthn_credentials write",
+        "insert into webauthn_credentials (user_id, credential_id, passkey, label) values ($1, $2, $3, $4) returning id",
+        "registering a passkey stores its credential",
+    ),
+    (
+        "cctui-server-accounts/src/relying_party.rs",
+        "webauthn_credentials write",
+        "update webauthn_credentials set passkey = $1 where id = $2",
+        "a passkey's signature counter and state are updated after a sign-in",
+    ),
+    (
+        "cctui-server-accounts/src/relying_party.rs",
+        "webauthn_credentials write",
+        "delete from webauthn_credentials where id = $1",
+        "removing a passkey deletes its credential",
+    ),
+    (
+        "cctui-server-accounts/src/account_resolve.rs",
+        "session_tokens write",
+        "update session_tokens set pool_id = $2 where session_id = $1 and revoked_at is null",
+        "the pool a session resolved through is stamped on its provider token",
+    ),
+    (
+        "cctui-server-accounts/src/routes/gateway/fork.rs",
+        "session_tokens write",
+        "update session_tokens set pool_id = $3 where session_id = $1 and account_id = $2 and revoked_at is null",
+        "a forked session's provider token records its pool",
+    ),
+    (
+        "cctui-server-accounts/src/routes/device_auth.rs",
+        "device_auth_requests write",
+        "insert into device_auth_requests (device_code_hash, user_code, client_name, expires_at, client_ip, user_agent) values ($1, $2, $3, $4, $5, $6) on conflict (user_code) do nothing",
+        "a device login request is opened",
+    ),
+    (
+        "cctui-server-accounts/src/routes/device_auth.rs",
+        "device_auth_requests write",
+        "update device_auth_requests set last_polled_at = now() where id = $1",
+        "a device poll is stamped for the rate limit",
+    ),
+    (
+        "cctui-server-accounts/src/routes/device_auth.rs",
+        "device_auth_requests write",
+        "update device_auth_requests set expires_at = now() where id = $1",
+        "a device request whose approver lapsed is expired",
+    ),
+    (
+        "cctui-server-accounts/src/routes/device_auth.rs",
+        "device_auth_requests write",
+        "update device_auth_requests set claimed_at = now() where id = $1 and claimed_at is null and approved_at is not null and expires_at > now() returning id",
+        "the one-time claim of an approved device request",
+    ),
+    (
+        "cctui-server-accounts/src/routes/device_auth.rs",
+        "device_auth_requests write",
+        "update device_auth_requests set approved_at = now(), approved_by = $2, approver_expires_at = $3, approver_key_id = $4, approved_scopes = $5 where user_code = $1 and approved_at is null and denied_at is null and claimed_at is null and expires_at > now()",
+        "the approver's decision records its key and scopes for the claim-time re-check",
+    ),
+    (
+        "cctui-server-accounts/src/routes/device_auth.rs",
+        "device_auth_requests write",
+        "update device_auth_requests set denied_at = now() where user_code = $1 and approved_at is null and denied_at is null and expires_at > now()",
+        "a denied device request",
+    ),
+    (
+        "cctui-server-accounts/src/routes/device_auth.rs",
+        "device_auth_requests write",
+        "delete from device_auth_requests where expires_at < now() - interval '5 minutes'",
+        "the sweep drops device requests five minutes past expiry",
+    ),
+    (
+        "cctui-server-accounts/src/routes/passkeys.rs",
+        "webauthn_credentials write",
+        "update webauthn_credentials set discoverable = $2 where id = $1 returning created_at",
+        "a registered passkey records whether it is discoverable",
+    ),
+    (
+        "cctui-server-accounts/src/routes/passkeys.rs",
+        "webauthn_credentials write",
+        "update webauthn_credentials set label = $1 where id = $2 and user_id = $3",
+        "a passkey is renamed",
+    ),
+    (
+        "cctui-server-accounts/src/routes/passkeys.rs",
+        "webauthn_credentials write",
+        "update webauthn_credentials c set last_used_at = now() from users u where c.id = $1 and u.id = c.user_id and u.revoked_at is null and u.disabled_at is null returning c.label",
+        "a passkey sign-in stamps last_used_at",
+    ),
+    (
+        "cctui-server-sessions/src/routes/sessions.rs",
+        "session_tokens write",
+        "update session_tokens set account_id = $3, user_id = $4 where session_id = $1 and revoked_at is null and account_id = $2",
+        "switching a session's account moves its provider token",
+    ),
 ];
 
 fn crates_dir() -> PathBuf {
@@ -376,7 +502,7 @@ const LIVENESS: [&str; 4] = ["key_hash", "revoked_at", "disabled_at", "deleted_a
 
 type Rule = (&'static str, fn(&str) -> bool);
 
-const RULES: [Rule; 7] = [
+const RULES: [Rule; 10] = [
     ("auth_keys write", |sql| any_write(sql, "auth_keys")),
     ("key_acls write", |sql| any_write(sql, "key_acls")),
     ("user_acls write", |sql| any_write(sql, "user_acls")),
@@ -384,6 +510,9 @@ const RULES: [Rule; 7] = [
     ("users credential", |sql| writes(sql, "users", &LIVENESS)),
     ("machines credential", |sql| writes(sql, "machines", &LIVENESS)),
     ("dispatchers credential", |sql| writes(sql, "dispatchers", &LIVENESS)),
+    ("session_tokens write", |sql| any_write(sql, "session_tokens")),
+    ("webauthn_credentials write", |sql| any_write(sql, "webauthn_credentials")),
+    ("device_auth_requests write", |sql| any_write(sql, "device_auth_requests")),
 ];
 
 /// `(line, rule, statement)` for each credential write in `source`'s production code.
@@ -653,6 +782,17 @@ fn the_scan_sees_every_credential_write() {
             "users credential",
         ),
     ];
+    let caught = caught.into_iter().chain([
+        (r#"q("UPDATE session_tokens SET revoked_at = NULL")"#, "session_tokens write"),
+        (
+            r#"q("INSERT INTO public.webauthn_credentials (user_id) VALUES ($1)")"#,
+            "webauthn_credentials write",
+        ),
+        (
+            r#"q("UPDATE device_auth_requests SET approved_at = now()")"#,
+            "device_auth_requests write",
+        ),
+    ]);
     for (source, rule) in caught {
         assert_eq!(rules_hit(source), [rule], "{source}");
     }
@@ -693,33 +833,40 @@ fn grants_take_only_a_locked_caller_as_issuer() {
     for (name, text) in grant_constructors(&source) {
         let signature = &text[..text.find('{').unwrap_or(text.len())];
         assert!(!signature.contains("AuthContext"), "Grant::{name} takes a forgeable AuthContext");
-        if ISSUER_CONSTRUCTORS.contains(&name.as_str()) && name != "provisioned" {
+        if name == "ephemeral_dispatch" {
+            assert!(
+                signature.contains("&DispatchIssuer"),
+                "Grant::{name} must take a DispatchIssuer"
+            );
+        } else if ISSUER_CONSTRUCTORS.contains(&name.as_str()) && name != "provisioned" {
             assert!(signature.contains("&LockedCaller"), "Grant::{name} must take a LockedCaller");
         }
     }
-    assert!(
-        source.contains("pub struct LockedCaller(AuthContext);"),
-        "LockedCaller's context must stay private to the kernel"
-    );
-    let block = &source[source.find("impl LockedCaller {").expect("impl LockedCaller")..];
-    let block = &block[..block.find("\n}\n").expect("end of impl LockedCaller")];
-    let public: Vec<&str> = block
-        .lines()
-        .filter_map(|l| l.trim().strip_prefix("pub "))
-        .filter_map(|l| {
-            l.trim_start_matches("const ").trim_start_matches("async ").strip_prefix("fn ")
-        })
-        .map(|l| &l[..l.find('(').unwrap_or(l.len())])
-        .collect();
+    for kind in ["LockedCaller", "ServerIssuer"] {
+        let at = source.find(&format!("pub struct {kind}")).unwrap_or_else(|| panic!("{kind}"));
+        let declaration = &source[at..at + source[at..].find(['}', ';']).unwrap()];
+        assert!(
+            !declaration.contains("pub ctx")
+                && !declaration.contains("pub hash")
+                && !declaration.contains("(pub "),
+            "{kind}'s fields must stay private to the kernel: {declaration}"
+        );
+    }
     assert_eq!(
-        public,
-        ["server", "fixture"],
-        "the only ways to build a LockedCaller outside lock_rows"
+        pub_fns(&source, "impl LockedCaller {"),
+        ["fixture"],
+        "only lock_rows and lock_approver build one"
     );
+    assert_eq!(pub_fns(&source, "impl ServerIssuer {"), ["lock"]);
     let verify = &source[source.find("pub async fn verify(").expect("Provisioner::verify")..];
+    let verify = &verify[..verify.find('{').unwrap()];
     assert!(
-        verify[..verify.find('{').unwrap()].contains("caller: &LockedCaller"),
+        verify.contains("caller: &LockedCaller"),
         "Provisioner::verify must check a locked caller"
+    );
+    assert!(
+        !verify.contains("hash"),
+        "Provisioner::verify must use the hash the caller was locked with"
     );
 }
 
@@ -737,9 +884,137 @@ fn the_server_issuer_is_built_only_for_server_dispatch() {
         .filter(|f| !is_test_path(f))
         .filter(|f| {
             let source = std::fs::read_to_string(f).unwrap();
-            production_lines(&source).iter().any(|l| l.contains("LockedCaller::server("))
+            production_lines(&source).iter().any(|l| l.contains("ServerIssuer::lock("))
         })
         .map(|f| relative(f))
         .collect();
     assert_eq!(callers, ["cctui-server-dispatch/src/dispatch.rs"]);
 }
+
+/// The `pub fn` names in the `impl` block that starts with `head`.
+fn pub_fns<'a>(source: &'a str, head: &str) -> Vec<&'a str> {
+    let block = &source[source.find(head).unwrap_or_else(|| panic!("{head}"))..];
+    let block = &block[..block.find("\n}\n").expect("end of impl")];
+    block
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("pub "))
+        .filter_map(|l| {
+            l.trim_start_matches("const ").trim_start_matches("async ").strip_prefix("fn ")
+        })
+        .map(|l| &l[..l.find('(').unwrap_or(l.len())])
+        .collect()
+}
+
+/// Kernel functions that write credentials with no proof argument, and the only
+/// files outside the kernel that may call them: `(qualified call, files)`.
+const KERNEL_WRITERS: &[(&str, &[&str])] = &[
+    ("acls::set_user_ceiling", &["cctui-server-accounts/src/identity/admin.rs"]),
+    (
+        "auth::register_key",
+        &[
+            "cctui-server-accounts/src/identity/admin.rs",
+            "cctui-server-accounts/src/routes/device_auth.rs",
+            "cctui-server-accounts/src/routes/passkeys.rs",
+            "cctui-server-dispatch/src/dispatch.rs",
+            "cctui-server-dispatch/src/targets/dispatcher.rs",
+            "cctui-server-dispatch/src/targets/enrollment.rs",
+            "cctui-server-sessions/src/routes/daemon/tokens.rs",
+        ],
+    ),
+    ("key_authority::insert_user", &["cctui-server-accounts/src/identity/admin.rs"]),
+    ("key_authority::set_primary_hash", &["cctui-server-accounts/src/identity/admin.rs"]),
+    ("key_authority::set_machine_hash", &["cctui-server-accounts/src/identity/admin.rs"]),
+    ("key_authority::relabel_token", &["cctui-server-accounts/src/identity/admin.rs"]),
+    (
+        "key_authority::revoke_machine_keys",
+        &[
+            "cctui-server-accounts/src/identity/admin.rs",
+            "cctui-server-dispatch/src/targets/enrollment.rs",
+        ],
+    ),
+    ("key_authority::delete_token", &["cctui-server-accounts/src/identity/admin.rs"]),
+    ("key_authority::retire_hash", &["cctui-server-accounts/src/identity/admin.rs"]),
+    ("key_authority::replace_key_scopes", &["cctui-server-accounts/src/identity/admin.rs"]),
+    (
+        "key_authority::mirror_user_token",
+        &[
+            "cctui-server-accounts/src/identity/admin.rs",
+            "cctui-server-accounts/src/routes/device_auth.rs",
+            "cctui-server-extras/src/plugin_host_token.rs",
+            "cctui-server-sessions/src/routes/daemon/tokens.rs",
+        ],
+    ),
+    (
+        "key_authority::revoke_dispatcher_keys",
+        &["cctui-server-dispatch/src/targets/dispatcher_management.rs"],
+    ),
+    (
+        "key_authority::extend_ephemeral_key",
+        &["cctui-server-dispatch/src/dispatch_identity/mod.rs"],
+    ),
+    ("key_authority::rearm_ephemeral_key", &["cctui-server-dispatch/src/dispatch_identity/mod.rs"]),
+    ("key_authority::bind_worker_key", &["cctui-server-dispatch/src/dispatch.rs"]),
+    ("key_authority::bind_worker_issuer", &["cctui-server-dispatch/src/dispatch.rs"]),
+];
+
+#[test]
+fn kernel_writers_are_called_only_where_allowed() {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(crates_dir()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() && path.file_name().is_some_and(|n| n != KERNEL) {
+            rust_sources(&path.join("src"), &mut files);
+        }
+    }
+    let mut stray = Vec::new();
+    let mut seen: Vec<(&str, String)> = Vec::new();
+    for file in files.iter().filter(|f| !is_test_path(f)) {
+        let source = std::fs::read_to_string(file).unwrap();
+        let production = production_lines(&source);
+        let rel = relative(file);
+        for writer in WRITERS {
+            if !production.iter().any(|l| l.contains(&format!("{writer}("))) {
+                continue;
+            }
+            let allowed =
+                KERNEL_WRITERS.iter().find(|(w, _)| *w == writer).map_or(&[][..], |(_, f)| *f);
+            if allowed.contains(&rel.as_str()) {
+                seen.push((writer, rel.clone()));
+            } else {
+                stray.push(format!("{writer} in {rel}"));
+            }
+        }
+    }
+    assert!(
+        stray.is_empty(),
+        "kernel credential writers outside their allowlist:\n{}",
+        stray.join("\n")
+    );
+    for (writer, allowed) in KERNEL_WRITERS {
+        for file in *allowed {
+            assert!(
+                seen.iter().any(|(w, f)| w == writer && f == file),
+                "{file} no longer calls {writer}: drop it from KERNEL_WRITERS"
+            );
+        }
+    }
+}
+
+const WRITERS: [&str; 16] = [
+    "acls::set_user_ceiling",
+    "auth::register_key",
+    "key_authority::insert_user",
+    "key_authority::set_primary_hash",
+    "key_authority::set_machine_hash",
+    "key_authority::extend_ephemeral_key",
+    "key_authority::rearm_ephemeral_key",
+    "key_authority::bind_worker_key",
+    "key_authority::bind_worker_issuer",
+    "key_authority::relabel_token",
+    "key_authority::revoke_machine_keys",
+    "key_authority::revoke_dispatcher_keys",
+    "key_authority::delete_token",
+    "key_authority::retire_hash",
+    "key_authority::replace_key_scopes",
+    "key_authority::mirror_user_token",
+];
