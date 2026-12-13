@@ -768,3 +768,313 @@ async fn live_callers_still_mint_on_both_routes() {
     assert_eq!(out["scopes"], json!(["read", "spawn"]), "still capped by the issuer");
     cleanup(&db.pool, &[me]).await;
 }
+
+const ENROLLER: [Scope; 4] = [Scope::Read, Scope::Spawn, Scope::Dispatch, Scope::Enroll];
+
+async fn authenticates(pool: &sqlx::PgPool, token: &str) -> bool {
+    cctui_server_kernel::auth::AuthConfig::new(vec![], pool.clone()).validate(token).await.is_some()
+}
+
+struct Credential {
+    id: Uuid,
+    token: String,
+}
+
+async fn dispatcher(pool: &sqlx::PgPool, uid: Uuid, scopes: &[Scope]) -> Credential {
+    let id = Uuid::new_v4();
+    let token = cctui_server_kernel::auth::machine_token(&mint_secret());
+    let hash = sha256_hex(&token);
+    sqlx::query(
+        "INSERT INTO dispatchers (id, user_id, name, kind, key_hash, key_preview) \
+         VALUES ($1, $2, $3, 'http', $4, 'prev')",
+    )
+    .bind(id)
+    .bind(uid)
+    .bind(format!("d-{id}"))
+    .bind(&hash)
+    .execute(pool)
+    .await
+    .unwrap();
+    let new = NewKey {
+        user_id: uid,
+        key_hash: &hash,
+        key_preview: Some("prev"),
+        label: Some("d"),
+        kind: "dispatcher",
+        machine_id: None,
+        dispatcher_id: Some(id),
+        session_id: None,
+        passkey_id: None,
+    };
+    let grant = cctui_server_kernel::key_authority::Grant::fixture(scopes.iter().copied(), None);
+    register_key(pool, new, grant).await.unwrap();
+    Credential { id, token }
+}
+
+async fn deleted(pool: &sqlx::PgPool, dispatcher: Uuid) -> bool {
+    sqlx::query_scalar("SELECT deleted_at IS NOT NULL FROM dispatchers WHERE id = $1")
+        .bind(dispatcher)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_short_lived_enroll_key_cannot_retire_a_permanent_dispatcher() {
+    let name = "a_short_lived_enroll_key_cannot_retire_a_permanent_dispatcher";
+    let Some(db) = db(name).await else { return };
+    let me = seed_user(&db.pool, &ENROLLER).await;
+    let brief = key(&db.pool, me, &[Scope::Read, Scope::Enroll]).await;
+    sqlx::query("UPDATE auth_keys SET expires_at = now() + interval '1 day' WHERE id = $1")
+        .bind(brief.id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let target = dispatcher(&db.pool, me, &USER).await;
+
+    let uri = format!("/dispatchers/{}", target.id);
+    let (code, body) = call(db.state.clone(), brief.token.clone(), Method::DELETE, uri, None).await;
+    assert_eq!(code, StatusCode::FORBIDDEN, "a 1-day read+enroll key retired a dispatcher: {body}");
+    assert!(!deleted(&db.pool, target.id).await);
+    assert!(authenticates(&db.pool, &target.token).await, "the dispatcher key still works");
+    cleanup(&db.pool, &[me]).await;
+}
+
+#[tokio::test]
+async fn the_owners_full_key_retires_its_dispatcher() {
+    let name = "the_owners_full_key_retires_its_dispatcher";
+    let Some(db) = db(name).await else { return };
+    let me = seed_user(&db.pool, &ENROLLER).await;
+    let full = key(&db.pool, me, &ENROLLER).await;
+    let target = dispatcher(&db.pool, me, &USER).await;
+
+    let uri = format!("/dispatchers/{}", target.id);
+    let (code, body) =
+        call(db.state.clone(), full.token.clone(), Method::DELETE, uri.clone(), None).await;
+    assert_eq!(code, StatusCode::NO_CONTENT, "{body}");
+    assert!(deleted(&db.pool, target.id).await);
+    assert!(!authenticates(&db.pool, &target.token).await, "its key is revoked");
+    let (code, body) = call(db.state.clone(), full.token.clone(), Method::DELETE, uri, None).await;
+    assert_eq!(code, StatusCode::NOT_FOUND, "{body}");
+    cleanup(&db.pool, &[me]).await;
+}
+
+#[tokio::test]
+async fn a_caller_revoked_mid_delete_cannot_retire_a_dispatcher() {
+    let name = "a_caller_revoked_mid_delete_cannot_retire_a_dispatcher";
+    let Some(db) = db(name).await else { return };
+    let me = seed_user(&db.pool, &ENROLLER).await;
+    let caller = key(&db.pool, me, &ENROLLER).await;
+    let target = dispatcher(&db.pool, me, &USER).await;
+    let target_key: Uuid = sqlx::query_scalar("SELECT id FROM auth_keys WHERE dispatcher_id = $1")
+        .bind(target.id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+
+    let (mut lock, holder) = hold_users(&db.pool, &[me], &[caller.id, target_key]).await;
+    let uri = format!("/dispatchers/{}", target.id);
+    let delete = spawn_call(&db, &caller.token, Method::DELETE, uri, None);
+    wait_behind(&db.url, holder).await;
+    sqlx::query("UPDATE auth_keys SET revoked_at = now() WHERE id = $1")
+        .bind(caller.id)
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    lock.commit().await.unwrap();
+
+    let (code, body) = delete.await.unwrap();
+    assert_eq!(
+        code,
+        StatusCode::UNAUTHORIZED,
+        "a key revoked mid-request retired a dispatcher: {body}"
+    );
+    assert!(!deleted(&db.pool, target.id).await);
+    assert!(authenticates(&db.pool, &target.token).await);
+    cleanup(&db.pool, &[me]).await;
+}
+
+async fn legacy_machine(pool: &sqlx::PgPool, uid: Uuid) -> Credential {
+    let id = Uuid::new_v4();
+    let token = cctui_server_kernel::auth::machine_token(&mint_secret());
+    sqlx::query(
+        "INSERT INTO machines (id, user_id, name, key_hash, kind, key_preview) \
+         VALUES ($1, $2, $3, $4, 'persistent', 'prev')",
+    )
+    .bind(id)
+    .bind(uid)
+    .bind(format!("host-{id}"))
+    .bind(sha256_hex(&token))
+    .execute(pool)
+    .await
+    .unwrap();
+    Credential { id, token }
+}
+
+async fn machine(
+    pool: &sqlx::PgPool,
+    uid: Uuid,
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> Credential {
+    let host = legacy_machine(pool, uid).await;
+    let hash = sha256_hex(&host.token);
+    let new = NewKey {
+        user_id: uid,
+        key_hash: &hash,
+        key_preview: Some("prev"),
+        label: Some("host"),
+        kind: "machine",
+        machine_id: Some(host.id),
+        dispatcher_id: None,
+        session_id: None,
+        passkey_id: None,
+    };
+    let grant = cctui_server_kernel::key_authority::Grant::fixture([Scope::Read], None);
+    let key_id = register_key(pool, new, grant).await.unwrap();
+    sqlx::query("UPDATE auth_keys SET expires_at = $1 WHERE id = $2")
+        .bind(expires_at)
+        .bind(key_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    host
+}
+
+async fn rotate(db: &Db, admin: &str, machine: Uuid) -> (StatusCode, Value) {
+    let uri = format!("/admin/machines/{machine}/rotate");
+    call(db.state.clone(), admin.to_owned(), Method::POST, uri, None).await
+}
+
+async fn key_expiry(pool: &sqlx::PgPool, token: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    sqlx::query_scalar("SELECT expires_at FROM auth_keys WHERE key_hash = $1")
+        .bind(sha256_hex(token))
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn rotating_a_live_machine_key_keeps_its_expiry() {
+    let name = "rotating_a_live_machine_key_keeps_its_expiry";
+    let Some(db) = db(name).await else { return };
+    let admin = seed_user(&db.pool, &Scope::all()).await;
+    let admin_key = key(&db.pool, admin, &Scope::all()).await;
+    let owner = seed_user(&db.pool, &USER).await;
+    let at = chrono::Utc::now() + chrono::Duration::days(10);
+    let host = machine(&db.pool, owner, Some(at)).await;
+    let before = key_expiry(&db.pool, &host.token).await;
+
+    let (code, out) = rotate(&db, &admin_key.token, host.id).await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    let fresh = out["key"].as_str().unwrap();
+    assert!(authenticates(&db.pool, fresh).await, "the new key works");
+    assert!(!authenticates(&db.pool, &host.token).await, "the old key is retired");
+    assert_eq!(key_expiry(&db.pool, fresh).await, before, "rotation keeps the lifetime");
+    cleanup(&db.pool, &[admin, owner]).await;
+}
+
+#[tokio::test]
+async fn rotating_an_expired_machine_key_as_a_full_admin_yields_a_working_key() {
+    let name = "rotating_an_expired_machine_key_as_a_full_admin_yields_a_working_key";
+    let Some(db) = db(name).await else { return };
+    let admin = seed_user(&db.pool, &Scope::all()).await;
+    let admin_key = key(&db.pool, admin, &Scope::all()).await;
+    let owner = seed_user(&db.pool, &USER).await;
+    let past = chrono::Utc::now() - chrono::Duration::days(1);
+    let host = machine(&db.pool, owner, Some(past)).await;
+
+    let (code, out) = rotate(&db, &admin_key.token, host.id).await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    let fresh = out["key"].as_str().unwrap();
+    assert!(authenticates(&db.pool, fresh).await, "rotation handed back a dead key: {out}");
+    assert_eq!(key_expiry(&db.pool, fresh).await, None, "renewed by a permanent full admin");
+    cleanup(&db.pool, &[admin, owner]).await;
+}
+
+#[tokio::test]
+async fn a_narrowed_admin_cannot_renew_an_expired_or_legacy_machine_key() {
+    let name = "a_narrowed_admin_cannot_renew_an_expired_or_legacy_machine_key";
+    let Some(db) = db(name).await else { return };
+    let admin = seed_user(&db.pool, &Scope::all()).await;
+    let narrow = key(&db.pool, admin, &[Scope::Admin, Scope::Read]).await;
+    let owner = seed_user(&db.pool, &USER).await;
+    let past = chrono::Utc::now() - chrono::Duration::days(1);
+
+    for host in [machine(&db.pool, owner, Some(past)).await, legacy_machine(&db.pool, owner).await]
+    {
+        let hash: String = sqlx::query_scalar("SELECT key_hash FROM machines WHERE id = $1")
+            .bind(host.id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        let (code, out) = rotate(&db, &narrow.token, host.id).await;
+        assert_eq!(code, StatusCode::CONFLICT, "a narrowed admin renewed a machine key: {out}");
+        let after: String = sqlx::query_scalar("SELECT key_hash FROM machines WHERE id = $1")
+            .bind(host.id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(after, hash, "the machine is untouched");
+    }
+    cleanup(&db.pool, &[admin, owner]).await;
+}
+
+#[tokio::test]
+async fn a_full_admin_renews_a_legacy_machine_key() {
+    let name = "a_full_admin_renews_a_legacy_machine_key";
+    let Some(db) = db(name).await else { return };
+    let admin = seed_user(&db.pool, &Scope::all()).await;
+    let admin_key = key(&db.pool, admin, &Scope::all()).await;
+    let owner = seed_user(&db.pool, &[Scope::Read, Scope::Spawn, Scope::Admin]).await;
+    let host = legacy_machine(&db.pool, owner).await;
+    assert!(authenticates(&db.pool, &host.token).await, "the legacy key works");
+
+    let (code, out) = rotate(&db, &admin_key.token, host.id).await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    let fresh = out["key"].as_str().unwrap();
+    assert!(authenticates(&db.pool, fresh).await);
+    assert!(!authenticates(&db.pool, &host.token).await, "the legacy secret is retired");
+    assert_eq!(key_expiry(&db.pool, fresh).await, None);
+    let kid: Uuid = sqlx::query_scalar("SELECT id FROM auth_keys WHERE key_hash = $1")
+        .bind(sha256_hex(fresh))
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(grant_of(&db.pool, kid).await, ["read", "spawn"], "a machine never holds admin");
+    cleanup(&db.pool, &[admin, owner]).await;
+}
+
+#[tokio::test]
+async fn a_machine_rotation_is_never_half_applied() {
+    let name = "a_machine_rotation_is_never_half_applied";
+    let Some(db) = db(name).await else { return };
+    let admin = seed_user(&db.pool, &Scope::all()).await;
+    let admin_key = key(&db.pool, admin, &Scope::all()).await;
+    let owner = seed_user(&db.pool, &USER).await;
+    let host = machine(&db.pool, owner, None).await;
+    let host_key: Uuid = sqlx::query_scalar("SELECT id FROM auth_keys WHERE machine_id = $1")
+        .bind(host.id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+
+    let (lock, holder) = hold(&db.pool, &[host_key]).await;
+    let uri = format!("/admin/machines/{}/rotate", host.id);
+    let rotation = spawn_call(&db, &admin_key.token, Method::POST, uri, None);
+    wait_behind(&db.url, holder).await;
+    let (machine_hash, key_hash): (String, String) = sqlx::query_as(
+        "SELECT m.key_hash, k.key_hash FROM machines m JOIN auth_keys k ON k.id = $2 WHERE m.id = $1",
+    )
+    .bind(host.id)
+    .bind(host_key)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(machine_hash, key_hash, "the machine row moved before its key did");
+    lock.commit().await.unwrap();
+
+    let (code, out) = rotation.await.unwrap();
+    assert_eq!(code, StatusCode::OK, "{out}");
+    assert!(authenticates(&db.pool, out["key"].as_str().unwrap()).await);
+    cleanup(&db.pool, &[admin, owner]).await;
+}

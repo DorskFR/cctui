@@ -8,13 +8,14 @@
 //! (no owning user) may list across all users.
 
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::{Extension, Json};
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use crate::context::DispatchCore;
 use cctui_server_kernel::auth::{AuthContext, Scope};
+use cctui_server_kernel::key_authority::{ManagedKey, may_manage};
 
 pub use cctui_proto::api::dispatchers::{DispatcherInfo, RenameDispatcher};
 
@@ -248,27 +249,63 @@ pub async fn delete_dispatcher<S: DispatchCore>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
     Path(id): Path<Uuid>,
+    headers: HeaderMap,
 ) -> Result<StatusCode, (StatusCode, Json<serde_json::Value>)> {
     ctx.requires(Scope::Enroll).map_err(|s| {
         (s, Json(serde_json::json!({ "error": "the enroll scope is required to delete dispatchers" })))
     })?;
+    let refuse =
+        |status: StatusCode, msg: &str| (status, Json(serde_json::json!({ "error": msg })));
+    let credential = cctui_server_kernel::auth::bearer_or_cookie(&headers)
+        .map(|token| cctui_server_kernel::auth::sha256_hex(&token))
+        .ok_or_else(|| refuse(StatusCode::UNAUTHORIZED, "no credential presented"))?;
+    let human = cctui_server_kernel::auth::is_human_credential(state.pool(), &ctx)
+        .await
+        .map_err(|e| db_err(&e))?;
 
     let mut tx = state.pool().begin().await.map_err(|e| db_err(&e))?;
-    let res = sqlx::query(
-        "UPDATE dispatchers SET revoked_at = COALESCE(revoked_at, now()), deleted_at = now() \
+    let owner: Option<Uuid> = sqlx::query_scalar(
+        "SELECT user_id FROM dispatchers \
          WHERE id = $1 AND ($2::uuid IS NULL OR user_id = $2) AND deleted_at IS NULL",
     )
     .bind(id)
     .bind(ctx.owner_filter())
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| db_err(&e))?;
+    let Some(owner) = owner else {
+        return Err(refuse(StatusCode::NOT_FOUND, "dispatcher not found"));
+    };
+    let key_ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM auth_keys WHERE dispatcher_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|e| db_err(&e))?;
+    let Some((caller, keys)) = ManagedKey::lock_all(&mut tx, &ctx, &credential, owner, &key_ids)
+        .await
+        .map_err(|e| db_err(&e))?
+    else {
+        return Err(refuse(StatusCode::UNAUTHORIZED, "this key is no longer valid"));
+    };
+    if !keys.iter().all(|key| may_manage(&caller, human, key)) {
+        return Err(refuse(
+            StatusCode::FORBIDDEN,
+            "this key cannot retire a dispatcher with more scopes or a later expiry than its own",
+        ));
+    }
+
+    let res = sqlx::query(
+        "UPDATE dispatchers SET revoked_at = COALESCE(revoked_at, now()), deleted_at = now() \
+         WHERE id = $1 AND deleted_at IS NULL",
+    )
+    .bind(id)
     .execute(&mut *tx)
     .await
     .map_err(|e| db_err(&e))?;
-
     if res.rows_affected() == 0 {
-        return Err((
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": "dispatcher not found" })),
-        ));
+        return Err(refuse(StatusCode::NOT_FOUND, "dispatcher not found"));
     }
     let revoked = revoke_dispatcher_keys(&mut *tx, id).await.map_err(|e| db_err(&e))?;
     tx.commit().await.map_err(|e| db_err(&e))?;

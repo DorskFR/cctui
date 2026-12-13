@@ -192,8 +192,7 @@ impl ManagedKey {
         user_id: Uuid,
         key_id: Uuid,
     ) -> Result<Locked, sqlx::Error> {
-        let (caller, rows) =
-            lock_rows(conn, caller, credential_hash, user_id, Some(key_id)).await?;
+        let (caller, rows) = lock_rows(conn, caller, credential_hash, user_id, &[key_id]).await?;
         let Some(caller) = caller else { return Ok(Locked::CallerGone) };
         let Some(row) =
             rows.into_iter().find(|r| r.id == key_id && r.user_id == user_id && !r.revoked)
@@ -206,6 +205,31 @@ impl ManagedKey {
         let target = Self { id: key_id, user_id, scopes, expires_at: row.expires_at };
         Ok(Locked::Target { target, caller })
     }
+
+    /// [`Self::lock`] for every unrevoked key of `key_ids` owned by `user_id`;
+    /// `None` once the caller no longer authenticates.
+    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "ManagedKey::lock_all", user_id = %user_id))]
+    pub async fn lock_all(
+        conn: &mut sqlx::PgConnection,
+        caller: &AuthContext,
+        credential_hash: &str,
+        user_id: Uuid,
+        key_ids: &[Uuid],
+    ) -> Result<Option<(AuthContext, Vec<Self>)>, sqlx::Error> {
+        let (caller, rows) = lock_rows(conn, caller, credential_hash, user_id, key_ids).await?;
+        let Some(caller) = caller else { return Ok(None) };
+        let ceiling = crate::store::acls::user_ceiling(&mut *conn, user_id).await?;
+        let mut keys = Vec::new();
+        for row in rows {
+            if !key_ids.contains(&row.id) || row.user_id != user_id || row.revoked {
+                continue;
+            }
+            let grant = crate::store::acls::key_grant(&mut *conn, row.id).await?;
+            let scopes = grant.intersection(&ceiling).copied().collect();
+            keys.push(Self { id: row.id, user_id, scopes, expires_at: row.expires_at });
+        }
+        Ok(Some((caller, keys)))
+    }
 }
 
 /// The caller acting on `owner`'s keys, narrowed to its credential's current
@@ -217,7 +241,7 @@ pub async fn lock_caller(
     credential_hash: &str,
     owner: Uuid,
 ) -> Result<Option<AuthContext>, sqlx::Error> {
-    Ok(lock_rows(conn, caller, credential_hash, owner, None).await?.0)
+    Ok(lock_rows(conn, caller, credential_hash, owner, &[]).await?.0)
 }
 
 /// Lock the caller's and the owner's `users` rows, then the caller's and the
@@ -229,7 +253,7 @@ async fn lock_rows(
     caller: &AuthContext,
     credential_hash: &str,
     owner: Uuid,
-    target: Option<Uuid>,
+    targets: &[Uuid],
 ) -> Result<(Option<AuthContext>, Vec<KeyRow>), sqlx::Error> {
     let users: Vec<(Uuid, bool)> = sqlx::query_as(
         "SELECT id, revoked_at IS NULL AND disabled_at IS NULL FROM users \
@@ -244,7 +268,7 @@ async fn lock_rows(
             .bind(credential_hash)
             .fetch_optional(&mut *conn)
             .await?;
-    let ids: Vec<Uuid> = target.into_iter().chain(caller_key).collect();
+    let ids: Vec<Uuid> = targets.iter().copied().chain(caller_key).collect();
     let rows: Vec<KeyRow> = sqlx::query_as(
         "SELECT k.id, k.user_id, k.expires_at, k.revoked_at IS NOT NULL AS revoked, \
          k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at > now()) \

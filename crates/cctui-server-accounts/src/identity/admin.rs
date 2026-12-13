@@ -545,76 +545,113 @@ async fn delete_token_rows(
     tx.commit().await
 }
 
+/// Rotate a machine's key (admin only).
+///
+/// `POST /admin/machines/{id}/rotate` issues a fresh key and retires the old
+/// one in one transaction. A live key's lifetime carries over; an expired or
+/// pre-`auth_keys` one is renewed only by a person's admin key holding its full
+/// ceiling, and never outlives that key.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "rotate_machine", user_id = %ctx.user_id, machine_id = %id))]
 pub async fn rotate_machine<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
     Path(id): Path<Uuid>,
+    headers: HeaderMap,
 ) -> Result<Json<RotateResponse>, AppError> {
     human_admin(state.pool(), &ctx).await?;
-    let old_hash: Option<(String,)> =
-        sqlx::query_as("SELECT key_hash FROM machines WHERE id = $1 AND revoked_at IS NULL")
+    let owner: Option<Uuid> =
+        sqlx::query_scalar("SELECT user_id FROM machines WHERE id = $1 AND revoked_at IS NULL")
             .bind(id)
             .fetch_optional(state.pool())
             .await?;
-    let Some((old_hash,)) = old_hash else {
+    let Some(owner) = owner else {
         return Err(AppError::new(StatusCode::NOT_FOUND, "machine not found"));
     };
-    let secret = mint_secret();
-    let token = machine_token(&secret);
+    let mut tx = state.pool().begin().await?;
+    let caller = live_caller(&mut tx, &ctx, &headers, owner).await?;
+    forbid_or(&caller)?;
+    let expires_at = rotation_lifetime(&mut tx, &caller, id).await?;
+    let machine: Option<(String, String)> = sqlx::query_as(
+        "SELECT name, key_hash FROM machines WHERE id = $1 AND revoked_at IS NULL FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((name, old_hash)) = machine else {
+        return Err(AppError::new(StatusCode::NOT_FOUND, "machine not found"));
+    };
+
+    let retired: Vec<String> = sqlx::query_scalar(
+        "UPDATE auth_keys SET revoked_at = now() \
+         WHERE machine_id = $1 AND revoked_at IS NULL RETURNING key_hash",
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let token = machine_token(&mint_secret());
     let hash = sha256_hex(&token);
     let preview = cctui_server_kernel::auth::token_preview(&token);
     sqlx::query("UPDATE machines SET key_hash = $1, key_preview = $2 WHERE id = $3")
         .bind(&hash)
         .bind(&preview)
         .bind(id)
-        .execute(state.pool())
+        .execute(&mut *tx)
         .await?;
-    // Auth resolves against auth_keys first; without this the replaced key keeps
-    // authenticating and the new one only works via the legacy dual-read.
-    let mirrored = sqlx::query(
-        "UPDATE auth_keys SET key_hash = $1, key_preview = $2 \
-         WHERE machine_id = $3 AND revoked_at IS NULL",
+    let ceiling = cctui_server_kernel::store::acls::user_ceiling(&mut *tx, owner).await?;
+    cctui_server_kernel::auth::register_key(
+        &mut *tx,
+        cctui_server_kernel::auth::NewKey {
+            user_id: owner,
+            key_hash: &hash,
+            key_preview: Some(&preview),
+            label: Some(&name),
+            kind: "machine",
+            machine_id: Some(id),
+            dispatcher_id: None,
+            session_id: None,
+            passkey_id: None,
+        },
+        Grant::machine_rotation(ceiling, expires_at),
     )
-    .bind(&hash)
-    .bind(&preview)
-    .bind(id)
-    .execute(state.pool())
     .await?;
-    if mirrored.rows_affected() == 0 {
-        let owner: Option<(Uuid, String)> =
-            sqlx::query_as("SELECT user_id, name FROM machines WHERE id = $1")
-                .bind(id)
-                .fetch_optional(state.pool())
-                .await?;
-        if let Some((user_id, name)) = owner {
-            let grant = Grant::machine_rotation(
-                cctui_server_kernel::store::acls::user_ceiling(state.pool(), user_id).await?,
-            );
-            if let Err(e) = cctui_server_kernel::auth::register_key(
-                state.pool(),
-                cctui_server_kernel::auth::NewKey {
-                    user_id,
-                    key_hash: &hash,
-                    key_preview: Some(&preview),
-                    label: Some(&name),
-                    kind: "machine",
-                    machine_id: Some(id),
-                    dispatcher_id: None,
-                    session_id: None,
-                    passkey_id: None,
-                },
-                grant,
-            )
-            .await
-            {
-                tracing::warn!(machine_id = %id, "failed to register rotated machine key in auth_keys: {e}");
-            }
-        }
-    }
+    tx.commit().await?;
     state.auth_config().purge(&old_hash);
-    tracing::info!(machine_id = %id, "machine key rotated");
+    for retired in &retired {
+        state.auth_config().purge(retired);
+    }
+    tracing::info!(machine_id = %id, ?expires_at, "machine key rotated");
     Ok(Json(RotateResponse { id, key: token }))
+}
+
+/// The replacement key's expiry, with the machine's keys locked: a live key's
+/// own, else a renewal bounded by `caller`.
+async fn rotation_lifetime(
+    tx: &mut sqlx::PgConnection,
+    caller: &AuthContext,
+    machine_id: Uuid,
+) -> Result<Option<DateTime<Utc>>, AppError> {
+    let keys: Vec<(Option<DateTime<Utc>>, bool)> = sqlx::query_as(
+        "SELECT expires_at, expires_at IS NULL OR expires_at > now() FROM auth_keys \
+         WHERE machine_id = $1 AND revoked_at IS NULL ORDER BY id FOR UPDATE",
+    )
+    .bind(machine_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let live: Vec<Option<DateTime<Utc>>> =
+        keys.into_iter().filter_map(|(at, live)| live.then_some(at)).collect();
+    if !live.is_empty() {
+        return Ok(if live.contains(&None) { None } else { live.into_iter().max().flatten() });
+    }
+    let ceiling = cctui_server_kernel::store::acls::user_ceiling(&mut *tx, caller.user_id).await?;
+    if ceiling.is_subset(&caller.scopes) {
+        Ok(caller.expires_at)
+    } else {
+        Err(AppError::new(
+            StatusCode::CONFLICT,
+            "this machine's key has expired: re-enroll the machine, or renew it with an admin \
+             key that holds your full ceiling",
+        ))
+    }
 }
 
 // ===========================================================================
