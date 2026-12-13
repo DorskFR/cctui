@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { dispatcherColumns, enrolledLifetime, formatExpiry, keyExpiry, permanentChoice } from './dispatchers.logic.ts';
+import { dispatcherColumns, enrolledLifetime, formatExpiry, keyExpiry, permanentChoice, relativeLabel } from './dispatchers.logic.ts';
 
 describe('keyExpiry', () => {
 	const now = Date.parse('2027-01-01T00:00:00Z');
@@ -88,8 +88,36 @@ describe('formatExpiry', () => {
 	const at = '2027-01-11T03:52:50Z';
 
 	it('writes the date in the UI language and names the zone', () => {
-		expect(formatExpiry(at, 'en', 'UTC')).toBe('Jan 11, 2027, 03:52 AM UTC');
+		expect(formatExpiry(at, 'en', 'UTC')).toBe('Jan 11, 2027, 3:52 AM UTC');
 		expect(formatExpiry(at, 'fr', 'UTC')).toBe('11 janv. 2027, 03:52 UTC');
 		expect(formatExpiry(at, 'en', 'Asia/Tokyo')).toBe('Jan 11, 2027, 12:52 PM GMT+9');
+	});
+});
+
+describe('relativeLabel', () => {
+	const now = Date.parse('2027-01-01T00:00:00Z');
+	const at = (ms: number) => new Date(now + ms).toISOString();
+	const label = (ms: number, locale: string) => relativeLabel(at(ms), now, locale).replace(/\s/g, ' ');
+	const MIN = 60_000;
+	const DAY = 86_400_000;
+
+	it('reads like the rest of the UI in English', () => {
+		expect(label(29 * DAY, 'en')).toBe('in 29d');
+		expect(label(-MIN, 'en')).toBe('1m ago');
+		expect(label(-20_000, 'en')).toBe('20s ago');
+	});
+
+	it('is written in French under the French UI', () => {
+		expect(label(29 * DAY, 'fr')).toBe('dans 29 j');
+		expect(label(-MIN, 'fr')).toBe('il y a 1 min');
+	});
+
+	it('rounds to the nearest unit and carries across boundaries', () => {
+		expect(label(-(59 * MIN + 40_000), 'en')).toBe('1h ago');
+		expect(label(23 * 60 * MIN + 40 * MIN, 'en')).toBe('in 1d');
+	});
+
+	it('falls back to the date beyond a month', () => {
+		expect(label(70 * DAY, 'fr')).toBe('12 mars 2027');
 	});
 });

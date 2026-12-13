@@ -22,6 +22,8 @@ vi.mock('#lib/toast.svelte.ts', () => ({ toasts: { ok: vi.fn(), error: vi.fn() }
 
 import DispatchersPanel from './DispatchersPanel.svelte';
 import { toasts } from '#lib/toast.svelte.ts';
+import { setLocale } from '#lib/paraglide/runtime.js';
+import { m } from '#lib/paraglide/messages.js';
 
 let comp: ReturnType<typeof mount> | null = null;
 function cleanup() {
@@ -67,8 +69,8 @@ describe('DispatchersPanel renders a kit DataTable', () => {
 		const rows = document.querySelectorAll('tbody tr');
 		expect(rows).toHaveLength(2);
 		const buttons = [...rows[0].querySelectorAll('td:last-child button')];
-		expect(buttons.map((b) => b.textContent?.trim())[0]).toBe('Rename');
-		expect(buttons.at(-1)?.getAttribute('aria-label')).toBe('More actions: worker-a');
+		expect(buttons.map((b) => b.textContent?.trim())).toEqual(['Rename', 'Remove']);
+		expect(rows[0].querySelector('td:last-child [aria-label^="More actions"]')).toBeNull();
 		cleanup();
 
 		list.data = [];
@@ -134,7 +136,7 @@ describe('the enroll form offers a permanent key only to a session that may prov
 		expect(permanent.checked).toBe(false);
 		expect(permanent.disabled).toBe(true);
 		expect(document.body.textContent).toContain('This key was minted, not signed in with.');
-		expect(document.body.textContent).toContain('never expires, like the key you are signed in with');
+		expect(document.body.textContent).toContain("The dispatcher's key never expires, and neither does your current key.");
 		expect(document.body.textContent).not.toContain('expire with your session');
 
 		click(byText('[data-tsu="Modal"] button', 'Enroll'));
@@ -176,17 +178,17 @@ describe('the enroll form states the lifetime of the key it will enroll', () => 
 
 	it('says permanent when ticked, and the session expiry once unticked', async () => {
 		const permanent = await openWith(signedIn);
-		expect(document.body.textContent).toContain('Its key never expires: the dispatcher keeps working');
+		expect(document.body.textContent).toContain("The dispatcher's key never expires: it keeps working");
 		click(permanent);
 		await Promise.resolve();
-		expect(document.body.textContent).toContain('Its key expires on');
+		expect(document.body.textContent).toContain("The dispatcher's key expires on");
 		expect(document.body.textContent).toContain('2027');
 	});
 
 	it('names the missing scopes for a narrowed sign-in, and the date it will expire', async () => {
 		await openWith({ can_provision: false, sign_in: true, full_scopes: false, key_expires_at: '2027-01-11T03:52:50Z' });
 		expect(document.body.textContent).toContain('needs all of your account’s scopes, and this sign-in holds fewer');
-		expect(document.body.textContent).toContain('Its key expires on');
+		expect(document.body.textContent).toContain("The dispatcher's key expires on");
 	});
 
 	it('names both conditions when neither holds', async () => {
@@ -217,6 +219,9 @@ describe('the expiring-key warning', () => {
 
 		expect(document.body.textContent).toContain('“Permanent key” ticked');
 		expect(document.body.textContent).toContain('--permanent');
+		expect(document.body.textContent).toContain(
+			'a sign-in holding all of your scopes: a passkey, your primary key or a device login'
+		);
 		expect(document.body.textContent).not.toContain('such as the dispatcher CLI with your primary key');
 	});
 });
@@ -261,5 +266,36 @@ describe('the one-time key modal callout', () => {
 		click(byText('[data-tsu="Modal"] button', 'Enroll'));
 		await vi.waitFor(() => expect(document.body.textContent).toContain('Dispatcher enrolled'));
 		expect(document.body.textContent).not.toContain('This key expires on');
+	});
+});
+
+describe('relative times', () => {
+	afterEach(() => setLocale('en', { reload: false }));
+
+	it('follow the UI language in the Expires and Last seen columns', () => {
+		setLocale('fr', { reload: false });
+		list.isLoading = false;
+		list.data = [
+			row('soon', {
+				key_expires_at: new Date(Date.now() + 3 * 86_400_000 + 60_000).toISOString(),
+				last_seen_at: new Date(Date.now() - 60_000).toISOString()
+			})
+		];
+		comp = mount(DispatchersPanel, { target: document.body });
+		const text = (sel: string) => document.querySelector(sel)?.textContent?.replace(/\s+/g, ' ').trim();
+		expect(text('tbody .badge-warn')).toBe('dans 3 j');
+		expect(document.body.textContent?.replace(/\s+/g, ' ')).toContain('il y a 1 min');
+		expect(document.body.textContent).not.toMatch(/\bago\b|\bin 3d\b/);
+	});
+});
+
+describe('the French name of dispatchers', () => {
+	it('is the same in the settings sheet title and the panel', () => {
+		setLocale('fr', { reload: false });
+		try {
+			expect(m.settings_nav_dispatchers()).toBe(m.dispatch_heading());
+		} finally {
+			setLocale('en', { reload: false });
+		}
 	});
 });

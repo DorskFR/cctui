@@ -12,8 +12,8 @@
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { copyText } from '#lib/clipboard.ts';
 	import type { RowAction } from '@dorsk/tsumikit';
-	import { Badge, Button, Callout, Checkbox, ConfirmModal, DataTable, Field, Heading, Input, Modal, Select, Text, Timestamp } from '@dorsk/tsumikit';
-	import { STACK_BELOW, dispatcherColumns, enrolledLifetime, formatExpiry, keyExpiry, livenessLabel, livenessTone, permanentChoice, type Refusal } from '#lib/dispatchers.logic.ts';
+	import { Badge, Button, Callout, Checkbox, ConfirmModal, DataTable, Field, Heading, Input, Modal, Select, Text } from '@dorsk/tsumikit';
+	import { STACK_BELOW, dispatcherColumns, enrolledLifetime, formatExpiry, keyExpiry, relativeLabel, livenessLabel, livenessTone, permanentChoice, type Refusal } from '#lib/dispatchers.logic.ts';
 	import InlineCode, { SLOT } from '#lib/components/atoms/InlineCode.svelte';
 	import { m } from '#lib/paraglide/messages.js';
 	import { getLocale } from '#lib/paraglide/runtime.js';
@@ -183,12 +183,15 @@
 		{:else if expiry.state === 'expired'}
 			<Badge tone="danger">{m.dispatch_key_expired()}</Badge>
 		{:else}
-			<Badge tone="warn"><Timestamp value={expiry.at} mode="relative" tone="inherit" /></Badge>
+			<Badge tone="warn">{@render ago(expiry.at)}</Badge>
 		{/if}
 	</span>
 {/snippet}
+{#snippet ago(at: string)}
+	<time datetime={at} title={expiryText(at)}>{relativeLabel(at, clockNow(30_000), getLocale())}</time>
+{/snippet}
 {#snippet colSeen(d: UserDispatcher)}
-	<span class="cell"><Text tone="faint"><Timestamp value={d.last_seen_at} mode="relative" tone="inherit" /></Text></span>
+	<span class="cell"><Text tone="faint">{@render ago(d.last_seen_at)}</Text></span>
 {/snippet}
 
 <div class="bar row">
@@ -203,6 +206,7 @@
 	</Text>
 </div>
 
+<div class="table">
 <DataTable
 	columns={cols}
 	rows={rows}
@@ -214,10 +218,11 @@
 	loadingLabel={m.common_loading()}
 	empty={m.dispatch_empty()}
 	actions={rowActions}
-	moreLabel={m.dispatch_more_actions()}
+	inlineActions={2}
 	rowActionsLabel={m.dispatch_col_actions()}
 	cellSnippets={{ name: colName, kind: colKind, status: colStatus, key: colKey, expires: colExpires, seen: colSeen }}
 />
+</div>
 
 {#if editing !== undefined}
 	<Modal title={editing ? m.dispatch_modal_rename_title() : m.dispatch_modal_enroll_title()} onclose={close}>
@@ -333,6 +338,15 @@
 	}
 	.cell {
 		font-family: var(--font-sans);
+	}
+	.table :global(td.dt-actions) {
+		opacity: 1;
+	}
+	/* The kit gives a card title at least 12rem and lets it push the actions to
+	   their own line; here the name truncates so Rename and Remove keep its row. */
+	.table :global([data-stacked] tr td[data-role='title']) {
+		flex-basis: 0;
+		min-width: 0;
 	}
 	.key {
 		font-family: var(--font-mono);

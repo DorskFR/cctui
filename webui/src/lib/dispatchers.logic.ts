@@ -48,11 +48,33 @@ export function formatExpiry(at: string, locale: string, timeZone?: string): str
 		year: 'numeric',
 		month: 'short',
 		day: 'numeric',
-		hour: '2-digit',
+		hour: 'numeric',
 		minute: '2-digit',
 		timeZoneName: 'short',
 		timeZone
 	}).format(new Date(at));
+}
+
+const UNITS: [Intl.RelativeTimeFormatUnit, number, number][] = [
+	['second', 1, 60],
+	['minute', 60, 60],
+	['hour', 3_600, 24],
+	['day', 86_400, 31]
+];
+
+/** "in 29d" / "1m ago" in the UI language, rounded to the nearest unit (so
+ *  59m40s reads "1h"); past a month, the date. English keeps the narrow form
+ *  the rest of the UI uses; narrow French writes signs ("+29 j"), so French
+ *  takes the short one ("dans 29 j"). */
+export function relativeLabel(at: string, now: number, locale: string): string {
+	const seconds = (Date.parse(at) - now) / 1_000;
+	const style = locale.startsWith('en') ? 'narrow' : 'short';
+	const rtf = new Intl.RelativeTimeFormat(locale, { style, numeric: 'always' });
+	for (const [unit, size, limit] of UNITS) {
+		const n = Math.round(seconds / size);
+		if (Math.abs(n) < limit) return rtf.format(n, unit);
+	}
+	return new Intl.DateTimeFormat(locale, { dateStyle: 'medium' }).format(new Date(at));
 }
 
 /** Why the session may not enroll a permanent key. */
