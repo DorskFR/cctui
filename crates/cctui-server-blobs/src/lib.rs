@@ -15,3 +15,5 @@ pub mod image_blobs;
 pub mod routes;
 #[cfg(test)]
 mod test_db;
+#[cfg(test)]
+mod test_s3;

@@ -13,7 +13,7 @@ pub(crate) const OBJECT_LOCK_SHARED_SQL: &str =
 const OBJECT_TRY_LOCK_SQL: &str =
     "SELECT pg_try_advisory_xact_lock(hashtext('cctui_blob_object'), hashtext($1))";
 
-const ORPHAN_BATCH: usize = 1_000;
+const ORPHAN_BATCH: u16 = 1_000;
 pub const TEMP_FILE_GRACE: Duration = Duration::from_hours(1);
 
 #[derive(Default)]
@@ -47,7 +47,6 @@ impl Removed {
     }
 }
 
-/// Only the File store can be listed.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "reconcile_orphans"))]
 pub async fn reconcile_with(
     pool: &sqlx::PgPool,
@@ -55,10 +54,39 @@ pub async fn reconcile_with(
     grace: Duration,
     cursor: &OrphanCursor,
 ) -> sqlx::Result<Removed> {
-    let BlobStore::File(root) = store else { return Ok(Removed::default()) };
-    let names = names_after(root, cursor.get().as_deref()).await?;
-    cursor.set(if names.len() >= ORPHAN_BATCH { names.last().cloned() } else { None });
     let mut removed = Removed::default();
+    let candidates = match store {
+        BlobStore::Postgres => return Ok(removed),
+        BlobStore::File(root) => file_candidates(root, grace, cursor, &mut removed).await?,
+        BlobStore::S3 { client, prefix } => {
+            object_candidates(client, prefix, grace, cursor).await?
+        }
+    };
+    if candidates.is_empty() {
+        return Ok(removed);
+    }
+    let owned: Vec<String> =
+        sqlx::query_scalar("SELECT hash FROM daemon_blobs WHERE hash = ANY($1)")
+            .bind(&candidates)
+            .fetch_all(pool)
+            .await?;
+    for hash in candidates.iter().filter(|h| !owned.contains(h)) {
+        if remove_unowned(pool, store, hash, grace).await? {
+            removed.objects += 1;
+        }
+    }
+    Ok(removed)
+}
+
+/// Removes stale temporary files on the way; yields old object names.
+async fn file_candidates(
+    root: &Path,
+    grace: Duration,
+    cursor: &OrphanCursor,
+    removed: &mut Removed,
+) -> sqlx::Result<Vec<String>> {
+    let names = names_after(root, cursor.get().as_deref()).await?;
+    cursor.set(if names.len() >= usize::from(ORPHAN_BATCH) { names.last().cloned() } else { None });
     let mut candidates = Vec::new();
     for name in names {
         let path = root.join(&name);
@@ -71,25 +99,35 @@ pub async fn reconcile_with(
             candidates.push(name);
         }
     }
-    if candidates.is_empty() {
-        return Ok(removed);
-    }
-    let owned: Vec<String> =
-        sqlx::query_scalar("SELECT hash FROM daemon_blobs WHERE hash = ANY($1)")
-            .bind(&candidates)
-            .fetch_all(pool)
-            .await?;
-    for hash in candidates.iter().filter(|h| !owned.contains(h)) {
-        if remove_unowned(pool, root, hash, grace).await? {
-            removed.objects += 1;
-        }
-    }
-    Ok(removed)
+    Ok(candidates)
+}
+
+async fn object_candidates(
+    client: &cctui_aws::s3::S3Client,
+    prefix: &str,
+    grace: Duration,
+    cursor: &OrphanCursor,
+) -> sqlx::Result<Vec<String>> {
+    let page = client
+        .list_objects(prefix, cursor.get().as_deref(), ORPHAN_BATCH)
+        .await
+        .map_err(|e| sqlx::Error::Protocol(format!("{e:#}")))?;
+    cursor.set(if page.len() >= usize::from(ORPHAN_BATCH) {
+        page.last().map(|o| o.key.clone())
+    } else {
+        None
+    });
+    Ok(page
+        .into_iter()
+        .filter(|o| o.last_modified.elapsed().is_ok_and(|age| age >= grace))
+        .filter_map(|o| o.key.strip_prefix(prefix).map(str::to_owned))
+        .filter(|hash| is_sha256_hex(hash))
+        .collect())
 }
 
 async fn remove_unowned(
     pool: &sqlx::PgPool,
-    root: &Path,
+    store: &BlobStore,
     hash: &str,
     grace: Duration,
 ) -> sqlx::Result<bool> {
@@ -104,9 +142,20 @@ async fn remove_unowned(
             .bind(hash)
             .fetch_one(&mut *tx)
             .await?;
-    let path = root.join(hash);
-    let removed =
-        !owned && file_age(&path).await.is_some_and(|age| age >= grace) && remove(&path).await;
+    let removed = !owned
+        && match store {
+            BlobStore::File(root) => {
+                let path = root.join(hash);
+                file_age(&path).await.is_some_and(|age| age >= grace) && remove(&path).await
+            }
+            _ => match store.delete_external(hash).await {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::warn!(hash, "orphaned blob object not removed: {e:#}");
+                    false
+                }
+            },
+        };
     tx.commit().await?;
     Ok(removed)
 }
@@ -124,7 +173,7 @@ async fn names_after(root: &Path, after: Option<&str>) -> sqlx::Result<Vec<Strin
             continue;
         }
         names.insert(name);
-        if names.len() > ORPHAN_BATCH {
+        if names.len() > usize::from(ORPHAN_BATCH) {
             names.pop_last();
         }
     }
@@ -200,6 +249,50 @@ mod tests {
             assert!(root.join(&owned).exists(), "an object with a row stays");
             assert!(!root.join(format!(".{orphan}.stale")).exists());
             assert!(root.join(format!(".{fresh}.writing")).exists(), "a write may be running");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn the_orphan_pass_removes_s3_objects_without_a_row_only() {
+        crate::test_db::with_isolated_blobs("blob_orphans_s3", |pool| async move {
+            let (s3, store) = crate::test_s3::FakeS3::start().await;
+            let (orphan, bytes) = object("s3 orphan");
+            store.write_external(&orphan, &bytes).await.unwrap();
+            s3.age(&orphan, GRACE * 2);
+            let (fresh, bytes) = object("s3 fresh orphan");
+            store.write_external(&fresh, &bytes).await.unwrap();
+            let (owned, bytes) = object("s3 owned");
+            let mut conn = pool.acquire().await.unwrap();
+            crate::routes::store_blob_with(&mut conn, &store, &bytes, None).await.unwrap();
+            drop(conn);
+            s3.age(&owned, GRACE * 2);
+
+            let removed = reconcile_with(&pool, &store, GRACE, &OrphanCursor::new()).await;
+
+            assert_eq!(removed.unwrap(), Removed { temp_files: 0, objects: 1 });
+            assert!(!s3.holds(&orphan), "an old object without a row goes");
+            assert!(s3.holds(&fresh), "a young object may still be committing");
+            assert!(s3.holds(&owned), "an object with a row stays");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn the_orphan_pass_keeps_an_s3_object_whose_upload_has_not_committed() {
+        crate::test_db::with_isolated_blobs("blob_orphans_s3_in_flight", |pool| async move {
+            let (s3, store) = crate::test_s3::FakeS3::start().await;
+            let (hash, bytes) = object("s3 uploaded again");
+            store.write_external(&hash, &bytes).await.unwrap();
+            s3.age(&hash, GRACE * 2);
+
+            let mut upload = pool.begin().await.unwrap();
+            crate::routes::store_blob_with(&mut upload, &store, &bytes, None).await.unwrap();
+            let removed = reconcile_with(&pool, &store, GRACE, &OrphanCursor::new()).await;
+            upload.commit().await.unwrap();
+
+            assert_eq!(removed.unwrap(), Removed::default());
+            assert!(s3.holds(&hash), "the committed row keeps its object");
         })
         .await;
     }

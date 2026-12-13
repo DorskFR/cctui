@@ -434,6 +434,15 @@ async fn sweep_step(
     Ok(Step { examined, full })
 }
 
+const PAGE_SQL: &str = concat!(
+    "SELECT b.created_at, b.hash FROM daemon_blobs b \
+     WHERE b.created_at < now() - make_interval(secs => $1) \
+     AND ($3::timestamptz IS NULL OR (b.created_at, b.hash) > ($3, $4)) \
+     AND ($5::timestamptz IS NULL OR (b.created_at, b.hash) < ($5, $6)) AND ",
+    crate::unreferenced_blob!(),
+    " ORDER BY b.created_at, b.hash LIMIT $2",
+);
+
 /// Unreferenced blobs past the grace, in `(created_at, hash)` order, strictly
 /// between `after` and `before`.
 async fn eligible_page(
@@ -445,22 +454,15 @@ async fn eligible_page(
 ) -> sqlx::Result<Vec<SweepKey>> {
     let (after_at, after_hash) = after.cloned().unzip();
     let (before_at, before_hash) = before.cloned().unzip();
-    sqlx::query_as(concat!(
-        "SELECT b.created_at, b.hash FROM daemon_blobs b \
-         WHERE b.created_at < now() - make_interval(secs => $1) \
-         AND ($3::timestamptz IS NULL OR (b.created_at, b.hash) > ($3, $4)) \
-         AND ($5::timestamptz IS NULL OR (b.created_at, b.hash) < ($5, $6)) AND ",
-        crate::unreferenced_blob!(),
-        " ORDER BY b.created_at, b.hash LIMIT $2",
-    ))
-    .bind(grace)
-    .bind(limit)
-    .bind(after_at)
-    .bind(after_hash)
-    .bind(before_at)
-    .bind(before_hash)
-    .fetch_all(pool)
-    .await
+    sqlx::query_as(PAGE_SQL)
+        .bind(grace)
+        .bind(limit)
+        .bind(after_at)
+        .bind(after_hash)
+        .bind(before_at)
+        .bind(before_hash)
+        .fetch_all(pool)
+        .await
 }
 
 async fn oldest_passed_age(
@@ -1269,6 +1271,50 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(left, 0, "one pass keeps paging while pages come back full");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_sweep_page_reads_daemon_blobs_in_index_order() {
+        crate::test_db::with_isolated_blobs("blob_sweep_page_index", |pool| async move {
+            seed_metadata_rows(&pool, 2_000, "2 days").await;
+            let mut conn = pool.acquire().await.unwrap();
+            sqlx::raw_sql(
+                "ANALYZE daemon_blobs; SET enable_seqscan = off; \
+                 SET enable_hashjoin = off; SET enable_mergejoin = off",
+            )
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+            let plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "EXPLAIN {}",
+                PAGE_SQL
+                    .replace("$1", "86400::float8")
+                    .replace("$2", "100")
+                    .replace("$3::timestamptz", "'2000-01-01'::timestamptz")
+                    .replace("$3", "'2000-01-01'::timestamptz")
+                    .replace("$4", "''")
+                    .replace("$5::timestamptz", "NULL::timestamptz")
+                    .replace("($5, $6)", "(NULL::timestamptz, NULL::text)")
+            )))
+            .fetch_all(&mut *conn)
+            .await
+            .unwrap();
+            sqlx::raw_sql("RESET enable_seqscan; RESET enable_hashjoin; RESET enable_mergejoin")
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+            let plan = plan.join("\n");
+
+            let scan = plan
+                .lines()
+                .position(|l| l.contains("Scan using") && l.contains("on daemon_blobs b"));
+            let keyset = scan.and_then(|i| plan.lines().nth(i + 1)).is_some_and(|l| {
+                l.contains("Index Cond") && l.contains("ROW(created_at, hash) > ROW(")
+            });
+            assert!(keyset, "the cursor's keyset is an index condition: {plan}");
+            assert!(!plan.contains("Sort Key: b.created_at"), "{plan}");
         })
         .await;
     }
