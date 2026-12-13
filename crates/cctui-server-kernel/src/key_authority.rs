@@ -916,16 +916,22 @@ pub async fn is_env_admin_key(
         .await
 }
 
-/// Whether any of `key_ids` issued a worker key that is otherwise still live:
-/// its cached principal outlives the issuer until the whole cache is purged.
+/// Whether any of `key_ids` issued an unexpired worker key that is still live
+/// or was revoked together with it; its cached principal outlives the issuer.
+///
+/// A worker ended by its issuer's revocation carries the issuer's own
+/// `revoked_at` (one transaction), so the answer is the same before or after
+/// the revoke.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "issued_live_workers"))]
 pub async fn issued_live_workers(
     exec: impl PgExecutor<'_>,
     key_ids: &[Uuid],
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM auth_keys WHERE issuer_key_id = ANY($1) \
-         AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now()))",
+        "SELECT EXISTS (SELECT 1 FROM auth_keys w JOIN auth_keys i ON i.id = w.issuer_key_id \
+         WHERE i.id = ANY($1) \
+         AND (w.revoked_at IS NULL OR w.revoked_at = i.revoked_at) \
+         AND (w.expires_at IS NULL OR w.expires_at > now()))",
     )
     .bind(key_ids)
     .fetch_one(exec)
