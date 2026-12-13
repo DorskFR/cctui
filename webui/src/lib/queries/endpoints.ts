@@ -746,7 +746,6 @@ export const endpoints = {
     account?: string;
     provider?: string;
     pool?: string;
-    permanent?: boolean;
   }) =>
     api.post<EnrollDispatcherResponse>("/dispatcher/enroll", body),
   updateDispatcher: (id: string, body: RenameDispatcher) =>

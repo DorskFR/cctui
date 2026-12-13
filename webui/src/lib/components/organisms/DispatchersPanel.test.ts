@@ -7,13 +7,9 @@ const list = { isLoading: true, data: undefined as UserDispatcher[] | undefined 
 const pools = { data: [] as { id: string; name: string }[] };
 const rename = vi.fn();
 const enroll = vi.fn(async () => ({ dispatcher_id: 'd', dispatcher_key: 'k', server_version: 'x', expires_at: null as string | null }));
-type Me = { can_provision: boolean; sign_in: boolean; full_scopes: boolean; key_expires_at: string | null };
-const me = { data: undefined as Me | undefined };
-const signedIn: Me = { can_provision: true, sign_in: true, full_scopes: true, key_expires_at: '2027-01-11T03:52:50Z' };
 vi.mock('#lib/queries/index.ts', () => ({
 	useUserDispatchers: () => list,
 	useDispatcherActions: () => ({ enroll, rename, remove: vi.fn() }),
-	useMe: () => me,
 	useAccounts: () => ({ data: [] }),
 	useAccountPools: () => pools,
 	primaryProvider: () => null
@@ -105,49 +101,45 @@ describe('the default binding picker', () => {
 	});
 });
 
-describe('the enroll form offers a permanent key only to a session that may provision', () => {
+describe('the enroll form', () => {
 	async function openEnroll() {
 		list.isLoading = false;
 		list.data = [];
 		comp = mount(DispatchersPanel, { target: document.body });
-		click(byText('button', 'Enroll dispatcher'));
+		click(document.querySelector('.intro button'));
 		await Promise.resolve();
-		const name = document.querySelector('[data-tsu="Modal"] input:not([type="checkbox"])') as HTMLInputElement;
+		const name = document.querySelector('[data-tsu="Modal"] input') as HTMLInputElement;
 		name.value = 'worker';
 		name.dispatchEvent(new Event('input', { bubbles: true }));
-		return document.querySelector('[data-tsu="Modal"] input[type="checkbox"]') as HTMLInputElement;
 	}
 
-	it('preselects it for a qualifying session and sends it', async () => {
-		me.data = signedIn;
-		enroll.mockClear();
-		const permanent = await openEnroll();
-		expect(permanent.checked).toBe(true);
-		expect(permanent.disabled).toBe(false);
-
-		click(byText('[data-tsu="Modal"] button', 'Enroll'));
-		await Promise.resolve();
-		expect(enroll).toHaveBeenCalledWith(expect.objectContaining({ name: 'worker', permanent: true }));
+	it('offers no Permanent key option and says the key never expires', async () => {
+		await openEnroll();
+		const modal = document.querySelector('[data-tsu="Modal"]') as HTMLElement;
+		expect(modal.querySelector('input[type="checkbox"]')).toBeNull();
+		expect(modal.textContent).toContain("The dispatcher's key never expires: it works until you remove the dispatcher.");
+		expect(modal.textContent).not.toMatch(/Permanent key|session|current key|expires on|sign-in/);
 	});
 
-	it('disables it with the reason otherwise, and enrolls a key that lasts as long as the current one', async () => {
-		me.data = { can_provision: false, sign_in: false, full_scopes: true, key_expires_at: null };
+	it('enrolls without asking for a permanent key', async () => {
 		enroll.mockClear();
-		const permanent = await openEnroll();
-		expect(permanent.checked).toBe(false);
-		expect(permanent.disabled).toBe(true);
-		expect(document.body.textContent).toContain('This key was minted, not signed in with.');
-		const hints = [...document.querySelectorAll('[data-tsu="Modal"] .lifetime-hints p')].map((p) =>
-			p.textContent?.trim()
-		);
-		expect(hints).toEqual([
-			"The dispatcher's key never expires, and neither does your current key.",
-			'A permanent key needs a sign-in: a passkey, your primary key or a device login. This key was minted, not signed in with.'
-		]);
-
+		await openEnroll();
 		click(byText('[data-tsu="Modal"] button', 'Enroll'));
 		await Promise.resolve();
-		expect(enroll).toHaveBeenCalledWith(expect.objectContaining({ permanent: false }));
+		expect(enroll).toHaveBeenCalledWith(expect.objectContaining({ name: 'worker' }));
+		expect(enroll.mock.calls[0]).toEqual([expect.not.objectContaining({ permanent: expect.anything() })]);
+	});
+
+	it('says the same in French, without tying the key to the session', async () => {
+		setLocale('fr', { reload: false });
+		try {
+			await openEnroll();
+			const text = document.querySelector('[data-tsu="Modal"]')?.textContent ?? '';
+			expect(text).toContain('La clé du dispatcher n’expire jamais : elle fonctionne jusqu’à ce que vous retiriez le dispatcher.');
+			expect(text).not.toMatch(/permanente|session|clé actuelle/);
+		} finally {
+			setLocale('en', { reload: false });
+		}
 	});
 });
 
@@ -155,12 +147,11 @@ describe('the one-time key modal', () => {
 	it('opens after an enroll with no toast over its Copy and Close buttons', async () => {
 		list.isLoading = false;
 		list.data = [];
-		me.data = signedIn;
 		vi.mocked(toasts.ok).mockClear();
 		comp = mount(DispatchersPanel, { target: document.body });
 		click(byText('button', 'Enroll dispatcher'));
 		await Promise.resolve();
-		const name = document.querySelector('[data-tsu="Modal"] input:not([type="checkbox"])') as HTMLInputElement;
+		const name = document.querySelector('[data-tsu="Modal"] input') as HTMLInputElement;
 		name.value = 'worker';
 		name.dispatchEvent(new Event('input', { bubbles: true }));
 		click(byText('[data-tsu="Modal"] button', 'Enroll'));
@@ -171,43 +162,10 @@ describe('the one-time key modal', () => {
 	});
 });
 
-describe('the enroll form states the lifetime of the key it will enroll', () => {
-	async function openWith(data: Me) {
-		me.data = data;
-		list.isLoading = false;
-		list.data = [];
-		comp = mount(DispatchersPanel, { target: document.body });
-		click(byText('button', 'Enroll dispatcher'));
-		await Promise.resolve();
-		return document.querySelector('[data-tsu="Modal"] input[type="checkbox"]') as HTMLInputElement;
-	}
-
-	it('says permanent when ticked, and the session expiry once unticked', async () => {
-		const permanent = await openWith(signedIn);
-		expect(document.body.textContent).toContain("The dispatcher's key never expires: it keeps working");
-		click(permanent);
-		await Promise.resolve();
-		expect(document.body.textContent).toContain("The dispatcher's key expires on");
-		expect(document.body.textContent).toContain('2027');
-	});
-
-	it('names the missing scopes for a narrowed sign-in, and the date it will expire', async () => {
-		await openWith({ can_provision: false, sign_in: true, full_scopes: false, key_expires_at: '2027-01-11T03:52:50Z' });
-		expect(document.body.textContent).toContain('needs all of your account’s scopes, and this sign-in holds fewer');
-		expect(document.body.textContent).toContain("The dispatcher's key expires on");
-	});
-
-	it('names both conditions when neither holds', async () => {
-		await openWith({ can_provision: false, sign_in: false, full_scopes: false, key_expires_at: null });
-		expect(document.body.textContent).toContain('This key is neither.');
-	});
-});
-
 describe('the expiring-key warning', () => {
-	it('points at the Permanent key option and the CLI flag', async () => {
+	it('gives the date alone, with no Permanent key option or CLI flag to point at', async () => {
 		list.isLoading = false;
 		list.data = [];
-		me.data = { ...signedIn, can_provision: false, sign_in: false };
 		enroll.mockResolvedValueOnce({
 			dispatcher_id: 'd',
 			dispatcher_key: 'k',
@@ -217,19 +175,15 @@ describe('the expiring-key warning', () => {
 		comp = mount(DispatchersPanel, { target: document.body });
 		click(byText('button', 'Enroll dispatcher'));
 		await Promise.resolve();
-		const name = document.querySelector('[data-tsu="Modal"] input:not([type="checkbox"])') as HTMLInputElement;
+		const name = document.querySelector('[data-tsu="Modal"] input') as HTMLInputElement;
 		name.value = 'worker';
 		name.dispatchEvent(new Event('input', { bubbles: true }));
 		click(byText('[data-tsu="Modal"] button', 'Enroll'));
 		await vi.waitFor(() => expect(document.body.textContent).toContain('This key expires on'));
 
-		expect(document.body.textContent).toContain('“Permanent key” ticked');
-		expect(document.body.textContent).toContain('--permanent');
-		expect(document.body.textContent).toContain(
-			'a sign-in holding all of your scopes: a passkey, your primary key or a device login'
-		);
 		const callout = document.querySelector('[data-tsu="Modal"] [data-tsu="Callout"]');
-		expect(callout?.textContent).toContain('It ends with the key you enrolled from.');
+		expect(callout?.textContent?.trim()).toMatch(/^This key expires on .*2027/);
+		expect(document.body.textContent).not.toMatch(/Permanent key|--permanent|enrolled from|sign-in/);
 	});
 });
 
@@ -263,16 +217,17 @@ describe('the one-time key modal callout', () => {
 	it('stays hidden when the enrolled key never expires', async () => {
 		list.isLoading = false;
 		list.data = [];
-		me.data = signedIn;
 		comp = mount(DispatchersPanel, { target: document.body });
 		click(byText('button', 'Enroll dispatcher'));
 		await Promise.resolve();
-		const name = document.querySelector('[data-tsu="Modal"] input:not([type="checkbox"])') as HTMLInputElement;
+		const name = document.querySelector('[data-tsu="Modal"] input') as HTMLInputElement;
 		name.value = 'worker';
 		name.dispatchEvent(new Event('input', { bubbles: true }));
 		click(byText('[data-tsu="Modal"] button', 'Enroll'));
 		await vi.waitFor(() => expect(document.body.textContent).toContain('Dispatcher enrolled'));
 		expect(document.body.textContent).not.toContain('This key expires on');
+		expect(document.querySelector('[data-tsu="Modal"] [data-tsu="Callout"]')).toBeNull();
+		expect(document.body.textContent).toContain('This key never expires.');
 	});
 });
 
@@ -329,7 +284,6 @@ describe('a date the browser cannot read', () => {
 	it('still reveals the one-time key, with the date as given', async () => {
 		list.isLoading = false;
 		list.data = [];
-		me.data = signedIn;
 		enroll.mockResolvedValueOnce({
 			dispatcher_id: 'd',
 			dispatcher_key: 'the-key',
@@ -339,25 +293,12 @@ describe('a date the browser cannot read', () => {
 		comp = mount(DispatchersPanel, { target: document.body });
 		click(byText('button', 'Enroll dispatcher'));
 		await Promise.resolve();
-		const name = document.querySelector('[data-tsu="Modal"] input:not([type="checkbox"])') as HTMLInputElement;
+		const name = document.querySelector('[data-tsu="Modal"] input') as HTMLInputElement;
 		name.value = 'worker';
 		name.dispatchEvent(new Event('input', { bubbles: true }));
 		click(byText('[data-tsu="Modal"] button', 'Enroll'));
 		await vi.waitFor(() => expect(document.body.textContent).toContain('the-key'));
 		expect(document.body.textContent).toContain('This key expires on 2027-01-11T03:52:50.123456789+09:00[Asia/Tokyo]');
-	});
-});
-
-describe('the enroll scope refusal', () => {
-	it('names the enroll scope when the account lacks it', async () => {
-		me.data = { can_provision: false, sign_in: true, full_scopes: true, key_expires_at: null };
-		list.isLoading = false;
-		list.data = [];
-		comp = mount(DispatchersPanel, { target: document.body });
-		click(byText('button', 'Enroll dispatcher'));
-		await Promise.resolve();
-		expect(document.body.textContent).toContain('A permanent key needs the enroll scope, which your account doesn’t have.');
-		expect(document.body.textContent).not.toContain('this sign-in holds fewer');
 	});
 });
 
@@ -386,26 +327,6 @@ describe('v4 re-shoot fixes', () => {
 		const button = byText('button', 'Enroll dispatcher');
 		const intro = button?.closest('.intro');
 		expect(intro?.textContent).toContain('/dispatch');
-	});
-
-	it('keeps the CLI flag in one unbreakable code span', async () => {
-		me.data = { ...signedIn, can_provision: false, sign_in: false };
-		enroll.mockResolvedValueOnce({
-			dispatcher_id: 'd',
-			dispatcher_key: 'k',
-			server_version: 'x',
-			expires_at: '2027-01-11T03:52:50Z'
-		});
-		mountRows([]);
-		click(byText('button', 'Enroll dispatcher'));
-		await Promise.resolve();
-		const name = document.querySelector('[data-tsu="Modal"] input:not([type="checkbox"])') as HTMLInputElement;
-		name.value = 'worker';
-		name.dispatchEvent(new Event('input', { bubbles: true }));
-		click(byText('[data-tsu="Modal"] button', 'Enroll'));
-		await vi.waitFor(() => expect(document.body.textContent).toContain('This key expires on'));
-		const flag = byText('[data-tsu="Callout"] .v-code', '--permanent');
-		expect(flag?.classList.contains('nowrap')).toBe(true);
 	});
 
 	it('names Settings the same way in the French nav and page title', () => {

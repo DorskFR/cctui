@@ -5,14 +5,13 @@
 		useDispatcherActions,
 		useAccounts,
 		useAccountPools,
-		useMe,
 		primaryProvider,
 		type UserDispatcher,
 	} from '#lib/queries/index.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { copyText } from '#lib/clipboard.ts';
-	import { Badge, Button, Callout, Checkbox, ConfirmModal, DataTable, Field, Heading, Input, Modal, Select, Text } from '@dorsk/tsumikit';
-	import { STACK_BELOW, dispatcherColumns, enrolledLifetime, formatExpiry, keyExpiry, relativeLabel, livenessLabel, livenessTone, permanentChoice, type Refusal } from '#lib/dispatchers.logic.ts';
+	import { Badge, Button, Callout, ConfirmModal, DataTable, Field, Heading, Input, Modal, Select, Text } from '@dorsk/tsumikit';
+	import { STACK_BELOW, dispatcherColumns, formatExpiry, keyExpiry, relativeLabel, livenessLabel, livenessTone } from '#lib/dispatchers.logic.ts';
 	import InlineCode, { SLOT } from '#lib/components/atoms/InlineCode.svelte';
 	import { m } from '#lib/paraglide/messages.js';
 	import { getLocale } from '#lib/paraglide/runtime.js';
@@ -29,18 +28,9 @@
 	// Embedded under a page that already shows an <h1>, the panel's own heading
 	// drops a level; standalone it stays an <h1>.
 	let { heading = true }: { heading?: boolean } = $props();
-	const uid = $props.id();
 
 	const dispatchers = useUserDispatchers();
 	const actions = useDispatcherActions();
-	const me = useMe();
-	const lifetime = $derived(permanentChoice(me.data));
-	const refusalText: Record<Refusal, () => string> = {
-		not_sign_in: m.dispatch_permanent_needs_sign_in,
-		missing_scopes: m.dispatch_permanent_needs_scopes,
-		missing_enroll: m.dispatch_permanent_needs_enroll,
-		both: m.dispatch_permanent_needs_both
-	};
 
 	// Enroll editor state. `editing` holds the id when renaming, null when
 	// enrolling fresh, undefined when the editor is closed. Declared before
@@ -61,11 +51,8 @@
 	// or '' for none. The NUL separator can't appear in a name, so the split is
 	// safe. One control, because the two bindings are mutually exclusive.
 	let binding = $state('');
-	let permanent = $state(false);
-	const permanentShown = $derived(permanent && lifetime.available);
 
 	const expiryText = (at: string) => formatExpiry(at, getLocale());
-	const outcome = $derived(enrolledLifetime(me.data, permanent));
 
 	const bindingOf = (d: UserDispatcher) =>
 		d.default_account
@@ -95,7 +82,6 @@
 
 	function openEnroll() {
 		resetForm();
-		permanent = lifetime.preselect;
 		editing = null;
 	}
 
@@ -127,7 +113,6 @@
 					kind,
 					...(kindTag === 'acct' ? { account: first, provider } : {}),
 					...(kindTag === 'pool' ? { pool: first } : {}),
-					permanent: permanentShown,
 				});
 				close();
 				newKey = r.dispatcher_key;
@@ -154,8 +139,6 @@
 	const rows = $derived([...(dispatchers.data ?? [])]);
 
 	const cols = dispatcherColumns();
-
-	const expiringHint = $derived(m.dispatch_key_expiring_hint({ flag: SLOT }).split(SLOT));
 </script>
 
 {#snippet colName(d: UserDispatcher)}
@@ -240,31 +223,7 @@
 					<Text as="p" tone="muted" size="sm">
 						{m.dispatch_enroll_hint()}
 					</Text>
-					<div class="lifetime">
-						<Checkbox
-							checked={permanentShown}
-							onchange={(e) => (permanent = e.currentTarget.checked)}
-							disabled={!lifetime.available}
-							label={m.dispatch_permanent_label()}
-							aria-describedby="{uid}-lifetime"
-						/>
-						<div id="{uid}-lifetime" class="lifetime-hints">
-							{#if outcome}
-								<Text as="p" tone="muted" size="sm">
-									{#if outcome.kind === 'permanent'}
-										{m.dispatch_lifetime_permanent()}
-									{:else if outcome.kind === 'never'}
-										{m.dispatch_lifetime_never()}
-									{:else}
-										{m.dispatch_lifetime_expires({ at: expiryText(outcome.at) })}
-									{/if}
-								</Text>
-							{/if}
-							{#if lifetime.refusal}
-								<Text as="p" tone="muted" size="sm">{refusalText[lifetime.refusal]()}</Text>
-							{/if}
-						</div>
-					</div>
+					<Text as="p" tone="muted" size="sm">{m.dispatch_lifetime_never()}</Text>
 				{/if}
 				<Field label={m.dispatch_field_default_binding()}>
 					<Select bind:value={binding}>
@@ -301,9 +260,9 @@
 				</Text>
 				<div class="keybox"><code>{newKey}</code></div>
 				{#if newKeyExpiresAt}
-					<Callout tone="warn" title={m.dispatch_key_expiring_title({ at: expiryText(newKeyExpiresAt) })}>
-						{expiringHint[0]}<Text variant="code" nowrap>--permanent</Text>{expiringHint[1]}
-					</Callout>
+					<Callout tone="warn" title={m.dispatch_key_expiring_title({ at: expiryText(newKeyExpiresAt) })} />
+				{:else}
+					<Text as="p" tone="muted" size="sm">{m.dispatch_key_never_expires()}</Text>
 				{/if}
 			</div>
 		{/snippet}
@@ -369,16 +328,6 @@
 		font-family: var(--font-mono);
 		font-size: var(--fs-sm);
 		color: var(--text-faint);
-	}
-	.lifetime-hints {
-		display: flex;
-		flex-direction: column;
-		gap: var(--sp-1);
-	}
-	.lifetime {
-		display: flex;
-		flex-direction: column;
-		gap: var(--sp-1);
 	}
 	.editor-body {
 		display: flex;

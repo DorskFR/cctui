@@ -1,7 +1,6 @@
 // Pure helpers for the dispatchers page — no Svelte/reactive state, so they live
 // outside the component and are unit-testable on their own.
 import type { Column } from '@dorsk/tsumikit';
-import type { MeResponse } from '@bindings/MeResponse';
 import type { UserDispatcher } from '#lib/queries/index.ts';
 import { m } from '#lib/paraglide/messages.js';
 
@@ -91,37 +90,6 @@ export function relativeLabel(
 		if (Math.abs(n) < limit) return rtf.format(pastOnly && n === 0 ? -0 : n, unit);
 	}
 	return new Intl.DateTimeFormat(locale, { dateStyle: 'medium' }).format(new Date(at));
-}
-
-/** Why the session may not enroll a permanent key. */
-export type Refusal = 'not_sign_in' | 'missing_scopes' | 'missing_enroll' | 'both';
-export type PermanentChoice = { available: boolean; preselect: boolean; refusal: Refusal | null };
-type MeFacts = Partial<Pick<MeResponse, 'can_provision' | 'sign_in' | 'full_scopes' | 'key_expires_at'>>;
-
-/** Whether the enroll form may offer a permanent key, from `/me`, and which
- *  condition fails when it may not. Unknown is treated as unavailable. */
-export function permanentChoice(me: MeFacts | undefined): PermanentChoice {
-	const available = me?.can_provision === true;
-	if (available || !me) return { available, preselect: available, refusal: null };
-	const refusal: Refusal =
-		!me.sign_in && !me.full_scopes
-			? 'both'
-			: !me.sign_in
-				? 'not_sign_in'
-				: me.full_scopes
-					? 'missing_enroll'
-					: 'missing_scopes';
-	return { available, preselect: false, refusal };
-}
-
-export type Lifetime = { kind: 'permanent' } | { kind: 'never' } | { kind: 'expires'; at: string };
-
-/** How long the key this form enrolls will live: permanent when ticked and
- *  allowed, otherwise as long as the key the session is signed in with. */
-export function enrolledLifetime(me: MeFacts | undefined, permanent: boolean): Lifetime | null {
-	if (permanent && me?.can_provision) return { kind: 'permanent' };
-	if (!me) return null;
-	return me.key_expires_at ? { kind: 'expires', at: me.key_expires_at } : { kind: 'never' };
 }
 
 /** Below this the fixed columns leave the name too little room, so rows stack. */
