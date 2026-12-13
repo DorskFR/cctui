@@ -151,6 +151,31 @@ async fn require_full_human_credential(pool: &PgPool, ctx: &AuthContext) -> ApiR
     Ok(())
 }
 
+/// A passkey opens a provisioning sign-in, so only a provisioning sign-in may
+/// add one: the account's primary key, an existing passkey session or a device
+/// login approved by one, holding the account's whole ceiling.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "require_provisioning_sign_in", user_id = %ctx.user_id))]
+async fn require_provisioning_sign_in(
+    pool: &PgPool,
+    ctx: &AuthContext,
+    headers: &HeaderMap,
+) -> ApiResult<()> {
+    use cctui_server_kernel::key_authority::{Provisioner, lock_caller};
+    let refused = || {
+        AppError::new(
+            StatusCode::FORBIDDEN,
+            "only your account key or a passkey can add a passkey: sign in with one",
+        )
+    };
+    let hash = auth::bearer_or_cookie(headers).map(|t| auth::sha256_hex(&t)).ok_or_else(refused)?;
+    let mut tx = pool.begin().await?;
+    let caller = lock_caller(&mut tx, ctx, &hash, ctx.user_id).await?.ok_or_else(refused)?;
+    let ceiling = cctui_server_kernel::store::acls::user_ceiling(&mut *tx, ctx.user_id).await?;
+    let proof = Provisioner::verify(&mut tx, &caller, &hash, &ceiling).await?;
+    tx.commit().await?;
+    proof.map(drop).ok_or_else(refused)
+}
+
 /// Marks the interactive sign-in a key was presented with.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "record_sign_in", key_id = %key_id))]
 pub async fn record_sign_in(
@@ -198,6 +223,7 @@ pub async fn register_start<S: AccountsHost>(
 ) -> ApiResult<Json<PasskeyChallenge>> {
     let pool = state.kernel_pool();
     require_full_human_credential(pool, &ctx).await?;
+    require_provisioning_sign_in(pool, &ctx, &headers).await?;
     let passkeys = relying_party(&state)?;
     let proof = registration_proof(pool, &ctx, &headers).await?;
     let name = sqlx::query_scalar::<_, String>("SELECT name FROM users WHERE id = $1")
@@ -227,10 +253,12 @@ pub async fn register_start<S: AccountsHost>(
 pub async fn register_finish<S: AccountsHost>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
+    headers: HeaderMap,
     Json(req): Json<PasskeyRegisterFinish>,
 ) -> ApiResult<Json<PasskeyRow>> {
     let pool = state.kernel_pool();
     require_full_human_credential(pool, &ctx).await?;
+    require_provisioning_sign_in(pool, &ctx, &headers).await?;
     let passkeys = relying_party(&state)?;
     let label = normalize_label(req.label.as_deref())?;
     let credential: RegisterPublicKeyCredential = parse(req.credential)?;

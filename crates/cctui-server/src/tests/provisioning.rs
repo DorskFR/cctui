@@ -1,15 +1,22 @@
 use std::time::Instant;
 
 use axum::Json;
+use axum::body::Body;
 use axum::extract::State;
-use axum::http::{Method, StatusCode};
+use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use cctui_proto::api::DaemonAuthRequest;
-use cctui_server_kernel::auth::{NewKey, Scope, mint_secret, register_key, sha256_hex, user_token};
+use cctui_server_kernel::auth::{
+    AUTH_COOKIE, NewKey, Scope, mint_secret, register_key, sha256_hex, user_token,
+};
+use cctui_server_kernel::context::KernelContext;
 use cctui_server_kernel::key_authority::{Grant, replace_key_scopes};
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
 use sqlx::postgres::PgPoolOptions;
+use tower::ServiceExt;
 use uuid::Uuid;
+
+use cctui_server_accounts::routes::auth::{LoginRequest, login};
 
 use super::enroll_authority::{
     Enrolled, Key, USER, approve, call, cleanup, device_grant, enroll, enrolled_key, expiry_of,
@@ -54,6 +61,49 @@ async fn enroll_permanent(state: &AppState, enroller: &str, what: Enrolled) -> (
     let (uri, mut body) = what.request();
     body["permanent"] = json!(true);
     call(state, enroller, Method::POST, uri, Some(body)).await
+}
+
+async fn primary_key(pool: &sqlx::PgPool, uid: Uuid) -> Key {
+    let primary = key(pool, uid, &USER, None).await;
+    sqlx::query("UPDATE users SET key_hash = $2 WHERE id = $1")
+        .bind(uid)
+        .bind(sha256_hex(&primary.token))
+        .execute(pool)
+        .await
+        .unwrap();
+    primary
+}
+
+async fn mint(db: &Db, uid: Uuid, by: &Key, expires_at: Option<DateTime<Utc>>) -> Key {
+    let uri = format!("/users/{uid}/tokens");
+    let body = json!({ "label": "minted", "expires_at": expires_at });
+    let (code, minted) = call(&db.state, &by.token, Method::POST, &uri, Some(body)).await;
+    assert_eq!(code, StatusCode::OK, "{minted}");
+    let token = minted["token"].as_str().expect("a minted token").to_owned();
+    let id = key_id(&db.pool, &token).await;
+    Key { token, id }
+}
+
+async fn key_id(pool: &sqlx::PgPool, token: &str) -> Uuid {
+    sqlx::query_scalar("SELECT id FROM auth_keys WHERE key_hash = $1")
+        .bind(sha256_hex(token))
+        .fetch_one(pool)
+        .await
+        .expect("the key is registered")
+}
+
+async fn kind_of(pool: &sqlx::PgPool, token: &str) -> String {
+    sqlx::query_scalar("SELECT kind FROM auth_keys WHERE key_hash = $1")
+        .bind(sha256_hex(token))
+        .fetch_one(pool)
+        .await
+        .expect("the key is registered")
+}
+
+async fn device_login(state: &AppState, pool: &sqlx::PgPool, approver: &Key) -> String {
+    let (device_code, user_code) = pending_device_login(pool).await;
+    approve(state, approver, &user_code).await;
+    poll_once(state, device_code).await.token.expect("the device key")
 }
 
 async fn enrolled_count(pool: &sqlx::PgPool, uid: Uuid) -> i64 {
@@ -134,19 +184,52 @@ async fn a_passkey_session_holding_the_ceiling_enrolls_a_permanent_key_on_reques
 }
 
 #[tokio::test]
-async fn a_device_login_enrolls_a_permanent_key_on_request() {
-    let name = "a_device_login_enrolls_a_permanent_key_on_request";
+async fn a_device_login_approved_by_a_sign_in_enrolls_a_permanent_key_on_request() {
+    let name = "a_device_login_approved_by_a_sign_in_enrolls_a_permanent_key_on_request";
     let Some(db) = db(name).await else { return };
     let me = seed_user(&db.pool, &USER).await;
-    let approver = key(&db.pool, me, &USER, None).await;
-    let (device_code, user_code) = pending_device_login(&db.pool).await;
-    approve(&db.state, &approver, &user_code).await;
-    let device = poll_once(&db.state, device_code).await.token.expect("the device key");
+    let primary = primary_key(&db.pool, me).await;
+    let session = passkey_session(&db.pool, me, &USER).await;
 
-    let (code, body) = enroll_permanent(&db.state, &device, Enrolled::Machine).await;
-    assert_eq!(code, StatusCode::OK, "{body}");
-    let (_, stored) = enrolled_key(&db.pool, &Enrolled::Machine.secret(&body)).await;
-    assert_eq!(stored, None, "a device login asked for a permanent machine, got {stored:?}");
+    for (approver, label) in [(&primary, "primary key"), (&session, "passkey session")] {
+        let device = device_login(&db.state, &db.pool, approver).await;
+        assert_eq!(kind_of(&db.pool, &device).await, "device", "approved by the {label}");
+        let (code, body) = enroll_permanent(&db.state, &device, Enrolled::Machine).await;
+        assert_eq!(code, StatusCode::OK, "approved by the {label}: {body}");
+        let (_, stored) = enrolled_key(&db.pool, &Enrolled::Machine.secret(&body)).await;
+        assert_eq!(stored, None, "approved by the {label}: asked permanent, got {stored:?}");
+    }
+    cleanup(&db.pool, &[me]).await;
+}
+
+#[tokio::test]
+async fn a_device_login_approved_by_a_delegated_key_cannot_enroll_a_permanent_key() {
+    let name = "a_device_login_approved_by_a_delegated_key_cannot_enroll_a_permanent_key";
+    let Some(db) = db(name).await else { return };
+    let me = seed_user(&db.pool, &USER).await;
+    let session = passkey_session(&db.pool, me, &USER).await;
+    let minted = mint(&db, me, &session, Some(Utc::now() + Duration::days(1))).await;
+    let lasting = key(&db.pool, me, &USER, None).await;
+
+    for (approver, label) in [(&minted, "minted 1-day key"), (&lasting, "permanent delegated key")]
+    {
+        let device = device_login(&db.state, &db.pool, approver).await;
+        assert_eq!(kind_of(&db.pool, &device).await, "user", "approved by a {label}");
+        let device_id = key_id(&db.pool, &device).await;
+        let (expiry, approver_expiry) =
+            (expiry_of(&db.pool, device_id).await, expiry_of(&db.pool, approver.id).await);
+        assert!(expiry.is_some(), "approved by a {label}: the device key never expires");
+        assert!(
+            approver_expiry.is_none_or(|end| expiry.is_some_and(|at| at <= end)),
+            "approved by a {label}: {expiry:?} outlives {approver_expiry:?}"
+        );
+        assert_eq!(device_grant(&db.pool, &device).await, names(&USER), "{label}");
+        for what in Enrolled::BOTH {
+            let (code, body) = enroll_permanent(&db.state, &device, what).await;
+            assert_eq!(code, StatusCode::FORBIDDEN, "{label}, {what:?}: got {body}");
+        }
+    }
+    assert_eq!(enrolled_count(&db.pool, me).await, 0, "nothing was enrolled");
     cleanup(&db.pool, &[me]).await;
 }
 
@@ -297,7 +380,7 @@ async fn a_device_login_holds_no_more_than_its_approver_still_does() {
     let name = "a_device_login_holds_no_more_than_its_approver_still_does";
     let Some(db) = db(name).await else { return };
     let me = seed_user(&db.pool, &USER).await;
-    let approver = key(&db.pool, me, &USER, None).await;
+    let approver = primary_key(&db.pool, me).await;
     let (device_code, user_code) = pending_device_login(&db.pool).await;
     approve(&db.state, &approver, &user_code).await;
 
@@ -307,6 +390,11 @@ async fn a_device_login_holds_no_more_than_its_approver_still_does() {
     let token = poll_once(&db.state, device_code).await.token.expect("the device key");
     let grant = device_grant(&db.pool, &token).await;
     assert_eq!(grant, names(&[Scope::Read]), "the approver now holds only read: {grant:?}");
+    assert_eq!(
+        kind_of(&db.pool, &token).await,
+        "user",
+        "an approver no longer holding the ceiling issues no sign-in"
+    );
     cleanup(&db.pool, &[me]).await;
 }
 
@@ -365,7 +453,7 @@ async fn a_device_claim_queues_on_the_owner_before_locking_the_approver_key() {
     let name = "a_device_claim_queues_on_the_owner_before_locking_the_approver_key";
     let Some(db) = db(name).await else { return };
     let me = seed_user(&db.pool, &USER).await;
-    let approver = key(&db.pool, me, &USER, None).await;
+    let approver = primary_key(&db.pool, me).await;
     let (device_code, user_code) = pending_device_login(&db.pool).await;
     approve(&db.state, &approver, &user_code).await;
 
@@ -385,6 +473,102 @@ async fn a_device_claim_queues_on_the_owner_before_locking_the_approver_key() {
     lock.commit().await.unwrap();
 
     let polled = claim.await.expect("the claim was not aborted as a deadlock victim");
-    assert!(polled.token.is_some(), "the approved device gets its key: {:?}", polled.status);
+    let token = polled.token.expect("the approved device gets its key");
+    assert_eq!(kind_of(&db.pool, &token).await, "device");
+    cleanup(&db.pool, &[me]).await;
+}
+
+fn with_passkeys(db: &Db) -> AppState {
+    let mut state = db.state.clone();
+    let passkeys = cctui_server_accounts::relying_party::build(
+        "https://cctui.example.com",
+        None,
+        db.pool.clone(),
+        b"test",
+    )
+    .expect("relying party");
+    state.passkeys = Some(std::sync::Arc::new(passkeys));
+    state
+}
+
+async fn browser_sign_in(state: &AppState, token: &str) {
+    let response = login(
+        State(state.clone()),
+        HeaderMap::new(),
+        Json(LoginRequest { token: token.to_owned() }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT, "the browser sign-in is accepted");
+}
+
+async fn by_cookie(state: &AppState, token: &str, uri: &str, body: Value) -> (StatusCode, Value) {
+    let (api, _, _) = crate::build_api_routes().into_parts();
+    let app = api
+        .layer(axum::middleware::from_fn(cctui_server_kernel::auth::auth_middleware))
+        .layer(axum::Extension(state.auth_config().clone()))
+        .with_state(state.clone());
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header(header::COOKIE, format!("{AUTH_COOKIE}={token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+async fn register(state: &AppState, token: &str) -> [(StatusCode, Value); 2] {
+    let started = by_cookie(state, token, "/passkeys/register/start", json!({})).await;
+    let bogus = json!({ "ceremony": "none", "credential": {} });
+    let finished = by_cookie(state, token, "/passkeys/register/finish", bogus).await;
+    [started, finished]
+}
+
+#[tokio::test]
+async fn a_delegated_key_signed_in_to_the_browser_cannot_add_a_passkey() {
+    let name = "a_delegated_key_signed_in_to_the_browser_cannot_add_a_passkey";
+    let Some(db) = db(name).await else { return };
+    let state = with_passkeys(&db);
+    let me = seed_user(&db.pool, &USER).await;
+    let session = passkey_session(&db.pool, me, &USER).await;
+    let minted = mint(&db, me, &session, Some(Utc::now() + Duration::hours(1))).await;
+    let lasting = key(&db.pool, me, &USER, None).await;
+
+    for (delegated, label) in
+        [(&minted, "minted 1-hour key"), (&lasting, "permanent delegated key")]
+    {
+        browser_sign_in(&state, &delegated.token).await;
+        for (step, (code, body)) in
+            ["start", "finish"].into_iter().zip(register(&state, &delegated.token).await)
+        {
+            assert_eq!(code, StatusCode::FORBIDDEN, "{label}, register {step}: {body}");
+        }
+    }
+    let passkeys: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM webauthn_credentials WHERE user_id = $1")
+            .bind(me)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(passkeys, 0, "no passkey was registered");
+    cleanup(&db.pool, &[me]).await;
+}
+
+#[tokio::test]
+async fn a_primary_key_signed_in_to_the_browser_may_add_its_first_passkey() {
+    let name = "a_primary_key_signed_in_to_the_browser_may_add_its_first_passkey";
+    let Some(db) = db(name).await else { return };
+    let state = with_passkeys(&db);
+    let me = seed_user(&db.pool, &USER).await;
+    let primary = primary_key(&db.pool, me).await;
+    browser_sign_in(&state, &primary.token).await;
+
+    let [(started, options), (finished, body)] = register(&state, &primary.token).await;
+    assert_eq!(started, StatusCode::OK, "register start: {options}");
+    assert!(options["ceremony"].is_string(), "{options}");
+    assert_eq!(finished, StatusCode::BAD_REQUEST, "past the gate to the credential: {body}");
     cleanup(&db.pool, &[me]).await;
 }
