@@ -75,7 +75,7 @@ async fn may_provision(
     let verified =
         cctui_server_kernel::key_authority::Provisioner::verify(&mut conn, ctx, &hash, &ceiling)
             .await?;
-    Ok(verified.is_some())
+    Ok(verified.is_some() && ctx.has(cctui_server_kernel::auth::Scope::Enroll))
 }
 
 /// `DELETE /api/v1/me/key` — revoke the credential the caller is holding, so
@@ -144,6 +144,9 @@ pub struct Retired {
 
 /// Retire `hash` everywhere auth reads it, inside the caller's transaction.
 ///
+/// Locks the owners' `users` rows before any `auth_keys` row, the order every
+/// key-management transaction takes.
+///
 /// Covers `auth_keys`, `user_tokens`, `machines`, `users.key_hash` and, for a
 /// dispatcher's key, its `dispatchers` row. Every revoke path goes through
 /// here: a mirror left live would keep the credential working.
@@ -153,6 +156,17 @@ pub async fn retire_hash(
     hash: &str,
 ) -> Result<Retired, sqlx::Error> {
     let logged = |table: &'static str| move |e: &sqlx::Error| tracing::error!(table, error = %e, "retiring a key failed");
+    sqlx::query(
+        "SELECT id FROM users WHERE key_hash = $1 \
+            OR id IN (SELECT user_id FROM auth_keys WHERE key_hash = $1 \
+                      UNION SELECT user_id FROM user_tokens WHERE token_hash = $1 \
+                      UNION SELECT user_id FROM machines WHERE key_hash = $1) \
+         ORDER BY id FOR UPDATE",
+    )
+    .bind(hash)
+    .execute(&mut **tx)
+    .await
+    .inspect_err(logged("users"))?;
     let owners: Vec<Option<uuid::Uuid>> = sqlx::query_scalar(
         "UPDATE auth_keys SET revoked_at = now() \
          WHERE key_hash = $1 AND revoked_at IS NULL RETURNING dispatcher_id",

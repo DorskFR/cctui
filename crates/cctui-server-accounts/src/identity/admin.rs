@@ -15,7 +15,9 @@ use cctui_server_kernel::auth::{
     AuthContext, Scope, machine_token, mint_secret, sha256_hex, user_token,
 };
 use cctui_server_kernel::error::AppError;
-use cctui_server_kernel::key_authority::{Grant, Locked, ManagedKey};
+use cctui_server_kernel::key_authority::{
+    self, Grant, Locked, ManagedKey, Provisioner, ends_within,
+};
 
 pub use cctui_proto::api::admin::{
     ApiKeyRow, CreateUserRequest, CreateUserResponse, MachineRow, MintKeyRequest, MintKeyResponse,
@@ -48,37 +50,30 @@ async fn require_human(pool: &sqlx::PgPool, ctx: &AuthContext) -> Result<(), App
 pub async fn create_user<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
+    headers: HeaderMap,
     Json(req): Json<CreateUserRequest>,
 ) -> Result<Json<CreateUserResponse>, AppError> {
     human_admin(state.pool(), &ctx).await?;
     if req.name.trim().is_empty() {
         return Err(AppError::new(StatusCode::BAD_REQUEST, "name required"));
     }
+    let mut tx = state.pool().begin().await?;
+    provisioning(&mut tx, &ctx, &headers, ctx.user_id).await?;
     let id = Uuid::new_v4();
-    let secret = mint_secret();
-    let token = user_token(&secret);
+    let token = user_token(&mint_secret());
     let hash = sha256_hex(&token);
     sqlx::query("INSERT INTO users (id, name, key_hash) VALUES ($1, $2, $3)")
         .bind(id)
         .bind(&req.name)
         .bind(&hash)
-        .execute(state.pool())
+        .execute(&mut *tx)
         .await?;
     // A fresh user's ceiling: everything but admin.
     let default_ceiling = [Scope::Read, Scope::Enroll, Scope::Spawn, Scope::Dispatch];
-    for scope in default_ceiling {
-        let _ = sqlx::query(
-            "INSERT INTO user_acls (user_id, scope) VALUES ($1, $2) ON CONFLICT DO NOTHING",
-        )
-        .bind(id)
-        .bind(scope.as_str())
-        .execute(state.pool())
-        .await;
-    }
-    // Register the primary key in the unified table with grant = ceiling.
+    cctui_server_kernel::store::acls::set_user_ceiling(&mut tx, id, &default_ceiling).await?;
     let preview = cctui_server_kernel::auth::token_preview(&token);
-    if let Err(e) = cctui_server_kernel::auth::register_key(
-        state.pool(),
+    cctui_server_kernel::auth::register_key(
+        &mut *tx,
         cctui_server_kernel::auth::NewKey {
             user_id: id,
             key_hash: &hash,
@@ -92,10 +87,8 @@ pub async fn create_user<S: IdentityContext>(
         },
         Grant::primary(default_ceiling.into()),
     )
-    .await
-    {
-        tracing::warn!("failed to register primary key in auth_keys: {e}");
-    }
+    .await?;
+    tx.commit().await?;
     tracing::info!(user_id = %id, name = %req.name, "user created");
     Ok(Json(CreateUserResponse { id, name: req.name, key: token }))
 }
@@ -142,9 +135,13 @@ pub async fn rotate_user<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
     Path(id): Path<Uuid>,
+    headers: HeaderMap,
 ) -> Result<Json<RotateResponse>, AppError> {
     human_admin(state.pool(), &ctx).await?;
-    let token = rotate_primary_key(state.pool(), id).await?;
+    let mut tx = state.pool().begin().await?;
+    provisioning(&mut tx, &ctx, &headers, id).await?;
+    let token = rotate_primary_key(&mut tx, id).await?;
+    tx.commit().await?;
     state.auth_config().purge_all();
     tracing::info!(user_id = %id, "user key rotated");
     Ok(Json(RotateResponse { id, key: token }))
@@ -155,31 +152,33 @@ pub async fn rotate_user<S: IdentityContext>(
 /// as its grant. One transaction holding the user row, so even concurrent
 /// rotations never leave two live keys or none. Returns the new plaintext token.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "rotate_primary_key", target_user_id = %id))]
-async fn rotate_primary_key(pool: &sqlx::PgPool, id: Uuid) -> Result<String, AppError> {
+async fn rotate_primary_key(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    id: Uuid,
+) -> Result<String, AppError> {
     let secret = mint_secret();
     let token = user_token(&secret);
     let hash = sha256_hex(&token);
     let preview = cctui_server_kernel::auth::token_preview(&token);
 
-    let mut tx = pool.begin().await?;
     let old_hash: Option<String> = sqlx::query_scalar(
         "SELECT key_hash FROM users WHERE id = $1 AND revoked_at IS NULL FOR UPDATE",
     )
     .bind(id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await?;
     let Some(old_hash) = old_hash else {
         return Err(AppError::new(StatusCode::NOT_FOUND, "user not found"));
     };
-    let ceiling = cctui_server_kernel::store::acls::user_ceiling(&mut *tx, id).await?;
-    crate::identity::me::retire_hash(&mut tx, &old_hash).await?;
+    let ceiling = cctui_server_kernel::store::acls::user_ceiling(&mut **tx, id).await?;
+    crate::identity::me::retire_hash(tx, &old_hash).await?;
     sqlx::query("UPDATE users SET key_hash = $1 WHERE id = $2")
         .bind(&hash)
         .bind(id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     cctui_server_kernel::auth::register_key(
-        &mut *tx,
+        &mut **tx,
         cctui_server_kernel::auth::NewKey {
             user_id: id,
             key_hash: &hash,
@@ -194,7 +193,6 @@ async fn rotate_primary_key(pool: &sqlx::PgPool, id: Uuid) -> Result<String, App
         Grant::primary(ceiling),
     )
     .await?;
-    tx.commit().await?;
     Ok(token)
 }
 
@@ -548,9 +546,9 @@ async fn delete_token_rows(
 /// Rotate a machine's key (admin only).
 ///
 /// `POST /admin/machines/{id}/rotate` issues a fresh key and retires the old
-/// one in one transaction. A live key's lifetime carries over; an expired or
-/// pre-`auth_keys` one is renewed only by a person's admin key holding its full
-/// ceiling, and never outlives that key.
+/// one in one transaction. A live key's lifetime carries over; a key outliving
+/// the caller, or the renewal of an expired or pre-`auth_keys` one (permanent),
+/// needs a sign-in holding its whole ceiling.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "rotate_machine", user_id = %ctx.user_id, machine_id = %id))]
 pub async fn rotate_machine<S: IdentityContext>(
     State(state): State<S>,
@@ -559,18 +557,24 @@ pub async fn rotate_machine<S: IdentityContext>(
     headers: HeaderMap,
 ) -> Result<Json<RotateResponse>, AppError> {
     human_admin(state.pool(), &ctx).await?;
-    let owner: Option<Uuid> =
-        sqlx::query_scalar("SELECT user_id FROM machines WHERE id = $1 AND revoked_at IS NULL")
+    let machine: Option<(Uuid, String)> =
+        sqlx::query_as("SELECT user_id, kind FROM machines WHERE id = $1 AND revoked_at IS NULL")
             .bind(id)
             .fetch_optional(state.pool())
             .await?;
-    let Some(owner) = owner else {
+    let Some((owner, kind)) = machine else {
         return Err(AppError::new(StatusCode::NOT_FOUND, "machine not found"));
     };
+    if kind == "dispatch" {
+        return Err(AppError::new(
+            StatusCode::CONFLICT,
+            "a dispatch machine has no key to rotate: its workers authenticate with \
+             session-bound keys from their dispatcher",
+        ));
+    }
     let mut tx = state.pool().begin().await?;
-    let caller = live_caller(&mut tx, &ctx, &headers, owner).await?;
-    forbid_or(&caller)?;
-    let expires_at = rotation_lifetime(&mut tx, &caller, id).await?;
+    let (caller, proof) = provisioner(&mut tx, &ctx, &headers, owner).await?;
+    let expires_at = rotation_lifetime(&mut tx, &caller, proof.is_some(), id).await?;
     let machine: Option<(String, String)> = sqlx::query_as(
         "SELECT name, key_hash FROM machines WHERE id = $1 AND revoked_at IS NULL FOR UPDATE",
     )
@@ -628,6 +632,7 @@ pub async fn rotate_machine<S: IdentityContext>(
 async fn rotation_lifetime(
     tx: &mut sqlx::PgConnection,
     caller: &AuthContext,
+    provisioner: bool,
     machine_id: Uuid,
 ) -> Result<Option<DateTime<Utc>>, AppError> {
     let keys: Vec<(Option<DateTime<Utc>>, bool)> = sqlx::query_as(
@@ -639,18 +644,22 @@ async fn rotation_lifetime(
     .await?;
     let live: Vec<Option<DateTime<Utc>>> =
         keys.into_iter().filter_map(|(at, live)| live.then_some(at)).collect();
-    if !live.is_empty() {
-        return Ok(if live.contains(&None) { None } else { live.into_iter().max().flatten() });
+    if live.is_empty() {
+        return if provisioner {
+            Ok(None)
+        } else {
+            Err(AppError::new(
+                StatusCode::CONFLICT,
+                "this machine's key has expired: re-enroll the machine, or renew it from a \
+                 sign-in holding your whole ceiling",
+            ))
+        };
     }
-    let ceiling = cctui_server_kernel::store::acls::user_ceiling(&mut *tx, caller.user_id).await?;
-    if ceiling.is_subset(&caller.scopes) {
-        Ok(caller.expires_at)
+    let kept = if live.contains(&None) { None } else { live.into_iter().max().flatten() };
+    if provisioner || ends_within(kept, caller.expires_at) {
+        Ok(kept)
     } else {
-        Err(AppError::new(
-            StatusCode::CONFLICT,
-            "this machine's key has expired: re-enroll the machine, or renew it with an admin \
-             key that holds your full ceiling",
-        ))
+        Err(AppError::new(StatusCode::FORBIDDEN, OUTLIVES))
     }
 }
 
@@ -667,6 +676,37 @@ fn self_or_admin(ctx: &AuthContext, target: Uuid) -> Result<(), AppError> {
     } else {
         Err(AppError::new(StatusCode::FORBIDDEN, "admin scope required"))
     }
+}
+
+const OUTLIVES: &str =
+    "only a sign-in holding its whole ceiling can issue a key that outlives the caller's own";
+
+/// The admin caller, locked with `owner` and narrowed to its live grant, and
+/// whether it may provision permanent keys.
+async fn provisioner(
+    tx: &mut sqlx::PgConnection,
+    ctx: &AuthContext,
+    headers: &HeaderMap,
+    owner: Uuid,
+) -> Result<(AuthContext, Option<Provisioner>), AppError> {
+    let caller = live_caller(tx, ctx, headers, owner).await?;
+    forbid_or(&caller)?;
+    let credential = credential_hash(headers)?;
+    let ceiling = cctui_server_kernel::store::acls::user_ceiling(&mut *tx, caller.user_id).await?;
+    let proof = Provisioner::verify(tx, &caller, &credential, &ceiling).await?;
+    Ok((caller, proof))
+}
+
+async fn provisioning(
+    tx: &mut sqlx::PgConnection,
+    ctx: &AuthContext,
+    headers: &HeaderMap,
+    owner: Uuid,
+) -> Result<Provisioner, AppError> {
+    provisioner(tx, ctx, headers, owner)
+        .await?
+        .1
+        .ok_or_else(|| AppError::new(StatusCode::FORBIDDEN, OUTLIVES))
 }
 
 fn credential_hash(headers: &HeaderMap) -> Result<String, AppError> {
@@ -693,11 +733,14 @@ async fn live_caller(
 /// `user_id` owns a live `key_id`, 403 unless the caller could have issued it.
 /// Returns the caller narrowed to its current grant; the owners and both keys
 /// stay locked until `tx` ends.
+type Allowed = fn(&AuthContext, bool, &ManagedKey) -> bool;
+
 async fn may_manage(
     tx: &mut sqlx::PgConnection,
     ctx: &AuthContext,
     headers: &HeaderMap,
     human: bool,
+    allowed: Allowed,
     user_id: Uuid,
     key_id: Uuid,
 ) -> Result<AuthContext, AppError> {
@@ -709,7 +752,7 @@ async fn may_manage(
         Locked::Missing => return Err(AppError::new(StatusCode::NOT_FOUND, "key not found")),
         Locked::Target { target, caller } => (target, caller),
     };
-    if cctui_server_kernel::key_authority::may_manage(&caller, human, &target) {
+    if allowed(&caller, human, &target) {
         Ok(caller)
     } else {
         Err(AppError::new(
@@ -886,7 +929,9 @@ pub async fn set_key_acls<S: IdentityContext>(
     self_or_admin(&ctx, user_id)?;
     let human = cctui_server_kernel::auth::is_human_credential(state.pool(), &ctx).await?;
     let mut tx = state.pool().begin().await?;
-    let caller = may_manage(&mut tx, &ctx, &headers, human, user_id, key_id).await?;
+    let caller =
+        may_manage(&mut tx, &ctx, &headers, human, key_authority::may_edit, user_id, key_id)
+            .await?;
     let requested = parse_scopes(&req.scopes)?;
     let ceiling = cctui_server_kernel::store::acls::user_ceiling(&mut *tx, user_id).await?;
     let grant = Grant::delegated(&caller, &ceiling, requested, None);
@@ -914,7 +959,7 @@ pub async fn revoke_user_key<S: IdentityContext>(
     self_or_admin(&ctx, user_id)?;
     require_human(state.pool(), &ctx).await?;
     let mut tx = state.pool().begin().await?;
-    may_manage(&mut tx, &ctx, &headers, true, user_id, key_id).await?;
+    may_manage(&mut tx, &ctx, &headers, true, key_authority::may_manage, user_id, key_id).await?;
     let (hash, retired) = revoke_key_rows(&mut tx, user_id, key_id).await?;
     tx.commit().await?;
     state.auth_config().purge(&hash);
@@ -1161,7 +1206,7 @@ mod tests {
         .unwrap();
         assert!(resolves(&pool, &old).await, "the old key works before rotation");
 
-        let new = rotate_primary_key(&pool, user_id).await.unwrap();
+        let new = rotate_primary(&pool, user_id).await.unwrap();
 
         assert!(!resolves(&pool, &old).await, "the rotated-out key must not authenticate");
         let ctx = cctui_server_kernel::auth::AuthConfig::new(vec![], pool.clone())
@@ -1171,6 +1216,13 @@ mod tests {
         assert_eq!(ctx.user_id, user_id);
         assert!(ctx.has(Scope::Read), "the replacement carries the owner's ceiling");
         assert!(!ctx.has(Scope::Admin));
+    }
+
+    async fn rotate_primary(pool: &sqlx::PgPool, user_id: Uuid) -> Result<String, AppError> {
+        let mut tx = pool.begin().await?;
+        let token = rotate_primary_key(&mut tx, user_id).await?;
+        tx.commit().await?;
+        Ok(token)
     }
 
     async fn revoke_rows(
@@ -1227,7 +1279,7 @@ mod tests {
         let rotations: Vec<_> = (0..2)
             .map(|_| {
                 let pool = pool.clone();
-                tokio::spawn(async move { rotate_primary_key(&pool, user_id).await.unwrap() })
+                tokio::spawn(async move { rotate_primary(&pool, user_id).await.unwrap() })
             })
             .collect();
         let probe = sqlx::PgPool::connect(&url).await.expect("connect test db");

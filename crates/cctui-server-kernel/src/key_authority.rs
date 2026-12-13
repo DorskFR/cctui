@@ -166,6 +166,8 @@ impl Grant {
 pub const PASSKEY_SESSION_KIND: &str = "passkey";
 /// The `auth_keys.kind` of a device login's key.
 pub const DEVICE_LOGIN_KIND: &str = "device";
+/// The `auth_keys.kind` of an environment admin token, the root credential.
+pub const ENV_ADMIN_KIND: &str = "admin";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Enrollee {
@@ -188,9 +190,9 @@ impl Enrollee {
     }
 }
 
-/// Proof that a credential may provision permanent keys: a person's sign-in
-/// (primary key, passkey session or device login) holding `enroll` and the
-/// owner's whole ceiling.
+/// Proof that a credential may provision permanent keys: the environment
+/// admin token, or a person's sign-in (primary key, passkey session or device
+/// login), holding the owner's whole ceiling.
 #[derive(Debug)]
 pub struct Provisioner(());
 
@@ -204,21 +206,19 @@ impl Provisioner {
         credential_hash: &str,
         ceiling: &BTreeSet<Scope>,
     ) -> Result<Option<Self>, sqlx::Error> {
-        if caller.machine_id.is_some()
-            || !caller.has(Scope::Enroll)
-            || !ceiling.is_subset(&caller.scopes)
-        {
+        if caller.machine_id.is_some() || !ceiling.is_subset(&caller.scopes) {
             return Ok(None);
         }
         let sign_in: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM users WHERE id = $1 AND key_hash = $2) \
              OR EXISTS (SELECT 1 FROM auth_keys WHERE user_id = $1 AND key_hash = $2 \
-                        AND (kind = $3 OR (kind = $4 AND passkey_id IS NOT NULL)))",
+                        AND (kind = $3 OR kind = $5 OR (kind = $4 AND passkey_id IS NOT NULL)))",
         )
         .bind(caller.user_id)
         .bind(credential_hash)
         .bind(DEVICE_LOGIN_KIND)
         .bind(PASSKEY_SESSION_KIND)
+        .bind(ENV_ADMIN_KIND)
         .fetch_one(&mut *conn)
         .await?;
         Ok(sign_in.then_some(Self(())))
@@ -380,8 +380,9 @@ async fn lock_rows(
     Ok((caller, rows))
 }
 
-/// A credential that predates `auth_keys`, resolved as authentication does:
-/// machine key, then the user's primary hash, then a user token.
+/// A credential that predates `auth_keys`, resolved and narrowed to its kind as
+/// authentication does: machine key, then the user's primary hash, then a user
+/// token (a plugin's when its label names one).
 async fn legacy_standing(
     conn: &mut sqlx::PgConnection,
     user_id: Uuid,
@@ -395,7 +396,7 @@ async fn legacy_standing(
     .fetch_optional(&mut *conn)
     .await?;
     let live = if let Some(live) = machine {
-        live.then_some(None)
+        live.then_some((KeyKind::Machine, None))
     } else {
         let primary: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM users WHERE id = $1 AND key_hash = $2)",
@@ -405,25 +406,34 @@ async fn legacy_standing(
         .fetch_one(&mut *conn)
         .await?;
         if primary {
-            Some(None)
+            Some((KeyKind::Human, None))
         } else {
-            let token: Option<(bool, Option<DateTime<Utc>>)> = sqlx::query_as(
+            let token: Option<(bool, Option<String>, Option<DateTime<Utc>>)> = sqlx::query_as(
                 "SELECT revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now()), \
-                 expires_at FROM user_tokens WHERE token_hash = $1 AND user_id = $2 FOR SHARE",
+                 label, expires_at \
+                 FROM user_tokens WHERE token_hash = $1 AND user_id = $2 FOR SHARE",
             )
             .bind(hash)
             .bind(user_id)
             .fetch_optional(&mut *conn)
             .await?;
-            token.and_then(|(live, expires_at)| live.then_some(expires_at))
+            token.and_then(|(live, label, expires_at)| {
+                let kind = crate::auth::plugin_of_label(label.as_deref())
+                    .map_or(KeyKind::Human, |id| KeyKind::Plugin(id.to_owned()));
+                live.then_some((kind, expires_at))
+            })
         }
     };
-    let Some(expires_at) = live else { return Ok(None) };
-    let scopes = crate::store::acls::user_ceiling(&mut *conn, user_id).await?;
+    let Some((kind, expires_at)) = live else { return Ok(None) };
+    let ceiling = crate::store::acls::user_ceiling(&mut *conn, user_id).await?;
+    let scopes = match kind {
+        KeyKind::Plugin(_) => worker_key_scopes(&ceiling),
+        kind => credential_ceiling(&kind, ceiling),
+    };
     Ok(Some(Standing { scopes, expires_at }))
 }
 
-/// Whether `caller` may revoke or edit `target`: an admin, the key itself, or
+/// Whether `caller` may revoke `target`: an admin, the key itself, or
 /// a person's key of the same owner that could have issued it (every scope it
 /// holds and an expiry no later than its own).
 #[must_use]
@@ -435,6 +445,13 @@ pub fn may_manage(caller: &AuthContext, caller_is_human: bool, target: &ManagedK
         && caller.user_id == target.user_id
         && target.scopes.is_subset(&caller.scopes)
         && ends_within(target.expires_at, caller.expires_at)
+}
+
+/// Whether `caller` may change `target`'s scopes: [`may_manage`], and even an
+/// admin only for a key that ends no later than its own.
+#[must_use]
+pub fn may_edit(caller: &AuthContext, caller_is_human: bool, target: &ManagedKey) -> bool {
+    may_manage(caller, caller_is_human, target) && ends_within(target.expires_at, caller.expires_at)
 }
 
 /// Replace a key's scopes with `grant`'s. Its expiry is left alone.

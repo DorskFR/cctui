@@ -600,7 +600,7 @@ async fn a_legacy_machine_key_stands_until_revoked() {
     let machine = context(me, mid);
 
     let scopes = standing(&db.pool, &machine, &token, target.id).await;
-    assert_eq!(scopes, Some([Scope::Read, Scope::Admin].into_iter().collect()), "ctx ∩ ceiling");
+    assert_eq!(scopes, Some(std::iter::once(Scope::Read).collect()), "a machine never holds admin");
 
     sqlx::query("UPDATE machines SET revoked_at = now() WHERE id = $1")
         .bind(mid)
@@ -978,7 +978,7 @@ async fn rotating_an_expired_machine_key_as_a_full_admin_yields_a_working_key() 
     let name = "rotating_an_expired_machine_key_as_a_full_admin_yields_a_working_key";
     let Some(db) = db(name).await else { return };
     let admin = seed_user(&db.pool, &Scope::all()).await;
-    let admin_key = key(&db.pool, admin, &Scope::all()).await;
+    let admin_key = primary(&db.pool, admin).await;
     let owner = seed_user(&db.pool, &USER).await;
     let past = chrono::Utc::now() - chrono::Duration::days(1);
     let host = machine(&db.pool, owner, Some(past)).await;
@@ -1024,7 +1024,7 @@ async fn a_full_admin_renews_a_legacy_machine_key() {
     let name = "a_full_admin_renews_a_legacy_machine_key";
     let Some(db) = db(name).await else { return };
     let admin = seed_user(&db.pool, &Scope::all()).await;
-    let admin_key = key(&db.pool, admin, &Scope::all()).await;
+    let admin_key = primary(&db.pool, admin).await;
     let owner = seed_user(&db.pool, &[Scope::Read, Scope::Spawn, Scope::Admin]).await;
     let host = legacy_machine(&db.pool, owner).await;
     assert!(authenticates(&db.pool, &host.token).await, "the legacy key works");
@@ -1049,7 +1049,7 @@ async fn a_machine_rotation_is_never_half_applied() {
     let name = "a_machine_rotation_is_never_half_applied";
     let Some(db) = db(name).await else { return };
     let admin = seed_user(&db.pool, &Scope::all()).await;
-    let admin_key = key(&db.pool, admin, &Scope::all()).await;
+    let admin_key = primary(&db.pool, admin).await;
     let owner = seed_user(&db.pool, &USER).await;
     let host = machine(&db.pool, owner, None).await;
     let host_key: Uuid = sqlx::query_scalar("SELECT id FROM auth_keys WHERE machine_id = $1")
@@ -1076,5 +1076,313 @@ async fn a_machine_rotation_is_never_half_applied() {
     let (code, out) = rotation.await.unwrap();
     assert_eq!(code, StatusCode::OK, "{out}");
     assert!(authenticates(&db.pool, out["key"].as_str().unwrap()).await);
+    cleanup(&db.pool, &[admin, owner]).await;
+}
+
+async fn primary(pool: &sqlx::PgPool, uid: Uuid) -> Key {
+    let ceiling: Vec<Scope> = cctui_server_kernel::store::acls::user_ceiling(pool, uid)
+        .await
+        .unwrap()
+        .into_iter()
+        .collect();
+    let primary = key(pool, uid, &ceiling).await;
+    sqlx::query("UPDATE users SET key_hash = $1 WHERE id = $2")
+        .bind(sha256_hex(&primary.token))
+        .bind(uid)
+        .execute(pool)
+        .await
+        .unwrap();
+    primary
+}
+
+async fn expiring(pool: &sqlx::PgPool, uid: Uuid, scopes: &[Scope]) -> Key {
+    let brief = key(pool, uid, scopes).await;
+    sqlx::query("UPDATE auth_keys SET expires_at = now() + interval '1 day' WHERE id = $1")
+        .bind(brief.id)
+        .execute(pool)
+        .await
+        .unwrap();
+    brief
+}
+
+#[tokio::test]
+async fn only_a_provisioning_sign_in_rotates_a_primary_key() {
+    let name = "only_a_provisioning_sign_in_rotates_a_primary_key";
+    let Some(db) = db(name).await else { return };
+    let admin = seed_user(&db.pool, &Scope::all()).await;
+    let brief = expiring(&db.pool, admin, &Scope::all()).await;
+    let uri = format!("/admin/users/{admin}/rotate");
+
+    let (code, out) =
+        call(db.state.clone(), brief.token.clone(), Method::POST, uri.clone(), None).await;
+    assert_eq!(code, StatusCode::FORBIDDEN, "a 1-day key minted a permanent primary: {out}");
+    let signed_in = primary(&db.pool, admin).await;
+    let (code, out) =
+        call(db.state.clone(), signed_in.token.clone(), Method::POST, uri, None).await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    assert!(authenticates(&db.pool, out["key"].as_str().unwrap()).await);
+    cleanup(&db.pool, &[admin]).await;
+}
+
+async fn users_named(pool: &sqlx::PgPool, name: &str) -> Vec<Uuid> {
+    sqlx::query_scalar("SELECT id FROM users WHERE name = $1")
+        .bind(name)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn only_a_provisioning_sign_in_creates_a_user() {
+    let name = "only_a_provisioning_sign_in_creates_a_user";
+    let Some(db) = db(name).await else { return };
+    let admin = seed_user(&db.pool, &Scope::all()).await;
+    let brief = expiring(&db.pool, admin, &Scope::all()).await;
+    let wanted = format!("created-{}", Uuid::new_v4());
+    let body = || Some(json!({ "name": wanted }));
+
+    let (code, out) =
+        call(db.state.clone(), brief.token.clone(), Method::POST, "/admin/users".into(), body())
+            .await;
+    assert_eq!(
+        code,
+        StatusCode::FORBIDDEN,
+        "a 1-day key created a user with a permanent key: {out}"
+    );
+    assert!(users_named(&db.pool, &wanted).await.is_empty(), "no half-created user");
+
+    let signed_in = primary(&db.pool, admin).await;
+    let (code, out) = call(
+        db.state.clone(),
+        signed_in.token.clone(),
+        Method::POST,
+        "/admin/users".into(),
+        body(),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    let created: Uuid = serde_json::from_value(out["id"].clone()).unwrap();
+    let uri = format!("/users/{created}/acls");
+    let (code, acls) =
+        call(db.state.clone(), signed_in.token.clone(), Method::GET, uri, None).await;
+    assert_eq!(code, StatusCode::OK, "{acls}");
+    assert_eq!(acls["scopes"], json!(["read", "spawn", "dispatch", "enroll"]));
+    let (code, who) = call(
+        db.state.clone(),
+        out["key"].as_str().unwrap().to_owned(),
+        Method::GET,
+        "/me".into(),
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{who}");
+    cleanup(&db.pool, &[admin, created]).await;
+}
+
+#[tokio::test]
+async fn only_a_provisioning_sign_in_rotates_a_permanent_machine_key() {
+    let name = "only_a_provisioning_sign_in_rotates_a_permanent_machine_key";
+    let Some(db) = db(name).await else { return };
+    let admin = seed_user(&db.pool, &Scope::all()).await;
+    let brief = expiring(&db.pool, admin, &Scope::all()).await;
+    let owner = seed_user(&db.pool, &USER).await;
+    let host = machine(&db.pool, owner, None).await;
+
+    let (code, out) = rotate(&db, &brief.token, host.id).await;
+    assert_eq!(code, StatusCode::FORBIDDEN, "a 1-day key rotated a permanent machine key: {out}");
+    assert!(authenticates(&db.pool, &host.token).await, "the machine key is untouched");
+
+    let signed_in = primary(&db.pool, admin).await;
+    let (code, out) = rotate(&db, &signed_in.token, host.id).await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    let fresh = out["key"].as_str().unwrap();
+    assert!(authenticates(&db.pool, fresh).await);
+    assert_eq!(key_expiry(&db.pool, fresh).await, None);
+    cleanup(&db.pool, &[admin, owner]).await;
+}
+
+#[tokio::test]
+async fn an_expiring_admin_cannot_widen_a_key_that_outlives_it() {
+    let name = "an_expiring_admin_cannot_widen_a_key_that_outlives_it";
+    let Some(db) = db(name).await else { return };
+    let admin = seed_user(&db.pool, &Scope::all()).await;
+    let brief = expiring(&db.pool, admin, &Scope::all()).await;
+    let lasting = key(&db.pool, admin, &Scope::all()).await;
+    let owner = seed_user(&db.pool, &USER).await;
+    let target = key(&db.pool, owner, &[Scope::Read]).await;
+    let uri = format!("/users/{owner}/keys/{}/acls", target.id);
+    let body = || Some(json!({ "scopes": ["read", "spawn", "dispatch"] }));
+
+    let (code, out) =
+        call(db.state.clone(), brief.token.clone(), Method::PATCH, uri.clone(), body()).await;
+    assert_eq!(code, StatusCode::FORBIDDEN, "a 1-day admin key widened a permanent key: {out}");
+    assert_eq!(grant_of(&db.pool, target.id).await, ["read"]);
+
+    let uri_revoke = format!("/users/{owner}/keys/{}", target.id);
+    let (code, out) =
+        call(db.state.clone(), lasting.token.clone(), Method::PATCH, uri, body()).await;
+    assert_eq!(code, StatusCode::NO_CONTENT, "a lasting admin key still edits: {out}");
+    let (code, out) =
+        call(db.state.clone(), brief.token.clone(), Method::DELETE, uri_revoke, None).await;
+    assert_eq!(code, StatusCode::NO_CONTENT, "an expiring admin still revokes anything: {out}");
+    cleanup(&db.pool, &[admin, owner]).await;
+}
+
+#[tokio::test]
+async fn a_self_revoke_takes_the_user_row_before_its_key() {
+    let name = "a_self_revoke_takes_the_user_row_before_its_key";
+    let Some(db) = db(name).await else { return };
+    let me = seed_user(&db.pool, &USER).await;
+    let mine = primary(&db.pool, me).await;
+
+    let (lock, holder) = hold_users(&db.pool, &[me], &[]).await;
+    let revoke = spawn_call(&db, &mine.token, Method::DELETE, "/me/key".into(), None);
+    wait_behind(&db.url, holder).await;
+    let mut probe = db.pool.begin().await.unwrap();
+    let free = sqlx::query("SELECT id FROM auth_keys WHERE id = $1 FOR UPDATE NOWAIT")
+        .bind(mine.id)
+        .execute(&mut *probe)
+        .await;
+    probe.rollback().await.unwrap();
+    assert!(free.is_ok(), "the revoke held the key row while waiting for the user row: {free:?}");
+    lock.commit().await.unwrap();
+
+    let (code, out) = revoke.await.unwrap();
+    assert_eq!(code, StatusCode::NO_CONTENT, "{out}");
+    assert!(!authenticates(&db.pool, &mine.token).await);
+    cleanup(&db.pool, &[me]).await;
+}
+
+#[tokio::test]
+async fn a_legacy_plugin_token_stands_as_a_plugin() {
+    let name = "a_legacy_plugin_token_stands_as_a_plugin";
+    let Some(db) = db(name).await else { return };
+    let me = seed_user(&db.pool, &USER).await;
+    let target = key(&db.pool, me, &[Scope::Read]).await;
+    let token = user_token(&mint_secret());
+    sqlx::query("INSERT INTO user_tokens (user_id, token_hash, label) VALUES ($1, $2, 'plugin:x')")
+        .bind(me)
+        .bind(sha256_hex(&token))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    let scopes = standing(&db.pool, &context(me, Uuid::new_v4()), &token, target.id).await;
+    assert_eq!(
+        scopes,
+        Some(std::iter::once(Scope::Read).collect()),
+        "a plugin token holds read only"
+    );
+    cleanup(&db.pool, &[me]).await;
+}
+
+async fn signed_in(pool: &sqlx::PgPool, uid: Uuid, kind: &str, scopes: &[Scope]) -> Key {
+    let token = user_token(&mint_secret());
+    let new = NewKey {
+        user_id: uid,
+        key_hash: &sha256_hex(&token),
+        key_preview: None,
+        label: Some("sign-in"),
+        kind,
+        machine_id: None,
+        dispatcher_id: None,
+        session_id: None,
+        passkey_id: (kind == "passkey").then(Uuid::new_v4),
+    };
+    let grant = cctui_server_kernel::key_authority::Grant::fixture(scopes.iter().copied(), None);
+    let id = register_key(pool, new, grant).await.unwrap();
+    sqlx::query("UPDATE auth_keys SET last_used_at = now() WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    Key { token, id }
+}
+
+#[tokio::test]
+async fn the_env_admin_creates_a_user_and_rotates_its_primary() {
+    let name = "the_env_admin_creates_a_user_and_rotates_its_primary";
+    let Some(db) = db(name).await else { return };
+    let root = seed_user(&db.pool, &Scope::all()).await;
+    let env = signed_in(&db.pool, root, "admin", &Scope::all()).await;
+
+    let body = Some(json!({ "name": format!("env-made-{}", Uuid::new_v4()) }));
+    let (code, out) =
+        call(db.state.clone(), env.token.clone(), Method::POST, "/admin/users".into(), body).await;
+    assert_eq!(code, StatusCode::OK, "the root credential creates users: {out}");
+    let created: Uuid = serde_json::from_value(out["id"].clone()).unwrap();
+    let uri = format!("/admin/users/{created}/rotate");
+    let (code, rotated) = call(db.state.clone(), env.token.clone(), Method::POST, uri, None).await;
+    assert_eq!(code, StatusCode::OK, "{rotated}");
+    assert!(authenticates(&db.pool, rotated["key"].as_str().unwrap()).await);
+    assert!(
+        !authenticates(&db.pool, out["key"].as_str().unwrap()).await,
+        "the old primary is gone"
+    );
+    cleanup(&db.pool, &[root, created]).await;
+}
+
+#[tokio::test]
+async fn an_enroll_less_full_ceiling_session_rotates_a_user_but_cannot_enroll() {
+    let name = "an_enroll_less_full_ceiling_session_rotates_a_user_but_cannot_enroll";
+    let Some(db) = db(name).await else { return };
+    let no_enroll = [Scope::Read, Scope::Spawn, Scope::Dispatch, Scope::Admin];
+    let admin = seed_user(&db.pool, &no_enroll).await;
+    let session = signed_in(&db.pool, admin, "passkey", &no_enroll).await;
+    let other = seed_user(&db.pool, &USER).await;
+
+    let uri = format!("/admin/users/{other}/rotate");
+    let (code, out) = call(db.state.clone(), session.token.clone(), Method::POST, uri, None).await;
+    assert_eq!(code, StatusCode::OK, "a full-ceiling sign-in provisions without enroll: {out}");
+
+    let (code, who) =
+        call(db.state.clone(), session.token.clone(), Method::GET, "/me".into(), None).await;
+    assert_eq!(code, StatusCode::OK, "{who}");
+    assert_eq!(who["can_provision"], json!(false), "it may not enroll permanently: {who}");
+    for (uri, body) in [
+        ("/enroll", json!({ "hostname": "h", "kind": "persistent", "permanent": true })),
+        ("/dispatcher/enroll", json!({ "name": format!("d-{admin}"), "permanent": true })),
+    ] {
+        let (code, out) =
+            call(db.state.clone(), session.token.clone(), Method::POST, uri.into(), Some(body))
+                .await;
+        assert_eq!(code, StatusCode::FORBIDDEN, "{uri}: {out}");
+    }
+    cleanup(&db.pool, &[admin, other]).await;
+}
+
+#[tokio::test]
+async fn a_dispatch_machine_is_never_given_a_key_by_rotation() {
+    let name = "a_dispatch_machine_is_never_given_a_key_by_rotation";
+    let Some(db) = db(name).await else { return };
+    let admin = seed_user(&db.pool, &Scope::all()).await;
+    let admin_key = primary(&db.pool, admin).await;
+    let owner = seed_user(&db.pool, &USER).await;
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO machines (id, user_id, name, key_hash, kind, key_preview) \
+         VALUES ($1, $2, $3, 'retired:' || $1::text, 'dispatch', 'prev')",
+    )
+    .bind(id)
+    .bind(owner)
+    .bind(format!("dispatch-{id}"))
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let (code, out) = rotate(&db, &admin_key.token, id).await;
+    assert_eq!(code, StatusCode::CONFLICT, "a dispatch machine got a key: {out}");
+    let hash: String = sqlx::query_scalar("SELECT key_hash FROM machines WHERE id = $1")
+        .bind(id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(hash, format!("retired:{id}"));
+    let keys: i64 = sqlx::query_scalar("SELECT count(*) FROM auth_keys WHERE machine_id = $1")
+        .bind(id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(keys, 0, "no credential was registered");
     cleanup(&db.pool, &[admin, owner]).await;
 }

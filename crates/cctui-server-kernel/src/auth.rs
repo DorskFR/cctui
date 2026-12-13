@@ -65,7 +65,7 @@ pub fn human_reader(ctx: &AuthContext, kind: &KeyKind) -> bool {
     kind.is_human() && ctx.machine_id.is_none() && ctx.has(Scope::Read)
 }
 
-fn plugin_of_label(label: Option<&str>) -> Option<&str> {
+pub(crate) fn plugin_of_label(label: Option<&str>) -> Option<&str> {
     label?.strip_prefix("plugin:")
 }
 

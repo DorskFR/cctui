@@ -132,6 +132,9 @@ pub(crate) async fn enrollment_grant(
     .ok_or_else(|| AppError::new(StatusCode::UNAUTHORIZED, "this key is no longer valid"))?;
     let ceiling = cctui_server_kernel::store::acls::user_ceiling(&mut *tx, owner).await?;
     if enroller.permanent {
+        if !caller.has(Scope::Enroll) {
+            return Err(AppError::new(StatusCode::FORBIDDEN, "the enroll scope is required"));
+        }
         let provisioner = Provisioner::verify(tx, &caller, enroller.credential, &ceiling)
             .await?
             .ok_or_else(|| AppError::new(StatusCode::FORBIDDEN, NOT_A_PROVISIONER))?;
