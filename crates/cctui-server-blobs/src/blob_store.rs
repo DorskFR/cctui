@@ -3,7 +3,8 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use cctui_aws::AwsCredentials;
 use cctui_aws::s3::S3Client;
@@ -239,15 +240,76 @@ pub const UNLINKED_BLOB_GRACE: std::time::Duration = std::time::Duration::from_h
 pub const SWEEP_PERIOD: std::time::Duration = std::time::Duration::from_mins(10);
 const SWEEP_BATCH: i64 = 100;
 
+type SweepKey = (sqlx::types::chrono::DateTime<sqlx::types::chrono::Utc>, String);
+
+/// Where the next sweep resumes, so blobs whose collection keeps failing
+/// cannot hold back the ones after them.
+#[derive(Default)]
+pub struct SweepCursor(Mutex<Option<SweepKey>>);
+
+impl SweepCursor {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    fn get(&self) -> Option<SweepKey> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    fn set(&self, key: Option<SweepKey>) {
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = key;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SweepOutcome {
+    pub collected: u64,
+    pub failed: u64,
+    /// Age of the oldest unreferenced blob still past the grace after the sweep.
+    pub oldest_age_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SweepMetrics {
+    pub failed_collections_total: u64,
+    pub oldest_uncollected_age_secs: Option<u64>,
+}
+
+static CURSOR: SweepCursor = SweepCursor::new();
+static FAILED_COLLECTIONS: AtomicU64 = AtomicU64::new(0);
+static OLDEST_UNCOLLECTED_AGE: AtomicU64 = AtomicU64::new(u64::MAX);
+
+#[must_use]
+pub fn sweep_metrics() -> SweepMetrics {
+    let age = OLDEST_UNCOLLECTED_AGE.load(Ordering::Relaxed);
+    SweepMetrics {
+        failed_collections_total: FAILED_COLLECTIONS.load(Ordering::Relaxed),
+        oldest_uncollected_age_secs: (age != u64::MAX).then_some(age),
+    }
+}
+
 pub async fn sweep(pool: &sqlx::PgPool) {
     let result = match current() {
-        Ok(store) => sweep_unreferenced_with(pool, store, UNLINKED_BLOB_GRACE).await,
+        Ok(store) => sweep_unreferenced_with(pool, store, UNLINKED_BLOB_GRACE, &CURSOR).await,
         Err(e) => Err(e),
     };
-    match result {
-        Ok(0) => {}
-        Ok(collected) => tracing::info!(collected, "unreferenced blobs collected"),
-        Err(e) => tracing::warn!("blob sweep: {e}"),
+    let outcome = match result {
+        Ok(outcome) => outcome,
+        Err(e) => return tracing::warn!("blob sweep: {e}"),
+    };
+    FAILED_COLLECTIONS.fetch_add(outcome.failed, Ordering::Relaxed);
+    let age = outcome.oldest_age_secs.unwrap_or(0);
+    OLDEST_UNCOLLECTED_AGE.store(age, Ordering::Relaxed);
+    if outcome.collected > 0 {
+        tracing::info!(collected = outcome.collected, "unreferenced blobs collected");
+    }
+    if outcome.failed > 0 {
+        tracing::warn!(
+            failed = outcome.failed,
+            oldest_age_secs = age,
+            "unreferenced blobs kept after failed collections"
+        );
     }
 }
 
@@ -256,25 +318,43 @@ pub async fn sweep_unreferenced_with(
     pool: &sqlx::PgPool,
     store: &BlobStore,
     grace: std::time::Duration,
-) -> sqlx::Result<u64> {
+    cursor: &SweepCursor,
+) -> sqlx::Result<SweepOutcome> {
     let grace = grace.as_secs_f64();
-    let stale: Vec<String> = sqlx::query_scalar(concat!(
-        "SELECT b.hash FROM daemon_blobs b \
-         WHERE b.created_at < now() - make_interval(secs => $1) AND ",
+    let (after_at, after_hash) = cursor.get().unzip();
+    let page: Vec<SweepKey> = sqlx::query_as(concat!(
+        "SELECT b.created_at, b.hash FROM daemon_blobs b \
+         WHERE b.created_at < now() - make_interval(secs => $1) \
+         AND ($3::timestamptz IS NULL OR (b.created_at, b.hash) > ($3, $4)) AND ",
         crate::unreferenced_blob!(),
-        " ORDER BY b.created_at LIMIT $2",
+        " ORDER BY b.created_at, b.hash LIMIT $2",
     ))
     .bind(grace)
     .bind(SWEEP_BATCH)
+    .bind(after_at)
+    .bind(after_hash)
     .fetch_all(pool)
     .await?;
-    let mut collected = 0;
-    for hash in stale {
-        if collect(pool, store, &hash, Some(grace)).await? {
-            collected += 1;
+    let full = i64::try_from(page.len()).is_ok_and(|n| n >= SWEEP_BATCH);
+    cursor.set(if full { page.last().cloned() } else { None });
+    let mut outcome = SweepOutcome::default();
+    for (_, hash) in &page {
+        match collect_outcome(pool, store, hash, Some(grace)).await? {
+            Collection::Collected => outcome.collected += 1,
+            Collection::Failed => outcome.failed += 1,
+            Collection::Kept => {}
         }
     }
-    Ok(collected)
+    let oldest: Option<i64> = sqlx::query_scalar(concat!(
+        "SELECT EXTRACT(EPOCH FROM now() - min(b.created_at))::bigint FROM daemon_blobs b \
+         WHERE b.created_at < now() - make_interval(secs => $1) AND ",
+        crate::unreferenced_blob!(),
+    ))
+    .bind(grace)
+    .fetch_one(pool)
+    .await?;
+    outcome.oldest_age_secs = oldest.and_then(|secs| u64::try_from(secs).ok());
+    Ok(outcome)
 }
 
 /// Every table that points at a `daemon_blobs` row.
@@ -298,15 +378,31 @@ async fn collect_unreferenced(
     collect(pool, store, hash, None).await
 }
 
-/// With `older_than`, the age is checked on the locked row, so a re-upload
-/// that restarted its grace period while the sweep waited keeps it. A failed
-/// object delete rolls back and keeps the row for the next sweep.
 async fn collect(
     pool: &sqlx::PgPool,
     store: &BlobStore,
     hash: &str,
     older_than: Option<f64>,
 ) -> sqlx::Result<bool> {
+    Ok(collect_outcome(pool, store, hash, older_than).await? == Collection::Collected)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Collection {
+    Collected,
+    Kept,
+    Failed,
+}
+
+/// With `older_than`, the age is checked on the locked row, so a re-upload
+/// that restarted its grace period while the sweep waited keeps it. A failed
+/// object delete rolls back and keeps the row for the next sweep.
+async fn collect_outcome(
+    pool: &sqlx::PgPool,
+    store: &BlobStore,
+    hash: &str,
+    older_than: Option<f64>,
+) -> sqlx::Result<Collection> {
     let mut tx = pool.begin().await?;
     let row: Option<bool> = sqlx::query_scalar(
         "SELECT file_stored FROM daemon_blobs WHERE hash = $1 \
@@ -316,19 +412,19 @@ async fn collect(
     .bind(older_than)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some(file_stored) = row else { return Ok(false) };
+    let Some(file_stored) = row else { return Ok(Collection::Kept) };
     let referenced: bool =
         sqlx::query_scalar(REFERENCED_SQL).bind(hash).fetch_one(&mut *tx).await?;
     if referenced {
-        return Ok(false);
+        return Ok(Collection::Kept);
     }
     sqlx::query("DELETE FROM daemon_blobs WHERE hash = $1").bind(hash).execute(&mut *tx).await?;
     if file_stored && let Err(e) = store.delete_external(hash).await {
         tracing::warn!(hash, "external blob delete failed, kept for the next sweep: {e:#}");
-        return Ok(false);
+        return Ok(Collection::Failed);
     }
     tx.commit().await?;
-    Ok(true)
+    Ok(Collection::Collected)
 }
 
 fn protocol(msg: &str) -> sqlx::Error {
@@ -610,9 +706,14 @@ mod tests {
         .await
         .unwrap();
 
-        let swept =
-            sweep_unreferenced_with(&pool, &store_, std::time::Duration::from_hours(1)).await;
-        assert!(swept.unwrap() >= 1, "the stale unlinked blob is counted as collected");
+        let swept = sweep_unreferenced_with(
+            &pool,
+            &store_,
+            std::time::Duration::from_hours(1),
+            &SweepCursor::new(),
+        )
+        .await;
+        assert!(swept.unwrap().collected >= 1, "the stale unlinked blob is counted as collected");
         assert!(!row_exists(&pool, &stale).await, "a stale unlinked blob is collected");
         assert!(!dir.path().join(&stale).exists(), "its external bytes go with it");
         assert!(row_exists(&pool, &linked).await, "a linked blob is kept past the grace");
@@ -649,7 +750,14 @@ mod tests {
         drop(conn);
         assert!(!again.created, "the second store finds the row");
 
-        sweep_unreferenced_with(&pool, &store_, std::time::Duration::from_hours(1)).await.unwrap();
+        sweep_unreferenced_with(
+            &pool,
+            &store_,
+            std::time::Duration::from_hours(1),
+            &SweepCursor::new(),
+        )
+        .await
+        .unwrap();
         let kept = row_exists(&pool, &hash).await;
         sqlx::query("DELETE FROM daemon_blobs WHERE hash = $1")
             .bind(&hash)
@@ -750,6 +858,7 @@ mod tests {
     /// Between the half hour `AGED` rows sit at and the hour other sweeps use,
     /// so concurrent tests never see these rows.
     const FAIR_GRACE: std::time::Duration = std::time::Duration::from_mins(35);
+    static FAIR_CURSOR: SweepCursor = SweepCursor::new();
 
     async fn pin(root: &Path, hash: &str) -> Vec<u8> {
         let object = root.join(hash);
@@ -772,7 +881,7 @@ mod tests {
             if left == 0 || sweeps == 4 {
                 return left;
             }
-            sweep_unreferenced_with(pool, store, FAIR_GRACE).await.unwrap();
+            sweep_unreferenced_with(pool, store, FAIR_GRACE, &FAIR_CURSOR).await.unwrap();
             sweeps += 1;
         }
     }
@@ -833,6 +942,35 @@ mod tests {
         assert!(!dir.path().join(&newer).exists(), "its bytes go with it");
         assert_eq!(stuck_kept, SWEEP_BATCH, "every failed delete keeps its row");
         assert_eq!(stuck_left, 0, "the sweep comes back to the failed ones once they recover");
+    }
+
+    #[tokio::test]
+    async fn a_sweep_counts_failed_collections_and_the_oldest_uncollected_age() {
+        let Some(pool) = gc_pool("blob_sweep_failed_count").await else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let store_ = BlobStore::File(dir.path().to_owned());
+        let hash = store(&pool, &store_, "counted").await;
+        sqlx::query(
+            "UPDATE daemon_blobs SET created_at = now() - interval '59 minutes' WHERE hash = $1",
+        )
+        .bind(&hash)
+        .execute(&pool)
+        .await
+        .unwrap();
+        pin(dir.path(), &hash).await;
+
+        let outcome =
+            sweep_unreferenced_with(&pool, &store_, FAIR_GRACE, &SweepCursor::new()).await;
+        let kept = row_exists(&pool, &hash).await;
+        forget(&pool, &hash).await;
+
+        let outcome = outcome.unwrap();
+        assert!(kept);
+        assert!(outcome.failed >= 1, "the pinned blob counts as failed: {outcome:?}");
+        assert!(
+            outcome.oldest_age_secs.is_some_and(|secs| secs >= 59 * 60),
+            "the kept blob is the oldest left: {outcome:?}"
+        );
     }
 
     /// Makes the commit of any transaction that deletes `hash`'s row fail.
