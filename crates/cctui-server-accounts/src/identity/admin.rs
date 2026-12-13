@@ -467,7 +467,8 @@ pub async fn list_user_tokens<S: IdentityContext>(
     Ok(Json(rows))
 }
 
-/// Relabel a token (its owner or an admin). `None`/blank clears the label.
+/// Relabel a token by its `user_tokens` or `auth_keys` id (its owner or an
+/// admin). `None`/blank clears the label.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "relabel_user_token", user_id = %ctx.user_id, target_user_id = %user_id, token_id = %token_id))]
 pub async fn relabel_user_token<S: IdentityContext>(
     State(state): State<S>,
@@ -479,6 +480,9 @@ pub async fn relabel_user_token<S: IdentityContext>(
     self_or_admin(&ctx, user_id)?;
     let trimmed = req.label.as_ref().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let mut tx = state.pool().begin().await?;
+    let token_id = key_authority::token_id_of(&mut *tx, user_id, token_id)
+        .await?
+        .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "token not found"))?;
     may_manage_token(&mut tx, &ctx, &headers, key_authority::may_edit, user_id, token_id).await?;
     match key_authority::relabel_token(&mut tx, user_id, token_id, trimmed.as_deref()).await? {
         key_authority::Relabel::Done => tx.commit().await?,

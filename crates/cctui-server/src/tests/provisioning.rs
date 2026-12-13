@@ -694,3 +694,83 @@ async fn removing_a_passkey_drops_the_workers_its_sessions_issued() {
     );
     cleanup(&db.pool, &[me]).await;
 }
+
+async fn passkey_stored(pool: &sqlx::PgPool, id: Uuid) -> bool {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM webauthn_credentials WHERE id = $1)")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_admin_removes_their_own_passkey_only_with_the_whole_ceiling() {
+    let name = "an_admin_removes_their_own_passkey_only_with_the_whole_ceiling";
+    let Some(db) = db(name).await else { return };
+    let state = with_passkeys(&db);
+    let ceiling = [USER.as_slice(), &[Scope::Admin]].concat();
+    let me = seed_user(&db.pool, &ceiling).await;
+    let other = seed_user(&db.pool, &USER).await;
+    let narrow = key(&db.pool, me, &[Scope::Admin, Scope::Read], None).await;
+    let full = key(&db.pool, me, &ceiling, None).await;
+    let auth = state.auth_config().clone();
+    let remove = |by: &Key, owner: Uuid, passkey: Uuid| {
+        let (state, token) = (state.clone(), by.token.clone());
+        async move {
+            let uri = format!("/admin/users/{owner}/passkeys/{passkey}");
+            call(&state, &token, Method::DELETE, &uri, None).await
+        }
+    };
+
+    let (mine, session) = passkey(&db.pool, me).await;
+    for (code, body) in [remove(&narrow, me, mine).await, {
+        let uri = format!("/passkeys/{mine}");
+        call(&state, &narrow.token, Method::DELETE, &uri, None).await
+    }] {
+        assert_eq!(code, StatusCode::FORBIDDEN, "a narrow admin key on its own account: {body}");
+    }
+    assert!(passkey_stored(&db.pool, mine).await, "the refused removal dropped the passkey");
+    assert!(auth.validate(&session.token).await.is_some(), "the refused removal ended a sign-in");
+
+    let (code, body) = remove(&full, me, mine).await;
+    assert_eq!(code, StatusCode::NO_CONTENT, "a whole-ceiling key on its own account: {body}");
+    assert!(!passkey_stored(&db.pool, mine).await);
+
+    let (theirs, _) = passkey(&db.pool, other).await;
+    let (code, body) = remove(&narrow, other, theirs).await;
+    assert_eq!(code, StatusCode::NO_CONTENT, "an admin on another owner's account: {body}");
+    assert!(!passkey_stored(&db.pool, theirs).await);
+    cleanup(&db.pool, &[me, other]).await;
+}
+
+#[tokio::test]
+async fn a_passkey_is_removed_only_while_the_remover_holds_the_whole_ceiling() {
+    let name = "a_passkey_is_removed_only_while_the_remover_holds_the_whole_ceiling";
+    let Some(db) = db(name).await else { return };
+    let state = with_passkeys(&db);
+    let ceiling = [USER.as_slice(), &[Scope::Admin]].concat();
+    let me = seed_user(&db.pool, &ceiling).await;
+    let (mine, session) = passkey(&db.pool, me).await;
+
+    for route in [format!("/passkeys/{mine}"), format!("/admin/users/{me}/passkeys/{mine}")] {
+        let remover = key(&db.pool, me, &ceiling, None).await;
+        let (mut lock, holder) = hold_user(&db.pool, me).await;
+        let removal = {
+            let (state, token) = (state.clone(), remover.token.clone());
+            tokio::spawn(async move { call(&state, &token, Method::DELETE, &route, None).await })
+        };
+        wait_behind(&db.url, holder).await;
+        sqlx::query("UPDATE auth_keys SET revoked_at = now() WHERE id = $1")
+            .bind(remover.id)
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        lock.commit().await.unwrap();
+        let (code, body) = removal.await.unwrap();
+        assert_eq!(code, StatusCode::FORBIDDEN, "a remover revoked mid-removal: {body}");
+        assert!(passkey_stored(&db.pool, mine).await, "the revoked remover dropped the passkey");
+    }
+    let auth = state.auth_config().clone();
+    assert!(auth.validate(&session.token).await.is_some(), "a refused removal ended a sign-in");
+    cleanup(&db.pool, &[me]).await;
+}

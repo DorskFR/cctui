@@ -327,7 +327,10 @@ pub async fn route<S: SessionsContext>(
         ctx.clone()
     } else {
         let Some(owner) = measured.owner else { return Ok(None) };
-        crate::inbox::queued::acting_as(state.pool(), owner).await?
+        let Some(ctx) = crate::inbox::queued::acting_as(state.pool(), owner).await? else {
+            return Ok(None);
+        };
+        ctx
     };
     let req = FollowupRequest {
         instruction: text.to_owned(),

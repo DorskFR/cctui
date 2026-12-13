@@ -177,6 +177,28 @@ fn credential_hash(headers: &HeaderMap) -> ApiResult<String> {
     auth::bearer_or_cookie(headers).map(|t| auth::sha256_hex(&t)).ok_or_else(narrower_than_account)
 }
 
+fn removal_refused() -> AppError {
+    AppError::new(
+        StatusCode::FORBIDDEN,
+        "removing a passkey needs a key holding all of your account's scopes: sign in with one",
+    )
+}
+
+/// Credentials removing one of the caller's own passkeys: a removal ends its
+/// sign-ins, so it takes the same person's key holding the whole ceiling as
+/// adding one, re-read under lock when the passkey is dropped.
+async fn own_removal<'a>(
+    pool: &'a PgPool,
+    ctx: &'a AuthContext,
+    headers: &HeaderMap,
+) -> ApiResult<PgCredentials<'a>> {
+    require_full_human_credential(pool, ctx).await?;
+    let hash = auth::bearer_or_cookie(headers)
+        .map(|t| auth::sha256_hex(&t))
+        .ok_or_else(removal_refused)?;
+    Ok(PgCredentials::held_by(pool, ctx, hash))
+}
+
 /// Marks the interactive sign-in a key was presented with.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "record_sign_in", key_id = %key_id))]
 pub async fn record_sign_in(
@@ -263,7 +285,7 @@ pub async fn register_finish<S: AccountsHost>(
     let passkeys = relying_party(&state)?;
     let label = normalize_label(req.label.as_deref())?;
     let credential: RegisterPublicKeyCredential = parse(req.credential)?;
-    let credentials = PgCredentials::registering(pool, &ctx, credential_hash(&headers)?);
+    let credentials = PgCredentials::held_by(pool, &ctx, credential_hash(&headers)?);
     let registered = passkeys
         .finish_registration(
             &credentials,
@@ -368,14 +390,14 @@ async fn revoke_passkey(
     passkeys: &Passkeys,
     pool: &PgPool,
     auth_config: &auth::AuthConfig,
+    credentials: &PgCredentials<'_>,
     user_id: Uuid,
     id: Uuid,
 ) -> ApiResult<usize> {
-    let credentials = PgCredentials::new(pool);
     passkeys
-        .remove(&credentials, &user_id, &id, PasskeyRole::Alternative, true)
+        .remove(credentials, &user_id, &id, PasskeyRole::Alternative, true)
         .await
-        .map_err(passkey_error)?;
+        .map_err(|e| if credentials.refused() { removal_refused() } else { passkey_error(e) })?;
     let hashes = credentials.revoked();
     if issued_live_workers(pool, &hashes).await? {
         auth_config.purge_all();
@@ -403,28 +425,37 @@ pub async fn issued_live_workers(pool: &PgPool, hashes: &[String]) -> Result<boo
 pub async fn revoke<S: AccountsHost>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
+    headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
     let pool = state.kernel_pool();
-    require_full_human_credential(pool, &ctx).await?;
+    let credentials = own_removal(pool, &ctx, &headers).await?;
+    let (passkeys, auth_config) = (relying_party(&state)?, state.auth_config());
     let sessions =
-        revoke_passkey(relying_party(&state)?, pool, state.auth_config(), ctx.user_id, id).await?;
+        revoke_passkey(passkeys, pool, auth_config, &credentials, ctx.user_id, id).await?;
     tracing::info!(user_id = %ctx.user_id, passkey_id = %id, sessions, "passkey revoked");
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `DELETE /admin/users/{id}/passkeys/{passkey}` — drop another user's key and
-/// end the sessions it opened.
+/// `DELETE /admin/users/{id}/passkeys/{passkey}` — drop a user's key and end
+/// the sessions it opened. On the admin's own account the own-account rule
+/// applies.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "admin_revoke", user_id = %ctx.user_id, target_user_id = %user_id, passkey_id = %id))]
 pub async fn admin_revoke<S: AccountsHost>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
+    headers: HeaderMap,
     Path((user_id, id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<StatusCode> {
     ctx.requires(Scope::Admin).map_err(|s| AppError::new(s, "admin token required"))?;
     let pool = state.kernel_pool();
-    let sessions =
-        revoke_passkey(relying_party(&state)?, pool, state.auth_config(), user_id, id).await?;
+    let credentials = if user_id == ctx.user_id {
+        own_removal(pool, &ctx, &headers).await?
+    } else {
+        PgCredentials::new(pool)
+    };
+    let (passkeys, auth_config) = (relying_party(&state)?, state.auth_config());
+    let sessions = revoke_passkey(passkeys, pool, auth_config, &credentials, user_id, id).await?;
     tracing::info!(
         admin_id = %ctx.user_id, %user_id, passkey_id = %id, sessions,
         "passkey revoked by an admin"
@@ -909,14 +940,16 @@ mod tests {
             Err(AppError::Status(code, _)) if code == StatusCode::FORBIDDEN
         ));
 
-        let wrong_owner = revoke_passkey(&passkeys, &pool, cfg, bystander, passkey_id).await;
+        let unchecked = PgCredentials::new(&pool);
+        let wrong_owner =
+            revoke_passkey(&passkeys, &pool, cfg, &unchecked, bystander, passkey_id).await;
         assert!(matches!(
             wrong_owner,
             Err(AppError::Status(code, _)) if code == StatusCode::NOT_FOUND
         ));
         assert!(cfg.validate(&token).await.is_some(), "a refused revoke ends nothing");
 
-        let ended = revoke_passkey(&passkeys, &pool, cfg, target, passkey_id).await;
+        let ended = revoke_passkey(&passkeys, &pool, cfg, &unchecked, target, passkey_id).await;
         assert_eq!(ended.expect("admin revokes"), 1);
         assert!(cfg.validate(&token).await.is_none(), "the passkey's session is dead");
         assert!(listed(admin_ctx).await.expect("admin lists").0.passkeys.is_empty());
@@ -1064,12 +1097,12 @@ mod tests {
 
         let (token, primary) = key(&pool, uid, "user", &full).await;
         make_primary(&pool, uid, &token).await;
-        let credentials = PgCredentials::registering(&pool, &primary, auth::sha256_hex(&token));
+        let credentials = PgCredentials::held_by(&pool, &primary, auth::sha256_hex(&token));
         credentials.add(&uid, &new_passkey(), "primary").await.expect("the primary key adds one");
         assert_eq!(stored_passkeys(&pool, uid).await, 1);
 
         let (minted, delegated) = key(&pool, uid, "user", &full).await;
-        let credentials = PgCredentials::registering(&pool, &delegated, auth::sha256_hex(&minted));
+        let credentials = PgCredentials::held_by(&pool, &delegated, auth::sha256_hex(&minted));
         credentials.add(&uid, &new_passkey(), "minted").await.expect("a minted whole-ceiling key");
         assert_eq!(stored_passkeys(&pool, uid).await, 2);
 
@@ -1077,7 +1110,7 @@ mod tests {
             [("user", &[Scope::Read][..]), ("dispatcher", &full[..]), ("plugin", &full[..])]
         {
             let (token, ctx) = key(&pool, uid, kind, scopes).await;
-            let credentials = PgCredentials::registering(&pool, &ctx, auth::sha256_hex(&token));
+            let credentials = PgCredentials::held_by(&pool, &ctx, auth::sha256_hex(&token));
             assert!(
                 credentials.add(&uid, &new_passkey(), kind).await.is_err(),
                 "{kind} {scopes:?}"
@@ -1091,7 +1124,7 @@ mod tests {
         let write = {
             let (pool, primary, hash) = (pool.clone(), primary.clone(), auth::sha256_hex(&token));
             tokio::spawn(async move {
-                let credentials = PgCredentials::registering(&pool, &primary, hash);
+                let credentials = PgCredentials::held_by(&pool, &primary, hash);
                 let added = credentials.add(&uid, &new_passkey(), "raced").await;
                 (added.is_ok(), credentials.refused())
             })

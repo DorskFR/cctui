@@ -171,7 +171,9 @@ struct Refused;
 
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a passkey is only added by a key holding the account's whole ceiling")
+        f.write_str(
+            "a passkey is only added or removed by a key holding the account's whole ceiling",
+        )
     }
 }
 
@@ -180,7 +182,7 @@ impl std::error::Error for Refused {}
 /// The user handle is `users.id` itself: every stored passkey was registered with it.
 pub struct PgCredentials<'a> {
     pool: &'a PgPool,
-    registrar: Option<(&'a AuthContext, String)>,
+    holder: Option<(&'a AuthContext, String)>,
     refused: AtomicBool,
     revoked: Mutex<Vec<String>>,
 }
@@ -190,31 +192,32 @@ impl<'a> PgCredentials<'a> {
     pub const fn new(pool: &'a PgPool) -> Self {
         Self {
             pool,
-            registrar: None,
+            holder: None,
             refused: AtomicBool::new(false),
             revoked: Mutex::new(Vec::new()),
         }
     }
 
-    /// Credentials that store a new passkey only while `caller`, presented as
-    /// `credential_hash`, holds the account's whole ceiling, checked in the
-    /// transaction that writes it.
+    /// Credentials that add or remove a passkey only while `caller`, presented
+    /// as `credential_hash`, holds the account's whole ceiling, checked in the
+    /// transaction that writes it. Without a holder, removal is unchecked and
+    /// adding is refused.
     #[must_use]
-    pub const fn registering(
+    pub const fn held_by(
         pool: &'a PgPool,
         caller: &'a AuthContext,
         credential_hash: String,
     ) -> Self {
         Self {
             pool,
-            registrar: Some((caller, credential_hash)),
+            holder: Some((caller, credential_hash)),
             refused: AtomicBool::new(false),
             revoked: Mutex::new(Vec::new()),
         }
     }
 
-    /// Whether a passkey was refused because its registrar no longer holds the
-    /// whole ceiling.
+    /// Whether a write was refused because its holder no longer holds the whole
+    /// ceiling.
     pub fn refused(&self) -> bool {
         self.refused.load(Ordering::Relaxed)
     }
@@ -265,7 +268,7 @@ impl CredentialStore for PgCredentials<'_> {
     #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "add", user_id = %user))]
     async fn add(&self, user: &Uuid, passkey: &Passkey, label: &str) -> Result<Uuid, StoreError> {
         let mut tx = self.pool.begin().await?;
-        let allowed = match &self.registrar {
+        let allowed = match &self.holder {
             Some((caller, hash)) => holds_whole_ceiling(&mut tx, caller, hash, *user).await?,
             None => false,
         };
@@ -302,6 +305,12 @@ impl CredentialStore for PgCredentials<'_> {
     #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "remove", user_id = %user, passkey_id = %id))]
     async fn remove(&self, user: &Uuid, id: &Uuid, keep_last: bool) -> Result<Removal, StoreError> {
         let mut tx = self.pool.begin().await?;
+        if let Some((caller, hash)) = &self.holder
+            && !holds_whole_ceiling(&mut tx, caller, hash, *user).await?
+        {
+            self.refused.store(true, Ordering::Relaxed);
+            return Err(Refused.into());
+        }
         let held: Vec<Uuid> =
             sqlx::query_scalar("SELECT id FROM webauthn_credentials WHERE user_id = $1 FOR UPDATE")
                 .bind(user)

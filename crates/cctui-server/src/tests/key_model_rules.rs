@@ -248,6 +248,46 @@ async fn an_owner_relabels_the_tokens_it_contains() {
     cleanup(&db.pool, &[me, other]).await;
 }
 
+#[tokio::test]
+async fn an_owner_renames_a_key_by_the_id_its_listing_returns() {
+    let name = "an_owner_renames_a_key_by_the_id_its_listing_returns";
+    let Some(db) = db(name).await else { return };
+    let me = seed_user(&db.pool, &USER).await;
+    let caller = key(&db.pool, me, &[Scope::Read, Scope::Spawn]).await;
+    let (wider, _) = token(&db.pool, me, &USER).await;
+    let as_me = |method: Method, uri: String, body: Option<Value>| {
+        call(db.state.clone(), caller.token.clone(), method, uri, body)
+    };
+    let label_of = |rows: &Value, id: &Value| {
+        let row = rows.as_array().unwrap().iter().find(|r| &r["id"] == id).cloned();
+        row.map(|r| r["label"].clone())
+    };
+
+    let (code, minted) =
+        mint(&db, &caller.token, me, json!({ "label": "before", "scopes": ["read"] })).await;
+    assert_eq!(code, StatusCode::OK, "{minted}");
+    let (code, listed) = as_me(Method::GET, format!("/users/{me}/keys"), None).await;
+    assert_eq!(code, StatusCode::OK, "{listed}");
+    let id = &minted["id"];
+    assert_eq!(label_of(&listed, id), Some(json!("before")), "{listed}");
+
+    let uri = format!("/admin/users/{me}/tokens/{}", id.as_str().unwrap());
+    let (code, out) = as_me(Method::PATCH, uri, Some(json!({ "label": "after" }))).await;
+    assert_eq!(code, StatusCode::NO_CONTENT, "{out}");
+    let (_, listed) = as_me(Method::GET, format!("/users/{me}/keys"), None).await;
+    assert_eq!(label_of(&listed, id), Some(json!("after")), "{listed}");
+
+    let uri = format!("/admin/users/{me}/tokens/{}", id.as_str().unwrap());
+    let (code, out) = as_me(Method::PATCH, uri, Some(json!({ "label": "plugin:x" }))).await;
+    assert_eq!(code, StatusCode::CONFLICT, "{out}");
+    let uri = format!("/admin/users/{me}/tokens/{}", wider.id);
+    let (code, out) = as_me(Method::PATCH, uri, Some(json!({ "label": "after" }))).await;
+    assert_eq!(code, StatusCode::FORBIDDEN, "a key wider than the caller: {out}");
+    let (_, listed) = as_me(Method::GET, format!("/users/{me}/keys"), None).await;
+    assert_eq!(label_of(&listed, &json!(wider.id)), Some(json!("key-mgmt-tx")), "{listed}");
+    cleanup(&db.pool, &[me]).await;
+}
+
 async fn machine_key(pool: &sqlx::PgPool, host: Uuid, scopes: &[Scope], expiry: &str) -> Key {
     let token = cctui_server_kernel::auth::machine_token(&mint_secret());
     let new = NewKey {

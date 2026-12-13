@@ -303,18 +303,24 @@ impl LockedCaller {
 pub struct ServerIssuer(AuthContext);
 
 impl ServerIssuer {
-    /// `acting`'s scopes within its user's current ceiling, that user's row
-    /// locked until `conn`'s transaction ends.
+    /// `acting`'s scopes within its user's current ceiling, none once that user
+    /// is revoked or disabled; the user's row locked until `conn`'s transaction ends.
     #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "ServerIssuer::lock", user_id = %acting.user_id))]
     pub async fn lock(
         conn: &mut sqlx::PgConnection,
         acting: &AuthContext,
     ) -> Result<Self, sqlx::Error> {
-        sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
-            .bind(acting.user_id)
-            .execute(&mut *conn)
-            .await?;
-        let ceiling = crate::store::acls::user_ceiling(&mut *conn, acting.user_id).await?;
+        let live: Option<bool> = sqlx::query_scalar(
+            "SELECT revoked_at IS NULL AND disabled_at IS NULL FROM users WHERE id = $1 FOR UPDATE",
+        )
+        .bind(acting.user_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let ceiling = if live == Some(true) {
+            crate::store::acls::user_ceiling(&mut *conn, acting.user_id).await?
+        } else {
+            std::collections::BTreeSet::new()
+        };
         Ok(Self(AuthContext {
             scopes: acting.scopes.intersection(&ceiling).copied().collect(),
             ..acting.clone()
@@ -855,8 +861,27 @@ pub enum Relabel {
     CrossesPlugin,
 }
 
-/// Rename one of `user_id`'s tokens. A `plugin:` label decides how a token
-/// without an `auth_keys` row authenticates, so a rename never adds or drops one.
+/// The `user_tokens` id behind `id`: itself, or the token sharing the secret of
+/// `user_id`'s `auth_keys` row `id`.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "token_id_of", user_id = %user_id, id = %id))]
+pub async fn token_id_of(
+    exec: impl PgExecutor<'_>,
+    user_id: Uuid,
+    id: Uuid,
+) -> Result<Option<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT t.id FROM user_tokens t WHERE t.user_id = $2 AND (t.id = $1 OR t.token_hash = \
+         (SELECT key_hash FROM auth_keys WHERE id = $1 AND user_id = $2)) \
+         ORDER BY t.id = $1 DESC LIMIT 1",
+    )
+    .bind(id)
+    .bind(user_id)
+    .fetch_optional(exec)
+    .await
+}
+
+/// Rename one of `user_id`'s tokens and its `auth_keys` row. A `plugin:` label
+/// decides how a token authenticates, so a rename never adds or drops one.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "relabel_token", user_id = %user_id, token_id = %token_id))]
 pub async fn relabel_token(
     conn: &mut sqlx::PgConnection,
@@ -864,21 +889,34 @@ pub async fn relabel_token(
     token_id: Uuid,
     label: Option<&str>,
 ) -> Result<Relabel, sqlx::Error> {
-    let current: Option<Option<String>> = sqlx::query_scalar(
-        "SELECT label FROM user_tokens WHERE id = $1 AND user_id = $2 FOR UPDATE",
+    let current: Option<(Option<String>, String)> = sqlx::query_as(
+        "SELECT label, token_hash FROM user_tokens WHERE id = $1 AND user_id = $2 FOR UPDATE",
     )
     .bind(token_id)
     .bind(user_id)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some(current) = current else { return Ok(Relabel::Missing) };
+    let Some((current, hash)) = current else { return Ok(Relabel::Missing) };
+    let keyed: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT label FROM auth_keys WHERE key_hash = $1 AND user_id = $2 FOR UPDATE",
+    )
+    .bind(&hash)
+    .bind(user_id)
+    .fetch_all(&mut *conn)
+    .await?;
     let plugin = |label: Option<&str>| crate::auth::plugin_of_label(label).is_some();
-    if plugin(current.as_deref()) != plugin(label) {
+    if std::iter::once(&current).chain(&keyed).any(|c| plugin(c.as_deref()) != plugin(label)) {
         return Ok(Relabel::CrossesPlugin);
     }
     sqlx::query("UPDATE user_tokens SET label = $1 WHERE id = $2")
         .bind(label)
         .bind(token_id)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("UPDATE auth_keys SET label = $1 WHERE key_hash = $2 AND user_id = $3")
+        .bind(label)
+        .bind(&hash)
+        .bind(user_id)
         .execute(&mut *conn)
         .await?;
     Ok(Relabel::Done)
