@@ -638,6 +638,20 @@ fn credential_hash(headers: &HeaderMap) -> Result<String, AppError> {
         .ok_or_else(|| AppError::new(StatusCode::UNAUTHORIZED, "no credential presented"))
 }
 
+/// The caller narrowed to its credential's current grant, locked with `owner`
+/// until `tx` ends; 401 once that credential no longer authenticates.
+async fn live_caller(
+    tx: &mut sqlx::PgConnection,
+    ctx: &AuthContext,
+    headers: &HeaderMap,
+    owner: Uuid,
+) -> Result<AuthContext, AppError> {
+    let credential = credential_hash(headers)?;
+    cctui_server_kernel::key_authority::lock_caller(tx, ctx, &credential, owner)
+        .await?
+        .ok_or_else(|| AppError::new(StatusCode::UNAUTHORIZED, "this key is no longer valid"))
+}
+
 /// 401 if the caller's credential died since it authenticated, 404 unless
 /// `user_id` owns a live `key_id`, 403 unless the caller could have issued it.
 /// Returns the caller narrowed to its current grant; the owners and both keys
@@ -764,6 +778,7 @@ pub async fn mint_user_key<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
     Path(user_id): Path<Uuid>,
+    headers: HeaderMap,
     Json(req): Json<MintKeyRequest>,
 ) -> Result<Json<MintKeyResponse>, AppError> {
     self_or_admin(&ctx, user_id)?;
@@ -774,8 +789,11 @@ pub async fn mint_user_key<S: IdentityContext>(
         ));
     }
     let requested = parse_scopes(&req.scopes)?;
-    let ceiling = cctui_server_kernel::store::acls::user_ceiling(state.pool(), user_id).await?;
-    let grant = Grant::delegated(&ctx, &ceiling, requested, req.expires_at);
+    let mut tx = state.pool().begin().await?;
+    let caller = live_caller(&mut tx, &ctx, &headers, user_id).await?;
+    self_or_admin(&caller, user_id)?;
+    let ceiling = cctui_server_kernel::store::acls::user_ceiling(&mut *tx, user_id).await?;
+    let grant = Grant::delegated(&caller, &ceiling, requested, req.expires_at);
     let granted: Vec<String> = grant.scopes().iter().map(ToString::to_string).collect();
     let expires_at = grant.expires_at();
 
@@ -783,7 +801,6 @@ pub async fn mint_user_key<S: IdentityContext>(
     let hash = sha256_hex(&token);
     let preview = cctui_server_kernel::auth::token_preview(&token);
 
-    let mut tx = state.pool().begin().await?;
     sqlx::query(
         "INSERT INTO user_tokens (user_id, token_hash, label, expires_at, token_preview) \
          VALUES ($1, $2, $3, $4, $5)",

@@ -184,10 +184,6 @@ struct Standing {
 }
 
 impl ManagedKey {
-    /// Lock the caller's and the owner's `users` rows, then the caller's and the
-    /// target's `auth_keys` rows by id, until `conn`'s transaction ends; this
-    /// order is shared with every ceiling change. `credential_hash` is the
-    /// presented secret's: legacy credentials carry no `auth_keys` id.
     #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "ManagedKey::lock", user_id = %user_id, key_id = %key_id))]
     pub async fn lock(
         conn: &mut sqlx::PgConnection,
@@ -196,54 +192,9 @@ impl ManagedKey {
         user_id: Uuid,
         key_id: Uuid,
     ) -> Result<Locked, sqlx::Error> {
-        let users: Vec<(Uuid, bool)> = sqlx::query_as(
-            "SELECT id, revoked_at IS NULL AND disabled_at IS NULL FROM users \
-             WHERE id = ANY($1) ORDER BY id FOR UPDATE",
-        )
-        .bind([caller.user_id, user_id].as_slice())
-        .fetch_all(&mut *conn)
-        .await?;
-        let caller_user_live = users.iter().any(|&(id, live)| id == caller.user_id && live);
-        let caller_key: Option<Uuid> =
-            sqlx::query_scalar("SELECT id FROM auth_keys WHERE key_hash = $1")
-                .bind(credential_hash)
-                .fetch_optional(&mut *conn)
-                .await?;
-        let ids: Vec<Uuid> = std::iter::once(key_id).chain(caller_key).collect();
-        let rows: Vec<KeyRow> = sqlx::query_as(
-            "SELECT k.id, k.user_id, k.expires_at, k.revoked_at IS NOT NULL AS revoked, \
-             k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at > now()) \
-             AND u.revoked_at IS NULL AND u.disabled_at IS NULL AS live \
-             FROM auth_keys k JOIN users u ON u.id = k.user_id \
-             WHERE k.id = ANY($1) ORDER BY k.id FOR UPDATE OF k",
-        )
-        .bind(&ids)
-        .fetch_all(&mut *conn)
-        .await?;
-
-        let standing = if !caller_user_live {
-            None
-        } else if let Some(id) = caller_key {
-            match rows.iter().find(|r| r.id == id) {
-                Some(row) if row.live && row.user_id == caller.user_id => {
-                    let grant = crate::store::acls::key_grant(&mut *conn, id).await?;
-                    let ceiling =
-                        crate::store::acls::user_ceiling(&mut *conn, caller.user_id).await?;
-                    let scopes = grant.intersection(&ceiling).copied().collect();
-                    Some(Standing { scopes, expires_at: row.expires_at })
-                }
-                _ => None,
-            }
-        } else {
-            legacy_standing(conn, caller.user_id, credential_hash).await?
-        };
-        let Some(standing) = standing else { return Ok(Locked::CallerGone) };
-        let caller = AuthContext {
-            scopes: caller.scopes.intersection(&standing.scopes).copied().collect(),
-            expires_at: earliest(caller.expires_at, standing.expires_at),
-            ..caller.clone()
-        };
-
+        let (caller, rows) =
+            lock_rows(conn, caller, credential_hash, user_id, Some(key_id)).await?;
+        let Some(caller) = caller else { return Ok(Locked::CallerGone) };
         let Some(row) =
             rows.into_iter().find(|r| r.id == key_id && r.user_id == user_id && !r.revoked)
         else {
@@ -255,6 +206,77 @@ impl ManagedKey {
         let target = Self { id: key_id, user_id, scopes, expires_at: row.expires_at };
         Ok(Locked::Target { target, caller })
     }
+}
+
+/// The caller acting on `owner`'s keys, narrowed to its credential's current
+/// grant, or `None` once that credential, or its owner, no longer authenticates.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "lock_caller", user_id = %owner))]
+pub async fn lock_caller(
+    conn: &mut sqlx::PgConnection,
+    caller: &AuthContext,
+    credential_hash: &str,
+    owner: Uuid,
+) -> Result<Option<AuthContext>, sqlx::Error> {
+    Ok(lock_rows(conn, caller, credential_hash, owner, None).await?.0)
+}
+
+/// Lock the caller's and the owner's `users` rows, then the caller's and the
+/// target's `auth_keys` rows by id, until `conn`'s transaction ends; this order
+/// is shared with every ceiling change. `credential_hash` is the presented
+/// secret's: legacy credentials carry no `auth_keys` id.
+async fn lock_rows(
+    conn: &mut sqlx::PgConnection,
+    caller: &AuthContext,
+    credential_hash: &str,
+    owner: Uuid,
+    target: Option<Uuid>,
+) -> Result<(Option<AuthContext>, Vec<KeyRow>), sqlx::Error> {
+    let users: Vec<(Uuid, bool)> = sqlx::query_as(
+        "SELECT id, revoked_at IS NULL AND disabled_at IS NULL FROM users \
+         WHERE id = ANY($1) ORDER BY id FOR UPDATE",
+    )
+    .bind([caller.user_id, owner].as_slice())
+    .fetch_all(&mut *conn)
+    .await?;
+    let caller_user_live = users.iter().any(|&(id, live)| id == caller.user_id && live);
+    let caller_key: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM auth_keys WHERE key_hash = $1")
+            .bind(credential_hash)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let ids: Vec<Uuid> = target.into_iter().chain(caller_key).collect();
+    let rows: Vec<KeyRow> = sqlx::query_as(
+        "SELECT k.id, k.user_id, k.expires_at, k.revoked_at IS NOT NULL AS revoked, \
+         k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at > now()) \
+         AND u.revoked_at IS NULL AND u.disabled_at IS NULL AS live \
+         FROM auth_keys k JOIN users u ON u.id = k.user_id \
+         WHERE k.id = ANY($1) ORDER BY k.id FOR UPDATE OF k",
+    )
+    .bind(&ids)
+    .fetch_all(&mut *conn)
+    .await?;
+
+    let standing = if !caller_user_live {
+        None
+    } else if let Some(id) = caller_key {
+        match rows.iter().find(|r| r.id == id) {
+            Some(row) if row.live && row.user_id == caller.user_id => {
+                let grant = crate::store::acls::key_grant(&mut *conn, id).await?;
+                let ceiling = crate::store::acls::user_ceiling(&mut *conn, caller.user_id).await?;
+                let scopes = grant.intersection(&ceiling).copied().collect();
+                Some(Standing { scopes, expires_at: row.expires_at })
+            }
+            _ => None,
+        }
+    } else {
+        legacy_standing(conn, caller.user_id, credential_hash).await?
+    };
+    let caller = standing.map(|standing| AuthContext {
+        scopes: caller.scopes.intersection(&standing.scopes).copied().collect(),
+        expires_at: earliest(caller.expires_at, standing.expires_at),
+        ..caller.clone()
+    });
+    Ok((caller, rows))
 }
 
 /// A credential that predates `auth_keys`, resolved as authentication does:
