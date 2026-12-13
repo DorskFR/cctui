@@ -6,9 +6,12 @@ import type { UserDispatcher } from '#lib/queries/index.ts';
 const list = { isLoading: true, data: undefined as UserDispatcher[] | undefined };
 const pools = { data: [] as { id: string; name: string }[] };
 const rename = vi.fn();
+const enroll = vi.fn(async () => ({ dispatcher_id: 'd', dispatcher_key: 'k', server_version: 'x', expires_at: null }));
+const me = { data: undefined as { can_provision: boolean } | undefined };
 vi.mock('#lib/queries/index.ts', () => ({
 	useUserDispatchers: () => list,
-	useDispatcherActions: () => ({ enroll: vi.fn(), rename, remove: vi.fn() }),
+	useDispatcherActions: () => ({ enroll, rename, remove: vi.fn() }),
+	useMe: () => me,
 	useAccounts: () => ({ data: [] }),
 	useAccountPools: () => pools,
 	primaryProvider: () => null
@@ -91,5 +94,44 @@ describe('the default binding picker', () => {
 			default_account: '',
 			default_pool: 'work'
 		});
+	});
+});
+
+describe('the enroll form offers a permanent key only to a session that may provision', () => {
+	async function openEnroll() {
+		list.isLoading = false;
+		list.data = [];
+		comp = mount(DispatchersPanel, { target: document.body });
+		click(byText('button', 'Enroll dispatcher'));
+		await Promise.resolve();
+		const name = document.querySelector('[data-tsu="Modal"] input:not([type="checkbox"])') as HTMLInputElement;
+		name.value = 'worker';
+		name.dispatchEvent(new Event('input', { bubbles: true }));
+		return document.querySelector('[data-tsu="Modal"] input[type="checkbox"]') as HTMLInputElement;
+	}
+
+	it('preselects it for a qualifying session and sends it', async () => {
+		me.data = { can_provision: true };
+		enroll.mockClear();
+		const permanent = await openEnroll();
+		expect(permanent.checked).toBe(true);
+		expect(permanent.disabled).toBe(false);
+
+		click(byText('[data-tsu="Modal"] button', 'Enroll'));
+		await Promise.resolve();
+		expect(enroll).toHaveBeenCalledWith(expect.objectContaining({ name: 'worker', permanent: true }));
+	});
+
+	it('disables it with the reason otherwise, and enrolls a key that expires', async () => {
+		me.data = { can_provision: false };
+		enroll.mockClear();
+		const permanent = await openEnroll();
+		expect(permanent.checked).toBe(false);
+		expect(permanent.disabled).toBe(true);
+		expect(document.body.textContent).toContain('Not available from this session');
+
+		click(byText('[data-tsu="Modal"] button', 'Enroll'));
+		await Promise.resolve();
+		expect(enroll).toHaveBeenCalledWith(expect.objectContaining({ permanent: false }));
 	});
 });

@@ -33,3 +33,12 @@ export function keyExpiry(expiresAt: string | null, now: number = Date.now()): K
 	if (expiresAt === null) return { state: 'never' };
 	return { state: Date.parse(expiresAt) <= now ? 'expired' : 'expiring', at: expiresAt };
 }
+
+export type PermanentChoice = { available: boolean; preselect: boolean };
+
+/** Whether the enroll form may offer a permanent key, from `/me`'s
+ *  `can_provision`; unknown is treated as unavailable. */
+export function permanentChoice(canProvision: boolean | undefined): PermanentChoice {
+	const available = canProvision === true;
+	return { available, preselect: available };
+}

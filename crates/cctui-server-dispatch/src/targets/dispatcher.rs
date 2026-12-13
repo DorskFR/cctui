@@ -20,7 +20,7 @@ use axum::{Extension, Json, response};
 use cctui_proto::api::enroll::EnrollDispatcherResponse;
 use cctui_proto::api::{DaemonAuthRequest, DaemonAuthResponse};
 use cctui_proto::ws::{DispatcherFrameDown, DispatcherFrameUp};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use tokio::sync::mpsc;
@@ -85,6 +85,10 @@ pub struct EnrollRequest {
     /// the account is the more specific instruction.
     #[serde(default)]
     pub pool: Option<String>,
+    /// Ask for a key that never expires instead of one that ends with the
+    /// enrolling credential.
+    #[serde(default)]
+    pub permanent: bool,
 }
 
 /// `POST /api/v1/dispatcher/enroll` — user token mints a dispatcher identity.
@@ -98,10 +102,9 @@ pub struct EnrollRequest {
 pub async fn enroll<S: DispatchCore + crate::hooks::DispatchAccountStore>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
+    headers: HeaderMap,
     Json(req): Json<EnrollRequest>,
 ) -> Result<Json<EnrollDispatcherResponse>, AppError> {
-    // Enrolling a dispatcher requires the `enroll` scope; admin holds
-    // it by ceiling. The dispatcher is owned by the caller's user.
     ctx.requires(Scope::Enroll).map_err(|s| AppError::new(s, "the enroll scope is required"))?;
     let user_id = ctx.user_id;
 
@@ -137,14 +140,13 @@ pub async fn enroll<S: DispatchCore + crate::hooks::DispatchAccountStore>(
         None => None,
     };
 
-    // Read before anything is written so a DB error fails the enroll rather
-    // than minting a scopeless key.
-    let ceiling = cctui_server_kernel::store::acls::user_ceiling(state.pool(), user_id).await?;
-    let grant = cctui_server_kernel::key_authority::Grant::dispatcher_enrollment(&ctx, &ceiling)
-        .ok_or_else(|| AppError::new(StatusCode::FORBIDDEN, "the enroll scope is required"))?;
-
-    let expires_at = grant.expires_at();
-    insert_dispatcher(
+    let credential = crate::targets::enrollment::credential_hash(&headers)?;
+    let enroller = crate::targets::enrollment::Enroller {
+        ctx: &ctx,
+        credential: &credential,
+        permanent: req.permanent,
+    };
+    let expires_at = insert_dispatcher(
         state.pool(),
         NewDispatcher {
             id: dispatcher_id,
@@ -157,7 +159,7 @@ pub async fn enroll<S: DispatchCore + crate::hooks::DispatchAccountStore>(
             default_account_provider: provider,
             default_pool_id,
         },
-        grant,
+        &enroller,
     )
     .await?;
 
@@ -280,12 +282,21 @@ struct NewDispatcher<'a> {
         user_id = %row.user_id,
     ),
 )]
+/// Write the dispatcher and its key in one transaction with the grant;
+/// returns the key's expiry.
 async fn insert_dispatcher(
     pool: &sqlx::PgPool,
     row: NewDispatcher<'_>,
-    grant: cctui_server_kernel::key_authority::Grant,
-) -> Result<(), AppError> {
+    enroller: &crate::targets::enrollment::Enroller<'_>,
+) -> Result<Option<DateTime<Utc>>, AppError> {
     let mut tx = pool.begin().await?;
+    let grant = crate::targets::enrollment::enrollment_grant(
+        &mut tx,
+        enroller,
+        cctui_server_kernel::key_authority::Enrollee::Dispatcher,
+    )
+    .await?;
+    let expires_at = grant.expires_at();
     sqlx::query(
         "INSERT INTO dispatchers \
            (id, user_id, name, kind, key_hash, key_preview, \
@@ -331,7 +342,7 @@ async fn insert_dispatcher(
     )
     .await?;
     tx.commit().await?;
-    Ok(())
+    Ok(expires_at)
 }
 
 // ---- /api/v1/dispatcher/auth ----
@@ -347,9 +358,16 @@ pub async fn auth<S: DispatchCore>(
     let (dispatcher_id, user_id) = resolve_dispatcher_key(&state, &req.machine_key)
         .await
         .ok_or_else(|| AppError::new(StatusCode::UNAUTHORIZED, "invalid dispatcher key"))?;
+    let key_expires_at: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT expires_at FROM auth_keys WHERE key_hash = $1")
+            .bind(sha256_hex(&req.machine_key))
+            .fetch_optional(state.pool())
+            .await?
+            .flatten();
+    let day = Utc::now() + chrono::Duration::hours(24);
     Ok(Json(DaemonAuthResponse {
         session_token: req.machine_key,
-        expires_at: Utc::now() + chrono::Duration::hours(24),
+        expires_at: key_expires_at.map_or(day, |at| at.min(day)),
         machine_id: dispatcher_id,
         user_id,
         capabilities: cctui_proto::capability::ALL.iter().map(|c| (*c).to_owned()).collect(),

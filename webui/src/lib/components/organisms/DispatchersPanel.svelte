@@ -5,14 +5,15 @@
 		useDispatcherActions,
 		useAccounts,
 		useAccountPools,
+		useMe,
 		primaryProvider,
 		type UserDispatcher,
 	} from '#lib/queries/index.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { copyText } from '#lib/clipboard.ts';
-	import { Badge, Button, Callout, ConfirmModal, DataTable, Field, Heading, Input, Modal, Select, Text, Timestamp, formatTimestamp } from '@dorsk/tsumikit';
+	import { Badge, Button, Callout, Checkbox, ConfirmModal, DataTable, Field, Heading, Input, Modal, Select, Text, Timestamp, formatTimestamp } from '@dorsk/tsumikit';
 	import type { Column } from '@dorsk/tsumikit';
-	import { keyExpiry, livenessLabel, livenessTone } from '#lib/dispatchers.logic.ts';
+	import { keyExpiry, livenessLabel, livenessTone, permanentChoice } from '#lib/dispatchers.logic.ts';
 	import InlineCode, { SLOT } from '#lib/components/atoms/InlineCode.svelte';
 	import { m } from '#lib/paraglide/messages.js';
 
@@ -27,9 +28,12 @@
 	// Embedded under a page that already shows an <h1>, the panel's own heading
 	// drops a level; standalone it stays an <h1>.
 	let { heading = true }: { heading?: boolean } = $props();
+	const uid = $props.id();
 
 	const dispatchers = useUserDispatchers();
 	const actions = useDispatcherActions();
+	const me = useMe();
+	const lifetime = $derived(permanentChoice(me.data?.can_provision));
 
 	// Enroll editor state. `editing` holds the id when renaming, null when
 	// enrolling fresh, undefined when the editor is closed. Declared before
@@ -50,6 +54,7 @@
 	// or '' for none. The NUL separator can't appear in a name, so the split is
 	// safe. One control, because the two bindings are mutually exclusive.
 	let binding = $state('');
+	let permanent = $state(false);
 
 	const bindingOf = (d: UserDispatcher) =>
 		d.default_account
@@ -79,6 +84,7 @@
 
 	function openEnroll() {
 		resetForm();
+		permanent = lifetime.preselect;
 		editing = null;
 	}
 
@@ -110,6 +116,7 @@
 					kind,
 					...(kindTag === 'acct' ? { account: first, provider } : {}),
 					...(kindTag === 'pool' ? { pool: first } : {}),
+					permanent: permanent && lifetime.available,
 				});
 				toasts.ok(m.dispatch_toast_enrolled());
 				close();
@@ -221,6 +228,17 @@
 					<Text as="p" tone="muted" size="sm">
 						{m.dispatch_enroll_hint()}
 					</Text>
+					<div class="lifetime">
+						<Checkbox
+							bind:checked={permanent}
+							disabled={!lifetime.available}
+							label={m.dispatch_permanent_label()}
+							aria-describedby="{uid}-lifetime"
+						/>
+						<Text as="p" tone="muted" size="sm" id="{uid}-lifetime">
+							{lifetime.available ? m.dispatch_permanent_hint() : m.dispatch_permanent_unavailable()}
+						</Text>
+					</div>
 				{/if}
 				<Field label={m.dispatch_field_default_binding()}>
 					<Select bind:value={binding}>
@@ -291,6 +309,11 @@
 		margin-bottom: var(--sp-4);
 	}
 	.acts {
+		gap: var(--sp-1);
+	}
+	.lifetime {
+		display: flex;
+		flex-direction: column;
 		gap: var(--sp-1);
 	}
 	.editor-body {

@@ -23,6 +23,8 @@ struct EnrollBody<'a> {
     /// don't know the field are unaffected; sent as `ephemeral` for worker pods.
     #[serde(skip_serializing_if = "Option::is_none")]
     kind: Option<&'a str>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    permanent: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -128,18 +130,22 @@ impl ServerClient {
         user_token: &str,
         hostname: &str,
         kind: Option<&str>,
+        permanent: bool,
     ) -> anyhow::Result<EnrollResponse> {
         let url = format!("{}/api/v1/enroll", self.base_url.trim_end_matches('/'));
         let resp = self
             .http
             .post(&url)
             .bearer_auth(user_token)
-            .json(&EnrollBody { hostname, kind })
+            .json(&EnrollBody { hostname, kind, permanent })
             .send()
             .await?;
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
+            if permanent && status == reqwest::StatusCode::FORBIDDEN {
+                anyhow::bail!("the server refused a permanent key ({status}): {text}");
+            }
             anyhow::bail!("enroll failed ({status}): {text}");
         }
         Ok(resp.json().await?)

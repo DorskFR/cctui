@@ -16,17 +16,17 @@ use uuid::Uuid;
 
 use crate::state::AppState;
 
-const USER: [Scope; 4] = [Scope::Read, Scope::Spawn, Scope::Dispatch, Scope::Enroll];
-const MACHINE_KIND: [&str; 4] = ["dispatch", "enroll", "read", "spawn"];
-const DISPATCHER_KIND: [&str; 3] = ["dispatch", "read", "spawn"];
+pub(super) const USER: [Scope; 4] = [Scope::Read, Scope::Spawn, Scope::Dispatch, Scope::Enroll];
+pub(super) const MACHINE_KIND: [&str; 4] = ["dispatch", "enroll", "read", "spawn"];
+pub(super) const DISPATCHER_KIND: [&str; 3] = ["dispatch", "read", "spawn"];
 
-async fn state(name: &str) -> Option<(sqlx::PgPool, AppState)> {
+pub(super) async fn state(name: &str) -> Option<(sqlx::PgPool, AppState)> {
     let url = cctui_server_kernel::test_support::db_url(name)?;
     let pool = sqlx::PgPool::connect(&url).await.expect("connect test db");
     Some((pool.clone(), AppState::for_test(pool)))
 }
 
-async fn seed_user(pool: &sqlx::PgPool, ceiling: &[Scope]) -> Uuid {
+pub(super) async fn seed_user(pool: &sqlx::PgPool, ceiling: &[Scope]) -> Uuid {
     let uid = Uuid::new_v4();
     sqlx::query("INSERT INTO users (id, name, key_hash) VALUES ($1, $2, $3)")
         .bind(uid)
@@ -39,17 +39,17 @@ async fn seed_user(pool: &sqlx::PgPool, ceiling: &[Scope]) -> Uuid {
     uid
 }
 
-async fn set_ceiling(pool: &sqlx::PgPool, uid: Uuid, ceiling: &[Scope]) {
+pub(super) async fn set_ceiling(pool: &sqlx::PgPool, uid: Uuid, ceiling: &[Scope]) {
     let mut conn = pool.acquire().await.unwrap();
     cctui_server_kernel::store::acls::set_user_ceiling(&mut conn, uid, ceiling).await.unwrap();
 }
 
-struct Key {
-    token: String,
-    id: Uuid,
+pub(super) struct Key {
+    pub(super) token: String,
+    pub(super) id: Uuid,
 }
 
-async fn key(
+pub(super) async fn key(
     pool: &sqlx::PgPool,
     uid: Uuid,
     scopes: &[Scope],
@@ -72,7 +72,7 @@ async fn key(
     Key { token, id }
 }
 
-async fn call(
+pub(super) async fn call(
     state: &AppState,
     token: &str,
     method: Method,
@@ -97,15 +97,15 @@ async fn call(
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Enrolled {
+pub(super) enum Enrolled {
     Machine,
     Dispatcher,
 }
 
 impl Enrolled {
-    const BOTH: [Self; 2] = [Self::Machine, Self::Dispatcher];
+    pub(super) const BOTH: [Self; 2] = [Self::Machine, Self::Dispatcher];
 
-    fn request(self) -> (&'static str, Value) {
+    pub(super) fn request(self) -> (&'static str, Value) {
         let name = format!("enroll-authority-{}", Uuid::new_v4());
         match self {
             Self::Machine => ("/enroll", json!({ "hostname": name })),
@@ -113,7 +113,7 @@ impl Enrolled {
         }
     }
 
-    fn secret(self, body: &Value) -> String {
+    pub(super) fn secret(self, body: &Value) -> String {
         let field = match self {
             Self::Machine => "machine_key",
             Self::Dispatcher => "dispatcher_key",
@@ -121,7 +121,7 @@ impl Enrolled {
         body[field].as_str().unwrap_or_else(|| panic!("{self:?}: no {field} in {body}")).to_owned()
     }
 
-    const fn kind_set(self) -> &'static [&'static str] {
+    pub(super) const fn kind_set(self) -> &'static [&'static str] {
         match self {
             Self::Machine => &MACHINE_KIND,
             Self::Dispatcher => &DISPATCHER_KIND,
@@ -129,12 +129,19 @@ impl Enrolled {
     }
 }
 
-async fn enroll(state: &AppState, enroller: &str, what: Enrolled) -> (StatusCode, Value) {
+pub(super) async fn enroll(
+    state: &AppState,
+    enroller: &str,
+    what: Enrolled,
+) -> (StatusCode, Value) {
     let (uri, body) = what.request();
     call(state, enroller, Method::POST, uri, Some(body)).await
 }
 
-async fn enrolled_key(pool: &sqlx::PgPool, token: &str) -> (Vec<String>, Option<DateTime<Utc>>) {
+pub(super) async fn enrolled_key(
+    pool: &sqlx::PgPool,
+    token: &str,
+) -> (Vec<String>, Option<DateTime<Utc>>) {
     let (id, expires_at): (Uuid, Option<DateTime<Utc>>) =
         sqlx::query_as("SELECT id, expires_at FROM auth_keys WHERE key_hash = $1")
             .bind(sha256_hex(token))
@@ -144,7 +151,7 @@ async fn enrolled_key(pool: &sqlx::PgPool, token: &str) -> (Vec<String>, Option<
     (grant_of(pool, id).await, expires_at)
 }
 
-async fn grant_of(pool: &sqlx::PgPool, key_id: Uuid) -> Vec<String> {
+pub(super) async fn grant_of(pool: &sqlx::PgPool, key_id: Uuid) -> Vec<String> {
     sqlx::query_scalar("SELECT scope FROM key_acls WHERE key_id = $1 ORDER BY scope")
         .bind(key_id)
         .fetch_all(pool)
@@ -152,7 +159,7 @@ async fn grant_of(pool: &sqlx::PgPool, key_id: Uuid) -> Vec<String> {
         .unwrap()
 }
 
-async fn expiry_of(pool: &sqlx::PgPool, key_id: Uuid) -> Option<DateTime<Utc>> {
+pub(super) async fn expiry_of(pool: &sqlx::PgPool, key_id: Uuid) -> Option<DateTime<Utc>> {
     sqlx::query_scalar("SELECT expires_at FROM auth_keys WHERE id = $1")
         .bind(key_id)
         .fetch_one(pool)
@@ -160,11 +167,11 @@ async fn expiry_of(pool: &sqlx::PgPool, key_id: Uuid) -> Option<DateTime<Utc>> {
         .unwrap()
 }
 
-fn returned_expiry(body: &Value) -> Option<DateTime<Utc>> {
+pub(super) fn returned_expiry(body: &Value) -> Option<DateTime<Utc>> {
     serde_json::from_value(body["expires_at"].clone()).unwrap_or(None)
 }
 
-async fn cleanup(pool: &sqlx::PgPool, users: &[Uuid]) {
+pub(super) async fn cleanup(pool: &sqlx::PgPool, users: &[Uuid]) {
     for uid in users {
         sqlx::query("DELETE FROM dispatchers WHERE user_id = $1")
             .bind(uid)
@@ -308,7 +315,7 @@ async fn enrolling_without_the_enroll_scope_is_refused() {
     cleanup(&pool, &[me]).await;
 }
 
-async fn pending_device_login(pool: &sqlx::PgPool) -> (String, String) {
+pub(super) async fn pending_device_login(pool: &sqlx::PgPool) -> (String, String) {
     let device_code = mint_secret();
     let user_code = generate_user_code();
     sqlx::query(
@@ -323,14 +330,14 @@ async fn pending_device_login(pool: &sqlx::PgPool) -> (String, String) {
     (device_code, user_code)
 }
 
-async fn approve(state: &AppState, approver: &Key, user_code: &str) {
+pub(super) async fn approve(state: &AppState, approver: &Key, user_code: &str) {
     let uri = format!("/auth/device/{user_code}/decision");
     let decision = Some(json!({ "approve": true }));
     let (code, out) = call(state, &approver.token, Method::POST, &uri, decision).await;
     assert_eq!(code, StatusCode::NO_CONTENT, "the approval is recorded: {out}");
 }
 
-async fn poll_once(state: &AppState, device_code: String) -> DeviceAuthPoll {
+pub(super) async fn poll_once(state: &AppState, device_code: String) -> DeviceAuthPoll {
     let request = DeviceAuthPollRequest { device_code };
     let Json(polled) = poll(State(state.clone()), PeerAddr(None), HeaderMap::new(), Json(request))
         .await
@@ -338,7 +345,7 @@ async fn poll_once(state: &AppState, device_code: String) -> DeviceAuthPoll {
     polled
 }
 
-async fn device_grant(pool: &sqlx::PgPool, token: &str) -> BTreeSet<String> {
+pub(super) async fn device_grant(pool: &sqlx::PgPool, token: &str) -> BTreeSet<String> {
     let id: Uuid = sqlx::query_scalar("SELECT id FROM auth_keys WHERE key_hash = $1")
         .bind(sha256_hex(token))
         .fetch_one(pool)
@@ -347,7 +354,7 @@ async fn device_grant(pool: &sqlx::PgPool, token: &str) -> BTreeSet<String> {
     grant_of(pool, id).await.into_iter().collect()
 }
 
-async fn device_keys(pool: &sqlx::PgPool, uid: Uuid) -> i64 {
+pub(super) async fn device_keys(pool: &sqlx::PgPool, uid: Uuid) -> i64 {
     sqlx::query_scalar(
         "SELECT count(*) FROM auth_keys WHERE user_id = $1 AND label LIKE 'device:%'",
     )
@@ -357,7 +364,7 @@ async fn device_keys(pool: &sqlx::PgPool, uid: Uuid) -> i64 {
     .unwrap()
 }
 
-fn names(scopes: &[Scope]) -> BTreeSet<String> {
+pub(super) fn names(scopes: &[Scope]) -> BTreeSet<String> {
     scopes.iter().map(|s| s.as_str().to_owned()).collect()
 }
 

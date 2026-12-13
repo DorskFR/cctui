@@ -226,6 +226,7 @@ mod tests {
             machine_id: None,
             scopes: vec!["read".to_owned()],
             token_preview: "cctui_u_ab12…ef34".to_owned(),
+            can_provision: false,
         }
     }
 

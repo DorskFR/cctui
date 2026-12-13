@@ -316,7 +316,8 @@ pub async fn poll<S: KernelContext>(
 }
 
 enum Approval {
-    /// The approver is still live; it authorized these scopes.
+    /// The approver is still live: what it authorized, narrowed to what its
+    /// key holds now.
     Live(BTreeSet<Scope>),
     /// Approved by a replica that did not record the approver.
     Unrecorded,
@@ -347,9 +348,12 @@ async fn approved_authority(
     .bind(user_id)
     .fetch_optional(&mut *conn)
     .await?;
-    Ok(live.map_or(Approval::Lapsed, |_| {
-        Approval::Live(scopes.iter().filter_map(|s| Scope::parse(s)).collect())
-    }))
+    if live.is_none() {
+        return Ok(Approval::Lapsed);
+    }
+    let held = cctui_server_kernel::store::acls::key_grant(&mut *conn, key_id).await?;
+    let approved: BTreeSet<Scope> = scopes.iter().filter_map(|s| Scope::parse(s)).collect();
+    Ok(Approval::Live(approved.intersection(&held).copied().collect()))
 }
 
 /// The one-time claim: the conditional UPDATE is the whole guard, so two polls
@@ -446,7 +450,7 @@ async fn mint_device_token(
             key_hash: &hash,
             key_preview: Some(&preview),
             label: Some(&label),
-            kind: "user",
+            kind: cctui_server_kernel::key_authority::DEVICE_LOGIN_KIND,
             machine_id: None,
             dispatcher_id: None,
             session_id: None,

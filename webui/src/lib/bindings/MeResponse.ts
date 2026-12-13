@@ -23,4 +23,9 @@ scopes: Array<string>,
  * Non-secret fragment of the token this request authenticated with,
  * e.g. `cctui_u_ab1234…ef34`.
  */
-token_preview: string, };
+token_preview: string, 
+/**
+ * Whether this credential may enroll a machine or dispatcher whose key
+ * never expires: a sign-in holding all of the account's scopes.
+ */
+can_provision: boolean, };

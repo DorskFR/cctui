@@ -22,4 +22,8 @@ pub struct MeResponse {
     /// Non-secret fragment of the token this request authenticated with,
     /// e.g. `cctui_u_ab1234…ef34`.
     pub token_preview: String,
+    /// Whether this credential may enroll a machine or dispatcher whose key
+    /// never expires: a sign-in holding all of the account's scopes.
+    #[serde(default)]
+    pub can_provision: bool,
 }

@@ -4,7 +4,7 @@ const KERNEL: &str = "cctui-server-kernel";
 const KEY_AUTHORITY: &str = "cctui-server-kernel/src/key_authority.rs";
 
 /// Grants no caller's credential bounds: each is minted only where its policy lives.
-const SERVER_ISSUED: [(&str, &[&str]); 7] = [
+const SERVER_ISSUED: [(&str, &[&str]); 8] = [
     ("bootstrap_admin", &["cctui-server-kernel/src/auth.rs"]),
     ("primary", &["cctui-server-accounts/src/identity/admin.rs"]),
     ("passkey_login", &["cctui-server-accounts/src/routes/passkeys.rs"]),
@@ -12,6 +12,7 @@ const SERVER_ISSUED: [(&str, &[&str]); 7] = [
     ("machine_rotation", &["cctui-server-accounts/src/identity/admin.rs"]),
     ("plugin_host", &["cctui-server-extras/src/plugin_host_token.rs"]),
     ("ephemeral_dispatch", &["cctui-server-dispatch/src/dispatch.rs"]),
+    ("provisioned", &["cctui-server-dispatch/src/targets/enrollment.rs"]),
 ];
 /// Bounded by the issuing credential; any route may call these.
 const DELEGATED: [&str; 3] = ["delegated", "machine_enrollment", "dispatcher_enrollment"];

@@ -740,7 +740,14 @@ export const endpoints = {
   /** The caller's enrolled dispatchers with liveness. */
   userDispatchers: () => api.get<UserDispatcher[]>("/dispatchers"),
   /** Enroll a dispatcher; the key is returned ONCE and never echoed again. */
-  enrollDispatcher: (body: { name: string; kind?: string; account?: string; provider?: string }) =>
+  enrollDispatcher: (body: {
+    name: string;
+    kind?: string;
+    account?: string;
+    provider?: string;
+    pool?: string;
+    permanent?: boolean;
+  }) =>
     api.post<EnrollDispatcherResponse>("/dispatcher/enroll", body),
   updateDispatcher: (id: string, body: RenameDispatcher) =>
     api.patch<UserDispatcher>(`/dispatchers/${id}`, body),

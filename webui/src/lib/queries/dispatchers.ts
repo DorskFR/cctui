@@ -38,6 +38,7 @@ export function useDispatcherActions() {
       account?: string;
       provider?: string;
       pool?: string;
+      permanent?: boolean;
     }) => {
       const r = await endpoints.enrollDispatcher(body);
       inval();

@@ -33,6 +33,7 @@ pub struct RemoteEnrollOpts {
     /// Machine name for a fresh enrolment; defaults to the remote hostname.
     pub name: Option<String>,
     pub kind: String,
+    pub permanent: bool,
     pub verify_timeout: Duration,
 }
 
@@ -335,7 +336,7 @@ pub async fn run(opts: RemoteEnrollOpts) -> Result<()> {
         println!("[4/6] enrolling '{name}' with {server_url}");
         let kind_arg = (opts.kind != "persistent").then_some(opts.kind.as_str());
         let resp = client
-            .enroll(&opts.token, &name, kind_arg)
+            .enroll(&opts.token, &name, kind_arg, opts.permanent)
             .await
             .context("enrolling the machine (does the token have the enroll scope?)")?;
         if let Some(at) = resp.expires_at {

@@ -63,9 +63,10 @@ pub async fn auth<S: SessionsContext>(
             Json(ApiError { error: "machine token required".into() }),
         ));
     };
+    let day = Utc::now() + chrono::Duration::hours(24);
     Ok(Json(DaemonAuthResponse {
         session_token: req.machine_key,
-        expires_at: Utc::now() + chrono::Duration::hours(24),
+        expires_at: ctx.expires_at.map_or(day, |at| at.min(day)),
         machine_id,
         user_id: ctx.user_id,
         capabilities: cctui_proto::capability::ALL.iter().map(|c| (*c).to_owned()).collect(),

@@ -212,6 +212,10 @@ pub struct EnrollDispatcher {
     pub account: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pool: Option<String>,
+    /// Ask for a key that never expires; refused unless the credential is a
+    /// sign-in holding all of the account's scopes.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub permanent: bool,
 }
 
 /// The one-shot reply to an enrollment.

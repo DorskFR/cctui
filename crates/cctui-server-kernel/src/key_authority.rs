@@ -25,7 +25,8 @@ fn earliest(a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>) -> Option<DateTi
 }
 
 /// Whether a key expiring at `inner` ends no later than one expiring at `outer`.
-fn ends_within(inner: Option<DateTime<Utc>>, outer: Option<DateTime<Utc>>) -> bool {
+#[must_use]
+pub fn ends_within(inner: Option<DateTime<Utc>>, outer: Option<DateTime<Utc>>) -> bool {
     match (inner, outer) {
         (_, None) => true,
         (None, Some(_)) => false,
@@ -101,15 +102,23 @@ impl Grant {
         enroller: &AuthContext,
         ceiling: &BTreeSet<Scope>,
     ) -> Option<Self> {
-        enroller.has(Scope::Enroll).then(|| {
-            Self::delegated(enroller, ceiling, [Scope::Read, Scope::Spawn, Scope::Dispatch], None)
-        })
+        let kind = Enrollee::Dispatcher.kind_set(ceiling);
+        enroller
+            .has(Scope::Enroll)
+            .then(|| Self::delegated(enroller, ceiling, kind.iter().copied(), None))
+    }
+
+    /// A permanent machine or dispatcher key, provisioned by a person's
+    /// sign-in holding the owner's whole ceiling.
+    #[must_use]
+    pub fn provisioned(_: &Provisioner, ceiling: &BTreeSet<Scope>, enrollee: Enrollee) -> Self {
+        Self { scopes: enrollee.kind_set(ceiling), expires_at: None }
     }
 
     /// A machine's replacement key, rotated by an admin.
     #[must_use]
-    pub fn machine_rotation(ceiling: BTreeSet<Scope>) -> Self {
-        Self { scopes: credential_ceiling(&KeyKind::Machine, ceiling), expires_at: None }
+    pub fn machine_rotation(ceiling: BTreeSet<Scope>, expires_at: Option<DateTime<Utc>>) -> Self {
+        Self { scopes: credential_ceiling(&KeyKind::Machine, ceiling), expires_at }
     }
 
     /// A plugin backend's host token: `read`, the one scope its proxy route asks
@@ -124,7 +133,12 @@ impl Grant {
 
     /// A dispatched worker's session-bound key.
     #[must_use]
-    pub fn ephemeral_dispatch(ceiling: &BTreeSet<Scope>, expires_at: DateTime<Utc>) -> Self {
+    pub fn ephemeral_dispatch(
+        dispatcher: &AuthContext,
+        ceiling: &BTreeSet<Scope>,
+        deadline: DateTime<Utc>,
+    ) -> Self {
+        let expires_at = dispatcher.expires_at.map_or(deadline, |own| own.min(deadline));
         Self { scopes: worker_key_scopes(ceiling), expires_at: Some(expires_at) }
     }
 
@@ -145,6 +159,69 @@ impl Grant {
     #[must_use]
     pub const fn expires_at(&self) -> Option<DateTime<Utc>> {
         self.expires_at
+    }
+}
+
+/// The `auth_keys.kind` of a passkey sign-in's session key.
+pub const PASSKEY_SESSION_KIND: &str = "passkey";
+/// The `auth_keys.kind` of a device login's key.
+pub const DEVICE_LOGIN_KIND: &str = "device";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Enrollee {
+    Machine,
+    Dispatcher,
+}
+
+impl Enrollee {
+    /// The scopes a key of this kind may hold, within `ceiling`.
+    #[must_use]
+    pub fn kind_set(self, ceiling: &BTreeSet<Scope>) -> BTreeSet<Scope> {
+        match self {
+            Self::Machine => credential_ceiling(&KeyKind::Machine, ceiling.clone()),
+            Self::Dispatcher => ceiling
+                .iter()
+                .copied()
+                .filter(|s| matches!(s, Scope::Read | Scope::Spawn | Scope::Dispatch))
+                .collect(),
+        }
+    }
+}
+
+/// Proof that a credential may provision permanent keys: a person's sign-in
+/// (primary key, passkey session or device login) holding `enroll` and the
+/// owner's whole ceiling.
+#[derive(Debug)]
+pub struct Provisioner(());
+
+impl Provisioner {
+    /// Check `caller`, presented as `credential_hash`, against its own
+    /// `ceiling`. Run it on a caller already narrowed and locked by
+    /// [`lock_caller`] when a key is about to be written.
+    pub async fn verify(
+        conn: &mut sqlx::PgConnection,
+        caller: &AuthContext,
+        credential_hash: &str,
+        ceiling: &BTreeSet<Scope>,
+    ) -> Result<Option<Self>, sqlx::Error> {
+        if caller.machine_id.is_some()
+            || !caller.has(Scope::Enroll)
+            || !ceiling.is_subset(&caller.scopes)
+        {
+            return Ok(None);
+        }
+        let sign_in: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM users WHERE id = $1 AND key_hash = $2) \
+             OR EXISTS (SELECT 1 FROM auth_keys WHERE user_id = $1 AND key_hash = $2 \
+                        AND (kind = $3 OR (kind = $4 AND passkey_id IS NOT NULL)))",
+        )
+        .bind(caller.user_id)
+        .bind(credential_hash)
+        .bind(DEVICE_LOGIN_KIND)
+        .bind(PASSKEY_SESSION_KIND)
+        .fetch_one(&mut *conn)
+        .await?;
+        Ok(sign_in.then_some(Self(())))
     }
 }
 
@@ -501,6 +578,22 @@ mod tests {
         assert_eq!(machine.scopes(), &ceiling, "an admin is held to kind ∩ ceiling only");
         let dispatcher = Grant::dispatcher_enrollment(&admin, &ceiling).unwrap();
         assert_eq!(dispatcher.scopes(), &set(&[Scope::Read, Scope::Spawn, Scope::Dispatch]));
+    }
+
+    #[test]
+    fn a_provisioned_key_is_the_kind_set_within_the_ceiling_and_never_expires() {
+        let ceiling =
+            set(&[Scope::Read, Scope::Spawn, Scope::Dispatch, Scope::Enroll, Scope::Admin]);
+        let proof = Provisioner(());
+        let machine = Grant::provisioned(&proof, &ceiling, Enrollee::Machine);
+        assert_eq!(
+            machine.scopes(),
+            &set(&[Scope::Read, Scope::Spawn, Scope::Dispatch, Scope::Enroll])
+        );
+        assert_eq!(machine.expires_at(), None);
+        let dispatcher = Grant::provisioned(&proof, &ceiling, Enrollee::Dispatcher);
+        assert_eq!(dispatcher.scopes(), &set(&[Scope::Read, Scope::Spawn, Scope::Dispatch]));
+        assert_eq!(dispatcher.expires_at(), None);
     }
 
     #[test]

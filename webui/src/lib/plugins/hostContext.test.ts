@@ -21,6 +21,7 @@ const me = (over: Partial<MeResponse> = {}): MeResponse => ({
 	machine_id: null,
 	scopes: [],
 	token_preview: 'cctui_u_ab…34',
+	can_provision: false,
 	...over
 });
 

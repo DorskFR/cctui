@@ -6,7 +6,15 @@ import model from './paneModel.svelte.ts?raw';
 import { ownsSession } from './ownership';
 
 const who = (role: string): MeResponse =>
-	({ role, user_id: 'u1', user_name: null, machine_id: null, scopes: [], token_preview: '' }) as MeResponse;
+	({
+		role,
+		user_id: 'u1',
+		user_name: null,
+		machine_id: null,
+		scopes: [],
+		token_preview: '',
+		can_provision: false
+	}) as MeResponse;
 const machine = (id: string) => ({ id, user_id: 'u1' }) as MachineRow;
 
 describe('ownsSession', () => {
