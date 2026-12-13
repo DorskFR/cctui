@@ -240,25 +240,41 @@ pub const UNLINKED_BLOB_GRACE: std::time::Duration = std::time::Duration::from_h
 pub const SWEEP_PERIOD: std::time::Duration = std::time::Duration::from_mins(10);
 const SWEEP_BATCH: i64 = 100;
 
-type SweepKey = (sqlx::types::chrono::DateTime<sqlx::types::chrono::Utc>, String);
+type Timestamp = sqlx::types::chrono::DateTime<sqlx::types::chrono::Utc>;
+type SweepKey = (Timestamp, String);
 
 /// Where the next sweep resumes, so blobs whose collection keeps failing
 /// cannot hold back the ones after them.
 #[derive(Default)]
-pub struct SweepCursor(Mutex<Option<SweepKey>>);
+pub struct SweepCursor(Mutex<CursorState>);
+
+/// A lap runs from the oldest eligible blob to a short page. Pages come in
+/// age order, so the first failure of a lap is its oldest uncollected blob.
+#[derive(Default, Clone)]
+struct CursorState {
+    after: Option<SweepKey>,
+    lap_oldest_failure: Option<Timestamp>,
+    last_lap_oldest_failure: Option<Timestamp>,
+    lap_completed: bool,
+}
 
 impl SweepCursor {
     #[must_use]
     pub const fn new() -> Self {
-        Self(Mutex::new(None))
+        Self(Mutex::new(CursorState {
+            after: None,
+            lap_oldest_failure: None,
+            last_lap_oldest_failure: None,
+            lap_completed: false,
+        }))
     }
 
-    fn get(&self) -> Option<SweepKey> {
+    fn get(&self) -> CursorState {
         self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
-    fn set(&self, key: Option<SweepKey>) {
-        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = key;
+    fn set(&self, state: CursorState) {
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = state;
     }
 }
 
@@ -266,7 +282,8 @@ impl SweepCursor {
 pub struct SweepOutcome {
     pub collected: u64,
     pub failed: u64,
-    /// Age of the oldest unreferenced blob still past the grace after the sweep.
+    /// Age of the oldest blob that failed to collect in the current or the
+    /// last complete lap, 0 when none did; `None` until anything is known.
     pub oldest_age_secs: Option<u64>,
 }
 
@@ -299,15 +316,16 @@ pub async fn sweep(pool: &sqlx::PgPool) {
         Err(e) => return tracing::warn!("blob sweep: {e}"),
     };
     FAILED_COLLECTIONS.fetch_add(outcome.failed, Ordering::Relaxed);
-    let age = outcome.oldest_age_secs.unwrap_or(0);
-    OLDEST_UNCOLLECTED_AGE.store(age, Ordering::Relaxed);
+    if let Some(age) = outcome.oldest_age_secs {
+        OLDEST_UNCOLLECTED_AGE.store(age, Ordering::Relaxed);
+    }
     if outcome.collected > 0 {
         tracing::info!(collected = outcome.collected, "unreferenced blobs collected");
     }
     if outcome.failed > 0 {
         tracing::warn!(
             failed = outcome.failed,
-            oldest_age_secs = age,
+            oldest_age_secs = outcome.oldest_age_secs,
             "unreferenced blobs kept after failed collections"
         );
     }
@@ -321,7 +339,8 @@ pub async fn sweep_unreferenced_with(
     cursor: &SweepCursor,
 ) -> sqlx::Result<SweepOutcome> {
     let grace = grace.as_secs_f64();
-    let (after_at, after_hash) = cursor.get().unzip();
+    let mut state = cursor.get();
+    let (after_at, after_hash) = state.after.clone().unzip();
     let page: Vec<SweepKey> = sqlx::query_as(concat!(
         "SELECT b.created_at, b.hash FROM daemon_blobs b \
          WHERE b.created_at < now() - make_interval(secs => $1) \
@@ -335,26 +354,43 @@ pub async fn sweep_unreferenced_with(
     .bind(after_hash)
     .fetch_all(pool)
     .await?;
-    let full = i64::try_from(page.len()).is_ok_and(|n| n >= SWEEP_BATCH);
-    cursor.set(if full { page.last().cloned() } else { None });
     let mut outcome = SweepOutcome::default();
-    for (_, hash) in &page {
-        match collect_outcome(pool, store, hash, Some(grace)).await? {
+    for (created_at, hash) in &page {
+        let collection = match collect_outcome(pool, store, hash, Some(grace)).await {
+            Ok(collection) => collection,
+            Err(e) => {
+                tracing::warn!(hash, "blob collection failed, kept for the next sweep: {e}");
+                Collection::Failed
+            }
+        };
+        match collection {
             Collection::Collected => outcome.collected += 1,
-            Collection::Failed => outcome.failed += 1,
+            Collection::Failed => {
+                outcome.failed += 1;
+                state.lap_oldest_failure.get_or_insert(*created_at);
+            }
             Collection::Kept => {}
         }
     }
-    let oldest: Option<i64> = sqlx::query_scalar(concat!(
-        "SELECT EXTRACT(EPOCH FROM now() - min(b.created_at))::bigint FROM daemon_blobs b \
-         WHERE b.created_at < now() - make_interval(secs => $1) AND ",
-        crate::unreferenced_blob!(),
-    ))
-    .bind(grace)
-    .fetch_one(pool)
-    .await?;
-    outcome.oldest_age_secs = oldest.and_then(|secs| u64::try_from(secs).ok());
+    if i64::try_from(page.len()).is_ok_and(|n| n >= SWEEP_BATCH) {
+        state.after = page.last().cloned();
+    } else {
+        state.after = None;
+        state.last_lap_oldest_failure = state.lap_oldest_failure.take();
+        state.lap_completed = true;
+    }
+    outcome.oldest_age_secs = oldest_failure_age(&state);
+    cursor.set(state);
     Ok(outcome)
+}
+
+fn oldest_failure_age(state: &CursorState) -> Option<u64> {
+    if !state.lap_completed && state.lap_oldest_failure.is_none() {
+        return None;
+    }
+    let oldest = state.last_lap_oldest_failure.into_iter().chain(state.lap_oldest_failure).min();
+    let now = sqlx::types::chrono::Utc::now();
+    Some(oldest.map_or(0, |at| u64::try_from((now - at).num_seconds()).unwrap_or(0)))
 }
 
 /// Every table that points at a `daemon_blobs` row.
@@ -1006,6 +1042,36 @@ mod tests {
                 sqlx::query(sqlx::AssertSqlSafe(sql)).execute(pool).await.unwrap();
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_row_whose_collection_errors_does_not_stop_the_rest_of_the_page() {
+        let Some(pool) = gc_pool("blob_sweep_row_error").await else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let store_ = BlobStore::File(dir.path().to_owned());
+        let erroring = store(&pool, &store_, "commit refused in a sweep").await;
+        let after = store(&pool, &store_, "after the refused one").await;
+        let failing = FailingCommit::install(&pool, &erroring).await;
+        for (hash, age) in [(&erroring, "58 minutes"), (&after, "57 minutes")] {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE daemon_blobs SET created_at = now() - interval '{age}' WHERE hash = $1"
+            )))
+            .bind(hash)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let outcome =
+            sweep_unreferenced_with(&pool, &store_, FAIR_GRACE, &SweepCursor::new()).await;
+        failing.remove(&pool).await;
+        let after_kept = row_exists(&pool, &after).await;
+        forget(&pool, &erroring).await;
+        forget(&pool, &after).await;
+
+        let outcome = outcome.expect("a per-row error does not abort the sweep");
+        assert!(outcome.failed >= 1, "the refused commit counts as failed: {outcome:?}");
+        assert!(!after_kept, "the blob after the erroring one is still collected");
     }
 
     #[tokio::test]

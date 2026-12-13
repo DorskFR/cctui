@@ -435,7 +435,7 @@ fn render_blob_sweep(snap: &Snapshot, out: &mut String) {
     let Some(age) = snap.blob_sweep.oldest_uncollected_age_secs else { return };
     let _ = writeln!(
         out,
-        "# HELP cctui_blob_sweep_oldest_uncollected_age_seconds Age of the oldest unreferenced blob past the grace after the last sweep."
+        "# HELP cctui_blob_sweep_oldest_uncollected_age_seconds Age of the oldest unreferenced blob a sweep lap failed to collect."
     );
     let _ = writeln!(out, "# TYPE cctui_blob_sweep_oldest_uncollected_age_seconds gauge");
     let _ = writeln!(out, "cctui_blob_sweep_oldest_uncollected_age_seconds {age}");
