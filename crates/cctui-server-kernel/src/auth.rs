@@ -1038,7 +1038,7 @@ impl AuthConfig {
         let row: Option<(Uuid, Uuid)> = sqlx::query_as(
             "SELECT m.id, m.user_id FROM machines m \
              JOIN users u ON u.id = m.user_id \
-             WHERE m.key_hash = $1 AND m.revoked_at IS NULL \
+             WHERE m.key_hash = $1 AND m.revoked_at IS NULL AND m.kind <> 'dispatch' \
              AND u.revoked_at IS NULL AND u.disabled_at IS NULL",
         )
         .bind(hash)
@@ -1146,7 +1146,10 @@ macro_rules! live_key_sql {
              AND d.revoked_at IS NULL AND d.deleted_at IS NULL \
              AND o.revoked_at IS NULL AND o.disabled_at IS NULL \
              AND NOT EXISTS (SELECT 1 FROM auth_keys dk WHERE dk.key_hash = d.key_hash \
-                 AND (dk.revoked_at IS NOT NULL OR dk.expires_at <= now()))))"
+                 AND (dk.revoked_at IS NOT NULL OR dk.expires_at <= now())))) \
+         AND (k.issuer_key_id IS NULL OR EXISTS ( \
+             SELECT 1 FROM auth_keys ik WHERE ik.id = k.issuer_key_id \
+             AND ik.revoked_at IS NULL AND (ik.expires_at IS NULL OR ik.expires_at > now())))"
     };
 }
 

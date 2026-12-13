@@ -171,25 +171,34 @@ fn mint_failed(e: &sqlx::Error) -> (StatusCode, Json<ApiError>) {
     )
 }
 
-/// The caller as it stands now, locked until `tx` ends.
+/// The caller as it stands now, locked until `tx` ends, and its `auth_keys` row:
+/// `None` for the server and for a legacy credential.
 async fn standing_issuer(
     tx: &mut sqlx::PgConnection,
     issuer: &AuthContext,
     credential: Credential<'_>,
-) -> DispatchResult<AuthContext> {
-    let issuer = match credential {
+) -> DispatchResult<(AuthContext, Option<uuid::Uuid>)> {
+    let (issuer, key_id) = match credential {
         Credential::Presented(hash) => {
-            cctui_server_kernel::key_authority::lock_caller(tx, issuer, hash, issuer.user_id)
-                .await
-                .map_err(|e| mint_failed(&e))?
-                .ok_or_else(|| {
-                    (
-                        StatusCode::UNAUTHORIZED,
-                        Json(ApiError { error: "this key is no longer valid".into() }),
-                    )
-                })?
+            let standing =
+                cctui_server_kernel::key_authority::lock_caller(tx, issuer, hash, issuer.user_id)
+                    .await
+                    .map_err(|e| mint_failed(&e))?
+                    .ok_or_else(|| {
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            Json(ApiError { error: "this key is no longer valid".into() }),
+                        )
+                    })?;
+            let key_id: Option<uuid::Uuid> =
+                sqlx::query_scalar("SELECT id FROM auth_keys WHERE key_hash = $1")
+                    .bind(hash)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|e| mint_failed(&e))?;
+            (standing, key_id)
         }
-        Credential::Server => issuer.clone(),
+        Credential::Server => (issuer.clone(), None),
     };
     if !issuer.has(Scope::Dispatch) {
         return Err((
@@ -197,7 +206,7 @@ async fn standing_issuer(
             Json(ApiError { error: "this key no longer holds the dispatch scope".into() }),
         ));
     }
-    Ok(issuer)
+    Ok((issuer, key_id))
 }
 
 /// Mint a dispatched worker's machine key, bound to its pre-minted `session_id`
@@ -234,7 +243,7 @@ async fn mint_ephemeral_dispatch_key(
 
     let user_id = issuer.user_id;
     let mut tx = state.dispatch_pool().begin().await.map_err(|e| mint_failed(&e))?;
-    let issuer = standing_issuer(&mut tx, issuer, credential).await?;
+    let (issuer, issuer_key_id) = standing_issuer(&mut tx, issuer, credential).await?;
     let ceiling = cctui_server_kernel::store::acls::user_ceiling(&mut *tx, user_id)
         .await
         .map_err(|e| mint_failed(&e))?;
@@ -259,6 +268,11 @@ async fn mint_ephemeral_dispatch_key(
     .map_err(|e| mint_failed(&e))?;
     if let Some(dispatcher_id) = worker.dispatcher_id {
         cctui_server_kernel::key_authority::bind_worker_key(&mut *tx, key_id, dispatcher_id)
+            .await
+            .map_err(|e| mint_failed(&e))?;
+    }
+    if let Some(issuer_key_id) = issuer_key_id {
+        cctui_server_kernel::key_authority::bind_worker_issuer(&mut *tx, key_id, issuer_key_id)
             .await
             .map_err(|e| mint_failed(&e))?;
     }

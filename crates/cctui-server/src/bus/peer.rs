@@ -888,13 +888,48 @@ impl cctui_server_kernel::auth::PurgeRelay for PeerAuthPurge {
         let port = self.port;
         let secret = self.secret.clone();
         tokio::spawn(async move {
-            let peers = presence::live_peer_pods(&pool, &pod).await;
-            let bases: Vec<String> = peers.iter().map(|ip| peer_base(ip, port)).collect();
-            send_auth_purge(&client, &bases, &secret, &purge).await;
+            let read = || presence::read_live_peer_pods(&pool, &pod);
+            relay_auth_purge(&AUTH_PURGE_RETRY_SLOTS, read, port, &client, &secret, &purge).await;
         });
     }
 }
 
+/// Read the live peers, then POST `purge` to each. A failed read is retried
+/// like a failed POST, under the same retry slot.
+async fn relay_auth_purge<F, Fut>(
+    slots: &tokio::sync::Semaphore,
+    mut read_peers: F,
+    port: u16,
+    client: &reqwest::Client,
+    secret: &str,
+    purge: &cctui_server_kernel::auth::CachePurge,
+) where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<String>, sqlx::Error>>,
+{
+    let slot = slots.try_acquire().ok();
+    let attempts = if slot.is_some() { AUTH_PURGE_ATTEMPTS } else { 1 };
+    let mut backoff = AUTH_PURGE_BACKOFF;
+    for attempt in 1..=attempts {
+        match read_peers().await {
+            Ok(peers) => {
+                let bases: Vec<String> = peers.iter().map(|ip| peer_base(ip, port)).collect();
+                post_auth_purge(client, &bases, secret, purge, attempts).await;
+                break;
+            }
+            Err(err) if attempt == attempts => {
+                tracing::warn!(%err, attempt, "auth purge not relayed: peers unreadable");
+            }
+            Err(_) => {
+                tokio::time::sleep(backoff).await;
+                backoff *= 2;
+            }
+        }
+    }
+    drop(slot);
+}
+
+#[cfg(test)]
 /// POST `purge` to every peer in `bases` concurrently, retrying a transient
 /// failure. A peer still failing keeps its entry until the cache TTL.
 async fn send_auth_purge(
@@ -906,6 +941,7 @@ async fn send_auth_purge(
     send_auth_purge_within(&AUTH_PURGE_RETRY_SLOTS, client, bases, secret, purge).await;
 }
 
+#[cfg(test)]
 /// [`send_auth_purge`] retrying only while it holds one of `slots`, so a burst
 /// of revocations cannot pile up relay tasks that outlive one attempt.
 async fn send_auth_purge_within(
@@ -917,11 +953,21 @@ async fn send_auth_purge_within(
 ) {
     let slot = slots.try_acquire().ok();
     let attempts = if slot.is_some() { AUTH_PURGE_ATTEMPTS } else { 1 };
+    post_auth_purge(client, bases, secret, purge, attempts).await;
+    drop(slot);
+}
+
+async fn post_auth_purge(
+    client: &reqwest::Client,
+    bases: &[String],
+    secret: &str,
+    purge: &cctui_server_kernel::auth::CachePurge,
+    attempts: u32,
+) {
     futures_util::future::join_all(
         bases.iter().map(|base| purge_peer(client, base, secret, purge, attempts)),
     )
     .await;
-    drop(slot);
 }
 
 async fn purge_peer(
@@ -1846,6 +1892,37 @@ mod tests {
         let busy = tokio::sync::Semaphore::new(0);
         send_auth_purge_within(&busy, &reqwest::Client::new(), &[base], "shared", &purge).await;
         assert_eq!(calls(&counter), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_peer_list_read_is_retried_not_dropped() {
+        let (base, counter) = flaky_peer(0, axum::http::StatusCode::NO_CONTENT).await;
+        let port: u16 = base.rsplit(':').next().unwrap().parse().unwrap();
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let read = || {
+            let n = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move {
+                if n == 0 { Err(sqlx::Error::PoolTimedOut) } else { Ok(vec!["127.0.0.1".into()]) }
+            }
+        };
+        let purge = cctui_server_kernel::auth::CachePurge::All;
+        let slots = tokio::sync::Semaphore::new(1);
+        relay_auth_purge(&slots, read, port, &reqwest::Client::new(), "shared", &purge).await;
+        assert_eq!(calls(&reads), 2, "the failed read is tried again");
+        assert_eq!(calls(&counter), 1, "and the purge still goes out");
+    }
+
+    #[tokio::test]
+    async fn a_peer_list_that_never_reads_gets_a_bounded_number_of_attempts() {
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let read = || {
+            reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { Err::<Vec<String>, _>(sqlx::Error::PoolTimedOut) }
+        };
+        let purge = cctui_server_kernel::auth::CachePurge::All;
+        let slots = tokio::sync::Semaphore::new(1);
+        relay_auth_purge(&slots, read, 1, &reqwest::Client::new(), "shared", &purge).await;
+        assert_eq!(calls(&reads), 3);
     }
 
     #[tokio::test]

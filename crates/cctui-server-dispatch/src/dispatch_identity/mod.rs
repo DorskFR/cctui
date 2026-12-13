@@ -126,8 +126,9 @@ async fn insert(pool: &PgPool, r: &Registration<'_>) -> Result<bool, sqlx::Error
 ///
 /// Only a live, unredeemed registration of `dispatcher_id` is held, for
 /// [`REGISTRATION_TTL_DAYS`] ahead; its key is held no longer than the
-/// dispatcher's own key. The key's own lifetime is kept aside so redeem can
-/// re-arm it from the pod's start. `false` when nothing was held.
+/// dispatcher's own key or the key that minted it. The key's own lifetime is
+/// kept aside so redeem can re-arm it from the pod's start. `false` when nothing
+/// was held.
 #[tracing::instrument(
     target = "otel",
     skip_all,
@@ -158,7 +159,9 @@ async fn hold_queued(
          AND d.redeemed_at IS NULL AND d.expires_at > now() \
          RETURNING d.machine_key_hash, LEAST(d.expires_at, ( \
              SELECT k.expires_at FROM dispatchers r JOIN auth_keys k ON k.key_hash = r.key_hash \
-             WHERE r.id = d.dispatcher_id))",
+             WHERE r.id = d.dispatcher_id), ( \
+             SELECT i.expires_at FROM auth_keys w JOIN auth_keys i ON i.id = w.issuer_key_id \
+             WHERE w.key_hash = d.machine_key_hash))",
     )
     .bind(dispatch_id)
     .bind(dispatcher_id)
@@ -184,7 +187,10 @@ async fn rearm_held_key(pool: &PgPool, dispatch_id: Uuid) -> Result<(), sqlx::Er
     let held: Option<(String, f64)> = sqlx::query_as(
         "SELECT d.machine_key_hash, EXTRACT(EPOCH FROM LEAST(d.key_lifetime, ( \
              SELECT k.expires_at - now() FROM dispatchers r \
-             JOIN auth_keys k ON k.key_hash = r.key_hash WHERE r.id = d.dispatcher_id)))::float8 \
+             JOIN auth_keys k ON k.key_hash = r.key_hash WHERE r.id = d.dispatcher_id), ( \
+             SELECT i.expires_at - now() FROM auth_keys w \
+             JOIN auth_keys i ON i.id = w.issuer_key_id \
+             WHERE w.key_hash = d.machine_key_hash)))::float8 \
          FROM dispatch_identities d \
          WHERE d.dispatch_id = $1 AND d.held_at IS NOT NULL AND d.key_lifetime IS NOT NULL",
     )

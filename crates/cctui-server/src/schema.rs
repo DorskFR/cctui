@@ -312,6 +312,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "retire_dispatch_machine_keys",
         sql: include_str!("../schema/0048_retire_dispatch_machine_keys.sql"),
     },
+    Migration {
+        version: 49,
+        name: "revoke_dispatch_machine_auth_keys",
+        sql: include_str!("../schema/0049_revoke_dispatch_machine_auth_keys.sql"),
+    },
 ];
 
 /// Expand a core installation, or adopt the already migrated full schema.
@@ -524,7 +529,8 @@ mod tests {
                     (45, "bootstrap".to_owned()),
                     (46, "bootstrap".to_owned()),
                     (47, "bootstrap".to_owned()),
-                    (48, "bootstrap".to_owned())
+                    (48, "bootstrap".to_owned()),
+                    (49, "bootstrap".to_owned())
                 ]
             );
 
@@ -638,7 +644,7 @@ mod tests {
             drop(conn);
             let versions: Vec<i64> =
                 installations(&pool, "workspace").await.into_iter().map(|(v, _)| v).collect();
-            assert_eq!(versions.last(), Some(&48));
+            assert_eq!(versions.last(), Some(&49));
             assert!(installations(&pool, super::SEARCH_PACKAGE).await.is_empty());
             assert_eq!(search_text_objects(&pool).await, (false, false, 0, false));
             assert_eq!(insert_and_read_plain_event(&pool).await, "t");
@@ -1175,7 +1181,7 @@ mod tests {
                 installations(&pool, "core").await.into_iter().map(|(v, _)| v).collect();
             assert_eq!(
                 core,
-                [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
+                [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]
             );
             assert_eq!(
                 installations(&pool, "workspace").await,
@@ -1227,7 +1233,8 @@ mod tests {
                     (45, "bootstrap".to_owned()),
                     (46, "bootstrap".to_owned()),
                     (47, "bootstrap".to_owned()),
-                    (48, "bootstrap".to_owned())
+                    (48, "bootstrap".to_owned()),
+                    (49, "bootstrap".to_owned())
                 ]
             );
             let rows: i64 =

@@ -121,7 +121,10 @@ async fn migration_48_retires_every_plaintext_dispatch_machine_key() {
     .await;
 }
 
-struct Accept;
+#[derive(Default)]
+struct Accept {
+    worker_keys: std::sync::Mutex<Vec<String>>,
+}
 
 #[async_trait::async_trait]
 impl cctui_server_dispatch::dispatchers::Dispatcher for Accept {
@@ -136,6 +139,9 @@ impl cctui_server_dispatch::dispatchers::Dispatcher for Accept {
         cctui_server_dispatch::dispatchers::DispatchHandle,
         cctui_server_dispatch::dispatchers::DispatchError,
     > {
+        if let Some(key) = spec.payload["cctui_machine_key"].as_str() {
+            self.worker_keys.lock().unwrap().push(key.to_owned());
+        }
         Ok(cctui_server_dispatch::dispatchers::DispatchHandle {
             handle: format!("jobs/{}", spec.session_id),
             namespace: None,
@@ -149,16 +155,22 @@ impl cctui_server_dispatch::dispatchers::Dispatcher for Accept {
 struct Dispatching {
     pool: sqlx::PgPool,
     state: crate::state::AppState,
+    accept: std::sync::Arc<Accept>,
     token: String,
     key_id: Uuid,
 }
 
 impl Dispatching {
     async fn new(name: &str) -> Option<Self> {
+        Self::with_key(name, &[Scope::Read, Scope::Dispatch]).await
+    }
+
+    async fn with_key(name: &str, scopes: &[Scope]) -> Option<Self> {
         let pool = pool(name).await?;
         let mut state = crate::state::AppState::for_test(pool.clone());
+        let accept = std::sync::Arc::new(Accept::default());
         state.dispatchers = std::sync::Arc::new(
-            cctui_server_dispatch::dispatchers::Registry::new().with(std::sync::Arc::new(Accept)),
+            cctui_server_dispatch::dispatchers::Registry::new().with(accept.clone()),
         );
         let uid = seed_user(&pool).await;
         let mut conn = pool.acquire().await.unwrap();
@@ -172,14 +184,11 @@ impl Dispatching {
         drop(conn);
         let token = cctui_server_kernel::auth::user_token(&mint_secret());
         let hash = sha256_hex(&token);
-        let key_id = register_key(
-            &pool,
-            new_key(uid, &hash),
-            Grant::fixture([Scope::Read, Scope::Dispatch], None),
-        )
-        .await
-        .unwrap();
-        Some(Self { pool, state, token, key_id })
+        let key_id =
+            register_key(&pool, new_key(uid, &hash), Grant::fixture(scopes.iter().copied(), None))
+                .await
+                .unwrap();
+        Some(Self { pool, state, accept, token, key_id })
     }
 
     async fn dispatch(&self) -> (axum::http::StatusCode, serde_json::Value) {
@@ -205,6 +214,10 @@ impl Dispatching {
         let status = response.status();
         let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
         (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+    }
+
+    fn last_worker_key(&self) -> String {
+        self.accept.worker_keys.lock().unwrap().last().cloned().expect("a worker key went out")
     }
 
     async fn worker_keys(&self) -> Vec<Option<chrono::DateTime<chrono::Utc>>> {
@@ -374,6 +387,189 @@ async fn a_worker_key_authenticates_only_while_its_dispatcher_does() {
         let delete = "UPDATE dispatchers SET revoked_at = now(), deleted_at = now() WHERE id = $1";
         w.set(delete, w.dispatcher).await;
         w.check("its dispatcher deleted", false).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn revoking_the_issuing_key_ends_the_worker_keys_it_minted() {
+    let Some(d) = Dispatching::new("revoking_the_issuing_key_ends_its_worker_keys").await else {
+        return;
+    };
+    assert_eq!(d.dispatch().await.0, axum::http::StatusCode::ACCEPTED);
+    let worker = d.last_worker_key();
+    let fresh = || AuthConfig::new(vec![], d.pool.clone());
+    assert!(fresh().validate(&worker).await.is_some(), "the worker key works");
+    sqlx::query("UPDATE auth_keys SET revoked_at = now() WHERE id = $1")
+        .bind(d.key_id)
+        .execute(&d.pool)
+        .await
+        .unwrap();
+    assert!(fresh().validate(&worker).await.is_none(), "it dies with the key that minted it");
+}
+
+#[tokio::test]
+async fn a_worker_key_holds_no_scope_its_issuer_lacks() {
+    let Some(d) =
+        Dispatching::with_key("a_worker_key_holds_no_scope_its_issuer_lacks", &[Scope::Dispatch])
+            .await
+    else {
+        return;
+    };
+    assert_eq!(d.dispatch().await.0, axum::http::StatusCode::ACCEPTED);
+    let worker = sha256_hex(&d.last_worker_key());
+    let scopes: Vec<String> = sqlx::query_scalar(
+        "SELECT a.scope FROM key_acls a JOIN auth_keys k ON k.id = a.key_id WHERE k.key_hash = $1",
+    )
+    .bind(worker)
+    .fetch_all(&d.pool)
+    .await
+    .unwrap();
+    assert!(scopes.is_empty(), "an issuer without read mints no read: {scopes:?}");
+}
+
+async fn legacy_dispatch_machine(pool: &sqlx::PgPool) -> (Uuid, String) {
+    let uid = seed_user(pool).await;
+    let mut conn = pool.acquire().await.unwrap();
+    cctui_server_kernel::store::acls::set_user_ceiling(&mut conn, uid, &[Scope::Read])
+        .await
+        .unwrap();
+    drop(conn);
+    let token = format!("cctui_m_{}", mint_secret());
+    sqlx::query(
+        "INSERT INTO machines (id, user_id, name, key_hash, kind) \
+         VALUES (gen_random_uuid(), $1, 'dispatch', $2, 'dispatch')",
+    )
+    .bind(uid)
+    .bind(sha256_hex(&token))
+    .execute(pool)
+    .await
+    .unwrap();
+    (uid, token)
+}
+
+#[tokio::test]
+async fn a_dispatch_machine_hash_never_authenticates_as_a_legacy_machine() {
+    let name = "a_dispatch_machine_hash_never_authenticates_as_a_legacy_machine";
+    cctui_server_kernel::test_support::with_isolated_database(name, |pool| async move {
+        cctui_server_kernel::schema::core::bootstrap(&pool).await.unwrap();
+        let (_, token) = legacy_dispatch_machine(&pool).await;
+        let auth = AuthConfig::new(vec![], pool.clone());
+        assert!(auth.validate(&token).await.is_none());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_dispatch_machine_hash_has_no_standing_under_lock() {
+    let name = "a_dispatch_machine_hash_has_no_standing_under_lock";
+    cctui_server_kernel::test_support::with_isolated_database(name, |pool| async move {
+        cctui_server_kernel::schema::core::bootstrap(&pool).await.unwrap();
+        let (uid, token) = legacy_dispatch_machine(&pool).await;
+        let caller = cctui_server_kernel::auth::AuthContext {
+            user_id: uid,
+            key_id: Uuid::new_v4(),
+            machine_id: None,
+            scopes: [Scope::Read].into(),
+            expires_at: None,
+        };
+        let mut tx = pool.begin().await.unwrap();
+        let standing = cctui_server_kernel::key_authority::lock_caller(
+            &mut tx,
+            &caller,
+            &sha256_hex(&token),
+            uid,
+        )
+        .await
+        .unwrap();
+        assert!(standing.is_none());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn migration_49_revokes_the_copied_keys_of_dispatch_machines_only() {
+    let name = "migration_49_revokes_the_copied_keys_of_dispatch_machines";
+    cctui_server_kernel::test_support::with_isolated_database(name, |pool| async move {
+        cctui_server_kernel::schema::core::bootstrap(&pool).await.unwrap();
+        let migration = crate::schema::MIGRATIONS
+            .iter()
+            .find(|m| m.version == 49)
+            .expect("migration 49 revokes the dispatch machines' copied keys");
+        let uid = seed_user(&pool).await;
+        let machine = |kind: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, Uuid>(
+                    "INSERT INTO machines (id, user_id, name, key_hash, kind) \
+                     VALUES (gen_random_uuid(), $1, $2, $3, $2) RETURNING id",
+                )
+                .bind(uid)
+                .bind(kind)
+                .bind(sha256_hex(&mint_secret()))
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            }
+        };
+        let (dispatch, persistent) = (machine("dispatch").await, machine("persistent").await);
+        let key = |kind: &'static str, machine_id: Uuid| {
+            let pool = pool.clone();
+            async move {
+                let hash = sha256_hex(&mint_secret());
+                let mut new = new_key(uid, &hash);
+                new.kind = kind;
+                new.machine_id = Some(machine_id);
+                if kind == "ephemeral" {
+                    new.session_id = Some("migration-49");
+                }
+                register_key(&pool, new, Grant::fixture([Scope::Read], None)).await.unwrap()
+            }
+        };
+        let copied = key("machine", dispatch).await;
+        let worker = key("ephemeral", dispatch).await;
+        let other = key("machine", persistent).await;
+
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::raw_sql(migration.sql).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        let revoked = |id: Uuid| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, bool>(
+                    "SELECT revoked_at IS NOT NULL FROM auth_keys WHERE id = $1",
+                )
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            }
+        };
+        assert!(revoked(copied).await, "the dispatch machine's copied key");
+        assert!(!revoked(worker).await, "a worker key on the dispatch machine");
+        assert!(!revoked(other).await, "another machine's key");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn rearming_never_revives_an_expired_worker_key() {
+    let name = "rearming_never_revives_an_expired_worker_key";
+    cctui_server_kernel::test_support::with_isolated_database(name, |pool| async move {
+        cctui_server_kernel::schema::core::bootstrap(&pool).await.unwrap();
+        let uid = seed_user(&pool).await;
+        let token = format!("cctui_m_{}", mint_secret());
+        let hash = sha256_hex(&token);
+        let mut new = new_key(uid, &hash);
+        new.kind = "ephemeral";
+        new.session_id = Some("rearm-expired");
+        let expired = chrono::Utc::now() - chrono::Duration::minutes(1);
+        register_key(&pool, new, Grant::fixture([Scope::Read], Some(expired))).await.unwrap();
+        let rearmed = cctui_server_kernel::key_authority::rearm_ephemeral_key(&pool, &hash, 3600.0)
+            .await
+            .unwrap();
+        assert_eq!(rearmed, 0);
+        assert!(AuthConfig::new(vec![], pool.clone()).validate(&token).await.is_none());
     })
     .await;
 }

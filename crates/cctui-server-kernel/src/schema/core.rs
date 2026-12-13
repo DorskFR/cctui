@@ -114,6 +114,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "worker_key_dispatcher",
         sql: include_str!("../../schema/core/0021_worker_key_dispatcher.sql"),
     },
+    Migration {
+        version: 22,
+        name: "worker_key_issuer",
+        sql: include_str!("../../schema/core/0022_worker_key_issuer.sql"),
+    },
 ];
 
 const LEGACY_LAST: &str = include_str!("../../../../migrations/191_file_blobs.up.sql");

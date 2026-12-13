@@ -139,7 +139,8 @@ impl Grant {
         deadline: DateTime<Utc>,
     ) -> Self {
         let expires_at = dispatcher.expires_at.map_or(deadline, |own| own.min(deadline));
-        Self { scopes: worker_key_scopes(ceiling), expires_at: Some(expires_at) }
+        let held = ceiling.intersection(&dispatcher.scopes).copied().collect();
+        Self { scopes: worker_key_scopes(&held), expires_at: Some(expires_at) }
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -432,7 +433,8 @@ async fn legacy_standing(
     hash: &str,
 ) -> Result<Option<Standing>, sqlx::Error> {
     let machine: Option<bool> = sqlx::query_scalar(
-        "SELECT revoked_at IS NULL FROM machines WHERE key_hash = $1 AND user_id = $2 FOR SHARE",
+        "SELECT revoked_at IS NULL FROM machines \
+         WHERE key_hash = $1 AND user_id = $2 AND kind <> 'dispatch' FOR SHARE",
     )
     .bind(hash)
     .bind(user_id)
@@ -623,7 +625,8 @@ pub async fn rearm_ephemeral_key(
 ) -> Result<u64, sqlx::Error> {
     Ok(sqlx::query(
         "UPDATE auth_keys SET expires_at = now() + make_interval(secs => $2) \
-         WHERE key_hash = $1 AND kind = 'ephemeral' AND revoked_at IS NULL",
+         WHERE key_hash = $1 AND kind = 'ephemeral' AND revoked_at IS NULL \
+         AND expires_at > now()",
     )
     .bind(key_hash)
     .bind(lifetime_secs)
@@ -648,6 +651,22 @@ pub async fn bind_worker_key(
     .execute(exec)
     .await?
     .rows_affected())
+}
+
+/// Tie a worker key to the key that minted it: from then on it authenticates
+/// only while that key does.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "bind_worker_issuer"))]
+pub async fn bind_worker_issuer(
+    exec: impl PgExecutor<'_>,
+    key_id: Uuid,
+    issuer_key_id: Uuid,
+) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query("UPDATE auth_keys SET issuer_key_id = $2 WHERE id = $1 AND kind = 'ephemeral'")
+        .bind(key_id)
+        .bind(issuer_key_id)
+        .execute(exec)
+        .await?
+        .rows_affected())
 }
 
 #[cfg(test)]

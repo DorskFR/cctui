@@ -512,3 +512,66 @@ async fn the_env_is_served_only_to_a_worker_key_that_still_authenticates() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn holding_and_rearming_never_extend_a_worker_key_past_its_issuer() {
+    with_isolated_database("dispatch_identity_hold_capped_by_issuer", |pool| async move {
+        provisioned(&pool).await;
+        let user = Uuid::new_v4();
+        sqlx::query("INSERT INTO users (id, name, key_hash) VALUES ($1, 'issuer-owner', 'h')")
+            .bind(user)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let issuer: Uuid = sqlx::query_scalar(
+            "INSERT INTO auth_keys (user_id, key_hash, kind, expires_at) \
+             VALUES ($1, 'issuer-hash', 'user', now() + interval '2 days') RETURNING id",
+        )
+        .bind(user)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let dispatcher = Uuid::new_v4();
+        let mut queued = request(Uuid::new_v4());
+        queued.machine_key = "cctui_m_issued".to_owned();
+        register_by(&pool, &queued, dispatcher, user).await;
+        let worker = worker_key(&pool, user, &queued.machine_key).await;
+        sqlx::query(
+            "UPDATE auth_keys SET expires_at = now() + interval '31 minutes' WHERE id = $1",
+        )
+        .bind(worker)
+        .execute(&pool)
+        .await
+        .unwrap();
+        cctui_server_kernel::key_authority::bind_worker_issuer(&pool, worker, issuer)
+            .await
+            .unwrap();
+        let outlives = || async {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT w.expires_at > i.expires_at FROM auth_keys w, auth_keys i \
+                 WHERE w.id = $1 AND i.id = $2",
+            )
+            .bind(worker)
+            .bind(issuer)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+
+        assert!(hold_queued(&pool, queued.dispatch_id, dispatcher).await.unwrap());
+        assert!(!outlives().await, "a hold stops at the issuer's expiry");
+
+        sqlx::query(
+            "UPDATE auth_keys SET expires_at = now() + interval '10 minutes' WHERE id = $1",
+        )
+        .bind(issuer)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let pod = pod("cctui-worker-0123456789ab-x7k2p");
+        assert!(claim(&pool, queued.dispatch_id, &pod).await.unwrap().is_some());
+        rearm_held_key(&pool, queued.dispatch_id).await.unwrap();
+        assert!(!outlives().await, "a re-armed key stops at the issuer's expiry");
+    })
+    .await;
+}
