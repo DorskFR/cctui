@@ -21,7 +21,7 @@ use super::daemon_lost::{PENDING_DAEMON_LOST, schedule_daemon_lost};
 use super::decode::{MAX_TRANSFER_BYTES, STALE_TRANSFER};
 use super::frames::process_frame;
 use super::ingest::{Ingest, ingest_run};
-use super::ownership::{SessionOwners, admit, claim_announced};
+use super::ownership::{SessionOwners, admit, announced, claim_announced};
 use super::reconcile::{load_reconcile, load_resume_marks, load_scrub_config};
 use crate::context::SessionsContext;
 pub use crate::targets::daemon::transport::*;
@@ -261,6 +261,9 @@ impl<S: SessionsContext> Conn<S> {
         let (state, bumps) = (&self.state, &self.bumps);
         let mut run: Vec<Ingest> = Vec::new();
         for frame in leaves {
+            if let Some((local_id, anchors)) = announced(&frame) {
+                self.owners.adopt(state.pool(), local_id, &anchors).await;
+            }
             if let Some(local_id) = session_scope(&frame)
                 && !admit(&mut self.owners, state.pool(), local_id).await
             {

@@ -2,7 +2,7 @@
 
 # ---- build the static SPA ----
 # Build context is the repo ROOT (see `make ui/image/build`).
-FROM node:26.12.1-alpine@sha256:ae8e1c19d56886270987e99b3cfcef13a919f0655b376ae322bc64ada76f88cd AS deps-manifest
+FROM node:26.15.0-alpine@sha256:86e5f875d14818ce8131f24a3e8936c20694140045b8f03b645e60534852424e AS deps-manifest
 WORKDIR /src
 COPY webui/package.json webui/package-lock.json ./
 # Every release bumps the version; blanking it keeps the npm ci layer cached.
@@ -11,7 +11,7 @@ RUN node -e 'for (const f of ["package.json", "package-lock.json"]) { \
       j.version = "0.0.0"; if (j.packages?.[""]) j.packages[""].version = "0.0.0"; \
       require("fs").writeFileSync(f, JSON.stringify(j, null, 2) + "\n"); }'
 
-FROM node:26.12.1-alpine@sha256:ae8e1c19d56886270987e99b3cfcef13a919f0655b376ae322bc64ada76f88cd AS build
+FROM node:26.15.0-alpine@sha256:86e5f875d14818ce8131f24a3e8936c20694140045b8f03b645e60534852424e AS build
 WORKDIR /app/webui
 COPY --from=deps-manifest /src/package.json /src/package-lock.json ./
 # --ignore-scripts: the `prepare` script compiles the paraglide i18n catalog,
@@ -27,7 +27,7 @@ ENV CLIENT_VERSION=$CLIENT_VERSION
 RUN npm run prepare && npm run build
 
 # ---- serve ----
-FROM nginx:1.31.10-alpine@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae
+FROM nginx:1.31.11-alpine@sha256:05bbdd396baa23e1a0d84ea5d8794b5fc2ff3f1039570159041fd859d7fec96e
 RUN apk upgrade --no-cache
 # nginx.conf is a template: the image's entrypoint renders it into
 # conf.d/default.conf at start, substituting CCTUI_FRAME_ANCESTORS only (the
