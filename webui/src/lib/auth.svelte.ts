@@ -43,6 +43,8 @@ export type PasskeyAnswerOptions = {
 	timeout?: number;
 };
 
+type AccessError = 'unlinked' | 'refused' | 'unavailable';
+
 /**
  * Auth state backed by an `HttpOnly` cookie. The token is set
  * server-side by `POST /api/v1/auth/login` and sent automatically by the browser
@@ -52,6 +54,8 @@ export type PasskeyAnswerOptions = {
  * `GET /api/v1/me`.
  */
 class Auth {
+	cfAccessOnly = $state(false);
+	cfAccessError = $state<AccessError | null>(null);
 	/** Whether the cookie session is currently valid. */
 	isAuthed = $state<boolean>(false);
 	/** True until the initial probe resolves, so the UI need not flash the login
@@ -63,6 +67,7 @@ class Auth {
 	 *  shell and its feature-gated fetches only start once the list is known. */
 	async init(): Promise<void> {
 		if (!browser) return;
+		this.checking = true;
 		if (logoutPending()) {
 			this.isAuthed = false;
 			this.checking = false;
@@ -75,7 +80,10 @@ class Auth {
 				if (!isOutageStatus(res.status)) {
 					if (res.ok && !await bootCapabilities()) await refreshCapabilities();
 					if (res.ok) this.isAuthed = true;
-					else this.#signOut();
+					else {
+						this.#signOut();
+						await this.#tryCloudflareAccess();
+					}
 					break;
 				}
 			} catch (e) {
@@ -87,6 +95,36 @@ class Auth {
 			await backendHealth.waitUntilUp();
 		}
 		this.checking = false;
+	}
+
+	/** Discover Access before rendering the form, and exchange its assertion
+	 *  using the same origin that received the application cookie. */
+	async #tryCloudflareAccess(): Promise<void> {
+		this.cfAccessError = null;
+		// If discovery fails, we cannot tell whether this server hides the form.
+		this.cfAccessOnly = true;
+		try {
+			const cfg = await apiFetch(`${apiBase()}/auth/cf-access`, { cache: 'no-store' });
+			if (cfg.status === 404 || cfg.status === 405) {
+				this.cfAccessOnly = false;
+				return;
+			}
+			if (!cfg.ok) throw new Error('Cloudflare Access settings unavailable');
+			const { only } = await cfg.json();
+			if (typeof only !== 'boolean') throw new Error('Invalid Cloudflare Access settings');
+			this.cfAccessOnly = only;
+			const res = await apiFetch(`${apiBase()}/auth/cf-access`, { method: 'POST' });
+			if (res.status === 204) {
+				this.#signedIn();
+				await refreshCapabilities();
+				this.isAuthed = true;
+			} else {
+				this.cfAccessError = res.status === 403 ? 'unlinked' :
+					isOutageStatus(res.status) ? 'unavailable' : 'refused';
+			}
+		} catch {
+			this.cfAccessError = 'unavailable';
+		}
 	}
 
 	/** Exchange a token for the `HttpOnly` cookie. Returns true on success. */
@@ -187,7 +225,9 @@ class Auth {
 
 	/** Called by the API/WS layer on a 401 so the UI returns to login. */
 	markLoggedOut(): void {
+		const wasAuthed = this.isAuthed;
 		this.#signOut();
+		if (wasAuthed && !this.checking) void this.init();
 	}
 
 	#signOut() {
@@ -213,6 +253,9 @@ class Auth {
 				if (run !== this.#logoutRun) return;
 				if (res.ok || res.status === 401) {
 					setLogoutPending(false);
+					if (res.headers.get('x-cctui-cf-access-logout') === '1') {
+						location.assign('/cdn-cgi/access/logout');
+					}
 					return;
 				}
 				outage = isOutageStatus(res.status);

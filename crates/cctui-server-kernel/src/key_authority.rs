@@ -58,9 +58,9 @@ impl Grant {
         Self { scopes: ceiling, expires_at: None }
     }
 
-    /// The session key a passkey sign-in opens.
+    /// The session key an interactive browser sign-in opens.
     #[must_use]
-    pub const fn passkey_login(ceiling: BTreeSet<Scope>, expires_at: DateTime<Utc>) -> Self {
+    pub const fn browser_login(ceiling: BTreeSet<Scope>, expires_at: DateTime<Utc>) -> Self {
         Self { scopes: ceiling, expires_at: Some(expires_at) }
     }
 
@@ -153,6 +153,8 @@ impl Grant {
 
 /// The `auth_keys.kind` of a passkey sign-in's session key.
 pub const PASSKEY_SESSION_KIND: &str = "passkey";
+/// The `auth_keys.kind` of a Cloudflare Access browser session.
+pub const CF_ACCESS_SESSION_KIND: &str = "cf-access";
 /// The `auth_keys.kind` of a device login's key.
 pub const DEVICE_LOGIN_KIND: &str = "device";
 /// The `auth_keys.kind` of an environment admin token, the root credential.
@@ -203,7 +205,7 @@ impl Provisioner {
 /// or plugin's, including plugin tokens backfilled as `user` rows.
 macro_rules! person_key {
     () => {
-        "(k.kind IN ('user', 'admin', 'passkey', 'device') \
+        "(k.kind IN ('user', 'admin', 'passkey', 'device', 'cf-access') \
          AND k.machine_id IS NULL AND k.dispatcher_id IS NULL \
          AND COALESCE(k.label, '') NOT LIKE 'plugin:%')"
     };
