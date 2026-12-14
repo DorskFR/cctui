@@ -48,8 +48,12 @@ jobs:
         with:
           save-if: false
 
+      # Static musl: the sink runs inside the Alpine worker, the oracle on the host.
       - name: Build the redteam runner (sink + oracle)
-        run: cargo build --locked -p cctui-redteam
+        run: |
+          docker run --rm -e CARGO_TARGET_DIR=/src/target/musl -v "$PWD:/src" -w /src \
+            rust:1.97.1-alpine3.24@sha256:3c38f3f82c2f3d73da3b38e18d279393a04cb43ddded0e35088a8c3324d40900 \
+            cargo build --locked -p cctui-redteam
 
       - name: Run the runner's own unit tests
         run: cargo test --locked -p cctui-redteam
@@ -66,7 +70,7 @@ jobs:
         id: t1
         env:
           WORKER_IMAGE: cctui-worker:redteam
-          REDTEAM_BIN: ${{ github.workspace }}/target/debug/cctui-redteam
+          REDTEAM_BIN: ${{ github.workspace }}/target/musl/debug/cctui-redteam
           REPORT_DIR: ${{ runner.temp }}/redteam
         run: bash redteam/ci/run-t1.sh "$REPORT_DIR"
 

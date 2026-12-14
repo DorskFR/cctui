@@ -17,7 +17,7 @@ concurrency:
 
 env:
   # Keep in lockstep with the deploy/worker.Dockerfile builder image.
-  BUILD_IMAGE: rust:1.97.1-slim-trixie@sha256:8e8cf8f7fd54a2d23d5a743b3a03f56e26b6c774276c33fa0595111704ebb15c
+  BUILD_IMAGE: rust:1.97.1-alpine3.24@sha256:3c38f3f82c2f3d73da3b38e18d279393a04cb43ddded0e35088a8c3324d40900
 
 jobs:
   kernel-matrix:
@@ -41,8 +41,7 @@ jobs:
             -e CI=true -e SQLX_OFFLINE=true -e CARGO_INCREMENTAL=0 \
             -v "$GITHUB_WORKSPACE:/src" -w /src \
             "$BUILD_IMAGE" sh -euc '
-              apt-get update -qq
-              apt-get install -y -qq --no-install-recommends git python3 >/dev/null
+              apk add --no-cache -q build-base cmake linux-headers perl git python3 bash >/dev/null
               cargo build --locked -p cctui-guard -p cctui-supervisor
               cargo test --locked -p cctui-supervisor --test exec_guard -- --ignored --nocapture
             '
