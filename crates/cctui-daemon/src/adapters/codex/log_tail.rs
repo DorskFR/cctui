@@ -379,6 +379,14 @@ impl LogTail {
             {
                 parent_local_id = Some(parent);
                 extra["subagent"] = json!(true);
+            } else {
+                match crate::dispatch_codex::exec_thread(&local_id) {
+                    crate::dispatch_codex::ExecThread::Of(session) => {
+                        extra["dispatch_session"] = json!(session);
+                    }
+                    crate::dispatch_codex::ExecThread::Pending => return,
+                    crate::dispatch_codex::ExecThread::Unrelated => {}
+                }
             }
             let _ = self
                 .events
@@ -821,6 +829,37 @@ mod tests {
         assert_eq!(local_id, child);
         assert_eq!(meta.parent_local_id.as_deref(), Some("DISPATCH-LT-1"));
         assert_eq!(meta.extra["subagent"], json!(true));
+    }
+    #[tokio::test]
+    async fn the_dispatch_exec_rollout_names_its_dispatch_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sessions = tmp.path().to_path_buf();
+        let (tx, mut rx) = mpsc::channel(64);
+        let mut tail = LogTail::new(
+            LogTailConfig {
+                sessions_root: sessions.clone(),
+                poll_interval: Duration::from_millis(10),
+                quiesce: Duration::from_hours(1),
+                offsets_path: None,
+            },
+            tx,
+            CancellationToken::new(),
+        );
+        let exec = "019f832c-6301-7053-8000-0000000000e3";
+        crate::dispatch_codex::register_dispatch_thread(exec, "DISPATCH-LT-2");
+        let path = sessions.join(format!("rollout-{exec}.jsonl"));
+        std::fs::write(
+            &path,
+            format!(r#"{{"type":"session_meta","payload":{{"id":"{exec}","cwd":"/workspace","source":"exec"}}}}"#),
+        )
+        .unwrap();
+        tail.scan_once().await;
+        let AdapterEvent::SessionStarted { local_id, meta } = rx.recv().await.unwrap() else {
+            panic!("expected SessionStarted")
+        };
+        assert_eq!(local_id, exec);
+        assert_eq!(meta.parent_local_id, None, "a nested exec thread would take a child slot");
+        assert_eq!(meta.extra["dispatch_session"], json!("DISPATCH-LT-2"));
     }
     #[tokio::test]
     async fn snake_case_subagent_rollout_nests_under_its_parent() {
