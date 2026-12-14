@@ -89,6 +89,8 @@ pub async fn run() -> anyhow::Result<()> {
         env!("CARGO_PKG_VERSION"),
         "cctui_server=info,sqlx::query=warn",
     );
+    let cf_access = cctui_server_accounts::routes::cf_access::CloudflareAccess::from_env()
+        .map_err(anyhow::Error::msg)?;
     blob_store::init()?;
     let secrets = Arc::new(cctui_secrets::SecretRegistry::from_env());
     let (config, pool, auth_config, migrations) = bootstrap(&secrets).await?;
@@ -105,7 +107,10 @@ pub async fn run() -> anyhow::Result<()> {
             .await;
     }
     start_background_tasks(&state).await;
-    let app = build_app(&state, &config, &auth_config);
+    let mut app = build_app(&state, &config, &auth_config);
+    if let Some(cf_access) = cf_access {
+        app = app.layer(Extension(cf_access));
+    }
     spawn_sweeps(&state);
     serve(&config, app, &state).await
 }
@@ -633,6 +638,11 @@ fn outer_routes(features: FeatureSet) -> OuterRoutes {
             .route(
                 "/api/v1/auth/logout",
                 post(cctui_server_accounts::routes::auth::logout::<crate::state::AppState>),
+            )
+            .route(
+                cctui_server_kernel::auth::CF_ACCESS_LOGIN_PATH,
+                get(cctui_server_accounts::routes::cf_access::config)
+                    .post(cctui_server_accounts::routes::cf_access::login::<AppState>),
             )
             // Passkey login. Unauthenticated for the same reason `login` is: the
             // assertion IS the credential. `config` is the pre-auth probe the login
@@ -2158,6 +2168,8 @@ mod feature_gate_tests {
             ("POST", "/api/v1/auth/device/poll"),
             ("POST", "/api/v1/auth/passkey/login/start"),
             ("GET", "/api/v1/auth/passkey/config"),
+            ("GET", "/api/v1/auth/cf-access"),
+            ("POST", "/api/v1/auth/cf-access"),
             ("GET", "/api/v1/ws/voice"),
             ("POST", "/api/v1/daemon/sessions/s1/spawn-child"),
             ("POST", "/api/v1/daemon/sessions/s1/room"),

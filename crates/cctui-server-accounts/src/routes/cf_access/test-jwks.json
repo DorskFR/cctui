@@ -1,0 +1,10 @@
+{
+  "keys": [
+    {
+      "kty": "RSA",
+      "kid": "fixture",
+      "n": "0hkFPQd02dt29UasyyBTnzpAcDMpaMO0DcP9cdYNt7I8OGb7bhid6MqQlyzUV_KDSYzGARgEFKvwl8VQ5utxc86VIReLhaMd0Rkh4ExBcnscV2oWoSakUA95iReIqytlAIRWxAFlT6nt-f0N2YcdYyscJO5g2iNhj_YzXvpZWcvnmYHdlIIqeL7VFas_7XimPFgSM_MSC5vf7N6UmZXNQ5dWZhOf0-rIgUlz1tRhG2K33OeafnmcJTJVX-619E_dwJ0v07N6MFVyx0R1uN-wiDDcZA2u_QZX29X9sJX_-7crCibkTJVUEY8xNEfdvClgfxoeRaVv5fq-C2WWzynBkQ",
+      "e": "AQAB"
+    }
+  ]
+}

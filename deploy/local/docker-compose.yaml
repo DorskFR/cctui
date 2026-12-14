@@ -46,6 +46,11 @@ services:
       CCTUI_PORT: "8700"
       # Tokens you log in / enroll with.
       CCTUI_ADMIN_TOKENS: ${CCTUI_ADMIN_TOKENS:?run make local/up to generate deploy/local/.env}
+      # Optional browser SSO behind Cloudflare Access (docs/cloudflare-access.md).
+      # CCTUI_CF_ACCESS_TEAM_DOMAIN: ${CCTUI_CF_ACCESS_TEAM_DOMAIN:-}
+      # CCTUI_CF_ACCESS_AUD: ${CCTUI_CF_ACCESS_AUD:-}
+      # CCTUI_CF_ACCESS_USERS: ${CCTUI_CF_ACCESS_USERS:-}
+      # CCTUI_CF_ACCESS_ONLY: ${CCTUI_CF_ACCESS_ONLY:-false}
       # Encrypts stored provider credentials (hex, 32 bytes).
       CCTUI_VAULT_KEY: ${CCTUI_VAULT_KEY:?run make local/up to generate deploy/local/.env}
       # Origin the daemon/clients reach this server at, from the host.

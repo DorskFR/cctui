@@ -91,6 +91,8 @@ pub const TOKEN_PREFIX: &str = "cctui_";
 pub const AUTH_FAILURES_PER_MIN: usize = 30;
 
 const LOGIN_PATH: &str = "/api/v1/auth/login";
+/// Browser exchange of a Cloudflare Access assertion.
+pub const CF_ACCESS_LOGIN_PATH: &str = "/api/v1/auth/cf-access";
 
 #[derive(Clone, Copy)]
 struct Miss {
@@ -396,14 +398,18 @@ pub async fn worker_key_gate(
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|info| info.0);
     let caller = crate::client_addr::caller_key(request.headers(), peer, config.trusted_hops);
-    if !(request.method() == http::Method::POST && request.uri().path() == LOGIN_PATH) {
+    let cf_access = request.uri().path() == CF_ACCESS_LOGIN_PATH;
+    if request.method() != http::Method::POST || (!cf_access && request.uri().path() != LOGIN_PATH)
+    {
         return confine(&config, &caller, request, next).await;
     }
     if config.failures_saturated(&caller) {
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
     let response = confine(&config, &caller, request, next).await?;
-    if response.status() == StatusCode::UNAUTHORIZED {
+    if response.status() == StatusCode::UNAUTHORIZED
+        || (cf_access && response.status() == StatusCode::FORBIDDEN)
+    {
         config.record_failure(&caller);
     }
     Ok(response)
@@ -2162,6 +2168,7 @@ mod tests {
             .layer(axum::middleware::from_fn(auth_middleware))
             .layer(axum::Extension(config.clone()))
             .route("/api/v1/auth/login", axum::routing::post(|| async { StatusCode::UNAUTHORIZED }))
+            .route(CF_ACCESS_LOGIN_PATH, axum::routing::post(|| async { StatusCode::FORBIDDEN }))
             .route("/api/v1/dispatch/register", axum::routing::post(|| async { "ok" }))
             .route("/api/v1/dispatcher/ws", axum::routing::get(|| async { "ok" }))
             .layer(axum::middleware::from_fn_with_state(config, worker_key_gate))
@@ -2318,6 +2325,16 @@ mod tests {
         }
         assert_eq!(send(&app, "POST", "/api/v1/auth/login", None, "203.0.113.9").await, 429);
         assert_eq!(send(&app, "POST", "/api/v1/auth/login", None, "198.51.100.7").await, 401);
+    }
+
+    #[tokio::test]
+    async fn access_association_failures_are_throttled_per_caller() {
+        let app = layered_app(closed_config().await);
+        for _ in 0..AUTH_FAILURES_PER_MIN {
+            assert_eq!(send(&app, "POST", CF_ACCESS_LOGIN_PATH, None, "203.0.113.9").await, 403);
+        }
+        assert_eq!(send(&app, "POST", CF_ACCESS_LOGIN_PATH, None, "203.0.113.9").await, 429);
+        assert_eq!(send(&app, "POST", CF_ACCESS_LOGIN_PATH, None, "198.51.100.7").await, 403);
     }
 
     #[tokio::test]

@@ -26,7 +26,7 @@ use cctui_server_kernel::context::KernelContext;
 use cctui_server_kernel::error::AppError;
 
 use crate::context::AccountsHost;
-use crate::relying_party::{Passkeys, PgCredentials, SESSION_KIND};
+use crate::relying_party::{Passkeys, PgCredentials};
 
 pub use cctui_proto::api::passkeys::{
     PasskeyAssertion, PasskeyAutoPromptRequest, PasskeyChallenge, PasskeyConfig,
@@ -586,11 +586,10 @@ pub async fn login_finish<S: AccountsHost>(
             .await?
             .ok_or_else(|| AppError::new(StatusCode::UNAUTHORIZED, "unknown passkey"))?;
 
-    let _ = sqlx::query(
-        "DELETE FROM auth_keys WHERE kind = $1 AND expires_at < now() - interval '7 days'",
+    super::auth::prune_browser_sessions(
+        pool,
+        super::auth::BrowserSession::Passkey(signed_in.passkey),
     )
-    .bind(SESSION_KIND)
-    .execute(pool)
     .await;
 
     tracing::info!(user_id = %signed_in.user, %key_id, "passkey login");
@@ -627,29 +626,15 @@ async fn issue_session(
     if live.is_none() || present.is_none() {
         return Ok(None);
     }
-    let token = auth::user_token(&auth::mint_secret());
-    let preview = auth::token_preview(&token);
-    let scopes = cctui_server_kernel::store::acls::user_ceiling(&mut *tx, user).await?;
-    let key_id = auth::register_key(
-        &mut *tx,
-        auth::NewKey {
-            user_id: user,
-            key_hash: &auth::sha256_hex(&token),
-            key_preview: Some(&preview),
-            label: Some(label),
-            kind: SESSION_KIND,
-            machine_id: None,
-            dispatcher_id: None,
-            session_id: None,
-            passkey_id: Some(passkey),
-        },
-        cctui_server_kernel::key_authority::Grant::passkey_login(
-            scopes,
-            Utc::now() + Duration::days(SESSION_DAYS),
-        ),
+    let (token, key_id) = super::auth::mint_browser_session(
+        &mut tx,
+        user,
+        super::auth::BrowserSession::Passkey(passkey),
+        label,
+        at,
+        Utc::now() + Duration::days(SESSION_DAYS),
     )
     .await?;
-    record_sign_in(&mut *tx, key_id, at).await?;
     tx.commit().await?;
     Ok(Some((token, key_id)))
 }
@@ -689,31 +674,10 @@ pub async fn set_auto_prompt<S: KernelContext>(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Revoke the `auth_keys` row a passkey login minted, if that is what the
-/// presented token is, and say whether it issued live worker keys.
-///
-/// Called from logout so a passkey session leaves nothing
-/// behind; a token session is untouched (its key is the user's, not ours).
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "revoke_session_key"))]
-pub async fn revoke_session_key(pool: &PgPool, token: &str) -> Result<bool, sqlx::Error> {
-    let hash = auth::sha256_hex(token);
-    let revoked = sqlx::query(
-        "UPDATE auth_keys SET revoked_at = now() \
-         WHERE key_hash = $1 AND kind = $2 AND revoked_at IS NULL",
-    )
-    .bind(&hash)
-    .bind(SESSION_KIND)
-    .execute(pool)
-    .await?;
-    if revoked.rows_affected() == 0 {
-        return Ok(false);
-    }
-    issued_live_workers(pool, &[hash]).await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::relying_party::SESSION_KIND;
     use kagi::{Passkey, Removed};
 
     #[test]
