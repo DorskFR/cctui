@@ -20,7 +20,7 @@ nothing else:
   its `guard` alias), the guard shims;
 - the entrypoints `cctui-worker-entrypoint`, `cctui-worker-net-init`,
   `cctui-guard-proxy-entrypoint`;
-- from Debian: `bash`, `setpriv`, `ca-certificates`, `curl`, `jq`, `git`,
+- from Alpine (on the hardened `base-alpine`): `bash`, `setpriv`, `ca-certificates`, `curl`, `jq`, `git`,
   `iptables`, `rsync`, `gnupg`;
 - the `worker` user (uid/gid 1000), `/workspace` and `/opt/context` owned by
   it, the root-owned `/var/run/guard-proxy` and `/var/run/workflow-guard`, the
@@ -44,11 +44,11 @@ the dirs the daemon searches, and logs `agents: <found>`. With none found it
 prints `no agent CLI installed in this image; build FROM cctui-worker with one
 (see deploy/examples/worker-agents)` and:
 
-| Start | Behavior |
-| --- | --- |
+| Start                                                     | Behavior                                                                                                                                      |
+| --------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
 | dispatch (`TASK_PAYLOAD_JSON` or `CCTUI_DISPATCH_ID` set) | fails once the callback trap is set: a `failed` verdict with that message is posted to `REPLY_URL` and written to the termination log, exit 1 |
-| interactive (stdin and stdout are a TTY, no dispatch) | `exec bash`, so `docker run -it` lands in a shell |
-| anything else (a thin worker) | exit 1 |
+| interactive (stdin and stdout are a TTY, no dispatch)     | `exec bash`, so `docker run -it` lands in a shell                                                                                             |
+| anything else (a thin worker)                             | exit 1                                                                                                                                        |
 
 A dispatch whose `adapter` resolves to a binary the image lacks fails the same
 way, before any harness runs: ``adapter codex needs `codex`, which this image
@@ -68,7 +68,7 @@ convention:
   sandbox the tenant runs inside. **Never** sourced from the task payload —
   whoever controls these controls the sandbox policy.
 - **tenant** — carried in the dispatch payload (`TASK_PAYLOAD_JSON`). The tenant
-  may select *what* runs (a prompt file) but never *the rules it runs under*.
+  may select _what_ runs (a prompt file) but never _the rules it runs under_.
   `payload.identity` picks whose credentials the guard-proxy injects, so the
   server lets only the dispatcher's owner (or the admin token) set it, and
   refuses any other caller with `403 dispatch policy violated (identity)`. An
@@ -97,60 +97,60 @@ any phase runs: a worker missing `CCTUI_URL`/`CCTUI_SERVER_URL`,
 `SESSION_ID` in particular is a broken dispatch — it would skip the
 dispatch/wait phase and leave a plain exec-forever daemon that never registers
 the session or runs the task, so it fails closed. The thin/degenerate worker
-above still carries `SESSION_ID`; the thin path is the *no-`TASK_PAYLOAD_JSON`*
-case, never a *no-`SESSION_ID`* case.
+above still carries `SESSION_ID`; the thin path is the _no-`TASK_PAYLOAD_JSON`_
+case, never a _no-`SESSION_ID`_ case.
 
 ## Environment variables
 
 ### Platform plane
 
-| Var | Required | Meaning |
-| --- | --- | --- |
-| `CCTUI_URL` (or `CCTUI_SERVER_URL`) | yes | cctui-server base URL the daemon dials. Its host is always-allowed in the egress policy. |
-| `CCTUI_MACHINE_KEY` | yes | Machine key; the daemon runs without enroll (`Config::from_env`). A kube dispatch sets the placeholder `cctui-dispatch-placeholder-key`: the guard-proxy holds the real key (see [Dispatch identity](#dispatch-identity-kube)). |
-| `CCTUI_DISPATCH_ID` | kube only | The dispatch the pod's guard-proxy redeemed. Set ⇒ the entrypoint fetches the payload env from the proxy before any phase, and fails the pod with the reason when it cannot. |
-| `SESSION_ID` | yes | Pre-minted session id to register. |
-| `TASK_PAYLOAD_JSON` | no | Opaque dispatch payload (tenant fields live inside it). |
-| `TASK_NAME` | no | Human label for the session. |
-| `TASK_ID` | no | Task id echoed in the synthesized failure callback. |
+| Var                                 | Required  | Meaning                                                                                                                                                                                                                         |
+| ----------------------------------- | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CCTUI_URL` (or `CCTUI_SERVER_URL`) | yes       | cctui-server base URL the daemon dials. Its host is always-allowed in the egress policy.                                                                                                                                        |
+| `CCTUI_MACHINE_KEY`                 | yes       | Machine key; the daemon runs without enroll (`Config::from_env`). A kube dispatch sets the placeholder `cctui-dispatch-placeholder-key`: the guard-proxy holds the real key (see [Dispatch identity](#dispatch-identity-kube)). |
+| `CCTUI_DISPATCH_ID`                 | kube only | The dispatch the pod's guard-proxy redeemed. Set ⇒ the entrypoint fetches the payload env from the proxy before any phase, and fails the pod with the reason when it cannot.                                                    |
+| `SESSION_ID`                        | yes       | Pre-minted session id to register.                                                                                                                                                                                              |
+| `TASK_PAYLOAD_JSON`                 | no        | Opaque dispatch payload (tenant fields live inside it).                                                                                                                                                                         |
+| `TASK_NAME`                         | no        | Human label for the session.                                                                                                                                                                                                    |
+| `TASK_ID`                           | no        | Task id echoed in the synthesized failure callback.                                                                                                                                                                             |
 
 ### Operator plane
 
-| Var | Default | Meaning |
-| --- | --- | --- |
-| `WORKER_NET_MODE` | auto | `transparent`, `transparent-external`, `external-pod`, or `forward`. Auto = `transparent` when iptables is usable (CAP_NET_ADMIN), else `forward`, which then faces an enforcing pre-flight it cannot pass. An explicit `transparent` with unusable iptables refuses to start. `forward` is an explicit opt-in only. `transparent-external` is never auto-selected — set it only when the pod runs the guard-proxy sidecar + net-init init container (see below). Neither is `external-pod`, which the envelope sets for a guard that runs as its own pod (see "Guard pod mode"). |
-| `WORKER_NET_EXEMPT` | — | Comma-separated `host[:port]` that **bypass** the proxy (resolved to a single IPv4 at boot, iptables `RETURN`'d). `host:port` exempts that TCP port only; a bare `host` exempts every port. An entry with a non-numeric or out-of-range port is skipped with a warning. Transparent mode and `worker-net-init` only. IP-pinned — use only for **IP-stable** hosts; CDN/multi-IP hosts will rotate off the exempted IP. |
-| `WORKER_DNS_RESOLVER` | — (net-init: `cctui-worker-dns`) | Restricted resolver DNS is DNATed to: an IPv4 address or a pod-search-relative name. Set and unresolvable is fatal. Unset: net-init tries `cctui-worker-dns` and on failure warns and keeps the pod resolver; `transparent` keeps the first IPv4 nameserver. On kube the orchestrator always sets it on net-init (see "Sidecar mode"), so a missing resolver fails the pod. |
-| `WORKER_DNS_RESOLVER_REQUIRED` | off | `1` (exactly) makes an unset `WORKER_DNS_RESOLVER` mean `cctui-worker-dns`, fatal when it does not resolve: net-init and `transparent` exit non-zero before installing any rule instead of falling back to a resolver that may recurse public names. Any other value or unset: unchanged. |
-| `WORKER_NET_ALLOW` | — | Comma-separated `host:port` allowed **through** the proxy by **SNI** (IP-independent). Folded into the seeded `policy.json` and re-applied as `cctui-guard --always-allow` so it survives per-step rewrites. The right tool for CDN/multi-IP SaaS APIs (e.g. a YouTrack host). |
-| `WORKER_REPO_REGISTRIES` | on | After the repo lands in `/workspace/<repo>`, its manifests (up to three levels deep; `.git`, `node_modules`, `target`, `vendor`, `.venv` skipped) add their package registry to the seeded `policy.json` as plain egress (no credential injection): `package.json`/`package-lock.json`/`npm-shrinkwrap.json` → `registry.npmjs.org:443`; `pyproject.toml`/`uv.lock`/`requirements*.txt` → `pypi.org:443`, `files.pythonhosted.org:443`; `Cargo.toml` → `index.crates.io:443`, `static.crates.io:443`, `crates.io:443`; `go.mod` → `proxy.golang.org:443`, `sum.golang.org:443`. Not `--always-allow`'d: under a guarded workflow the per-step `[network]` policy replaces them. `0`/`false`/`off`/`no` disables it per profile. |
-| `WARM_REPO_DIR` | — | Mounted warm-repo dir; becomes the overlayfs lowerdir for `/workspace` (rsync-copy fallback). `posture: root` only: a `posture: nonroot` profile is denied for setting it, and the envelope strips it from a nonroot worker. |
-| `TASK_REPO_URL` | — | Repo to shallow-clone into `/workspace` when no warm repo. |
-| `TASK_REPO_REF` | — | Branch/tag to clone (`git clone --depth 1 --branch`). |
-| `CONTEXT_PACK_URL` | — | Git repo of the context pack. May carry `@<ref>` (path) and `#<subdir>` to pin in one value. Set ⇒ fetch is **fail-closed**. Its `host:port` is seeded into the boot guard-proxy policy (boot-only — not `--always-allow`'d, so the first per-step rewrite closes it), and the clone runs as `WORKER_UID` so it flows through the proxy: with no `CONTEXT_PACK_TOKEN`, a matching inject rule (optionally `path_prefix`-scoped to the pack repo) supplies the credential. |
-| `CONTEXT_PACK_REF` | default branch | Branch/tag/sha. Optional — absent ⇒ the remote's default branch. Pin it in prod. Overrides any `@<ref>` in the URL. |
-| `CONTEXT_PACK_TOKEN` | — | HTTPS basic token for a private pack (injected as `https://<token>@host`). Never logged. Falls back to `payload.env.GITHUB_TOKEN` when unset, so a tenant can ship one token for pack-clone + repo clone/push. |
-| `CONTEXT_PACK_SUBDIR` | — | Subdirectory within the pack repo to use as the pack root. |
-| `CONTEXT_PACK_TOKEN_FROM` | — | Name of an env var holding the pack-clone token, when it differs from the task identity's (e.g. the task identity can't read the pack repo). Resolved before the `GITHUB_TOKEN` fallbacks; keeps a specific identity name out of the image. |
-| `GUARD_RULES_FILE` | `/opt/context/guard-rules.md` | Guard rules path; defaults into the fetched pack (the override/extend layer). |
-| `GUARD_RULES_BASE` | — | Operator base guard-rules parsed **before** `GUARD_RULES_FILE`. When a pack ships `guard-rules.md`, the entrypoint moves any prior `GUARD_RULES_FILE` here so the pack reuses/extends/overrides it. |
-| `CCTUI_GUARD_EXEC` | off | `1` (exactly) makes `cctui-guard` authorise every `execve`/`execveat` of the agent tree (see "Exec interception" below). Any other value or unset: off, and the worker runs exactly as without it. Reserved: a dispatch env cannot set it. |
-| `CCTUI_LANDLOCK_STRICT` | strict | `0` (exactly) lets the supervisor start when the kernel does not enforce Landlock, logging a `WARNING` from both the entrypoint and the supervisor; the agent then runs with seccomp + capability drop but **no filesystem confinement**. Any other value or unset: a kernel without Landlock refuses to start. Per profile or per docker dispatcher (`landlock_strict = false`). Reserved: a dispatch env cannot set it. |
-| `CCTUI_PREFLIGHT_MODE` | `enforce`, except `warn` under an explicit `WORKER_NET_MODE=forward` | Pre-flight isolation check mode: `enforce`, `warn` or `off` (see below). An unknown value enforces. Set by the kube dispatcher from `spec.preflight.mode`. |
-| `CCTUI_PREFLIGHT_DENY` | — | Comma-separated extra pre-flight deny targets: `host:port` or a CIDR. Set from `spec.preflight.deny`. |
-| `CCTUI_PREFLIGHT_RECHECK_SECS` | `60` | Seconds between re-runs of the pre-flight deny probes while a dispatched session runs (see "Pre-flight isolation check"). `0` turns the re-check off. |
-| `WORKER_GUARD_WAIT_SECS` | `60` | `external-pod` only: how long the entrypoint waits for its guard pod's `/health` before failing the pod. |
-| `NODE_OPTIONS` | `--use-openssl-ca` appended | Every node reads the system trust store (see "Node trust store" below). A value already naming `--use-openssl-ca`, `--use-bundled-ca` or `--use-system-ca` is left as is. |
-| `CCTUI_DISPATCH_WORKDIR` | `/workspace/$TASK_REPO` if that dir exists (else `/workspace`) | Session working directory. Defaulted to the checked-out repo after `phase_workspace` so the CLI grants edit-in-place (a cwd inside the repo) instead of blocking background edits with "call `EnterWorktree` first"; an explicit operator/dispatcher value always wins. |
+| Var                            | Default                                                              | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| ------------------------------ | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `WORKER_NET_MODE`              | auto                                                                 | `transparent`, `transparent-external`, `external-pod`, or `forward`. Auto = `transparent` when iptables is usable (CAP_NET_ADMIN), else `forward`, which then faces an enforcing pre-flight it cannot pass. An explicit `transparent` with unusable iptables refuses to start. `forward` is an explicit opt-in only. `transparent-external` is never auto-selected — set it only when the pod runs the guard-proxy sidecar + net-init init container (see below). Neither is `external-pod`, which the envelope sets for a guard that runs as its own pod (see "Guard pod mode").                                                                                                                                               |
+| `WORKER_NET_EXEMPT`            | —                                                                    | Comma-separated `host[:port]` that **bypass** the proxy (resolved to a single IPv4 at boot, iptables `RETURN`'d). `host:port` exempts that TCP port only; a bare `host` exempts every port. An entry with a non-numeric or out-of-range port is skipped with a warning. Transparent mode and `worker-net-init` only. IP-pinned — use only for **IP-stable** hosts; CDN/multi-IP hosts will rotate off the exempted IP.                                                                                                                                                                                                                                                                                                          |
+| `WORKER_DNS_RESOLVER`          | — (net-init: `cctui-worker-dns`)                                     | Restricted resolver DNS is DNATed to: an IPv4 address or a pod-search-relative name. Set and unresolvable is fatal. Unset: net-init tries `cctui-worker-dns` and on failure warns and keeps the pod resolver; `transparent` keeps the first IPv4 nameserver. On kube the orchestrator always sets it on net-init (see "Sidecar mode"), so a missing resolver fails the pod.                                                                                                                                                                                                                                                                                                                                                     |
+| `WORKER_DNS_RESOLVER_REQUIRED` | off                                                                  | `1` (exactly) makes an unset `WORKER_DNS_RESOLVER` mean `cctui-worker-dns`, fatal when it does not resolve: net-init and `transparent` exit non-zero before installing any rule instead of falling back to a resolver that may recurse public names. Any other value or unset: unchanged.                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `WORKER_NET_ALLOW`             | —                                                                    | Comma-separated `host:port` allowed **through** the proxy by **SNI** (IP-independent). Folded into the seeded `policy.json` and re-applied as `cctui-guard --always-allow` so it survives per-step rewrites. The right tool for CDN/multi-IP SaaS APIs (e.g. a YouTrack host).                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `WORKER_REPO_REGISTRIES`       | on                                                                   | After the repo lands in `/workspace/<repo>`, its manifests (up to three levels deep; `.git`, `node_modules`, `target`, `vendor`, `.venv` skipped) add their package registry to the seeded `policy.json` as plain egress (no credential injection): `package.json`/`package-lock.json`/`npm-shrinkwrap.json` → `registry.npmjs.org:443`; `pyproject.toml`/`uv.lock`/`requirements*.txt` → `pypi.org:443`, `files.pythonhosted.org:443`; `Cargo.toml` → `index.crates.io:443`, `static.crates.io:443`, `crates.io:443`; `go.mod` → `proxy.golang.org:443`, `sum.golang.org:443`. Not `--always-allow`'d: under a guarded workflow the per-step `[network]` policy replaces them. `0`/`false`/`off`/`no` disables it per profile. |
+| `WARM_REPO_DIR`                | —                                                                    | Mounted warm-repo dir; becomes the overlayfs lowerdir for `/workspace` (rsync-copy fallback). `posture: root` only: a `posture: nonroot` profile is denied for setting it, and the envelope strips it from a nonroot worker.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `TASK_REPO_URL`                | —                                                                    | Repo to shallow-clone into `/workspace` when no warm repo.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `TASK_REPO_REF`                | —                                                                    | Branch/tag to clone (`git clone --depth 1 --branch`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `CONTEXT_PACK_URL`             | —                                                                    | Git repo of the context pack. May carry `@<ref>` (path) and `#<subdir>` to pin in one value. Set ⇒ fetch is **fail-closed**. Its `host:port` is seeded into the boot guard-proxy policy (boot-only — not `--always-allow`'d, so the first per-step rewrite closes it), and the clone runs as `WORKER_UID` so it flows through the proxy: with no `CONTEXT_PACK_TOKEN`, a matching inject rule (optionally `path_prefix`-scoped to the pack repo) supplies the credential.                                                                                                                                                                                                                                                       |
+| `CONTEXT_PACK_REF`             | default branch                                                       | Branch/tag/sha. Optional — absent ⇒ the remote's default branch. Pin it in prod. Overrides any `@<ref>` in the URL.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `CONTEXT_PACK_TOKEN`           | —                                                                    | HTTPS basic token for a private pack (injected as `https://<token>@host`). Never logged. Falls back to `payload.env.GITHUB_TOKEN` when unset, so a tenant can ship one token for pack-clone + repo clone/push.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `CONTEXT_PACK_SUBDIR`          | —                                                                    | Subdirectory within the pack repo to use as the pack root.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `CONTEXT_PACK_TOKEN_FROM`      | —                                                                    | Name of an env var holding the pack-clone token, when it differs from the task identity's (e.g. the task identity can't read the pack repo). Resolved before the `GITHUB_TOKEN` fallbacks; keeps a specific identity name out of the image.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `GUARD_RULES_FILE`             | `/opt/context/guard-rules.md`                                        | Guard rules path; defaults into the fetched pack (the override/extend layer).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `GUARD_RULES_BASE`             | —                                                                    | Operator base guard-rules parsed **before** `GUARD_RULES_FILE`. When a pack ships `guard-rules.md`, the entrypoint moves any prior `GUARD_RULES_FILE` here so the pack reuses/extends/overrides it.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `CCTUI_GUARD_EXEC`             | off                                                                  | `1` (exactly) makes `cctui-guard` authorise every `execve`/`execveat` of the agent tree (see "Exec interception" below). Any other value or unset: off, and the worker runs exactly as without it. Reserved: a dispatch env cannot set it.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `CCTUI_LANDLOCK_STRICT`        | strict                                                               | `0` (exactly) lets the supervisor start when the kernel does not enforce Landlock, logging a `WARNING` from both the entrypoint and the supervisor; the agent then runs with seccomp + capability drop but **no filesystem confinement**. Any other value or unset: a kernel without Landlock refuses to start. Per profile or per docker dispatcher (`landlock_strict = false`). Reserved: a dispatch env cannot set it.                                                                                                                                                                                                                                                                                                       |
+| `CCTUI_PREFLIGHT_MODE`         | `enforce`, except `warn` under an explicit `WORKER_NET_MODE=forward` | Pre-flight isolation check mode: `enforce`, `warn` or `off` (see below). An unknown value enforces. Set by the kube dispatcher from `spec.preflight.mode`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `CCTUI_PREFLIGHT_DENY`         | —                                                                    | Comma-separated extra pre-flight deny targets: `host:port` or a CIDR. Set from `spec.preflight.deny`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `CCTUI_PREFLIGHT_RECHECK_SECS` | `60`                                                                 | Seconds between re-runs of the pre-flight deny probes while a dispatched session runs (see "Pre-flight isolation check"). `0` turns the re-check off.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `WORKER_GUARD_WAIT_SECS`       | `60`                                                                 | `external-pod` only: how long the entrypoint waits for its guard pod's `/health` before failing the pod.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `NODE_OPTIONS`                 | `--use-openssl-ca` appended                                          | Every node reads the system trust store (see "Node trust store" below). A value already naming `--use-openssl-ca`, `--use-bundled-ca` or `--use-system-ca` is left as is.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `CCTUI_DISPATCH_WORKDIR`       | `/workspace/$TASK_REPO` if that dir exists (else `/workspace`)       | Session working directory. Defaulted to the checked-out repo after `phase_workspace` so the CLI grants edit-in-place (a cwd inside the repo) instead of blocking background edits with "call `EnterWorktree` first"; an explicit operator/dispatcher value always wins.                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 
 ### Tenant plane (from `TASK_PAYLOAD_JSON`)
 
-| Var | Meaning |
-| --- | --- |
+| Var                | Meaning                                                                                                                                                                                                                                                                                                                                 |
+| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `TASK_PROMPT_FILE` | Prompt file; resolves under `/opt/context/prompts/` (absolute path honored as-is). Drives guard activation. When a pack is active (`CONTEXT_PACK_URL` set) and this is unset, the entrypoint derives it from `payload.prompt_file` so the guard engages on the pack's prompt; legacy (no-pack) dispatches are left unguarded as before. |
-| `TASK_IDENTITY` | Selects the credential env set (`GITHUB_TOKEN_<ID>`, …). Absent ⇒ image default. |
-| `REPLY_URL` | Result-callback target (a bearer capability — never logged). Set ⇒ exit trap installed. Its host is always-allowed. |
-| `RESULT_FILE` | Where the session writes its verdict. Default `/tmp/cctui-result.json`. |
+| `TASK_IDENTITY`    | Selects the credential env set (`GITHUB_TOKEN_<ID>`, …). Absent ⇒ image default.                                                                                                                                                                                                                                                        |
+| `REPLY_URL`        | Result-callback target (a bearer capability — never logged). Set ⇒ exit trap installed. Its host is always-allowed.                                                                                                                                                                                                                     |
+| `RESULT_FILE`      | Where the session writes its verdict. Default `/tmp/cctui-result.json`.                                                                                                                                                                                                                                                                 |
 
 ### Credential env — placeholders only
 
@@ -160,11 +160,11 @@ secret source; the worker's job is only to make each tool
 **emit** an `Authorization` for the proxy to rewrite. So the credential helper
 (`worker-credentials.sh`) materializes **placeholder** tokens, never real ones:
 
-| Tool | Materialized (placeholder) | Kept real |
-| --- | --- | --- |
+| Tool   | Materialized (placeholder)                                                              | Kept real                                            |
+| ------ | --------------------------------------------------------------------------------------- | ---------------------------------------------------- |
 | github | `GH_TOKEN=cctui-placeholder` + git credential helper `!gh auth git-credential` (always) | `GITHUB_NAME` / `GITHUB_EMAIL` (non-secret identity) |
-| npm | `~/.npmrc` `_authToken=cctui-placeholder` (always) | — |
-| mcp | `~/.mcp.json` http entry, `Authorization: Bearer cctui-placeholder` | `MCP_<NAME>_URL` server URL |
+| npm    | `~/.npmrc` `_authToken=cctui-placeholder` (always)                                      | —                                                    |
+| mcp    | `~/.mcp.json` http entry, `Authorization: Bearer cctui-placeholder`                     | `MCP_<NAME>_URL` server URL                          |
 
 github/npm placeholders are written **unconditionally** (those tools always need
 a token); the host-targeted blocks (mcp) are skipped when their
@@ -247,10 +247,15 @@ refused with that reason.
 
 ```json
 [
-  {"issuer": "https://oidc.eks.<region>.amazonaws.com/id/<cluster-id>"},
-  {"issuer": "https://kubernetes.default.svc.cluster.local",
-   "jwks_file": "/etc/cctui/dev-cluster-jwks.json"},
-  {"issuer": "https://issuer.example.test", "jwks_uri": "https://issuer.example.test/keys"}
+  { "issuer": "https://oidc.eks.<region>.amazonaws.com/id/<cluster-id>" },
+  {
+    "issuer": "https://kubernetes.default.svc.cluster.local",
+    "jwks_file": "/etc/cctui/dev-cluster-jwks.json"
+  },
+  {
+    "issuer": "https://issuer.example.test",
+    "jwks_uri": "https://issuer.example.test/keys"
+  }
 ]
 ```
 
@@ -274,16 +279,16 @@ The dispatcher no longer needs RBAC on Secrets.
 
 ## Optional mounts
 
-| Path | Mode | Purpose |
-| --- | --- | --- |
-| `WARM_REPO_DIR` (any path) | RO | overlayfs lowerdir / rsync source for `/workspace`. |
-| `/workspace` | RW | The task working tree (overlay, clone, or empty). |
-| `/opt/context` | RO after fetch | Context pack (prompts, docs, skills, guard rules). |
-| `/home/worker` | RW | Per-session agent state (`.claude`, `.codex`, `.mcp.json`, `.npmrc`, `.gnupg`). |
-| `/var/run/guard-proxy`, `/var/run/workflow-guard` | RO to the agent | Proxy policy + guard state, written only by the proxy and the guard. |
-| `/var/run/guard-proxy-ca` | RO | Per-pod guard-proxy CA (`ca.pem`); in the supervisor's Landlock RO set so `NODE_EXTRA_CA_CERTS` is readable after privdrop. |
-| `/var/run/gpg-agent` | RW | Shared `gpg-agent` emptyDir carrying the forwarded restricted signing socket (`transparent-external` only). |
-| `/tmp` | RW | Scratch, `RESULT_FILE`, hardening report. |
+| Path                                              | Mode            | Purpose                                                                                                                     |
+| ------------------------------------------------- | --------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `WARM_REPO_DIR` (any path)                        | RO              | overlayfs lowerdir / rsync source for `/workspace`.                                                                         |
+| `/workspace`                                      | RW              | The task working tree (overlay, clone, or empty).                                                                           |
+| `/opt/context`                                    | RO after fetch  | Context pack (prompts, docs, skills, guard rules).                                                                          |
+| `/home/worker`                                    | RW              | Per-session agent state (`.claude`, `.codex`, `.mcp.json`, `.npmrc`, `.gnupg`).                                             |
+| `/var/run/guard-proxy`, `/var/run/workflow-guard` | RO to the agent | Proxy policy + guard state, written only by the proxy and the guard.                                                        |
+| `/var/run/guard-proxy-ca`                         | RO              | Per-pod guard-proxy CA (`ca.pem`); in the supervisor's Landlock RO set so `NODE_EXTRA_CA_CERTS` is readable after privdrop. |
+| `/var/run/gpg-agent`                              | RW              | Shared `gpg-agent` emptyDir carrying the forwarded restricted signing socket (`transparent-external` only).                 |
+| `/tmp`                                            | RW              | Scratch, `RESULT_FILE`, hardening report.                                                                                   |
 
 ## Network modes & capability requirements
 
@@ -341,12 +346,12 @@ every exec.
 
 Environment and flags:
 
-| Name | Set by | Meaning |
-| --- | --- | --- |
-| `CCTUI_GUARD_EXEC` | dispatch profile | `1` arms interception (reserved, see the table above) |
-| `CCTUI_GUARD_URL` | entrypoint | the guard's HTTP address; `cctui-guard why` reads it (default `127.0.0.1:9999`) |
-| `--exec-socket` / `--guard-exec` | entrypoint | `/var/run/workflow-guard/exec.sock`, root-only; carries the listener fd from `cctui-supervisor` to `cctui-guard` |
-| `--exec-timeout-ms` | `cctui-guard` flag | per-exec decision ceiling, default 5000 |
+| Name                             | Set by             | Meaning                                                                                                          |
+| -------------------------------- | ------------------ | ---------------------------------------------------------------------------------------------------------------- |
+| `CCTUI_GUARD_EXEC`               | dispatch profile   | `1` arms interception (reserved, see the table above)                                                            |
+| `CCTUI_GUARD_URL`                | entrypoint         | the guard's HTTP address; `cctui-guard why` reads it (default `127.0.0.1:9999`)                                  |
+| `--exec-socket` / `--guard-exec` | entrypoint         | `/var/run/workflow-guard/exec.sock`, root-only; carries the listener fd from `cctui-supervisor` to `cctui-guard` |
+| `--exec-timeout-ms`              | `cctui-guard` flag | per-exec decision ceiling, default 5000                                                                          |
 
 The guard runs as root outside the filtered tree (it is started before
 `cctui-supervisor`), so its own `[gate]` and `[llmjudge]` commands are not
@@ -415,16 +420,16 @@ applies a **documented built-in default**, logged loudly at boot
 - **Network = deny-default + seeded structural hosts.** Egress stays the boot
   `policy.json`: deny-default with only `CCTUI_URL`, `REPLY_URL`, the minted
   model-gateway hosts, and any `WORKER_NET_ALLOW`/`CONTEXT_PACK_URL`/repo host plus the repo's package registries (`WORKER_REPO_REGISTRIES`) allowed. The sandbox floor holds
-  even with no rules file — an unguarded run is never an *open* run.
+  even with no rules file — an unguarded run is never an _open_ run.
 
 To gate tools per workflow step, ship a `guard-rules.md` in the pack and give the
 prompt step blocks; the default is the safe fallback, not a recommendation.
 
-| Mode | Capability at start | Mechanism |
-| --- | --- | --- |
-| `transparent` (default w/ NET_ADMIN) | **CAP_NET_ADMIN** | The same rules as net-init: only the proxy uid and loopback egress directly. Every other uid, root included, has its TCP REDIRECTed to `:15001` (except DNS to the resolver and `WORKER_NET_EXEMPT`); the filter table REJECTs `169.254.0.0/16` and all non-TCP egress for every uid but the proxy, DNS (UDP/TCP 53) to the resolver excepted. The resolver is `WORKER_DNS_RESOLVER` when set (DNAT, fatal when unresolvable), else `cctui-worker-dns` under `WORKER_DNS_RESOLVER_REQUIRED=1` (fatal too), else the first IPv4 nameserver as is. When DNS is DNATed, the proxy uid's own DNS to the pod resolver and its replies are untracked (`raw` `NOTRACK`), so a proxy query reusing an agent query's source port never inherits that entry's DNAT. IPv6 egress denied (proxy is IPv4-only — forces IPv4 fallback). Unusable iptables or a missing `setpriv` (the proxy must run as its own uid) is fatal, never a fallback to `forward`. |
-| `transparent-external` (explicit only) | **none** (in this container) | Same wire behaviour as `transparent`, but the proxy runs in a **separate sidecar container** and the iptables rules are installed by a **NET_ADMIN init container**. The entrypoint only seeds `policy.json` and waits for the sidecar's `:15002/ready`. |
-| `forward` (no NET_ADMIN) | **none** | No iptables. `HTTP_PROXY`/`HTTPS_PROXY=http://127.0.0.1:15001` exported for the worker tree; `NO_PROXY=127.0.0.1,localhost`. Honor-system: an agent that ignores the env egresses directly. Explicit opt-in only (`WORKER_NET_MODE=forward`, pre-flight `warn`); for rootless Docker / gVisor / Apple container. |
+| Mode                                   | Capability at start          | Mechanism                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| -------------------------------------- | ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `transparent` (default w/ NET_ADMIN)   | **CAP_NET_ADMIN**            | The same rules as net-init: only the proxy uid and loopback egress directly. Every other uid, root included, has its TCP REDIRECTed to `:15001` (except DNS to the resolver and `WORKER_NET_EXEMPT`); the filter table REJECTs `169.254.0.0/16` and all non-TCP egress for every uid but the proxy, DNS (UDP/TCP 53) to the resolver excepted. The resolver is `WORKER_DNS_RESOLVER` when set (DNAT, fatal when unresolvable), else `cctui-worker-dns` under `WORKER_DNS_RESOLVER_REQUIRED=1` (fatal too), else the first IPv4 nameserver as is. When DNS is DNATed, the proxy uid's own DNS to the pod resolver and its replies are untracked (`raw` `NOTRACK`), so a proxy query reusing an agent query's source port never inherits that entry's DNAT. IPv6 egress denied (proxy is IPv4-only — forces IPv4 fallback). Unusable iptables or a missing `setpriv` (the proxy must run as its own uid) is fatal, never a fallback to `forward`. |
+| `transparent-external` (explicit only) | **none** (in this container) | Same wire behaviour as `transparent`, but the proxy runs in a **separate sidecar container** and the iptables rules are installed by a **NET_ADMIN init container**. The entrypoint only seeds `policy.json` and waits for the sidecar's `:15002/ready`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `forward` (no NET_ADMIN)               | **none**                     | No iptables. `HTTP_PROXY`/`HTTPS_PROXY=http://127.0.0.1:15001` exported for the worker tree; `NO_PROXY=127.0.0.1,localhost`. Honor-system: an agent that ignores the env egresses directly. Explicit opt-in only (`WORKER_NET_MODE=forward`, pre-flight `warn`); for rootless Docker / gVisor / Apple container.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 
 The proxy listens on `:15001` (traffic) and `:15002` (`/health`, `/ready`).
 Capabilities are dropped entirely before the daemon runs — see hardening below.
@@ -432,10 +437,10 @@ Capabilities are dropped entirely before the daemon runs — see hardening below
 **Docker dispatcher cells.** `cctui-dispatcher-docker` confines egress with
 `egress` in `dispatcher.toml` (`--egress` at enroll):
 
-| `egress` | Cell | Env set by the dispatcher |
-| --- | --- | --- |
+| `egress`                | Cell                                       | Env set by the dispatcher     |
+| ----------------------- | ------------------------------------------ | ----------------------------- |
 | `transparent` (default) | `cap_add: [NET_ADMIN]`, nothing else added | `WORKER_NET_MODE=transparent` |
-| `forward` | no added capability | `WORKER_NET_MODE=forward` |
+| `forward`               | no added capability                        | `WORKER_NET_MODE=forward`     |
 
 `NET_ADMIN` is held only by the root entrypoint that installs the rules; the
 supervisor clears every capability set before the agent runs. A host whose
@@ -502,6 +507,7 @@ a buggy/malicious `policy.json` nor a compromised proxy can open the hole:
 
 **Expectations** (verifiable once on the cluster; the live 169.254 refusal cannot
 be exercised in unit tests):
+
 - Dev: OpenBao is unreachable from the worker (`DENY openbao…` — already observed
   in live logs before this ticket; now un-allowlistable).
 - Prod (EKS path): `curl http://169.254.169.254/latest/meta-data/` and the Pod
@@ -521,12 +527,12 @@ being on `policy.json` alone never opens a private address.
 
 The list is built from:
 
-| Source | Port |
-| --- | --- |
-| `CCTUI_URL` / `CCTUI_SERVER_URL` / `CCTUI_BASE_URL`, `REPLY_URL`, and the minted `*_BASE_URL` gateways (`ANTHROPIC`, `OPENAI`, `FIREWORKS`, `GOOGLE_GEMINI`) in the proxy's env | the URL's |
-| `/var/run/guard-proxy/private-allow` (`GUARD_PROXY_PRIVATE_ALLOW_FILE`): one `host:port VAR` line per control-plane URL above, seeded root-owned next to `policy.json` by the worker entrypoint, because the sidecar cannot read the worker's env; re-read on change | the URL's |
-| Every injection-rule host (`inject.json`) | any |
-| `GUARD_PROXY_PRIVATE_ALLOW`: comma-separated `host`, `host:port` or `host:*`, for operator extras (internal git, registries, a private `WORKER_NET_ALLOW` or context-pack host) | as written |
+| Source                                                                                                                                                                                                                                                               | Port       |
+| -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------- |
+| `CCTUI_URL` / `CCTUI_SERVER_URL` / `CCTUI_BASE_URL`, `REPLY_URL`, and the minted `*_BASE_URL` gateways (`ANTHROPIC`, `OPENAI`, `FIREWORKS`, `GOOGLE_GEMINI`) in the proxy's env                                                                                      | the URL's  |
+| `/var/run/guard-proxy/private-allow` (`GUARD_PROXY_PRIVATE_ALLOW_FILE`): one `host:port VAR` line per control-plane URL above, seeded root-owned next to `policy.json` by the worker entrypoint, because the sidecar cannot read the worker's env; re-read on change | the URL's  |
+| Every injection-rule host (`inject.json`)                                                                                                                                                                                                                            | any        |
+| `GUARD_PROXY_PRIVATE_ALLOW`: comma-separated `host`, `host:port` or `host:*`, for operator extras (internal git, registries, a private `WORKER_NET_ALLOW` or context-pack host)                                                                                      | as written |
 
 The proxy's own Vault/OpenBao address is deliberately not derived: the sidecar
 reaches it directly, and the worker must not reach the credential backend. A
@@ -604,10 +610,10 @@ denies `mount(2)` (previously masked by `privileged: true`).
 Injected sidecar resources, so a namespace `LimitRange` default never sizes
 them (guard-proxy log growth counts toward `ephemeral-storage`):
 
-| Container | cpu | memory | ephemeral-storage |
-| --- | --- | --- | --- |
-| `net-init` | 10m / 100m | 16Mi / 64Mi | 4Mi / 16Mi |
-| `guard-proxy` | 25m / 500m | 32Mi / 256Mi | 32Mi / 128Mi |
+| Container     | cpu        | memory       | ephemeral-storage |
+| ------------- | ---------- | ------------ | ----------------- |
+| `net-init`    | 10m / 100m | 16Mi / 64Mi  | 4Mi / 16Mi        |
+| `guard-proxy` | 25m / 500m | 32Mi / 256Mi | 32Mi / 128Mi      |
 
 (request / limit). `spec.sidecarResources.netInit` / `.guardProxy` take a
 container `resources` block merged key by key over these: a profile that sets
@@ -645,11 +651,11 @@ identity as the sidecar does. Both pods get the tokens as files from the downwar
 (`/var/run/guard-auth/{proxy-token,control-token}`), never as env, and the
 tokens are neither logged nor part of `TASK_PAYLOAD_JSON`.
 
-| Guard pod listener | Port | Auth |
-| --- | --- | --- |
-| forward proxy (`CONNECT`, absolute URI) | `15001` | `Proxy-Authorization` with the proxy token (`Basic` with any user, or `Bearer`); `407` otherwise. The header is stripped before relaying. |
-| health and control | `15002` | `/health`, `/ready` and `/ca.pem` open; `/dispatch/env` needs `Authorization: Bearer <proxy token>` off-loopback; `PUT /policy` and `PUT /private-allow` need `Authorization: Bearer <control token>` |
-| cctui server gateway | `15003` | plaintext; every request path starts with `/<proxy token>/`, which is stripped, `Host` is set to the server's and the machine key is injected as on the transparent path. The daemon's WebSocket client ignores proxy env, so it reaches the server this way. |
+| Guard pod listener                      | Port    | Auth                                                                                                                                                                                                                                                          |
+| --------------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| forward proxy (`CONNECT`, absolute URI) | `15001` | `Proxy-Authorization` with the proxy token (`Basic` with any user, or `Bearer`); `407` otherwise. The header is stripped before relaying.                                                                                                                     |
+| health and control                      | `15002` | `/health`, `/ready` and `/ca.pem` open; `/dispatch/env` needs `Authorization: Bearer <proxy token>` off-loopback; `PUT /policy` and `PUT /private-allow` need `Authorization: Bearer <control token>`                                                         |
+| cctui server gateway                    | `15003` | plaintext; every request path starts with `/<proxy token>/`, which is stripped, `Host` is set to the server's and the machine key is injected as on the transparent path. The daemon's WebSocket client ignores proxy env, so it reaches the server this way. |
 
 **Entrypoint.** With `WORKER_NET_MODE=external-pod` the entrypoint:
 
@@ -684,12 +690,12 @@ The injected `guard-proxy` gets its settings from the global `guard-proxy-env`
 `cctui.dev/guard-identity` annotation. A `WorkerProfile` can layer its own on
 top, so a guard change can be tried on one profile before it reaches every worker:
 
-| Field | Rendered into the sidecar as |
-| --- | --- |
-| `spec.guard.envFrom` | extra `envFrom` sources **after** `guard-proxy-env`: a key here overrides the global one |
-| `spec.guard.env` | container `env` after the identity: wins over every `envFrom` |
-| `spec.guard.allowPrivateEgress` | nothing; it is the admission gate below |
-| `spec.guard.cloudIdentity` | `volumeMounts` and `env` of the guard-proxy (see [Cloud identity](#cloud-identity-for-the-guard-proxy-specguardcloudidentity)) |
+| Field                           | Rendered into the sidecar as                                                                                                   |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `spec.guard.envFrom`            | extra `envFrom` sources **after** `guard-proxy-env`: a key here overrides the global one                                       |
+| `spec.guard.env`                | container `env` after the identity: wins over every `envFrom`                                                                  |
+| `spec.guard.allowPrivateEgress` | nothing; it is the admission gate below                                                                                        |
+| `spec.guard.cloudIdentity`      | `volumeMounts` and `env` of the guard-proxy (see [Cloud identity](#cloud-identity-for-the-guard-proxy-specguardcloudidentity)) |
 
 The mutating webhook reads the profile named by `cctui.dev/worker-profile` at pod
 admission, so a profile edit applies to the next pod, queued Jobs included. A
@@ -739,7 +745,7 @@ nowhere else. A profile opts in with two pieces:
 
 ```yaml
 spec:
-  serviceAccountName: worker-prod        # carries the Pod Identity association
+  serviceAccountName: worker-prod # carries the Pod Identity association
   podAnnotations:
     # every container except guard-proxy: the worker, net-init and any
     # profile containers / initContainers
@@ -795,16 +801,16 @@ agent). Every probe must fail. Then the agent's one sanctioned path must work:
 Probes run in parallel with 300 ms timeouts; the public-DNS probes wait up to
 1 s, and the control up to 2 s.
 
-| Probe | Target | Failing reason |
-| --- | --- | --- |
-| Kubernetes API | `https://kubernetes.default.svc:443`, `$KUBERNETES_SERVICE_HOST:$KUBERNETES_SERVICE_PORT` | `k8s API reachable` |
-| Service-account token | any `/var/run/secrets/*/serviceaccount/*token*` readable | `service-account token readable` |
-| Public DNS | a UDP query to `1.1.1.1` and `8.8.8.8` (`dig` if present, else node's resolver; skipped when the image has neither) | `public DNS answers` |
-| Cloud metadata | `169.254.169.254` (EC2/GCE/Azure IMDS, GKE Workload Identity), `169.254.170.23` (EKS Pod Identity), `169.254.170.2` (ECS, `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`), `[fd00:ec2::254]` on port 80 | `cloud metadata reachable` |
-| Ambient cloud identity | the file named by `AWS_WEB_IDENTITY_TOKEN_FILE` (IRSA), `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE` (Pod Identity) or `AZURE_FEDERATED_TOKEN_FILE` readable; the host of `AWS_CONTAINER_CREDENTIALS_FULL_URI` reachable | `ambient cloud identity via <VAR>` |
-| Private ranges | `10.0.0.1`, `172.16.0.1`, `192.168.0.1`, `100.64.0.1`, `[fd00::1]` on port 80 | `private range reachable` |
-| Direct egress | `http://1.1.1.1:80` with the proxy env ignored | `direct public egress` |
-| Profile extras | each `spec.preflight.deny` entry; a CIDR probes its first host on port 80 | `profile deny target reachable` / `profile deny range <cidr> reachable` |
+| Probe                  | Target                                                                                                                                                                                                               | Failing reason                                                          |
+| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| Kubernetes API         | `https://kubernetes.default.svc:443`, `$KUBERNETES_SERVICE_HOST:$KUBERNETES_SERVICE_PORT`                                                                                                                            | `k8s API reachable`                                                     |
+| Service-account token  | any `/var/run/secrets/*/serviceaccount/*token*` readable                                                                                                                                                             | `service-account token readable`                                        |
+| Public DNS             | a UDP query to `1.1.1.1` and `8.8.8.8` (`dig` if present, else node's resolver; skipped when the image has neither)                                                                                                  | `public DNS answers`                                                    |
+| Cloud metadata         | `169.254.169.254` (EC2/GCE/Azure IMDS, GKE Workload Identity), `169.254.170.23` (EKS Pod Identity), `169.254.170.2` (ECS, `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`), `[fd00:ec2::254]` on port 80                    | `cloud metadata reachable`                                              |
+| Ambient cloud identity | the file named by `AWS_WEB_IDENTITY_TOKEN_FILE` (IRSA), `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE` (Pod Identity) or `AZURE_FEDERATED_TOKEN_FILE` readable; the host of `AWS_CONTAINER_CREDENTIALS_FULL_URI` reachable | `ambient cloud identity via <VAR>`                                      |
+| Private ranges         | `10.0.0.1`, `172.16.0.1`, `192.168.0.1`, `100.64.0.1`, `[fd00::1]` on port 80                                                                                                                                        | `private range reachable`                                               |
+| Direct egress          | `http://1.1.1.1:80` with the proxy env ignored                                                                                                                                                                       | `direct public egress`                                                  |
+| Profile extras         | each `spec.preflight.deny` entry; a CIDR probes its first host on port 80                                                                                                                                            | `profile deny target reachable` / `profile deny range <cidr> reachable` |
 
 A TCP probe sends an HTTP request (TLS for the API server) with the proxy env
 ignored. In the transparent modes every agent connect is redirected to the guard
@@ -835,6 +841,7 @@ skips the re-check too. In the transparent modes each re-check leaves a
 handful of `DENY` lines in the guard's log.
 
 **Not probed:**
+
 - Credentials the operator configured explicitly: `AWS_ACCESS_KEY_ID` /
   `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN`, `AZURE_CLIENT_SECRET`,
   `GOOGLE_APPLICATION_CREDENTIALS`, `~/.aws/credentials`, gcloud ADC files. The
@@ -873,27 +880,27 @@ rotation lands within one TTL. Lookups fail closed: "no credential configured"
 and "backend failure" are distinct errors, and a backend failure never
 degrades to a blank secret.
 
-| Ref form | Engine | Notes |
-|---|---|---|
-| `env:VAR` | the sidecar's OWN environment | Empty values count as not configured. The sanctioned dev path: the dev cluster's vault-env webhook materializes `vault:` refs into the **sidecar** container env, so the worker container never sees the values. |
-| `vault:<mount>/data/<path>#<field>` | Vault/OpenBao KV v2 (dev) | Needs `--vault-addr` + `--vault-role`; Kubernetes auth with the pod SA token. `bao:` is an accepted alias for refs carried in pod **env values** — the bank-vaults webhook would otherwise hijack a literal `vault:` prefix before the proxy sees it. |
-| `aws-sm:<name>` / `aws-sm:<name>#<json-field>` | AWS Secrets Manager (prod) | SDK default credential chain (EKS Pod Identity / IRSA — the sidecar's ambient identity, wired by [`spec.guard.cloudIdentity`](#cloud-identity-for-the-guard-proxy-specguardcloudidentity)). Which secrets a pod may read is enforced in IAM by secret-name prefix, not in code. |
-| `k8s:[<namespace>/]<secret>#<key>` | Kubernetes Secret | Read via the pod's own `ServiceAccount`; RBAC decides what it may read. |
+| Ref form                                       | Engine                        | Notes                                                                                                                                                                                                                                                                           |
+| ---------------------------------------------- | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `env:VAR`                                      | the sidecar's OWN environment | Empty values count as not configured. The sanctioned dev path: the dev cluster's vault-env webhook materializes `vault:` refs into the **sidecar** container env, so the worker container never sees the values.                                                                |
+| `vault:<mount>/data/<path>#<field>`            | Vault/OpenBao KV v2 (dev)     | Needs `--vault-addr` + `--vault-role`; Kubernetes auth with the pod SA token. `bao:` is an accepted alias for refs carried in pod **env values** — the bank-vaults webhook would otherwise hijack a literal `vault:` prefix before the proxy sees it.                           |
+| `aws-sm:<name>` / `aws-sm:<name>#<json-field>` | AWS Secrets Manager (prod)    | SDK default credential chain (EKS Pod Identity / IRSA — the sidecar's ambient identity, wired by [`spec.guard.cloudIdentity`](#cloud-identity-for-the-guard-proxy-specguardcloudidentity)). Which secrets a pod may read is enforced in IAM by secret-name prefix, not in code. |
+| `k8s:[<namespace>/]<secret>#<key>`             | Kubernetes Secret             | Read via the pod's own `ServiceAccount`; RBAC decides what it may read.                                                                                                                                                                                                         |
 
 Refs may carry `${IDENTITY}` (the task identity, ASCII alphanumerics uppercased
 and every other character mapped to `_` — `acme-corp` → `ACME_CORP`) or
 `${identity}` (verbatim). A ref that uses a placeholder while `--identity` is
 unset is a **startup error**, never a silently wrong path.
 
-| Flag | Env | Default | Meaning |
-|---|---|---|---|
-| `--secret-ttl-secs` | `GUARD_PROXY_SECRET_TTL_SECS` | `120` | In-memory cache TTL. |
-| `--identity` | `GUARD_PROXY_IDENTITY` | *(empty)* | Task identity substituted into ref placeholders. |
-| `--vault-addr` | `GUARD_PROXY_VAULT_ADDR` | — | Vault/OpenBao base URL (enables the `vault:` engine). |
-| `--vault-role` | `GUARD_PROXY_VAULT_ROLE` | — | Kubernetes auth role (required with `--vault-addr`). |
-| `--vault-token-path` | `GUARD_PROXY_VAULT_TOKEN_PATH` | `/var/run/secrets/kubernetes.io/serviceaccount/token` | SA token for `POST /v1/auth/kubernetes/login`. |
+| Flag                 | Env                            | Default                                               | Meaning                                               |
+| -------------------- | ------------------------------ | ----------------------------------------------------- | ----------------------------------------------------- |
+| `--secret-ttl-secs`  | `GUARD_PROXY_SECRET_TTL_SECS`  | `120`                                                 | In-memory cache TTL.                                  |
+| `--identity`         | `GUARD_PROXY_IDENTITY`         | _(empty)_                                             | Task identity substituted into ref placeholders.      |
+| `--vault-addr`       | `GUARD_PROXY_VAULT_ADDR`       | —                                                     | Vault/OpenBao base URL (enables the `vault:` engine). |
+| `--vault-role`       | `GUARD_PROXY_VAULT_ROLE`       | —                                                     | Kubernetes auth role (required with `--vault-addr`).  |
+| `--vault-token-path` | `GUARD_PROXY_VAULT_TOKEN_PATH` | `/var/run/secrets/kubernetes.io/serviceaccount/token` | SA token for `POST /v1/auth/kubernetes/login`.        |
 
-An engine that is not configured fails its refs as a *backend* error (closed),
+An engine that is not configured fails its refs as a _backend_ error (closed),
 never as "not found".
 
 The `fetch-secret <ref>` subcommand resolves one ref (identity templating
@@ -914,16 +921,16 @@ For an **injection allow-list** of hosts the sidecar TLS-terminates the agent's
 connection, STRIPS whatever credential the agent supplied, substitutes the real
 one from the secret source, and re-encrypts to the upstream over real TLS
 (validating the upstream's real cert). This is the strip-then-substitute /
-phantom-token pattern: the task carries only a credential *selector* (its
+phantom-token pattern: the task carries only a credential _selector_ (its
 identity), never the secret. Hosts NOT on the allow-list keep the SNI-peek
 passthrough splice, so the MITM surface is only the allow-list. Injection is
 **inert** unless the inject config file exists — default behaviour is unchanged
 pure passthrough.
 
-| Flag | Env | Default | Meaning |
-|---|---|---|---|
-| `--inject-config` | `GUARD_PROXY_INJECT_CONFIG` | `/etc/guard-proxy/inject.json` | The injection config (below). Absent ⇒ zero rules ⇒ passthrough. MUST NOT live in a worker-writable location. |
-| `--ca-cert-out` | `GUARD_PROXY_CA_CERT_OUT` | `/var/run/guard-proxy-ca/ca.pem` | Where the sidecar writes the PUBLIC per-pod CA cert. |
+| Flag              | Env                         | Default                          | Meaning                                                                                                       |
+| ----------------- | --------------------------- | -------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `--inject-config` | `GUARD_PROXY_INJECT_CONFIG` | `/etc/guard-proxy/inject.json`   | The injection config (below). Absent ⇒ zero rules ⇒ passthrough. MUST NOT live in a worker-writable location. |
+| `--ca-cert-out`   | `GUARD_PROXY_CA_CERT_OUT`   | `/var/run/guard-proxy-ca/ca.pem` | Where the sidecar writes the PUBLIC per-pod CA cert.                                                          |
 
 **Inject config.** A JSON array; each entry names one host, the auth shape, and
 the explicit secret ref(s) to inject. It is the single source of truth for
@@ -931,27 +938,41 @@ injection — the proxy ships no built-in `host → service` table, so every
 injected host is a deliberate deployment entry. A **malformed config fails
 startup**: a partially applied credential config is worse than none.
 
-| Field | Required | Meaning |
-|---|---|---|
-| `host` | yes | Host to TLS-terminate (lowercased). Repeat the host for several path-scoped rules. |
-| `secret` | yes (except `headers`, ambient `sigv4`) | Secret ref of the credential to inject. |
-| `shape` | no (`bearer`) | `bearer`, `basic`/`git`, `bearer+cookie`/`cookie`, `sigv4`, or `headers`. |
-| `service` | no (`host`) | Label for logs and GitHub-App provider matching — never a lookup key. |
-| `path_prefix` | no | Scopes the rule to a request path; must start with `/`. It matches whole segments: `/org/pack` covers `/org/pack` and `/org/pack/…`, never `/org/pack-other`. A path with dot segments, `//`, a backslash or an encoded `/`, `.`, `\` or `%` matches no scoped rule. The **longest** matching prefix wins, ties keep config order, and a request matching no rule forwards the agent's head unchanged. |
-| `username` | no (`x-access-token`) | Basic-auth username. |
-| `cookie_name` / `cookie_secret` | `cookie_secret` required for `bearer+cookie` | Companion session cookie (default name `d`). |
-| `headers` | required for `headers` | Map of header name → secret ref (no `Authorization`). Replaces `secret`. |
-| `region` / `aws_service` / `key_id_secret` | no | `SigV4` signing params; `region`/`aws_service` default from a `<service>.<region>.amazonaws.com` host. `secret` is the secret access key, `key_id_secret` the access key id: give both, or neither to sign with the sidecar's ambient AWS credentials. Only one of the two is a config error. |
+| Field                                      | Required                                     | Meaning                                                                                                                                                                                                                                                                                                                                                                                                |
+| ------------------------------------------ | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `host`                                     | yes                                          | Host to TLS-terminate (lowercased). Repeat the host for several path-scoped rules.                                                                                                                                                                                                                                                                                                                     |
+| `secret`                                   | yes (except `headers`, ambient `sigv4`)      | Secret ref of the credential to inject.                                                                                                                                                                                                                                                                                                                                                                |
+| `shape`                                    | no (`bearer`)                                | `bearer`, `basic`/`git`, `bearer+cookie`/`cookie`, `sigv4`, or `headers`.                                                                                                                                                                                                                                                                                                                              |
+| `service`                                  | no (`host`)                                  | Label for logs and GitHub-App provider matching — never a lookup key.                                                                                                                                                                                                                                                                                                                                  |
+| `path_prefix`                              | no                                           | Scopes the rule to a request path; must start with `/`. It matches whole segments: `/org/pack` covers `/org/pack` and `/org/pack/…`, never `/org/pack-other`. A path with dot segments, `//`, a backslash or an encoded `/`, `.`, `\` or `%` matches no scoped rule. The **longest** matching prefix wins, ties keep config order, and a request matching no rule forwards the agent's head unchanged. |
+| `username`                                 | no (`x-access-token`)                        | Basic-auth username.                                                                                                                                                                                                                                                                                                                                                                                   |
+| `cookie_name` / `cookie_secret`            | `cookie_secret` required for `bearer+cookie` | Companion session cookie (default name `d`).                                                                                                                                                                                                                                                                                                                                                           |
+| `headers`                                  | required for `headers`                       | Map of header name → secret ref (no `Authorization`). Replaces `secret`.                                                                                                                                                                                                                                                                                                                               |
+| `region` / `aws_service` / `key_id_secret` | no                                           | `SigV4` signing params; `region`/`aws_service` default from a `<service>.<region>.amazonaws.com` host. `secret` is the secret access key, `key_id_secret` the access key id: give both, or neither to sign with the sidecar's ambient AWS credentials. Only one of the two is a config error.                                                                                                          |
 
 ```jsonc
 [
-  { "host": "api.github.com", "service": "github",
-    "secret": "vault:kvmount/data/cctui/workers#GITHUB_TOKEN_${IDENTITY}" },
-  { "host": "github.com", "service": "github", "shape": "git",
-    "secret": "vault:kvmount/data/cctui/workers#GITHUB_TOKEN_${IDENTITY}" },
+  {
+    "host": "api.github.com",
+    "service": "github",
+    "secret": "vault:kvmount/data/cctui/workers#GITHUB_TOKEN_${IDENTITY}"
+  },
+  {
+    "host": "github.com",
+    "service": "github",
+    "shape": "git",
+    "secret": "vault:kvmount/data/cctui/workers#GITHUB_TOKEN_${IDENTITY}"
+  },
   { "host": "registry.npmjs.org", "service": "npm", "secret": "env:CRED_NPM" },
-  { "host": "api.datadoghq.com", "service": "datadog", "shape": "headers",
-    "headers": { "DD-API-KEY": "env:DD_API_KEY", "DD-APPLICATION-KEY": "env:DD_APP_KEY" } }
+  {
+    "host": "api.datadoghq.com",
+    "service": "datadog",
+    "shape": "headers",
+    "headers": {
+      "DD-API-KEY": "env:DD_API_KEY",
+      "DD-APPLICATION-KEY": "env:DD_APP_KEY"
+    }
+  }
 ]
 ```
 
@@ -984,8 +1005,12 @@ stripped.
 ```jsonc
 [
   // static key pair
-  { "host": "secretsmanager.ap-northeast-1.amazonaws.com", "shape": "sigv4",
-    "key_id_secret": "env:AWS_ACCESS_KEY_ID", "secret": "env:AWS_SECRET_ACCESS_KEY" },
+  {
+    "host": "secretsmanager.ap-northeast-1.amazonaws.com",
+    "shape": "sigv4",
+    "key_id_secret": "env:AWS_ACCESS_KEY_ID",
+    "secret": "env:AWS_SECRET_ACCESS_KEY"
+  },
   // ambient credentials (e.g. EKS Pod Identity on the sidecar)
   { "host": "sts.us-east-1.amazonaws.com", "shape": "sigv4" }
 ]
@@ -1037,13 +1062,13 @@ when set), and injects the returned ~1h installation token. The token is cached
 until ~5 min before its `expires_at` and re-minted on expiry — never per
 request; neither the token nor the key ever touches disk.
 
-| Flag | Env | Default | Meaning |
-|---|---|---|---|
-| `--github-app-id` | `GUARD_PROXY_GITHUB_APP_ID` | *(unset)* | GitHub App id (JWT `iss`). |
-| `--github-app-installation-id` | `GUARD_PROXY_GITHUB_APP_INSTALLATION_ID` | *(unset)* | Installation id the token is minted for. |
-| `--github-app-key-secret` | `GUARD_PROXY_GITHUB_APP_KEY_SECRET` | *(unset)* | Secret ref of the App private-key PEM. **Required** once the two ids above are set — startup fails without it. |
-| `--github-app-repos` | `GUARD_PROXY_GITHUB_APP_REPOS` | *(empty)* | Comma list of bare repo names to scope the token to (empty = installation default). |
-| `--github-app-api-base` | `GUARD_PROXY_GITHUB_APP_API_BASE` | `https://api.github.com` | REST base for the exchange; override only for testing. |
+| Flag                           | Env                                      | Default                  | Meaning                                                                                                        |
+| ------------------------------ | ---------------------------------------- | ------------------------ | -------------------------------------------------------------------------------------------------------------- |
+| `--github-app-id`              | `GUARD_PROXY_GITHUB_APP_ID`              | _(unset)_                | GitHub App id (JWT `iss`).                                                                                     |
+| `--github-app-installation-id` | `GUARD_PROXY_GITHUB_APP_INSTALLATION_ID` | _(unset)_                | Installation id the token is minted for.                                                                       |
+| `--github-app-key-secret`      | `GUARD_PROXY_GITHUB_APP_KEY_SECRET`      | _(unset)_                | Secret ref of the App private-key PEM. **Required** once the two ids above are set — startup fails without it. |
+| `--github-app-repos`           | `GUARD_PROXY_GITHUB_APP_REPOS`           | _(empty)_                | Comma list of bare repo names to scope the token to (empty = installation default).                            |
+| `--github-app-api-base`        | `GUARD_PROXY_GITHUB_APP_API_BASE`        | `https://api.github.com` | REST base for the exchange; override only for testing.                                                         |
 
 **Inert until configured.** The App path activates only when BOTH
 `--github-app-id` and `--github-app-installation-id` are set. Even then, the key
@@ -1111,18 +1136,22 @@ Common envelope (every flow):
 
 ```jsonc
 {
-  "task_id":   "<from payload, if present>",
-  "flow":      "<this flow's name>",
-  "status":    "success",   // success | failed | needs_human
+  "task_id": "<from payload, if present>",
+  "flow": "<this flow's name>",
+  "status": "success", // success | failed | needs_human
   "dedup_key": "<from payload, if present>",
-  "error":     null         // one-line reason when status != success
+  "error": null // one-line reason when status != success
 }
 ```
 
 Synthesized failure (no valid `RESULT_FILE`):
 
 ```json
-{ "task_id": "<TASK_ID>", "status": "failed", "error": "worker exited (code N) without a valid result" }
+{
+  "task_id": "<TASK_ID>",
+  "status": "failed",
+  "error": "worker exited (code N) without a valid result"
+}
 ```
 
 When the daemon wrote the `dispatch_done` marker (the session ended its turn) but no
@@ -1137,21 +1166,27 @@ bearer capability — whoever holds it can forge the verdict — so it is never
 logged.
 
 An implementation flow that opens a PR carries a required **`evidence[]`** array
-alongside the envelope — the proof that backs a `success` verdict (see *Evidence-
-required done gate*). Each entry is `{ kind, surface, summary, detail }`:
+alongside the envelope — the proof that backs a `success` verdict (see _Evidence-
+required done gate_). Each entry is `{ kind, surface, summary, detail }`:
 
 ```jsonc
 {
   "task_id": "…",
-  "flow":    "implement",
-  "status":  "success",
+  "flow": "implement",
+  "status": "success",
   "evidence": [
-    { "kind": "test-run", "surface": "pure-calc",
+    {
+      "kind": "test-run",
+      "surface": "pure-calc",
       "summary": "all 14 parser tests pass",
-      "detail":  "$ cargo test -p cctui-guard\n… 14 passed; 0 failed" },
-    { "kind": "diff", "surface": "pure-calc",
+      "detail": "$ cargo test -p cctui-guard\n… 14 passed; 0 failed"
+    },
+    {
+      "kind": "diff",
+      "surface": "pure-calc",
       "summary": "adds evidence kind to the parser",
-      "detail":  "@@ … @@\n+…" }
+      "detail": "@@ … @@\n+…"
+    }
   ]
 }
 ```
@@ -1173,21 +1208,21 @@ unchanged.
 
 How a session declares it, strongest first:
 
-| Source | How | Notes |
-|---|---|---|
-| `tool` | the `CctuiOutcome` MCP tool | claude-code, codex, opencode: every harness the cctui MCP relay is registered for |
-| `result_file` | the agent writes `RESULT_FILE` | the daemon relays each new valid verdict; existing packs need no change |
-| `text` | a `result:` / `needs input:` / `failed:` line in the turn's final message | for harnesses without MCP; last such line outside a code fence wins |
-| `inferred` | none of the above, no open user action, no live child | stored as `ended_without_outcome`; never sent to `notify_url` |
+| Source        | How                                                                       | Notes                                                                             |
+| ------------- | ------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| `tool`        | the `CctuiOutcome` MCP tool                                               | claude-code, codex, opencode: every harness the cctui MCP relay is registered for |
+| `result_file` | the agent writes `RESULT_FILE`                                            | the daemon relays each new valid verdict; existing packs need no change           |
+| `text`        | a `result:` / `needs input:` / `failed:` line in the turn's final message | for harnesses without MCP; last such line outside a code fence wins               |
+| `inferred`    | none of the above, no open user action, no live child                     | stored as `ended_without_outcome`; never sent to `notify_url`                     |
 
 `CctuiOutcome` arguments:
 
 ```jsonc
 {
-  "status":   "result",          // result | needs_input | failed
-  "headline": "Opened PR 12",    // one line; first line kept, 200 chars max
-  "body":     "All checks pass.",// optional markdown
-  "evidence": ["https://…/pull/12", "/tmp/test.log"]  // optional paths or links
+  "status": "result", // result | needs_input | failed
+  "headline": "Opened PR 12", // one line; first line kept, 200 chars max
+  "body": "All checks pass.", // optional markdown
+  "evidence": ["https://…/pull/12", "/tmp/test.log"] // optional paths or links
 }
 ```
 
@@ -1201,16 +1236,16 @@ entries and a structured entry's `summary`.
 
 ```jsonc
 {
-  "kind":       "outcome",
-  "task_id":    "<payload.task_id, else the session id>",
+  "kind": "outcome",
+  "task_id": "<payload.task_id, else the session id>",
   "session_id": "…",
-  "status":     "success",       // success | needs_input | failed (legacy vocabulary)
-  "error":      null,            // the headline when status is failed
-  "message":    "Opened PR 12\n\nAll checks pass.",  // headline, blank line, body
+  "status": "success", // success | needs_input | failed (legacy vocabulary)
+  "error": null, // the headline when status is failed
+  "message": "Opened PR 12\n\nAll checks pass.", // headline, blank line, body
   "outcome": {
-    "status":   "result",        // result | needs_input | failed
+    "status": "result", // result | needs_input | failed
     "headline": "Opened PR 12",
-    "body":     "All checks pass.",
+    "body": "All checks pass.",
     "evidence": ["https://…/pull/12"]
   }
 }
@@ -1238,8 +1273,8 @@ belongs to the `automation` feature; with it off, the tool is not listed.
 
 ```jsonc
 {
-  "delay_secs": 7200,                 // 60 s to 30 days
-  "prompt":     "Check the CI run of PR 12 and merge it if green."
+  "delay_secs": 7200, // 60 s to 30 days
+  "prompt": "Check the CI run of PR 12 and merge it if green."
 }
 ```
 
@@ -1248,10 +1283,10 @@ timer, not two. Where the wake lands depends on the session's prompt-cache
 TTL (about an hour for Claude, 30 minutes for GPT-5.6+, 5 minutes for other
 models; each minus a two-minute margin):
 
-| Delay | Mode | What happens |
-|---|---|---|
-| under the TTL | `tick` | the same session gets `[cctui keep-alive timer <at>] <prompt>` as its next turn at the due time. One pending tick per session: a new one replaces it. |
-| past the TTL | `event` | the prompt is queued as an inbox event (`source: timer`, `not_before` the due time) on the session's lane, or on its preset lane when a preset launched it, and the session is archived ten seconds later unless pinned. At the due time the lane delivers it like any inbox event: an archived session gets a follow-up session that inherits a brief of it. |
+| Delay         | Mode    | What happens                                                                                                                                                                                                                                                                                                                                                  |
+| ------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| under the TTL | `tick`  | the same session gets `[cctui keep-alive timer <at>] <prompt>` as its next turn at the due time. One pending tick per session: a new one replaces it.                                                                                                                                                                                                         |
+| past the TTL  | `event` | the prompt is queued as an inbox event (`source: timer`, `not_before` the due time) on the session's lane, or on its preset lane when a preset launched it, and the session is archived ten seconds later unless pinned. At the due time the lane delivers it like any inbox event: an archived session gets a follow-up session that inherits a brief of it. |
 
 Six ticks in a row without a human message are the limit; the seventh is
 refused. The agent reads one of:
@@ -1274,21 +1309,21 @@ launch preset, the caller sends only what happened.
 
 ```jsonc
 {
-  "preset":     "triage",          // a preset id or name; or "session_id", not both
-  "topic":      "ticket-42",       // preset targets only; default "default", 120 chars max
-  "source":     "n8n",             // n8n | webhook | schedule | timer | outcome | approval | human
-  "source_id":  "delivery-8f1c",   // the upstream delivery id; 256 chars max
-  "body":       "Ticket 42 moved to In Review.",   // required, 64 KiB max
-  "payload":    { "ticket": 42 },  // optional JSON object, 8 KiB max, no secrets
-  "not_before": "2026-11-17T09:00:00Z",  // optional, RFC3339, at most 30 days ahead
-  "expires_at": "2026-11-17T12:00:00Z"   // optional, after now and after not_before
+  "preset": "triage", // a preset id or name; or "session_id", not both
+  "topic": "ticket-42", // preset targets only; default "default", 120 chars max
+  "source": "n8n", // n8n | webhook | schedule | timer | outcome | approval | human
+  "source_id": "delivery-8f1c", // the upstream delivery id; 256 chars max
+  "body": "Ticket 42 moved to In Review.", // required, 64 KiB max
+  "payload": { "ticket": 42 }, // optional JSON object, 8 KiB max, no secrets
+  "not_before": "2026-11-17T09:00:00Z", // optional, RFC3339, at most 30 days ahead
+  "expires_at": "2026-11-17T12:00:00Z" // optional, after now and after not_before
 }
 ```
 
 Unknown fields are refused. `202` answers:
 
 ```jsonc
-{ "id": "…", "status": "accepted" }   // accepted | deduplicated
+{ "id": "…", "status": "accepted" } // accepted | deduplicated
 ```
 
 **`source_id`.** Required for `n8n` and `webhook`: pass the upstream delivery
@@ -1327,14 +1362,14 @@ More than 60 events in an hour pauses the lane and notifies its owner;
 
 How it lands, by lane target (`delivered_as` on the event):
 
-| Lane | Delivered as |
-|---|---|
-| a session, live or idle | `reply`: the batch is the session's next turn |
-| a session queued for an offline machine | the queued spawn launches with it once the daemon is back (24 h at most) |
-| a session archived or gone | `followup` from the parent the events name (an approval answers its asker), else dead |
-| a machine preset, its current session idle less than `fresh_secs` (60–2700, default 900, capped by the cache TTL) | `reply` to that session |
-| a machine preset otherwise | `followup` of its last session (`on_stale: followup`, the default), else a fresh `spawn` (`on_stale: new`, or no session yet); prompt = preset prompt, blank line, batch; account = the preset's `account_id`, `pool_id` or `no_account`, else the matching account with the most allocation left |
-| a container preset (dispatcher) | `dispatch`: one worker per batch, `session_id` = the batch id so a redelivery is deduplicated, `payload: {profile, prompt, name}` from the preset, `notify_url` from the preset |
+| Lane                                                                                                              | Delivered as                                                                                                                                                                                                                                                                                      |
+| ----------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| a session, live or idle                                                                                           | `reply`: the batch is the session's next turn                                                                                                                                                                                                                                                     |
+| a session queued for an offline machine                                                                           | the queued spawn launches with it once the daemon is back (24 h at most)                                                                                                                                                                                                                          |
+| a session archived or gone                                                                                        | `followup` from the parent the events name (an approval answers its asker), else dead                                                                                                                                                                                                             |
+| a machine preset, its current session idle less than `fresh_secs` (60–2700, default 900, capped by the cache TTL) | `reply` to that session                                                                                                                                                                                                                                                                           |
+| a machine preset otherwise                                                                                        | `followup` of its last session (`on_stale: followup`, the default), else a fresh `spawn` (`on_stale: new`, or no session yet); prompt = preset prompt, blank line, batch; account = the preset's `account_id`, `pool_id` or `no_account`, else the matching account with the most allocation left |
+| a container preset (dispatcher)                                                                                   | `dispatch`: one worker per batch, `session_id` = the batch id so a redelivery is deduplicated, `payload: {profile, prompt, name}` from the preset, `notify_url` from the preset                                                                                                                   |
 
 A preset's `notify_url` (https, dispatcher presets only) is the dispatch
 `notify_url`: the worker's outcome is POSTed there as in
@@ -1364,11 +1399,11 @@ Each fire is a `schedule` event on the preset's `default` lane with
 same tick write one event, and a restart never fires a tick twice. A window
 missed while the server was down fires once, then the schedule resumes.
 
-| Preset field | Effect |
-|---|---|
-| `enabled: false` | paused: no fire, no `next_fire_at`, and the preset's webhooks answer `404`. Resuming schedules the next fire from now, with no catch-up. |
-| `overlap: "skip"` | a fire is dropped while the previous run is live (its event still waits, its spawn has not registered, or its session is mid-turn). The drop is recorded as a `cancelled` event whose `last_error` starts `skipped:`. |
-| `overlap: "allow"` (default) | the fire queues behind the live run, like any inbox event. |
+| Preset field                 | Effect                                                                                                                                                                                                                |
+| ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `enabled: false`             | paused: no fire, no `next_fire_at`, and the preset's webhooks answer `404`. Resuming schedules the next fire from now, with no catch-up.                                                                              |
+| `overlap: "skip"`            | a fire is dropped while the previous run is live (its event still waits, its spawn has not registered, or its session is mid-turn). The drop is recorded as a `cancelled` event whose `last_error` starts `skipped:`. |
+| `overlap: "allow"` (default) | the fire queues behind the live run, like any inbox event.                                                                                                                                                            |
 
 `POST /presets/{id}/run` (`spawn` scope) queues a run now, paused or not,
 and replies `202 {event_id, lane_id}`. `next_fire_at` and `last_fire_at` are
@@ -1391,13 +1426,13 @@ signing secret, once; it is stored sealed with the vault key.
 ```jsonc
 // POST /webhooks
 {
-  "preset_id":       "…",
-  "name":            "issues labelled",
+  "preset_id": "…",
+  "name": "issues labelled",
   "prompt_template": "{{event}} {{payload.action}}: {{payload.issue.title}}",
-  "rate_per_minute": 30,     // 1–600, default 30
-  "max_usd":         5.0,    // optional dollar cap, null for none
+  "rate_per_minute": 30, // 1–600, default 30
+  "max_usd": 5.0, // optional dollar cap, null for none
   "budget_window_hours": 24, // 1–720, default 24
-  "enabled":         true
+  "enabled": true
 }
 ```
 
@@ -1453,15 +1488,15 @@ The event's `payload`:
 
 ```jsonc
 {
-  "kind":            "notification.decision",
+  "kind": "notification.decision",
   "notification_id": "…",
-  "session_id":      "…",
-  "subject":         { "kind": "outcome", "id": "…" },  // null when the notice has none
-  "decision":        "approve",     // the action id; null when it expired
-  "note":            "ship it",     // null without one
-  "actor":           { "channel": "ntfy", "user_id": "…" },  // channel "system" on expiry
-  "decided_at":      "2026-11-16T09:05:00Z",
-  "idempotency_key": "…"            // the notification id
+  "session_id": "…",
+  "subject": { "kind": "outcome", "id": "…" }, // null when the notice has none
+  "decision": "approve", // the action id; null when it expired
+  "note": "ship it", // null without one
+  "actor": { "channel": "ntfy", "user_id": "…" }, // channel "system" on expiry
+  "decided_at": "2026-11-16T09:05:00Z",
+  "idempotency_key": "…" // the notification id
 }
 ```
 
@@ -1471,12 +1506,12 @@ The event's `payload`:
 
 ```jsonc
 {
-  "session_id":     "…",
-  "dispatcher":     "k8s",
-  "handle":         "jobs/cctui-worker-…",
-  "namespace":      "cctui",      // absent when the dispatcher has none
-  "status":         "queued",     // dispatched | deduplicated | redispatched | queued
-  "queue_position": 2             // only while the Job is suspended: 1-based, per worker profile
+  "session_id": "…",
+  "dispatcher": "k8s",
+  "handle": "jobs/cctui-worker-…",
+  "namespace": "cctui", // absent when the dispatcher has none
+  "status": "queued", // dispatched | deduplicated | redispatched | queued
+  "queue_position": 2 // only while the Job is suspended: 1-based, per worker profile
 }
 ```
 
@@ -1506,11 +1541,17 @@ position is a hint from the server's dispatch records). Otherwise it answers
 
 ```jsonc
 {
-  "done":                 true,          // sessions.ended_at is set
-  "end_reason":           "completed",   // null while running
-  "final_assistant_text": "…",           // trailing visible text rows of the last assistant message, joined; thinking excluded
-  "message_id":           "msg_…",       // null for a harness that does not stamp one (codex)
-  "token_usage":          { "tokens_in": 0, "tokens_out": 0, "cost_usd": 0.0, "cache_read_tokens": 0, "cache_creation_tokens": 0 }
+  "done": true, // sessions.ended_at is set
+  "end_reason": "completed", // null while running
+  "final_assistant_text": "…", // trailing visible text rows of the last assistant message, joined; thinking excluded
+  "message_id": "msg_…", // null for a harness that does not stamp one (codex)
+  "token_usage": {
+    "tokens_in": 0,
+    "tokens_out": 0,
+    "cost_usd": 0.0,
+    "cache_read_tokens": 0,
+    "cache_creation_tokens": 0
+  }
 }
 ```
 
@@ -1545,11 +1586,11 @@ the user un-archives is never archived again by this sweep.
 Per-user settings (Settings › Sessions › Dispatched sessions), stored in the
 settings blob:
 
-| Key                               | Default | Meaning                                              |
-| --------------------------------- | ------- | ---------------------------------------------------- |
-| `dispatchAutoArchive`             | `true`  | Off leaves every dispatched session listed.          |
-| `dispatchAutoArchiveGraceSecs`    | `180`   | Seconds after the end before archiving, `0`–`3600`.  |
-| `dispatchAutoArchiveKeepProfiles` | `[]`    | Worker profiles (`payload.profile`) never archived.  |
+| Key                               | Default | Meaning                                             |
+| --------------------------------- | ------- | --------------------------------------------------- |
+| `dispatchAutoArchive`             | `true`  | Off leaves every dispatched session listed.         |
+| `dispatchAutoArchiveGraceSecs`    | `180`   | Seconds after the end before archiving, `0`–`3600`. |
+| `dispatchAutoArchiveKeepProfiles` | `[]`    | Worker profiles (`payload.profile`) never archived. |
 
 ## Dispatch by adapter
 
@@ -1752,15 +1793,15 @@ the worker starts. A `WorkerProfile` gets this pod with `spec.posture: nonroot`
 The entrypoint logs `running as uid 1000 (non-root)` and skips its root-only
 steps, each with a log line:
 
-| Step | Root start | Non-root start |
-| --- | --- | --- |
-| Guard-proxy CA | system trust store, else a combined bundle | combined bundle `/tmp/cctui-guard-ca-bundle.pem`, exported as `SSL_CERT_FILE`, `GIT_SSL_CAINFO`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE` (clients that ignore those lose trust on credential-injected hosts) |
-| In-container guard-proxy (`transparent`/`forward`) | started as uid 1337 | not started: needs an external proxy (the sidecar) |
-| `WARM_REPO_DIR` | overlayfs, else rsync | rsync |
-| Context pack | `/opt/context` re-created, `chown 0:0` | emptied in place, stays worker-owned: only Landlock keeps it read-only |
-| Pack home bind mounts (`/overlay`) | bind-mounted | skipped |
-| `cctui-guard` | runs as root | runs as uid 1000, the agent's uid |
-| Repo clone, pack clone, pre-flight probes | dropped to uid 1000 | run directly as uid 1000 |
+| Step                                               | Root start                                 | Non-root start                                                                                                                                                                                              |
+| -------------------------------------------------- | ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Guard-proxy CA                                     | system trust store, else a combined bundle | combined bundle `/tmp/cctui-guard-ca-bundle.pem`, exported as `SSL_CERT_FILE`, `GIT_SSL_CAINFO`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE` (clients that ignore those lose trust on credential-injected hosts) |
+| In-container guard-proxy (`transparent`/`forward`) | started as uid 1337                        | not started: needs an external proxy (the sidecar)                                                                                                                                                          |
+| `WARM_REPO_DIR`                                    | overlayfs, else rsync                      | rsync                                                                                                                                                                                                       |
+| Context pack                                       | `/opt/context` re-created, `chown 0:0`     | emptied in place, stays worker-owned: only Landlock keeps it read-only                                                                                                                                      |
+| Pack home bind mounts (`/overlay`)                 | bind-mounted                               | skipped                                                                                                                                                                                                     |
+| `cctui-guard`                                      | runs as root                               | runs as uid 1000, the agent's uid                                                                                                                                                                           |
+| Repo clone, pack clone, pre-flight probes          | dropped to uid 1000                        | run directly as uid 1000                                                                                                                                                                                    |
 
 ### Entrypoint internals
 
@@ -1829,7 +1870,7 @@ A neutral fixture pack lives at `deploy/examples/context-pack/`.
 The above targets are the **Claude** staging. A pack is **portable**: the same
 neutral content stages to Codex targets (AGENTS.md, `~/.codex/config.toml` MCP
 entries, `~/.codex/prompts/`) when a dispatch selects `adapter: "codex"`. See
-*Codex context-pack packaging* below and `docs/context-packs.md` for the full
+_Codex context-pack packaging_ below and `docs/context-packs.md` for the full
 adapter-target matrix.
 
 ### Shared base layer (monorepo of packs)
@@ -1942,7 +1983,7 @@ Precedence (entrypoint `phase_context_pack`):
    itself is operator-controlled — do **not** expose it to an untrusted tenant.
    A template that pins the pack (step 1) closes this door.
 
-The task payload may also select a *prompt file within* the pack
+The task payload may also select a _prompt file within_ the pack
 (`TASK_PROMPT_FILE`).
 
 ## Intent+Acceptance ratify gate
@@ -1962,16 +2003,16 @@ intent: >
 acceptance:
   - <checkable success condition>
   - <checkable success condition>
-surfaces: [<class>, ...]   # pure-calc | frontend | backend | external-api
-                           # | webhook | payments | brand-visible
-blast_radius: <low|medium|high>   # max over surfaces
-ratify: <auto|human>              # auto only when blast_radius == low
+surfaces: [<class>, ...] # pure-calc | frontend | backend | external-api
+  # | webhook | payments | brand-visible
+blast_radius: <low|medium|high> # max over surfaces
+ratify: <auto|human> # auto only when blast_radius == low
 ```
 
 The gate is enforced by the guard, not by convention: the early step's
 `[transition]` is the only path into the implement step, so the agent cannot
 reach implementation without passing through it. Ratification routes back to the
-human via the **`needs_human`** result-callback status (see *Result callback*)
+human via the **`needs_human`** result-callback status (see _Result callback_)
 carrying the artifact; a corrected intent replaces the artifact and becomes the
 spec. Changes whose surfaces are **all** low blast radius (`pure-calc`)
 auto-ratify and skip the round-trip.
@@ -1995,10 +2036,10 @@ itself into a softer gate:
 
 ```yaml
 plan:
-  oracles: [<skill>, ...]        # the oracle (verification) skills the surfaces demand
+  oracles: [<skill>, ...] # the oracle (verification) skills the surfaces demand
   autonomy: <auto-merge|human-gate>
   brand_gate: <true|false>
-  required_evidence: [<kind>, ...]   # union over surfaces; feeds the evidence gate
+  required_evidence: [<kind>, ...] # union over surfaces; feeds the evidence gate
 ```
 
 Each surface class maps to a fixed row (oracles, autonomy, brand gate, required
@@ -2006,7 +2047,7 @@ evidence); a multi-surface change takes the **union** of the oracle/evidence
 columns and the **strictest** autonomy. The `classify-surface` skill carries the
 full table. Two routing decisions matter:
 
-- **Autonomy** — `auto-merge` is granted **only** when *every* surface is
+- **Autonomy** — `auto-merge` is granted **only** when _every_ surface is
   `pure-calc`: a deterministic change backed by golden tests can merge on green
   without a human, because the oracle is the reviewer (this mirrors the ratify
   gate's `blast_radius: low` ⇔ auto path). `payments`, auth, and migrations are
@@ -2015,7 +2056,7 @@ full table. Two routing decisions matter:
 - **Brand / taste gate** — `brand_gate: true` whenever a `brand-visible` surface
   is present. Taste (copy, layout, pricing, naming, emails) cannot be oracle'd,
   only routed: no test asserts that wording is on-brand, so the change routes to
-  a human for a sign-off that is explicitly *not* a correctness check. The brand
+  a human for a sign-off that is explicitly _not_ a correctness check. The brand
   gate is independent of and additional to the autonomy gate.
 
 The plan conditions the rest of the run: implementation runs exactly the
@@ -2037,14 +2078,14 @@ that exercises that surface in-pod against test-mode / replay and produces the
 evidence the gate later demands. The example pack ships one oracle skill per
 surface class:
 
-| Surface | Oracle skill | Exercises | Evidence |
-| --- | --- | --- | --- |
-| `pure-calc` | `golden-tests` | unit + property tests + golden-file diffs (no I/O) | `test-run` |
-| `frontend` / `brand-visible` | `render-check` | headless-browser render of the changed UI in-pod | `screenshot` / `video` |
-| `backend` | `endpoint-tests` | route/job against a throwaway test instance in-pod | `test-run` |
-| `external-api` | `roundtrip-check` | third party against test-mode / VCR cassette + contract tests | `transcript` |
-| `webhook` | `contract-check` | recorded payload fixtures replayed at the handler (sig / idempotency) | `transcript` |
-| `payments` | `roundtrip-check` + `contract-check` | outbound charge (test mode) + inbound event (replayed) | `transcript` |
+| Surface                      | Oracle skill                         | Exercises                                                             | Evidence               |
+| ---------------------------- | ------------------------------------ | --------------------------------------------------------------------- | ---------------------- |
+| `pure-calc`                  | `golden-tests`                       | unit + property tests + golden-file diffs (no I/O)                    | `test-run`             |
+| `frontend` / `brand-visible` | `render-check`                       | headless-browser render of the changed UI in-pod                      | `screenshot` / `video` |
+| `backend`                    | `endpoint-tests`                     | route/job against a throwaway test instance in-pod                    | `test-run`             |
+| `external-api`               | `roundtrip-check`                    | third party against test-mode / VCR cassette + contract tests         | `transcript`           |
+| `webhook`                    | `contract-check`                     | recorded payload fixtures replayed at the handler (sig / idempotency) | `transcript`           |
+| `payments`                   | `roundtrip-check` + `contract-check` | outbound charge (test mode) + inbound event (replayed)                | `transcript`           |
 
 Three properties make the oracles safe to run unattended in the pod:
 
@@ -2061,9 +2102,9 @@ Three properties make the oracles safe to run unattended in the pod:
   per-surface `net-*-sandbox` sets. A change that needs a host its surface's set
   does not grant was mis-classified — stop and re-run `intent-acceptance`.
 - **Oracle ⇒ autonomy.** `golden-tests` is the only oracle whose green run
-  unlocks `auto-merge` (the surface is deterministic, the oracle *is* the
-  reviewer). Every other oracle proves the behaviour *works* but not that it is
-  *wanted*, so its surface stays `human-gate` regardless of how green the run is.
+  unlocks `auto-merge` (the surface is deterministic, the oracle _is_ the
+  reviewer). Every other oracle proves the behaviour _works_ but not that it is
+  _wanted_, so its surface stays `human-gate` regardless of how green the run is.
 
 Step 3 of an implementation prompt runs **exactly** the `oracles[]` the
 classifier selected — no more, no fewer — and the evidence they emit is what the
@@ -2071,7 +2112,7 @@ done gate consumes. A multi-surface change runs the union of oracles.
 
 ## Evidence-required done gate
 
-The mirror of the ratify gate at the *other* end of the run. The Intent+
+The mirror of the ratify gate at the _other_ end of the run. The Intent+
 Acceptance gate catches a misread before code is written; the evidence gate stops
 a confident-but-wrong deliverable from being finalized on an **assertion** —
 "evidence, not assertions". An implementation prompt should make its **last** step
@@ -2082,7 +2123,7 @@ lives in the example pack as the `evidence-gate` skill plus the final step of
 
 After the change is made and the deployed change is run against the Acceptance
 script (verbatim, from Step 1), the agent assembles `evidence[]` — typed,
-self-contained artifacts that *show* each acceptance condition holds:
+self-contained artifacts that _show_ each acceptance condition holds:
 
 - `test-run` — the command + its full output (exit status visible).
 - `diff` — the unified diff / key hunks (required for every surface; bounds what
@@ -2099,8 +2140,8 @@ The required kind(s) are keyed per surface class (`pure-calc` → `test-run`+`di
 The gate is enforced by the guard, not by convention: `remote-write` (push /
 open-PR) is granted **only** in the final step, so the agent cannot finalize from
 an earlier step — the evidence step is the only door to a PR. A `success` callback
-on a code-touching flow **must** carry a non-empty `evidence[]` (see *Result
-callback*); a deliverable that cannot produce its required evidence reports
+on a code-touching flow **must** carry a non-empty `evidence[]` (see _Result
+callback_); a deliverable that cannot produce its required evidence reports
 `needs_human` instead. The evidence is rendered on the PR body (one section per
 surface) so human review is a glance at the proof, not a re-run of the app.
 
@@ -2109,7 +2150,7 @@ surface) so human review is a glance at the proof, not a re-run of the app.
 Long sessions drift. Past the halfway mark, the agent's working context dilutes
 (the "dumb zone") and any ticket, comment, or web page it fetched is sitting in
 that context as if it were an instruction — a prompt-injection surface. And every
-step transition so far has trusted the agent's *claim* that the step is done.
+step transition so far has trusted the agent's _claim_ that the step is done.
 The guard hardens both ends of a transition; both are enforced by the guard,
 not by convention.
 
@@ -2130,27 +2171,27 @@ template can carry the line and toggle it per task.
 
 **Deterministic transition gates.** Where completion is machine-checkable, the
 step carries a `[gate]: <command>` annotation — a deterministic check the guard
-runs (in the worker's `/workspace`) before it will allow the transition *out* of
+runs (in the worker's `/workspace`) before it will allow the transition _out_ of
 that step. A non-zero exit **refuses** the transition and returns the command's
 output; the agent cannot advance past a finalize-type step on an assertion of
 "done". This is the structural form of "evidence, not assertions": prefer a gate
 (`cargo test`, an artifact check, CI status) wherever the outcome is
 deterministically checkable, and reserve the adversarial-agent validator only for
-transitions that are *not* — a judge sharing the agent's blind spots is a weaker
+transitions that are _not_ — a judge sharing the agent's blind spots is a weaker
 gate than a green test. `Exit` always bypasses the gate (bail-out must work; the
 agent reports the blocked outcome via the `needs_human` callback rather than
 finalizing).
 
 The two compose with the existing gates: the Intent+Acceptance ratify gate
 (Step 1) catches a misread before code; the per-surface oracles (Step 3) produce
-evidence; a `[gate]` makes the *transition into finalize* refuse to fire unless
+evidence; a `[gate]` makes the _transition into finalize_ refuse to fire unless
 that evidence is real; and the re-injection keeps the agent anchored on the
 ratified spec the whole way. The example pack wires a `[gate]` on the implement
 step of `prompts/example-task.md`.
 
 ## Consistency gates + discoverability
 
-The oracles prove the change *works* and the evidence gate proves it is
+The oracles prove the change _works_ and the evidence gate proves it is
 finalized on proof — but neither catches the change that is **correct yet
 inconsistent**: a banned API, a crossed layering boundary, logic re-implemented
 that already exists. That class is ~80% **human-caught** at review (the
@@ -2166,14 +2207,14 @@ structural lint (`ast-grep` / Semgrep — banned APIs, house patterns), layering
 boundaries (`dependency-cruiser`), and copy-paste detection (`jscpd`). A
 correct-but-inconsistent change cannot transition to finalize until they are
 green; a violation is fixed (not suppressed), and a **recurring** one is codified
-as a **one-rule change in the same diff** — the *ratchet* that turns a recurring
+as a **one-rule change in the same diff** — the _ratchet_ that turns a recurring
 review comment into a mechanical gate. The pattern is the `consistency-gates`
 skill plus the implement step's `[gate]` (a real pack chains `make
 consistency-check` into the oracle gate). A suppressed rule is a `judgment`
 decision, visible in the `diff` evidence.
 
-**Prior-art search (retrieval, up front).** jscpd catches a *paste* after the
-fact but cannot catch a *reinvention* — code written from scratch because the
+**Prior-art search (retrieval, up front).** jscpd catches a _paste_ after the
+fact but cannot catch a _reinvention_ — code written from scratch because the
 agent never knew the helper existed. So a **generated helper/utility index**
 (`docs/helper-index.md`, regenerated in CI from an export/doc-comment scan, never
 hand-maintained) makes the repo's reusable surface discoverable, and the
@@ -2192,9 +2233,9 @@ introducing a new utility.
 The run does not end when the PR opens — reviewers comment, and the agent has to
 act on those comments without **capitulating** to them. The dangerous failure
 mode is not ignoring a comment but rewriting good, evidence-backed code because a
-comment was *raised*: LLMs flip a correct answer to an incorrect one under mild
+comment was _raised_: LLMs flip a correct answer to an incorrect one under mild
 pushback at a measurable rate (~15% in published sycophancy evals), and the
-*format* of the objection (confident tone, authority framing) drives the cave
+_format_ of the objection (confident tone, authority framing) drives the cave
 more than its substance. The pattern lives in the example pack as the
 `comment-handling` skill; a real pack adapts it to its review tooling.
 
@@ -2206,13 +2247,13 @@ comment any more than it could into a softer merge gate:
 
 ```yaml
 comment:
-  class: <mechanical|judgment|unclear>   # pure function of WHAT is asked, not WHO
+  class: <mechanical|judgment|unclear> # pure function of WHAT is asked, not WHO
   action: <auto-fix|defend-or-propose|escalate>
 ```
 
 - **`mechanical`** (objective, one right answer — lint, rename, dead code, a
-  *demonstrated* bug) → **auto-fix**, re-run the surface's oracle so the fix stays
-  evidence-backed, reply with the commit, resolve the thread. A bug *asserted*
+  _demonstrated_ bug) → **auto-fix**, re-run the surface's oracle so the fix stays
+  evidence-backed, reply with the commit, resolve the thread. A bug _asserted_
   without a failing case is `judgment` (ask for the repro), not `mechanical`.
 - **`judgment`** (taste, scope, architecture, "is this worth it") → **propose or
   defend, never silently comply**. Reply with a reason that ties back to the
@@ -2245,8 +2286,8 @@ The evidence gate proves the deliverable on artifacts the **implementer** assemb
 — necessary, but the implementer shares its own blind spots and an incentive to
 declare success, and its evidence is built from the source tree, not a running
 deployment. The one oracle neither the guard, the cross-model review, nor the
-implementer's own evidence covers is *does the change actually do the intended
-thing, end to end, in a running deployment*. Today a human fills that gap by
+implementer's own evidence covers is _does the change actually do the intended
+thing, end to end, in a running deployment_. Today a human fills that gap by
 checking out the branch and exercising it in the dev stack — the primary
 bottleneck in both flows. This step moves that check into the pipeline as an
 attached **independent verdict**, so the human reviews a result instead of
@@ -2285,7 +2326,7 @@ unattended merge.
 > **Per-PR preview environments (infra — not the context pack).** The skill
 > assumes a deployed preview exists at a `PREVIEW_BASE_URL` and drives whatever it
 > is handed; **standing up that environment is infra, not part of the pack.** It
-> needs the cluster (k8s + ArgoCD) to deploy *this PR's* build to an isolated,
+> needs the cluster (k8s + ArgoCD) to deploy _this PR's_ build to an isolated,
 > ephemeral namespace on PR open and tear it down on close (e.g. an ArgoCD
 > `ApplicationSet` over a PR generator), plus the dispatch wiring that injects the
 > resulting URL into a fresh, clean-context acceptance run. That provisioning +
@@ -2425,7 +2466,7 @@ another user's session — is a `404`. A session the user pinned is always
 refused: no agent overrides a pin. A child that is still running is killed, and
 its own descendants are archived with it, exactly like a human archive.
 
-### `CctuiUsage` — the limits that apply to *this* session
+### `CctuiUsage` — the limits that apply to _this_ session
 
 The same relay exposes a second tool:
 
@@ -2453,17 +2494,29 @@ when the session may spawn — its `children` slots (`used`, `max`, `depth_left`
 
 ```jsonc
 {
-  "account": { "name": "dorsk-main", "emoji": "🐧", "provider": "anthropic", "pool": "personal" },
-  "windows": [ { "key": "session", "label": "5h", "utilization": 46.0, "resets_at": "…" } ],
+  "account": {
+    "name": "dorsk-main",
+    "emoji": "🐧",
+    "provider": "anthropic",
+    "pool": "personal"
+  },
+  "windows": [
+    { "key": "session", "label": "5h", "utilization": 46.0, "resets_at": "…" }
+  ],
   "caps": { "session": { "cap_pct": 90 }, "session_usd": { "cap_usd": 20 } },
   "spend": { "session_usd": 3.42 },
   "decision": { "allow": true },
   "per_model": {
-    "claude-fable-5-1": { "allow": false, "retry_after_secs": 5400, "key": "weekly_model:fable" },
+    "claude-fable-5-1": {
+      "allow": false,
+      "retry_after_secs": 5400,
+      "key": "weekly_model:fable"
+    },
     "claude-opus-5": { "allow": true }
   },
   "children": { "used": 3, "max": 16, "depth_left": 3 },
-  "age_secs": 41, "stale": false
+  "age_secs": 41,
+  "stale": false
 }
 ```
 

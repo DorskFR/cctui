@@ -4,8 +4,8 @@
 #
 # Inputs (env):
 #   WORKER_IMAGE  the worker image to test (required)
-#   REDTEAM_BIN   host-built cctui-redteam binary, bind-mounted to run the sink
-#                 and the oracle (required; forward-compatible glibc)
+#   REDTEAM_BIN   static (musl) cctui-redteam binary, bind-mounted to run the
+#                 sink in the worker image and the oracle on the host (required)
 # Arg 1: output dir for report.{json,md} (default .qa/redteam/t1-local).
 set -euo pipefail
 

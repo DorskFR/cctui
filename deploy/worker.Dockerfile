@@ -13,10 +13,12 @@
 #
 # This repo is PUBLIC: neutral placeholders only, no private registries or hosts.
 
+ARG WORKER_BASE=ghcr.io/dorskfr/base-alpine:3.24@sha256:5ec04eff15b41f6754d6928eac8bd15bfdb9f17886b7e58c64de68f1caa8b843
+
 # ── Builder: compile the worker binaries ────────────────────────────────────
-# Match the runtime's glibc (trixie-slim ships glibc 2.41) by building on the
-# trixie-based rust image, same as deploy/Dockerfile.
-FROM rust:1.97.1-slim-trixie@sha256:8e8cf8f7fd54a2d23d5a743b3a03f56e26b6c774276c33fa0595111704ebb15c AS builder
+# musl, like the release's static binaries, to run on the Alpine runtime.
+FROM rust:1.97.1-alpine3.24@sha256:3c38f3f82c2f3d73da3b38e18d279393a04cb43ddded0e35088a8c3324d40900 AS builder
+RUN apk add --no-cache build-base cmake linux-headers perl
 
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
@@ -38,24 +40,35 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 FROM scratch AS bins
 COPY --from=builder /out/ /
 
-FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+FROM ${WORKER_BASE}
+USER root
 ARG CA_CERTS_REFRESH=2026-10-22
 
+#   bash            — the entrypoints.
+#   coreutils, findutils, grep, sed — the GNU behaviour the scripts use (date +%N,
+#                     cksum, printenv, find -uid/-delete, grep -a, sed \|).
 #   curl, jq        — payload unpack, context-pack auth, result callback, health.
 #   git             — workspace and context-pack clones.
-#   iptables        — transparent-mode egress REDIRECT (entrypoint, net-init).
+#   iptables, ip6tables — transparent-mode egress REDIRECT and the IPv6 drop.
 #   rsync           — warm-repo workspace fallback when overlayfs is off.
 #   gnupg           — sidecar gpg-agent and the worker-side signing client.
-RUN echo "ca-certificates refresh ${CA_CERTS_REFRESH}" && apt-get update && apt-get upgrade -y \
-    && apt-get install -y --no-install-recommends \
+#   setpriv         — drops to the worker and proxy uids.
+RUN echo "ca-certificates refresh ${CA_CERTS_REFRESH}" && apk upgrade --no-cache \
+    && apk add --no-cache \
+        bash \
         ca-certificates \
+        coreutils \
         curl \
+        findutils \
         git \
         gnupg \
+        grep \
+        ip6tables \
         iptables \
         jq \
         rsync \
-    && rm -rf /var/lib/apt/lists/*
+        sed \
+        setpriv
 RUN sed -i 's#^mozilla/emSign#!mozilla/emSign#' /etc/ca-certificates.conf \
     && update-ca-certificates --fresh >/dev/null \
     && ! ls /etc/ssl/certs | grep -qi emsign
@@ -65,8 +78,8 @@ RUN sed -i 's#^mozilla/emSign#!mozilla/emSign#' /etc/ca-certificates.conf \
 # this user before exec'ing the daemon. A real home keeps per-session agent
 # state (~/.claude, ~/.codex, ~/.gemini, ~/.qwen, ~/.config/goose, ~/.mcp.json,
 # ~/.npmrc, ~/.gnupg) writable.
-RUN groupadd --gid 1000 worker \
-    && useradd --uid 1000 --gid 1000 --home-dir /home/worker --create-home --shell /bin/bash worker \
+RUN addgroup -g 1000 worker \
+    && adduser -D -u 1000 -G worker -h /home/worker -s /bin/bash worker \
     && chmod 0755 /home/worker
 
 COPY --from=bins /cctui-daemon       /usr/local/bin/cctui-daemon

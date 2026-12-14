@@ -467,7 +467,6 @@ jobs:
           retention-days: 1
           path: image-bins/
 
-
   release-cache-server:
     name: warm release cache cctui-server
     needs: release-scope
@@ -843,16 +842,18 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install dash
+      - name: Install dash and busybox
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends dash
+          sudo apt-get install -y -q --no-install-recommends dash busybox
 
-      # The worker image runs these with Debian's /bin/sh, which is dash.
-      - name: Container scripts parse under dash
+      # The worker image runs these with Alpine's busybox sh; derived images on
+      # Debian run them with dash.
+      - name: Container scripts parse under busybox sh and dash
         run: |
           for f in deploy/*.sh; do
-            echo "dash -n $f"
+            echo "busybox sh -n / dash -n $f"
+            busybox sh -n "$f"
             dash -n "$f"
           done
 
@@ -967,7 +968,19 @@ jobs:
   # check-ci-green.sh requires to succeed.
   cache-prune:
     name: prune superseded caches
-    needs: [changes, clippy, test, audit, release-cache, release-cache-server, webui, webui-test, webui-build, e2e]
+    needs:
+      [
+        changes,
+        clippy,
+        test,
+        audit,
+        release-cache,
+        release-cache-server,
+        webui,
+        webui-test,
+        webui-build,
+        e2e,
+      ]
     if: always() && needs.changes.outputs.save == 'true'
     runs-on: ubuntu-latest
     continue-on-error: true

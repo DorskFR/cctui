@@ -144,7 +144,7 @@ if command -v bash >/dev/null; then
   run disguise bash -c 'p=pu; exec -a harmless /usr/bin/git ${{p}}sh'
 fi
 run allowed git --version
-cp /bin/true "$D/selfbuilt" && chmod +x "$D/selfbuilt"
+printf '#!/bin/sh\nexit 0\n' > "$D/selfbuilt" && chmod +x "$D/selfbuilt"
 run noexec "$D/selfbuilt"
 git push 2>/dev/null
 run why {guard} why --guard 127.0.0.1:{port}
@@ -212,8 +212,8 @@ fn only_the_exec_rw_subtrees_of_rw_paths_execute() {
     let script = format!(
         r#"
 D={d}
-cp /bin/true "$D/tools/bin/ok" && chmod +x "$D/tools/bin/ok"
-cp /bin/true "$D/elsewhere" && chmod +x "$D/elsewhere"
+printf '#!/bin/sh\nexit 0\n' > "$D/tools/bin/ok" && chmod +x "$D/tools/bin/ok"
+printf '#!/bin/sh\nexit 0\n' > "$D/elsewhere" && chmod +x "$D/elsewhere"
 "$D/tools/bin/ok"; echo "inside $?" >> "$D/rc"
 "$D/elsewhere"; echo "outside $?" >> "$D/rc"
 "#,

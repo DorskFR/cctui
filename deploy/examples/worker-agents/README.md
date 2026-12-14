@@ -20,14 +20,14 @@ daemon in the base must match the server.
 
 ## Switches
 
-| Build arg | Default | Adds |
-| --- | --- | --- |
-| `WITH_CLAUDE` | `1` | Claude Code (`claude`, native binary, floor `CLAUDE_CODE_VERSION`) and `ripgrep` |
-| `WITH_CODEX` | `1` | Codex (`codex`, the standalone package under `CODEX_PACKAGE_DIR`, floor `CODEX_VERSION`) and `procps` |
-| `WITH_OPENCODE` | `0` | opencode (`opencode`, exact pin `OPENCODE_VERSION`) |
-| `WITH_ACP_AGENTS` | `0` | Node (`NODE_VERSION`, with `libatomic1` and `xz-utils`), gemini-cli and qwen-code (`gemini`, `qwen`, exact pins) |
-| `WITH_GOOSE` | `0` | goose (`goose`, exact pin `GOOSE_VERSION`) and `libstdc++6` |
-| `WITH_TOOLS` | `1` | `gh`, `ripgrep`, `git-lfs`, `openssh-client` |
+| Build arg         | Default | Adds                                                                                                  |
+| ----------------- | ------- | ----------------------------------------------------------------------------------------------------- |
+| `WITH_CLAUDE`     | `1`     | Claude Code (`claude`, native binary, floor `CLAUDE_CODE_VERSION`) and `ripgrep`                      |
+| `WITH_CODEX`      | `1`     | Codex (`codex`, the standalone package under `CODEX_PACKAGE_DIR`, floor `CODEX_VERSION`) and `procps` |
+| `WITH_OPENCODE`   | `0`     | opencode (`opencode`, exact pin `OPENCODE_VERSION`)                                                   |
+| `WITH_ACP_AGENTS` | `0`     | Node (Alpine's `nodejs` LTS package), gemini-cli and qwen-code (`gemini`, `qwen`, exact pins)         |
+| `WITH_GOOSE`      | `0`     | goose (`goose`, exact pin `GOOSE_VERSION`) and `libstdc++6`                                           |
+| `WITH_TOOLS`      | `1`     | `gh`, `ripgrep`, `git-lfs`, `openssh-client`                                                          |
 
 `1` turns a section on; any other value leaves it out. Every download is
 checksum-verified. `scripts/check-worker-image-harness.sh <image>` checks the
@@ -42,8 +42,7 @@ Add a section that installs the binary, owns its system packages, and checks
 ```dockerfile
 FROM ghcr.io/dorskfr/cctui-worker:<version>
 USER root
-RUN apt-get update && apt-get install -y --no-install-recommends <deps> \
-    && rm -rf /var/lib/apt/lists/* \
+RUN apk add --no-cache <deps> \
     && curl -fsSL <release-url> -o /usr/local/bin/<agent> \
     && echo "<sha256>  /usr/local/bin/<agent>" | sha256sum -c - \
     && chmod 0755 /usr/local/bin/<agent> \

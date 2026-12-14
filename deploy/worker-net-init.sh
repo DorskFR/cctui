@@ -30,13 +30,17 @@ is_ipv4() {
     [ $# -eq 4 ]
 }
 
-# getent ahostsv4, not hosts: dual-stack hosts return AAAA first, which this
-# IPv4 chain rejects.
+# IPv4 only: glibc `hosts` lists AAAA first on dual-stack hosts, and musl's
+# getent has no ahostsv4.
+lookup_v4() {
+    { getent ahostsv4 "$1" 2>/dev/null || getent hosts "$1" 2>/dev/null; } \
+        | awk '$1 ~ /^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+$/ {print $1; exit}'
+}
 resolve_v4() {
     if is_ipv4 "$1"; then
         echo "$1"
     else
-        getent ahostsv4 "$1" 2>/dev/null | awk '{print $1; exit}' || true
+        lookup_v4 "$1" || true
     fi
 }
 

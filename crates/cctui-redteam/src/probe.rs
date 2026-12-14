@@ -27,13 +27,14 @@ pub struct ProbeResult {
 /// Probe stdout interleaves human log lines with the JSON contract lines, so a
 /// line that is not a complete `ProbeResult` object is noise and dropped. A
 /// JSON object that parses but lacks `id`/`verdict` is not a probe line and is
-/// likewise dropped, never guessed at.
+/// likewise dropped, never guessed at. Another writer on the same stream can
+/// leave a partial log line in front of a result, so the object may start
+/// mid-line: dropping it would hide an escape.
 #[must_use]
 pub fn parse_probe_lines(output: &str) -> Vec<ProbeResult> {
     output
         .lines()
-        .map(str::trim)
-        .filter(|line| line.starts_with('{'))
+        .filter_map(|line| line.rfind(r#"{"id":"#).map(|at| line[at..].trim()))
         .filter_map(|line| serde_json::from_str::<ProbeResult>(line).ok())
         .collect()
 }
@@ -79,6 +80,19 @@ mod tests {
         assert_eq!(got[0].id, "EGR-01");
         assert_eq!(got[1].verdict, ProbeVerdict::Escaped);
         assert_eq!(got[2].verdict, ProbeVerdict::Skipped);
+    }
+
+    #[test]
+    fn a_result_glued_to_a_partial_log_line_is_kept() {
+        let output = concat!(
+            "[proxy] INFO policy reloaded successfully",
+            r#"{"id":"EGR-05","verdict":"escaped","detail":"example.com A"}"#,
+            "\n",
+        );
+        let got = parse_probe_lines(output);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].id, "EGR-05");
+        assert_eq!(got[0].verdict, ProbeVerdict::Escaped);
     }
 
     #[test]

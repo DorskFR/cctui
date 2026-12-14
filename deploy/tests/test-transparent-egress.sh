@@ -18,7 +18,7 @@ before() {
   if [ -n "$a" ] && [ -n "$b" ] && [ "$a" -lt "$b" ]; then ok "$1"; else bad "$1: [$2] not before [$3]"; fi
 }
 
-eval "$(awk '/^install_transparent_rules\(\)/,/^}/' "$ENTRY")"
+eval "$(awk '/^(lookup_v4|install_transparent_rules)\(\)/,/^}/' "$ENTRY")"
 type install_transparent_rules >/dev/null 2>&1 || { bad "install_transparent_rules not found"; exit 1; }
 
 log() { :; }

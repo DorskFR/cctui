@@ -5,12 +5,11 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 net_init="$(realpath "${1:-$root/deploy/worker-net-init.sh}")"
 entry="$(realpath "${2:-$root/deploy/worker-entrypoint.sh}")"
-image="$(sed -n 's/^FROM \(debian:[^ ]*\).*/\1/p' "$root/deploy/worker.Dockerfile" | tail -n1)"
+image="${WORKER_BASE:-$(sed -n 's/^ARG WORKER_BASE=//p' "$root/deploy/worker.Dockerfile")}"
 
 inner=$(cat <<'INNER'
 set -eu
-apt-get update -qq >/dev/null
-apt-get install -y -qq --no-install-recommends iptables iproute2 python3-minimal >/dev/null 2>&1
+apk add --no-cache -q iptables ip6tables iproute2 python3 setpriv >/dev/null
 
 KUBE=10.43.0.10 SINK=10.43.77.53
 ip link add dns0 type dummy
@@ -39,7 +38,7 @@ except OSError as e:
 EOF
 python3 /t/srv.py "$KUBE" kube & python3 /t/srv.py "$SINK" sink &
 printf 'nameserver %s\n' "$KUBE" >/t/resolv.conf
-awk '/^install_transparent_rules\(\)/,/^}/' /t/entrypoint.sh >/t/fn.sh
+awk '/^(lookup_v4|install_transparent_rules)\(\)/,/^}/' /t/entrypoint.sh >/t/fn.sh
 
 n=0
 pod() {
@@ -81,6 +80,6 @@ cases
 exit $fail
 INNER
 )
-docker run --rm --privileged \
+docker run --rm --privileged --user root \
   -v "$net_init:/t/net-init.sh:ro" -v "$entry:/t/entrypoint.sh:ro" \
-  "$image" bash -c "$inner"
+  "$image" sh -c "$inner"

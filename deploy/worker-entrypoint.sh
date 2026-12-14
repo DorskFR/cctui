@@ -590,6 +590,13 @@ phase_repo_registries() {
 # DNS goes to WORKER_DNS_RESOLVER (IPv4 or name, fatal when unresolvable) when
 # set, else to cctui-worker-dns under WORKER_DNS_RESOLVER_REQUIRED=1 (fatal
 # too), else to the first IPv4 nameserver as is. $1: the resolv.conf to read.
+# IPv4 only: glibc `hosts` lists AAAA first on dual-stack hosts, and musl's
+# getent has no ahostsv4.
+lookup_v4() {
+    { getent ahostsv4 "$1" 2>/dev/null || getent hosts "$1" 2>/dev/null; } \
+        | awk '$1 ~ /^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+$/ {print $1; exit}'
+}
+
 install_transparent_rules() {
     _dns=$(awk '/^nameserver/ && $2 ~ /^[0-9.]+$/ {print $2; exit}' "$1" 2>/dev/null || true)
     _want=${WORKER_DNS_RESOLVER:-}
@@ -600,8 +607,7 @@ install_transparent_rules() {
     _rdns=$_dns
     if [ -n "$_dns" ] && [ -n "$_want" ]; then
         case "$_want" in
-            *[!0-9.]*) _rdns=$(getent ahostsv4 "$_want" 2>/dev/null \
-                | awk '{print $1; exit}' || true) ;;
+            *[!0-9.]*) _rdns=$(lookup_v4 "$_want" || true) ;;
             *) _rdns=$_want ;;
         esac
         if [ -z "$_rdns" ]; then
@@ -629,7 +635,7 @@ install_transparent_rules() {
     fi
 
     # Operator-plane direct exemptions: comma-separated host[:port], resolved
-    # to IPv4 (getent ahostsv4: dual-stack hosts return AAAA first) and
+    # to IPv4 (lookup_v4) and
     # RETURNed; an entry without a port exempts every port.
     if [ -n "${WORKER_NET_EXEMPT:-}" ]; then
         _OLDIFS=$IFS; IFS=,
@@ -645,7 +651,7 @@ install_transparent_rules() {
                 *[!0-9]* | 0*) _port=bad ;;
                 *) [ "$_port" -le 65535 ] || _port=bad ;;
             esac
-            _ip=$(getent ahostsv4 "$_h" 2>/dev/null | awk '{print $1; exit}' || true)
+            _ip=$(lookup_v4 "$_h" || true)
             if [ "$_port" = bad ]; then
                 log "WARNING: WORKER_NET_EXEMPT entry $_e has no valid port; not exempted"
             elif [ -n "$_ip" ]; then
