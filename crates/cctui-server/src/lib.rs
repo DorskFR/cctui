@@ -453,7 +453,8 @@ async fn start_background_tasks(state: &AppState) {
     });
     spawn_supervised("index_backfill", REAPER_PERIOD, {
         let pool = state.pool.clone();
-        move || index_backfill::task(pool.clone())
+        let search = state.config.features.contains(Feature::TranscriptSearch);
+        move || index_backfill::task(pool.clone(), search)
     });
 
     // Off the startup path: every replica sweeps, and the scan is IO over a
