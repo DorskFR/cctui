@@ -215,6 +215,11 @@ fn started_meta(entry: &ThreadEntry) -> SessionMeta {
     });
     if entry.source.as_deref().is_some_and(|s| s.starts_with("subAgent")) {
         extra["subagent"] = json!(true);
+    } else if parent_local_id.is_none()
+        && let crate::dispatch_codex::ExecThread::Of(session) =
+            crate::dispatch_codex::exec_thread(&entry.id)
+    {
+        extra["dispatch_session"] = json!(session);
     }
     SessionMeta { working_dir: entry.cwd.clone(), parent_local_id, extra }
 }
@@ -365,6 +370,12 @@ impl ThreadListInventory {
                 continue;
             }
             if is_orphan_subagent(&entry) {
+                continue;
+            }
+            if entry.parent_id.is_none()
+                && crate::dispatch_codex::exec_thread(&entry.id)
+                    == crate::dispatch_codex::ExecThread::Pending
+            {
                 continue;
             }
             let prev = self.seen.lock().await.get(&entry.id).cloned();
@@ -1091,6 +1102,26 @@ mod tests {
         assert_eq!(meta.extra["source"], "codex-thread-list:exec");
         assert_eq!(meta.parent_local_id, None);
         assert!(meta.extra["observed_at"].is_null());
+    }
+
+    #[test]
+    fn started_meta_names_the_dispatch_of_its_exec_thread() {
+        let exec = "019f832c-6301-7053-8000-0000000000d2";
+        crate::dispatch_codex::register_dispatch_thread(exec, "DISPATCH-SESS-2");
+        let entry = ThreadEntry {
+            id: exec.into(),
+            parent_id: None,
+            originator: None,
+            updated_at: None,
+            preview: None,
+            name: None,
+            cwd: None,
+            source: Some("exec".into()),
+            status: None,
+        };
+        let meta = started_meta(&entry);
+        assert_eq!(meta.parent_local_id, None);
+        assert_eq!(meta.extra["dispatch_session"], json!("DISPATCH-SESS-2"));
     }
 
     #[test]

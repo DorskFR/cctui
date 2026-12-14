@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 use anyhow::Context;
@@ -26,6 +27,23 @@ fn normalize_thread_id(raw: &str) -> String {
     raw.trim().to_ascii_lowercase()
 }
 
+static EXEC_THREAD_PENDING: AtomicBool = AtomicBool::new(false);
+
+struct PendingExecThread;
+
+impl PendingExecThread {
+    fn start() -> Self {
+        EXEC_THREAD_PENDING.store(true, Ordering::Release);
+        Self
+    }
+}
+
+impl Drop for PendingExecThread {
+    fn drop(&mut self) {
+        EXEC_THREAD_PENDING.store(false, Ordering::Release);
+    }
+}
+
 pub fn register_dispatch_thread(rollout_id: &str, session_id: &str) {
     let key = normalize_thread_id(rollout_id);
     if key.is_empty() || session_id.is_empty() {
@@ -33,6 +51,25 @@ pub fn register_dispatch_thread(rollout_id: &str, session_id: &str) {
     }
     if let Ok(mut map) = DISPATCH_THREADS.lock() {
         map.insert(key, session_id.to_owned());
+    }
+    EXEC_THREAD_PENDING.store(false, Ordering::Release);
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ExecThread {
+    Of(String),
+    Pending,
+    Unrelated,
+}
+
+/// A top-level thread seen while `codex exec` has not printed its id yet may
+/// be that dispatch's own thread, so adapters retry it on their next pass.
+#[must_use]
+pub fn exec_thread(thread_id: &str) -> ExecThread {
+    match dispatch_session_for(thread_id) {
+        Some(session) => ExecThread::Of(session),
+        None if EXEC_THREAD_PENDING.load(Ordering::Acquire) => ExecThread::Pending,
+        None => ExecThread::Unrelated,
     }
 }
 
@@ -319,6 +356,8 @@ impl CodexDispatch {
     async fn run_inner(&self, mut cmd: tokio::process::Command) -> anyhow::Result<CodexOutcome> {
         use tokio::io::{AsyncBufReadExt, BufReader};
 
+        let session_id = std::env::var("SESSION_ID").ok().filter(|s| !s.is_empty());
+        let _pending = session_id.is_some().then(PendingExecThread::start);
         cmd.kill_on_drop(true);
         let mut child = cmd.spawn().context("spawning codex exec")?;
         if let (Some(relay), Some(pid)) = (&self.agent_mcp, child.id()) {
@@ -326,7 +365,6 @@ impl CodexDispatch {
         }
         let stdout = child.stdout.take().context("codex exec stdout missing")?;
         let stderr_task = child.stderr.take().map(|pipe| tokio::spawn(drain_stderr_tail(pipe)));
-        let session_id = std::env::var("SESSION_ID").ok().filter(|s| !s.is_empty());
 
         let work = async {
             let mut lines = BufReader::new(stdout).lines();
@@ -990,6 +1028,15 @@ mod tests {
             Some("SESSION-REG-1")
         );
         assert_eq!(dispatch_session_for("no-such-thread"), None);
+    }
+
+    #[test]
+    fn a_registered_exec_thread_resolves_to_its_dispatch() {
+        register_dispatch_thread("019F832C-6301-7053-8000-0000000000A1", "DISPATCH-X");
+        assert_eq!(
+            exec_thread("019f832c-6301-7053-8000-0000000000a1"),
+            ExecThread::Of("DISPATCH-X".into())
+        );
     }
 
     #[test]
