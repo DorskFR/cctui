@@ -34,7 +34,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.34.1"
+version = "0.36.0-beta.1"
 edition = "2024"
 license = "MIT"
 authors = ["DorskFR"]
@@ -93,7 +93,7 @@ zstd = "0.14"
 regex = "1"
 clap = { version = "4", features = ["derive", "env"] }
 axum = { version = "0.8", features = ["ws", "multipart"] }
-jsonwebtoken = { version = "11", default-features = false, features = ["use_pem", "aws_lc_rs"] }
+jsonwebtoken = { version = "12", default-features = false, features = ["use_pem", "aws_lc_rs"] }
 thiserror = "2"
 tempfile = "3"
 dirs = "7"

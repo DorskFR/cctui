@@ -109,10 +109,16 @@ function openCodeProcessRow(oc: OpenCodeDiagnose, generatedAtMs: number): Diagno
 	return {
 		block: 'process',
 		label: m.diagnose_opencode_serve(),
-		status: !oc.live ? 'error' : oc.version_matches === false ? 'warn' : 'ok',
+		status: oc.live ? 'ok' : 'error',
 		short: oc.live ? pid : m.diagnose_short_down(),
-		detail: [oc.server_url, stderr].filter(Boolean).join('\n') || undefined
+		detail: [openCodeServer(oc), oc.server_url, stderr].filter(Boolean).join('\n') || undefined
 	};
+}
+
+function openCodeServer(oc: OpenCodeDiagnose): string | undefined {
+	const generation = oc.api_generation ? `${oc.api_generation} API` : undefined;
+	const parts = [oc.server_version, generation].filter(Boolean);
+	return parts.length ? `opencode ${parts.join(' · ')}` : undefined;
 }
 
 function codexProcessRow(cx: CodexDiagnose, generatedAtMs: number): DiagnoseRow {

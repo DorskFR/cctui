@@ -1,18 +1,14 @@
 //! Typed client for the `opencode serve` HTTP API: the transport both API
 //! generations share, and the v1 endpoints.
 //!
-//! Hand-rolled against the server's `OpenAPI` document (`GET /doc`, opencode
-//! 1.19.3). Response types tolerate unknown fields so a schema-growing release
-//! still deserializes.
+//! Hand-rolled against the server's `OpenAPI` document (`GET /doc`). Response
+//! types tolerate unknown fields so a schema-growing release still deserializes.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use super::backend::Generation;
 use crate::adapters::traffic_rings::{TRANSPORT_HTTP, TrafficRings};
-
-/// v1 version the worker image bakes and the adapter is written against.
-pub const OPENCODE_PINNED_VERSION: &str = "1.19.3";
 
 /// Basic-auth username `opencode serve` expects when `OPENCODE_SERVER_PASSWORD`
 /// is set (overridable upstream via `OPENCODE_SERVER_USERNAME`).
@@ -591,6 +587,6 @@ mod tests {
     fn health_round_trips() {
         let h: Health = serde_json::from_str(r#"{"healthy":true,"version":"1.19.3"}"#).unwrap();
         assert!(h.healthy);
-        assert_eq!(h.version, OPENCODE_PINNED_VERSION);
+        assert_eq!(h.version, "1.19.3");
     }
 }
