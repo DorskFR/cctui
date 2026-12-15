@@ -1103,8 +1103,8 @@ fn diagnose_panel_lists_the_silence_reasons() {
 
 fn codex_section() -> cctui_proto::diagnose::CodexDiagnose {
     cctui_proto::diagnose::CodexDiagnose {
-        codex_version: Some("0.153.4".to_owned()),
-        min_version: "0.153.4".to_owned(),
+        codex_version: Some("0.177.4".to_owned()),
+        min_version: "0.151.0".to_owned(),
         version_supported: Some(true),
         transport: "stdio".to_owned(),
         app_server_pid: Some(4242),

@@ -12,7 +12,7 @@ export type CodexDiagnose = {
  */
 codex_version?: string | null, 
 /**
- * `CODEX_MIN_VERSION`, also what the worker image installs.
+ * The oldest codex whose stable protocol has `thread/turns/list`.
  */
 min_version: string, 
 /**

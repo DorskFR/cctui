@@ -153,7 +153,7 @@ describe('diagnoseRows: dead daemon', () => {
 
 	it('appends the codex stderr tail when the report has one', () => {
 		const cx = {
-			min_version: '0.1.0',
+			min_version: '0.151.0',
 			transport: 'stdio',
 			live: false,
 			registered: true,
@@ -198,14 +198,44 @@ describe('diagnoseRows: other failures', () => {
 	});
 });
 
+describe('diagnoseRows: codex', () => {
+	const codex = (over: Partial<CodexDiagnose> = {}): CodexDiagnose =>
+		({
+			codex_version: '0.177.4',
+			min_version: '0.151.0',
+			version_supported: true,
+			transport: 'stdio',
+			app_server_pid: 4242,
+			live: true,
+			registered: true,
+			turn_status: 'idle',
+			pending_rpc_count: 0,
+			pending_rpc_methods: [],
+			...over
+		}) as unknown as CodexDiagnose;
+	const processStatus = (cx: CodexDiagnose) =>
+		block(diagnoseRows(session(), report({ daemon: daemon({ codex: cx }) }), NOW), 'process').status;
+
+	it('keeps a codex at or above the protocol minimum green', () => {
+		expect(processStatus(codex())).toBe('ok');
+	});
+
+	it('flags a codex below the protocol minimum orange', () => {
+		expect(processStatus(codex({ codex_version: '0.150.0', version_supported: false }))).toBe('warn');
+	});
+
+	it('does not flag a codex whose version was not discovered', () => {
+		expect(processStatus(codex({ codex_version: null, version_supported: null }))).toBe('ok');
+	});
+});
+
 describe('diagnoseRows: opencode', () => {
 	function oc(over: Partial<OpenCodeDiagnose> = {}): OpenCodeDiagnose {
 		return {
 			server_url: 'http://127.0.0.1:41234',
 			server_pid: 4242,
-			pinned_version: '1.19.0',
-			server_version: '1.19.0',
-			version_matches: true,
+			server_version: '2.5.1',
+			api_generation: 'v2',
 			live: true,
 			owned_sessions: ['ses_1'],
 			turn_status: 'working',
@@ -259,6 +289,16 @@ describe('diagnoseRows: opencode', () => {
 			'transport'
 		);
 		expect(`${t.short}\n${t.rows[0].detail ?? ''}`).toContain('GET /event');
+	});
+
+	it('names the detected server version and generation, and any version stays green', () => {
+		const p = block(rowsFor(), 'process');
+		expect(p.rows.some((r) => r.detail?.includes('opencode 2.5.1 · v2 API'))).toBe(true);
+		for (const server_version of ['1.19.3', '2.0.27', '3.0.0-beta.1']) {
+			expect(block(rowsFor({ server_version }), 'process').status).toBe('ok');
+		}
+		const undetected = block(rowsFor({ server_version: null, api_generation: null }), 'process');
+		expect(undetected.rows.some((r) => r.detail?.includes('opencode '))).toBe(false);
 	});
 
 	it('appends the serve stderr tail to the process row', () => {
