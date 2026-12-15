@@ -225,7 +225,7 @@ struct Api {
 
 impl Api {
     fn new(cfg: Config) -> anyhow::Result<Self> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        cctui_tls::install_crypto_provider();
         let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build()?;
         Ok(Self { http, cfg })
     }

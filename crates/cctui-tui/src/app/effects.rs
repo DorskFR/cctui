@@ -1238,7 +1238,7 @@ mod tests {
     }
 
     fn effects_against(base: &str) -> (Effects, tokio::sync::mpsc::Receiver<Action>) {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        cctui_tls::install_crypto_provider();
         // A request budget far longer than the test, so the read really does hang
         // rather than being rescued by its own timeout.
         let client = std::sync::Arc::new(cctui_client::Client::with_timeouts(

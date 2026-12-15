@@ -118,7 +118,7 @@ const QUIT_FLUSH: std::time::Duration = std::time::Duration::from_millis(1500);
 #[tokio::main]
 async fn main() -> Result<()> {
     use clap::Parser;
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    cctui_tls::install_crypto_provider();
     let cli = Cli::parse();
     let filter = cli.filter;
     match cli.command {

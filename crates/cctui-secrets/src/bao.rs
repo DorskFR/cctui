@@ -140,7 +140,7 @@ mod tests {
     }
 
     fn vault_engines(addr: String, token_path: PathBuf) -> Engines {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        cctui_tls::install_crypto_provider();
         let client = VaultClient::new(addr, "cctui-worker".to_owned(), token_path).unwrap();
         Engines::new().with_vault(Some(client))
     }

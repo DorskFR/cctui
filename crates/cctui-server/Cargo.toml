@@ -52,7 +52,6 @@ regex.workspace = true
 async-trait.workspace = true
 reqwest.workspace = true
 lettre.workspace = true
-rustls.workspace = true
 ring = "0.17"
 aws-lc-rs = "1.18.1"
 toml.workspace = true
@@ -60,6 +59,7 @@ log = "0.4.33"
 tokio-tungstenite.workspace = true
 
 [dev-dependencies]
+cctui-tls.workspace = true
 cctui-server-accounts = { workspace = true, features = ["test-support"] }
 cctui-server-dispatch = { workspace = true, features = ["test-support"] }
 cctui-server-extras = { workspace = true, features = ["test-support"] }

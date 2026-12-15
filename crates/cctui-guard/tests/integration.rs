@@ -91,7 +91,7 @@ async fn check(client: &reqwest::Client, base: &str, tool: &str, input: Value) -
 #[tokio::test]
 async fn allow_transition_deny_flow() {
     let (base, dir) = spawn().await;
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    cctui_tls::install_crypto_provider();
     let client = reqwest::Client::new();
     let policy_file = dir.path().join("guard-proxy").join("policy.json");
 
@@ -471,7 +471,7 @@ async fn llmjudge_runs_after_gate_with_clean_context() {
 #[tokio::test]
 async fn check_renders_the_requested_dialect() {
     let (base, _dir) = spawn().await;
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    cctui_tls::install_crypto_provider();
     let client = reqwest::Client::new();
 
     let post = |url: String, header: Option<&'static str>, body: Vec<u8>| {
@@ -566,7 +566,7 @@ async fn check_renders_the_requested_dialect() {
 #[tokio::test]
 async fn malformed_check_body_fails_closed_in_the_requested_dialect() {
     let (base, _dir) = spawn().await;
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    cctui_tls::install_crypto_provider();
     let client = reqwest::Client::new();
 
     let post = |url: String| {

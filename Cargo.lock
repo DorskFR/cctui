@@ -722,10 +722,10 @@ version = "0.36.0-beta.1"
 dependencies = [
  "anyhow",
  "cctui-proto",
+ "cctui-tls",
  "chrono",
  "clap",
  "reqwest",
- "rustls",
  "serde",
  "serde_json",
  "tokio",
@@ -739,11 +739,11 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
+ "cctui-tls",
  "chrono",
  "hex",
  "hmac 0.12.1",
  "reqwest",
- "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -758,10 +758,10 @@ version = "0.36.0-beta.1"
 dependencies = [
  "async-trait",
  "cctui-proto",
+ "cctui-tls",
  "chrono",
  "futures-util",
  "reqwest",
- "rustls",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -808,6 +808,7 @@ dependencies = [
  "cctui-crypto",
  "cctui-proto",
  "cctui-telemetry",
+ "cctui-tls",
  "chrono",
  "clap",
  "dirs",
@@ -860,13 +861,13 @@ dependencies = [
  "anyhow",
  "cctui-proto",
  "cctui-secrets",
+ "cctui-tls",
  "chrono",
  "clap",
  "dirs",
  "futures-util",
  "hex",
  "reqwest",
- "rustls",
  "serde",
  "serde_json",
  "sha1 0.11.0",
@@ -929,11 +930,11 @@ version = "0.36.0-beta.1"
 dependencies = [
  "anyhow",
  "axum",
+ "cctui-tls",
  "clap",
  "insta",
  "libc",
  "reqwest",
- "rustls",
  "schemars 1.2.3",
  "serde",
  "serde_json",
@@ -982,11 +983,11 @@ dependencies = [
  "async-trait",
  "axum",
  "axum-server",
+ "cctui-tls",
  "http-body-util",
  "json-patch",
  "k8s-openapi",
  "kube",
- "rustls",
  "schemars 1.2.3",
  "serde",
  "serde_json",
@@ -1032,9 +1033,9 @@ version = "0.36.0-beta.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
+ "cctui-tls",
  "clap",
  "reqwest",
- "rustls",
  "serde",
  "serde_json",
  "serde_norway",
@@ -1050,8 +1051,8 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "cctui-aws",
+ "cctui-tls",
  "reqwest",
- "rustls",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
@@ -1084,6 +1085,7 @@ dependencies = [
  "cctui-server-sessions",
  "cctui-server-voice",
  "cctui-telemetry",
+ "cctui-tls",
  "chrono",
  "dashmap",
  "futures-util",
@@ -1098,7 +1100,6 @@ dependencies = [
  "regex",
  "reqwest",
  "ring",
- "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1128,6 +1129,7 @@ dependencies = [
  "cctui-secrets",
  "cctui-server-kernel",
  "cctui-telemetry",
+ "cctui-tls",
  "chrono",
  "dashmap",
  "flate2",
@@ -1138,7 +1140,6 @@ dependencies = [
  "kagi",
  "regex",
  "reqwest",
- "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1184,6 +1185,7 @@ dependencies = [
  "cctui-proto",
  "cctui-server-kernel",
  "cctui-telemetry",
+ "cctui-tls",
  "chrono",
  "dashmap",
  "futures-util",
@@ -1192,7 +1194,6 @@ dependencies = [
  "http",
  "reqwest",
  "ring",
- "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1250,6 +1251,7 @@ dependencies = [
  "cctui-proto",
  "cctui-secrets",
  "cctui-telemetry",
+ "cctui-tls",
  "chrono",
  "dashmap",
  "futures-util",
@@ -1259,7 +1261,6 @@ dependencies = [
  "regex",
  "reqwest",
  "ring",
- "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1401,6 +1402,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "cctui-tls"
+version = "0.36.0-beta.1"
+dependencies = [
+ "rustls",
+]
+
+[[package]]
 name = "cctui-tui"
 version = "0.36.0-beta.1"
 dependencies = [
@@ -1411,6 +1419,7 @@ dependencies = [
  "cctui-clientcore",
  "cctui-proto",
  "cctui-query",
+ "cctui-tls",
  "chrono",
  "clap",
  "crossterm",
@@ -1425,7 +1434,6 @@ dependencies = [
  "ratatui-textarea",
  "regex",
  "reqwest",
- "rustls",
  "semver",
  "serde",
  "serde_json",
@@ -2875,9 +2883,9 @@ dependencies = [
 
 [[package]]
 name = "http"
-version = "1.5.0"
+version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "918d3568bebf352712bc2ef3d46a8bcf1a75b373be6539de198e9105cbbf9ce0"
+checksum = "a07dc2d082802d1782faa5b3c8ac252f3a4fc89f51e76c3f37dc2d1a5b857c05"
 dependencies = [
  "bytes",
  "itoa",
@@ -5016,9 +5024,9 @@ dependencies = [
 
 [[package]]
 name = "rcgen"
-version = "0.14.10"
+version = "0.14.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8774e05a7d0de114588e6a28fe7e71694b82614ed569d86d8b389dfbc98b8ad8"
+checksum = "583c44c2a24fa99b42f798a62fb22a13ec819d1d381d58a424453ebfda8e724e"
 dependencies = [
  "aws-lc-rs",
  "pem",
@@ -5235,9 +5243,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.46"
+version = "0.23.48"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
+checksum = "86c8de8f13bac4bb046743409c751e2343621c0293a805c143ede57c5c95c3f8"
 dependencies = [
  "aws-lc-rs",
  "log",

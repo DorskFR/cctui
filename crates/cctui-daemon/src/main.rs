@@ -497,7 +497,7 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn async_main(cli: Cli) -> anyhow::Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    cctui_tls::install_crypto_provider();
     let _telemetry = cctui_daemon::telemetry::init();
 
     let path = cli.config.unwrap_or_else(Config::default_path);

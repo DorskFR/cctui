@@ -43,4 +43,4 @@ kagi = { git = "https://github.com/DorskFR/kagi", tag = "v0.2.0", features = ["s
 [dev-dependencies]
 cctui-server-kernel = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
-rustls.workspace = true
+cctui-tls.workspace = true

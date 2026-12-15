@@ -131,7 +131,7 @@ pub fn shutdown_signal() -> std::io::Result<impl Future<Output = ()>> {
 }
 
 pub async fn main<B: Backend>() -> anyhow::Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    cctui_tls::install_crypto_provider();
     let own_target = B::NAME.replace('-', "_");
     tracing_subscriber::fmt()
         .with_env_filter(

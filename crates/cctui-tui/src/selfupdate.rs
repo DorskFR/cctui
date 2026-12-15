@@ -96,7 +96,7 @@ fn exe_dir_writable(exe: &Path) -> bool {
 }
 
 async fn fetch_server_version(server_url: &str) -> Result<String> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    cctui_tls::install_crypto_provider();
     let client = reqwest::Client::builder().timeout(VERSION_TIMEOUT).build()?;
     let route = cctui_proto::api::routes::by_id("get_version").context("version route")?;
     let url = format!("{}{}", server_url.trim_end_matches('/'), route.url(&[]));
@@ -139,7 +139,7 @@ fn verify_release(asset: &str, bin: &[u8], sums: &[u8], minisig: &[u8]) -> Resul
 }
 
 async fn download_verified(path: &Path, asset: &str, tag: Option<&str>) -> Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    cctui_tls::install_crypto_provider();
     let client = reqwest::Client::builder().timeout(DOWNLOAD_TIMEOUT).build()?;
     let bytes = fetch(&client, &release_url(asset, tag)).await?;
     let sums = fetch(&client, &release_url("SHA256SUMS", tag)).await.context("SHA256SUMS")?;

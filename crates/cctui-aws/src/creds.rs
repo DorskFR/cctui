@@ -374,7 +374,7 @@ mod tests {
     }"#;
 
     fn chain(vars: &[(&str, &str)]) -> DefaultChain {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        cctui_tls::install_crypto_provider();
         let vars: HashMap<String, String> =
             vars.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
         DefaultChain::with_env(Arc::new(move |k: &str| vars.get(k).cloned())).unwrap()

@@ -787,7 +787,7 @@ mod host_boundary_tests {
 
     impl Host {
         fn new(pool: sqlx::PgPool, token_url: String) -> Self {
-            let _ = rustls::crypto::ring::default_provider().install_default();
+            cctui_tls::install_crypto_provider();
             Self {
                 pool,
                 token_url,

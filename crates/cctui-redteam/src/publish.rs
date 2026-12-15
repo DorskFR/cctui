@@ -210,7 +210,7 @@ impl Target {
 }
 
 fn client() -> anyhow::Result<reqwest::Client> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    cctui_tls::install_crypto_provider();
     Ok(reqwest::Client::builder().timeout(Duration::from_secs(30)).build()?)
 }
 

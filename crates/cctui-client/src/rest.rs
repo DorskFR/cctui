@@ -1373,7 +1373,7 @@ mod tests {
     }
 
     fn test_client(base_url: &str, token: &str) -> Client {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        cctui_tls::install_crypto_provider();
         Client::new(base_url, token)
     }
 
@@ -1581,7 +1581,7 @@ mod tests {
             drop(held);
         });
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        cctui_tls::install_crypto_provider();
         let client = Client::with_timeouts(
             &base,
             "tok",

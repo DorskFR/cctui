@@ -30,6 +30,7 @@ members = [
     "crates/cctui-server-voice",
     "crates/cctui-supervisor",
     "crates/cctui-telemetry",
+    "crates/cctui-tls",
     "crates/cctui-tui",
 ]
 
@@ -71,6 +72,7 @@ cctui-crypto = { path = "crates/cctui-crypto" }
 cctui-query = { path = "crates/cctui-query" }
 cctui-secrets = { path = "crates/cctui-secrets", default-features = false }
 cctui-telemetry = { path = "crates/cctui-telemetry" }
+cctui-tls = { path = "crates/cctui-tls" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4", "serde"] }

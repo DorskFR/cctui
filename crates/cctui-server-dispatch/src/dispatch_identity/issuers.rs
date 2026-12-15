@@ -164,7 +164,7 @@ mod tests {
     }
 
     fn http() -> reqwest::Client {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        cctui_tls::install_crypto_provider();
         reqwest::Client::new()
     }
 

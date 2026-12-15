@@ -126,7 +126,7 @@ impl Fixture {
         );
         let app = app.route("/reset", axum::routing::get(|| async { axum::Json(json!({})) }));
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        cctui_tls::install_crypto_provider();
         let host = Arc::new(Host {
             pool,
             url,
