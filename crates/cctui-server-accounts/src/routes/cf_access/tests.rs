@@ -91,7 +91,7 @@ async fn rejects_bad_signatures_algorithms_and_unknown_keys() {
 
     let mut hs = Header::new(Algorithm::HS256);
     hs.kid = Some("fixture".to_owned());
-    let hs_token = encode(&hs, &claims(), &EncodingKey::from_secret(b"test")).unwrap();
+    let hs_token = encode(&hs, &claims(), &EncodingKey::from_secret(b"test").unwrap()).unwrap();
     assert!(access.verify(&hs_token).await.is_err());
 
     let last_fetch = access.cache.lock().await.attempted_at;
