@@ -61,9 +61,12 @@ jobs:
       # The default docker driver lets the sample's FROM resolve the local base.
       # The DNS probes need node, which WITH_ACP_AGENTS adds.
       - name: Build the worker image under test
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           docker build -f deploy/worker.Dockerfile -t cctui-worker:redteam-base .
           docker build --build-arg BASE_IMAGE=cctui-worker:redteam-base --build-arg WITH_ACP_AGENTS=1 \
+            --secret "id=github_token,env=GITHUB_TOKEN" \
             -t cctui-worker:redteam deploy/examples/worker-agents
 
       - name: T1 probes against the real sandbox + sink

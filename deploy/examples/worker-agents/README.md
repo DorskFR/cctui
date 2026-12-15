@@ -20,24 +20,39 @@ daemon in the base must match the server.
 
 ## Switches
 
-| Build arg         | Default | Adds                                                                                                  |
-| ----------------- | ------- | ----------------------------------------------------------------------------------------------------- |
-| `WITH_CLAUDE`     | `1`     | Claude Code (`claude`, native binary, floor `CLAUDE_CODE_VERSION`) and `ripgrep`                      |
-| `WITH_CODEX`      | `1`     | Codex (`codex`, the standalone package under `CODEX_PACKAGE_DIR`, floor `CODEX_VERSION`) and `procps` |
-| `WITH_OPENCODE`   | `0`     | opencode (`opencode`, exact pin `OPENCODE_VERSION`)                                                   |
-| `WITH_ACP_AGENTS` | `0`     | Node (Alpine's `nodejs` LTS package), gemini-cli and qwen-code (`gemini`, `qwen`, exact pins)         |
-| `WITH_GOOSE`      | `0`     | goose (`goose`, exact pin `GOOSE_VERSION`) and `libstdc++6`                                           |
-| `WITH_TOOLS`      | `1`     | `gh`, `ripgrep`, `git-lfs`, `openssh-client`                                                          |
+| Build arg         | Default | Adds                                                                                        |
+| ----------------- | ------- | ------------------------------------------------------------------------------------------- |
+| `WITH_CLAUDE`     | `1`     | Claude Code (`claude`, native binary) and `ripgrep`                                         |
+| `WITH_CODEX`      | `1`     | Codex (`codex`, the standalone package under `CODEX_PACKAGE_DIR`) and `procps`              |
+| `WITH_OPENCODE`   | `0`     | opencode v2 (`opencode`)                                                                    |
+| `WITH_ACP_AGENTS` | `0`     | Node (Alpine's `nodejs` LTS package), gemini-cli and qwen-code (`gemini`, `qwen`)           |
+| `WITH_GOOSE`      | `0`     | goose (`goose`)                                                                             |
+| `WITH_TOOLS`      | `1`     | `gh`, `ripgrep`, `git-lfs`, `openssh-client`                                                |
 
-`1` turns a section on; any other value leaves it out. Every download is
-checksum-verified. `scripts/check-worker-image-harness.sh <image>` checks the
-agents in a built image against this file's version args; CI runs it on the
-all-on build.
+`1` turns a section on; any other value leaves it out.
+
+Every agent is the latest release at build time: there is no version to
+bump, and rebuilding picks up new releases. Downloads are checksum-verified:
+Claude Code against its release manifest, the GitHub releases (codex, opencode,
+goose) by `fetch-release.sh` against the sha256 digest GitHub records for the
+asset and, when the release publishes one, its `SHA256SUMS`; npm checks the
+gemini and qwen tarballs against the registry's integrity hashes. GitHub API
+calls are anonymous unless the build passes a token, which lifts the rate
+limit:
+
+```sh
+GITHUB_TOKEN=... docker build --secret id=github_token,env=GITHUB_TOKEN ...
+```
+
+`scripts/check-worker-image-harness.sh <image>` checks that every agent in a
+built image runs and prints a version; CI runs it on the all-on build.
+Compatibility with new releases is checked by tests and at runtime, not by
+the version number (see [docs/harness-parity.md](../../../docs/harness-parity.md)).
 
 ## Adding another agent
 
-Add a section that installs the binary, owns its system packages, and checks
-`--version`:
+Add a section that installs the binary, owns its system packages, verifies
+the download and checks `--version`:
 
 ```dockerfile
 FROM ghcr.io/dorskfr/cctui-worker:<version>
@@ -46,6 +61,17 @@ RUN apk add --no-cache <deps> \
     && curl -fsSL <release-url> -o /usr/local/bin/<agent> \
     && echo "<sha256>  /usr/local/bin/<agent>" | sha256sum -c - \
     && chmod 0755 /usr/local/bin/<agent> \
+    && <agent> --version
+```
+
+For an agent released on GitHub, `fetch-release.sh` resolves the newest
+release matching a tag pattern and verifies it; mount it for the one `RUN`:
+
+```dockerfile
+RUN --mount=type=bind,source=fetch-release.sh,target=/tmp/fetch-release.sh \
+    sh /tmp/fetch-release.sh <owner/repo> '^v[0-9]+\.[0-9]+\.[0-9]+$' <asset> /tmp/<agent>.tar.gz \
+    && tar -xzf /tmp/<agent>.tar.gz -C /usr/local/bin <agent> \
+    && rm /tmp/<agent>.tar.gz \
     && <agent> --version
 ```
 

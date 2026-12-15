@@ -17,14 +17,14 @@ is still missing.
 
 ## ACP agent rows
 
-Opt-in on every machine (`default_enabled = false`). Versions are the
-upstream releases the rows were written against.
+Opt-in on every machine (`default_enabled = false`). Each row drives the
+agent's current release; the sample worker image installs the latest.
 
 | Row | Upstream | Launch | Modes (ask / auto / yolo) | Auth and env | Context file | Models | Usage | Re-attach |
 |---|---|---|---|---|---|---|---|---|
-| `gemini` | `@google/gemini-cli` 0.64.0 | `gemini --acp` | legacy `session/set_mode`: `default` / `autoEdit` / `yolo`; `plan` has no posture, whip refused | Account-bound: the Google family's `GOOGLE_GEMINI_BASE_URL` + `GEMINI_API_KEY` as minted (the base URL alone selects gemini-cli's `gateway` auth type, which sends the key as `x-goog-api-key`). Own login: `GEMINI_API_KEY`, `GOOGLE_API_KEY` or `GOOGLE_APPLICATION_CREDENTIALS` in the daemon env | `GEMINI.md` | legacy `models` + `session/set_model` | metered by the gateway from `usageMetadata`, priced from the account catalog; agent-side counts suppressed | `session/load` |
-| `qwen` | `@qwen-code/qwen-code` 0.25.3 | `qwen --acp` | legacy `session/set_mode`: `default` / `auto-edit` / `yolo`; `plan` has no posture, whip refused | `openai` only (Qwen OAuth ended 2026-04-15). Account-bound: the OpenAI family's `OPENAI_BASE_URL` + `OPENAI_API_KEY` as minted, `OPENAI_MODEL` from the spawn model. Own login: `OPENAI_API_KEY` in the daemon env | `QWEN.md` | catalog from config options, legacy `models` fallback | `usage_update` tokens, no cost | `session/load` |
-| `goose` | `aaif-goose/goose` v1.55.0 | `goose acp` | config option `mode`: `approve` / `smart_approve` / `auto`; `chat` has no posture, whip refused | Account-bound: `GOOSE_PROVIDER=openai`, `OPENAI_HOST` = the family base url, `OPENAI_BASE_PATH=chat/completions`, `OPENAI_API_KEY`, `GOOSE_MODEL` from the spawn model. Own login: `GOOSE_PROVIDER` + the provider's key | `.goosehints` | catalog from config options (`provider`, `model`, `thinking_effort`) | `usage_update` tokens, cost when goose prices it | `session/load` only (no `session/resume`) |
+| `gemini` | `@google/gemini-cli` | `gemini --acp` | legacy `session/set_mode`: `default` / `autoEdit` / `yolo`; `plan` has no posture, whip refused | Account-bound: the Google family's `GOOGLE_GEMINI_BASE_URL` + `GEMINI_API_KEY` as minted (the base URL alone selects gemini-cli's `gateway` auth type, which sends the key as `x-goog-api-key`). Own login: `GEMINI_API_KEY`, `GOOGLE_API_KEY` or `GOOGLE_APPLICATION_CREDENTIALS` in the daemon env | `GEMINI.md` | legacy `models` + `session/set_model` | metered by the gateway from `usageMetadata`, priced from the account catalog; agent-side counts suppressed | `session/load` |
+| `qwen` | `@qwen-code/qwen-code` | `qwen --acp` | legacy `session/set_mode`: `default` / `auto-edit` / `yolo`; `plan` has no posture, whip refused | `openai` only (Qwen OAuth ended 2026-04-15). Account-bound: the OpenAI family's `OPENAI_BASE_URL` + `OPENAI_API_KEY` as minted, `OPENAI_MODEL` from the spawn model. Own login: `OPENAI_API_KEY` in the daemon env | `QWEN.md` | catalog from config options, legacy `models` fallback | `usage_update` tokens, no cost | `session/load` |
+| `goose` | `aaif-goose/goose` | `goose acp` | config option `mode`: `approve` / `smart_approve` / `auto`; `chat` has no posture, whip refused | Account-bound: `GOOSE_PROVIDER=openai`, `OPENAI_HOST` = the family base url, `OPENAI_BASE_PATH=chat/completions`, `OPENAI_API_KEY`, `GOOSE_MODEL` from the spawn model. Own login: `GOOSE_PROVIDER` + the provider's key | `.goosehints` | catalog from config options (`provider`, `model`, `thinking_effort`) | `usage_update` tokens, cost when goose prices it | `session/load` only (no `session/resume`) |
 
 qwen and goose carry the OpenAI family: a spawn resolves a model even when none
 was asked for (neither agent has a default for a gateway-bound provider), an
@@ -93,7 +93,26 @@ failed `CommandResult`. That much of the shape is genuinely shared.
 | Usage-limit launch hold | yes | yes | yes | yes | **neutral** | `launchgate.rs` decides, `preflight.rs` waits and reports the hold on the session card. claude-code holds before its control-socket dispatch; codex, opencode and ACP hold after the session registers and before turn 1 — the turn is what would eat the 429, and before `SessionStarted` they have no card for the wait to land on. |
 | Spawn preamble / `<cctui-session-context>` | yes | partial | partial | partial | neutral block, per-harness delivery | `preamble.rs` is the neutral carrier and every harness has a delivery primitive, but only the rules, attached context and the image-marker line travel through it today; the image line rides only a block that is sent anyway. Name, model·effort, permission mode, env var *names*, attached files and the `CctuiAgent` paragraph are still assembled by claude's `build_session_context` alone. |
 | Agent-posted images (`![alt](/abs/path.png)`) | yes | yes | yes | yes | **neutral** | `imagepost.rs` runs in the supervisor's per-adapter event pump, so every harness's assistant prose is rewritten to `cctui-img://`: claude's `role: assistant`, codex's raw `agentMessage` item, and the `content` mirror opencode and ACP render from. `CctuiSend` bodies and a child's answer carry owner-qualified `cctui-img://<session>/<id>` refs. See [worker-contract](worker-contract.md#agent-posted-images). |
-| Version gate (harness binary vs running daemon) | yes | yes | n.a. | no | per-harness | `version_gate.rs` and `codex_version_gate.rs` are separate implementations; opencode only warns on a pinned-version mismatch. ACP reports `agentInfo.version` per session and has no gate yet. |
+| Version gate (harness binary vs running daemon) | yes | yes | n.a. | no | per-harness | `version_gate.rs` and `codex_version_gate.rs` are separate implementations; opencode has none. ACP reports `agentInfo.version` per session and has no gate yet. |
+
+### Compatibility
+
+No harness version is pinned: the sample worker image installs the latest
+release of each agent, and support is stated as the protocol features cctui
+uses, checked by tests and at runtime.
+
+| Harness | Supported | Checked by |
+|---|---|---|
+| claude-code | current releases | `scripts/check-worker-image-harness.sh` runs it in the all-on image |
+| codex | any release whose stable app-server protocol has the methods in `contract::CLIENT_METHODS` and `contract::SERVER_REQUESTS` | `scripts/check-codex-protocol.sh` against the latest release (schema-drift workflow); `scripts/check-codex-schema-drift.sh` for the settings catalog keys |
+| opencode | v2 (`opencode serve`) | the adapter detects the server API at runtime |
+| gemini, qwen, goose | current releases speaking ACP | the ACP `initialize` handshake per session |
+
+Two codex minimums remain, each guarding a protocol feature, never bumped on a
+release: `CODEX_TURNS_LIST_MIN_VERSION` (0.151.0, the first stable
+`thread/turns/list`; older servers are flagged in diagnose and read history
+from the rollout) and `CODEX_HOOKS_MIN_VERSION` (0.166.0, the first to enforce
+`thread/start` hooks; an older one refuses a session that carries hook rules).
 
 ## Observation and lifecycle
 
