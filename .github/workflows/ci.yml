@@ -171,7 +171,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "26"
 
@@ -645,7 +645,7 @@ jobs:
       - name: cargo audit
         run: cargo audit
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "26"
 
@@ -775,6 +775,25 @@ jobs:
 
       - name: Reject i18n sentence fragments and locale key drift
         run: bash scripts/check-i18n.test.sh
+
+  codex-contract:
+    name: codex-contract
+    needs: changes
+    if: needs.changes.outputs.check == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Protocol check self-test
+        run: bash scripts/check-codex-protocol.test.sh
+
+      - name: The retained app-server schema carries every method cctui uses
+        run: bash scripts/check-codex-protocol.sh
+
+      - name: Catalog check self-test
+        run: bash scripts/check-codex-schema-drift.test.sh
 
   release-channel:
     name: release-channel
@@ -923,12 +942,21 @@ jobs:
       - name: Build the sample
         env:
           ARGS: ${{ matrix.args }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
-          flags=(--build-arg BASE_IMAGE=cctui-worker:ci)
+          flags=(--build-arg BASE_IMAGE=cctui-worker:ci --secret "id=github_token,env=GITHUB_TOKEN")
           for a in $ARGS; do flags+=(--build-arg "$a"); done
           docker build "${flags[@]}" -t cctui-worker-agents:ci deploy/examples/worker-agents
 
-      - name: Verify harness version floors
+      - name: Agent check self-test
+        if: matrix.name == 'all'
+        run: bash scripts/check-worker-image-harness.test.sh
+
+      - name: Release lookup self-test
+        if: matrix.name == 'all'
+        run: bash scripts/fetch-release.test.sh
+
+      - name: Every agent runs and reports a version
         if: matrix.name == 'all'
         run: bash scripts/check-worker-image-harness.sh cctui-worker-agents:ci
 
@@ -1035,6 +1063,7 @@ jobs:
       - migrations
       - forbidden-terms
       - i18n-messages
+      - codex-contract
       - release-channel
       - local-seed
       - deploy-tests

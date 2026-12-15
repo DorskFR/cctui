@@ -43,10 +43,6 @@ pub fn openai_models_url() -> String {
         .unwrap_or_else(|_| "https://chatgpt.com/backend-api/codex/models".into())
 }
 
-/// Last resort: used only when npm is unreachable and nothing was ever
-/// resolved. Goes stale at the next codex release.
-pub const BUNDLED_CODEX_CLIENT_VERSION: &str = "0.163.0";
-
 pub const LATEST_VERSION_TTL: chrono::Duration = chrono::Duration::hours(1);
 
 #[must_use]
@@ -61,24 +57,56 @@ pub fn codex_version_pin() -> Option<String> {
     std::env::var("CCTUI_CODEX_CLIENT_VERSION").ok().filter(|v| !v.trim().is_empty())
 }
 
+/// `version` is `None` while neither npm nor any machine has named a codex
+/// release.
 #[derive(Debug, Clone)]
 pub struct CachedVersion {
-    pub version: String,
+    pub version: Option<String>,
     pub fetched_at: DateTime<Utc>,
 }
 
-/// Pin > resolved latest > bundled constant.
 #[must_use]
-pub fn resolve_client_version(pin: Option<&str>, latest: Option<&str>) -> String {
-    pin.or(latest).unwrap_or(BUNDLED_CODEX_CLIENT_VERSION).to_owned()
+pub fn resolve_client_version(pin: Option<&str>, latest: Option<&str>) -> Option<String> {
+    pin.or(latest).map(str::to_owned)
 }
 
 /// The `client_version` the models endpoint is tagged with — it gates which
 /// models a caller is offered, so it tracks the codex release we speak.
-pub fn codex_client_version<S: SessionsContext>(state: &S) -> String {
+pub fn codex_client_version<S: SessionsContext>(state: &S) -> Option<String> {
     let latest =
-        state.codex_latest_version().lock().ok().and_then(|c| c.clone()).map(|c| c.version);
+        state.codex_latest_version().lock().ok().and_then(|c| c.clone()).and_then(|c| c.version);
     resolve_client_version(codex_version_pin().as_deref(), latest.as_deref())
+}
+
+/// The newest parseable `x.y.z` among `versions`.
+#[must_use]
+pub fn newest_version<'a>(versions: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    versions
+        .into_iter()
+        .filter_map(|v| semver(v).map(|key| (key, v)))
+        .max_by_key(|(key, _)| *key)
+        .map(|(_, v)| v.trim().to_owned())
+}
+
+fn semver(v: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = v.trim().split(['-', '+']).next()?.split('.');
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
+/// The newest codex CLI any machine reported in its heartbeat: what a worker
+/// actually runs, used when npm cannot be read.
+async fn installed_codex_version<S: SessionsContext>(state: &S) -> Option<String> {
+    let versions: Vec<String> = sqlx::query_scalar(
+        "SELECT harness_report->'versions'->'codex'->>'cli' FROM machines \
+         WHERE harness_report->'versions'->'codex'->>'cli' IS NOT NULL",
+    )
+    .fetch_all(state.pool())
+    .await
+    .unwrap_or_else(|err| {
+        tracing::warn!(%err, "failed to read the codex versions machines report");
+        Vec::new()
+    });
+    newest_version(versions.iter().map(String::as_str))
 }
 
 /// `.version` of the npm dist-tag document. `None` on any transport, status or
@@ -106,7 +134,7 @@ pub async fn fetch_latest_codex_version(client: &reqwest::Client, url: &str) -> 
 /// Re-resolve the latest codex release and, when the resolved `client_version`
 /// moves, refetch every account catalog rather than waiting out
 /// [`ACCOUNT_CATALOG_TTL`].
-pub async fn refresh_client_version<S: SessionsContext>(state: &S) -> String {
+pub async fn refresh_client_version<S: SessionsContext>(state: &S) -> Option<String> {
     let (version, moved) = resolve_latest(state).await;
     if moved {
         refresh_account_catalogs(state).await;
@@ -114,20 +142,28 @@ pub async fn refresh_client_version<S: SessionsContext>(state: &S) -> String {
     version
 }
 
-async fn resolve_latest<S: SessionsContext>(state: &S) -> (String, bool) {
-    resolve_latest_into(state.http_client(), &codex_latest_url(), state.codex_latest_version())
-        .await
+async fn resolve_latest<S: SessionsContext>(state: &S) -> (Option<String>, bool) {
+    let installed = installed_codex_version(state).await;
+    resolve_latest_into(
+        state.http_client(),
+        &codex_latest_url(),
+        state.codex_latest_version(),
+        installed.as_deref(),
+    )
+    .await
 }
 
 /// Re-resolve and cache; the flag says whether the resolved version moved, which
-/// is what makes a catalog refetch due.
+/// is what makes a catalog refetch due. When npm cannot be read the last good
+/// version is kept, else `installed` is used.
 pub async fn resolve_latest_into(
     client: &reqwest::Client,
     url: &str,
     cache: &std::sync::Mutex<Option<CachedVersion>>,
-) -> (String, bool) {
+    installed: Option<&str>,
+) -> (Option<String>, bool) {
     let read = |cache: &std::sync::Mutex<Option<CachedVersion>>| {
-        let latest = cache.lock().ok().and_then(|c| c.clone()).map(|c| c.version);
+        let latest = cache.lock().ok().and_then(|c| c.clone()).and_then(|c| c.version);
         resolve_client_version(codex_version_pin().as_deref(), latest.as_deref())
     };
     let before = read(cache);
@@ -136,20 +172,19 @@ pub async fn resolve_latest_into(
     }
     if let Some(version) = fetch_latest_codex_version(client, url).await {
         if let Ok(mut slot) = cache.lock() {
-            *slot = Some(CachedVersion { version, fetched_at: Utc::now() });
+            *slot = Some(CachedVersion { version: Some(version), fetched_at: Utc::now() });
         }
     } else if let Ok(mut slot) = cache.lock() {
         // Stamp even on failure, so an unreachable npm is retried once per TTL
         // rather than on every request.
-        let version = slot
-            .as_ref()
-            .map_or_else(|| BUNDLED_CODEX_CLIENT_VERSION.to_owned(), |c| c.version.clone());
+        let version =
+            slot.as_ref().and_then(|c| c.version.clone()).or_else(|| installed.map(str::to_owned));
         *slot = Some(CachedVersion { version, fetched_at: Utc::now() });
     }
     let after = read(cache);
     let moved = after != before;
     if moved {
-        tracing::info!(%before, %after, "codex client_version moved, refetching account catalogs");
+        tracing::info!(?before, ?after, "codex client_version moved, refetching account catalogs");
     }
     (after, moved)
 }
@@ -346,6 +381,7 @@ pub fn catalog_request(
 pub async fn fetch_account_catalog<S: SessionsContext>(
     state: &S,
     provider_id: Uuid,
+    client_version: &str,
 ) -> Option<CodexModelCatalog> {
     let acct = state.reload_account(provider_id).await?;
     if acct.provider != "openai" {
@@ -358,7 +394,7 @@ pub async fn fetch_account_catalog<S: SessionsContext>(
         &openai_models_url(),
         &access_token,
         account_id,
-        &codex_client_version(state),
+        client_version,
     )
     .send()
     .await
@@ -403,7 +439,18 @@ pub async fn store_account_catalog<S: SessionsContext>(
 
 /// Re-read every `OpenAI` account's catalog from upstream. Best-effort per
 /// account: one failure never clears a stored catalog.
+///
+/// Skipped while no codex release is known: the endpoint filters models by
+/// `client_version`, and a guessed one would hide or offer the wrong ones.
 pub async fn refresh_account_catalogs<S: SessionsContext>(state: &S) -> usize {
+    let client_version = match codex_client_version(state) {
+        Some(v) => Some(v),
+        None => resolve_latest(state).await.0,
+    };
+    let Some(client_version) = client_version else {
+        tracing::warn!("no codex release known from npm or any machine; account catalogs not read");
+        return 0;
+    };
     let ids: Vec<Uuid> = sqlx::query_scalar(
         "SELECT id FROM account_providers WHERE provider = 'openai' AND encrypted_refresh_token IS NOT NULL",
     )
@@ -415,7 +462,7 @@ pub async fn refresh_account_catalogs<S: SessionsContext>(state: &S) -> usize {
     });
     let mut refreshed = 0;
     for id in ids {
-        if let Some(catalog) = fetch_account_catalog(state, id).await {
+        if let Some(catalog) = fetch_account_catalog(state, id, &client_version).await {
             store_account_catalog(state, id, catalog).await;
             refreshed += 1;
         }
@@ -506,12 +553,12 @@ pub async fn get_codex_models<S: SessionsContext>(
     if !accounts.is_empty() {
         return Ok(Json(CodexModelCatalog {
             models: merge_catalogs(&accounts).models,
-            client_version: Some(client_version),
+            client_version,
         }));
     }
     let mut catalog =
         state.codex_catalogs().get(&machine_uuid).map(|c| c.catalog.clone()).unwrap_or_default();
-    catalog.client_version = Some(client_version);
+    catalog.client_version = client_version;
     Ok(Json(catalog))
 }
 
@@ -523,7 +570,7 @@ pub fn effective_catalog<S: SessionsContext>(
 ) -> CodexModelCatalog {
     refresh_client_version_if_stale(state);
     refresh_account_catalogs_if_stale(state);
-    let client_version = Some(codex_client_version(state));
+    let client_version = codex_client_version(state);
     let accounts: Vec<CachedCatalog> =
         state.codex_account_catalogs().iter().map(|c| c.value().clone()).collect();
     if !accounts.is_empty() {
@@ -553,7 +600,7 @@ pub async fn get_merged_codex_models<S: SessionsContext>(
         .map(|c| c.value().clone())
         .collect();
     let mut merged = merge_catalogs(&cached);
-    merged.client_version = Some(codex_client_version(&state));
+    merged.client_version = codex_client_version(&state);
     Ok(Json(merged))
 }
 
@@ -673,10 +720,21 @@ mod tests {
 
     #[test]
     fn the_client_version_prefers_a_pin_then_the_resolved_latest() {
-        assert_eq!(resolve_client_version(Some("0.100.0"), Some("0.156.1")), "0.100.0");
-        assert_eq!(resolve_client_version(None, Some("0.156.1")), "0.156.1");
-        assert_eq!(resolve_client_version(None, None), BUNDLED_CODEX_CLIENT_VERSION);
-        assert_eq!(resolve_client_version(Some("0.100.0"), None), "0.100.0");
+        assert_eq!(resolve_client_version(Some("0.100.0"), Some("0.156.1")).unwrap(), "0.100.0");
+        assert_eq!(resolve_client_version(None, Some("0.156.1")).unwrap(), "0.156.1");
+        assert_eq!(resolve_client_version(None, None), None);
+        assert_eq!(resolve_client_version(Some("0.100.0"), None).unwrap(), "0.100.0");
+    }
+
+    #[test]
+    fn the_newest_installed_codex_wins_and_garbage_is_ignored() {
+        assert_eq!(
+            newest_version(["0.163.0", "0.170.2", "0.99.9", "not-a-version", "0.170.10"]),
+            Some("0.170.10".to_owned())
+        );
+        assert_eq!(newest_version(["1.0.0-alpha.3", "0.999.0"]), Some("1.0.0-alpha.3".to_owned()));
+        assert_eq!(newest_version(["garbage", ""]), None);
+        assert_eq!(newest_version([]), None);
     }
 
     #[test]

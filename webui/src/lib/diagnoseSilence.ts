@@ -56,11 +56,6 @@ export function silenceReasonMessage(reason: SilenceReason): string {
 			return m.diagnose_opencode_silence_awaiting_permission({ count: reason.count });
 		case 'opencode_idle':
 			return m.diagnose_opencode_silence_idle();
-		case 'opencode_version':
-			return m.diagnose_opencode_silence_version({
-				version: reason.version,
-				pinned: reason.pinned
-			});
 		case 'opencode_not_live':
 			return m.diagnose_opencode_silence_not_live();
 	}
