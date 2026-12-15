@@ -121,10 +121,16 @@ pub fn silence_text(reason: &SilenceReason) -> String {
         SilenceReason::OpencodeIdle => {
             "No turn is in flight, so opencode has nothing to answer.".to_owned()
         }
-        SilenceReason::OpencodeVersion { version, pinned } => {
-            format!("The running server is {version}, not the pinned {pinned}.")
-        }
         SilenceReason::OpencodeNotLive => "No live `opencode serve` owns this session.".to_owned(),
+    }
+}
+
+fn opencode_server(oc: &cctui_proto::diagnose::OpenCodeDiagnose) -> String {
+    match (oc.server_version.as_deref(), oc.api_generation.as_deref()) {
+        (Some(version), Some(generation)) => format!("{version} · {generation} API"),
+        (Some(version), None) => version.to_owned(),
+        (None, Some(generation)) => format!("{generation} API"),
+        (None, None) => "not detected".to_owned(),
     }
 }
 
@@ -284,6 +290,9 @@ pub fn report_rows(resp: &SessionDiagnoseResponse, now_ms: i64) -> Vec<Row> {
     rows.push(fact_row("permission_mode", &d.permission_mode));
     rows.push(fact_row("dispatch", &d.dispatch));
     rows.push(fact_row("gateway", &d.gateway));
+    if let Some(oc) = &d.opencode {
+        rows.push(Row::new("opencode", opencode_server(oc), Tone::Dim));
+    }
 
     for (harness, present) in
         [(Harness::Codex, d.codex.is_some()), (Harness::Opencode, d.opencode.is_some())]
@@ -487,7 +496,6 @@ mod tests {
             },
             SilenceReason::OpencodeAwaitingPermission { count: 2 },
             SilenceReason::OpencodeIdle,
-            SilenceReason::OpencodeVersion { version: "1.20.0".into(), pinned: "1.19.3".into() },
             SilenceReason::OpencodeNotLive,
         ]
     }
@@ -511,13 +519,6 @@ mod tests {
                 message: "POST /prompt: 500".into(),
             })
             .contains("500")
-        );
-        assert!(
-            silence_text(&SilenceReason::OpencodeVersion {
-                version: "1.20.0".into(),
-                pinned: "1.19.3".into(),
-            })
-            .contains("1.20.0")
         );
     }
 
@@ -633,6 +634,40 @@ mod tests {
         resp.daemon.as_mut().expect("a report").codex = Some(codex_section());
         let rows = report_rows(&resp, NOW);
         assert!(rows.iter().any(|r| r.value.contains("nothing looks stuck")));
+    }
+
+    #[test]
+    fn an_opencode_report_names_the_detected_server_version_and_generation() {
+        let mut resp = response();
+        let oc = cctui_proto::diagnose::OpenCodeDiagnose {
+            server_url: None,
+            server_pid: Some(4242),
+            server_version: Some("2.5.1".into()),
+            api_generation: Some("v2".into()),
+            live: true,
+            owned_sessions: vec![],
+            turn_status: "idle".into(),
+            sse_connected: true,
+            last_sse_event_ms: None,
+            pending_permissions: vec![],
+            protocol_errors: vec![],
+            stderr_tail: vec![],
+            rpc_tail: vec![],
+        };
+        resp.daemon.as_mut().expect("a report").opencode = Some(oc.clone());
+        let rows = report_rows(&resp, NOW);
+        let row = rows.iter().find(|r| r.label == "opencode").expect("the opencode row");
+        assert_eq!(row.value, "2.5.1 · v2 API");
+
+        let undetected = cctui_proto::diagnose::OpenCodeDiagnose {
+            server_version: None,
+            api_generation: None,
+            ..oc
+        };
+        resp.daemon.as_mut().expect("a report").opencode = Some(undetected);
+        let rows = report_rows(&resp, NOW);
+        let row = rows.iter().find(|r| r.label == "opencode").expect("the opencode row");
+        assert_eq!(row.value, "not detected");
     }
 
     fn codex_section() -> cctui_proto::diagnose::CodexDiagnose {

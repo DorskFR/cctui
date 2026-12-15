@@ -203,9 +203,8 @@ describe('diagnoseRows: opencode', () => {
 		return {
 			server_url: 'http://127.0.0.1:41234',
 			server_pid: 4242,
-			pinned_version: '1.19.0',
-			server_version: '1.19.0',
-			version_matches: true,
+			server_version: '2.5.1',
+			api_generation: 'v2',
 			live: true,
 			owned_sessions: ['ses_1'],
 			turn_status: 'working',
@@ -259,6 +258,16 @@ describe('diagnoseRows: opencode', () => {
 			'transport'
 		);
 		expect(`${t.short}\n${t.rows[0].detail ?? ''}`).toContain('GET /event');
+	});
+
+	it('names the detected server version and generation, and any version stays green', () => {
+		const p = block(rowsFor(), 'process');
+		expect(p.rows.some((r) => r.detail?.includes('opencode 2.5.1 · v2 API'))).toBe(true);
+		for (const server_version of ['1.19.3', '2.0.27', '3.0.0-beta.1']) {
+			expect(block(rowsFor({ server_version }), 'process').status).toBe('ok');
+		}
+		const undetected = block(rowsFor({ server_version: null, api_generation: null }), 'process');
+		expect(undetected.rows.some((r) => r.detail?.includes('opencode '))).toBe(false);
 	});
 
 	it('appends the serve stderr tail to the process row', () => {

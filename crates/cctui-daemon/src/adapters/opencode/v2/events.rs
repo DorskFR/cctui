@@ -171,8 +171,6 @@ fn de<T: DeserializeOwned>(data: Value) -> serde_json::Result<T> {
 }
 
 impl Event {
-    /// The tool error variant was never observed on the wire, so both names it
-    /// could plausibly carry are accepted.
     pub fn decode(raw: &str) -> serde_json::Result<Self> {
         let Envelope { kind, data } = serde_json::from_str(raw)?;
         Ok(match kind.as_str() {
@@ -189,7 +187,7 @@ impl Event {
             "session.tool.input.started" => Self::ToolInputStarted(de(data)?),
             "session.tool.called" => Self::ToolCalled(de(data)?),
             "session.tool.success" => Self::ToolSucceeded(de(data)?),
-            "session.tool.failed" | "session.tool.error" => Self::ToolFailed(de(data)?),
+            "session.tool.failed" => Self::ToolFailed(de(data)?),
             "session.retry.scheduled" => Self::RetryScheduled(de(data)?),
             "session.inbox.enqueued" => Self::InboxEnqueued(de(data)?),
             "session.inbox.delivered" => Self::InboxDelivered(de(data)?),
@@ -298,16 +296,85 @@ mod tests {
     }
 
     #[test]
-    fn a_tool_error_is_read_under_either_name() {
-        for kind in ["session.tool.failed", "session.tool.error"] {
-            let raw = serde_json::json!({
-                "type": kind,
-                "data": { "sessionID": "ses_1", "id": "call_1",
-                          "error": { "type": "tool.denied", "message": "no" } }
-            })
-            .to_string();
-            assert!(matches!(Event::decode(&raw).unwrap(), Event::ToolFailed(_)), "{kind}");
+    fn a_tool_failure_is_read() {
+        let raw = serde_json::json!({
+            "type": "session.tool.failed",
+            "data": { "sessionID": "ses_1", "assistantMessageID": "msg_1", "id": "call_1",
+                      "error": { "type": "tool.denied", "message": "no" }, "executed": true }
+        })
+        .to_string();
+        let Event::ToolFailed(tool) = Event::decode(&raw).unwrap() else { panic!("{raw}") };
+        assert_eq!(tool.error.unwrap()["type"], "tool.denied");
+    }
+
+    const FIXTURE_2_5: &str = include_str!("../fixtures/v2_5_events.sse");
+
+    #[test]
+    fn every_recorded_2_5_frame_decodes() {
+        assert_eq!(FIXTURE_2_5.matches("\n: heartbeat\n").count(), 5);
+        let frames = SseDecoder::new().push(FIXTURE_2_5);
+        assert_eq!(frames.len(), 77);
+        for raw in &frames {
+            assert!(Event::decode(raw).is_ok(), "undecodable frame: {raw}");
         }
+    }
+
+    #[test]
+    fn the_2_5_additions_are_read_without_acting_on_them() {
+        let frames = SseDecoder::new().push(FIXTURE_2_5);
+        let connected = frames.iter().find(|f| f.contains("\"server.connected\"")).unwrap();
+        assert!(connected.contains("\"stream\""), "{connected}");
+        for kind in [
+            "server.connected",
+            "session.step.first-token",
+            "session.archived",
+            "session.unarchived",
+            "session.instructions.updated",
+            "experimental.job.updated",
+        ] {
+            let raw = frames.iter().find(|f| f.contains(&format!("\"type\":\"{kind}\""))).unwrap();
+            let evt = Event::decode(raw).unwrap();
+            assert!(matches!(evt, Event::Other), "{kind} must be ignored");
+            assert_eq!(evt.session_id(), None, "{kind}");
+        }
+        let durable = serde_json::json!({
+            "type": "session.tool.durable",
+            "data": { "sessionID": "ses_1", "assistantMessageID": "msg_1", "id": "call_1",
+                      "data": { "job": "j_1" } }
+        });
+        assert!(matches!(Event::decode(&durable.to_string()).unwrap(), Event::Other));
+    }
+
+    #[test]
+    fn an_interrupt_fails_its_step_as_aborted_before_the_execution_ends() {
+        let frames = SseDecoder::new().push(FIXTURE_2_5);
+        let kinds: Vec<String> = frames
+            .iter()
+            .map(|f| serde_json::from_str::<Value>(f).unwrap()["type"].as_str().unwrap().to_owned())
+            .collect();
+        let interrupted = kinds.iter().position(|k| k == "session.execution.interrupted").unwrap();
+        assert_eq!(kinds[interrupted - 1], "session.step.failed");
+        let Event::StepFailed(failure) = Event::decode(&frames[interrupted - 1]).unwrap() else {
+            panic!()
+        };
+        assert_eq!(failure.error.unwrap()["type"], "aborted");
+    }
+
+    #[test]
+    fn an_unknown_event_or_field_does_not_break_the_stream() {
+        let unknown = r#"{"id":"evt_9","type":"session.hologram.projected",
+            "data":{"sessionID":"ses_1","beams":3},"durable":{"seq":99}}"#;
+        let evt = Event::decode(unknown).unwrap();
+        assert!(matches!(evt, Event::Other));
+        assert_eq!(evt.session_id(), None);
+        let no_data = r#"{"type":"server.heartbeat.v3"}"#;
+        assert!(matches!(Event::decode(no_data).unwrap(), Event::Other));
+        let grown = r#"{"id":"evt_10","type":"session.text.ended","created":1,
+            "location":{"directory":"/work"},"durable":{"aggregateID":"ses_1","seq":1,"version":9},
+            "data":{"sessionID":"ses_1","assistantMessageID":"msg_1","ordinal":0,"text":"hi",
+                    "native":{"x":1},"language":"en"}}"#;
+        let Event::TextEnded(text) = Event::decode(grown).unwrap() else { panic!() };
+        assert_eq!((text.message_id.as_str(), text.text.as_str()), ("msg_1", "hi"));
     }
 
     #[test]

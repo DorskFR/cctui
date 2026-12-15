@@ -656,7 +656,6 @@
 	"diagnose_opencode_silence_sse_down": "Le flux d'événements d'opencode n'est pas connecté : rien de ce que produit un tour ne peut atteindre cctui.",
 	"diagnose_opencode_silence_sse_no_frames": "Les appels HTTP circulent mais aucun événement n'est jamais arrivé sur le flux : l'angle mort est `GET /event`.",
 	"diagnose_opencode_silence_sse_stalled": "Un tour est en cours mais aucun événement n'est arrivé depuis {age}.",
-	"diagnose_opencode_silence_version": "Le serveur exécuté est {version}, pas la version épinglée {pinned}.",
 	"diagnose_copy_detail": "Copier le détail",
 	"diagnose_daemon_heartbeat": "battement du démon {age}",
 	"diagnose_fact_attach": "attachement",

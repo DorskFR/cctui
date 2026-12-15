@@ -6,8 +6,7 @@ use cctui_proto::adapter::AdapterEvent;
 use serde_json::Value;
 
 use super::client::{
-    CreateSession, OPENCODE_PINNED_VERSION, OpenCodeClient, PartInput, PromptModelRef,
-    PromptRequest, SessionModelRef,
+    CreateSession, OpenCodeClient, PartInput, PromptModelRef, PromptRequest, SessionModelRef,
 };
 use super::config::ModelRef;
 use super::events::OcEvent;
@@ -31,14 +30,6 @@ impl Generation {
         match self {
             Self::V1 => "v1",
             Self::V2 => "v2",
-        }
-    }
-
-    #[must_use]
-    pub const fn pinned(self) -> &'static str {
-        match self {
-            Self::V1 => OPENCODE_PINNED_VERSION,
-            Self::V2 => v2::client::PINNED_VERSION,
         }
     }
 }
@@ -298,6 +289,84 @@ mod tests {
         assert_eq!(paths(&seen), vec!["GET /api/info"], "v2 needs no v1 fallback");
     }
 
+    const V2_5_INFO: &str = r#"{"version":"2.5.1","pid":246642,"hostname":"worker-1",
+        "urls":["http://127.0.0.1:14196"],"paths":{"tmp":"/tmp/opencode"},
+        "capabilities":{"persistentPty":true}}"#;
+
+    fn v2_5_server(method: &str, path: &str) -> Reply {
+        match (method, path) {
+            ("GET", "/api/info") => Reply::json(V2_5_INFO),
+            ("POST", "/api/session") => Reply::json(V2_5_SESSION),
+            ("POST", "/api/session/ses_d890158c9ffeLxnNkiHdkeDvZO/prompt") => {
+                Reply::json(V2_5_PROMPT)
+            }
+            ("POST", "/api/session/ses_d890158c9ffeLxnNkiHdkeDvZO/interrupt") => {
+                Reply::json(r#"{"interrupted":true}"#)
+            }
+            _ => Reply::html(),
+        }
+    }
+
+    const V2_5_SESSION: &str = r#"{"data":{"id":"ses_d890158c9ffeLxnNkiHdkeDvZO",
+        "projectID":"9e5b239e29ba347fa48de0665ca17e24c867d567","agent":"cctui-reviewer",
+        "model":{"id":"mock","providerID":"fireworks-ai","variant":"default"},"cost":0,
+        "tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},
+        "time":{"created":1797292730204,"updated":1797292730204},"title":"t",
+        "location":{"directory":"/work"}}}"#;
+    const V2_5_PROMPT: &str = r#"{"data":{"id":"msg_276feaaad001ZJbAzSMZNZcojU",
+        "sessionID":"ses_d890158c9ffeLxnNkiHdkeDvZO","time":{"created":1797292734830},
+        "type":"user","payload":{"text":"list the files"},"delivery":"steer"}}"#;
+
+    #[tokio::test]
+    async fn a_2_5_api_info_is_a_v2_server_reporting_its_own_version() {
+        let (base, seen) = fake_serve::serve(v2_5_server).await;
+        let info = OpenCodeClient::new(base, "pw").detect().await.unwrap();
+        assert_eq!(info, ServerInfo { generation: Generation::V2, version: "2.5.1".to_owned() });
+        assert_eq!(paths(&seen), vec!["GET /api/info"]);
+    }
+
+    #[tokio::test]
+    async fn a_2_5_server_is_driven_from_detection_to_interrupt() {
+        let (base, seen) = fake_serve::serve(v2_5_server).await;
+        let mut client = OpenCodeClient::new(base, "pw");
+        let info = client.detect().await.unwrap();
+        client.set_generation(info.generation);
+        let model = ModelRef::parse("fireworks-ai/mock").unwrap();
+        let req = NewSession {
+            title: Some("t"),
+            agent: Some("cctui-reviewer"),
+            model: Some(&model),
+            directory: "/work",
+        };
+        let id = client.open_session(&req).await.unwrap();
+        assert_eq!(id, "ses_d890158c9ffeLxnNkiHdkeDvZO");
+        client.send_prompt(&id, "list the files", Some(&model), None).await.unwrap();
+        client.interrupt(&id).await.unwrap();
+        let seen = seen.lock().unwrap().clone();
+        let calls: Vec<String> = seen.iter().map(|s| format!("{} {}", s.method, s.path)).collect();
+        assert_eq!(
+            calls,
+            vec![
+                "GET /api/info",
+                "POST /api/session",
+                "POST /api/session/ses_d890158c9ffeLxnNkiHdkeDvZO/prompt",
+                "POST /api/session/ses_d890158c9ffeLxnNkiHdkeDvZO/interrupt",
+            ]
+        );
+        let create: Value = serde_json::from_str(&seen[1].body).unwrap();
+        assert_eq!(
+            create,
+            serde_json::json!({
+                "title": "t",
+                "agent": "cctui-reviewer",
+                "model": { "id": "mock", "providerID": "fireworks-ai" },
+                "location": { "directory": "/work" }
+            })
+        );
+        let prompt: Value = serde_json::from_str(&seen[2].body).unwrap();
+        assert_eq!(prompt, serde_json::json!({ "text": "list the files" }));
+    }
+
     #[tokio::test]
     async fn an_html_api_info_falls_back_to_the_v1_health_check() {
         let (base, seen) = fake_serve::serve(v1_html_server).await;
@@ -328,9 +397,7 @@ mod tests {
     }
 
     #[test]
-    fn each_generation_has_its_own_pin() {
-        assert_eq!(Generation::V1.pinned(), OPENCODE_PINNED_VERSION);
-        assert_eq!(Generation::V2.pinned(), v2::client::PINNED_VERSION);
+    fn each_generation_has_its_own_label() {
         assert_eq!((Generation::V1.label(), Generation::V2.label()), ("v1", "v2"));
         assert_eq!(OpenCodeClient::new("http://x", "pw").generation(), Generation::V1);
     }
