@@ -952,6 +952,10 @@ jobs:
         if: matrix.name == 'all'
         run: bash scripts/check-worker-image-harness.test.sh
 
+      - name: Release lookup self-test
+        if: matrix.name == 'all'
+        run: bash scripts/fetch-release.test.sh
+
       - name: Every agent runs and reports a version
         if: matrix.name == 'all'
         run: bash scripts/check-worker-image-harness.sh cctui-worker-agents:ci
