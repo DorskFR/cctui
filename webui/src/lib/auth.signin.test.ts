@@ -35,6 +35,8 @@ beforeEach(() => {
 	refreshCapabilities.mockReset().mockResolvedValue(core);
 	auth.isAuthed = false;
 	auth.checking = true;
+	auth.cfAccessOnly = false;
+	auth.cfAccessError = null;
 });
 
 describe('token sign-in', () => {
@@ -151,5 +153,68 @@ describe('startup with a cookie session', () => {
 		await auth.init();
 		expect(refreshCapabilities).not.toHaveBeenCalled();
 		expect(auth.isAuthed).toBe(false);
+	});
+});
+
+describe('Cloudflare Access sign-in', () => {
+	it('exchanges the assertion before showing a login screen', async () => {
+		apiFetch.mockResolvedValueOnce(refused())
+			.mockResolvedValueOnce(Response.json({ only: true }))
+			.mockResolvedValueOnce(new Response(null, { status: 204 }));
+		const held = holdRefresh();
+		const init = auth.init();
+		await vi.waitFor(() => expect(refreshCapabilities).toHaveBeenCalledOnce());
+		expect(auth.checking).toBe(true);
+		expect(auth.isAuthed).toBe(false);
+		expect(apiFetch.mock.calls[2][0]).toMatch(/\/auth\/cf-access$/);
+		expect(apiFetch.mock.calls[2][1]).toEqual({ method: 'POST' });
+		held.settle();
+		await init;
+		expect(auth.isAuthed).toBe(true);
+		expect(auth.checking).toBe(false);
+	});
+
+	it.each([true, false])('offers retry for an unlinked email (hide token: %s)', async (only) => {
+		apiFetch.mockResolvedValueOnce(refused())
+			.mockResolvedValueOnce(Response.json({ only }))
+			.mockResolvedValueOnce(new Response(null, { status: 403 }));
+		await auth.init();
+		expect(auth.cfAccessError).toBe('unlinked');
+		expect(auth.cfAccessOnly).toBe(only);
+		expect(auth.isAuthed).toBe(false);
+		expect(auth.checking).toBe(false);
+
+		apiFetch.mockResolvedValueOnce(refused())
+			.mockResolvedValueOnce(Response.json({ only }))
+			.mockResolvedValueOnce(new Response(null, { status: 204 }));
+		await auth.init();
+		expect(auth.isAuthed).toBe(true);
+		expect(auth.cfAccessError).toBeNull();
+	});
+
+	it('keeps existing login options when the Access endpoint is disabled or absent', async () => {
+		apiFetch.mockResolvedValueOnce(refused())
+			.mockResolvedValueOnce(new Response(null, { status: 404 }));
+		await auth.init();
+		expect(auth.cfAccessOnly).toBe(false);
+		expect(auth.cfAccessError).toBeNull();
+		expect(auth.isAuthed).toBe(false);
+		expect(apiFetch).toHaveBeenCalledTimes(2);
+	});
+
+	it.each([
+		['refused', () => refused()],
+		['an outage', () => new Response('', { status: 503 })],
+		['a network error', () => Promise.reject(new TypeError('Failed to fetch'))],
+		['no flag', () => Response.json({})],
+		['not json', () => new Response('<html>', { status: 200 })]
+	])('keeps the token form when discovery answers %s', async (_, answer) => {
+		apiFetch.mockResolvedValueOnce(refused()).mockImplementationOnce(answer as () => Promise<Response>);
+		await auth.init();
+		expect(auth.cfAccessOnly).toBe(false);
+		expect(auth.cfAccessError).toBeNull();
+		expect(auth.isAuthed).toBe(false);
+		expect(auth.checking).toBe(false);
+		expect(apiFetch).toHaveBeenCalledTimes(2);
 	});
 });

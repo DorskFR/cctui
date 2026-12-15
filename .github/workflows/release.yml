@@ -621,7 +621,7 @@ jobs:
           tags: ${{ env.IMAGE }}
           outputs: type=image,push-by-digest=true,name-canonical=true,push=true
 
-      # Still untagged, so a harness below the floor fails the release here.
+      # Still untagged, so an agent that does not install or run fails the release here.
       - name: Build the agents sample on the worker image
         if: matrix.image == 'cctui-worker' && env.MODE != 'retag'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
@@ -636,11 +636,13 @@ jobs:
             WITH_ACP_AGENTS=1
             WITH_GOOSE=1
             WITH_TOOLS=1
+          secrets: |
+            github_token=${{ secrets.GITHUB_TOKEN }}
           tags: cctui-worker-agents:release-check
           load: true
           push: false
 
-      - name: Verify harness version floors in the agents sample
+      - name: Every agent in the agents sample runs and reports a version
         if: matrix.image == 'cctui-worker' && env.MODE != 'retag'
         run: bash scripts/check-worker-image-harness.sh cctui-worker-agents:release-check
 

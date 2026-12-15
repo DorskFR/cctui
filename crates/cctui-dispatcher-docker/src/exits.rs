@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use bollard::Docker;
 use bollard::models::EventMessage;
-use bollard::system::EventsOptions;
+use bollard::query_parameters::EventsOptions;
 use cctui_dispatcher_core::HandleState;
 use futures_util::StreamExt;
 
@@ -102,12 +102,12 @@ impl Exits {
 pub fn watch(docker: Docker, exits: Arc<Exits>, origin_label: String) {
     tokio::spawn(async move {
         loop {
-            let options = EventsOptions::<String> {
-                filters: HashMap::from([
+            let options = EventsOptions {
+                filters: Some(HashMap::from([
                     ("type".to_owned(), vec!["container".to_owned()]),
                     ("event".to_owned(), ["start", "oom", "die"].map(str::to_owned).to_vec()),
                     ("label".to_owned(), vec![origin_label.clone()]),
-                ]),
+                ])),
                 ..Default::default()
             };
             let mut events = std::pin::pin!(docker.events(Some(options)));

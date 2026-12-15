@@ -68,12 +68,7 @@ impl Adapter for OpenCodeAdapter {
         let cfg = OpenCodeConfig::from_value(&ctx.config);
         match session::probe_version(&cfg.bin).await {
             Ok(version) => {
-                tracing::info!(
-                    %version,
-                    pinned_v1 = client::OPENCODE_PINNED_VERSION,
-                    pinned_v2 = v2::client::PINNED_VERSION,
-                    "opencode adapter ready"
-                );
+                tracing::info!(%version, "opencode adapter ready");
             }
             Err(err) => tracing::error!(
                 %err,
@@ -695,18 +690,13 @@ fn opencode_section(
     snapshot: Option<&session::OpenCodeLiveSnapshot>,
     live_present: bool,
 ) -> cctui_proto::diagnose::OpenCodeDiagnose {
-    let generation = snapshot.and_then(|s| s.api_generation);
-    let pinned =
-        generation.map_or(client::OPENCODE_PINNED_VERSION, backend::Generation::pinned).to_owned();
-    let api_generation = generation.map(|g| g.label().to_owned());
+    let api_generation = snapshot.and_then(|s| s.api_generation).map(|g| g.label().to_owned());
     let Some(snap) = snapshot else {
         return cctui_proto::diagnose::OpenCodeDiagnose {
             server_url: None,
             server_pid: None,
-            pinned_version: pinned,
             server_version: None,
             api_generation,
-            version_matches: None,
             live: live_present,
             owned_sessions: Vec::new(),
             turn_status: "unknown".to_owned(),
@@ -721,8 +711,6 @@ fn opencode_section(
     cctui_proto::diagnose::OpenCodeDiagnose {
         server_url: snap.server_url.clone(),
         server_pid: snap.server_pid,
-        version_matches: snap.server_version.as_ref().map(|v| v.contains(&pinned)),
-        pinned_version: pinned,
         server_version: snap.server_version.clone(),
         api_generation,
         live: live_present,
@@ -1121,7 +1109,7 @@ mod reconnect_tests {
     use cctui_proto::adapter::{AdapterEvent, SessionMeta};
     use tokio::sync::mpsc;
 
-    use super::{LiveRegistry, announce_live_sessions, client, diagnose, pty_view, session};
+    use super::{LiveRegistry, announce_live_sessions, diagnose, pty_view, session};
     use crate::adapters::opencode::session::{LiveSession, SessionCommand};
 
     async fn registry_with(local_id: &str) -> LiveRegistry {
@@ -1166,8 +1154,8 @@ mod reconnect_tests {
         session::OpenCodeLiveSnapshot {
             server_url: Some("http://127.0.0.1:41234".to_owned()),
             server_pid: Some(4242),
-            server_version: Some(client::OPENCODE_PINNED_VERSION.to_owned()),
-            api_generation: None,
+            server_version: Some("1.19.3".to_owned()),
+            api_generation: Some(super::backend::Generation::V1),
             owned_sessions: vec!["ses_live".to_owned()],
             in_flight: true,
             sse_connected: true,
@@ -1201,7 +1189,8 @@ mod reconnect_tests {
 
         assert_eq!(oc.server_pid, Some(4242));
         assert_eq!(oc.turn_status, "working");
-        assert_eq!(oc.version_matches, Some(true));
+        assert_eq!(oc.server_version.as_deref(), Some("1.19.3"));
+        assert_eq!(oc.api_generation.as_deref(), Some("v1"));
         assert!(oc.live && oc.sse_connected);
         assert_eq!(oc.pending_permissions, vec!["perm_1".to_owned()]);
         assert_eq!(oc.rpc_tail[0].transport, "http");
@@ -1220,14 +1209,14 @@ mod reconnect_tests {
 
         assert!(!oc.live);
         assert_eq!(oc.turn_status, "unknown");
-        assert_eq!(oc.pinned_version, client::OPENCODE_PINNED_VERSION);
+        assert_eq!((oc.server_version, oc.api_generation), (None, None));
         assert!(oc.rpc_tail.is_empty());
     }
 
     #[tokio::test]
-    async fn the_report_names_the_detected_generation_and_its_pin() {
+    async fn the_report_names_the_detected_generation_and_version() {
         let snapshot = session::OpenCodeLiveSnapshot {
-            server_version: Some("2.0.27".to_owned()),
+            server_version: Some("2.5.1".to_owned()),
             api_generation: Some(super::backend::Generation::V2),
             ..snapshot_with_traffic()
         };
@@ -1236,8 +1225,7 @@ mod reconnect_tests {
         let oc = diagnose(&live, "ses_live", None, None).await.opencode.expect("no section");
 
         assert_eq!(oc.api_generation.as_deref(), Some("v2"));
-        assert_eq!(oc.pinned_version, super::v2::client::PINNED_VERSION);
-        assert_eq!(oc.version_matches, Some(true));
+        assert_eq!(oc.server_version.as_deref(), Some("2.5.1"));
     }
 
     /// A watch must produce `PtyChunk` text; opencode has no PTY, so the rings

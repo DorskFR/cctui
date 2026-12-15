@@ -261,7 +261,7 @@ pub struct CodexDiagnose {
     /// Discovered `codex app-server` version (from the `initialize` userAgent).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_version: Option<String>,
-    /// `CODEX_MIN_VERSION`, also what the worker image installs.
+    /// The oldest codex whose stable protocol has `thread/turns/list`.
     pub min_version: String,
     /// Whether the discovered version is at or above `min_version`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -321,17 +321,12 @@ pub struct OpenCodeDiagnose {
     /// `opencode serve` child PID, when a live session owns one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_pid: Option<u32>,
-    /// Version the adapter is written against, for the detected API
-    /// generation (v1 until one is detected).
-    pub pinned_version: String,
+    /// Version the running server reported when it was detected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_version: Option<String>,
     /// Server API generation the running server was detected as: `v1` or `v2`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_generation: Option<String>,
-    /// Whether the running server matches [`Self::pinned_version`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub version_matches: Option<bool>,
     /// Whether a live command channel exists for this session.
     pub live: bool,
     /// Opencode session ids this driver owns (the session plus its forks).

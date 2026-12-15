@@ -32,6 +32,7 @@
 			const active = navigator.userActivation?.hasBeenActive ?? false;
 			const mode = autoPrompt(cfg.auto_prompt, active, await autofillSupported());
 			if (cancelled) return;
+			if (auth.cfAccessOnly) return;
 			if (mode === 'modal') await signInWithPasskey(false);
 			else if (mode === 'conditional') signIn.autofill();
 		})();
@@ -50,7 +51,7 @@
 
 	async function submit(e: SubmitEvent) {
 		e.preventDefault();
-		if (!token.trim() || busy) return;
+		if (auth.cfAccessOnly || !token.trim() || busy) return;
 		busy = true;
 		err = '';
 		try {
@@ -70,20 +71,31 @@
 <div class="login">
 	<Card as="form" class="stack" maxWidth="22rem" onsubmit={submit}>
 		<Text size="xl" weight="bold" class="brand"><Text variant="code" tone="accent">»_</Text> cctui</Text>
-		<Text as="p" tone="muted">{m.login_subtitle()}</Text>
-		<Field label={m.login_token_label()}>
-			<Input
-				mono
-				type="password"
-				autocomplete={offerPasskey ? 'current-password webauthn' : 'current-password'}
-				placeholder={m.login_token_placeholder()}
-				bind:value={token}
-			/>
-		</Field>
-		{#if err}<Text as="div" tone="danger" size="sm">{err}</Text>{/if}
-		<Button variant="primary" block type="submit" loading={busy} disabled={busy || !token.trim()}>
-			{m.login_sign_in()}
-		</Button>
+		{#if auth.cfAccessError}
+			<Text as="p" tone="danger" role="alert">
+				{auth.cfAccessError === 'unlinked' ? m.login_cf_access_unlinked() :
+					auth.cfAccessError === 'unavailable' ? m.login_cf_access_unavailable() :
+					m.login_cf_access_refused()}
+			</Text>
+			<Button block type="button" variant={auth.cfAccessOnly ? 'primary' : undefined}
+				onclick={() => void auth.init()}>{m.login_cf_access_retry()}</Button>
+		{/if}
+		{#if !auth.cfAccessOnly}
+			<Text as="p" tone="muted">{m.login_subtitle()}</Text>
+			<Field label={m.login_token_label()}>
+				<Input
+					mono
+					type="password"
+					autocomplete={offerPasskey ? 'current-password webauthn' : 'current-password'}
+					placeholder={m.login_token_placeholder()}
+					bind:value={token}
+				/>
+			</Field>
+			{#if err}<Text as="div" tone="danger" size="sm">{err}</Text>{/if}
+			<Button variant="primary" block type="submit" loading={busy} disabled={busy || !token.trim()}>
+				{m.login_sign_in()}
+			</Button>
+		{/if}
 		{#if offerPasskey}
 			<Button block type="button" onclick={() => signInWithPasskey(true)}>
 				{m.login_passkey_button()}

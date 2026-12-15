@@ -45,9 +45,14 @@
           "type": "tool",
           "id": "call_1",
           "name": "shell",
-          "input": { "command": "ls -la", "description": "list files" },
-          "state": "success",
-          "content": [{ "type": "text", "text": "total 8\nREADME.md\n" }]
+          "executed": false,
+          "state": {
+            "status": "completed",
+            "input": { "command": "ls -la", "description": "list files" },
+            "content": [{ "type": "text", "text": "total 8\nREADME.md\n" }],
+            "metadata": { "status": "completed", "truncated": false, "exit": 0 }
+          },
+          "time": { "created": 5, "ran": 5, "completed": 5 }
         }
       ]
     },

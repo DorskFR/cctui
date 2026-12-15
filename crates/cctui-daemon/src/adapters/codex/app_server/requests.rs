@@ -60,8 +60,7 @@ pub(in crate::adapters::codex) fn initialized_notification() -> Value {
 
 /// Pull the Codex version out of an `initialize` response and log a diagnostic:
 /// info when supported, a loud warning when the server is below
-/// [`contract::CODEX_MIN_VERSION`] (the protocol shapes cctui relies on are not
-/// guaranteed there). The version is returned so it can ride on the
+/// [`contract::CODEX_TURNS_LIST_MIN_VERSION`]. The version is returned so it can ride on the
 /// [`AdapterEvent::SessionStarted`] meta for downstream diagnose reports.
 pub(in crate::adapters::codex) fn record_codex_version(response: &Value) -> Option<String> {
     let user_agent = response.pointer("/result/userAgent").and_then(Value::as_str);
@@ -70,15 +69,14 @@ pub(in crate::adapters::codex) fn record_codex_version(response: &Value) -> Opti
         Some(v) if contract::version_supported(v) => {
             tracing::info!(
                 codex_version = %v,
-                min = contract::CODEX_MIN_VERSION,
                 "codex app-server handshake: supported version",
             );
         }
         Some(v) => {
             tracing::warn!(
                 codex_version = %v,
-                min = contract::CODEX_MIN_VERSION,
-                "codex app-server is below the minimum supported version; protocol may drift",
+                min = contract::CODEX_TURNS_LIST_MIN_VERSION,
+                "codex app-server has no stable thread/turns/list; history reads fall back to the rollout",
             );
         }
         None => {
@@ -1029,5 +1027,33 @@ mod tests {
         assert!(hook_policy_refusal(Some(&policy), &json!({ "result": {} })).is_some());
         assert_eq!(hook_policy_refusal(None, &init("codex/0.1.0")), None);
         assert_eq!(hook_policy_refusal(Some(&HookPolicy::default()), &init("codex/0.1.0")), None);
+    }
+
+    /// The turns-list minimum exists because history reads send
+    /// `thread/turns/list` while the handshake opts out of experimental methods.
+    #[test]
+    fn the_turns_list_minimum_guards_a_stable_only_method_the_adapter_sends() {
+        let req = crate::adapters::codex::thread_read::turns_list_req(1, "t", None);
+        assert_eq!(req["method"], "thread/turns/list");
+        assert!(contract::CLIENT_METHODS.contains(&"thread/turns/list"));
+        assert_eq!(initialize_req()["params"]["capabilities"]["experimentalApi"], false);
+    }
+
+    #[test]
+    fn every_request_the_adapter_builds_is_a_declared_client_method() {
+        let thread = "019e6628-af3f-7131";
+        let built = [
+            initialize_req(),
+            initialized_notification(),
+            crate::adapters::codex::thread_read::turns_list_req(1, thread, None),
+            crate::adapters::codex::thread_read::thread_read_req(1, thread),
+        ];
+        for req in built {
+            let method = req["method"].as_str().unwrap_or_default();
+            assert!(
+                contract::CLIENT_METHODS.contains(&method),
+                "`{method}` is not in CLIENT_METHODS"
+            );
+        }
     }
 }

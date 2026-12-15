@@ -1,28 +1,21 @@
 #!/usr/bin/env bash
-# Expected types come from CURATED first, then the catalog's own `type`, so this
-# adds no third source of truth. The catalog header version must equal
-# CODEX_MIN_VERSION: schema, catalog and floor name one release.
+# Every key codex-catalog.toml lists must exist in a codex config.schema.json
+# with the type cctui renders it as. Expected types come from CURATED first,
+# then the catalog's own `type`. CI runs it against the latest codex release.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 schema="${1:-$repo_root/crates/cctui-server-accounts/src/settings_catalog/codex-config.schema.json}"
 catalog="${2:-$repo_root/crates/cctui-server-accounts/src/settings_catalog/codex-catalog.toml}"
 curated="${3:-$repo_root/crates/cctui-proto/src/codex_config.rs}"
-contract="${4:-$repo_root/crates/cctui-daemon/src/adapters/codex/contract.rs}"
 
 fail() { echo "::error::$*" >&2; exit 1; }
 
-for f in "$schema" "$catalog" "$curated" "$contract"; do
+for f in "$schema" "$catalog" "$curated"; do
   [ -f "$f" ] || fail "file not found: $f"
 done
 
-floor="$(sed -n 's/.*CODEX_MIN_VERSION: &str = "\([^"]*\)".*/\1/p' "$contract" | head -n1)"
-verified="$(sed -n 's/^# Verified against codex-cli \([0-9][0-9.]*[0-9]\)\.*$/\1/p' "$catalog" | head -n1)"
-[ -n "$floor" ]    || fail "could not read CODEX_MIN_VERSION from $contract"
-[ -n "$verified" ] || fail "could not read '# Verified against codex-cli X' from $catalog"
-[ "$floor" = "$verified" ] \
-  || fail "catalog verified against codex $verified but CODEX_MIN_VERSION is $floor; re-verify the catalog at the floor."
-echo "checking codex-catalog.toml against ${SCHEMA_LABEL:-$schema} (floor $floor)"
+echo "checking codex-catalog.toml against ${SCHEMA_LABEL:-$schema}"
 
 spec="$(
   sed -n 's/.*k("\([^"]*\)", TomlType::\([A-Za-z]*\)).*/C\t\1\t\2/p' "$curated"
@@ -68,5 +61,5 @@ report="$(jq -r --arg spec "$spec" '
 echo "$report" | column -t -s $'\t'
 
 bad="$(echo "$report" | grep -cv '^ok' || true)"
-[ "$bad" -eq 0 ] || fail "$bad catalogued codex key(s) missing upstream or retyped (codex $floor catalog)."
+[ "$bad" -eq 0 ] || fail "$bad catalogued codex key(s) missing upstream or retyped in ${SCHEMA_LABEL:-$schema}."
 echo "OK: every catalogued codex key exists upstream with the expected type."

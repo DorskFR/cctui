@@ -10,6 +10,8 @@ pub struct IndexSpec {
     pub table: &'static str,
     /// Everything after `ON <schema>.<table>`, as the migration writes it.
     pub tail: &'static str,
+    /// Needs the `transcript_search` schema.
+    pub search: bool,
 }
 
 impl IndexSpec {
@@ -30,6 +32,7 @@ pub const SPECS: [IndexSpec; 6] = [
               AND payload->>'role' = 'assistant'
               AND (payload->'meta') IS DISTINCT FROM 'true'::jsonb
               AND btrim(COALESCE(payload->>'text', payload->>'content', '')) <> ''",
+        search: false,
     },
     IndexSpec {
         name: "idx_stream_events_unread_boundary",
@@ -39,22 +42,31 @@ pub const SPECS: [IndexSpec; 6] = [
               AND (payload->>'role' = 'user'
                    OR (payload->>'role' = 'turn_annotation'
                        AND payload->>'annotation' = 'turn_duration'))",
+        search: false,
     },
     IndexSpec {
         name: "idx_search_chunks_junctions",
         table: "search_chunks",
         tail: "USING gin (public.search_junctions(body)) WITH (fastupdate=off)",
+        search: true,
     },
-    IndexSpec { name: "idx_session_blob_links_hash", table: "session_blob_links", tail: "(hash)" },
+    IndexSpec {
+        name: "idx_session_blob_links_hash",
+        table: "session_blob_links",
+        tail: "(hash)",
+        search: false,
+    },
     IndexSpec {
         name: "idx_session_attachments_hash",
         table: "session_attachments",
         tail: "(hash)",
+        search: false,
     },
     IndexSpec {
         name: "idx_daemon_blobs_created_at_hash",
         table: "daemon_blobs",
         tail: "(created_at, hash)",
+        search: false,
     },
 ];
 
@@ -77,9 +89,13 @@ enum State {
 const RETRY_FIRST: Duration = Duration::from_secs(30);
 const RETRY_MAX: Duration = Duration::from_mins(15);
 
-pub async fn task(pool: PgPool) {
+pub fn specs(search: bool) -> Vec<IndexSpec> {
+    SPECS.into_iter().filter(|spec| search || !spec.search).collect()
+}
+
+pub async fn task(pool: PgPool, search: bool) {
     let options = pool.connect_options();
-    repair(&options, "public", &SPECS, LOCK_KEY, tokio::time::sleep).await;
+    repair(&options, "public", &specs(search), LOCK_KEY, tokio::time::sleep).await;
 }
 
 /// Runs [`run`] until no index of `specs` is missing or invalid, backing off
@@ -340,6 +356,30 @@ mod tests {
             "no search_chunks table, no junction index"
         );
         assert_eq!(run(&mut conn, &db.schema, &SPECS, db.key).await.unwrap(), Outcome::Done);
+        db.drop().await;
+    }
+
+    #[tokio::test]
+    async fn search_indexes_are_left_alone_when_transcript_search_is_off() {
+        let Some(db) =
+            Scratch::new("search_indexes_are_left_alone_when_transcript_search_is_off").await
+        else {
+            return;
+        };
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "CREATE TABLE {}.search_chunks (LIKE public.search_chunks INCLUDING DEFAULTS)",
+            db.schema
+        )))
+        .execute(&mut db.connect().await)
+        .await
+        .expect("scratch search_chunks");
+        let options: PgConnectOptions = db.url.parse().expect("test db url");
+        repair(&options, &db.schema, &specs(false), db.key, |_| async {
+            panic!("search off leaves nothing pending")
+        })
+        .await;
+        assert!(db.index("idx_stream_events_unread_reply").await.is_some_and(|(v, ..)| v));
+        assert!(db.index("idx_search_chunks_junctions").await.is_none());
         db.drop().await;
     }
 

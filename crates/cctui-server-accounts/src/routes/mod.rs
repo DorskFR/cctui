@@ -4,6 +4,7 @@ pub mod account_pools;
 pub mod account_redirects;
 pub mod accounts;
 pub mod auth;
+pub mod cf_access;
 pub mod credentials;
 pub mod device_auth;
 pub mod gateway;

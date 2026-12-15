@@ -16,18 +16,13 @@ server_url?: string | null,
  */
 server_pid?: number | null, 
 /**
- * Version the adapter is written against, for the detected API
- * generation (v1 until one is detected).
+ * Version the running server reported when it was detected.
  */
-pinned_version: string, server_version?: string | null, 
+server_version?: string | null, 
 /**
  * Server API generation the running server was detected as: `v1` or `v2`.
  */
 api_generation?: string | null, 
-/**
- * Whether the running server matches [`Self::pinned_version`].
- */
-version_matches?: boolean | null, 
 /**
  * Whether a live command channel exists for this session.
  */
