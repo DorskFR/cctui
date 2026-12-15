@@ -1046,10 +1046,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[expect(
-        clippy::result_large_err,
-        reason = "tungstenite's accept_hdr_async callback signature"
-    )]
     async fn websocket_upgrade_rewrites_host_and_origin_to_the_loopback_dev_server() {
         let _serial = SERIAL.lock().await;
         fresh_registry();

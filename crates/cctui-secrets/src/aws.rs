@@ -294,7 +294,7 @@ mod tests {
     }
 
     fn manager(vars: &[(&str, &str)]) -> AwsSecretsManager {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        cctui_tls::install_crypto_provider();
         let vars: HashMap<String, String> =
             vars.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
         let ambient = AmbientAws::new(Box::new(FixedSource(creds())), clock());

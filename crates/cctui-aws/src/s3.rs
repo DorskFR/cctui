@@ -492,7 +492,7 @@ mod tests {
     }
 
     async fn serve(fake: Fake) -> String {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        cctui_tls::install_crypto_provider();
         let app = Router::new().route("/{*path}", any(handle)).with_state(fake);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

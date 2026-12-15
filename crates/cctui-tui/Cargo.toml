@@ -11,7 +11,7 @@ name = "cctui"
 path = "src/main.rs"
 
 [dependencies]
-rustls.workspace = true
+cctui-tls.workspace = true
 cctui-client.workspace = true
 cctui-clientcore.workspace = true
 cctui-proto.workspace = true

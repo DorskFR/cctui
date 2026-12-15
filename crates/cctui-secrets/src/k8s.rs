@@ -133,7 +133,7 @@ mod tests {
     }
 
     fn k8s_engines(base: String, dir: &tempfile::TempDir, token: &str) -> Engines {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        cctui_tls::install_crypto_provider();
         let path = dir.path().join("token");
         std::fs::write(&path, token).unwrap();
         Engines::new().with_k8s(Some(K8sClient::with_base(base, path, "dev".to_owned()).unwrap()))

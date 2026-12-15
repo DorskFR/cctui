@@ -171,7 +171,7 @@ struct EnrollResponse {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    cctui_tls::install_crypto_provider();
     let client = Client::builder().build()?;
 
     match cli.cmd {

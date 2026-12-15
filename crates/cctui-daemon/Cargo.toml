@@ -15,6 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 rustls.workspace = true
+cctui-tls.workspace = true
 cctui-proto.workspace = true
 cctui-crypto.workspace = true
 cctui-telemetry.workspace = true

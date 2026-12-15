@@ -48,7 +48,7 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Option<Self> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        cctui_tls::install_crypto_provider();
         let url = ["DATABASE_URL", "TEST_DATABASE_URL"]
             .iter()
             .filter_map(|key| std::env::var(key).ok())
