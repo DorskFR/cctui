@@ -16,7 +16,6 @@ RS
 
 catalog() {
   {
-    printf '# Verified against codex-cli %s.\n\n' "$1"
     printf '[[keys]]\nname = "hide_agent_reasoning"\ntag = "safe"\nsource = "schema"\ntype = "boolean"\n\n'
     printf '[[keys]]\nname = "history.persistence"\ntag = "care"\nsource = "schema"\ntype = "string"\n\n'
     printf '[[keys]]\nname = "model_context_window"\ntag = "care"\nsource = "schema"\ntype = "number"\n\n'
@@ -24,8 +23,6 @@ catalog() {
     printf '[[presets]]\nid = "quiet"\nname = "type = \\"x\\""\n'
   } > "$tmp/catalog.toml"
 }
-
-printf 'pub const CODEX_MIN_VERSION: &str = "0.153.4";\n' > "$tmp/contract.rs"
 
 schema() {
   local provider='"model_provider": {"type": "string"},'
@@ -46,7 +43,7 @@ schema() {
 JSON
 }
 
-run() { bash "$script" "$tmp/schema.json" "$tmp/catalog.toml" "$tmp/curated.rs" "$tmp/contract.rs"; }
+run() { bash "$script" "$tmp/schema.json" "$tmp/catalog.toml" "$tmp/curated.rs"; }
 
 failures=0
 expect() {
@@ -64,7 +61,7 @@ expect() {
   fi
 }
 
-catalog 0.153.4
+catalog
 schema boolean
 expect 0 "matching keys, \$ref-dotted paths and nullable integers pass"
 
@@ -75,8 +72,11 @@ schema boolean no
 expect 1 "a managed key dropped upstream fails"
 
 schema boolean
-catalog 0.144.1
-expect 1 "a catalog verified against another version than the floor fails"
+printf '# any header, no version needed\n' | cat - "$tmp/catalog.toml" > "$tmp/c2" && mv "$tmp/c2" "$tmp/catalog.toml"
+expect 0 "the catalog names no codex version and needs none"
+
+rm "$tmp/schema.json"
+expect 1 "a missing schema fails rather than passing empty"
 
 [ "$failures" -eq 0 ] || exit 1
 echo "all schema-drift cases passed"

@@ -55,6 +55,7 @@ impl Tracker {
             }
             Event::StepStarted(_) => vec![Signal::AssistantActive],
             Event::StepEnded(step) => self.usage(session_id, step).into_iter().collect(),
+            Event::StepFailed(failure) if is_abort(failure.error.as_ref()) => Vec::new(),
             Event::StepFailed(failure) => {
                 let text = failure_text(failure.error.as_ref());
                 vec![working(Some(format!("step failed: {text}")))]
@@ -168,23 +169,24 @@ impl Tracker {
                     thoughts = ordinal + 1;
                     out.extend(self.text(message_id, ordinal, text, true));
                 }
-                Part::Tool { id, name, input, state, content, error } => {
+                Part::Tool(tool) => {
+                    let status = tool.status();
                     let failed =
-                        error.is_some() || matches!(state.as_deref(), Some("failed" | "error"));
+                        tool.error().is_some() || matches!(status, Some("failed" | "error"));
                     let done = failed
-                        || matches!(state.as_deref(), Some("success" | "completed"))
-                        || (state.is_none() && !content.is_empty());
+                        || matches!(status, Some("success" | "completed"))
+                        || (status.is_none() && !tool.content().is_empty());
                     if done {
                         out.extend(self.tool_done(ToolEnd {
-                            id,
-                            name: name.clone(),
-                            input: input.clone(),
-                            content,
-                            error: error.as_ref(),
+                            id: &tool.id,
+                            name: tool.name.clone(),
+                            input: tool.input().cloned(),
+                            content: tool.content(),
+                            error: tool.error(),
                             failed,
                         }));
                     } else {
-                        self.remember(id.clone(), name.clone(), input.clone());
+                        self.remember(tool.id.clone(), tool.name.clone(), tool.input().cloned());
                     }
                 }
                 Part::Other => {}
@@ -318,6 +320,11 @@ fn content_text(content: &[Value]) -> String {
         .filter_map(|c| c.get("text").and_then(Value::as_str))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// An interrupt's own step failure; `session.execution.interrupted` follows.
+fn is_abort(error: Option<&Value>) -> bool {
+    error.and_then(|e| e.get("type")).and_then(Value::as_str) == Some("aborted")
 }
 
 fn failure_text(error: Option<&Value>) -> String {
@@ -681,8 +688,8 @@ mod tests {
         let pending: Vec<Message> = serde_json::from_value(json!([
             { "id": "msg_u", "type": "user", "text": "go" },
             { "id": "msg_a", "type": "assistant", "content": [
-                { "type": "tool", "id": "call_7", "name": "read",
-                  "input": { "path": "a.rs" }, "state": "running" } ] }
+                { "type": "tool", "id": "call_7", "name": "read", "time": { "created": 1 },
+                  "state": { "status": "running", "input": { "path": "a.rs" }, "metadata": {} } } ] }
         ]))
         .unwrap();
         assert!(texts(&tracker.catch_up("ses_1", &pending)).is_empty());
@@ -699,8 +706,9 @@ mod tests {
         let mut tracker = Tracker::default();
         let failed: Vec<Message> = serde_json::from_value(json!([
             { "id": "msg_a", "type": "assistant", "content": [
-                { "type": "tool", "id": "call_8", "name": "edit", "state": "failed",
-                  "error": { "type": "permission.rejected", "message": "user said no" } } ] }
+                { "type": "tool", "id": "call_8", "name": "edit", "time": { "created": 1 },
+                  "state": { "status": "error", "input": {},
+                    "error": { "type": "permission.rejected", "message": "user said no" } } } ] }
         ]))
         .unwrap();
         let got = rows(&tracker.catch_up("ses_1", &failed));
@@ -730,6 +738,154 @@ mod tests {
         let got: Vec<&str> =
             tracker.signals("ses_1", decode(succeeded)).iter().map(label).collect();
         assert_eq!(got, vec!["turn-end"], "a new turn ends normally");
+    }
+
+    const FIXTURE_2_5: &str = include_str!("../fixtures/v2_5_events.sse");
+    const SESSION_2_5: &str = "ses_d890158c9ffeLxnNkiHdkeDvZO";
+    const FORK_2_5: &str = "ses_d890107e1ffekoUREwSjiRjd7Q";
+
+    fn replay_2_5() -> Vec<Signal> {
+        let mut tracker = Tracker::default();
+        let mut out = Vec::new();
+        for raw in SseDecoder::new().push(FIXTURE_2_5) {
+            let evt = Event::decode(&raw).unwrap();
+            match evt.session_id().map(str::to_owned) {
+                Some(id) if id == SESSION_2_5 => out.extend(tracker.signals(&id, evt)),
+                Some(id) => assert_eq!(id, FORK_2_5),
+                None => {}
+            }
+        }
+        out
+    }
+
+    /// Four turns: a tool call behind a permission then reasoning and an
+    /// answer, two retried turns the user interrupted, and a turn the provider
+    /// rejected.
+    #[test]
+    fn the_recorded_2_5_stream_maps_turn_by_turn() {
+        let got: Vec<&str> = replay_2_5().iter().map(label).collect();
+        assert_eq!(
+            got,
+            vec![
+                "tempo",
+                "rows",
+                "assistant",
+                "ask",
+                "replied",
+                "rows",
+                "usage",
+                "assistant",
+                "rows",
+                "rows",
+                "usage",
+                "turn-end",
+                "tempo",
+                "rows",
+                "assistant",
+                "tempo",
+                "assistant",
+                "tempo",
+                "turn-end",
+                "tempo",
+                "rows",
+                "assistant",
+                "tempo",
+                "assistant",
+                "tempo",
+                "assistant",
+                "tempo",
+                "turn-end",
+                "tempo",
+                "rows",
+                "assistant",
+                "tempo",
+                "failed",
+                "turn-end",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_2_5_stream_reaches_the_transcript_with_tool_reasoning_and_usage() {
+        let signals = replay_2_5();
+        assert_eq!(
+            texts(&signals),
+            vec![
+                "list the files",
+                "call call_1",
+                "result total 8\ndrwxrwxr-x 2 worker worker 4096 Dec 15 08:58 .\ndrwxrwxr-x 4 \
+                 worker worker 4096 Dec 15 08:58 ..\n",
+                "The listing is short.",
+                "All done.",
+                "again",
+                "third",
+                "fourth",
+            ]
+        );
+        let usage: Vec<(String, u64, u64)> = signals
+            .into_iter()
+            .filter_map(|s| match s {
+                Signal::Usage(evt) => match *evt {
+                    AdapterEvent::TokenUsage {
+                        message_id, input_tokens, output_tokens, ..
+                    } => Some((message_id, input_tokens, output_tokens)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            usage,
+            vec![
+                ("msg_276feb9f4001M56WczZAOCoiCK".to_owned(), 90, 10),
+                ("msg_276fed5b5001saLVcpglZeJ1Yq".to_owned(), 100, 5),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_interrupts_aborted_step_says_nothing_but_a_provider_rejection_does() {
+        let signals = replay_2_5();
+        let details: Vec<&str> = signals
+            .iter()
+            .filter_map(|s| match s {
+                Signal::Tempo { detail: Some(d), .. } => Some(d.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(details.iter().all(|d| !d.contains("aborted")), "{details:?}");
+        assert_eq!(details.len(), 6, "five retries and one rejected step: {details:?}");
+        assert_eq!(details[5], "step failed: provider.invalid-request: model not found: mock");
+
+        let aborted = r#"{"type":"session.step.failed","data":{"sessionID":"ses_1",
+            "assistantMessageID":"msg_1","error":{"type":"aborted","message":"Step interrupted"}}}"#;
+        assert!(Tracker::default().signals("ses_1", decode(aborted)).is_empty());
+    }
+
+    #[test]
+    fn a_2_5_catch_up_after_a_drop_recovers_the_tool_reasoning_and_answer_once() {
+        let page: super::super::client::MessagePage =
+            serde_json::from_str(include_str!("../fixtures/v2_5_history.json")).unwrap();
+        let mut tracker = Tracker::default();
+        let step = r#"{"type":"session.step.started","data":{"sessionID":"ses_1",
+            "assistantMessageID":"msg_276feb9f4001M56WczZAOCoiCK"}}"#;
+        assert_eq!(tracker.signals("ses_1", decode(step)).len(), 1);
+
+        let got = tracker.catch_up("ses_1", &page.data);
+        let got = texts(&got);
+        assert_eq!(got.len(), 4, "{got:?}");
+        assert_eq!(got[0], "call call_1");
+        assert!(got[1].starts_with("result total 8\n"), "{got:?}");
+        assert_eq!(got[2..], ["The listing is short.", "All done."]);
+        assert!(tracker.catch_up("ses_1", &page.data).is_empty(), "a second read adds nothing");
+    }
+
+    #[test]
+    fn a_2_5_catch_up_with_nothing_streamed_replays_the_failed_last_turn_as_nothing() {
+        let page: super::super::client::MessagePage =
+            serde_json::from_str(include_str!("../fixtures/v2_5_history.json")).unwrap();
+        assert!(turn_settled(&page.data));
+        assert!(texts(&Tracker::default().catch_up("ses_1", &page.data)).is_empty());
     }
 
     #[test]
