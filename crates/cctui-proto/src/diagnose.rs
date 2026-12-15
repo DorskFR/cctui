@@ -261,7 +261,7 @@ pub struct CodexDiagnose {
     /// Discovered `codex app-server` version (from the `initialize` userAgent).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_version: Option<String>,
-    /// `CODEX_MIN_VERSION`, also what the worker image installs.
+    /// The oldest codex whose stable protocol has `thread/turns/list`.
     pub min_version: String,
     /// Whether the discovered version is at or above `min_version`.
     #[serde(default, skip_serializing_if = "Option::is_none")]

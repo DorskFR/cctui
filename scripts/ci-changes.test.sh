@@ -120,6 +120,8 @@ ui_nginx() { write webui/nginx.conf 'server {}'; }
 worker_base() { write deploy/worker.Dockerfile 'FROM scratch'; }
 worker_sample() { write deploy/examples/worker-agents/Dockerfile 'FROM scratch'; }
 harness_check() { write scripts/check-worker-image-harness.sh 'exit 0'; }
+harness_check_test() { write scripts/check-worker-image-harness.test.sh 'exit 0'; }
+codex_protocol_check() { write scripts/check-codex-protocol.sh 'exit 0'; }
 e2e_spec() { write webui/e2e/tiles-docks.spec.ts 'test(1);'; }
 e2e_config() { write webui/playwright.config.ts 'export default {};'; }
 tile_src() { write webui/src/lib/components/Tiles/DockBar.svelte '<div></div>'; }
@@ -163,6 +165,8 @@ change "a webui source change skips the deploy suites" deploy=false -- ui_src
 change "the worker base builds the agents sample" worker=true deploy=true -- worker_base
 change "the agents sample builds itself" worker=true deploy=true -- worker_sample
 change "the harness check builds the agents sample" worker=true deploy=false -- harness_check
+change "the harness check self-test builds the agents sample" worker=true deploy=false -- harness_check_test
+change "the codex protocol check skips the agents sample" worker=false deploy=false rust=false -- codex_protocol_check
 change "another Dockerfile skips the agents sample" worker=false -- deploy_file
 change "a crate change skips the agents sample" worker=false -- rust_src
 change "a spec change runs e2e" e2e=true webui=true -- e2e_spec

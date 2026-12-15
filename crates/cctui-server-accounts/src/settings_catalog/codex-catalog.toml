@@ -1,10 +1,9 @@
 # Codex config.toml settings catalog — policy tags and labels over the vendored
-# `codex-config.schema.json` (codex-rs/core/config.schema.json at the tag below).
+# `codex-config.schema.json` (codex-rs/core/config.schema.json).
 #
 # Reference: https://learn.chatgpt.com/docs/config-file/config-reference
-# Verified against codex-cli 0.163.0.
-# The version above must equal contract::CODEX_MIN_VERSION, and the vendored
-# schema must be that release's; scripts/check-codex-schema-drift.sh enforces both.
+# scripts/check-codex-schema-drift.sh checks every key below against the
+# latest codex release's config schema.
 #
 # Policy tags:
 #   safe    — good per-account default, low blast radius

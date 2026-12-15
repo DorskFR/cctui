@@ -673,7 +673,7 @@ mod tests {
     fn codex_section() -> cctui_proto::diagnose::CodexDiagnose {
         cctui_proto::diagnose::CodexDiagnose {
             codex_version: None,
-            min_version: "0.153.0".into(),
+            min_version: "0.151.0".into(),
             version_supported: None,
             transport: "stdio".into(),
             app_server_pid: None,

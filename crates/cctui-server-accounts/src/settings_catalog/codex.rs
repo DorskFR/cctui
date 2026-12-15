@@ -3,7 +3,7 @@
 //! The openai-family half of [`super`], sharing its [`Catalog`] /
 //! [`SettingKey`] / [`Preset`] types so the endpoint, the validation and the
 //! webui editor are family-agnostic. `codex-config.schema.json` is codex's own
-//! `config.schema.json` vendored at the `CODEX_MIN_VERSION` release; keys it
+//! `config.schema.json`, vendored from a recent release; keys it
 //! covers are `source = "schema"`, the rest are hand-maintained against
 //! <https://learn.chatgpt.com/docs/config-file/config-reference>.
 //!

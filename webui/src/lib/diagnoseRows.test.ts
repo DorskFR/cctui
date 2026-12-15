@@ -153,7 +153,7 @@ describe('diagnoseRows: dead daemon', () => {
 
 	it('appends the codex stderr tail when the report has one', () => {
 		const cx = {
-			min_version: '0.1.0',
+			min_version: '0.151.0',
 			transport: 'stdio',
 			live: false,
 			registered: true,
@@ -195,6 +195,37 @@ describe('diagnoseRows: other failures', () => {
 	it('flags a dead claude socket orange', () => {
 		const d = daemon({ claude_socket: fact({ path: null, live: false, candidates: [] }) });
 		expect(block(diagnoseRows(session(), report({ daemon: d }), NOW), 'transport').status).toBe('warn');
+	});
+});
+
+describe('diagnoseRows: codex', () => {
+	const codex = (over: Partial<CodexDiagnose> = {}): CodexDiagnose =>
+		({
+			codex_version: '0.177.4',
+			min_version: '0.151.0',
+			version_supported: true,
+			transport: 'stdio',
+			app_server_pid: 4242,
+			live: true,
+			registered: true,
+			turn_status: 'idle',
+			pending_rpc_count: 0,
+			pending_rpc_methods: [],
+			...over
+		}) as unknown as CodexDiagnose;
+	const processStatus = (cx: CodexDiagnose) =>
+		block(diagnoseRows(session(), report({ daemon: daemon({ codex: cx }) }), NOW), 'process').status;
+
+	it('keeps a codex at or above the protocol minimum green', () => {
+		expect(processStatus(codex())).toBe('ok');
+	});
+
+	it('flags a codex below the protocol minimum orange', () => {
+		expect(processStatus(codex({ codex_version: '0.150.0', version_supported: false }))).toBe('warn');
+	});
+
+	it('does not flag a codex whose version was not discovered', () => {
+		expect(processStatus(codex({ codex_version: null, version_supported: null }))).toBe('ok');
 	});
 });
 

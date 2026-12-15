@@ -31,9 +31,9 @@ It ships **no agent CLI** and no general tooling (no Node, `gh`, `ripgrep`,
 needs an image built `FROM` it with the agents the deployment runs:
 `deploy/examples/worker-agents` is a sample with one build-arg switch per
 agent and per tool group, and its README lists the rules a derived image
-keeps (start as root, the entrypoint, the label). The agent version floors
-and pins live in that sample; `scripts/check-worker-image-harness.sh` checks a
-built image against them.
+keeps (start as root, the entrypoint, the label). The sample installs the
+latest release of each agent; `scripts/check-worker-image-harness.sh` checks
+that every agent in a built image runs and reports a version.
 
 ### No agent installed
 
@@ -1653,8 +1653,7 @@ SDK. Rationale:
 - **No Python runtime in the worker.** The SDK is a Python library that pins its
   own Codex runtime; adopting it would add a Python layer (and a second,
   independently-versioned Codex) to an image that already ships the `codex`
-  binary (`ARG CODEX_VERSION`, the floor drift-checked against
-  `contract::CODEX_MIN_VERSION`). `codex exec` reuses that one binary.
+  binary. `codex exec` reuses that one binary.
 - **Reuses existing hardening.** `phase_codex_config` already writes a locked-down
   `config.toml` (approvals off, full-access sandbox — the pod is the sandbox — and
   the cctui gateway model provider). `codex exec` honours it verbatim; the SDK

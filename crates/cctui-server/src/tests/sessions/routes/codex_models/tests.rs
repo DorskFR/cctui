@@ -42,7 +42,40 @@ async fn an_unreachable_npm_leaves_the_caller_with_no_version() {
     let client = crate::build_http_client();
     let dead = "http://127.0.0.1:1/";
     assert_eq!(fetch_latest_codex_version(&client, dead).await, None);
-    assert_eq!(resolve_client_version(None, None), BUNDLED_CODEX_CLIENT_VERSION);
+    assert_eq!(resolve_client_version(None, None), None);
+}
+
+#[tokio::test]
+async fn an_unreachable_npm_falls_back_to_the_installed_codex() {
+    if codex_version_pin().is_some() {
+        return;
+    }
+    let client = crate::build_http_client();
+    let cache = std::sync::Mutex::new(None);
+    let dead = "http://127.0.0.1:1/";
+
+    let (version, moved) = resolve_latest_into(&client, dead, &cache, Some("0.170.2")).await;
+    assert_eq!(version.as_deref(), Some("0.170.2"));
+    assert!(moved, "learning a version from a machine is a refetch");
+
+    let (version, moved) = resolve_latest_into(&client, dead, &cache, Some("0.171.0")).await;
+    assert_eq!(version.as_deref(), Some("0.170.2"), "the cached version outranks a machine report");
+    assert!(!moved);
+}
+
+#[tokio::test]
+async fn no_npm_and_no_machine_resolves_no_client_version() {
+    if codex_version_pin().is_some() {
+        return;
+    }
+    let client = crate::build_http_client();
+    let cache = std::sync::Mutex::new(None);
+    let (version, moved) = resolve_latest_into(&client, "http://127.0.0.1:1/", &cache, None).await;
+    assert_eq!(version, None);
+    assert!(!moved);
+    let stamped = cache.lock().unwrap().clone().unwrap();
+    assert_eq!(stamped.version, None);
+    assert!(Utc::now() - stamped.fetched_at < LATEST_VERSION_TTL);
 }
 
 #[tokio::test]
@@ -76,13 +109,13 @@ async fn a_moved_version_is_reported_once_and_is_cached_after() {
     let client = crate::build_http_client();
     let cache = std::sync::Mutex::new(None);
 
-    let (version, moved) = resolve_latest_into(&client, &url, &cache).await;
-    assert_eq!(version, "0.157.0");
-    assert!(moved, "moving off the bundled {BUNDLED_CODEX_CLIENT_VERSION} is a refetch");
-    assert_eq!(cache.lock().unwrap().as_ref().unwrap().version, "0.157.0");
+    let (version, moved) = resolve_latest_into(&client, &url, &cache, Some("0.150.0")).await;
+    assert_eq!(version.as_deref(), Some("0.157.0"), "npm outranks a machine report");
+    assert!(moved, "the first resolved version is a refetch");
+    assert_eq!(cache.lock().unwrap().as_ref().unwrap().version.as_deref(), Some("0.157.0"));
 
-    let (version, moved) = resolve_latest_into(&client, &url, &cache).await;
-    assert_eq!(version, "0.157.0");
+    let (version, moved) = resolve_latest_into(&client, &url, &cache, None).await;
+    assert_eq!(version.as_deref(), Some("0.157.0"));
     assert!(!moved, "an unchanged version must not refetch the catalogs");
     assert_eq!(served.await.unwrap().len(), 2);
 }
@@ -95,11 +128,12 @@ async fn an_unreachable_npm_keeps_the_last_good_version_and_never_moves() {
     let (url, served) = one_shot(r#"{"version":"0.157.0"}"#).await;
     let client = crate::build_http_client();
     let cache = std::sync::Mutex::new(None);
-    assert!(resolve_latest_into(&client, &url, &cache).await.1);
+    assert!(resolve_latest_into(&client, &url, &cache, None).await.1);
     served.await.unwrap();
 
-    let (version, moved) = resolve_latest_into(&client, "http://127.0.0.1:1/", &cache).await;
-    assert_eq!(version, "0.157.0");
+    let (version, moved) =
+        resolve_latest_into(&client, "http://127.0.0.1:1/", &cache, Some("0.160.0")).await;
+    assert_eq!(version.as_deref(), Some("0.157.0"));
     assert!(!moved);
     let stamped = cache.lock().unwrap().as_ref().unwrap().fetched_at;
     assert!(Utc::now() - stamped < LATEST_VERSION_TTL);
