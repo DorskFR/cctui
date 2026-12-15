@@ -14,12 +14,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use bollard::Docker;
-use bollard::container::{
-    Config as ContainerConfig, CreateContainerOptions, RemoveContainerOptions,
-    StartContainerOptions,
-};
 use bollard::errors::Error as DockerError;
-use bollard::models::{ContainerStateStatusEnum, HostConfig};
+use bollard::models::{ContainerCreateBody, ContainerStateStatusEnum, HostConfig};
+use bollard::query_parameters::{CreateContainerOptionsBuilder, RemoveContainerOptions};
 use cctui_dispatcher_core::{
     Dispatcher, HandleState, SpawnOutcome, build_env, dedup_source, label_safe, worker_name,
 };
@@ -59,6 +56,7 @@ impl Spawner {
             Some(host) => Docker::connect_with_http(host, 60, bollard::API_DEFAULT_VERSION)?,
             None => Docker::connect_with_local_defaults()?,
         };
+        let docker = docker.negotiate_version().await?;
         docker.ping().await?;
         let exits = Arc::new(Exits::default());
         exits::watch(docker.clone(), Arc::clone(&exits), format!("{LABEL_ORIGIN}={ORIGIN}"));
@@ -147,7 +145,7 @@ impl Dispatcher for Spawner {
         let host_config =
             Self::host_config(&self.mounts, self.network.as_deref(), self.confinement.egress);
 
-        let config = ContainerConfig {
+        let config = ContainerCreateBody {
             image: Some(self.image.clone()),
             env: Some(env),
             labels: Some(labels),
@@ -169,9 +167,7 @@ impl Dispatcher for Spawner {
             Err(e) => anyhow::bail!("creating container: {e}"),
         }
 
-        if let Err(e) =
-            self.docker.start_container(&name, None::<StartContainerOptions<String>>).await
-        {
+        if let Err(e) = self.docker.start_container(&name, None).await {
             if let Err(cleanup) = self.remove(&name).await {
                 tracing::warn!(container = %name, error = %cleanup, "removing the unstarted container failed");
             }
@@ -234,8 +230,8 @@ impl Dispatcher for Spawner {
 }
 
 impl Spawner {
-    async fn create(&self, name: &str, config: ContainerConfig<String>) -> Result<(), DockerError> {
-        let opts = CreateContainerOptions { name: name.to_owned(), platform: None };
+    async fn create(&self, name: &str, config: ContainerCreateBody) -> Result<(), DockerError> {
+        let opts = CreateContainerOptionsBuilder::new().name(name).build();
         self.docker.create_container(Some(opts), config).await.map(drop)
     }
 
