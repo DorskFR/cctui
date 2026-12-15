@@ -6,11 +6,11 @@ name: schema-drift
 # machine-readable half is stale and should be re-vendored + the hand-maintained
 # delta (catalog.toml) reviewed for newly added / removed keys.
 #
-# The `codex` job does the same for codex's config.schema.json, pinned to the
-# CODEX_MIN_VERSION release, and checks that every codex-catalog.toml key still
-# exists upstream with the type cctui renders it as.
+# The codex jobs check the latest codex release: every codex-catalog.toml key
+# must still exist in its config.schema.json with the type cctui renders it as,
+# and every app-server method cctui uses must still be in its stable protocol.
 #
-# Neither job edits the repo; it only flags drift so a human re-vendors on purpose.
+# No job edits the repo; it only flags drift so a human re-vendors on purpose.
 
 on:
   schedule:
@@ -24,7 +24,12 @@ on:
       - "crates/cctui-server-accounts/src/settings_catalog/codex-catalog.toml"
       - "crates/cctui-proto/src/codex_config.rs"
       - "crates/cctui-daemon/src/adapters/codex/contract.rs"
+      - "crates/cctui-daemon/src/adapters/codex/schema/**"
       - "scripts/check-codex-schema-drift.sh"
+      - "scripts/check-codex-schema-drift.test.sh"
+      - "scripts/check-codex-protocol.sh"
+      - "scripts/check-codex-protocol.test.sh"
+      - "deploy/examples/worker-agents/fetch-release.sh"
       - ".github/workflows/schema-drift.yml"
 
 permissions:
@@ -80,7 +85,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   codex:
-    name: codex catalog keys vs upstream config schema
+    name: codex catalog keys vs the latest config schema
     runs-on: ubuntu-latest
     env:
       VENDORED: crates/cctui-server-accounts/src/settings_catalog/codex-config.schema.json
@@ -90,53 +95,71 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Resolve the floor and upstream latest versions
+      - name: Self-test
+        run: bash scripts/check-codex-schema-drift.test.sh
+
+      - name: Fetch the latest release's config schema
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          floor="$(sed -n 's/.*CODEX_MIN_VERSION: &str = "\([^"]*\)".*/\1/p' crates/cctui-daemon/src/adapters/codex/contract.rs | head -n1)"
-          latest="$(curl -fsSL https://api.github.com/repos/openai/codex/releases/latest \
-            | sed -n 's/.*"tag_name": *"rust-v\([0-9.]*\)".*/\1/p' | head -n1)"
-          echo "FLOOR=$floor" >> "$GITHUB_ENV"
+          latest="$(gh api repos/openai/codex/releases/latest --jq .tag_name)"
           echo "LATEST=$latest" >> "$GITHUB_ENV"
-          curl -fsSL "https://raw.githubusercontent.com/openai/codex/rust-v$floor/$SCHEMA_PATH" -o /tmp/floor-schema.json
-          curl -fsSL "https://raw.githubusercontent.com/openai/codex/rust-v$latest/$SCHEMA_PATH" -o /tmp/latest-schema.json
+          curl -fsSL "https://raw.githubusercontent.com/openai/codex/$latest/$SCHEMA_PATH" -o /tmp/latest-schema.json
 
-      - name: Vendored schema is the floor release's
-        run: |
-          set -euo pipefail
-          jq -S . "$VENDORED" > /tmp/vendored.norm.json
-          jq -S . /tmp/floor-schema.json > /tmp/floor.norm.json
-          if ! diff -u /tmp/vendored.norm.json /tmp/floor.norm.json; then
-            echo "::error::$VENDORED is not codex $FLOOR's $SCHEMA_PATH."
-            echo "Re-vendor it: curl -fsSL https://raw.githubusercontent.com/openai/codex/rust-v$FLOOR/$SCHEMA_PATH -o $VENDORED"
-            exit 1
-          fi
+      - name: Catalogued keys exist in the vendored schema
+        run: SCHEMA_LABEL="the vendored schema" bash scripts/check-codex-schema-drift.sh "$VENDORED"
 
-      - name: Catalogued keys exist at the floor with the expected type
-        run: SCHEMA_LABEL="codex $FLOOR" scripts/check-codex-schema-drift.sh "$VENDORED"
+      - name: Catalogued keys exist in the latest release
+        run: SCHEMA_LABEL="codex $LATEST" bash scripts/check-codex-schema-drift.sh /tmp/latest-schema.json
 
-      - name: Catalogued keys vs upstream latest
+      - name: Report new / removed top-level properties since the vendored schema
         if: always()
         run: |
           set -euo pipefail
-          if [ "$LATEST" = "$FLOOR" ]; then
-            echo "Floor $FLOOR is upstream latest; nothing more to check."
-          elif ! SCHEMA_LABEL="codex $LATEST" scripts/check-codex-schema-drift.sh /tmp/latest-schema.json; then
-            echo "::warning::Raising CODEX_MIN_VERSION from $FLOOR to $LATEST would break catalogued keys; fix codex-catalog.toml and CURATED with the bump."
-          fi
-
-      - name: Report new / removed top-level properties since the floor
-        if: always()
-        run: |
-          set -euo pipefail
-          jq -r '.properties | keys[]' "$VENDORED" | sort > /tmp/floor.keys
+          jq -r '.properties | keys[]' "$VENDORED" | sort > /tmp/vendored.keys
           jq -r '.properties | keys[]' /tmp/latest-schema.json | sort > /tmp/latest.keys
           {
-            echo "### Codex config property drift ($FLOOR → $LATEST)"
+            echo "### Codex config property drift (vendored → $LATEST)"
             echo '```'
             echo "added upstream (not vendored):"
-            comm -13 /tmp/floor.keys /tmp/latest.keys || true
+            comm -13 /tmp/vendored.keys /tmp/latest.keys || true
             echo "removed upstream (still vendored):"
-            comm -23 /tmp/floor.keys /tmp/latest.keys || true
+            comm -23 /tmp/vendored.keys /tmp/latest.keys || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  codex-protocol:
+    name: codex app-server methods vs the latest release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Self-test
+        run: bash scripts/check-codex-protocol.test.sh
+
+      - name: Retained schema bundle
+        run: SCHEMA_LABEL="the retained bundle" bash scripts/check-codex-protocol.sh
+
+      - name: Install the latest codex
+        run: |
+          set -euo pipefail
+          sh deploy/examples/worker-agents/fetch-release.sh openai/codex '^rust-v[0-9]+\.[0-9]+\.[0-9]+$' \
+            codex-package-x86_64-unknown-linux-musl.tar.gz "$RUNNER_TEMP/codex.tar.gz"
+          mkdir -p "$RUNNER_TEMP/codex"
+          tar -xzf "$RUNNER_TEMP/codex.tar.gz" -C "$RUNNER_TEMP/codex"
+          echo "CODEX=$RUNNER_TEMP/codex/bin/codex" >> "$GITHUB_ENV"
+
+      - name: Generate its stable app-server schema
+        run: |
+          set -euo pipefail
+          "$CODEX" --version | tee /tmp/codex-version
+          "$CODEX" app-server generate-json-schema --out /tmp/codex-schema
+          echo "LATEST=$(grep -oE '[0-9]+\.[0-9]+\.[0-9]+' /tmp/codex-version | head -n1)" >> "$GITHUB_ENV"
+
+      - name: Every method cctui uses is in the latest release
+        run: |
+          SCHEMA_LABEL="codex $LATEST" bash scripts/check-codex-protocol.sh \
+            /tmp/codex-schema/codex_app_server_protocol.schemas.json

@@ -101,18 +101,19 @@ class Auth {
 	 *  using the same origin that received the application cookie. */
 	async #tryCloudflareAccess(): Promise<void> {
 		this.cfAccessError = null;
-		// If discovery fails, we cannot tell whether this server hides the form.
-		this.cfAccessOnly = true;
+		// Servers without Access answer 401 or 404 here: only `only: true` hides the form.
+		this.cfAccessOnly = false;
+		let only: unknown;
 		try {
 			const cfg = await apiFetch(`${apiBase()}/auth/cf-access`, { cache: 'no-store' });
-			if (cfg.status === 404 || cfg.status === 405) {
-				this.cfAccessOnly = false;
-				return;
-			}
-			if (!cfg.ok) throw new Error('Cloudflare Access settings unavailable');
-			const { only } = await cfg.json();
-			if (typeof only !== 'boolean') throw new Error('Invalid Cloudflare Access settings');
-			this.cfAccessOnly = only;
+			if (!cfg.ok) return;
+			({ only } = await cfg.json());
+		} catch {
+			return;
+		}
+		if (typeof only !== 'boolean') return;
+		this.cfAccessOnly = only;
+		try {
 			const res = await apiFetch(`${apiBase()}/auth/cf-access`, { method: 'POST' });
 			if (res.status === 204) {
 				this.#signedIn();

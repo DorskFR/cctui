@@ -201,4 +201,20 @@ describe('Cloudflare Access sign-in', () => {
 		expect(auth.isAuthed).toBe(false);
 		expect(apiFetch).toHaveBeenCalledTimes(2);
 	});
+
+	it.each([
+		['refused', () => refused()],
+		['an outage', () => new Response('', { status: 503 })],
+		['a network error', () => Promise.reject(new TypeError('Failed to fetch'))],
+		['no flag', () => Response.json({})],
+		['not json', () => new Response('<html>', { status: 200 })]
+	])('keeps the token form when discovery answers %s', async (_, answer) => {
+		apiFetch.mockResolvedValueOnce(refused()).mockImplementationOnce(answer as () => Promise<Response>);
+		await auth.init();
+		expect(auth.cfAccessOnly).toBe(false);
+		expect(auth.cfAccessError).toBeNull();
+		expect(auth.isAuthed).toBe(false);
+		expect(auth.checking).toBe(false);
+		expect(apiFetch).toHaveBeenCalledTimes(2);
+	});
 });

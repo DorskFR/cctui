@@ -55,10 +55,6 @@ pub enum SilenceReason {
         count: u32,
     },
     OpencodeIdle,
-    OpencodeVersion {
-        version: String,
-        pinned: String,
-    },
     OpencodeNotLive,
 }
 
@@ -151,14 +147,6 @@ pub fn opencode_silence_reasons(oc: &OpenCodeDiagnose, generated_at_ms: i64) -> 
     if !working {
         out.push(SilenceReason::OpencodeIdle);
     }
-    if oc.version_matches == Some(false)
-        && let Some(version) = &oc.server_version
-    {
-        out.push(SilenceReason::OpencodeVersion {
-            version: version.clone(),
-            pinned: oc.pinned_version.clone(),
-        });
-    }
     if !oc.live {
         out.push(SilenceReason::OpencodeNotLive);
     }
@@ -214,10 +202,8 @@ mod tests {
         OpenCodeDiagnose {
             server_url: None,
             server_pid: None,
-            pinned_version: "1.19.3".into(),
             server_version: Some("1.19.3".into()),
             api_generation: Some("v1".into()),
-            version_matches: Some(true),
             live: true,
             owned_sessions: vec!["ses_1".into()],
             turn_status: "working".into(),
@@ -375,12 +361,10 @@ mod tests {
     }
 
     #[test]
-    fn a_pending_permission_an_idle_turn_a_version_drift_and_a_dead_server_all_report() {
+    fn a_pending_permission_an_idle_turn_and_a_dead_server_all_report() {
         let oc = OpenCodeDiagnose {
             pending_permissions: vec!["perm_1".into(), "perm_2".into()],
             turn_status: "idle".into(),
-            server_version: Some("1.20.0".into()),
-            version_matches: Some(false),
             live: false,
             ..opencode()
         };
@@ -389,12 +373,16 @@ mod tests {
             vec![
                 SilenceReason::OpencodeAwaitingPermission { count: 2 },
                 SilenceReason::OpencodeIdle,
-                SilenceReason::OpencodeVersion {
-                    version: "1.20.0".into(),
-                    pinned: "1.19.3".into()
-                },
                 SilenceReason::OpencodeNotLive,
             ]
         );
+    }
+
+    #[test]
+    fn any_server_version_is_healthy() {
+        for version in ["1.19.3", "2.0.27", "2.5.1", "3.0.0-beta.1"] {
+            let oc = OpenCodeDiagnose { server_version: Some(version.into()), ..opencode() };
+            assert_eq!(opencode_silence_reasons(&oc, NOW), vec![], "{version}");
+        }
     }
 }

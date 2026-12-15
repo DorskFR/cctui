@@ -218,9 +218,8 @@ fn str_of(v: &serde_json::Value, key: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Probe the binary. The version is not enforced (opencode ships several
-/// releases a week) but a mismatch against the pinned one is logged, and an
-/// absent binary fails loudly instead of at the first spawn.
+/// The installed binary's `--version`; an absent binary fails here instead of
+/// at the first spawn.
 pub async fn probe_version(bin: &str) -> Result<String> {
     let out = Command::new(bin)
         .arg("--version")
@@ -400,15 +399,7 @@ impl OpenCodeSession {
         let cwd = std::path::PathBuf::from(&self.params.cwd);
         anyhow::ensure!(cwd.is_dir(), "working_dir does not exist: {}", self.params.cwd);
 
-        let version = probe_version(&self.params.cfg.bin).await?;
-        if ![Generation::V1, Generation::V2].iter().any(|g| version.contains(g.pinned())) {
-            tracing::warn!(
-                %version,
-                pinned_v1 = Generation::V1.pinned(),
-                pinned_v2 = Generation::V2.pinned(),
-                "opencode version differs from the pinned ones"
-            );
-        }
+        probe_version(&self.params.cfg.bin).await?;
 
         let model = self
             .params

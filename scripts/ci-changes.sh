@@ -114,7 +114,7 @@ while IFS= read -r f; do
   esac
   case "$f" in
     deploy/worker.Dockerfile | deploy/examples/worker-agents/* | scripts/check-worker-image-harness.sh \
-      | scripts/check-claude-version-drift.sh | scripts/check-codex-version-drift.sh) worker=true ;;
+      | scripts/check-worker-image-harness.test.sh | scripts/fetch-release.test.sh) worker=true ;;
   esac
   case "$f" in
     webui/e2e/* | webui/playwright.config.ts | webui/vite.config.ts | webui/svelte.config.js \
