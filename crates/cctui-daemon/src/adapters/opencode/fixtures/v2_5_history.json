@@ -1,1 +1,196 @@
-{"data":[{"id":"msg_276feaaad001ZJbAzSMZNZcojU","time":{"created":1797292734924},"text":"list the files","type":"user"},{"id":"msg_276feb9f4001M56WczZAOCoiCK","time":{"created":1797292734989,"firstToken":1797292735031,"streamed":1797292735083,"completed":1797292741956},"type":"assistant","agent":"cctui-reviewer","model":{"id":"mock","providerID":"fireworks-ai","variant":"default"},"content":[{"type":"tool","id":"call_1","name":"shell","executed":false,"state":{"status":"completed","input":{"command":"ls -la","description":"list files"},"content":[{"type":"text","text":"total 8\ndrwxrwxr-x 2 worker worker 4096 Dec 15 08:58 .\ndrwxrwxr-x 4 worker worker 4096 Dec 15 08:58 ..\n"}],"metadata":{"status":"completed","truncated":false,"exit":0}},"time":{"created":1797292735037,"ran":1797292735066,"completed":1797292741940}}],"finish":"tool-calls","rawFinish":"tool_calls","cost":0,"tokens":{"input":90,"output":10,"reasoning":0,"cache":{"read":0,"write":0}}},{"id":"msg_276fed5b5001saLVcpglZeJ1Yq","time":{"created":1797292742118,"firstToken":1797292742168,"streamed":1797292742242,"completed":1797292742249},"type":"assistant","agent":"cctui-reviewer","model":{"id":"mock","providerID":"fireworks-ai","variant":"default"},"content":[{"type":"reasoning","text":"The listing is short.","native":{"reasoningField":"reasoning_content"},"time":{"created":1797292742177,"completed":1797292742217}},{"type":"text","text":"All done."}],"finish":"stop","rawFinish":"stop","cost":0,"tokens":{"input":100,"output":5,"reasoning":0,"cache":{"read":0,"write":0}}},{"id":"msg_276fed691001BtGA5LbAF1dYXt","time":{"created":1797292742289},"type":"idle","outcome":"succeeded"},{"id":"msg_276fef87d001j72RPWRbzeQtvv","time":{"created":1797292751036},"text":"again","type":"user"},{"id":"msg_276fef8cb001GpfTVaHHfy7JCu","time":{"created":1797292752813,"completed":1797292756029},"type":"assistant","agent":"cctui-reviewer","model":{"id":"mock","providerID":"fireworks-ai","variant":"default"},"content":[],"finish":"error","error":{"type":"aborted","message":"Step interrupted"}},{"id":"msg_276ff0c4c00161tjA0mu4oQQNN","time":{"created":1797292756044},"type":"idle","outcome":"interrupted"},{"id":"msg_276ff23ac001YG2uuPZ26zw5qV","time":{"created":1797292762039},"text":"third","type":"user"},{"id":"msg_276ff23bc001hPNeMjcbUis606","time":{"created":1797292767462,"completed":1797292774469},"type":"assistant","agent":"cctui-reviewer","model":{"id":"mock","providerID":"fireworks-ai","variant":"default"},"content":[],"finish":"error","error":{"type":"aborted","message":"Step interrupted"}},{"id":"msg_276ff544900145dnJ9644ft2nx","time":{"created":1797292774473},"type":"idle","outcome":"interrupted"},{"id":"msg_276ff564b001KcvwTv6V2Kz7bN","time":{"created":1797292775000},"text":"fourth","type":"user"},{"id":"msg_276ff565e00122q3oGrQGAzNTZ","time":{"created":1797292775012,"completed":1797292775023},"type":"assistant","agent":"cctui-reviewer","model":{"id":"mock","providerID":"fireworks-ai","variant":"default"},"content":[],"finish":"error","error":{"type":"provider.invalid-request","message":"model not found: mock","status":400,"response":{"body":"{\"error\":{\"message\":\"model not found: mock\",\"type\":\"invalid_request_error\"}}"}}},{"id":"msg_276ff56720018DqbU1K7szuef7","time":{"created":1797292775026},"type":"idle","outcome":"failed","error":{"type":"provider.invalid-request","message":"model not found: mock","status":400,"response":{"body":"{\"error\":{\"message\":\"model not found: mock\",\"type\":\"invalid_request_error\"}}"}}}],"cursor":{"previous":"eyJpZCI6Im1zZ18yNzZmZWFhYWQwMDFaSmJBelNNWk5aY29qVSIsIm9yZGVyIjoiYXNjIiwiZGlyZWN0aW9uIjoicHJldmlvdXMifQ","next":"eyJpZCI6Im1zZ18yNzZmZjU2NzIwMDE4RHFiVTFLN3N6dWVmNyIsIm9yZGVyIjoiYXNjIiwiZGlyZWN0aW9uIjoibmV4dCJ9"}}
+{
+  "data": [
+    {
+      "id": "msg_276feaaad001ZJbAzSMZNZcojU",
+      "time": { "created": 1797292734924 },
+      "text": "list the files",
+      "type": "user"
+    },
+    {
+      "id": "msg_276feb9f4001M56WczZAOCoiCK",
+      "time": {
+        "created": 1797292734989,
+        "firstToken": 1797292735031,
+        "streamed": 1797292735083,
+        "completed": 1797292741956
+      },
+      "type": "assistant",
+      "agent": "cctui-reviewer",
+      "model": {
+        "id": "mock",
+        "providerID": "fireworks-ai",
+        "variant": "default"
+      },
+      "content": [
+        {
+          "type": "tool",
+          "id": "call_1",
+          "name": "shell",
+          "executed": false,
+          "state": {
+            "status": "completed",
+            "input": { "command": "ls -la", "description": "list files" },
+            "content": [
+              {
+                "type": "text",
+                "text": "total 8\ndrwxrwxr-x 2 worker worker 4096 Dec 15 08:58 .\ndrwxrwxr-x 4 worker worker 4096 Dec 15 08:58 ..\n"
+              }
+            ],
+            "metadata": { "status": "completed", "truncated": false, "exit": 0 }
+          },
+          "time": {
+            "created": 1797292735037,
+            "ran": 1797292735066,
+            "completed": 1797292741940
+          }
+        }
+      ],
+      "finish": "tool-calls",
+      "rawFinish": "tool_calls",
+      "cost": 0,
+      "tokens": {
+        "input": 90,
+        "output": 10,
+        "reasoning": 0,
+        "cache": { "read": 0, "write": 0 }
+      }
+    },
+    {
+      "id": "msg_276fed5b5001saLVcpglZeJ1Yq",
+      "time": {
+        "created": 1797292742118,
+        "firstToken": 1797292742168,
+        "streamed": 1797292742242,
+        "completed": 1797292742249
+      },
+      "type": "assistant",
+      "agent": "cctui-reviewer",
+      "model": {
+        "id": "mock",
+        "providerID": "fireworks-ai",
+        "variant": "default"
+      },
+      "content": [
+        {
+          "type": "reasoning",
+          "text": "The listing is short.",
+          "native": { "reasoningField": "reasoning_content" },
+          "time": { "created": 1797292742177, "completed": 1797292742217 }
+        },
+        { "type": "text", "text": "All done." }
+      ],
+      "finish": "stop",
+      "rawFinish": "stop",
+      "cost": 0,
+      "tokens": {
+        "input": 100,
+        "output": 5,
+        "reasoning": 0,
+        "cache": { "read": 0, "write": 0 }
+      }
+    },
+    {
+      "id": "msg_276fed691001BtGA5LbAF1dYXt",
+      "time": { "created": 1797292742289 },
+      "type": "idle",
+      "outcome": "succeeded"
+    },
+    {
+      "id": "msg_276fef87d001j72RPWRbzeQtvv",
+      "time": { "created": 1797292751036 },
+      "text": "again",
+      "type": "user"
+    },
+    {
+      "id": "msg_276fef8cb001GpfTVaHHfy7JCu",
+      "time": { "created": 1797292752813, "completed": 1797292756029 },
+      "type": "assistant",
+      "agent": "cctui-reviewer",
+      "model": {
+        "id": "mock",
+        "providerID": "fireworks-ai",
+        "variant": "default"
+      },
+      "content": [],
+      "finish": "error",
+      "error": { "type": "aborted", "message": "Step interrupted" }
+    },
+    {
+      "id": "msg_276ff0c4c00161tjA0mu4oQQNN",
+      "time": { "created": 1797292756044 },
+      "type": "idle",
+      "outcome": "interrupted"
+    },
+    {
+      "id": "msg_276ff23ac001YG2uuPZ26zw5qV",
+      "time": { "created": 1797292762039 },
+      "text": "third",
+      "type": "user"
+    },
+    {
+      "id": "msg_276ff23bc001hPNeMjcbUis606",
+      "time": { "created": 1797292767462, "completed": 1797292774469 },
+      "type": "assistant",
+      "agent": "cctui-reviewer",
+      "model": {
+        "id": "mock",
+        "providerID": "fireworks-ai",
+        "variant": "default"
+      },
+      "content": [],
+      "finish": "error",
+      "error": { "type": "aborted", "message": "Step interrupted" }
+    },
+    {
+      "id": "msg_276ff544900145dnJ9644ft2nx",
+      "time": { "created": 1797292774473 },
+      "type": "idle",
+      "outcome": "interrupted"
+    },
+    {
+      "id": "msg_276ff564b001KcvwTv6V2Kz7bN",
+      "time": { "created": 1797292775000 },
+      "text": "fourth",
+      "type": "user"
+    },
+    {
+      "id": "msg_276ff565e00122q3oGrQGAzNTZ",
+      "time": { "created": 1797292775012, "completed": 1797292775023 },
+      "type": "assistant",
+      "agent": "cctui-reviewer",
+      "model": {
+        "id": "mock",
+        "providerID": "fireworks-ai",
+        "variant": "default"
+      },
+      "content": [],
+      "finish": "error",
+      "error": {
+        "type": "provider.invalid-request",
+        "message": "model not found: mock",
+        "status": 400,
+        "response": {
+          "body": "{\"error\":{\"message\":\"model not found: mock\",\"type\":\"invalid_request_error\"}}"
+        }
+      }
+    },
+    {
+      "id": "msg_276ff56720018DqbU1K7szuef7",
+      "time": { "created": 1797292775026 },
+      "type": "idle",
+      "outcome": "failed",
+      "error": {
+        "type": "provider.invalid-request",
+        "message": "model not found: mock",
+        "status": 400,
+        "response": {
+          "body": "{\"error\":{\"message\":\"model not found: mock\",\"type\":\"invalid_request_error\"}}"
+        }
+      }
+    }
+  ],
+  "cursor": {
+    "previous": "eyJpZCI6Im1zZ18yNzZmZWFhYWQwMDFaSmJBelNNWk5aY29qVSIsIm9yZGVyIjoiYXNjIiwiZGlyZWN0aW9uIjoicHJldmlvdXMifQ",
+    "next": "eyJpZCI6Im1zZ18yNzZmZjU2NzIwMDE4RHFiVTFLN3N6dWVmNyIsIm9yZGVyIjoiYXNjIiwiZGlyZWN0aW9uIjoibmV4dCJ9"
+  }
+}
