@@ -22,7 +22,6 @@ pub mod outbox;
 pub mod outcome;
 pub mod ports;
 pub mod presets;
-pub mod redteam_runs;
 pub mod results;
 pub mod routes;
 pub mod scheduled_messages;

@@ -188,7 +188,7 @@ pub trait PurgeRelay: Send + Sync {
 ///
 /// `admin` implies the cross-user god-view; the rest are capability flags
 /// intersected per request. `spawn` starts, resumes and forks sessions;
-/// `dispatch` routes work through dispatchers, webhooks, the inbox and redteam runs.
+/// `dispatch` routes work through dispatchers, webhooks and the inbox.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Scope {
     Read,

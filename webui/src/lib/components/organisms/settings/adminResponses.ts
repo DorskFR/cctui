@@ -1,6 +1,5 @@
 import type { EventRetentionInfo } from '@bindings/EventRetentionInfo';
 import type { HarnessAutoupdateInfo } from '@bindings/HarnessAutoupdateInfo';
-import type { RedteamOverview } from '@bindings/RedteamOverview';
 import type { SpawnDefaultsInfo } from '@bindings/SpawnDefaultsInfo';
 import type { SpeechSettingsInfo } from '@bindings/SpeechSettingsInfo';
 import type { UploadCapsInfo } from '@bindings/UploadCapsInfo';
@@ -19,10 +18,6 @@ export function asSpeechSettingsInfo(v: unknown): SpeechSettingsInfo | null {
 	if (!isRecord(v) || !isRecord(v.config)) return null;
 	if (typeof v.config.enabled !== 'boolean' || typeof v.has_key !== 'boolean') return null;
 	return v as SpeechSettingsInfo;
-}
-
-export function asRedteamOverview(v: unknown): RedteamOverview | null {
-	return isRecord(v) && Array.isArray(v.versions) ? (v as RedteamOverview) : null;
 }
 
 export function asUpstreamHostsInfo(v: unknown): UpstreamHostsInfo | null {

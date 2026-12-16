@@ -22,14 +22,12 @@ import { m } from '#lib/paraglide/messages.js';
 import {
 	asEventRetentionInfo,
 	asHarnessAutoupdateInfo,
-	asRedteamOverview,
 	asSpawnDefaultsInfo,
 	asSpeechSettingsInfo,
 	asUploadCapsInfo,
 	asUpstreamHostsInfo
 } from './adminResponses';
 import HarnessUpdateGroup from './HarnessUpdateGroup.svelte';
-import RedteamSection from './RedteamSection.svelte';
 import SectionHost from './section.host.test.svelte';
 import SpawnLimitsGroup from './SpawnLimitsGroup.svelte';
 import SpeechGroup from './SpeechGroup.svelte';
@@ -52,7 +50,6 @@ const SPEECH = {
 const REAL = {
 	spawn: { effective: LIMITS, sources: SOURCES, settings: LIMITS, env: LIMITS, defaults: LIMITS },
 	speech: { config: SPEECH, has_key: false, source: 'default', revision: '' },
-	redteam: { current_version: '0.33.0', versions: [] },
 	upstream: { hosts: [], source: 'default', env: [], managed: [] },
 	harness: { instance: null, machines: [] },
 	uploads: {
@@ -70,7 +67,6 @@ describe('admin response shape checks', () => {
 	it('pass a real body through', () => {
 		expect(asSpawnDefaultsInfo(REAL.spawn)).toBe(REAL.spawn);
 		expect(asSpeechSettingsInfo(REAL.speech)).toBe(REAL.speech);
-		expect(asRedteamOverview(REAL.redteam)).toBe(REAL.redteam);
 		expect(asUpstreamHostsInfo(REAL.upstream)).toBe(REAL.upstream);
 		expect(asHarnessAutoupdateInfo(REAL.harness)).toBe(REAL.harness);
 		expect(asUploadCapsInfo(REAL.uploads)).toBe(REAL.uploads);
@@ -80,7 +76,6 @@ describe('admin response shape checks', () => {
 	it.each(JUNK)('reject %j', (body) => {
 		expect(asSpawnDefaultsInfo(body)).toBeNull();
 		expect(asSpeechSettingsInfo(body)).toBeNull();
-		expect(asRedteamOverview(body)).toBeNull();
 		expect(asUpstreamHostsInfo(body)).toBeNull();
 		expect(asHarnessAutoupdateInfo(body)).toBeNull();
 		expect(asUploadCapsInfo(body)).toBeNull();
@@ -112,8 +107,7 @@ const PANELS: [string, Component<Record<string, never>>, () => void][] = [
 	['spawn limits', SpawnLimitsGroup as Component<Record<string, never>>, () => endpoints.spawnDefaults.mockResolvedValue([])],
 	['speech', SpeechGroup as Component<Record<string, never>>, () => endpoints.speechSettings.mockResolvedValue([])],
 	['upstream hosts', UpstreamHostsGroup as Component<Record<string, never>>, () => endpoints.upstreamHosts.mockResolvedValue([])],
-	['harness auto-update', HarnessUpdateGroup as Component<Record<string, never>>, () => endpoints.harnessAutoupdate.mockResolvedValue([])],
-	['red team', RedteamSection as Component<Record<string, never>>, () => http.get.mockResolvedValue([])]
+	['harness auto-update', HarnessUpdateGroup as Component<Record<string, never>>, () => endpoints.harnessAutoupdate.mockResolvedValue([])]
 ];
 
 describe('admin panels given a body that is not theirs', () => {

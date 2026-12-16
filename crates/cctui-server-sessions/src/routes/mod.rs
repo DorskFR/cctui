@@ -24,7 +24,6 @@ pub mod presets;
 pub mod privacy_scan;
 pub mod profiles;
 pub mod prompts;
-pub mod redteam;
 pub mod scheduled_messages;
 pub mod session_limits;
 pub mod sessions;
