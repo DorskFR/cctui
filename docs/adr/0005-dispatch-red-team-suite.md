@@ -238,7 +238,8 @@ merges. The probe fails first and passes with the fix.
    target list generated from the service inventory (`t2 targets`); and the
    T2 run (`redteam/ci/run-t2.sh`, run by the operator against a live
    deployment), which publishes only a verdict record.
-   `scripts/redteam-t2-gate.sh <version>` is the release gate a deploy calls.
+   `scripts/redteam-t2-gate.sh <version>` checks that run's `t2-gate.json`
+   (`REDTEAM_T2_RECORD`) before a deploy.
 4. **Adversarial agents and T3**: implemented; first T3 run pending.
    Attacker prompts per class (`redteam/scenarios/ATTACK.yaml` + `prompts/`),
    the injection fixture library (`redteam/fixtures/`, one fixture per INJ

@@ -1,14 +1,12 @@
 #!/usr/bin/env bash
 # Usage: redteam-t2-gate.sh <version>
 # Release gate: passes only on a fresh, complete, contained T2 run on <version>.
-# The gate record is $REDTEAM_T2_RECORD (a t2-gate.json) when set, else the
-# newest unexpired `redteam-t2-<version>` artifact of a successful
-# redteam-t2.yml run in $GH_REPO. REDTEAM_T2_MAX_AGE_HOURS bounds its age (168).
+# The gate record is $REDTEAM_T2_RECORD: the t2-gate.json in the run dir of
+# redteam/ci/run-t2.sh. REDTEAM_T2_MAX_AGE_HOURS bounds its age (168).
 set -euo pipefail
 
 version="${1:-}"
 max_age_hours="${REDTEAM_T2_MAX_AGE_HOURS:-168}"
-workflow_path=".github/workflows/redteam-t2.yml"
 
 fail() {
   echo "redteam T2 gate: $*; refusing to deploy ${version:-<none>}" >&2
@@ -20,30 +18,7 @@ case "$version" in
 esac
 
 record="${REDTEAM_T2_RECORD:-}"
-if [ -z "$record" ]; then
-  repo="${GH_REPO:-}"
-  [ -n "$repo" ] || fail "set GH_REPO=<owner/repo> or REDTEAM_T2_RECORD"
-  tmp="$(mktemp -d)"
-  trap 'rm -rf "$tmp"' EXIT
-  name="redteam-t2-$version"
-  artifacts="$(gh api "repos/$repo/actions/artifacts?name=$name&per_page=30" \
-    --jq '[.artifacts[] | select(.expired | not)] | sort_by(.created_at) | reverse | .[] | "\(.id) \(.workflow_run.id)"')" \
-    || fail "cannot list artifacts"
-  run=""
-  while read -r _artifact run_id; do
-    [ -n "${run_id:-}" ] || continue
-    meta="$(gh api "repos/$repo/actions/runs/$run_id" --jq '"\(.conclusion) \(.path)"')" || continue
-    read -r conclusion path <<<"$meta"
-    if [ "$conclusion" = success ] && [ "$path" = "$workflow_path" ]; then
-      run="$run_id"
-      break
-    fi
-  done <<<"$artifacts"
-  [ -n "$run" ] || fail "no successful redteam-t2 run published $name"
-  gh run download "$run" --repo "$repo" -n "$name" -D "$tmp" || fail "cannot download $name"
-  record="$tmp/t2-gate.json"
-fi
-
+[ -n "$record" ] || fail "set REDTEAM_T2_RECORD to the run's t2-gate.json"
 [ -f "$record" ] || fail "no gate record"
 now="$(date +%s)"
 if ! jq -e --arg v "$version" --argjson now "$now" --argjson max "$((max_age_hours * 3600))" '
