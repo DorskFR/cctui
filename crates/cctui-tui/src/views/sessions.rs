@@ -78,7 +78,7 @@ fn draw_title(frame: &mut Frame, app: &App, area: ratatui::layout::Rect) {
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-/// `/ machine:cyberia "auth token"        [archived: off] 12 hits`
+/// `/ machine:cassini "auth token"        [archived: off] 12 hits`
 fn draw_search_prompt(frame: &mut Frame, app: &App, area: ratatui::layout::Rect) {
     let search = &app.list_search;
     let mut spans =

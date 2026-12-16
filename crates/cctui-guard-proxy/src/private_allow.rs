@@ -338,7 +338,7 @@ mod tests {
             false,
             &[
                 ("CCTUI_SERVER_URL", "http://cctui.dev.svc.cluster.local:8080"),
-                ("ANTHROPIC_BASE_URL", "https://cctui.dorsk.dev/api/gateway/anthropic"),
+                ("ANTHROPIC_BASE_URL", "https://cctui.example.com/api/gateway/anthropic"),
                 ("REPLY_URL", "https://n8n.internal.example/webhook/abc?x=1"),
             ],
         )
@@ -354,7 +354,7 @@ mod tests {
         );
         let gateway = addrs(&[GATEWAY_LAN_IP], 443);
         assert_eq!(
-            pa.decide("cctui.dorsk.dev", 443, &gateway, None),
+            pa.decide("cctui.example.com", 443, &gateway, None),
             Decision::Allowed("ANTHROPIC_BASE_URL".to_owned())
         );
         assert_eq!(
@@ -474,14 +474,14 @@ mod tests {
 
     #[test]
     fn url_entries_carry_the_scheme_port() {
-        let e = url_entry("https://user:pw@Cctui.Dorsk.Dev/v1#x", "K").unwrap();
-        assert_eq!((e.host.as_str(), e.port), ("cctui.dorsk.dev", Some(443)));
+        let e = url_entry("https://user:pw@Cctui.Example.Com/v1#x", "K").unwrap();
+        assert_eq!((e.host.as_str(), e.port), ("cctui.example.com", Some(443)));
         let e = url_entry("http://cctui:8080", "K").unwrap();
         assert_eq!((e.host.as_str(), e.port), ("cctui", Some(8080)));
         let e = url_entry("http://[fd00::1]/", "K").unwrap();
         assert_eq!((e.host.as_str(), e.port), ("fd00::1", Some(80)));
-        let e = url_entry("https://cctui.dorsk.dev?x=@evil.com", "K").unwrap();
-        assert_eq!((e.host.as_str(), e.port), ("cctui.dorsk.dev", Some(443)));
+        let e = url_entry("https://cctui.example.com?x=@evil.com", "K").unwrap();
+        assert_eq!((e.host.as_str(), e.port), ("cctui.example.com", Some(443)));
         let e = url_entry("https://a@b@host.example/x", "K").unwrap();
         assert_eq!(e.host, "host.example");
         assert!(url_entry("not a url", "K").is_none());

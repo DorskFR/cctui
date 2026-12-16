@@ -251,7 +251,7 @@ mod tests {
         write_config(&git, "[remote \"upstream\"]\n\turl = git@github.com:o/r.git\n");
         assert_eq!(read_git_remote(cwd), None);
 
-        write_config(&git, "[remote \"origin\"]\n\turl = git@gitea.dorsk.dev:o/r.git\n");
+        write_config(&git, "[remote \"origin\"]\n\turl = git@gitea.example.com:o/r.git\n");
         assert_eq!(read_git_remote(cwd), None);
 
         write_config(&git, "[remote \"origin\"]\n\turl =\n");

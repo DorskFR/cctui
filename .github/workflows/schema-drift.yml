@@ -18,6 +18,7 @@ on:
     - cron: "17 7 * * 1"
   workflow_dispatch: {}
   push:
+    branches: [main]
     paths:
       - "crates/cctui-server-accounts/src/settings_catalog/claude-code-settings.schema.json"
       - "crates/cctui-server-accounts/src/settings_catalog/codex-config.schema.json"
@@ -144,6 +145,8 @@ jobs:
         run: SCHEMA_LABEL="the retained bundle" bash scripts/check-codex-protocol.sh
 
       - name: Install the latest codex
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           sh deploy/examples/worker-agents/fetch-release.sh openai/codex '^rust-v[0-9]+\.[0-9]+\.[0-9]+$' \

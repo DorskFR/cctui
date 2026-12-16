@@ -11,9 +11,11 @@ PER_PAGE=5
 MAX_PAGES=20
 
 api() {
-  if [ -s /run/secrets/github_token ]; then
+  token="${GITHUB_TOKEN:-}"
+  if [ -s /run/secrets/github_token ]; then token="$(cat /run/secrets/github_token)"; fi
+  if [ -n "$token" ]; then
     $CURL -H 'Accept: application/vnd.github+json' \
-      -H "Authorization: Bearer $(cat /run/secrets/github_token)" -o "$2" "$1"
+      -H "Authorization: Bearer $token" -o "$2" "$1"
   else
     $CURL -H 'Accept: application/vnd.github+json' -o "$2" "$1"
   fi

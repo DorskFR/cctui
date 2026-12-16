@@ -150,8 +150,8 @@ fn session_list_sections_popup() {
 #[test]
 fn session_list_grouped_by_machine_with_accents() {
     let mut app = app_with_sessions();
-    app.sessions[1].machine_id = "cyberia".to_owned();
-    app.sessions[1].machine_name = Some("cyberia".to_owned());
+    app.sessions[1].machine_id = "cassini".to_owned();
+    app.sessions[1].machine_name = Some("cassini".to_owned());
     app.list_shape.group_by = crate::app::list_view::GroupBy::Machine;
     app.list_shape.color_by = crate::app::list_view::ColorBy::Machine;
     insta::assert_snapshot!(render_screen(&mut app));
@@ -200,7 +200,7 @@ fn search_hit(
 
 #[test]
 fn session_list_search_prompt_before_any_reply() {
-    let mut app = searching("machine:cyberia auth");
+    let mut app = searching("machine:cassini auth");
     insta::assert_snapshot!(render_screen(&mut app));
 }
 
@@ -1581,8 +1581,8 @@ fn app_with_machines() -> crate::app::App {
     use cctui_proto::models::MachineLiveness;
     let mut app = app_with_sessions();
     for (id, name, hue) in [
-        ("s-working", "cyberia-1", 210_i16),
-        ("s-blocked", "cyberia-2", 30),
+        ("s-working", "cassini-1", 210_i16),
+        ("s-blocked", "cassini-2", 30),
         ("s-done", "orion", 120),
     ] {
         let s = session_mut(&mut app, id);
@@ -1590,10 +1590,10 @@ fn app_with_machines() -> crate::app::App {
         s.machine_name = Some(name.to_owned());
         s.machine_hue = Some(hue);
     }
-    session_mut(&mut app, "s-child").machine_id = "cyberia-1".to_owned();
-    session_mut(&mut app, "s-child").machine_name = Some("cyberia-1".to_owned());
-    app.machine_liveness.insert("cyberia-1".to_owned(), MachineLiveness::Online);
-    app.machine_liveness.insert("cyberia-2".to_owned(), MachineLiveness::Stale);
+    session_mut(&mut app, "s-child").machine_id = "cassini-1".to_owned();
+    session_mut(&mut app, "s-child").machine_name = Some("cassini-1".to_owned());
+    app.machine_liveness.insert("cassini-1".to_owned(), MachineLiveness::Online);
+    app.machine_liveness.insert("cassini-2".to_owned(), MachineLiveness::Stale);
     app.machine_liveness.insert("orion".to_owned(), MachineLiveness::Offline);
     app
 }
@@ -1621,7 +1621,7 @@ fn session_list_grouped_by_machine_after_one_goes_offline() {
     reduce(
         &mut app,
         Action::SessionLive(crate::app::session_live::SessionLiveAction::MachineLiveness {
-            machine_id: "cyberia-1".to_owned(),
+            machine_id: "cassini-1".to_owned(),
             liveness: MachineLiveness::Offline,
         }),
     );
@@ -1736,7 +1736,7 @@ fn app_in_machines_slice() -> crate::app::App {
     let _ = reduce(
         &mut app,
         Action::Machines(MachineAction::Loaded(vec![
-            machine_row(M_A, "cyberia-ws", MachineLiveness::Online, Some(31.4)),
+            machine_row(M_A, "cassini-ws", MachineLiveness::Online, Some(31.4)),
             machine_row(M_B, "macbook", MachineLiveness::Stale, None),
             machine_row(M_C, "k3s-worker-2", MachineLiveness::Offline, None),
         ])),
