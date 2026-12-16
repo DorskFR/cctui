@@ -235,11 +235,12 @@ impl Fixture {
                 calls.fetch_add(1, Ordering::SeqCst);
                 tx.send((headers, body)).unwrap();
                 async move {
-                    (
-                        status,
-                        [("content-type", "application/json"), ("retry-after", "17")],
-                        response,
-                    )
+                    let mime = if response.starts_with("data: ") {
+                        "text/event-stream"
+                    } else {
+                        "application/json"
+                    };
+                    (status, [("content-type", mime), ("retry-after", "17")], response)
                 }
             }
         }));
@@ -315,6 +316,29 @@ impl Fixture {
                 request,
                 Family::Anthropic,
                 "/gateway/anthropic",
+                "https://unused.invalid",
+            ),
+        )
+        .await
+        .expect("bounded proxy")
+        .unwrap_or_else(|status| Response::builder().status(status).body(Body::empty()).unwrap())
+    }
+    async fn openai(&self, path: &str, content_type: &str, body: Bytes) -> Response {
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("/gateway/openai{path}"))
+            .header("authorization", format!("Bearer {}", self.token))
+            .header("x-openai-actor-authorization", "cctui-gateway")
+            .header("content-type", content_type)
+            .body(Body::from(body))
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(4),
+            passthrough(
+                self.host.clone(),
+                request,
+                Family::Openai,
+                "/gateway/openai",
                 "https://unused.invalid",
             ),
         )
@@ -615,4 +639,74 @@ async fn optional_trace_runs_after_metering_and_tpm_accounting() {
         StatusCode::TOO_MANY_REQUESTS
     );
     assert_eq!(f.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn openai_images_preserve_the_wire_format_and_session_accounting() {
+    const FORM: &str = "multipart/form-data; boundary=fixture";
+    const EDIT: &[u8] = b"--fixture\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nBlue\r\n--fixture\r\nContent-Disposition: form-data; name=\"image\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\n\x89PNG\r\n\x1a\n\0\xff\r\n--fixture--\r\n";
+    for (path, mime, body, response) in [
+        (
+            "/images/generations",
+            "application/json",
+            &br#"{"prompt":"Blue"}"#[..],
+            r#"{"data":[{"b64_json":"AAE="}],"usage":{"total_tokens":12}}"#,
+        ),
+        ("/images/edits", FORM, EDIT, r#"{"data":[{"url":"https://example.invalid/image.png"}]}"#),
+        (
+            "/images/edits",
+            "application/json",
+            br#"{"images":[{"image_url":"data:image/png;base64,AAE="}],"prompt":"Blue"}"#,
+            "data: {\"type\":\"image_edit.completed\",\"b64_json\":\"AAE=\"}\n\n",
+        ),
+        (
+            "/responses",
+            "application/json",
+            br#"{"tools":[{"type":"image_generation"}],"stream":true}"#,
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"image_generation_call\",\"result\":\"AAE=\"}}\n\n",
+        ),
+    ] {
+        let Some(mut f) = Fixture::new(StatusCode::OK, response, false).await else { return };
+        sqlx::query("UPDATE account_providers SET provider='openai-compatible', auth_scheme='bearer', provider_account_id='fixture-account' WHERE id=$1")
+            .bind(f.provider).execute(&f.host.0.pool).await.unwrap();
+        let reply = f.openai(path, mime, Bytes::from_static(body)).await;
+        assert_eq!(reply.status(), StatusCode::OK);
+        if response.starts_with("data: ") {
+            assert_eq!(reply.headers()["content-type"], "text/event-stream");
+        }
+        assert_eq!(axum::body::to_bytes(reply.into_body(), 4096).await.unwrap(), response);
+        let (headers, received) = f.received.recv().await.unwrap();
+        assert_eq!(received, body);
+        assert_eq!(headers["content-type"], mime);
+        assert_eq!(headers["authorization"], "Bearer upstream-fixture");
+        assert_eq!(headers["chatgpt-account-id"], "fixture-account");
+        assert!(!headers.contains_key("x-openai-actor-authorization"));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while f.host.0.notices.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("usage notice");
+        assert_eq!(f.calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn images_require_a_valid_openai_session_before_contacting_the_provider() {
+    let Some(f) = Fixture::new(StatusCode::OK, "{}", false).await else { return };
+    for token in ["cctui_s_unknown", &f.token] {
+        let reply = f
+            .request_as(
+                "/gateway/openai/images/generations",
+                token,
+                Family::Openai,
+                "/gateway/openai",
+            )
+            .await;
+        let expected =
+            if token == f.token { StatusCode::FORBIDDEN } else { StatusCode::UNAUTHORIZED };
+        assert_eq!(reply.status(), expected);
+    }
+    assert_eq!(f.calls.load(Ordering::SeqCst), 0);
 }

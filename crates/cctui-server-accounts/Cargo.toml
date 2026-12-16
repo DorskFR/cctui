@@ -35,6 +35,7 @@ flate2 = "1"
 zstd.workspace = true
 axum.workspace = true
 http = "1"
+multer = "3"
 sha2.workspace = true
 hex.workspace = true
 sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono", "json"] }

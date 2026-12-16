@@ -4,6 +4,7 @@ pub mod config;
 pub mod credentials;
 pub mod failover;
 pub mod health;
+mod images;
 pub mod limits;
 pub mod mint;
 pub mod outbound_scrub;
