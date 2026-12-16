@@ -650,6 +650,7 @@ struct Admission {
 
 /// Where the request goes and with which credentials.
 struct UpstreamTarget {
+    codex_backend: bool,
     client: reqwest::Client,
     url: String,
     method: reqwest::Method,
@@ -797,7 +798,7 @@ async fn admit(
         // A `weekly_model:` cap can only be judged once the request's model is
         // known, which needs the body. Gate the model-blind windows here so the
         // zero-copy passthrough survives for every account without such a cap,
-        // and defer the scoped ones to `prepare_body`.
+        // and defer the scoped ones to `check_model_limit`.
         let scoped_caps = effective_limits
             .limits
             .keys()
@@ -873,6 +874,13 @@ async fn resolve_upstream(
         return Err(Ok(path_refused(e, is_anthropic)));
     }
 
+    if family == Family::Openai
+        && Family::from_provider(&acct.provider) != family
+        && super::config::percent_decode(tail).starts_with("/images/")
+    {
+        return Err(Ok(path_refused(GatewayPathError::NotAllowed, is_anthropic)));
+    }
+
     // The session token is valid (resolved already); a failure to obtain an
     // upstream access token here is a provider-credential problem (no/expired
     // refresh token, failed refresh) — label it as such.
@@ -910,7 +918,9 @@ async fn resolve_upstream(
     let method = reqwest::Method::from_bytes(req_method.as_str().as_bytes())
         .map_err(|_| Err(StatusCode::BAD_REQUEST))?;
 
-    Ok(UpstreamTarget { client, url, method, access_token })
+    let codex_backend = acct.provider == "openai"
+        && upstream.trim_end_matches('/') == super::config::CODEX_UPSTREAM;
+    Ok(UpstreamTarget { codex_backend, client, url, method, access_token })
 }
 
 /// Preserve every client header verbatim except hop-by-hop + the bearer we
@@ -1028,16 +1038,13 @@ async fn observers(
 async fn prepare_body(
     state: &impl ProxyContext,
     auth: &Authenticated,
-    admission: Admission,
     obs: &Observers,
     req: Request,
-    is_anthropic: bool,
+    model_gate: bool,
     path_model: Option<String>,
 ) -> Result<(reqwest::Body, RequestInfo), Reply> {
-    let Authenticated { session_token, acct } = auth;
-    let Admission { effective_limits, model_gate } = admission;
     let trace = RequestTrace::of(obs.langfuse.as_ref());
-    if !must_buffer(trace, obs.fireworks, model_gate.is_some(), obs.voice_session.is_some())
+    if !must_buffer(trace, obs.fireworks, model_gate, obs.voice_session.is_some())
         && obs.outbound_scrub.is_none()
     {
         let body_stream = req.into_body().into_data_stream();
@@ -1067,37 +1074,6 @@ async fn prepare_body(
         .clone()
         .zip(parsed.as_ref())
         .and_then(|(sid, body)| state.voice_from_request(sid, body));
-    // The deferred half of the soft limit: a `weekly_model:` cap gates only
-    // the model it names, so a spent weekly Fable budget must let an Opus
-    // request through. Same `window_applies` the account election uses, so
-    // the two can never disagree.
-    if let Some(windows) = model_gate
-        && let cctui_proto::api::soft_limit::Decision::Block { retry_after_secs, reason, key } =
-            cctui_proto::api::soft_limit::evaluate_soft_limit(
-                &windows,
-                &effective_limits,
-                request_model.as_deref(),
-                Utc::now(),
-            )
-    {
-        tracing::info!(
-            account = %acct.id,
-            model = request_model.as_deref().unwrap_or("unknown"),
-            retry_after_secs,
-            "soft limit hit: {reason}"
-        );
-        return Err(soft_limit_refusal(
-            state,
-            session_token,
-            acct,
-            is_anthropic,
-            request_model.as_deref(),
-            retry_after_secs,
-            reason,
-            durable_block_key(&acct.soft_limits, &effective_limits, &key),
-        )
-        .await);
-    }
     Ok((
         payload,
         RequestInfo {
@@ -1113,6 +1089,49 @@ async fn prepare_body(
             body_decoded,
         },
     ))
+}
+
+async fn check_model_limit(
+    state: &impl ProxyContext,
+    auth: &Authenticated,
+    admission: Admission,
+    is_anthropic: bool,
+    request_model: Option<&str>,
+) -> Result<(), Reply> {
+    let Authenticated { session_token, acct } = auth;
+    let Admission { effective_limits, model_gate } = admission;
+    // The deferred half of the soft limit: a `weekly_model:` cap gates only
+    // the model it names, so a spent weekly Fable budget must let an Opus
+    // request through. Same `window_applies` the account election uses, so
+    // the two can never disagree.
+    if let Some(windows) = model_gate
+        && let cctui_proto::api::soft_limit::Decision::Block { retry_after_secs, reason, key } =
+            cctui_proto::api::soft_limit::evaluate_soft_limit(
+                &windows,
+                &effective_limits,
+                request_model,
+                Utc::now(),
+            )
+    {
+        tracing::info!(
+            account = %acct.id,
+            model = request_model.unwrap_or("unknown"),
+            retry_after_secs,
+            "soft limit hit: {reason}"
+        );
+        return Err(soft_limit_refusal(
+            state,
+            session_token,
+            acct,
+            is_anthropic,
+            request_model,
+            retry_after_secs,
+            reason,
+            durable_block_key(&acct.soft_limits, &effective_limits, &key),
+        )
+        .await);
+    }
+    Ok(())
 }
 
 /// With the opt-in on, a model call the scrubber cannot read is refused, never
@@ -1507,7 +1526,11 @@ pub async fn passthrough(
     upstream_base: &str,
 ) -> Result<Response, StatusCode> {
     let is_anthropic = family == Family::Anthropic;
-    if declared_body_len(req.headers()).is_some_and(|n| n > MAX_BUFFERED_BODY) {
+    let (uri, req_method) = (req.uri().clone(), req.method().clone());
+    let tail = uri.path().strip_prefix(prefix).unwrap_or_else(|| uri.path());
+    let edit = super::images::is_edit(family, &req_method, tail);
+    let limit = if edit { super::images::EDIT_LIMIT } else { MAX_BUFFERED_BODY };
+    if declared_body_len(req.headers()).is_some_and(|n| n > limit) {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
     let auth = match authenticate(&state, req.headers(), is_anthropic).await {
@@ -1518,7 +1541,6 @@ pub async fn passthrough(
         Ok(admission) => admission,
         Err(reply) => return reply,
     };
-    let (uri, req_method) = (req.uri().clone(), req.method().clone());
     let target = match resolve_upstream(
         &state,
         &auth.acct,
@@ -1535,7 +1557,6 @@ pub async fn passthrough(
         Err(reply) => return reply,
     };
     let mut headers = forward_headers(req.headers(), &auth.acct, &target.access_token)?;
-    let tail = uri.path().strip_prefix(prefix).unwrap_or_else(|| uri.path());
     let voice_candidate = teeable_request(&req_method, tail);
     let mut obs = observers(&state, &auth, &mut headers, voice_candidate).await?;
     if obs.outbound_scrub.is_some() && !super::outbound_scrub::model_call(family, &req_method, tail)
@@ -1546,11 +1567,29 @@ pub async fn passthrough(
     let path_model = (family == Family::Google)
         .then(|| uri.path().strip_prefix(prefix).and_then(google_path_model))
         .flatten();
-    let (body, info) =
-        match prepare_body(&state, &auth, admission, &obs, req, is_anthropic, path_model).await {
+    let (body, info) = if edit {
+        let (body, model) = super::images::prepare_edit(
+            req.into_body(),
+            &mut headers,
+            target.codex_backend,
+            obs.outbound_scrub.as_deref(),
+        )
+        .await?;
+        (body, RequestInfo::streamed(model))
+    } else {
+        match prepare_body(&state, &auth, &obs, req, admission.model_gate.is_some(), path_model)
+            .await
+        {
             Ok(prepared) => prepared,
             Err(reply) => return reply,
-        };
+        }
+    };
+    if let Err(reply) =
+        check_model_limit(&state, &auth, admission, is_anthropic, info.request_model.as_deref())
+            .await
+    {
+        return reply;
+    }
     if info.body_decoded {
         headers.remove(reqwest::header::CONTENT_ENCODING);
     }

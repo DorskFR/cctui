@@ -65,12 +65,13 @@ pub fn openai_oauth_redirect_uri() -> String {
     std::env::var("CCTUI_OPENAI_OAUTH_REDIRECT_URI")
         .unwrap_or_else(|_| "http://localhost:1455/auth/callback".into())
 }
+pub(super) const CODEX_UPSTREAM: &str = "https://chatgpt.com/backend-api/codex";
+
 #[must_use]
 pub fn openai_upstream() -> String {
     // Codex ChatGPT-backed accounts talk to the chatgpt backend, NOT
     // api.openai.com (matches what the codex CLI + CLIProxyAPI do).
-    std::env::var("CCTUI_OPENAI_UPSTREAM")
-        .unwrap_or_else(|_| "https://chatgpt.com/backend-api/codex".into())
+    std::env::var("CCTUI_OPENAI_UPSTREAM").unwrap_or_else(|_| CODEX_UPSTREAM.into())
 }
 
 /// Fireworks' OpenAI-compatible inference base. A provider row's `base_url`
@@ -202,6 +203,8 @@ const fn rules(family: Family) -> &'static [PathRule] {
     ];
     const OPENAI: &[PathRule] = &[
         rule(&["POST", "GET"], "/responses", true),
+        rule(&["POST"], "/images/generations", false),
+        rule(&["POST"], "/images/edits", false),
         rule(&["POST"], "/chat/completions", false),
         rule(&["POST"], "/completions", false),
         rule(&["GET"], "/models", true),
@@ -356,6 +359,24 @@ mod tests {
         }
         permitted(Family::Anthropic, "post", "/v1/messages").unwrap();
         permitted(Family::Anthropic, "POST", "/v1/messages/").unwrap();
+    }
+
+    #[test]
+    fn codex_images_only_allow_exact_openai_posts() {
+        for path in ["/images/generations", "/images/edits"] {
+            assert_eq!(permitted(Family::Openai, "POST", path), Ok(()));
+            for method in ["GET", "PUT", "DELETE"] {
+                assert_eq!(
+                    permitted(Family::Openai, method, path),
+                    Err(GatewayPathError::MethodNotAllowed)
+                );
+            }
+            for family in [Family::Anthropic, Family::Fireworks, Family::Google] {
+                assert_eq!(permitted(family, "POST", path), Err(GatewayPathError::NotAllowed));
+            }
+            assert!(permitted(Family::Openai, "POST", &format!("{path}/extra")).is_err());
+        }
+        assert!(permitted(Family::Openai, "POST", "/images/variations").is_err());
     }
 
     #[test]
