@@ -297,12 +297,6 @@ mod routes {
         mod tests;
     }
 
-    mod redteam {
-        pub use cctui_server_sessions::routes::redteam::*;
-
-        mod tests;
-    }
-
     mod sessions {
         pub use cctui_server_sessions::routes::sessions::*;
 

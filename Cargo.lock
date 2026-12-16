@@ -1028,21 +1028,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cctui-redteam"
-version = "0.36.0-beta.7"
-dependencies = [
- "anyhow",
- "base64 0.23.1",
- "cctui-tls",
- "clap",
- "reqwest",
- "serde",
- "serde_json",
- "serde_norway",
- "tokio",
-]
-
-[[package]]
 name = "cctui-secrets"
 version = "0.36.0-beta.7"
 dependencies = [
