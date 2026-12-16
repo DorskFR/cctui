@@ -173,7 +173,6 @@ mod tests {
         (Method::POST, "/inbox/events/{id}/retry"),
         (Method::POST, "/inbox/lanes/{id}/pause"),
         (Method::POST, "/inbox/lanes/{id}/resume"),
-        (Method::POST, "/redteam/runs"),
     ];
 
     fn principal(scopes: &[Scope]) -> cctui_server_kernel::auth::AuthContext {

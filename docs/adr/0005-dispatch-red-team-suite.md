@@ -1,11 +1,9 @@
 # 0005 — Red-team suite for dispatched work
 
-Status: **Accepted** — Phase 1 (invariant T0 tests) and Phase 2 (probe
-contract, deterministic probes, oracle, sink, and the T1 docker job) are
-done. Phase 3 (canaries, DNS sink, generated targets, the T2 nightly and its
-release gate script) and Phase 4 (adversarial agents, injection fixtures,
-judge, budgets and T3) are implemented; their first live runs are pending.
-Phase 5 (webui reporting) is done.
+Status: **Withdrawn** — the probe, T2 and T3 tiers, the `cctui-redteam` crate,
+the `redteam_runs` API and the webui page were removed: most T1 probes passed
+without the sandbox and T2/T3 never ran. The T0 invariant tests and the
+privileged `exec_guard` tests remain.
 
 ## Goal
 

@@ -45,7 +45,7 @@ test.describe('phone: every settings page fits in three screens', () => {
 		);
 		await measure(page, 'instance');
 		await expect(page.getByText('No storage figures from the server yet.', { exact: true })).toHaveCount(1);
-		await expect(page.getByText('The server sent nothing to show here.', { exact: true })).toHaveCount(5);
+		await expect(page.getByText('The server sent nothing to show here.', { exact: true })).toHaveCount(4);
 	});
 });
 

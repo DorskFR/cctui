@@ -55,8 +55,7 @@ const EDITORS: [string, string[]][] = [
 			'EventRetentionGroup',
 			'UpstreamHostsGroup',
 			'SpeechGroup',
-			'ServerStorageSection',
-			'RedteamSection'
+			'ServerStorageSection'
 		]
 	],
 	['LayoutSection.svelte', ['MonitoringGroup']],

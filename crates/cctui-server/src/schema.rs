@@ -81,6 +81,7 @@ pub const COMPAT: &[(i64, Compat)] = &[
     (31, Compat::Breaking),
     (34, Compat::Breaking),
     (40, Compat::Additive),
+    (53, Compat::Breaking),
 ];
 
 pub const MIGRATIONS: &[Migration] = &[
@@ -332,6 +333,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "preset_writer_scopes",
         sql: include_str!("../schema/0052_preset_writer_scopes.sql"),
     },
+    Migration {
+        version: 53,
+        name: "drop_redteam_runs",
+        sql: include_str!("../schema/0053_drop_redteam_runs.sql"),
+    },
 ];
 
 /// Expand a core installation, or adopt the already migrated full schema.
@@ -548,7 +554,8 @@ mod tests {
                     (49, "bootstrap".to_owned()),
                     (50, "bootstrap".to_owned()),
                     (51, "bootstrap".to_owned()),
-                    (52, "bootstrap".to_owned())
+                    (52, "bootstrap".to_owned()),
+                    (53, "bootstrap".to_owned())
                 ]
             );
 
@@ -662,7 +669,7 @@ mod tests {
             drop(conn);
             let versions: Vec<i64> =
                 installations(&pool, "workspace").await.into_iter().map(|(v, _)| v).collect();
-            assert_eq!(versions.last(), Some(&52));
+            assert_eq!(versions.last(), Some(&53));
             assert!(installations(&pool, super::SEARCH_PACKAGE).await.is_empty());
             assert_eq!(search_text_objects(&pool).await, (false, false, 0, false));
             assert_eq!(insert_and_read_plain_event(&pool).await, "t");
@@ -1255,7 +1262,8 @@ mod tests {
                     (49, "bootstrap".to_owned()),
                     (50, "bootstrap".to_owned()),
                     (51, "bootstrap".to_owned()),
-                    (52, "bootstrap".to_owned())
+                    (52, "bootstrap".to_owned()),
+                    (53, "bootstrap".to_owned())
                 ]
             );
             let rows: i64 =
