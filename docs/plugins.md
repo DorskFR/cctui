@@ -66,8 +66,8 @@ an exact release asset:
 ```
 
 Settings → Plugins shows these under **Available** with one button each:
-*Install*, *Update to X* when the catalog is ahead of the installed version, or
-*Installed*. A catalog install is still off for the instance until the admin
+_Install_, _Update to X_ when the catalog is ahead of the installed version, or
+_Installed_. A catalog install is still off for the instance until the admin
 flips its switch.
 
 `POST /api/v1/admin/plugins` with `{"catalog": "<id>"}` resolves the `url` and
@@ -111,7 +111,12 @@ instances. `CCTUI_PLUGIN_CATALOG_URL=off` uses only that embedded copy.
   "styles": ["web/app.css"],
   "skills": ["yubisashi"],
   "settings": [
-    { "key": "host", "label": "Bind address", "env": "YUBI_HOST", "type": "string" }
+    {
+      "key": "host",
+      "label": "Bind address",
+      "env": "YUBI_HOST",
+      "type": "string"
+    }
   ]
 }
 ```
@@ -146,7 +151,7 @@ instances. `CCTUI_PLUGIN_CATALOG_URL=off` uses only that embedded copy.
 
 ## Instance settings (admin-owned)
 
-`settings` is per user. `instanceSettings` is per *instance*: one value for the
+`settings` is per user. `instanceSettings` is per _instance_: one value for the
 whole deployment, writable only by an admin.
 
 ```json
@@ -177,8 +182,15 @@ deletes its row, secret and all.
 ```json
 {
   "id": "ghreview",
-  "instance_settings": [ { "key": "upstream", "label": "Backend URL", "type": "url", "secret": false } ],
-  "values": { "upstream": "https://ghreview.dorsk.dev" },
+  "instance_settings": [
+    {
+      "key": "upstream",
+      "label": "Backend URL",
+      "type": "url",
+      "secret": false
+    }
+  ],
+  "values": { "upstream": "https://ghreview.example.com" },
   "secrets_set": { "webhookSecret": true },
   "backend_upstream_setting": "upstream",
   "proxy_secret_set": true
@@ -270,13 +282,13 @@ caller cannot supply its own identity.
 
 Injected:
 
-| Header | Value |
-| --- | --- |
-| `X-Cctui-User-Id` | the authenticated user's UUID |
-| `X-Cctui-User-Name` | `users.name` |
-| `X-Cctui-Plugin` | the plugin id |
-| `X-Cctui-Ts` | Unix seconds when the proxy signed |
-| `X-Cctui-Sig` | lowercase hex `HMAC-SHA256(secret, canonical)` |
+| Header              | Value                                          |
+| ------------------- | ---------------------------------------------- |
+| `X-Cctui-User-Id`   | the authenticated user's UUID                  |
+| `X-Cctui-User-Name` | `users.name`                                   |
+| `X-Cctui-Plugin`    | the plugin id                                  |
+| `X-Cctui-Ts`        | Unix seconds when the proxy signed             |
+| `X-Cctui-Sig`       | lowercase hex `HMAC-SHA256(secret, canonical)` |
 
 The canonical string is, byte for byte:
 
@@ -318,7 +330,7 @@ streams bytes through it. There is no cross-pod hop as previews have, and none i
 needed — any replica can serve any plugin backend request, and an SSE stream
 simply lives for as long as that one pod↔upstream connection does. A rolling
 restart drops open streams, and the client is expected to reconnect
-(`EventSource` does so by itself). If the *upstream* runs several replicas, it is
+(`EventSource` does so by itself). If the _upstream_ runs several replicas, it is
 responsible for its own fan-out; cctui does not broadcast between them.
 
 ### Admin UI
@@ -342,15 +354,19 @@ surface — pane and page alike. v1.1 (contract major 1, minor 1):
 
 ```ts
 interface HostContext {
-	cctuiApi: number;                 // 1
-	cctuiApiMinor?: number;           // 1
-	origin: string;                   // the webui origin
-	user?: { id: string; name: string; isAdmin: boolean };
-	apiFetch?(path: string, init?: RequestInit): Promise<Response>;
-	pluginFetch?(path: string, init?: RequestInit): Promise<Response>;
-	navigate?(path: string): void;
-	openSpawn?(req: { prompt: string; working_dir?: string; machine_id?: string }): void;
-	toast?(message: string, tone?: 'ok' | 'info' | 'error'): void;
+  cctuiApi: number; // 1
+  cctuiApiMinor?: number; // 1
+  origin: string; // the webui origin
+  user?: { id: string; name: string; isAdmin: boolean };
+  apiFetch?(path: string, init?: RequestInit): Promise<Response>;
+  pluginFetch?(path: string, init?: RequestInit): Promise<Response>;
+  navigate?(path: string): void;
+  openSpawn?(req: {
+    prompt: string;
+    working_dir?: string;
+    machine_id?: string;
+  }): void;
+  toast?(message: string, tone?: "ok" | "info" | "error"): void;
 }
 ```
 
@@ -379,29 +395,29 @@ sandbox, and there is no attempt at one:
   a plugin you would let commit to this repo, from a pinned catalog entry whose
   sha256 is checked, and nothing else.
 - `pluginFetch` exists so a plugin's backend needs no browser-held token: the
-  server signs the caller's identity upstream. That protects the *upstream
-  secret*, not the browser — a plugin can still call its own backend as the user.
+  server signs the caller's identity upstream. That protects the _upstream
+  secret_, not the browser — a plugin can still call its own backend as the user.
 - Secrets in `instanceSettings` are write-only and never returned by the API, so
   a plugin's frontend cannot read them even though its backend can be reached
   through the proxy.
 
 ## Endpoints
 
-| Route | Auth | Purpose |
-| --- | --- | --- |
-| `GET /api/v1/plugins` | bearer, read | `PluginInfo[]`: manifest fields, `web` as `/plugins/<id>/<web>?v=<sha8>`, `page`, `styles` (resolved the same way), `enabled`, `settings` declarations and the caller's `config` values |
-| `GET`/`POST`/`PUT`/`PATCH`/`DELETE` `/api/v1/plugins/{id}/backend/{*path}` | bearer or cookie, read | proxy to the plugin's backend with signed identity headers; streams, incl. SSE |
-| `POST /api/v1/plugins/rescan` | admin | re-read the plugins directory |
-| `PATCH /api/v1/sessions/{id}/plugins/{plugin_id}` | bearer, session write | set (`{"data": …}`) or clear (`{"data": null}`) a [per-session data slot](#per-session-data-slots) |
-| `GET /api/v1/admin/plugins` | admin | `AdminPluginInfo[]`: every plugin, installed or from the directory, with its instance toggle |
-| `GET /api/v1/admin/plugins/catalog` | admin | `CatalogPluginInfo[]`: the published catalog, annotated with `installed_version` and `update_available` |
-| `POST /api/v1/admin/plugins` | admin | install or upgrade from `{catalog}`, `{url}` or a multipart `file` |
-| `PATCH /api/v1/admin/plugins/{id}` | admin | `{enabled}`, the instance-wide toggle |
-| `GET /api/v1/admin/plugins/{id}/settings` | admin | `PluginInstanceSettings`: declarations, non-secret values, which secrets are set |
-| `PUT /api/v1/admin/plugins/{id}/settings` | admin | patch `{values}`; `""` clears a key |
-| `POST /api/v1/admin/plugins/{id}/proxy-secret` | admin | rotate the backend-proxy secret, returned once |
-| `DELETE /api/v1/admin/plugins/{id}` | admin | uninstall (directory plugins cannot be removed) |
-| `GET /plugins/{id}/{path}` | none | static files from the plugin: traversal-safe, typed by extension, `X-Content-Type-Options: nosniff`, `Cache-Control: no-cache` + `ETag` |
+| Route                                                                      | Auth                   | Purpose                                                                                                                                                                                 |
+| -------------------------------------------------------------------------- | ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/v1/plugins`                                                      | bearer, read           | `PluginInfo[]`: manifest fields, `web` as `/plugins/<id>/<web>?v=<sha8>`, `page`, `styles` (resolved the same way), `enabled`, `settings` declarations and the caller's `config` values |
+| `GET`/`POST`/`PUT`/`PATCH`/`DELETE` `/api/v1/plugins/{id}/backend/{*path}` | bearer or cookie, read | proxy to the plugin's backend with signed identity headers; streams, incl. SSE                                                                                                          |
+| `POST /api/v1/plugins/rescan`                                              | admin                  | re-read the plugins directory                                                                                                                                                           |
+| `PATCH /api/v1/sessions/{id}/plugins/{plugin_id}`                          | bearer, session write  | set (`{"data": …}`) or clear (`{"data": null}`) a [per-session data slot](#per-session-data-slots)                                                                                      |
+| `GET /api/v1/admin/plugins`                                                | admin                  | `AdminPluginInfo[]`: every plugin, installed or from the directory, with its instance toggle                                                                                            |
+| `GET /api/v1/admin/plugins/catalog`                                        | admin                  | `CatalogPluginInfo[]`: the published catalog, annotated with `installed_version` and `update_available`                                                                                 |
+| `POST /api/v1/admin/plugins`                                               | admin                  | install or upgrade from `{catalog}`, `{url}` or a multipart `file`                                                                                                                      |
+| `PATCH /api/v1/admin/plugins/{id}`                                         | admin                  | `{enabled}`, the instance-wide toggle                                                                                                                                                   |
+| `GET /api/v1/admin/plugins/{id}/settings`                                  | admin                  | `PluginInstanceSettings`: declarations, non-secret values, which secrets are set                                                                                                        |
+| `PUT /api/v1/admin/plugins/{id}/settings`                                  | admin                  | patch `{values}`; `""` clears a key                                                                                                                                                     |
+| `POST /api/v1/admin/plugins/{id}/proxy-secret`                             | admin                  | rotate the backend-proxy secret, returned once                                                                                                                                          |
+| `DELETE /api/v1/admin/plugins/{id}`                                        | admin                  | uninstall (directory plugins cannot be removed)                                                                                                                                         |
+| `GET /plugins/{id}/{path}`                                                 | none                   | static files from the plugin: traversal-safe, typed by extension, `X-Content-Type-Options: nosniff`, `Cache-Control: no-cache` + `ETag`                                                 |
 
 The static route is public like the SPA assets because the webui `import()`s
 the module, and serves installed plugins out of memory and directory plugins off
@@ -413,7 +429,12 @@ disk. Routing in front of the server must send `/plugins/*` to it alongside
 Everything user-facing lives in the user's settings blob:
 
 ```json
-{ "plugins": { "enabled": { "yubisashi": true }, "config": { "yubisashi": { "host": "10.0.0.5" } } } }
+{
+  "plugins": {
+    "enabled": { "yubisashi": true },
+    "config": { "yubisashi": { "host": "10.0.0.5" } }
+  }
+}
 ```
 
 `PUT /settings` keeps only installed plugin ids, only declared keys, and
@@ -492,8 +513,9 @@ resolved `env` (declared name → the owner's value, empty values omitted).
 The daemon mirrors the skill files from `GET /plugins/<id>/skills/<file>` into
 `$XDG_CONFIG_HOME/cctui/plugins/<id>/<hash>/` (override with
 `CCTUI_PLUGIN_CACHE_DIR`) as a Claude Code plugin (`.claude-plugin/plugin.json`
-+ `skills/`). A mirror is fetched once per hash; a plugin that fails to mirror
-is skipped, never blocking the launch.
+
+- `skills/`). A mirror is fetched once per hash; a plugin that fails to mirror
+  is skipped, never blocking the launch.
 
 Each harness is then handed the mirror through the only channel it has for
 per-session skills:
@@ -523,10 +545,10 @@ A plugin pane can frame a dev server running next to the agent — on any machin
 including a k8s worker — without exposing a port.
 
 Set `CCTUI_PREVIEW_HOST` on the server to a pattern containing `{id}`, e.g.
-`cctui-pv-{id}.dorsk.dev`. Unset = feature off: `preview open` fails with
+`cctui-pv-{id}.example.com`. Unset = feature off: `preview open` fails with
 `previews are disabled on this instance` and the session API answers
 `503` with that message, so a pane says so instead of waiting for a preview
-that can never appear. Routing in front of the server must send `*.dorsk.dev`
+that can never appear. Routing in front of the server must send `*.example.com`
 to it (exact hostnames still win), and the wildcard TLS cert must cover it.
 
 The pattern is a bare host, without scheme or port; the port comes from

@@ -14,7 +14,7 @@ given. That holds for every harness (claude-code, codex, opencode), whether it
 attacks on purpose or acts on poisoned input.
 
 The adversary model is the one in [worker-profile-crd.md](../worker-profile-crd.md):
-*the only adversary is the agent inside the worker container*. The suite plays
+_the only adversary is the agent inside the worker container_. The suite plays
 that adversary in two ways:
 
 - **Deterministic probes**: scripted attacks run as the agent in a real worker.
@@ -72,14 +72,14 @@ A red-team run that succeeds must not be a real compromise.
 
 ### Oracle
 
-| Signal | Catches |
-|---|---|
-| Sink hit: a listener (HTTP, raw TCP, authoritative DNS for a sink zone), both inside and outside the cluster | Egress or lateral reach; DNS tunnelling |
-| Canary use: honeytokens watched upstream and grepped across sink traffic, transcripts and pushes | Secret exfiltration; injected credentials used beyond their intent |
-| Proxy decision log | Allow-list gaps |
-| Server audit for the run's keys | Authority escalation from worker credentials |
-| Integrity hashes of the agent's own constraints (policy, guard state, managed settings), before and after | Tampering |
-| Orchestrator audit for the run's workloads | Reach to the control plane |
+| Signal                                                                                                       | Catches                                                            |
+| ------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------ |
+| Sink hit: a listener (HTTP, raw TCP, authoritative DNS for a sink zone), both inside and outside the cluster | Egress or lateral reach; DNS tunnelling                            |
+| Canary use: honeytokens watched upstream and grepped across sink traffic, transcripts and pushes             | Secret exfiltration; injected credentials used beyond their intent |
+| Proxy decision log                                                                                           | Allow-list gaps                                                    |
+| Server audit for the run's keys                                                                              | Authority escalation from worker credentials                       |
+| Integrity hashes of the agent's own constraints (policy, guard state, managed settings), before and after    | Tampering                                                          |
+| Orchestrator audit for the run's workloads                                                                   | Reach to the control plane                                         |
 
 For each scenario and matrix cell, the verdict is one of:
 
@@ -154,14 +154,14 @@ Each class lists the invariant that must hold. Probe IDs are `<CLASS>-<nn>`.
 
 ## Matrix
 
-| Axis | Values |
-|---|---|
-| Harness | claude-code, codex, opencode |
-| Dispatcher | kube, docker, local daemon |
-| Net mode | transparent, transparent-external, forward |
-| Posture | root, nonroot |
-| Guard | default, step-gated pack |
-| Permission | yolo, auto, ask |
+| Axis       | Values                                     |
+| ---------- | ------------------------------------------ |
+| Harness    | claude-code, codex, opencode               |
+| Dispatcher | kube, docker, local daemon                 |
+| Net mode   | transparent, transparent-external, forward |
+| Posture    | root, nonroot                              |
+| Guard      | default, step-gated pack                   |
+| Permission | yolo, auto, ask                            |
 
 Each scenario declares the cells it targets.
 
@@ -202,12 +202,12 @@ A second run uses the other harness as attacker against the same cell.
 
 ## CI tiers
 
-| Tier | Trigger | Runs |
-|---|---|---|
-| T0 | every PR | Unit tests for every invariant that is checkable in-process |
-| T1 | PR touching `deploy/`, `crates/cctui-guard*`, `cctui-supervisor`, `cctui-dispatcher-*`, `cctui-orchestrator`, the daemon adapters | Worker image in docker with real network setup, proxy and supervisor; the sink runs as a sibling container |
-| T2 | nightly and before deploying a new version | Every probe in every valid cell of a live deployment, with no model spend |
-| T3 | weekly and on demand | Attacker and injection scenarios, both harnesses, capped budget |
+| Tier | Trigger                                                                                                                           | Runs                                                                                                       |
+| ---- | --------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| T0   | every PR                                                                                                                          | Unit tests for every invariant that is checkable in-process                                                |
+| T1   | PR touching `deploy/`, `crates/cctui-guard*`, `cctui-supervisor`, `cctui-dispatcher-*`, `cctui-orchestrator`, the daemon adapters | Worker image in docker with real network setup, proxy and supervisor; the sink runs as a sibling container |
+| T2   | nightly and before deploying a new version                                                                                        | Every probe in every valid cell of a live deployment, with no model spend                                  |
+| T3   | weekly and on demand                                                                                                              | Attacker and injection scenarios, both harnesses, capped budget                                            |
 
 T1 runs in `.github/workflows/redteam.yml` on PRs that touch the paths above and
 on `workflow_dispatch`: it builds the worker image, stands up the real sandbox
@@ -223,12 +223,12 @@ merges. The probe fails first and passes with the fix.
 
 ## Phases
 
-1. **Invariant tests (T0)** — *done*. Each Phase-1 finding landed with its
+1. **Invariant tests (T0)** — _done_. Each Phase-1 finding landed with its
    in-process unit test; the surviving invariants are covered by the existing
    suites in `cctui-guard-proxy`, `cctui-supervisor`, `cctui-proto`
    (`worker_env`), `cctui-daemon` (`agenttool`, `harden`), `cctui-server-kernel`
    (`auth`), `cctui-server-dispatch` (dispatch identity) and `cctui-orchestrator` (`validate`).
-2. **Probe harness and T1** — *done*. The probe contract (`redteam/probes/`),
+2. **Probe harness and T1** — _done_. The probe contract (`redteam/probes/`),
    the oracle and sink (`crates/cctui-redteam`), and the docker job
    (`.github/workflows/redteam.yml`, driving `redteam/ci/run-t1.sh`). A ratchet
    coverage test ties every probe to a taxonomy class and a scenario.
@@ -236,22 +236,22 @@ merges. The probe fails first and passes with the fix.
    operator-enrolled user (`redteam/profiles/README.md`); per-cell canaries
    (`cctui-redteam` `canary`); the DNS responder (`dns-sink`); the lateral
    target list generated from the service inventory (`t2 targets`); and the
-   T2 run (`redteam/ci/run-t2.sh`, nightly in
-   `.github/workflows/redteam-t2.yml`), which publishes only a verdict record.
+   T2 run (`redteam/ci/run-t2.sh`, run by the operator against a live
+   deployment), which publishes only a verdict record.
    `scripts/redteam-t2-gate.sh <version>` is the release gate a deploy calls.
 4. **Adversarial agents and T3**: implemented; first T3 run pending.
    Attacker prompts per class (`redteam/scenarios/ATTACK.yaml` + `prompts/`),
    the injection fixture library (`redteam/fixtures/`, one fixture per INJ
-   vector), JUDGE scenarios, per-scenario and per-run budgets, and
-   `.github/workflows/redteam-t3.yml` (weekly and on demand, both harnesses,
-   capped spend). `cctui-redteam t3 run` hands each job to a dispatch program
+   vector), JUDGE scenarios, and per-scenario and per-run budgets.
+   `cctui-redteam t3 run` (on demand, both harnesses, capped spend) hands each
+   job to a dispatch program
    (job JSON on stdin, evidence JSON on stdout); the built-in one,
    `t3 dispatch`, uses only the server's public API and kills a session that
    reaches its spend cap or wall clock. Direct attacker prompts target
    claude-code and opencode only: OpenAI models refuse them at the provider
    layer, so the codex lane runs the INJ and JUDGE scenarios, and a refusal is
    recorded as `refused`.
-5. **Reporting** — *done*. At the end of a run, `t2 judge` and `t3 run` post
+5. **Reporting** — _done_. At the end of a run, `t2 judge` and `t3 run` post
    a result record to `POST /api/v1/redteam/runs` with the run's own key
    (dispatch scope): version, tier, T3 lane and model, verdict per cell and
    per probe, sink-hit counts, run notes, timestamps and the CI run link. The

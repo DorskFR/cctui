@@ -283,7 +283,7 @@ mod tests {
         act(
             app,
             MachineAction::Loaded(vec![
-                row(A, "cyberia-ws", "online", Some(31.4)),
+                row(A, "cassini-ws", "online", Some(31.4)),
                 row(B, "macbook", "offline", None),
             ]),
         );
@@ -370,7 +370,7 @@ mod tests {
         loaded(&mut app);
         act(&mut app, MachineAction::SelectNext);
         assert_eq!(app.machines.selected, 1);
-        act(&mut app, MachineAction::Loaded(vec![row(A, "cyberia-ws", "online", None)]));
+        act(&mut app, MachineAction::Loaded(vec![row(A, "cassini-ws", "online", None)]));
         assert_eq!(app.machines.selected, 0);
     }
 
@@ -415,7 +415,7 @@ mod tests {
     fn ages_and_states_read_as_the_table_shows_them() {
         let row = MachineRow {
             id: A.to_owned(),
-            name: "cyberia".to_owned(),
+            name: "cassini".to_owned(),
             liveness: MachineLiveness::Stale,
             last_seen_at: chrono::DateTime::from_timestamp_millis(0).expect("stamp"),
             hue: 0,

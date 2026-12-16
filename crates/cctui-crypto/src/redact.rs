@@ -1389,14 +1389,14 @@ mod tests {
         let mut v = json!({
             "spec": { "containers": [{
                 "name": "worker",
-                "image": "harbor.dorsk.dev/homelab/cctui-worker:0.8.14",
+                "image": "registry.example/team/cctui-worker:0.8.14",
                 "env": [
                     { "name": "CCTUI_MACHINE_KEY", "value": "cctui_m_QRSTUVWXYZ0123456789abcdefgh" },
                     { "name": "ANTHROPIC_AUTH_TOKEN", "value": "cctui_s_e143d90d82244ae99b945fe74ff5" },
                     { "name": "OPENAI_API_KEY", "value": "cctui_s_7b19aa04c1f34c0d8e2a6b5f0d3e11" },
                     { "name": "FIREWORKS_API_KEY", "value": "Wm4TzPq9Lx2Kd7Rb5Nv8Hc3Ju6Ye1Gs" },
-                    { "name": "REPLY_URL", "value": "https://n8n.dorsk.dev/webhook-waiting/181134?signature=5ce8ef8a82455572f3e483e6b67a25ca" },
-                    { "name": "CCTUI_SERVER_URL", "value": "https://cctui.dorsk.dev" },
+                    { "name": "REPLY_URL", "value": "https://n8n.example.com/webhook-waiting/181134?signature=5ce8ef8a82455572f3e483e6b67a25ca" },
+                    { "name": "CCTUI_SERVER_URL", "value": "https://cctui.example.com" },
                 ],
             }]},
         });
@@ -1414,14 +1414,14 @@ mod tests {
         assert_eq!(
             env[4]["value"],
             json!(
-                "https://n8n.dorsk.dev/webhook-waiting/181134?signature=5ce8ef8a82455572f3e483e6b67a25ca"
+                "https://n8n.example.com/webhook-waiting/181134?signature=5ce8ef8a82455572f3e483e6b67a25ca"
             ),
             "signed reply link rewritten",
         );
-        assert_eq!(env[5]["value"], json!("https://cctui.dorsk.dev"), "benign env rewritten");
+        assert_eq!(env[5]["value"], json!("https://cctui.example.com"), "benign env rewritten");
         assert_eq!(
             v["spec"]["containers"][0]["image"],
-            json!("harbor.dorsk.dev/homelab/cctui-worker:0.8.14"),
+            json!("registry.example/team/cctui-worker:0.8.14"),
         );
         let once = v.clone();
         assert_eq!(redact_json(&mut v, &p()), 0, "rescrub must be idempotent");
@@ -1589,7 +1589,7 @@ mod tests {
             "https://github.com/DorskFR/cctui/pull/340",
             "cargo test -p cctui-crypto redact",
             "let x = 42; // see AGENTS.md for details",
-            "image: harbor.dorsk.dev/homelab/cctui-worker:0.8.14",
+            "image: registry.example/team/cctui-worker:0.8.14",
             "GET /api/v1/sessions?limit=50&order=desc",
         ];
         for b in BUILTINS {
@@ -1968,7 +1968,7 @@ mod tests {
     #[test]
     fn ordinary_links_with_token_params_pass_through() {
         for link in [
-            "https://n8n.dorsk.dev/webhook-waiting/181134?signature=5ce8ef8a82455572f3e483e6b67a25ca",
+            "https://n8n.example.com/webhook-waiting/181134?signature=5ce8ef8a82455572f3e483e6b67a25ca",
             "https://cdn.example.com/img/a.png?sig=9f3k2LmQ8xZ&w=640",
             "https://app.example.com/invite?token=welcome2026&ref=mail",
             "https://docs.example.com/api?auth=required&api_key=YOUR_API_KEY",

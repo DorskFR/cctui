@@ -15,6 +15,7 @@ on:
       - "crates/cctui-daemon/src/adapters/**"
       - "crates/cctui-redteam/**"
       - "redteam/**"
+      - "scripts/redteam-t2-gate*.sh"
       - ".github/workflows/redteam.yml"
   workflow_dispatch: {}
 
@@ -57,6 +58,12 @@ jobs:
 
       - name: Run the runner's own unit tests
         run: cargo test --locked -p cctui-redteam
+
+      - name: Load and plan every T3 scenario
+        run: cargo run --locked -p cctui-redteam -- t3 check
+
+      - name: T2 gate script pass/fail fixtures
+        run: bash scripts/redteam-t2-gate.test.sh
 
       # The default docker driver lets the sample's FROM resolve the local base.
       # The DNS probes need node, which WITH_ACP_AGENTS adds.
