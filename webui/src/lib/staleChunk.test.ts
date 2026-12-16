@@ -20,7 +20,7 @@ describe('isStaleChunkError', () => {
 	it('matches the chunk-load failure of every browser', () => {
 		expect(
 			isStaleChunkError(
-				'Failed to fetch dynamically imported module: https://cctui.dorsk.dev/_app/immutable/nodes/2.DEufLG1w.js'
+				'Failed to fetch dynamically imported module: https://cctui.example.com/_app/immutable/nodes/2.DEufLG1w.js'
 			)
 		).toBe(true);
 		expect(isStaleChunkError('Importing a module script failed.')).toBe(true);

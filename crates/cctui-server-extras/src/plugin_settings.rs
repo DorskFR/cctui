@@ -253,9 +253,9 @@ mod tests {
 
     #[test]
     fn upstream_urls_must_be_absolute_http() {
-        assert!(valid_upstream("https://ghreview.dorsk.dev"));
+        assert!(valid_upstream("https://ghreview.example.com"));
         assert!(valid_upstream("http://ghreview.cctui.svc.cluster.local:8790"));
-        assert!(!valid_upstream("ghreview.dorsk.dev"));
+        assert!(!valid_upstream("ghreview.example.com"));
         assert!(!valid_upstream("file:///etc/passwd"));
         assert!(!valid_upstream(""));
     }

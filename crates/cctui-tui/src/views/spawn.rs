@@ -148,7 +148,7 @@ mod tests {
 
     fn form() -> SpawnForm {
         let mut form = SpawnForm::new();
-        form.fields.machine_id = "cyberia".to_owned();
+        form.fields.machine_id = "cassini".to_owned();
         form.fields.working_dir = "/home/dev/cctui".to_owned();
         form
     }
@@ -178,7 +178,7 @@ mod tests {
             assert!(text.iter().any(|l| l.contains(label)), "{label} is missing");
         }
         assert!(text.last().expect("a hint row").contains("Ctrl-S launch"));
-        assert!(text.iter().any(|l| l.contains("cyberia")));
+        assert!(text.iter().any(|l| l.contains("cassini")));
     }
 
     #[test]

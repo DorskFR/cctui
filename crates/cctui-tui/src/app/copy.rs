@@ -166,8 +166,8 @@ mod tests {
     #[test]
     fn a_session_link_matches_the_webui_route() {
         assert_eq!(
-            session_link("https://cctui.dorsk.dev/", "s-1"),
-            "https://cctui.dorsk.dev/sessions?session=s-1"
+            session_link("https://cctui.example.com/", "s-1"),
+            "https://cctui.example.com/sessions?session=s-1"
         );
     }
 }

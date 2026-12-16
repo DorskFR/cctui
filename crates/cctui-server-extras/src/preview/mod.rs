@@ -543,17 +543,17 @@ mod tests {
 
     #[test]
     fn host_pattern_parses_and_extracts_ids() {
-        let host = PreviewHost::parse("cctui-pv-{id}.dorsk.dev").unwrap();
-        assert_eq!(host.host_for("abcdefghijklmnop"), "cctui-pv-abcdefghijklmnop.dorsk.dev");
+        let host = PreviewHost::parse("cctui-pv-{id}.example.com").unwrap();
+        assert_eq!(host.host_for("abcdefghijklmnop"), "cctui-pv-abcdefghijklmnop.example.com");
         assert_eq!(
-            host.id_from_host("CCTUI-PV-abcdefghijklmnop.dorsk.dev:443").as_deref(),
+            host.id_from_host("CCTUI-PV-abcdefghijklmnop.example.com:443").as_deref(),
             Some("abcdefghijklmnop")
         );
-        assert_eq!(host.id_from_host("cctui.dorsk.dev"), None);
-        assert_eq!(host.id_from_host("cctui-pv-.dorsk.dev"), None);
-        assert_eq!(host.id_from_host("cctui-pv-short.dorsk.dev"), None);
-        assert_eq!(host.id_from_host("cctui-pv-abcdefghijklmnop.dorsk.dev.evil"), None);
-        assert_eq!(host.id_from_host("cctui-pv-ABC_DEFGHIJKLMNOP.dorsk.dev"), None);
+        assert_eq!(host.id_from_host("cctui.example.com"), None);
+        assert_eq!(host.id_from_host("cctui-pv-.example.com"), None);
+        assert_eq!(host.id_from_host("cctui-pv-short.example.com"), None);
+        assert_eq!(host.id_from_host("cctui-pv-abcdefghijklmnop.example.com.evil"), None);
+        assert_eq!(host.id_from_host("cctui-pv-ABC_DEFGHIJKLMNOP.example.com"), None);
         for bad in ["nothing", "{id}", "a{id}b{id}c", "https://{id}.x", "{id}.x:80"] {
             assert!(PreviewHost::parse(bad).is_err(), "{bad}");
         }
