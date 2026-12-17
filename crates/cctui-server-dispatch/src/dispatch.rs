@@ -587,7 +587,8 @@ async fn resolve_target(
     if let Some((dispatcher_id, dedup_check, owner)) = row {
         let enrolled = std::sync::Arc::new(
             EnrolledDispatcher::new(name, dispatcher_id, state.dispatch_bus().clone())
-                .with_dedup_check(dedup_check),
+                .with_dedup_check(dedup_check)
+                .with_hold(state.dispatchers().hold()),
         );
         return Ok(Some(Target { dispatcher: enrolled.clone(), enrolled: Some(enrolled), owner }));
     }
