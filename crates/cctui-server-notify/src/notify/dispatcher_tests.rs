@@ -17,7 +17,7 @@ const STUB: &str = "stalled";
 async fn db(name: &str) -> Option<PgPool> {
     let url = cctui_server_kernel::test_support::db_url(name)?;
     let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(4)
+        .max_connections(u32::try_from(CONCURRENCY).unwrap() + 2)
         .connect(&url)
         .await
         .expect("connect test db");

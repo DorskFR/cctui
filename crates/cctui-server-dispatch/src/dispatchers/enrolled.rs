@@ -46,7 +46,7 @@ impl ReportedState {
 /// rolling-restarts the dispatcher and the observed re-enrol gap is ~30s; 45s
 /// covers it with margin yet stays far below the caller's HTTP timeout, so a
 /// dead dispatcher still fails the request rather than hanging it.
-const DISPATCH_HOLD: Duration = Duration::from_secs(45);
+pub(crate) const DISPATCH_HOLD: Duration = Duration::from_secs(45);
 
 /// Backoff between hold attempts: 1 s doubling to an 8 s cap, jittered so a
 /// burst of held dispatches does not re-probe the dispatcher in lockstep.
@@ -108,11 +108,12 @@ pub struct EnrolledDispatcher {
     bus: Bus,
     /// Its current connection announced the dedup pre-check.
     dedup_check: bool,
+    hold: Duration,
 }
 
 impl EnrolledDispatcher {
     pub fn new(name: impl Into<String>, dispatcher_id: Uuid, bus: Bus) -> Self {
-        Self { name: name.into(), dispatcher_id, bus, dedup_check: false }
+        Self { name: name.into(), dispatcher_id, bus, dedup_check: false, hold: DISPATCH_HOLD }
     }
 
     #[must_use]
@@ -124,6 +125,12 @@ impl EnrolledDispatcher {
     #[must_use]
     pub const fn with_dedup_check(mut self, announced: bool) -> Self {
         self.dedup_check = announced;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_hold(mut self, hold: Duration) -> Self {
+        self.hold = hold;
         self
     }
 
@@ -395,15 +402,9 @@ impl Dispatcher for EnrolledDispatcher {
         request_id: Uuid,
     ) -> Result<DispatchHandle, DispatchError> {
         let wire = wire_spec(spec);
-        let reply = dispatch_held(
-            &self.bus,
-            self.dispatcher_id,
-            &self.name,
-            request_id,
-            &wire,
-            DISPATCH_HOLD,
-        )
-        .await?;
+        let reply =
+            dispatch_held(&self.bus, self.dispatcher_id, &self.name, request_id, &wire, self.hold)
+                .await?;
         match reply {
             DispatcherFrameUp::DispatchResult {
                 handle,
