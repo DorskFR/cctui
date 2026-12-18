@@ -38,13 +38,33 @@
 
 	let root = $state<HTMLElement>();
 
-	const readMode = $derived(speaking && readAloud.key === ln.key ? readAloud.mode : null);
+	const here = $derived(readAloud.key === ln.key);
+	const pending = $derived(here && readAloud.pending ? readAloud.mode : null);
+	const readMode = $derived(speaking && here ? readAloud.mode : null);
 	const speakTitle = $derived(
-		readMode === 'quick'
-			? m.readaloud_quick_playing()
-			: readMode === 'full'
-				? m.readaloud_full_playing()
-				: m.readaloud_hint()
+		pending === 'quick'
+			? m.readaloud_preparing_quick_title()
+			: pending === 'full'
+				? m.readaloud_preparing_full_title()
+				: readMode === 'quick'
+					? m.readaloud_quick_playing()
+					: readMode === 'full'
+						? m.readaloud_full_playing()
+						: m.readaloud_hint()
+	);
+	const statusTitle = $derived(
+		pending ? m.readaloud_preparing_tag_title() : readMode === 'quick' ? m.readaloud_quick_tag_title() : m.readaloud_full_tag_title()
+	);
+	const status = $derived(
+		pending === 'quick'
+			? m.readaloud_preparing_quick()
+			: pending === 'full'
+				? m.readaloud_preparing_full()
+				: readMode === 'quick'
+					? m.readaloud_quick_tag()
+					: readMode === 'full'
+						? m.readaloud_full_tag()
+						: null
 	);
 
 	let holdTimer: ReturnType<typeof setTimeout> | null = null;
@@ -126,17 +146,19 @@
 		/>
 	{/if}
 	{#if onspeak}
-		<span class="speak">
+		<span class="speak" aria-busy={pending ? 'true' : undefined}>
 			<IconButton
 				inline
 				glyphSize={16}
-				icon={speaking ? 'stop' : 'play'}
-				pressed={speaking}
+				icon={pending ? 'loader' : speaking ? 'stop' : 'play'}
+				spin={!!pending}
+				pressed={speaking || !!pending}
 				class="speak-btn"
-				style={speaking ? '--accent: var(--role-assistant)' : undefined}
-				label={speaking ? m.voice_line_speaking() : m.voice_line_speak()}
+				style={speaking || pending ? '--accent: var(--role-assistant)' : undefined}
+				label={pending ? m.readaloud_cancel() : speaking ? m.voice_line_speaking() : m.voice_line_speak()}
 				title={speakTitle}
 				data-read-mode={readMode ?? undefined}
+				data-pending={pending ?? undefined}
 				onpointerdown={pressSpeak}
 				onpointerup={releaseSpeak}
 				onpointerleave={releaseSpeak}
@@ -145,10 +167,8 @@
 				onclick={clickSpeak}
 			/>
 		</span>
-		{#if readMode}
-			<span class="read-mode" data-read-mode={readMode}>
-				{readMode === 'quick' ? m.readaloud_quick_tag() : m.readaloud_full_tag()}
-			</span>
+		{#if status}
+			<span class="read-mode" role="status" title={statusTitle} data-read-mode={pending ?? readMode}>{status}</span>
 		{/if}
 	{/if}
 	{#if onbookmark}
@@ -174,8 +194,11 @@
 	}
 	.read-mode {
 		font-size: var(--fs-xs);
-		color: var(--role-assistant);
+		font-style: italic;
+		color: var(--text-muted);
 		white-space: nowrap;
+		cursor: default;
+		user-select: none;
 	}
 	.speak {
 		display: contents;

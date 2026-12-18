@@ -6,7 +6,7 @@ import { errMessage } from '#lib/api.ts';
 import { LiveVoice } from '#lib/voice/liveVoice.svelte.ts';
 import { SpeechPlayer } from '#lib/voice/player.ts';
 import { speakText } from '#lib/voice/speakLine.ts';
-import { nextRead, readAloud, summarizes, type ReadGesture, type ReadMode } from '#lib/voice/readAloud.svelte.ts';
+import { read, readAloud, summarizes, type ReadGesture } from '#lib/voice/readAloud.svelte.ts';
 import { voiceCaps } from '#lib/voice/capabilities.ts';
 import { acquireWakeLock } from '#lib/voice/wakeLock.ts';
 import { ttsMime } from '#lib/voice/mime.ts';
@@ -17,7 +17,7 @@ export class PaneVoice {
 	readonly #config = useVoiceConfig();
 	readonly caps = $derived(voiceCaps(this.#config.data));
 	readonly live: LiveVoice;
-	speakingKey = $state<string | null>(null);
+	readonly speakingKey = $derived(readAloud.pending ? null : readAloud.key);
 	readonly #id: () => string;
 
 	constructor(id: () => string) {
@@ -55,33 +55,23 @@ export class PaneVoice {
 
 	speak = async (ln: Line, gesture: ReadGesture = 'tap') => {
 		if (!ln.key || !ln.text) return;
-		const key = ln.key;
-		const next = nextRead(readAloud, key, gesture, {
+		const { key, text } = ln;
+		const opts = {
 			quickFirst: settings.voice.summarizeLong,
-			summarizes: summarizes(ln.text, this.#config.data?.can_summarize === true)
-		});
-		const mode = next === 'stop' ? readAloud.mode : next;
+			summarizes: summarizes(text, this.#config.data?.can_summarize === true)
+		};
 		try {
-			const outcome = await speakText(`${key}:${mode}`, ln.text, {
-				voice: settings.voice.voice,
-				speed: settings.voice.speed,
-				summarize: mode === 'quick',
-				speaker: settings.voice.speakerId,
-				onend: () => {
-					if (readAloud.key === key && readAloud.mode === mode) this.#setReading(null, null);
-				}
-			});
-			if (outcome === 'started') this.#setReading(key, mode);
-			else this.#setReading(null, null);
+			await read(key, gesture, opts, (mode, onend) =>
+				speakText(`${key}:${mode}`, text, {
+					voice: settings.voice.voice,
+					speed: settings.voice.speed,
+					summarize: mode === 'quick',
+					speaker: settings.voice.speakerId,
+					onend
+				})
+			);
 		} catch (e) {
-			this.#setReading(null, null);
 			toasts.error(errMessage(e));
 		}
 	};
-
-	#setReading(key: string | null, mode: ReadMode | null) {
-		readAloud.key = key;
-		readAloud.mode = key ? mode : null;
-		this.speakingKey = key;
-	}
 }

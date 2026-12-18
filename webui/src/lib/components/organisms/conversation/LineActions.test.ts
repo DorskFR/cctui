@@ -5,7 +5,7 @@ import LineActions from './LineActions.svelte';
 import actionsSource from './LineActions.svelte?raw';
 import lineSource from './ConversationLine.svelte?raw';
 import type { Line } from './types';
-import { READ_HOLD_MS, readAloud } from '#lib/voice/readAloud.svelte.ts';
+import { READ_HOLD_MS, read, readAloud, type ReadGesture } from '#lib/voice/readAloud.svelte.ts';
 
 const flush = () => new Promise((r) => setTimeout(r, 0));
 
@@ -14,6 +14,7 @@ afterEach(() => {
 	vi.useRealTimers();
 	readAloud.key = null;
 	readAloud.mode = null;
+	readAloud.pending = false;
 	if (comp) unmount(comp);
 	comp = null;
 	document.body.innerHTML = '';
@@ -155,6 +156,73 @@ describe('read aloud gestures', () => {
 		readAloud.mode = 'quick';
 		const el = await render({ ln: line, onspeak: vi.fn() });
 		expect(el.querySelector('.read-mode')).toBeNull();
+	});
+});
+
+describe('read aloud feedback', () => {
+	const line: Line = { ...ln, key: 'k1', text: 'hello' };
+	const speakBtn = () => document.querySelector('.speak-btn') as HTMLButtonElement;
+	const busy = () => document.querySelector('[aria-busy="true"]');
+
+	function delayedSpeech() {
+		let fail!: (e: unknown) => void;
+		const speak = vi.fn(
+			(_mode: string, _onend: () => void) =>
+				new Promise<'started' | 'stopped'>((_res, rej) => {
+					fail = rej;
+				})
+		);
+		const onspeak = (l: Line, gesture: ReadGesture = 'tap') =>
+			read(l.key as string, gesture, { quickFirst: true, summarizes: true }, speak).catch(() => {});
+		return { speak, onspeak, fail: (e: unknown) => fail(e) };
+	}
+
+	it('shows a busy speak button between the tap and the first audio, and goes idle on failure', async () => {
+		const speech = delayedSpeech();
+		await render({ ln: line, onspeak: speech.onspeak });
+		expect(busy()).toBeNull();
+		speakBtn().click();
+		await flush();
+		expect(speech.speak).toHaveBeenCalledTimes(1);
+		expect(busy()?.contains(speakBtn())).toBe(true);
+		expect(speakBtn().dataset.pending).toBe('quick');
+		expect(speakBtn().getAttribute('aria-label')).toBe('Cancel reading');
+		expect(speakBtn().getAttribute('title')).toContain('cancel');
+		expect(document.querySelector('.read-mode')?.textContent?.trim()).toBe('Summarizing…');
+		speech.fail(new Error('tts down'));
+		await flush();
+		expect(busy()).toBeNull();
+		expect(speakBtn().getAttribute('aria-label')).toBe('Read aloud');
+		expect(document.querySelector('.read-mode')).toBeNull();
+	});
+
+	it('cancels the pending read on a second tap', async () => {
+		const speech = delayedSpeech();
+		await render({ ln: line, onspeak: speech.onspeak });
+		speakBtn().click();
+		await flush();
+		expect(busy()).not.toBeNull();
+		speech.speak.mockImplementation(() => Promise.resolve('stopped'));
+		speakBtn().click();
+		await flush();
+		expect(speech.speak).toHaveBeenLastCalledWith('quick', expect.any(Function));
+		expect(busy()).toBeNull();
+	});
+
+	it('presents the Summary/Full mode as status text, not a control', async () => {
+		readAloud.key = 'k1';
+		readAloud.mode = 'quick';
+		const el = await render({ ln: line, onspeak: vi.fn(), speaking: true });
+		const tag = el.querySelector('.read-mode') as HTMLElement;
+		expect(tag.tagName).toBe('SPAN');
+		expect(tag.getAttribute('role')).toBe('status');
+		expect(tag.closest('button')).toBeNull();
+		expect(tag.getAttribute('title')).toBe('Reading a summary; tap the read-aloud button again for the full text');
+		const css = actionsSource.slice(actionsSource.indexOf('<style>'));
+		const rule = css.slice(css.indexOf('.read-mode {'), css.indexOf('}', css.indexOf('.read-mode {')));
+		expect(rule).toContain('color: var(--text-muted);');
+		expect(rule).not.toContain('--role-assistant');
+		expect(rule).toContain('cursor: default;');
 	});
 });
 
