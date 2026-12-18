@@ -144,7 +144,6 @@ export async function speakText(
 	const body: VoiceSpeakRequest = {
 		text,
 		voice: opts.voice,
-		speed: opts.speed,
 		summarize: opts.summarize
 	};
 	try {

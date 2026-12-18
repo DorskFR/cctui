@@ -139,17 +139,9 @@ impl<S: VoiceContext> VoiceBackend for ServerBackend<S> {
         self.client.stream_transcription(language).await
     }
 
-    async fn synthesize(
-        &self,
-        text: &str,
-        voice: Option<&str>,
-        speed: Option<f32>,
-    ) -> Result<AudioStream, String> {
-        let stream = self
-            .client
-            .synthesize_stream(text, voice, None, speed)
-            .await
-            .map_err(|e| e.to_string())?;
+    async fn synthesize(&self, text: &str, voice: Option<&str>) -> Result<AudioStream, String> {
+        let stream =
+            self.client.synthesize_stream(text, voice, None).await.map_err(|e| e.to_string())?;
         Ok(stream.map_err(|e| e.to_string()).boxed())
     }
 

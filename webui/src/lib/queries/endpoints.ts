@@ -225,7 +225,11 @@ export const endpoints = {
   /** `api_key` replaces the stored key, `clear_key` drops it; neither keeps it (admin). */
   setSpeechSettings: (req: SpeechSettingsRequest) =>
     api.put<SpeechSettingsInfo>("/admin/instance/speech", req),
-  speechCatalog: () => api.get<SpeechCatalog>("/admin/instance/speech/catalog"),
+  /** The service's models and the voices of `ttsModel`, default the saved one (admin). */
+  speechCatalog: (ttsModel?: string) =>
+    api.get<SpeechCatalog>(
+      `/admin/instance/speech/catalog${ttsModel ? `?tts_model=${encodeURIComponent(ttsModel)}` : ""}`,
+    ),
   /** Health check plus a short synthesized sample (admin). */
   testSpeech: () => api.postBlob("/admin/instance/speech/test"),
   /** Harness auto-update: instance default plus every machine's override and report (admin). */

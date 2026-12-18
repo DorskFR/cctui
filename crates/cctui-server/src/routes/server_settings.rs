@@ -606,6 +606,16 @@ pub async fn update_speech(
         (None, true) => None,
         (None, false) => current.as_ref().and_then(|c| c.encrypted_key.clone()),
     };
+    let tts_changed = current.as_ref().is_none_or(|c| {
+        (&c.config.base_url, &c.config.tts_model, &c.config.tts_voice)
+            != (&config.base_url, &config.tts_model, &config.tts_voice)
+    });
+    if tts_changed {
+        let key = encrypted_key.as_deref().and_then(|enc| {
+            cctui_server_kernel::crypto::decrypt(enc, &cctui_server_kernel::crypto::vault_key())
+        });
+        check_tts_voice(&config, key).await?;
+    }
     let next = StoredSpeech { config, encrypted_key };
     let value = (next != StoredSpeech::default())
         .then(|| serde_json::to_value(&next).expect("serializable"));
@@ -619,6 +629,26 @@ pub async fn update_speech(
     Ok(Json(speech_info(speech_row(&state.pool).await?.as_ref())))
 }
 
+/// Refuses a voice the service does not list for `tts_model`; a service that
+/// lists none or cannot be reached lets it through.
+async fn check_tts_voice(config: &SpeechConfig, key: Option<String>) -> Result<(), AppError> {
+    if config.tts_model.is_empty() {
+        return Ok(());
+    }
+    let Ok(client) = cctui_server_voice::speech::SpeechClient::for_upstream(config.clone(), key)
+    else {
+        return Ok(());
+    };
+    let voices = client.voices(&config.tts_model).await.unwrap_or_default();
+    if voices.is_empty() || voices.contains(&config.tts_voice) {
+        return Ok(());
+    }
+    Err(AppError::new(
+        StatusCode::BAD_REQUEST,
+        format!("tts_voice {} is not a voice of {}", config.tts_voice, config.tts_model),
+    ))
+}
+
 pub async fn speech_client(
     state: &AppState,
 ) -> Result<cctui_server_voice::speech::SpeechClient, AppError> {
@@ -627,15 +657,24 @@ pub async fn speech_client(
         .map_err(|e| speech_error(&e))
 }
 
-/// Models and voices the configured service offers, for the admin pickers.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct SpeechCatalogQuery {
+    pub tts_model: Option<String>,
+}
+
+/// Models the configured service offers and the voices of `tts_model`
+/// (default: the saved one), for the admin pickers.
 pub async fn speech_catalog(
     State(state): State<AppState>,
     Extension(ctx): Extension<AuthContext>,
+    axum::extract::Query(query): axum::extract::Query<SpeechCatalogQuery>,
 ) -> Result<Json<SpeechCatalog>, AppError> {
     admin(&ctx)?;
     let client = speech_client(&state).await?;
     let models = client.models().await.map_err(|e| speech_error(&e))?;
-    let voices = client.voices().await.unwrap_or_default();
+    let tts_model = query.tts_model.filter(|m| !m.trim().is_empty());
+    let tts_model = tts_model.as_deref().unwrap_or(&client.config().tts_model);
+    let voices = client.voices(tts_model).await.unwrap_or_default();
     Ok(Json(catalog(models, voices)))
 }
 
@@ -667,10 +706,8 @@ pub async fn test_speech(
     admin(&ctx)?;
     let client = speech_client(&state).await?;
     client.health().await.map_err(|e| speech_error(&e))?;
-    let audio = client
-        .synthesize("Speech is working.", None, None, None)
-        .await
-        .map_err(|e| speech_error(&e))?;
+    let audio =
+        client.synthesize("Speech is working.", None, None).await.map_err(|e| speech_error(&e))?;
     let mime = cctui_server_voice::routes::audio_mime(&client.config().tts_format);
     Ok(([(http::header::CONTENT_TYPE, mime)], audio).into_response())
 }
@@ -1185,6 +1222,142 @@ mod tests {
     }
 
     static UPSTREAM_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    type SpeechBodies = std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>;
+
+    /// A speech router serving `kokoro` and `phonon-en`, each with its own voices.
+    async fn two_model_router() -> (String, SpeechBodies) {
+        use axum::extract::Query;
+        use axum::routing::{get, post};
+        use std::collections::HashMap;
+
+        let bodies = SpeechBodies::default();
+        let seen = bodies.clone();
+        let app = axum::Router::new()
+            .route(
+                "/v1/models",
+                get(|| async {
+                    Json(serde_json::json!({ "data": [
+                        { "id": "kokoro", "owned_by": "tts" },
+                        { "id": "phonon-en", "owned_by": "tts" }
+                    ] }))
+                }),
+            )
+            .route(
+                "/v1/audio/voices",
+                get(|Query(q): Query<HashMap<String, String>>| async move {
+                    let voices = match q.get("model").map(String::as_str) {
+                        Some("phonon-en") => serde_json::json!(["harper", "ryan"]),
+                        _ => serde_json::json!(["af_heart", "bf_emma"]),
+                    };
+                    Json(serde_json::json!({ "voices": voices }))
+                }),
+            )
+            .route(
+                "/v1/audio/speech",
+                post(move |Json(b): Json<serde_json::Value>| {
+                    let seen = seen.clone();
+                    async move {
+                        seen.lock().unwrap().push(b);
+                        vec![1u8, 2, 3]
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}/v1"), bodies)
+    }
+
+    fn tts(base_url: &str, model: &str, voice: &str) -> SpeechConfig {
+        SpeechConfig {
+            enabled: true,
+            base_url: base_url.into(),
+            tts_model: model.into(),
+            tts_voice: voice.into(),
+            ..SpeechConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn speech_voices_follow_the_tts_model() {
+        let _serial = UPSTREAM_TESTS.lock().await;
+        let Some(state) = state("speech_voices_follow_the_tts_model").await else {
+            return;
+        };
+        clear_speech(&state.pool).await;
+        let (url, _) = two_model_router().await;
+        let admin = || ctx(&[Scope::Admin]);
+        let put = |config| speech_put(&state, admin(), config, None, None);
+
+        let Json(saved) = put(tts(&url, "phonon-en", "harper")).await.unwrap();
+        assert_eq!(saved.config.tts_voice, "harper");
+        let refused = put(tts(&url, "phonon-en", "af_heart")).await.unwrap_err();
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            refused.to_string().contains("tts_voice af_heart is not a voice of phonon-en"),
+            "{refused}"
+        );
+        let Json(saved) = put(tts(&url, "phonon-en", "ryan")).await.unwrap();
+        assert_eq!(saved.config.tts_voice, "ryan");
+
+        let catalog = |tts_model: Option<&str>| {
+            speech_catalog(
+                State(state.clone()),
+                Extension(admin()),
+                axum::extract::Query(SpeechCatalogQuery { tts_model: tts_model.map(Into::into) }),
+            )
+        };
+        assert_eq!(catalog(None).await.unwrap().0.voices, ["harper", "ryan"]);
+        assert_eq!(catalog(Some("kokoro")).await.unwrap().0.voices, ["af_heart", "bf_emma"]);
+        let Json(listed) =
+            cctui_server_voice::routes::voices(State(state.clone()), Extension(admin()))
+                .await
+                .unwrap();
+        assert_eq!(listed.voices, ["harper", "ryan"]);
+
+        clear_speech(&state.pool).await;
+        refresh_upstream_allowlist(&state.pool).await;
+    }
+
+    #[tokio::test]
+    async fn read_aloud_sends_no_speed_and_swaps_a_voice_the_model_lacks() {
+        let _serial = UPSTREAM_TESTS.lock().await;
+        let Some(state) =
+            state("read_aloud_sends_no_speed_and_swaps_a_voice_the_model_lacks").await
+        else {
+            return;
+        };
+        clear_speech(&state.pool).await;
+        let (url, bodies) = two_model_router().await;
+        let Json(saved) =
+            speech_put(&state, ctx(&[Scope::Admin]), tts(&url, "phonon-en", "harper"), None, None)
+                .await
+                .unwrap();
+        assert_eq!(saved.config.tts_model, "phonon-en");
+        let req: cctui_server_voice::routes::VoiceSpeakRequest = serde_json::from_value(
+            serde_json::json!({ "text": "Hello there.", "voice": "af_heart", "speed": 1.5 }),
+        )
+        .unwrap();
+        let res =
+            cctui_server_voice::routes::speak(State(state.clone()), Extension(ctx(&[])), Json(req))
+                .await
+                .unwrap();
+        let audio = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
+        assert_eq!(&audio[..], [1, 2, 3]);
+        assert_eq!(
+            bodies.lock().unwrap().as_slice(),
+            [serde_json::json!({
+                "model": "phonon-en",
+                "input": "Hello there.",
+                "voice": "harper",
+                "response_format": "opus"
+            })]
+        );
+
+        clear_speech(&state.pool).await;
+        refresh_upstream_allowlist(&state.pool).await;
+    }
 
     #[tokio::test]
     async fn upgrade_seeds_existing_upstreams_into_the_allowlist() {

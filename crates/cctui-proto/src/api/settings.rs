@@ -234,9 +234,6 @@ pub struct VoiceSpeakRequest {
     #[serde(default)]
     #[cfg_attr(test, ts(optional))]
     pub voice: Option<String>,
-    #[serde(default)]
-    #[cfg_attr(test, ts(optional))]
-    pub speed: Option<f32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

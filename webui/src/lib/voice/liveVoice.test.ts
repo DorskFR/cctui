@@ -218,7 +218,6 @@ describe('LiveVoice', () => {
 				barge_in: true,
 				spoken_style: 'brief',
 				voice: 'af_sky',
-				speed: 1,
 				language: 'auto'
 			}
 		]);
@@ -643,6 +642,84 @@ describe('LiveVoice', () => {
 		h.socket?.frame({ type: 'error', message: 'speech service unreachable' });
 		expect(h.voice.error).toBe('speech service unreachable');
 		expect(h.voice.status).toBe('listening');
+		h.socket?.frame({ type: 'transcript', text: 'heard again' });
+		expect(h.voice.error).toBeNull();
+	});
+
+	it('Send now sends what was heard so far and ignores the rest of that speech', async () => {
+		const h = harness();
+		await h.voice.start('sess');
+		h.socket?.open();
+		await h.settle();
+		const sock = h.socket as FakeSocket;
+		const before = sock.sent.length;
+		h.voice.sendNow();
+		expect(sock.sent.length).toBe(before);
+
+		h.cb?.onSpeechStart();
+		expect(h.voice.hearing).toBe(true);
+		h.cb?.onFrame(new Float32Array(30).fill(0.2), 0.9);
+		h.cb?.onFrame(new Float32Array(30).fill(0.2), 0.9);
+		h.voice.sendNow();
+		expect(kinds(sock.sent.slice(before))).toEqual([120]);
+		expect(h.voice.hearing).toBe(false);
+
+		h.cb?.onFrame(new Float32Array(30).fill(0.2), 0.9);
+		h.cb?.onSpeechEnd();
+		expect(sock.sent.length).toBe(before + 1);
+		sock.frame({ type: 'transcript', text: 'hello there' });
+		expect(h.voice.status).toBe('thinking');
+
+		speak(h, [0.1, 0.1]);
+		const next = sock.sent.slice(before + 1);
+		expect(next).toHaveLength(1);
+		expect(next[0]).toBeInstanceOf(ArrayBuffer);
+	});
+
+	it('plays replies at the speed setting without asking the server for it', async () => {
+		const audios: AudioLike[] = [];
+		const sockets: FakeSocket[] = [];
+		const player = new SpeechPlayer({
+			mime: () => 'audio/ogg',
+			speed: () => 1.5,
+			createAudio: () => {
+				const a: AudioLike = {
+					src: '',
+					playbackRate: 1,
+					onended: null,
+					onerror: null,
+					play: async () => {},
+					pause: vi.fn()
+				};
+				audios.push(a);
+				return a;
+			},
+			createUrl: (blob) => `blob:${blob.size}`,
+			revokeUrl: () => {}
+		});
+		const voice = new LiveVoice({
+			connect: (url) => {
+				const s = new FakeSocket(url);
+				sockets.push(s);
+				return s;
+			},
+			vad: async () => ({ start: vi.fn(), pause: vi.fn(), destroy: vi.fn() }),
+			player,
+			wakeLock: async () => () => {},
+			prefs: () => ({ ...DEFAULT_VOICE, speed: 1.5 })
+		});
+		await voice.start('sess');
+		const sock = sockets[0];
+		sock.open();
+		for (let i = 0; i < 4; i++) await Promise.resolve();
+		expect(sock.texts()[0]).toMatchObject({ type: 'mode' });
+		expect(sock.texts()[0]).not.toHaveProperty('speed');
+
+		sock.frame({ type: 'speak_start', line_id: '1-1', text: 'Hi.' });
+		sock.frame(new Uint8Array(4).buffer);
+		sock.frame({ type: 'speak_end', line_id: '1-1' });
+		expect(audios.at(-1)?.src).toBe('blob:4');
+		expect(audios.at(-1)?.playbackRate).toBe(1.5);
 	});
 
 	it('releases a wake lock granted after the loop already stopped', async () => {

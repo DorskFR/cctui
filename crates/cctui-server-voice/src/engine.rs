@@ -44,7 +44,6 @@ pub trait VoiceBackend: Send + Sync + 'static {
         &self,
         text: &str,
         voice: Option<&str>,
-        speed: Option<f32>,
     ) -> impl Future<Output = Result<AudioStream, String>> + Send;
     fn send_message(&self, text: String) -> impl Future<Output = Result<(), String>> + Send;
     fn interrupt(&self) -> impl Future<Output = Result<(), String>> + Send;
@@ -119,7 +118,6 @@ pub struct Prefs {
     pub barge_in: bool,
     pub spoken_style: Option<SpokenStyle>,
     pub voice: Option<String>,
-    pub speed: Option<f32>,
     pub language: Option<String>,
 }
 
@@ -222,13 +220,10 @@ async fn speak_one<B: VoiceBackend>(
     line_id: &str,
     text: &str,
 ) {
-    let (voice, speed) = {
-        let p = prefs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        (p.voice.clone(), p.speed)
-    };
-    let mut attempt = backend.synthesize(text, voice.as_deref(), speed).await;
+    let voice = prefs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).voice.clone();
+    let mut attempt = backend.synthesize(text, voice.as_deref()).await;
     if attempt.is_err() {
-        attempt = backend.synthesize(text, voice.as_deref(), speed).await;
+        attempt = backend.synthesize(text, voice.as_deref()).await;
     }
     let mut stream = match attempt {
         Ok(s) => s,
@@ -333,7 +328,9 @@ fn spawn_listener<B: VoiceBackend>(
                 Job::Warm => {
                     ear.refused = false;
                     ear.listen().await;
-                    warm_up(&*ear.backend, &ear.prefs).await;
+                    if let Err(err) = warm_up(&*ear.backend, &ear.prefs).await {
+                        ear.error(format!("speech-to-text unavailable: {err}")).await;
+                    }
                     Heard::Warm
                 }
             };
@@ -353,10 +350,12 @@ fn language(prefs: &SharedPrefs) -> Option<String> {
     prefs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).language.clone()
 }
 
-async fn warm_up<B: VoiceBackend>(backend: &B, prefs: &SharedPrefs) {
-    if let Err(err) = backend.warm_up(language(prefs).as_deref()).await {
+async fn warm_up<B: VoiceBackend>(backend: &B, prefs: &SharedPrefs) -> Result<(), String> {
+    let warmed = backend.warm_up(language(prefs).as_deref()).await;
+    if let Err(err) = &warmed {
         tracing::debug!(%err, "voice: speech-to-text warm-up failed");
     }
+    warmed
 }
 
 /// An utterance heard live, with its audio so far for the batch fallback.
@@ -364,6 +363,16 @@ struct Live {
     /// `None` once the stream failed.
     stream: Option<SttStream>,
     audio: BytesMut,
+    /// Final text the service sent before the utterance ended.
+    said: String,
+}
+
+fn joined(said: &str, text: &str) -> String {
+    match (said.is_empty(), text.is_empty()) {
+        (true, _) => text.to_owned(),
+        (_, true) => said.to_owned(),
+        _ => format!("{said} {text}"),
+    }
 }
 
 async fn live_event(live: &mut Option<Live>) -> Option<Result<SttEvent, SpeechError>> {
@@ -401,7 +410,9 @@ impl<B: VoiceBackend> Ear<B> {
             tokio::select! {
                 next = rx.recv() => return next,
                 event = live_event(&mut self.live) => self.live_event(event).await,
-                () = tokio::time::sleep(STT_KEEPALIVE) => warm_up(&*self.backend, &self.prefs).await,
+                () = tokio::time::sleep(STT_KEEPALIVE) => {
+                    let _ = warm_up(&*self.backend, &self.prefs).await;
+                }
             }
         }
     }
@@ -459,13 +470,21 @@ impl<B: VoiceBackend> Ear<B> {
                 None
             }
         };
-        self.live = Some(Live { stream, audio: BytesMut::new() });
+        self.live = Some(Live { stream, audio: BytesMut::new(), said: String::new() });
     }
 
     async fn live_event(&mut self, event: Option<Result<SttEvent, SpeechError>>) {
         match event {
-            Some(Ok(SttEvent::Partial(text))) => self.show(text.trim().to_owned()).await,
-            Some(Ok(SttEvent::Final(_))) => {}
+            Some(Ok(SttEvent::Partial(text))) => {
+                let said = self.live.as_ref().map(|l| l.said.as_str()).unwrap_or_default();
+                let text = joined(said, text.trim());
+                self.show(text).await;
+            }
+            Some(Ok(SttEvent::Final(text))) => {
+                if let Some(live) = &mut self.live {
+                    live.said = joined(&live.said, text.trim());
+                }
+            }
             Some(Err(err)) => {
                 if let Some(live) = &mut self.live {
                     live.stream = None;
@@ -506,9 +525,9 @@ impl<B: VoiceBackend> Ear<B> {
     async fn end(&mut self) -> Heard {
         self.open = false;
         if let Some(live) = self.live.take() {
-            match self.live_final(live.stream).await {
+            match self.live_final(live.stream, &live.said).await {
                 Some(text) => {
-                    self.pending = text;
+                    self.pending = if text.is_empty() { self.shown.clone() } else { text };
                     self.show(self.pending.clone()).await;
                 }
                 None => {
@@ -522,8 +541,8 @@ impl<B: VoiceBackend> Ear<B> {
         self.finish().await
     }
 
-    /// Closes the live utterance and waits for its final text.
-    async fn live_final(&mut self, stream: Option<SttStream>) -> Option<String> {
+    /// Closes the live utterance and waits for its final text, after `said`.
+    async fn live_final(&mut self, stream: Option<SttStream>, said: &str) -> Option<String> {
         let mut stream = stream?;
         stream.end();
         let deadline = tokio::time::sleep(STREAM_FINAL_TIMEOUT);
@@ -537,8 +556,8 @@ impl<B: VoiceBackend> Ear<B> {
                 }
             };
             match event {
-                Some(Ok(SttEvent::Partial(text))) => self.show(text.trim().to_owned()).await,
-                Some(Ok(SttEvent::Final(text))) => return Some(text.trim().to_owned()),
+                Some(Ok(SttEvent::Partial(text))) => self.show(joined(said, text.trim())).await,
+                Some(Ok(SttEvent::Final(text))) => return Some(joined(said, text.trim())),
                 Some(Err(err)) => {
                     self.stream_failed(&err).await;
                     return None;
@@ -906,11 +925,11 @@ impl<B: VoiceBackend> Engine<B> {
         match msg {
             VoiceClientMsg::Interrupt {} => self.barge_in().await,
             VoiceClientMsg::Skip {} => self.skip().await,
-            VoiceClientMsg::Mode { barge_in, spoken_style, voice, speed, language } => {
+            VoiceClientMsg::Mode { barge_in, spoken_style, voice, language } => {
                 let rewarm = {
                     let mut p =
                         self.prefs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    apply_mode(&mut p, barge_in, spoken_style, voice, speed, language.as_deref())
+                    apply_mode(&mut p, barge_in, spoken_style, voice, language.as_deref())
                 };
                 if rewarm && self.listener.tx.send(Job::Warm).is_ok() {
                     self.warming = true;
@@ -1137,7 +1156,6 @@ fn apply_mode(
     barge_in: Option<bool>,
     spoken_style: Option<SpokenStyle>,
     voice: Option<String>,
-    speed: Option<f32>,
     language: Option<&str>,
 ) -> bool {
     if let Some(b) = barge_in {
@@ -1148,9 +1166,6 @@ fn apply_mode(
     }
     if let Some(v) = voice {
         p.voice = Some(v).filter(|v| !v.trim().is_empty());
-    }
-    if let Some(s) = speed.filter(|s| (0.25..=4.0).contains(s)) {
-        p.speed = Some(s);
     }
     let Some(lang) = language else { return false };
     let lang = picked_language(lang);
@@ -1215,7 +1230,6 @@ mod tests {
         transcript: Mutex<String>,
         sent: Mutex<Vec<String>>,
         synthesized: Mutex<Vec<String>>,
-        speeds: Mutex<Vec<Option<f32>>>,
         interrupts: Mutex<u32>,
         /// Each synthesis streams forever, so a cancel is observable.
         stall: bool,
@@ -1246,6 +1260,12 @@ mod tests {
         stream_closes: Mutex<Vec<u16>>,
         /// Streams their engine closed.
         streams_closed: Arc<AtomicUsize>,
+        /// Streams end each utterance with an empty final.
+        empty_finals: bool,
+        /// Streams send a final after each part, as a service that detects
+        /// the end of speech itself.
+        final_each_part: bool,
+        warm_fails: bool,
     }
 
     /// Flags a transcription dropped before it finished.
@@ -1313,6 +1333,9 @@ mod tests {
             if let Some(gate) = &self.warm_gate {
                 gate.acquire().await.unwrap().forget();
             }
+            if self.warm_fails {
+                return Err("transcription failed: 500".into());
+            }
             Ok(())
         }
         fn streams(&self, _language: Option<&str>) -> bool {
@@ -1340,6 +1363,7 @@ mod tests {
             };
             let (stream, mut input, events) = SttStream::channel();
             let closed = self.streams_closed.clone();
+            let (empty_finals, final_each_part) = (self.empty_finals, self.final_each_part);
             tokio::spawn(async move {
                 let mut parts: Vec<String> = Vec::new();
                 while let Some(cmd) = input.recv().await {
@@ -1351,9 +1375,18 @@ mod tests {
                         }
                         SttInput::Audio(pcm) => {
                             parts.push(String::from_utf8_lossy(&pcm).into_owned());
-                            SttEvent::Partial(parts.join(" "))
+                            let partial = SttEvent::Partial(parts.join(" "));
+                            if final_each_part {
+                                let _ = events.send(Ok(partial));
+                                SttEvent::Final(std::mem::take(&mut parts).join(" "))
+                            } else {
+                                partial
+                            }
                         }
-                        SttInput::End => SttEvent::Final(std::mem::take(&mut parts).join(" ")),
+                        SttInput::End => {
+                            let text = std::mem::take(&mut parts).join(" ");
+                            SttEvent::Final(if empty_finals { String::new() } else { text })
+                        }
                     };
                     let _ = events.send(Ok(event));
                 }
@@ -1365,7 +1398,6 @@ mod tests {
             &self,
             text: &str,
             _voice: Option<&str>,
-            speed: Option<f32>,
         ) -> Result<AudioStream, String> {
             let mut failures = self.synth_failures.lock().unwrap();
             let failed = *failures > 0;
@@ -1377,7 +1409,6 @@ mod tests {
                 return Err("speech service unreachable".into());
             }
             self.synthesized.lock().unwrap().push(text.to_owned());
-            self.speeds.lock().unwrap().push(speed);
             let bytes = Bytes::from(text.to_owned());
             if self.stall {
                 let s = futures_util::stream::once(async move { Ok(bytes) })
@@ -2308,7 +2339,6 @@ mod tests {
                 barge_in: None,
                 spoken_style: Some(SpokenStyle::Verbose),
                 voice: Some("bf_emma".into()),
-                speed: Some(1.5),
                 language: None,
             }))
             .await
@@ -2319,25 +2349,6 @@ mod tests {
             .await;
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(Mock::log(&h.mock.sent)[0].contains("as much detail as needed"));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn an_out_of_range_speed_keeps_the_previous_one() {
-        let mut h = start(Mock::default(), Prefs::default()).await;
-        for speed in [1.5, 9.0, f32::NAN] {
-            let mode = VoiceClientMsg::Mode {
-                barge_in: None,
-                spoken_style: None,
-                voice: None,
-                speed: Some(speed),
-                language: None,
-            };
-            h.inbound.send(Inbound::Control(mode)).await.unwrap();
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        h.signals.send(Signal::Text("Hello.".into())).await.unwrap();
-        h.collect_until(|f| matches!(f, Outbound::Control(VoiceServerMsg::SpeakEnd { .. }))).await;
-        assert_eq!(Mock::log(&h.mock.speeds), vec![Some(1.5)]);
     }
 
     fn is_error(f: &Outbound) -> bool {
@@ -2519,7 +2530,6 @@ mod tests {
                 barge_in: None,
                 spoken_style: None,
                 voice: None,
-                speed: None,
                 language: Some(language.into()),
             })
         };
@@ -2636,7 +2646,6 @@ mod tests {
             barge_in: None,
             spoken_style: None,
             voice: None,
-            speed: None,
             language: Some("en".into()),
         };
         h.inbound.send(Inbound::Control(pick)).await.unwrap();
@@ -2644,6 +2653,51 @@ mod tests {
         h.inbound.send(Inbound::Audio(Bytes::from_static(b"three"))).await.unwrap();
         heard_whole(&mut h, "three").await;
         assert_eq!(h.mock.calls("stream"), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_live_utterance_whose_final_comes_back_empty_sends_what_was_heard() {
+        let mut h = start_live(Mock { empty_finals: true, ..Mock::live() }).await;
+        h.inbound.send(Inbound::Part(Bytes::from_static(b"one"))).await.unwrap();
+        h.inbound.send(Inbound::Part(Bytes::from_static(b"two"))).await.unwrap();
+        h.collect_until(transcript_is("one two")).await;
+        h.inbound.send(Inbound::UtteranceEnd).await.unwrap();
+        h.collect_until(|f| *f == state(VoiceState::Thinking)).await;
+        h.quiet().await;
+        let sent = Mock::log(&h.mock.sent);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].ends_with("\n\none two"), "{sent:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn finals_the_service_sends_before_the_utterance_end_are_all_sent() {
+        let mut h = start_live(Mock { final_each_part: true, ..Mock::live() }).await;
+        h.inbound.send(Inbound::Part(Bytes::from_static(b"one"))).await.unwrap();
+        h.collect_until(transcript_is("one")).await;
+        h.inbound.send(Inbound::Part(Bytes::from_static(b"two"))).await.unwrap();
+        h.collect_until(transcript_is("one two")).await;
+        h.inbound.send(Inbound::UtteranceEnd).await.unwrap();
+        h.collect_until(|f| *f == state(VoiceState::Thinking)).await;
+        h.quiet().await;
+        let sent = Mock::log(&h.mock.sent);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].ends_with("\n\none two"), "{sent:?}");
+        assert_eq!(h.mock.calls("hear"), 0, "nothing heard in batch");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_speech_to_text_that_fails_to_warm_is_reported_at_once() {
+        let mut h = start_cold(Mock { warm_fails: true, ..Mock::default() }, Prefs::default());
+        let frames = h.collect_until(is_error).await;
+        assert_eq!(
+            frames.last(),
+            Some(&Outbound::Control(VoiceServerMsg::Error {
+                message: "speech-to-text unavailable: transcription failed: 500".into()
+            }))
+        );
+        h.collect_until(|f| *f == state(VoiceState::Listening)).await;
+        tokio::time::sleep(STT_KEEPALIVE * 2).await;
+        assert!(!h.quiet().await.iter().any(is_error), "keepalives fail quietly");
     }
 
     #[tokio::test(start_paused = true)]

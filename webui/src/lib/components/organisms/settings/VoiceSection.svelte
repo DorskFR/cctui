@@ -20,12 +20,17 @@
 	const voiceConfig = useVoiceConfig();
 	const caps = $derived(voiceCaps(voiceConfig.data));
 	let voices = $state<string[]>([]);
+	const ttsModel = $derived(voiceConfig.data?.tts_model);
 	$effect(() => {
-		if (!caps.tts) return;
+		if (!caps.tts || !ttsModel) return;
+		let current = true;
 		endpoints
 			.voiceVoices()
-			.then((v) => (voices = v.voices))
+			.then((v) => current && (voices = v.voices))
 			.catch(() => {});
+		return () => {
+			current = false;
+		};
 	});
 	let mics = $state<AudioDevice[]>([]);
 	let speakers = $state<AudioDevice[]>([]);
@@ -61,10 +66,23 @@
 	];
 	const pick = (e: Event) => (e.currentTarget as HTMLSelectElement).value;
 
+	/** A saved voice the model lacks, which the server swaps for the instance voice. */
+	const unavailable = $derived.by(() => {
+		const current = settings.voice.voice;
+		return current && voices.length && !voices.includes(current) ? current : null;
+	});
 	const voiceChoices = $derived.by(() => {
 		const current = settings.voice.voice;
 		return current && !voices.includes(current) ? [current, ...voices] : voices;
 	});
+	const voiceLabel = (v: string) =>
+		v === unavailable
+			? m.settings_voice_voice_unavailable({
+					voice: v,
+					model: voiceConfig.data?.tts_model ?? '',
+					fallback: voiceConfig.data?.tts_voice ?? ''
+				})
+			: v;
 </script>
 
 {#if caps.stt || caps.tts}
@@ -143,7 +161,7 @@
 					>
 						<option value="">{m.settings_voice_voice_default()}</option>
 						{#each voiceChoices as v (v)}
-							<option value={v}>{v}</option>
+							<option value={v}>{voiceLabel(v)}</option>
 						{/each}
 					</Select>
 				</SettingRow>

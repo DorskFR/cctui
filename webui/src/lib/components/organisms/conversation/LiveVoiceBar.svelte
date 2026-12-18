@@ -61,7 +61,23 @@
 		onclick={onstop}
 	/>
 	<VoiceWave {levels} {color} dim={voice.muted} />
-	<span class="status">{label}</span>
+	{#if voice.error}
+		<span class="status error" title={voice.error}>{voice.error}</span>
+	{:else}
+		<span class="status">{label}</span>
+	{/if}
+	{#if voice.status === 'listening' && !voice.muted}
+		<IconButton
+			icon="send"
+			box="md"
+			size={18}
+			variant="ghost"
+			label={m.voice_live_send_now()}
+			title={m.voice_live_send_now()}
+			disabled={!voice.hearing}
+			onclick={() => voice.sendNow()}
+		/>
+	{/if}
 	{#if voice.status === 'speaking'}
 		<IconButton
 			icon="pause"
@@ -86,5 +102,11 @@
 	.status {
 		color: var(--text-muted);
 		white-space: nowrap;
+	}
+	.error {
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		color: var(--danger);
 	}
 </style>

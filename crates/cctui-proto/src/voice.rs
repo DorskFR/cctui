@@ -28,7 +28,7 @@ pub enum VoiceState {
 }
 
 /// Browser → server.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS), ts(export))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum VoiceClientMsg {
@@ -51,8 +51,6 @@ pub enum VoiceClientMsg {
         spoken_style: Option<SpokenStyle>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         voice: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        speed: Option<f32>,
         /// Spoken language, e.g. `fr`; empty or `auto` for the instance default.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         language: Option<String>,
@@ -112,7 +110,17 @@ mod tests {
                 barge_in: Some(false),
                 spoken_style: Some(SpokenStyle::Verbose),
                 voice: None,
-                speed: None,
+                language: None
+            }
+        );
+        let legacy: VoiceClientMsg =
+            serde_json::from_str(r#"{"type":"mode","voice":"harper","speed":1.5}"#).unwrap();
+        assert_eq!(
+            legacy,
+            VoiceClientMsg::Mode {
+                barge_in: None,
+                spoken_style: None,
+                voice: Some("harper".into()),
                 language: None
             }
         );

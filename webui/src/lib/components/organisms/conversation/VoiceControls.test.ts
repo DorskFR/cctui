@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import Host from './VoiceControls.host.test.svelte';
 import { HOLD_MS, MIN_CLIP_MS } from '#lib/voice/tapHold.ts';
-import { WAVE_BARS, barHeight } from '#lib/voice/dictationSession.svelte.ts';
+import { GHOST_CLICK_MS, MIC_DEADLINE_MS, WAVE_BARS, barHeight } from '#lib/voice/dictationSession.svelte.ts';
 
 const { postForm, toast } = vi.hoisted(() => ({
 	postForm: vi.fn(async (_p: string, _f: FormData, _o?: { signal?: AbortSignal }) => ({
@@ -289,6 +289,69 @@ describe('VoiceControls recording waveform', () => {
 	});
 });
 
+describe('VoiceControls microphone start', () => {
+	let level = 0;
+	beforeEach(() => {
+		level = 0;
+		vi.stubGlobal(
+			'AudioContext',
+			function (this: Record<string, unknown>) {
+				this.state = 'running';
+				this.resume = async () => {};
+				this.close = async () => {};
+				this.createAnalyser = () => ({ fftSize: 0, getFloatTimeDomainData: (f: Float32Array) => f.fill(level) });
+				this.createMediaStreamSource = () => ({ connect: () => {} });
+			}
+		);
+	});
+	const status = () => recordingPanel()?.querySelector('.mic-state')?.textContent?.trim();
+
+	it('says the microphone is starting, with no waveform, until audio flows', async () => {
+		await press(80);
+		vi.advanceTimersByTime(500);
+		flushSync();
+		expect(recordingPanel()?.dataset.mic).toBe('starting');
+		expect(status()).toBe('Starting microphone…');
+		expect(recordingPanel()?.querySelector('.wave')).toBeNull();
+		expect(recordingPanel()?.querySelector('.timer')?.textContent).toBe('0:00');
+		level = 0.05;
+		vi.advanceTimersByTime(100);
+		flushSync();
+		expect(recordingPanel()?.dataset.mic).toBe('live');
+		expect(status()).toBeUndefined();
+		expect(recordingPanel()?.querySelector('.wave.metered')).not.toBeNull();
+		expect(recordingPanel()?.querySelector('.timer')?.textContent).toBe('0:00');
+	});
+
+	it('says the microphone is not responding when no audio comes before the deadline', async () => {
+		await press(80);
+		vi.advanceTimersByTime(MIC_DEADLINE_MS + 100);
+		flushSync();
+		expect(recordingPanel()?.dataset.mic).toBe('silent');
+		expect(status()).toBe('Microphone not responding');
+		expect(recordingPanel()?.querySelector('.wave')).toBeNull();
+		level = 0.05;
+		vi.advanceTimersByTime(100);
+		flushSync();
+		expect(recordingPanel()?.dataset.mic).toBe('live');
+		expect(recordingPanel()?.querySelector('.wave.metered')).not.toBeNull();
+	});
+
+	it('starts over on the next recording', async () => {
+		level = 0.05;
+		await press(80);
+		vi.advanceTimersByTime(100);
+		flushSync();
+		expect(recordingPanel()?.dataset.mic).toBe('live');
+		vi.advanceTimersByTime(GHOST_CLICK_MS);
+		fire(document.querySelector('button[aria-label="Discard recording"]')!, 'click');
+		await settle();
+		level = 0;
+		await press(80);
+		expect(recordingPanel()?.dataset.mic).toBe('starting');
+	});
+});
+
 describe('VoiceControls clicks are not holds', () => {
 	it('a 600 ms click keeps recording', async () => {
 		await press(600);
@@ -374,6 +437,7 @@ describe('VoiceControls one button: tap to record, tap again for live voice', ()
 		expect(ondictated).toHaveBeenCalledWith('hello there', false);
 		expect(onlive).not.toHaveBeenCalled();
 		await tapVoice();
+		vi.advanceTimersByTime(GHOST_CLICK_MS);
 		fire(document.querySelector('button[aria-label="Discard recording"]')!, 'click');
 		await settle();
 		expect(recordingPanel()).toBeNull();

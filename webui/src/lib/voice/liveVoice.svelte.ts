@@ -71,6 +71,8 @@ export class LiveVoice {
 	transcript = $state('');
 	error = $state<string | null>(null);
 	language = $state<SpokenLanguage>('auto');
+	/** An utterance is being recorded: `sendNow` has something to send. */
+	hearing = $state(false);
 
 	private socket: SocketLike | null = null;
 	private vad: VadHandle | null = null;
@@ -165,6 +167,7 @@ export class LiveVoice {
 			this.vad?.pause();
 			this.chunker.cancel();
 			this.gate.speechEnd();
+			this.hearing = false;
 			this.level = 0;
 		} else void this.vad?.start();
 	}
@@ -173,6 +176,15 @@ export class LiveVoice {
 		if (language === this.language) return;
 		this.language = language;
 		this.send({ type: 'mode', language });
+	}
+
+	/** Ends the utterance being heard and sends it without waiting for the
+	 *  end of speech; the rest of that speech is ignored. */
+	sendNow() {
+		if (!this.chunker.active) return;
+		this.chunker.end();
+		this.gate.speechEnd();
+		this.hearing = false;
 	}
 
 	/** The user interrupted by hand (the stop button while speaking). */
@@ -190,7 +202,6 @@ export class LiveVoice {
 			barge_in: p.bargeIn,
 			spoken_style: p.spokenStyle,
 			voice: p.voice ?? null,
-			speed: p.speed,
 			language: this.language
 		});
 	}
@@ -205,6 +216,7 @@ export class LiveVoice {
 					this.barging = null;
 					this.chunker.cancel();
 					this.gate.speechEnd();
+					this.hearing = false;
 				},
 				onFrame: (frame, prob) => this.onFrame(frame, prob)
 			});
@@ -242,6 +254,7 @@ export class LiveVoice {
 	private listen() {
 		this.chunker.start();
 		this.gate.speechStart();
+		this.hearing = true;
 	}
 
 	private onFrame(frame: Float32Array, speechProb: number) {
@@ -258,6 +271,7 @@ export class LiveVoice {
 	}
 
 	private onSpeechEnd() {
+		this.hearing = false;
 		if (this.echo || this.barging !== null) {
 			this.echo = false;
 			this.barging = null;
@@ -296,6 +310,7 @@ export class LiveVoice {
 				break;
 			case 'transcript':
 				this.transcript = msg.text;
+				this.error = null;
 				if (!this.chunker.active) {
 					this.awaitingReply = true;
 					if (this.gate.userMessage()) this.dropHeld();
@@ -404,5 +419,6 @@ export class LiveVoice {
 		this.releaseWakeLock = null;
 		this.level = 0;
 		this.muted = false;
+		this.hearing = false;
 	}
 }
