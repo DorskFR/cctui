@@ -69,7 +69,10 @@ class FakeLive {
 	level = $state(0);
 	muted = $state(false);
 	transcript = $state('');
+	error = $state<string | null>(null);
+	hearing = $state(false);
 	interrupt = vi.fn();
+	sendNow = vi.fn();
 	get active() {
 		return this.status !== 'off';
 	}
@@ -297,16 +300,17 @@ describe('composer inline dictation', () => {
 });
 
 describe('composer voice mode', () => {
-	it('stays in the composer: quit, waveform and status, with Mute in the Send slot', () => {
+	it('stays in the composer: quit, waveform, status and Send now, with Mute in the Send slot', () => {
 		const { live } = renderLive('listening');
 		const composer = document.querySelector('[data-journey="composer"]') as HTMLElement;
+		const barButtons = () =>
+			[...(liveBar()?.querySelectorAll('button') ?? [])].map((b) => b.getAttribute('aria-label'));
 		expect(composer.querySelector('.field [data-journey="voice-live"]')).toBe(liveBar());
 		expect(liveBar()?.dataset.status).toBe('listening');
 		expect(liveBar()?.textContent).toContain('Listening');
 		expect(liveBar()?.querySelector('.wave')).not.toBeNull();
-		expect([...liveBar()!.querySelectorAll('button')].map((b) => b.getAttribute('aria-label'))).toEqual([
-			'Leave voice mode'
-		]);
+		expect(barButtons()).toEqual(['Leave voice mode', 'Send now']);
+		expect(named('Send now')?.disabled).toBe(true);
 		expect(trailing().map((b) => b.textContent?.trim())).toEqual(['Mute']);
 		expect(sendButton()).toBeNull();
 		fire(trailing()[0], 'click');
@@ -315,6 +319,7 @@ describe('composer voice mode', () => {
 		expect(liveBar()?.textContent).toContain('Muted');
 		expect(liveBar()?.textContent).not.toContain('Listening');
 		expect(trailing()[0].getAttribute('aria-pressed')).toBe('true');
+		expect(barButtons()).toEqual(['Leave voice mode']);
 	});
 
 	it('quit sits where the dictation quit sits and leaves voice mode', async () => {
