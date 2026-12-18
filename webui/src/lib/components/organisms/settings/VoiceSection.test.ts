@@ -89,6 +89,30 @@ describe('VoiceSection follows the speech capabilities', () => {
 		settings.setVoice({ voice: '' });
 	});
 
+	it('names the model\'s first voice when the instance voice is stale too', async () => {
+		voiceVoices.mockResolvedValue({ voices: ['harper', 'ryan'] });
+		settings.setVoice({ voice: 'bf_emma' });
+		query.data = {
+			enabled: true,
+			stt: false,
+			tts: true,
+			stt_model: '',
+			stt_language: null,
+			tts_model: 'phonon-en',
+			tts_voice: 'af_heart',
+			tts_format: 'opus',
+			can_summarize: false
+		};
+		comp = mount(VoiceSection, { target: document.body });
+		await vi.waitFor(() => expect(voiceVoices).toHaveBeenCalled());
+		await Promise.resolve();
+		flushSync();
+		const voice = document.querySelector<HTMLSelectElement>('select[aria-label="Voice"]');
+		const stale = [...(voice?.options ?? [])].find((o) => o.value === 'bf_emma');
+		expect(stale?.textContent?.trim()).toBe('bf_emma: not available on phonon-en, using harper');
+		settings.setVoice({ voice: '' });
+	});
+
 	it('shows the voice-mode rows with both halves on', () => {
 		const text = render(true, true);
 		for (const row of [...STT_ROWS, ...TTS_ROWS, ...LIVE_ROWS]) expect(text, row).toContain(row);

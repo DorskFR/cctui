@@ -75,12 +75,17 @@
 		const current = settings.voice.voice;
 		return current && !voices.includes(current) ? [current, ...voices] : voices;
 	});
+	/** The voice the server speaks instead: the instance voice if the model lists it, else its first. */
+	const fallback = $derived.by(() => {
+		const instance = voiceConfig.data?.tts_voice ?? '';
+		return voices.length && !voices.includes(instance) ? voices[0] : instance;
+	});
 	const voiceLabel = (v: string) =>
 		v === unavailable
 			? m.settings_voice_voice_unavailable({
 					voice: v,
 					model: voiceConfig.data?.tts_model ?? '',
-					fallback: voiceConfig.data?.tts_voice ?? ''
+					fallback
 				})
 			: v;
 </script>

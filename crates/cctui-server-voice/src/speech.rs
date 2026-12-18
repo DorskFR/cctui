@@ -539,7 +539,7 @@ impl SpeechClient {
         Ok(stream)
     }
 
-    fn speech_request(
+    async fn speech_request(
         &self,
         text: &str,
         voice: Option<&str>,
@@ -554,25 +554,28 @@ impl SpeechClient {
         let body = serde_json::json!({
             "model": self.config.tts_model,
             "input": text,
-            "voice": voice.unwrap_or(&self.config.tts_voice),
+            "voice": self.resolve_voice(voice).await,
             "response_format": format.unwrap_or(&self.config.tts_format),
         });
         Ok(self.request(reqwest::Method::POST, "audio/speech").timeout(AUDIO_TIMEOUT).json(&body))
     }
 
-    /// `wanted`, unless the model lists its voices without it: then the
-    /// instance voice.
-    async fn resolve_voice<'a>(&self, wanted: Option<&'a str>) -> Option<&'a str> {
-        let voice = wanted.filter(|v| *v != self.config.tts_voice)?;
+    /// `wanted`, else the instance voice; when the model lists voices
+    /// without it, the instance voice if listed, else the model's first.
+    async fn resolve_voice(&self, wanted: Option<&str>) -> String {
+        let instance = self.config.tts_voice.as_str();
+        let voice = wanted.unwrap_or(instance);
         let known = self
             .tts_voices
             .get_or_init(|| async { self.voices(&self.config.tts_model).await.unwrap_or_default() })
             .await;
-        if known.is_empty() || known.iter().any(|k| k == voice) {
-            return Some(voice);
-        }
-        tracing::debug!(voice, model = %self.config.tts_model, "speech: voice unknown to the model, using the instance voice");
-        None
+        let listed = |v: &str| known.iter().any(|k| k == v);
+        let Some(first) = known.first().filter(|_| !listed(voice)) else {
+            return voice.to_owned();
+        };
+        let fallback = if listed(instance) { instance } else { first.as_str() };
+        tracing::debug!(voice, fallback, model = %self.config.tts_model, "speech: voice unknown to the model");
+        fallback.to_owned()
     }
 
     #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "synthesize"))]
@@ -582,8 +585,7 @@ impl SpeechClient {
         voice: Option<&str>,
         format: Option<&str>,
     ) -> Result<Bytes, SpeechError> {
-        let voice = self.resolve_voice(voice).await;
-        let req = self.speech_request(text, voice, format)?;
+        let req = self.speech_request(text, voice, format).await?;
         Ok(Self::send(req).await?.bytes().await?)
     }
 
@@ -598,8 +600,7 @@ impl SpeechClient {
         voice: Option<&str>,
         format: Option<&str>,
     ) -> Result<impl Stream<Item = Result<Bytes, SpeechError>> + use<>, SpeechError> {
-        let voice = self.resolve_voice(voice).await;
-        let req = self.speech_request(text, voice, format)?;
+        let req = self.speech_request(text, voice, format).await?;
         Ok(Self::send(req).await?.bytes_stream().map_err(SpeechError::from).boxed())
     }
 
@@ -965,6 +966,7 @@ mod tests {
         let long = "a".repeat(MAX_TTS_INPUT_CHARS + 1);
         assert!(matches!(c.synthesize(&long, None, None).await, Err(SpeechError::InputTooLong)));
         assert!(seen.lock().unwrap().speech.is_none());
+        assert!(seen.lock().unwrap().voice_models.is_empty(), "no voice lookup either");
         c.synthesize(&"é".repeat(MAX_TTS_INPUT_CHARS), None, None).await.unwrap();
     }
 
@@ -1011,6 +1013,29 @@ mod tests {
         assert_eq!(voice_sent(&seen), "ryan");
         assert_eq!(seen.lock().unwrap().voice_models.len(), 1, "the voice list is fetched once");
         let (_, stream) = c.synthesize_all("Hello.", Some("bf_emma".into())).await.unwrap();
+        let _: Vec<Bytes> = stream.try_collect().await.unwrap();
+        assert_eq!(voice_sent(&seen), "harper");
+    }
+
+    #[tokio::test]
+    async fn a_stale_instance_voice_falls_back_to_the_models_first_voice() {
+        let (base, seen) = mock_voices(phonon_and_kokoro).await;
+        let mut c = client(&base, None);
+        c.config.tts_model = "phonon-en".into();
+        c.config.tts_voice = "af_heart".into();
+        let voice_sent =
+            |seen: &Shared| seen.lock().unwrap().speech.take().unwrap()["voice"].clone();
+
+        c.synthesize("hi", None, None).await.unwrap();
+        assert_eq!(voice_sent(&seen), "harper");
+        let stream = c.synthesize_stream("hi", Some("bf_emma"), None).await.unwrap();
+        let _: Vec<Bytes> = stream.try_collect().await.unwrap();
+        assert_eq!(voice_sent(&seen), "harper");
+        c.synthesize("hi", Some("af_heart"), None).await.unwrap();
+        assert_eq!(voice_sent(&seen), "harper");
+        c.synthesize("hi", Some("ryan"), None).await.unwrap();
+        assert_eq!(voice_sent(&seen), "ryan");
+        let (_, stream) = c.synthesize_all("Hello.", None).await.unwrap();
         let _: Vec<Bytes> = stream.try_collect().await.unwrap();
         assert_eq!(voice_sent(&seen), "harper");
     }
