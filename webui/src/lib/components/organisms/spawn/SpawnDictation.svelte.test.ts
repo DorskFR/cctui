@@ -15,6 +15,7 @@ vi.mock('#lib/queries/index.ts', () => ({ useVoiceConfig: () => query }));
 vi.mock('#lib/settings.svelte.ts', () => ({ settings: { voice } }));
 
 import SpawnDictation from './SpawnDictation.svelte';
+import { GHOST_CLICK_MS } from '#lib/voice/dictationSession.svelte.ts';
 
 class FakeRecorder {
 	state = 'inactive';
@@ -114,11 +115,44 @@ describe('spawn prompt dictation', () => {
 		expect(bar?.dataset.phase).toBe('recording');
 		expect(host.classList.contains('active')).toBe(true);
 		expect(bar?.querySelector('button[aria-label="Stop and send"]')).not.toBeNull();
+		vi.advanceTimersByTime(GHOST_CLICK_MS);
 		bar?.querySelector<HTMLButtonElement>('button[aria-label="Discard recording"]')?.click();
 		await settle();
 		expect(host.querySelector('[data-journey="voice-recording"]')).toBeNull();
 		expect(mic()).not.toBeNull();
 		expect(mic()?.dataset.mode).toBe('dictate');
+		expect(postForm).not.toHaveBeenCalled();
+	});
+
+	it('a tap keeps recording: its click lands on the bar that replaced the mic and is dropped', async () => {
+		render({ stt: true, tts: false });
+		fire(mic()!, 'pointerdown');
+		await settle();
+		const bar = () => document.querySelector<HTMLElement>('[data-journey="voice-recording"]');
+		const discard = bar()!.querySelector<HTMLButtonElement>('button[aria-label="Discard recording"]')!;
+		vi.advanceTimersByTime(80);
+		fire(discard, 'pointerup');
+		await settle();
+		fire(discard, 'click');
+		await settle();
+		expect(bar()?.dataset.phase).toBe('recording');
+		vi.advanceTimersByTime(3000);
+		fire(bar()!.querySelector('button[aria-label="Stop and send"]')!, 'click');
+		await settle();
+		expect(postForm).toHaveBeenCalledTimes(1);
+		expect(sf.form.prompt.trim()).toBe('fix the login bug');
+	});
+
+	it('a later tap on discard still discards', async () => {
+		render({ stt: true, tts: false });
+		await tap();
+		const discard = document.querySelector<HTMLButtonElement>('button[aria-label="Discard recording"]')!;
+		fire(discard, 'pointerdown');
+		fire(discard, 'pointerup');
+		fire(discard, 'click');
+		await settle();
+		expect(document.querySelector('[data-journey="voice-recording"]')).toBeNull();
+		expect(mic()).not.toBeNull();
 		expect(postForm).not.toHaveBeenCalled();
 	});
 
