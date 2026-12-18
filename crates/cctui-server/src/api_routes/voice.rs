@@ -20,7 +20,7 @@ pub(super) fn register(r: Routes) -> Routes {
     .add(
         &[GET],
         "/voice/voices",
-        "The voices the instance speech service offers.",
+        "The voices of the instance text-to-speech model.",
         get(cctui_server_voice::routes::voices::<crate::state::AppState>),
         Authn::Bearer,
         Human,

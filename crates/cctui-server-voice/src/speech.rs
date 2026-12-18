@@ -213,6 +213,7 @@ pub struct SpeechClient {
     /// Websocket connections resolve through the SSRF guard, as
     /// [`cctui_server_kernel::outbound::upstream_client`] does.
     guarded: bool,
+    tts_voices: tokio::sync::OnceCell<Vec<String>>,
 }
 
 impl std::fmt::Debug for SpeechClient {
@@ -341,7 +342,13 @@ fn extension(mime: &str) -> &'static str {
 impl SpeechClient {
     #[must_use]
     pub const fn new(http: reqwest::Client, config: SpeechConfig, api_key: Option<String>) -> Self {
-        Self { http, config, api_key, guarded: false }
+        Self {
+            http,
+            config,
+            api_key,
+            guarded: false,
+            tts_voices: tokio::sync::OnceCell::const_new(),
+        }
     }
 
     /// The client for the saved setting, through the SSRF-guarded upstream client.
@@ -537,7 +544,6 @@ impl SpeechClient {
         text: &str,
         voice: Option<&str>,
         format: Option<&str>,
-        speed: Option<f32>,
     ) -> Result<reqwest::RequestBuilder, SpeechError> {
         if !self.can_speak() {
             return Err(SpeechError::NotConfigured);
@@ -545,16 +551,28 @@ impl SpeechClient {
         if text.chars().count() > MAX_TTS_INPUT_CHARS {
             return Err(SpeechError::InputTooLong);
         }
-        let mut body = serde_json::json!({
+        let body = serde_json::json!({
             "model": self.config.tts_model,
             "input": text,
             "voice": voice.unwrap_or(&self.config.tts_voice),
             "response_format": format.unwrap_or(&self.config.tts_format),
         });
-        if let Some(s) = speed {
-            body["speed"] = s.into();
-        }
         Ok(self.request(reqwest::Method::POST, "audio/speech").timeout(AUDIO_TIMEOUT).json(&body))
+    }
+
+    /// `wanted`, unless the model lists its voices without it: then the
+    /// instance voice.
+    async fn resolve_voice<'a>(&self, wanted: Option<&'a str>) -> Option<&'a str> {
+        let voice = wanted.filter(|v| *v != self.config.tts_voice)?;
+        let known = self
+            .tts_voices
+            .get_or_init(|| async { self.voices(&self.config.tts_model).await.unwrap_or_default() })
+            .await;
+        if known.is_empty() || known.iter().any(|k| k == voice) {
+            return Some(voice);
+        }
+        tracing::debug!(voice, model = %self.config.tts_model, "speech: voice unknown to the model, using the instance voice");
+        None
     }
 
     #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "synthesize"))]
@@ -563,9 +581,9 @@ impl SpeechClient {
         text: &str,
         voice: Option<&str>,
         format: Option<&str>,
-        speed: Option<f32>,
     ) -> Result<Bytes, SpeechError> {
-        let req = self.speech_request(text, voice, format, speed)?;
+        let voice = self.resolve_voice(voice).await;
+        let req = self.speech_request(text, voice, format)?;
         Ok(Self::send(req).await?.bytes().await?)
     }
 
@@ -579,9 +597,9 @@ impl SpeechClient {
         text: &str,
         voice: Option<&str>,
         format: Option<&str>,
-        speed: Option<f32>,
     ) -> Result<impl Stream<Item = Result<Bytes, SpeechError>> + use<>, SpeechError> {
-        let req = self.speech_request(text, voice, format, speed)?;
+        let voice = self.resolve_voice(voice).await;
+        let req = self.speech_request(text, voice, format)?;
         Ok(Self::send(req).await?.bytes_stream().map_err(SpeechError::from).boxed())
     }
 
@@ -593,7 +611,6 @@ impl SpeechClient {
         self,
         text: &str,
         voice: Option<String>,
-        speed: Option<f32>,
     ) -> Result<(String, impl Stream<Item = Result<Bytes, SpeechError>> + use<>), SpeechError> {
         let parts: Vec<String> = speech_parts(text).into_iter().map(str::to_owned).collect();
         let Some((first, rest)) = parts.split_first() else {
@@ -605,24 +622,24 @@ impl SpeechClient {
             } else {
                 "mp3".to_owned()
             };
-        let head = self.synthesize_stream(first, voice.as_deref(), Some(&format), speed).await?;
+        let head = self.synthesize_stream(first, voice.as_deref(), Some(&format)).await?;
         let client = std::sync::Arc::new(self);
         let fmt = format.clone();
-        let tail =
-            futures_util::stream::iter(rest.to_vec())
-                .then(move |part| {
-                    let (client, voice, fmt) = (client.clone(), voice.clone(), fmt.clone());
-                    async move {
-                        client.synthesize_stream(&part, voice.as_deref(), Some(&fmt), speed).await
-                    }
-                })
-                .try_flatten();
+        let tail = futures_util::stream::iter(rest.to_vec())
+            .then(move |part| {
+                let (client, voice, fmt) = (client.clone(), voice.clone(), fmt.clone());
+                async move { client.synthesize_stream(&part, voice.as_deref(), Some(&fmt)).await }
+            })
+            .try_flatten();
         Ok((format, head.chain(tail).boxed()))
     }
 
     #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "voices"))]
-    pub async fn voices(&self) -> Result<Vec<String>, SpeechError> {
-        let req = self.request(reqwest::Method::GET, "audio/voices").timeout(META_TIMEOUT);
+    pub async fn voices(&self, model: &str) -> Result<Vec<String>, SpeechError> {
+        let req = self
+            .request(reqwest::Method::GET, "audio/voices")
+            .query(&[("model", model)])
+            .timeout(META_TIMEOUT);
         let body: VoicesBody = Self::send(req)
             .await?
             .json()
@@ -716,6 +733,7 @@ mod tests {
         fields: Vec<(String, String)>,
         speech: Option<serde_json::Value>,
         speech_inputs: Vec<String>,
+        voice_models: Vec<Option<String>>,
         chat: Option<serde_json::Value>,
     }
     type Shared = Arc<Mutex<Seen>>;
@@ -726,6 +744,22 @@ mod tests {
     }
 
     async fn mock(voices: serde_json::Value) -> (String, Shared) {
+        mock_voices(move |_| voices.clone()).await
+    }
+
+    fn phonon_and_kokoro(model: Option<&str>) -> serde_json::Value {
+        match model {
+            Some("phonon-en") => serde_json::json!({ "voices": ["harper", "ryan"] }),
+            _ => serde_json::json!({ "voices": ["af_heart", "bf_emma"] }),
+        }
+    }
+
+    async fn mock_voices(
+        voices: impl Fn(Option<&str>) -> serde_json::Value + Clone + Send + Sync + 'static,
+    ) -> (String, Shared) {
+        use axum::extract::Query;
+        use std::collections::HashMap;
+
         let seen: Shared = Arc::default();
         let app = Router::new()
             .route(
@@ -755,7 +789,18 @@ mod tests {
                     vec![1u8, 2, 3, 4]
                 }),
             )
-            .route("/v1/audio/voices", get(move || async move { Json(voices) }))
+            .route(
+                "/v1/audio/voices",
+                get(move |State(s): State<Shared>, Query(q): Query<HashMap<String, String>>| {
+                    let voices = voices.clone();
+                    async move {
+                        let model = q.get("model").cloned();
+                        let body = voices(model.as_deref());
+                        s.lock().unwrap().voice_models.push(model);
+                        Json(body)
+                    }
+                }),
+            )
             .route(
                 "/v1/chat/completions",
                 post(|State(s): State<Shared>, Json(b): Json<serde_json::Value>| async move {
@@ -885,7 +930,7 @@ mod tests {
     async fn synthesize_sends_defaults_and_overrides() {
         let (base, seen) = mock(serde_json::json!([])).await;
         let c = client(&base, None);
-        let audio = c.synthesize("hi", None, None, None).await.unwrap();
+        let audio = c.synthesize("hi", None, None).await.unwrap();
         assert_eq!(&audio[..], &[1, 2, 3, 4]);
         let body = seen.lock().unwrap().speech.take().unwrap();
         assert_eq!(
@@ -897,7 +942,7 @@ mod tests {
         assert_eq!(seen.lock().unwrap().auth, vec![None]);
 
         let chunks: Vec<Bytes> = c
-            .synthesize_stream("yo", Some("bf_emma"), Some("mp3"), Some(1.25))
+            .synthesize_stream("yo", Some("bf_emma"), Some("mp3"))
             .await
             .unwrap()
             .try_collect()
@@ -905,9 +950,12 @@ mod tests {
             .unwrap();
         assert_eq!(chunks.concat(), vec![1, 2, 3, 4]);
         let body = seen.lock().unwrap().speech.take().unwrap();
-        assert_eq!(body["voice"], "bf_emma");
-        assert_eq!(body["response_format"], "mp3");
-        assert_eq!(body["speed"], 1.25);
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "model": "kokoro", "input": "yo", "voice": "bf_emma", "response_format": "mp3"
+            })
+        );
     }
 
     #[tokio::test]
@@ -915,12 +963,9 @@ mod tests {
         let (base, seen) = mock(serde_json::json!([])).await;
         let c = client(&base, None);
         let long = "a".repeat(MAX_TTS_INPUT_CHARS + 1);
-        assert!(matches!(
-            c.synthesize(&long, None, None, None).await,
-            Err(SpeechError::InputTooLong)
-        ));
+        assert!(matches!(c.synthesize(&long, None, None).await, Err(SpeechError::InputTooLong)));
         assert!(seen.lock().unwrap().speech.is_none());
-        c.synthesize(&"é".repeat(MAX_TTS_INPUT_CHARS), None, None, None).await.unwrap();
+        c.synthesize(&"é".repeat(MAX_TTS_INPUT_CHARS), None, None).await.unwrap();
     }
 
     #[tokio::test]
@@ -932,11 +977,50 @@ mod tests {
         ] {
             let (base, _) = mock(body.clone()).await;
             assert_eq!(
-                client(&base, None).voices().await.unwrap(),
+                client(&base, None).voices("kokoro").await.unwrap(),
                 vec!["af_heart", "bf_emma"],
                 "{body}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn voices_are_those_of_the_model_asked_for() {
+        let (base, seen) = mock_voices(phonon_and_kokoro).await;
+        let c = client(&base, None);
+        assert_eq!(c.voices("phonon-en").await.unwrap(), ["harper", "ryan"]);
+        assert_eq!(c.voices("kokoro").await.unwrap(), ["af_heart", "bf_emma"]);
+        assert_eq!(
+            seen.lock().unwrap().voice_models,
+            [Some("phonon-en".to_owned()), Some("kokoro".to_owned())]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_voice_the_model_lacks_falls_back_to_the_instance_voice() {
+        let (base, seen) = mock_voices(phonon_and_kokoro).await;
+        let mut c = client(&base, None);
+        c.config.tts_model = "phonon-en".into();
+        c.config.tts_voice = "harper".into();
+        let voice_sent =
+            |seen: &Shared| seen.lock().unwrap().speech.take().unwrap()["voice"].clone();
+
+        c.synthesize("hi", Some("af_heart"), None).await.unwrap();
+        assert_eq!(voice_sent(&seen), "harper");
+        c.synthesize("hi", Some("ryan"), None).await.unwrap();
+        assert_eq!(voice_sent(&seen), "ryan");
+        assert_eq!(seen.lock().unwrap().voice_models.len(), 1, "the voice list is fetched once");
+        let (_, stream) = c.synthesize_all("Hello.", Some("bf_emma".into())).await.unwrap();
+        let _: Vec<Bytes> = stream.try_collect().await.unwrap();
+        assert_eq!(voice_sent(&seen), "harper");
+    }
+
+    #[tokio::test]
+    async fn an_unlisted_voice_is_kept_when_the_model_lists_none() {
+        let (base, seen) = mock(serde_json::json!([])).await;
+        let c = client(&base, None);
+        c.synthesize("hi", Some("custom"), None).await.unwrap();
+        assert_eq!(seen.lock().unwrap().speech.take().unwrap()["voice"], "custom");
     }
 
     #[tokio::test]
@@ -1029,7 +1113,7 @@ mod tests {
         let sentence = format!("{}.", "word ".repeat(260).trim_end());
         let long = [sentence.as_str(); 10].join(" ");
         assert!(long.chars().count() > 3 * MAX_TTS_INPUT_CHARS);
-        let (format, stream) = c.synthesize_all(&long, Some("af".into()), None).await.unwrap();
+        let (format, stream) = c.synthesize_all(&long, Some("af".into())).await.unwrap();
         let audio: Vec<Bytes> = stream.try_collect().await.unwrap();
         let expected = speech_parts(&long);
         assert_eq!(expected.len(), 4);
@@ -1068,7 +1152,7 @@ mod tests {
         let text = format!("{} {}", part("first"), part("second"));
         assert_eq!(speech_parts(&text).len(), 2);
 
-        let (_, mut stream) = c.synthesize_all(&text, None, None).await.unwrap();
+        let (_, mut stream) = c.synthesize_all(&text, None).await.unwrap();
         let wait = Duration::from_secs(5);
         let first = tokio::time::timeout(wait, stream.next()).await.expect("first part streams");
         assert_eq!(first.unwrap().unwrap().as_ref(), [1, 2]);
@@ -1086,7 +1170,7 @@ mod tests {
         let (base, seen) = mock(serde_json::json!([])).await;
         let mut c = client(&base, None);
         c.config.tts_format = "opus".into();
-        let (format, stream) = c.synthesize_all("Hello there.", None, None).await.unwrap();
+        let (format, stream) = c.synthesize_all("Hello there.", None).await.unwrap();
         let audio: Vec<Bytes> = stream.try_collect().await.unwrap();
         assert_eq!((format.as_str(), audio.concat().len()), ("opus", 4));
         assert_eq!(seen.lock().unwrap().speech.as_ref().unwrap()["response_format"], "opus");
@@ -1280,7 +1364,7 @@ mod tests {
         );
         assert!(no_tts.can_transcribe());
         assert!(!no_tts.can_speak());
-        let spoken = no_tts.synthesize("hi", None, None, None).await;
+        let spoken = no_tts.synthesize("hi", None, None).await;
         assert!(matches!(spoken, Err(SpeechError::NotConfigured)));
     }
 }

@@ -8,6 +8,7 @@ vi.mock('#lib/queries/index.ts', () => ({ useVoiceConfig: () => query, endpoints
 vi.mock('#lib/voice/devices.ts', () => ({ canPickSpeaker: () => true, listDevices: async () => [] }));
 
 import VoiceSection from './VoiceSection.svelte';
+import { settings } from '#lib/settings.svelte.ts';
 
 let comp: ReturnType<typeof mount> | null = null;
 afterEach(() => {
@@ -57,6 +58,35 @@ describe('VoiceSection follows the speech capabilities', () => {
 		for (const row of LIVE_ROWS) expect(text, row).not.toContain(row);
 		for (const row of STT_ROWS) expect(text, row).toContain(row);
 		expect(voiceVoices).not.toHaveBeenCalled();
+	});
+
+	it('marks a saved voice the model lacks and names the voice used instead', async () => {
+		voiceVoices.mockResolvedValue({ voices: ['harper', 'ryan'] });
+		settings.setVoice({ voice: 'af_heart' });
+		query.data = {
+			enabled: true,
+			stt: false,
+			tts: true,
+			stt_model: '',
+			stt_language: null,
+			tts_model: 'phonon-en',
+			tts_voice: 'harper',
+			tts_format: 'opus',
+			can_summarize: false
+		};
+		comp = mount(VoiceSection, { target: document.body });
+		await vi.waitFor(() => expect(voiceVoices).toHaveBeenCalled());
+		await Promise.resolve();
+		flushSync();
+		const voice = document.querySelector<HTMLSelectElement>('select[aria-label="Voice"]');
+		const options = [...(voice?.options ?? [])].map((o) => [o.value, o.textContent?.trim()]);
+		expect(options).toEqual([
+			['', 'Instance default'],
+			['af_heart', 'af_heart: not available on phonon-en, using harper'],
+			['harper', 'harper'],
+			['ryan', 'ryan']
+		]);
+		settings.setVoice({ voice: '' });
 	});
 
 	it('shows the voice-mode rows with both halves on', () => {

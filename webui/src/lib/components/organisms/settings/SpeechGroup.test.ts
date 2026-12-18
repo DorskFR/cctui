@@ -123,7 +123,7 @@ describe('speech settings', () => {
 	});
 
 	it('offers each picker the catalog models of its role and plays the test sample', async () => {
-		api.speechSettings.mockResolvedValue(info({ config: { ...config, tts_voice: 'custom' } }));
+		api.speechSettings.mockResolvedValue(info({ config: { ...config, tts_voice: 'bf_emma' } }));
 		api.speechCatalog.mockResolvedValue(catalog);
 		api.testSpeech.mockResolvedValue(new Blob([new Uint8Array([1, 2])], { type: 'audio/ogg' }));
 		const play = vi.fn().mockResolvedValue(undefined);
@@ -138,7 +138,7 @@ describe('speech settings', () => {
 
 		expect(optionsOf('Speech-to-text model')).toEqual(['', 'parakeet', 'whistle']);
 		expect(optionsOf('Text-to-speech model')).toEqual(['', 'kokoro']);
-		expect(optionsOf('Voice')).toEqual(['custom', 'af_heart', 'bf_emma']);
+		expect(optionsOf('Voice')).toEqual(['af_heart', 'bf_emma']);
 		expect(optionsOf('Summary model')).toEqual(['', 'qwen3-1.7b']);
 
 		api.setSpeechSettings.mockResolvedValue(info());
@@ -146,7 +146,7 @@ describe('speech settings', () => {
 		choose('Summary model', 'qwen3-1.7b');
 		await pause();
 		expect(api.setSpeechSettings).toHaveBeenLastCalledWith({
-			config: { ...config, tts_voice: 'custom', stt_model: 'whistle', summary_model: 'qwen3-1.7b' },
+			config: { ...config, tts_voice: 'bf_emma', stt_model: 'whistle', summary_model: 'qwen3-1.7b' },
 			revision: 'r1'
 		});
 
@@ -155,6 +155,37 @@ describe('speech settings', () => {
 		expect(play).toHaveBeenCalled();
 		expect(toast.ok).toHaveBeenCalledWith('Speech service is working');
 		vi.unstubAllGlobals();
+	});
+
+	it('lists the voices of the picked text-to-speech model and replaces a voice it lacks', async () => {
+		const both = { ...catalog, tts_models: ['kokoro', 'phonon-en'] };
+		const phonon = { ...both, voices: ['harper', 'ryan'] };
+		let answerPhonon: () => void = () => {};
+		api.speechSettings.mockResolvedValue(info());
+		api.speechCatalog.mockImplementation((model?: string) =>
+			model === 'phonon-en'
+				? new Promise((resolve) => (answerPhonon = () => resolve(phonon)))
+				: Promise.resolve(both)
+		);
+		comp = mount(SpeechGroup, { target: document.body });
+		await settle();
+		expect(api.speechCatalog).toHaveBeenLastCalledWith('kokoro');
+		expect(optionsOf('Voice')).toEqual(['af_heart', 'bf_emma']);
+
+		const saved = { ...config, tts_model: 'phonon-en', tts_voice: 'harper' };
+		api.setSpeechSettings.mockResolvedValue(info({ config: saved }));
+		choose('Text-to-speech model', 'phonon-en');
+		await pause();
+		expect(api.speechCatalog).toHaveBeenLastCalledWith('phonon-en');
+		expect(api.setSpeechSettings).not.toHaveBeenCalled();
+
+		answerPhonon();
+		await settle();
+		expect(optionsOf('Voice')).toEqual(['harper', 'ryan']);
+		expect(select('Voice').value).toBe('harper');
+		await pause();
+		expect(api.setSpeechSettings).toHaveBeenCalledTimes(1);
+		expect(api.setSpeechSettings).toHaveBeenLastCalledWith({ config: saved, revision: 'r1' });
 	});
 
 	it('falls back to every model when the service tags none', async () => {

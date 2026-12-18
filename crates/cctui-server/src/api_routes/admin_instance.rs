@@ -71,7 +71,7 @@ fn instance(r: Routes) -> Routes {
         .add(
             &[GET],
             "/admin/instance/speech/catalog",
-            "List the models and voices the configured speech service offers (admin).",
+            "List the speech service's models and the voices of `?tts_model=`, default the saved one (admin).",
             get(routes::server_settings::speech_catalog),
             Authn::Bearer,
             ScopeAz(auth::Scope::Admin),

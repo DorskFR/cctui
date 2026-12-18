@@ -145,9 +145,6 @@ pub async fn speak<S: VoiceContext>(
     if req.text.trim().is_empty() {
         return Err(AppError::new(StatusCode::BAD_REQUEST, "text is required"));
     }
-    if req.speed.is_some_and(|s| !(0.25..=4.0).contains(&s)) {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "speed must be between 0.25 and 4"));
-    }
     let client = state.speech_client().await?;
     let plain = crate::text::strip_markdown(&req.text);
     let text = if plain.is_empty() { req.text.as_str() } else { plain.as_str() };
@@ -165,7 +162,7 @@ pub async fn speak<S: VoiceContext>(
     };
     let text = summary.as_deref().unwrap_or(text);
     let (format, stream) =
-        client.synthesize_all(text, req.voice, req.speed).await.map_err(|e| speech_error(&e))?;
+        client.synthesize_all(text, req.voice).await.map_err(|e| speech_error(&e))?;
     Ok(([(http::header::CONTENT_TYPE, audio_mime(&format))], Body::from_stream(stream))
         .into_response())
 }
@@ -180,7 +177,7 @@ pub async fn voices<S: VoiceContext>(
     Extension(ctx): Extension<AuthContext>,
 ) -> Result<Json<VoiceVoices>, AppError> {
     let client = state.speech_client().await?;
-    let voices = client.voices().await.map_err(|e| speech_error(&e))?;
+    let voices = client.voices(&client.config().tts_model).await.map_err(|e| speech_error(&e))?;
     Ok(Json(VoiceVoices { voices }))
 }
 

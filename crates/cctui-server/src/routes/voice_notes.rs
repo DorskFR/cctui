@@ -150,8 +150,7 @@ pub async fn create_voice_note(
     }
     let voice = req.voice.as_deref().map(str::trim).filter(|v| !v.is_empty());
     let client = speech_client(&state).await?;
-    let audio =
-        client.synthesize(text, voice, Some("opus"), None).await.map_err(|e| speech_error(&e))?;
+    let audio = client.synthesize(text, voice, Some("opus")).await.map_err(|e| speech_error(&e))?;
     let duration_ms = ogg_opus_duration_ms(&audio);
     let (id, payload, seq) =
         store_note(&state.pool, user_id, &session_id, text, &audio, duration_ms).await?;
