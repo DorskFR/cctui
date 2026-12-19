@@ -1157,7 +1157,7 @@ fn is_image_notice_turn(text: &str) -> bool {
 /// while a human pasting a transcript or an export quotes markers arbitrarily
 /// deep and must stay human. Line-anchored rather than a bare substring scan so
 /// a human quoting `<system-reminder>` inside a sentence stays human too.
-fn user_text_is_meta(text: &str) -> bool {
+pub(super) fn user_text_is_meta(text: &str) -> bool {
     if is_image_notice_turn(text) {
         return true;
     }

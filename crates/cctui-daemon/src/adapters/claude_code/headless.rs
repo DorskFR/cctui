@@ -75,6 +75,38 @@ async fn write_line(stdin: &SharedStdin, frame: &serde_json::Value) -> std::io::
     Ok(())
 }
 
+/// Who a user turn written to stdin came from.
+#[derive(Debug, Clone, Copy)]
+enum Delivery {
+    /// The spawn prompt or a composer reply: human by construction, so the
+    /// body-only meta heuristic is not consulted (a pasted transcript would
+    /// otherwise be filed as harness-injected). Carries the composer turn id.
+    Human(Option<uuid::Uuid>),
+    /// A message injected by cctui (peer send): classified like a transcript
+    /// user line.
+    Injected,
+}
+
+/// The timeline event for a user turn this driver wrote to stdin. A fresh
+/// `line_id` keeps the same prose sent twice from being deduped away by the
+/// server's payload digest.
+fn user_turn_event(local_id: &str, text: &str, delivery: Delivery) -> AdapterEvent {
+    let (meta, turn_id) = match delivery {
+        Delivery::Human(turn_id) => (false, turn_id),
+        Delivery::Injected => (super::transcript::user_text_is_meta(text), None),
+    };
+    AdapterEvent::Message {
+        local_id: local_id.to_owned(),
+        payload: json!({
+            "role": "user",
+            "text": text,
+            "meta": meta,
+            "line_id": uuid::Uuid::new_v4().to_string(),
+        }),
+        turn_id,
+    }
+}
+
 fn interrupt_frame(request_id: &str) -> serde_json::Value {
     json!({
         "type": "control_request",
@@ -313,7 +345,7 @@ impl SdkDriver {
 
         // First turn, if any, over the persistent child's stdin.
         if let Some(prompt) = spec.prompt.as_deref().filter(|p| !p.trim().is_empty()) {
-            self.send_user_turn(&session_id, prompt).await?;
+            self.send_user_turn(&session_id, prompt, Delivery::Human(None)).await?;
         }
         Ok(())
     }
@@ -325,9 +357,10 @@ impl SdkDriver {
         local_id: &str,
         text: &str,
         env_hint: BTreeMap<String, String>,
+        delivery: Delivery,
     ) -> anyhow::Result<()> {
         self.ensure_child(local_id, &env_hint).await?;
-        self.send_user_turn(local_id, text).await
+        self.send_user_turn(local_id, text, delivery).await
     }
 
     /// Revive an exited-but-resumable conversation without a user turn.
@@ -495,9 +528,22 @@ impl SdkDriver {
     }
 
     /// Write a `{"type":"user",…}` turn envelope to the child's stdin.
-    async fn send_user_turn(&self, local_id: &str, text: &str) -> anyhow::Result<()> {
+    /// Write a user turn to the child's stdin, then post it to the timeline.
+    ///
+    /// The CLI never echoes stdin user turns on stdout (that needs
+    /// `--replay-user-messages`) and this driver reads no transcript, so
+    /// without the explicit event the spawn prompt and every reply were
+    /// missing from the session, which opened straight on tool calls.
+    async fn send_user_turn(
+        &self,
+        local_id: &str,
+        text: &str,
+        delivery: Delivery,
+    ) -> anyhow::Result<()> {
         let frame = streamjson::user_message_envelope(&json!(text));
-        self.write_frame(local_id, &frame).await
+        self.write_frame(local_id, &frame).await?;
+        self.emit(user_turn_event(local_id, text, delivery)).await;
+        Ok(())
     }
 
     /// Serialize `frame` + newline to the child's stdin. Backpressure is
@@ -629,14 +675,14 @@ impl SessionDriver for SdkDriver {
         _ask_picks: Option<Vec<Vec<usize>>>,
         env: BTreeMap<String, String>,
         _command_id: Option<uuid::Uuid>,
-        _turn_id: Option<uuid::Uuid>,
+        turn_id: Option<uuid::Uuid>,
     ) -> CommandOutcome {
-        self.reply(&local_id, &text, env).await?;
+        self.reply(&local_id, &text, env, Delivery::Human(turn_id)).await?;
         Ok(Handled::Done)
     }
 
     async fn send_message(&mut self, local_id: String, text: String) -> CommandOutcome {
-        self.reply(&local_id, &text, BTreeMap::new()).await?;
+        self.reply(&local_id, &text, BTreeMap::new(), Delivery::Injected).await?;
         Ok(Handled::Done)
     }
 
@@ -872,6 +918,80 @@ mod tests {
                 assert_eq!(state.as_deref(), Some("done"));
             }
             other => panic!("expected idle Status, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_human_turn_is_posted_as_a_user_message_with_its_turn_id() {
+        let turn = uuid::Uuid::new_v4();
+        let pasted = "<system-reminder>quoted</system-reminder>\nplease fix";
+        let AdapterEvent::Message { local_id, payload, turn_id } =
+            user_turn_event("sid-1", pasted, Delivery::Human(Some(turn)))
+        else {
+            panic!("expected a Message");
+        };
+        assert_eq!(local_id, "sid-1");
+        assert_eq!(turn_id, Some(turn));
+        assert_eq!(payload["role"], "user");
+        assert_eq!(payload["text"], pasted);
+        assert_eq!(payload["meta"], false, "a human turn is never meta");
+    }
+
+    #[test]
+    fn the_same_prose_twice_gets_distinct_line_ids() {
+        let id = |evt: AdapterEvent| match evt {
+            AdapterEvent::Message { payload, .. } => {
+                payload["line_id"].as_str().unwrap().to_owned()
+            }
+            other => panic!("expected a Message, got {other:?}"),
+        };
+        let a = id(user_turn_event("sid-1", "go", Delivery::Human(None)));
+        let b = id(user_turn_event("sid-1", "go", Delivery::Human(None)));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn an_injected_turn_uses_the_meta_heuristic() {
+        let AdapterEvent::Message { payload, turn_id, .. } =
+            user_turn_event("sid-1", "<system-reminder>x</system-reminder>", Delivery::Injected)
+        else {
+            panic!("expected a Message");
+        };
+        assert_eq!(turn_id, None);
+        assert_eq!(payload["meta"], true);
+    }
+
+    #[tokio::test]
+    async fn a_user_turn_is_written_to_stdin_then_posted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut events) = refusing_driver(tmp.path());
+        let mut cat = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let stdin: SharedStdin = Arc::new(tokio::sync::Mutex::new(cat.stdin.take().unwrap()));
+        let stdout = cat.stdout.take().unwrap();
+        let pump = tokio::spawn(async {});
+        d.children.insert("sid-1".to_owned(), LiveChild { child: cat, stdin, pump });
+        d.send_user_turn("sid-1", "hello", Delivery::Human(None)).await.unwrap();
+        let line = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            BufReader::new(stdout).lines().next_line(),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        let frame: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(frame["message"]["content"], "hello");
+        match events.try_recv().expect("the user turn was posted") {
+            AdapterEvent::Message { payload, .. } => {
+                assert_eq!(payload["role"], "user");
+                assert_eq!(payload["text"], "hello");
+            }
+            other => panic!("expected a Message, got {other:?}"),
         }
     }
 
