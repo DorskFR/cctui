@@ -246,7 +246,6 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       WARM_ONLY: ${{ needs.changes.outputs.check != 'true' }}
       AFFECTED_CRATES: ${{ needs.changes.outputs.crates }}
-      CCTUI_TEST_JOBS: "3"
       SERVER_AFFECTED: ${{ contains(format(' {0} ', needs.changes.outputs.crates), ' cctui-server ') }}
       BINDINGS_AFFECTED: ${{ contains(format(' {0} ', needs.changes.outputs.crates), ' cctui-proto ') }}
     steps:
@@ -293,6 +292,9 @@ jobs:
 
       - name: cargo test (affected crates)
         if: env.WARM_ONLY != 'true'
+        # Step-level: rust-cache hashes every CC* variable of the job into its key.
+        env:
+          CCTUI_TEST_JOBS: "3"
         run: |
           read -ra pkgs <<<"$AFFECTED_CRATES"
           bash scripts/affected-crates.sh test "${pkgs[@]}" -- --locked
@@ -301,6 +303,8 @@ jobs:
       # rest need a live claude/codex/opencode binary and stay manual-only.
       - name: cargo test --ignored (database, fake harness shims)
         if: env.WARM_ONLY != 'true'
+        env:
+          CCTUI_TEST_JOBS: "3"
         run: |
           read -ra pkgs <<<"$AFFECTED_CRATES"
           bash scripts/affected-crates.sh test "${pkgs[@]}" -- --locked --bins --lib \
@@ -324,6 +328,8 @@ jobs:
 
       - name: cargo test --ignored (against the running server)
         if: env.WARM_ONLY != 'true'
+        env:
+          CCTUI_TEST_JOBS: "3"
         run: |
           read -ra pkgs <<<"$AFFECTED_CRATES"
           bash scripts/affected-crates.sh test "${pkgs[@]}" -- --locked --test integration -- --ignored
