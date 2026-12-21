@@ -1,8 +1,9 @@
 <script lang="ts">
-	import type { AccountProvider } from '#lib/queries/index.ts';
+	import type { AccountProvider, AccountUsageEntry } from '#lib/queries/index.ts';
 	import { compact } from '#lib/format.ts';
 	import UsageBars from '#lib/components/molecules/UsageBars.svelte';
 	import LimitResetButton from '#lib/components/molecules/LimitResetButton.svelte';
+	import ResetSoonChip from '#lib/components/molecules/ResetSoonChip.svelte';
 	import AdapterIcon from '#lib/components/atoms/AdapterIcon.svelte';
 	import { Button, IconButton, Text, Timestamp } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
@@ -13,6 +14,7 @@
 
 	let {
 		provider,
+		resetRows = [],
 		usageEnabled = true,
 		canManage = false,
 		dense = false,
@@ -20,6 +22,8 @@
 		onreauth
 	}: {
 		provider: AccountProvider;
+		/** This credential's usage rows only: its limit resets are its own, not the account's. */
+		resetRows?: AccountUsageEntry[];
 		usageEnabled?: boolean;
 		canManage?: boolean;
 		/** Gauges only: the header popover has no room for models, counters or the reset button. */
@@ -62,6 +66,7 @@
 		{:else if summary && !dense}
 			<span class="summary" title={summary}><Text as="span" tone="faint" size="xs">{summary}</Text></span>
 		{/if}
+		<ResetSoonChip rows={resetRows} />
 		<span class="spacer"></span>
 		{#if !dense}
 			<LimitResetButton providerId={p.id} enabled={usageEnabled} />
