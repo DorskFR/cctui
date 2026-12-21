@@ -174,6 +174,7 @@ pub struct DbSession {
     resolved_machine_kind: Option<String>,
     room_id: Option<uuid::Uuid>,
     room_name: Option<String>,
+    archived_at: Option<DateTime<Utc>>,
 }
 
 #[must_use]
@@ -588,6 +589,8 @@ fn skeleton_list_item(
         ended_at: None,
         auto_archive_at: None,
         archived_by: None,
+        archived_at: None,
+        archive_when_done: false,
         keepalive: None,
         last_keepalive_at: None,
         launch_at: None,
@@ -646,6 +649,7 @@ fn db_list_item(row: DbSession) -> SessionListItem {
     item.machine_kind = row.resolved_machine_kind;
     item.room_id = row.room_id.map(|id| id.to_string());
     item.room_name = row.room_name;
+    item.archived_at = row.archived_at;
     item
 }
 
@@ -725,6 +729,8 @@ pub struct SignalRow {
     pub ended_at: Option<DateTime<Utc>>,
     pub permission_mode: Option<String>,
     pub archived_by: Option<String>,
+    pub archived_at: Option<DateTime<Utc>>,
+    pub archive_when_done: bool,
     pub keepalive_json: Option<serde_json::Value>,
     pub last_keepalive_at: Option<DateTime<Utc>>,
     pub next_session_id: Option<String>,
@@ -736,7 +742,8 @@ const SIGNAL_SQL: &str = concat!(
     "SELECT id, status, tempo, agent_state, activity, session_name, model, effort, pinned, \
             soft_limit_reason, last_tool_at, last_tool_name, tool_use_count, \
             children, end_reason, end_detail, ended_at, permission_mode, archived_by, \
-            keepalive_json, last_keepalive_at, \
+            archived_at, keepalive_json, last_keepalive_at, \
+            COALESCE(metadata->>'auto_archive' = 'true', false) AS archive_when_done, \
             tool_guard_bypass_by IS NOT NULL AS tool_guard_bypass, ",
     next_session_sql!(),
     " AS next_session_id, ",
@@ -1287,6 +1294,8 @@ fn apply_signals(
     s.permission_mode = row.permission_mode;
     s.pinned = row.pinned;
     s.archived_by = row.archived_by.as_deref().and_then(RemoveInitiator::parse);
+    s.archived_at = row.archived_at;
+    s.archive_when_done = row.archive_when_done && s.status != SessionStatus::Archived;
     s.auto_archive_at = crate::auto_archive::stale_archive_due(
         s.status,
         s.pinned,
@@ -1418,7 +1427,7 @@ pub const DB_SESSION_SELECT: &str = "SELECT s.id, s.parent_id, s.machine_id, s.w
             s.registered_at, s.last_heartbeat, s.metadata, s.adapter_id, \
             COALESCE(m.display_name, m.name) AS resolved_machine_name, \
             m.hue AS resolved_machine_hue, m.kind AS resolved_machine_kind, \
-            s.room_id, rm.name AS room_name \
+            s.room_id, rm.name AS room_name, s.archived_at \
      FROM sessions s \
      LEFT JOIN machines m ON m.id = s.machine_uuid \
      LEFT JOIN rooms rm ON rm.id = s.room_id";
@@ -2102,13 +2111,18 @@ pub fn parse_search_cursor(raw: &str) -> Option<(DateTime<Utc>, String)> {
     (!id.is_empty()).then(|| (at, id.to_owned()))
 }
 
-/// Archived sessions, newest first. `$3` scopes to the caller (NULL = admin).
+/// When a row of the archive browse was archived; rows archived before the
+/// time was recorded fall back to their registration.
+const ARCHIVE_KEY_SQL: &str = "COALESCE(s.archived_at, s.registered_at)";
+
+/// Archived sessions, most recently archived first; the cursor is the
+/// [`ARCHIVE_KEY_SQL`] position. `$3` scopes to the caller (NULL = admin).
 async fn browse_archive(pool: &sqlx::PgPool, page: &SearchPage) -> Result<FoundPage, AppError> {
     let sql = format!(
         "{DB_SESSION_SELECT} WHERE s.status = 'archived' \
          AND ($3::uuid IS NULL OR m.user_id = $3) \
-         AND ($4::timestamptz IS NULL OR (s.registered_at, s.id) < ($4, $5)){} \
-         ORDER BY s.registered_at DESC, s.id DESC LIMIT $1 OFFSET $2",
+         AND ($4::timestamptz IS NULL OR ({ARCHIVE_KEY_SQL}, s.id) < ($4, $5)){} \
+         ORDER BY {ARCHIVE_KEY_SQL} DESC, s.id DESC LIMIT $1 OFFSET $2",
         dispatched_filter(page.exclude_dispatched)
     );
     let offset = if page.cursor.is_some() { 0 } else { page.offset };
@@ -2121,7 +2135,10 @@ async fn browse_archive(pool: &sqlx::PgPool, page: &SearchPage) -> Result<FoundP
         .fetch_all(pool)
         .await?;
     let full = usize::try_from(page.limit).is_ok_and(|l| rows.len() >= l);
-    let next_cursor = rows.last().filter(|_| full).map(|r| search_cursor(r.registered_at, &r.id));
+    let next_cursor = rows
+        .last()
+        .filter(|_| full)
+        .map(|r| search_cursor(r.archived_at.unwrap_or(r.registered_at), &r.id));
     Ok(FoundPage { rows, next_cursor, partial: false, total: None })
 }
 
@@ -2844,10 +2861,13 @@ pub type EndRow = (
     bool,
     Option<String>,
     bool,
+    Option<DateTime<Utc>>,
+    bool,
 );
 
 pub const END_ROW_SQL: &str = "SELECT end_reason, end_detail, ended_at, todos, permission_mode, \
-                                  pinned, archived_by, tool_guard_bypass_by IS NOT NULL \
+                                  pinned, archived_by, tool_guard_bypass_by IS NOT NULL, \
+                                  archived_at, COALESCE(metadata->>'auto_archive' = 'true', false) \
                            FROM sessions WHERE id = $1";
 
 #[allow(clippy::too_many_lines)]
@@ -2859,8 +2879,9 @@ pub async fn get_session<S: SessionsContext>(
     {
         let registry = state.registry().read().await;
         if let Some(handle) = registry.get(&session_id) {
-            let row: Option<(Option<String>, bool)> = sqlx::query_as(
-                "SELECT permission_mode, tool_guard_bypass_by IS NOT NULL \
+            let row: Option<(Option<String>, bool, bool)> = sqlx::query_as(
+                "SELECT permission_mode, tool_guard_bypass_by IS NOT NULL, \
+                        COALESCE(metadata->>'auto_archive' = 'true', false) \
                  FROM sessions WHERE id = $1",
             )
             .bind(&session_id)
@@ -2868,7 +2889,7 @@ pub async fn get_session<S: SessionsContext>(
             .await
             .ok()
             .flatten();
-            let (permission_mode, tool_guard_bypass) = row.unwrap_or_default();
+            let (permission_mode, tool_guard_bypass, archive_when_done) = row.unwrap_or_default();
             let mut item = SessionListItem {
                 id: handle.session.id.clone(),
                 parent_id: handle.session.parent_id.clone(),
@@ -2922,6 +2943,8 @@ pub async fn get_session<S: SessionsContext>(
                 ended_at: None,
                 auto_archive_at: None,
                 archived_by: None,
+                archived_at: None,
+                archive_when_done,
                 keepalive: None,
                 last_keepalive_at: None,
                 launch_at: None,
@@ -3009,6 +3032,8 @@ pub async fn get_session<S: SessionsContext>(
         ended_at: None,
         auto_archive_at: None,
         archived_by: None,
+        archived_at: None,
+        archive_when_done: false,
         keepalive: None,
         last_keepalive_at: None,
         launch_at: None,
@@ -3033,6 +3058,8 @@ pub async fn get_session<S: SessionsContext>(
         pinned,
         archived_by,
         tool_guard_bypass,
+        archived_at,
+        archive_when_done,
     )) = end
     {
         item.end_reason = end_reason.as_deref().map(SessionEndReason::parse);
@@ -3042,6 +3069,8 @@ pub async fn get_session<S: SessionsContext>(
         item.permission_mode = permission_mode;
         item.pinned = pinned;
         item.archived_by = archived_by.as_deref().and_then(RemoveInitiator::parse);
+        item.archived_at = archived_at;
+        item.archive_when_done = archive_when_done && item.status != SessionStatus::Archived;
         item.tool_guard_bypass = tool_guard_bypass;
         item.auto_archive_at = crate::auto_archive::stale_archive_due(
             item.status,
@@ -4756,6 +4785,22 @@ pub async fn set_auto_approve<S: SessionsContext>(
     }
     state.permission_store().write().await.set_auto_approve(&session_id, req.enabled);
     tracing::info!(session_id = %session_id, enabled = req.enabled, "auto-approve toggled");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `PUT /api/v1/sessions/{id}/auto-archive`: archive when the next turn ends.
+///
+/// Same guards as a spawn's `auto_archive`: never pinned, never while a child
+/// is live. `enabled: false` cancels it.
+pub async fn set_auto_archive<S: SessionsContext>(
+    State(state): State<S>,
+    Path(session_id): Path<String>,
+    Json(req): Json<cctui_proto::api::AutoArchiveRequest>,
+) -> Result<StatusCode, AppError> {
+    if !crate::auto_archive::arm(state.pool(), &session_id, req.enabled).await? {
+        return Err(AppError::new(StatusCode::NOT_FOUND, "no such session, or it is archived"));
+    }
+    tracing::info!(%session_id, enabled = req.enabled, "archive when done toggled");
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -6916,6 +6961,49 @@ mod tests {
         drop_owner(&pool, uid).await;
     }
 
+    #[tokio::test]
+    async fn the_archive_browse_lists_the_most_recently_archived_first() {
+        let Some((pool, uid)) = search_owner("archive_browse_by_archived_at").await else {
+            return;
+        };
+        let own = add_machine(&pool, uid, "persistent").await;
+        let token = format!("zq{}", uuid::Uuid::new_v4().simple());
+        let dir = format!("/w/{token}");
+        let id = |n: &str| format!("{token}-{n}");
+        let (old, legacy, recent) = (id("old"), id("legacy"), id("recent"));
+        for (sid, minutes_ago) in [(&old, 600), (&legacy, 30), (&recent, 5)] {
+            add_session(&pool, uid, &dir, Seed::on(sid, own, minutes_ago)).await;
+        }
+        sqlx::query("UPDATE sessions SET status = 'archived' WHERE user_id = $1")
+            .bind(uid)
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (sid, archived) in [(&old, Some(1)), (&recent, Some(20)), (&legacy, None)] {
+            sqlx::query(
+                "UPDATE sessions SET archived_at = now() - make_interval(mins => $2::int) \
+                 WHERE id = $1",
+            )
+            .bind(sid)
+            .bind(archived)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let mut page = SearchPageOpts { limit: 2, uid, exclude: false }.page();
+        let mut pages: Vec<Vec<String>> = Vec::new();
+        loop {
+            let found = super::browse_archive(&pool, &page).await.unwrap();
+            pages.push(found.rows.into_iter().map(|r| r.id).collect());
+            let Some(next) = found.next_cursor else { break };
+            page.cursor = super::parse_search_cursor(&next);
+        }
+        assert_eq!(pages, [vec![old, recent], vec![legacy]]);
+
+        drop_owner(&pool, uid).await;
+    }
+
     #[derive(Clone, Copy)]
     struct SearchPageOpts {
         limit: i64,
@@ -7347,6 +7435,7 @@ mod tests {
                 ended_at: Some(ts(9)),
                 permission_mode: Some("yolo".into()),
                 archived_by: Some("user".into()),
+                archived_at: Some(ts(10)),
                 keepalive_json: Some(serde_json::json!({"interval_secs": 5, "max_ticks": 2})),
                 last_keepalive_at: Some(ts(8)),
                 ..Default::default()
@@ -7387,6 +7476,7 @@ mod tests {
         assert_eq!(s.end_detail.as_deref(), Some("done"));
         assert_eq!(s.ended_at, Some(ts(9)));
         assert_eq!(s.archived_by, Some(RemoveInitiator::User));
+        assert_eq!(s.archived_at, Some(ts(10)));
         assert_eq!(s.auto_archive_at, Some(ts(60)));
         assert_eq!(s.keepalive.as_ref().map(|k| k.max_ticks), Some(2));
         assert_eq!(s.last_keepalive_at, Some(ts(8)));

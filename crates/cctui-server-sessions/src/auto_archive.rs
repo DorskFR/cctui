@@ -10,6 +10,10 @@
 //! list so the human can look, and one waiting on its children is re-checked
 //! each tick until the last of them is done.
 //!
+//! A live session is armed the same way from the composer ([`arm`]), with
+//! the time it was armed: until an assistant message lands after that time,
+//! the done it still reports is the turn before the message that armed it.
+//!
 //! The flag is consumed on archive, so un-archiving the session later does
 //! not re-arm it.
 
@@ -84,6 +88,30 @@ pub async fn claim_intent<S: SessionsContext>(
         tracing::info!(%session_id, "session armed for auto-archive on done");
     }
 }
+
+/// Arm (`enabled`) or disarm a session that is not archived. `false` when no
+/// such session exists.
+pub async fn arm(pool: &sqlx::PgPool, session_id: &str, enabled: bool) -> sqlx::Result<bool> {
+    let sql = if enabled {
+        "UPDATE sessions SET metadata = COALESCE(metadata, '{}'::jsonb) \
+                || jsonb_build_object('auto_archive', true, 'auto_archive_armed_at', now()) \
+          WHERE id = $1 AND status <> 'archived'"
+    } else {
+        "UPDATE sessions SET metadata = (COALESCE(metadata, '{}'::jsonb) - 'auto_archive_armed_at') \
+                || '{\"auto_archive\": false}'::jsonb \
+          WHERE id = $1 AND status <> 'archived'"
+    };
+    let res = sqlx::query(sql).bind(session_id).execute(pool).await?;
+    Ok(res.rows_affected() > 0)
+}
+
+/// A session armed by [`arm`] has replied since; one armed at spawn has no
+/// arm time and is never held back.
+const REPLIED_SINCE_ARMED_SQL: &str = "(metadata->>'auto_archive_armed_at' IS NULL \
+     OR EXISTS (SELECT 1 FROM stream_events se \
+                 WHERE se.session_id = sessions.id AND se.event_type = 'message' \
+                   AND se.payload->>'role' = 'assistant' \
+                   AND se.created_at > (sessions.metadata->>'auto_archive_armed_at')::timestamptz))";
 
 /// A session nested under one being archived, with what it last reported.
 #[derive(Debug, Clone, Default, sqlx::FromRow)]
@@ -238,20 +266,21 @@ pub async fn run<S: SessionsContext>(state: &S, owner: Option<Uuid>) {
         tracing::warn!(error = %e, "auto-archive intent prune failed");
     }
 
-    let rows = match sqlx::query_as::<_, SignalRow>(concat!(
+    let sql = format!(
         "SELECT id, tempo, agent_state, activity, soft_limit_reason FROM sessions \
-             WHERE ",
-        live_sessions_predicate!(),
-        " AND metadata->>'auto_archive' = 'true' \
+             WHERE {} AND metadata->>'auto_archive' = 'true' \
                AND status <> ALL($2) \
                AND ($3::uuid IS NULL OR user_id = $3) \
-             LIMIT $1"
-    ))
-    .bind(BATCH)
-    .bind(SessionRowStatus::names(SessionRowStatus::NOT_ARCHIVABLE))
-    .bind(owner)
-    .fetch_all(state.pool())
-    .await
+               AND {REPLIED_SINCE_ARMED_SQL} \
+             LIMIT $1",
+        live_sessions_predicate!()
+    );
+    let rows = match sqlx::query_as::<_, SignalRow>(sqlx::AssertSqlSafe(sql))
+        .bind(BATCH)
+        .bind(SessionRowStatus::names(SessionRowStatus::NOT_ARCHIVABLE))
+        .bind(owner)
+        .fetch_all(state.pool())
+        .await
     {
         Ok(rows) => rows,
         Err(e) => {
@@ -280,7 +309,8 @@ pub async fn run<S: SessionsContext>(state: &S, owner: Option<Uuid>) {
         // Consume the flag first so a failed archive is retried on the next
         // tick but an un-archive by the human is never undone.
         if let Err(e) = sqlx::query(
-            "UPDATE sessions SET metadata = COALESCE(metadata, '{}'::jsonb) || '{\"auto_archive\": false}'::jsonb \
+            "UPDATE sessions SET metadata = (COALESCE(metadata, '{}'::jsonb) - 'auto_archive_armed_at') \
+                    || '{\"auto_archive\": false}'::jsonb \
              WHERE id = $1",
         )
         .bind(&id)

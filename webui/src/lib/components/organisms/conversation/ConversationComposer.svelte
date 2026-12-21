@@ -646,6 +646,7 @@
 								{launching}
 								menu={schedulingOn || coldItems !== null || autoFollowupTokens !== null}
 								armed={focused || !!input.trim() || att.files.length > 0}
+								archiveWhenDone={route === 'send' ? session.id : null}
 								onclick={submit}
 							/>
 						{/if}

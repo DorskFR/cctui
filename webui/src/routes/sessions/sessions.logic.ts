@@ -711,19 +711,28 @@ export const withSectionSort = (
 	next: SessionSortState
 ): SectionSorts => ({ ...sorts, [key]: next });
 
-// 'activity' desc is the server order and returns the input untouched; every
-// other combination reorders a copy.
+const sortTs = (v: string | null | undefined) => (v ? new Date(v).getTime() : 0);
+
+// Archiving writes no message, so an archived row's latest activity is its
+// archive whenever that came after its last message.
+const activityAt = (s: SessionListItem) =>
+	Math.max(sortTs(s.last_message_at ?? s.registered_at), sortTs(s.archived_at));
+
+// 'activity' desc is the server order and returns the input untouched unless
+// a row was archived; every other combination reorders a copy.
 export function sortSessions(
 	rows: SessionListItem[],
 	sort: SessionSort,
 	dir: SessionSortDir = naturalSortDir(sort)
 ): SessionListItem[] {
-	if (sort === 'activity') return dir === 'desc' ? rows : [...rows].reverse();
-	const ts = (v: string | null | undefined) => (v ? new Date(v).getTime() : 0);
-	const sorted = [...rows];
 	const sign = dir === 'asc' ? 1 : -1;
+	if (sort === 'activity') {
+		if (!rows.some((s) => s.archived_at)) return dir === 'desc' ? rows : [...rows].reverse();
+		return [...rows].sort((a, b) => sign * (activityAt(a) - activityAt(b)));
+	}
+	const sorted = [...rows];
 	if (sort === 'created') {
-		sorted.sort((a, b) => sign * (ts(a.registered_at) - ts(b.registered_at)));
+		sorted.sort((a, b) => sign * (sortTs(a.registered_at) - sortTs(b.registered_at)));
 	} else if (sort === 'name') {
 		const label = (s: SessionListItem) =>
 			(s.name || s.working_dir?.split('/').filter(Boolean).pop() || s.id).toLowerCase();

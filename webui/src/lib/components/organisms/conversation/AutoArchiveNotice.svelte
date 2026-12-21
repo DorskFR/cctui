@@ -7,6 +7,9 @@
 	import { Button, Text } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
 	import { getLocale } from '#lib/paraglide/runtime.js';
+	import { errMessage } from '#lib/api.ts';
+	import { toasts } from '#lib/toast.svelte.ts';
+	import { setArchiveWhenDone } from './archiveWhenDone';
 
 	let {
 		session,
@@ -14,7 +17,7 @@
 	}: {
 		session: Pick<
 			SessionListItem,
-			'status' | 'liveness' | 'bucket' | 'auto_archive_at' | 'archived_by'
+			'id' | 'status' | 'liveness' | 'bucket' | 'auto_archive_at' | 'archived_by' | 'archive_when_done'
 		>;
 		/** Omit to drop the keep action. */
 		onpin?: () => void;
@@ -25,6 +28,24 @@
 		const t = setInterval(() => (now = Date.now()), 60_000);
 		return () => clearInterval(t);
 	});
+
+	// Hides the notice between a cancel and the list refresh that confirms it;
+	// a new flag value or another session resets it.
+	let cancelled = $derived.by(() => {
+		void [session.id, session.archive_when_done];
+		return false;
+	});
+	const whenDone = $derived(
+		!!session.archive_when_done && session.status !== 'archived' && !cancelled
+	);
+	async function cancelWhenDone() {
+		try {
+			await setArchiveWhenDone(session.id, false);
+			cancelled = true;
+		} catch (e) {
+			toasts.error(m.l1_archive_when_done_failed({ message: errMessage(e) }));
+		}
+	}
 
 	const archivedAutomatically = $derived(
 		session.status === 'archived' && session.archived_by === 'automatic'
@@ -48,6 +69,13 @@
 {#if archivedAutomatically}
 	<div class="notice" role="note" data-testid="auto-archive-notice">
 		<Text as="span" tone="faint" size="xs">{m.auto_archive_done()}</Text>
+	</div>
+{:else if whenDone}
+	<div class="notice" role="note" data-testid="archive-when-done-notice">
+		<Text as="span" tone="faint" size="xs">{m.l1_archive_when_done_notice()}</Text>
+		<Button size="sm" variant="ghost" onclick={() => void cancelWhenDone()}>
+			{m.l1_archive_when_done_cancel()}
+		</Button>
 	</div>
 {:else if dueIn !== null}
 	<div class="notice" role="note" data-testid="auto-archive-notice">

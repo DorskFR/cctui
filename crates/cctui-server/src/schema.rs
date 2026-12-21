@@ -343,6 +343,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "drop_redteam_runs",
         sql: include_str!("../schema/0054_drop_redteam_runs.sql"),
     },
+    Migration {
+        version: 55,
+        name: "session_archived_at",
+        sql: include_str!("../schema/0055_session_archived_at.sql"),
+    },
 ];
 
 /// Expand a core installation, or adopt the already migrated full schema.
@@ -561,7 +566,8 @@ mod tests {
                     (51, "bootstrap".to_owned()),
                     (52, "bootstrap".to_owned()),
                     (53, "bootstrap".to_owned()),
-                    (54, "bootstrap".to_owned())
+                    (54, "bootstrap".to_owned()),
+                    (55, "bootstrap".to_owned())
                 ]
             );
 
@@ -675,7 +681,7 @@ mod tests {
             drop(conn);
             let versions: Vec<i64> =
                 installations(&pool, "workspace").await.into_iter().map(|(v, _)| v).collect();
-            assert_eq!(versions.last(), Some(&54));
+            assert_eq!(versions.last(), Some(&55));
             assert!(installations(&pool, super::SEARCH_PACKAGE).await.is_empty());
             assert_eq!(search_text_objects(&pool).await, (false, false, 0, false));
             assert_eq!(insert_and_read_plain_event(&pool).await, "t");
@@ -1273,7 +1279,8 @@ mod tests {
                     (51, "bootstrap".to_owned()),
                     (52, "bootstrap".to_owned()),
                     (53, "bootstrap".to_owned()),
-                    (54, "bootstrap".to_owned())
+                    (54, "bootstrap".to_owned()),
+                    (55, "bootstrap".to_owned())
                 ]
             );
             let rows: i64 =
@@ -1283,6 +1290,82 @@ mod tests {
                     .await
                     .unwrap();
             assert_eq!(rows, 1);
+        })
+        .await;
+    }
+
+    async fn archived_at(pool: &sqlx::PgPool, id: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+        sqlx::query_scalar("SELECT archived_at FROM sessions WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn set_status(pool: &sqlx::PgPool, id: &str, status: &str) {
+        sqlx::query("UPDATE sessions SET status = $2 WHERE id = $1")
+            .bind(id)
+            .bind(status)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn archived_at_is_stamped_on_archive_and_cleared_on_unarchive() {
+        with_isolated_database("session_archived_at_trigger", |pool| async move {
+            provisioned(&pool).await;
+            sqlx::raw_sql(
+                "INSERT INTO sessions (id, machine_id, working_dir, status) \
+                 VALUES ('arch', 'm', '/w', 'inactive')",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            assert_eq!(archived_at(&pool, "arch").await, None);
+
+            set_status(&pool, "arch", "archived").await;
+            let first = archived_at(&pool, "arch").await.expect("stamped on archive");
+
+            set_status(&pool, "arch", "archived").await;
+            assert_eq!(archived_at(&pool, "arch").await, Some(first), "a re-write keeps it");
+
+            set_status(&pool, "arch", "inactive").await;
+            assert_eq!(archived_at(&pool, "arch").await, None, "cleared on unarchive");
+
+            set_status(&pool, "arch", "archived").await;
+            let second = archived_at(&pool, "arch").await.expect("stamped on re-archive");
+            assert!(second > first, "{second} > {first}");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn archived_at_is_backfilled_from_the_archive_events() {
+        with_isolated_database("session_archived_at_backfill", |pool| async move {
+            provisioned(&pool).await;
+            sqlx::raw_sql(
+                "INSERT INTO sessions (id, machine_id, working_dir, status) VALUES \
+                   ('root', 'm', '/w', 'archived'), ('kid', 'm', '/w', 'archived'), \
+                   ('none', 'm', '/w', 'archived'), ('live', 'm', '/w', 'inactive'); \
+                 UPDATE sessions SET archived_at = NULL; \
+                 INSERT INTO events (occurred_at, kind, session_id, actor, summary, detail) VALUES \
+                   ('2026-01-01T00:00:00Z', 'session.archived', 'root', 'user', 's', '{}'), \
+                   ('2026-01-02T00:00:00Z', 'session.archived', 'root', 'user', 's', \
+                    '{\"descendants\": [\"kid\"]}'), \
+                   ('2026-01-03T00:00:00Z', 'session.archived', 'live', 'user', 's', '{}');",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            let migration = super::MIGRATIONS.iter().find(|m| m.version == 55).unwrap();
+            sqlx::raw_sql(migration.sql).execute(&pool).await.unwrap();
+
+            let day2 = chrono::DateTime::parse_from_rfc3339("2026-01-02T00:00:00Z").unwrap();
+            assert_eq!(archived_at(&pool, "root").await, Some(day2.into()));
+            assert_eq!(archived_at(&pool, "kid").await, Some(day2.into()));
+            assert_eq!(archived_at(&pool, "none").await, None);
+            assert_eq!(archived_at(&pool, "live").await, None);
         })
         .await;
     }

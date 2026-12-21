@@ -614,6 +614,12 @@ pub struct SessionListItem {
     pub auto_archive_at: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_by: Option<RemoveInitiator>,
+    /// When the session was last archived; absent while it is not archived.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// The session archives itself once its current turn ends.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archive_when_done: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keepalive: Option<KeepaliveState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1139,6 +1145,13 @@ pub struct RenameRequest {
 #[derive(Debug, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS), ts(export))]
 pub struct AutoApproveRequest {
+    pub enabled: bool,
+}
+
+/// Body of `PUT /sessions/{id}/auto-archive`.
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct AutoArchiveRequest {
     pub enabled: bool,
 }
 
