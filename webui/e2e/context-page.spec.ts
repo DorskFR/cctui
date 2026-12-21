@@ -451,6 +451,13 @@ test('a narrow page picks its scope from one dropdown', async ({ page }) => {
 	await select.selectOption('worker-1');
 	await expect(page.locator('[data-band]')).toContainText('worker-1');
 	await expect(row(page, 'release-pipeline')).toHaveCount(0);
+	const inGroups = page.locator('[data-band-in]');
+	const [inLabel, firstGroup] = await Promise.all([
+		inGroups.getByText('in', { exact: true }).boundingBox(),
+		inGroups.locator('[data-pill="group"]').first().boundingBox()
+	]);
+	expect(Math.abs(inLabel!.y + inLabel!.height / 2 - (firstGroup!.y + firstGroup!.height / 2))).toBeLessThan(4);
+	expect(firstGroup!.x).toBeGreaterThan(inLabel!.x);
 	await select.selectOption('__all__');
 	await expect(page.locator('[data-band]')).toHaveCount(0);
 
