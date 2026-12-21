@@ -600,12 +600,25 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - name: Test the guard itself
         run: bash scripts/check-migrations.test.sh
 
       - name: Reject legacy additions and package version collisions
         run: bash scripts/check-migrations.sh
+
+      - name: Test the history guard itself
+        run: bash scripts/check-migration-history.test.sh
+
+      - name: Guard tests did not leak into this checkout
+        run: bash scripts/check-git-untouched.sh
+
+      - name: Reject rewritten released migrations and numbers another line uses
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: bash scripts/check-migration-history.sh "origin/$BASE_REF"
 
   forbidden-terms:
     name: forbidden-terms
@@ -876,17 +889,7 @@ jobs:
   # check-ci-green.sh requires to succeed.
   cache-prune:
     name: prune superseded caches
-    needs:
-      [
-        changes,
-        clippy,
-        test,
-        audit,
-        webui,
-        webui-test,
-        webui-build,
-        e2e,
-      ]
+    needs: [changes, clippy, test, audit, webui, webui-test, webui-build, e2e]
     if: always() && needs.changes.outputs.save == 'true'
     runs-on: ubuntu-latest
     continue-on-error: true
