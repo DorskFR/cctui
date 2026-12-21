@@ -82,7 +82,7 @@ async function inViewport(locator: Locator, height: number) {
 const reminder = (dialog: Locator) => dialog.locator('[data-journey="footer-profile"]');
 const footerFiles = (dialog: Locator) => dialog.locator('[data-journey="footer-files"]');
 
-test('360x480: the footer repeats the account badge, the model and + Files, on one row with Launch', async ({
+test('360x480: the footer repeats the account badge, the whole model name and + Files above a whole Launch row', async ({
 	page
 }) => {
 	await stub(page);
@@ -90,15 +90,21 @@ test('360x480: the footer repeats the account badge, the model and + Files, on o
 
 	await inViewport(reminder(dialog), KEYBOARD_UP.height);
 	await expect(reminder(dialog).locator('[data-journey="account-badge"]')).toBeVisible();
-	await expect(reminder(dialog)).toContainText('Opus');
+	const model = reminder(dialog).locator('.reminder-model');
+	await expect(model).toHaveText('Opus');
+	const fit = await model.evaluate((el) => ({ scroll: el.scrollWidth, client: el.clientWidth }));
+	expect(fit.client).toBeGreaterThan(0);
+	expect(fit.scroll).toBeLessThanOrEqual(fit.client);
 	await inViewport(footerFiles(dialog), KEYBOARD_UP.height);
 
-	const launch = await box(dialog.getByRole('button', { name: /^Launch/ }));
+	const launchButton = dialog.getByRole('button', { name: /^Launch/ });
+	await inViewport(launchButton, KEYBOARD_UP.height);
+	const launch = await box(launchButton);
 	const clear = await box(dialog.getByRole('button', { name: 'Clear', exact: true }));
-	const files = await box(footerFiles(dialog));
+	const shown = await box(reminder(dialog));
 	const mid = (b: { y: number; height: number }) => b.y + b.height / 2;
 	expect(Math.abs(mid(launch) - mid(clear))).toBeLessThan(4);
-	expect(Math.abs(mid(files) - mid(launch))).toBeLessThan(4);
+	expect(shown.y + shown.height).toBeLessThanOrEqual(launch.y + 1);
 	expect(launch.x + launch.width).toBeLessThanOrEqual(KEYBOARD_UP.width);
 });
 

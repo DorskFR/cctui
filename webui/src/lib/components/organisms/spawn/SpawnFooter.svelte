@@ -51,9 +51,9 @@
 			<pre class="spawn-failure-detail">{sf.spawnFailure}</pre>
 		</Callout>
 	{/if}
-	<div class="foot-row" class:short>
-		<div class="foot-quiet">
-			{#if short && badge}
+	{#if short && (badge || sf.canAttach)}
+		<div class="foot-reminder">
+			{#if badge}
 				<button
 					type="button"
 					class="reminder"
@@ -66,12 +66,11 @@
 					<span class="reminder-model">{model}</span>
 				</button>
 			{/if}
-			{#if short && sf.canAttach}
+			{#if sf.canAttach}
 				<span data-journey="footer-files">
 					<FileButton
 						label={m.spawn_add_files()}
 						icon="plus"
-						iconOnly
 						variant="ghost"
 						size="sm"
 						multiple
@@ -79,6 +78,10 @@
 					/>
 				</span>
 			{/if}
+		</div>
+	{/if}
+	<div class="foot-row">
+		<div class="foot-quiet">
 			<Button variant="ghost" size="sm" onclick={sf.clearForm}>{m.spawn_clear()}</Button>
 			{#if sf.target === 'machine' && sf.canDraft}
 				<Button
@@ -163,13 +166,13 @@
 		gap: var(--sp-1);
 		flex: none;
 	}
-	/* Short means a phone keyboard is up: the reminder's model text gives way
-	   before the Launch button may wrap to its own line. */
-	.foot-row.short {
-		flex-wrap: nowrap;
-	}
-	.foot-row.short .foot-quiet {
-		flex: 0 1 auto;
+	/* The Launch row has no width to spare at 360px, so the reminder takes
+	   its own line rather than truncating the model it exists to show. */
+	.foot-reminder {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: var(--sp-2);
 		min-width: 0;
 	}
 	.reminder {
@@ -178,15 +181,14 @@
 		display: inline-flex;
 		align-items: center;
 		gap: var(--sp-1);
-		min-height: 44px;
-		max-width: 6rem;
+		min-height: 36px;
 		padding: 0 var(--sp-1);
 		border: 0;
 		border-radius: var(--r-md);
 		background: none;
 		color: var(--text-muted);
 		font: inherit;
-		font-size: var(--fs-xs);
+		font-size: var(--fs-sm);
 		cursor: pointer;
 	}
 	.reminder:hover {
