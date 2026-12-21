@@ -53,6 +53,54 @@
 	cursor: help;
 	white-space: nowrap;
 }
+/* An `<unredacted>` span: a link card for a URL, a marked block otherwise. */
+.bubble .md-unredacted {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: var(--sp-2);
+	margin: var(--sp-1) 0;
+	padding: var(--sp-2) var(--sp-3);
+	padding-right: calc(var(--sp-3) + 28px);
+	border: 1px solid var(--border-strong);
+	border-radius: var(--r-md);
+	background: var(--bg-elevated-2);
+	min-width: 0;
+}
+.bubble .md-unredacted .md-pre,
+.bubble .md-unredacted-full {
+	flex-basis: 100%;
+	margin: 0;
+}
+.bubble .md-unredacted-host {
+	font-family: var(--font-mono);
+	font-size: var(--fs-sm);
+	overflow-wrap: anywhere;
+}
+.bubble .md-unredacted-open {
+	display: inline-flex;
+	align-items: center;
+	min-height: 32px;
+	padding: 0 var(--sp-3);
+	border-radius: var(--r-sm);
+	background: var(--accent);
+	color: var(--text-on-accent);
+	font-weight: 600;
+	text-decoration: none;
+}
+.bubble .md-unredacted-full summary {
+	cursor: pointer;
+	color: var(--text-faint);
+	font-size: var(--fs-xs);
+}
+.bubble .md-unredacted-full code {
+	display: block;
+	margin-top: var(--sp-1);
+	font-family: var(--font-mono);
+	font-size: var(--fs-xs);
+	overflow-wrap: anywhere;
+	white-space: pre-wrap;
+}
 .bubble .md-pre {
 	background: var(--bg);
 	padding: var(--sp-2);

@@ -243,6 +243,47 @@ export function renderImageMarkers(text: string, sessionId: string): string {
   return out;
 }
 
+const COPY_ICON = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`;
+
+// Inline code is matched first so a span quoted in backticks stays literal.
+// Tags are case-insensitive and an unclosed one is plain text, as in the
+// server's scrubber.
+const UNREDACTED = /`[^`\n]+`|<unredacted>([\s\S]*?)<\/unredacted>/gi;
+const SPAN_URL = /^https?:\/\/[^\s<>"'`]+$/i;
+
+function urlHost(url: string): string {
+  try {
+    return new URL(url).host;
+  } catch {
+    return "";
+  }
+}
+
+// The copy button is the delegated `.md-copy` one: it copies the first
+// `<code>` of its `.md-pre-wrap`, which holds the span's exact text.
+function unredactedHtml(raw: string): string {
+  const text = raw.replace(/^\s*\n|\n\s*$/g, "");
+  const trimmed = text.trim();
+  const copy = escapeHtml(m.l5_unredacted_copy());
+  const button = `<button class="md-copy" type="button" aria-label="${copy}" title="${copy}">${COPY_ICON}</button>`;
+  const marker = `<span class="md-meta-tag md-unredacted-mark">${escapeHtml(m.l5_unredacted_marker())}</span>`;
+  const host = SPAN_URL.test(trimmed) ? urlHost(trimmed) : "";
+  if (host) {
+    const url = escapeHtml(trimmed);
+    return (
+      `<div class="md-pre-wrap md-unredacted" data-unredacted="url">${button}` +
+      `<span class="md-unredacted-head">${marker} <strong class="md-unredacted-host">${escapeHtml(host)}</strong></span>` +
+      `<a class="md-unredacted-open" href="${url}" target="_blank" rel="noopener noreferrer">${escapeHtml(m.l5_unredacted_open())}</a>` +
+      `<details class="md-unredacted-full"><summary>${escapeHtml(m.l5_unredacted_full_url())}</summary><code>${url}</code></details>` +
+      `</div>`
+    );
+  }
+  return (
+    `<div class="md-pre-wrap md-unredacted" data-unredacted="text">${button}${marker}` +
+    `<pre class="md-pre"><code>${escapeHtml(text)}</code></pre></div>`
+  );
+}
+
 function userRedactedPill(): string {
   return `<span class="md-redacted" data-redacted="user" title="${escapeHtml(m.redacted_tag_pill_tooltip())}">${escapeHtml(m.redacted_tag_pill())}</span>`;
 }
@@ -286,6 +327,12 @@ export function renderMarkdown(
       return `${BLOCK_L}s${i}${BLOCK_R}`;
     },
   );
+
+  s = s.replace(UNREDACTED, (whole, span: string | undefined) => {
+    if (span === undefined) return whole;
+    const i = blocks.push(unredactedHtml(span)) - 1;
+    return `${BLOCK_L}s${i}${BLOCK_R}`;
+  });
 
   s = collapseRepeatedLines(s, (n) => {
     const i =
