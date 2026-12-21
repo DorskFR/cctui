@@ -667,6 +667,7 @@ pub fn reexec(exe: &Path) -> ! {
     cmd.args(&args[1..]);
     crate::runlock::export_for_reexec(&mut cmd);
     crate::harden::export_for_reexec(&mut cmd);
+    crate::loopwatch::export_for_reexec(&mut cmd);
     let err = cmd.exec();
     eprintln!("re-exec failed: {err}");
     std::process::exit(1);

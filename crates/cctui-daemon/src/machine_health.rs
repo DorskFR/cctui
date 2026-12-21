@@ -9,18 +9,25 @@
 
 use std::io;
 use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use cctui_proto::harness::MachineHealth;
 use tokio_util::sync::CancellationToken;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// A listing the kernel holds longer than this is a blocked folder: on macOS
+/// a lost Full Disk Access grant can park `open()` instead of failing it.
+const LIST_TIMEOUT: Duration = Duration::from_secs(5);
 const PERIOD: Duration = Duration::from_mins(10);
 
 static LAST: Mutex<Option<MachineHealth>> = Mutex::new(None);
 static SERVER_URL: OnceLock<String> = OnceLock::new();
+/// Folders whose listing overran [`LIST_TIMEOUT`] and has not returned yet.
+/// A blocked `open()` cannot be cancelled, so they are not listed again until
+/// it does.
+static STUCK: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 /// One folder listing or one connect attempt, as the classifier sees it.
 pub type Observation<T> = (T, io::Result<()>);
@@ -37,12 +44,12 @@ pub fn spawn_refusal() -> Option<String> {
     last()?.refusal("this machine")
 }
 
-/// Only an explicit refusal is a denial.
+/// Only an explicit refusal or a blocked listing is a denial.
 ///
-/// A folder listing refused with `EPERM`/`EACCES` is a dropped grant; a
-/// connect refused with `EHOSTUNREACH`/`ENETUNREACH` is a Local Network
-/// denial. Anything else (a missing folder, a closed port, a timeout) says
-/// nothing about grants and is healthy here.
+/// A folder listing refused with `EPERM`/`EACCES`, or one that never returns,
+/// is a dropped grant; a connect refused with `EHOSTUNREACH`/`ENETUNREACH` is
+/// a Local Network denial. Anything else (a missing folder, a closed port, a
+/// connect timeout) says nothing about grants and is healthy here.
 #[must_use]
 pub fn classify(
     folders: &[Observation<PathBuf>],
@@ -54,7 +61,9 @@ pub fn classify(
         return MachineHealth::NetworkDenied { detail: format!("connect to {addr}: {err}") };
     }
     let denied = folders.iter().find_map(|(path, res)| match res {
-        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+        Err(err)
+            if matches!(err.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::TimedOut) =>
+        {
             Some(format!("list {}: {err}", path.display()))
         }
         _ => None,
@@ -77,8 +86,50 @@ pub fn probe_folders() -> Vec<PathBuf> {
         .collect()
 }
 
-fn list(path: &PathBuf) -> io::Result<()> {
+fn list(path: &Path) -> io::Result<()> {
     std::fs::read_dir(path).map(|_| ())
+}
+
+fn blocked(bound: Duration) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!("access blocked: no answer within {}s", bound.as_secs_f32()),
+    ))
+}
+
+fn stuck() -> std::sync::MutexGuard<'static, Vec<PathBuf>> {
+    STUCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+type Lister = Arc<dyn Fn(&Path) -> io::Result<()> + Send + Sync>;
+
+/// List each folder on its own blocking thread under `bound`.
+async fn list_folders(
+    folders: Vec<PathBuf>,
+    lister: Lister,
+    bound: Duration,
+) -> Vec<Observation<PathBuf>> {
+    let listings = folders.into_iter().map(|path| {
+        let lister = lister.clone();
+        async move {
+            if stuck().contains(&path) {
+                return (path, blocked(bound));
+            }
+            let target = path.clone();
+            let read = tokio::task::spawn_blocking(move || {
+                let res = lister(&target);
+                stuck().retain(|p| p != &target);
+                res
+            });
+            if let Ok(res) = tokio::time::timeout(bound, read).await {
+                (path, res.unwrap_or(Ok(())))
+            } else {
+                stuck().push(path.clone());
+                (path, blocked(bound))
+            }
+        }
+    });
+    futures_util::future::join_all(listings).await
 }
 
 async fn resolve(server_url: &str) -> Option<SocketAddr> {
@@ -110,17 +161,7 @@ async fn probe_network(server_url: Option<&str>) -> Option<Observation<SocketAdd
 
 /// Record and return the verdict; logs only when it changes.
 pub async fn probe(folders: Vec<PathBuf>, server_url: Option<&str>) -> MachineHealth {
-    let listed = tokio::task::spawn_blocking(move || {
-        folders
-            .into_iter()
-            .map(|p| {
-                let res = list(&p);
-                (p, res)
-            })
-            .collect::<Vec<_>>()
-    })
-    .await
-    .unwrap_or_default();
+    let listed = list_folders(folders, Arc::new(list), LIST_TIMEOUT).await;
     let network = probe_network(server_url).await;
     let verdict = classify(&listed, network.as_ref());
     let previous = LAST.lock().unwrap_or_else(PoisonError::into_inner).replace(verdict.clone());
@@ -273,6 +314,49 @@ mod tests {
     #[tokio::test]
     async fn off_macos_the_network_is_not_probed() {
         assert!(probe_network(Some("http://192.0.2.1:9")).await.is_none());
+    }
+
+    /// A folder whose `open()` never returns, released at the end.
+    #[tokio::test]
+    async fn a_listing_that_never_returns_is_a_blocked_folder_and_is_not_retried() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        let probe_list: Lister = Arc::new(move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            let _ = held.lock().unwrap().recv();
+            Ok(())
+        });
+        let bound = Duration::from_millis(200);
+        let folders = vec![dir.path().to_path_buf()];
+
+        for _ in 0..2 {
+            let listed = tokio::time::timeout(
+                Duration::from_secs(2),
+                list_folders(folders.clone(), probe_list.clone(), bound),
+            )
+            .await
+            .expect("the probe returns while the listing is blocked");
+            match classify(&listed, None) {
+                MachineHealth::FolderDenied { detail } => {
+                    assert!(detail.contains("access blocked"), "{detail}");
+                }
+                other => panic!("expected a blocked folder, got {other:?}"),
+            }
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "a stuck folder is not listed again");
+        drop(release);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while stuck().contains(&folders[0]) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a listing that returns clears the stuck mark");
     }
 
     #[test]

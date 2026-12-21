@@ -673,3 +673,51 @@ async fn a_resume_relaunches_with_the_agent_relay_keyed_by_the_cctui_session() {
     );
     std::fs::remove_dir_all(d.cfg.jobs_root.parent().unwrap()).unwrap();
 }
+
+/// Accepts connections and reads the request, but never answers it.
+fn silent_server() -> String {
+    use std::io::Read;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        while let Ok((mut sock, _)) = listener.accept() {
+            let _ = sock.read(&mut [0u8; 4096]);
+            std::mem::forget(sock);
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn a_spawn_whose_gateway_env_pull_never_answers_is_refused_within_the_timeout() {
+    let (mut d, mut events) = driver();
+    let tmp = tempfile::tempdir().unwrap();
+    let _root = ConfigRootOverride::set(&tmp.path().join("cfg"));
+    d.server = Some(crate::client::ServerClient::with_timeouts(
+        silent_server(),
+        Duration::from_millis(300),
+        Duration::from_millis(300),
+    ));
+    d.machine_key = Some("machine-key".to_owned());
+    let spec = workdir_spec(&d);
+    let session = uuid::Uuid::new_v4().to_string();
+    let command_id = uuid::Uuid::new_v4();
+    let plan = d.plan_spawn(&tmp.path().join("unused.sock"), &spec, Some(&session)).unwrap();
+    plan.run_detached(d.events.clone(), Some(command_id));
+
+    let (ok, error) = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let AdapterEvent::CommandResult { command_id: got, ok, error } =
+                events.recv().await.expect("event stream open")
+                && got == command_id
+            {
+                return (ok, error.unwrap_or_default());
+            }
+        }
+    })
+    .await
+    .expect("the spawn got a verdict instead of hanging");
+    assert!(!ok, "a launch with no answer from the server was accepted");
+    assert!(error.contains("did not answer the gateway-env pull"), "{error}");
+    std::fs::remove_dir_all(d.cfg.jobs_root.parent().unwrap()).unwrap();
+}

@@ -9,6 +9,10 @@ use std::time::Duration;
 
 use cctui_proto::git::GitInfo;
 
+/// Bound on reading a user-chosen folder's `.git` metadata; a folder the
+/// daemon lost access to can block `open()` instead of failing it.
+const FOLDER_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Upper bound for the opt-in `git status` subprocess.
 const DIRTY_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -27,6 +31,121 @@ pub fn read_git_remote(cwd: &str) -> Option<String> {
     let config = std::fs::read_to_string(common_dir(&git_dir).join("config")).ok()?;
     let url = origin_url(&config)?;
     is_github_remote(&url).then_some(url)
+}
+
+/// `git_branch` / `git_remote` for one session folder.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitMeta {
+    pub branch: Option<String>,
+    pub remote: Option<String>,
+}
+
+impl GitMeta {
+    #[must_use]
+    pub fn read(cwd: &str) -> Self {
+        Self { branch: read_git_branch(cwd), remote: read_git_remote(cwd) }
+    }
+}
+
+/// How long a read result is reused before the folder is read again.
+const GIT_META_TTL: Duration = Duration::from_secs(30);
+/// Bound on one read of a session folder's `.git` metadata.
+const GIT_META_TIMEOUT: Duration = Duration::from_secs(2);
+
+type GitReader = std::sync::Arc<dyn Fn(&str) -> GitMeta + Send + Sync>;
+
+#[derive(Debug, Clone)]
+enum GitEntry {
+    Read {
+        at: std::time::Instant,
+        meta: GitMeta,
+    },
+    /// A read is still running on a blocking thread.
+    Reading,
+}
+
+/// Git metadata reads kept off the caller's task.
+///
+/// An `open()` the kernel blocks (a protected folder the daemon lost access
+/// to) cannot be cancelled, so a read that overruns its bound is left to
+/// finish on its blocking thread and the folder reads as unknown until it
+/// does: at most one stuck thread per folder, never one per poll.
+#[derive(Clone)]
+pub struct GitMetaCache {
+    entries: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, GitEntry>>>,
+    reader: GitReader,
+    timeout: Duration,
+    ttl: Duration,
+}
+
+impl Default for GitMetaCache {
+    fn default() -> Self {
+        Self::with_reader(GitMeta::read, GIT_META_TIMEOUT)
+    }
+}
+
+impl std::fmt::Debug for GitMetaCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GitMetaCache").field("timeout", &self.timeout).finish_non_exhaustive()
+    }
+}
+
+impl GitMetaCache {
+    #[must_use]
+    pub fn with_reader(
+        reader: impl Fn(&str) -> GitMeta + Send + Sync + 'static,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            entries: std::sync::Arc::default(),
+            reader: std::sync::Arc::new(reader),
+            timeout,
+            ttl: GIT_META_TTL,
+        }
+    }
+
+    /// The folder's git metadata; empty when it is unreadable within the
+    /// bound or a previous read of it is still stuck.
+    pub async fn get(&self, cwd: &str) -> GitMeta {
+        {
+            let Ok(mut entries) = self.entries.lock() else { return GitMeta::default() };
+            match entries.get(cwd) {
+                Some(GitEntry::Read { at, meta }) if at.elapsed() < self.ttl => {
+                    return meta.clone();
+                }
+                Some(GitEntry::Reading) => return GitMeta::default(),
+                _ => {}
+            }
+            entries.insert(cwd.to_owned(), GitEntry::Reading);
+        }
+        let (entries, reader, key) = (self.entries.clone(), self.reader.clone(), cwd.to_owned());
+        let read = tokio::task::spawn_blocking(move || {
+            let meta = reader(&key);
+            if let Ok(mut entries) = entries.lock() {
+                let at = std::time::Instant::now();
+                entries.insert(key, GitEntry::Read { at, meta: meta.clone() });
+            }
+            meta
+        });
+        match tokio::time::timeout(self.timeout, read).await {
+            Ok(Ok(meta)) => meta,
+            Ok(Err(err)) => {
+                tracing::warn!(%cwd, %err, "git metadata read failed");
+                if let Ok(mut entries) = self.entries.lock() {
+                    entries.remove(cwd);
+                }
+                GitMeta::default()
+            }
+            Err(_) => {
+                tracing::warn!(
+                    %cwd,
+                    timeout_ms = self.timeout.as_millis(),
+                    "git metadata read blocked; the folder reads as unknown until it returns"
+                );
+                GitMeta::default()
+            }
+        }
+    }
 }
 
 /// Expand a leading `~` / `~/…` to `$HOME`.
@@ -193,8 +312,19 @@ pub async fn resolve_git_info(
     roots: &[PathBuf],
     include_dirty: bool,
 ) -> anyhow::Result<GitInfo> {
-    let real = resolve_allowed(&expand_tilde(path), roots)?;
-    let mut info = git_info(&real);
+    let (path, roots) = (expand_tilde(path), roots.to_vec());
+    let lookup = tokio::task::spawn_blocking(move || {
+        let real = resolve_allowed(&path, &roots)?;
+        let info = git_info(&real);
+        anyhow::Ok((real, info))
+    });
+    let (real, mut info) = match tokio::time::timeout(FOLDER_TIMEOUT, lookup).await {
+        Ok(joined) => joined??,
+        Err(_) => anyhow::bail!(
+            "access blocked: the folder did not answer within {}s",
+            FOLDER_TIMEOUT.as_secs()
+        ),
+    };
     if include_dirty && info.is_repo {
         info.dirty = is_dirty(&real).await;
     }

@@ -85,18 +85,21 @@ impl Launcher {
             // aborting, so the UI shows the account problem rather than the launch
             // silently dying.
             Err(e) => {
+                let detail = if crate::adapters::gateway_env::is_timeout(&e) {
+                    format!("launch refused: the server did not answer in time. ({e})")
+                } else {
+                    format!(
+                        "account-bound session refused: the server returned no gateway \
+                         credential (account missing/unmintable). The worker was NOT \
+                         launched on ambient credentials — reconnect the account in cctui. \
+                         ({e})"
+                    )
+                };
                 let _ = self
                     .events
                     .send(AdapterEvent::SessionEnded {
                         local_id: local_id.to_owned(),
-                        reason: EndReason::Crashed {
-                            detail: format!(
-                                "account-bound session refused: the server returned no gateway \
-                                 credential (account missing/unmintable). The worker was NOT \
-                                 launched on ambient credentials — reconnect the account in cctui. \
-                                 ({e})"
-                            ),
-                        },
+                        reason: EndReason::Crashed { detail },
                     })
                     .await;
                 Err(e)

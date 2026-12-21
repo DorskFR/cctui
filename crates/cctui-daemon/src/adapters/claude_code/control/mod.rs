@@ -557,6 +557,9 @@ pub struct Driver {
     /// the pushed env hint.
     server: Option<crate::client::ServerClient>,
     machine_key: Option<String>,
+    /// Session folders can block `open()`, so their git metadata is never
+    /// read on the poll.
+    git_meta: crate::git::GitMetaCache,
     /// Turn-complete watcher for the one session `maybe_dispatch_on_start`
     /// launched: writes `<jobs_root>/<short>/dispatch_done` once
     /// that session has been busy and then settles idle, so the worker
@@ -759,6 +762,7 @@ pub(super) async fn resolve_launch_env_for(
             })
         }
         Err(e) => {
+            crate::adapters::gateway_env::refuse_on_timeout("claude", local_id, &e)?;
             tracing::warn!(%local_id, "gateway-env pull failed; falling back to pushed env: {e}");
             let mut env = with_resume_guard(hint.clone());
             crate::childenv::with_web_origin(&mut env, server.base_url());
@@ -882,6 +886,7 @@ impl Driver {
             connected: None,
             server: None,
             machine_key: None,
+            git_meta: crate::git::GitMetaCache::default(),
             dispatch_done: std::sync::Mutex::new(None),
             stuck_turn: std::sync::Mutex::new(None),
             hook_log: super::HookLog::default(),
