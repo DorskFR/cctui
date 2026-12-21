@@ -159,7 +159,8 @@
 		<input
 			class="title"
 			aria-label={m.context_page_field_title()}
-			placeholder={draft.name.trim() || m.l2_context_title_optional()}
+			placeholder={m.l2_context_title_optional()}
+			data-detail-title
 			value={draft.title}
 			oninput={(e) => onTitle(e.currentTarget.value)}
 		/>
