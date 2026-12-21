@@ -4,6 +4,7 @@
 	import type { RadioOption } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
 	import { submitChord } from '#lib/platform.ts';
+	import { formatAnswerText, type AskOutcome } from './conversation/askAnswer';
 
 	interface Opt {
 		label: string;
@@ -20,10 +21,14 @@
 	let {
 		questions,
 		interactive,
+		outcome,
 		onsubmit
 	}: {
 		questions: Question[];
 		interactive: boolean;
+		/** Set once the transcript shows what became of the question: the card
+		 * renders as a compact record instead of the form. */
+		outcome?: AskOutcome;
 		/** `picks` is the structured per-question option selection (0-based
 		 * indices) when every answer is a pure option pick, or `null` when any
 		 * question used the free-text "Other…" field — the daemon answers the
@@ -114,15 +119,15 @@
 	);
 
 	function buildAnswer(): string {
-		return questions
-			.map((q, qi) => {
-				const picks = [...chosen[qi]].map((oi) => q.options[oi]?.label).filter(Boolean);
-				if (other[qi].trim()) picks.push(other[qi].trim());
-				const head = q.header ? `**${q.header}** — ` : '';
-				return `${head}${q.question}\n→ ${picks.join(', ')}`;
-			})
-			.join('\n\n');
+		const answers = questions.map((q, qi) => {
+			const picks = [...chosen[qi]].map((oi) => q.options[oi]?.label).filter((l): l is string => !!l);
+			if (other[qi].trim()) picks.push(other[qi].trim());
+			return picks;
+		});
+		return formatAnswerText(questions, answers);
 	}
+
+	const isOption = (q: Question, a: string) => q.options.some((o) => o.label === a);
 
 	/** Structured selection for the native answer path: one sorted
 	 * list of 0-based option indices per question, or `null` if any question
@@ -140,6 +145,44 @@
 	}
 </script>
 
+{#if outcome}
+	<div class="ask record" data-testid="ask-record" data-outcome={outcome.kind}>
+		<Text size="xs" tone="muted" weight="medium">
+			{#if outcome.kind === 'answered'}
+				{questions.length > 1 ? m.l5_ask_answered_many() : m.l5_ask_answered_one()}
+			{:else if outcome.kind === 'skipped'}
+				{m.l5_ask_skipped()}
+			{:else}
+				{m.l5_ask_no_answer()}
+			{/if}
+		</Text>
+		{#each questions as q, qi (qi)}
+			{@const answers = outcome.kind === 'answered' ? (outcome.answers[qi] ?? []) : []}
+			<div class="q">
+				<div class="q-top">
+					{#if q.header}<Badge>{q.header}</Badge>{/if}
+					<Text size="sm" tone="muted">{q.question}</Text>
+				</div>
+				{#if answers.length}
+					<ul class="answers">
+						{#each answers as a, ai (ai)}
+							<li class:free={!isOption(q, a)} data-testid="ask-answer">
+								{#if isOption(q, a)}<span class="tick" aria-hidden="true">✓</span>{/if}<Text
+									as="span"
+									size="sm"
+									weight="medium"
+									italic={!isOption(q, a)}>{isOption(q, a) ? a : `“${a}”`}</Text
+								>
+							</li>
+						{/each}
+					</ul>
+				{:else if outcome.kind === 'answered'}
+					<Text size="xs" tone="faint" italic>{m.l5_ask_no_answer_for_question()}</Text>
+				{/if}
+			</div>
+		{/each}
+	</div>
+{:else}
 <div class="ask" class:done={!live} use:submitChord={submit}>
 	<Heading level={3} size="sm">{questions.length > 1 ? m.ask_questions_heading() : m.ask_question_heading()}</Heading>
 	{#each questions as q, qi (qi)}
@@ -217,6 +260,7 @@
 		<Text as="div" tone="muted" size="xs" italic>{m.ask_answered()}</Text>
 	{/if}
 </div>
+{/if}
 
 <style>
 	.ask {
@@ -233,6 +277,35 @@
 		opacity: 0.7;
 		border-color: var(--border);
 		background: var(--bg-elevated-2);
+	}
+	.ask.record {
+		gap: var(--sp-2);
+		padding: var(--sp-2) var(--sp-3);
+		border-color: color-mix(in srgb, var(--c-violet) 45%, var(--border));
+		background: var(--bg-elevated);
+	}
+	.answers {
+		list-style: none;
+		margin: 0;
+		padding: 0;
+		display: flex;
+		flex-wrap: wrap;
+		gap: var(--sp-1);
+	}
+	.answers li {
+		display: inline-flex;
+		align-items: baseline;
+		gap: var(--sp-1);
+		padding: 2px var(--sp-2);
+		border-radius: var(--r-sm);
+		background: color-mix(in srgb, var(--c-violet) 16%, transparent);
+	}
+	.answers li.free {
+		background: var(--bg-elevated-2);
+	}
+	.tick {
+		color: var(--c-violet);
+		font-size: var(--fs-xs);
 	}
 	.q {
 		display: flex;
