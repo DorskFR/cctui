@@ -228,12 +228,6 @@ impl ResponseTee for FullVoiceTee {
     }
 }
 impl ProxyContext for AppState {
-    fn rate_windows(
-        &self,
-    ) -> &Arc<dashmap::DashMap<uuid::Uuid, cctui_server_accounts::routes::gateway::RateWindow>>
-    {
-        &self.gateway_rate_windows
-    }
     fn upstream_url_permitted(
         &self,
         url: &str,

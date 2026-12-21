@@ -24,7 +24,6 @@ use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
 
 use super::failover::FailoverContext;
-use super::ratelimit::{RateLimits, RateWindow};
 use super::usage::UsageContext;
 use std::future::Future;
 use std::pin::Pin;
@@ -378,7 +377,6 @@ pub trait ProxyContext:
     fn proxy_pool(&self) -> &sqlx::PgPool {
         super::credentials::CredentialContext::pool(self)
     }
-    fn rate_windows(&self) -> &Arc<dashmap::DashMap<uuid::Uuid, RateWindow>>;
     fn upstream_url_permitted(
         &self,
         url: &str,
@@ -410,15 +408,6 @@ pub trait ProxyContext:
 
 fn guard_context(state: &impl ProxyContext) -> GuardContext {
     GuardContext { pool: state.proxy_pool().clone(), bus: state.limit_bus().clone() }
-}
-
-fn admit_request(
-    state: &impl ProxyContext,
-    provider: uuid::Uuid,
-    limits: &RateLimits,
-) -> Result<(), i64> {
-    let mut window = state.rate_windows().entry(provider).or_default();
-    super::ratelimit::admit(&mut window, limits, std::time::Instant::now())
 }
 
 /// Which side of the gateway rejected an authenticated request.
@@ -835,7 +824,8 @@ async fn admit(
     }
 
     if !acct.rate_limits.is_unset()
-        && let Err(retry_after_secs) = admit_request(state, acct.id, &acct.rate_limits)
+        && let Err(retry_after_secs) =
+            super::ratelimit::admit(state.proxy_pool(), acct.id, &acct.rate_limits).await
     {
         tracing::info!(account = %acct.id, retry_after_secs, "gateway rate limit hit");
         let resp = Response::builder()
@@ -1449,7 +1439,7 @@ fn spawn_observer(
     let pool = state.proxy_pool().clone();
     // TPM accounting rides the same per-response usage the metering path captures
     // (Fireworks, Google): the running window total the next request gates against.
-    let rate_windows = acct.rate_limits.tpm.is_some().then(|| state.rate_windows().clone());
+    let counts_tokens = acct.rate_limits.tpm.is_some();
     let rate_provider = acct.id;
     let langfuse = obs.langfuse;
     let mut digest = langfuse.as_ref().and_then(|sink| sink.response_digest(family));
@@ -1478,12 +1468,12 @@ fn spawn_observer(
             Family::Anthropic | Family::Openai => None,
         };
         if let (Some(session_id), Some(captured)) = (usage_session, captured) {
-            if let Some(windows) = &rate_windows {
+            if counts_tokens {
                 let u = &captured.usage;
                 let total = u64::try_from(u.input).unwrap_or(0)
                     + u64::try_from(u.cached_input).unwrap_or(0)
                     + u64::try_from(u.output).unwrap_or(0);
-                super::ratelimit::note_tokens(windows, rate_provider, total);
+                super::ratelimit::record_tokens(&pool, rate_provider, total).await;
             }
             record_metered_usage(pool, family, session_id, request_model, captured).await;
         }
@@ -1606,10 +1596,11 @@ pub async fn passthrough(
 #[cfg(test)]
 mod tests {
     use super::{
-        Account, Family, MAX_BUFFERED_BODY, RateLimits, SESSION_AFFINITY_HEADER, buffered_payload,
+        Account, Family, MAX_BUFFERED_BODY, SESSION_AFFINITY_HEADER, buffered_payload,
         declared_body_len, forward_headers, session_token_from, skip_request_header,
         wants_affinity, without_credentials,
     };
+    use crate::gateway::ratelimit::RateLimits;
     use axum::body::Bytes;
     use axum::http::HeaderMap;
 

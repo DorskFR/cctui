@@ -12,7 +12,6 @@ use cctui_server_accounts::gateway::mint::MintContext;
 use cctui_server_accounts::gateway::proxy::{
     ProxyContext, ResponseTee, TraceCapture, TraceSink, passthrough,
 };
-use cctui_server_accounts::gateway::ratelimit::RateWindow;
 use cctui_server_accounts::gateway::usage::{CachedUsage, UsageContext};
 use cctui_server_accounts::provider_status::ProviderStatusCache;
 use cctui_server_kernel::bus::{Bus, NoopTransport};
@@ -36,7 +35,6 @@ struct Resources {
     usage: DashMap<Uuid, CachedUsage>,
     budgets: DashMap<String, f64>,
     orphans: OrphanSpamMap,
-    windows: Arc<DashMap<Uuid, RateWindow>>,
     status: ProviderStatusCache,
     notices: AtomicUsize,
     refuse_upstream: bool,
@@ -118,9 +116,6 @@ impl FailoverContext for Host {
     }
 }
 impl ProxyContext for Host {
-    fn rate_windows(&self) -> &Arc<DashMap<Uuid, RateWindow>> {
-        &self.0.windows
-    }
     fn upstream_url_permitted(
         &self,
         _: &str,
@@ -214,6 +209,7 @@ impl Fixture {
             "CREATE TEMP TABLE gateway_blocks (LIKE public.gateway_blocks INCLUDING ALL)",
             "CREATE TEMP TABLE events (LIKE public.events INCLUDING ALL)",
             "CREATE TEMP TABLE session_token_usage (LIKE public.session_token_usage INCLUDING ALL)",
+            "CREATE TEMP TABLE gateway_rate_budget (LIKE public.gateway_rate_budget INCLUDING ALL)",
         ] {
             sqlx::query(ddl).execute(&pool).await.unwrap();
         }
@@ -261,7 +257,6 @@ impl Fixture {
             usage: DashMap::new(),
             budgets: DashMap::new(),
             orphans: DashMap::new(),
-            windows: Arc::new(DashMap::new()),
             status: ProviderStatusCache::default(),
             notices: AtomicUsize::new(0),
             refuse_upstream,

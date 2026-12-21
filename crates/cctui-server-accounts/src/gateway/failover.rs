@@ -18,7 +18,7 @@
 //! keeps a burst-429 from ping-ponging a session between accounts.
 
 use std::sync::LazyLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use uuid::Uuid;
 
@@ -41,13 +41,10 @@ use crate::store::account_redirects::AccountRedirect;
 /// happens once per exhausted window; anything more frequent is a burst limit
 /// the account will recover from on its own, where hopping accounts only
 /// churns bindings (and prompt caches) for nothing.
+///
+/// Measured from the session's latest `session_account_rebinds` row, which
+/// commits with the binding move, so every replica sees the same cooldown.
 const FAILOVER_COOLDOWN: Duration = Duration::from_mins(1);
-
-/// Sessions that failed over recently, keyed by session id. Process-wide like
-/// the orphan-spam config: the map guards wall-clock spacing, which no test
-/// state isolation needs (tests inject their own map).
-static RECENT_FAILOVERS: LazyLock<dashmap::DashMap<String, Instant>> =
-    LazyLock::new(dashmap::DashMap::new);
 
 /// Opt-in: `CCTUI_GATEWAY_FAILOVER=1|true|on|yes`. Unset or anything else
 /// leaves failover off.
@@ -72,22 +69,6 @@ fn outage_failover_enabled() -> bool {
 #[must_use]
 pub fn flag_enables(value: &str) -> bool {
     matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes")
-}
-
-/// True when `session_id` failed over within `cooldown` of `now`.
-#[must_use]
-pub fn cooldown_active(
-    map: &dashmap::DashMap<String, Instant>,
-    session_id: &str,
-    now: Instant,
-    cooldown: Duration,
-) -> bool {
-    map.get(session_id).is_some_and(|at| now.duration_since(*at) < cooldown)
-}
-
-/// Stamp `session_id` as having just failed over.
-pub fn note_failover(map: &dashmap::DashMap<String, Instant>, session_id: &str, now: Instant) {
-    map.insert(session_id.to_owned(), now);
 }
 
 /// Why a session was moved. Recorded verbatim on the audit row and used to
@@ -169,6 +150,33 @@ pub fn explicit_target(
 /// `(session, account owner, session user, account, family, account name, pool)`.
 type BoundToken = (String, Uuid, Option<Uuid>, Uuid, String, String, Option<Uuid>);
 
+/// The live binding behind a session-token hash, and whether the session
+/// failed over within [`FAILOVER_COOLDOWN`].
+async fn bound_token(pool: &sqlx::PgPool, token_hash: &str) -> Option<(BoundToken, bool)> {
+    type Row = (String, Uuid, Option<Uuid>, Uuid, String, String, Option<Uuid>, bool);
+    let row: Option<Row> = sqlx::query_as(
+        "SELECT t.session_id, ap.user_id, COALESCE(t.user_id, s.user_id), \
+                    ap.account_id, ap.family, a.name, t.pool_id, \
+                    EXISTS (SELECT 1 FROM session_account_rebinds r \
+                             WHERE r.session_id = t.session_id \
+                               AND r.created_at > now() - $2 * interval '1 second') \
+             FROM session_tokens t \
+             JOIN account_providers ap ON ap.id = t.account_id \
+             JOIN accounts a ON a.id = ap.account_id \
+             LEFT JOIN sessions s ON s.id = t.session_id \
+             WHERE t.token_hash = $1 AND t.revoked_at IS NULL",
+    )
+    .bind(token_hash)
+    .bind(FAILOVER_COOLDOWN.as_secs_f64())
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+    row.map(|(session, owner, user, account, family, name, pool_id, cooling)| {
+        ((session, owner, user, account, family, name, pool_id), cooling)
+    })
+}
+
 /// The credential the session behind `session_token` may move to, or `None`
 /// when nothing authorises a move — the caller then mirrors / refuses as
 /// before.
@@ -188,26 +196,13 @@ pub async fn pick_failover_target(
     // token's user, which a spawn grantee holds on the machine owner's session),
     // and every elected target is re-checked against them: on a shared account
     // the owner's pool holds accounts the grantee was never given.
-    let bound: Option<BoundToken> = sqlx::query_as(
-        "SELECT t.session_id, ap.user_id, COALESCE(t.user_id, s.user_id), \
-                    ap.account_id, ap.family, a.name, t.pool_id \
-             FROM session_tokens t \
-             JOIN account_providers ap ON ap.id = t.account_id \
-             JOIN accounts a ON a.id = ap.account_id \
-             LEFT JOIN sessions s ON s.id = t.session_id \
-             WHERE t.token_hash = $1 AND t.revoked_at IS NULL",
-    )
-    .bind(&hash)
-    .fetch_optional(state.failover_pool())
-    .await
-    .ok()
-    .flatten();
-    let (session_id, user_id, session_user, from_account, family, from_account_name, pool_id) =
-        bound?;
-    let session_user = session_user.unwrap_or(user_id);
-    if cooldown_active(&RECENT_FAILOVERS, &session_id, Instant::now(), FAILOVER_COOLDOWN) {
+    let (bound, cooling_down) = bound_token(state.failover_pool(), &hash).await?;
+    if cooling_down {
         return None;
     }
+    let (session_id, user_id, session_user, from_account, family, from_account_name, pool_id) =
+        bound;
+    let session_user = session_user.unwrap_or(user_id);
 
     // 1. The pool the session was launched into, when its owner armed failover.
     if let Some(pool_id) = pool_id
@@ -480,7 +475,6 @@ pub async fn rebind_session(
         }
     };
     if rebound {
-        note_failover(&RECENT_FAILOVERS, &target.session_id, Instant::now());
         // The token string is unchanged — clear any orphan-spam block on its
         // fingerprint, and dismiss the per-chat soft-limit banner.
         state.clear_failover_signals(&target.session_id).await;
@@ -689,17 +683,6 @@ mod tests {
         let a = Uuid::new_v4();
         let rules = [rule(a, None, "anthropic", None, Some("sonnet"))];
         assert_eq!(explicit_target(&rules, a, "anthropic", Some("opus")), None);
-    }
-
-    #[test]
-    fn cooldown_spaces_rebinds_and_expires() {
-        let map = dashmap::DashMap::new();
-        let t0 = Instant::now();
-        assert!(!cooldown_active(&map, "s1", t0, Duration::from_mins(1)));
-        note_failover(&map, "s1", t0);
-        assert!(cooldown_active(&map, "s1", t0 + Duration::from_secs(59), Duration::from_mins(1)));
-        assert!(!cooldown_active(&map, "s1", t0 + Duration::from_secs(61), Duration::from_mins(1)));
-        assert!(!cooldown_active(&map, "s2", t0, Duration::from_mins(1)));
     }
 
     fn pool(strategy: &str, failover: bool) -> AccountPool {
@@ -1074,5 +1057,55 @@ mod tests {
             1,
             "a lost race writes no audit row"
         );
+    }
+
+    #[tokio::test]
+    async fn a_failover_on_one_replica_cools_the_session_down_on_another() {
+        let Some(url) = cctui_server_kernel::test_support::db_url(
+            "a_failover_on_one_replica_cools_the_session_down_on_another",
+        ) else {
+            return;
+        };
+        let connect = || async {
+            sqlx::postgres::PgPoolOptions::new()
+                .max_connections(2)
+                .connect(&url)
+                .await
+                .expect("connect test db")
+        };
+        let (replica_a, replica_b) = (connect().await, connect().await);
+        let (session_id, from, to) = seed_bound_session(&replica_a).await;
+        let hash: String =
+            sqlx::query_scalar("SELECT token_hash FROM session_tokens WHERE session_id = $1")
+                .bind(&session_id)
+                .fetch_one(&replica_a)
+                .await
+                .expect("token hash");
+        let (_, cooling) = bound_token(&replica_b, &hash).await.expect("bound token");
+        assert!(!cooling, "a session that never moved may fail over");
+
+        let target = FailoverTarget {
+            session_id: session_id.clone(),
+            provider_id: to,
+            account_name: "to".to_owned(),
+            from_account_name: "from".to_owned(),
+            pool_id: None,
+            reason: REASON_POOL.to_owned(),
+        };
+        assert!(commit_rebind(&replica_a, &target, from).await.unwrap());
+        let (bound, cooling) = bound_token(&replica_b, &hash).await.expect("bound token");
+        assert_eq!(bound.5, format!("to-{}", bound.1), "replica B sees the new binding");
+        assert!(cooling, "replica B honours the cooldown replica A started");
+
+        sqlx::query(
+            "UPDATE session_account_rebinds SET created_at = now() - interval '61 seconds' \
+             WHERE session_id = $1",
+        )
+        .bind(&session_id)
+        .execute(&replica_a)
+        .await
+        .expect("age the rebind");
+        let (_, cooling) = bound_token(&replica_b, &hash).await.expect("bound token");
+        assert!(!cooling, "the cooldown expires after a minute");
     }
 }

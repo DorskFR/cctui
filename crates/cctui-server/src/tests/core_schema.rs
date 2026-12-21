@@ -20,7 +20,7 @@ async fn concurrent_core_bootstraps_create_only_execution_storage_without_extens
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        assert_eq!(count, 42, "40 execution tables plus two schema tracking tables");
+        assert_eq!(count, 43, "41 execution tables plus two schema tracking tables");
         let extensions: Vec<String> =
             sqlx::query_scalar("SELECT extname FROM pg_extension ORDER BY extname")
                 .fetch_all(&pool)
@@ -36,7 +36,7 @@ async fn concurrent_core_bootstraps_create_only_execution_storage_without_extens
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(entries, 23);
+        assert_eq!(entries, 24);
     })
     .await;
 }

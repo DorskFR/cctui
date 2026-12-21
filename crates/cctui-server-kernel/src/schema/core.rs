@@ -124,6 +124,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "end_bound_worker_keys",
         sql: include_str!("../../schema/core/0023_end_bound_worker_keys.sql"),
     },
+    Migration {
+        version: 24,
+        name: "gateway_rate_budget",
+        sql: include_str!("../../schema/core/0024_gateway_rate_budget.sql"),
+    },
 ];
 
 const LEGACY_LAST: &str = include_str!("../../../../migrations/191_file_blobs.up.sql");
