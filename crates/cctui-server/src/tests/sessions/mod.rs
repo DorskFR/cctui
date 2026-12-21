@@ -310,6 +310,7 @@ mod routes {
         use cctui_server_kernel::sessions_types::ArchiveOutcome;
 
         mod archive_pin_tests;
+        mod codex_preview_tests;
         mod switch_account_tests;
         mod tests;
     }

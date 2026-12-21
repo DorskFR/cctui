@@ -252,6 +252,8 @@ pub const fn attention_from_bucket(bucket: Bucket) -> Option<Attention> {
 
 /// Newest `message` event per listed session that is not a turn annotation or
 /// a system marker (queue operations included): those never preview a row.
+/// Codex notices stored before the daemon tagged them `system_marker` carry no
+/// role, so they are excluded by their `codexNotice` type.
 ///
 /// `event_type = 'message'` must stay character-identical to the predicate of
 /// `idx_stream_events_latest_message` (migration 118). The role filter rides
@@ -277,6 +279,7 @@ const LAST_MESSAGE_SQL: &str = "SELECT s.session_id, left(e.body, c.n), length(e
          FROM stream_events se \
          WHERE se.session_id = s.session_id AND se.event_type = 'message' \
            AND COALESCE(se.payload->>'role', '') NOT IN ('turn_annotation', 'system_marker') \
+           AND se.payload->>'type' IS DISTINCT FROM 'codexNotice' \
          ORDER BY se.created_at DESC \
          LIMIT 1 \
      ) e ON true \

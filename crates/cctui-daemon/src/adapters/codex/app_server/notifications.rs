@@ -195,6 +195,7 @@ fn notice_event(local_id: &str, method: &str, level: &str, params: Option<&Value
         local_id: local_id.to_owned(),
         payload: json!({
             "type": "codexNotice",
+            "role": "system_marker",
             "level": level,
             "method": method,
             "text": notice_text(method, params),
@@ -223,6 +224,7 @@ pub(super) fn sandbox_failure_notice(local_id: &str, marker: &str) -> AdapterEve
         local_id: local_id.to_owned(),
         payload: json!({
             "type": "codexNotice",
+            "role": "system_marker",
             "level": "warning",
             "method": "sandbox/failed",
             "text": format!("{} ({marker})", cctui_proto::harness::CODEX_SANDBOX_FIX),
@@ -401,6 +403,7 @@ pub(super) fn retry_notice(local_id: &str, text: &str) -> AdapterEvent {
         local_id: local_id.to_owned(),
         payload: json!({
             "type": "codexNotice",
+            "role": "system_marker",
             "level": "warning",
             "method": "turn/retry",
             "text": text,
@@ -792,6 +795,29 @@ mod tests {
             .collect();
         assert!(uncovered.is_empty(), "schema methods absent from the table: {uncovered:?}");
         assert_eq!(NOTIFICATION_DISPOSITIONS.len(), known.len(), "one entry per method");
+    }
+
+    #[test]
+    fn codex_notices_carry_the_system_marker_role() {
+        let notice = |v: Value| match classify("s", &v) {
+            Incoming::Event(AdapterEvent::Message { payload, .. })
+            | Incoming::Unhandled { event: AdapterEvent::Message { payload, .. }, .. } => payload,
+            other => panic!("expected a notice, got {other:?}"),
+        };
+        let mut payloads = vec![
+            notice(json!({"method": "hook/started", "params": {"name": "pre"}})),
+            notice(json!({"method": "hook/completed", "params": {}})),
+            notice(json!({"method": "warning", "params": {"message": "careful"}})),
+            notice(json!({"method": "future/thing", "params": {}})),
+        ];
+        for event in [retry_notice("s", "retrying"), sandbox_failure_notice("s", "loopback")] {
+            let AdapterEvent::Message { payload, .. } = event else { panic!("want Message") };
+            payloads.push(payload);
+        }
+        for payload in payloads {
+            assert_eq!(payload["type"], "codexNotice");
+            assert_eq!(payload["role"], "system_marker", "{payload}");
+        }
     }
 
     #[test]
