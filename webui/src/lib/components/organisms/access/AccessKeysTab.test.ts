@@ -92,6 +92,30 @@ describe('AccessKeysTab', () => {
 		expect(document.querySelector('.badge')?.getAttribute('title')).toBe('build-host');
 	});
 
+	it('gives the selection checkboxes their own column, apart from the key icon and header', () => {
+		state.rows = [row('k1', 'alpha'), row('m1', 'build-host', { kind: 'machine' })];
+		render();
+		expect(document.querySelector('table')?.classList.contains('fixed')).toBe(true);
+
+		button(m.l4_select_keys())?.click();
+		flushSync();
+		expect(document.querySelector('table')?.classList.contains('fixed')).toBe(false);
+		for (const tr of bodyRows()) {
+			const box = tr.querySelector('input[type="checkbox"]')?.closest('td');
+			const glyph = tr.querySelector('.glyph')?.closest('td');
+			expect(box?.dataset.part).toBe('select');
+			expect(glyph).toBeTruthy();
+			expect(box).not.toBe(glyph);
+		}
+		const heads = [...document.querySelectorAll('thead th')];
+		const allBox = document.querySelector('thead input[type="checkbox"]')?.closest('th');
+		const keyHead = heads.find((th) => th.textContent?.trim() === m.access_col_key());
+		expect(allBox).toBeTruthy();
+		expect(keyHead).toBeTruthy();
+		expect(allBox).not.toBe(keyHead);
+		expect(heads.indexOf(allBox as Element)).toBeLessThan(heads.indexOf(keyHead as Element));
+	});
+
 	it('offers no selection to a viewer who cannot manage keys', () => {
 		state.rows = [row('k1', 'alpha')];
 		render(false);

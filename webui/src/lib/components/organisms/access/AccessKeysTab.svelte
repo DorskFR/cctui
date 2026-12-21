@@ -53,6 +53,9 @@
 	const all = $derived(keys.data ?? []);
 	const groups = $derived(splitRevoked(all));
 	const rows = $derived(selecting ? groups.active : visibleRows(all, showRevoked));
+	// DataTable's checkbox column is a shrink-to-fit `width: 1%`, which only
+	// holds under auto layout: fixed layout squeezes it under the Key column.
+	const layout = $derived<'auto' | 'fixed'>(selecting ? 'auto' : 'fixed');
 	const keyName = (k: ApiKeyRow) => k.label ?? k.key_preview ?? k.id;
 	const isCurrent = (k: ApiKeyRow) => !!k.key_preview && k.key_preview === me.data?.token_preview;
 
@@ -228,7 +231,7 @@
 		loadingLabel={m.common_loading()}
 		empty={m.access_keys_empty()}
 		rowClass={(k) => (k.revoked_at ? 'row-dim' : undefined)}
-		layout="fixed"
+		{layout}
 		cellSnippets={{
 			label: colLabel,
 			preview: colPreview,
