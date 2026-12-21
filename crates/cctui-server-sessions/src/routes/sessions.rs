@@ -485,7 +485,7 @@ async fn fetch_listed_rows<S: SessionsContext>(
                 s.registered_at, s.last_heartbeat, s.metadata, s.adapter_id, \
                 COALESCE(m.display_name, m.name) AS resolved_machine_name, \
                 m.hue AS resolved_machine_hue, m.kind AS resolved_machine_kind, \
-                s.room_id, rm.name AS room_name";
+                s.room_id, rm.name AS room_name, s.archived_at";
     // Archived rooms are joined too: archiving a room archives its sessions, and
     // they keep their room so the archived view still groups by it.
     let non_archived_query = format!(
