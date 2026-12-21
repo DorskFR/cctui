@@ -220,11 +220,10 @@ pub async fn deliver<S: SessionsContext>(state: &S, mut row: ClaimedRow) -> Outc
         Ok(text) => text,
         Err(reason) => return Outcome::Dead(reason.to_owned()),
     };
-    let followup = if row.ask_picks.is_some() { SendFollowup::Never } else { SendFollowup::Auto };
+    let ask_picks: Option<Vec<Vec<usize>>> =
+        row.ask_picks.take().and_then(|v| serde_json::from_value(v).ok());
     let key = row.turn_id.to_string();
-    match crate::auto_followup::route(state, None, &row.session_id, followup, &text, Some(&key))
-        .await
-    {
+    match follow_up(state, &row, &text, ask_picks.as_deref(), &key).await {
         Ok(None) => {}
         Ok(Some(followed)) => {
             return Outcome::Delivered {
@@ -234,7 +233,6 @@ pub async fn deliver<S: SessionsContext>(state: &S, mut row: ClaimedRow) -> Outc
         }
         Err(e) => return Outcome::RetryKept(e.into_parts().1.0.error),
     }
-    let ask_picks = row.ask_picks.take().and_then(|v| serde_json::from_value(v).ok());
     let reply = crate::inbox::verdict::Reply { text, ask_picks };
     let (command_id, dispatch) =
         crate::inbox::verdict::dispatch(state, &row.session_id, row.held(), reply).await;
@@ -247,6 +245,24 @@ pub async fn deliver<S: SessionsContext>(state: &S, mut row: ClaimedRow) -> Outc
         }
         Err(err) => Outcome::RetryKept(err.to_string()),
     }
+}
+
+/// The cache is judged now, at delivery: by the time a message scheduled
+/// hours ago lands, the session it was typed into has usually gone cold.
+async fn follow_up<S: SessionsContext>(
+    state: &S,
+    row: &ClaimedRow,
+    text: &str,
+    ask_picks: Option<&[Vec<usize>]>,
+    key: &str,
+) -> Result<Option<crate::auto_followup::Followed>, AppError> {
+    let msg = crate::auto_followup::cold::Message { text, ask_picks, key: Some(key) };
+    let cold = crate::auto_followup::cold::route(state, None, row.user_id, &row.session_id, msg);
+    if let Some(followed) = cold.await? {
+        return Ok(Some(followed));
+    }
+    let followup = if ask_picks.is_some() { SendFollowup::Never } else { SendFollowup::Auto };
+    crate::auto_followup::route(state, None, &row.session_id, followup, text, Some(key)).await
 }
 
 async fn record_turn(pool: &sqlx::PgPool, row: &ClaimedRow) -> sqlx::Result<()> {

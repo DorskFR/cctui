@@ -323,25 +323,49 @@ pub async fn route<S: SessionsContext>(
     if !fires(followup, text, measured.context_tokens, measured.at) {
         return Ok(None);
     }
-    let ctx = if let Some(ctx) = caller {
-        ctx.clone()
-    } else {
-        let Some(owner) = measured.owner else { return Ok(None) };
-        let Some(ctx) = crate::inbox::queued::acting_as(state.pool(), owner).await? else {
-            return Ok(None);
-        };
-        ctx
-    };
+    let Some(ctx) = acting_ctx(state, caller, measured.owner).await? else { return Ok(None) };
     let req = FollowupRequest {
         instruction: text.to_owned(),
         reason: FollowupReason::Auto,
         archive_source: true,
         idempotency_key: key_for(message_key),
     };
-    let (code, res) = match crate::followup_op::start(state, &ctx, session_id, &req).await {
+    let followed = start(state, &ctx, session_id, &req).await?;
+    if followed.is_some() {
+        tracing::info!(
+            %session_id,
+            context = measured.context_tokens,
+            at = measured.at,
+            "auto follow-up"
+        );
+    }
+    Ok(followed)
+}
+
+/// The caller, else the server acting as `owner`.
+pub(crate) async fn acting_ctx<S: SessionsContext>(
+    state: &S,
+    caller: Option<&AuthContext>,
+    owner: Option<Uuid>,
+) -> Result<Option<AuthContext>, AppError> {
+    if let Some(ctx) = caller {
+        return Ok(Some(ctx.clone()));
+    }
+    let Some(owner) = owner else { return Ok(None) };
+    Ok(crate::inbox::queued::acting_as(state.pool(), owner).await?)
+}
+
+/// `None` when the follow-up could not start, so the caller sends in place.
+pub(crate) async fn start<S: SessionsContext>(
+    state: &S,
+    ctx: &AuthContext,
+    session_id: &str,
+    req: &FollowupRequest,
+) -> Result<Option<Followed>, AppError> {
+    let (code, res) = match crate::followup_op::start(state, ctx, session_id, req).await {
         Ok(started) => started,
         Err(e) => {
-            tracing::warn!(%session_id, error = %e, "auto follow-up did not start, sending here");
+            tracing::warn!(%session_id, error = %e, "follow-up did not start, sending here");
             return Ok(None);
         }
     };
@@ -352,13 +376,7 @@ pub async fn route<S: SessionsContext>(
         return Ok(None);
     }
     let op = crate::followup_op::load(state.pool(), res.followup_id).await?;
-    tracing::info!(
-        %session_id,
-        followup = %res.followup_id,
-        context = measured.context_tokens,
-        at = measured.at,
-        "auto follow-up"
-    );
+    tracing::info!(%session_id, followup = %res.followup_id, reason = ?req.reason, "follow-up started");
     Ok(Some(Followed {
         followup_id: res.followup_id,
         command_id: op.map_or(res.followup_id, |op| op.command_id),
@@ -496,6 +514,9 @@ pub async fn put_override<S: SessionsContext>(
     }
     crate::routes::sessions::get_session(State(state), Path(session_id)).await
 }
+
+#[path = "auto_followup_cold.rs"]
+pub mod cold;
 
 #[cfg(test)]
 #[path = "auto_followup_tests.rs"]

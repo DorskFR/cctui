@@ -10,6 +10,7 @@ mod auto_archive {
 mod auto_followup {
     pub use cctui_server_sessions::auto_followup::*;
 
+    mod cold_tests;
     mod tests;
 }
 
