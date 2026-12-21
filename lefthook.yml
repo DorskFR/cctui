@@ -66,3 +66,5 @@ pre-push:
     # Mirror of the schema-drift workflow, against the vendored schema.
     schema-drift:
       run: bash scripts/ci-prepush.sh schema
+    migration-history:
+      run: bash scripts/check-migration-history.sh

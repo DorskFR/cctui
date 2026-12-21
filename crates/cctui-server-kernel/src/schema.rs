@@ -59,6 +59,108 @@ fn applied_as(migration: &Migration, checksum: &[u8], superseded: &[Superseded])
         || superseded.iter().any(|s| s.version == migration.version && s.checksum == hex(checksum))
 }
 
+/// A migration another released line of the stream numbered `recorded_as`,
+/// which this stream numbers `moved_to`.
+///
+/// Both numberings ran on real databases, so neither can be rewritten. The
+/// migrations this stream places in `recorded_as..moved_to` must commute with
+/// the moved one: [`realign`] applies them after it.
+#[derive(Debug, Clone, Copy)]
+pub struct Renumbered {
+    pub recorded_as: i64,
+    /// Hex sha256 of the moved migration's SQL, identical in both lines.
+    pub checksum: &'static str,
+    pub moved_to: i64,
+}
+
+/// Move a history that ends with the other line's [`Renumbered`] migration
+/// onto `migrations`, in one transaction.
+///
+/// Only a history whose known prefix matches and whose last row is exactly
+/// the entry's `recorded_as` and checksum is touched; any other mismatch is left
+/// for [`install_package_accepting`] to refuse.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "realign", package = %package))]
+pub async fn realign(
+    conn: &mut MigrationConnection,
+    package: &str,
+    migrations: &[Migration],
+    superseded: &[Superseded],
+    compat: &[(i64, Compat)],
+    renumbered: &[Renumbered],
+) -> Result<(), sqlx::Error> {
+    for entry in renumbered {
+        realign_one(conn, package, migrations, superseded, compat, *entry).await?;
+    }
+    Ok(())
+}
+
+async fn realign_one(
+    conn: &mut MigrationConnection,
+    package: &str,
+    migrations: &[Migration],
+    superseded: &[Superseded],
+    compat: &[(i64, Compat)],
+    entry: Renumbered,
+) -> Result<(), sqlx::Error> {
+    let span = usize::try_from(entry.recorded_as).ok().zip(usize::try_from(entry.moved_to).ok());
+    let Some((at, to)) = span.filter(|(at, to)| {
+        *at > 0
+            && at < to
+            && *to <= migrations.len()
+            && hex(&Sha256::digest(migrations[to - 1].sql.as_bytes())) == entry.checksum
+    }) else {
+        return Err(incompatible(format!(
+            "{package} renumbering of {} to {} does not match this release's migrations",
+            entry.recorded_as, entry.moved_to
+        )));
+    };
+    let rows: Vec<(i64, Vec<u8>)> = sqlx::query_as(
+        "SELECT version,checksum FROM _cctui_schema_migrations WHERE package=$1 ORDER BY version",
+    )
+    .bind(package)
+    .fetch_all(&mut **conn)
+    .await?;
+    let other_line = rows.len() == at
+        && rows.last().is_some_and(|(v, c)| *v == entry.recorded_as && hex(c) == entry.checksum)
+        && rows[..at - 1]
+            .iter()
+            .zip(migrations)
+            .all(|((v, c), m)| *v == m.version && applied_as(m, c, superseded));
+    if !other_line {
+        return Ok(());
+    }
+    let mut tx = conn.begin().await?;
+    sqlx::query(
+        "UPDATE _cctui_schema_migrations SET version=$3, breaking=$4 \
+         WHERE package=$1 AND version=$2",
+    )
+    .bind(package)
+    .bind(entry.recorded_as)
+    .bind(entry.moved_to)
+    .bind(compat_of(compat, entry.moved_to) == Compat::Breaking)
+    .execute(&mut *tx)
+    .await?;
+    for migration in &migrations[at - 1..to - 1] {
+        sqlx::raw_sql(migration.sql).execute(&mut *tx).await?;
+        record_compat(&mut tx, package, *migration, false, compat_of(compat, migration.version))
+            .await?;
+    }
+    tx.commit().await?;
+    let skipped: Vec<i64> = migrations[at - 1..to - 1].iter().map(|m| m.version).collect();
+    tracing::warn!(
+        package,
+        from = entry.recorded_as,
+        to = entry.moved_to,
+        ?skipped,
+        "realigned {package} migration {} to {} and applied {skipped:?}: this database ran a \
+         release that numbered it {}",
+        entry.recorded_as,
+        entry.moved_to,
+        entry.recorded_as
+    );
+    Ok(())
+}
+
 const LOCK_KEY: i64 = 0x6363_7475_695f_6d67;
 pub const TRACKING: &str = "\
     CREATE TABLE _cctui_schema_lineage ( \

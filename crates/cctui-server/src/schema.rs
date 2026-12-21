@@ -7,7 +7,7 @@
 use cctui_server_search::schema::{SEARCH, SEARCH_COMPAT, SEARCH_PACKAGE};
 use std::sync::LazyLock;
 
-use cctui_server_kernel::schema::{Compat, Migration, MigrationConnection, Origin};
+use cctui_server_kernel::schema::{Compat, Migration, MigrationConnection, Origin, Renumbered};
 use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
 
@@ -83,6 +83,15 @@ pub const COMPAT: &[(i64, Compat)] = &[
     (40, Compat::Additive),
     (54, Compat::Breaking),
 ];
+
+/// Another released line numbered `drop_redteam_runs` 53. Migration 53 here
+/// only adds a column to `notification_deliveries`, which the drop never
+/// touches, so the two commute.
+pub const RENUMBERED: &[Renumbered] = &[Renumbered {
+    recorded_as: 53,
+    checksum: "b6fe10b71a394aee091b366d570aa5fc45ec6e1a6d76dbb936c4e683839075b1",
+    moved_to: 54,
+}];
 
 pub const MIGRATIONS: &[Migration] = &[
     Migration { version: 1, name: "workspace", sql: BOOTSTRAP },
@@ -360,6 +369,15 @@ pub async fn provision(conn: &mut MigrationConnection, search: bool) -> Result<(
             .await?;
         cctui_server_kernel::schema::adopt(conn, "workspace", migrations[1]).await?;
     }
+    cctui_server_kernel::schema::realign(
+        conn,
+        "workspace",
+        &migrations,
+        SUPERSEDED,
+        COMPAT,
+        RENUMBERED,
+    )
+    .await?;
     cctui_server_kernel::schema::install_package_accepting(
         conn,
         "workspace",
