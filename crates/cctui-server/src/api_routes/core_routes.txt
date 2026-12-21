@@ -89,6 +89,7 @@ GET /sessions/dispatchers
 GET /sessions/{id}
 PATCH /sessions/{id}
 POST /sessions/{id}/archive
+PUT /sessions/{id}/auto-archive
 GET /sessions/{id}/bindings
 GET /sessions/{id}/blobs/{hash}
 GET /sessions/{id}/brief
@@ -127,6 +128,7 @@ GET /users/{id}/acls
 PATCH /users/{id}/acls
 GET /users/{id}/keys
 POST /users/{id}/keys
+POST /users/{id}/keys/revoke
 DELETE /users/{id}/keys/{kid}
 PATCH /users/{id}/keys/{kid}/acls
 POST /users/{id}/tokens
