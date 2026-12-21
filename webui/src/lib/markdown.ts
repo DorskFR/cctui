@@ -279,8 +279,8 @@ function unredactedHtml(raw: string): string {
     );
   }
   return (
-    `<div class="md-pre-wrap md-unredacted" data-unredacted="text">${button}${marker}` +
-    `<pre class="md-pre"><code>${escapeHtml(text)}</code></pre></div>`
+    `<span class="md-pre-wrap md-unredacted-inline" data-unredacted="text">${marker}` +
+    `<code class="md-code">${escapeHtml(text)}</code>${button}</span>`
   );
 }
 

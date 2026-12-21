@@ -67,7 +67,26 @@
 	background: var(--bg-elevated-2);
 	min-width: 0;
 }
-.bubble .md-unredacted .md-pre,
+/* Inline, so a value inside a sentence keeps the sentence whole. */
+.bubble .md-unredacted-inline {
+	display: inline;
+	white-space: normal;
+}
+.bubble .md-unredacted-inline .md-unredacted-mark {
+	margin-right: 2px;
+}
+.bubble .md-unredacted-inline .md-code {
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+}
+.bubble .md-unredacted-inline .md-copy {
+	position: static;
+	display: inline-flex;
+	vertical-align: middle;
+	margin-left: 2px;
+	padding: 1px 4px;
+	opacity: 1;
+}
 .bubble .md-unredacted-full {
 	flex-basis: 100%;
 	margin: 0;

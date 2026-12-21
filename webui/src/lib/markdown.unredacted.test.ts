@@ -49,6 +49,23 @@ describe('<unredacted> spans', () => {
 		expect(el.textContent).not.toMatch(/unredacted>/i);
 	});
 
+	it('renders a non-URL value inline, inside its sentence', () => {
+		const el = mountHtml(renderMarkdown('Your code is <unredacted>4821-XQ</unredacted> and it expires soon.'));
+		const span = el.querySelector('[data-unredacted="text"]') as HTMLElement;
+		expect(span.tagName).toBe('SPAN');
+		expect(span.parentElement).toBe(el);
+		expect(span.querySelector('div, figure, pre, p, br')).toBeNull();
+		expect(span.querySelector('code')?.textContent).toBe('4821-XQ');
+		expect(span.querySelector('button.md-copy')).not.toBeNull();
+		expect(el.querySelector('div, figure, pre, br')).toBeNull();
+		expect(el.textContent?.replace(/\s+/g, ' ')).toMatch(/^Your code is .*4821-XQ and it expires soon\.$/);
+	});
+
+	it('keeps the URL card a block', () => {
+		const card = mountHtml(renderMarkdown(`<unredacted>${URL_SPAN}</unredacted>`)).querySelector('[data-unredacted="url"]');
+		expect(card?.tagName).toBe('DIV');
+	});
+
 	it('matches the tags case-insensitively', () => {
 		const el = mountHtml(renderMarkdown(`<UNREDACTED>${URL_SPAN}</Unredacted>`));
 		expect(el.querySelectorAll('[data-unredacted="url"]').length).toBe(1);
