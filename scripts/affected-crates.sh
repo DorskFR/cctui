@@ -6,6 +6,8 @@
 #          --workspace` build: a -p selection unifies dependency features
 #          differently and rebuilds the dependencies.
 #   CCTUI_CARGO_METADATA  `cargo metadata --no-deps` JSON to use instead of cargo
+#   CCTUI_TEST_JOBS       test binaries run at once (default 1); each one's
+#                         output is printed whole when it ends
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -40,8 +42,11 @@ if [ "${1:-}" = test ]; then
     echo "affected-crates: no package to test" >&2
     exit 0
   fi
+  jobs="${CCTUI_TEST_JOBS:-1}"
+  everything=""
   if [ "$(printf '%s\n' "${wanted[@]}" | sort -u)" = "$(printf '%s\n' "${members[@]}")" ]; then
-    exec cargo test --workspace ${cargo_args[@]+"${cargo_args[@]}"} -- "$@"
+    everything=1
+    [ "$jobs" -gt 1 ] || exec cargo test --workspace ${cargo_args[@]+"${cargo_args[@]}"} -- "$@"
   fi
 
   manifests="$(jq -r --arg names "${wanted[*]}" \
@@ -54,14 +59,58 @@ if [ "${1:-}" = test ]; then
       | "\(.manifest_path)\t\(.executable)"')"
 
   failed=()
-  while IFS=$'\t' read -r manifest exe; do
-    [ -n "$exe" ] || continue
-    dir="$(dirname "$manifest")"
-    echo "     Running ${exe#"$PWD/"} (${dir#"$PWD/"})"
-    if ! (cd "$dir" && CARGO_MANIFEST_DIR="$dir" "$exe" "$@"); then
-      failed+=("$exe")
+  if [ "$jobs" -le 1 ]; then
+    while IFS=$'\t' read -r manifest exe; do
+      [ -n "$exe" ] || continue
+      dir="$(dirname "$manifest")"
+      echo "     Running ${exe#"$PWD/"} (${dir#"$PWD/"})"
+      if ! (cd "$dir" && CARGO_MANIFEST_DIR="$dir" "$exe" "$@"); then
+        failed+=("$exe")
+      fi
+    done <<<"$exes"
+  else
+    logs="$(mktemp -d)"
+    trap 'rm -rf "$logs"' EXIT
+    declare -A label=() started=() logof=()
+    running=0 n=0
+    reap() {
+      local pid rc=0
+      wait -n -p pid || rc=$?
+      echo "     Running ${label[$pid]} ($((SECONDS - started[$pid]))s)"
+      cat "${logof[$pid]}"
+      [ "$rc" -eq 0 ] || failed+=("${label[$pid]}")
+      running=$((running - 1))
+    }
+    # Keeps the doc tests the sequential `cargo test --workspace` path runs.
+    doc=""
+    if [ -n "$everything" ] && ! printf '%s\n' ${cargo_args[@]+"${cargo_args[@]}"} | grep -qxE -- '--(lib|bins?|tests?|examples?|benches|bench|all-targets)'; then
+      doc=1
     fi
-  done <<<"$exes"
+    # Largest first: the biggest binary sets the wall time.
+    queue="$(while IFS=$'\t' read -r manifest exe; do
+      [ -n "$exe" ] || continue
+      printf '%s\t%s\t%s\n' "$(wc -c <"$exe")" "$(dirname "$manifest")" "$exe"
+    done <<<"$exes" | sort -t$'\t' -k1,1nr)"
+    if [ -n "$doc" ]; then
+      queue="$(printf '0\t%s\t--doc\n%s' "$PWD" "$queue")"
+    fi
+    while IFS=$'\t' read -r _ dir exe; do
+      [ -n "$exe" ] || continue
+      [ "$running" -lt "$jobs" ] || reap
+      n=$((n + 1))
+      if [ "$exe" = --doc ]; then
+        cargo test --workspace ${cargo_args[@]+"${cargo_args[@]}"} --doc -- "$@" >"$logs/$n" 2>&1 &
+        label[$!]="doc tests (workspace)"
+      else
+        (cd "$dir" && CARGO_MANIFEST_DIR="$dir" "$exe" "$@") >"$logs/$n" 2>&1 &
+        label[$!]="${exe#"$PWD/"} (${dir#"$PWD/"})"
+      fi
+      logof[$!]="$logs/$n"
+      started[$!]=$SECONDS
+      running=$((running + 1))
+    done <<<"$queue"
+    while [ "$running" -gt 0 ]; do reap; done
+  fi
   if [ "${#failed[@]}" -gt 0 ]; then
     printf 'affected-crates: failed: %s\n' "${failed[@]}" >&2
     exit 101
