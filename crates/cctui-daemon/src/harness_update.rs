@@ -253,12 +253,27 @@ pub struct Runner {
     codex_bin: String,
     codex_busy: BusyProbe,
     codex_gate: VersionGate,
+    path_drift_noted: Option<(String, String)>,
 }
 
 impl Runner {
     #[must_use]
     pub fn new(claude_bin: String, codex_bin: String, codex_busy: BusyProbe) -> Self {
-        Self { claude_bin, codex_bin, codex_busy, codex_gate: VersionGate::default() }
+        Self {
+            claude_bin,
+            codex_bin,
+            codex_busy,
+            codex_gate: VersionGate::default(),
+            path_drift_noted: None,
+        }
+    }
+
+    /// Follow the codex adapter's configured `codex_bin`.
+    pub fn set_codex_bin(&mut self, bin: String) {
+        if bin != self.codex_bin {
+            self.codex_bin = bin;
+            self.codex_gate.check_now();
+        }
     }
 
     fn bin(&self, harness: &str) -> Option<&str> {
@@ -294,6 +309,9 @@ impl Runner {
             }
             with_state(|s| s.last_run.insert(harness.clone(), Utc::now()));
             self.update(harness).await;
+            if harness == HARNESS_CODEX {
+                self.codex_gate.check_now();
+            }
         }
         if policy.covers(HARNESS_CODEX) {
             self.cycle_codex().await;
@@ -371,9 +389,15 @@ impl Runner {
         }
     }
 
+    /// Checked every [`gate::CHECK_MIN_INTERVAL`], not every tick: each
+    /// restart drops the shared app-server connection.
     async fn cycle_codex(&mut self) {
+        if !self.codex_gate.due(std::time::Instant::now()) {
+            return;
+        }
         let versions = codex_gate::probe_versions(&self.codex_bin).await;
-        if versions.cli.is_none() || versions.cli == versions.app_server {
+        self.note_path_drift(&versions);
+        if versions.target().is_none() || versions.target() == versions.app_server.as_deref() {
             return;
         }
         let busy = (self.codex_busy)().await;
@@ -393,14 +417,58 @@ impl Runner {
             Decision::Cycle { running, local, escalated } => {
                 tracing::info!(%running, %local, escalated, "cycling idle codex app-server onto the new CLI");
                 let outcome = match codex_gate::restart(&self.codex_bin).await {
-                    Ok(()) => format!("updated {running}→{local}"),
+                    Ok(()) => {
+                        let after = codex_gate::probe_versions(&self.codex_bin).await;
+                        record_codex_versions(&after);
+                        restart_outcome(&running, &local, after.app_server.as_deref())
+                    }
                     Err(err) => format!("failed: {err}"),
                 };
                 record(HARNESS_CODEX, outcome);
-                self.refresh_versions(HARNESS_CODEX).await;
             }
         }
     }
+
+    /// Recorded once per pair: the PATH `codex` is not what the app-server
+    /// restarts onto, so the versions the report shows may never converge.
+    fn note_path_drift(&mut self, versions: &codex_gate::DaemonVersions) {
+        let Some((cli, managed)) = versions.path_drift() else {
+            self.path_drift_noted = None;
+            return;
+        };
+        let pair = (cli.to_owned(), managed.to_owned());
+        if self.path_drift_noted.as_ref() == Some(&pair) {
+            return;
+        }
+        record(HARNESS_CODEX, format!("PATH codex {cli} differs from managed {managed}"));
+        self.path_drift_noted = Some(pair);
+    }
+}
+
+fn record_codex_versions(v: &codex_gate::DaemonVersions) {
+    if v.cli.is_some() {
+        record_version(
+            HARNESS_CODEX,
+            HarnessVersion { cli: v.cli.clone(), daemon: v.app_server.clone() },
+        );
+    }
+}
+
+#[must_use]
+fn restart_outcome(running: &str, local: &str, after: Option<&str>) -> String {
+    if after == Some(local) {
+        format!("updated {running}→{local}")
+    } else {
+        format!(
+            "failed: restart left the app-server at {}, not {local}",
+            after.unwrap_or("unknown")
+        )
+    }
+}
+
+/// The codex adapter's configured binary, once a reconcile has named it.
+fn configured_codex_bin() -> Option<String> {
+    crate::adapter_probe::report().remove(HARNESS_CODEX).map(|b| b.bin)
 }
 
 async fn run(bin: &str, args: &[&str], timeout: Duration) -> anyhow::Result<std::process::Output> {
@@ -434,6 +502,9 @@ pub fn spawn_loop(shutdown: CancellationToken) {
                 () = shutdown.cancelled() => return,
                 _ = tick.tick() => {}
                 _ = policy_rx.changed() => {}
+            }
+            if let Some(bin) = configured_codex_bin() {
+                runner.set_codex_bin(bin);
             }
             let now = std::time::Instant::now();
             if !in_worker_pod()
@@ -628,6 +699,7 @@ esac
         );
 
         busy_flag.store(false, Ordering::SeqCst);
+        runner.codex_gate.check_now();
         runner.tick(&policy).await;
         assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1, "idle: one restart");
         let r = report();
@@ -645,6 +717,95 @@ esac
             1,
             "not due, in sync: nothing"
         );
+    }
+
+    /// A restart that brings back the same app-server: one restart, however
+    /// often the gate comes due.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "spawns fake harness shims"]
+    async fn a_restart_that_changes_nothing_is_not_repeated() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().display();
+        let bin = dir.path().join("codex");
+        std::fs::write(
+            &bin,
+            format!(
+                r#"#!/bin/sh
+case "$*" in
+  "app-server daemon version") echo '{{"managedCodexVersion":"0.155.0","cliVersion":"0.155.0","appServerVersion":"0.153.4"}}' ;;
+  "app-server daemon restart") echo restart >> {d}/log ;;
+  *) exit 2 ;;
+esac
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let idle: BusyProbe = Arc::new(|| Box::pin(async { Some(false) }));
+        let mut runner =
+            Runner::new("claude-not-installed".into(), bin.display().to_string(), idle);
+        for _ in 0..3 {
+            runner.codex_gate.check_now();
+            runner.cycle_codex().await;
+        }
+        let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
+        assert_eq!(log.lines().count(), 1);
+        assert_eq!(
+            report().outcomes.iter().find(|o| o.harness == HARNESS_CODEX).unwrap().outcome,
+            "failed: restart left the app-server at 0.153.4, not 0.155.0"
+        );
+    }
+
+    #[test]
+    fn a_restart_is_an_update_only_when_the_app_server_reached_the_target() {
+        assert_eq!(
+            restart_outcome("0.153.4", "0.155.0", Some("0.155.0")),
+            "updated 0.153.4→0.155.0"
+        );
+        assert_eq!(
+            restart_outcome("0.153.4", "0.155.0", Some("0.153.4")),
+            "failed: restart left the app-server at 0.153.4, not 0.155.0"
+        );
+        assert_eq!(
+            restart_outcome("0.153.4", "0.155.0", None),
+            "failed: restart left the app-server at unknown, not 0.155.0"
+        );
+    }
+
+    #[test]
+    fn path_drift_is_recorded_once_per_pair() {
+        let busy: BusyProbe = Arc::new(|| Box::pin(async { None }));
+        let mut runner = Runner::new("claude".to_owned(), "codex".to_owned(), busy);
+        let drift = |cli: &str| codex_gate::DaemonVersions {
+            cli: Some(cli.to_owned()),
+            app_server: Some("0.177.4".to_owned()),
+            managed: Some("0.177.4".to_owned()),
+        };
+        let outcome = || {
+            report().outcomes.into_iter().find(|o| o.harness == HARNESS_CODEX).map(|o| o.outcome)
+        };
+        runner.note_path_drift(&drift("0.177.3"));
+        assert_eq!(outcome().as_deref(), Some("PATH codex 0.177.3 differs from managed 0.177.4"));
+        record(HARNESS_CODEX, "up to date".to_owned());
+        runner.note_path_drift(&drift("0.177.3"));
+        assert_eq!(outcome().as_deref(), Some("up to date"), "the same pair is not re-recorded");
+        runner.note_path_drift(&drift("0.177.2"));
+        assert_eq!(outcome().as_deref(), Some("PATH codex 0.177.2 differs from managed 0.177.4"));
+    }
+
+    #[test]
+    fn a_new_codex_bin_is_checked_at_once() {
+        let busy: BusyProbe = Arc::new(|| Box::pin(async { None }));
+        let mut runner = Runner::new("claude".to_owned(), "codex".to_owned(), busy);
+        let t0 = std::time::Instant::now();
+        assert!(runner.codex_gate.due(t0));
+        runner.set_codex_bin("codex".to_owned());
+        assert!(!runner.codex_gate.due(t0), "the same bin keeps the interval");
+        runner.set_codex_bin("/opt/codex/bin/codex".to_owned());
+        assert_eq!(runner.bin(HARNESS_CODEX), Some("/opt/codex/bin/codex"));
+        assert!(runner.codex_gate.due(t0));
     }
 
     #[test]
