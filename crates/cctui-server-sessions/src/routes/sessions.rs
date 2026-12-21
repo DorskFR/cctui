@@ -4444,6 +4444,7 @@ pub async fn resume_session<S: SessionsContext>(
     // revived worker keeps routing through the gateway instead of hitting the
     // default upstream with no credential and 401ing.
     let env = state.resume_env_for_session(&session_id).await;
+    regrant_spawn_capability(&state, &session_id).await;
 
     crate::bus::dispatch(
         &state,
@@ -4469,6 +4470,14 @@ pub async fn resume_session<S: SessionsContext>(
             .detail(serde_json::json!({ "origin": "manual" })),
     );
     Ok(StatusCode::ACCEPTED)
+}
+
+/// Make sure a revived session holds a spawn capability before it relaunches, so
+/// the `CctuiAgent` it is shown is one every replica lets it use.
+async fn regrant_spawn_capability<S: SessionsContext>(state: &S, session_id: &str) {
+    if state.spawn_capability_for(session_id).await.is_none() {
+        tracing::warn!(%session_id, "no spawn capability could be granted on revival");
+    }
 }
 
 /// `POST /api/v1/sessions/{id}/set-model` — change the model and/or reasoning
@@ -5112,6 +5121,7 @@ async fn unarchive_one<S: SessionsContext>(
                 .execute(state.pool())
                 .await?;
         }
+        regrant_spawn_capability(state, session_id).await;
         tracing::info!(
             session_id = %session_id,
             undone,

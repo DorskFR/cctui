@@ -47,7 +47,8 @@ pub struct CoreState {
     /// path writes only on the transition.
     pub account_reauth: Arc<DashMap<Uuid, ()>>,
     pub machine_event_inserts: Arc<DashMap<Uuid, u64>>,
-    /// Read-through cache over `session_spawn_capabilities`.
+    /// Never consulted for authorization: each replica holds its own copy, so
+    /// capability lookups read `session_spawn_capabilities` instead.
     pub spawn_capabilities: Arc<DashMap<String, cctui_proto::api::SpawnCapability>>,
     /// Read on the gateway hot path only while non-empty.
     pub session_usd_budgets: Arc<DashMap<String, f64>>,
@@ -56,9 +57,6 @@ pub struct CoreState {
     pub mark_ack_daemons: Arc<DashMap<Uuid, ()>>,
     /// Machines advertising targeted authentication recovery in their current connection.
     pub auth_recovery_daemons: Arc<DashMap<Uuid, ()>>,
-    /// Rolling RPM/TPM windows, keyed by provider row id.
-    pub gateway_rate_windows:
-        Arc<DashMap<Uuid, cctui_server_accounts::gateway::ratelimit::RateWindow>>,
 }
 impl CoreState {
     #[must_use]
@@ -90,7 +88,6 @@ impl CoreState {
             session_usd_budgets: Arc::new(DashMap::new()),
             mark_ack_daemons: Arc::new(DashMap::new()),
             auth_recovery_daemons: Arc::new(DashMap::new()),
-            gateway_rate_windows: Arc::new(DashMap::new()),
         }
     }
 }
