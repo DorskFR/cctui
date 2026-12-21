@@ -130,7 +130,7 @@ for (const width of [390, 1280]) {
 			await expect(bar).toBeVisible();
 			await expect(composer).toBeVisible();
 			expect(await voice.boundingBox()).toEqual(spot);
-			await expect(voice).toHaveAttribute('aria-label', 'Switch to dictation');
+			await expect(voice).toHaveAttribute('aria-label', 'Dictate instead');
 			expect(await bar.getByRole('button', { name: 'Leave voice mode' }).boundingBox()).toEqual(quit);
 			await expect(bar.locator('.wave')).toBeVisible();
 			await expect(end).toHaveText('Mute');
@@ -141,7 +141,7 @@ for (const width of [390, 1280]) {
 			await shot(page, `${width}-live`);
 			await end.click();
 			await expect(end).toHaveText('Unmute');
-			await expect(end).toHaveAttribute('aria-pressed', 'true');
+			await expect(end).toHaveAttribute('aria-label', 'Unmute microphone');
 			await shot(page, `${width}-live-muted`);
 
 			await voice.click();

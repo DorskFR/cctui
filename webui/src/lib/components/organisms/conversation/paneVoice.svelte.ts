@@ -24,7 +24,8 @@ export class PaneVoice {
 		this.#id = id;
 		this.live = new LiveVoice({
 			connect: (url) => new WebSocket(url),
-			vad: (cb) => import('#lib/voice/vad.ts').then((mod) => mod.createVad(cb, settings.voice.micId)),
+			vad: (cb, opts) =>
+				import('#lib/voice/vad.ts').then((mod) => mod.createVad(cb, opts, settings.voice.micId)),
 			player: new SpeechPlayer({
 				mime: () => ttsMime(this.#config.data?.tts_format ?? 'opus'),
 				speed: () => settings.voice.speed,

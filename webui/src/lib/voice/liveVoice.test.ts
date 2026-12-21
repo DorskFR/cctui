@@ -661,17 +661,17 @@ describe('LiveVoice', () => {
 		h.cb?.onFrame(new Float32Array(30).fill(0.2), 0.9);
 		h.cb?.onFrame(new Float32Array(30).fill(0.2), 0.9);
 		h.voice.sendNow();
-		expect(kinds(sock.sent.slice(before))).toEqual([120]);
+		expect(kinds(sock.sent.slice(before))).toEqual([120, 'send_now']);
 		expect(h.voice.hearing).toBe(false);
 
 		h.cb?.onFrame(new Float32Array(30).fill(0.2), 0.9);
 		h.cb?.onSpeechEnd();
-		expect(sock.sent.length).toBe(before + 1);
+		expect(sock.sent.length).toBe(before + 2);
 		sock.frame({ type: 'transcript', text: 'hello there' });
 		expect(h.voice.status).toBe('thinking');
 
 		speak(h, [0.1, 0.1]);
-		const next = sock.sent.slice(before + 1);
+		const next = sock.sent.slice(before + 2);
 		expect(next).toHaveLength(1);
 		expect(next[0]).toBeInstanceOf(ArrayBuffer);
 	});
@@ -720,6 +720,27 @@ describe('LiveVoice', () => {
 		sock.frame({ type: 'speak_end', line_id: '1-1' });
 		expect(audios.at(-1)?.src).toBe('blob:4');
 		expect(audios.at(-1)?.playbackRate).toBe(1.5);
+	});
+
+	it('opens the microphone with the end-of-turn pause from the settings', async () => {
+		const sockets: FakeSocket[] = [];
+		const vad = vi.fn(async () => ({ start: vi.fn(), pause: vi.fn(), destroy: vi.fn() }));
+		const voice = new LiveVoice({
+			connect: (url) => {
+				const s = new FakeSocket(url);
+				sockets.push(s);
+				return s;
+			},
+			vad,
+			player: { unlock: async () => {}, stop: vi.fn(), onIdleChange: () => () => {} } as unknown as SpeechPlayer,
+			wakeLock: async () => () => {},
+			prefs: () => ({ ...DEFAULT_VOICE, endOfTurnMs: 3000 })
+		});
+		await voice.start('sess');
+		sockets[0].open();
+		for (let i = 0; i < 4; i++) await Promise.resolve();
+		expect(vad).toHaveBeenCalledWith(expect.anything(), { endOfTurnMs: 3000 });
+		voice.stop();
 	});
 
 	it('releases a wake lock granted after the loop already stopped', async () => {

@@ -536,6 +536,8 @@ export interface VoiceSettings {
   bargeIn: boolean;
   /** How long after the user stops talking a held live reply starts. */
   replyDelayMs: number;
+  /** Silence that ends a live voice utterance; one of `END_OF_TURN_MS`. */
+  endOfTurnMs: number;
   spokenStyle: VoiceSpokenStyle;
   /** The first tap on a line's play control reads a summary instead of the full text. */
   summarizeLong: boolean;
@@ -549,16 +551,19 @@ export const DEFAULT_VOICE: VoiceSettings = {
   autoSend: false,
   bargeIn: false,
   replyDelayMs: 1000,
+  endOfTurnMs: 2000,
   spokenStyle: "brief",
   summarizeLong: true,
 };
 
 export const MAX_REPLY_DELAY_MS = 5000;
+export const END_OF_TURN_MS: readonly number[] = [1500, 2000, 3000, 4000];
 
 export function mergeVoice(v: Partial<VoiceSettings> | undefined): VoiceSettings {
   const raw = v ?? {};
   const speed = Number(raw.speed);
   const replyDelayMs = Number(raw.replyDelayMs);
+  const endOfTurnMs = Number(raw.endOfTurnMs);
   const id = (v: unknown) => typeof v === "string" ? v.trim() : "";
   const voice = id(raw.voice);
   const micId = id(raw.micId);
@@ -580,6 +585,7 @@ export function mergeVoice(v: Partial<VoiceSettings> | undefined): VoiceSettings
       Number.isInteger(replyDelayMs) && replyDelayMs >= 0 && replyDelayMs <= MAX_REPLY_DELAY_MS
         ? replyDelayMs
         : DEFAULT_VOICE.replyDelayMs,
+    endOfTurnMs: END_OF_TURN_MS.includes(endOfTurnMs) ? endOfTurnMs : DEFAULT_VOICE.endOfTurnMs,
     spokenStyle:
       raw.spokenStyle === "normal" || raw.spokenStyle === "verbose"
         ? raw.spokenStyle

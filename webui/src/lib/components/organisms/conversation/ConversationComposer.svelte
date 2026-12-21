@@ -614,7 +614,7 @@
 						{#if live && voiceLive}
 							<Button
 								size="sm"
-								pressed={live.muted}
+								aria-label={live.muted ? m.voice_live_unmute() : m.voice_live_mute()}
 								title={live.muted ? m.voice_live_unmute() : m.voice_live_mute()}
 								onclick={() => live.toggleMute()}
 							>

@@ -27,7 +27,7 @@
 			{#if live?.active}
 				<LiveVoiceBar voice={live} onstop={() => onstop?.()} />
 			{:else}
-				<DictationBar {dictation} confirm={false} />
+				<DictationBar {dictation} confirm={false} showMode />
 			{/if}
 		</div>
 	</div>

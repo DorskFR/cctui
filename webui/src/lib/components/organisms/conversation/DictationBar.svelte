@@ -2,15 +2,19 @@
 	import { IconButton, Spinner } from '@dorsk/tsumikit';
 	import type { DictationSession } from '#lib/voice/dictationSession.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
+	import VoiceModeTag from './VoiceModeTag.svelte';
 	import VoiceWave from './VoiceWave.svelte';
 
 	let {
 		dictation,
-		confirm = true
+		confirm = true,
+		showMode = false
 	}: {
 		dictation: DictationSession;
 		/** False where the host ends the recording from its own Send. */
 		confirm?: boolean;
+		/** Name the mode where the host also offers voice mode. */
+		showMode?: boolean;
 	} = $props();
 
 	const transcribing = $derived(dictation.phase === 'transcribing');
@@ -33,6 +37,9 @@
 		title={m.voice_dictate_discard()}
 		onclick={() => dictation.cancel()}
 	/>
+	{#if showMode}
+		<VoiceModeTag mode="dictation" />
+	{/if}
 	{#if transcribing}
 		<span class="busy">
 			<Spinner size={16} label="" />
@@ -69,6 +76,7 @@
 		gap: var(--sp-2);
 		min-width: 0;
 		flex: 1;
+		container: voice-bar / inline-size;
 	}
 	.timer {
 		font-variant-numeric: tabular-nums;
