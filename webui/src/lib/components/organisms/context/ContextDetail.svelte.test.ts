@@ -85,7 +85,11 @@ describe('ContextDetail header', () => {
 
 	it('shows a titled item by slug and title', () => {
 		render(item({}));
-		expect(count(headerTexts(), 'deploy-notes')).toBe(1);
-		expect(document.querySelector<HTMLInputElement>('[data-detail-title]')?.value).toBe('Deploy notes');
+		const head = document.querySelector('[data-detail] .dh');
+		expect(head?.querySelector('h2')?.textContent).toBe('deploy-notes');
+		const title = head?.querySelector<HTMLInputElement>('input[aria-label="Title"]');
+		expect(title?.value).toBe('Deploy notes');
+		expect(title?.placeholder).toBe('Title (optional: the slug stands in)');
+		expect(count([head?.textContent ?? '', title?.value ?? '', title?.placeholder ?? ''], 'deploy-notes')).toBe(1);
 	});
 });

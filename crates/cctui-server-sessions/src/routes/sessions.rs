@@ -7004,6 +7004,36 @@ mod tests {
         drop_owner(&pool, uid).await;
     }
 
+    #[tokio::test]
+    async fn a_listed_archived_row_carries_its_archive_time() {
+        let Some((pool, uid)) = search_owner("list_item_archived_at").await else {
+            return;
+        };
+        let own = add_machine(&pool, uid, "persistent").await;
+        let sid = format!("zq{}-archived", uuid::Uuid::new_v4().simple());
+        add_session(&pool, uid, "/w", Seed::on(&sid, own, 60)).await;
+        let archived_at: DateTime<Utc> = sqlx::query_scalar(
+            "UPDATE sessions SET status = 'archived', archived_at = now() - interval '7 minutes' \
+             WHERE id = $1 RETURNING archived_at",
+        )
+        .bind(&sid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        let sql = format!("{} WHERE s.id = $1", super::DB_SESSION_SELECT);
+        let row = sqlx::query_as::<_, super::DbSession>(sqlx::AssertSqlSafe(sql))
+            .bind(&sid)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let item = super::db_list_item(row);
+        assert_eq!(item.status, cctui_proto::models::SessionStatus::Archived);
+        assert_eq!(item.archived_at, Some(archived_at));
+
+        drop_owner(&pool, uid).await;
+    }
+
     #[derive(Clone, Copy)]
     struct SearchPageOpts {
         limit: i64,

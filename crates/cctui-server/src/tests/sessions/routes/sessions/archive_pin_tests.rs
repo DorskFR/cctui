@@ -209,3 +209,32 @@ async fn unarchiving_a_torn_down_session_reads_stopped() {
     assert_eq!(archived_by, None);
     assert_eq!(agent_state.as_deref(), Some("stopped"), "no process is left to be working");
 }
+
+#[tokio::test]
+async fn the_session_list_returns_an_archived_sessions_archive_time() {
+    let Some(f) = Fixture::new("list_returns_archived_at").await else {
+        return;
+    };
+    let sid = f.session("active").await;
+    assert_eq!(f.archive(&sid, true).await, ArchiveOutcome::Archived);
+    let archived_at: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("SELECT archived_at FROM sessions WHERE id = $1")
+            .bind(&sid)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+
+    let response = super::list_sessions(
+        State(f.state.clone()),
+        Extension(f.ctx()),
+        None,
+        axum::extract::Query(super::ListParams { include_archived: true }),
+        axum::http::HeaderMap::new(),
+    )
+    .await
+    .unwrap();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let list: cctui_proto::api::SessionListResponse = serde_json::from_slice(&body).unwrap();
+    let item = list.sessions.iter().find(|s| s.id == sid).expect("the archived session is listed");
+    assert_eq!(item.archived_at, Some(archived_at));
+}
