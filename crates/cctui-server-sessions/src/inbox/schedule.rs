@@ -33,6 +33,10 @@ struct Due {
     next_fire_at: DateTime<Utc>,
 }
 
+/// An event due this long without being taken is stuck, not a run: past it the
+/// schedule fires again. One waiting out a retry or a claim lease still counts.
+const STUCK_EVENT_SECS: i64 = 3600;
+
 /// A run is live while its event waits, its spawn has yet to register, or its
 /// session is mid-turn.
 const LIVE_SQL: &str = "\
@@ -41,7 +45,9 @@ const LIVE_SQL: &str = "\
         LEFT JOIN machine_launches ml ON ml.command_id = l.spawn_command_id \
         WHERE l.id = $1 AND ( \
             EXISTS (SELECT 1 FROM inbox_events e \
-                    WHERE e.lane_id = l.id AND e.status IN ('pending', 'claimed')) \
+                    WHERE e.lane_id = l.id AND e.status IN ('pending', 'claimed') \
+                      AND (e.next_attempt_at > now() \
+                           OR e.created_at > now() - $3::bigint * interval '1 second')) \
             OR (ml.command_id IS NOT NULL \
                 AND ml.state NOT IN ('refused', 'delivery_failed') \
                 AND ml.created_at > now() - $2::bigint * interval '1 second' \
@@ -59,7 +65,12 @@ const LIVE_SQL: &str = "\
                        OR COALESCE(s.agent_state, '') IN ('working', 'running')))))";
 
 pub async fn run_is_live(pool: &PgPool, lane_id: Uuid) -> sqlx::Result<bool> {
-    sqlx::query_scalar(LIVE_SQL).bind(lane_id).bind(REGISTER_WAIT_SECS).fetch_one(pool).await
+    sqlx::query_scalar(LIVE_SQL)
+        .bind(lane_id)
+        .bind(REGISTER_WAIT_SECS)
+        .bind(STUCK_EVENT_SECS)
+        .fetch_one(pool)
+        .await
 }
 
 async fn record_skip(
@@ -245,8 +256,8 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        DEFAULT_TOPIC, SKIPPED, backfill_of, fire_due_of, preset_lane, run_now, scheduled_body,
-        source_id,
+        DEFAULT_TOPIC, SKIPPED, STUCK_EVENT_SECS, backfill_of, fire_due_of, preset_lane, run_now,
+        scheduled_body, source_id,
     };
     use crate::presets::store_tests::seed_owner;
     use crate::presets::{store, validate};
@@ -498,6 +509,41 @@ mod tests {
         let allow = store::create(&pool, owner.user, &validate(&allow).unwrap()).await.unwrap();
         tick(&pool, allow.id, 5).await;
         assert_eq!(tick(&pool, allow.id, 10).await, ["pending", "pending"], "allow queues");
+    }
+
+    async fn age_pending(pool: &PgPool, preset: Uuid, retry_in: &str) {
+        sqlx::query(
+            "UPDATE inbox_events e SET created_at = now() - $2::bigint * interval '1 second', \
+                    next_attempt_at = now() + $3::interval \
+             FROM inbox_lanes l WHERE l.id = e.lane_id AND l.preset_id = $1 \
+               AND e.status = 'pending'",
+        )
+        .bind(preset)
+        .bind(STUCK_EVENT_SECS + 60)
+        .bind(retry_in)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stuck_pending_event_stops_holding_a_skip_schedule() {
+        let Some(pool) = pool("a_stuck_pending_event_stops_holding").await else { return };
+        let owner = seed_owner(&pool, "cronstuck").await;
+        let req = LaunchPresetRequest {
+            overlap: Some(Overlap::Skip),
+            ..request(owner.machine, Some("*/5 * * * *"))
+        };
+        let preset = store::create(&pool, owner.user, &validate(&req).unwrap()).await.unwrap();
+        assert_eq!(tick(&pool, preset.id, 5).await, ["pending"]);
+
+        age_pending(&pool, preset.id, "10 minutes").await;
+        let retrying = tick(&pool, preset.id, 10).await;
+        assert_eq!(retrying, ["pending", "cancelled"], "an old event waiting out a retry is live");
+
+        age_pending(&pool, preset.id, "-1 minute").await;
+        let stuck = tick(&pool, preset.id, 15).await;
+        assert_eq!(stuck, ["pending", "cancelled", "pending"], "a stuck event is not a run");
     }
 
     #[tokio::test]

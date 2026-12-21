@@ -56,6 +56,8 @@ pub struct LaneFilter {
 }
 
 /// The outer lease predicate is what keeps two replicas from both winning a lane.
+/// The mid-turn gates read only a live session: a dead one keeps whatever
+/// `agent_state` it last reported, and its lane resolves to a fresh run anyway.
 const CLAIM_LANES_SQL: &str = "\
     WITH due AS ( \
         SELECT l.id FROM inbox_lanes l \
@@ -68,9 +70,10 @@ const CLAIM_LANES_SQL: &str = "\
           AND EXISTS (SELECT 1 FROM inbox_events e \
                       WHERE e.lane_id = l.id AND e.status = 'pending' \
                         AND e.not_before <= now() AND e.next_attempt_at <= now()) \
-          AND COALESCE(s.tempo, '') NOT IN ('blocked', 'active') \
-          AND COALESCE(s.agent_state, '') NOT IN ('working', 'running') \
-          AND s.soft_limit_reason IS NULL \
+          AND (s.status IN ('ended', 'archived', 'failed', 'inactive') \
+               OR (COALESCE(s.tempo, '') NOT IN ('blocked', 'active') \
+                   AND COALESCE(s.agent_state, '') NOT IN ('working', 'running') \
+                   AND s.soft_limit_reason IS NULL)) \
           AND (s.status IS DISTINCT FROM 'queued' OR $3::uuid IS NOT NULL \
                OR m.last_seen_at > now() - $4::bigint * interval '1 second') \
         ORDER BY l.claimed_until NULLS FIRST \
