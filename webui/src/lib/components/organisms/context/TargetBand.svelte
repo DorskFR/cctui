@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { Button, ConfirmModal, Input, Text } from '@dorsk/tsumikit';
+	import Chip from './Chip.svelte';
 	import Pill from './Pill.svelte';
 	import type { ContextItem } from '@bindings/ContextItem';
 	import { m } from '#lib/paraglide/messages.js';
@@ -94,14 +95,12 @@
 		<Text size="xs" tone="faint">{m.context_page_band_members()}</Text>
 		<span class="chips">
 			{#each candidates as mc (mc.id)}
-				<Button
-					size="sm"
-					chip
+				<Chip
+					label={mc.name}
 					pressed={members.includes(mc.id)}
 					disabled={busy}
-					title={mc.name}
-					onclick={() => run(() => onmembers(toggleIn(members, mc.id)))}><span class="chipnm">{mc.name}</span></Button
-				>
+					onclick={() => run(() => onmembers(toggleIn(members, mc.id)))}
+				/>
 			{/each}
 		</span>
 		{#if !renaming}
@@ -158,13 +157,6 @@
 	}
 	.sp {
 		flex: 1;
-	}
-	.chipnm {
-		display: block;
-		max-width: 12rem;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
 	}
 	.chips {
 		display: flex;

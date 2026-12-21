@@ -3,13 +3,16 @@
 		options,
 		value = $bindable(),
 		label,
-		scroll = false
+		scroll = false,
+		accent = false
 	}: {
 		options: { value: string; label: string; count?: number }[];
 		value: string;
 		label: string;
 		/** One row that scrolls sideways instead of wrapping. */
 		scroll?: boolean;
+		/** Fill the selected segment with the accent colour. */
+		accent?: boolean;
 	} = $props();
 
 	function onkeydown(e: KeyboardEvent) {
@@ -25,7 +28,7 @@
 </script>
 
 <!-- svelte-ignore a11y_interactive_supports_focus -->
-<div class="seg" class:scroll role="radiogroup" aria-label={label} {onkeydown}>
+<div class="seg" class:scroll class:accent role="radiogroup" aria-label={label} {onkeydown}>
 	{#each options as o (o.value)}
 		<button
 			type="button"
@@ -72,6 +75,13 @@
 	button[aria-checked='true'] {
 		background: var(--bg-elevated-2);
 		color: var(--text);
+	}
+	.accent button[aria-checked='true'] {
+		background: var(--accent);
+		color: var(--text-on-accent);
+	}
+	.accent button[aria-checked='true'] .n {
+		color: inherit;
 	}
 	button:focus-visible {
 		outline: var(--focus-ring);

@@ -1,5 +1,6 @@
 <script lang="ts">
-	import { onMount, tick } from 'svelte';
+	import { onMount, tick, untrack } from 'svelte';
+	import { pushState } from '$app/navigation';
 	import { page } from '$app/state';
 	import { ConfirmModal, Spinner, Text, maxWidth, media } from '@dorsk/tsumikit';
 	import type { ContextItem } from '@bindings/ContextItem';
@@ -46,6 +47,8 @@
 	let checked = $state<Set<string>>(new Set());
 	let leaving = $state<{ id: string | null; tab: DetailTab } | null>(null);
 	let searchEl = $state<HTMLInputElement | null>(null);
+	// True while the open entry owns a history entry that Back should pop.
+	let pushed = false;
 
 	const items = $derived(itemsQ.data ?? []);
 	const rows = $derived(visibleItems(items, { filter, q, target, sort }, w.world));
@@ -67,10 +70,34 @@
 		}
 	});
 
+	const entryInHistory = $derived(!!(page.state as { contextEntry?: boolean }).contextEntry);
+	$effect(() => {
+		if (!entryInHistory) untrack(onHistoryBack);
+	});
+
+	function onHistoryBack() {
+		if (!pushed) return;
+		pushed = false;
+		if (selected === null) return;
+		if (dirty) {
+			remember();
+			leaving = { id: null, tab };
+		} else show(null, 'content');
+	}
+	function remember() {
+		pushState('', { contextEntry: true });
+		pushed = true;
+	}
 	function show(id: string | null, next: DetailTab) {
+		const wasOpen = selected !== null;
 		selected = id;
 		tab = id === NEW ? 'content' : next;
 		dirty = false;
+		if (id !== null && !wasOpen) remember();
+		else if (id === null && pushed) {
+			pushed = false;
+			history.back();
+		}
 	}
 	function request(id: string | null, next: DetailTab = tab) {
 		if (id === selected) return;
@@ -147,6 +174,7 @@
 				count={(id) => appliedTo(items, id, w.world).length}
 				onpick={pickTarget}
 				oncreate={newGroup}
+				narrow={narrow.matches}
 			/>
 		{/if}
 		<section class="mid" aria-label={m.context_page_entries()}>
