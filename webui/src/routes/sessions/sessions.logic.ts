@@ -718,6 +718,14 @@ const sortTs = (v: string | null | undefined) => (v ? new Date(v).getTime() : 0)
 const activityAt = (s: SessionListItem) =>
 	Math.max(sortTs(s.last_message_at ?? s.registered_at), sortTs(s.archived_at));
 
+/** The time a row shows: the same latest activity the list sorts by. */
+export function shownActivityAt(s: SessionListItem): string | null {
+	const archived = s.archived_at ?? null;
+	const message = s.last_message_at ?? null;
+	if (!archived || !message) return archived ?? message;
+	return sortTs(archived) > sortTs(message) ? archived : message;
+}
+
 // 'activity' desc is the server order and returns the input untouched unless
 // a row was archived; every other combination reorders a copy.
 export function sortSessions(

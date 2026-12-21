@@ -7,11 +7,13 @@
 	import Lead from './Lead.svelte';
 	import QueuedSpawn from './QueuedSpawn.svelte';
 	import { type SessionActions, type SessionView, statusLabel } from './view';
+	import { shownActivityAt } from '../../../../routes/sessions/sessions.logic';
 
 	// Header band (lead group + trailing status · perm · unread · time), a
 	// 3-line preview, and the footer pinned to the bottom.
 	let { view, actions }: { view: SessionView; actions: SessionActions } = $props();
 	const s = $derived(view.s);
+	const shownAt = $derived(shownActivityAt(s));
 </script>
 
 <Stack gap="var(--sp-2)" style="height:100%">
@@ -24,8 +26,8 @@
 				>{/if}
 			<Badges {view} />
 			{#if s.status === 'queued'}<QueuedSpawn session={s} />{/if}
-			{#if s.last_message_at}<span class="time"
-					><Timestamp value={s.last_message_at} mode="relative" tone="faint" size="xs" /></span
+			{#if shownAt}<span class="time"
+					><Timestamp value={shownAt} mode="relative" tone="faint" size="xs" /></span
 				>{/if}
 		</span>
 	</Cluster>
