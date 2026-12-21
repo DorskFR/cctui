@@ -123,3 +123,22 @@ export function machineTint(label: string, hue?: number | null): string {
 		'border-color:hsl(var(--mh) var(--mach-border-sl))'
 	);
 }
+
+const HOME = /^\/(?:home|Users)\/[^/]+(?=\/|$)/;
+const GLOB = /[*?[\]{}]/;
+
+/** Fish `prompt_pwd` style: `/Users/me/Documents/Dev/x` → `~/D/D/x`. */
+export function fishPath(path: string): string {
+	const trimmed = path.length > 1 ? path.replace(/\/+$/, '') : path;
+	if (trimmed === '' || trimmed === '/') return path === '' ? '' : '/';
+	const homed = trimmed.replace(HOME, '~');
+	const segs = homed.split('/');
+	const last = segs.length - 1;
+	return segs
+		.map((seg, i) => {
+			if (i === last || seg === '' || seg === '~' || GLOB.test(seg)) return seg;
+			const chars = [...seg];
+			return chars.slice(0, seg.startsWith('.') ? 2 : 1).join('');
+		})
+		.join('/');
+}
