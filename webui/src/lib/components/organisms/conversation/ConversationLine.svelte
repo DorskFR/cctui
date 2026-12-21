@@ -26,6 +26,7 @@
 	import { sessionHref } from '#lib/sessionFailureToast.ts';
 	import { renderImageMarkers } from '#lib/markdown.ts';
 	import { renderResultImages } from '#lib/resultImages.ts';
+	import type { Attachment } from 'svelte/attachments';
 
 	let {
 		ln,
@@ -129,10 +130,44 @@
 			: ''
 	);
 
+	// A tapped long message scrolled past its action row gets a floating copy
+	// of the actions, pinned inside the message's own bounds.
+	let focused = $state(false);
+	let rowHidden = $state(false);
+	const watchRow: Attachment<HTMLElement> = (node) => {
+		if (typeof IntersectionObserver === 'undefined') return;
+		const io = new IntersectionObserver(([e]) => (rowHidden = !e.isIntersecting));
+		io.observe(node);
+		return () => {
+			io.disconnect();
+			rowHidden = false;
+		};
+	};
+	function focusOut(e: FocusEvent) {
+		const line = e.currentTarget as HTMLElement;
+		if (!line.contains(e.relatedTarget as Node | null)) focused = false;
+	}
+
 	const forkAnchor = $derived(
 		forkable && ln.role === 'assistant' && ln.messageId ? ln.messageId : null
 	);
 </script>
+
+{#snippet actions()}
+	<LineActions
+		{ln}
+		{pinnable}
+		{pinned}
+		{onpin}
+		{onsaveimage}
+		{oncopymarkdown}
+		{onbookmark}
+		{bookmarked}
+		onquote={quotable ? onquote : undefined}
+		onspeak={ln.role === 'assistant' && ln.text ? onspeak : undefined}
+		{speaking}
+	/>
+{/snippet}
 
 <div
 	class="line {ln.role}"
@@ -149,8 +184,10 @@
 	class:queued={queueWaiting}
 	class:cancelled={ln.cancelled}
 	class:blocked={!!ln.toolBlock}
+	onfocusin={() => (focused = true)}
+	onfocusout={focusOut}
 >
-	<div class="lmeta row">
+	<div class="lmeta row" {@attach focused ? watchRow : null}>
 		{#if selectMode && forkAnchor}
 			<span class="fork-check" title={m.fork_select_message_title()}>
 				<Checkbox
@@ -219,21 +256,16 @@
 			</span>
 		{/if}
 		<span class="acts" class:keep={speaking}>
-			<LineActions
-				{ln}
-				{pinnable}
-				{pinned}
-				{onpin}
-				{onsaveimage}
-				{oncopymarkdown}
-				{onbookmark}
-				{bookmarked}
-				onquote={quotable ? onquote : undefined}
-				onspeak={ln.role === 'assistant' && ln.text ? onspeak : undefined}
-				{speaking}
-			/>
+			{@render actions()}
 		</span>
 	</div>
+	{#if focused && rowHidden}
+		<div class="float-rail">
+			<div class="float-acts" data-testid="float-line-actions">
+				{@render actions()}
+			</div>
+		</div>
+	{/if}
 	{#if ln.role === 'thinking'}
 		<ThinkingBubble html={ln.html} redacted={ln.redacted} noReply={ln.noReply} />
 	{:else if ln.toolBlock}
@@ -365,6 +397,36 @@
 		.line:not(:focus-within) .acts:not(.keep) {
 			display: none;
 		}
+	}
+	/* Zero-height and sticky: the bubble rides the top of the scroller only
+	   while the message is under it, and never shifts the layout. */
+	.float-rail {
+		display: none;
+		position: sticky;
+		top: var(--sp-2);
+		z-index: 3;
+		height: 0;
+		margin-bottom: -2px;
+		pointer-events: none;
+	}
+	@media (hover: none) {
+		.float-rail {
+			display: block;
+		}
+	}
+	.float-acts {
+		position: absolute;
+		top: 0;
+		right: 0;
+		display: inline-flex;
+		/* Room for the first icon's coarse-pointer hit slab, which grows
+		   towards inline-start. */
+		padding: 2px var(--sp-2) 2px var(--sp-5);
+		border: 1px solid var(--border-strong);
+		border-radius: var(--r-pill);
+		background: var(--bg-elevated);
+		box-shadow: var(--shadow-md);
+		pointer-events: auto;
 	}
 	.fork-check {
 		display: inline-flex;
