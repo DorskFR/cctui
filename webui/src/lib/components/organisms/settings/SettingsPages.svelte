@@ -30,7 +30,6 @@
 	import SpeechGroup from './SpeechGroup.svelte';
 	import PluginsAdminGroup from './PluginsAdminGroup.svelte';
 	import ServerStorageSection from './ServerStorageSection.svelte';
-	import RedteamSection from './RedteamSection.svelte';
 	import EditorRow from './EditorRow.svelte';
 	import SettingGroup from '#lib/components/molecules/SettingGroup.svelte';
 	import type { SettingsPage } from './settings.logic';
@@ -159,11 +158,6 @@
 				>
 					<ServerStorageSection />
 				</EditorRow>
-				{#if hasFeature('observability')}
-					<EditorRow label={m.redteam_title()} help={m.redteam_desc()} action={m.settings_sheet_open()} admin>
-						<RedteamSection />
-					</EditorRow>
-				{/if}
 			</SettingGroup>
 		</SettingSection>
 	</div>

@@ -28,7 +28,9 @@
 	// A message body as the conversation drawer draws it: rendered markdown, or
 	// highlighted code for tool calls and results, tinted by role.
 	import { Button } from '@dorsk/tsumikit';
+	import { untrack } from 'svelte';
 	import { m } from '#lib/paraglide/messages.js';
+	import { getBubbleExpansions } from './scroll.svelte';
 	import './bubble.css';
 
 	let {
@@ -63,15 +65,37 @@
 
 	const clampable = $derived(role === 'assistant' && !unclamped);
 	let el = $state<HTMLElement>();
-	let expanded = $state(false);
+	const expansions = getBubbleExpansions();
+	const seq = $derived.by(() => {
+		const raw = el?.closest<HTMLElement>('[data-seq]')?.dataset.seq;
+		return raw ? Number(raw) : undefined;
+	});
+	let localExpanded = $state(false);
+	const expanded = $derived(seq !== undefined && expansions ? expansions.isOpen(seq) : localExpanded);
+	function setExpanded(open: boolean) {
+		if (seq !== undefined && expansions) expansions.set(seq, open);
+		else localExpanded = open;
+	}
+	// The newest reply is drawn whole; when the next one arrives it would clamp
+	// under a reader scrolled up into it, so it opens instead.
+	let wasUnclamped = untrack(() => unclamped);
+	$effect.pre(() => {
+		const now = unclamped;
+		if (wasUnclamped && !now && untrack(() => expansions?.reading() ?? false)) untrack(() => setExpanded(true));
+		wasUnclamped = now;
+	});
+	function clampPx(): number {
+		const rem = Number.parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+		return Math.min(36 * rem, 0.7 * window.innerHeight);
+	}
 	let overflows = $state(false);
 	$effect(() => {
 		void html;
-		if (!clampable || expanded || !el) {
-			if (!clampable) overflows = false;
+		if (!clampable || !el) {
+			overflows = false;
 			return;
 		}
-		overflows = el.scrollHeight > el.clientHeight + 1;
+		overflows = expanded ? el.scrollHeight > clampPx() + 1 : el.scrollHeight > el.clientHeight + 1;
 	});
 </script>
 
@@ -97,7 +121,8 @@
 			shrink={false}
 			style="margin-top:2px;color:var(--role-assistant)"
 			aria-expanded={expanded}
-			onclick={() => (expanded = !expanded)}
+			data-bubble-toggle
+			onclick={() => setExpanded(!expanded)}
 		>
 			{expanded ? m.conversation_show_less() : m.conversation_show_more()}
 		</Button>

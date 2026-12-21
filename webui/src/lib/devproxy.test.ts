@@ -28,14 +28,14 @@ describe('devProxy', () => {
 	});
 
 	it('presents the target origin upstream, since the allowlist has no LAN entry', () => {
-		const cfg = devProxy('https://cctui.dorsk.dev')!;
-		expect(cfg['/api'].headers).toEqual({ origin: 'https://cctui.dorsk.dev' });
+		const cfg = devProxy('https://cctui.example.com')!;
+		expect(cfg['/api'].headers).toEqual({ origin: 'https://cctui.example.com' });
 		expect(cfg['/api'].ws).toBe(true);
 		expect(cfg['/api'].secure).toBe(true);
 	});
 
 	it('rewrites every Set-Cookie on the response', () => {
-		const cfg = devProxy('https://cctui.dorsk.dev')!;
+		const cfg = devProxy('https://cctui.example.com')!;
 		let onRes: ((r: { headers: Record<string, string | string[] | undefined> }) => void) | null =
 			null;
 		cfg['/api'].configure({

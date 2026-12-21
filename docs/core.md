@@ -167,7 +167,7 @@ reach a model. Use it only to create users.
    | ---------- | --------------------------------------------------------------------------------------------------- |
    | `read`     | sessions, machines and history                                                                      |
    | `spawn`    | starting sessions: spawn, resume, fork, follow-ups that wake a worker, drafts, presets              |
-   | `dispatch` | routing work: `/sessions/dispatch`, redispatch, webhooks, the inbox, red-team runs                  |
+   | `dispatch` | routing work: `/sessions/dispatch`, redispatch, webhooks, the inbox                                 |
    | `enroll`   | enrolling machines and dispatchers; only a person's key holds it, never a machine or dispatcher key |
    | `admin`    | every user's objects and instance settings                                                          |
 3. Open the account menu, **Log out**, and sign in again with that key.

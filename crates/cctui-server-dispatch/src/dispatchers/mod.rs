@@ -103,18 +103,31 @@ pub trait Dispatcher: Send + Sync {
 /// Resolves dispatcher id strings to the env-configured in-process impls.
 pub struct Registry {
     dispatchers: std::collections::HashMap<String, std::sync::Arc<dyn Dispatcher>>,
+    hold: std::time::Duration,
 }
 
 impl Registry {
     #[must_use]
     pub fn new() -> Self {
-        Self { dispatchers: std::collections::HashMap::new() }
+        Self { dispatchers: std::collections::HashMap::new(), hold: enrolled::DISPATCH_HOLD }
     }
 
     #[must_use]
     pub fn with(mut self, d: std::sync::Arc<dyn Dispatcher>) -> Self {
         self.dispatchers.insert(d.id().to_owned(), d);
         self
+    }
+
+    /// How long an enrolled dispatcher's dispatch waits for it to reconnect.
+    #[must_use]
+    pub const fn with_hold(mut self, hold: std::time::Duration) -> Self {
+        self.hold = hold;
+        self
+    }
+
+    #[must_use]
+    pub const fn hold(&self) -> std::time::Duration {
+        self.hold
     }
 
     pub fn get(&self, id: &str) -> Result<std::sync::Arc<dyn Dispatcher>, DispatchError> {

@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  # Keep in lockstep with rust-toolchain.toml and deploy/*.Dockerfile.
+  # Keep in lockstep with rust-toolchain.toml, deploy/*.Dockerfile and release-prebuild.yml.
   RUST_VERSION: "1.97.1"
   # rust-cache keys are prefix + toolchain/env hash + manifest/lockfile hash.
   # The hash covers every installed toolchain, so jobs uninstall all but
@@ -30,9 +30,6 @@ env:
   # Save only where later runs can read the cache: main and version branches,
   # never PRs or tags. Must not start with RUST/CARGO/CC: those are hashed.
   SAVE_RUST_CACHE: ${{ github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/0.') || startsWith(github.ref, 'refs/heads/1.') || startsWith(github.ref, 'refs/heads/release/')) }}
-  # Releases are tagged on version branches, whose pushes build the binaries a
-  # release takes over; main keeps only the caches its own checks use.
-  SAVE_RELEASE_CACHE: ${{ github.event_name != 'pull_request' && (startsWith(github.ref, 'refs/heads/0.') || startsWith(github.ref, 'refs/heads/1.') || startsWith(github.ref, 'refs/heads/release/')) }}
   CARGO_INCREMENTAL: "0"
 
 jobs:
@@ -217,41 +214,9 @@ jobs:
         if: steps.cached.outputs.cache-hit != 'true'
         run: cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
 
-      - name: Kernel builds independently of every other server crate
-        if: env.WARM_ONLY != 'true' && contains(format(' {0} ', needs.changes.outputs.crates), ' cctui-server-kernel ')
-        run: cargo check -p cctui-server-kernel --all-targets --locked
-
-      - name: Search builds on the kernel alone
-        if: env.WARM_ONLY != 'true' && contains(format(' {0} ', needs.changes.outputs.crates), ' cctui-server-search ')
-        run: cargo check -p cctui-server-search --all-targets --locked
-
-      - name: Blobs builds on the kernel alone
-        if: env.WARM_ONLY != 'true' && contains(format(' {0} ', needs.changes.outputs.crates), ' cctui-server-blobs ')
-        run: cargo check -p cctui-server-blobs --all-targets --locked
-
-      - name: Voice builds on the kernel alone
-        if: env.WARM_ONLY != 'true' && contains(format(' {0} ', needs.changes.outputs.crates), ' cctui-server-voice ')
-        run: cargo check -p cctui-server-voice --all-targets --locked
-
-      - name: Extras builds on the kernel alone
-        if: env.WARM_ONLY != 'true' && contains(format(' {0} ', needs.changes.outputs.crates), ' cctui-server-extras ')
-        run: cargo check -p cctui-server-extras --all-targets --locked
-
-      - name: Accounts builds on the kernel alone
-        if: env.WARM_ONLY != 'true' && contains(format(' {0} ', needs.changes.outputs.crates), ' cctui-server-accounts ')
-        run: cargo check -p cctui-server-accounts --all-targets --locked
-
-      - name: Dispatch builds on the kernel alone
-        if: env.WARM_ONLY != 'true' && contains(format(' {0} ', needs.changes.outputs.crates), ' cctui-server-dispatch ')
-        run: cargo check -p cctui-server-dispatch --all-targets --locked
-
-      - name: Notify builds on the kernel alone
-        if: env.WARM_ONLY != 'true' && contains(format(' {0} ', needs.changes.outputs.crates), ' cctui-server-notify ')
-        run: cargo check -p cctui-server-notify --all-targets --locked
-
-      - name: Sessions builds on the kernel alone
-        if: env.WARM_ONLY != 'true' && contains(format(' {0} ', needs.changes.outputs.crates), ' cctui-server-sessions ')
-        run: cargo check -p cctui-server-sessions --all-targets --locked
+      - name: Server crates depend only on the kernel
+        if: env.WARM_ONLY != 'true'
+        run: bash scripts/check-server-crate-deps.test.sh && bash scripts/check-server-crate-deps.sh
 
   test:
     name: cargo test
@@ -311,7 +276,15 @@ jobs:
       # affected-crates.sh runs a subset of these binaries without rebuilding.
       - name: cargo test --no-run
         if: steps.cached.outputs.cache-hit != 'true'
-        run: cargo test --workspace --locked --no-run
+        run: cargo test --workspace --locked --no-run --timings
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: steps.cached.outputs.cache-hit != 'true'
+        with:
+          name: cargo-test-timings
+          path: target/cargo-timings/cargo-timing.html
+          retention-days: 7
+          if-no-files-found: ignore
 
       - name: Provision the test database
         if: env.WARM_ONLY != 'true'
@@ -319,6 +292,9 @@ jobs:
 
       - name: cargo test (affected crates)
         if: env.WARM_ONLY != 'true'
+        # Step-level: rust-cache hashes every CC* variable of the job into its key.
+        env:
+          CCTUI_TEST_JOBS: "3"
         run: |
           read -ra pkgs <<<"$AFFECTED_CRATES"
           bash scripts/affected-crates.sh test "${pkgs[@]}" -- --locked
@@ -327,6 +303,8 @@ jobs:
       # rest need a live claude/codex/opencode binary and stay manual-only.
       - name: cargo test --ignored (database, fake harness shims)
         if: env.WARM_ONLY != 'true'
+        env:
+          CCTUI_TEST_JOBS: "3"
         run: |
           read -ra pkgs <<<"$AFFECTED_CRATES"
           bash scripts/affected-crates.sh test "${pkgs[@]}" -- --locked --bins --lib \
@@ -350,6 +328,8 @@ jobs:
 
       - name: cargo test --ignored (against the running server)
         if: env.WARM_ONLY != 'true'
+        env:
+          CCTUI_TEST_JOBS: "3"
         run: |
           read -ra pkgs <<<"$AFFECTED_CRATES"
           bash scripts/affected-crates.sh test "${pkgs[@]}" -- --locked --test integration -- --ignored
@@ -374,131 +354,6 @@ jobs:
             echo "::error::webui bindings are stale. Run 'make bindings' and commit the result."
             exit 1
           fi
-
-  release-scope:
-    name: release scope
-    if: github.event_name == 'push'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    outputs:
-      rust: ${{ steps.scope.outputs.rust }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-          filter: blob:none
-
-      - name: Would a release of this commit rebuild Rust
-        id: scope
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          CCTUI_RELEASED_TAGS="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 200 \
-            --exclude-drafts --json tagName --jq '.[].tagName' | tr '\n' ' ')"
-          export CCTUI_RELEASED_TAGS
-          version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
-          out="$(bash scripts/release-scope.sh "v$version" "$(git rev-parse HEAD)")"
-          echo "$out"
-          grep '^rust=' <<<"$out" >> "$GITHUB_OUTPUT"
-
-  release-cache:
-    name: warm release cache ${{ matrix.target }}
-    needs: release-scope
-    if: needs.release-scope.outputs.rust == 'true'
-    runs-on: ubuntu-latest
-    env:
-      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: linux
-            arch: amd64
-            target: x86_64-unknown-linux-musl
-          - os: linux
-            arch: arm64
-            target: aarch64-unknown-linux-musl
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-          targets: ${{ matrix.target }}
-
-      - name: Add cross target to the pinned toolchain
-        run: rustup target add ${{ matrix.target }}
-
-      - name: Keep only the pinned toolchain
-        run: rustup toolchain list --quiet | awk -v pinned="$RUST_VERSION" '$1 != pinned && index($1, pinned "-") != 1 { print $1 }' | while read -r tc; do rustup toolchain uninstall "$tc"; done
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
-        with:
-          shared-key: release-${{ matrix.target }}
-          save-if: ${{ env.SAVE_RELEASE_CACHE }}
-
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
-      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
-        with:
-          tool: cargo-zigbuild
-
-      - name: Build release binaries
-        env:
-          SQLX_OFFLINE: "true"
-        run: bash scripts/release-build-bins.sh "${{ matrix.os }}" "${{ matrix.arch }}" "${{ matrix.target }}"
-
-      # release.yml takes these instead of rebuilding when this commit is tagged.
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: release-bins-${{ matrix.os }}-${{ matrix.arch }}
-          retention-days: 1
-          path: |
-            dist/cctui-${{ matrix.os }}-${{ matrix.arch }}
-            dist/cctui-daemon-${{ matrix.os }}-${{ matrix.arch }}
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: matrix.arch == 'amd64'
-        with:
-          name: release-image-bins
-          retention-days: 1
-          path: image-bins/
-
-  release-cache-server:
-    name: warm release cache cctui-server
-    needs: release-scope
-    if: needs.release-scope.outputs.rust == 'true'
-    runs-on: ubuntu-latest
-    env:
-      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-      - name: Keep only the pinned toolchain
-        run: rustup toolchain list --quiet | awk -v pinned="$RUST_VERSION" '$1 != pinned && index($1, pinned "-") != 1 { print $1 }' | while read -r tc; do rustup toolchain uninstall "$tc"; done
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
-        with:
-          shared-key: release-server
-          save-if: ${{ env.SAVE_RELEASE_CACHE }}
-      - name: Build cctui-server for the image
-        env:
-          SQLX_OFFLINE: "true"
-          CCTUI_GIT_HASH: ${{ github.sha }}
-        run: bash scripts/release-build-server.sh
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: release-image-bins-server
-          retention-days: 1
-          path: image-bins/
 
   webui:
     name: webui check
@@ -1002,8 +857,6 @@ jobs:
         clippy,
         test,
         audit,
-        release-cache,
-        release-cache-server,
         webui,
         webui-test,
         webui-build,
@@ -1050,9 +903,6 @@ jobs:
       - biome
       - clippy
       - test
-      - release-scope
-      - release-cache
-      - release-cache-server
       - webui
       - webui-test
       - webui-build

@@ -6,6 +6,7 @@
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { errMessage } from '#lib/api.ts';
 	import AccountSwitchModal from './AccountSwitchModal.svelte';
+	import SessionRelogin from './SessionRelogin.svelte';
 	import type { ConversationStream } from './stream.svelte';
 	import { m } from '#lib/paraglide/messages.js';
 
@@ -69,6 +70,8 @@
 {#if needsInput}
 	<div class="attn-banner">{m.conversation_waiting_input()}</div>
 {/if}
+
+<SessionRelogin {sessionId} working={stream.working} />
 
 {#if softLimit}
 	<!-- Slim notice once the auto-opened modal is dismissed, so the stalled chat

@@ -4,7 +4,6 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use std::sync::Arc;
 
-use cctui_proto::api::auto_followup::SendFollowup;
 use cctui_proto::features::Feature;
 use cctui_proto::ws::{AgentEvent, ServerEvent, TracedTuiCommand, TuiCommand};
 use futures_util::{SinkExt, StreamExt};
@@ -622,17 +621,14 @@ async fn on_message<S: SessionsContext>(
         return;
     }
     let content = reply_content(content, dictated);
-    let followup = if ask_picks.is_some() { SendFollowup::Never } else { followup };
     let key = turn_id.map(|t| t.to_string()).or_else(|| client_msg_id.clone());
-    let routed = crate::auto_followup::route(
-        state,
-        Some(ctx),
-        &session_id,
-        followup,
-        &content,
-        key.as_deref(),
-    )
-    .await;
+    let msg = crate::auto_followup::cold::Message {
+        text: &content,
+        ask_picks: ask_picks.as_deref(),
+        key: key.as_deref(),
+    };
+    let routed =
+        crate::auto_followup::cold::route_live(state, ctx, &session_id, followup, msg).await;
     match routed {
         Ok(None) => {}
         Ok(Some(followed)) => {

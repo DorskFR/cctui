@@ -145,6 +145,7 @@ jobs:
         id: fetch
         env:
           GH_TOKEN: ${{ github.token }}
+          CI_WORKFLOW: release-prebuild.yml
           SHA: ${{ needs.meta.outputs.sha }}
           VERSION: ${{ needs.meta.outputs.version }}
         run: |
@@ -259,7 +260,7 @@ jobs:
       - name: Keep only the pinned toolchain
         run: rustup toolchain list --quiet | awk -v pinned="$RUST_VERSION" '$1 != pinned && index($1, pinned "-") != 1 { print $1 }' | while read -r tc; do rustup toolchain uninstall "$tc"; done
       # Tag refs can only restore caches saved on the default branch, so the
-      # `release-*` shared keys are populated by ci.yml on pushes to main (and by
+      # `release-*` shared keys are populated by release-prebuild.yml on pushes (and by
       # candidate runs dispatched from main); a tag run then restores them.
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:

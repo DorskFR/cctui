@@ -25,9 +25,11 @@ static STATE: LazyLock<Mutex<State>> =
 /// Record that `session_id` is being launched with a relay, so the announce can
 /// report how long the connect took.
 pub fn note_launch(session_id: &str) {
+    let aliased = crate::agenttool::resolve_session_alias(session_id);
     if let Ok(mut st) = STATE.lock() {
         st.launched.insert(session_id.to_owned(), Instant::now());
         st.ready.remove(session_id);
+        st.ready.remove(&aliased);
     }
 }
 
@@ -42,10 +44,14 @@ pub fn announce(session_id: &str) {
     }
 }
 
-/// Whether `session_id`'s relay has announced itself.
+/// Whether `session_id`'s relay has announced itself, under its launch key or
+/// the session id that key was since bound to.
 #[must_use]
 pub fn is_ready(session_id: &str) -> bool {
-    STATE.lock().is_ok_and(|st| st.ready.contains_key(session_id))
+    let aliased = crate::agenttool::resolve_session_alias(session_id);
+    STATE
+        .lock()
+        .is_ok_and(|st| st.ready.contains_key(session_id) || st.ready.contains_key(&aliased))
 }
 
 /// Block until `session_id`'s relay is ready, or `timeout` elapses.
@@ -104,6 +110,21 @@ mod tests {
         forget(session);
         note_launch(session);
         assert!(!wait_until_ready(session, Duration::from_millis(80)).await);
+        forget(session);
+    }
+
+    #[tokio::test]
+    async fn a_relay_announcing_under_the_bound_session_id_releases_the_launch_key() {
+        let (key, session) = ("ready-4-launch-key", "ready-4-session");
+        forget(key);
+        forget(session);
+        note_launch(key);
+        crate::agenttool::bind_session_alias(key, session);
+        let waiter = tokio::spawn(wait_until_ready(key, Duration::from_secs(5)));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        announce(session);
+        assert!(waiter.await.unwrap(), "the announce under the bound id must release the wait");
+        forget(key);
         forget(session);
     }
 

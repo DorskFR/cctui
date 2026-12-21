@@ -707,15 +707,15 @@ mod tests {
     fn grouping_by_a_dimension_keeps_first_seen_order() {
         let a = session("s-a", "alpha", "active", "working");
         let mut b = session("s-b", "beta", "active", "working");
-        b.machine_id = "cyberia".to_owned();
-        b.machine_name = Some("cyberia".to_owned());
+        b.machine_id = "cassini".to_owned();
+        b.machine_name = Some("cassini".to_owned());
         let c = session("s-c", "gamma", "active", "working");
         let rows = [&a, &b, &c];
         let groups = dimension_groups(&rows, GroupBy::Machine);
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].0, "orion");
         assert_eq!(groups[0].1.len(), 2);
-        assert_eq!(groups[1].0, "cyberia");
+        assert_eq!(groups[1].0, "cassini");
     }
 
     #[test]

@@ -10,6 +10,7 @@ mod auto_archive {
 mod auto_followup {
     pub use cctui_server_sessions::auto_followup::*;
 
+    mod cold_tests;
     mod tests;
 }
 
@@ -296,12 +297,6 @@ mod routes {
         mod tests;
     }
 
-    mod redteam {
-        pub use cctui_server_sessions::routes::redteam::*;
-
-        mod tests;
-    }
-
     mod sessions {
         pub use cctui_server_sessions::routes::sessions::*;
 
@@ -310,6 +305,7 @@ mod routes {
         use cctui_server_kernel::sessions_types::ArchiveOutcome;
 
         mod archive_pin_tests;
+        mod codex_preview_tests;
         mod switch_account_tests;
         mod tests;
     }

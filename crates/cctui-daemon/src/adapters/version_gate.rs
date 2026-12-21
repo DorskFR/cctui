@@ -4,7 +4,11 @@
 //! Busy counts can deadlock (a stale process breaks its work, which parks and
 //! keeps counting), so a deferral with no busy noted for [`ESCALATE_AFTER`]
 //! escalates to a cycle unless vetoed.
+//!
+//! A cycle only ever moves to a newer version, and a pair that one cycle did
+//! not resolve is not cycled again: the restart cannot reach that version.
 
+use std::cmp::Ordering;
 use std::time::{Duration, Instant};
 
 /// Each check shells the harness binary; upgrades land a few times a day.
@@ -32,13 +36,65 @@ pub fn parse_cli_version(stdout: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// A missing version decides nothing; unknown busy defers like busy does.
+/// Semver precedence of two `X.Y.Z[-pre][+build]` strings; `None` when either
+/// does not parse, so an unreadable version never looks newer.
+#[must_use]
+pub fn compare_versions(a: &str, b: &str) -> Option<Ordering> {
+    let (a_core, a_pre) = split_version(a)?;
+    let (b_core, b_pre) = split_version(b)?;
+    let width = a_core.len().max(b_core.len());
+    let at = |core: &[u64], i: usize| core.get(i).copied().unwrap_or(0);
+    let core = (0..width).map(|i| at(&a_core, i).cmp(&at(&b_core, i))).find(|o| o.is_ne());
+    if let Some(order) = core {
+        return Some(order);
+    }
+    Some(match (a_pre, b_pre) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(a), Some(b)) => compare_prerelease(a, b),
+    })
+}
+
+fn split_version(v: &str) -> Option<(Vec<u64>, Option<&str>)> {
+    let v = v.trim().trim_start_matches('v');
+    let v = v.split_once('+').map_or(v, |(head, _)| head);
+    let (core, pre) = v.split_once('-').map_or((v, None), |(c, p)| (c, Some(p)));
+    let core = core.split('.').map(|n| n.parse().ok()).collect::<Option<Vec<u64>>>()?;
+    Some((core, pre))
+}
+
+fn compare_prerelease(a: &str, b: &str) -> Ordering {
+    let mut a = a.split('.');
+    let mut b = b.split('.');
+    loop {
+        match (a.next(), b.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(x), Some(y)) => {
+                let order = match (x.parse::<u64>(), y.parse::<u64>()) {
+                    (Ok(x), Ok(y)) => x.cmp(&y),
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    (Err(_), Err(_)) => x.cmp(y),
+                };
+                if order.is_ne() {
+                    return order;
+                }
+            }
+        }
+    }
+}
+
+/// A missing version decides nothing, and neither does a local version that
+/// is not newer than the running one; unknown busy defers like busy does.
 #[must_use]
 pub fn decide(running: Option<&str>, local: Option<&str>, busy: Busy) -> Decision {
     let (Some(running), Some(local)) = (running, local) else {
         return Decision::Nothing;
     };
-    if running == local {
+    if compare_versions(local, running) != Some(Ordering::Greater) {
         return Decision::Nothing;
     }
     let (running, local) = (running.to_owned(), local.to_owned());
@@ -64,6 +120,9 @@ pub struct VersionGate {
     deferred: Option<(String, String, Instant)>,
     warned: Option<(String, String)>,
     vetoed: Option<(String, String)>,
+    /// The pair last cycled. Seeing it again means the cycle did not move the
+    /// running version, so it is not repeated unless a restart is requested.
+    cycled: Option<(String, String)>,
 }
 
 impl VersionGate {
@@ -96,6 +155,12 @@ impl VersionGate {
         }
     }
 
+    /// Let the next [`Self::due`] pass regardless of the interval, e.g. right
+    /// after an update moved the installed binary.
+    pub const fn check_now(&mut self) {
+        self.skip_interval = true;
+    }
+
     #[must_use]
     pub const fn requested(&self) -> bool {
         self.requested
@@ -111,10 +176,34 @@ impl VersionGate {
         now: Instant,
     ) -> Decision {
         let decision = self.escalate(decide(running, local, busy), now, veto);
+        let decision = self.once_per_pair(decision, running.is_some() && local.is_some());
         if !matches!(decision, Decision::Deferred { .. }) {
             self.requested = false;
         }
         decision
+    }
+
+    /// A missing version keeps the memory: a probe that fails once must not
+    /// re-arm a cycle that already proved useless.
+    fn once_per_pair(&mut self, decision: Decision, both_known: bool) -> Decision {
+        match decision {
+            Decision::Cycle { running, local, escalated } => {
+                let pair = (running, local);
+                if self.cycled.as_ref() == Some(&pair) && !self.requested {
+                    return Decision::Nothing;
+                }
+                let (running, local) = pair.clone();
+                self.cycled = Some(pair);
+                Decision::Cycle { running, local, escalated }
+            }
+            Decision::Nothing => {
+                if both_known {
+                    self.cycled = None;
+                }
+                Decision::Nothing
+            }
+            deferred @ Decision::Deferred { .. } => deferred,
+        }
     }
 
     /// Upgrade a deferral of the same pair that sat [`ESCALATE_AFTER`] to a
@@ -296,6 +385,73 @@ mod tests {
         assert!(!g.due((t0 + CHECK_MIN_INTERVAL).checked_sub(Duration::from_secs(1)).unwrap()));
         assert!(g.due(t0 + CHECK_MIN_INTERVAL));
         assert!(g.requested(), "the request still waits for idle");
+    }
+
+    #[test]
+    fn decide_never_cycles_to_an_older_version() {
+        for busy in [Some(false), Some(true), None] {
+            assert_eq!(decide(Some("0.177.4"), Some("0.177.3"), busy), Decision::Nothing);
+            assert_eq!(decide(Some("2.1.220"), Some("2.1.99"), busy), Decision::Nothing);
+            assert_eq!(decide(Some("1.0.0"), Some("1.0.0-rc.1"), busy), Decision::Nothing);
+            assert_eq!(decide(Some("1.0"), Some("1.0.0"), busy), Decision::Nothing);
+            assert_eq!(decide(Some("1.0.0"), Some("garbage"), busy), Decision::Nothing);
+        }
+        assert_eq!(
+            decide(Some("2.1.99"), Some("2.1.220"), Some(false)),
+            cycle("2.1.99", "2.1.220", false)
+        );
+        assert_eq!(
+            decide(Some("1.0.0-rc.1"), Some("1.0.0"), Some(false)),
+            cycle("1.0.0-rc.1", "1.0.0", false)
+        );
+    }
+
+    #[test]
+    fn versions_order_by_semver_precedence() {
+        use Ordering::{Equal, Greater, Less};
+        let cases = [
+            ("0.177.4", "0.177.3", Greater),
+            ("0.10.0", "0.9.9", Greater),
+            ("1.0.0", "1.0.0+build.7", Equal),
+            ("1.0.0-alpha", "1.0.0-alpha.1", Less),
+            ("1.0.0-alpha.1", "1.0.0-alpha.beta", Less),
+            ("1.0.0-beta.2", "1.0.0-beta.11", Less),
+            ("1.0.0-rc.1", "1.0.0", Less),
+            ("v1.2.3", "1.2.3", Equal),
+        ];
+        for (a, b, want) in cases {
+            assert_eq!(compare_versions(a, b), Some(want), "{a} vs {b}");
+            assert_eq!(compare_versions(b, a), Some(want.reverse()), "{b} vs {a}");
+        }
+        assert_eq!(compare_versions("1.x", "1.0"), None);
+    }
+
+    /// A restart that brings back the same running version would otherwise
+    /// cycle again at every check.
+    #[test]
+    fn an_unresolved_pair_cycles_once_until_versions_change_or_a_restart_is_requested() {
+        let mut g = VersionGate::default();
+        let t0 = Instant::now();
+        let idle = |g: &mut VersionGate| g.check(Some("1"), Some("2"), Some(false), false, t0);
+        assert_eq!(idle(&mut g), cycle("1", "2", false));
+        assert_eq!(idle(&mut g), Decision::Nothing);
+        assert_eq!(g.check(Some("1"), None, Some(false), false, t0), Decision::Nothing);
+        assert_eq!(idle(&mut g), Decision::Nothing, "a failed probe does not re-arm the cycle");
+        g.request();
+        assert_eq!(idle(&mut g), cycle("1", "2", false), "a requested restart retries");
+        assert_eq!(idle(&mut g), Decision::Nothing);
+        assert_eq!(g.check(Some("2"), Some("2"), Some(false), false, t0), Decision::Nothing);
+        assert_eq!(idle(&mut g), cycle("1", "2", false), "a resolved pair re-arms");
+    }
+
+    #[test]
+    fn check_now_skips_one_interval() {
+        let mut g = VersionGate::default();
+        let t0 = Instant::now();
+        assert!(g.due(t0));
+        g.check_now();
+        assert!(g.due(t0 + Duration::from_secs(1)));
+        assert!(!g.due(t0 + Duration::from_secs(2)));
     }
 
     #[test]

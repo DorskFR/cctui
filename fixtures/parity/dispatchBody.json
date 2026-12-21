@@ -34,13 +34,13 @@
   "buildDispatchBody": [
     {
       "why": "an empty form omits every field the worker can default",
-      "form": { "dispatcher": "k8s-cyberia" },
+      "form": { "dispatcher": "k8s-cassini" },
       "env": {},
       "pack": {},
       "provider": null,
       "sessionId": "s-empty",
       "out": {
-        "dispatcher": "k8s-cyberia",
+        "dispatcher": "k8s-cassini",
         "session_id": "s-empty",
         "timeout": null,
         "reply_url": null,
@@ -55,7 +55,7 @@
     {
       "why": "the whole dispatch tab filled in, claude-code",
       "form": {
-        "dispatcher": "k8s-cyberia",
+        "dispatcher": "k8s-cassini",
         "name": " nightly ",
         "identity": "bot",
         "repo": " cctui ",
@@ -74,7 +74,7 @@
       "provider": "anthropic",
       "sessionId": "s-full",
       "out": {
-        "dispatcher": "k8s-cyberia",
+        "dispatcher": "k8s-cassini",
         "session_id": "s-full",
         "timeout": 60,
         "reply_url": null,
@@ -104,7 +104,7 @@
     {
       "why": "codex names its adapter and takes its own model and effort",
       "form": {
-        "dispatcher": "k8s-cyberia",
+        "dispatcher": "k8s-cassini",
         "dispatch_adapter": "codex",
         "model_claude": "opus",
         "model_codex": "gpt-5.6-sol",
@@ -116,7 +116,7 @@
       "provider": null,
       "sessionId": "s-codex",
       "out": {
-        "dispatcher": "k8s-cyberia",
+        "dispatcher": "k8s-cassini",
         "session_id": "s-codex",
         "timeout": null,
         "reply_url": null,
@@ -135,7 +135,7 @@
     {
       "why": "a -compatible provider overrides the harness model field",
       "form": {
-        "dispatcher": "k8s-cyberia",
+        "dispatcher": "k8s-cassini",
         "model_claude": "opus",
         "model_account": "llama-70b",
         "account": "endpoint"
@@ -145,7 +145,7 @@
       "provider": "anthropic-compatible",
       "sessionId": "s-compat",
       "out": {
-        "dispatcher": "k8s-cyberia",
+        "dispatcher": "k8s-cassini",
         "session_id": "s-compat",
         "timeout": null,
         "reply_url": null,
@@ -159,13 +159,13 @@
     },
     {
       "why": "the no-account sentinel means no account on the wire",
-      "form": { "dispatcher": "k8s-cyberia", "account": "\u0000no-account" },
+      "form": { "dispatcher": "k8s-cassini", "account": "\u0000no-account" },
       "env": {},
       "pack": {},
       "provider": null,
       "sessionId": "s-noacct",
       "out": {
-        "dispatcher": "k8s-cyberia",
+        "dispatcher": "k8s-cassini",
         "session_id": "s-noacct",
         "timeout": null,
         "reply_url": null,
@@ -179,13 +179,13 @@
     },
     {
       "why": "a pool pick is resolved server-side, so it is not sent as an account",
-      "form": { "dispatcher": "k8s-cyberia", "account": "\u0000pool:fleet" },
+      "form": { "dispatcher": "k8s-cassini", "account": "\u0000pool:fleet" },
       "env": {},
       "pack": {},
       "provider": null,
       "sessionId": "s-pool",
       "out": {
-        "dispatcher": "k8s-cyberia",
+        "dispatcher": "k8s-cassini",
         "session_id": "s-pool",
         "timeout": null,
         "reply_url": null,
@@ -199,13 +199,13 @@
     },
     {
       "why": "an unparseable timeout falls back to the runtime default",
-      "form": { "dispatcher": "k8s-cyberia", "timeout": "soon" },
+      "form": { "dispatcher": "k8s-cassini", "timeout": "soon" },
       "env": {},
       "pack": {},
       "provider": null,
       "sessionId": "s-timeout",
       "out": {
-        "dispatcher": "k8s-cyberia",
+        "dispatcher": "k8s-cassini",
         "session_id": "s-timeout",
         "timeout": null,
         "reply_url": null,
@@ -219,13 +219,13 @@
     },
     {
       "why": "an explicit context-pack field wins over a hand-typed env row",
-      "form": { "dispatcher": "k8s-cyberia" },
+      "form": { "dispatcher": "k8s-cassini" },
       "env": { "CONTEXT_PACK_REF": "typed" },
       "pack": { "url": "https://git/p.git", "ref": "pinned" },
       "provider": null,
       "sessionId": "s-dup",
       "out": {
-        "dispatcher": "k8s-cyberia",
+        "dispatcher": "k8s-cassini",
         "session_id": "s-dup",
         "timeout": null,
         "reply_url": null,

@@ -386,8 +386,8 @@ mod tests {
 
     #[test]
     fn only_free_text_is_highlighted_not_the_field_clauses() {
-        assert_eq!(free_terms("machine:cyberia tag:wave \"auth token\""), ["auth token"]);
-        assert_eq!(free_terms("machine:cyberia"), Vec::<String>::new());
+        assert_eq!(free_terms("machine:cassini tag:wave \"auth token\""), ["auth token"]);
+        assert_eq!(free_terms("machine:cassini"), Vec::<String>::new());
         assert_eq!(free_terms("auth token"), ["auth", "token"]);
     }
 
@@ -433,18 +433,18 @@ mod tests {
     fn completing_a_value_asks_the_server_then_uses_what_came_back() {
         let mut app = app();
         reduce(&mut app, ListSearchAction::Open);
-        type_in(&mut app, "machine:cy");
+        type_in(&mut app, "machine:ca");
         match reduce(&mut app, ListSearchAction::Complete).as_slice() {
             [Effect::SearchValues { field, q }] => {
                 assert_eq!(field, "machine");
-                assert_eq!(q, "cy");
+                assert_eq!(q, "ca");
             }
             other => panic!("expected a value fetch, got {} effects", other.len()),
         }
 
-        reduce(&mut app, ListSearchAction::ValuesLoaded { values: vec!["cyberia".to_owned()] });
+        reduce(&mut app, ListSearchAction::ValuesLoaded { values: vec!["cassini".to_owned()] });
         assert!(reduce(&mut app, ListSearchAction::Complete).is_empty());
-        assert_eq!(app.list_search.query, "machine:cyberia");
+        assert_eq!(app.list_search.query, "machine:cassini");
     }
 
     #[test]

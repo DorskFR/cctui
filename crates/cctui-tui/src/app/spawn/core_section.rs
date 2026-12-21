@@ -415,11 +415,11 @@ mod tests {
     fn a_row_renders_its_label_its_value_and_a_dash_when_empty() {
         let s = CoreSection::default();
         let mut f = fields();
-        f.machine_id = "cyberia".to_owned();
+        f.machine_id = "cassini".to_owned();
         let lines = s.lines(Some(0), 60, &f);
         let first: String = lines[0].spans.iter().map(|sp| sp.content.as_ref()).collect();
         assert!(first.contains("Machine"));
-        assert!(first.contains("cyberia"));
+        assert!(first.contains("cassini"));
         assert!(first.starts_with('❯'), "the focused row is marked");
 
         let unfocused: String =

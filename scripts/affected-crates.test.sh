@@ -98,6 +98,16 @@ log="$tmp/cargo.log"
 for c in core server tui; do
   printf '#!/usr/bin/env bash\necho "%s ran in $PWD manifest=$CARGO_MANIFEST_DIR args=$*" >>"%s"\n' "$c" "$log" >"$tmp/$c-test"
 done
+# With RENDEZVOUS set, core and tui each wait for the other: they pass only together.
+for pair in core:tui tui:core; do
+  cat >>"$tmp/${pair%%:*}-test" <<EOF
+if [ -n "\${RENDEZVOUS:-}" ]; then
+  touch "\$RENDEZVOUS/${pair%%:*}"
+  for _ in \$(seq 1 50); do [ -e "\$RENDEZVOUS/${pair##*:}" ] && exit 0; sleep 0.1; done
+  exit 1
+fi
+EOF
+done
 printf '#!/usr/bin/env bash\necho "server ran"  >>"%s"\nexit 1\n' "$log" >"$tmp/server-test"
 chmod +x "$tmp"/*-test
 cat >"$stub/cargo" <<EOF
@@ -131,6 +141,25 @@ check "cargo args shape the build" "cargo test --workspace --locked --lib --no-r
   "$(head -n1 "$log")"
 check "binary args reach a plain workspace run" "cargo test --workspace --locked -- --ignored" \
   "$(run_tests tools leaf tui server core cctui-proto cctui-crypto -- --locked -- --ignored >/dev/null; cat "$log")"
+run_jobs() { : >"$log"; CCTUI_TEST_JOBS=2 PATH="$stub:$PATH" bash scripts/affected-crates.sh test "$@" >"$tmp/jobs.out" 2>&1 && echo 0 || echo $?; }
+
+check "jobs: named packages pass" 0 "$(run_jobs core tui -- --locked)"
+check "jobs: every named binary runs, from its crate dir" \
+  "core ran in $repo/crates/core manifest=$repo/crates/core args=
+tui ran in $repo/crates/tui manifest=$repo/crates/tui args=" "$(grep ' ran' "$log" | sort)"
+check "jobs: each binary is reported with its output" 2 "$(grep -c '^     Running ' "$tmp/jobs.out")"
+mkdir -p "$tmp/rendezvous"
+check "jobs: binaries run at the same time" 0 "$(RENDEZVOUS="$tmp/rendezvous" run_jobs core tui -- --locked)"
+check "jobs: a failing binary fails the run" 101 "$(run_jobs server tui core)"
+check "jobs: the others still run" 3 "$(grep -c ' ran' "$log")"
+check "jobs: the failure is named" 1 "$(grep -c 'affected-crates: failed: .*server-test' "$tmp/jobs.out")"
+check "jobs: every package builds once and adds the doc tests" \
+  "cargo test --workspace --locked --doc --
+cargo test --workspace --locked --no-run --message-format=json-render-diagnostics" \
+  "$(run_jobs tools leaf tui server core cctui-proto cctui-crypto -- --locked >/dev/null; grep '^cargo' "$log" | sort)"
+check "jobs: a target selection runs no doc tests" "" \
+  "$(run_jobs tools leaf tui server core cctui-proto cctui-crypto -- --locked --lib >/dev/null; grep -- '--doc' "$log")"
+
 check "no package runs nothing" 0 "$(run_tests)"
 check "no package calls no cargo" "" "$(cat "$log")"
 

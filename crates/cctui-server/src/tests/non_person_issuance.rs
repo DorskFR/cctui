@@ -303,7 +303,11 @@ async fn a_cached_worker_ends_when_its_dispatcher_or_issuer_key_expires() {
 #[tokio::test]
 async fn a_worker_never_outlives_the_dispatcher_running_it() {
     let name = "a_worker_never_outlives_the_dispatcher_running_it";
-    let Some((pool, state)) = state(name).await else { return };
+    let Some((pool, mut state)) = state(name).await else { return };
+    state.dispatchers = std::sync::Arc::new(
+        cctui_server_dispatch::dispatchers::Registry::new()
+            .with_hold(std::time::Duration::from_millis(200)),
+    );
     let me = seed_user(&pool, &USER).await;
     let requester = key(&pool, me, &USER, None).await;
     let (dispatcher_id, dispatcher_key, dispatcher_name) =
