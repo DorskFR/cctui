@@ -56,6 +56,15 @@ pub(super) fn register(r: Routes) -> Routes {
         Authenticated,
     )
     .add(
+        &[Method::POST],
+        "/users/{id}/keys/revoke",
+        "Revoke several of a user's API keys at once, with one outcome per key (self or admin).",
+        post(cctui_server_accounts::identity::admin::revoke_user_keys::<crate::state::AppState>),
+        Authn::Bearer,
+        // In-handler: self or admin, with a human credential; each key as DELETE.
+        Authenticated,
+    )
+    .add(
         &[Method::PATCH],
         "/users/{id}/keys/{kid}/acls",
         "Set a key's scope grant (admin).",
@@ -244,6 +253,98 @@ mod tests {
         assert_eq!(status(&state, &daemon, Method::DELETE, &uri).await, StatusCode::FORBIDDEN);
         assert_eq!(status(&state, &primary, Method::GET, "/me").await, StatusCode::OK);
         cleanup(&pool, &[me]).await;
+    }
+
+    async fn mint(state: &AppState, token: &str, uid: Uuid, label: &str) -> (String, String) {
+        let body = json!({ "label": label, "scopes": ["read"] });
+        let (code, minted) =
+            call(state, token, Method::POST, &format!("/users/{uid}/keys"), Some(body)).await;
+        assert_eq!(code, StatusCode::OK, "{minted}");
+        (minted["key"].as_str().unwrap().to_owned(), minted["id"].as_str().unwrap().to_owned())
+    }
+
+    /// A narrow key revokes what it may and reports the rest: the wider
+    /// primary is refused, an unknown id is not found, and its own key,
+    /// listed first, is revoked last so it can still act on the others.
+    #[tokio::test]
+    async fn bulk_revoke_reports_each_key_and_applies_the_allowed_ones() {
+        let Some((pool, state)) =
+            state("bulk_revoke_reports_each_key_and_applies_the_allowed_ones").await
+        else {
+            return;
+        };
+        let primary = user_token(&mint_secret());
+        let me = seed_user(&pool, &USER, &sha256_hex(&primary)).await;
+        let primary_id = key(&pool, me, &primary, "user", None, &USER).await;
+        let (narrow, narrow_id) = mint(&state, &primary, me, "narrow").await;
+        let (spare, spare_id) = mint(&state, &primary, me, "spare").await;
+        let unknown = Uuid::new_v4().to_string();
+
+        let ids = json!({ "ids": [narrow_id, primary_id, spare_id, unknown] });
+        let (code, body) =
+            call(&state, &narrow, Method::POST, &format!("/users/{me}/keys/revoke"), Some(ids))
+                .await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        let outcomes = body["outcomes"].as_array().unwrap();
+        let got: Vec<(&str, bool)> = outcomes
+            .iter()
+            .map(|o| (o["id"].as_str().unwrap(), o["revoked"].as_bool().unwrap()))
+            .collect();
+        let primary_id = primary_id.to_string();
+        assert_eq!(
+            got,
+            vec![
+                (primary_id.as_str(), false),
+                (spare_id.as_str(), true),
+                (unknown.as_str(), false),
+                (narrow_id.as_str(), true),
+            ],
+            "{body}"
+        );
+        assert!(outcomes[0]["error"].as_str().unwrap().contains("every scope"), "{body}");
+        assert_eq!(outcomes[1]["error"], Value::Null);
+        assert_eq!(outcomes[2]["error"], "key not found");
+
+        assert_eq!(status(&state, &primary, Method::GET, "/me").await, StatusCode::OK);
+        for gone in [&spare, &narrow] {
+            assert_eq!(status(&state, gone, Method::GET, "/me").await, StatusCode::UNAUTHORIZED);
+        }
+        cleanup(&pool, &[me]).await;
+    }
+
+    /// The call-level gates of the single revoke: another user and a
+    /// machine key are refused outright and nothing is revoked.
+    #[tokio::test]
+    async fn bulk_revoke_keeps_the_single_revoke_authorization() {
+        let Some((pool, state)) = state("bulk_revoke_keeps_the_single_revoke_authorization").await
+        else {
+            return;
+        };
+        let owner_token = user_token(&mint_secret());
+        let owner = seed_user(&pool, &USER, &sha256_hex(&owner_token)).await;
+        let kid = key(&pool, owner, &owner_token, "user", None, &USER).await;
+        let other_token = user_token(&mint_secret());
+        let other = seed_user(&pool, &USER, &sha256_hex(&other_token)).await;
+        key(&pool, other, &other_token, "user", None, &USER).await;
+        let daemon = machine_token(&mint_secret());
+        let mid = machine(&pool, owner, &daemon).await;
+        key(&pool, owner, &daemon, "machine", Some(mid), &USER).await;
+
+        let uri = format!("/users/{owner}/keys/revoke");
+        for token in [&other_token, &daemon] {
+            let (code, body) =
+                call(&state, token, Method::POST, &uri, Some(json!({ "ids": [kid] }))).await;
+            assert_eq!(code, StatusCode::FORBIDDEN, "{body}");
+        }
+        assert_eq!(status(&state, &owner_token, Method::GET, "/me").await, StatusCode::OK);
+
+        let many: Vec<String> = (0..=cctui_server_accounts::identity::admin::MAX_BULK_REVOKE)
+            .map(|_| Uuid::new_v4().to_string())
+            .collect();
+        let (code, _) =
+            call(&state, &owner_token, Method::POST, &uri, Some(json!({ "ids": many }))).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "an oversized batch is refused whole");
+        cleanup(&pool, &[owner, other]).await;
     }
 
     /// The `create_user` shape: the primary secret lives in `users.key_hash`

@@ -218,14 +218,21 @@ jobs:
         if: env.WARM_ONLY != 'true'
         run: bash scripts/check-server-crate-deps.test.sh && bash scripts/check-server-crate-deps.sh
 
+  # Two runners: one compile of the whole workspace saturates four cores and
+  # schedules the server's long lib-test target last.
   test:
-    name: cargo test
+    name: cargo test ${{ matrix.group }}
     needs: changes
     if: needs.changes.outputs.rust == 'true' && (needs.changes.outputs.check == 'true' || needs.changes.outputs.warm == 'true')
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [server, rest]
     services:
       postgres:
-        image: pgautoupgrade/pgautoupgrade:18-debian@sha256:5994de3d344b9c9676b571d10ff8259e155013f4e5477c58ceee74a42f6d2d20
+        # Only the server group's tests reach a database; an empty image skips the service.
+        image: ${{ matrix.group == 'server' && 'pgautoupgrade/pgautoupgrade:18-debian@sha256:5994de3d344b9c9676b571d10ff8259e155013f4e5477c58ceee74a42f6d2d20' || '' }}
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -246,8 +253,9 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       WARM_ONLY: ${{ needs.changes.outputs.check != 'true' }}
       AFFECTED_CRATES: ${{ needs.changes.outputs.crates }}
-      SERVER_AFFECTED: ${{ contains(format(' {0} ', needs.changes.outputs.crates), ' cctui-server ') }}
-      BINDINGS_AFFECTED: ${{ contains(format(' {0} ', needs.changes.outputs.crates), ' cctui-proto ') }}
+      GROUP: ${{ matrix.group }}
+      SERVER_AFFECTED: ${{ matrix.group == 'server' && contains(format(' {0} ', needs.changes.outputs.crates), ' cctui-server ') }}
+      BINDINGS_AFFECTED: ${{ matrix.group == 'rest' && contains(format(' {0} ', needs.changes.outputs.crates), ' cctui-proto ') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -260,53 +268,72 @@ jobs:
 
       - name: Keep only the pinned toolchain
         run: rustup toolchain list --quiet | awk -v pinned="$RUST_VERSION" '$1 != pinned && index($1, pinned "-") != 1 { print $1 }' | while read -r tc; do rustup toolchain uninstall "$tc"; done
+      # The group's packages, and those of them this change affects. Every cargo
+      # test below builds the same package selection, so feature unification and
+      # the artifacts stay identical; affected-crates.sh runs a subset of the
+      # binaries without rebuilding.
+      - name: Packages of this group
+        id: group
+        run: |
+          build="$(bash scripts/affected-crates.sh --group "$GROUP" | tr '\n' ' ')"
+          affected="$(comm -12 <(tr ' ' '\n' <<<"$AFFECTED_CRATES" | sed '/^$/d' | sort) <(tr ' ' '\n' <<<"$build" | sed '/^$/d' | sort) | tr '\n' ' ')"
+          echo "build: $build"
+          echo "affected: ${affected:-none}"
+          {
+            echo "CCTUI_TEST_BUILD=${build% }"
+            echo "GROUP_CRATES=${affected% }"
+            echo "BUILD_ARGS=$(for p in $build; do printf -- '-p %s ' "$p"; done)"
+          } >> "$GITHUB_ENV"
+          [ -n "$affected" ] && echo "run=true" >> "$GITHUB_OUTPUT" || echo "run=false" >> "$GITHUB_OUTPUT"
+
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         id: cached
         if: env.WARM_ONLY == 'true'
         with:
+          key: ${{ matrix.group }}
           lookup-only: true
           save-if: false
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
-        if: steps.cached.outputs.cache-hit != 'true'
+        if: steps.cached.outputs.cache-hit != 'true' && (env.WARM_ONLY == 'true' || steps.group.outputs.run == 'true')
         with:
+          key: ${{ matrix.group }}
           save-if: ${{ env.SAVE_RUST_CACHE }}
 
-      # The one compile of the job: every cargo test below keeps the --workspace
-      # selection, so feature unification and the artifacts stay identical.
-      # affected-crates.sh runs a subset of these binaries without rebuilding.
       - name: cargo test --no-run
-        if: steps.cached.outputs.cache-hit != 'true'
-        run: cargo test --workspace --locked --no-run --timings
+        if: steps.cached.outputs.cache-hit != 'true' && (env.WARM_ONLY == 'true' || steps.group.outputs.run == 'true')
+        run: |
+          read -ra args <<<"$BUILD_ARGS"
+          cargo test "${args[@]}" --locked --no-run --timings
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: steps.cached.outputs.cache-hit != 'true'
+        if: steps.cached.outputs.cache-hit != 'true' && (env.WARM_ONLY == 'true' || steps.group.outputs.run == 'true')
         with:
-          name: cargo-test-timings
+          name: cargo-test-timings-${{ matrix.group }}
           path: target/cargo-timings/cargo-timing.html
           retention-days: 7
           if-no-files-found: ignore
 
       - name: Provision the test database
-        if: env.WARM_ONLY != 'true'
+        if: env.WARM_ONLY != 'true' && steps.group.outputs.run == 'true' && matrix.group == 'server'
         run: ./target/debug/cctui-server init-db
 
       - name: cargo test (affected crates)
-        if: env.WARM_ONLY != 'true'
+        if: env.WARM_ONLY != 'true' && steps.group.outputs.run == 'true'
         # Step-level: rust-cache hashes every CC* variable of the job into its key.
         env:
           CCTUI_TEST_JOBS: "3"
         run: |
-          read -ra pkgs <<<"$AFFECTED_CRATES"
+          read -ra pkgs <<<"$GROUP_CRATES"
           bash scripts/affected-crates.sh test "${pkgs[@]}" -- --locked
 
       # Ignored tests that only need the CI database or a throwaway runner. The
       # rest need a live claude/codex/opencode binary and stay manual-only.
       - name: cargo test --ignored (database, fake harness shims)
-        if: env.WARM_ONLY != 'true'
+        if: env.WARM_ONLY != 'true' && steps.group.outputs.run == 'true'
         env:
           CCTUI_TEST_JOBS: "3"
         run: |
-          read -ra pkgs <<<"$AFFECTED_CRATES"
+          read -ra pkgs <<<"$GROUP_CRATES"
           bash scripts/affected-crates.sh test "${pkgs[@]}" -- --locked --bins --lib \
             -- --ignored routes::gateway::mint::db_tests harness_update::
 
@@ -327,11 +354,11 @@ jobs:
           exit 1
 
       - name: cargo test --ignored (against the running server)
-        if: env.WARM_ONLY != 'true'
+        if: env.WARM_ONLY != 'true' && env.SERVER_AFFECTED == 'true'
         env:
           CCTUI_TEST_JOBS: "3"
         run: |
-          read -ra pkgs <<<"$AFFECTED_CRATES"
+          read -ra pkgs <<<"$GROUP_CRATES"
           bash scripts/affected-crates.sh test "${pkgs[@]}" -- --locked --test integration -- --ignored
 
       - name: Server log
@@ -341,12 +368,10 @@ jobs:
       # Reuses the build above: the ts-rs exports are cctui-proto test targets.
       - name: Regenerate webui bindings
         if: env.WARM_ONLY != 'true' && env.BINDINGS_AFFECTED == 'true'
-        env:
-          CCTUI_BINDINGS_CARGO_ARGS: --workspace --locked --lib
-        run: bash webui/scripts/gen-bindings.sh
+        run: CCTUI_BINDINGS_CARGO_ARGS="$BUILD_ARGS --locked --lib" bash webui/scripts/gen-bindings.sh
 
       - name: Committed bindings match the generators
-        if: env.WARM_ONLY != 'true'
+        if: env.WARM_ONLY != 'true' && matrix.group == 'rest'
         run: |
           node webui/scripts/gen-scrub-detectors.mjs
           git add --intent-to-add webui/src/lib/bindings

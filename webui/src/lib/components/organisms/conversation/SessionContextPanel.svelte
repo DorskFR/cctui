@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { Button, Text } from '@dorsk/tsumikit';
 	import ContextPicker from '#lib/components/molecules/ContextPicker.svelte';
+	import { shownTitle } from '#lib/components/molecules/context.logic.ts';
 	import { newerVersion, useAttachContext, useContextItems } from '#lib/queries/index.ts';
 	import type { SessionContextResponse } from '@bindings/SessionContextResponse';
 	import type { ContextSource } from '@bindings/ContextSource';
@@ -58,7 +59,7 @@
 					{#each group.rows as r (r.id)}
 						{@const newer = newerVersion(r, items.data)}
 						<li>
-							<span class="title">{r.title}</span>
+							<span class="title">{shownTitle(r)}</span>
 							<span class="version">v{r.version}</span>
 							{#if r.source}
 								<span class="source" data-part="source" data-source={r.source}

@@ -510,6 +510,8 @@ fn register_session(app: &mut App, session: cctui_proto::models::Session) {
         ended_at: None,
         auto_archive_at: None,
         archived_by: None,
+        archived_at: None,
+        archive_when_done: false,
         keepalive: None,
         last_keepalive_at: None,
         launch_at: None,

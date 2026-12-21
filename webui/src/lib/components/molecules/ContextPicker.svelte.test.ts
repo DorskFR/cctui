@@ -92,6 +92,21 @@ describe('ContextPicker keyboard multi-pick', () => {
 	});
 });
 
+describe('ContextPicker untitled items', () => {
+	it('shows an untitled item by its slug, as a chip and as an option', () => {
+		render(['mango'], [], [item('mango', ''), item('alpha', 'Alpha')]);
+		const chip = document.querySelector('[data-chip="mango"]')?.cloneNode(true) as HTMLElement | undefined;
+		chip?.querySelector('button.action')?.remove();
+		expect(chip?.textContent?.trim()).toBe('mango');
+		input().dispatchEvent(new FocusEvent('focus'));
+		flushSync();
+		const row = document.querySelector('[data-option="mango"]');
+		expect(row?.querySelector('.title')?.textContent).toBe('mango');
+		expect(row?.querySelector('.slug')).toBeNull();
+		expect(document.querySelector('[data-option="alpha"] .slug')?.textContent).toBe('alpha');
+	});
+});
+
 describe('ContextPicker kind badge', () => {
 	const open = () => {
 		input().dispatchEvent(new FocusEvent('focus'));

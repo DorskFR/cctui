@@ -16,7 +16,10 @@ import {
 	providerForAdapter,
 	contextPackEnv,
 	CONTEXT_PACK_ENV,
-	withAliasTargets
+	withAliasTargets,
+	autoHint,
+	modes,
+	modesFor
 } from './options';
 
 const provider = (p: string): AccountProvider => ({ provider: p, id: `id-${p}` }) as AccountProvider;
@@ -294,5 +297,25 @@ describe('accountPickOptions', () => {
 			'',
 			NO_ACCOUNT
 		]);
+	});
+});
+
+describe('the auto permission hint', () => {
+	const autoOf = (harness: string | null) => modesFor(harness).find((md) => md.v === 'auto')?.hint;
+
+	it('names what auto launches for each harness', () => {
+		expect(autoOf('claude-code')).toBe('Classifier approves safe actions, blocks risky ones');
+		expect(autoOf('codex')).toBe('Workspace sandbox, asks when it needs more');
+		expect(autoOf('opencode')).toBe('Read-only reviewer agent, like Ask');
+		expect(autoHint('goose')).toBe('Asks only before risky tools');
+		for (const acp of ['gemini', 'qwen', 'antigravity']) {
+			expect(autoHint(acp)).toBe('Accepts edits, asks before commands');
+		}
+	});
+
+	it('never promises claude a sandbox, and stays neutral without a harness', () => {
+		expect(autoOf('claude-code')).not.toMatch(/sandbox/i);
+		expect(autoOf(null)).toBe("The harness's own auto-approval");
+		expect(modes.find((md) => md.v === 'auto')?.hint).toBe("The harness's own auto-approval");
 	});
 });

@@ -83,7 +83,7 @@
 	let confirming = $state(false);
 	const problems = $derived(contextProblems(draft));
 	const PROBLEM: Record<Problem, () => string> = {
-		title: m.context_page_problem_title,
+		title: m.l2_context_problem_title_long,
 		name: m.context_page_problem_name,
 		abs_path: m.context_page_problem_path,
 		body: m.context_page_problem_body,
@@ -159,7 +159,8 @@
 		<input
 			class="title"
 			aria-label={m.context_page_field_title()}
-			placeholder={m.context_page_field_title()}
+			placeholder={m.l2_context_title_optional()}
+			data-detail-title
 			value={draft.title}
 			oninput={(e) => onTitle(e.currentTarget.value)}
 		/>

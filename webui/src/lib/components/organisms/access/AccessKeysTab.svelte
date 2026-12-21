@@ -2,6 +2,7 @@
 	import type { ApiKeyRow } from '@bindings/ApiKeyRow';
 	import {
 		Button,
+		Checkbox,
 		type Column,
 		ConfirmModal,
 		DataTable,
@@ -11,7 +12,7 @@
 		Timestamp
 	} from '@dorsk/tsumikit';
 	import MachineBadge from '#lib/components/molecules/MachineBadge.svelte';
-	import { useUserActions, useUserKeys } from '#lib/queries/index.ts';
+	import { useMe, useUserActions, useUserKeys } from '#lib/queries/index.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { errMessage } from '#lib/api.ts';
 	import { m } from '#lib/paraglide/messages.js';
@@ -38,6 +39,7 @@
 	} = $props();
 
 	const keys = useUserKeys(() => userId);
+	const me = useMe();
 	const actions = useUserActions();
 	const guard = (p: Promise<unknown>) => p.catch((e: unknown) => toasts.error(errMessage(e)));
 
@@ -45,10 +47,16 @@
 	let mintOpen = $state(false);
 	let editKey = $state<ApiKeyRow | null>(null);
 	let revokeTarget = $state<ApiKeyRow | null>(null);
+	let selecting = $state(false);
+	let selected = $state<string[]>([]);
+	let bulkTarget = $state<ApiKeyRow[] | null>(null);
 
 	const all = $derived(keys.data ?? []);
 	const groups = $derived(splitRevoked(all));
-	const rows = $derived(visibleRows(all, showRevoked));
+	const rows = $derived(selecting ? groups.active : visibleRows(all, showRevoked));
+	const picked = $derived(rows.filter((k) => selected.includes(k.id)));
+	const keyName = (k: ApiKeyRow) => k.label ?? k.key_preview ?? k.id;
+	const isCurrent = (k: ApiKeyRow) => !!k.key_preview && k.key_preview === me.data?.token_preview;
 
 	const columns: Column<ApiKeyRow>[] = [
 		{ key: 'label', label: m.access_col_key(), role: 'title' },
@@ -59,6 +67,13 @@
 		{ key: 'actions', label: '', width: '5rem', nowrap: true, align: 'right', role: 'actions' }
 	];
 
+	function toggle(id: string) {
+		selected = selected.includes(id) ? selected.filter((s) => s !== id) : [...selected, id];
+	}
+	function endSelection() {
+		selecting = false;
+		selected = [];
+	}
 	function mint(label: string | null, scopes: string[]) {
 		guard(
 			actions
@@ -75,15 +90,57 @@
 		guard(actions.revokeKey(userId, key.id).then(() => toasts.ok(m.users_key_revoked())));
 		revokeTarget = null;
 	}
+	async function revokeMany(targets: ApiKeyRow[]) {
+		bulkTarget = null;
+		const byId = new Map(targets.map((k) => [k.id, k]));
+		try {
+			const { outcomes } = await actions.revokeKeys(
+				userId,
+				targets.map((k) => k.id)
+			);
+			const failed = outcomes.filter((o) => !o.revoked);
+			const done = outcomes.length - failed.length;
+			if (done) toasts.ok(m.l4_keys_revoked({ count: done }));
+			if (failed.length) {
+				const details = failed
+					.map((o) => {
+						const k = byId.get(o.id);
+						return `${k ? keyName(k) : o.id}: ${o.error ?? ''}`;
+					})
+					.join('; ');
+				toasts.error(m.l4_keys_not_revoked({ failed: failed.length, total: outcomes.length, details }));
+				selected = failed.map((o) => o.id);
+			} else {
+				endSelection();
+			}
+		} catch (e) {
+			toasts.error(errMessage(e));
+		}
+	}
 </script>
 
 {#snippet colLabel(k: ApiKeyRow)}
 	<span class="lead">
+		{#if selecting}
+			<span class="pick" data-part="pick">
+				<Checkbox
+					label={m.l4_select_key({ key: keyName(k) })}
+					labelHidden
+					size="sm"
+					checked={selected.includes(k.id)}
+					onchange={() => toggle(k.id)}
+				/>
+			</span>
+		{/if}
 		<span class="glyph" title={k.kind}><Icon name={keyIcon(k.kind)} size={15} /></span>
 		{#if k.kind === 'machine'}
-			<MachineBadge name={k.label ?? k.id} id={k.id} hue={null} />
+			<span class="badge" title={k.label ?? k.id}>
+				<MachineBadge name={k.label ?? k.id} id={k.id} hue={null} />
+			</span>
 		{:else}
-			<span class="nm">{k.label ?? m.users_unlabeled()}</span>
+			{@const name = k.label ?? m.users_unlabeled()}
+			<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+			<span class="nm" data-part="key-label" title={name} tabindex="0">{name}</span>
 		{/if}
 	</span>
 {/snippet}
@@ -140,26 +197,55 @@
 {/snippet}
 
 <section class="tbl">
-	<div class="bar">
-		<Text size="xs" tone="faint"
-			>{m.access_counts({ active: groups.active.length, revoked: groups.revoked.length })}</Text
-		>
-		<div class="spacer"></div>
-		{#if groups.revoked.length}
-			<Button variant="link" size="sm" onclick={() => (showRevoked = !showRevoked)}>
-				{showRevoked ? m.access_hide_revoked() : m.access_show_revoked()}
-			</Button>
-		{/if}
-		{#if canMint}
-			<Button variant="primary" size="sm" data-journey="mint-key" onclick={() => (mintOpen = true)}
-				>{m.users_mint_key()}</Button
+	{#if selecting}
+		<div class="selbar" role="group" aria-label={m.l4_selection_bar()} data-part="selection-bar">
+			<Checkbox
+				label={m.l4_select_all_keys()}
+				labelHidden
+				size="sm"
+				checked={rows.length > 0 && picked.length === rows.length}
+				indeterminate={picked.length > 0 && picked.length < rows.length}
+				onchange={(e) => (selected = e.currentTarget.checked ? rows.map((k) => k.id) : [])}
+			/>
+			<Text size="sm" aria-live="polite">{m.l4_selected_count({ count: picked.length })}</Text>
+			<div class="spacer"></div>
+			<Button
+				variant="danger"
+				size="sm"
+				data-journey="revoke-selected"
+				disabled={picked.length === 0}
+				onclick={() => (bulkTarget = picked)}>{m.l4_revoke_selected({ count: picked.length })}</Button
 			>
-		{/if}
-	</div>
+			<Button size="sm" variant="ghost" onclick={endSelection}>{m.l4_done()}</Button>
+		</div>
+	{:else}
+		<div class="bar">
+			<Text size="xs" tone="faint"
+				>{m.access_counts({ active: groups.active.length, revoked: groups.revoked.length })}</Text
+			>
+			<div class="spacer"></div>
+			{#if groups.revoked.length}
+				<Button variant="link" size="sm" onclick={() => (showRevoked = !showRevoked)}>
+					{showRevoked ? m.access_hide_revoked() : m.access_show_revoked()}
+				</Button>
+			{/if}
+			{#if canManage && groups.active.length}
+				<Button size="sm" data-journey="select-keys" onclick={() => (selecting = true)}
+					>{m.l4_select_keys()}</Button
+				>
+			{/if}
+			{#if canMint}
+				<Button variant="primary" size="sm" data-journey="mint-key" onclick={() => (mintOpen = true)}
+					>{m.users_mint_key()}</Button
+				>
+			{/if}
+		</div>
+	{/if}
 	<DataTable
 		{columns}
 		{rows}
 		rowKey={(k) => k.id}
+		onrowclick={selecting ? (k) => toggle(k.id) : undefined}
 		responsive="stack"
 		style="border: 0; border-radius: 0"
 		loading={keys.isLoading}
@@ -201,6 +287,31 @@
 	/>
 {/if}
 
+{#if bulkTarget}
+	{@const picked = bulkTarget}
+	<ConfirmModal
+		open
+		tone="danger"
+		title={m.l4_confirm_title({ count: picked.length })}
+		confirmLabel={m.users_revoke()}
+		onconfirm={() => revokeMany(picked)}
+		oncancel={() => (bulkTarget = null)}
+	>
+		<div class="bulk" data-part="bulk-confirm">
+			<Text size="sm">{m.l4_confirm_lead()}</Text>
+			<ul class="names">
+				{#each picked as k (k.id)}<li>{keyName(k)}</li>{/each}
+			</ul>
+			{#each picked.filter(isCurrent) as k (k.id)}
+				<Text size="sm" tone="danger" data-warn="current">{m.l4_warn_current({ key: keyName(k) })}</Text>
+			{/each}
+			{#each picked.filter((k) => k.kind === 'machine') as k (k.id)}
+				<Text size="sm" tone="warn" data-warn="machine">{m.l4_warn_machine({ key: keyName(k) })}</Text>
+			{/each}
+		</div>
+	</ConfirmModal>
+{/if}
+
 {#if revokeTarget}
 	{@const k = revokeTarget}
 	<ConfirmModal
@@ -226,6 +337,14 @@
 		background: var(--bg-elevated);
 		overflow: hidden;
 	}
+	.selbar {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: var(--sp-2);
+		padding: var(--sp-3) var(--sp-4);
+		border-bottom: 1px solid var(--border);
+	}
 	.bar {
 		display: flex;
 		align-items: center;
@@ -236,7 +355,12 @@
 	.spacer {
 		flex: 1;
 	}
+	.pick {
+		flex: none;
+		display: flex;
+	}
 	.glyph {
+		flex: none;
 		display: grid;
 		place-items: center;
 		color: var(--text-faint);
@@ -247,11 +371,46 @@
 		align-items: center;
 		gap: var(--sp-2);
 	}
+	.badge {
+		min-width: 0;
+		display: inline-flex;
+	}
+	/* Two lines, then the rest on hover (title) or on tap/focus. */
+	/* Stacked cards size the title cell from its content: a zero intrinsic
+	   width lets it share the first row with the actions and wrap inside. */
+	@container (max-width: 47.999rem) {
+		.lead {
+			contain: inline-size;
+		}
+	}
 	.nm {
+		flex: 1 1 auto;
+		min-width: 0;
 		font-weight: var(--fw-medium);
 		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
+		overflow-wrap: anywhere;
+		display: -webkit-box;
+		-webkit-box-orient: vertical;
+		-webkit-line-clamp: 2;
+		line-clamp: 2;
+		border-radius: var(--r-sm);
+	}
+	.nm:focus {
+		-webkit-line-clamp: unset;
+		line-clamp: unset;
+	}
+	.bulk {
+		display: flex;
+		flex-direction: column;
+		gap: var(--sp-2);
+	}
+	.names {
+		margin: 0;
+		padding-inline-start: var(--sp-4);
+		max-height: 12rem;
+		overflow: auto;
+		overflow-wrap: anywhere;
+		font-size: var(--fs-sm);
 	}
 	.mono {
 		font-family: var(--font-mono);

@@ -6,6 +6,7 @@ import { hasFeature } from "#lib/features.svelte.ts";
 import type { CreateUserResponse } from "@bindings/CreateUserResponse";
 import type { MintTokenResponse } from "@bindings/MintTokenResponse";
 import type { MintKeyResponse } from "@bindings/MintKeyResponse";
+import type { RevokeKeysResponse } from "@bindings/RevokeKeysResponse";
 import type { DispatchPolicy } from "@bindings/DispatchPolicy";
 import type { DispatchPolicyRules } from "@bindings/DispatchPolicyRules";
 
@@ -189,6 +190,21 @@ export function useUserActions() {
     revokeKey: async (userId: string, keyId: string) => {
       await api.del<void>(`/users/${userId}/keys/${keyId}`);
       invalUser(userId);
+    },
+    // Each key is revoked on its own: the reply carries one outcome per key,
+    // so a refused key is reported instead of silently left active.
+    revokeKeys: async (
+      userId: string,
+      ids: string[],
+    ): Promise<RevokeKeysResponse> => {
+      try {
+        return await api.post<RevokeKeysResponse>(
+          `/users/${userId}/keys/revoke`,
+          { ids },
+        );
+      } finally {
+        invalUser(userId);
+      }
     },
     setDispatchPolicy: async (
       userId: string,

@@ -2,7 +2,7 @@
 	import { untrack } from 'svelte';
 	import { Badge, Field, Text, Toggle } from '@dorsk/tsumikit';
 	import ContextPicker from '#lib/components/molecules/ContextPicker.svelte';
-	import { sameList } from '#lib/components/molecules/context.logic.ts';
+	import { sameList, shownTitle } from '#lib/components/molecules/context.logic.ts';
 	import { useContextItems, useResolvedContext } from '#lib/queries/index.ts';
 	import { m } from '#lib/paraglide/messages.js';
 
@@ -67,7 +67,7 @@
 				</Toggle>
 				{#if showRules}
 					{#each rules as r (r.id)}
-						<Badge size="sm" title={r.name}>{r.title}</Badge>
+						<Badge size="sm" title={r.name} data-rule={r.name}>{shownTitle(r)}</Badge>
 					{/each}
 				{/if}
 			</div>

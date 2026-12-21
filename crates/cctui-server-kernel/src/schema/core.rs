@@ -129,6 +129,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "gateway_rate_budget",
         sql: include_str!("../../schema/core/0024_gateway_rate_budget.sql"),
     },
+    Migration {
+        version: 25,
+        name: "session_archived_at",
+        sql: include_str!("../../schema/core/0025_session_archived_at.sql"),
+    },
 ];
 
 const LEGACY_LAST: &str = include_str!("../../../../migrations/191_file_blobs.up.sql");

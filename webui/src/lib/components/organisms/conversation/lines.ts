@@ -836,7 +836,18 @@ export function buildLines(
       }
       continue;
     }
-    const produced = toLines(e, ctx, poll);
+    // An AskUserQuestion result carries the answer its question card shows, so
+    // it survives the filter that hides other results.
+    const askResult =
+      e.type === "tool_result" &&
+      (e.tool ||
+        (e.tool_use_id ? callTools.get(e.tool_use_id) : posCallTool)) ===
+        "AskUserQuestion";
+    const produced = toLines(
+      e,
+      askResult ? Object.create(ctx, { visible: { value: () => true } }) : ctx,
+      poll,
+    );
     if (!produced.length) continue;
     if (produced.some((l) => l.role === "user" || l.role === "reset"))
       closeTurn();

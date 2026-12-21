@@ -346,6 +346,8 @@ export const ROUTES = [
   { id: "post_version_self_update", method: "POST", path: "/version/self-update", summary: "Deploy the newer release: the machine's own update hook when it has one, a YOLO agent otherwise (admin).", request: null, response: null, feature: "self_update" },
   { id: "get_version_self_update", method: "GET", path: "/version/self-update", summary: "The most recent update-hook run and where it got to.", request: null, response: null, feature: "self_update" },
   { id: "post_otlp_v1_traces", method: "POST", path: "/otlp/v1/traces", summary: "Forward the webui's OTLP trace export to this server's collector.", request: null, response: null, feature: "observability" },
+  { id: "post_users_by_id_keys_revoke", method: "POST", path: "/users/{id}/keys/revoke", summary: "Revoke several of a user's API keys at once, with one outcome per key (self or admin).", request: "RevokeKeysRequest", response: "RevokeKeysResponse", feature: null },
+  { id: "put_sessions_by_id_auto_archive", method: "PUT", path: "/sessions/{id}/auto-archive", summary: "Archive a session once its current turn ends, or cancel that.", request: "AutoArchiveRequest", response: null, feature: null },
 ] as const satisfies readonly ApiRoute[];
 
 export type RouteId = (typeof ROUTES)[number]['id'];

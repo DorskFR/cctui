@@ -632,6 +632,26 @@ describe('sortSessions', () => {
 		expect(sortSessions(named(), 'name', 'desc').map((s) => s.id)).toEqual(['z', 'm', 'a']);
 	});
 
+	it('sorts a just-archived quiet row above an archived row with a newer message', () => {
+		const rows = [
+			session({
+				id: 'chatty',
+				status: 'archived',
+				last_message_at: '2026-03-01T11:58:00Z',
+				archived_at: '2026-03-01T11:59:00Z'
+			}),
+			session({
+				id: 'quiet',
+				status: 'archived',
+				last_message_at: '2026-03-01T11:00:00Z',
+				archived_at: '2026-03-01T12:00:00Z'
+			})
+		];
+		expect(sortSessions(rows, 'activity').map((s) => s.id)).toEqual(['quiet', 'chatty']);
+		expect(sortSessions(rows, 'activity', 'asc').map((s) => s.id)).toEqual(['chatty', 'quiet']);
+		expect(rows.map((s) => s.id)).toEqual(['chatty', 'quiet']);
+	});
+
 	it('does not mutate the input array', () => {
 		const rows = [session({ id: 'b', name: 'b' }), session({ id: 'a', name: 'a' })];
 		sortSessions(rows, 'name');

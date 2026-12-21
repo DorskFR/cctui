@@ -1,6 +1,10 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
+
+const arm = vi.hoisted(() => vi.fn(async (_id: string, _enabled: boolean) => {}));
+vi.mock('./archiveWhenDone', () => ({ setArchiveWhenDone: arm }));
+
 import AutoArchiveNotice from './AutoArchiveNotice.svelte';
 
 const NOW = Date.parse('2026-09-25T10:00:00Z');
@@ -21,6 +25,8 @@ afterEach(() => {
 });
 
 type Props = {
+	id?: string;
+	archive_when_done?: boolean;
 	status: 'active' | 'inactive' | 'archived';
 	liveness: 'active' | 'stale' | 'dead';
 	bucket: 'working' | 'blocked' | 'done';
@@ -92,5 +98,35 @@ describe('AutoArchiveNotice', () => {
 		expect(notice(auto)).not.toBeNull();
 		expect(auto.querySelector('button')).toBeNull();
 		expect(notice(render(idle({ status: 'archived', archived_by: 'user' })))).toBeNull();
+	});
+});
+
+describe('AutoArchiveNotice: archive when done', () => {
+	const whenDone = () => document.querySelector('[data-testid="archive-when-done-notice"]');
+
+	it('says an armed session archives when its turn ends, ahead of the idle warning', () => {
+		const host = render(idle({ id: 's-1', archive_when_done: true }));
+		expect(whenDone()?.textContent).toContain('archives itself when its turn ends');
+		expect(notice(host)).toBeNull();
+	});
+
+	it('cancels the arm and hides until the list confirms it', async () => {
+		arm.mockClear();
+		render(idle({ id: 's-1', archive_when_done: true }));
+		const cancel = whenDone()?.querySelector('button');
+		expect(cancel).toBeTruthy();
+		cancel?.click();
+		await Promise.resolve();
+		await Promise.resolve();
+		flushSync();
+		expect(arm).toHaveBeenCalledWith('s-1', false);
+		expect(whenDone()).toBeNull();
+	});
+
+	it('stays silent once the session is archived or not armed', () => {
+		render(idle({ id: 's-1', archive_when_done: true, status: 'archived' }));
+		expect(whenDone()).toBeNull();
+		render(idle({ id: 's-1' }));
+		expect(whenDone()).toBeNull();
 	});
 });

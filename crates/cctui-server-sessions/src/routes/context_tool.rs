@@ -20,7 +20,8 @@ use crate::routes::context::reach::hold_agent_reach;
 use crate::routes::context::targets::{self, Targets};
 use crate::routes::context::{
     ContextItem, ContextItemSpec, ContextMatch, KINDS, approval_title, attach_memories, clean_name,
-    clean_spec, count_for_user, db_err, insert, list_for_user, ownership, propose, spec_of, update,
+    clean_spec, count_for_user, db_err, insert, list_for_user, ownership, propose, shown_title,
+    spec_of, update,
 };
 
 pub const SAVES_PER_HOUR: i64 = 20;
@@ -55,7 +56,7 @@ pub fn entry(item: &ContextItem, targets: &Targets) -> ContextToolEntry {
     ContextToolEntry {
         kind: item.kind.clone(),
         name: item.name.clone(),
-        title: item.title.clone(),
+        title: shown_title(item).to_owned(),
         match_: item.match_.clone(),
         match_summary: Some(targets.render(&item.match_)),
         enabled: item.enabled,
@@ -270,11 +271,7 @@ async fn save<S: SessionsContext>(
             let spec = clean_spec(ContextItemSpec {
                 kind: kind.to_owned(),
                 name: name.clone(),
-                title: req
-                    .title
-                    .clone()
-                    .filter(|t| !t.trim().is_empty())
-                    .unwrap_or_else(|| name.clone()),
+                title: req.title.clone().unwrap_or_default(),
                 body: req.body.clone().unwrap_or_default(),
                 match_,
                 enabled: true,

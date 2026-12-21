@@ -14,7 +14,11 @@
 	import { m } from '#lib/paraglide/messages.js';
 	import { compact, hashHue, machineInitial, modelShort, statusBadgeTone } from '#lib/format.ts';
 	import { settings } from '#lib/settings.svelte.ts';
-	import { accountTrafficWarning, draftSavedTitle } from '../../../../routes/sessions/sessions.logic';
+	import {
+		accountTrafficWarning,
+		draftSavedTitle,
+		shownActivityAt
+	} from '../../../../routes/sessions/sessions.logic';
 	import Badges from './Badges.svelte';
 	import DraftActions from './DraftActions.svelte';
 	import Gutter from './Gutter.svelte';
@@ -29,6 +33,7 @@
 	const oneLine = $derived(view.child || settings.state.sessionList.density === 'compact');
 	const pinnable = $derived(!view.child && !actions.selectable && !!actions.onTogglePin);
 	const preview = $derived(s.match_snippet ?? view.lastMsg);
+	const shownAt = $derived(shownActivityAt(s));
 	const machine = $derived(s.machine_name || s.machine_id.slice(0, 8));
 	const branch = $derived(view.branch && !['main', 'master'].includes(view.branch) ? view.branch : null);
 	const model = $derived(
@@ -62,7 +67,7 @@
 
 {#snippet time()}
 	<span class="time" title={view.draft ? draftSavedTitle(s) : undefined}
-		>{#if s.last_message_at}<Timestamp value={s.last_message_at} mode="relative" short tone="faint" size="xs" />{/if}</span
+		>{#if shownAt}<Timestamp value={shownAt} mode="relative" short tone="faint" size="xs" />{/if}</span
 	>
 {/snippet}
 

@@ -9,6 +9,7 @@
 	import PlanCard from '#lib/components/organisms/PlanCard.svelte';
 	import TodoCard from '#lib/components/organisms/TodoCard.svelte';
 	import UserActionsCard from '#lib/components/organisms/UserActionsCard.svelte';
+	import { isAnsweredInTranscript, pairAskAnswers } from './askAnswer';
 	import type { ConversationStream } from './stream.svelte';
 	import type { Line } from './types';
 
@@ -36,6 +37,12 @@
 		const pre = stream.ask?.preamble?.trim();
 		return !!pre && lines.some((l) => l.role === 'assistant' && (l.text ?? '').trim() === pre);
 	});
+	// A prompt replayed after its answer landed (resubscribe, reconnect) would
+	// put the form back under its own answered record.
+	const askAlreadyAnswered = $derived.by(() => {
+		const q = stream.liveAskQuestions?.[0]?.question;
+		return !!q && isAnsweredInTranscript(lines, pairAskAnswers(lines), q);
+	});
 	// Same suppression for the live plan's preamble.
 	const planPreambleInLines = $derived.by(() => {
 		const pre = stream.plan?.preamble?.trim();
@@ -43,7 +50,7 @@
 	});
 </script>
 
-{#if stream.ask}
+{#if stream.ask && !askAlreadyAnswered}
 	<!-- Live AskUserQuestion: the daemon's hook forwards the
 	     structured options, so render the interactive option-card form live.
 	     Older deliveries (no structured payload) fall back to the question

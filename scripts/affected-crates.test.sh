@@ -160,6 +160,29 @@ cargo test --workspace --locked --no-run --message-format=json-render-diagnostic
 check "jobs: a target selection runs no doc tests" "" \
   "$(run_jobs tools leaf tui server core cctui-proto cctui-crypto -- --locked --lib >/dev/null; grep -- '--doc' "$log")"
 
+check "build scope: the build covers only the named packages" \
+  "cargo test -p core -p tui --locked --no-run --message-format=json-render-diagnostics" \
+  "$(: >"$log"; CCTUI_TEST_BUILD="tui core" PATH="$stub:$PATH" bash scripts/affected-crates.sh test core -- --locked >/dev/null 2>&1; head -n1 "$log")"
+check "build scope: all of it is a plain scoped run" "cargo test -p core -p tui --locked --" \
+  "$(: >"$log"; CCTUI_TEST_BUILD="tui core" PATH="$stub:$PATH" bash scripts/affected-crates.sh test core tui -- --locked >/dev/null 2>&1; cat "$log")"
+check "build scope: jobs keep the doc tests in scope" \
+  "cargo test -p core -p tui --locked --doc --
+cargo test -p core -p tui --locked --no-run --message-format=json-render-diagnostics" \
+  "$(CCTUI_TEST_BUILD="core tui" run_jobs core tui -- --locked >/dev/null; grep '^cargo' "$log" | sort)"
+
+check "the server group is the cctui-server family" "" "$(bash scripts/affected-crates.sh --group server | tr '\n' ' ')"
+check "the rest group is every other package" "$everything" "$(bash scripts/affected-crates.sh --group rest | tr '\n' ' ')"
+real_server="$(cd "$here/.." && CCTUI_CARGO_METADATA= bash scripts/affected-crates.sh --group server)"
+real_rest="$(cd "$here/.." && CCTUI_CARGO_METADATA= bash scripts/affected-crates.sh --group rest)"
+check "real workspace: the server group holds the database-tested crates, not the daemon" "yes yes yes no" \
+  "$(for p in cctui-server cctui-server-kernel cctui-telemetry cctui-daemon; do grep -qx "$p" <<<"$real_server" && printf yes || printf no; [ "$p" = cctui-daemon ] || printf ' '; done)"
+check "real workspace: the two groups split every package once" \
+  "$(cd "$here/.." && CCTUI_CARGO_METADATA= bash scripts/affected-crates.sh --all | sort)" "$(printf '%s\n%s\n' "$real_server" "$real_rest" | sort)"
+db_crates="$(cd "$here/.." && grep -rlE '(test_db_url|db_url)\(' crates --include='*.rs' | cut -d/ -f2 | sort -u)"
+check "real workspace: every crate with database tests runs on the server group" "" \
+  "$(comm -23 <(printf '%s\n' "$db_crates") <(printf '%s\n' "$real_server" | sort))"
+check "an unknown group fails" 2 "$(bash scripts/affected-crates.sh --group nope >/dev/null 2>&1 && echo 0 || echo $?)"
+
 check "no package runs nothing" 0 "$(run_tests)"
 check "no package calls no cargo" "" "$(cat "$log")"
 

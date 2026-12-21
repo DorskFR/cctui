@@ -3,7 +3,7 @@
 use super::{sess_read, sess_write};
 use crate::authz::Routes;
 use axum::http::Method;
-use axum::routing::{get, patch, post};
+use axum::routing::{get, patch, post, put};
 use cctui_server_kernel::authz::Authn;
 
 pub(super) fn register(r: Routes) -> Routes {
@@ -37,6 +37,14 @@ pub(super) fn register(r: Routes) -> Routes {
             "/sessions/{id}/auto-approve",
             "Toggle auto-approval of tool-use for a session.",
             post(cctui_server_sessions::routes::sessions::set_auto_approve::<crate::state::AppState>),
+            Authn::Bearer,
+            sess_write(),
+        )
+        .add(
+            &[Method::PUT],
+            "/sessions/{id}/auto-archive",
+            "Archive a session once its current turn ends, or cancel that.",
+            put(cctui_server_sessions::routes::sessions::set_auto_archive::<crate::state::AppState>),
             Authn::Bearer,
             sess_write(),
         )

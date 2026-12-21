@@ -7,7 +7,6 @@
 	import { toasts } from '#lib/toast.svelte.ts';
 	import AccountAvatar from '#lib/components/molecules/AccountAvatar.svelte';
 	import ResourceShares from '#lib/components/molecules/ResourceShares.svelte';
-	import ResetSoonChip from '#lib/components/molecules/ResetSoonChip.svelte';
 	import ProviderColumn from '#lib/components/organisms/accounts/ProviderColumn.svelte';
 	import { accountActions, canEditProvider } from '#lib/components/organisms/accounts/account-editor.logic.ts';
 	import { exhaustedWindow } from '#lib/components/organisms/accounts/pools.logic.ts';
@@ -224,7 +223,6 @@
 				</Text>
 			</span>
 		{/if}
-		<ResetSoonChip rows={usageRows} />
 		{#each redirects as r (r.id)}
 			<Badge
 				size="sm"
@@ -289,6 +287,7 @@
 			<div class="cell">
 				<ProviderColumn
 					provider={p}
+					resetRows={usageRows.filter((e) => e.account_id === p.id)}
 					usageEnabled={enabled}
 					canManage={canEditProvider(p, owned) && !compact}
 					dense={compact}

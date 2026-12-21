@@ -3183,6 +3183,24 @@ pub const ROUTES: &[Route] = &[
         response: None,
         feature: Some(Feature::Observability),
     },
+    Route {
+        id: "post_users_by_id_keys_revoke",
+        method: Method::Post,
+        path: "/users/{id}/keys/revoke",
+        summary: "Revoke several of a user's API keys at once, with one outcome per key (self or admin).",
+        request: Some("RevokeKeysRequest"),
+        response: Some("RevokeKeysResponse"),
+        feature: None,
+    },
+    Route {
+        id: "put_sessions_by_id_auto_archive",
+        method: Method::Put,
+        path: "/sessions/{id}/auto-archive",
+        summary: "Archive a session once its current turn ends, or cancel that.",
+        request: Some("AutoArchiveRequest"),
+        response: None,
+        feature: None,
+    },
 ];
 
 #[cfg(test)]

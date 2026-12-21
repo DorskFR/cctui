@@ -8,6 +8,7 @@
 		dropLast,
 		fuzzyRank,
 		keyOf,
+		shownTitle,
 		togglePick,
 		type PickBy,
 		type Pickable
@@ -87,7 +88,7 @@
 					title={c.name}
 					data-chip={key}
 				>
-					{c.title}
+					{shownTitle(c)}
 				</Badge>
 			{/each}
 		</div>
@@ -132,8 +133,8 @@
 						>{kindLabel(o.kind)}</Badge
 					>
 				{/if}
-				<span class="title">{o.title}</span>
-				<span class="slug">{o.name}</span>
+				<span class="title">{shownTitle(o)}</span>
+				{#if o.title?.trim()}<span class="slug">{o.name}</span>{/if}
 				{#if matched.includes(key)}
 					<span class="match">{m.context_picker_matches_cwd()}</span>
 				{/if}

@@ -46,6 +46,13 @@ describe('AccessUserList', () => {
 		expect(document.body.querySelector('[data-tsu="Dot"]')).toBeNull();
 	});
 
+	it('wraps the meta line and exposes it in full as a title', () => {
+		render([user('ana')], () => '1 machine online');
+		const mt = document.body.querySelector<HTMLElement>('[data-journey-key="ana"] .mt');
+		expect(mt?.getAttribute('title')).toBe('2 machines · 1 machine online');
+		expect(document.body.querySelector('[data-journey-key="ana"] .nm')?.getAttribute('title')).toBe('ana');
+	});
+
 	it('adds nothing when there is no presence to report', () => {
 		render([user('cy')], () => '');
 		expect(metaOf('cy')).toBe('2 machines');

@@ -20,9 +20,10 @@ use cctui_server_kernel::key_authority::{
 };
 
 pub use cctui_proto::api::admin::{
-    ApiKeyRow, CreateUserRequest, CreateUserResponse, MachineRow, MintKeyRequest, MintKeyResponse,
-    RelabelTokenRequest, RenameMachineRequest, RotateResponse, SetAclsRequest, UpdateUserRequest,
-    UserAclsResponse, UserRow, UserTokenRow,
+    ApiKeyRow, CreateUserRequest, CreateUserResponse, KeyRevokeOutcome, MachineRow, MintKeyRequest,
+    MintKeyResponse, RelabelTokenRequest, RenameMachineRequest, RevokeKeysRequest,
+    RevokeKeysResponse, RotateResponse, SetAclsRequest, UpdateUserRequest, UserAclsResponse,
+    UserRow, UserTokenRow,
 };
 
 fn forbid_or(ctx: &AuthContext) -> Result<(), AppError> {
@@ -1044,8 +1045,64 @@ pub async fn revoke_user_key<S: IdentityContext>(
 ) -> Result<StatusCode, AppError> {
     self_or_admin(&ctx, user_id)?;
     require_human(state.pool(), &ctx).await?;
+    revoke_one(&state, &ctx, &headers, user_id, key_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub const MAX_BULK_REVOKE: usize = 500;
+
+/// Revoke several keys in one call (self or admin).
+///
+/// `POST /users/{id}/keys/revoke` applies the single-key rules to each key in
+/// its own transaction and reports one outcome per key, so a refused key
+/// neither blocks nor hides the others. The caller's own key goes last: once
+/// it is revoked the caller can no longer manage the rest.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "revoke_user_keys", user_id = %ctx.user_id, target_user_id = %user_id, count = req.ids.len()))]
+pub async fn revoke_user_keys<S: IdentityContext>(
+    State(state): State<S>,
+    Extension(ctx): Extension<AuthContext>,
+    Path(user_id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(req): Json<RevokeKeysRequest>,
+) -> Result<Json<RevokeKeysResponse>, AppError> {
+    self_or_admin(&ctx, user_id)?;
+    if req.ids.len() > MAX_BULK_REVOKE {
+        return Err(AppError::new(
+            StatusCode::BAD_REQUEST,
+            format!("at most {MAX_BULK_REVOKE} keys per call"),
+        ));
+    }
+    require_human(state.pool(), &ctx).await?;
+    let mut outcomes = Vec::with_capacity(req.ids.len());
+    for key_id in revoke_order(req.ids, ctx.key_id) {
+        let error = match revoke_one(&state, &ctx, &headers, user_id, key_id).await {
+            Ok(()) => None,
+            Err(e) => Some(e.into_parts().1.0.error),
+        };
+        outcomes.push(KeyRevokeOutcome { id: key_id, revoked: error.is_none(), error });
+    }
+    Ok(Json(RevokeKeysResponse { outcomes }))
+}
+
+fn revoke_order(ids: Vec<Uuid>, own: Uuid) -> Vec<Uuid> {
+    let mut seen = std::collections::HashSet::new();
+    let mut order: Vec<Uuid> = ids.into_iter().filter(|id| seen.insert(*id)).collect();
+    if let Some(at) = order.iter().position(|id| *id == own) {
+        order.remove(at);
+        order.push(own);
+    }
+    order
+}
+
+async fn revoke_one<S: IdentityContext>(
+    state: &S,
+    ctx: &AuthContext,
+    headers: &HeaderMap,
+    user_id: Uuid,
+    key_id: Uuid,
+) -> Result<(), AppError> {
     let mut tx = state.pool().begin().await?;
-    may_manage(&mut tx, &ctx, &headers, key_authority::may_manage, user_id, key_id).await?;
+    may_manage(&mut tx, ctx, headers, key_authority::may_manage, user_id, key_id).await?;
     if key_authority::is_env_admin_key(&mut *tx, key_id).await? {
         return Err(AppError::new(StatusCode::FORBIDDEN, ENV_ADMIN));
     }
@@ -1056,7 +1113,7 @@ pub async fn revoke_user_key<S: IdentityContext>(
         state.bus().evict_dispatcher(dispatcher);
     }
     tracing::info!(%user_id, %key_id, "key revoked");
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
 }
 
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "revoke_key_rows", target_user_id = %user_id, key_id = %key_id))]
@@ -1108,6 +1165,14 @@ mod tests {
             panic!("expected a status error");
         };
         assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn bulk_revoke_dedupes_and_takes_the_callers_own_key_last() {
+        let [a, b, own] = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+        assert_eq!(revoke_order(vec![own, a, b, a, own], own), vec![a, b, own]);
+        assert_eq!(revoke_order(vec![b, a], own), vec![b, a], "order kept without the own key");
+        assert!(revoke_order(Vec::new(), own).is_empty());
     }
 
     #[test]

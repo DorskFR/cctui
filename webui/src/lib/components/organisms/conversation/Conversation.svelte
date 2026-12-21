@@ -10,6 +10,7 @@
 	import LivePrompts from './LivePrompts.svelte';
 	import TurnSummaryFooter from './TurnSummaryFooter.svelte';
 	import { latestTodoLineKey } from './format';
+	import { askLineKey, pairAskAnswers } from './askAnswer';
 	import { NO_HEAD_HIDDEN, atHeadOfTranscript, type HeadHidden } from './headHidden';
 	import { copyLineMarkdown, saveLineImage } from './lineActions';
 	import { setBubbleExpansions, type ScrollController } from './scroll.svelte';
@@ -148,6 +149,7 @@
 	const visibleLines = $derived(hiddenOlder > 0 ? lines.slice(hiddenOlder) : lines);
 	const atStart = $derived(atHeadOfTranscript(hiddenOlder, canFetchOlder));
 	const latestTodoKey = $derived(latestTodoLineKey(lines));
+	const asks = $derived(pairAskAnswers(lines));
 	export async function loadOlder() {
 		if (hiddenOlder === 0 && canFetchOlder && onfetcholder) await onfetcholder();
 		scroll.holdForPrepend(() => (renderLimit += RENDER_CHUNK));
@@ -293,18 +295,26 @@
 			</div>
 		{/if}
 		{#each visibleLines as ln, i (ln.key)}
+			{@const lk = askLineKey(ln, hiddenOlder + i)}
+			{@const askOutcome = ln.ask ? asks.outcomes.get(lk) : undefined}
 			{#if ln.followup}
 				<div data-anchor-key={ln.key}>
 					<FollowupMarker mark={ln.followup} onopen={onopengeneration} />
 				</div>
 			{:else if ln.unreadable}
 				<div class="older-row"><Text tone="faint" size="xs">{m.followup_thread_unreadable()}</Text></div>
+			{:else if asks.consumed.has(lk)}
+				<!-- Folded into its question's answered record. -->
+			{:else if ln.ask && askOutcome && askOutcome.kind !== 'none'}
+				<AskQuestionCard questions={ln.ask} interactive={false} outcome={askOutcome} onsubmit={() => {}} />
 			{:else if ln.ask && stream.isDupeOfLiveAsk(ln.ask)}
 				<!-- Suppressed: same question is rendered live below. -->
+			{:else if ln.ask && (asks.settled.has(lk) || archived)}
+				<AskQuestionCard questions={ln.ask} interactive={false} outcome={{ kind: 'none' }} onsubmit={() => {}} />
 			{:else if ln.ask}
 				<AskQuestionCard
 					questions={ln.ask}
-					interactive={i === visibleLines.length - 1 && !archived && !stream.answering && !stream.ask}
+					interactive={!archived && !stream.answering && !stream.ask}
 					onsubmit={(t, p) => stream.answerQuestion(t, p, ln.ask)}
 				/>
 			{:else if ln.plan && stream.plan}

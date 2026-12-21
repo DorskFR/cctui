@@ -45,7 +45,15 @@ user_actions?: UserActionCounts | null, latest_outcome?: SessionOutcome | null,
 /**
  * Absent when the session was delivered no rules and holds no memories.
  */
-context_counts?: ContextCounts | null, has_token_credentials: boolean, account_traffic_observed: boolean, pr_links?: Array<string>, end_reason?: SessionEndReason | null, end_detail?: string | null, ended_at?: string | null, auto_archive_at?: string | null, archived_by?: RemoveInitiator | null, keepalive?: KeepaliveState | null, last_keepalive_at?: string | null, 
+context_counts?: ContextCounts | null, has_token_credentials: boolean, account_traffic_observed: boolean, pr_links?: Array<string>, end_reason?: SessionEndReason | null, end_detail?: string | null, ended_at?: string | null, auto_archive_at?: string | null, archived_by?: RemoveInitiator | null, 
+/**
+ * When the session was last archived; absent while it is not archived.
+ */
+archived_at?: string | null, 
+/**
+ * The session archives itself once its current turn ends.
+ */
+archive_when_done?: boolean, keepalive?: KeepaliveState | null, last_keepalive_at?: string | null, 
 /**
  * Draft only: when the queued launch is due.
  */

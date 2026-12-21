@@ -1459,6 +1459,12 @@ tui = "handled"
 module = "app/effects.rs"
 
 [[route]]
+id = "put_sessions_by_id_auto_archive"
+# PUT /sessions/{id}/auto-archive — Archive a session once its current turn ends, or cancel that.
+tui = "waived"
+reason = "archive-when-done is a composer send option in the webui; the TUI archives by hand"
+
+[[route]]
 id = "post_sessions_by_id_archive"
 # POST /sessions/{id}/archive — Archive a single session.
 tui = "waived"
@@ -1941,6 +1947,12 @@ reason = "administration, spawn drafts, profiles, bookmarks and dispatch live in
 [[route]]
 id = "post_users_by_id_keys"
 # POST /users/{id}/keys — List or mint a user's API keys (self or admin).
+tui = "waived"
+reason = "administration, spawn drafts, profiles, bookmarks and dispatch live in the webui; the TUI keeps the operator loop"
+
+[[route]]
+id = "post_users_by_id_keys_revoke"
+# POST /users/{id}/keys/revoke — Revoke several of a user's API keys at once, with one outcome per key (self or admin).
 tui = "waived"
 reason = "administration, spawn drafts, profiles, bookmarks and dispatch live in the webui; the TUI keeps the operator loop"
 

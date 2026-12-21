@@ -1,11 +1,13 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
-	import { Button, Input, SegmentedControl, Switch, Text, Textarea } from '@dorsk/tsumikit';
+	import { Input, Switch, Text, Textarea } from '@dorsk/tsumikit';
 	import type { ContextMatch } from '@bindings/ContextMatch';
 	import { m } from '#lib/paraglide/messages.js';
 	import { foreignMachines, parsePaths, reachOf, toggleIn } from './context.logic';
 	import { reachedMachines, targetsOf, type RailOwner, type World } from './coverage.logic';
 	import { setReach, toggleTarget, type TargetColumn } from './targets.logic';
+	import Chip from './Chip.svelte';
+	import Segments from './Segments.svelte';
 
 	let {
 		match = $bindable(),
@@ -50,15 +52,15 @@
 </script>
 
 {#snippet chip(id: string, label: string, on: boolean, toggle: () => void)}
-	<Button size="sm" chip pressed={on} title={label} data-chip={id} onclick={toggle}><span class="nm">{label}</span></Button>
+	<Chip {id} {label} pressed={on} onclick={toggle} />
 {/snippet}
 
 <div class="tab" data-applies>
 	{#if showMachines}
 		{#if isAdmin}
 			<div class="sec">{m.context_page_reach_label()}</div>
-			<SegmentedControl
-				size="sm"
+			<Segments
+				accent
 				options={reachOptions}
 				label={m.context_page_reach_label()}
 				bind:value={() => reachOf(match), (v) => (match = setReach(match, v as 'owner' | 'all_users'))}
@@ -162,12 +164,5 @@
 		flex-wrap: wrap;
 		gap: var(--sp-1);
 		min-width: 0;
-	}
-	.nm {
-		display: block;
-		max-width: 14rem;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
 	}
 </style>

@@ -16,6 +16,7 @@ vi.mock('#lib/queries/index.ts', () => {
 	return {
 		useUserAcls: () => q({ user_id: 'u1', scopes: state.ceiling }),
 		useUserKeys: () => q(state.keys),
+		useMe: () => q({ user_id: 'u1', user_name: 'jeanne', token_preview: 'cctui_u_zz…zz' }),
 		useMachines: () => q([]),
 		useTokens: () => q([]),
 		useUserPasskeys: () => q({ passkeys: [] }),

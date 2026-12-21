@@ -88,11 +88,16 @@ export const parsePaths = (text: string) =>
 		.map((p) => p.trim())
 		.filter(Boolean);
 
+/** `title` is a title past the server's cap; a blank one is fine. */
 export type Problem = 'title' | 'name' | 'abs_path' | 'body' | 'body_size';
+
+export const TITLE_MAX = 120;
+
+export { shownTitle } from '#lib/components/molecules/context.logic.ts';
 
 export function contextProblems(spec: ContextItemSpec): Problem[] {
 	const out: Problem[] = [];
-	if (!spec.title?.trim()) out.push('title');
+	if ([...(spec.title ?? '').trim()].length > TITLE_MAX) out.push('title');
 	if (!NAME_RE.test(spec.name ?? '')) out.push('name');
 	if ((spec.match?.paths ?? []).some((p) => !p.startsWith('/'))) out.push('abs_path');
 	if (!spec.body?.trim()) out.push('body');

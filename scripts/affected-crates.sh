@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
 # Usage: affected-crates.sh <base> <head> | --all
 #          Changed workspace packages plus their dependents, one per line.
+#        affected-crates.sh --group server|rest
+#          The packages one CI test runner builds and tests: those with
+#          database tests (the server family and telemetry), or everything else.
 #        affected-crates.sh test <package>... [-- <cargo test args>... [-- <test binary args>...]]
-#          Runs only these packages' test binaries out of the `cargo test
-#          --workspace` build: a -p selection unifies dependency features
-#          differently and rebuilds the dependencies.
+#          Runs only these packages' test binaries out of one build of the
+#          workspace (or of CCTUI_TEST_BUILD): a -p selection of just these
+#          packages unifies dependency features differently and rebuilds them.
 #   CCTUI_CARGO_METADATA  `cargo metadata --no-deps` JSON to use instead of cargo
 #   CCTUI_TEST_JOBS       test binaries run at once (default 1); each one's
 #                         output is printed whole when it ends
+#   CCTUI_TEST_BUILD      packages `test` builds instead of the whole workspace
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -23,6 +27,18 @@ metadata() {
 
 meta="$(metadata)"
 mapfile -t members < <(jq -r '.packages[].name' <<<"$meta" | sort)
+
+# Packages with database-backed tests: only the server runner has Postgres.
+db_group='^cctui-(server(-.*)?|telemetry)$'
+
+if [ "${1:-}" = --group ]; then
+  case "${2:-}" in
+    server) printf '%s\n' "${members[@]}" | grep -E "$db_group" ;;
+    rest) printf '%s\n' "${members[@]}" | grep -vE "$db_group" ;;
+    *) echo "affected-crates: unknown group '${2:-}'" >&2; exit 2 ;;
+  esac
+  exit 0
+fi
 
 if [ "${1:-}" = test ]; then
   shift
@@ -43,15 +59,23 @@ if [ "${1:-}" = test ]; then
     exit 0
   fi
   jobs="${CCTUI_TEST_JOBS:-1}"
+  scope=(--workspace)
+  in_scope=("${members[@]}")
+  if [ -n "${CCTUI_TEST_BUILD:-}" ]; then
+    read -ra in_scope <<<"$CCTUI_TEST_BUILD"
+    mapfile -t in_scope < <(printf '%s\n' "${in_scope[@]}" | sort -u)
+    scope=()
+    for p in "${in_scope[@]}"; do scope+=(-p "$p"); done
+  fi
   everything=""
-  if [ "$(printf '%s\n' "${wanted[@]}" | sort -u)" = "$(printf '%s\n' "${members[@]}")" ]; then
+  if [ "$(printf '%s\n' "${wanted[@]}" | sort -u)" = "$(printf '%s\n' "${in_scope[@]}")" ]; then
     everything=1
-    [ "$jobs" -gt 1 ] || exec cargo test --workspace ${cargo_args[@]+"${cargo_args[@]}"} -- "$@"
+    [ "$jobs" -gt 1 ] || exec cargo test "${scope[@]}" ${cargo_args[@]+"${cargo_args[@]}"} -- "$@"
   fi
 
   manifests="$(jq -r --arg names "${wanted[*]}" \
     '($names | split(" ")) as $w | .packages[] | select(.name | IN($w[])) | .manifest_path' <<<"$meta")"
-  exes="$(cargo test --workspace ${cargo_args[@]+"${cargo_args[@]}"} --no-run --message-format=json-render-diagnostics |
+  exes="$(cargo test "${scope[@]}" ${cargo_args[@]+"${cargo_args[@]}"} --no-run --message-format=json-render-diagnostics |
     jq -r --arg manifests "$manifests" '
       ($manifests | split("\n")) as $m
       | select(.reason == "compiler-artifact" and .profile.test and .executable != null)
@@ -99,8 +123,8 @@ if [ "${1:-}" = test ]; then
       [ "$running" -lt "$jobs" ] || reap
       n=$((n + 1))
       if [ "$exe" = --doc ]; then
-        cargo test --workspace ${cargo_args[@]+"${cargo_args[@]}"} --doc -- "$@" >"$logs/$n" 2>&1 &
-        label[$!]="doc tests (workspace)"
+        cargo test "${scope[@]}" ${cargo_args[@]+"${cargo_args[@]}"} --doc -- "$@" >"$logs/$n" 2>&1 &
+        label[$!]="doc tests"
       else
         (cd "$dir" && CARGO_MANIFEST_DIR="$dir" "$exe" "$@") >"$logs/$n" 2>&1 &
         label[$!]="${exe#"$PWD/"} (${dir#"$PWD/"})"

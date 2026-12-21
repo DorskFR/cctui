@@ -125,3 +125,86 @@ async fn an_automatic_archive_never_removes_a_working_child() {
     assert_eq!(detail["children"], 1);
     assert_eq!(detail["children_live"], 1);
 }
+
+async fn reply(pool: &sqlx::PgPool, id: &str) {
+    sqlx::query(
+        "INSERT INTO stream_events (session_id, event_type, payload) \
+         VALUES ($1, 'message', '{\"role\": \"assistant\", \"text\": \"wrapped up\"}')",
+    )
+    .bind(id)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn metadata_of(pool: &sqlx::PgPool, id: &str) -> Value {
+    sqlx::query_scalar("SELECT metadata FROM sessions WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_session_armed_from_the_composer_archives_when_the_next_turn_ends() {
+    let Some(url) = cctui_server_kernel::test_support::db_url("auto_archive_armed_live") else {
+        return;
+    };
+    let pool = sqlx::PgPool::connect(&url).await.expect("connect test db");
+    let state = AppState::for_test(pool.clone());
+    let (uid, machine) = seed_user_machine(&pool, "aa-armed").await;
+    let parent = seed_session(&pool, uid, machine, Some("wrap")).await;
+    let child = seed_session(&pool, uid, machine, Some("helper")).await;
+    set_signals(&pool, &parent, None, DONE, json!({})).await;
+    set_signals(&pool, &child, Some(&parent), WORKING, json!({"relation": "subagent"})).await;
+
+    assert!(cctui_server_sessions::auto_archive::arm(&pool, &parent, true).await.unwrap());
+    run(&state, Some(uid)).await;
+    assert_eq!(status_of(&pool, &parent).await, "active", "the done is the previous turn's");
+
+    set_signals(&pool, &parent, None, WORKING, metadata_of(&pool, &parent).await).await;
+    reply(&pool, &parent).await;
+    run(&state, Some(uid)).await;
+    assert_eq!(status_of(&pool, &parent).await, "active", "the turn is still running");
+
+    set_signals(&pool, &parent, None, DONE, metadata_of(&pool, &parent).await).await;
+    run(&state, Some(uid)).await;
+    assert_eq!(status_of(&pool, &parent).await, "active", "a child is still working");
+
+    set_signals(&pool, &child, None, DONE, json!({"relation": "subagent"})).await;
+    run(&state, Some(uid)).await;
+    assert_eq!(status_of(&pool, &parent).await, "archived");
+    let metadata = metadata_of(&pool, &parent).await;
+    assert_eq!(metadata["auto_archive"], false, "consumed: {metadata}");
+    assert!(metadata.get("auto_archive_armed_at").is_none(), "{metadata}");
+    assert_eq!(archived_detail(&pool, &parent).await["initiator"], "automatic");
+}
+
+#[tokio::test]
+async fn a_cancelled_arm_leaves_the_session_listed() {
+    let Some(url) = cctui_server_kernel::test_support::db_url("auto_archive_armed_cancel") else {
+        return;
+    };
+    let pool = sqlx::PgPool::connect(&url).await.expect("connect test db");
+    let state = AppState::for_test(pool.clone());
+    let (uid, machine) = seed_user_machine(&pool, "aa-cancel").await;
+    let id = seed_session(&pool, uid, machine, Some("keep")).await;
+    set_signals(&pool, &id, None, DONE, json!({})).await;
+
+    assert!(cctui_server_sessions::auto_archive::arm(&pool, &id, true).await.unwrap());
+    assert!(cctui_server_sessions::auto_archive::arm(&pool, &id, false).await.unwrap());
+    reply(&pool, &id).await;
+    run(&state, Some(uid)).await;
+    assert_eq!(status_of(&pool, &id).await, "active");
+    assert_eq!(metadata_of(&pool, &id).await["auto_archive"], false);
+
+    sqlx::query("UPDATE sessions SET status = 'archived' WHERE id = $1")
+        .bind(&id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        !cctui_server_sessions::auto_archive::arm(&pool, &id, true).await.unwrap(),
+        "an archived session cannot be armed"
+    );
+}
