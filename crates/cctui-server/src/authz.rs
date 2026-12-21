@@ -255,6 +255,7 @@ mod tests {
             "/auth/device/{user_code}/decision",
             "/users/{id}/acls",
             "/users/{id}/keys",
+            "/users/{id}/keys/revoke",
             "/users/{id}/keys/{kid}",
             "/users/{id}/tokens",
             // `user_id`-filtered SQL in the handler.
