@@ -194,8 +194,8 @@ pub fn clean_spec(spec: ContextItemSpec) -> Result<ContextItemSpec, AppError> {
         return Err(bad("kind must be memory, prompt or rule"));
     }
     let title = spec.title.trim().to_owned();
-    if title.is_empty() || title.chars().count() > 120 {
-        return Err(bad("title is required (max 120)"));
+    if title.chars().count() > 120 {
+        return Err(bad("title is too long (max 120)"));
     }
     if kind == "rule" && spec.body.len() > MAX_RULE_BODY {
         return Err(bad("a rule body is too long (max 4KiB)"));
@@ -261,6 +261,27 @@ pub fn spec_of(item: &ContextItem) -> ContextItemSpec {
         enabled: item.enabled,
     }
 }
+
+/// The title an item is shown and delivered under: a blank title stands for
+/// its slug, so a later rename of the slug carries through.
+#[must_use]
+pub fn shown_title(item: &ContextItem) -> &str {
+    let title = item.title.trim();
+    if title.is_empty() { &item.name } else { title }
+}
+
+/// `item` with [`shown_title`] written in, for whatever leaves the server
+/// for a session or a daemon.
+#[must_use]
+pub fn titled(mut item: ContextItem) -> ContextItem {
+    if item.title.trim().is_empty() {
+        item.title.clone_from(&item.name);
+    }
+    item
+}
+
+/// SQL ordering by [`shown_title`].
+const BY_TITLE: &str = "lower(coalesce(nullif(btrim(title), ''), name)), name";
 
 /// What a launch is resolved against.
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -364,7 +385,11 @@ pub fn resolve_rules(items: &[ContextItem], scope: &SpawnScope) -> Vec<ContextIt
     let mut rules: Vec<ContextItem> =
         items.iter().filter(|i| i.kind == "rule" && scope_matches(i, scope)).cloned().collect();
     rules.sort_by(|a, b| {
-        (a.title.to_lowercase(), &a.name, a.id).cmp(&(b.title.to_lowercase(), &b.name, b.id))
+        (shown_title(a).to_lowercase(), &a.name, a.id).cmp(&(
+            shown_title(b).to_lowercase(),
+            &b.name,
+            b.id,
+        ))
     });
     cap_rules(rules)
 }
@@ -395,9 +420,9 @@ fn cap_rules(rules: Vec<ContextItem>) -> Vec<ContextItem> {
 /// than inherited from whatever order the rows were read in.
 fn sort_for_delivery(items: &mut [ContextItem]) {
     items.sort_by(|a, b| {
-        (a.kind != "memory", a.title.to_lowercase(), a.id).cmp(&(
+        (a.kind != "memory", shown_title(a).to_lowercase(), a.id).cmp(&(
             b.kind != "memory",
-            b.title.to_lowercase(),
+            shown_title(b).to_lowercase(),
             b.id,
         ))
     });
@@ -428,7 +453,7 @@ pub fn resolve_for_spawn(
     chosen.truncate(MAX_ITEMS_PER_SPAWN);
     let mut out = resolve_rules(&with_shared(items, shared), scope);
     out.extend(chosen);
-    out
+    out.into_iter().map(titled).collect()
 }
 
 fn with_shared(items: &[ContextItem], shared: &[ContextItem]) -> Vec<ContextItem> {
@@ -449,7 +474,7 @@ pub fn attached_ref(item: &ContextItem) -> AttachedContextRef {
         id: item.id.to_string(),
         kind: item.kind.clone(),
         name: item.name.clone(),
-        title: item.title.clone(),
+        title: shown_title(item).to_owned(),
         version: item.version,
         source: None,
     }
@@ -462,14 +487,14 @@ pub fn render_memories(items: &[ContextItem]) -> String {
     use std::fmt::Write as _;
     let mut out = String::from("# Session context\n");
     for note in items {
-        let _ = write!(out, "\n## {}\n\n{}\n", note.title.trim(), note.body.trim());
+        let _ = write!(out, "\n## {}\n\n{}\n", shown_title(note), note.body.trim());
     }
     out
 }
 
 pub async fn list_for_user(pool: &PgPool, user_id: Uuid) -> Result<Vec<ContextItem>, sqlx::Error> {
     let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {COLS} FROM context_items WHERE user_id = $1 ORDER BY kind, lower(title), name"
+        "SELECT {COLS} FROM context_items WHERE user_id = $1 ORDER BY kind, {BY_TITLE}"
     )))
     .bind(user_id)
     .fetch_all(pool)
@@ -489,7 +514,7 @@ pub async fn list_shared_rules(
             AND filters->>'reach' = 'all_users' \
             AND EXISTS (SELECT 1 FROM user_acls a \
                          WHERE a.user_id = context_items.user_id AND a.scope = 'admin') \
-          ORDER BY lower(title), name"
+          ORDER BY {BY_TITLE}"
     )))
     .bind(user_id)
     .fetch_all(pool)
@@ -534,7 +559,7 @@ async fn launch_rules(pool: &PgPool, scope: &StoredScope) -> Result<Vec<ContextI
         list_for_user(pool, scope.user_id),
         list_shared_rules(pool, scope.user_id)
     )?;
-    Ok(resolve_rules(&with_shared(&own, &shared), &scope.coords))
+    Ok(resolve_rules(&with_shared(&own, &shared), &scope.coords).into_iter().map(titled).collect())
 }
 
 pub async fn get_many(pool: &PgPool, ids: &[Uuid]) -> Result<Vec<ContextItem>, sqlx::Error> {
@@ -542,7 +567,7 @@ pub async fn get_many(pool: &PgPool, ids: &[Uuid]) -> Result<Vec<ContextItem>, s
         return Ok(Vec::new());
     }
     let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {COLS} FROM context_items WHERE id = ANY($1) ORDER BY kind, lower(title), name"
+        "SELECT {COLS} FROM context_items WHERE id = ANY($1) ORDER BY kind, {BY_TITLE}"
     )))
     .bind(ids)
     .fetch_all(pool)
@@ -975,7 +1000,7 @@ pub async fn for_launch(pool: &PgPool, session_id: &str, with_rules: bool) -> Ve
         }
     }
     let frozen = match get_many(pool, &ids).await {
-        Ok(items) => items.into_iter().filter(|i| i.kind != "rule").collect(),
+        Ok(items) => items.into_iter().filter(|i| i.kind != "rule").map(titled).collect(),
         Err(e) => {
             tracing::warn!(%session_id, error = %e, "context item lookup failed");
             Vec::new()
@@ -1330,24 +1355,26 @@ pub struct ResolveQuery {
 /// The user and coordinates a launch at `q` resolves against.
 ///
 /// As the spawn and dispatch paths record them: an admin's spawn on another
-/// user's machine belongs to that user. With no machine, a machine of the
-/// caller's.
+/// user's machine belongs to that user, its labels are mapped onto that
+/// user's, and a blank adapter is the one the spawn defaults to. With no
+/// machine, a machine of the caller's.
 pub async fn preview_scope(
     pool: &PgPool,
     ctx: &AuthContext,
     q: ResolveQuery,
 ) -> Result<StoredScope, AppError> {
     let blank = |s: Option<String>| s.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+    let label_ids: Vec<String> = q
+        .labels
+        .unwrap_or_default()
+        .split(',')
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
     let mut coords = SpawnScope {
         machine_id: None,
         working_dir: blank(q.working_dir),
-        label_ids: q
-            .labels
-            .unwrap_or_default()
-            .split(',')
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .collect(),
+        label_ids,
         adapter: blank(q.adapter),
         machine_owner: None,
         dispatch: None,
@@ -1364,12 +1391,48 @@ pub async fn preview_scope(
         coords.machine_owner = Some(ctx.user_id);
         return Ok(StoredScope { user_id: ctx.user_id, coords, dispatched: false });
     };
-    let owner = machine_owner(pool, &machine)
-        .await
-        .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "no such machine"))?;
-    coords.machine_id = Some(machine);
+    let no_machine = || AppError::new(StatusCode::NOT_FOUND, "no such machine");
+    let machine = Uuid::parse_str(&machine).map_err(|_| no_machine())?;
+    let owner = machine_owner(pool, &machine.to_string()).await.ok_or_else(no_machine)?;
+    coords.label_ids = owner_labels(pool, &coords.label_ids, ctx.owner_filter(), owner).await;
+    coords.machine_id = Some(machine.to_string());
     coords.machine_owner = Some(owner);
+    coords.adapter =
+        Some(coords.adapter.unwrap_or_else(|| cctui_proto::harness::HARNESS_CLAUDE_CODE.into()));
     Ok(StoredScope { user_id: ctx.owner_filter().unwrap_or(owner), coords, dispatched: false })
+}
+
+/// The labels a spawn would carry, in `owner`'s vocabulary.
+///
+/// As [`crate::spawn_labels::for_spawn`] maps them, without creating the
+/// owner's copies: a label the owner lacks matches none of its rules yet.
+async fn owner_labels(
+    pool: &PgPool,
+    label_ids: &[String],
+    visible_to: Option<Uuid>,
+    owner: Uuid,
+) -> Vec<String> {
+    let requested = crate::spawn_labels::parse_label_ids(label_ids);
+    if requested.is_empty() {
+        return Vec::new();
+    }
+    let mapped: Result<Vec<Uuid>, sqlx::Error> = sqlx::query_scalar(
+        "SELECT DISTINCT o.id FROM labels r \
+           JOIN labels o ON o.user_id = $2 AND lower(o.name) = lower(r.name) \
+          WHERE r.id = ANY($1) AND ($3::uuid IS NULL OR r.user_id = $3)",
+    )
+    .bind(&requested)
+    .bind(owner)
+    .bind(visible_to)
+    .fetch_all(pool)
+    .await;
+    match mapped {
+        Ok(ids) => ids.iter().map(ToString::to_string).collect(),
+        Err(e) => {
+            tracing::warn!(error = %e, "could not map the preview labels");
+            Vec::new()
+        }
+    }
 }
 
 /// `GET /context/resolve`.
@@ -1378,11 +1441,13 @@ pub async fn resolve_items<S: SessionsContext>(
     Extension(ctx): Extension<AuthContext>,
     Query(q): Query<ResolveQuery>,
 ) -> Result<Json<ResolvedContextResponse>, AppError> {
+    let organising = state.config().features.contains(cctui_proto::features::Feature::Organising);
+    let q = ResolveQuery { labels: q.labels.filter(|_| organising), ..q };
     let scope = preview_scope(state.pool(), &ctx, q).await?;
     let own = list_for_user(state.pool(), scope.user_id).await?;
     Ok(Json(ResolvedContextResponse {
         rules: launch_rules(state.pool(), &scope).await?,
-        memories: matching_memories(&own, &scope.coords),
+        memories: matching_memories(&own, &scope.coords).into_iter().map(titled).collect(),
     }))
 }
 
@@ -1963,7 +2028,32 @@ mod tests {
 
         let mut blank = spec("memory", "user", None);
         blank.title = "   ".to_owned();
-        assert!(clean_spec(blank).is_err());
+        assert_eq!(clean_spec(blank).expect("a title is optional").title, "");
+        let mut long = spec("memory", "user", None);
+        long.title = "t".repeat(121);
+        assert!(clean_spec(long).is_err(), "a title keeps its 120-char cap");
+    }
+
+    #[test]
+    fn a_blank_title_shows_delivers_and_sorts_as_its_slug() {
+        let mut untitled = rule("zeta", ContextMatch::default());
+        untitled.title = String::new();
+        let mut titled_rule = rule("alpha", ContextMatch::default());
+        titled_rule.title = "Middle".into();
+        assert_eq!(shown_title(&untitled), "zeta");
+        assert_eq!(shown_title(&titled_rule), "Middle");
+        assert_eq!(attached_ref(&untitled).title, "zeta");
+
+        let mut early = rule("aardvark", ContextMatch::default());
+        early.title = "  ".into();
+        let got = resolve_for_spawn(&[untitled, titled_rule, early], &[], &[], &home());
+        assert_eq!(names(&got), ["aardvark", "alpha", "zeta"], "sorted by the shown title");
+        assert!(got.iter().all(|r| r.title == shown_title(r)), "delivered with the slug filled");
+
+        let mut note = item("memory", "ops", "user", None);
+        note.title = String::new();
+        let doc = render_memories(&[note]);
+        assert!(doc.contains("## ops\n\nbody of ops\n"), "{doc}");
     }
 
     #[test]
@@ -3201,5 +3291,158 @@ mod tests {
         assert!(ghost.is_err(), "an unknown machine");
 
         drop_reach_seed(&pool, &[a, b], &[]).await;
+    }
+
+    /// The create and update routes' write path, with no title.
+    #[tokio::test]
+    async fn an_item_saves_without_a_title_and_launches_under_its_slug() {
+        let Some(pool) = test_pool("context_untitled").await else { return };
+        let uid = seed_user(&pool).await;
+        let me = caller(uid, false);
+        let blank = |kind: &str, name: &str| ContextItemSpec {
+            kind: kind.into(),
+            name: name.into(),
+            title: String::new(),
+            body: format!("{name} body"),
+            enabled: true,
+            ..ContextItemSpec::default()
+        };
+        let create = |spec: ContextItemSpec| {
+            let (pool, me) = (pool.clone(), me.clone());
+            async move {
+                let spec = reach::resolve_owned_spec(&pool, &me, clean_spec(spec)?, &[]).await?;
+                insert(&pool, me.user_id, &spec, None, None).await.map_err(db_err)
+            }
+        };
+        let rule_item = create(blank("rule", "house-style")).await.expect("create untitled rule");
+        let note = create(blank("memory", "ops-notes")).await.expect("create untitled memory");
+        assert_eq!((rule_item.title.as_str(), note.title.as_str()), ("", ""), "stored blank");
+
+        let mut edit = spec_of(&rule_item);
+        edit.body = "edited".into();
+        let edit = clean_spec(edit).expect("an update with no title is valid");
+        let edited = update(&pool, uid, rule_item.id, &edit, None).await.expect("update");
+        assert_eq!(edited.expect("found").title, "");
+
+        let key = format!("ctx-key-{}", Uuid::new_v4());
+        let stored =
+            StoredScope { user_id: uid, coords: owned_at(uid, "codex", "/w"), dispatched: false };
+        remember_intent(&pool, &key, std::slice::from_ref(&note), &stored).await;
+        let launched = only(for_launch(&pool, &key, true).await, &[uid]);
+        let headings: Vec<(&str, &str)> =
+            launched.iter().map(|i| (i.name.as_str(), i.title.as_str())).collect();
+        assert_eq!(headings, [("house-style", "house-style"), ("ops-notes", "ops-notes")]);
+        assert!(render_memories(&launched[1..]).contains("## ops-notes\n"));
+
+        drop_reach_seed(&pool, &[uid], &[key]).await;
+    }
+
+    async fn seed_label(pool: &PgPool, owner: Uuid, name: &str) -> Uuid {
+        sqlx::query_scalar(
+            "INSERT INTO labels (name, color, user_id) VALUES ($1, '#abcdef', $2) RETURNING id",
+        )
+        .bind(name)
+        .bind(owner)
+        .fetch_one(pool)
+        .await
+        .expect("seed label")
+    }
+
+    /// The spawn dialog's "N rules apply" lists exactly what the launch delivers.
+    ///
+    /// An admin previews a launch on another user's machine, as the spawn
+    /// route records it.
+    #[tokio::test]
+    async fn the_preview_lists_exactly_the_rules_the_launch_delivers() {
+        let Some(pool) = test_pool("context_preview_parity").await else { return };
+        let (a, b) = (seed_user(&pool).await, seed_user(&pool).await);
+        let (mb, elsewhere) = (seed_machine(&pool, b).await, seed_machine(&pool, b).await);
+        let group: Uuid = sqlx::query_scalar(
+            "INSERT INTO machine_groups (user_id, name, machine_ids) VALUES ($1, 'fleet', $2) \
+             RETURNING id",
+        )
+        .bind(b)
+        .bind(vec![mb])
+        .fetch_one(&pool)
+        .await
+        .expect("seed group");
+        let label = format!("lbl-{}", Uuid::new_v4());
+        let (la, lb) = (seed_label(&pool, a, &label).await, seed_label(&pool, b, &label).await);
+
+        let rules = [
+            ("all-machines", ContextMatch::default()),
+            (
+                "on-group",
+                ContextMatch { groups: vec![group.to_string()], ..ContextMatch::default() },
+            ),
+            (
+                "on-machine",
+                ContextMatch { machines: vec![mb.to_string()], ..ContextMatch::default() },
+            ),
+            (
+                "other-machine",
+                ContextMatch { machines: vec![elsewhere.to_string()], ..ContextMatch::default() },
+            ),
+            ("in-dir", ContextMatch { paths: vec!["/w/repo".into()], ..ContextMatch::default() }),
+            (
+                "other-dir",
+                ContextMatch { paths: vec!["/w/else".into()], ..ContextMatch::default() },
+            ),
+            ("labelled", ContextMatch { labels: vec![lb.to_string()], ..ContextMatch::default() }),
+            (
+                "claude-only",
+                ContextMatch { adapters: vec!["claude-code".into()], ..ContextMatch::default() },
+            ),
+            (
+                "codex-only",
+                ContextMatch { adapters: vec!["codex".into()], ..ContextMatch::default() },
+            ),
+        ];
+        for (name, filter) in rules {
+            insert(&pool, b, &rule_spec(name, "body", filter), None, None).await.expect("rule");
+        }
+
+        let admin = caller(a, true);
+        let q = ResolveQuery {
+            machine_id: Some(mb.to_string().to_uppercase()),
+            working_dir: Some("/w/repo/sub".into()),
+            labels: Some(la.to_string()),
+            ..ResolveQuery::default()
+        };
+        let preview = launch_rules(&pool, &preview_scope(&pool, &admin, q).await.expect("preview"))
+            .await
+            .expect("preview rules");
+
+        let launch = StoredScope {
+            user_id: admin.owner_filter().unwrap_or(b),
+            coords: SpawnScope {
+                machine_id: Some(mb.to_string()),
+                working_dir: Some("/w/repo/sub".into()),
+                label_ids: crate::spawn_labels::for_spawn(&pool, &[la.to_string()], None, b).await,
+                adapter: Some(cctui_proto::harness::HARNESS_CLAUDE_CODE.into()),
+                machine_owner: Some(b),
+                dispatch: None,
+            },
+            dispatched: false,
+        };
+        let key = format!("ctx-key-{}", Uuid::new_v4());
+        remember_intent(&pool, &key, &[], &launch).await;
+        let launched = for_launch(&pool, &key, true).await;
+
+        let want = ["all-machines", "claude-only", "in-dir", "labelled", "on-group", "on-machine"];
+        assert_eq!(names(&only(launched, &[b])), want, "what the launch delivers");
+        assert_eq!(names(&only(preview, &[b])), want, "the preview lists the same rules");
+
+        sqlx::query("DELETE FROM machine_groups WHERE user_id = $1")
+            .bind(b)
+            .execute(&pool)
+            .await
+            .ok();
+        sqlx::query("DELETE FROM labels WHERE user_id = ANY($1)")
+            .bind(vec![a, b])
+            .execute(&pool)
+            .await
+            .ok();
+        drop_reach_seed(&pool, &[a, b], &[key]).await;
     }
 }

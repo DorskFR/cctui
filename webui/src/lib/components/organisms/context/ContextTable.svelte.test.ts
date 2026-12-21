@@ -78,6 +78,14 @@ describe('ContextTable', () => {
 		expect(slug.compareDocumentPosition(title) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 	});
 
+	it('labels an untitled row by its slug alone', () => {
+		render([item({ name: 'cli-tools', title: '' })]);
+		const entry = document.querySelector('[data-row="cli-tools"] .c-entry');
+		expect(entry?.querySelector('[data-slug]')?.textContent).toBe('cli-tools');
+		expect(entry?.querySelector('[data-title]')).toBeNull();
+		expect(entry?.querySelector('.entry')?.getAttribute('title')).toBe('cli-tools');
+	});
+
 	it('shows why an entry reaches the picked target', () => {
 		render([item({ match: { ...emptyMatch(), groups: ['g-workers'] } })], { target: 'worker-1' });
 		const why = document.querySelector('[data-why]');

@@ -7,7 +7,7 @@
 		$props();
 </script>
 
-<span class="entry" title={`${item.name} · ${item.title}`}>
+<span class="entry" title={item.title?.trim() ? `${item.name} · ${item.title}` : item.name}>
 	<span class="slug" data-slug>{item.name}</span>
 	{#if item.kind === 'prompt' || item.pending || !item.enabled}
 		<span class="tags">
@@ -16,7 +16,7 @@
 			{#if !item.enabled}<Pill>{m.context_page_tag_disabled()}</Pill>{/if}
 		</span>
 	{/if}
-	{#if title}<span class="title" data-title>{item.title}</span>{/if}
+	{#if title && item.title?.trim()}<span class="title" data-title>{item.title}</span>{/if}
 </span>
 
 <style>

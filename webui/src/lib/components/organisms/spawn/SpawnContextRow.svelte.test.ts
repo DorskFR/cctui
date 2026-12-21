@@ -20,25 +20,73 @@ vi.mock('#lib/queries/index.ts', async () => {
 				queryKey: ['context'],
 				queryFn: async () => [item('id-pin', 'pinned'), item('id-a', 'mem-a')]
 			})),
-		useResolvedContext: (coords: () => { adapter?: string }) =>
-			createQuery(() => ({
-				queryKey: ['context', 'resolve', coords().adapter],
-				queryFn: async () => {
-					resolves++;
-					return { rules: [], memories: [item('id-a', 'mem-a')] };
-				}
-			}))
+		useResolvedContext: (coords: () => Record<string, unknown>) =>
+			createQuery(() => {
+				const c = coords();
+				return {
+					queryKey: ['context', 'resolve', c.adapter],
+					queryFn: async () => {
+						resolves++;
+						asked = c;
+						return { rules: resolvedRules, memories: [item('id-a', 'mem-a')] };
+					}
+				};
+			})
 	};
 });
 
 let resolves = 0;
+let asked: Record<string, unknown> | undefined;
+let resolvedRules: { id: string; name: string; title: string; kind: string }[] = [];
 let component: ReturnType<typeof mount> | undefined;
 afterEach(() => {
 	if (component) unmount(component);
 	component = undefined;
 	document.body.innerHTML = '';
 	resolves = 0;
+	asked = undefined;
+	resolvedRules = [];
 });
+
+it('counts and lists every resolved rule, an untitled one under its slug', async () => {
+	const rule = (name: string, title = name) => ({ id: `r-${name}`, name, title, kind: 'rule' });
+	resolvedRules = [
+		rule('all-machines', 'All machines'),
+		rule('claude-only'),
+		rule('in-dir', 'Repo rule'),
+		rule('labelled'),
+		rule('on-group', 'Group rule'),
+		rule('on-machine'),
+		rule('untitled', '')
+	];
+	component = mount(Host, {
+		target: document.body,
+		props: { client: new QueryClient(), onready: () => {} }
+	});
+	const toggle = await vi.waitFor(() => {
+		const t = document.querySelector<HTMLButtonElement>('[data-rules-count]');
+		if (!t) throw new Error('no rules toggle yet');
+		return t;
+	});
+	expect(asked).toEqual({ machine_id: 'm-1', working_dir: '/repo', labels: [], adapter: 'codex' });
+	expect(toggle.dataset.rulesCount).toBe('7');
+	expect(toggle.textContent?.trim()).toBe('7 rules apply');
+	expect(document.querySelectorAll('[data-rule]')).toHaveLength(0);
+
+	toggle.click();
+	flushSync();
+	const badges = [...document.querySelectorAll<HTMLElement>('[data-rule]')];
+	expect(badges.map((b) => b.dataset.rule)).toEqual(resolvedRules.map((r) => r.name));
+	expect(badges.map((b) => b.textContent?.trim())).toEqual([
+		'All machines',
+		'claude-only',
+		'Repo rule',
+		'labelled',
+		'Group rule',
+		'on-machine',
+		'untitled'
+	]);
+}, 15_000);
 
 it('leaves a matching memory unchecked and settles with a profile selected', async () => {
 	const errors: string[] = [];

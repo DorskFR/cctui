@@ -121,7 +121,7 @@ pub fn catalogue_rows(items: &[ContextItem], session: Option<&SessionContextResp
             id: item.id.to_string(),
             kind: item.kind.clone(),
             name: item.name.clone(),
-            title: item.title.clone(),
+            title: shown_title(&item.title, &item.name),
             version: item.version,
             newer: None,
             pending: item.pending.is_some(),
@@ -145,7 +145,7 @@ pub fn session_rows(session: Option<&SessionContextResponse>, items: &[ContextIt
                 id: r.id.clone(),
                 kind: r.kind.clone(),
                 name: r.name.clone(),
-                title: r.title.clone(),
+                title: shown_title(&r.title, &r.name),
                 version: r.version,
                 newer: item.map(|i| i.version).filter(|v| *v > r.version),
                 pending: item.is_some_and(|i| i.pending.is_some()),
@@ -154,6 +154,12 @@ pub fn session_rows(session: Option<&SessionContextResponse>, items: &[ContextIt
             }
         })
         .collect()
+}
+
+/// A blank title stands for the slug.
+fn shown_title(title: &str, name: &str) -> String {
+    let title = title.trim();
+    if title.is_empty() { name } else { title }.to_owned()
 }
 
 fn kind_rank(kind: &str) -> u8 {
@@ -444,7 +450,9 @@ mod tests {
         SessionContextResponse,
     };
 
-    use super::{Browser, ContextAction, ContextEffect, Tab, attach_summary};
+    use super::{
+        Browser, ContextAction, ContextEffect, Tab, attach_summary, catalogue_rows, session_rows,
+    };
     use crate::app::action::Effect;
     use crate::app::state::{App, View};
     use crate::app::{Action, reduce};
@@ -593,6 +601,21 @@ mod tests {
         assert_eq!(rows[2].flags(), vec!["attached"]);
         assert_eq!(rows[3].flags(), vec!["disabled"]);
         assert!(rows.iter().all(|r| r.newer.is_none()));
+    }
+
+    #[test]
+    fn an_untitled_item_shows_its_slug_in_both_tabs() {
+        let mut untitled = item(5, "memory", "ops-notes", 1);
+        untitled.title = "  ".to_owned();
+        let delivered = SessionContextResponse {
+            rules: Vec::new(),
+            memories: vec![AttachedContextRef { title: String::new(), ..attached(&untitled, 1) }],
+        };
+        let catalogue = catalogue_rows(std::slice::from_ref(&untitled), Some(&delivered));
+        assert_eq!(catalogue[0].title, "ops-notes");
+        let session = session_rows(Some(&delivered), std::slice::from_ref(&untitled));
+        assert_eq!(session[0].title, "ops-notes");
+        assert_eq!(catalogue_rows(&items(), None)[1].title, "ALPHA", "a title is kept");
     }
 
     #[test]
