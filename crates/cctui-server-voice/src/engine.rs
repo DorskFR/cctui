@@ -119,6 +119,9 @@ pub struct Prefs {
     pub spoken_style: Option<SpokenStyle>,
     pub voice: Option<String>,
     pub language: Option<String>,
+    /// How long a heard utterance waits for the next one to append to it
+    /// before it is sent: the browser ends an utterance on a thinking pause.
+    pub merge_grace: Duration,
 }
 
 type SharedPrefs = Arc<Mutex<Prefs>>;
@@ -130,6 +133,8 @@ const STT_RETRIES: usize = 2;
 const STT_KEEPALIVE: Duration = Duration::from_mins(1);
 /// A stream quiet this long speaks what it has buffered.
 const PAUSE_FLUSH: Duration = Duration::from_millis(700);
+/// The default [`Prefs::merge_grace`] of a voice socket.
+pub const MERGE_GRACE: Duration = Duration::from_millis(1500);
 /// The part cadence asked of the browser while utterances are heard live.
 pub const STREAM_PART_MS: u32 = 320;
 /// A live utterance whose final text takes longer is transcribed in batch.
@@ -263,11 +268,13 @@ enum Heard {
     Failed,
     /// Nothing to send: no speech, or transcription failed.
     Idle,
+    /// The utterance is heard and waits for the next one to append to it.
+    Held,
     /// A warm-up finished, loaded or not.
     Warm,
     /// Relayed by the loop so it follows the state the loop emits first.
     Transcript(String),
-    /// A non-final chunk was heard; the utterance goes on.
+    /// A non-final chunk was heard, or there was nothing held to flush.
     Partial,
 }
 
@@ -280,6 +287,8 @@ enum Job {
     },
     /// The utterance being heard is over with no more audio.
     End,
+    /// Send the held utterances now.
+    Flush,
     Warm,
 }
 
@@ -314,6 +323,8 @@ fn spawn_listener<B: VoiceBackend>(
             out,
             heard,
             pending: String::new(),
+            held: String::new(),
+            hold_until: None,
             shown: String::new(),
             open: false,
             live: None,
@@ -325,6 +336,7 @@ fn spawn_listener<B: VoiceBackend>(
             let outcome = match job {
                 Job::Hear { audio, last } => ear.hear(audio, last).await,
                 Job::End => ear.end().await,
+                Job::Flush => ear.flush().await,
                 Job::Warm => {
                     ear.refused = false;
                     ear.listen().await;
@@ -391,6 +403,10 @@ struct Ear<B> {
     out: mpsc::Sender<Outbound>,
     heard: mpsc::Sender<Heard>,
     pending: String,
+    /// Utterances heard and not sent yet, waiting until `hold_until` for
+    /// the next one to append to them.
+    held: String,
+    hold_until: Option<Instant>,
     /// The transcript last relayed for the utterance.
     shown: String,
     /// An utterance is being heard.
@@ -407,8 +423,13 @@ impl<B: VoiceBackend> Ear<B> {
     /// warming the model every [`STT_KEEPALIVE`] of silence.
     async fn next_job(&mut self, rx: &mut mpsc::UnboundedReceiver<Job>) -> Option<Job> {
         loop {
+            let hold = self.hold_until;
             tokio::select! {
+                biased;
                 next = rx.recv() => return next,
+                () = sleep_until(hold.unwrap_or_else(Instant::now)), if hold.is_some() => {
+                    return Some(Job::Flush);
+                }
                 event = live_event(&mut self.live) => self.live_event(event).await,
                 () = tokio::time::sleep(STT_KEEPALIVE) => {
                     let _ = warm_up(&*self.backend, &self.prefs).await;
@@ -420,6 +441,7 @@ impl<B: VoiceBackend> Ear<B> {
     async fn hear(&mut self, audio: Bytes, last: bool) -> Heard {
         if !self.open {
             self.open = true;
+            self.hold_until = None;
             self.go_live().await;
         }
         if let Some(live) = &mut self.live {
@@ -447,12 +469,14 @@ impl<B: VoiceBackend> Ear<B> {
         }
     }
 
+    /// Relays `text`, the utterance heard so far, after the held ones.
     async fn show(&mut self, text: String) {
         if text.is_empty() || text == self.shown {
             return;
         }
-        self.shown.clone_from(&text);
-        let _ = self.heard.send(Heard::Transcript(text)).await;
+        let full = joined(&self.held, &text);
+        self.shown = text;
+        let _ = self.heard.send(Heard::Transcript(full)).await;
     }
 
     /// Opens a live stream for the utterance starting, when the model
@@ -521,7 +545,8 @@ impl<B: VoiceBackend> Ear<B> {
     }
 
     /// The utterance is over: its live final text, or its audio heard in
-    /// batch when the stream failed, then the message.
+    /// batch when the stream failed, then the message, held first for the
+    /// merge grace.
     async fn end(&mut self) -> Heard {
         self.open = false;
         if let Some(live) = self.live.take() {
@@ -538,7 +563,20 @@ impl<B: VoiceBackend> Ear<B> {
             }
         }
         self.shown.clear();
-        self.finish().await
+        let text = std::mem::take(&mut self.pending);
+        self.held = joined(&self.held, &text);
+        let grace =
+            self.prefs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).merge_grace;
+        if self.held.is_empty() || grace.is_zero() {
+            return self.finish().await;
+        }
+        self.hold_until = Some(Instant::now() + grace);
+        Heard::Held
+    }
+
+    /// Sends the held utterances, if any are waiting.
+    async fn flush(&mut self) -> Heard {
+        if self.hold_until.is_none() { Heard::Partial } else { self.finish().await }
     }
 
     /// Closes the live utterance and waits for its final text, after `said`.
@@ -585,7 +623,8 @@ impl<B: VoiceBackend> Ear<B> {
     }
 
     async fn finish(&mut self) -> Heard {
-        let text = std::mem::take(&mut self.pending);
+        self.hold_until = None;
+        let text = std::mem::take(&mut self.held);
         if text.is_empty() {
             return Heard::Idle;
         }
@@ -845,7 +884,7 @@ impl<B: VoiceBackend> Engine<B> {
                 let ready = self.main.prompt(&message);
                 self.play(ready).await;
             }
-            Heard::Sent | Heard::Idle => self.hearing.done(),
+            Heard::Sent | Heard::Idle | Heard::Held => self.hearing.done(),
             Heard::Partial => {}
             Heard::Warm => self.warming = false,
             Heard::Failed => {
@@ -924,6 +963,9 @@ impl<B: VoiceBackend> Engine<B> {
     async fn control(&mut self, msg: VoiceClientMsg) {
         match msg {
             VoiceClientMsg::Interrupt {} => self.barge_in().await,
+            VoiceClientMsg::SendNow {} => {
+                let _ = self.listener.tx.send(Job::Flush);
+            }
             VoiceClientMsg::Skip {} => self.skip().await,
             VoiceClientMsg::Mode { barge_in, spoken_style, voice, language } => {
                 let rewarm = {
@@ -1803,6 +1845,66 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
         let sent = Mock::log(&h.mock.sent);
         assert_eq!(sent.len(), 2);
+        assert!(sent[0].ends_with("one") && sent[1].ends_with("two"), "{sent:?}");
+    }
+
+    fn merging() -> Prefs {
+        Prefs { merge_grace: Duration::from_millis(1500), ..Prefs::default() }
+    }
+
+    async fn two_utterances_inside_the_grace_are_one_prompt(mock: Mock) {
+        let mut h = start_cold(mock, merging());
+        h.collect_until(|f| *f == state(VoiceState::Listening)).await;
+        h.inbound.send(Inbound::Audio(Bytes::from_static(b"one"))).await.unwrap();
+        h.collect_until(transcript_is("one")).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(Mock::log(&h.mock.sent).is_empty());
+        h.inbound.send(Inbound::Audio(Bytes::from_static(b"two"))).await.unwrap();
+        h.collect_until(transcript_is("one two")).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(Mock::log(&h.mock.sent).is_empty());
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let sent = Mock::log(&h.mock.sent);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].ends_with("one two"), "{sent:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_utterance_inside_the_merge_grace_appends_to_the_held_one() {
+        two_utterances_inside_the_grace_are_one_prompt(Mock { echo: true, ..Mock::default() })
+            .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_live_utterance_inside_the_merge_grace_appends_to_the_held_one() {
+        two_utterances_inside_the_grace_are_one_prompt(Mock::live()).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn send_now_sends_the_held_utterance_without_waiting_for_the_grace() {
+        let mut h = start(Mock { echo: true, ..Mock::default() }, merging()).await;
+        h.inbound.send(Inbound::Audio(Bytes::from_static(b"one"))).await.unwrap();
+        h.collect_until(transcript_is("one")).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(Mock::log(&h.mock.sent).is_empty());
+        h.inbound.send(Inbound::Control(VoiceClientMsg::SendNow {})).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let sent = Mock::log(&h.mock.sent);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].ends_with("one"), "{sent:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_utterance_after_the_merge_grace_is_its_own_prompt() {
+        let mut h = start(Mock { echo: true, ..Mock::default() }, merging()).await;
+        h.inbound.send(Inbound::Audio(Bytes::from_static(b"one"))).await.unwrap();
+        h.collect_until(transcript_is("one")).await;
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        h.inbound.send(Inbound::Audio(Bytes::from_static(b"two"))).await.unwrap();
+        h.collect_until(transcript_is("two")).await;
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        let sent = Mock::log(&h.mock.sent);
+        assert_eq!(sent.len(), 2, "{sent:?}");
         assert!(sent[0].ends_with("one") && sent[1].ends_with("two"), "{sent:?}");
     }
 

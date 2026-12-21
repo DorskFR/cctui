@@ -29,6 +29,7 @@ use std::path::PathBuf;
 use cctui_proto::adapter::{AdapterCommand, AdapterEvent};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
+use tracing::Instrument as _;
 
 use crate::adapter_runtime::{
     Adapter, AdapterCtx, AdapterFactory, CommandOutcome, Handled, Interrupter, SessionDriver,
@@ -307,6 +308,7 @@ async fn run_default(mut ctx: AdapterCtx) -> anyhow::Result<()> {
 /// Routes adapter commands. `Spawn` launches a new `codex app-server`-driven
 /// session; the rest are forwarded to the owning session task by `local_id`
 /// via the shared registry.
+#[derive(Clone)]
 struct CommandPump {
     events: mpsc::Sender<AdapterEvent>,
     live: LiveSessionRegistry,
@@ -331,7 +333,13 @@ impl SessionDriver for CommandPump {
         command_id: Option<uuid::Uuid>,
         session_id: Option<uuid::Uuid>,
     ) -> CommandOutcome {
-        self.spawn_session(&spec, command_id, session_id).await;
+        // The launch awaits server pulls; on its own task a stalled server
+        // holds back only this spawn, not every later codex command.
+        let pump = self.clone();
+        tokio::spawn(
+            async move { pump.spawn_session(&spec, command_id, session_id).await }
+                .in_current_span(),
+        );
         Ok(Handled::Deferred)
     }
 
@@ -343,7 +351,11 @@ impl SessionDriver for CommandPump {
         session_id: Option<String>,
         _extract: Option<cctui_proto::adapter::ForkExtract>,
     ) -> CommandOutcome {
-        self.fork_session(parent_local_id, &spec, command_id, session_id).await;
+        let pump = self.clone();
+        tokio::spawn(
+            async move { pump.fork_session(parent_local_id, &spec, command_id, session_id).await }
+                .in_current_span(),
+        );
         Ok(Handled::Deferred)
     }
 
@@ -1282,6 +1294,81 @@ mod tests {
     use super::*;
     use cctui_proto::adapter::EndReason;
     use std::time::Duration;
+
+    /// A spawn whose gateway-env pull the server never answers holds back
+    /// only itself: a later command is served at once, and the spawn is
+    /// refused when the pull times out.
+    #[tokio::test]
+    async fn a_stalled_spawn_pull_does_not_hold_back_the_next_command() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            while let Ok((sock, _)) = listener.accept() {
+                std::mem::forget(sock);
+            }
+        });
+        let (events, mut rx) = mpsc::channel(16);
+        let (commands_tx, commands) = mpsc::channel(16);
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let app_cfg = AppServerConfig::from_value(&serde_json::json!({ "codex_bin": "codex" }));
+        let pump = CommandPump {
+            events,
+            live: LiveSessionRegistry::default(),
+            registry: SessionRegistry::default(),
+            shared: daemon::SharedDaemon::new(app_cfg.bin.clone(), shutdown.clone()),
+            app_cfg,
+            shutdown: shutdown.clone(),
+            server: Some(ServerClient::with_timeouts(
+                format!("http://{addr}"),
+                Duration::from_millis(800),
+                Duration::from_millis(800),
+            )),
+            machine_key: Some("machine-key".to_owned()),
+            marks: log_tail::ResumeMarks::default(),
+        };
+        let pump = tokio::spawn(pump.run(commands));
+        let spec: cctui_proto::adapter::SessionSpec = serde_json::from_value(serde_json::json!({
+            "adapter_id": "codex",
+            "working_dir": "/tmp",
+            "prompt": "hi",
+        }))
+        .unwrap();
+        let spawn_id = uuid::Uuid::new_v4();
+        let request_id = uuid::Uuid::new_v4();
+        commands_tx
+            .send(AdapterCommand::Spawn { spec, command_id: Some(spawn_id), session_id: None })
+            .await
+            .unwrap();
+        commands_tx
+            .send(AdapterCommand::Diagnose { local_id: "nobody".to_owned(), request_id })
+            .await
+            .unwrap();
+
+        let first = tokio::time::timeout(Duration::from_millis(500), rx.recv())
+            .await
+            .expect("the second command was served while the spawn's pull stalled")
+            .unwrap();
+        assert!(
+            matches!(first, AdapterEvent::Diagnose { request_id: got, .. } if got == request_id),
+            "{first:?}"
+        );
+        let refusal = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(AdapterEvent::CommandResult { command_id, ok, error }) = rx.recv().await
+                    && command_id == spawn_id
+                {
+                    return (ok, error.unwrap_or_default());
+                }
+            }
+        })
+        .await
+        .expect("the stalled spawn got a verdict");
+        assert!(!refusal.0, "a spawn with no answer from the server was accepted");
+        assert!(refusal.1.contains("did not answer the gateway-env pull"), "{}", refusal.1);
+        shutdown.cancel();
+        drop(commands_tx);
+        let _ = pump.await;
+    }
 
     #[test]
     fn a_fork_keeps_its_parents_hook_rules_and_adds_its_own() {

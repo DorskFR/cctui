@@ -34,8 +34,8 @@ use crate::speech::{SpeechClient, SpeechError, SttStream};
 use cctui_server_kernel::auth::{AuthContext, Keepalive, KeyKind, SocketCredential};
 use cctui_server_kernel::bus::{VOICE_WATCH_REFRESH, VoiceEvent};
 pub use engine::{
-    AudioStream, Block, Inbound, Outbound, Prefs, Signal, VoiceBackend, picked_language,
-    run_voice_loop,
+    AudioStream, Block, Inbound, MERGE_GRACE, Outbound, Prefs, Signal, VoiceBackend,
+    picked_language, run_voice_loop,
 };
 use text::{UTTERANCE_SAMPLE_RATE, pcm16_to_wav};
 
@@ -380,7 +380,7 @@ async fn handle_voice_ws<S: VoiceContext>(
         client,
     });
 
-    let prefs = Prefs { barge_in: true, language, ..Prefs::default() };
+    let prefs = Prefs { barge_in: true, language, merge_grace: MERGE_GRACE, ..Prefs::default() };
     run_voice_loop(backend, prefs, in_rx, sig_rx, out_tx)
         .instrument(tracing::info_span!("voice", session = %session_id))
         .await;

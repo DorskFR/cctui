@@ -12,7 +12,6 @@ use crate::gateway::failover::FailoverContext;
 use crate::gateway::limits::{LimitContext, OrphanSpamMap};
 use crate::gateway::mint::MintContext;
 use crate::gateway::proxy::{ProxyContext, ResponseTee, TraceSink};
-use crate::gateway::ratelimit::RateWindow;
 use crate::gateway::usage::{CachedUsage, UsageContext};
 use crate::provider_status::ProviderStatusCache;
 use crate::session_credentials::SessionCredentialContext;
@@ -30,7 +29,6 @@ pub struct Inner {
     reauth: DashMap<Uuid, ()>,
     usage: DashMap<Uuid, CachedUsage>,
     orphans: OrphanSpamMap,
-    windows: Arc<DashMap<Uuid, RateWindow>>,
     status: ProviderStatusCache,
 }
 
@@ -49,7 +47,6 @@ impl Host {
             reauth: DashMap::new(),
             usage: DashMap::new(),
             orphans: DashMap::new(),
-            windows: Arc::new(DashMap::new()),
             status: ProviderStatusCache::default(),
         }))
     }
@@ -168,9 +165,6 @@ impl FailoverContext for Host {
 }
 
 impl ProxyContext for Host {
-    fn rate_windows(&self) -> &Arc<DashMap<Uuid, RateWindow>> {
-        &self.0.windows
-    }
     fn upstream_url_permitted(
         &self,
         _: &str,

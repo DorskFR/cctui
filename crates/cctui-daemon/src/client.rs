@@ -87,15 +87,37 @@ impl std::fmt::Display for LimitsUnavailable {
 
 impl std::error::Error for LimitsUnavailable {}
 
+/// Bounds every server call so a stalled server or network fails the call
+/// instead of parking its caller forever (a launch would never be accepted or
+/// refused).
+pub const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+pub const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Uploads and blob fetches move up to tens of MiB over slow links.
+pub const TRANSFER_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(10);
+/// Voice notes wait on server-side speech synthesis.
+const SPEAK_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(2);
+
 impl ServerClient {
     #[must_use]
     pub fn new(base_url: impl Into<String>) -> Self {
+        Self::with_timeouts(base_url, CONNECT_TIMEOUT, REQUEST_TIMEOUT)
+    }
+
+    /// [`Self::new`] with explicit bounds; `request` is the whole-call default
+    /// that long transfers override per request.
+    #[must_use]
+    pub fn with_timeouts(
+        base_url: impl Into<String>,
+        connect: std::time::Duration,
+        request: std::time::Duration,
+    ) -> Self {
         crate::install_crypto_provider();
-        Self {
-            base_url: base_url.into(),
-            http: reqwest::Client::new(),
-            counters: BandwidthCounters::new(),
-        }
+        let http = reqwest::Client::builder()
+            .connect_timeout(connect)
+            .timeout(request)
+            .build()
+            .expect("daemon http client");
+        Self { base_url: base_url.into(), http, counters: BandwidthCounters::new() }
     }
 
     /// Attach shared bandwidth counters so blob/image PUT bodies are accounted
@@ -459,6 +481,7 @@ impl ServerClient {
             .post(&url)
             .bearer_auth(machine_key)
             .json(&serde_json::json!({ "text": text, "voice": voice }))
+            .timeout(SPEAK_TIMEOUT)
             .send()
             .await?;
         let status = resp.status();
@@ -633,6 +656,7 @@ impl ServerClient {
             .bearer_auth(machine_key)
             .header(reqwest::header::CONTENT_TYPE, media_type)
             .body(bytes)
+            .timeout(TRANSFER_TIMEOUT)
             .send()
             .await?;
         let status = resp.status();
@@ -657,7 +681,8 @@ impl ServerClient {
     ) -> anyhow::Result<()> {
         let url = format!("{}/api/v1/daemon/blobs/{}", self.base_url.trim_end_matches('/'), hash);
         let len = bytes.len() as u64;
-        let mut req = self.http.put(&url).bearer_auth(machine_key).body(bytes);
+        let mut req =
+            self.http.put(&url).bearer_auth(machine_key).body(bytes).timeout(TRANSFER_TIMEOUT);
         if let Some(mt) = media_type {
             req = req.header(reqwest::header::CONTENT_TYPE, mt);
         }

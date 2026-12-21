@@ -332,6 +332,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "preset_writer_scopes",
         sql: include_str!("../schema/0052_preset_writer_scopes.sql"),
     },
+    Migration {
+        version: 53,
+        name: "notification_claim_token",
+        sql: include_str!("../schema/0053_notification_claim_token.sql"),
+    },
 ];
 
 /// Expand a core installation, or adopt the already migrated full schema.
@@ -548,7 +553,8 @@ mod tests {
                     (49, "bootstrap".to_owned()),
                     (50, "bootstrap".to_owned()),
                     (51, "bootstrap".to_owned()),
-                    (52, "bootstrap".to_owned())
+                    (52, "bootstrap".to_owned()),
+                    (53, "bootstrap".to_owned())
                 ]
             );
 
@@ -662,7 +668,7 @@ mod tests {
             drop(conn);
             let versions: Vec<i64> =
                 installations(&pool, "workspace").await.into_iter().map(|(v, _)| v).collect();
-            assert_eq!(versions.last(), Some(&52));
+            assert_eq!(versions.last(), Some(&53));
             assert!(installations(&pool, super::SEARCH_PACKAGE).await.is_empty());
             assert_eq!(search_text_objects(&pool).await, (false, false, 0, false));
             assert_eq!(insert_and_read_plain_event(&pool).await, "t");
@@ -1199,7 +1205,10 @@ mod tests {
                 installations(&pool, "core").await.into_iter().map(|(v, _)| v).collect();
             assert_eq!(
                 core,
-                [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]
+                [
+                    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+                    23, 24
+                ]
             );
             assert_eq!(
                 installations(&pool, "workspace").await,
@@ -1255,7 +1264,8 @@ mod tests {
                     (49, "bootstrap".to_owned()),
                     (50, "bootstrap".to_owned()),
                     (51, "bootstrap".to_owned()),
-                    (52, "bootstrap".to_owned())
+                    (52, "bootstrap".to_owned()),
+                    (53, "bootstrap".to_owned())
                 ]
             );
             let rows: i64 =

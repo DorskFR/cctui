@@ -648,3 +648,130 @@ async fn with_plugins_off_a_launch_carries_no_plugins_and_syncs_none() {
         .ok();
     drop_machines(&pool, &[sid], &[(uid, mid)]).await;
 }
+
+async fn capability_session(test: &str) -> Option<(sqlx::PgPool, Uuid, Uuid, String)> {
+    let url = cctui_server_kernel::test_support::db_url(test)?;
+    let pool = sqlx::PgPool::connect(&url).await.expect("connect");
+    let (uid, mid) = seed_machine(&pool, test).await;
+    let sid = seed_owned_session(&pool, uid, mid).await;
+    Some((pool, uid, mid, sid))
+}
+
+async fn drop_capability_session(pool: &sqlx::PgPool, uid: Uuid, mid: Uuid, sid: String) {
+    cctui_server_kernel::store::spawn_capabilities::delete(pool, &sid).await.ok();
+    drop_machines(pool, &[sid], &[(uid, mid)]).await;
+}
+
+fn narrow_capability(max_children: u32) -> cctui_proto::api::SpawnCapability {
+    cctui_proto::api::SpawnCapability {
+        adapters: vec!["claude-code".into()],
+        max_children: Some(max_children),
+        ..cctui_proto::api::SpawnCapability::default()
+    }
+}
+
+/// With no durable row, the spawn check answers what the launch pull advertised:
+/// the session shown `CctuiAgent` is never refused for lacking a capability.
+#[tokio::test]
+async fn the_spawn_check_and_the_launch_pull_agree_on_a_missing_row() {
+    let Some((pool, uid, mid, sid)) = capability_session("spawn_check_agrees_on_missing_row").await
+    else {
+        return;
+    };
+    let state = AppState::for_test(pool.clone());
+    let default = crate::routes::server_settings::spawn_default_capability(&state).await;
+
+    let checked = cctui_server_dispatch::child_exec::capability_for(&state, &sid).await;
+    let advertised = spawn_capability_for(&state, &sid).await;
+    assert_eq!(checked, Some(default), "the spawn check grants the default");
+    assert_eq!(checked, advertised, "both lookups give one answer");
+
+    drop_capability_session(&pool, uid, mid, sid).await;
+}
+
+/// Archive teardown keeps the capability, and unarchiving a session whose row a
+/// past teardown deleted grants it again, so the resumed session can spawn.
+#[tokio::test]
+async fn a_session_revived_after_archive_can_still_spawn() {
+    use axum::extract::{Path, State};
+    let Some((pool, uid, mid, sid)) = capability_session("revived_session_can_spawn").await else {
+        return;
+    };
+    let granted = narrow_capability(3);
+    cctui_server_kernel::store::spawn_capabilities::upsert(&pool, &sid, &granted).await.unwrap();
+    let state = AppState::for_test(pool.clone());
+    cctui_server_accounts::session_credentials::revoke_session_tokens(&state, &sid).await;
+    let fresh_replica = AppState::for_test(pool.clone());
+    assert_eq!(
+        cctui_server_dispatch::child_exec::capability_for(&fresh_replica, &sid).await,
+        Some(granted),
+        "the teardown kept the session's own grant"
+    );
+
+    cctui_server_kernel::store::spawn_capabilities::delete(&pool, &sid).await.unwrap();
+    sqlx::query("UPDATE sessions SET status = 'archived' WHERE id = $1")
+        .bind(&sid)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let ctx = cctui_server_kernel::auth::AuthContext {
+        user_id: uid,
+        key_id: Uuid::new_v4(),
+        machine_id: None,
+        scopes: std::collections::BTreeSet::new(),
+        expires_at: None,
+    };
+    cctui_server_sessions::routes::sessions::unarchive_session(
+        State(state.clone()),
+        axum::Extension(ctx),
+        Path(sid.clone()),
+    )
+    .await
+    .expect("unarchive");
+    let stored = cctui_server_kernel::store::spawn_capabilities::get(&pool, &sid).await.unwrap();
+    assert!(stored.is_some(), "unarchive re-granted the capability");
+    let cap = cctui_server_dispatch::child_exec::capability_for(&fresh_replica, &sid).await;
+    let req = cctui_proto::api::SpawnChildRequest {
+        adapter: "claude-code".into(),
+        prompt: "go".into(),
+        ..Default::default()
+    };
+    let usage = cctui_server_dispatch::child_policy::Usage::default();
+    assert!(
+        cctui_server_dispatch::child_policy::authorize(cap.as_ref(), &req, &usage).is_ok(),
+        "the revived session may spawn: {cap:?}"
+    );
+
+    drop_capability_session(&pool, uid, mid, sid).await;
+}
+
+/// Two replicas share the database but not memory: a grant one replica read
+/// must not outlive a change the other one wrote.
+#[tokio::test]
+async fn a_capability_read_on_one_replica_does_not_outlive_a_change_on_another() {
+    let Some((pool, uid, mid, sid)) = capability_session("capability_across_replicas").await else {
+        return;
+    };
+    let (replica_1, replica_2) =
+        (AppState::for_test(pool.clone()), AppState::for_test(pool.clone()));
+    cctui_server_kernel::store::spawn_capabilities::upsert(&pool, &sid, &narrow_capability(5))
+        .await
+        .unwrap();
+    assert_eq!(
+        cctui_server_dispatch::child_exec::capability_for(&replica_1, &sid).await,
+        Some(narrow_capability(5))
+    );
+
+    let revoked = narrow_capability(0);
+    cctui_server_kernel::store::spawn_capabilities::upsert(&replica_2.pool, &sid, &revoked)
+        .await
+        .unwrap();
+    assert_eq!(
+        cctui_server_dispatch::child_exec::capability_for(&replica_1, &sid).await,
+        Some(revoked.clone()),
+        "the spawn check sees replica 2's change"
+    );
+    assert_eq!(spawn_capability_for(&replica_1, &sid).await, Some(revoked));
+
+    drop_capability_session(&pool, uid, mid, sid).await;
+}

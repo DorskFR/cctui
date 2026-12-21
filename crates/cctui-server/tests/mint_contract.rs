@@ -330,7 +330,6 @@ async fn credential_rebind_and_revocation_preserve_host_order_without_attachment
     cctui_server_kernel::store::spawn_capabilities::upsert(&f.host.pool, "spawn", &cap)
         .await
         .unwrap();
-    f.host.caps.insert("spawn".into(), cap);
     sqlx::query("INSERT INTO session_token_usage VALUES ('spawn')")
         .execute(&f.host.pool)
         .await
@@ -342,8 +341,12 @@ async fn credential_rebind_and_revocation_preserve_host_order_without_attachment
     rebind_spawn_key(&f.host, SpawnKey::from("spawn"), SessionId::from("registered")).await;
     assert!(!f.host.budgets.contains_key("spawn"));
     assert!((*f.host.budgets.get("registered").unwrap() - 12.0).abs() < f64::EPSILON);
-    assert!(!f.host.caps.contains_key("spawn"));
-    assert_eq!(f.host.caps.get("registered").unwrap().max_children, Some(2));
+    assert!(
+        cctui_server_kernel::store::spawn_capabilities::get(&f.host.pool, "spawn")
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
         cctui_server_kernel::store::spawn_capabilities::get(&f.host.pool, "registered")
             .await
@@ -359,12 +362,14 @@ async fn credential_rebind_and_revocation_preserve_host_order_without_attachment
     assert_eq!(id, "registered");
     revoke_session_tokens(&f.host, "registered").await;
     assert!(f.host.budgets.is_empty());
-    assert!(f.host.caps.is_empty());
-    assert!(
+    assert!(f.host.caps.is_empty(), "lookups read the durable row, never this map");
+    assert_eq!(
         cctui_server_kernel::store::spawn_capabilities::get(&f.host.pool, "registered")
             .await
             .unwrap()
-            .is_none()
+            .map(|c| c.max_children),
+        Some(Some(2)),
+        "an ended or archived session keeps its grant for a resume"
     );
     let revoked: bool = sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM session_tokens")
         .fetch_one(&f.host.pool)

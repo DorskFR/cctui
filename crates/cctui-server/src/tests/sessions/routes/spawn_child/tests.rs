@@ -1091,7 +1091,13 @@ async fn a_cctui_agent_child_carries_its_parents_hook_policy() {
     let state = AppState::for_test(pool.clone());
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
     state.bus.register_daemon(machine, Uuid::new_v4(), tx);
-    state.core.spawn_capabilities.insert(parent.clone(), cap(&["claude-code"], None, Some(5)));
+    cctui_server_kernel::store::spawn_capabilities::upsert(
+        &pool,
+        &parent,
+        &cap(&["claude-code"], None, Some(5)),
+    )
+    .await
+    .expect("grant the parent");
 
     let audit = policy_rule("audit", None);
     let mut adding = req("claude-code", None);
@@ -1214,7 +1220,13 @@ async fn with_context_off_a_child_spawns_with_only_its_ownership_record() {
     state.config.features = FeatureSet::all().without(Feature::Context);
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
     state.bus.register_daemon(machine, Uuid::new_v4(), tx);
-    state.core.spawn_capabilities.insert(parent.clone(), cap(&["claude-code"], None, Some(5)));
+    cctui_server_kernel::store::spawn_capabilities::upsert(
+        &pool,
+        &parent,
+        &cap(&["claude-code"], None, Some(5)),
+    )
+    .await
+    .expect("grant the parent");
 
     let spawned = cctui_server_dispatch::child_exec::spawn_child(
         &state,
@@ -1304,7 +1316,13 @@ async fn a_child_token_carries_its_spawn_cwd() {
     let state = AppState::for_test(pool.clone());
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
     state.bus.register_daemon(machine, Uuid::new_v4(), tx);
-    state.core.spawn_capabilities.insert(parent.clone(), cap(&["claude-code"], None, Some(5)));
+    cctui_server_kernel::store::spawn_capabilities::upsert(
+        &pool,
+        &parent,
+        &cap(&["claude-code"], None, Some(5)),
+    )
+    .await
+    .expect("grant the parent");
     let request = SpawnChildRequest { cwd: Some("/srv/child".into()), ..req("claude-code", None) };
 
     let spawned = cctui_server_dispatch::child_exec::spawn_child(&state, uid, &parent, &request)

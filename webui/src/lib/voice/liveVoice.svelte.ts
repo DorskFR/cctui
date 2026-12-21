@@ -183,6 +183,7 @@ export class LiveVoice {
 	sendNow() {
 		if (!this.chunker.active) return;
 		this.chunker.end();
+		this.send({ type: 'send_now' });
 		this.gate.speechEnd();
 		this.hearing = false;
 	}
@@ -208,18 +209,21 @@ export class LiveVoice {
 
 	private async startMic(sock: SocketLike) {
 		try {
-			const vad = await this.deps.vad({
-				onSpeechStart: () => this.onSpeechStart(),
-				onSpeechEnd: () => this.onSpeechEnd(),
-				onMisfire: () => {
-					this.echo = false;
-					this.barging = null;
-					this.chunker.cancel();
-					this.gate.speechEnd();
-					this.hearing = false;
+			const vad = await this.deps.vad(
+				{
+					onSpeechStart: () => this.onSpeechStart(),
+					onSpeechEnd: () => this.onSpeechEnd(),
+					onMisfire: () => {
+						this.echo = false;
+						this.barging = null;
+						this.chunker.cancel();
+						this.gate.speechEnd();
+						this.hearing = false;
+					},
+					onFrame: (frame, prob) => this.onFrame(frame, prob)
 				},
-				onFrame: (frame, prob) => this.onFrame(frame, prob)
-			});
+				{ endOfTurnMs: this.deps.prefs().endOfTurnMs }
+			);
 			if (this.socket !== sock) {
 				vad.destroy();
 				return;

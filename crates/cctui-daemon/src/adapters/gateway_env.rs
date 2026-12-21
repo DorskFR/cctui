@@ -205,6 +205,7 @@ pub async fn resolve_launch(
             Ok(LaunchEnv { env, settings, spawn_capability, plugins, context })
         }
         Err(e) => {
+            refuse_on_timeout(adapter, local_id, &e)?;
             tracing::warn!(
                 %local_id,
                 adapter,
@@ -212,6 +213,69 @@ pub async fn resolve_launch(
             );
             Ok(LaunchEnv { env: hint.clone(), ..LaunchEnv::default() })
         }
+    }
+}
+
+/// The refusal a timed-out pull produces, kept typed so a restore can tell it
+/// from a binding refusal.
+#[derive(Debug)]
+pub struct PullTimedOut {
+    adapter: String,
+    local_id: String,
+    cause: String,
+}
+
+impl std::fmt::Display for PullTimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "refusing to launch {} {}: the server did not answer the gateway-env pull in time \
+             ({}); retry once the server is reachable",
+            self.adapter, self.local_id, self.cause
+        )
+    }
+}
+
+impl std::error::Error for PullTimedOut {}
+
+/// Whether a server call failed by running out of time (connect or whole
+/// request), as opposed to an answer the caller can act on.
+#[must_use]
+pub fn is_timeout(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause.is::<PullTimedOut>()
+            || cause.downcast_ref::<reqwest::Error>().is_some_and(reqwest::Error::is_timeout)
+    })
+}
+
+/// A stalled pull says nothing about the session's binding, so the pushed env
+/// is no safe fallback for a new launch: an account-bound worker launched on
+/// it 401s. Refuse with the reason instead.
+pub fn refuse_on_timeout(adapter: &str, local_id: &str, err: &anyhow::Error) -> anyhow::Result<()> {
+    if !is_timeout(err) {
+        return Ok(());
+    }
+    tracing::error!(%local_id, adapter, "gateway-env pull timed out; refusing the launch: {err:#}");
+    Err(PullTimedOut {
+        adapter: adapter.to_owned(),
+        local_id: local_id.to_owned(),
+        cause: format!("{err:#}"),
+    }
+    .into())
+}
+
+/// A restore's pull under `bound`; `Ok(None)` when it ran out of time.
+///
+/// Unlike a new launch, a restore keeps its session on a stalled server:
+/// failing it would end and forget every session the daemon restarts with.
+pub async fn restore_pull(
+    pull: impl std::future::Future<Output = anyhow::Result<LaunchEnv>>,
+    bound: std::time::Duration,
+) -> anyhow::Result<Option<LaunchEnv>> {
+    match tokio::time::timeout(bound, pull).await {
+        Ok(Err(err)) if is_timeout(&err) => Ok(None),
+        Ok(res) => res.map(Some),
+        Err(_) => Ok(None),
     }
 }
 
@@ -501,5 +565,37 @@ mod tests {
         assert_eq!(launch.plugins.len(), 1);
         assert_eq!(launch.plugins[0].id, "yubisashi");
         assert_eq!(launch.env.get("OPENAI_API_KEY").map(String::as_str), Some("tok"));
+    }
+
+    /// Codex, opencode and ACP launches resolve through here.
+    #[tokio::test]
+    async fn a_pull_the_server_never_answers_refuses_instead_of_falling_back() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            while let Ok((sock, _)) = listener.accept() {
+                std::mem::forget(sock);
+            }
+        });
+        let server = crate::client::ServerClient::with_timeouts(
+            format!("http://{addr}"),
+            std::time::Duration::from_millis(300),
+            std::time::Duration::from_millis(300),
+        );
+        let hint = env_of(&[("OPENAI_API_KEY", "pushed")]);
+        let machine_key = "machine-key".to_owned();
+        let pull = super::resolve_launch(
+            "codex",
+            Some(&server),
+            Some(&machine_key),
+            "s1",
+            &hint,
+            OPENAI_GATEWAY_KEYS,
+        );
+        let err = tokio::time::timeout(std::time::Duration::from_secs(5), pull)
+            .await
+            .expect("the pull is bounded")
+            .expect_err("a stalled pull launched on the pushed env");
+        assert!(err.to_string().contains("did not answer the gateway-env pull"), "{err}");
     }
 }

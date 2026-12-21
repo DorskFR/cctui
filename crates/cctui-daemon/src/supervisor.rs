@@ -144,6 +144,38 @@ fn reject_command(
     }
 }
 
+/// Bound on one read of a user-chosen folder. A folder the daemon lost
+/// access to can block `open()` instead of failing it.
+const FOLDER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Run a folder read on a blocking thread under [`FOLDER_READ_TIMEOUT`]. On
+/// timeout the thread is left to finish: a blocked `open()` cannot be
+/// cancelled.
+async fn folder_read<T: Send + 'static>(
+    read: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    match tokio::time::timeout(FOLDER_READ_TIMEOUT, tokio::task::spawn_blocking(read)).await {
+        Ok(joined) => joined?,
+        Err(_) => anyhow::bail!(
+            "access blocked: the folder did not answer within {}s",
+            FOLDER_READ_TIMEOUT.as_secs()
+        ),
+    }
+}
+
+/// Answer a folder request off the transport loop, which must never wait on
+/// the filesystem.
+fn spawn_folder_reply(
+    frame_up_tx: mpsc::Sender<DaemonFrameUp>,
+    reply: impl std::future::Future<Output = DaemonFrameUp> + Send + 'static,
+) {
+    tokio::spawn(async move {
+        if frame_up_tx.send(reply.await).await.is_err() {
+            tracing::warn!("frame_up channel closed; dropping a folder reply");
+        }
+    });
+}
+
 /// Queue a correlated reply without awaiting the channel: the transport loop
 /// is its only reader, so blocking here on a full channel would deadlock it.
 fn send_reply(frame_up_tx: &mpsc::Sender<DaemonFrameUp>, up: DaemonFrameUp) {
@@ -912,36 +944,42 @@ impl Supervisor {
                 send_reply(frame_up_tx, up);
             }
             DaemonFrameDown::ListDirs { request_id, path } => {
-                let up = match crate::listdirs::list_dirs(&path) {
-                    Ok(dirs) => {
-                        DaemonFrameUp::ListDirsResult { request_id, ok: true, dirs, error: None }
+                spawn_folder_reply(frame_up_tx.clone(), async move {
+                    let listed = folder_read(move || crate::listdirs::list_dirs(&path)).await;
+                    match listed {
+                        Ok(dirs) => DaemonFrameUp::ListDirsResult {
+                            request_id,
+                            ok: true,
+                            dirs,
+                            error: None,
+                        },
+                        Err(err) => DaemonFrameUp::ListDirsResult {
+                            request_id,
+                            ok: false,
+                            dirs: Vec::new(),
+                            error: Some(err.to_string()),
+                        },
                     }
-                    Err(err) => DaemonFrameUp::ListDirsResult {
-                        request_id,
-                        ok: false,
-                        dirs: Vec::new(),
-                        error: Some(err.to_string()),
-                    },
-                };
-                send_reply(frame_up_tx, up);
+                });
             }
             DaemonFrameDown::GitInfo { request_id, path, include_dirty } => {
-                let roots = crate::git::default_roots();
-                let up = match crate::git::resolve_git_info(&path, &roots, include_dirty).await {
-                    Ok(info) => DaemonFrameUp::GitInfoResult {
-                        request_id,
-                        ok: true,
-                        info: Some(info),
-                        error: None,
-                    },
-                    Err(err) => DaemonFrameUp::GitInfoResult {
-                        request_id,
-                        ok: false,
-                        info: None,
-                        error: Some(err.to_string()),
-                    },
-                };
-                send_reply(frame_up_tx, up);
+                spawn_folder_reply(frame_up_tx.clone(), async move {
+                    let roots = crate::git::default_roots();
+                    match crate::git::resolve_git_info(&path, &roots, include_dirty).await {
+                        Ok(info) => DaemonFrameUp::GitInfoResult {
+                            request_id,
+                            ok: true,
+                            info: Some(info),
+                            error: None,
+                        },
+                        Err(err) => DaemonFrameUp::GitInfoResult {
+                            request_id,
+                            ok: false,
+                            info: None,
+                            error: Some(err.to_string()),
+                        },
+                    }
+                });
             }
             DaemonFrameDown::ReadFile { request_id, path, max_bytes, cwd } => {
                 self.spawn_read_file(request_id, path, max_bytes, cwd, frame_up_tx.clone());

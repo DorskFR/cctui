@@ -33,8 +33,8 @@ const HOP_BY_HOP: &[&str] = &[
     "upgrade",
 ];
 
-/// Outermost layer: requests for a preview host never reach the regular
-/// router; every other host is untouched.
+/// Outermost layer: a host shaped like a preview host never reaches the
+/// regular router, live preview or not; every other host is untouched.
 pub async fn host_gate<S: ExtrasContext>(
     State(state): State<S>,
     request: Request,
@@ -49,10 +49,17 @@ pub async fn host_gate<S: ExtrasContext>(
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned)
         .or_else(|| request.uri().host().map(str::to_owned));
-    match host.and_then(|h| pattern.id_from_host(&h)) {
-        Some(id) => Box::pin(handle(state, &id, request)).await,
-        None => next.run(request).await,
+    let Some(host) = host else { return next.run(request).await };
+    if state.preview().is_main_host(&host) {
+        return next.run(request).await;
     }
+    if let Some(id) = pattern.id_from_host(&host) {
+        return Box::pin(handle(state, &id, request)).await;
+    }
+    if pattern.matches_host(&host) {
+        return page(StatusCode::NOT_FOUND, "No such preview", "This preview is not open.");
+    }
+    next.run(request).await
 }
 
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "handle", preview_id = %preview_id))]

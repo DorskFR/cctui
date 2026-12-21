@@ -48,6 +48,14 @@ describe('LiveVoiceBar', () => {
 		expect(sendNow()).toBeNull();
 	});
 
+	it('names the current mode beside the status', () => {
+		render({});
+		const tag = document.querySelector<HTMLElement>('.mode');
+		expect(tag?.dataset.mode).toBe('voice');
+		expect(tag?.textContent?.trim()).toBe('Voice mode');
+		expect(status()?.textContent).toBe('Listening');
+	});
+
 	it('shows a speech-to-text failure in the bar instead of listening', () => {
 		const message = 'speech-to-text unavailable: transcription failed: 500';
 		render({ error: message });

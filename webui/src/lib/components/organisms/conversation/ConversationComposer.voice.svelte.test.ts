@@ -299,6 +299,35 @@ describe('composer inline dictation', () => {
 	});
 });
 
+describe('composer voice bar names the current mode', () => {
+	it('in voice mode: a Voice mode tag beside Listening, and the switch offers dictation', () => {
+		renderLive('listening');
+		const tag = liveBar()?.querySelector<HTMLElement>('.mode');
+		expect(tag?.dataset.mode).toBe('voice');
+		expect(tag?.textContent?.trim()).toBe('Voice mode');
+		expect(liveBar()?.querySelector('.status')?.textContent).toBe('Listening');
+		expect(voiceButton().getAttribute('aria-label')).toBe('Dictate instead');
+		expect(voiceButton().getAttribute('title')).toBe('Dictate instead');
+		expect(voiceButton().dataset.mode).toBe('dictate');
+	});
+
+	it('while dictating: a Dictation tag, and the switch offers voice mode', async () => {
+		render({ onvoicelive: vi.fn(), live: new FakeLive() });
+		fire(voiceButton(), 'pointerdown');
+		await settle();
+		vi.advanceTimersByTime(80);
+		fire(document.body, 'pointerup');
+		await settle();
+		const tag = bar()?.querySelector<HTMLElement>('.mode');
+		expect(tag?.dataset.mode).toBe('dictation');
+		expect(tag?.textContent?.trim()).toBe('Dictation');
+		expect(liveBar()).toBeNull();
+		expect(voiceButton().getAttribute('aria-label')).toBe('Switch to voice mode');
+		expect(voiceButton().getAttribute('title')).toBe('Switch to voice mode');
+		expect(voiceButton().dataset.mode).toBe('live');
+	});
+});
+
 describe('composer voice mode', () => {
 	it('stays in the composer: quit, waveform, status and Send now, with Mute in the Send slot', () => {
 		const { live } = renderLive('listening');
@@ -312,13 +341,15 @@ describe('composer voice mode', () => {
 		expect(barButtons()).toEqual(['Leave voice mode', 'Send now']);
 		expect(named('Send now')?.disabled).toBe(true);
 		expect(trailing().map((b) => b.textContent?.trim())).toEqual(['Mute']);
+		expect(trailing()[0].getAttribute('aria-label')).toBe('Mute microphone');
 		expect(sendButton()).toBeNull();
 		fire(trailing()[0], 'click');
 		expect(live.muted).toBe(true);
 		expect(trailing().map((b) => b.textContent?.trim())).toEqual(['Unmute']);
 		expect(liveBar()?.textContent).toContain('Muted');
 		expect(liveBar()?.textContent).not.toContain('Listening');
-		expect(trailing()[0].getAttribute('aria-pressed')).toBe('true');
+		expect(trailing()[0].getAttribute('aria-label')).toBe('Unmute microphone');
+		expect(trailing()[0].hasAttribute('aria-pressed')).toBe(false);
 		expect(barButtons()).toEqual(['Leave voice mode']);
 	});
 
@@ -339,7 +370,7 @@ describe('composer voice mode', () => {
 		const { live, onvoicelive } = renderLive('listening');
 		const mode = voiceButton();
 		expect(mode.disabled).toBe(false);
-		expect(mode.getAttribute('aria-label')).toBe('Switch to dictation');
+		expect(mode.getAttribute('aria-label')).toBe('Dictate instead');
 		fire(mode, 'pointerdown');
 		await settle();
 		expect(onvoicelive).toHaveBeenCalledTimes(1);

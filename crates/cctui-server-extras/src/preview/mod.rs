@@ -137,6 +137,7 @@ impl OpenError {
 pub struct Registry {
     host: Option<PreviewHost>,
     external_url: String,
+    main_host: Option<String>,
     previews: DashMap<String, Preview>,
     streams: DashMap<String, Arc<Stream>>,
     tickets: ticket::Signer,
@@ -145,9 +146,14 @@ pub struct Registry {
 impl Registry {
     #[must_use]
     pub fn new(host: Option<PreviewHost>, external_url: &str, key: &[u8]) -> Self {
+        let main_host = external_url
+            .parse::<axum::http::Uri>()
+            .ok()
+            .and_then(|uri| uri.host().map(str::to_ascii_lowercase));
         Self {
             host,
             external_url: external_url.to_owned(),
+            main_host,
             previews: DashMap::new(),
             streams: DashMap::new(),
             tickets: ticket::Signer::new(key),
@@ -162,6 +168,17 @@ impl Registry {
     #[must_use]
     pub const fn host(&self) -> Option<&PreviewHost> {
         self.host.as_ref()
+    }
+
+    /// The host of `external_url`. A broad pattern may match it, and it must
+    /// still reach the regular router.
+    #[must_use]
+    pub fn is_main_host(&self, host: &str) -> bool {
+        let host = host.trim().to_ascii_lowercase();
+        let bare = host.rsplit_once(':').map_or(host.as_str(), |(h, port)| {
+            if port.chars().all(|c| c.is_ascii_digit()) { h } else { host.as_str() }
+        });
+        self.main_host.as_deref() == Some(bare)
     }
 
     #[must_use]
@@ -557,6 +574,16 @@ mod tests {
         for bad in ["nothing", "{id}", "a{id}b{id}c", "https://{id}.x", "{id}.x:80"] {
             assert!(PreviewHost::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_main_host_is_recognised_with_or_without_a_port() {
+        let pattern = PreviewHost::parse("{id}.example.test").unwrap();
+        let registry = Registry::new(Some(pattern), "https://CCTUI.example.test", b"k");
+        assert!(registry.is_main_host("cctui.example.test"));
+        assert!(registry.is_main_host("cctui.example.test:443"));
+        assert!(!registry.is_main_host("zz.example.test"));
+        assert!(!Registry::new(None, "", b"k").is_main_host(""));
     }
 
     #[test]

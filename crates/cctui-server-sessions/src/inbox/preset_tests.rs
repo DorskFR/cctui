@@ -498,3 +498,41 @@ async fn a_session_follow_up_keeps_the_1m_model_its_parent_launched_with() {
     let switched = super::preset::from_session(&pool, owner.user, &sid).await.unwrap().unwrap();
     assert_eq!(switched.model.as_deref(), Some("claude-sonnet-5-5"), "a /model switch wins");
 }
+
+#[tokio::test]
+async fn a_preset_lane_bound_to_a_dead_working_session_is_claimed_for_a_fresh_spawn() {
+    let Some(pool) = pool("inbox_preset_dead_working_session").await else { return };
+    let owner = seed_owner(&pool, "preset-dead-working").await;
+    let preset_id = machine_preset(&pool, &owner).await;
+    let lane_id = lane(&pool, owner.user, preset_id, "ci").await.unwrap();
+    let session_id = format!("dead-{preset_id}");
+    sqlx::query(
+        "INSERT INTO sessions (id, machine_id, machine_uuid, user_id, working_dir, status, \
+         adapter_id, tempo, agent_state, last_heartbeat) \
+         VALUES ($1, $2, $2, $3, '/w', 'archived', 'claude-code', 'active', 'working', \
+                 now() - interval '30 days')",
+    )
+    .bind(&session_id)
+    .bind(owner.machine)
+    .bind(owner.user)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE inbox_lanes SET session_id = $2 WHERE id = $1")
+        .bind(lane_id)
+        .bind(&session_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    add_event(&pool, lane_id, owner.user).await;
+
+    let claimed = claim_lanes(&pool, 10, only(lane_id)).await.unwrap();
+    assert_eq!(claimed.len(), 1, "a stale agent_state on a dead session must not hold the lane");
+    let held = claimed[0].clone();
+    assert_eq!(held.session_status.as_deref(), Some("archived"));
+    let Resolved::Session(Some(current)) = resolve(&pool, &held).await.unwrap() else {
+        panic!("the lane still names its archived session");
+    };
+    assert_eq!(plan(3600, OnStale::New, Some(&current), None), Plan::Spawn);
+    release_lane(&pool, lane_id, held.claim_token).await.unwrap();
+}

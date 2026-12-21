@@ -1,5 +1,3 @@
-use crate::git::{read_git_branch, read_git_remote};
-
 use super::super::trust_prompt;
 
 use super::{
@@ -160,6 +158,10 @@ impl Driver {
                     |(parent, relation)| (Some(parent), relation),
                 ),
         };
+        let git = match job.cwd.as_deref() {
+            Some(cwd) => self.git_meta.get(cwd).await,
+            None => crate::git::GitMeta::default(),
+        };
         let on_disk = StateJson::read(&self.cfg.jobs_root, &job.short);
         let created_at = on_disk.as_ref().and_then(|s| s.created_at.clone());
         let mut extra = json!({
@@ -176,8 +178,8 @@ impl Driver {
         for (key, value) in [
             ("cli_version", job.cli_version.clone()),
             ("created_at", created_at),
-            ("git_branch", job.cwd.as_deref().and_then(read_git_branch)),
-            ("git_remote", job.cwd.as_deref().and_then(read_git_remote)),
+            ("git_branch", git.branch),
+            ("git_remote", git.remote),
         ] {
             if let Some(value) = value {
                 extra[key] = json!(value);
@@ -2054,5 +2056,48 @@ mod tests {
             }
         }
         assert_eq!(ended, vec![(sid.to_owned(), EndReason::Completed)]);
+    }
+
+    /// A session folder whose `open()` blocks: the git read never returns
+    /// until the test releases it.
+    #[tokio::test]
+    async fn a_blocked_git_read_leaves_the_poll_and_publishes_no_branch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (mut d, mut rx) = driver();
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let blocked = std::sync::Mutex::new(blocked);
+        let reads = std::sync::Arc::new(AtomicUsize::new(0));
+        let counted = reads.clone();
+        d.git_meta = crate::git::GitMetaCache::with_reader(
+            move |_| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                let _ = blocked.lock().unwrap().recv();
+                crate::git::GitMeta { branch: Some("main".into()), remote: None }
+            },
+            Duration::from_millis(200),
+        );
+        let started = |evt: AdapterEvent| match evt {
+            AdapterEvent::SessionStarted { meta, .. } => Some(meta.extra),
+            _ => None,
+        };
+
+        for short in ["aaaa1111", "bbbb2222"] {
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                d.apply_snapshot(vec![snap(short, "working", None)]),
+            )
+            .await
+            .expect("the poll completes while the git read is blocked");
+            let extra = loop {
+                if let Some(extra) = started(rx.recv().await.unwrap()) {
+                    break extra;
+                }
+            };
+            assert_eq!(extra["short"], short);
+            assert!(extra.get("git_branch").is_none(), "{extra}");
+        }
+        assert_eq!(reads.load(Ordering::SeqCst), 1, "a stuck folder is not read again per poll");
+        drop(release);
     }
 }

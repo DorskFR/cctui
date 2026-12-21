@@ -130,9 +130,18 @@ for (const width of [390, 1280]) {
 			await expect(bar).toBeVisible();
 			await expect(composer).toBeVisible();
 			expect(await voice.boundingBox()).toEqual(spot);
-			await expect(voice).toHaveAttribute('aria-label', 'Switch to dictation');
+			await expect(voice).toHaveAttribute('aria-label', 'Dictate instead');
 			expect(await bar.getByRole('button', { name: 'Leave voice mode' }).boundingBox()).toEqual(quit);
 			await expect(bar.locator('.wave')).toBeVisible();
+			const liveWave = await bar.locator('.wave').boundingBox();
+			expect(liveWave?.width ?? 0).toBeGreaterThan(48);
+			const newest = (await bar.locator('.wave i').last().boundingBox())!;
+			expect(newest.width).toBeGreaterThanOrEqual(2);
+			expect(newest.x + newest.width).toBeLessThanOrEqual(liveWave!.x + liveWave!.width + 0.5);
+			const word = (await bar.locator('[data-mode="voice"] .word').boundingBox())?.width ?? 0;
+			if (width < 960) expect(word).toBeLessThanOrEqual(1);
+			else expect(word).toBeGreaterThan(40);
+			await expect(bar.locator('[data-mode="voice"]')).toHaveAttribute('title', 'Voice mode');
 			await expect(end).toHaveText('Mute');
 			const mute = await box(end);
 			expect([mute.y, mute.right, mute.bottom]).toEqual([idle.y, idle.right, idle.bottom]);
@@ -141,7 +150,7 @@ for (const width of [390, 1280]) {
 			await shot(page, `${width}-live`);
 			await end.click();
 			await expect(end).toHaveText('Unmute');
-			await expect(end).toHaveAttribute('aria-pressed', 'true');
+			await expect(end).toHaveAttribute('aria-label', 'Unmute microphone');
 			await shot(page, `${width}-live-muted`);
 
 			await voice.click();

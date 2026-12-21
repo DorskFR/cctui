@@ -133,7 +133,7 @@ impl Channel for Stalled {
         if started <= self.hold {
             self.gate.acquire().await.unwrap().forget();
         }
-        Ok(ProviderRef(json!({ "id": n.delivery_id })))
+        Ok(ProviderRef(json!({ "id": n.delivery_id, "send": started })))
     }
 
     async fn update(&self, _: &Rendered, _: &Endpoint, _: &ProviderRef) -> Result<(), SendError> {
@@ -206,5 +206,50 @@ async fn each_delivery_is_sent_once_when_a_batch_outlasts_its_lease() {
     let per_row: Vec<usize> =
         rows.iter().map(|d| sent.iter().filter(|s| *s == d).count()).collect();
     assert_eq!(per_row, vec![1; rows.len()], "a delivery was sent by both dispatchers");
+    drop_user(&pool, u).await;
+}
+
+type Settled = (String, Option<String>, String, Option<serde_json::Value>, String);
+
+async fn settled(pool: &PgPool, id: Uuid) -> Settled {
+    sqlx::query_as(
+        "SELECT d.xmin::text, d.op, d.state, d.provider_ref, e.xmin::text \
+         FROM notification_deliveries d JOIN notification_endpoints e ON e.id = d.endpoint_id \
+         WHERE d.id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_send_held_past_its_lease_settles_nothing_once_another_dispatcher_took_over() {
+    let Some(pool) = db("notify_dispatch_fenced_settle").await else { return };
+    let Some(replica) = db("notify_dispatch_fenced_settle").await else { return };
+    let u = user(&pool).await;
+    let (id, rows) = fan_out(&pool, u, 1).await;
+    let stub = Stalled::new(1);
+    let first = dispatch(&pool, &stub, id);
+    stub.wait_started(1).await;
+
+    sqlx::query(
+        "UPDATE notification_deliveries SET next_attempt_at = now() - interval '1 second' \
+         WHERE id = $1",
+    )
+    .bind(rows[0])
+    .execute(&pool)
+    .await
+    .unwrap();
+    run(&replica, &stub.channels(), Some(id)).await;
+    let taken_over = settled(&pool, rows[0]).await;
+    stub.release();
+    first.await.unwrap();
+    let after = settled(&pool, rows[0]).await;
+
+    assert_eq!(stub.sends(), vec![rows[0]; 2], "the second dispatcher sent while the first held");
+    assert_eq!(taken_over.2, "sent");
+    assert_eq!(taken_over.3, Some(json!({ "id": rows[0], "send": 2 })));
+    assert_eq!(after, taken_over, "the first owner's settlement changed a row");
     drop_user(&pool, u).await;
 }

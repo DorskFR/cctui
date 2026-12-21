@@ -6,6 +6,7 @@ use super::bumps::Bumps;
 use super::ingest::Stored;
 use crate::context::SessionsContext;
 
+pub mod lost_launch;
 pub mod prompts;
 pub mod relay;
 pub mod session;

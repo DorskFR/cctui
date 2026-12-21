@@ -27,7 +27,7 @@
 		flex: 1;
 		display: flex;
 		align-items: center;
-		justify-content: center;
+		justify-content: flex-end;
 		gap: 3px;
 		height: 1.5rem;
 		min-width: 0;
@@ -37,7 +37,16 @@
 	.wave.dim {
 		opacity: 0.4;
 	}
+	/* Centred while the bars fit; once they overflow, the oldest are clipped
+	   on the left and the newest level stays in view. */
+	.wave i:first-child {
+		margin-inline-start: auto;
+	}
+	.wave i:last-child {
+		margin-inline-end: auto;
+	}
 	.wave i {
+		flex: none;
 		width: 3px;
 		height: 100%;
 		border-radius: 2px;

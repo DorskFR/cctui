@@ -54,10 +54,14 @@ pub async fn gateway_env_allowed(
 /// The session's `CctuiAgent` capability, as recorded by the spawn/dispatch that
 /// launched it.
 ///
-/// Falls back to the durable table so a server restart does not
-/// disarm a live session's spawn tool, and to the machine default so a session
-/// nobody granted anything — an adopted native session, an undeclared dispatch —
-/// still gets the relay. Only a lookup failure yields `None`.
+/// The launch pull and the spawn check both answer from here, so the tool a
+/// session is shown is the tool it may use.
+///
+/// Read from the durable table on every call, never from a per-process cache:
+/// another replica may have granted, narrowed or re-keyed the row since. A
+/// session nobody granted anything (an adopted native session, an undeclared
+/// dispatch, one whose row a past teardown deleted) gets the machine default.
+/// Only a lookup failure yields `None`, so the spawn check stays fail-closed.
 #[tracing::instrument(
     target = "otel",
     skip_all,
@@ -67,19 +71,13 @@ pub async fn spawn_capability_for(
     state: &impl LaunchCredentialsContext,
     session_id: &str,
 ) -> Option<cctui_proto::api::SpawnCapability> {
-    if let Some(cap) = state.launch_state().spawn_capabilities().get(session_id) {
-        return Some(cap.clone());
-    }
     match cctui_server_kernel::store::spawn_capabilities::get(
         state.launch_state().pool(),
         session_id,
     )
     .await
     {
-        Ok(Some(cap)) => {
-            state.launch_state().spawn_capabilities().insert(session_id.to_owned(), cap.clone());
-            Some(cap)
-        }
+        Ok(Some(cap)) => Some(cap),
         Ok(None) => grant_default(state, session_id).await,
         Err(e) => {
             tracing::error!(
@@ -94,9 +92,11 @@ pub async fn spawn_capability_for(
 
 /// The default grant for a session launched without one. It carries no mode
 /// ceiling: spawn-child then caps children at the session's live
-/// `permission_mode`. A persist failure still serves the grant for this launch.
-/// A policy-bound owner's session may spawn no children; a failed policy
-/// lookup withholds the tool.
+/// `permission_mode`. A policy-bound owner's session may spawn no children; a
+/// failed policy lookup withholds the tool.
+///
+/// Persisted only if still absent: a grant another replica recorded in the
+/// meantime wins over this default. A persist failure still serves the default.
 #[tracing::instrument(
     target = "otel",
     skip_all,
@@ -124,17 +124,31 @@ async fn grant_default(
             return None;
         }
     }
-    if let Err(e) = cctui_server_kernel::store::spawn_capabilities::upsert(
-        state.launch_state().pool(),
-        session_id,
-        &cap,
-    )
-    .await
-    {
-        tracing::error!(%session_id, error = %e, "default spawn-capability persist failed");
+    match insert_if_absent(state.launch_state().pool(), session_id, &cap).await {
+        Ok(stored) => Some(stored),
+        Err(e) => {
+            tracing::error!(%session_id, error = %e, "default spawn-capability persist failed");
+            Some(cap)
+        }
     }
-    state.launch_state().spawn_capabilities().insert(session_id.to_owned(), cap.clone());
-    Some(cap)
+}
+
+/// Store `cap` unless a row exists, and return whichever row is now stored.
+async fn insert_if_absent(
+    pool: &sqlx::PgPool,
+    session_id: &str,
+    cap: &cctui_proto::api::SpawnCapability,
+) -> Result<cctui_proto::api::SpawnCapability, sqlx::Error> {
+    let json = serde_json::to_value(cap).unwrap_or(serde_json::Value::Null);
+    traced(
+        "INSERT INTO session_spawn_capabilities (session_id, capability) VALUES ($1, $2) \
+         ON CONFLICT (session_id) DO NOTHING",
+        |sql| sqlx::query(sql).bind(session_id).bind(json).execute(pool),
+    )
+    .await?;
+    Ok(cctui_server_kernel::store::spawn_capabilities::get(pool, session_id)
+        .await?
+        .unwrap_or_else(|| cap.clone()))
 }
 
 /// A foreign session is unknown rather than invalid: false would trigger a destructive worker heal.

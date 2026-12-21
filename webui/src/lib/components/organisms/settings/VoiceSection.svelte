@@ -4,6 +4,7 @@
 	import SettingRow from '#lib/components/molecules/SettingRow.svelte';
 	import SettingSection from '#lib/components/molecules/SettingSection.svelte';
 	import {
+		END_OF_TURN_MS,
 		settings,
 		type VoiceInputMode,
 		type VoiceLanguage,
@@ -64,6 +65,7 @@
 		{ value: 'normal', label: m.settings_voice_style_normal() },
 		{ value: 'verbose', label: m.settings_voice_style_verbose() }
 	];
+	const END_OF_TURN = END_OF_TURN_MS.map((ms) => ({ value: String(ms), label: `${ms / 1000} s` }));
 	const pick = (e: Event) => (e.currentTarget as HTMLSelectElement).value;
 
 	/** A saved voice the model lacks, which the server swaps for the instance voice. */
@@ -233,6 +235,20 @@
 							<option value={String(ms)}>{ms / 1000} s</option>
 						{/each}
 					</Select>
+				</SettingRow>
+				<SettingRow
+					label={m.settings_voice_end_of_turn_label()}
+					help={m.settings_voice_end_of_turn_help()}
+					selfLabelled
+				>
+					<SegmentedControl
+						options={END_OF_TURN}
+						label={m.settings_voice_end_of_turn_label()}
+						bind:value={
+							() => String(settings.voice.endOfTurnMs),
+							(v) => settings.setVoice({ endOfTurnMs: Number(v) })
+						}
+					/>
 				</SettingRow>
 				<SettingRow label={m.settings_voice_style_label()} help={m.settings_voice_style_help()} selfLabelled>
 					<SegmentedControl

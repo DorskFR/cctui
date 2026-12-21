@@ -18,7 +18,16 @@ export interface VadHandle {
 	destroy(): void;
 }
 
-export type VadFactory = (cb: VadCallbacks) => Promise<VadHandle>;
+export interface VadOptions {
+	/** Silence, in ms, that ends an utterance. */
+	endOfTurnMs: number;
+}
+
+export type VadFactory = (cb: VadCallbacks, opts: VadOptions) => Promise<VadHandle>;
+
+/** What `MicVAD` takes from `VadOptions`. Its own `redemptionMs` default,
+ *  1.4 s, ends a turn on an ordinary thinking pause. */
+export const vadTiming = (opts: VadOptions) => ({ redemptionMs: opts.endOfTurnMs });
 
 import { micConstraints } from './devices';
 
@@ -36,13 +45,18 @@ export function configureOrt(env: OrtEnvLike, isolated: boolean): void {
 	if (!isolated) env.wasm.numThreads = 1;
 }
 
-export const createVad = async (cb: VadCallbacks, micId?: string): Promise<VadHandle> => {
+export const createVad = async (
+	cb: VadCallbacks,
+	opts: VadOptions,
+	micId?: string
+): Promise<VadHandle> => {
 	const { MicVAD } = await import('@ricky0123/vad-web');
 	const open = () => navigator.mediaDevices.getUserMedia({ audio: micConstraints(micId) });
 	const vad = await MicVAD.new({
 		getStream: open,
 		resumeStream: open,
 		model: 'v5',
+		...vadTiming(opts),
 		baseAssetPath: VAD_ASSET_PATH,
 		onnxWASMBasePath: VAD_ASSET_PATH,
 		ortConfig: (ort) => configureOrt(ort.env, globalThis.crossOriginIsolated === true),

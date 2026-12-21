@@ -22,6 +22,7 @@ use cctui_server_dispatch::dispatchers;
 mod events;
 mod extras_context;
 mod index_backfill;
+mod launch_deadline;
 use cctui_server_dispatch::machine_liveness;
 use cctui_server_sessions::{followup, guard_step, inbox, keepalive};
 mod metrics;
@@ -1228,6 +1229,7 @@ async fn auto_archive_stale(state: &AppState) -> usize {
         // Drafts are staged-not-running — never auto-archive them.
         concat!(
             "UPDATE sessions SET status = 'archived', archived_by = 'automatic', \
+                 tempo = NULL, agent_state = NULL, activity = NULL, soft_limit_reason = NULL, \
                  ended_at = COALESCE(ended_at, now()), \
                  end_reason = COALESCE(end_reason, 'reaped_inactive') \
              WHERE ",
@@ -1361,6 +1363,11 @@ fn spawn_reaper_sweeps(state: &AppState) {
         |state| async move { notify::expiry::sweep(&state.pool).await },
     );
     spawn_sweep(state, "inbox_deliver", |state| async move { inbox::deliver::sweep(&state).await });
+    spawn_sweep(
+        state,
+        "launch_deadline",
+        |state| async move { launch_deadline::sweep(&state).await },
+    );
     spawn_periodic("blob_gc", blob_store::SWEEP_PERIOD, {
         let pool = state.pool.clone();
         move || {
@@ -1511,6 +1518,46 @@ mod tests {
             .connect_lazy("postgres://u:p@127.0.0.1:1/none")
             .unwrap();
         assert!(!db_ready(&pool).await);
+    }
+
+    #[tokio::test]
+    async fn an_auto_archived_session_drops_its_turn_state() {
+        let Some(url) = crate::routes::gateway::test_db_url("auto_archive_turn_state") else {
+            return;
+        };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+            .expect("connect test db");
+        let (_, sid) = cctui_server_sessions::routes::daemon::test_support::seed_session(
+            &pool,
+            "claude-code",
+            "anthropic",
+        )
+        .await;
+        sqlx::query(
+            "UPDATE sessions SET tempo = 'active', agent_state = 'working', \
+                    soft_limit_reason = 'usage', last_heartbeat = now() - interval '30 years' \
+             WHERE id = $1",
+        )
+        .bind(&sid)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut state = crate::state::AppState::for_test(pool.clone());
+        // The test database is shared: a cutoff no other test's session is
+        // older than keeps the sweep to this row.
+        state.config.archive_after_secs = 25 * 365 * 24 * 3600;
+        assert!(super::auto_archive_stale(&state).await >= 1);
+        let row: (String, Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT status, tempo, agent_state, soft_limit_reason FROM sessions WHERE id = $1",
+        )
+        .bind(&sid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row, ("archived".to_owned(), None, None, None));
     }
 
     #[tokio::test]

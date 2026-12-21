@@ -12,7 +12,9 @@ fn deny(code: StatusCode, msg: impl Into<String>) -> AppError {
     AppError::new(code, msg)
 }
 
-pub trait ChildExecutionContext: MachineAccountContext + ChildCount {
+pub trait ChildExecutionContext:
+    MachineAccountContext + ChildCount + crate::launch_credentials::LaunchCredentialsContext
+{
     fn child_state(&self) -> &impl DispatchCore;
     fn profiles_available(&self) -> bool {
         false
@@ -393,36 +395,14 @@ async fn parent_pool_id(state: &impl ChildExecutionContext, session_id: &str) ->
     row.and_then(|r| r.0)
 }
 
-/// The caller's capability, from the in-memory cache or the durable table it
-/// fronts. A DB error denies rather than grants — the check stays fail-closed.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "capability_for", session_id = %session_id),
-)]
+/// The caller's capability, by the same rule as the launch pull that showed it
+/// the tool: a session advertised `CctuiAgent` is never refused for lacking a
+/// capability. A DB error denies rather than grants.
 pub async fn capability_for(
     state: &impl ChildExecutionContext,
     session_id: &str,
 ) -> Option<SpawnCapability> {
-    if let Some(cap) = state.child_state().spawn_capabilities().get(session_id) {
-        return Some(cap.clone());
-    }
-    match cctui_server_kernel::store::spawn_capabilities::get(
-        state.child_state().pool(),
-        session_id,
-    )
-    .await
-    {
-        Ok(Some(cap)) => {
-            state.child_state().spawn_capabilities().insert(session_id.to_owned(), cap.clone());
-            Some(cap)
-        }
-        Ok(None) => None,
-        Err(e) => {
-            tracing::error!(%session_id, error = %e, "spawn-capability lookup failed — denying");
-            None
-        }
-    }
+    crate::launch_credentials::spawn_capability_for(state, session_id).await
 }
 
 /// A child never self-selects Fast: it inherits the bound account's default,
@@ -530,7 +510,7 @@ pub async fn spawn_child(
     let child_key = child_id.to_string();
     // Persisted before the frame: the child pulls its gateway env the moment it
     // launches, and a missing row there would hand it the unclamped default.
-    let (authorized, child_cap) = crate::child_policy::reserve_child(
+    let (authorized, _) = crate::child_policy::reserve_child(
         state,
         state.child_state().pool(),
         session_id,
@@ -581,10 +561,7 @@ pub async fn spawn_child(
         &authorized,
         ChildLaunch { cwd: child_cwd, model, service_tier, env, hook_policy },
     );
-    state.child_state().spawn_capabilities().insert(child_key.clone(), child_cap);
-
     if let Err(err) = state.deliver_child(&parent, child_id, spec).await {
-        state.child_state().spawn_capabilities().remove(&child_key);
         release_child(state.child_state().pool(), &child_key).await;
         return Err(err);
     }

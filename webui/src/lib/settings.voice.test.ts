@@ -15,6 +15,7 @@ describe("voice preferences", () => {
       bargeIn: false,
       autoPlayVoiceNotes: true,
       replyDelayMs: 99_999,
+      endOfTurnMs: 2500,
     });
     expect(v).toEqual({ ...DEFAULT_VOICE, bargeIn: false, autoPlayVoiceNotes: true });
   });
@@ -35,6 +36,14 @@ describe("voice preferences", () => {
     expect(mergeVoice({ replyDelayMs: -1 }).replyDelayMs).toBe(DEFAULT_VOICE.replyDelayMs);
     expect(mergeVoice({ replyDelayMs: 1.5 }).replyDelayMs).toBe(DEFAULT_VOICE.replyDelayMs);
     expect(mergeVoice({ replyDelayMs: "800" as never }).replyDelayMs).toBe(800);
+  });
+
+  it("keeps an end-of-turn pause among its choices, 2 s by default", () => {
+    expect(DEFAULT_VOICE.endOfTurnMs).toBe(2000);
+    expect(mergeVoice({ endOfTurnMs: 1500 }).endOfTurnMs).toBe(1500);
+    expect(mergeVoice({ endOfTurnMs: "4000" as never }).endOfTurnMs).toBe(4000);
+    expect(mergeVoice({ endOfTurnMs: 1400 }).endOfTurnMs).toBe(2000);
+    expect(mergeVoice({}).endOfTurnMs).toBe(2000);
   });
 
   it("keeps valid choices", () => {
