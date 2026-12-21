@@ -1,7 +1,11 @@
 <script lang="ts">
-	import { Button, Callout, Icon, SplitButton } from '@dorsk/tsumikit';
+	import { Button, Callout, FileButton, Icon, SplitButton } from '@dorsk/tsumikit';
+	import { on } from 'svelte/events';
 	import { m } from '#lib/paraglide/messages.js';
+	import { harnessModelsFallback } from '#lib/domainTables.ts';
 	import SharingConfirmModal from './SharingConfirmModal.svelte';
+	import AccountBadge from './AccountBadge.svelte';
+	import { badgeLook } from './accountBadge';
 	import type { SpawnForm } from './spawnForm.svelte';
 	import type { SpawnSchedule } from './spawnSchedule.svelte';
 
@@ -11,6 +15,32 @@
 	// the row, and to the end of its own line once the row wraps.
 	const PRIMARY_END = 'margin-inline-start: auto';
 	const CHORD = 'Control+Enter Meta+Enter';
+
+	// A phone keyboard shrinks the visual viewport and pushes the profile card
+	// and the add-ons row out of view; below this height the footer repeats them.
+	const SHORT_VIEWPORT_PX = 600;
+	let viewportHeight = $state(Number.POSITIVE_INFINITY);
+	$effect(() => {
+		const vv = window.visualViewport;
+		const measure = () => (viewportHeight = vv?.height ?? window.innerHeight);
+		measure();
+		const offs = vv ? [on(vv, 'resize', measure)] : [];
+		offs.push(on(window, 'resize', measure));
+		return () => offs.forEach((off) => off());
+	});
+	const short = $derived(viewportHeight < SHORT_VIEWPORT_PX && sf.target === 'machine');
+	const spec = $derived(sf.canUseProfiles ? sf.profileSpec : null);
+	const badge = $derived(spec ? badgeLook(spec, sf.allAccounts, sf.allPools) : null);
+	const model = $derived.by(() => {
+		const alias = spec?.model_alias;
+		if (!spec || !alias) return m.spawn_model_default();
+		if (spec.harness === 'codex') return alias;
+		return harnessModelsFallback('claude-code').models.find((x) => x.v === alias)?.label ?? alias;
+	});
+
+	function showProfiles() {
+		document.querySelector('[data-journey="profiles"]')?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+	}
 </script>
 
 <SharingConfirmModal answer={sf.sharingAnswer} />
@@ -21,8 +51,34 @@
 			<pre class="spawn-failure-detail">{sf.spawnFailure}</pre>
 		</Callout>
 	{/if}
-	<div class="foot-row">
+	<div class="foot-row" class:short>
 		<div class="foot-quiet">
+			{#if short && badge}
+				<button
+					type="button"
+					class="reminder"
+					data-journey="footer-profile"
+					title={m.l6_footer_profile_title()}
+					aria-label={m.l6_footer_profile_aria({ model })}
+					onclick={showProfiles}
+				>
+					<AccountBadge look={badge} size="row" />
+					<span class="reminder-model">{model}</span>
+				</button>
+			{/if}
+			{#if short && sf.canAttach}
+				<span data-journey="footer-files">
+					<FileButton
+						label={m.spawn_add_files()}
+						icon="plus"
+						iconOnly
+						variant="ghost"
+						size="sm"
+						multiple
+						onfiles={sf.att.add}
+					/>
+				</span>
+			{/if}
 			<Button variant="ghost" size="sm" onclick={sf.clearForm}>{m.spawn_clear()}</Button>
 			{#if sf.target === 'machine' && sf.canDraft}
 				<Button
@@ -106,6 +162,41 @@
 		align-items: center;
 		gap: var(--sp-1);
 		flex: none;
+	}
+	/* Short means a phone keyboard is up: the reminder's model text gives way
+	   before the Launch button may wrap to its own line. */
+	.foot-row.short {
+		flex-wrap: nowrap;
+	}
+	.foot-row.short .foot-quiet {
+		flex: 0 1 auto;
+		min-width: 0;
+	}
+	.reminder {
+		flex: 0 1 auto;
+		min-width: 0;
+		display: inline-flex;
+		align-items: center;
+		gap: var(--sp-1);
+		min-height: 44px;
+		max-width: 6rem;
+		padding: 0 var(--sp-1);
+		border: 0;
+		border-radius: var(--r-md);
+		background: none;
+		color: var(--text-muted);
+		font: inherit;
+		font-size: var(--fs-xs);
+		cursor: pointer;
+	}
+	.reminder:hover {
+		background: var(--bg-elevated-2);
+	}
+	.reminder-model {
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
 	}
 	.archive-mark {
 		display: inline-flex;
