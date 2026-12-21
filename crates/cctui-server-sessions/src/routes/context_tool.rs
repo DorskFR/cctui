@@ -169,9 +169,30 @@ async fn show<S: SessionsContext>(
     let targets = Targets::load(state.pool(), owner).await?;
     Ok(ContextToolResponse {
         item: Some(entry(item, &targets)),
-        body: Some(item.body.clone()),
+        body: Some(shown_body(item)),
         ..ContextToolResponse::default()
     })
+}
+
+pub const PENDING_LABEL: &str = "[pending proposal, awaiting approval: not live yet]";
+
+/// A new item saved for approval has an empty live body and its text only in
+/// `pending`, so the proposal is shown, labelled, after any live body.
+#[must_use]
+pub fn shown_body(item: &ContextItem) -> String {
+    let Some(pending) = &item.pending else {
+        return item.body.clone();
+    };
+    if item.body.is_empty() {
+        return format!("{PENDING_LABEL}\n\n{}", pending.body);
+    }
+    if pending.body == item.body {
+        return format!("{}\n\n{PENDING_LABEL} (settings change only, body unchanged)", item.body);
+    }
+    format!(
+        "{}\n\n{PENDING_LABEL} (replaces the body above once approved)\n\n{}",
+        item.body, pending.body
+    )
 }
 
 async fn saves_this_hour(pool: &sqlx::PgPool, session_id: &str) -> Result<i64, sqlx::Error> {
@@ -416,6 +437,33 @@ mod tests {
         let next = edited_spec(&item, "replace", &call("replace", "fresh"), "D", false);
         assert_eq!(next.body, "fresh");
         assert_eq!(next.title, "Notes");
+    }
+
+    #[test]
+    fn show_returns_a_new_items_pending_text_labelled_as_unapproved() {
+        let mut item = memory("");
+        item.enabled = false;
+        item.pending =
+            Some(ContextItemSpec { body: "always run the linter".into(), ..spec_of(&item) });
+        let shown = shown_body(&item);
+        assert!(shown.starts_with(PENDING_LABEL), "{shown}");
+        assert!(shown.ends_with("always run the linter"), "{shown}");
+    }
+
+    #[test]
+    fn show_keeps_the_live_body_and_appends_a_pending_edit() {
+        let mut item = memory("live text");
+        item.pending = Some(ContextItemSpec { body: "edited text".into(), ..spec_of(&item) });
+        let shown = shown_body(&item);
+        assert!(shown.starts_with("live text\n\n"), "{shown}");
+        let (live, proposed) = shown.split_once(PENDING_LABEL).unwrap();
+        assert!(!live.contains("edited text"), "{shown}");
+        assert!(proposed.ends_with("edited text"), "{shown}");
+    }
+
+    #[test]
+    fn show_without_a_proposal_is_the_live_body_unchanged() {
+        assert_eq!(shown_body(&memory("live text")), "live text");
     }
 
     #[test]
