@@ -43,7 +43,9 @@ const button = (label: string, scope = 'body') =>
 	);
 const bodyRows = () => [...document.querySelectorAll('tbody tr[data-part="row"]')];
 const rowBoxes = () =>
-	[...document.querySelectorAll<HTMLInputElement>('tbody td[data-part="select"] input[type="checkbox"]')];
+	[...document.querySelectorAll<HTMLInputElement>('tbody [data-part="pick"] input[type="checkbox"]')];
+const selectAll = () =>
+	document.querySelector<HTMLInputElement>('[data-part="selection-bar"] input[type="checkbox"]');
 
 let comp: ReturnType<typeof mount> | null = null;
 const render = (canManage = true) => {
@@ -92,28 +94,41 @@ describe('AccessKeysTab', () => {
 		expect(document.querySelector('.badge')?.getAttribute('title')).toBe('build-host');
 	});
 
-	it('gives the selection checkboxes their own column, apart from the key icon and header', () => {
-		state.rows = [row('k1', 'alpha'), row('m1', 'build-host', { kind: 'machine' })];
+	it('puts each checkbox in flow before the key icon, and the selection bar in flow above the table', () => {
+		state.rows = [row('k1', LONG), row('m1', 'build-host', { kind: 'machine' })];
 		render();
-		expect(document.querySelector('table')?.classList.contains('fixed')).toBe(true);
-
 		button(m.l4_select_keys())?.click();
 		flushSync();
-		expect(document.querySelector('table')?.classList.contains('fixed')).toBe(false);
+
+		expect(document.querySelector('table')?.classList.contains('fixed')).toBe(true);
 		for (const tr of bodyRows()) {
-			const box = tr.querySelector('input[type="checkbox"]')?.closest('td');
-			const glyph = tr.querySelector('.glyph')?.closest('td');
-			expect(box?.dataset.part).toBe('select');
-			expect(glyph).toBeTruthy();
-			expect(box).not.toBe(glyph);
+			const lead = tr.querySelector('.lead');
+			const parts = [...(lead?.children ?? [])].map((el) => el.className.split(' ')[0]);
+			expect(parts.slice(0, 2)).toEqual(['pick', 'glyph']);
 		}
-		const heads = [...document.querySelectorAll('thead th')];
-		const allBox = document.querySelector('thead input[type="checkbox"]')?.closest('th');
-		const keyHead = heads.find((th) => th.textContent?.trim() === m.access_col_key());
-		expect(allBox).toBeTruthy();
-		expect(keyHead).toBeTruthy();
-		expect(allBox).not.toBe(keyHead);
-		expect(heads.indexOf(allBox as Element)).toBeLessThan(heads.indexOf(keyHead as Element));
+		const bar = document.querySelector('[data-part="selection-bar"]');
+		expect(bar?.hasAttribute('popover')).toBe(false);
+		expect(bar?.parentElement?.tagName).toBe('SECTION');
+		expect(document.querySelector('[data-tsu="DataTable"]')?.compareDocumentPosition(bar as Node)).toBe(
+			Node.DOCUMENT_POSITION_PRECEDING
+		);
+		expect(button(m.l4_select_keys())).toBeUndefined();
+	});
+
+	it('toggles a row on row click while selecting and leaves selection on Done', () => {
+		state.rows = [row('k1', 'alpha'), row('k2', 'beta')];
+		render();
+		button(m.l4_select_keys())?.click();
+		flushSync();
+		(bodyRows()[1] as HTMLElement).click();
+		flushSync();
+		expect(rowBoxes().map((b) => b.checked)).toEqual([false, true]);
+		expect(selectAll()?.indeterminate).toBe(true);
+
+		button(m.l4_done(), '[data-part="selection-bar"]')?.click();
+		flushSync();
+		expect(rowBoxes()).toHaveLength(0);
+		expect(document.querySelector('[data-part="selection-bar"]')).toBeNull();
 	});
 
 	it('offers no selection to a viewer who cannot manage keys', () => {
@@ -136,7 +151,7 @@ describe('AccessKeysTab', () => {
 		expect(bodyRows()).toHaveLength(2);
 		expect(rowBoxes()).toHaveLength(2);
 
-		document.querySelector<HTMLInputElement>('thead input[type="checkbox"]')?.click();
+		selectAll()?.click();
 		flushSync();
 		expect(rowBoxes().every((b) => b.checked)).toBe(true);
 
@@ -176,7 +191,7 @@ describe('AccessKeysTab', () => {
 
 		button(m.l4_select_keys())?.click();
 		flushSync();
-		document.querySelector<HTMLInputElement>('thead input[type="checkbox"]')?.click();
+		selectAll()?.click();
 		flushSync();
 		button(m.l4_revoke_selected({ count: 2 }), '[data-part="selection-bar"]')?.click();
 		await vi.waitFor(() => expect(button(m.users_revoke(), 'dialog[open]')).toBeDefined());

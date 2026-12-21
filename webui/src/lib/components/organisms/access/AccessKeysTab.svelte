@@ -2,6 +2,7 @@
 	import type { ApiKeyRow } from '@bindings/ApiKeyRow';
 	import {
 		Button,
+		Checkbox,
 		type Column,
 		ConfirmModal,
 		DataTable,
@@ -47,15 +48,13 @@
 	let editKey = $state<ApiKeyRow | null>(null);
 	let revokeTarget = $state<ApiKeyRow | null>(null);
 	let selecting = $state(false);
-	let selected = $state<(string | number)[]>([]);
+	let selected = $state<string[]>([]);
 	let bulkTarget = $state<ApiKeyRow[] | null>(null);
 
 	const all = $derived(keys.data ?? []);
 	const groups = $derived(splitRevoked(all));
 	const rows = $derived(selecting ? groups.active : visibleRows(all, showRevoked));
-	// DataTable's checkbox column is a shrink-to-fit `width: 1%`, which only
-	// holds under auto layout: fixed layout squeezes it under the Key column.
-	const layout = $derived<'auto' | 'fixed'>(selecting ? 'auto' : 'fixed');
+	const picked = $derived(rows.filter((k) => selected.includes(k.id)));
 	const keyName = (k: ApiKeyRow) => k.label ?? k.key_preview ?? k.id;
 	const isCurrent = (k: ApiKeyRow) => !!k.key_preview && k.key_preview === me.data?.token_preview;
 
@@ -68,6 +67,13 @@
 		{ key: 'actions', label: '', width: '5rem', nowrap: true, align: 'right', role: 'actions' }
 	];
 
+	function toggle(id: string) {
+		selected = selected.includes(id) ? selected.filter((s) => s !== id) : [...selected, id];
+	}
+	function endSelection() {
+		selecting = false;
+		selected = [];
+	}
 	function mint(label: string | null, scopes: string[]) {
 		guard(
 			actions
@@ -105,7 +111,7 @@
 				toasts.error(m.l4_keys_not_revoked({ failed: failed.length, total: outcomes.length, details }));
 				selected = failed.map((o) => o.id);
 			} else {
-				selecting = false;
+				endSelection();
 			}
 		} catch (e) {
 			toasts.error(errMessage(e));
@@ -115,6 +121,17 @@
 
 {#snippet colLabel(k: ApiKeyRow)}
 	<span class="lead">
+		{#if selecting}
+			<span class="pick" data-part="pick">
+				<Checkbox
+					label={m.l4_select_key({ key: keyName(k) })}
+					labelHidden
+					size="sm"
+					checked={selected.includes(k.id)}
+					onchange={() => toggle(k.id)}
+				/>
+			</span>
+		{/if}
 		<span class="glyph" title={k.kind}><Icon name={keyIcon(k.kind)} size={15} /></span>
 		{#if k.kind === 'machine'}
 			<span class="badge" title={k.label ?? k.id}>
@@ -179,59 +196,63 @@
 	{/if}
 {/snippet}
 
-{#snippet selectionActions(picked: ApiKeyRow[])}
-	<Button
-		variant="danger"
-		size="sm"
-		data-journey="revoke-selected"
-		disabled={picked.length === 0}
-		onclick={() => (bulkTarget = picked)}>{m.l4_revoke_selected({ count: picked.length })}</Button
-	>
-{/snippet}
-
 <section class="tbl">
-	<div class="bar">
-		<Text size="xs" tone="faint"
-			>{m.access_counts({ active: groups.active.length, revoked: groups.revoked.length })}</Text
-		>
-		<div class="spacer"></div>
-		{#if groups.revoked.length && !selecting}
-			<Button variant="link" size="sm" onclick={() => (showRevoked = !showRevoked)}>
-				{showRevoked ? m.access_hide_revoked() : m.access_show_revoked()}
-			</Button>
-		{/if}
-		{#if canManage && groups.active.length && !selecting}
-			<Button size="sm" data-journey="select-keys" onclick={() => (selecting = true)}
-				>{m.l4_select_keys()}</Button
+	{#if selecting}
+		<div class="selbar" role="group" aria-label={m.l4_selection_bar()} data-part="selection-bar">
+			<Checkbox
+				label={m.l4_select_all_keys()}
+				labelHidden
+				size="sm"
+				checked={rows.length > 0 && picked.length === rows.length}
+				indeterminate={picked.length > 0 && picked.length < rows.length}
+				onchange={(e) => (selected = e.currentTarget.checked ? rows.map((k) => k.id) : [])}
+			/>
+			<Text size="sm" aria-live="polite">{m.l4_selected_count({ count: picked.length })}</Text>
+			<div class="spacer"></div>
+			<Button
+				variant="danger"
+				size="sm"
+				data-journey="revoke-selected"
+				disabled={picked.length === 0}
+				onclick={() => (bulkTarget = picked)}>{m.l4_revoke_selected({ count: picked.length })}</Button
 			>
-		{/if}
-		{#if canMint}
-			<Button variant="primary" size="sm" data-journey="mint-key" onclick={() => (mintOpen = true)}
-				>{m.users_mint_key()}</Button
+			<Button size="sm" variant="ghost" onclick={endSelection}>{m.l4_done()}</Button>
+		</div>
+	{:else}
+		<div class="bar">
+			<Text size="xs" tone="faint"
+				>{m.access_counts({ active: groups.active.length, revoked: groups.revoked.length })}</Text
 			>
-		{/if}
-	</div>
+			<div class="spacer"></div>
+			{#if groups.revoked.length}
+				<Button variant="link" size="sm" onclick={() => (showRevoked = !showRevoked)}>
+					{showRevoked ? m.access_hide_revoked() : m.access_show_revoked()}
+				</Button>
+			{/if}
+			{#if canManage && groups.active.length}
+				<Button size="sm" data-journey="select-keys" onclick={() => (selecting = true)}
+					>{m.l4_select_keys()}</Button
+				>
+			{/if}
+			{#if canMint}
+				<Button variant="primary" size="sm" data-journey="mint-key" onclick={() => (mintOpen = true)}
+					>{m.users_mint_key()}</Button
+				>
+			{/if}
+		</div>
+	{/if}
 	<DataTable
 		{columns}
 		{rows}
 		rowKey={(k) => k.id}
-		selectable={canManage}
-		bind:selecting
-		bind:selected
-		selectLabel={m.l4_select_keys()}
-		selectRowLabel={(k) => m.l4_select_key({ key: keyName(k) })}
-		selectAllLabel={m.l4_select_all_keys()}
-		selectionLabel={(count) => m.l4_selected_count({ count })}
-		selectionBarLabel={m.l4_selection_bar()}
-		doneLabel={m.l4_done()}
-		{selectionActions}
+		onrowclick={selecting ? (k) => toggle(k.id) : undefined}
 		responsive="stack"
 		style="border: 0; border-radius: 0"
 		loading={keys.isLoading}
 		loadingLabel={m.common_loading()}
 		empty={m.access_keys_empty()}
 		rowClass={(k) => (k.revoked_at ? 'row-dim' : undefined)}
-		{layout}
+		layout="fixed"
 		cellSnippets={{
 			label: colLabel,
 			preview: colPreview,
@@ -316,6 +337,14 @@
 		background: var(--bg-elevated);
 		overflow: hidden;
 	}
+	.selbar {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: var(--sp-2);
+		padding: var(--sp-3) var(--sp-4);
+		border-bottom: 1px solid var(--border);
+	}
 	.bar {
 		display: flex;
 		align-items: center;
@@ -326,7 +355,12 @@
 	.spacer {
 		flex: 1;
 	}
+	.pick {
+		flex: none;
+		display: flex;
+	}
 	.glyph {
+		flex: none;
 		display: grid;
 		place-items: center;
 		color: var(--text-faint);
@@ -342,7 +376,16 @@
 		display: inline-flex;
 	}
 	/* Two lines, then the rest on hover (title) or on tap/focus. */
+	/* Stacked cards size the title cell from its content: a zero intrinsic
+	   width lets it share the first row with the actions and wrap inside. */
+	@container (max-width: 47.999rem) {
+		.lead {
+			contain: inline-size;
+		}
+	}
 	.nm {
+		flex: 1 1 auto;
+		min-width: 0;
 		font-weight: var(--fw-medium);
 		overflow: hidden;
 		overflow-wrap: anywhere;
