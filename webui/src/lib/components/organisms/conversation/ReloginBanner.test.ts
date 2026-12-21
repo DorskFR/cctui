@@ -38,6 +38,24 @@ describe('ReloginBanner', () => {
 		expect(banner.textContent).toContain('refreshed credentials');
 	});
 
+	it('puts the cause and the hint in separate paragraphs', () => {
+		for (const owner of [true, false]) {
+			const banner = render(refused({ owner }));
+			const cause = banner.querySelector('[data-testid="relogin-cause"]');
+			const hint = banner.querySelector('[data-testid="relogin-hint"]');
+			expect(cause?.tagName).toBe('P');
+			expect(hint?.tagName).toBe('P');
+			expect(cause?.contains(hint ?? null)).toBe(false);
+			expect(hint?.contains(cause ?? null)).toBe(false);
+			expect(cause?.textContent?.trim()).toBe(
+				'Cause: upstream provider rejected the account\u2019s refreshed credentials'
+			);
+			if (comp) unmount(comp);
+			comp = null;
+			document.body.innerHTML = '';
+		}
+	});
+
 	it('gives the owner a button to the account login', () => {
 		const banner = render(refused());
 		const open = banner.querySelector<HTMLAnchorElement>('[data-testid="relogin-open-account"]');

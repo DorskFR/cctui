@@ -27,9 +27,9 @@
 	actions={relogin.owner ? openAccount : undefined}
 >
 	{#if relogin.cause}
-		<Text size="sm">{m.relogin_cause({ cause: relogin.cause })}</Text>
+		<Text as="p" size="sm" data-testid="relogin-cause">{m.relogin_cause({ cause: relogin.cause })}</Text>
 	{/if}
-	<Text size="sm">
+	<Text as="p" size="sm" data-testid="relogin-hint">
 		{relogin.owner
 			? m.relogin_owner_hint()
 			: relogin.ownerName
