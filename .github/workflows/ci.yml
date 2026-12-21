@@ -231,7 +231,7 @@ jobs:
         group: [server, rest]
     services:
       postgres:
-        # Only the server family's tests reach a database; an empty image skips the service.
+        # Only the server group's tests reach a database; an empty image skips the service.
         image: ${{ matrix.group == 'server' && 'pgautoupgrade/pgautoupgrade:18-debian@sha256:5994de3d344b9c9676b571d10ff8259e155013f4e5477c58ceee74a42f6d2d20' || '' }}
         env:
           POSTGRES_USER: postgres

@@ -2,8 +2,8 @@
 # Usage: affected-crates.sh <base> <head> | --all
 #          Changed workspace packages plus their dependents, one per line.
 #        affected-crates.sh --group server|rest
-#          The packages one CI test runner builds and tests: the server family,
-#          or everything else.
+#          The packages one CI test runner builds and tests: those with
+#          database tests (the server family and telemetry), or everything else.
 #        affected-crates.sh test <package>... [-- <cargo test args>... [-- <test binary args>...]]
 #          Runs only these packages' test binaries out of one build of the
 #          workspace (or of CCTUI_TEST_BUILD): a -p selection of just these
@@ -28,10 +28,13 @@ metadata() {
 meta="$(metadata)"
 mapfile -t members < <(jq -r '.packages[].name' <<<"$meta" | sort)
 
+# Packages with database-backed tests: only the server runner has Postgres.
+db_group='^cctui-(server(-.*)?|telemetry)$'
+
 if [ "${1:-}" = --group ]; then
   case "${2:-}" in
-    server) printf '%s\n' "${members[@]}" | grep -E '^cctui-server(-|$)' ;;
-    rest) printf '%s\n' "${members[@]}" | grep -vE '^cctui-server(-|$)' ;;
+    server) printf '%s\n' "${members[@]}" | grep -E "$db_group" ;;
+    rest) printf '%s\n' "${members[@]}" | grep -vE "$db_group" ;;
     *) echo "affected-crates: unknown group '${2:-}'" >&2; exit 2 ;;
   esac
   exit 0
