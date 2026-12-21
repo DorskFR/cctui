@@ -2,7 +2,7 @@ use super::config::{
     Family, FireworksSettings, GatewayPathError, SESSION_AFFINITY_HEADER, gateway_path_permitted,
     google_path_model, tees_response,
 };
-use super::credentials::{Account, current_access_token, resolve_account};
+use super::credentials::{Account, current_access_token, refresh_after_rejection, resolve_account};
 use super::failover::{failover_retry_response, pick_failover_target, rebind_session};
 use super::limits::{
     LimitContext, clear_account_reauth, clear_soft_limit_block, clear_soft_limit_block_for_token,
@@ -348,6 +348,91 @@ impl futures_util::Stream for ShapeTee {
     }
 }
 
+/// Keeps the request body's chunks (refcounted, no copy) so a request the
+/// provider refused can be replayed once with a refreshed token. A body past
+/// the buffer cap or one that fails mid-stream is not kept.
+struct ReplayTee {
+    inner: BoxStream<'static, Result<Bytes, axum::Error>>,
+    held: Vec<Bytes>,
+    held_len: usize,
+    tracking: bool,
+    done: Arc<std::sync::OnceLock<Vec<Bytes>>>,
+}
+
+impl ReplayTee {
+    fn new(inner: BoxStream<'static, Result<Bytes, axum::Error>>) -> (Self, ReplayBody) {
+        let done = Arc::new(std::sync::OnceLock::new());
+        let tee = Self { inner, held: Vec::new(), held_len: 0, tracking: true, done: done.clone() };
+        (tee, ReplayBody::Teed(done))
+    }
+
+    fn abandon(&mut self) {
+        self.tracking = false;
+        self.held = Vec::new();
+    }
+}
+
+impl futures_util::Stream for ReplayTee {
+    type Item = Result<Bytes, axum::Error>;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let next = std::task::ready!(self.inner.poll_next_unpin(cx));
+        match &next {
+            Some(Ok(chunk)) if self.tracking => {
+                self.held_len += chunk.len();
+                if self.held_len > MAX_BUFFERED_BODY {
+                    self.abandon();
+                } else {
+                    self.held.push(chunk.clone());
+                }
+            }
+            Some(Err(_)) => self.abandon(),
+            None if self.tracking => {
+                let held = std::mem::take(&mut self.held);
+                let _ = self.done.set(held);
+                self.tracking = false;
+            }
+            Some(Ok(_)) | None => {}
+        }
+        std::task::Poll::Ready(next)
+    }
+}
+
+/// The request body as it can be sent a second time, if it can.
+#[derive(Default)]
+enum ReplayBody {
+    #[default]
+    Unavailable,
+    Buffered(Bytes),
+    Teed(Arc<std::sync::OnceLock<Vec<Bytes>>>),
+}
+
+impl ReplayBody {
+    fn into_body(self) -> Option<reqwest::Body> {
+        match self {
+            Self::Unavailable => None,
+            Self::Buffered(bytes) => Some(reqwest::Body::from(bytes)),
+            Self::Teed(done) => done.get().map(|chunks| {
+                let chunks = chunks.clone().into_iter().map(Ok::<_, std::io::Error>);
+                reqwest::Body::wrap_stream(futures_util::stream::iter(chunks))
+            }),
+        }
+    }
+}
+
+/// What a provider-refused request needs to be sent again with a new token.
+struct Replay {
+    client: reqwest::Client,
+    method: reqwest::Method,
+    url: String,
+    headers: HeaderMap,
+    rejected_token: String,
+    body: ReplayBody,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RequestTrace {
     Off,
@@ -670,6 +755,7 @@ struct RequestInfo {
     voice: Option<Box<dyn ResponseTee>>,
     /// The scrubber decoded the body, so it goes upstream without its `Content-Encoding`.
     body_decoded: bool,
+    replay: ReplayBody,
 }
 
 impl RequestInfo {
@@ -681,6 +767,7 @@ impl RequestInfo {
             request_model,
             voice: None,
             body_decoded: false,
+            replay: ReplayBody::Unavailable,
         }
     }
 
@@ -933,6 +1020,24 @@ fn forward_headers(
             headers.insert(hn, hv);
         }
     }
+    set_credential(&mut headers, acct, access_token)?;
+    // ChatGPT-backed Codex requests must carry the account id upstream. Other
+    // families store an unrelated id in this column (Fireworks: the billing
+    // account slug), so the header is scoped rather than sent on every request.
+    if Family::from_provider(&acct.provider) == Family::Openai
+        && let Some(account_id) = acct.provider_account_id.as_deref()
+        && let Ok(hv) = reqwest::header::HeaderValue::from_str(account_id)
+    {
+        headers.insert("chatgpt-account-id", hv);
+    }
+    Ok(headers)
+}
+
+fn set_credential(
+    headers: &mut HeaderMap,
+    acct: &Account,
+    access_token: &str,
+) -> Result<(), StatusCode> {
     // Gemini keys travel as `x-goog-api-key`, Anthropic API keys as `x-api-key`;
     // every other scheme is a bearer.
     let family = Family::from_provider(&acct.provider);
@@ -948,16 +1053,7 @@ fn forward_headers(
         reqwest::header::HeaderValue::from_str(&value)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
     );
-    // ChatGPT-backed Codex requests must carry the account id upstream. Other
-    // families store an unrelated id in this column (Fireworks: the billing
-    // account slug), so the header is scoped rather than sent on every request.
-    if family == Family::Openai
-        && let Some(account_id) = acct.provider_account_id.as_deref()
-        && let Ok(hv) = reqwest::header::HeaderValue::from_str(account_id)
-    {
-        headers.insert("chatgpt-account-id", hv);
-    }
-    Ok(headers)
+    Ok(())
 }
 
 /// Resolve the request/response observers and adjust the outbound headers
@@ -1037,17 +1133,24 @@ async fn prepare_body(
     if !must_buffer(trace, obs.fireworks, model_gate, obs.voice_session.is_some())
         && obs.outbound_scrub.is_none()
     {
-        let body_stream = req.into_body().into_data_stream();
+        let mut body_stream = req.into_body().into_data_stream().boxed();
+        let mut replay = ReplayBody::Unavailable;
+        if !auth.acct.is_static() {
+            let (tee, teed) = ReplayTee::new(body_stream);
+            (body_stream, replay) = (tee.boxed(), teed);
+        }
         if trace == RequestTrace::Shape {
-            let (tee, shape) = ShapeTee::new(body_stream.boxed());
+            let (tee, shape) = ShapeTee::new(body_stream);
             let info = RequestInfo {
                 request_redacted: true,
                 request_shape: Some(shape),
+                replay,
                 ..RequestInfo::streamed(path_model)
             };
             return Ok((reqwest::Body::wrap_stream(tee), info));
         }
-        return Ok((reqwest::Body::wrap_stream(body_stream), RequestInfo::streamed(path_model)));
+        let info = RequestInfo { replay, ..RequestInfo::streamed(path_model) };
+        return Ok((reqwest::Body::wrap_stream(body_stream), info));
     }
     let encoding = super::outbound_scrub::request_encoding(req.headers());
     let bytes = axum::body::to_bytes(req.into_body(), MAX_BUFFERED_BODY)
@@ -1058,6 +1161,11 @@ async fn prepare_body(
         .then(|| request_shape(&bytes))
         .flatten()
         .map(|shape| shape.summary);
+    let replay = if auth.acct.is_static() {
+        ReplayBody::Unavailable
+    } else {
+        ReplayBody::Buffered(bytes.clone())
+    };
     let (payload, parsed, request_model) = buffered_payload(bytes, path_model);
     let voice = obs
         .voice_session
@@ -1077,6 +1185,7 @@ async fn prepare_body(
             request_model,
             voice,
             body_decoded,
+            replay,
         },
     ))
 }
@@ -1219,44 +1328,22 @@ async fn send_upstream(
     state: &impl ProxyContext,
     auth: &Authenticated,
     request: reqwest::RequestBuilder,
+    replay: Option<Replay>,
     info: &RequestInfo,
     obs: &Observers,
     is_anthropic: bool,
 ) -> Result<(reqwest::Response, StatusCode), Reply> {
     let Authenticated { session_token, acct } = auth;
-    let upstream = send_traced(request).await.map_err(|e| {
-        tracing::error!(account = %acct.id, "gateway upstream error: {e}");
-        Err(StatusCode::BAD_GATEWAY)
-    })?;
-
-    // Opportunistic stats: request count + response byte count (no buffering).
-    let resp_len = i64::try_from(upstream.content_length().unwrap_or(0)).unwrap_or(i64::MAX);
-    let acct_id = acct.id;
-    let pool = state.proxy_pool().clone();
-    tokio::spawn(async move {
-        let _ = sqlx::query(
-            "UPDATE account_providers SET request_count = request_count + 1, \
-                    bytes_transferred = bytes_transferred + $2, last_used_at = now() \
-             WHERE id = $1",
-        )
-        .bind(acct_id)
-        .bind(resp_len)
-        .execute(&pool)
-        .await;
-    });
-
+    let mut upstream = send_counted(state, acct, request).await?;
+    // The session token was accepted by cctui (we got this far), so a 401 from
+    // the upstream provider means the account's credentials are bad, not the
+    // cctui token. Replace the opaque upstream 401 with a labeled one so the
+    // worker/operator re-authenticates the account rather than the session.
+    if upstream.status() == reqwest::StatusCode::UNAUTHORIZED {
+        upstream = after_provider_401(state, acct, replay, is_anthropic).await?;
+    }
     let status =
         StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-
-    // The session token was accepted by cctui (we got this far), so a 401 from
-    // the upstream provider means the account's OAuth credentials are bad, not
-    // the cctui token. Replace the opaque upstream 401 with a labeled one so the
-    // worker/operator re-authenticates the account rather than the session.
-    if status == StatusCode::UNAUTHORIZED {
-        tracing::warn!(account = %acct.id, stage = "provider-oauth", "gateway 401: upstream provider rejected account credentials");
-        flag_account_reauth(state, acct.id, "upstream provider rejected account credentials");
-        return Err(Ok(auth_error(AuthStage::ProviderOauth, is_anthropic)));
-    }
 
     // Upstream says the account is rate-limited. Mirroring it verbatim strands
     // the session until the window resets (hours, for a spent 5h/weekly
@@ -1299,6 +1386,112 @@ async fn send_upstream(
         clear_account_reauth(state, acct.id);
     }
     Ok((upstream, status))
+}
+
+/// Providers revoke OAuth access tokens before their stored expiry, so an
+/// upstream 401 on an OAuth account gets one forced refresh and one replay.
+/// The account is flagged for re-login only when that refresh fails or the
+/// replay is refused too. An account already flagged is not refreshed again,
+/// which bounds a storm of 401s to one refresh.
+async fn after_provider_401(
+    state: &impl ProxyContext,
+    acct: &Account,
+    replay: Option<Replay>,
+    is_anthropic: bool,
+) -> Result<reqwest::Response, Reply> {
+    let refused = |reason: &str| {
+        tracing::warn!(account = %acct.id, stage = "provider-oauth", "gateway 401: {reason}");
+        flag_account_reauth(state, acct.id, reason);
+        Err(Ok(auth_error(AuthStage::ProviderOauth, is_anthropic)))
+    };
+    let Some(replay) = replay.filter(|_| !state.account_reauth().contains_key(&acct.id)) else {
+        return refused("upstream provider rejected account credentials");
+    };
+    let Ok(fresh) = refresh_after_rejection(state, acct, &replay.rejected_token).await else {
+        return refused("upstream provider rejected account credentials and the refresh failed");
+    };
+    let Some(body) = replay.body.into_body() else {
+        tracing::info!(account = %acct.id, "provider 401: token refreshed, body not replayable; asking the client to retry");
+        return Err(Ok(refreshed_retry_response(is_anthropic)));
+    };
+    let mut headers = replay.headers;
+    set_credential(&mut headers, acct, &fresh).map_err(Err)?;
+    let request = replay.client.request(replay.method, &replay.url).headers(headers).body(body);
+    let upstream = send_counted(state, acct, request).await?;
+    if upstream.status() == reqwest::StatusCode::UNAUTHORIZED {
+        return refused("upstream provider rejected the account's refreshed credentials");
+    }
+    tracing::info!(account = %acct.id, "provider 401 recovered by a token refresh");
+    Ok(upstream)
+}
+
+/// The request was refused with a token that has since been refreshed, and its
+/// body was not kept: a retry goes out with the new token.
+fn refreshed_retry_response(is_anthropic: bool) -> Response {
+    let message = "cctui gateway: the provider refused the account's access token; it was \
+                   refreshed. Retry now.";
+    let body = if is_anthropic {
+        serde_json::json!({ "type": "error", "error": { "type": "api_error", "message": message } })
+    } else {
+        serde_json::json!({ "error": { "message": message, "type": "server_error" } })
+    };
+    Response::builder()
+        .status(StatusCode::SERVICE_UNAVAILABLE)
+        .header(http::header::RETRY_AFTER, "1")
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap_or_else(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())
+}
+
+/// Send one request upstream and count it on the account.
+async fn send_counted(
+    state: &impl ProxyContext,
+    acct: &Account,
+    request: reqwest::RequestBuilder,
+) -> Result<reqwest::Response, Reply> {
+    let upstream = send_traced(request).await.map_err(|e| {
+        tracing::error!(account = %acct.id, "gateway upstream error: {e}");
+        Err(StatusCode::BAD_GATEWAY)
+    })?;
+
+    // Opportunistic stats: request count + response byte count (no buffering).
+    let resp_len = i64::try_from(upstream.content_length().unwrap_or(0)).unwrap_or(i64::MAX);
+    let acct_id = acct.id;
+    let pool = state.proxy_pool().clone();
+    tokio::spawn(async move {
+        let _ = sqlx::query(
+            "UPDATE account_providers SET request_count = request_count + 1, \
+                    bytes_transferred = bytes_transferred + $2, last_used_at = now() \
+             WHERE id = $1",
+        )
+        .bind(acct_id)
+        .bind(resp_len)
+        .execute(&pool)
+        .await;
+    });
+    Ok(upstream)
+}
+
+/// The upstream request, and what it takes to send it again with a refreshed
+/// token when the account's credentials can be refreshed.
+fn upstream_request(
+    target: UpstreamTarget,
+    acct: &Account,
+    headers: HeaderMap,
+    body: reqwest::Body,
+    info: &mut RequestInfo,
+) -> (reqwest::RequestBuilder, Option<Replay>) {
+    let UpstreamTarget { client, url, method, access_token, .. } = target;
+    let body_replay = std::mem::take(&mut info.replay);
+    let replay = (!acct.is_static()).then(|| Replay {
+        client: client.clone(),
+        method: method.clone(),
+        url: url.clone(),
+        headers: headers.clone(),
+        rejected_token: access_token,
+        body: body_replay,
+    });
+    (client.request(method, &url).headers(headers).body(body), replay)
 }
 
 fn without_credentials(acct: &Account) -> Account {
@@ -1557,7 +1750,7 @@ pub async fn passthrough(
     let path_model = (family == Family::Google)
         .then(|| uri.path().strip_prefix(prefix).and_then(google_path_model))
         .flatten();
-    let (body, info) = if edit {
+    let (body, mut info) = if edit {
         let (body, model) = super::images::prepare_edit(
             req.into_body(),
             &mut headers,
@@ -1583,10 +1776,9 @@ pub async fn passthrough(
     if info.body_decoded {
         headers.remove(reqwest::header::CONTENT_ENCODING);
     }
-    let UpstreamTarget { client, url, method, .. } = target;
-    let request = client.request(method, &url).headers(headers).body(body);
+    let (request, resend) = upstream_request(target, &auth.acct, headers, body, &mut info);
     let (upstream, status) =
-        match send_upstream(&state, &auth, request, &info, &obs, is_anthropic).await {
+        match send_upstream(&state, &auth, request, resend, &info, &obs, is_anthropic).await {
             Ok(sent) => sent,
             Err(reply) => return reply,
         };

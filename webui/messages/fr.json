@@ -3656,5 +3656,11 @@
 	"context_page_approve": "Approuver",
 	"context_page_reject": "Rejeter",
 	"context_page_restore": "Restaurer v{version}",
-	"context_page_restore_dirty": "Enregistrez ou annulez d'abord vos modifications"
+	"context_page_restore_dirty": "Enregistrez ou annulez d'abord vos modifications",
+	"relogin_title": "Le compte {provider} {account} a été refusé par {provider} : reconnectez-le",
+	"relogin_cause": "Cause : {cause}",
+	"relogin_owner_hint": "Reconnectez le compte, puis renvoyez votre dernier message.",
+	"relogin_open_account": "Se reconnecter",
+	"relogin_ask_owner": "Ce compte est partagé avec vous : demandez à {owner} de le reconnecter, puis renvoyez votre dernier message.",
+	"relogin_ask_owner_unknown": "Ce compte est partagé avec vous : demandez à son propriétaire de le reconnecter, puis renvoyez votre dernier message."
 }

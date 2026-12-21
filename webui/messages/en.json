@@ -3656,5 +3656,11 @@
 	"context_page_approve": "Approve",
 	"context_page_reject": "Reject",
 	"context_page_restore": "Restore v{version}",
-	"context_page_restore_dirty": "Save or discard your edits first"
+	"context_page_restore_dirty": "Save or discard your edits first",
+	"relogin_title": "The {provider} account {account} was rejected by {provider}: log it in again",
+	"relogin_cause": "Cause: {cause}",
+	"relogin_owner_hint": "Log the account in again, then resend your last message.",
+	"relogin_open_account": "Log in again",
+	"relogin_ask_owner": "This account is shared with you: ask {owner} to log it in again, then resend your last message.",
+	"relogin_ask_owner_unknown": "This account is shared with you: ask its owner to log it in again, then resend your last message."
 }

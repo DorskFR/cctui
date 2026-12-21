@@ -235,6 +235,32 @@ const RETRY_DELAYS: [Duration; 3] =
 const RETRY_PROMPT: &str =
     "Your previous turn was cut off by a transient upstream error. Continue where you left off.";
 
+const PROVIDER_LOGIN_NOTICE: &str = "turn failed: the LLM provider rejected the login of the \
+     account this session runs on (provider-oauth 401); not retrying. Log the account in again \
+     in Settings → Accounts, then resend.";
+
+/// The gateway's labeled 401 when the provider refused the bound account's
+/// credentials. Codex reports it under a stream-failure code that otherwise
+/// reads as transient, so the message and status decide, not the code.
+fn provider_login_rejected(v: &Value) -> bool {
+    if v.get("method").and_then(Value::as_str) != Some("turn/completed") {
+        return false;
+    }
+    let Some(error) = v.pointer("/params/turn/error") else { return false };
+    let labeled = error
+        .get("message")
+        .and_then(Value::as_str)
+        .is_some_and(|m| m.contains("provider-oauth") || m.contains("LLM provider returned 401"));
+    let unauthorized = match error.get("codexErrorInfo") {
+        Some(Value::String(code)) => code == "unauthorized",
+        Some(Value::Object(info)) => info
+            .values()
+            .any(|detail| detail.get("httpStatusCode").and_then(Value::as_u64) == Some(401)),
+        _ => false,
+    };
+    labeled || unauthorized
+}
+
 /// Re-prompts a turn an upstream hiccup killed: nothing else would wake the
 /// session, so the work would sit idle until someone noticed.
 #[derive(Default)]
@@ -672,6 +698,14 @@ impl<'a> EventLoop<'a> {
     }
 
     async fn on_turn_outcome(&mut self, value: &Value) {
+        if provider_login_rejected(value) {
+            self.turn_retry = TurnRetry::default();
+            self.events()
+                .send(retry_notice(&self.thread.local_id, PROVIDER_LOGIN_NOTICE))
+                .await
+                .ok();
+            return;
+        }
         if !transient_turn_failure(value) {
             self.turn_retry = TurnRetry::default();
             return;
@@ -1662,6 +1696,37 @@ done
         assert!(ok, "a delivered send must confirm, not stay unconfirmed: {error:?}");
     }
 
+    #[tokio::test]
+    async fn a_turn_the_provider_refused_the_login_for_is_not_auto_retried() {
+        let (_dir, bin) = fake_codex(&turn_server_script(concat!(
+            r#"echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}"; "#,
+            r#"echo '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"t-1","#,
+            r#""turn":{"id":"u","items":[],"status":"failed","error":{"message":"unexpected "#,
+            r#"status 401 Unauthorized: the upstream LLM provider returned 401 for the bound "#,
+            r#"account OAuth credentials","codexErrorInfo":{"responseStreamConnectionFailed":"#,
+            r#"{"httpStatusCode":401}}}}}}'"#,
+        )));
+        let (mut rx, shutdown) = send_to_live_session(
+            bin,
+            SessionCommand::Send { text: "hi".to_owned(), command_id: None, turn_id: None },
+        )
+        .await;
+        let notice = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Some(evt) = rx.recv().await {
+                if let AdapterEvent::Message { payload, .. } = evt
+                    && payload["method"] == "turn/retry"
+                {
+                    return payload["text"].as_str().unwrap_or_default().to_owned();
+                }
+            }
+            String::new()
+        })
+        .await
+        .expect("a turn/retry notice within 10s");
+        shutdown.cancel();
+        assert_eq!(notice, PROVIDER_LOGIN_NOTICE);
+    }
+
     /// A daemon shutdown (service stop, machine reboot) must leave the durable
     /// record of a live thread in place and report no `SessionEnded`, so the
     /// next daemon resumes it instead of dropping the command as unknown.
@@ -1717,6 +1782,39 @@ done
                 "a daemon shutdown must not end the session: {evt:?}"
             );
         }
+    }
+
+    fn failed_turn(error: &Value) -> Value {
+        json!({"method": "turn/completed", "params": {"threadId": "t", "turn": {
+            "id": "u", "items": [], "status": "failed", "error": error}}})
+    }
+
+    #[test]
+    fn a_provider_oauth_401_is_not_retried_as_transient() {
+        let labeled = failed_turn(&json!({
+            "message": "unexpected status 401 Unauthorized: cctui accepted the session token, \
+                        but the upstream LLM provider returned 401 for the bound account's \
+                        OAuth credentials.",
+            "codexErrorInfo": {"responseStreamConnectionFailed": {"httpStatusCode": 401}},
+        }));
+        assert!(transient_turn_failure(&labeled), "the code alone reads as transient");
+        assert!(provider_login_rejected(&labeled));
+        let unlabeled_401 = failed_turn(&json!({
+            "message": "stream failed",
+            "codexErrorInfo": {"responseTooManyFailedAttempts": {"httpStatusCode": 401}},
+        }));
+        assert!(provider_login_rejected(&unlabeled_401));
+        assert!(provider_login_rejected(&failed_turn(&json!({
+            "message": "x", "codexErrorInfo": "unauthorized"
+        }))));
+        let overloaded = failed_turn(&json!({
+            "message": "stream disconnected",
+            "codexErrorInfo": {"responseStreamDisconnected": {"httpStatusCode": 502}},
+        }));
+        assert!(!provider_login_rejected(&overloaded));
+        assert!(!provider_login_rejected(&failed_turn(&json!({
+            "message": "x", "codexErrorInfo": "serverOverloaded"
+        }))));
     }
 
     #[test]

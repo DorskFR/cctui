@@ -460,6 +460,29 @@ pub async fn current_access_token(
         return Ok(t.clone());
     }
 
+    refresh_unless_stored(state, acct, None).await
+}
+
+/// A new access token after the provider refused `rejected` before its expiry.
+///
+/// One another request already stored is adopted, otherwise the refresh token
+/// is spent. Serialized like [`current_access_token`].
+pub async fn refresh_after_rejection(
+    state: &impl CredentialContext,
+    acct: &Account,
+    rejected: &str,
+) -> Result<String, StatusCode> {
+    if acct.is_static() {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    refresh_unless_stored(state, acct, Some(rejected)).await
+}
+
+async fn refresh_unless_stored(
+    state: &impl CredentialContext,
+    acct: &Account,
+    rejected: Option<&str>,
+) -> Result<String, StatusCode> {
     let lock = state
         .account_locks()
         .entry(acct.id)
@@ -471,11 +494,10 @@ pub async fn current_access_token(
     // Re-read under the lock: another task or replica may have just refreshed.
     let reloaded = reload_with(&mut *tx, &state.vault_key(), acct.id).await;
     let current = reloaded.as_ref().unwrap_or(acct);
-    if let (true, Some(t)) = (
-        access_token_is_fresh(current.access_token.as_deref(), current.expires_at, Utc::now()),
-        &current.access_token,
-    ) {
-        return Ok(t.clone());
+    if let Some(t) = current.access_token.as_deref().filter(|t| {
+        Some(*t) != rejected && access_token_is_fresh(Some(t), current.expires_at, Utc::now())
+    }) {
+        return Ok(t.to_owned());
     }
     let refresh_token = current.refresh_token.as_deref().ok_or(StatusCode::BAD_GATEWAY)?;
     if REFRESH_REJECTIONS.recently_rejected(acct.id, &sha256(refresh_token), Instant::now()) {
