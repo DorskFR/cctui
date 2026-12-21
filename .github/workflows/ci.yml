@@ -845,7 +845,17 @@ jobs:
   # check-ci-green.sh requires to succeed.
   cache-prune:
     name: prune superseded caches
-    needs: [changes, clippy, test, audit, webui, webui-test, webui-build, e2e]
+    needs:
+      [
+        changes,
+        clippy,
+        test,
+        audit,
+        webui,
+        webui-test,
+        webui-build,
+        e2e,
+      ]
     if: always() && needs.changes.outputs.save == 'true'
     runs-on: ubuntu-latest
     continue-on-error: true
