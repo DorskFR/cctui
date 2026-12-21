@@ -21,6 +21,7 @@
 		placement="bottom-end"
 		variant="toggle"
 		{style}
+		panelStyle="width: min(22rem, calc(100vw - 2 * var(--sp-3)))"
 		data-journey="session-context"
 	>
 		{#snippet trigger()}

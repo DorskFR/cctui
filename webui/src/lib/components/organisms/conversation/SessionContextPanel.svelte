@@ -99,13 +99,14 @@
 		display: flex;
 		flex-direction: column;
 		gap: var(--sp-3);
+		min-width: 0;
 		padding: var(--sp-2);
-		width: min(22rem, 90vw);
 	}
 	.group {
 		display: flex;
 		flex-direction: column;
 		gap: var(--sp-1);
+		min-width: 0;
 	}
 	ul {
 		margin: 0;
