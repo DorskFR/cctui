@@ -3,7 +3,7 @@
 //! `codex doctor` reports the sandbox as healthy on a host where every
 //! sandboxed command fails, and the only signal codex emits — a connection-level
 //! `configWarning` — arrives before any thread exists, so on a shared
-//! app-server it reaches no session. The probe runs a sandboxed `/bin/true`
+//! app-server it reaches no session. The probe runs a sandboxed `true`
 //! instead and classifies the failure. Codex 0.163 made a permission profile
 //! mandatory, so the probe passes `-P :workspace` and falls back to the legacy
 //! `sandbox_mode` override only when codex rejects `-P`.
@@ -61,8 +61,20 @@ pub fn probe_args(form: ProbeForm, dir: &Path) -> Vec<OsString> {
         OsString::from("-C"),
         dir.as_os_str().to_owned(),
         OsString::from("--"),
-        OsString::from("/bin/true"),
+        true_bin().into_os_string(),
     ]
+}
+
+/// macOS has no `/bin/true`; `/usr/bin/true` exists on macOS and mainstream
+/// Linux, and `PATH` covers hosts with neither (NixOS).
+#[must_use]
+pub fn true_bin() -> PathBuf {
+    const USR_BIN_TRUE: &str = "/usr/bin/true";
+    if Path::new(USR_BIN_TRUE).is_file() {
+        return PathBuf::from(USR_BIN_TRUE);
+    }
+    crate::adapter_probe::resolve("true", &crate::childenv::child_path())
+        .unwrap_or_else(|| PathBuf::from(USR_BIN_TRUE))
 }
 
 /// The one side-effecting step, behind a trait so tests never need a real codex.
@@ -363,9 +375,10 @@ mod tests {
                 .map(|a| a.into_string().expect("utf-8 argv"))
                 .collect::<Vec<_>>()
         };
+        let t = true_bin().display().to_string();
         assert_eq!(
             argv(ProbeForm::Profile),
-            ["sandbox", "-P", ":workspace", "-C", "/tmp/probe", "--", "/bin/true"]
+            ["sandbox", "-P", ":workspace", "-C", "/tmp/probe", "--", t.as_str()]
         );
         assert_eq!(
             argv(ProbeForm::Legacy),
@@ -376,9 +389,23 @@ mod tests {
                 "-C",
                 "/tmp/probe",
                 "--",
-                "/bin/true"
+                t.as_str()
             ]
         );
+    }
+
+    #[test]
+    fn the_probed_command_exists_on_this_host() {
+        for form in [ProbeForm::Profile, ProbeForm::Legacy] {
+            let argv = probe_args(form, Path::new("/tmp/probe"));
+            let cmd = PathBuf::from(argv.last().expect("argv has a command"));
+            assert!(cmd.is_absolute(), "{}", cmd.display());
+            assert!(
+                crate::adapter_probe::resolve(&cmd.display().to_string(), "").is_some(),
+                "{} is not an executable file",
+                cmd.display()
+            );
+        }
     }
 
     #[tokio::test]
