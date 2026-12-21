@@ -495,10 +495,12 @@ async fn resolve_restore(
         .map_or(key, |(id, _)| id.as_str());
     let hint = std::collections::BTreeMap::new();
     let pull = resolve_launch(server, machine_key, lookup, &hint);
-    let launch = tokio::time::timeout(RESTORE_LAUNCH_TIMEOUT, pull).await.unwrap_or_else(|_| {
-        tracing::warn!(%key, session_id = lookup, "opencode: launch env pull timed out");
-        Ok(crate::adapters::gateway_env::LaunchEnv::default())
-    })?;
+    let launch = crate::adapters::gateway_env::restore_pull(pull, RESTORE_LAUNCH_TIMEOUT)
+        .await?
+        .unwrap_or_else(|| {
+            tracing::warn!(%key, session_id = lookup, "opencode: launch env pull timed out");
+            crate::adapters::gateway_env::LaunchEnv::default()
+        });
     if sessions.iter().any(|(_, r)| r.account_bound)
         && !launch.env.contains_key(crate::adapters::gateway_env::FIREWORKS_GATEWAY_KEYS[1])
     {

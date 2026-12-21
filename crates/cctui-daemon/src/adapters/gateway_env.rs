@@ -216,26 +216,67 @@ pub async fn resolve_launch(
     }
 }
 
+/// The refusal a timed-out pull produces, kept typed so a restore can tell it
+/// from a binding refusal.
+#[derive(Debug)]
+pub struct PullTimedOut {
+    adapter: String,
+    local_id: String,
+    cause: String,
+}
+
+impl std::fmt::Display for PullTimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "refusing to launch {} {}: the server did not answer the gateway-env pull in time \
+             ({}); retry once the server is reachable",
+            self.adapter, self.local_id, self.cause
+        )
+    }
+}
+
+impl std::error::Error for PullTimedOut {}
+
 /// Whether a server call failed by running out of time (connect or whole
 /// request), as opposed to an answer the caller can act on.
 #[must_use]
 pub fn is_timeout(err: &anyhow::Error) -> bool {
-    err.chain()
-        .any(|cause| cause.downcast_ref::<reqwest::Error>().is_some_and(reqwest::Error::is_timeout))
+    err.chain().any(|cause| {
+        cause.is::<PullTimedOut>()
+            || cause.downcast_ref::<reqwest::Error>().is_some_and(reqwest::Error::is_timeout)
+    })
 }
 
 /// A stalled pull says nothing about the session's binding, so the pushed env
-/// is no safe fallback for it: an account-bound worker launched on it 401s.
-/// Refuse with the reason instead.
+/// is no safe fallback for a new launch: an account-bound worker launched on
+/// it 401s. Refuse with the reason instead.
 pub fn refuse_on_timeout(adapter: &str, local_id: &str, err: &anyhow::Error) -> anyhow::Result<()> {
     if !is_timeout(err) {
         return Ok(());
     }
     tracing::error!(%local_id, adapter, "gateway-env pull timed out; refusing the launch: {err:#}");
-    anyhow::bail!(
-        "refusing to launch {adapter} {local_id}: the server did not answer the gateway-env \
-         pull in time ({err:#}); retry once the server is reachable"
-    )
+    Err(PullTimedOut {
+        adapter: adapter.to_owned(),
+        local_id: local_id.to_owned(),
+        cause: format!("{err:#}"),
+    }
+    .into())
+}
+
+/// A restore's pull under `bound`; `Ok(None)` when it ran out of time.
+///
+/// Unlike a new launch, a restore keeps its session on a stalled server:
+/// failing it would end and forget every session the daemon restarts with.
+pub async fn restore_pull(
+    pull: impl std::future::Future<Output = anyhow::Result<LaunchEnv>>,
+    bound: std::time::Duration,
+) -> anyhow::Result<Option<LaunchEnv>> {
+    match tokio::time::timeout(bound, pull).await {
+        Ok(Err(err)) if is_timeout(&err) => Ok(None),
+        Ok(res) => res.map(Some),
+        Err(_) => Ok(None),
+    }
 }
 
 #[cfg(test)]

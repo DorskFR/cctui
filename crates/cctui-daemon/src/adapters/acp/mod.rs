@@ -500,10 +500,12 @@ impl Pump {
             &hint,
             crate::adapters::gateway_env::required_gateway_keys(self.row.id),
         );
-        tokio::time::timeout(RESTORE_LAUNCH_TIMEOUT, pull).await.unwrap_or_else(|_| {
-            tracing::warn!(%local_id, agent = self.row.id, "acp: launch env pull timed out");
-            Ok(crate::adapters::gateway_env::LaunchEnv::default())
-        })
+        Ok(crate::adapters::gateway_env::restore_pull(pull, RESTORE_LAUNCH_TIMEOUT)
+            .await?
+            .unwrap_or_else(|| {
+                tracing::warn!(%local_id, agent = self.row.id, "acp: launch env pull timed out");
+                crate::adapters::gateway_env::LaunchEnv::default()
+            }))
     }
 
     /// The account is bound to the agent's session id once it starts, so the
