@@ -319,9 +319,12 @@ jobs:
 
       - name: cargo test (affected crates)
         if: env.WARM_ONLY != 'true' && steps.group.outputs.run == 'true'
-        # Step-level: rust-cache hashes every CC* variable of the job into its key.
+        # Step-level: rust-cache hashes every CC* and RUST* variable of the job
+        # into its key. The server group's tests mostly wait on Postgres, so
+        # they run more threads than the runner has cores.
         env:
           CCTUI_TEST_JOBS: "3"
+          RUST_TEST_THREADS: ${{ matrix.group == 'server' && '8' || '4' }}
         run: |
           read -ra pkgs <<<"$GROUP_CRATES"
           bash scripts/affected-crates.sh test "${pkgs[@]}" -- --locked
