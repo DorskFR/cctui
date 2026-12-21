@@ -32,7 +32,7 @@ export const modes: { v: PermissionMode; label: string; hint: string }[] = [
 			return m.spawn_mode_auto_label();
 		},
 		get hint() {
-			return m.spawn_mode_auto_hint();
+			return autoHint(null);
 		}
 	},
 	{
@@ -55,10 +55,33 @@ export const modes: { v: PermissionMode; label: string; hint: string }[] = [
 	}
 ];
 
+/** `auto` launches a different posture per harness; the hint follows what
+ *  the daemon actually starts, so it must not promise a sandbox claude lacks. */
+export function autoHint(harness: string | null | undefined): string {
+	switch (harness) {
+		case 'claude-code':
+			return m.l6_mode_auto_hint_claude();
+		case 'codex':
+			return m.l6_mode_auto_hint_codex();
+		case 'opencode':
+			return m.l6_mode_auto_hint_opencode();
+		case 'goose':
+			return m.l6_mode_auto_hint_goose();
+		case 'gemini':
+		case 'qwen':
+		case 'antigravity':
+			return m.l6_mode_auto_hint_acp();
+		default:
+			return m.l6_mode_auto_hint_any();
+	}
+}
+
 /** The permission-mode cards a harness can express, in picker order. */
 export const modesFor = (harness: string | null | undefined): typeof modes => {
 	const allowed = harnessPermissionModes(harness);
-	return modes.filter((md) => allowed.includes(md.v));
+	return modes
+		.filter((md) => allowed.includes(md.v))
+		.map((md) => (md.v === 'auto' ? { v: md.v, label: md.label, hint: autoHint(harness) } : md));
 };
 
 export { declaredModelOptions, withDeclaredModels } from '#lib/harnessModels.ts';

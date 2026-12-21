@@ -59,13 +59,30 @@ pub fn rows_for(adapter: &str) -> Vec<Row> {
 pub const MODES: &[(&str, &str, &str)] = &[
     ("", "default", "the account's own setting"),
     ("ask", "ask", "asks before each tool"),
-    ("auto", "auto", "approves reads, asks to write"),
+    ("auto", "auto", "the harness's own auto-approval"),
     ("yolo", "yolo", "skips prompts and sandbox"),
     ("whip", "whip", "yolo, and keeps going unprompted"),
 ];
 
+/// `auto` launches a different posture per harness: the hint follows what the
+/// daemon actually starts (claude `--permission-mode auto`, codex's sandbox and
+/// approval pair, each ACP agent's mode table).
 #[must_use]
-pub fn mode_hint(mode: &str) -> &'static str {
+pub fn auto_hint(adapter: &str) -> &'static str {
+    match adapter {
+        "claude-code" => "a classifier approves safe actions and blocks risky ones",
+        "codex" => "workspace-write sandbox, approval on request",
+        "opencode" => "the read-only reviewer agent, like ask",
+        "goose" => "asks only before risky tools",
+        _ => "accepts edits, asks before commands",
+    }
+}
+
+#[must_use]
+pub fn mode_hint(adapter: &str, mode: &str) -> &'static str {
+    if mode == "auto" {
+        return auto_hint(adapter);
+    }
     MODES.iter().find(|(v, _, _)| *v == mode).map_or("", |(_, _, hint)| *hint)
 }
 
@@ -109,10 +126,13 @@ impl SpawnSection for CoreSection {
         for (index, row) in rows.iter().enumerate() {
             out.push(row_line(fields, *row, focused == Some(index), width));
             if *row == Row::Mode {
-                let hint: String = format!("           {}", mode_hint(&fields.permission_mode))
-                    .chars()
-                    .take(usize::from(width))
-                    .collect();
+                let hint: String = format!(
+                    "           {}",
+                    mode_hint(&fields.adapter_id, &fields.permission_mode)
+                )
+                .chars()
+                .take(usize::from(width))
+                .collect();
                 out.push(Line::from(Span::styled(hint, theme::dim())));
             }
             if *row == Row::Prompt {
@@ -308,7 +328,7 @@ fn type_into(target: &mut String, key: KeyEvent) {
 mod tests {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-    use super::{CoreSection, MODES, Row, mode_hint, rows_for, step_choice};
+    use super::{CoreSection, MODES, Row, auto_hint, mode_hint, rows_for, step_choice};
     use cctui_clientcore::spawn::SpawnFields;
 
     use crate::app::spawn::SpawnSection;
@@ -359,11 +379,26 @@ mod tests {
 
     #[test]
     fn every_mode_has_a_hint_and_an_unknown_one_has_none() {
-        for (value, _, hint) in MODES {
+        for (value, _, hint) in MODES.iter().filter(|(v, _, _)| *v != "auto") {
             assert!(!hint.is_empty(), "{value} has no hint");
-            assert_eq!(mode_hint(value), *hint);
+            assert_eq!(mode_hint("claude-code", value), *hint);
         }
-        assert_eq!(mode_hint("sideways"), "");
+        assert_eq!(mode_hint("claude-code", "sideways"), "");
+    }
+
+    #[test]
+    fn the_auto_hint_describes_what_each_harness_launches() {
+        assert_eq!(
+            mode_hint("claude-code", "auto"),
+            "a classifier approves safe actions and blocks risky ones"
+        );
+        assert_eq!(mode_hint("codex", "auto"), "workspace-write sandbox, approval on request");
+        assert_eq!(mode_hint("opencode", "auto"), "the read-only reviewer agent, like ask");
+        assert_eq!(mode_hint("goose", "auto"), "asks only before risky tools");
+        for acp in ["gemini", "qwen", "antigravity"] {
+            assert_eq!(mode_hint(acp, "auto"), "accepts edits, asks before commands", "{acp}");
+        }
+        assert!(!auto_hint("claude-code").contains("asks to write"));
     }
 
     #[test]
