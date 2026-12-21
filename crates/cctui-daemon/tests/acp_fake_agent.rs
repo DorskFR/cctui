@@ -1034,9 +1034,7 @@ mod fake_guard {
             while let Ok((stream, _)) = listener.accept().await {
                 let (log, verdict) = (Arc::clone(&log), verdict.clone());
                 tokio::spawn(async move {
-                    if let Ok(request) = answer(stream, &verdict).await {
-                        log.lock().unwrap().push(request);
-                    }
+                    let _ = answer(stream, &verdict, &log).await;
                 });
             }
         });
@@ -1051,7 +1049,11 @@ mod fake_guard {
         Ok(url)
     }
 
-    async fn answer(mut stream: TcpStream, verdict: &Value) -> anyhow::Result<(String, Value)> {
+    async fn answer(
+        mut stream: TcpStream,
+        verdict: &Value,
+        log: &Mutex<Vec<(String, Value)>>,
+    ) -> anyhow::Result<()> {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
         let head_end = loop {
@@ -1076,6 +1078,8 @@ mod fake_guard {
             buf.extend_from_slice(&chunk[..n]);
         }
         let body = serde_json::from_slice(&buf[head_end..head_end + length])?;
+        // Logged before the reply: the daemon acts on the verdict as soon as it arrives.
+        log.lock().unwrap().push((head.lines().next().unwrap_or_default().to_owned(), body));
         let reply = verdict.to_string();
         stream
             .write_all(
@@ -1087,7 +1091,7 @@ mod fake_guard {
             )
             .await?;
         stream.shutdown().await?;
-        Ok((head.lines().next().unwrap_or_default().to_owned(), body))
+        Ok(())
     }
 }
 
