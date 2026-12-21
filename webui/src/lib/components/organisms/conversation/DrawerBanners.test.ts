@@ -5,7 +5,13 @@ import type { ToolGuardState } from '@bindings/ToolGuardState';
 
 const guard = { data: undefined as ToolGuardState | undefined };
 const set = vi.fn();
-vi.mock('#lib/queries/index.ts', () => ({ useAccounts: () => ({ data: [] }) }));
+vi.mock('#lib/queries/index.ts', () => ({
+	qk: { accounts: ['accounts'] },
+	useAccounts: () => ({ data: [] }),
+	useMe: () => ({ data: undefined }),
+	useSessionBindings: () => ({ data: [] })
+}));
+vi.mock('@tanstack/svelte-query', () => ({ useQueryClient: () => ({ invalidateQueries: vi.fn() }) }));
 vi.mock('#lib/queries/toolGuard.ts', () => ({
 	useToolGuard: () => guard,
 	useToolGuardActions: () => ({ set })
