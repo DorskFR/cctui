@@ -620,6 +620,24 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
         run: bash scripts/check-migration-history.sh "origin/$BASE_REF"
 
+  pr-base:
+    name: pr-base
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test the guard itself
+        run: bash scripts/check-pr-base.test.sh
+
+      - name: Only a version branch or Dependabot targets main
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REF: ${{ github.head_ref }}
+        run: bash scripts/check-pr-base.sh "$BASE_REF" "$HEAD_REF"
+
   forbidden-terms:
     name: forbidden-terms
     if: github.event_name == 'pull_request'
@@ -939,6 +957,7 @@ jobs:
       - no-css-global
       - comment-refs
       - migrations
+      - pr-base
       - forbidden-terms
       - i18n-messages
       - codex-contract
