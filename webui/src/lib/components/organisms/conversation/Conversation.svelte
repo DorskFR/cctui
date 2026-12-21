@@ -12,7 +12,7 @@
 	import { latestTodoLineKey } from './format';
 	import { NO_HEAD_HIDDEN, atHeadOfTranscript, type HeadHidden } from './headHidden';
 	import { copyLineMarkdown, saveLineImage } from './lineActions';
-	import type { ScrollController } from './scroll.svelte';
+	import { setBubbleExpansions, type ScrollController } from './scroll.svelte';
 	import type { ConversationStream } from './stream.svelte';
 	import type { RenderWindow } from './jump';
 	import type { Line } from './types';
@@ -114,6 +114,8 @@
 		/** Rendered after the last line, inside the scroller. */
 		tail?: Snippet;
 	} = $props();
+
+	setBubbleExpansions(untrack(() => scroll.expansions));
 
 	const followTail: Attachment<HTMLElement> = (node) => {
 		if (typeof ResizeObserver === 'undefined') return;
