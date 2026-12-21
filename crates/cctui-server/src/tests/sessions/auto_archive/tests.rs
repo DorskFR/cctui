@@ -126,12 +126,12 @@ async fn an_automatic_archive_never_removes_a_working_child() {
     assert_eq!(detail["children_live"], 1);
 }
 
-async fn reply(pool: &sqlx::PgPool, id: &str) {
+async fn reply(pool: &sqlx::PgPool, id: &str, text: &str) {
     sqlx::query(
-        "INSERT INTO stream_events (session_id, event_type, payload) \
-         VALUES ($1, 'message', '{\"role\": \"assistant\", \"text\": \"wrapped up\"}')",
+        "INSERT INTO stream_events (session_id, event_type, payload) VALUES ($1, 'message', $2)",
     )
     .bind(id)
+    .bind(json!({"role": "assistant", "text": text}))
     .execute(pool)
     .await
     .unwrap();
@@ -163,7 +163,7 @@ async fn a_session_armed_from_the_composer_archives_when_the_next_turn_ends() {
     assert_eq!(status_of(&pool, &parent).await, "active", "the done is the previous turn's");
 
     set_signals(&pool, &parent, None, WORKING, metadata_of(&pool, &parent).await).await;
-    reply(&pool, &parent).await;
+    reply(&pool, &parent, "wrapped up").await;
     run(&state, Some(uid)).await;
     assert_eq!(status_of(&pool, &parent).await, "active", "the turn is still running");
 
@@ -193,7 +193,7 @@ async fn a_cancelled_arm_leaves_the_session_listed() {
 
     assert!(cctui_server_sessions::auto_archive::arm(&pool, &id, true).await.unwrap());
     assert!(cctui_server_sessions::auto_archive::arm(&pool, &id, false).await.unwrap());
-    reply(&pool, &id).await;
+    reply(&pool, &id, "wrapped up").await;
     run(&state, Some(uid)).await;
     assert_eq!(status_of(&pool, &id).await, "active");
     assert_eq!(metadata_of(&pool, &id).await["auto_archive"], false);
@@ -207,4 +207,27 @@ async fn a_cancelled_arm_leaves_the_session_listed() {
         !cctui_server_sessions::auto_archive::arm(&pool, &id, true).await.unwrap(),
         "an archived session cannot be armed"
     );
+}
+
+#[tokio::test]
+async fn an_armed_idle_session_waits_for_a_reply_after_arming() {
+    let Some(url) = cctui_server_kernel::test_support::db_url("auto_archive_armed_idle") else {
+        return;
+    };
+    let pool = sqlx::PgPool::connect(&url).await.expect("connect test db");
+    let state = AppState::for_test(pool.clone());
+    let (uid, machine) = seed_user_machine(&pool, "aa-idle").await;
+    let id = seed_session(&pool, uid, machine, Some("quiet")).await;
+    set_signals(&pool, &id, None, DONE, json!({})).await;
+    reply(&pool, &id, "previous turn").await;
+
+    assert!(cctui_server_sessions::auto_archive::arm(&pool, &id, true).await.unwrap());
+    run(&state, Some(uid)).await;
+    assert_eq!(status_of(&pool, &id).await, "active", "the done is the previous turn's");
+    assert_eq!(metadata_of(&pool, &id).await["auto_archive"], true, "still armed");
+
+    reply(&pool, &id, "next turn").await;
+    run(&state, Some(uid)).await;
+    assert_eq!(status_of(&pool, &id).await, "archived");
+    assert_eq!(archived_detail(&pool, &id).await["initiator"], "automatic");
 }
