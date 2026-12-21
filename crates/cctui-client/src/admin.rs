@@ -140,6 +140,20 @@ pub struct UpdateUser {
     pub disabled: Option<bool>,
 }
 
+/// One key's result in a bulk revoke.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct KeyRevokeOutcome {
+    pub id: String,
+    pub revoked: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RevokedKeys {
+    outcomes: Vec<KeyRevokeOutcome>,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct MintKey {
     pub label: Option<String>,
@@ -282,11 +296,24 @@ impl Client {
             .await
             .map(drop)
     }
+
+    /// Each key is revoked on its own: a refused key is reported in its
+    /// outcome and does not undo the others.
+    pub async fn revoke_keys(
+        &self,
+        user_id: &str,
+        key_ids: &[String],
+    ) -> Result<Vec<KeyRevokeOutcome>, ClientError> {
+        let body = serde_json::json!({ "ids": key_ids });
+        let reply: RevokedKeys =
+            self.post_as("post_users_by_id_keys_revoke", &[("id", user_id)], &body).await?;
+        Ok(reply.outcomes)
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ApiKey, User, UserMachine, UserToken};
+    use super::{ApiKey, KeyRevokeOutcome, RevokedKeys, User, UserMachine, UserToken};
 
     fn user_json(disabled: &str, revoked: &str) -> String {
         format!(
@@ -331,6 +358,26 @@ mod tests {
         .expect("a key");
         assert_eq!(key.key_preview, None);
         assert!(key.scopes.is_empty());
+    }
+
+    #[test]
+    fn a_bulk_revoke_reply_decodes_one_outcome_per_key() {
+        let reply: RevokedKeys = serde_json::from_str(
+            r#"{"outcomes":[{"id":"k-1","revoked":true,"error":null},
+                            {"id":"k-2","revoked":false,"error":"key not found"}]}"#,
+        )
+        .expect("a reply");
+        assert_eq!(
+            reply.outcomes,
+            vec![
+                KeyRevokeOutcome { id: "k-1".into(), revoked: true, error: None },
+                KeyRevokeOutcome {
+                    id: "k-2".into(),
+                    revoked: false,
+                    error: Some("key not found".into())
+                },
+            ]
+        );
     }
 
     #[test]

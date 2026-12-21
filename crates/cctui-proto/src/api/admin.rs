@@ -158,6 +158,28 @@ pub struct MintKeyRequest {
     pub expires_at: Option<DateTime<Utc>>,
 }
 
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct RevokeKeysRequest {
+    pub ids: Vec<Uuid>,
+}
+
+/// One key's result in a bulk revoke: each key is revoked on its own, so a
+/// refused key leaves the others revoked.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct KeyRevokeOutcome {
+    pub id: Uuid,
+    pub revoked: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct RevokeKeysResponse {
+    pub outcomes: Vec<KeyRevokeOutcome>,
+}
+
 #[derive(Serialize)]
 #[cfg_attr(test, derive(TS), ts(export))]
 pub struct MintKeyResponse {
