@@ -133,6 +133,15 @@ for (const width of [390, 1280]) {
 			await expect(voice).toHaveAttribute('aria-label', 'Dictate instead');
 			expect(await bar.getByRole('button', { name: 'Leave voice mode' }).boundingBox()).toEqual(quit);
 			await expect(bar.locator('.wave')).toBeVisible();
+			const liveWave = await bar.locator('.wave').boundingBox();
+			expect(liveWave?.width ?? 0).toBeGreaterThan(48);
+			const newest = (await bar.locator('.wave i').last().boundingBox())!;
+			expect(newest.width).toBeGreaterThanOrEqual(2);
+			expect(newest.x + newest.width).toBeLessThanOrEqual(liveWave!.x + liveWave!.width + 0.5);
+			const word = (await bar.locator('[data-mode="voice"] .word').boundingBox())?.width ?? 0;
+			if (width < 960) expect(word).toBeLessThanOrEqual(1);
+			else expect(word).toBeGreaterThan(40);
+			await expect(bar.locator('[data-mode="voice"]')).toHaveAttribute('title', 'Voice mode');
 			await expect(end).toHaveText('Mute');
 			const mute = await box(end);
 			expect([mute.y, mute.right, mute.bottom]).toEqual([idle.y, idle.right, idle.bottom]);

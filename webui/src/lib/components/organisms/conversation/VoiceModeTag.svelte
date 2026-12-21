@@ -21,8 +21,8 @@
 		color: var(--text-muted);
 		white-space: nowrap;
 	}
-	/* A phone-width bar keeps the icon and drops the word before the status. */
-	@container voice-bar (max-width: 15rem) {
+	/* A phone-width bar keeps the icon only, so the waveform keeps its room. */
+	@container voice-bar (max-width: 24rem) {
 		.word {
 			position: absolute;
 			width: 1px;
