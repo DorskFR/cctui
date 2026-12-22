@@ -10,6 +10,7 @@ import {
 	LiveVoice,
 	REPLY_GRACE_MS,
 	RETRY_MS,
+	TONE_MS,
 	TRANSCRIPT_WAIT_MS,
 	voiceSocketUrl,
 	type SocketLike
@@ -103,6 +104,7 @@ function harness(
 		whisper?: boolean;
 		chunker?: Partial<ChunkerOptions>;
 		playingElsewhere?: () => boolean;
+		sentSound?: boolean;
 	} = {}
 ) {
 	let socket: FakeSocket | null = null;
@@ -127,6 +129,7 @@ function harness(
 		})
 	};
 	const release = vi.fn();
+	const tones = { unlock: vi.fn(), play: vi.fn(), release: vi.fn() };
 	const voice = new LiveVoice({
 		connect: (url) => (socket = new FakeSocket(url)),
 		vad: async (c, o) => {
@@ -137,13 +140,15 @@ function harness(
 		},
 		player: player as unknown as SpeechPlayer,
 		playingElsewhere: opts.playingElsewhere,
+		tones,
 		wakeLock: async () => release,
 		prefs: () => ({
 			...DEFAULT_VOICE,
 			voice: 'af_sky',
 			bargeIn: opts.bargeIn ?? true,
 			language: opts.language ?? 'auto',
-			mode: opts.whisper ? 'whisper' : 'voice'
+			mode: opts.whisper ? 'whisper' : 'voice',
+			sentSound: opts.sentSound ?? true
 		}),
 		chunker: {
 			sampleRate: 1000,
@@ -162,6 +167,7 @@ function harness(
 		voice,
 		vad,
 		player,
+		tones,
 		release,
 		opened,
 		settle,
@@ -1715,5 +1721,138 @@ describe('LiveVoice on a connection that stays open and goes silent', () => {
 		h.socket?.open();
 		expect(first).toBeTruthy();
 		expect(h.socket?.asked('resume')[0].conversation).not.toBe(first);
+	});
+});
+
+describe('LiveVoice says by sound what became of a message', () => {
+	async function live(opts: Parameters<typeof harness>[0] = {}) {
+		const h = harness(opts);
+		await h.voice.start('sess');
+		h.socket?.open();
+		await h.settle();
+		return h;
+	}
+	type Live = Awaited<ReturnType<typeof live>>;
+	const played = (h: Live) => h.tones.play.mock.calls.map(([tone]) => tone);
+	const delivered = (h: Live, utterances: number, sent = true) =>
+		h.socket?.frame({ type: 'delivered', utterances, sent });
+
+	it('once per message, when it is delivered and not when speech ends', async () => {
+		const h = await live();
+		expect(h.tones.unlock).toHaveBeenCalledTimes(1);
+		speak(h, [0.1, 0.1]);
+		speak(h, [0.1, 0.1]);
+		h.socket?.frame({ type: 'transcript', text: 'two parts' });
+		expect(played(h)).toEqual([]);
+		delivered(h, 2);
+		expect(played(h)).toEqual(['sent']);
+	});
+
+	it('another one when nothing was understood or the sending failed, once', async () => {
+		const h = await live();
+		speak(h, [0.1, 0.1]);
+		delivered(h, 1, false);
+		expect(played(h)).toEqual(['unsent']);
+		vi.setSystemTime(Date.now() + TONE_MS);
+		speak(h, [0.1, 0.1]);
+		h.socket?.frame({ type: 'error', message: 'transcription failed' });
+		delivered(h, 2, false);
+		expect(played(h)).toEqual(['unsent', 'unsent']);
+		speak(h, [0.1, 0.1]);
+		delivered(h, 3);
+		expect(played(h).at(-1)).toBe('sent');
+	});
+
+	it('not for an error about something else, as a reply that cannot be spoken', async () => {
+		const h = await live();
+		h.socket?.frame({ type: 'error', message: 'speech service unreachable' });
+		expect(played(h)).toEqual([]);
+	});
+
+	it('never over a reply: a failure waits for its end, a success is dropped', async () => {
+		const h = await live();
+		speak(h, [0.1, 0.1]);
+		speak(h, [0.1, 0.1]);
+		h.player.playing = true;
+		h.idle(false);
+		delivered(h, 1);
+		h.player.playing = false;
+		h.idle(true);
+		expect(played(h)).toEqual([]);
+		h.player.playing = true;
+		h.idle(false);
+		delivered(h, 2, false);
+		expect(played(h)).toEqual([]);
+		h.player.playing = false;
+		h.idle(true);
+		expect(played(h)).toEqual(['unsent']);
+		h.idle(true);
+		expect(played(h)).toEqual(['unsent']);
+
+		h.player.playing = true;
+		h.idle(false);
+		delivered(h, 3, false);
+		delivered(h, 4);
+		h.player.playing = false;
+		h.idle(true);
+		expect(played(h)).toEqual(['unsent', 'unsent']);
+	});
+
+	it('also for the last words said before leaving voice', async () => {
+		const h = await live();
+		speak(h, [0.1, 0.1]);
+		h.voice.finish();
+		delivered(h, 1);
+		expect(played(h)).toEqual(['sent']);
+		h.socket?.close();
+	});
+
+	it('for what a new connection finds had been sent on the dead one', async () => {
+		const h = await live();
+		h.socket?.frame({ type: 'resumed', utterances: 0 });
+		speak(h, [0.1, 0.1]);
+		h.socket?.drop();
+		h.voice.reconnect(true);
+		h.socket?.open();
+		h.socket?.frame({ type: 'resumed', utterances: 1 });
+		expect(played(h)).toEqual(['sent']);
+		h.voice.stop();
+	});
+
+	it('keeps a short answer given over a sound, but never answers what may be its own sound', async () => {
+		for (const whisper of [true, false]) {
+			const h = await live({ whisper });
+			speak(h, [0.1, 0.1]);
+			delivered(h, 1);
+			const before = kinds(h.socket?.sent ?? []).length;
+			speak(h, [0.1, 0.1]);
+			expect(kinds(h.socket?.sent ?? []).length).toBeGreaterThan(before);
+			delivered(h, 2, false);
+			expect(played(h)).toEqual(['sent']);
+			h.voice.stop();
+		}
+	});
+
+	it('for each message that fails, not only the first', async () => {
+		const h = await live();
+		for (let n = 1; n <= 3; n++) {
+			speak(h, [0.1, 0.1]);
+			h.socket?.frame({ type: 'error', message: 'send failed' });
+			h.socket?.frame({ type: 'error', message: 'send failed' });
+			expect(played(h)).toHaveLength(n);
+		}
+	});
+
+	it('softer in whisper mode, and not at all when switched off or in a voice note', async () => {
+		const h = await live({ whisper: true });
+		speak(h, [0.1, 0.1]);
+		delivered(h, 1);
+		expect(h.tones.play).toHaveBeenLastCalledWith('sent', true);
+		for (const opts of [{ sentSound: false }, { playingElsewhere: () => true }]) {
+			const off = await live(opts);
+			delivered(off, 1);
+			delivered(off, 2, false);
+			expect(played(off)).toEqual([]);
+		}
 	});
 });

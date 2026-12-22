@@ -11,6 +11,7 @@ import { EchoGuard } from './echoGuard';
 import { floatToPcm16, frameLevel, rms } from './pcm';
 import type { SpeechPlayer } from './player';
 import { ReplyGate } from './replyGate';
+import type { VoiceTone } from './tones';
 import type { VadFactory, VadHandle } from './vad';
 import { RoomLevel, TRAIL_MAX_MS, WHISPER_DETECTION, WHISPER_PRE_ROLL_MS } from './whisper';
 
@@ -31,6 +32,9 @@ export const BARGE_IN_PROB = 0.8;
 const BARGE_IN_RESET_PROB = 0.3;
 /** Kept from before a barge-in: its first syllable, no more of the reply. */
 const BARGE_IN_LEAD_MS = 200;
+
+/** How long a sound of ours, played now, may be heard by the microphone. */
+export const TONE_MS = 800;
 
 /** What makes speech after a reply the user's, as the detector would say had
  *  the echo not already opened it. */
@@ -131,6 +135,7 @@ export interface LiveVoiceDeps {
 	/** The page plays something else aloud (a voice note, a message read out),
 	 *  or dictates elsewhere: what the microphone hears is not for this. */
 	playingElsewhere?: () => boolean;
+	tones?: { unlock(): void; play(tone: VoiceTone, quiet?: boolean): void; release(): void };
 	chunker?: Partial<ChunkerOptions>;
 }
 
@@ -189,6 +194,13 @@ export class LiveVoice {
 	private sentBytes = 0;
 	private ackedBytes = 0;
 	private buffered = 0;
+	/** The user has heard that the message being delivered did not go out. */
+	private toldUnsent = false;
+	/** A reply was playing when they should have. */
+	private owesUnsent = false;
+	private tonedAt = 0;
+	/** What was last heard began over a sound of ours, and may be only that. */
+	private overTone = false;
 	private clock: ReturnType<typeof setInterval> | null = null;
 	/** Something else has the microphone, or plays aloud: nothing is heard. */
 	paused = $state(false);
@@ -246,6 +258,7 @@ export class LiveVoice {
 			if (idle) {
 				this.quietAt = Date.now();
 				this.gate.drained();
+				if (this.owesUnsent && !this.deps.player.playing) this.tell('unsent');
 			}
 			if (this.socket) this.show();
 		});
@@ -274,6 +287,9 @@ export class LiveVoice {
 		this.chunker.setWhole(this.whisper);
 		this.chunker.setPreRollMs(null);
 		void this.deps.player.unlock();
+		this.deps.tones?.unlock();
+		this.toldUnsent = false;
+		this.owesUnsent = false;
 		const run = ++this.run;
 		this.open();
 		this.clock = setInterval(() => this.reconnect(), CHECK_MS);
@@ -384,6 +400,7 @@ export class LiveVoice {
 		this.answers = true;
 		const news = utterances - this.dealt;
 		if (news > 0) {
+			this.tell('sent');
 			this.undelivered.splice(0, news);
 			this.dealt = utterances;
 		}
@@ -435,7 +452,11 @@ export class LiveVoice {
 		sock.onclose = () => clearTimeout(timer);
 		sock.onmessage = (ev) => {
 			const msg = parse(ev.data);
-			if (msg?.type === 'error') this.error = msg.message;
+			if (msg?.type === 'delivered') this.dealtWith(msg.sent);
+			if (msg?.type === 'error') {
+				this.error = msg.message;
+				this.unsent();
+			}
 			if (msg?.type === 'resumed') {
 				for (const u of rest.slice(Math.max(0, msg.utterances - dealt))) u.messages.forEach((m) => void sock.send(m));
 			}
@@ -605,6 +626,7 @@ export class LiveVoice {
 	}
 
 	private listen() {
+		this.overTone = Date.now() - this.tonedAt < TONE_MS;
 		if (!this.chunker.active) this.send({ type: 'speech_start' });
 		this.chunker.start();
 		this.gate.speechStart();
@@ -727,6 +749,7 @@ export class LiveVoice {
 	}
 
 	private sendPart(samples: Float32Array, last: boolean) {
+		if (last) this.toldUnsent = false;
 		this.lastSentAt = Date.now();
 		if (!last) {
 			if (!samples.length) return;
@@ -774,6 +797,7 @@ export class LiveVoice {
 				this.undelivered.splice(0, msg.utterances - this.delivered);
 				this.dealt += msg.utterances - this.delivered;
 				this.delivered = msg.utterances;
+				this.dealtWith(msg.sent);
 				break;
 			case 'resumed':
 				this.handedOver(msg.utterances);
@@ -784,6 +808,7 @@ export class LiveVoice {
 				break;
 			case 'error':
 				this.error = msg.message;
+				if (this.undelivered.some((u) => u.over)) this.unsent();
 				this.endAwait();
 				this.show();
 				break;
@@ -792,6 +817,25 @@ export class LiveVoice {
 				this.chunker.setMinPartMs(msg.min_part_ms ?? null);
 				break;
 		}
+	}
+
+	private dealtWith(sent: boolean) {
+		if (sent) this.tell('sent');
+		else if (!this.overTone) this.unsent();
+		this.toldUnsent = false;
+	}
+
+	private unsent() {
+		if (!this.toldUnsent) this.tell('unsent');
+		this.toldUnsent = true;
+	}
+
+	/** Never over a reply: by its end "sent" is no news, a failure still is. */
+	private tell(tone: VoiceTone) {
+		if (tone === 'unsent') this.owesUnsent = this.deps.player.playing;
+		if (this.deps.player.playing || this.elsewhere || !this.deps.prefs().sentSound) return;
+		this.tonedAt = Date.now();
+		this.deps.tones?.play(tone, this.whisper);
 	}
 
 	/** The reply the user talked over is stale once their message is out:
@@ -868,6 +912,7 @@ export class LiveVoice {
 	}
 
 	private fail(message: string) {
+		if (this.opened) this.unsent();
 		this.error = message;
 		this.teardown();
 		this.status = 'error';
@@ -900,6 +945,7 @@ export class LiveVoice {
 		this.server = 'off';
 		this.deps.player.stop();
 		this.gate.reset();
+		this.deps.tones?.release();
 		this.releaseWakeLock?.();
 		this.releaseWakeLock = null;
 		this.level = 0;
