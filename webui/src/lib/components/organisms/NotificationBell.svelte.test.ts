@@ -159,6 +159,15 @@ describe('NotificationBell', () => {
 		expect(trigger().textContent?.trim()).toBe('');
 	});
 
+	it('marks unread news with a dot only while nothing waits', () => {
+		const waiting = waitingFor([due('x')]);
+		setup({}, [], undefined, waiting);
+		expect(trigger().getAttribute('aria-label')).not.toContain(m.waiting_bell_news());
+		waiting.items = [];
+		flushSync();
+		expect(trigger().getAttribute('aria-label')).toContain(m.waiting_bell_news());
+	});
+
 	it('opens on Waiting when something waits, else on News', async () => {
 		setup({}, [], undefined, waitingFor([due('x')]));
 		await openPanel();

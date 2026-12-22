@@ -1225,6 +1225,7 @@
 	"net_stats_ws": "WebSocket",
 	"notif_act_failed": "Could not answer: {error}",
 	"notif_answered_elsewhere": "Already answered: {state}",
+	"waiting_bell_news": "unread news",
 	"waiting_tab": "Waiting",
 	"waiting_tab_news": "News",
 	"waiting_kind_permission": "Permission",

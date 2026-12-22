@@ -49,9 +49,10 @@
 		store.items.filter((n) => !listed.has(n.id) && !(n.subject_id && listed.has(n.subject_id)))
 	);
 	const items = $derived(tab === 'waiting' ? waiting.items.map(waitingRow) : news.map(toItem));
+	const freshNews = $derived(news.filter(isUnread).length);
 	const tabs = $derived([
 		{ id: 'waiting', label: m.waiting_tab(), count: waiting.count || undefined },
-		{ id: 'news', label: m.waiting_tab_news(), count: news.filter(isUnread).length || undefined }
+		{ id: 'news', label: m.waiting_tab_news(), count: freshNews || undefined }
 	]);
 
 	function refresh() {
@@ -192,6 +193,8 @@
 	{tab}
 	ontabchange={(id) => (picked = id as Tab)}
 	unread={waiting.count}
+	dot={freshNews > 0}
+	dotLabel={m.waiting_bell_news()}
 	loading={tab === 'waiting' ? waiting.loading && waiting.count === 0 : store.loading}
 	hasMore={tab === 'news' && store.hasMore}
 	bind:open
