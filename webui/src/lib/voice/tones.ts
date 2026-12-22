@@ -2,54 +2,65 @@
  *  Rendered here, so there is no file to load when one is due. */
 export type VoiceTone = 'sent' | 'unsent';
 
-/** A note glides from `from` to `to` (Hz), and fades out over its length. */
-export interface Note {
-	from: number;
-	to: number;
+/** One stroke on a small singing bowl. */
+export interface Stroke {
+	/** Its lowest tone, in Hz. */
+	hz: number;
 	atMs: number;
+	/** How long it rings. */
 	ms: number;
 	gain: number;
 }
 
-/** No note goes below 500 Hz: the speech detector takes those for a voice. */
-export const TONES: Record<VoiceTone, readonly Note[]> = {
+/** Rising when sent, falling when not. */
+export const TONES: Record<VoiceTone, readonly Stroke[]> = {
 	sent: [
-		{ from: 659, to: 659, atMs: 0, ms: 110, gain: 0.8 },
-		{ from: 880, to: 880, atMs: 80, ms: 200, gain: 1 }
+		{ hz: 330, atMs: 0, ms: 420, gain: 0.076 },
+		{ hz: 440, atMs: 120, ms: 470, gain: 0.109 }
 	],
 	unsent: [
-		{ from: 784, to: 784, atMs: 0, ms: 150, gain: 0.9 },
-		{ from: 587, to: 587, atMs: 130, ms: 270, gain: 1 }
+		{ hz: 392, atMs: 0, ms: 380, gain: 0.117 },
+		{ hz: 294, atMs: 150, ms: 440, gain: 0.146 }
 	]
 };
 
-const PEAK = 0.14;
+/** The tones of a bowl, each as [pitch over the lowest, level, share of the
+ *  ring it lasts]. They are no harmonics of one another, so the speech detector
+ *  does not take them for a voice, as it does a piano or a hum this low; the
+ *  upper ones are what a phone speaker still plays. */
+const BOWL: readonly [number, number, number][] = [
+	[1, 0.8, 1],
+	[1.006, 0.4, 1],
+	[2.71, 0.42, 0.7],
+	[5.15, 0.14, 0.4]
+];
+
 /** In whisper mode the room is quiet. */
 const QUIET = 0.5;
-const ATTACK_MS = 12;
-/** A little of the octave above, for a rounder sound. */
-const OCTAVE = 0.15;
-/** How far a note has faded by its end. */
-const FADE = 5;
+const ATTACK_MS = 35;
+const RELEASE_MS = 20;
+/** How far a stroke has faded by its end. */
+const FADE = 5.5;
 
 export function renderTone(
-	notes: readonly Note[],
+	strokes: readonly Stroke[],
 	sampleRate: number,
 	quiet = false
 ): Float32Array<ArrayBuffer> {
-	const peak = quiet ? PEAK * QUIET : PEAK;
 	const at = (ms: number) => Math.round((ms * sampleRate) / 1000);
-	const out = new Float32Array(Math.max(...notes.map((n) => at(n.atMs) + at(n.ms))));
-	for (const n of notes) {
-		const length = at(n.ms);
-		let phase = 0;
+	const out = new Float32Array(Math.max(...strokes.map((s) => at(s.atMs) + at(s.ms))));
+	for (const s of strokes) {
+		const length = at(s.ms);
+		const gain = quiet ? s.gain * QUIET : s.gain;
 		for (let i = 0; i < length; i++) {
-			const t = i / length;
-			phase += (2 * Math.PI * n.from * (n.to / n.from) ** t) / sampleRate;
 			const attack = Math.sin((Math.PI / 2) * Math.min(1, i / at(ATTACK_MS))) ** 2;
-			const fade = Math.exp(-FADE * t) * (1 - t);
-			const wave = Math.sin(phase) + OCTAVE * Math.sin(2 * phase);
-			out[at(n.atMs) + i] += peak * n.gain * attack * fade * wave;
+			const release = Math.min(1, (length - i) / at(RELEASE_MS));
+			let wave = 0;
+			for (const [ratio, level, ring] of BOWL) {
+				const fade = Math.exp((-FADE * i) / (length * ring));
+				wave += level * fade * Math.sin((2 * Math.PI * s.hz * ratio * i) / sampleRate);
+			}
+			out[at(s.atMs) + i] += gain * attack * release * wave;
 		}
 	}
 	return out;
