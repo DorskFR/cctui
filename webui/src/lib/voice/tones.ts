@@ -25,15 +25,23 @@ export const TONES: Record<VoiceTone, readonly Stroke[]> = {
 };
 
 /** The tones of a bowl, each as [pitch over the lowest, level, share of the
- *  ring it lasts]. They are no harmonics of one another, so the speech detector
- *  does not take them for a voice, as it does a piano or a hum this low; the
- *  upper ones are what a phone speaker still plays. */
+ *  ring it lasts]. The upper ones are what a phone speaker still plays. */
 const BOWL: readonly [number, number, number][] = [
 	[1, 0.8, 1],
 	[1.006, 0.4, 1],
 	[2.71, 0.42, 0.7],
 	[5.15, 0.14, 0.4]
 ];
+
+/** Every pitch in each sound. */
+export const TONE_HZ: Record<VoiceTone, readonly number[]> = {
+	sent: pitches(TONES.sent),
+	unsent: pitches(TONES.unsent)
+};
+
+function pitches(strokes: readonly Stroke[]): number[] {
+	return strokes.flatMap(({ hz }) => BOWL.map(([ratio]) => hz * ratio));
+}
 
 /** In whisper mode the room is quiet. */
 const QUIET = 0.5;

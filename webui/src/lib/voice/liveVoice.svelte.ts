@@ -8,10 +8,11 @@ import { m } from '#lib/paraglide/messages.js';
 import type { VoiceSettings } from '#lib/settings.svelte.ts';
 import { CHUNKER_DEFAULTS, type ChunkerOptions, UtteranceChunker } from './chunker';
 import { EchoGuard } from './echoGuard';
+import { OwnSound } from './ownSound';
 import { floatToPcm16, frameLevel, rms } from './pcm';
 import type { SpeechPlayer } from './player';
 import { ReplyGate } from './replyGate';
-import type { VoiceTone } from './tones';
+import { TONE_HZ, type VoiceTone } from './tones';
 import type { VadFactory, VadHandle } from './vad';
 import { RoomLevel, TRAIL_MAX_MS, WHISPER_DETECTION, WHISPER_PRE_ROLL_MS } from './whisper';
 
@@ -34,7 +35,13 @@ const BARGE_IN_RESET_PROB = 0.3;
 const BARGE_IN_LEAD_MS = 200;
 
 /** How long a sound of ours, played now, may be heard by the microphone. */
-export const TONE_MS = 800;
+export const TONE_MS = 1200;
+/** Speech that starts then is the user's once this many frames hold more than
+ *  our sound. */
+const SOMEONE_FRAMES = 4;
+/** The room is the quiet tenth of about three seconds: someone may have talked
+ *  until just before. */
+const ROOM_FRAMES = 94;
 
 /** What makes speech after a reply the user's, as the detector would say had
  *  the echo not already opened it. */
@@ -199,9 +206,14 @@ export class LiveVoice {
 	/** A reply was playing when they should have. */
 	private owesUnsent = false;
 	private tonedAt = 0;
-	/** What was last heard began over a sound of ours, and may be only that: the
-	 *  whisper detector reacts to very little. */
-	private overTone = false;
+	private toned: VoiceTone = 'sent';
+	private readonly ownSounds = new Map<string, OwnSound>();
+	/** Frames since that sound began that hold more than it. */
+	private someone = 0;
+	/** Speech that started over it, and may be only that: recorded, unannounced. */
+	private suspect = false;
+	/** Levels of the last frames before it. */
+	private before: number[] = [];
 	private clock: ReturnType<typeof setInterval> | null = null;
 	/** Something else has the microphone, or plays aloud: nothing is heard. */
 	paused = $state(false);
@@ -514,13 +526,15 @@ export class LiveVoice {
 
 	/** What was being heard is not the user's, or not for sending. */
 	private dropSpeech() {
-		if (this.chunker.active) this.send({ type: 'speech_drop' });
+		if (this.chunker.active && !this.suspect) this.send({ type: 'speech_drop' });
+		this.suspect = false;
 		this.chunker.cancel();
 	}
 
 	/** Ends the utterance being heard and sends it without waiting for the
 	 *  end of speech; the rest of that speech is ignored. */
 	sendNow() {
+		if (this.suspect) this.dropSpeech();
 		if (!this.chunker.active) return;
 		this.chunker.end();
 		this.endTrail();
@@ -604,7 +618,36 @@ export class LiveVoice {
 			} else this.echo = true;
 			return;
 		}
+		if (this.toning && this.someone < SOMEONE_FRAMES) {
+			this.suspect = true;
+			this.chunker.start();
+			return;
+		}
 		this.listen();
+	}
+
+	private get toning(): boolean {
+		return Date.now() - this.tonedAt < TONE_MS;
+	}
+
+	/** The detector takes our own sound for speech. */
+	private hearOwnSound(frame: Float32Array) {
+		if (!this.toning && !this.suspect) {
+			this.before.push(rms(frame));
+			if (this.before.length > ROOM_FRAMES) this.before.shift();
+			return;
+		}
+		const key = `${this.toned} ${frame.length}`;
+		let own = this.ownSounds.get(key);
+		if (!own) {
+			own = new OwnSound(TONE_HZ[this.toned], frame.length, this.sampleRate);
+			this.ownSounds.set(key, own);
+		}
+		const room = [...this.before].sort((a, b) => a - b)[Math.floor(this.before.length / 10)] ?? 0;
+		if (own.someoneElse(frame, room)) this.someone++;
+		if (!this.suspect || this.someone < SOMEONE_FRAMES) return;
+		this.suspect = false;
+		this.announce();
 	}
 
 	private overReply(): boolean {
@@ -627,9 +670,16 @@ export class LiveVoice {
 	}
 
 	private listen() {
-		this.overTone = this.whisper && Date.now() - this.tonedAt < TONE_MS;
-		if (!this.chunker.active) this.send({ type: 'speech_start' });
+		const { active } = this.chunker;
 		this.chunker.start();
+		if (active) {
+			this.gate.speechStart();
+			this.hearing = true;
+		} else this.announce();
+	}
+
+	private announce() {
+		this.send({ type: 'speech_start' });
 		this.gate.speechStart();
 		this.hearing = true;
 	}
@@ -638,6 +688,7 @@ export class LiveVoice {
 		this.reconnect();
 		if (this.muted) return;
 		this.level = frameLevel(frame);
+		this.hearOwnSound(frame);
 		this.hearElsewhere();
 		const overEcho = this.overEcho(frame);
 		this.keepFromBefore(frame);
@@ -666,7 +717,8 @@ export class LiveVoice {
 		if (!this.paused) return;
 		this.quietAt = Date.now();
 		if (!this.chunker.active) return;
-		this.endSpeech();
+		if (this.suspect) this.dropSpeech();
+		else this.endSpeech();
 		this.echo = true;
 	}
 
@@ -728,6 +780,7 @@ export class LiveVoice {
 
 	private onSpeechEnd() {
 		this.hearing = false;
+		if (this.suspect) return this.dropSpeech();
 		if (this.echo || this.barging !== null) {
 			this.clearEcho();
 			this.chunker.cancel();
@@ -822,7 +875,7 @@ export class LiveVoice {
 
 	private dealtWith(sent: boolean) {
 		if (sent) this.tell('sent');
-		else if (!this.overTone) this.unsent();
+		else this.unsent();
 		this.toldUnsent = false;
 	}
 
@@ -836,6 +889,8 @@ export class LiveVoice {
 		if (tone === 'unsent') this.owesUnsent = this.deps.player.playing;
 		if (this.deps.player.playing || this.elsewhere || !this.deps.prefs().sentSound) return;
 		this.tonedAt = Date.now();
+		this.toned = tone;
+		this.someone = 0;
 		this.deps.tones?.play(tone, this.whisper);
 	}
 
@@ -932,6 +987,7 @@ export class LiveVoice {
 		this.clock = null;
 		this.vad?.destroy();
 		this.vad = null;
+		this.suspect = false;
 		this.chunker.cancel();
 		this.clearEcho();
 		this.endTrail();

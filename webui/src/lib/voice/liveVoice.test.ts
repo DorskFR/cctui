@@ -16,6 +16,7 @@ import {
 	type SocketLike
 } from './liveVoice.svelte';
 import { type AudioLike, SpeechPlayer } from './player';
+import { renderTone, TONES } from './tones';
 import type { VadCallbacks, VadHandle, VadOptions } from './vad';
 
 vi.mock('#lib/config', () => ({ wsBase: () => 'ws://x/api/v1' }));
@@ -1378,7 +1379,7 @@ describe('LiveVoice tells the server when the user talks again', () => {
 		kinds((h.socket?.log ?? []).filter((s) => typeof s !== 'string' || aboutSpeech(s)));
 
 	async function live() {
-		const h = harness({ chunker: { minPartMs: 5000, maxPartMs: 28_000 } });
+		const h = harness({ sentSound: false, chunker: { minPartMs: 5000, maxPartMs: 28_000 } });
 		await h.voice.start('sess');
 		h.socket?.open();
 		await h.settle();
@@ -1422,7 +1423,7 @@ describe('LiveVoice reconnect', () => {
 	afterEach(() => vi.useRealTimers());
 
 	async function live() {
-		const h = harness({ chunker: { minPartMs: 5000, maxPartMs: 28_000 } });
+		const h = harness({ sentSound: false, chunker: { minPartMs: 5000, maxPartMs: 28_000 } });
 		await h.voice.start('sess');
 		h.socket?.open();
 		await h.settle();
@@ -1553,7 +1554,7 @@ describe('LiveVoice on a connection that stays open and goes silent', () => {
 	const FOUND_MS = 10_500;
 
 	async function live(answers = true) {
-		const h = harness({ chunker: { minPartMs: 5000, maxPartMs: 28_000 } });
+		const h = harness({ sentSound: false, chunker: { minPartMs: 5000, maxPartMs: 28_000 } });
 		await h.voice.start('sess');
 		h.socket?.open();
 		if (answers) h.socket?.frame({ type: 'resumed', utterances: 0 });
@@ -1819,28 +1820,71 @@ describe('LiveVoice says by sound what became of a message', () => {
 		h.voice.stop();
 	});
 
-	it('keeps a short answer given over a sound, but a whisper that may be its own sound gets no answer', async () => {
+	it('is not taken for speech, while a short answer over it is sent whole', async () => {
+		vi.useFakeTimers();
 		for (const whisper of [true, false]) {
-			const h = await live({ whisper });
-			speak(h, [0.1, 0.1]);
+			const h = await live({
+				whisper,
+				chunker: { sampleRate: 16_000, minPartMs: 5000, maxPartMs: 28_000, preRollMs: 200 }
+			});
+			const hear = (tone: Float32Array, voice = new Float32Array(0)) => {
+				for (let at = 0; at + 512 <= tone.length; at += 512) {
+					vi.advanceTimersByTime(FRAME_MS);
+					const f = new Float32Array(512).map((_, i) => 0.003 * Math.sin((at + i) * 2.1) + tone[at + i]);
+					voice.subarray(at, at + 512).forEach((v, i) => {
+						f[i] += v;
+					});
+					h.cb?.onFrame(f, 0.9);
+				}
+			};
+			const quiet = new Float32Array(16_000);
+			const about = () => h.socket?.log.filter((m) => typeof m === 'string' && aboutSpeech(m));
+			hear(quiet);
+			const sound = new Float32Array(16_000);
+			sound.set(renderTone(TONES.sent, 16_000));
+
+			for (const end of ['onMisfire', 'onSpeechEnd'] as const) {
+				delivered(h, 1);
+				h.cb?.onSpeechStart();
+				hear(sound);
+				h.cb?.[end]();
+				hear(quiet);
+				expect(about()).toEqual([]);
+				expect(kinds(h.socket?.sent ?? [])).toEqual(['mode']);
+			}
+
 			delivered(h, 1);
-			const before = kinds(h.socket?.sent ?? []).length;
-			speak(h, [0.1, 0.1]);
-			expect(kinds(h.socket?.sent ?? []).length).toBeGreaterThan(before);
-			delivered(h, 2, false);
-			expect(played(h)).toEqual(whisper ? ['sent'] : ['sent', 'unsent']);
+			h.cb?.onSpeechStart();
+			hear(sound.subarray(0, 512 * 14), new Float32Array(512 * 14).map((_, i) => 0.05 * Math.sin(i * i * 1e-5 + i * 0.07)));
+			h.cb?.onSpeechEnd();
+			for (let i = 0; i < 3; i++) hear(quiet);
+			expect(about()).toHaveLength(1);
+			expect(kinds(h.socket?.sent ?? []).at(-1)).toBeGreaterThanOrEqual(512 * 14 * 2);
 			h.voice.stop();
 		}
+		vi.useRealTimers();
+	});
+
+	it('still tells of a failure after a false start over a sound', async () => {
+		const h = await live({ whisper: true });
+		delivered(h, 1);
+		h.cb?.onSpeechStart();
+		h.cb?.onMisfire();
+		delivered(h, 2, false);
+		expect(played(h)).toEqual(['sent', 'unsent']);
 	});
 
 	it('for each message that fails, not only the first', async () => {
 		const h = await live();
+		vi.useFakeTimers();
 		for (let n = 1; n <= 3; n++) {
+			vi.advanceTimersByTime(TONE_MS);
 			speak(h, [0.1, 0.1]);
 			h.socket?.frame({ type: 'error', message: 'send failed' });
 			h.socket?.frame({ type: 'error', message: 'send failed' });
 			expect(played(h)).toHaveLength(n);
 		}
+		vi.useRealTimers();
 	});
 
 	it('softer in whisper mode, and not at all when switched off or in a voice note', async () => {

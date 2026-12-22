@@ -12,7 +12,7 @@ const USER_S = 3.2;
 test.use({ permissions: ['microphone'], launchOptions: { args: ['--autoplay-policy=no-user-gesture-required'] } });
 test.skip(({ browserName }) => browserName !== 'chromium', 'one browser is enough for page-level audio');
 
-type Room = typeof globalThis & { say: (b64: string, gain: number) => Promise<void>; echoing: number; toned: number };
+type Room = typeof globalThis & { say: (b64: string, gain: number, seconds?: number) => Promise<void>; echoing: number; toned: number };
 
 /** A microphone in the same room as the speaker, with no echo cancellation:
  *  it hears whatever the page plays, `echo` times as loud, and `say`. */
@@ -42,9 +42,9 @@ function room(echo: number) {
 		src.connect(level).connect(lag).connect(air);
 		return src;
 	};
-	g.say = async (b64, gain) => {
+	g.say = async (b64, gain, seconds) => {
 		const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
-		source(await ctx.decodeAudioData(bytes.buffer), gain, 0).start();
+		source(await ctx.decodeAudioData(bytes.buffer), gain, 0).start(0, 0, seconds);
 	};
 	g.echoing = 0;
 	g.toned = 0;
@@ -171,8 +171,8 @@ async function talk(page: Page, mode: 'voice' | 'whisper', echo: number, bargeIn
 			tell({ type: 'state', state: 'listening' });
 			await expect.poll(() => page.evaluate(() => (globalThis as Room).echoing)).toBe(line);
 		},
-		say: (gain = 1) =>
-			page.evaluate(([b, g]) => (globalThis as Room).say(b as string, g as number), [USER.toString('base64'), gain]),
+		say: (gain = 1, seconds = USER_S) =>
+			page.evaluate(([b, g, s]) => (globalThis as Room).say(b, g, s), [USER.toString('base64'), gain, seconds] as const),
 		save: (name: string) => {
 			if (!OUT) return;
 			const pcm = Buffer.concat(sent);
@@ -221,9 +221,7 @@ for (const mode of ['voice', 'whisper'] as const) {
 				await expect.poll(() => page.evaluate(() => (globalThis as Room).toned)).toBe(n);
 				await page.waitForTimeout(2200);
 			}
-			// A start taken back is harmless; the whisper detector has a few.
-			const taken = t.said.slice(before).filter((m) => !['ping', 'speech_start', 'speech_drop'].includes(m));
-			expect(taken).toEqual([]);
+			expect(t.said.slice(before).filter((m) => m !== 'ping')).toEqual([]);
 			expect(t.seconds()).toBe(0);
 			await t.say();
 			await page.waitForTimeout(USER_S * 1000 - 200);
@@ -232,6 +230,19 @@ for (const mode of ['voice', 'whisper'] as const) {
 			t.save(`${mode}-tone-while-talking`);
 			expect((await t.heard(USER)).length).toBeGreaterThanOrEqual(5);
 		});
+
+		for (const gain of [1, 0.15]) {
+			test(`a short answer over the sound is sent, at level ${gain}`, async ({ page }) => {
+				const t = await talk(page, mode, 1);
+				t.tell({ type: 'delivered', utterances: 1, sent: true });
+				await expect.poll(() => page.evaluate(() => (globalThis as Room).toned)).toBe(1);
+				await t.say(gain, 0.7);
+				await page.waitForTimeout(5000);
+				t.save(`${mode}-short-${gain}`);
+				expect(t.seconds()).toBeGreaterThan(0.6);
+				expect((await t.heard(USER)).length).toBeGreaterThanOrEqual(1);
+			});
+		}
 	});
 }
 
