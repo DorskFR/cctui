@@ -47,7 +47,8 @@ vi.mock('#lib/ws.svelte.ts', () => ({
 		onMachineResources: () => () => {},
 		onAccountUsage: () => () => {},
 		onNotification: () => () => {},
-		onNotificationsUnread: () => () => {}
+		onNotificationsUnread: () => () => {},
+		onWaitingChanged: () => () => {}
 	}
 }));
 vi.mock('#lib/toast.svelte.ts', () => ({
@@ -58,6 +59,7 @@ vi.stubGlobal('__CLIENT_VERSION__', '0.11.0');
 
 import { notify } from '#lib/notify.svelte.ts';
 import { notifications } from '#lib/notifications.svelte.ts';
+import { waiting } from '#lib/waiting.svelte.ts';
 import { setCapabilitiesForTest } from '#lib/features.svelte.ts';
 import Header from './Header.svelte';
 
@@ -165,12 +167,21 @@ describe('notifications', () => {
 		expect(at('[data-tsu="NotificationCenter"]')).toBeLessThan(at('.acct'));
 	});
 
-	it('badges the unread count on the bell, not the account pill', () => {
-		notifications.unread = 3;
+	it('badges what waits for the user on the bell, not the account pill', () => {
+		notifications.unread = 8;
+		waiting.items = ['a', 'b', 'c'].map((ref_id) => ({
+			kind: 'user_action',
+			ref_id,
+			title: ref_id,
+			cut: false,
+			blocking: false,
+			created_at: '2026-12-23T01:00:00Z'
+		}));
 		render();
 		const bell = document.querySelector('[data-tsu="NotificationCenter"] [aria-haspopup="dialog"]') as HTMLElement;
 		expect(bell.textContent).toContain('3');
 		expect(document.querySelector('.pill [data-tsu="Badge"]')).toBeNull();
+		waiting.items = [];
 	});
 
 	it('keeps notification rows out of the account menu', async () => {
