@@ -1,4 +1,5 @@
 import { routeToSpeaker } from './devices';
+import { ENVELOPE_HOP_S, envelope } from './envelope';
 
 /** Plays synthesized sentences in arrival order. Each `speak_start` opens a
  *  line that collects binary chunks until its `speak_end`, then joins the
@@ -7,6 +8,7 @@ import { routeToSpeaker } from './devices';
 export interface AudioLike {
 	src: string;
 	playbackRate: number;
+	currentTime?: number;
 	onended: ((ev: Event) => void) | null;
 	onerror: ((ev: Event | string) => void) | null;
 	play(): Promise<void>;
@@ -38,7 +40,11 @@ export interface PlayerOptions {
 	createAudio?: () => AudioLike;
 	createUrl?: (blob: Blob) => string;
 	revokeUrl?: (url: string) => void;
+	envelope?: (blob: Blob) => Promise<number[] | null>;
 }
+
+/** How coarsely a browser may report the play position. */
+const POSITION_SLACK_S = 0.25;
 
 interface Pending {
 	lineId: string;
@@ -48,6 +54,8 @@ interface Pending {
 export class SpeechPlayer {
 	private open: Pending | null = null;
 	private queue: Blob[] = [];
+	private readonly envelopes = new WeakMap<Blob, number[] | null>();
+	private currentLine: Blob | null = null;
 	private current: AudioLike | null = null;
 	private currentUrl: string | null = null;
 	private unlocked = false;
@@ -61,6 +69,17 @@ export class SpeechPlayer {
 
 	get playing(): boolean {
 		return this.current !== null;
+	}
+
+	/** The level being played now, 0 when silent. A line whose level cannot be
+	 *  read counts as loud throughout. */
+	get level(): number {
+		if (!this.current || !this.currentLine) return 0;
+		const levels = this.envelopes.get(this.currentLine);
+		const at = this.current.currentTime;
+		if (!levels || at === undefined) return 1;
+		const from = Math.max(0, Math.floor((at - POSITION_SLACK_S) / ENVELOPE_HOP_S));
+		return Math.max(0, ...levels.slice(from, Math.ceil((at + ENVELOPE_HOP_S) / ENVELOPE_HOP_S) + 1));
 	}
 
 	onIdleChange(fn: (idle: boolean) => void): () => void {
@@ -95,7 +114,9 @@ export class SpeechPlayer {
 		const line = this.open;
 		this.open = null;
 		if (!line || line.lineId !== lineId || !line.chunks.length) return;
-		this.queue.push(new Blob(line.chunks as BlobPart[], { type: this.opts.mime() }));
+		const blob = new Blob(line.chunks as BlobPart[], { type: this.opts.mime() });
+		void (this.opts.envelope ?? envelope)(blob).then((levels) => this.envelopes.set(blob, levels));
+		this.queue.push(blob);
 		if (!this.current && !this.held) this.next();
 	}
 
@@ -111,6 +132,7 @@ export class SpeechPlayer {
 		this.queue = [];
 		const cur = this.current;
 		this.current = null;
+		this.currentLine = null;
 		if (cur) releaseAudio(cur);
 		this.releaseUrl();
 		this.idle(true);
@@ -120,6 +142,7 @@ export class SpeechPlayer {
 		const blob = this.held ? undefined : this.queue.shift();
 		if (!blob) {
 			this.current = null;
+			this.currentLine = null;
 			this.releaseUrl();
 			this.idle(true);
 			return;
@@ -128,6 +151,7 @@ export class SpeechPlayer {
 		const a = this.opts.createAudio?.() ?? new Audio();
 		routeToSpeaker(a, this.opts.speaker?.());
 		this.current = a;
+		this.currentLine = blob;
 		this.releaseUrl();
 		this.currentUrl = this.opts.createUrl?.(blob) ?? URL.createObjectURL(blob);
 		a.src = this.currentUrl;

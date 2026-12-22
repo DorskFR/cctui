@@ -1,9 +1,10 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onDestroy, onMount } from 'svelte';
 	import { settings } from '#lib/settings.svelte.ts';
 	import { notify } from '#lib/notify.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
 	import { routeToSpeaker } from '#lib/voice/devices.ts';
+	import { playsAloud } from '#lib/voice/playback.ts';
 	import { claimAnnounce, formatClock, voiceNoteUrl } from './voiceNote';
 
 	let {
@@ -24,6 +25,13 @@
 	let playing = $state(false);
 	let current = $state(0);
 	let duration = $state(0);
+
+	const source = {};
+	function heard(on: boolean) {
+		playing = on;
+		playsAloud(source, on);
+	}
+	onDestroy(() => playsAloud(source, false));
 
 	const progress = $derived(duration > 0 ? Math.min(1, current / duration) : 0);
 
@@ -73,9 +81,9 @@
 		preload="metadata"
 		bind:currentTime={current}
 		bind:duration
-		onplay={() => (playing = true)}
-		onpause={() => (playing = false)}
-		onended={() => (playing = false)}
+		onplay={() => heard(true)}
+		onpause={() => heard(false)}
+		onended={() => heard(false)}
 	></audio>
 	<div class="player">
 		<button

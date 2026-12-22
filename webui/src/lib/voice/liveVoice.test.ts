@@ -63,10 +63,20 @@ function speak(h: { cb: VadCallbacks | null }, samples: number[]) {
 	h.cb?.onSpeechEnd();
 }
 
-/** Speech over a reply, held long enough at high confidence to barge in. */
+const FRAME_MS = 32;
+
+/** `ms` of microphone at one level, in the detector's frames. */
+function hears(cb: VadCallbacks | null, ms: number, level: number, prob: number, sampleRate = 1000) {
+	for (let i = 0; i < ms / FRAME_MS; i++) {
+		cb?.onFrame(new Float32Array((FRAME_MS * sampleRate) / 1000).fill(level), prob);
+	}
+}
+
+/** Speech over a reply, louder than its echo for long enough to barge in. */
 function barge(cb: VadCallbacks | null, sampleRate = 1000) {
+	hears(cb, 1200, 0.01, 0.9, sampleRate);
 	cb?.onSpeechStart();
-	cb?.onFrame(new Float32Array((BARGE_IN_MS * sampleRate) / 1000).fill(0.2), 0.9);
+	hears(cb, BARGE_IN_MS + FRAME_MS, 0.2, 0.9, sampleRate);
 }
 
 function harness(
@@ -76,6 +86,7 @@ function harness(
 		language?: 'auto' | 'en' | 'fr';
 		whisper?: boolean;
 		chunker?: Partial<ChunkerOptions>;
+		playingElsewhere?: () => boolean;
 	} = {}
 ) {
 	let socket: FakeSocket | null = null;
@@ -85,6 +96,9 @@ function harness(
 	const vad = { start: vi.fn(), pause: vi.fn(), destroy: vi.fn() } satisfies VadHandle;
 	const player = {
 		playing: false,
+		get level() {
+			return this.playing ? 0.1 : 0;
+		},
 		unlock: vi.fn(async () => {}),
 		begin: vi.fn(),
 		chunk: vi.fn(),
@@ -106,6 +120,7 @@ function harness(
 			return vad;
 		},
 		player: player as unknown as SpeechPlayer,
+		playingElsewhere: opts.playingElsewhere,
 		wakeLock: async () => release,
 		prefs: () => ({
 			...DEFAULT_VOICE,
@@ -349,22 +364,84 @@ describe('LiveVoice', () => {
 		}
 	});
 
-	it('a barge-in keeps what the user said from its first word', async () => {
-		const h = harness({ chunker: { maxPartMs: 5000 } });
+	async function overReply(opts: Parameters<typeof harness>[0] = {}) {
+		const h = harness({ chunker: { maxPartMs: 28_000, minPartMs: 20_000, preRollMs: 800 }, ...opts });
 		await h.voice.start('sess');
 		h.socket?.open();
 		await h.settle();
 		h.socket?.frame({ type: 'state', state: 'speaking' });
+		h.idle(false);
 		h.player.playing = true;
-		const before = h.socket?.sent.length ?? 0;
+		return { h, sent: () => (h.socket?.sent ?? []).filter((s) => s instanceof ArrayBuffer) };
+	}
+	const ECHO = 0.06;
+	const USER = 0.2;
 
-		h.cb?.onFrame(new Float32Array(10).fill(0.1), 0.1);
+	it('a barge-in sends the user from their first word, and not the reply before it', async () => {
+		const { h, sent } = await overReply();
 		h.cb?.onSpeechStart();
-		for (let i = 0; i < 7; i++) h.cb?.onFrame(new Float32Array(100).fill(0.2), 0.9);
+		hears(h.cb, 3000, ECHO, 0.9);
+		expect(types(h.socket as FakeSocket)).not.toContain('interrupt');
+		hears(h.cb, 1600, USER, 0.9);
+		expect(types(h.socket as FakeSocket)).toContain('interrupt');
 		h.cb?.onSpeechEnd();
-		const sent = h.socket?.sent.slice(before) ?? [];
-		expect(kinds(sent)).toEqual(['interrupt', 2 * 710]);
-		expect(new Int16Array(sent[1] as ArrayBuffer)[0]).toBe(Math.floor(0.1 * 0x7fff));
+		const samples = new Int16Array(sent()[0] as ArrayBuffer);
+		const loud = samples.filter((v) => v > 0.1 * 0x7fff).length;
+		expect(loud).toBe(1600);
+		expect(samples.length - loud).toBeLessThanOrEqual(200);
+	});
+
+	it('the echo of a reply, however clear, never cuts it nor is sent', async () => {
+		for (const whisper of [false, true]) {
+			const { h, sent } = await overReply({ whisper });
+			h.cb?.onSpeechStart();
+			for (let i = 0; i < 12; i++) hears(h.cb, 500, i % 2 ? ECHO : ECHO / 2, 0.95);
+			h.cb?.onSpeechEnd();
+			expect(types(h.socket as FakeSocket)).not.toContain('interrupt');
+			expect(sent()).toEqual([]);
+		}
+	});
+
+	it('an answer in the speech the echo had opened is sent alone', async () => {
+		vi.useFakeTimers();
+		for (const bargeIn of [true, false]) {
+			const { h, sent } = await overReply({ bargeIn });
+			h.cb?.onSpeechStart();
+			hears(h.cb, 3000, ECHO, 0.9);
+			h.player.playing = false;
+			h.idle(true);
+			h.socket?.frame({ type: 'state', state: 'listening' });
+			hears(h.cb, 300, ECHO, 0.9);
+			vi.advanceTimersByTime(ECHO_TAIL_MS + 1);
+			hears(h.cb, 1600, USER, 0.6);
+			h.cb?.onSpeechEnd();
+			expect(sent()).toHaveLength(1);
+			expect([...new Int16Array(sent()[0] as ArrayBuffer)].every((v) => v > 0.1 * 0x7fff)).toBe(true);
+		}
+		vi.useRealTimers();
+	});
+
+	it('does not take a voice note played by the page for the user', async () => {
+		vi.useFakeTimers();
+		let note = false;
+		const h = harness({ playingElsewhere: () => note, chunker: { maxPartMs: 28_000, minPartMs: 20_000 } });
+		await h.voice.start('sess');
+		h.socket?.open();
+		await h.settle();
+		const sent = () => (h.socket?.sent ?? []).filter((s) => s instanceof ArrayBuffer).map((b) => b.byteLength / 2);
+		h.cb?.onSpeechStart();
+		hears(h.cb, 320, USER, 0.9);
+		note = true;
+		hears(h.cb, 3200, USER, 0.9);
+		expect(sent()).toEqual([320]);
+		note = false;
+		h.cb?.onSpeechEnd();
+		h.cb?.onSpeechStart();
+		hears(h.cb, 320, ECHO, 0.9);
+		h.cb?.onSpeechEnd();
+		expect(sent()).toEqual([320]);
+		expect(types(h.socket as FakeSocket)).not.toContain('interrupt');
+		vi.useRealTimers();
 	});
 
 	it('a muted mic never cuts a reply', async () => {
@@ -1164,7 +1241,7 @@ describe('LiveVoice whisper mode', () => {
 		for (const [whisper, afterReply, ms] of [
 			[true, false, 3000],
 			[false, false, 800],
-			[true, true, 800]
+			[true, true, 0]
 		] as const) {
 			const h = await live({ whisper, bargeIn: false, chunker: long });
 			if (afterReply) {
@@ -1179,7 +1256,7 @@ describe('LiveVoice whisper mode', () => {
 			vi.advanceTimersByTime(ECHO_TAIL_MS + 1);
 			h.cb?.onSpeechStart();
 			h.cb?.onSpeechEnd();
-			expect(audio(h)).toEqual([ms]);
+			expect(audio(h)).toEqual(ms ? [ms] : []);
 		}
 	});
 
