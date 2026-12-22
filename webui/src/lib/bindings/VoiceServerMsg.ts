@@ -8,4 +8,4 @@ export type VoiceServerMsg = { "type": "transcript", text: string, } | { "type":
 /**
  * A message went to the session; `false` when nothing was understood.
  */
-sent: boolean, } | { "type": "listen", part_ms: number | null, min_part_ms: number | null, };
+sent: boolean, } | { "type": "pong", } | { "type": "resumed", utterances: number, } | { "type": "listen", part_ms: number | null, min_part_ms: number | null, };
