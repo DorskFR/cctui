@@ -5,13 +5,14 @@ const SHOTS = process.env.WAITING_SHOTS_DIR;
 const ago = (min: number) => new Date(Date.now() - min * 60_000).toISOString();
 const at = (n: number) => SESSIONS[n].id as string;
 
-const ITEMS = () => [
+const LIST = [
 	{ kind: 'permission', ref_id: 'r1', session_id: at(1), session_label: 'shop', title: 'Bash', detail: 'git push origin main', cut: false, blocking: true, created_at: ago(3) },
 	{ kind: 'question', ref_id: at(2), session_id: at(2), session_label: 'garden', title: 'Which colour should the button have?', cut: false, blocking: true, created_at: ago(9) },
 	{ kind: 'plan', ref_id: at(3), session_id: at(3), session_label: 'trip planner', title: 'Move the store to the new server', cut: true, blocking: true, created_at: ago(40) },
 	{ kind: 'user_action', ref_id: 'a1', session_id: at(4), session_label: 'house', title: 'Plug in the blue key', detail: 'Then press it once.', cut: false, blocking: false, created_at: ago(130) },
 	{ kind: 'context', ref_id: 'c1', title: 'Prefer short answers', detail: 'Answer in at most five lines.', cut: false, blocking: false, created_at: ago(1500) }
 ];
+const ITEMS = () => LIST;
 const NOTICE = {
 	id: 'n1', user_id: 'u1', kind: 'limit_reset', severity: 'info', title: 'Weekly limit reset', body: 'The account is available again.',
 	actions: [], state: 'delivered', repeat_count: 1, created_at: ago(20), updated_at: ago(20)
@@ -113,6 +114,7 @@ for (const [name, size] of [
 				await page.mouse.click(x, y);
 			}
 			expect(sent()).toHaveLength(1);
+			await expect(page).toHaveURL(/\/sessions$/);
 			expect(sent()[0]).toMatchObject({ request_id: 'r1', behavior: 'allow' });
 
 			const before = await page.getByText('rm -rf build').boundingBox();

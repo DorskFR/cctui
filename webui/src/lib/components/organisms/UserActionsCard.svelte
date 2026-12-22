@@ -173,6 +173,22 @@
 		text-align: start;
 		overflow-wrap: anywhere;
 	}
+	/* The kit makes a disclosure header a full touch target with its text in the
+	   middle: the first line and the checkbox share that middle. */
+	@media (pointer: coarse) {
+		.ua-list:not(.ua-resolved) {
+			gap: 0;
+		}
+		.ua-item:not(.ua-resolved-row) {
+			padding-block: 0;
+		}
+		.ua-check {
+			min-height: var(--touch-target);
+		}
+		.ua-title {
+			padding-block: max(0px, calc((var(--touch-target) - 1lh) / 2));
+		}
+	}
 	.ua-detail {
 		padding-top: var(--sp-1);
 		font-size: var(--fs-xs);

@@ -241,6 +241,9 @@ describe('NotificationBell', () => {
 		button('y', 'allow')?.click();
 		await tick();
 		expect(permission).toHaveBeenCalledTimes(1);
+		const stray = new MouseEvent('click', { bubbles: true, cancelable: true });
+		document.querySelector('[data-id*=":y:"] a')?.dispatchEvent(stray);
+		expect(stray.defaultPrevented, 'nor does it open a session').toBe(true);
 		now += 1000;
 		button('y', 'allow')?.click();
 		await vi.waitFor(() => expect(permission).toHaveBeenCalledTimes(2));

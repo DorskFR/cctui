@@ -62,7 +62,8 @@
 		untrack(() => {
 			const next = followRows(rows, items, (id) => answers.get(id) ?? m.waiting_settled());
 			const moved =
-				next.length !== rows.length || next.some((r, n) => !r.state !== !rows[n].state);
+				rows.length > 0 &&
+				(next.length !== rows.length || next.some((r, n) => !r.state !== !rows[n].state));
 			rows = next;
 			if (moved) movedAt = performance.now();
 		});
@@ -75,6 +76,15 @@
 			return;
 		}
 		refresh();
+	}
+
+	/** A press meant for what was there before must neither answer nor open the
+	 *  row that is there now. */
+	function guardPress(e: MouseEvent) {
+		if (!open || tab !== 'waiting' || performance.now() - movedAt >= settleMs) return;
+		if (!(e.target as Element).closest?.('[data-tsu="NotificationItem"]')) return;
+		e.preventDefault();
+		e.stopPropagation();
 	}
 
 	const listed = $derived(new Set(waiting.items.map((i) => i.ref_id)));
@@ -116,7 +126,6 @@
 	}
 
 	async function answer(id: string, action: string) {
-		if (performance.now() - movedAt < settleMs) return;
 		const label = items.find((i) => i.id === id)?.actions?.find((a) => a.id === action)?.label;
 		if (label) answers.set(id, m.waiting_answered({ answer: label }));
 		try {
@@ -222,6 +231,8 @@
 		if (items.find((n) => n.id === id)?.href) open = false;
 	}
 </script>
+
+<svelte:document onclickcapture={guardPress} />
 
 {#snippet footer()}
 	<Switch

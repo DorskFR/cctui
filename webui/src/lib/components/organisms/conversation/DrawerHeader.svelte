@@ -171,6 +171,7 @@
 				<DrawerTitle
 					{session}
 					{compact}
+					collapsed={collapsed && !compact}
 					{renaming}
 					bind:name={newName}
 					onsubmit={doRename}
