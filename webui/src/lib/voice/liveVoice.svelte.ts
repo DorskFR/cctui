@@ -6,7 +6,8 @@ import type { VoiceServerMsg } from '@bindings/VoiceServerMsg';
 import { wsBase } from '#lib/config.ts';
 import type { VoiceSettings } from '#lib/settings.svelte.ts';
 import { CHUNKER_DEFAULTS, type ChunkerOptions, UtteranceChunker } from './chunker';
-import { floatToPcm16, frameLevel } from './pcm';
+import { EchoGuard } from './echoGuard';
+import { floatToPcm16, frameLevel, rms } from './pcm';
 import type { SpeechPlayer } from './player';
 import { ReplyGate } from './replyGate';
 import type { VadFactory, VadHandle } from './vad';
@@ -19,11 +20,20 @@ export const REPLY_GRACE_MS = 4000;
 /** Speech this soon after playback stops may be the speakers' echo tail. */
 export const ECHO_TAIL_MS = 600;
 
+/** How long the end of a reply still rings in the microphone. */
+export const ECHO_DECAY_MS = 400;
+
 /** Over a reply, speech barges in only once this much of it is sustained at
- *  `BARGE_IN_PROB`: the reply's own echo rarely holds that long. */
+ *  `BARGE_IN_PROB` and louder than the reply's own echo. */
 export const BARGE_IN_MS = 600;
 export const BARGE_IN_PROB = 0.8;
 const BARGE_IN_RESET_PROB = 0.3;
+/** Kept from before a barge-in: its first syllable, no more of the reply. */
+const BARGE_IN_LEAD_MS = 200;
+
+/** What makes speech after a reply the user's, as the detector would say had
+ *  the echo not already opened it. */
+const SPEECH_AFTER_REPLY = { positiveSpeechThreshold: 0.3, minSpeechMs: 400 };
 
 export type LiveStatus =
 	| 'off'
@@ -63,6 +73,8 @@ export interface LiveVoiceDeps {
 	player: SpeechPlayer;
 	wakeLock: () => Promise<() => void>;
 	prefs: () => VoiceSettings;
+	/** The page plays something else aloud: a voice note, a message read out. */
+	playingElsewhere?: () => boolean;
 	chunker?: Partial<ChunkerOptions>;
 }
 
@@ -110,7 +122,12 @@ export class LiveVoice {
 	private echo = false;
 	/** Speech over a reply, in samples, that may still turn out to be its echo. */
 	private barging: number | null = null;
-	/** Whispered samples since the reply died away, while speech that began
+	/** Samples since that speech last began, silence included. */
+	private bargeRun = 0;
+	private guard: EchoGuard | null = null;
+	/** A reply was heard, or still rang, in the last frame. */
+	private rang = false;
+	/** Speech samples since the reply died away, while speech that began
 	 *  over it is still open; null until then. */
 	private late: number | null = null;
 	private room: RoomLevel | null = null;
@@ -250,6 +267,7 @@ export class LiveVoice {
 		this.clearEcho();
 		this.endTrail();
 		this.room = null;
+		this.guard = null;
 		this.gate.speechEnd();
 		if (sock.readyState !== 1) return;
 		this.vad?.destroy();
@@ -337,9 +355,9 @@ export class LiveVoice {
 			return;
 		}
 		if (this.overReply()) {
-			if (this.deps.prefs().bargeIn) {
+			if (this.deps.prefs().bargeIn && !this.elsewhere) {
 				this.barging = 0;
-				this.chunker.hold();
+				this.bargeRun = 0;
 			} else this.echo = true;
 			return;
 		}
@@ -350,8 +368,13 @@ export class LiveVoice {
 		return (
 			this.status === 'speaking' ||
 			this.deps.player.playing ||
+			this.elsewhere ||
 			Date.now() - this.quietAt < ECHO_TAIL_MS
 		);
+	}
+
+	private get elsewhere(): boolean {
+		return this.deps.playingElsewhere?.() ?? false;
 	}
 
 	private clearEcho() {
@@ -369,8 +392,10 @@ export class LiveVoice {
 	private onFrame(frame: Float32Array, speechProb: number) {
 		if (this.muted) return;
 		this.level = frameLevel(frame);
-		if (this.whisper) this.hearRoom(frame);
-		if (this.whisperAfterReply(frame, speechProb)) return;
+		this.hearElsewhere();
+		const overEcho = this.overEcho(frame);
+		this.keepFromBefore(frame);
+		if (this.afterReply(frame, speechProb)) return;
 		this.chunker.frame(frame, speechProb);
 		if (this.trail !== null) {
 			this.trail += frame.length;
@@ -378,20 +403,54 @@ export class LiveVoice {
 			if (over || !this.room?.talking) this.endSpeech();
 		}
 		if (this.barging === null) return;
-		if (speechProb >= BARGE_IN_PROB) this.barging += frame.length;
-		else if (speechProb < BARGE_IN_RESET_PROB) this.barging = 0;
+		if (speechProb >= BARGE_IN_PROB) {
+			this.barging = Math.max(0, this.barging + (overEcho ? frame.length : -frame.length));
+		} else if (speechProb < BARGE_IN_RESET_PROB) this.barging = 0;
+		this.bargeRun = this.barging ? this.bargeRun + frame.length : 0;
 		if (this.barging * 1000 < BARGE_IN_MS * this.sampleRate) return;
 		this.barging = null;
 		if (this.status === 'speaking' || this.deps.player.playing) this.interrupt();
 		this.listen();
 	}
 
-	/** The longer pre-roll must not reach back into a reply's echo. */
-	private hearRoom(frame: Float32Array) {
-		this.room ??= new RoomLevel((frame.length * 1000) / this.sampleRate);
-		this.room.frame(this.level);
-		const ignoring = this.echo || this.barging !== null;
-		this.chunker.setPreRollMs(ignoring || this.overReply() ? null : WHISPER_PRE_ROLL_MS);
+	/** Something else starts playing: what was being said is over, and what
+	 *  follows is not the user. */
+	private hearElsewhere() {
+		if (!this.elsewhere) return;
+		this.quietAt = Date.now();
+		if (!this.chunker.active) return;
+		this.endSpeech();
+		this.echo = true;
+	}
+
+	/** Whether the reply's echo cannot account for this frame. */
+	private overEcho(frame: Float32Array): boolean {
+		if (!this.ringing()) {
+			this.guard?.settle();
+			return true;
+		}
+		this.guard ??= new EchoGuard((frame.length * 1000) / this.sampleRate);
+		return this.guard.frame(rms(frame), this.deps.player.level);
+	}
+
+	private ringing(): boolean {
+		return this.deps.player.playing || this.elsewhere || Date.now() - this.quietAt < ECHO_DECAY_MS;
+	}
+
+	/** Audio from before an utterance never reaches back into a reply: over one,
+	 *  only what the user may be saying is kept. */
+	private keepFromBefore(frame: Float32Array) {
+		if (this.whisper) {
+			this.room ??= new RoomLevel((frame.length * 1000) / this.sampleRate);
+			this.room.frame(this.level);
+		}
+		const rang = this.rang;
+		this.rang = this.ringing();
+		if (!this.rang) {
+			if (rang && !this.barging) this.chunker.forget();
+			this.chunker.setPreRollMs(this.whisper ? WHISPER_PRE_ROLL_MS : null);
+		} else if (this.barging === null) this.chunker.setPreRollMs(0);
+		else this.chunker.setPreRollMs((this.bargeRun * 1000) / this.sampleRate + BARGE_IN_LEAD_MS);
 	}
 
 	private endTrail() {
@@ -399,23 +458,21 @@ export class LiveVoice {
 		this.resumed = false;
 	}
 
-	/** The whisper thresholds let a reply's echo hold speech open past its end,
-	 *  and an answer whispered right after belongs to that same speech: once
-	 *  the reply is over, enough of it counts as the user. */
-	private whisperAfterReply(frame: Float32Array, speechProb: number): boolean {
+	/** A reply's echo can hold speech open past its end, and an answer given
+	 *  right after belongs to that same speech: once the reply is over, enough
+	 *  of it counts as the user. */
+	private afterReply(frame: Float32Array, speechProb: number): boolean {
 		const ignoring = this.echo || this.barging !== null;
-		if (!this.whisper || !ignoring || this.overReply()) {
+		if (!ignoring || this.overReply()) {
 			this.late = null;
 			return false;
 		}
-		if (this.late === null) {
-			this.late = 0;
-			this.chunker.cancel();
-		}
+		const speech = this.whisper ? WHISPER_DETECTION : SPEECH_AFTER_REPLY;
+		this.late ??= 0;
 		this.chunker.frame(frame, speechProb);
 		this.chunker.hold();
-		if (speechProb >= WHISPER_DETECTION.positiveSpeechThreshold) this.late += frame.length;
-		if (this.late * 1000 >= WHISPER_DETECTION.minSpeechMs * this.sampleRate) {
+		if (speechProb >= speech.positiveSpeechThreshold) this.late += frame.length;
+		if (this.late * 1000 >= speech.minSpeechMs * this.sampleRate) {
 			this.clearEcho();
 			this.listen();
 		}
@@ -568,6 +625,7 @@ export class LiveVoice {
 		this.clearEcho();
 		this.endTrail();
 		this.room = null;
+		this.guard = null;
 		this.chunker.setLivePartMs(null);
 		this.chunker.setMinPartMs(null);
 		this.endAwait();
