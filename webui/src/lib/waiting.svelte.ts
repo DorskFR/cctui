@@ -6,11 +6,15 @@ import type { WaitingList } from '@bindings/WaitingList';
 import { api } from './api';
 import { path } from '@bindings/routes';
 import { endpoints } from './queries/endpoints';
+import { fontScale } from '#lib/fontscale.svelte.ts';
 import { m } from '#lib/paraglide/messages.js';
 
 const DEBOUNCE_MS = 300;
 /** Context proposals raise no live frame. */
 const POLL_MS = 60_000;
+/** An answer is out this long before a prompt that is still open counts as
+ *  not delivered. */
+const DELIVERY_MS = 6000;
 
 export interface WaitingApi {
 	list(): Promise<WaitingList>;
@@ -26,7 +30,9 @@ export interface WaitingSource {
 	readonly status: string;
 }
 
-export const waitingId = (i: WaitingItem) => `${i.kind}:${i.session_id ?? ''}:${i.ref_id}`;
+/** Names one asking: a prompt raised again under the same request id is another. */
+export const waitingId = (i: WaitingItem) =>
+	`${i.kind}:${i.session_id ?? ''}:${i.ref_id}:${i.created_at}`;
 
 const KIND_LABEL: Record<WaitingKind, () => string> = {
 	permission: m.waiting_kind_permission,
@@ -50,9 +56,12 @@ const KIND_ICON: Record<WaitingKind, IconName> = {
 	link_message: 'link'
 };
 
-/** Fits the row's two lines on the narrowest phone, so nothing hides behind
- *  "Show more" next to an Allow button. */
-const SHOWN_WHOLE = 64;
+/** Fits the row's two lines on the narrowest phone at normal text size, so
+ *  nothing hides behind "Show more" next to a button that approves. */
+const FITS = 64;
+
+const fits = (i: WaitingItem) =>
+	!i.detail?.includes('\n') && asked(i).length * Math.max(1, fontScale.current) <= FITS;
 
 const asked = (i: WaitingItem) =>
 	i.kind === 'permission'
@@ -60,6 +69,8 @@ const asked = (i: WaitingItem) =>
 		: [i.title, i.detail].filter(Boolean).join(' · ');
 
 const allows = (kind: string) => kind.startsWith('allow');
+/** The plain yes and the no are the two buttons; standing choices follow. */
+const rank = (kind: string) => (kind === 'allow_once' ? 0 : kind === 'reject_once' ? 1 : 2);
 
 /** Answers given in the list itself. A text that was cut, or an answer that
  *  needs more than a click, is decided where it can be read whole. */
@@ -67,9 +78,9 @@ export function waitingActions(i: WaitingItem): NotificationAction[] {
 	if (i.cut) return [];
 	switch (i.kind) {
 		case 'permission':
-			if (!i.detail || i.detail.includes('\n') || asked(i).length > SHOWN_WHOLE) return [];
+			if (!i.detail || !fits(i)) return [];
 			if (i.options?.length) {
-				return i.options.map((o) => ({
+				return [...i.options].sort((a, b) => rank(a.kind) - rank(b.kind)).map((o) => ({
 					id: `option:${o.option_id}`,
 					label: o.name || o.kind,
 					variant: o.kind === 'allow_once' ? 'primary' : undefined
@@ -85,6 +96,7 @@ export function waitingActions(i: WaitingItem): NotificationAction[] {
 				{ id: 'dropped', label: m.waiting_drop() }
 			];
 		case 'approval':
+			if (!fits(i)) return [];
 			return [
 				{ id: 'approve', label: m.waiting_approve(), variant: 'primary' },
 				{ id: 'reject', label: m.waiting_reject() }
@@ -96,11 +108,12 @@ export function waitingActions(i: WaitingItem): NotificationAction[] {
 
 export function waitingHref(i: WaitingItem): string {
 	if (i.kind === 'context') return `/context?review=${encodeURIComponent(i.ref_id)}`;
-	if (!i.session_id) return '/cctuiverse';
+	if (!i.session_id) return '/sessions';
 	return `/sessions?${new URLSearchParams({ session: i.session_id })}`;
 }
 
-export function waitingRow(i: WaitingItem): NotificationData {
+/** `state` is set once the item is settled: the row then stays, without buttons. */
+export function waitingRow(i: WaitingItem, state?: string, unread = false): NotificationData {
 	return {
 		id: waitingId(i),
 		title: [KIND_LABEL[i.kind]?.() ?? i.kind, i.session_label].filter(Boolean).join(' · '),
@@ -108,7 +121,9 @@ export function waitingRow(i: WaitingItem): NotificationData {
 		time: i.created_at,
 		icon: KIND_ICON[i.kind] ?? 'help',
 		tone: i.blocking ? 'warn' : 'info',
-		actions: waitingActions(i),
+		unread: unread && !state,
+		state,
+		actions: state ? [] : waitingActions(i),
 		href: waitingHref(i)
 	};
 }
@@ -126,7 +141,11 @@ export class WaitingStore {
 	loading = $state(false);
 	#api: WaitingApi;
 	#timer: ReturnType<typeof setTimeout> | undefined;
+	#recheck: ReturnType<typeof setTimeout> | undefined;
 	#asked = 0;
+	#sent = new Map<string, number>();
+	/** An answer did not reach the agent, and its item is back. */
+	onundelivered: (() => void) | null = null;
 
 	constructor(api: WaitingApi) {
 		this.#api = api;
@@ -141,10 +160,29 @@ export class WaitingStore {
 		this.loading = true;
 		try {
 			const items = itemsOf(await this.#api.list()).sort(newestFirst);
-			if (asked === this.#asked) this.items = items;
+			if (asked === this.#asked) this.items = this.#withoutSent(items);
 		} finally {
 			if (asked === this.#asked) this.loading = false;
 		}
+	}
+
+	#withoutSent(items: WaitingItem[]): WaitingItem[] {
+		const now = Date.now();
+		const open = new Set(items.map(waitingId));
+		let back = false;
+		for (const [id, at] of this.#sent) {
+			if (!open.has(id)) this.#sent.delete(id);
+			else if (now - at >= DELIVERY_MS) {
+				this.#sent.delete(id);
+				back = true;
+			}
+		}
+		if (back) this.onundelivered?.();
+		if (this.#sent.size) {
+			clearTimeout(this.#recheck);
+			this.#recheck = setTimeout(() => this.refreshSoon(), DELIVERY_MS);
+		}
+		return items.filter((i) => !this.#sent.has(waitingId(i)));
 	}
 
 	/** A burst of changes becomes one request. */
@@ -162,6 +200,7 @@ export class WaitingStore {
 			off();
 			clearInterval(poll);
 			clearTimeout(this.#timer);
+			clearTimeout(this.#recheck);
 		};
 	}
 
@@ -169,8 +208,15 @@ export class WaitingStore {
 	 *  it, as nothing was sent. */
 	async answer(id: string, action: string): Promise<boolean> {
 		const item = this.items.find((i) => waitingId(i) === id);
-		if (!item) return true;
-		if (!(await this.#send(item, action))) return false;
+		if (!item || this.#sent.has(id)) return true;
+		this.#sent.set(id, Date.now());
+		let sent = false;
+		try {
+			sent = await this.#send(item, action);
+		} finally {
+			if (!sent) this.#sent.delete(id);
+		}
+		if (!sent) return false;
 		this.items = this.items.filter((i) => waitingId(i) !== id);
 		this.refreshSoon();
 		return true;
@@ -193,6 +239,29 @@ export class WaitingStore {
 		}
 		return false;
 	}
+}
+
+export interface SeenRow {
+	item: WaitingItem;
+	/** Set once the item left the list. */
+	state?: string;
+}
+
+/** The open panel's rows. Nothing moves up into the place of a row that was
+ *  answered, and what arrives goes to the end. */
+export function followRows(
+	seen: SeenRow[],
+	items: WaitingItem[],
+	stateOf: (id: string) => string
+): SeenRow[] {
+	const open = new Map(items.map((i) => [waitingId(i), i]));
+	const rows = seen.map((r) => {
+		const id = waitingId(r.item);
+		const now = open.get(id);
+		open.delete(id);
+		return now ? { item: now } : { item: r.item, state: r.state ?? stateOf(id) };
+	});
+	return [...rows, ...[...open.values()].map((item) => ({ item }))];
 }
 
 let socket: WaitingSource | null = null;

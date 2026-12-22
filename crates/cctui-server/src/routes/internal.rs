@@ -19,7 +19,6 @@ use axum::extract::{FromRequestParts, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use chrono::Utc;
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -333,9 +332,9 @@ async fn serve_forwarded(
 /// stores and published these events); applying the same mutations here makes
 /// both pods' stores converge — raise AND resolve — so a client (re)subscribing
 /// on either pod gets the live prompt replayed.
-async fn apply_server_event(state: &AppState, event: &cctui_proto::ws::ServerEvent) {
+pub async fn apply_server_event(state: &AppState, event: &cctui_proto::ws::ServerEvent) {
     use cctui_proto::ws::ServerEvent;
-    state.permission_store.write().await.apply(event, Utc::now());
+    cctui_server_sessions::open_prompts::mirror(state, event).await;
     match event {
         ServerEvent::GuardStepState { session_id, state: step } => {
             cctui_server_sessions::guard_step::record(session_id.clone(), step.clone());

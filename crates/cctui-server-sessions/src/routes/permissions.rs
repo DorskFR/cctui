@@ -121,6 +121,23 @@ impl PermissionStore {
         self.decisions.insert(key, Utc::now());
     }
 
+    /// The request was answered here within the last [`SETTLE_SECS`].
+    #[must_use]
+    pub fn is_settled(&self, session_id: &str, request_id: &str) -> bool {
+        self.decisions.contains_key(&(session_id.to_owned(), request_id.to_owned()))
+    }
+
+    #[must_use]
+    pub fn find(&self, session_id: &str, request_id: &str) -> Option<PendingPermission> {
+        self.pending.get(&(session_id.to_owned(), request_id.to_owned())).cloned()
+    }
+
+    /// Put back a request whose answer did not reach the agent.
+    pub fn restore(&mut self, request: PendingPermission) {
+        self.decisions.remove(&(request.session_id.clone(), request.request_id.clone()));
+        self.insert_request(request);
+    }
+
     /// The request is pending for another session and not for this one.
     #[must_use]
     pub fn is_foreign(&self, session_id: &str, request_id: &str) -> bool {

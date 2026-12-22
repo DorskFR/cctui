@@ -66,6 +66,7 @@ afterEach(async () => {
 	document.body.replaceChildren();
 	vi.clearAllMocks();
 	vi.unstubAllGlobals();
+	vi.restoreAllMocks();
 });
 
 const due = (id: string, over: Partial<WaitingItem> = {}): WaitingItem => ({
@@ -97,7 +98,8 @@ function setup(
 	api: Partial<NotificationApi>,
 	extra: Notice[] = [],
 	redispatch: (record: string) => Promise<unknown> = vi.fn(async () => ({})),
-	waiting: WaitingStore = waitingFor([])
+	waiting: WaitingStore = waitingFor([]),
+	settleMs = 0
 ) {
 	const store: NotificationStore = new NotificationStore({
 		list: vi.fn(async (): Promise<NotificationList> => ({
@@ -115,7 +117,7 @@ function setup(
 	store.upsert(notice('b', { state: 'read' }));
 	for (const n of extra) store.upsert(n);
 	store.setUnread(1);
-	comp = mount(NotificationBell, { target: document.body, props: { store, redispatch, waiting } });
+	comp = mount(NotificationBell, { target: document.body, props: { store, redispatch, waiting, settleMs } });
 	flushSync();
 	return store;
 }
@@ -199,6 +201,71 @@ describe('NotificationBell', () => {
 		await vi.waitFor(() => expect(waiting.count).toBe(0));
 		expect(tickAction).toHaveBeenCalledWith('s-1', 'x', 'done');
 		expect(toasts.error).not.toHaveBeenCalled();
+	});
+
+	const button = (row: string, action: string) =>
+		document.querySelector(`[data-id*=":${row}:"] [data-action="${action}"]`) as HTMLElement | null;
+	const order = () =>
+		[...document.querySelectorAll<HTMLElement>('[data-id]')].map((e) => e.dataset.id?.split(':')[2]);
+
+	it('keeps every row in its place while the panel is open', async () => {
+		const waiting = waitingFor([due('x'), due('y')]);
+		setup({}, [], undefined, waiting);
+		await openPanel();
+		button('x', 'done')?.click();
+		await vi.waitFor(() => expect(waiting.count).toBe(1));
+		flushSync();
+		expect(order()).toEqual(['x', 'y']);
+		expect(button('x', 'done'), 'an answered row has no buttons').toBeNull();
+		expect(document.body.textContent).toContain(m.waiting_answered({ answer: m.waiting_done() }));
+		waiting.items = [due('new'), ...waiting.items];
+		flushSync();
+		expect(order()).toEqual(['x', 'y', 'new']);
+		expect(selectedTab()).toContain(m.waiting_tab());
+	});
+
+	it('one double press answers one row, and a press aimed before rows moved answers none', async () => {
+		const permission = vi.fn(() => true);
+		const waiting = waitingFor([due('x', { kind: 'permission' }), due('y', { kind: 'permission' })], {
+			permission
+		});
+		let now = 10_000;
+		vi.spyOn(performance, 'now').mockImplementation(() => now);
+		setup({}, [], undefined, waiting, 600);
+		await openPanel();
+		now += 1000;
+		button('x', 'allow')?.click();
+		await vi.waitFor(() => expect(waiting.count).toBe(1));
+		flushSync();
+		now += 250;
+		button('y', 'allow')?.click();
+		await tick();
+		expect(permission).toHaveBeenCalledTimes(1);
+		now += 1000;
+		button('y', 'allow')?.click();
+		await vi.waitFor(() => expect(permission).toHaveBeenCalledTimes(2));
+	});
+
+	it('stays on News when a prompt arrives, and on Waiting when the last one is answered', async () => {
+		const waiting = waitingFor([]);
+		setup({}, [], undefined, waiting);
+		await openPanel();
+		waiting.items = [due('x')];
+		flushSync();
+		expect(selectedTab()).toContain(m.waiting_tab_news());
+		tabNamed(m.waiting_tab()).click();
+		flushSync();
+		button('x', 'done')?.click();
+		await vi.waitFor(() => expect(waiting.count).toBe(0));
+		flushSync();
+		expect(selectedTab()).toContain(m.waiting_tab());
+	});
+
+	it('marks the notice of a waiting item as read once it was seen', async () => {
+		const asked = notice('n', { subject_kind: 'user_action', subject_id: 'x', title: 'Plug x' });
+		setup({}, [asked], undefined, waitingFor([due('x')]));
+		await openPanel();
+		expect(document.querySelector('[data-id*=":x:"]')?.hasAttribute('data-unread')).toBe(true);
 	});
 
 	it('says so when an answer could not be sent', async () => {

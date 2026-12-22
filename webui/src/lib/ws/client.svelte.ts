@@ -63,6 +63,7 @@ const WAITING_FRAMES = new Set<ServerEvent['type']>([
 	'user_actions',
 	'notification',
 	'session_ended',
+	'session_registered',
 	'cctuiverse_changed'
 ]);
 
@@ -207,7 +208,8 @@ export class WsClient {
 			return;
 		}
 		if (msg.type === 'prompts_replayed') this.catchUp.attached(msg.session_id);
-		if (WAITING_FRAMES.has(msg.type)) for (const cb of this.waitingCbs) cb();
+		if (WAITING_FRAMES.has(msg.type) || (msg.type === 'event' && LIST_EVENT_KINDS.has(msg.event.kind)))
+			for (const cb of this.waitingCbs) cb();
 		if (this.prompts.handleFrame(msg)) return;
 		switch (msg.type) {
 			case 'stream': {

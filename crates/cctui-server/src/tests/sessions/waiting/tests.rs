@@ -2,7 +2,7 @@ use axum::extract::State;
 use axum::{Extension, Json};
 use cctui_proto::api::waiting::{WaitingItem, WaitingKind};
 use cctui_proto::ws::ServerEvent;
-use cctui_server_kernel::auth::AuthContext;
+use cctui_server_kernel::auth::{AuthContext, Scope};
 use cctui_server_sessions::open_prompts::{raise, settle, sweep};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -70,17 +70,38 @@ fn answered(session: &str, request: &str) -> ServerEvent {
     ServerEvent::PermissionResolved { session_id: session.into(), request_id: request.into() }
 }
 
-async fn waiting(state: &AppState, user: Uuid) -> Vec<WaitingItem> {
-    let ctx = AuthContext {
+fn ctx(user: Uuid) -> AuthContext {
+    AuthContext {
         user_id: user,
         key_id: Uuid::new_v4(),
         machine_id: None,
-        scopes: std::collections::BTreeSet::new(),
+        scopes: [Scope::Read, Scope::Spawn].into(),
         expires_at: None,
-    };
+    }
+}
+
+async fn waiting(state: &AppState, user: Uuid) -> Vec<WaitingItem> {
+    let ctx = ctx(user);
     let Json(list) =
         cctui_server_sessions::waiting::list(State(state.clone()), Extension(ctx)).await.unwrap();
     list.items
+}
+
+async fn set(pool: &PgPool, session: &str, change: &str) {
+    sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE sessions SET {change} WHERE id = $1")))
+        .bind(session)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+fn question(session: &str) -> ServerEvent {
+    ServerEvent::AskQuestion {
+        session_id: session.into(),
+        question: "Which colour?".into(),
+        questions: None,
+        preamble: None,
+    }
 }
 
 async fn age(pool: &PgPool, session: &str, by: &str) {
@@ -236,4 +257,102 @@ async fn a_restarted_daemon_replaces_the_prompt_it_raises_again() {
     raise(&state, permission(&s, "call-2")).await;
     assert_eq!(held(&state, &s).await, ["ab#perm1", "call-1", "call-2"]);
     assert_eq!(waiting(&state, me).await.len(), 3);
+}
+
+#[tokio::test]
+async fn a_prompt_comes_back_with_a_daemon_that_was_away() {
+    let Some(pool) = test_pool("a_prompt_comes_back_with_a_daemon_that_was_away").await else {
+        return;
+    };
+    let state = AppState::for_test(pool.clone());
+    let me = user(&pool).await;
+    let s = session(&pool, me).await;
+    raise(&state, permission(&s, "ab#perm1")).await;
+    raise(&state, question(&s)).await;
+    set(&pool, &s, "status = 'ended', end_reason = 'daemon_lost'").await;
+    sweep(&state).await;
+    assert!(waiting(&state, me).await.is_empty(), "nobody can answer meanwhile");
+    set(&pool, &s, "status = 'active', end_reason = NULL").await;
+    sweep(&state).await;
+    assert_eq!(waiting(&state, me).await.len(), 2);
+
+    set(&pool, &s, "status = 'ended', end_reason = 'completed'").await;
+    sweep(&state).await;
+    set(&pool, &s, "status = 'active', end_reason = NULL").await;
+    assert!(waiting(&state, me).await.is_empty(), "a finished session asks nothing");
+}
+
+#[tokio::test]
+async fn a_question_the_agent_went_past_is_closed() {
+    let Some(pool) = test_pool("a_question_the_agent_went_past_is_closed").await else { return };
+    let state = AppState::for_test(pool.clone());
+    let me = user(&pool).await;
+    let (went_on, asking) = (session(&pool, me).await, session(&pool, me).await);
+    for s in [&went_on, &asking] {
+        raise(&state, question(s)).await;
+        age(&pool, s, "10 minutes").await;
+    }
+    set(&pool, &went_on, "tempo = 'active'").await;
+    for s in [&went_on, &asking] {
+        sqlx::query(
+            "INSERT INTO stream_events (session_id, event_type, payload) \
+             VALUES ($1, 'message', jsonb_build_object('role', 'assistant', 'content', 'On it', \
+                     'ts', extract(epoch FROM now()) * 1000))",
+        )
+        .bind(s)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sweep(&state).await;
+    let left: Vec<_> = waiting(&state, me).await.into_iter().filter_map(|i| i.session_id).collect();
+    assert_eq!(left, [asking]);
+}
+
+#[tokio::test]
+async fn an_answer_that_reached_nobody_leaves_the_prompt_open() {
+    let Some(pool) = test_pool("an_answer_that_reached_nobody_leaves_the_prompt_open").await else {
+        return;
+    };
+    let state = AppState::for_test(pool.clone());
+    let me = user(&pool).await;
+    let s = session(&pool, me).await;
+    set(&pool, &s, "adapter_id = 'claude-code'").await;
+    raise(&state, permission(&s, "ab#perm1")).await;
+    let mut events = state.bus.subscribe_server();
+    cctui_server_sessions::ws::on_permission_response(
+        &state,
+        &ctx(me),
+        cctui_proto::ws::TuiCommand::PermissionResponse {
+            session_id: s.clone(),
+            request_id: "ab#perm1".into(),
+            behavior: "allow".into(),
+            option_id: None,
+        },
+    )
+    .await;
+    assert_eq!(held(&state, &s).await, ["ab#perm1"]);
+    assert_eq!(waiting(&state, me).await.len(), 1);
+    assert!(
+        matches!(&*events.try_recv().unwrap().event, ServerEvent::PermissionRequest { .. }),
+        "clients that hid the prompt show it again"
+    );
+}
+
+#[tokio::test]
+async fn a_server_that_does_not_know_the_table_is_followed() {
+    let Some(pool) = test_pool("a_server_that_does_not_know_the_table_is_followed").await else {
+        return;
+    };
+    let state = AppState::for_test(pool.clone());
+    let me = user(&pool).await;
+    let s = session(&pool, me).await;
+    let relayed = crate::routes::internal::apply_server_event;
+    relayed(&state, &permission(&s, "ab#perm1")).await;
+    assert_eq!(waiting(&state, me).await.len(), 1);
+    relayed(&state, &answered(&s, "ab#perm1")).await;
+    assert!(waiting(&state, me).await.is_empty());
+    relayed(&state, &permission(&s, "ab#perm1")).await;
+    sweep(&state).await;
+    assert!(waiting(&state, me).await.is_empty(), "a late relay does not bring it back");
 }

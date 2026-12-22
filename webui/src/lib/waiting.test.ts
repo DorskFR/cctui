@@ -46,6 +46,19 @@ describe('what a row offers', () => {
 		expect(ids(item({ kind: 'approval' }))).toEqual(['approve', 'reject']);
 	});
 
+	it('never approves a text that is partly hidden', () => {
+		expect(ids(item({ kind: 'approval', detail: 'a '.repeat(60) }))).toEqual([]);
+	});
+
+	it('puts the plain yes and the no first', () => {
+		const options = ['allow_always', 'allow_once', 'reject_always', 'reject_once'].map((kind) => ({
+			option_id: kind,
+			name: kind,
+			kind
+		}));
+		expect(ids(item({ options })).slice(0, 2)).toEqual(['option:allow_once', 'option:reject_once']);
+	});
+
 	it('never offers to allow what it does not show whole', () => {
 		expect(ids(item({ cut: true }))).toEqual([]);
 		expect(ids(item({ detail: undefined }))).toEqual([]);
@@ -58,7 +71,7 @@ describe('what a row offers', () => {
 			expect(ids(item({ kind }))).toEqual([]);
 		expect(waitingHref(item({ kind: 'plan' }))).toBe('/sessions?session=s1');
 		expect(waitingHref(item({ kind: 'context', ref_id: 'c1' }))).toBe('/context?review=c1');
-		expect(waitingHref(item({ kind: 'link_message', session_id: undefined }))).toBe('/cctuiverse');
+		expect(waitingHref(item({ kind: 'link_message', session_id: undefined }))).toBe('/sessions');
 	});
 
 	it('names the kind, the session and what is asked', () => {
@@ -109,6 +122,32 @@ describe('answering', () => {
 			failing.store.answer(waitingId(item({ kind: 'approval' })), 'approve')
 		).rejects.toThrow('offline');
 		expect(failing.store.count).toBe(1);
+	});
+});
+
+describe('an answer that did not arrive', () => {
+	it('brings the item back and says so, but not while the answer is on its way', async () => {
+		const { store } = setup([item()]);
+		const undelivered = vi.fn();
+		store.onundelivered = undelivered;
+		await store.load();
+		await store.answer(waitingId(item()), 'allow');
+		await vi.advanceTimersByTimeAsync(400);
+		expect(store.count, 'still on its way').toBe(0);
+		expect(undelivered).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(7000);
+		expect(store.count).toBe(1);
+		expect(undelivered).toHaveBeenCalledTimes(1);
+	});
+
+	it('takes a prompt raised again under the same id for a new one', async () => {
+		const items = [item()];
+		const { store } = setup(items);
+		await store.load();
+		await store.answer(waitingId(item()), 'allow');
+		items[0] = item({ created_at: '2026-12-23T02:00:00Z', detail: 'rm -rf build' });
+		await store.load();
+		expect(store.items.map((i) => i.detail)).toEqual(['rm -rf build']);
 	});
 });
 

@@ -39,6 +39,8 @@ async function open(page: Page, items: object[]) {
 	return { sent, ticks, push: (f: object) => push(f), set: (next: object[]) => (list = next) };
 }
 
+/** Longer than presses are ignored after rows moved. */
+const SETTLED = 800;
 const bell = (page: Page) => page.getByRole('button', { name: /^Notifications/ });
 const shot = async (page: Page, name: string) => {
 	if (SHOTS) await page.screenshot({ path: `${SHOTS}/${name}.png`, animations: 'disabled' });
@@ -58,7 +60,7 @@ for (const [name, size] of [
 			await bell(page).click();
 			await expect(page.getByRole('tab', { name: /Waiting/ })).toHaveAttribute('aria-selected', 'true');
 			await expect(page.getByText('Which colour should the button have?')).toBeVisible();
-			await page.waitForTimeout(400);
+			await page.waitForTimeout(SETTLED);
 			await shot(page, `${name}-waiting`);
 			const width = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
 			expect(width).toBeLessThanOrEqual(0);
@@ -69,6 +71,9 @@ for (const [name, size] of [
 			expect(app.sent).toContainEqual(
 				expect.objectContaining({ type: 'permission_response', session_id: at(1), request_id: 'r1', behavior: 'allow' })
 			);
+			await expect(page.getByText('Answered: Allow')).toBeVisible();
+			await shot(page, `${name}-answered`);
+			await page.waitForTimeout(SETTLED);
 			await page.getByRole('button', { name: 'Done', exact: true }).click();
 			await expect.poll(() => app.ticks.length).toBe(1);
 
@@ -88,6 +93,36 @@ for (const [name, size] of [
 			await bell(page).click();
 			await page.getByText('Permission · shop').click();
 			await expect(page).toHaveURL(new RegExp(`session=${at(1)}`));
+		});
+
+		test('one double click approves one command, and a new one never lands under it', async ({ page }) => {
+			const second = { ...ITEMS()[0], ref_id: 'r2', session_id: at(5), session_label: 'attic', detail: 'rm -rf build', created_at: ago(4) };
+			const app = await open(page, [ITEMS()[0], second]);
+			await bell(page).click();
+			const allow = page.getByRole('button', { name: 'Allow', exact: true });
+			await expect(allow).toHaveCount(2);
+			await page.waitForTimeout(SETTLED);
+			const sent = () => app.sent.filter((f) => f.type === 'permission_response');
+			const box = (await allow.first().boundingBox())!;
+			const x = box.x + box.width / 2;
+			const y = box.y + box.height / 2;
+			app.set([second]);
+			await page.mouse.click(x, y);
+			for (const pause of [60, 120, 150]) {
+				await page.waitForTimeout(pause);
+				await page.mouse.click(x, y);
+			}
+			expect(sent()).toHaveLength(1);
+			expect(sent()[0]).toMatchObject({ request_id: 'r1', behavior: 'allow' });
+
+			const before = await page.getByText('rm -rf build').boundingBox();
+			app.set([{ ...second, ref_id: 'r3', session_label: 'cellar', detail: 'rm -rf /data', created_at: ago(0) }, second]);
+			app.push({ type: 'permission_request', session_id: at(6), request_id: 'r3', tool_name: 'Bash', description: 'Bash', input_preview: '{}' });
+			await expect(page.getByText('rm -rf /data')).toBeVisible();
+			const after = await page.getByText('rm -rf build').boundingBox();
+			if (name === 'desktop') expect(after!.y).toBeCloseTo(before!.y, 0);
+			const rows = await page.locator('[data-tsu="NotificationItem"]').allInnerTexts();
+			expect(rows.at(-1)).toContain('rm -rf /data');
 		});
 
 		test('an empty list says so', async ({ page }) => {

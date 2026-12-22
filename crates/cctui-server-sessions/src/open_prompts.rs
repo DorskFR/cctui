@@ -41,7 +41,8 @@ async fn save(pool: &PgPool, event: &ServerEvent) -> sqlx::Result<()> {
         "INSERT INTO open_prompts (session_id, kind, request_id, event) \
          SELECT $1, $2, $3, $4 WHERE EXISTS (SELECT 1 FROM sessions WHERE id = $1) \
          ON CONFLICT (session_id, kind, request_id) \
-         DO UPDATE SET event = EXCLUDED.event, raised_at = now()",
+         DO UPDATE SET event = EXCLUDED.event, raised_at = now() \
+         WHERE open_prompts.event IS DISTINCT FROM EXCLUDED.event",
     )
     .bind(session)
     .bind(kind)
@@ -99,6 +100,34 @@ pub async fn settle<S: SessionsContext>(state: &S, event: ServerEvent) {
     state.bus().publish_server(event);
 }
 
+/// Take over a prompt event from another pod. It is written here as well: a pod
+/// of the previous release tells its peers but does not know the table.
+pub async fn mirror<S: SessionsContext>(state: &S, event: &ServerEvent) {
+    let Some((session, _, request)) = key(event) else { return };
+    let raised = matches!(
+        event,
+        ServerEvent::PermissionRequest { .. }
+            | ServerEvent::AskQuestion { .. }
+            | ServerEvent::PlanRequest { .. }
+    );
+    let settled_here = {
+        let mut store = state.permission_store().write().await;
+        let settled = raised && store.is_settled(session, request);
+        if !settled {
+            store.apply(event, Utc::now());
+        }
+        settled
+    };
+    let written = match (raised, settled_here) {
+        (true, true) => Ok(()),
+        (true, false) => save(state.pool(), event).await,
+        (false, _) => delete(state.pool(), event).await,
+    };
+    if let Err(e) = written {
+        tracing::error!("relayed prompt not stored: {e}");
+    }
+}
+
 fn resolution(session_id: String, kind: &str, request_id: String) -> ServerEvent {
     match kind {
         "question" => ServerEvent::AskResolved { session_id },
@@ -107,17 +136,28 @@ fn resolution(session_id: String, kind: &str, request_id: String) -> ServerEvent
     }
 }
 
-/// Prompts nobody can answer any more: the session is over, or its worker went
-/// on without the daemon seeing the prompt close.
+/// Prompts nobody can answer any more: the session is over, or its agent went
+/// on without the daemon seeing the prompt close. A session whose daemon is
+/// away is still blocked when it returns, and its prompt is not raised again.
 async fn dead(pool: &PgPool) -> sqlx::Result<Vec<(String, String, String)>> {
     sqlx::query_as(
         "SELECT p.session_id, p.kind, p.request_id \
          FROM open_prompts p JOIN sessions s ON s.id = p.session_id \
-         WHERE s.status IN ('archived', 'ended', 'failed') \
+         WHERE s.status = 'archived' \
+            OR (s.status IN ('ended', 'failed') \
+                AND COALESCE(s.end_reason, '') NOT IN ('daemon_lost', 'machine_offline')) \
             OR p.raised_at < now() - make_interval(days => $1) \
             OR (p.request_id LIKE '%#perm%' AND p.event ->> 'tool_name' <> $2 \
                 AND s.tempo IS DISTINCT FROM 'blocked' \
-                AND p.raised_at < now() - interval '1 minute')",
+                AND p.raised_at < now() - interval '1 minute') \
+            OR (p.request_id NOT LIKE '%#perm%' \
+                AND s.tempo IS DISTINCT FROM 'blocked' \
+                AND p.raised_at < now() - interval '1 minute' \
+                AND EXISTS (SELECT 1 FROM stream_events e \
+                             WHERE e.session_id = p.session_id AND e.event_type = 'message' \
+                               AND e.created_at > p.raised_at \
+                               AND COALESCE(to_timestamp((e.payload ->> 'ts')::float8 / 1000), \
+                                            e.created_at) > p.raised_at + interval '30 seconds'))",
     )
     .bind(KEEP_DAYS)
     .bind(WORKSPACE_TRUST_TOOL)
