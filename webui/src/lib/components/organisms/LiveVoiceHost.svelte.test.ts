@@ -77,6 +77,34 @@ describe('LiveVoiceHost', () => {
 		expect(bubble()).toBeNull();
 	});
 
+	it('puts the mute in the header of the sheet on top, and takes it away with voice or the sheet', async () => {
+		const sheet = (kind: string, head: string) => {
+			const d = document.createElement('dialog');
+			d.dataset.tsu = kind;
+			d.innerHTML = `<div class="${head}"><span>Title</span><button>Close</button></div>`;
+			d.setAttribute('open', '');
+			document.body.append(d);
+			return d;
+		};
+		const mute = (d: Element) => d.querySelector('[data-journey="voice-modal-mute"]');
+		const settled = async () => {
+			await new Promise((r) => setTimeout(r));
+			flushSync();
+		};
+		const below = sheet('Drawer', 'nc-head');
+		await settled();
+		expect(mute(below)?.nextElementSibling?.textContent).toBe('Close');
+		const top = sheet('Modal', 'sheet-head');
+		await settled();
+		expect([!!mute(below), !!mute(top)]).toEqual([false, true]);
+		top.removeAttribute('open');
+		await settled();
+		expect([!!mute(below), !!mute(top)]).toEqual([true, false]);
+		liveSession.end();
+		await settled();
+		expect(document.querySelector('[data-journey="voice-modal-mute"]')).toBeNull();
+	});
+
 	it('ends voice on sign-out', () => {
 		signOut.run();
 		expect(liveSession.active).toBe(false);

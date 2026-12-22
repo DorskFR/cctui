@@ -11,6 +11,7 @@
 	import { voiceCaps } from '#lib/voice/capabilities.ts';
 	import { LIVE_COMMAND_EVENT, liveSession } from '#lib/voice/liveSession.svelte.ts';
 	import LiveVoiceBubble from './LiveVoiceBubble.svelte';
+	import LiveVoiceModalMute from './LiveVoiceModalMute.svelte';
 
 	let {
 		signedIn,
@@ -69,6 +70,11 @@
 	);
 </script>
 
+{#if liveSession.active}
+	{#key locale.current}
+		<LiveVoiceModalMute {voice} />
+	{/key}
+{/if}
 {#if away}
 	{#key locale.current}
 		<LiveVoiceBubble session={liveSession} {dockRight} />

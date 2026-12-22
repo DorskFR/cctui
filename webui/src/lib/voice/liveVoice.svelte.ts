@@ -60,6 +60,18 @@ export const DELIVERY_WAIT_MS = 5_000;
 export const RETRY_MS: readonly number[] = [300, 1000, 2000, 4000, 8000, 15_000];
 /** An attempt that neither opens nor fails is given up after this long. */
 export const ATTEMPT_MS = 10_000;
+/** The server is asked for a sign of life after this long without a frame. */
+const QUIET_MS = 4000;
+/** Without one this long after asking, the connection is dead though it looks
+ *  open: a phone that lost its network never closes it. */
+const PONG_MS = 6000;
+/** The same when there is reason for doubt: the network or the page is back. */
+const DOUBT_MS = 3000;
+const PING_GAP_MS = 1000;
+const CHECK_MS = 1000;
+/** The slowest upload to wait for: a ping queues behind the audio. */
+const UPLOAD_BYTES_PER_MS = 64;
+
 /** Live voice ends once the connection has been gone this long. */
 export const GIVE_UP_MS = 10 * 60_000;
 /** Speech kept while there is no connection: five minutes of it. */
@@ -81,6 +93,14 @@ interface Utterance {
 	over: boolean;
 }
 
+interface Ping {
+	/** When the wait for a sign of life started. */
+	at: number;
+	waitMs: number;
+	/** Audio bytes sent before it. */
+	sent: number;
+}
+
 interface Retry {
 	since: number;
 	tries: number;
@@ -93,6 +113,7 @@ const TALKING: ReadonlySet<LiveStatus> = new Set(['listening', 'thinking', 'spea
 export interface SocketLike {
 	binaryType: BinaryType;
 	readyState: number;
+	readonly bufferedAmount?: number;
 	onopen: ((ev: Event) => void) | null;
 	onclose: ((ev: CloseEvent) => void) | null;
 	onerror: ((ev: Event) => void) | null;
@@ -127,6 +148,11 @@ function parse(data: unknown): VoiceServerMsg | null {
 	}
 }
 
+/** `randomUUID` exists only on a secure origin. */
+function conversationId(): string {
+	return crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
 export class LiveVoice {
 	status = $state<LiveStatus>('off');
 	level = $state(0);
@@ -148,6 +174,22 @@ export class LiveVoice {
 	private undelivered: Utterance[] = [];
 	/** Utterances this connection has already delivered. */
 	private delivered = 0;
+	/** Names this conversation to the server across its connections. */
+	private conversation = '';
+	/** Utterances of the conversation that are not to be said again. */
+	private dealt = 0;
+	/** The server answers pings and hands over between connections. */
+	private answers = false;
+	/** Reconnected, and the server has yet to say what it had dealt with. */
+	private resuming = false;
+	private heardAt = 0;
+	private ping: Ping | null = null;
+	private pingedAt = 0;
+	/** Audio bytes sent on this connection, and those known to have arrived. */
+	private sentBytes = 0;
+	private ackedBytes = 0;
+	private buffered = 0;
+	private clock: ReturnType<typeof setInterval> | null = null;
 	/** Something else has the microphone, or plays aloud: nothing is heard. */
 	paused = $state(false);
 	/** Bumped each time the microphone is opened: callbacks of an older one are stale. */
@@ -218,6 +260,9 @@ export class LiveVoice {
 		if (this.socket) return;
 		this.sessionId = sessionId;
 		this.opened = false;
+		this.conversation = conversationId();
+		this.dealt = 0;
+		this.answers = false;
 		this.error = null;
 		this.transcript = '';
 		this.server = 'connecting';
@@ -231,6 +276,7 @@ export class LiveVoice {
 		void this.deps.player.unlock();
 		const run = ++this.run;
 		this.open();
+		this.clock = setInterval(() => this.reconnect(), CHECK_MS);
 		const release = await this.deps.wakeLock();
 		if (this.run === run) this.releaseWakeLock = release;
 		else release();
@@ -241,17 +287,28 @@ export class LiveVoice {
 		sock.binaryType = 'arraybuffer';
 		this.socket = sock;
 		this.attemptAt = Date.now();
+		this.resuming = false;
+		this.ping = null;
+		this.pingedAt = 0;
+		this.sentBytes = 0;
+		this.ackedBytes = 0;
+		this.buffered = 0;
 		sock.onopen = () => {
 			if (this.socket !== sock) return;
+			this.heardAt = Date.now();
 			this.sendMode();
-			if (this.opened) this.reopened(sock);
+			this.send({ type: 'resume', conversation: this.conversation, utterances: this.dealt });
+			if (this.opened && this.answers) this.resuming = true;
+			else if (this.opened) this.reopened(sock);
 			else {
 				this.opened = true;
 				void this.startMic();
 			}
 		};
 		sock.onmessage = (ev) => {
-			if (this.socket === sock) this.onMessage(ev.data);
+			if (this.socket !== sock) return;
+			this.heardAt = Date.now();
+			this.onMessage(ev.data);
 		};
 		sock.onerror = () => {
 			if (this.socket === sock && !this.opened) this.fail('voice socket error');
@@ -266,6 +323,7 @@ export class LiveVoice {
 	/** The connection dropped: the microphone, and a reply already received, go
 	 *  on while it is brought back. */
 	private lost() {
+		this.resuming = false;
 		const since = this.retry?.since ?? Date.now();
 		if (Date.now() - since >= GIVE_UP_MS) return this.fail(m.voice_live_lost());
 		const tries = this.retry?.tries ?? 0;
@@ -277,26 +335,69 @@ export class LiveVoice {
 		this.setServer('reconnecting');
 	}
 
-	/** Tries a lost connection again, at once when `now`: the browser throttles
-	 *  timers with the screen off, so the caller's own events drive it too. */
+	/** Tries a lost connection again, and checks one that looks open. `now` is
+	 *  for a network or page that came back. The browser throttles timers with
+	 *  the screen off, so the caller's own events drive it too. */
 	reconnect(now = false) {
-		if (!this.retry) return;
-		if (this.socket?.readyState === 0) {
-			if (Date.now() - this.attemptAt < ATTEMPT_MS) return;
-			this.drop(this.socket);
-			this.lost();
+		if (!this.retry) return this.check(now);
+		const sock = this.socket;
+		if (sock && (sock.readyState === 0 || this.resuming)) {
+			if (Date.now() - this.attemptAt < (now ? DOUBT_MS : ATTEMPT_MS)) return;
+			this.drop(sock);
+			if (now) this.open();
+			else this.lost();
 			return;
 		}
 		if (now || Date.now() >= this.retry.at) this.open();
 	}
 
+	/** Any frame, or audio leaving the browser, is a sign of life. */
+	private check(doubt: boolean) {
+		const sock = this.socket;
+		if (!sock || sock.readyState !== 1 || !this.answers) return;
+		const now = Date.now();
+		const buffered = sock.bufferedAmount ?? 0;
+		const alive = buffered < this.buffered ? now : this.heardAt;
+		this.buffered = buffered;
+		const unheard = this.sentBytes - this.ackedBytes;
+		if (this.ping) {
+			this.ping.at = Math.max(this.ping.at, alive);
+			const late = now - this.ping.at - this.ping.waitMs - unheard / UPLOAD_BYTES_PER_MS;
+			if (late >= 0 && !doubt) {
+				this.drop(sock);
+				this.lost();
+				return;
+			}
+			if (late < 0) {
+				if (doubt) this.ping.waitMs = Math.min(this.ping.waitMs, now - this.ping.at + DOUBT_MS);
+				return;
+			}
+		} else if (!doubt && (now - this.pingedAt < PING_GAP_MS || (!unheard && now - alive < QUIET_MS))) return;
+		this.pingedAt = now;
+		this.ping = { at: now, waitMs: doubt ? DOUBT_MS : PONG_MS, sent: this.sentBytes };
+		this.send({ type: 'ping' });
+	}
+
+	/** The server says how much of the conversation it has dealt with: on a new
+	 *  connection, the rest is said again. */
+	private handedOver(utterances: number) {
+		this.answers = true;
+		const news = utterances - this.dealt;
+		if (news > 0) {
+			this.undelivered.splice(0, news);
+			this.dealt = utterances;
+		}
+		if (this.resuming && this.socket) this.reopened(this.socket);
+	}
+
 	private reopened(sock: SocketLike) {
 		if (this.retry) clearTimeout(this.retry.timer);
 		this.retry = null;
+		this.resuming = false;
 		this.minGen = 1;
 		this.lineGen = 0;
 		this.delivered = 0;
-		for (const u of this.undelivered) for (const data of u.messages) sock.send(data);
+		for (const u of this.undelivered) for (const data of u.messages) this.push(sock, data);
 		if (this.undelivered.length) this.lastSentAt = Date.now();
 		this.setServer('listening');
 	}
@@ -321,18 +422,23 @@ export class LiveVoice {
 		const inFlight = Date.now() - this.lastSentAt < TRANSCRIPT_WAIT_MS;
 		if (sock && sock.readyState === 1 && inFlight) {
 			this.socket = null;
-			this.letGo(sock);
+			this.letGo(sock, this.resuming ? this.undelivered : []);
 		}
 		this.stop();
 	}
 
-	private letGo(sock: SocketLike) {
+	/** `rest` is what to say once the server has taken the connection over. */
+	private letGo(sock: SocketLike, rest: Utterance[]) {
+		const { dealt } = this;
 		let timer = setTimeout(() => sock.close(), TRANSCRIPT_WAIT_MS);
 		sock.onerror = null;
 		sock.onclose = () => clearTimeout(timer);
 		sock.onmessage = (ev) => {
 			const msg = parse(ev.data);
 			if (msg?.type === 'error') this.error = msg.message;
+			if (msg?.type === 'resumed') {
+				for (const u of rest.slice(Math.max(0, msg.utterances - dealt))) u.messages.forEach((m) => void sock.send(m));
+			}
 			if (msg?.type !== 'transcript') return;
 			clearTimeout(timer);
 			timer = setTimeout(() => sock.close(), DELIVERY_WAIT_MS);
@@ -666,7 +772,15 @@ export class LiveVoice {
 				break;
 			case 'delivered':
 				this.undelivered.splice(0, msg.utterances - this.delivered);
+				this.dealt += msg.utterances - this.delivered;
 				this.delivered = msg.utterances;
+				break;
+			case 'resumed':
+				this.handedOver(msg.utterances);
+				break;
+			case 'pong':
+				if (this.ping) this.ackedBytes = this.ping.sent;
+				this.ping = null;
 				break;
 			case 'error':
 				this.error = msg.message;
@@ -719,13 +833,19 @@ export class LiveVoice {
 
 	private send(msg: VoiceClientMsg) {
 		const data = JSON.stringify(msg);
-		if (SPEECH_MSGS.has(msg.type)) this.remember(data, msg.type === 'utterance_end');
-		if (this.socket?.readyState === 1) this.socket.send(data);
+		const speech = SPEECH_MSGS.has(msg.type);
+		if (speech) this.remember(data, msg.type === 'utterance_end');
+		if (this.socket?.readyState === 1 && !(speech && this.resuming)) this.push(this.socket, data);
+	}
+
+	private push(sock: SocketLike, data: string | ArrayBuffer) {
+		sock.send(data);
+		if (typeof data !== 'string') this.sentBytes += data.byteLength;
 	}
 
 	private sendBinary(buf: ArrayBuffer, last: boolean) {
 		this.remember(buf, last);
-		if (this.socket?.readyState === 1) this.socket.send(buf);
+		if (this.socket?.readyState === 1 && !this.resuming) this.push(this.socket, buf);
 	}
 
 	private remember(data: string | ArrayBuffer, last: boolean) {
@@ -742,6 +862,7 @@ export class LiveVoice {
 		let bytes = this.undelivered.reduce((n, { bytes }) => n + bytes, 0);
 		while (bytes > BACKLOG_BYTES && this.undelivered.length > 1) {
 			bytes -= this.undelivered.shift()?.bytes ?? 0;
+			this.dealt++;
 			if (!this.retry) this.delivered++;
 		}
 	}
@@ -760,6 +881,9 @@ export class LiveVoice {
 		this.micRun++;
 		if (this.retry) clearTimeout(this.retry.timer);
 		this.retry = null;
+		this.resuming = false;
+		if (this.clock) clearInterval(this.clock);
+		this.clock = null;
 		this.vad?.destroy();
 		this.vad = null;
 		this.chunker.cancel();

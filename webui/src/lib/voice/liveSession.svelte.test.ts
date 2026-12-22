@@ -13,6 +13,7 @@ function fake() {
 		start: vi.fn(() => (v.status = 'connecting')),
 		stop: vi.fn(() => (v.status = 'off')),
 		finish: vi.fn(() => (v.status = 'off')),
+		reconnect: vi.fn(),
 		setMuted: vi.fn((on: boolean) => (v.muted = on))
 	};
 	return v;
@@ -51,6 +52,14 @@ describe('LiveSession', () => {
 		expect(heard).toEqual([
 			{ active: true, status: 'reconnecting', muted: true, sessionId: 'a', sessionName: 'Alpha' }
 		]);
+	});
+
+	it('checks the connection each time a native shell syncs', () => {
+		s.start('a', 'Alpha');
+		s.command('sync');
+		s.command('sync');
+		expect(v.reconnect).toHaveBeenCalledTimes(2);
+		expect(heard).toHaveLength(2);
 	});
 
 	it('obeys commands that name a state, and ignores the rest', () => {

@@ -50,6 +50,43 @@ export function configureOrt(env: OrtEnvLike, isolated: boolean): void {
 	if (!isolated) env.wasm.numThreads = 1;
 }
 
+interface Mic {
+	start(): Promise<void>;
+	pause(): Promise<void>;
+	destroy(): Promise<void>;
+}
+
+/** Opening a microphone takes a while, and closing it before it is open closes
+ *  nothing: each change waits for the one under way, and only the last counts. */
+export function oneAtATime(mic: Mic): VadHandle {
+	const steps = { on: () => mic.start(), off: () => mic.pause(), gone: () => mic.destroy() };
+	let is: keyof typeof steps = 'off';
+	let want: keyof typeof steps = 'off';
+	let busy: Promise<void> | null = null;
+	const change = async () => {
+		try {
+			while (is !== want) {
+				const to: typeof want = want;
+				await steps[to]();
+				is = to;
+			}
+		} finally {
+			busy = null;
+		}
+	};
+	const go = async (to: typeof want) => {
+		if (want === 'gone') return;
+		want = to;
+		if (!busy && is !== want) busy = change();
+		await busy;
+	};
+	return {
+		start: () => go('on'),
+		pause: () => void go('off').catch(() => {}),
+		destroy: () => void go('gone').catch(() => {})
+	};
+}
+
 export const createVad = async (
 	cb: VadCallbacks,
 	opts: VadOptions,
@@ -60,6 +97,7 @@ export const createVad = async (
 	const vad = await MicVAD.new({
 		getStream: open,
 		resumeStream: open,
+		startOnLoad: false,
 		model: 'v5',
 		...vadTiming(opts),
 		baseAssetPath: VAD_ASSET_PATH,
@@ -71,9 +109,5 @@ export const createVad = async (
 		onFrameProcessed: (probs: { isSpeech: number }, frame: Float32Array) =>
 			cb.onFrame(frame, probs.isSpeech)
 	});
-	return {
-		start: () => vad.start(),
-		pause: () => vad.pause(),
-		destroy: () => vad.destroy()
-	};
+	return oneAtATime(vad);
 };

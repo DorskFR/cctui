@@ -445,3 +445,131 @@ test('a native shell can mute and stop voice, and is told', async ({ page }) => 
 	await expect.poll(last).toMatchObject({ active: false, sessionId: null });
 	await expect(bar(page)).toHaveCount(0);
 });
+
+const SHEET = 'dialog[data-tsu="Modal"][open]';
+const pressable = (b: Locator) =>
+	b.evaluate((el) => {
+		const r = el.getBoundingClientRect();
+		return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+	});
+
+for (const [name, viewport] of [
+	['phone', { width: 390, height: 844 }],
+	['small phone with the keyboard open', { width: 360, height: 420 }],
+	['desktop', { width: 1280, height: 844 }]
+] as const) {
+	test(`a sheet that covers voice can still mute it: ${name}`, async ({ page }) => {
+		await setup(page);
+		await page.setViewportSize(viewport);
+		await goVoice(page, 1);
+		await visit(page, '/sessions');
+		await expect(bubble(page)).toBeVisible();
+		await page.getByRole('button', { name: 'New session' }).first().click();
+		const sheet = page.locator(SHEET);
+		const mute = sheet.getByRole('button', { name: 'Mute microphone' });
+		await expect(mute).toBeVisible();
+		await page.waitForTimeout(500);
+		if (SHOTS) await page.screenshot({ path: `${SHOTS}/sheet-${name}.png`.replaceAll(' ', '-') });
+		const close = sheet.getByRole('button', { name: 'Close dialog' });
+		await apart(mute, close);
+		expect([await pressable(mute), await pressable(close)]).toEqual([true, true]);
+		await mute.click();
+		await expect.poll(() => mics(page)).toBe(0);
+		if (SHOTS) await page.screenshot({ path: `${SHOTS}/sheet-${name}-muted.png`.replaceAll(' ', '-') });
+		await sheet.getByRole('button', { name: 'Unmute microphone' }).click();
+		await expect.poll(() => mics(page)).toBe(1);
+		await close.click();
+		await expect(sheet).toHaveCount(0);
+		await expect(page.locator('[data-journey="voice-modal-mute"]')).toHaveCount(0);
+		await bubble(page).getByRole('button', { name: 'Leave voice mode' }).click();
+		await page.getByRole('button', { name: 'New session' }).first().click();
+		await expect(sheet).toBeVisible();
+		await expect(page.locator('[data-journey="voice-modal-mute"]')).toHaveCount(0);
+	});
+}
+
+test('the notifications panel can mute too, and the button goes away with voice', async ({ page }) => {
+	await setup(page);
+	await page.setViewportSize({ width: 390, height: 844 });
+	await goVoice(page, 1);
+	await visit(page, '/sessions');
+	await page.getByRole('button', { name: 'Notifications' }).first().click();
+	const sheet = page.locator('dialog[open]');
+	const mute = sheet.getByRole('button', { name: 'Mute microphone' });
+	await expect(mute).toBeVisible();
+	await page.waitForTimeout(500);
+	if (SHOTS) await page.screenshot({ path: `${SHOTS}/sheet-notifications.png` });
+	expect(await pressable(mute)).toBe(true);
+	for (const other of await sheet.locator('.nc-head button').all()) {
+		if ((await other.getAttribute('aria-label')) !== 'Mute microphone') await apart(mute, other);
+	}
+	await mute.click();
+	await expect.poll(() => mics(page)).toBe(0);
+	await page.evaluate(() =>
+		dispatchEvent(new CustomEvent('cctui:live-voice-command', { detail: { command: 'stop' } }))
+	);
+	await expect(page.locator('[data-journey="voice-modal-mute"]')).toHaveCount(0);
+});
+
+test('muted means no microphone: while voice starts, and through a change of mode', async ({ page }) => {
+	await setup(page);
+	await page.setViewportSize({ width: 390, height: 844 });
+	await page.goto(at(1));
+	const mode = async (name: string) => {
+		await page.getByRole('button', { name: 'Voice modes' }).click();
+		await page.getByRole('menuitemcheckbox', { name }).click();
+	};
+	await expect(page.locator('[data-journey="composer"]')).toBeVisible();
+	await page.waitForTimeout(600);
+	await mode('Voice');
+	await page.getByRole('button', { name: 'Mute microphone' }).click();
+	await expect(bar(page)).toContainText('Muted', { timeout: 30_000 });
+	await page.waitForTimeout(3000);
+	expect(await mics(page)).toBe(0);
+	for (const name of ['Whisper', 'Voice']) {
+		await mode(name);
+		await page.waitForTimeout(3000);
+		await expect(bar(page)).toContainText('Muted');
+		expect(await mics(page)).toBe(0);
+	}
+	await page.getByRole('button', { name: 'Unmute microphone' }).click();
+	await expect.poll(() => mics(page)).toBe(1);
+});
+
+test('a connection that goes silent without closing is replaced, muted or not', async ({ page }) => {
+	test.setTimeout(75_000);
+	const socks = await setup(page);
+	let network = true;
+	await page.routeWebSocket(/\/ws\/voice/, (ws) => {
+		const sock: Sock = { session: '', ws, open: true, audio: 0 };
+		socks.push(sock);
+		ws.onMessage((m) => {
+			if (typeof m !== 'string') sock.audio++;
+			else if (!network) return;
+			else if (m.includes('"resume"')) ws.send(JSON.stringify({ type: 'resumed', utterances: 0 }));
+			else if (m.includes('"ping"')) ws.send(JSON.stringify({ type: 'pong' }));
+		});
+		ws.onClose(() => {
+			sock.open = false;
+		});
+	});
+	await page.setViewportSize({ width: 390, height: 844 });
+	await goVoice(page, 1);
+	await visit(page, '/settings');
+	await page.waitForTimeout(6000);
+	expect(socks).toHaveLength(1);
+	network = false;
+	await expect(bubble(page)).toContainText('Reconnecting', { timeout: 13_000 });
+	network = true;
+	await expect(bubble(page)).toContainText('Listening', { timeout: 15_000 });
+	await bubble(page).getByRole('button', { name: 'Mute microphone' }).click();
+	const before = socks.length;
+	network = false;
+	await page.waitForTimeout(500);
+	await page.evaluate(() => dispatchEvent(new Event('online')));
+	await expect(bubble(page)).toContainText('Reconnecting', { timeout: 5000 });
+	network = true;
+	await expect(bubble(page)).toContainText('Muted', { timeout: 15_000 });
+	expect(socks.length).toBeGreaterThan(before);
+	expect(await mics(page)).toBe(0);
+});

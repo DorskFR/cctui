@@ -14,6 +14,7 @@ use tracing::Instrument;
 
 use super::audio::{MAX_CHUNK_BYTES, split_utterance};
 use super::mainline::{Delta, MainThread, squash};
+use super::resume::Claim;
 use super::text::{SentenceBuffer, spoken_prompt};
 use crate::speech::{SpeechError, SttEvent, SttStream};
 
@@ -47,6 +48,8 @@ pub trait VoiceBackend: Send + Sync + 'static {
     ) -> impl Future<Output = Result<AudioStream, String>> + Send;
     fn send_message(&self, text: String) -> impl Future<Output = Result<(), String>> + Send;
     fn interrupt(&self) -> impl Future<Output = Result<(), String>> + Send;
+    /// Whose conversation ids these are: one browser's never reach another's.
+    fn conversation_scope(&self) -> String;
 }
 
 #[derive(Debug)]
@@ -125,6 +128,11 @@ pub struct Prefs {
 }
 
 type SharedPrefs = Arc<Mutex<Prefs>>;
+type SharedClaim = Arc<Mutex<Arc<Claim>>>;
+
+fn claim_of(claim: &SharedClaim) -> Arc<Claim> {
+    claim.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+}
 
 const UTTERANCE_QUEUE: usize = 8;
 /// Further attempts at a chunk whose transcription failed.
@@ -333,6 +341,7 @@ impl Drop for Listener {
 fn spawn_listener<B: VoiceBackend>(
     backend: Arc<B>,
     prefs: SharedPrefs,
+    claim: SharedClaim,
     out: mpsc::Sender<Outbound>,
     heard: mpsc::Sender<Heard>,
 ) -> Listener {
@@ -341,6 +350,7 @@ fn spawn_listener<B: VoiceBackend>(
         let mut ear = Ear {
             backend,
             prefs,
+            claim,
             out,
             heard,
             pending: String::new(),
@@ -424,6 +434,7 @@ async fn live_event(live: &mut Option<Live>) -> Option<Result<SttEvent, SpeechEr
 struct Ear<B> {
     backend: Arc<B>,
     prefs: SharedPrefs,
+    claim: SharedClaim,
     out: mpsc::Sender<Outbound>,
     heard: mpsc::Sender<Heard>,
     pending: String,
@@ -673,19 +684,25 @@ impl<B: VoiceBackend> Ear<B> {
         self.hold_until = None;
         self.resumed = false;
         let text = std::mem::take(&mut self.held);
+        let claim = claim_of(&self.claim);
         if text.is_empty() {
+            let nothing = async { Ok::<(), String>(()) };
+            let _ = claim.deal(self.ended, nothing).await;
             return Heard::Idle(self.ended);
         }
         let style =
             self.prefs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).spoken_style;
         let message = spoken_prompt(&text, style);
         let _ = self.heard.send(Heard::Sending(message.clone())).await;
-        match self.backend.send_message(message).await {
-            Ok(()) => Heard::Sent(self.ended),
-            Err(message) => {
+        let backend = self.backend.clone();
+        let send = async move { backend.send_message(message).await };
+        match claim.deal(self.ended, send).await {
+            Some(Ok(())) => Heard::Sent(self.ended),
+            Some(Err(message)) => {
                 self.error(message).await;
                 Heard::Failed
             }
+            None => Heard::Failed,
         }
     }
 
@@ -779,6 +796,7 @@ impl Hearing {
 struct Engine<B: VoiceBackend> {
     backend: Arc<B>,
     prefs: SharedPrefs,
+    claim: SharedClaim,
     out: mpsc::Sender<Outbound>,
     /// Unbounded: the worker must never wait on the loop while the loop
     /// waits on the worker's sentence queue.
@@ -834,10 +852,13 @@ impl<B: VoiceBackend> Engine<B> {
             notice_tx.clone(),
             1,
         );
-        let listener = spawn_listener(backend.clone(), prefs.clone(), out.clone(), heard_tx);
+        let claim: SharedClaim = Arc::new(Mutex::new(Arc::new(Claim::alone())));
+        let listener =
+            spawn_listener(backend.clone(), prefs.clone(), claim.clone(), out.clone(), heard_tx);
         Self {
             backend,
             prefs,
+            claim,
             out,
             notice_tx,
             synth,
@@ -1016,8 +1037,19 @@ impl<B: VoiceBackend> Engine<B> {
         self.emit_state().await;
     }
 
+    async fn resume(&self, conversation: &str, utterances: u32) {
+        let scope = self.backend.conversation_scope();
+        let claim = Claim::take_over(scope, conversation, utterances).await;
+        let utterances = claim.base();
+        *self.claim.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(claim);
+        self.send(VoiceServerMsg::Resumed { utterances }).await;
+    }
+
     async fn control(&mut self, msg: VoiceClientMsg) {
         match msg {
+            VoiceClientMsg::Resume { conversation, utterances } => {
+                self.resume(&conversation, utterances).await;
+            }
             VoiceClientMsg::Interrupt {} => self.barge_in().await,
             VoiceClientMsg::SendNow {} => {
                 let _ = self.listener.tx.send(Job::Flush);
@@ -1040,7 +1072,8 @@ impl<B: VoiceBackend> Engine<B> {
                     self.emit_state().await;
                 }
             }
-            VoiceClientMsg::Part {} | VoiceClientMsg::UtteranceEnd {} => {}
+            VoiceClientMsg::Part {} | VoiceClientMsg::UtteranceEnd {} | VoiceClientMsg::Ping {} => {
+            }
         }
     }
 
@@ -1284,7 +1317,7 @@ pub fn picked_language(raw: &str) -> Option<String> {
     Some(raw.trim().to_ascii_lowercase()).filter(|l| !l.is_empty() && l != "auto")
 }
 
-/// Runs until the browser side closes. `signals` is the session's bus as
+/// Runs until the browser side closes, or connects again. `signals` is the session's bus as
 /// the glue reads it; `out` carries control frames and audio back.
 pub async fn run_voice_loop<B: VoiceBackend>(
     backend: Arc<B>,
@@ -1299,7 +1332,9 @@ pub async fn run_voice_loop<B: VoiceBackend>(
     engine.emit_state().await;
     loop {
         let pause = engine.pause_at;
+        let taken_over = claim_of(&engine.claim).taken_over();
         tokio::select! {
+            () = taken_over.cancelled() => break,
             msg = inbound.recv() => match msg {
                 Some(Inbound::Audio(audio)) => engine.utterance(audio, true).await,
                 Some(Inbound::Part(audio)) => engine.utterance(audio, false).await,
@@ -1532,6 +1567,9 @@ mod tests {
             *self.interrupts.lock().unwrap() += 1;
             Ok(())
         }
+        fn conversation_scope(&self) -> String {
+            format!("{:p}", std::ptr::from_ref(self))
+        }
     }
 
     struct Harness {
@@ -1543,7 +1581,10 @@ mod tests {
     }
 
     fn start_cold(mock: Mock, prefs: Prefs) -> Harness {
-        let mock = Arc::new(mock);
+        connect(Arc::new(mock), prefs)
+    }
+
+    fn connect(mock: Arc<Mock>, prefs: Prefs) -> Harness {
         let (inbound, in_rx) = mpsc::channel(8);
         let (signals, sig_rx) = mpsc::channel(8);
         let (out_tx, out) = mpsc::channel(64);
@@ -1975,6 +2016,63 @@ mod tests {
         h.inbound.send(Inbound::Audio(Bytes::from_static(b""))).await.unwrap();
         let frames = h.collect_until(|f| delivered(f).is_some()).await;
         assert_eq!(delivered(frames.last().unwrap()), Some((3, false)), "nothing heard");
+    }
+
+    /// A connection of conversation "c", and what `resumed` told it.
+    async fn resume(mock: &Arc<Mock>, conversation: &str, utterances: u32) -> (Harness, u32) {
+        let mut h = connect(mock.clone(), merging());
+        let resume = VoiceClientMsg::Resume { conversation: conversation.into(), utterances };
+        h.inbound.send(Inbound::Control(resume)).await.unwrap();
+        let resumed = |f: &Outbound| match f {
+            Outbound::Control(VoiceServerMsg::Resumed { utterances }) => Some(*utterances),
+            _ => None,
+        };
+        let frames = h.collect_until(|f| resumed(f).is_some()).await;
+        let dealt = resumed(frames.last().unwrap()).unwrap();
+        (h, dealt)
+    }
+
+    async fn say(h: &Harness, text: &'static str) {
+        h.inbound.send(Inbound::Audio(Bytes::from_static(text.as_bytes()))).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_connection_learns_what_the_dead_one_sent_and_says_the_rest_once() {
+        let mock = Arc::new(Mock { echo: true, ..Mock::default() });
+        let (dead, dealt) = resume(&mock, "c", 0).await;
+        assert_eq!(dealt, 0);
+        say(&dead, "One.").await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(Mock::log(&mock.sent).len(), 1);
+        say(&dead, "Two.").await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let (next, dealt) = resume(&mock, "c", 0).await;
+        assert_eq!(dealt, 1, "the first was sent, the second only held");
+        say(&next, "Two.").await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let sent = Mock::log(&mock.sent);
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert!(sent[1].ends_with("Two."), "{sent:?}");
+        assert!(dead.inbound.is_closed(), "the dead connection is over");
+        assert_eq!(resume(&mock, "c", 0).await.1, 2);
+        assert_eq!(resume(&mock, "other", 0).await.1, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_connection_waits_for_the_message_the_dead_one_is_sending() {
+        let gate = Arc::new(Semaphore::new(0));
+        let mock = Arc::new(Mock { echo: true, send_gate: Some(gate.clone()), ..Mock::default() });
+        let (dead, _) = resume(&mock, "c", 0).await;
+        say(&dead, "One.").await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        drop(dead);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            gate.add_permits(1);
+        });
+        assert_eq!(resume(&mock, "c", 0).await.1, 1);
+        assert_eq!(Mock::log(&mock.sent).len(), 1);
     }
 
     /// "One." is heard, then the user talks again a second later.
