@@ -2984,7 +2984,7 @@
 	"settings_voice_autosend_label": "Envoyer la dictée automatiquement",
 	"settings_voice_autosend_help": "Envoie le message transcrit dès que vous arrêtez de parler au lieu de le laisser dans la zone de saisie.",
 	"settings_voice_sent_sound_label": "Son à l’envoi d’un message",
-	"settings_voice_sent_sound_help": "En mode vocal, un son doux dès que ce que vous avez dit est parvenu à la session, et un autre, descendant, si rien n’a été envoyé ou compris.",
+	"settings_voice_sent_sound_help": "En mode vocal, deux petits coups de bois, montants, dès que ce que vous avez dit est parvenu à la session, et deux graves si rien n’a été envoyé ou compris.",
 	"settings_voice_bargein_label": "Interrompre en parlant",
 	"settings_voice_bargein_help": "Parler pendant la lecture d’une réponse l’interrompt. Utilisez un casque : sur haut-parleurs, le micro entend la réponse elle-même et la coupe.",
 	"settings_voice_reply_delay_label": "Attente avant de répondre",

@@ -14,37 +14,37 @@ const level = (s: Float32Array, hz: number) => {
 };
 
 describe('voice tones', () => {
-	for (const [name, strokes] of Object.entries(TONES)) {
+	for (const [name, taps] of Object.entries(TONES)) {
 		it(`"${name}" is short, low and soft, and starts and ends without a click`, () => {
-			const s = renderTone(strokes, RATE);
-			expect(s.length).toBeLessThanOrEqual(ms(600));
-			const after = Math.max(...s.subarray(ms(500)).map(Math.abs));
+			const s = renderTone(taps, RATE);
+			expect(s.length).toBeLessThan(ms(450));
 			const peak = Math.max(...s.map(Math.abs));
-			expect(after).toBeLessThan(peak / 8);
-			expect(peak).toBeGreaterThan(0.05);
-			expect(peak).toBeLessThan(0.2);
+			expect(peak).toBeGreaterThan(0.1);
+			expect(peak).toBeLessThan(0.3);
 			const step = Math.max(...s.map((v, i) => Math.abs(v - (s[i - 1] ?? 0))));
-			expect(step).toBeLessThan(0.02);
+			expect(step).toBeLessThan(peak / 5);
 			expect(Math.abs(s[0])).toBeLessThan(0.001);
 			expect(Math.abs(s.at(-1) ?? 1)).toBeLessThan(0.001);
-			for (const { hz } of strokes) {
+			for (const { hz } of taps) {
 				expect(hz).toBeGreaterThanOrEqual(200);
 				expect(hz).toBeLessThanOrEqual(450);
 			}
-			const quiet = renderTone(strokes, RATE, true);
+			const quiet = renderTone(taps, RATE, true);
 			expect(Math.max(...quiet.map(Math.abs))).toBeCloseTo(peak / 2, 3);
 		});
 	}
 
-	it('rises when sent, falls when not', () => {
+	it('is two taps: rising when sent, low and level when not', () => {
 		const sent = renderTone(TONES.sent, RATE);
 		const unsent = renderTone(TONES.unsent, RATE);
-		const start = (s: Float32Array) => s.subarray(0, ms(110));
-		const end = (s: Float32Array) => s.subarray(ms(250), ms(500));
-		expect(level(start(sent), 330)).toBeGreaterThan(3 * level(start(sent), 440));
-		expect(level(end(sent), 440)).toBeGreaterThan(2 * level(end(sent), 330));
-		expect(level(start(unsent), 392)).toBeGreaterThan(3 * level(start(unsent), 294));
-		expect(level(end(unsent), 294)).toBeGreaterThan(2 * level(end(unsent), 392));
+		const [s1, s2] = [sent.subarray(0, ms(95)), sent.subarray(ms(150), ms(260))];
+		expect(level(s1, 349)).toBeGreaterThan(2 * level(s1, 440));
+		expect(level(s2, 440)).toBeGreaterThan(2 * level(s2, 349));
+		for (const tap of [unsent.subarray(0, ms(95)), unsent.subarray(ms(150), ms(245))]) {
+			expect(level(tap, 294)).toBeGreaterThan(1.5 * level(tap, 349));
+		}
+		const between = Math.max(...unsent.subarray(ms(130), ms(149)).map(Math.abs));
+		expect(between).toBeLessThan(Math.max(...unsent.map(Math.abs)) / 4);
 	});
 });
 

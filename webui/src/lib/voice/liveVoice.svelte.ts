@@ -39,9 +39,10 @@ export const TONE_MS = 1200;
 /** Speech that starts then is the user's once this many frames hold more than
  *  our sound. */
 const SOMEONE_FRAMES = 4;
-/** The room is the quiet tenth of about three seconds: someone may have talked
- *  until just before. */
-const ROOM_FRAMES = 94;
+/** The room as it was in the last second nobody talked: louder than this share
+ *  of its frames. */
+const ROOM_FRAMES = 31;
+const ROOM_SHARE = 0.8;
 
 /** What makes speech after a reply the user's, as the detector would say had
  *  the echo not already opened it. */
@@ -206,13 +207,13 @@ export class LiveVoice {
 	/** A reply was playing when they should have. */
 	private owesUnsent = false;
 	private tonedAt = 0;
-	private toned: VoiceTone = 'sent';
+	private toned: VoiceTone[] = [];
 	private readonly ownSounds = new Map<string, OwnSound>();
 	/** Frames since that sound began that hold more than it. */
 	private someone = 0;
 	/** Speech that started over it, and may be only that: recorded, unannounced. */
 	private suspect = false;
-	/** Levels of the last frames before it. */
+	/** Levels of the last frames before it, but for speech. */
 	private before: number[] = [];
 	private clock: ReturnType<typeof setInterval> | null = null;
 	/** Something else has the microphone, or plays aloud: nothing is heard. */
@@ -630,24 +631,45 @@ export class LiveVoice {
 		return Date.now() - this.tonedAt < TONE_MS;
 	}
 
-	/** The detector takes our own sound for speech. */
-	private hearOwnSound(frame: Float32Array) {
+	/** The detector takes our own sound for speech, and someone may talk over it. */
+	private hearOwnSound(frame: Float32Array, speechProb: number) {
 		if (!this.toning && !this.suspect) {
+			if (this.chunker.active) return;
 			this.before.push(rms(frame));
 			if (this.before.length > ROOM_FRAMES) this.before.shift();
 			return;
 		}
-		const key = `${this.toned} ${frame.length}`;
-		let own = this.ownSounds.get(key);
-		if (!own) {
-			own = new OwnSound(TONE_HZ[this.toned], frame.length, this.sampleRate);
-			this.ownSounds.set(key, own);
+		if (this.overReply()) {
+			// The reply's echo now; what comes after it is judged as after any reply.
+			if (this.suspect) this.dropSpeech();
+			else return;
+			this.echo = true;
+			return;
 		}
-		const room = [...this.before].sort((a, b) => a - b)[Math.floor(this.before.length / 10)] ?? 0;
-		if (own.someoneElse(frame, room)) this.someone++;
+		if (this.toning ? this.ownSound(frame).someoneElse(frame, this.roomBefore) : this.isSpeech(speechProb)) this.someone++;
 		if (!this.suspect || this.someone < SOMEONE_FRAMES) return;
 		this.suspect = false;
 		this.announce();
+	}
+
+	private ownSound(frame: Float32Array): OwnSound {
+		const key = `${this.toned} ${frame.length}`;
+		let own = this.ownSounds.get(key);
+		if (!own) {
+			const hz = this.toned.flatMap((t) => TONE_HZ[t]);
+			own = new OwnSound(hz, frame.length, this.sampleRate);
+			this.ownSounds.set(key, own);
+		}
+		return own;
+	}
+
+	private get roomBefore(): number {
+		const levels = [...this.before].sort((a, b) => a - b);
+		return levels[Math.floor(levels.length * ROOM_SHARE)] ?? 0;
+	}
+
+	private isSpeech(prob: number): boolean {
+		return prob >= (this.whisper ? WHISPER_DETECTION : SPEECH_AFTER_REPLY).positiveSpeechThreshold;
 	}
 
 	private overReply(): boolean {
@@ -688,7 +710,7 @@ export class LiveVoice {
 		this.reconnect();
 		if (this.muted) return;
 		this.level = frameLevel(frame);
-		this.hearOwnSound(frame);
+		this.hearOwnSound(frame, speechProb);
 		this.hearElsewhere();
 		const overEcho = this.overEcho(frame);
 		this.keepFromBefore(frame);
@@ -888,8 +910,8 @@ export class LiveVoice {
 	private tell(tone: VoiceTone) {
 		if (tone === 'unsent') this.owesUnsent = this.deps.player.playing;
 		if (this.deps.player.playing || this.elsewhere || !this.deps.prefs().sentSound) return;
+		this.toned = this.toning ? [...new Set([...this.toned, tone])].sort() : [tone];
 		this.tonedAt = Date.now();
-		this.toned = tone;
 		this.someone = 0;
 		this.deps.tones?.play(tone, this.whisper);
 	}

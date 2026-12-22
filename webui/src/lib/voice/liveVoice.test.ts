@@ -16,7 +16,7 @@ import {
 	type SocketLike
 } from './liveVoice.svelte';
 import { type AudioLike, SpeechPlayer } from './player';
-import { renderTone, TONES } from './tones';
+import { renderTone, TONES, type VoiceTone } from './tones';
 import type { VadCallbacks, VadHandle, VadOptions } from './vad';
 
 vi.mock('#lib/config', () => ({ wsBase: () => 'ws://x/api/v1' }));
@@ -1820,49 +1820,100 @@ describe('LiveVoice says by sound what became of a message', () => {
 		h.voice.stop();
 	});
 
-	it('is not taken for speech, while a short answer over it is sent whole', async () => {
-		vi.useFakeTimers();
-		for (const whisper of [true, false]) {
-			const h = await live({
-				whisper,
-				chunker: { sampleRate: 16_000, minPartMs: 5000, maxPartMs: 28_000, preRollMs: 200 }
-			});
-			const hear = (tone: Float32Array, voice = new Float32Array(0)) => {
-				for (let at = 0; at + 512 <= tone.length; at += 512) {
+	describe('heard by the microphone, which takes it for speech', () => {
+		beforeEach(() => vi.useFakeTimers());
+		afterEach(() => vi.useRealTimers());
+
+		const SECOND = 16_000;
+		const hum = (level: number, n = SECOND) =>
+			new Float32Array(n).map((_, i) => level * Math.sin(i * i * 1e-5 + i * 0.07));
+		const quiet = new Float32Array(SECOND);
+		const ring = (...tones: [VoiceTone, number][]) => {
+			const s = new Float32Array(2 * SECOND);
+			for (const [tone, ms] of tones) {
+				renderTone(TONES[tone], SECOND).forEach((v, i) => {
+					s[(ms * SECOND) / 1000 + i] += v;
+				});
+			}
+			return s;
+		};
+
+		async function listening(whisper: boolean, fan = 0.002) {
+			const chunker = { sampleRate: SECOND, minPartMs: 5000, maxPartMs: 28_000, preRollMs: 200 };
+			const h = await live({ whisper, chunker });
+			let seed = 1;
+			const noise = () => {
+				seed = (seed * 16_807) % 2_147_483_647;
+				return (seed / 2_147_483_647 - 0.5) * 3.46 * fan;
+			};
+			const hear = (sounds: Float32Array[], ms: number) => {
+				for (let at = 0; at + 512 <= (ms * SECOND) / 1000; at += 512) {
 					vi.advanceTimersByTime(FRAME_MS);
-					const f = new Float32Array(512).map((_, i) => 0.003 * Math.sin((at + i) * 2.1) + tone[at + i]);
-					voice.subarray(at, at + 512).forEach((v, i) => {
-						f[i] += v;
-					});
+					const f = new Float32Array(512).map((_, i) => sounds.reduce((v, s) => v + (s[at + i] ?? 0), noise()));
 					h.cb?.onFrame(f, 0.9);
 				}
 			};
-			const quiet = new Float32Array(16_000);
-			const about = () => h.socket?.log.filter((m) => typeof m === 'string' && aboutSpeech(m));
-			hear(quiet);
-			const sound = new Float32Array(16_000);
-			sound.set(renderTone(TONES.sent, 16_000));
+			hear([], 1500);
+			return {
+				h,
+				hear,
+				announced: () => h.socket?.log.filter((m) => typeof m === 'string' && aboutSpeech(m)).length,
+				bytes: () =>
+					kinds(h.socket?.sent ?? []).reduce<number>((n, k) => (typeof k === 'number' ? n + k : n), 0)
+			};
+		}
 
-			for (const end of ['onMisfire', 'onSpeechEnd'] as const) {
+		for (const whisper of [true, false]) {
+			const mode = whisper ? 'whisper' : 'voice';
+			it(`${mode}: alone, it is neither announced nor sent`, async () => {
+				const { h, hear, announced, bytes } = await listening(whisper);
+				for (const end of ['onMisfire', 'onSpeechEnd'] as const) {
+					delivered(h, 1);
+					h.cb?.onSpeechStart();
+					hear([ring(['sent', 0])], 1000);
+					h.cb?.[end]();
+					hear([], 1500);
+				}
 				delivered(h, 1);
 				h.cb?.onSpeechStart();
-				hear(sound);
-				h.cb?.[end]();
-				hear(quiet);
-				expect(about()).toEqual([]);
-				expect(kinds(h.socket?.sent ?? [])).toEqual(['mode']);
-			}
+				const both = ring(['sent', 0], ['unsent', 320]);
+				hear([both], 320);
+				delivered(h, 2, false);
+				hear([both.subarray((320 * SECOND) / 1000)], 1000);
+				h.cb?.onSpeechEnd();
+				expect([announced(), bytes()]).toEqual([0, 0]);
+				h.voice.stop();
+			});
 
-			delivered(h, 1);
-			h.cb?.onSpeechStart();
-			hear(sound.subarray(0, 512 * 14), new Float32Array(512 * 14).map((_, i) => 0.05 * Math.sin(i * i * 1e-5 + i * 0.07)));
-			h.cb?.onSpeechEnd();
-			for (let i = 0; i < 3; i++) hear(quiet);
-			expect(about()).toHaveLength(1);
-			expect(kinds(h.socket?.sent ?? []).at(-1)).toBeGreaterThanOrEqual(512 * 14 * 2);
-			h.voice.stop();
+			it(`${mode}: what is said over it is sent whole, though no louder than a fan`, async () => {
+				for (const [fan, level, ms] of [[0.002, 0.05, 450], [0.01, 0.015, 900], [0.01, 0.0105, 2000]]) {
+					const { h, hear, announced, bytes } = await listening(whisper, fan);
+					delivered(h, 1);
+					h.cb?.onSpeechStart();
+					hear([ring(['sent', 0]), hum(level, 3 * SECOND)], ms);
+					h.cb?.onSpeechEnd();
+					for (let i = 0; i < 3; i++) hear([quiet], 1000);
+					h.voice.sendNow();
+					expect(announced()).toBe(1);
+					expect(bytes()).toBeGreaterThanOrEqual((ms - FRAME_MS) * 32);
+					h.voice.stop();
+				}
+			});
+
+			it(`${mode}: a reply right after it is not taken for an answer`, async () => {
+				const { h, hear, announced, bytes } = await listening(whisper);
+				delivered(h, 1);
+				h.cb?.onSpeechStart();
+				hear([ring(['sent', 0])], 300);
+				h.player.playing = true;
+				h.idle(false);
+				hear([hum(0.05)], 1000);
+				h.cb?.onSpeechEnd();
+				hear([hum(0.05)], 1000);
+				expect([announced(), bytes()]).toEqual([0, 0]);
+				h.voice.stop();
+			});
 		}
-		vi.useRealTimers();
 	});
 
 	it('still tells of a failure after a false start over a sound', async () => {

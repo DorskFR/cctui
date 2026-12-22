@@ -2,8 +2,8 @@
  *  Rendered here, so there is no file to load when one is due. */
 export type VoiceTone = 'sent' | 'unsent';
 
-/** One stroke on a small singing bowl. */
-export interface Stroke {
+/** One tap on a small wooden block. */
+export interface Tap {
 	/** Its lowest tone, in Hz. */
 	hz: number;
 	atMs: number;
@@ -12,26 +12,30 @@ export interface Stroke {
 	gain: number;
 }
 
-/** Rising when sent, falling when not. */
-export const TONES: Record<VoiceTone, readonly Stroke[]> = {
+/** Rising when sent, low and level when not. */
+export const TONES: Record<VoiceTone, readonly Tap[]> = {
 	sent: [
-		{ hz: 330, atMs: 0, ms: 420, gain: 0.076 },
-		{ hz: 440, atMs: 120, ms: 470, gain: 0.109 }
+		{ hz: 349, atMs: 0, ms: 200, gain: 0.125 },
+		{ hz: 440, atMs: 100, ms: 260, gain: 0.156 }
 	],
 	unsent: [
-		{ hz: 392, atMs: 0, ms: 380, gain: 0.117 },
-		{ hz: 294, atMs: 150, ms: 440, gain: 0.146 }
+		{ hz: 294, atMs: 0, ms: 220, gain: 0.226 },
+		{ hz: 294, atMs: 150, ms: 260, gain: 0.226 }
 	]
 };
 
-/** The tones of a bowl, each as [pitch over the lowest, level, share of the
+/** The tones of the block, each as [pitch over the lowest, level, share of the
  *  ring it lasts]. The upper ones are what a phone speaker still plays. */
-const BOWL: readonly [number, number, number][] = [
-	[1, 0.8, 1],
-	[1.006, 0.4, 1],
-	[2.71, 0.42, 0.7],
-	[5.15, 0.14, 0.4]
+const WOOD: readonly [number, number, number][] = [
+	[1, 1, 0.55],
+	[2.57, 0.45, 0.3],
+	[4.9, 0.12, 0.15]
 ];
+
+/** The knock of the mallet: a little dull noise. */
+const KNOCK = 0.8;
+const KNOCK_MS = 7;
+const KNOCK_HZ = 977;
 
 /** Every pitch in each sound. */
 export const TONE_HZ: Record<VoiceTone, readonly number[]> = {
@@ -39,36 +43,41 @@ export const TONE_HZ: Record<VoiceTone, readonly number[]> = {
 	unsent: pitches(TONES.unsent)
 };
 
-function pitches(strokes: readonly Stroke[]): number[] {
-	return strokes.flatMap(({ hz }) => BOWL.map(([ratio]) => hz * ratio));
+function pitches(taps: readonly Tap[]): number[] {
+	return taps.flatMap(({ hz }) => WOOD.map(([ratio]) => hz * ratio));
 }
 
 /** In whisper mode the room is quiet. */
 const QUIET = 0.5;
-const ATTACK_MS = 35;
+const ATTACK_MS = 3;
 const RELEASE_MS = 20;
-/** How far a stroke has faded by its end. */
+/** How far a tap has faded by its end. */
 const FADE = 5.5;
 
 export function renderTone(
-	strokes: readonly Stroke[],
+	taps: readonly Tap[],
 	sampleRate: number,
 	quiet = false
 ): Float32Array<ArrayBuffer> {
 	const at = (ms: number) => Math.round((ms * sampleRate) / 1000);
-	const out = new Float32Array(Math.max(...strokes.map((s) => at(s.atMs) + at(s.ms))));
-	for (const s of strokes) {
-		const length = at(s.ms);
-		const gain = quiet ? s.gain * QUIET : s.gain;
+	const out = new Float32Array(Math.max(...taps.map((t) => at(t.atMs) + at(t.ms))));
+	const dull = 1 - Math.exp((-2 * Math.PI * KNOCK_HZ) / sampleRate);
+	for (const tap of taps) {
+		const length = at(tap.ms);
+		const gain = quiet ? tap.gain * QUIET : tap.gain;
+		let seed = 569;
+		let knock = 0;
 		for (let i = 0; i < length; i++) {
 			const attack = Math.sin((Math.PI / 2) * Math.min(1, i / at(ATTACK_MS))) ** 2;
 			const release = Math.min(1, (length - i) / at(RELEASE_MS));
-			let wave = 0;
-			for (const [ratio, level, ring] of BOWL) {
+			seed = (seed * 16_807) % 2_147_483_647;
+			knock += ((2 * seed) / 2_147_483_647 - 1 - knock) * dull;
+			let wave = KNOCK * knock * Math.exp(-i / at(KNOCK_MS));
+			for (const [ratio, level, ring] of WOOD) {
 				const fade = Math.exp((-FADE * i) / (length * ring));
-				wave += level * fade * Math.sin((2 * Math.PI * s.hz * ratio * i) / sampleRate);
+				wave += level * fade * Math.sin((2 * Math.PI * tap.hz * ratio * i) / sampleRate);
 			}
-			out[at(s.atMs) + i] += gain * attack * release * wave;
+			out[at(tap.atMs) + i] += gain * attack * release * wave;
 		}
 	}
 	return out;

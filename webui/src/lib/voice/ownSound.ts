@@ -1,14 +1,16 @@
 import { rms } from './pcm';
 
 /** What a frame must hold besides our sound to count as someone else: a share
- *  of its level, and more than the room did before. */
+ *  of its level, and more than the room did before. A whisper may be no louder
+ *  than a fan, and together they are 1.4 times as loud. */
 const SHARE = 0.4;
-const OVER_ROOM = 2.5;
+const OVER_ROOM = 1.25;
 /** Taking out the tones takes this share of anything else at most; a frame too
  *  short for that tells nothing. */
 const MIN_ROOM = 5;
-/** A small speaker adds these to a tone it plays loud. */
+/** A small speaker adds these to a low tone it plays loud. */
 const DISTORTION = [2, 3];
+const LOW_HZ = 500;
 
 /** Tells our own sound, as the microphone hears it, from anything else. The
  *  detector takes any low, warm sound for a voice; but which tones are in ours
@@ -19,7 +21,7 @@ export class OwnSound {
 
 	constructor(hz: readonly number[], frameLength: number, sampleRate: number) {
 		this.rest = new Float32Array(frameLength);
-		const tones = new Set(hz.flatMap((f) => [f, ...DISTORTION.map((n) => f * n)]));
+		const tones = new Set(hz.flatMap((f) => (f < LOW_HZ ? [f, ...DISTORTION.map((n) => f * n)] : [f])));
 		for (const f of tones) {
 			if (f >= sampleRate / 2) continue;
 			// Each tone in both phases, steady and swelling or fading.
