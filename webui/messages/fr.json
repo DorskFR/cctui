@@ -3006,6 +3006,8 @@
 	"settings_voice_speed_label": "Vitesse de lecture",
 	"settings_voice_autosend_label": "Envoyer la dictée automatiquement",
 	"settings_voice_autosend_help": "Envoie le message transcrit dès que vous arrêtez de parler au lieu de le laisser dans la zone de saisie.",
+	"settings_voice_multi_label": "Parler avec plusieurs sessions (bêta)",
+	"settings_voice_multi_help": "En mode vocal, dites « passe à » ou « demande à » suivi du nom d’une session pour parler avec elle. Chacune a sa voix. Les autres vous préviennent quand elles ont une réponse : dites « suivant » pour l’entendre. Prend effet au prochain démarrage du mode vocal.",
 	"settings_voice_sent_sound_label": "Son à l’envoi d’un message",
 	"settings_voice_sent_sound_help": "En mode vocal, deux petits coups de bois, montants, dès que ce que vous avez dit est parvenu à la session, et deux graves si rien n’a été envoyé ou compris.",
 	"settings_voice_bargein_label": "Interrompre en parlant",

@@ -24,3 +24,17 @@ import Clip from '../../../components/Clip.astro';
 ## How it works
 
 The server runs a speech service for transcription and synthesis, configured under **Settings › Voice**. During a live voice session the gateway tees the agent's streamed text into the voice engine, so speech starts while the turn is still being written; playback state drives the voice UI. Dictation and voice notes use the same service through the normal REST routes.
+
+## Several sessions, one conversation (beta)
+
+Turn on **Settings › Voice › Talk with several sessions**, then start live voice. What you say goes to the session you are with until you name another:
+
+| Say | What happens |
+| --- | --- |
+| "Switch to backlog" | You speak with that session. It says its name in its own voice. |
+| "Ask backlog what is left", "Backlog, what is left?" | The same, and it gets the message. |
+| "Next" | You hear the answer that has waited longest, and speak with its session. |
+| "Wrong session, I meant backlog" | The first session is told to ignore the message; the other gets it. |
+| "Go back", "Who am I talking to?", "List sessions" | As they say. |
+
+Any part of a session's name will do. When two match, you are asked which one. When only a common word matches ("ask the router …"), you are asked before anything is sent: "no" keeps the message in the session you are with. A session you left tells you when it has an answer, and waits. Permission questions are answered on screen.

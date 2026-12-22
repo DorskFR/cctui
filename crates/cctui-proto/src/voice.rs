@@ -108,6 +108,11 @@ pub enum VoiceServerMsg {
         sent: bool,
     },
     Pong {},
+    /// What the user says goes to this session from now on.
+    Session {
+        session_id: String,
+        name: String,
+    },
     /// The first `utterances` of the conversation are dealt with, and the
     /// previous connection sends nothing more.
     Resumed {

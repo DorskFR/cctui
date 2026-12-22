@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { renderTone, TonePlayer, TONES } from './tones';
+import { renderTone, sessionPitch, TonePlayer, TONES } from './tones';
 
 const RATE = 48_000;
 const ms = (n: number) => (n * RATE) / 1000;
@@ -33,6 +33,15 @@ describe('voice tones', () => {
 			expect(Math.max(...quiet.map(Math.abs))).toBeCloseTo(peak / 2, 3);
 		});
 	}
+
+	it('gives sessions their own pitch, never above the usual one', () => {
+		const pitches = Array.from({ length: 40 }, (_, i) => sessionPitch(`session-${i}`));
+		expect(Math.max(...pitches)).toBe(1);
+		expect(new Set(pitches).size).toBe(4);
+		expect(sessionPitch('session-3')).toBe(pitches[3]);
+		const low = renderTone(TONES.sent, RATE, false, 0.71).subarray(0, ms(95));
+		expect(level(low, 349 * 0.71)).toBeGreaterThan(2 * level(low, 349));
+	});
 
 	it('is two taps: rising when sent, low and level when not', () => {
 		const sent = renderTone(TONES.sent, RATE);

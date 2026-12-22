@@ -106,6 +106,8 @@ function harness(
 		chunker?: Partial<ChunkerOptions>;
 		playingElsewhere?: () => boolean;
 		sentSound?: boolean;
+		multi?: boolean;
+		moved?: (id: string, name: string) => void;
 	} = {}
 ) {
 	let socket: FakeSocket | null = null;
@@ -142,6 +144,7 @@ function harness(
 		player: player as unknown as SpeechPlayer,
 		playingElsewhere: opts.playingElsewhere,
 		tones,
+		moved: opts.moved,
 		wakeLock: async () => release,
 		prefs: () => ({
 			...DEFAULT_VOICE,
@@ -149,7 +152,8 @@ function harness(
 			bargeIn: opts.bargeIn ?? true,
 			language: opts.language ?? 'auto',
 			mode: opts.whisper ? 'whisper' : 'voice',
-			sentSound: opts.sentSound ?? true
+			sentSound: opts.sentSound ?? true,
+			multi: opts.multi ?? false
 		}),
 		chunker: {
 			sampleRate: 1000,
@@ -1942,12 +1946,51 @@ describe('LiveVoice says by sound what became of a message', () => {
 		const h = await live({ whisper: true });
 		speak(h, [0.1, 0.1]);
 		delivered(h, 1);
-		expect(h.tones.play).toHaveBeenLastCalledWith('sent', true);
+		expect(h.tones.play).toHaveBeenLastCalledWith('sent', true, 1);
 		for (const opts of [{ sentSound: false }, { playingElsewhere: () => true }]) {
 			const off = await live(opts);
 			delivered(off, 1);
 			delivered(off, 2, false);
 			expect(played(off)).toEqual([]);
 		}
+	});
+});
+
+describe('LiveVoice with several sessions', () => {
+	it('names only the session it starts in unless several are asked for', async () => {
+		const one = harness();
+		await one.voice.start('a');
+		expect(one.socket?.url).not.toContain('multi');
+		const many = harness({ multi: true });
+		await many.voice.start('a');
+		expect(many.socket?.url).toContain('session=a&multi=true');
+		one.voice.stop();
+		many.voice.stop();
+	});
+
+	it('goes on with the session the server moved to, there after a reconnect too', async () => {
+		vi.useFakeTimers();
+		const moved = vi.fn();
+		const h = harness({ multi: true, moved });
+		await h.voice.start('a');
+		h.socket?.open();
+		await h.settle();
+		h.socket?.frame({ type: 'speak_start', line_id: '1-1', text: 'Long story.' });
+		h.player.stop.mockClear();
+		h.socket?.frame({ type: 'session', session_id: 'b', name: 'Backlog' });
+		expect(moved).toHaveBeenCalledWith('b', 'Backlog');
+		expect(h.player.stop).toHaveBeenCalledOnce();
+		h.player.begin.mockClear();
+		h.socket?.frame({ type: 'speak_start', line_id: '1-2', text: 'Stale.' });
+		expect(h.player.begin).not.toHaveBeenCalled();
+		h.socket?.frame({ type: 'speak_start', line_id: '2-1', text: 'Backlog.' });
+		expect(h.player.begin).toHaveBeenCalledWith('2-1');
+		const first = h.socket;
+		first?.onclose?.({ code: 1006 } as CloseEvent);
+		vi.advanceTimersByTime(500);
+		expect(h.socket).not.toBe(first);
+		expect(h.socket?.url).toContain('session=b&multi=true');
+		h.voice.stop();
+		vi.useRealTimers();
 	});
 });
