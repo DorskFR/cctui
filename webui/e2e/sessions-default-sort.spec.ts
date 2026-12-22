@@ -45,7 +45,7 @@ test('the default sort and the tiles sort can be changed and survive a reload', 
 	await page.setViewportSize({ width: 1600, height: 900 });
 	await page.goto('/sessions?view=list');
 	const defaultSort = page.locator('[data-journey="default-sort"]');
-	await expect(defaultSort).toHaveText(/Default sort: Recent activity/);
+	await expect(defaultSort).toHaveAccessibleName(/^Default sort: Recent activity · (Asc|Desc)ending$/);
 	expect(await rows(page, 'working')).toEqual([id(3), id(6)]);
 	expect(await rows(page, 'blocked')).toEqual([id(1), id(4)]);
 
@@ -55,7 +55,7 @@ test('the default sort and the tiles sort can be changed and survive a reload', 
 
 	await pick(page, '[data-journey="default-sort"]', 'Name');
 	await pick(page, '[data-journey="default-sort"]', 'Name');
-	await expect(defaultSort).toHaveText(/Default sort: Name/);
+	await expect(defaultSort).toHaveAccessibleName(/^Default sort: Name · (Asc|Desc)ending$/);
 	await expect(defaultSort.getByLabel('Descending')).toBeVisible();
 	expect(await rows(page, 'blocked')).toEqual([id(4), id(1)]);
 	expect(await rows(page, 'working')).toEqual([id(6), id(3)]);
@@ -65,26 +65,26 @@ test('the default sort and the tiles sort can be changed and survive a reload', 
 		.poll(() => saved())
 		.toMatchObject({ sort: 'name', sortDir: 'desc', sectionSorts: { working: { sort: 'created' } } });
 	await page.reload();
-	await expect(defaultSort).toHaveText(/Default sort: Name/);
+	await expect(defaultSort).toHaveAccessibleName(/^Default sort: Name · (Asc|Desc)ending$/);
 	await expect(defaultSort.getByLabel('Descending')).toBeVisible();
 	expect(await rows(page, 'blocked')).toEqual([id(4), id(1)]);
 	expect(await rows(page, 'working')).toEqual([id(6), id(3)]);
 
 	await page.goto('/sessions?view=tiles');
 	const tilesSort = page.locator('[data-journey="tiles-sort"]');
-	await expect(tilesSort).toHaveText(/Sort: Name/);
+	await expect(tilesSort).toHaveAccessibleName(/^Sort: Name · (Asc|Desc)ending$/);
 	await pick(page, '[data-journey="tiles-sort"]', 'Created');
-	await expect(tilesSort).toHaveText(/Sort: Created/);
+	await expect(tilesSort).toHaveAccessibleName(/^Sort: Created · (Asc|Desc)ending$/);
 	await page.screenshot({ path: info.outputPath('tiles-sort.png') });
 
 	await expect
 		.poll(() => saved()?.sectionSorts['view:tiles'])
 		.toMatchObject({ sort: 'created' });
 	await page.reload();
-	await expect(tilesSort).toHaveText(/Sort: Created/);
+	await expect(tilesSort).toHaveAccessibleName(/^Sort: Created · (Asc|Desc)ending$/);
 
 	await page.goto('/sessions?view=list');
-	await expect(defaultSort).toHaveText(/Default sort: Name/);
+	await expect(defaultSort).toHaveAccessibleName(/^Default sort: Name · (Asc|Desc)ending$/);
 	expect(errors).toEqual([]);
 });
 
@@ -99,6 +99,7 @@ test('on a phone the default sort lives in the ⋯ menu and search keeps its wid
 	const search = page.locator('[data-journey="search"] input');
 	await expect(search).toBeVisible();
 	expect((await search.boundingBox())!.width).toBeGreaterThanOrEqual(160);
+	expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
 	await expect(page.locator('[data-journey="default-sort"]').filter({ visible: true })).toHaveCount(0);
 	await page.screenshot({ path: info.outputPath('after-390.png') });
 	expect(await rows(page, 'blocked')).toEqual([id(1), id(4)]);
@@ -119,7 +120,45 @@ test('on a phone the default sort lives in the ⋯ menu and search keeps its wid
 	await page.keyboard.press('Escape');
 	await page.setViewportSize({ width: 1600, height: 900 });
 	const inline = page.locator('[data-journey="default-sort"]').filter({ visible: true });
-	await expect(inline).toHaveText(/Default sort: Name/);
+	await expect(inline).toHaveAccessibleName(/^Default sort: Name · (Asc|Desc)ending$/);
 	await page.screenshot({ path: info.outputPath('after-1600.png') });
 	expect(errors).toEqual([]);
 });
+
+for (const { view, journey, name } of [
+	{ view: 'list', journey: 'default-sort', name: /^Default sort: Recent activity · (Asc|Desc)ending$/ },
+	{ view: 'tiles', journey: 'tiles-sort', name: /^Sort: Recent activity · (Asc|Desc)ending$/ }
+]) {
+	test(`the ${view} sort is an icon the size of its neighbours, on a one-row toolbar`, async ({
+		page
+	}, info) => {
+		await stubApi(page, sessions);
+		await page.setViewportSize({ width: 1680, height: 1034 });
+		await page.goto(`/sessions?view=${view}`);
+		const trigger = page.locator(`[data-journey="${journey}"]`);
+		await expect(trigger).toBeVisible();
+		await page.evaluate(() => document.fonts.ready);
+		await page.screenshot({ path: info.outputPath(`toolbar-${view}-1680.png`) });
+
+		const box = (await trigger.boundingBox())!;
+		const neighbour = (await page.locator('[data-journey="sections"] button').first().boundingBox())!;
+		expect(box.width).toBeLessThanOrEqual(neighbour.width + 2);
+		expect(Math.abs(box.height - neighbour.height)).toBeLessThanOrEqual(2);
+		await expect(trigger).toHaveAccessibleName(name);
+		await expect(trigger).toHaveAttribute('title', name);
+
+		const items = await page
+			.locator('.bar')
+			.filter({ has: page.locator('[data-journey="search"]') })
+			.evaluate((bar) =>
+				[...bar.children]
+					.map((el) => el.getBoundingClientRect())
+					.filter((r) => r.width > 0 && r.height > 0)
+					.map((r) => ({ top: r.top, bottom: r.bottom }))
+			);
+		expect(items.length).toBeGreaterThan(3);
+		expect(Math.max(...items.map((i) => i.top)), 'toolbar items share one row').toBeLessThan(
+			Math.min(...items.map((i) => i.bottom))
+		);
+	});
+}

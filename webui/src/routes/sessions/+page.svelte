@@ -334,6 +334,7 @@
 	{#if sp.tiles}
 		<SessionSortMenu
 			{menu}
+			toolbar
 			sort={sp.tileSort.sort}
 			sortDir={sp.tileSort.sortDir}
 			onsort={sp.selectTileSort}
@@ -343,6 +344,7 @@
 	{:else}
 		<SessionSortMenu
 			{menu}
+			toolbar
 			sort={sp.sortState.sort}
 			sortDir={sp.sortState.sortDir}
 			onsort={sp.selectDefaultSort}

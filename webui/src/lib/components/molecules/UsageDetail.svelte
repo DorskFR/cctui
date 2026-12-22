@@ -23,11 +23,13 @@
 <div class="detail">
 	<ul class="rows">
 		{#each rows as row (row.entry.providerId)}
-			<li class="row">
+			<li class="usage-row">
 				<span class="who">
-					<AdapterIcon provider={row.entry.provider} size={14} />
-					<Text size="sm" truncate>{row.entry.accountName}</Text>
-					<ResetSoonChip rows={usageOf(row.entry.providerId)} {onnavigate} />
+					<span class="account">
+						<AdapterIcon provider={row.entry.provider} size={14} />
+						<Text size="sm" truncate title={row.entry.accountName}>{row.entry.accountName}</Text>
+					</span>
+					<span class="resets"><ResetSoonChip rows={usageOf(row.entry.providerId)} {onnavigate} /></span>
 				</span>
 				<span class="vals">
 					{#each row.readings as r (r.window)}
@@ -62,22 +64,43 @@
 		flex-direction: column;
 		gap: var(--sp-2);
 	}
-	.row {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: var(--sp-3);
+	/* Top-aligned: a badge wrapped under the name may run wider than its column,
+	   into the empty space below the readings. */
+	.usage-row {
+		display: grid;
+		grid-template-columns: minmax(5rem, 1fr) auto;
+		align-items: start;
+		column-gap: var(--sp-3);
 	}
 	.who {
-		display: inline-flex;
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: var(--sp-1) var(--sp-2);
+		min-width: 0;
+	}
+	.account {
+		display: flex;
 		align-items: center;
 		gap: var(--sp-2);
 		min-width: 0;
+		max-width: 100%;
+	}
+	/* The badge caps itself at 100% of its parent: without a parent sized to its
+	   text, the pill stops at the name column and the text runs out of it. */
+	.resets {
+		display: flex;
+		flex: none;
+		width: max-content;
+	}
+	.resets:empty {
+		display: none;
 	}
 	.vals {
-		display: inline-flex;
-		gap: var(--sp-4);
-		flex: none;
+		display: flex;
+		flex-wrap: wrap;
+		justify-content: flex-end;
+		gap: var(--sp-1) var(--sp-4);
 	}
 	.reading {
 		display: inline-flex;
@@ -89,7 +112,8 @@
 		width: 32px;
 	}
 	.pct {
+		display: flex;
+		justify-content: flex-end;
 		min-width: 3.5ch;
-		text-align: right;
 	}
 </style>
