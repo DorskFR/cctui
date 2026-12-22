@@ -1,8 +1,9 @@
 import { m } from '#lib/paraglide/messages.js';
 import type { LiveVoice } from '#lib/voice/liveVoice.svelte.ts';
 
-export function liveLabel(voice: Pick<LiveVoice, 'status' | 'muted'>): string {
+export function liveLabel(voice: Pick<LiveVoice, 'status' | 'muted'> & { paused?: boolean }): string {
 	if (voice.muted && voice.status === 'listening') return m.composer_voice_muted();
+	if (voice.paused && voice.status === 'listening') return m.voice_live_paused();
 	switch (voice.status) {
 		case 'warming':
 			return m.voice_live_warming();

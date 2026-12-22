@@ -19,19 +19,48 @@
 	 *  to stay above the bubble. */
 	$effect(() => {
 		const root = document.documentElement.style;
-		root.setProperty('--voice-bubble-h', `${height + GAP_PX}px`);
 		root.setProperty(
 			'--voice-bubble-top',
-			`calc(max(var(--bottom-chrome), var(--composer-clear, 0px)) + ${height + GAP_PX}px)`
+			`calc(max(var(--bottom-chrome), var(--composer-row-clear, 0px)) + ${height + GAP_PX}px)`
 		);
 		return () => {
-			root.removeProperty('--voice-bubble-h');
 			root.removeProperty('--voice-bubble-top');
 		};
 	});
 
+	let el = $state<HTMLElement>();
+	const DOUBLE_TAP_MS = 400;
+
+	/** The bubble goes away under the finger: the second half of a double tap
+	 *  must not press what was beneath it. */
+	function shield() {
+		const box = el?.getBoundingClientRect();
+		if (!box) return;
+		const swallow = (e: MouseEvent) => {
+			const inside =
+				e.clientX >= box.left && e.clientX <= box.right && e.clientY >= box.top && e.clientY <= box.bottom;
+			if (!inside || el?.contains(e.target as Node)) return;
+			e.preventDefault();
+			e.stopPropagation();
+		};
+		window.addEventListener('click', swallow, true);
+		setTimeout(() => window.removeEventListener('click', swallow, true), DOUBLE_TAP_MS);
+	}
+
 	function open() {
-		if (session.sessionId) void goto(sessionHref(session.sessionId));
+		if (!session.sessionId) return;
+		shield();
+		void goto(sessionHref(session.sessionId));
+	}
+
+	function stop() {
+		shield();
+		const focused = el?.contains(document.activeElement);
+		session.end();
+		if (!focused) return;
+		const main = document.querySelector<HTMLElement>('main');
+		main?.setAttribute('tabindex', '-1');
+		main?.focus({ preventScroll: true });
 	}
 </script>
 
@@ -43,6 +72,7 @@
 	data-status={voice.status}
 	style:--bubble-dock={dockRight ?? '0px'}
 	bind:offsetHeight={height}
+	bind:this={el}
 >
 	<Button
 		variant="ghost"
@@ -76,7 +106,7 @@
 		variant="ghost"
 		label={m.voice_live_stop()}
 		title={m.voice_live_stop()}
-		onclick={() => session.end()}
+		onclick={stop}
 	/>
 </div>
 
@@ -85,7 +115,7 @@
 	.bubble {
 		position: fixed;
 		right: calc(var(--bubble-dock) + var(--safe-right, 0px) + var(--sp-2));
-		bottom: calc(max(var(--bottom-chrome), var(--composer-clear, 0px)) + var(--sp-2));
+		bottom: calc(max(var(--bottom-chrome), var(--composer-row-clear, 0px)) + var(--sp-2));
 		z-index: calc(var(--z-drawer) + 1);
 		display: flex;
 		align-items: center;

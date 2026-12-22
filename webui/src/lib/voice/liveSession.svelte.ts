@@ -4,7 +4,7 @@
 import { settings } from '#lib/settings.svelte.ts';
 import { LiveVoice, type LiveStatus } from './liveVoice.svelte.ts';
 import { ttsMime } from './mime.ts';
-import { isPlayingAloud } from './playback.ts';
+import { isDictating, isPlayingAloud } from './playback.ts';
 import { SpeechPlayer } from './player.ts';
 import { acquireWakeLock } from './wakeLock.ts';
 
@@ -40,7 +40,7 @@ export class LiveSession {
 					speaker: () => settings.voice.speakerId
 				}),
 				wakeLock: acquireWakeLock,
-				playingElsewhere: isPlayingAloud,
+				playingElsewhere: () => isPlayingAloud() || isDictating(),
 				prefs: () => settings.voice
 			});
 	}
@@ -71,6 +71,11 @@ export class LiveSession {
 		this.sessionId = id;
 		this.sessionName = name;
 		void this.voice.start(id);
+	}
+
+	/** The session was renamed. */
+	rename(name: string) {
+		if (this.active) this.sessionName = name;
 	}
 
 	/** `keep` delivers what was just said. */

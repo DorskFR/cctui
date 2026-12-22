@@ -185,18 +185,15 @@ const LAYOUTS: [string, { width: number; height: number }, Record<string, unknow
 	['drawer', { width: 1280, height: 844 }, {}, [at(4)]],
 	['navigation on top', { width: 1280, height: 844 }, { nav: 'top' }, ['/sessions', at(4)]],
 	['conversation docked right', { width: 1440, height: 900 }, { conversationDock: docked }, [at(4), '/settings']],
-	['tiles', { width: 1440, height: 900 }, {}, ['/sessions']],
 	['new session docked right', { width: 1440, height: 900 }, { spawnDock: docked }, ['/sessions', at(4)]]
 ];
 for (const [name, viewport, settings, hrefs] of LAYOUTS) {
 	test(`the bubble covers no control: ${name}`, async ({ page }) => {
 		const socks = await setup(page, { ...settings, toastPosition: 'bottom-right' });
 		await page.setViewportSize(viewport);
-		// Session 29 is on no tile: the first nine are.
-		await goVoice(page, name === 'tiles' ? 29 : 1);
+		await goVoice(page, 1);
 		for (const href of hrefs) {
 			await visit(page, href);
-			if (name === 'tiles') await page.getByRole('radio', { name: 'tiles' }).click();
 			await expect(bubble(page)).toBeVisible();
 			await page.waitForTimeout(600);
 			socks[0].ws.send(JSON.stringify({ type: 'error', message: `speech failed at ${href}` }));
@@ -225,6 +222,41 @@ for (const [name, viewport, settings, hrefs] of LAYOUTS) {
 		}
 	});
 }
+
+test('in tiles the bubble keeps to the bottom right, over the last row of composers', async ({ page }) => {
+	test.setTimeout(90_000);
+	await setup(page);
+	await page.setViewportSize({ width: 1440, height: 900 });
+	await goVoice(page, 29);
+	await visit(page, '/sessions');
+	await page.getByRole('radio', { name: 'tiles' }).click();
+	const counts = new Set<number>();
+	for (const viewport of [
+		{ width: 1280, height: 844 },
+		{ width: 1440, height: 900 },
+		{ width: 1700, height: 900 },
+		{ width: 1920, height: 1080 },
+		{ width: 2560, height: 1440 }
+	]) {
+		await page.setViewportSize(viewport);
+		await page.waitForTimeout(500);
+		const tiles = page.locator('[data-journey="session-tiles"] .tile');
+		counts.add(await tiles.count());
+		if (SHOTS) await page.screenshot({ path: `${SHOTS}/tiles-${await tiles.count()}-${viewport.width}.png` });
+		const box = (await bubble(page).boundingBox())!;
+		const composers = await page
+			.locator('[data-journey="composer"]')
+			.evaluateAll((els) => els.map((e) => e.getBoundingClientRect().toJSON()));
+		const last = Math.max(...composers.map((c) => c.bottom));
+		const top = Math.min(...composers.filter((c) => c.bottom > last - 8).map((c) => c.top));
+		expect(top - (box.y + box.height)).toBeGreaterThanOrEqual(0);
+		expect(top - (box.y + box.height)).toBeLessThan(24);
+		expect(viewport.width - (box.x + box.width)).toBeLessThan(24);
+		const controls = await page.locator('[data-journey="session-tiles"]').locator('button, textarea').all();
+		for (const c of controls) if (await c.isVisible()) await apart(bubble(page), c);
+	}
+	expect([...counts].sort((a, b) => a - b)).toEqual(expect.arrayContaining([2, 3, 4]));
+});
 
 test('nothing in the conversation but its own controls ends voice', async ({ page }) => {
 	const socks = await setup(page);
@@ -292,6 +324,97 @@ test('a reply keeps playing in the bubble, and a lost connection comes back', as
 	const states = await page.evaluate(() => (globalThis as Spied).states);
 	expect(states.slice(states.findIndex((s) => s.active)).every((s) => s.active)).toBe(true);
 	expect(states.map((s) => s.status)).toContain('reconnecting');
+});
+
+test('dictating in another session is not heard by the live one', async ({ page }) => {
+	const socks = await setup(page);
+	await page.route('**/api/v1/voice/transcribe', (r) => r.fulfill({ json: { text: 'dictated words' } }));
+	await page.setViewportSize({ width: 1280, height: 844 });
+	await goVoice(page, 1);
+	await visit(page, at(4));
+	await waitForDrawerOpen(page);
+	await page.getByRole('button', { name: 'Voice modes' }).click();
+	await page.getByRole('menuitemcheckbox', { name: 'Mic' }).click();
+	await expect(page.locator('[data-journey="voice-recording"]')).toBeVisible();
+	await expect(bubble(page)).toContainText('Paused');
+	const before = socks[0].audio;
+	// The fake microphone beeps every second, loud enough for the detector.
+	await page.waitForTimeout(4000);
+	expect(socks[0].audio).toBe(before);
+	await page.locator('[data-journey="voice-controls"] > button').first().click();
+	await expect(page.locator('[data-journey="composer"] textarea')).toHaveValue(/dictated words/);
+	await expect(bubble(page)).toContainText('Listening');
+});
+
+test('the bubble leaves a save bar, and the end of a page, in reach', async ({ page }) => {
+	await setup(page);
+	await page.setViewportSize({ width: 1280, height: 800 });
+	await goVoice(page, 1);
+	await visit(page, '/context');
+	await page.getByRole('button', { name: 'New entry' }).first().click();
+	await page.getByRole('textbox').last().fill('a');
+	const save = page.locator('[data-journey="save-bar"]');
+	await expect(save).toBeVisible();
+	await page.waitForTimeout(400);
+	if (SHOTS) await page.screenshot({ path: `${SHOTS}/save-bar.png` });
+	await apart(bubble(page), save);
+
+	await page.setViewportSize({ width: 390, height: 844 });
+	await page.goto(at(1));
+	await startVoice(page);
+	await visit(page, '/settings');
+	await expect(bubble(page)).toBeVisible();
+	await page.waitForTimeout(400);
+	await page.evaluate(() => scrollTo(0, document.documentElement.scrollHeight));
+	await page.waitForTimeout(300);
+	if (SHOTS) await page.screenshot({ path: `${SHOTS}/page-end.png` });
+	const end = await page
+		.locator('main button:visible, main select:visible, main input:visible')
+		.evaluateAll((els) => Math.max(...els.map((e) => e.getBoundingClientRect().bottom)));
+	expect(end).toBeLessThanOrEqual((await bubble(page).boundingBox())!.y);
+});
+
+test('a double tap on the bubble presses nothing beneath it', async ({ page }) => {
+	await setup(page);
+	await page.setViewportSize({ width: 390, height: 844 });
+	for (const name of ['Leave voice mode', /^Back to/]) {
+		await goVoice(page, 1);
+		await visit(page, '/sessions');
+		const b = (await bubble(page).getByRole('button', { name }).boundingBox())!;
+		const [x, y] = [b.x + b.width / 2, b.y + b.height / 2];
+		await page.mouse.click(x, y);
+		await page.waitForTimeout(60);
+		await page.mouse.click(x, y);
+		await page.waitForTimeout(800);
+		expect(new URL(page.url()).pathname).toBe(typeof name === 'string' ? '/sessions' : at(1));
+	}
+});
+
+test('the bubble follows a rename, and voice ends with its session', async ({ page }) => {
+	test.setTimeout(180_000);
+	const socks = await setup(page);
+	const row = { ...SESSIONS[1] };
+	let gone = false;
+	const rows = () => SESSIONS.filter((s) => s.id !== row.id).concat(gone ? [] : [row]);
+	await page.route(/\/api\/v1\/sessions(\?|$)/, (r) => r.fulfill({ json: { sessions: rows(), total: 30 } }));
+	await page.route(`**/api/v1/sessions/${row.id}`, (r) =>
+		gone ? r.fulfill({ status: 404, json: { error: 'not found' } }) : r.fulfill({ json: row })
+	);
+	await page.setViewportSize({ width: 1280, height: 844 });
+	await goVoice(page, 1);
+	await visit(page, '/settings');
+	const refetch = () => page.evaluate(() => dispatchEvent(new Event('online')));
+	row.name = 'a better name';
+	await visit(page, '/sessions');
+	await refetch();
+	await expect(bubble(page)).toContainText('a better name', { timeout: 70_000 });
+	gone = true;
+	await visit(page, '/settings');
+	await visit(page, '/sessions');
+	await expect(bubble(page)).toHaveCount(0, { timeout: 70_000 });
+	await expect(page.locator('.toaster-host .toast')).toContainText('a better name');
+	await expect.poll(() => mics(page)).toBe(0);
+	expect(socks).toHaveLength(1);
 });
 
 test('a native shell can mute and stop voice, and is told', async ({ page }) => {

@@ -441,6 +441,7 @@ describe('LiveVoice', () => {
 		note = true;
 		hears(h.cb, 3200, USER, 0.9);
 		expect(sent()).toEqual([320]);
+		expect(h.voice.paused).toBe(true);
 		note = false;
 		h.cb?.onSpeechEnd();
 		h.cb?.onSpeechStart();
@@ -1451,10 +1452,47 @@ describe('LiveVoice reconnect', () => {
 	it('does not repeat what the server has passed on', async () => {
 		const h = await live();
 		speech(h);
-		h.socket?.frame({ type: 'transcript', text: 'hello' });
-		h.socket?.frame({ type: 'state', state: 'thinking' });
+		h.socket?.frame({ type: 'delivered', utterances: 1, sent: true });
 		h.socket?.drop();
 		expect(kinds(back(h).sent)).toEqual(['mode']);
+	});
+
+	it('repeats exactly what is undelivered, however busy the agent, over several losses', async () => {
+		const h = await live();
+		h.socket?.frame({ type: 'state', state: 'thinking' });
+		speech(h, 320);
+		speech(h, 640);
+		h.socket?.frame({ type: 'transcript', text: 'one' });
+		h.socket?.frame({ type: 'delivered', utterances: 1, sent: true });
+		h.socket?.drop();
+		const second = back(h);
+		expect(kinds(second.sent)).toEqual(['mode', 1280]);
+		speech(h, 960);
+		second.frame({ type: 'delivered', utterances: 1, sent: true });
+		second.drop();
+		const third = back(h);
+		expect(kinds(third.sent)).toEqual(['mode', 1920]);
+		third.frame({ type: 'delivered', utterances: 1, sent: true });
+		third.drop();
+		expect(kinds(back(h).sent)).toEqual(['mode']);
+	});
+
+	it('finishes on the new connection an utterance that began on the old one', async () => {
+		const h = harness({ chunker: { minPartMs: 320, pauseMs: 64, maxPartMs: 28_000 } });
+		await h.voice.start('sess');
+		h.socket?.open();
+		await h.settle();
+		h.cb?.onSpeechStart();
+		hears(h.cb, 320, 0.2, 0.9);
+		hears(h.cb, 64, 0.001, 0.01);
+		const part = kinds(h.socket?.sent ?? []).slice(1);
+		expect(part[0]).toBe('part');
+		h.socket?.drop();
+		hears(h.cb, 160, 0.2, 0.9);
+		h.cb?.onSpeechEnd();
+		const sent = kinds(back(h).sent).slice(1);
+		expect(sent.slice(0, 2)).toEqual(part);
+		expect(sent).toHaveLength(3);
 	});
 
 	it('retries on microphone frames alone, as timers barely run with the screen off', async () => {

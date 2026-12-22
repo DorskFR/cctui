@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it } from 'vitest';
-import { clearanceOf, composerClearance } from './composerClearance';
+import { clearanceOf, composerClearance, pinnedBarClearance } from './composerClearance';
 
 const rect = (top: number, height: number) => ({ top, height, bottom: top + height });
 
@@ -17,6 +17,7 @@ describe('clearanceOf', () => {
 
 describe('composerClearance', () => {
 	const clear = () => document.documentElement.style.getPropertyValue('--composer-clear');
+	const row = () => document.documentElement.style.getPropertyValue('--composer-row-clear');
 
 	afterEach(() => document.body.replaceChildren());
 
@@ -30,9 +31,24 @@ describe('composerClearance', () => {
 		const low = at(innerHeight - 100);
 		const high = at(innerHeight - 150);
 		expect(clear()).toBe('150px');
+		expect(row()).toBe('100px');
 		high();
 		expect(clear()).toBe('100px');
 		low();
 		expect(clear()).toBe('');
+		expect(row()).toBe('');
+	});
+
+	it('counts a sticky bar only while it sticks to the bottom', () => {
+		const el = document.createElement('div');
+		let top = innerHeight - 160;
+		el.getBoundingClientRect = () => new DOMRect(0, top, 10, 50);
+		document.body.append(el);
+		const drop = pinnedBarClearance(el) as () => void;
+		expect(row()).toBe('160px');
+		top = innerHeight - 400;
+		dispatchEvent(new Event('scroll'));
+		expect(row()).toBe('');
+		drop();
 	});
 });

@@ -8,3 +8,13 @@ export function playsAloud(source: object, on: boolean) {
 }
 
 export const isPlayingAloud = (): boolean => playing.size > 0;
+
+const dictating = new Set<object>();
+
+/** The microphone is dictating into a message box: what it hears is for that. */
+export function dictates(source: object, on: boolean) {
+	if (on) dictating.add(source);
+	else dictating.delete(source);
+}
+
+export const isDictating = (): boolean => dictating.size > 0;

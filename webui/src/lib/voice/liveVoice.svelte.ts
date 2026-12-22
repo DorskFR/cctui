@@ -75,6 +75,12 @@ const SPEECH_MSGS: ReadonlySet<string> = new Set([
 	'send_now'
 ]);
 
+interface Utterance {
+	messages: (string | ArrayBuffer)[];
+	bytes: number;
+	over: boolean;
+}
+
 interface Retry {
 	since: number;
 	tries: number;
@@ -101,7 +107,8 @@ export interface LiveVoiceDeps {
 	player: SpeechPlayer;
 	wakeLock: () => Promise<() => void>;
 	prefs: () => VoiceSettings;
-	/** The page plays something else aloud: a voice note, a message read out. */
+	/** The page plays something else aloud (a voice note, a message read out),
+	 *  or dictates elsewhere: what the microphone hears is not for this. */
 	playingElsewhere?: () => boolean;
 	chunker?: Partial<ChunkerOptions>;
 }
@@ -137,11 +144,12 @@ export class LiveVoice {
 	private opened = false;
 	private retry: Retry | null = null;
 	private attemptAt = 0;
-	/** Speech sent or waiting to be, until the server has passed it on. */
-	private unheard: (string | ArrayBuffer)[] = [];
-	private unheardBytes = 0;
-	/** The server transcribed all of `unheard`; it goes out next. */
-	private heard = false;
+	/** What was said, an utterance each, until the server says it is delivered. */
+	private undelivered: Utterance[] = [];
+	/** Utterances this connection has already delivered. */
+	private delivered = 0;
+	/** Something else has the microphone, or plays aloud: nothing is heard. */
+	paused = $state(false);
 	/** Bumped each time the microphone is opened: callbacks of an older one are stale. */
 	private micRun = 0;
 	/** Bumped by each start and end. */
@@ -287,9 +295,9 @@ export class LiveVoice {
 		this.retry = null;
 		this.minGen = 1;
 		this.lineGen = 0;
-		this.heard = false;
-		for (const data of this.unheard) sock.send(data);
-		if (this.unheard.length) this.lastSentAt = Date.now();
+		this.delivered = 0;
+		for (const u of this.undelivered) for (const data of u.messages) sock.send(data);
+		if (this.undelivered.length) this.lastSentAt = Date.now();
 		this.setServer('listening');
 	}
 
@@ -525,7 +533,8 @@ export class LiveVoice {
 	/** Something else starts playing: what was being said is over, and what
 	 *  follows is not the user. */
 	private hearElsewhere() {
-		if (!this.elsewhere) return;
+		this.paused = this.elsewhere;
+		if (!this.paused) return;
 		this.quietAt = Date.now();
 		if (!this.chunker.active) return;
 		this.endSpeech();
@@ -616,8 +625,8 @@ export class LiveVoice {
 		if (!last) {
 			if (!samples.length) return;
 			this.send({ type: 'part' });
-			this.sendBinary(floatToPcm16(samples));
-		} else if (samples.length) this.sendBinary(floatToPcm16(samples));
+			this.sendBinary(floatToPcm16(samples), false);
+		} else if (samples.length) this.sendBinary(floatToPcm16(samples), true);
 		else this.send({ type: 'utterance_end' });
 	}
 
@@ -630,14 +639,12 @@ export class LiveVoice {
 		if (!msg) return;
 		switch (msg.type) {
 			case 'state':
-				if (msg.state === 'thinking' && this.heard) this.forgetSpeech();
 				this.setServer(msg.state);
 				break;
 			case 'transcript':
 				this.transcript = msg.text;
 				this.error = null;
 				if (!this.chunker.active) {
-					this.heard = true;
 					this.awaitingReply = true;
 					if (this.gate.userMessage()) this.dropHeld();
 				}
@@ -656,6 +663,10 @@ export class LiveVoice {
 			}
 			case 'speak_end':
 				this.deps.player.end(msg.line_id);
+				break;
+			case 'delivered':
+				this.undelivered.splice(0, msg.utterances - this.delivered);
+				this.delivered = msg.utterances;
 				break;
 			case 'error':
 				this.error = msg.message;
@@ -708,29 +719,31 @@ export class LiveVoice {
 
 	private send(msg: VoiceClientMsg) {
 		const data = JSON.stringify(msg);
-		if (SPEECH_MSGS.has(msg.type)) this.remember(data);
+		if (SPEECH_MSGS.has(msg.type)) this.remember(data, msg.type === 'utterance_end');
 		if (this.socket?.readyState === 1) this.socket.send(data);
 	}
 
-	private sendBinary(buf: ArrayBuffer) {
-		this.remember(buf);
+	private sendBinary(buf: ArrayBuffer, last: boolean) {
+		this.remember(buf, last);
 		if (this.socket?.readyState === 1) this.socket.send(buf);
 	}
 
-	private remember(data: string | ArrayBuffer) {
-		this.heard = false;
-		this.unheard.push(data);
-		if (typeof data !== 'string') this.unheardBytes += data.byteLength;
-		while (this.unheardBytes > BACKLOG_BYTES) {
-			const old = this.unheard.shift();
-			if (old && typeof old !== 'string') this.unheardBytes -= old.byteLength;
+	private remember(data: string | ArrayBuffer, last: boolean) {
+		let u = this.undelivered.at(-1);
+		if (!u || u.over) {
+			// Alone, these say nothing worth repeating.
+			if (typeof data === 'string' && !last && !data.includes('"part"')) return;
+			u = { messages: [], bytes: 0, over: false };
+			this.undelivered.push(u);
 		}
-	}
-
-	private forgetSpeech() {
-		this.unheard = [];
-		this.unheardBytes = 0;
-		this.heard = false;
+		u.messages.push(data);
+		u.over = last;
+		if (typeof data !== 'string') u.bytes += data.byteLength;
+		let bytes = this.undelivered.reduce((n, { bytes }) => n + bytes, 0);
+		while (bytes > BACKLOG_BYTES && this.undelivered.length > 1) {
+			bytes -= this.undelivered.shift()?.bytes ?? 0;
+			if (!this.retry) this.delivered++;
+		}
 	}
 
 	private fail(message: string) {
@@ -756,7 +769,9 @@ export class LiveVoice {
 		this.guard = null;
 		this.chunker.setLivePartMs(null);
 		this.chunker.setMinPartMs(null);
-		this.forgetSpeech();
+		this.undelivered = [];
+		this.delivered = 0;
+		this.paused = false;
 		this.endAwait();
 		this.server = 'off';
 		this.deps.player.stop();

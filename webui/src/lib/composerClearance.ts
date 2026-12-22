@@ -1,12 +1,24 @@
 import type { Attachment } from 'svelte/attachments';
 
-const clearances = new Map<Element, number>();
+const composers = new Map<Element, { clear: number; bottom: number }>();
+
+/** Composers whose lower edges are this close share the bottom row. */
+const ROW_PX = 8;
+/** A pinned bar is no further than the navigation from the bottom edge. */
+const PINNED_PX = 120;
 
 function publish(): void {
-	const max = Math.max(0, ...clearances.values());
+	const all = [...composers.values()].filter((c) => c.clear > 0);
+	const lowest = Math.max(...all.map((c) => c.bottom));
+	const row = all.filter((c) => c.bottom >= lowest - ROW_PX);
+	set('--composer-clear', all);
+	set('--composer-row-clear', row);
+}
+
+function set(name: string, among: { clear: number }[]) {
 	const root = document.documentElement.style;
-	if (max > 0) root.setProperty('--composer-clear', `${max}px`);
-	else root.removeProperty('--composer-clear');
+	if (among.length) root.setProperty(name, `${Math.max(...among.map((c) => c.clear))}px`);
+	else root.removeProperty(name);
 }
 
 /** How far a composer reaches up from the viewport bottom; one in the upper
@@ -16,11 +28,19 @@ export function clearanceOf(rect: Pick<DOMRect, 'top' | 'bottom' | 'height'>, vi
 	return Math.max(0, Math.round(viewportH - rect.top));
 }
 
-/** Publishes `--composer-clear` on the document element: the largest clearance
- *  among mounted composers, so the toast stack can sit above them. */
-export const composerClearance: Attachment<HTMLElement> = (el) => {
+/** Publishes on the document element how high the mounted composers reach, so
+ *  what floats at the bottom can sit above them: `--composer-clear` over all of
+ *  them, `--composer-row-clear` over the bottom row alone (tiles stack rows). */
+export const composerClearance: Attachment<HTMLElement> = (el) => publishes(el, () => true);
+
+/** The same for a bar that sticks to the bottom edge, while it does. */
+export const pinnedBarClearance: Attachment<HTMLElement> = (el) =>
+	publishes(el, (rect) => innerHeight - rect.bottom < PINNED_PX);
+
+function publishes(el: HTMLElement, counts: (rect: DOMRect) => boolean) {
 	const measure = () => {
-		clearances.set(el, clearanceOf(el.getBoundingClientRect(), innerHeight));
+		const rect = el.getBoundingClientRect();
+		composers.set(el, { clear: counts(rect) ? clearanceOf(rect, innerHeight) : 0, bottom: rect.bottom });
 		publish();
 	};
 	measure();
@@ -28,10 +48,12 @@ export const composerClearance: Attachment<HTMLElement> = (el) => {
 	ro.observe(el);
 	const events = ['resize', 'transitionend', 'animationend'] as const;
 	for (const ev of events) addEventListener(ev, measure);
+	addEventListener('scroll', measure, { capture: true, passive: true });
 	return () => {
 		ro.disconnect();
 		for (const ev of events) removeEventListener(ev, measure);
-		clearances.delete(el);
+		removeEventListener('scroll', measure, { capture: true });
+		composers.delete(el);
 		publish();
 	};
-};
+}
