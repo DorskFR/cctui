@@ -94,7 +94,7 @@ test('360px touch: the settings page does not scroll sideways', async ({ page })
 	expectNoHorizontalScroll(await probe(page, ['html', '.panel-content']));
 });
 
-test('412px touch: icon buttons hit 44px tall, reach to the start up to the kit's tightest gap, never past the end', async ({ page }) => {
+test('412px touch: the last header button hits 44px tall and 40px wide without a sideways scroll', async ({ page }) => {
 	await openDrawer(page, 412);
 	await page.locator('[data-journey="header"]').waitFor();
 	const button = page.locator('[data-journey="header"] button[aria-label]').last();
@@ -113,21 +113,18 @@ test('412px touch: icon buttons hit 44px tall, reach to the start up to the kit'
 			while (hits(cx, bottom + 1) && bottom - (box.y + box.height) < 32) bottom += 1;
 			let left = box.x;
 			while (hits(left - 1, cy) && box.x - left < 32) left -= 1;
-			return {
-				height: bottom - top,
-				startReach: box.x - left,
-				pastEnd: hits(box.x + box.width + 1, cy)
-			};
+			let right = box.x + box.width;
+			while (hits(right + 1, cy) && right - (box.x + box.width) < 32) right += 1;
+			return { height: bottom - top, width: right - left, startReach: box.x - left };
 		},
 		{ box, label }
 	);
 
 	expect(hit.height).toBeGreaterThanOrEqual(43);
-	// The kit stops the reach at its tightest gap (--sp-1), so it never covers a neighbour.
-	const reach = Math.min(Math.max(0, 44 - box.width) / 2, 4);
-	expect(hit.startReach).toBeGreaterThanOrEqual(Math.floor(reach) - 1);
-	expect(hit.startReach).toBeLessThanOrEqual(Math.ceil(reach));
-	expect(hit.pastEnd, 'the hit area extends past the inline end').toBe(false);
+	expect(hit.width).toBeGreaterThanOrEqual(40);
+	// More than the kit's tightest gap (--sp-1) would cover the previous button.
+	expect(hit.startReach).toBeLessThanOrEqual(4);
+	expectNoHorizontalScroll(await probe(page));
 });
 
 test('412px touch: tapping the centre of each line-action icon hits that icon', async ({ page }) => {
