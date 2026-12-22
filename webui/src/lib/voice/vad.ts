@@ -97,6 +97,7 @@ export const createVad = async (
 	const vad = await MicVAD.new({
 		getStream: open,
 		resumeStream: open,
+		startOnLoad: false,
 		model: 'v5',
 		...vadTiming(opts),
 		baseAssetPath: VAD_ASSET_PATH,

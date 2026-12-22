@@ -5,7 +5,7 @@ import {
 import { Message } from '@ricky0123/vad-web/dist/messages.js';
 import { describe, expect, it, vi } from 'vitest';
 import { DEFAULT_VOICE } from '#lib/settings.svelte.ts';
-import { configureOrt, oneAtATime, type OrtEnvLike, vadTiming } from './vad';
+import { configureOrt, createVad, oneAtATime, type OrtEnvLike, vadTiming } from './vad';
 
 describe('configureOrt', () => {
 	it('pins a single wasm thread when the page is not cross-origin isolated', () => {
@@ -97,7 +97,35 @@ describe('end of turn', () => {
 	});
 });
 
+const { mics } = vi.hoisted(() => ({ mics: { live: 0 } }));
+vi.mock('@ricky0123/vad-web', () => ({
+	MicVAD: {
+		/** Like the library's, it opens the microphone when made unless told not to. */
+		new: async (opts: { startOnLoad?: boolean }) => {
+			let on = false;
+			const set = async (to: boolean) => {
+				if (on !== to) mics.live += to ? 1 : -1;
+				on = to;
+			};
+			if (opts.startOnLoad !== false) await set(true);
+			return { start: () => set(true), pause: () => set(false), destroy: () => set(false) };
+		}
+	}
+}));
+
 describe('opening and closing the microphone', () => {
+	it('stays closed until asked, so voice that starts muted never opens it', async () => {
+		const cb = { onSpeechStart() {}, onSpeechEnd() {}, onMisfire() {}, onFrame() {} };
+		const vad = await createVad(cb, { endOfTurnMs: 2000 });
+		expect(mics.live).toBe(0);
+		vad.pause();
+		expect(mics.live).toBe(0);
+		await vad.start();
+		expect(mics.live).toBe(1);
+		vad.pause();
+		await vi.waitFor(() => expect(mics.live).toBe(0));
+	});
+
 	/** A microphone that takes a while to open; closing it before then does nothing. */
 	function slow() {
 		const mic = {

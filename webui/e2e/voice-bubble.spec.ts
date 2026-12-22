@@ -511,6 +511,31 @@ test('the notifications panel can mute too, and the button goes away with voice'
 	await expect(page.locator('[data-journey="voice-modal-mute"]')).toHaveCount(0);
 });
 
+test('muted means no microphone: while voice starts, and through a change of mode', async ({ page }) => {
+	await setup(page);
+	await page.setViewportSize({ width: 390, height: 844 });
+	await page.goto(at(1));
+	const mode = async (name: string) => {
+		await page.getByRole('button', { name: 'Voice modes' }).click();
+		await page.getByRole('menuitemcheckbox', { name }).click();
+	};
+	await expect(page.locator('[data-journey="composer"]')).toBeVisible();
+	await page.waitForTimeout(600);
+	await mode('Voice');
+	await page.getByRole('button', { name: 'Mute microphone' }).click();
+	await expect(bar(page)).toContainText('Muted', { timeout: 30_000 });
+	await page.waitForTimeout(3000);
+	expect(await mics(page)).toBe(0);
+	for (const name of ['Whisper', 'Voice']) {
+		await mode(name);
+		await page.waitForTimeout(3000);
+		await expect(bar(page)).toContainText('Muted');
+		expect(await mics(page)).toBe(0);
+	}
+	await page.getByRole('button', { name: 'Unmute microphone' }).click();
+	await expect.poll(() => mics(page)).toBe(1);
+});
+
 test('a connection that goes silent without closing is replaced, muted or not', async ({ page }) => {
 	test.setTimeout(75_000);
 	const socks = await setup(page);
