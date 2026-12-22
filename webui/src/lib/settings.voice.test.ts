@@ -9,7 +9,7 @@ describe("voice preferences", () => {
   it("clamps unknown and out-of-range values", () => {
     const v = mergeVoice({
       speed: 9,
-      inputMode: "shout" as never,
+      mode: "shout" as never,
       spokenStyle: "loud" as never,
       voice: "  ",
       bargeIn: false,
@@ -46,14 +46,16 @@ describe("voice preferences", () => {
     expect(mergeVoice({}).endOfTurnMs).toBe(2000);
   });
 
-  it("keeps whisper mode off until it is switched on", () => {
-    expect(DEFAULT_VOICE.whisper).toBe(false);
-    expect(mergeVoice({ whisper: "yes" as never }).whisper).toBe(false);
-    expect(mergeVoice({ whisper: true }).whisper).toBe(true);
+  it("starts on the mic, and keeps whisper mode for those who had switched it on", () => {
+    expect(DEFAULT_VOICE.mode).toBe("mic");
+    expect(mergeVoice({ whisper: true }).mode).toBe("whisper");
+    expect(mergeVoice({ whisper: true })).not.toHaveProperty("whisper");
+    expect(mergeVoice({ whisper: false }).mode).toBe("mic");
+    expect(mergeVoice({ whisper: true, mode: "voice" }).mode).toBe("voice");
   });
 
   it("keeps valid choices", () => {
-    const v = mergeVoice({ voice: "af_bella", speed: 1.5, inputMode: "handsfree", spokenStyle: "verbose", autoSend: true });
-    expect(v).toMatchObject({ voice: "af_bella", speed: 1.5, inputMode: "handsfree", spokenStyle: "verbose", autoSend: true });
+    const v = mergeVoice({ voice: "af_bella", speed: 1.5, mode: "voice", spokenStyle: "verbose", autoSend: true });
+    expect(v).toMatchObject({ voice: "af_bella", speed: 1.5, mode: "voice", spokenStyle: "verbose", autoSend: true });
   });
 });

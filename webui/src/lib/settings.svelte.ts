@@ -520,7 +520,10 @@ export function clampPluginsConfig(
   return out;
 }
 
-export type VoiceInputMode = "push" | "handsfree";
+/** What one tap on the voice button starts: dictation, live voice, or live
+ *  voice tuned for whispers. */
+export type VoiceMode = "mic" | "voice" | "whisper";
+export const VOICE_MODES: readonly VoiceMode[] = ["mic", "voice", "whisper"];
 export type VoiceSpokenStyle = "brief" | "normal" | "verbose";
 export type VoiceLanguage = "auto" | "en" | "fr";
 
@@ -531,7 +534,8 @@ export interface VoiceSettings {
   language: VoiceLanguage;
   speed: number;
   autoPlayVoiceNotes: boolean;
-  inputMode: VoiceInputMode;
+  /** The last mode picked. */
+  mode: VoiceMode;
   autoSend: boolean;
   bargeIn: boolean;
   /** How long after the user stops talking a held live reply starts. */
@@ -539,8 +543,6 @@ export interface VoiceSettings {
   /** Silence that ends a live voice utterance; one of `END_OF_TURN_MS`. */
   endOfTurnMs: number;
   spokenStyle: VoiceSpokenStyle;
-  /** Detects whispers too, at the cost of more false starts. */
-  whisper: boolean;
   /** The first tap on a line's play control reads a summary instead of the full text. */
   summarizeLong: boolean;
 }
@@ -549,20 +551,22 @@ export const DEFAULT_VOICE: VoiceSettings = {
   speed: 1,
   language: "auto",
   autoPlayVoiceNotes: false,
-  inputMode: "push",
+  mode: "mic",
   autoSend: false,
   bargeIn: false,
   replyDelayMs: 1000,
   endOfTurnMs: 2000,
   spokenStyle: "brief",
-  whisper: false,
   summarizeLong: true,
 };
 
 export const MAX_REPLY_DELAY_MS = 5000;
 export const END_OF_TURN_MS: readonly number[] = [1500, 2000, 3000, 4000];
 
-export function mergeVoice(v: Partial<VoiceSettings> | undefined): VoiceSettings {
+/** `whisper` is how 0.36.0 betas stored whisper mode. */
+export function mergeVoice(
+  v: (Partial<VoiceSettings> & { whisper?: boolean }) | undefined,
+): VoiceSettings {
   const raw = v ?? {};
   const speed = Number(raw.speed);
   const replyDelayMs = Number(raw.replyDelayMs);
@@ -581,7 +585,9 @@ export function mergeVoice(v: Partial<VoiceSettings> | undefined): VoiceSettings
         ? speed
         : DEFAULT_VOICE.speed,
     autoPlayVoiceNotes: raw.autoPlayVoiceNotes === true,
-    inputMode: raw.inputMode === "handsfree" ? "handsfree" : "push",
+    mode: VOICE_MODES.includes(raw.mode as VoiceMode)
+      ? (raw.mode as VoiceMode)
+      : raw.whisper === true ? "whisper" : "mic",
     autoSend: raw.autoSend === true,
     bargeIn: raw.bargeIn === true,
     replyDelayMs:
@@ -593,7 +599,6 @@ export function mergeVoice(v: Partial<VoiceSettings> | undefined): VoiceSettings
       raw.spokenStyle === "normal" || raw.spokenStyle === "verbose"
         ? raw.spokenStyle
         : "brief",
-    whisper: raw.whisper === true,
     summarizeLong: raw.summarizeLong !== false,
   };
 }

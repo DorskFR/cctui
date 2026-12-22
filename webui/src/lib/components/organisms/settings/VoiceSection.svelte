@@ -6,7 +6,6 @@
 	import {
 		END_OF_TURN_MS,
 		settings,
-		type VoiceInputMode,
 		type VoiceLanguage,
 		type VoiceSpokenStyle
 	} from '#lib/settings.svelte.ts';
@@ -55,10 +54,6 @@
 		['auto', m.voice_live_language_auto],
 		['en', m.voice_live_language_en],
 		['fr', m.voice_live_language_fr]
-	];
-	const INPUT_MODES = [
-		{ value: 'push', label: m.settings_voice_input_push() },
-		{ value: 'handsfree', label: m.settings_voice_input_handsfree() }
 	];
 	const STYLES = [
 		{ value: 'brief', label: m.settings_voice_style_brief() },
@@ -197,16 +192,6 @@
 				</SettingRow>
 			{/if}
 			{#if caps.stt}
-				<SettingRow label={m.settings_voice_input_mode_label()} selfLabelled>
-					<SegmentedControl
-						options={INPUT_MODES}
-						label={m.settings_voice_input_mode_label()}
-						bind:value={
-							() => settings.voice.inputMode,
-							(v) => settings.setVoice({ inputMode: v as VoiceInputMode })
-						}
-					/>
-				</SettingRow>
 				<SettingRow label={m.settings_voice_autosend_label()} help={m.settings_voice_autosend_help()}>
 					<Switch
 						bind:checked={() => settings.voice.autoSend, (v) => settings.setVoice({ autoSend: v })}
@@ -215,12 +200,6 @@
 				</SettingRow>
 			{/if}
 			{#if caps.live}
-				<SettingRow label={m.voice_whisper_label()} help={m.settings_voice_whisper_help()}>
-					<Switch
-						bind:checked={() => settings.voice.whisper, (v) => settings.setVoice({ whisper: v })}
-						label={m.voice_whisper_label()}
-					/>
-				</SettingRow>
 				<SettingRow label={m.settings_voice_bargein_label()} help={m.settings_voice_bargein_help()}>
 					<Switch
 						bind:checked={() => settings.voice.bargeIn, (v) => settings.setVoice({ bargeIn: v })}

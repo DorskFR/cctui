@@ -10,7 +10,7 @@ import { floatToPcm16, frameLevel } from './pcm';
 import type { SpeechPlayer } from './player';
 import { ReplyGate } from './replyGate';
 import type { VadFactory, VadHandle } from './vad';
-import { WHISPER_DETECTION } from './whisper';
+import { RoomLevel, TRAIL_MAX_MS, WHISPER_DETECTION, WHISPER_PRE_ROLL_MS } from './whisper';
 
 /** How long a transcribed turn may sit between the server's `listening` and
  *  its first sentence before the loop gives up on a reply. */
@@ -37,6 +37,12 @@ export type LiveStatus =
 /** The spoken language for speech-to-text; `auto` keeps the instance default. */
 export type SpokenLanguage = 'auto' | 'en' | 'fr';
 export const SPOKEN_LANGUAGES: readonly SpokenLanguage[] = ['auto', 'en', 'fr'];
+
+/** After `finish`, how long the socket waits for a transcript, and how long
+ *  after one for the server to hand the message to the session: it drops both
+ *  when the socket closes. */
+export const TRANSCRIPT_WAIT_MS = 20_000;
+export const DELIVERY_WAIT_MS = 5_000;
 
 const TALKING: ReadonlySet<LiveStatus> = new Set(['listening', 'thinking', 'speaking']);
 
@@ -65,6 +71,15 @@ export function voiceSocketUrl(sessionId: string, language: SpokenLanguage = 'au
 	return `${wsBase()}/ws/voice?session=${encodeURIComponent(sessionId)}${lang}`;
 }
 
+function parse(data: unknown): VoiceServerMsg | null {
+	if (typeof data !== 'string') return null;
+	try {
+		return JSON.parse(data);
+	} catch {
+		return null;
+	}
+}
+
 export class LiveVoice {
 	status = $state<LiveStatus>('off');
 	level = $state(0);
@@ -74,8 +89,10 @@ export class LiveVoice {
 	language = $state<SpokenLanguage>('auto');
 	/** An utterance is being recorded: `sendNow` has something to send. */
 	hearing = $state(false);
+	/** Listening on the whisper settings. */
+	whisper = $state(false);
 
-	private whisper = false;
+	private lastSentAt = 0;
 	/** Bumped each time the microphone is opened: callbacks of an older one are stale. */
 	private micRun = 0;
 	private socket: SocketLike | null = null;
@@ -96,6 +113,11 @@ export class LiveVoice {
 	/** Whispered samples since the reply died away, while speech that began
 	 *  over it is still open; null until then. */
 	private late: number | null = null;
+	private room: RoomLevel | null = null;
+	/** Samples since the detector ended an utterance that goes on by level. */
+	private trail: number | null = null;
+	/** The detector started again within such an utterance. */
+	private resumed = false;
 	private readonly sampleRate: number;
 	private replyTimer: ReturnType<typeof setTimeout> | null = null;
 	private readonly deps: LiveVoiceDeps;
@@ -137,8 +159,9 @@ export class LiveVoice {
 		this.minGen = 1;
 		this.lineGen = 0;
 		this.language = this.deps.prefs().language;
-		this.whisper = this.deps.prefs().whisper;
+		this.whisper = this.deps.prefs().mode === 'whisper';
 		this.chunker.setWhole(this.whisper);
+		this.chunker.setPreRollMs(null);
 		void this.deps.player.unlock();
 		const sock = this.deps.connect(voiceSocketUrl(sessionId, this.language));
 		sock.binaryType = 'arraybuffer';
@@ -170,10 +193,36 @@ export class LiveVoice {
 		this.status = 'off';
 	}
 
+	/** Stops listening, but what was said still reaches the session. */
+	finish() {
+		this.sendNow();
+		const sock = this.socket;
+		const inFlight = Date.now() - this.lastSentAt < TRANSCRIPT_WAIT_MS;
+		if (sock && sock.readyState === 1 && inFlight) {
+			this.socket = null;
+			this.letGo(sock);
+		}
+		this.stop();
+	}
+
+	private letGo(sock: SocketLike) {
+		let timer = setTimeout(() => sock.close(), TRANSCRIPT_WAIT_MS);
+		sock.onerror = null;
+		sock.onclose = () => clearTimeout(timer);
+		sock.onmessage = (ev) => {
+			const msg = parse(ev.data);
+			if (msg?.type === 'error') this.error = msg.message;
+			if (msg?.type !== 'transcript') return;
+			clearTimeout(timer);
+			timer = setTimeout(() => sock.close(), DELIVERY_WAIT_MS);
+		};
+	}
+
 	toggleMute() {
 		this.muted = !this.muted;
 		if (this.muted) {
 			this.vad?.pause();
+			this.endTrail();
 			this.chunker.cancel();
 			this.gate.speechEnd();
 			this.hearing = false;
@@ -197,7 +246,10 @@ export class LiveVoice {
 		this.sendNow();
 		this.chunker.cancel();
 		this.chunker.setWhole(whisper);
+		this.chunker.setPreRollMs(null);
 		this.clearEcho();
+		this.endTrail();
+		this.room = null;
 		this.gate.speechEnd();
 		if (sock.readyState !== 1) return;
 		this.vad?.destroy();
@@ -210,6 +262,7 @@ export class LiveVoice {
 	sendNow() {
 		if (!this.chunker.active) return;
 		this.chunker.end();
+		this.endTrail();
 		this.send({ type: 'send_now' });
 		this.gate.speechEnd();
 		this.hearing = false;
@@ -248,6 +301,7 @@ export class LiveVoice {
 					},
 					onMisfire: () => {
 						if (!current()) return;
+						if (this.resumed) return this.onSpeechEnd();
 						this.clearEcho();
 						this.chunker.cancel();
 						this.gate.speechEnd();
@@ -277,6 +331,11 @@ export class LiveVoice {
 	 *  only sustained speech does. A reply the gate holds is neither. */
 	private onSpeechStart() {
 		if (this.muted) return;
+		if (this.trail !== null) {
+			this.trail = null;
+			this.resumed = true;
+			return;
+		}
 		if (this.overReply()) {
 			if (this.deps.prefs().bargeIn) {
 				this.barging = 0;
@@ -310,8 +369,14 @@ export class LiveVoice {
 	private onFrame(frame: Float32Array, speechProb: number) {
 		if (this.muted) return;
 		this.level = frameLevel(frame);
+		if (this.whisper) this.hearRoom(frame);
 		if (this.whisperAfterReply(frame, speechProb)) return;
 		this.chunker.frame(frame, speechProb);
+		if (this.trail !== null) {
+			this.trail += frame.length;
+			const over = this.trail * 1000 >= TRAIL_MAX_MS * this.sampleRate;
+			if (over || !this.room?.talking) this.endSpeech();
+		}
 		if (this.barging === null) return;
 		if (speechProb >= BARGE_IN_PROB) this.barging += frame.length;
 		else if (speechProb < BARGE_IN_RESET_PROB) this.barging = 0;
@@ -319,6 +384,19 @@ export class LiveVoice {
 		this.barging = null;
 		if (this.status === 'speaking' || this.deps.player.playing) this.interrupt();
 		this.listen();
+	}
+
+	/** The longer pre-roll must not reach back into a reply's echo. */
+	private hearRoom(frame: Float32Array) {
+		this.room ??= new RoomLevel((frame.length * 1000) / this.sampleRate);
+		this.room.frame(this.level);
+		const ignoring = this.echo || this.barging !== null;
+		this.chunker.setPreRollMs(ignoring || this.overReply() ? null : WHISPER_PRE_ROLL_MS);
+	}
+
+	private endTrail() {
+		this.trail = null;
+		this.resumed = false;
 	}
 
 	/** The whisper thresholds let a reply's echo hold speech open past its end,
@@ -351,12 +429,24 @@ export class LiveVoice {
 			this.chunker.cancel();
 			return;
 		}
+		if (this.whisper && this.chunker.active && this.room?.talking) {
+			this.trail = 0;
+			this.hearing = true;
+			return;
+		}
+		this.endSpeech();
+	}
+
+	private endSpeech() {
+		this.endTrail();
+		this.hearing = false;
 		if (this.muted) this.chunker.cancel();
 		else this.chunker.end();
 		this.gate.speechEnd();
 	}
 
 	private sendPart(samples: Float32Array, last: boolean) {
+		this.lastSentAt = Date.now();
 		if (!last) {
 			if (!samples.length) return;
 			this.send({ type: 'part' });
@@ -370,13 +460,8 @@ export class LiveVoice {
 			this.deps.player.chunk(new Uint8Array(data));
 			return;
 		}
-		if (typeof data !== 'string') return;
-		let msg: VoiceServerMsg;
-		try {
-			msg = JSON.parse(data);
-		} catch {
-			return;
-		}
+		const msg = parse(data);
+		if (!msg) return;
 		switch (msg.type) {
 			case 'state':
 				this.setServer(msg.state);
@@ -481,6 +566,8 @@ export class LiveVoice {
 		this.vad = null;
 		this.chunker.cancel();
 		this.clearEcho();
+		this.endTrail();
+		this.room = null;
 		this.chunker.setLivePartMs(null);
 		this.chunker.setMinPartMs(null);
 		this.endAwait();

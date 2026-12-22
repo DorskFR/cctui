@@ -120,7 +120,8 @@ describe('spawn prompt dictation', () => {
 		await settle();
 		expect(host.querySelector('[data-journey="voice-recording"]')).toBeNull();
 		expect(mic()).not.toBeNull();
-		expect(mic()?.dataset.mode).toBe('dictate');
+		expect(mic()?.dataset.mode).toBe('mic');
+		expect(document.querySelector('button[aria-label="Voice modes"]')).toBeNull();
 		expect(postForm).not.toHaveBeenCalled();
 	});
 

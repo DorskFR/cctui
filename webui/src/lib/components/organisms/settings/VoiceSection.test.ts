@@ -35,7 +35,7 @@ function render(stt: boolean, tts: boolean) {
 	return document.body.textContent ?? '';
 }
 
-const STT_ROWS = ['Microphone', 'Voice input', 'Send dictation automatically'];
+const STT_ROWS = ['Microphone', 'Send dictation automatically'];
 const TTS_ROWS = ['Auto-play voice notes', 'Speaker', 'Playback speed'];
 const LIVE_ROWS = ['Interrupt by talking', 'Wait before replying', 'Spoken reply style'];
 

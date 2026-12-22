@@ -34,7 +34,6 @@
 	import { wrapRedacted } from '#lib/redactTag.ts';
 	import SendButton from './SendButton.svelte';
 	import VoiceControls from './VoiceControls.svelte';
-	import WhisperSwitch from './WhisperSwitch.svelte';
 	import ComposerVoiceOverlay from './ComposerVoiceOverlay.svelte';
 	import type { LiveVoice } from '#lib/voice/liveVoice.svelte.ts';
 	import { DictationSession } from '#lib/voice/dictationSession.svelte.ts';
@@ -102,7 +101,7 @@
 		/** The live transcript already shows as a message in the conversation. */
 		liveLanded?: boolean;
 		/** Voice mode is available: toggles it. */
-		onvoicelive?: () => void;
+		onvoicelive?: (keep?: boolean) => void;
 		/** Moving from one session to the other keeps the typed draft, unless
 		 *  the other already has one. */
 		carriesDraft?: (from: string, to: string) => boolean;
@@ -386,7 +385,7 @@
 		input = next.value;
 		resetHistoryNav();
 		await tick();
-		if (!el) return;
+		if (!el || voiceLive) return;
 		el.focus();
 		el.setSelectionRange(next.caret, next.caret);
 	}
@@ -404,8 +403,7 @@
 
 	const dictation = new DictationSession(
 		(text, send) => void dictated(text, send),
-		() => voiceLive,
-		() => (voiceLive ? undefined : onvoicelive)
+		() => voiceLive
 	);
 	$effect(() => () => dictation.cancel());
 	let leadW = $state(0);
@@ -571,15 +569,8 @@
 			<RedactedChips text={input} bind:revealed />
 			<SpeechCapsHint />
 		{/if}
-		{#if live && voiceLive}
-			<div class="live-row">
-				<div class="live-transcript">
-					{#if live.transcript && !liveLanded}
-						<Text size="sm" tone="muted" truncate>{live.transcript}</Text>
-					{/if}
-				</div>
-				<WhisperSwitch />
-			</div>
+		{#if live && voiceLive && live.transcript && !liveLanded}
+			<div class="live-transcript"><Text size="sm" tone="muted" truncate>{live.transcript}</Text></div>
 		{/if}
 		{#snippet leadingTools()}
 			<span class="tools" bind:offsetWidth={leadW}>
@@ -611,7 +602,7 @@
 					/>
 				{/if}
 				{#if voiceEnabled}
-					<VoiceControls {dictation} live={!!onvoicelive} onleavelive={voiceLive ? onvoicelive : undefined} />
+					<VoiceControls {dictation} live={voiceLive ? live : undefined} onlive={onvoicelive} />
 				{/if}
 			</span>
 		{/snippet}
@@ -685,7 +676,7 @@
 				{/snippet}
 			</InputGroup>
 			{#if dictation.active || voiceLive}
-				<ComposerVoiceOverlay {dictation} {live} onstop={onvoicelive} lead={leadW} trail={trailW} />
+				<ComposerVoiceOverlay {dictation} {live} lead={leadW} trail={trailW} />
 			{/if}
 		</div>
 	{/if}
@@ -751,13 +742,7 @@
 		display: flex;
 		align-items: stretch;
 	}
-	.live-row {
-		display: flex;
-		align-items: center;
-		gap: var(--sp-2);
-	}
 	.live-transcript {
-		flex: 1;
 		min-width: 0;
 		padding-inline: var(--sp-1);
 	}

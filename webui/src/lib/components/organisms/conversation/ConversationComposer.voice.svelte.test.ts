@@ -71,6 +71,7 @@ class FakeLive {
 	transcript = $state('');
 	error = $state<string | null>(null);
 	hearing = $state(false);
+	whisper = $state(false);
 	interrupt = vi.fn();
 	sendNow = vi.fn();
 	get active() {
@@ -124,6 +125,26 @@ const voiceButton = () => document.querySelector<HTMLButtonElement>('[data-journ
 const sendButton = () =>
 	[...document.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === 'Send') ??
 	null;
+const voiceButtons = () => [
+	...document.querySelectorAll('[data-journey="composer"] [data-journey="voice-controls"] > button')
+];
+const arrow = () => document.querySelector<HTMLButtonElement>('button[aria-label="Voice modes"]')!;
+const modeRow = (name: string) =>
+	[...document.querySelectorAll<HTMLButtonElement>('[role="menuitemcheckbox"]')].find((b) =>
+		b.textContent?.trim().startsWith(name)
+	)!;
+/** The simulated DOM has no popovers: the panel opens on the event a browser fires. */
+const togglePopover = (panel: Element, newState: 'open' | 'closed') =>
+	panel.dispatchEvent(Object.assign(new Event('toggle'), { newState }));
+const openModes = async () => {
+	togglePopover(document.querySelector('[popover][role="menu"]')!, 'open');
+	await settle();
+};
+const pick = async (name: string) => {
+	await openModes();
+	modeRow(name).click();
+	await settle();
+};
 const mic = () => document.querySelector<HTMLButtonElement>('button[aria-label^="Dictate"]')!;
 const bar = () => document.querySelector<HTMLElement>('[data-journey="voice-recording"]');
 const liveBar = () => document.querySelector<HTMLElement>('[data-journey="voice-live"]');
@@ -150,50 +171,15 @@ describe('composer: one voice button, Send always Send', () => {
 		render({ onvoicelive: vi.fn() });
 		expect(sendButton()?.disabled).toBe(true);
 		expect(document.querySelector('button[aria-label="Live voice"]')).toBeNull();
-		expect(document.querySelectorAll('[data-journey="composer"] [data-journey="voice-controls"] button')).toHaveLength(1);
+		expect(voiceButtons()).toEqual([voiceButton(), arrow()]);
 		type('hello');
 		expect(sendButton()?.disabled).toBe(false);
 		type('   ');
 		expect(sendButton()?.disabled).toBe(true);
 	});
 
-	it('has no caret menu next to the mic', () => {
-		render({ onvoicelive: vi.fn() });
-		expect(document.querySelector('button[aria-label="More voice options"]')).toBeNull();
-	});
-
-	it('tap records, tapping the same button again switches to live voice, and Send stays put', async () => {
-		const live = new FakeLive();
-		const onvoicelive = vi.fn();
-		render({ onvoicelive, live });
-		fire(voiceButton(), 'pointerdown');
-		await settle();
-		vi.advanceTimersByTime(80);
-		fire(document.body, 'pointerup');
-		await settle();
-		expect(bar()?.dataset.phase).toBe('recording');
-		expect(voiceButton().getAttribute('aria-label')).toBe('Switch to voice mode');
-		expect(trailing().map((b) => b.textContent?.trim())).toEqual(['Send']);
-		vi.advanceTimersByTime(2000);
-		fire(voiceButton(), 'pointerdown');
-		await settle();
-		fire(document.body, 'pointerup');
-		await settle();
-		expect(onvoicelive).toHaveBeenCalledTimes(1);
-		expect(bar()).toBeNull();
-		expect(postForm).not.toHaveBeenCalled();
-		live.status = 'listening';
-		flushSync();
-		expect(liveBar()).not.toBeNull();
-		live.status = 'off';
-		flushSync();
-		expect(liveBar()).toBeNull();
-		expect(sendButton()).not.toBeNull();
-		expect(voiceButton().dataset.mode).toBe('dictate');
-	});
-
-	it('without voice mode a second tap stops and sends the dictation', async () => {
-		render();
+	it('a second tap stops and sends the dictation, with or without voice mode', async () => {
+		render({ onvoicelive: vi.fn(), live: new FakeLive() });
 		for (let i = 0; i < 2; i++) {
 			fire(voiceButton(), 'pointerdown');
 			await settle();
@@ -299,35 +285,6 @@ describe('composer inline dictation', () => {
 	});
 });
 
-describe('composer voice bar names the current mode', () => {
-	it('in voice mode: a Voice mode tag beside Listening, and the switch offers dictation', () => {
-		renderLive('listening');
-		const tag = liveBar()?.querySelector<HTMLElement>('.mode');
-		expect(tag?.dataset.mode).toBe('voice');
-		expect(tag?.textContent?.trim()).toBe('Voice mode');
-		expect(liveBar()?.querySelector('.status')?.textContent).toBe('Listening');
-		expect(voiceButton().getAttribute('aria-label')).toBe('Dictate instead');
-		expect(voiceButton().getAttribute('title')).toBe('Dictate instead');
-		expect(voiceButton().dataset.mode).toBe('dictate');
-	});
-
-	it('while dictating: a Dictation tag, and the switch offers voice mode', async () => {
-		render({ onvoicelive: vi.fn(), live: new FakeLive() });
-		fire(voiceButton(), 'pointerdown');
-		await settle();
-		vi.advanceTimersByTime(80);
-		fire(document.body, 'pointerup');
-		await settle();
-		const tag = bar()?.querySelector<HTMLElement>('.mode');
-		expect(tag?.dataset.mode).toBe('dictation');
-		expect(tag?.textContent?.trim()).toBe('Dictation');
-		expect(liveBar()).toBeNull();
-		expect(voiceButton().getAttribute('aria-label')).toBe('Switch to voice mode');
-		expect(voiceButton().getAttribute('title')).toBe('Switch to voice mode');
-		expect(voiceButton().dataset.mode).toBe('live');
-	});
-});
-
 describe('composer voice mode', () => {
 	it('stays in the composer: quit, waveform, status and Send now, with Mute in the Send slot', () => {
 		const { live } = renderLive('listening');
@@ -338,7 +295,7 @@ describe('composer voice mode', () => {
 		expect(liveBar()?.dataset.status).toBe('listening');
 		expect(liveBar()?.textContent).toContain('Listening');
 		expect(liveBar()?.querySelector('.wave')).not.toBeNull();
-		expect(barButtons()).toEqual(['Leave voice mode', 'Send now']);
+		expect(barButtons()).toEqual(['Send now']);
 		expect(named('Send now')?.disabled).toBe(true);
 		expect(trailing().map((b) => b.textContent?.trim())).toEqual(['Mute']);
 		expect(trailing()[0].getAttribute('aria-label')).toBe('Mute microphone');
@@ -350,35 +307,7 @@ describe('composer voice mode', () => {
 		expect(liveBar()?.textContent).not.toContain('Listening');
 		expect(trailing()[0].getAttribute('aria-label')).toBe('Unmute microphone');
 		expect(trailing()[0].hasAttribute('aria-pressed')).toBe(false);
-		expect(barButtons()).toEqual(['Leave voice mode']);
-	});
-
-	it('quit sits where the dictation quit sits and leaves voice mode', async () => {
-		const { onvoicelive } = renderLive('listening');
-		const strip = liveBar()!.parentElement!;
-		expect(liveBar()!.firstElementChild).toBe(named('Leave voice mode'));
-		fire(named('Leave voice mode')!, 'click');
-		expect(onvoicelive).toHaveBeenCalledTimes(1);
-		expect(liveBar()).toBeNull();
-		expect(sendButton()).not.toBeNull();
-		await tap(mic());
-		expect(bar()!.parentElement!.className).toBe(strip.className);
-		expect(bar()!.firstElementChild).toBe(named('Discard recording'));
-	});
-
-	it('the mode button stays and switches back to dictation', async () => {
-		const { live, onvoicelive } = renderLive('listening');
-		const mode = voiceButton();
-		expect(mode.disabled).toBe(false);
-		expect(mode.getAttribute('aria-label')).toBe('Dictate instead');
-		fire(mode, 'pointerdown');
-		await settle();
-		expect(onvoicelive).toHaveBeenCalledTimes(1);
-		expect(live.active).toBe(false);
-		expect(liveBar()).toBeNull();
-		expect(bar()?.dataset.phase).toBe('recording');
-		expect(voiceButton()).toBe(mode);
-		expect(trailing().map((b) => b.textContent?.trim())).toEqual(['Send']);
+		expect(barButtons()).toEqual([]);
 	});
 
 	it('names each status and offers to stop the reading only while speaking', () => {
@@ -420,5 +349,103 @@ describe('composer voice mode', () => {
 	it('takes no attachment while talking', () => {
 		renderLive('listening', { supportsAttachments: true });
 		expect(document.querySelector<HTMLButtonElement>('[data-journey="attach"]')?.disabled).toBe(true);
+	});
+});
+
+describe('composer voice modes', () => {
+	beforeEach(() => settings.setVoice({ mode: 'mic' }));
+	afterEach(() => settings.setVoice({ mode: 'mic' }));
+
+	it('the arrow opens the three modes with the current one checked', async () => {
+		render({ onvoicelive: vi.fn(), live: new FakeLive() });
+		await openModes();
+		const rows = [...document.querySelectorAll('[role="menuitemcheckbox"]')];
+		expect(rows.map((b) => b.querySelector('.words span')?.textContent)).toEqual(['Mic', 'Voice', 'Whisper']);
+		expect(rows.map((b) => b.getAttribute('aria-checked'))).toEqual(['true', 'false', 'false']);
+	});
+
+	it('offers no modes where voice mode is unavailable, whatever was picked before', () => {
+		settings.setVoice({ mode: 'whisper' });
+		render();
+		expect(voiceButtons()).toEqual([voiceButton()]);
+		expect(voiceButton().dataset.mode).toBe('mic');
+	});
+
+	it.each(['Voice', 'Whisper'])('picking %s starts it, and one tap starts it from then on', async (name) => {
+		const live = new FakeLive();
+		const onvoicelive = vi.fn(() => {
+			live.whisper = settings.voice.mode === 'whisper';
+			live.status = live.active ? 'off' : 'listening';
+		});
+		render({ onvoicelive, live });
+		await pick(name);
+		const mode = name.toLowerCase();
+		expect(settings.voice.mode).toBe(mode);
+		expect(onvoicelive).toHaveBeenCalledTimes(1);
+		expect(liveBar()).not.toBeNull();
+		expect(voiceButton().dataset.mode).toBe(mode);
+		expect(voiceButton().getAttribute('aria-label')).toBe('Leave voice mode');
+
+		voiceButton().click();
+		await settle();
+		expect(liveBar()).toBeNull();
+		expect(voiceButton().dataset.mode).toBe(mode);
+		voiceButton().click();
+		await settle();
+		expect(liveBar()).not.toBeNull();
+		expect(bar()).toBeNull();
+	});
+
+	it('draws a different icon for each mode', () => {
+		render({ onvoicelive: vi.fn(), live: new FakeLive() });
+		const icons = (['mic', 'voice', 'whisper'] as const).map((mode) => {
+			settings.setVoice({ mode });
+			flushSync();
+			const svg = voiceButton().querySelector('svg');
+			return [...(svg?.children ?? [])].map((el) => el.outerHTML).join('');
+		});
+		expect(icons.every(Boolean)).toBe(true);
+		expect(new Set(icons).size).toBe(3);
+	});
+
+	it('moving from voice to the mic keeps what was being said', async () => {
+		const { onvoicelive } = renderLive('listening');
+		await pick('Mic');
+		expect(onvoicelive).toHaveBeenCalledWith(true);
+		expect(liveBar()).toBeNull();
+		expect(bar()?.dataset.phase).toBe('recording');
+		expect(settings.voice.mode).toBe('mic');
+	});
+
+	it('moving from the mic to voice keeps the dictation as draft', async () => {
+		const live = new FakeLive();
+		const onvoicelive = vi.fn(() => (live.status = 'listening'));
+		render({ onvoicelive, live });
+		await tap(mic());
+		vi.advanceTimersByTime(3000);
+		await pick('Voice');
+		expect(onvoicelive).toHaveBeenCalledTimes(1);
+		expect(liveBar()).not.toBeNull();
+		expect(postForm).toHaveBeenCalledTimes(1);
+		expect(box().value.trim()).toBe('dictated words');
+	});
+
+	it('moving between voice and whisper does not restart voice', async () => {
+		const { live, onvoicelive } = renderLive('listening');
+		await pick('Whisper');
+		expect(settings.voice.mode).toBe('whisper');
+		expect(onvoicelive).not.toHaveBeenCalled();
+		expect(live.active).toBe(true);
+	});
+
+	it.each(['ArrowUp', 'ArrowDown'])('%s on the voice button opens the modes', async (key) => {
+		const panel = () => document.querySelector<HTMLElement>('[popover][role="menu"]')!;
+		render({ onvoicelive: vi.fn() });
+		Object.assign(panel(), { showPopover: () => togglePopover(panel(), 'open') });
+		voiceButton().dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+		await settle();
+		expect(arrow().getAttribute('aria-expanded')).toBe('true');
+		expect(modeRow('Whisper')).toBeDefined();
+		expect(bar()).toBeNull();
 	});
 });
