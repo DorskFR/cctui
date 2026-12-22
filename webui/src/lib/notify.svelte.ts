@@ -1,3 +1,4 @@
+import { sessionLabel } from "#lib/sessionLabel.ts";
 import { browser } from "$app/env";
 import { goto } from "$app/navigation";
 import { m } from "#lib/paraglide/messages.js";
@@ -201,7 +202,7 @@ class Notifier {
   }
 
   private label(s: SessionListItem): string {
-    return s.name || s.working_dir?.split("/").filter(Boolean).pop() || s.id.slice(0, 8);
+    return sessionLabel(s);
   }
 
   private fire(s: SessionListItem, title: string, detail: string | null | undefined) {

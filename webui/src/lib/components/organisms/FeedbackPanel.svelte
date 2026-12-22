@@ -37,6 +37,6 @@
 <style>
 	.feedback {
 		display: contents;
-		--hmm-offset-y: var(--bottom-chrome);
+		--hmm-offset-y: var(--voice-bubble-top, var(--bottom-chrome));
 	}
 </style>

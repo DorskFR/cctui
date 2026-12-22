@@ -13,10 +13,6 @@ describe('conversation voice entry points follow the speech capabilities', () =>
 		expect(voice).not.toContain('.data?.enabled');
 	});
 
-	it('drops an active voice mode once the instance loses a half', () => {
-		expect(voice).toContain('if (!this.caps.live) untrack(() => this.live.stop());');
-	});
-
 	it('renders the shared mic only with STT and offers voice mode only when handed one', () => {
 		expect(composer).toContain('{#if voiceEnabled}');
 		expect(composer).toContain(

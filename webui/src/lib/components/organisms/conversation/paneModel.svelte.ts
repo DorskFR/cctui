@@ -44,6 +44,7 @@ import { PENDING_MARK_KEY, generationEvents, instructionEvent, markerLine, ownLi
 import { MessagePins } from './messagePins.svelte';
 import { BookmarkSaver } from './bookmarkSave.svelte';
 import { ownsSession } from './ownership';
+import { sessionLabel } from '#lib/sessionLabel.ts';
 import { PaneVoice } from './paneVoice.svelte';
 import { QuickReplies } from './quickReplies.svelte';
 import { ThreadLanding } from './threadLanding.svelte';
@@ -241,7 +242,10 @@ export class PaneModel extends PaneInputsHolder {
 		this.viewKey = untrack(() => inputs.opened.id);
 		useHarnesses();
 		this.#effects();
-		this.voice = new PaneVoice(() => this.id);
+		this.voice = new PaneVoice(
+			() => this.id,
+			() => sessionLabel(this.session)
+		);
 		this.thread = new ThreadLanding({
 			line: this.line,
 			earlier: this.earlier,

@@ -1,64 +1,32 @@
-import { untrack } from 'svelte';
 import { useVoiceConfig } from '#lib/queries/index.ts';
 import { settings } from '#lib/settings.svelte.ts';
 import { toasts } from '#lib/toast.svelte.ts';
 import { errMessage } from '#lib/api.ts';
-import { LiveVoice } from '#lib/voice/liveVoice.svelte.ts';
-import { SpeechPlayer } from '#lib/voice/player.ts';
+import { liveSession } from '#lib/voice/liveSession.svelte.ts';
 import { speakText } from '#lib/voice/speakLine.ts';
 import { read, readAloud, summarizes, type ReadGesture } from '#lib/voice/readAloud.svelte.ts';
 import { voiceCaps } from '#lib/voice/capabilities.ts';
-import { isPlayingAloud } from '#lib/voice/playback.ts';
-import { acquireWakeLock } from '#lib/voice/wakeLock.ts';
-import { ttsMime } from '#lib/voice/mime.ts';
 import type { Line } from './types';
 
-/** Construct during component init: it reads query context and owns effects. */
+/** Construct during component init: it reads query context. */
 export class PaneVoice {
+	readonly #id: () => string;
+	readonly #name: () => string;
 	readonly #config = useVoiceConfig();
 	readonly caps = $derived(voiceCaps(this.#config.data));
-	readonly live: LiveVoice;
+	/** The app's live voice, when it is this session's. It outlives the pane. */
+	readonly live = $derived.by(() => (liveSession.isFor(this.#id()) ? liveSession.voice : undefined));
 	readonly speakingKey = $derived(readAloud.pending ? null : readAloud.key);
-	readonly #id: () => string;
 
-	constructor(id: () => string) {
+	constructor(id: () => string, name: () => string) {
 		this.#id = id;
-		this.live = new LiveVoice({
-			connect: (url) => new WebSocket(url),
-			vad: (cb, opts) =>
-				import('#lib/voice/vad.ts').then((mod) => mod.createVad(cb, opts, settings.voice.micId)),
-			player: new SpeechPlayer({
-				mime: () => ttsMime(this.#config.data?.tts_format ?? 'opus'),
-				speed: () => settings.voice.speed,
-				speaker: () => settings.voice.speakerId
-			}),
-			wakeLock: acquireWakeLock,
-			playingElsewhere: isPlayingAloud,
-			prefs: () => settings.voice
-		});
-		$effect(() => {
-			void this.#id();
-			return () => this.live.stop();
-		});
-		$effect(() => {
-			if (this.live.error) toasts.error(this.live.error);
-		});
-		$effect(() => {
-			this.live.setLanguage(settings.voice.language);
-		});
-		$effect(() => {
-			const { mode } = settings.voice;
-			if (mode !== 'mic') this.live.setWhisper(mode === 'whisper');
-		});
-		$effect(() => {
-			if (!this.caps.live) untrack(() => this.live.stop());
-		});
+		this.#name = name;
 	}
 
 	/** `keep` leaves without losing what was just said. */
 	toggleLive = (keep = false) => {
-		if (this.live.active) keep ? this.live.finish() : this.live.stop();
-		else void this.live.start(this.#id());
+		if (this.live) liveSession.end(keep);
+		else liveSession.start(this.#id(), this.#name());
 	};
 
 	speak = async (ln: Line, gesture: ReadGesture = 'tap') => {

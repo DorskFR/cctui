@@ -4,6 +4,7 @@
 import type { VoiceClientMsg } from '@bindings/VoiceClientMsg';
 import type { VoiceServerMsg } from '@bindings/VoiceServerMsg';
 import { wsBase } from '#lib/config.ts';
+import { m } from '#lib/paraglide/messages.js';
 import type { VoiceSettings } from '#lib/settings.svelte.ts';
 import { CHUNKER_DEFAULTS, type ChunkerOptions, UtteranceChunker } from './chunker';
 import { EchoGuard } from './echoGuard';
@@ -42,6 +43,7 @@ export type LiveStatus =
 	| 'listening'
 	| 'thinking'
 	| 'speaking'
+	| 'reconnecting'
 	| 'error';
 
 /** The spoken language for speech-to-text; `auto` keeps the instance default. */
@@ -53,6 +55,32 @@ export const SPOKEN_LANGUAGES: readonly SpokenLanguage[] = ['auto', 'en', 'fr'];
  *  when the socket closes. */
 export const TRANSCRIPT_WAIT_MS = 20_000;
 export const DELIVERY_WAIT_MS = 5_000;
+
+/** Waits between attempts to get a lost connection back; the last repeats. */
+export const RETRY_MS: readonly number[] = [300, 1000, 2000, 4000, 8000, 15_000];
+/** An attempt that neither opens nor fails is given up after this long. */
+export const ATTEMPT_MS = 10_000;
+/** Live voice ends once the connection has been gone this long. */
+export const GIVE_UP_MS = 10 * 60_000;
+/** Speech kept while there is no connection: five minutes of it. */
+const BACKLOG_BYTES = 5 * 60 * 16_000 * 2;
+/** How the server closes a socket whose sign-in was revoked. */
+const SIGNED_OUT_CODE = 1008;
+/** What carries speech, so what a lost connection must not lose. */
+const SPEECH_MSGS: ReadonlySet<string> = new Set([
+	'part',
+	'utterance_end',
+	'speech_start',
+	'speech_drop',
+	'send_now'
+]);
+
+interface Retry {
+	since: number;
+	tries: number;
+	at: number;
+	timer: ReturnType<typeof setTimeout>;
+}
 
 const TALKING: ReadonlySet<LiveStatus> = new Set(['listening', 'thinking', 'speaking']);
 
@@ -105,8 +133,19 @@ export class LiveVoice {
 	whisper = $state(false);
 
 	private lastSentAt = 0;
+	private sessionId = '';
+	private opened = false;
+	private retry: Retry | null = null;
+	private attemptAt = 0;
+	/** Speech sent or waiting to be, until the server has passed it on. */
+	private unheard: (string | ArrayBuffer)[] = [];
+	private unheardBytes = 0;
+	/** The server transcribed all of `unheard`; it goes out next. */
+	private heard = false;
 	/** Bumped each time the microphone is opened: callbacks of an older one are stale. */
 	private micRun = 0;
+	/** Bumped by each start and end. */
+	private run = 0;
 	private socket: SocketLike | null = null;
 	private vad: VadHandle | null = null;
 	private releaseWakeLock: (() => void) | null = null;
@@ -169,6 +208,8 @@ export class LiveVoice {
 	/** Must run from a user gesture: it unlocks audio for iOS. */
 	async start(sessionId: string) {
 		if (this.socket) return;
+		this.sessionId = sessionId;
+		this.opened = false;
 		this.error = null;
 		this.transcript = '';
 		this.server = 'connecting';
@@ -180,29 +221,84 @@ export class LiveVoice {
 		this.chunker.setWhole(this.whisper);
 		this.chunker.setPreRollMs(null);
 		void this.deps.player.unlock();
-		const sock = this.deps.connect(voiceSocketUrl(sessionId, this.language));
+		const run = ++this.run;
+		this.open();
+		const release = await this.deps.wakeLock();
+		if (this.run === run) this.releaseWakeLock = release;
+		else release();
+	}
+
+	private open() {
+		const sock = this.deps.connect(voiceSocketUrl(this.sessionId, this.language));
 		sock.binaryType = 'arraybuffer';
 		this.socket = sock;
+		this.attemptAt = Date.now();
 		sock.onopen = () => {
 			if (this.socket !== sock) return;
 			this.sendMode();
-			void this.startMic(sock);
+			if (this.opened) this.reopened(sock);
+			else {
+				this.opened = true;
+				void this.startMic();
+			}
 		};
 		sock.onmessage = (ev) => {
 			if (this.socket === sock) this.onMessage(ev.data);
 		};
 		sock.onerror = () => {
-			if (this.socket === sock) this.fail('voice socket error');
+			if (this.socket === sock && !this.opened) this.fail('voice socket error');
 		};
-		sock.onclose = () => {
+		sock.onclose = (ev) => {
 			if (this.socket !== sock) return;
-			const wasActive = this.active;
-			this.teardown();
-			if (wasActive) this.status = 'off';
+			if (this.opened && ev.code !== SIGNED_OUT_CODE) this.lost();
+			else this.stop();
 		};
-		const release = await this.deps.wakeLock();
-		if (this.socket === sock) this.releaseWakeLock = release;
-		else release();
+	}
+
+	/** The connection dropped: the microphone, and a reply already received, go
+	 *  on while it is brought back. */
+	private lost() {
+		const since = this.retry?.since ?? Date.now();
+		if (Date.now() - since >= GIVE_UP_MS) return this.fail(m.voice_live_lost());
+		const tries = this.retry?.tries ?? 0;
+		if (this.retry) clearTimeout(this.retry.timer);
+		const wait = RETRY_MS[Math.min(tries, RETRY_MS.length - 1)];
+		const timer = setTimeout(() => this.reconnect(), wait);
+		this.retry = { since, tries: tries + 1, at: Date.now() + wait, timer };
+		this.endAwait();
+		this.setServer('reconnecting');
+	}
+
+	/** Tries a lost connection again, at once when `now`: the browser throttles
+	 *  timers with the screen off, so the caller's own events drive it too. */
+	reconnect(now = false) {
+		if (!this.retry) return;
+		if (this.socket?.readyState === 0) {
+			if (Date.now() - this.attemptAt < ATTEMPT_MS) return;
+			this.drop(this.socket);
+			this.lost();
+			return;
+		}
+		if (now || Date.now() >= this.retry.at) this.open();
+	}
+
+	private reopened(sock: SocketLike) {
+		if (this.retry) clearTimeout(this.retry.timer);
+		this.retry = null;
+		this.minGen = 1;
+		this.lineGen = 0;
+		this.heard = false;
+		for (const data of this.unheard) sock.send(data);
+		if (this.unheard.length) this.lastSentAt = Date.now();
+		this.setServer('listening');
+	}
+
+	private drop(sock: SocketLike) {
+		sock.onopen = null;
+		sock.onmessage = null;
+		sock.onerror = null;
+		sock.onclose = null;
+		sock.close();
 	}
 
 	stop() {
@@ -236,7 +332,12 @@ export class LiveVoice {
 	}
 
 	toggleMute() {
-		this.muted = !this.muted;
+		this.setMuted(!this.muted);
+	}
+
+	setMuted(muted: boolean) {
+		if (!this.active || muted === this.muted) return;
+		this.muted = muted;
 		if (this.muted) {
 			this.vad?.pause();
 			this.endTrail();
@@ -269,10 +370,10 @@ export class LiveVoice {
 		this.room = null;
 		this.guard = null;
 		this.gate.speechEnd();
-		if (sock.readyState !== 1) return;
+		if (!this.opened) return;
 		this.vad?.destroy();
 		this.vad = null;
-		void this.startMic(sock);
+		void this.startMic();
 	}
 
 	/** What was being heard is not the user's, or not for sending. */
@@ -311,9 +412,9 @@ export class LiveVoice {
 		});
 	}
 
-	private async startMic(sock: SocketLike) {
+	private async startMic() {
 		const run = ++this.micRun;
-		const current = () => this.socket === sock && this.micRun === run;
+		const current = () => this.micRun === run;
 		try {
 			const vad = await this.deps.vad(
 				{
@@ -397,6 +498,7 @@ export class LiveVoice {
 	}
 
 	private onFrame(frame: Float32Array, speechProb: number) {
+		this.reconnect();
 		if (this.muted) return;
 		this.level = frameLevel(frame);
 		this.hearElsewhere();
@@ -528,12 +630,14 @@ export class LiveVoice {
 		if (!msg) return;
 		switch (msg.type) {
 			case 'state':
+				if (msg.state === 'thinking' && this.heard) this.forgetSpeech();
 				this.setServer(msg.state);
 				break;
 			case 'transcript':
 				this.transcript = msg.text;
 				this.error = null;
 				if (!this.chunker.active) {
+					this.heard = true;
 					this.awaitingReply = true;
 					if (this.gate.userMessage()) this.dropHeld();
 				}
@@ -603,11 +707,30 @@ export class LiveVoice {
 	}
 
 	private send(msg: VoiceClientMsg) {
-		if (this.socket?.readyState === 1) this.socket.send(JSON.stringify(msg));
+		const data = JSON.stringify(msg);
+		if (SPEECH_MSGS.has(msg.type)) this.remember(data);
+		if (this.socket?.readyState === 1) this.socket.send(data);
 	}
 
 	private sendBinary(buf: ArrayBuffer) {
+		this.remember(buf);
 		if (this.socket?.readyState === 1) this.socket.send(buf);
+	}
+
+	private remember(data: string | ArrayBuffer) {
+		this.heard = false;
+		this.unheard.push(data);
+		if (typeof data !== 'string') this.unheardBytes += data.byteLength;
+		while (this.unheardBytes > BACKLOG_BYTES) {
+			const old = this.unheard.shift();
+			if (old && typeof old !== 'string') this.unheardBytes -= old.byteLength;
+		}
+	}
+
+	private forgetSpeech() {
+		this.unheard = [];
+		this.unheardBytes = 0;
+		this.heard = false;
 	}
 
 	private fail(message: string) {
@@ -619,13 +742,11 @@ export class LiveVoice {
 	private teardown() {
 		const sock = this.socket;
 		this.socket = null;
-		if (sock) {
-			sock.onopen = null;
-			sock.onmessage = null;
-			sock.onerror = null;
-			sock.onclose = null;
-			sock.close();
-		}
+		if (sock) this.drop(sock);
+		this.run++;
+		this.micRun++;
+		if (this.retry) clearTimeout(this.retry.timer);
+		this.retry = null;
 		this.vad?.destroy();
 		this.vad = null;
 		this.chunker.cancel();
@@ -635,6 +756,7 @@ export class LiveVoice {
 		this.guard = null;
 		this.chunker.setLivePartMs(null);
 		this.chunker.setMinPartMs(null);
+		this.forgetSpeech();
 		this.endAwait();
 		this.server = 'off';
 		this.deps.player.stop();
