@@ -194,7 +194,7 @@
 				{#if q.multiSelect}<Text tone="muted" size="xs">{m.ask_choose_any()}</Text>{/if}
 			</div>
 			<div class="q-body" class:split={hasPreview}>
-				<div class="opts">
+				<div class="opts accent-scope">
 					{#if q.multiSelect}
 						{#each q.options as o, oi (oi)}
 							<OptionButton

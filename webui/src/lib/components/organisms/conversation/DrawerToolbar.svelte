@@ -124,22 +124,24 @@
 				title={quickTitle(q.id)}
 				onclick={() => toggleQuick(q.id)}
 			>
-				{#if q.id === 'user'}
-					<Icon name="user" size={14} />
-				{:else if q.id === 'assistant'}
-					<Icon size={14}
-						><path d="M12 8V4H8" /><rect width="16" height="12" x="4" y="8" rx="2" /><path d="M2 14h2" /><path
-							d="M20 14h2"
-						/><path d="M15 13v2" /><path d="M9 13v2" /></Icon
-					>
-				{:else}
-					<Icon size={14}
-						><path
-							d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"
-						/></Icon
-					>
-				{/if}
-				<span class="qlbl">{quickFilterLabel(q.id)}</span>
+				<span class="face">
+					{#if q.id === 'user'}
+						<Icon name="user" size={14} style="margin:0" />
+					{:else if q.id === 'assistant'}
+						<Icon size={14} style="margin:0"
+							><path d="M12 8V4H8" /><rect width="16" height="12" x="4" y="8" rx="2" /><path d="M2 14h2" /><path
+								d="M20 14h2"
+							/><path d="M15 13v2" /><path d="M9 13v2" /></Icon
+						>
+					{:else}
+						<Icon size={14} style="margin:0"
+							><path
+								d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"
+							/></Icon
+						>
+					{/if}
+					<span class="qlbl">{quickFilterLabel(q.id)}</span>
+				</span>
 			</Toggle>
 		{/each}
 		<Popover
@@ -151,12 +153,14 @@
 			data-journey="filter-menu"
 		>
 			{#snippet trigger()}
-				<Icon name="filter" size={12} />
-				<span class="wide"
-					>{offCount > 0
-						? m.conversation_filters_off_count({ count: offCount })
-						: m.conversation_filters()}</span
-				>{#if offCount > 0}<span class="narrow">{offCount}</span>{/if}
+				<span class="face" style="margin-block:0">
+					<Icon name="filter" size={12} />
+					<span class="wide"
+						>{offCount > 0
+							? m.conversation_filters_off_count({ count: offCount })
+							: m.conversation_filters()}</span
+					>{#if offCount > 0}<span class="narrow">{offCount}</span>{/if}
+				</span>
 			{/snippet}
 			<FilterMenu
 				filter={view.msgFilter}
@@ -209,8 +213,10 @@
 				style={CHIP}
 			>
 				{#snippet trigger()}
-					<Icon name="pin" size={12} filled={pins.length > 0} />
-					<span class="wide">{m.conversation_pins()}</span>{#if pins.length}<span class="cnt">{pins.length}</span>{/if}
+					<span class="face" style="margin-block:0">
+						<Icon name="pin" size={12} filled={pins.length > 0} />
+						<span class="wide">{m.conversation_pins()}</span>{#if pins.length}<span class="cnt">{pins.length}</span>{/if}
+					</span>
 				{/snippet}
 				<PinsPanel {pins} {lines} onjump={onjumpseq} {onunpin} />
 			</Popover>
@@ -268,6 +274,11 @@
 	.behbar {
 		flex: none;
 		margin-left: auto;
+	}
+	.face {
+		display: flex;
+		align-items: center;
+		gap: var(--sp-1);
 	}
 	.narrow {
 		display: none;
