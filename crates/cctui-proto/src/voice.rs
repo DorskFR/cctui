@@ -42,6 +42,11 @@ pub enum VoiceClientMsg {
     Part {},
     /// The streamed utterance ended with no more audio to send.
     UtteranceEnd {},
+    /// The user started talking: a message held for more speech keeps waiting.
+    /// Its audio may come only once they stop.
+    SpeechStart {},
+    /// What `speech_start` announced was not speech.
+    SpeechDrop {},
     /// Send what was heard now, without waiting for more speech to append.
     SendNow {},
     /// Preferences for the rest of the connection; each field keeps its
@@ -139,6 +144,10 @@ mod tests {
         assert_eq!(end, VoiceClientMsg::UtteranceEnd {});
         let now = serde_json::to_string(&VoiceClientMsg::SendNow {}).unwrap();
         assert_eq!(now, r#"{"type":"send_now"}"#);
+        let start: VoiceClientMsg = serde_json::from_str(r#"{"type":"speech_start"}"#).unwrap();
+        assert_eq!(start, VoiceClientMsg::SpeechStart {});
+        let drop: VoiceClientMsg = serde_json::from_str(r#"{"type":"speech_drop"}"#).unwrap();
+        assert_eq!(drop, VoiceClientMsg::SpeechDrop {});
         let listen = VoiceServerMsg::Listen { part_ms: Some(320), min_part_ms: None };
         let listen = serde_json::to_string(&listen).unwrap();
         assert_eq!(listen, r#"{"type":"listen","part_ms":320,"min_part_ms":null}"#);

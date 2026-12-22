@@ -17,6 +17,8 @@ import type { VadCallbacks, VadHandle, VadOptions } from './vad';
 
 vi.mock('#lib/config', () => ({ wsBase: () => 'ws://x/api/v1' }));
 
+const aboutSpeech = (s: string) => s.includes('"speech_');
+
 class FakeSocket implements SocketLike {
 	binaryType: BinaryType = 'blob';
 	readyState = 0;
@@ -24,11 +26,14 @@ class FakeSocket implements SocketLike {
 	onclose: ((ev: CloseEvent) => void) | null = null;
 	onerror: ((ev: Event) => void) | null = null;
 	onmessage: ((ev: MessageEvent) => void) | null = null;
+	/** All but the messages about speech starting, which only `log` holds. */
 	sent: (string | ArrayBuffer)[] = [];
+	log: (string | ArrayBuffer)[] = [];
 	closed = false;
 	constructor(readonly url: string) {}
 	send(data: string | ArrayBuffer) {
-		this.sent.push(data);
+		this.log.push(data);
+		if (typeof data !== 'string' || !aboutSpeech(data)) this.sent.push(data);
 	}
 	close() {
 		this.closed = true;
@@ -1347,5 +1352,49 @@ describe('LiveVoice finish', () => {
 		expect(h.player.begin).not.toHaveBeenCalled();
 		expect(h.player.chunk).not.toHaveBeenCalled();
 		expect(h.voice.status).toBe('off');
+	});
+});
+
+describe('LiveVoice tells the server when the user talks again', () => {
+	const said = (h: ReturnType<typeof harness>) =>
+		kinds((h.socket?.log ?? []).filter((s) => typeof s !== 'string' || aboutSpeech(s)));
+
+	async function live() {
+		const h = harness({ chunker: { minPartMs: 5000, maxPartMs: 28_000 } });
+		await h.voice.start('sess');
+		h.socket?.open();
+		await h.settle();
+		return h;
+	}
+
+	it('says so before the audio, which comes once they stop', async () => {
+		const h = await live();
+		h.cb?.onSpeechStart();
+		expect(said(h)).toEqual(['speech_start']);
+		hears(h.cb, 640, 0.2, 0.9);
+		h.cb?.onSpeechEnd();
+		expect(said(h)).toEqual(['speech_start', 1280]);
+	});
+
+	it('takes it back for a false start and when muted mid-speech', async () => {
+		const h = await live();
+		h.cb?.onSpeechStart();
+		h.cb?.onMisfire();
+		expect(said(h)).toEqual(['speech_start', 'speech_drop']);
+		h.cb?.onSpeechStart();
+		h.voice.toggleMute();
+		expect(said(h)).toEqual(['speech_start', 'speech_drop', 'speech_start', 'speech_drop']);
+	});
+
+	it('says nothing for the echo of a reply', async () => {
+		const h = await live();
+		h.socket?.frame({ type: 'state', state: 'speaking' });
+		h.idle(false);
+		h.player.playing = true;
+		h.cb?.onSpeechStart();
+		hears(h.cb, 1600, 0.06, 0.9);
+		h.cb?.onSpeechEnd();
+		h.cb?.onMisfire();
+		expect(said(h)).toEqual([]);
 	});
 });
