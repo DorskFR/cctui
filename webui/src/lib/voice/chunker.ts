@@ -69,13 +69,19 @@ export class UtteranceChunker {
 		this.whole = whole;
 	}
 
-	/** Audio kept from before an utterance; `null` restores the default. */
+	/** Audio kept from before an utterance, 0 for none; `null` restores the default. */
 	setPreRollMs(ms: number | null) {
 		this.preRollMs = ms ?? this.opts.preRollMs;
 	}
 
-	/** Speech that may be echo: the pre-roll stops trimming, up to a part,
-	 *  so a later `start` keeps its beginning. `cancel` lets it go. */
+	/** Drops the audio kept from before an utterance. */
+	forget() {
+		this.preRoll = [];
+		this.preRollSamples = 0;
+	}
+
+	/** Speech not yet known to be an utterance: the pre-roll stops trimming, up
+	 *  to a part, so a later `start` keeps its beginning. `cancel` lets it go. */
 	hold() {
 		if (!this.speaking) this.holding = true;
 	}
@@ -98,7 +104,7 @@ export class UtteranceChunker {
 			this.preRoll.push(samples);
 			this.preRollSamples += samples.length;
 			const max = this.samples(this.holding ? this.opts.maxPartMs : this.preRollMs);
-			while (this.preRoll.length > 1 && this.preRollSamples > max) {
+			while (this.preRoll.length && this.preRollSamples > max) {
 				this.preRollSamples -= this.preRoll.shift()?.length ?? 0;
 			}
 			return;

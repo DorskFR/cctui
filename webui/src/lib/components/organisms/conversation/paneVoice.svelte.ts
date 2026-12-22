@@ -8,6 +8,7 @@ import { SpeechPlayer } from '#lib/voice/player.ts';
 import { speakText } from '#lib/voice/speakLine.ts';
 import { read, readAloud, summarizes, type ReadGesture } from '#lib/voice/readAloud.svelte.ts';
 import { voiceCaps } from '#lib/voice/capabilities.ts';
+import { isPlayingAloud } from '#lib/voice/playback.ts';
 import { acquireWakeLock } from '#lib/voice/wakeLock.ts';
 import { ttsMime } from '#lib/voice/mime.ts';
 import type { Line } from './types';
@@ -32,6 +33,7 @@ export class PaneVoice {
 				speaker: () => settings.voice.speakerId
 			}),
 			wakeLock: acquireWakeLock,
+			playingElsewhere: isPlayingAloud,
 			prefs: () => settings.voice
 		});
 		$effect(() => {

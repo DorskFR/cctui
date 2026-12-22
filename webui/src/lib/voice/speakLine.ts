@@ -5,6 +5,7 @@ import { apiFetch, throwApiError } from '#lib/api.ts';
 import { apiBase } from '#lib/config.ts';
 import type { VoiceSpeakRequest } from '@bindings/VoiceSpeakRequest';
 import { routeToSpeaker } from './devices';
+import { playsAloud } from './playback';
 import { type AudioLike, releaseAudio } from './player';
 
 export interface SpeakAudio extends AudioLike {
@@ -60,6 +61,7 @@ function stopCurrent() {
 	const cur = current;
 	if (!cur) return;
 	current = null;
+	playsAloud(cur, false);
 	cur.abort.abort();
 	if (cur.audio) releaseAudio(cur.audio);
 	if (cur.url) cur.env.revokeUrl(cur.url);
@@ -173,6 +175,7 @@ export async function speakText(
 		};
 		audio.onended = done;
 		audio.onerror = done;
+		playsAloud(mine, true);
 		await audio.play();
 	} catch (e) {
 		if (current === mine) {

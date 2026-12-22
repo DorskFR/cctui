@@ -238,3 +238,43 @@ describe('SpeechPlayer', () => {
 		expect(made).toHaveLength(0);
 	});
 });
+
+describe('SpeechPlayer level', () => {
+	async function playing(levels: number[] | null) {
+		const audio: AudioLike = {
+			src: '',
+			playbackRate: 1,
+			currentTime: 0,
+			onended: null,
+			onerror: null,
+			play: async () => {},
+			pause: () => {}
+		};
+		const p = new SpeechPlayer({
+			mime: () => 'audio/ogg',
+			createAudio: () => audio,
+			createUrl: () => 'blob:x',
+			revokeUrl: () => {},
+			envelope: async () => levels
+		});
+		p.begin('1');
+		p.chunk(new Uint8Array(4));
+		p.end('1');
+		await Promise.resolve();
+		return { p, audio };
+	}
+
+	it('is the level at the play position, 0 once over', async () => {
+		const { p, audio } = await playing([...Array(50).fill(0.1), ...Array(50).fill(0.02)]);
+		expect(p.level).toBe(0.1);
+		audio.currentTime = 1.6;
+		expect(p.level).toBe(0.02);
+		audio.onended?.(new Event('ended'));
+		expect(p.level).toBe(0);
+	});
+
+	it('counts as loud while the level cannot be read', async () => {
+		const { p } = await playing(null);
+		expect(p.level).toBe(1);
+	});
+});
