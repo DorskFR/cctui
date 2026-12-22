@@ -9,6 +9,7 @@ mod audio;
 pub mod context;
 mod engine;
 mod mainline;
+mod resume;
 pub mod routes;
 pub mod speech;
 pub mod text;
@@ -167,6 +168,10 @@ impl<S: VoiceContext> VoiceBackend for ServerBackend<S> {
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
+
+    fn conversation_scope(&self) -> String {
+        format!("{} {}", self.user_id, self.session_id)
+    }
 }
 
 /// Who a voice socket was admitted as, and the credential its keepalive re-checks.
@@ -208,6 +213,7 @@ fn spawn_writer(
 async fn read_socket(
     mut stream: impl futures_util::Stream<Item = Result<Message, axum::Error>> + Unpin,
     inbound: mpsc::Sender<Inbound>,
+    out: mpsc::Sender<Outbound>,
 ) {
     let mut part_next = false;
     while let Some(Ok(msg)) = stream.next().await {
@@ -222,6 +228,12 @@ async fn read_socket(
             Message::Text(text) => match serde_json::from_str::<VoiceClientMsg>(&text) {
                 Ok(VoiceClientMsg::Part {}) => {
                     part_next = true;
+                    continue;
+                }
+                Ok(VoiceClientMsg::Ping {}) => {
+                    // The loop may be busy for seconds. A full queue is itself
+                    // sending the browser frames.
+                    let _ = out.try_send(Outbound::Control(VoiceServerMsg::Pong {}));
                     continue;
                 }
                 Ok(VoiceClientMsg::UtteranceEnd {}) => Inbound::UtteranceEnd,
@@ -369,7 +381,7 @@ async fn handle_voice_ws<S: VoiceContext>(
 
     let (in_tx, in_rx) = mpsc::channel(16);
     let (sig_tx, sig_rx) = mpsc::channel(256);
-    let reader = tokio::spawn(read_socket(stream, in_tx));
+    let reader = tokio::spawn(read_socket(stream, in_tx, out_tx.clone()));
     let cancel = CancellationToken::new();
     let relay =
         tokio::spawn(relay_signals(state.clone(), session_id.clone(), sig_tx, cancel.clone()));
@@ -428,6 +440,15 @@ mod tests {
                 "{kind:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_ping_is_answered_while_the_loop_is_busy() {
+        let (in_tx, _in_rx) = mpsc::channel(1);
+        let (out_tx, mut out_rx) = mpsc::channel(4);
+        let ping = Message::Text(r#"{"type":"ping"}"#.into());
+        read_socket(futures_util::stream::iter([Ok(ping)]), in_tx, out_tx).await;
+        assert_eq!(out_rx.recv().await, Some(Outbound::Control(VoiceServerMsg::Pong {})));
     }
 
     #[test]

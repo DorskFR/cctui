@@ -19,6 +19,9 @@ export interface LiveSessionState {
 }
 
 export const LIVE_STATE_EVENT = 'cctui:live-voice';
+/** Takes `{ command: 'mute' | 'unmute' | 'stop' | 'sync' }`. `sync` answers with
+ *  the state and checks the connection, which timers alone hardly do with the
+ *  screen locked: send it every 10 s or so. */
 export const LIVE_COMMAND_EVENT = 'cctui:live-voice-command';
 
 export class LiveSession {
@@ -85,8 +88,10 @@ export class LiveSession {
 	}
 
 	command(name: unknown) {
-		if (name === 'sync') this.publish();
-		else if (!this.active) return;
+		if (name === 'sync') {
+			this.voice.reconnect();
+			this.publish();
+		} else if (!this.active) return;
 		else if (name === 'mute' || name === 'unmute') this.voice.setMuted(name === 'mute');
 		else if (name === 'stop') this.end();
 	}

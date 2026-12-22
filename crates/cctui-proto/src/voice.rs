@@ -49,6 +49,16 @@ pub enum VoiceClientMsg {
     SpeechDrop {},
     /// Send what was heard now, without waiting for more speech to append.
     SendNow {},
+    /// Asks for a `pong`: a connection whose network is gone still looks open.
+    Ping {},
+    /// Sent first on each connection of a conversation: this one takes over
+    /// from the previous one. The browser waits for `resumed` before it says
+    /// again what it does not know to be dealt with.
+    Resume {
+        conversation: String,
+        /// Utterances of the conversation the browser knows to be dealt with.
+        utterances: u32,
+    },
     /// Preferences for the rest of the connection; each field keeps its
     /// previous value when absent.
     Mode {
@@ -93,6 +103,12 @@ pub enum VoiceServerMsg {
         utterances: u32,
         /// A message went to the session; `false` when nothing was understood.
         sent: bool,
+    },
+    Pong {},
+    /// The first `utterances` of the conversation are dealt with, and the
+    /// previous connection sends nothing more.
+    Resumed {
+        utterances: u32,
     },
     /// How often to send parts of an utterance: every `part_ms` of speech
     /// when the server transcribes live, else at the first pause after
@@ -155,6 +171,15 @@ mod tests {
         assert_eq!(start, VoiceClientMsg::SpeechStart {});
         let drop: VoiceClientMsg = serde_json::from_str(r#"{"type":"speech_drop"}"#).unwrap();
         assert_eq!(drop, VoiceClientMsg::SpeechDrop {});
+        let asked: VoiceClientMsg = serde_json::from_str(r#"{"type":"ping"}"#).unwrap();
+        assert_eq!(asked, VoiceClientMsg::Ping {});
+        let answer = serde_json::to_string(&VoiceServerMsg::Pong {}).unwrap();
+        assert_eq!(answer, r#"{"type":"pong"}"#);
+        let takeover = r#"{"type":"resume","conversation":"c","utterances":2}"#;
+        let resume: VoiceClientMsg = serde_json::from_str(takeover).unwrap();
+        assert_eq!(resume, VoiceClientMsg::Resume { conversation: "c".into(), utterances: 2 });
+        let dealt = serde_json::to_string(&VoiceServerMsg::Resumed { utterances: 3 }).unwrap();
+        assert_eq!(dealt, r#"{"type":"resumed","utterances":3}"#);
         let delivered =
             serde_json::to_string(&VoiceServerMsg::Delivered { utterances: 2, sent: true })
                 .unwrap();
