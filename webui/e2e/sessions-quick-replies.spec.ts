@@ -47,9 +47,10 @@ for (const { name, use, minHeight } of [
 	test.describe(`quick replies at ${name}`, () => {
 		test.use(use);
 
-		test('sit under the question, send "Yes" once and disappear', async ({ page }) => {
+		test('sit under the question, send "Yes" once and disappear', async ({ page }, info) => {
 			const sent = await open(page);
 			await expect(row(page)).toBeInViewport({ ratio: 1 });
+			await page.screenshot({ path: info.outputPath(`quick-replies-${name}.png`) });
 			const bubble = (await page.locator('.line.assistant .bubble').last().boundingBox())!;
 			for (const label of ['Yes', 'No']) {
 				const b = (await row(page).getByRole('button', { name: label, exact: true }).boundingBox())!;
