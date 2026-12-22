@@ -199,7 +199,8 @@ export class LiveVoice {
 	/** A reply was playing when they should have. */
 	private owesUnsent = false;
 	private tonedAt = 0;
-	/** What was last heard began over a sound of ours, and may be only that. */
+	/** What was last heard began over a sound of ours, and may be only that: the
+	 *  whisper detector reacts to very little. */
 	private overTone = false;
 	private clock: ReturnType<typeof setInterval> | null = null;
 	/** Something else has the microphone, or plays aloud: nothing is heard. */
@@ -313,7 +314,7 @@ export class LiveVoice {
 			if (this.socket !== sock) return;
 			this.heardAt = Date.now();
 			this.sendMode();
-			this.send({ type: 'resume', conversation: this.conversation, utterances: this.dealt });
+			this.send({ type: 'resume', conversation: this.conversation, utterances: this.dealt, again: this.opened });
 			if (this.opened && this.answers) this.resuming = true;
 			else if (this.opened) this.reopened(sock);
 			else {
@@ -626,7 +627,7 @@ export class LiveVoice {
 	}
 
 	private listen() {
-		this.overTone = Date.now() - this.tonedAt < TONE_MS;
+		this.overTone = this.whisper && Date.now() - this.tonedAt < TONE_MS;
 		if (!this.chunker.active) this.send({ type: 'speech_start' });
 		this.chunker.start();
 		this.gate.speechStart();

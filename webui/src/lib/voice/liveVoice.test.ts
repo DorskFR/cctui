@@ -1674,7 +1674,7 @@ describe('LiveVoice on a connection that stays open and goes silent', () => {
 		say(h, 1280);
 		const second = back(h, 2);
 		expect(second.asked('resume')).toEqual([
-			{ type: 'resume', conversation: h.socket?.asked('resume')[0].conversation, utterances: 1 }
+			{ type: 'resume', conversation: h.socket?.asked('resume')[0].conversation, utterances: 1, again: true }
 		]);
 		expect(audio(second)).toEqual([1920, 2560]);
 		second.frame({ type: 'delivered', utterances: 1, sent: true });
@@ -1819,7 +1819,7 @@ describe('LiveVoice says by sound what became of a message', () => {
 		h.voice.stop();
 	});
 
-	it('keeps a short answer given over a sound, but never answers what may be its own sound', async () => {
+	it('keeps a short answer given over a sound, but a whisper that may be its own sound gets no answer', async () => {
 		for (const whisper of [true, false]) {
 			const h = await live({ whisper });
 			speak(h, [0.1, 0.1]);
@@ -1828,7 +1828,7 @@ describe('LiveVoice says by sound what became of a message', () => {
 			speak(h, [0.1, 0.1]);
 			expect(kinds(h.socket?.sent ?? []).length).toBeGreaterThan(before);
 			delivered(h, 2, false);
-			expect(played(h)).toEqual(['sent']);
+			expect(played(h)).toEqual(whisper ? ['sent'] : ['sent', 'unsent']);
 			h.voice.stop();
 		}
 	});

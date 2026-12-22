@@ -58,6 +58,9 @@ pub enum VoiceClientMsg {
         conversation: String,
         /// Utterances of the conversation the browser knows to be dealt with.
         utterances: u32,
+        /// There was a connection before this one, perhaps to another pod.
+        #[serde(default)]
+        again: bool,
     },
     /// Preferences for the rest of the connection; each field keeps its
     /// previous value when absent.
@@ -177,7 +180,10 @@ mod tests {
         assert_eq!(answer, r#"{"type":"pong"}"#);
         let takeover = r#"{"type":"resume","conversation":"c","utterances":2}"#;
         let resume: VoiceClientMsg = serde_json::from_str(takeover).unwrap();
-        assert_eq!(resume, VoiceClientMsg::Resume { conversation: "c".into(), utterances: 2 });
+        assert_eq!(
+            resume,
+            VoiceClientMsg::Resume { conversation: "c".into(), utterances: 2, again: false }
+        );
         let dealt = serde_json::to_string(&VoiceServerMsg::Resumed { utterances: 3 }).unwrap();
         assert_eq!(dealt, r#"{"type":"resumed","utterances":3}"#);
         let delivered =

@@ -48,8 +48,13 @@ pub trait VoiceBackend: Send + Sync + 'static {
     ) -> impl Future<Output = Result<AudioStream, String>> + Send;
     fn send_message(&self, text: String) -> impl Future<Output = Result<(), String>> + Send;
     fn interrupt(&self) -> impl Future<Output = Result<(), String>> + Send;
-    /// Whose conversation ids these are: one browser's never reach another's.
-    fn conversation_scope(&self) -> String;
+    /// Takes `conversation` over from its previous connection, wherever that is.
+    fn take_over(
+        &self,
+        conversation: &str,
+        utterances: u32,
+        again: bool,
+    ) -> impl Future<Output = Claim> + Send;
 }
 
 #[derive(Debug)]
@@ -1037,9 +1042,8 @@ impl<B: VoiceBackend> Engine<B> {
         self.emit_state().await;
     }
 
-    async fn resume(&self, conversation: &str, utterances: u32) {
-        let scope = self.backend.conversation_scope();
-        let claim = Claim::take_over(scope, conversation, utterances).await;
+    async fn resume(&self, conversation: &str, utterances: u32, again: bool) {
+        let claim = self.backend.take_over(conversation, utterances, again).await;
         let utterances = claim.base();
         *self.claim.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(claim);
         self.send(VoiceServerMsg::Resumed { utterances }).await;
@@ -1047,8 +1051,8 @@ impl<B: VoiceBackend> Engine<B> {
 
     async fn control(&mut self, msg: VoiceClientMsg) {
         match msg {
-            VoiceClientMsg::Resume { conversation, utterances } => {
-                self.resume(&conversation, utterances).await;
+            VoiceClientMsg::Resume { conversation, utterances, again } => {
+                self.resume(&conversation, utterances, again).await;
             }
             VoiceClientMsg::Interrupt {} => self.barge_in().await,
             VoiceClientMsg::SendNow {} => {
@@ -1358,6 +1362,7 @@ pub async fn run_voice_loop<B: VoiceBackend>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::resume::Conversations;
     use crate::speech::SttInput;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
@@ -1405,6 +1410,7 @@ mod tests {
         /// the end of speech itself.
         final_each_part: bool,
         warm_fails: bool,
+        conversations: Arc<Conversations>,
     }
 
     /// Flags a transcription dropped before it finished.
@@ -1567,8 +1573,8 @@ mod tests {
             *self.interrupts.lock().unwrap() += 1;
             Ok(())
         }
-        fn conversation_scope(&self) -> String {
-            format!("{:p}", std::ptr::from_ref(self))
+        async fn take_over(&self, conversation: &str, utterances: u32, again: bool) -> Claim {
+            self.conversations.take_over("me", conversation, utterances, again).await
         }
     }
 
@@ -2021,7 +2027,8 @@ mod tests {
     /// A connection of conversation "c", and what `resumed` told it.
     async fn resume(mock: &Arc<Mock>, conversation: &str, utterances: u32) -> (Harness, u32) {
         let mut h = connect(mock.clone(), merging());
-        let resume = VoiceClientMsg::Resume { conversation: conversation.into(), utterances };
+        let resume =
+            VoiceClientMsg::Resume { conversation: conversation.into(), utterances, again: true };
         h.inbound.send(Inbound::Control(resume)).await.unwrap();
         let resumed = |f: &Outbound| match f {
             Outbound::Control(VoiceServerMsg::Resumed { utterances }) => Some(*utterances),
