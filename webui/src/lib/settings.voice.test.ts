@@ -46,6 +46,12 @@ describe("voice preferences", () => {
     expect(mergeVoice({}).endOfTurnMs).toBe(2000);
   });
 
+  it("keeps whisper mode off until it is switched on", () => {
+    expect(DEFAULT_VOICE.whisper).toBe(false);
+    expect(mergeVoice({ whisper: "yes" as never }).whisper).toBe(false);
+    expect(mergeVoice({ whisper: true }).whisper).toBe(true);
+  });
+
   it("keeps valid choices", () => {
     const v = mergeVoice({ voice: "af_bella", speed: 1.5, inputMode: "handsfree", spokenStyle: "verbose", autoSend: true });
     expect(v).toMatchObject({ voice: "af_bella", speed: 1.5, inputMode: "handsfree", spokenStyle: "verbose", autoSend: true });

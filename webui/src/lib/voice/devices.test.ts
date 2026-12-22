@@ -10,6 +10,12 @@ describe('audio devices', () => {
 		expect(micConstraints('bt')).toMatchObject({ deviceId: { ideal: 'bt' }, echoCancellation: true });
 	});
 
+	it('turns only noise suppression off for whispers', () => {
+		const normal = micConstraints('bt');
+		expect(normal).toMatchObject({ noiseSuppression: true });
+		expect(micConstraints('bt', true)).toEqual({ ...normal, noiseSuppression: false });
+	});
+
 	it('lists one kind, skips the default alias and numbers unnamed devices', async () => {
 		const media = {
 			enumerateDevices: async () => [

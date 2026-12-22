@@ -3,6 +3,9 @@
  *  and the onnxruntime wasm are served from `/vad/`, copied out of
  *  node_modules by `scripts/copy-vad-assets.mjs`. */
 
+import { micConstraints } from './devices';
+import { WHISPER_DETECTION } from './whisper';
+
 export interface VadCallbacks {
 	onSpeechStart(): void;
 	onSpeechEnd(): void;
@@ -21,15 +24,17 @@ export interface VadHandle {
 export interface VadOptions {
 	/** Silence, in ms, that ends an utterance. */
 	endOfTurnMs: number;
+	whisper?: boolean;
 }
 
 export type VadFactory = (cb: VadCallbacks, opts: VadOptions) => Promise<VadHandle>;
 
 /** What `MicVAD` takes from `VadOptions`. Its own `redemptionMs` default,
  *  1.4 s, ends a turn on an ordinary thinking pause. */
-export const vadTiming = (opts: VadOptions) => ({ redemptionMs: opts.endOfTurnMs });
-
-import { micConstraints } from './devices';
+export const vadTiming = (opts: VadOptions) => ({
+	redemptionMs: opts.endOfTurnMs,
+	...(opts.whisper ? WHISPER_DETECTION : {})
+});
 
 export const VAD_ASSET_PATH = '/vad/';
 
@@ -51,7 +56,7 @@ export const createVad = async (
 	micId?: string
 ): Promise<VadHandle> => {
 	const { MicVAD } = await import('@ricky0123/vad-web');
-	const open = () => navigator.mediaDevices.getUserMedia({ audio: micConstraints(micId) });
+	const open = () => navigator.mediaDevices.getUserMedia({ audio: micConstraints(micId, opts.whisper) });
 	const vad = await MicVAD.new({
 		getStream: open,
 		resumeStream: open,

@@ -39,6 +39,7 @@ export class UtteranceChunker {
 	 *  much speech, with no pause needed. */
 	private livePartMs: number | null = null;
 	private minPartMs: number;
+	private whole = false;
 
 	constructor(emit: PartSink, opts: Partial<ChunkerOptions> = {}) {
 		this.emit = emit;
@@ -58,6 +59,12 @@ export class UtteranceChunker {
 	/** Speech gathered before a pause sends a part; `null` restores the default. */
 	setMinPartMs(ms: number | null) {
 		this.minPartMs = ms && ms > 0 ? Math.min(ms, this.opts.maxPartMs) : this.opts.minPartMs;
+	}
+
+	/** Send each utterance in one piece, whatever part length the server asks
+	 *  for; only `maxPartMs` still cuts. */
+	setWhole(whole: boolean) {
+		this.whole = whole;
 	}
 
 	/** Speech that may be echo: the pre-roll stops trimming, up to a part,
@@ -96,7 +103,8 @@ export class UtteranceChunker {
 			this.buffered >= this.samples(this.minPartMs) &&
 			this.quiet >= this.samples(this.opts.pauseMs);
 		const live = this.livePartMs !== null && this.buffered >= this.samples(this.livePartMs);
-		if (live || paused || this.buffered >= this.samples(this.opts.maxPartMs)) this.flush(false);
+		const cut = !this.whole && (live || paused);
+		if (cut || this.buffered >= this.samples(this.opts.maxPartMs)) this.flush(false);
 	}
 
 	end() {

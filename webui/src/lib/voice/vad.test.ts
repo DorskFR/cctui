@@ -27,7 +27,10 @@ describe('end of turn', () => {
 	/** `model: 'v5'` hands the VAD 512-sample frames at 16 kHz. */
 	const MS_PER_FRAME = 32;
 
-	async function utterances(redemption: { redemptionMs?: number }, script: [number, number][]) {
+	async function utterances(
+		redemption: Partial<typeof defaultFrameProcessorOptions>,
+		script: [number, number][]
+	) {
 		let prob = 0;
 		const vad = new FrameProcessor(
 			async () => ({ isSpeech: prob, notSpeech: 1 - prob }),
@@ -70,5 +73,26 @@ describe('end of turn', () => {
 	it('ends the turn once the chosen pause has passed', async () => {
 		const timing = vadTiming({ endOfTurnMs: 1500 });
 		expect(await utterances(timing, hesitation)).toBe(2);
+	});
+
+	/** Detector scores of a loud, clear whisper: mostly silence to it, short peaks under 0.3. */
+	const whispered: [number, number][] = [
+		[0.02, 500],
+		[0.2, 128],
+		[0.06, 320],
+		[0.22, 128],
+		[0.04, 320],
+		[0.18, 64],
+		[0.02, 5000]
+	];
+
+	it('hears a whisper in whisper mode only', async () => {
+		const timing = { endOfTurnMs: DEFAULT_VOICE.endOfTurnMs };
+		expect(await utterances(vadTiming(timing), whispered)).toBe(0);
+		expect(await utterances(vadTiming({ ...timing, whisper: true }), whispered)).toBe(1);
+	});
+
+	it('overrides nothing but the end of turn with whisper mode off', () => {
+		expect(vadTiming({ endOfTurnMs: 2000, whisper: false })).toEqual({ redemptionMs: 2000 });
 	});
 });

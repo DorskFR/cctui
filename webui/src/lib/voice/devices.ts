@@ -4,12 +4,12 @@ export interface AudioDevice {
 }
 
 /** `ideal`, not `exact`: a headset switched off falls back to the default mic. */
-export function micConstraints(deviceId?: string): MediaTrackConstraints {
+export function micConstraints(deviceId?: string, whisper = false): MediaTrackConstraints {
 	return {
 		channelCount: 1,
 		echoCancellation: true,
 		autoGainControl: true,
-		noiseSuppression: true,
+		noiseSuppression: !whisper,
 		...(deviceId ? { deviceId: { ideal: deviceId } } : {})
 	};
 }

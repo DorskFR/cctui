@@ -34,6 +34,7 @@
 	import { wrapRedacted } from '#lib/redactTag.ts';
 	import SendButton from './SendButton.svelte';
 	import VoiceControls from './VoiceControls.svelte';
+	import WhisperSwitch from './WhisperSwitch.svelte';
 	import ComposerVoiceOverlay from './ComposerVoiceOverlay.svelte';
 	import type { LiveVoice } from '#lib/voice/liveVoice.svelte.ts';
 	import { DictationSession } from '#lib/voice/dictationSession.svelte.ts';
@@ -547,8 +548,15 @@
 			<RedactedChips text={input} bind:revealed />
 			<SpeechCapsHint />
 		{/if}
-		{#if live && voiceLive && live.transcript && !liveLanded}
-			<div class="live-transcript"><Text size="sm" tone="muted" truncate>{live.transcript}</Text></div>
+		{#if live && voiceLive}
+			<div class="live-row">
+				<div class="live-transcript">
+					{#if live.transcript && !liveLanded}
+						<Text size="sm" tone="muted" truncate>{live.transcript}</Text>
+					{/if}
+				</div>
+				<WhisperSwitch />
+			</div>
 		{/if}
 		{#snippet leadingTools()}
 			<span class="tools" bind:offsetWidth={leadW}>
@@ -720,7 +728,13 @@
 		display: flex;
 		align-items: stretch;
 	}
+	.live-row {
+		display: flex;
+		align-items: center;
+		gap: var(--sp-2);
+	}
 	.live-transcript {
+		flex: 1;
 		min-width: 0;
 		padding-inline: var(--sp-1);
 	}
