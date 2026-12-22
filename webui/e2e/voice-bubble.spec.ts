@@ -488,6 +488,29 @@ for (const [name, viewport] of [
 	});
 }
 
+test('the notifications panel can mute too, and the button goes away with voice', async ({ page }) => {
+	await setup(page);
+	await page.setViewportSize({ width: 390, height: 844 });
+	await goVoice(page, 1);
+	await visit(page, '/sessions');
+	await page.getByRole('button', { name: 'Notifications' }).first().click();
+	const sheet = page.locator('dialog[open]');
+	const mute = sheet.getByRole('button', { name: 'Mute microphone' });
+	await expect(mute).toBeVisible();
+	await page.waitForTimeout(500);
+	if (SHOTS) await page.screenshot({ path: `${SHOTS}/sheet-notifications.png` });
+	expect(await pressable(mute)).toBe(true);
+	for (const other of await sheet.locator('.nc-head button').all()) {
+		if ((await other.getAttribute('aria-label')) !== 'Mute microphone') await apart(mute, other);
+	}
+	await mute.click();
+	await expect.poll(() => mics(page)).toBe(0);
+	await page.evaluate(() =>
+		dispatchEvent(new CustomEvent('cctui:live-voice-command', { detail: { command: 'stop' } }))
+	);
+	await expect(page.locator('[data-journey="voice-modal-mute"]')).toHaveCount(0);
+});
+
 test('a connection that goes silent without closing is replaced, muted or not', async ({ page }) => {
 	test.setTimeout(75_000);
 	const socks = await setup(page);

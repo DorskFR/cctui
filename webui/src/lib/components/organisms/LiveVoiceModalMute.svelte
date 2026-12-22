@@ -1,20 +1,23 @@
 <script lang="ts">
-	// A modal makes everything outside it inert, the bubble and the voice bar
-	// included, so the microphone's switch moves into the modal on top.
+	// A modal or drawer makes everything outside it inert, the bubble and the voice
+	// bar included, so the microphone's switch moves into the header of the top one.
 	import { IconButton } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
 	import type { LiveVoice } from '#lib/voice/liveVoice.svelte.ts';
 
 	let { voice }: { voice: LiveVoice } = $props();
 
+	const SHEETS = ['Modal', 'Drawer'].map((kind) => `dialog[data-tsu="${kind}"][open]`).join();
+	const HEADS = '.sheet-head, .panel-head, .nc-head';
+
 	let open: Element[] = [];
 	let head = $state.raw<Element | null>(null);
 
 	$effect(() => {
 		const look = () => {
-			const now = [...document.querySelectorAll('dialog[data-tsu="Modal"][open]')];
+			const now = [...document.querySelectorAll(SHEETS)];
 			open = [...open.filter((d) => now.includes(d)), ...now.filter((d) => !open.includes(d))];
-			head = open.at(-1)?.querySelector('.sheet-head') ?? null;
+			head = open.at(-1)?.querySelector(HEADS) ?? null;
 		};
 		look();
 		const seen = new MutationObserver(look);
@@ -26,6 +29,7 @@
 
 	const into = (to: Element) => (node: HTMLElement) => {
 		to.insertBefore(node, to.lastElementChild);
+		return () => node.remove();
 	};
 </script>
 

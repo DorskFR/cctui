@@ -3,9 +3,9 @@ import {
 	FrameProcessor
 } from '@ricky0123/vad-web/dist/frame-processor.js';
 import { Message } from '@ricky0123/vad-web/dist/messages.js';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { DEFAULT_VOICE } from '#lib/settings.svelte.ts';
-import { configureOrt, type OrtEnvLike, vadTiming } from './vad';
+import { configureOrt, oneAtATime, type OrtEnvLike, vadTiming } from './vad';
 
 describe('configureOrt', () => {
 	it('pins a single wasm thread when the page is not cross-origin isolated', () => {
@@ -94,5 +94,70 @@ describe('end of turn', () => {
 
 	it('overrides nothing but the end of turn with whisper mode off', () => {
 		expect(vadTiming({ endOfTurnMs: 2000, whisper: false })).toEqual({ redemptionMs: 2000 });
+	});
+});
+
+describe('opening and closing the microphone', () => {
+	/** A microphone that takes a while to open; closing it before then does nothing. */
+	function slow() {
+		const mic = {
+			open: 0,
+			opened: 0,
+			gone: false,
+			start: vi.fn(async () => {
+				await new Promise((r) => setTimeout(r, 400));
+				mic.open++;
+				mic.opened++;
+			}),
+			pause: vi.fn(async () => {
+				if (mic.open) mic.open--;
+			}),
+			destroy: vi.fn(async () => {
+				if (mic.open) mic.open--;
+				mic.gone = true;
+			})
+		};
+		return mic;
+	}
+
+	it('leaves it as last asked, however quick the taps', async () => {
+		vi.useFakeTimers();
+		const mic = slow();
+		const vad = oneAtATime(mic);
+		void vad.start();
+		await vi.advanceTimersByTimeAsync(500);
+		for (const tap of ['pause', 'start', 'pause'] as const) {
+			void vad[tap]();
+			await vi.advanceTimersByTimeAsync(200);
+		}
+		await vi.advanceTimersByTimeAsync(2000);
+		expect(mic.open).toBe(0);
+		void vad.start();
+		await vi.advanceTimersByTimeAsync(500);
+		expect(mic.open).toBe(1);
+		vi.useRealTimers();
+	});
+
+	it('closes one that was still opening when voice ended, and never opens it again', async () => {
+		vi.useFakeTimers();
+		const mic = slow();
+		const vad = oneAtATime(mic);
+		void vad.start();
+		await vi.advanceTimersByTimeAsync(100);
+		vad.destroy();
+		void vad.start();
+		await vi.advanceTimersByTimeAsync(2000);
+		expect(mic).toMatchObject({ open: 0, opened: 1, gone: true });
+		vi.useRealTimers();
+	});
+
+	it('closes an open one at once, and reports one that will not open', async () => {
+		const mic = slow();
+		const vad = oneAtATime({ ...mic, start: async () => {} });
+		await vad.start();
+		vad.pause();
+		expect(mic.pause).toHaveBeenCalledTimes(1);
+		const denied = oneAtATime({ ...mic, start: () => Promise.reject(new Error('denied')) });
+		await expect(denied.start()).rejects.toThrow('denied');
 	});
 });

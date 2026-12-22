@@ -1693,6 +1693,20 @@ describe('LiveVoice on a connection that stays open and goes silent', () => {
 		expect(audio(h.socket as FakeSocket)).toEqual([640]);
 	});
 
+	it('still says the last words when left while the server hands over', async () => {
+		const h = await live();
+		say(h, 320);
+		say(h, 640);
+		vi.advanceTimersByTime(FOUND_MS + RETRY_MS[0]);
+		const sock = h.socket as FakeSocket;
+		sock.open();
+		h.voice.finish();
+		expect(sock.closed).toBe(false);
+		sock.frame({ type: 'resumed', utterances: 1 });
+		expect(audio(sock)).toEqual([1280]);
+		sock.close();
+	});
+
 	it('names a new conversation each time voice starts', async () => {
 		const h = await live();
 		const first = h.socket?.asked('resume')[0].conversation;

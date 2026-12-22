@@ -422,18 +422,23 @@ export class LiveVoice {
 		const inFlight = Date.now() - this.lastSentAt < TRANSCRIPT_WAIT_MS;
 		if (sock && sock.readyState === 1 && inFlight) {
 			this.socket = null;
-			this.letGo(sock);
+			this.letGo(sock, this.resuming ? this.undelivered : []);
 		}
 		this.stop();
 	}
 
-	private letGo(sock: SocketLike) {
+	/** `rest` is what to say once the server has taken the connection over. */
+	private letGo(sock: SocketLike, rest: Utterance[]) {
+		const { dealt } = this;
 		let timer = setTimeout(() => sock.close(), TRANSCRIPT_WAIT_MS);
 		sock.onerror = null;
 		sock.onclose = () => clearTimeout(timer);
 		sock.onmessage = (ev) => {
 			const msg = parse(ev.data);
 			if (msg?.type === 'error') this.error = msg.message;
+			if (msg?.type === 'resumed') {
+				for (const u of rest.slice(Math.max(0, msg.utterances - dealt))) u.messages.forEach((m) => void sock.send(m));
+			}
 			if (msg?.type !== 'transcript') return;
 			clearTimeout(timer);
 			timer = setTimeout(() => sock.close(), DELIVERY_WAIT_MS);
