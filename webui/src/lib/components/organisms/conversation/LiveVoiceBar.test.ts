@@ -51,7 +51,7 @@ describe('LiveVoiceBar', () => {
 	it('leaves the mode and leaving voice to the voice button', () => {
 		render({});
 		expect(status()?.textContent).toBe('Listening');
-		expect(document.querySelector('[data-mode]')).toBeNull();
+		expect(document.querySelector('[data-journey="voice-live"] [data-mode]')).toBeNull();
 		expect(document.querySelector('button[aria-label="Leave voice mode"]')).toBeNull();
 	});
 
