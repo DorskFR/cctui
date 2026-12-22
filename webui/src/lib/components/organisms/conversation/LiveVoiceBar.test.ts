@@ -22,7 +22,7 @@ function render(state: Partial<LiveVoice>) {
 		interrupt: vi.fn(),
 		...state
 	} as unknown as LiveVoice;
-	comp = mount(LiveVoiceBar, { target: document.body, props: { voice, onstop: () => {} } });
+	comp = mount(LiveVoiceBar, { target: document.body, props: { voice } });
 	flushSync();
 	return voice;
 }
@@ -48,12 +48,11 @@ describe('LiveVoiceBar', () => {
 		expect(sendNow()).toBeNull();
 	});
 
-	it('names the current mode beside the status', () => {
+	it('leaves the mode and leaving voice to the voice button', () => {
 		render({});
-		const tag = document.querySelector<HTMLElement>('.mode');
-		expect(tag?.dataset.mode).toBe('voice');
-		expect(tag?.textContent?.trim()).toBe('Voice mode');
 		expect(status()?.textContent).toBe('Listening');
+		expect(document.querySelector('[data-mode]')).toBeNull();
+		expect(document.querySelector('button[aria-label="Leave voice mode"]')).toBeNull();
 	});
 
 	it('shows a speech-to-text failure in the bar instead of listening', () => {
