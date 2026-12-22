@@ -15,11 +15,12 @@
 </script>
 
 <span class="wave" class:metered class:dim aria-hidden="true" style:color>
-	{#if metered}
-		{#each heights as h, i (i)}<i style:transform="scaleY({Math.max(0.08, h)})"></i>{/each}
-	{:else}
-		{#each DELAYS as delay, i (i)}<i style:animation-delay="-{delay}s"></i>{/each}
-	{/if}
+	{#each heights as h, i (i)}
+		<i
+			style:transform={metered ? `scaleY(${Math.max(0.08, h)})` : undefined}
+			style:animation-delay={metered ? undefined : `-${DELAYS[i]}s`}
+		></i>
+	{/each}
 </span>
 
 <style>
