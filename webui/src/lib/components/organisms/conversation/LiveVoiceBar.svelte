@@ -1,47 +1,11 @@
 <script lang="ts">
 	import { IconButton } from '@dorsk/tsumikit';
 	import type { LiveVoice } from '#lib/voice/liveVoice.svelte.ts';
-	import { WAVE_BARS, barHeight } from '#lib/voice/dictationSession.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
-	import VoiceWave from './VoiceWave.svelte';
+	import LiveVoiceWave from './LiveVoiceWave.svelte';
+	import { liveLabel } from './liveLabel';
 
 	let { voice }: { voice: LiveVoice } = $props();
-
-	const TICK_MS = 80;
-	/** `LiveVoice.level` is the frame RMS times this. */
-	const LEVEL_GAIN = 4;
-
-	const label = $derived.by(() => {
-		if (voice.muted && voice.status === 'listening') return m.composer_voice_muted();
-		switch (voice.status) {
-			case 'warming':
-				return m.voice_live_warming();
-			case 'listening':
-				return m.voice_live_listening();
-			case 'thinking':
-				return m.voice_live_thinking();
-			case 'speaking':
-				return m.voice_live_speaking();
-			default:
-				return m.voice_live_connecting();
-		}
-	});
-	const color = $derived(
-		voice.status === 'speaking'
-			? 'var(--role-assistant)'
-			: voice.status === 'thinking' || voice.status === 'warming'
-				? 'var(--warn)'
-				: 'var(--ok)'
-	);
-
-	let levels = $state<number[]>([]);
-	$effect(() => {
-		const ticker = setInterval(() => {
-			const height = voice.muted ? 0 : barHeight(voice.level / LEVEL_GAIN);
-			levels = [...levels, height].slice(-WAVE_BARS);
-		}, TICK_MS);
-		return () => clearInterval(ticker);
-	});
 </script>
 
 <div
@@ -51,11 +15,11 @@
 	role="status"
 	aria-live="polite"
 >
-	<VoiceWave {levels} {color} dim={voice.muted} />
+	<LiveVoiceWave {voice} />
 	{#if voice.error}
 		<span class="status error" title={voice.error}>{voice.error}</span>
 	{:else}
-		<span class="status">{label}</span>
+		<span class="status">{liveLabel(voice)}</span>
 	{/if}
 	{#if voice.status === 'listening' && !voice.muted}
 		<IconButton

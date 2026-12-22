@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Dictation, METER_RESUME_MS, SPEECH_RMS } from './dictation';
+import { isDictating } from './playback';
 import { WHISPER_RMS } from './whisper';
 
 vi.mock('#lib/api.ts', () => ({ api: {} }));
@@ -47,14 +48,17 @@ describe('Dictation', () => {
 		expect(mic.track.stop).toHaveBeenCalled();
 	});
 
-	it('records once the microphone opens', async () => {
+	it('records once the microphone opens, and has it to itself meanwhile', async () => {
 		const mic = stubMic();
 		const d = new Dictation();
+		expect(isDictating()).toBe(false);
 		const started = d.start();
+		expect(isDictating()).toBe(true);
 		mic.grant();
 		await started;
 		expect(d.recording).toBe(true);
 		d.cancel();
+		expect(isDictating()).toBe(false);
 		expect(mic.track.stop).toHaveBeenCalled();
 	});
 

@@ -8,6 +8,7 @@ import { fontScale } from '#lib/fontscale.svelte.ts';
 import { notify } from '#lib/notify.svelte.ts';
 import { notifications } from '#lib/notifications.svelte.ts';
 import { settings } from '#lib/settings.svelte.ts';
+import { followLiveSession } from '#lib/voice/liveSessionWatch.svelte.ts';
 
 /** Must be called during component init, inside the query provider. */
 export function installShellWatchers() {
@@ -57,6 +58,7 @@ export function installShellWatchers() {
 	});
 	$effect(() => notify.reconcile(needsInput, covered));
 	$effect(() => notify.reconcileCompleted(sessions.data?.sessions));
+	followLiveSession(() => sessions.data?.sessions);
 
 	$effect(() => {
 		const f = fontScale.current;

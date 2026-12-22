@@ -282,10 +282,11 @@ async fn speak_one<B: VoiceBackend>(
 #[derive(Debug)]
 enum Heard {
     Sending(String),
-    Sent,
+    /// How many utterances of the connection are dealt with, this one last.
+    Sent(u32),
     Failed,
-    /// Nothing to send: no speech, or transcription failed.
-    Idle,
+    /// Nothing to send: no speech, or transcription failed. Counts as `Sent`.
+    Idle(u32),
     /// The utterance is heard and waits for the next one to append to it.
     Held,
     /// A warm-up finished, loaded or not.
@@ -348,6 +349,7 @@ fn spawn_listener<B: VoiceBackend>(
             resumed: false,
             shown: String::new(),
             open: false,
+            ended: 0,
             live: None,
             refused: false,
             told: (None, None),
@@ -435,6 +437,8 @@ struct Ear<B> {
     shown: String,
     /// An utterance is being heard.
     open: bool,
+    /// Utterances that ended on this connection.
+    ended: u32,
     live: Option<Live>,
     /// The service refused to stream the current language.
     refused: bool,
@@ -575,6 +579,7 @@ impl<B: VoiceBackend> Ear<B> {
     /// merge grace.
     async fn end(&mut self) -> Heard {
         self.open = false;
+        self.ended += 1;
         if let Some(live) = self.live.take() {
             match self.live_final(live.stream, &live.said).await {
                 Some(text) => {
@@ -669,14 +674,14 @@ impl<B: VoiceBackend> Ear<B> {
         self.resumed = false;
         let text = std::mem::take(&mut self.held);
         if text.is_empty() {
-            return Heard::Idle;
+            return Heard::Idle(self.ended);
         }
         let style =
             self.prefs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).spoken_style;
         let message = spoken_prompt(&text, style);
         let _ = self.heard.send(Heard::Sending(message.clone())).await;
         match self.backend.send_message(message).await {
-            Ok(()) => Heard::Sent,
+            Ok(()) => Heard::Sent(self.ended),
             Err(message) => {
                 self.error(message).await;
                 Heard::Failed
@@ -927,7 +932,15 @@ impl<B: VoiceBackend> Engine<B> {
                 let ready = self.main.prompt(&message);
                 self.play(ready).await;
             }
-            Heard::Sent | Heard::Idle | Heard::Held => self.hearing.done(),
+            Heard::Sent(utterances) => {
+                self.hearing.done();
+                self.send(VoiceServerMsg::Delivered { utterances, sent: true }).await;
+            }
+            Heard::Idle(utterances) => {
+                self.hearing.done();
+                self.send(VoiceServerMsg::Delivered { utterances, sent: false }).await;
+            }
+            Heard::Held => self.hearing.done(),
             Heard::Partial => {}
             Heard::Warm => self.warming = false,
             Heard::Failed => {
@@ -1943,6 +1956,27 @@ mod tests {
         assert!(sent[0].ends_with("one"), "{sent:?}");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn says_which_utterances_reached_the_session_once_they_did() {
+        let mut h = start(Mock { echo: true, ..Mock::default() }, merging()).await;
+        let delivered = |f: &Outbound| match f {
+            Outbound::Control(VoiceServerMsg::Delivered { utterances, sent }) => {
+                Some((*utterances, *sent))
+            }
+            _ => None,
+        };
+        h.inbound.send(Inbound::Audio(Bytes::from_static(b"One."))).await.unwrap();
+        let frames = h.collect_until(transcript_is("One.")).await;
+        assert!(frames.iter().all(|f| delivered(f).is_none()), "held, not sent: {frames:?}");
+        h.inbound.send(Inbound::Audio(Bytes::from_static(b"Two."))).await.unwrap();
+        let frames = h.collect_until(|f| delivered(f).is_some()).await;
+        assert_eq!(delivered(frames.last().unwrap()), Some((2, true)));
+        assert_eq!(Mock::log(&h.mock.sent).len(), 1);
+        h.inbound.send(Inbound::Audio(Bytes::from_static(b""))).await.unwrap();
+        let frames = h.collect_until(|f| delivered(f).is_some()).await;
+        assert_eq!(delivered(frames.last().unwrap()), Some((3, false)), "nothing heard");
+    }
+
     /// "One." is heard, then the user talks again a second later.
     async fn resumed_after(first: &'static str) -> Harness {
         let mut h = start(Mock { echo: true, ..Mock::default() }, merging()).await;
@@ -2069,7 +2103,11 @@ mod tests {
         let mut h = start(Mock::default(), Prefs::default()).await;
         h.inbound.send(Inbound::Audio(Bytes::from_static(&[0, 0]))).await.unwrap();
         let frames = h.quiet().await;
-        assert_eq!(frames, vec![state(VoiceState::Thinking), state(VoiceState::Listening)]);
+        let nothing = Outbound::Control(VoiceServerMsg::Delivered { utterances: 1, sent: false });
+        assert_eq!(
+            frames,
+            vec![state(VoiceState::Thinking), nothing, state(VoiceState::Listening)]
+        );
         assert!(Mock::log(&h.mock.sent).is_empty());
     }
 

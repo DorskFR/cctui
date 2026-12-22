@@ -6,8 +6,10 @@ import {
 	BARGE_IN_MS,
 	DELIVERY_WAIT_MS,
 	ECHO_TAIL_MS,
+	GIVE_UP_MS,
 	LiveVoice,
 	REPLY_GRACE_MS,
+	RETRY_MS,
 	TRANSCRIPT_WAIT_MS,
 	voiceSocketUrl,
 	type SocketLike
@@ -439,6 +441,7 @@ describe('LiveVoice', () => {
 		note = true;
 		hears(h.cb, 3200, USER, 0.9);
 		expect(sent()).toEqual([320]);
+		expect(h.voice.paused).toBe(true);
 		note = false;
 		h.cb?.onSpeechEnd();
 		h.cb?.onSpeechStart();
@@ -705,14 +708,14 @@ describe('LiveVoice', () => {
 		expect(h.release).toHaveBeenCalled();
 	});
 
-	it('a dropped socket goes back to off, a mic failure to error', async () => {
+	it('a dropped socket is brought back, a mic failure is an error', async () => {
 		const h = harness();
 		await h.voice.start('sess');
 		h.socket?.open();
 		await h.settle();
 		h.socket?.drop();
-		expect(h.voice.status).toBe('off');
-		expect(h.vad.destroy).toHaveBeenCalled();
+		expect(h.voice.status).toBe('reconnecting');
+		expect(h.vad.destroy).not.toHaveBeenCalled();
 
 		const bad = harness({ vadFails: true });
 		await bad.voice.start('sess');
@@ -1396,5 +1399,134 @@ describe('LiveVoice tells the server when the user talks again', () => {
 		h.cb?.onSpeechEnd();
 		h.cb?.onMisfire();
 		expect(said(h)).toEqual([]);
+	});
+});
+
+describe('LiveVoice reconnect', () => {
+	beforeEach(() => vi.useFakeTimers());
+	afterEach(() => vi.useRealTimers());
+
+	async function live() {
+		const h = harness({ chunker: { minPartMs: 5000, maxPartMs: 28_000 } });
+		await h.voice.start('sess');
+		h.socket?.open();
+		await h.settle();
+		return h;
+	}
+	const speech = (h: Awaited<ReturnType<typeof live>>, ms = 640) => {
+		h.cb?.onSpeechStart();
+		hears(h.cb, ms, 0.2, 0.9);
+		h.cb?.onSpeechEnd();
+	};
+	const back = (h: Awaited<ReturnType<typeof live>>) => {
+		vi.advanceTimersByTime(RETRY_MS[0]);
+		h.socket?.open();
+		return h.socket as FakeSocket;
+	};
+
+	it('keeps the microphone and the mute through a lost connection', async () => {
+		const h = await live();
+		h.voice.setMuted(true);
+		const old = h.socket;
+		h.socket?.drop();
+		expect(h.voice.status).toBe('reconnecting');
+		expect(h.voice.active).toBe(true);
+		const sock = back(h);
+		expect(sock).not.toBe(old);
+		expect(sock.texts()).toEqual([expect.objectContaining({ type: 'mode' })]);
+		expect(h.voice.status).toBe('listening');
+		expect(h.voice.muted).toBe(true);
+		expect(h.opened).toHaveLength(1);
+		expect(h.vad.destroy).not.toHaveBeenCalled();
+	});
+
+	it('delivers what was said meanwhile, and what the server had not passed on', async () => {
+		const h = await live();
+		speech(h, 320);
+		h.socket?.drop();
+		speech(h, 640);
+		const sock = back(h);
+		expect(kinds(sock.sent).filter((k) => typeof k === 'number')).toEqual([640, 1280]);
+	});
+
+	it('does not repeat what the server has passed on', async () => {
+		const h = await live();
+		speech(h);
+		h.socket?.frame({ type: 'delivered', utterances: 1, sent: true });
+		h.socket?.drop();
+		expect(kinds(back(h).sent)).toEqual(['mode']);
+	});
+
+	it('repeats exactly what is undelivered, however busy the agent, over several losses', async () => {
+		const h = await live();
+		h.socket?.frame({ type: 'state', state: 'thinking' });
+		speech(h, 320);
+		speech(h, 640);
+		h.socket?.frame({ type: 'transcript', text: 'one' });
+		h.socket?.frame({ type: 'delivered', utterances: 1, sent: true });
+		h.socket?.drop();
+		const second = back(h);
+		expect(kinds(second.sent)).toEqual(['mode', 1280]);
+		speech(h, 960);
+		second.frame({ type: 'delivered', utterances: 1, sent: true });
+		second.drop();
+		const third = back(h);
+		expect(kinds(third.sent)).toEqual(['mode', 1920]);
+		third.frame({ type: 'delivered', utterances: 1, sent: true });
+		third.drop();
+		expect(kinds(back(h).sent)).toEqual(['mode']);
+	});
+
+	it('finishes on the new connection an utterance that began on the old one', async () => {
+		const h = harness({ chunker: { minPartMs: 320, pauseMs: 64, maxPartMs: 28_000 } });
+		await h.voice.start('sess');
+		h.socket?.open();
+		await h.settle();
+		h.cb?.onSpeechStart();
+		hears(h.cb, 320, 0.2, 0.9);
+		hears(h.cb, 64, 0.001, 0.01);
+		const part = kinds(h.socket?.sent ?? []).slice(1);
+		expect(part[0]).toBe('part');
+		h.socket?.drop();
+		hears(h.cb, 160, 0.2, 0.9);
+		h.cb?.onSpeechEnd();
+		const sent = kinds(back(h).sent).slice(1);
+		expect(sent.slice(0, 2)).toEqual(part);
+		expect(sent).toHaveLength(3);
+	});
+
+	it('retries on microphone frames alone, as timers barely run with the screen off', async () => {
+		const h = await live();
+		const old = h.socket;
+		h.socket?.drop();
+		vi.setSystemTime(Date.now() + RETRY_MS[0]);
+		expect(h.socket).toBe(old);
+		hears(h.cb, FRAME_MS, 0.001, 0.01);
+		expect(h.socket).not.toBe(old);
+	});
+
+	it('is stopped for good by the user, and by the server when signed out', async () => {
+		const h = await live();
+		h.socket?.drop();
+		const last = h.socket;
+		h.voice.stop();
+		vi.advanceTimersByTime(60_000);
+		expect(h.socket).toBe(last);
+		expect(h.voice.status).toBe('off');
+
+		const out = await live();
+		out.socket?.onclose?.({ code: 1008 } as CloseEvent);
+		expect(out.voice.status).toBe('off');
+	});
+
+	it('gives up in the end, and says so', async () => {
+		const h = await live();
+		h.socket?.drop();
+		for (let t = 0; t <= GIVE_UP_MS + 60_000; t += 1000) {
+			vi.advanceTimersByTime(1000);
+			if (h.socket?.readyState === 0) h.socket.drop();
+		}
+		expect(h.voice.status).toBe('error');
+		expect(h.voice.error).toBe('Voice ended: the connection did not come back');
 	});
 });

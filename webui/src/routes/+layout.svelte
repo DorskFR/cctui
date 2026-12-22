@@ -33,6 +33,8 @@
 	import { pluginSpawn } from '#lib/plugins/spawnRequest.svelte.ts';
 	import Login from '#lib/components/organisms/Login.svelte';
 	import FeedbackPanel from '#lib/components/organisms/FeedbackPanel.svelte';
+	import LiveVoiceHost from '#lib/components/organisms/LiveVoiceHost.svelte';
+	import { liveSession } from '#lib/voice/liveSession.svelte.ts';
 	import type { VersionInfo } from '@bindings/VersionInfo';
 	import { installCodeCopy } from '#lib/codecopy.ts';
 	import { installImageLightbox } from '#lib/imagelightbox.ts';
@@ -45,10 +47,11 @@
 	let workspaceAvailable = $state<boolean | null>(null);
 
 	// A deploy replaced the content-hashed chunks this tab knows, so the next
-	// navigation goes through the server instead of importing a 404.
+	// navigation goes through the server instead of importing a 404. Not while
+	// live voice runs, which a page load would end.
 	beforeNavigate(({ willUnload, to, shallow, type }) => {
 		if (shallow && type === 'goto') return;
-		if (updated.current && !willUnload && to?.url) location.href = to.url.href;
+		if (updated.current && !liveSession.active && !willUnload && to?.url) location.href = to.url.href;
 	});
 
 	// A plugin's full page, the Context page and the Sessions tiles mode manage their own
@@ -270,14 +273,23 @@
 			<Login />
 		{/if}
 	{/key}
+	<!-- Outside the key and the outage screen above: both rebuild the app, and
+	     live voice goes on through them. -->
+	<LiveVoiceHost
+		signedIn={workspaceAvailable === true && auth.isAuthed}
+		dockRight={docks?.right ?? null}
+	/>
 	<div class="toaster-host"><Toaster position={settings.toastPosition} /></div>
 </PersistQueryClientProvider>
 
 <style>
 	/* The kit Toaster already adds --safe-bottom; the offset lifts it over the
-	   bottom nav or the composer, whichever reaches higher. */
+	   bottom nav or the composer, whichever reaches higher, and over the live
+	   voice bubble while it shows. */
 	.toaster-host {
-		--toaster-offset: calc(max(var(--bottom-chrome), var(--composer-clear, 0px)) - var(--safe-bottom));
+		--toaster-offset: calc(
+			max(var(--bottom-chrome), var(--composer-clear, 0px), var(--voice-bubble-top, 0px)) - var(--safe-bottom)
+		);
 	}
 	.app {
 		min-height: 100dvh;
@@ -296,7 +308,7 @@
 		flex: 1;
 		/* clear the fixed header and bottom nav (+ safe areas) */
 		padding-top: calc(var(--header-h) + var(--safe-top) + var(--sp-3));
-		padding-bottom: calc(var(--bottom-chrome) + var(--sp-4));
+		padding-bottom: calc(max(var(--bottom-chrome), var(--voice-bubble-top, 0px)) + var(--sp-4));
 	}
 	/* Reserve the docked panels' edges (Sessions screen only). */
 	.content.dock-left {

@@ -263,7 +263,7 @@
 					lastAgentAt={stream.lastAgentAt}
 					voiceEnabled={p.voiceEnabled}
 					live={voice.live}
-					liveLanded={voice.live.active && voiceTranscriptLanded(lines, voice.live.transcript)}
+					liveLanded={!!voice.live && voiceTranscriptLanded(lines, voice.live.transcript)}
 					onvoicelive={voice.caps.live ? voice.toggleLive : undefined}
 					supportsAttachments={p.supportsAttachments}
 					scroll={p.scroll}

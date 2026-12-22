@@ -3,6 +3,7 @@
 import { api } from '#lib/api.ts';
 import type { VoiceTranscript } from '@bindings/VoiceTranscript';
 import { micConstraints } from './devices';
+import { dictates } from './playback';
 import { WHISPER_RMS } from './whisper';
 
 const PREFERRED = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus'];
@@ -97,6 +98,7 @@ export class Dictation {
 	async start() {
 		if (this.recorder || this.wanted) return;
 		this.wanted = true;
+		dictates(this, true);
 		this.voicedTicks = 0;
 		this.whisperedTicks = 0;
 		this.lastLevel = 0;
@@ -110,11 +112,13 @@ export class Dictation {
 			});
 		} catch (e) {
 			this.wanted = false;
+			dictates(this, false);
 			this.closeMeter();
 			throw e;
 		}
 		if (!this.wanted) {
 			for (const t of stream.getTracks()) t.stop();
+			dictates(this, false);
 			this.closeMeter();
 			return;
 		}
@@ -223,6 +227,7 @@ export class Dictation {
 	}
 
 	private release() {
+		dictates(this, false);
 		this.closeMeter();
 		if (this.meter) {
 			clearInterval(this.meter.timer);

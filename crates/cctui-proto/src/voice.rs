@@ -87,6 +87,13 @@ pub enum VoiceServerMsg {
     Error {
         message: String,
     },
+    /// The first `utterances` of this connection are dealt with. The browser
+    /// sends the others again when it has to reconnect.
+    Delivered {
+        utterances: u32,
+        /// A message went to the session; `false` when nothing was understood.
+        sent: bool,
+    },
     /// How often to send parts of an utterance: every `part_ms` of speech
     /// when the server transcribes live, else at the first pause after
     /// `min_part_ms` of speech. `None` keeps the browser's default. Sent
@@ -148,6 +155,10 @@ mod tests {
         assert_eq!(start, VoiceClientMsg::SpeechStart {});
         let drop: VoiceClientMsg = serde_json::from_str(r#"{"type":"speech_drop"}"#).unwrap();
         assert_eq!(drop, VoiceClientMsg::SpeechDrop {});
+        let delivered =
+            serde_json::to_string(&VoiceServerMsg::Delivered { utterances: 2, sent: true })
+                .unwrap();
+        assert_eq!(delivered, r#"{"type":"delivered","utterances":2,"sent":true}"#);
         let listen = VoiceServerMsg::Listen { part_ms: Some(320), min_part_ms: None };
         let listen = serde_json::to_string(&listen).unwrap();
         assert_eq!(listen, r#"{"type":"listen","part_ms":320,"min_part_ms":null}"#);
