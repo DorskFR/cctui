@@ -45,6 +45,9 @@ export class PaneVoice {
 			this.live.setLanguage(settings.voice.language);
 		});
 		$effect(() => {
+			this.live.setWhisper(settings.voice.whisper);
+		});
+		$effect(() => {
 			if (!this.caps.live) untrack(() => this.live.stop());
 		});
 	}

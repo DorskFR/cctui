@@ -539,6 +539,8 @@ export interface VoiceSettings {
   /** Silence that ends a live voice utterance; one of `END_OF_TURN_MS`. */
   endOfTurnMs: number;
   spokenStyle: VoiceSpokenStyle;
+  /** Detects whispers too, at the cost of more false starts. */
+  whisper: boolean;
   /** The first tap on a line's play control reads a summary instead of the full text. */
   summarizeLong: boolean;
 }
@@ -553,6 +555,7 @@ export const DEFAULT_VOICE: VoiceSettings = {
   replyDelayMs: 1000,
   endOfTurnMs: 2000,
   spokenStyle: "brief",
+  whisper: false,
   summarizeLong: true,
 };
 
@@ -590,6 +593,7 @@ export function mergeVoice(v: Partial<VoiceSettings> | undefined): VoiceSettings
       raw.spokenStyle === "normal" || raw.spokenStyle === "verbose"
         ? raw.spokenStyle
         : "brief",
+    whisper: raw.whisper === true,
     summarizeLong: raw.summarizeLong !== false,
   };
 }

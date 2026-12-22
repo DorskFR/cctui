@@ -215,6 +215,12 @@
 				</SettingRow>
 			{/if}
 			{#if caps.live}
+				<SettingRow label={m.voice_whisper_label()} help={m.settings_voice_whisper_help()}>
+					<Switch
+						bind:checked={() => settings.voice.whisper, (v) => settings.setVoice({ whisper: v })}
+						label={m.voice_whisper_label()}
+					/>
+				</SettingRow>
 				<SettingRow label={m.settings_voice_bargein_label()} help={m.settings_voice_bargein_help()}>
 					<Switch
 						bind:checked={() => settings.voice.bargeIn, (v) => settings.setVoice({ bargeIn: v })}

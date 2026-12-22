@@ -10,6 +10,7 @@ import { floatToPcm16, frameLevel } from './pcm';
 import type { SpeechPlayer } from './player';
 import { ReplyGate } from './replyGate';
 import type { VadFactory, VadHandle } from './vad';
+import { WHISPER_DETECTION } from './whisper';
 
 /** How long a transcribed turn may sit between the server's `listening` and
  *  its first sentence before the loop gives up on a reply. */
@@ -74,6 +75,9 @@ export class LiveVoice {
 	/** An utterance is being recorded: `sendNow` has something to send. */
 	hearing = $state(false);
 
+	private whisper = false;
+	/** Bumped each time the microphone is opened: callbacks of an older one are stale. */
+	private micRun = 0;
 	private socket: SocketLike | null = null;
 	private vad: VadHandle | null = null;
 	private releaseWakeLock: (() => void) | null = null;
@@ -89,6 +93,9 @@ export class LiveVoice {
 	private echo = false;
 	/** Speech over a reply, in samples, that may still turn out to be its echo. */
 	private barging: number | null = null;
+	/** Whispered samples since the reply died away, while speech that began
+	 *  over it is still open; null until then. */
+	private late: number | null = null;
 	private readonly sampleRate: number;
 	private replyTimer: ReturnType<typeof setTimeout> | null = null;
 	private readonly deps: LiveVoiceDeps;
@@ -130,6 +137,8 @@ export class LiveVoice {
 		this.minGen = 1;
 		this.lineGen = 0;
 		this.language = this.deps.prefs().language;
+		this.whisper = this.deps.prefs().whisper;
+		this.chunker.setWhole(this.whisper);
 		void this.deps.player.unlock();
 		const sock = this.deps.connect(voiceSocketUrl(sessionId, this.language));
 		sock.binaryType = 'arraybuffer';
@@ -178,6 +187,24 @@ export class LiveVoice {
 		this.send({ type: 'mode', language });
 	}
 
+	/** The detector and the microphone take their settings when opened, so a
+	 *  running loop reopens both; what was being said goes out first. */
+	setWhisper(whisper: boolean) {
+		if (whisper === this.whisper) return;
+		this.whisper = whisper;
+		const sock = this.socket;
+		if (!sock) return;
+		this.sendNow();
+		this.chunker.cancel();
+		this.chunker.setWhole(whisper);
+		this.clearEcho();
+		this.gate.speechEnd();
+		if (sock.readyState !== 1) return;
+		this.vad?.destroy();
+		this.vad = null;
+		void this.startMic(sock);
+	}
+
 	/** Ends the utterance being heard and sends it without waiting for the
 	 *  end of speech; the rest of that speech is ignored. */
 	sendNow() {
@@ -208,31 +235,40 @@ export class LiveVoice {
 	}
 
 	private async startMic(sock: SocketLike) {
+		const run = ++this.micRun;
+		const current = () => this.socket === sock && this.micRun === run;
 		try {
 			const vad = await this.deps.vad(
 				{
-					onSpeechStart: () => this.onSpeechStart(),
-					onSpeechEnd: () => this.onSpeechEnd(),
+					onSpeechStart: () => {
+						if (current()) this.onSpeechStart();
+					},
+					onSpeechEnd: () => {
+						if (current()) this.onSpeechEnd();
+					},
 					onMisfire: () => {
-						this.echo = false;
-						this.barging = null;
+						if (!current()) return;
+						this.clearEcho();
 						this.chunker.cancel();
 						this.gate.speechEnd();
 						this.hearing = false;
 					},
-					onFrame: (frame, prob) => this.onFrame(frame, prob)
+					onFrame: (frame, prob) => {
+						if (current()) this.onFrame(frame, prob);
+					}
 				},
-				{ endOfTurnMs: this.deps.prefs().endOfTurnMs }
+				{ endOfTurnMs: this.deps.prefs().endOfTurnMs, whisper: this.whisper }
 			);
-			if (this.socket !== sock) {
+			if (!current()) {
 				vad.destroy();
 				return;
 			}
 			this.vad = vad;
-			if (!this.muted) await vad.start();
-			if (this.status === 'connecting') this.setServer('listening');
+			if (this.muted) vad.pause();
+			else await vad.start();
+			if (current() && this.status === 'connecting') this.setServer('listening');
 		} catch (e) {
-			if (this.socket === sock) this.fail(e instanceof Error ? e.message : 'microphone unavailable');
+			if (current()) this.fail(e instanceof Error ? e.message : 'microphone unavailable');
 		}
 	}
 
@@ -241,11 +277,7 @@ export class LiveVoice {
 	 *  only sustained speech does. A reply the gate holds is neither. */
 	private onSpeechStart() {
 		if (this.muted) return;
-		const overReply =
-			this.status === 'speaking' ||
-			this.deps.player.playing ||
-			Date.now() - this.quietAt < ECHO_TAIL_MS;
-		if (overReply) {
+		if (this.overReply()) {
 			if (this.deps.prefs().bargeIn) {
 				this.barging = 0;
 				this.chunker.hold();
@@ -253,6 +285,20 @@ export class LiveVoice {
 			return;
 		}
 		this.listen();
+	}
+
+	private overReply(): boolean {
+		return (
+			this.status === 'speaking' ||
+			this.deps.player.playing ||
+			Date.now() - this.quietAt < ECHO_TAIL_MS
+		);
+	}
+
+	private clearEcho() {
+		this.echo = false;
+		this.barging = null;
+		this.late = null;
 	}
 
 	private listen() {
@@ -264,6 +310,7 @@ export class LiveVoice {
 	private onFrame(frame: Float32Array, speechProb: number) {
 		if (this.muted) return;
 		this.level = frameLevel(frame);
+		if (this.whisperAfterReply(frame, speechProb)) return;
 		this.chunker.frame(frame, speechProb);
 		if (this.barging === null) return;
 		if (speechProb >= BARGE_IN_PROB) this.barging += frame.length;
@@ -274,11 +321,33 @@ export class LiveVoice {
 		this.listen();
 	}
 
+	/** The whisper thresholds let a reply's echo hold speech open past its end,
+	 *  and an answer whispered right after belongs to that same speech: once
+	 *  the reply is over, enough of it counts as the user. */
+	private whisperAfterReply(frame: Float32Array, speechProb: number): boolean {
+		const ignoring = this.echo || this.barging !== null;
+		if (!this.whisper || !ignoring || this.overReply()) {
+			this.late = null;
+			return false;
+		}
+		if (this.late === null) {
+			this.late = 0;
+			this.chunker.cancel();
+		}
+		this.chunker.frame(frame, speechProb);
+		this.chunker.hold();
+		if (speechProb >= WHISPER_DETECTION.positiveSpeechThreshold) this.late += frame.length;
+		if (this.late * 1000 >= WHISPER_DETECTION.minSpeechMs * this.sampleRate) {
+			this.clearEcho();
+			this.listen();
+		}
+		return true;
+	}
+
 	private onSpeechEnd() {
 		this.hearing = false;
 		if (this.echo || this.barging !== null) {
-			this.echo = false;
-			this.barging = null;
+			this.clearEcho();
 			this.chunker.cancel();
 			return;
 		}
@@ -411,8 +480,7 @@ export class LiveVoice {
 		this.vad?.destroy();
 		this.vad = null;
 		this.chunker.cancel();
-		this.echo = false;
-		this.barging = null;
+		this.clearEcho();
 		this.chunker.setLivePartMs(null);
 		this.chunker.setMinPartMs(null);
 		this.endAwait();

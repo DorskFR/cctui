@@ -2983,6 +2983,8 @@
 	"settings_voice_input_handsfree": "Mains libres",
 	"settings_voice_autosend_label": "Envoyer la dictée automatiquement",
 	"settings_voice_autosend_help": "Envoie le message transcrit dès que vous arrêtez de parler au lieu de le laisser dans la zone de saisie.",
+	"voice_whisper_label": "Mode chuchotement",
+	"settings_voice_whisper_help": "Capte les chuchotements et envoie chaque phrase entière quand vous vous arrêtez. Les petits bruits peuvent le déclencher plus souvent, et un chuchotement n’interrompt pas une réponse.",
 	"settings_voice_bargein_label": "Interrompre en parlant",
 	"settings_voice_bargein_help": "Parler pendant la lecture d’une réponse l’interrompt. Utilisez un casque : sur haut-parleurs, le micro entend la réponse elle-même et la coupe.",
 	"settings_voice_reply_delay_label": "Attente avant de répondre",

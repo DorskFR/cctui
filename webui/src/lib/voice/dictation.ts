@@ -3,6 +3,7 @@
 import { api } from '#lib/api.ts';
 import type { VoiceTranscript } from '@bindings/VoiceTranscript';
 import { micConstraints } from './devices';
+import { WHISPER_RMS } from './whisper';
 
 const PREFERRED = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus'];
 
@@ -38,6 +39,13 @@ interface Meter {
 	timer: ReturnType<typeof setInterval>;
 }
 
+export interface DictationInput {
+	micId?: string;
+	language?: string;
+	/** A whisper counts as a voice. */
+	whisper?: boolean;
+}
+
 export class Dictation {
 	private recorder: MediaRecorder | null = null;
 	private meter: Meter | null = null;
@@ -49,14 +57,14 @@ export class Dictation {
 	private stream: MediaStream | null = null;
 	private wanted = false;
 	private lastLevel = 0;
-	private readonly device: () => { micId?: string; language?: string };
+	private readonly device: () => DictationInput;
 	private readonly onlevel?: (level: number) => void;
 	private readonly onlive?: () => void;
 
 	/** `onlive` fires once per recording, when audio is known to flow: the first
 	 *  non-zero meter frame, or the recorder starting where the level cannot be read. */
 	constructor(
-		device: () => { micId?: string; language?: string } = () => ({}),
+		device: () => DictationInput = () => ({}),
 		onlevel?: (level: number) => void,
 		onlive?: () => void
 	) {
@@ -172,7 +180,7 @@ export class Dictation {
 			const timer = setInterval(() => {
 				analyser.getFloatTimeDomainData(frame);
 				this.lastLevel = rms(frame);
-				if (this.lastLevel >= SPEECH_RMS) this.voicedTicks += 1;
+				if (this.lastLevel >= (this.device().whisper ? WHISPER_RMS : SPEECH_RMS)) this.voicedTicks += 1;
 				if (this.lastLevel > 0) this.markLive();
 				this.onlevel?.(this.lastLevel);
 			}, METER_TICK_MS);

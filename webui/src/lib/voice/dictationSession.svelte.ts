@@ -37,6 +37,7 @@ export class DictationSession {
 	readonly #dictation = new Dictation(
 		() => ({
 			micId: settings.voice.micId,
+			whisper: settings.voice.whisper,
 			language: settings.voice.language === 'auto' ? undefined : settings.voice.language
 		}),
 		(rms) => {

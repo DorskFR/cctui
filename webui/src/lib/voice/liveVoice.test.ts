@@ -11,7 +11,7 @@ import {
 	type SocketLike
 } from './liveVoice.svelte';
 import { type AudioLike, SpeechPlayer } from './player';
-import type { VadCallbacks, VadHandle } from './vad';
+import type { VadCallbacks, VadHandle, VadOptions } from './vad';
 
 vi.mock('#lib/config', () => ({ wsBase: () => 'ws://x/api/v1' }));
 
@@ -72,11 +72,13 @@ function harness(
 		vadFails?: boolean;
 		bargeIn?: boolean;
 		language?: 'auto' | 'en' | 'fr';
+		whisper?: boolean;
 		chunker?: Partial<ChunkerOptions>;
 	} = {}
 ) {
 	let socket: FakeSocket | null = null;
 	let cb: VadCallbacks | null = null;
+	const opened: { cb: VadCallbacks; opts: VadOptions }[] = [];
 	let idle: (idle: boolean) => void = () => {};
 	const vad = { start: vi.fn(), pause: vi.fn(), destroy: vi.fn() } satisfies VadHandle;
 	const player = {
@@ -95,9 +97,10 @@ function harness(
 	const release = vi.fn();
 	const voice = new LiveVoice({
 		connect: (url) => (socket = new FakeSocket(url)),
-		vad: async (c) => {
+		vad: async (c, o) => {
 			if (opts.vadFails) throw new Error('mic denied');
 			cb = c;
+			opened.push({ cb: c, opts: o });
 			return vad;
 		},
 		player: player as unknown as SpeechPlayer,
@@ -106,7 +109,8 @@ function harness(
 			...DEFAULT_VOICE,
 			voice: 'af_sky',
 			bargeIn: opts.bargeIn ?? true,
-			language: opts.language ?? 'auto'
+			language: opts.language ?? 'auto',
+			whisper: opts.whisper ?? false
 		}),
 		chunker: {
 			sampleRate: 1000,
@@ -126,6 +130,7 @@ function harness(
 		vad,
 		player,
 		release,
+		opened,
 		settle,
 		get socket() {
 			return socket as FakeSocket | null;
@@ -739,7 +744,7 @@ describe('LiveVoice', () => {
 		await voice.start('sess');
 		sockets[0].open();
 		for (let i = 0; i < 4; i++) await Promise.resolve();
-		expect(vad).toHaveBeenCalledWith(expect.anything(), { endOfTurnMs: 3000 });
+		expect(vad).toHaveBeenCalledWith(expect.anything(), { endOfTurnMs: 3000, whisper: false });
 		voice.stop();
 	});
 
@@ -1021,5 +1026,108 @@ describe('LiveVoice shown state', () => {
 		audios[2].onended?.(new Event('ended'));
 		expect(voice.status).toBe('listening');
 		voice.stop();
+	});
+});
+
+describe('LiveVoice whisper mode', () => {
+	afterEach(() => vi.useRealTimers());
+
+	async function live(opts: Parameters<typeof harness>[0] = {}) {
+		const h = harness(opts);
+		await h.voice.start('sess');
+		h.socket?.open();
+		await h.settle();
+		h.socket?.frame({ type: 'listen', part_ms: null, min_part_ms: 100 });
+		return h;
+	}
+
+	/** 250 samples of one sentence, quiet to the detector from the 100th on. */
+	function sentence(cb: VadCallbacks | null) {
+		cb?.onSpeechStart();
+		for (let i = 0; i < 10; i++) cb?.onFrame(new Float32Array(25).fill(0.1), i < 4 ? 0.9 : 0.05);
+	}
+
+	const audio = (h: Awaited<ReturnType<typeof live>>) =>
+		(h.socket?.sent ?? []).filter((s) => s instanceof ArrayBuffer).map((b) => b.byteLength / 2);
+
+	it('sends a sentence whole, and in parts when off', async () => {
+		const on = await live({ whisper: true });
+		sentence(on.cb);
+		on.cb?.onSpeechEnd();
+		expect(audio(on)).toEqual([250]);
+		const off = await live();
+		sentence(off.cb);
+		off.cb?.onSpeechEnd();
+		expect(audio(off).length).toBeGreaterThan(1);
+	});
+
+	it('switched while live, sends what was heard and reopens the microphone on the new settings', async () => {
+		const h = await live();
+		expect(h.opened.map((o) => o.opts.whisper)).toEqual([false]);
+		h.cb?.onSpeechStart();
+		h.cb?.onFrame(new Float32Array(25).fill(0.1), 0.9);
+		h.voice.setWhisper(true);
+		expect(audio(h)).toEqual([25]);
+		expect(h.vad.destroy).toHaveBeenCalledTimes(1);
+		await h.settle();
+		expect(h.opened.map((o) => o.opts.whisper)).toEqual([false, true]);
+		expect(h.voice.status).toBe('listening');
+		expect(h.socket?.closed).toBe(false);
+
+		h.opened[0].cb.onSpeechStart();
+		h.opened[0].cb.onFrame(new Float32Array(25).fill(0.1), 0.9);
+		h.opened[0].cb.onSpeechEnd();
+		expect(audio(h)).toEqual([25]);
+		sentence(h.cb);
+		h.cb?.onSpeechEnd();
+		expect(audio(h)).toEqual([25, 250]);
+	});
+
+	it('leaves the microphone alone when the setting has not changed', async () => {
+		const h = await live();
+		h.voice.setWhisper(false);
+		await h.settle();
+		expect(h.opened).toHaveLength(1);
+		expect(h.vad.destroy).not.toHaveBeenCalled();
+	});
+
+	it('keeps the microphone closed when switched while muted', async () => {
+		const h = await live();
+		h.voice.toggleMute();
+		h.vad.start.mockClear();
+		h.vad.pause.mockClear();
+		h.voice.setWhisper(true);
+		await h.settle();
+		expect(h.vad.start).not.toHaveBeenCalled();
+		expect(h.vad.pause).toHaveBeenCalled();
+	});
+
+	async function answerAfterReply(whisper: boolean, bargeIn: boolean) {
+		vi.useFakeTimers();
+		const h = await live({ whisper, bargeIn });
+		h.socket?.frame({ type: 'state', state: 'speaking' });
+		h.idle(false);
+		h.player.playing = true;
+		h.cb?.onSpeechStart();
+		for (let i = 0; i < 10; i++) h.cb?.onFrame(new Float32Array(25).fill(0.1), 0.2);
+		h.player.playing = false;
+		h.idle(true);
+		h.socket?.frame({ type: 'state', state: 'listening' });
+		h.cb?.onFrame(new Float32Array(25).fill(0.1), 0.2);
+		expect(h.voice.hearing).toBe(false);
+		vi.advanceTimersByTime(ECHO_TAIL_MS + 1);
+		for (let i = 0; i < 10; i++) h.cb?.onFrame(new Float32Array(25).fill(0.1), 0.2);
+		h.cb?.onSpeechEnd();
+		return audio(h);
+	}
+
+	it('hears an answer whispered into speech the echo of the reply had opened', async () => {
+		for (const bargeIn of [false, true]) {
+			const heard = await answerAfterReply(true, bargeIn);
+			expect(heard).toHaveLength(1);
+			expect(heard[0]).toBeGreaterThanOrEqual(250);
+			expect(heard[0]).toBeLessThanOrEqual(300);
+			expect(await answerAfterReply(false, bargeIn)).toEqual([]);
+		}
 	});
 });
