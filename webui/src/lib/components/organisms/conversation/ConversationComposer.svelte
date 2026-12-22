@@ -437,6 +437,29 @@
 		msgHistory.push(session.id, body);
 	}
 
+	/** Nothing typed, attached, dictated, scheduled or on its way out. */
+	export function isIdle(): boolean {
+		return (
+			!archived &&
+			!input &&
+			att.files.length === 0 &&
+			att.images.pending.length === 0 &&
+			!att.uploading &&
+			!launching &&
+			!voiceLive &&
+			!dictation.active &&
+			scheduledCount === 0
+		);
+	}
+
+	/** Send `text` as if it had been typed: `submit` decides whether it goes out
+	 *  here or starts a follow-up. */
+	export function quickReply(text: string) {
+		if (!isIdle()) return;
+		input = text;
+		submit();
+	}
+
 	function sendHere() {
 		void send('never');
 	}

@@ -45,6 +45,7 @@ import { MessagePins } from './messagePins.svelte';
 import { BookmarkSaver } from './bookmarkSave.svelte';
 import { ownsSession } from './ownership';
 import { PaneVoice } from './paneVoice.svelte';
+import { QuickReplies } from './quickReplies.svelte';
 import { ThreadLanding } from './threadLanding.svelte';
 
 export interface PaneInputs {
@@ -221,6 +222,14 @@ export class PaneModel extends PaneInputsHolder {
 		hasFeature('uploads') && adapterSupportsAttachments(this.session.adapter_id)
 	);
 	composer = $state<ConversationComposer>();
+	readonly quickReplies = new QuickReplies({
+		session: () => this.session,
+		events: () => this.events,
+		stream: this.stream,
+		busy: () =>
+			this.line.pending !== null || this.lines.some((l) => l.queued && !l.queuedAt && !l.cancelled),
+		composer: () => this.composer
+	});
 	readonly bookmarks = new BookmarkSaver({ id: () => this.id, sessionName: () => this.session.name ?? null });
 	readonly voice: PaneVoice;
 	readonly voiceEnabled = $derived.by(() => this.voice.caps.stt && !this.archived);

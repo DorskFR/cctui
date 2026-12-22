@@ -18,6 +18,7 @@
 	import ConversationSearchBar from './conversation/ConversationSearchBar.svelte';
 	import PluginPaneHost from './conversation/PluginPaneHost.svelte';
 	import PaneOverlays from './conversation/PaneOverlays.svelte';
+	import QuickReplyRow from './conversation/QuickReplyRow.svelte';
 	import { PaneModel } from './conversation/paneModel.svelte';
 	import { guardEscape } from './conversation/escapeGuard';
 	import { livenessClass } from './conversation/liveness';
@@ -236,7 +237,13 @@
 				onquote={p.quoteLine}
 				onspeak={voice.caps.tts ? voice.speak : undefined}
 				speakingKey={voice.speakingKey}
-			/>
+			>
+				{#snippet tail()}
+					{#if p.quickReplies.shown}
+						<QuickReplyRow onreply={p.quickReplies.reply} />
+					{/if}
+				{/snippet}
+			</Conversation>
 
 			<ActivityBanner
 				{stream}
