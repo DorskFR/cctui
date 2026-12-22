@@ -29,7 +29,7 @@
 						<AdapterIcon provider={row.entry.provider} size={14} />
 						<Text size="sm" truncate title={row.entry.accountName}>{row.entry.accountName}</Text>
 					</span>
-					<ResetSoonChip rows={usageOf(row.entry.providerId)} {onnavigate} />
+					<span class="resets"><ResetSoonChip rows={usageOf(row.entry.providerId)} {onnavigate} /></span>
 				</span>
 				<span class="vals">
 					{#each row.readings as r (r.window)}
@@ -85,6 +85,16 @@
 		gap: var(--sp-2);
 		min-width: 0;
 		max-width: 100%;
+	}
+	/* The badge caps itself at 100% of its parent: without a parent sized to its
+	   text, the pill stops at the name column and the text runs out of it. */
+	.resets {
+		display: flex;
+		flex: none;
+		width: max-content;
+	}
+	.resets:empty {
+		display: none;
 	}
 	.vals {
 		display: flex;

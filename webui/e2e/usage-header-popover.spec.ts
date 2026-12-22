@@ -61,21 +61,24 @@ for (const { width, height, trigger } of [
 
 		const rows = await panel.locator('li:has([data-reset-soon])').evaluateAll((els) =>
 			els.map((li) => {
-				const rect = (el: Element) => {
+				const rect = (el: Element | Range) => {
 					const { left, right, top, bottom } = el.getBoundingClientRect();
 					return { left, right, top, bottom };
 				};
+				const badgeText = document.createRange();
+				badgeText.selectNodeContents(li.querySelector('[data-reset-soon]')!);
 				const name = li.querySelector('[data-tsu="Text"]') as HTMLElement;
 				return {
 					row: rect(li),
 					badge: rect(li.querySelector('[data-reset-soon]')!),
+					badgeText: rect(badgeText),
 					readings: [...li.querySelectorAll('.reading')].map(rect),
 					name: { ...rect(name), text: name.textContent, clipped: name.scrollWidth > name.clientWidth }
 				};
 			})
 		);
 		expect(rows.map((r) => r.name.text)).toEqual([LONG_NAME, 'personal']);
-		for (const { row, badge, readings, name } of rows) {
+		for (const { row, badge, badgeText, readings, name } of rows) {
 			expect(readings).toHaveLength(2);
 			for (const box of [...readings, name]) {
 				const apart =
@@ -89,6 +92,8 @@ for (const { width, height, trigger } of [
 				expect(name.right, `${name.text}: the name stops before the readings`).toBeLessThanOrEqual(r.left);
 				expect(r.right, `${name.text}: readings stay in the row`).toBeLessThanOrEqual(row.right + 0.5);
 			}
+			expect.soft(badgeText.left, `${name.text}: badge text starts in its pill`).toBeGreaterThanOrEqual(badge.left);
+			expect.soft(badgeText.right, `${name.text}: badge text ends in its pill`).toBeLessThanOrEqual(badge.right);
 			expect(badge.right).toBeLessThanOrEqual(row.right + 0.5);
 			expect(name.right - name.left, `${name.text}: useful name width`).toBeGreaterThanOrEqual(40);
 		}
