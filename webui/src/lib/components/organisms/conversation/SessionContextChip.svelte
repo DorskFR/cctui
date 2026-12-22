@@ -25,16 +25,23 @@
 		data-journey="session-context"
 	>
 		{#snippet trigger()}
-			<Icon name="book" size={12} />
-			<span class="wide">{m.conversation_context_chip({ rules, memories })}</span><span class="narrow cnt"
-				>{rules + memories}</span
-			>
+			<span class="face" style="margin-block:0">
+				<Icon name="book" size={12} />
+				<span class="wide">{m.conversation_context_chip({ rules, memories })}</span><span class="narrow cnt"
+					>{rules + memories}</span
+				>
+			</span>
 		{/snippet}
 		<SessionContextPanel {sessionId} attached={ctx.data} {canAttach} />
 	</Popover>
 {/if}
 
 <style>
+	.face {
+		display: flex;
+		align-items: center;
+		gap: var(--sp-1);
+	}
 	.narrow {
 		display: none;
 	}

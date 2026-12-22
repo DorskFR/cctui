@@ -185,7 +185,7 @@
 	{/if}
 	{#if onNew}
 		<span class="new-wrap">
-			<Button data-journey="new" variant="primary" shrink={false} title={m.sessions_new_session()} aria-label={m.sessions_new_session()} onclick={onNew}>+<span class="new-label"> {m.sessions_new()}</span></Button>
+			<Button data-journey="new" variant="primary" shrink={false} title={m.sessions_new_session()} aria-label={m.sessions_new_session()} onclick={onNew}>+<span class="new-label">&nbsp;{m.sessions_new()}</span></Button>
 		</span>
 	{/if}
 	<!-- Mobile-only flex row-break: basis:100% forces row 2 (search +

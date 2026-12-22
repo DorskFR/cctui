@@ -42,3 +42,15 @@
   /* The one centred content column every route renders in. */
   --content-wide: 1180px;
 }
+
+/* The kit derives these from --accent on :root only, so a control that sets its
+   own accent has to derive them again. */
+.accent-scope,
+[style*='--accent:'] {
+  --accent-tint: color-mix(in srgb, var(--accent) 12%, transparent);
+  --accent-tint-strong: color-mix(in srgb, var(--accent) 20%, transparent);
+  --accent-line: color-mix(in srgb, var(--accent) 40%, transparent);
+  --accent-wash: color-mix(in srgb, var(--accent) 8%, var(--surface-fill));
+  --accent-edge: color-mix(in srgb, var(--accent) 50%, var(--border));
+  --accent-text: color-mix(in oklab, var(--accent) 75%, var(--text));
+}
