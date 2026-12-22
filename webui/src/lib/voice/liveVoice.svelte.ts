@@ -240,7 +240,7 @@ export class LiveVoice {
 		if (this.muted) {
 			this.vad?.pause();
 			this.endTrail();
-			this.chunker.cancel();
+			this.dropSpeech();
 			this.gate.speechEnd();
 			this.hearing = false;
 			this.level = 0;
@@ -273,6 +273,12 @@ export class LiveVoice {
 		this.vad?.destroy();
 		this.vad = null;
 		void this.startMic(sock);
+	}
+
+	/** What was being heard is not the user's, or not for sending. */
+	private dropSpeech() {
+		if (this.chunker.active) this.send({ type: 'speech_drop' });
+		this.chunker.cancel();
 	}
 
 	/** Ends the utterance being heard and sends it without waiting for the
@@ -321,7 +327,7 @@ export class LiveVoice {
 						if (!current()) return;
 						if (this.resumed) return this.onSpeechEnd();
 						this.clearEcho();
-						this.chunker.cancel();
+						this.dropSpeech();
 						this.gate.speechEnd();
 						this.hearing = false;
 					},
@@ -384,6 +390,7 @@ export class LiveVoice {
 	}
 
 	private listen() {
+		if (!this.chunker.active) this.send({ type: 'speech_start' });
 		this.chunker.start();
 		this.gate.speechStart();
 		this.hearing = true;

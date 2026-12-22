@@ -17,6 +17,8 @@ import type { VadCallbacks, VadHandle, VadOptions } from './vad';
 
 vi.mock('#lib/config', () => ({ wsBase: () => 'ws://x/api/v1' }));
 
+const aboutSpeech = (s: string) => s.includes('"speech_');
+
 class FakeSocket implements SocketLike {
 	binaryType: BinaryType = 'blob';
 	readyState = 0;
@@ -46,14 +48,19 @@ class FakeSocket implements SocketLike {
 		this.readyState = 3;
 		this.onclose?.({} as CloseEvent);
 	}
+	/** The control messages, but those about speech starting: they have their own tests. */
 	texts(): object[] {
-		return this.sent.filter((s): s is string => typeof s === 'string').map((s) => JSON.parse(s));
+		return this.sent
+			.filter((s): s is string => typeof s === 'string' && !aboutSpeech(s))
+			.map((s) => JSON.parse(s));
 	}
 }
 
 /** Each sent frame as its control type or its binary byte length. */
 function kinds(sent: (string | ArrayBuffer)[]): (string | number)[] {
-	return sent.map((s) => (typeof s === 'string' ? JSON.parse(s).type : s.byteLength));
+	return sent
+		.filter((s) => typeof s !== 'string' || !aboutSpeech(s))
+		.map((s) => (typeof s === 'string' ? JSON.parse(s).type : s.byteLength));
 }
 
 /** One short utterance as the VAD reports it: a frame, then speech start and end. */
@@ -663,11 +670,11 @@ describe('LiveVoice', () => {
 		await h.voice.start('sess');
 		h.socket?.open();
 		await h.settle();
-		const before = h.socket!.sent.length;
+		const before = kinds(h.socket!.sent).length;
 		h.cb?.onFrame(new Float32Array(5).fill(0.5), 0.9);
 		h.cb?.onSpeechStart();
 		h.cb?.onMisfire();
-		expect(h.socket!.sent.length).toBe(before);
+		expect(kinds(h.socket!.sent)).toHaveLength(before);
 		speak(h, [0.1, 0.1]);
 		const bin = h.socket!.sent.at(-1) as ArrayBuffer;
 		expect(bin.byteLength).toBe(4);
@@ -1347,5 +1354,51 @@ describe('LiveVoice finish', () => {
 		expect(h.player.begin).not.toHaveBeenCalled();
 		expect(h.player.chunk).not.toHaveBeenCalled();
 		expect(h.voice.status).toBe('off');
+	});
+});
+
+describe('LiveVoice tells the server when the user talks again', () => {
+	const said = (h: ReturnType<typeof harness>) =>
+		(h.socket?.sent ?? [])
+			.filter((s) => typeof s !== 'string' || aboutSpeech(s))
+			.map((s) => (typeof s === 'string' ? JSON.parse(s).type : s.byteLength));
+
+	async function live() {
+		const h = harness({ chunker: { minPartMs: 5000, maxPartMs: 28_000 } });
+		await h.voice.start('sess');
+		h.socket?.open();
+		await h.settle();
+		return h;
+	}
+
+	it('says so before the audio, which comes once they stop', async () => {
+		const h = await live();
+		h.cb?.onSpeechStart();
+		expect(said(h)).toEqual(['speech_start']);
+		hears(h.cb, 640, 0.2, 0.9);
+		h.cb?.onSpeechEnd();
+		expect(said(h)).toEqual(['speech_start', 1280]);
+	});
+
+	it('takes it back for a false start and when muted mid-speech', async () => {
+		const h = await live();
+		h.cb?.onSpeechStart();
+		h.cb?.onMisfire();
+		expect(said(h)).toEqual(['speech_start', 'speech_drop']);
+		h.cb?.onSpeechStart();
+		h.voice.toggleMute();
+		expect(said(h)).toEqual(['speech_start', 'speech_drop', 'speech_start', 'speech_drop']);
+	});
+
+	it('says nothing for the echo of a reply', async () => {
+		const h = await live();
+		h.socket?.frame({ type: 'state', state: 'speaking' });
+		h.idle(false);
+		h.player.playing = true;
+		h.cb?.onSpeechStart();
+		hears(h.cb, 1600, 0.06, 0.9);
+		h.cb?.onSpeechEnd();
+		h.cb?.onMisfire();
+		expect(said(h)).toEqual([]);
 	});
 });
