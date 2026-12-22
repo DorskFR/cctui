@@ -116,6 +116,7 @@
 	}
 
 	const COLLAPSE_BELOW = 640;
+	const PHONE_BELOW = 480;
 	let barWidth = $state(Infinity);
 	const collapsed = $derived(compact || barWidth < COLLAPSE_BELOW);
 
@@ -194,7 +195,7 @@
 			/>
 		{/if}
 		{#if !compact}
-			<HeaderMeta {session} {archived} {isCodexSession} {box} brief={collapsed} {onsetmodel} {onfork} />
+			<HeaderMeta {session} {archived} {isCodexSession} {box} brief={collapsed} ringOnly={barWidth < PHONE_BELOW} {onsetmodel} {onfork} />
 		{/if}
 		{#if !archived && !compact}
 			<IconButton

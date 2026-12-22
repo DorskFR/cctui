@@ -12,6 +12,7 @@
 		context = null,
 		cost = null,
 		brief = false,
+		ringOnly = false,
 		box = 'md',
 		label,
 		open = $bindable(false),
@@ -27,6 +28,9 @@
 		cost?: string | null;
 		/** Logo and context only, for a narrow header. */
 		brief?: boolean;
+		/** On a phone the context ring stands for the pill; the logo and the
+		 *  percentage are in the popover. Without a known window it stays brief. */
+		ringOnly?: boolean;
 		box?: 'sm' | 'md';
 		label: string;
 		open?: boolean;
@@ -42,22 +46,24 @@
 	const showModel = $derived(!brief && (!!modelText || !!effort));
 	const showCost = $derived(!brief && !!cost);
 	const fill = $derived(context?.fill ?? null);
+	const ring = $derived(ringOnly && fill !== null);
+	const name = $derived(ring && context ? `${label}, ${context.text}` : label);
 	const arc = $derived(fill === null ? 0 : Math.max(MIN_ARC, Math.min(1, fill)));
 	const tone = $derived(fill === null ? 'ok' : fill >= 0.9 ? 'danger' : fill >= 0.7 ? 'warn' : 'ok');
 </script>
 
 <Popover
-	{label}
+	label={name}
 	placement="bottom-end"
 	pill
 	bind:open
-	style="height:var(--box-{box});min-height:var(--box-{box});padding:0 var(--sp-2);border-color:var(--border);background:var(--bg-elevated-2)"
+	style="height:var(--box-{box});min-height:var(--box-{box});min-width:var(--box-{box});padding:0 {ring ? 'var(--sp-1)' : 'var(--sp-2)'};border-color:var(--border);background:var(--bg-elevated-2)"
 	panelStyle="width: min(24rem, calc(100vw - 12px)); max-width: none; padding: var(--sp-2) var(--sp-3)"
 	{...rest}
 >
 	{#snippet trigger()}
 		<span class="pp" data-testid="provider-pill">
-			<AdapterIcon {adapter} size={16} />
+			{#if !ring}<AdapterIcon {adapter} size={16} />{/if}
 			{#if showModel}
 				<span class="pp-model" data-testid="provider-pill-model"
 					>{modelText ?? ''}{#if effort}<span class="pp-effort">{`${modelText ? ' · ' : ''}${effort}`}</span>{/if}</span
@@ -71,7 +77,7 @@
 							<circle cx="8" cy="8" r={R} class="arc" stroke-dasharray="{arc * C} {C}" />
 						</svg>
 					{/if}
-					<span class="pp-num">{context.text}</span>
+					{#if !ring}<span class="pp-num">{context.text}</span>{/if}
 				</span>
 			{/if}
 			{#if showCost}

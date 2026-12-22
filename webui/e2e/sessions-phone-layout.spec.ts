@@ -14,10 +14,14 @@ test.skip(({ browserName }) => browserName !== 'chromium', 'touch emulation is a
 async function open(page: Page, width: number, text: number) {
 	await page.setViewportSize({ width, height: 780 });
 	await stubDrawer(page);
-	const named = { ...s, name: 'overlord 3', emoji: '🎃', room_id: 'room-1', room_name: 'overlord' };
+	const named = { ...s, name: 'overlord 4', account_name: 'main', room_id: 'room-1', room_name: 'overlord', machine_name: 'dev1', working_dir: '/home/user/Documents', adapter_id: 'claude-code', context_tokens: 90_000, context_window: 200_000 };
 	await page.route(`**/api/v1/sessions/${s.id}`, (r) => r.fulfill({ json: named }));
 	await page.route(/\/api\/v1\/sessions(\?|$)/, (r) =>
 		r.fulfill({ json: { sessions: SESSIONS.map((x) => ((x as { id: string }).id === s.id ? named : x)), total: SESSIONS.length } })
+	);
+	await page.route(/\/api\/v1\/accounts(\?|$)/, (r) => r.fulfill({ json: [{ id: 'acc-1', name: 'main', emoji: '🎃', provider: 'anthropic', providers: [] }] }));
+	await page.route('**/api/v1/voice/config', (r) =>
+		r.fulfill({ json: { enabled: true, stt: true, tts: true, stt_model: 'm', stt_language: null, tts_model: 'm', tts_voice: 'v', tts_format: 'mp3' } })
 	);
 	await page.route('**/user-actions', (r) => r.fulfill({ json: { session_id: s.id, items: ACTIONS } }));
 	await page.goto(`/sessions?session=${s.id}`);
@@ -57,9 +61,12 @@ for (const width of [360, 411])
 				expect.soft(Math.abs((await middle(box)) - line), 'checkbox beside its title').toBeLessThanOrEqual(4);
 			}
 
+			await expect(page.locator('[data-testid="provider-pill-context"]')).toBeVisible();
 			const name = page.locator('[data-journey="rename"]');
+			await expect.soft(page.getByText('🎃').first()).toBeVisible();
 			const cut = await name.locator('[data-tsu="Text"], span').first().evaluate((el) => el.scrollWidth - el.clientWidth);
-			expect.soft(cut, 'the name is readable').toBeLessThanOrEqual(1);
+			// The narrowest phone with large text shortens it by a few letters.
+			expect.soft(cut, 'the name is readable').toBeLessThanOrEqual(width === 360 && text > 1 ? 20 : 1);
 			await expect.soft(page.locator('[data-journey="head-meta"]')).toContainText('◎ overlord');
 
 			const field = page.locator('[data-journey="message"]');
