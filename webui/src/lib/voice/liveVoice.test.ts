@@ -26,11 +26,14 @@ class FakeSocket implements SocketLike {
 	onclose: ((ev: CloseEvent) => void) | null = null;
 	onerror: ((ev: Event) => void) | null = null;
 	onmessage: ((ev: MessageEvent) => void) | null = null;
+	/** All but the messages about speech starting, which only `log` holds. */
 	sent: (string | ArrayBuffer)[] = [];
+	log: (string | ArrayBuffer)[] = [];
 	closed = false;
 	constructor(readonly url: string) {}
 	send(data: string | ArrayBuffer) {
-		this.sent.push(data);
+		this.log.push(data);
+		if (typeof data !== 'string' || !aboutSpeech(data)) this.sent.push(data);
 	}
 	close() {
 		this.closed = true;
@@ -48,19 +51,14 @@ class FakeSocket implements SocketLike {
 		this.readyState = 3;
 		this.onclose?.({} as CloseEvent);
 	}
-	/** The control messages, but those about speech starting: they have their own tests. */
 	texts(): object[] {
-		return this.sent
-			.filter((s): s is string => typeof s === 'string' && !aboutSpeech(s))
-			.map((s) => JSON.parse(s));
+		return this.sent.filter((s): s is string => typeof s === 'string').map((s) => JSON.parse(s));
 	}
 }
 
 /** Each sent frame as its control type or its binary byte length. */
 function kinds(sent: (string | ArrayBuffer)[]): (string | number)[] {
-	return sent
-		.filter((s) => typeof s !== 'string' || !aboutSpeech(s))
-		.map((s) => (typeof s === 'string' ? JSON.parse(s).type : s.byteLength));
+	return sent.map((s) => (typeof s === 'string' ? JSON.parse(s).type : s.byteLength));
 }
 
 /** One short utterance as the VAD reports it: a frame, then speech start and end. */
@@ -670,11 +668,11 @@ describe('LiveVoice', () => {
 		await h.voice.start('sess');
 		h.socket?.open();
 		await h.settle();
-		const before = kinds(h.socket!.sent).length;
+		const before = h.socket!.sent.length;
 		h.cb?.onFrame(new Float32Array(5).fill(0.5), 0.9);
 		h.cb?.onSpeechStart();
 		h.cb?.onMisfire();
-		expect(kinds(h.socket!.sent)).toHaveLength(before);
+		expect(h.socket!.sent.length).toBe(before);
 		speak(h, [0.1, 0.1]);
 		const bin = h.socket!.sent.at(-1) as ArrayBuffer;
 		expect(bin.byteLength).toBe(4);
@@ -1359,9 +1357,7 @@ describe('LiveVoice finish', () => {
 
 describe('LiveVoice tells the server when the user talks again', () => {
 	const said = (h: ReturnType<typeof harness>) =>
-		(h.socket?.sent ?? [])
-			.filter((s) => typeof s !== 'string' || aboutSpeech(s))
-			.map((s) => (typeof s === 'string' ? JSON.parse(s).type : s.byteLength));
+		kinds((h.socket?.log ?? []).filter((s) => typeof s !== 'string' || aboutSpeech(s)));
 
 	async function live() {
 		const h = harness({ chunker: { minPartMs: 5000, maxPartMs: 28_000 } });
