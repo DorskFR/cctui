@@ -45,15 +45,17 @@ export class PaneVoice {
 			this.live.setLanguage(settings.voice.language);
 		});
 		$effect(() => {
-			this.live.setWhisper(settings.voice.whisper);
+			const { mode } = settings.voice;
+			if (mode !== 'mic') this.live.setWhisper(mode === 'whisper');
 		});
 		$effect(() => {
 			if (!this.caps.live) untrack(() => this.live.stop());
 		});
 	}
 
-	toggleLive = () => {
-		if (this.live.active) this.live.stop();
+	/** `keep` leaves without losing what was just said. */
+	toggleLive = (keep = false) => {
+		if (this.live.active) keep ? this.live.finish() : this.live.stop();
 		else void this.live.start(this.#id());
 	};
 

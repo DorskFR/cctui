@@ -70,9 +70,12 @@ for (const width of [390, 1280]) {
 			const slot = composer.locator('.ig-trailing');
 			const end = slot.locator('button');
 			const send = composer.getByRole('button', { name: 'Send', exact: true });
-			const voice = composer.locator('[data-journey="voice-controls"] button');
+			const voice = composer.locator('[data-journey="voice-controls"] > button').first();
+			const pick = async (mode: string) => {
+				await composer.getByRole('button', { name: 'Voice modes' }).click();
+				await page.getByRole('menuitemcheckbox', { name: mode }).click();
+			};
 
-			await expect(page.getByRole('button', { name: 'More voice options' })).toHaveCount(0);
 			await expect(composer.getByRole('button', { name: 'Live voice' })).toHaveCount(0);
 			await expect(voice).toHaveCount(1);
 			await expect(send).toBeDisabled();
@@ -103,10 +106,8 @@ for (const width of [390, 1280]) {
 			await voice.click();
 			const recording = composer.locator('[data-journey="voice-recording"]');
 			await expect(recording).toBeVisible();
-			await expect(voice).toHaveAttribute('aria-label', 'Switch to voice mode');
+			await expect(voice).toHaveAttribute('aria-pressed', 'true');
 			expect(await voice.boundingBox()).toEqual(spot);
-			const discard = recording.getByRole('button', { name: 'Discard recording' });
-			const quit = await discard.boundingBox();
 			await expect(recording.getByRole('button')).toHaveCount(1);
 			await expect(end).toHaveText('Send');
 			await expect(end).toBeEnabled();
@@ -123,25 +124,18 @@ for (const width of [390, 1280]) {
 			await expect(text).toHaveValue('');
 			await expect(send).toBeDisabled();
 
-			await voice.click();
-			await expect(recording).toBeVisible();
-			await voice.click();
+			await pick('Voice');
 			const bar = composer.locator('[data-journey="voice-live"]');
 			await expect(bar).toBeVisible();
 			await expect(composer).toBeVisible();
 			expect(await voice.boundingBox()).toEqual(spot);
-			await expect(voice).toHaveAttribute('aria-label', 'Dictate instead');
-			expect(await bar.getByRole('button', { name: 'Leave voice mode' }).boundingBox()).toEqual(quit);
+			await expect(voice).toHaveAttribute('aria-label', 'Leave voice mode');
 			await expect(bar.locator('.wave')).toBeVisible();
 			const liveWave = await bar.locator('.wave').boundingBox();
 			expect(liveWave?.width ?? 0).toBeGreaterThan(48);
 			const newest = (await bar.locator('.wave i').last().boundingBox())!;
 			expect(newest.width).toBeGreaterThanOrEqual(2);
 			expect(newest.x + newest.width).toBeLessThanOrEqual(liveWave!.x + liveWave!.width + 0.5);
-			const word = (await bar.locator('[data-mode="voice"] .word').boundingBox())?.width ?? 0;
-			if (width < 960) expect(word).toBeLessThanOrEqual(1);
-			else expect(word).toBeGreaterThan(40);
-			await expect(bar.locator('[data-mode="voice"]')).toHaveAttribute('title', 'Voice mode');
 			await expect(end).toHaveText('Mute');
 			const mute = await box(end);
 			expect([mute.y, mute.right, mute.bottom]).toEqual([idle.y, idle.right, idle.bottom]);
@@ -153,13 +147,13 @@ for (const width of [390, 1280]) {
 			await expect(end).toHaveAttribute('aria-label', 'Unmute microphone');
 			await shot(page, `${width}-live-muted`);
 
-			await voice.click();
+			await pick('Mic');
 			await expect(bar).toHaveCount(0);
 			await expect(recording).toBeVisible();
 			await expect(end).toHaveText('Send');
-			await voice.click();
+			await pick('Voice');
 			await expect(bar).toBeVisible();
-			await bar.getByRole('button', { name: 'Leave voice mode' }).click();
+			await voice.click();
 			await expect(bar).toHaveCount(0);
 			await expect(send).toBeVisible();
 			expect(await box(slot)).toEqual(idle);

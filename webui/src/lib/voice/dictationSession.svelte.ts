@@ -25,9 +25,7 @@ export function clock(ms: number): string {
 	return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
 }
 
-/** A hold ends on a release anywhere, not only over the mic.
- *  Where `live` hands back a starter, pressing the mic again while recording
- *  drops the clip and switches to live voice instead of sending it. */
+/** A hold ends on a release anywhere, not only over the mic. */
 export class DictationSession {
 	phase = $state<DictationPhase>('idle');
 	elapsed = $state(0);
@@ -37,7 +35,6 @@ export class DictationSession {
 	readonly #dictation = new Dictation(
 		() => ({
 			micId: settings.voice.micId,
-			whisper: settings.voice.whisper,
 			language: settings.voice.language === 'auto' ? undefined : settings.voice.language
 		}),
 		(rms) => {
@@ -47,11 +44,13 @@ export class DictationSession {
 			if (this.phase === 'recording') this.mic = 'live';
 		}
 	);
-	readonly #gesture = new TapHold(() => this.#dictation.heard);
+	readonly #gesture = new TapHold(
+		() => this.#dictation.heard,
+		() => this.#dictation.heardWhisper
+	);
 	readonly #ondictated: (text: string, send: boolean) => void;
 	#send = false;
 	readonly #blocked: () => boolean;
-	readonly #live: () => (() => void) | undefined;
 	#startedAt = 0;
 	#ticker: ReturnType<typeof setInterval> | null = null;
 	/** Bumped by every cancel: a transcript from an older generation is dropped. */
@@ -63,17 +62,10 @@ export class DictationSession {
 
 	constructor(
 		ondictated: (text: string, send: boolean) => void,
-		blocked: () => boolean = () => false,
-		live: () => (() => void) | undefined = () => undefined
+		blocked: () => boolean = () => false
 	) {
 		this.#ondictated = ondictated;
 		this.#blocked = blocked;
-		this.#live = live;
-	}
-
-	/** The next press on the mic switches to live voice. */
-	get switchesToLive(): boolean {
-		return this.phase === 'recording' && !!this.#live();
 	}
 
 	get active(): boolean {
@@ -86,7 +78,7 @@ export class DictationSession {
 
 	press(e: PointerEvent) {
 		e.preventDefault();
-		if (this.#goLive() || !this.#armed()) return;
+		if (!this.#armed()) return;
 		this.#act(this.#gesture.down(Date.now()));
 		this.#awaitRelease(e.pointerId);
 	}
@@ -94,7 +86,7 @@ export class DictationSession {
 	key(e: KeyboardEvent) {
 		if (e.key !== 'Enter' && e.key !== ' ') return;
 		e.preventDefault();
-		if (!this.#goLive()) this.toggle();
+		this.toggle();
 	}
 
 	toggle() {
@@ -122,14 +114,6 @@ export class DictationSession {
 		this.#inflight = null;
 		this.phase = 'idle';
 		this.#dictation.cancel();
-	}
-
-	#goLive(): boolean {
-		const start = this.phase === 'recording' ? this.#live() : undefined;
-		if (!start) return false;
-		this.cancel();
-		start();
-		return true;
 	}
 
 	#armed(): boolean {

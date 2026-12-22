@@ -7,13 +7,11 @@
 	let {
 		dictation,
 		live,
-		onstop,
 		lead,
 		trail
 	}: {
 		dictation: DictationSession;
 		live?: LiveVoice;
-		onstop?: () => void;
 		/** Widths of the field's leading tools and of its Send slot, left uncovered. */
 		lead: number;
 		trail: number;
@@ -25,9 +23,9 @@
 	<div class="strip" style:padding-inline-start="{lead}px" style:padding-inline-end="{trail}px">
 		<div class="bar">
 			{#if live?.active}
-				<LiveVoiceBar voice={live} onstop={() => onstop?.()} />
+				<LiveVoiceBar voice={live} />
 			{:else}
-				<DictationBar {dictation} confirm={false} showMode />
+				<DictationBar {dictation} confirm={false} />
 			{/if}
 		</div>
 	</div>

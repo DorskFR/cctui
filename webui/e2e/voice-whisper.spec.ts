@@ -6,9 +6,6 @@ const SHOTS = process.env.VOICE_SHOTS_DIR;
 
 test.use({
 	permissions: ['microphone'],
-	viewport: { width: 390, height: 844 },
-	hasTouch: true,
-	isMobile: true,
 	launchOptions: { args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] }
 });
 
@@ -17,26 +14,15 @@ test.skip(({ browserName }) => browserName !== 'chromium', 'fake media devices a
 type Mic = { asked: unknown; got: unknown; track: MediaStreamTrack };
 type Spied = typeof globalThis & { mics: Mic[] };
 
-async function openVoiceMode(page: Page) {
-	await page.goto('/sessions');
-	await page.locator('[data-journey="session"] [data-journey="title"]').first().click();
-	await waitForDrawerOpen(page);
-	const voice = page.locator('[data-journey="composer"] [data-journey="voice-controls"] button');
-	await voice.click();
-	await expect(voice).toHaveAttribute('aria-label', 'Switch to voice mode');
-	await voice.click();
-	await expect(page.locator('[data-journey="voice-live"]')).toContainText('Listening', { timeout: 30_000 });
-}
+/** The noise suppression obtained by each open microphone. */
+const openMics = (page: Page) =>
+	page.evaluate(() =>
+		(globalThis as Spied).mics.filter((m) => m.track.readyState === 'live').map(({ asked, got }) => ({ asked, got }))
+	);
+const NORMAL = [{ asked: true, got: true }];
+const WHISPER = [{ asked: false, got: false }];
 
-/** The noise suppression asked for and obtained by the only open microphone. */
-const openMic = (page: Page) =>
-	page.evaluate(() => {
-		const open = (globalThis as Spied).mics.filter((m) => m.track.readyState === 'live');
-		return open.map(({ asked, got }) => ({ asked, got }));
-	});
-
-test('whisper mode is switched and remembered from voice mode on a phone', async ({ page }) => {
-	const errors = watch(page);
+async function setup(page: Page) {
 	await page.addInitScript(() => {
 		const g = globalThis as Spied;
 		g.mics = [];
@@ -70,38 +56,127 @@ test('whisper mode is switched and remembered from voice mode on a phone', async
 		if (route.request().method() === 'PUT') saved = route.request().postDataJSON().data;
 		return route.fulfill({ json: { data: saved } });
 	});
-	let sockets = 0;
+	await page.route('**/api/v1/voice/transcribe', (route) => route.fulfill({ json: { text: 'dictated words' } }));
+	const server = { sockets: 0, open: 0, audio: 0 };
 	await page.routeWebSocket(/\/ws\/voice/, (ws) => {
-		sockets++;
-		ws.onMessage(() => {});
+		server.sockets++;
+		server.open++;
+		ws.onMessage((m) => {
+			if (typeof m !== 'string') server.audio++;
+		});
+		ws.onClose(() => server.open--);
 	});
+	return { server, saved: () => saved };
+}
 
-	await openVoiceMode(page);
-	const whisper = page.getByRole('switch', { name: 'Whisper mode' });
-	await expect(whisper).not.toBeChecked();
-	await expect.poll(() => openMic(page)).toEqual([{ asked: true, got: true }]);
-	const row = (await page.locator('[data-journey="voice-whisper"]').boundingBox())!;
-	expect(row.height).toBeGreaterThanOrEqual(44);
-	expect(row.x + row.width).toBeLessThanOrEqual(390);
-	if (SHOTS) await page.screenshot({ path: `${SHOTS}/whisper-off.png` });
+async function openSession(page: Page) {
+	await page.goto('/sessions');
+	await page.locator('[data-journey="session"] [data-journey="title"]').first().click();
+	await waitForDrawerOpen(page);
+}
 
-	await page.getByText('Whisper mode', { exact: true }).tap();
-	await expect(whisper).toBeChecked();
-	await expect.poll(() => openMic(page)).toEqual([{ asked: false, got: false }]);
-	await expect(page.locator('[data-journey="voice-live"]')).toContainText('Listening');
-	expect(sockets).toBe(1);
-	if (SHOTS) await page.screenshot({ path: `${SHOTS}/whisper-on.png` });
+const CASES = [
+	{ name: 'phone', use: { viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true } },
+	{ name: 'desktop', use: { viewport: { width: 1280, height: 844 } } }
+];
 
-	await expect.poll(() => saved).toMatchObject({ voice: { whisper: true } });
-	await page.evaluate(() => localStorage.clear());
-	await page.reload();
-	await openVoiceMode(page);
-	await expect(whisper).toBeChecked();
-	await expect.poll(() => openMic(page)).toEqual([{ asked: false, got: false }]);
-	await whisper.tap();
-	await expect(whisper).not.toBeChecked();
-	await expect.poll(() => openMic(page)).toEqual([{ asked: true, got: true }]);
+for (const { name, use } of CASES) {
+	test.describe(name, () => {
+		test.use(use);
 
-	await expect(page.locator('.toaster-host .toast')).toHaveCount(0);
-	expect(errors).toEqual([]);
+		test('one button holds the three voice modes', async ({ page }) => {
+			const errors = watch(page);
+			const { server, saved } = await setup(page);
+			await openSession(page);
+			const composer = page.locator('[data-journey="composer"]');
+			const button = composer.locator('[data-journey="voice-controls"] > button').first();
+			const arrow = composer.getByRole('button', { name: 'Voice modes' });
+			const row = (label: string) => page.getByRole('menuitemcheckbox', { name: label });
+			const bar = page.locator('[data-journey="voice-live"]');
+			const shot = async (id: string) => {
+				if (SHOTS) await page.screenshot({ path: `${SHOTS}/${name}-${id}.png` });
+			};
+			const tap = async (target: typeof button) => (name === 'phone' ? target.tap() : target.click());
+
+			await expect(button).toHaveAttribute('data-mode', 'mic');
+			await shot('idle');
+			await tap(arrow);
+			await expect(row('Mic')).toBeVisible();
+			await expect(page.getByRole('menuitemcheckbox')).toHaveCount(3);
+			const min = name === 'phone' ? 44 : 24;
+			for (const target of [button, arrow, row('Mic'), row('Voice'), row('Whisper')]) {
+				const b = (await target.boundingBox())!;
+				expect(Math.min(b.width, b.height)).toBeGreaterThanOrEqual(min);
+			}
+			const menu = (await row('Whisper').boundingBox())!;
+			expect(menu.y + menu.height).toBeLessThanOrEqual((await button.boundingBox())!.y);
+			await shot('menu');
+
+			await tap(row('Whisper'));
+			await expect(bar).toContainText('Listening', { timeout: 30_000 });
+			await expect(button).toHaveAttribute('data-mode', 'whisper');
+			await expect.poll(() => openMics(page)).toEqual(WHISPER);
+			const strip = (await bar.boundingBox())!;
+			const inside = await bar.evaluate((el) => el.scrollWidth <= el.clientWidth);
+			expect(inside).toBe(true);
+			expect(strip.x).toBeGreaterThanOrEqual((await arrow.boundingBox())!.x + 1);
+			expect((await bar.locator('.wave').boundingBox())!.width).toBeGreaterThan(24);
+			await shot('whisper');
+
+			await tap(arrow);
+			await tap(row('Voice'));
+			await expect(button).toHaveAttribute('data-mode', 'voice');
+			await expect.poll(() => openMics(page)).toEqual(NORMAL);
+			expect(server.sockets).toBe(1);
+			await shot('voice');
+
+			await tap(arrow);
+			await tap(row('Mic'));
+			await expect(bar).toHaveCount(0);
+			await expect(composer.locator('[data-journey="voice-recording"]')).toBeVisible();
+			await expect(composer.locator('[data-journey="voice-recording"]')).toContainText('0:02', { timeout: 10_000 });
+			await shot('mic');
+
+			await tap(arrow);
+			await tap(row('Whisper'));
+			await expect(bar).toContainText('Listening', { timeout: 30_000 });
+			await expect(composer.locator('textarea')).toHaveValue(/dictated words/);
+			await expect.poll(() => openMics(page)).toEqual(WHISPER);
+			await expect(button).toHaveAttribute('aria-label', 'Leave voice mode');
+			await tap(button);
+			await expect(bar).toHaveCount(0);
+			await expect.poll(() => openMics(page)).toEqual([]);
+
+			await expect.poll(saved).toMatchObject({ voice: { mode: 'whisper' } });
+			await page.evaluate(() => localStorage.clear());
+			await page.reload();
+			await openSession(page);
+			await expect(button).toHaveAttribute('data-mode', 'whisper');
+			await tap(button);
+			await expect(bar).toContainText('Listening', { timeout: 30_000 });
+			await expect.poll(() => openMics(page)).toEqual(WHISPER);
+
+			await expect(page.locator('.toaster-host .toast')).toHaveCount(0);
+			expect(errors).toEqual([]);
+		});
+	});
+}
+
+test('the modes open and pick from the keyboard', async ({ page }) => {
+	await setup(page);
+	await openSession(page);
+	const button = page.locator('[data-journey="voice-controls"] > button').first();
+	await button.focus();
+	await page.keyboard.press('ArrowUp');
+	await expect(page.getByRole('menuitemcheckbox', { name: 'Mic' })).toBeFocused();
+	await page.keyboard.press('ArrowDown');
+	await page.keyboard.press('Enter');
+	await expect(page.locator('[data-journey="voice-live"]')).toContainText('Listening', { timeout: 30_000 });
+	await expect(button).toHaveAttribute('data-mode', 'voice');
+	await page.getByRole('button', { name: 'Voice modes' }).focus();
+	await page.keyboard.press('Enter');
+	await expect(page.getByRole('menuitemcheckbox', { name: 'Mic' })).toBeFocused();
+	await page.keyboard.press('Escape');
+	await expect(page.getByRole('menuitemcheckbox')).toHaveCount(0);
+	await expect(page.locator('[data-journey="voice-live"]')).toBeVisible();
 });

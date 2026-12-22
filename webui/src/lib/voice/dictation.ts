@@ -39,13 +39,6 @@ interface Meter {
 	timer: ReturnType<typeof setInterval>;
 }
 
-export interface DictationInput {
-	micId?: string;
-	language?: string;
-	/** A whisper counts as a voice. */
-	whisper?: boolean;
-}
-
 export class Dictation {
 	private recorder: MediaRecorder | null = null;
 	private meter: Meter | null = null;
@@ -53,18 +46,19 @@ export class Dictation {
 	private unmetered = false;
 	private live = false;
 	private voicedTicks = 0;
+	private whisperedTicks = 0;
 	private chunks: Blob[] = [];
 	private stream: MediaStream | null = null;
 	private wanted = false;
 	private lastLevel = 0;
-	private readonly device: () => DictationInput;
+	private readonly device: () => { micId?: string; language?: string };
 	private readonly onlevel?: (level: number) => void;
 	private readonly onlive?: () => void;
 
 	/** `onlive` fires once per recording, when audio is known to flow: the first
 	 *  non-zero meter frame, or the recorder starting where the level cannot be read. */
 	constructor(
-		device: () => DictationInput = () => ({}),
+		device: () => { micId?: string; language?: string } = () => ({}),
 		onlevel?: (level: number) => void,
 		onlive?: () => void
 	) {
@@ -85,9 +79,16 @@ export class Dictation {
 
 	/** Whether a voice was heard; always true where the level cannot be read. */
 	get heard(): boolean {
-		if (this.unmetered) return true;
-		if (this.meter && this.meter.ctx.state !== 'running') return true;
-		return this.voicedTicks >= SPEECH_TICKS;
+		return this.unread || this.voicedTicks >= SPEECH_TICKS;
+	}
+
+	/** `heard`, for a voice as quiet as a whisper. */
+	get heardWhisper(): boolean {
+		return this.unread || this.whisperedTicks >= SPEECH_TICKS;
+	}
+
+	private get unread(): boolean {
+		return this.unmetered || (!!this.meter && this.meter.ctx.state !== 'running');
 	}
 
 	/** Call inside the user gesture: the meter context is created and resumed
@@ -97,6 +98,7 @@ export class Dictation {
 		if (this.recorder || this.wanted) return;
 		this.wanted = true;
 		this.voicedTicks = 0;
+		this.whisperedTicks = 0;
 		this.lastLevel = 0;
 		this.unmetered = false;
 		this.live = false;
@@ -180,7 +182,8 @@ export class Dictation {
 			const timer = setInterval(() => {
 				analyser.getFloatTimeDomainData(frame);
 				this.lastLevel = rms(frame);
-				if (this.lastLevel >= (this.device().whisper ? WHISPER_RMS : SPEECH_RMS)) this.voicedTicks += 1;
+				if (this.lastLevel >= SPEECH_RMS) this.voicedTicks += 1;
+				if (this.lastLevel >= WHISPER_RMS) this.whisperedTicks += 1;
 				if (this.lastLevel > 0) this.markLive();
 				this.onlevel?.(this.lastLevel);
 			}, METER_TICK_MS);

@@ -93,11 +93,11 @@ describe('Dictation speech meter', () => {
 		vi.unstubAllGlobals();
 	});
 
-	async function opened(level: number | null, whisper = false) {
+	async function opened(level: number | null) {
 		vi.useFakeTimers();
 		const mic = stubMic();
 		const audio = level === null ? null : stubAudio(level);
-		const d = new Dictation(() => ({ whisper }));
+		const d = new Dictation();
 		const started = d.start();
 		mic.grant();
 		await started;
@@ -120,20 +120,17 @@ describe('Dictation speech meter', () => {
 		expect(audio?.closed).toHaveBeenCalled();
 	});
 
-	it('hears a whisper in whisper mode only', async () => {
-		for (const whisper of [true, false]) {
-			const { d } = await opened(WHISPER_RMS * 1.5, whisper);
+	it('tells a whisper from a voice, and both from a quiet room', async () => {
+		for (const [level, whisper, voice] of [
+			[WHISPER_RMS / 4, false, false],
+			[WHISPER_RMS * 1.5, true, false],
+			[SPEECH_RMS * 1.5, true, true]
+		] as const) {
+			const { d } = await opened(level);
 			vi.advanceTimersByTime(300);
-			expect(d.heard).toBe(whisper);
+			expect([d.heardWhisper, d.heard]).toEqual([whisper, voice]);
 			d.cancel();
 		}
-	});
-
-	it('still hears nothing in a quiet room in whisper mode', async () => {
-		const { d } = await opened(WHISPER_RMS / 4, true);
-		vi.advanceTimersByTime(1000);
-		expect(d.heard).toBe(false);
-		d.cancel();
 	});
 
 	it('exposes the input level and reports every meter tick', async () => {

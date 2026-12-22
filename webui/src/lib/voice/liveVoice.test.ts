@@ -4,9 +4,11 @@ import { DEFAULT_VOICE, type VoiceSettings } from '#lib/settings.svelte.ts';
 import type { ChunkerOptions } from './chunker';
 import {
 	BARGE_IN_MS,
+	DELIVERY_WAIT_MS,
 	ECHO_TAIL_MS,
 	LiveVoice,
 	REPLY_GRACE_MS,
+	TRANSCRIPT_WAIT_MS,
 	voiceSocketUrl,
 	type SocketLike
 } from './liveVoice.svelte';
@@ -110,7 +112,7 @@ function harness(
 			voice: 'af_sky',
 			bargeIn: opts.bargeIn ?? true,
 			language: opts.language ?? 'auto',
-			whisper: opts.whisper ?? false
+			mode: opts.whisper ? 'whisper' : 'voice'
 		}),
 		chunker: {
 			sampleRate: 1000,
@@ -1102,6 +1104,85 @@ describe('LiveVoice whisper mode', () => {
 		expect(h.vad.pause).toHaveBeenCalled();
 	});
 
+	/** `ms` of microphone at a level, in the detector's 25 ms frames. */
+	const mic = (h: Awaited<ReturnType<typeof live>>, ms: number, level: number, prob = 0.05) => {
+		for (let i = 0; i < ms / 25; i++) h.cb?.onFrame(new Float32Array(25).fill(level), prob);
+	};
+	const ROOM = 0.004;
+	const WHISPERED = 0.03;
+	const long = { maxPartMs: 28_000, minPartMs: 3000, pauseMs: 400, preRollMs: 800 };
+
+	it('goes on past the detector while the whisper is still audible, then ends', async () => {
+		for (const whisper of [true, false]) {
+			const h = await live({ whisper, chunker: long });
+			mic(h, 2000, ROOM);
+			h.cb?.onSpeechStart();
+			mic(h, 3000, WHISPERED);
+			h.cb?.onSpeechEnd();
+			expect(audio(h).length > 0).toBe(!whisper);
+			mic(h, 1000, WHISPERED);
+			mic(h, 1000, ROOM);
+			expect(h.voice.hearing).toBe(whisper);
+			mic(h, 1000, ROOM);
+			expect(h.voice.hearing).toBe(false);
+			if (whisper) {
+				expect(audio(h)).toHaveLength(1);
+				expect(audio(h)[0]).toBeGreaterThanOrEqual(2000 + 4000 + 1000);
+			}
+		}
+	});
+
+	it('keeps one sentence when the detector starts again, even for a misfire', async () => {
+		for (const again of ['onSpeechEnd', 'onMisfire'] as const) {
+			const h = await live({ whisper: true, chunker: long });
+			mic(h, 2000, ROOM);
+			h.cb?.onSpeechStart();
+			mic(h, 3000, WHISPERED);
+			h.cb?.onSpeechEnd();
+			h.cb?.onSpeechStart();
+			mic(h, 500, WHISPERED, 0.2);
+			mic(h, 2000, ROOM);
+			h.cb?.[again]();
+			expect(audio(h)).toHaveLength(1);
+			expect(h.voice.hearing).toBe(false);
+		}
+	});
+
+	it('does not wait on a noise that stays', async () => {
+		const h = await live({ whisper: true, chunker: long });
+		mic(h, 2000, ROOM);
+		h.cb?.onSpeechStart();
+		mic(h, 1000, WHISPERED);
+		h.cb?.onSpeechEnd();
+		mic(h, 7000, WHISPERED);
+		expect(h.voice.hearing).toBe(false);
+		expect(audio(h)).toHaveLength(1);
+	});
+
+	it('keeps three seconds from before the detector fired, but none of a reply', async () => {
+		vi.useFakeTimers();
+		for (const [whisper, afterReply, ms] of [
+			[true, false, 3000],
+			[false, false, 800],
+			[true, true, 800]
+		] as const) {
+			const h = await live({ whisper, bargeIn: false, chunker: long });
+			if (afterReply) {
+				h.idle(false);
+				h.player.playing = true;
+			}
+			mic(h, 5000, ROOM);
+			if (afterReply) {
+				h.player.playing = false;
+				h.idle(true);
+			}
+			vi.advanceTimersByTime(ECHO_TAIL_MS + 1);
+			h.cb?.onSpeechStart();
+			h.cb?.onSpeechEnd();
+			expect(audio(h)).toEqual([ms]);
+		}
+	});
+
 	async function answerAfterReply(whisper: boolean, bargeIn: boolean) {
 		vi.useFakeTimers();
 		const h = await live({ whisper, bargeIn });
@@ -1129,5 +1210,65 @@ describe('LiveVoice whisper mode', () => {
 			expect(heard[0]).toBeLessThanOrEqual(300);
 			expect(await answerAfterReply(false, bargeIn)).toEqual([]);
 		}
+	});
+});
+
+describe('LiveVoice finish', () => {
+	beforeEach(() => vi.useFakeTimers());
+	afterEach(() => vi.useRealTimers());
+
+	async function live() {
+		const h = harness();
+		await h.voice.start('sess');
+		h.socket?.open();
+		await h.settle();
+		return { h, sock: h.socket as FakeSocket };
+	}
+
+	it('sends the sentence in progress and keeps the socket until it is delivered', async () => {
+		const { h, sock } = await live();
+		h.cb?.onSpeechStart();
+		h.cb?.onFrame(new Float32Array(25).fill(0.1), 0.9);
+		h.voice.finish();
+		expect(h.voice.status).toBe('off');
+		expect(h.vad.destroy).toHaveBeenCalled();
+		expect(kinds(sock.sent).slice(-2)).toEqual([50, 'send_now']);
+		vi.advanceTimersByTime(TRANSCRIPT_WAIT_MS - 1000);
+		expect(sock.closed).toBe(false);
+		sock.frame({ type: 'transcript', text: 'last words' });
+		vi.advanceTimersByTime(DELIVERY_WAIT_MS - 1);
+		expect(sock.closed).toBe(false);
+		vi.advanceTimersByTime(1);
+		expect(sock.closed).toBe(true);
+	});
+
+	it('gives up on a transcript that never comes', async () => {
+		const { h, sock } = await live();
+		speak(h, [0.5, 0.5]);
+		h.voice.finish();
+		vi.advanceTimersByTime(TRANSCRIPT_WAIT_MS);
+		expect(sock.closed).toBe(true);
+	});
+
+	it('closes at once when nothing was said, and always on stop', async () => {
+		const quiet = await live();
+		quiet.h.voice.finish();
+		expect(quiet.sock.closed).toBe(true);
+		const stopped = await live();
+		speak(stopped.h, [0.5, 0.5]);
+		stopped.h.voice.stop();
+		expect(stopped.sock.closed).toBe(true);
+	});
+
+	it('neither plays nor shows what the old socket still sends', async () => {
+		const { h, sock } = await live();
+		speak(h, [0.5, 0.5]);
+		h.voice.finish();
+		sock.frame({ type: 'state', state: 'speaking' });
+		sock.frame({ type: 'speak_start', line_id: '1-1', text: 'x' });
+		sock.frame(new Uint8Array(4).buffer);
+		expect(h.player.begin).not.toHaveBeenCalled();
+		expect(h.player.chunk).not.toHaveBeenCalled();
+		expect(h.voice.status).toBe('off');
 	});
 });

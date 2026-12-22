@@ -3,10 +3,9 @@
 	import type { LiveVoice } from '#lib/voice/liveVoice.svelte.ts';
 	import { WAVE_BARS, barHeight } from '#lib/voice/dictationSession.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
-	import VoiceModeTag from './VoiceModeTag.svelte';
 	import VoiceWave from './VoiceWave.svelte';
 
-	let { voice, onstop }: { voice: LiveVoice; onstop: () => void } = $props();
+	let { voice }: { voice: LiveVoice } = $props();
 
 	const TICK_MS = 80;
 	/** `LiveVoice.level` is the frame RMS times this. */
@@ -52,16 +51,6 @@
 	role="status"
 	aria-live="polite"
 >
-	<IconButton
-		icon="x"
-		box="md"
-		size={20}
-		variant="ghost"
-		label={m.voice_live_stop()}
-		title={m.voice_live_stop()}
-		onclick={onstop}
-	/>
-	<VoiceModeTag mode="voice" />
 	<VoiceWave {levels} {color} dim={voice.muted} />
 	{#if voice.error}
 		<span class="status error" title={voice.error}>{voice.error}</span>
@@ -100,7 +89,6 @@
 		gap: var(--sp-2);
 		min-width: 0;
 		flex: 1;
-		container: voice-bar / inline-size;
 	}
 	.status {
 		color: var(--text-muted);

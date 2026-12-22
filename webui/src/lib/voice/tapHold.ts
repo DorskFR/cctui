@@ -17,9 +17,12 @@ export class TapHold {
 	private pressStarted = false;
 	private captured = false;
 	private readonly heard: () => boolean;
+	private readonly heardHeld: () => boolean;
 
-	constructor(heard: () => boolean = () => true) {
+	/** `heardHeld` judges a hold, whose release says it is over: a whisper is enough. */
+	constructor(heard: () => boolean = () => true, heardHeld: () => boolean = heard) {
 		this.heard = heard;
+		this.heardHeld = heardHeld;
 	}
 
 	down(now: number): TapHoldAction {
@@ -41,7 +44,7 @@ export class TapHold {
 		this.captured = false;
 		if (pressAt === null || !this.pressStarted) return 'none';
 		this.pressStarted = false;
-		return now - pressAt >= HOLD_MS && this.heard() ? this.finish(now) : 'none';
+		return now - pressAt >= HOLD_MS && this.heardHeld() ? this.finish(now, true) : 'none';
 	}
 
 	leave(now: number): TapHoldAction {
@@ -60,10 +63,10 @@ export class TapHold {
 		this.captured = false;
 	}
 
-	private finish(now: number): TapHoldAction {
+	private finish(now: number, heard = this.heard()): TapHoldAction {
 		const elapsed = now - this.startedAt;
 		this.reset();
-		const silent = elapsed < SILENT_CLIP_MS && !this.heard();
+		const silent = elapsed < SILENT_CLIP_MS && !heard;
 		return elapsed < MIN_CLIP_MS || silent ? 'cancel' : 'stop';
 	}
 }

@@ -40,11 +40,13 @@ export class UtteranceChunker {
 	private livePartMs: number | null = null;
 	private minPartMs: number;
 	private whole = false;
+	private preRollMs: number;
 
 	constructor(emit: PartSink, opts: Partial<ChunkerOptions> = {}) {
 		this.emit = emit;
 		this.opts = { ...CHUNKER_DEFAULTS, ...opts };
 		this.minPartMs = this.opts.minPartMs;
+		this.preRollMs = this.opts.preRollMs;
 	}
 
 	/** An utterance is being cut into parts. */
@@ -65,6 +67,11 @@ export class UtteranceChunker {
 	 *  for; only `maxPartMs` still cuts. */
 	setWhole(whole: boolean) {
 		this.whole = whole;
+	}
+
+	/** Audio kept from before an utterance; `null` restores the default. */
+	setPreRollMs(ms: number | null) {
+		this.preRollMs = ms ?? this.opts.preRollMs;
 	}
 
 	/** Speech that may be echo: the pre-roll stops trimming, up to a part,
@@ -90,7 +97,7 @@ export class UtteranceChunker {
 		if (!this.speaking) {
 			this.preRoll.push(samples);
 			this.preRollSamples += samples.length;
-			const max = this.samples(this.holding ? this.opts.maxPartMs : this.opts.preRollMs);
+			const max = this.samples(this.holding ? this.opts.maxPartMs : this.preRollMs);
 			while (this.preRoll.length > 1 && this.preRollSamples > max) {
 				this.preRollSamples -= this.preRoll.shift()?.length ?? 0;
 			}
