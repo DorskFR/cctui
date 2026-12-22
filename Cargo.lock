@@ -718,7 +718,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-admin"
-version = "0.36.0-beta.19"
+version = "0.36.0-beta.20"
 dependencies = [
  "anyhow",
  "cctui-proto",
@@ -734,7 +734,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-aws"
-version = "0.36.0-beta.19"
+version = "0.36.0-beta.20"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -754,7 +754,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-client"
-version = "0.36.0-beta.19"
+version = "0.36.0-beta.20"
 dependencies = [
  "async-trait",
  "cctui-proto",
@@ -773,7 +773,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-clientcore"
-version = "0.36.0-beta.19"
+version = "0.36.0-beta.20"
 dependencies = [
  "cctui-proto",
  "serde",
@@ -783,7 +783,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-crypto"
-version = "0.36.0-beta.19"
+version = "0.36.0-beta.20"
 dependencies = [
  "anyhow",
  "cctui-secrets",
@@ -799,7 +799,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-daemon"
-version = "0.36.0-beta.19"
+version = "0.36.0-beta.20"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -835,7 +835,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-dispatcher-apple"
-version = "0.36.0-beta.19"
+version = "0.36.0-beta.20"
 dependencies = [
  "anyhow",
  "cctui-dispatcher-core",
@@ -856,7 +856,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-dispatcher-core"
-version = "0.36.0-beta.19"
+version = "0.36.0-beta.20"
 dependencies = [
  "anyhow",
  "cctui-proto",
@@ -882,7 +882,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-dispatcher-docker"
-version = "0.36.0-beta.19"
+version = "0.36.0-beta.20"
 dependencies = [
  "anyhow",
  "bollard",
@@ -903,7 +903,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-dispatcher-kube"
-version = "0.36.0-beta.19"
+version = "0.36.0-beta.20"
 dependencies = [
  "anyhow",
  "cctui-dispatcher-core",
@@ -926,7 +926,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-guard"
-version = "0.36.0-beta.19"
+version = "0.36.0-beta.20"
 dependencies = [
  "anyhow",
  "axum",
@@ -948,7 +948,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-guard-proxy"
-version = "0.36.0-beta.19"
+version = "0.36.0-beta.20"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -977,7 +977,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-orchestrator"
-version = "0.36.0-beta.19"
+version = "0.36.0-beta.20"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1000,7 +1000,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-proto"
-version = "0.36.0-beta.19"
+version = "0.36.0-beta.20"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -1021,7 +1021,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-query"
-version = "0.36.0-beta.19"
+version = "0.36.0-beta.20"
 dependencies = [
  "cctui-proto",
  "serde",
@@ -1029,7 +1029,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-secrets"
-version = "0.36.0-beta.19"
+version = "0.36.0-beta.20"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1048,7 +1048,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-server"
-version = "0.36.0-beta.19"
+version = "0.36.0-beta.20"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1105,7 +1105,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-server-accounts"
-version = "0.36.0-beta.19"
+version = "0.36.0-beta.20"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -1139,7 +1139,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-server-blobs"
-version = "0.36.0-beta.19"
+version = "0.36.0-beta.20"
 dependencies = [
  "anyhow",
  "axum",
@@ -1162,7 +1162,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-server-dispatch"
-version = "0.36.0-beta.19"
+version = "0.36.0-beta.20"
 dependencies = [
  "async-trait",
  "axum",
@@ -1193,7 +1193,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-server-extras"
-version = "0.36.0-beta.19"
+version = "0.36.0-beta.20"
 dependencies = [
  "anyhow",
  "axum",
@@ -1228,7 +1228,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-server-kernel"
-version = "0.36.0-beta.19"
+version = "0.36.0-beta.20"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1241,6 +1241,7 @@ dependencies = [
  "chrono",
  "dashmap",
  "futures-util",
+ "hex",
  "http",
  "opentelemetry",
  "opentelemetry_sdk",
@@ -1265,7 +1266,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-server-notify"
-version = "0.36.0-beta.19"
+version = "0.36.0-beta.20"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -1291,7 +1292,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-server-search"
-version = "0.36.0-beta.19"
+version = "0.36.0-beta.20"
 dependencies = [
  "cctui-server-kernel",
  "serde_json",
@@ -1303,7 +1304,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-server-sessions"
-version = "0.36.0-beta.19"
+version = "0.36.0-beta.20"
 dependencies = [
  "anyhow",
  "axum",
@@ -1334,7 +1335,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-server-voice"
-version = "0.36.0-beta.19"
+version = "0.36.0-beta.20"
 dependencies = [
  "axum",
  "bytes",
@@ -1356,7 +1357,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-supervisor"
-version = "0.36.0-beta.19"
+version = "0.36.0-beta.20"
 dependencies = [
  "anyhow",
  "caps",
@@ -1372,7 +1373,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-telemetry"
-version = "0.36.0-beta.19"
+version = "0.36.0-beta.20"
 dependencies = [
  "axum",
  "http",
@@ -1389,14 +1390,14 @@ dependencies = [
 
 [[package]]
 name = "cctui-tls"
-version = "0.36.0-beta.19"
+version = "0.36.0-beta.20"
 dependencies = [
  "rustls",
 ]
 
 [[package]]
 name = "cctui-tui"
-version = "0.36.0-beta.19"
+version = "0.36.0-beta.20"
 dependencies = [
  "anyhow",
  "arboard",
@@ -3474,8 +3475,8 @@ dependencies = [
 
 [[package]]
 name = "kagi"
-version = "0.2.0"
-source = "git+https://github.com/DorskFR/kagi?tag=v0.2.0#5361e0a0b3ce69caec273d839bf0b12930258802"
+version = "0.6.0"
+source = "git+https://github.com/DorskFR/kagi?tag=v0.6.0#d7a26586ef5b27f8e5b035ec267a0ee5ace42654"
 dependencies = [
  "base64 0.23.1",
  "getrandom 0.4.3",
@@ -6207,7 +6208,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",
@@ -7123,9 +7124,9 @@ dependencies = [
 
 [[package]]
 name = "webauthn-attestation-ca"
-version = "0.6.2"
+version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "29cf6bdd3a9dba27c82ccb27df26fe7d98d7593c0c45ddddf85166a117b50301"
+checksum = "329f817bd9eb937d2b9c7177c63577ccc712dd2ae110f02647cf53b73252b350"
 dependencies = [
  "crypto-glue",
  "serde",
@@ -7136,9 +7137,9 @@ dependencies = [
 
 [[package]]
 name = "webauthn-rs"
-version = "0.6.2"
+version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "13a354e6b2ef6edc62835901fc18dd413b1370d624c8cd1aa328493bd809249b"
+checksum = "34992d03c5424a5b84cf36911c6c7cc9a92cc2be21ae7627f0eb0b14cf86b532"
 dependencies = [
  "serde",
  "tracing",
@@ -7149,9 +7150,9 @@ dependencies = [
 
 [[package]]
 name = "webauthn-rs-core"
-version = "0.6.2"
+version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d13e555c106095051abd70415b88546a0d3757a7990e05b4659b4fba19e46ac"
+checksum = "3e2fc6468ea579afe16689604ef2122e7098ab69c5436e0089c024f06d0564e9"
 dependencies = [
  "base64 0.21.7",
  "crypto-glue",
@@ -7170,14 +7171,13 @@ dependencies = [
  "uuid",
  "webauthn-attestation-ca",
  "webauthn-rs-proto",
- "x509-parser",
 ]
 
 [[package]]
 name = "webauthn-rs-proto"
-version = "0.6.2"
+version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5555714098cd069e3c8b31e58ac14250b9ae185e949c21416bccb55ce8ac8a5c"
+checksum = "ded2cec68c9a9f8125c02b2fd5d258d765eb75bba6832db2146bf99f2894c67e"
 dependencies = [
  "base64 0.21.7",
  "serde",

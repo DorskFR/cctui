@@ -82,12 +82,15 @@ fn passkey_error(error: kagi::Error) -> AppError {
         E::Binding => {
             (StatusCode::FORBIDDEN, "this challenge belongs to another session".to_owned())
         }
-        E::Rejected { .. } => (StatusCode::BAD_REQUEST, "the passkey was not accepted".to_owned()),
+        E::Rejected { reason, .. } => {
+            tracing::warn!(%reason, "passkey refused");
+            (StatusCode::BAD_REQUEST, "the passkey was not accepted".to_owned())
+        }
         E::Cloned { .. } => {
             tracing::warn!("passkey signature counter went backwards: the key may be cloned");
             (StatusCode::BAD_REQUEST, "the passkey was not accepted".to_owned())
         }
-        E::StepUp => (StatusCode::FORBIDDEN, STEP_UP.to_owned()),
+        E::StepUp(_) => (StatusCode::FORBIDDEN, STEP_UP.to_owned()),
         E::Duplicate => (StatusCode::CONFLICT, "this passkey is already registered".to_owned()),
         E::LastCredential => {
             (StatusCode::CONFLICT, "the last way to sign in cannot be removed".to_owned())
@@ -678,6 +681,7 @@ pub async fn set_auto_prompt<S: KernelContext>(
 mod tests {
     use super::*;
     use crate::relying_party::SESSION_KIND;
+    use cctui_server_kernel::android_apps::AndroidApp;
     use kagi::{Passkey, Removed};
 
     #[test]
@@ -714,7 +718,8 @@ mod tests {
 
     #[test]
     fn a_stale_sign_in_says_to_sign_in_again_without_logging_out() {
-        let AppError::Status(code, msg) = passkey_error(kagi::Error::StepUp) else {
+        let stale = kagi::StepUp { signed_in_at: None, window: kagi::DEFAULT_STEP_UP };
+        let AppError::Status(code, msg) = passkey_error(kagi::Error::StepUp(stale)) else {
             panic!("a status");
         };
         assert_eq!(code, StatusCode::FORBIDDEN);
@@ -722,8 +727,31 @@ mod tests {
     }
 
     fn relying_party_on(pool: &PgPool) -> Passkeys {
-        crate::relying_party::build("https://cctui.example.com", None, pool.clone(), b"test")
+        relying_party_for(pool, &[])
+    }
+
+    fn relying_party_for(pool: &PgPool, apps: &[AndroidApp]) -> Passkeys {
+        crate::relying_party::build("https://cctui.example.com", None, apps, pool.clone(), b"test")
             .expect("relying party")
+    }
+
+    #[tokio::test]
+    async fn only_the_site_and_the_configured_android_certificates_may_answer() {
+        let pool = PgPool::connect_lazy("postgres://unused").unwrap();
+        let origins = |apps: &[AndroidApp]| {
+            let passkeys = relying_party_for(&pool, apps);
+            let allowed = passkeys.webauthn().get_allowed_origins();
+            allowed.iter().map(ToString::to_string).collect::<Vec<_>>()
+        };
+        assert_eq!(origins(&[]), ["https://cctui.example.com/"]);
+        let app = format!("org.example.app={}", "fb".repeat(32)).parse().unwrap();
+        assert_eq!(
+            origins(&[app]),
+            [
+                "https://cctui.example.com/",
+                "android:apk-key-hash:-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_s",
+            ]
+        );
     }
 
     async fn user(pool: &PgPool, scopes: &str) -> Uuid {
@@ -976,7 +1004,7 @@ mod tests {
             }
         };
         let step_up = |r: Result<kagi::RegistrationChallenge, kagi::Error>| {
-            matches!(r, Err(kagi::Error::StepUp))
+            matches!(r, Err(kagi::Error::StepUp(_)))
         };
 
         assert!(step_up(start(cookie(&token)).await), "a key that never signed in");

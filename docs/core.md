@@ -127,7 +127,8 @@ matches a kept route of another method).
 
 `/health`, `/readyz`, `/llms.txt` and `/api/v1/openapi.json` answer without a
 token: `/readyz` prints the feature set, the other two describe the API's
-shape and never its data. `PUT /admin/instance/upstream-hosts` (admin only)
+shape and never its data. So does `/.well-known/assetlinks.json`, with the
+apps in `CCTUI_ANDROID_APPS`; unset, it is a `404`. `PUT /admin/instance/upstream-hosts` (admin only)
 widens the hosts a compatible provider may point at; leave the list empty
 unless an account uses a custom upstream. A stored provider API key
 (`/keys`) is write-only: no route returns its value.

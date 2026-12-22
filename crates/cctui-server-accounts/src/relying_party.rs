@@ -11,6 +11,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 
+use cctui_server_kernel::android_apps::AndroidApp;
 use cctui_server_kernel::auth::AuthContext;
 use cctui_server_kernel::key_authority::{Provisioner, lock_caller};
 
@@ -26,6 +27,7 @@ const CEREMONY_TTL: Duration = Duration::from_mins(10);
 pub fn build(
     external_url: &str,
     rp_id: Option<&str>,
+    android_apps: &[AndroidApp],
     pool: PgPool,
     vault_key: &[u8],
 ) -> Option<Passkeys> {
@@ -33,8 +35,10 @@ pub fn build(
         .map_err(|e| tracing::warn!("passkeys off: CCTUI_EXTERNAL_URL is not a URL: {e}"))
         .ok()?;
     let decoy_key = decoy_key(vault_key);
+    let certificates: Vec<[u8; 32]> = android_apps.iter().map(|app| *app.certificate()).collect();
     let settings = Settings {
         rp_id,
+        android_apps: &certificates,
         resident_key: ResidentKey::Required,
         ..Settings::new(&url, "cctui", &decoy_key)
     };
@@ -356,7 +360,7 @@ mod tests {
         for url in
             ["https://cctui.example.com", "https://cctui.example.com/", "http://localhost:8700"]
         {
-            assert!(build(url, None, pool(), b"k").is_some(), "{url}");
+            assert!(build(url, None, &[], pool(), b"k").is_some(), "{url}");
         }
     }
 
@@ -364,14 +368,18 @@ mod tests {
     async fn an_insecure_or_ip_url_disables_passkeys() {
         for url in ["http://cctui.example.com", "http://127.0.0.1:8700", "https://10.0.0.1", "nope"]
         {
-            assert!(build(url, None, pool(), b"k").is_none(), "{url}");
+            assert!(build(url, None, &[], pool(), b"k").is_none(), "{url}");
         }
     }
 
     #[tokio::test]
     async fn rp_id_override_must_still_cover_the_origin() {
-        assert!(build("https://cctui.example.com", Some("example.com"), pool(), b"k").is_some());
-        assert!(build("https://cctui.example.com", Some("elsewhere.test"), pool(), b"k").is_none());
+        assert!(
+            build("https://cctui.example.com", Some("example.com"), &[], pool(), b"k").is_some()
+        );
+        assert!(
+            build("https://cctui.example.com", Some("elsewhere.test"), &[], pool(), b"k").is_none()
+        );
     }
 
     #[test]
