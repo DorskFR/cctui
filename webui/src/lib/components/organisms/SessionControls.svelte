@@ -163,7 +163,7 @@
 			role="menu"
 			haspopup="menu"
 			variant="default"
-			box="lg"
+			box="md"
 			panelStyle="width:15rem;box-shadow:var(--shadow-lg)"
 		>
 			{#snippet trigger()}
