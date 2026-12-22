@@ -315,6 +315,7 @@ async fn build_state(
             cctui_server_accounts::relying_party::build(
                 &config.external_url,
                 config.rp_id.as_deref(),
+                &config.android_apps,
                 pool.clone(),
                 &cctui_server_kernel::crypto::vault_key(),
             )
@@ -626,6 +627,7 @@ fn outer_routes(features: FeatureSet) -> OuterRoutes {
             // the API (paths/methods/auth model/summaries), never any data. An agent
             // handed a base URL can discover the surface, then authenticate.
             .route("/llms.txt", get(openapi::llms_txt))
+            .route("/.well-known/assetlinks.json", get(routes::asset_links::asset_links))
             .route("/api/v1/openapi.json", get(openapi::openapi_json))
             .route("/api/v1/ws", get(ws::tui_ws::<crate::state::AppState>))
             .feature(Feature::Voice, "/api/v1/ws/voice", get(voice_live::voice_ws::<AppState>))
@@ -2230,6 +2232,29 @@ mod feature_gate_tests {
             assert_eq!(status(none, method, uri).await, StatusCode::NOT_FOUND, "{method} {uri}");
         }
         assert_eq!(status(none, "GET", "/health").await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn asset_links_name_only_the_configured_apps_without_a_login() {
+        let answer = async |apps: &str| {
+            let pool = sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy("postgres://u:p@127.0.0.1:1/none")
+                .unwrap();
+            let mut state = crate::state::AppState::for_test(pool);
+            state.config.android_apps = cctui_server_kernel::android_apps::parse(apps).unwrap();
+            let app = outer_routes(FeatureSet::none()).router.with_state(state);
+            let request = Request::get("/.well-known/assetlinks.json").body(Body::empty()).unwrap();
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            (status, String::from_utf8(body.to_vec()).unwrap())
+        };
+        assert_eq!(answer("").await, (StatusCode::NOT_FOUND, String::new()));
+        let (status, body) = answer(&format!("org.example.app={}", "ab".repeat(32))).await;
+        assert_eq!(status, StatusCode::OK);
+        let links: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(links.as_array().unwrap().len(), 1);
+        assert_eq!(links[0]["target"]["package_name"], "org.example.app");
     }
 
     #[tokio::test]

@@ -3,6 +3,7 @@
 //! outbound HTTP. Depends on no other server crate.
 
 pub mod accounts_types;
+pub mod android_apps;
 pub mod auth;
 pub mod authz;
 pub mod blobs_types;
