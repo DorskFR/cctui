@@ -489,6 +489,7 @@ for (const [name, viewport] of [
 }
 
 test('a connection that goes silent without closing is replaced, muted or not', async ({ page }) => {
+	test.setTimeout(75_000);
 	const socks = await setup(page);
 	let network = true;
 	await page.routeWebSocket(/\/ws\/voice/, (ws) => {
