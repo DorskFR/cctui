@@ -447,6 +447,10 @@ mod targets {
     }
 }
 
+mod waiting {
+    mod tests;
+}
+
 mod ws {
 
     use cctui_server_kernel::config::origin_permitted;

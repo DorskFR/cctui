@@ -28,7 +28,6 @@ use crate::bus::peer::{RouteRequest, RouteResponse, WireBusEvent};
 use crate::state::AppState;
 use cctui_server_extras::presence::Kind;
 use cctui_server_kernel::bus::{BusError, DaemonRequest, DaemonResponse};
-use cctui_server_sessions::routes::permissions::{PendingAsk, PendingPermission, PendingPlan};
 
 /// Row name of the internal bus secret in `cluster_secrets`.
 const SECRET_NAME: &str = "internal_bus";
@@ -336,52 +335,8 @@ async fn serve_forwarded(
 /// on either pod gets the live prompt replayed.
 async fn apply_server_event(state: &AppState, event: &cctui_proto::ws::ServerEvent) {
     use cctui_proto::ws::ServerEvent;
+    state.permission_store.write().await.apply(event, Utc::now());
     match event {
-        ServerEvent::PermissionRequest {
-            session_id,
-            request_id,
-            tool_name,
-            description,
-            input_preview,
-            options,
-        } => {
-            state.permission_store.write().await.insert_request(PendingPermission {
-                session_id: session_id.clone(),
-                request_id: request_id.clone(),
-                tool_name: tool_name.clone(),
-                description: description.clone(),
-                input_preview: input_preview.clone(),
-                options: options.clone(),
-                received_at: Utc::now(),
-            });
-        }
-        ServerEvent::PermissionResolved { request_id, .. } => {
-            // Same terminal write the daemon-ingest resolution path performs.
-            state.permission_store.write().await.record_decision(request_id, "resolved".into());
-        }
-        ServerEvent::AskQuestion { session_id, question, questions, preamble } => {
-            state.permission_store.write().await.insert_ask(PendingAsk {
-                session_id: session_id.clone(),
-                question: question.clone(),
-                questions: questions.clone(),
-                preamble: preamble.clone(),
-                received_at: Utc::now(),
-            });
-        }
-        ServerEvent::AskResolved { session_id } => {
-            state.permission_store.write().await.remove_ask(session_id);
-        }
-        ServerEvent::PlanRequest { session_id, plan, preamble } => {
-            state.permission_store.write().await.insert_plan(PendingPlan {
-                session_id: session_id.clone(),
-                plan: plan.clone(),
-                preamble: preamble.clone(),
-                received_at: Utc::now(),
-            });
-        }
-        ServerEvent::PlanResolved { session_id } => {
-            state.permission_store.write().await.remove_plan(session_id);
-        }
         ServerEvent::GuardStepState { session_id, state: step } => {
             cctui_server_sessions::guard_step::record(session_id.clone(), step.clone());
         }

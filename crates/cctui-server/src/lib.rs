@@ -1348,8 +1348,8 @@ fn spawn_reaper_sweeps(state: &AppState) {
     if Task::AutoRedeem.enabled(features) {
         spawn_sweep(state, "auto_redeem", |state| async move { auto_redeem::sweep(&state).await });
     }
-    spawn_sweep(state, "permission_store", |state| async move {
-        state.permission_store.write().await.reap_stale(300); // seconds
+    spawn_sweep(state, "open_prompts", |state| async move {
+        cctui_server_sessions::open_prompts::sweep(&state).await;
     });
     notify::install(&state.pool);
     notify::in_app::install(&state.bus);
@@ -1929,6 +1929,7 @@ mod tests {
             "POST /voice/speak Bearer Human",
             "POST /voice/transcribe Bearer Human",
             "GET /voice/voices Bearer Human",
+            "GET /waiting Bearer Authenticated",
             "GET /webhooks Bearer Authenticated",
             "POST /webhooks Bearer Authenticated",
             "DELETE /webhooks/{id} Bearer Authenticated",

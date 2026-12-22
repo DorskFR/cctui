@@ -20,6 +20,15 @@ pub(super) fn register(r: Routes) -> Routes {
     )
     .add(
         &[GET],
+        "/waiting",
+        "Everything that waits for an answer from you, across sessions.",
+        get(cctui_server_sessions::waiting::list::<crate::state::AppState>),
+        Authn::Bearer,
+        // Every query is scoped to the caller's user id.
+        Authenticated,
+    )
+    .add(
+        &[GET],
         "/skills/index",
         "List available skills.",
         get(cctui_server_extras::skills::index),

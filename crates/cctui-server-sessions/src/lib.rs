@@ -18,6 +18,7 @@ pub mod inbox;
 pub mod keepalive;
 pub mod lifecycle;
 pub mod live_sessions;
+pub mod open_prompts;
 pub mod outbox;
 pub mod outcome;
 pub mod ports;
@@ -36,6 +37,7 @@ pub mod transcript_md;
 pub mod turn_dedupe;
 pub mod undo_window;
 pub mod uploads;
+pub mod waiting;
 pub mod ws;
 
 use cctui_proto::api::soft_limit;

@@ -7,12 +7,19 @@
 		REDISPATCH,
 		failedDispatchOf,
 		failureHref,
+		isUnread,
 		notifications,
 		stateLabel,
 		toItem,
 		type DismissOutcome,
 		type NotificationStore
 	} from '#lib/notifications.svelte.ts';
+	import {
+		waiting as waitingStore,
+		waitingId,
+		waitingRow,
+		type WaitingStore
+	} from '#lib/waiting.svelte.ts';
 	import { notify } from '#lib/notify.svelte.ts';
 	import { settings } from '#lib/settings.svelte.ts';
 	import { failedDispatchEndpoints } from '#lib/queries/failedDispatches.ts';
@@ -21,23 +28,55 @@
 
 	let {
 		store = notifications,
+		waiting = waitingStore,
 		open = $bindable(false),
 		redispatch = failedDispatchEndpoints.redispatch
 	}: {
 		store?: NotificationStore;
+		waiting?: WaitingStore;
 		open?: boolean;
 		redispatch?: (record: string) => Promise<unknown>;
 	} = $props();
 
-	const items = $derived(store.items.map(toItem));
+	type Tab = 'waiting' | 'news';
+
+	/** Null until the user picks a tab: the panel then opens on what is due. */
+	let picked = $state<Tab | null>(null);
+	const tab = $derived<Tab>(picked ?? (waiting.count > 0 ? 'waiting' : 'news'));
+	const listed = $derived(new Set(waiting.items.map((i) => i.ref_id)));
+	/** An answer still due is listed under Waiting only. */
+	const news = $derived(
+		store.items.filter((n) => !listed.has(n.id) && !(n.subject_id && listed.has(n.subject_id)))
+	);
+	const items = $derived(tab === 'waiting' ? waiting.items.map(waitingRow) : news.map(toItem));
+	const tabs = $derived([
+		{ id: 'waiting', label: m.waiting_tab(), count: waiting.count || undefined },
+		{ id: 'news', label: m.waiting_tab_news(), count: news.filter(isUnread).length || undefined }
+	]);
 
 	function refresh() {
+		void waiting.load().catch((e) => toasts.error(m.waiting_load_failed({ error: errMessage(e) })));
 		store.load().catch((e) => toasts.error(m.notif_load_failed({ error: errMessage(e) })));
 	}
 
 	/** A hidden tab renders nothing anyone saw; reading would cancel the push. */
 	function onvisible(id: string) {
-		if (document.visibilityState === 'visible') void store.markRead(id);
+		if (document.visibilityState === 'visible') void store.markRead(noticeOf(id) ?? id);
+	}
+
+	/** The notice that announced a waiting item. */
+	function noticeOf(id: string): string | undefined {
+		const ref = waiting.items.find((i) => waitingId(i) === id)?.ref_id;
+		return ref && store.items.find((n) => n.id === ref || n.subject_id === ref)?.id;
+	}
+
+	async function answer(id: string, action: string) {
+		try {
+			if (!(await waiting.answer(id, action))) toasts.error(m.waiting_not_sent());
+		} catch (e) {
+			toasts.error(m.notif_act_failed({ error: errMessage(e) }));
+			waiting.refreshSoon();
+		}
 	}
 
 	async function rerun(record: string) {
@@ -50,6 +89,7 @@
 	}
 
 	async function onaction(id: string, action: string) {
+		if (tab === 'waiting') return answer(id, action);
 		const notice = store.items.find((n) => n.id === id);
 		const failed = notice ? failedDispatchOf(notice) : null;
 		if (failed && action === DETAILS) {
@@ -148,31 +188,39 @@
 
 <NotificationCenter
 	{items}
-	unread={store.unread}
-	loading={store.loading}
-	hasMore={store.hasMore}
+	{tabs}
+	{tab}
+	ontabchange={(id) => (picked = id as Tab)}
+	unread={waiting.count}
+	loading={tab === 'waiting' ? waiting.loading && waiting.count === 0 : store.loading}
+	hasMore={tab === 'news' && store.hasMore}
 	bind:open
 	title={m.notif_center_title()}
 	markAll={false}
-	headerAction={{
-		icon: 'trash',
-		label: m.notif_clear_all(),
-		disabled: store.items.length === 0,
-		onclick: () => void clearAll()
-	}}
+	headerAction={tab === 'news'
+		? {
+				icon: 'trash',
+				label: m.notif_clear_all(),
+				disabled: store.items.length === 0,
+				onclick: () => void clearAll()
+			}
+		: undefined}
 	closeLabel={m.notif_center_close()}
-	emptyTitle={m.notif_center_empty_title()}
-	emptyDescription={m.notif_center_empty_description()}
+	emptyTitle={tab === 'waiting' ? m.waiting_empty_title() : m.notif_center_empty_title()}
+	emptyDescription={tab === 'waiting'
+		? m.waiting_empty_description()
+		: m.notif_center_empty_description()}
 	placement="bottom-end"
 	onopenchange={(o) => {
 		if (o) refresh();
+		else picked = null;
 	}}
 	{onaction}
 	onread={(id) => void store.markRead(id)}
 	onloadmore={() => void store.loadMore().catch(() => {})}
 	{onvisible}
 	{onitemopen}
-	{ondismiss}
+	ondismiss={tab === 'news' ? ondismiss : undefined}
 	{footer}
 />
 

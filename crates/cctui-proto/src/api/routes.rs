@@ -2653,6 +2653,15 @@ pub const ROUTES: &[Route] = &[
         feature: None,
     },
     Route {
+        id: "get_waiting",
+        method: Method::Get,
+        path: "/waiting",
+        summary: "Everything that waits for an answer from you, across sessions.",
+        request: None,
+        response: Some("WaitingList"),
+        feature: None,
+    },
+    Route {
         id: "get_skills_index",
         method: Method::Get,
         path: "/skills/index",

@@ -357,6 +357,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "session_archived_at",
         sql: include_str!("../schema/0055_session_archived_at.sql"),
     },
+    Migration {
+        version: 56,
+        name: "open_prompts",
+        sql: include_str!("../schema/0056_open_prompts.sql"),
+    },
 ];
 
 /// Expand a core installation, or adopt the already migrated full schema.
@@ -585,7 +590,8 @@ mod tests {
                     (52, "bootstrap".to_owned()),
                     (53, "bootstrap".to_owned()),
                     (54, "bootstrap".to_owned()),
-                    (55, "bootstrap".to_owned())
+                    (55, "bootstrap".to_owned()),
+                    (56, "bootstrap".to_owned())
                 ]
             );
 
@@ -699,7 +705,7 @@ mod tests {
             drop(conn);
             let versions: Vec<i64> =
                 installations(&pool, "workspace").await.into_iter().map(|(v, _)| v).collect();
-            assert_eq!(versions.last(), Some(&55));
+            assert_eq!(versions.last(), Some(&56));
             assert!(installations(&pool, super::SEARCH_PACKAGE).await.is_empty());
             assert_eq!(search_text_objects(&pool).await, (false, false, 0, false));
             assert_eq!(insert_and_read_plain_event(&pool).await, "t");
@@ -1298,7 +1304,8 @@ mod tests {
                     (52, "bootstrap".to_owned()),
                     (53, "bootstrap".to_owned()),
                     (54, "bootstrap".to_owned()),
-                    (55, "bootstrap".to_owned())
+                    (55, "bootstrap".to_owned()),
+                    (56, "bootstrap".to_owned())
                 ]
             );
             let rows: i64 =

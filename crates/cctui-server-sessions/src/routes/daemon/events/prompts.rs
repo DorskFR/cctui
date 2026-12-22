@@ -1,7 +1,9 @@
 use cctui_proto::adapter::{AdapterEvent, WORKSPACE_TRUST_TOOL};
 use cctui_proto::features::Feature;
+use cctui_proto::ws::ServerEvent;
 
 use crate::context::SessionsContext;
+use crate::open_prompts::{raise, settle};
 use crate::routes::daemon::bumps::Bumps;
 
 /// auto-approve is scoped to tool-use permissions. `ExitPlanMode` and
@@ -37,22 +39,15 @@ pub(super) async fn on_prompt_event<S: SessionsContext>(
             // and tell clients to dismiss the inline prompt. Idempotent: a
             // request answered via cctui already broadcast PermissionResolved on
             // the client path, so a second clear here is a harmless no-op.
-            {
-                let mut store = state.permission_store().write().await;
-                let foreign = store
-                    .list_pending()
-                    .iter()
-                    .any(|p| p.request_id == request_id && p.session_id != local_id);
-                if foreign {
-                    tracing::warn!(%local_id, %request_id, "PermissionResolved for another session's request");
-                    return;
-                }
-                store.record_decision(&request_id, "resolved".into());
+            if state.permission_store().read().await.is_foreign(&local_id, &request_id) {
+                tracing::warn!(%local_id, %request_id, "PermissionResolved for another session's request");
+                return;
             }
-            state.bus().publish_server(cctui_proto::ws::ServerEvent::PermissionResolved {
-                session_id: local_id.clone(),
-                request_id,
-            });
+            settle(
+                state,
+                ServerEvent::PermissionResolved { session_id: local_id.clone(), request_id },
+            )
+            .await;
             bumps.heartbeat(&local_id);
         }
         AdapterEvent::AskQuestion { local_id, question, questions, preamble } => {
@@ -65,28 +60,13 @@ pub(super) async fn on_prompt_event<S: SessionsContext>(
             // Park it authoritatively so a client that (re)subscribes after the
             // broadcast still learns the open prompt — the broadcast alone was
             // lost forever if nobody was listening at that instant.
-            state.permission_store().write().await.insert_ask(
-                crate::routes::permissions::PendingAsk {
-                    session_id: local_id.clone(),
-                    question: question.clone(),
-                    questions: questions.clone(),
-                    preamble: preamble.clone(),
-                    received_at: chrono::Utc::now(),
-                },
-            );
-            state.bus().publish_server(cctui_proto::ws::ServerEvent::AskQuestion {
-                session_id: local_id.clone(),
-                question,
-                questions,
-                preamble,
-            });
+            let session_id = local_id.clone();
+            raise(state, ServerEvent::AskQuestion { session_id, question, questions, preamble })
+                .await;
             bumps.heartbeat(&local_id);
         }
         AdapterEvent::AskResolved { local_id } => {
-            state.permission_store().write().await.remove_ask(&local_id);
-            state.bus().publish_server(cctui_proto::ws::ServerEvent::AskResolved {
-                session_id: local_id.clone(),
-            });
+            settle(state, ServerEvent::AskResolved { session_id: local_id.clone() }).await;
             bumps.heartbeat(&local_id);
         }
         AdapterEvent::PlanRequest { local_id, plan, preamble } => {
@@ -94,26 +74,12 @@ pub(super) async fn on_prompt_event<S: SessionsContext>(
             // authoritatively (so a (re)subscribing client still learns it) and
             // broadcast so clients render the live Plan card. Mirrors the
             // AskQuestion path; ephemeral, not persisted as a stream_event.
-            state.permission_store().write().await.insert_plan(
-                crate::routes::permissions::PendingPlan {
-                    session_id: local_id.clone(),
-                    plan: plan.clone(),
-                    preamble: preamble.clone(),
-                    received_at: chrono::Utc::now(),
-                },
-            );
-            state.bus().publish_server(cctui_proto::ws::ServerEvent::PlanRequest {
-                session_id: local_id.clone(),
-                plan,
-                preamble,
-            });
+            let session_id = local_id.clone();
+            raise(state, ServerEvent::PlanRequest { session_id, plan, preamble }).await;
             bumps.heartbeat(&local_id);
         }
         AdapterEvent::PlanResolved { local_id } => {
-            state.permission_store().write().await.remove_plan(&local_id);
-            state.bus().publish_server(cctui_proto::ws::ServerEvent::PlanResolved {
-                session_id: local_id.clone(),
-            });
+            settle(state, ServerEvent::PlanResolved { session_id: local_id.clone() }).await;
             bumps.heartbeat(&local_id);
         }
         _ => {}
@@ -166,25 +132,15 @@ pub async fn on_permission_request<S: SessionsContext>(
         bumps.heartbeat(&local_id);
         return;
     }
-    state.permission_store().write().await.insert_request(
-        crate::routes::permissions::PendingPermission {
-            session_id: local_id.clone(),
-            request_id: request_id.clone(),
-            tool_name: tool.clone(),
-            description: tool.clone(),
-            input_preview: input_preview.clone(),
-            options: options.clone(),
-            received_at: chrono::Utc::now(),
-        },
-    );
-    state.bus().publish_server(cctui_proto::ws::ServerEvent::PermissionRequest {
+    let event = ServerEvent::PermissionRequest {
         session_id: local_id.clone(),
         request_id,
         tool_name: tool.clone(),
         description: tool,
         input_preview,
         options,
-    });
+    };
+    raise(state, event).await;
     bumps.heartbeat(&local_id);
 }
 

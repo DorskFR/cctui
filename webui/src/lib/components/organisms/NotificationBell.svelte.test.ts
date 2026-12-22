@@ -5,6 +5,8 @@ import type { Notification as Notice } from '@bindings/Notification';
 import type { NotificationList } from '@bindings/NotificationList';
 import { NotificationStore, type NotificationApi } from '#lib/notifications.svelte.ts';
 import { ApiError } from '#lib/api.ts';
+import type { WaitingItem } from '@bindings/WaitingItem';
+import { WaitingStore, type WaitingApi } from '#lib/waiting.svelte.ts';
 import { notify } from '#lib/notify.svelte.ts';
 import { settings } from '#lib/settings.svelte.ts';
 
@@ -66,10 +68,36 @@ afterEach(async () => {
 	vi.unstubAllGlobals();
 });
 
+const due = (id: string, over: Partial<WaitingItem> = {}): WaitingItem => ({
+	kind: 'user_action',
+	ref_id: id,
+	session_id: 's-1',
+	session_label: 'shop',
+	title: `Plug ${id}`,
+	detail: 'the blue one',
+	cut: false,
+	blocking: false,
+	created_at: NOW,
+	...over
+});
+
+function waitingFor(items: WaitingItem[], api: Partial<WaitingApi> = {}) {
+	const store = new WaitingStore({
+		list: async () => ({ items }),
+		permission: vi.fn(() => true),
+		tick: vi.fn(async () => ({})),
+		approve: vi.fn(async () => ({})),
+		...api
+	});
+	store.items = items;
+	return store;
+}
+
 function setup(
 	api: Partial<NotificationApi>,
 	extra: Notice[] = [],
-	redispatch: (record: string) => Promise<unknown> = vi.fn(async () => ({}))
+	redispatch: (record: string) => Promise<unknown> = vi.fn(async () => ({})),
+	waiting: WaitingStore = waitingFor([])
 ) {
 	const store: NotificationStore = new NotificationStore({
 		list: vi.fn(async (): Promise<NotificationList> => ({
@@ -87,7 +115,7 @@ function setup(
 	store.upsert(notice('b', { state: 'read' }));
 	for (const n of extra) store.upsert(n);
 	store.setUnread(1);
-	comp = mount(NotificationBell, { target: document.body, props: { store, redispatch } });
+	comp = mount(NotificationBell, { target: document.body, props: { store, redispatch, waiting } });
 	flushSync();
 	return store;
 }
@@ -113,15 +141,64 @@ const clearButton = () =>
 		(b) => b.getAttribute('aria-label') === m.notif_clear_all()
 	);
 
+const tabNamed = (label: string) =>
+	[...document.querySelectorAll<HTMLElement>('[role="tab"]')].find((t) =>
+		t.textContent?.includes(label)
+	) as HTMLElement;
+const selectedTab = () => document.querySelector('[role="tab"][aria-selected="true"]')?.textContent;
+
 const trigger = () => document.querySelector('[aria-haspopup="dialog"]') as HTMLElement;
 
 describe('NotificationBell', () => {
-	it('badges the server unread count on the bell', () => {
-		const store = setup({});
-		expect(trigger().textContent).toContain('1');
-		store.setUnread(4);
+	it('counts what waits for the user on the bell, not the unread news', () => {
+		const waiting = waitingFor([due('x'), due('y'), due('z')]);
+		setup({}, [], undefined, waiting);
+		expect(trigger().textContent).toContain('3');
+		waiting.items = [];
 		flushSync();
-		expect(trigger().textContent).toContain('4');
+		expect(trigger().textContent?.trim()).toBe('');
+	});
+
+	it('opens on Waiting when something waits, else on News', async () => {
+		setup({}, [], undefined, waitingFor([due('x')]));
+		await openPanel();
+		expect(selectedTab()).toContain(m.waiting_tab());
+		expect(document.body.textContent).toContain('Plug x');
+		expect(document.body.textContent).not.toContain('Release a?');
+		tabNamed(m.waiting_tab_news()).click();
+		flushSync();
+		expect(document.body.textContent).toContain('Release a?');
+		expect(document.body.textContent).not.toContain('Plug x');
+	});
+
+	it('lists a notice under one tab only', async () => {
+		const asked = notice('n', { subject_kind: 'user_action', subject_id: 'x', title: 'Plug x' });
+		setup({}, [asked], undefined, waitingFor([due('x'), due('a', { kind: 'approval' })]));
+		await openPanel();
+		tabNamed(m.waiting_tab_news()).click();
+		flushSync();
+		const shown = [...document.querySelectorAll<HTMLElement>('[data-id]')].map((e) => e.dataset.id);
+		expect(shown).toEqual(['b']);
+	});
+
+	it('answers a waiting item in place', async () => {
+		const tickAction = vi.fn(async () => ({}));
+		const waiting = waitingFor([due('x')], { tick: tickAction });
+		setup({}, [], undefined, waiting);
+		await openPanel();
+		(document.querySelector('[data-action="done"]') as HTMLElement).click();
+		await vi.waitFor(() => expect(waiting.count).toBe(0));
+		expect(tickAction).toHaveBeenCalledWith('s-1', 'x', 'done');
+		expect(toasts.error).not.toHaveBeenCalled();
+	});
+
+	it('says so when an answer could not be sent', async () => {
+		const waiting = waitingFor([due('p', { kind: 'permission' })], { permission: () => false });
+		setup({}, [], undefined, waiting);
+		await openPanel();
+		(document.querySelector('[data-action="allow"]') as HTMLElement).click();
+		await vi.waitFor(() => expect(toasts.error).toHaveBeenCalledWith(m.waiting_not_sent()));
+		expect(waiting.count).toBe(1);
 	});
 
 	it('lists the open notices once opened', async () => {
