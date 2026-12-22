@@ -252,8 +252,17 @@ test('in tiles the bubble keeps to the bottom right, over the last row of compos
 		expect(top - (box.y + box.height)).toBeGreaterThanOrEqual(0);
 		expect(top - (box.y + box.height)).toBeLessThan(24);
 		expect(viewport.width - (box.x + box.width)).toBeLessThan(24);
-		const controls = await page.locator('[data-journey="session-tiles"]').locator('button, textarea').all();
-		for (const c of controls) if (await c.isVisible()) await apart(bubble(page), c);
+		// What scrolls (the messages) can be brought out from under it; the rest cannot.
+		const covered = await tiles.locator('button, textarea').evaluateAll(
+			(els, b) =>
+				els
+					.filter((e) => !e.closest('.conv'))
+					.map((e) => ({ name: e.getAttribute('aria-label') ?? e.textContent, r: e.getBoundingClientRect() }))
+					.filter(({ r }) => r.width && r.right > b.x && r.x < b.x + b.width && r.bottom > b.y && r.y < b.y + b.height)
+					.map(({ name }) => name),
+			box
+		);
+		expect(covered).toEqual([]);
 	}
 	expect([...counts].sort((a, b) => a - b)).toEqual(expect.arrayContaining([2, 3, 4]));
 });
