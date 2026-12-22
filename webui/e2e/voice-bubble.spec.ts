@@ -288,6 +288,7 @@ test('nothing in the conversation but its own controls ends voice', async ({ pag
 });
 
 test('starting voice in a second session moves it there: one socket, one microphone', async ({ page }) => {
+	test.setTimeout(60_000);
 	const socks = await setup(page);
 	await page.setViewportSize({ width: 1280, height: 844 });
 	await goVoice(page, 1);

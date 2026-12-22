@@ -6,6 +6,7 @@ import { LiveVoice, type LiveStatus } from './liveVoice.svelte.ts';
 import { ttsMime } from './mime.ts';
 import { isDictating, isPlayingAloud } from './playback.ts';
 import { SpeechPlayer } from './player.ts';
+import { TonePlayer } from './tones.ts';
 import { acquireWakeLock } from './wakeLock.ts';
 
 /** What a native shell needs to keep the microphone alive; `active` holds
@@ -42,6 +43,7 @@ export class LiveSession {
 					speed: () => settings.voice.speed,
 					speaker: () => settings.voice.speakerId
 				}),
+				tones: new TonePlayer(() => settings.voice.speakerId),
 				wakeLock: acquireWakeLock,
 				playingElsewhere: () => isPlayingAloud() || isDictating(),
 				prefs: () => settings.voice

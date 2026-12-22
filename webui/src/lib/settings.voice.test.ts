@@ -30,6 +30,11 @@ describe("voice preferences", () => {
     expect(v.language).toBe("auto");
   });
 
+  it("plays the sent sound unless switched off", () => {
+    expect(mergeVoice({}).sentSound).toBe(true);
+    expect(mergeVoice({ sentSound: false }).sentSound).toBe(false);
+  });
+
   it("keeps a reply delay within range, zero included", () => {
     expect(mergeVoice({ replyDelayMs: 0 }).replyDelayMs).toBe(0);
     expect(mergeVoice({ replyDelayMs: 2500 }).replyDelayMs).toBe(2500);

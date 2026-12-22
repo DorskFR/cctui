@@ -10,11 +10,13 @@ import {
 	LiveVoice,
 	REPLY_GRACE_MS,
 	RETRY_MS,
+	TONE_MS,
 	TRANSCRIPT_WAIT_MS,
 	voiceSocketUrl,
 	type SocketLike
 } from './liveVoice.svelte';
 import { type AudioLike, SpeechPlayer } from './player';
+import { renderTone, TONES, type VoiceTone } from './tones';
 import type { VadCallbacks, VadHandle, VadOptions } from './vad';
 
 vi.mock('#lib/config', () => ({ wsBase: () => 'ws://x/api/v1' }));
@@ -103,6 +105,7 @@ function harness(
 		whisper?: boolean;
 		chunker?: Partial<ChunkerOptions>;
 		playingElsewhere?: () => boolean;
+		sentSound?: boolean;
 	} = {}
 ) {
 	let socket: FakeSocket | null = null;
@@ -127,6 +130,7 @@ function harness(
 		})
 	};
 	const release = vi.fn();
+	const tones = { unlock: vi.fn(), play: vi.fn(), release: vi.fn() };
 	const voice = new LiveVoice({
 		connect: (url) => (socket = new FakeSocket(url)),
 		vad: async (c, o) => {
@@ -137,13 +141,15 @@ function harness(
 		},
 		player: player as unknown as SpeechPlayer,
 		playingElsewhere: opts.playingElsewhere,
+		tones,
 		wakeLock: async () => release,
 		prefs: () => ({
 			...DEFAULT_VOICE,
 			voice: 'af_sky',
 			bargeIn: opts.bargeIn ?? true,
 			language: opts.language ?? 'auto',
-			mode: opts.whisper ? 'whisper' : 'voice'
+			mode: opts.whisper ? 'whisper' : 'voice',
+			sentSound: opts.sentSound ?? true
 		}),
 		chunker: {
 			sampleRate: 1000,
@@ -162,6 +168,7 @@ function harness(
 		voice,
 		vad,
 		player,
+		tones,
 		release,
 		opened,
 		settle,
@@ -1372,7 +1379,7 @@ describe('LiveVoice tells the server when the user talks again', () => {
 		kinds((h.socket?.log ?? []).filter((s) => typeof s !== 'string' || aboutSpeech(s)));
 
 	async function live() {
-		const h = harness({ chunker: { minPartMs: 5000, maxPartMs: 28_000 } });
+		const h = harness({ sentSound: false, chunker: { minPartMs: 5000, maxPartMs: 28_000 } });
 		await h.voice.start('sess');
 		h.socket?.open();
 		await h.settle();
@@ -1416,7 +1423,7 @@ describe('LiveVoice reconnect', () => {
 	afterEach(() => vi.useRealTimers());
 
 	async function live() {
-		const h = harness({ chunker: { minPartMs: 5000, maxPartMs: 28_000 } });
+		const h = harness({ sentSound: false, chunker: { minPartMs: 5000, maxPartMs: 28_000 } });
 		await h.voice.start('sess');
 		h.socket?.open();
 		await h.settle();
@@ -1547,7 +1554,7 @@ describe('LiveVoice on a connection that stays open and goes silent', () => {
 	const FOUND_MS = 10_500;
 
 	async function live(answers = true) {
-		const h = harness({ chunker: { minPartMs: 5000, maxPartMs: 28_000 } });
+		const h = harness({ sentSound: false, chunker: { minPartMs: 5000, maxPartMs: 28_000 } });
 		await h.voice.start('sess');
 		h.socket?.open();
 		if (answers) h.socket?.frame({ type: 'resumed', utterances: 0 });
@@ -1668,7 +1675,7 @@ describe('LiveVoice on a connection that stays open and goes silent', () => {
 		say(h, 1280);
 		const second = back(h, 2);
 		expect(second.asked('resume')).toEqual([
-			{ type: 'resume', conversation: h.socket?.asked('resume')[0].conversation, utterances: 1 }
+			{ type: 'resume', conversation: h.socket?.asked('resume')[0].conversation, utterances: 1, again: true }
 		]);
 		expect(audio(second)).toEqual([1920, 2560]);
 		second.frame({ type: 'delivered', utterances: 1, sent: true });
@@ -1715,5 +1722,232 @@ describe('LiveVoice on a connection that stays open and goes silent', () => {
 		h.socket?.open();
 		expect(first).toBeTruthy();
 		expect(h.socket?.asked('resume')[0].conversation).not.toBe(first);
+	});
+});
+
+describe('LiveVoice says by sound what became of a message', () => {
+	async function live(opts: Parameters<typeof harness>[0] = {}) {
+		const h = harness(opts);
+		await h.voice.start('sess');
+		h.socket?.open();
+		await h.settle();
+		return h;
+	}
+	type Live = Awaited<ReturnType<typeof live>>;
+	const played = (h: Live) => h.tones.play.mock.calls.map(([tone]) => tone);
+	const delivered = (h: Live, utterances: number, sent = true) =>
+		h.socket?.frame({ type: 'delivered', utterances, sent });
+
+	it('once per message, when it is delivered and not when speech ends', async () => {
+		const h = await live();
+		expect(h.tones.unlock).toHaveBeenCalledTimes(1);
+		speak(h, [0.1, 0.1]);
+		speak(h, [0.1, 0.1]);
+		h.socket?.frame({ type: 'transcript', text: 'two parts' });
+		expect(played(h)).toEqual([]);
+		delivered(h, 2);
+		expect(played(h)).toEqual(['sent']);
+	});
+
+	it('another one when nothing was understood or the sending failed, once', async () => {
+		const h = await live();
+		speak(h, [0.1, 0.1]);
+		delivered(h, 1, false);
+		expect(played(h)).toEqual(['unsent']);
+		vi.setSystemTime(Date.now() + TONE_MS);
+		speak(h, [0.1, 0.1]);
+		h.socket?.frame({ type: 'error', message: 'transcription failed' });
+		delivered(h, 2, false);
+		expect(played(h)).toEqual(['unsent', 'unsent']);
+		speak(h, [0.1, 0.1]);
+		delivered(h, 3);
+		expect(played(h).at(-1)).toBe('sent');
+	});
+
+	it('not for an error about something else, as a reply that cannot be spoken', async () => {
+		const h = await live();
+		h.socket?.frame({ type: 'error', message: 'speech service unreachable' });
+		expect(played(h)).toEqual([]);
+	});
+
+	it('never over a reply: a failure waits for its end, a success is dropped', async () => {
+		const h = await live();
+		speak(h, [0.1, 0.1]);
+		speak(h, [0.1, 0.1]);
+		h.player.playing = true;
+		h.idle(false);
+		delivered(h, 1);
+		h.player.playing = false;
+		h.idle(true);
+		expect(played(h)).toEqual([]);
+		h.player.playing = true;
+		h.idle(false);
+		delivered(h, 2, false);
+		expect(played(h)).toEqual([]);
+		h.player.playing = false;
+		h.idle(true);
+		expect(played(h)).toEqual(['unsent']);
+		h.idle(true);
+		expect(played(h)).toEqual(['unsent']);
+
+		h.player.playing = true;
+		h.idle(false);
+		delivered(h, 3, false);
+		delivered(h, 4);
+		h.player.playing = false;
+		h.idle(true);
+		expect(played(h)).toEqual(['unsent', 'unsent']);
+	});
+
+	it('also for the last words said before leaving voice', async () => {
+		const h = await live();
+		speak(h, [0.1, 0.1]);
+		h.voice.finish();
+		delivered(h, 1);
+		expect(played(h)).toEqual(['sent']);
+		h.socket?.close();
+	});
+
+	it('for what a new connection finds had been sent on the dead one', async () => {
+		const h = await live();
+		h.socket?.frame({ type: 'resumed', utterances: 0 });
+		speak(h, [0.1, 0.1]);
+		h.socket?.drop();
+		h.voice.reconnect(true);
+		h.socket?.open();
+		h.socket?.frame({ type: 'resumed', utterances: 1 });
+		expect(played(h)).toEqual(['sent']);
+		h.voice.stop();
+	});
+
+	describe('heard by the microphone, which takes it for speech', () => {
+		beforeEach(() => vi.useFakeTimers());
+		afterEach(() => vi.useRealTimers());
+
+		const SECOND = 16_000;
+		const hum = (level: number, n = SECOND) =>
+			new Float32Array(n).map((_, i) => level * Math.sin(i * i * 1e-5 + i * 0.07));
+		const quiet = new Float32Array(SECOND);
+		const ring = (...tones: [VoiceTone, number][]) => {
+			const s = new Float32Array(2 * SECOND);
+			for (const [tone, ms] of tones) {
+				renderTone(TONES[tone], SECOND).forEach((v, i) => {
+					s[(ms * SECOND) / 1000 + i] += v;
+				});
+			}
+			return s;
+		};
+
+		async function listening(whisper: boolean, fan = 0.002) {
+			const chunker = { sampleRate: SECOND, minPartMs: 5000, maxPartMs: 28_000, preRollMs: 200 };
+			const h = await live({ whisper, chunker });
+			let seed = 1;
+			const noise = () => {
+				seed = (seed * 16_807) % 2_147_483_647;
+				return (seed / 2_147_483_647 - 0.5) * 3.46 * fan;
+			};
+			const hear = (sounds: Float32Array[], ms: number) => {
+				for (let at = 0; at + 512 <= (ms * SECOND) / 1000; at += 512) {
+					vi.advanceTimersByTime(FRAME_MS);
+					const f = new Float32Array(512).map((_, i) => sounds.reduce((v, s) => v + (s[at + i] ?? 0), noise()));
+					h.cb?.onFrame(f, 0.9);
+				}
+			};
+			hear([], 1500);
+			return {
+				h,
+				hear,
+				announced: () => h.socket?.log.filter((m) => typeof m === 'string' && aboutSpeech(m)).length,
+				bytes: () =>
+					kinds(h.socket?.sent ?? []).reduce<number>((n, k) => (typeof k === 'number' ? n + k : n), 0)
+			};
+		}
+
+		for (const whisper of [true, false]) {
+			const mode = whisper ? 'whisper' : 'voice';
+			it(`${mode}: alone, it is neither announced nor sent`, async () => {
+				const { h, hear, announced, bytes } = await listening(whisper);
+				for (const end of ['onMisfire', 'onSpeechEnd'] as const) {
+					delivered(h, 1);
+					h.cb?.onSpeechStart();
+					hear([ring(['sent', 0])], 1000);
+					h.cb?.[end]();
+					hear([], 1500);
+				}
+				delivered(h, 1);
+				h.cb?.onSpeechStart();
+				const both = ring(['sent', 0], ['unsent', 320]);
+				hear([both], 320);
+				delivered(h, 2, false);
+				hear([both.subarray((320 * SECOND) / 1000)], 1000);
+				h.cb?.onSpeechEnd();
+				expect([announced(), bytes()]).toEqual([0, 0]);
+				h.voice.stop();
+			});
+
+			it(`${mode}: what is said over it is sent whole, though no louder than a fan`, async () => {
+				for (const [fan, level, ms] of [[0.002, 0.05, 450], [0.01, 0.015, 900], [0.01, 0.0105, 2000]]) {
+					const { h, hear, announced, bytes } = await listening(whisper, fan);
+					delivered(h, 1);
+					h.cb?.onSpeechStart();
+					hear([ring(['sent', 0]), hum(level, 3 * SECOND)], ms);
+					h.cb?.onSpeechEnd();
+					for (let i = 0; i < 3; i++) hear([quiet], 1000);
+					h.voice.sendNow();
+					expect(announced()).toBe(1);
+					expect(bytes()).toBeGreaterThanOrEqual((ms - FRAME_MS) * 32);
+					h.voice.stop();
+				}
+			});
+
+			it(`${mode}: a reply right after it is not taken for an answer`, async () => {
+				const { h, hear, announced, bytes } = await listening(whisper);
+				delivered(h, 1);
+				h.cb?.onSpeechStart();
+				hear([ring(['sent', 0])], 300);
+				h.player.playing = true;
+				h.idle(false);
+				hear([hum(0.05)], 1000);
+				h.cb?.onSpeechEnd();
+				hear([hum(0.05)], 1000);
+				expect([announced(), bytes()]).toEqual([0, 0]);
+				h.voice.stop();
+			});
+		}
+	});
+
+	it('still tells of a failure after a false start over a sound', async () => {
+		const h = await live({ whisper: true });
+		delivered(h, 1);
+		h.cb?.onSpeechStart();
+		h.cb?.onMisfire();
+		delivered(h, 2, false);
+		expect(played(h)).toEqual(['sent', 'unsent']);
+	});
+
+	it('for each message that fails, not only the first', async () => {
+		const h = await live();
+		vi.useFakeTimers();
+		for (let n = 1; n <= 3; n++) {
+			vi.advanceTimersByTime(TONE_MS);
+			speak(h, [0.1, 0.1]);
+			h.socket?.frame({ type: 'error', message: 'send failed' });
+			h.socket?.frame({ type: 'error', message: 'send failed' });
+			expect(played(h)).toHaveLength(n);
+		}
+		vi.useRealTimers();
+	});
+
+	it('softer in whisper mode, and not at all when switched off or in a voice note', async () => {
+		const h = await live({ whisper: true });
+		speak(h, [0.1, 0.1]);
+		delivered(h, 1);
+		expect(h.tones.play).toHaveBeenLastCalledWith('sent', true);
+		for (const opts of [{ sentSound: false }, { playingElsewhere: () => true }]) {
+			const off = await live(opts);
+			delivered(off, 1);
+			delivered(off, 2, false);
+			expect(played(off)).toEqual([]);
+		}
 	});
 });

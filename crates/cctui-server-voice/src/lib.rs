@@ -31,6 +31,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 use crate::context::VoiceContext;
+use crate::resume::{Claim, Conversations};
 use crate::speech::{SpeechClient, SpeechError, SttStream};
 use cctui_server_kernel::auth::{AuthContext, Keepalive, KeyKind, SocketCredential};
 use cctui_server_kernel::bus::{VOICE_WATCH_REFRESH, VoiceEvent};
@@ -169,8 +170,11 @@ impl<S: VoiceContext> VoiceBackend for ServerBackend<S> {
             .map_err(|e| e.to_string())
     }
 
-    fn conversation_scope(&self) -> String {
-        format!("{} {}", self.user_id, self.session_id)
+    async fn take_over(&self, conversation: &str, utterances: u32, again: bool) -> Claim {
+        let scope = format!("{} {}", self.user_id, self.session_id);
+        Conversations::shared(self.state.bus())
+            .take_over(&scope, conversation, utterances, again)
+            .await
     }
 }
 

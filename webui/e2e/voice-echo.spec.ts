@@ -12,7 +12,7 @@ const USER_S = 3.2;
 test.use({ permissions: ['microphone'], launchOptions: { args: ['--autoplay-policy=no-user-gesture-required'] } });
 test.skip(({ browserName }) => browserName !== 'chromium', 'one browser is enough for page-level audio');
 
-type Room = typeof globalThis & { say: (b64: string, gain: number) => Promise<void>; echoing: number };
+type Room = typeof globalThis & { say: (b64: string, gain: number, seconds?: number) => Promise<void>; echoing: number; toned: number };
 
 /** A microphone in the same room as the speaker, with no echo cancellation:
  *  it hears whatever the page plays, `echo` times as loud, and `say`. */
@@ -42,11 +42,19 @@ function room(echo: number) {
 		src.connect(level).connect(lag).connect(air);
 		return src;
 	};
-	g.say = async (b64, gain) => {
+	g.say = async (b64, gain, seconds) => {
 		const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
-		source(await ctx.decodeAudioData(bytes.buffer), gain, 0).start();
+		source(await ctx.decodeAudioData(bytes.buffer), gain, 0).start(0, 0, seconds);
 	};
 	g.echoing = 0;
+	g.toned = 0;
+	const start = AudioBufferSourceNode.prototype.start;
+	AudioBufferSourceNode.prototype.start = function (this: AudioBufferSourceNode, ...args: Parameters<typeof start>) {
+		start.apply(this, args);
+		if (this.context === ctx || !this.buffer) return;
+		g.toned++;
+		source(this.buffer, echo, 0.05).start();
+	};
 	const blobs = new Map<string, Blob>();
 	const url = URL.createObjectURL.bind(URL);
 	URL.createObjectURL = (o) => {
@@ -150,6 +158,7 @@ async function talk(page: Page, mode: 'voice' | 'whisper', echo: number, bargeIn
 	return {
 		said,
 		bar,
+		tell: (msg: object) => server?.send(JSON.stringify(msg)),
 		heard: (clip: Buffer) => heardIn(page, Buffer.concat(sent), clip),
 		seconds: () => sent.reduce((n, b) => n + b.length, 0) / 32_000,
 		reply: async () => {
@@ -162,8 +171,8 @@ async function talk(page: Page, mode: 'voice' | 'whisper', echo: number, bargeIn
 			tell({ type: 'state', state: 'listening' });
 			await expect.poll(() => page.evaluate(() => (globalThis as Room).echoing)).toBe(line);
 		},
-		say: (gain = 1) =>
-			page.evaluate(([b, g]) => (globalThis as Room).say(b as string, g as number), [USER.toString('base64'), gain]),
+		say: (gain = 1, seconds = USER_S) =>
+			page.evaluate(([b, g, s]) => (globalThis as Room).say(b, g, s), [USER.toString('base64'), gain, seconds] as const),
 		save: (name: string) => {
 			if (!OUT) return;
 			const pcm = Buffer.concat(sent);
@@ -203,6 +212,37 @@ for (const mode of ['voice', 'whisper'] as const) {
 			expect((await t.heard(USER)).length).toBeGreaterThanOrEqual(5);
 			expect(t.said).not.toContain('interrupt');
 		});
+
+		test('the sounds for sent and not sent are not taken for speech', async ({ page }) => {
+			const t = await talk(page, mode, 1);
+			const before = t.said.length;
+			for (let n = 1; n <= 4; n++) {
+				t.tell({ type: 'delivered', utterances: n, sent: n % 2 === 1 });
+				await expect.poll(() => page.evaluate(() => (globalThis as Room).toned)).toBe(n);
+				await page.waitForTimeout(2200);
+			}
+			expect(t.said.slice(before).filter((m) => m !== 'ping')).toEqual([]);
+			expect(t.seconds()).toBe(0);
+			await t.say();
+			await page.waitForTimeout(USER_S * 1000 - 200);
+			t.tell({ type: 'delivered', utterances: 5, sent: true });
+			await page.waitForTimeout(4000);
+			t.save(`${mode}-tone-while-talking`);
+			expect((await t.heard(USER)).length).toBeGreaterThanOrEqual(5);
+		});
+
+		for (const gain of [1, 0.15]) {
+			test(`a short answer over the sound is sent, at level ${gain}`, async ({ page }) => {
+				const t = await talk(page, mode, 1);
+				t.tell({ type: 'delivered', utterances: 1, sent: true });
+				await expect.poll(() => page.evaluate(() => (globalThis as Room).toned)).toBe(1);
+				await t.say(gain, 0.7);
+				await page.waitForTimeout(5000);
+				t.save(`${mode}-short-${gain}`);
+				expect(t.seconds()).toBeGreaterThan(0.6);
+				expect((await t.heard(USER)).length).toBeGreaterThanOrEqual(1);
+			});
+		}
 	});
 }
 

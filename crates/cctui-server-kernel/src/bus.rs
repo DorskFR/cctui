@@ -217,6 +217,20 @@ pub enum VoiceEvent {
         item_id: String,
         delta: String,
     },
+    /// A live voice conversation goes on in a connection to pod `from`: the pod
+    /// that held it lets go, and answers with `TakenOver` for this `claim`.
+    TakeOver {
+        from: Uuid,
+        claim: Uuid,
+        scope: String,
+        conversation: String,
+    },
+    /// Utterances dealt with; `None` while a last message is on its way, and
+    /// then the count follows.
+    TakenOver {
+        claim: Uuid,
+        utterances: Option<u32>,
+    },
 }
 
 pub const VOICE_WATCH_REFRESH: std::time::Duration = std::time::Duration::from_secs(20);

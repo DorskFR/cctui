@@ -2983,6 +2983,8 @@
 	"settings_voice_speed_label": "Playback speed",
 	"settings_voice_autosend_label": "Send dictation automatically",
 	"settings_voice_autosend_help": "Send the transcribed message as soon as you stop talking instead of leaving it in the composer.",
+	"settings_voice_sent_sound_label": "Sound when a message is sent",
+	"settings_voice_sent_sound_help": "In live voice, two soft wooden taps, rising, once what you said has reached the session, and two low ones when it was not sent or nothing was understood.",
 	"settings_voice_bargein_label": "Interrupt by talking",
 	"settings_voice_bargein_help": "Speaking while a reply is being read aloud stops the playback. Use headphones: through speakers the reply itself is heard by the microphone and cuts itself off.",
 	"settings_voice_reply_delay_label": "Wait before replying",
