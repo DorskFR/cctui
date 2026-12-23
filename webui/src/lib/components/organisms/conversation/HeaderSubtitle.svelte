@@ -32,7 +32,14 @@
 	const showDir = $derived(headerTitleOf(session) !== session.working_dir);
 	const machine = $derived(session.machine_name || session.machine_id.slice(0, 8));
 	const subLine = $derived(
-		[machine, branch, showDir ? session.working_dir.split('/').filter(Boolean).pop() : null].filter(Boolean).join(' · ')
+		[
+			machine,
+			session.room_name ? `◎ ${session.room_name}` : null,
+			branch,
+			showDir ? session.working_dir.split('/').filter(Boolean).pop() : null
+		]
+			.filter(Boolean)
+			.join(' · ')
 	);
 
 	// Workflow-guard step: seeded by one HTTP read, then live off the socket.

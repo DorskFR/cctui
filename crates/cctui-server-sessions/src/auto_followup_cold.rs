@@ -203,10 +203,12 @@ pub async fn route<S: SessionsContext>(
     };
     let followed = start(state, &ctx, session_id, &req).await?;
     if followed.is_some() && ask.is_some() {
-        state.permission_store().write().await.remove_ask(session_id);
-        state.bus().publish_server(cctui_proto::ws::ServerEvent::AskResolved {
-            session_id: session_id.to_owned(),
-        });
+        let session_id = session_id.to_owned();
+        crate::open_prompts::settle(
+            state,
+            cctui_proto::ws::ServerEvent::AskResolved { session_id },
+        )
+        .await;
     }
     Ok(followed)
 }

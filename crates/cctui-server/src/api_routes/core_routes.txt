@@ -133,3 +133,4 @@ DELETE /users/{id}/keys/{kid}
 PATCH /users/{id}/keys/{kid}/acls
 POST /users/{id}/tokens
 GET /version
+GET /waiting

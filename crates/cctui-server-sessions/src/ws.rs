@@ -377,6 +377,17 @@ pub struct Replays {
     pub requests: mpsc::Receiver<String>,
 }
 
+fn raised(p: crate::routes::permissions::PendingPermission) -> ServerEvent {
+    ServerEvent::PermissionRequest {
+        session_id: p.session_id,
+        request_id: p.request_id,
+        tool_name: p.tool_name,
+        description: p.description,
+        input_preview: p.input_preview,
+        options: p.options,
+    }
+}
+
 /// The open prompts of `only`, or of every session, as the frames that raised
 /// them. The store is copied out so no send ever holds its guard.
 async fn pending_prompts(
@@ -388,16 +399,7 @@ async fn pending_prompts(
         let store = store.read().await;
         (store.list_pending(), store.list_asks(), store.list_plans())
     };
-    let perms = pending.into_iter().filter(|p| wanted(&p.session_id)).map(|p| {
-        ServerEvent::PermissionRequest {
-            session_id: p.session_id,
-            request_id: p.request_id,
-            tool_name: p.tool_name,
-            description: p.description,
-            input_preview: p.input_preview,
-            options: p.options,
-        }
-    });
+    let perms = pending.into_iter().filter(|p| wanted(&p.session_id)).map(raised);
     let asks =
         asks.into_iter().filter(|a| wanted(&a.session_id)).map(|a| ServerEvent::AskQuestion {
             session_id: a.session_id,
@@ -645,7 +647,7 @@ async fn on_message<S: SessionsContext>(
     handle_message(state, event_tx, session_id, content, client_msg_id, ask_picks, turn_id).await;
 }
 
-async fn on_permission_response<S: SessionsContext>(
+pub async fn on_permission_response<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
     response: TuiCommand,
@@ -668,8 +670,9 @@ async fn on_permission_response<S: SessionsContext>(
         let b = behavior.to_ascii_lowercase();
         b.starts_with("allow") || b == "accept" || b == "approved"
     };
+    let parked = state.permission_store().read().await.find(&session_id, &request_id);
     let Some(resolved_session_id) =
-        permission_target(state.permission_store(), session_id, &request_id, behavior).await
+        permission_target(state.permission_store(), session_id, &request_id).await
     else {
         tracing::warn!(%request_id, user_id = %ctx.user_id, "tui_ws: permission-response for another session's request");
         return;
@@ -690,19 +693,18 @@ async fn on_permission_response<S: SessionsContext>(
     .await;
     if let Err(err) = dispatch {
         use crate::bus::BusError;
-        match err {
-            BusError::NoDaemon(_) | BusError::NoAdapter | BusError::NotFound => {
-                tracing::debug!(%resolved_session_id, ?err, "permission dispatch skipped");
+        tracing::warn!(%resolved_session_id, %err, "permission answer not delivered");
+        if !matches!(err, BusError::NotFound | BusError::NoAdapter) {
+            if let Some(request) = parked {
+                state.permission_store().write().await.restore(request.clone());
+                state.bus().publish_server(raised(request));
             }
-            _ => {
-                tracing::warn!(%resolved_session_id, %err, "permission dispatch failed");
-            }
+            return;
         }
     }
-    state.bus().publish_server(ServerEvent::PermissionResolved {
-        session_id: resolved_session_id,
-        request_id,
-    });
+    let session_id = resolved_session_id;
+    crate::open_prompts::settle(state, ServerEvent::PermissionResolved { session_id, request_id })
+        .await;
 }
 
 /// The consumer span of a session-mutating client frame, continuing the
@@ -788,10 +790,9 @@ pub async fn permission_target(
     store: &crate::routes::permissions::SharedPermissionStore,
     session_id: String,
     request_id: &str,
-    behavior: String,
 ) -> Option<String> {
     use crate::routes::permissions::SessionDecision;
-    let decision = store.write().await.record_session_decision(&session_id, request_id, behavior);
+    let decision = store.write().await.record_session_decision(&session_id, request_id);
     match decision {
         SessionDecision::Foreign => None,
         SessionDecision::Recorded | SessionDecision::Unknown => Some(session_id),
@@ -1614,7 +1615,7 @@ mod tests {
         let store = PermissionStore::shared();
         store.write().await.insert_request(pending("sess-b", "req-b"));
 
-        let target = permission_target(&store, "sess-a".into(), "req-b", "allow".into()).await;
+        let target = permission_target(&store, "sess-a".into(), "req-b").await;
         assert_eq!(target, None);
         let kept = store.read().await.list_pending();
         assert_eq!(kept.len(), 1);
@@ -1626,11 +1627,11 @@ mod tests {
         let store = PermissionStore::shared();
         store.write().await.insert_request(pending("sess-a", "req-a"));
 
-        let target = permission_target(&store, "sess-a".into(), "req-a", "allow".into()).await;
+        let target = permission_target(&store, "sess-a".into(), "req-a").await;
         assert_eq!(target.as_deref(), Some("sess-a"));
         assert!(store.read().await.list_pending().is_empty());
 
-        let stale = permission_target(&store, "sess-a".into(), "req-a", "allow".into()).await;
+        let stale = permission_target(&store, "sess-a".into(), "req-a").await;
         assert_eq!(stale.as_deref(), Some("sess-a"));
     }
 
@@ -1789,7 +1790,7 @@ mod tests {
         for _ in 0..4 {
             tokio::task::yield_now().await;
         }
-        let resolved = permission_target(&store, "sess-a".into(), "req-a", "allow".into()).await;
+        let resolved = permission_target(&store, "sess-a".into(), "req-a").await;
         assert_eq!(resolved.as_deref(), Some("sess-a"));
         let event = ServerEvent::PermissionResolved {
             session_id: "sess-a".into(),

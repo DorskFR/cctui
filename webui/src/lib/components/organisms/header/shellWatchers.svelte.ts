@@ -7,6 +7,7 @@ import { setUploadCaps } from '#lib/uploadCaps.svelte.ts';
 import { fontScale } from '#lib/fontscale.svelte.ts';
 import { notify } from '#lib/notify.svelte.ts';
 import { notifications } from '#lib/notifications.svelte.ts';
+import { connectWaiting, waiting } from '#lib/waiting.svelte.ts';
 import { settings } from '#lib/settings.svelte.ts';
 import { followLiveSession } from '#lib/voice/liveSessionWatch.svelte.ts';
 
@@ -49,12 +50,16 @@ export function installShellWatchers() {
 	);
 
 	$effect(() => notifications.connect(ws));
+	$effect(() => connectWaiting(ws));
 	$effect(() => ws.onNotification((n) => notify.announce(n)));
 	$effect(() => notify.setUnread(notifications.unread));
 	// A socket that was down missed frames: every (re)open reloads the list.
 	$effect(() => {
 		if (ws.status !== 'open') return;
-		untrack(() => void notifications.load().catch(() => {}));
+		untrack(() => {
+			void notifications.load().catch(() => {});
+			void waiting.load().catch(() => {});
+		});
 	});
 	$effect(() => notify.reconcile(needsInput, covered));
 	$effect(() => notify.reconcileCompleted(sessions.data?.sessions));

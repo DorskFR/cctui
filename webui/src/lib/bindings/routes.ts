@@ -287,6 +287,7 @@ export const ROUTES = [
   { id: "post_by_resource_type_by_id_shares", method: "POST", path: "/{resource_type}/{id}/shares", summary: "List or grant shares of a resource to other users.", request: null, response: null, feature: "account_sharing" },
   { id: "delete_by_resource_type_by_id_shares_by_user", method: "DELETE", path: "/{resource_type}/{id}/shares/{user_id}", summary: "Revoke a user's share of a resource.", request: null, response: null, feature: "account_sharing" },
   { id: "get_permissions_pending", method: "GET", path: "/permissions/pending", summary: "List pending tool-use permission requests.", request: null, response: null, feature: null },
+  { id: "get_waiting", method: "GET", path: "/waiting", summary: "Everything that waits for an answer from you, across sessions.", request: null, response: "WaitingList", feature: null },
   { id: "get_skills_index", method: "GET", path: "/skills/index", summary: "List available skills.", request: null, response: null, feature: "library" },
   { id: "put_skills_by_name", method: "PUT", path: "/skills/{name}", summary: "Upload or fetch a skill bundle by name.", request: null, response: null, feature: "library" },
   { id: "get_skills_by_name", method: "GET", path: "/skills/{name}", summary: "Upload or fetch a skill bundle by name.", request: null, response: null, feature: "library" },

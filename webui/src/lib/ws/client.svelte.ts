@@ -52,6 +52,21 @@ export interface CctuiverseChangedEvent {
 	room_id: string | null;
 }
 
+const WAITING_FRAMES = new Set<ServerEvent['type']>([
+	'permission_request',
+	'permission_resolved',
+	'ask_question',
+	'ask_resolved',
+	'plan_request',
+	'plan_resolved',
+	'prompts_synced',
+	'user_actions',
+	'notification',
+	'session_ended',
+	'session_registered',
+	'cctuiverse_changed'
+]);
+
 const LIST_EVENT_KINDS = new Set(['session.archived', 'session.unarchived']);
 
 type PtyCb = (data: Uint8Array) => void;
@@ -193,6 +208,8 @@ export class WsClient {
 			return;
 		}
 		if (msg.type === 'prompts_replayed') this.catchUp.attached(msg.session_id);
+		if (WAITING_FRAMES.has(msg.type) || (msg.type === 'event' && LIST_EVENT_KINDS.has(msg.event.kind)))
+			for (const cb of this.waitingCbs) cb();
 		if (this.prompts.handleFrame(msg)) return;
 		switch (msg.type) {
 			case 'stream': {
@@ -358,6 +375,13 @@ export class WsClient {
 	onCctuiverseChanged(cb: (ev: CctuiverseChangedEvent) => void): () => void {
 		this.cctuiverseCbs.add(cb);
 		return () => this.cctuiverseCbs.delete(cb);
+	}
+
+	/** Something may have joined or left what waits for the user. */
+	private waitingCbs = new Set<() => void>();
+	onWaitingChanged(cb: () => void): () => void {
+		this.waitingCbs.add(cb);
+		return () => this.waitingCbs.delete(cb);
 	}
 
 	private notificationCbs = new Set<(n: Notice) => void>();

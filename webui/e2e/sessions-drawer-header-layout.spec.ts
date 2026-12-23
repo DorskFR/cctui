@@ -256,7 +256,7 @@ for (const viewport of [
 		await checkLayout(page, w);
 
 		const pill = page.locator('[data-journey="head-details"]');
-		await expect(pill.getByTestId('provider-pill-context')).toHaveText('28%');
+		await expect(page.locator('[data-journey="header"]').getByRole('button', { name: /, 28%$/ })).toBeVisible();
 		await expect(pill.getByTestId('provider-pill-model')).toHaveCount(0);
 		await expect(page.locator('[data-journey="header"] .tsub')).toContainText('workbench');
 		await checkQuickToggles(page);
@@ -279,7 +279,7 @@ for (const viewport of [
 	test(`${w}px: a nearly empty window still draws a readable meter`, async ({ page }) => {
 		await open(page, viewport, FRESH);
 		const pill = page.locator('[data-journey="head-details"]');
-		await expect(pill.getByTestId('provider-pill-context')).toHaveText('3%');
+		await expect(page.locator('[data-journey="header"]').getByRole('button', { name: /, 3%$/ })).toBeVisible();
 		const arc = await pill.locator('svg.ring .arc').evaluate((el) => {
 			const [dash, gap] = (el.getAttribute('stroke-dasharray') ?? '').split(' ').map(Number);
 			return dash / gap;

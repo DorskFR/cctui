@@ -1639,6 +1639,12 @@ tui = "handled"
 module = "app/effects.rs"
 
 [[route]]
+id = "get_waiting"
+# GET /waiting — Everything that waits for an answer from you, across sessions.
+tui = "waived"
+reason = "the TUI's session list already sorts blocked sessions first; no TUI ticket for a list yet"
+
+[[route]]
 id = "get_skills_index"
 # GET /skills/index — List available skills.
 tui = "waived"

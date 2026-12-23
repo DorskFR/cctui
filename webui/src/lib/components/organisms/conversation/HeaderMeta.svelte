@@ -35,6 +35,7 @@
 		isCodexSession,
 		box = 'md',
 		brief = false,
+		ringOnly = false,
 		onsetmodel,
 		onfork
 	}: {
@@ -44,6 +45,7 @@
 		box?: 'sm' | 'md';
 		/** Logo and context only on the pill; the popover always holds it all. */
 		brief?: boolean;
+		ringOnly?: boolean;
 		onsetmodel: (model: string, effort: string) => void;
 		/** Omitted → the model chip is a plain readout, not a fork trigger. */
 		onfork?: () => void;
@@ -234,6 +236,7 @@
 	context={pillContext}
 	cost={pillCost(cost, totals.total)}
 	{brief}
+	{ringOnly}
 	{box}
 	label={m.drawer_meta_details()}
 	bind:open={detailsOpen}

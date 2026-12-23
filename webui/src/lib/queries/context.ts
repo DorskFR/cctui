@@ -14,6 +14,7 @@ import type { MachineGroupSpec } from "@bindings/MachineGroupSpec";
 import { endpoints } from "./endpoints";
 import { qk } from "./keys";
 import { hasFeature } from "#lib/features.svelte.ts";
+import { waiting } from "#lib/waiting.svelte.ts";
 
 const list = <T>(v: unknown): T[] => (Array.isArray(v) ? v : []);
 const field = (v: unknown, key: string): unknown =>
@@ -194,6 +195,7 @@ export function useContextActions() {
       try {
         return await endpoints.approveContextPending(seen.id, renderedAs(seen));
       } finally {
+        waiting.refreshSoon();
         await invalidate();
       }
     },
@@ -201,6 +203,7 @@ export function useContextActions() {
       try {
         return await endpoints.rejectContextPending(seen.id, renderedAs(seen));
       } finally {
+        waiting.refreshSoon();
         await invalidate();
       }
     },

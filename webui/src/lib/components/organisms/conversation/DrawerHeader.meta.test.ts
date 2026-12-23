@@ -35,9 +35,12 @@ describe('drawer header subtitle', () => {
 		expect(subtitle).toMatch(/\{#if showDir\}\s*<span class="cwd">/);
 	});
 
-	it('reads as one muted line on a narrow header: machine · branch · folder leaf', () => {
+	it('reads as one muted line on a narrow header: machine · room · branch · folder leaf', () => {
 		expect(subtitle).toMatch(/\{#if collapsed\}\s*<span class="subtext"/);
-		expect(sub).toContain("[machine, branch, showDir ? session.working_dir.split('/').filter(Boolean).pop() : null].filter(Boolean).join(' · ')");
+		const parts = sub.slice(sub.indexOf('const subLine'), sub.indexOf(".join(' · ')"));
+		const at = ['machine,', 'session.room_name ?', 'branch,', 'showDir ?'].map((part) => parts.indexOf(part));
+		expect(at).not.toContain(-1);
+		expect(at).toEqual([...at].sort((a, b) => a - b));
 		expect(hostMarkup).toContain('showMachine={!collapsed}');
 	});
 

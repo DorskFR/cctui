@@ -9,6 +9,7 @@
 	let {
 		session,
 		compact,
+		collapsed,
 		renaming,
 		name = $bindable(),
 		onsubmit,
@@ -16,6 +17,8 @@
 	}: {
 		session: SessionListItem;
 		compact: boolean;
+		/** No room for the room beside the name; the subtitle carries it. */
+		collapsed: boolean;
 		renaming: boolean;
 		name: string;
 		onsubmit: () => void;
@@ -31,7 +34,7 @@
 			<Text weight="semibold" size="md" truncate>{headerTitleOf(session)}</Text>
 			<span class="pen"><Icon name="edit" size={14} /></span>
 		</button>
-		<RoomBadge name={session.room_name} />
+		{#if !collapsed}<RoomBadge name={session.room_name} />{/if}
 		{#if !compact}
 			<CctuiverseLinkChips target={{ session: session.id }} />
 		{/if}
@@ -64,6 +67,11 @@
 		flex: none;
 		color: var(--text-muted);
 		opacity: 0;
+	}
+	@media (hover: none) {
+		.pen {
+			display: none;
+		}
 	}
 	.tname:hover .pen,
 	.tname:focus-visible .pen {
