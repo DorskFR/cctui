@@ -159,7 +159,7 @@
 				>
 					<span class="glyph" aria-hidden="true">{current === room.id ? '✓' : '◎'}</span>
 					<span class="rowname">{room.name}</span>
-					<Badge size="xs">{m.rooms_members_count({ count: room.members.length })}</Badge>
+					<Badge size="xs">{m.rooms_members_of({ count: room.members.length, max: room.max_members })}</Badge>
 					{#if remoteMembers(room).length > 0}
 						<Badge size="xs" title={m.cctuiverse_external_title()}>
 							{m.cctuiverse_external_count({ count: remoteMembers(room).length })}

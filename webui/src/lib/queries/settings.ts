@@ -6,6 +6,7 @@ import { path } from "@bindings/routes";
 import type { PrivacyScanJob } from "@bindings/PrivacyScanJob";
 import type { RescrubRequest } from "@bindings/RescrubRequest";
 import type { EventRetentionInfo } from "@bindings/EventRetentionInfo";
+import type { RoomLimitInfo } from "@bindings/RoomLimitInfo";
 
 /** Start a scan and hand back its job. A real (non-dry-run) pass rewrote rows
  *  the open conversation is already rendering, so its cache has to go once the
@@ -34,3 +35,9 @@ export const eventRetention = () =>
 /** `null` restores the default; `0` keeps events forever. */
 export const setEventRetention = (days: number | null) =>
   api.put<EventRetentionInfo>(path("put_admin_instance_event_retention"), { days });
+
+export const roomLimit = () => api.get<RoomLimitInfo>(path("get_admin_instance_room_limit"));
+
+/** `null` restores the default. */
+export const setRoomLimit = (max_members: number | null) =>
+  api.put<RoomLimitInfo>(path("put_admin_instance_room_limit"), { max_members });

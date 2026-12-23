@@ -204,6 +204,8 @@ pub async fn remember_intent(pool: &PgPool, spawn_key: &str, req: &SpawnRequest)
 /// Looked up by its own id and by the spawn key the adapter echoed, so
 /// both pre-minted (claude-code) and self-minted (codex) ids resolve. The
 /// parent must exist and share the session's owner, else the link is skipped.
+/// The follow-up joins its parent's room, whatever the member limit: it takes
+/// over the place its parent leaves.
 pub async fn claim_intent(pool: &PgPool, session_id: &str, spawn_key: Option<&str>) {
     crate::followup_op::claim(pool, session_id, spawn_key).await;
     let key = spawn_key.unwrap_or(session_id);
@@ -226,6 +228,9 @@ pub async fn claim_intent(pool: &PgPool, session_id: &str, spawn_key: Option<&st
     let linked = sqlx::query_scalar::<_, Option<String>>(
         "UPDATE sessions SET \
              parent_id = COALESCE(parent_id, (SELECT p.id FROM sessions p \
+                 WHERE p.id = $2 AND p.user_id IS NOT DISTINCT FROM sessions.user_id)), \
+             room_id = COALESCE(room_id, (SELECT p.room_id FROM sessions p \
+                 JOIN rooms r ON r.id = p.room_id AND r.archived_at IS NULL \
                  WHERE p.id = $2 AND p.user_id IS NOT DISTINCT FROM sessions.user_id)), \
              metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('relation', $3::text) \
          WHERE id = $1 RETURNING parent_id",

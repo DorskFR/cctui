@@ -22,8 +22,6 @@ use cctui_server_kernel::error::AppError;
 
 /// Rooms a user may hold at once. A room is cheap, but the fan-out is not.
 const MAX_ROOMS: i64 = 50;
-/// Members per room. Every post costs one turn per member.
-const MAX_MEMBERS: usize = 16;
 const TIMELINE_PAGE: i64 = 200;
 
 fn not_found() -> AppError {
@@ -266,11 +264,15 @@ pub async fn set_session_room<S: ExtrasContext>(
     if room.archived {
         return Err(AppError::new(StatusCode::CONFLICT, "this room is archived"));
     }
-    if room.members.len() >= MAX_MEMBERS && !room.members.iter().any(|m| m.session_id == session_id)
-    {
+    let max = room.max_members;
+    if room.members.len() >= max && !room.members.iter().any(|m| m.session_id == session_id) {
         return Err(AppError::new(
             StatusCode::CONFLICT,
-            format!("this room already holds {MAX_MEMBERS} sessions"),
+            format!(
+                "this room is full: {} of {max} places are taken. Archive a session in it, take \
+                 one out, or raise \"Sessions per room\" in the server settings.",
+                room.members.len()
+            ),
         ));
     }
     rooms::set_room(&state, &room, ctx.user_id, &session_id).await?;

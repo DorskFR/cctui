@@ -21,6 +21,7 @@ vi.mock('#lib/harnesses.svelte.ts', () => ({ harnessTable: () => [] }));
 import { m } from '#lib/paraglide/messages.js';
 import {
 	asEventRetentionInfo,
+	asRoomLimitInfo,
 	asHarnessAutoupdateInfo,
 	asSpawnDefaultsInfo,
 	asSpeechSettingsInfo,
@@ -59,7 +60,8 @@ const REAL = {
 		body_limit_bytes: 3,
 		body_limit_env: 'X'
 	},
-	retention: { days: 90, default_days: 90, source: 'default' }
+	retention: { days: 90, default_days: 90, source: 'default' },
+	rooms: { max_members: 32, default_max_members: 32, ceiling: 100, source: 'default' }
 };
 const JUNK: unknown[] = [[], {}, null, '<html>'];
 
@@ -71,6 +73,7 @@ describe('admin response shape checks', () => {
 		expect(asHarnessAutoupdateInfo(REAL.harness)).toBe(REAL.harness);
 		expect(asUploadCapsInfo(REAL.uploads)).toBe(REAL.uploads);
 		expect(asEventRetentionInfo(REAL.retention)).toBe(REAL.retention);
+		expect(asRoomLimitInfo(REAL.rooms)).toBe(REAL.rooms);
 	});
 
 	it.each(JUNK)('reject %j', (body) => {
@@ -80,6 +83,7 @@ describe('admin response shape checks', () => {
 		expect(asHarnessAutoupdateInfo(body)).toBeNull();
 		expect(asUploadCapsInfo(body)).toBeNull();
 		expect(asEventRetentionInfo(body)).toBeNull();
+		expect(asRoomLimitInfo(body)).toBeNull();
 	});
 
 	it('reject a body missing a field its panel reads', () => {

@@ -313,6 +313,8 @@ export type * from './ReviewUpsert';
 export type * from './ReviewVerdict';
 export type * from './RevokeKeysRequest';
 export type * from './RevokeKeysResponse';
+export type * from './RoomLimitInfo';
+export type * from './RoomLimitRequest';
 export type * from './RotateResponse';
 export type * from './ScanCategory';
 export type * from './ScanSample';

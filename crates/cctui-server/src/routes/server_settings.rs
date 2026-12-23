@@ -8,10 +8,12 @@ use axum::response::IntoResponse;
 use axum::{Extension, Json};
 
 pub use cctui_proto::api::settings::{
-    EventRetentionInfo, EventRetentionRequest, SettingSource, SpawnDefaults, SpawnDefaultsInfo,
-    SpeechCatalog, SpeechConfig, SpeechSettingsInfo, SpeechSettingsRequest, UploadCapsInfo,
-    UploadCapsRequest, UpstreamHostsInfo, UpstreamHostsRequest,
+    EventRetentionInfo, EventRetentionRequest, RoomLimitInfo, RoomLimitRequest, SettingSource,
+    SpawnDefaults, SpawnDefaultsInfo, SpeechCatalog, SpeechConfig, SpeechSettingsInfo,
+    SpeechSettingsRequest, UploadCapsInfo, UploadCapsRequest, UpstreamHostsInfo,
+    UpstreamHostsRequest,
 };
+use cctui_server_extras::rooms;
 use cctui_server_kernel::events::{DEFAULT_RETENTION_DAYS, RETENTION_KEY};
 
 use crate::state::AppState;
@@ -342,6 +344,50 @@ pub async fn update_event_retention(
     let value = req.days.map(validate_event_retention).transpose()?.map(serde_json::Value::from);
     store(&state.pool, RETENTION_KEY, value).await?;
     Ok(Json(read_event_retention(&state.pool).await?))
+}
+
+fn room_limit_info(saved: Option<&serde_json::Value>) -> RoomLimitInfo {
+    let parsed = saved.and_then(rooms::parse_member_limit);
+    RoomLimitInfo {
+        max_members: parsed.unwrap_or(rooms::DEFAULT_MEMBER_LIMIT),
+        default_max_members: rooms::DEFAULT_MEMBER_LIMIT,
+        ceiling: rooms::MEMBER_LIMIT_CEILING,
+        source: if parsed.is_some() { SettingSource::Settings } else { SettingSource::Default },
+    }
+}
+
+async fn read_room_limit(pool: &sqlx::PgPool) -> Result<RoomLimitInfo, sqlx::Error> {
+    let saved: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT value FROM instance_settings WHERE key = $1")
+            .bind(rooms::MEMBER_LIMIT_KEY)
+            .fetch_optional(pool)
+            .await?;
+    Ok(room_limit_info(saved.as_ref()))
+}
+
+pub async fn get_room_limit(
+    State(state): State<AppState>,
+    Extension(ctx): Extension<AuthContext>,
+) -> Result<Json<RoomLimitInfo>, AppError> {
+    admin(&ctx)?;
+    Ok(Json(read_room_limit(&state.pool).await?))
+}
+
+pub async fn update_room_limit(
+    State(state): State<AppState>,
+    Extension(ctx): Extension<AuthContext>,
+    Json(req): Json<RoomLimitRequest>,
+) -> Result<Json<RoomLimitInfo>, AppError> {
+    admin(&ctx)?;
+    let value = req.max_members.map(serde_json::Value::from);
+    if value.as_ref().is_some_and(|v| rooms::parse_member_limit(v).is_none()) {
+        return Err(AppError::new(
+            StatusCode::BAD_REQUEST,
+            format!("max_members must be between 2 and {}", rooms::MEMBER_LIMIT_CEILING),
+        ));
+    }
+    store(&state.pool, rooms::MEMBER_LIMIT_KEY, value).await?;
+    Ok(Json(read_room_limit(&state.pool).await?))
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

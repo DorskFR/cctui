@@ -20,7 +20,7 @@ function member(id: string, state: RoomMember['state'] = 'live'): RoomMember {
 }
 
 function room(id: string, name: string, archived = false): Room {
-	return { id, name, archived, members: [member('a')] };
+	return { id, name, archived, max_members: 32, members: [member('a')] };
 }
 
 describe('pickable', () => {
@@ -64,6 +64,7 @@ describe('archivableMembers', () => {
 		id: 'r-1',
 		name: 'wave 23',
 		archived: false,
+		max_members: 32,
 		members
 	});
 
@@ -80,7 +81,7 @@ describe('archivableMembers', () => {
 
 describe('remote members', () => {
 	const remote: RoomMember = { ...member('remote:1'), adapter: null, remote: true };
-	const r: Room = { id: 'r', name: 'x', archived: false, members: [member('a'), remote] };
+	const r: Room = { id: 'r', name: 'x', archived: false, max_members: 32, members: [member('a'), remote] };
 
 	it('are listed apart', () => {
 		expect(remoteMembers(r).map((x) => x.session_id)).toEqual(['remote:1']);
