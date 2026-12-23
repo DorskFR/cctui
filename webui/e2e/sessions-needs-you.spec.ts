@@ -56,6 +56,9 @@ for (const [name, size] of [
 			await expect(toggle).toContainText('2');
 			const item = (text: string) => page.getByText(text).filter({ visible: true }).first();
 			await expect(item('Plug in the blue key')).not.toBeInViewport();
+			const text = (await page.getByText('Waiting for you').last().boundingBox())!;
+			const edge = (await page.locator('[data-journey="activity"]').boundingBox())!;
+			expect(text.x - edge.x, 'the text starts at the left').toBeLessThan(40);
 			// The whole line is the button, not only its right end.
 			const line = (await page.locator('[data-journey="activity"]').boundingBox())!;
 			await page.mouse.click(line.x + 40, line.y + line.height / 2);

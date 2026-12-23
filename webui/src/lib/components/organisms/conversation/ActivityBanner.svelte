@@ -215,6 +215,7 @@
 	/* `flex: none` + the per-span truncation below is what keeps a long command
 	   or activeForm from growing the banner and pushing the composer. */
 	.activity {
+		container-type: inline-size;
 		flex: none;
 		display: flex;
 		flex-direction: column;
@@ -246,8 +247,9 @@
 		border-top: 1px solid var(--border-subtle, var(--border));
 		background: var(--bg-elevated);
 	}
+	/* The kit button centres its label; this one is as wide as the line. */
 	.row.openable {
-		flex: 1;
+		width: 100cqi;
 		align-items: center;
 	}
 	.opener {
