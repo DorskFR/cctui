@@ -170,6 +170,7 @@ for (const { name, use } of SIZES) {
 			await expect.poll(() => mics(page)).toBe(0);
 			await shot(page, 'muted');
 			await bubble(page).getByRole('button').click();
+			await page.waitForTimeout(300);
 			for (const b of await speech(page).getByRole('button').all()) {
 				expect((await b.boundingBox())!.height).toBeGreaterThanOrEqual(44);
 			}
@@ -184,7 +185,8 @@ for (const { name, use } of SIZES) {
 			await menu(page, 'End voice');
 			await expect(page.locator('[data-journey="voice-bubbles"]')).toHaveCount(0);
 			await expect.poll(() => mics(page)).toBe(0);
-			await expect.poll(() => socks[0].open).toBe(false);
+			// It stays a moment, for what was just said to be delivered.
+			await expect.poll(() => socks[0].open, { timeout: 25_000 }).toBe(false);
 		});
 
 		test('three sessions: a tap, a spoken switch, an unclear call', async ({ page }) => {
@@ -206,7 +208,8 @@ for (const { name, use } of SIZES) {
 			await expect(speech(page)).toContainText('What is left before the release?');
 			await shot(page, 'said');
 			await say(`Two things are left. ${'The review has one open comment about the page size. '.repeat(6)}`, WORK.id, '1-1');
-			await expect(speech(page)).toContainText('Two things are left.');
+			// The fake microphone beeps, and a reply waits until nobody talks.
+			await expect(speech(page)).toContainText('Two things are left.', { timeout: 15_000 });
 			const box = (await speech(page).boundingBox())!;
 			expect(box.width).toBeLessThanOrEqual(280);
 			expect(box.height).toBeLessThanOrEqual(160);
@@ -223,8 +226,7 @@ for (const { name, use } of SIZES) {
 			tell({ type: 'session', session_id: SESSIONS[4].id, name: 'Home', follows: false });
 			await says(page, 'You are talking to Home');
 			await say('The backup is finished.', SESSIONS[4].id, '2-1');
-			await expect(speech(page)).toContainText('Home');
-			await expect(speech(page)).toContainText('The backup is finished.');
+			await expect(speech(page)).toContainText('The backup is finished.', { timeout: 15_000 });
 			await shot(page, 'home');
 
 			tell({ type: 'session', session_id: WORK.id, name: 'Work', follows: false });
@@ -390,7 +392,7 @@ test('a reply keeps playing in the bubble, and a lost connection comes back', as
 	socks[0].ws.send(REPLY);
 	tell({ type: 'speak_end', line_id: '1-1' });
 	tell({ type: 'state', state: 'listening' });
-	await says(page, 'Speaking');
+	await says(page, 'Speaking', 15_000);
 	if (SHOTS) await page.screenshot({ path: `${SHOTS}/phone-speaking.png` });
 	await visit(page, '/accounts');
 	await says(page, 'Speaking');

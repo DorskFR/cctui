@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { stubDrawer, waitForDrawerOpen } from './drawer.fixture';
+import { stubDrawer, nameForVoice, waitForDrawerOpen } from './drawer.fixture';
 import { watch } from './tiles.fixture';
 
 const SHOTS = process.env.VOICE_SHOTS_DIR;
@@ -125,6 +125,7 @@ for (const width of [390, 1280]) {
 			await expect(send).toBeDisabled();
 
 			await pick('Voice');
+			await nameForVoice(page, 'Work');
 			const bar = composer.locator('[data-journey="voice-live"]');
 			await expect(bar).toBeVisible();
 			await expect(composer).toBeVisible();

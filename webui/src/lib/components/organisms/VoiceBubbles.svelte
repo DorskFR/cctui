@@ -132,7 +132,7 @@
 		return s ? sessionLabel(s) : c.name;
 	};
 	function label(c: VoiceCall) {
-		const parts = [m.voice_bubble_name({ name: c.name, session: title(c) })];
+		const parts: string[] = [m.voice_bubble_name({ name: c.name, session: title(c) })];
 		if (c.id === current) parts.push(m.voice_bubble_talking({ name: c.name }), liveLabel(voice));
 		else if (talk.waiting.includes(c.id)) parts.push(m.voice_bubble_new({ name: c.name }));
 		return parts.join('. ');
@@ -158,9 +158,10 @@
 	function outside(e: Event) {
 		if (menu && !box.contains(e.target as Node)) menu = null;
 	}
+	/** The menu says whose it is, so it goes last. */
 	function act(fn: () => void) {
-		menu = null;
 		fn();
+		menu = null;
 	}
 </script>
 

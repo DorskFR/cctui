@@ -50,6 +50,7 @@ export function followLiveSession(list: () => SessionListItem[] | undefined) {
 			if (!gone || (await movesOn(id))) return;
 			toasts.info(m.voice_live_session_closed({ session: liveSession.sessionName }));
 			liveSession.end();
+			liveSession.leave(id);
 		});
 	});
 }

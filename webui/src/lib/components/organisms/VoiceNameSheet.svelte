@@ -54,10 +54,12 @@
 	function start(e?: SubmitEvent) {
 		e?.preventDefault();
 		if (full || blocks(issue)) return;
-		const call = { id, name: name.trim(), color, ...(voice ? { voice } : {}) };
+		// Closing takes the props away.
+		const [to, called] = [id, title];
+		const call = { id: to, name: name.trim(), color, ...(voice ? { voice } : {}) };
 		settings.setVoice({ sessions: [...settings.voice.sessions, call] });
 		close();
-		session.start(id, title);
+		session.start(to, called);
 	}
 	const hear = () =>
 		void speakText(`voice-name:${voice}`, name.trim() || title, {
