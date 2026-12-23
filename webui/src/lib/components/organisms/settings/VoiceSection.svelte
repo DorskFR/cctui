@@ -9,7 +9,7 @@
 		type VoiceLanguage,
 		type VoiceSpokenStyle
 	} from '#lib/settings.svelte.ts';
-	import { type AudioDevice, canPickSpeaker, listDevices } from '#lib/voice/devices.ts';
+	import { type AudioDevice, canPickSpeaker, listDevices, micBindsSpeaker } from '#lib/voice/devices.ts';
 	import { m } from '#lib/paraglide/messages.js';
 	import { endpoints, useVoiceConfig } from '#lib/queries/index.ts';
 	import { voiceCaps } from '#lib/voice/capabilities.ts';
@@ -135,6 +135,19 @@
 						{#each speakers as d (d.id)}
 							<option value={d.id}>{d.label}</option>
 						{/each}
+					</Select>
+				</SettingRow>
+			{/if}
+			{#if caps.live && micBindsSpeaker()}
+				<SettingRow label={m.settings_voice_speaker_label()} help={m.settings_voice_phone_speaker_help()}>
+					<Select
+						value={settings.voice.phoneHeadphones ? 'media' : ''}
+						style="width:100%"
+						aria-label={m.settings_voice_speaker_label()}
+						onchange={(e: Event) => settings.setVoice({ phoneHeadphones: pick(e) === 'media' })}
+					>
+						<option value="">{m.settings_voice_phone_speaker_auto()}</option>
+						<option value="media">{m.settings_voice_phone_speaker_media()}</option>
 					</Select>
 				</SettingRow>
 			{/if}

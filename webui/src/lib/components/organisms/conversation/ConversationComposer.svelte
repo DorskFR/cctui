@@ -22,7 +22,6 @@
 		Button,
 		IconButton,
 		InputGroup,
-		Text,
 		formatTimestamp,
 		type MenuItem
 	} from '@dorsk/tsumikit';
@@ -74,7 +73,6 @@
 		compact = false,
 		voiceEnabled = false,
 		live,
-		liveLanded = false,
 		onvoicelive,
 		carriesDraft = () => false
 	}: {
@@ -99,8 +97,6 @@
 		/** The instance transcribes speech: show dictation. */
 		voiceEnabled?: boolean;
 		live?: LiveVoice;
-		/** The live transcript already shows as a message in the conversation. */
-		liveLanded?: boolean;
 		/** Voice mode is available: toggles it. */
 		onvoicelive?: (keep?: boolean) => void;
 		/** Moving from one session to the other keeps the typed draft, unless
@@ -582,9 +578,6 @@
 			<RedactedChips text={input} bind:revealed />
 			<SpeechCapsHint />
 		{/if}
-		{#if live && voiceLive && live.transcript && !liveLanded}
-			<div class="live-transcript"><Text size="sm" tone="muted" truncate>{live.transcript}</Text></div>
-		{/if}
 		{#snippet leadingTools()}
 			<span class="tools" bind:offsetWidth={leadW}>
 				{#if supportsAttachments}
@@ -754,9 +747,5 @@
 	.trail {
 		display: flex;
 		align-items: stretch;
-	}
-	.live-transcript {
-		min-width: 0;
-		padding-inline: var(--sp-1);
 	}
 </style>

@@ -1,6 +1,6 @@
 <script lang="ts">
-	// What a voice bubble says, beside it: at most five lines: the newest of what is
-	// read aloud, the first of what the user said.
+	// What a voice bubble says, beside it, in five lines at most: the newest of what is
+	// read aloud, or what the user is asked.
 	import { Button } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
 	import type { VoiceCall } from '#lib/settings.svelte.ts';
@@ -27,16 +27,15 @@
 	let text = $state<HTMLElement>();
 	let long = $state(false);
 	$effect(() => {
+		if (!text || speech.kind === 'hold') return;
 		void speech.text;
-		if (!text) return;
 		text.scrollTop = speech.kind === 'speaks' ? text.scrollHeight : 0;
 		long = text.scrollHeight > text.clientHeight + 4;
 	});
 
 	const head = $derived.by(() => {
 		if (speech.kind === 'speaks') return name;
-		if (speech.kind === 'hold') return m.voice_bubble_to({ name });
-		return m.voice_bubble_said();
+		return speech.kind === 'hold' ? m.voice_bubble_to({ name }) : null;
 	});
 	const options = $derived(
 		speech.kind === 'ask' ? calls.filter((c) => speech.sessions.includes(c.id)) : []
@@ -44,9 +43,11 @@
 	const closes = $derived(options.length === 1 && options[0].id === current);
 </script>
 
-<span class="head">{head}</span>
-<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-<div class="text" class:long bind:this={text} tabindex={long ? 0 : undefined} data-kind={speech.kind}>{speech.text}</div>
+{#if head}<span class="head">{head}</span>{/if}
+{#if speech.kind !== 'hold'}
+	<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+	<div class="text" class:long bind:this={text} tabindex={long ? 0 : undefined} data-kind={speech.kind}>{speech.text}</div>
+{/if}
 {#if speech.kind === 'hold'}
 	<div class="act">
 		<span class="note">{m.voice_bubble_hold()}</span>

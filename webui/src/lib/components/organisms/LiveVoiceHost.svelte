@@ -4,6 +4,7 @@
 	import { untrack } from 'svelte';
 	import { auth } from '#lib/auth.svelte.ts';
 	import { locale } from '#lib/locale.svelte.ts';
+	import { isOnScreen } from '#lib/onScreen.svelte.ts';
 	import { useVoiceConfig } from '#lib/queries/index.ts';
 	import { settings } from '#lib/settings.svelte.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
@@ -12,6 +13,7 @@
 		import LiveVoiceModalMute from './LiveVoiceModalMute.svelte';
 	import VoiceBubbles from './VoiceBubbles.svelte';
 	import VoiceNameSheet from './VoiceNameSheet.svelte';
+	import VoiceSubtitles from './VoiceSubtitles.svelte';
 
 	let { signedIn }: { signedIn: boolean } = $props();
 
@@ -63,6 +65,12 @@
 		};
 	});
 
+	const words = $derived(liveSession.talk.words);
+	const addressee = $derived(
+		words && !isOnScreen(words.session)
+			? settings.voice.sessions.find((s) => s.id === words.session)?.name
+			: undefined
+	);
 	const live = $derived(!!config.data && voiceCaps(config.data).live);
 </script>
 
@@ -70,6 +78,9 @@
 	{#key locale.current}
 		<LiveVoiceModalMute {voice} />
 	{/key}
+{/if}
+{#if live && words}
+	<VoiceSubtitles {words} to={addressee} />
 {/if}
 {#if live && liveSession.naming}
 	{#key locale.current}

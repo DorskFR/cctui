@@ -90,10 +90,11 @@ export function oneAtATime(mic: Mic): VadHandle {
 export const createVad = async (
 	cb: VadCallbacks,
 	opts: VadOptions,
-	micId?: string
+	micId?: string,
+	echoCancellation = true
 ): Promise<VadHandle> => {
 	const { MicVAD } = await import('@ricky0123/vad-web');
-	const open = () => navigator.mediaDevices.getUserMedia({ audio: micConstraints(micId, opts.whisper) });
+	const open = () => navigator.mediaDevices.getUserMedia({ audio: micConstraints(micId, opts.whisper, echoCancellation) });
 	const vad = await MicVAD.new({
 		getStream: open,
 		resumeStream: open,

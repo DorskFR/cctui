@@ -7,6 +7,7 @@
 	import { m } from '#lib/paraglide/messages.js';
 	import { sessionHref } from '#lib/sessionFailureToast.ts';
 	import { sessionLabel } from '#lib/sessionLabel.ts';
+	import { isOnScreen } from '#lib/onScreen.svelte.ts';
 	import { settings, VOICE_COLORS, type VoiceCall } from '#lib/settings.svelte.ts';
 	import { apart, dropped, freshPlace, LARGE_PX, type Place, position, SMALL_PX } from '#lib/voice/bubblePlace.ts';
 	import type { LiveSession } from '#lib/voice/liveSession.svelte.ts';
@@ -154,9 +155,13 @@
 	);
 	const speaking = (id: string) => talk.session === id && talk.speech?.kind === 'speaks';
 
+	/** What is read aloud is in the conversation already where that is on screen. */
+	const speech = $derived(
+		talk.speech?.kind === 'speaks' && talk.session && isOnScreen(talk.session) ? null : talk.speech
+	);
 	/** The one whose words or menu show; only one at a time. */
 	const beside = $derived(calls.find((c) => c.id === (menu ?? (drag ? drag.id : talk.session))));
-	const shown = $derived(!!beside && (menu === beside.id || (talk.session === beside.id && !!talk.speech)));
+	const shown = $derived(!!beside && (menu === beside.id || (talk.session === beside.id && !!speech)));
 	const spot = $derived.by(() => {
 		if (!beside) return '';
 		const p = at(beside.id);
@@ -278,7 +283,6 @@
 			{#if beside?.id === c.id && shown}
 				<div
 					class="speech"
-					class:said={!menu && talk.speech?.kind === 'said'}
 					style="--call:{VOICE_COLORS[beside.color]};{spot}"
 					role={menu ? 'group' : 'status'}
 					aria-live={menu ? undefined : 'off'}
@@ -298,9 +302,9 @@
 						<Button variant="ghost" block tone="danger" style={ITEM} onclick={() => act(() => session.leave(beside.id))}>
 							<Icon name="x" size={18} />{m.voice_bubble_end()}
 						</Button>
-					{:else if talk.speech}
+					{:else if speech}
 						<VoiceSpeech
-							speech={talk.speech}
+							{speech}
 							name={beside.name}
 							{calls}
 							{current}
@@ -447,9 +451,6 @@
 		pointer-events: auto;
 		transform-origin: var(--from) 40%;
 		animation: pop 0.2s ease-out;
-	}
-	.speech.said {
-		border-color: var(--border-strong);
 	}
 	@keyframes pop {
 		from {

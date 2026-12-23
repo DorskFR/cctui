@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { listDevices, micConstraints, routeToSpeaker } from './devices';
+import { listDevices, micBindsSpeaker, micConstraints, routeToSpeaker } from './devices';
 
 const device = (kind: MediaDeviceKind, deviceId: string, label = '') =>
 	({ kind, deviceId, label, groupId: '' }) as MediaDeviceInfo;
@@ -14,6 +14,18 @@ describe('audio devices', () => {
 		const normal = micConstraints('bt');
 		expect(normal).toMatchObject({ noiseSuppression: true });
 		expect(micConstraints('bt', true)).toEqual({ ...normal, noiseSuppression: false });
+	});
+
+	it('leaves only echo cancellation out for headphones on a phone', () => {
+		expect(micConstraints('usb', false, false)).toEqual({ ...micConstraints('usb'), echoCancellation: false });
+	});
+
+	it('knows the phones that play on the microphone\'s device', () => {
+		vi.stubGlobal('navigator', { userAgent: 'Mozilla/5.0 (Linux; Android 17; wv) Chrome/146' });
+		expect(micBindsSpeaker()).toBe(true);
+		vi.stubGlobal('navigator', { userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X) Chrome/146' });
+		expect(micBindsSpeaker()).toBe(false);
+		vi.unstubAllGlobals();
 	});
 
 	it('lists one kind, skips the default alias and numbers unnamed devices', async () => {

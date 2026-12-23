@@ -5,7 +5,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 const query = vi.hoisted(() => ({ data: undefined as Record<string, unknown> | undefined }));
 const voiceVoices = vi.hoisted(() => vi.fn(async () => ({ voices: ['af_heart'] })));
 vi.mock('#lib/queries/index.ts', () => ({ useVoiceConfig: () => query, endpoints: { voiceVoices } }));
-vi.mock('#lib/voice/devices.ts', () => ({ canPickSpeaker: () => true, listDevices: async () => [] }));
+const phone = vi.hoisted(() => ({ is: false }));
+vi.mock('#lib/voice/devices.ts', () => ({
+	canPickSpeaker: () => !phone.is,
+	micBindsSpeaker: () => phone.is,
+	listDevices: async () => []
+}));
 
 import VoiceSection from './VoiceSection.svelte';
 import { settings } from '#lib/settings.svelte.ts';
@@ -58,6 +63,19 @@ describe('VoiceSection follows the speech capabilities', () => {
 		for (const row of LIVE_ROWS) expect(text, row).not.toContain(row);
 		for (const row of STT_ROWS) expect(text, row).toContain(row);
 		expect(voiceVoices).not.toHaveBeenCalled();
+	});
+
+	it('offers a phone its headphones instead of a list of speakers', () => {
+		phone.is = true;
+		render(true, true);
+		const select = document.querySelector<HTMLSelectElement>('select[aria-label="Speaker"]')!;
+		expect([...select.options].map((o) => o.value)).toEqual(['', 'media']);
+		select.value = 'media';
+		select.dispatchEvent(new Event('change', { bubbles: true }));
+		expect(settings.voice).toMatchObject({ phoneHeadphones: true });
+		expect(settings.voice.speakerId).toBeUndefined();
+		settings.setVoice({ phoneHeadphones: false });
+		phone.is = false;
 	});
 
 	it('marks a saved voice the model lacks and names the voice used instead', async () => {
