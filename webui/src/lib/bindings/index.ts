@@ -138,6 +138,7 @@ export type * from './EventRetentionRequest';
 export type * from './FailedDispatch';
 export type * from './FailedDispatchReason';
 export type * from './Feature';
+export type * from './FollowupHold';
 export type * from './FollowupReason';
 export type * from './FollowupRequest';
 export type * from './FollowupResponse';

@@ -192,6 +192,40 @@ async fn approvals(pool: &PgPool, user: Uuid) -> sqlx::Result<Vec<WaitingItem>> 
         .collect())
 }
 
+type OrphanRow = (Uuid, String, Option<String>, String, String, DateTime<Utc>);
+
+/// What children asked their parent for before it was gone. There is no open
+/// notice of it, so nothing to approve here: the row opens the session.
+async fn orphans(pool: &PgPool, user: Uuid) -> sqlx::Result<Vec<WaitingItem>> {
+    let rows: Vec<OrphanRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT o.id, o.headline, o.body, s.id, {LABEL}, o.created_at \
+         FROM sessions s LEFT JOIN machines m ON m.id = s.machine_uuid \
+         CROSS JOIN LATERAL (SELECT * FROM session_outcomes l WHERE l.session_id = s.id \
+                              ORDER BY l.created_at DESC LIMIT 1) o \
+         WHERE {MINE} AND s.parent_id IS NOT NULL AND NOT {ANSWERS_TO_PARENT} \
+           AND s.agent_state = 'blocked' AND o.status = 'needs_input' \
+           AND NOT EXISTS (SELECT 1 FROM notifications n \
+                            WHERE n.session_id = s.id AND n.kind = 'approval' \
+                              AND n.subject_id = o.id::text \
+                              AND n.state IN ('pending', 'delivered', 'read', 'acted')) \
+         ORDER BY o.created_at LIMIT {PER_KIND}"
+    )))
+    .bind(user)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, title, detail, session, label, at)| WaitingItem {
+            session_id: Some(session),
+            session_label: Some(label),
+            detail: clip(&detail.unwrap_or_default()).0,
+            cut: true,
+            blocking: true,
+            ..item(WaitingKind::Approval, id.to_string(), title, at)
+        })
+        .collect())
+}
+
 async fn proposals(pool: &PgPool, user: Uuid) -> sqlx::Result<Vec<WaitingItem>> {
     let rows: Vec<(Uuid, String, String, DateTime<Utc>)> =
         sqlx::query_as(sqlx::AssertSqlSafe(format!(
@@ -252,6 +286,7 @@ pub async fn list<S: SessionsContext>(
     let mut items = prompts(pool, user).await?;
     items.extend(user_actions(pool, user).await?);
     items.extend(approvals(pool, user).await?);
+    items.extend(orphans(pool, user).await?);
     if on.contains(Feature::Context) {
         items.extend(proposals(pool, user).await?);
     }

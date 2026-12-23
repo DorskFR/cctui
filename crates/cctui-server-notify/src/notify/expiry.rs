@@ -4,18 +4,13 @@ use uuid::Uuid;
 
 use super::store::{Edge, NotificationRecord, awaits_decision, close_in, live_approval};
 use cctui_server_kernel::sessions_types::{Source, session_lane_key};
+use cctui_server_kernel::store::sessions::ANSWERS_TO_PARENT;
 
 pub const DECISION_EVENT: &str = "notification.decision";
 pub const SUBJECT_GONE: &str = "subject_gone";
 const SWEEP_LIMIT: i64 = 100;
 
-const STALE_APPROVALS_SQL: &str = concat!(
-    "SELECT n.id FROM notifications n \
-     WHERE n.kind = 'approval' AND n.state IN ('pending', 'delivered', 'read') \
-       AND ($2::uuid IS NULL OR n.user_id = $2) AND NOT ",
-    live_approval!(),
-    " ORDER BY n.created_at LIMIT $1"
-);
+const LIVE_APPROVAL: &str = live_approval!();
 
 pub async fn sweep(pool: &PgPool) {
     match expire_due(pool, None).await {
@@ -30,18 +25,26 @@ pub async fn sweep(pool: &PgPool) {
     }
 }
 
-/// Approvals whose session ended, was archived or declared past them wait on nothing.
+/// Approvals whose session ended, was archived or declared past them wait on
+/// nothing, and what a child waits for is its living parent's to give.
 #[tracing::instrument(
     target = "otel",
     skip_all,
     fields(code.function.name = "close_stale_approvals"),
 )]
 pub async fn close_stale_approvals(pool: &PgPool, user: Option<Uuid>) -> sqlx::Result<usize> {
-    let stale: Vec<Uuid> = sqlx::query_scalar(STALE_APPROVALS_SQL)
-        .bind(SWEEP_LIMIT)
-        .bind(user)
-        .fetch_all(pool)
-        .await?;
+    let stale: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT n.id FROM notifications n \
+         WHERE n.kind = 'approval' AND n.state IN ('pending', 'delivered', 'read') \
+           AND ($2::uuid IS NULL OR n.user_id = $2) \
+           AND (NOT {LIVE_APPROVAL} OR EXISTS (SELECT 1 FROM sessions s \
+                 WHERE s.id = n.session_id AND {ANSWERS_TO_PARENT})) \
+         ORDER BY n.created_at LIMIT $1"
+    )))
+    .bind(SWEEP_LIMIT)
+    .bind(user)
+    .fetch_all(pool)
+    .await?;
     let mut closed = 0;
     for id in stale {
         match close(pool, id, Edge::Resolve { reason: SUBJECT_GONE }).await {
@@ -323,6 +326,26 @@ mod tests {
             .fetch_one(pool)
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_old_notice_of_a_child_that_asks_its_parent_is_closed() {
+        let Some(pool) = db("notify_child_approvals").await else { return };
+        let (u, parent) = seed_session(&pool, "child-parent").await;
+        let (_, child) = seed_session(&pool, "child-asks").await;
+        sqlx::query("UPDATE sessions SET parent_id = $2 WHERE id = $1")
+            .bind(&child)
+            .bind(&parent)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        for sid in [&parent, &child] {
+            ids.push(notice(&pool, u, sid, "approval", "read", approve_reject(), 3600).await);
+        }
+        assert_eq!(close_stale_approvals(&pool, Some(u)).await.unwrap(), 1);
+        assert_eq!(resolved_reason(&pool, ids[0]).await, ("read".into(), None));
+        assert_eq!(resolved_reason(&pool, ids[1]).await.0, "resolved");
     }
 
     #[tokio::test]

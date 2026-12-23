@@ -79,8 +79,48 @@ pub async fn adopt_orphans<S: SessionsContext>(state: &S, followup: &str) {
     }
 }
 
-/// Archives `from` once `to` has taken over its running children. `None` when it
-/// stays open for a subagent; it is then archived on its own when that is done.
+/// The pin and everything still open for the user go over to the follow-up.
+async fn pass_on(pool: &sqlx::PgPool, from: &str, to: &str) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let was_pinned = sqlx::query(
+        "UPDATE sessions SET pinned = false, pinned_at = NULL WHERE id = $1 AND pinned",
+    )
+    .bind(from)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        > 0;
+    if was_pinned {
+        sqlx::query("UPDATE sessions SET pinned = true, pinned_at = now() WHERE id = $1")
+            .bind(to)
+            .execute(&mut *tx)
+            .await?;
+    }
+    let actions: Vec<String> = sqlx::query_scalar(
+        "UPDATE session_user_actions SET session_id = $2 \
+          WHERE session_id = $1 AND status = 'open' RETURNING id::text",
+    )
+    .bind(from)
+    .bind(to)
+    .fetch_all(&mut *tx)
+    .await?;
+    // Before the archive, which closes the notices of the session it archives.
+    sqlx::query(
+        "UPDATE notifications SET session_id = $2 WHERE session_id = $1 \
+            AND subject_kind = 'user_action' AND subject_id = ANY($3) \
+            AND state IN ('pending', 'delivered', 'read')",
+    )
+    .bind(from)
+    .bind(to)
+    .bind(&actions)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
+}
+
+/// Archives `from` once `to` has taken over its running children, its pin and
+/// what is open for the user. `None` when it stays open for a subagent; it is
+/// then archived on its own when that is done.
 pub async fn archive_superseded<S: SessionsContext>(
     state: &S,
     from: &str,
@@ -88,7 +128,9 @@ pub async fn archive_superseded<S: SessionsContext>(
     initiator: RemoveInitiator,
     actor: Actor,
 ) -> Result<Option<ArchiveOutcome>, sqlx::Error> {
-    if hand_over(state, from, to).await? {
+    let stays = hand_over(state, from, to).await?;
+    pass_on(state.pool(), from, to).await?;
+    if stays {
         crate::auto_archive::arm(state.pool(), from, true).await?;
         return Ok(None);
     }

@@ -163,9 +163,42 @@ fn exclusions_children_pinned_waiting_and_mid_turn_never_fire() {
     assert_eq!(hold(&working), Some(Hold::Busy));
     let asking = Signals { tempo: Some("blocked"), activity: None, ..IDLE };
     assert_eq!(hold(&asking), Some(Hold::Waiting));
+    let limited = Signals { soft_limit: Some("weekly"), activity: None, ..IDLE };
+    assert_eq!(hold(&limited), Some(Hold::Waiting));
     for held in [Hold::Pinned, Hold::Child, Hold::Closed, Hold::Busy, Hold::Waiting] {
         assert_eq!(threshold_at(ON_150K, None, Some(held)), None, "{held:?}");
     }
+}
+
+#[test]
+fn a_threshold_of_its_own_wins_over_the_pin() {
+    use cctui_proto::api::auto_followup::AutoFollowupOverride;
+    let own = |enabled, threshold| AutoFollowupOverride { enabled, threshold };
+    let holds = |over: Option<AutoFollowupOverride>| super::pin_holds(true, over.as_ref());
+    assert!(holds(None));
+    assert!(holds(Some(own(Some(true), None))), "the threshold is still the user's default");
+    assert!(!holds(Some(own(None, Some(tokens(500_000))))));
+    assert!(!holds(Some(own(Some(true), Some(tokens(500_000))))));
+    assert!(holds(Some(own(Some(false), Some(tokens(500_000))))), "switched off");
+    assert!(!super::pin_holds(false, None));
+}
+
+#[test]
+fn a_finished_turn_that_needs_input_does_not_hold_the_followup() {
+    let asked = Signals { agent_state: Some("blocked"), activity: Some("needs_input"), ..IDLE };
+    assert_eq!(hold(&asked), None);
+}
+
+#[test]
+fn a_hold_is_shown_only_where_a_threshold_applies() {
+    use cctui_proto::api::auto_followup::FollowupHold;
+    let off = AutoFollowupSetting { enabled: false, ..ON_150K };
+    let shown = |setting, held| super::shown_hold(setting, None, held);
+    assert_eq!(shown(ON_150K, Some(Hold::Pinned)), Some(FollowupHold::Pinned));
+    assert_eq!(shown(ON_150K, Some(Hold::Waiting)), Some(FollowupHold::Waiting));
+    assert_eq!(shown(off, Some(Hold::Pinned)), None);
+    assert_eq!(shown(ON_150K, Some(Hold::Child)), None);
+    assert_eq!(shown(ON_150K, None), None);
 }
 
 #[test]

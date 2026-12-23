@@ -655,6 +655,9 @@ pub struct SessionListItem {
     pub auto_followup_at: Option<u64>,
     #[serde(default)]
     pub auto_followup_override: Option<auto_followup::AutoFollowupOverride>,
+    /// Set when a threshold applies but nothing would start now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_followup_held: Option<auto_followup::FollowupHold>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]

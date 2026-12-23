@@ -250,6 +250,8 @@
 	/* The kit button centres its label; this one is as wide as the line. */
 	.row.openable {
 		width: 100cqi;
+		/* Room for the tails of g and y, which the truncated text would cut. */
+		line-height: var(--lh-normal, 1.5);
 		align-items: center;
 	}
 	.opener {

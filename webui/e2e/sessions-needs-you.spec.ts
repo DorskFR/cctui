@@ -87,6 +87,32 @@ for (const [name, size] of [
 			await shot(page, `${name}-outcome`);
 		});
 
+		test('a half-filled answer survives opening and closing', async ({ page }) => {
+			let push = (_: object) => {};
+			await page.routeWebSocket(/\/api\/v1\/ws(\?|$)/, (ws) => {
+				push = (f) => ws.send(JSON.stringify(f));
+			});
+			await open(page, []);
+			const q = (question: string, labels: string[]) => ({
+				header: question, question, multiSelect: false, options: labels.map((label) => ({ label, description: '' }))
+			});
+			push({
+				type: 'ask_question', session_id: sid, question: 'Which colour?', preamble: null,
+				questions: [q('Which colour?', ['Blue', 'Green']), q('Which size?', ['Small', 'Large'])]
+			});
+			const toggle = page.getByTestId('needs-you-toggle');
+			const green = page.getByRole('radio', { name: 'Green' }).or(page.getByRole('button', { name: 'Green' })).first();
+			await green.click();
+			const picked = async () => (await green.getAttribute('aria-checked')) ?? (await green.getAttribute('aria-pressed')) ?? String(await green.isChecked());
+			expect(await picked()).toBe('true');
+			await toggle.click();
+			await expect(page.getByTestId('needs-you-dock')).toBeVisible();
+			await expect.poll(picked, { message: 'filled in the transcript, then opened' }).toBe('true');
+			await toggle.click();
+			await toggle.click();
+			await expect.poll(picked, { message: 'closed and opened again' }).toBe('true');
+		});
+
 		test('nothing open, nothing to press', async ({ page }) => {
 			await open(page, [], { attention: null });
 			await expect(page.locator('[data-journey="activity"]')).toBeVisible();

@@ -602,6 +602,7 @@ fn skeleton_list_item(
         context_tokens: None,
         context_window: None,
         auto_followup_at: None,
+        auto_followup_held: None,
         auto_followup_override: None,
     }
 }
@@ -1224,7 +1225,8 @@ pub fn enrich(
         s.latest_outcome = ctx.latest_outcomes.remove(&s.id);
         s.context_counts = ctx.context_counts.remove(&s.id);
         let turn_hold = ctx.signals.remove(&s.id).and_then(|row| {
-            let held = followup_hold(&row);
+            let over = ctx.auto_followup.get(&s.id).and_then(|p| p.over.as_ref());
+            let held = followup_hold(&row, over);
             apply_signals(s, row, &pr_cache, ctx.archive_after_secs);
             held
         });
@@ -1254,11 +1256,14 @@ pub fn enrich(
 }
 
 /// The row's own turn state, without the PR attention a listed bucket adds.
-fn followup_hold(row: &SignalRow) -> Option<crate::auto_followup::Hold> {
+fn followup_hold(
+    row: &SignalRow,
+    over: Option<&cctui_proto::api::auto_followup::AutoFollowupOverride>,
+) -> Option<crate::auto_followup::Hold> {
     crate::auto_followup::hold(&crate::auto_followup::Signals {
         status: &row.status,
         ended: row.ended_at.is_some(),
-        pinned: row.pinned,
+        pinned: crate::auto_followup::pin_holds(row.pinned, over),
         child: false,
         tempo: row.tempo.as_deref(),
         agent_state: row.agent_state.as_deref(),
@@ -2956,6 +2961,7 @@ pub async fn get_session<S: SessionsContext>(
                 context_tokens: None,
                 context_window: None,
                 auto_followup_at: None,
+                auto_followup_held: None,
                 auto_followup_override: None,
             };
             item.user_actions =
@@ -3045,6 +3051,7 @@ pub async fn get_session<S: SessionsContext>(
         context_tokens: None,
         context_window: None,
         auto_followup_at: None,
+        auto_followup_held: None,
         auto_followup_override: None,
     };
     let end: Option<EndRow> =

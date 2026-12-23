@@ -124,12 +124,20 @@ pub struct Nested {
     agent_state: Option<String>,
     activity: Option<String>,
     soft_limit_reason: Option<String>,
+    /// A wake it set itself or a message sent for later is still to come.
+    due: bool,
 }
 
 impl Nested {
-    /// Anything but a finished turn: working, waiting on someone, or not
-    /// reported yet. A draft never started, so it is not waited on.
+    /// Anything but a finished turn: working, waiting on someone or for its
+    /// next wake, or not reported yet. A draft never started, so it is not
+    /// waited on.
     fn live(&self) -> bool {
+        let over =
+            self.ended || matches!(self.status.as_str(), "ended" | "failed" | "archived" | "draft");
+        if self.due && !over {
+            return true;
+        }
         let input = ClassifyInput {
             tempo: self.tempo.as_deref(),
             state: self.agent_state.as_deref(),
@@ -137,8 +145,7 @@ impl Nested {
             children: &[],
             q: None,
             soft_limit_blocked: self.soft_limit_reason.as_deref(),
-            ended: self.ended
-                || matches!(self.status.as_str(), "ended" | "failed" | "archived" | "draft"),
+            ended: over,
         };
         classify(&input, &HashMap::<String, PrStatus<'_>>::new()) != Bucket::Done
     }
@@ -147,7 +154,12 @@ impl Nested {
 async fn nested(pool: &sqlx::PgPool, ids: &[String]) -> sqlx::Result<Vec<Nested>> {
     sqlx::query_as(
         "SELECT id, parent_id, status, ended_at IS NOT NULL AS ended, tempo, agent_state, \
-                activity, soft_limit_reason \
+                activity, soft_limit_reason, \
+                EXISTS (SELECT 1 FROM session_timers t WHERE t.session_id = sessions.id \
+                         AND t.timer_at IS NOT NULL AND t.timer_prompt IS NOT NULL) \
+                OR EXISTS (SELECT 1 FROM inbox_lanes l JOIN inbox_events e ON e.lane_id = l.id \
+                            WHERE l.session_id = sessions.id AND NOT l.paused \
+                              AND e.status IN ('pending', 'claimed')) AS due \
            FROM sessions WHERE id = ANY($1)",
     )
     .bind(ids)

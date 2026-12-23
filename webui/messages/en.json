@@ -2077,6 +2077,7 @@
 	"settings_room_limit_title": "Rooms",
 	"settings_room_limit_label": "Sessions per room",
 	"settings_room_limit_help": "Every message to a room starts a turn in each of its sessions. Archived sessions do not count. The default is {default}, the most is {max}.",
+	"settings_room_limit_invalid": "Not saved: use a whole number from {min} to {max}.",
 	"settings_sheet_room_limit_help": "How many sessions a room may hold.",
 	"settings_event_retention_title": "Event log",
 	"settings_event_retention_label": "Keep events for (days)",
@@ -2553,21 +2554,7 @@
 	"dispatch_failed_log_tail": "Last worker log lines",
 	"dispatch_failed_logs_unavailable": "Worker logs unavailable: {error}",
 	"dispatch_failed_older": "Older failures: {count}",
-	"dispatch_failed_link": [
-		{
-			"declarations": [
-				"input count",
-				"local countPlural = count: plural"
-			],
-			"selectors": [
-				"countPlural"
-			],
-			"match": {
-				"countPlural=one": "{count} failed dispatch →",
-				"countPlural=other": "{count} failed dispatches →"
-			}
-		}
-	],
+	"dispatch_failed_count": "{count} failed",
 	"spawn_toast_save_draft_failed": "Could not save the draft: {error}",
 	"spawn_toast_saved_draft": "Saved as draft",
 	"spawn_toast_schedule_failed": "Could not schedule the launch: {error}",
@@ -2833,6 +2820,9 @@
 	"autofollowup_send_title": "Past the context limit — Send starts a new session with this message and archives this one",
 	"autofollowup_send_here": "Send here",
 	"autofollowup_meter_aria": "Context in use: {label}",
+	"autofollowup_held_pinned": "No follow-up starts: the session is pinned. Set a threshold for this session below, and it applies in spite of the pin.",
+	"autofollowup_held_busy": "A follow-up can start once this turn is over.",
+	"autofollowup_held_waiting": "A follow-up can start once the open prompt is answered or the account limit is over.",
 	"autofollowup_meter_title": "Context in use: {label}",
 	"autofollowup_meter_title_followup": "Context in use: {label}. Past {at}, the next message follows up automatically.",
 	"autofollowup_session_title": "Auto follow-up for this session",

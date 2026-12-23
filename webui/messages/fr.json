@@ -2077,6 +2077,7 @@
 	"settings_room_limit_title": "Salles",
 	"settings_room_limit_label": "Sessions par salle",
 	"settings_room_limit_help": "Chaque message à une salle lance un tour dans chacune de ses sessions. Les sessions archivées ne comptent pas. Par défaut {default}, au plus {max}.",
+	"settings_room_limit_invalid": "Non enregistré : indiquez un nombre entier de {min} à {max}.",
 	"settings_sheet_room_limit_help": "Le nombre de sessions qu’une salle peut contenir.",
 	"settings_event_retention_title": "Journal des événements",
 	"settings_event_retention_label": "Garder les événements (jours)",
@@ -2553,21 +2554,7 @@
 	"dispatch_failed_log_tail": "Dernières lignes du journal du worker",
 	"dispatch_failed_logs_unavailable": "Journal du worker indisponible : {error}",
 	"dispatch_failed_older": "Échecs plus anciens : {count}",
-	"dispatch_failed_link": [
-		{
-			"declarations": [
-				"input count",
-				"local countPlural = count: plural"
-			],
-			"selectors": [
-				"countPlural"
-			],
-			"match": {
-				"countPlural=one": "{count} dispatch en échec →",
-				"countPlural=other": "{count} dispatches en échec →"
-			}
-		}
-	],
+	"dispatch_failed_count": "{count} en échec",
 	"spawn_toast_save_draft_failed": "Impossible d'enregistrer le brouillon : {error}",
 	"spawn_toast_saved_draft": "Enregistré comme brouillon",
 	"spawn_toast_schedule_failed": "Impossible de planifier le lancement : {error}",
@@ -2833,6 +2820,9 @@
 	"autofollowup_send_title": "Limite de contexte dépassée — Envoyer démarre une nouvelle session avec ce message et archive celle-ci",
 	"autofollowup_send_here": "Envoyer ici",
 	"autofollowup_meter_aria": "Contexte utilisé : {label}",
+	"autofollowup_held_pinned": "Aucune suite ne démarre : la session est épinglée. Réglez un seuil pour cette session ci-dessous, il s’applique malgré l’épingle.",
+	"autofollowup_held_busy": "Une suite pourra démarrer une fois ce tour terminé.",
+	"autofollowup_held_waiting": "Une suite pourra démarrer une fois la demande ouverte traitée ou la limite du compte passée.",
 	"autofollowup_meter_title": "Contexte utilisé : {label}",
 	"autofollowup_meter_title_followup": "Contexte utilisé : {label}. Au-delà de {at}, le prochain message crée une suite automatiquement.",
 	"autofollowup_session_title": "Suite automatique pour cette session",
