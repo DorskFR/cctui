@@ -21,7 +21,8 @@
 		planPreambleHtml,
 		onrespondperm,
 		onopenterminal,
-		docked = false
+		docked = false,
+		scope
 	}: {
 		stream: ConversationStream;
 		lines: Line[];
@@ -32,6 +33,8 @@
 		onopenterminal?: () => void;
 		/** Shown above the composer: only what takes an answer, no task list. */
 		docked?: boolean;
+		/** The session, so that an unsent answer survives the move. */
+		scope?: string;
 	} = $props();
 
 	// Suppress the live preamble block when the same assistant prose has already
@@ -68,6 +71,7 @@
 		<AskQuestionCard
 			questions={stream.liveAskQuestions ?? [{ question: stream.ask.question, options: [] }]}
 			interactive={!archived && !stream.answering}
+			{scope}
 			onsubmit={(t, p) => stream.answerQuestion(t, p, stream.liveAskQuestions)}
 		/>
 	{/key}

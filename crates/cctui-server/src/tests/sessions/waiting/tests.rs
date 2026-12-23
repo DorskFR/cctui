@@ -444,3 +444,32 @@ async fn a_child_waiting_for_its_live_parent_is_not_the_users_to_answer() {
         "nobody else is left to answer the child"
     );
 }
+
+#[tokio::test]
+async fn what_a_child_asked_its_parent_is_listed_once_the_parent_is_gone() {
+    let Some(pool) = test_pool("what_a_child_asked_its_parent").await else { return };
+    let state = AppState::for_test(pool.clone());
+    let me = user(&pool).await;
+    let (parent, child) = (session(&pool, me).await, session(&pool, me).await);
+    set(&pool, &child, &format!("parent_id = '{parent}', agent_state = 'blocked'")).await;
+    let asked = async |status: &str, headline: &str| {
+        sqlx::query(
+            "INSERT INTO session_outcomes (session_id, status, headline, source, created_at) \
+             VALUES ($1, $2, $3, 'tool', clock_timestamp())",
+        )
+        .bind(&child)
+        .bind(status)
+        .bind(headline)
+        .execute(&pool)
+        .await
+        .unwrap();
+    };
+    asked("needs_input", "Which colour?").await;
+    assert!(waiting(&state, me).await.is_empty(), "its parent answers");
+    set(&pool, &parent, "status = 'ended'").await;
+    let items = waiting(&state, me).await;
+    assert_eq!(items.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(), ["Which colour?"]);
+    assert!(items[0].cut, "it is answered in the session");
+    asked("result", "Done.").await;
+    assert!(waiting(&state, me).await.is_empty(), "a later outcome settles it");
+}

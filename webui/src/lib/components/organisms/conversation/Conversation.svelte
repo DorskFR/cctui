@@ -38,6 +38,7 @@
 		askPreambleHtml,
 		planPreambleHtml,
 		promptsDocked = false,
+		scope,
 		onedit,
 		onrespondperm,
 		onopenterminal,
@@ -83,6 +84,7 @@
 		planPreambleHtml: string | null;
 		/** The open prompts show above the composer, so not here as well. */
 		promptsDocked?: boolean;
+		scope?: string;
 		onedit: (text: string, ts: number) => void;
 		onrespondperm: (requestId: string, allow: boolean, optionId?: string) => void;
 		onopenterminal?: () => void;
@@ -365,6 +367,7 @@
 				{planPreambleHtml}
 				{onrespondperm}
 				{onopenterminal}
+				{scope}
 			/>
 		{/if}
 	</div>

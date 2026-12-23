@@ -2077,6 +2077,7 @@
 	"settings_room_limit_title": "Rooms",
 	"settings_room_limit_label": "Sessions per room",
 	"settings_room_limit_help": "Every message to a room starts a turn in each of its sessions. Archived sessions do not count. The default is {default}, the most is {max}.",
+	"settings_room_limit_invalid": "Not saved: use a whole number from {min} to {max}.",
 	"settings_sheet_room_limit_help": "How many sessions a room may hold.",
 	"settings_event_retention_title": "Event log",
 	"settings_event_retention_label": "Keep events for (days)",

@@ -5,6 +5,7 @@
 	import { m } from '#lib/paraglide/messages.js';
 	import { submitChord } from '#lib/platform.ts';
 	import { formatAnswerText, type AskOutcome } from './conversation/askAnswer';
+	import { askDraft, askSignature, keepAskDraft } from './conversation/askDraft';
 
 	interface Opt {
 		label: string;
@@ -22,6 +23,7 @@
 		questions,
 		interactive,
 		outcome,
+		scope,
 		onsubmit
 	}: {
 		questions: Question[];
@@ -29,6 +31,8 @@
 		/** Set once the transcript shows what became of the question: the card
 		 * renders as a compact record instead of the form. */
 		outcome?: AskOutcome;
+		/** Whose question it is; with it, an unsent answer survives a remount. */
+		scope?: string;
 		/** `picks` is the structured per-question option selection (0-based
 		 * indices) when every answer is a pure option pick, or `null` when any
 		 * question used the free-text "Other…" field — the daemon answers the
@@ -43,9 +47,11 @@
 	// arrays kept the previous ask's length/values — indexing into a stale slot
 	// left `answeredAll` wrong and the answer un-submittable ("stuck pending").
 	// svelte-ignore state_referenced_locally
-	let chosen = $state<Set<number>[]>(questions.map(() => new Set<number>()));
+	const held = scope ? askDraft(scope, questions) : null;
 	// svelte-ignore state_referenced_locally
-	let other = $state<string[]>(questions.map(() => ''));
+	let chosen = $state<Set<number>[]>(questions.map((_, i) => new Set(held?.chosen[i])));
+	// svelte-ignore state_referenced_locally
+	let other = $state<string[]>(questions.map((_, i) => held?.other[i] ?? ''));
 	// Which option's preview is shown per question (last hovered/selected).
 	// svelte-ignore state_referenced_locally
 	let focused = $state<number[]>(questions.map(() => 0));
@@ -53,9 +59,9 @@
 	// joined question texts) so an identity-churn from a re-render that carries the
 	// SAME questions doesn't wipe an in-progress selection.
 	// svelte-ignore state_referenced_locally
-	let lastSig = questions.map((q) => q.question).join('\0');
+	let lastSig = askSignature(questions);
 	$effect(() => {
-		const sig = questions.map((q) => q.question).join('\0');
+		const sig = askSignature(questions);
 		if (sig === lastSig) return;
 		lastSig = sig;
 		chosen = questions.map(() => new Set<number>());
@@ -67,6 +73,11 @@
 	// `interactive` to false — a multi-second lag. Setting `submitted` on click
 	// flips the card to its in-flight state instantly, independent of the server.
 	let submitted = $state(false);
+	$effect(() => {
+		if (!scope || !interactive) return;
+		const draft = { chosen: chosen.map((c) => [...c]), other: [...other] };
+		keepAskDraft(scope, questions, submitted ? null : draft);
+	});
 	// Editable only while interactive AND not yet submitted.
 	const live = $derived(interactive && !submitted);
 	// Release the optimistic lock if the parent re-enables the card:

@@ -231,6 +231,7 @@
 				planPreambleHtml={renderer.planPreambleHtml}
 				onedit={p.editPending}
 				promptsDocked={needsYouOpen}
+				scope={id}
 				{onrespondperm}
 				{onopenterminal}
 				{forkable}
@@ -268,6 +269,7 @@
 				{#snippet prompts()}
 					<LivePrompts
 						docked
+						scope={id}
 						{stream}
 						{lines}
 						{archived}

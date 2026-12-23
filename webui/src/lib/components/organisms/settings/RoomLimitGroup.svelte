@@ -1,6 +1,6 @@
 <script lang="ts">
 	import type { RoomLimitInfo } from '@bindings/RoomLimitInfo';
-	import { Badge, Button, Input } from '@dorsk/tsumikit';
+	import { Badge, Button, Input, Text } from '@dorsk/tsumikit';
 	import SettingGroup from '#lib/components/molecules/SettingGroup.svelte';
 	import SettingRow from '#lib/components/molecules/SettingRow.svelte';
 	import { roomLimit, setRoomLimit } from '#lib/queries/index.ts';
@@ -59,6 +59,11 @@
 				aria-label={m.settings_room_limit_label()}
 				data-testid="room-limit"
 			/>
+			{#if info && dirty && !valid}
+				<Text size="xs" tone="danger" data-testid="room-limit-invalid"
+					>{m.settings_room_limit_invalid({ min: MIN, max: info.ceiling })}</Text
+				>
+			{/if}
 			{#if info}
 				<div class="acts">
 					<Badge size="sm">{sourceLabel(info.source)}</Badge>

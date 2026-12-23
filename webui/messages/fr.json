@@ -2077,6 +2077,7 @@
 	"settings_room_limit_title": "Salles",
 	"settings_room_limit_label": "Sessions par salle",
 	"settings_room_limit_help": "Chaque message à une salle lance un tour dans chacune de ses sessions. Les sessions archivées ne comptent pas. Par défaut {default}, au plus {max}.",
+	"settings_room_limit_invalid": "Non enregistré : indiquez un nombre entier de {min} à {max}.",
 	"settings_sheet_room_limit_help": "Le nombre de sessions qu’une salle peut contenir.",
 	"settings_event_retention_title": "Journal des événements",
 	"settings_event_retention_label": "Garder les événements (jours)",

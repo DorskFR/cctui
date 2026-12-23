@@ -591,3 +591,42 @@ async fn a_timer_leaves_children_running_and_its_followup_adopts_them() {
     assert_eq!(status(&f.pool, &inner).await, "active");
     cleanup(&f).await;
 }
+
+/// Its turn is over, but it has work ahead: a wake it set itself, or a message
+/// scheduled for it.
+#[tokio::test]
+async fn a_child_with_a_wake_or_a_message_to_come_is_still_running() {
+    let Some(f) = fixture("followup_op_due_child").await else { return };
+    finish(&f, &f.source).await;
+    let done = child_of(&f, &f.source, "idle", serde_json::json!({})).await;
+    let timed = child_of(&f, &f.source, "idle", serde_json::json!({})).await;
+    let in_an_hour = chrono::Utc::now() + chrono::Duration::hours(1);
+    assert!(
+        cctui_server_sessions::keepalive::arm_timer(&f.pool, &timed, in_an_hour, "look again")
+            .await
+            .unwrap()
+    );
+    let scheduled = child_of(&f, &f.source, "idle", serde_json::json!({})).await;
+    sqlx::query(
+        "INSERT INTO session_message_queue (session_id, user_id, body, deliver_at, next_attempt_at) \
+         VALUES ($1, $2, 'go on', $3, $3)",
+    )
+    .bind(&scheduled)
+    .bind(f.user)
+    .bind(in_an_hour)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
+    let op = begun(&f, FollowupReason::Auto, "go on").await;
+    let to = launched_to(&f, &op).await;
+    cctui_server_sessions::followup::claim_intent(&f.pool, &to, Some(&to)).await;
+    assert!(settle(&f.state, op.id).await.unwrap());
+
+    assert_eq!(status(&f.pool, &done).await, "archived");
+    for id in [&timed, &scheduled] {
+        assert_eq!(status(&f.pool, id).await, "active");
+        assert_eq!(parent_of(&f.pool, id).await.as_deref(), Some(to.as_str()));
+    }
+    cleanup(&f).await;
+}
