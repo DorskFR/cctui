@@ -645,3 +645,33 @@ async fn a_child_with_a_wake_or_a_message_to_come_is_still_running() {
     }
     cleanup(&f).await;
 }
+
+#[tokio::test]
+async fn a_followup_skips_the_names_of_open_sessions() {
+    let Some(f) = fixture("followup_op_free_name").await else { return };
+    for (name, status) in [("triage 2", "active"), ("triage 3", "active"), ("triage 4", "archived")]
+    {
+        let id = session(&f.pool, f.user, f.machine).await;
+        sqlx::query("UPDATE sessions SET session_name = $2, status = $3 WHERE id = $1")
+            .bind(&id)
+            .bind(name)
+            .bind(status)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+    }
+    let daemon =
+        cctui_server_sessions::routes::fs::answer_list_dirs(&f.state, f.machine, Ok(Vec::new()));
+
+    start(&f.state, &f.ctx, &f.source, &request("k1", "go on")).await.unwrap();
+
+    let mut rx = daemon.await.unwrap();
+    let Some(cctui_proto::ws::DaemonFrameDown::Command { command, .. }) = rx.recv().await else {
+        panic!("expected a command frame")
+    };
+    let cctui_proto::adapter::AdapterCommand::Spawn { spec, .. } = *command else {
+        panic!("expected a spawn")
+    };
+    assert_eq!(spec.name.as_deref(), Some("triage 4"));
+    cleanup(&f).await;
+}
