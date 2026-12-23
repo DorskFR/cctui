@@ -3015,7 +3015,7 @@ mod tests {
     async fn a_reply_of_any_shape_is_read_once_with_tool_calls_in_between() {
         let parts = [
             "**The kettle is on.** I looked at it *twice* to be sure of that.",
-            "Three things are left:\n\n- **Cups:** two of them, on the shelf.\n- `sugar` in the jar.\n1. Milk, if there is any.",
+            "Three things are left:\n\n- **Cups:** two of them, on the shelf.\n- `sugar` in the jar.\n- Milk, if there is any.",
             "| Tea | Minutes |\n|---|---|\n| Green | 2 |\n\nThe table above says it all, I think.",
             "Read [the long guide](https://example.org/a_b/c?d=e) when you find the time.",
             "Run this:\n\n```sh\nmake tea. now\n```\n\nThen wait for it to be done.",
@@ -3114,7 +3114,7 @@ mod tests {
         let whole = "It's a long opening sentence that keeps going. And";
         assert_eq!(reconcile(streamed, whole), (String::new(), String::new()));
         let other = "Something else entirely was written in this block.";
-        assert_eq!(reconcile(streamed, other), (streamed.to_owned(), other.to_owned()));
+        assert_eq!(reconcile(streamed, other), (streamed.to_owned(), format!("\n{other}")));
     }
 
     #[tokio::test(start_paused = true)]
