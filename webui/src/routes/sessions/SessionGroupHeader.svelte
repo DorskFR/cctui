@@ -33,7 +33,8 @@
 
 	const sectionSort = $derived(sp.sortOf(key));
 	const failures = useFailedDispatches(() => key === 'dispatched');
-	const failed = $derived(openFailures(failures.data ?? []));
+	// Switched off it still hands out what another header fetched.
+	const failed = $derived(key === 'dispatched' ? openFailures(failures.data ?? []) : 0);
 
 	function bucketColor(key: string | null | undefined): string {
 		switch (key) {

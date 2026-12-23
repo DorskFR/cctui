@@ -124,7 +124,8 @@ pub struct Nested {
     agent_state: Option<String>,
     activity: Option<String>,
     soft_limit_reason: Option<String>,
-    /// A wake it set itself or a message sent for later is still to come.
+    /// Its turn is over but it is not: a wake it set itself or a message sent
+    /// for later is still to come, or what it asked for last is.
     due: bool,
 }
 
@@ -159,7 +160,10 @@ async fn nested(pool: &sqlx::PgPool, ids: &[String]) -> sqlx::Result<Vec<Nested>
                          AND t.timer_at IS NOT NULL AND t.timer_prompt IS NOT NULL) \
                 OR EXISTS (SELECT 1 FROM inbox_lanes l JOIN inbox_events e ON e.lane_id = l.id \
                             WHERE l.session_id = sessions.id AND NOT l.paused \
-                              AND e.status IN ('pending', 'claimed')) AS due \
+                              AND e.status IN ('pending', 'claimed')) \
+                OR COALESCE((SELECT o.status = 'needs_input' FROM session_outcomes o \
+                              WHERE o.session_id = sessions.id \
+                              ORDER BY o.created_at DESC LIMIT 1), false) AS due \
            FROM sessions WHERE id = ANY($1)",
     )
     .bind(ids)

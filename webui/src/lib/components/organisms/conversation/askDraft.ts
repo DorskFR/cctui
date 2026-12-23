@@ -9,17 +9,24 @@ export interface AskDraft {
 const KEEP = 20;
 const drafts = new Map<string, AskDraft>();
 
-export const askSignature = (questions: readonly { question: string }[]) =>
-	questions.map((q) => q.question).join('\0');
+interface Asked {
+	question: string;
+	multiSelect?: boolean;
+	options: readonly { label: string }[];
+}
 
-export function askDraft(scope: string, questions: readonly { question: string }[]): AskDraft | null {
+/** Picks are positions, so they fit only the same options in the same order. */
+export const askSignature = (questions: readonly Asked[]) =>
+	JSON.stringify(questions.map((q) => [q.question, !!q.multiSelect, q.options.map((o) => o.label)]));
+
+export function askDraft(scope: string, questions: readonly Asked[]): AskDraft | null {
 	const held = drafts.get(`${scope}\0${askSignature(questions)}`);
 	return held && held.chosen.length === questions.length ? held : null;
 }
 
 export function keepAskDraft(
 	scope: string,
-	questions: readonly { question: string }[],
+	questions: readonly Asked[],
 	draft: AskDraft | null
 ) {
 	const key = `${scope}\0${askSignature(questions)}`;

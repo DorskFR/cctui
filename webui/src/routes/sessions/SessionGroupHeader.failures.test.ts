@@ -8,9 +8,10 @@ vi.mock('#lib/queries/failedDispatches.ts', async (importOriginal) => {
 	const real = await importOriginal<typeof import('#lib/queries/failedDispatches.ts')>();
 	return {
 		...real,
-		useFailedDispatches: (enabled: () => boolean) => ({
+		// Like the shared query: its cached list is there even when switched off.
+		useFailedDispatches: () => ({
 			get data() {
-				return enabled() ? failures.list : undefined;
+				return failures.list;
 			}
 		})
 	};
