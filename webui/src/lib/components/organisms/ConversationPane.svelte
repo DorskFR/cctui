@@ -92,7 +92,9 @@
 	const organising = $derived(hasFeature('organising'));
 	const searchable = $derived(hasFeature('transcript_search'));
 	const canFork = $derived(hasFeature('machine_spawn'));
-	const forkable = $derived(canFork && p.harnessCaps.fork && !archived);
+	const harnessForks = $derived(canFork && p.harnessCaps.fork);
+	const harnessResumes = $derived(canFork && p.harnessCaps.resume);
+	const forkable = $derived(harnessForks && !archived);
 	const canFollowup = $derived(
 		!!onFollowup && hasFeature('automation') && hasFeature('machine_spawn')
 	);
@@ -301,9 +303,9 @@
 					onsend={(body, dictated, followup) => stream.sendBody(body, dictated, followup)}
 					stageFiles={(files) => actions.stageFiles(id, files)}
 					onNewFromScript={() => onNewFromScript?.(session)}
-					onFork={canFork ? fork.openDialog : undefined}
+					onFork={harnessForks ? fork.openDialog : undefined}
 					onFollowup={canFollowup ? followup : undefined}
-					onResume={canFork ? sa.resume : undefined}
+					onResume={harnessResumes ? sa.resume : undefined}
 					onfollowupstarted={p.thread.started}
 					compact={tile}
 					carriesDraft={(from, to) => p.line.members.has(from) && p.line.members.has(to)}
