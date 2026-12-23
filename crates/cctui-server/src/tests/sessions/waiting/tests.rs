@@ -9,6 +9,10 @@ use uuid::Uuid;
 
 use crate::state::AppState;
 
+/// A sweep closes prompts of the whole database, other tests' included, and only
+/// the server that swept hears of it: tests that sweep run one at a time.
+static SWEEPS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn test_pool(name: &str) -> Option<PgPool> {
     let url = crate::routes::gateway::test_db_url(name)?;
     Some(
@@ -198,6 +202,7 @@ async fn every_kind_is_listed_for_its_owner_only() {
 
 #[tokio::test]
 async fn an_open_prompt_outlives_a_night_and_a_restart() {
+    let _alone = SWEEPS.lock().await;
     let Some(pool) = test_pool("an_open_prompt_outlives_a_night_and_a_restart").await else {
         return;
     };
@@ -218,6 +223,7 @@ async fn an_open_prompt_outlives_a_night_and_a_restart() {
 
 #[tokio::test]
 async fn prompts_nobody_can_answer_are_closed() {
+    let _alone = SWEEPS.lock().await;
     let Some(pool) = test_pool("prompts_nobody_can_answer_are_closed").await else { return };
     let state = AppState::for_test(pool.clone());
     let me = user(&pool).await;
@@ -261,6 +267,7 @@ async fn a_restarted_daemon_replaces_the_prompt_it_raises_again() {
 
 #[tokio::test]
 async fn a_prompt_comes_back_with_a_daemon_that_was_away() {
+    let _alone = SWEEPS.lock().await;
     let Some(pool) = test_pool("a_prompt_comes_back_with_a_daemon_that_was_away").await else {
         return;
     };
@@ -284,6 +291,7 @@ async fn a_prompt_comes_back_with_a_daemon_that_was_away() {
 
 #[tokio::test]
 async fn a_question_the_agent_went_past_is_closed() {
+    let _alone = SWEEPS.lock().await;
     let Some(pool) = test_pool("a_question_the_agent_went_past_is_closed").await else { return };
     let state = AppState::for_test(pool.clone());
     let me = user(&pool).await;
@@ -350,6 +358,7 @@ async fn an_answer_that_reached_nobody_leaves_the_prompt_open() {
 
 #[tokio::test]
 async fn a_server_that_does_not_know_the_table_is_followed() {
+    let _alone = SWEEPS.lock().await;
     let Some(pool) = test_pool("a_server_that_does_not_know_the_table_is_followed").await else {
         return;
     };
@@ -368,6 +377,7 @@ async fn a_server_that_does_not_know_the_table_is_followed() {
 
 #[tokio::test]
 async fn a_hook_permission_closes_once_the_hook_has_given_up() {
+    let _alone = SWEEPS.lock().await;
     let Some(pool) = test_pool("a_hook_permission_closes_once_the_hook_has_given_up").await else {
         return;
     };
