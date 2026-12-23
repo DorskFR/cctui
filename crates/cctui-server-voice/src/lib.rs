@@ -1,5 +1,6 @@
 //! `/api/v1/ws/voice?session=<id>`: a hands-free voice conversation with one
-//! session.
+//! session, or with `multi=true` starting there and moving between the user's
+//! sessions as they name them.
 //!
 //! Binary frames carry audio both ways (16 kHz mono PCM up, synthesized
 //! speech down); text frames carry [`VoiceClientMsg`] / [`VoiceServerMsg`]
@@ -7,6 +8,7 @@
 
 mod audio;
 pub mod context;
+pub mod desk;
 mod engine;
 mod mainline;
 mod resume;
@@ -26,11 +28,12 @@ use cctui_proto::ws::{AgentEvent, ServerEvent};
 use futures_util::{SinkExt, StreamExt, TryStreamExt};
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 use crate::context::VoiceContext;
+use crate::desk::{Desk, Named, SharedDesk, other_voices};
 use crate::resume::{Claim, Conversations};
 use crate::speech::{SpeechClient, SpeechError, SttStream};
 use cctui_server_kernel::auth::{AuthContext, Keepalive, KeyKind, SocketCredential};
@@ -47,6 +50,10 @@ const MAX_WS_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 const KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(20);
 /// Half a second of silence: enough for the speech service to load its model.
 const WARM_UP_SILENCE: [u8; 16_000] = [0; 16_000];
+/// Longest a message waits for the stream of the session it moves to.
+const FOLLOW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+/// Longest the start of a conversation waits for the list of voices.
+const VOICES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// How the session stream renders a prompt the agent received.
 const USER_PREFIX: &str = "▷ User:";
 /// The annotation claude-code writes when a turn is over.
@@ -58,6 +65,9 @@ pub struct VoiceQuery {
     /// Spoken language, as a `mode` frame's `language`.
     #[serde(default)]
     pub language: Option<String>,
+    /// The user may name other sessions to speak with.
+    #[serde(default)]
+    pub multi: bool,
 }
 
 /// The principal gate shared with the main socket: a human key with `read`.
@@ -99,9 +109,10 @@ pub async fn voice_ws<S: VoiceContext>(
     cctui_server_kernel::authz::authorize_session_write(&ctx, &session_id, state.pool()).await?;
     state.authorize_reply(&ctx, &session_id).await.map_err(|_| StatusCode::FORBIDDEN)?;
     let language = query.language.as_deref().and_then(picked_language);
+    let multi = query.multi;
     let ws = ws.max_message_size(MAX_WS_MESSAGE_BYTES).max_frame_size(MAX_WS_MESSAGE_BYTES);
     Ok(ws.on_upgrade(move |socket| {
-        handle_voice_ws(socket, state, Admitted { ctx, credential }, session_id, language)
+        handle_voice_ws(socket, state, Admitted { ctx, credential, multi }, session_id, language)
     }))
 }
 
@@ -110,8 +121,16 @@ pub async fn voice_ws<S: VoiceContext>(
 struct ServerBackend<S> {
     state: S,
     session_id: String,
-    user_id: uuid::Uuid,
+    ctx: AuthContext,
     client: SpeechClient,
+    multi: Option<Multi>,
+}
+
+/// A conversation with several sessions, and which one the relay streams.
+struct Multi {
+    desk: SharedDesk,
+    follow: watch::Sender<String>,
+    followed: watch::Receiver<String>,
 }
 
 impl<S: VoiceContext> VoiceBackend for ServerBackend<S> {
@@ -152,8 +171,12 @@ impl<S: VoiceContext> VoiceBackend for ServerBackend<S> {
         skip_all,
         fields(code.function.name = "send_message", session_id = %self.session_id),
     )]
-    async fn send_message(&self, text: String) -> Result<(), String> {
-        let (_, dispatch) = self.state.dispatch_reply(&self.session_id, text, None, None).await;
+    async fn send_message(&self, to: Option<String>, text: String) -> Result<(), String> {
+        let to = to.as_deref().unwrap_or(&self.session_id);
+        if to != self.session_id {
+            self.authorize(to).await?;
+        }
+        let (_, dispatch) = self.state.dispatch_reply(to, text, None, None).await;
         dispatch.map_err(|e| e.to_string())
     }
 
@@ -162,19 +185,56 @@ impl<S: VoiceContext> VoiceBackend for ServerBackend<S> {
         skip_all,
         fields(code.function.name = "interrupt", session_id = %self.session_id),
     )]
-    async fn interrupt(&self) -> Result<(), String> {
+    async fn interrupt(&self, to: Option<String>) -> Result<(), String> {
         self.state
-            .dispatch_interrupt(&self.session_id, self.user_id)
+            .dispatch_interrupt(to.as_deref().unwrap_or(&self.session_id), self.ctx.user_id)
             .await
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
 
     async fn take_over(&self, conversation: &str, utterances: u32, again: bool) -> Claim {
-        let scope = format!("{} {}", self.user_id, self.session_id);
+        let user = self.ctx.user_id;
+        // One that moves between sessions reconnects to the last of them.
+        let scope = if self.multi.is_some() {
+            user.to_string()
+        } else {
+            format!("{user} {}", self.session_id)
+        };
         Conversations::shared(self.state.bus())
             .take_over(&scope, conversation, utterances, again)
             .await
+    }
+
+    fn desk(&self) -> Option<SharedDesk> {
+        self.multi.as_ref().map(|m| m.desk.clone())
+    }
+
+    async fn roster(&self) -> Vec<Named> {
+        self.state.voice_roster(&self.ctx).await.unwrap_or_else(|err| {
+            tracing::warn!(%err, "voice: could not list the sessions");
+            Vec::new()
+        })
+    }
+
+    async fn follow(&self, session: String) {
+        let Some(multi) = &self.multi else { return };
+        multi.follow.send_replace(session.clone());
+        let mut followed = multi.followed.clone();
+        let _ = tokio::time::timeout(FOLLOW_TIMEOUT, followed.wait_for(|s| *s == session)).await;
+    }
+}
+
+impl<S: VoiceContext> ServerBackend<S> {
+    async fn authorize(&self, session_id: &str) -> Result<(), String> {
+        cctui_server_kernel::authz::authorize_session_write(
+            &self.ctx,
+            session_id,
+            self.state.pool(),
+        )
+        .await
+        .map_err(|status| status.to_string())?;
+        self.state.authorize_reply(&self.ctx, session_id).await.map_err(|e| e.to_string())
     }
 }
 
@@ -182,6 +242,7 @@ impl<S: VoiceContext> VoiceBackend for ServerBackend<S> {
 struct Admitted {
     ctx: AuthContext,
     credential: SocketCredential,
+    multi: bool,
 }
 
 fn spawn_writer(
@@ -289,46 +350,112 @@ fn voice_signal(event: VoiceEvent, session_id: &str) -> Option<Signal> {
     }
 }
 
-/// Turns the session's bus traffic into [`Signal`]s for the loop.
-///
-/// Holds the text watch for the socket's lifetime so the daemon streams
-/// deltas, and the cluster-wide voice watch so the gateway does, and
-/// releases both when `cancel` fires.
+/// The relay's side of [`Multi`].
+struct Following {
+    desk: SharedDesk,
+    follow: watch::Receiver<String>,
+    followed: watch::Sender<String>,
+}
+
+/// Another session of the conversation: only what it finished saying.
+fn aside_of(multi: Option<&Following>, session_id: &str, event: &AgentEvent) -> Option<Signal> {
+    let desk = &multi?.desk;
+    if !desk.lock().unwrap_or_else(std::sync::PoisonError::into_inner).knows(session_id) {
+        return None;
+    }
+    signal_of(event).filter(|s| matches!(s, Signal::Text(_) | Signal::TurnEnd))
+}
+
+/// Holds the text watch of one session, so the daemon streams its deltas,
+/// and the cluster-wide voice watch, so the gateway does.
+struct Watched<'a, S> {
+    state: &'a S,
+    session_id: String,
+    watcher: uuid::Uuid,
+}
+
+impl<'a, S: VoiceContext> Watched<'a, S> {
+    async fn start(state: &'a S, session_id: String) -> Self {
+        if state.bus().text_watch_inc(&session_id) {
+            state.set_daemon_text_watch(&session_id, true).await;
+        }
+        let watched = Self { state, session_id, watcher: uuid::Uuid::new_v4() };
+        watched.beacon(true);
+        watched
+    }
+
+    fn beacon(&self, on: bool) {
+        let session_id = self.session_id.clone();
+        self.state.bus().publish_voice(VoiceEvent::Watch { session_id, watcher: self.watcher, on });
+    }
+
+    async fn end(self) {
+        self.beacon(false);
+        if self.state.bus().text_watch_dec(&self.session_id) {
+            self.state.set_daemon_text_watch(&self.session_id, false).await;
+        }
+    }
+}
+
+/// The session to stream instead; never, when there is only one.
+async fn moved(multi: &mut Option<Following>) -> String {
+    if let Some(m) = multi
+        && m.follow.changed().await.is_ok()
+    {
+        return m.follow.borrow_and_update().clone();
+    }
+    std::future::pending().await
+}
+
+/// Turns the bus traffic of the session followed into [`Signal`]s for the
+/// loop until `cancel` fires.
 async fn relay_signals<S: VoiceContext>(
     state: S,
     session_id: String,
+    mut multi: Option<Following>,
     signals: mpsc::Sender<Signal>,
     cancel: CancellationToken,
 ) {
     let mut server_rx = state.bus().subscribe_server();
     let mut voice_rx = state.bus().subscribe_voice();
-    if state.bus().text_watch_inc(&session_id) {
-        state.set_daemon_text_watch(&session_id, true).await;
-    }
-    let watcher = uuid::Uuid::new_v4();
-    let beacon = |on| VoiceEvent::Watch { session_id: session_id.clone(), watcher, on };
+    let mut watched = Watched::start(&state, session_id).await;
     let mut refresh = tokio::time::interval(VOICE_WATCH_REFRESH);
     loop {
+        let from = watched.session_id.as_str();
         let signal = tokio::select! {
             () = cancel.cancelled() => break,
             _ = refresh.tick() => {
-                state.bus().publish_voice(beacon(true));
+                watched.beacon(true);
                 None
             }
+            to = moved(&mut multi) => {
+                if to != watched.session_id {
+                    let next = Watched::start(&state, to.clone()).await;
+                    std::mem::replace(&mut watched, next).end().await;
+                }
+                if let Some(m) = &multi {
+                    m.followed.send_replace(to);
+                }
+                continue;
+            }
             frame = voice_rx.recv() => match frame {
-                Ok(event) => voice_signal(event, &session_id),
+                Ok(event) => voice_signal(event, from).map(|s| (from.to_owned(), s)),
                 Err(RecvError::Lagged(_)) => None,
                 Err(RecvError::Closed) => break,
             },
             frame = server_rx.recv() => match frame {
                 Ok(frame) => match &*frame.event {
-                    ServerEvent::TextDelta { session_id: sid, item_id, delta }
-                        if *sid == session_id =>
-                    {
-                        Some(Signal::Delta { item: item_id.clone(), text: delta.clone() })
+                    ServerEvent::TextDelta { session_id: sid, item_id, delta } if sid == from => {
+                        let signal = Signal::Delta { item: item_id.clone(), text: delta.clone() };
+                        Some((sid.clone(), signal))
                     }
-                    ServerEvent::Stream { session_id: sid, data } if *sid == session_id => {
-                        signal_of(data)
+                    ServerEvent::Stream { session_id: sid, data } => {
+                        let signal = if sid == from {
+                            signal_of(data)
+                        } else {
+                            aside_of(multi.as_ref(), sid, data)
+                        };
+                        signal.map(|s| (sid.clone(), s))
                     }
                     _ => None,
                 },
@@ -336,16 +463,38 @@ async fn relay_signals<S: VoiceContext>(
                 Err(RecvError::Closed) => break,
             },
         };
-        if let Some(signal) = signal
-            && signals.send(signal).await.is_err()
-        {
+        let Some((session, signal)) = signal else { continue };
+        let signal =
+            if multi.is_some() { Signal::Of { session, signal: Box::new(signal) } } else { signal };
+        if signals.send(signal).await.is_err() {
             break;
         }
     }
-    state.bus().publish_voice(beacon(false));
-    if state.bus().text_watch_dec(&session_id) {
-        state.set_daemon_text_watch(&session_id, false).await;
-    }
+    watched.end().await;
+}
+
+async fn several<S: VoiceContext>(
+    state: &S,
+    ctx: &AuthContext,
+    client: &SpeechClient,
+    session_id: &str,
+) -> (Multi, Following) {
+    let roster = state.voice_roster(ctx).await.unwrap_or_default();
+    let config = client.config();
+    let voices = match tokio::time::timeout(VOICES_TIMEOUT, client.voices(&config.tts_model)).await
+    {
+        Ok(Ok(all)) => other_voices(all, &config.tts_voice),
+        _ => Vec::new(),
+    };
+    let focus = roster.iter().find(|s| s.id == session_id).cloned();
+    let focus = focus.unwrap_or_else(|| Named { id: session_id.to_owned(), name: String::new() });
+    let desk: SharedDesk = Arc::new(std::sync::Mutex::new(Desk::new(focus, voices)));
+    let (follow_tx, follow_rx) = watch::channel(session_id.to_owned());
+    let (followed_tx, followed_rx) = watch::channel(session_id.to_owned());
+    (
+        Multi { desk: desk.clone(), follow: follow_tx, followed: followed_rx },
+        Following { desk, follow: follow_rx, followed: followed_tx },
+    )
 }
 
 #[tracing::instrument(
@@ -364,7 +513,7 @@ async fn handle_voice_ws<S: VoiceContext>(
     session_id: String,
     language: Option<String>,
 ) {
-    let Admitted { ctx, credential } = admitted;
+    let Admitted { ctx, credential, multi } = admitted;
     let (sink, stream) = socket.split();
     let (keepalive, lapse) = Keepalive::new(KEEPALIVE, credential);
     let stream = stream.take_until(Box::pin(lapse.wait()));
@@ -383,18 +532,25 @@ async fn handle_voice_ws<S: VoiceContext>(
         }
     };
 
+    let (multi, following) = if multi {
+        let (multi, following) = several(&state, &ctx, &client, &session_id).await;
+        (Some(multi), Some(following))
+    } else {
+        (None, None)
+    };
     let (in_tx, in_rx) = mpsc::channel(16);
     let (sig_tx, sig_rx) = mpsc::channel(256);
     let reader = tokio::spawn(read_socket(stream, in_tx, out_tx.clone()));
     let cancel = CancellationToken::new();
-    let relay =
-        tokio::spawn(relay_signals(state.clone(), session_id.clone(), sig_tx, cancel.clone()));
-    let backend = Arc::new(ServerBackend {
-        state,
-        session_id: session_id.clone(),
-        user_id: ctx.user_id,
-        client,
-    });
+    let relay = tokio::spawn(relay_signals(
+        state.clone(),
+        session_id.clone(),
+        following,
+        sig_tx,
+        cancel.clone(),
+    ));
+    let backend =
+        Arc::new(ServerBackend { state, session_id: session_id.clone(), ctx, client, multi });
 
     let prefs = Prefs { barge_in: true, language, merge_grace: MERGE_GRACE, ..Prefs::default() };
     run_voice_loop(backend, prefs, in_rx, sig_rx, out_tx)

@@ -32,6 +32,8 @@ describe("voice preferences", () => {
 
   it("plays the sent sound unless switched off", () => {
     expect(mergeVoice({}).sentSound).toBe(true);
+    expect(mergeVoice({}).multi).toBe(false);
+    expect(mergeVoice({ multi: true }).multi).toBe(true);
     expect(mergeVoice({ sentSound: false }).sentSound).toBe(false);
   });
 

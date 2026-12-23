@@ -3006,6 +3006,8 @@
 	"settings_voice_speed_label": "Playback speed",
 	"settings_voice_autosend_label": "Send dictation automatically",
 	"settings_voice_autosend_help": "Send the transcribed message as soon as you stop talking instead of leaving it in the composer.",
+	"settings_voice_multi_label": "Talk with several sessions (beta)",
+	"settings_voice_multi_help": "In live voice, say “switch to” and a session’s name, or “ask” and its name, to speak with another one. Each has its own voice. The others tell you when they have an answer: say “next” to hear it. Applies the next time you start live voice.",
 	"settings_voice_sent_sound_label": "Sound when a message is sent",
 	"settings_voice_sent_sound_help": "In live voice, two soft wooden taps, rising, once what you said has reached the session, and two low ones when it was not sent or nothing was understood.",
 	"settings_voice_bargein_label": "Interrupt by talking",

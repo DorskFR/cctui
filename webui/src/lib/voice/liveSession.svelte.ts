@@ -46,7 +46,11 @@ export class LiveSession {
 				tones: new TonePlayer(() => settings.voice.speakerId),
 				wakeLock: acquireWakeLock,
 				playingElsewhere: () => isPlayingAloud() || isDictating(),
-				prefs: () => settings.voice
+				prefs: () => settings.voice,
+				moved: (id, name) => {
+					this.sessionId = id;
+					this.sessionName = name;
+				}
 			});
 	}
 

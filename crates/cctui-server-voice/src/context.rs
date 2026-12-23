@@ -6,6 +6,7 @@ use cctui_server_kernel::context::KernelContext;
 use cctui_server_kernel::error::AppError;
 use uuid::Uuid;
 
+use crate::desk::Named;
 use crate::speech::{SpeechClient, SpeechConfig};
 
 /// The session and settings paths voice shares with the rest of the host.
@@ -27,6 +28,11 @@ pub trait VoiceContext: KernelContext {
         session_id: &str,
         user_id: Uuid,
     ) -> impl Future<Output = Result<Uuid, AppError>> + Send;
+    /// The sessions of `ctx` a message can reach, most recent first.
+    fn voice_roster(
+        &self,
+        ctx: &AuthContext,
+    ) -> impl Future<Output = Result<Vec<Named>, AppError>> + Send;
     fn set_daemon_text_watch(
         &self,
         session_id: &str,

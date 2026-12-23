@@ -177,6 +177,38 @@ for (const { name, use } of SIZES) {
 	});
 }
 
+test.describe('several sessions', () => {
+	test.use(SIZES[0].use);
+	test('voice moves with the session the user names, on one connection and one microphone', async ({ page }) => {
+		const socks = await setup(page, { voice: { multi: true } });
+		await goVoice(page, 1);
+		expect(new URL(socks[0].ws.url()).searchParams.get('multi')).toBe('true');
+		const { id, name } = SESSIONS[4];
+		socks[0].ws.send(JSON.stringify({ type: 'session', session_id: id, name }));
+		await expect(bubble(page)).toContainText(String(name));
+		await expect(bar(page)).toHaveCount(0);
+		if (SHOTS) await page.screenshot({ path: `${SHOTS}/several-moved.png` });
+		await bubble(page).getByRole('button', { name: /^Back to/ }).click();
+		await expect(page).toHaveURL(new RegExp(String(id)));
+		await expect(bar(page)).toContainText('Listening');
+		await expect(bubble(page)).toHaveCount(0);
+		if (SHOTS) await page.screenshot({ path: `${SHOTS}/several-there.png` });
+		expect(socks).toHaveLength(1);
+		expect(await mics(page)).toBe(1);
+	});
+
+	test('it is off until turned on in the settings', async ({ page }) => {
+		const socks = await setup(page);
+		await page.goto('/settings#voice');
+		const toggle = page.getByRole('switch', { name: 'Talk with several sessions (beta)' });
+		await toggle.scrollIntoViewIfNeeded();
+		await expect(toggle).not.toBeChecked();
+		if (SHOTS) await page.screenshot({ path: `${SHOTS}/several-setting.png` });
+		await goVoice(page, 1);
+		expect(new URL(socks[0].ws.url()).searchParams.has('multi')).toBe(false);
+	});
+});
+
 const docked = { enabled: true, side: 'right' };
 const LAYOUTS: [string, { width: number; height: number }, Record<string, unknown>, string[]][] = [
 	['phone list', { width: 390, height: 844 }, {}, ['/sessions', at(4)]],

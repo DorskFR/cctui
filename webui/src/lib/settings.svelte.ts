@@ -540,6 +540,8 @@ export interface VoiceSettings {
   bargeIn: boolean;
   /** Live voice plays a soft sound once a message is sent, another when not. */
   sentSound: boolean;
+  /** Live voice moves to another session when the user names it. */
+  multi: boolean;
   /** How long after the user stops talking a held live reply starts. */
   replyDelayMs: number;
   /** Silence that ends a live voice utterance; one of `END_OF_TURN_MS`. */
@@ -557,6 +559,7 @@ export const DEFAULT_VOICE: VoiceSettings = {
   autoSend: false,
   bargeIn: false,
   sentSound: true,
+  multi: false,
   replyDelayMs: 1000,
   endOfTurnMs: 2000,
   spokenStyle: "brief",
@@ -594,6 +597,7 @@ export function mergeVoice(
     autoSend: raw.autoSend === true,
     bargeIn: raw.bargeIn === true,
     sentSound: raw.sentSound !== false,
+    multi: raw.multi === true,
     replyDelayMs:
       Number.isInteger(replyDelayMs) && replyDelayMs >= 0 && replyDelayMs <= MAX_REPLY_DELAY_MS
         ? replyDelayMs

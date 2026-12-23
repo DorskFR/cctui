@@ -24,6 +24,17 @@ export const TONES: Record<VoiceTone, readonly Tap[]> = {
 	]
 };
 
+/** Where the taps of each session lie when voice covers several: at most the
+ *  usual pitch, a high tap is unpleasant. */
+const SESSION_PITCHES: readonly number[] = [1, 0.89, 0.79, 0.71];
+
+/** The same for a session every time. */
+export function sessionPitch(id: string): number {
+	let hash = 0;
+	for (const c of id) hash = (hash * 31 + c.charCodeAt(0)) % 65_521;
+	return SESSION_PITCHES[hash % SESSION_PITCHES.length];
+}
+
 /** The tones of the block, each as [pitch over the lowest, level, share of the
  *  ring it lasts]. The upper ones are what a phone speaker still plays. */
 const WOOD: readonly [number, number, number][] = [
@@ -57,7 +68,8 @@ const FADE = 5.5;
 export function renderTone(
 	taps: readonly Tap[],
 	sampleRate: number,
-	quiet = false
+	quiet = false,
+	pitch = 1
 ): Float32Array<ArrayBuffer> {
 	const at = (ms: number) => Math.round((ms * sampleRate) / 1000);
 	const out = new Float32Array(Math.max(...taps.map((t) => at(t.atMs) + at(t.ms))));
@@ -75,7 +87,7 @@ export function renderTone(
 			let wave = KNOCK * knock * Math.exp(-i / at(KNOCK_MS));
 			for (const [ratio, level, ring] of WOOD) {
 				const fade = Math.exp((-FADE * i) / (length * ring));
-				wave += level * fade * Math.sin((2 * Math.PI * tap.hz * ratio * i) / sampleRate);
+				wave += level * fade * Math.sin((2 * Math.PI * tap.hz * pitch * ratio * i) / sampleRate);
 			}
 			out[at(tap.atMs) + i] += gain * attack * release * wave;
 		}
@@ -106,12 +118,12 @@ export class TonePlayer {
 		}
 	}
 
-	play(tone: VoiceTone, quiet = false) {
+	play(tone: VoiceTone, quiet = false, pitch = 1) {
 		const ctx = this.ctx;
 		if (!ctx) return;
 		void ctx.setSinkId?.(this.speaker() ?? '').catch(() => {});
 		void ctx.resume().catch(() => {});
-		const samples = renderTone(TONES[tone], ctx.sampleRate, quiet);
+		const samples = renderTone(TONES[tone], ctx.sampleRate, quiet, pitch);
 		const buffer = ctx.createBuffer(1, samples.length, ctx.sampleRate);
 		buffer.copyToChannel(samples, 0);
 		const source = ctx.createBufferSource();

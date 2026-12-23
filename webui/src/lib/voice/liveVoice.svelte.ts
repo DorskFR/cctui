@@ -12,7 +12,7 @@ import { OwnSound } from './ownSound';
 import { floatToPcm16, frameLevel, rms } from './pcm';
 import type { SpeechPlayer } from './player';
 import { ReplyGate } from './replyGate';
-import { TONE_HZ, type VoiceTone } from './tones';
+import { sessionPitch, TONE_HZ, type VoiceTone } from './tones';
 import type { VadFactory, VadHandle } from './vad';
 import { RoomLevel, TRAIL_MAX_MS, WHISPER_DETECTION, WHISPER_PRE_ROLL_MS } from './whisper';
 
@@ -143,13 +143,15 @@ export interface LiveVoiceDeps {
 	/** The page plays something else aloud (a voice note, a message read out),
 	 *  or dictates elsewhere: what the microphone hears is not for this. */
 	playingElsewhere?: () => boolean;
-	tones?: { unlock(): void; play(tone: VoiceTone, quiet?: boolean): void; release(): void };
+	tones?: { unlock(): void; play(tone: VoiceTone, quiet?: boolean, pitch?: number): void; release(): void };
+	/** The user named another session: they speak with it from now on. */
+	moved?: (sessionId: string, name: string) => void;
 	chunker?: Partial<ChunkerOptions>;
 }
 
-export function voiceSocketUrl(sessionId: string, language: SpokenLanguage = 'auto'): string {
+export function voiceSocketUrl(sessionId: string, language: SpokenLanguage = 'auto', multi = false): string {
 	const lang = language === 'auto' ? '' : `&language=${language}`;
-	return `${wsBase()}/ws/voice?session=${encodeURIComponent(sessionId)}${lang}`;
+	return `${wsBase()}/ws/voice?session=${encodeURIComponent(sessionId)}${lang}${multi ? '&multi=true' : ''}`;
 }
 
 function parse(data: unknown): VoiceServerMsg | null {
@@ -180,6 +182,8 @@ export class LiveVoice {
 
 	private lastSentAt = 0;
 	private sessionId = '';
+	/** The user may name other sessions to speak with. */
+	private multi = false;
 	private opened = false;
 	private retry: Retry | null = null;
 	private attemptAt = 0;
@@ -286,6 +290,7 @@ export class LiveVoice {
 	async start(sessionId: string) {
 		if (this.socket) return;
 		this.sessionId = sessionId;
+		this.multi = this.deps.prefs().multi;
 		this.opened = false;
 		this.conversation = conversationId();
 		this.dealt = 0;
@@ -313,7 +318,7 @@ export class LiveVoice {
 	}
 
 	private open() {
-		const sock = this.deps.connect(voiceSocketUrl(this.sessionId, this.language));
+		const sock = this.deps.connect(voiceSocketUrl(this.sessionId, this.language, this.multi));
 		sock.binaryType = 'arraybuffer';
 		this.socket = sock;
 		this.attemptAt = Date.now();
@@ -652,11 +657,15 @@ export class LiveVoice {
 		this.announce();
 	}
 
+	private get pitch(): number {
+		return this.multi ? sessionPitch(this.sessionId) : 1;
+	}
+
 	private ownSound(frame: Float32Array): OwnSound {
-		const key = `${this.toned} ${frame.length}`;
+		const key = `${this.toned} ${frame.length} ${this.pitch}`;
 		let own = this.ownSounds.get(key);
 		if (!own) {
-			const hz = this.toned.flatMap((t) => TONE_HZ[t]);
+			const hz = this.toned.flatMap((t) => TONE_HZ[t].map((f) => f * this.pitch));
 			own = new OwnSound(hz, frame.length, this.sampleRate);
 			this.ownSounds.set(key, own);
 		}
@@ -888,6 +897,13 @@ export class LiveVoice {
 				this.endAwait();
 				this.show();
 				break;
+			case 'session':
+				this.endAwait();
+				this.deps.player.stop();
+				this.minGen = Math.max(this.minGen, this.lineGen + 1);
+				this.sessionId = msg.session_id;
+				this.deps.moved?.(msg.session_id, msg.name);
+				break;
 			case 'listen':
 				this.chunker.setLivePartMs(msg.part_ms);
 				this.chunker.setMinPartMs(msg.min_part_ms ?? null);
@@ -913,7 +929,7 @@ export class LiveVoice {
 		this.toned = this.toning ? [...new Set([...this.toned, tone])].sort() : [tone];
 		this.tonedAt = Date.now();
 		this.someone = 0;
-		this.deps.tones?.play(tone, this.whisper);
+		this.deps.tones?.play(tone, this.whisper, this.pitch);
 	}
 
 	/** The reply the user talked over is stale once their message is out:
