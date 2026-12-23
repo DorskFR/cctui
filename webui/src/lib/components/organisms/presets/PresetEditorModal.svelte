@@ -48,10 +48,12 @@
 	let busy = $state(false);
 	let failure = $state('');
 	let clearFiles = $state(false);
+	let promptEl = $state<HTMLTextAreaElement | null>(null);
 
 	const att = new PromptAttachments({
 		input: () => form.spawn.prompt,
 		setInput: (text) => (form.spawn.prompt = text),
+		el: () => promptEl,
 		enabled: () => !busy && hasFeature('uploads')
 	});
 	const problems = $derived(formProblems(form, { schedule, dispatcher, external }));
@@ -98,7 +100,7 @@
 				</Callout>
 				<PresetEnvFields bind:form {problems} />
 			{:else}
-				<PresetSpawnFields bind:form {att} {problems} {schedule} showErrors={tried} {storedFiles} bind:clearFiles />
+				<PresetSpawnFields bind:form {att} {problems} {schedule} showErrors={tried} {storedFiles} bind:clearFiles bind:promptEl />
 			{/if}
 
 			{#if schedule}

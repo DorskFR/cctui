@@ -2751,6 +2751,7 @@
 	"attach_too_large": "« {name} » dépasse la limite de {cap} par fichier. Retirez-le ou choisissez un fichier plus petit.",
 	"attach_heic_unsupported": "Impossible de convertir « {name} » : ce navigateur ne lit pas les photos HEIC. Réglez l’appareil photo sur JPEG (« Le plus compatible ») ou choisissez une autre image.",
 	"attach_pick_lost": "Le navigateur a rechargé la page pendant que l’appareil photo ou le sélecteur de fichiers était ouvert : le fichier a été perdu. Réessayez, ou choisissez la photo depuis la galerie.",
+	"attach_insert_as_text": "Insérer {name} comme texte",
 	"conversation_keepalive_tick": "Tick de maintien du cache",
 	"drawer_keepalive_label": "Garder le cache chaud…",
 	"keepalive_enable": "Envoyer des ticks de maintien",

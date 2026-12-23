@@ -44,6 +44,7 @@ export function mergeFilesRenamed(
 			let n = 2;
 			while (taken.has(`${stem}-${n}${ext}`)) n++;
 			file = new File([f], `${stem}-${n}${ext}`, { type: f.type, lastModified: f.lastModified });
+			if (isMaskedPaste(f)) markMaskedPaste(file);
 		}
 		taken.add(file.name);
 		added.push(file);
@@ -143,7 +144,44 @@ export function maskedPaste(
 ): File | null {
 	if (!text || text.length < PASTE_MASK_CHARS) return null;
 	const name = `paste-${nextPasteIndex(files, draft, used)}.txt`;
-	return new File([text], name, { type: 'text/plain' });
+	const file = new File([text], name, { type: 'text/plain' });
+	markMaskedPaste(file);
+	return file;
+}
+
+// The name alone does not tell: a user can attach a file called `paste-1.txt`.
+const maskedPastes = new WeakSet<File>();
+export const markMaskedPaste = (file: File): void => void maskedPastes.add(file);
+export const isMaskedPaste = (file: File): boolean => maskedPastes.has(file);
+
+/** The text of a masked paste as a field would have held it. */
+export async function maskedPasteText(file: File): Promise<string> {
+	// `File.text()` would drop a leading byte order mark.
+	const text = new TextDecoder('utf-8', { ignoreBOM: true }).decode(await file.arrayBuffer());
+	// A textarea counts a CRLF as one character, so keeping it would shift every caret.
+	return text.replace(/\r\n?/g, '\n');
+}
+
+/** Put `body` into `text` at `caret` (end when omitted) and drop the `[name]`
+ *  tokens. A token the caret touches is replaced where it stands. */
+export function expandFileToken(
+	text: string,
+	name: string,
+	body: string,
+	caret?: number
+): { text: string; caret: number } {
+	const token = `[${name}]`;
+	const at = Math.max(0, Math.min(text.length, caret ?? text.length));
+	const near = text.indexOf(token, Math.max(0, at - token.length));
+	const touched = near !== -1 && near <= at;
+	const strip = (s: string) => s.split(` ${token}`).join('').split(token).join('');
+	const before = text.slice(0, touched ? near : at);
+	const after = text.slice(touched ? near + token.length : at);
+	const head = before.startsWith(token) ? strip(before).replace(/^ +/, '') : strip(before);
+	const tail = strip(after);
+	const gap = (l: string, r: string) => (/\S$/.test(l) && /^\S/.test(r) ? ' ' : '');
+	const upTo = head + gap(head, body) + body;
+	return { text: upTo + gap(body, tail) + tail, caret: upTo.length };
 }
 
 /** Point each `[name]` token at the name staging actually gave the file.

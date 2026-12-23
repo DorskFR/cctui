@@ -2751,6 +2751,7 @@
 	"attach_too_large": "“{name}” is larger than the {cap} per-file limit. Remove it or pick a smaller file.",
 	"attach_heic_unsupported": "Could not convert “{name}”: this browser cannot read HEIC photos. Set the camera to JPEG (“Most Compatible”) or pick another image.",
 	"attach_pick_lost": "The browser reloaded the page while the camera or file picker was open, so the file was lost. Try again, or pick the photo from the gallery.",
+	"attach_insert_as_text": "Insert {name} as text",
 	"conversation_keepalive_tick": "Cache keep-alive tick",
 	"drawer_keepalive_label": "Keep cache warm…",
 	"keepalive_enable": "Send keep-alive ticks",
