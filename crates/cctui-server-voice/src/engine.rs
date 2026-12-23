@@ -872,7 +872,7 @@ impl<B: VoiceBackend> Ear<B> {
         self.settled(claim_of(&self.claim), true).await
     }
 
-    async fn answer(&mut self, session: &str) -> Heard {
+    async fn answer(&self, session: &str) -> Heard {
         let Some(desk) = self.backend.desk() else { return Heard::Partial };
         let Some(route) = at_desk(&desk, |d| d.choose(session)) else { return Heard::Partial };
         match self.follow_route(&desk, route).await {
@@ -2827,19 +2827,22 @@ mod tests {
                 state(VoiceState::Speaking),
                 Outbound::Control(VoiceServerMsg::SpeakStart {
                     line_id: "1-1".into(),
-                    text: "Sure.".into()
+                    text: "Sure.".into(),
+                    session_id: None,
                 }),
                 Outbound::Audio(Bytes::from_static(b"Sure.")),
                 Outbound::Control(VoiceServerMsg::SpeakEnd { line_id: "1-1".into() }),
                 Outbound::Control(VoiceServerMsg::SpeakStart {
                     line_id: "1-2".into(),
-                    text: "Here is one.".into()
+                    text: "Here is one.".into(),
+                    session_id: None,
                 }),
                 Outbound::Audio(Bytes::from_static(b"Here is one.")),
                 Outbound::Control(VoiceServerMsg::SpeakEnd { line_id: "1-2".into() }),
                 Outbound::Control(VoiceServerMsg::SpeakStart {
                     line_id: "1-3".into(),
-                    text: "two".into()
+                    text: "two".into(),
+                    session_id: None,
                 }),
                 Outbound::Audio(Bytes::from_static(b"two")),
                 Outbound::Control(VoiceServerMsg::SpeakEnd { line_id: "1-3".into() }),
@@ -3986,7 +3989,7 @@ mod tests {
         h
     }
 
-    async fn say_to(h: &mut Harness, text: &'static str) {
+    async fn say_to(h: &Harness, text: &'static str) {
         h.inbound.send(Inbound::Audio(Bytes::from_static(text.as_bytes()))).await.unwrap();
     }
 
@@ -3997,12 +4000,12 @@ mod tests {
     #[tokio::test]
     async fn the_first_message_after_a_spoken_switch_can_be_taken_back_for_a_second() {
         let mut h = bubbles().await;
-        say_to(&mut h, "Home, is it done?").await;
+        say_to(&h, "Home, is it done?").await;
         h.collect_until(is_hold).await;
         h.inbound.send(Inbound::Control(VoiceClientMsg::Cancel {})).await.unwrap();
         tokio::time::sleep(TAKE_BACK + Duration::from_millis(300)).await;
         assert!(Mock::log(&h.mock.sent).is_empty());
-        say_to(&mut h, "Work, is it done?").await;
+        say_to(&h, "Work, is it done?").await;
         h.collect_until(|f| matches!(f, Outbound::Control(VoiceServerMsg::Hold { .. }))).await;
         assert!(Mock::log(&h.mock.sent).is_empty(), "not before the second is over");
         h.collect_until(|f| matches!(f, Outbound::Control(VoiceServerMsg::Delivered { .. }))).await;
@@ -4013,14 +4016,14 @@ mod tests {
     #[tokio::test]
     async fn stop_takes_it_back_and_anything_else_lets_it_go_first() {
         let mut h = bubbles().await;
-        say_to(&mut h, "Home, is it done?").await;
+        say_to(&h, "Home, is it done?").await;
         h.collect_until(is_hold).await;
-        say_to(&mut h, "Stop.").await;
+        say_to(&h, "Stop.").await;
         tokio::time::sleep(TAKE_BACK + Duration::from_millis(300)).await;
         assert!(Mock::log(&h.mock.sent).is_empty());
-        say_to(&mut h, "Work, is it done?").await;
+        say_to(&h, "Work, is it done?").await;
         h.collect_until(|f| matches!(f, Outbound::Control(VoiceServerMsg::Hold { .. }))).await;
-        say_to(&mut h, "And the tests?").await;
+        say_to(&h, "And the tests?").await;
         tokio::time::sleep(Duration::from_millis(300)).await;
         let sent = Mock::log(&h.mock.sent);
         assert_eq!(sent.len(), 2);
@@ -4030,7 +4033,7 @@ mod tests {
     #[tokio::test]
     async fn an_unclear_call_is_answered_with_a_tap() {
         let mut h = bubbles().await;
-        say_to(&mut h, "Home what is left?").await;
+        say_to(&h, "Home what is left?").await;
         let ask = VoiceServerMsg::Ask {
             text: "Home what is left?".into(),
             sessions: vec!["h".into(), "w".into()],
@@ -4082,7 +4085,7 @@ mod tests {
         h.signals.send(Signal::Superseded { from: "h".into(), heir }).await.unwrap();
         let known = VoiceServerMsg::Superseded { from: "h".into(), to: "h2".into() };
         h.collect_until(|f| *f == Outbound::Control(known.clone())).await;
-        say_to(&mut h, "Switch to home.").await;
+        say_to(&h, "Switch to home.").await;
         let moved = VoiceServerMsg::Session {
             session_id: "h2".into(),
             name: "Home".into(),

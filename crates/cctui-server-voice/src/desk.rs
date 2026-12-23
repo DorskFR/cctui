@@ -684,11 +684,12 @@ impl Desk {
         let ids = |names: &[Named]| names.iter().map(|s| s.id.clone()).collect();
         Some(match self.question.as_ref()? {
             Question::Which(names, text) => (text.clone().unwrap_or_default(), ids(names)),
-            Question::Meant { text, .. } => (text.clone(), ids(&self.roster)),
             Question::Sure { to, no, .. } => {
                 (no.clone(), vec![to.id.clone(), self.focus.id.clone()])
             }
-            Question::Nobody { text, .. } => (text.clone(), ids(&self.roster)),
+            Question::Meant { text, .. } | Question::Nobody { text, .. } => {
+                (text.clone(), ids(&self.roster))
+            }
             Question::Open { text } => (text.clone(), vec![self.focus.id.clone()]),
         })
     }
