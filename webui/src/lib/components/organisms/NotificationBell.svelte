@@ -1,13 +1,10 @@
 <script lang="ts">
 	import { tick, untrack } from 'svelte';
-	import { goto } from '$app/navigation';
 	import { Button, ConfirmModal, NotificationCenter, Switch } from '@dorsk/tsumikit';
 	import { errMessage } from '#lib/api.ts';
 	import {
-		DETAILS,
 		REDISPATCH,
 		failedDispatchOf,
-		failureHref,
 		isUnread,
 		notifications,
 		stateLabel,
@@ -44,16 +41,7 @@
 		settleMs?: number;
 	} = $props();
 
-	type Tab = 'waiting' | 'news';
-
-	/** Settled when the panel opens, then changed by the user only. */
-	let tab = $state<Tab>('news');
-	$effect.pre(() => {
-		if (!open) tab = waiting.count > 0 ? 'waiting' : 'news';
-	});
 	let rows = $state.raw<SeenRow[]>([]);
-	/** Arrived since the panel opened and not in `rows` yet. */
-	let fresh = $state(0);
 	let answers = new Map<string, string>();
 	/** When rows last moved: a press aimed before that lands on another row. */
 	let movedAt = 0;
@@ -71,12 +59,11 @@
 		const items = waiting.items;
 		if (!open) return;
 		untrack(() => {
-			const { rows: next, fresh: held } = followRows(
+			const next = followRows(
 				rows,
 				items,
 				(id) => answers.get(id) ?? m.waiting_settled()
 			);
-			fresh = held;
 			const changed = next.some(
 				(r, n) =>
 					rows[n] &&
@@ -97,25 +84,16 @@
 	function onopenchange(isOpen: boolean) {
 		if (!isOpen) {
 			rows = [];
-			fresh = 0;
 			answers.clear();
 			return;
 		}
 		refresh();
 	}
 
-	async function showFresh() {
-		rows = waiting.items.map((item) => ({ item }));
-		fresh = 0;
-		movedAt = performance.now();
-		await tick();
-		document.querySelector(ROW)?.scrollIntoView({ block: 'nearest' });
-	}
-
 	/** A press meant for what was there before must neither answer nor open the
 	 *  row that is there now, and nothing is approved while its text is cut. */
 	function guardPress(e: MouseEvent) {
-		if (!open || tab !== 'waiting') return;
+		if (!open) return;
 		const target = e.target as Element;
 		const row = target.closest?.(ROW);
 		if (!row) return;
@@ -125,7 +103,7 @@
 		const unread =
 			/^(allow|approve|option:)/.test(action) &&
 			!!text &&
-			text.scrollHeight > text.clientHeight + 1;
+			(text.scrollHeight > text.clientHeight + 1 || text.scrollWidth > text.clientWidth + 1);
 		if (!early && !unread) return;
 		e.preventDefault();
 		e.stopPropagation();
@@ -133,20 +111,15 @@
 	}
 
 	const listed = $derived(new Set(waiting.items.map((i) => i.ref_id)));
-	/** An answer still due is listed under Waiting only. */
+	/** An answer still due is listed once, on top. */
 	const news = $derived(
 		store.items.filter((n) => !listed.has(n.id) && !(n.subject_id && listed.has(n.subject_id)))
 	);
-	const items = $derived(
-		tab === 'waiting'
-			? rows.map((r) => waitingRow(r.item, r.state, noticeIsUnread(r.item.ref_id)))
-			: news.map(toItem)
-	);
-	const freshNews = $derived(news.filter(isUnread).length);
-	const tabs = $derived([
-		{ id: 'waiting', label: m.waiting_tab(), count: waiting.count || undefined },
-		{ id: 'news', label: m.waiting_tab_news(), count: freshNews || undefined }
+	const items = $derived([
+		...rows.map((r) => waitingRow(r.item, r.state, noticeIsUnread(r.item.ref_id))),
+		...news.map(toItem)
 	]);
+	const freshNews = $derived(news.filter(isUnread).length);
 
 	function refresh() {
 		void waiting.load().catch((e) => toasts.error(m.waiting_load_failed({ error: errMessage(e) })));
@@ -196,13 +169,9 @@
 	});
 
 	async function onaction(id: string, action: string) {
-		if (tab === 'waiting') return answer(id, action);
+		if (rows.some((r) => waitingId(r.item) === id)) return answer(id, action);
 		const notice = store.items.find((n) => n.id === id);
 		const failed = notice ? failedDispatchOf(notice) : null;
-		if (failed && action === DETAILS) {
-			open = false;
-			return goto(failureHref(failed));
-		}
 		if (failed && action === REDISPATCH) return rerun(failed);
 		const out = await store.act(id, action);
 		if (out.kind === 'elsewhere') {
@@ -280,11 +249,6 @@
 <svelte:document onclickcapture={guardPress} />
 
 {#snippet footer()}
-	{#if tab === 'waiting' && fresh > 0}
-		<Button variant="primary" size="sm" onclick={showFresh}>
-			{m.waiting_show_new({ count: fresh })}
-		</Button>
-	{/if}
 	<Switch
 		size="sm"
 		label={m.notif_desktop_toggle()}
@@ -301,31 +265,25 @@
 {/snippet}
 
 <NotificationCenter
+	compact
 	{items}
-	{tabs}
-	{tab}
-	ontabchange={(id) => (tab = id as Tab)}
 	unread={waiting.count}
 	dot={freshNews > 0}
 	dotLabel={m.waiting_bell_news()}
-	loading={tab === 'waiting' ? waiting.loading && waiting.count === 0 : store.loading}
-	hasMore={tab === 'news' && store.hasMore}
+	loading={store.loading || (waiting.loading && waiting.count === 0)}
+	hasMore={store.hasMore}
 	bind:open
 	title={m.notif_center_title()}
 	markAll={false}
-	headerAction={tab === 'news'
-		? {
-				icon: 'trash',
-				label: m.notif_clear_all(),
-				disabled: news.length === 0,
-				onclick: () => void clearAll()
-			}
-		: undefined}
+	headerAction={{
+		icon: 'trash',
+		label: m.notif_clear_all(),
+		disabled: news.length === 0,
+		onclick: () => void clearAll()
+	}}
 	closeLabel={m.notif_center_close()}
-	emptyTitle={tab === 'waiting' ? m.waiting_empty_title() : m.notif_center_empty_title()}
-	emptyDescription={tab === 'waiting'
-		? m.waiting_empty_description()
-		: m.notif_center_empty_description()}
+	emptyTitle={m.notif_center_empty_title()}
+	emptyDescription={m.notif_center_empty_description()}
 	placement="bottom-end"
 	{onopenchange}
 	{onaction}
@@ -333,7 +291,7 @@
 	onloadmore={() => void store.loadMore().catch(() => {})}
 	{onvisible}
 	{onitemopen}
-	ondismiss={tab === 'news' ? ondismiss : undefined}
+	{ondismiss}
 	{footer}
 />
 

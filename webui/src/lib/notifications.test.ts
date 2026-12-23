@@ -356,8 +356,8 @@ describe('notice targets', () => {
 		expect(noticeHref(failure({ subject_kind: 'user_action' }))).toBeUndefined();
 	});
 
-	it('a failed dispatch offers re-dispatch and details until it is closed', () => {
-		expect(toItem(failure()).actions?.map((a) => a.id)).toEqual(['redispatch', 'details']);
+	it('a failed dispatch offers to run again until it is closed, and opens its record', () => {
+		expect(toItem(failure()).actions?.map((a) => a.id)).toEqual(['redispatch']);
 		expect(toItem(notice('n2', { kind: 'system_alert', actions: [] })).actions).toEqual([]);
 		expect(toItem(failure({ state: 'resolved', decision: 'dismissed' })).actions).toEqual([]);
 	});

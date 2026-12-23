@@ -56,9 +56,9 @@ const KIND_ICON: Record<WaitingKind, IconName> = {
 	link_message: 'link'
 };
 
-/** Fits the row's two lines on the narrowest phone at normal text size, so
- *  nothing hides behind "Show more" next to a button that approves. */
-const FITS = 64;
+/** Fits the row's one line of text beside its actions on the narrowest phone at
+ *  normal text size, so nothing is cut next to a link that approves. */
+const FITS = 26;
 
 /** Rough width in narrow letters: capitals are wider, CJK and emoji double. */
 function widthOf(text: string): number {
@@ -129,6 +129,8 @@ export function waitingRow(i: WaitingItem, state?: string, unread = false): Noti
 		icon: KIND_ICON[i.kind] ?? 'help',
 		tone: i.blocking ? 'warn' : 'info',
 		unread: unread && !state,
+		group: m.waiting_group(),
+		fixed: true,
 		state,
 		actions: state ? [] : waitingActions(i),
 		href: waitingHref(i)
@@ -254,14 +256,13 @@ export interface SeenRow {
 	state?: string;
 }
 
-/** The open panel's rows. Nothing moves up into the place of a row that was
- *  answered, and what arrives is held in `fresh` until the user asks for it.
- *  With nothing left to answer there is nothing to protect: it shows at once. */
+/** The open panel's rows: what arrives goes on top, and a row that was answered
+ *  stays in its place and says so. */
 export function followRows(
 	seen: SeenRow[],
 	items: WaitingItem[],
 	stateOf: (id: string) => string
-): { rows: SeenRow[]; fresh: number } {
+): SeenRow[] {
 	const open = new Map(items.map((i) => [waitingId(i), i]));
 	const rows = seen.map((r) => {
 		const id = waitingId(r.item);
@@ -269,8 +270,7 @@ export function followRows(
 		open.delete(id);
 		return now ? { item: now } : { item: r.item, state: r.state ?? stateOf(id) };
 	});
-	if (open.size && rows.every((r) => r.state)) return { rows: items.map((item) => ({ item })), fresh: 0 };
-	return { rows, fresh: open.size };
+	return [...[...open.values()].map((item) => ({ item })), ...rows];
 }
 
 let socket: WaitingSource | null = null;
