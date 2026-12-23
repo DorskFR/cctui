@@ -28,6 +28,9 @@ const LEAD: &[&[&str]] = &[
     &["can", "you"],
     &["could", "you"],
     &["would", "you"],
+    &["can", "i"],
+    &["could", "i"],
+    &["est", "ce", "que", "je", "peux"],
     &["i", "want", "to"],
     &["i", "d", "like", "to"],
     &["i", "would", "like", "to"],
@@ -64,6 +67,14 @@ const SWITCH: &[&[&str]] = &[
     &["speak", "to"],
     &["speak", "with"],
     &["talk", "with"],
+    &["change", "to"],
+    &["over", "to"],
+    &["connect", "me", "to"],
+    &["connect", "me", "with"],
+    &["retour", "a"],
+    &["retour", "sur"],
+    &["passer", "a"],
+    &["passer", "sur"],
     &["parle", "avec"],
     &["parler", "avec"],
     &["bascule", "sur"],
@@ -99,7 +110,6 @@ const ASKED: &[&str] = &[
     "where", "whether", "which", "who", "why", "combien", "comment", "d", "de", "est", "ou",
     "pourquoi", "qu", "quand", "que", "quel", "quelle", "quels", "quelles", "s", "si",
 ];
-/// What follows a name when the session is spoken to without a pause.
 /// What opens a request right after a short name, without a pause: likely
 /// enough to ask, never to send.
 const REQUEST: &[&[&str]] = &[
@@ -183,6 +193,8 @@ const REQUEST: &[&[&str]] = &[
     &["regarde"],
     &["ouvre"],
     &["ferme"],
+    &["tu"],
+    &["ca"],
 ];
 /// Names that are also words a sentence begins with: only what follows tells
 /// whether someone is called. Any other name at the start is a call.
@@ -204,7 +216,13 @@ const AROUND: &[&str] = &[
     "meant", "mean", "sorry", "no", "non", "pas", "toi", "c", "etait", "pour", "je", "parlais",
     "a", "avec", "voulais", "dire", "actually", "wait", "oops", "pardon", "the", "session",
 ];
+/// Said to someone along with the name, before or after it.
+const GREETS: &[&str] = &[
+    "hey", "hi", "hello", "ok", "okay", "and", "so", "et", "yes", "yeah", "oui", "thank", "thanks",
+    "good", "job", "merci", "salut", "bonjour", "bravo",
+];
 const CORRECTS: &[&str] = &["no", "non", "not", "sorry", "pardon", "oops"];
+/// What follows a name when the session is spoken to without a pause.
 const SPOKEN_TO: &[&[&str]] = &[
     &["can", "you"],
     &["could", "you"],
@@ -1358,10 +1376,7 @@ impl Desk {
     fn called(&mut self, said: &Said<'_>) -> Option<Route> {
         let heard = &said.heard;
         let opener = |s: &Named| name_words(&s.name).iter().any(|w| OPENERS.contains(&w.as_str()));
-        let start = heard
-            .iter()
-            .take_while(|w| matches!(**w, "hey" | "ok" | "okay" | "hi" | "and" | "so"))
-            .count();
+        let start = heard.iter().take_while(|w| GREETS.contains(w)).count();
         let first = heard.get(start)?;
         if EVERYONE.contains(first) && said.pause_after(start + 1) {
             self.question = Some(Question::Which(self.roster.clone(), said.after(start + 1)));
@@ -1406,13 +1421,16 @@ impl Desk {
             return None;
         }
         let last = heard.len() - 1;
-        if last > start
-            && said.pause_after(last)
+        if last > 0
             && let Some(to) = self.named(heard[last])
             && to.id != self.focus.id
         {
-            let before = said.text[..said.ends[last - 1]].trim().to_owned();
-            return Some(self.make_sure(to, None, Some(before), said.text));
+            let ordinary = |w: &&str| !AROUND.contains(w) && !GREETS.contains(w);
+            if said.pause_after(last) || !opener(&to) || !heard[..last].iter().any(ordinary) {
+                let says = heard[..last].iter().any(|w| !AROUND.contains(w));
+                let before = said.text[..said.ends[last - 1]].trim().to_owned();
+                return Some(self.make_sure(to, None, says.then_some(before), said.text));
+            }
         }
         // "Nora, …" with a Nova around.
         if said.pause_after(start + 1) && first.len() >= 4 && !EVERYDAY.contains(first) {
@@ -1463,6 +1481,14 @@ impl Desk {
             let from = start + verb.max(1);
             let (found, used) = self.look(&heard[from..]);
             let end = from + used;
+            if self.fixed
+                && let Found::One(to) = &found
+                && let Some("and" | "et") = heard.get(end).copied()
+                && let Some(other) = heard.get(end + 1).and_then(|w| self.named(w))
+                && other.id != to.id
+            {
+                return self.resolve(Found::Many(vec![to.clone(), other]), said.after(end + 2));
+            }
             if used == 0 {
                 let sound = self.by_sound(&heard[from..], SOUND_WORDS).filter(|(_, n)| {
                     let next = heard.get(from + n);
@@ -2201,6 +2227,10 @@ mod tests {
             ("Novah, run the tests", "n", "run the tests"),
             ("Homme, run the tests", "h", "run the tests"),
             ("go to home and delete the logs", "h", "and delete the logs"),
+            ("yes home delete it", "h", "delete it"),
+            ("can you restart the server nova", "n", "can you restart the server"),
+            ("thank you home", "h", "thank you"),
+            ("home tu as fini", "h", "tu as fini"),
         ] {
             let mut d = bubbles();
             assert!(says(&d.route(text)).ends_with("yes or no?"), "{text}");
@@ -2214,12 +2244,24 @@ mod tests {
             "I want to speak with nova",
             "bascule sur nova",
             "parle avec nova",
+            "can I talk to Nova please",
+            "change to nova",
+            "merci nova",
+            "est-ce que je peux parler à nova",
+            "retour à nova",
         ] {
             let mut d = bubbles();
             assert_eq!(d.route(text), Route::Moved, "{text}");
             assert_eq!(d.focus().id, "n", "{text}");
         }
+        for text in ["hello home", "et toi home", "à home", "for home"] {
+            assert!(says(&bubbles().route(text)).ends_with("yes or no?"), "{text}");
+        }
         for text in [
+            "Take me home.",
+            "Let's go home",
+            "I will be back home",
+            "Yes, home page first.",
             "Notes, please.",
             "Work on the tests.",
             "Home page is slow.",
@@ -2236,6 +2278,7 @@ mod tests {
             "Home, check the backup and Nova, run the tests",
             "Home and Nova, stop",
             "Everyone, stop",
+            "ask home and nova for a status",
             "Nova, Home and Work are the three names",
         ] {
             let mut d = bubbles();
