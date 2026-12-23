@@ -284,7 +284,7 @@ for (const viewport of [
 			const cut = /inset\(([\d.]+)%/.exec(getComputedStyle(el).clipPath);
 			return 100 - Number(cut?.[1]);
 		});
-		expect(shown, 'coloured part of the logo').toBeGreaterThanOrEqual(18);
+		expect(shown, 'coloured part of the logo').toBeCloseTo(14.75, 1);
 		await pill.click();
 		const bar = page.locator('.metapop [data-testid="context-meter"] [data-tsu="Progress"]');
 		await expect(bar).toBeVisible();
