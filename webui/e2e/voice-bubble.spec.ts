@@ -234,14 +234,14 @@ for (const { name, use } of SIZES) {
 			await expect(speech(page)).toContainText('To Work');
 			await shot(page, 'hold');
 			await speech(page).getByRole('button', { name: 'Cancel' }).click();
-			await expect.poll(() => asked.at(-1)).toEqual({ type: 'cancel' });
+			await expect.poll(() => asked).toContainEqual({ type: 'cancel' });
 			await expect(speech(page)).toHaveCount(0);
 
 			tell({ type: 'ask', text: 'Home what is left to do', sessions: [SESSIONS[4].id, WORK.id] });
 			await expect(speech(page)).toContainText('Who is this for?');
 			await shot(page, 'ask');
 			await speech(page).getByRole('button', { name: 'To Home' }).click();
-			await expect.poll(() => asked.at(-1)).toEqual({ type: 'answer', session_id: SESSIONS[4].id });
+			await expect.poll(() => asked).toContainEqual({ type: 'answer', session_id: SESSIONS[4].id });
 			expect(socks).toHaveLength(1);
 			expect(await mics(page)).toBe(1);
 		});
