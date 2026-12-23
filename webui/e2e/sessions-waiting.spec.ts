@@ -143,7 +143,7 @@ for (const [name, size] of [
 			await expect(page.getByText('Weekly limit reset')).toBeVisible();
 			await page.waitForTimeout(SETTLED);
 			// Text that turns out longer than expected: the press itself is refused.
-			await page.locator('[data-tsu="NotificationItem"] p').last().evaluate((el) => (el.style.cssText = 'display:block;height:1em;overflow:hidden;width:4em'));
+			await page.locator('[data-tsu="NotificationItem"] p', { hasText: 'git push' }).evaluate((el) => (el.style.cssText = 'display:block;height:1em;overflow:hidden;width:4em'));
 			await page.getByRole('button', { name: 'Allow', exact: true }).click();
 			await expect(page.getByText(/Read the whole text first/)).toBeVisible();
 			expect(app.sent.filter((f) => f.type === 'permission_response')).toHaveLength(0);
