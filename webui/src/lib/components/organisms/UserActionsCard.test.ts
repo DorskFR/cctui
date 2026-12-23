@@ -12,6 +12,7 @@ afterEach(() => {
 	if (comp) unmount(comp);
 	comp = null;
 	document.body.innerHTML = '';
+	localStorage.clear();
 });
 
 const action = (over: Partial<UserAction>): UserAction => ({
@@ -27,9 +28,9 @@ const action = (over: Partial<UserAction>): UserAction => ({
 	resolved_by: over.resolved_by ?? null
 });
 
-async function render(actions: UserAction[], interactive = true) {
+async function render(actions: UserAction[], interactive = true, scope?: string) {
 	const ontick = vi.fn();
-	comp = mount(UserActionsCard, { target: document.body, props: { actions, interactive, ontick } });
+	comp = mount(UserActionsCard, { target: document.body, props: { actions, interactive, ontick, scope } });
 	await flush();
 	return ontick;
 }
@@ -211,6 +212,30 @@ describe('UserActionsCard', () => {
 		expect(own.length).toBeGreaterThan(5);
 		const clashes = own.filter((c) => reserved.has(c));
 		expect(clashes).toEqual([]);
+	});
+
+	it('folds to its heading per session, and only a new blocking item opens it again', async () => {
+		const items = [action({ id: 'a' }), action({ id: 'b', blocking: true })];
+		const show = async (actions: UserAction[], scope?: string) => {
+			if (comp) unmount(comp);
+			await render(actions, true, scope);
+			return mustFind(/Needs you/);
+		};
+		const head = await show(items, 's1');
+		expect(head.getAttribute('aria-expanded')).toBe('true');
+		head.click();
+		await flush();
+		expect(head.getAttribute('aria-expanded')).toBe('false');
+		expect(document.querySelector('[data-ua-row]')?.closest('[hidden]')).not.toBeNull();
+
+		const plain = action({ id: 'c' });
+		const more = await show([...items, plain], 's1');
+		expect(more.getAttribute('aria-expanded')).toBe('false');
+		expect(more.textContent).toContain('3');
+		expect((await show(items, 's2')).getAttribute('aria-expanded'), 'another session').toBe('true');
+		expect((await show(items)).getAttribute('aria-expanded'), 'above the composer').toBe('true');
+		const urgent = [...items, plain, action({ id: 'd', blocking: true })];
+		expect((await show(urgent, 's1')).getAttribute('aria-expanded')).toBe('true');
 	});
 
 	it('renders nothing when no item is open', async () => {
