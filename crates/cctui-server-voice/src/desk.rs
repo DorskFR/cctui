@@ -9,8 +9,6 @@ const SPOKEN_WORDS: usize = 6;
 const LISTED: usize = 5;
 /// Longest run of words tried as a name.
 const NAME_WORDS: usize = 6;
-/// "switch to …" followed by more words than this is a message, not a command.
-const COMMAND_WORDS: usize = 9;
 /// What a session that got a message by mistake is told: stopping its turn
 /// could cut work the message had nothing to do with.
 const TAKEN_BACK: &str =
@@ -53,8 +51,9 @@ const TAIL: &[&[&str]] = &[
 ];
 /// Clear enough that a name nobody has is a mistake, not a message.
 const SWITCH_ONLY: &[&[&str]] =
-    &[&["switch", "over", "to"], &["switch", "back", "to"], &["switch", "to"]];
+    &[&["switch", "over", "to"], &["switch", "back", "to"], &["switch", "to"], &["switch"]];
 const SWITCH: &[&[&str]] = &[
+    &["switch"],
     &["switch", "over", "to"],
     &["switch", "back", "to"],
     &["switch", "to"],
@@ -157,8 +156,50 @@ const LIST: &[&str] = &[
     "liste les sessions",
     "quelles sessions",
 ];
-const YES: &[&str] = &["yes", "yeah", "yep", "yes please", "correct", "oui"];
-const NO: &[&str] = &["no", "nope", "non"];
+/// An answer made of these words only.
+const YES: &[&str] = &["yes", "yeah", "yep", "please", "correct", "right", "sure", "oui"];
+const NO: &[&str] = &["no", "nope", "nah", "non", "thanks", "merci"];
+/// "Ask me …", "tell the user …" name no session.
+const NOBODY: &[&str] = &[
+    "me",
+    "him",
+    "her",
+    "them",
+    "it",
+    "us",
+    "you",
+    "yourself",
+    "everyone",
+    "everybody",
+    "someone",
+    "somebody",
+    "people",
+    "users",
+    "the",
+    "my",
+    "your",
+    "that",
+    "this",
+    "if",
+    "for",
+    "about",
+    "to",
+    "l",
+    "la",
+    "le",
+    "les",
+    "moi",
+    "lui",
+    "nous",
+    "question",
+    "questions",
+];
+/// Longest run of words tried as a misheard name.
+const SOUND_WORDS: usize = 4;
+/// More sessions than this are not read out as a choice.
+const CHOICES: usize = 4;
+/// So many that the user has named none.
+const MANY: usize = 15;
 const CANCEL: &[&str] =
     &["cancel", "never mind", "nevermind", "forget it", "annule", "laisse tomber"];
 /// At the end of a message they take it all back.
@@ -178,6 +219,8 @@ const COMMON: &[&str] = &[
 pub struct Named {
     pub id: String,
     pub name: String,
+    /// A helper another open session started: looked for by name last.
+    pub helper: bool,
 }
 
 /// What to do with a message the user said.
@@ -211,6 +254,11 @@ enum Question {
     /// heard: then it gets `yes`, taken back from `from` if set. If not, `no`
     /// goes to the session in focus.
     Sure { to: Named, from: Option<Named>, yes: Option<String>, no: String },
+    /// `rest` was for a session called something nobody is called. If not,
+    /// `text` goes to the session in focus.
+    Nobody { rest: Option<String>, text: String },
+    /// The session in focus waits for an answer on screen, which `text` closes.
+    Open { text: String },
 }
 
 /// How many of the words `heard` starts with are one of `phrases`.
@@ -251,6 +299,12 @@ pub struct Desk {
     hinted: bool,
     voices: Vec<String>,
     given: HashMap<String, Option<String>>,
+    /// Misheard names the user confirmed, by session.
+    learned: HashMap<String, String>,
+    /// The one the question in progress is about.
+    learning: Option<String>,
+    /// The user wants the last message sent although it closes a question.
+    closing: bool,
 }
 
 const fn fold(c: char) -> char {
@@ -340,6 +394,9 @@ fn digit(word: &str) -> &str {
     const NUMBERS: [&str; 9] =
         ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine"];
     const DIGITS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
+    if word == "too" {
+        return "2";
+    }
     NUMBERS.iter().position(|n| *n == word).map_or(word, |i| DIGITS[i])
 }
 
@@ -372,6 +429,61 @@ fn named_by(heard: &[&str], name: &[String]) -> bool {
     true
 }
 
+/// How a name sounds: its consonants, alike ones as one, and whether it opens
+/// with a vowel. Digits a model puts for syllables ("cc2e4") count as those,
+/// one at the end as a number.
+fn sound(word: &str) -> String {
+    let c: Vec<char> = word.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < c.len() {
+        let next = c.get(i + 1).copied().unwrap_or(' ');
+        let (code, taken) = match (c[i], next) {
+            ('t', 'c') if c.get(i + 2) == Some(&'h') => ("C", 3),
+            ('c' | 's', 'h') => ("C", 2),
+            ('p', 'h') => ("F", 2),
+            ('c', 'e' | 'i' | 'y') | ('s' | 'z', _) => ("S", 1),
+            ('g', 'e' | 'i') | ('j', _) => ("J", 1),
+            ('c' | 'k' | 'q' | 'g', _) => ("K", 1),
+            ('x', _) => ("KS", 1),
+            ('d' | 't', _) => ("T", 1),
+            ('b' | 'p', _) => ("P", 1),
+            ('f' | 'v', _) => ("F", 1),
+            ('m', _) | ('n', 'b' | 'p') => ("M", 1),
+            ('n', _) => ("N", 1),
+            ('l', _) => ("L", 1),
+            ('r', _) => ("R", 1),
+            ('2' | '8', _) if i + 1 < c.len() => ("T", 1),
+            ('4', _) if i + 1 < c.len() => ("FR", 1),
+            ('0'..='9', _) => ("#", 1),
+            ('a' | 'e' | 'i' | 'o' | 'u' | 'y', _) if i == 0 => ("A", 1),
+            _ => ("", 1),
+        };
+        if code == "#" {
+            out.push(c[i]);
+        } else if !out.ends_with(code) {
+            out.push_str(code);
+        }
+        i += taken;
+    }
+    out
+}
+
+/// Whether part of `name` sounds like `heard`, short sounds being like
+/// anything.
+fn sounds_like(heard: &str, name: &[String]) -> bool {
+    let heard = sound(heard);
+    heard.len() >= 3 && (1..=3).any(|n| name.windows(n).any(|w| sound(&spelled(w)) == heard))
+}
+
+fn spelled<S: AsRef<str>>(words: &[S]) -> String {
+    words.iter().map(|w| digit(w.as_ref())).collect()
+}
+
+fn only(heard: &[&str], of: &[&str]) -> bool {
+    !heard.is_empty() && heard.iter().all(|w| of.contains(w))
+}
+
 fn name_words(name: &str) -> Vec<String> {
     words(name).into_iter().map(|(w, _)| w).collect()
 }
@@ -386,6 +498,14 @@ pub fn spoken_name(name: &str) -> String {
     if short.is_empty() { "this session".to_owned() } else { short.to_owned() }
 }
 
+fn held(to: &Named, plan: bool) -> String {
+    let what = if plan { "a plan" } else { "a question" };
+    format!(
+        "{} has {what} open on screen. Your message would close it. Send it, yes or no?",
+        spoken_name(&to.name)
+    )
+}
+
 fn sure(to: &Named) -> String {
     format!("For {}, yes or no?", spoken_name(&to.name))
 }
@@ -396,6 +516,16 @@ fn vague(to: &Named, heard: &[&str]) -> bool {
     let article = heard.first().is_some_and(|w| ARTICLES.contains(w));
     let first = name_words(&to.name).first().is_some_and(|w| alike(heard[0], w));
     !heard.contains(&"session") && (article || (heard.len() == 1 && !first))
+}
+
+fn which(names: &[Named]) -> String {
+    if names.len() > MANY {
+        return "Which session is it for?".to_owned();
+    }
+    if names.len() > CHOICES {
+        return format!("{} sessions match. Say more of the name.", names.len());
+    }
+    format!("Which one: {}?", or_list(names))
 }
 
 fn or_list(names: &[Named]) -> String {
@@ -452,6 +582,9 @@ impl Desk {
             unannounced: VecDeque::new(),
             hinted: false,
             voices,
+            learned: HashMap::new(),
+            learning: None,
+            closing: false,
         }
     }
 
@@ -532,6 +665,118 @@ impl Desk {
         (Found::None, 0)
     }
 
+    /// The same among all sessions; helpers only for a name that fits them
+    /// better than any other.
+    fn look(&self, heard: &[&str]) -> (Found, usize) {
+        let (all, taken) = Self::find_first(&self.roster, heard);
+        let own: Vec<Named> = self.roster.iter().filter(|s| !s.helper).cloned().collect();
+        let (found, used) = Self::find_first(&own, heard);
+        if used >= taken && used > 0 { (found, used) } else { (all, taken) }
+    }
+
+    /// A misheard name at the start of `heard`, of `n` words at most.
+    fn by_sound(&self, heard: &[&str], n: usize) -> Option<(Vec<Named>, usize)> {
+        for n in (1..=heard.len().min(n)).rev() {
+            let name = spelled(&heard[..n]);
+            if let Some(id) = self.learned.get(&name)
+                && let Some(to) = self.roster.iter().find(|s| s.id == *id)
+            {
+                return Some((vec![to.clone()], n));
+            }
+            let mut hits: Vec<Named> = self
+                .roster
+                .iter()
+                .filter(|s| sounds_like(&name, &name_words(&s.name)))
+                .cloned()
+                .collect();
+            if hits.iter().any(|s| !s.helper) {
+                hits.retain(|s| !s.helper);
+            }
+            if !hits.is_empty() {
+                return Some((hits, n));
+            }
+        }
+        None
+    }
+
+    /// Asks before a name that only sounds right is taken for one, unless the
+    /// user has confirmed it before.
+    fn heard_as(
+        &mut self,
+        mut hits: Vec<Named>,
+        name: &[&str],
+        rest: Option<String>,
+        text: &str,
+    ) -> Option<Route> {
+        if hits.iter().any(|s| s.id == self.focus.id) {
+            return None;
+        }
+        if hits.len() > 1 {
+            return self.resolve(Found::Many(hits), rest);
+        }
+        let to = hits.pop()?;
+        let name = spelled(name);
+        if self.learned.contains_key(&name) {
+            return Some(self.deliver(to, rest));
+        }
+        let route = self.make_sure(to, None, rest, text);
+        self.learning = Some(name);
+        Some(route)
+    }
+
+    /// "Ask NAME if …" with a name nobody has must not reach the session in
+    /// focus unnoticed.
+    fn nobody(&mut self, said: &Said<'_>, from: usize) -> Option<Route> {
+        let heard = &said.heard[from..];
+        let n = (1..=heard.len().min(SOUND_WORDS)).find(|n| {
+            heard.get(*n).is_some_and(|w| ASKED.contains(w)) || said.pause_after(from + n)
+        })?;
+        if heard[..n].iter().any(|w| NOBODY.contains(w)) {
+            return None;
+        }
+        let rest = said.after(from + n);
+        Some(self.ask_whose(&heard[..n], rest, said.text))
+    }
+
+    fn ask_whose(&mut self, name: &[&str], rest: Option<String>, text: &str) -> Route {
+        let line = format!(
+            "I don't know {}. Is this for {}, yes or no?",
+            name.join(" "),
+            spoken_name(&self.focus.name)
+        );
+        self.question = Some(Question::Nobody { rest, text: text.to_owned() });
+        Route::Say { line, understood: false }
+    }
+
+    /// What a switch to the session in focus is answered with.
+    fn already(&self) -> Route {
+        let line = format!("You are already with {}.", spoken_name(&self.focus.name));
+        Route::Say { line, understood: true }
+    }
+
+    /// `open` is the plan (`true`) or question the session in focus waits with
+    /// on screen: `text` is held, and this is what to ask. `None` when nothing
+    /// is open or the user has already said to send it.
+    pub fn hold(&mut self, text: &str, open: Option<bool>) -> Option<String> {
+        let closing = std::mem::take(&mut self.closing);
+        let plan = open?;
+        if closing {
+            return None;
+        }
+        self.last_sent = None;
+        self.question = Some(Question::Open { text: text.to_owned() });
+        Some(held(&self.focus, plan))
+    }
+
+    /// The user picked a session by hand.
+    pub fn pick(&mut self, id: &str) -> bool {
+        let Some(to) = self.roster.iter().find(|s| s.id == id).cloned() else { return false };
+        self.question = None;
+        self.last_sent = None;
+        self.move_to(to);
+        true
+    }
+
     fn move_to(&mut self, to: Named) {
         if to.id != self.focus.id {
             self.previous = Some(std::mem::replace(&mut self.focus, to.clone()));
@@ -576,7 +821,7 @@ impl Desk {
             Found::None => None,
             Found::One(to) => Some(self.deliver(to, text)),
             Found::Many(names) => {
-                let line = format!("Which one: {}?", or_list(&names));
+                let line = which(&names);
                 self.question = Some(Question::Which(names, text));
                 Some(Route::Say { line, understood: false })
             }
@@ -597,30 +842,69 @@ impl Desk {
         Route::TakenBack { from: from.id, note: TAKEN_BACK.to_owned(), text }
     }
 
-    fn answer(&mut self, question: &Question, heard: &[&str]) -> Option<Route> {
+    #[allow(clippy::too_many_lines)]
+    fn answer(
+        &mut self,
+        question: &Question,
+        learning: Option<String>,
+        heard: &[&str],
+    ) -> Option<Route> {
         if CANCEL.contains(&heard.join(" ").as_str()) {
             return Some(Route::Say { line: "Okay, not sent.".to_owned(), understood: true });
         }
-        if let Question::Sure { to, from, yes, no } = question {
-            let all = heard.join(" ");
-            if NO.contains(&all.as_str()) {
-                return Some(self.send(no.clone(), false));
+        let (yes, no) = (only(heard, YES), only(heard, NO));
+        match question {
+            Question::Open { text } if yes => {
+                self.closing = true;
+                return Some(self.send(text.clone(), false));
             }
-            let (_, used) = Self::find_first(std::slice::from_ref(to), heard);
-            if !YES.contains(&all.as_str()) && (used == 0 || used < heard.len()) {
-                return None;
+            Question::Open { .. } if no => {
+                return Some(Route::Say { line: "Okay, not sent.".to_owned(), understood: true });
             }
-            return Some(match (from, yes) {
-                (Some(from), Some(text)) => self.take_back(from.clone(), text.clone(), to.clone()),
-                _ => self.deliver(to.clone(), yes.clone()),
-            });
+            Question::Open { .. } => return None,
+            Question::Nobody { text, .. } if yes => return Some(self.send(text.clone(), false)),
+            Question::Nobody { rest, .. } if no => {
+                self.question = Some(Question::Which(self.roster.clone(), rest.clone()));
+                let line = "Which session is it for?".to_owned();
+                return Some(Route::Say { line, understood: true });
+            }
+            Question::Sure { no: text, .. } if no => return Some(self.send(text.clone(), false)),
+            Question::Sure { to, from, yes: text, .. } => {
+                let (_, used) = Self::find_first(std::slice::from_ref(to), heard);
+                if !yes && (used == 0 || used < heard.len()) {
+                    return None;
+                }
+                if let Some(name) = learning {
+                    self.learned.insert(name, to.id.clone());
+                }
+                return Some(match (from, text) {
+                    (Some(from), Some(text)) => {
+                        self.take_back(from.clone(), text.clone(), to.clone())
+                    }
+                    _ => self.deliver(to.clone(), text.clone()),
+                });
+            }
+            _ => {}
         }
         let heard = &heard[run_of(heard, MEANT)..];
         let among = match question {
             Question::Which(names, _) => names,
             _ => &self.roster,
         };
-        let (mut found, mut used) = Self::find_first(among, heard);
+        let (mut found, mut used) = match question {
+            Question::Which(names, _) if names.len() <= CHOICES => Self::find_first(among, heard),
+            _ => self.look(heard),
+        };
+        if used == 0
+            && let Some((mut hits, n)) = self.by_sound(heard, SOUND_WORDS)
+        {
+            hits.retain(|s| among.iter().any(|a| a.id == s.id));
+            (found, used) = match hits.len() {
+                0 => (Found::None, 0),
+                1 => (Found::One(hits.remove(0)), n),
+                _ => (Found::Many(hits), n),
+            };
+        }
         let named = heard.iter().take_while(|w| ARTICLES.contains(w)).count();
         let nth = match heard.get(named) {
             Some(&("first" | "premier" | "premiere")) => among.first(),
@@ -635,13 +919,15 @@ impl Desk {
             return None;
         }
         match (question, found) {
-            (_, Found::None) | (Question::Sure { .. }, _) => None,
-            (Question::Which(_, text), found) => self.resolve(found, text.clone()),
+            (_, Found::None) | (Question::Sure { .. } | Question::Open { .. }, _) => None,
+            (Question::Which(_, text) | Question::Nobody { rest: text, .. }, found) => {
+                self.resolve(found, text.clone())
+            }
             (Question::Meant { from, text }, Found::One(to)) => {
                 Some(self.take_back(from.clone(), text.clone(), to))
             }
             (Question::Meant { from, text }, Found::Many(several)) => {
-                let line = format!("Which one: {}?", or_list(&several));
+                let line = which(&several);
                 self.question = Some(Question::Meant { from: from.clone(), text: text.clone() });
                 Some(Route::Say { line, understood: false })
             }
@@ -664,9 +950,13 @@ impl Desk {
     /// without a word.
     fn insist(&mut self, question: Question) -> Route {
         let ask = match &question {
-            Question::Which(names, _) => format!("Which one: {}?", or_list(names)),
+            Question::Which(names, _) => which(names),
             Question::Meant { .. } => "Who was it for?".to_owned(),
             Question::Sure { to, .. } => sure(to),
+            Question::Nobody { .. } => {
+                format!("Is it for {}, yes or no?", spoken_name(&self.focus.name))
+            }
+            Question::Open { .. } => "Close what is open and send it, yes or no?".to_owned(),
         };
         self.question = Some(question);
         self.insisted = true;
@@ -714,7 +1004,7 @@ impl Desk {
             return None;
         }
         let rest = &heard[at + meant..];
-        let (found, used) = Self::find_first(&self.roster, rest);
+        let (found, used) = self.look(rest);
         if used + run_of(&rest[used..], TAIL) < rest.len() {
             return None;
         }
@@ -741,15 +1031,21 @@ impl Desk {
         let heard = &said.heard;
         let verb = starts(&heard[start..], SWITCH);
         let from = start + verb;
-        let (mut found, used) = Self::find_first(&self.roster, &heard[from..]);
+        let (mut found, used) = self.look(&heard[from..]);
         if used == 0 {
-            let only = starts(&heard[start..], SWITCH_ONLY) > 0;
-            if !only || heard.len() > COMMAND_WORDS {
+            if let Some((hits, n)) = self.by_sound(&heard[from..], SOUND_WORDS)
+                && from + n + run_of(&heard[from + n..], TAIL) == heard.len()
+            {
+                if hits.iter().any(|s| s.id == self.focus.id) {
+                    return Some(self.already());
+                }
+                return self.heard_as(hits, &heard[from..from + n], None, said.text);
+            }
+            if starts(&heard[start..], SWITCH_ONLY) == 0 || from == heard.len() {
                 return None;
             }
-            let name = heard[from..].join(" ");
-            let line = format!("I don't know a session called {name}. Nothing was sent.");
-            return Some(Route::Say { line, understood: false });
+            let end = heard.len().min(from + SOUND_WORDS);
+            return Some(self.ask_whose(&heard[from..end], None, said.text));
         }
         let mut end = from + used;
         // "Switch to garden, no wait, backlog."
@@ -758,7 +1054,7 @@ impl Desk {
             .take_while(|w| matches!(**w, "no" | "wait" | "actually" | "sorry" | "non"))
             .count();
         if again > 0 {
-            let (other, more) = Self::find_first(&self.roster, &heard[end + again..]);
+            let (other, more) = self.look(&heard[end + again..]);
             if more > 0 {
                 (found, end) = (other, end + again + more);
             }
@@ -766,6 +1062,9 @@ impl Desk {
         end += run_of(&heard[end..], TAIL);
         let found = self.elsewhere(found);
         if end == heard.len() {
+            if matches!(&found, Found::One(to) if to.id == self.focus.id) {
+                return Some(self.already());
+            }
             return self.resolve(found, None);
         }
         let asked = usize::from(matches!(heard.get(end + 1), Some(&("ask" | "tell"))));
@@ -778,7 +1077,14 @@ impl Desk {
         if said.pause_after(end) {
             return self.resolve(found, said.after(end));
         }
-        None
+        // "Switch to garden …" with words that fit nothing is still no message.
+        match found {
+            Found::One(to) if starts(&heard[start..], SWITCH_ONLY) > 0 => {
+                Some(self.make_sure(to, None, None, said.text))
+            }
+            Found::Many(_) if starts(&heard[start..], SWITCH_ONLY) > 0 => self.resolve(found, None),
+            _ => None,
+        }
     }
 
     fn addressed(&mut self, said: &Said<'_>) -> Option<Route> {
@@ -791,9 +1097,24 @@ impl Desk {
         let know = heard[start..].starts_with(&["let"]);
         if verb > 0 || know {
             let from = start + verb.max(1);
-            let (found, used) = Self::find_first(&self.roster, &heard[from..]);
+            let (found, used) = self.look(&heard[from..]);
             let end = from + used;
-            if used == 0 || self.in_focus(&found) {
+            if used == 0 {
+                let sound = self.by_sound(&heard[from..], SOUND_WORDS).filter(|(_, n)| {
+                    let next = heard.get(from + n);
+                    if know {
+                        next == Some(&"know")
+                    } else {
+                        next.is_none_or(|w| ASKED.contains(w))
+                    }
+                });
+                if let Some((hits, n)) = sound {
+                    let rest = said.after(from + n + usize::from(know));
+                    return self.heard_as(hits, &heard[from..from + n], rest, said.text);
+                }
+                return if know { None } else { self.nobody(said, from) };
+            }
+            if self.in_focus(&found) {
                 return None;
             }
             let next = heard.get(end);
@@ -802,6 +1123,15 @@ impl Desk {
             } else {
                 next.is_none_or(|w| ASKED.contains(w)) || said.pause_after(end)
             };
+            // "Ask shipping 9 …" when the ninth is gone.
+            let number = next.is_some_and(|w| digit(w).chars().all(|c| c.is_ascii_digit()));
+            if !goes_on && number && !know {
+                let rest = said.after(end + 1);
+                return match found {
+                    Found::One(to) => Some(self.make_sure(to, None, rest, said.text)),
+                    found => self.resolve(found, rest),
+                };
+            }
             if !goes_on {
                 return None;
             }
@@ -816,7 +1146,15 @@ impl Desk {
         let greeting =
             heard.iter().take_while(|w| matches!(**w, "hey" | "ok" | "okay" | "hi")).count();
         let bare = !heard.get(greeting).is_some_and(|w| ARTICLES.contains(w));
-        let (found, used) = Self::find_first(&self.roster, &heard[greeting..]);
+        let (found, used) = self.look(&heard[greeting..]);
+        if used == 0
+            && let Some((hits, n)) = self.by_sound(&heard[greeting..], SOUND_WORDS)
+            && greeting + n < heard.len()
+            && said.pause_after(greeting + n)
+        {
+            let rest = said.after(greeting + n);
+            return self.heard_as(hits, &heard[greeting..greeting + n], rest, said.text);
+        }
         let end = greeting + used;
         let called = said.pause_after(end) || (bare && starts(&heard[end..], SPOKEN_TO) > 0);
         if used == 0 || end == heard.len() || !called || self.in_focus(&found) {
@@ -833,7 +1171,10 @@ impl Desk {
         let heard = &said.heard;
         let question = self.question.take();
         let insisted = std::mem::take(&mut self.insisted);
-        if let Some(route) = question.as_ref().and_then(|q| self.answer(q, heard)) {
+        let learning = self.learning.take();
+        self.closing = false;
+        if let Some(route) = question.as_ref().and_then(|q| self.answer(q, learning.clone(), heard))
+        {
             return route;
         }
         if said.dropped() {
@@ -850,7 +1191,10 @@ impl Desk {
             return route;
         }
         match question {
-            Some(question) if !insisted => self.insist(question),
+            Some(question) if !insisted => {
+                self.learning = learning;
+                self.insist(question)
+            }
             _ => self.send(text.to_owned(), false),
         }
     }
@@ -911,7 +1255,7 @@ mod tests {
     use super::*;
 
     fn named(id: &str, name: &str) -> Named {
-        Named { id: id.into(), name: name.into() }
+        Named { id: id.into(), name: name.into(), helper: false }
     }
 
     fn desk() -> Desk {
@@ -949,7 +1293,6 @@ mod tests {
             "Next, fix the tests.",
             "Next.",
             "Okay, android is fine.",
-            "Switch to the dark theme when the system asks for it at night.",
             "The backlog is too long.",
             "Go ahead.",
             "No, that was for the old version.",
@@ -1240,5 +1583,149 @@ mod tests {
         assert_eq!(d.route("no"), sent("no I meant shipping", false));
         let mut d = desk();
         assert_eq!(d.route("ask the garden session if it ran"), sent("if it ran", true));
+    }
+
+    fn busy_desk() -> Desk {
+        let mut d = desk();
+        let mut roster = d.roster.clone();
+        for (id, name, helper) in [
+            ("m", "Immich 4 upgrade", false),
+            ("c", "cctui 4", false),
+            ("k", "Tonbo Desk: make it right", false),
+            ("g", "tegata sign-in", false),
+            ("h", "Review tegata access move", true),
+            ("j", "Review tonbo send logic", true),
+        ] {
+            roster.push(Named { id: id.into(), name: name.into(), helper });
+        }
+        d.set_roster(roster);
+        d
+    }
+
+    #[test]
+    fn a_misheard_name_is_asked_about_once_and_then_known() {
+        for (text, id) in [
+            ("Ask a Mitch if it is done.", "m"),
+            ("Ask imitch if it is done.", "m"),
+            ("Ask Emechi if it is done.", "m"),
+            ("Ask Tombow Desk if it is done.", "k"),
+            ("Ask Tombodesk if it is done.", "k"),
+            ("Ask CC2E4 if it is done.", "c"),
+            ("Ask CCTUE4 if it is done.", "c"),
+            ("Ask Teigato if it is done.", "g"),
+        ] {
+            let mut d = busy_desk();
+            assert!(says(&d.route(text)).ends_with("yes or no?"), "{text}");
+            assert_eq!(d.focus().id, "a", "{text}");
+            assert_eq!(d.route("Yes."), sent("if it is done.", true), "{text}");
+            assert_eq!(d.focus().id, id, "{text}");
+            d.route("switch to conductor");
+            assert_eq!(d.route(text), sent("if it is done.", true), "{text}");
+        }
+        let mut d = busy_desk();
+        d.route("Switch to a Mitch.");
+        assert_eq!(d.route("yes"), Route::Moved);
+        assert_eq!(d.focus().id, "m");
+        let mut d = busy_desk();
+        d.route("Ask a Mitch if it is done.");
+        assert_eq!(d.route("No, no."), sent("Ask a Mitch if it is done.", false));
+    }
+
+    #[test]
+    fn a_name_nobody_has_never_goes_to_the_session_in_focus_unnoticed() {
+        let mut d = desk();
+        let route = d.route("Ask banana if it is done.");
+        assert!(says(&route).starts_with("I don't know banana. Is this for cctui Android app"));
+        assert_eq!(d.route("garden"), sent("if it is done.", true));
+        let mut d = desk();
+        d.route("Ask banana if it is done.");
+        assert_eq!(says(&d.route("no")), "Which session is it for?");
+        assert_eq!(d.route("conductor"), sent("if it is done.", true));
+        let mut d = desk();
+        d.route("Ask banana if it is done.");
+        assert_eq!(d.route("yes"), sent("Ask banana if it is done.", false));
+        for text in [
+            "Tell me if it is done.",
+            "Ask the user if it is fine.",
+            "Ask me a question about it.",
+            "Dis à l'utilisateur que c'est fini.",
+        ] {
+            assert_eq!(desk().route(text), sent(text, false), "{text}");
+        }
+    }
+
+    #[test]
+    fn helpers_are_named_last() {
+        let mut d = busy_desk();
+        assert_eq!(d.route("ask tegata if it is up"), sent("if it is up", true));
+        assert_eq!(d.focus().id, "g");
+        assert_eq!(d.route("switch to review tonbo"), Route::Moved);
+        assert_eq!(d.focus().id, "j");
+    }
+
+    #[test]
+    fn a_message_that_would_close_a_question_waits_for_a_yes() {
+        let mut d = desk();
+        assert_eq!(d.route("What is left?"), sent("What is left?", false));
+        let line = d.hold("What is left?", Some(false)).unwrap();
+        assert!(line.contains("has a question open"), "{line}");
+        assert_eq!(says(&d.route("no no")), "Okay, not sent.");
+        d.hold("What is left?", Some(true)).unwrap();
+        assert!(says(&d.route("hello there")).starts_with("Not sent."));
+        assert_eq!(d.route("yes"), sent("What is left?", false));
+        assert_eq!(d.hold("What is left?", Some(true)), None);
+        assert!(d.hold("And now?", Some(true)).is_some());
+    }
+
+    #[test]
+    fn a_session_can_be_picked_by_hand() {
+        let mut d = desk();
+        d.route("Ask banana if it is done.");
+        assert!(d.pick("i"));
+        assert_eq!(d.focus().id, "i");
+        assert_eq!(d.route("Is it done?"), sent("Is it done?", false));
+        assert!(!d.pick("nobody"));
+    }
+
+    #[test]
+    fn what_begins_with_switch_switches_or_asks_and_is_never_a_message() {
+        let roster = || {
+            let mut roster = desk().roster;
+            roster[3].name = "overlord 4".into();
+            roster.push(named("w", "WORK OVERLORD 2"));
+            roster
+        };
+        for (text, id) in [
+            ("Switch to overload work", "w"),
+            ("Switch work overload too", "w"),
+            ("Switch overload four", "o"),
+            ("switch garden", "i"),
+        ] {
+            let mut d = desk();
+            d.set_roster(roster());
+            assert_eq!(d.route(text), Route::Moved, "{text}");
+            assert_eq!(d.focus().id, id, "{text}");
+        }
+        for text in [
+            "Switch banana",
+            "Switch to the dark theme when it is night.",
+            "Switch garden lamps on",
+        ] {
+            let mut d = desk();
+            assert!(says(&d.route(text)).ends_with("yes or no?"), "{text}");
+            assert_eq!(d.focus().id, "a", "{text}");
+        }
+        let mut d = desk();
+        assert_eq!(says(&d.route("switch to android")), "You are already with cctui Android app.");
+    }
+
+    #[test]
+    fn a_number_that_is_gone_is_asked_about() {
+        let mut d = desk();
+        assert!(says(&d.route("Ask conductor 7 if it is done.")).ends_with("yes or no?"));
+        assert_eq!(d.route("yes"), sent("if it is done.", true));
+        let mut d = desk();
+        assert!(says(&d.route("Ask backlog nine if it is done.")).starts_with("Which one"));
+        assert_eq!(d.route("shipping"), sent("if it is done.", true));
     }
 }

@@ -4,7 +4,7 @@ import type { SpokenStyle } from "./SpokenStyle";
 /**
  * Browser → server.
  */
-export type VoiceClientMsg = { "type": "interrupt", } | { "type": "skip", } | { "type": "part", } | { "type": "utterance_end", } | { "type": "speech_start", } | { "type": "speech_drop", } | { "type": "send_now", } | { "type": "ping", } | { "type": "resume", conversation: string, 
+export type VoiceClientMsg = { "type": "interrupt", } | { "type": "skip", } | { "type": "focus", session_id: string, } | { "type": "part", } | { "type": "utterance_end", } | { "type": "speech_start", } | { "type": "speech_drop", } | { "type": "send_now", } | { "type": "ping", } | { "type": "resume", conversation: string, 
 /**
  * Utterances of the conversation the browser knows to be dealt with.
  */

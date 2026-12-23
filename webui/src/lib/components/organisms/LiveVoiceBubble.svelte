@@ -7,7 +7,16 @@
 	import { liveLabel } from './conversation/liveLabel';
 	import LiveVoiceWave from './conversation/LiveVoiceWave.svelte';
 
-	let { session, dockRight = null }: { session: LiveSession; dockRight?: string | null } = $props();
+	let {
+		session,
+		here = null,
+		dockRight = null
+	}: {
+		session: LiveSession;
+		/** The session on screen, when voice can move there. */
+		here?: string | null;
+		dockRight?: string | null;
+	} = $props();
 
 	const voice = $derived(session.voice);
 	const name = $derived(session.sessionName);
@@ -53,6 +62,12 @@
 		void goto(sessionHref(session.sessionId));
 	}
 
+	function talkHere() {
+		if (!here) return;
+		shield();
+		voice.focus(here);
+	}
+
 	function stop() {
 		shield();
 		const focused = el?.contains(document.activeElement);
@@ -89,6 +104,17 @@
 			</span>
 		</span>
 	</Button>
+	{#if here}
+		<IconButton
+			icon="arrow-down"
+			box="md"
+			size={20}
+			variant="ghost"
+			label={m.voice_live_here()}
+			title={m.voice_live_here()}
+			onclick={talkHere}
+		/>
+	{/if}
 	<IconButton
 		icon={voice.muted ? 'mic-off' : 'mic'}
 		box="md"

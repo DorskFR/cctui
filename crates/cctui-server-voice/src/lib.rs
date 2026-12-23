@@ -194,13 +194,8 @@ impl<S: VoiceContext> VoiceBackend for ServerBackend<S> {
     }
 
     async fn take_over(&self, conversation: &str, utterances: u32, again: bool) -> Claim {
-        let user = self.ctx.user_id;
-        // One that moves between sessions reconnects to the last of them.
-        let scope = if self.multi.is_some() {
-            user.to_string()
-        } else {
-            format!("{user} {}", self.session_id)
-        };
+        // Not the session: a conversation may move, or start to, while it runs.
+        let scope = self.ctx.user_id.to_string();
         Conversations::shared(self.state.bus())
             .take_over(&scope, conversation, utterances, again)
             .await
@@ -215,6 +210,10 @@ impl<S: VoiceContext> VoiceBackend for ServerBackend<S> {
             tracing::warn!(%err, "voice: could not list the sessions");
             Vec::new()
         })
+    }
+
+    async fn open_prompt(&self, session: &str) -> Option<bool> {
+        self.state.voice_open_prompt(session).await
     }
 
     async fn follow(&self, session: String) {
@@ -487,7 +486,11 @@ async fn several<S: VoiceContext>(
         _ => Vec::new(),
     };
     let focus = roster.iter().find(|s| s.id == session_id).cloned();
-    let focus = focus.unwrap_or_else(|| Named { id: session_id.to_owned(), name: String::new() });
+    let focus = focus.unwrap_or_else(|| Named {
+        id: session_id.to_owned(),
+        name: String::new(),
+        helper: false,
+    });
     let desk: SharedDesk = Arc::new(std::sync::Mutex::new(Desk::new(focus, voices)));
     let (follow_tx, follow_rx) = watch::channel(session_id.to_owned());
     let (followed_tx, followed_rx) = watch::channel(session_id.to_owned());

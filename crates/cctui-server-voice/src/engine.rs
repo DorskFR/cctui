@@ -62,6 +62,11 @@ pub trait VoiceBackend: Send + Sync + 'static {
     fn roster(&self) -> impl Future<Output = Vec<Named>> + Send {
         async { Vec::new() }
     }
+    /// What waits on screen for the user in this session, which a message
+    /// closes: a plan (`true`) or a question.
+    fn open_prompt(&self, _session: &str) -> impl Future<Output = Option<bool>> + Send {
+        async { None }
+    }
     /// Streams the text of this session from now on.
     fn follow(&self, _session: String) -> impl Future<Output = ()> + Send {
         async {}
@@ -364,6 +369,8 @@ enum Job {
     Flush,
     /// The user is talking again (`true`), or it was not speech.
     Resumed(bool),
+    /// Speak with this session, picked by hand.
+    Pick(String),
     Warm,
 }
 
@@ -417,6 +424,7 @@ fn spawn_listener<B: VoiceBackend>(
                 Job::End => ear.end().await,
                 Job::Flush => ear.flush().await,
                 Job::Resumed(talking) => ear.resume(talking),
+                Job::Pick(session) => ear.pick(&session).await,
                 Job::Warm => {
                     ear.refused = false;
                     ear.listen().await;
@@ -794,7 +802,33 @@ impl<B: VoiceBackend> Ear<B> {
             }
         };
         let text = text.ok_or(true)?;
+        let focus = at_desk(&desk, |d| d.focus().id.clone());
+        let open = self.backend.open_prompt(&focus).await;
+        let hold = at_desk(&desk, |d| d.hold(&text, open));
+        if let Some(line) = hold {
+            let _ = self.heard.send(Heard::Say(line)).await;
+            return Err(false);
+        }
         Ok((Some(at_desk(&desk, |d| d.focus().id.clone())), text))
+    }
+
+    /// What was said before goes to the session it was said to.
+    async fn pick(&mut self, session: &str) -> Heard {
+        let before = self.flush().await;
+        let _ = self.heard.send(before).await;
+        if let Some(desk) = self.backend.desk() {
+            let roster = self.backend.roster().await;
+            let picked = at_desk(&desk, |d| {
+                if !roster.is_empty() {
+                    d.set_roster(roster);
+                }
+                d.pick(session)
+            });
+            if picked {
+                self.moved(&desk).await;
+            }
+        }
+        Heard::Partial
     }
 
     async fn moved(&self, desk: &SharedDesk) {
@@ -1182,6 +1216,9 @@ impl<B: VoiceBackend> Engine<B> {
             VoiceClientMsg::SpeechDrop {} => {
                 let _ = self.listener.tx.send(Job::Resumed(false));
             }
+            VoiceClientMsg::Focus { session_id } => {
+                let _ = self.listener.tx.send(Job::Pick(session_id));
+            }
             VoiceClientMsg::Skip {} => self.skip().await,
             VoiceClientMsg::Mode { barge_in, spoken_style, voice, language } => {
                 let rewarm = {
@@ -1567,6 +1604,8 @@ mod tests {
         /// The voice of each synthesis.
         voices: Mutex<Vec<Option<String>>>,
         desk: Option<SharedDesk>,
+        /// A plan (`true`) or question open in every session.
+        open: Mutex<Option<bool>>,
         synthesized: Mutex<Vec<String>>,
         interrupts: Mutex<u32>,
         /// Each synthesis streams forever, so a cancel is observable.
@@ -1763,6 +1802,9 @@ mod tests {
         }
         fn desk(&self) -> Option<SharedDesk> {
             self.desk.clone()
+        }
+        async fn open_prompt(&self, _session: &str) -> Option<bool> {
+            *self.open.lock().unwrap()
         }
         async fn interrupt(&self, _to: Option<String>) -> Result<(), String> {
             *self.interrupts.lock().unwrap() += 1;
@@ -3314,7 +3356,8 @@ mod tests {
     }
 
     async fn at_a_desk() -> Harness {
-        let named = |id: &str, name: &str| Named { id: id.into(), name: name.into() };
+        let named =
+            |id: &str, name: &str| Named { id: id.into(), name: name.into(), helper: false };
         let roster = vec![named("a", "Android app"), named("b", "Backlog"), named("i", "Garden")];
         let voices = vec!["af_bella".to_owned(), "am_onyx".to_owned()];
         let mut desk = Desk::new(roster[0].clone(), voices);
@@ -3398,5 +3441,31 @@ mod tests {
         let sent = Mock::log(&h.mock.sent);
         assert!(sent[1].starts_with("Ignore my previous message"));
         assert!(sent[2].ends_with("Did the backup run?"));
+    }
+
+    #[tokio::test]
+    async fn a_message_that_would_close_a_question_is_sent_only_after_a_yes() {
+        let mut h = at_a_desk().await;
+        *h.mock.open.lock().unwrap() = Some(false);
+        let frames = hear(&mut h, "Is it done?").await;
+        let unsent = VoiceServerMsg::Delivered { utterances: 1, sent: false };
+        assert_eq!(frames.last(), Some(&Outbound::Control(unsent)));
+        h.quiet().await;
+        assert!(Mock::log(&h.mock.sent).is_empty());
+        assert!(Mock::log(&h.mock.synthesized)[0].contains("has a question open"));
+        hear(&mut h, "Yes.").await;
+        assert!(Mock::log(&h.mock.sent)[0].ends_with("Is it done?"));
+    }
+
+    #[tokio::test]
+    async fn a_session_picked_by_hand_gets_what_is_said_next_not_what_was_said_before() {
+        let mut h = at_a_desk().await;
+        hear(&mut h, "Is it done?").await;
+        let focus = VoiceClientMsg::Focus { session_id: "i".into() };
+        h.inbound.send(Inbound::Control(focus)).await.unwrap();
+        let moved = |f: &Outbound| matches!(f, Outbound::Control(VoiceServerMsg::Session { session_id, .. }) if session_id == "i");
+        h.collect_until(moved).await;
+        hear(&mut h, "And now?").await;
+        assert_eq!(Mock::log(&h.mock.sent_to), [Some("a".to_owned()), Some("i".to_owned())]);
     }
 }
