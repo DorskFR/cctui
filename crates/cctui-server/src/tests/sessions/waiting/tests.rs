@@ -451,7 +451,8 @@ async fn what_a_child_asked_its_parent_is_listed_once_the_parent_is_gone() {
     let state = AppState::for_test(pool.clone());
     let me = user(&pool).await;
     let (parent, child) = (session(&pool, me).await, session(&pool, me).await);
-    set(&pool, &child, &format!("parent_id = '{parent}', agent_state = 'blocked'")).await;
+    set(&pool, &child, &format!("parent_id = '{parent}', tempo = 'idle', agent_state = 'done'"))
+        .await;
     let asked = async |status: &str, headline: &str| {
         sqlx::query(
             "INSERT INTO session_outcomes (session_id, status, headline, source, created_at) \

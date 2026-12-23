@@ -6,7 +6,7 @@ const ago = (min: number) => new Date(Date.now() - min * 60_000).toISOString();
 const at = (n: number) => SESSIONS[n].id as string;
 
 const LIST = [
-	{ kind: 'permission', ref_id: 'r1', session_id: at(1), session_label: 'shop', title: 'Bash', detail: 'git push origin main', cut: false, blocking: true, created_at: ago(3) },
+	{ kind: 'permission', ref_id: 'r1', session_id: at(1), session_label: 'shop', title: 'Bash', detail: 'git push', cut: false, blocking: true, created_at: ago(3) },
 	{ kind: 'question', ref_id: at(2), session_id: at(2), session_label: 'garden', title: 'Which colour should the button have?', cut: false, blocking: true, created_at: ago(9) },
 	{ kind: 'plan', ref_id: at(3), session_id: at(3), session_label: 'trip planner', title: 'Move the store to the new server', cut: true, blocking: true, created_at: ago(40) },
 	{ kind: 'user_action', ref_id: 'a1', session_id: at(4), session_label: 'house', title: 'Plug in the blue key', detail: 'Then press it once.', cut: false, blocking: false, created_at: ago(130) },
@@ -59,7 +59,8 @@ for (const [name, size] of [
 			await expect(bell(page)).toContainText('5');
 			await shot(page, `${name}-closed`);
 			await bell(page).click();
-			await expect(page.getByRole('tab', { name: /Waiting/ })).toHaveAttribute('aria-selected', 'true');
+			await expect(page.getByRole('heading', { name: 'Waiting for you' })).toBeVisible();
+			await expect(page.getByRole('tab')).toHaveCount(0);
 			await expect(page.getByText('Which colour should the button have?')).toBeVisible();
 			await page.waitForTimeout(SETTLED);
 			await shot(page, `${name}-waiting`);
@@ -78,9 +79,8 @@ for (const [name, size] of [
 			await page.getByRole('button', { name: 'Done', exact: true }).click();
 			await expect.poll(() => app.ticks.length).toBe(1);
 
-			await page.getByRole('tab', { name: /News/ }).click();
-			await expect(page.getByText('Weekly limit reset')).toBeVisible();
-			await expect(page.getByText('Move the store')).toBeHidden();
+			await page.getByText('Weekly limit reset').scrollIntoViewIfNeeded();
+			await expect(page.getByText('Weekly limit reset')).toBeInViewport();
 			await shot(page, `${name}-news`);
 		});
 
@@ -92,6 +92,8 @@ for (const [name, size] of [
 			app.push({ type: 'permission_request', session_id: at(1), request_id: 'r1', tool_name: 'Bash', description: 'Bash', input_preview: '{}' });
 			await expect(bell(page)).toContainText('1');
 			await bell(page).click();
+			await expect(page.getByText('Weekly limit reset')).toBeVisible();
+			await page.waitForTimeout(SETTLED);
 			await page.getByText('Permission · shop').click();
 			await expect(page).toHaveURL(new RegExp(`session=${at(1)}`));
 		});
@@ -117,17 +119,13 @@ for (const [name, size] of [
 			await expect(page).toHaveURL(/\/sessions$/);
 			expect(sent()[0]).toMatchObject({ request_id: 'r1', behavior: 'allow' });
 
-			const before = await page.getByText('rm -rf build').boundingBox();
 			app.set([{ ...second, ref_id: 'r3', session_label: 'cellar', detail: 'rm -rf /data', created_at: ago(0) }, second]);
 			app.push({ type: 'permission_request', session_id: at(6), request_id: 'r3', tool_name: 'Bash', description: 'Bash', input_preview: '{}' });
-			const show = page.getByRole('button', { name: 'Show 1 new' });
-			await expect(show).toBeInViewport();
-			await expect(page.getByText('rm -rf /data')).toBeHidden();
-			const after = await page.getByText('rm -rf build').boundingBox();
-			if (name === 'desktop') expect(after!.y).toBeCloseTo(before!.y, 0);
-			await show.click();
 			await expect(page.getByText('rm -rf /data')).toBeInViewport();
-			await expect(show).toBeHidden();
+			// The rows moved: a press meant for the one before does nothing.
+			const under = (await page.getByRole('button', { name: 'Allow', exact: true }).first().boundingBox())!;
+			await page.mouse.click(under.x + under.width / 2, under.y + under.height / 2);
+			expect(sent()).toHaveLength(1);
 			const rows = await page.locator('[data-tsu="NotificationItem"]').allInnerTexts();
 			expect(rows[0]).toContain('rm -rf /data');
 		});
@@ -137,13 +135,15 @@ for (const [name, size] of [
 			const app = await open(page, [
 				long(5, `echo ${'安'.repeat(41)} && rm -rf ~`),
 				long(6, `echo ${'W'.repeat(41)} && rm -rf ~`),
-				long(7, 'git push origin main')
+				long(7, 'git push')
 			]);
 			await bell(page).click();
-			await expect(page.getByText('git push origin main')).toBeVisible();
+			await expect(page.getByText('git push')).toBeVisible();
 			await expect(page.getByRole('button', { name: 'Allow', exact: true })).toHaveCount(1);
+			await expect(page.getByText('Weekly limit reset')).toBeVisible();
+			await page.waitForTimeout(SETTLED);
 			// Text that turns out longer than expected: the press itself is refused.
-			await page.locator('[data-tsu="NotificationItem"] p').last().evaluate((el) => (el.style.cssText = 'display:block;height:1em;overflow:hidden;width:4em'));
+			await page.locator('[data-tsu="NotificationItem"] p', { hasText: 'git push' }).evaluate((el) => (el.style.cssText = 'display:block;height:1em;overflow:hidden;width:4em'));
 			await page.getByRole('button', { name: 'Allow', exact: true }).click();
 			await expect(page.getByText(/Read the whole text first/)).toBeVisible();
 			expect(app.sent.filter((f) => f.type === 'permission_response')).toHaveLength(0);
@@ -152,8 +152,8 @@ for (const [name, size] of [
 		test('an empty list says so', async ({ page }) => {
 			await open(page, []);
 			await bell(page).click();
-			await page.getByRole('tab', { name: /Waiting/ }).click();
-			await expect(page.getByText('Nothing is waiting for you')).toBeVisible();
+			await expect(page.getByRole('heading', { name: 'Waiting for you' })).toHaveCount(0);
+			await expect(page.getByText('Weekly limit reset')).toBeVisible();
 			await page.waitForTimeout(400);
 			await shot(page, `${name}-empty`);
 		});

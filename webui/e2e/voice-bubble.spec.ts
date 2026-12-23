@@ -662,3 +662,39 @@ test('a connection that goes silent without closing is replaced, muted or not', 
 	expect(socks.length).toBeGreaterThan(before);
 	expect(await mics(page)).toBe(0);
 });
+
+test('a reply whose connection drops is read once, not again from the start', async ({ page }) => {
+	await setup(page);
+	const reply = ['The first sentence.', 'The second sentence.', 'The third sentence.'];
+	const read: string[] = [];
+	let connections = 0;
+	/** As the server does it: a new connection gets the finished message and
+	 *  leaves out what the browser says it has. */
+	await page.routeWebSocket(/\/ws\/voice/, (ws) => {
+		const nth = ++connections;
+		ws.onMessage((m) => {
+			if (typeof m !== 'string') return;
+			const msg = JSON.parse(m) as { type: string; heard?: string };
+			if (msg.type === 'ping') ws.send(JSON.stringify({ type: 'pong' }));
+			if (msg.type !== 'resume') return;
+			ws.send(JSON.stringify({ type: 'resumed', utterances: 0 }));
+			const lines = nth === 1 ? reply.slice(0, 2) : reply.filter((line) => !msg.heard?.includes(line));
+			for (const [i, text] of lines.entries()) {
+				read.push(text);
+				ws.send(JSON.stringify({ type: 'speak_start', line_id: `1-${i + 1}`, text }));
+				ws.send(REPLY);
+				ws.send(JSON.stringify({ type: 'speak_end', line_id: `1-${i + 1}` }));
+			}
+			if (nth === 1) setTimeout(() => void ws.close(), 3000);
+		});
+	});
+	await page.setViewportSize({ width: 390, height: 844 });
+	await page.goto(at(1));
+	await expect(page.locator('[data-journey="composer"]')).toBeVisible();
+	await page.waitForTimeout(600);
+	await page.getByRole('button', { name: 'Voice modes' }).click();
+	await page.getByRole('menuitemcheckbox', { name: 'Voice' }).click();
+	await expect.poll(() => connections, { timeout: 30_000 }).toBe(2);
+	await expect.poll(() => read.at(-1)).toBe(reply[2]);
+	expect(read).toEqual(reply);
+});

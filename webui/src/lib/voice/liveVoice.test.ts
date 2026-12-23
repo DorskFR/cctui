@@ -59,7 +59,7 @@ class FakeSocket implements SocketLike {
 		this.readyState = 3;
 		this.onclose?.({} as CloseEvent);
 	}
-	asked(type: string): { type: string; conversation?: string; utterances?: number }[] {
+	asked(type: string): { type: string; conversation?: string; utterances?: number; heard?: string }[] {
 		return this.log
 			.filter((s): s is string => typeof s === 'string')
 			.map((s) => JSON.parse(s))
@@ -1701,6 +1701,20 @@ describe('LiveVoice on a connection that stays open and goes silent', () => {
 		const third = back(h, 3);
 		expect(third.asked('resume')[0].utterances).toBe(3);
 		expect(audio(third)).toEqual([2560]);
+	});
+
+	it('tells a new connection which lines of the reply it need not read again', async () => {
+		const h = await live();
+		h.socket?.frame({ type: 'speak_start', line_id: '1-1', text: 'First line.' });
+		h.socket?.frame({ type: 'speak_end', line_id: '1-1' });
+		h.socket?.frame({ type: 'speak_start', line_id: '1-2', text: 'Cut off.' });
+		vi.advanceTimersByTime(FOUND_MS);
+		const second = back(h, 0);
+		expect(second.asked('resume')[0].heard).toBe('First line.');
+		say(h, 320);
+		second.frame({ type: 'delivered', utterances: 1, sent: true });
+		vi.advanceTimersByTime(FOUND_MS);
+		expect(back(h, 1).asked('resume')[0].heard).toBeUndefined();
 	});
 
 	it('keeps what is said while the server hands over, and tries again when it never does', async () => {

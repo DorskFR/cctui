@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::time::Duration;
 
 use axum::extract::{Path, State};
@@ -533,6 +534,30 @@ pub fn followup_name(name: Option<&str>, user_named: bool) -> Option<String> {
     Some(format!("{name} 2"))
 }
 
+/// [`followup_name`], counted on past the names of the owner's open sessions.
+async fn free_name(
+    pool: &PgPool,
+    owner: Uuid,
+    name: Option<&str>,
+    user_named: bool,
+) -> sqlx::Result<Option<String>> {
+    let Some(mut next) = followup_name(name, user_named) else { return Ok(None) };
+    let taken: HashSet<String> = sqlx::query_scalar(
+        "SELECT session_name FROM sessions WHERE user_id = $1 AND session_name IS NOT NULL \
+           AND status <> 'archived' AND ended_at IS NULL",
+    )
+    .bind(owner)
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .collect();
+    while taken.contains(&next) {
+        let Some(after) = followup_name(Some(&next), true) else { break };
+        next = after;
+    }
+    Ok(Some(next))
+}
+
 #[derive(Debug, Default, sqlx::FromRow)]
 struct Carried {
     session_name: Option<String>,
@@ -720,7 +745,7 @@ async fn prepare<B: SessionsBlobs>(
         return Err(AppError::new(StatusCode::CONFLICT, MACHINE_GONE));
     };
     let carried = carried(pool, source).await?;
-    req.name = followup_name(carried.session_name.as_deref(), carried.user_named);
+    req.name = free_name(pool, owner, carried.session_name.as_deref(), carried.user_named).await?;
     req.effort = carried.effort;
     req.label_ids = carried.label_ids;
     let (mut files, mut raw): (Vec<_>, Vec<_>) =

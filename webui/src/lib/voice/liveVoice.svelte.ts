@@ -202,6 +202,10 @@ export class LiveVoice {
 	private dealt = 0;
 	/** The server answers pings and hands over between connections. */
 	private answers = false;
+	/** Lines of the current reply received so far: the next connection must not
+	 *  read them again. */
+	private heard: string[] = [];
+	private line: { id: string; text: string } | null = null;
 	/** Reconnected, and the server has yet to say what it had dealt with. */
 	private resuming = false;
 	private heardAt = 0;
@@ -310,6 +314,7 @@ export class LiveVoice {
 		this.opened = false;
 		this.conversation = conversationId();
 		this.dealt = 0;
+		this.heard = [];
 		this.answers = false;
 		this.error = null;
 		this.transcript = '';
@@ -336,6 +341,7 @@ export class LiveVoice {
 	private open() {
 		const sock = this.deps.connect(voiceSocketUrl(this.sessionId, this.language, this.multi));
 		sock.binaryType = 'arraybuffer';
+		this.line = null;
 		this.socket = sock;
 		this.attemptAt = Date.now();
 		this.resuming = false;
@@ -349,7 +355,13 @@ export class LiveVoice {
 			this.heardAt = Date.now();
 			this.sendMode();
 			this.sendRoster();
-			this.send({ type: 'resume', conversation: this.conversation, utterances: this.dealt, again: this.opened });
+			this.send({
+				type: 'resume',
+				conversation: this.conversation,
+				utterances: this.dealt,
+				again: this.opened,
+				...(this.heard.length && { heard: this.heard.join('\n') })
+			});
 			if (this.opened && this.answers) this.resuming = true;
 			else if (this.opened) this.reopened(sock);
 			else {
@@ -926,16 +938,20 @@ export class LiveVoice {
 				this.endAwait();
 				this.gate.reply();
 				this.lines.set(msg.line_id, { session: msg.session_id ?? this.sessionId, text: msg.text });
+				this.line = { id: msg.line_id, text: msg.text };
 				this.deps.player.begin(msg.line_id);
 				break;
 			}
 			case 'speak_end':
+				if (this.line?.id === msg.line_id) this.heard.push(this.line.text);
+				this.line = null;
 				this.deps.player.end(msg.line_id);
 				break;
 			case 'delivered':
 				this.undelivered.splice(0, msg.utterances - this.delivered);
 				this.dealt += msg.utterances - this.delivered;
 				this.delivered = msg.utterances;
+				if (msg.sent) this.heard = [];
 				this.dealtWith(msg.sent);
 				this.deps.talk?.({ type: 'settled' });
 				break;
@@ -965,6 +981,7 @@ export class LiveVoice {
 				this.show();
 				break;
 			case 'session':
+				this.heard = [];
 				if (!msg.follows) {
 					this.endAwait();
 					this.deps.player.stop();

@@ -592,8 +592,8 @@ async fn a_timer_leaves_children_running_and_its_followup_adopts_them() {
     cleanup(&f).await;
 }
 
-/// Its turn is over, but it has work ahead: a wake it set itself, or a message
-/// scheduled for it.
+/// Its turn is over, but it is not: a wake it set itself, a message scheduled for
+/// it, or the answer to what it asked is still to come.
 #[tokio::test]
 async fn a_child_with_a_wake_or_a_message_to_come_is_still_running() {
     let Some(f) = fixture("followup_op_due_child").await else { return };
@@ -620,15 +620,58 @@ async fn a_child_with_a_wake_or_a_message_to_come_is_still_running() {
     .await
     .unwrap();
 
+    let asking = child_of(&f, &f.source, "idle", serde_json::json!({})).await;
+    for (id, status) in [(&done, "result"), (&asking, "needs_input")] {
+        sqlx::query(
+            "INSERT INTO session_outcomes (session_id, status, headline, source) \
+             VALUES ($1, $2, 'x', 'tool')",
+        )
+        .bind(id)
+        .bind(status)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    }
+
     let op = begun(&f, FollowupReason::Auto, "go on").await;
     let to = launched_to(&f, &op).await;
     cctui_server_sessions::followup::claim_intent(&f.pool, &to, Some(&to)).await;
     assert!(settle(&f.state, op.id).await.unwrap());
 
     assert_eq!(status(&f.pool, &done).await, "archived");
-    for id in [&timed, &scheduled] {
+    for id in [&timed, &scheduled, &asking] {
         assert_eq!(status(&f.pool, id).await, "active");
         assert_eq!(parent_of(&f.pool, id).await.as_deref(), Some(to.as_str()));
     }
+    cleanup(&f).await;
+}
+
+#[tokio::test]
+async fn a_followup_skips_the_names_of_open_sessions() {
+    let Some(f) = fixture("followup_op_free_name").await else { return };
+    for (name, status) in [("triage 2", "active"), ("triage 3", "active"), ("triage 4", "archived")]
+    {
+        let id = session(&f.pool, f.user, f.machine).await;
+        sqlx::query("UPDATE sessions SET session_name = $2, status = $3 WHERE id = $1")
+            .bind(&id)
+            .bind(name)
+            .bind(status)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+    }
+    let daemon =
+        cctui_server_sessions::routes::fs::answer_list_dirs(&f.state, f.machine, Ok(Vec::new()));
+
+    start(&f.state, &f.ctx, &f.source, &request("k1", "go on")).await.unwrap();
+
+    let mut rx = daemon.await.unwrap();
+    let Some(cctui_proto::ws::DaemonFrameDown::Command { command, .. }) = rx.recv().await else {
+        panic!("expected a command frame")
+    };
+    let cctui_proto::adapter::AdapterCommand::Spawn { spec, .. } = *command else {
+        panic!("expected a spawn")
+    };
+    assert_eq!(spec.name.as_deref(), Some("triage 4"));
     cleanup(&f).await;
 }
