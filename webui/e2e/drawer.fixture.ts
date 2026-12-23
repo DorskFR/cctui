@@ -77,3 +77,11 @@ export async function waitForDrawerOpen(page: Page) {
 	await page.locator('[data-journey="composer"]').waitFor();
 	await settled(page, '.panel');
 }
+
+/** A session is asked for its short name the first time it is taken into voice. */
+export async function nameForVoice(page: Page, name?: string) {
+	const start = page.getByRole('button', { name: 'Start talking' });
+	await start.waitFor();
+	if (name) await page.locator('#voice-name input').first().fill(name);
+	await start.click();
+}

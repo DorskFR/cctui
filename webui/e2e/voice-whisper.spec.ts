@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { stubDrawer, waitForDrawerOpen } from './drawer.fixture';
+import { stubDrawer, nameForVoice, waitForDrawerOpen } from './drawer.fixture';
 import { watch } from './tiles.fixture';
 
 const SHOTS = process.env.VOICE_SHOTS_DIR;
@@ -113,6 +113,7 @@ for (const { name, use } of CASES) {
 			await shot('menu');
 
 			await tap(row('Whisper'));
+			await nameForVoice(page, 'Work');
 			await expect(bar).toContainText('Listening', { timeout: 30_000 });
 			await expect(button).toHaveAttribute('data-mode', 'whisper');
 			await expect.poll(() => openMics(page)).toEqual(WHISPER);
@@ -171,6 +172,7 @@ test('the modes open and pick from the keyboard', async ({ page }) => {
 	await expect(page.getByRole('menuitemcheckbox', { name: 'Mic' })).toBeFocused();
 	await page.keyboard.press('ArrowDown');
 	await page.keyboard.press('Enter');
+	await nameForVoice(page, 'Work');
 	await expect(page.locator('[data-journey="voice-live"]')).toContainText('Listening', { timeout: 30_000 });
 	await expect(button).toHaveAttribute('data-mode', 'voice');
 	await page.getByRole('button', { name: 'Voice modes' }).focus();

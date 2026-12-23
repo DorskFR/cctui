@@ -10,6 +10,7 @@
 	import { settings, VOICE_COLORS, type VoiceCall } from '#lib/settings.svelte.ts';
 	import { apart, dropped, freshPlace, LARGE_PX, type Place, position, SMALL_PX } from '#lib/voice/bubblePlace.ts';
 	import type { LiveSession } from '#lib/voice/liveSession.svelte.ts';
+	import { liveLabel } from './conversation/liveLabel';
 	import VoiceSpeech from './VoiceSpeech.svelte';
 
 	let { session }: { session: LiveSession } = $props();
@@ -132,10 +133,14 @@
 	};
 	function label(c: VoiceCall) {
 		const parts = [m.voice_bubble_name({ name: c.name, session: title(c) })];
-		if (c.id === current) parts.push(m.voice_bubble_talking({ name: c.name }));
+		if (c.id === current) parts.push(m.voice_bubble_talking({ name: c.name }), liveLabel(voice));
 		else if (talk.waiting.includes(c.id)) parts.push(m.voice_bubble_new({ name: c.name }));
 		return parts.join('. ');
 	}
+	/** Nobody hears the user at the moment. */
+	const deaf = $derived(
+		voice.muted || voice.paused || ['connecting', 'reconnecting', 'warming'].includes(voice.status)
+	);
 	const speaking = (id: string) => talk.session === id && talk.speech?.kind === 'speaks';
 
 	/** The one whose words or menu show; only one at a time. */
@@ -173,7 +178,8 @@
 			<div
 				class="bubble"
 				class:current={c.id === current}
-				class:off={!session.active}
+				class:off={!session.active || (c.id === current && deaf)}
+				class:lost={c.id === current && ['connecting', 'reconnecting', 'warming'].includes(voice.status)}
 				class:drag={drag?.id === c.id}
 				class:speaking={speaking(c.id)}
 				class:busy={info(c)?.bucket === 'working' && !speaking(c.id)}
@@ -301,6 +307,7 @@
 		opacity: 0.75;
 	}
 	.speaking .face::after,
+	.lost .face::after,
 	.busy .face::after {
 		content: '';
 		position: absolute;
@@ -312,6 +319,7 @@
 		border-color: var(--call);
 		animation: ring 1.1s infinite;
 	}
+	.lost .face::after,
 	.busy .face::after {
 		border-top-color: var(--call);
 		animation: turn 1.2s linear infinite;
@@ -380,6 +388,7 @@
 		}
 		.speech,
 		.speaking .face::after,
+		.lost .face::after,
 		.busy .face::after {
 			animation: none;
 		}

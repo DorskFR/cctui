@@ -1,6 +1,6 @@
 import { expect, test, type Page, type WebSocketRoute } from '@playwright/test';
 import { readFileSync, writeFileSync } from 'node:fs';
-import { stubDrawer, waitForDrawerOpen } from './drawer.fixture';
+import { stubDrawer, nameForVoice, waitForDrawerOpen } from './drawer.fixture';
 
 const OUT = process.env.VOICE_ECHO_DIR;
 const clip = (name: string) => readFileSync(new URL(`./fixtures/voice/${name}.mp3`, import.meta.url));
@@ -151,6 +151,7 @@ async function talk(page: Page, mode: 'voice' | 'whisper', echo: number, bargeIn
 	await page.locator('[data-journey="session"] [data-journey="title"]').first().click();
 	await waitForDrawerOpen(page);
 	await page.locator('[data-journey="voice-controls"] > button').first().click();
+	await nameForVoice(page, 'Work');
 	const bar = page.locator('[data-journey="voice-live"]');
 	await expect(bar).toContainText('Listening', { timeout: 30_000 });
 	await page.waitForTimeout(1000);
