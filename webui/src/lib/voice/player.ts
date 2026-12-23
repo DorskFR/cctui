@@ -54,6 +54,8 @@ interface Pending {
 export class SpeechPlayer {
 	private open: Pending | null = null;
 	private queue: Blob[] = [];
+	private readonly ids = new WeakMap<Blob, string>();
+	private readonly lineListeners = new Set<(lineId: string) => void>();
 	private readonly envelopes = new WeakMap<Blob, number[] | null>();
 	private currentLine: Blob | null = null;
 	private current: AudioLike | null = null;
@@ -87,6 +89,12 @@ export class SpeechPlayer {
 		return () => this.idleListeners.delete(fn);
 	}
 
+	/** A line begins to sound. */
+	onLine(fn: (lineId: string) => void): () => void {
+		this.lineListeners.add(fn);
+		return () => this.lineListeners.delete(fn);
+	}
+
 	/** Call from a user gesture: iOS only lets a tapped element start audio,
 	 *  and one silent play per element keeps it allowed afterwards. */
 	async unlock(): Promise<void> {
@@ -116,6 +124,7 @@ export class SpeechPlayer {
 		if (!line || line.lineId !== lineId || !line.chunks.length) return;
 		const blob = new Blob(line.chunks as BlobPart[], { type: this.opts.mime() });
 		void (this.opts.envelope ?? envelope)(blob).then((levels) => this.envelopes.set(blob, levels));
+		this.ids.set(blob, lineId);
 		this.queue.push(blob);
 		if (!this.current && !this.held) this.next();
 	}
@@ -152,6 +161,8 @@ export class SpeechPlayer {
 		routeToSpeaker(a, this.opts.speaker?.());
 		this.current = a;
 		this.currentLine = blob;
+		const id = this.ids.get(blob);
+		if (id) for (const fn of this.lineListeners) fn(id);
 		this.releaseUrl();
 		this.currentUrl = this.opts.createUrl?.(blob) ?? URL.createObjectURL(blob);
 		a.src = this.currentUrl;

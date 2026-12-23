@@ -1,12 +1,14 @@
 /** The app's one live voice conversation. It belongs to no pane: opening,
  *  switching or closing a session leaves it running, and only its own controls
  *  (or starting it in another session) end it. */
+import type { SessionListItem } from '@bindings/SessionListItem';
 import { settings } from '#lib/settings.svelte.ts';
 import { LiveVoice, type LiveStatus } from './liveVoice.svelte.ts';
 import { ttsMime } from './mime.ts';
 import { isDictating, isPlayingAloud } from './playback.ts';
 import { SpeechPlayer } from './player.ts';
 import { TonePlayer } from './tones.ts';
+import { VoiceTalk } from './voiceTalk.svelte.ts';
 import { acquireWakeLock } from './wakeLock.ts';
 
 /** What a native shell needs to keep the microphone alive; `active` holds
@@ -28,9 +30,14 @@ export const LIVE_COMMAND_EVENT = 'cctui:live-voice-command';
 export class LiveSession {
 	sessionId = $state<string | null>(null);
 	sessionName = $state('');
+	/** The open sessions, for what the bubbles tell of theirs. */
+	open = $state.raw<readonly SessionListItem[]>([]);
+	/** Is to be taken into voice, and asked for its short name first. */
+	naming = $state<{ id: string; title: string } | null>(null);
 	/** The audio format the server speaks in. */
 	format = 'opus';
 	readonly voice: LiveVoice;
+	readonly talk = new VoiceTalk();
 
 	constructor(voice?: LiveVoice) {
 		this.voice =
@@ -47,6 +54,10 @@ export class LiveSession {
 				wakeLock: acquireWakeLock,
 				playingElsewhere: () => isPlayingAloud() || isDictating(),
 				prefs: () => settings.voice,
+				talk: (event) => {
+					if (event.type === 'superseded') this.renewed(event.from, event.to);
+					this.talk.on(event);
+				},
 				moved: (id, name) => {
 					this.sessionId = id;
 					this.sessionName = name;
@@ -76,10 +87,28 @@ export class LiveSession {
 	 *  what was said there still being delivered. */
 	start(id: string, name: string) {
 		if (this.isFor(id)) return;
+		if (this.active && this.voice.several && settings.voice.sessions.some((s) => s.id === id)) {
+			this.voice.syncSessions();
+			return this.voice.focus(id);
+		}
 		if (this.active) this.voice.finish();
+		this.talk.clear();
 		this.sessionId = id;
 		this.sessionName = name;
 		void this.voice.start(id);
+	}
+
+	/** `to` took the place of `from`: its bubble stays. */
+	renewed(from: string, to: string) {
+		const { sessions } = settings.voice;
+		if (!sessions.some((s) => s.id === from) || sessions.some((s) => s.id === to)) return;
+		settings.setVoice({ sessions: sessions.map((s) => (s.id === from ? { ...s, id: to } : s)) });
+	}
+
+	/** Takes the session out of voice; the others stay. */
+	leave(id: string) {
+		if (this.isFor(id)) this.end(true);
+		settings.setVoice({ sessions: settings.voice.sessions.filter((s) => s.id !== id) });
 	}
 
 	/** The session was renamed. */
@@ -91,6 +120,7 @@ export class LiveSession {
 	end(keep = false) {
 		if (keep) this.voice.finish();
 		else this.voice.stop();
+		this.talk.clear();
 	}
 
 	command(name: unknown) {

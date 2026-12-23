@@ -1,0 +1,387 @@
+<script lang="ts">
+	// The sessions one talks with, as round bubbles over every page. Each keeps
+	// the place it was dragged to on this device.
+	import { Button, Icon } from '@dorsk/tsumikit';
+	import { goto } from '$app/navigation';
+	import AccountBadge from '#lib/components/molecules/AccountBadge.svelte';
+	import { m } from '#lib/paraglide/messages.js';
+	import { sessionHref } from '#lib/sessionFailureToast.ts';
+	import { sessionLabel } from '#lib/sessionLabel.ts';
+	import { settings, VOICE_COLORS, type VoiceCall } from '#lib/settings.svelte.ts';
+	import { apart, dropped, freshPlace, LARGE_PX, type Place, position, SMALL_PX } from '#lib/voice/bubblePlace.ts';
+	import type { LiveSession } from '#lib/voice/liveSession.svelte.ts';
+	import VoiceSpeech from './VoiceSpeech.svelte';
+
+	let { session }: { session: LiveSession } = $props();
+
+	const KEY = 'cctui.voice-bubbles';
+	const TAP_PX = 7;
+	const HOLD_MS = 500;
+	const BESIDE_PX = 14;
+	const ITEM = 'justify-content: flex-start; min-height: 44px; border-radius: 0';
+
+	const voice = $derived(session.voice);
+	const calls = $derived(settings.voice.sessions);
+	const current = $derived(session.active ? session.sessionId : null);
+	const talk = $derived(session.talk);
+
+	let width = $state(0);
+	let height = $state(0);
+	const field = $derived({ width, height });
+	let places = $state<Record<string, Place>>(stored());
+	let drag = $state<{ id: string; x: number; y: number } | null>(null);
+	let menu = $state<string | null>(null);
+	let speechHeight = $state(0);
+
+	function stored(): Record<string, Place> {
+		try {
+			return JSON.parse(localStorage.getItem(KEY) ?? '{}');
+		} catch {
+			return {};
+		}
+	}
+	function keep() {
+		try {
+			localStorage.setItem(KEY, JSON.stringify(places));
+		} catch {
+			/* private browsing: the places last until the page is left */
+		}
+	}
+
+	const size = (id: string) => (id === current ? LARGE_PX : SMALL_PX);
+	/** Where each wants to be, moved off the one last touched. */
+	let first = $state('');
+	const spots = $derived.by(() => {
+		const wanted = Object.fromEntries(
+			calls.map((c, i) => [c.id, { place: places[c.id] ?? freshPlace(i), size: size(c.id) }])
+		);
+		return apart(wanted, first in wanted ? first : (current ?? ''), field);
+	});
+	const at = (id: string) =>
+		drag?.id === id ? { x: drag.x, y: drag.y } : position({ place: spots[id], size: size(id) }, field);
+
+	// A renewed session has another id and the same bubble.
+	let before: VoiceCall[] = [];
+	$effect(() => {
+		const now = calls;
+		for (const c of now) {
+			if (places[c.id]) continue;
+			const old = before.find((b) => b.name === c.name && !now.some((n) => n.id === b.id));
+			if (old && places[old.id]) places[c.id] = places[old.id];
+		}
+		before = [...now];
+	});
+
+	let box: HTMLElement;
+	let down: { id: string; x: number; y: number; dx: number; dy: number; held: boolean } | null = null;
+	let hold: ReturnType<typeof setTimeout> | undefined;
+
+	function press(e: PointerEvent, id: string) {
+		if (e.button) return;
+		const el = e.currentTarget as HTMLElement;
+		const r = el.getBoundingClientRect();
+		el.setPointerCapture(e.pointerId);
+		down = { id, x: e.clientX, y: e.clientY, dx: e.clientX - r.x, dy: e.clientY - r.y, held: false };
+		hold = setTimeout(() => {
+			if (!down || drag) return;
+			down.held = true;
+			menu = id;
+		}, HOLD_MS);
+	}
+	function move(e: PointerEvent) {
+		if (!down) return;
+		if (!drag && Math.hypot(e.clientX - down.x, e.clientY - down.y) < TAP_PX) return;
+		clearTimeout(hold);
+		menu = null;
+		const f = box.getBoundingClientRect();
+		drag = { id: down.id, x: e.clientX - f.x - down.dx, y: e.clientY - f.y - down.dy };
+	}
+	function release() {
+		clearTimeout(hold);
+		const was = down;
+		down = null;
+		if (drag) {
+			places[drag.id] = dropped(drag.x, drag.y, size(drag.id), field);
+			first = drag.id;
+			drag = null;
+			places = { ...places, ...apart(Object.fromEntries(calls.map((c, i) => [c.id, { place: places[c.id] ?? freshPlace(i), size: size(c.id) }])), first, field) };
+			keep();
+			dragged = true;
+			setTimeout(() => (dragged = false));
+		} else if (was?.held) {
+			dragged = true;
+			setTimeout(() => (dragged = false));
+		}
+	}
+	/** The click that ends a drag or a long press is none. */
+	let dragged = false;
+	function click(c: VoiceCall) {
+		if (dragged) return;
+		if (c.id === current) menu = menu === c.id ? null : c.id;
+		else {
+			menu = null;
+			first = c.id;
+			session.start(c.id, title(c));
+		}
+	}
+
+	const info = (c: VoiceCall) => session.open.find((s) => s.id === c.id);
+	const title = (c: VoiceCall) => {
+		const s = info(c);
+		return s ? sessionLabel(s) : c.name;
+	};
+	function label(c: VoiceCall) {
+		const parts = [m.voice_bubble_name({ name: c.name, session: title(c) })];
+		if (c.id === current) parts.push(m.voice_bubble_talking({ name: c.name }));
+		else if (talk.waiting.includes(c.id)) parts.push(m.voice_bubble_new({ name: c.name }));
+		return parts.join('. ');
+	}
+	const speaking = (id: string) => talk.session === id && talk.speech?.kind === 'speaks';
+
+	/** The one whose words or menu show; only one at a time. */
+	const beside = $derived(calls.find((c) => c.id === (menu ?? (drag ? drag.id : talk.session))));
+	const shown = $derived(!!beside && (menu === beside.id || (talk.session === beside.id && !!talk.speech)));
+	const spot = $derived.by(() => {
+		if (!beside) return '';
+		const p = at(beside.id);
+		const s = size(beside.id);
+		const right = p.x + s / 2 > width / 2;
+		const y = Math.max(0, Math.min(height - speechHeight, p.y + s / 2 - Math.min(speechHeight / 2, SMALL_PX / 2 + 8)));
+		return `top:${y}px;${right ? `right:${width - p.x + BESIDE_PX}px` : `left:${p.x + s + BESIDE_PX}px`};--from:${right ? '100%' : '0%'}`;
+	});
+
+	function outside(e: Event) {
+		if (menu && !box.contains(e.target as Node)) menu = null;
+	}
+	function act(fn: () => void) {
+		menu = null;
+		fn();
+	}
+</script>
+
+<svelte:window
+	onpointerdown={outside}
+	onkeydown={(e) => {
+		if (e.key === 'Escape') menu = null;
+	}}
+/>
+
+<div class="field" data-journey="voice-bubbles" bind:this={box} bind:clientWidth={width} bind:clientHeight={height}>
+	{#if height}
+		{#each calls as c (c.id)}
+			{@const p = at(c.id)}
+			<div
+				class="bubble"
+				class:current={c.id === current}
+				class:off={!session.active}
+				class:drag={drag?.id === c.id}
+				class:speaking={speaking(c.id)}
+				class:busy={info(c)?.bucket === 'working' && !speaking(c.id)}
+				style="--call:{VOICE_COLORS[c.color]};width:{size(c.id)}px;height:{size(c.id)}px;transform:translate({p.x}px,{p.y}px)"
+				data-session={c.id}
+				data-status={c.id === current ? voice.status : 'off'}
+			>
+				<span class="face"></span>
+				<Button
+					variant="ghost"
+					pill
+					style="position: absolute; inset: 0; width: 100%; height: 100%; padding: 0; color: inherit; font: inherit; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; cursor: inherit"
+					aria-label={label(c)}
+					aria-pressed={c.id === current}
+					aria-expanded={menu === c.id}
+					oncontextmenu={(e: MouseEvent) => {
+						e.preventDefault();
+						menu = c.id;
+					}}
+					onpointerdown={(e: PointerEvent) => press(e, c.id)}
+					onpointermove={move}
+					onpointerup={release}
+					onpointercancel={release}
+					onclick={() => click(c)}
+				>
+					{#if c.id === current && voice.muted}<Icon name="mic-off" size={26} />{:else}{c.name[0].toUpperCase()}{/if}
+				</Button>
+				{#if info(c)?.account_name}
+					<span class="account"><AccountBadge name={info(c)?.account_name} /></span>
+				{/if}
+				{#if talk.waiting.includes(c.id) && c.id !== current}<span class="new"></span>{/if}
+			</div>
+		{/each}
+		{#if beside && shown}
+			<div
+				class="speech"
+				class:said={!menu && talk.speech?.kind === 'said'}
+				style="--call:{VOICE_COLORS[beside.color]};{spot}"
+				role={menu ? 'group' : 'status'}
+				aria-live={menu ? undefined : 'off'}
+				aria-label={beside.name}
+				bind:clientHeight={speechHeight}
+			>
+				{#if menu}
+					{#if beside.id === current}
+						<Button variant="ghost" block style={ITEM} onclick={() => act(() => voice.toggleMute())}>
+							<Icon name={voice.muted ? 'mic' : 'mic-off'} size={18} />{voice.muted ? m.voice_live_unmute() : m.voice_live_mute()}
+						</Button>
+					{/if}
+					<Button variant="ghost" block style={ITEM} onclick={() => act(() => void goto(sessionHref(beside.id)))}>
+						<Icon name="arrow-right" size={18} />{m.voice_bubble_open()}
+					</Button>
+					<Button variant="ghost" block tone="danger" style={ITEM} onclick={() => act(() => session.leave(beside.id))}>
+						<Icon name="x" size={18} />{m.voice_bubble_end()}
+					</Button>
+				{:else if talk.speech}
+					<VoiceSpeech
+						speech={talk.speech}
+						name={beside.name}
+						{calls}
+						{current}
+						oncancel={() => {
+							voice.cancelHold();
+							talk.close();
+						}}
+						onanswer={(id) => {
+							voice.answer(id);
+							talk.close();
+						}}
+					/>
+				{/if}
+			</div>
+		{/if}
+	{/if}
+</div>
+
+<style>
+	/* Leaves out the header, the composer and the navigation. */
+	.field {
+		position: fixed;
+		inset: calc(var(--header-h) + var(--safe-top, 0px) + var(--sp-2)) var(--safe-right, 0px)
+			calc(max(var(--bottom-chrome), var(--composer-row-clear, 0px)) + var(--sp-2)) var(--safe-left, 0px);
+		z-index: calc(var(--z-drawer) + 1);
+		pointer-events: none;
+	}
+	.bubble {
+		position: absolute;
+		inset: 0 auto auto 0;
+		z-index: 1;
+		color: var(--bg);
+		font-size: 1.25rem;
+		font-weight: 800;
+		cursor: grab;
+		pointer-events: auto;
+		transition: transform 0.3s cubic-bezier(0.2, 1.2, 0.4, 1);
+	}
+	.bubble.current {
+		z-index: 2;
+		font-size: 1.7rem;
+	}
+	.bubble.drag {
+		z-index: 3;
+		cursor: grabbing;
+		transition: none;
+	}
+	.face {
+		position: absolute;
+		inset: 0;
+		border-radius: 50%;
+		background: var(--call);
+		box-shadow:
+			0 0 0 1px var(--border),
+			var(--shadow-lg);
+	}
+	.current .face {
+		box-shadow:
+			0 0 0 3px var(--bg),
+			0 0 0 6px var(--call),
+			var(--shadow-lg);
+	}
+	.bubble:not(.current) .face {
+		filter: saturate(0.8) brightness(0.88);
+	}
+	.off .face {
+		opacity: 0.75;
+	}
+	.speaking .face::after,
+	.busy .face::after {
+		content: '';
+		position: absolute;
+		inset: calc(-1 * var(--sp-1));
+		border-radius: 50%;
+		border: 2px solid transparent;
+	}
+	.speaking .face::after {
+		border-color: var(--call);
+		animation: ring 1.1s infinite;
+	}
+	.busy .face::after {
+		border-top-color: var(--call);
+		animation: turn 1.2s linear infinite;
+	}
+	@keyframes ring {
+		to {
+			opacity: 0;
+			transform: scale(1.3);
+		}
+	}
+	@keyframes turn {
+		to {
+			transform: rotate(1turn);
+		}
+	}
+	.account {
+		position: absolute;
+		right: calc(-1 * var(--sp-1));
+		bottom: calc(-1 * var(--sp-1));
+		display: grid;
+		place-items: center;
+		min-width: 22px;
+		height: 22px;
+		border-radius: 50%;
+		background: var(--bg-elevated-2);
+		box-shadow: 0 0 0 1px var(--border);
+		pointer-events: none;
+	}
+	.new {
+		position: absolute;
+		top: calc(-1 * var(--sp-0-5));
+		right: calc(-1 * var(--sp-0-5));
+		width: 16px;
+		height: 16px;
+		border-radius: 50%;
+		border: 2px solid var(--bg);
+		background: var(--danger);
+	}
+	.speech {
+		position: absolute;
+		z-index: 2;
+		width: max-content;
+		max-width: min(280px, calc(100% - 100px));
+		overflow: hidden;
+		border: 1.5px solid var(--call);
+		border-radius: 16px;
+		background: var(--bg-elevated-2);
+		color: var(--text);
+		box-shadow: var(--shadow-lg);
+		pointer-events: auto;
+		transform-origin: var(--from) 40%;
+		animation: pop 0.2s ease-out;
+	}
+	.speech.said {
+		border-color: var(--border-strong);
+	}
+	@keyframes pop {
+		from {
+			opacity: 0;
+			transform: scale(0.8);
+		}
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.bubble {
+			transition: none;
+		}
+		.speech,
+		.speaking .face::after,
+		.busy .face::after {
+			animation: none;
+		}
+	}
+</style>

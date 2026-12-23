@@ -94,6 +94,51 @@ const ASKED: &[&str] = &[
     "pourquoi", "qu", "quand", "que", "quel", "quelle", "quels", "quelles", "s", "si",
 ];
 /// What follows a name when the session is spoken to without a pause.
+/// What opens a request right after a short name, without a pause: likely
+/// enough to ask, never to send.
+const REQUEST: &[&[&str]] = &[
+    &["what"],
+    &["how"],
+    &["when"],
+    &["where"],
+    &["why"],
+    &["who"],
+    &["tell"],
+    &["show"],
+    &["read"],
+    &["give"],
+    &["stop"],
+    &["yes"],
+    &["no"],
+    &["yeah"],
+    &["okay"],
+    &["please"],
+    &["run"],
+    &["open"],
+    &["check"],
+    &["are", "you"],
+    &["can", "you"],
+    &["could", "you"],
+    &["did", "you"],
+    &["do", "you"],
+    &["have", "you"],
+    &["is", "the"],
+    &["is", "it"],
+    &["is", "that"],
+    &["is", "this"],
+    &["is", "everything"],
+    &["est", "ce"],
+    &["tu", "peux"],
+    &["peux", "tu"],
+    &["dis", "moi"],
+    &["montre"],
+    &["lis"],
+    &["arrete"],
+    &["combien"],
+    &["comment"],
+    &["pourquoi"],
+    &["quand"],
+];
 const SPOKEN_TO: &[&[&str]] = &[
     &["can", "you"],
     &["could", "you"],
@@ -285,6 +330,9 @@ pub struct Desk {
     /// Off when the conversation is with one session only, which gets
     /// everything.
     several: bool,
+    /// The user named the sessions: nobody else can be called, and answers wait
+    /// without a word, as the browser shows them.
+    fixed: bool,
     focus: Named,
     previous: Option<Named>,
     roster: Vec<Named>,
@@ -573,6 +621,7 @@ impl Desk {
     pub fn new(focus: Named, voices: Vec<String>) -> Self {
         Self {
             several: true,
+            fixed: false,
             given: HashMap::from([(focus.id.clone(), None)]),
             known: vec![focus.clone()],
             focus,
@@ -603,14 +652,96 @@ impl Desk {
         self.several
     }
 
-    /// `to` continues `from`, with its voice, place and waiting answers.
-    pub fn supersede(&mut self, from: &str, to: &Named) {
+    /// The sessions the user calls by a short name, each with its voice.
+    pub fn fix(&mut self, sessions: Vec<(Named, Option<String>)>) {
+        self.fixed = true;
+        for (session, voice) in &sessions {
+            self.given.insert(session.id.clone(), voice.clone());
+        }
+        let sessions: Vec<Named> = sessions.into_iter().map(|(s, _)| s).collect();
+        let here = |s: &Named| sessions.iter().any(|n| n.id == s.id);
+        self.waiting.retain(|w| here(&w.from));
+        self.previous.take_if(|s| !here(s));
+        self.known.clone_from(&sessions);
+        self.set_roster(sessions);
+    }
+
+    #[must_use]
+    pub const fn fixed(&self) -> bool {
+        self.fixed
+    }
+
+    /// Whose unheard answers wait.
+    #[must_use]
+    pub fn waiting(&self) -> Vec<String> {
+        self.waiting.iter().map(|w| w.from.id.clone()).collect()
+    }
+
+    /// The question in progress: the message it is about, and the sessions it
+    /// may be for.
+    #[must_use]
+    pub fn asked(&self) -> Option<(String, Vec<String>)> {
+        let ids = |names: &[Named]| names.iter().map(|s| s.id.clone()).collect();
+        Some(match self.question.as_ref()? {
+            Question::Which(names, text) => (text.clone().unwrap_or_default(), ids(names)),
+            Question::Meant { text, .. } => (text.clone(), ids(&self.roster)),
+            Question::Sure { to, no, .. } => {
+                (no.clone(), vec![to.id.clone(), self.focus.id.clone()])
+            }
+            Question::Nobody { text, .. } => (text.clone(), ids(&self.roster)),
+            Question::Open { text } => (text.clone(), vec![self.focus.id.clone()]),
+        })
+    }
+
+    /// The user wants neither: nothing is sent.
+    pub fn forget(&mut self) -> bool {
+        self.insisted = false;
+        self.learning = None;
+        self.question.take().is_some()
+    }
+
+    /// The user answered it by hand.
+    pub fn choose(&mut self, id: &str) -> Option<Route> {
+        let to = self.roster.iter().find(|s| s.id == id).cloned()?;
+        self.insisted = false;
+        self.learning = None;
+        Some(match self.question.take()? {
+            Question::Which(_, text) => self.deliver(to, text),
+            Question::Meant { from, text } => self.take_back(from, text, to),
+            Question::Sure { to: asked, from, yes, no } if asked.id == to.id => match (from, yes) {
+                (Some(from), Some(text)) => self.take_back(from, text, to),
+                (_, yes) => {
+                    drop(no);
+                    self.deliver(to, yes)
+                }
+            },
+            Question::Sure { no, .. } => self.deliver(to, Some(no)),
+            Question::Nobody { rest, text } => {
+                let text = if to.id == self.focus.id { Some(text) } else { rest };
+                self.deliver(to, text)
+            }
+            Question::Open { text } => {
+                self.closing = true;
+                self.deliver(to, Some(text))
+            }
+        })
+    }
+
+    /// `to` continues `from`, with its voice, place and waiting answers, and
+    /// under the name the user gave it. Returns it as it is known here.
+    pub fn supersede(&mut self, from: &str, to: &Named) -> Named {
+        let known = self.roster.iter().find(|s| s.id == from).filter(|_| self.fixed);
+        let to = &Named {
+            name: known.map_or_else(|| to.name.clone(), |s| s.name.clone()),
+            ..to.clone()
+        };
         let swap = |s: &mut Named| {
             if s.id == from {
                 *s = to.clone();
             }
         };
         swap(&mut self.focus);
+        self.roster.iter_mut().for_each(swap);
         self.previous.iter_mut().for_each(swap);
         self.known.iter_mut().for_each(swap);
         self.unannounced.iter_mut().for_each(swap);
@@ -634,6 +765,7 @@ impl Desk {
             self.drafts.insert(to.id.clone(), draft);
         }
         self.learned.values_mut().filter(|id| *id == from).for_each(|id| id.clone_from(&to.id));
+        to.clone()
     }
 
     #[must_use]
@@ -1204,6 +1336,15 @@ impl Desk {
             return self.heard_as(hits, &heard[greeting..greeting + n], rest, said.text);
         }
         let end = greeting + used;
+        if self.fixed
+            && used > 0
+            && !said.pause_after(end)
+            && starts(&heard[end..], REQUEST) > 0
+            && !self.in_focus(&found)
+            && let Found::One(to) = found
+        {
+            return Some(self.make_sure(to, None, said.after(end), said.text));
+        }
         let called = said.pause_after(end) || (bare && starts(&heard[end..], SPOKEN_TO) > 0);
         if used == 0 || end == heard.len() || !called || self.in_focus(&found) {
             return None;
@@ -1270,7 +1411,9 @@ impl Desk {
             older.text.push('\n');
             older.text.push_str(&text);
         } else {
-            self.unannounced.push_back(from.clone());
+            if !self.fixed {
+                self.unannounced.push_back(from.clone());
+            }
             self.waiting.push_back(Waiting { from, text });
         }
     }
@@ -1796,5 +1939,76 @@ mod tests {
         assert_eq!(d.focus(), &next);
         assert_eq!(d.take("i2").as_deref(), Some("Watered."));
         assert!(d.knows("i2") && !d.knows("i"));
+    }
+
+    fn bubbles() -> Desk {
+        let mut d = Desk::new(named("w", "Work overlord, slack and the rest"), Vec::new());
+        d.fix(vec![
+            (named("w", "Work"), None),
+            (named("h", "Home"), Some("juno".into())),
+            (named("n", "Nova"), Some("milo".into())),
+        ]);
+        d
+    }
+
+    #[test]
+    fn only_the_short_names_the_user_gave_can_be_called() {
+        for (text, id, route) in [
+            ("Switch to home.", "h", Route::Moved),
+            ("Switch Nova", "n", Route::Moved),
+            ("Home, what is left to do?", "h", sent("what is left to do?", true)),
+            ("Nova: stop.", "n", sent("stop.", true)),
+        ] {
+            let mut d = bubbles();
+            assert_eq!(d.route(text), route, "{text}");
+            assert_eq!(d.focus().id, id, "{text}");
+        }
+        for text in [
+            "Home page needs a new title.",
+            "Work on the login page first.",
+            "Home is where the backup runs.",
+            "Open the home folder.",
+            "I will be home at six.",
+            "The rest can wait.",
+        ] {
+            let mut d = bubbles();
+            assert_eq!(d.route(text), sent(text, false), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_name_without_a_pause_is_asked_about_and_can_be_answered_by_hand() {
+        let text = "Home what is left to do?";
+        let mut d = bubbles();
+        assert!(says(&d.route(text)).ends_with("yes or no?"));
+        assert_eq!(d.asked(), Some((text.into(), vec!["h".into(), "w".into()])));
+        assert_eq!(d.choose("h"), Some(sent("what is left to do?", true)));
+        assert_eq!(d.asked(), None);
+        let mut d = bubbles();
+        d.route(text);
+        assert_eq!(d.choose("w"), Some(sent(text, false)));
+        assert_eq!(d.choose("w"), None);
+    }
+
+    #[test]
+    fn a_follow_up_keeps_the_short_name() {
+        let mut d = bubbles();
+        let known = d.supersede("h", &named("h2", "Home overlord 5, bubbles and more"));
+        assert_eq!(known, named("h2", "Home"));
+        assert_eq!(d.route("switch to home"), Route::Moved);
+        assert_eq!(d.focus().id, "h2");
+        assert_eq!(d.voice("h2", None).as_deref(), Some("juno"));
+    }
+
+    #[test]
+    fn answers_of_called_sessions_wait_without_a_word() {
+        let mut d = bubbles();
+        d.said("h", "The backup is finished.");
+        d.done("h");
+        assert_eq!(d.announce(), None);
+        assert_eq!(d.waiting(), ["h"]);
+        d.route("switch to home");
+        assert_eq!(d.take("h").as_deref(), Some("The backup is finished."));
+        assert!(d.waiting().is_empty());
     }
 }

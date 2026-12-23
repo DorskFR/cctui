@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use cctui_proto::voice::{SpokenStyle, VoiceClientMsg, VoiceServerMsg, VoiceState};
+use cctui_proto::voice::{SpokenStyle, VoiceClientMsg, VoiceServerMsg, VoiceSession, VoiceState};
 use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
 use tokio::sync::mpsc;
@@ -164,6 +164,29 @@ struct Unanswered {
 struct Line {
     text: String,
     voice: Option<String>,
+    /// Who says it.
+    session: Option<String>,
+}
+
+/// How long the first message after a spoken switch can be taken back.
+const TAKE_BACK: Duration = Duration::from_secs(1);
+/// What takes it back when said aloud.
+const TAKE_BACK_WORDS: &[&str] = &["stop", "cancel", "no", "never mind", "wait", "annule", "non"];
+
+/// A message on its way to `to`.
+#[derive(Debug)]
+struct Message {
+    to: Option<String>,
+    text: String,
+    /// Utterances that are dealt with once it has left.
+    utterances: u32,
+}
+
+/// One the user can still take back.
+#[derive(Debug)]
+struct Parked {
+    message: Message,
+    until: Instant,
 }
 
 fn at_desk<T>(desk: &SharedDesk, f: impl FnOnce(&mut Desk) -> T) -> T {
@@ -348,7 +371,11 @@ async fn speak_one<B: VoiceBackend>(
             return;
         }
     };
-    let start = VoiceServerMsg::SpeakStart { line_id: line_id.to_owned(), text: text.to_owned() };
+    let start = VoiceServerMsg::SpeakStart {
+        line_id: line_id.to_owned(),
+        text: text.to_owned(),
+        session_id: line.session.clone(),
+    };
     if out.send(Outbound::Control(start)).await.is_err() {
         return;
     }
@@ -414,6 +441,12 @@ enum Job {
     Resumed(bool),
     /// Speak with this session, picked by hand.
     Pick(String),
+    /// Take the parked message back.
+    Cancel,
+    /// Its time is over.
+    Unpark,
+    /// The question asked is about this session.
+    Answer(String),
     Warm,
 }
 
@@ -459,6 +492,7 @@ fn spawn_listener<B: VoiceBackend>(
             live: None,
             refused: false,
             told: (None, None),
+            parked: None,
         };
         let mut job = Job::Warm;
         loop {
@@ -468,6 +502,9 @@ fn spawn_listener<B: VoiceBackend>(
                 Job::Flush => ear.flush().await,
                 Job::Resumed(talking) => ear.resume(talking),
                 Job::Pick(session) => ear.pick(&session).await,
+                Job::Cancel => ear.cancel().await,
+                Job::Unpark => ear.unpark().await,
+                Job::Answer(session) => ear.answer(&session).await,
                 Job::Warm => {
                     ear.refused = false;
                     ear.listen().await;
@@ -552,6 +589,7 @@ struct Ear<B> {
     refused: bool,
     /// The part cadence last asked of the browser: live and batch.
     told: (Option<u32>, Option<u32>),
+    parked: Option<Parked>,
 }
 
 impl<B: VoiceBackend> Ear<B> {
@@ -561,9 +599,14 @@ impl<B: VoiceBackend> Ear<B> {
         loop {
             let extra = if self.resumed { RESUMED_MAX } else { Duration::ZERO };
             let hold = self.hold_until.map(|at| at + extra);
+            // Someone who starts to talk may be about to take it back.
+            let parked = self.parked.as_ref().map(|p| p.until + extra).filter(|_| !self.open);
             tokio::select! {
                 biased;
                 next = rx.recv() => return next,
+                () = sleep_until(parked.unwrap_or_else(Instant::now)), if parked.is_some() => {
+                    return Some(Job::Unpark);
+                }
                 () = sleep_until(hold.unwrap_or_else(Instant::now)), if hold.is_some() => {
                     return Some(Job::Flush);
                 }
@@ -785,10 +828,62 @@ impl<B: VoiceBackend> Ear<B> {
         if text.is_empty() {
             return self.settled(claim, false).await;
         }
-        let (to, text) = match self.direct(text).await {
-            Ok(message) => message,
-            Err(understood) => return self.settled(claim, understood).await,
+        if let Some(Parked { message, .. }) = self.parked.take() {
+            let said = text.to_lowercase();
+            let said = said.trim_matches(|c: char| !c.is_alphanumeric());
+            if TAKE_BACK_WORDS.contains(&said) {
+                return self.settled(claim, true).await;
+            }
+            let first = self.deliver(message).await;
+            let _ = self.heard.send(first).await;
+        }
+        match self.direct(text).await {
+            Ok((to, text, moved)) => {
+                let message = Message { to, text, utterances: self.ended };
+                if moved { self.park(message).await } else { self.deliver(message).await }
+            }
+            Err(understood) => self.settled(claim, understood).await,
+        }
+    }
+
+    async fn park(&mut self, message: Message) -> Heard {
+        let hold = VoiceServerMsg::Hold {
+            text: message.text.clone(),
+            session_id: message.to.clone().unwrap_or_default(),
+            ms: u32::try_from(TAKE_BACK.as_millis()).unwrap_or_default(),
         };
+        let _ = self.out.send(Outbound::Control(hold)).await;
+        self.parked = Some(Parked { message, until: Instant::now() + TAKE_BACK });
+        Heard::Held
+    }
+
+    async fn unpark(&mut self) -> Heard {
+        match self.parked.take() {
+            Some(parked) => self.deliver(parked.message).await,
+            None => Heard::Partial,
+        }
+    }
+
+    async fn cancel(&mut self) -> Heard {
+        let asked = self.backend.desk().is_some_and(|desk| at_desk(&desk, Desk::forget));
+        if self.parked.take().is_none() && !asked {
+            return Heard::Partial;
+        }
+        self.settled(claim_of(&self.claim), true).await
+    }
+
+    async fn answer(&mut self, session: &str) -> Heard {
+        let Some(desk) = self.backend.desk() else { return Heard::Partial };
+        let Some(route) = at_desk(&desk, |d| d.choose(session)) else { return Heard::Partial };
+        match self.follow_route(&desk, route).await {
+            Ok((to, text, _)) => self.deliver(Message { to, text, utterances: self.ended }).await,
+            Err(understood) => self.settled(claim_of(&self.claim), understood).await,
+        }
+    }
+
+    async fn deliver(&self, message: Message) -> Heard {
+        let Message { to, text, utterances } = message;
+        let claim = claim_of(&self.claim);
         let style =
             self.prefs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).spoken_style;
         let message = spoken_prompt(&text, style);
@@ -805,9 +900,9 @@ impl<B: VoiceBackend> Ear<B> {
             told.store(delivery == Delivery::Handed, Ordering::SeqCst);
             Ok(())
         };
-        match claim.deal(self.ended, send).await {
-            Some(Ok(())) if handed.load(Ordering::SeqCst) => Heard::Handed(self.ended),
-            Some(Ok(())) => Heard::Sent(self.ended),
+        match claim.deal(utterances, send).await {
+            Some(Ok(())) if handed.load(Ordering::SeqCst) => Heard::Handed(utterances),
+            Some(Ok(())) => Heard::Sent(utterances),
             Some(Err(message)) => {
                 self.error(message).await;
                 Heard::Failed
@@ -816,65 +911,92 @@ impl<B: VoiceBackend> Ear<B> {
         }
     }
 
-    /// Who `text` goes to, and what of it. When it was for no session, whether
-    /// it made sense.
-    async fn direct(&self, text: String) -> Result<(Option<String>, String), bool> {
-        let Some(desk) = self.backend.desk() else { return Ok((None, text)) };
+    /// Who `text` goes to, what of it, and whether calling them moved there.
+    /// When it was for no session, whether it made sense.
+    async fn direct(&self, text: String) -> Result<(Option<String>, String, bool), bool> {
+        let Some(desk) = self.backend.desk() else { return Ok((None, text, false)) };
         if !at_desk(&desk, |d| d.several()) {
-            return Ok((Some(at_desk(&desk, |d| d.focus().id.clone())), text));
+            return Ok((Some(at_desk(&desk, |d| d.focus().id.clone())), text, false));
         }
-        let roster = self.backend.roster().await;
+        let roster = self.named(&desk).await;
         let route = at_desk(&desk, |d| {
             if !roster.is_empty() {
                 d.set_roster(roster);
             }
             d.route(&text)
         });
+        self.follow_route(&desk, route).await
+    }
+
+    /// The sessions a name can mean, when the user has not said which.
+    async fn named(&self, desk: &SharedDesk) -> Vec<Named> {
+        if at_desk(desk, |d| d.fixed()) { Vec::new() } else { self.backend.roster().await }
+    }
+
+    /// Tells the browser too, which offers the sessions to tap.
+    async fn ask(&self, desk: &SharedDesk, line: String) {
+        if at_desk(desk, |d| d.fixed())
+            && let Some((text, sessions)) = at_desk(desk, |d| d.asked())
+        {
+            let _ = self.out.send(Outbound::Control(VoiceServerMsg::Ask { text, sessions })).await;
+        }
+        let _ = self.heard.send(Heard::Say(line)).await;
+    }
+
+    async fn follow_route(
+        &self,
+        desk: &SharedDesk,
+        route: Route,
+    ) -> Result<(Option<String>, String, bool), bool> {
+        let mut called = false;
         let text = match route {
             Route::Send { text, moved } => {
                 if moved {
-                    self.moved(&desk).await;
+                    self.moved(desk).await;
+                    called = at_desk(desk, |d| d.fixed());
                 }
                 Some(text)
             }
             Route::Moved => {
-                self.moved(&desk).await;
+                self.moved(desk).await;
                 None
             }
             Route::TakenBack { from, note, text } => {
                 if let Err(message) = self.backend.send_message(Some(from), note).await {
                     self.error(message).await;
                 }
-                self.moved(&desk).await;
+                self.moved(desk).await;
                 Some(text)
             }
             Route::Say { line, understood } => {
-                let _ = self.heard.send(Heard::Say(line)).await;
+                self.ask(desk, line).await;
                 return Err(understood);
             }
             Route::Next => {
-                at_desk(&desk, Desk::next_waiting);
-                self.moved(&desk).await;
+                at_desk(desk, Desk::next_waiting);
+                self.moved(desk).await;
                 None
             }
         };
         let text = text.ok_or(true)?;
-        let focus = at_desk(&desk, |d| d.focus().id.clone());
+        let focus = at_desk(desk, |d| d.focus().id.clone());
         let open = self.backend.open_prompt(&focus).await;
-        let hold = at_desk(&desk, |d| d.hold(&text, open));
+        let hold = at_desk(desk, |d| d.hold(&text, open));
         if let Some(line) = hold {
-            let _ = self.heard.send(Heard::Say(line)).await;
+            self.ask(desk, line).await;
             return Err(false);
         }
-        Ok((Some(at_desk(&desk, |d| d.focus().id.clone())), text))
+        Ok((Some(focus), text, called))
     }
 
     /// What was said before goes to the session it was said to.
     async fn pick(&mut self, session: &str) -> Heard {
+        let parked = self.unpark().await;
+        let _ = self.heard.send(parked).await;
         let before = self.flush().await;
         let _ = self.heard.send(before).await;
         if let Some(desk) = self.backend.desk() {
-            let roster = self.backend.roster().await;
+            let roster = self.named(&desk).await;
             let picked = at_desk(&desk, |d| {
                 if !roster.is_empty() {
                     d.set_roster(roster);
@@ -1002,6 +1124,8 @@ struct Engine<B: VoiceBackend> {
     /// Continues the session in focus, from the next pause on.
     heir: Option<Heir>,
     unanswered: Option<Unanswered>,
+    /// Whose waiting answers the browser knows of.
+    waiting: Vec<String>,
     /// The user has heard that a follow-up is starting.
     starting: bool,
     backend: Arc<B>,
@@ -1073,6 +1197,7 @@ impl<B: VoiceBackend> Engine<B> {
             heir: None,
             unanswered: None,
             starting: false,
+            waiting: Vec::new(),
             backend,
             prefs,
             claim,
@@ -1198,8 +1323,8 @@ impl<B: VoiceBackend> Engine<B> {
                 self.hearing.done();
                 self.send(VoiceServerMsg::Delivered { utterances, sent: true }).await;
                 if !std::mem::replace(&mut self.starting, true) {
-                    let voice = self.focus.as_deref().and_then(|focus| self.voice_of(focus));
-                    self.say("A new session takes over. One moment.", voice).await;
+                    let focus = self.focus.clone();
+                    self.say("A new session takes over. One moment.", focus.as_deref()).await;
                 }
             }
             Heard::Idle(utterances) => {
@@ -1305,6 +1430,13 @@ impl<B: VoiceBackend> Engine<B> {
             VoiceClientMsg::SpeechDrop {} => {
                 let _ = self.listener.tx.send(Job::Resumed(false));
             }
+            VoiceClientMsg::Roster { sessions } => self.roster(sessions).await,
+            VoiceClientMsg::Cancel {} => {
+                let _ = self.listener.tx.send(Job::Cancel);
+            }
+            VoiceClientMsg::Answer { session_id } => {
+                let _ = self.listener.tx.send(Job::Answer(session_id));
+            }
             VoiceClientMsg::Focus { session_id } => {
                 let _ = self.listener.tx.send(Job::Pick(session_id));
             }
@@ -1341,21 +1473,20 @@ impl<B: VoiceBackend> Engine<B> {
         self.blocks.clear();
         self.turn_active = false;
         self.focus = Some(to.id.clone());
-        let voice = self.voice_of(&to.id);
         let waiting = self.desk.as_ref().and_then(|desk| at_desk(desk, |d| d.take(&to.id)));
         let hello = format!("{}.", spoken_name(&to.name));
-        self.say(&hello, voice.clone()).await;
+        self.say(&hello, Some(&to.id)).await;
         if let Some(answer) = waiting {
-            self.say(&answer, voice).await;
+            self.say(&answer, Some(&to.id)).await;
         }
     }
 
-    async fn say(&mut self, text: &str, voice: Option<String>) {
+    async fn say(&mut self, text: &str, session: Option<&str>) {
         let mut sentences = SentenceBuffer::default();
         sentences.push(text);
         let mut ready = sentences.drain();
         ready.extend(sentences.flush());
-        self.enqueue_as(ready, voice).await;
+        self.enqueue_as(ready, session).await;
     }
 
     fn answered(&mut self) {
@@ -1370,9 +1501,42 @@ impl<B: VoiceBackend> Engine<B> {
             && self.streamed.trim().is_empty()
     }
 
-    async fn superseded(&mut self, from: &str, heir: Heir) {
+    /// Some may have been followed up while nobody was connected.
+    async fn roster(&mut self, sessions: Vec<VoiceSession>) {
+        let Some(desk) = self.desk.clone() else { return };
+        let named = |s: VoiceSession| {
+            let VoiceSession { id, name, voice } = s;
+            (Named { id, name, helper: false }, voice)
+        };
+        let ids: Vec<String> = sessions.iter().map(|s| s.id.clone()).collect();
+        at_desk(&desk, |d| d.fix(sessions.into_iter().map(named).collect()));
+        for from in ids {
+            if let Some(heir) = self.backend.heir(&from).await {
+                self.superseded(&from, heir).await;
+            }
+        }
+        self.tell_waiting().await;
+    }
+
+    async fn tell_waiting(&mut self) {
+        let Some(desk) = self.desk.as_ref().filter(|desk| at_desk(desk, |d| d.fixed())) else {
+            return;
+        };
+        let sessions = at_desk(desk, |d| d.waiting());
+        if sessions != self.waiting {
+            self.waiting.clone_from(&sessions);
+            self.send(VoiceServerMsg::Waiting { sessions }).await;
+        }
+    }
+
+    async fn superseded(&mut self, from: &str, mut heir: Heir) {
         let Some(desk) = &self.desk else { return };
-        at_desk(desk, |d| d.supersede(from, &heir.to));
+        let known = at_desk(desk, |d| d.knows(from) || d.focus().id == from);
+        heir.to = at_desk(desk, |d| d.supersede(from, &heir.to));
+        if known && at_desk(desk, |d| d.fixed()) {
+            let (from, to) = (from.to_owned(), heir.to.id.clone());
+            self.send(VoiceServerMsg::Superseded { from, to }).await;
+        }
         if self.focus.as_deref() != Some(from) {
             return;
         }
@@ -1424,7 +1588,6 @@ impl<B: VoiceBackend> Engine<B> {
                 }
             }
         }
-        let voice = self.voice_of(&to.id);
         let several = self.desk.as_ref().is_some_and(|desk| at_desk(desk, |d| d.several()));
         let line = if several {
             format!("{} goes on in a new session.", spoken_name(&to.name))
@@ -1432,13 +1595,13 @@ impl<B: VoiceBackend> Engine<B> {
             "I go on in a new session.".to_owned()
         };
         if !started {
-            self.say(&line, voice.clone()).await;
+            self.say(&line, Some(&to.id)).await;
         }
         let waiting = self.desk.as_ref().and_then(|desk| at_desk(desk, |d| d.take(&to.id)));
         if let Some(answer) = waiting {
             self.unanswered = None;
             self.turn_active = false;
-            self.say(&answer, voice).await;
+            self.say(&answer, Some(&to.id)).await;
         }
         self.emit_state().await;
     }
@@ -1451,8 +1614,7 @@ impl<B: VoiceBackend> Engine<B> {
             return;
         }
         if let Some((from, line)) = at_desk(desk, Desk::announce) {
-            let voice = self.voice_of(&from.id);
-            self.say(&line, voice).await;
+            self.say(&line, Some(&from.id)).await;
         }
     }
 
@@ -1467,18 +1629,23 @@ impl<B: VoiceBackend> Engine<B> {
     }
 
     async fn enqueue(&mut self, sentences: Vec<String>) {
-        let voice = self.focus.as_deref().and_then(|focus| self.voice_of(focus));
-        self.enqueue_as(sentences, voice).await;
+        let focus = self.focus.clone();
+        self.enqueue_as(sentences, focus.as_deref()).await;
     }
 
-    async fn enqueue_as(&mut self, sentences: Vec<String>, voice: Option<String>) {
+    /// `session` says it; `None` is cctui itself.
+    async fn enqueue_as(&mut self, sentences: Vec<String>, session: Option<&str>) {
+        let voice = session.and_then(|session| self.voice_of(session));
+        let session = session
+            .filter(|_| self.desk.as_ref().is_some_and(|desk| at_desk(desk, |d| d.several())));
         for s in sentences {
             if s.trim().is_empty() {
                 continue;
             }
             self.mark_sentence();
             self.speaking = true;
-            if self.synth.tx.send(Line { text: s, voice: voice.clone() }).await.is_err() {
+            let line = Line { text: s, voice: voice.clone(), session: session.map(str::to_owned) };
+            if self.synth.tx.send(line).await.is_err() {
                 break;
             }
             self.queued += 1;
@@ -1762,6 +1929,7 @@ pub async fn run_voice_loop<B: VoiceBackend>(
         }
         engine.succeed().await;
         engine.announce().await;
+        engine.tell_waiting().await;
     }
 }
 
@@ -3802,5 +3970,124 @@ mod tests {
         supersede(&h, heir("a2", true)).await;
         h.quiet().await;
         assert_eq!(ids(&h), ["a", "a2"]);
+    }
+
+    async fn bubbles() -> Harness {
+        let named = Named { id: "w".into(), name: "A long title".into(), helper: false };
+        let desk = Some(Arc::new(Mutex::new(Desk::new(named, Vec::new()))));
+        let h = start(Mock { echo: true, desk, ..Mock::default() }, Prefs::default()).await;
+        let session = |id: &str, name: &str, voice: Option<&str>| VoiceSession {
+            id: id.into(),
+            name: name.into(),
+            voice: voice.map(str::to_owned),
+        };
+        let sessions = vec![session("w", "Work", None), session("h", "Home", Some("juno"))];
+        h.inbound.send(Inbound::Control(VoiceClientMsg::Roster { sessions })).await.unwrap();
+        h
+    }
+
+    async fn say_to(h: &mut Harness, text: &'static str) {
+        h.inbound.send(Inbound::Audio(Bytes::from_static(text.as_bytes()))).await.unwrap();
+    }
+
+    fn is_hold(f: &Outbound) -> bool {
+        matches!(f, Outbound::Control(VoiceServerMsg::Hold { session_id, .. }) if session_id == "h")
+    }
+
+    #[tokio::test]
+    async fn the_first_message_after_a_spoken_switch_can_be_taken_back_for_a_second() {
+        let mut h = bubbles().await;
+        say_to(&mut h, "Home, is it done?").await;
+        h.collect_until(is_hold).await;
+        h.inbound.send(Inbound::Control(VoiceClientMsg::Cancel {})).await.unwrap();
+        tokio::time::sleep(TAKE_BACK + Duration::from_millis(300)).await;
+        assert!(Mock::log(&h.mock.sent).is_empty());
+        say_to(&mut h, "Work, is it done?").await;
+        h.collect_until(|f| matches!(f, Outbound::Control(VoiceServerMsg::Hold { .. }))).await;
+        assert!(Mock::log(&h.mock.sent).is_empty(), "not before the second is over");
+        h.collect_until(|f| matches!(f, Outbound::Control(VoiceServerMsg::Delivered { .. }))).await;
+        assert_eq!(ids(&h), ["w"]);
+        assert!(Mock::log(&h.mock.sent)[0].ends_with("is it done?"));
+    }
+
+    #[tokio::test]
+    async fn stop_takes_it_back_and_anything_else_lets_it_go_first() {
+        let mut h = bubbles().await;
+        say_to(&mut h, "Home, is it done?").await;
+        h.collect_until(is_hold).await;
+        say_to(&mut h, "Stop.").await;
+        tokio::time::sleep(TAKE_BACK + Duration::from_millis(300)).await;
+        assert!(Mock::log(&h.mock.sent).is_empty());
+        say_to(&mut h, "Work, is it done?").await;
+        h.collect_until(|f| matches!(f, Outbound::Control(VoiceServerMsg::Hold { .. }))).await;
+        say_to(&mut h, "And the tests?").await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let sent = Mock::log(&h.mock.sent);
+        assert_eq!(sent.len(), 2);
+        assert!(sent[0].ends_with("is it done?") && sent[1].ends_with("And the tests?"));
+    }
+
+    #[tokio::test]
+    async fn an_unclear_call_is_answered_with_a_tap() {
+        let mut h = bubbles().await;
+        say_to(&mut h, "Home what is left?").await;
+        let ask = VoiceServerMsg::Ask {
+            text: "Home what is left?".into(),
+            sessions: vec!["h".into(), "w".into()],
+        };
+        h.collect_until(|f| *f == Outbound::Control(ask.clone())).await;
+        let answer = VoiceClientMsg::Answer { session_id: "h".into() };
+        h.inbound.send(Inbound::Control(answer)).await.unwrap();
+        h.quiet().await;
+        assert_eq!(ids(&h), ["h"]);
+        assert!(Mock::log(&h.mock.sent)[0].ends_with("what is left?"));
+    }
+
+    #[tokio::test]
+    async fn a_waiting_answer_is_shown_and_read_in_its_own_voice_when_picked() {
+        let mut h = bubbles().await;
+        h.quiet().await;
+        h.signals.send(of("h", Signal::Text("The backup is finished.".into()))).await.unwrap();
+        h.signals.send(of("h", Signal::TurnEnd)).await.unwrap();
+        let waiting = VoiceServerMsg::Waiting { sessions: vec!["h".into()] };
+        h.collect_until(|f| *f == Outbound::Control(waiting.clone())).await;
+        h.quiet().await;
+        assert!(Mock::log(&h.mock.synthesized).is_empty(), "it waits without a word");
+        let focus = VoiceClientMsg::Focus { session_id: "h".into() };
+        h.inbound.send(Inbound::Control(focus)).await.unwrap();
+        let frames = h.quiet().await;
+        let said: Vec<_> = frames
+            .iter()
+            .filter_map(|f| match f {
+                Outbound::Control(VoiceServerMsg::SpeakStart { text, session_id, .. }) => {
+                    Some((text.as_str(), session_id.as_deref()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(said, [("Home.", Some("h")), ("The backup is finished.", Some("h"))]);
+        assert_eq!(Mock::log(&h.mock.voices), [Some("juno".to_owned()), Some("juno".to_owned())]);
+        let none = VoiceServerMsg::Waiting { sessions: Vec::new() };
+        assert!(frames.contains(&Outbound::Control(none)));
+    }
+
+    #[tokio::test]
+    async fn a_follow_up_in_the_back_keeps_its_short_name() {
+        let mut h = bubbles().await;
+        h.quiet().await;
+        let heir = Heir {
+            to: Named { id: "h2".into(), name: "Another long title".into(), helper: false },
+            archived: true,
+        };
+        h.signals.send(Signal::Superseded { from: "h".into(), heir }).await.unwrap();
+        let known = VoiceServerMsg::Superseded { from: "h".into(), to: "h2".into() };
+        h.collect_until(|f| *f == Outbound::Control(known.clone())).await;
+        say_to(&mut h, "Switch to home.").await;
+        let moved = VoiceServerMsg::Session {
+            session_id: "h2".into(),
+            name: "Home".into(),
+            follows: false,
+        };
+        h.collect_until(|f| *f == Outbound::Control(moved.clone())).await;
     }
 }

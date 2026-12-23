@@ -200,12 +200,6 @@
 				</SettingRow>
 			{/if}
 			{#if caps.live}
-				<SettingRow label={m.settings_voice_multi_label()} help={m.settings_voice_multi_help()}>
-					<Switch
-						bind:checked={() => settings.voice.multi, (v) => settings.setVoice({ multi: v })}
-						label={m.settings_voice_multi_label()}
-					/>
-				</SettingRow>
 				<SettingRow label={m.settings_voice_sent_sound_label()} help={m.settings_voice_sent_sound_help()}>
 					<Switch
 						bind:checked={() => settings.voice.sentSound, (v) => settings.setVoice({ sentSound: v })}

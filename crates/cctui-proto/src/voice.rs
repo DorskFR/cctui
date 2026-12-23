@@ -27,6 +27,16 @@ pub enum VoiceState {
     Warming,
 }
 
+/// A session the user speaks with, under the short name they call it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct VoiceSession {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<String>,
+}
+
 /// Browser → server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS), ts(export))]
@@ -37,6 +47,13 @@ pub enum VoiceClientMsg {
     /// Stop speaking the reply in progress, which the user talked over,
     /// without cutting the turn.
     Skip {},
+    /// The sessions the user can call, the only ones; sent again when they
+    /// change.
+    Roster { sessions: Vec<VoiceSession> },
+    /// Takes back the message a `hold` announced.
+    Cancel {},
+    /// Answers an `ask` with one of its sessions.
+    Answer { session_id: String },
     /// The user picked this session by hand, of several.
     Focus { session_id: String },
     /// The next binary frame is a non-final part of the utterance; a binary
@@ -95,6 +112,29 @@ pub enum VoiceServerMsg {
     SpeakStart {
         line_id: String,
         text: String,
+        /// Whose words these are, when there are several sessions.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+    },
+    /// `text` goes to this session in `ms`, unless the user cancels.
+    Hold {
+        text: String,
+        session_id: String,
+        ms: u32,
+    },
+    /// It is not clear which of `sessions` was meant: `text` was not sent.
+    Ask {
+        text: String,
+        sessions: Vec<String>,
+    },
+    /// The sessions with an answer the user has not heard, all of them.
+    Waiting {
+        sessions: Vec<String>,
+    },
+    /// `to` continues `from`, under the same short name.
+    Superseded {
+        from: String,
+        to: String,
     },
     SpeakEnd {
         line_id: String,

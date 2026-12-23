@@ -1,0 +1,71 @@
+/** Where the round voice bubbles sit: on the left or right edge of a field that
+ *  leaves out the header, the composer and the navigation. */
+
+export interface Place {
+	side: 'left' | 'right';
+	/** From the top (0) to the bottom (1) of the field. */
+	y: number;
+}
+export interface Field {
+	width: number;
+	height: number;
+}
+export interface Spot {
+	place: Place;
+	size: number;
+}
+
+export const SMALL_PX = 52;
+export const LARGE_PX = 68;
+const EDGE_PX = 10;
+const BETWEEN_PX = 14;
+
+const clamp = (v: number, max: number) => Math.max(0, Math.min(max, v));
+
+export function position({ place, size }: Spot, field: Field): { x: number; y: number } {
+	return {
+		x: place.side === 'left' ? EDGE_PX : Math.max(EDGE_PX, field.width - size - EDGE_PX),
+		y: clamp(place.y, 1) * Math.max(0, field.height - size)
+	};
+}
+
+/** Let go at `x`, `y`: to the nearest edge. */
+export function dropped(x: number, y: number, size: number, field: Field): Place {
+	const room = Math.max(1, field.height - size);
+	return { side: x + size / 2 < field.width / 2 ? 'left' : 'right', y: clamp(y / room, 1) };
+}
+
+/** Moves the others on an edge just enough that none lies over another;
+ *  `first` stays where it was put, as far as there is room. */
+export function apart(spots: Record<string, Spot>, first: string, field: Field): Record<string, Place> {
+	const out = Object.fromEntries(Object.entries(spots).map(([id, s]) => [id, { ...s.place }]));
+	for (const side of ['left', 'right'] as const) {
+		const on = Object.keys(spots).filter((id) => out[id].side === side);
+		const top = (id: string) => position({ place: out[id], size: spots[id].size }, field).y;
+		const put = (id: string, y: number) => {
+			const room = Math.max(1, field.height - spots[id].size);
+			out[id].y = clamp(y / room, 1);
+		};
+		on.sort((a, b) => top(a) - top(b) || Number(b === first) - Number(a === first));
+		const from = Math.max(0, on.indexOf(first));
+		for (let i = from + 1; i < on.length; i++) {
+			put(on[i], Math.max(top(on[i]), top(on[i - 1]) + spots[on[i - 1]].size + BETWEEN_PX));
+		}
+		for (let i = from - 1; i >= 0; i--) {
+			put(on[i], Math.min(top(on[i]), top(on[i + 1]) - spots[on[i]].size - BETWEEN_PX));
+		}
+		// Pushed against an end: the row moves back as one.
+		for (let i = on.length - 2; i >= 0; i--) {
+			put(on[i], Math.min(top(on[i]), top(on[i + 1]) - spots[on[i]].size - BETWEEN_PX));
+		}
+		for (let i = 1; i < on.length; i++) {
+			put(on[i], Math.max(top(on[i]), top(on[i - 1]) + spots[on[i - 1]].size + BETWEEN_PX));
+		}
+	}
+	return out;
+}
+
+/** A place no bubble has yet: down the right edge. */
+export function freshPlace(taken: number): Place {
+	return { side: 'right', y: Math.min(0.9, 0.15 + taken * 0.17) };
+}

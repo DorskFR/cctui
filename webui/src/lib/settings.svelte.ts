@@ -527,6 +527,34 @@ export const VOICE_MODES: readonly VoiceMode[] = ["mic", "voice", "whisper"];
 export type VoiceSpokenStyle = "brief" | "normal" | "verbose";
 export type VoiceLanguage = "auto" | "en" | "fr";
 
+/** A session the user talks with, under the name they call it. */
+export interface VoiceCall {
+  id: string;
+  name: string;
+  /** One of `VOICE_COLORS`. */
+  color: number;
+  /** A voice of its own; the user's voice without one. */
+  voice?: string;
+}
+/** Theme colours that stay apart from each other. */
+export const VOICE_COLORS: readonly string[] = [
+  "var(--c-amber)", "var(--c-accent)", "var(--c-violet)", "var(--c-green)", "var(--c-red)",
+];
+export const MAX_VOICE_CALLS = VOICE_COLORS.length;
+
+export function mergeVoiceCalls(raw: unknown): VoiceCall[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  return raw.flatMap((c: Partial<VoiceCall> | null) => {
+    const id = typeof c?.id === "string" ? c.id : "";
+    const name = typeof c?.name === "string" ? c.name.trim() : "";
+    if (!id || !name || seen.has(id)) return [];
+    seen.add(id);
+    const color = Number.isInteger(c?.color) ? Number(c?.color) % VOICE_COLORS.length : 0;
+    return [{ id, name, color: Math.abs(color), ...typeof c?.voice === "string" && c.voice ? { voice: c.voice } : {} }];
+  }).slice(0, MAX_VOICE_CALLS);
+}
+
 export interface VoiceSettings {
   voice?: string;
   micId?: string;
@@ -540,8 +568,8 @@ export interface VoiceSettings {
   bargeIn: boolean;
   /** Live voice plays a soft sound once a message is sent, another when not. */
   sentSound: boolean;
-  /** Live voice moves to another session when the user names it. */
-  multi: boolean;
+  /** The sessions the user talks with, each a bubble on every page. */
+  sessions: VoiceCall[];
   /** How long after the user stops talking a held live reply starts. */
   replyDelayMs: number;
   /** Silence that ends a live voice utterance; one of `END_OF_TURN_MS`. */
@@ -559,7 +587,7 @@ export const DEFAULT_VOICE: VoiceSettings = {
   autoSend: false,
   bargeIn: false,
   sentSound: true,
-  multi: false,
+  sessions: [],
   replyDelayMs: 1000,
   endOfTurnMs: 2000,
   spokenStyle: "brief",
@@ -597,7 +625,7 @@ export function mergeVoice(
     autoSend: raw.autoSend === true,
     bargeIn: raw.bargeIn === true,
     sentSound: raw.sentSound !== false,
-    multi: raw.multi === true,
+    sessions: mergeVoiceCalls(raw.sessions),
     replyDelayMs:
       Number.isInteger(replyDelayMs) && replyDelayMs >= 0 && replyDelayMs <= MAX_REPLY_DELAY_MS
         ? replyDelayMs

@@ -26,7 +26,8 @@ export class PaneVoice {
 	/** `keep` leaves without losing what was just said. */
 	toggleLive = (keep = false) => {
 		if (this.live) liveSession.end(keep);
-		else liveSession.start(this.#id(), this.#name());
+		else if (settings.voice.sessions.some((s) => s.id === this.#id())) liveSession.start(this.#id(), this.#name());
+		else liveSession.naming = { id: this.#id(), title: this.#name() };
 	};
 
 	speak = async (ln: Line, gesture: ReadGesture = 'tap') => {

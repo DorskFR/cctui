@@ -32,8 +32,10 @@ describe("voice preferences", () => {
 
   it("plays the sent sound unless switched off", () => {
     expect(mergeVoice({}).sentSound).toBe(true);
-    expect(mergeVoice({}).multi).toBe(false);
-    expect(mergeVoice({ multi: true }).multi).toBe(true);
+    expect(mergeVoice({}).sessions).toEqual([]);
+    const work = { id: 'a', name: 'Work', color: 0 };
+    const stored = [work, { id: 'a', name: 'Twice', color: 1 }, { id: 'b', name: ' ' }, null, { id: 'c', name: 'Home', color: 6, voice: 'juno' }];
+    expect(mergeVoice({ sessions: stored as never }).sessions).toEqual([work, { id: 'c', name: 'Home', color: 1, voice: 'juno' }]);
     expect(mergeVoice({ sentSound: false }).sentSound).toBe(false);
   });
 
