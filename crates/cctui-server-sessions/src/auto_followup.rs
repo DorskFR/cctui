@@ -5,8 +5,8 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use cctui_proto::api::SessionListItem;
 use cctui_proto::api::auto_followup::{
-    AutoFollowupOverride, AutoFollowupSetting, ContextWindow, SendFollowup, WindowHints,
-    context_window,
+    AutoFollowupOverride, AutoFollowupSetting, ContextWindow, FollowupHold, SendFollowup,
+    WindowHints, context_window,
 };
 use cctui_proto::api::followup::{
     FollowupReason, FollowupRequest, FollowupState, IDEMPOTENCY_KEY_MAX,
@@ -73,10 +73,24 @@ pub enum Hold {
     Waiting,
 }
 
+impl Hold {
+    /// What the user is told; a closed session or a child has no follow-ups.
+    #[must_use]
+    pub const fn shown(self) -> Option<FollowupHold> {
+        match self {
+            Self::Closed | Self::Child => None,
+            Self::Pinned => Some(FollowupHold::Pinned),
+            Self::Busy => Some(FollowupHold::Busy),
+            Self::Waiting => Some(FollowupHold::Waiting),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Signals<'a> {
     pub status: &'a str,
     pub ended: bool,
+    /// See [`pin_holds`].
     pub pinned: bool,
     pub child: bool,
     pub tempo: Option<&'a str>,
@@ -117,8 +131,12 @@ pub fn hold(signals: &Signals<'_>) -> Option<Hold> {
     );
     match bucket {
         Bucket::Working => Some(Hold::Busy),
-        Bucket::Blocked => Some(Hold::Waiting),
-        Bucket::Done => None,
+        // A finished turn that asks for something is no reason to wait: what is
+        // open goes over to the follow-up. A turn that is stopped halfway is.
+        Bucket::Blocked if signals.tempo == Some("blocked") || signals.soft_limit.is_some() => {
+            Some(Hold::Waiting)
+        }
+        Bucket::Blocked | Bucket::Done => None,
     }
 }
 
@@ -136,6 +154,23 @@ pub const fn threshold_at(
         None => None,
     };
     setting.threshold.tokens(base)
+}
+
+/// The hold to show: only while a threshold would apply without it.
+#[must_use]
+pub fn shown_hold(
+    setting: AutoFollowupSetting,
+    window: Option<ContextWindow>,
+    held: Option<Hold>,
+) -> Option<FollowupHold> {
+    threshold_at(setting, window, None).and(held).and_then(Hold::shown)
+}
+
+/// Whether a pin keeps the session from following up: a threshold set for the
+/// session itself wins over it.
+#[must_use]
+pub fn pin_holds(pinned: bool, over: Option<&AutoFollowupOverride>) -> bool {
+    pinned && !over.is_some_and(|o| o.enabled != Some(false) && o.threshold.is_some())
 }
 
 #[must_use]
@@ -171,6 +206,7 @@ pub fn fill(
     item.auto_followup_override = prefs.over;
     let setting = prefs.user.with(prefs.over.as_ref());
     item.auto_followup_at = threshold_at(setting, window, held);
+    item.auto_followup_held = shown_hold(setting, window, held);
 }
 
 const PREFS_SQL: &str = concat!(
@@ -235,16 +271,18 @@ pub struct Measure {
     pub over: Option<AutoFollowupOverride>,
     pub held: Option<Hold>,
     pub at: Option<u64>,
+    pub shown: Option<FollowupHold>,
 }
 
 pub async fn measure(pool: &PgPool, session_id: &str) -> sqlx::Result<Option<Measure>> {
     let row: Option<MeasureRow> =
         sqlx::query_as(MEASURE_SQL).bind(session_id).fetch_optional(pool).await?;
     Ok(row.map(|row| {
+        let over = override_of(&row.metadata);
         let held = hold(&Signals {
             status: &row.status,
             ended: row.ended,
-            pinned: row.pinned,
+            pinned: pin_holds(row.pinned, over.as_ref()),
             child: row.child,
             tempo: row.tempo.as_deref(),
             agent_state: row.agent_state.as_deref(),
@@ -260,14 +298,15 @@ pub async fn measure(pool: &PgPool, session_id: &str) -> sqlx::Result<Option<Mea
             context_tokens,
         );
         let user = row.settings.as_ref().map(setting_of).unwrap_or_default();
-        let over = override_of(&row.metadata);
+        let setting = user.with(over.as_ref());
         Measure {
             owner: row.user_id,
             context_tokens,
             context_window: window.map(|w| w.tokens),
             over,
             held,
-            at: threshold_at(user.with(over.as_ref()), window, held),
+            at: threshold_at(setting, window, held),
+            shown: shown_hold(setting, window, held),
         }
     }))
 }
@@ -282,6 +321,7 @@ pub async fn fill_detail<S: SessionsContext>(
     if state.config().features.contains(Feature::Automation) {
         item.auto_followup_override = measured.over;
         item.auto_followup_at = measured.at;
+        item.auto_followup_held = measured.shown;
     }
     Ok(())
 }

@@ -1,6 +1,7 @@
 <script lang="ts">
 	import type { SessionListItem } from '@bindings/SessionListItem';
 	import type { AutoFollowupOverride } from '@bindings/AutoFollowupOverride';
+	import type { FollowupHold } from '@bindings/FollowupHold';
 	import { useQueryClient } from '@tanstack/svelte-query';
 	import { Button, Icon, Progress, Text } from '@dorsk/tsumikit';
 	import AutoFollowupOverrideFields from '#lib/components/molecules/AutoFollowupOverrideFields.svelte';
@@ -28,6 +29,13 @@
 					at: contextTokens(meter.followupAt)
 				});
 	});
+
+	const HELD: Record<FollowupHold, () => string> = {
+		pinned: m.autofollowup_held_pinned,
+		busy: m.autofollowup_held_busy,
+		waiting: m.autofollowup_held_waiting
+	};
+	const held = $derived(session.auto_followup_held ? HELD[session.auto_followup_held]() : null);
 
 	const menuId = $props.id();
 	let open = $state(false);
@@ -85,6 +93,7 @@
 		{#if open}
 			<div class="menu" id={menuId} data-testid="context-meter-menu">
 				<Text size="xs" tone="faint" as="div">{title}</Text>
+				{#if held}<Text size="xs" tone="warn" as="div" data-testid="followup-held">{held}</Text>{/if}
 				<Text size="sm" weight="semibold" as="div">{m.autofollowup_session_title()}</Text>
 				<AutoFollowupOverrideFields
 					value={draft}

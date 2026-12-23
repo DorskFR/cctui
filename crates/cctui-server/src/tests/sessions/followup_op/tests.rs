@@ -8,7 +8,7 @@ use sqlx::PgPool;
 use tokio::sync::broadcast::Receiver;
 use uuid::Uuid;
 
-use super::{BUSY, Begun, NOT_REGISTERED, NewOp, PINNED, begin, load, op_by_key, settle, start};
+use super::{BUSY, Begun, NOT_REGISTERED, NewOp, begin, load, op_by_key, settle, start};
 use crate::state::AppState;
 use cctui_server_kernel::auth::AuthContext;
 
@@ -294,34 +294,54 @@ async fn registration_writes_the_marker_metadata() {
 }
 
 #[tokio::test]
-async fn archive_failure_still_keeps_the_followup() {
-    let Some(f) = fixture("followup_op_archive_failure").await else { return };
-    sqlx::query("UPDATE sessions SET pinned = true WHERE id = $1")
+async fn the_followup_takes_over_the_pin_and_what_is_open_for_the_user() {
+    let Some(f) = fixture("followup_op_pass_on").await else { return };
+    sqlx::query("UPDATE sessions SET pinned = true, pinned_at = now() WHERE id = $1")
         .bind(&f.source)
         .execute(&f.pool)
         .await
         .unwrap();
-    let op = begun(&f, FollowupReason::Cold, "go on").await;
+    for (title, state) in [("pick a colour", "open"), ("done before", "done")] {
+        sqlx::query(
+            "WITH a AS (INSERT INTO session_user_actions (session_id, title, status) \
+                        VALUES ($1, $2, $3) RETURNING id) \
+             INSERT INTO notifications (user_id, kind, session_id, title, subject_kind, subject_id) \
+             SELECT $4, 'user_action', $1, $2, 'user_action', a.id::text FROM a",
+        )
+        .bind(&f.source)
+        .bind(title)
+        .bind(state)
+        .bind(f.user)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    }
+    let op = begun(&f, FollowupReason::Auto, "go on").await;
     let to = launched_to(&f, &op).await;
-    let mut rx = f.state.bus.subscribe_server();
-
     cctui_server_sessions::followup::claim_intent(&f.pool, &to, Some(&to)).await;
     assert!(settle(&f.state, op.id).await.unwrap());
 
     let settled = load(&f.pool, op.id).await.unwrap().unwrap();
-    assert_eq!(settled.state(), FollowupState::Registered, "the follow-up stands");
-    assert_eq!(settled.archive_error.as_deref(), Some(PINNED));
-    assert!(!settled.archived);
-    assert_eq!(status(&f.pool, &f.source).await, "active");
-    let events = followup_events(&mut rx);
-    assert!(
-        matches!(
-            events.as_slice(),
-            [ServerEvent::SessionSuperseded { archived: false, archive_error: Some(e), .. }]
-                if e == PINNED
-        ),
-        "{events:?}"
-    );
+    assert_eq!((settled.archived, settled.archive_error), (true, None));
+    assert_eq!(status(&f.pool, &f.source).await, "archived");
+    let pins: Vec<(String, bool)> =
+        sqlx::query_as("SELECT id, pinned FROM sessions WHERE id = ANY($1) ORDER BY id = $2")
+            .bind([&f.source, &to])
+            .bind(&to)
+            .fetch_all(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(pins, [(f.source.clone(), false), (to.clone(), true)]);
+    let moved: Vec<(String, String)> = sqlx::query_as(
+        "SELECT a.title, n.state FROM session_user_actions a \
+           JOIN notifications n ON n.subject_id = a.id::text AND n.session_id = a.session_id \
+          WHERE a.session_id = $1",
+    )
+    .bind(&to)
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(moved, [("pick a colour".to_owned(), "pending".to_owned())]);
     cleanup(&f).await;
 }
 

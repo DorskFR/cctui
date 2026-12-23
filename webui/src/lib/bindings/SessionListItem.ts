@@ -4,6 +4,7 @@ import type { Attention } from "./Attention";
 import type { AutoFollowupOverride } from "./AutoFollowupOverride";
 import type { Bucket } from "./Bucket";
 import type { ContextCounts } from "./ContextCounts";
+import type { FollowupHold } from "./FollowupHold";
 import type { KeepaliveState } from "./KeepaliveState";
 import type { Label } from "./Label";
 import type { Liveness } from "./Liveness";
@@ -87,4 +88,8 @@ context_tokens: number | null, context_window: number | null,
 /**
  * The effective auto follow-up threshold in tokens; `None` when it can never fire.
  */
-auto_followup_at: number | null, auto_followup_override: AutoFollowupOverride | null, };
+auto_followup_at: number | null, auto_followup_override: AutoFollowupOverride | null, 
+/**
+ * Set when a threshold applies but nothing would start now.
+ */
+auto_followup_held?: FollowupHold | null, };
