@@ -32,6 +32,7 @@
 	import RedactedChips from './RedactedChips.svelte';
 	import SpeechCapsHint from './SpeechCapsHint.svelte';
 	import { wrapRedacted } from '#lib/redactTag.ts';
+	import { toggleQuote } from '#lib/quoteToggle.ts';
 	import SendButton from './SendButton.svelte';
 	import VoiceControls from './VoiceControls.svelte';
 	import ComposerVoiceOverlay from './ComposerVoiceOverlay.svelte';
@@ -491,10 +492,10 @@
 		typeof window.matchMedia === 'function' &&
 		window.matchMedia('(pointer: coarse)').matches;
 
-	async function wrapSelection() {
+	async function editSelection(edit: typeof wrapRedacted) {
 		const el = scroll.textarea;
 		if (!el) return;
-		const next = wrapRedacted(input, el.selectionStart, el.selectionEnd);
+		const next = edit(input, el.selectionStart, el.selectionEnd);
 		input = next.text;
 		resetHistoryNav();
 		await tick();
@@ -502,11 +503,18 @@
 	}
 
 	// Plain Enter is the Textarea's `submitOn`; only history nav, the
-	// always-available mod+Enter chord and the redact wrap are handled here.
+	// always-available mod+Enter chord, the redact wrap and the quote toggle are
+	// handled here.
 	function onKey(e: KeyboardEvent) {
 		if (e.key.toLowerCase() === 'r' && e.shiftKey && (e.ctrlKey || e.metaKey) && !e.altKey) {
 			e.preventDefault();
-			void wrapSelection();
+			void editSelection(wrapRedacted);
+			return;
+		}
+		// Shift is let through: some layouts need it to type a slash.
+		if (e.key === '/' && (e.ctrlKey || e.metaKey) && !e.altKey) {
+			e.preventDefault();
+			void editSelection(toggleQuote);
 			return;
 		}
 		if (nav.handleKey(e)) return;
