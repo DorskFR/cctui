@@ -7,7 +7,7 @@
 	import { MAX_VOICE_CALLS, settings, VOICE_COLORS } from '#lib/settings.svelte.ts';
 	import type { LiveSession } from '#lib/voice/liveSession.svelte.ts';
 	import { speakText } from '#lib/voice/speakLine.ts';
-	import { blocks, nameIssue, proposeName } from '#lib/voice/voiceName.ts';
+	import { blocks, nameIssue, proposeName, remembered } from '#lib/voice/voiceName.ts';
 
 	let { session, id, title }: { session: LiveSession; id: string; title: string } = $props();
 
@@ -15,9 +15,12 @@
 	const full = others.length >= MAX_VOICE_CALLS;
 	const names = others.map((c) => c.name);
 	// svelte-ignore state_referenced_locally
-	let name = $state(proposeName(title, names));
-	let color = $state(Math.max(0, VOICE_COLORS.findIndex((_, i) => !others.some((c) => c.color === i))));
-	let voice = $state('');
+	const before = remembered(id, names);
+	const free = VOICE_COLORS.findIndex((_, i) => !others.some((c) => c.color === i));
+	// svelte-ignore state_referenced_locally
+	let name = $state(before?.name ?? proposeName(title, names));
+	let color = $state(before && !others.some((c) => c.color === before.color) ? before.color : Math.max(0, free));
+	let voice = $state(before?.voice ?? '');
 	let voices = $state<string[]>([]);
 
 	$effect(() => {
@@ -37,6 +40,8 @@
 		switch (issue) {
 			case 'empty':
 				return m.voice_name_empty();
+			case 'command':
+				return m.voice_name_command();
 			case 'taken':
 				return m.voice_name_taken();
 			case 'similar':

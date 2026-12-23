@@ -5,6 +5,8 @@ describe('names to call a session by', () => {
 	it('says what is wrong with one', () => {
 		expect(nameIssue(' ', [])).toBe('empty');
 		expect(nameIssue('home', ['Home'])).toBe('taken');
+		expect(nameIssue('Cancel', [])).toBe('command');
+		expect(blocks('command')).toBe(true);
 		expect(nameIssue('Nova', ['Nora'])).toBe('similar');
 		expect(nameIssue('The slack overlord', [])).toBe('long');
 		expect(nameIssue('Work', ['Home'])).toBe('opener');

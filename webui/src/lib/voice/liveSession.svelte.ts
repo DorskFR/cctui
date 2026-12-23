@@ -8,6 +8,7 @@ import { ttsMime } from './mime.ts';
 import { isDictating, isPlayingAloud } from './playback.ts';
 import { SpeechPlayer } from './player.ts';
 import { TonePlayer } from './tones.ts';
+import { remember } from './voiceName.ts';
 import { VoiceTalk } from './voiceTalk.svelte.ts';
 import { acquireWakeLock } from './wakeLock.ts';
 
@@ -108,6 +109,8 @@ export class LiveSession {
 	/** Takes the session out of voice; the others stay. */
 	leave(id: string) {
 		if (this.isFor(id)) this.end(true);
+		const call = settings.voice.sessions.find((s) => s.id === id);
+		if (call) remember({ ...call });
 		settings.setVoice({ sessions: settings.voice.sessions.filter((s) => s.id !== id) });
 	}
 

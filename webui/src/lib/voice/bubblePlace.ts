@@ -39,6 +39,18 @@ export function dropped(x: number, y: number, size: number, field: Field): Place
  *  `first` stays where it was put, as far as there is room. */
 export function apart(spots: Record<string, Spot>, first: string, field: Field): Record<string, Place> {
 	const out = Object.fromEntries(Object.entries(spots).map(([id, s]) => [id, { ...s.place }]));
+	const need = (side: Place['side']) =>
+		Object.keys(spots)
+			.filter((id) => out[id].side === side)
+			.reduce((sum, id) => sum + spots[id].size + BETWEEN_PX, -BETWEEN_PX);
+	// More than an edge holds, as on a phone on its side: some go across.
+	for (const side of ['right', 'left'] as const) {
+		const other = side === 'left' ? 'right' : 'left';
+		const movable = Object.keys(spots).filter((id) => out[id].side === side && id !== first);
+		while (movable.length && need(side) > field.height && need(other) + SMALL_PX + BETWEEN_PX <= field.height) {
+			out[movable.pop() as string].side = other;
+		}
+	}
 	for (const side of ['left', 'right'] as const) {
 		const on = Object.keys(spots).filter((id) => out[id].side === side);
 		const top = (id: string) => position({ place: out[id], size: spots[id].size }, field).y;

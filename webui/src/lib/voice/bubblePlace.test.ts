@@ -31,4 +31,19 @@ describe('voice bubbles on the page', () => {
 			if (y === 0.3 || y === 0.5) expect(placed.a.y).toBeCloseTo(y, 1);
 		}
 	});
+	it('go across when an edge is too short for all, as on a phone on its side', () => {
+		const low = { width: 844, height: 250 };
+		const spots = Object.fromEntries(
+			['a', 'b', 'c', 'd', 'e'].map((id, i) => [id, spot('right', i / 4, i ? SMALL_PX : LARGE_PX)])
+		);
+		const placed = apart(spots, 'a', low);
+		expect(placed.a.side).toBe('right');
+		for (const side of ['left', 'right']) {
+			const row = Object.keys(spots)
+				.filter((id) => placed[id].side === side)
+				.map((id) => [position({ place: placed[id], size: spots[id].size }, low).y, spots[id].size])
+				.sort((p, q) => p[0] - q[0]);
+			for (let i = 1; i < row.length; i++) expect(row[i][0]).toBeGreaterThanOrEqual(row[i - 1][0] + row[i - 1][1]);
+		}
+	});
 });

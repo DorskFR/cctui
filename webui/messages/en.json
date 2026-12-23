@@ -3071,6 +3071,7 @@
 	"voice_name_full": "You can talk with {n} sessions. End voice in one of them first.",
 	"voice_name_ok": "“Switch to {name}” or “{name}, …” calls it.",
 	"voice_name_empty": "One short word works best.",
+	"voice_name_command": "This word steers voice. Pick another one.",
 	"voice_name_taken": "Another voice session has this name.",
 	"voice_name_similar": "Sounds like another one of your names. It may be mixed up.",
 	"voice_name_long": "Long names are hard to say and to hear.",

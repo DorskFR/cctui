@@ -284,6 +284,32 @@ for (const { name, use } of SIZES) {
 			await expect(bar(page)).toHaveCount(0);
 		});
 
+		test('by keyboard: the menu is entered and left, the page stays, arrows move a bubble', async ({ page }) => {
+			const socks = await setup(page, {}, [WORK, call(4, 'Home', 1)]);
+			await goVoice(page, 1);
+			await bubble(page).getByRole('button').focus();
+			await page.keyboard.press('Enter');
+			await expect(speech(page).getByRole('button', { name: 'Mute microphone' })).toBeFocused();
+			await page.keyboard.press('Tab');
+			await expect(speech(page).getByRole('button', { name: 'Open session' })).toBeFocused();
+			await page.keyboard.press('Escape');
+			await expect(speech(page)).toHaveCount(0);
+			await expect(page).toHaveURL(new RegExp(at(1)));
+			await bubble(page).getByRole('button').focus();
+			await page.keyboard.press('ArrowLeft');
+			await page.waitForTimeout(400);
+			expect((await bubble(page).boundingBox())!.x).toBeLessThan(use.viewport.width / 2);
+			const asked: string[] = [];
+			socks[0].ws.onMessage((m) => {
+				if (typeof m === 'string') asked.push(JSON.parse(m).type);
+			});
+			socks[0].ws.send(JSON.stringify({ type: 'hold', session_id: WORK.id, text: 'is it done?', ms: 1000 }));
+			await expect(speech(page)).toContainText('To Work');
+			await page.keyboard.press('Escape');
+			await expect.poll(() => asked).toContain('cancel');
+			await expect(page).toHaveURL(new RegExp(at(1)));
+		});
+
 		test('a session is given its short name once, and is then a tap away', async ({ page }) => {
 			const socks = await setup(page, {}, []);
 			const saved: { voice?: { sessions: { name: string }[] } }[] = [];
@@ -348,6 +374,20 @@ for (const [name, viewport, settings, hrefs] of LAYOUTS) {
 		}
 	});
 }
+
+test('five bubbles have room on a phone on its side', async ({ page }) => {
+	const five = [WORK, call(4, 'Home', 1), call(7, 'Nova', 2), call(10, 'Mango', 3), call(13, 'Falcon', 4)];
+	await setup(page, {}, five);
+	for (const viewport of [{ width: 844, height: 390 }, { width: 640, height: 360 }]) {
+		await page.setViewportSize(viewport);
+		await page.goto('/sessions');
+		await expect(named(page, 13)).toBeVisible();
+		await page.waitForTimeout(700);
+		if (SHOTS) await page.screenshot({ path: `${SHOTS}/side-${viewport.width}.png` });
+		const all = [1, 4, 7, 10, 13].map((i) => named(page, i));
+		for (const [n, a] of all.entries()) for (const b of all.slice(n + 1)) await apart(a, b);
+	}
+});
 
 test('nothing in the conversation but its own controls ends voice', async ({ page }) => {
 	const socks = await setup(page);

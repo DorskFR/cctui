@@ -3071,6 +3071,7 @@
 	"voice_name_full": "Vous pouvez parler avec {n} sessions. Terminez d’abord la voix dans l’une d’elles.",
 	"voice_name_ok": "« Passe à {name} » ou « {name}, … » l’appelle.",
 	"voice_name_empty": "Un mot court marche le mieux.",
+	"voice_name_command": "Ce mot commande la voix. Choisissez-en un autre.",
 	"voice_name_taken": "Une autre session vocale porte ce nom.",
 	"voice_name_similar": "Ressemble à un autre de vos noms : risque de confusion.",
 	"voice_name_long": "Les noms longs sont difficiles à dire et à entendre.",

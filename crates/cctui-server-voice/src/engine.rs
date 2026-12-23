@@ -173,6 +173,24 @@ const TAKE_BACK: Duration = Duration::from_secs(1);
 /// What takes it back when said aloud.
 const TAKE_BACK_WORDS: &[&str] = &["stop", "cancel", "no", "never mind", "wait", "annule", "non"];
 
+/// What was heard and whom it went to, to see afterwards what went wrong. It
+/// holds the user's words, so it is written only where someone turns this
+/// target on, at `debug`.
+const ROUTE_LOG: &str = "cctui_voice_route";
+
+fn log_route(heard: &str, from: &str, to: &str, route: &Route) {
+    let (outcome, asked) = match route {
+        Route::Send { moved: false, .. } => ("message", ""),
+        Route::Send { moved: true, .. } => ("switch and message", ""),
+        Route::Moved => ("switch", ""),
+        Route::TakenBack { .. } => ("taken back", ""),
+        Route::Next => ("next answer", ""),
+        Route::Say { line, understood: true } => ("answered", line.as_str()),
+        Route::Say { line, .. } => ("asked", line.as_str()),
+    };
+    tracing::debug!(target: ROUTE_LOG, %heard, %from, %to, outcome, %asked, "heard");
+}
+
 /// A message on its way to `to`.
 #[derive(Debug)]
 struct Message {
@@ -832,6 +850,7 @@ impl<B: VoiceBackend> Ear<B> {
             let said = text.to_lowercase();
             let said = said.trim_matches(|c: char| !c.is_alphanumeric());
             if TAKE_BACK_WORDS.contains(&said) {
+                tracing::debug!(target: ROUTE_LOG, heard = %said, "taken back in time");
                 return self.settled(claim, true).await;
             }
             let first = self.deliver(message).await;
@@ -869,12 +888,14 @@ impl<B: VoiceBackend> Ear<B> {
         if self.parked.take().is_none() && !asked {
             return Heard::Partial;
         }
+        tracing::debug!(target: ROUTE_LOG, asked, "cancelled by hand");
         self.settled(claim_of(&self.claim), true).await
     }
 
     async fn answer(&self, session: &str) -> Heard {
         let Some(desk) = self.backend.desk() else { return Heard::Partial };
         let Some(route) = at_desk(&desk, |d| d.choose(session)) else { return Heard::Partial };
+        tracing::debug!(target: ROUTE_LOG, to = %at_desk(&desk, |d| d.focus().name.clone()), "answered by hand");
         match self.follow_route(&desk, route).await {
             Ok((to, text, _)) => self.deliver(Message { to, text, utterances: self.ended }).await,
             Err(understood) => self.settled(claim_of(&self.claim), understood).await,
@@ -923,7 +944,10 @@ impl<B: VoiceBackend> Ear<B> {
             if !roster.is_empty() {
                 d.set_roster(roster);
             }
-            d.route(&text)
+            let from = d.focus().name.clone();
+            let route = d.route(&text);
+            log_route(&text, &from, &d.focus().name, &route);
+            route
         });
         self.follow_route(&desk, route).await
     }

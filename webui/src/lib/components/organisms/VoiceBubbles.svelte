@@ -102,11 +102,10 @@
 		const was = down;
 		down = null;
 		if (drag) {
-			places[drag.id] = dropped(drag.x, drag.y, size(drag.id), field);
-			first = drag.id;
+			const { id } = drag;
+			const place = dropped(drag.x, drag.y, size(id), field);
 			drag = null;
-			places = { ...places, ...apart(Object.fromEntries(calls.map((c, i) => [c.id, { place: places[c.id] ?? freshPlace(i), size: size(c.id) }])), first, field) };
-			keep();
+			put(id, place);
 			dragged = true;
 			setTimeout(() => (dragged = false));
 		} else if (was?.held) {
@@ -116,8 +115,9 @@
 	}
 	/** The click that ends a drag or a long press is none. */
 	let dragged = false;
-	function click(c: VoiceCall) {
+	function click(e: MouseEvent, c: VoiceCall) {
 		if (dragged) return;
+		byKey = !e.detail;
 		if (c.id === current) menu = menu === c.id ? null : c.id;
 		else {
 			menu = null;
@@ -152,8 +152,50 @@
 		const s = size(beside.id);
 		const right = p.x + s / 2 > width / 2;
 		const y = Math.max(0, Math.min(height - speechHeight, p.y + s / 2 - Math.min(speechHeight / 2, SMALL_PX / 2 + 8)));
-		return `top:${y}px;${right ? `right:${width - p.x + BESIDE_PX}px` : `left:${p.x + s + BESIDE_PX}px`};--from:${right ? '100%' : '0%'}`;
+		const room = (right ? p.x : width - p.x - s) - BESIDE_PX - 8;
+		return `max-width:${Math.max(120, Math.min(280, room))}px;top:${y}px;${right ? `right:${width - p.x + BESIDE_PX}px` : `left:${p.x + s + BESIDE_PX}px`};--from:${right ? '100%' : '0%'}`;
 	});
+
+	/** What a bubble shows goes first; the page behind it stays. */
+	function escape(e: KeyboardEvent) {
+		if (e.key !== 'Escape' || document.querySelector('dialog[open]')) return;
+		if (menu) menu = null;
+		else if (talk.speech?.kind === 'hold' || talk.speech?.kind === 'ask') cancel();
+		else return;
+		e.preventDefault();
+		e.stopImmediatePropagation();
+	}
+	function cancel() {
+		voice.cancelHold();
+		talk.close();
+	}
+	const STEP = 0.08;
+	/** Arrow keys move the bubble in focus. */
+	function key(e: KeyboardEvent, id: string) {
+		const place = spots[id];
+		const to: Partial<Record<string, Place>> = {
+			ArrowLeft: { ...place, side: 'left' },
+			ArrowRight: { ...place, side: 'right' },
+			ArrowUp: { ...place, y: Math.max(0, place.y - STEP) },
+			ArrowDown: { ...place, y: Math.min(1, place.y + STEP) }
+		};
+		const next = to[e.key];
+		if (!next) return;
+		e.preventDefault();
+		put(id, next);
+	}
+	function put(id: string, place: Place) {
+		places[id] = place;
+		first = id;
+		const wanted = calls.map((c, i) => [c.id, { place: places[c.id] ?? freshPlace(i), size: size(c.id) }]);
+		places = { ...places, ...apart(Object.fromEntries(wanted), id, field) };
+		keep();
+	}
+	/** A menu opened by key is entered. */
+	const enter = (node: HTMLElement) => {
+		if (byKey) node.querySelector<HTMLElement>('button')?.focus();
+	};
+	let byKey = false;
 
 	function outside(e: Event) {
 		if (menu && !box.contains(e.target as Node)) menu = null;
@@ -167,9 +209,7 @@
 
 <svelte:window
 	onpointerdown={outside}
-	onkeydown={(e) => {
-		if (e.key === 'Escape') menu = null;
-	}}
+	onkeydowncapture={escape}
 />
 
 <div class="field" data-journey="voice-bubbles" bind:this={box} bind:clientWidth={width} bind:clientHeight={height}>
@@ -198,13 +238,15 @@
 					aria-expanded={menu === c.id}
 					oncontextmenu={(e: MouseEvent) => {
 						e.preventDefault();
+						byKey = !e.detail && !down;
 						menu = c.id;
 					}}
 					onpointerdown={(e: PointerEvent) => press(e, c.id)}
 					onpointermove={move}
 					onpointerup={release}
 					onpointercancel={release}
-					onclick={() => click(c)}
+					onclick={(e: MouseEvent) => click(e, c)}
+					onkeydown={(e: KeyboardEvent) => key(e, c.id)}
 				>
 					{#if c.id === current && voice.muted}<Icon name="mic-off" size={26} />{:else}{c.name[0].toUpperCase()}{/if}
 				</Button>
@@ -213,47 +255,45 @@
 				{/if}
 				{#if talk.waiting.includes(c.id) && c.id !== current}<span class="new"></span>{/if}
 			</div>
-		{/each}
-		{#if beside && shown}
-			<div
-				class="speech"
-				class:said={!menu && talk.speech?.kind === 'said'}
-				style="--call:{VOICE_COLORS[beside.color]};{spot}"
-				role={menu ? 'group' : 'status'}
-				aria-live={menu ? undefined : 'off'}
-				aria-label={beside.name}
-				bind:clientHeight={speechHeight}
-			>
-				{#if menu}
-					{#if beside.id === current}
-						<Button variant="ghost" block style={ITEM} onclick={() => act(() => voice.toggleMute())}>
-							<Icon name={voice.muted ? 'mic' : 'mic-off'} size={18} />{voice.muted ? m.voice_live_unmute() : m.voice_live_mute()}
+			{#if beside?.id === c.id && shown}
+				<div
+					class="speech"
+					class:said={!menu && talk.speech?.kind === 'said'}
+					style="--call:{VOICE_COLORS[beside.color]};{spot}"
+					role={menu ? 'group' : 'status'}
+					aria-live={menu ? undefined : 'off'}
+					aria-label={beside.name}
+					bind:clientHeight={speechHeight}
+					{@attach enter}
+				>
+					{#if menu}
+						{#if beside.id === current}
+							<Button variant="ghost" block style={ITEM} onclick={() => act(() => voice.toggleMute())}>
+								<Icon name={voice.muted ? 'mic' : 'mic-off'} size={18} />{voice.muted ? m.voice_live_unmute() : m.voice_live_mute()}
+							</Button>
+						{/if}
+						<Button variant="ghost" block style={ITEM} onclick={() => act(() => void goto(sessionHref(beside.id)))}>
+							<Icon name="arrow-right" size={18} />{m.voice_bubble_open()}
 						</Button>
+						<Button variant="ghost" block tone="danger" style={ITEM} onclick={() => act(() => session.leave(beside.id))}>
+							<Icon name="x" size={18} />{m.voice_bubble_end()}
+						</Button>
+					{:else if talk.speech}
+						<VoiceSpeech
+							speech={talk.speech}
+							name={beside.name}
+							{calls}
+							{current}
+							oncancel={cancel}
+							onanswer={(id) => {
+								voice.answer(id);
+								talk.close();
+							}}
+						/>
 					{/if}
-					<Button variant="ghost" block style={ITEM} onclick={() => act(() => void goto(sessionHref(beside.id)))}>
-						<Icon name="arrow-right" size={18} />{m.voice_bubble_open()}
-					</Button>
-					<Button variant="ghost" block tone="danger" style={ITEM} onclick={() => act(() => session.leave(beside.id))}>
-						<Icon name="x" size={18} />{m.voice_bubble_end()}
-					</Button>
-				{:else if talk.speech}
-					<VoiceSpeech
-						speech={talk.speech}
-						name={beside.name}
-						{calls}
-						{current}
-						oncancel={() => {
-							voice.cancelHold();
-							talk.close();
-						}}
-						onanswer={(id) => {
-							voice.answer(id);
-							talk.close();
-						}}
-					/>
-				{/if}
-			</div>
-		{/if}
+				</div>
+			{/if}
+		{/each}
 	{/if}
 </div>
 
@@ -363,7 +403,6 @@
 		position: absolute;
 		z-index: 2;
 		width: max-content;
-		max-width: min(280px, calc(100% - 100px));
 		overflow: hidden;
 		border: 1.5px solid var(--call);
 		border-radius: 16px;

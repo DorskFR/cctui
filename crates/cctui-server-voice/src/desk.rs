@@ -62,6 +62,12 @@ const SWITCH: &[&[&str]] = &[
     &["back", "to"],
     &["talk", "to"],
     &["speak", "to"],
+    &["speak", "with"],
+    &["talk", "with"],
+    &["parle", "avec"],
+    &["parler", "avec"],
+    &["bascule", "sur"],
+    &["bascule", "vers"],
     &["passe", "a"],
     &["passe", "au"],
     &["passe", "sur"],
@@ -138,7 +144,67 @@ const REQUEST: &[&[&str]] = &[
     &["comment"],
     &["pourquoi"],
     &["quand"],
+    &["did"],
+    &["do"],
+    &["does"],
+    &["i"],
+    &["restart"],
+    &["start"],
+    &["delete"],
+    &["remove"],
+    &["push"],
+    &["pull"],
+    &["commit"],
+    &["merge"],
+    &["deploy"],
+    &["release"],
+    &["fix"],
+    &["make"],
+    &["add"],
+    &["write"],
+    &["go"],
+    &["continue"],
+    &["finish"],
+    &["cancel"],
+    &["wait"],
+    &["try"],
+    &["send"],
+    &["use"],
+    &["look"],
+    &["find"],
+    &["list"],
+    &["close"],
+    &["thanks"],
+    &["lance"],
+    &["fais"],
+    &["supprime"],
+    &["relance"],
+    &["continue"],
+    &["regarde"],
+    &["ouvre"],
+    &["ferme"],
 ];
+/// Names that are also words a sentence begins with: only what follows tells
+/// whether someone is called. Any other name at the start is a call.
+const OPENERS: &[&str] = &[
+    "work", "home", "open", "test", "tests", "check", "build", "run", "show", "next", "start",
+    "review", "plan", "page", "main", "help", "code", "design", "photos", "music", "house",
+    "office", "maison", "travail", "bureau",
+];
+/// Everyday words a letter away from likely names: no misheard ones.
+const EVERYDAY: &[&str] = &[
+    "some", "come", "done", "none", "more", "same", "fine", "word", "words", "note", "sure",
+    "thanks", "sorry", "actually", "also", "first", "then", "well", "please", "wait", "right",
+    "okay", "alors", "merci", "worse", "worth",
+];
+const EVERYONE: &[&str] = &["everyone", "everybody", "all", "tous"];
+/// What is said around the name when one corrects who was meant.
+const AROUND: &[&str] = &[
+    "not", "you", "for", "was", "it", "that", "i", "im", "m", "talking", "speaking", "to", "with",
+    "meant", "mean", "sorry", "no", "non", "pas", "toi", "c", "etait", "pour", "je", "parlais",
+    "a", "avec", "voulais", "dire", "actually", "wait", "oops", "pardon", "the", "session",
+];
+const CORRECTS: &[&str] = &["no", "non", "not", "sorry", "pardon", "oops"];
 const SPOKEN_TO: &[&[&str]] = &[
     &["can", "you"],
     &["could", "you"],
@@ -202,8 +268,14 @@ const LIST: &[&str] = &[
     "quelles sessions",
 ];
 /// An answer made of these words only.
-const YES: &[&str] = &["yes", "yeah", "yep", "please", "correct", "right", "sure", "oui"];
-const NO: &[&str] = &["no", "nope", "nah", "non", "thanks", "merci"];
+const YES: &[&str] =
+    &["yes", "yeah", "yep", "yup", "correct", "right", "sure", "ok", "okay", "oui", "ouais"];
+const NO: &[&str] = &["no", "nope", "nah", "non"];
+/// Said along with either.
+const POLITE: &[&str] = &[
+    "please", "do", "that", "it", "go", "ahead", "thanks", "thank", "you", "merci", "for", "s",
+    "il", "te", "plait",
+];
 /// "Ask me …", "tell the user …" name no session.
 const NOBODY: &[&str] = &[
     "me",
@@ -533,7 +605,8 @@ fn spelled<S: AsRef<str>>(words: &[S]) -> String {
 }
 
 fn only(heard: &[&str], of: &[&str]) -> bool {
-    !heard.is_empty() && heard.iter().all(|w| of.contains(w))
+    heard.iter().any(|w| of.contains(w))
+        && heard.iter().all(|w| of.contains(w) || POLITE.contains(w))
 }
 
 fn name_words(name: &str) -> Vec<String> {
@@ -1258,8 +1331,13 @@ impl Desk {
         if said.pause_after(end) {
             return self.resolve(found, said.after(end));
         }
+        let bare = !ARTICLES.contains(&heard[from]);
         // "Switch to garden …" with words that fit nothing is still no message.
         match found {
+            Found::One(to) if self.fixed && to.id == self.focus.id => Some(self.already()),
+            Found::One(to) if self.fixed && bare => {
+                Some(self.make_sure(to, None, said.after(end), said.text))
+            }
             Found::One(to) if starts(&heard[start..], SWITCH_ONLY) > 0 => {
                 Some(self.make_sure(to, None, None, said.text))
             }
@@ -1268,11 +1346,116 @@ impl Desk {
         }
     }
 
+    /// The session `word` is the short name of.
+    fn named(&self, word: &str) -> Option<Named> {
+        let is = |s: &&Named| matches!(&name_words(&s.name)[..], [name] if name == word);
+        self.roster.iter().find(is).cloned()
+    }
+
+    /// Someone called by a short name. Unless the pause after it was written
+    /// down, or the sentence is an ordinary one, it is asked about: words must
+    /// not reach the session in focus because a comma was not heard.
+    fn called(&mut self, said: &Said<'_>) -> Option<Route> {
+        let heard = &said.heard;
+        let opener = |s: &Named| name_words(&s.name).iter().any(|w| OPENERS.contains(&w.as_str()));
+        let start = heard
+            .iter()
+            .take_while(|w| matches!(**w, "hey" | "ok" | "okay" | "hi" | "and" | "so"))
+            .count();
+        let first = heard.get(start)?;
+        if EVERYONE.contains(first) && said.pause_after(start + 1) {
+            self.question = Some(Question::Which(self.roster.clone(), said.after(start + 1)));
+            let line = "One at a time. Who is it for?".to_owned();
+            return Some(Route::Say { line, understood: false });
+        }
+        let (found, used) = if ARTICLES.contains(first) {
+            (Found::None, 0)
+        } else {
+            Self::find_first(&self.roster, &heard[start..])
+        };
+        let end = start + used;
+        if let Found::One(to) = found {
+            let mut named = vec![to.clone()];
+            for i in end + 1..heard.len() {
+                if matches!(heard[i - 1], "and" | "et")
+                    && let Some(other) = self.named(heard[i])
+                    && !named.contains(&other)
+                {
+                    named.push(other);
+                }
+            }
+            if named.len() > 1 {
+                let line = which(&named);
+                self.question = Some(Question::Which(named, Some(said.text.to_owned())));
+                return Some(Route::Say { line, understood: false });
+            }
+            if to.id == self.focus.id {
+                return (end == heard.len()).then(|| self.already());
+            }
+            if end == heard.len() && !opener(&to) {
+                return Some(self.deliver(to, None));
+            }
+            let rest = said.after(end);
+            if said.pause_after(end) && rest.is_some() {
+                return Some(self.deliver(to, rest));
+            }
+            let request = starts(&heard[end..], REQUEST) > 0;
+            if end == heard.len() || request || !opener(&to) {
+                return Some(self.make_sure(to, None, rest, said.text));
+            }
+            return None;
+        }
+        let last = heard.len() - 1;
+        if last > start
+            && said.pause_after(last)
+            && let Some(to) = self.named(heard[last])
+            && to.id != self.focus.id
+        {
+            let before = said.text[..said.ends[last - 1]].trim().to_owned();
+            return Some(self.make_sure(to, None, Some(before), said.text));
+        }
+        // "Nora, …" with a Nova around.
+        if said.pause_after(start + 1) && first.len() >= 4 && !EVERYDAY.contains(first) {
+            let near = |s: &&Named| {
+                name_words(&s.name).first().is_some_and(|w| distance(first, w) <= 1 + w.len() / 6)
+            };
+            let to = self.roster.iter().find(near).filter(|s| s.id != self.focus.id).cloned()?;
+            return Some(self.make_sure(to, None, said.after(start + 1), said.text));
+        }
+        None
+    }
+
+    /// "No, not you, Nova": a correction that says nothing but the name.
+    fn corrected(&mut self, said: &Said<'_>) -> Option<Route> {
+        let heard = &said.heard;
+        let talking = heard.windows(2).any(|w| w == ["talking", "to"] || w == ["parlais", "a"]);
+        if !CORRECTS.contains(heard.first()?) && !talking {
+            return None;
+        }
+        let mut names = heard.iter().filter(|w| !AROUND.contains(w));
+        let to = self.named(names.next()?).filter(|_| names.next().is_none())?;
+        let Some((from, text)) = self.last_sent.clone() else {
+            return Some(self.deliver(to, None));
+        };
+        if from.id == to.id {
+            return None;
+        }
+        if heard.len() == 2 && OPENERS.contains(&heard[1]) {
+            return Some(self.make_sure(to, Some(from), Some(text), said.text));
+        }
+        Some(self.take_back(from, text, to))
+    }
+
     fn addressed(&mut self, said: &Said<'_>) -> Option<Route> {
         let heard = &said.heard;
         let start = run_of(heard, LEAD);
         if starts(&heard[start..], SWITCH) > 0 {
             return self.switch(said, start);
+        }
+        if self.fixed
+            && let Some(route) = self.called(said)
+        {
+            return Some(route);
         }
         let verb = starts(&heard[start..], ASK);
         let know = heard[start..].starts_with(&["let"]);
@@ -1337,17 +1520,8 @@ impl Desk {
             return self.heard_as(hits, &heard[greeting..greeting + n], rest, said.text);
         }
         let end = greeting + used;
-        if self.fixed
-            && used > 0
-            && !said.pause_after(end)
-            && starts(&heard[end..], REQUEST) > 0
-            && !self.in_focus(&found)
-            && let Found::One(to) = found
-        {
-            return Some(self.make_sure(to, None, said.after(end), said.text));
-        }
         let called = said.pause_after(end) || (bare && starts(&heard[end..], SPOKEN_TO) > 0);
-        if used == 0 || end == heard.len() || !called || self.in_focus(&found) {
+        if self.fixed || used == 0 || end == heard.len() || !called || self.in_focus(&found) {
             return None;
         }
         self.resolve(found, said.after(end))
@@ -1376,6 +1550,7 @@ impl Desk {
         let route = self
             .command(&heard.join(" "))
             .or_else(|| self.wrong(&said))
+            .or_else(|| if self.fixed { self.corrected(&said) } else { None })
             .or_else(|| self.addressed(&said));
         if let Some(route) = route {
             if self.question.is_none() && !insisted {
@@ -2011,5 +2186,89 @@ mod tests {
         d.route("switch to home");
         assert_eq!(d.take("h").as_deref(), Some("The backup is finished."));
         assert!(d.waiting().is_empty());
+    }
+
+    #[test]
+    fn a_short_name_without_a_comma_never_goes_to_the_wrong_one_unnoticed() {
+        for (text, to, rest) in [
+            ("nova delete everything", "n", "delete everything"),
+            ("home restart", "h", "restart"),
+            ("home did it finish", "h", "did it finish"),
+            ("nova I need the logs", "n", "I need the logs"),
+            ("nova lance les tests", "n", "lance les tests"),
+            ("can you run the tests, Nova?", "n", "can you run the tests"),
+            ("Nora, run the tests", "n", "run the tests"),
+            ("Novah, run the tests", "n", "run the tests"),
+            ("Homme, run the tests", "h", "run the tests"),
+            ("go to home and delete the logs", "h", "and delete the logs"),
+        ] {
+            let mut d = bubbles();
+            assert!(says(&d.route(text)).ends_with("yes or no?"), "{text}");
+            assert_eq!(d.asked().unwrap().1, [to, "w"], "{text}");
+            assert_eq!(d.route("yes please do that"), sent(rest, true), "{text}");
+            assert_eq!(d.focus().id, to, "{text}");
+        }
+        for text in [
+            "Nova.",
+            "Hey nova",
+            "I want to speak with nova",
+            "bascule sur nova",
+            "parle avec nova",
+        ] {
+            let mut d = bubbles();
+            assert_eq!(d.route(text), Route::Moved, "{text}");
+            assert_eq!(d.focus().id, "n", "{text}");
+        }
+        for text in [
+            "Notes, please.",
+            "Work on the tests.",
+            "Home page is slow.",
+            "Thanks.",
+            "Some, not all.",
+        ] {
+            assert_eq!(bubbles().route(text), sent(text, false), "{text}");
+        }
+    }
+
+    #[test]
+    fn two_at_once_are_asked_about() {
+        for text in [
+            "Home, check the backup and Nova, run the tests",
+            "Home and Nova, stop",
+            "Everyone, stop",
+            "Nova, Home and Work are the three names",
+        ] {
+            let mut d = bubbles();
+            assert!(matches!(d.route(text), Route::Say { understood: false, .. }), "{text}");
+            assert_eq!(d.focus().id, "w");
+            assert!(d.asked().unwrap().1.len() >= 2, "{text}");
+        }
+    }
+
+    #[test]
+    fn corrections_in_other_words() {
+        for text in
+            ["no, not you, nova", "I was talking to nova", "non, c'était pour nova", "no nova"]
+        {
+            let mut d = bubbles();
+            d.route("Home, push the branch.");
+            let route = d.route(text);
+            assert!(
+                matches!(&route, Route::TakenBack { from, .. } if from == "h"),
+                "{text} {route:?}"
+            );
+            assert_eq!(d.focus().id, "n", "{text}");
+        }
+        let mut d = bubbles();
+        d.route("Home, push the branch.");
+        assert!(says(&d.route("no work")).ends_with("yes or no?"));
+    }
+
+    #[test]
+    fn thanks_is_no_answer() {
+        let mut d = bubbles();
+        d.route("home yes");
+        assert!(matches!(d.route("thanks"), Route::Say { understood: false, .. }));
+        assert_eq!(d.route("no thanks"), sent("home yes", false));
     }
 }
