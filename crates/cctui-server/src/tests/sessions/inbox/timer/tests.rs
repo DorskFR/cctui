@@ -55,6 +55,42 @@ async fn a_timer_under_the_ttl_arms_a_tick_the_sweep_claims_once() {
     assert_eq!((mine[0].prompt.as_str(), mine[0].timer_ticks), ("check the CI run", 1));
     let again = cctui_server_sessions::keepalive::claim_timers(pool).await.unwrap();
     assert!(again.iter().all(|t| t.id != sid), "a claimed timer is gone");
+
+    let ask = "INSERT INTO open_prompts (session_id, kind, request_id, event) \
+               VALUES ($1, 'question', '', '{}'::jsonb)";
+    let tool = "INSERT INTO stream_events (session_id, event_type, payload) \
+                VALUES ($1, 'tool_use', '{}'::jsonb)";
+    let reply = "INSERT INTO stream_events (session_id, event_type, turn_id, payload) \
+                 VALUES ($1, 'message', gen_random_uuid(), \
+                 '{\"role\": \"assistant\", \"text\": \"ok\"}'::jsonb)";
+    let close = "DELETE FROM open_prompts WHERE session_id = $1";
+    for (tempo, state, change, fires) in [
+        ("active", "working", reply, false),
+        ("idle", "working", ask, false),
+        ("blocked", "blocked", reply, false),
+        ("idle", "working", close, true),
+        ("blocked", "blocked", tool, false),
+        ("blocked", "blocked", reply, true),
+    ] {
+        sqlx::query(change).bind(&sid).execute(pool).await.unwrap();
+        sqlx::query("UPDATE sessions SET tempo = $2, agent_state = $3 WHERE id = $1")
+            .bind(&sid)
+            .bind(tempo)
+            .bind(state)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE session_timers SET timer_at = now() - interval '1 second', \
+             timer_prompt = 'again', timer_ticks = 0 WHERE session_id = $1",
+        )
+        .bind(&sid)
+        .execute(pool)
+        .await
+        .unwrap();
+        let claimed = cctui_server_sessions::keepalive::claim_timers(pool).await.unwrap();
+        assert_eq!(claimed.iter().any(|t| t.id == sid), fires, "{tempo}/{state} after {change}");
+    }
 }
 
 #[tokio::test]

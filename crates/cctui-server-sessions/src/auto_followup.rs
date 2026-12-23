@@ -272,6 +272,8 @@ pub struct Measure {
     pub held: Option<Hold>,
     pub at: Option<u64>,
     pub shown: Option<FollowupHold>,
+    /// Whether a full session goes on in a follow-up whatever its threshold.
+    pub may_follow_full: bool,
 }
 
 pub async fn measure(pool: &PgPool, session_id: &str) -> sqlx::Result<Option<Measure>> {
@@ -307,6 +309,7 @@ pub async fn measure(pool: &PgPool, session_id: &str) -> sqlx::Result<Option<Mea
             held,
             at: threshold_at(setting, window, held),
             shown: shown_hold(setting, window, held),
+            may_follow_full: setting.enabled && !row.child && held != Some(Hold::Closed),
         }
     }))
 }
@@ -360,12 +363,19 @@ pub async fn route<S: SessionsContext>(
             return Ok(None);
         }
     };
-    if !fires(followup, text, measured.context_tokens, measured.at) {
+    let full = if measured.may_follow_full && !text.starts_with('/') {
+        crate::context_full::missed(state.pool(), session_id).await
+    } else {
+        None
+    };
+    if full.is_none() && !fires(followup, text, measured.context_tokens, measured.at) {
         return Ok(None);
     }
+    let mut parts = full.unwrap_or_default();
+    parts.push(text.to_owned());
     let Some(ctx) = acting_ctx(state, caller, measured.owner).await? else { return Ok(None) };
     let req = FollowupRequest {
-        instruction: text.to_owned(),
+        instruction: parts.join("\n\n"),
         reason: FollowupReason::Auto,
         archive_source: true,
         idempotency_key: key_for(message_key),
