@@ -1229,6 +1229,7 @@
 	"waiting_settled": "N'attend plus",
 	"waiting_answered": "Répondu : {answer}",
 	"waiting_not_delivered": "Votre réponse n'a pas atteint la session : elle est hors ligne. La demande est de nouveau dans la liste.",
+	"waiting_read_first": "Lisez d'abord tout le texte : ouvrez-le avec « Show more ».",
 	"waiting_tab": "En attente",
 	"waiting_tab_news": "Nouvelles",
 	"waiting_kind_permission": "Autorisation",

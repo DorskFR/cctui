@@ -64,6 +64,8 @@ describe('what a row offers', () => {
 		expect(ids(item({ detail: undefined }))).toEqual([]);
 		expect(ids(item({ detail: `git push ${'x'.repeat(80)}` }))).toEqual([]);
 		expect(ids(item({ detail: 'ls\nrm -rf /' }))).toEqual([]);
+		expect(ids(item({ detail: `echo ${'安'.repeat(41)} && rm -rf ~` }))).toEqual([]);
+		expect(ids(item({ detail: `echo ${'W'.repeat(41)} && rm -rf ~` }))).toEqual([]);
 	});
 
 	it('sends the rest to where it can be read', () => {

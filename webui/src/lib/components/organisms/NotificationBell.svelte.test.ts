@@ -249,6 +249,21 @@ describe('NotificationBell', () => {
 		await vi.waitFor(() => expect(permission).toHaveBeenCalledTimes(2));
 	});
 
+	it('approves nothing while part of its text is hidden', async () => {
+		const permission = vi.fn(() => true);
+		setup({}, [], undefined, waitingFor([due('x', { kind: 'permission' })], { permission }));
+		await openPanel();
+		const text = document.querySelector('[data-id*=":x:"] p') as HTMLElement;
+		const height = vi.spyOn(text, 'scrollHeight', 'get').mockReturnValue(80);
+		button('x', 'allow')?.click();
+		await tick();
+		expect(permission).not.toHaveBeenCalled();
+		expect(toasts.info).toHaveBeenCalledWith(m.waiting_read_first());
+		height.mockReturnValue(0);
+		button('x', 'allow')?.click();
+		await vi.waitFor(() => expect(permission).toHaveBeenCalledTimes(1));
+	});
+
 	it('stays on News when a prompt arrives, and on Waiting when the last one is answered', async () => {
 		const waiting = waitingFor([]);
 		setup({}, [], undefined, waiting);

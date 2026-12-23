@@ -1229,6 +1229,7 @@
 	"waiting_settled": "No longer waiting",
 	"waiting_answered": "Answered: {answer}",
 	"waiting_not_delivered": "Your answer did not reach the session: it is offline. The question is back in the list.",
+	"waiting_read_first": "Read the whole text first: open it with “Show more”.",
 	"waiting_tab": "Waiting",
 	"waiting_tab_news": "News",
 	"waiting_kind_permission": "Permission",

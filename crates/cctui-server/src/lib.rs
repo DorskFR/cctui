@@ -112,6 +112,8 @@ pub async fn run() -> anyhow::Result<()> {
     if let Some(cf_access) = cf_access {
         app = app.layer(Extension(cf_access));
     }
+    // Before the first page connects: it takes the prompts it is told for all.
+    cctui_server_sessions::open_prompts::load(&state).await;
     spawn_sweeps(&state);
     serve(&config, app, &state).await
 }

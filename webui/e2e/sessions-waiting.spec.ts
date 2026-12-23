@@ -127,6 +127,23 @@ for (const [name, size] of [
 			expect(rows.at(-1)).toContain('rm -rf /data');
 		});
 
+		test('no command is allowed while its end is hidden', async ({ page }) => {
+			const long = (n: number, detail: string) => ({ ...LIST[0], ref_id: `w${n}`, session_id: at(n), detail, created_at: ago(n) });
+			const app = await open(page, [
+				long(5, `echo ${'安'.repeat(41)} && rm -rf ~`),
+				long(6, `echo ${'W'.repeat(41)} && rm -rf ~`),
+				long(7, 'git push origin main')
+			]);
+			await bell(page).click();
+			await expect(page.getByText('git push origin main')).toBeVisible();
+			await expect(page.getByRole('button', { name: 'Allow', exact: true })).toHaveCount(1);
+			// Text that turns out longer than expected: the press itself is refused.
+			await page.locator('[data-tsu="NotificationItem"] p').last().evaluate((el) => (el.style.cssText = 'display:block;height:1em;overflow:hidden;width:4em'));
+			await page.getByRole('button', { name: 'Allow', exact: true }).click();
+			await expect(page.getByText(/Read the whole text first/)).toBeVisible();
+			expect(app.sent.filter((f) => f.type === 'permission_response')).toHaveLength(0);
+		});
+
 		test('an empty list says so', async ({ page }) => {
 			await open(page, []);
 			await bell(page).click();

@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { untrack } from 'svelte';
+	import { tick, untrack } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { Button, ConfirmModal, NotificationCenter, Switch } from '@dorsk/tsumikit';
 	import { errMessage } from '#lib/api.ts';
@@ -56,16 +56,30 @@
 	/** When rows last moved: a press aimed before that lands on another row. */
 	let movedAt = 0;
 
+	const ROW = '[data-tsu="NotificationItem"]';
+	const tops = () =>
+		new Map(
+			[...document.querySelectorAll<HTMLElement>(`${ROW}[data-id]`)].map((el) => [
+				el.dataset.id,
+				el.getBoundingClientRect().top
+			])
+		);
+
 	$effect(() => {
 		const items = waiting.items;
 		if (!open) return;
 		untrack(() => {
 			const next = followRows(rows, items, (id) => answers.get(id) ?? m.waiting_settled());
-			const moved =
-				rows.length > 0 &&
-				(next.length !== rows.length || next.some((r, n) => !r.state !== !rows[n].state));
+			const settled = next.some((r, n) => rows[n] && !r.state !== !rows[n].state);
+			const before = tops();
 			rows = next;
-			if (moved) movedAt = performance.now();
+			if (settled) movedAt = performance.now();
+			void tick().then(() => {
+				const after = tops();
+				for (const [id, top] of before) {
+					if (Math.abs((after.get(id) ?? top) - top) > 2) movedAt = performance.now();
+				}
+			});
 		});
 	});
 
@@ -79,12 +93,23 @@
 	}
 
 	/** A press meant for what was there before must neither answer nor open the
-	 *  row that is there now. */
+	 *  row that is there now, and nothing is approved while its text is cut. */
 	function guardPress(e: MouseEvent) {
-		if (!open || tab !== 'waiting' || performance.now() - movedAt >= settleMs) return;
-		if (!(e.target as Element).closest?.('[data-tsu="NotificationItem"]')) return;
+		if (!open || tab !== 'waiting') return;
+		const target = e.target as Element;
+		const row = target.closest?.(ROW);
+		if (!row) return;
+		const early = performance.now() - movedAt < settleMs;
+		const action = target.closest<HTMLElement>('[data-action]')?.dataset.action ?? '';
+		const text = row.querySelector('p');
+		const unread =
+			/^(allow|approve|option:)/.test(action) &&
+			!!text &&
+			text.scrollHeight > text.clientHeight + 1;
+		if (!early && !unread) return;
 		e.preventDefault();
 		e.stopPropagation();
+		if (!early) toasts.info(m.waiting_read_first());
 	}
 
 	const listed = $derived(new Set(waiting.items.map((i) => i.ref_id)));

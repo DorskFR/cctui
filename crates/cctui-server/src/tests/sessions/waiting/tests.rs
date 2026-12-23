@@ -292,8 +292,13 @@ async fn a_question_the_agent_went_past_is_closed() {
         raise(&state, question(s)).await;
         age(&pool, s, "10 minutes").await;
     }
-    set(&pool, &went_on, "tempo = 'active'").await;
-    for s in [&went_on, &asking] {
+    let other = session(&pool, me).await;
+    raise(&state, permission(&other, "per_1")).await;
+    age(&pool, &other, "10 minutes").await;
+    set(&pool, &went_on, "tempo = 'active', adapter_id = 'claude-code'").await;
+    set(&pool, &asking, "adapter_id = 'claude-code'").await;
+    set(&pool, &other, "tempo = 'active', adapter_id = 'opencode'").await;
+    for s in [&went_on, &asking, &other] {
         sqlx::query(
             "INSERT INTO stream_events (session_id, event_type, payload) \
              VALUES ($1, 'message', jsonb_build_object('role', 'assistant', 'content', 'On it', \
@@ -305,8 +310,12 @@ async fn a_question_the_agent_went_past_is_closed() {
         .unwrap();
     }
     sweep(&state).await;
-    let left: Vec<_> = waiting(&state, me).await.into_iter().filter_map(|i| i.session_id).collect();
-    assert_eq!(left, [asking]);
+    let mut left: Vec<_> =
+        waiting(&state, me).await.into_iter().filter_map(|i| i.session_id).collect();
+    let mut open = [asking, other];
+    left.sort();
+    open.sort();
+    assert_eq!(left, open, "an agent that never says it is blocked keeps its prompt");
 }
 
 #[tokio::test]

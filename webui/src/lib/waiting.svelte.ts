@@ -60,8 +60,15 @@ const KIND_ICON: Record<WaitingKind, IconName> = {
  *  nothing hides behind "Show more" next to a button that approves. */
 const FITS = 64;
 
+/** Rough width in narrow letters: capitals are wider, CJK and emoji double. */
+function widthOf(text: string): number {
+	let w = 0;
+	for (const c of text) w += /[ -~]/.test(c) ? (/[A-Z@%mw]/.test(c) ? 1.6 : 1) : 2;
+	return w;
+}
+
 const fits = (i: WaitingItem) =>
-	!i.detail?.includes('\n') && asked(i).length * Math.max(1, fontScale.current) <= FITS;
+	!i.detail?.includes('\n') && widthOf(asked(i)) * Math.max(1, fontScale.current) <= FITS;
 
 const asked = (i: WaitingItem) =>
 	i.kind === 'permission'

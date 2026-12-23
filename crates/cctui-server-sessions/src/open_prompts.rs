@@ -139,6 +139,8 @@ fn resolution(session_id: String, kind: &str, request_id: String) -> ServerEvent
 /// Prompts nobody can answer any more: the session is over, or its agent went
 /// on without the daemon seeing the prompt close. A session whose daemon is
 /// away is still blocked when it returns, and its prompt is not raised again.
+/// Only Claude Code reports `blocked`, so for other agents a later message says
+/// nothing about the prompt.
 async fn dead(pool: &PgPool) -> sqlx::Result<Vec<(String, String, String)>> {
     sqlx::query_as(
         "SELECT p.session_id, p.kind, p.request_id \
@@ -150,7 +152,7 @@ async fn dead(pool: &PgPool) -> sqlx::Result<Vec<(String, String, String)>> {
             OR (p.request_id LIKE '%#perm%' AND p.event ->> 'tool_name' <> $2 \
                 AND s.tempo IS DISTINCT FROM 'blocked' \
                 AND p.raised_at < now() - interval '1 minute') \
-            OR (p.request_id NOT LIKE '%#perm%' \
+            OR (s.adapter_id = 'claude-code' AND p.kind IN ('question', 'plan') \
                 AND s.tempo IS DISTINCT FROM 'blocked' \
                 AND p.raised_at < now() - interval '1 minute' \
                 AND EXISTS (SELECT 1 FROM stream_events e \
@@ -183,7 +185,7 @@ pub async fn list(pool: &PgPool) -> sqlx::Result<Vec<(ServerEvent, DateTime<Utc>
         .collect())
 }
 
-/// Close dead prompts, then bring this pod's store in line with the table.
+/// Close dead prompts, then [`load`].
 pub async fn sweep<S: SessionsContext>(state: &S) {
     match dead(state.pool()).await {
         Ok(rows) => {
@@ -193,6 +195,11 @@ pub async fn sweep<S: SessionsContext>(state: &S) {
         }
         Err(e) => tracing::error!("db error (dead prompts): {e}"),
     }
+    load(state).await;
+}
+
+/// Bring this pod's store in line with the table.
+pub async fn load<S: SessionsContext>(state: &S) {
     let asked = Utc::now();
     match list(state.pool()).await {
         Ok(open) => state.permission_store().write().await.follow(&open, asked),
