@@ -214,6 +214,12 @@ jobs:
         if: steps.cached.outputs.cache-hit != 'true'
         run: cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
 
+      # Test targets switch the test-support features on for the whole build, so
+      # only this one sees what the release compiles.
+      - name: cargo check (as released)
+        if: env.WARM_ONLY != 'true'
+        run: cargo check -p cctui-server --bins --locked
+
       - name: Server crates depend only on the kernel
         if: env.WARM_ONLY != 'true'
         run: bash scripts/check-server-crate-deps.test.sh && bash scripts/check-server-crate-deps.sh
