@@ -54,6 +54,7 @@ missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 
 [workspace.dependencies]
+kagi = { git = "https://github.com/DorskFR/kagi", tag = "v0.7.0", features = ["serde"] }
 cctui-aws = { path = "crates/cctui-aws" }
 cctui-server-accounts = { path = "crates/cctui-server-accounts" }
 cctui-server-blobs = { path = "crates/cctui-server-blobs" }

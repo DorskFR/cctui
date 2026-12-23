@@ -1078,6 +1078,7 @@ dependencies = [
  "hmac 0.12.1",
  "http",
  "http-body-util",
+ "kagi",
  "lettre",
  "log",
  "opentelemetry",
@@ -1241,8 +1242,8 @@ dependencies = [
  "chrono",
  "dashmap",
  "futures-util",
- "hex",
  "http",
+ "kagi",
  "opentelemetry",
  "opentelemetry_sdk",
  "regex",
@@ -3475,8 +3476,8 @@ dependencies = [
 
 [[package]]
 name = "kagi"
-version = "0.6.0"
-source = "git+https://github.com/DorskFR/kagi?tag=v0.6.0#d7a26586ef5b27f8e5b035ec267a0ee5ace42654"
+version = "0.7.0"
+source = "git+https://github.com/DorskFR/kagi?tag=v0.7.0#8fb36a0af4b263de567fa62bca6151b1dff33d9c"
 dependencies = [
  "base64 0.23.1",
  "getrandom 0.4.3",

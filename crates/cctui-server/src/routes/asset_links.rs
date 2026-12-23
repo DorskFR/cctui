@@ -12,5 +12,5 @@ pub async fn asset_links(State(state): State<AppState>) -> Response {
     if apps.is_empty() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    Json(cctui_server_kernel::android_apps::asset_links(apps)).into_response()
+    Json(kagi::asset_links(apps)).into_response()
 }

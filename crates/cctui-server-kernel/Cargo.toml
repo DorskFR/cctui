@@ -23,6 +23,7 @@ async-trait.workspace = true
 axum.workspace = true
 chrono.workspace = true
 dashmap = "6"
+kagi.workspace = true
 futures-util.workspace = true
 http = "1"
 reqwest.workspace = true
@@ -33,7 +34,6 @@ serde_json.workspace = true
 regex.workspace = true
 unicode-normalization = "0.1.25"
 sha2.workspace = true
-hex.workspace = true
 sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono", "json"] }
 thiserror.workspace = true
 tokio.workspace = true

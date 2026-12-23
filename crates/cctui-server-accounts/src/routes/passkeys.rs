@@ -681,8 +681,7 @@ pub async fn set_auto_prompt<S: KernelContext>(
 mod tests {
     use super::*;
     use crate::relying_party::SESSION_KIND;
-    use cctui_server_kernel::android_apps::AndroidApp;
-    use kagi::{Passkey, Removed};
+    use kagi::{AndroidApp, Passkey, Removed};
 
     #[test]
     fn a_passkey_stored_before_kagi_still_loads() {
