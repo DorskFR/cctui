@@ -100,6 +100,7 @@
 	actions={stream.userActions}
 	interactive={!archived}
 	ontick={(id, status) => stream.tickUserAction(id, status)}
+	scope={docked ? undefined : scope}
 />
 
 {#if stream.todos && !docked}
