@@ -76,8 +76,6 @@ const box = async (l: Locator) => {
 	expect(b, 'element is laid out').not.toBeNull();
 	return b as { x: number; y: number; width: number; height: number };
 };
-const overlaps = (a: { x: number; y: number; width: number; height: number }, b: typeof a) =>
-	a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
 
 async function expectOneHeaderRow(card: Locator, selecting: boolean) {
 	const label = await box(card.locator('[data-part="key-label"]'));
@@ -102,20 +100,20 @@ test.beforeEach(async ({ page }) => {
 	await page.setViewportSize({ width: 390, height: 844 });
 });
 
-test('at 390px a long key label wraps beside its icon and actions, and the selection bar clears the sheet footer', async ({
+test('at 390px a long key label wraps beside its icon and actions, and the selection bar shows on the page', async ({
 	page
 }) => {
 	await stubServer(page);
-	await page.goto('/settings/instance#instance-users-list');
-	const sheet = page.locator('dialog[open]');
-	await sheet.locator('[data-journey="user"][data-journey-key="admin"]').click();
+	await page.goto('/settings/users');
+	const users = page.locator('[data-settings-page="users"]');
+	await users.locator('[data-journey="user"][data-journey-key="admin"]').click();
 
-	const card = sheet.locator('tbody tr[data-part="row"]').filter({ hasText: 'review bot' });
+	const card = users.locator('tbody tr[data-part="row"]').filter({ hasText: 'review bot' });
 	await expect(card).toBeVisible();
 	await expectOneHeaderRow(card, false);
 	await shot(page, 'normal');
 
-	await sheet.locator('[data-journey="select-keys"]').click();
+	await users.locator('[data-journey="select-keys"]').click();
 	await expect(card.locator('[data-part="pick"]')).toBeVisible();
 	await expectOneHeaderRow(card, true);
 
@@ -126,10 +124,7 @@ test('at 390px a long key label wraps beside its icon and actions, and the selec
 	await expect(pick.locator('input')).not.toBeChecked();
 	await pick.locator('.box').click();
 	await expect(pick.locator('input')).toBeChecked();
-	const bar = sheet.locator('[data-part="selection-bar"]');
+	const bar = users.locator('[data-part="selection-bar"]');
 	await expect(bar).toBeInViewport();
-	const done = sheet.locator('.sheet-foot').getByRole('button', { name: 'Done', exact: true });
-	await expect(done).toBeVisible();
-	expect(overlaps(await box(bar), await box(done))).toBe(false);
 	await shot(page, 'select');
 });

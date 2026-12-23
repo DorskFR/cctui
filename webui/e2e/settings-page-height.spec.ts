@@ -38,6 +38,16 @@ test.describe('phone: every settings page fits in three screens', () => {
 		test(`Settings › ${slug}`, ({ page }) => measure(page, slug));
 	}
 
+	for (const slug of ['users', 'dispatchers']) {
+		test(`Settings › ${slug}, for an admin`, async ({ page }) => {
+			await page.route(
+				(url) => url.pathname.replace('/api/v1', '') in ADMIN,
+				(route) => route.fulfill({ json: ADMIN[new URL(route.request().url()).pathname.replace('/api/v1', '')] })
+			);
+			await measure(page, slug);
+		});
+	}
+
 	test('Settings › instance, for an admin', async ({ page }) => {
 		await page.route(
 			(url) => url.pathname.replace('/api/v1', '') in ADMIN,

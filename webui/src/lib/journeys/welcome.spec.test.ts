@@ -54,8 +54,8 @@ describe('welcome spec', () => {
 			['to-settings', 'nav[settings]'],
 			['to-accounts', 'settings-nav[accounts]'],
 			['to-accounts-mobile', 'settings-tab[accounts]'],
-			['to-users', 'settings-nav[instance]'],
-			['to-users-mobile', 'settings-tab[instance]']
+			['to-users', 'settings-nav[users]'],
+			['to-users-mobile', 'settings-tab[users]']
 		]);
 		expect(hops.filter((s) => s.id.endsWith('-mobile')).map((s) => s.when)).toEqual([
 			{ viewport: 'mobile' },

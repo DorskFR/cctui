@@ -60,7 +60,6 @@ const EDITORS: [string, string[]][] = [
 		]
 	],
 	['LayoutSection.svelte', ['MonitoringGroup']],
-	['UsersAccessSection.svelte', ['AccessPanel', 'DispatchersPanel']],
 	['LaunchSection.svelte', ['ProfilesGroup']],
 	['NotificationsSection.svelte', ['RouteMatrix', 'EndpointsGroup']],
 	['MacrosGroup.svelte', ['Textarea']],

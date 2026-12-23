@@ -12,9 +12,11 @@ import {
 	CONTEXT_ROUTE,
 	contextReviewHref,
 	hrefForHash,
+	isAdminPage,
 	isFiltered,
 	isSettingsPage,
 	LEGACY_PAGES,
+	movedInstanceHref,
 	NON_ADMIN_INSTANCE_FALLBACK,
 	normalizeForFilter,
 	pagesInScope,
@@ -75,7 +77,7 @@ describe('applySettingsFilter', () => {
 });
 
 describe('page map', () => {
-	it('navigates Appearance and Layout first, Context & privacy after Sessions, About last before the admin-only Instance', () => {
+	it('navigates Appearance and Layout first, Context & privacy after Sessions, About last before the admin-only pages', () => {
 		expect([...SETTINGS_PAGES]).toEqual([
 			'appearance',
 			'layout',
@@ -85,7 +87,9 @@ describe('page map', () => {
 			'notifications',
 			'plugins',
 			'about',
-			'instance'
+			'instance',
+			'users',
+			'dispatchers'
 		]);
 		expect(SETTINGS_PAGES[0]).toBe(DEFAULT_SETTINGS_PAGE);
 		expect(SETTINGS_PAGES.every(isSettingsPage)).toBe(true);
@@ -103,9 +107,10 @@ describe('page map', () => {
 		expect(ids).toEqual([...new Set(ids)]);
 	});
 
-	it('groups every page under exactly one scope, Instance last', () => {
+	it('groups every page under exactly one scope, the admin ones last', () => {
 		expect(SETTINGS_SCOPES.flatMap(pagesInScope)).toEqual([...SETTINGS_PAGES]);
-		expect(pagesInScope('instance')).toEqual(['instance']);
+		expect(pagesInScope('instance')).toEqual(['instance', 'users', 'dispatchers']);
+		expect(SETTINGS_PAGES.filter(isAdminPage)).toEqual(['instance', 'users', 'dispatchers']);
 		expect(settingsScope('appearance')).toBe('you');
 		expect(settingsScope('about')).toBe('you');
 		expect(settingsScope('instance')).toBe('instance');
@@ -123,8 +128,6 @@ describe('old settings URLs', () => {
 		execution: '/settings/sessions#launch',
 		context: '/context',
 		voice: '/settings/notifications#voice',
-		users: '/settings/instance#instance-users',
-		dispatchers: '/settings/instance#instance-users',
 		uploads: '/settings/instance#instance-limits'
 	};
 
@@ -182,12 +185,30 @@ describe('old /settings#anchor links', () => {
 		['#memory', '/context'],
 		['#skills', '/settings/plugins'],
 		['#resources', '/settings/layout#layout'],
-		['#access', '/settings/instance#instance-users'],
-		['#keys', '/settings/instance#instance-users'],
-		['#machines', '/settings/instance#instance-users'],
-		['#tokens', '/settings/instance#instance-users']
+		['#access', '/settings/users'],
+		['#keys', '/settings/users'],
+		['#machines', '/settings/users'],
+		['#tokens', '/settings/users'],
+		['#users', '/settings/users'],
+		['#dispatchers', '/settings/dispatchers'],
+		['#instance-users', '/settings/users'],
+		['#instance-users-list', '/settings/users'],
+		['#instance-dispatchers', '/settings/dispatchers']
 	])('forwards %s to %s', (hash, target) => {
 		expect(hrefForHash(hash)).toBe(target);
+	});
+
+	it.each([
+		['#instance-users', '/settings/users'],
+		['#instance-users-list', '/settings/users'],
+		['#instance-dispatchers', '/settings/dispatchers']
+	])('moves the Instance anchor %s to %s', (hash, target) => {
+		expect(movedInstanceHref(hash)).toBe(target);
+	});
+
+	it('leaves the anchors still on the Instance page alone', () => {
+		for (const id of SETTINGS_SECTIONS.instance) expect(movedInstanceHref(`#${id}`), id).toBeNull();
+		expect(movedInstanceHref('')).toBeNull();
 	});
 
 	it('takes a page slug or a current sub-area as is', () => {
@@ -262,7 +283,7 @@ describe('settings pages by announced features and role', () => {
 		expect(availableSettingsPages(() => true, true)).toEqual([...SETTINGS_PAGES]);
 	});
 
-	it('hides Instance from a non-admin', () => {
+	it('hides Instance, Users & keys and Dispatchers from a non-admin', () => {
 		expect(availableSettingsPages(() => true, false)).toEqual([
 			'appearance',
 			'layout',
@@ -284,7 +305,9 @@ describe('settings pages by announced features and role', () => {
 			'privacy',
 			'notifications',
 			'about',
-			'instance'
+			'instance',
+			'users',
+			'dispatchers'
 		]);
 	});
 
