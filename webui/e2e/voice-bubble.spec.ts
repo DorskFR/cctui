@@ -262,6 +262,12 @@ for (const { name, use } of SIZES) {
 				await page.waitForTimeout(500);
 			};
 			const composer = page.locator('[data-journey="composer"]');
+			// Its colour tells whose it is, also under the pointer.
+			await named(page, 7).getByRole('button').hover();
+			await page.waitForTimeout(300);
+			expect(
+				await named(page, 7).getByRole('button').evaluate((el) => getComputedStyle(el).backgroundColor)
+			).toBe('rgba(0, 0, 0, 0)');
 			const left = name === 'phone' ? 0 : (await page.locator('[data-journey="voice-bubbles"]').boundingBox())!.x;
 			await drag(7, use.viewport.width * 0.2, use.viewport.height - 10);
 			expect((await named(page, 7).boundingBox())!.x).toBeLessThan(left + 20);

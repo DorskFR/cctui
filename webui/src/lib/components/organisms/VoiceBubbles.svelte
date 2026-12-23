@@ -192,7 +192,7 @@
 				<Button
 					variant="ghost"
 					pill
-					style="position: absolute; inset: 0; width: 100%; height: 100%; padding: 0; color: inherit; font: inherit; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; cursor: inherit"
+					style="position: absolute; inset: 0; width: 100%; height: 100%; padding: 0; border: 0; background: none; box-shadow: none; color: inherit; font: inherit; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; cursor: inherit"
 					aria-label={label(c)}
 					aria-pressed={c.id === current}
 					aria-expanded={menu === c.id}
