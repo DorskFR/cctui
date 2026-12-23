@@ -194,8 +194,8 @@ async fn approvals(pool: &PgPool, user: Uuid) -> sqlx::Result<Vec<WaitingItem>> 
 
 type OrphanRow = (Uuid, String, Option<String>, String, String, DateTime<Utc>);
 
-/// What children asked their parent for before it was gone. No notice was made
-/// of it then, so there is nothing to approve here: the row opens the session.
+/// What children asked their parent for before it was gone. There is no open
+/// notice of it, so nothing to approve here: the row opens the session.
 async fn orphans(pool: &PgPool, user: Uuid) -> sqlx::Result<Vec<WaitingItem>> {
     let rows: Vec<OrphanRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT o.id, o.headline, o.body, s.id, {LABEL}, o.created_at \
@@ -206,7 +206,8 @@ async fn orphans(pool: &PgPool, user: Uuid) -> sqlx::Result<Vec<WaitingItem>> {
            AND s.agent_state = 'blocked' AND o.status = 'needs_input' \
            AND NOT EXISTS (SELECT 1 FROM notifications n \
                             WHERE n.session_id = s.id AND n.kind = 'approval' \
-                              AND n.subject_id = o.id::text) \
+                              AND n.subject_id = o.id::text \
+                              AND n.state IN ('pending', 'delivered', 'read', 'acted')) \
          ORDER BY o.created_at LIMIT {PER_KIND}"
     )))
     .bind(user)
