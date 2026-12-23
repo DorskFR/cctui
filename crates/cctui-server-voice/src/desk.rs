@@ -230,6 +230,189 @@ const OPENERS: &[&str] = &[
     "review", "plan", "page", "main", "help", "code", "design", "photos", "music", "house",
     "office", "maison", "travail", "bureau",
 ];
+/// A name that is also an everyday word is asked about wherever it stands,
+/// except in the ordinary uses below: those are few, the ways to call someone
+/// are not. These follow it as part of one thing: "home page", "work laptop".
+const PLAIN_AFTER: &[&str] = &[
+    "address",
+    "alone",
+    "area",
+    "assistant",
+    "automation",
+    "backwards",
+    "bar",
+    "book",
+    "button",
+    "calls",
+    "cinema",
+    "clothes",
+    "colleague",
+    "colleagues",
+    "cooked",
+    "cooking",
+    "delivery",
+    "desk",
+    "directory",
+    "email",
+    "emails",
+    "environment",
+    "experience",
+    "folder",
+    "game",
+    "grown",
+    "hard",
+    "harder",
+    "hours",
+    "icon",
+    "improvement",
+    "insurance",
+    "internet",
+    "key",
+    "laptop",
+    "life",
+    "link",
+    "loan",
+    "logo",
+    "made",
+    "meeting",
+    "meetings",
+    "menu",
+    "network",
+    "office",
+    "owner",
+    "owners",
+    "page",
+    "phone",
+    "place",
+    "remedy",
+    "row",
+    "run",
+    "schedule",
+    "screen",
+    "screens",
+    "server",
+    "shift",
+    "smarter",
+    "sweet",
+    "tab",
+    "team",
+    "theater",
+    "theatre",
+    "time",
+    "towards",
+    "trip",
+    "video",
+    "view",
+    "week",
+    "wifi",
+];
+/// The same at the start of a sentence only, where they tell of it.
+const TOLD_AFTER: &[&str] = &[
+    "a", "and", "are", "at", "by", "day", "days", "done", "for", "from", "has", "in", "is", "isn",
+    "on", "out", "said", "says", "starts", "that", "through", "tomorrow", "was", "with", "without",
+    "work", "working", "est", "etait", "dit", "en",
+];
+/// Before any such name they make it a thing: "the work", "a good home".
+const PLAIN_BEFORE: &[&str] = &[
+    "a", "about", "after", "all", "an", "any", "around", "at", "before", "best", "care", "during",
+    "every", "first", "good", "great", "half", "hard", "her", "his", "in", "into", "its", "last",
+    "less", "more", "much", "my", "near", "new", "nice", "of", "off", "old", "on", "or", "our",
+    "own", "some", "than", "the", "their", "these", "those", "until", "your", "au", "aux",
+    "bouton", "ces", "cette", "de", "des", "du", "ecran", "en", "icone", "la", "le", "les", "leur",
+    "lien", "ma", "mes", "mode", "mon", "notre", "page", "sa", "ses", "son", "ton", "un", "une",
+    "version", "votre",
+];
+/// One is or gets home.
+const HOMEWARD: &[&str] = &[
+    "alone",
+    "always",
+    "anybody",
+    "anyone",
+    "are",
+    "arrive",
+    "arrived",
+    "back",
+    "be",
+    "been",
+    "being",
+    "bring",
+    "bringing",
+    "brought",
+    "call",
+    "came",
+    "come",
+    "comes",
+    "coming",
+    "drive",
+    "driving",
+    "drove",
+    "everybody",
+    "everyone",
+    "finally",
+    "fly",
+    "flying",
+    "get",
+    "gets",
+    "getting",
+    "go",
+    "goes",
+    "going",
+    "got",
+    "head",
+    "headed",
+    "heading",
+    "is",
+    "just",
+    "leave",
+    "leaving",
+    "left",
+    "m",
+    "nobody",
+    "not",
+    "phone",
+    "re",
+    "reach",
+    "return",
+    "ride",
+    "safely",
+    "someone",
+    "stay",
+    "staying",
+    "still",
+    "take",
+    "taking",
+    "them",
+    "took",
+    "walk",
+    "walked",
+    "walking",
+    "was",
+    "way",
+    "went",
+    "were",
+];
+/// Before the verb "work", by themselves or with a subject in between.
+const HELPS: &[&str] = &[
+    "can", "cannot", "could", "couldn", "did", "didn", "do", "does", "doesn", "don", "help",
+    "helps", "let", "lets", "make", "makes", "making", "may", "might", "must", "see", "should",
+    "shouldn", "will", "won", "would", "wouldn",
+];
+const SUBJECTS: &[&str] = &[
+    "i", "we", "they", "people", "both", "always", "never", "still", "t", "leave", "leaving",
+    "start",
+];
+/// "Go to work", "have to work".
+const TO_WORK: &[&str] = &[
+    "able", "back", "bike", "commute", "drive", "driving", "get", "gets", "getting", "go", "goes",
+    "going", "got", "had", "hard", "has", "have", "how", "like", "need", "needs", "route", "ride",
+    "start", "supposed", "train", "trying", "try", "used", "walk", "want", "wants", "way", "went",
+    "due", "bus", "late", "nice", "easier", "wear",
+];
+/// Whoever is named right after these gets what follows.
+const GIVES: &[&str] = &[
+    "ask", "tell", "give", "send", "remind", "warn", "inform", "notify", "message", "text",
+    "previens", "prevenir", "informe", "avertis",
+];
 /// Everyday words a letter away from likely names: no misheard ones.
 const EVERYDAY: &[&str] = &[
     "some", "come", "done", "none", "more", "same", "fine", "words", "here", "have", "how", "hold",
@@ -253,6 +436,8 @@ const GREETS: &[&str] = &[
     "actually", "please", "well", "look", "listen", "oh", "bon", "he", "alors", "dis", "toi",
     "sorry", "pardon", "for", "pour", "in", "now", "then", "but", "mais",
 ];
+/// Of these nothing but a name follows.
+const HAILS: &[&str] = &["hey", "hi", "hello", "thanks", "merci", "salut", "bonjour"];
 /// Of these the message is for whoever is named with them.
 const AGREES: &[&str] = &["yes", "yeah", "yep", "oui"];
 /// Before a name nobody is called by it: "the nova", "what did nova say".
@@ -1467,6 +1652,73 @@ impl Desk {
         name_words(&to.name).iter().any(|w| OPENERS.contains(&w.as_str()))
     }
 
+    /// Whether the everyday word at `i` may be the name of someone called.
+    fn may_call(said: &Said<'_>, i: usize) -> bool {
+        let heard = &said.heard;
+        let next = heard.get(i + 1).copied();
+        let last = next.is_none();
+        if next.is_some_and(|w| PLAIN_AFTER.contains(&w)) {
+            return false;
+        }
+        let Some(before) = i.checked_sub(1).map(|b| heard[b]) else {
+            // "Home on mange quoi", but "work on it".
+            let on = heard[i] == "home" && next == Some("on");
+            return on || next.is_some_and(|w| !TOLD_AFTER.contains(&w));
+        };
+        if heard[..i].iter().all(|w| GREETS.contains(w)) {
+            if heard[..i].iter().any(|w| HAILS.contains(w)) {
+                return true;
+            }
+            let bare = last && matches!(before, "in" | "no");
+            return !bare && next.is_none_or(|w| !TOLD_AFTER.contains(&w) || w == "and");
+        }
+        let earlier = &heard[..i - 1];
+        let near = |n: usize, of: &[&str]| {
+            earlier[earlier.len().saturating_sub(n)..].iter().any(|w| of.contains(w))
+        };
+        if GIVES.contains(&before) {
+            return true;
+        }
+        // "Can work check …", "get home to plan …".
+        let opens = earlier.iter().all(|w| GREETS.contains(w));
+        let modal = HELPS.contains(&before) || (before == "get" && next == Some("to"));
+        if opens && modal && next.is_some_and(|w| w == "to" || !TOLD_AFTER.contains(&w)) {
+            return true;
+        }
+        let sentence = said.stop_after(i) || said.pause_after(i);
+        if sentence {
+            return last || next.is_some_and(|w| !TOLD_AFTER.contains(&w));
+        }
+        if before == "de" && near(1, &["aupres"]) {
+            return true;
+        }
+        let praise = heard[i] == "home" && matches!(before, "good" | "great" | "nice");
+        let french = before == "a" && said.text.contains("à ");
+        if PLAIN_BEFORE.contains(&before) && !praise && !french {
+            return false;
+        }
+        match (heard[i], before) {
+            (_, "from") => {
+                let there = near(4, &["work", "working", "works", "worked", "away", "someone"]);
+                !last && !there && !matches!(next, Some("today" | "tomorrow" | "on" | "this"))
+            }
+            (_, "for" | "with") => !last,
+            ("work", "to") => near(1, &["over"]) || !near(2, TO_WORK),
+            ("home", "me" | "you" | "us" | "it") if last => {
+                !near(4, &["take", "bring", "drive", "are", "get"])
+            }
+            ("home", w) => !HOMEWARD.contains(&w),
+            ("work", "sure" | "if" | "that") if !last => true,
+            ("work", w) if HELPS.contains(&w) || SUBJECTS.contains(&w) => false,
+            ("work", w) => {
+                let helped = near(4, HELPS);
+                let yours = earlier.windows(2).any(|p| HELPS.contains(&p[0]) && p[1] == "you");
+                !helped || (yours && w != "you")
+            }
+            _ => true,
+        }
+    }
+
     /// Someone called by a short name. With a pause after it at the start it is
     /// a call. Anywhere else it is asked about, unless the sentence is plainly
     /// an ordinary one: words must not reach the session in focus because of a
@@ -1508,7 +1760,13 @@ impl Desk {
                 return Some(self.deliver(to, rest));
             }
             let request = starts(&heard[end..], REQUEST) > 0;
-            if request || !(Self::opener(&to) || TELLS_OF.contains(&heard[end])) {
+            let asks = heard.get(end + 1).is_some_and(|w| matches!(*w, "it" | "that" | "you"));
+            let call = if Self::opener(&to) {
+                Self::may_call(said, end - 1)
+            } else {
+                asks || !TELLS_OF.contains(&heard[end])
+            };
+            if request || call {
                 return Some(self.make_sure(to, None, rest, said.text));
             }
         }
@@ -1525,7 +1783,9 @@ impl Desk {
                 || said.pause_after(i + 1)
                 || i + 1 == heard.len();
             let joined = (both && matches!(heard[i - 1], "and" | "et"))
-                || matches!(heard[i - 1], "sorry" | "no" | "non" | "wait" | "mean" | "meant")
+                || heard[end.max(i.saturating_sub(3))..i].iter().any(|w| {
+                    matches!(*w, "sorry" | "no" | "non" | "wait" | "mean" | "meant" | "pardon")
+                })
                 || (said.stop_after(i) && said.pause_after(i + 1));
             if joined
                 && let Some(other) = self.named(heard[i])
@@ -1566,8 +1826,11 @@ impl Desk {
                     || handed
                     || session
                     || ends_it
+                    || Self::may_call(said, i)
             } else {
                 session
+                    || GIVES.contains(&before)
+                    || starts(next, REQUEST) > 0 && !ABOUT.contains(&before)
                     || to_them
                     || (!ABOUT.contains(&before)
                         && (last || sentence || pause || !TELLS_OF.contains(&next[0])))
@@ -1627,7 +1890,7 @@ impl Desk {
             .iter()
             .enumerate()
             .filter(|(i, w)| {
-                !AROUND.contains(w) && !(*i > 0 && matches!(heard[i - 1], "not" | "pas"))
+                !(AROUND.contains(w) || *i > 0 && matches!(heard[i - 1], "not" | "pas"))
             })
             .map(|(_, w)| w);
         self.named(names.next()?).filter(|_| names.next().is_none())
@@ -1660,6 +1923,7 @@ impl Desk {
         Some(self.take_back(from, text, to))
     }
 
+    #[allow(clippy::too_many_lines)]
     fn addressed(&mut self, said: &Said<'_>) -> Option<Route> {
         let heard = &said.heard;
         let start = run_of(heard, LEAD);
@@ -1684,6 +1948,12 @@ impl Desk {
                 && other.id != to.id
             {
                 return self.resolve(Found::Many(vec![to.clone(), other]), said.after(end + 2));
+            }
+            if self.fixed
+                && let Found::One(to) = &found
+                && let Some(route) = self.several_named(said, to, end)
+            {
+                return Some(route);
             }
             if used == 0 {
                 let sound = self.by_sound(&heard[from..], SOUND_WORDS).filter(|(_, n)| {
@@ -1722,7 +1992,9 @@ impl Desk {
                 return match found {
                     Found::One(to)
                         if self.fixed
-                            && (!Self::opener(&to) || starts(&heard[end..], REQUEST) > 0) =>
+                            && (!Self::opener(&to)
+                                || starts(&heard[end..], REQUEST) > 0
+                                || Self::may_call(said, end - 1)) =>
                     {
                         Some(self.make_sure(to, None, said.after(end), said.text))
                     }
@@ -2487,6 +2759,8 @@ mod tests {
             "Everyone, stop",
             "ask home and nova for a status",
             "Nova, Home and Work are the three names",
+            "tell home no wait tell nova to bump the version",
+            "home non pardon nova relance le serveur",
         ] {
             let mut d = bubbles();
             assert!(matches!(d.route(text), Route::Say { understood: false, .. }), "{text}");
@@ -2548,6 +2822,63 @@ mod tests {
     }
 
     #[test]
+    fn an_everyday_word_as_a_name_is_asked_about_unless_plainly_ordinary() {
+        for (from, text) in [
+            ("w", "give home the list from this morning"),
+            ("w", "thanks home and move the dentist to monday"),
+            ("w", "what's the weather tomorrow home"),
+            ("w", "have home check the flight prices"),
+            ("w", "no home not the red one"),
+            ("w", "home ajoute du lait à la liste"),
+            ("w", "demande à home à quelle heure est le dentiste"),
+            ("w", "s'il te plaît home réserve une table"),
+            ("w", "préviens home que je serai en retard"),
+            ("w", "send nova a message saying the demo is at three"),
+            ("w", "the thing with the date picker nova is it fixed"),
+            ("h", "this is for work rename the variable"),
+            ("h", "question for work which version are we on"),
+            ("h", "did you push it work"),
+            ("h", "pour work utilise postgres"),
+            ("w", "check with home if we still have paint left"),
+            ("w", "find out from home whether the washing machine is under warranty"),
+            ("w", "that was great home can you save that recipe"),
+            ("w", "il faudrait que home annule la baby sitter"),
+            ("w", "fais savoir à home que j'ai acheté le pain"),
+            ("h", "make sure work knows the interview was moved"),
+            ("h", "hey work is staging up again"),
+            ("h", "go over to work"),
+            ("w", "home on mange quoi ce soir"),
+            ("h", "wait let me ask work who's reviewing the change"),
+            ("h", "could work check whether the certificate expires"),
+            ("w", "the light bulb is dead home order a new one"),
+            ("h", "i'd like work to look at the login bug first"),
+        ] {
+            let mut d = bubbles();
+            d.pick(from);
+            assert!(says(&d.route(text)).ends_with("yes or no?"), "{text}");
+        }
+        for (from, text) in [
+            ("w", "when I get home I'll look at the photos"),
+            ("w", "is anybody home"),
+            ("w", "home insurance is due"),
+            ("w", "le bouton home ne s'affiche pas"),
+            ("h", "did it work"),
+            ("h", "make it work without the internet"),
+            ("h", "good work now commit it"),
+            ("h", "work out how much we spent"),
+            ("h", "what time do I have to leave for work"),
+            ("w", "I'll do it from home tomorrow"),
+            ("w", "can you take me home"),
+            ("h", "I'm leaving work now"),
+            ("h", "does the new one work"),
+        ] {
+            let mut d = bubbles();
+            d.pick(from);
+            assert_eq!(d.route(text), sent(text, false), "{text}");
+        }
+    }
+
+    #[test]
     fn an_open_question_lets_nothing_through() {
         let mut d = bubbles();
         d.route("home did the backup finish");
@@ -2556,7 +2887,7 @@ mod tests {
         }
         assert_eq!(d.route("yes I said Home"), sent("did the backup finish", true));
         assert_eq!(
-            d.route("send that to Nova instead").clone(),
+            d.route("send that to Nova instead"),
             Route::TakenBack {
                 from: "h".into(),
                 note: TAKEN_BACK.into(),
