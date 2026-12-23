@@ -171,6 +171,28 @@ async fn a_needs_input_outcome_creates_an_approval_notification() {
 }
 
 #[tokio::test]
+async fn a_child_asks_its_live_parent_and_the_user_only_without_one() {
+    let Some(state) = state("producer_child_outcome").await else { return };
+    let (_, parent) = seed_session(&state.pool, "producer-parent").await;
+    let (_, child) = seed_session(&state.pool, "producer-child").await;
+    sqlx::query("UPDATE sessions SET parent_id = $2 WHERE id = $1")
+        .bind(&child)
+        .bind(&parent)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let asked = needs_input(&child);
+    let told = outcome_declared(&state.pool, Routing::default(), &asked).await.unwrap();
+    assert!(told.is_none(), "its parent answers it");
+    sqlx::query("UPDATE sessions SET status = 'archived' WHERE id = $1")
+        .bind(&parent)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(approval_for(&state.pool, &child).await.kind, "approval");
+}
+
+#[tokio::test]
 async fn approving_writes_exactly_one_inbox_event_with_the_contract_payload() {
     let Some(state) = state("producer_approve_event").await else { return };
     let (u, sid) = seed_session(&state.pool, "producer-approve").await;

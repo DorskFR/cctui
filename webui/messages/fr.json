@@ -1245,6 +1245,7 @@
 	"waiting_approve": "Approuver",
 	"waiting_reject": "Refuser",
 	"waiting_show_new": "{count} de plus",
+	"needs_you_show": "Voir",
 	"waiting_empty_title": "Rien ne vous attend",
 	"waiting_empty_description": "Les questions, autorisations et approbations de toutes les sessions apparaissent ici.",
 	"waiting_load_failed": "Impossible de charger ce qui vous attend : {error}",

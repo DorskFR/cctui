@@ -293,11 +293,11 @@ async fn a_question_the_agent_went_past_is_closed() {
         age(&pool, s, "10 minutes").await;
     }
     let other = session(&pool, me).await;
+    set(&pool, &other, "tempo = 'active', adapter_id = 'opencode'").await;
     raise(&state, permission(&other, "per_1")).await;
     age(&pool, &other, "10 minutes").await;
     set(&pool, &went_on, "tempo = 'active', adapter_id = 'claude-code'").await;
     set(&pool, &asking, "adapter_id = 'claude-code'").await;
-    set(&pool, &other, "tempo = 'active', adapter_id = 'opencode'").await;
     for s in [&went_on, &asking, &other] {
         sqlx::query(
             "INSERT INTO stream_events (session_id, event_type, payload) \
@@ -390,4 +390,47 @@ async fn a_hook_permission_closes_once_the_hook_has_given_up() {
     sweep(&state).await;
     assert!(held(&state, &claude).await.is_empty());
     assert_eq!(held(&state, &codex).await, ["call-1"]);
+}
+
+#[tokio::test]
+async fn a_child_waiting_for_its_live_parent_is_not_the_users_to_answer() {
+    let Some(pool) = test_pool("a_child_waiting_for_its_live_parent").await else { return };
+    let state = AppState::for_test(pool.clone());
+    let me = user(&pool).await;
+    let (parent, child, next) =
+        (session(&pool, me).await, session(&pool, me).await, session(&pool, me).await);
+    set(&pool, &child, &format!("parent_id = '{parent}'")).await;
+    set(
+        &pool,
+        &next,
+        &format!("parent_id = '{parent}', metadata = '{{\"relation\":\"followup\"}}'"),
+    )
+    .await;
+    for (id, title) in [(&parent, "parent asks"), (&child, "child asks"), (&next, "follow-up asks")]
+    {
+        sqlx::query(
+            "INSERT INTO notifications (user_id, kind, session_id, title) \
+             VALUES ($1, 'approval', $2, $3)",
+        )
+        .bind(me)
+        .bind(id)
+        .bind(title)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    raise(&state, permission(&child, "r-child")).await;
+    let titles = |items: Vec<WaitingItem>| {
+        let mut t: Vec<_> = items.into_iter().map(|i| i.title).collect();
+        t.sort();
+        t
+    };
+    assert_eq!(titles(waiting(&state, me).await), ["Bash", "follow-up asks", "parent asks"]);
+
+    set(&pool, &parent, "status = 'archived'").await;
+    assert_eq!(
+        titles(waiting(&state, me).await),
+        ["Bash", "child asks", "follow-up asks"],
+        "nobody else is left to answer the child"
+    );
 }

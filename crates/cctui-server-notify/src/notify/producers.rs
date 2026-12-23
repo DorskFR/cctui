@@ -7,6 +7,7 @@ use uuid::Uuid;
 use super::kind::{APPROVAL, DISPATCH_FAILED, USER_ACTION};
 use super::store::{self, Edge, NewNotification, NotificationRecord, Routing};
 use cctui_server_kernel::context::KernelContext;
+use cctui_server_kernel::store::sessions::ANSWERS_TO_PARENT;
 
 const SUBJECT_CLOSED: &str = "subject_closed";
 const SUPERSEDED: &str = "superseded";
@@ -28,6 +29,15 @@ async fn session_owner<'e>(
     .fetch_optional(conn)
     .await?;
     Ok(owner.flatten())
+}
+
+async fn answers_to_parent(pool: &PgPool, session_id: &str) -> sqlx::Result<bool> {
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COALESCE((SELECT {ANSWERS_TO_PARENT} FROM sessions s WHERE s.id = $1), false)"
+    )))
+    .bind(session_id)
+    .fetch_one(pool)
+    .await
 }
 
 fn user_action_buttons() -> Value {
@@ -114,6 +124,9 @@ async fn approval(
     outcome: &SessionOutcome,
 ) -> sqlx::Result<Option<NotificationRecord>> {
     let Some(user_id) = session_owner(pool, &outcome.session_id).await? else { return Ok(None) };
+    if answers_to_parent(pool, &outcome.session_id).await? {
+        return Ok(None);
+    }
     let mut n = NewNotification::new(user_id, APPROVAL, outcome.headline.clone());
     n.severity = "high";
     n.blocking = true;

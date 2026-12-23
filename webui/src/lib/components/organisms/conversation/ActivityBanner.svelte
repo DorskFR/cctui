@@ -1,5 +1,6 @@
 <script lang="ts">
-	import { Button, Icon, Text, type IconName } from '@dorsk/tsumikit';
+	import type { Snippet } from 'svelte';
+	import { Badge, Button, Icon, Text, type IconName } from '@dorsk/tsumikit';
 	import type { OutcomeStatus } from '@bindings/OutcomeStatus';
 	import type { SessionOutcome } from '@bindings/SessionOutcome';
 	import { outcomeAtTail, outcomeTone } from '#lib/outcome.ts';
@@ -7,6 +8,8 @@
 	import { now as clockNow } from '#lib/clock.svelte.ts';
 	import type { ConversationStream } from './stream.svelte';
 	import { formatElapsed } from './activity';
+	import { openPromptCount } from './openPrompts';
+	import type { Line } from './types';
 	import { m } from '#lib/paraglide/messages.js';
 
 	let {
@@ -15,7 +18,9 @@
 		needsInput = false,
 		waitingSince = null,
 		outcome = null,
-		lines = []
+		lines = [],
+		prompts,
+		needsYouOpen = $bindable(false)
 	}: {
 		stream: ConversationStream;
 		archived?: boolean;
@@ -23,7 +28,17 @@
 		waitingSince?: number | null;
 		outcome?: SessionOutcome | null;
 		lines?: readonly { role: string; text?: string; ts: number }[];
+		/** Everything that waits for the user, opened above this line. */
+		prompts?: Snippet;
+		needsYouOpen?: boolean;
 	} = $props();
+
+	const uid = $props.id();
+	const detailsId = `${uid}-details`;
+	const needsYouId = `${uid}-needs-you`;
+
+	const openCount = $derived(prompts && !archived ? openPromptCount(stream, lines as Line[]) : 0);
+
 
 	// The agent is blocked on the user while an ask/plan/permission is pending —
 	// same gating the inline spinner this replaces used.
@@ -32,6 +47,15 @@
 	);
 
 	const waiting = $derived(!active && needsInput);
+
+	/** Waiting without an item of its own: what it asked for is in its outcome. */
+	const asked = $derived(
+		waiting && openCount === 0 && outcome?.status === 'needs_input' ? outcome : null
+	);
+	const openable = $derived(openCount > 0 || !!asked);
+	$effect(() => {
+		if (!openable) needsYouOpen = false;
+	});
 
 	const shown = $derived(
 		!active &&
@@ -61,7 +85,6 @@
 	const tone = $derived(shown ? outcomeTone(shown.status) : 'neutral');
 	let openId = $state<string | null>(null);
 	const detailsOpen = $derived(!!shown && openId === shown.id);
-	const detailsId = $props.id();
 
 	// Ticks only while something is counting, so an idle drawer costs no timer.
 	const now = $derived(
@@ -92,9 +115,60 @@
 	const tokens = $derived(stream.turnTokensIn + stream.turnTokensOut);
 </script>
 
+{#snippet openerLabel()}
+	{#if needsYouOpen}
+		{m.outcome_hide()}
+	{:else}
+		{m.needs_you_show()}{#if openCount > 0}&nbsp;<Badge tone="warn" size="xs">{openCount}</Badge>{/if}
+	{/if}
+{/snippet}
+
+{#snippet opener(whole: boolean)}
+	<Button
+		variant={whole ? 'ghost' : 'link'}
+		size="sm"
+		block={whole}
+		style={whole ? 'padding-inline:0;font-size:inherit;font-weight:inherit;color:inherit;text-align:start' : undefined}
+		aria-expanded={needsYouOpen}
+		aria-controls={needsYouId}
+		data-testid="needs-you-toggle"
+		onclick={() => (needsYouOpen = !needsYouOpen)}
+	>
+		{#if whole}
+			<span class="row openable">
+				{@render line()}
+				<span class="opener">{@render openerLabel()}</span>
+			</span>
+		{:else}
+			{@render openerLabel()}
+		{/if}
+	</Button>
+{/snippet}
+
+{#snippet line()}
+	<span class="dot" class:spin={active} aria-hidden="true"></span>
+	<span class="status" title={active ? status : undefined}>
+		{active ? status : idleLabel}
+	</span>
+	{#if active}
+		<span class="meta">
+			{#if turnElapsed}<span>{turnElapsed}</span>{/if}
+			{#if tokens > 0}<span>↓{stream.turnTokensIn} ↑{stream.turnTokensOut}</span>{/if}
+			{#if progress}<span>{progress.done}/{progress.total}</span>{/if}
+		</span>
+	{/if}
+{/snippet}
+
 {#if !archived}
 	{#if shown && detailsOpen}
 		<OutcomeDetails outcome={shown} {lines} id={detailsId} />
+	{/if}
+	{#if openable && needsYouOpen}
+		{#if openCount > 0}
+			<div class="needs-you" id={needsYouId} data-testid="needs-you-dock">{@render prompts?.()}</div>
+		{:else if asked}
+			<OutcomeDetails outcome={asked} {lines} id={needsYouId} />
+		{/if}
 	{/if}
 	<div
 		class="activity"
@@ -120,21 +194,12 @@
 					onclick={() => (openId = detailsOpen ? null : (shown?.id ?? null))}
 					>{detailsOpen ? m.outcome_hide() : m.outcome_details()}</Button
 				>
+				{#if openable}{@render opener(false)}{/if}
 			</div>
+		{:else if openable}
+			{@render opener(true)}
 		{:else}
-			<div class="row">
-				<span class="dot" class:spin={active} aria-hidden="true"></span>
-				<span class="status" title={active ? status : undefined}>
-					{active ? status : idleLabel}
-				</span>
-				{#if active}
-					<span class="meta">
-						{#if turnElapsed}<span>{turnElapsed}</span>{/if}
-						{#if tokens > 0}<span>↓{stream.turnTokensIn} ↑{stream.turnTokensOut}</span>{/if}
-						{#if progress}<span>{progress.done}/{progress.total}</span>{/if}
-					</span>
-				{/if}
-			</div>
+			<div class="row">{@render line()}</div>
 		{/if}
 		{#if tool && tool.summary}
 			<div class="row sub">
@@ -171,6 +236,26 @@
 	}
 	.row.outcome {
 		align-items: center;
+	}
+	.needs-you {
+		flex: none;
+		max-height: min(50dvh, 26rem);
+		overflow-y: auto;
+		overscroll-behavior: contain;
+		padding: var(--sp-1) var(--sp-2);
+		border-top: 1px solid var(--border-subtle, var(--border));
+		background: var(--bg-elevated);
+	}
+	.row.openable {
+		flex: 1;
+		align-items: center;
+	}
+	.opener {
+		flex: none;
+		display: inline-flex;
+		align-items: center;
+		color: var(--accent-text, var(--accent));
+		font-weight: var(--fw-semibold, 600);
 	}
 	.sep {
 		flex: none;

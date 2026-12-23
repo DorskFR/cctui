@@ -37,6 +37,7 @@
 		archived,
 		askPreambleHtml,
 		planPreambleHtml,
+		promptsDocked = false,
 		onedit,
 		onrespondperm,
 		onopenterminal,
@@ -80,6 +81,8 @@
 		archived: boolean;
 		askPreambleHtml: string | null;
 		planPreambleHtml: string | null;
+		/** The open prompts show above the composer, so not here as well. */
+		promptsDocked?: boolean;
 		onedit: (text: string, ts: number) => void;
 		onrespondperm: (requestId: string, allow: boolean, optionId?: string) => void;
 		onopenterminal?: () => void;
@@ -351,15 +354,19 @@
 			<div class="conv-tail" {@attach followTail}>{@render tail()}</div>
 		{/if}
 
-		<LivePrompts
-			{stream}
-			{lines}
-			{archived}
-			{askPreambleHtml}
-			{planPreambleHtml}
-			{onrespondperm}
-			{onopenterminal}
-		/>
+		{#if promptsDocked}
+			{#if stream.todos}<TodoCard todos={stream.todos} />{/if}
+		{:else}
+			<LivePrompts
+				{stream}
+				{lines}
+				{archived}
+				{askPreambleHtml}
+				{planPreambleHtml}
+				{onrespondperm}
+				{onopenterminal}
+			/>
+		{/if}
 	</div>
 
 	{#if !scroll.stuck}

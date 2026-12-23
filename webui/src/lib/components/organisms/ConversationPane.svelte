@@ -8,6 +8,7 @@
 	import DrawerHeader from './conversation/DrawerHeader.svelte';
 	import DrawerToolbar from './conversation/DrawerToolbar.svelte';
 	import ActivityBanner from './conversation/ActivityBanner.svelte';
+	import LivePrompts from './conversation/LivePrompts.svelte';
 	import DrawerBanners from './conversation/DrawerBanners.svelte';
 	import AutoArchiveNotice from './conversation/AutoArchiveNotice.svelte';
 	import TaskPanel from './conversation/TaskPanel.svelte';
@@ -99,6 +100,20 @@
 	const followup = (instruction?: string, files?: File[]) => {
 		if (canFollowup) onFollowup?.(session, instruction, files);
 	};
+
+	/** The open prompts show above the composer instead of at the transcript's end. */
+	let needsYouOpen = $state(false);
+	$effect(() => {
+		void id;
+		needsYouOpen = false;
+	});
+	const onrespondperm = (rid: string, allow: boolean, optionId?: string) =>
+		withUserSpan(
+			'ui.permission.respond',
+			{ 'cctui.session_id': id, 'cctui.permission.behavior': allow ? 'allow' : 'deny' },
+			() => ws.respondPermission(id, rid, allow, optionId)
+		);
+	const onopenterminal = $derived(canTerminal ? () => (p.terminalOpen = true) : undefined);
 </script>
 
 <div class="conv-pane" data-chrome={chrome}>
@@ -215,13 +230,9 @@
 				askPreambleHtml={renderer.askPreambleHtml}
 				planPreambleHtml={renderer.planPreambleHtml}
 				onedit={p.editPending}
-				onrespondperm={(rid, allow, optionId) =>
-					withUserSpan(
-						'ui.permission.respond',
-						{ 'cctui.session_id': id, 'cctui.permission.behavior': allow ? 'allow' : 'deny' },
-						() => ws.respondPermission(id, rid, allow, optionId)
-					)}
-				onopenterminal={canTerminal ? () => (p.terminalOpen = true) : undefined}
+				promptsDocked={needsYouOpen}
+				{onrespondperm}
+				{onopenterminal}
 				{forkable}
 				selectMode={forkSelect.active}
 				selected={forkSelect.selected}
@@ -252,7 +263,21 @@
 				{waitingSince}
 				outcome={session.latest_outcome}
 				{lines}
-			/>
+				bind:needsYouOpen
+			>
+				{#snippet prompts()}
+					<LivePrompts
+						docked
+						{stream}
+						{lines}
+						{archived}
+						askPreambleHtml={renderer.askPreambleHtml}
+						planPreambleHtml={renderer.planPreambleHtml}
+						{onrespondperm}
+						{onopenterminal}
+					/>
+				{/snippet}
+			</ActivityBanner>
 			<AutoArchiveNotice {session} onpin={organising ? () => p.togglePin(session) : undefined} />
 
 			{#key p.viewKey}
