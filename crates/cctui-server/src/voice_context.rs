@@ -38,7 +38,7 @@ impl VoiceContext for AppState {
                     .map_err(|e| AppError::new(StatusCode::BAD_GATEWAY, e.to_string()));
             }
             Ok(Some(followed)) => Some(followed.followup_id),
-            Err(e) if e.status() == StatusCode::CONFLICT => None,
+            Err(AppError::Status(StatusCode::CONFLICT, _)) => None,
             Err(e) => return Err(e),
         };
         // Not in the voice socket: it may close before the follow-up is there.
