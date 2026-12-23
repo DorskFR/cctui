@@ -200,25 +200,39 @@ describe('versions stay out of the bar', () => {
 		const hd = document.querySelector('header.hd') as HTMLElement;
 		expect(hd.querySelector('.vers')).toBeNull();
 		expect(hd.textContent).not.toContain('srv v');
-		expect(hd.querySelector('.reload')).toBeNull();
+		expect(hd.querySelector('.new')).toBeNull();
 	});
 
-	it('shows no reload chip when the server runs another version but no newer ui was deployed', () => {
+	it('shows no badge when the server runs another version but no newer ui was deployed', () => {
 		vi.stubGlobal('__CLIENT_VERSION__', '0.33.0-beta.1');
 		versionData.version = '0.32.0';
 		render();
-		expect(document.querySelector('header.hd .reload')).toBeNull();
+		expect(document.querySelector('header.hd .new')).toBeNull();
 		vi.stubGlobal('__CLIENT_VERSION__', '0.11.0');
 	});
 
-	it('shows the reload chip once a newer ui build is deployed, and reloads on click', () => {
+	it('marks the logo once a newer ui build is deployed, and a tap on it reloads', async () => {
 		const reload = vi.fn();
 		vi.stubGlobal('location', { ...window.location, reload });
+		vi.stubGlobal('fetch', vi.fn(async () => Response.json({ version: '0.12.0+1766500000000' })));
+		const logo = () => document.querySelector('header.hd .lead a') as HTMLAnchorElement;
+		const tap = () => {
+			const click = new MouseEvent('click', { bubbles: true, cancelable: true });
+			logo().dispatchEvent(click);
+			return click.defaultPrevented;
+		};
+		render();
+		expect(tap(), 'opens the sessions').toBe(false);
+		expect(logo().title).toBe('Sessions');
+		cleanup();
+
 		updated.current = true;
 		render();
-		const chip = document.querySelector('header.hd .reload') as HTMLButtonElement;
-		expect(chip).not.toBeNull();
-		chip.click();
+		await vi.waitFor(() => expect(logo().title).toBe('New version 0.12.0, reload'));
+		expect(logo().getAttribute('aria-label')).toBe('New version 0.12.0, reload');
+		expect(document.querySelector('header.hd .new')).not.toBeNull();
+		expect(reload).not.toHaveBeenCalled();
+		expect(tap()).toBe(true);
 		expect(reload).toHaveBeenCalledOnce();
 		vi.unstubAllGlobals();
 		vi.stubGlobal('__CLIENT_VERSION__', '0.11.0');

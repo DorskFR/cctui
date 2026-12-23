@@ -245,9 +245,6 @@
 		"src/lib/components/organisms/header/AccountMenu.svelte": {
 			"no-deprecated-token": 1
 		},
-		"src/lib/components/organisms/header/HeaderBrand.svelte": {
-			"no-raw-control": 1
-		},
 		"src/lib/components/organisms/header/HeaderStatus.svelte": {
 			"spacing-scale": 2
 		},
