@@ -1968,6 +1968,29 @@ describe('LiveVoice with several sessions', () => {
 		many.voice.stop();
 	});
 
+	it('lets a reply finish when a follow-up takes the place of its session', async () => {
+		vi.useFakeTimers();
+		const moved = vi.fn();
+		const h = harness({ moved });
+		await h.voice.start('a');
+		h.socket?.open();
+		await h.settle();
+		h.socket?.frame({ type: 'speak_start', line_id: '1-1', text: 'Long story.' });
+		h.player.stop.mockClear();
+		h.player.end.mockClear();
+		h.socket?.frame({ type: 'session', session_id: 'a2', name: 'A 2', follows: true });
+		expect(moved).toHaveBeenCalledWith('a2', 'A 2');
+		expect(h.player.stop).not.toHaveBeenCalled();
+		h.socket?.frame({ type: 'speak_end', line_id: '1-1' });
+		expect(h.player.end).toHaveBeenCalledWith('1-1');
+		expect(h.release).not.toHaveBeenCalled();
+		h.socket?.onclose?.({ code: 1006 } as CloseEvent);
+		vi.advanceTimersByTime(500);
+		expect(h.socket?.url).toContain('session=a2');
+		h.voice.stop();
+		vi.useRealTimers();
+	});
+
 	it('takes the setting on at once, in the same conversation', async () => {
 		vi.useFakeTimers();
 		const h = harness();

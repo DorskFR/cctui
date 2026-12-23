@@ -114,6 +114,9 @@ pub enum VoiceServerMsg {
     Session {
         session_id: String,
         name: String,
+        /// It continues the one before: what is being said goes on.
+        #[serde(default)]
+        follows: bool,
     },
     /// The first `utterances` of the conversation are dealt with, and the
     /// previous connection sends nothing more.

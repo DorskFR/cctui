@@ -7,6 +7,7 @@ use cctui_server_kernel::error::AppError;
 use uuid::Uuid;
 
 use crate::desk::Named;
+use crate::engine::Heir;
 use crate::speech::{SpeechClient, SpeechConfig};
 
 /// The session and settings paths voice shares with the rest of the host.
@@ -36,6 +37,8 @@ pub trait VoiceContext: KernelContext {
     /// The plan (`true`) or question a session waits with, which a message
     /// closes.
     fn voice_open_prompt(&self, session_id: &str) -> impl Future<Output = Option<bool>> + Send;
+    /// The newest session that continues this one after a follow-up.
+    fn voice_heir(&self, session_id: &str) -> impl Future<Output = Option<Heir>> + Send;
     fn set_daemon_text_watch(
         &self,
         session_id: &str,

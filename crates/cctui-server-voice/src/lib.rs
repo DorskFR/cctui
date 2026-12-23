@@ -39,7 +39,7 @@ use crate::speech::{SpeechClient, SpeechError, SttStream};
 use cctui_server_kernel::auth::{AuthContext, Keepalive, KeyKind, SocketCredential};
 use cctui_server_kernel::bus::{VOICE_WATCH_REFRESH, VoiceEvent};
 pub use engine::{
-    AudioStream, Block, Inbound, MERGE_GRACE, Outbound, Prefs, Signal, VoiceBackend,
+    AudioStream, Block, Heir, Inbound, MERGE_GRACE, Outbound, Prefs, Signal, VoiceBackend,
     picked_language, run_voice_loop,
 };
 use text::{UTTERANCE_SAMPLE_RATE, pcm16_to_wav};
@@ -106,13 +106,22 @@ pub async fn voice_ws<S: VoiceContext>(
     if session_id.is_empty() {
         return Err(StatusCode::BAD_REQUEST);
     }
+    // A browser that lost its connection still knows the one before.
+    let heir = state.voice_heir(&session_id).await.map(|heir| heir.to);
+    let session_id = heir.as_ref().map_or(session_id, |to| to.id.clone());
     cctui_server_kernel::authz::authorize_session_write(&ctx, &session_id, state.pool()).await?;
     state.authorize_reply(&ctx, &session_id).await.map_err(|_| StatusCode::FORBIDDEN)?;
     let language = query.language.as_deref().and_then(picked_language);
     let multi = query.multi;
     let ws = ws.max_message_size(MAX_WS_MESSAGE_BYTES).max_frame_size(MAX_WS_MESSAGE_BYTES);
     Ok(ws.on_upgrade(move |socket| {
-        handle_voice_ws(socket, state, Admitted { ctx, credential, multi }, session_id, language)
+        handle_voice_ws(
+            socket,
+            state,
+            Admitted { ctx, credential, multi, heir },
+            session_id,
+            language,
+        )
     }))
 }
 
@@ -123,11 +132,11 @@ struct ServerBackend<S> {
     session_id: String,
     ctx: AuthContext,
     client: SpeechClient,
-    multi: Option<Multi>,
+    course: Course,
 }
 
-/// A conversation with several sessions, and which one the relay streams.
-struct Multi {
+/// Who the conversation is with, and which session the relay streams.
+struct Course {
     desk: SharedDesk,
     follow: watch::Sender<String>,
     followed: watch::Receiver<String>,
@@ -202,7 +211,7 @@ impl<S: VoiceContext> VoiceBackend for ServerBackend<S> {
     }
 
     fn desk(&self) -> Option<SharedDesk> {
-        self.multi.as_ref().map(|m| m.desk.clone())
+        Some(self.course.desk.clone())
     }
 
     async fn roster(&self) -> Vec<Named> {
@@ -216,10 +225,13 @@ impl<S: VoiceContext> VoiceBackend for ServerBackend<S> {
         self.state.voice_open_prompt(session).await
     }
 
+    async fn heir(&self, session: &str) -> Option<Heir> {
+        self.state.voice_heir(session).await
+    }
+
     async fn follow(&self, session: String) {
-        let Some(multi) = &self.multi else { return };
-        multi.follow.send_replace(session.clone());
-        let mut followed = multi.followed.clone();
+        self.course.follow.send_replace(session.clone());
+        let mut followed = self.course.followed.clone();
         let _ = tokio::time::timeout(FOLLOW_TIMEOUT, followed.wait_for(|s| *s == session)).await;
     }
 }
@@ -242,6 +254,8 @@ struct Admitted {
     ctx: AuthContext,
     credential: SocketCredential,
     multi: bool,
+    /// The session spoken with, when it is not the one asked for.
+    heir: Option<Named>,
 }
 
 fn spawn_writer(
@@ -349,17 +363,22 @@ fn voice_signal(event: VoiceEvent, session_id: &str) -> Option<Signal> {
     }
 }
 
-/// The relay's side of [`Multi`].
+/// The relay's side of [`Course`].
 struct Following {
     desk: SharedDesk,
     follow: watch::Receiver<String>,
     followed: watch::Sender<String>,
 }
 
+impl Following {
+    fn concerns(&self, session_id: &str) -> bool {
+        self.desk.lock().unwrap_or_else(std::sync::PoisonError::into_inner).knows(session_id)
+    }
+}
+
 /// Another session of the conversation: only what it finished saying.
-fn aside_of(multi: Option<&Following>, session_id: &str, event: &AgentEvent) -> Option<Signal> {
-    let desk = &multi?.desk;
-    if !desk.lock().unwrap_or_else(std::sync::PoisonError::into_inner).knows(session_id) {
+fn aside_of(course: &Following, session_id: &str, event: &AgentEvent) -> Option<Signal> {
+    if !course.desk.lock().unwrap_or_else(std::sync::PoisonError::into_inner).knows(session_id) {
         return None;
     }
     signal_of(event).filter(|s| matches!(s, Signal::Text(_) | Signal::TurnEnd))
@@ -396,14 +415,18 @@ impl<'a, S: VoiceContext> Watched<'a, S> {
     }
 }
 
-/// The session to stream instead; never, when there is only one.
-async fn moved(multi: &mut Option<Following>) -> String {
-    if let Some(m) = multi
-        && m.follow.changed().await.is_ok()
-    {
-        return m.follow.borrow_and_update().clone();
+/// The session to stream instead.
+async fn moved(course: &mut Following) -> String {
+    if course.follow.changed().await.is_ok() {
+        return course.follow.borrow_and_update().clone();
     }
     std::future::pending().await
+}
+
+/// What follows `from`, as the loop is told.
+async fn heir_of<S: VoiceContext>(state: &S, from: &str) -> Option<Signal> {
+    let heir = state.voice_heir(from).await?;
+    Some(Signal::Superseded { from: from.to_owned(), heir })
 }
 
 /// Turns the bus traffic of the session followed into [`Signal`]s for the
@@ -411,7 +434,7 @@ async fn moved(multi: &mut Option<Following>) -> String {
 async fn relay_signals<S: VoiceContext>(
     state: S,
     session_id: String,
-    mut multi: Option<Following>,
+    mut course: Following,
     signals: mpsc::Sender<Signal>,
     cancel: CancellationToken,
 ) {
@@ -421,20 +444,21 @@ async fn relay_signals<S: VoiceContext>(
     let mut refresh = tokio::time::interval(VOICE_WATCH_REFRESH);
     loop {
         let from = watched.session_id.as_str();
+        let mut superseded = None;
         let signal = tokio::select! {
             () = cancel.cancelled() => break,
             _ = refresh.tick() => {
                 watched.beacon(true);
+                // The bus may have dropped the news.
+                superseded = Some(from.to_owned());
                 None
             }
-            to = moved(&mut multi) => {
+            to = moved(&mut course) => {
                 if to != watched.session_id {
                     let next = Watched::start(&state, to.clone()).await;
                     std::mem::replace(&mut watched, next).end().await;
                 }
-                if let Some(m) = &multi {
-                    m.followed.send_replace(to);
-                }
+                course.followed.send_replace(to);
                 continue;
             }
             frame = voice_rx.recv() => match frame {
@@ -452,9 +476,13 @@ async fn relay_signals<S: VoiceContext>(
                         let signal = if sid == from {
                             signal_of(data)
                         } else {
-                            aside_of(multi.as_ref(), sid, data)
+                            aside_of(&course, sid, data)
                         };
                         signal.map(|s| (sid.clone(), s))
+                    }
+                    ServerEvent::SessionSuperseded { from: old, .. } => {
+                        superseded = Some(old.clone());
+                        None
                     }
                     _ => None,
                 },
@@ -462,9 +490,14 @@ async fn relay_signals<S: VoiceContext>(
                 Err(RecvError::Closed) => break,
             },
         };
+        if let Some(old) = superseded.filter(|old| course.concerns(old))
+            && let Some(signal) = heir_of(&state, &old).await
+            && signals.send(signal).await.is_err()
+        {
+            break;
+        }
         let Some((session, signal)) = signal else { continue };
-        let signal =
-            if multi.is_some() { Signal::Of { session, signal: Box::new(signal) } } else { signal };
+        let signal = Signal::Of { session, signal: Box::new(signal) };
         if signals.send(signal).await.is_err() {
             break;
         }
@@ -472,12 +505,23 @@ async fn relay_signals<S: VoiceContext>(
     watched.end().await;
 }
 
+fn course(desk: Desk) -> (Course, Following) {
+    let session = desk.focus().id.clone();
+    let desk: SharedDesk = Arc::new(std::sync::Mutex::new(desk));
+    let (follow_tx, follow_rx) = watch::channel(session.clone());
+    let (followed_tx, followed_rx) = watch::channel(session);
+    (
+        Course { desk: desk.clone(), follow: follow_tx, followed: followed_rx },
+        Following { desk, follow: follow_rx, followed: followed_tx },
+    )
+}
+
 async fn several<S: VoiceContext>(
     state: &S,
     ctx: &AuthContext,
     client: &SpeechClient,
     session_id: &str,
-) -> (Multi, Following) {
+) -> Desk {
     let roster = state.voice_roster(ctx).await.unwrap_or_default();
     let config = client.config();
     let voices = match tokio::time::timeout(VOICES_TIMEOUT, client.voices(&config.tts_model)).await
@@ -491,13 +535,7 @@ async fn several<S: VoiceContext>(
         name: String::new(),
         helper: false,
     });
-    let desk: SharedDesk = Arc::new(std::sync::Mutex::new(Desk::new(focus, voices)));
-    let (follow_tx, follow_rx) = watch::channel(session_id.to_owned());
-    let (followed_tx, followed_rx) = watch::channel(session_id.to_owned());
-    (
-        Multi { desk: desk.clone(), follow: follow_tx, followed: followed_rx },
-        Following { desk, follow: follow_rx, followed: followed_tx },
-    )
+    Desk::new(focus, voices)
 }
 
 #[tracing::instrument(
@@ -516,7 +554,7 @@ async fn handle_voice_ws<S: VoiceContext>(
     session_id: String,
     language: Option<String>,
 ) {
-    let Admitted { ctx, credential, multi } = admitted;
+    let Admitted { ctx, credential, multi, heir } = admitted;
     let (sink, stream) = socket.split();
     let (keepalive, lapse) = Keepalive::new(KEEPALIVE, credential);
     let stream = stream.take_until(Box::pin(lapse.wait()));
@@ -535,12 +573,16 @@ async fn handle_voice_ws<S: VoiceContext>(
         }
     };
 
-    let (multi, following) = if multi {
-        let (multi, following) = several(&state, &ctx, &client, &session_id).await;
-        (Some(multi), Some(following))
+    if let Some(Named { id: session_id, name, .. }) = heir {
+        let session = VoiceServerMsg::Session { session_id, name, follows: true };
+        let _ = out_tx.send(Outbound::Control(session)).await;
+    }
+    let desk = if multi {
+        several(&state, &ctx, &client, &session_id).await
     } else {
-        (None, None)
+        Desk::alone(Named { id: session_id.clone(), name: String::new(), helper: false })
     };
+    let (course, following) = course(desk);
     let (in_tx, in_rx) = mpsc::channel(16);
     let (sig_tx, sig_rx) = mpsc::channel(256);
     let reader = tokio::spawn(read_socket(stream, in_tx, out_tx.clone()));
@@ -553,7 +595,7 @@ async fn handle_voice_ws<S: VoiceContext>(
         cancel.clone(),
     ));
     let backend =
-        Arc::new(ServerBackend { state, session_id: session_id.clone(), ctx, client, multi });
+        Arc::new(ServerBackend { state, session_id: session_id.clone(), ctx, client, course });
 
     let prefs = Prefs { barge_in: true, language, merge_grace: MERGE_GRACE, ..Prefs::default() };
     run_voice_loop(backend, prefs, in_rx, sig_rx, out_tx)

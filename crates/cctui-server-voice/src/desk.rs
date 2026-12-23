@@ -280,7 +280,11 @@ fn run_of(heard: &[&str], phrases: &[&[&str]]) -> usize {
 pub type SharedDesk = Arc<Mutex<Desk>>;
 
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct Desk {
+    /// Off when the conversation is with one session only, which gets
+    /// everything.
+    several: bool,
     focus: Named,
     previous: Option<Named>,
     roster: Vec<Named>,
@@ -568,6 +572,7 @@ impl Desk {
     #[must_use]
     pub fn new(focus: Named, voices: Vec<String>) -> Self {
         Self {
+            several: true,
             given: HashMap::from([(focus.id.clone(), None)]),
             known: vec![focus.clone()],
             focus,
@@ -586,6 +591,49 @@ impl Desk {
             learning: None,
             closing: false,
         }
+    }
+
+    #[must_use]
+    pub fn alone(focus: Named) -> Self {
+        Self { several: false, ..Self::new(focus, Vec::new()) }
+    }
+
+    #[must_use]
+    pub const fn several(&self) -> bool {
+        self.several
+    }
+
+    /// `to` continues `from`, with its voice, place and waiting answers.
+    pub fn supersede(&mut self, from: &str, to: &Named) {
+        let swap = |s: &mut Named| {
+            if s.id == from {
+                *s = to.clone();
+            }
+        };
+        swap(&mut self.focus);
+        self.previous.iter_mut().for_each(swap);
+        self.known.iter_mut().for_each(swap);
+        self.unannounced.iter_mut().for_each(swap);
+        self.waiting.iter_mut().for_each(|w| swap(&mut w.from));
+        if let Some((last, _)) = &mut self.last_sent {
+            swap(last);
+        }
+        match &mut self.question {
+            Some(Question::Which(names, _)) => names.iter_mut().for_each(swap),
+            Some(Question::Meant { from, .. }) => swap(from),
+            Some(Question::Sure { to, from, .. }) => {
+                swap(to);
+                from.iter_mut().for_each(swap);
+            }
+            Some(Question::Nobody { .. } | Question::Open { .. }) | None => {}
+        }
+        if let Some(voice) = self.given.remove(from) {
+            self.given.insert(to.id.clone(), voice);
+        }
+        if let Some(draft) = self.drafts.remove(from) {
+            self.drafts.insert(to.id.clone(), draft);
+        }
+        self.learned.values_mut().filter(|id| *id == from).for_each(|id| id.clone_from(&to.id));
     }
 
     #[must_use]
@@ -1165,6 +1213,9 @@ impl Desk {
 
     /// Decides who `text` is for.
     pub fn route(&mut self, text: &str) -> Route {
+        if !self.several {
+            return self.send(text.to_owned(), false);
+        }
         let mut spans = words(text);
         spans.retain(|(w, _)| !FILLERS.contains(&w.as_str()));
         let said = Said::new(text, &spans);
@@ -1727,5 +1778,23 @@ mod tests {
         let mut d = desk();
         assert!(says(&d.route("Ask backlog nine if it is done.")).starts_with("Which one"));
         assert_eq!(d.route("shipping"), sent("if it is done.", true));
+    }
+
+    #[test]
+    fn a_follow_up_takes_the_place_and_voice_of_the_session_before() {
+        let mut d = desk();
+        d.route("switch to garden");
+        let voice = d.voice("i", None);
+        d.route("switch to conductor");
+        d.said("i", "Watered.");
+        d.done("i");
+        let next = named("i2", "Garden 5");
+        d.supersede("i", &next);
+        assert_eq!(d.voice("i2", None), voice);
+        assert_eq!(d.announce().unwrap().0, next);
+        assert_eq!(d.route("go back"), Route::Moved);
+        assert_eq!(d.focus(), &next);
+        assert_eq!(d.take("i2").as_deref(), Some("Watered."));
+        assert!(d.knows("i2") && !d.knows("i"));
     }
 }

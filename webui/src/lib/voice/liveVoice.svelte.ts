@@ -919,9 +919,11 @@ export class LiveVoice {
 				this.show();
 				break;
 			case 'session':
-				this.endAwait();
-				this.deps.player.stop();
-				this.minGen = Math.max(this.minGen, this.lineGen + 1);
+				if (!msg.follows) {
+					this.endAwait();
+					this.deps.player.stop();
+					this.minGen = Math.max(this.minGen, this.lineGen + 1);
+				}
 				this.sessionId = msg.session_id;
 				this.deps.moved?.(msg.session_id, msg.name);
 				break;
