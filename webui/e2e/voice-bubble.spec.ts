@@ -295,7 +295,7 @@ for (const { name, use } of SIZES) {
 			await page.keyboard.press('Escape');
 			await expect(speech(page)).toHaveCount(0);
 			await expect(page).toHaveURL(new RegExp(at(1)));
-			await bubble(page).getByRole('button').focus();
+			await expect(bubble(page).getByRole('button')).toBeFocused();
 			await page.keyboard.press('ArrowLeft');
 			await page.waitForTimeout(400);
 			expect((await bubble(page).boundingBox())!.x).toBeLessThan(use.viewport.width / 2);
@@ -374,6 +374,118 @@ for (const [name, viewport, settings, hrefs] of LAYOUTS) {
 		}
 	});
 }
+
+test.describe('touch', () => {
+	test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+	test('a finger held on a bubble opens its menu, and lifting it leaves the menu open', async ({ page }) => {
+		const socks = await setup(page, {}, [WORK, call(4, 'Home', 1)]);
+		await goVoice(page, 1);
+		const asked: string[] = [];
+		socks[0].ws.onMessage((m) => {
+			if (typeof m === 'string') asked.push(JSON.parse(m).type);
+		});
+		const cdp = await page.context().newCDPSession(page);
+		for (const i of [4, 1]) {
+			const b = (await named(page, i).boundingBox())!;
+			const touchPoints = [{ x: b.x + b.width / 2, y: b.y + b.height / 2 }];
+			await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints });
+			await page.waitForTimeout(700);
+			const button = named(page, i).getByRole('button').first();
+			// Phones differ in when a click follows: here it comes late.
+			await button.evaluate((el) => {
+				const early = (e: Event) => e.isTrusted && e.stopImmediatePropagation();
+				window.addEventListener('click', early, { capture: true });
+				el.addEventListener('late', () => {
+					window.removeEventListener('click', early, { capture: true });
+					el.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }));
+				}, { once: true });
+			});
+			await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+			await page.waitForTimeout(400);
+			await button.evaluate((el) => el.dispatchEvent(new Event('late')));
+			await page.waitForTimeout(200);
+			await expect(speech(page).getByRole('button', { name: 'Open session' })).toBeVisible();
+			await expect(speech(page)).toHaveAttribute('aria-label', i === 4 ? 'Home' : 'Work');
+		}
+		expect(asked).not.toContain('focus');
+	});
+});
+
+test('a tap on a bubble answers who it is for; on a low screen the question stays off the composer', async ({ page }) => {
+	const five = [WORK, call(4, 'Home', 1), call(7, 'Nova', 2), call(10, 'Mango', 3), call(13, 'Falcon', 4)];
+	const socks = await setup(page, {}, five);
+	await page.setViewportSize({ width: 640, height: 360 });
+	await goVoice(page, 1);
+	const asked: { type: string; session_id?: string }[] = [];
+	socks[0].ws.onMessage((m) => {
+		if (typeof m === 'string') asked.push(JSON.parse(m));
+	});
+	const sessions = [1, 4, 7, 10].map((i) => SESSIONS[i].id);
+	const text = `Nova is the build green? ${'It was red when I last looked at it this morning. '.repeat(8)}`;
+	socks[0].ws.send(JSON.stringify({ type: 'ask', text, sessions }));
+	await expect(speech(page)).toContainText('Who is this for?');
+	await page.waitForTimeout(400);
+	if (SHOTS) await page.screenshot({ path: `${SHOTS}/low-ask.png` });
+	await apart(speech(page), page.locator('[data-journey="composer"]'));
+	await named(page, 7).getByRole('button').click();
+	await expect.poll(() => asked.filter((m) => m.type !== 'ping').at(-1)).toEqual({ type: 'answer', session_id: SESSIONS[7].id });
+	await expect(speech(page)).toHaveCount(0);
+});
+
+test('each bubble shows the account its session runs on', async ({ page }) => {
+	const runs = [
+		[1, 'office', '💼'],
+		[4, 'family', '🏠']
+	] as const;
+	const list = SESSIONS as { account_name?: string | null }[];
+	const before = runs.map(([i]) => list[i].account_name);
+	for (const [i, account] of runs) list[i].account_name = account;
+	try {
+		await setup(page, {}, [WORK, call(4, 'Home', 1), call(7, 'Nova', 2)]);
+		await page.route('**/api/v1/accounts', (route) =>
+			route.fulfill({
+				json: runs.map(([, name, emoji]) => ({ id: name, name, emoji, user_id: 'u1', user_name: 'me', providers: [], env_names: [] }))
+			})
+		);
+		await page.setViewportSize({ width: 390, height: 844 });
+		await page.goto(at(1));
+		for (const [i, , emoji] of runs) await expect(named(page, i).locator('.account')).toContainText(emoji);
+		await expect(named(page, 7).locator('.account')).toHaveCount(0);
+		await page.waitForTimeout(600);
+		if (SHOTS) await page.screenshot({ path: `${SHOTS}/accounts.png` });
+	} finally {
+		for (const [n, [i]] of runs.entries()) list[i].account_name = before[n];
+	}
+});
+
+test('a renewed session keeps its bubble where it was, also after a reload', async ({ page }) => {
+	const socks = await setup(page, {}, [WORK, call(4, 'Home', 1)]);
+	let stored = { voice: { sessions: [WORK, call(4, 'Home', 1)] } };
+	await page.route('**/api/v1/settings', (route) => {
+		const sent = route.request().postDataJSON();
+		if (sent) stored = sent.data ?? sent;
+		return route.fulfill({ json: { data: stored } });
+	});
+	await page.setViewportSize({ width: 1280, height: 844 });
+	await goVoice(page, 1);
+	await bubble(page).getByRole('button').focus();
+	await page.keyboard.press('ArrowLeft');
+	await page.waitForTimeout(500);
+	const before = (await named(page, 1).boundingBox())!;
+	const { ws } = socks[0];
+	ws.send(JSON.stringify({ type: 'superseded', from: WORK.id, to: SESSIONS[10].id }));
+	ws.send(JSON.stringify({ type: 'session', session_id: SESSIONS[10].id, name: 'Work 2', follows: true }));
+	await expect(named(page, 10)).toHaveClass(/current/);
+	await page.waitForTimeout(500);
+	expect(await named(page, 10).boundingBox()).toEqual(before);
+	await page.waitForTimeout(1500);
+	await page.reload();
+	await expect(named(page, 10)).toBeVisible();
+	await page.waitForTimeout(800);
+	const after = (await named(page, 10).boundingBox())!;
+	expect(after.x).toBe(before.x);
+	expect(Math.abs(after.y - before.y)).toBeLessThan(20);
+});
 
 test('five bubbles have room on a phone on its side', async ({ page }) => {
 	const five = [WORK, call(4, 'Home', 1), call(7, 'Nova', 2), call(10, 'Mango', 3), call(13, 'Falcon', 4)];

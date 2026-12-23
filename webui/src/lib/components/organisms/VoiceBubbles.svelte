@@ -68,7 +68,10 @@
 		for (const c of now) {
 			if (places[c.id]) continue;
 			const old = before.find((b) => b.name === c.name && !now.some((n) => n.id === b.id));
-			if (old && places[old.id]) places[c.id] = places[old.id];
+			if (old && places[old.id]) {
+				places[c.id] = places[old.id];
+				keep();
+			}
 		}
 		before = [...now];
 	});
@@ -79,6 +82,7 @@
 
 	function press(e: PointerEvent, id: string) {
 		if (e.button) return;
+		dragged = false;
 		const el = e.currentTarget as HTMLElement;
 		const r = el.getBoundingClientRect();
 		el.setPointerCapture(e.pointerId);
@@ -107,17 +111,21 @@
 			drag = null;
 			put(id, place);
 			dragged = true;
-			setTimeout(() => (dragged = false));
-		} else if (was?.held) {
-			dragged = true;
-			setTimeout(() => (dragged = false));
-		}
+		} else if (was?.held) dragged = true;
 	}
-	/** The click that ends a drag or a long press is none. */
+	/** The click that ends a drag or a long press is none. On a touch screen it
+	 *  comes a while after the finger is lifted, or not at all. */
 	let dragged = false;
 	function click(e: MouseEvent, c: VoiceCall) {
-		if (dragged) return;
+		const ends = dragged && e.detail > 0;
+		dragged = false;
+		if (ends) return;
 		byKey = !e.detail;
+		if (talk.speech?.kind === 'ask') {
+			const asked = talk.speech.sessions.includes(c.id);
+			talk.close();
+			if (asked) return voice.answer(c.id);
+		}
 		if (c.id === current) menu = menu === c.id ? null : c.id;
 		else {
 			menu = null;
@@ -153,14 +161,17 @@
 		const right = p.x + s / 2 > width / 2;
 		const y = Math.max(0, Math.min(height - speechHeight, p.y + s / 2 - Math.min(speechHeight / 2, SMALL_PX / 2 + 8)));
 		const room = (right ? p.x : width - p.x - s) - BESIDE_PX - 8;
-		return `max-width:${Math.max(120, Math.min(280, room))}px;top:${y}px;${right ? `right:${width - p.x + BESIDE_PX}px` : `left:${p.x + s + BESIDE_PX}px`};--from:${right ? '100%' : '0%'}`;
+		return `max-height:${height}px;max-width:${Math.max(120, Math.min(280, room))}px;top:${y}px;${right ? `right:${width - p.x + BESIDE_PX}px` : `left:${p.x + s + BESIDE_PX}px`};--from:${right ? '100%' : '0%'}`;
 	});
 
 	/** What a bubble shows goes first; the page behind it stays. */
 	function escape(e: KeyboardEvent) {
 		if (e.key !== 'Escape' || document.querySelector('dialog[open]')) return;
-		if (menu) menu = null;
-		else if (talk.speech?.kind === 'hold' || talk.speech?.kind === 'ask') cancel();
+		if (menu) {
+			const back = box.querySelector<HTMLElement>(`[data-session="${menu}"] button`);
+			menu = null;
+			back?.focus();
+		} else if (talk.speech?.kind === 'hold' || talk.speech?.kind === 'ask') cancel();
 		else return;
 		e.preventDefault();
 		e.stopImmediatePropagation();
@@ -402,6 +413,8 @@
 	.speech {
 		position: absolute;
 		z-index: 2;
+		display: flex;
+		flex-direction: column;
 		width: max-content;
 		overflow: hidden;
 		border: 1.5px solid var(--call);

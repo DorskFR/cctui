@@ -1,5 +1,6 @@
 <script lang="ts">
-	// What a voice bubble says, beside it: at most five lines, the newest in view.
+	// What a voice bubble says, beside it: at most five lines: the newest of what is
+	// read aloud, the first of what the user said.
 	import { Button } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
 	import type { VoiceCall } from '#lib/settings.svelte.ts';
@@ -28,7 +29,7 @@
 	$effect(() => {
 		void speech.text;
 		if (!text) return;
-		text.scrollTop = text.scrollHeight;
+		text.scrollTop = speech.kind === 'speaks' ? text.scrollHeight : 0;
 		long = text.scrollHeight > text.clientHeight + 4;
 	});
 
@@ -75,6 +76,8 @@
 		color: var(--call);
 	}
 	.text {
+		flex: 0 1 auto;
+		min-height: calc(1lh + var(--sp-2));
 		max-height: calc(5lh + var(--sp-2));
 		overflow-y: auto;
 		scrollbar-width: none;
@@ -83,6 +86,9 @@
 		overflow-wrap: anywhere;
 	}
 	.text.long {
+		mask: linear-gradient(to top, transparent, var(--text) 1.5lh);
+	}
+	.text.long[data-kind='speaks'] {
 		mask: linear-gradient(transparent, var(--text) 1.5lh);
 	}
 	.note {
