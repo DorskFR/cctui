@@ -275,10 +275,7 @@
 	{/key}
 	<!-- Outside the key and the outage screen above: both rebuild the app, and
 	     live voice goes on through them. -->
-	<LiveVoiceHost
-		signedIn={workspaceAvailable === true && auth.isAuthed}
-		dockRight={docks?.right ?? null}
-	/>
+	<LiveVoiceHost signedIn={workspaceAvailable === true && auth.isAuthed} />
 	<div class="toaster-host"><Toaster position={settings.toastPosition} /></div>
 </PersistQueryClientProvider>
 
@@ -288,7 +285,7 @@
 	   voice bubble while it shows. */
 	.toaster-host {
 		--toaster-offset: calc(
-			max(var(--bottom-chrome), var(--composer-clear, 0px), var(--voice-bubble-top, 0px)) - var(--safe-bottom)
+			max(var(--bottom-chrome), var(--composer-clear, 0px)) - var(--safe-bottom)
 		);
 	}
 	.app {
@@ -308,7 +305,7 @@
 		flex: 1;
 		/* clear the fixed header and bottom nav (+ safe areas) */
 		padding-top: calc(var(--header-h) + var(--safe-top) + var(--sp-3));
-		padding-bottom: calc(max(var(--bottom-chrome), var(--voice-bubble-top, 0px)) + var(--sp-4));
+		padding-bottom: calc(var(--bottom-chrome) + var(--sp-4));
 	}
 	/* Reserve the docked panels' edges (Sessions screen only). */
 	.content.dock-left {

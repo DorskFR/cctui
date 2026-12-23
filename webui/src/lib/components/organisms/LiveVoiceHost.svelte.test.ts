@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { notify } from '#lib/notify.svelte.ts';
+import { settings } from '#lib/settings.svelte.ts';
 import { liveSession } from '#lib/voice/liveSession.svelte.ts';
 import LiveVoiceHost from './LiveVoiceHost.svelte';
 
@@ -24,6 +24,8 @@ vi.mock('#lib/queries/index.ts', async () => {
 		config.bump = update;
 	});
 	return {
+		endpoints: { voiceVoices: async () => ({ voices: [] }) },
+		useAccounts: () => ({ data: [] }),
 		useVoiceConfig: () => ({
 			get data() {
 				read();
@@ -34,7 +36,8 @@ vi.mock('#lib/queries/index.ts', async () => {
 });
 
 let comp: ReturnType<typeof mount>;
-const bubble = () => document.querySelector('[data-journey="voice-bubble"]');
+const bubbles = () =>
+	[...document.querySelectorAll<HTMLElement>('[data-journey="voice-bubbles"] [data-session]')].map((b) => b.dataset.session);
 const answer = (data: typeof config.data) => {
 	config.data = data;
 	config.bump();
@@ -43,6 +46,13 @@ const answer = (data: typeof config.data) => {
 
 beforeEach(() => {
 	config.data = undefined;
+	settings.setVoice({
+		sessions: [
+			{ id: 'a', name: 'Work', color: 0 },
+			{ id: 'b', name: 'Home', color: 1 }
+		]
+	});
+	Object.defineProperty(HTMLElement.prototype, 'clientHeight', { configurable: true, get: () => 600 });
 	comp = mount(LiveVoiceHost, { target: document.body, props: { signedIn: true } });
 	flushSync();
 	liveSession.sessionId = 'a';
@@ -57,15 +67,24 @@ afterEach(() => {
 });
 
 describe('LiveVoiceHost', () => {
-	it('shows the bubble only while the session is not on screen, and closing it leaves voice on', () => {
-		expect(bubble()?.textContent).toContain('Alpha');
-		const close = notify.holdOpen('a');
+	it('shows a bubble for each session one talks with, on every page, with voice on or off', () => {
+		expect(bubbles()).toEqual([]);
+		answer({ stt: true, tts: true });
+		expect(bubbles()).toEqual(['a', 'b']);
+		liveSession.end();
 		flushSync();
-		expect(bubble()).toBeNull();
-		close();
+		expect(bubbles()).toEqual(['a', 'b']);
+		liveSession.leave('b');
 		flushSync();
-		expect(bubble()).not.toBeNull();
-		expect(liveSession.active).toBe(true);
+		expect(bubbles()).toEqual(['a']);
+	});
+
+	it('asks for a short name before a session is taken into voice', () => {
+		answer({ stt: true, tts: true });
+		liveSession.naming = { id: 'c', title: 'Gamma' };
+		flushSync();
+		expect(document.querySelector('#voice-name input')).not.toBeNull();
+		expect(liveSession.sessionId).toBe('a');
 	});
 
 	it('ends voice when the server says it has none, not while it has no answer', () => {
@@ -74,7 +93,6 @@ describe('LiveVoiceHost', () => {
 		expect(liveSession.active).toBe(true);
 		answer({ stt: true, tts: false });
 		expect(liveSession.active).toBe(false);
-		expect(bubble()).toBeNull();
 	});
 
 	it('puts the mute in the header of the sheet on top, and takes it away with voice or the sheet', async () => {

@@ -26,7 +26,7 @@
 	>
 		{#snippet trigger()}
 			<span class="face" style="margin-block:0">
-				<Icon name="book" size={12} />
+				<Icon name="book" size={12} style="margin:0" />
 				<span class="wide">{m.conversation_context_chip({ rules, memories })}</span><span class="narrow cnt"
 					>{rules + memories}</span
 				>

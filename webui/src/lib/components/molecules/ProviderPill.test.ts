@@ -82,6 +82,22 @@ describe('ProviderPill', () => {
 		expect(document.querySelector('svg.ring')).toBeNull();
 	});
 
+	it.each([
+		[0.01, 'tone-ok', 18.5],
+		[0.2, 'tone-ok', 27.5],
+		[0.75, 'tone-warn', 68.75],
+		[0.95, 'tone-danger', 83.75],
+		[1.4, 'tone-danger', 87.5]
+	])('fills the logo and the edge on a phone: %d, %s', (fill, tone, level) => {
+		const trigger = render({ adapter: 'claude-code', brief: true, ringOnly: true, context: { fill, text: 'x%' } });
+		expect(trigger.getAttribute('aria-label')).toBe('Session details, x%');
+		const style = document.querySelector('.glass .ink')?.getAttribute('style') ?? '';
+		expect(style).toContain('var(--c-amber)');
+		expect(document.querySelector('.edge')?.classList.contains(tone)).toBe(true);
+		expect(Number(/inset\(([\d.]+)%/.exec(style)?.[1])).toBeCloseTo(100 - level, 1);
+		expect(document.querySelector('svg.ring')).toBeNull();
+	});
+
 	it('keeps only the logo and context when brief', () => {
 		render({ brief: true });
 		expect(document.querySelector('.adapter')).not.toBeNull();

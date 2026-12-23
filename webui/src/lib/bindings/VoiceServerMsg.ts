@@ -4,7 +4,11 @@ import type { VoiceState } from "./VoiceState";
 /**
  * Server → browser.
  */
-export type VoiceServerMsg = { "type": "transcript", text: string, } | { "type": "state", state: VoiceState, } | { "type": "speak_start", line_id: string, text: string, } | { "type": "speak_end", line_id: string, } | { "type": "error", message: string, } | { "type": "delivered", utterances: number, 
+export type VoiceServerMsg = { "type": "transcript", text: string, } | { "type": "state", state: VoiceState, } | { "type": "speak_start", line_id: string, text: string, 
+/**
+ * Whose words these are, when there are several sessions.
+ */
+session_id?: string | null, } | { "type": "hold", text: string, session_id: string, ms: number, } | { "type": "ask", text: string, sessions: Array<string>, } | { "type": "waiting", sessions: Array<string>, } | { "type": "superseded", from: string, to: string, } | { "type": "speak_end", line_id: string, } | { "type": "error", message: string, } | { "type": "delivered", utterances: number, 
 /**
  * A message went to the session; `false` when nothing was understood.
  */

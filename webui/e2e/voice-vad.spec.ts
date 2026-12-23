@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import { stubDrawer, waitForDrawerOpen } from './drawer.fixture';
+import { stubDrawer, nameForVoice, waitForDrawerOpen } from './drawer.fixture';
 import { watch } from './tiles.fixture';
 
 test.use({
@@ -36,6 +36,7 @@ test('live voice initialises the VAD without an error toast', async ({ page }) =
 	const ortModule = page.waitForResponse((r) => r.url().endsWith('/vad/ort-wasm-simd-threaded.mjs'));
 	await page.getByRole('button', { name: 'Voice modes' }).click();
 	await page.getByRole('menuitemcheckbox', { name: 'Voice' }).click();
+	await nameForVoice(page, 'Work');
 
 	const mjs = await ortModule;
 	expect(mjs.status()).toBe(200);

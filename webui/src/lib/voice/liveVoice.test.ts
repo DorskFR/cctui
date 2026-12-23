@@ -1,3 +1,4 @@
+import type { TalkEvent } from './voiceTalk.svelte.ts';
 import { flushSync } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_VOICE, type VoiceSettings } from '#lib/settings.svelte.ts';
@@ -97,6 +98,11 @@ function barge(cb: VadCallbacks | null, sampleRate = 1000) {
 	hears(cb, BARGE_IN_MS + FRAME_MS, 0.2, 0.9, sampleRate);
 }
 
+const CALLS = [
+	{ id: 'a', name: 'Work', color: 0 },
+	{ id: 'b', name: 'Home', color: 1, voice: 'juno' }
+];
+
 function harness(
 	opts: {
 		vadFails?: boolean;
@@ -108,12 +114,14 @@ function harness(
 		sentSound?: boolean;
 		multi?: boolean;
 		moved?: (id: string, name: string) => void;
+		talk?: (event: TalkEvent) => void;
 	} = {}
 ) {
 	let socket: FakeSocket | null = null;
 	let cb: VadCallbacks | null = null;
 	const opened: { cb: VadCallbacks; opts: VadOptions }[] = [];
 	let idle: (idle: boolean) => void = () => {};
+	let line: (id: string) => void = () => {};
 	const vad = { start: vi.fn(), pause: vi.fn(), destroy: vi.fn() } satisfies VadHandle;
 	const player = {
 		playing: false,
@@ -125,6 +133,10 @@ function harness(
 		chunk: vi.fn(),
 		end: vi.fn(),
 		stop: vi.fn(),
+		onLine: vi.fn((fn: (id: string) => void) => {
+			line = fn;
+			return () => {};
+		}),
 		hold: vi.fn(),
 		onIdleChange: vi.fn((fn: (idle: boolean) => void) => {
 			idle = fn;
@@ -145,6 +157,7 @@ function harness(
 		playingElsewhere: opts.playingElsewhere,
 		tones,
 		moved: opts.moved,
+		talk: opts.talk,
 		wakeLock: async () => release,
 		prefs: () => ({
 			...DEFAULT_VOICE,
@@ -153,7 +166,7 @@ function harness(
 			language: opts.language ?? 'auto',
 			mode: opts.whisper ? 'whisper' : 'voice',
 			sentSound: opts.sentSound ?? true,
-			multi: opts.multi ?? false
+			sessions: opts.multi ? CALLS : []
 		}),
 		chunker: {
 			sampleRate: 1000,
@@ -182,7 +195,8 @@ function harness(
 		get cb() {
 			return cb as VadCallbacks | null;
 		},
-		idle: (v: boolean) => idle(v)
+		idle: (v: boolean) => idle(v),
+		line: (id: string) => line(id)
 	};
 }
 
@@ -2005,25 +2019,35 @@ describe('LiveVoice with several sessions', () => {
 		vi.useRealTimers();
 	});
 
-	it('takes the setting on at once, in the same conversation', async () => {
-		vi.useFakeTimers();
-		const h = harness();
+	it('tells the server whom the user can call, and again when that changes', async () => {
+		const h = harness({ multi: true });
 		await h.voice.start('a');
-		const first = h.socket;
-		first?.open();
-		await h.settle();
-		h.voice.setMulti(true);
-		vi.advanceTimersByTime(500);
-		expect(h.socket).not.toBe(first);
-		expect(h.socket?.url).toContain('session=a&multi=true');
 		h.socket?.open();
-		expect(h.socket?.asked('resume')[0]).toMatchObject({
-			conversation: first?.asked('resume')[0].conversation,
-			again: true
-		});
-		expect(h.voice.several).toBe(true);
+		await h.settle();
+		const roster = { type: 'roster', sessions: [{ id: 'a', name: 'Work' }, { id: 'b', name: 'Home', voice: 'juno' }] };
+		expect(h.socket?.asked('roster')).toEqual([roster]);
+		h.voice.syncSessions();
+		expect(h.socket?.asked('roster')).toEqual([roster, roster]);
 		h.voice.stop();
-		vi.useRealTimers();
+	});
+
+	it('shows each sentence beside the one who says it, when it sounds', async () => {
+		const talk = vi.fn();
+		const h = harness({ multi: true, talk });
+		await h.voice.start('a');
+		h.socket?.open();
+		await h.settle();
+		h.socket?.frame({ type: 'speak_start', line_id: '1-1', text: 'Done.', session_id: 'b' });
+		expect(talk).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'speaks' }));
+		h.line('1-1');
+		expect(talk).toHaveBeenLastCalledWith({ type: 'speaks', session: 'b', text: 'Done.' });
+		h.socket?.frame({ type: 'hold', session_id: 'b', text: 'is it done?', ms: 1000 });
+		expect(talk).toHaveBeenLastCalledWith({ type: 'hold', session: 'b', text: 'is it done?', ms: 1000 });
+		h.voice.cancelHold();
+		h.voice.answer('b');
+		expect(h.socket?.asked('cancel')).toEqual([{ type: 'cancel' }]);
+		expect(h.socket?.asked('answer')).toEqual([{ type: 'answer', session_id: 'b' }]);
+		h.voice.stop();
 	});
 
 	it('asks for a session picked by hand only when there may be several', async () => {

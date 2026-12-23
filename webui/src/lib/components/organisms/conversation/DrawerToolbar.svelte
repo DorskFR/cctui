@@ -154,7 +154,7 @@
 		>
 			{#snippet trigger()}
 				<span class="face" style="margin-block:0">
-					<Icon name="filter" size={12} />
+					<Icon name="filter" size={12} style="margin:0" />
 					<span class="wide"
 						>{offCount > 0
 							? m.conversation_filters_off_count({ count: offCount })
@@ -184,7 +184,10 @@
 		{/if}
 		{#each panels.buttons as p (p.attrs?.['data-plugin'] ?? p.attrs?.['data-journey'])}
 			<Toggle {...p.attrs} pressed={p.pressed} style={PANEL} aria-label={p.label} onclick={p.onselect}>
-				{#if p.icon}<Icon name={p.icon} size={12} />{/if}<span class="plbl">{p.label}</span>
+				<span class="face">
+					{#if p.icon}<Icon name={p.icon} size={12} style="margin:0" />{/if}
+					<span class="plbl">{p.label}</span>
+				</span>
 			</Toggle>
 		{/each}
 		{#if panels.menu.length}
@@ -198,7 +201,10 @@
 				data-journey="panels"
 			>
 				{#snippet trigger()}
-					<Icon name="layout-grid" size={12} /><span class="wide">{m.conversation_panels()}</span>
+					<span class="face">
+						<Icon name="layout-grid" size={12} style="margin:0" />
+						<span class="wide">{m.conversation_panels()}</span>
+					</span>
 				{/snippet}
 			</Menu>
 		{/if}
@@ -214,7 +220,7 @@
 			>
 				{#snippet trigger()}
 					<span class="face" style="margin-block:0">
-						<Icon name="pin" size={12} filled={pins.length > 0} />
+						<Icon name="pin" size={12} style="margin:0" filled={pins.length > 0} />
 						<span class="wide">{m.conversation_pins()}</span>{#if pins.length}<span class="cnt">{pins.length}</span>{/if}
 					</span>
 				{/snippet}

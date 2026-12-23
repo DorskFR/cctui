@@ -6,6 +6,7 @@ import type { VoiceServerMsg } from '@bindings/VoiceServerMsg';
 import { wsBase } from '#lib/config.ts';
 import { m } from '#lib/paraglide/messages.js';
 import type { VoiceSettings } from '#lib/settings.svelte.ts';
+import type { TalkEvent } from './voiceTalk.svelte.ts';
 import { CHUNKER_DEFAULTS, type ChunkerOptions, UtteranceChunker } from './chunker';
 import { EchoGuard } from './echoGuard';
 import { OwnSound } from './ownSound';
@@ -144,6 +145,8 @@ export interface LiveVoiceDeps {
 	 *  or dictates elsewhere: what the microphone hears is not for this. */
 	playingElsewhere?: () => boolean;
 	tones?: { unlock(): void; play(tone: VoiceTone, quiet?: boolean, pitch?: number): void; release(): void };
+	/** What the bubbles show. */
+	talk?: (event: TalkEvent) => void;
 	/** The user named another session: they speak with it from now on. */
 	moved?: (sessionId: string, name: string) => void;
 	chunker?: Partial<ChunkerOptions>;
@@ -184,6 +187,8 @@ export class LiveVoice {
 	private sessionId = '';
 	/** The user may name other sessions to speak with. */
 	private multi = $state(false);
+	/** Sentences on their way to the player, by line. */
+	private readonly lines = new Map<string, { session: string; text: string }>();
 	private opened = false;
 	private retry: Retry | null = null;
 	private attemptAt = 0;
@@ -275,7 +280,13 @@ export class LiveVoice {
 				if (this.socket) this.show();
 			}
 		});
+		deps.player.onLine?.((id) => {
+			const line = this.lines.get(id);
+			this.lines.delete(id);
+			if (line) deps.talk?.({ type: 'speaks', ...line });
+		});
 		deps.player.onIdleChange((idle) => {
+			if (idle) deps.talk?.({ type: 'silent' });
 			this.playing = !idle;
 			if (idle) {
 				this.quietAt = Date.now();
@@ -298,7 +309,8 @@ export class LiveVoice {
 	async start(sessionId: string) {
 		if (this.socket) return;
 		this.sessionId = sessionId;
-		this.multi = this.deps.prefs().multi;
+		this.multi = this.deps.prefs().sessions.length > 1;
+		this.lines.clear();
 		this.opened = false;
 		this.conversation = conversationId();
 		this.dealt = 0;
@@ -342,6 +354,7 @@ export class LiveVoice {
 			if (this.socket !== sock) return;
 			this.heardAt = Date.now();
 			this.sendMode();
+			this.sendRoster();
 			this.send({
 				type: 'resume',
 				conversation: this.conversation,
@@ -565,15 +578,33 @@ export class LiveVoice {
 		this.hearing = false;
 	}
 
-	/** Applies to the conversation in progress: the server learns it when it is
-	 *  connected to again, and what was said meanwhile is kept. */
-	setMulti(multi: boolean) {
-		if (multi === this.multi) return;
+	/** The sessions the user can call changed. With a second one the server
+	 *  is connected to again, and what was said meanwhile is kept. */
+	syncSessions() {
+		const multi = this.deps.prefs().sessions.length > 1;
+		if (multi === this.multi) return this.sendRoster();
 		this.multi = multi;
 		const sock = this.socket;
 		if (!sock || !this.opened || this.retry) return;
 		this.drop(sock);
 		this.lost();
+	}
+
+	private sendRoster() {
+		if (!this.multi) return;
+		const sessions = this.deps.prefs().sessions.map(({ id, name, voice }) => ({ id, name, voice }));
+		this.send({ type: 'roster', sessions });
+	}
+
+	/** Takes back the message that is about to go. */
+	cancelHold() {
+		this.send({ type: 'cancel' });
+		this.deps.talk?.({ type: 'silent' });
+	}
+
+	/** Says whom the unclear message was for. */
+	answer(sessionId: string) {
+		this.send({ type: 'answer', session_id: sessionId });
 	}
 
 	/** Speaks with this session from now on, when there may be several. The
@@ -890,6 +921,7 @@ export class LiveVoice {
 				break;
 			case 'transcript':
 				this.transcript = msg.text;
+				this.deps.talk?.({ type: 'said', session: this.sessionId, text: msg.text });
 				this.error = null;
 				if (!this.chunker.active) {
 					this.awaitingReply = true;
@@ -905,6 +937,7 @@ export class LiveVoice {
 				}
 				this.endAwait();
 				this.gate.reply();
+				this.lines.set(msg.line_id, { session: msg.session_id ?? this.sessionId, text: msg.text });
 				this.line = { id: msg.line_id, text: msg.text };
 				this.deps.player.begin(msg.line_id);
 				break;
@@ -920,6 +953,19 @@ export class LiveVoice {
 				this.delivered = msg.utterances;
 				if (msg.sent) this.heard = [];
 				this.dealtWith(msg.sent);
+				this.deps.talk?.({ type: 'settled' });
+				break;
+			case 'hold':
+				this.deps.talk?.({ type: 'hold', session: msg.session_id, text: msg.text, ms: msg.ms });
+				break;
+			case 'ask':
+				this.deps.talk?.({ type: 'ask', session: this.sessionId, text: msg.text, sessions: msg.sessions });
+				break;
+			case 'waiting':
+				this.deps.talk?.({ type: 'waiting', sessions: msg.sessions });
+				break;
+			case 'superseded':
+				this.deps.talk?.({ type: 'superseded', from: msg.from, to: msg.to });
 				break;
 			case 'resumed':
 				this.handedOver(msg.utterances);

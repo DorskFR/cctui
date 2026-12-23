@@ -458,6 +458,7 @@ export type * from './ViewedMarkInfo';
 export type * from './VoiceClientMsg';
 export type * from './VoiceConfigInfo';
 export type * from './VoiceServerMsg';
+export type * from './VoiceSession';
 export type * from './VoiceSpeakRequest';
 export type * from './VoiceState';
 export type * from './VoiceTranscript';

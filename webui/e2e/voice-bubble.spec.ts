@@ -1,6 +1,6 @@
 import { expect, test, type Locator, type Page, type WebSocketRoute } from '@playwright/test';
 import { readFileSync } from 'node:fs';
-import { SESSIONS, stubDrawer, waitForDrawerOpen } from './drawer.fixture';
+import { nameForVoice, SESSIONS, stubDrawer, waitForDrawerOpen } from './drawer.fixture';
 
 const SHOTS = process.env.VOICE_SHOTS_DIR;
 const REPLY = readFileSync(new URL('./fixtures/voice/reply.mp3', import.meta.url));
@@ -21,7 +21,10 @@ type Sock = { session: string; ws: WebSocketRoute; open: boolean; audio: number 
 type Heard = { active: boolean; status: string; muted: boolean; sessionId: string | null };
 type Spied = typeof globalThis & { mics: MediaStreamTrack[]; states: Heard[] };
 
-async function setup(page: Page, settings: Record<string, unknown> = {}) {
+const call = (i: number, name: string, color = 0) => ({ id: SESSIONS[i].id, name, color });
+const WORK = call(1, 'Work');
+
+async function setup(page: Page, settings: Record<string, unknown> = {}, sessions = [WORK]) {
 	await page.addInitScript(() => {
 		const g = globalThis as Spied;
 		g.mics = [];
@@ -49,7 +52,8 @@ async function setup(page: Page, settings: Record<string, unknown> = {}) {
 			}
 		})
 	);
-	await page.route('**/api/v1/settings', (route) => route.fulfill({ json: { data: settings } }));
+	const data = { ...settings, voice: { sessions, ...(settings.voice as object) } };
+	await page.route('**/api/v1/settings', (route) => route.fulfill({ json: { data } }));
 	await page.route('**/config.js', (route) =>
 		route.fulfill({
 			contentType: 'text/javascript',
@@ -76,7 +80,16 @@ async function setup(page: Page, settings: Record<string, unknown> = {}) {
 }
 
 const at = (i: number) => `/sessions/${SESSIONS[i].id}`;
-const bubble = (page: Page) => page.locator('[data-journey="voice-bubble"]');
+/** The one the user is talking to. */
+const bubble = (page: Page) => page.locator('[data-journey="voice-bubbles"] .current');
+const named = (page: Page, i: number) => page.locator(`[data-journey="voice-bubbles"] [data-session="${SESSIONS[i].id}"]`);
+const speech = (page: Page) => page.locator('[data-journey="voice-bubbles"] .speech');
+const says = (page: Page, status: string, timeout = 5000) =>
+	expect(bubble(page).getByRole('button')).toHaveAccessibleName(new RegExp(status), { timeout });
+async function menu(page: Page, item: string) {
+	await bubble(page).getByRole('button').click();
+	await speech(page).getByRole('button', { name: item }).click();
+}
 const bar = (page: Page) => page.locator('[data-journey="voice-live"]');
 const mics = (page: Page) =>
 	page.evaluate(() => (globalThis as Spied).mics.filter((t) => t.readyState === 'live').length);
@@ -128,7 +141,7 @@ for (const { name, use } of SIZES) {
 		test('voice goes on when its session is left, and the bubble leads back to it', async ({ page }) => {
 			const socks = await setup(page);
 			await goVoice(page, 1);
-			await expect(bubble(page)).toHaveCount(0);
+			await expect(bubble(page)).toBeVisible();
 
 			for (const [href, id] of [
 				['/sessions', 'list'],
@@ -137,9 +150,7 @@ for (const { name, use } of SIZES) {
 				['/accounts', 'accounts']
 			]) {
 				await visit(page, href);
-				await expect(bubble(page)).toBeVisible();
-				await expect(bubble(page)).toContainText(String(SESSIONS[1].name));
-				await expect(bubble(page)).toContainText('Listening');
+				await says(page, 'Work: .*Listening');
 				if (id === 'other-session') {
 					await waitForDrawerOpen(page);
 					await expect(bar(page)).toHaveCount(0);
@@ -149,89 +160,180 @@ for (const { name, use } of SIZES) {
 				const box = (await bubble(page).boundingBox())!;
 				expect(box.x).toBeGreaterThanOrEqual(0);
 				expect(box.x + box.width).toBeLessThanOrEqual(use.viewport.width);
-				for (const b of await bubble(page).getByRole('button').all()) {
-					expect((await b.boundingBox())!.height).toBeGreaterThanOrEqual(name === 'phone' ? 44 : 32);
-				}
 			}
 			expect(socks).toHaveLength(1);
 			expect(socks[0]).toMatchObject({ session: SESSIONS[1].id, open: true });
 			expect(await mics(page)).toBe(1);
 
-			await bubble(page).getByRole('button', { name: 'Mute microphone' }).click();
-			await expect(bubble(page)).toContainText('Muted');
+			await menu(page, 'Mute microphone');
+			await says(page, 'Muted');
 			await expect.poll(() => mics(page)).toBe(0);
 			await shot(page, 'muted');
-			await bubble(page).getByRole('button', { name: /^Back to/ }).click();
+			await bubble(page).getByRole('button').click();
+			await page.waitForTimeout(300);
+			for (const b of await speech(page).getByRole('button').all()) {
+				expect((await b.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+			}
+			await shot(page, 'menu');
+			await speech(page).getByRole('button', { name: 'Open session' }).click();
 			await waitForDrawerOpen(page);
 			await expect(bar(page)).toContainText('Muted');
-			await expect(bubble(page)).toHaveCount(0);
-			await page.getByRole('button', { name: 'Unmute microphone' }).click();
+			await menu(page, 'Unmute microphone');
 			await expect.poll(() => mics(page)).toBe(1);
 
 			await visit(page, '/sessions');
-			await bubble(page).getByRole('button', { name: 'Leave voice mode' }).click();
-			await expect(bubble(page)).toHaveCount(0);
+			await menu(page, 'End voice');
+			await expect(page.locator('[data-journey="voice-bubbles"]')).toHaveCount(0);
 			await expect.poll(() => mics(page)).toBe(0);
-			await expect.poll(() => socks[0].open).toBe(false);
+			// It stays a moment, for what was just said to be delivered.
+			await expect.poll(() => socks[0].open, { timeout: 25_000 }).toBe(false);
+		});
+
+		test('three sessions: a tap, a spoken switch, an unclear call', async ({ page }) => {
+			const socks = await setup(page, {}, [WORK, call(4, 'Home', 1), call(7, 'Nova', 2)]);
+			const asked: { type: string; session_id?: string; sessions?: { name: string }[] }[] = [];
+			await goVoice(page, 1);
+			const { ws } = socks[0];
+			ws.onMessage((m) => {
+				if (typeof m === 'string') asked.push(JSON.parse(m));
+			});
+			const tell = (msg: object) => ws.send(JSON.stringify(msg));
+			const say = async (text: string, session_id: string, line_id: string) => {
+				tell({ type: 'speak_start', line_id, text, session_id });
+				ws.send(REPLY);
+				tell({ type: 'speak_end', line_id });
+			};
+			expect(new URL(ws.url()).searchParams.get('multi')).toBe('true');
+			tell({ type: 'transcript', text: 'What is left before the release?' });
+			await expect(speech(page)).toContainText('What is left before the release?');
+			await shot(page, 'said');
+			await say(`Two things are left. ${'The review has one open comment about the page size. '.repeat(6)}`, WORK.id, '1-1');
+			// The fake microphone beeps, and a reply waits until nobody talks.
+			await expect(speech(page)).toContainText('Two things are left.', { timeout: 15_000 });
+			const box = (await speech(page).boundingBox())!;
+			expect(box.width).toBeLessThanOrEqual(280);
+			expect(box.height).toBeLessThanOrEqual(160);
+			await apart(speech(page), bubble(page));
+			await apart(speech(page), page.locator('[data-journey="composer"]'));
+			await shot(page, 'speaks');
+
+			tell({ type: 'waiting', sessions: [SESSIONS[4].id] });
+			await expect(named(page, 4).getByRole('button')).toHaveAccessibleName(/Home has a new answer/);
+			await shot(page, 'new');
+			await named(page, 4).getByRole('button').click();
+			await expect.poll(() => asked.filter((m) => m.type === 'focus')).toEqual([{ type: 'focus', session_id: SESSIONS[4].id }]);
+			tell({ type: 'waiting', sessions: [] });
+			tell({ type: 'session', session_id: SESSIONS[4].id, name: 'Home', follows: false });
+			await says(page, 'You are talking to Home');
+			await say('The backup is finished.', SESSIONS[4].id, '2-1');
+			await expect(speech(page)).toContainText('The backup is finished.', { timeout: 15_000 });
+			await shot(page, 'home');
+
+			tell({ type: 'session', session_id: WORK.id, name: 'Work', follows: false });
+			tell({ type: 'hold', session_id: WORK.id, text: 'is the check green?', ms: 1000 });
+			await expect(speech(page)).toContainText('To Work');
+			await shot(page, 'hold');
+			await speech(page).getByRole('button', { name: 'Cancel' }).click();
+			await expect.poll(() => asked).toContainEqual({ type: 'cancel' });
+			await expect(speech(page)).toHaveCount(0);
+
+			tell({ type: 'ask', text: 'Home what is left to do', sessions: [SESSIONS[4].id, WORK.id] });
+			await expect(speech(page)).toContainText('Who is this for?');
+			await shot(page, 'ask');
+			await speech(page).getByRole('button', { name: 'To Home' }).click();
+			await expect.poll(() => asked).toContainEqual({ type: 'answer', session_id: SESSIONS[4].id });
+			expect(socks).toHaveLength(1);
+			expect(await mics(page)).toBe(1);
+		});
+
+		test('a bubble stays where it is dragged, never over the composer or another one', async ({ page }) => {
+			await setup(page, {}, [WORK, call(4, 'Home', 1), call(7, 'Nova', 2)]);
+			await page.goto(at(1));
+			await expect(named(page, 7)).toBeVisible();
+			await page.waitForTimeout(800);
+			await shot(page, 'off');
+			const drag = async (i: number, x: number, y: number) => {
+				const b = (await named(page, i).boundingBox())!;
+				await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2);
+				await page.mouse.down();
+				await page.mouse.move(x, y, { steps: 8 });
+				if (i === 7) await shot(page, 'drag');
+				await page.mouse.up();
+				await page.waitForTimeout(500);
+			};
+			const composer = page.locator('[data-journey="composer"]');
+			// Its colour tells whose it is, also under the pointer.
+			await named(page, 7).getByRole('button').hover();
+			await page.waitForTimeout(300);
+			expect(
+				await named(page, 7).getByRole('button').evaluate((el) => getComputedStyle(el).backgroundColor)
+			).toBe('rgba(0, 0, 0, 0)');
+			const left = name === 'phone' ? 0 : (await page.locator('[data-journey="voice-bubbles"]').boundingBox())!.x;
+			await drag(7, use.viewport.width * 0.2, use.viewport.height - 10);
+			expect((await named(page, 7).boundingBox())!.x).toBeLessThan(left + 20);
+			await apart(named(page, 7), composer);
+			await drag(4, 5, use.viewport.height - 40);
+			await apart(named(page, 4), named(page, 7));
+			await apart(named(page, 4), composer);
+			await shot(page, 'dragged');
+			const before = await named(page, 4).boundingBox();
+			await page.reload();
+			await expect(named(page, 4)).toBeVisible();
+			await page.waitForTimeout(800);
+			expect(await named(page, 4).boundingBox()).toEqual(before);
+			await expect(bar(page)).toHaveCount(0);
+		});
+
+		test('by keyboard: the menu is entered and left, the page stays, arrows move a bubble', async ({ page }) => {
+			const socks = await setup(page, {}, [WORK, call(4, 'Home', 1)]);
+			await goVoice(page, 1);
+			await bubble(page).getByRole('button').focus();
+			await page.keyboard.press('Enter');
+			await expect(speech(page).getByRole('button', { name: 'Mute microphone' })).toBeFocused();
+			await page.keyboard.press('Tab');
+			await expect(speech(page).getByRole('button', { name: 'Open session' })).toBeFocused();
+			await page.keyboard.press('Escape');
+			await expect(speech(page)).toHaveCount(0);
+			await expect(page).toHaveURL(new RegExp(at(1)));
+			await expect(bubble(page).getByRole('button')).toBeFocused();
+			await page.keyboard.press('ArrowLeft');
+			await page.waitForTimeout(400);
+			expect((await bubble(page).boundingBox())!.x).toBeLessThan(use.viewport.width / 2);
+			const asked: string[] = [];
+			socks[0].ws.onMessage((m) => {
+				if (typeof m === 'string') asked.push(JSON.parse(m).type);
+			});
+			socks[0].ws.send(JSON.stringify({ type: 'hold', session_id: WORK.id, text: 'is it done?', ms: 1000 }));
+			await expect(speech(page)).toContainText('To Work');
+			await page.keyboard.press('Escape');
+			await expect.poll(() => asked).toContain('cancel');
+			await expect(page).toHaveURL(new RegExp(at(1)));
+		});
+
+		test('a session is given its short name once, and is then a tap away', async ({ page }) => {
+			const socks = await setup(page, {}, []);
+			const saved: { voice?: { sessions: { name: string }[] } }[] = [];
+			await page.route('**/api/v1/settings', (route) => {
+				if (route.request().method() === 'PUT') saved.push(route.request().postDataJSON().data);
+				return route.fulfill({ json: { data: saved.at(-1) ?? {} } });
+			});
+			await page.goto(at(1));
+			await expect(page.locator('[data-journey="composer"]')).toBeVisible();
+			await page.waitForTimeout(600);
+			await page.getByRole('button', { name: 'Voice modes' }).click();
+			await page.getByRole('menuitemcheckbox', { name: 'Voice' }).click();
+			const sheet = page.locator('dialog[open]');
+			await sheet.locator('#voice-name input').first().fill('Work');
+			await expect(sheet).toContainText('Sentences often begin with this word');
+			await page.waitForTimeout(400);
+			await shot(page, 'name');
+			expect(socks).toHaveLength(0);
+			await sheet.getByRole('button', { name: 'Start talking' }).click();
+			await expect(bar(page)).toContainText('Listening', { timeout: 30_000 });
+			await expect.poll(() => saved.at(-1)?.voice?.sessions.map((s) => s.name)).toEqual(['Work']);
 		});
 	});
 }
-
-test.describe('several sessions', () => {
-	test.use(SIZES[0].use);
-	test('voice moves with the session the user names, on one connection and one microphone', async ({ page }) => {
-		const socks = await setup(page, { voice: { multi: true } });
-		await goVoice(page, 1);
-		expect(new URL(socks[0].ws.url()).searchParams.get('multi')).toBe('true');
-		const { id, name } = SESSIONS[4];
-		socks[0].ws.send(JSON.stringify({ type: 'session', session_id: id, name }));
-		await expect(bubble(page)).toContainText(String(name));
-		await expect(bar(page)).toHaveCount(0);
-		if (SHOTS) await page.screenshot({ path: `${SHOTS}/several-moved.png` });
-		await bubble(page).getByRole('button', { name: /^Back to/ }).click();
-		await expect(page).toHaveURL(new RegExp(String(id)));
-		await expect(bar(page)).toContainText('Listening');
-		await expect(bubble(page)).toHaveCount(0);
-		if (SHOTS) await page.screenshot({ path: `${SHOTS}/several-there.png` });
-		expect(socks).toHaveLength(1);
-		expect(await mics(page)).toBe(1);
-	});
-
-	test('a tap in the bubble moves voice to the session on screen', async ({ page }) => {
-		const socks = await setup(page, { voice: { multi: true } });
-		const asked: string[] = [];
-		await goVoice(page, 1);
-		socks[0].ws.onMessage((m) => {
-			if (typeof m === 'string' && m.includes('"focus"')) asked.push(JSON.parse(m).session_id);
-		});
-		await visit(page, '/sessions');
-		const here = bubble(page).getByRole('button', { name: 'Talk with the session on screen' });
-		await expect(bubble(page)).toBeVisible();
-		await expect(here).toHaveCount(0);
-		await visit(page, at(4));
-		await waitForDrawerOpen(page);
-		await expect(here).toBeVisible();
-		expect((await here.boundingBox())!.height).toBeGreaterThanOrEqual(44);
-		await apart(bubble(page), page.locator('[data-journey="composer"]'));
-		if (SHOTS) await page.screenshot({ path: `${SHOTS}/several-tap.png` });
-		await here.click();
-		await expect.poll(() => asked).toEqual([SESSIONS[4].id]);
-		socks[0].ws.send(JSON.stringify({ type: 'session', session_id: SESSIONS[4].id, name: SESSIONS[4].name }));
-		await expect(bar(page)).toContainText('Listening');
-		await expect(bubble(page)).toHaveCount(0);
-	});
-
-	test('it is off until turned on in the settings', async ({ page }) => {
-		const socks = await setup(page);
-		await page.goto('/settings#voice');
-		const toggle = page.getByRole('switch', { name: 'Talk with several sessions (beta)' });
-		await toggle.scrollIntoViewIfNeeded();
-		await expect(toggle).not.toBeChecked();
-		if (SHOTS) await page.screenshot({ path: `${SHOTS}/several-setting.png` });
-		await goVoice(page, 1);
-		expect(new URL(socks[0].ws.url()).searchParams.has('multi')).toBe(false);
-	});
-});
 
 const docked = { enabled: true, side: 'right' };
 const LAYOUTS: [string, { width: number; height: number }, Record<string, unknown>, string[]][] = [
@@ -257,15 +359,9 @@ for (const [name, viewport, settings, hrefs] of LAYOUTS) {
 			await expect(toast).toBeVisible();
 			await page.waitForTimeout(400);
 			if (SHOTS) await page.screenshot({ path: `${SHOTS}/layout-${name}-${hrefs.indexOf(href)}.png`.replaceAll(' ', '-') });
-			await apart(bubble(page), toast);
-			const launcher = page.locator('.feedback button').first();
-			await expect(launcher).toBeAttached();
-			await apart(bubble(page), launcher);
 			for (const other of await page.locator('[data-journey="composer"], .nav.bar').all()) {
 				if (await other.isVisible()) await apart(bubble(page), other);
 			}
-			const box = (await bubble(page).boundingBox())!;
-			expect(box.y).toBeGreaterThan(0);
 			for (const b of await bubble(page).getByRole('button').all()) {
 				const c = (await b.boundingBox())!;
 				expect(
@@ -279,48 +375,130 @@ for (const [name, viewport, settings, hrefs] of LAYOUTS) {
 	});
 }
 
-test('in tiles the bubble keeps to the bottom right, over the last row of composers', async ({ page }) => {
-	test.setTimeout(90_000);
-	await setup(page);
-	await page.setViewportSize({ width: 1440, height: 900 });
-	await goVoice(page, 29);
-	await visit(page, '/sessions');
-	await page.getByRole('radio', { name: 'tiles' }).click();
-	const counts = new Set<number>();
-	for (const viewport of [
-		{ width: 1280, height: 844 },
-		{ width: 1440, height: 900 },
-		{ width: 1700, height: 900 },
-		{ width: 1920, height: 1080 },
-		{ width: 2560, height: 1440 }
-	]) {
-		await page.setViewportSize(viewport);
-		await page.waitForTimeout(500);
-		const tiles = page.locator('[data-journey="session-tiles"] .tile');
-		counts.add(await tiles.count());
-		if (SHOTS) await page.screenshot({ path: `${SHOTS}/tiles-${await tiles.count()}-${viewport.width}.png` });
-		const box = (await bubble(page).boundingBox())!;
-		const composers = await page
-			.locator('[data-journey="composer"]')
-			.evaluateAll((els) => els.map((e) => e.getBoundingClientRect().toJSON()));
-		const last = Math.max(...composers.map((c) => c.bottom));
-		const top = Math.min(...composers.filter((c) => c.bottom > last - 8).map((c) => c.top));
-		expect(top - (box.y + box.height)).toBeGreaterThanOrEqual(0);
-		expect(top - (box.y + box.height)).toBeLessThan(24);
-		expect(viewport.width - (box.x + box.width)).toBeLessThan(24);
-		// What scrolls (the messages) can be brought out from under it; the rest cannot.
-		const covered = await tiles.locator('button, textarea').evaluateAll(
-			(els, b) =>
-				els
-					.filter((e) => !e.closest('.conv'))
-					.map((e) => ({ name: e.getAttribute('aria-label') ?? e.textContent, r: e.getBoundingClientRect() }))
-					.filter(({ r }) => r.width && r.right > b.x && r.x < b.x + b.width && r.bottom > b.y && r.y < b.y + b.height)
-					.map(({ name }) => name),
-			box
+test.describe('touch', () => {
+	test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+	test('a finger held on a bubble opens its menu, and lifting it leaves the menu open', async ({ page }) => {
+		const socks = await setup(page, {}, [WORK, call(4, 'Home', 1)]);
+		await goVoice(page, 1);
+		const asked: string[] = [];
+		socks[0].ws.onMessage((m) => {
+			if (typeof m === 'string') asked.push(JSON.parse(m).type);
+		});
+		const cdp = await page.context().newCDPSession(page);
+		for (const i of [4, 1]) {
+			const b = (await named(page, i).boundingBox())!;
+			const touchPoints = [{ x: b.x + b.width / 2, y: b.y + b.height / 2 }];
+			await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints });
+			await page.waitForTimeout(700);
+			const button = named(page, i).getByRole('button').first();
+			// Phones differ in when a click follows: here it comes late.
+			await button.evaluate((el) => {
+				const early = (e: Event) => e.isTrusted && e.stopImmediatePropagation();
+				window.addEventListener('click', early, { capture: true });
+				el.addEventListener('late', () => {
+					window.removeEventListener('click', early, { capture: true });
+					el.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }));
+				}, { once: true });
+			});
+			await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+			await page.waitForTimeout(400);
+			await button.evaluate((el) => el.dispatchEvent(new Event('late')));
+			await page.waitForTimeout(200);
+			await expect(speech(page).getByRole('button', { name: 'Open session' })).toBeVisible();
+			await expect(speech(page)).toHaveAttribute('aria-label', i === 4 ? 'Home' : 'Work');
+		}
+		expect(asked).not.toContain('focus');
+	});
+});
+
+test('a tap on a bubble answers who it is for; on a low screen the question stays off the composer', async ({ page }) => {
+	const five = [WORK, call(4, 'Home', 1), call(7, 'Nova', 2), call(10, 'Mango', 3), call(13, 'Falcon', 4)];
+	const socks = await setup(page, {}, five);
+	await page.setViewportSize({ width: 640, height: 360 });
+	await goVoice(page, 1);
+	const asked: { type: string; session_id?: string }[] = [];
+	socks[0].ws.onMessage((m) => {
+		if (typeof m === 'string') asked.push(JSON.parse(m));
+	});
+	const sessions = [1, 4, 7, 10].map((i) => SESSIONS[i].id);
+	const text = `Nova is the build green? ${'It was red when I last looked at it this morning. '.repeat(8)}`;
+	socks[0].ws.send(JSON.stringify({ type: 'ask', text, sessions }));
+	await expect(speech(page)).toContainText('Who is this for?');
+	await page.waitForTimeout(400);
+	if (SHOTS) await page.screenshot({ path: `${SHOTS}/low-ask.png` });
+	await apart(speech(page), page.locator('[data-journey="composer"]'));
+	await named(page, 7).getByRole('button').click();
+	await expect.poll(() => asked.filter((m) => m.type !== 'ping').at(-1)).toEqual({ type: 'answer', session_id: SESSIONS[7].id });
+	await expect(speech(page)).toHaveCount(0);
+});
+
+test('each bubble shows the account its session runs on', async ({ page }) => {
+	const runs = [
+		[1, 'office', '💼'],
+		[4, 'family', '🏠']
+	] as const;
+	const list = SESSIONS as { account_name?: string | null }[];
+	const before = runs.map(([i]) => list[i].account_name);
+	for (const [i, account] of runs) list[i].account_name = account;
+	try {
+		await setup(page, {}, [WORK, call(4, 'Home', 1), call(7, 'Nova', 2)]);
+		await page.route('**/api/v1/accounts', (route) =>
+			route.fulfill({
+				json: runs.map(([, name, emoji]) => ({ id: name, name, emoji, user_id: 'u1', user_name: 'me', providers: [], env_names: [] }))
+			})
 		);
-		expect(covered).toEqual([]);
+		await page.setViewportSize({ width: 390, height: 844 });
+		await page.goto(at(1));
+		for (const [i, , emoji] of runs) await expect(named(page, i).locator('.account')).toContainText(emoji);
+		await expect(named(page, 7).locator('.account')).toHaveCount(0);
+		await page.waitForTimeout(600);
+		if (SHOTS) await page.screenshot({ path: `${SHOTS}/accounts.png` });
+	} finally {
+		for (const [n, [i]] of runs.entries()) list[i].account_name = before[n];
 	}
-	expect([...counts].sort((a, b) => a - b)).toEqual(expect.arrayContaining([2, 3, 4]));
+});
+
+test('a renewed session keeps its bubble where it was, also after a reload', async ({ page }) => {
+	const socks = await setup(page, {}, [WORK, call(4, 'Home', 1)]);
+	let stored = { voice: { sessions: [WORK, call(4, 'Home', 1)] } };
+	await page.route('**/api/v1/settings', (route) => {
+		const sent = route.request().postDataJSON();
+		if (sent) stored = sent.data ?? sent;
+		return route.fulfill({ json: { data: stored } });
+	});
+	await page.setViewportSize({ width: 1280, height: 844 });
+	await goVoice(page, 1);
+	await bubble(page).getByRole('button').focus();
+	await page.keyboard.press('ArrowLeft');
+	await page.waitForTimeout(500);
+	const before = (await named(page, 1).boundingBox())!;
+	const { ws } = socks[0];
+	ws.send(JSON.stringify({ type: 'superseded', from: WORK.id, to: SESSIONS[10].id }));
+	ws.send(JSON.stringify({ type: 'session', session_id: SESSIONS[10].id, name: 'Work 2', follows: true }));
+	await expect(named(page, 10)).toHaveClass(/current/);
+	await page.waitForTimeout(500);
+	expect(await named(page, 10).boundingBox()).toEqual(before);
+	await page.waitForTimeout(1500);
+	await page.reload();
+	await expect(named(page, 10)).toBeVisible();
+	await page.waitForTimeout(800);
+	const after = (await named(page, 10).boundingBox())!;
+	expect(after.x).toBe(before.x);
+	expect(Math.abs(after.y - before.y)).toBeLessThan(20);
+});
+
+test('five bubbles have room on a phone on its side', async ({ page }) => {
+	const five = [WORK, call(4, 'Home', 1), call(7, 'Nova', 2), call(10, 'Mango', 3), call(13, 'Falcon', 4)];
+	await setup(page, {}, five);
+	for (const viewport of [{ width: 844, height: 390 }, { width: 640, height: 360 }]) {
+		await page.setViewportSize(viewport);
+		await page.goto('/sessions');
+		await expect(named(page, 13)).toBeVisible();
+		await page.waitForTimeout(700);
+		if (SHOTS) await page.screenshot({ path: `${SHOTS}/side-${viewport.width}.png` });
+		const all = [1, 4, 7, 10, 13].map((i) => named(page, i));
+		for (const [n, a] of all.entries()) for (const b of all.slice(n + 1)) await apart(a, b);
+	}
 });
 
 test('nothing in the conversation but its own controls ends voice', async ({ page }) => {
@@ -338,30 +516,27 @@ test('nothing in the conversation but its own controls ends voice', async ({ pag
 	await page.keyboard.press('Escape');
 	await page.mouse.click(60, 500);
 	await expect(page.locator('[data-journey="composer"]')).toHaveCount(0);
-	await expect(bubble(page)).toContainText('Listening');
+	await says(page, 'Listening');
 	expect(socks).toHaveLength(1);
 	expect(socks[0].open).toBe(true);
 });
 
-test('starting voice in a second session moves it there: one socket, one microphone', async ({ page }) => {
+test('voice in a session that has no name yet goes there: one microphone', async ({ page }) => {
 	test.setTimeout(60_000);
 	const socks = await setup(page);
 	await page.setViewportSize({ width: 1280, height: 844 });
 	await goVoice(page, 1);
 	await visit(page, at(4));
 	await waitForDrawerOpen(page);
-	await startVoice(page);
-	await expect(bubble(page)).toHaveCount(0);
+	await page.getByRole('button', { name: 'Voice modes' }).click();
+	await page.getByRole('menuitemcheckbox', { name: 'Voice' }).click();
+	await nameForVoice(page, 'Home');
+	await says(page, 'You are talking to Home', 30_000);
 	await expect.poll(() => mics(page)).toBe(1);
 	// The first one stays a moment, for what was just said there to be delivered.
 	await expect
 		.poll(() => socks.filter((s) => s.open).map((s) => s.session), { timeout: 25_000 })
 		.toEqual([SESSIONS[4].id]);
-	const states = await page.evaluate(() => (globalThis as Spied).states);
-	expect(states.slice(states.findIndex((s) => s.active)).every((s) => s.active)).toBe(true);
-	expect(states.at(-1)).toMatchObject({ active: true, status: 'listening', sessionId: SESSIONS[4].id });
-	await visit(page, at(1));
-	await expect(bubble(page)).toContainText(String(SESSIONS[4].name));
 });
 
 test('a reply keeps playing in the bubble, and a lost connection comes back', async ({ page }) => {
@@ -375,16 +550,16 @@ test('a reply keeps playing in the bubble, and a lost connection comes back', as
 	socks[0].ws.send(REPLY);
 	tell({ type: 'speak_end', line_id: '1-1' });
 	tell({ type: 'state', state: 'listening' });
-	await expect(bubble(page)).toContainText('Speaking');
+	await says(page, 'Speaking', 15_000);
 	if (SHOTS) await page.screenshot({ path: `${SHOTS}/phone-speaking.png` });
 	await visit(page, '/accounts');
-	await expect(bubble(page)).toContainText('Speaking');
-	await expect(bubble(page)).toContainText('Listening', { timeout: 15_000 });
+	await says(page, 'Speaking');
+	await says(page, 'Listening', 15_000);
 
 	await socks[0].ws.close();
-	await expect(bubble(page)).toContainText('Reconnecting');
+	await says(page, 'Reconnecting');
 	if (SHOTS) await page.screenshot({ path: `${SHOTS}/phone-reconnecting.png` });
-	await expect(bubble(page)).toContainText('Listening');
+	await says(page, 'Listening');
 	expect(socks.map((s) => s.session)).toEqual([SESSIONS[1].id, SESSIONS[1].id]);
 	expect(await mics(page)).toBe(1);
 	const states = await page.evaluate(() => (globalThis as Spied).states);
@@ -402,17 +577,17 @@ test('dictating in another session is not heard by the live one', async ({ page 
 	await page.getByRole('button', { name: 'Voice modes' }).click();
 	await page.getByRole('menuitemcheckbox', { name: 'Mic' }).click();
 	await expect(page.locator('[data-journey="voice-recording"]')).toBeVisible();
-	await expect(bubble(page)).toContainText('Paused');
+	await says(page, 'Paused');
 	const before = socks[0].audio;
 	// The fake microphone beeps every second, loud enough for the detector.
 	await page.waitForTimeout(4000);
 	expect(socks[0].audio).toBe(before);
 	await page.locator('[data-journey="voice-controls"] > button').first().click();
 	await expect(page.locator('[data-journey="composer"] textarea')).toHaveValue(/dictated words/);
-	await expect(bubble(page)).toContainText('Listening');
+	await says(page, 'Listening');
 });
 
-test('the bubble leaves a save bar, and the end of a page, in reach', async ({ page }) => {
+test('a bubble over a button of the page can be moved out of its way', async ({ page }) => {
 	await setup(page);
 	await page.setViewportSize({ width: 1280, height: 800 });
 	await goVoice(page, 1);
@@ -422,38 +597,7 @@ test('the bubble leaves a save bar, and the end of a page, in reach', async ({ p
 	const save = page.locator('[data-journey="save-bar"]');
 	await expect(save).toBeVisible();
 	await page.waitForTimeout(400);
-	if (SHOTS) await page.screenshot({ path: `${SHOTS}/save-bar.png` });
 	await apart(bubble(page), save);
-
-	await page.setViewportSize({ width: 390, height: 844 });
-	await page.goto(at(1));
-	await startVoice(page);
-	await visit(page, '/settings');
-	await expect(bubble(page)).toBeVisible();
-	await page.waitForTimeout(400);
-	await page.evaluate(() => scrollTo(0, document.documentElement.scrollHeight));
-	await page.waitForTimeout(300);
-	if (SHOTS) await page.screenshot({ path: `${SHOTS}/page-end.png` });
-	const end = await page
-		.locator('main button:visible, main select:visible, main input:visible')
-		.evaluateAll((els) => Math.max(...els.map((e) => e.getBoundingClientRect().bottom)));
-	expect(end).toBeLessThanOrEqual((await bubble(page).boundingBox())!.y);
-});
-
-test('a double tap on the bubble presses nothing beneath it', async ({ page }) => {
-	await setup(page);
-	await page.setViewportSize({ width: 390, height: 844 });
-	for (const name of ['Leave voice mode', /^Back to/]) {
-		await goVoice(page, 1);
-		await visit(page, '/sessions');
-		const b = (await bubble(page).getByRole('button', { name }).boundingBox())!;
-		const [x, y] = [b.x + b.width / 2, b.y + b.height / 2];
-		await page.mouse.click(x, y);
-		await page.waitForTimeout(60);
-		await page.mouse.click(x, y);
-		await page.waitForTimeout(800);
-		expect(new URL(page.url()).pathname).toBe(typeof name === 'string' ? '/sessions' : at(1));
-	}
 });
 
 test('the bubble follows a rename, and voice ends with its session', async ({ page }) => {
@@ -473,11 +617,11 @@ test('the bubble follows a rename, and voice ends with its session', async ({ pa
 	row.name = 'a better name';
 	await visit(page, '/sessions');
 	await refetch();
-	await expect(bubble(page)).toContainText('a better name', { timeout: 70_000 });
+	await says(page, 'a better name', 70_000);
 	gone = true;
 	await visit(page, '/settings');
 	await visit(page, '/sessions');
-	await expect(bubble(page)).toHaveCount(0, { timeout: 70_000 });
+	await expect(page.locator('[data-journey="voice-bubbles"]')).toHaveCount(0, { timeout: 70_000 });
 	await expect(page.locator('.toaster-host .toast')).toContainText('a better name');
 	await expect.poll(() => mics(page)).toBe(0);
 	expect(socks).toHaveLength(1);
@@ -538,7 +682,7 @@ for (const [name, viewport] of [
 		await close.click();
 		await expect(sheet).toHaveCount(0);
 		await expect(page.locator('[data-journey="voice-modal-mute"]')).toHaveCount(0);
-		await bubble(page).getByRole('button', { name: 'Leave voice mode' }).click();
+		await menu(page, 'End voice');
 		await page.getByRole('button', { name: 'New session' }).first().click();
 		await expect(sheet).toBeVisible();
 		await expect(page.locator('[data-journey="voice-modal-mute"]')).toHaveCount(0);
@@ -616,17 +760,17 @@ test('a connection that goes silent without closing is replaced, muted or not', 
 	await page.waitForTimeout(6000);
 	expect(socks).toHaveLength(1);
 	network = false;
-	await expect(bubble(page)).toContainText('Reconnecting', { timeout: 13_000 });
+	await says(page, 'Reconnecting', 13_000);
 	network = true;
-	await expect(bubble(page)).toContainText('Listening', { timeout: 15_000 });
-	await bubble(page).getByRole('button', { name: 'Mute microphone' }).click();
+	await says(page, 'Listening', 15_000);
+	await menu(page, 'Mute microphone');
 	const before = socks.length;
 	network = false;
 	await page.waitForTimeout(500);
 	await page.evaluate(() => dispatchEvent(new Event('online')));
-	await expect(bubble(page)).toContainText('Reconnecting', { timeout: 5000 });
+	await says(page, 'Reconnecting', 5000);
 	network = true;
-	await expect(bubble(page)).toContainText('Muted', { timeout: 15_000 });
+	await says(page, 'Muted', 15_000);
 	expect(socks.length).toBeGreaterThan(before);
 	expect(await mics(page)).toBe(0);
 });

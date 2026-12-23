@@ -180,6 +180,9 @@ const EXPORTED_TARGETS: &[&str] = &[
     "otel=info",
 ];
 
+/// Holds what the user said aloud: for the log only, where it is turned on.
+const NEVER_EXPORTED: &str = "cctui_voice_route=off";
+
 /// The log filter, widened so request, WS-frame and daemon spans are exported
 /// whatever the log targets are.
 fn otel_filter(default_filter: &str) -> EnvFilter {
@@ -187,7 +190,7 @@ fn otel_filter(default_filter: &str) -> EnvFilter {
 }
 
 fn widen(filter: EnvFilter) -> EnvFilter {
-    EXPORTED_TARGETS.iter().fold(filter, |filter, directive| {
+    EXPORTED_TARGETS.iter().chain([&NEVER_EXPORTED]).fold(filter, |filter, directive| {
         filter.add_directive(directive.parse().expect("static directive parses"))
     })
 }

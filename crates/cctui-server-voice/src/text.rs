@@ -127,6 +127,12 @@ fn is_abbreviation(text: &str, dot: usize) -> bool {
     ABBREVIATIONS.iter().any(|a| word.eq_ignore_ascii_case(a))
 }
 
+/// The "1." a list entry starts with.
+fn is_list_number(text: &str, dot: usize) -> bool {
+    let line = text[..dot].rsplit('\n').next().unwrap_or("").trim_start();
+    (1..=3).contains(&line.len()) && line.chars().all(|c| c.is_ascii_digit())
+}
+
 /// Byte offset just past the first sentence end in `text`, if one is complete:
 /// terminal punctuation (plus closing quotes or emphasis) followed by
 /// whitespace, or a newline.
@@ -136,7 +142,9 @@ fn sentence_end(text: &str) -> Option<usize> {
         if c == '\n' {
             return Some(i + 1);
         }
-        if !matches!(c, '.' | '!' | '?' | '…') || (c == '.' && is_abbreviation(text, i)) {
+        if !matches!(c, '.' | '!' | '?' | '…')
+            || (c == '.' && (is_abbreviation(text, i) || is_list_number(text, i)))
+        {
             continue;
         }
         let mut end = i + c.len_utf8();
@@ -463,6 +471,19 @@ mod tests {
         assert_eq!(link_across("a [note, and more", 9), Some(2));
         assert_eq!(link_across("a [note, and\nmore", 9), None);
         assert_eq!(link_across("a [x] b, c", 8), None);
+    }
+
+    #[test]
+    fn the_number_of_a_streamed_list_entry_is_not_spoken() {
+        let mut buffer = SentenceBuffer::default();
+        let mut said = Vec::new();
+        for piece in ["- Sugar, from the jar.\n", "1. ", "Milk, if there is any. ", "2. Tea.\n"] {
+            buffer.push(piece);
+            said.extend(buffer.drain());
+        }
+        said.extend(buffer.flush());
+        assert_eq!(said.join(" "), "Sugar, from the jar. Milk, if there is any. Tea.");
+        assert_eq!(split_sentences("In 1999. Then more."), ["In 1999.", "Then more."]);
     }
 
     #[test]

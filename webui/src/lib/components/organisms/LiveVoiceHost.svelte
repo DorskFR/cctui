@@ -1,26 +1,19 @@
 <script lang="ts">
 	// Runs the app's live voice: what it needs from settings and the server, what
-	// it tells a native shell, and the bubble while its session is off screen.
+	// it tells a native shell, and the bubbles of the sessions one talks with.
 	import { untrack } from 'svelte';
 	import { auth } from '#lib/auth.svelte.ts';
 	import { locale } from '#lib/locale.svelte.ts';
-	import { notify } from '#lib/notify.svelte.ts';
 	import { useVoiceConfig } from '#lib/queries/index.ts';
 	import { settings } from '#lib/settings.svelte.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { voiceCaps } from '#lib/voice/capabilities.ts';
 	import { LIVE_COMMAND_EVENT, liveSession } from '#lib/voice/liveSession.svelte.ts';
-	import LiveVoiceBubble from './LiveVoiceBubble.svelte';
-	import LiveVoiceModalMute from './LiveVoiceModalMute.svelte';
+		import LiveVoiceModalMute from './LiveVoiceModalMute.svelte';
+	import VoiceBubbles from './VoiceBubbles.svelte';
+	import VoiceNameSheet from './VoiceNameSheet.svelte';
 
-	let {
-		signedIn,
-		dockRight = null
-	}: {
-		signedIn: boolean;
-		/** Width of the panel docked on the right edge, if any. */
-		dockRight?: string | null;
-	} = $props();
+	let { signedIn }: { signedIn: boolean } = $props();
 
 	const voice = liveSession.voice;
 	const config = useVoiceConfig(() => signedIn);
@@ -44,8 +37,9 @@
 		if (mode !== 'mic') voice.setWhisper(mode === 'whisper');
 	});
 	$effect(() => {
-		const { multi } = settings.voice;
-		untrack(() => voice.active && voice.setMulti(multi));
+		// Reads every field: a new name or voice counts.
+		void JSON.stringify(settings.voice.sessions);
+		untrack(() => voice.active && voice.syncSessions());
 	});
 	$effect(() => auth.onSignOut(() => liveSession.end()));
 
@@ -69,14 +63,7 @@
 		};
 	});
 
-	const away = $derived(
-		liveSession.active && !!liveSession.sessionId && !notify.openSessionIds.has(liveSession.sessionId)
-	);
-	/** The one session on screen, to speak with instead. */
-	const here = $derived.by(() => {
-		const [id, more] = [...notify.openSessionIds];
-		return liveSession.voice.several && id && !more ? id : null;
-	});
+	const live = $derived(!!config.data && voiceCaps(config.data).live);
 </script>
 
 {#if liveSession.active}
@@ -84,8 +71,13 @@
 		<LiveVoiceModalMute {voice} />
 	{/key}
 {/if}
-{#if away}
+{#if live && liveSession.naming}
 	{#key locale.current}
-		<LiveVoiceBubble session={liveSession} {here} {dockRight} />
+		<VoiceNameSheet session={liveSession} id={liveSession.naming.id} title={liveSession.naming.title} />
+	{/key}
+{/if}
+{#if live && settings.voice.sessions.length}
+	{#key locale.current}
+		<VoiceBubbles session={liveSession} />
 	{/key}
 {/if}
