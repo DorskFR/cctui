@@ -92,6 +92,8 @@ for (const [name, size] of [
 			app.push({ type: 'permission_request', session_id: at(1), request_id: 'r1', tool_name: 'Bash', description: 'Bash', input_preview: '{}' });
 			await expect(bell(page)).toContainText('1');
 			await bell(page).click();
+			await expect(page.getByText('Weekly limit reset')).toBeVisible();
+			await page.waitForTimeout(SETTLED);
 			await page.getByText('Permission · shop').click();
 			await expect(page).toHaveURL(new RegExp(`session=${at(1)}`));
 		});
@@ -138,6 +140,8 @@ for (const [name, size] of [
 			await bell(page).click();
 			await expect(page.getByText('git push')).toBeVisible();
 			await expect(page.getByRole('button', { name: 'Allow', exact: true })).toHaveCount(1);
+			await expect(page.getByText('Weekly limit reset')).toBeVisible();
+			await page.waitForTimeout(SETTLED);
 			// Text that turns out longer than expected: the press itself is refused.
 			await page.locator('[data-tsu="NotificationItem"] p').last().evaluate((el) => (el.style.cssText = 'display:block;height:1em;overflow:hidden;width:4em'));
 			await page.getByRole('button', { name: 'Allow', exact: true }).click();
