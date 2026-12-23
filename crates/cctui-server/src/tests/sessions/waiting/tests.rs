@@ -365,3 +365,29 @@ async fn a_server_that_does_not_know_the_table_is_followed() {
     sweep(&state).await;
     assert!(waiting(&state, me).await.is_empty(), "a late relay does not bring it back");
 }
+
+#[tokio::test]
+async fn a_hook_permission_closes_once_the_hook_has_given_up() {
+    let Some(pool) = test_pool("a_hook_permission_closes_once_the_hook_has_given_up").await else {
+        return;
+    };
+    let state = AppState::for_test(pool.clone());
+    let me = user(&pool).await;
+    let (claude, codex) = (session(&pool, me).await, session(&pool, me).await);
+    set(&pool, &claude, "adapter_id = 'claude-code', tempo = 'active'").await;
+    set(&pool, &codex, "adapter_id = 'codex', tempo = 'active'").await;
+    let hooks = [format!("{claude}-101"), format!("{claude}-102")];
+    for hook in &hooks {
+        raise(&state, permission(&claude, hook)).await;
+    }
+    raise(&state, permission(&codex, "call-1")).await;
+    age(&pool, &claude, "4 minutes").await;
+    age(&pool, &codex, "9 hours").await;
+    sweep(&state).await;
+    assert_eq!(held(&state, &claude).await, hooks, "both hooks still wait for an answer");
+
+    age(&pool, &claude, "7 minutes").await;
+    sweep(&state).await;
+    assert!(held(&state, &claude).await.is_empty());
+    assert_eq!(held(&state, &codex).await, ["call-1"]);
+}

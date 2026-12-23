@@ -120,11 +120,16 @@ for (const [name, size] of [
 			const before = await page.getByText('rm -rf build').boundingBox();
 			app.set([{ ...second, ref_id: 'r3', session_label: 'cellar', detail: 'rm -rf /data', created_at: ago(0) }, second]);
 			app.push({ type: 'permission_request', session_id: at(6), request_id: 'r3', tool_name: 'Bash', description: 'Bash', input_preview: '{}' });
-			await expect(page.getByText('rm -rf /data')).toBeVisible();
+			const show = page.getByRole('button', { name: 'Show 1 new' });
+			await expect(show).toBeInViewport();
+			await expect(page.getByText('rm -rf /data')).toBeHidden();
 			const after = await page.getByText('rm -rf build').boundingBox();
 			if (name === 'desktop') expect(after!.y).toBeCloseTo(before!.y, 0);
+			await show.click();
+			await expect(page.getByText('rm -rf /data')).toBeInViewport();
+			await expect(show).toBeHidden();
 			const rows = await page.locator('[data-tsu="NotificationItem"]').allInnerTexts();
-			expect(rows.at(-1)).toContain('rm -rf /data');
+			expect(rows[0]).toContain('rm -rf /data');
 		});
 
 		test('no command is allowed while its end is hidden', async ({ page }) => {

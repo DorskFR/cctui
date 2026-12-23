@@ -220,8 +220,37 @@ describe('NotificationBell', () => {
 		expect(document.body.textContent).toContain(m.waiting_answered({ answer: m.waiting_done() }));
 		waiting.items = [due('new'), ...waiting.items];
 		flushSync();
-		expect(order()).toEqual(['x', 'y', 'new']);
+		expect(order(), 'an arrival moves nothing').toEqual(['x', 'y']);
 		expect(selectedTab()).toContain(m.waiting_tab());
+		const show = [...document.querySelectorAll('button')].find(
+			(b) => b.textContent?.trim() === m.waiting_show_new({ count: 1 })
+		);
+		show?.click();
+		await tick();
+		flushSync();
+		expect(order(), 'newest first once asked for').toEqual(['new', 'y']);
+		expect(document.body.textContent).not.toContain(m.waiting_show_new({ count: 1 }));
+	});
+
+	it('shows an arrival at once when nothing is left to answer, and ignores a press aimed before', async () => {
+		const tickAction = vi.fn(async () => ({}));
+		const waiting = waitingFor([due('x')], { tick: tickAction });
+		let now = 10_000;
+		vi.spyOn(performance, 'now').mockImplementation(() => now);
+		setup({}, [], undefined, waiting, 600);
+		await openPanel();
+		now += 1000;
+		button('x', 'done')?.click();
+		await vi.waitFor(() => expect(waiting.count).toBe(0));
+		flushSync();
+		expect(order(), 'the answered row stays').toEqual(['x']);
+		now += 1000;
+		waiting.items = [due('new')];
+		flushSync();
+		expect(order()).toEqual(['new']);
+		button('new', 'done')?.click();
+		await tick();
+		expect(tickAction).toHaveBeenCalledTimes(1);
 	});
 
 	it('one double press answers one row, and a press aimed before rows moved answers none', async () => {
