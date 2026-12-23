@@ -747,19 +747,18 @@ mod tests {
         // A third post, this one from the human (no sender session), reaches both.
         assert_eq!(post_as(&pool, room_id, None, "from the human").await, 3);
 
-        // An archived or ended member stays in the room and is reported as
-        // skipped rather than dropped from it.
+        // An ended member stays and is reported as skipped; an archived one
+        // gives its place up, and has it again once it is unarchived.
+        let state_of_b = async || {
+            let room = rooms::load(&pool, room_id, uid).await.unwrap().unwrap();
+            room.members.iter().find(|mem| mem.session_id == b).map(|mem| mem.state)
+        };
+        set_status(&pool, &b, "ended").await;
+        assert_eq!(state_of_b().await, Some("ended"), "the loop reads this and reports `ended`");
         set_status(&pool, &b, "archived").await;
-        let with_archived = rooms::load(&pool, room_id, uid).await.unwrap().unwrap();
-        assert_eq!(with_archived.members.len(), 2, "an archived session keeps its room");
-        let state_of_b = with_archived
-            .members
-            .iter()
-            .find(|mem| mem.session_id == b)
-            .map(|mem| mem.state)
-            .unwrap();
-        assert_eq!(state_of_b, "archived", "the loop reads this and reports `archived`");
+        assert_eq!(state_of_b().await, None);
         set_status(&pool, &b, "active").await;
+        assert_eq!(state_of_b().await, Some("live"));
 
         let all = rooms::timeline(&pool, room_id, None, 200).await.unwrap();
         assert_eq!(all.len(), 3);
@@ -878,8 +877,7 @@ mod tests {
             .unwrap();
         let room = rooms::load(&pool, mine, uid).await.unwrap().expect("room");
         assert!(room.archived);
-        assert_eq!(room.members.len(), 4, "every session keeps its room after the archive");
-        assert!(room.members.iter().all(|mem| mem.state == "archived"));
+        assert!(room.members.is_empty(), "archived sessions are no members any more");
         assert!(
             sessions_in_room(&pool, mine).await.unwrap().is_empty(),
             "re-archiving the room is a no-op"
