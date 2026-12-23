@@ -3059,6 +3059,7 @@
 	"voice_bubble_send": "Envoyer",
 	"voice_bubble_open": "Ouvrir la session",
 	"voice_bubble_end": "Terminer la voix",
+	"voice_bubble_ended": "Voix terminée",
 	"voice_name_title": "Parler avec cette session",
 	"voice_name_label": "Comment l’appelez-vous ?",
 	"voice_name_color": "Couleur",

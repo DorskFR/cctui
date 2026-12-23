@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { apart, dropped, LARGE_PX, position, SMALL_PX, type Spot } from './bubblePlace';
+import { apart, binAt, caught, dropped, LARGE_PX, position, SMALL_PX, type Spot } from './bubblePlace';
 
 const field = { width: 390, height: 600 };
 const spot = (side: 'left' | 'right', y: number, size = SMALL_PX): Spot => ({ place: { side, y }, size });
@@ -14,6 +14,13 @@ describe('voice bubbles on the page', () => {
 		expect(dropped(100, 300, SMALL_PX, field).side).toBe('left');
 		expect(dropped(220, 900, SMALL_PX, field)).toEqual({ side: 'right', y: 1 });
 		expect(dropped(10, -50, SMALL_PX, field)).toEqual({ side: 'left', y: 0 });
+	});
+	it('stick to the target low in the middle, and only near it', () => {
+		const { x, y } = binAt(field);
+		expect(x).toBe(195);
+		expect(y).toBeLessThan(600);
+		const at = (dx: number) => caught(x + dx - SMALL_PX / 2, y - SMALL_PX / 2, SMALL_PX, field);
+		expect([at(0), at(70), at(-70), at(90), at(-150)]).toEqual([true, true, true, false, false]);
 	});
 	it('never lie over each other, and the one just put stays', () => {
 		for (const y of [0, 0.3, 0.5, 1]) {
