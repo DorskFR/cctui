@@ -280,11 +280,11 @@ for (const viewport of [
 		await open(page, viewport, FRESH);
 		const pill = page.locator('[data-journey="head-details"]');
 		await expect(page.locator('[data-journey="header"]').getByRole('button', { name: /, 3%$/ })).toBeVisible();
-		const arc = await pill.locator('svg.ring .arc').evaluate((el) => {
-			const [dash, gap] = (el.getAttribute('stroke-dasharray') ?? '').split(' ').map(Number);
-			return dash / gap;
+		const shown = await pill.locator('.glass .ink').evaluate((el) => {
+			const cut = /inset\(([\d.]+)%/.exec(getComputedStyle(el).clipPath);
+			return 100 - Number(cut?.[1]);
 		});
-		expect(arc, 'ring arc').toBeGreaterThanOrEqual(0.1);
+		expect(shown, 'coloured part of the logo').toBeGreaterThanOrEqual(18);
 		await pill.click();
 		const bar = page.locator('.metapop [data-testid="context-meter"] [data-tsu="Progress"]');
 		await expect(bar).toBeVisible();

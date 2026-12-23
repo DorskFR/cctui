@@ -3,7 +3,10 @@
 	import type { AdapterId } from '@bindings/AdapterId';
 	import { Popover } from '@dorsk/tsumikit';
 	import AdapterIcon from '#lib/components/atoms/AdapterIcon.svelte';
+	import BrandLogo from '#lib/components/atoms/BrandLogo.svelte';
 	import { modelShort } from '#lib/format.ts';
+	import { brandMark, familyAccent } from '#lib/harnesses.ts';
+	import { harnessTable } from '#lib/harnesses.svelte.ts';
 
 	let {
 		adapter,
@@ -28,8 +31,8 @@
 		cost?: string | null;
 		/** Logo and context only, for a narrow header. */
 		brief?: boolean;
-		/** On a phone the context ring stands for the pill; the logo and the
-		 *  percentage are in the popover. Without a known window it stays brief. */
+		/** On a phone the logo stands for the pill and fills up with the context;
+		 *  the percentage is in the popover. Without a known window it stays brief. */
 		ringOnly?: boolean;
 		box?: 'sm' | 'md';
 		label: string;
@@ -46,10 +49,17 @@
 	const showModel = $derived(!brief && (!!modelText || !!effort));
 	const showCost = $derived(!brief && !!cost);
 	const fill = $derived(context?.fill ?? null);
-	const ring = $derived(ringOnly && fill !== null);
-	const name = $derived(ring && context ? `${label}, ${context.text}` : label);
-	const arc = $derived(fill === null ? 0 : Math.max(MIN_ARC, Math.min(1, fill)));
 	const tone = $derived(fill === null ? 'ok' : fill >= 0.9 ? 'danger' : fill >= 0.7 ? 'warn' : 'ok');
+	const glass = $derived(ringOnly && fill !== null);
+	const mark = $derived(brandMark({ adapter: adapter && String(adapter) }, harnessTable()));
+	const ink = $derived(
+		tone !== 'ok' ? `var(--${tone})` : mark === 'openai' ? 'var(--text)' : familyAccent(mark)
+	);
+	const logoSize = $derived(mark === 'fireworks' ? 12 : 20);
+	/** Percent of the box to colour: the marks leave an eighth free above and below. */
+	const level = $derived(12.5 + 75 * Math.max(0.08, Math.min(1, fill ?? 0)));
+	const name = $derived(glass && context ? `${label}, ${context.text}` : label);
+	const arc = $derived(fill === null ? 0 : Math.max(MIN_ARC, Math.min(1, fill)));
 </script>
 
 <Popover
@@ -57,13 +67,13 @@
 	placement="bottom-end"
 	pill
 	bind:open
-	style="height:var(--box-{box});min-height:var(--box-{box});min-width:var(--box-{box});padding:0 {ring ? 'var(--sp-1)' : 'var(--sp-2)'};border-color:var(--border);background:var(--bg-elevated-2)"
+	style="height:var(--box-{box});min-height:var(--box-{box});min-width:var(--box-{box});padding:0 {glass ? 'var(--sp-1)' : 'var(--sp-2)'};border-color:var(--border);background:var(--bg-elevated-2)"
 	panelStyle="width: min(24rem, calc(100vw - 12px)); max-width: none; padding: var(--sp-2) var(--sp-3)"
 	{...rest}
 >
 	{#snippet trigger()}
 		<span class="pp" data-testid="provider-pill">
-			{#if !ring}<AdapterIcon {adapter} size={16} />{/if}
+			{#if !glass}<AdapterIcon {adapter} size={16} />{/if}
 			{#if showModel}
 				<span class="pp-model" data-testid="provider-pill-model"
 					>{modelText ?? ''}{#if effort}<span class="pp-effort">{`${modelText ? ' · ' : ''}${effort}`}</span>{/if}</span
@@ -71,13 +81,20 @@
 			{/if}
 			{#if context}
 				<span class="pp-ctx tone-{tone}" data-testid="provider-pill-context">
-					{#if fill !== null}
+					{#if glass}
+						<span class="glass" aria-hidden="true">
+							<BrandLogo {adapter} size={logoSize} />
+							<span class="ink" style="color:{ink};clip-path:inset({100 - level}% 0 0 0)">
+								<BrandLogo {adapter} size={logoSize} />
+							</span>
+						</span>
+					{:else if fill !== null}
 						<svg class="ring" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
 							<circle cx="8" cy="8" r={R} class="track" />
 							<circle cx="8" cy="8" r={R} class="arc" stroke-dasharray="{arc * C} {C}" />
 						</svg>
 					{/if}
-					{#if !ring}<span class="pp-num">{context.text}</span>{/if}
+					{#if !glass}<span class="pp-num">{context.text}</span>{/if}
 				</span>
 			{/if}
 			{#if showCost}
@@ -117,6 +134,22 @@
 	}
 	.pp-num {
 		font-variant-numeric: tabular-nums;
+	}
+	.glass {
+		position: relative;
+		display: inline-flex;
+		color: color-mix(in srgb, var(--text-muted) 40%, transparent);
+	}
+	.ink {
+		position: absolute;
+		inset: 0;
+		display: inline-flex;
+		transition: clip-path 600ms ease;
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.ink {
+			transition: none;
+		}
 	}
 	.ring {
 		flex: none;
