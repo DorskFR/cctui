@@ -54,7 +54,7 @@
     "@dorsk/hmm": "^0.13.0",
     "@dorsk/journey": "^0.14.1",
     "@dorsk/kagi": "github:DorskFR/kagi#v0.4.0",
-    "@dorsk/tsumikit": "^0.124.1",
+    "@dorsk/tsumikit": "^0.125.0",
     "@opentelemetry/api": "~1.10.0",
     "@opentelemetry/core": "~3.1.2",
     "@opentelemetry/exporter-trace-otlp-http": "^0.302.0",
