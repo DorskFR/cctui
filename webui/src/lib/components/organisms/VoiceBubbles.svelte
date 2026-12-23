@@ -147,7 +147,10 @@
 	}
 	/** Nobody hears the user at the moment. */
 	const deaf = $derived(
-		voice.muted || voice.paused || ['connecting', 'reconnecting', 'warming'].includes(voice.status)
+		voice.muted ||
+			voice.mic === 'unavailable' ||
+			voice.paused ||
+			['connecting', 'reconnecting', 'warming'].includes(voice.status)
 	);
 	const speaking = (id: string) => talk.session === id && talk.speech?.kind === 'speaks';
 
