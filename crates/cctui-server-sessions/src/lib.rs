@@ -9,6 +9,7 @@ pub mod bandwidth_watch;
 pub mod brief;
 pub mod cache_bust;
 pub mod context;
+pub mod context_full;
 pub mod daemon_checkpoints;
 pub mod followup;
 pub mod followup_op;

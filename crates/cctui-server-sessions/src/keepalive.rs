@@ -437,6 +437,9 @@ pub async fn arm_timer(
     Ok(armed.is_some())
 }
 
+/// A state of `working` or a tempo of `blocked` can be Claude's verdict on the
+/// task, read from how the last reply ends, with no turn running. A timer the
+/// session set for itself waits only for a turn or an open prompt.
 pub const TIMER_CLAIM_SQL: &str = "WITH due AS ( \
         SELECT t.session_id, t.timer_prompt FROM session_timers t \
         JOIN sessions s ON s.id = t.session_id \
@@ -444,8 +447,14 @@ pub const TIMER_CLAIM_SQL: &str = "WITH due AS ( \
           AND s.status = ANY($2) \
           AND s.ended_at IS NULL \
           AND s.soft_limit_reason IS NULL \
-          AND COALESCE(s.tempo, '') NOT IN ('blocked', 'active') \
-          AND COALESCE(s.agent_state, '') NOT IN ('working', 'running') \
+          AND COALESCE(s.tempo, '') <> 'active' \
+          AND (s.tempo IS NOT NULL OR COALESCE(s.agent_state, '') NOT IN ('working', 'running')) \
+          AND NOT EXISTS (SELECT 1 FROM open_prompts p WHERE p.session_id = s.id) \
+          AND (COALESCE(s.tempo, '') <> 'blocked' \
+               OR (SELECT e.event_type = 'message' FROM stream_events e \
+                   WHERE e.session_id = s.id AND (e.event_type = 'tool_use' \
+                         OR (e.event_type = 'message' AND e.payload->>'role' = 'assistant')) \
+                   ORDER BY e.id DESC LIMIT 1)) \
           AND t.timer_ticks < $3 \
         ORDER BY t.timer_at \
         LIMIT $1 \
@@ -455,7 +464,7 @@ pub const TIMER_CLAIM_SQL: &str = "WITH due AS ( \
      SET timer_at = NULL, timer_prompt = NULL, timer_ticks = t.timer_ticks + 1 \
      FROM due, sessions s \
      WHERE t.session_id = due.session_id AND s.id = t.session_id AND t.timer_at <= now() \
-     RETURNING t.session_id AS id, s.status, s.tempo, s.agent_state, s.soft_limit_reason, \
+     RETURNING t.session_id AS id, s.status, s.tempo, s.soft_limit_reason, \
                s.ended_at, due.timer_prompt AS prompt, t.timer_ticks";
 
 const TIMER_USAGE_RETRY_SECS: i32 = 300;
@@ -467,7 +476,6 @@ pub struct ClaimedTimer {
     pub id: String,
     status: String,
     tempo: Option<String>,
-    agent_state: Option<String>,
     soft_limit_reason: Option<String>,
     ended_at: Option<DateTime<Utc>>,
     pub prompt: String,
@@ -530,8 +538,9 @@ async fn sweep_timers<S: SessionsContext>(state: &S) {
 pub async fn send_timer<S: SessionsContext>(state: &S, timer: &ClaimedTimer) {
     let snap = Snapshot {
         status: &timer.status,
-        tempo: timer.tempo.as_deref(),
-        agent_state: timer.agent_state.as_deref(),
+        // Idle or blocked, the claim found no turn and no prompt open.
+        tempo: timer.tempo.as_deref().filter(|tempo| *tempo == "active"),
+        agent_state: None,
         soft_limit_reason: timer.soft_limit_reason.as_deref(),
         ended: timer.ended_at.is_some(),
         ticks_sent: u32::try_from(timer.timer_ticks - 1).unwrap_or(0),
@@ -726,8 +735,8 @@ mod tests {
             "s.status = ANY($2)",
             "s.ended_at IS NULL",
             "s.soft_limit_reason IS NULL",
-            "COALESCE(s.tempo, '') NOT IN ('blocked', 'active')",
-            "COALESCE(s.agent_state, '') NOT IN ('working', 'running')",
+            "COALESCE(s.tempo, '') <> 'active'",
+            "NOT EXISTS (SELECT 1 FROM open_prompts p WHERE p.session_id = s.id)",
             "t.timer_ticks < $3",
             "WHERE t.session_id = due.session_id AND s.id = t.session_id AND t.timer_at <= now()",
         ] {

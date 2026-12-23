@@ -20,6 +20,12 @@ mod auto_resume {
     mod tests;
 }
 
+mod context_full {
+    pub use cctui_server_sessions::context_full::*;
+
+    mod tests;
+}
+
 mod followup {
     pub use cctui_server_sessions::followup::*;
 
