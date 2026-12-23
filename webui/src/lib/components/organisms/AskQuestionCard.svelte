@@ -73,13 +73,12 @@
 	// `interactive` to false — a multi-second lag. Setting `submitted` on click
 	// flips the card to its in-flight state instantly, independent of the server.
 	let submitted = $state(false);
-	$effect(() => {
-		if (!scope || !interactive) return;
-		const draft = { chosen: chosen.map((c) => [...c]), other: [...other] };
-		keepAskDraft(scope, questions, submitted ? null : draft);
-	});
 	// Editable only while interactive AND not yet submitted.
 	const live = $derived(interactive && !submitted);
+	$effect(() => {
+		if (!scope || !live) return;
+		keepAskDraft(scope, questions, { chosen: chosen.map((c) => [...c]), other: [...other] });
+	});
 	// Release the optimistic lock if the parent re-enables the card:
 	// `interactive` goes false while an answer is in flight and flips back to
 	// true only if that answer failed to deliver (the parent clears its
@@ -151,6 +150,7 @@
 	function submit(): boolean {
 		if (!live || !answeredAll) return false;
 		submitted = true; // optimistic flip — show "Answering…" immediately
+		if (scope) keepAskDraft(scope, questions, null);
 		onsubmit(buildAnswer(), buildPicks());
 		return true;
 	}

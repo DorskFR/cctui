@@ -203,7 +203,7 @@ async fn orphans(pool: &PgPool, user: Uuid) -> sqlx::Result<Vec<WaitingItem>> {
          CROSS JOIN LATERAL (SELECT * FROM session_outcomes l WHERE l.session_id = s.id \
                               ORDER BY l.created_at DESC LIMIT 1) o \
          WHERE {MINE} AND s.parent_id IS NOT NULL AND NOT {ANSWERS_TO_PARENT} \
-           AND s.agent_state = 'blocked' AND o.status = 'needs_input' \
+           AND s.tempo IS DISTINCT FROM 'active' AND o.status = 'needs_input' \
            AND NOT EXISTS (SELECT 1 FROM notifications n \
                             WHERE n.session_id = s.id AND n.kind = 'approval' \
                               AND n.subject_id = o.id::text \
