@@ -4,10 +4,10 @@ export interface AudioDevice {
 }
 
 /** `ideal`, not `exact`: a headset switched off falls back to the default mic. */
-export function micConstraints(deviceId?: string, whisper = false): MediaTrackConstraints {
+export function micConstraints(deviceId?: string, whisper = false, echoCancellation = true): MediaTrackConstraints {
 	return {
 		channelCount: 1,
-		echoCancellation: true,
+		echoCancellation,
 		autoGainControl: true,
 		noiseSuppression: !whisper,
 		...(deviceId ? { deviceId: { ideal: deviceId } } : {})
@@ -24,6 +24,10 @@ export async function listDevices(
 		.filter((d) => d.kind === kind && d.deviceId && d.deviceId !== 'default')
 		.map((d, i) => ({ id: d.deviceId, label: d.label || `${kind === 'audioinput' ? '🎙' : '🔊'} ${i + 1}` }));
 }
+
+/** Android plays replies on the microphone's own device while echo cancellation
+ *  is on; without it they go where music goes, such as Bluetooth headphones. */
+export const micBindsSpeaker = (): boolean => /Android/.test(navigator.userAgent) && !canPickSpeaker();
 
 export const canPickSpeaker = (): boolean =>
 	typeof HTMLMediaElement !== 'undefined' && 'setSinkId' in HTMLMediaElement.prototype;

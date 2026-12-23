@@ -559,6 +559,8 @@ export interface VoiceSettings {
   voice?: string;
   micId?: string;
   speakerId?: string;
+  /** On Android, replies go to the phone's media output, not to the microphone's device. */
+  phoneHeadphones: boolean;
   language: VoiceLanguage;
   speed: number;
   autoPlayVoiceNotes: boolean;
@@ -581,6 +583,7 @@ export interface VoiceSettings {
 
 export const DEFAULT_VOICE: VoiceSettings = {
   speed: 1,
+  phoneHeadphones: false,
   language: "auto",
   autoPlayVoiceNotes: false,
   mode: "mic",
@@ -613,6 +616,7 @@ export function mergeVoice(
     ...voice ? { voice } : {},
     ...micId ? { micId } : {},
     ...speakerId ? { speakerId } : {},
+    phoneHeadphones: raw.phoneHeadphones === true,
     language: raw.language === "en" || raw.language === "fr" ? raw.language : "auto",
     speed:
       Number.isFinite(speed) && speed >= 0.25 && speed <= 4

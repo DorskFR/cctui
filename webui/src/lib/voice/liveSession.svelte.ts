@@ -6,6 +6,7 @@ import { settings } from '#lib/settings.svelte.ts';
 import { LiveVoice, type LiveStatus } from './liveVoice.svelte.ts';
 import { ttsMime } from './mime.ts';
 import { isDictating, isPlayingAloud } from './playback.ts';
+import { micBindsSpeaker } from './devices.ts';
 import { SpeechPlayer } from './player.ts';
 import { TonePlayer } from './tones.ts';
 import { remember } from './voiceName.ts';
@@ -45,7 +46,7 @@ export class LiveSession {
 			voice ??
 			new LiveVoice({
 				connect: (url) => new WebSocket(url),
-				vad: (cb, opts) => import('./vad.ts').then((mod) => mod.createVad(cb, opts, settings.voice.micId)),
+				vad: (cb, opts) => import('./vad.ts').then((mod) => mod.createVad(cb, opts, settings.voice.micId, !(settings.voice.phoneHeadphones && micBindsSpeaker()))),
 				player: new SpeechPlayer({
 					mime: () => ttsMime(this.format),
 					speed: () => settings.voice.speed,

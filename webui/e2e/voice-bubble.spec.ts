@@ -84,6 +84,7 @@ const at = (i: number) => `/sessions/${SESSIONS[i].id}`;
 const bubble = (page: Page) => page.locator('[data-journey="voice-bubbles"] .current');
 const named = (page: Page, i: number) => page.locator(`[data-journey="voice-bubbles"] [data-session="${SESSIONS[i].id}"]`);
 const speech = (page: Page) => page.locator('[data-journey="voice-bubbles"] .speech');
+const subtitles = (page: Page) => page.locator('[data-journey="voice-subtitles"]');
 const says = (page: Page, status: string, timeout = 5000) =>
 	expect(bubble(page).getByRole('button')).toHaveAccessibleName(new RegExp(status), { timeout });
 async function menu(page: Page, item: string) {
@@ -139,6 +140,7 @@ for (const { name, use } of SIZES) {
 		};
 
 		test('voice goes on when its session is left, and the bubble leads back to it', async ({ page }) => {
+			test.setTimeout(60_000);
 			const socks = await setup(page);
 			await goVoice(page, 1);
 			await expect(bubble(page)).toBeVisible();
@@ -205,9 +207,22 @@ for (const { name, use } of SIZES) {
 			};
 			expect(new URL(ws.url()).searchParams.get('multi')).toBe('true');
 			tell({ type: 'transcript', text: 'What is left before the release?' });
-			await expect(speech(page)).toContainText('What is left before the release?');
+			await expect(subtitles(page)).toHaveText('What is left before the release?');
+			await expect(speech(page)).toHaveCount(0);
+			await apart(subtitles(page), page.locator('[data-journey="composer"]'));
 			await shot(page, 'said');
+			tell({ type: 'delivered', utterances: 1, sent: true });
+			await expect(subtitles(page)).toHaveCount(0);
 			await say(`Two things are left. ${'The review has one open comment about the page size. '.repeat(6)}`, WORK.id, '1-1');
+			// Its conversation is open: what is read aloud is there already.
+			await expect(bubble(page)).toHaveClass(/speaking/, { timeout: 15_000 });
+			await expect(speech(page)).toHaveCount(0);
+			await visit(page, at(7));
+			await waitForDrawerOpen(page);
+			tell({ type: 'transcript', text: 'And what comes after that?' });
+			await expect(subtitles(page)).toHaveText('Work: And what comes after that?');
+			await shot(page, 'said-elsewhere');
+			await say(`Two things are left. ${'The review has one open comment about the page size. '.repeat(6)}`, WORK.id, '1-2');
 			// The fake microphone beeps, and a reply waits until nobody talks.
 			await expect(speech(page)).toContainText('Two things are left.', { timeout: 15_000 });
 			const box = (await speech(page).boundingBox())!;
@@ -216,6 +231,8 @@ for (const { name, use } of SIZES) {
 			await apart(speech(page), bubble(page));
 			await apart(speech(page), page.locator('[data-journey="composer"]'));
 			await shot(page, 'speaks');
+			await visit(page, at(1));
+			await expect(speech(page)).toHaveCount(0);
 
 			tell({ type: 'waiting', sessions: [SESSIONS[4].id] });
 			await expect(named(page, 4).getByRole('button')).toHaveAccessibleName(/Home has a new answer/);
@@ -232,6 +249,8 @@ for (const { name, use } of SIZES) {
 			tell({ type: 'session', session_id: WORK.id, name: 'Work', follows: false });
 			tell({ type: 'hold', session_id: WORK.id, text: 'is the check green?', ms: 1000 });
 			await expect(speech(page)).toContainText('To Work');
+			await expect(speech(page)).not.toContainText('is the check green?');
+			await expect(subtitles(page)).toContainText('is the check green?');
 			await shot(page, 'hold');
 			await speech(page).getByRole('button', { name: 'Cancel' }).click();
 			await expect.poll(() => asked).toContainEqual({ type: 'cancel' });

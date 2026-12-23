@@ -83,7 +83,7 @@ class FakeLive {
 }
 
 function render(
-	over: { onvoicelive?: () => void; live?: FakeLive; liveLanded?: boolean; supportsAttachments?: boolean } = {}
+	over: { onvoicelive?: () => void; live?: FakeLive; supportsAttachments?: boolean } = {}
 ) {
 	const props = $state({
 		session: { id: ID, adapter_id: 'claude-code', status: 'active' } as SessionListItem,
@@ -96,7 +96,6 @@ function render(
 		onNewFromScript: vi.fn(),
 		voiceEnabled: true,
 		live: over.live as unknown as LiveVoice | undefined,
-		liveLanded: over.liveLanded ?? false,
 		onvoicelive: over.onvoicelive
 	});
 	comp = mount(ConversationComposer, { target: document.body, props });
@@ -104,7 +103,7 @@ function render(
 	return props;
 }
 
-function renderLive(status: LiveStatus = 'listening', over: { liveLanded?: boolean; supportsAttachments?: boolean } = {}) {
+function renderLive(status: LiveStatus = 'listening', over: { supportsAttachments?: boolean } = {}) {
 	const live = new FakeLive();
 	const onvoicelive = vi.fn(() => {
 		live.status = live.active ? 'off' : 'listening';
@@ -335,15 +334,11 @@ describe('composer voice mode', () => {
 		expect(last()).toBe('scaleY(0.08)');
 	});
 
-	it('shows the transcript until its voice message lands in the conversation', () => {
-		const { live, props } = renderLive('thinking');
+	it('leaves what the user says to the subtitles', () => {
+		const { live } = renderLive('thinking');
 		live.transcript = 'what is two plus two';
 		flushSync();
-		const composer = document.querySelector('[data-journey="composer"]') as HTMLElement;
-		expect(composer.textContent).toContain('what is two plus two');
-		props.liveLanded = true;
-		flushSync();
-		expect(composer.textContent).not.toContain('what is two plus two');
+		expect(document.querySelector('[data-journey="composer"]')?.textContent).not.toContain('what is two plus two');
 	});
 
 	it('takes no attachment while talking', () => {

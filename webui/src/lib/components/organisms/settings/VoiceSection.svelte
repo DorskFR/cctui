@@ -9,7 +9,7 @@
 		type VoiceLanguage,
 		type VoiceSpokenStyle
 	} from '#lib/settings.svelte.ts';
-	import { type AudioDevice, canPickSpeaker, listDevices } from '#lib/voice/devices.ts';
+	import { type AudioDevice, canPickSpeaker, listDevices, micBindsSpeaker } from '#lib/voice/devices.ts';
 	import { m } from '#lib/paraglide/messages.js';
 	import { endpoints, useVoiceConfig } from '#lib/queries/index.ts';
 	import { voiceCaps } from '#lib/voice/capabilities.ts';
@@ -59,6 +59,10 @@
 		{ value: 'brief', label: m.settings_voice_style_brief() },
 		{ value: 'normal', label: m.settings_voice_style_normal() },
 		{ value: 'verbose', label: m.settings_voice_style_verbose() }
+	];
+	const PHONE_SPEAKERS = [
+		{ value: 'mic', label: m.settings_voice_phone_speaker_auto() },
+		{ value: 'media', label: m.settings_voice_phone_speaker_media() }
 	];
 	const END_OF_TURN = END_OF_TURN_MS.map((ms) => ({ value: String(ms), label: `${ms / 1000} s` }));
 	const pick = (e: Event) => (e.currentTarget as HTMLSelectElement).value;
@@ -136,6 +140,18 @@
 							<option value={d.id}>{d.label}</option>
 						{/each}
 					</Select>
+				</SettingRow>
+			{/if}
+			{#if caps.live && micBindsSpeaker()}
+				<SettingRow label={m.settings_voice_speaker_label()} help={m.settings_voice_phone_speaker_help()} selfLabelled>
+					<SegmentedControl
+						options={PHONE_SPEAKERS}
+						label={m.settings_voice_speaker_label()}
+						bind:value={
+							() => (settings.voice.phoneHeadphones ? 'media' : 'mic'),
+							(v) => settings.setVoice({ phoneHeadphones: v === 'media' })
+						}
+					/>
 				</SettingRow>
 			{/if}
 			{#if caps.stt}

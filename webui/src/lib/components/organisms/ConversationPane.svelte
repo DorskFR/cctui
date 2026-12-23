@@ -1,5 +1,6 @@
 <script lang="ts">
 	import type { SessionListItem } from '@bindings/SessionListItem';
+	import { showsSession } from '#lib/onScreen.svelte.ts';
 	import { ws } from '#lib/ws.svelte.ts';
 	import { withUserSpan } from '#lib/telemetry.ts';
 	import { Dropzone } from '@dorsk/tsumikit';
@@ -23,7 +24,6 @@
 	import { PaneModel } from './conversation/paneModel.svelte';
 	import { guardEscape } from './conversation/escapeGuard';
 	import { livenessClass } from './conversation/liveness';
-	import { voiceTranscriptLanded } from './conversation/voiceMessage';
 	import type { ConversationChrome } from './conversation/chrome';
 
 	let {
@@ -139,6 +139,7 @@
 		class:plugin-open={plugins.current !== null}
 		class:plugin-beside={plugins.current !== null && pluginBeside}
 		data-journey="conversation"
+		{@attach showsSession(session.id)}
 		onkeydown={guardEscape}
 	>
 		<Dropzone
@@ -296,7 +297,6 @@
 					lastAgentAt={stream.lastAgentAt}
 					voiceEnabled={p.voiceEnabled}
 					live={voice.live}
-					liveLanded={!!voice.live && voiceTranscriptLanded(lines, voice.live.transcript)}
 					onvoicelive={voice.caps.live ? voice.toggleLive : undefined}
 					supportsAttachments={p.supportsAttachments}
 					scroll={p.scroll}
