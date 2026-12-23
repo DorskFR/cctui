@@ -122,6 +122,16 @@ fn exporter_filter_admits_request_and_frame_spans_under_a_narrow_log_filter() {
 }
 
 #[test]
+fn spoken_words_stay_out_of_the_exporter_when_their_log_is_on() {
+    let filter = || tracing_subscriber::EnvFilter::new("info,cctui_voice_route=debug");
+    let on = || tracing::enabled!(target: "cctui_voice_route", tracing::Level::DEBUG);
+    let log = tracing_subscriber::registry().with(filter());
+    assert!(tracing::subscriber::with_default(log, on));
+    let exporter = tracing_subscriber::registry().with(widen(filter()));
+    assert!(!tracing::subscriber::with_default(exporter, on));
+}
+
+#[test]
 fn capture_records_a_continued_span_with_its_remote_parent() {
     let ((), spans) = crate::testing::capture(|| {
         let span = tracing::info_span!("continued");
