@@ -14,6 +14,7 @@ use uuid::Uuid;
 use crate::auth::AuthContext;
 use crate::context::SessionsContext;
 use cctui_server_kernel::error::AppError;
+use cctui_server_kernel::store::sessions::ANSWERS_TO_PARENT;
 
 const DETAIL_MAX: usize = 400;
 /// Rows of one kind; a longer queue is read on its own page.
@@ -169,7 +170,7 @@ async fn approvals(pool: &PgPool, user: Uuid) -> sqlx::Result<Vec<WaitingItem>> 
          FROM notifications n JOIN sessions s ON s.id = n.session_id \
          WHERE n.user_id = $1 AND n.kind = 'approval' \
            AND n.state IN ('pending', 'delivered', 'read') \
-           AND s.status NOT IN ('archived', 'ended', 'failed') \
+           AND s.status NOT IN ('archived', 'ended', 'failed') AND NOT {ANSWERS_TO_PARENT} \
          ORDER BY n.created_at LIMIT {PER_KIND}"
     )))
     .bind(user)

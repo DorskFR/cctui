@@ -382,17 +382,13 @@ async fn archive_source<S: SessionsContext>(state: &S, op: &Op) -> (bool, Option
         }
         _ => (RemoveInitiator::Automatic, Actor::System),
     };
-    match crate::routes::sessions::archive_one(
-        state,
-        &op.source_session_id,
-        false,
-        initiator,
-        actor,
-    )
-    .await
+    let to = op.target_session_id.as_deref().unwrap_or_default();
+    match crate::handover::archive_superseded(state, &op.source_session_id, to, initiator, actor)
+        .await
     {
-        Ok(ArchiveOutcome::Archived) => (true, None),
-        Ok(ArchiveOutcome::SkippedPinned) => (false, Some(PINNED.to_owned())),
+        Ok(Some(ArchiveOutcome::Archived)) => (true, None),
+        Ok(Some(ArchiveOutcome::SkippedPinned)) => (false, Some(PINNED.to_owned())),
+        Ok(None) => (false, Some(crate::handover::STILL_WORKING.to_owned())),
         Err(e) => (false, Some(e.to_string())),
     }
 }

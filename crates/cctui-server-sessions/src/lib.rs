@@ -13,6 +13,7 @@ pub mod daemon_checkpoints;
 pub mod followup;
 pub mod followup_op;
 pub mod guard_step;
+pub mod handover;
 pub mod hooks;
 pub mod inbox;
 pub mod keepalive;
