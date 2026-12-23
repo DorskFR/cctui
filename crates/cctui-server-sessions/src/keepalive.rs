@@ -389,7 +389,8 @@ pub fn unique_accounts(per_row: &[Vec<uuid::Uuid>]) -> Vec<uuid::Uuid> {
     per_row.iter().flatten().copied().filter(|id| seen.insert(*id)).collect()
 }
 
-async fn fire<S: SessionsContext>(state: &S, session_id: &str, text: String) {
+/// `false` when no daemon took it.
+async fn fire<S: SessionsContext>(state: &S, session_id: &str, text: String) -> bool {
     let env = state.resume_env_for_session(session_id).await;
     let dispatch = crate::bus::dispatch(
         state,
@@ -405,9 +406,10 @@ async fn fire<S: SessionsContext>(state: &S, session_id: &str, text: String) {
         },
     )
     .await;
-    if let Err(err) = dispatch {
+    if let Err(err) = &dispatch {
         tracing::warn!(%session_id, %err, "keep-alive tick could not be dispatched");
     }
+    dispatch.is_ok()
 }
 
 /// Arms the session's one pending timer, replacing an earlier one. `false`
@@ -457,6 +459,8 @@ pub const TIMER_CLAIM_SQL: &str = "WITH due AS ( \
                s.ended_at, due.timer_prompt AS prompt, t.timer_ticks";
 
 const TIMER_USAGE_RETRY_SECS: i32 = 300;
+/// A daemon that restarts is back within seconds.
+const TIMER_AWAY_RETRY_SECS: i32 = 15;
 
 #[derive(Debug, sqlx::FromRow)]
 pub struct ClaimedTimer {
@@ -479,8 +483,8 @@ pub async fn claim_timers(pool: &sqlx::PgPool) -> sqlx::Result<Vec<ClaimedTimer>
         .await
 }
 
-async fn rearm_later(pool: &sqlx::PgPool, timer: &ClaimedTimer) -> sqlx::Result<()> {
-    sqlx::query(
+async fn rearm_later(pool: &sqlx::PgPool, timer: &ClaimedTimer, secs: i32) {
+    let armed = sqlx::query(
         "UPDATE session_timers \
          SET timer_at = now() + make_interval(secs => $3), timer_prompt = $2, \
            timer_ticks = GREATEST(timer_ticks - 1, 0) \
@@ -488,10 +492,12 @@ async fn rearm_later(pool: &sqlx::PgPool, timer: &ClaimedTimer) -> sqlx::Result<
     )
     .bind(&timer.id)
     .bind(&timer.prompt)
-    .bind(TIMER_USAGE_RETRY_SECS)
+    .bind(secs)
     .execute(pool)
-    .await
-    .map(|_| ())
+    .await;
+    if let Err(e) = armed {
+        tracing::warn!(session_id = %timer.id, "timer re-arm failed: {e}");
+    }
 }
 
 async fn usage_of<S: SessionsContext>(state: &S, session_id: &str) -> Vec<Vec<UsageWindow>> {
@@ -515,25 +521,32 @@ async fn sweep_timers<S: SessionsContext>(state: &S) {
             return;
         }
     };
-    for timer in timers {
-        let snap = Snapshot {
-            status: &timer.status,
-            tempo: timer.tempo.as_deref(),
-            agent_state: timer.agent_state.as_deref(),
-            soft_limit_reason: timer.soft_limit_reason.as_deref(),
-            ended: timer.ended_at.is_some(),
-            ticks_sent: u32::try_from(timer.timer_ticks - 1).unwrap_or(0),
-            max_ticks: DEFAULT_MAX_TICKS,
-        };
-        match decide(&snap, &usage_of(state, &timer.id).await) {
-            None => fire(state, &timer.id, timer_prompt(Utc::now(), &timer.prompt)).await,
-            Some(Skip::UsageHigh) => {
-                if let Err(e) = rearm_later(state.pool(), &timer).await {
-                    tracing::warn!(session_id = %timer.id, "timer re-arm failed: {e}");
-                }
+    for timer in &timers {
+        send_timer(state, timer).await;
+    }
+}
+
+/// Wakes the session of a claimed timer; one that cannot be sent now stays set.
+pub async fn send_timer<S: SessionsContext>(state: &S, timer: &ClaimedTimer) {
+    let snap = Snapshot {
+        status: &timer.status,
+        tempo: timer.tempo.as_deref(),
+        agent_state: timer.agent_state.as_deref(),
+        soft_limit_reason: timer.soft_limit_reason.as_deref(),
+        ended: timer.ended_at.is_some(),
+        ticks_sent: u32::try_from(timer.timer_ticks - 1).unwrap_or(0),
+        max_ticks: DEFAULT_MAX_TICKS,
+    };
+    match decide(&snap, &usage_of(state, &timer.id).await) {
+        None => {
+            if !fire(state, &timer.id, timer_prompt(Utc::now(), &timer.prompt)).await {
+                rearm_later(state.pool(), timer, TIMER_AWAY_RETRY_SECS).await;
             }
-            Some(reason) => tracing::info!(session_id = %timer.id, ?reason, "timer dropped"),
         }
+        Some(Skip::UsageHigh) => {
+            rearm_later(state.pool(), timer, TIMER_USAGE_RETRY_SECS).await;
+        }
+        Some(reason) => tracing::info!(session_id = %timer.id, ?reason, "timer dropped"),
     }
 }
 
