@@ -58,7 +58,7 @@ class FakeSocket implements SocketLike {
 		this.readyState = 3;
 		this.onclose?.({} as CloseEvent);
 	}
-	asked(type: string): { type: string; conversation?: string; utterances?: number }[] {
+	asked(type: string): { type: string; conversation?: string; utterances?: number; heard?: string }[] {
 		return this.log
 			.filter((s): s is string => typeof s === 'string')
 			.map((s) => JSON.parse(s))

@@ -6,7 +6,7 @@ const ago = (min: number) => new Date(Date.now() - min * 60_000).toISOString();
 const at = (n: number) => SESSIONS[n].id as string;
 
 const LIST = [
-	{ kind: 'permission', ref_id: 'r1', session_id: at(1), session_label: 'shop', title: 'Bash', detail: 'git push origin main', cut: false, blocking: true, created_at: ago(3) },
+	{ kind: 'permission', ref_id: 'r1', session_id: at(1), session_label: 'shop', title: 'Bash', detail: 'git push', cut: false, blocking: true, created_at: ago(3) },
 	{ kind: 'question', ref_id: at(2), session_id: at(2), session_label: 'garden', title: 'Which colour should the button have?', cut: false, blocking: true, created_at: ago(9) },
 	{ kind: 'plan', ref_id: at(3), session_id: at(3), session_label: 'trip planner', title: 'Move the store to the new server', cut: true, blocking: true, created_at: ago(40) },
 	{ kind: 'user_action', ref_id: 'a1', session_id: at(4), session_label: 'house', title: 'Plug in the blue key', detail: 'Then press it once.', cut: false, blocking: false, created_at: ago(130) },
@@ -133,10 +133,10 @@ for (const [name, size] of [
 			const app = await open(page, [
 				long(5, `echo ${'安'.repeat(41)} && rm -rf ~`),
 				long(6, `echo ${'W'.repeat(41)} && rm -rf ~`),
-				long(7, 'git push origin main')
+				long(7, 'git push')
 			]);
 			await bell(page).click();
-			await expect(page.getByText('git push origin main')).toBeVisible();
+			await expect(page.getByText('git push')).toBeVisible();
 			await expect(page.getByRole('button', { name: 'Allow', exact: true })).toHaveCount(1);
 			// Text that turns out longer than expected: the press itself is refused.
 			await page.locator('[data-tsu="NotificationItem"] p').last().evaluate((el) => (el.style.cssText = 'display:block;height:1em;overflow:hidden;width:4em'));
