@@ -1,28 +1,49 @@
-use cctui_server_voice::Heir;
+use axum::http::StatusCode;
+use cctui_proto::api::auto_followup::SendFollowup;
+use cctui_server_sessions::auto_followup;
 use cctui_server_voice::context::VoiceContext;
 use cctui_server_voice::desk::Named;
 use cctui_server_voice::speech::{SpeechClient, SpeechConfig};
+use cctui_server_voice::{Delivery, Heir};
 use uuid::Uuid;
 
 use crate::state::AppState;
 use cctui_server_kernel::auth::AuthContext;
-use cctui_server_kernel::bus::BusError;
 use cctui_server_kernel::error::AppError;
+
+const HAND_OVER_WAIT: std::time::Duration = std::time::Duration::from_mins(10);
+const HAND_OVER_LOOK: std::time::Duration = std::time::Duration::from_secs(1);
 
 impl VoiceContext for AppState {
     async fn authorize_reply(&self, ctx: &AuthContext, session_id: &str) -> Result<(), AppError> {
         cctui_server_sessions::routes::sessions::authorize_reply(self, ctx, session_id).await
     }
 
-    async fn dispatch_reply(
+    async fn voice_reply(
         &self,
+        ctx: &AuthContext,
         session_id: &str,
         content: String,
-        ask_picks: Option<Vec<Vec<usize>>>,
-        turn_id: Option<Uuid>,
-    ) -> (Uuid, Result<(), BusError>) {
-        cctui_server_sessions::ws::dispatch_reply(self, session_id, content, ask_picks, turn_id)
-            .await
+    ) -> Result<Delivery, AppError> {
+        let auto = SendFollowup::Auto;
+        let routed = auto_followup::route(self, Some(ctx), session_id, auto, &content, None).await;
+        let op = match routed {
+            Ok(None) => {
+                let (_, sent) = cctui_server_sessions::ws::dispatch_reply(
+                    self, session_id, content, None, None,
+                )
+                .await;
+                return sent
+                    .map(|()| Delivery::Sent)
+                    .map_err(|e| AppError::new(StatusCode::BAD_GATEWAY, e.to_string()));
+            }
+            Ok(Some(followed)) => Some(followed.followup_id),
+            Err(e) if e.status() == StatusCode::CONFLICT => None,
+            Err(e) => return Err(e),
+        };
+        // Not in the voice socket: it may close before the follow-up is there.
+        tokio::spawn(hand_over(self.clone(), session_id.to_owned(), content, op));
+        Ok(Delivery::Handed)
     }
 
     async fn dispatch_interrupt(&self, session_id: &str, user_id: Uuid) -> Result<Uuid, AppError> {
@@ -58,6 +79,70 @@ impl VoiceContext for AppState {
 
     async fn speech_client(&self) -> Result<SpeechClient, AppError> {
         crate::routes::server_settings::speech_client(self).await
+    }
+}
+
+/// Where a message goes that a follow-up was to get.
+#[derive(Debug, PartialEq, Eq)]
+enum Destination {
+    /// The follow-up has it as its first instruction.
+    There,
+    Session(String),
+    /// The follow-up is still starting.
+    Later,
+}
+
+/// `op` is the follow-up that took the message along; `None` when another one
+/// was starting already.
+async fn destination(
+    pool: &sqlx::PgPool,
+    session_id: &str,
+    op: Option<Uuid>,
+) -> Result<Destination, sqlx::Error> {
+    let state: Option<String> = sqlx::query_scalar(
+        "SELECT state FROM session_followup_ops \
+          WHERE source_session_id = $1 AND ($2::uuid IS NULL OR id = $2) \
+          ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(session_id)
+    .bind(op)
+    .fetch_optional(pool)
+    .await?;
+    let here = || Destination::Session(session_id.to_owned());
+    Ok(match state.as_deref() {
+        Some("pending" | "queued") => Destination::Later,
+        Some("registered") if op.is_some() => Destination::There,
+        Some("registered") => {
+            heir(pool, session_id).await?.map_or_else(here, |heir| Destination::Session(heir.to.id))
+        }
+        _ => here(),
+    })
+}
+
+/// Sees to it that a message is delivered once, whatever becomes of the
+/// follow-up.
+async fn hand_over(state: AppState, session_id: String, content: String, op: Option<Uuid>) {
+    let deadline = tokio::time::Instant::now() + HAND_OVER_WAIT;
+    let to = loop {
+        match destination(&state.pool, &session_id, op).await {
+            Ok(Destination::There) => return,
+            Ok(Destination::Session(to)) => break to,
+            Ok(Destination::Later) if tokio::time::Instant::now() < deadline => {}
+            Ok(Destination::Later) => {
+                tracing::warn!(%session_id, "voice: the follow-up is still not there");
+                if op.is_some() {
+                    return;
+                }
+                break session_id.clone();
+            }
+            Err(err) => tracing::warn!(%session_id, %err, "voice: could not look for a follow-up"),
+        }
+        tokio::time::sleep(HAND_OVER_LOOK).await;
+    };
+    let (_, sent) =
+        cctui_server_sessions::ws::dispatch_reply(&state, &to, content, None, None).await;
+    if let Err(err) = sent {
+        tracing::warn!(session_id = %to, %err, "voice: a message for a follow-up was not delivered");
     }
 }
 
@@ -191,6 +276,24 @@ mod tests {
             .execute(&pool)
         };
         assert_eq!(heir(&pool, &ids[0]).await.unwrap(), None);
+        let here = Destination::Session(ids[3].clone());
+        assert_eq!(destination(&pool, &ids[3], None).await.unwrap(), here);
+        follow(3, 3, true, "pending").await.unwrap();
+        let op: Uuid =
+            sqlx::query_scalar("SELECT id FROM session_followup_ops WHERE source_session_id = $1")
+                .bind(&ids[3])
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        for (state, given) in [("pending", Destination::Later), ("failed", here)] {
+            sqlx::query("UPDATE session_followup_ops SET state = $2 WHERE id = $1")
+                .bind(op)
+                .bind(state)
+                .execute(&pool)
+                .await
+                .unwrap();
+            assert_eq!(destination(&pool, &ids[3], Some(op)).await.unwrap(), given, "{state}");
+        }
         follow(0, 1, true, "registered").await.unwrap();
         follow(1, 2, true, "registered").await.unwrap();
         follow(2, 3, false, "registered").await.unwrap();
@@ -201,6 +304,15 @@ mod tests {
                 .await
                 .unwrap();
         }
+        let kept = Destination::Session(ids[2].clone());
+        assert_eq!(destination(&pool, &ids[0], None).await.unwrap(), kept);
+        let taken: Uuid =
+            sqlx::query_scalar("SELECT id FROM session_followup_ops WHERE source_session_id = $1")
+                .bind(&ids[0])
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(destination(&pool, &ids[0], Some(taken)).await.unwrap(), Destination::There);
         let newest = heir(&pool, &ids[0]).await.unwrap().expect("a follow-up");
         assert_eq!((newest.to.id, newest.archived), (ids[2].clone(), true));
         assert_eq!(heir(&pool, &ids[2]).await.unwrap(), None, "a second session, no successor");

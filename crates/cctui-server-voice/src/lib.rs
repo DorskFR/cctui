@@ -39,8 +39,8 @@ use crate::speech::{SpeechClient, SpeechError, SttStream};
 use cctui_server_kernel::auth::{AuthContext, Keepalive, KeyKind, SocketCredential};
 use cctui_server_kernel::bus::{VOICE_WATCH_REFRESH, VoiceEvent};
 pub use engine::{
-    AudioStream, Block, Heir, Inbound, MERGE_GRACE, Outbound, Prefs, Signal, VoiceBackend,
-    picked_language, run_voice_loop,
+    AudioStream, Block, Delivery, Heir, Inbound, MERGE_GRACE, Outbound, Prefs, Signal,
+    VoiceBackend, picked_language, run_voice_loop,
 };
 use text::{UTTERANCE_SAMPLE_RATE, pcm16_to_wav};
 
@@ -180,13 +180,12 @@ impl<S: VoiceContext> VoiceBackend for ServerBackend<S> {
         skip_all,
         fields(code.function.name = "send_message", session_id = %self.session_id),
     )]
-    async fn send_message(&self, to: Option<String>, text: String) -> Result<(), String> {
+    async fn send_message(&self, to: Option<String>, text: String) -> Result<Delivery, String> {
         let to = to.as_deref().unwrap_or(&self.session_id);
         if to != self.session_id {
             self.authorize(to).await?;
         }
-        let (_, dispatch) = self.state.dispatch_reply(to, text, None, None).await;
-        dispatch.map_err(|e| e.to_string())
+        self.state.voice_reply(&self.ctx, to, text).await.map_err(|e| e.to_string())
     }
 
     #[tracing::instrument(
