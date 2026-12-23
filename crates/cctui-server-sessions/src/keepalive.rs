@@ -437,9 +437,10 @@ pub async fn arm_timer(
     Ok(armed.is_some())
 }
 
-/// A state of `working` or a tempo of `blocked` can be Claude's verdict on the
-/// task, read from how the last reply ends, with no turn running. A timer the
-/// session set for itself waits only for a turn or an open prompt.
+/// Waits only for a turn or an open prompt.
+///
+/// `working` and `blocked` can also be Claude's verdict on the task, read from
+/// how the last reply ends, with no turn running.
 pub const TIMER_CLAIM_SQL: &str = "WITH due AS ( \
         SELECT t.session_id, t.timer_prompt FROM session_timers t \
         JOIN sessions s ON s.id = t.session_id \

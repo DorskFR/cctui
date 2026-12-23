@@ -60,8 +60,9 @@ async fn a_timer_under_the_ttl_arms_a_tick_the_sweep_claims_once() {
                VALUES ($1, 'question', '', '{}'::jsonb)";
     let tool = "INSERT INTO stream_events (session_id, event_type, payload) \
                 VALUES ($1, 'tool_use', '{}'::jsonb)";
-    let reply = "INSERT INTO stream_events (session_id, event_type, payload) \
-                 VALUES ($1, 'message', '{\"role\": \"assistant\", \"text\": \"ok\"}'::jsonb)";
+    let reply = "INSERT INTO stream_events (session_id, event_type, turn_id, payload) \
+                 VALUES ($1, 'message', gen_random_uuid(), \
+                 '{\"role\": \"assistant\", \"text\": \"ok\"}'::jsonb)";
     let close = "DELETE FROM open_prompts WHERE session_id = $1";
     for (tempo, state, change, fires) in [
         ("active", "working", reply, false),
