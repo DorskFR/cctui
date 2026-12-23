@@ -1345,6 +1345,9 @@ fn spawn_reaper_sweeps(state: &AppState) {
         cctui_server_dispatch::dispatch_liveness::sweep(&state).await;
     });
     if Task::AutoResume.enabled(features) {
+        spawn_sweep(state, "context_full", |state| async move {
+            cctui_server_sessions::context_full::sweep(&state).await;
+        });
         spawn_sweep(state, "auto_resume", |state| async move { auto_resume::sweep(&state).await });
     }
     if Task::AutoRedeem.enabled(features) {

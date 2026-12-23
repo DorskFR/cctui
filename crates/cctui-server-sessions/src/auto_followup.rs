@@ -360,12 +360,13 @@ pub async fn route<S: SessionsContext>(
             return Ok(None);
         }
     };
-    if !fires(followup, text, measured.context_tokens, measured.at) {
+    let missed = crate::context_full::missed(state.pool(), session_id).await;
+    if missed.is_none() && !fires(followup, text, measured.context_tokens, measured.at) {
         return Ok(None);
     }
     let Some(ctx) = acting_ctx(state, caller, measured.owner).await? else { return Ok(None) };
     let req = FollowupRequest {
-        instruction: text.to_owned(),
+        instruction: crate::context_full::instruction(&missed.unwrap_or_default(), Some(text)),
         reason: FollowupReason::Auto,
         archive_source: true,
         idempotency_key: key_for(message_key),
