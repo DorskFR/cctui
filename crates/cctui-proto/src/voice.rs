@@ -65,7 +65,7 @@ pub enum VoiceClientMsg {
         again: bool,
         /// Lines of the current reply an earlier connection already read out.
         #[serde(default, skip_serializing_if = "String::is_empty")]
-        #[ts(optional, as = "Option<String>")]
+        #[cfg_attr(test, ts(optional, as = "Option<String>"))]
         heard: String,
     },
     /// Preferences for the rest of the connection; each field keeps its
