@@ -20,7 +20,7 @@
 	} from '#lib/plugins/types.ts';
 	import { m } from '#lib/paraglide/messages.js';
 
-	let { plugin, module, session, params = {}, onclose
+	let { plugin, module, session, params = {}, onclose, beside = $bindable(false)
 
 	/** Validated bundle; its `sessionPane` is what gets mounted. */
 	/** From the message action that opened the pane; empty from the header. */
@@ -30,6 +30,9 @@
 		session: PluginSession;
 		params?: Record<string, string>;
 		onclose: () => void;
+		/** Set once the pane sits next to an overlay drawer; stays false in a
+		 *  docked or tiled conversation. */
+		beside?: boolean;
 	} = $props();
 
 	const DEFAULT_PX = 480;
@@ -55,6 +58,21 @@
 	let viewportWidth = $state(0);
 	const maxPx = $derived(maxDockWidth(viewportWidth));
 
+	let host = $state<HTMLElement>();
+	let drawerWidth = $state(0);
+	// Measured, not read from the kit: the panel reports its width only while it
+	// is dragged, not when it opens at a stored one.
+	$effect(() => {
+		const drawer = host?.closest<HTMLElement>('[role="dialog"]');
+		if (!drawer) return;
+		const observer = new ResizeObserver(() => {
+			drawerWidth = drawer.getBoundingClientRect().width;
+			beside = true;
+		});
+		observer.observe(drawer, { box: 'border-box' });
+		return () => observer.disconnect();
+	});
+
 	// Same breakpoint as the drawer's fullWidthBelow: under it the pane takes
 	// the whole drawer, so there is nothing to resize.
 	const narrowQuery = new MediaQuery('(max-width: 959px)');
@@ -64,9 +82,13 @@
 <svelte:window bind:innerWidth={viewportWidth}></svelte:window>
 
 <aside
+	bind:this={host}
 	class="host"
 	class:narrow
+	class:beside={beside && !narrow}
 	style:--plugin-pane-w="{width}px"
+	style:--plugin-pane-min-w="{DOCK_MIN_PX}px"
+	style:--drawer-current-w="{drawerWidth}px"
 	aria-label={plugin.name}
 	data-journey="plugin-pane"
 	data-plugin={plugin.id}
@@ -107,16 +129,23 @@
 </aside>
 
 <style>
-	/* Flush against the drawer's outer edge: the drawer is a fixed panel whose
-	   width the kit publishes as --panel-current-width. */
 	.host {
 		position: fixed;
 		top: 0;
 		bottom: 0;
-		right: min(var(--panel-current-width), 100vw);
-		width: min(var(--plugin-pane-w), calc(100vw - var(--panel-current-width)));
 		background: var(--bg);
 		box-shadow: var(--shadow-lg);
+	}
+	/* Flush against the drawer's outer edge. When the drawer leaves less than the
+	   minimum width, the pane overlaps it rather than shrink to a sliver.
+	   Percentages, not 100vw, which would include the reserved scrollbar gutter. */
+	.host.beside {
+		z-index: 1;
+		right: min(var(--drawer-current-w), calc(100% - var(--plugin-pane-min-w)));
+		width: min(
+			var(--plugin-pane-w),
+			max(var(--plugin-pane-min-w), calc(100% - var(--drawer-current-w)))
+		);
 	}
 	.host.narrow {
 		position: relative;

@@ -101,6 +101,8 @@
 		if (canFollowup) onFollowup?.(session, instruction, files);
 	};
 
+	let pluginBeside = $state(false);
+
 	/** The open prompts show above the composer instead of at the transcript's end. */
 	let needsYouOpen = $state(false);
 	$effect(() => {
@@ -125,6 +127,7 @@
 				{session}
 				params={plugins.open.params}
 				onclose={() => plugins.close()}
+				bind:beside={pluginBeside}
 			/>
 		{/key}
 	{/if}
@@ -132,6 +135,7 @@
 	<div
 		class="drawer"
 		class:plugin-open={plugins.current !== null}
+		class:plugin-beside={plugins.current !== null && pluginBeside}
 		data-journey="conversation"
 		onkeydown={guardEscape}
 	>
@@ -326,6 +330,11 @@
 		overflow: clip;
 		background: var(--bg);
 		padding-top: var(--safe-top);
+	}
+	/* Keeps the conversation's own layers under the pane; raising the pane instead
+	   would put it over the drawer's resize grip. */
+	.drawer.plugin-beside {
+		isolation: isolate;
 	}
 	@media (max-width: 959px) {
 		.drawer.plugin-open {
