@@ -5,6 +5,8 @@ use uuid::Uuid;
 use super::{NOTICE, instruction, missed, sweep};
 use crate::state::AppState;
 
+type Down = tokio::sync::mpsc::Receiver<cctui_proto::ws::DaemonFrameDown>;
+
 struct Fixture {
     state: AppState,
     pool: PgPool,
@@ -12,6 +14,8 @@ struct Fixture {
     session: String,
     /// A sweep of another test leaves fresh notices alone.
     age_secs: f64,
+    /// Holds the connection the follow-up is launched over.
+    _daemon: tokio::task::JoinHandle<Down>,
 }
 
 async fn fixture(name: &str, age_secs: f64) -> Option<Fixture> {
@@ -36,12 +40,9 @@ async fn fixture(name: &str, age_secs: f64) -> Option<Fixture> {
     .await
     .unwrap();
     let state = AppState::for_test(pool.clone());
-    drop(cctui_server_sessions::routes::fs::answer_list_dirs(
-        &state,
-        owner.machine,
-        Ok(Vec::new()),
-    ));
-    Some(Fixture { state, pool, user: owner.user, session, age_secs })
+    let daemon =
+        cctui_server_sessions::routes::fs::answer_list_dirs(&state, owner.machine, Ok(Vec::new()));
+    Some(Fixture { state, pool, user: owner.user, session, age_secs, _daemon: daemon })
 }
 
 impl Fixture {
