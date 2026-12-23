@@ -22,6 +22,7 @@
 		Button,
 		IconButton,
 		InputGroup,
+		Text,
 		formatTimestamp,
 		type MenuItem
 	} from '@dorsk/tsumikit';

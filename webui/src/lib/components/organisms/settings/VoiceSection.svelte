@@ -60,6 +60,10 @@
 		{ value: 'normal', label: m.settings_voice_style_normal() },
 		{ value: 'verbose', label: m.settings_voice_style_verbose() }
 	];
+	const PHONE_SPEAKERS = [
+		{ value: 'mic', label: m.settings_voice_phone_speaker_auto() },
+		{ value: 'media', label: m.settings_voice_phone_speaker_media() }
+	];
 	const END_OF_TURN = END_OF_TURN_MS.map((ms) => ({ value: String(ms), label: `${ms / 1000} s` }));
 	const pick = (e: Event) => (e.currentTarget as HTMLSelectElement).value;
 
@@ -139,16 +143,15 @@
 				</SettingRow>
 			{/if}
 			{#if caps.live && micBindsSpeaker()}
-				<SettingRow label={m.settings_voice_speaker_label()} help={m.settings_voice_phone_speaker_help()}>
-					<Select
-						value={settings.voice.phoneHeadphones ? 'media' : ''}
-						style="width:100%"
-						aria-label={m.settings_voice_speaker_label()}
-						onchange={(e: Event) => settings.setVoice({ phoneHeadphones: pick(e) === 'media' })}
-					>
-						<option value="">{m.settings_voice_phone_speaker_auto()}</option>
-						<option value="media">{m.settings_voice_phone_speaker_media()}</option>
-					</Select>
+				<SettingRow label={m.settings_voice_speaker_label()} help={m.settings_voice_phone_speaker_help()} selfLabelled>
+					<SegmentedControl
+						options={PHONE_SPEAKERS}
+						label={m.settings_voice_speaker_label()}
+						bind:value={
+							() => (settings.voice.phoneHeadphones ? 'media' : 'mic'),
+							(v) => settings.setVoice({ phoneHeadphones: v === 'media' })
+						}
+					/>
 				</SettingRow>
 			{/if}
 			{#if caps.stt}

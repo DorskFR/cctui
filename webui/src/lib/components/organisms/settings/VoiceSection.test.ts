@@ -68,10 +68,9 @@ describe('VoiceSection follows the speech capabilities', () => {
 	it('offers a phone its headphones instead of a list of speakers', () => {
 		phone.is = true;
 		render(true, true);
-		const select = document.querySelector<HTMLSelectElement>('select[aria-label="Speaker"]')!;
-		expect([...select.options].map((o) => o.value)).toEqual(['', 'media']);
-		select.value = 'media';
-		select.dispatchEvent(new Event('change', { bubbles: true }));
+		expect(document.querySelector('select[aria-label="Speaker"]')).toBeNull();
+		[...document.querySelectorAll<HTMLElement>('[role="radio"]')].find((o) => o.textContent?.trim() === 'Headphones')!.click();
+		flushSync();
 		expect(settings.voice).toMatchObject({ phoneHeadphones: true });
 		expect(settings.voice.speakerId).toBeUndefined();
 		settings.setVoice({ phoneHeadphones: false });
