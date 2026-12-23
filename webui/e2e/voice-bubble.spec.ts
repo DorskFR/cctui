@@ -458,6 +458,32 @@ test('each bubble shows the account its session runs on', async ({ page }) => {
 	}
 });
 
+test('what a bubble shows sits in its centre', async ({ page }) => {
+	await page.setViewportSize({ width: 411, height: 844 });
+	const socks = await setup(page, {}, [WORK, call(4, 'Home', 1)]);
+	const accounts = SESSIONS.map((s) => ({ ...s, account_name: 'personal' }));
+	await page.route(/\/api\/v1\/sessions(\?|$)/, (route) => route.fulfill({ json: { sessions: accounts } }));
+	const centred = async (inner: Locator, outer: Locator, what: string) => {
+		const [a, b] = [(await inner.boundingBox())!, (await outer.boundingBox())!];
+		expect(Math.abs(a.x + a.width / 2 - b.x - b.width / 2), `${what}, sideways`).toBeLessThanOrEqual(0.5);
+		expect(Math.abs(a.y + a.height / 2 - b.y - b.height / 2), `${what}, up or down`).toBeLessThanOrEqual(0.5);
+	};
+	await goVoice(page, 1);
+	const talking = bubble(page);
+	await centred(talking.locator('.letter'), talking.locator('.face'), 'letter while listening');
+	await centred(named(page, 4).locator('.letter'), named(page, 4).locator('.face'), 'letter of the other one');
+	await centred(talking.locator('.acct > *'), talking.locator('.account'), 'account');
+	const text = 'Two things are left. '.repeat(12);
+	socks[0].ws.send(JSON.stringify({ type: 'speak_start', line_id: '1-1', text, session_id: WORK.id }));
+	socks[0].ws.send(REPLY);
+	socks[0].ws.send(JSON.stringify({ type: 'speak_end', line_id: '1-1' }));
+	await expect(talking).toHaveClass(/speaking/, { timeout: 15_000 });
+	await centred(talking.locator('.letter'), talking.locator('.face'), 'letter while it speaks');
+	await menu(page, 'Mute');
+	await centred(talking.locator('button svg'), talking.locator('.face'), 'crossed-out microphone');
+	if (SHOTS) await page.screenshot({ path: `${SHOTS}/centred.png` });
+});
+
 test('a renewed session keeps its bubble where it was, also after a reload', async ({ page }) => {
 	const socks = await setup(page, {}, [WORK, call(4, 'Home', 1)]);
 	let stored = { voice: { sessions: [WORK, call(4, 'Home', 1)] } };
