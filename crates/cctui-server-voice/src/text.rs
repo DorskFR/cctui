@@ -228,6 +228,28 @@ fn fences_closed(text: &str) -> bool {
     ["```", "~~~"].into_iter().all(|m| text.matches(m).count() % 2 == 0)
 }
 
+/// `text` as it sounds: its words, without markdown, case or punctuation.
+fn words(text: &str) -> Vec<String> {
+    strip_markdown(text)
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// The sentences of `block` that `said` does not hold, one per line.
+#[must_use]
+pub fn unsaid(said: &str, block: &str) -> String {
+    let said = words(said);
+    let block = SentenceBuffer::default().without_status(block);
+    let mut sentences = split_sentences(&strip_markdown(&block));
+    sentences.retain(|sentence| {
+        let new = words(sentence);
+        !new.is_empty() && !said.windows(new.len()).any(|w| w == new)
+    });
+    sentences.join("\n")
+}
+
 /// Accumulates streamed markdown and yields sentences as they complete, so
 /// speech can start before the block ends.
 ///
@@ -400,6 +422,18 @@ pub fn pcm16_to_wav(pcm: &[u8], sample_rate: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_sentences_not_said_yet_are_left_of_a_block() {
+        let block = "First we look at **the plan** together.\n\n- Then we build the whole thing.\n- At last we ship it to everyone.";
+        assert_eq!(unsaid(block, block), "");
+        let gap = "First we look at the plan together. At last we ship it to everyone.";
+        assert_eq!(unsaid(gap, block), "Then we build the whole thing.");
+        let again = format!("First we look at\n{block}");
+        assert_eq!(unsaid(&again, block), "");
+        assert_eq!(unsaid("Something else was said before.", "It is noon."), "It is noon.");
+        assert_eq!(unsaid("", "It is noon."), "It is noon.");
+    }
 
     #[test]
     fn markdown_is_reduced_to_prose() {

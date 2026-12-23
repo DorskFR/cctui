@@ -17,7 +17,7 @@ use super::audio::{MAX_CHUNK_BYTES, split_utterance};
 use super::desk::{Desk, Named, Route, SharedDesk, spoken_name};
 use super::mainline::{Delta, MainThread, squash};
 use super::resume::Claim;
-use super::text::{SentenceBuffer, spoken_prompt};
+use super::text::{SentenceBuffer, spoken_prompt, unsaid};
 use crate::speech::{SpeechError, SttEvent, SttStream};
 
 pub type AudioStream = BoxStream<'static, Result<Bytes, String>>;
@@ -1033,6 +1033,8 @@ struct Engine<B: VoiceBackend> {
     /// Final blocks read since the last prompt, so one delivered again is not
     /// read again.
     blocks: Vec<BlockKey>,
+    /// Lines of this reply the connection before this one read out.
+    heard: String,
     /// When a quiet stream speaks its buffered tail.
     pause_at: Option<Instant>,
     turn_active: bool,
@@ -1090,6 +1092,7 @@ impl<B: VoiceBackend> Engine<B> {
             ahead: String::new(),
             delta_item: None,
             blocks: Vec::new(),
+            heard: String::new(),
             pause_at: None,
             turn_active: false,
             speaking: false,
@@ -1180,6 +1183,7 @@ impl<B: VoiceBackend> Engine<B> {
                 self.turns.sent();
                 self.turn_active = true;
                 self.blocks.clear();
+                self.heard.clear();
                 self.main.new_turn();
                 let ready = self.main.prompt(&message);
                 self.play(ready).await;
@@ -1283,7 +1287,8 @@ impl<B: VoiceBackend> Engine<B> {
         self.emit_state().await;
     }
 
-    async fn resume(&self, conversation: &str, utterances: u32, again: bool) {
+    async fn resume(&mut self, conversation: &str, utterances: u32, again: bool, heard: String) {
+        self.heard = heard;
         let claim = self.backend.take_over(conversation, utterances, again).await;
         let utterances = claim.base();
         *self.claim.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(claim);
@@ -1292,8 +1297,8 @@ impl<B: VoiceBackend> Engine<B> {
 
     async fn control(&mut self, msg: VoiceClientMsg) {
         match msg {
-            VoiceClientMsg::Resume { conversation, utterances, again } => {
-                self.resume(&conversation, utterances, again).await;
+            VoiceClientMsg::Resume { conversation, utterances, again, heard } => {
+                self.resume(&conversation, utterances, again, heard).await;
             }
             VoiceClientMsg::Interrupt {} => self.barge_in().await,
             VoiceClientMsg::SendNow {} => {
@@ -1585,7 +1590,7 @@ impl<B: VoiceBackend> Engine<B> {
                 return;
             }
         } else if self.ended.trim().is_empty() {
-            self.sentences.push(content);
+            self.sentences.push(&unsaid_of(&self.heard, content));
             self.ahead = squash(content);
         } else {
             let (later, missed) = reconcile(&self.ended, content);
@@ -1605,6 +1610,9 @@ impl<B: VoiceBackend> Engine<B> {
 
     async fn turn_end(&mut self) {
         self.main.new_turn();
+        if !self.blocks.is_empty() {
+            self.heard.clear();
+        }
         let id = self.turns.end();
         if !self.streamed.trim().is_empty() {
             self.ended = std::mem::take(&mut self.streamed);
@@ -1641,6 +1649,7 @@ impl<B: VoiceBackend> Engine<B> {
 /// text later blocks still account for, and the part of the block its
 /// deltas never carried.
 fn reconcile(streamed: &str, block: &str) -> (String, String) {
+    let raw = (streamed, block);
     let (streamed, block) = (squash(streamed), squash(block));
     if let Some(later) = streamed.strip_prefix(block.as_str()) {
         return (later.trim_start().to_owned(), String::new());
@@ -1651,7 +1660,24 @@ fn reconcile(streamed: &str, block: &str) -> (String, String) {
     if block.ends_with(streamed.as_str()) {
         return (String::new(), String::new());
     }
-    near_split(&streamed, &block).unwrap_or((streamed, block))
+    if let Some(split) = near_split(&streamed, &block) {
+        return split;
+    }
+    let missed = unsaid(raw.0, raw.1);
+    tracing::info!(
+        streamed = streamed.len(),
+        block = block.len(),
+        missed = missed.len(),
+        "voice: a block differs from its stream"
+    );
+    // On a line of its own: what is still buffered may end inside a word.
+    let missed = if missed.is_empty() { missed } else { format!("\n{missed}") };
+    (streamed, missed)
+}
+
+/// `content` without what `heard` already holds; all of it when nothing was heard.
+fn unsaid_of(heard: &str, content: &str) -> String {
+    if heard.trim().is_empty() { content.to_owned() } else { unsaid(heard, content) }
 }
 
 /// How many bytes of `text` repeat `ahead`, whitespace aside, consuming them
@@ -2453,8 +2479,12 @@ mod tests {
     /// A connection of conversation "c", and what `resumed` told it.
     async fn resume(mock: &Arc<Mock>, conversation: &str, utterances: u32) -> (Harness, u32) {
         let mut h = connect(mock.clone(), merging());
-        let resume =
-            VoiceClientMsg::Resume { conversation: conversation.into(), utterances, again: true };
+        let resume = VoiceClientMsg::Resume {
+            conversation: conversation.into(),
+            utterances,
+            again: true,
+            heard: String::new(),
+        };
         h.inbound.send(Inbound::Control(resume)).await.unwrap();
         let resumed = |f: &Outbound| match f {
             Outbound::Control(VoiceServerMsg::Resumed { utterances }) => Some(*utterances),
@@ -2940,6 +2970,69 @@ mod tests {
         h.collect_until(|f| *f == state(VoiceState::Listening)).await;
         h.quiet().await;
         assert_eq!(Mock::log(&h.mock.synthesized), SHORT_SPOKEN);
+    }
+
+    const PLAN: [&str; 3] = [
+        "First we look at the plan we made together yesterday.",
+        "Then we build the whole thing in one long afternoon.",
+        "At last we ship it to everyone who waited for it.",
+    ];
+
+    async fn plan_block(h: &mut Harness) -> Vec<String> {
+        h.signals.send(Signal::Text(PLAN.join(" ").as_str().into())).await.unwrap();
+        h.signals.send(Signal::TurnEnd).await.unwrap();
+        h.collect_until(|f| *f == state(VoiceState::Listening)).await;
+        h.quiet().await;
+        Mock::log(&h.mock.synthesized)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_piece_lost_from_the_stream_does_not_read_the_reply_again() {
+        let mut h = start(Mock::default(), Prefs::default()).await;
+        h.signals.send(delta("m:0", &format!("{} ", PLAN[0]))).await.unwrap();
+        h.signals.send(delta("m:0", &format!("{} ", PLAN[2]))).await.unwrap();
+        assert_eq!(plan_block(&mut h).await, vec![PLAN[0], PLAN[2], PLAN[1]]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_picture_whose_link_was_rewritten_does_not_read_the_reply_again() {
+        let mut h = start(Mock::default(), Prefs::default()).await;
+        let with = |link: &str| format!("{} ![shot]({link}) {}", PLAN[0], PLAN[1]);
+        h.signals.send(delta("m:0", &with("/tmp/a.png"))).await.unwrap();
+        let stored = with("cctui-img://0123456789abcdef0123456789abcdef0123456789abcdef");
+        h.signals.send(Signal::Text(stored.as_str().into())).await.unwrap();
+        h.signals.send(Signal::TurnEnd).await.unwrap();
+        h.collect_until(|f| *f == state(VoiceState::Listening)).await;
+        h.quiet().await;
+        let spoken = Mock::log(&h.mock.synthesized).join(" ");
+        assert_eq!(spoken.matches(PLAN[0]).count(), 1, "{spoken}");
+        assert_eq!(spoken.matches(PLAN[1]).count(), 1, "{spoken}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_tried_again_does_not_read_the_reply_again() {
+        let mut h = start(Mock::default(), Prefs::default()).await;
+        h.signals.send(delta("m:0", &format!("{} Then we", PLAN[0]))).await.unwrap();
+        h.signals.send(delta("m:1", &PLAN.join(" "))).await.unwrap();
+        let spoken = plan_block(&mut h).await;
+        let count = |line: &str| spoken.iter().filter(|s| s.contains(line)).count();
+        assert_eq!((count(PLAN[1]), count(PLAN[2])), (1, 1), "{spoken:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_connection_reads_only_the_rest_of_the_reply() {
+        let mut h = start(Mock::default(), Prefs::default()).await;
+        let resume = VoiceClientMsg::Resume {
+            conversation: "c".into(),
+            utterances: 0,
+            again: true,
+            heard: PLAN[..2].join("\n"),
+        };
+        h.inbound.send(Inbound::Control(resume)).await.unwrap();
+        h.collect_until(|f| matches!(f, Outbound::Control(VoiceServerMsg::Resumed { .. }))).await;
+        assert_eq!(plan_block(&mut h).await, vec![PLAN[2]]);
+        h.signals.send(Signal::TurnStart("again".into())).await.unwrap();
+        assert_eq!(plan_block(&mut h).await.len(), 4, "a later reply is read in full");
     }
 
     #[tokio::test(start_paused = true)]

@@ -12,7 +12,11 @@ utterances: number,
 /**
  * There was a connection before this one, perhaps to another pod.
  */
-again: boolean, } | { "type": "mode", barge_in?: boolean | null, spoken_style?: SpokenStyle | null, voice?: string | null, 
+again: boolean, 
+/**
+ * Lines of the current reply an earlier connection already read out.
+ */
+heard?: string, } | { "type": "mode", barge_in?: boolean | null, spoken_style?: SpokenStyle | null, voice?: string | null, 
 /**
  * Spoken language, e.g. `fr`; empty or `auto` for the instance default.
  */

@@ -63,6 +63,10 @@ pub enum VoiceClientMsg {
         /// There was a connection before this one, perhaps to another pod.
         #[serde(default)]
         again: bool,
+        /// Lines of the current reply an earlier connection already read out.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        #[ts(optional, as = "Option<String>")]
+        heard: String,
     },
     /// Preferences for the rest of the connection; each field keeps its
     /// previous value when absent.
@@ -192,7 +196,12 @@ mod tests {
         let resume: VoiceClientMsg = serde_json::from_str(takeover).unwrap();
         assert_eq!(
             resume,
-            VoiceClientMsg::Resume { conversation: "c".into(), utterances: 2, again: false }
+            VoiceClientMsg::Resume {
+                conversation: "c".into(),
+                utterances: 2,
+                again: false,
+                heard: String::new()
+            }
         );
         let dealt = serde_json::to_string(&VoiceServerMsg::Resumed { utterances: 3 }).unwrap();
         assert_eq!(dealt, r#"{"type":"resumed","utterances":3}"#);
