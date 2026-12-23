@@ -4,14 +4,13 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use kagi::{
-    Ceremony, CeremonyStore, CredentialStore, Error, Kagi, Limits, Passkey, Removal, ResidentKey,
-    Settings, StoreError, StoredPasskey, Url, Uuid,
+    AndroidApp, Ceremony, CeremonyStore, CredentialStore, Error, Kagi, Limits, Passkey, Removal,
+    ResidentKey, Settings, StoreError, StoredPasskey, Url, Uuid,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 
-use cctui_server_kernel::android_apps::AndroidApp;
 use cctui_server_kernel::auth::AuthContext;
 use cctui_server_kernel::key_authority::{Provisioner, lock_caller};
 

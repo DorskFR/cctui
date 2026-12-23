@@ -1968,6 +1968,40 @@ describe('LiveVoice with several sessions', () => {
 		many.voice.stop();
 	});
 
+	it('takes the setting on at once, in the same conversation', async () => {
+		vi.useFakeTimers();
+		const h = harness();
+		await h.voice.start('a');
+		const first = h.socket;
+		first?.open();
+		await h.settle();
+		h.voice.setMulti(true);
+		vi.advanceTimersByTime(500);
+		expect(h.socket).not.toBe(first);
+		expect(h.socket?.url).toContain('session=a&multi=true');
+		h.socket?.open();
+		expect(h.socket?.asked('resume')[0]).toMatchObject({
+			conversation: first?.asked('resume')[0].conversation,
+			again: true
+		});
+		expect(h.voice.several).toBe(true);
+		h.voice.stop();
+		vi.useRealTimers();
+	});
+
+	it('asks for a session picked by hand only when there may be several', async () => {
+		for (const multi of [true, false]) {
+			const h = harness({ multi });
+			await h.voice.start('a');
+			h.socket?.open();
+			await h.settle();
+			h.voice.focus('a');
+			h.voice.focus('b');
+			expect(h.socket?.asked('focus')).toEqual(multi ? [{ type: 'focus', session_id: 'b' }] : []);
+			h.voice.stop();
+		}
+	});
+
 	it('goes on with the session the server moved to, there after a reconnect too', async () => {
 		vi.useFakeTimers();
 		const moved = vi.fn();

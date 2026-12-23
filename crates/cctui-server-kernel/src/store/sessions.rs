@@ -224,6 +224,12 @@ pub async fn descendants(exec: impl PgExecutor<'_>, root: &str) -> Result<Vec<Ch
     .await
 }
 
+/// SQL: session `s` is the child of a session that can still answer it. What such
+/// a child waits for is its parent's to give, not the user's.
+pub const ANSWERS_TO_PARENT: &str = "EXISTS (SELECT 1 FROM sessions p WHERE p.id = s.parent_id \
+     AND p.status NOT IN ('archived', 'ended', 'failed') \
+     AND COALESCE(s.metadata->>'relation', '') NOT IN ('fork', 'followup'))";
+
 /// Archived descendants that own a claude job and so need a `Remove` of their
 /// own, keeping the deepest-first order of [`descendants`].
 #[must_use]

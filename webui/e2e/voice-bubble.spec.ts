@@ -197,6 +197,30 @@ test.describe('several sessions', () => {
 		expect(await mics(page)).toBe(1);
 	});
 
+	test('a tap in the bubble moves voice to the session on screen', async ({ page }) => {
+		const socks = await setup(page, { voice: { multi: true } });
+		const asked: string[] = [];
+		await goVoice(page, 1);
+		socks[0].ws.onMessage((m) => {
+			if (typeof m === 'string' && m.includes('"focus"')) asked.push(JSON.parse(m).session_id);
+		});
+		await visit(page, '/sessions');
+		const here = bubble(page).getByRole('button', { name: 'Talk with the session on screen' });
+		await expect(bubble(page)).toBeVisible();
+		await expect(here).toHaveCount(0);
+		await visit(page, at(4));
+		await waitForDrawerOpen(page);
+		await expect(here).toBeVisible();
+		expect((await here.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+		await apart(bubble(page), page.locator('[data-journey="composer"]'));
+		if (SHOTS) await page.screenshot({ path: `${SHOTS}/several-tap.png` });
+		await here.click();
+		await expect.poll(() => asked).toEqual([SESSIONS[4].id]);
+		socks[0].ws.send(JSON.stringify({ type: 'session', session_id: SESSIONS[4].id, name: SESSIONS[4].name }));
+		await expect(bar(page)).toContainText('Listening');
+		await expect(bubble(page)).toHaveCount(0);
+	});
+
 	test('it is off until turned on in the settings', async ({ page }) => {
 		const socks = await setup(page);
 		await page.goto('/settings#voice');

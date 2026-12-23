@@ -123,6 +123,25 @@ pub struct EventRetentionRequest {
     pub days: Option<u32>,
 }
 
+/// How many sessions a room may hold, `GET /admin/instance/room-limit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct RoomLimitInfo {
+    pub max_members: u32,
+    pub default_max_members: u32,
+    /// The highest value the setting takes.
+    pub ceiling: u32,
+    /// `settings` once an admin saved a value, else `default`.
+    pub source: SettingSource,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct RoomLimitRequest {
+    /// `null` clears the saved value, restoring the default.
+    pub max_members: Option<u32>,
+}
+
 /// Non-secret part of the `speech` instance setting.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS), ts(export))]

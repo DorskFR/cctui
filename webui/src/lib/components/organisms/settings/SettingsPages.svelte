@@ -26,6 +26,7 @@
 	import SpawnLimitsGroup from './SpawnLimitsGroup.svelte';
 	import UploadsSection from './UploadsSection.svelte';
 	import EventRetentionGroup from './EventRetentionGroup.svelte';
+	import RoomLimitGroup from './RoomLimitGroup.svelte';
 	import UpstreamHostsGroup from './UpstreamHostsGroup.svelte';
 	import SpeechGroup from './SpeechGroup.svelte';
 	import PluginsAdminGroup from './PluginsAdminGroup.svelte';
@@ -115,6 +116,11 @@
 				{#if hasFeature('uploads')}
 					<EditorRow label={m.settings_nav_uploads()} help={m.settings_limits_desc()} admin>
 						<UploadsSection {isAdmin} />
+					</EditorRow>
+				{/if}
+				{#if hasFeature('rooms')}
+					<EditorRow label={m.settings_room_limit_title()} help={m.settings_sheet_room_limit_help()} server admin>
+						<RoomLimitGroup />
 					</EditorRow>
 				{/if}
 				<EditorRow

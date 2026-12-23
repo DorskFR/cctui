@@ -255,12 +255,13 @@ export interface SeenRow {
 }
 
 /** The open panel's rows. Nothing moves up into the place of a row that was
- *  answered, and what arrives goes to the end. */
+ *  answered, and what arrives is held in `fresh` until the user asks for it.
+ *  With nothing left to answer there is nothing to protect: it shows at once. */
 export function followRows(
 	seen: SeenRow[],
 	items: WaitingItem[],
 	stateOf: (id: string) => string
-): SeenRow[] {
+): { rows: SeenRow[]; fresh: number } {
 	const open = new Map(items.map((i) => [waitingId(i), i]));
 	const rows = seen.map((r) => {
 		const id = waitingId(r.item);
@@ -268,7 +269,8 @@ export function followRows(
 		open.delete(id);
 		return now ? { item: now } : { item: r.item, state: r.state ?? stateOf(id) };
 	});
-	return [...rows, ...[...open.values()].map((item) => ({ item }))];
+	if (open.size && rows.every((r) => r.state)) return { rows: items.map((item) => ({ item })), fresh: 0 };
+	return { rows, fresh: open.size };
 }
 
 let socket: WaitingSource | null = null;

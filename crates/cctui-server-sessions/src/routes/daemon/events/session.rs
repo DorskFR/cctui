@@ -295,6 +295,7 @@ async fn on_session_started<S: SessionsContext>(
     }
     if features.contains(Feature::Automation) {
         crate::followup::claim_intent(state.pool(), &local_id, spawn_key_hint.as_deref()).await;
+        crate::handover::adopt_orphans(state, &local_id).await;
     }
     claim_context(state, &local_id, spawn_key_hint.as_deref()).await;
     state.claim_spawner(&local_id, spawn_key_hint.as_deref()).await;

@@ -9,7 +9,7 @@
 	import PlanCard from '#lib/components/organisms/PlanCard.svelte';
 	import TodoCard from '#lib/components/organisms/TodoCard.svelte';
 	import UserActionsCard from '#lib/components/organisms/UserActionsCard.svelte';
-	import { isAnsweredInTranscript, pairAskAnswers } from './askAnswer';
+	import { askIsOpen } from './openPrompts';
 	import type { ConversationStream } from './stream.svelte';
 	import type { Line } from './types';
 
@@ -20,7 +20,8 @@
 		askPreambleHtml,
 		planPreambleHtml,
 		onrespondperm,
-		onopenterminal
+		onopenterminal,
+		docked = false
 	}: {
 		stream: ConversationStream;
 		lines: Line[];
@@ -29,6 +30,8 @@
 		planPreambleHtml: string | null;
 		onrespondperm: (requestId: string, allow: boolean, optionId?: string) => void;
 		onopenterminal?: () => void;
+		/** Shown above the composer: only what takes an answer, no task list. */
+		docked?: boolean;
 	} = $props();
 
 	// Suppress the live preamble block when the same assistant prose has already
@@ -37,12 +40,7 @@
 		const pre = stream.ask?.preamble?.trim();
 		return !!pre && lines.some((l) => l.role === 'assistant' && (l.text ?? '').trim() === pre);
 	});
-	// A prompt replayed after its answer landed (resubscribe, reconnect) would
-	// put the form back under its own answered record.
-	const askAlreadyAnswered = $derived.by(() => {
-		const q = stream.liveAskQuestions?.[0]?.question;
-		return !!q && isAnsweredInTranscript(lines, pairAskAnswers(lines), q);
-	});
+	const askOpen = $derived(askIsOpen(stream, lines));
 	// Same suppression for the live plan's preamble.
 	const planPreambleInLines = $derived.by(() => {
 		const pre = stream.plan?.preamble?.trim();
@@ -50,7 +48,7 @@
 	});
 </script>
 
-{#if stream.ask && !askAlreadyAnswered}
+{#if stream.ask && askOpen}
 	<!-- Live AskUserQuestion: the daemon's hook forwards the
 	     structured options, so render the interactive option-card form live.
 	     Older deliveries (no structured payload) fall back to the question
@@ -100,7 +98,7 @@
 	ontick={(id, status) => stream.tickUserAction(id, status)}
 />
 
-{#if stream.todos}
+{#if stream.todos && !docked}
 	<TodoCard todos={stream.todos} />
 {/if}
 

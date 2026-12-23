@@ -33,6 +33,9 @@ pub trait VoiceContext: KernelContext {
         &self,
         ctx: &AuthContext,
     ) -> impl Future<Output = Result<Vec<Named>, AppError>> + Send;
+    /// The plan (`true`) or question a session waits with, which a message
+    /// closes.
+    fn voice_open_prompt(&self, session_id: &str) -> impl Future<Output = Option<bool>> + Send;
     fn set_daemon_text_watch(
         &self,
         session_id: &str,

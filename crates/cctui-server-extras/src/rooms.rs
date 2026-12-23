@@ -36,7 +36,34 @@ pub struct Room {
     pub id: Uuid,
     pub name: String,
     pub archived: bool,
+    /// Sessions this room may hold, from the server setting.
+    pub max_members: usize,
     pub members: Vec<Member>,
+}
+
+/// Instance setting: sessions a room may hold.
+pub const MEMBER_LIMIT_KEY: &str = "room_max_members";
+pub const DEFAULT_MEMBER_LIMIT: u32 = 32;
+/// Every post starts a turn in each member, so the setting is bounded too.
+pub const MEMBER_LIMIT_CEILING: u32 = 100;
+
+/// `None` for a saved value that is not a usable limit.
+#[must_use]
+pub fn parse_member_limit(saved: &serde_json::Value) -> Option<u32> {
+    saved
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|n| (2..=MEMBER_LIMIT_CEILING).contains(n))
+}
+
+pub async fn member_limit(pool: &sqlx::PgPool) -> Result<usize, sqlx::Error> {
+    let saved: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT value FROM instance_settings WHERE key = $1")
+            .bind(MEMBER_LIMIT_KEY)
+            .fetch_optional(pool)
+            .await?;
+    let limit = saved.as_ref().and_then(parse_member_limit).unwrap_or(DEFAULT_MEMBER_LIMIT);
+    Ok(usize::try_from(limit).unwrap_or(usize::MAX))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -187,7 +214,7 @@ const MEMBERS_SQL: &str = "\
 SELECT s.id, s.session_name, s.adapter_id, m.name, s.status \
   FROM sessions s \
   LEFT JOIN machines m ON m.id = s.machine_uuid \
- WHERE s.room_id = $1 \
+ WHERE s.room_id = $1 AND (s.status IS DISTINCT FROM 'archived' OR s.id = $2) \
  ORDER BY s.registered_at, s.id";
 
 type MemberRow = (String, Option<String>, Option<String>, Option<String>, Option<String>);
@@ -204,10 +231,21 @@ fn member_of(r: MemberRow) -> Member {
     }
 }
 
-/// Local sessions in the room.
+/// Local sessions in the room. An archived one keeps its `room_id`, so the
+/// archived list still groups by room, but it is no longer a member.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "members", room_id = %room_id))]
 pub async fn members(pool: &sqlx::PgPool, room_id: Uuid) -> Result<Vec<Member>, sqlx::Error> {
-    let rows: Vec<MemberRow> = sqlx::query_as(MEMBERS_SQL).bind(room_id).fetch_all(pool).await?;
+    members_and(pool, room_id, None).await
+}
+
+/// [`members`], plus the session `also` when it is in the room but archived.
+async fn members_and(
+    pool: &sqlx::PgPool,
+    room_id: Uuid,
+    also: Option<&str>,
+) -> Result<Vec<Member>, sqlx::Error> {
+    let rows: Vec<MemberRow> =
+        sqlx::query_as(MEMBERS_SQL).bind(room_id).bind(also).fetch_all(pool).await?;
     Ok(rows.into_iter().map(member_of).collect())
 }
 
@@ -259,6 +297,7 @@ pub async fn load(
         id,
         name,
         archived: archived_at.is_some(),
+        max_members: member_limit(pool).await?,
         members: all_members(pool, room_id).await?,
     }))
 }
@@ -272,12 +311,14 @@ pub async fn list(pool: &sqlx::PgPool, owner: Uuid) -> Result<Vec<Room>, sqlx::E
     .bind(owner)
     .fetch_all(pool)
     .await?;
+    let max_members = member_limit(pool).await?;
     let mut out = Vec::with_capacity(rows.len());
     for (id, name, archived_at) in rows {
         out.push(Room {
             id,
             name,
             archived: archived_at.is_some(),
+            max_members,
             members: all_members(pool, id).await?,
         });
     }
@@ -608,6 +649,7 @@ pub async fn fanout_remote_post(
         id: room_id,
         name,
         archived: archived_at.is_some(),
+        max_members: member_limit(state.pool()).await?,
         members: members(state.pool(), room_id).await?,
     };
     check_sender(&room, None)?;
@@ -653,7 +695,7 @@ pub async fn set_room(
     .await?
     .rows_affected()
         > 0;
-    let joined = members(state.pool(), room.id)
+    let joined = members_and(state.pool(), room.id, Some(session_id))
         .await?
         .into_iter()
         .find(|m| m.session_id == session_id)
@@ -719,7 +761,17 @@ mod tests {
     }
 
     fn room(members: Vec<Member>) -> Room {
-        Room { id: Uuid::nil(), name: "wave 23".into(), archived: false, members }
+        Room { id: Uuid::nil(), name: "wave 23".into(), archived: false, max_members: 32, members }
+    }
+
+    #[test]
+    fn the_member_limit_takes_only_sane_numbers() {
+        use serde_json::json;
+        assert_eq!(parse_member_limit(&json!(2)), Some(2));
+        assert_eq!(parse_member_limit(&json!(MEMBER_LIMIT_CEILING)), Some(MEMBER_LIMIT_CEILING));
+        for bad in [json!(0), json!(1), json!(MEMBER_LIMIT_CEILING + 1), json!(-4), json!("32")] {
+            assert_eq!(parse_member_limit(&bad), None, "{bad}");
+        }
     }
 
     /// The room envelope must be in the family the webui already detects, and

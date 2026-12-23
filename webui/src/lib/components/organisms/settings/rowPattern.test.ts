@@ -52,6 +52,7 @@ const EDITORS: [string, string[]][] = [
 			'HarnessUpdateGroup',
 			'SpawnLimitsGroup',
 			'UploadsSection',
+			'RoomLimitGroup',
 			'EventRetentionGroup',
 			'UpstreamHostsGroup',
 			'SpeechGroup',

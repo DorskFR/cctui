@@ -32,6 +32,14 @@ impl VoiceContext for AppState {
         Ok(roster(&self.pool, ctx.user_id).await?)
     }
 
+    async fn voice_open_prompt(&self, session_id: &str) -> Option<bool> {
+        let store = self.permission_store.read().await;
+        if store.pending_plan(session_id).is_some() {
+            return Some(true);
+        }
+        store.pending_ask(session_id).map(|_| false)
+    }
+
     async fn set_daemon_text_watch(&self, session_id: &str, watch: bool) {
         cctui_server_sessions::ws::set_daemon_text_watch(self, session_id, watch).await;
     }
@@ -47,8 +55,9 @@ impl VoiceContext for AppState {
 
 /// The named sessions of a user a message can still reach.
 async fn roster(pool: &sqlx::PgPool, user_id: Uuid) -> Result<Vec<Named>, sqlx::Error> {
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT id, session_name FROM sessions \
+    let rows: Vec<(String, String, bool)> = sqlx::query_as(
+        "SELECT id, session_name, EXISTS (SELECT 1 FROM sessions p WHERE p.id = s.parent_id \
+                AND p.status NOT IN ('archived', 'ended', 'failed')) FROM sessions s \
           WHERE user_id = $1 AND btrim(COALESCE(session_name, '')) <> '' \
             AND status NOT IN ('archived', 'ended', 'failed', 'draft', 'queued') \
           ORDER BY last_heartbeat DESC NULLS LAST LIMIT 100",
@@ -56,7 +65,7 @@ async fn roster(pool: &sqlx::PgPool, user_id: Uuid) -> Result<Vec<Named>, sqlx::
     .bind(user_id)
     .fetch_all(pool)
     .await?;
-    Ok(rows.into_iter().map(|(id, name)| Named { id, name }).collect())
+    Ok(rows.into_iter().map(|(id, name, helper)| Named { id, name, helper }).collect())
 }
 
 #[cfg(test)]
@@ -109,8 +118,14 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        let named: Vec<String> =
-            roster(&pool, me).await.unwrap().into_iter().map(|s| s.name).collect();
-        assert_eq!(named, ["Backlog", "Garden"]);
+        sqlx::query("UPDATE sessions SET parent_id = $2 WHERE id = $1")
+            .bind(&ids[1])
+            .bind(&ids[0])
+            .execute(&pool)
+            .await
+            .unwrap();
+        let named: Vec<(String, bool)> =
+            roster(&pool, me).await.unwrap().into_iter().map(|s| (s.name, s.helper)).collect();
+        assert_eq!(named, [("Backlog".to_owned(), false), ("Garden".to_owned(), true)]);
     }
 }

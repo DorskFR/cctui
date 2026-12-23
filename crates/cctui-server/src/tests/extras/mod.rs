@@ -19,6 +19,13 @@ mod peer {
     mod tests;
 }
 
+mod rooms {
+    use crate::state::AppState;
+    pub use cctui_server_extras::rooms::*;
+
+    mod tests;
+}
+
 mod plugin_proxy {
     pub use cctui_server_extras::plugin_proxy::*;
 

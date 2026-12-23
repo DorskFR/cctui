@@ -183,7 +183,7 @@ export class LiveVoice {
 	private lastSentAt = 0;
 	private sessionId = '';
 	/** The user may name other sessions to speak with. */
-	private multi = false;
+	private multi = $state(false);
 	private opened = false;
 	private retry: Retry | null = null;
 	private attemptAt = 0;
@@ -280,6 +280,10 @@ export class LiveVoice {
 			}
 			if (this.socket) this.show();
 		});
+	}
+
+	get several(): boolean {
+		return this.active && this.multi;
 	}
 
 	get active(): boolean {
@@ -547,6 +551,23 @@ export class LiveVoice {
 		this.send({ type: 'send_now' });
 		this.gate.speechEnd();
 		this.hearing = false;
+	}
+
+	/** Applies to the conversation in progress: the server learns it when it is
+	 *  connected to again, and what was said meanwhile is kept. */
+	setMulti(multi: boolean) {
+		if (multi === this.multi) return;
+		this.multi = multi;
+		const sock = this.socket;
+		if (!sock || !this.opened || this.retry) return;
+		this.drop(sock);
+		this.lost();
+	}
+
+	/** Speaks with this session from now on, when there may be several. The
+	 *  server says when it has moved there. */
+	focus(sessionId: string) {
+		if (this.several && sessionId !== this.sessionId) this.send({ type: 'focus', session_id: sessionId });
 	}
 
 	/** The user interrupted by hand (the stop button while speaking). */

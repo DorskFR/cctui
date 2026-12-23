@@ -91,12 +91,14 @@ async fn archiving_a_session_archives_its_notifications() {
     let (uid, machine) = seed_user_machine(&pool, "notif-archive").await;
     let parent = seed_session(&pool, uid, machine, None).await;
     let child = seed_session(&pool, uid, machine, None).await;
-    sqlx::query("UPDATE sessions SET parent_id = $1 WHERE id = $2")
-        .bind(&parent)
-        .bind(&child)
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE sessions SET parent_id = $1, tempo = 'idle', agent_state = 'done' WHERE id = $2",
+    )
+    .bind(&parent)
+    .bind(&child)
+    .execute(&pool)
+    .await
+    .unwrap();
     let first = seed_session(&pool, uid, machine, None).await;
     let second = seed_session(&pool, uid, machine, None).await;
 
@@ -114,7 +116,11 @@ async fn archiving_a_session_archives_its_notifications() {
 
     archive(&state, &parent, Actor::System).await;
     assert_eq!(state_of(&pool, on_parent).await, archived());
-    assert_eq!(state_of(&pool, on_child).await, archived(), "a child archived with its parent");
+    assert_eq!(
+        state_of(&pool, on_child).await,
+        archived(),
+        "a finished child archived with its parent"
+    );
     let op: Option<String> =
         sqlx::query_scalar("SELECT op FROM notification_deliveries WHERE notification_id = $1")
             .bind(on_parent)

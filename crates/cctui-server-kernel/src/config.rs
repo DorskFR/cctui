@@ -156,7 +156,7 @@ pub struct Config {
     pub rp_id: Option<String>,
     /// `CCTUI_ANDROID_APPS` (comma-separated `package=SHA-256 fingerprint`): Android apps that
     /// may use this server's passkeys and open its links. Empty by default.
-    pub android_apps: Vec<crate::android_apps::AndroidApp>,
+    pub android_apps: Vec<kagi::AndroidApp>,
     /// `CCTUI_PLUGINS_DIR`: folder of runtime plugins. `None` = feature off.
     pub plugins_dir: Option<std::path::PathBuf>,
     /// How long a session may sit without activity before the reaper
@@ -410,7 +410,7 @@ impl Config {
         });
         let android_apps = set("CCTUI_ANDROID_APPS")
             .map(|s| {
-                crate::android_apps::parse(&s).unwrap_or_else(|e| {
+                kagi::parse_android_apps(&s).unwrap_or_else(|e| {
                     errors.push(format!("CCTUI_ANDROID_APPS: {e}"));
                     Vec::new()
                 })

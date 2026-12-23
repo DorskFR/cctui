@@ -37,6 +37,8 @@ pub enum VoiceClientMsg {
     /// Stop speaking the reply in progress, which the user talked over,
     /// without cutting the turn.
     Skip {},
+    /// The user picked this session by hand, of several.
+    Focus { session_id: String },
     /// The next binary frame is a non-final part of the utterance; a binary
     /// frame without this marker ends it, so a bare binary is a whole utterance.
     Part {},

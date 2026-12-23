@@ -454,3 +454,120 @@ async fn plain_send_during_a_pending_followup_is_409() {
     assert_eq!(err.message(), BUSY);
     cleanup(&f).await;
 }
+
+async fn child_of(f: &Fixture, parent: &str, tempo: &str, metadata: serde_json::Value) -> String {
+    let id = session(&f.pool, f.user, f.machine).await;
+    let state = if tempo == "active" { "working" } else { "done" };
+    sqlx::query(
+        "UPDATE sessions SET parent_id = $2, tempo = $3, agent_state = $4, metadata = $5 \
+         WHERE id = $1",
+    )
+    .bind(&id)
+    .bind(parent)
+    .bind(tempo)
+    .bind(state)
+    .bind(metadata)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    id
+}
+
+async fn parent_of(pool: &PgPool, id: &str) -> Option<String> {
+    sqlx::query_scalar("SELECT parent_id FROM sessions WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn finish(f: &Fixture, id: &str) {
+    sqlx::query(
+        "UPDATE sessions SET tempo = 'idle', agent_state = 'done', activity = 'result' WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+}
+
+/// A message to a finished coordinator starts a follow-up; whoever asked for
+/// it, the coordinator's working child must live on, now under the follow-up.
+#[tokio::test]
+async fn a_followup_takes_over_the_running_children_and_stops_none() {
+    let Some(mut f) = fixture("followup_op_running_child").await else { return };
+    for reason in [FollowupReason::Auto, FollowupReason::Cold, FollowupReason::Manual] {
+        let source = session(&f.pool, f.user, f.machine).await;
+        f.source.clone_from(&source);
+        finish(&f, &source).await;
+        let running = child_of(&f, &source, "active", serde_json::json!({})).await;
+        let grandchild = child_of(&f, &running, "active", serde_json::json!({})).await;
+        let inner = child_of(&f, &running, "active", serde_json::json!({"subagent": true})).await;
+        let done = child_of(&f, &source, "idle", serde_json::json!({})).await;
+
+        let op = begun(&f, reason, "tegata is merged").await;
+        let to = launched_to(&f, &op).await;
+        cctui_server_sessions::followup::claim_intent(&f.pool, &to, Some(&to)).await;
+        assert!(settle(&f.state, op.id).await.unwrap());
+
+        assert_eq!(status(&f.pool, &source).await, "archived", "{reason:?}");
+        assert_eq!(status(&f.pool, &done).await, "archived", "{reason:?}: finished ones go along");
+        for id in [&running, &grandchild, &inner] {
+            assert_eq!(
+                status(&f.pool, id).await,
+                "active",
+                "{reason:?}: a working child was stopped"
+            );
+        }
+        assert_eq!(parent_of(&f.pool, &running).await.as_deref(), Some(to.as_str()));
+        assert_eq!(parent_of(&f.pool, &grandchild).await.as_deref(), Some(running.as_str()));
+    }
+    cleanup(&f).await;
+}
+
+#[tokio::test]
+async fn a_source_stays_open_while_a_subagent_works_in_its_process() {
+    let Some(f) = fixture("followup_op_inner_subagent").await else { return };
+    finish(&f, &f.source).await;
+    let inner = child_of(&f, &f.source, "active", serde_json::json!({"subagent": true})).await;
+    let op = begun(&f, FollowupReason::Auto, "go on").await;
+    let to = launched_to(&f, &op).await;
+    cctui_server_sessions::followup::claim_intent(&f.pool, &to, Some(&to)).await;
+    assert!(settle(&f.state, op.id).await.unwrap());
+
+    assert_eq!(status(&f.pool, &f.source).await, "active");
+    assert_eq!(status(&f.pool, &inner).await, "active");
+    let settled = load(&f.pool, op.id).await.unwrap().unwrap();
+    assert_eq!(
+        (settled.archived, settled.archive_error.as_deref()),
+        (false, Some(cctui_server_sessions::handover::STILL_WORKING))
+    );
+    let armed: bool = sqlx::query_scalar(
+        "SELECT COALESCE(metadata->>'auto_archive' = 'true', false) FROM sessions WHERE id = $1",
+    )
+    .bind(&f.source)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert!(armed, "it is archived once the subagent is done");
+    cleanup(&f).await;
+}
+
+#[tokio::test]
+async fn a_timer_leaves_children_running_and_its_followup_adopts_them() {
+    let Some(f) = fixture("followup_op_timer_child").await else { return };
+    let running = child_of(&f, &f.source, "active", serde_json::json!({})).await;
+    assert!(cctui_server_sessions::inbox::timer::archive(&f.state, &f.source).await.unwrap());
+    assert_eq!(status(&f.pool, &f.source).await, "archived");
+    assert_eq!(status(&f.pool, &running).await, "active");
+
+    let next = child_of(&f, &f.source, "active", serde_json::json!({"relation": "followup"})).await;
+    cctui_server_sessions::handover::adopt_orphans(&f.state, &next).await;
+    assert_eq!(parent_of(&f.pool, &running).await.as_deref(), Some(next.as_str()));
+
+    let inner = child_of(&f, &next, "active", serde_json::json!({"subagent": true})).await;
+    assert!(!cctui_server_sessions::inbox::timer::archive(&f.state, &next).await.unwrap());
+    assert_eq!(status(&f.pool, &next).await, "active");
+    assert_eq!(status(&f.pool, &inner).await, "active");
+    cleanup(&f).await;
+}

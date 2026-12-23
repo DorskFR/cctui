@@ -382,17 +382,13 @@ async fn archive_source<S: SessionsContext>(state: &S, op: &Op) -> (bool, Option
         }
         _ => (RemoveInitiator::Automatic, Actor::System),
     };
-    match crate::routes::sessions::archive_one(
-        state,
-        &op.source_session_id,
-        false,
-        initiator,
-        actor,
-    )
-    .await
+    let to = op.target_session_id.as_deref().unwrap_or_default();
+    match crate::handover::archive_superseded(state, &op.source_session_id, to, initiator, actor)
+        .await
     {
-        Ok(ArchiveOutcome::Archived) => (true, None),
-        Ok(ArchiveOutcome::SkippedPinned) => (false, Some(PINNED.to_owned())),
+        Ok(Some(ArchiveOutcome::Archived)) => (true, None),
+        Ok(Some(ArchiveOutcome::SkippedPinned)) => (false, Some(PINNED.to_owned())),
+        Ok(None) => (false, Some(crate::handover::STILL_WORKING.to_owned())),
         Err(e) => (false, Some(e.to_string())),
     }
 }
@@ -421,6 +417,7 @@ pub async fn settle<S: SessionsContext>(state: &S, id: Uuid) -> sqlx::Result<boo
     .await?;
     let to = op.target_session_id.clone().unwrap_or_default();
     tracing::info!(followup = %op.id, from = %op.source_session_id, %to, archived, "superseded");
+    announce_room(state, &to).await;
     state.bus().publish_server(ServerEvent::SessionSuperseded {
         followup_id: op.id,
         from: op.source_session_id.clone(),
@@ -432,6 +429,23 @@ pub async fn settle<S: SessionsContext>(state: &S, id: Uuid) -> sqlx::Result<boo
         at: op.registered_at.unwrap_or_else(Utc::now),
     });
     Ok(true)
+}
+
+async fn announce_room<S: SessionsContext>(state: &S, session: &str) {
+    let room: sqlx::Result<Option<(Uuid, Uuid)>> = sqlx::query_as(
+        "SELECT room_id, user_id FROM sessions \
+         WHERE id = $1 AND room_id IS NOT NULL AND user_id IS NOT NULL",
+    )
+    .bind(session)
+    .fetch_optional(state.pool())
+    .await;
+    match room {
+        Ok(Some((room_id, user_id))) => {
+            state.bus().publish_server(ServerEvent::RoomMembers { room_id, user_id });
+        }
+        Ok(None) => {}
+        Err(e) => tracing::warn!(%session, error = %e, "follow-up room lookup failed"),
+    }
 }
 
 /// Poll the op until it registers or the spawn timeout passes. The daemon may

@@ -4981,11 +4981,16 @@ async fn archive_single<S: SessionsContext>(
     }
     // Archive the session AND every descendant nested under it, at any depth.
     // Archiving a *child* does not touch the parent (no `parent_id` cascade
-    // upward), a pinned descendant is never swept along unless forced, and a
-    // sweep leaves every live descendant running and listed.
+    // upward), a pinned descendant is never swept along unless forced, and only
+    // someone else's explicit archive stops a live descendant: a sweep, a
+    // follow-up and a session's own timer leave it running and listed.
     let children =
         crate::store::sessions::descendants(state.pool(), session_id).await.unwrap_or_default();
-    let swept = matches!(actor, Actor::Reaper);
+    let swept = match &actor {
+        Actor::Reaper | Actor::System => true,
+        Actor::Agent(by) => by == session_id,
+        _ => false,
+    };
     let kept = if swept {
         crate::auto_archive::kept_alive_under(state.pool(), &children).await
     } else {

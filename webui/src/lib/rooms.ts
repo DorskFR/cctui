@@ -18,6 +18,8 @@ export interface Room {
 	id: string;
 	name: string;
 	archived: boolean;
+	/** Sessions the room may hold; archived ones do not count. */
+	max_members: number;
 	members: RoomMember[];
 }
 

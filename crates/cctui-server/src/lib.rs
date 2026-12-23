@@ -1641,6 +1641,8 @@ mod tests {
             "PUT /admin/instance Bearer Scope(Admin)",
             "GET /admin/instance/event-retention Bearer Scope(Admin)",
             "PUT /admin/instance/event-retention Bearer Scope(Admin)",
+            "GET /admin/instance/room-limit Bearer Scope(Admin)",
+            "PUT /admin/instance/room-limit Bearer Scope(Admin)",
             "GET /admin/instance/self-update Bearer Scope(Admin)",
             "PUT /admin/instance/self-update Bearer Scope(Admin)",
             "GET /admin/instance/spawn-defaults Bearer Scope(Admin)",
@@ -2244,7 +2246,7 @@ mod feature_gate_tests {
                 .connect_lazy("postgres://u:p@127.0.0.1:1/none")
                 .unwrap();
             let mut state = crate::state::AppState::for_test(pool);
-            state.config.android_apps = cctui_server_kernel::android_apps::parse(apps).unwrap();
+            state.config.android_apps = kagi::parse_android_apps(apps).unwrap();
             let app = outer_routes(FeatureSet::none()).router.with_state(state);
             let request = Request::get("/.well-known/assetlinks.json").body(Body::empty()).unwrap();
             let response = app.oneshot(request).await.unwrap();

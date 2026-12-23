@@ -95,6 +95,15 @@ fn instance(r: Routes) -> Routes {
         )
         .add(
             &[GET, Method::PUT],
+            "/admin/instance/room-limit",
+            "Read or set how many sessions a room may hold (admin).",
+            get(routes::server_settings::get_room_limit)
+                .put(routes::server_settings::update_room_limit),
+            Authn::Bearer,
+            ScopeAz(auth::Scope::Admin),
+        )
+        .add(
+            &[GET, Method::PUT],
             "/admin/instance/upload-caps",
             "Read or set the per-upload file count and size caps (admin).",
             get(routes::server_settings::get_upload_caps)

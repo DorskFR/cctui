@@ -236,6 +236,18 @@ tui = "waived"
 reason = "administration, spawn drafts, profiles, bookmarks and dispatch live in the webui; the TUI keeps the operator loop"
 
 [[route]]
+id = "get_admin_instance_room_limit"
+# GET /admin/instance/room-limit — Read or set how many sessions a room may hold (admin).
+tui = "waived"
+reason = "administration, spawn drafts, profiles, bookmarks and dispatch live in the webui; the TUI keeps the operator loop"
+
+[[route]]
+id = "put_admin_instance_room_limit"
+# PUT /admin/instance/room-limit — Read or set how many sessions a room may hold (admin).
+tui = "waived"
+reason = "administration, spawn drafts, profiles, bookmarks and dispatch live in the webui; the TUI keeps the operator loop"
+
+[[route]]
 id = "get_admin_instance_upload_caps"
 # GET /admin/instance/upload-caps — Read or set the per-upload file count and size caps (admin).
 tui = "waived"

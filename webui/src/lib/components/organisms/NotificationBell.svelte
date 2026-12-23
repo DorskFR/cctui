@@ -52,6 +52,8 @@
 		if (!open) tab = waiting.count > 0 ? 'waiting' : 'news';
 	});
 	let rows = $state.raw<SeenRow[]>([]);
+	/** Arrived since the panel opened and not in `rows` yet. */
+	let fresh = $state(0);
 	let answers = new Map<string, string>();
 	/** When rows last moved: a press aimed before that lands on another row. */
 	let movedAt = 0;
@@ -69,11 +71,20 @@
 		const items = waiting.items;
 		if (!open) return;
 		untrack(() => {
-			const next = followRows(rows, items, (id) => answers.get(id) ?? m.waiting_settled());
-			const settled = next.some((r, n) => rows[n] && !r.state !== !rows[n].state);
+			const { rows: next, fresh: held } = followRows(
+				rows,
+				items,
+				(id) => answers.get(id) ?? m.waiting_settled()
+			);
+			fresh = held;
+			const changed = next.some(
+				(r, n) =>
+					rows[n] &&
+					(!r.state !== !rows[n].state || waitingId(r.item) !== waitingId(rows[n].item))
+			);
 			const before = tops();
 			rows = next;
-			if (settled) movedAt = performance.now();
+			if (changed) movedAt = performance.now();
 			void tick().then(() => {
 				const after = tops();
 				for (const [id, top] of before) {
@@ -86,10 +97,19 @@
 	function onopenchange(isOpen: boolean) {
 		if (!isOpen) {
 			rows = [];
+			fresh = 0;
 			answers.clear();
 			return;
 		}
 		refresh();
+	}
+
+	async function showFresh() {
+		rows = waiting.items.map((item) => ({ item }));
+		fresh = 0;
+		movedAt = performance.now();
+		await tick();
+		document.querySelector(ROW)?.scrollIntoView({ block: 'nearest' });
 	}
 
 	/** A press meant for what was there before must neither answer nor open the
@@ -260,6 +280,11 @@
 <svelte:document onclickcapture={guardPress} />
 
 {#snippet footer()}
+	{#if tab === 'waiting' && fresh > 0}
+		<Button variant="primary" size="sm" onclick={showFresh}>
+			{m.waiting_show_new({ count: fresh })}
+		</Button>
+	{/if}
 	<Switch
 		size="sm"
 		label={m.notif_desktop_toggle()}

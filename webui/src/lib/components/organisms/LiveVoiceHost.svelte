@@ -43,6 +43,10 @@
 		const { mode } = settings.voice;
 		if (mode !== 'mic') voice.setWhisper(mode === 'whisper');
 	});
+	$effect(() => {
+		const { multi } = settings.voice;
+		untrack(() => voice.active && voice.setMulti(multi));
+	});
 	$effect(() => auth.onSignOut(() => liveSession.end()));
 
 	$effect(() => {
@@ -68,6 +72,11 @@
 	const away = $derived(
 		liveSession.active && !!liveSession.sessionId && !notify.openSessionIds.has(liveSession.sessionId)
 	);
+	/** The one session on screen, to speak with instead. */
+	const here = $derived.by(() => {
+		const [id, more] = [...notify.openSessionIds];
+		return liveSession.voice.several && id && !more ? id : null;
+	});
 </script>
 
 {#if liveSession.active}
@@ -77,6 +86,6 @@
 {/if}
 {#if away}
 	{#key locale.current}
-		<LiveVoiceBubble session={liveSession} {dockRight} />
+		<LiveVoiceBubble session={liveSession} {here} {dockRight} />
 	{/key}
 {/if}
