@@ -61,9 +61,13 @@ export class SessionsListController {
 
 	draftRows = $derived.by(() => this.#in.items().filter((s) => s.status === 'draft'));
 
-	#liveNest = $derived.by(() =>
-		nest([...this.#in.items().filter((s) => s.status !== 'draft'), ...this.#in.pinnedArchivedKids()])
-	);
+	// The live and the archived list refresh separately, so for a moment both
+	// can hold a session that was just archived; a row may appear only once.
+	#liveNest = $derived.by(() => {
+		const live = this.#in.items().filter((s) => s.status !== 'draft');
+		const listed = new Set(live.map((s) => s.id));
+		return nest([...live, ...this.#in.pinnedArchivedKids().filter((s) => !listed.has(s.id))]);
+	});
 	get topLevel(): SessionListItem[] {
 		return this.#liveNest.topLevel;
 	}

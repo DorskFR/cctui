@@ -129,6 +129,23 @@ describe('SessionsListController — buckets', () => {
 	});
 });
 
+describe('SessionsListController — an archived family', () => {
+	const family = (status: string) =>
+		[
+			session({ id: 'pinned', pinned: true }),
+			...['a', 'b', 'c'].map((id) => session({ id, parent_id: 'pinned', status } as Partial<SessionListItem>))
+		];
+
+	it('lists a child once while the archived list is ahead of the live one', () => {
+		const { ctl, setItems } = make({
+			pinnedArchivedKids: () => family('archived').filter((s) => s.id !== 'pinned')
+		});
+		setItems(family('active'));
+		const groups = ctl.childGroupsOf.get('pinned') ?? [];
+		expect(groups.flatMap((g) => g.agents.map((a) => a.id)).sort()).toEqual(['a', 'b', 'c']);
+	});
+});
+
 describe('SessionsListController — group-by dimension', () => {
 	it('is empty when group-by is none, and hasLiveRows tracks the buckets', () => {
 		const { ctl, setItems } = make();

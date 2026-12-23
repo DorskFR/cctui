@@ -5,6 +5,7 @@
 	import UsageBattery from '#lib/components/molecules/UsageBattery.svelte';
 	import ResourceBattery from '#lib/components/molecules/ResourceBattery.svelte';
 	import HeaderBrand from './header/HeaderBrand.svelte';
+	import ListBoundary from '#lib/components/molecules/ListBoundary.svelte';
 	import NotificationBell from '#lib/components/organisms/NotificationBell.svelte';
 	import AccountMenu from './header/AccountMenu.svelte';
 	import HeaderStatus from './header/HeaderStatus.svelte';
@@ -39,7 +40,7 @@
 				/>
 				<FontScalePicker />
 			</span>
-			<NotificationBell />
+			<ListBoundary name="notifications"><NotificationBell /></ListBoundary>
 			<AccountMenu />
 		</div>
 	</div>
