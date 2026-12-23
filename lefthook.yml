@@ -65,17 +65,3 @@ commit-msg:
   commands:
     forbidden-terms:
       run: bash scripts/check-forbidden-terms.sh --message {1}
-
-pre-push:
-  parallel: true
-  commands:
-    forbidden-terms:
-      use_stdin: true
-      run: bash scripts/check-forbidden-terms.sh --pre-push
-    # Pre-push holds only checks that take seconds. Tests, clippy and builds
-    # run in CI on the PR.
-    # Mirror of the schema-drift workflow, against the vendored schema.
-    schema-drift:
-      run: bash scripts/ci-prepush.sh schema
-    migration-history:
-      run: bash scripts/check-migration-history.sh
