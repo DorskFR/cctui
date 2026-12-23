@@ -31,8 +31,8 @@
 		cost?: string | null;
 		/** Logo and context only, for a narrow header. */
 		brief?: boolean;
-		/** On a phone the logo stands for the pill and fills up with the context;
-		 *  the percentage is in the popover. Without a known window it stays brief. */
+		/** On a phone the logo stands for the pill; it and the button's edge
+		 *  fill up with the context, only the edge warns. The percentage is in the popover. Without a known window it stays brief. */
 		ringOnly?: boolean;
 		box?: 'sm' | 'md';
 		label: string;
@@ -52,9 +52,7 @@
 	const tone = $derived(fill === null ? 'ok' : fill >= 0.9 ? 'danger' : fill >= 0.7 ? 'warn' : 'ok');
 	const glass = $derived(ringOnly && fill !== null);
 	const mark = $derived(brandMark({ adapter: adapter && String(adapter) }, harnessTable()));
-	const ink = $derived(
-		tone !== 'ok' ? `var(--${tone})` : mark === 'openai' ? 'var(--text)' : familyAccent(mark)
-	);
+	const ink = $derived(familyAccent(mark));
 	const logoSize = $derived(mark === 'fireworks' ? 12 : 20);
 	/** Percent of the box to colour: the marks leave an eighth free above and below. */
 	const level = $derived(12.5 + 75 * Math.max(0.08, Math.min(1, fill ?? 0)));
@@ -67,7 +65,7 @@
 	placement="bottom-end"
 	pill
 	bind:open
-	style="height:var(--box-{box});min-height:var(--box-{box});min-width:var(--box-{box});padding:0 {glass ? 'var(--sp-1)' : 'var(--sp-2)'};border-color:var(--border);background:var(--bg-elevated-2)"
+	style="height:var(--box-{box});min-height:var(--box-{box});min-width:var(--box-{box});padding:0 {glass ? 'var(--sp-1)' : 'var(--sp-2)'};{glass ? 'position:relative;border-color:transparent' : 'border-color:var(--border)'};background:var(--bg-elevated-2)"
 	panelStyle="width: min(24rem, calc(100vw - 12px)); max-width: none; padding: var(--sp-2) var(--sp-3)"
 	{...rest}
 >
@@ -82,6 +80,7 @@
 			{#if context}
 				<span class="pp-ctx tone-{tone}" data-testid="provider-pill-context">
 					{#if glass}
+						<span class="edge tone-{tone}" style="--filled:{arc * 360}deg" aria-hidden="true"></span>
 						<span class="glass" aria-hidden="true">
 							<BrandLogo {adapter} size={logoSize} />
 							<span class="ink" style="color:{ink};clip-path:inset({100 - level}% 0 0 0)">
@@ -135,6 +134,33 @@
 	.pp-num {
 		font-variant-numeric: tabular-nums;
 	}
+	/* Registered, so a rising level moves instead of jumping. */
+	@property --filled {
+		syntax: '<angle>';
+		inherits: false;
+		initial-value: 0deg;
+	}
+	/* Lies over the button's own border. */
+	.edge {
+		position: absolute;
+		inset: -1px;
+		padding: var(--sp-0-5);
+		border-radius: var(--r-pill);
+		pointer-events: none;
+		--edge: var(--accent);
+		background: conic-gradient(
+			var(--edge) var(--filled),
+			color-mix(in srgb, var(--text-muted) 35%, transparent) 0
+		);
+		mask: linear-gradient(var(--text) 0 0) content-box exclude, linear-gradient(var(--text) 0 0);
+		transition: --filled 600ms ease;
+	}
+	.edge.tone-warn {
+		--edge: var(--warn);
+	}
+	.edge.tone-danger {
+		--edge: var(--danger);
+	}
 	.glass {
 		position: relative;
 		display: inline-flex;
@@ -147,7 +173,8 @@
 		transition: clip-path 600ms ease;
 	}
 	@media (prefers-reduced-motion: reduce) {
-		.ink {
+		.ink,
+		.edge {
 			transition: none;
 		}
 	}
