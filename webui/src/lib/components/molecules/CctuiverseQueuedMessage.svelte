@@ -39,7 +39,7 @@
 		gap: var(--sp-1);
 		padding: var(--sp-1);
 		border: 1px solid var(--border);
-		border-radius: var(--radius-sm);
+		border-radius: var(--r-sm);
 	}
 	.text {
 		margin: 0;

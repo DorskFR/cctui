@@ -98,7 +98,7 @@
 
 {#if show}
 	<div class="checklist" data-journey="first-run">
-		<Stack gap="sm">
+		<Stack gap="var(--sp-2)">
 			<Text size="sm" weight="semibold">{m.onboarding_checklist_title()}</Text>
 			{#each ROWS as row, i (row.key)}
 				<div class="row" class:ticked={ticks[row.probe]} data-journey="first-run-step" data-journey-key={row.key}>

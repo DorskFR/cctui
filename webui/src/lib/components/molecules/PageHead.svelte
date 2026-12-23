@@ -36,7 +36,7 @@
 	.info {
 		display: inline-flex;
 		color: var(--text-faint);
-		border-radius: var(--radius-sm);
+		border-radius: var(--r-sm);
 	}
 	.info:focus-visible {
 		outline: 2px solid var(--accent);
