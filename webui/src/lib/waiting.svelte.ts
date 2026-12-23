@@ -70,9 +70,10 @@ function widthOf(text: string): number {
 const fits = (i: WaitingItem) =>
 	!i.detail?.includes('\n') && widthOf(asked(i)) * Math.max(1, fontScale.current) <= FITS;
 
+/** A shell command speaks for itself; other tools are named. */
 const asked = (i: WaitingItem) =>
 	i.kind === 'permission'
-		? [i.title, i.detail].filter(Boolean).join(': ')
+		? [i.title === 'Bash' && i.detail ? '' : i.title, i.detail].filter(Boolean).join(': ')
 		: [i.title, i.detail].filter(Boolean).join(' · ');
 
 const allows = (kind: string) => kind.startsWith('allow');
