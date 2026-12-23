@@ -235,6 +235,17 @@ describe('SpawnForm large paste', () => {
 		expect(sf.form.prompt).toContain('[paste-1.txt]');
 	});
 
+	it('moves a masked paste into the prompt as text', async () => {
+		const sf = open();
+		await settle();
+		const text = 'a brief\n'.repeat(400);
+		sf.att.onPaste(paste(text).e);
+		await vi.waitFor(() => expect(sf.files).toHaveLength(1));
+		await sf.att.insertAsText(sf.files[0]);
+		expect(sf.form.prompt).toBe(text);
+		expect(sf.files).toEqual([]);
+	});
+
 	it('leaves a short paste to the field', () => {
 		const sf = open();
 		const p = paste('short');

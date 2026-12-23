@@ -354,8 +354,8 @@
 		flex-direction: column;
 		gap: var(--sp-1);
 		padding: var(--sp-2);
-		border: 1px solid var(--border-subtle);
-		border-radius: var(--radius-sm);
+		border: 1px solid var(--border);
+		border-radius: var(--r-sm);
 	}
 	.head {
 		display: flex;

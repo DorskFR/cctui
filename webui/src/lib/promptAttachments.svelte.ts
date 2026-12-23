@@ -3,11 +3,13 @@ import { tick } from 'svelte';
 import { errMessage } from '#lib/api.ts';
 import {
 	attachFiles,
+	expandFileToken,
 	fileCapError,
 	fmtSize,
 	isHeic,
 	makeClipboardFiles,
 	maskedPaste,
+	maskedPasteText,
 	normalizePicked,
 	prefixImageTokens,
 	removeFileByName,
@@ -135,6 +137,20 @@ export class PromptAttachments {
 		const text = this.#o.input();
 		const next = removeFileToken(text, name);
 		if (next !== text) this.#o.setInput(next);
+	};
+
+	/** Turn a masked paste back into prompt text at the caret. */
+	insertAsText = async (file: File): Promise<void> => {
+		const body = await maskedPasteText(file);
+		if (!this.#enabled() || !this.files.includes(file)) return;
+		const el = this.#o.el?.();
+		const next = expandFileToken(this.#o.input(), file.name, body, el?.selectionStart);
+		this.files = removeFileByName(this.files, file.name);
+		this.#o.setInput(next.text);
+		if (!el) return;
+		await tick();
+		el.focus();
+		el.setSelectionRange(next.caret, next.caret);
 	};
 
 	setDragActive = (active: boolean): void => {

@@ -235,7 +235,7 @@
 		border: 0;
 		border-radius: var(--r-sm);
 		background: transparent;
-		color: var(--fg);
+		color: var(--text);
 		font: inherit;
 		text-align: left;
 		cursor: pointer;
@@ -255,7 +255,7 @@
 		white-space: nowrap;
 		text-overflow: ellipsis;
 		max-width: 100%;
-		color: var(--fg-muted);
+		color: var(--text-muted);
 		font-size: 0.8em;
 	}
 	.id {

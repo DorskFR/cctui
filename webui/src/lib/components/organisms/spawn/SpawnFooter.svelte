@@ -152,7 +152,7 @@
 		overflow-x: hidden;
 		white-space: pre-wrap;
 		font-family: var(--font-mono);
-		font-size: var(--text-xs);
+		font-size: var(--fs-xs);
 	}
 	.foot-row {
 		display: flex;

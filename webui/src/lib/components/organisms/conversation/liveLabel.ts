@@ -1,8 +1,13 @@
 import { m } from '#lib/paraglide/messages.js';
-import type { LiveVoice } from '#lib/voice/liveVoice.svelte.ts';
+import type { LiveVoice, MicWait } from '#lib/voice/liveVoice.svelte.ts';
 
-export function liveLabel(voice: Pick<LiveVoice, 'status' | 'muted'> & { paused?: boolean }): string {
+export function liveLabel(
+	voice: Pick<LiveVoice, 'status' | 'muted'> & { paused?: boolean; mic?: MicWait | null }
+): string {
 	if (voice.muted && voice.status === 'listening') return m.composer_voice_muted();
+	if (voice.mic && voice.status === 'listening') {
+		return voice.mic === 'opening' ? m.voice_dictate_starting() : m.voice_dictate_no_audio();
+	}
 	if (voice.paused && voice.status === 'listening') return m.voice_live_paused();
 	switch (voice.status) {
 		case 'warming':
@@ -20,7 +25,8 @@ export function liveLabel(voice: Pick<LiveVoice, 'status' | 'muted'> & { paused?
 	}
 }
 
-export function liveColor(voice: Pick<LiveVoice, 'status'>): string {
+export function liveColor(voice: Pick<LiveVoice, 'status'> & { mic?: MicWait | null }): string {
+	if (voice.mic === 'unavailable' && voice.status === 'listening') return 'var(--warn)';
 	switch (voice.status) {
 		case 'speaking':
 			return 'var(--role-assistant)';

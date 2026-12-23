@@ -4,9 +4,6 @@
 		"src/lib/components/atoms/Swatch.svelte": {
 			"no-raw-control": 1
 		},
-		"src/lib/components/molecules/CctuiverseQueuedMessage.svelte": {
-			"no-unknown-token": 1
-		},
 		"src/lib/components/molecules/ContextPicker.svelte": {
 			"no-raw-font": 1
 		},
@@ -18,9 +15,6 @@
 		},
 		"src/lib/components/molecules/FailedDispatchCard.svelte": {
 			"no-raw-font": 1
-		},
-		"src/lib/components/molecules/FirstRunChecklist.svelte": {
-			"layout-gap": 1
 		},
 		"src/lib/components/molecules/LabelEditModal.svelte": {
 			"spacing-scale": 1
@@ -35,18 +29,9 @@
 		"src/lib/components/molecules/NetStatsChip.svelte": {
 			"no-raw-font": 1
 		},
-		"src/lib/components/molecules/PageHead.svelte": {
-			"no-unknown-token": 1
-		},
 		"src/lib/components/molecules/ProviderPill.svelte": {
 			"no-deprecated-token": 1,
 			"no-raw-font": 1
-		},
-		"src/lib/components/molecules/PushSubscriptionToggle.svelte": {
-			"layout-gap": 1
-		},
-		"src/lib/components/molecules/RescrubPanel.svelte": {
-			"no-unknown-token": 2
 		},
 		"src/lib/components/molecules/ResourceBattery.svelte": {
 			"spacing-scale": 5
@@ -71,7 +56,6 @@
 		"src/lib/components/molecules/SessionMention.svelte": {
 			"no-raw-control": 1,
 			"no-raw-font": 1,
-			"no-unknown-token": 2,
 			"spacing-scale": 1
 		},
 		"src/lib/components/molecules/SessionSortMenu.svelte": {
@@ -99,10 +83,6 @@
 		"src/lib/components/organisms/DispatchersPanel.svelte": {
 			"no-raw-font": 1
 		},
-		"src/lib/components/organisms/GuideConclusion.svelte": {
-			"layout-gap": 1,
-			"no-unknown-token": 1
-		},
 		"src/lib/components/organisms/Header.svelte": {
 			"spacing-scale": 1
 		},
@@ -112,9 +92,6 @@
 		},
 		"src/lib/components/organisms/SessionControls.svelte": {
 			"spacing-scale": 1
-		},
-		"src/lib/components/organisms/WelcomeDeck.svelte": {
-			"layout-gap": 1
 		},
 		"src/lib/components/organisms/access/AccessAccountsTab.svelte": {
 			"no-deprecated-token": 1
@@ -134,8 +111,7 @@
 		},
 		"src/lib/components/organisms/bookmarks/BookmarkCard.svelte": {
 			"no-deprecated-token": 1,
-			"no-raw-font": 1,
-			"no-unknown-token": 1
+			"no-raw-font": 1
 		},
 		"src/lib/components/organisms/context/AppliesToTab.svelte": {
 			"no-deprecated-token": 1
@@ -233,7 +209,6 @@
 			"spacing-scale": 1
 		},
 		"src/lib/components/organisms/conversation/PluginPaneHost.svelte": {
-			"no-unknown-token": 2,
 			"spacing-scale": 4
 		},
 		"src/lib/components/organisms/conversation/RedactedChips.svelte": {
@@ -326,9 +301,6 @@
 		"src/lib/components/organisms/spawn/ProfileRow.svelte": {
 			"spacing-scale": 1
 		},
-		"src/lib/components/organisms/spawn/SpawnAutoArchive.svelte": {
-			"no-unknown-token": 1
-		},
 		"src/lib/components/organisms/spawn/SpawnDock.host.test.svelte": {
 			"no-raw-control": 3
 		},
@@ -337,8 +309,7 @@
 		},
 		"src/lib/components/organisms/spawn/SpawnFooter.svelte": {
 			"no-raw-control": 1,
-			"no-raw-font": 1,
-			"no-unknown-token": 1
+			"no-raw-font": 1
 		},
 		"src/lib/components/organisms/statsdock/StatsDock.svelte": {
 			"spacing-scale": 5

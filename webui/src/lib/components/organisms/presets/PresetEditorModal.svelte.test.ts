@@ -155,6 +155,28 @@ describe('the schedule editor', () => {
 		expect(setFiles).not.toHaveBeenCalled();
 	});
 
+	it('saves a long paste as the prompt itself once it is inserted as text', async () => {
+		await open();
+		const prompt = document.querySelector<HTMLTextAreaElement>('#sp-prompt');
+		if (!prompt) throw new Error('no prompt field');
+		prompt.value = '';
+		prompt.dispatchEvent(new Event('input', { bubbles: true }));
+		const long = 'Check the backups.\n\n'.repeat(200);
+		const e = new Event('paste', { bubbles: true, cancelable: true });
+		Object.assign(e, { clipboardData: { items: [], files: [], getData: () => long } });
+		prompt.dispatchEvent(e);
+		await tick();
+		expect(prompt.value).toBe('[paste-1.txt]');
+		button('Insert paste-1.txt as text')?.click();
+		await tick();
+		expect(prompt.value).toBe(long);
+		expect(document.querySelector('[data-tsu="AttachmentList"]')).toBeNull();
+		button('Save')?.click();
+		await tick();
+		expect(save.mock.calls[0][1].prompt).toBe(long);
+		expect(setFiles).not.toHaveBeenCalled();
+	});
+
 	it('ticks auto-archive and saves it into the template', async () => {
 		await open();
 		const box = document.querySelector<HTMLInputElement>('[data-journey="auto-archive"] input, input[data-journey="auto-archive"]');

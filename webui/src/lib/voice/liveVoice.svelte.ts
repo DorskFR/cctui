@@ -35,6 +35,10 @@ const BARGE_IN_RESET_PROB = 0.3;
 /** Kept from before a barge-in: its first syllable, no more of the reply. */
 const BARGE_IN_LEAD_MS = 200;
 
+/** A reopened microphone that has not answered by then is not available yet:
+ *  with the screen off, Chromium neither opens nor refuses it. */
+export const MIC_WAIT_MS = 3000;
+
 /** How long a sound of ours, played now, may be heard by the microphone. */
 export const TONE_MS = 1200;
 /** Speech that starts then is the user's once this many frames hold more than
@@ -58,6 +62,9 @@ export type LiveStatus =
 	| 'speaking'
 	| 'reconnecting'
 	| 'error';
+
+/** What a reopened microphone that does not hear yet is doing. */
+export type MicWait = 'opening' | 'unavailable';
 
 /** The spoken language for speech-to-text; `auto` keeps the instance default. */
 export type SpokenLanguage = 'auto' | 'en' | 'fr';
@@ -175,6 +182,8 @@ export class LiveVoice {
 	status = $state<LiveStatus>('off');
 	level = $state(0);
 	muted = $state(false);
+	/** Null once the microphone is open, and while muted. */
+	mic = $state<MicWait | null>(null);
 	transcript = $state('');
 	error = $state<string | null>(null);
 	language = $state<SpokenLanguage>('auto');
@@ -233,6 +242,10 @@ export class LiveVoice {
 	paused = $state(false);
 	/** Bumped each time the microphone is opened: callbacks of an older one are stale. */
 	private micRun = 0;
+	private endMicWait: (() => void) | null = null;
+	/** Since when the detector has been opening the microphone; 0 if it was
+	 *  refused, after which the detector never opens it again. */
+	private micAskedAt: number | null = null;
 	/** Bumped by each start and end. */
 	private run = 0;
 	private socket: SocketLike | null = null;
@@ -522,13 +535,69 @@ export class LiveVoice {
 		if (!this.active || muted === this.muted) return;
 		this.muted = muted;
 		if (this.muted) {
+			this.micSettled();
 			this.vad?.pause();
 			this.endTrail();
 			this.dropSpeech();
 			this.gate.speechEnd();
 			this.hearing = false;
 			this.level = 0;
-		} else void this.vad?.start();
+		} else void this.unmuteMic();
+	}
+
+	private async unmuteMic() {
+		if (this.micAskedAt !== null && Date.now() - this.micAskedAt >= MIC_WAIT_MS) return this.renewMic();
+		this.awaitMic();
+		const { vad } = this;
+		if (!vad) return;
+		try {
+			await this.openMic(vad);
+		} catch {
+			if (this.vad === vad && !this.muted) this.mic = 'unavailable';
+		}
+	}
+
+	private async openMic(vad: VadHandle) {
+		this.micAskedAt ??= Date.now();
+		try {
+			await vad.start();
+		} catch (e) {
+			if (this.vad === vad) this.micAskedAt = 0;
+			throw e;
+		}
+		if (this.vad !== vad) return;
+		this.micAskedAt = null;
+		this.micSettled();
+	}
+
+	private awaitMic() {
+		this.micSettled();
+		this.mic = 'opening';
+		const timer = setTimeout(() => (this.mic = 'unavailable'), MIC_WAIT_MS);
+		const page = globalThis.document;
+		const seen = () => {
+			if (page.visibilityState === 'visible') this.renewMic();
+		};
+		page?.addEventListener('visibilitychange', seen);
+		this.endMicWait = () => {
+			clearTimeout(timer);
+			page?.removeEventListener('visibilitychange', seen);
+		};
+	}
+
+	private micSettled() {
+		this.endMicWait?.();
+		this.endMicWait = null;
+		this.mic = null;
+	}
+
+	/** A detector still opening its microphone closes it once it is open. */
+	private renewMic() {
+		this.vad?.destroy();
+		this.vad = null;
+		this.micAskedAt = null;
+		if (!this.muted) this.awaitMic();
+		void this.startMic();
 	}
 
 	setLanguage(language: SpokenLanguage) {
@@ -554,9 +623,7 @@ export class LiveVoice {
 		this.guard = null;
 		this.gate.speechEnd();
 		if (!this.opened) return;
-		this.vad?.destroy();
-		this.vad = null;
-		void this.startMic();
+		this.renewMic();
 	}
 
 	/** What was being heard is not the user's, or not for sending. */
@@ -664,7 +731,7 @@ export class LiveVoice {
 			}
 			this.vad = vad;
 			if (this.muted) vad.pause();
-			else await vad.start();
+			else await this.openMic(vad);
 			if (current() && this.status === 'connecting') this.setServer('listening');
 		} catch (e) {
 			if (current()) this.fail(e instanceof Error ? e.message : 'microphone unavailable');
@@ -1109,6 +1176,8 @@ export class LiveVoice {
 		this.resuming = false;
 		if (this.clock) clearInterval(this.clock);
 		this.clock = null;
+		this.micSettled();
+		this.micAskedAt = null;
 		this.vad?.destroy();
 		this.vad = null;
 		this.suspect = false;

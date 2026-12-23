@@ -41,7 +41,7 @@
 	}
 </script>
 
-<Stack gap="sm">
+<Stack gap="var(--sp-2)">
 	<Switch
 		bind:checked={() => status === 'on', (v) => void toggle(v)}
 		label={m.push_toggle_label()}
