@@ -262,7 +262,13 @@
 					onclick={(e: MouseEvent) => click(e, c)}
 					onkeydown={(e: KeyboardEvent) => key(e, c.id)}
 				>
-					{#if c.id === current && voice.muted}<Icon name="mic-off" size={26} />{:else}{c.name[0].toUpperCase()}{/if}
+					<span class="mark">
+						{#if c.id === current && voice.muted}
+							<Icon name="mic-off" size={26} style="margin: 0; vertical-align: 0" />
+						{:else}
+							<span class="letter">{c.name[0].toUpperCase()}</span>
+						{/if}
+					</span>
 				</Button>
 				{#if info(c)?.account_name}
 					<span class="account"><AccountBadge name={info(c)?.account_name} /></span>
@@ -390,12 +396,25 @@
 			transform: rotate(1turn);
 		}
 	}
+	/* Fills the button, whose own label is a line of text with a gap after an icon. */
+	.mark {
+		position: absolute;
+		inset: 0;
+		display: grid;
+		place-items: center;
+	}
+	.letter {
+		line-height: 1;
+		text-box: trim-both cap alphabetic;
+	}
 	.account {
 		position: absolute;
 		right: calc(-1 * var(--sp-1));
 		bottom: calc(-1 * var(--sp-1));
 		display: grid;
 		place-items: center;
+		font-size: 0;
+		line-height: 0;
 		min-width: 22px;
 		height: 22px;
 		border-radius: 50%;
