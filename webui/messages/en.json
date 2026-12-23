@@ -3059,6 +3059,7 @@
 	"voice_bubble_send": "Send",
 	"voice_bubble_open": "Open session",
 	"voice_bubble_end": "End voice",
+	"voice_bubble_ended": "Voice ended",
 	"voice_name_title": "Talk with this session",
 	"voice_name_label": "What do you call it?",
 	"voice_name_color": "Color",

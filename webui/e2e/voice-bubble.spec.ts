@@ -303,6 +303,51 @@ for (const { name, use } of SIZES) {
 			await expect(bar(page)).toHaveCount(0);
 		});
 
+		test('a bubble dropped on the X ends its voice alone, and can be brought back', async ({ page }) => {
+			if (name === 'phone') await page.setViewportSize({ width: 411, height: 844 });
+			const socks = await setup(page, {}, [WORK, call(4, 'Home', 1)]);
+			await goVoice(page, 1);
+			const bin = page.locator('[data-journey="voice-bubbles"] .bin');
+			const hold = async (i: number, dy: number) => {
+				const f = (await page.locator('[data-journey="voice-bubbles"]').boundingBox())!;
+				const b = (await named(page, i).boundingBox())!;
+				await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2);
+				await page.mouse.down();
+				await page.mouse.move(f.x + f.width / 2 + 20, f.y + f.height - dy, { steps: 8 });
+			};
+			await expect(bin).toHaveCount(0);
+			await hold(4, 250);
+			await expect(bin).toBeVisible();
+			await expect(bin).not.toHaveClass(/over/);
+			await shot(page, 'bin');
+			await page.mouse.up();
+			await expect(bin).toHaveCount(0);
+			await expect(named(page, 4)).toBeVisible();
+
+			await hold(4, 60);
+			await expect(bin).toHaveClass(/over/);
+			await page.waitForTimeout(300);
+			await shot(page, 'bin-over');
+			await page.mouse.up();
+			await expect(named(page, 4)).toHaveCount(0);
+			await says(page, 'Listening');
+			// With one session left the connection is made anew.
+			await expect.poll(() => socks.at(-1)?.open).toBe(true);
+			await expect.poll(() => mics(page)).toBe(1);
+			await page.locator('.toaster-host').getByRole('button', { name: 'Undo' }).click();
+			await expect(named(page, 4)).toBeVisible();
+
+			await hold(1, 60);
+			await page.mouse.up();
+			await expect(named(page, 1)).toHaveCount(0);
+			await expect.poll(() => mics(page)).toBe(0);
+			await expect(page).toHaveURL(new RegExp(at(1)));
+			await page.locator('.toaster-host .toast').last().getByRole('button', { name: 'Undo' }).click();
+			await expect(named(page, 1)).toBeVisible();
+			await says(page, 'Listening', 30_000);
+			await expect.poll(() => mics(page)).toBe(1);
+		});
+
 		test('by keyboard: the menu is entered and left, the page stays, arrows move a bubble', async ({ page }) => {
 			const socks = await setup(page, {}, [WORK, call(4, 'Home', 1)]);
 			await goVoice(page, 1);

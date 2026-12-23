@@ -2,6 +2,7 @@
 	// The sessions one talks with, as round bubbles over every page. Each keeps
 	// the place it was dragged to on this device.
 	import { Button, Icon } from '@dorsk/tsumikit';
+	import { scale } from 'svelte/transition';
 	import { goto } from '$app/navigation';
 	import AccountBadge from '#lib/components/molecules/AccountBadge.svelte';
 	import { m } from '#lib/paraglide/messages.js';
@@ -9,7 +10,8 @@
 	import { sessionLabel } from '#lib/sessionLabel.ts';
 	import { isOnScreen } from '#lib/onScreen.svelte.ts';
 	import { settings, VOICE_COLORS, type VoiceCall } from '#lib/settings.svelte.ts';
-	import { apart, dropped, freshPlace, LARGE_PX, type Place, position, SMALL_PX } from '#lib/voice/bubblePlace.ts';
+	import { apart, BIN_PX, binAt, caught, dropped, freshPlace, LARGE_PX, type Place, position, SMALL_PX } from '#lib/voice/bubblePlace.ts';
+	import { toasts } from '#lib/toast.svelte.ts';
 	import type { LiveSession } from '#lib/voice/liveSession.svelte.ts';
 	import { liveLabel } from './conversation/liveLabel';
 	import VoiceSpeech from './VoiceSpeech.svelte';
@@ -19,6 +21,7 @@
 	const KEY = 'cctui.voice-bubbles';
 	const TAP_PX = 7;
 	const HOLD_MS = 500;
+	const UNDO_MS = 4000;
 	const BESIDE_PX = 14;
 	const ITEM = 'justify-content: flex-start; min-height: 44px; border-radius: 0';
 
@@ -31,7 +34,9 @@
 	let height = $state(0);
 	const field = $derived({ width, height });
 	let places = $state<Record<string, Place>>(stored());
-	let drag = $state<{ id: string; x: number; y: number } | null>(null);
+	/** `over`: it sticks to the target that ends it. */
+	let drag = $state<{ id: string; x: number; y: number; over: boolean } | null>(null);
+	const bin = $derived(binAt(field));
 	let menu = $state<string | null>(null);
 	let speechHeight = $state(0);
 
@@ -100,18 +105,26 @@
 		clearTimeout(hold);
 		menu = null;
 		const f = box.getBoundingClientRect();
-		drag = { id: down.id, x: e.clientX - f.x - down.dx, y: e.clientY - f.y - down.dy };
+		const [x, y, s] = [e.clientX - f.x - down.dx, e.clientY - f.y - down.dy, size(down.id)];
+		const over = caught(x, y, s, field);
+		if (over && !drag?.over) navigator.vibrate?.(15);
+		drag = { id: down.id, over, ...(over ? { x: bin.x - s / 2, y: bin.y - s / 2 } : { x, y }) };
 	}
-	function release() {
+	function end(id: string) {
+		const back = session.leave(id);
+		toasts.info(m.voice_bubble_ended(), UNDO_MS, { label: m.toast_undo(), run: back });
+	}
+	function release(e: PointerEvent) {
 		clearTimeout(hold);
 		const was = down;
 		down = null;
 		if (drag) {
-			const { id } = drag;
+			const { id, over } = drag;
 			const place = dropped(drag.x, drag.y, size(id), field);
 			drag = null;
-			put(id, place);
 			dragged = true;
+			if (over && e.type === 'pointerup') end(id);
+			else put(id, place);
 		} else if (was?.held) dragged = true;
 	}
 	/** The click that ends a drag or a long press is none. On a touch screen it
@@ -233,6 +246,17 @@
 
 <div class="field" data-journey="voice-bubbles" bind:this={box} bind:clientWidth={width} bind:clientHeight={height}>
 	{#if height}
+		{#if drag}
+			<div
+				class="bin"
+				class:over={drag.over}
+				style="width:{BIN_PX}px;height:{BIN_PX}px;left:{bin.x - BIN_PX / 2}px;top:{bin.y - BIN_PX / 2}px"
+				aria-hidden="true"
+				transition:scale={{ duration: 150, start: 0.5 }}
+			>
+				<Icon name="x" size={28} style="margin: 0" />
+			</div>
+		{/if}
 		{#each calls as c (c.id)}
 			{@const p = at(c.id)}
 			<div
@@ -241,6 +265,7 @@
 				class:off={!session.active || (c.id === current && deaf)}
 				class:lost={c.id === current && ['connecting', 'reconnecting', 'warming'].includes(voice.status)}
 				class:drag={drag?.id === c.id}
+				class:caught={drag?.id === c.id && drag.over}
 				class:speaking={speaking(c.id)}
 				class:busy={info(c)?.bucket === 'working' && !speaking(c.id)}
 				style="--call:{VOICE_COLORS[c.color]};width:{size(c.id)}px;height:{size(c.id)}px;transform:translate({p.x}px,{p.y}px)"
@@ -349,6 +374,36 @@
 		z-index: 3;
 		cursor: grabbing;
 		transition: none;
+	}
+	.bubble.caught {
+		transition: transform 0.12s ease-out;
+	}
+	.bin {
+		position: absolute;
+		z-index: 4;
+		display: grid;
+		place-items: center;
+		border: 2px solid var(--danger);
+		border-radius: 50%;
+		background: color-mix(in srgb, var(--bg) 80%, transparent);
+		color: var(--danger);
+		box-shadow: var(--shadow-lg);
+	}
+	/* Grows into a ring around the bubble it holds, its X still on top. */
+	.bin::before {
+		content: '';
+		position: absolute;
+		inset: calc(-1 * var(--sp-0-5));
+		border: 2px solid var(--danger);
+		border-radius: 50%;
+		transition: transform 0.15s ease-out;
+	}
+	.bin.over {
+		background: color-mix(in srgb, var(--danger) 85%, transparent);
+		color: var(--bg);
+	}
+	.bin.over::before {
+		transform: scale(1.4);
 	}
 	.face {
 		position: absolute;
@@ -459,7 +514,9 @@
 		}
 	}
 	@media (prefers-reduced-motion: reduce) {
-		.bubble {
+		.bubble,
+		.bubble.caught,
+		.bin::before {
 			transition: none;
 		}
 		.speech,

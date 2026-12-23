@@ -107,12 +107,22 @@ export class LiveSession {
 		settings.setVoice({ sessions: sessions.map((s) => (s.id === from ? { ...s, id: to } : s)) });
 	}
 
-	/** Takes the session out of voice; the others stay. */
-	leave(id: string) {
-		if (this.isFor(id)) this.end(true);
-		const call = settings.voice.sessions.find((s) => s.id === id);
+	/** Takes the session out of voice; the others stay. Returns what brings it
+	 *  back, which must run from a user gesture. */
+	leave(id: string): () => void {
+		const live = this.isFor(id);
+		const { sessionName } = this;
+		if (live) this.end(true);
+		else if (this.talk.session === id && this.talk.speech?.kind === 'speaks') this.voice.interrupt();
+		const at = settings.voice.sessions.findIndex((s) => s.id === id);
+		const call = settings.voice.sessions[at];
 		if (call) remember({ ...call });
 		settings.setVoice({ sessions: settings.voice.sessions.filter((s) => s.id !== id) });
+		return () => {
+			const { sessions } = settings.voice;
+			if (call && !sessions.some((s) => s.id === id)) settings.setVoice({ sessions: sessions.toSpliced(at, 0, call) });
+			if (live && !this.active) this.start(id, sessionName);
+		};
 	}
 
 	/** The session was renamed. */

@@ -35,6 +35,19 @@ export function dropped(x: number, y: number, size: number, field: Field): Place
 	return { side: x + size / 2 < field.width / 2 ? 'left' : 'right', y: clamp(y / room, 1) };
 }
 
+export const BIN_PX = 64;
+/** A bubble whose centre is this close to the target sticks to it. */
+const CATCH_PX = 80;
+
+/** The centre of the target that ends a bubble: low in the middle of the field. */
+export const binAt = (field: Field) => ({ x: field.width / 2, y: field.height - BIN_PX / 2 - EDGE_PX });
+
+/** Whether a bubble held at `x`, `y` sticks to the target. */
+export function caught(x: number, y: number, size: number, field: Field): boolean {
+	const bin = binAt(field);
+	return Math.hypot(x + size / 2 - bin.x, y + size / 2 - bin.y) < CATCH_PX;
+}
+
 /** Moves the others on an edge just enough that none lies over another;
  *  `first` stays where it was put, as far as there is room. */
 export function apart(spots: Record<string, Spot>, first: string, field: Field): Record<string, Place> {
