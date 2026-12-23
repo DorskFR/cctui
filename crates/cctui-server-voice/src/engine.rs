@@ -3009,6 +3009,40 @@ mod tests {
         assert_eq!(spoken.matches(PLAN[1]).count(), 1, "{spoken}");
     }
 
+    /// One reply of each kind of markdown, streamed in small pieces with a
+    /// pause before its stored form, whose picture link is another one.
+    #[tokio::test(start_paused = true)]
+    async fn a_reply_of_any_shape_is_read_once_with_tool_calls_in_between() {
+        let parts = [
+            "**The kettle is on.** I looked at it *twice* to be sure of that.",
+            "Three things are left:\n\n- **Cups:** two of them, on the shelf.\n- `sugar` in the jar.\n1. Milk, if there is any.",
+            "| Tea | Minutes |\n|---|---|\n| Green | 2 |\n\nThe table above says it all, I think.",
+            "Read [the long guide](https://example.org/a_b/c?d=e) when you find the time.",
+            "Run this:\n\n```sh\nmake tea. now\n```\n\nThen wait for it to be done.",
+            "Here it is.\n\n![Tea: before, and after](/tmp/tea.png)",
+            "![one](/tmp/1.png)\n\nAnd this one shows it from the other side.\n\n![two](/tmp/2.png)",
+        ];
+        let mut h = start(Mock::default(), Prefs::default()).await;
+        for (i, part) in parts.iter().enumerate() {
+            let chars: Vec<char> = part.chars().collect();
+            for piece in chars.chunks(7) {
+                let piece: String = piece.iter().collect();
+                h.signals.send(delta(&format!("m:{i}"), &piece)).await.unwrap();
+            }
+            tokio::time::sleep(PAUSE_FLUSH * 2).await;
+            let stored = part.replace("(/tmp/", "(cctui-img://0123456789abcdef0123456789abcdef-");
+            h.signals.send(Signal::Text(stored.as_str().into())).await.unwrap();
+        }
+        h.signals.send(Signal::TurnEnd).await.unwrap();
+        h.collect_until(|f| *f == state(VoiceState::Listening)).await;
+        h.quiet().await;
+        let once: Vec<String> = parts
+            .iter()
+            .map(|p| super::super::text::strip_markdown(p).replace('\n', " "))
+            .collect();
+        assert_eq!(Mock::log(&h.mock.synthesized).join(" "), once.join(" "));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_request_tried_again_does_not_read_the_reply_again() {
         let mut h = start(Mock::default(), Prefs::default()).await;

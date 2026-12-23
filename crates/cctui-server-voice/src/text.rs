@@ -224,6 +224,28 @@ fn pause_cut(text: &str) -> usize {
     }
 }
 
+/// Where the link or picture starts that `at` would cut in two. One whose end
+/// has not streamed yet counts until its line is over.
+fn link_across(text: &str, at: usize) -> Option<usize> {
+    let line = text.rfind('\n').map_or(0, |i| i + 1);
+    if &text[line..] == "!" && line < at {
+        return Some(line);
+    }
+    text[..at].match_indices('[').map(|(i, _)| i).find_map(|i| {
+        let line = text[i..].lines().next().unwrap_or_default();
+        let ended = line.len() < text.len() - i;
+        let end = match line.find(']') {
+            Some(close) if line[close + 1..].starts_with('(') => {
+                line[close..].find(')').map(|end| close + end + 1)
+            }
+            Some(close) => (close + 1 < line.len() || ended).then_some(0),
+            None => ended.then_some(0),
+        };
+        let start = if text[..i].ends_with('!') { i - 1 } else { i };
+        end.map_or(!ended, |end| i + end > at).then_some(start)
+    })
+}
+
 fn fences_closed(text: &str) -> bool {
     ["```", "~~~"].into_iter().all(|m| text.matches(m).count() % 2 == 0)
 }
@@ -310,7 +332,9 @@ impl SentenceBuffer {
     }
 
     fn pause_end(&self) -> usize {
-        pause_cut(&self.raw[..self.scan_end()])
+        let text = &self.raw[..self.scan_end()];
+        let cut = pause_cut(text);
+        link_across(text, cut).unwrap_or(cut)
     }
 
     /// Every sentence that is complete so far; the tail stays buffered.
@@ -319,7 +343,7 @@ impl SentenceBuffer {
         let (mut at, mut cut) = (0, 0);
         while let Some(end) = sentence_end(&self.raw[at..scan_end]) {
             at += end;
-            if fences_closed(&self.raw[..at]) {
+            if fences_closed(&self.raw[..at]) && link_across(&self.raw, at).is_none() {
                 cut = at;
             }
         }
@@ -422,6 +446,24 @@ pub fn pcm16_to_wav(pcm: &[u8], sample_rate: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pause_does_not_cut_a_link_or_a_picture() {
+        let whole = "Have a look.\n\n![Tea: before, and. After](/home/me/tea.png)";
+        for upto in 1..=whole.len() {
+            let mut buffer = SentenceBuffer::default();
+            buffer.push(&whole[..upto]);
+            let mut said = buffer.drain();
+            said.extend(buffer.pause());
+            buffer.push(&whole[upto..]);
+            said.extend(buffer.drain());
+            said.extend(buffer.flush());
+            assert_eq!(said.join(" "), "Have a look. Tea: before, and. After", "cut at {upto}");
+        }
+        assert_eq!(link_across("a [note, and more", 9), Some(2));
+        assert_eq!(link_across("a [note, and\nmore", 9), None);
+        assert_eq!(link_across("a [x] b, c", 8), None);
+    }
 
     #[test]
     fn only_the_sentences_not_said_yet_are_left_of_a_block() {
