@@ -23,6 +23,7 @@
 	import SessionControls from '#lib/components/organisms/SessionControls.svelte';
 	import { Callout, ConfirmModal } from '@dorsk/tsumikit';
 	import { visibleSessions } from '#lib/hiddenOwners.ts';
+	import ListBoundary from '#lib/components/molecules/ListBoundary.svelte';
 	import SessionSections from './SessionSections.svelte';
 	import SessionTiles from './SessionTiles.svelte';
 	import TilesOverflowChip from './TilesOverflowChip.svelte';
@@ -408,11 +409,13 @@
 		{/snippet}
 	</svelte:boundary>
 {:else}
-	<SessionSections
-		sp={sp}
-		pending={pending}
-		machineLiveness={machineLiveness}
-	/>
+	<ListBoundary name="session list">
+		<SessionSections
+			sp={sp}
+			pending={pending}
+			machineLiveness={machineLiveness}
+		/>
+	</ListBoundary>
 {/if}
 
 {#if sp.docks.conversation}
