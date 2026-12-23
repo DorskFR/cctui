@@ -156,28 +156,28 @@ export default defineJourney({
 		{
 			id: 'to-users',
 			when: { viewport: 'desktop' },
-			target: 'settings-nav[instance]',
+			target: 'settings-nav[users]',
 			do: { kind: 'click' },
 			guide: 'next',
 			say: {
 				title: { en: 'And where does it run?', fr: 'Et où cela s’exécute-t-il ?' },
 				body: {
-					en: 'Not here — cctui runs nothing itself. Open Instance to meet the users and machines that do.',
-					fr: 'Pas ici — cctui n’exécute rien lui-même. Ouvrez Instance pour rencontrer les utilisateurs et les machines qui le font.'
+					en: 'Not here — cctui runs nothing itself. Open Users & keys to meet the users and machines that do.',
+					fr: 'Pas ici — cctui n’exécute rien lui-même. Ouvrez Utilisateurs et clés pour rencontrer les utilisateurs et les machines qui le font.'
 				}
 			}
 		},
 		{
 			id: 'to-users-mobile',
 			when: { viewport: 'mobile' },
-			target: 'settings-tab[instance]',
+			target: 'settings-tab[users]',
 			do: { kind: 'click' },
 			guide: 'next',
 			say: {
 				title: { en: 'And where does it run?', fr: 'Et où cela s’exécute-t-il ?' },
 				body: {
-					en: 'Not here — cctui runs nothing itself. Open Instance to meet the users and machines that do.',
-					fr: 'Pas ici — cctui n’exécute rien lui-même. Ouvrez Instance pour rencontrer les utilisateurs et les machines qui le font.'
+					en: 'Not here — cctui runs nothing itself. Open Users & keys to meet the users and machines that do.',
+					fr: 'Pas ici — cctui n’exécute rien lui-même. Ouvrez Utilisateurs et clés pour rencontrer les utilisateurs et les machines qui le font.'
 				}
 			}
 		},

@@ -88,7 +88,7 @@ export function applySettingsFilter(root: ParentNode, query: string): number {
 		for (const group of section.querySelectorAll<HTMLElement>('[data-setting-group]')) {
 			let groupAny = false;
 			for (const row of group.querySelectorAll<HTMLElement>('[data-setting-row]')) {
-				const match = fuzzyMatches(row.textContent ?? '', q);
+				const match = fuzzyMatches(`${row.dataset.settingSearch ?? ''} ${row.textContent ?? ''}`, q);
 				show(row, match);
 				if (match) {
 					groupAny = true;
@@ -112,7 +112,9 @@ export const SETTINGS_PAGES = [
 	'notifications',
 	'plugins',
 	'about',
-	'instance'
+	'instance',
+	'users',
+	'dispatchers'
 ] as const;
 
 export type SettingsPage = (typeof SETTINGS_PAGES)[number];
@@ -127,7 +129,7 @@ export const SETTINGS_SECTIONS: Record<SettingsPage, readonly string[]> = {
 	plugins: ['plugins'],
 	instance: [
 		'instance-general',
-		'instance-users',
+		'instance-visibility',
 		'instance-machines',
 		'instance-limits',
 		'instance-gateway',
@@ -135,6 +137,8 @@ export const SETTINGS_SECTIONS: Record<SettingsPage, readonly string[]> = {
 		'instance-plugins',
 		'instance-operations'
 	],
+	users: ['users'],
+	dispatchers: ['dispatchers'],
 	about: ['about']
 };
 
@@ -154,7 +158,7 @@ export function availableSettingsPages(
 	isAdmin = true
 ): SettingsPage[] {
 	return SETTINGS_PAGES.filter((p) => {
-		if (p === 'instance' && !isAdmin) return false;
+		if (isAdminPage(p) && !isAdmin) return false;
 		const feature = PAGE_FEATURE[p];
 		return !feature || has(feature);
 	});
@@ -166,7 +170,12 @@ export const SETTINGS_SCOPES = ['you', 'instance'] as const;
 export type SettingsScope = (typeof SETTINGS_SCOPES)[number];
 
 export function settingsScope(page: SettingsPage): SettingsScope {
-	return page === 'instance' ? 'instance' : 'you';
+	return page === 'instance' || page === 'users' || page === 'dispatchers' ? 'instance' : 'you';
+}
+
+/** A page only an admin gets, in the navigation and by its URL. */
+export function isAdminPage(page: SettingsPage): boolean {
+	return settingsScope(page) === 'instance';
 }
 
 export function pagesInScope(scope: SettingsScope): SettingsPage[] {
@@ -202,8 +211,6 @@ export const LEGACY_PAGES: Record<string, string> = {
 	execution: settingsHref('sessions', 'launch'),
 	context: CONTEXT_ROUTE,
 	voice: settingsHref('notifications', 'voice'),
-	users: settingsHref('instance', 'instance-users'),
-	dispatchers: settingsHref('instance', 'instance-users'),
 	uploads: settingsHref('instance', 'instance-limits')
 };
 
@@ -216,7 +223,20 @@ export function settingsRouteSlugs(): string[] {
 	return [...SETTINGS_PAGES, EVENTS_PAGE, ...Object.keys(LEGACY_PAGES)];
 }
 
+/** Anchors that used to open an editor on the Instance page. */
+const MOVED_INSTANCE_ANCHORS: Record<string, string> = {
+	'instance-users': settingsHref('users'),
+	'instance-users-list': settingsHref('users'),
+	'instance-dispatchers': settingsHref('dispatchers')
+};
+
+/** Where an Instance anchor went when its editor became a page, else `null`. */
+export function movedInstanceHref(hash: string | null | undefined): string | null {
+	return MOVED_INSTANCE_ANCHORS[(hash ?? '').replace(/^#/, '')] ?? null;
+}
+
 const HASH_ALIASES: Record<string, string> = {
+	...MOVED_INSTANCE_ANCHORS,
 	storage: settingsHref('about', 'about'),
 	version: settingsHref('about', 'about'),
 	'net-stats': settingsHref('about', 'about'),
@@ -245,12 +265,10 @@ const HASH_ALIASES: Record<string, string> = {
 	'spawn-limits': settingsHref('instance', 'instance-limits'),
 	'event-retention': settingsHref('instance', 'instance-limits'),
 	upstreams: settingsHref('instance', 'instance-gateway'),
-	access: settingsHref('instance', 'instance-users'),
-	users: settingsHref('instance', 'instance-users'),
-	keys: settingsHref('instance', 'instance-users'),
-	machines: settingsHref('instance', 'instance-users'),
-	tokens: settingsHref('instance', 'instance-users'),
-	dispatchers: settingsHref('instance', 'instance-users')
+	access: settingsHref('users'),
+	keys: settingsHref('users'),
+	machines: settingsHref('users'),
+	tokens: settingsHref('users')
 };
 
 export function hrefForHash(hash: string | null | undefined): string {

@@ -16,10 +16,7 @@
 		action,
 		server = false,
 		admin = false,
-		open = $bindable(false),
 		size = 'lg',
-		journey,
-		journeyKey,
 		children
 	}: {
 		label: string;
@@ -32,15 +29,14 @@
 		action?: string;
 		server?: boolean;
 		admin?: boolean;
-		open?: boolean;
 		size?: 'md' | 'lg' | 'xl';
-		journey?: string;
-		journeyKey?: string;
 		children: Snippet;
 	} = $props();
+
+	let open = $state(false);
 </script>
 
-<SettingRow {label} {help} {info} {server} {admin} {journey} {journeyKey} selfLabelled inline>
+<SettingRow {label} {help} {info} {server} {admin} selfLabelled inline>
 	<Button
 		size="sm"
 		variant="default"

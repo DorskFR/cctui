@@ -120,7 +120,7 @@ describe("SpawnModal with no machines enrolled", () => {
     expect(text()).toContain(reason);
     expect(
       document.querySelector<HTMLAnchorElement>(
-        'a[href="/settings/instance#instance-users"]',
+        'a[href="/settings/users"]',
       ),
     ).toBeTruthy();
 
@@ -141,7 +141,7 @@ describe("SpawnModal with no machines enrolled", () => {
     );
     expect(link?.textContent?.trim()).toBe("Profile");
     expect(
-      document.querySelector('a[href^="/settings/instance"]'),
+      document.querySelector('a[href^="/settings/users"]'),
     ).toBeNull();
   });
 

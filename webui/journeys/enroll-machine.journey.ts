@@ -1,6 +1,6 @@
 import { defineJourney } from '@dorsk/journey';
 
-const ACCESS = '/settings/instance';
+const ACCESS = '/settings/users';
 
 export default defineJourney({
 	id: 'enroll-machine',

@@ -536,7 +536,12 @@
 	onfocusout={() => (focused = false)}
 >
 	{#if archived}
-		<ArchivedActions {onNewFromScript} {onFork} {onResume} />
+		<ArchivedActions
+			{onNewFromScript}
+			{onFork}
+			{onResume}
+			onFollowup={onFollowup ? () => onFollowup() : undefined}
+		/>
 	{:else}
 		<!-- Failed sends surface inline on the message bubble itself (red +
 		     Retry), so there's no separate composer banner. -->
