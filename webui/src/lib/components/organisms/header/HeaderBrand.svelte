@@ -38,7 +38,7 @@
 		<div class="brand">
 			<span class="mark">
 				<Text variant="code" tone="accent" size="lg" weight="bold">»_</Text>
-				{#if waits}<span class="new" data-testid="new-version"><Icon name="arrow-up" size={11} strokeWidth={3} /></span>{/if}
+				{#if waits}<span class="new" data-testid="new-version"><Icon name="arrow-up" size={10} stroke-width={3} /></span>{/if}
 			</span>
 			<Text size="lg" weight="bold">cctui</Text>
 		</div>
@@ -88,18 +88,13 @@
 		position: relative;
 		display: inline-flex;
 	}
+	/* In the free space above the underscore. */
 	.new {
 		position: absolute;
-		inset-block-start: calc(-1 * var(--sp-1));
-		inset-inline-end: calc(-1 * var(--sp-2));
-		display: grid;
-		place-items: center;
-		width: 15px;
-		height: 15px;
-		border-radius: 50%;
-		background: var(--accent);
-		color: var(--text-on-accent);
-		box-shadow: 0 0 0 2px var(--bg-elevated);
+		inset-block-start: var(--sp-1);
+		inset-inline-end: 0;
+		display: inline-flex;
+		color: var(--accent);
 		pointer-events: none;
 	}
 </style>
