@@ -157,9 +157,9 @@ async fn nested(pool: &sqlx::PgPool, ids: &[String]) -> sqlx::Result<Vec<Nested>
                 activity, soft_limit_reason, \
                 EXISTS (SELECT 1 FROM session_timers t WHERE t.session_id = sessions.id \
                          AND t.timer_at IS NOT NULL AND t.timer_prompt IS NOT NULL) \
-                OR EXISTS (SELECT 1 FROM session_message_queue q \
-                            WHERE q.session_id = sessions.id \
-                              AND q.state IN ('scheduled', 'sending')) AS due \
+                OR EXISTS (SELECT 1 FROM inbox_lanes l JOIN inbox_events e ON e.lane_id = l.id \
+                            WHERE l.session_id = sessions.id AND NOT l.paused \
+                              AND e.status IN ('pending', 'claimed')) AS due \
            FROM sessions WHERE id = ANY($1)",
     )
     .bind(ids)

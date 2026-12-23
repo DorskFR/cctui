@@ -608,8 +608,10 @@ async fn a_child_with_a_wake_or_a_message_to_come_is_still_running() {
     );
     let scheduled = child_of(&f, &f.source, "idle", serde_json::json!({})).await;
     sqlx::query(
-        "INSERT INTO session_message_queue (session_id, user_id, body, deliver_at, next_attempt_at) \
-         VALUES ($1, $2, 'go on', $3, $3)",
+        "WITH lane AS (INSERT INTO inbox_lanes (user_id, key, session_id) \
+                       VALUES ($2, 'session:' || $1, $1) RETURNING id) \
+         INSERT INTO inbox_events (lane_id, user_id, source, body, not_before, next_attempt_at) \
+         SELECT id, $2, 'schedule', 'go on', $3, $3 FROM lane",
     )
     .bind(&scheduled)
     .bind(f.user)
