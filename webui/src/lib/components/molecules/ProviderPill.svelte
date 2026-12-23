@@ -43,8 +43,9 @@
 
 	const R = 5.5;
 	const C = 2 * Math.PI * R;
-	/** Smallest arc drawn, so a nearly empty window still reads as a meter. */
-	const MIN_ARC = 0.12;
+	/** Only a fresh session is lifted to these; above them the fill is the true one. */
+	const MIN_ARC = 0.02;
+	const MIN_LEVEL = 0.03;
 	const modelText = $derived(model ? modelShort(model) : null);
 	const showModel = $derived(!brief && (!!modelText || !!effort));
 	const showCost = $derived(!brief && !!cost);
@@ -55,7 +56,7 @@
 	const ink = $derived(familyAccent(mark));
 	const logoSize = $derived(mark === 'fireworks' ? 12 : 20);
 	/** Percent of the box to colour: the marks leave an eighth free above and below. */
-	const level = $derived(12.5 + 75 * Math.max(0.08, Math.min(1, fill ?? 0)));
+	const level = $derived(12.5 + 75 * Math.max(MIN_LEVEL, Math.min(1, fill ?? 0)));
 	const name = $derived(glass && context ? `${label}, ${context.text}` : label);
 	const arc = $derived(fill === null ? 0 : Math.max(MIN_ARC, Math.min(1, fill)));
 </script>
@@ -191,7 +192,8 @@
 	}
 	.ring .arc {
 		stroke: var(--accent);
-		stroke-linecap: round;
+		/* Round caps would add 7% to so small a circle. */
+		stroke-linecap: butt;
 	}
 	.tone-warn .arc {
 		stroke: var(--warn);

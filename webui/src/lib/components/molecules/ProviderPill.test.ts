@@ -53,11 +53,15 @@ describe('ProviderPill', () => {
 		expect(dash / gap).toBeCloseTo(0.5, 5);
 	});
 
-	it('keeps a visible arc at low fill', () => {
-		render({ context: { fill: 0.03, text: '3%' } });
+	it.each([
+		[0, 0.02],
+		[0.03, 0.03],
+		[0.05, 0.05]
+	])('draws the true arc at low fill: %d', (fill, shown) => {
+		render({ context: { fill, text: '3%' } });
 		const arc = document.querySelector('svg.ring .arc') as SVGCircleElement;
 		const [dash, gap] = (arc.getAttribute('stroke-dasharray') ?? '').split(' ').map(Number);
-		expect(dash / gap).toBeGreaterThanOrEqual(0.1);
+		expect(dash / gap).toBeCloseTo(shown, 5);
 		expect(byId('provider-pill-context')?.textContent?.trim()).toBe('3%');
 	});
 
@@ -83,7 +87,8 @@ describe('ProviderPill', () => {
 	});
 
 	it.each([
-		[0.01, 'tone-ok', 18.5],
+		[0.01, 'tone-ok', 14.75],
+		[0.05, 'tone-ok', 16.25],
 		[0.2, 'tone-ok', 27.5],
 		[0.75, 'tone-warn', 68.75],
 		[0.95, 'tone-danger', 83.75],
