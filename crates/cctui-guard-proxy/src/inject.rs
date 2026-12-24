@@ -99,33 +99,22 @@ impl InjectionRule {
 #[serde(deny_unknown_fields)]
 struct InjectEntry {
     host: String,
-    #[serde(default)]
     path_prefix: Option<String>,
-    #[serde(default)]
     service: Option<String>,
     /// `bearer` (default) | `basic`/`git` | `bearer+cookie`/`cookie` | `sigv4` | `headers`.
-    #[serde(default)]
     shape: Option<String>,
     /// `headers` shape: header name → secret ref.
-    #[serde(default)]
     headers: Option<BTreeMap<String, String>>,
     /// Basic-auth username; default `x-access-token`.
-    #[serde(default)]
     username: Option<String>,
     /// Cookie name for `bearer+cookie`; default `d`.
-    #[serde(default)]
     cookie_name: Option<String>,
     /// `SigV4` region/signing-name; default derived from a
     /// `<service>.<region>.amazonaws.com` host.
-    #[serde(default)]
     region: Option<String>,
-    #[serde(default)]
     aws_service: Option<String>,
-    #[serde(default)]
     secret: Option<String>,
-    #[serde(default)]
     cookie_secret: Option<String>,
-    #[serde(default)]
     key_id_secret: Option<String>,
 }
 
