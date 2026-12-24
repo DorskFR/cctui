@@ -38,6 +38,7 @@ use super::thread_state::{
 };
 use crate::adapter_runtime::InterruptQueue;
 use crate::adapters::codex::model_list;
+use crate::adapters::{StatusFields, session_ended};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Flow {
@@ -305,31 +306,21 @@ impl<'a> EventLoop<'a> {
     }
 
     async fn command_result(&self, command_id: Option<Uuid>, error: Option<String>) {
-        if let Some(command_id) = command_id {
-            let _ = self
-                .events()
-                .send(AdapterEvent::CommandResult { command_id, ok: error.is_none(), error })
-                .await;
-        }
+        crate::adapters::command_result(self.events(), command_id, error).await;
     }
 
     async fn failed_status(&self, detail: String) {
-        self.events()
-            .send(AdapterEvent::Status {
-                local_id: self.thread.local_id.clone(),
-                tempo: None,
-                state: Some("failed".to_owned()),
-                detail: Some(detail),
-                activity: Some("failure".to_owned()),
-                name: None,
-                intent: None,
-                model: None,
-                effort: None,
-                permission_mode: None,
-                children: vec![],
-            })
-            .await
-            .ok();
+        self.send_status(StatusFields {
+            state: Some("failed".to_owned()),
+            detail: Some(detail),
+            activity: Some("failure".to_owned()),
+            ..StatusFields::default()
+        })
+        .await;
+    }
+
+    async fn send_status(&self, fields: StatusFields) {
+        self.events().send(fields.event(&self.thread.local_id)).await.ok();
     }
 
     /// Handshake: initialize → thread/start or thread/resume.
@@ -678,22 +669,12 @@ impl<'a> EventLoop<'a> {
             && self.session.spawn_key.is_some()
             && !self.thread.local_id.is_empty()
         {
-            self.events()
-                .send(AdapterEvent::Status {
-                    local_id: self.thread.local_id.clone(),
-                    tempo: None,
-                    state: Some("done".to_owned()),
-                    detail: None,
-                    activity: Some("success".to_owned()),
-                    name: None,
-                    intent: None,
-                    model: None,
-                    effort: None,
-                    permission_mode: None,
-                    children: Vec::new(),
-                })
-                .await
-                .ok();
+            self.send_status(StatusFields {
+                state: Some("done".to_owned()),
+                activity: Some("success".to_owned()),
+                ..StatusFields::default()
+            })
+            .await;
         }
     }
 
@@ -1105,22 +1086,7 @@ impl<'a> EventLoop<'a> {
         let model = self.session.cfg.model.clone();
         let effort = self.session.cfg.reasoning_effort.clone();
         if model.is_some() || effort.is_some() {
-            self.events()
-                .send(AdapterEvent::Status {
-                    local_id: self.thread.local_id.clone(),
-                    tempo: None,
-                    state: None,
-                    detail: None,
-                    activity: None,
-                    name: None,
-                    intent: None,
-                    model,
-                    effort,
-                    permission_mode: None,
-                    children: vec![],
-                })
-                .await
-                .ok();
+            self.send_status(StatusFields { model, effort, ..StatusFields::default() }).await;
         }
     }
 
@@ -1245,6 +1211,8 @@ impl<'a> EventLoop<'a> {
     }
 
     async fn cancel_pending_rpcs(&mut self) {
+        // Paths that hand a request to a retry (`retry_after_hibernate`) must
+        // `pending_rpcs.remove` it first, or it is failed here as well.
         for (id, pending) in self.pending_rpcs.drain() {
             tracing::warn!(rpc_id = id, method = %pending.method, "codex: cancelling pending request — app-server gone");
             self.command_result(
@@ -1252,24 +1220,6 @@ impl<'a> EventLoop<'a> {
                 Some(format!("codex {}: app-server exited before responding", pending.method)),
             )
             .await;
-        }
-
-        // Paths that hand a request to a retry (`retry_after_hibernate`) must
-        // `pending_rpcs.remove` it first, or it is failed here as well.
-        for (_, pending) in self.pending_rpcs.drain() {
-            if let Some(command_id) = pending.command_id {
-                self.events()
-                    .send(AdapterEvent::CommandResult {
-                        command_id,
-                        ok: false,
-                        error: Some(format!(
-                            "codex app-server exited before {} was acknowledged",
-                            pending.method
-                        )),
-                    })
-                    .await
-                    .ok();
-            }
         }
     }
 
@@ -1317,30 +1267,12 @@ impl<'a> EventLoop<'a> {
             for cmd in retry.into_iter().chain(dropped) {
                 session.fail_dropped_command(local_id, &cmd).await;
             }
-            session
-                .events
-                .send(AdapterEvent::SessionEnded { local_id: local_id.clone(), reason })
-                .await
-                .ok();
+            session_ended(&session.events, local_id, reason).await;
             return;
         }
-        session
-            .events
-            .send(AdapterEvent::Status {
-                local_id: local_id.clone(),
-                tempo: Some("hibernated".to_owned()),
-                state: None,
-                detail: None,
-                activity: None,
-                name: None,
-                intent: None,
-                model: None,
-                effort: None,
-                permission_mode: None,
-                children: Vec::new(),
-            })
-            .await
-            .ok();
+        let status =
+            StatusFields { tempo: Some("hibernated".to_owned()), ..StatusFields::default() };
+        session.events.send(status.event(local_id)).await.ok();
         for cmd in dropped {
             session.fail_dropped_command(local_id, &cmd).await;
         }

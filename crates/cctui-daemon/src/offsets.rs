@@ -14,11 +14,7 @@ pub struct OffsetStore {
 impl OffsetStore {
     #[must_use]
     pub fn open(path: Option<PathBuf>) -> Self {
-        let map = path
-            .as_ref()
-            .and_then(|p| std::fs::read(p).ok())
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let map = path.as_deref().map(crate::jsonfile::load).unwrap_or_default();
         Self { path, map }
     }
 
@@ -39,17 +35,8 @@ impl OffsetStore {
     }
 
     pub fn flush(&self) {
-        let Some(path) = &self.path else { return };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        match serde_json::to_vec_pretty(&self.map) {
-            Ok(bytes) => {
-                if let Err(err) = std::fs::write(path, bytes) {
-                    tracing::warn!(%err, ?path, "failed to persist offsets");
-                }
-            }
-            Err(err) => tracing::warn!(%err, "failed to serialise offsets"),
+        if let Some(path) = &self.path {
+            crate::jsonfile::flush(path, &self.map, "offsets");
         }
     }
 }

@@ -21,48 +21,35 @@ pub(crate) const UNIT_TEMPLATE: &str =
 const PLIST_LABEL: &str = "dev.cctui.daemon";
 const PLIST_TEMPLATE: &str = include_str!("../../../packaging/launchd/dev.cctui.daemon.plist");
 
-pub fn install() -> Result<()> {
+/// Run the action of the platform this is: `mac` or `linux`.
+fn on_os<T>(what: &str, mac: fn() -> T, linux: fn() -> T) -> Result<T> {
     if cfg!(target_os = "macos") {
-        macos::install()
+        Ok(mac())
     } else if cfg!(target_os = "linux") {
-        linux::install()
+        Ok(linux())
     } else {
-        bail!("service install: unsupported OS")
+        bail!("service {what}: unsupported OS")
     }
 }
 
+pub fn install() -> Result<()> {
+    on_os("install", macos::install, linux::install)?
+}
+
 pub fn uninstall() -> Result<()> {
-    if cfg!(target_os = "macos") {
-        macos::uninstall()
-    } else if cfg!(target_os = "linux") {
-        linux::uninstall()
-    } else {
-        bail!("service uninstall: unsupported OS")
-    }
+    on_os("uninstall", macos::uninstall, linux::uninstall)?
 }
 
 /// Explicitly restart the daemon service (the `service restart` subcommand).
 /// Errors if the service manager rejects the request (e.g. no unit installed).
 pub fn restart() -> Result<()> {
-    if cfg!(target_os = "macos") {
-        macos::restart()
-    } else if cfg!(target_os = "linux") {
-        linux::restart()
-    } else {
-        bail!("service restart: unsupported OS")
-    }
+    on_os("restart", macos::restart, linux::restart)?
 }
 
 /// Whether a managed cctui-daemon service is currently running.
 #[must_use]
 pub fn is_active() -> bool {
-    if cfg!(target_os = "macos") {
-        macos::is_active()
-    } else if cfg!(target_os = "linux") {
-        linux::is_active()
-    } else {
-        false
-    }
+    on_os("status", macos::is_active, || linux::is_active(UNIT_NAME)).unwrap_or(false)
 }
 
 /// Print the service manager's status plus recent daemon logs to stdout.
@@ -71,13 +58,7 @@ pub fn is_active() -> bool {
 /// the underlying tools; a stopped or absent service is reported, not an
 /// error.
 pub fn status() -> Result<()> {
-    if cfg!(target_os = "macos") {
-        macos::status();
-    } else if cfg!(target_os = "linux") {
-        linux::status();
-    } else {
-        bail!("service status: unsupported OS")
-    }
+    on_os("status", macos::status, linux::status)?;
     print_running_version();
     Ok(())
 }
@@ -156,7 +137,7 @@ const fn restart_plan(loaded: bool) -> RestartPlan {
     if loaded { RestartPlan::Kickstart } else { RestartPlan::Install }
 }
 
-fn run(cmd: &str, args: &[&str]) -> Result<()> {
+pub(crate) fn run(cmd: &str, args: &[&str]) -> Result<()> {
     let out = Command::new(cmd)
         .args(args)
         .output()
@@ -167,11 +148,11 @@ fn run(cmd: &str, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-mod linux {
+pub(crate) mod linux {
     use super::{Context, Result, UNIT_NAME, UNIT_TEMPLATE, run};
     use std::path::{Path, PathBuf};
 
-    fn unit_dir() -> Result<PathBuf> {
+    pub fn unit_dir() -> Result<PathBuf> {
         let base = dirs::config_dir().context("no $XDG_CONFIG_HOME / $HOME")?;
         Ok(base.join("systemd").join("user"))
     }
@@ -180,7 +161,7 @@ mod linux {
         Ok(unit_dir()?.join(UNIT_NAME))
     }
 
-    fn systemctl(args: &[&str]) -> Result<()> {
+    pub fn systemctl(args: &[&str]) -> Result<()> {
         let mut all = vec!["--user"];
         all.extend_from_slice(args);
         run("systemctl", &all)
@@ -210,9 +191,9 @@ mod linux {
 
     /// `is-active --quiet` exits 0 only while the unit is running. Use a raw
     /// status check rather than `run` (which treats non-zero as an error).
-    pub fn is_active() -> bool {
+    pub fn is_active(unit: &str) -> bool {
         std::process::Command::new("systemctl")
-            .args(["--user", "is-active", "--quiet", UNIT_NAME])
+            .args(["--user", "is-active", "--quiet", unit])
             .status()
             .is_ok_and(|s| s.success())
     }
@@ -239,7 +220,7 @@ mod linux {
     }
 }
 
-mod macos {
+pub(crate) mod macos {
     use super::{
         Context, PLIST_LABEL, RestartPlan, Result, bail, current_exe_string, restart_plan, run,
     };
@@ -256,7 +237,7 @@ mod macos {
     /// out too so upgrades from a broken install heal themselves.
     const LEGACY_LABEL: &str = "com.cctui.daemon";
 
-    fn agents_dir() -> Result<PathBuf> {
+    pub fn agents_dir() -> Result<PathBuf> {
         let home = dirs::home_dir().context("no $HOME")?;
         Ok(home.join("Library").join("LaunchAgents"))
     }
@@ -265,22 +246,22 @@ mod macos {
         Ok(agents_dir()?.join(format!("{PLIST_LABEL}.plist")))
     }
 
-    fn uid() -> u32 {
+    pub fn uid() -> u32 {
         rustix::process::getuid().as_raw()
     }
 
     /// launchd "gui/<uid>" domain matches the user's logged-in session —
     /// required for an agent that needs to read ~/.claude.
-    fn gui_domain() -> String {
+    pub fn gui_domain() -> String {
         format!("gui/{}", uid())
     }
 
-    fn service_target(label: &str) -> String {
+    pub fn service_target(label: &str) -> String {
         format!("gui/{}/{label}", uid())
     }
 
     /// Whether launchd currently knows about a service in our gui domain.
-    fn is_loaded(label: &str) -> bool {
+    pub fn is_loaded(label: &str) -> bool {
         Command::new("launchctl")
             .args(["print", &service_target(label)])
             .output()

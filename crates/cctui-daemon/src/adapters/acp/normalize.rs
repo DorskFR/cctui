@@ -1,8 +1,7 @@
 //! ACP `session/update` JSON → [`AdapterEvent`] payloads, in both dialects.
 //!
 //! Payloads carry the canonical client shape (`type`/`content`) and the
-//! claude-daemon shape (`role`/`text`) at once, as `adapters/opencode/normalize.rs`
-//! does, so the server passes them through and needs no `acp` arm.
+//! claude-daemon shape (`role`/`text`) at once, see `adapters/payloads.rs`, so the server passes them through and needs no `acp` arm.
 //!
 //! The input is the wire JSON of one update (`{"sessionUpdate": "…", …}`),
 //! not an SDK type: the SDK stays inside `connection.rs`, and a normalizer
@@ -15,8 +14,11 @@ use serde_json::{Value, json};
 
 use super::modes::ModeTable;
 use super::protocol::TurnUsage;
-
-const TOOL_OUTPUT_CAP: usize = 4000;
+use crate::adapters::degenerate::elide;
+#[cfg(test)]
+use crate::adapters::payloads::TOOL_OUTPUT_CAP;
+use crate::adapters::payloads::{reasoning_payload, text_payload, tool_result_payload};
+use crate::adapters::{StatusFields, message};
 
 /// What one update turned into, before it is addressed to a session.
 #[derive(Debug, Clone, PartialEq)]
@@ -196,7 +198,7 @@ impl Coalescer {
             return Vec::new();
         }
         state.result_emitted = true;
-        vec![Out::ToolUse(tool_result_payload(update, error, id))]
+        vec![Out::ToolUse(tool_result_payload(&tool_output(update), error, id))]
     }
 }
 
@@ -213,52 +215,21 @@ fn emit_chunk(slot: Slot, chunk: &Chunk, seq: u64) -> Vec<Out> {
         return Vec::new();
     }
     let message_id = chunk.message_id.as_deref();
-    if slot == Slot::Message
-        && let Some(elided) = super::super::degenerate::elide(text)
-    {
-        return vec![
-            Out::Message(json!({
-                "type": "text",
-                "content": elided.text,
-                "role": "assistant",
-                "text": elided.text,
-                "message_id": message_id,
-                "degraded": true,
-            })),
-            Out::Message(elided.notice_payload(message_id)),
-        ];
-    }
-    vec![Out::Message(match slot {
-        Slot::Message => json!({
-            "type": "text",
-            "content": text,
-            "role": "assistant",
-            "text": text,
-            "message_id": message_id,
-        }),
-        Slot::Thought => json!({
-            "type": "text",
-            "content": text,
-            "role": "assistant_thinking",
-            "text": text,
-            "message_id": message_id,
-        }),
+    let payload = match slot {
+        Slot::Message => text_payload("assistant", text, message_id, ""),
+        Slot::Thought => reasoning_payload(text, message_id),
         Slot::User => {
             let line_id = message_id.map_or_else(|| format!("acp-user-{seq}"), str::to_owned);
             return vec![user_message(text, &line_id)];
         }
-    })]
+    };
+    let elided = (slot == Slot::Message).then(|| elide(text)).flatten();
+    let notice = elided.map(|e| Out::Message(e.notice_payload(message_id)));
+    std::iter::once(Out::Message(payload)).chain(notice).collect()
 }
 
 pub(super) fn user_message(text: &str, line_id: &str) -> Out {
-    Out::Message(json!({
-        "type": "text",
-        "content": format!("▷ User: {text}"),
-        "role": "user",
-        "text": text,
-        "meta": false,
-        "line_id": line_id,
-    }))
+    Out::Message(text_payload("user", text, None, line_id))
 }
 
 /// Some agents announce a call with `rawInput: {}` and fill it in later.
@@ -353,20 +324,6 @@ fn tool_output(update: &Value) -> String {
     parts.join("\n")
 }
 
-fn tool_result_payload(update: &Value, error: bool, call_id: &str) -> Value {
-    let output = tool_output(update);
-    let capped: String = output.chars().take(TOOL_OUTPUT_CAP).collect();
-    json!({
-        "type": "tool_result",
-        "output_summary": capped,
-        "kind": "tool_result",
-        "content": capped,
-        "is_error": error,
-        "error": error,
-        "tool_use_id": call_id,
-    })
-}
-
 /// The agent plan as the `update_plan` tool call every client already
 /// renders for codex and claude: `{step, status}` per entry.
 fn plan(update: &Value, seq: u64) -> Option<Out> {
@@ -452,38 +409,19 @@ pub fn stop_detail(stop_reason: &str) -> Option<String> {
 #[must_use]
 pub fn address(local_id: &str, out: Out) -> Option<AdapterEvent> {
     match out {
-        Out::Message(payload) => {
-            Some(AdapterEvent::Message { local_id: local_id.to_owned(), payload, turn_id: None })
-        }
+        Out::Message(payload) => Some(message(local_id, payload)),
         Out::ToolUse(payload) => {
             Some(AdapterEvent::ToolUse { local_id: local_id.to_owned(), payload })
         }
-        Out::Mode { agent_mode, posture } => Some(AdapterEvent::Status {
-            local_id: local_id.to_owned(),
-            tempo: None,
-            state: None,
-            detail: Some(format!("mode: {agent_mode}")),
-            activity: None,
-            name: None,
-            intent: None,
-            model: None,
-            effort: None,
-            permission_mode: posture,
-            children: Vec::new(),
-        }),
-        Out::Title(name) => Some(AdapterEvent::Status {
-            local_id: local_id.to_owned(),
-            tempo: None,
-            state: None,
-            detail: None,
-            activity: None,
-            name: Some(name),
-            intent: None,
-            model: None,
-            effort: None,
-            permission_mode: None,
-            children: Vec::new(),
-        }),
+        Out::Mode { agent_mode, posture } => {
+            let detail = Some(format!("mode: {agent_mode}"));
+            let fields =
+                StatusFields { detail, permission_mode: posture, ..StatusFields::default() };
+            Some(fields.event(local_id))
+        }
+        Out::Title(name) => {
+            Some(StatusFields { name: Some(name), ..StatusFields::default() }.event(local_id))
+        }
         Out::Usage { .. } | Out::ConfigOptions(_) => None,
     }
 }

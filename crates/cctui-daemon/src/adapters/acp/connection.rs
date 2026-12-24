@@ -39,19 +39,12 @@ pub enum Incoming {
 
 /// A JSON-RPC failure the agent answered, kept apart from transport errors
 /// so `-32000` (not logged in) can be worded for the user.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{message} (code {code})")]
 pub struct RpcError {
     pub code: i64,
     pub message: String,
 }
-
-impl std::fmt::Display for RpcError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} (code {})", self.message, self.code)
-    }
-}
-
-impl std::error::Error for RpcError {}
 
 /// The request side of a connection, usable off the session task.
 #[derive(Clone)]
@@ -60,18 +53,9 @@ pub struct Requester {
 }
 
 impl Requester {
-    /// One JSON-RPC request. A timeout is an `Err` like any other transport
-    /// failure; an error the agent answered is an [`RpcError`].
-    pub async fn request(
-        &self,
-        method: &str,
-        params: Value,
-        timeout: Duration,
-    ) -> anyhow::Result<Value> {
-        self.start_request(method, params, timeout).await
-    }
-
-    /// Queue the request now; the returned future only awaits the answer.
+    /// Queue the request now; the returned future only awaits the answer. A
+    /// timeout is an `Err` like any other transport failure; an error the agent
+    /// answered is an [`RpcError`].
     ///
     /// A message sent after this call reaches the agent after the request.
     pub fn start_request(
@@ -205,7 +189,7 @@ impl AcpConnection {
         params: Value,
         timeout: Duration,
     ) -> anyhow::Result<Value> {
-        self.requester.request(method, params, timeout).await
+        self.requester.start_request(method, params, timeout).await
     }
 
     pub fn notify(&self, method: &str, params: Value) -> anyhow::Result<()> {

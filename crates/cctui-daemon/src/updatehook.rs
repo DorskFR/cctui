@@ -174,13 +174,21 @@ fn hook_env(version: &str, release_url: &str, run_id: &str) -> BTreeMap<String, 
     ])
 }
 
-fn report(phase: UpdateHookPhase, detail: String, out: &ExecOutcome) -> UpdateHookReport {
-    UpdateHookReport {
+/// Report `phase` and hand it back, for a caller that ends on it.
+async fn say<O: Ops>(
+    ops: &O,
+    phase: UpdateHookPhase,
+    detail: String,
+    out: &ExecOutcome,
+) -> UpdateHookPhase {
+    ops.report(UpdateHookReport {
         phase,
         exit_code: out.exit_code,
         detail,
         output_tail: (!out.output.is_empty()).then(|| tail(&out.output)),
-    }
+    })
+    .await;
+    phase
 }
 
 /// Run one update hook end to end, reporting each phase. Returns the terminal
@@ -208,22 +216,13 @@ pub async fn run<O: Ops>(
         return rollback(ops, cfg, &env, detail, out).await;
     }
 
-    ops.report(report(
-        UpdateHookPhase::Verifying,
-        format!("update command exited 0; waiting for v{version} to answer"),
-        &out,
-    ))
-    .await;
+    let detail = format!("update command exited 0; waiting for v{version} to answer");
+    say(ops, UpdateHookPhase::Verifying, detail, &out).await;
 
     match verify(ops, cfg, version).await {
         Ok(()) => {
-            ops.report(report(
-                UpdateHookPhase::Succeeded,
-                format!("deployment is serving v{version}"),
-                &out,
-            ))
-            .await;
-            UpdateHookPhase::Succeeded
+            let detail = format!("deployment is serving v{version}");
+            say(ops, UpdateHookPhase::Succeeded, detail, &out).await
         }
         Err(detail) => rollback(ops, cfg, &env, detail, out).await,
     }
@@ -263,39 +262,24 @@ async fn rollback<O: Ops>(
     out: ExecOutcome,
 ) -> UpdateHookPhase {
     let Some(cmd) = cfg.rollback.as_deref() else {
-        ops.report(report(
-            UpdateHookPhase::Failed,
-            format!("{detail}; no rollback command configured"),
-            &out,
-        ))
-        .await;
-        return UpdateHookPhase::Failed;
+        let detail = format!("{detail}; no rollback command configured");
+        return say(ops, UpdateHookPhase::Failed, detail, &out).await;
     };
 
-    ops.report(report(UpdateHookPhase::RollingBack, format!("{detail}; rolling back"), &out)).await;
+    say(ops, UpdateHookPhase::RollingBack, format!("{detail}; rolling back"), &out).await;
 
     let back = ops.exec(cmd, cfg.dir.as_deref(), env, cfg.timeout).await;
     if back.ok() {
-        ops.report(report(
-            UpdateHookPhase::RolledBack,
-            format!("{detail}; rolled back to the previous version"),
-            &back,
-        ))
-        .await;
-        UpdateHookPhase::RolledBack
+        let detail = format!("{detail}; rolled back to the previous version");
+        say(ops, UpdateHookPhase::RolledBack, detail, &back).await
     } else {
         // Both commands failed: this deployment needs a human, and saying so
         // is more useful than reporting a rollback that did not happen.
-        ops.report(report(
-            UpdateHookPhase::Failed,
-            format!(
-                "{detail}; rollback command {} — this deployment needs a human",
-                back.describe()
-            ),
-            &back,
-        ))
-        .await;
-        UpdateHookPhase::Failed
+        let detail = format!(
+            "{detail}; rollback command {} — this deployment needs a human",
+            back.describe()
+        );
+        say(ops, UpdateHookPhase::Failed, detail, &back).await
     }
 }
 

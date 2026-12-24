@@ -83,8 +83,6 @@ pub struct ItemAccumulator {
     summary: HashMap<String, String>,
     /// `commandExecution` aggregated output (`item/commandExecution/outputDelta`).
     output: HashMap<String, String>,
-    /// itemId → item type, seeded from `item/started`.
-    started: HashMap<String, String>,
 }
 
 fn push_delta(map: &mut HashMap<String, String>, v: &Value) {
@@ -110,18 +108,10 @@ fn is_text_empty(field: Option<&Value>) -> bool {
 }
 
 impl ItemAccumulator {
-    /// Feed one inbound notification: record `item/started` item types and
-    /// append `item/*/delta` text by item id. No-op for anything else.
+    /// Append one inbound `item/*/delta`'s text by item id. No-op for anything
+    /// else.
     pub fn note(&mut self, v: &Value) {
         match v.get("method").and_then(Value::as_str) {
-            Some("item/started") => {
-                if let (Some(id), Some(ty)) = (
-                    v.pointer("/params/item/id").and_then(Value::as_str),
-                    v.pointer("/params/item/type").and_then(Value::as_str),
-                ) {
-                    self.started.insert(id.to_owned(), ty.to_owned());
-                }
-            }
             Some("item/agentMessage/delta" | "item/plan/delta") => push_delta(&mut self.text, v),
             Some("item/reasoning/textDelta") => push_delta(&mut self.reasoning, v),
             Some("item/reasoning/summaryTextDelta") => push_delta(&mut self.summary, v),
@@ -186,7 +176,6 @@ impl ItemAccumulator {
         self.reasoning.remove(id);
         self.summary.remove(id);
         self.output.remove(id);
-        self.started.remove(id);
     }
 }
 

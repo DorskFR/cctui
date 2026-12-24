@@ -104,7 +104,12 @@ pub(super) struct JobIds {
 impl JobIds {
     /// Re-dispatch an existing job under a fresh nonce.
     pub fn existing(short: &str, session_id: String) -> Self {
-        Self { session_id, short: short.to_owned(), nonce: nonce(), created_at_ms: now_ms() }
+        Self {
+            session_id,
+            short: short.to_owned(),
+            nonce: nonce(),
+            created_at_ms: crate::adapters::now_ms(),
+        }
     }
 }
 
@@ -113,20 +118,11 @@ impl JobIds {
 pub(super) fn job_ids(forced: Option<&str>) -> JobIds {
     let session_id = forced.map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_owned);
     let short = session_id[..8].to_owned();
-    JobIds { session_id, short, nonce: nonce(), created_at_ms: now_ms() }
+    JobIds { session_id, short, nonce: nonce(), created_at_ms: crate::adapters::now_ms() }
 }
 
 pub(super) fn nonce() -> String {
     uuid::Uuid::new_v4().simple().to_string().chars().take(8).collect()
-}
-
-fn now_ms() -> u64 {
-    u64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis()),
-    )
-    .unwrap_or(0)
 }
 
 /// The claude daemon's `dispatch` op. `env` is mirrored into `reattachEnv` so

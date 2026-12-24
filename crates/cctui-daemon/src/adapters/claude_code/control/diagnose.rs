@@ -209,7 +209,7 @@ impl Driver {
         let candidates: Vec<String> = self
             .cfg
             .discovery
-            .candidate_paths()
+            .candidates()
             .into_iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect();

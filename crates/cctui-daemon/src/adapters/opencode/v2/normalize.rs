@@ -11,7 +11,8 @@ use serde_json::{Value, json};
 use super::client::{Message, Part};
 use super::events::{Event, Inbox, Step, TextDelta, Tool};
 use crate::adapters::opencode::backend::Signal;
-use crate::adapters::opencode::normalize::{self as v1, Kind};
+use crate::adapters::opencode::normalize::Kind;
+use crate::adapters::payloads;
 
 /// A tool's name and input arrive ahead of its result, and a prompt's text
 /// ahead of its delivery.
@@ -223,10 +224,10 @@ impl Tracker {
             return None;
         }
         if reasoning {
-            let payload = v1::reasoning_payload(text, Some(message_id));
+            let payload = payloads::reasoning_payload(text, Some(message_id));
             return Some(Signal::Rows(vec![(Kind::Message, payload)]));
         }
-        let payload = v1::text_payload("assistant", text, Some(message_id), &id);
+        let payload = payloads::text_payload("assistant", text, Some(message_id), &id);
         let notice = crate::adapters::degenerate::elide(text)
             .map(|elided| (Kind::Message, elided.notice_payload(Some(message_id))));
         Some(Signal::Rows(std::iter::once((Kind::Message, payload)).chain(notice).collect()))
@@ -264,8 +265,8 @@ impl Tracker {
         let output = content_text(tool.content);
         let output = if tool.failed { tool.error.map_or(output, error_text) } else { output };
         Some(Signal::Rows(vec![
-            (Kind::ToolUse, v1::tool_call_payload(&name, &input, tool.id)),
-            (Kind::ToolUse, v1::tool_result_payload(&output, tool.failed, tool.id)),
+            (Kind::ToolUse, payloads::tool_call_payload(&name, &input, tool.id)),
+            (Kind::ToolUse, payloads::tool_result_payload(&output, tool.failed, tool.id)),
         ]))
     }
 
@@ -281,7 +282,7 @@ impl Tracker {
         if text.trim().is_empty() {
             return None;
         }
-        let payload = v1::text_payload("user", &text, None, &inbox.inbox_id);
+        let payload = payloads::text_payload("user", &text, None, &inbox.inbox_id);
         Some(Signal::Rows(vec![(Kind::Message, payload)]))
     }
 }
