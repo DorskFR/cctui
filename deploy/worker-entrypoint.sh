@@ -295,10 +295,18 @@ phase_dispatch_env() {
         case "$_de_k" in
             "" | [0-9]* | *[!A-Za-z0-9_]*)
                 dispatch_identity_failed "the server sent an invalid env name" ;;
-            CONTEXT_PACK_*) ;;
+            CONTEXT_PACK_TOKEN_FROM)
+                dispatch_identity_failed "the server sent a reserved env name: $_de_k" ;;
+            CONTEXT_PACK_* | GIT_AUTHOR_* | GIT_COMMITTER_* | CCTUI_CODEX_CONFIG_TOML) ;;
             WORKER_* | GUARD_* | PROXY_* | POLICY_* | CONTEXT_* | PRIVATE_ALLOW_FILE \
-                | TERMINATION_LOG | DISPATCH_ENV_URL | NET_MODE | ACP_AGENTS | CCTUI_BASE_URL \
-                | CCTUI_GUARD_EXEC | CCTUI_LANDLOCK_STRICT)
+                | TERMINATION_LOG | DISPATCH_ENV_URL | NET_MODE | ACP_AGENTS | CCTUI_* \
+                | WARM_REPO_DIR | PACK_WORKSPACE_DIR | CODEX_PACKAGE_DIR | RESOLV_CONF \
+                | DAEMON_PID | IFS | KUBERNETES_* | AWS_CONTAINER_CREDENTIALS_FULL_URI \
+                | AWS_WEB_IDENTITY_TOKEN_FILE | AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE \
+                | AZURE_FEDERATED_TOKEN_FILE | BASH_ENV | ENV | PATH | HOME | XDG_CONFIG_HOME \
+                | CURL_HOME | SSH_ASKPASS | SSLKEYLOGFILE | GCONV_PATH | OPENSSL_* | LD_* | GIT_* \
+                | XTABLES_LIBDIR | LOCALDOMAIN | HOSTALIASES | CODEX_HOME | CLAUDE_CONFIG_DIR \
+                | OPENCODE_CONFIG_DIR)
                 dispatch_identity_failed "the server sent a reserved env name: $_de_k" ;;
         esac
         _de_v=$(printf '%s' "$_de_json" \
@@ -905,7 +913,7 @@ phase_workspace() {
             [ -n "$_wtok" ] && [ -n "$_wurl" ] \
                 && _wurl=$(printf '%s' "$_wurl" | sed "s,^https://,https://${_wtok}@,")
             if git_retry "workspace: fetch $TASK_REPO_REF" \
-                    git -C "/workspace/${TASK_REPO}" fetch -q "${_wurl:-origin}" "$TASK_REPO_REF" 2>/dev/null \
+                    git -C "/workspace/${TASK_REPO}" fetch -q -- "${_wurl:-origin}" "$TASK_REPO_REF" 2>/dev/null \
                     && git -C "/workspace/${TASK_REPO}" checkout -q FETCH_HEAD 2>/dev/null; then
                 log "workspace: checked out TASK_REPO_REF=$TASK_REPO_REF"
             else
@@ -959,7 +967,7 @@ phase_workspace() {
         if git_retry "workspace: clone ${TASK_REPO:-repo}" ws_clone; then
             if [ -n "${TASK_REPO_REF:-}" ]; then
                 git_retry "workspace: fetch $TASK_REPO_REF" \
-                    git -C "$_dest" fetch -q "$_curl" "$TASK_REPO_REF" 2>/dev/null \
+                    git -C "$_dest" fetch -q -- "$_curl" "$TASK_REPO_REF" 2>/dev/null \
                     && git -C "$_dest" checkout -q FETCH_HEAD 2>/dev/null \
                     || log "WARNING: could not check out TASK_REPO_REF=$TASK_REPO_REF"
             fi
@@ -1072,8 +1080,10 @@ phase_context_pack() {
         # per-identity GITHUB_TOKEN_<IDENTITY>.
         if [ -z "${CONTEXT_PACK_TOKEN:-}" ] && [ -n "${CONTEXT_PACK_TOKEN_FROM:-}" ]; then
             case "$CONTEXT_PACK_TOKEN_FROM" in
-                [A-Za-z_][A-Za-z0-9_]*)
-                    eval "_v=\${${CONTEXT_PACK_TOKEN_FROM}:-}"
+                [0-9]* | *[!A-Za-z0-9_]*)
+                    log "WARNING: CONTEXT_PACK_TOKEN_FROM is not a variable name; ignored" ;;
+                *)
+                    _v=$(printenv "$CONTEXT_PACK_TOKEN_FROM" || true)
                     [ -n "${_v:-}" ] && export CONTEXT_PACK_TOKEN="$_v" ;;
             esac
         fi
@@ -1727,7 +1737,7 @@ preflight_dns() {
     if command -v dig >/dev/null 2>&1; then
         as_worker dig "@$1" +time=1 +tries=1 +short example.com A >/dev/null 2>&1
     elif command -v node >/dev/null 2>&1; then
-        as_worker node -e '
+        as_worker env -u NODE_OPTIONS node -e '
             const answered = ["ENODATA", "ENOTFOUND", "ESERVFAIL", "EREFUSED", "EFORMERR", "ENOTIMP", "EBADRESP"];
             const r = new (require("dns").promises.Resolver)({ timeout: 800, tries: 1 });
             r.setServers([process.argv[1]]);
