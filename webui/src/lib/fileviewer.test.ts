@@ -9,7 +9,6 @@ import {
 	deniedRoots,
 	installFileViewer,
 	previewFile,
-	previewable,
 	linkedFileHref,
 	refusalMessage
 } from './fileviewer';
@@ -238,14 +237,6 @@ describe('fileviewer inline refusals', () => {
 describe('fileviewer previewFile', () => {
 	afterEach(() => {
 		document.body.innerHTML = '';
-	});
-
-	it('only previews what the overlay can show', () => {
-		expect(previewable('image/png')).toBe(true);
-		expect(previewable('text/plain')).toBe(true);
-		expect(previewable('text/markdown')).toBe(true);
-		expect(previewable('application/pdf')).toBe(false);
-		expect(previewable('')).toBe(false);
 	});
 
 	it('opens a local image in the lightbox overlay and revokes its URL on close', async () => {

@@ -11,9 +11,6 @@ import {
 	specChanges,
 	specFromForm,
 	specOf,
-	uniqueProfileName,
-	moveProfile,
-	moveProfileOnto,
 	profileNameTaken,
 	sortProfiles,
 	type ProfileSpecForm
@@ -213,12 +210,7 @@ describe('specChanges / specChain', () => {
 	});
 });
 
-describe('uniqueProfileName / initialProfile', () => {
-	it('suffixes taken names case-insensitively', () => {
-		expect(uniqueProfileName('Default', [])).toBe('Default');
-		expect(uniqueProfileName('Default', ['default', 'Default 2'])).toBe('Default 3');
-	});
-
+describe('initialProfile', () => {
 	it('opens on the last-used profile when it still exists', () => {
 		const list = [profile({ id: 'p1' }), profile({ id: 'p2' })];
 		expect(initialProfile(list, 'p2')?.id).toBe('p2');
@@ -263,29 +255,4 @@ describe('sortProfiles / profileNameTaken', () => {
 		expect(profileNameTaken('Codex', list, 'p1')).toBe(true);
 		expect(profileNameTaken('Fresh', list)).toBe(false);
 	});
-});
-
-describe('reordering helpers', () => {
-	const rows = [{ id: 'a' }, { id: 'b' }, { id: 'c' }];
-
-	it('moves a row to an index and clamps at the ends', () => {
-		expect(moveProfile(rows, 'c', 0).map((r) => r.id)).toEqual(['c', 'a', 'b']);
-		expect(moveProfile(rows, 'a', 2).map((r) => r.id)).toEqual(['b', 'c', 'a']);
-		expect(moveProfile(rows, 'a', -5).map((r) => r.id)).toEqual(['a', 'b', 'c']);
-		expect(moveProfile(rows, 'c', 99).map((r) => r.id)).toEqual(['a', 'b', 'c']);
-	});
-
-	it('leaves the list alone for an unknown id and never mutates the input', () => {
-		expect(moveProfile(rows, 'zz', 0).map((r) => r.id)).toEqual(['a', 'b', 'c']);
-		moveProfile(rows, 'a', 2);
-		expect(rows.map((r) => r.id)).toEqual(['a', 'b', 'c']);
-	});
-
-	it('drops a row onto a target in both directions', () => {
-		expect(moveProfileOnto(rows, 'a', 'c').map((r) => r.id)).toEqual(['b', 'c', 'a']);
-		expect(moveProfileOnto(rows, 'c', 'a').map((r) => r.id)).toEqual(['c', 'a', 'b']);
-		expect(moveProfileOnto(rows, 'b', 'b').map((r) => r.id)).toEqual(['a', 'b', 'c']);
-		expect(moveProfileOnto(rows, 'b', 'zz').map((r) => r.id)).toEqual(['a', 'b', 'c']);
-	});
-
 });

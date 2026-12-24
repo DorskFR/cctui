@@ -94,11 +94,6 @@ export const qk = {
   sessionThread: (id: string, next: string | null, forks: string) =>
     ["session-thread", id, next, forks] as const,
   recentDirs: (machineId: string) => ["recent-dirs", machineId] as const,
-  machineDirs: (machineId: string, path: string) =>
-    ["machine-dirs", machineId, path] as const,
-  codexModels: ["codex-models"] as const,
-  codexModelsFor: (machineId: string) => ["codex-models", machineId] as const,
-  codexModelsMerged: ["codex-models", "merged"] as const,
   harnessModelsAll: ["harness-models"] as const,
   harnessModels: (harness: string, machineId: string, model: string) =>
     ["harness-models", harness, machineId, model] as const,

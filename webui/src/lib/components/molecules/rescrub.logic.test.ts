@@ -7,7 +7,6 @@ import {
   rescrubLocal,
   rescrubMachineLine,
   rescrubProgress,
-  rescrubSampleLines,
   rescrubScopeSince,
   rescrubSettleNotice,
 } from "./rescrub.logic";
@@ -97,16 +96,6 @@ describe("rescrubIdentifierWarnings", () => {
     ];
     expect(rescrubIdentifierWarnings(job({ categories }))).toEqual(["mytoken"]);
     expect(rescrubIdentifierWarnings(null)).toEqual([]);
-  });
-});
-
-describe("rescrubSampleLines", () => {
-  it("pairs each match with its context", () => {
-    const c = category({
-      samples: [{ text: "input_token", context: "the …count was 3", value_follows: false }],
-    });
-    expect(rescrubSampleLines(c)).toEqual(["input_token   the …count was 3"]);
-    expect(rescrubSampleLines(category())).toEqual([]);
   });
 });
 

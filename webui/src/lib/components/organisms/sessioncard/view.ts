@@ -6,7 +6,6 @@ import { highlightTerms } from '#lib/search.ts';
 import { type SessionEnd, sessionEnd } from '#lib/sessionEnd.ts';
 import { displayNameOf } from '#lib/sessionName.ts';
 import { outcomeBucket, outcomeHeadline } from '#lib/outcome.ts';
-import { modelShort } from '#lib/format.ts';
 import {
 	type ToolActivity,
 	branchOf,
@@ -145,19 +144,6 @@ export function rowBarOf(rail: Rail, child: boolean, accentHue: number | null): 
 
 export function projectOf(workingDir: string): string {
 	return workingDir.split('/').filter(Boolean).pop() ?? '';
-}
-
-export function metaParts(
-	s: SessionListItem,
-	opts: { showMachine: boolean; branch: string | null }
-): string[] {
-	const machine = opts.showMachine ? s.machine_name || s.machine_id.slice(0, 8) : null;
-	return [
-		machine,
-		projectOf(s.working_dir),
-		opts.branch,
-		s.model ? modelShort(s.model) : null
-	].filter((p): p is string => !!p);
 }
 
 export function livenessClassOf(s: SessionListItem, stale: boolean): string {

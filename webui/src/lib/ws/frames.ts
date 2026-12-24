@@ -226,6 +226,62 @@ export class KeyedListeners<T> {
 	}
 }
 
+/** A set of callbacks for one app-wide event. `add` returns an unsubscribe fn. */
+export class Listeners<T> {
+	private cbs = new Set<(v: T) => void>();
+
+	add = (cb: (v: T) => void): (() => void) => {
+		this.cbs.add(cb);
+		return () => this.cbs.delete(cb);
+	};
+
+	emit(value: T) {
+		for (const cb of this.cbs) cb(value);
+	}
+}
+
+/** One held value per key, pushed to that key's listeners. Setting `empty`
+ * itself drops the key. `onSet` runs before the listeners do. Not reactive. */
+export class Slot<T> {
+	private values = new Map<string, T>();
+	private listeners = new KeyedListeners<T>();
+
+	constructor(
+		private empty: T,
+		private onSet: (key: string, value: T) => void = () => {}
+	) {}
+
+	keys(): Iterable<string> {
+		return this.values.keys();
+	}
+
+	get = (key: string): T => this.values.get(key) ?? this.empty;
+
+	set = (key: string, value: T) => {
+		if (value === this.empty) this.values.delete(key);
+		else this.values.set(key, value);
+		this.onSet(key, value);
+		this.listeners.emit(key, value);
+	};
+
+	/** Back to `empty`; silent when nothing is held. */
+	clear = (key: string) => {
+		if (this.values.has(key)) this.set(key, this.empty);
+	};
+
+	/** Fires with the held value at once and on every change. Returns an unsubscribe fn. */
+	on = (key: string, cb: (value: T) => void): (() => void) => {
+		const off = this.onChange(key, cb);
+		cb(this.get(key));
+		return off;
+	};
+
+	/** Fires on every change only. Returns an unsubscribe fn. */
+	onChange(key: string, cb: (value: T) => void): () => void {
+		return this.listeners.add(key, cb);
+	}
+}
+
 /** Per-session seed buffer caps. A subscribed-but-unopened session streams
  * events forever, so the buffer is bounded on both counts — it only ever needs
  * to seed a freshly-opened drawer, which then fetches real history. */

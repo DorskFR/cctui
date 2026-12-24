@@ -5,8 +5,6 @@ export interface AgentAnswers {
 	trust: boolean;
 }
 
-export const NO_AGENT_ANSWERS: AgentAnswers = { permission: false, trust: false };
-
 export function clampAgentAnswers(v: unknown): AgentAnswers {
 	const raw = (typeof v === 'object' && v !== null ? v : {}) as Partial<AgentAnswers>;
 	return { permission: raw.permission === true, trust: raw.trust === true };

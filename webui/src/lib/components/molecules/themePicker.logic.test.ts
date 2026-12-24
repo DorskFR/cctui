@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import {
   autoLabel,
   themePickerGroups,
-  themePickerTitle,
 } from "./themePicker.logic";
 
 const all = [
@@ -26,16 +25,10 @@ describe("themePickerGroups", () => {
   });
 });
 
-describe("autoLabel / themePickerTitle", () => {
+describe("autoLabel", () => {
   it("recalls both remembered themes", () => {
     expect(autoLabel(all, pref, "Auto")).toBe(
       "Auto · ✶ Sepia / ◈ Catppuccin Mocha",
     );
-  });
-  it("the title names the painted theme, prefixed by Auto when it follows the system", () => {
-    expect(themePickerTitle(all, pref, "mocha", "Auto")).toBe(
-      "Auto · Catppuccin Mocha",
-    );
-    expect(themePickerTitle(all, { ...pref, mode: "light" }, "sepia", "Auto")).toBe("Sepia");
   });
 });

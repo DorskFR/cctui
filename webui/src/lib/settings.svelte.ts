@@ -29,10 +29,10 @@ import {
   type FollowupWhenCold,
 } from "./followup";
 import { isPluginId } from "./plugins/discovery";
-import { clampAutoFollowup, DEFAULT_AUTO_FOLLOWUP } from "./autoFollowup";
+import { clampAutoFollowup } from "./autoFollowup";
 import { type DenyRule, clampDenyRules } from "./denyRules";
-import { type AgentAnswers, clampAgentAnswers, NO_AGENT_ANSWERS } from "./agentAnswers";
-import { clampColdHoldMinTokens, DEFAULT_COLD_HOLD_MIN_TOKENS } from "./coldHold";
+import { type AgentAnswers, clampAgentAnswers } from "./agentAnswers";
+import { clampColdHoldMinTokens } from "./coldHold";
 import type { AutoFollowupSetting } from "@bindings/AutoFollowupSetting";
 import {
   latestDirFor,
@@ -52,8 +52,7 @@ import {
 // panel drives both).
 const KEY = "cctui_settings";
 
-// Bumped when the persisted shape changes; `migrate()` walks an older payload up
-// to this version. v1 is the initial schema (no migrations yet).
+// Bumped when the persisted shape changes. v1 is the initial schema.
 export const CURRENT_VERSION = 1;
 
 // Debounce window for the PUT — coalesces a burst of toggles into one write.
@@ -728,70 +727,33 @@ export interface SettingsState {
   notifications: NotificationSettings;
 }
 
-const DEFAULTS: SettingsState = {
-  sessionList: {
-    sort: "activity",
-    sortDir: DEFAULT_SORT_DIR,
-    sectionSorts: {},
-    density: "normal",
-    section: "",
-    labelFilter: [],
-    colorBy: "none",
-    groupBy: "status",
-    width: DEFAULT_SESSION_LIST_WIDTH,
-    accountNames: false,
-  },
-  display: {
-    theme: "dark",
-    fontScale: 1,
-    archiveShortcut: true,
-    archiveDoneButton: true,
-    pinFirstMessage: true,
-    roleTintedBackground: false,
-    notifyEnabled: false,
-    nav: DEFAULT_NAV_POSITION,
-  },
-  spawnDock: { enabled: false, side: DEFAULT_SPAWN_DOCK_SIDE, foldOnChat: true, minified: false },
-  statsDock: { enabled: false, side: DEFAULT_SPAWN_DOCK_SIDE },
-  conversationDock: { enabled: false, side: DEFAULT_SPAWN_DOCK_SIDE },
-  resourceMonitor: { machines: [] },
-  harnessMode: DEFAULT_HARNESS_MODE,
-  whipStopPhrases: { mode: DEFAULT_WHIP_MODE, phrases: [], guidance: "" },
-  secretScrubEnabled: true,
-  secretScrubPatterns: [],
-  secretScrubOutbound: false,
-  secretScrubLocalTranscripts: false,
-  sessionEmojiPrefix: false,
-  autoResumeOnConnectionLoss: false,
-  autoFollowup: DEFAULT_AUTO_FOLLOWUP,
-  coldHold: false,
-  coldHoldMinTokens: DEFAULT_COLD_HOLD_MIN_TOKENS,
-  agentAnswers: NO_AGENT_ANSWERS,
-  denyRules: [],
-  dispatchAutoArchive: true,
-  dispatchAutoArchiveGraceSecs: DISPATCH_ARCHIVE_GRACE_DEFAULT,
-  dispatchAutoArchiveKeepProfiles: [],
-  limitResetWarnDays: LIMIT_RESET_WARN_DAYS_DEFAULT,
-  macros: { enabled: false, items: [] },
-  plugins: { enabled: {}, config: {} },
-  toastPosition: DEFAULT_TOAST_POSITION,
-  spawnMemory: {},
-  shortcutsEnabled: false,
-  keymap: {},
-  locale: null,
-  onboarding: {
-    seenVersion: {},
-    progress: null,
-    stepProgress: {},
-    probeOptOut: [],
-  },
-  voice: DEFAULT_VOICE,
-  notifications: mergeNotifications(null),
+const LIST_DEFAULTS: SessionListSettings = {
+  sort: "activity",
+  sortDir: DEFAULT_SORT_DIR,
+  sectionSorts: {},
+  density: "normal",
+  section: "",
+  labelFilter: [],
+  colorBy: "none",
+  groupBy: "status",
+  width: DEFAULT_SESSION_LIST_WIDTH,
+  accountNames: false,
 };
 
-// Deep-merge a partial saved blob over DEFAULTS so a value missing from an older
-// payload (a field added in a later release) falls back to its default rather
-// than becoming undefined. One level of nesting covers the catalogue shape.
+const DISPLAY_DEFAULTS: DisplaySettings = {
+  theme: "dark",
+  fontScale: 1,
+  archiveShortcut: true,
+  archiveDoneButton: true,
+  pinFirstMessage: true,
+  roleTintedBackground: false,
+  notifyEnabled: false,
+  nav: DEFAULT_NAV_POSITION,
+};
+
+// Deep-merge a partial saved blob over the defaults so a value missing from an
+// older payload (a field added in a later release) falls back to its default
+// rather than becoming undefined. One level of nesting covers the catalogue shape.
 // Stale keys in an older blob (e.g. a retired setting) are simply not copied
 // over, and get pruned on the next save.
 // The list view is the toolbar's own (`cctui_list_view`); a stored copy was never read.
@@ -821,7 +783,7 @@ export function mergeDefaults(
   const p = partial ?? {};
   return {
     sessionList: {
-      ...DEFAULTS.sessionList,
+      ...LIST_DEFAULTS,
       ...withoutRetiredListKeys(p.sessionList),
       // Clamp so a stale/unknown stored value renders as the default column
       // width rather than an invalid CSS length.
@@ -833,7 +795,7 @@ export function mergeDefaults(
       accountNames: p.sessionList?.accountNames === true,
     },
     display: {
-      ...DEFAULTS.display,
+      ...DISPLAY_DEFAULTS,
       ...p.display ?? {},
       archiveDoneButton: p.display?.archiveDoneButton !== false,
       pinFirstMessage: p.display?.pinFirstMessage !== false,
@@ -883,8 +845,8 @@ export function mergeDefaults(
     },
     toastPosition: clampToastPosition(p.toastPosition),
     spawnMemory: storableSpawnMemory(p.spawnMemory ?? {}),
-    shortcutsEnabled: p.shortcutsEnabled ?? DEFAULTS.shortcutsEnabled,
-    keymap: p.keymap ?? DEFAULTS.keymap,
+    shortcutsEnabled: p.shortcutsEnabled ?? false,
+    keymap: p.keymap ?? {},
     locale: clampLocale(p.locale),
     onboarding: mergeOnboarding(p.onboarding),
     voice: mergeVoice(p.voice),
@@ -950,17 +912,6 @@ function mergeMacros(v: unknown): MacrosSettings {
         .filter((e) => e.id && e.title && e.prompt.trim())
     : [];
   return { enabled: raw.enabled === true, items };
-}
-
-// Client-side payload migration chain, mirroring the server's idea: walk an
-// older `data` blob up to CURRENT_VERSION. v1 is a passthrough — add a `case`
-// per version bump. Pure; never throws.
-function migrate(data: unknown, version: number): Partial<SettingsState> {
-  const d = (data ?? {}) as Partial<SettingsState>;
-  const v = version;
-  // while (v < CURRENT_VERSION) { switch (v) { case 1: d = …; v = 2; break; } }
-  void v;
-  return d;
 }
 
 /** How long after a failed read the settings are read again. */
@@ -1041,8 +992,8 @@ class Settings {
     this.saveError = null;
   }
 
-  /** Pull the server copy once auth is known, run the migration chain, merge
-   *  over defaults, and refresh the cache. Tolerates failure (401/offline) by
+  /** Pull the server copy once auth is known, merge it over the
+   *  defaults, and refresh the cache. Tolerates failure (401/offline) by
    *  keeping the cached/default state and trying again later. Safe to call
    *  repeatedly; runs once. */
   load(): Promise<void> {
@@ -1084,7 +1035,7 @@ class Settings {
   }
 
   private adopt(payload: SettingsPayload) {
-    this.state = mergeDefaults(migrate(payload.data, payload.version ?? CURRENT_VERSION));
+    this.state = mergeDefaults(payload.data as Partial<SettingsState> | null);
     this.agree(payload.revision);
     this.writeCache();
     this.applyDisplay();
@@ -1128,7 +1079,7 @@ class Settings {
     const payload = await api.get<SettingsPayload>("/settings");
     if (person !== this.person) return false;
     const server = snapshot(
-      mergeDefaults(migrate(payload.data, payload.version ?? CURRENT_VERSION)),
+      mergeDefaults(payload.data as Partial<SettingsState> | null),
     );
     const merged = mergeEdits(this.base ?? {}, snapshot(this.state), server);
     this.state = mergeDefaults(merged as Partial<SettingsState>);

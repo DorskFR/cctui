@@ -46,15 +46,3 @@ export function themePickerGroups(
 		{ label: labels.dark, options: all.filter((t) => t.mode === 'dark').map(toOption) }
 	];
 }
-
-/** Tooltip for the header button: the painted theme, prefixed by Auto when it
- *  came from the system. */
-export function themePickerTitle(
-	all: readonly ThemeOptionDef[],
-	pref: ThemePreference,
-	resolved: string,
-	auto: string
-): string {
-	const name = themeLabel(all, resolved);
-	return pref.mode === 'auto' ? `${auto} · ${name}` : name;
-}

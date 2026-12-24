@@ -1,5 +1,3 @@
-import type { KeepaliveState } from '@bindings/KeepaliveState';
-import type { SessionListItem } from '@bindings/SessionListItem';
 import { cacheTtlMs } from './cacheTtl';
 
 const MIN = 60;
@@ -32,32 +30,3 @@ export function formatIntervalSecs(secs: number): string {
 }
 
 export const MAX_TICKS_OPTIONS = [1, 3, 6, 12, 24, 0] as const;
-
-export type WarmSession = Pick<
-	SessionListItem,
-	'adapter_id' | 'model' | 'last_activity_at' | 'keepalive'
->;
-
-/** `Infinity` while an indefinite schedule runs; `null` before any turn. */
-export function warmUntilMs(session: WarmSession, nowMs: number): number | null {
-	const last = session.last_activity_at ? new Date(session.last_activity_at).getTime() : null;
-	const ttl = cacheTtlMs(session.adapter_id, session.model ?? null);
-	const natural = last === null ? null : last + ttl;
-	const ka = session.keepalive ?? null;
-	if (ka && keepaliveActive(ka, nowMs)) {
-		if (!ka.until) return Number.POSITIVE_INFINITY;
-		return Math.max(natural ?? 0, new Date(ka.until).getTime() + ttl);
-	}
-	return natural;
-}
-
-export function keepaliveActive(ka: KeepaliveState, nowMs: number): boolean {
-	if (ka.max_ticks > 0 && ka.ticks_sent >= ka.max_ticks) return false;
-	if (ka.until && new Date(ka.until).getTime() <= nowMs) return false;
-	return true;
-}
-
-export function isCacheWarm(session: WarmSession, nowMs: number): boolean {
-	const until = warmUntilMs(session, nowMs);
-	return until !== null && until > nowMs;
-}

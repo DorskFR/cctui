@@ -80,7 +80,6 @@ import type { PasskeyListResponse } from "@bindings/PasskeyListResponse";
 import type { PasskeyRegisterFinish } from "@bindings/PasskeyRegisterFinish";
 import type { PasskeyRow } from "@bindings/PasskeyRow";
 import type { PasskeyTestResult } from "@bindings/PasskeyTestResult";
-import type { RelabelPasskeyRequest } from "@bindings/RelabelPasskeyRequest";
 import type { VersionInfo } from "@bindings/VersionInfo";
 import type { VoiceConfigInfo } from "@bindings/VoiceConfigInfo";
 import type { VoiceVoices } from "@bindings/VoiceVoices";
@@ -115,7 +114,6 @@ import type { HarnessDescriptor } from "@bindings/HarnessDescriptor";
 import type { MachineAdapterInfo } from "@bindings/MachineAdapterInfo";
 import type { SetMachineAdapterRequest } from "@bindings/SetMachineAdapterRequest";
 import type { UsageProbeInfo } from "@bindings/UsageProbeInfo";
-import type { CodexModelCatalog } from "@bindings/CodexModelCatalog";
 import type { LabelListResponse } from "@bindings/LabelListResponse";
 import type { RescrubRequest } from "@bindings/RescrubRequest";
 import type { PrivacyScanJob } from "@bindings/PrivacyScanJob";
@@ -275,8 +273,6 @@ export const endpoints = {
   passkeyTestStart: () => api.post<PasskeyChallenge>("/passkeys/test/start"),
   passkeyTestFinish: (body: PasskeyAssertion) =>
     api.post<PasskeyTestResult>("/passkeys/test/finish", body),
-  renamePasskey: (id: string, label: string) =>
-    api.patch<void>(`/passkeys/${id}`, { label } satisfies RelabelPasskeyRequest),
   revokePasskey: (id: string) => api.del<void>(`/passkeys/${id}`),
   /** Server-wide (admin): read the passkey ceremony as soon as the login
    *  screen opens, instead of waiting for a click. */
@@ -629,13 +625,6 @@ export const endpoints = {
   /** Branch / detached HEAD of `path` on a machine (spawn dialog badge). */
   machineGitInfo: (machineId: string, path: string) =>
     api.get<GitInfo>(`/machines/${machineId}/fs/gitinfo`, { path }),
-  /** Machine/account-scoped codex model catalog. Empty `models`
-   *  when none is cached yet — the picker falls back to its static list. */
-  codexModels: (machineId: string) =>
-    api.get<CodexModelCatalog>(`/machines/${machineId}/codex-models`),
-  /** Codex catalog merged across every machine (newest report wins) for
-   *  pickers with no machine in hand (dispatch, fork). */
-  codexModelsMerged: () => api.get<CodexModelCatalog>("/models/codex/catalog"),
   /** Model + effort options for a harness picker, derived server-side. */
   harnessModels: (harness: string, machineId?: string, model?: string) =>
     api.get<HarnessModels>(`/models/${harness}`, {

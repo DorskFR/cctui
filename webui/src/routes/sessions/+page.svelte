@@ -300,7 +300,7 @@
 	});
 
 	const pending = (id: string) => {
-		void ws.changeTick; // re-derive when perms change (setPerms bumps changeTick)
+		void ws.changeTick; // re-derive when perms change (a change bumps changeTick)
 		return ws.pendingCount(id);
 	};
 </script>

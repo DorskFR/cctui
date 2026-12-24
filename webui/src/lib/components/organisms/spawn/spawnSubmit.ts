@@ -179,7 +179,6 @@ export async function spawnOnMachine(sf: SpawnForm) {
 		...entryFromForm(sf.effectiveForm),
 		profile_id: profile?.id
 	});
-	sf.rememberProfileUse(profile);
 	if (res.status === 'queued') {
 		toasts.ok(m.spawn_toast_queued());
 		sf.discardMirror();
