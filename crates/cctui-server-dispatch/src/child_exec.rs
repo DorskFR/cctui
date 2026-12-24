@@ -530,10 +530,7 @@ pub async fn spawn_child(
         ));
     }
     let parent = load_parent(state, session_id, caller).await?;
-    let room = match req.room.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
-        Some(named) => Some(state.room_of(&parent, named).await?),
-        None => None,
-    };
+    let room = room_to_start_in(state, &parent, req).await?;
     if req.detached {
         refuse_detached_here(state.child_state().pool(), parent.machine_uuid).await?;
     }
@@ -627,6 +624,17 @@ pub async fn spawn_child(
         "CctuiAgent child spawned",
     );
     Ok(SpawnChildResponse { session_id: child_key, budget_usd: authorized.budget_usd, detached })
+}
+
+async fn room_to_start_in(
+    state: &impl ChildExecutionContext,
+    parent: &Parent,
+    req: &SpawnChildRequest,
+) -> Result<Option<Uuid>, AppError> {
+    match req.room.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+        Some(named) => state.room_of(parent, named).await.map(Some),
+        None => Ok(None),
+    }
 }
 
 /// What the child is once it registers: in a room, detached. Whether it is

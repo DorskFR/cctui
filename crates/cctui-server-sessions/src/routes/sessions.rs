@@ -2194,7 +2194,7 @@ fn search_window_sql(live_only: bool, page: &SearchPage) -> String {
          WHERE ({scope}) AND ($1::uuid IS NULL OR m.user_id = $1) \
            AND ($2::timestamptz IS NULL OR (s.registered_at, s.id) < ($2, $3)){} \
          ORDER BY s.registered_at DESC, s.id DESC LIMIT $4",
-        dispatched_filter(exclude_dispatched)
+        row_filter(page)
     )
 }
 

@@ -198,7 +198,7 @@ pub async fn insert(
              permission_mode, service_tier, context_items, auto_followup, auto_mode, \
              sort_order) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, \
-                 NULLIF($13::jsonb, '{}'::jsonb), \
+                 NULLIF($13::jsonb, '{{}}'::jsonb), \
                  (SELECT COALESCE(MAX(sort_order) + 1, 0) FROM session_profiles WHERE user_id = $1)) \
          RETURNING {COLS}"
     )))
@@ -240,7 +240,7 @@ pub async fn update(
             service_tier = CASE WHEN $4 THEN $12 ELSE service_tier END, \
             context_items = CASE WHEN $4 THEN $13 ELSE context_items END, \
             auto_followup = CASE WHEN $4 THEN $14 ELSE auto_followup END, \
-            auto_mode = NULLIF(COALESCE($15::jsonb, auto_mode), '{}'::jsonb), \
+            auto_mode = NULLIF(COALESCE($15::jsonb, auto_mode), '{{}}'::jsonb), \
             updated_at = now() \
          WHERE id = $1 AND user_id = $2 RETURNING {COLS}"
     )))

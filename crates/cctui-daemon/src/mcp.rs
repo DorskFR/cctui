@@ -2241,9 +2241,9 @@ mod tests {
         for tool in [PEERS_TOOL_NAME, SEND_TOOL_NAME, HISTORY_TOOL_NAME, ROOM_TOOL_NAME] {
             assert!(!rooms.contains(&tool), "{tool} needs rooms");
         }
-        assert_eq!(rooms.len(), 10);
-        assert_eq!(without(Feature::Voice).len(), 13);
-        assert_eq!(without(Feature::Automation).len(), 13);
+        assert_eq!(rooms.len(), 11);
+        assert_eq!(without(Feature::Voice).len(), 14);
+        assert_eq!(without(Feature::Automation).len(), 14);
         assert!(!without(Feature::Automation).contains(&TIMER_TOOL_NAME));
         assert!(!without(Feature::Voice).contains(&SPEAK_TOOL_NAME));
         assert!(!without(Feature::Context).contains(&CONTEXT_TOOL_NAME));

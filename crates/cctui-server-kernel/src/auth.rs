@@ -1703,7 +1703,8 @@ mod tests {
             for _ in 0..50 {
                 match sqlx::raw_sql(sql).execute(&pool).await {
                     Err(e)
-                        if e.as_database_error().is_some_and(|e| e.is_foreign_key_violation()) =>
+                        if e.as_database_error()
+                            .is_some_and(sqlx::error::DatabaseError::is_foreign_key_violation) =>
                     {
                         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                     }

@@ -349,9 +349,9 @@ pub async fn answered<S: SessionsContext>(state: &S) {
 
 pub async fn sweep<S: SessionsContext>(state: &S) {
     answered(state).await;
-    let stale: sqlx::Result<Vec<Uuid>> =
+    let overdue: sqlx::Result<Vec<Uuid>> =
         sqlx::query_scalar(STALE_SQL).bind(BATCH).fetch_all(state.pool()).await;
-    match stale {
+    match overdue {
         Ok(ids) => {
             for id in &ids {
                 if let Err(e) = decide(state, *id, "drop").await {
