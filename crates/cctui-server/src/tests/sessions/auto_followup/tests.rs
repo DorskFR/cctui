@@ -175,6 +175,7 @@ async fn threshold_150k_at_160k_routes_the_send_through_an_auto_followup() {
     let (code, Json(res)) = cctui_server_sessions::routes::sessions::send_message(
         State(f.state.clone()),
         Extension(f.ctx.clone()),
+        None,
         Path(sid.clone()),
         Json(serde_json::from_value(json!({"content": "carry on", "turn_id": turn})).unwrap()),
     )

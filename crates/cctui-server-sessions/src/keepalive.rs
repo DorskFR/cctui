@@ -13,6 +13,7 @@ use chrono::{DateTime, Duration, Utc};
 use crate::context::SessionsContext;
 use crate::soft_limit::UsageWindow;
 use crate::store::sessions::SessionRowStatus;
+use cctui_server_kernel::sessions_types::Incoming;
 
 /// Ticks sent without a human message before the schedule pauses.
 pub const DEFAULT_MAX_TICKS: u32 = 6;
@@ -47,16 +48,23 @@ fn is_gpt56_or_later(model: &str) -> bool {
     major > 5 || (major == 5 && minor >= 6)
 }
 
-/// The prompt-cache TTL for a session's provider family and model.
+/// [`ttl_secs`] of a session whose account keeps the default cache.
 #[must_use]
 pub fn cache_ttl_secs(adapter_id: Option<&str>, model: Option<&str>) -> u32 {
-    let adapter = adapter_id.unwrap_or("").to_lowercase();
-    if adapter.contains("claude") {
-        return ANTHROPIC_TTL_SECS;
+    ttl_secs(adapter_id, model, false)
+}
+
+/// How long the provider keeps a session's prompt cache.
+///
+/// `short`: the account turned the one-hour cache off, which only Claude Code
+/// asks for; any other harness on a Claude model has the five minutes. For an
+/// `OpenAI` model the model decides, whichever harness runs it.
+#[must_use]
+pub fn ttl_secs(adapter_id: Option<&str>, model: Option<&str>, short: bool) -> u32 {
+    if adapter_id.is_some_and(|a| a.to_lowercase().contains("claude")) {
+        return if short { DEFAULT_TTL_SECS } else { ANTHROPIC_TTL_SECS };
     }
-    if (adapter.contains("codex") || adapter.contains("openai"))
-        && model.is_some_and(is_gpt56_or_later)
-    {
+    if model.is_some_and(is_gpt56_or_later) {
         return OPENAI_GPT56_TTL_SECS;
     }
     DEFAULT_TTL_SECS
@@ -378,6 +386,10 @@ async fn sweep_ticks<S: SessionsContext>(state: &S) {
             tracing::info!(session_id = %row.id, ?reason, "keep-alive tick skipped");
             continue;
         }
+        if matches!(crate::cold_gate::check(state.pool(), &row.id).await, Ok(Some(_))) {
+            tracing::info!(session_id = %row.id, "keep-alive tick skipped: the cache is gone");
+            continue;
+        }
         fire(state, &row.id, tick_prompt(Utc::now())).await;
         tracing::info!(session_id = %row.id, tick = schedule.ticks_sent, "keep-alive tick");
     }
@@ -549,7 +561,18 @@ pub async fn send_timer<S: SessionsContext>(state: &S, timer: &ClaimedTimer) {
     };
     match decide(&snap, &usage_of(state, &timer.id).await) {
         None => {
-            if !fire(state, &timer.id, timer_prompt(Utc::now(), &timer.prompt)).await {
+            let text = timer_prompt(Utc::now(), &timer.prompt);
+            let wake = Incoming {
+                target: &timer.id,
+                sender: None,
+                source: "timer",
+                text: &text,
+                ask: true,
+            };
+            if crate::cold_hold::hold_or_deliver(state, &wake).await.is_some() {
+                return;
+            }
+            if !fire(state, &timer.id, text).await {
                 rearm_later(state.pool(), timer, TIMER_AWAY_RETRY_SECS).await;
             }
         }

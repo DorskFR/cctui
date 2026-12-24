@@ -2,17 +2,26 @@
 	import { Badge, Icon, Menu, type MenuItem } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
 	import { hasFeature } from '#lib/features.svelte.ts';
-	import { offeredSections, type Section } from '../../../routes/sessions/sessions.logic';
+	import { offeredSections, STARTED_BY, type Section, type StartedBy } from '../../../routes/sessions/sessions.logic';
 
 	// One square toolbar button that opens a menu of INDEPENDENT on/off section
 	// toggles — any combination can be shown at once, so every item is `keepOpen`.
 	// `sections` is bindable so the parent owns persistence; toggling mutates it
 	// here (never to empty).
-	let { sections = $bindable() }: { sections: Set<Section> } = $props();
+	let {
+		sections = $bindable(),
+		startedBy = $bindable('all')
+	}: { sections: Set<Section>; startedBy?: StartedBy } = $props();
+
+	const STARTED: Record<StartedBy, () => string> = {
+		all: m.sessions_started_all,
+		mine: m.sessions_started_mine,
+		scheduled: m.sessions_started_scheduled
+	};
 
 	const options = $derived(offeredSections(hasFeature));
 	const count = $derived(options.filter((o) => sections.has(o.value)).length);
-	const filtering = $derived(count < options.length);
+	const filtering = $derived(count < options.length || startedBy !== 'all');
 
 	function toggle(v: Section) {
 		const next = new Set(sections);
@@ -22,16 +31,26 @@
 		sections = next;
 	}
 
-	const items = $derived<MenuItem[]>(
-		options.map((sec) => ({
+	const items = $derived<MenuItem[]>([
+		...options.map((sec) => ({
 			label: sec.label,
 			icon: sec.icon,
 			pressed: sections.has(sec.value),
 			keepOpen: true,
 			onselect: () => toggle(sec.value),
 			attrs: { 'data-journey': 'option', 'data-journey-key': sec.value }
-		}))
-	);
+		})),
+		...(hasFeature('automation')
+			? STARTED_BY.map((by) => ({
+					label: STARTED[by](),
+					icon: by === 'scheduled' ? ('clock' as const) : by === 'mine' ? ('user' as const) : undefined,
+					pressed: startedBy === by,
+					keepOpen: true,
+					onselect: () => (startedBy = by),
+					attrs: { 'data-started-by': by }
+				}))
+			: [])
+	]);
 </script>
 
 <div class="section-filter" data-journey="sections">
@@ -39,7 +58,12 @@
 		label={m.sessions_filter_sections()}
 		{items}
 		placement="bottom-end"
-		title={m.sessions_filter_sections_count({ count, total: options.length })}
+		title={[
+			m.sessions_filter_sections_count({ count, total: options.length }),
+			startedBy === 'all' ? '' : STARTED[startedBy]()
+		]
+			.filter(Boolean)
+			.join(' · ')}
 	>
 		{#snippet trigger()}
 			<Icon name="filter" size={18} />

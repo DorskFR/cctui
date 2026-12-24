@@ -385,6 +385,47 @@ async fn resolve_room(
     }
 }
 
+/// The room `named` means to `caller`, who must be in it, when there is a place
+/// left for one more.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "room_to_join", session_id = %caller, user_id = %owner))]
+pub async fn room_to_join(
+    state: &impl ExtrasContext,
+    caller: &str,
+    owner: Uuid,
+    named: &str,
+) -> Result<Uuid, AppError> {
+    let room = resolve_room(state, caller, owner, Some(named)).await?;
+    has_place(&room)?;
+    Ok(room.id)
+}
+
+fn has_place(room: &Room) -> Result<(), AppError> {
+    if room.members.len() < room.max_members {
+        return Ok(());
+    }
+    Err(AppError::new(
+        StatusCode::CONFLICT,
+        format!("the room \"{}\" is full: {} members", room.name, room.members.len()),
+    ))
+}
+
+/// Puts a session that just started into the room its parent named for it.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "join_at_start", session_id = %session_id, room_id = %room))]
+pub async fn join_at_start(
+    state: &impl ExtrasContext,
+    session_id: &str,
+    room: Uuid,
+) -> Result<(), AppError> {
+    let node = crate::peer_policy::load_node(state.pool(), session_id).await?;
+    let Some(owner) = node.and_then(|n| n.user_id) else { return Ok(()) };
+    let room = owned(state, room, owner).await?;
+    if room.archived {
+        return Ok(());
+    }
+    has_place(&room)?;
+    rooms::set_room(state, &room, owner, session_id, true).await.map(drop)
+}
+
 fn which_room(rooms: &[(Uuid, String)]) -> String {
     let list: Vec<String> = rooms.iter().map(|(id, name)| format!("{name} ({id})")).collect();
     format!("this session is in {} rooms, so name one as room_id: {}", rooms.len(), list.join(", "))

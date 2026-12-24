@@ -35,6 +35,7 @@ use cctui_server_kernel::error::AppError;
 use cctui_server_kernel::extras_types::Kind;
 use cctui_server_kernel::notify_types::{NewNotification, Ticked};
 use cctui_server_kernel::search_types::Chunked;
+use cctui_server_kernel::sessions_types::HeldMessage;
 use serde_json::Value;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -193,7 +194,7 @@ pub trait SessionsDispatch: Send + Sync + 'static {
         caller: Uuid,
         session_id: &str,
         req: &MessageChildRequest,
-    ) -> impl Future<Output = Result<(), AppError>> + Send;
+    ) -> impl Future<Output = Result<Option<HeldMessage>, AppError>> + Send;
     /// `child_exec::deliver_completion`.
     fn deliver_completion(
         &self,
@@ -370,6 +371,12 @@ pub trait SessionsDispatch: Send + Sync + 'static {
 
 /// Extras: presence, previews, plugins, the cctuiverse and Langfuse.
 pub trait SessionsExtras: Send + Sync + 'static {
+    /// `routes::rooms::join_at_start`.
+    fn join_room_at_start(
+        &self,
+        session_id: &str,
+        room: Uuid,
+    ) -> impl Future<Output = Result<(), AppError>> + Send;
     /// `presence::register_conn`.
     fn register_conn(
         &self,
@@ -442,6 +449,8 @@ pub trait SessionsNotify: Send + Sync + 'static {
     fn on_outcome(&self, outcome: &SessionOutcome) -> impl Future<Output = ()> + Send;
     /// `notify::prompts::sync`.
     fn prompts_changed(&self, session_id: &str) -> impl Future<Output = ()> + Send;
+    /// `notify::store::held_settled`.
+    fn held_settled(&self, holds: &[Uuid]) -> impl Future<Output = ()> + Send;
     /// `notify::store::session_archived`.
     fn session_archived(&self, session_ids: &[String]) -> impl Future<Output = ()> + Send;
     /// `notify::prefs::migrate_sound`.

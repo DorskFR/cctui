@@ -613,6 +613,9 @@ async fn mint_env_trusted(
         env.insert(cctui_proto::codex_config::CONFIG_TOML_ENV.to_owned(), block);
     }
     apply_gateway_env(&mut env, family, base, token);
+    if family == Family::Anthropic {
+        note_short_cache(state, session_id, &env).await;
+    }
     Ok(env)
 }
 
@@ -729,6 +732,26 @@ pub fn apply_gateway_env(
             env.insert("GOOGLE_GEMINI_BASE_URL".into(), format!("{base}/gateway/google"));
             env.insert("GEMINI_API_KEY".into(), token);
         }
+    }
+}
+
+/// The cold check needs to know which sessions keep their cache for five
+/// minutes only. Best effort: without the note such a session counts as warm
+/// for an hour.
+async fn note_short_cache(
+    state: &impl MintContext,
+    session_id: &str,
+    env: &std::collections::BTreeMap<String, String>,
+) {
+    let short =
+        env.get("ENABLE_PROMPT_CACHING_1H").is_some_and(|v| matches!(v.trim(), "0" | "false" | ""));
+    let sql = if short {
+        "INSERT INTO session_short_cache (session_id) VALUES ($1) ON CONFLICT DO NOTHING"
+    } else {
+        "DELETE FROM session_short_cache WHERE session_id = $1"
+    };
+    if let Err(e) = sqlx::query(sql).bind(session_id).execute(state.pool()).await {
+        tracing::debug!(%session_id, error = %e, "cache length not noted");
     }
 }
 

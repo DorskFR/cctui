@@ -29,6 +29,7 @@ pub const TOOL_NAME: &str = "CctuiAgent";
 pub const USAGE_TOOL_NAME: &str = "CctuiUsage";
 pub const ARCHIVE_TOOL_NAME: &str = "CctuiAgentArchive";
 pub const DETACH_TOOL_NAME: &str = "CctuiAgentDetach";
+pub const ANSWER_TOOL_NAME: &str = "CctuiAgentAnswer";
 pub const PEERS_TOOL_NAME: &str = "CctuiPeers";
 pub const SEND_TOOL_NAME: &str = "CctuiSend";
 pub const HISTORY_TOOL_NAME: &str = "CctuiHistory";
@@ -55,6 +56,7 @@ const ROUND_TRIP_KINDS: &[(&str, &str)] = &[
     (USAGE_TOOL_NAME, "usage"),
     (ARCHIVE_TOOL_NAME, "archive_child"),
     (DETACH_TOOL_NAME, "detach_child"),
+    (ANSWER_TOOL_NAME, "answer_child"),
     (PEERS_TOOL_NAME, "peers"),
     (SEND_TOOL_NAME, "send_peer"),
     (HISTORY_TOOL_NAME, "peer_history"),
@@ -215,6 +217,12 @@ pub fn tool_schema() -> Value {
                     "type": "string",
                     "description": "Working directory for the child. Defaults to this session's.",
                 },
+                "room": {
+                    "type": "string",
+                    "description": "Id or name of a room this session is in: the child joins it \
+    as it starts and is told who else is there. Its CctuiRoom posts and those of the others then \
+    reach each other directly, which makes the children you spawn this way a team.",
+                },
                 "detached": {
                     "type": "boolean",
                     "description": "Start a separate session of the user's own instead of a \
@@ -357,6 +365,28 @@ pub fn detach_tool_schema() -> Value {
                 },
             },
             "required": ["session_id"],
+            "additionalProperties": false,
+        },
+    })
+}
+
+#[must_use]
+pub fn answer_tool_schema() -> Value {
+    json!({
+        "name": ANSWER_TOOL_NAME,
+        "description": "Answer an open permission or folder-trust prompt of a direct child of \
+    this session. Refused unless the user allowed it, for the kind of prompt and for this \
+    session; then tell the user that the prompt waits. Questions and plans are always theirs to \
+    answer. The request_id is in CctuiPeers and CctuiHistory. The child's transcript records \
+    that this session answered.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session_id": { "type": "string", "description": "The child." },
+                "request_id": { "type": "string", "description": "Its open prompt." },
+                "allow": { "type": "boolean", "description": "true to allow, false to deny." },
+            },
+            "required": ["session_id", "request_id", "allow"],
             "additionalProperties": false,
         },
     })
@@ -774,11 +804,12 @@ pub fn timer_tool_schema() -> Value {
 }
 
 /// Every tool name, in [`tool_schemas`] order.
-pub const TOOL_NAMES: [&str; 14] = [
+pub const TOOL_NAMES: [&str; 15] = [
     TOOL_NAME,
     USAGE_TOOL_NAME,
     ARCHIVE_TOOL_NAME,
     DETACH_TOOL_NAME,
+    ANSWER_TOOL_NAME,
     PEERS_TOOL_NAME,
     SEND_TOOL_NAME,
     HISTORY_TOOL_NAME,
@@ -795,7 +826,9 @@ pub const TOOL_NAMES: [&str; 14] = [
 #[must_use]
 pub fn tool_feature(name: &str) -> Option<Feature> {
     match name {
-        TOOL_NAME | ARCHIVE_TOOL_NAME | DETACH_TOOL_NAME => Some(Feature::ChildSessions),
+        TOOL_NAME | ARCHIVE_TOOL_NAME | DETACH_TOOL_NAME | ANSWER_TOOL_NAME => {
+            Some(Feature::ChildSessions)
+        }
         PEERS_TOOL_NAME | SEND_TOOL_NAME | HISTORY_TOOL_NAME | ROOM_TOOL_NAME => {
             Some(Feature::Rooms)
         }
@@ -857,6 +890,7 @@ pub fn tool_schemas() -> Vec<Value> {
         usage_tool_schema(),
         archive_tool_schema(),
         detach_tool_schema(),
+        answer_tool_schema(),
         peers_tool_schema(),
         send_tool_schema(),
         history_tool_schema(),
@@ -1422,6 +1456,7 @@ mod tests {
                 USAGE_TOOL_NAME,
                 ARCHIVE_TOOL_NAME,
                 DETACH_TOOL_NAME,
+                ANSWER_TOOL_NAME,
                 PEERS_TOOL_NAME,
                 SEND_TOOL_NAME,
                 HISTORY_TOOL_NAME,

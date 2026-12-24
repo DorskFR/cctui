@@ -260,6 +260,7 @@ async fn next_turn(
     let _accepted = cctui_server_sessions::routes::sessions::send_message(
         State(state.clone()),
         Extension(ctx),
+        None,
         Path(sid.to_owned()),
         Json(serde_json::from_value(body).unwrap()),
     )

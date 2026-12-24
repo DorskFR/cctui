@@ -21,9 +21,9 @@ expression: render_screen(&mut app)
   │File viewer                                      ⏸           account soft-limited             │
   │  j / ↓       Scroll down                        ⚠           account traffic never seen       │
   │  k / ↑       Scroll up                          ❄           cache cold, next turn re-reads   │
-  │  PgDn        Page down                          ⌂           a job cctui did not start        │
-  │  PgUp        Page up                            ✕reason     how it ended                     │
-  │  g           Jump to the top                    ⚙N age      tool calls, age of the last      │
-  │  i           Draw images inline, or describe…                                                │
+  │  PgDn        Page down                          ⊘auto       auto mode refused the last call  │
+  │  PgUp        Page up                            ⌂           a job cctui did not start        │
+  │  g           Jump to the top                    ✕reason     how it ended                     │
+  │  i           Draw images inline, or describe…   ⚙N age      tool calls, age of the last      │
   └──────────────────────────────────────────────────────────────────────────────────────────────┘
  j/k:nav  Enter:open  g/G:top/bottom  ?:help  q:quit

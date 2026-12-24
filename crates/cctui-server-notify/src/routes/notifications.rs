@@ -77,7 +77,12 @@ async fn decide(
     edge: Edge<'_>,
 ) -> ApiResult<Option<NotificationTransition>> {
     let Some(acted) = store::act(state.pool(), id, edge).await? else { return Ok(None) };
-    Ok(Some(settle(state, acted).await))
+    let held = store::about_held(&acted.transition.notification) && acted.transition.applied;
+    let done = settle(state, acted).await;
+    if held {
+        state.held_answered().await;
+    }
+    Ok(Some(done))
 }
 
 pub fn page(query: &ListQuery) -> Result<Page, String> {

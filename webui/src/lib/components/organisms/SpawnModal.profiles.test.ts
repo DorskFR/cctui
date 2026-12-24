@@ -40,6 +40,7 @@ const orchestrator: SessionProfile = {
   service_tier: null,
   context_items: [],
   auto_followup: null,
+  auto_mode: null,
   sort_order: 0,
   created_at: "",
   updated_at: "",

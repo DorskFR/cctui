@@ -1019,6 +1019,9 @@ pub async fn for_launch(pool: &PgPool, session_id: &str, with_rules: bool) -> Ve
     if let Some(scope) = scope.filter(|_| with_rules) {
         let scope = complete_scope(pool, scope).await;
         match launch_rules(pool, &scope).await {
+            Ok(found) if crate::session_overrides::of(pool, session_id).await.skip_rules => {
+                fit = found.marked();
+            }
             Ok(found) => fit = found,
             Err(e) => tracing::warn!(%session_id, error = %e, "rule lookup failed"),
         }

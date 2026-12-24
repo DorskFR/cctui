@@ -132,6 +132,7 @@ async fn searched(f: &Fixture, viewer: Uuid) -> HashMap<String, bool> {
             offset: None,
             cursor: None,
             exclude_dispatched: false,
+            started_by: cctui_server_sessions::preset_runs::StartedBy::All,
         }),
     )
     .await

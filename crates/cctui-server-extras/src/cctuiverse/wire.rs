@@ -173,7 +173,7 @@ pub fn inbound_turn(link: &Link, kind: &str, body: &Value) -> Option<String> {
 /// 503 is retried.
 fn delivery_status(d: Delivery) -> Result<(), AppError> {
     match d {
-        Delivery::Delivered => Ok(()),
+        Delivery::Delivered | Delivery::HeldCold => Ok(()),
         Delivery::Archived | Delivery::Ended => {
             Err(AppError::new(StatusCode::CONFLICT, "peer session unavailable"))
         }
@@ -333,11 +333,11 @@ pub async fn messages<S: ExtrasContext>(
             if link.preamble_pending {
                 super::flush_preamble(&state, link.id).await;
             }
-            super::deliver_local(&state, sid, turn).await
+            super::deliver_local(&state, sid, turn, true).await
         }
     };
     let status = match delivery {
-        Delivery::Delivered => "delivered",
+        Delivery::Delivered | Delivery::HeldCold => "delivered",
         Delivery::Offline => "queued",
         Delivery::Archived | Delivery::Ended => "failed",
     };
@@ -572,6 +572,7 @@ mod tests {
     #[test]
     fn local_delivery_maps_to_the_status_the_sender_acts_on() {
         assert!(delivery_status(Delivery::Delivered).is_ok());
+        assert!(delivery_status(Delivery::HeldCold).is_ok(), "it is kept here, not to be resent");
         for (d, code) in [
             (Delivery::Archived, StatusCode::CONFLICT),
             (Delivery::Ended, StatusCode::CONFLICT),

@@ -270,3 +270,5 @@ export const LIST_TILE_SECTION = 'cctui_list_tile_section';
 export const LIST_HIDDEN = 'cctui_list_hidden';
 // Selected label-filter ids, comma-joined. Empty = show all.
 export const LIST_LABELS = 'cctui_list_labels';
+// Whose sessions the list shows: 'all', 'mine' or 'scheduled'.
+export const LIST_STARTED_BY = 'cctui_list_started_by';

@@ -215,8 +215,14 @@ async fn handle_message<S: SessionsContext>(
             Err(e) => tracing::warn!(%e, %session_id, "claiming the turn failed"),
         }
     }
+    let (content, taken) = if ask_picks.is_none() {
+        crate::cold_hold::fold(state, &session_id, content).await
+    } else {
+        (content, crate::cold_hold::Taken::default())
+    };
     let (command_id, dispatch) =
         dispatch_reply(state, &session_id, content, ask_picks, turn_id).await;
+    crate::cold_hold::folded(state, taken, dispatch.is_ok()).await;
     let err_reason = dispatch.as_ref().err().map(|err| {
         use crate::bus::BusError;
         match err {

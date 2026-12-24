@@ -129,6 +129,26 @@ pub struct Followed {
     pub to: Option<String>,
 }
 
+/// A turn an agent or an automation wants to start in `target`.
+#[derive(Debug, Clone, Copy)]
+pub struct Incoming<'a> {
+    pub target: &'a str,
+    /// The sending session, told what becomes of a held message.
+    pub sender: Option<&'a str>,
+    pub source: &'a str,
+    pub text: &'a str,
+    /// Raise a notice when it is held. False for what nobody needs to decide.
+    pub ask: bool,
+}
+
+/// A message kept because its target's prompt cache has expired.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldMessage {
+    pub id: uuid::Uuid,
+    /// What the sender reads instead of a delivery.
+    pub notice: String,
+}
+
 pub const LIVE_WITHIN_SECS: f64 = 45.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

@@ -337,6 +337,10 @@ async fn fire<S: SessionsContext>(
             return;
         }
     }
+    if matches!(crate::cold_gate::check(state.pool(), session_id).await, Ok(Some(_))) {
+        tracing::info!(%session_id, attempt, "auto-resume nudge skipped: the prompt cache is gone");
+        return;
+    }
     // Carry re-minted gateway env so a reply-driven cold-resume revives a
     // hibernated worker with a fresh token rather than empty env.
     let env = state.resume_env_for_session(session_id).await;

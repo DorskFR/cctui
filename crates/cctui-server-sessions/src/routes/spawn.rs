@@ -311,7 +311,7 @@ pub async fn validate_spawn<S: SessionsContext>(
     // Every intent is written before this returns: a fast daemon's
     // `SessionStarted` consumes them as soon as the spawn is delivered.
     let key = token_session_id.as_str();
-    let (context, (), (), ()) = tokio::join!(
+    let (context, (), (), (), ()) = tokio::join!(
         remember_context(state, ctx, req, key, owner, machine_uuid, &adapter_id),
         async {
             if req.auto_archive {
@@ -319,6 +319,19 @@ pub async fn validate_spawn<S: SessionsContext>(
             }
         },
         state.remember_spawner(key, ctx.user_id, req.name.as_deref()),
+        async {
+            let profile_owner = ctx.owner_filter().unwrap_or(owner);
+            crate::session_overrides::remember_profile(
+                state.pool(),
+                key,
+                req.profile_id,
+                profile_owner,
+            )
+            .await;
+            if let Some(source) = crate::followup::parent_of(req) {
+                crate::session_overrides::inherit(state.pool(), key, source).await;
+            }
+        },
         async {
             if state.config().features.contains(cctui_proto::features::Feature::Automation) {
                 let profile_owner = ctx.owner_filter().unwrap_or(owner);

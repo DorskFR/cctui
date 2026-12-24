@@ -14,6 +14,8 @@ use uuid::Uuid;
 pub trait NotifySessions: Send + Sync + 'static {
     /// `inbox::deliver::wake_lane`.
     fn wake_lane(&self, lane_id: Uuid);
+    /// `cold_hold::answered`.
+    fn held_answered(&self) -> impl Future<Output = ()> + Send;
     /// `open_prompts::answer`.
     fn answer_prompt(
         &self,

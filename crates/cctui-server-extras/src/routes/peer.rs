@@ -19,6 +19,7 @@ use cctui_proto::api::PeerMessageRequest;
 use crate::context::ExtrasContext;
 use crate::peer_policy::{self, Refusal, Relation, SessionNode};
 use cctui_server_kernel::error::AppError;
+use cctui_server_kernel::sessions_types::Incoming;
 
 pub use cctui_server_kernel::peer_limits::{
     HISTORY_PER_MIN, Limiter, MAX_MESSAGE_BYTES, SEND_PER_MIN, limiter,
@@ -90,6 +91,17 @@ pub async fn audit(pool: &sqlx::PgPool, session_id: &str, text: &str) {
 
 pub use cctui_server_kernel::peer_session::Delivery;
 
+/// [`Origin::source`] of what a person wrote: it is never held.
+pub const PERSON: &str = "person";
+
+/// Who a turn comes from, for one that is held because its target is cold.
+#[derive(Debug, Clone, Copy)]
+pub struct Origin<'a> {
+    pub sender: Option<&'a str>,
+    pub source: &'static str,
+    pub ask: bool,
+}
+
 /// Place `text` as a turn in `target_id`'s session — the ONE delivery path for
 /// every agent-to-agent message, direct or broadcast.
 ///
@@ -103,7 +115,19 @@ pub async fn deliver(
     target_id: &str,
     target_state: &str,
     text: String,
+    from: Origin<'_>,
 ) -> Delivery {
+    let message = Incoming {
+        target: target_id,
+        sender: from.sender,
+        source: from.source,
+        text: &text,
+        ask: from.ask,
+    };
+    if target_state == "live" && from.source != PERSON && state.hold_cold(&message).await.is_some()
+    {
+        return Delivery::HeldCold;
+    }
     cctui_server_kernel::peer_session::deliver(
         state.pool(),
         state.bus(),
@@ -193,6 +217,7 @@ async fn remote_peers(
                 LinkKind::Session => Relation::Remote.as_str().to_owned(),
                 LinkKind::Room => "remote-room".to_owned(),
             },
+            waiting_on: None,
         })
         .collect())
 }
@@ -216,8 +241,14 @@ pub async fn list_peers<S: ExtrasContext>(
             machine,
             state: peer_policy::state_of(status.as_deref()),
             relation,
+            waiting_on: None,
         })
         .collect();
+    let ids: Vec<String> = peers.iter().map(|p| p.session_id.clone()).collect();
+    let mut prompts = peer_policy::waiting_on(state.pool(), &ids).await?;
+    for peer in &mut peers {
+        peer.waiting_on = prompts.remove(&peer.session_id);
+    }
     peers.extend(remote_peers(state.pool(), &me.id).await?);
     Ok(Json(json!({ "session_id": me.id, "peers": peers })))
 }
@@ -289,7 +320,24 @@ pub async fn message_peer<S: ExtrasContext>(
             "followup_session_id": followed.to,
         })));
     }
-    match deliver(&state, &target.id, target.state(), text).await {
+    let message = Incoming {
+        target: &target.id,
+        sender: Some(&session_id),
+        source: "peer",
+        text: &text,
+        ask: true,
+    };
+    if let Some(held) = state.hold_cold(&message).await {
+        return Ok(Json(json!({
+            "delivered_to": target.id,
+            "relation": relation.as_str(),
+            "status": "held_cold",
+            "held_id": held.id,
+            "notice": held.notice,
+        })));
+    }
+    let from = Origin { sender: Some(&session_id), source: "peer", ask: true };
+    match deliver(&state, &target.id, target.state(), text, from).await {
         Delivery::Delivered => {}
         outcome => {
             return Err(AppError::new(
@@ -537,6 +585,11 @@ pub async fn peer_conversation<S: ExtrasContext>(
         "last_seq": rendered.last_seq,
         "truncated": rendered.truncated,
     });
+    let mut prompts =
+        peer_policy::waiting_on(state.pool(), std::slice::from_ref(&target.id)).await?;
+    if let Some(prompt) = prompts.remove(&target.id) {
+        out["waiting_on"] = json!(prompt);
+    }
     match params.format {
         HistoryFormat::Markdown => out["markdown"] = json!(rendered.text),
         HistoryFormat::Json => {

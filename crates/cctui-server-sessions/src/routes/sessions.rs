@@ -25,6 +25,7 @@ use crate::error::AppError;
 use crate::events::{self, Actor, Event, kind};
 use crate::followup::{followup_count_sql, nests_under_parent, next_session_sql};
 use crate::live_sessions::live_sessions_predicate;
+use crate::preset_runs::StartedBy;
 use crate::store::sessions::SessionRowStatus;
 
 pub use cctui_proto::api::session_bindings::{SessionBinding, SwitchOption};
@@ -769,6 +770,8 @@ pub struct EnrichContext {
     user_actions: HashMap<String, cctui_proto::api::UserActionCounts>,
     latest_outcomes: HashMap<String, cctui_proto::api::outcome::SessionOutcome>,
     context_counts: HashMap<String, cctui_proto::api::ContextCounts>,
+    preset_runs: HashMap<String, serde_json::Value>,
+    auto_blocks: HashMap<String, usize>,
     pub signals: HashMap<String, SignalRow>,
     pr_snapshot: HashMap<String, cctui_proto::classifier::OwnedPrStatus>,
     labels: HashMap<String, Vec<Label>>,
@@ -883,6 +886,8 @@ impl EnrichContext {
             todos: fetch_todos(state, session_ids).await?,
             latest_outcomes: crate::outcome::latest_of(state.pool(), session_ids).await?,
             context_counts: fetch_context_counts(state.pool(), session_ids).await?,
+            preset_runs: crate::preset_runs::of_sessions(state.pool(), session_ids).await?,
+            auto_blocks: crate::auto_blocks::of_sessions(state.pool(), session_ids).await?,
             labels: fetch_labels(state, session_ids).await?,
             account_names: fetch_account_names(state, session_ids).await?,
             with_credentials: fetch_token_holders(state, session_ids).await?,
@@ -1224,6 +1229,16 @@ pub fn enrich(
         s.user_actions = ctx.user_actions.remove(&s.id);
         s.latest_outcome = ctx.latest_outcomes.remove(&s.id);
         s.context_counts = ctx.context_counts.remove(&s.id);
+        if let Some(run) = ctx.preset_runs.remove(&s.id)
+            && let Some(metadata) = s.metadata.as_object_mut()
+        {
+            metadata.insert(crate::preset_runs::METADATA_KEY.to_owned(), run);
+        }
+        if let Some(blocks) = ctx.auto_blocks.remove(&s.id)
+            && let Some(metadata) = s.metadata.as_object_mut()
+        {
+            metadata.insert(crate::auto_blocks::METADATA_KEY.to_owned(), blocks.into());
+        }
         let turn_hold = ctx.signals.remove(&s.id).and_then(|row| {
             let over = ctx.auto_followup.get(&s.id).and_then(|p| p.over.as_ref());
             let held = followup_hold(&row, over);
@@ -1423,6 +1438,9 @@ pub struct SearchParams {
     pub cursor: Option<String>,
     #[serde(default)]
     pub exclude_dispatched: bool,
+    /// `mine` leaves out what presets started, `scheduled` keeps only that.
+    #[serde(default)]
+    pub started_by: StartedBy,
 }
 
 /// Shared SELECT + machine-name and room joins: the full `DbSession`
@@ -1674,6 +1692,13 @@ fn leaf_predicate(field: &str, value: &str, params: &mut Vec<SqlParam>) -> Optio
         "pinned" => {
             params.push(SqlParam::Bool(value.eq_ignore_ascii_case("true")));
             format!("s.pinned = ${}", params.len())
+        }
+        "schedule" => {
+            let p = ph_text(params, value.to_string());
+            format!(
+                "EXISTS (SELECT 1 FROM session_runs sr \
+                  WHERE sr.session_id = s.id AND lower(sr.preset_name) = lower(${p}))"
+            )
         }
         "dir" => {
             let p = ph_text(params, ilike_contains(value));
@@ -2006,6 +2031,7 @@ pub async fn search_sessions<S: SessionsContext>(
         cursor: params.cursor.as_deref().and_then(parse_search_cursor),
         uid,
         exclude_dispatched: params.exclude_dispatched,
+        started_by: params.started_by,
     };
     let found = if browse {
         browse_archive(state.pool(), &page).await?
@@ -2062,6 +2088,7 @@ pub struct SearchPage {
     pub cursor: Option<(DateTime<Utc>, String)>,
     pub uid: Option<uuid::Uuid>,
     pub exclude_dispatched: bool,
+    pub started_by: StartedBy,
 }
 
 impl SearchPage {
@@ -2103,8 +2130,10 @@ const DISPATCHED_SQL: &str = concat!(
                        AND pm.kind IN ('dispatch', 'ephemeral'))))"
 );
 
-fn dispatched_filter(exclude: bool) -> String {
-    if exclude { format!(" AND NOT {DISPATCHED_SQL}") } else { String::new() }
+fn row_filter(page: &SearchPage) -> String {
+    let dispatched =
+        if page.exclude_dispatched { format!(" AND NOT {DISPATCHED_SQL}") } else { String::new() };
+    dispatched + page.started_by.filter()
 }
 
 /// `<registered_at µs>:<session id>`, the keyset position of a row in the
@@ -2132,7 +2161,7 @@ async fn browse_archive(pool: &sqlx::PgPool, page: &SearchPage) -> Result<FoundP
          AND ($3::uuid IS NULL OR m.user_id = $3) \
          AND ($4::timestamptz IS NULL OR ({ARCHIVE_KEY_SQL}, s.id) < ($4, $5)){} \
          ORDER BY {ARCHIVE_KEY_SQL} DESC, s.id DESC LIMIT $1 OFFSET $2",
-        dispatched_filter(page.exclude_dispatched)
+        row_filter(page)
     );
     let offset = if page.cursor.is_some() { 0 } else { page.offset };
     let rows: Vec<DbSession> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
@@ -2153,7 +2182,7 @@ async fn browse_archive(pool: &sqlx::PgPool, page: &SearchPage) -> Result<FoundP
 
 /// The next [`SEARCH_WINDOW`] in-scope sessions after `$2/$3`, newest first.
 /// `$1` owner, `$4` window size, `$5` live registry ids when live-only.
-fn search_window_sql(live_only: bool, exclude_dispatched: bool) -> String {
+fn search_window_sql(live_only: bool, page: &SearchPage) -> String {
     let scope = if live_only {
         format!("({} OR s.id = ANY($5))", live_sessions_predicate!("s"))
     } else {
@@ -2192,7 +2221,7 @@ impl<'a> Scan<'a> {
         let where_sql = compile_node(root, &mut params);
         let ids = params.len() + 1;
         Self {
-            window_sql: search_window_sql(live_ids.is_some(), page.exclude_dispatched),
+            window_sql: search_window_sql(live_ids.is_some(), page),
             match_sql: format!(
                 "{DB_SESSION_SELECT} WHERE s.id = ANY(${ids}) AND ({where_sql}) \
                  ORDER BY s.registered_at DESC, s.id DESC"
@@ -2563,7 +2592,7 @@ fn index_sql(ctes: &str, where_sql: &str, n: usize, live_only: bool, page: &Sear
            AND (${at}::timestamptz IS NULL OR (s.registered_at, s.id) < (${at}, ${id})){} \
            AND ({where_sql})) q \
          ORDER BY q.registered_at DESC, q.id DESC LIMIT ${limit} OFFSET ${offset}",
-        dispatched_filter(page.exclude_dispatched)
+        row_filter(page)
     )
 }
 
@@ -2787,6 +2816,11 @@ pub fn field_values_sql(field: &str, context: &str) -> Option<(String, Vec<SqlPa
              JOIN labels l ON l.id = sl.label_id",
             "l.name",
             "TRUE",
+        ),
+        "schedule" => (
+            "JOIN session_runs sr ON sr.session_id = s.id",
+            "sr.preset_name",
+            "sr.preset_name <> ''",
         ),
         "model" => (
             "",
@@ -3826,6 +3860,7 @@ pub async fn search_conversation<S: SessionsContext>(
 pub async fn send_message<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
+    kind: Option<Extension<crate::auth::KeyKind>>,
     Path(session_id): Path<String>,
     Json(req): Json<MessageRequest>,
 ) -> Result<(StatusCode, Json<cctui_proto::api::SpawnResponse>), AppError> {
@@ -3857,6 +3892,15 @@ pub async fn send_message<S: SessionsContext>(
     {
         return Ok((StatusCode::ACCEPTED, Json(crate::auto_followup::spawn_response(&followed))));
     }
+    let person = kind.is_none_or(|Extension(kind)| kind.is_human());
+    if !person && let Some(held) = held_cold(&state, &session_id, &req.content).await {
+        return Ok((StatusCode::ACCEPTED, Json(held)));
+    }
+    let (content, taken) = if person {
+        crate::cold_hold::fold(&state, &session_id, req.content).await
+    } else {
+        (req.content, crate::cold_hold::Taken::default())
+    };
     // Carry re-minted gateway env so a reply-driven cold-resume revives the
     // worker with a fresh valid token rather than empty env.
     let env = state.resume_env_for_session(&session_id).await;
@@ -3874,7 +3918,7 @@ pub async fn send_message<S: SessionsContext>(
             local_id: session_id.clone(),
             recover_auth: crate::auto_resume::should_recover_gateway_auth(&state, &session_id)
                 .await,
-            text: req.content,
+            text: content,
             ask_picks: None,
             env,
             command_id: Some(command_id),
@@ -3882,6 +3926,7 @@ pub async fn send_message<S: SessionsContext>(
         },
     )
     .await;
+    crate::cold_hold::folded(&state, taken, dispatch.is_ok()).await;
     if let Err(err) = dispatch {
         use crate::bus::BusError;
         let status = match err {
@@ -3900,6 +3945,28 @@ pub async fn send_message<S: SessionsContext>(
             session_id: None,
         }),
     ))
+}
+
+/// The answer to a key that is no person's, when its message was held.
+async fn held_cold<S: SessionsContext>(
+    state: &S,
+    session_id: &str,
+    text: &str,
+) -> Option<cctui_proto::api::SpawnResponse> {
+    let message = cctui_server_kernel::sessions_types::Incoming {
+        target: session_id,
+        sender: None,
+        source: "api",
+        text,
+        ask: true,
+    };
+    let held = crate::cold_hold::hold_or_deliver(state, &message).await?;
+    Some(cctui_proto::api::SpawnResponse {
+        command_id: held.id,
+        status: "held_cold".into(),
+        account: None,
+        session_id: None,
+    })
 }
 
 pub const SCHEDULING_OFF: &str =
@@ -4644,6 +4711,7 @@ fn fork_frame(
 }
 
 async fn inherit_fork_context<S: SessionsContext>(state: &S, child_key: &str, parent_id: &str) {
+    crate::session_overrides::inherit(state.pool(), child_key, parent_id).await;
     if state.config().features.contains(cctui_proto::features::Feature::Context) {
         crate::routes::context::inherit_intent(state.pool(), child_key, parent_id).await;
     } else {
@@ -6819,7 +6887,14 @@ mod tests {
     }
 
     const fn search_page(limit: i64, uid: Option<uuid::Uuid>) -> super::SearchPage {
-        super::SearchPage { limit, offset: 0, cursor: None, uid, exclude_dispatched: false }
+        super::SearchPage {
+            limit,
+            offset: 0,
+            cursor: None,
+            uid,
+            exclude_dispatched: false,
+            started_by: super::StartedBy::All,
+        }
     }
 
     #[derive(Clone, Copy)]
@@ -8141,6 +8216,7 @@ mod tests {
             cursor: None,
             uid: None,
             exclude_dispatched: false,
+            started_by: super::StartedBy::All,
         };
         let root = cctui_query::parse("\"context pack\" migration");
         let (sql, params) = super::index_statement(&root, false, &page);

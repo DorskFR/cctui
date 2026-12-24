@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { SegmentedControl, Switch } from '@dorsk/tsumikit';
+	import { Input, SegmentedControl, Switch } from '@dorsk/tsumikit';
 	import type { SegmentOption } from '@dorsk/tsumikit';
 	import SettingGroup from '#lib/components/molecules/SettingGroup.svelte';
 	import SettingRow from '#lib/components/molecules/SettingRow.svelte';
@@ -40,6 +40,34 @@
 				<Switch
 					bind:checked={() => settings.preferFollowupOverFork, (v) => settings.setPreferFollowupOverFork(v)}
 					label={m.settings_prefer_followup_label()}
+				/>
+			</SettingRow>
+		{/if}
+		<SettingRow label={m.settings_cold_hold_label()} help={m.settings_cold_hold_help()} server>
+			<Input
+				type="number"
+				min="0"
+				step="1000"
+				value={settings.coldHoldMinTokens}
+				onchange={(e: Event) => {
+					const el = e.currentTarget as HTMLInputElement;
+					settings.setColdHoldMinTokens(el.value === '' ? Number.NaN : Number(el.value));
+					el.value = String(settings.coldHoldMinTokens);
+				}}
+				aria-label={m.settings_cold_hold_label()}
+			/>
+		</SettingRow>
+		{#if hasFeature('child_sessions')}
+			<SettingRow label={m.settings_agent_answers_permission_label()} help={m.settings_agent_answers_help()} server>
+				<Switch
+					bind:checked={() => settings.agentAnswers.permission, (permission) => settings.setAgentAnswers({ permission })}
+					label={m.settings_agent_answers_permission_label()}
+				/>
+			</SettingRow>
+			<SettingRow label={m.settings_agent_answers_trust_label()} help={m.settings_agent_answers_trust_help()} server>
+				<Switch
+					bind:checked={() => settings.agentAnswers.trust, (trust) => settings.setAgentAnswers({ trust })}
+					label={m.settings_agent_answers_trust_label()}
 				/>
 			</SettingRow>
 		{/if}

@@ -367,6 +367,7 @@
 	bind:rawQuery={sp.rawQuery}
 	searchSchema={sp.searchSchema}
 	bind:sections={sp.sections}
+	bind:startedBy={sp.startedBy}
 	labels={sp.allLabels}
 	bind:labelFilter={sp.labelFilter}
 	bind:view={sp.viewMode}

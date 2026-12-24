@@ -82,6 +82,7 @@ pub const COMPAT: &[(i64, Compat)] = &[
     (34, Compat::Breaking),
     (40, Compat::Additive),
     (54, Compat::Breaking),
+    (61, Compat::Additive),
 ];
 
 /// Another released line numbered `drop_redteam_runs` 53. Migration 53 here
@@ -377,6 +378,21 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "session_rooms",
         sql: include_str!("../schema/0059_session_rooms.sql"),
     },
+    Migration {
+        version: 60,
+        name: "session_runs",
+        sql: include_str!("../schema/0060_session_runs.sql"),
+    },
+    Migration {
+        version: 61,
+        name: "cold_holds",
+        sql: include_str!("../schema/0061_cold_holds.sql"),
+    },
+    Migration {
+        version: 62,
+        name: "session_overrides",
+        sql: include_str!("../schema/0062_session_overrides.sql"),
+    },
 ];
 
 /// Expand a core installation, or adopt the already migrated full schema.
@@ -609,7 +625,10 @@ mod tests {
                     (56, "bootstrap".to_owned()),
                     (57, "bootstrap".to_owned()),
                     (58, "bootstrap".to_owned()),
-                    (59, "bootstrap".to_owned())
+                    (59, "bootstrap".to_owned()),
+                    (60, "bootstrap".to_owned()),
+                    (61, "bootstrap".to_owned()),
+                    (62, "bootstrap".to_owned())
                 ]
             );
 
@@ -723,7 +742,7 @@ mod tests {
             drop(conn);
             let versions: Vec<i64> =
                 installations(&pool, "workspace").await.into_iter().map(|(v, _)| v).collect();
-            assert_eq!(versions.last(), Some(&59));
+            assert_eq!(versions.last(), Some(&62));
             assert!(installations(&pool, super::SEARCH_PACKAGE).await.is_empty());
             assert_eq!(search_text_objects(&pool).await, (false, false, 0, false));
             assert_eq!(insert_and_read_plain_event(&pool).await, "t");
@@ -1326,7 +1345,10 @@ mod tests {
                     (56, "bootstrap".to_owned()),
                     (57, "bootstrap".to_owned()),
                     (58, "bootstrap".to_owned()),
-                    (59, "bootstrap".to_owned())
+                    (59, "bootstrap".to_owned()),
+                    (60, "bootstrap".to_owned()),
+                    (61, "bootstrap".to_owned()),
+                    (62, "bootstrap".to_owned())
                 ]
             );
             let rows: i64 =

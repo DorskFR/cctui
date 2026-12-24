@@ -21,7 +21,9 @@
 		HOOK_EVENTS,
 		TOOL_CLASSES,
 		blankHook,
+		checksHook,
 		fromDraft,
+		hasChecksHook,
 		hooksOf,
 		policyActive,
 		sameDraft,
@@ -179,6 +181,17 @@
 				<Button size="sm" onclick={() => (hookEdits = [...hooks, blankHook()])}>
 					{m.hook_policy_add()}
 				</Button>
+				{#if !hasChecksHook(hooks)}
+					<Button
+						size="sm"
+						variant="ghost"
+						title={m.hook_policy_checks_help()}
+						data-testid="hook-policy-checks"
+						onclick={() => (hookEdits = [...hooks, checksHook()])}
+					>
+						{m.hook_policy_checks()}
+					</Button>
+				{/if}
 			</Cluster>
 		</Stack>
 	{/if}

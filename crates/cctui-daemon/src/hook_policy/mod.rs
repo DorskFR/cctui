@@ -4,13 +4,17 @@
 pub mod claude_code;
 pub mod codex;
 pub mod no_direct_harness;
+pub mod run_checks;
 pub mod shim;
 
-use cctui_proto::hook_policy::{HookPolicy, HookRule};
+use cctui_proto::hook_policy::{HookEvent, HookPolicy, HookRule};
 
 const DAEMON_TOKEN: &str = "cctui-daemon ";
 pub const UNRESOLVED_DAEMON: &str =
     "echo 'cctui: the cctui-daemon binary is unresolved, this hook blocks' >&2; exit 2";
+/// Exit 2 on a Stop would keep the agent working for ever.
+const UNRESOLVED_DAEMON_STOP: &str =
+    "echo 'cctui: the cctui-daemon binary is unresolved, this hook did not run' >&2; exit 1";
 
 /// Use the path captured at startup for hooks and relays. During an update,
 /// the daemon still accepts launches after its running binary has been unlinked.
@@ -41,7 +45,12 @@ pub fn materialize(policy: &HookPolicy, exe: Option<&str>) -> HookPolicy {
                         "cannot resolve the cctui-daemon binary: this hook rule blocks every call \
                          it matches"
                     );
-                    UNRESOLVED_DAEMON.to_owned()
+                    let command = if rule.event == HookEvent::Stop {
+                        UNRESOLVED_DAEMON_STOP
+                    } else {
+                        UNRESOLVED_DAEMON
+                    };
+                    command.to_owned()
                 },
                 |exe| format!("{} {rest}", shell_quote(exe)),
             );
@@ -89,7 +98,7 @@ pub const OPENCODE: NoSeam = NoSeam("opencode");
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cctui_proto::hook_policy::{HookEvent, HookRule, ToolClass, supports_hook_policy};
+    use cctui_proto::hook_policy::{ToolClass, supports_hook_policy};
 
     fn policy() -> HookPolicy {
         HookPolicy {
@@ -137,6 +146,13 @@ mod tests {
     #[test]
     fn an_unresolved_daemon_binary_keeps_the_rule_blocking() {
         let policy = HookPolicy { rules: vec![cctui_proto::hook_policy::no_direct_harness_rule()] };
+        let stop = HookRule {
+            event: HookEvent::Stop,
+            command: "cctui-daemon hook-shim run-checks --run true".into(),
+            ..policy.rules[0].clone()
+        };
+        let stop = materialize(&HookPolicy { rules: vec![stop] }, None);
+        assert!(stop.rules[0].command.ends_with("exit 1"), "a Stop must not block for ever");
         let got = materialize(&policy, None);
         assert_eq!(got.rules[0].command, UNRESOLVED_DAEMON);
         assert!(got.rules[0].command.ends_with("exit 2"));

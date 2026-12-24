@@ -758,7 +758,14 @@ async fn conversation_search_matches_text_copied_from_the_rendered_view() {
 }
 
 const fn search_page(limit: i64, uid: Option<uuid::Uuid>) -> super::SearchPage {
-    super::SearchPage { limit, offset: 0, cursor: None, uid, exclude_dispatched: false }
+    super::SearchPage {
+        limit,
+        offset: 0,
+        cursor: None,
+        uid,
+        exclude_dispatched: false,
+        started_by: cctui_server_sessions::preset_runs::StartedBy::All,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1608,6 +1615,7 @@ async fn search_without_transcript_search(
             offset: None,
             cursor: None,
             exclude_dispatched: false,
+            started_by: cctui_server_sessions::preset_runs::StartedBy::All,
         }),
     )
     .await

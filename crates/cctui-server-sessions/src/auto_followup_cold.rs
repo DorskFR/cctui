@@ -134,13 +134,16 @@ pub async fn answered_ask<S: SessionsContext>(
 struct ColdRow {
     adapter_id: Option<String>,
     model: Option<String>,
+    short_cache: bool,
     child: bool,
     settings: Option<Value>,
     last_turn_at: Option<DateTime<Utc>>,
 }
 
 const COLD_SQL: &str = concat!(
-    "SELECT s.adapter_id, s.model, s.parent_id IS NOT NULL AND ",
+    "SELECT s.adapter_id, s.model, ",
+    crate::cold_gate::short_cache_sql!(),
+    " AS short_cache, s.parent_id IS NOT NULL AND ",
     nests_under_parent!("s"),
     " AS child, \
        (SELECT us.data FROM user_settings us WHERE us.user_id = $2) AS settings, \
@@ -155,7 +158,11 @@ pub async fn applies(pool: &sqlx::PgPool, session_id: &str, user: Uuid) -> sqlx:
         sqlx::query_as(COLD_SQL).bind(session_id).bind(user).fetch_optional(pool).await?;
     Ok(row.is_some_and(|row| {
         let pref = row.settings.as_ref().map(ColdFollowup::of_settings).unwrap_or_default();
-        let ttl = crate::keepalive::cache_ttl_secs(row.adapter_id.as_deref(), row.model.as_deref());
+        let ttl = crate::keepalive::ttl_secs(
+            row.adapter_id.as_deref(),
+            row.model.as_deref(),
+            row.short_cache,
+        );
         !row.child && pref.follows_up() && is_cold(row.last_turn_at, Utc::now(), ttl)
     }))
 }

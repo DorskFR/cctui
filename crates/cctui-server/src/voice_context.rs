@@ -29,10 +29,13 @@ impl VoiceContext for AppState {
         let routed = auto_followup::route(self, Some(ctx), session_id, auto, &content, None).await;
         let op = match routed {
             Ok(None) => {
+                let (content, taken) =
+                    cctui_server_sessions::cold_hold::fold(self, session_id, content).await;
                 let (_, sent) = cctui_server_sessions::ws::dispatch_reply(
                     self, session_id, content, None, None,
                 )
                 .await;
+                cctui_server_sessions::cold_hold::folded(self, taken, sent.is_ok()).await;
                 return sent
                     .map(|()| Delivery::Sent)
                     .map_err(|e| AppError::new(StatusCode::BAD_GATEWAY, e.to_string()));

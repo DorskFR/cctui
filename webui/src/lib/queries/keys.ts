@@ -9,6 +9,7 @@ export type SessionSearchKey = {
   archived: boolean;
   showHidden?: true;
   excludeDispatched?: true;
+  startedBy?: "mine" | "scheduled";
 };
 
 /** Centralised query keys so invalidation stays consistent. */
@@ -24,10 +25,12 @@ export const qk = {
     archived: boolean,
     showHidden = false,
     excludeDispatched = false,
+    startedBy: "all" | "mine" | "scheduled" = "all",
   ) => {
     const key: SessionSearchKey = { q, archived };
     if (showHidden) key.showHidden = true;
     if (excludeDispatched) key.excludeDispatched = true;
+    if (startedBy !== "all") key.startedBy = startedBy;
     return ["sessions", "search", key] as const;
   },
   sessionStats: ["session-stats"] as const,

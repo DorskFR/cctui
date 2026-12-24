@@ -207,6 +207,13 @@ impl ChildSnapshot {
         matches!(self.blocked_kind, Some(BlockKind::Ask | BlockKind::Plan | BlockKind::Permission))
     }
 
+    /// What the child cannot go on without: a tool to allow, a folder to trust, a
+    /// question or a plan to answer.
+    #[must_use]
+    pub fn pending_prompt(&self) -> Option<&str> {
+        self.blocked.as_deref().filter(|_| self.prompt_pending())
+    }
+
     /// Decide whether the child counts as finished right now.
     ///
     /// Finished when the session ended (or its spawn failed), or when a

@@ -704,6 +704,7 @@ async fn spawn<S: SessionsContext>(
         Ok(op) => op,
         Err(outcome) => return Ok(outcome),
     };
+    crate::preset_runs::remember(state.pool(), batch_id, preset.id, &preset.name).await;
     let sent =
         crate::routes::spawn::try_dispatch_spawn_as(state, &ctx, req, files, raw_files, batch_id)
             .await;
@@ -815,6 +816,7 @@ async fn dispatch<S: SessionsContext>(
         Err(reason) => return Outcome::Dead(reason.to_owned()),
     };
     let req = dispatch_request(preset, dispatcher, batch_id, &instruction(preset, &text), &env);
+    crate::preset_runs::remember(state.pool(), batch_id, preset.id, &preset.name).await;
     match state.execute_preset_dispatch(&ctx, req).await {
         Ok((_, Json(done))) => {
             Outcome::Delivered { session_id: done.session_id, delivered_as: "dispatch" }

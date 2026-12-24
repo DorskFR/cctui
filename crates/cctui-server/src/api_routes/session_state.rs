@@ -88,14 +88,23 @@ pub(super) fn register(r: Routes) -> Routes {
             Authn::Bearer,
             sess_write(),
         );
-    let r = r.add(
-        &[Method::POST],
-        "/sessions/{id}/detach",
-        "Detach a child session from its parent.",
-        post(cctui_server_sessions::detach::detach_session::<crate::state::AppState>),
-        Authn::Bearer,
-        sess_write(),
-    );
+    let r = r
+        .add(
+            &[Method::POST],
+            "/sessions/{id}/detach",
+            "Detach a child session from its parent.",
+            post(cctui_server_sessions::detach::detach_session::<crate::state::AppState>),
+            Authn::Bearer,
+            sess_write(),
+        )
+        .add(
+            &[Method::PUT],
+            "/sessions/{id}/agent-answers",
+            "Let a session answer its children's permission prompts, or stop that.",
+            put(cctui_server_sessions::child_answers::put_grant::<crate::state::AppState>),
+            Authn::Bearer,
+            sess_write(),
+        );
     register_policies(r)
 }
 
@@ -109,6 +118,21 @@ fn register_policies(r: Routes) -> Routes {
         >),
         Authn::Bearer,
         sess_read(),
+    )
+    .add(
+        &[Method::GET, Method::PUT],
+        "/sessions/{id}/settings",
+        "Read or change the settings one session has differently.",
+        get(cctui_server_sessions::routes::session_settings::get_session_settings::<
+            crate::state::AppState,
+        >)
+        .put(
+            cctui_server_sessions::routes::session_settings::put_session_settings::<
+                crate::state::AppState,
+            >,
+        ),
+        Authn::Bearer,
+        sess_write(),
     )
     .add(
         &[Method::GET, Method::PUT],

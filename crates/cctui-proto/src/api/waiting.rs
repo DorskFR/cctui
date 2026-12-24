@@ -19,6 +19,8 @@ pub enum WaitingKind {
     Plan,
     UserAction,
     Approval,
+    /// An agent's message to a session whose prompt cache has expired.
+    HeldMessage,
     /// A context entry an agent proposed.
     Context,
     /// A linked cctui's message, held or awaiting review.

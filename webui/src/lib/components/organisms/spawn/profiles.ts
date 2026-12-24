@@ -1,6 +1,7 @@
 import type { SessionProfile } from '@bindings/SessionProfile';
 import type { AccountPoolView } from '@bindings/AccountPoolView';
 import type { AutoFollowupOverride } from '@bindings/AutoFollowupOverride';
+import type { AutoModeRules } from '@bindings/AutoModeRules';
 import { clampOverride, isInherit, sameOverride } from '#lib/autoFollowup.ts';
 import type { AccountUsageEntry, OAuthAccount } from '#lib/queries/index.ts';
 import { headlinePct } from '#lib/components/molecules/usage-battery.logic.ts';
@@ -30,6 +31,9 @@ export interface ProfileSpecForm {
 	context_items?: string[];
 	/** Null inherits the user's setting. */
 	auto_followup?: AutoFollowupOverride | null;
+	/** Claude Code's auto mode rules; empty leaves the account's. Always sent,
+	 *  as the server keeps the stored ones when they are absent. */
+	auto_mode?: AutoModeRules;
 }
 
 export const SPEC_FIELDS = [
@@ -82,7 +86,8 @@ export function specOf(p: SessionProfile): ProfileSpecForm {
 		permission_mode: blank(p.permission_mode),
 		service_tier: blank(p.service_tier),
 		context_items: [...(p.context_items ?? [])],
-		auto_followup: isInherit(p.auto_followup) ? null : clampOverride(p.auto_followup)
+		auto_followup: isInherit(p.auto_followup) ? null : clampOverride(p.auto_followup),
+		auto_mode: p.auto_mode ?? {}
 	};
 }
 
@@ -169,6 +174,9 @@ export function applySpec<T extends SpecForm>(
 }
 
 /** How many knobs differ between two specs (the adjust panel's "N changes"). */
+const rulesKey = (r: AutoModeRules | undefined): string =>
+	JSON.stringify([r?.environment, r?.allow, r?.soft_deny, r?.hard_deny, r?.classifyAllShell]);
+
 export function specChanges(a: ProfileSpecForm, b: ProfileSpecForm): number {
 	const pinsA = new Set(a.context_items ?? []);
 	const pinsB = new Set(b.context_items ?? []);
@@ -177,7 +185,8 @@ export function specChanges(a: ProfileSpecForm, b: ProfileSpecForm): number {
 	return (
 		SPEC_FIELDS.filter((f) => (a[f] ?? null) !== (b[f] ?? null)).length +
 		(pinsDiffer ? 1 : 0) +
-		(followupDiffers ? 1 : 0)
+		(followupDiffers ? 1 : 0) +
+		(rulesKey(a.auto_mode) === rulesKey(b.auto_mode) ? 0 : 1)
 	);
 }
 

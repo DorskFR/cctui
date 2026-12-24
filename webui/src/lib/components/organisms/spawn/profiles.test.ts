@@ -69,6 +69,7 @@ const profile = (over: Partial<SessionProfile> = {}): SessionProfile => ({
 	service_tier: null,
 	context_items: [],
 	auto_followup: null,
+	auto_mode: null,
 	created_at: '',
 	updated_at: '',
 	...over

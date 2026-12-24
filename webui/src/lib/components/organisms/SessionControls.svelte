@@ -1,7 +1,7 @@
 <script lang="ts">
 	import type { Snippet } from 'svelte';
 	import type { Label } from '@bindings/Label';
-	import type { Section } from '../../../routes/sessions/sessions.logic';
+	import type { Section, StartedBy } from '../../../routes/sessions/sessions.logic';
 	import { Button, Field, FilterSearchBar, Heading, Icon, Popover, type Schema } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
 	import SectionFilter from '../molecules/SectionFilter.svelte';
@@ -22,6 +22,7 @@
 		rawQuery = $bindable(),
 		searchSchema,
 		sections = $bindable(),
+		startedBy = $bindable('all'),
 		labels,
 		labelFilter = $bindable(),
 		view = $bindable(),
@@ -47,6 +48,7 @@
 		rawQuery: string;
 		searchSchema: Schema;
 		sections: Set<Section>;
+		startedBy?: StartedBy;
 		labels: Label[];
 		labelFilter: Set<string>;
 		view: ViewMode;
@@ -146,7 +148,7 @@
 			</Field>
 		</div>
 	{/if}
-	<span class="ctl-item lead"><SectionFilter bind:sections /></span>
+	<span class="ctl-item lead"><SectionFilter bind:sections bind:startedBy /></span>
 	{#if sort && !narrow}<span class="ctl-item">{@render sort(false)}</span>{/if}
 	{#if trailing}<span class="ctl-item">{@render trailing()}</span>{/if}
 	<!-- Above the fold the foldable controls render inline as bar-level flex items

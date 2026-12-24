@@ -2,8 +2,10 @@ import { describe, expect, it } from 'vitest';
 import type { HookRule } from '@bindings/HookRule';
 import {
 	blankHook,
+	checksHook,
 	fromDraft,
 	fromHookDrafts,
+	hasChecksHook,
 	hooksOf,
 	policyActive,
 	sameDraft,
@@ -82,6 +84,18 @@ describe('hooks editor', () => {
 			{ event: 'Stop', tool: 'any', command: 'n', timeout_secs: null }
 		];
 		expect(fromHookDrafts(rows)).toEqual(saved);
+	});
+
+	it('adds the checks on Stop as one ordinary, editable rule', () => {
+		const rows = [...toHookDrafts([deny]), checksHook()];
+		expect(fromHookDrafts(rows)[1]).toEqual({
+			event: 'Stop',
+			tool: 'any',
+			command: "cctui-daemon hook-shim run-checks --tries 3 --run 'scripts/check.sh'",
+			timeout_secs: 600
+		});
+		expect(hasChecksHook(rows)).toBe(true);
+		expect(hasChecksHook(toHookDrafts([deny]))).toBe(false);
 	});
 
 	it('offers a tool class only on tool events', () => {

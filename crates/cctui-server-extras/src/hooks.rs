@@ -13,8 +13,8 @@ use cctui_server_kernel::blobs_types::StoredBlob;
 use cctui_server_kernel::error::AppError;
 use cctui_server_kernel::events::Actor;
 use cctui_server_kernel::sessions_types::{
-    ArchiveOutcome, ConversationQuery, Followed, Header, Reader, RenderableRow, Rendered,
-    RenderedThread,
+    ArchiveOutcome, ConversationQuery, Followed, Header, HeldMessage, Incoming, Reader,
+    RenderableRow, Rendered, RenderedThread,
 };
 use serde_json::Value;
 use sqlx::{PgConnection, PgPool};
@@ -70,6 +70,9 @@ pub trait SessionsHooks: Send + Sync + 'static {
         pool: &PgPool,
         session_id: &str,
     ) -> impl Future<Output = Result<(), AppError>> + Send;
+    /// `cold_hold::hold_or_deliver`.
+    fn hold_cold(&self, message: &Incoming<'_>)
+    -> impl Future<Output = Option<HeldMessage>> + Send;
     /// `followup::thread::conversation`.
     fn conversation(
         &self,

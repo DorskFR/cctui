@@ -470,8 +470,8 @@ async fn release_held(
     if !claim_held(&mut tx, msg).await? {
         return Err(conflict(ALREADY_HANDLED));
     }
-    match cctuiverse::deliver_local(state, sid, turn).await {
-        Delivery::Delivered => {
+    match cctuiverse::deliver_local(state, sid, turn, true).await {
+        Delivery::Delivered | Delivery::HeldCold => {
             set(&mut *tx, msg, "held", "released").await?;
             tx.commit().await?;
             Ok(())

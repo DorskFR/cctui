@@ -41,6 +41,7 @@ const KIND_LABEL: Record<WaitingKind, () => string> = {
 	plan: m.waiting_kind_plan,
 	user_action: m.waiting_kind_user_action,
 	approval: m.waiting_kind_approval,
+	held_message: m.waiting_kind_held_message,
 	context: m.waiting_kind_context,
 	link_message: m.waiting_kind_link_message
 };
@@ -52,6 +53,7 @@ const KIND_ICON: Record<WaitingKind, IconName> = {
 	plan: 'map',
 	user_action: 'user',
 	approval: 'check-circle',
+	held_message: 'clock',
 	context: 'book',
 	link_message: 'link'
 };
@@ -135,6 +137,14 @@ export function waitingRow(i: WaitingItem, state?: string, unread = false): Noti
 		actions: state ? [] : waitingActions(i),
 		href: waitingHref(i)
 	};
+}
+
+/** Messages held for a session whose cache has expired, oldest first. Its card
+ *  offers the three choices; the list row only leads there. */
+export function heldFor(items: WaitingItem[], sessionId: string): WaitingItem[] {
+	return items
+		.filter((i) => i.kind === 'held_message' && i.session_id === sessionId)
+		.sort((a, b) => a.created_at.localeCompare(b.created_at));
 }
 
 function itemsOf(raw: unknown): WaitingItem[] {
@@ -242,7 +252,7 @@ export class WaitingStore {
 			await this.#api.tick(i.session_id, i.ref_id, action as UserActionStatus);
 			return true;
 		}
-		if (i.kind === 'approval') {
+		if (i.kind === 'approval' || i.kind === 'held_message') {
 			await this.#api.approve(i.ref_id, action);
 			return true;
 		}

@@ -177,22 +177,21 @@ async fn first_room(f: &Fixture, id: &str) -> Option<Uuid> {
 #[tokio::test]
 async fn a_coordinator_leads_two_rooms_and_outlives_the_end_of_one() {
     let Some(f) = fixture("room_several").await else { return };
-    let (lead, first, second) = (session(&f).await, session(&f).await, session(&f).await);
+    let (lead, a, b) = (session(&f).await, session(&f).await, session(&f).await);
     let one = enter(&f, &lead, "team one", false).await.unwrap();
     let two = enter(&f, &lead, "team two", true).await.unwrap();
-    enter(&f, &first, "team one", false).await.unwrap();
-    enter(&f, &second, "team two", false).await.unwrap();
+    enter(&f, &a, "team one", false).await.unwrap();
+    enter(&f, &b, "team two", false).await.unwrap();
     assert_eq!(rooms_of(&f, &lead).await, [one, two]);
     assert_eq!(first_room(&f, &lead).await, Some(one), "what an older server reads");
 
-    let reach = |from: &str, to: &str| {
-        let (pool, from, to) = (f.pool.clone(), from.to_owned(), to.to_owned());
+    let reach = |x: &str, y: &str| {
+        let (pool, x, y) = (f.pool.clone(), x.to_owned(), y.to_owned());
         let user = f.user;
-        async move { cctui_server_extras::peer_policy::authorize(&pool, &from, &to, user).await.is_ok() }
+        async move { cctui_server_extras::peer_policy::authorize(&pool, &x, &y, user).await.is_ok() }
     };
-    assert!(reach(&lead, &first).await);
-    assert!(reach(&lead, &second).await && reach(&second, &lead).await);
-    assert!(!reach(&first, &second).await, "the teams do not see each other");
+    assert!(reach(&lead, &a).await && reach(&lead, &b).await && reach(&b, &lead).await);
+    assert!(!reach(&a, &b).await, "the teams do not see each other");
     let held = load(&f.pool, two, f.user).await.unwrap().unwrap();
     assert_eq!(recipients(&held, &lead), 1);
 
@@ -225,7 +224,7 @@ async fn a_coordinator_leads_two_rooms_and_outlives_the_end_of_one() {
         }
     };
     assert_eq!(status(lead.clone()).await, "active");
-    assert_eq!(status(first.clone()).await, "archived");
+    assert_eq!(status(a.clone()).await, "archived");
     assert_eq!((rooms_of(&f, &lead).await, first_room(&f, &lead).await), (vec![two], Some(two)));
 
     let out_of = |room| {
@@ -259,5 +258,56 @@ async fn an_older_servers_writes_keep_the_memberships_in_step() {
     assert_eq!(rooms_of(&f, &id).await, [two], "a move");
     write(None).await.unwrap();
     assert!(rooms_of(&f, &id).await.is_empty());
+    cleanup(&f).await;
+}
+
+/// A coordinator puts the children it starts into its own room, and what one
+/// posts starts a turn in the other.
+#[tokio::test]
+async fn children_started_into_a_room_hear_each_other() {
+    use cctui_server_dispatch::child_exec::ChildExecutionContext;
+    use cctui_server_kernel::dispatch_types::Parent;
+    let Some(f) = fixture("room_child_team").await else { return };
+    let lead = session(&f).await;
+    let room = join(&f, &lead).await.unwrap();
+    let name: String = sqlx::query_scalar("SELECT name FROM rooms WHERE id = $1")
+        .bind(room)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    let parent = |id: &str| Parent {
+        session_id: id.to_owned(),
+        machine_uuid: f.machine,
+        working_dir: None,
+        user_id: f.user,
+        permission_mode: None,
+    };
+    assert_eq!(f.state.room_of(&parent(&lead), &name).await.unwrap(), room);
+    let outsider = session(&f).await;
+    let refused = f.state.room_of(&parent(&outsider), &room.to_string()).await;
+    assert!(refused.is_err(), "only a room the parent is in itself");
+
+    let mut children = Vec::new();
+    for _ in 0..2 {
+        let (key, child) = (Uuid::new_v4().to_string(), session(&f).await);
+        f.state.remember_room(&key, room).await.unwrap();
+        cctui_server_sessions::room_intents::claim(&f.state, &child, Some(&key)).await;
+        children.push(child);
+    }
+    let team = load(&f.pool, room, f.user).await.unwrap().unwrap();
+    assert_eq!(team.members.len(), 3);
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    f.state.bus.register_daemon(f.machine, Uuid::new_v4(), tx);
+    let sender = team.members.iter().find(|m| m.session_id == children[0]).unwrap();
+    let cast = post(&f.state, &team, Some(sender), "the plan is ready").await.unwrap();
+    let reached: Vec<&str> = cast
+        .receipts
+        .iter()
+        .filter(|r| r.outcome == "delivered")
+        .map(|r| r.session_id.as_str())
+        .collect();
+    assert!(reached.contains(&children[1].as_str()), "{reached:?}");
+    assert!(format!("{:?}", rx.try_recv().unwrap()).contains("the plan is ready"));
     cleanup(&f).await;
 }

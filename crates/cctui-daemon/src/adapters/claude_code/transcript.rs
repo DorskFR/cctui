@@ -1244,15 +1244,26 @@ fn parse_user(local_id: &str, line: &Value, out: &mut Vec<AdapterEvent>) {
             turn_id: None,
         });
     }
-    out.extend(tool_results.into_iter().map(|block| AdapterEvent::ToolUse {
-        local_id: local_id.to_owned(),
-        payload: json!({
+    let blocked = super::auto_mode::blocked_notice(line);
+    out.extend(tool_results.into_iter().map(|block| {
+        let mut payload = json!({
             "kind": "tool_result",
             "tool_use_id": block.get("tool_use_id"),
             "content": block.get("content"),
             "is_error": block.get("is_error"),
-        }),
+        });
+        if blocked.is_some() {
+            payload["denial"] = json!("auto_mode");
+        }
+        AdapterEvent::ToolUse { local_id: local_id.to_owned(), payload }
     }));
+    if let Some(text) = blocked {
+        out.push(AdapterEvent::Message {
+            local_id: local_id.to_owned(),
+            payload: with_line_id(super::auto_mode::marker_payload(&text), line),
+            turn_id: None,
+        });
+    }
 }
 
 pub use crate::offsets::OffsetStore;
@@ -1782,6 +1793,25 @@ mod tests {
         let (events, _) = tail_once(&path, "s", 0).unwrap();
         assert_eq!(events.len(), 1);
         assert!(matches!(&events[0], AdapterEvent::ToolUse { .. }));
+    }
+
+    #[test]
+    fn an_auto_mode_block_marks_its_result_and_adds_a_line() {
+        let line: Value =
+            serde_json::from_str(include_str!("fixtures/auto_mode_blocked.json")).unwrap();
+        let mut events = Vec::new();
+        parse_line("s", &line, &mut events);
+        let [
+            AdapterEvent::ToolUse { payload: result, .. },
+            AdapterEvent::Message { payload: note, .. },
+        ] = events.as_slice()
+        else {
+            panic!("a result and a line, got {events:?}");
+        };
+        assert_eq!(result["denial"], "auto_mode");
+        assert_eq!(result["tool_use_id"], "toolu_blocked");
+        assert_eq!(note["role"], "system_marker");
+        assert_eq!(note["line_id"], line["uuid"], "a replayed line is stored once");
     }
 
     fn user_payloads(lines: &[&str]) -> Vec<Value> {

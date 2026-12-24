@@ -25,6 +25,14 @@ fn a_marked_rule_is_delivered_although_its_title_sorts_last() {
 }
 
 #[test]
+fn a_session_that_skips_the_rules_still_gets_the_marked_ones() {
+    let me = Uuid::new_v4();
+    let items =
+        [ContextItem { must_deliver: true, ..big(me, "when-to-act") }, big(me, "house-style")];
+    assert_eq!(names(&fit(&items, &launch(me)).marked().kept), ["when-to-act"]);
+}
+
+#[test]
 fn the_notice_names_every_dropped_rule_and_how_to_read_it() {
     let me = Uuid::new_v4();
     let items: Vec<ContextItem> = ["a", "b", "c", "d", "worktrees"].map(|n| big(me, n)).into();

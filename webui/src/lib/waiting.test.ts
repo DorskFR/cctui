@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { WaitingItem } from '@bindings/WaitingItem';
 import {
 	WaitingStore,
+	heldFor,
 	waitingActions,
 	waitingHref,
 	waitingId,
@@ -39,6 +40,14 @@ afterEach(() => void vi.useRealTimers());
 
 describe('what a row offers', () => {
 	const ids = (i: WaitingItem) => waitingActions(i).map((a) => a.id);
+
+	it('a held message leads to its session and is decided there, oldest first', () => {
+		const at = (created_at: string, session_id = 's1') =>
+			item({ kind: 'held_message', session_id, created_at });
+		const [late, early, other] = [at('2026-12-24T10:00:00Z'), at('2026-12-24T09:00:00Z'), at('2026-12-24T08:00:00Z', 's2')];
+		expect(ids(late)).toEqual([]);
+		expect(heldFor([late, early, other, item({ kind: 'approval', session_id: 's1' })], 's1')).toEqual([early, late]);
+	});
 
 	it('answers a permission, an action and an approval in place', () => {
 		expect(ids(item())).toEqual(['allow', 'deny']);
