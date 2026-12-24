@@ -21,6 +21,12 @@ afterEach(() => {
 });
 
 describe("settings debounced write", () => {
+  beforeEach(async () => {
+    const get = vi.spyOn(api, "get").mockResolvedValue({ version: 1, revision: "r0", data: {} });
+    await settings.load();
+    get.mockRestore();
+  });
+
   it("flushes a pending PUT on pagehide instead of losing it to the reload", () => {
     settings.setSessionList({ sort: "name" });
     expect(put).not.toHaveBeenCalled();

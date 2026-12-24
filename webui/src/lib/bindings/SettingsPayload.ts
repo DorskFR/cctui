@@ -4,6 +4,7 @@ import type { JsonValue } from "./serde_json/JsonValue";
 export type SettingsPayload = { version: number, data: JsonValue, 
 /**
  * Opaque marker of the stored row this copy was read from. A `PUT` carrying
- * one is refused with `409` once another write has landed since.
+ * one is refused with `409` once another write has landed since; a `PUT`
+ * without one is refused with `428` when a row is stored.
  */
 revision?: string, };

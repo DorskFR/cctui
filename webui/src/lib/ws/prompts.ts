@@ -242,7 +242,8 @@ export class LivePrompts {
 				replay.ask = {
 					question: msg.question,
 					questions: msg.questions ?? null,
-					preamble: msg.preamble ?? null
+					preamble: msg.preamble ?? null,
+					replayed: true
 				};
 				return true;
 			case 'ask_resolved':

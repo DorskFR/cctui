@@ -37,6 +37,7 @@ import { drawerTodos, isTaskEvent } from './taskList';
 import { endpoints } from '#lib/queries/index.ts';
 import { newTurnId } from '#lib/turnid.ts';
 import { dictatedPrompt } from '#lib/voice/dictatedMark.ts';
+import { unsent } from '#lib/ws/unsent.ts';
 
 // Fold a live ws event into the cached conversation tail. Returns `prev` by
 // identity when nothing changes, so a known event doesn't re-render the drawer.
@@ -480,6 +481,22 @@ export class ConversationStream {
 		return traceSend('ui.message.send', { 'cctui.session_id': id, 'cctui.dictated': dictated }, () =>
 			ws.trackedSend(id, text, ts, undefined, turnId, dictated || undefined, followup)
 		);
+	}
+
+	/** Messages that never reached the server because the page went away: back as
+	 * red bubbles with Retry, unless `history` shows that they did arrive. */
+	async restoreUnsent(history: AgentEvent[]): Promise<void> {
+		const id = this.#opts.id();
+		const left = await unsent.orphans(id);
+		if (!left.length || id !== this.#opts.id()) return;
+		const arrived = new Set(history.map(turnIdOf));
+		for (const message of left) {
+			if (!unsent.forget(id, message.ts)) continue;
+			const { text, dictated, turnId = newTurnId() } = message;
+			if (arrived.has(turnId)) continue;
+			const ts = this.#pushOptimisticReply(dictated ? dictatedPrompt(text) : text, turnId);
+			ws.restoreSend(id, ts, { ...message, turnId });
+		}
 	}
 
 	#sendAnswer(span: string, text: string, ts: number, picks: number[][] | null, turnId: string): boolean {

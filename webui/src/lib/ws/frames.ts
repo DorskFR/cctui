@@ -115,7 +115,10 @@ export function userMsgKey(ev: AgentEvent): string | null {
 export type GithubEvent = EventOf<'github_event'>;
 /** A live AskUserQuestion. `questions` is the raw `tool_input.questions` array
  * when the daemon's hook forwarded it, for the interactive option-card form. */
-export type LiveAsk = Omit<EventOf<'ask_question'>, 'session_id'>;
+export type LiveAsk = Omit<EventOf<'ask_question'>, 'session_id'> & {
+	/** Sent again on a subscribe: it may have been answered since. */
+	replayed?: true;
+};
 /** A live ExitPlanMode plan-approval prompt. */
 export type LivePlan = Omit<EventOf<'plan_request'>, 'session_id'>;
 /** The gateway refused a request because cctui's share of `account_name`'s

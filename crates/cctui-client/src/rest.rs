@@ -1070,14 +1070,16 @@ impl Client {
 
     /// Save a draft. Empty text deletes the row, as the route documents.
     /// Replaces the settings blob. `PUT /settings` is a replace, so the caller
-    /// must send the whole blob it read, patched — never just its own keys.
+    /// must send the whole blob it read, patched — never just its own keys —
+    /// and the `revision` of that read. A write in between is a `409`.
     pub async fn put_settings(
         &self,
         version: i32,
         data: Value,
+        revision: Option<String>,
     ) -> Result<SettingsPayload, ClientError> {
         let route = Self::route("put_settings")?;
-        let body = serde_json::to_value(SettingsPayload { version, data, revision: None })
+        let body = serde_json::to_value(SettingsPayload { version, data, revision })
             .map_err(|source| ClientError::Decode { route: route.id, source })?;
         self.json(route, &[], &[], Some(&body)).await
     }

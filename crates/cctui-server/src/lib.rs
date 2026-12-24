@@ -1938,6 +1938,8 @@ mod tests {
             r#"GET /sessions/{id}/voice-notes/{note_id} Bearer Resource(Session, Read, Path("id"))"#,
             "GET /settings Bearer Authenticated",
             "PUT /settings Bearer Write",
+            "GET /settings/history Bearer Human",
+            "POST /settings/history/{id}/restore Bearer Write",
             "GET /settings/rescrub Bearer Authenticated",
             "POST /settings/rescrub Bearer Write",
             "POST /settings/rescrub/cancel Bearer Write",
