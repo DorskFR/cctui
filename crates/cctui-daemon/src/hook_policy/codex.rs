@@ -31,13 +31,16 @@ fn with_interactive_refusal(policy: &HookPolicy) -> HookPolicy {
     let guards_shell = policy.rules.iter().any(|r| {
         r.event == HookEvent::PreToolUse && matches!(r.tool, ToolClass::Shell | ToolClass::Any)
     });
-    if guards_shell && !policy.rules.iter().any(|r| r.command == NO_INTERACTIVE_SHELL_COMMAND) {
-        policy.rules.push(HookRule {
-            event: HookEvent::PreToolUse,
-            tool: ToolClass::Shell,
-            command: NO_INTERACTIVE_SHELL_COMMAND.to_owned(),
-            timeout_secs: Some(NO_INTERACTIVE_SHELL_TIMEOUT_SECS),
-        });
+    // Only this very rule stands in for it: on another event or with a shorter
+    // timeout the same command would guard nothing.
+    let refusal = HookRule {
+        event: HookEvent::PreToolUse,
+        tool: ToolClass::Shell,
+        command: NO_INTERACTIVE_SHELL_COMMAND.to_owned(),
+        timeout_secs: Some(NO_INTERACTIVE_SHELL_TIMEOUT_SECS),
+    };
+    if guards_shell && !policy.rules.contains(&refusal) {
+        policy.rules.push(refusal);
     }
     policy
 }
@@ -131,16 +134,10 @@ impl HookPolicySink for Codex {
 }
 
 #[cfg(test)]
+mod every_case;
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    fn rule(event: HookEvent, tool: ToolClass, command: &str) -> HookRule {
-        HookRule { event, tool, command: command.into(), timeout_secs: None }
-    }
-
-    fn sink() -> Codex {
-        Codex { exe: Some("/opt/cctui daemon".into()) }
-    }
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -188,160 +185,6 @@ mod tests {
     }
 
     #[test]
-    fn tool_classes_map_to_codex_matchers() {
-        assert_eq!(matcher(ToolClass::Shell), "Bash");
-        assert_eq!(matcher(ToolClass::FileEdit), "apply_patch");
-        assert_eq!(matcher(ToolClass::FileWrite), "apply_patch");
-        assert_eq!(matcher(ToolClass::Subagent), "spawn_agent");
-        assert_eq!(matcher(ToolClass::Any), "*");
-    }
-
-    #[test]
-    fn an_empty_policy_leaves_the_config_alone() {
-        let mut config = json!({ "service_tier": "fast" });
-        sink().apply(&HookPolicy::default(), &mut config).unwrap();
-        assert_eq!(config, json!({ "service_tier": "fast" }));
-    }
-
-    #[test]
-    fn rules_become_hooks_with_features_on_and_trust_bypassed() {
-        let mut config = json!({ "service_tier": "fast", "features": { "web_search": true } });
-        let policy = HookPolicy {
-            rules: vec![
-                HookRule {
-                    timeout_secs: Some(7),
-                    ..rule(HookEvent::PreToolUse, ToolClass::Shell, "deny-rm")
-                },
-                rule(HookEvent::UserPromptSubmit, ToolClass::Shell, "audit"),
-            ],
-        };
-        sink().apply(&policy, &mut config).unwrap();
-        assert_eq!(
-            config,
-            json!({
-                "service_tier": "fast",
-                "features": { "web_search": true, "hooks": true },
-                "features.hooks": true,
-                "bypass_hook_trust": true,
-                "hooks": {
-                    "PreToolUse": [
-                        {
-                            "matcher": "Bash",
-                            "hooks": [{ "type": "command", "command": "deny-rm", "timeout": 7 }],
-                        },
-                        {
-                            "matcher": "Bash",
-                            "hooks": [{
-                                "type": "command",
-                                "command":
-                                    "'/opt/cctui daemon' hook-shim no-interactive-shell || exit 2",
-                                "timeout": 10,
-                            }],
-                        },
-                    ],
-                    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "audit" }] }],
-                },
-            })
-        );
-    }
-
-    #[test]
-    fn file_and_any_rules_run_through_the_apply_patch_shim() {
-        let mut config = json!({});
-        let policy = HookPolicy {
-            rules: vec![
-                rule(HookEvent::PreToolUse, ToolClass::FileEdit, "guard 'x'"),
-                rule(HookEvent::PreToolUse, ToolClass::FileWrite, "w"),
-                rule(HookEvent::PostToolUse, ToolClass::Any, "a"),
-                rule(HookEvent::PreToolUse, ToolClass::Subagent, "s"),
-            ],
-        };
-        sink().apply(&policy, &mut config).unwrap();
-        let pre = &config["hooks"]["PreToolUse"];
-        assert_eq!(pre[0]["matcher"], "apply_patch");
-        assert_eq!(
-            pre[0]["hooks"][0]["command"],
-            r"'/opt/cctui daemon' hook-shim apply-patch --tools edit --run 'guard '\''x'\'''"
-        );
-        assert_eq!(
-            pre[1]["hooks"][0]["command"],
-            "'/opt/cctui daemon' hook-shim apply-patch --tools write --run 'w'"
-        );
-        assert_eq!(pre[2]["matcher"], "spawn_agent");
-        assert_eq!(pre[2]["hooks"][0]["command"], "s");
-        let post = &config["hooks"]["PostToolUse"][0];
-        assert_eq!(post["matcher"], "*");
-        assert_eq!(
-            post["hooks"][0]["command"],
-            "'/opt/cctui daemon' hook-shim apply-patch --tools any --run 'a'"
-        );
-    }
-
-    fn pre_tool_commands(config: &Value) -> Vec<String> {
-        config["hooks"]["PreToolUse"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|g| g["hooks"][0]["command"].as_str())
-            .map(str::to_owned)
-            .collect()
-    }
-
-    #[test]
-    fn a_shell_guard_brings_the_interactive_session_refusal_once() {
-        for tool in [ToolClass::Shell, ToolClass::Any] {
-            let mut config = json!({});
-            let policy = HookPolicy { rules: vec![rule(HookEvent::PreToolUse, tool, "guard")] };
-            sink().apply(&policy, &mut config).unwrap();
-            let refusal = &config["hooks"]["PreToolUse"][1];
-            assert_eq!(refusal["matcher"], "Bash", "{config}");
-            assert_eq!(
-                refusal["hooks"][0]["command"],
-                "'/opt/cctui daemon' hook-shim no-interactive-shell || exit 2"
-            );
-            assert_eq!(refusal["hooks"][0]["timeout"], 10);
-        }
-
-        let already = HookPolicy {
-            rules: vec![
-                rule(HookEvent::PreToolUse, ToolClass::Shell, "guard"),
-                HookRule {
-                    timeout_secs: Some(10),
-                    ..rule(HookEvent::PreToolUse, ToolClass::Shell, NO_INTERACTIVE_SHELL_COMMAND)
-                },
-            ],
-        };
-        let mut config = json!({});
-        sink().apply(&already, &mut config).unwrap();
-        let refusals = pre_tool_commands(&config)
-            .into_iter()
-            .filter(|c| c.contains("no-interactive-shell"))
-            .count();
-        assert_eq!(refusals, 1, "{config}");
-    }
-
-    #[test]
-    fn no_shell_guard_means_no_interactive_session_refusal() {
-        let mut config = json!({});
-        let policy = HookPolicy {
-            rules: vec![
-                rule(HookEvent::PreToolUse, ToolClass::FileEdit, "g"),
-                rule(HookEvent::PostToolUse, ToolClass::Shell, "audit"),
-            ],
-        };
-        sink().apply(&policy, &mut config).unwrap();
-        assert!(!config.to_string().contains("no-interactive-shell"), "{config}");
-    }
-
-    #[test]
-    fn without_the_daemon_binary_the_interactive_refusal_blocks() {
-        let mut config = json!({});
-        let policy = HookPolicy { rules: vec![rule(HookEvent::PreToolUse, ToolClass::Shell, "g")] };
-        Codex { exe: None }.apply(&policy, &mut config).unwrap();
-        assert_eq!(pre_tool_commands(&config), ["g", super::super::UNRESOLVED_DAEMON]);
-    }
-
-    #[test]
     fn the_shim_cli_takes_no_interactive_shell() {
         use clap::Parser as _;
         #[derive(clap::Parser)]
@@ -351,28 +194,5 @@ mod tests {
         }
         let cli = Cli::try_parse_from(["hook-shim", "no-interactive-shell"]).unwrap();
         assert!(matches!(cli.shim, super::super::shim::ShimCmd::NoInteractiveShell));
-    }
-
-    #[test]
-    fn without_the_shim_file_rules_block_instead_of_running_unguarded() {
-        let mut config = json!({});
-        let policy =
-            HookPolicy { rules: vec![rule(HookEvent::PreToolUse, ToolClass::FileEdit, "g")] };
-        Codex { exe: None }.apply(&policy, &mut config).unwrap();
-        let command = config["hooks"]["PreToolUse"][0]["hooks"][0]["command"].as_str().unwrap();
-        assert!(command.ends_with("exit 2"), "{command}");
-    }
-
-    #[test]
-    fn the_sink_never_writes_an_ask_decision() {
-        let mut config = json!({});
-        let policy = HookPolicy {
-            rules: [ToolClass::Shell, ToolClass::FileEdit, ToolClass::FileWrite, ToolClass::Any]
-                .into_iter()
-                .map(|tool| rule(HookEvent::PreToolUse, tool, "guard"))
-                .collect(),
-        };
-        sink().apply(&policy, &mut config).unwrap();
-        assert!(!config.to_string().contains("ask"), "{config}");
     }
 }

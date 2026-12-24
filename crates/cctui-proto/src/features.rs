@@ -299,6 +299,8 @@ impl FeatureFile {
 }
 
 #[cfg(test)]
+mod every_case;
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -323,129 +325,6 @@ mod tests {
         }
         assert_eq!(FeatureSet::all().enabled().count(), Feature::ALL.len());
         assert_eq!(FeatureSet::none().disabled().count(), Feature::ALL.len());
-    }
-
-    #[test]
-    fn requirements_are_switchable_and_acyclic() {
-        for feature in Feature::ALL {
-            for req in feature.requires() {
-                assert_ne!(*req, feature);
-                assert!(req.requires().iter().all(|r| *r != feature), "{feature} <-> {req}");
-            }
-        }
-        for child in [
-            Feature::Files,
-            Feature::Uploads,
-            Feature::Drafts,
-            Feature::Profiles,
-            Feature::Terminal,
-        ] {
-            assert_eq!(child.requires(), &[Feature::MachineSpawn]);
-        }
-    }
-
-    #[test]
-    fn library_organising_and_service_tokens_are_switchable_on_their_own() {
-        for (feature, name) in [
-            (Feature::Library, "library"),
-            (Feature::Organising, "organising"),
-            (Feature::ServiceTokens, "service_tokens"),
-        ] {
-            assert_eq!(Feature::parse(name), Some(feature));
-            assert!(feature.requires().is_empty());
-            let r = resolve(&format!("[features]\n{name} = false\n")).unwrap();
-            assert_eq!(r.set, FeatureSet::all().without(feature));
-        }
-    }
-
-    #[test]
-    fn empty_file_turns_every_feature_on() {
-        let r = resolve("").unwrap();
-        assert!(r.set.is_all());
-        assert!(r.forced_off.is_empty());
-        assert_eq!(FeatureFile::default().resolve().unwrap().set, FeatureSet::all());
-    }
-
-    #[test]
-    fn default_on_with_listed_exceptions() {
-        let r = resolve("default = true\n[features]\ntranscript_search = false\nvoice = false\n")
-            .unwrap();
-        assert!(!r.set.contains(Feature::TranscriptSearch));
-        assert!(!r.set.contains(Feature::Voice));
-        assert_eq!(r.set.enabled().count(), Feature::ALL.len() - 2);
-    }
-
-    #[test]
-    fn default_off_with_listed_exceptions() {
-        let r =
-            resolve("default = false\n[features]\nmachine_spawn = true\nfiles = true\n").unwrap();
-        assert_eq!(r.set.enabled().collect::<Vec<_>>(), [Feature::MachineSpawn, Feature::Files]);
-        assert!(r.forced_off.is_empty());
-    }
-
-    #[test]
-    fn unknown_feature_is_refused_by_name() {
-        let err = resolve("[features]\nteleport = false\n").unwrap_err();
-        assert!(err.contains("unknown feature `teleport`"), "{err}");
-    }
-
-    #[test]
-    fn unknown_top_level_key_is_refused() {
-        let err = resolve("defaults = false\n").unwrap_err();
-        assert!(err.contains("defaults"), "{err}");
-    }
-
-    #[test]
-    fn wrong_type_is_refused() {
-        let err = resolve("[features]\nvoice = \"off\"\n").unwrap_err();
-        assert!(err.contains("invalid type"), "{err}");
-        let err = resolve("default = 1\n").unwrap_err();
-        assert!(err.contains("invalid type"), "{err}");
-    }
-
-    #[test]
-    fn explicit_child_under_an_off_parent_is_refused_naming_both() {
-        let err = resolve("[features]\nmachine_spawn = false\nterminal = true\n").unwrap_err();
-        assert!(err.contains("`terminal`") && err.contains("`machine_spawn`"), "{err}");
-        let err = resolve("default = false\n[features]\nprofiles = true\n").unwrap_err();
-        assert!(err.contains("`profiles`") && err.contains("`machine_spawn`"), "{err}");
-    }
-
-    #[test]
-    fn unlisted_children_under_an_off_parent_resolve_off() {
-        let r = resolve("[features]\nmachine_spawn = false\n").unwrap();
-        for child in [
-            Feature::Files,
-            Feature::Uploads,
-            Feature::Drafts,
-            Feature::Profiles,
-            Feature::Terminal,
-        ] {
-            assert!(!r.set.contains(child), "{child}");
-            assert!(r.forced_off.contains(&(child, Feature::MachineSpawn)), "{child}");
-        }
-        assert!(r.set.contains(Feature::Voice));
-    }
-
-    #[test]
-    fn explicit_child_off_under_an_off_parent_is_not_reported_as_forced() {
-        let r = resolve("[features]\nmachine_spawn = false\nfiles = false\n").unwrap();
-        assert!(!r.forced_off.iter().any(|(f, _)| *f == Feature::Files));
-    }
-
-    #[test]
-    fn allows_treats_none_as_core() {
-        assert!(FeatureSet::none().allows(None));
-        assert!(!FeatureSet::none().allows(Some(Feature::Voice)));
-        assert!(FeatureSet::all().allows(Some(Feature::Voice)));
-    }
-
-    #[test]
-    fn display_is_one_line() {
-        let set = FeatureSet::all().without(Feature::Voice);
-        let line = set.to_string();
-        assert!(!line.contains('\n'));
-        assert!(line.ends_with("off=[voice]"), "{line}");
     }
 
     #[test]
