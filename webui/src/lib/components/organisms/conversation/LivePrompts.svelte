@@ -98,7 +98,7 @@
 
 <UserActionsCard
 	actions={stream.userActions}
-	interactive={!archived}
+	interactive
 	ontick={(id, status) => stream.tickUserAction(id, status)}
 	scope={docked ? undefined : scope}
 />

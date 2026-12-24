@@ -609,7 +609,10 @@ impl Driver {
                     );
                 }
                 let short = self.short_by_session.get(&loc.offset_key);
-                for evt in events {
+                for mut evt in events {
+                    if let Some(short) = short.as_deref() {
+                        self.name_whip(short, &mut evt);
+                    }
                     if let Some(text) = short.as_deref().and_then(|s| self.auto_fallback(s, &evt)) {
                         tracing::warn!(local_id = %loc.local_id, %text, "auto mode fallback");
                         self.emit(crate::adapters::message(
@@ -633,6 +636,17 @@ impl Driver {
             }
         }
         dirty
+    }
+
+    /// Whip is ours: Claude's transcript knows it as `bypassPermissions`, and a
+    /// follow-up launches in the mode the server was last told.
+    fn name_whip(&self, short: &str, evt: &mut AdapterEvent) {
+        if let AdapterEvent::Status { permission_mode: Some(mode), .. } = evt
+            && *mode == cctui_proto::adapter::PermissionMode::Yolo
+            && self.permission_mode_fact(Some(short)).value.as_deref() == Some("whip")
+        {
+            *mode = cctui_proto::adapter::PermissionMode::Whip;
+        }
     }
 
     fn auto_fallback(&self, short: &str, evt: &AdapterEvent) -> Option<String> {
@@ -1853,6 +1867,32 @@ mod tests {
             },
         );
         d.cfg.jobs_root.join("abcd1234/dispatch_done")
+    }
+
+    #[tokio::test]
+    async fn a_whip_session_is_reported_as_whip_and_leaves_it_with_its_mode() {
+        use cctui_proto::adapter::PermissionMode;
+        let line =
+            |mode: &str| format!(r#"{{"type":"permission-mode","permissionMode":"{mode}"}}"#);
+        for (launched, reported, want) in [
+            ("whip", "bypassPermissions", PermissionMode::Whip),
+            ("whip", "default", PermissionMode::Ask),
+            ("yolo", "bypassPermissions", PermissionMode::Yolo),
+        ] {
+            let (mut d, mut rx) = driver();
+            dispatch_with_transcript(&mut d, &[&line(reported)]);
+            let sid = "abcd1234-5678-90ab-cdef-000000000000";
+            d.short_by_session.insert(sid.into(), "abcd1234".into());
+            d.spawn_permission_mode.lock().unwrap().insert("abcd1234".into(), launched.into());
+            d.tail_transcripts().await;
+            let mut modes = Vec::new();
+            while let Ok(evt) = rx.try_recv() {
+                if let AdapterEvent::Status { permission_mode: Some(mode), .. } = evt {
+                    modes.push(mode);
+                }
+            }
+            assert_eq!(modes, [want], "{launched} reported as {reported}");
+        }
     }
 
     const PROMPT: &str =

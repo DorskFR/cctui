@@ -117,6 +117,8 @@ pub enum VoiceClientMsg {
     SpeechDrop {},
     /// Send what was heard now, without waiting for more speech to append.
     SendNow {},
+    /// The user has heard this line of the reply.
+    Played { line_id: String },
     /// Asks for a `pong`: a connection whose network is gone still looks open.
     Ping {},
     /// Sent first on each connection of a conversation: this one takes over
@@ -146,6 +148,10 @@ pub enum VoiceClientMsg {
         #[serde(default)]
         #[cfg_attr(test, ts(optional, as = "Option<bool>"))]
         silent: bool,
+        /// Each line heard is reported with `played`.
+        #[serde(default)]
+        #[cfg_attr(test, ts(optional, as = "Option<bool>"))]
+        plays: bool,
     },
     /// The user ended the call here. The connection may stay to deliver what
     /// was said last.
@@ -363,6 +369,9 @@ mod tests {
         assert_eq!(drop, VoiceClientMsg::SpeechDrop {});
         let asked: VoiceClientMsg = serde_json::from_str(r#"{"type":"ping"}"#).unwrap();
         assert_eq!(asked, VoiceClientMsg::Ping {});
+        let played: VoiceClientMsg =
+            serde_json::from_str(r#"{"type":"played","line_id":"1-2"}"#).unwrap();
+        assert_eq!(played, VoiceClientMsg::Played { line_id: "1-2".into() });
         let answer = serde_json::to_string(&VoiceServerMsg::Pong {}).unwrap();
         assert_eq!(answer, r#"{"type":"pong"}"#);
         let takeover = r#"{"type":"resume","conversation":"c","utterances":2}"#;
@@ -377,6 +386,7 @@ mod tests {
                 ticket: None,
                 device: None,
                 silent: false,
+                plays: false,
             }
         );
         let dealt = serde_json::to_string(&VoiceServerMsg::Resumed { utterances: 3, ticket: None })
