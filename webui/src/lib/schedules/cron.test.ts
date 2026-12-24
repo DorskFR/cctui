@@ -131,3 +131,30 @@ describe('helpers', () => {
 		expect(cronShape('0 9 * * 0,1,2,3,4,5,6')).toEqual({ kind: 'daily', hour: 9, minute: 0 });
 	});
 });
+
+describe('every form of every field', () => {
+	// The same forms as in crates/cctui-server-sessions/src/presets/cron/every_case.rs: the form
+	// must not accept what the server refuses, nor the other way round.
+	const fields = [
+		[0, 59],
+		[0, 23],
+		[1, 31],
+		[1, 12],
+		[0, 7]
+	];
+	const never = ['a', '-1', '1,,2', '*/0', '*/', '/2', '1-', '1/2/3', '1-2-3', '@daily', '1.5'];
+
+	it('is accepted exactly when the server accepts it', () => {
+		for (const [slot, [min, max]] of fields.entries()) {
+			const good = ['*', `${min},${max}`, `${min}-${max}`, `${min + 2},${max - 3}-${max}/2`];
+			const bad = [...never, `${max}-${min}`, `${max + 1}`, `*/${max + 1}`, `${min}-${max + 1}`];
+			if (min > 0) bad.push('0');
+			for (let n = min; n <= max; n++) {
+				good.push(`${n}`, `*/${Math.max(n, 1)}`, `${n}/7`, `${n}-${max}/3`);
+			}
+			const problem = (form: string) => cronProblem(['*', '*', '*', '*', '*'].with(slot, form).join(' '));
+			for (const form of good) expect(problem(form), `${form} in field ${slot}`).toBeNull();
+			for (const form of bad) expect(problem(form), `${form} in field ${slot}`).not.toBeNull();
+		}
+	});
+});

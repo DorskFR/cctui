@@ -113,46 +113,10 @@ pub fn add_to(settings: Option<Value>, user_settings: Option<&Value>) -> Option<
 }
 
 #[cfg(test)]
+mod every_case;
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_user_without_a_list_launches_as_before() {
-        let account = Some(json!({ "permissions": { "deny": ["EnterWorktree"] } }));
-        for user in [None, Some(json!({})), Some(json!({ SETTING_KEY: [] }))] {
-            assert_eq!(add_to(account.clone(), user.as_ref()), account);
-            assert_eq!(add_to(None, user.as_ref()), None);
-        }
-        let off = json!({ SETTING_KEY: [{ "rule": "Read(~/.aws/**)", "on": false }] });
-        assert_eq!(add_to(account.clone(), Some(&off)), account, "suggested, not switched on");
-    }
-
-    #[test]
-    fn rules_that_are_on_join_what_the_account_denies() {
-        let user = json!({ SETTING_KEY: [
-            { "rule": "Read(~/.aws/**)", "on": true },
-            { "rule": "Bash(rm *)", "on": false },
-            { "rule": "EnterWorktree", "on": true },
-        ] });
-        let account = json!({
-            "permissions": { "deny": ["EnterWorktree"], "allow": ["Bash(ls *)"] },
-            "editorMode": "vim",
-        });
-        assert_eq!(
-            add_to(Some(account), Some(&user)).unwrap(),
-            json!({
-                "permissions": {
-                    "deny": ["EnterWorktree", "Read(~/.aws/**)"], "allow": ["Bash(ls *)"],
-                },
-                "editorMode": "vim",
-            })
-        );
-        assert_eq!(
-            add_to(None, Some(&user)).unwrap(),
-            json!({ "permissions": { "deny": ["Read(~/.aws/**)", "EnterWorktree"] } }),
-            "a session without an account"
-        );
-    }
 
     #[test]
     fn a_session_that_may_make_worktrees_keeps_the_users_own_rules() {
@@ -164,39 +128,5 @@ mod tests {
         };
         let got = add_to(own.apply(Some(account)), Some(&user)).unwrap();
         assert_eq!(got["permissions"]["deny"], json!(["EnterWorktree"]));
-    }
-
-    #[test]
-    fn only_rules_claude_code_reads_are_taken() {
-        for rule in [
-            "Bash",
-            "Read(~/.ssh/id_*)",
-            "Bash(git push --force *)",
-            "Bash(rm:*)",
-            "mcp__github__delete_repo",
-        ] {
-            assert!(is_rule(rule), "{rule}");
-        }
-        for rule in ["", "rm -rf", "bash(rm)", "Bash()", "Bash(rm", "Bash(a:* b)", "Bash(a) x"] {
-            assert!(!is_rule(rule), "{rule}");
-            let mut data = json!({ SETTING_KEY: [{ "rule": rule, "on": true }] });
-            assert_eq!(settle(&mut data, None).unwrap_err().status(), StatusCode::BAD_REQUEST);
-        }
-    }
-
-    #[test]
-    fn a_client_that_does_not_know_the_list_cannot_drop_it() {
-        let stored = json!({ SETTING_KEY: [{ "rule": "Bash(rm *)", "on": true }] });
-        let mut old_tab = json!({ "nav": "top" });
-        assert!(!settle(&mut old_tab, Some(&stored)).unwrap());
-        assert_eq!(old_tab[SETTING_KEY], stored[SETTING_KEY]);
-
-        let mut same =
-            json!({ SETTING_KEY: [{ "rule": " Bash(rm *) " }, { "rule": "Bash(rm *)" }] });
-        assert!(!settle(&mut same, Some(&stored)).unwrap());
-        for now in [json!([]), json!([{ "rule": "Bash(rm *)", "on": false }])] {
-            assert!(settle(&mut json!({ SETTING_KEY: now }), Some(&stored)).unwrap());
-        }
-        assert!(!settle(&mut json!({ SETTING_KEY: [] }), None).unwrap(), "nothing to nothing");
     }
 }

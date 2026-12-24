@@ -1238,6 +1238,8 @@ fn value_follows(after: &str) -> bool {
 }
 
 #[cfg(test)]
+mod every_case;
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
@@ -1445,7 +1447,7 @@ mod tests {
 
     /// One fixture per built-in that MUST match. `n(c)` keeps the long
     /// fixed-length keys readable.
-    fn fixtures() -> Vec<(&'static str, String)> {
+    pub(super) fn fixtures() -> Vec<(&'static str, String)> {
         fn n(c: char, len: usize) -> String {
             std::iter::repeat_n(c, len).collect()
         }

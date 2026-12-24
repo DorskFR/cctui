@@ -358,6 +358,20 @@ impl Fixture {
         .expect("bounded proxy")
         .unwrap_or_else(|status| Response::builder().status(status).body(Body::empty()).unwrap())
     }
+
+    /// The budget is per clock minute: keeps what is counted so far from
+    /// running out when a new minute begins.
+    async fn hold_rate_window(&self) {
+        let held = sqlx::query(
+            "UPDATE gateway_rate_budget SET window_start = window_start + interval '1 hour' \
+             WHERE provider_id = $1",
+        )
+        .bind(self.provider)
+        .execute(&self.host.0.pool)
+        .await
+        .unwrap();
+        assert_eq!(held.rows_affected(), 1, "the first request was counted");
+    }
 }
 
 #[tokio::test]
@@ -386,6 +400,7 @@ async fn headless_proxy_preserves_bytes_credentials_status_and_rate_limit() {
     .await
     .expect("usage notice delivered");
     assert_eq!(f.host.0.notices.load(Ordering::SeqCst), 1);
+    f.hold_rate_window().await;
     assert_eq!(
         f.request("/gateway/anthropic/v1/messages", &f.token).await.status(),
         StatusCode::TOO_MANY_REQUESTS
@@ -622,6 +637,7 @@ async fn optional_trace_runs_after_metering_and_tpm_accounting() {
     assert_eq!(capture.request.unwrap()["model"], "fixture");
     assert_eq!(capture.response, RAW.as_bytes());
     assert_eq!(trace.samples.load(Ordering::SeqCst), 1);
+    f.hold_rate_window().await;
     assert_eq!(
         f.request_as(
             "/gateway/fireworks/chat/completions",

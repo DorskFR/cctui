@@ -115,11 +115,11 @@ pub fn hold(signals: &Signals<'_>) -> Option<Hold> {
     if closed {
         return Some(Hold::Closed);
     }
-    if signals.pinned {
-        return Some(Hold::Pinned);
-    }
     if signals.child {
         return Some(Hold::Child);
+    }
+    if signals.pinned {
+        return Some(Hold::Pinned);
     }
     let bucket = crate::routes::sessions::bucket_from_signals(
         signals.tempo,
@@ -568,6 +568,9 @@ pub async fn put_override<S: SessionsContext>(
 #[path = "auto_followup_cold.rs"]
 pub mod cold;
 
+#[cfg(test)]
+#[path = "auto_followup_every_case.rs"]
+mod every_case;
 #[cfg(test)]
 #[path = "auto_followup_tests.rs"]
 mod tests;
