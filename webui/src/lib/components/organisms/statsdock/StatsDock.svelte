@@ -5,9 +5,11 @@
 	import { resizeHandle } from '@dorsk/tsumikit';
 	import AccountUsageList from './AccountUsageList.svelte';
 	import PoolUsageList from './PoolUsageList.svelte';
-	import TokenWindows from './TokenWindows.svelte';
-	import OverviewTiles from './OverviewTiles.svelte';
-	import UsageCharts from './UsageCharts.svelte';
+	import SessionTiles from '../stats/SessionTiles.svelte';
+	import QuotaLossList from '../stats/QuotaLossList.svelte';
+	import UsageAnalyticsSection from '../overview/UsageAnalyticsSection.svelte';
+	import WindowsTable from '#lib/components/molecules/WindowsTable.svelte';
+	import { useTokenStats } from '#lib/queries/index.ts';
 	import WindowHistory from './WindowHistory.svelte';
 	import { m } from '#lib/paraglide/messages.js';
 
@@ -30,6 +32,7 @@
 		else settings.setStatsDock({ width: px });
 	}
 	let dragging = $state(false);
+	const tokens = useTokenStats();
 	let viewportWidth = $state(0);
 	const maxPx = $derived(maxDockWidth(viewportWidth));
 
@@ -100,13 +103,13 @@
 						{:else if s.key === 'accounts'}
 							<AccountUsageList />
 						{:else if s.key === 'tokens'}
-							<TokenWindows />
+							<WindowsTable windows={tokens.data} flush />
 						{:else if s.key === 'overview'}
-							<OverviewTiles />
+							<div class="overview"><SessionTiles size="light" /><QuotaLossList /></div>
 						{:else if s.key === 'history'}
 							<WindowHistory />
 						{:else}
-							<UsageCharts />
+							<UsageAnalyticsSection size="light" rangeKey="7d" />
 						{/if}
 					</div>
 				</Disclosure>
@@ -116,6 +119,11 @@
 </aside>
 
 <style>
+	.overview {
+		display: flex;
+		flex-direction: column;
+		gap: var(--sp-3);
+	}
 	.dock {
 		position: fixed;
 		top: calc(var(--header-h) + var(--safe-top));

@@ -1,21 +1,7 @@
-// Pure helpers for the overview page — no Svelte/reactive state, so they live
-// outside the component and are unit-testable on their own.
-import type { WindowTokenUsage } from '@bindings/WindowTokenUsage';
-import type { TokenUsage } from '@bindings/TokenUsage';
 import type { SessionStats } from '@bindings/SessionStats';
 import type { MachineResourcesRow } from '@bindings/MachineResourcesRow';
 import type { SessionListItem } from '@bindings/SessionListItem';
 import { settingsHref } from '#lib/components/organisms/settings/settings.logic.ts';
-
-// Adapt a window's {input, output, cache_read} to the shape TokenUsage.svelte
-// renders (the session-card readout). cost_usd / cache_creation are unused here.
-export const asUsage = (w: WindowTokenUsage | undefined): TokenUsage => ({
-	tokens_in: w?.input ?? 0,
-	tokens_out: w?.output ?? 0,
-	cost_usd: 0,
-	cache_read_tokens: w?.cache_read ?? 0,
-	cache_creation_tokens: 0
-});
 
 export type MetricKey = 'live' | 'needs_input' | 'machines' | 'sessions';
 
@@ -34,19 +20,21 @@ export function machinesOnline(rows: readonly MachineResourcesRow[]): { online: 
 	return { online: rows.filter((m) => m.liveness === 'online').length, total: rows.length };
 }
 
-/** The four headline tiles of the Usage page, in display order. */
+/** The headline tiles, in display order; `machines` is absent on a server
+ *  that starts none. */
 export function buildMetricTiles(
 	stats: SessionStats | undefined,
-	machines: readonly MachineResourcesRow[]
+	machines: readonly MachineResourcesRow[] | null
 ): MetricTileData[] {
 	const needs = stats?.needs_input ?? 0;
-	const { online, total } = machinesOnline(machines);
-	return [
+	const { online, total } = machinesOnline(machines ?? []);
+	const tiles: MetricTileData[] = [
 		{ key: 'live', value: stats?.live ?? 0, href: '/sessions' },
 		{ key: 'needs_input', value: needs, warn: needs > 0, href: '/sessions' },
 		{ key: 'machines', value: online, suffix: `/${total}`, href: settingsHref('accounts', 'machines') },
 		{ key: 'sessions', value: stats?.total ?? 0, sub: stats?.archived ?? 0, href: '/sessions' }
 	];
+	return tiles.filter((t) => t.key !== 'machines' || machines !== null);
 }
 
 /** Where "Open" goes: straight to the one waiting session, else the list. */

@@ -3,7 +3,7 @@ import { describe, it, expect } from 'vitest';
 import type { MachineResourcesRow } from '@bindings/MachineResourcesRow';
 import type { MachineLiveness } from '@bindings/MachineLiveness';
 import type { SessionStats } from '@bindings/SessionStats';
-import { asUsage, buildMetricTiles, machinesOnline, needsInputHref } from './home.logic';
+import { buildMetricTiles, machinesOnline, needsInputHref } from './sessions.ts';
 
 const machine = (id: string, liveness: MachineLiveness): MachineResourcesRow => ({
 	machine_id: id,
@@ -18,17 +18,6 @@ const machine = (id: string, liveness: MachineLiveness): MachineResourcesRow => 
 });
 
 const stats: SessionStats = { total: 12193, live: 8, needs_input: 1, archived: 12076, today: 3, yesterday: 4, week: 12, month: 30 };
-
-describe('asUsage', () => {
-	it('maps a window to the session-card readout, zeroed when absent', () => {
-		expect(asUsage({ input: 3, output: 2, cache_read: 1 })).toMatchObject({
-			tokens_in: 3,
-			tokens_out: 2,
-			cache_read_tokens: 1
-		});
-		expect(asUsage(undefined).tokens_in).toBe(0);
-	});
-});
 
 describe('machinesOnline', () => {
 	it('counts the caller-visible machines and their liveness', () => {
@@ -46,6 +35,10 @@ describe('machinesOnline', () => {
 });
 
 describe('buildMetricTiles', () => {
+	it('has no machine tile on a server that starts no machines', () => {
+		expect(buildMetricTiles(stats, null).map((t) => t.key)).toEqual(['live', 'needs_input', 'sessions']);
+	});
+
 	it('builds the four headline tiles', () => {
 		const tiles = buildMetricTiles(stats, [machine('a', 'online'), machine('b', 'offline')]);
 		expect(tiles.map((t) => t.key)).toEqual(['live', 'needs_input', 'machines', 'sessions']);

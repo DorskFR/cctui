@@ -5,7 +5,14 @@
 	import { Text } from '@dorsk/tsumikit';
 	import { buildWindowRows, type WindowKey } from './WindowsTable.logic';
 
-	let { windows }: { windows: TokenUsageWindows | undefined } = $props();
+	let {
+		windows,
+		flush = false
+	}: {
+		windows: TokenUsageWindows | undefined;
+		/** No padding of its own, where the surroundings have some. */
+		flush?: boolean;
+	} = $props();
 
 	const rows = $derived(buildWindowRows(windows));
 	const labels: Record<WindowKey, () => string> = {
@@ -18,7 +25,7 @@
 	const TH = 'font-size:10.5px;letter-spacing:.06em';
 </script>
 
-<div class="table">
+<div class="table" class:flush>
 	<div class="row">
 		<div class="cell">
 			<Text size="xs" tone="faint" uppercase style={TH}>{m.home_windows_col_window()}</Text>
@@ -85,6 +92,9 @@
 		.bar {
 			display: none;
 		}
+	}
+	.table.flush .row {
+		padding-inline: 0;
 	}
 	.track {
 		height: 0.375rem;
