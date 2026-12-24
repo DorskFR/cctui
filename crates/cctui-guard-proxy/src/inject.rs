@@ -1479,9 +1479,9 @@ pub fn request_path(head: &[u8]) -> Option<String> {
 /// True when every `Host` header (at most one) names `host`.
 fn host_is_only(head: &[u8], host: &str) -> bool {
     let mut values = head.split(|&b| b == b'\n').skip(1).filter_map(|line| {
-        let line = trim_ascii(line);
+        let line = line.trim_ascii();
         let colon = line.iter().position(|&b| b == b':')?;
-        line[..colon].eq_ignore_ascii_case(b"host").then(|| trim_ascii(&line[colon + 1..]))
+        line[..colon].eq_ignore_ascii_case(b"host").then(|| line[colon + 1..].trim_ascii())
     });
     let first = values.next();
     values.next().is_none()
@@ -1494,32 +1494,14 @@ fn host_is_only(head: &[u8], host: &str) -> bool {
 /// Case-insensitive header value lookup within a message head.
 pub fn header_value<'a>(head: &'a [u8], name: &str) -> Option<&'a [u8]> {
     for line in head.split(|&b| b == b'\n').skip(1) {
-        let line = trim_ascii(line);
+        let line = line.trim_ascii();
         if let Some(colon) = line.iter().position(|&b| b == b':')
             && line[..colon].eq_ignore_ascii_case(name.as_bytes())
         {
-            return Some(trim_ascii(&line[colon + 1..]));
+            return Some(line[colon + 1..].trim_ascii());
         }
     }
     None
-}
-
-const fn trim_ascii(mut b: &[u8]) -> &[u8] {
-    while let [first, rest @ ..] = b {
-        if first.is_ascii_whitespace() {
-            b = rest;
-        } else {
-            break;
-        }
-    }
-    while let [rest @ .., last] = b {
-        if last.is_ascii_whitespace() {
-            b = rest;
-        } else {
-            break;
-        }
-    }
-    b
 }
 
 fn contains_token(haystack: &[u8], needle: &[u8]) -> bool {
