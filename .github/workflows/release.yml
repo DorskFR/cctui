@@ -491,6 +491,10 @@ jobs:
       # Every release, carried or rebuilt: ci.yml's crdgen drift test passed on this commit.
       - name: Attach the WorkerProfile CRD
         run: cp deploy/workerprofile-crd.yaml dist/workerprofile-crd.yaml
+      - name: Attach the installer, bound to this tag
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
+        run: sed "s/@TAG@/$TAG/" packaging/install.sh > dist/install.sh
       - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: ${{ needs.meta.outputs.tag }}
@@ -504,6 +508,7 @@ jobs:
             dist/SHA256SUMS*
             dist/release-scope.json
             dist/workerprofile-crd.yaml
+            dist/install.sh
 
   # Every image is pushed by digest only, so nothing is tagged before ci-green;
   # `images-push` then just tags those digests (or the previous release's image

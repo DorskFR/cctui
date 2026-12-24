@@ -94,6 +94,11 @@ pub struct Controls {
     pub picker: Option<ModelPicker>,
     /// A fork whose new session has not reached the list yet.
     pub pending_jump: Option<String>,
+    /// The resume whose worker has not reported yet.
+    resuming: Option<uuid::Uuid>,
+    /// The newest command result nobody waited for: a daemon that refuses at
+    /// once can beat the answer that names the command.
+    early: Option<(uuid::Uuid, Option<String>)>,
 }
 
 impl Controls {
@@ -121,7 +126,13 @@ pub enum ControlsAction {
     Fork,
     Forked(Option<String>),
     Resume,
-    Resumed(Option<String>),
+    /// The request was answered: the command to wait for, or why it was not sent.
+    Resumed(Result<Option<uuid::Uuid>, String>),
+    /// A daemon reported on a command; `error` when it failed.
+    CommandDone {
+        command_id: uuid::Uuid,
+        error: Option<String>,
+    },
     OpenModelPicker,
     ClosePicker,
     PickerMove(i32),
@@ -144,13 +155,19 @@ pub fn reduce_controls(app: &mut App, action: ControlsAction) -> Vec<Effect> {
         ControlsAction::Fork => confirm(app, Confirm::Fork),
         ControlsAction::Forked(session_id) => forked(app, session_id),
         ControlsAction::Resume => resume(app),
-        ControlsAction::Resumed(error) => {
-            match error {
-                Some(error) => app.toast(Level::Error, format!("resume failed: {error}")),
-                None => app.toast(Level::Info, "resuming…"),
-            }
+        ControlsAction::Resumed(Err(error)) => {
+            app.toast(Level::Error, format!("resume failed: {error}"));
             Vec::new()
         }
+        ControlsAction::Resumed(Ok(command)) => {
+            app.toast(Level::Info, "resuming…");
+            app.controls.resuming = command;
+            match app.controls.early.take() {
+                Some((id, error)) if Some(id) == command => command_done(app, id, error),
+                _ => Vec::new(),
+            }
+        }
+        ControlsAction::CommandDone { command_id, error } => command_done(app, command_id, error),
         ControlsAction::OpenModelPicker => open_picker(app),
         ControlsAction::ClosePicker => close_picker(app),
         ControlsAction::PickerMove(delta) => {
@@ -237,6 +254,19 @@ fn forked(app: &mut App, session_id: Option<String>) -> Vec<Effect> {
         return vec![Effect::RefreshSessions];
     };
     app.controls.pending_jump = Some(session_id);
+    vec![Effect::RefreshSessions]
+}
+
+fn command_done(app: &mut App, command_id: uuid::Uuid, error: Option<String>) -> Vec<Effect> {
+    if app.controls.resuming != Some(command_id) {
+        app.controls.early = Some((command_id, error));
+        return Vec::new();
+    }
+    app.controls.resuming = None;
+    match error {
+        Some(error) => app.toast(Level::Error, format!("resume failed: {error}")),
+        None => app.toast(Level::Info, "resumed"),
+    }
     vec![Effect::RefreshSessions]
 }
 
@@ -789,9 +819,30 @@ mod tests {
     #[test]
     fn a_failed_resume_says_why() {
         let mut app = app();
-        controls(&mut app, ControlsAction::Resumed(Some("machine offline".to_owned())));
+        controls(&mut app, ControlsAction::Resumed(Err("machine offline".to_owned())));
         assert!(app.toasts.latest().expect("a toast").text.contains("machine offline"));
-        controls(&mut app, ControlsAction::Resumed(None));
+        controls(&mut app, ControlsAction::Resumed(Ok(None)));
         assert_eq!(app.toasts.latest().expect("a toast").text, "resuming…");
+    }
+
+    #[test]
+    fn a_resume_is_over_when_the_machine_says_so() {
+        let mut app = app();
+        let latest = |app: &App| app.toasts.latest().expect("a toast").text.clone();
+        let done = |command_id, error: Option<&str>| ControlsAction::CommandDone {
+            command_id,
+            error: error.map(str::to_owned),
+        };
+        let (first, second) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+
+        controls(&mut app, ControlsAction::Resumed(Ok(Some(first))));
+        controls(&mut app, done(uuid::Uuid::new_v4(), Some("another command")));
+        assert_eq!(latest(&app), "resuming…");
+        controls(&mut app, done(first, Some("no such thread")));
+        assert_eq!(latest(&app), "resume failed: no such thread");
+
+        controls(&mut app, done(second, Some("refused at once")));
+        controls(&mut app, ControlsAction::Resumed(Ok(Some(second))));
+        assert_eq!(latest(&app), "resume failed: refused at once");
     }
 }

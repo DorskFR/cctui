@@ -267,16 +267,7 @@ impl ServerClient {
             session_id,
         );
         let resp = self.http.post(&url).bearer_auth(machine_key).json(req).send().await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
-            let reason = serde_json::from_str::<serde_json::Value>(&text)
-                .ok()
-                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned))
-                .unwrap_or(text);
-            anyhow::bail!("CctuiAgent refused: {reason}");
-        }
-        Ok(resp.json().await?)
+        Ok(Self::agent_answer(resp).await?.json().await?)
     }
 
     /// `GET /api/v1/daemon/sessions/{id}/peers` — the `CctuiPeers` roster.
@@ -369,16 +360,26 @@ impl ServerClient {
             session_id,
         );
         let resp = self.http.post(&url).bearer_auth(machine_key).json(req).send().await?;
+        Self::agent_answer(resp).await.map(drop)
+    }
+
+    /// `resp` when it is a success, else why not: a refusal, or
+    /// [`crate::callrepeat::AnswerLost`] when the server itself said nothing final.
+    async fn agent_answer(resp: reqwest::Response) -> anyhow::Result<reqwest::Response> {
         let status = resp.status();
-        if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
-            let reason = serde_json::from_str::<serde_json::Value>(&text)
-                .ok()
-                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned))
-                .unwrap_or(text);
-            anyhow::bail!("CctuiAgent refused: {reason}");
+        if status.is_success() {
+            return Ok(resp);
         }
-        Ok(())
+        let text = resp.text().await.unwrap_or_default();
+        let lost = crate::callrepeat::is_lost(status, &text);
+        let reason = serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned))
+            .unwrap_or(text);
+        if lost {
+            return Err(crate::callrepeat::AnswerLost(format!("{status}: {reason}")).into());
+        }
+        anyhow::bail!("CctuiAgent refused: {reason}");
     }
 
     pub async fn archive_child(

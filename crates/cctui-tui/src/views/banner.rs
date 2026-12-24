@@ -10,6 +10,7 @@ use ratatui::widgets::Paragraph;
 
 use crate::app::App;
 use crate::app::attention::{Activity, EndBadge, activity};
+use crate::config::keymap::ActionId;
 use crate::theme;
 
 const SPINNER: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
@@ -33,12 +34,13 @@ pub fn line(app: &App, session: &SessionListItem) -> Line<'static> {
             Span::styled(what.hint().to_owned(), theme::cost()),
         ]);
     }
-    Line::from(spans(&activity(app, session), app.clock_ms))
+    let can_resume = app.features.allows(crate::features::of_key(ActionId::Resume));
+    Line::from(spans(&activity(app, session), app.clock_ms, can_resume))
 }
 
-fn spans(state: &Activity, clock_ms: i64) -> Vec<Span<'static>> {
+fn spans(state: &Activity, clock_ms: i64, can_resume: bool) -> Vec<Span<'static>> {
     match state {
-        Activity::Ended(badge) => ended(badge),
+        Activity::Ended(badge) => ended(badge, can_resume),
         Activity::NeedsInput => vec![
             Span::styled(" ◆ ", theme::cost()),
             Span::styled("waiting for input", theme::cost()),
@@ -54,7 +56,7 @@ fn spans(state: &Activity, clock_ms: i64) -> Vec<Span<'static>> {
     }
 }
 
-fn ended(badge: &EndBadge) -> Vec<Span<'static>> {
+fn ended(badge: &EndBadge, can_resume: bool) -> Vec<Span<'static>> {
     let style = if badge.muted { theme::dim() } else { tone_style(badge.tone) };
     let mut spans =
         vec![Span::styled(" ■ ", style), Span::styled(format!("ended · {}", badge.label), style)];
@@ -62,8 +64,10 @@ fn ended(badge: &EndBadge) -> Vec<Span<'static>> {
         spans.push(Span::styled(format!(" — {detail}"), theme::dim()));
     }
     // The action the ended state was always meant to offer.
-    spans.push(Span::styled("  r ", theme::hotkey()));
-    spans.push(Span::styled("resume", theme::hotkey_desc()));
+    if can_resume {
+        spans.push(Span::styled("  r ", theme::hotkey()));
+        spans.push(Span::styled("resume", theme::hotkey_desc()));
+    }
     spans
 }
 

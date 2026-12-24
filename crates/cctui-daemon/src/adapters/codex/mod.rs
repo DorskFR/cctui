@@ -399,8 +399,21 @@ impl SessionDriver for CommandPump {
         local_id: String,
         _working_dir: Option<String>,
         _env: std::collections::BTreeMap<String, String>,
+        command_id: Option<uuid::Uuid>,
     ) -> CommandOutcome {
-        self.unarchive(local_id);
+        let pump = self.clone();
+        tokio::spawn(
+            async move {
+                let error = pump.reopen(&local_id).await.err().map(|err| err.to_string());
+                if let Some(error) = &error {
+                    tracing::warn!(%local_id, %error, "codex: resume failed");
+                }
+                let Some(command_id) = command_id else { return };
+                let result = AdapterEvent::CommandResult { command_id, ok: error.is_none(), error };
+                crate::adapters::emit(&pump.events, result).await;
+            }
+            .in_current_span(),
+        );
         Ok(Handled::Deferred)
     }
 
@@ -747,25 +760,29 @@ impl CommandPump {
         });
     }
 
-    /// Reopen the thread natively: un-archive it so it reappears in codex's
-    /// own views. Idempotent — unarchiving a non-archived / missing thread
-    /// succeeds. cctui-side revival stays lazy: the next message resumes the
-    /// hibernated app-server via the registry.
-    fn unarchive(&self, local_id: String) {
-        let cfg = self.app_cfg.clone();
-        let shared_for_op = self.shared.clone();
-        tokio::spawn(async move {
-            if let Err(err) = app_server::run_thread_lifecycle(
-                &cfg,
-                Some(&shared_for_op),
-                &local_id,
-                app_server::LifecycleOp::Unarchive,
-            )
-            .await
-            {
-                tracing::warn!(%local_id, %err, "codex: native thread/unarchive failed");
-            }
-        });
+    /// Un-archive the thread so it reappears in codex's own views. The next
+    /// message revives it from its record, so a thread codex cannot name any
+    /// more is an error here; one that was never archived is not.
+    async fn reopen(&self, local_id: &str) -> anyhow::Result<()> {
+        let unarchived = app_server::run_thread_lifecycle(
+            &self.app_cfg,
+            Some(&self.shared),
+            local_id,
+            app_server::LifecycleOp::Unarchive,
+        )
+        .await;
+        if self.registry.lock().await.contains_key(local_id) {
+            return Ok(());
+        }
+        let Some(record) =
+            thread_list::recover_record(&self.app_cfg, Some(&self.shared), local_id).await
+        else {
+            unarchived?;
+            anyhow::bail!("codex no longer has this thread");
+        };
+        self.registry.lock().await.entry(local_id.to_owned()).or_insert(record);
+        persist::save(&self.registry).await;
+        Ok(())
     }
 }
 

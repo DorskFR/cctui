@@ -297,6 +297,11 @@ pub struct HarnessReport {
     /// or before the first probe has run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<MachineHealth>,
+    /// macOS: the service was installed before the launcher existed. Only
+    /// `cctui-daemon service install`, run by hand, repairs that.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    pub launcher_missing: bool,
 }
 
 impl HarnessReport {

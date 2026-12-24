@@ -9,7 +9,7 @@ const SHOTS = process.env.SETTINGS_SHOTS_DIR;
 /** Only `/me` is typed: every other admin read gets the generic `[]`, which each
  *  Instance panel must turn into an empty state rather than a crash. */
 const ADMIN: Record<string, unknown> = {
-	'/me': { id: 'u1', user_id: 'u1', name: 'dorsk', user_name: 'dorsk', role: 'admin' }
+	'/me': { id: 'u1', user_id: 'u1', name: 'dorsk', user_name: 'dorsk', role: 'admin', scopes: ['read', 'enroll'] }
 };
 
 const PAGES = ['appearance', 'layout', 'accounts', 'sessions', 'privacy', 'notifications', 'plugins', 'about'];

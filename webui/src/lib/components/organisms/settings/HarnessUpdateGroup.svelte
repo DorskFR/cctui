@@ -178,6 +178,11 @@
 									</Badge>
 									<Text size="xs" tone="faint" variant="code">{denied.detail}</Text>
 								{/if}
+								{#if row.report.launcher_missing}
+									<Badge tone="warn" size="sm" border>
+										{m.settings_machine_launcher_missing({ name: row.name })}
+									</Badge>
+								{/if}
 								{#each versionSkew(row.report.versions) as skew (skew.harness)}
 									<Badge tone="warn" size="sm" border>
 										{m.settings_harness_skew({

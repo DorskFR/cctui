@@ -34,7 +34,7 @@ pub(super) fn register(r: Routes) -> Routes {
         Authn::Bearer,
         Authenticated,
     )
-    .add(
+    .add_step_up(
         &[Method::POST],
         "/enroll",
         "Enroll this machine and mint its machine key.",

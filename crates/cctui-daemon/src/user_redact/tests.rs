@@ -15,7 +15,11 @@ fn disabled() -> CompiledPatterns {
 }
 
 fn send(local_id: &str, text: &str) {
-    note_command(&AdapterCommand::SendMessage { local_id: local_id.to_owned(), text: text.into() });
+    note_command(&AdapterCommand::SendMessage {
+        local_id: local_id.to_owned(),
+        text: text.into(),
+        message_id: None,
+    });
 }
 
 fn message(local_id: &str, payload: Value) -> AdapterEvent {

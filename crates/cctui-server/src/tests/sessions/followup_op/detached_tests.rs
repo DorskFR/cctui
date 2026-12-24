@@ -68,7 +68,11 @@ async fn a_child_detached_while_it_runs_goes_on_as_the_users_own() {
 
     let late = child_exec::deliver_completion(&f.state, f.user, &child, "done").await.unwrap_err();
     assert_eq!(late.status(), StatusCode::CONFLICT);
-    let prompt = MessageChildRequest { session_id: child.clone(), prompt: "go on".into() };
+    let prompt = MessageChildRequest {
+        session_id: child.clone(),
+        prompt: "go on".into(),
+        ..Default::default()
+    };
     let refused =
         child_exec::message_child(&f.state, f.user, &f.source, &prompt).await.unwrap_err();
     assert!(refused.message().contains("CctuiSend"), "{}", refused.message());
@@ -172,5 +176,113 @@ async fn a_followup_takes_only_the_link_of_a_detached_session() {
     assert!(left.archived && left.children.is_none(), "{left:?}");
     assert_eq!(status(&f.pool, &own).await, "active");
     assert_eq!(parent_of(&f.pool, &own).await.as_deref(), Some(next.as_str()));
+    cleanup(&f).await;
+}
+
+#[tokio::test]
+async fn a_repeated_call_is_answered_with_the_child_it_started() {
+    let Some(f) = fixture("spawn_repeated").await else { return };
+    let cap = SpawnCapability { max_children: Some(1), ..SpawnCapability::machine_default() };
+    cctui_server_kernel::store::spawn_capabilities::upsert(&f.pool, &f.source, &cap).await.unwrap();
+    let mut frames = daemon(&f);
+    let req = |call| SpawnChildRequest {
+        adapter: "codex".into(),
+        prompt: "count the files".into(),
+        model: Some("gpt-5.6".into()),
+        budget_usd: Some(2.0),
+        call_id: Some(call),
+        ..SpawnChildRequest::default()
+    };
+    let call = Uuid::new_v4();
+    let first = child_exec::spawn_child(&f.state, f.user, &f.source, &req(call)).await.unwrap();
+    let again = child_exec::spawn_child(&f.state, f.user, &f.source, &req(call)).await.unwrap();
+    assert_eq!(again.session_id, first.session_id);
+    assert_eq!(again.budget_usd, Some(2.0));
+    let Ok(DaemonFrameDown::Command { command, .. }) = frames.try_recv() else {
+        panic!("expected a command")
+    };
+    assert!(matches!(*command, AdapterCommand::Spawn { .. }));
+    assert!(frames.try_recv().is_err(), "one launch for one call");
+    let other = child_exec::spawn_child(&f.state, f.user, &f.source, &req(Uuid::new_v4())).await;
+    assert_eq!(other.unwrap_err().status(), StatusCode::FORBIDDEN, "a new call is a new child");
+
+    let set = async |state: &str| {
+        sqlx::query("UPDATE machine_launches SET state = $2, detail = 'why' WHERE session_id = $1")
+            .bind(&first.session_id)
+            .bind(state)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        child_exec::spawn_child(&f.state, f.user, &f.source, &req(call)).await.unwrap_err()
+    };
+    assert_eq!(set("prepared").await.status(), StatusCode::TOO_EARLY);
+    assert_eq!(set("refused").await.message(), "why");
+    assert!(frames.try_recv().is_err());
+    cleanup(&f).await;
+}
+
+#[tokio::test]
+async fn a_call_whose_server_died_before_the_launch_starts_its_child_on_the_repeat() {
+    let Some(f) = fixture("spawn_reserved").await else { return };
+    let cap = SpawnCapability { max_children: Some(1), ..SpawnCapability::machine_default() };
+    cctui_server_kernel::store::spawn_capabilities::upsert(&f.pool, &f.source, &cap).await.unwrap();
+    let mut frames = daemon(&f);
+    let call = Uuid::new_v4();
+    let child = SpawnChildRequest::child_of(&f.source, call).to_string();
+    let req = SpawnChildRequest {
+        adapter: "codex".into(),
+        prompt: "count the files".into(),
+        model: Some("gpt-5.6".into()),
+        call_id: Some(call),
+        ..SpawnChildRequest::default()
+    };
+    cctui_server_kernel::store::spawn_capabilities::upsert(&f.pool, &child, &cap).await.unwrap();
+    sqlx::query(
+        "INSERT INTO spawn_tree_grants (root_id, parent_id, child_id, budget_usd) \
+         VALUES ($1, $1, $2, 0)",
+    )
+    .bind(&f.source)
+    .bind(&child)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let running = child_exec::spawn_child(&f.state, f.user, &f.source, &req).await.unwrap_err();
+    assert_eq!(running.status(), StatusCode::TOO_EARLY, "its first request may still be at work");
+
+    sqlx::query(
+        "UPDATE spawn_tree_grants SET created_at = now() - interval '1 minute' WHERE child_id = $1",
+    )
+    .bind(&child)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let started = child_exec::spawn_child(&f.state, f.user, &f.source, &req).await.unwrap();
+    assert_eq!(started.session_id, child);
+    assert!(matches!(frames.try_recv(), Ok(DaemonFrameDown::Command { .. })));
+    cleanup(&f).await;
+}
+
+#[tokio::test]
+async fn a_prompt_to_an_archived_child_is_answered_at_once() {
+    let Some(f) = fixture("prompt_archived_child").await else { return };
+    let child = child_of(&f, &f.source, "idle", serde_json::json!({"relation": "subagent"})).await;
+    sqlx::query("UPDATE sessions SET status = 'archived' WHERE id = $1")
+        .bind(&child)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let mut frames = daemon(&f);
+    let prompt = MessageChildRequest {
+        session_id: child.clone(),
+        prompt: "go on".into(),
+        ..Default::default()
+    };
+    let refused =
+        child_exec::message_child(&f.state, f.user, &f.source, &prompt).await.unwrap_err();
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    for way_on in ["archived", "new child", "CctuiHistory", "follow-up"] {
+        assert!(refused.message().contains(way_on), "{}", refused.message());
+    }
+    assert!(frames.try_recv().is_err(), "nothing goes to the daemon to be lost there");
     cleanup(&f).await;
 }

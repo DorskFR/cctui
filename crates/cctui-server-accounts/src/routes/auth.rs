@@ -108,9 +108,7 @@ pub async fn login<S: KernelContext>(
         return StatusCode::FORBIDDEN.into_response();
     }
     let ctx = principal.ctx;
-    if let Err(e) =
-        crate::routes::passkeys::record_sign_in(state.pool(), ctx.key_id, chrono::Utc::now()).await
-    {
+    if let Err(e) = cctui_server_kernel::step_up::entered(state.pool(), ctx.key_id).await {
         tracing::warn!(key_id = %ctx.key_id, "could not record the sign-in: {e}");
     }
     let cookie = auth::set_auth_cookie(&req.token, auth::request_is_https(&headers));
