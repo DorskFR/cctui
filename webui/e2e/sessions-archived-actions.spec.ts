@@ -35,11 +35,17 @@ for (const width of [390, 1440]) {
 		if (SHOTS) await composer.screenshot({ path: `${SHOTS}/archived-composer-${width}.png` });
 		await expect(buttons).toHaveText(['New from same script', 'Fork', 'Resume', 'Follow-up']);
 		await expect(composer.locator('.btn-primary')).toHaveText(['Follow-up']);
-		const outer = (await composer.boundingBox())!;
-		for (const b of await buttons.all()) {
-			const r = (await b.boundingBox())!;
-			expect(r.x).toBeGreaterThanOrEqual(outer.x);
-			expect(r.x + r.width).toBeLessThanOrEqual(outer.x + outer.width);
+		// All in one frame: the drawer may still be sliding in.
+		const [outer, ...inner] = await composer.evaluate((el) =>
+			[el, ...el.querySelectorAll('button')].map((x) => {
+				const { left, right } = x.getBoundingClientRect();
+				return { left, right };
+			})
+		);
+		expect(inner).toHaveLength(4);
+		for (const b of inner) {
+			expect(b.left).toBeGreaterThanOrEqual(outer.left);
+			expect(b.right).toBeLessThanOrEqual(outer.right);
 		}
 
 		await composer.getByRole('button', { name: 'Follow-up' }).click();

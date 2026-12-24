@@ -879,7 +879,7 @@
 	"feedback_page": "Page",
 	"feedback_pick": "Désigner un élément",
 	"feedback_pick_hint": "Cliquez sur ce dont vous parlez. Échap pour annuler.",
-	"feedback_queued": "La connexion a échoué. Votre retour est enregistré et sera envoyé automatiquement.",
+	"feedback_queued": "Votre retour n’a pas encore pu être envoyé. Il est enregistré et sera envoyé automatiquement.",
 	"feedback_queued_title": "Enregistré pour plus tard",
 	"feedback_rejected": "Cette application ne peut pas envoyer de retour pour le moment.",
 	"feedback_remove": "Retirer",

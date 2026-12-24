@@ -14,9 +14,22 @@ const ADMIN: Record<string, unknown> = {
 
 const PAGES = ['appearance', 'layout', 'accounts', 'sessions', 'privacy', 'notifications', 'plugins', 'about'];
 
-async function measure(page: Page, slug: string) {
+async function open(page: Page, slug: string) {
 	await page.setViewportSize(PHONE);
 	await page.goto(`/settings/${slug}`);
+}
+
+/** A navigation inside the app, as a link does it: no page load. */
+const visit = (page: Page, slug: string) =>
+	page.evaluate((to) => {
+		const a = document.createElement('a');
+		a.href = to;
+		document.body.append(a);
+		a.click();
+		a.remove();
+	}, `/settings/${slug}`);
+
+async function measure(page: Page, slug: string) {
 	const body = page.locator(`[data-settings-page="${slug}"]`);
 	await expect(body).toBeVisible();
 	await expect(body.locator('[data-setting-section]').first()).toBeVisible();
@@ -34,26 +47,26 @@ async function measure(page: Page, slug: string) {
 test.describe('phone: every settings page fits in three screens', () => {
 	test.beforeEach(({ page }) => stubDrawer(page));
 
-	for (const slug of PAGES) {
-		test(`Settings › ${slug}`, ({ page }) => measure(page, slug));
-	}
+	test('every page', async ({ page }) => {
+		await open(page, PAGES[0]);
+		for (const slug of PAGES)
+			await test.step(`Settings › ${slug}`, async () => {
+				await visit(page, slug);
+				await measure(page, slug);
+			});
+	});
 
-	for (const slug of ['users', 'dispatchers']) {
-		test(`Settings › ${slug}, for an admin`, async ({ page }) => {
-			await page.route(
-				(url) => url.pathname.replace('/api/v1', '') in ADMIN,
-				(route) => route.fulfill({ json: ADMIN[new URL(route.request().url()).pathname.replace('/api/v1', '')] })
-			);
-			await measure(page, slug);
-		});
-	}
-
-	test('Settings › instance, for an admin', async ({ page }) => {
+	test('every page only an admin has', async ({ page }) => {
 		await page.route(
 			(url) => url.pathname.replace('/api/v1', '') in ADMIN,
 			(route) => route.fulfill({ json: ADMIN[new URL(route.request().url()).pathname.replace('/api/v1', '')] })
 		);
-		await measure(page, 'instance');
+		await open(page, 'users');
+		for (const slug of ['users', 'dispatchers', 'instance'])
+			await test.step(`Settings › ${slug}`, async () => {
+				await visit(page, slug);
+				await measure(page, slug);
+			});
 		await expect(page.getByText('No storage figures from the server yet.', { exact: true })).toHaveCount(1);
 		await expect(page.getByText('The server sent nothing to show here.', { exact: true })).toHaveCount(4);
 	});

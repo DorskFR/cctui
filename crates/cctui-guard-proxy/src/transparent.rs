@@ -31,14 +31,20 @@ fn original_dst(stream: &TcpStream) -> anyhow::Result<SocketAddrV4> {
     Ok(SocketAddrV4::new(ip, port))
 }
 
-/// Listens for `REDIRECT`ed connections and enforces policy on each.
-pub struct TransparentListener {
-    listener: TcpListener,
+/// What every connection of the listener needs.
+#[derive(Clone)]
+struct Shared {
     policy: Arc<PolicyManager>,
     injection: Option<Arc<Injector>>,
     private: Arc<PrivateAllow>,
     server: Option<Arc<ServerInjector>>,
     gate: Arc<GatePolicy>,
+}
+
+/// Listens for `REDIRECT`ed connections and enforces policy on each.
+pub struct TransparentListener {
+    listener: TcpListener,
+    shared: Shared,
 }
 
 impl TransparentListener {
@@ -49,25 +55,25 @@ impl TransparentListener {
         private: Arc<PrivateAllow>,
     ) -> anyhow::Result<Self> {
         let listener = TcpListener::bind(addr).await?;
-        Ok(Self {
-            listener,
+        let shared = Shared {
             policy,
             injection,
             private,
             server: None,
             gate: Arc::new(GatePolicy::default()),
-        })
+        };
+        Ok(Self { listener, shared })
     }
 
     #[must_use]
     pub fn with_server(mut self, server: Option<Arc<ServerInjector>>) -> Self {
-        self.server = server;
+        self.shared.server = server;
         self
     }
 
     #[must_use]
     pub fn with_gate(mut self, gate: Arc<GatePolicy>) -> Self {
-        self.gate = gate;
+        self.shared.gate = gate;
         self
     }
 
@@ -81,15 +87,9 @@ impl TransparentListener {
         shutdown: impl std::future::Future<Output = ()>,
         drain: Duration,
     ) -> anyhow::Result<()> {
-        let Self { listener, policy, injection, private, server, gate } = self;
+        let Self { listener, shared } = self;
         crate::shutdown::serve_until(listener, shutdown, drain, move |stream| {
-            let shared = Shared {
-                policy: policy.clone(),
-                injection: injection.clone(),
-                private: private.clone(),
-                server: server.clone(),
-                gate: gate.clone(),
-            };
+            let shared = shared.clone();
             async move {
                 if let Err(e) = handle_connection(stream, shared).await {
                     tracing::debug!("transparent connection ended: {e}");
@@ -121,14 +121,6 @@ async fn peek_name(conn: &mut TcpStream) -> anyhow::Result<Peeked> {
     let sni = extract_sni(&buf);
     let http_host = if sni.is_none() { extract_http_host(&buf) } else { None };
     Ok(Peeked { buf, sni, http_host })
-}
-
-struct Shared {
-    policy: Arc<PolicyManager>,
-    injection: Option<Arc<Injector>>,
-    private: Arc<PrivateAllow>,
-    server: Option<Arc<ServerInjector>>,
-    gate: Arc<GatePolicy>,
 }
 
 // Linear name-recovery → fail-closed policy check → dial → splice flow; the

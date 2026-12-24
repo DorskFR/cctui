@@ -1,7 +1,7 @@
 {
   "name": "cctui-webui",
   "private": true,
-  "version": "0.36.0-beta.53",
+  "version": "0.36.0-beta.55",
   "type": "module",
   "packageManager": "npm@10.9.8",
   "scripts": {
@@ -51,7 +51,7 @@
     "vitest": "^5.1.2"
   },
   "dependencies": {
-    "@dorsk/hmm": "^0.13.0",
+    "@dorsk/hmm": "^0.16.0",
     "@dorsk/journey": "^0.14.1",
     "@dorsk/kagi": "github:DorskFR/kagi#v0.4.0",
     "@dorsk/tsumikit": "^0.125.1",
