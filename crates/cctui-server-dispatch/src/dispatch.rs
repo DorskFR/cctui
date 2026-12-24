@@ -1036,7 +1036,15 @@ async fn mint_gateway_env(
             .await
         {
             Ok(Some(gateway_env)) => {
-                merge_server_env(forwarded_payload, gateway_env);
+                let dropped = merge_server_env(forwarded_payload, gateway_env);
+                if !dropped.is_empty() {
+                    tracing::warn!(
+                        %session_id,
+                        provider_id = %row.id,
+                        dropped = %dropped.join(","),
+                        "account env names a worker reserves left out of the dispatch"
+                    );
+                }
             }
             Ok(None) => {
                 tracing::error!(
@@ -1056,12 +1064,17 @@ async fn mint_gateway_env(
 
 /// Merge server-minted env into `payload.env` and name its keys in
 /// `server_env_keys` so dispatchers exempt them from the reserved-name check.
+///
+/// An account's env may hold names meant for its machines that would steer a
+/// worker's root phases: those are left out, and returned.
 pub fn merge_server_env(
     payload: &mut serde_json::Value,
-    minted: std::collections::BTreeMap<String, String>,
-) {
-    use cctui_proto::worker_env::SERVER_ENV_KEYS_FIELD;
-    let Some(obj) = payload.as_object_mut() else { return };
+    mut minted: std::collections::BTreeMap<String, String>,
+) -> Vec<String> {
+    use cctui_proto::worker_env::{SERVER_ENV_KEYS_FIELD, is_operator_only};
+    let dropped: Vec<String> = minted.keys().filter(|k| is_operator_only(k)).cloned().collect();
+    minted.retain(|k, _| !is_operator_only(k));
+    let Some(obj) = payload.as_object_mut() else { return dropped };
     let keys: Vec<serde_json::Value> =
         minted.keys().map(|k| serde_json::Value::String(k.clone())).collect();
     if let Some(env_obj) = obj
@@ -1084,6 +1097,7 @@ pub fn merge_server_env(
             }
         }
     }
+    dropped
 }
 
 /// Account-scoped routing on the dispatch path: resolve which accounts the
