@@ -14,6 +14,7 @@ pub use cctui_proto::api::profiles::{
 };
 
 use cctui_proto::api::auto_followup::AutoFollowupOverride;
+use cctui_proto::api::profiles::AutoModeRules;
 
 use crate::auth::AuthContext;
 use crate::context::SessionsContext;
@@ -21,18 +22,23 @@ use crate::error::AppError;
 
 const COLS: &str = "id, user_id, name, harness, account_id, pool_id, no_account, model_alias, \
                     effort, permission_mode, service_tier, context_items, auto_followup, \
-                    sort_order, created_at, updated_at";
+                    auto_mode, sort_order, created_at, updated_at";
 
 #[derive(sqlx::FromRow)]
 struct ProfileRow {
     #[sqlx(flatten)]
     profile: SessionProfile,
     auto_followup: Option<sqlx::types::Json<AutoFollowupOverride>>,
+    auto_mode: Option<sqlx::types::Json<AutoModeRules>>,
 }
 
 impl From<ProfileRow> for SessionProfile {
     fn from(row: ProfileRow) -> Self {
-        Self { auto_followup: row.auto_followup.map(|j| j.0), ..row.profile }
+        Self {
+            auto_followup: row.auto_followup.map(|j| j.0),
+            auto_mode: row.auto_mode.map(|j| j.0),
+            ..row.profile
+        }
     }
 }
 
@@ -103,6 +109,11 @@ fn clean_spec(spec: ProfileSpec) -> Result<ProfileSpec, AppError> {
         ),
         context_items: spec.context_items,
         auto_followup: spec.auto_followup.filter(|o| !o.is_empty()),
+        auto_mode: spec
+            .auto_mode
+            .map(|r| crate::session_overrides::clean(r).map(Option::unwrap_or_default))
+            .transpose()
+            .map_err(|e| AppError::new(StatusCode::BAD_REQUEST, e))?,
     })
 }
 
@@ -184,8 +195,10 @@ pub async fn insert(
     let row: ProfileRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "INSERT INTO session_profiles \
             (user_id, name, harness, account_id, pool_id, no_account, model_alias, effort, \
-             permission_mode, service_tier, context_items, auto_followup, sort_order) \
+             permission_mode, service_tier, context_items, auto_followup, auto_mode, \
+             sort_order) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, \
+                 NULLIF($13::jsonb, '{}'::jsonb), \
                  (SELECT COALESCE(MAX(sort_order) + 1, 0) FROM session_profiles WHERE user_id = $1)) \
          RETURNING {COLS}"
     )))
@@ -201,6 +214,7 @@ pub async fn insert(
     .bind(spec.service_tier.as_deref())
     .bind(&spec.context_items)
     .bind(stored_override(spec))
+    .bind(crate::session_overrides::stored(spec.auto_mode.as_ref()))
     .fetch_one(pool)
     .await?;
     Ok(row.into())
@@ -226,6 +240,7 @@ pub async fn update(
             service_tier = CASE WHEN $4 THEN $12 ELSE service_tier END, \
             context_items = CASE WHEN $4 THEN $13 ELSE context_items END, \
             auto_followup = CASE WHEN $4 THEN $14 ELSE auto_followup END, \
+            auto_mode = NULLIF(COALESCE($15::jsonb, auto_mode), '{}'::jsonb), \
             updated_at = now() \
          WHERE id = $1 AND user_id = $2 RETURNING {COLS}"
     )))
@@ -243,6 +258,7 @@ pub async fn update(
     .bind(spec.and_then(|s| s.service_tier.as_deref()))
     .bind(spec.map(|s| s.context_items.clone()).unwrap_or_default())
     .bind(spec.and_then(stored_override))
+    .bind(crate::session_overrides::stored(spec.and_then(|s| s.auto_mode.as_ref())))
     .fetch_optional(pool)
     .await?;
     Ok(row.map(SessionProfile::from))
@@ -492,6 +508,20 @@ mod tests {
         let plain = ProfileSpec { auto_followup: None, ..kit };
         let cleared = update(&pool, owner, created.id, None, Some(&plain)).await.unwrap();
         assert_eq!(cleared.unwrap().auto_followup, None, "the kit replaces the override");
+
+        let rules = AutoModeRules {
+            allow: Some(vec!["$defaults".into(), "Push to acme".into()]),
+            ..AutoModeRules::default()
+        };
+        let with = |auto_mode| ProfileSpec { auto_mode, ..plain.clone() };
+        for (sent, kept) in [
+            (Some(rules.clone()), Some(rules.clone())),
+            (None, Some(rules)),
+            (Some(AutoModeRules::default()), None),
+        ] {
+            let saved = update(&pool, owner, created.id, None, Some(&with(sent))).await.unwrap();
+            assert_eq!(saved.unwrap().auto_mode, kept);
+        }
 
         sqlx::query("DELETE FROM users WHERE id = $1").bind(owner).execute(&pool).await.ok();
     }

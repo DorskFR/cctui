@@ -62,7 +62,7 @@ describe('matchesClientFilters', () => {
 describe('SERVER_FIELDS', () => {
 	it('mirrors the cctui-query registry field set', () => {
 		expect([...SERVER_FIELDS].sort()).toEqual(
-			['account', 'adapter', 'dir', 'effort', 'machine', 'model', 'pinned', 'status', 'tag', 'title'].sort()
+			['account', 'adapter', 'dir', 'effort', 'machine', 'model', 'pinned', 'schedule', 'status', 'tag', 'title'].sort()
 		);
 	});
 });

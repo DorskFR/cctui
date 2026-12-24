@@ -40,6 +40,13 @@ impl Fit {
         self.dropped.iter().map(attached_ref).collect()
     }
 
+    /// Only the rules marked for delivery, for a session that skips the others.
+    #[must_use]
+    pub fn marked(self) -> Self {
+        let only = |rules: Vec<ContextItem>| rules.into_iter().filter(|r| r.must_deliver).collect();
+        Self { kept: only(self.kept), dropped: only(self.dropped) }
+    }
+
     /// The entry that tells the session what it did not get. It rides as a
     /// rule, so a daemon of any version shows it.
     #[must_use]

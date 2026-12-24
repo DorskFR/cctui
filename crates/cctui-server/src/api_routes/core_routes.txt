@@ -107,6 +107,8 @@ GET /sessions/{id}/rebinds
 GET /sessions/{id}/result
 POST /sessions/{id}/seen
 POST /sessions/{id}/set-model
+GET /sessions/{id}/settings
+PUT /sessions/{id}/settings
 POST /sessions/{id}/switch-account
 GET /sessions/{id}/tool-guard
 PUT /sessions/{id}/tool-guard

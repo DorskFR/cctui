@@ -43,6 +43,8 @@ mod followup {
 mod followup_op {
     pub use cctui_server_sessions::followup_op::*;
 
+    mod child_answers_tests;
+    mod cold_hold_tests;
     mod detached_tests;
     mod queued_tests;
     mod tests;

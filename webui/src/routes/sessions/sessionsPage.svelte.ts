@@ -19,6 +19,7 @@ import {
   LIST_HIDDEN,
   LIST_LABELS,
   LIST_SECTION,
+  LIST_STARTED_BY,
   LIST_TILE_SECTION,
   type SpawnSlotPayload,
 } from "#lib/drafts.ts";
@@ -55,7 +56,10 @@ import {
   archivedDescendantsOf,
   mergeParentStubs,
   inEnabledSections,
+  matchesStartedBy,
   matchesUnreadFilter,
+  parseStartedBy,
+  type StartedBy,
   parseLabelFilter,
   colorHueOf,
   pickFreshSession,
@@ -197,6 +201,8 @@ export class SessionsPage {
 
   // `rawQuery` is the live input, debounced into `query`.
   rawQuery = $state("");
+  /** Whose sessions are shown; remembered per browser. */
+  startedBy = $state<StartedBy>("all");
   query = $state("");
 
   #pager: CreateInfiniteQueryResult<
@@ -220,6 +226,7 @@ export class SessionsPage {
           this.#pagerArchived,
           d.showHidden?.() ?? false,
           this.excludeDispatched,
+          this.startedBy,
         ),
         queryFn: ({ queryKey: [, , key], pageParam, signal }) => {
           const args = [
@@ -230,6 +237,13 @@ export class SessionsPage {
             pageParam.cursor,
             signal,
           ] as const;
+          if (key.startedBy)
+            return d.api.searchSessions(
+              ...args,
+              key.showHidden ?? false,
+              key.excludeDispatched ?? false,
+              key.startedBy,
+            );
           if (key.excludeDispatched)
             return d.api.searchSessions(...args, key.showHidden ?? false, true);
           return key.showHidden
@@ -251,6 +265,7 @@ export class SessionsPage {
     this.labelFilter = new Set<string>(
       parseLabelFilter(d.store.get(LIST_LABELS)),
     );
+    this.startedBy = parseStartedBy(d.store.get(LIST_STARTED_BY));
     this.searchSchema = buildSessionSearchSchema((field, q) =>
       d.api.searchFieldValues(
         field,
@@ -294,6 +309,9 @@ export class SessionsPage {
     });
     $effect(() => {
       d.store.set(LIST_HIDDEN, serializeHiddenSections(this.hiddenSections));
+    });
+    $effect(() => {
+      d.store.set(LIST_STARTED_BY, this.startedBy);
     });
     $effect(() => {
       d.store.set(LIST_LABELS, [...this.labelFilter].join(","));
@@ -520,6 +538,7 @@ export class SessionsPage {
     inEnabledSections(s, this.sections) &&
     this.matchesLabelFilter(s) &&
     this.matchesClient(s) &&
+    matchesStartedBy(s, this.startedBy) &&
     matchesUnreadFilter(s, this.sections);
 
   createLabel = (name: string, color: string, owner?: LabelOwner) =>

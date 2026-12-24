@@ -162,15 +162,17 @@ async fn user_actions(pool: &PgPool, user: Uuid) -> sqlx::Result<Vec<WaitingItem
         .collect())
 }
 
+/// The flag: the notice is about a held message.
 type ApprovalRow = (Uuid, String, Option<String>, bool, String, String, DateTime<Utc>);
 
 async fn approvals(pool: &PgPool, user: Uuid) -> sqlx::Result<Vec<WaitingItem>> {
     let rows: Vec<ApprovalRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT n.id, n.title, n.body, true, s.id, {LABEL}, n.created_at \
+        "SELECT n.id, n.title, n.body, COALESCE(n.subject_kind = 'held_message', false), s.id, {LABEL}, n.created_at \
          FROM notifications n JOIN sessions s ON s.id = n.session_id \
          WHERE n.user_id = $1 AND n.kind = 'approval' \
            AND n.state IN ('pending', 'delivered', 'read') \
-           AND s.status NOT IN ('archived', 'ended', 'failed') AND NOT {ANSWERS_TO_PARENT} \
+           AND s.status NOT IN ('archived', 'ended', 'failed') \
+           AND (COALESCE(n.subject_kind = 'held_message', false) OR NOT {ANSWERS_TO_PARENT}) \
          ORDER BY n.created_at LIMIT {PER_KIND}"
     )))
     .bind(user)
@@ -178,15 +180,16 @@ async fn approvals(pool: &PgPool, user: Uuid) -> sqlx::Result<Vec<WaitingItem>> 
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(id, title, detail, blocking, session, label, at)| {
+        .map(|(id, title, detail, held, session, label, at)| {
+            let kind = if held { WaitingKind::HeldMessage } else { WaitingKind::Approval };
             let (detail, cut) = clip(&detail.unwrap_or_default());
             WaitingItem {
                 session_id: Some(session),
                 session_label: Some(label),
                 detail,
                 cut,
-                blocking,
-                ..item(WaitingKind::Approval, id.to_string(), title, at)
+                blocking: !held,
+                ..item(kind, id.to_string(), title, at)
             }
         })
         .collect())

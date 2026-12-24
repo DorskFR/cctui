@@ -27,6 +27,8 @@ import {
 } from "./followup";
 import { isPluginId } from "./plugins/discovery";
 import { clampAutoFollowup, DEFAULT_AUTO_FOLLOWUP } from "./autoFollowup";
+import { type AgentAnswers, clampAgentAnswers, NO_AGENT_ANSWERS } from "./agentAnswers";
+import { clampColdHoldMinTokens, DEFAULT_COLD_HOLD_MIN_TOKENS } from "./coldHold";
 import type { AutoFollowupSetting } from "@bindings/AutoFollowupSetting";
 import {
   latestDirFor,
@@ -684,6 +686,11 @@ export interface SettingsState {
   // "continue" reply (1, 5 then 10 minutes) when this is on.
   autoResumeOnConnectionLoss: boolean;
   autoFollowup: AutoFollowupSetting;
+  // Server-read: agents' messages to a session with an expired cache wait only
+  // when its context has at least this many tokens.
+  coldHoldMinTokens: number;
+  // Server-read: the prompts of a child session its parent may answer.
+  agentAnswers: AgentAnswers;
   // Server-read: archive a dispatched session once its run ends, after the
   // grace, unless its worker profile is listed.
   dispatchAutoArchive: boolean;
@@ -750,6 +757,8 @@ const DEFAULTS: SettingsState = {
   sessionEmojiPrefix: false,
   autoResumeOnConnectionLoss: false,
   autoFollowup: DEFAULT_AUTO_FOLLOWUP,
+  coldHoldMinTokens: DEFAULT_COLD_HOLD_MIN_TOKENS,
+  agentAnswers: NO_AGENT_ANSWERS,
   dispatchAutoArchive: true,
   dispatchAutoArchiveGraceSecs: DISPATCH_ARCHIVE_GRACE_DEFAULT,
   dispatchAutoArchiveKeepProfiles: [],
@@ -848,6 +857,8 @@ export function mergeDefaults(
     sessionEmojiPrefix: p.sessionEmojiPrefix === true,
     autoResumeOnConnectionLoss: p.autoResumeOnConnectionLoss === true,
     autoFollowup: clampAutoFollowup(p.autoFollowup),
+    coldHoldMinTokens: clampColdHoldMinTokens(p.coldHoldMinTokens),
+    agentAnswers: clampAgentAnswers(p.agentAnswers),
     dispatchAutoArchive: p.dispatchAutoArchive !== false,
     dispatchAutoArchiveGraceSecs: clampDispatchArchiveGrace(
       p.dispatchAutoArchiveGraceSecs,
@@ -1362,6 +1373,22 @@ class Settings {
   }
   setAutoFollowup(patch: Partial<AutoFollowupSetting>) {
     this.state.autoFollowup = clampAutoFollowup({ ...this.state.autoFollowup, ...patch });
+    this.persist();
+  }
+
+  get coldHoldMinTokens(): number {
+    return this.state.coldHoldMinTokens;
+  }
+  setColdHoldMinTokens(tokens: number) {
+    this.state.coldHoldMinTokens = clampColdHoldMinTokens(tokens);
+    this.persist();
+  }
+
+  get agentAnswers(): AgentAnswers {
+    return this.state.agentAnswers;
+  }
+  setAgentAnswers(patch: Partial<AgentAnswers>) {
+    this.state.agentAnswers = clampAgentAnswers({ ...this.state.agentAnswers, ...patch });
     this.persist();
   }
 

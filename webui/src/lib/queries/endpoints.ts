@@ -471,6 +471,7 @@ export const endpoints = {
     signal?: AbortSignal,
     showHidden?: boolean,
     excludeDispatched?: boolean,
+    startedBy?: "mine" | "scheduled",
   ) =>
     api.get<SessionListResponse>(
       "/sessions/search",
@@ -479,6 +480,7 @@ export const endpoints = {
         include_archived: includeArchived || undefined,
         show_hidden: showHidden || undefined,
         exclude_dispatched: excludeDispatched || undefined,
+        started_by: startedBy,
         limit,
         offset: cursor ? undefined : offset,
         cursor: cursor ?? undefined,
@@ -596,6 +598,19 @@ export const endpoints = {
     api.put<import("@bindings/ToolGuardState").ToolGuardState>(
       path("put_sessions_by_id_tool_guard", { id }),
       { bypass } satisfies import("@bindings/ToolGuardRequest").ToolGuardRequest,
+    ),
+  /** What this session may have differently, and the safety settings it may not. */
+  sessionSettings: (id: string) =>
+    api.get<import("@bindings/SessionSettings").SessionSettings>(
+      path("get_sessions_by_id_settings", { id }),
+    ),
+  putSessionSettings: (
+    id: string,
+    body: import("@bindings/SessionSettingsRequest").SessionSettingsRequest,
+  ) =>
+    api.put<import("@bindings/SessionSettings").SessionSettings>(
+      path("put_sessions_by_id_settings", { id }),
+      body,
     ),
   events: (query: Record<string, string>) => api.get<EventPage>("/events", query),
   sessionEvents: (id: string, query: Record<string, string> = {}) =>

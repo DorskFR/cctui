@@ -826,6 +826,11 @@ fn child_routes(r: OuterRoutes) -> OuterRoutes {
     )
     .feature(
         Feature::ChildSessions,
+        "/api/v1/daemon/sessions/{id}/answer-child",
+        post(cctui_server_sessions::child_answers::answer_child::<crate::state::AppState>),
+    )
+    .feature(
+        Feature::ChildSessions,
         "/api/v1/daemon/sessions/{id}/detach-child",
         post(cctui_server_sessions::detach::detach_child::<crate::state::AppState>),
     )
@@ -1343,6 +1348,9 @@ fn spawn_reaper_sweeps(state: &AppState) {
             voice_context::sweep(&state).await;
         });
     }
+    spawn_sweep(state, "cold_holds", |state| async move {
+        cctui_server_sessions::cold_hold::sweep(&state).await;
+    });
     spawn_sweep(state, "spawner_intents", |state| async move {
         cctui_server_dispatch::machine_policy::purge_spawner_intents(&state.pool).await;
     });
@@ -1852,6 +1860,7 @@ mod tests {
             "POST /sessions/unpin Bearer Write",
             r#"GET /sessions/{id} Bearer Resource(Session, Read, Path("id"))"#,
             r#"PATCH /sessions/{id} Bearer Resource(Session, Write, Path("id"))"#,
+            r#"PUT /sessions/{id}/agent-answers Bearer Resource(Session, Write, Path("id"))"#,
             r#"POST /sessions/{id}/archive Bearer Resource(Session, Write, Path("id"))"#,
             r#"GET /sessions/{id}/attachments Bearer Resource(Session, Read, Path("id"))"#,
             r#"POST /sessions/{id}/auto-approve Bearer Resource(Session, Write, Path("id"))"#,
@@ -1911,6 +1920,8 @@ mod tests {
             r#"GET /sessions/{id}/search Bearer Resource(Session, Read, Path("id"))"#,
             r#"POST /sessions/{id}/seen Bearer Resource(Session, Write, Path("id"))"#,
             r#"POST /sessions/{id}/set-model Bearer Resource(Session, Write, Path("id"))"#,
+            r#"GET /sessions/{id}/settings Bearer Resource(Session, Write, Path("id"))"#,
+            r#"PUT /sessions/{id}/settings Bearer Resource(Session, Write, Path("id"))"#,
             r#"POST /sessions/{id}/switch-account Bearer Resource(Session, Write, Path("id"))"#,
             r#"GET /sessions/{id}/thread Bearer Resource(Session, Read, Path("id"))"#,
             r#"GET /sessions/{id}/tool-guard Bearer Resource(Session, Write, Path("id"))"#,

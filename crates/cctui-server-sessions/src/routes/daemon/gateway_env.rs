@@ -89,7 +89,7 @@ pub async fn gateway_env_for<S: SessionsContext>(
     }
 
     let with_plugins = state.config().features.contains(Feature::Plugins);
-    let (user_settings, (), spawn_capability, context, bound, hook_policy) = tokio::join!(
+    let (user_settings, (), spawn_capability, context, bound, hook_policy, own) = tokio::join!(
         user_settings_of(state, user_id),
         async {
             if with_plugins {
@@ -100,6 +100,7 @@ pub async fn gateway_env_for<S: SessionsContext>(
         owned_launch_context(state, user_id, session_id, rules),
         bound_launch(state, session_id),
         recorded_hook_policy(state, session_id),
+        crate::session_overrides::of(state.pool(), session_id),
     );
     let context = context?;
     let bound = bound?;
@@ -117,7 +118,7 @@ pub async fn gateway_env_for<S: SessionsContext>(
     Ok(cctui_proto::api::GatewayEnvResponse {
         account_bound,
         env,
-        settings,
+        settings: own.apply(settings),
         whip_phrases,
         spawn_capability,
         plugins,

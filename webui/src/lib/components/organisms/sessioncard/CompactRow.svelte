@@ -493,10 +493,12 @@
 			display: inline;
 		}
 		.l2 {
+			/* A preview without room for a few letters wraps out of sight: the
+			   gap is the row's height, or its top pixels would show. */
 			flex-wrap: wrap;
 			height: 18px;
 			overflow: hidden;
-			row-gap: 0;
+			row-gap: 18px;
 		}
 		.preview {
 			width: 0;

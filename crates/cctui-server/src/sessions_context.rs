@@ -33,6 +33,7 @@ use cctui_server_kernel::error::AppError;
 use cctui_server_kernel::extras_types::Kind;
 use cctui_server_kernel::notify_types::{NewNotification, Ticked};
 use cctui_server_kernel::search_types::Chunked;
+use cctui_server_kernel::sessions_types::{HeldMessage, Incoming};
 use cctui_server_sessions::bandwidth_watch::{ConnectTracker, DivergenceTracker, EvictionTracker};
 use cctui_server_sessions::context::{DaemonContext, SessionsContext};
 use cctui_server_sessions::ports::{
@@ -248,7 +249,7 @@ impl SessionsDispatch for AppState {
         caller: Uuid,
         session_id: &str,
         req: &MessageChildRequest,
-    ) -> Result<(), AppError> {
+    ) -> Result<Option<HeldMessage>, AppError> {
         cctui_server_dispatch::child_exec::message_child(self, caller, session_id, req).await
     }
     async fn deliver_completion(
@@ -454,6 +455,9 @@ impl SessionsDispatch for AppState {
 }
 
 impl SessionsExtras for AppState {
+    async fn join_room_at_start(&self, session_id: &str, room: Uuid) -> Result<(), AppError> {
+        cctui_server_extras::routes::rooms::join_at_start(self, session_id, room).await
+    }
     async fn register_conn(&self, kind: Kind, entity_id: Uuid, conn: Uuid) {
         cctui_server_extras::presence::register_conn(self, kind, entity_id, conn).await;
     }
@@ -562,6 +566,12 @@ impl SessionsNotify for AppState {
             tracing::warn!(%session_id, %err, "prompt notices not updated");
         }
     }
+    async fn held_settled(&self, holds: &[Uuid]) {
+        if let Err(err) = cctui_server_notify::notify::store::held_settled(&self.pool, holds).await
+        {
+            tracing::warn!(?holds, %err, "notices of held messages not closed");
+        }
+    }
     async fn session_archived(&self, session_ids: &[String]) {
         if let Err(err) =
             cctui_server_notify::notify::store::session_archived(&self.pool, session_ids).await
@@ -660,6 +670,27 @@ impl ChildExecutionContext for AppState {
             request.agent_profile.as_deref(),
         )
         .await;
+    }
+    async fn room_of(&self, parent: &Parent, named: &str) -> Result<Uuid, AppError> {
+        if !self.config.features.contains(cctui_proto::features::Feature::Rooms) {
+            return Err(AppError::new(
+                axum::http::StatusCode::BAD_REQUEST,
+                "rooms are switched off on this server",
+            ));
+        }
+        cctui_server_extras::routes::rooms::room_to_join(
+            self,
+            &parent.session_id,
+            parent.user_id,
+            named,
+        )
+        .await
+    }
+    async fn remember_room(&self, key: &str, room: Uuid) -> Result<(), sqlx::Error> {
+        cctui_server_sessions::room_intents::remember(&self.pool, key, room).await
+    }
+    async fn hold_cold(&self, message: &Incoming<'_>) -> Option<HeldMessage> {
+        cctui_server_sessions::cold_hold::hold_or_deliver(self, message).await
     }
     async fn remember_detached(&self, key: &str) -> Result<bool, sqlx::Error> {
         cctui_server_sessions::detach::remember_intent(&self.pool, key).await.map(|()| true)

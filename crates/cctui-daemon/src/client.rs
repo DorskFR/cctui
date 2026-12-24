@@ -357,12 +357,13 @@ impl ServerClient {
         anyhow::bail!("{tool} refused ({status}): {reason}");
     }
 
+    /// `Some`: the message was held, with the text that tells the caller why.
     pub async fn message_child(
         &self,
         machine_key: &str,
         session_id: &str,
         req: &cctui_proto::api::MessageChildRequest,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Option<String>> {
         let url = format!(
             "{}/api/v1/daemon/sessions/{}/message-child",
             self.base_url.trim_end_matches('/'),
@@ -378,7 +379,8 @@ impl ServerClient {
                 .unwrap_or(text);
             anyhow::bail!("CctuiAgent refused: {reason}");
         }
-        Ok(())
+        let reply: serde_json::Value = resp.json().await.unwrap_or_default();
+        Ok(reply.get("held").and_then(serde_json::Value::as_str).map(str::to_owned))
     }
 
     pub async fn archive_child(
@@ -394,6 +396,21 @@ impl ServerClient {
         );
         let resp = self.http.post(&url).bearer_auth(machine_key).json(req).send().await?;
         Ok(serde_json::from_value(Self::peer_json(resp, "CctuiAgentArchive").await?)?)
+    }
+
+    pub async fn answer_child(
+        &self,
+        machine_key: &str,
+        session_id: &str,
+        req: &cctui_proto::api::AnswerChildRequest,
+    ) -> anyhow::Result<()> {
+        let url = format!(
+            "{}/api/v1/daemon/sessions/{}/answer-child",
+            self.base_url.trim_end_matches('/'),
+            session_id,
+        );
+        let resp = self.http.post(&url).bearer_auth(machine_key).json(req).send().await?;
+        Self::peer_json(resp, "CctuiAgentAnswer").await.map(|_| ())
     }
 
     pub async fn detach_child(

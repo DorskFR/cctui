@@ -209,6 +209,7 @@ const LOCAL_CCTUI_TOOLS: &[&str] = &[
     "CctuiUserActionTick",
     "CctuiAgent",
     "CctuiAgentArchive",
+    "CctuiAgentAnswer",
     "CctuiAgentDetach",
 ];
 

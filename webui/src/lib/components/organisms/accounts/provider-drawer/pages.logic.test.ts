@@ -18,6 +18,7 @@ describe('pagesFor', () => {
 			'ui',
 			'privacy',
 			'tools',
+			'auto',
 			'models',
 			'gateway',
 			'advanced'
@@ -46,6 +47,7 @@ describe('pagesFor', () => {
 			'ui',
 			'privacy',
 			'tools',
+			'auto',
 			'models',
 			'gateway',
 			'advanced'

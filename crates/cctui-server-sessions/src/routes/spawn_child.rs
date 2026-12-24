@@ -168,8 +168,11 @@ pub async fn message_child<S: SessionsContext>(
     let caller = machine_user(&state, &headers)
         .await
         .map_err(|(code, Json(e))| AppError::new(code, e.error))?;
-    state.message_child(caller, &session_id, &req).await?;
-    Ok(Json(serde_json::json!({})))
+    let held = state.message_child(caller, &session_id, &req).await?;
+    Ok(Json(held.map_or_else(
+        || serde_json::json!({}),
+        |held| serde_json::json!({ "status": "held_cold", "held": held.notice }),
+    )))
 }
 
 pub use cctui_server_kernel::dispatch_types::ChildCompletion;

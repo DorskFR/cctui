@@ -27,8 +27,8 @@ use cctui_proto::api::outcome::{
     DeclareOutcomeRequest, DeclareOutcomeResult, OutcomeSource, OutcomeStatus,
 };
 use cctui_proto::api::{
-    ArchiveChildRequest, ArchiveChildResponse, DetachChildRequest, MessageChildRequest,
-    PeerMessageRequest, RoomToolRequest, SpawnChildRequest,
+    AnswerChildRequest, ArchiveChildRequest, ArchiveChildResponse, DetachChildRequest,
+    MessageChildRequest, PeerMessageRequest, RoomToolRequest, SpawnChildRequest,
 };
 use cctui_proto::features::{Feature, FeatureSet};
 use serde_json::{Value, json};
@@ -43,6 +43,10 @@ use crate::client::ServerClient;
 
 /// Cadence of progress frames to the relay while a child runs.
 const PROGRESS_EVERY: Duration = Duration::from_secs(15);
+
+/// A prompt open for this long is told to the parent; a person at the screen
+/// answers sooner.
+const PROMPT_GRACE: Duration = Duration::from_secs(10);
 
 /// A child that has shown no sign of life at all by this point never reached
 /// its first model call — waiting out `timeout_secs` only delays the failure.
@@ -92,6 +96,8 @@ enum CallKind {
     ArchiveChild(ArchiveChildRequest),
     /// `CctuiAgentDetach`: a direct child becomes the user's own session.
     DetachChild(DetachChildRequest),
+    /// `CctuiAgentAnswer`: a yes or no to a child's open permission prompt.
+    AnswerChild(AnswerChildRequest),
     /// `CctuiPeers`: the sessions this one may address.
     Peers,
     /// `CctuiSend`: one message into a peer's turn queue. Unlike
@@ -140,7 +146,8 @@ const fn call_feature(kind: &CallKind) -> Option<Feature> {
         | CallKind::Message(_)
         | CallKind::Attach { .. }
         | CallKind::ArchiveChild(_)
-        | CallKind::DetachChild(_) => Some(Feature::ChildSessions),
+        | CallKind::DetachChild(_)
+        | CallKind::AnswerChild(_) => Some(Feature::ChildSessions),
         CallKind::Peers
         | CallKind::SendPeer(_)
         | CallKind::Room(_)
@@ -210,6 +217,7 @@ fn parse_call(line: &str) -> Result<Call, String> {
             Some(session_id) => CallKind::DetachChild(DetachChildRequest { session_id }),
             None => return Err("session_id is required: the child to detach".to_owned()),
         },
+        Some("answer_child") => parse_answer(&args)?,
         Some("peers") => CallKind::Peers,
         Some("speak") => parse_speak(&args)?,
         Some("send_peer") => parse_send_peer(&args)?,
@@ -239,6 +247,18 @@ fn parse_call(line: &str) -> Result<Call, String> {
         _ => return Err("unsupported request kind".to_owned()),
     };
     Ok(Call { session_id, kind, timeout, proto })
+}
+
+fn parse_answer(args: &Value) -> Result<CallKind, String> {
+    let (Some(session_id), Some(request_id)) =
+        (string_arg(args, "session_id"), string_arg(args, "request_id"))
+    else {
+        return Err("session_id and request_id are required: the child and its prompt".to_owned());
+    };
+    let Some(allow) = args.get("allow").and_then(Value::as_bool) else {
+        return Err("allow is required: true or false".to_owned());
+    };
+    Ok(CallKind::AnswerChild(AnswerChildRequest { session_id, request_id, allow }))
 }
 
 fn parse_send_peer(args: &Value) -> Result<CallKind, String> {
@@ -374,6 +394,10 @@ fn parse_spawn_agent(args: &Value) -> Result<CallKind, String> {
                     have, use CctuiAgentDetach."
             .to_owned());
     }
+    if child.is_some() && string_arg(args, "room").is_some() {
+        return Err("room applies to a new session only: a person puts a running one into a room"
+            .to_owned());
+    }
     if prompt.trim().is_empty() {
         return child
             .map(|session_id| CallKind::Attach { session_id })
@@ -408,6 +432,7 @@ fn parse_spawn_agent(args: &Value) -> Result<CallKind, String> {
         name: string_arg(args, "name"),
         hook_rules,
         detached,
+        room: string_arg(args, "room"),
     }))
 }
 
@@ -585,6 +610,7 @@ fn dispatch_note(kind: &CallKind, timeout: Duration) -> String {
         CallKind::Usage { .. }
         | CallKind::ArchiveChild(_)
         | CallKind::DetachChild(_)
+        | CallKind::AnswerChild(_)
         | CallKind::Peers
         | CallKind::SendPeer(_)
         | CallKind::Room(_)
@@ -642,6 +668,9 @@ fn render_peers(v: &Value) -> String {
             s("machine"),
             s("state"),
         ));
+        if let Some(prompt) = p.get("waiting_on").and_then(Value::as_str) {
+            lines.push(format!("  waits for an answer: {prompt}"));
+        }
     }
     lines.join("\n")
 }
@@ -791,6 +820,9 @@ fn render_history(v: &Value) -> String {
         }
     }
     note.push(']');
+    if let Some(prompt) = v.get("waiting_on").and_then(Value::as_str) {
+        let _ = write!(note, "\n[it waits for an answer now: {prompt}]");
+    }
     format!("{body}{note}")
 }
 
@@ -825,6 +857,22 @@ fn superseded_frame() -> Value {
         "ok": false,
         "error": "child agent tracking was dropped: a newer CctuiAgent call to this child took \
                   over its follow",
+    })
+}
+
+/// The answer to a call whose child is stuck on a prompt: the model behind the
+/// call sees no progress lines, and would wait for a turn that cannot end.
+fn prompt_frame(child: &str, prompt: &str) -> Value {
+    json!({
+        "ok": true,
+        "result": format!(
+            "child agent {child} is not finished: it waits for an answer to a prompt ({prompt}) \
+             and cannot go on without it. The user sees the prompt in cctui; tell them if they \
+             may not be looking. CctuiPeers shows whether it is still open. The child is still \
+             followed: its final message is delivered to this session as a message once its turn \
+             ends, or call CctuiAgent again with session_id {child:?} and no prompt to wait for \
+             it here."
+        ),
     })
 }
 
@@ -893,6 +941,7 @@ async fn follow_child_with(
     let started = Instant::now();
     let mut last_progress = Instant::now();
     let mut relay_gone = false;
+    let mut prompted: Option<(Instant, bool)> = None;
     loop {
         handle.changed(Duration::from_secs(2)).await;
         let now = Instant::now();
@@ -923,6 +972,16 @@ async fn follow_child_with(
                         timeout,
                         snap.local_id.as_deref().unwrap_or(child_id),
                     ));
+                }
+                prompted = snap.pending_prompt().map(|_| prompted.unwrap_or((now, false)));
+                if let (Some((since, false)), Some(prompt)) = (prompted, snap.pending_prompt())
+                    && proto >= 2
+                    && now.duration_since(since) >= PROMPT_GRACE
+                {
+                    prompted = Some((since, true));
+                    let child = snap.local_id.as_deref().unwrap_or(child_id);
+                    let frame = json!({ "progress": line, "waiting_on": prompt, "child": child });
+                    relay_gone = relay_gone || write_line(out, &frame).await.is_err();
                 }
                 if proto >= 2 && !relay_gone && now.duration_since(last_progress) >= PROGRESS_EVERY
                 {
@@ -1143,7 +1202,7 @@ fn render_context_result(action: &str, r: &ContextToolResponse) -> String {
             format!("{head}\n\n{}", r.body.as_deref().unwrap_or("").trim_end())
         }
         "save" => {
-            let mut done = match &r.item {
+            let done = match &r.item {
                 Some(e) if r.pending => format!(
                     "proposed {} `{}` — pending the user's approval; it does not apply until \
                      they approve it",
@@ -1152,10 +1211,10 @@ fn render_context_result(action: &str, r: &ContextToolResponse) -> String {
                 Some(e) => format!("saved {} `{}` (v{})", e.kind, e.name, e.version),
                 None => "saved".to_owned(),
             };
-            if let Some(warning) = &r.warning {
-                let _ = write!(done, "\nwarning: {warning}");
+            match &r.warning {
+                Some(warning) => format!("{done}\nwarning: {warning}"),
+                None => done,
             }
-            done
         }
         _ => {
             let mut out = if r.attached.is_empty() {
@@ -1271,7 +1330,9 @@ async fn run_send_peer(
             let to = v.get("delivered_to").and_then(Value::as_str).unwrap_or(&req.session_id);
             let relation = v.get("relation").and_then(Value::as_str).unwrap_or("peer");
             let status = v.get("status").and_then(Value::as_str).unwrap_or("delivered");
-            let mut result = render_sent(to, relation, status);
+            let held = v.get("notice").and_then(Value::as_str).filter(|_| status == "held_cold");
+            let mut result =
+                held.map_or_else(|| render_sent(to, relation, status), ToOwned::to_owned);
             if !posted.is_empty() {
                 let _ = write!(result, " Images sent: {posted}");
             }
@@ -1300,6 +1361,13 @@ async fn run_unfollowed_call(
                 set_owner(&req.session_id, None);
                 detached_frame(&req.session_id)
             }
+            Err(err) => json!({ "ok": false, "error": err.to_string() }),
+        },
+        CallKind::AnswerChild(req) => match server.answer_child(machine_key, me, req).await {
+            Ok(()) => json!({ "ok": true, "result": format!(
+                "{} for {}; its transcript says that this session answered.",
+                if req.allow { "allowed" } else { "denied" }, req.session_id,
+            ) }),
             Err(err) => json!({ "ok": false, "error": err.to_string() }),
         },
         CallKind::Peers => match server.peers(machine_key, me).await {
@@ -1674,8 +1742,12 @@ async fn start_or_join(
         }
         CallKind::Message(req) => {
             let handle = watch.register_follow_up(&req.session_id, &req.prompt);
-            if let Err(err) = ctx.server.message_child(&ctx.machine_key, &ctx.parent, req).await {
-                return Joined::Ready(json!({ "ok": false, "error": err.to_string() }));
+            match ctx.server.message_child(&ctx.machine_key, &ctx.parent, req).await {
+                Ok(None) => {}
+                Ok(Some(held)) => return Joined::Ready(json!({ "ok": true, "result": held })),
+                Err(err) => {
+                    return Joined::Ready(json!({ "ok": false, "error": err.to_string() }));
+                }
             }
             tracing::info!(
                 parent = %ctx.parent,
@@ -1694,6 +1766,7 @@ async fn start_or_join(
         CallKind::Usage { .. }
         | CallKind::ArchiveChild(_)
         | CallKind::DetachChild(_)
+        | CallKind::AnswerChild(_)
         | CallKind::Peers
         | CallKind::SendPeer(_)
         | CallKind::Room(_)
@@ -1786,6 +1859,11 @@ async fn next_progress(lines: &mut Option<Lines<BufReader<DuplexStream>>>) -> Op
     }
 }
 
+fn waiting_on(line: &str) -> Option<String> {
+    let frame: Value = serde_json::from_str(line).ok()?;
+    frame.get("waiting_on")?.as_str().map(str::to_owned)
+}
+
 /// Wait for a follow's result, forwarding its progress to the relay (or, for a
 /// reattach with no progress stream, a keepalive line).
 async fn await_follow(
@@ -1809,6 +1887,9 @@ async fn await_follow(
             () = &mut deadline => return Waited::Expired(window_expired_frame(timeout, child)),
             line = next_progress(&mut lines) => match line {
                 Some(line) => {
+                    if let Some(prompt) = waiting_on(&line) {
+                        return Waited::Expired(prompt_frame(child, &prompt));
+                    }
                     let sent = out.write_all(format!("{line}\n").as_bytes()).await;
                     if sent.is_err() || out.flush().await.is_err() {
                         return Waited::RelayGone;
@@ -2872,6 +2953,7 @@ mod tests {
             name: None,
             hook_rules: Vec::new(),
             detached: false,
+            room: None,
         });
         let note = dispatch_note(&spawn, Duration::from_hours(2));
         assert!(note.contains("spawned on model claude-opus-5[1m]"), "{note}");
@@ -4122,6 +4204,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_follow_up_to_a_cold_child_tells_why_it_waits_and_follows_nothing() {
+        let base =
+            json_server(json!({ "status": "held_cold", "held": "Not delivered: cold" })).await;
+        let child = "child-cold";
+        let kind = CallKind::Message(MessageChildRequest {
+            session_id: child.to_owned(),
+            prompt: "go on".to_owned(),
+        });
+        let joined = start_or_join(&ctx_for(&base, "parent-c"), &kind, &mut Vec::new()).await;
+        let Joined::Ready(frame) = joined else { panic!("nothing to wait for") };
+        assert_eq!(frame["ok"], json!(true));
+        assert_eq!(frame["result"], json!("Not delivered: cold"));
+        assert!(crate::followledger::get(child).is_none());
+    }
+
+    #[tokio::test]
     async fn a_follow_up_that_never_reached_the_server_names_no_child() {
         let (base, _request) = capture_one_request("500 Internal Server Error").await;
         let kind = CallKind::Message(MessageChildRequest {
@@ -4229,6 +4327,44 @@ mod tests {
         assert!(unknown["error"].as_str().unwrap().contains("nothing to reattach"));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_call_returns_when_its_child_is_stuck_on_a_prompt_and_still_follows() {
+        let watch = std::sync::Arc::new(crate::childwatch::ChildWatch::default());
+        let child = "child-untrusted-folder";
+        let handle = watch.register_bound(child);
+        let ctx = ctx_for("http://127.0.0.1:9", "parent-p");
+        let Joined::Waiting { rx, progress, .. } = spawn_follow(&ctx, handle, child.to_owned())
+        else {
+            panic!("the child is followed");
+        };
+        watch.observe(&cctui_proto::adapter::AdapterEvent::PermissionRequest {
+            local_id: child.into(),
+            request_id: "r1".into(),
+            tool: "TrustFolder".into(),
+            input: json!({ "cwd": "/home/alice/repo" }),
+            options: Vec::new(),
+        });
+        let mut out = Vec::new();
+        let waited = await_follow(rx, progress, &mut out, Duration::from_mins(30), child, 2).await;
+        let Waited::Expired(frame) = waited else { panic!("the call must not wait it out") };
+        let text = frame["result"].as_str().unwrap();
+        assert!(text.contains("TrustFolder") && text.contains("cannot go on"), "{text}");
+        assert!(matches!(attach("parent-p", child), Joined::Waiting { .. }), "still followed");
+    }
+
+    #[test]
+    fn peers_and_history_name_the_prompt_a_session_waits_on() {
+        let peers = render_peers(&json!({ "peers": [{
+            "session_id": "c1", "relation": "child", "name": "docs", "adapter": "codex",
+            "machine": "box", "state": "live", "waiting_on": "permission Bash (request_id r1)"
+        }] }));
+        assert!(peers.ends_with("waits for an answer: permission Bash (request_id r1)"), "{peers}");
+        let history = render_history(&json!({
+            "events": 0, "markdown": "", "waiting_on": "permission Bash (request_id r1)"
+        }));
+        assert!(history.contains("it waits for an answer now: permission Bash"), "{history}");
+    }
+
     #[tokio::test]
     async fn a_child_taken_over_by_a_follow_up_answers_to_the_new_parent() {
         let watch = std::sync::Arc::new(crate::childwatch::ChildWatch::default());
@@ -4249,6 +4385,20 @@ mod tests {
         assert!(frame["result"].as_str().unwrap().starts_with("for the new one"), "{frame}");
         let Joined::Ready(stored) = attach("parent-new", child) else { panic!() };
         assert_eq!(stored["ok"], json!(true), "its last turn stays readable: {stored}");
+    }
+
+    #[test]
+    fn a_spawn_names_the_room_the_child_joins() {
+        let args = json!({
+            "adapter": "codex", "model": "m", "prompt": "review it", "room": " release talk "
+        });
+        assert_eq!(spawn_args(&args).unwrap().room.as_deref(), Some("release talk"));
+        let line = json!({
+            "kind": "spawn_agent", "session_id": "p",
+            "args": { "session_id": "c", "prompt": "go on", "room": "release talk" }
+        });
+        let refused = parse_call(&line.to_string()).unwrap_err();
+        assert!(refused.contains("new session"), "{refused}");
     }
 
     #[test]

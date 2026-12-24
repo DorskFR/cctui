@@ -27,6 +27,7 @@
 	import ModelsPage from './ModelsPage.svelte';
 	import SettingsPage from './SettingsPage.svelte';
 	import AdvancedPage from './AdvancedPage.svelte';
+	import AutoModePage from './AutoModePage.svelte';
 
 	let {
 		account,
@@ -80,7 +81,7 @@
 
 	const groups = $derived(knobGroups(catalog.data));
 	const groupsOn = (id: PageId) => (edit.hasCatalog ? groups.filter((g) => g.page === id) : []);
-	const claimed = $derived(new Set(groups.flatMap((g) => knobKeyNames(g.knobs)).concat(['env'])));
+	const claimed = $derived(new Set(groups.flatMap((g) => knobKeyNames(g.knobs)).concat(['env', 'autoMode'])));
 	const settableKeys = $derived(new Set((catalog.data?.keys ?? []).map((k) => k.name)));
 	const blockedKeys = $derived(new Set(catalog.data?.blocked ?? []));
 	const catalogLoading = $derived(edit.hasCatalog && !catalog.data && !catalog.error);
@@ -94,6 +95,7 @@
 		ui: m.provider_page_ui,
 		privacy: m.provider_page_privacy,
 		tools: m.provider_page_tools,
+		auto: m.provider_page_auto,
 		speed: m.provider_page_speed,
 		reasoning: m.provider_page_reasoning,
 		gateway: m.provider_page_gateway,
@@ -202,6 +204,8 @@
 					{/if}
 				{:else if edit.page === 'resets'}
 					<LimitResetsPage entries={usage.data?.limit_resets ?? []} {claiming} onclaim={claim} />
+				{:else if edit.page === 'auto'}
+					<AutoModePage bind:settings={edit.settings} />
 				{:else if edit.page === 'models'}
 					<ModelsPage
 						fireworks={edit.isFireworks}

@@ -80,6 +80,7 @@ struct Row {
     archived: bool,
     adapter_id: Option<String>,
     model: Option<String>,
+    short_cache: bool,
     tempo: Option<String>,
     agent_state: Option<String>,
     activity: Option<String>,
@@ -87,14 +88,17 @@ struct Row {
     last_turn_at: Option<DateTime<Utc>>,
 }
 
-const ROWS_SQL: &str = "SELECT s.id, s.parent_id, s.session_name AS name, s.working_dir, \
-            s.pinned, s.status = 'archived' AS archived, s.adapter_id, s.model, s.tempo, \
-            s.agent_state, s.activity, s.soft_limit_reason, \
+const ROWS_SQL: &str = concat!(
+    "SELECT s.id, s.parent_id, s.session_name AS name, s.working_dir, \
+            s.pinned, s.status = 'archived' AS archived, s.adapter_id, s.model, ",
+    crate::cold_gate::short_cache_sql!(),
+    " AS short_cache, s.tempo, s.agent_state, s.activity, s.soft_limit_reason, \
             (SELECT max(u.created_at) FROM session_token_usage u WHERE u.session_id = s.id) \
               AS last_turn_at \
        FROM sessions s WHERE s.id = ANY($1) \
          AND s.user_id IS NOT DISTINCT FROM (SELECT user_id FROM sessions WHERE id = $2) \
-      ORDER BY s.registered_at, s.id";
+      ORDER BY s.registered_at, s.id"
+);
 
 impl Row {
     fn doing(&self, live: bool) -> Doing {
@@ -119,7 +123,11 @@ impl Row {
     }
 
     fn ttl_secs(&self) -> u32 {
-        crate::keepalive::cache_ttl_secs(self.adapter_id.as_deref(), self.model.as_deref())
+        crate::keepalive::ttl_secs(
+            self.adapter_id.as_deref(),
+            self.model.as_deref(),
+            self.short_cache,
+        )
     }
 
     fn warm_until(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
@@ -475,6 +483,9 @@ pub async fn archive_superseded<S: SessionsContext>(
             Err(e) => failed(moved, e),
         }
     };
+    if left.archived {
+        crate::cold_hold::pass_on(state, from, to).await;
+    }
     if let Some(children) = left.children {
         record(state.pool(), to, children).await;
     }

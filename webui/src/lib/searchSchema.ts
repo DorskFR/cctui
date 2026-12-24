@@ -13,6 +13,7 @@ export const SERVER_FIELDS = new Set([
 	'effort',
 	'adapter',
 	'pinned',
+	'schedule',
 	'dir'
 ]);
 
@@ -101,6 +102,14 @@ export function buildSessionSearchSchema(fetchValues: FetchValues): Schema {
 					{ value: 'true', label: 'true' },
 					{ value: 'false', label: 'false' }
 				]
+			},
+			{
+				name: 'schedule',
+				label: m.search_field_schedule(),
+				type: 'id',
+				aliases: ['preset'],
+				operators: ['eq', 'ne', 'in'],
+				provider: providerFor('schedule', fetchValues)
 			},
 			{
 				name: 'dir',

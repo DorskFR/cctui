@@ -8,6 +8,7 @@ use crate::context::SessionsContext;
 use crate::outbox::{CLAIM_BATCH, Retry};
 use crate::store::sessions::SessionRowStatus;
 use crate::turn_dedupe::Claim;
+use cctui_server_kernel::sessions_types::Incoming;
 
 pub const MARKER: &str = "[cctui inbox:";
 
@@ -146,6 +147,16 @@ pub async fn reply<S: SessionsContext>(
             };
         }
         Err(e) => return Outcome::Retry(e.into_parts().1.0.error),
+    }
+    if let Some(ask) = crate::cold_hold::inbox_asks(events) {
+        let source = events.first().map_or("inbox", |e| e.source.as_str());
+        let batch = Incoming { target: session_id, sender: None, source, text: &text, ask };
+        if crate::cold_hold::hold_or_deliver(state, &batch).await.is_some() {
+            return Outcome::Delivered {
+                session_id: session_id.to_owned(),
+                delivered_as: "held_cold",
+            };
+        }
     }
     let sent = |command_id| Outcome::Sent { session_id: session_id.to_owned(), command_id };
     let claimed = match crate::turn_dedupe::claim(state.pool(), session_id, batch_id).await {

@@ -464,6 +464,7 @@ async fn plain_send_during_a_pending_followup_is_409() {
     let sent = cctui_server_sessions::routes::sessions::send_message(
         State(f.state.clone()),
         Extension(f.ctx.clone()),
+        None,
         Path(f.source.clone()),
         Json(serde_json::from_value(serde_json::json!({ "content": "hi" })).unwrap()),
     )

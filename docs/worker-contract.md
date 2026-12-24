@@ -2467,6 +2467,14 @@ another user's session — is a `404`. A session the user pinned is always
 refused: no agent overrides a pin. A child that is still running is killed, and
 its own descendants are archived with it, exactly like a human archive.
 
+### `room` — a team that talks to itself
+
+`CctuiAgent` with `room` (id or name of a room the caller is in) puts the child
+into that room as it registers. It is told who else is there, and `CctuiRoom`
+posts of the children reach each other without the caller relaying them. Refused
+when the caller is not in the room or it is full. A scheduled coordinator that
+a person put into a room can so start its own team.
+
 ### `CctuiAgentDetach` — let go of a child
 
 ```

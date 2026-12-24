@@ -5,6 +5,7 @@ use uuid::Uuid;
 use super::prefs::{self, NotificationSettings, NotificationStage};
 use super::quiet;
 use cctui_server_kernel::config::Config;
+use cctui_server_kernel::notify_types::HELD_SUBJECT;
 
 pub const BODY_MAX_CHARS: usize = 280;
 
@@ -796,6 +797,39 @@ pub async fn clear_all(pool: &PgPool, user_id: Uuid) -> sqlx::Result<Cleared> {
 }
 
 pub const SESSION_ARCHIVED: &str = "session_archived";
+const HELD_SETTLED: &str = "held_message_settled";
+
+/// A notice about a message held for a cold session: the message waits, no run does.
+#[must_use]
+pub fn about_held(n: &NotificationRecord) -> bool {
+    n.subject_kind.as_deref() == Some(HELD_SUBJECT)
+}
+
+/// Closes the notices of held messages that went out, or were dropped, another way.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "held_settled", holds = holds.len()),
+)]
+pub async fn held_settled(pool: &PgPool, holds: &[Uuid]) -> sqlx::Result<()> {
+    if holds.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<String> = holds.iter().map(ToString::to_string).collect();
+    let open: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM notifications \
+         WHERE subject_kind = $1 AND subject_id = ANY($2) \
+           AND state IN ('pending', 'delivered', 'read')",
+    )
+    .bind(HELD_SUBJECT)
+    .bind(&ids)
+    .fetch_all(pool)
+    .await?;
+    for id in open {
+        transition(pool, id, Edge::Resolve { reason: HELD_SETTLED }).await?;
+    }
+    Ok(())
+}
 
 const ARCHIVE_SESSIONS_SQL: &str = "\
     UPDATE notifications SET state = $2, updated_at = now(), resolved_at = now(), \
@@ -886,6 +920,9 @@ pub async fn awaits_decision<'e>(
     conn: impl PgExecutor<'e>,
     n: &NotificationRecord,
 ) -> sqlx::Result<bool> {
+    if about_held(n) {
+        return Ok(false);
+    }
     if n.kind == super::kind::APPROVAL {
         let live: Option<bool> =
             sqlx::query_scalar(LIVE_APPROVAL_SQL).bind(n.id).fetch_optional(conn).await?;

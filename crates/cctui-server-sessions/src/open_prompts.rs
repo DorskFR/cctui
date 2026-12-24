@@ -185,6 +185,24 @@ pub async fn answer<S: SessionsContext>(
     Ok(if sent { PromptAnswered::Sent } else { PromptAnswered::Undelivered })
 }
 
+/// Answer a folder-trust prompt. Only for a caller that decided on this folder,
+/// never for a plain yes to a notice.
+pub async fn answer_trust<S: SessionsContext>(
+    state: &S,
+    session_id: &str,
+    request_id: &str,
+    allow: bool,
+) -> sqlx::Result<PromptAnswered> {
+    let store = state.permission_store();
+    let parked = store.read().await.find(session_id, request_id);
+    if parked.is_none() {
+        return Ok(PromptAnswered::Gone);
+    }
+    let (session, request) = (session_id.to_owned(), request_id.to_owned());
+    let sent = deliver(state, session, request, allow, None, parked).await;
+    Ok(if sent { PromptAnswered::Sent } else { PromptAnswered::Undelivered })
+}
+
 /// Take over a prompt event from another pod. It is written here as well: a pod
 /// of the previous release tells its peers but does not know the table.
 pub async fn mirror<S: SessionsContext>(state: &S, event: &ServerEvent) {

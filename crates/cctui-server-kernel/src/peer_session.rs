@@ -125,6 +125,8 @@ pub enum Delivery {
     Archived,
     Ended,
     Offline,
+    /// Kept: the session's prompt cache has expired.
+    HeldCold,
 }
 
 impl Delivery {
@@ -135,6 +137,7 @@ impl Delivery {
             Self::Archived => "archived",
             Self::Ended => "ended",
             Self::Offline => "offline",
+            Self::HeldCold => "held_cold",
         }
     }
 }
