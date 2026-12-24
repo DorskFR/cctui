@@ -2,8 +2,6 @@
 //! the connection was allowed for, so a kept-alive connection cannot carry a
 //! later request to another virtual host on the same address.
 
-use std::fmt;
-
 use anyhow::{Context as _, ensure};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -24,19 +22,12 @@ pub struct Prepared {
     pub body_start: usize,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Reject {
+    #[error("malformed request: {0}")]
     Malformed(&'static str),
+    #[error("Host {0:?} is not the allowed host")]
     WrongHost(String),
-}
-
-impl fmt::Display for Reject {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Malformed(why) => write!(f, "malformed request: {why}"),
-            Self::WrongHost(h) => write!(f, "Host {h:?} is not the allowed host"),
-        }
-    }
 }
 
 #[must_use]
