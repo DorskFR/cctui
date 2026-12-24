@@ -249,6 +249,8 @@ fn a_graphql_body_holds_one_document_and_its_variables() {
         (format!("{{{free},\"extensions\":{{\"persistedQuery\":{{}}}}}}"), false),
         (format!("{{{free},\"Query\":\"{merge}\"}}"), false),
         (format!("{{{free},\"query\":\"{merge}\"}}"), false),
+        (format!("{{\"query\":\"{merge}\",{free}}}"), false),
+        (format!("{{{free},{free}}}"), false),
         (
             r#"{"query":"\u006dutation { \u006dergePullRequest(input: $i) { id } }"}"#.to_owned(),
             false,
