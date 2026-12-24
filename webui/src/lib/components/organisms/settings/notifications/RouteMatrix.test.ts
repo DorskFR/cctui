@@ -13,9 +13,13 @@ type PutBody = { data: { notifications: NotificationSettings } };
 let comp: ReturnType<typeof mount> | null = null;
 let put: ReturnType<typeof vi.spyOn>;
 
-beforeEach(() => {
-	auth.isAuthed = false;
+beforeEach(async () => {
 	localStorage.clear();
+	auth.isAuthed = true;
+	const get = vi.spyOn(api, 'get').mockResolvedValue({ version: 1, revision: 'r0', data: {} });
+	await settings.load();
+	get.mockRestore();
+	auth.isAuthed = false;
 	settings.setNotifications(DEFAULT_NOTIFICATIONS);
 	vi.useFakeTimers();
 	auth.isAuthed = true;

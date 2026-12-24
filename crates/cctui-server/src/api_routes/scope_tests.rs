@@ -221,6 +221,8 @@ fn browser_session_reaches_the_web_ui_routes() {
             (Method::POST, "/sessions/archive"),
             (Method::GET, "/settings"),
             (Method::PUT, "/settings"),
+            (Method::GET, "/settings/history"),
+            (Method::POST, "/settings/history/{id}/restore"),
             (Method::GET, "/accounts"),
             (Method::GET, "/notifications"),
             (Method::POST, "/sessions/spawn"),
@@ -243,6 +245,7 @@ fn plugin_token_reaches_its_backend() {
 fn self_scoped_writes_declare_the_write_policy() {
     for (method, path) in [
         (Method::PUT, "/settings"),
+        (Method::POST, "/settings/history/{id}/restore"),
         (Method::POST, "/settings/rescrub"),
         (Method::POST, "/settings/rescrub/cancel"),
         (Method::POST, "/sessions/archive"),

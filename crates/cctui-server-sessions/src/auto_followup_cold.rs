@@ -147,9 +147,11 @@ struct ColdRow {
 impl ColdRow {
     /// In a turn, however long ago its last model call was: a command can
     /// outlast the cache, and a follow-up would archive the session under it.
-    /// A session without a worker keeps what it reported last.
+    /// A session without a worker keeps what it reported last, and one that
+    /// reported nothing is in no turn we know of.
     fn working(&self) -> bool {
         self.status != "inactive"
+            && (self.tempo.is_some() || self.agent_state.is_some())
             && crate::routes::sessions::bucket_from_signals(
                 self.tempo.as_deref(),
                 self.agent_state.as_deref(),

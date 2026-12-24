@@ -45,6 +45,7 @@ jobs:
       deps: ${{ steps.scope.outputs.deps }}
       deploy: ${{ steps.scope.outputs.deploy }}
       worker: ${{ steps.scope.outputs.worker }}
+      scripts: ${{ steps.scope.outputs.scripts }}
       e2e: ${{ steps.scope.outputs.e2e }}
       playwright: ${{ steps.scope.outputs.playwright }}
       crates: ${{ steps.crates.outputs.crates }}
@@ -52,7 +53,7 @@ jobs:
       # false when a green run already tested this exact tree, e.g. the push
       # of a squash merge whose pull request run passed.
       check: ${{ steps.tested.outputs.check != 'false' }}
-      # A skipped push still builds what clippy and test cache when their key
+      # A skipped push still builds what these jobs cache when their key
       # has no exact match, so pull requests into the branch restore it.
       warm: ${{ steps.tested.outputs.check == 'false' && env.SAVE_RUST_CACHE == 'true' }}
     steps:
@@ -138,49 +139,206 @@ jobs:
           retention-days: 7
           overwrite: true
 
-  fmt:
-    name: cargo fmt
+  # One runner for every guard that takes seconds: a job each would fill the
+  # account's 20 slots with checkouts. A failed guard does not stop the others.
+  guards:
+    name: guards
     needs: changes
-    if: needs.changes.outputs.check == 'true' && needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       # rustfmt.toml enables unstable options, so formatting is nightly-only.
       - name: Install nightly rustfmt
+        if: ${{ !cancelled() && needs.changes.outputs.check == 'true' && needs.changes.outputs.rust == 'true' }}
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: nightly
           components: rustfmt
 
       - name: cargo +nightly fmt --check
+        if: ${{ !cancelled() && needs.changes.outputs.check == 'true' && needs.changes.outputs.rust == 'true' }}
         run: cargo +nightly fmt --all --check
 
-  biome:
-    name: biome
-    needs: changes
-    if: needs.changes.outputs.check == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: ${{ !cancelled() && needs.changes.outputs.check == 'true' }}
         with:
           node-version: "26"
 
       # Root config: formats the data/docs files, linter off. Source linting runs
       # per project (see the webui job).
       - name: biome check
+        if: ${{ !cancelled() && needs.changes.outputs.check == 'true' }}
         run: npx --yes @biomejs/biome@2.5.6 check .
 
-  clippy:
-    name: cargo clippy
+      - name: Test the no-css-global guard itself
+        if: ${{ !cancelled() && needs.changes.outputs.check == 'true' }}
+        run: bash scripts/no-css-global.test.sh
+
+      - name: Reject new :global(...) overrides in webui Svelte files
+        if: ${{ !cancelled() && needs.changes.outputs.check == 'true' }}
+        run: |
+          base="${{ github.event.pull_request.base.sha }}"
+          head="${{ github.event.pull_request.head.sha }}"
+          if [ -z "$base" ]; then
+            base="${{ github.event.before }}"
+            head="$GITHUB_SHA"
+          fi
+          if [ -z "$base" ] || ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+            base="$head^"
+          fi
+          bash scripts/no-css-global.sh "$base...$head"
+          bash scripts/no-native-confirm.test.sh && bash scripts/no-native-confirm.sh "$base...$head"
+
+      - name: Test the comment-refs guard itself
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        run: bash scripts/check-comment-refs.test.sh
+
+      - name: Reject ticket references in added comments
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        run: bash scripts/check-comment-refs.sh "origin/${{ github.base_ref }}"
+
+      - name: Test the migrations guard itself
+        if: ${{ !cancelled() }}
+        run: bash scripts/check-migrations.test.sh
+
+      - name: Reject legacy additions and package version collisions
+        if: ${{ !cancelled() }}
+        run: bash scripts/check-migrations.sh
+
+      - name: Test the history guard itself
+        if: ${{ !cancelled() }}
+        run: bash scripts/check-migration-history.test.sh
+
+      - name: Reject rewritten released migrations and numbers another line uses
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: bash scripts/check-migration-history.sh "origin/$BASE_REF"
+
+      - name: Test the pr-base guard itself
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        run: bash scripts/check-pr-base.test.sh
+
+      - name: Only a version branch or Dependabot targets main
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REF: ${{ github.head_ref }}
+        run: bash scripts/check-pr-base.sh "$BASE_REF" "$HEAD_REF"
+
+      - name: Test the forbidden-terms guard itself
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        run: bash scripts/check-forbidden-terms.test.sh
+
+      # Fork and bot PRs get no secrets, so an empty list skips.
+      - name: Reject private names in the PR's diffs and commit messages
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        env:
+          TERM_LIST: ${{ secrets.FORBIDDEN_TERMS }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ -z "$TERM_LIST" ]; then
+            echo "::notice::FORBIDDEN_TERMS is not set; skipping"
+            exit 0
+          fi
+          list="$RUNNER_TEMP/forbidden-terms.txt"
+          printf '%s\n' "$TERM_LIST" >"$list"
+          while IFS= read -r entry; do
+            entry="${entry%$'\r'}"
+            [ -n "$entry" ] || continue
+            echo "::add-mask::$entry"
+            case "$entry" in re:* | lit:*) echo "::add-mask::${entry#*:}" ;; esac
+          done <"$list"
+          bash scripts/check-forbidden-terms.sh --patterns "$list" --range "origin/$BASE_REF..HEAD"
+
+      - name: Reject i18n sentence fragments and locale key drift
+        if: ${{ !cancelled() && needs.changes.outputs.check == 'true' }}
+        run: bash scripts/check-i18n.test.sh
+
+      - name: Protocol check self-test
+        if: ${{ !cancelled() && needs.changes.outputs.check == 'true' }}
+        run: bash scripts/check-codex-protocol.test.sh
+
+      - name: The retained app-server schema carries every method cctui uses
+        if: ${{ !cancelled() && needs.changes.outputs.check == 'true' }}
+        run: bash scripts/check-codex-protocol.sh
+
+      - name: Catalog check self-test
+        if: ${{ !cancelled() && needs.changes.outputs.check == 'true' }}
+        run: bash scripts/check-codex-schema-drift.test.sh
+
+      - name: Map release tags to channels
+        if: ${{ !cancelled() && needs.changes.outputs.check == 'true' && needs.changes.outputs.scripts == 'true' }}
+        run: bash scripts/release-channel.test.sh
+
+      - name: A release tag must equal the workspace version
+        if: ${{ !cancelled() && needs.changes.outputs.check == 'true' && needs.changes.outputs.scripts == 'true' }}
+        run: bash scripts/release-version.test.sh
+
+      - name: The release gate refuses a commit without a green run
+        if: ${{ !cancelled() && needs.changes.outputs.check == 'true' && needs.changes.outputs.scripts == 'true' }}
+        run: bash scripts/check-ci-green.test.sh
+
+      - name: Path scoping classifies changes
+        if: ${{ !cancelled() && needs.changes.outputs.check == 'true' && needs.changes.outputs.scripts == 'true' }}
+        run: bash scripts/ci-changes.test.sh
+
+      - name: Crate scoping follows dependents and runs only their tests
+        if: ${{ !cancelled() && needs.changes.outputs.check == 'true' && needs.changes.outputs.scripts == 'true' }}
+        run: bash scripts/affected-crates.test.sh
+
+      - name: The heavy wrapper caps local runs and stays out of CI's way
+        if: ${{ !cancelled() && needs.changes.outputs.check == 'true' && needs.changes.outputs.scripts == 'true' }}
+        run: bash scripts/heavy.test.sh
+
+      - name: Release scoping picks what to rebuild
+        if: ${{ !cancelled() && needs.changes.outputs.check == 'true' && needs.changes.outputs.scripts == 'true' }}
+        run: bash scripts/release-scope.test.sh
+
+      - name: Release packaging stages every distribution and target
+        if: ${{ !cancelled() && needs.changes.outputs.check == 'true' && needs.changes.outputs.scripts == 'true' }}
+        run: bash scripts/release-build-bins.test.sh
+
+      - name: The release takes push CI's binaries or builds its own
+        if: ${{ !cancelled() && needs.changes.outputs.check == 'true' && needs.changes.outputs.scripts == 'true' }}
+        run: bash scripts/release-ci-bins.test.sh
+
+      - name: The installer picks, checks and starts the right daemon
+        if: ${{ !cancelled() && needs.changes.outputs.check == 'true' && needs.changes.outputs.scripts == 'true' }}
+        run: bash scripts/install.test.sh
+
+      - name: Darwin binaries get a pinned Mach-O UUID
+        if: ${{ !cancelled() && needs.changes.outputs.check == 'true' && needs.changes.outputs.scripts == 'true' }}
+        run: bash scripts/pin-macho-uuid.test.sh
+
+      - name: The fixture seeds only the stack this checkout started
+        if: ${{ !cancelled() && needs.changes.outputs.check == 'true' }}
+        run: bash deploy/local/fixture/seed.test.sh
+
+      - name: Install actionlint
+        if: ${{ !cancelled() && needs.changes.outputs.check == 'true' }}
+        run: |
+          bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.7/scripts/download-actionlint.bash) 1.7.7 "$RUNNER_TEMP"
+
+      - name: actionlint
+        if: ${{ !cancelled() && needs.changes.outputs.check == 'true' }}
+        run: '"$RUNNER_TEMP/actionlint" -color'
+
+      - name: Guard tests did not leak into this checkout
+        if: ${{ !cancelled() }}
+        run: bash scripts/check-git-untouched.sh
+
+  # The test jobs lint (scripts/lint-rustc.sh), but test targets switch the
+  # test-support features on for the whole build. Only this job sees what the
+  # release compiles.
+  released:
+    name: cargo check (as released)
     needs: changes
-    if: needs.changes.outputs.rust == 'true' && (needs.changes.outputs.check == 'true' || needs.changes.outputs.warm == 'true')
+    if: needs.changes.outputs.rust == 'true' && (needs.changes.outputs.warm == 'true' || needs.changes.outputs.check == 'true' && contains(format(' {0} ', needs.changes.outputs.crates), ' cctui-server '))
     runs-on: ubuntu-latest
     env:
       WARM_ONLY: ${{ needs.changes.outputs.check != 'true' }}
@@ -193,7 +351,6 @@ jobs:
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ env.RUST_VERSION }}
-          components: clippy
 
       - name: Keep only the pinned toolchain
         run: rustup toolchain list --quiet | awk -v pinned="$RUST_VERSION" '$1 != pinned && index($1, pinned "-") != 1 { print $1 }' | while read -r tc; do rustup toolchain uninstall "$tc"; done
@@ -208,16 +365,8 @@ jobs:
         with:
           save-if: ${{ env.SAVE_RUST_CACHE }}
 
-      # Always the whole workspace: a -p selection changes dependency features
-      # and recompiles them past the cache.
-      - name: cargo clippy
+      - name: cargo check
         if: steps.cached.outputs.cache-hit != 'true'
-        run: cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
-
-      # Test targets switch the test-support features on for the whole build, so
-      # only this one sees what the release compiles.
-      - name: cargo check (as released)
-        if: env.WARM_ONLY != 'true'
         run: cargo check -p cctui-server --bins --locked
 
       - name: Server crates depend only on the kernel
@@ -243,6 +392,9 @@ jobs:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
           POSTGRES_DB: cctui_test
+          # Every test connects anew, and hashing the password for it took 7 of 8 CPU
+          # seconds of the unoptimised test programs.
+          POSTGRES_HOST_AUTH_METHOD: trust
         ports:
           - 5432:5432
         options: >-
@@ -256,7 +408,9 @@ jobs:
       CCTUI_VAULT_KEY: deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef
       TEST_CCTUI_URL: http://localhost:8700
       TEST_ADMIN_TOKEN: test-admin
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      # A failed test names its line without debug info, which is a sixth of the build.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      RUSTC_WORKSPACE_WRAPPER: ${{ github.workspace }}/scripts/lint-rustc.sh
       WARM_ONLY: ${{ needs.changes.outputs.check != 'true' }}
       AFFECTED_CRATES: ${{ needs.changes.outputs.crates }}
       GROUP: ${{ matrix.group }}
@@ -271,6 +425,7 @@ jobs:
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ env.RUST_VERSION }}
+          components: clippy
 
       - name: Keep only the pinned toolchain
         run: rustup toolchain list --quiet | awk -v pinned="$RUST_VERSION" '$1 != pinned && index($1, pinned "-") != 1 { print $1 }' | while read -r tc; do rustup toolchain uninstall "$tc"; done
@@ -307,9 +462,10 @@ jobs:
 
       - name: cargo test --no-run
         if: steps.cached.outputs.cache-hit != 'true' && (env.WARM_ONLY == 'true' || steps.group.outputs.run == 'true')
+        shell: bash
         run: |
           read -ra args <<<"$BUILD_ARGS"
-          cargo test "${args[@]}" --locked --no-run --timings
+          cargo test "${args[@]}" --locked --no-run --timings 2>&1 | tee "$RUNNER_TEMP/build.log"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: steps.cached.outputs.cache-hit != 'true' && (env.WARM_ONLY == 'true' || steps.group.outputs.run == 'true')
@@ -383,6 +539,14 @@ jobs:
           git add --intent-to-add webui/src/lib/bindings
           if ! git diff --exit-code webui/src/lib/bindings webui/src/lib/scrubDetectors.generated.ts; then
             echo "::error::webui bindings are stale. Run 'make bindings' and commit the result."
+            exit 1
+          fi
+
+      - name: No lint findings
+        if: ${{ !cancelled() && env.WARM_ONLY != 'true' && steps.group.outputs.run == 'true' }}
+        run: |
+          if grep -E '^warning: `.*generated [0-9]+ warnings?' "$RUNNER_TEMP/build.log"; then
+            echo "::error::clippy or rustc warnings, listed in the build step above"
             exit 1
           fi
 
@@ -549,228 +713,6 @@ jobs:
         continue-on-error: true
         run: npm audit --audit-level=high
 
-  no-css-global:
-    name: no-css-global
-    needs: changes
-    if: needs.changes.outputs.check == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-
-      - name: Test the guard itself
-        run: bash scripts/no-css-global.test.sh
-
-      - name: Guard tests did not leak into this checkout
-        run: bash scripts/check-git-untouched.sh
-
-      - name: Reject new :global(...) overrides in webui Svelte files
-        run: |
-          base="${{ github.event.pull_request.base.sha }}"
-          head="${{ github.event.pull_request.head.sha }}"
-          if [ -z "$base" ]; then
-            base="${{ github.event.before }}"
-            head="$GITHUB_SHA"
-          fi
-          if [ -z "$base" ] || ! git cat-file -e "$base^{commit}" 2>/dev/null; then
-            base="$head^"
-          fi
-          bash scripts/no-css-global.sh "$base...$head"
-          bash scripts/no-native-confirm.test.sh && bash scripts/no-native-confirm.sh "$base...$head"
-
-  comment-refs:
-    name: comment-refs
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-
-      - name: Test the guard itself
-        run: bash scripts/check-comment-refs.test.sh
-
-      - name: Guard tests did not leak into this checkout
-        run: bash scripts/check-git-untouched.sh
-
-      - name: Reject ticket references in added comments
-        run: bash scripts/check-comment-refs.sh "origin/${{ github.base_ref }}"
-
-  migrations:
-    name: migrations
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-
-      - name: Test the guard itself
-        run: bash scripts/check-migrations.test.sh
-
-      - name: Reject legacy additions and package version collisions
-        run: bash scripts/check-migrations.sh
-
-      - name: Test the history guard itself
-        run: bash scripts/check-migration-history.test.sh
-
-      - name: Guard tests did not leak into this checkout
-        run: bash scripts/check-git-untouched.sh
-
-      - name: Reject rewritten released migrations and numbers another line uses
-        if: github.event_name == 'pull_request'
-        env:
-          BASE_REF: ${{ github.base_ref }}
-        run: bash scripts/check-migration-history.sh "origin/$BASE_REF"
-
-  pr-base:
-    name: pr-base
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Test the guard itself
-        run: bash scripts/check-pr-base.test.sh
-
-      - name: Only a version branch or Dependabot targets main
-        env:
-          BASE_REF: ${{ github.base_ref }}
-          HEAD_REF: ${{ github.head_ref }}
-        run: bash scripts/check-pr-base.sh "$BASE_REF" "$HEAD_REF"
-
-  forbidden-terms:
-    name: forbidden-terms
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-
-      - name: Test the guard itself
-        run: bash scripts/check-forbidden-terms.test.sh
-
-      - name: Guard tests did not leak into this checkout
-        run: bash scripts/check-git-untouched.sh
-
-      # Fork and bot PRs get no secrets, so an empty list skips.
-      - name: Reject private names in the PR's diffs and commit messages
-        env:
-          TERM_LIST: ${{ secrets.FORBIDDEN_TERMS }}
-          BASE_REF: ${{ github.base_ref }}
-        run: |
-          if [ -z "$TERM_LIST" ]; then
-            echo "::notice::FORBIDDEN_TERMS is not set; skipping"
-            exit 0
-          fi
-          list="$RUNNER_TEMP/forbidden-terms.txt"
-          printf '%s\n' "$TERM_LIST" >"$list"
-          while IFS= read -r entry; do
-            entry="${entry%$'\r'}"
-            [ -n "$entry" ] || continue
-            echo "::add-mask::$entry"
-            case "$entry" in re:* | lit:*) echo "::add-mask::${entry#*:}" ;; esac
-          done <"$list"
-          bash scripts/check-forbidden-terms.sh --patterns "$list" --range "origin/$BASE_REF..HEAD"
-
-  i18n-messages:
-    name: i18n-messages
-    needs: changes
-    if: needs.changes.outputs.check == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Reject i18n sentence fragments and locale key drift
-        run: bash scripts/check-i18n.test.sh
-
-  codex-contract:
-    name: codex-contract
-    needs: changes
-    if: needs.changes.outputs.check == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Protocol check self-test
-        run: bash scripts/check-codex-protocol.test.sh
-
-      - name: The retained app-server schema carries every method cctui uses
-        run: bash scripts/check-codex-protocol.sh
-
-      - name: Catalog check self-test
-        run: bash scripts/check-codex-schema-drift.test.sh
-
-  release-channel:
-    name: release-channel
-    needs: changes
-    if: needs.changes.outputs.check == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Map release tags to channels
-        run: bash scripts/release-channel.test.sh
-
-      - name: A release tag must equal the workspace version
-        run: bash scripts/release-version.test.sh
-
-      - name: The release gate refuses a commit without a green run
-        run: bash scripts/check-ci-green.test.sh
-
-      - name: Path scoping classifies changes
-        run: bash scripts/ci-changes.test.sh
-
-      - name: Crate scoping follows dependents and runs only their tests
-        run: bash scripts/affected-crates.test.sh
-
-      - name: The heavy wrapper caps local runs and stays out of CI's way
-        run: bash scripts/heavy.test.sh
-
-      - name: Release scoping picks what to rebuild
-        run: bash scripts/release-scope.test.sh
-
-      - name: Release packaging stages every distribution and target
-        run: bash scripts/release-build-bins.test.sh
-
-      - name: The release takes push CI's binaries or builds its own
-        run: bash scripts/release-ci-bins.test.sh
-
-      - name: The installer picks, checks and starts the right daemon
-        run: bash scripts/install.test.sh
-
-      - name: Darwin binaries get a pinned Mach-O UUID
-        run: bash scripts/pin-macho-uuid.test.sh
-
-      - name: Path scoping tests did not leak into this checkout
-        run: bash scripts/check-git-untouched.sh
-
-  local-seed:
-    name: local-seed
-    needs: changes
-    if: needs.changes.outputs.check == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: The fixture seeds only the stack this checkout started
-        run: bash deploy/local/fixture/seed.test.sh
-
   deploy-tests:
     name: deploy tests
     needs: changes
@@ -893,30 +835,13 @@ jobs:
           grep -qF 'no agent CLI installed in this image' <<<"$out" \
             || { echo "::error::no warning printed"; exit 1; }
 
-  actionlint:
-    name: actionlint
-    needs: changes
-    if: needs.changes.outputs.check == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install actionlint
-        run: |
-          bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.7/scripts/download-actionlint.bash) 1.7.7
-
-      - name: actionlint
-        run: ./actionlint -color
-
   # rust-cache and setup-zig save a new entry per lock hash or run, and tag
   # runs' buildkit caches are only readable by that tag: keep the newest entry
   # per kind on this branch and the latest tag's. Never fails the run, which
   # check-ci-green.sh requires to succeed.
   cache-prune:
     name: prune superseded caches
-    needs: [changes, clippy, test, audit, webui, webui-test, webui-build, e2e]
+    needs: [changes, released, test, audit, webui, webui-test, webui-build, e2e]
     if: always() && needs.changes.outputs.save == 'true'
     runs-on: ubuntu-latest
     continue-on-error: true
@@ -954,27 +879,16 @@ jobs:
     if: always()
     needs:
       - changes
-      - fmt
-      - biome
-      - clippy
+      - guards
+      - released
       - test
       - webui
       - webui-test
       - webui-build
       - e2e
       - audit
-      - no-css-global
-      - comment-refs
-      - migrations
-      - pr-base
-      - forbidden-terms
-      - i18n-messages
-      - codex-contract
-      - release-channel
-      - local-seed
       - deploy-tests
       - worker-agents
-      - actionlint
     runs-on: ubuntu-latest
     steps:
       - name: Every job passed or was skipped

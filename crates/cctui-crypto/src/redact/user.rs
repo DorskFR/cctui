@@ -146,6 +146,15 @@ impl UserLiterals {
         self.values.iter().any(|v| v == value)
     }
 
+    /// The start of an echo in `s` that begins before `cut` and ends after it.
+    fn straddling(&self, s: &str, cut: usize) -> Option<usize> {
+        let echoes = self.values.iter().filter_map(|v| {
+            let from = s.floor_char_boundary(cut.saturating_sub(v.len() - 1));
+            s[from..].find(v.as_str()).map(|at| from + at).filter(|&at| at < cut)
+        });
+        echoes.min()
+    }
+
     fn mask<'a>(&self, s: Cow<'a, str>) -> (Cow<'a, str>, usize) {
         let mut out = s;
         let mut count = 0;
@@ -186,13 +195,20 @@ fn stream_hold_from(s: &str, literals: &UserLiterals) -> usize {
 }
 
 /// Splits streamed text `s` into what can be shown now, masked, and what must
-/// wait for the next chunk because a tag or an echo may straddle the cut.
-/// Feed the held part back in front of the next chunk.
+/// wait for the next chunk.
+///
+/// A tag or an echo may straddle the cut. The held part is raw: feed it back in
+/// front of the next chunk, never show it.
 #[must_use]
 pub fn split_streamed(s: &str, literals: &UserLiterals) -> (String, String) {
-    let (masked, _) = mask_user_text(s, literals);
-    let cut = stream_hold_from(&masked, literals);
-    (masked[..cut].to_owned(), masked[cut..].to_owned())
+    let (text, _) = mask_spans(s);
+    let mut cut = stream_hold_from(&text, literals);
+    // Never cut through an echo: the shown half would be raw.
+    while let Some(start) = literals.straddling(&text, cut) {
+        cut = start;
+    }
+    let (ready, hold) = text.split_at(cut);
+    (literals.mask(Cow::Borrowed(ready)).0.into_owned(), hold.to_owned())
 }
 
 /// Adds the value of every tagged span found in any string leaf of `value`.
@@ -249,6 +265,8 @@ fn walk(value: &mut Value, literals: &UserLiterals, structural: bool) -> usize {
 }
 
 #[cfg(test)]
+mod every_case;
+#[cfg(test)]
 mod tests {
     use serde_json::json;
 
@@ -260,66 +278,8 @@ mod tests {
     }
 
     #[test]
-    fn a_single_span_is_masked_with_its_tags() {
-        assert_eq!(masked("pw is <redacted>hunter2-xyz</redacted> ok"), "pw is [REDACTED:user] ok");
-    }
-
-    #[test]
-    fn several_spans_are_each_masked() {
-        assert_eq!(
-            masked("<redacted>a</redacted> and <redacted>bcde</redacted>!"),
-            "[REDACTED:user] and [REDACTED:user]!"
-        );
-    }
-
-    #[test]
     fn a_multiline_span_is_masked() {
         assert_eq!(masked("x <redacted>line1\nline2\r\n</redacted> y"), "x [REDACTED:user] y");
-    }
-
-    #[test]
-    fn tags_match_case_insensitively() {
-        assert_eq!(
-            masked("<ReDaCtEd>v</REDACTED> <REDACTED>w</redacted>"),
-            "[REDACTED:user] [REDACTED:user]"
-        );
-    }
-
-    #[test]
-    fn the_first_close_ends_a_span() {
-        assert_eq!(
-            masked("<redacted>a<redacted>b</redacted>c</redacted>"),
-            "[REDACTED:user]c</redacted>"
-        );
-    }
-
-    #[test]
-    fn an_unclosed_span_is_left_as_written() {
-        let s = "keep <redacted>this open";
-        assert_eq!(masked(s), s);
-        assert!(matches!(mask_user_spans(s), Cow::Borrowed(_)));
-        assert_eq!(masked("<redacted>x</redacted> <redacted>y"), "[REDACTED:user] <redacted>y");
-    }
-
-    #[test]
-    fn an_empty_span_does_nothing() {
-        let s = "a <redacted></redacted> b";
-        assert_eq!(masked(s), s);
-        assert!(user_span_values(s).is_empty());
-    }
-
-    #[test]
-    fn masking_is_idempotent() {
-        let once = masked("a <redacted>secret-value</redacted> b");
-        assert_eq!(masked(&once), once);
-        let mut lits = UserLiterals::new();
-        lits.insert("secret-value");
-        let (twice, n) = mask_user_text(&once, &lits);
-        assert_eq!(twice, once);
-        assert_eq!(n, 0);
-        let mut v = json!(once.clone());
-        assert_eq!(redact_json(&mut v, &compile(true, &[], b"k")), 0);
-        assert_eq!(v, json!(once));
     }
 
     #[test]
@@ -388,29 +348,6 @@ mod tests {
     }
 
     #[test]
-    fn an_echo_split_across_chunks_never_shows() {
-        let mut lits = UserLiterals::new();
-        lits.insert("hunter2-xyz");
-        let out = streamed(&["Using hun", "ter2-x", "yz now."], &lits);
-        let joined = out.concat();
-        assert_eq!(joined, "Using [REDACTED:user] now.");
-        for (i, emit) in out.iter().enumerate() {
-            for frag in ["hun", "ter2", "yz"] {
-                assert!(!emit.contains(frag), "chunk {i} shows {frag:?}: {out:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn a_tag_split_across_chunks_never_shows_its_value() {
-        let chunks = ["pw <red", "acted>hunter", "2-xyz</reda", "cted> ok"];
-        let out = streamed(&chunks, &UserLiterals::new());
-        assert_eq!(out.concat(), "pw [REDACTED:user] ok");
-        assert!(out.iter().all(|e| !e.contains("hunter")), "{out:?}");
-        assert_eq!(out[0], "pw ");
-    }
-
-    #[test]
     fn plain_streamed_text_is_not_held() {
         let mut lits = UserLiterals::new();
         lits.insert("hunter2-xyz");
@@ -433,10 +370,5 @@ mod tests {
         let v = json!({"payload": {"text": "go <redacted>hunter2-xyz</redacted>"}, "n": [1, "x"]});
         collect_user_literals(&v, &mut lits);
         assert!(lits.contains("hunter2-xyz"));
-    }
-
-    #[test]
-    fn multibyte_text_around_a_span_survives() {
-        assert_eq!(masked("é<REDACTED>ü</redacted>漢"), "é[REDACTED:user]漢");
     }
 }

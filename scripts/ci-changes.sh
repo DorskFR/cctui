@@ -7,7 +7,7 @@
 # area of a spec (its filename up to the first dash, e.g. tiles-docks → tile).
 set -euo pipefail
 
-keys=(ci rust webui deps schema deploy worker e2e)
+keys=(ci rust webui deps schema deploy worker e2e scripts)
 
 if [ "${1:-}" = "--all" ]; then
   for k in "${keys[@]}"; do echo "$k=true"; done
@@ -75,13 +75,13 @@ names_e2e_area() {
   return 1
 }
 
-ci=false rust=false webui=false deps=false schema=false deploy=false worker=false e2e=false
+ci=false rust=false webui=false deps=false schema=false deploy=false worker=false e2e=false scripts=false
 rust_files=()
 while IFS= read -r f; do
   [ -n "$f" ] || continue
   case "$f" in
     .github/workflows/ci.yml | .github/actions/* | scripts/ci-changes.sh | scripts/ci-tested-tree.sh \
-      | scripts/affected-crates.sh) ci=true ;;
+      | scripts/affected-crates.sh | scripts/lint-rustc.sh) ci=true ;;
   esac
   case "$f" in
     Cargo.toml | Cargo.lock)
@@ -96,6 +96,9 @@ while IFS= read -r f; do
       | webui/scripts/gen-bindings.sh | webui/scripts/gen-scrub-detectors.mjs)
       rust=true rust_files+=("$f")
       ;;
+  esac
+  case "$f" in
+    scripts/* | .github/*) scripts=true ;;
   esac
   case "$f" in
     .cargo/*) deps=true ;;
@@ -141,3 +144,4 @@ echo "schema=$schema"
 echo "deploy=$deploy"
 echo "worker=$worker"
 echo "e2e=$e2e"
+echo "scripts=$scripts"

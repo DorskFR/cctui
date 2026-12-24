@@ -3,10 +3,10 @@
 use super::GET;
 use crate::authz::Routes;
 use axum::http::Method;
-use axum::routing::{delete, get, patch, post};
 use cctui_server_kernel::auth;
 use cctui_server_kernel::authz::Authn;
 use cctui_server_kernel::authz::Authz::{Authenticated, Scope as ScopeAz};
+use cctui_server_kernel::routing::{delete, erase, get, patch, post};
 
 pub(super) fn register(r: Routes) -> Routes {
     r.add_minting(
@@ -39,8 +39,9 @@ pub(super) fn register(r: Routes) -> Routes {
         &[GET, Method::POST],
         "/users/{id}/keys",
         "List or mint a user's API keys (self or admin).",
-        get(cctui_server_accounts::identity::admin::list_user_keys::<crate::state::AppState>)
-            .post(cctui_server_accounts::identity::admin::mint_user_key::<crate::state::AppState>),
+        get(cctui_server_accounts::identity::admin::list_user_keys::<crate::state::AppState>).post(
+            erase(cctui_server_accounts::identity::admin::mint_user_key::<crate::state::AppState>),
+        ),
         Authn::Bearer,
         // In-handler: self or admin; a mint needs a human credential and is
         // capped at the ceiling ∩ the caller's scopes.

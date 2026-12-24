@@ -397,6 +397,16 @@ async fn the_followup_gets_the_messages_and_the_wake_still_to_come() {
     cleanup(&f).await;
 }
 
+<<<<<<< 34649d7e1a72d2ff028457eebfad7cb8a2229275
+/// A scheduled message that went to a follow-up which is still to come up.
+async fn handed_to_a_followup(f: &Fixture) -> (Uuid, Uuid, super::Op) {
+    use cctui_server_sessions::inbox::claim::mark_delivered;
+    let event = schedule(f, "nightly").await;
+    let row = cctui_server_sessions::scheduled_messages::claim_one(&f.pool, &f.source, event)
+        .await
+        .unwrap()
+        .unwrap();
+=======
 #[tokio::test]
 async fn a_scheduled_message_comes_back_when_its_followup_never_starts() {
     use cctui_server_sessions::inbox::claim::mark_delivered;
@@ -404,6 +414,7 @@ async fn a_scheduled_message_comes_back_when_its_followup_never_starts() {
     let Some(f) = fixture("followup_op_gives_back").await else { return };
     let event = schedule(&f, "nightly").await;
     let row = claim_one(&f.pool, &f.source, event).await.unwrap().unwrap();
+>>>>>>> 7b36ebb370b3f0390c57a15632dcf0ced6eedc43
     let key = format!("auto:{}", row.turn_id);
     let new = NewOp {
         source: &f.source,
@@ -416,6 +427,106 @@ async fn a_scheduled_message_comes_back_when_its_followup_never_starts() {
     };
     let Begun::Started(op) = begin(&f.pool, &new).await.unwrap() else { panic!("a new op") };
     mark_delivered(&f.pool, row.held(), &f.source, "followup").await.unwrap();
+<<<<<<< 34649d7e1a72d2ff028457eebfad7cb8a2229275
+    (event, row.turn_id, op)
+}
+
+async fn event_state(f: &Fixture, event: Uuid) -> (String, Option<String>) {
+    sqlx::query_as("SELECT status, last_error FROM inbox_events WHERE id = $1")
+        .bind(event)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_scheduled_message_comes_back_when_the_daemon_refuses_its_followup() {
+    let Some(f) = fixture("followup_op_gives_back").await else { return };
+    let (event, turn, op) = handed_to_a_followup(&f).await;
+    sqlx::query(
+        "INSERT INTO machine_launches (command_id, session_id, machine_id, user_id, \
+             acting_user_id, adapter_id, working_dir, state) \
+         VALUES ($1, $2, $3, $4, $4, 'codex', '/w', 'refused')",
+    )
+    .bind(op.command_id)
+    .bind(Uuid::new_v4().to_string())
+    .bind(f.machine)
+    .bind(f.user)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
+    super::fail_launch(&f.state, op.command_id, "no such folder").await.unwrap();
+
+    let state = event_state(&f, event).await;
+    assert_eq!(state, ("pending".to_owned(), Some("no such folder".to_owned())));
+    let again =
+        cctui_server_sessions::scheduled_messages::claim_one(&f.pool, &f.source, event).await;
+    assert_eq!(again.unwrap().unwrap().turn_id, turn, "the failed op is found: sent in place");
+    cleanup(&f).await;
+}
+
+#[tokio::test]
+async fn a_followup_that_may_still_start_leaves_its_message_to_the_user() {
+    let Some(f) = fixture("followup_op_unsure").await else { return };
+    let (event, _, op) = handed_to_a_followup(&f).await;
+    launched_to(&f, &op).await;
+
+    super::fail(&f.state, op.id, NOT_REGISTERED).await.unwrap();
+    cctui_server_sessions::followup::sweep(&f.state).await;
+
+    let (status, error) = event_state(&f, event).await;
+    assert_eq!(status, "dead", "two sessions must not do the same work");
+    let error = error.unwrap();
+    assert!(error.contains(NOT_REGISTERED) && error.contains("may still start"), "{error}");
+    let mut notices: Vec<String> = Vec::new();
+    for _ in 0..100 {
+        notices = sqlx::query_scalar(
+            "SELECT body FROM notifications WHERE user_id = $1 AND session_id = $2",
+        )
+        .bind(f.user)
+        .bind(&f.source)
+        .fetch_all(&f.pool)
+        .await
+        .unwrap();
+        if !notices.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(matches!(&notices[..], [one] if one.contains("may still start")), "{notices:?}");
+    let sent =
+        cctui_server_sessions::scheduled_messages::claim_one(&f.pool, &f.source, event).await;
+    assert!(sent.unwrap().is_some(), "the user can still send it");
+    cleanup(&f).await;
+}
+
+#[tokio::test]
+async fn cancelling_a_queued_followup_cancels_its_scheduled_message() {
+    let Some(f) = fixture("followup_op_cancelled").await else { return };
+    let (event, _, op) = handed_to_a_followup(&f).await;
+    let queued = session(&f.pool, f.user, f.machine).await;
+    sqlx::query("UPDATE sessions SET status = 'queued' WHERE id = $1")
+        .bind(&queued)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE session_followup_ops SET state = 'queued', queued_session_id = $2 WHERE id = $1",
+    )
+    .bind(op.id)
+    .bind(&queued)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
+    cctui_server_sessions::routes::spawn::discard_draft(State(f.state.clone()), Path(queued))
+        .await
+        .unwrap();
+    cctui_server_sessions::followup::sweep(&f.state).await;
+
+    assert_eq!(event_state(&f, event).await.0, "cancelled");
+=======
 
     super::fail(&f.state, op.id, NOT_REGISTERED).await.unwrap();
 
@@ -428,6 +539,7 @@ async fn a_scheduled_message_comes_back_when_its_followup_never_starts() {
     assert_eq!((status.as_str(), error.as_deref(), attempts), ("pending", Some(NOT_REGISTERED), 1));
     let again = claim_one(&f.pool, &f.source, event).await.unwrap().unwrap();
     assert_eq!(again.turn_id, row.turn_id, "the failed follow-up is found, so it is sent in place");
+>>>>>>> 7b36ebb370b3f0390c57a15632dcf0ced6eedc43
     cleanup(&f).await;
 }
 

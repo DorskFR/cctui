@@ -2,9 +2,9 @@
 
 use crate::authz::Routes;
 use axum::http::Method;
-use axum::routing::post;
 use cctui_server_kernel::authz::Authn;
 use cctui_server_kernel::authz::Authz::Write;
+use cctui_server_kernel::routing::post;
 
 pub(super) fn register(r: Routes) -> Routes {
     r

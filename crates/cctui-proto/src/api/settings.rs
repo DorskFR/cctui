@@ -1,6 +1,7 @@
 //! `/api/v1/settings` (per-user blob) and `/api/v1/admin/settings/*`
 //! (admin-editable server settings).
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 #[cfg(test)]
@@ -14,10 +15,30 @@ pub struct SettingsPayload {
     pub version: i32,
     pub data: Value,
     /// Opaque marker of the stored row this copy was read from. A `PUT` carrying
-    /// one is refused with `409` once another write has landed since.
+    /// one is refused with `409` once another write has landed since; a `PUT`
+    /// without one is refused with `428` when a row is stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub revision: Option<String>,
+}
+
+/// Your settings as they were between two changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct SettingsVersion {
+    #[cfg_attr(test, ts(type = "number"))]
+    pub id: i64,
+    pub saved_at: DateTime<Utc>,
+    pub replaced_at: DateTime<Utc>,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub bytes: i64,
+}
+
+/// `GET /settings/history`, newest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct SettingsHistory {
+    pub versions: Vec<SettingsVersion>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -3,10 +3,10 @@
 use super::GET;
 use crate::authz::Routes;
 use axum::http::Method;
-use axum::routing::{get, patch, post};
 use cctui_server_kernel::auth;
 use cctui_server_kernel::authz::Authn;
 use cctui_server_kernel::authz::Authz::{Authenticated, Scope as ScopeAz};
+use cctui_server_kernel::routing::{erase, get, patch, post};
 
 pub(super) fn register(r: Routes) -> Routes {
     r.add(
@@ -93,11 +93,11 @@ pub(super) fn register(r: Routes) -> Routes {
                 crate::state::AppState,
             >,
         )
-        .delete(
+        .delete(erase(
             cctui_server_dispatch::targets::dispatcher_management::delete_dispatcher::<
                 crate::state::AppState,
             >,
-        ),
+        )),
         Authn::Bearer,
         ScopeAz(auth::Scope::Enroll),
     )

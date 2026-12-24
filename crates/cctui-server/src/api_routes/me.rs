@@ -3,13 +3,13 @@
 use super::GET;
 use crate::authz::Routes;
 use axum::http::Method;
-use axum::routing::{delete, get, post, put};
 use cctui_server_kernel::auth;
 use cctui_server_kernel::authz::Authz::{self, Authenticated, Scope as ScopeAz};
 use cctui_server_kernel::authz::{Action, Authn, IdFrom, ResourceKind};
+use cctui_server_kernel::routing::{delete, get, post, put};
 
 pub(super) fn register(r: Routes) -> Routes {
-    let r = register_hidden_owners(r);
+    let r = register_settings(register_hidden_owners(r));
     r.add(
         &[GET],
         "/me",
@@ -25,46 +25,6 @@ pub(super) fn register(r: Routes) -> Routes {
         delete(cctui_server_accounts::identity::me::revoke_current_key::<crate::state::AppState>),
         Authn::Bearer,
         Authenticated,
-    )
-    .add(
-        &[GET],
-        "/settings",
-        "Get your user settings.",
-        get(cctui_server_sessions::routes::settings::get_settings::<crate::state::AppState>),
-        Authn::Bearer,
-        Authenticated,
-    )
-    .add(
-        &[Method::PUT],
-        "/settings",
-        "Replace your user settings.",
-        put(cctui_server_sessions::routes::settings::put_settings::<crate::state::AppState>),
-        Authn::Bearer,
-        Authz::Write,
-    )
-    .add(
-        &[Method::POST],
-        "/settings/rescrub",
-        "Start a privacy scan over your stored events; returns its job.",
-        post(cctui_server_sessions::routes::privacy_scan::start::<crate::state::AppState>),
-        Authn::Bearer,
-        Authz::Write,
-    )
-    .add(
-        &[GET],
-        "/settings/rescrub",
-        "Your most recent privacy scan job, running or finished.",
-        get(cctui_server_sessions::routes::privacy_scan::latest::<crate::state::AppState>),
-        Authn::Bearer,
-        Authenticated,
-    )
-    .add(
-        &[Method::POST],
-        "/settings/rescrub/cancel",
-        "Cancel your running privacy scan.",
-        post(cctui_server_sessions::routes::privacy_scan::cancel::<crate::state::AppState>),
-        Authn::Bearer,
-        Authz::Write,
     )
     .add(
         &[GET],
@@ -133,5 +93,64 @@ fn register_hidden_owners(r: Routes) -> Routes {
         delete(cctui_server_sessions::routes::hidden_owners::unhide::<crate::state::AppState>),
         Authn::Bearer,
         ScopeAz(auth::Scope::Admin),
+    )
+}
+
+fn register_settings(r: Routes) -> Routes {
+    r.add(
+        &[GET],
+        "/settings",
+        "Get your user settings.",
+        get(cctui_server_sessions::routes::settings::get_settings::<crate::state::AppState>),
+        Authn::Bearer,
+        Authenticated,
+    )
+    .add(
+        &[Method::PUT],
+        "/settings",
+        "Replace your user settings.",
+        put(cctui_server_sessions::routes::settings::put_settings::<crate::state::AppState>),
+        Authn::Bearer,
+        Authz::Write,
+    )
+    .add(
+        &[GET],
+        "/settings/history",
+        "Your earlier settings, newest first.",
+        get(cctui_server_sessions::routes::settings_history::list::<crate::state::AppState>),
+        Authn::Bearer,
+        Authz::Human,
+    )
+    .add(
+        &[Method::POST],
+        "/settings/history/{id}/restore",
+        "Put an earlier version of your settings back.",
+        post(cctui_server_sessions::routes::settings_history::restore::<crate::state::AppState>),
+        Authn::Bearer,
+        Authz::Write,
+    )
+    .add(
+        &[Method::POST],
+        "/settings/rescrub",
+        "Start a privacy scan over your stored events; returns its job.",
+        post(cctui_server_sessions::routes::privacy_scan::start::<crate::state::AppState>),
+        Authn::Bearer,
+        Authz::Write,
+    )
+    .add(
+        &[GET],
+        "/settings/rescrub",
+        "Your most recent privacy scan job, running or finished.",
+        get(cctui_server_sessions::routes::privacy_scan::latest::<crate::state::AppState>),
+        Authn::Bearer,
+        Authenticated,
+    )
+    .add(
+        &[Method::POST],
+        "/settings/rescrub/cancel",
+        "Cancel your running privacy scan.",
+        post(cctui_server_sessions::routes::privacy_scan::cancel::<crate::state::AppState>),
+        Authn::Bearer,
+        Authz::Write,
     )
 }
