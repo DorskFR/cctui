@@ -1,5 +1,5 @@
 use axum::http::Method;
-use axum::routing::{get, post};
+use cctui_server_kernel::routing::{erase, get, post};
 
 use crate::authz::Routes;
 use cctui_server_kernel::authz::Authn;
@@ -19,7 +19,7 @@ pub(super) fn register(r: Routes) -> Routes {
         "/webhooks",
         "List your inbound webhooks, or create one and read its secret once.",
         get(cctui_server_sessions::routes::hooks::list::<crate::state::AppState>)
-            .post(cctui_server_sessions::routes::hooks::create::<crate::state::AppState>),
+            .post(erase(cctui_server_sessions::routes::hooks::create::<crate::state::AppState>)),
         Authn::Bearer,
         Authenticated,
     )
@@ -28,8 +28,8 @@ pub(super) fn register(r: Routes) -> Routes {
         "/webhooks/{id}",
         "Read, replace or delete one inbound webhook.",
         get(cctui_server_sessions::routes::hooks::get_one::<crate::state::AppState>)
-            .put(cctui_server_sessions::routes::hooks::update::<crate::state::AppState>)
-            .delete(cctui_server_sessions::routes::hooks::delete::<crate::state::AppState>),
+            .put(erase(cctui_server_sessions::routes::hooks::update::<crate::state::AppState>))
+            .delete(erase(cctui_server_sessions::routes::hooks::delete::<crate::state::AppState>)),
         Authn::Bearer,
         Authenticated,
     )

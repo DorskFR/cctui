@@ -1,6 +1,6 @@
 use axum::extract::DefaultBodyLimit;
 use axum::http::Method;
-use axum::routing::{get, post, put};
+use cctui_server_kernel::routing::{erase, get, post, put};
 
 use crate::authz::Routes;
 use cctui_server_kernel::authz::Authn;
@@ -12,7 +12,7 @@ pub(super) fn register(r: Routes) -> Routes {
         "/presets",
         "List your launch presets, or save one.",
         get(cctui_server_sessions::routes::presets::list::<crate::state::AppState>)
-            .post(cctui_server_sessions::routes::presets::create::<crate::state::AppState>),
+            .post(erase(cctui_server_sessions::routes::presets::create::<crate::state::AppState>)),
         Authn::Bearer,
         Authenticated,
     )
@@ -21,8 +21,10 @@ pub(super) fn register(r: Routes) -> Routes {
         "/presets/{id}",
         "Read, replace or delete one launch preset.",
         get(cctui_server_sessions::routes::presets::get_one::<crate::state::AppState>)
-            .put(cctui_server_sessions::routes::presets::update::<crate::state::AppState>)
-            .delete(cctui_server_sessions::routes::presets::delete::<crate::state::AppState>),
+            .put(erase(cctui_server_sessions::routes::presets::update::<crate::state::AppState>))
+            .delete(erase(
+                cctui_server_sessions::routes::presets::delete::<crate::state::AppState>,
+            )),
         Authn::Bearer,
         Authenticated,
     )

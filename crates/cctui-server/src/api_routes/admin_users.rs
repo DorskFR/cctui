@@ -3,10 +3,10 @@
 use super::GET;
 use crate::authz::Routes;
 use axum::http::Method;
-use axum::routing::{delete, get, patch, post};
 use cctui_server_kernel::auth;
 use cctui_server_kernel::authz::Authz::Scope as ScopeAz;
 use cctui_server_kernel::authz::{Authn, Authz};
+use cctui_server_kernel::routing::{delete, erase, get, patch, post};
 
 pub(super) fn register(r: Routes) -> Routes {
     let r = r.add(
@@ -14,7 +14,7 @@ pub(super) fn register(r: Routes) -> Routes {
         "/admin/users/{id}",
         "Revoke or update a user (admin).",
         delete(cctui_server_accounts::identity::admin::revoke_user::<crate::state::AppState>)
-            .patch(cctui_server_accounts::identity::admin::update_user::<crate::state::AppState>),
+            .patch(erase(cctui_server_accounts::identity::admin::update_user::<crate::state::AppState>)),
         Authn::Bearer,
         ScopeAz(auth::Scope::Admin),
     )
@@ -97,8 +97,8 @@ pub(super) fn register(r: Routes) -> Routes {
         "/admin/users/{id}/dispatch-policy",
         "Get, replace or remove a user's dispatch policy (admin).",
         get(cctui_server_dispatch::routes::dispatch_policy::get_policy::<crate::state::AppState>)
-            .put(cctui_server_dispatch::routes::dispatch_policy::set_policy::<crate::state::AppState>)
-            .delete(cctui_server_dispatch::routes::dispatch_policy::delete_policy::<crate::state::AppState>),
+            .put(erase(cctui_server_dispatch::routes::dispatch_policy::set_policy::<crate::state::AppState>))
+            .delete(erase(cctui_server_dispatch::routes::dispatch_policy::delete_policy::<crate::state::AppState>)),
         Authn::Bearer,
         ScopeAz(auth::Scope::Admin),
     );
@@ -111,9 +111,9 @@ fn machines(r: Routes) -> Routes {
         "/admin/machines/{id}",
         "Revoke or rename a machine (admin).",
         delete(cctui_server_accounts::identity::admin::revoke_machine::<crate::state::AppState>)
-            .patch(
+            .patch(erase(
                 cctui_server_accounts::identity::admin::rename_machine::<crate::state::AppState>,
-            ),
+            )),
         Authn::Bearer,
         ScopeAz(auth::Scope::Admin),
     )

@@ -1,4 +1,4 @@
-use axum::routing::get;
+use cctui_server_kernel::routing::get;
 
 use super::GET;
 use crate::authz::Routes;

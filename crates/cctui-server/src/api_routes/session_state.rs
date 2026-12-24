@@ -3,8 +3,8 @@
 use super::{sess_read, sess_write};
 use crate::authz::Routes;
 use axum::http::Method;
-use axum::routing::{get, patch, post, put};
 use cctui_server_kernel::authz::Authn;
+use cctui_server_kernel::routing::{erase, get, patch, post, put};
 
 pub(super) fn register(r: Routes) -> Routes {
     let r = r
@@ -126,11 +126,11 @@ fn register_policies(r: Routes) -> Routes {
         get(cctui_server_sessions::routes::session_settings::get_session_settings::<
             crate::state::AppState,
         >)
-        .put(
+        .put(erase(
             cctui_server_sessions::routes::session_settings::put_session_settings::<
                 crate::state::AppState,
             >,
-        ),
+        )),
         Authn::Bearer,
         sess_write(),
     )
@@ -139,9 +139,9 @@ fn register_policies(r: Routes) -> Routes {
         "/sessions/{id}/tool-guard",
         "Read or toggle the session's gateway tool-guard bypass.",
         get(cctui_server_accounts::routes::tool_guard::get_tool_guard::<crate::state::AppState>)
-            .put(
+            .put(erase(
                 cctui_server_accounts::routes::tool_guard::put_tool_guard::<crate::state::AppState>,
-            ),
+            )),
         Authn::Bearer,
         sess_write(),
     )

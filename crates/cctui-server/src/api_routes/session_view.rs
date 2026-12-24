@@ -4,8 +4,8 @@ use super::{GET, sess_read, sess_write};
 use crate::authz::Routes;
 use crate::routes;
 use axum::http::Method;
-use axum::routing::{get, patch};
 use cctui_server_kernel::authz::Authn;
+use cctui_server_kernel::routing::{get, patch};
 use cctui_server_sessions::routes::{attachments, diagnose, fs, sessions};
 
 pub(super) fn register(r: Routes) -> Routes {

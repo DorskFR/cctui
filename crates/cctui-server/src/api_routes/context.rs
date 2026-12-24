@@ -3,9 +3,9 @@
 use super::{GET, sess_read, sess_write};
 use crate::authz::Routes;
 use axum::http::Method;
-use axum::routing::{get, patch, post};
 use cctui_server_kernel::authz::Authn;
 use cctui_server_kernel::authz::Authz::Human;
+use cctui_server_kernel::routing::{erase, get, patch, post};
 
 pub(super) fn register(r: Routes) -> Routes {
     history_and_groups(r)
@@ -14,12 +14,14 @@ pub(super) fn register(r: Routes) -> Routes {
             "/context",
             "List the caller's context items, create one, or edit the match of many at once.",
             get(cctui_server_sessions::routes::context::list_items::<crate::state::AppState>)
-                .post(cctui_server_sessions::routes::context::create_item::<crate::state::AppState>)
-                .patch(
+                .post(erase(
+                    cctui_server_sessions::routes::context::create_item::<crate::state::AppState>,
+                ))
+                .patch(erase(
                     cctui_server_sessions::routes::context::reach::bulk_update::<
                         crate::state::AppState,
                     >,
-                ),
+                )),
             Authn::Bearer,
             Human,
         )
@@ -36,9 +38,9 @@ pub(super) fn register(r: Routes) -> Routes {
             "/context/{id}",
             "Edit or delete a context item.",
             patch(cctui_server_sessions::routes::context::update_item::<crate::state::AppState>)
-                .delete(
+                .delete(erase(
                     cctui_server_sessions::routes::context::delete_item::<crate::state::AppState>,
-                ),
+                )),
             Authn::Bearer,
             Human,
         )
@@ -94,11 +96,11 @@ fn history_and_groups(r: Routes) -> Routes {
         "/context/groups",
         "List the caller's machine groups, or create one.",
         get(cctui_server_sessions::routes::context::groups::list_groups::<crate::state::AppState>)
-            .post(
+            .post(erase(
                 cctui_server_sessions::routes::context::groups::create_group::<
                     crate::state::AppState,
                 >,
-            ),
+            )),
         Authn::Bearer,
         Human,
     )
@@ -109,9 +111,9 @@ fn history_and_groups(r: Routes) -> Routes {
         patch(
             cctui_server_sessions::routes::context::groups::update_group::<crate::state::AppState>,
         )
-        .delete(
+        .delete(erase(
             cctui_server_sessions::routes::context::groups::delete_group::<crate::state::AppState>,
-        ),
+        )),
         Authn::Bearer,
         Human,
     )

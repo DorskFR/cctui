@@ -4,10 +4,10 @@ use super::GET;
 use crate::authz::Routes;
 use crate::routes;
 use axum::http::Method;
-use axum::routing::{get, post};
 use cctui_server_kernel::auth;
 use cctui_server_kernel::authz::Authn;
 use cctui_server_kernel::authz::Authz::{Authenticated, Scope as ScopeAz};
+use cctui_server_kernel::routing::{get, post};
 
 pub(super) fn register(r: Routes) -> Routes {
     r
