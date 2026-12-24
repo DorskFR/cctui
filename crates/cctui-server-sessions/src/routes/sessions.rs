@@ -3792,15 +3792,10 @@ pub async fn send_message<S: SessionsContext>(
     // worker with a fresh valid token rather than empty env.
     let env = state.resume_env_for_session(&session_id).await;
     let command_id = uuid::Uuid::new_v4();
-    crate::commands::track_command(
-        state.pending_commands(),
-        command_id,
-        Some(session_id.clone()),
-        None,
-    );
-    let dispatch = crate::bus::dispatch(
+    let dispatch = crate::ws::send_tracked(
         &state,
         &session_id,
+        command_id,
         cctui_proto::adapter::AdapterCommand::Reply {
             local_id: session_id.clone(),
             recover_auth: crate::auto_resume::should_recover_gateway_auth(&state, &session_id)
@@ -3823,15 +3818,7 @@ pub async fn send_message<S: SessionsContext>(
         tracing::warn!(%session_id, %err, "message dispatch failed");
         return Err(AppError::new(status, err.to_string()));
     }
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(cctui_proto::api::SpawnResponse {
-            command_id,
-            status: "dispatched".into(),
-            account: None,
-            session_id: None,
-        }),
-    ))
+    Ok(crate::ws::dispatched(command_id))
 }
 
 /// The answer to a key that is no person's, when its message was held.
@@ -4039,15 +4026,10 @@ pub async fn dispatch_interrupt<S: SessionsContext>(
     {
         tracing::warn!(%err, session_id = %session_id, "lifecycle event insert failed");
     }
-    crate::commands::track_command(
-        state.pending_commands(),
-        command_id,
-        Some(session_id.to_owned()),
-        None,
-    );
-    let dispatch = crate::bus::dispatch(
+    let dispatch = crate::ws::send_tracked(
         state,
         session_id,
+        command_id,
         cctui_proto::adapter::AdapterCommand::Interrupt {
             local_id: session_id.to_owned(),
             command_id: Some(command_id),
@@ -4055,19 +4037,9 @@ pub async fn dispatch_interrupt<S: SessionsContext>(
     )
     .await;
     if let Err(err) = dispatch {
-        use crate::bus::BusError;
         state.pending_commands().remove(&command_id);
         tracing::warn!(%session_id, %err, "interrupt dispatch failed");
-        let (status, message) = match err {
-            BusError::NotFound => (StatusCode::NOT_FOUND, err.to_string()),
-            BusError::Timeout => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "the daemon is not reading its connection; the interrupt was not delivered"
-                    .to_owned(),
-            ),
-            _ => (StatusCode::SERVICE_UNAVAILABLE, err.to_string()),
-        };
-        return Err(AppError::new(status, message));
+        return Err(crate::ws::undelivered(&err, "interrupt"));
     }
     tracing::info!(session_id = %session_id, %command_id, "session interrupted");
     Ok(command_id)
@@ -4079,15 +4051,7 @@ pub async fn interrupt_session<S: SessionsContext>(
     Path(session_id): Path<String>,
 ) -> Result<(StatusCode, Json<cctui_proto::api::SpawnResponse>), AppError> {
     let command_id = dispatch_interrupt(&state, &session_id, ctx.user_id).await?;
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(cctui_proto::api::SpawnResponse {
-            command_id,
-            status: "dispatched".into(),
-            account: None,
-            session_id: None,
-        }),
-    ))
+    Ok(crate::ws::dispatched(command_id))
 }
 
 /// Body of `POST /sessions/{id}/switch-account`. `account` is an
@@ -4432,15 +4396,10 @@ pub async fn resume_session<S: SessionsContext>(
     regrant_spawn_capability(&state, &session_id).await;
 
     let command_id = uuid::Uuid::new_v4();
-    crate::commands::track_command(
-        state.pending_commands(),
-        command_id,
-        Some(session_id.clone()),
-        None,
-    );
-    crate::bus::dispatch(
+    crate::ws::send_tracked(
         &state,
         &session_id,
+        command_id,
         cctui_proto::adapter::AdapterCommand::Resume {
             local_id: session_id.clone(),
             working_dir,
@@ -4463,15 +4422,7 @@ pub async fn resume_session<S: SessionsContext>(
             .session(&session_id)
             .detail(serde_json::json!({ "origin": "manual" })),
     );
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(cctui_proto::api::SpawnResponse {
-            command_id,
-            status: "dispatched".into(),
-            account: None,
-            session_id: None,
-        }),
-    ))
+    Ok(crate::ws::dispatched(command_id))
 }
 
 /// Make sure a revived session holds a spawn capability before it relaunches, so
@@ -4510,15 +4461,10 @@ pub async fn set_model<S: SessionsContext>(
         return Err(AppError::bad_request("model or effort must be set"));
     }
     let command_id = uuid::Uuid::new_v4();
-    crate::commands::track_command(
-        state.pending_commands(),
-        command_id,
-        Some(session_id.clone()),
-        None,
-    );
-    let _ = crate::bus::dispatch(
+    let _ = crate::ws::send_tracked(
         &state,
         &session_id,
+        command_id,
         cctui_proto::adapter::AdapterCommand::SetModel {
             local_id: session_id.clone(),
             model: model.clone(),
@@ -4536,15 +4482,7 @@ pub async fn set_model<S: SessionsContext>(
                 serde_json::json!({ "model": model, "effort": effort, "command_id": command_id }),
             ),
     );
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(cctui_proto::api::SpawnResponse {
-            command_id,
-            status: "dispatched".into(),
-            account: None,
-            session_id: None,
-        }),
-    ))
+    Ok(crate::ws::dispatched(command_id))
 }
 
 /// `adapter_id, machine_uuid, working_dir, user_id, permission_mode` of the
@@ -4832,16 +4770,8 @@ pub async fn dispatch_remove<S: SessionsContext>(
     initiator: RemoveInitiator,
 ) {
     let command_id = uuid::Uuid::new_v4();
-    crate::commands::track_command(
-        state.pending_commands(),
-        command_id,
-        Some(session_id.to_owned()),
-        None,
-    );
-    if let Err(err) =
-        crate::bus::dispatch(state, session_id, remove_command(session_id, command_id, initiator))
-            .await
-    {
+    let command = remove_command(session_id, command_id, initiator);
+    if let Err(err) = crate::ws::send_tracked(state, session_id, command_id, command).await {
         state.pending_commands().remove(&command_id);
         tracing::warn!(
             %session_id,

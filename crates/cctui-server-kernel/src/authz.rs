@@ -76,12 +76,8 @@ impl IdFrom {
 #[allow(dead_code)]
 pub enum ResourceKind {
     Session,
-    Dispatcher,
     User,
-    Account,
     Machine,
-    Prompt,
-    ApiKey,
 }
 
 /// The escape-hatch signature: receives the principal and the resolved id (if any).
@@ -298,31 +294,15 @@ impl Resource for SessionResource {
 
 pub use crate::resource_owners::{Shareable, shareable_owner};
 
-async fn shareable_owner_str(
-    kind: Shareable,
-    id: &str,
-    pool: &PgPool,
-) -> Result<Option<Uuid>, sqlx::Error> {
-    // A non-UUID id can never name a real row → absent (404).
-    let Ok(uuid) = Uuid::parse_str(id) else { return Ok(None) };
-    shareable_owner(kind, uuid, pool).await
-}
-
 /// Machines are owned directly (`machines.user_id`). Used by the machine-scoped
 /// filesystem route (`fs::list_dirs`). The id is the machine UUID as text.
 struct MachineResource;
 impl Resource for MachineResource {
     const SHARE_TYPE: Option<&'static str> = Some(Shareable::Machine.as_share_type());
     async fn owner_of(id: &str, pool: &PgPool) -> Result<Option<Uuid>, sqlx::Error> {
-        shareable_owner_str(Shareable::Machine, id, pool).await
-    }
-}
-
-struct DispatcherResource;
-impl Resource for DispatcherResource {
-    const SHARE_TYPE: Option<&'static str> = Some(Shareable::Dispatcher.as_share_type());
-    async fn owner_of(id: &str, pool: &PgPool) -> Result<Option<Uuid>, sqlx::Error> {
-        shareable_owner_str(Shareable::Dispatcher, id, pool).await
+        // A non-UUID id can never name a real row → absent (404).
+        let Ok(uuid) = Uuid::parse_str(id) else { return Ok(None) };
+        shareable_owner(Shareable::Machine, uuid, pool).await
     }
 }
 
@@ -331,44 +311,6 @@ struct UserResource;
 impl Resource for UserResource {
     async fn owner_of(id: &str, _pool: &PgPool) -> Result<Option<Uuid>, sqlx::Error> {
         Ok(Uuid::parse_str(id).ok())
-    }
-}
-
-/// Accounts may be shared via `resource_shares`; a grant only confers use/read
-/// because the edit/delete handlers fold ownership into their SQL.
-struct AccountResource;
-impl Resource for AccountResource {
-    const SHARE_TYPE: Option<&'static str> = Some(Shareable::Account.as_share_type());
-    async fn owner_of(id: &str, pool: &PgPool) -> Result<Option<Uuid>, sqlx::Error> {
-        shareable_owner_str(Shareable::Account, id, pool).await
-    }
-}
-
-/// Prompts are owned directly (`prompts.user_id`). A legacy NULL-owner
-/// row resolves to `None` → 404 for non-admins (admins short-circuit earlier).
-struct PromptResource;
-impl Resource for PromptResource {
-    async fn owner_of(id: &str, pool: &PgPool) -> Result<Option<Uuid>, sqlx::Error> {
-        let Ok(uuid) = Uuid::parse_str(id) else { return Ok(None) };
-        let owner: Option<Option<Uuid>> =
-            sqlx::query_scalar("SELECT user_id FROM prompts WHERE id = $1")
-                .bind(uuid)
-                .fetch_optional(pool)
-                .await?;
-        Ok(owner.flatten())
-    }
-}
-
-struct ApiKeyResource;
-impl Resource for ApiKeyResource {
-    async fn owner_of(id: &str, pool: &PgPool) -> Result<Option<Uuid>, sqlx::Error> {
-        let Ok(uuid) = Uuid::parse_str(id) else { return Ok(None) };
-        let owner: Option<Option<Uuid>> =
-            sqlx::query_scalar("SELECT user_id FROM api_keys WHERE id = $1")
-                .bind(uuid)
-                .fetch_optional(pool)
-                .await?;
-        Ok(owner.flatten())
     }
 }
 
@@ -395,11 +337,7 @@ async fn authorize_resource(
     let decision = match kind {
         ResourceKind::Session => SessionResource::authorize(ctx, action, id, pool).await,
         ResourceKind::Machine => MachineResource::authorize(ctx, action, id, pool).await,
-        ResourceKind::Dispatcher => DispatcherResource::authorize(ctx, action, id, pool).await,
         ResourceKind::User => UserResource::authorize(ctx, action, id, pool).await,
-        ResourceKind::Account => AccountResource::authorize(ctx, action, id, pool).await,
-        ResourceKind::Prompt => PromptResource::authorize(ctx, action, id, pool).await,
-        ResourceKind::ApiKey => ApiKeyResource::authorize(ctx, action, id, pool).await,
     }
     .map_err(|e| {
         tracing::error!("db error (authz {kind:?}): {e}");
@@ -780,15 +718,7 @@ mod tests {
     async fn resource_guard_admin_bypasses_every_kind() {
         let pool = sqlx::PgPool::connect_lazy("postgres://invalid").unwrap();
         let admin = admin();
-        for kind in [
-            ResourceKind::Session,
-            ResourceKind::Machine,
-            ResourceKind::Dispatcher,
-            ResourceKind::User,
-            ResourceKind::Account,
-            ResourceKind::Prompt,
-            ResourceKind::ApiKey,
-        ] {
+        for kind in [ResourceKind::Session, ResourceKind::Machine, ResourceKind::User] {
             assert!(
                 authorize_resource(kind, &admin, Action::Write, Some("any-id"), &pool)
                     .await
@@ -819,13 +749,7 @@ mod tests {
     async fn resource_guard_unknown_id_is_404() {
         let pool = sqlx::PgPool::connect_lazy("postgres://invalid").unwrap();
         let u = user(Uuid::new_v4());
-        for kind in [
-            ResourceKind::Machine,
-            ResourceKind::Dispatcher,
-            ResourceKind::Account,
-            ResourceKind::Prompt,
-            ResourceKind::ApiKey,
-        ] {
+        for kind in [ResourceKind::Machine, ResourceKind::User] {
             assert_eq!(
                 authorize_resource(kind, &u, Action::Read, Some("not-a-uuid"), &pool).await,
                 Err(StatusCode::NOT_FOUND),
@@ -868,13 +792,13 @@ mod tests {
     #[tokio::test]
     async fn role_seam_denies_with_403_before_object_lookup() {
         fn test_role_permits(_ctx: &AuthContext, kind: ResourceKind, action: Action) -> bool {
-            !(kind == ResourceKind::Account && action == Action::Write)
+            !(kind == ResourceKind::Machine && action == Action::Write)
         }
 
         let mut writer = user(Uuid::new_v4());
-        assert!(!role_permits(&writer, ResourceKind::Account, Action::Write));
+        assert!(!role_permits(&writer, ResourceKind::Machine, Action::Write));
         writer.scopes.insert(Scope::Spawn);
-        assert!(role_permits(&writer, ResourceKind::Account, Action::Write));
+        assert!(role_permits(&writer, ResourceKind::Machine, Action::Write));
 
         let pool = sqlx::PgPool::connect_lazy("postgres://invalid").unwrap();
         let me = user(Uuid::new_v4());
@@ -882,9 +806,9 @@ mod tests {
         let gate = |kind, action| -> Result<(), StatusCode> {
             if test_role_permits(&me, kind, action) { Ok(()) } else { Err(StatusCode::FORBIDDEN) }
         };
-        assert_eq!(gate(ResourceKind::Account, Action::Write), Err(StatusCode::FORBIDDEN));
+        assert_eq!(gate(ResourceKind::Machine, Action::Write), Err(StatusCode::FORBIDDEN));
         // Permitted capabilities pass step 1; the object rule would hit the pool.
-        assert!(gate(ResourceKind::Account, Action::Read).is_ok());
+        assert!(gate(ResourceKind::Machine, Action::Read).is_ok());
         let _ = &pool;
     }
 
@@ -992,7 +916,7 @@ mod tests {
         assert_eq!(session_owner(&ids[2], &pool).await.unwrap(), Some(owner));
     }
 
-    /// A live grant lets the grantee read the shared account and nothing more:
+    /// A live grant lets the grantee read the shared machine and nothing more:
     /// editing and administering it stay with the owner.
     #[tokio::test]
     async fn a_grant_confers_read_only() {
@@ -1010,38 +934,40 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let account: Uuid =
-            sqlx::query_scalar("INSERT INTO accounts (user_id, name) VALUES ($1, $2) RETURNING id")
-                .bind(owner)
-                .bind(format!("gr-account-{owner}"))
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+        let machine = Uuid::new_v4();
+        sqlx::query("INSERT INTO machines (id, user_id, name, key_hash) VALUES ($1, $2, $3, $4)")
+            .bind(machine)
+            .bind(owner)
+            .bind(format!("gr-machine-{owner}"))
+            .bind(format!("kh-{machine}"))
+            .execute(&pool)
+            .await
+            .unwrap();
         sqlx::query(
             "INSERT INTO resource_shares (resource_type, resource_id, grantee_id) \
-             VALUES ('account', $1, $2)",
+             VALUES ('machine', $1, $2)",
         )
-        .bind(account)
+        .bind(machine)
         .bind(grantee)
         .execute(&pool)
         .await
         .unwrap();
 
-        let id = account.to_string();
+        let id = machine.to_string();
         let them = user(grantee);
         assert_eq!(
-            AccountResource::authorize(&them, Action::Read, &id, &pool).await.unwrap(),
+            MachineResource::authorize(&them, Action::Read, &id, &pool).await.unwrap(),
             Decision::Allowed
         );
         for action in [Action::Write, Action::Admin] {
             assert_eq!(
-                AccountResource::authorize(&them, action, &id, &pool).await.unwrap(),
+                MachineResource::authorize(&them, action, &id, &pool).await.unwrap(),
                 Decision::Denied,
                 "a grant must not confer {action:?}"
             );
         }
         assert_eq!(
-            AccountResource::authorize(&user(owner), Action::Admin, &id, &pool).await.unwrap(),
+            MachineResource::authorize(&user(owner), Action::Admin, &id, &pool).await.unwrap(),
             Decision::Allowed
         );
     }
@@ -1087,26 +1013,9 @@ mod tests {
 
     #[test]
     fn shareable_kinds_declare_share_type() {
-        assert_eq!(AccountResource::SHARE_TYPE, Some("account"));
         assert_eq!(MachineResource::SHARE_TYPE, Some("machine"));
-        assert_eq!(DispatcherResource::SHARE_TYPE, Some("dispatcher"));
         assert_eq!(SessionResource::SHARE_TYPE, None);
         assert_eq!(UserResource::SHARE_TYPE, None);
-        assert_eq!(PromptResource::SHARE_TYPE, None);
-        assert_eq!(ApiKeyResource::SHARE_TYPE, None);
-        for st in [
-            AccountResource::SHARE_TYPE,
-            MachineResource::SHARE_TYPE,
-            DispatcherResource::SHARE_TYPE,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            assert!(
-                st.parse::<Shareable>().is_ok(),
-                "authz SHARE_TYPE {st:?} must be a shares CRUD/table shareable type"
-            );
-        }
     }
 
     fn holding(scopes: &[Scope]) -> AuthContext {

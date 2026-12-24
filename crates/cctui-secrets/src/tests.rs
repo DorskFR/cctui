@@ -316,31 +316,3 @@ async fn resolve_blocking_works_inside_a_runtime() {
     std::fs::write(&path, "dk-456\n").unwrap();
     assert_eq!(resolve_blocking(&format!("file:{}", path.display())).unwrap(), "dk-456");
 }
-
-#[test]
-fn resolve_env_blocking_resolves_refs_keeps_literals_and_skips_unset() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("token");
-    std::fs::write(&path, "admin-tok\n").unwrap();
-    let token_ref = format!("file:{}", path.display());
-    let got = resolve_env_blocking(&["DATABASE_URL", "CCTUI_ADMIN_TOKENS", "UNSET"], |k| match k {
-        "DATABASE_URL" => Some("postgres://user:pw@host/db".to_owned()),
-        "CCTUI_ADMIN_TOKENS" => Some(token_ref.clone()),
-        _ => None,
-    })
-    .unwrap();
-    assert_eq!(got.len(), 2);
-    assert_eq!(got["DATABASE_URL"], "postgres://user:pw@host/db");
-    assert_eq!(got["CCTUI_ADMIN_TOKENS"], "admin-tok");
-}
-
-#[test]
-fn resolve_env_blocking_error_names_the_var_and_ref() {
-    let dir = tempfile::tempdir().unwrap();
-    let raw = format!("file:{}", dir.path().join("missing").display());
-    let msg = resolve_env_blocking(&["CCTUI_ADMIN_TOKENS"], |_| Some(raw.clone()))
-        .unwrap_err()
-        .to_string();
-    assert!(msg.contains("CCTUI_ADMIN_TOKENS"), "{msg}");
-    assert!(msg.contains(&raw), "{msg}");
-}

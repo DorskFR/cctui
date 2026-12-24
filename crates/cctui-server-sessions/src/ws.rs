@@ -1,3 +1,4 @@
+use axum::Json;
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{State, WebSocketUpgrade};
 use axum::http::StatusCode;
@@ -14,6 +15,7 @@ use tracing::Instrument;
 use crate::auth::{AuthContext, CredentialCheck, Keepalive, SocketCredential};
 use crate::authz::{Shareable, shareable_owner};
 use crate::context::SessionsContext;
+use crate::error::AppError;
 use crate::routes::hidden_owners::{self, HiddenSet, SessionPlacement};
 
 /// Authorize a WS command against a session for the connected principal,
@@ -256,11 +258,53 @@ fn reply_content(content: String, dictated: bool) -> String {
     dictated_prompt(&content)
 }
 
-/// Queue `content` toward the session's daemon as a typed reply.
+/// Tracks `command_id`, then queues `command` toward the session's daemon.
 ///
 /// The id is tracked before dispatch: a successful dispatch only means the
 /// frame was queued, the adapter's `CommandResult` under it is the delivery
-/// proof.
+/// proof. A caller that reports a failed send itself forgets the id.
+pub async fn send_tracked<S: SessionsContext>(
+    state: &S,
+    session_id: &str,
+    command_id: uuid::Uuid,
+    command: cctui_proto::adapter::AdapterCommand,
+) -> Result<(), crate::bus::BusError> {
+    let session = Some(session_id.to_owned());
+    crate::commands::track_command(state.pending_commands(), command_id, session, None);
+    crate::bus::dispatch(state, session_id, command).await
+}
+
+/// The answer for a command its daemon never got; `what` names it.
+#[must_use]
+pub fn undelivered(err: &crate::bus::BusError, what: &str) -> AppError {
+    use crate::bus::BusError;
+    let status = match err {
+        BusError::NotFound => StatusCode::NOT_FOUND,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
+    };
+    let message = match err {
+        BusError::Timeout => {
+            format!("the daemon is not reading its connection; the {what} was not delivered")
+        }
+        _ => err.to_string(),
+    };
+    AppError::new(status, message)
+}
+
+/// The answer to a request whose command is on its way; the client awaits the
+/// `CommandResult` under `command_id`.
+#[must_use]
+pub fn dispatched(command_id: uuid::Uuid) -> (StatusCode, Json<cctui_proto::api::SpawnResponse>) {
+    let sent = cctui_proto::api::SpawnResponse {
+        command_id,
+        status: "dispatched".into(),
+        account: None,
+        session_id: None,
+    };
+    (StatusCode::ACCEPTED, Json(sent))
+}
+
+/// Queue `content` toward the session's daemon as a typed reply.
 pub async fn dispatch_reply<S: SessionsContext>(
     state: &S,
     session_id: &str,
@@ -275,15 +319,10 @@ pub async fn dispatch_reply<S: SessionsContext>(
     // worker revive it with a fresh token; ignored when the worker is alive.
     let env = state.resume_env_for_session(session_id).await;
     reply_hop(spoken, session_id, command_id, "gateway env resolved", started);
-    crate::commands::track_command(
-        state.pending_commands(),
-        command_id,
-        Some(session_id.to_owned()),
-        None,
-    );
-    let dispatch = crate::bus::dispatch(
+    let dispatch = send_tracked(
         state,
         session_id,
+        command_id,
         cctui_proto::adapter::AdapterCommand::Reply {
             local_id: session_id.to_owned(),
             recover_auth: false,
@@ -511,20 +550,14 @@ async fn run_tui_socket<S: SessionsContext>(
                     tracing::debug!(session_id = %session_id, user_id = %ctx.user_id, "tui_ws: subscribe denied (not owner)");
                     continue;
                 }
-                let fresh = viewing
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(session_id.clone());
+                let fresh = held(&viewing).insert(session_id.clone());
                 if fresh && state.bus().view_watch_inc(&session_id) {
                     crate::session_viewers::opened(&state, &session_id).await;
                 }
                 handle_subscribe(session_id, &state, &replays, &event_tx, &mut sub_handles).await;
             }
             TuiCommand::Unsubscribe { session_id } => {
-                let was_viewing = viewing
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&session_id);
+                let was_viewing = held(&viewing).remove(&session_id);
                 if was_viewing {
                     stop_viewing(&state, &session_id).await;
                 }
@@ -539,14 +572,19 @@ async fn run_tui_socket<S: SessionsContext>(
                     tracing::debug!(session_id = %session_id, user_id = %ctx.user_id, "tui_ws: watch-terminal denied (not owner)");
                     continue;
                 }
-                handle_watch_terminal(&state, &session_id, watch, &mut pty_watches).await;
+                if toggle(&mut pty_watches, &session_id, watch) {
+                    count_watch(&state, Streamed::Terminal, &session_id, watch).await;
+                }
             }
             TuiCommand::WatchText { session_id, watch } => {
                 if !ws_owns_session(&state, &ctx, &session_id).await {
                     tracing::debug!(session_id = %session_id, user_id = %ctx.user_id, "tui_ws: watch-text denied (not owner)");
                     continue;
                 }
-                handle_watch_text(&state, &session_id, watch, &text_watches).await;
+                let changed = toggle(&mut held(&text_watches), &session_id, watch);
+                if changed {
+                    count_watch(&state, Streamed::Text, &session_id, watch).await;
+                }
             }
             message @ TuiCommand::Message { .. } => {
                 on_message(&state, &ctx, &event_tx, message).instrument(span).await;
@@ -560,25 +598,18 @@ async fn run_tui_socket<S: SessionsContext>(
     for (_, handle) in sub_handles {
         handle.abort();
     }
-    let viewed =
-        std::mem::take(&mut *viewing.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    let viewed = std::mem::take(&mut *held(&viewing));
     for session_id in viewed {
         stop_viewing(&state, &session_id).await;
     }
     // Decrement every terminal this socket still watched so a browser that
     // closed the tab (or dropped) releases the daemon PTY stream.
     for session_id in pty_watches {
-        if state.bus().pty_watch_dec(&session_id) {
-            set_daemon_pty_watch(&state, &session_id, false).await;
-        }
+        count_watch(&state, Streamed::Terminal, &session_id, false).await;
     }
-    let watched = std::mem::take(
-        &mut *text_watches.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
-    );
+    let watched = std::mem::take(&mut *held(&text_watches));
     for session_id in watched {
-        if state.bus().text_watch_dec(&session_id) {
-            set_daemon_text_watch(&state, &session_id, false).await;
-        }
+        count_watch(&state, Streamed::Text, &session_id, false).await;
     }
 }
 
@@ -604,29 +635,11 @@ async fn on_message<S: SessionsContext>(
         tracing::debug!(session_id = %session_id, user_id = %ctx.user_id, "tui_ws: message denied (not owner or no write scope)");
         // Ack the failure when the client opted in, so it doesn't
         // hang waiting on a delivery state for a denied send.
-        if let Some(client_msg_id) = client_msg_id {
-            let ack = ServerEvent::MessageAck {
-                session_id,
-                client_msg_id,
-                ok: false,
-                error: Some("forbidden".into()),
-                command_id: None,
-            };
-            send_event(event_tx, &ack).await;
-        }
+        ack_message(event_tx, session_id, client_msg_id, Some("forbidden".into()), None).await;
         return;
     }
     if let Err(e) = crate::routes::sessions::authorize_reply(state, ctx, &session_id).await {
-        if let Some(client_msg_id) = client_msg_id {
-            let ack = ServerEvent::MessageAck {
-                session_id,
-                client_msg_id,
-                ok: false,
-                error: Some(e.to_string()),
-                command_id: None,
-            };
-            send_event(event_tx, &ack).await;
-        }
+        ack_message(event_tx, session_id, client_msg_id, Some(e.to_string()), None).await;
         return;
     }
     let content = reply_content(content, dictated);
@@ -727,28 +740,40 @@ type TextWatches = Arc<std::sync::Mutex<std::collections::HashSet<String>>>;
 /// Sessions THIS socket has open, shared with its relay task.
 pub type Viewing = Arc<std::sync::Mutex<std::collections::HashSet<String>>>;
 
-/// Toggle this socket's text watch of `session_id`: same refcount edges as
-/// the terminal watch, toward the daemon's text gate.
-async fn handle_watch_text<S: SessionsContext>(
-    state: &S,
-    session_id: &str,
-    watch: bool,
-    watches: &TextWatches,
-) {
-    let changed = {
-        let mut set = watches.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if watch { set.insert(session_id.to_owned()) } else { set.remove(session_id) }
+fn held(
+    sessions: &std::sync::Mutex<std::collections::HashSet<String>>,
+) -> std::sync::MutexGuard<'_, std::collections::HashSet<String>> {
+    sessions.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// What a socket can ask a session's daemon to stream.
+#[derive(Clone, Copy)]
+enum Streamed {
+    Terminal,
+    Text,
+}
+
+/// Adds or removes one socket's watch; `false` when it already stood so.
+fn toggle(watches: &mut std::collections::HashSet<String>, session_id: &str, watch: bool) -> bool {
+    if watch { watches.insert(session_id.to_owned()) } else { watches.remove(session_id) }
+}
+
+/// Counts one socket's watch in or out. Ref-count per session is on the bus;
+/// only the 0↔1 edge tells the daemon to start/stop.
+async fn count_watch<S: SessionsContext>(state: &S, what: Streamed, session_id: &str, watch: bool) {
+    let bus = state.bus();
+    let edge = match (what, watch) {
+        (Streamed::Terminal, true) => bus.pty_watch_inc(session_id),
+        (Streamed::Terminal, false) => bus.pty_watch_dec(session_id),
+        (Streamed::Text, true) => bus.text_watch_inc(session_id),
+        (Streamed::Text, false) => bus.text_watch_dec(session_id),
     };
-    if !changed {
+    if !edge {
         return;
     }
-    let edge = if watch {
-        state.bus().text_watch_inc(session_id)
-    } else {
-        state.bus().text_watch_dec(session_id)
-    };
-    if edge {
-        set_daemon_text_watch(state, session_id, watch).await;
+    match what {
+        Streamed::Terminal => set_daemon_pty_watch(state, session_id, watch).await,
+        Streamed::Text => set_daemon_text_watch(state, session_id, watch).await,
     }
 }
 
@@ -786,32 +811,6 @@ pub const fn command_feature(cmd: &TuiCommand) -> Option<Feature> {
     match cmd {
         TuiCommand::WatchTerminal { .. } => Some(Feature::Terminal),
         _ => None,
-    }
-}
-
-/// Toggle this socket's live-terminal watch of `session_id`. Ref-count
-/// per session is on the bus; only the 0↔1 edge tells the daemon to start/stop
-/// its viewer PTY attach. Idempotent per socket via `pty_watches`.
-async fn handle_watch_terminal<S: SessionsContext>(
-    state: &S,
-    session_id: &str,
-    watch: bool,
-    pty_watches: &mut std::collections::HashSet<String>,
-) {
-    if watch {
-        if !pty_watches.insert(session_id.to_owned()) {
-            return;
-        }
-        if state.bus().pty_watch_inc(session_id) {
-            set_daemon_pty_watch(state, session_id, true).await;
-        }
-    } else {
-        if !pty_watches.remove(session_id) {
-            return;
-        }
-        if state.bus().pty_watch_dec(session_id) {
-            set_daemon_pty_watch(state, session_id, false).await;
-        }
     }
 }
 
@@ -987,35 +986,41 @@ const OWNER_CACHE_MAX: usize = 4096;
 /// socket per TTL instead of one per event.
 #[derive(Default)]
 pub struct OwnerCache {
-    entries: std::collections::HashMap<Owned, (Option<uuid::Uuid>, tokio::time::Instant)>,
-    grants: std::collections::HashMap<Owned, (bool, tokio::time::Instant)>,
+    entries: Memo<Option<uuid::Uuid>>,
+    grants: Memo<bool>,
 }
 
-fn make_room<V>(
-    map: &mut std::collections::HashMap<Owned, (V, tokio::time::Instant)>,
-    now: tokio::time::Instant,
-) {
+/// Each answer with the time it expires.
+type Memo<V> = std::collections::HashMap<Owned, (V, tokio::time::Instant)>;
+
+/// The memoized answer, or `look`'s, kept for [`OWNER_TTL`] when `known`.
+async fn memoized<V: Copy + Send>(
+    map: &mut Memo<V>,
+    owned: &Owned,
+    known: fn(&V) -> bool,
+    look: impl Future<Output = V> + Send,
+) -> V {
+    let now = tokio::time::Instant::now();
+    if let Some(&(cached, expires)) = map.get(owned)
+        && expires > now
+    {
+        return cached;
+    }
+    let found = look.await;
     if map.len() >= OWNER_CACHE_MAX {
         map.retain(|_, (_, expires)| *expires > now);
         if map.len() >= OWNER_CACHE_MAX {
             map.clear();
         }
     }
+    let ttl = if known(&found) { OWNER_TTL } else { UNKNOWN_OWNER_TTL };
+    map.insert(owned.clone(), (found, now + ttl));
+    found
 }
 
 impl OwnerCache {
     async fn owner(&mut self, owned: &Owned, lookup: &impl OwnerLookup) -> Option<uuid::Uuid> {
-        let now = tokio::time::Instant::now();
-        if let Some(&(cached, expires)) = self.entries.get(owned)
-            && expires > now
-        {
-            return cached;
-        }
-        let resolved = lookup.owner(owned).await;
-        make_room(&mut self.entries, now);
-        let ttl = if resolved.is_some() { OWNER_TTL } else { UNKNOWN_OWNER_TTL };
-        self.entries.insert(owned.clone(), (resolved, now + ttl));
-        resolved
+        memoized(&mut self.entries, owned, Option::is_some, lookup.owner(owned)).await
     }
 
     /// Whether `user` holds a live share grant on `owned`, memoized per socket.
@@ -1025,17 +1030,7 @@ impl OwnerCache {
         user: uuid::Uuid,
         lookup: &impl OwnerLookup,
     ) -> bool {
-        let now = tokio::time::Instant::now();
-        if let Some(&(cached, expires)) = self.grants.get(owned)
-            && expires > now
-        {
-            return cached;
-        }
-        let granted = lookup.shared_with(owned, user).await;
-        make_room(&mut self.grants, now);
-        let ttl = if granted { OWNER_TTL } else { UNKNOWN_OWNER_TTL };
-        self.grants.insert(owned.clone(), (granted, now + ttl));
-        granted
+        memoized(&mut self.grants, owned, |granted| *granted, lookup.shared_with(owned, user)).await
     }
 
     fn forget(&mut self, owned: &Owned) {
@@ -1106,11 +1101,7 @@ struct TextScoped<F> {
 impl<F: EventFilter> EventFilter for TextScoped<F> {
     async fn allows(&mut self, event: &ServerEvent) -> bool {
         if let ServerEvent::TextDelta { session_id, .. } = event
-            && !self
-                .watches
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .contains(session_id)
+            && !held(&self.watches).contains(session_id)
         {
             return false;
         }
@@ -1154,13 +1145,13 @@ pub struct HiddenScoped<F, L> {
     viewer: uuid::Uuid,
     lookup: L,
     viewing: Viewing,
-    placements: std::collections::HashMap<Owned, (Option<SessionPlacement>, tokio::time::Instant)>,
+    placements: Memo<Option<SessionPlacement>>,
 }
 
 impl<F: Send, L: HiddenLookup + Send> HiddenScoped<F, L> {
     async fn hides(&mut self, event: &ServerEvent) -> bool {
         let Audience::OwnerOf(Owned::Session(id)) = audience(event) else { return false };
-        if self.viewing.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&id) {
+        if held(&self.viewing).contains(&id) {
             return false;
         }
         let set = self.lookup.hidden(self.viewer).await;
@@ -1179,17 +1170,8 @@ impl<F: Send, L: HiddenLookup + Send> HiddenScoped<F, L> {
     }
 
     async fn placement(&mut self, owned: &Owned, id: &str) -> Option<SessionPlacement> {
-        let now = tokio::time::Instant::now();
-        if let Some(&(cached, expires)) = self.placements.get(owned)
-            && expires > now
-        {
-            return cached;
-        }
-        let resolved = self.lookup.placement(id).await;
-        make_room(&mut self.placements, now);
-        let ttl = if resolved.is_some() { OWNER_TTL } else { UNKNOWN_OWNER_TTL };
-        self.placements.insert(owned.clone(), (resolved, now + ttl));
-        resolved
+        let look = self.lookup.placement(id);
+        memoized(&mut self.placements, owned, Option::is_some, look).await
     }
 }
 

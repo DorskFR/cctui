@@ -1603,15 +1603,10 @@ async fn announce_attached<S: SessionsContext>(
     );
     let env = state.resume_env_for_session(session_id).await;
     let command_id = Uuid::new_v4();
-    crate::commands::track_command(
-        state.pending_commands(),
-        command_id,
-        Some(session_id.to_owned()),
-        None,
-    );
-    let sent = crate::bus::dispatch(
+    let sent = crate::ws::send_tracked(
         state,
         session_id,
+        command_id,
         cctui_proto::adapter::AdapterCommand::Reply {
             local_id: session_id.to_owned(),
             recover_auth: false,

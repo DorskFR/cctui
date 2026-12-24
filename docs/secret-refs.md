@@ -100,9 +100,8 @@ To use a literal that starts with one of those prefixes, prefix it with
 
 ## Engines per build
 
-`cctui-secrets` compiles `env:` and `file:` always; `k8s`, `bao` and `aws-sm`
-are cargo features. The guard proxy enables all three. The server
-(`cctui-server`) and the dispatchers (`cctui-dispatcher-core`) enable `k8s`
-and `bao`; each exposes an `aws-sm` feature for builds that need it (for
-example `cargo build -p cctui-server --features aws-sm`). A ref
-to an engine that is not compiled in fails at startup.
+`cctui-secrets` always compiles `env:`, `file:`, `k8s:` and `bao:`; `aws-sm` is
+a cargo feature. The guard proxy enables it. The server (`cctui-server`) and the
+dispatchers (`cctui-dispatcher-core`) each expose an `aws-sm` feature for builds
+that need it (for example `cargo build -p cctui-server --features aws-sm`). An
+`aws-sm:` ref fails at startup when the engine is not compiled in.

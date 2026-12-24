@@ -10,7 +10,6 @@
 //! Each nudge carries a timestamp so the `stream_events` dedup index does not
 //! swallow a repeated identical "continue".
 
-use crate::commands;
 use cctui_server_kernel::notify_types::NewNotification;
 use std::time::Duration as StdDuration;
 
@@ -347,10 +346,10 @@ async fn fire<S: SessionsContext>(
     // hibernated worker with a fresh token rather than empty env.
     let env = state.resume_env_for_session(session_id).await;
     let command_id = uuid::Uuid::new_v4();
-    commands::track_command(state.pending_commands(), command_id, Some(session_id.clone()), None);
-    let dispatch = crate::bus::dispatch(
+    let dispatch = crate::ws::send_tracked(
         state,
         session_id,
+        command_id,
         cctui_proto::adapter::AdapterCommand::Reply {
             local_id: session_id.clone(),
             text: if recover_auth {

@@ -89,6 +89,33 @@ mod shape {
     use serde::de::{Deserialize, Deserializer, Error, MapAccess, SeqAccess, Visitor};
     use serde_json::Value;
 
+    /// `expecting` and the scalar visits, which all answer `$value`.
+    macro_rules! scalar_visits {
+        ($self:ident => $value:expr) => {
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON value")
+            }
+            fn visit_bool<E: Error>($self, _: bool) -> Result<Self::Value, E> {
+                Ok($value)
+            }
+            fn visit_i64<E: Error>($self, _: i64) -> Result<Self::Value, E> {
+                Ok($value)
+            }
+            fn visit_u64<E: Error>($self, _: u64) -> Result<Self::Value, E> {
+                Ok($value)
+            }
+            fn visit_f64<E: Error>($self, _: f64) -> Result<Self::Value, E> {
+                Ok($value)
+            }
+            fn visit_str<E: Error>($self, _: &str) -> Result<Self::Value, E> {
+                Ok($value)
+            }
+            fn visit_unit<E: Error>($self) -> Result<Self::Value, E> {
+                Ok($value)
+            }
+        };
+    }
+
     /// Visits through `deserialize_any` rather than `IgnoredAny`, so strings,
     /// surrogates and nesting depth are validated as a `Value` parse does.
     struct Skip;
@@ -103,27 +130,7 @@ mod shape {
 
     impl<'de, T> Visitor<'de> for Scalar<T> {
         type Value = T;
-        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            f.write_str("a JSON value")
-        }
-        fn visit_bool<E: Error>(self, _: bool) -> Result<T, E> {
-            Ok(self.0)
-        }
-        fn visit_i64<E: Error>(self, _: i64) -> Result<T, E> {
-            Ok(self.0)
-        }
-        fn visit_u64<E: Error>(self, _: u64) -> Result<T, E> {
-            Ok(self.0)
-        }
-        fn visit_f64<E: Error>(self, _: f64) -> Result<T, E> {
-            Ok(self.0)
-        }
-        fn visit_str<E: Error>(self, _: &str) -> Result<T, E> {
-            Ok(self.0)
-        }
-        fn visit_unit<E: Error>(self) -> Result<T, E> {
-            Ok(self.0)
-        }
+        scalar_visits!(self => self.0);
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<T, A::Error> {
             while seq.next_element::<Skip>()?.is_some() {}
             Ok(self.0)
@@ -147,27 +154,7 @@ mod shape {
 
     impl<'de> Visitor<'de> for CountVisitor {
         type Value = Count;
-        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            f.write_str("a JSON value")
-        }
-        fn visit_bool<E: Error>(self, _: bool) -> Result<Count, E> {
-            Ok(Count(1))
-        }
-        fn visit_i64<E: Error>(self, _: i64) -> Result<Count, E> {
-            Ok(Count(1))
-        }
-        fn visit_u64<E: Error>(self, _: u64) -> Result<Count, E> {
-            Ok(Count(1))
-        }
-        fn visit_f64<E: Error>(self, _: f64) -> Result<Count, E> {
-            Ok(Count(1))
-        }
-        fn visit_str<E: Error>(self, _: &str) -> Result<Count, E> {
-            Ok(Count(1))
-        }
-        fn visit_unit<E: Error>(self) -> Result<Count, E> {
-            Ok(Count(1))
-        }
+        scalar_visits!(self => Count(1));
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Count, A::Error> {
             let mut n = 0;
             while seq.next_element::<Skip>()?.is_some() {
@@ -242,27 +229,7 @@ mod shape {
 
     impl<'de> Visitor<'de> for ShapeVisitor {
         type Value = Shape;
-        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            f.write_str("a JSON value")
-        }
-        fn visit_bool<E: Error>(self, _: bool) -> Result<Shape, E> {
-            Ok(Shape::default())
-        }
-        fn visit_i64<E: Error>(self, _: i64) -> Result<Shape, E> {
-            Ok(Shape::default())
-        }
-        fn visit_u64<E: Error>(self, _: u64) -> Result<Shape, E> {
-            Ok(Shape::default())
-        }
-        fn visit_f64<E: Error>(self, _: f64) -> Result<Shape, E> {
-            Ok(Shape::default())
-        }
-        fn visit_str<E: Error>(self, _: &str) -> Result<Shape, E> {
-            Ok(Shape::default())
-        }
-        fn visit_unit<E: Error>(self) -> Result<Shape, E> {
-            Ok(Shape::default())
-        }
+        scalar_visits!(self => Shape::default());
         fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Shape, A::Error> {
             Scalar(Shape::default()).visit_seq(seq)
         }
@@ -283,90 +250,26 @@ mod shape {
 }
 
 /// Forwards the request body chunk for chunk, holding refcounted handles (no
-/// copy) only until the body ends, when its [`RequestShape`] is read.
-struct ShapeTee {
+/// copy) only until the body ends, when `read` turns them into `done`. A body
+/// past the buffer cap or one that fails mid-stream is not kept.
+struct HoldTee<T> {
     inner: BoxStream<'static, Result<Bytes, axum::Error>>,
     held: Vec<Bytes>,
     held_len: usize,
     tracking: bool,
-    shape: Arc<std::sync::OnceLock<RequestShape>>,
+    read: fn(Vec<Bytes>) -> Option<T>,
+    done: Arc<std::sync::OnceLock<T>>,
 }
 
-impl ShapeTee {
-    fn new(
+impl<T> HoldTee<T> {
+    fn reading(
         inner: BoxStream<'static, Result<Bytes, axum::Error>>,
-    ) -> (Self, Arc<std::sync::OnceLock<RequestShape>>) {
-        let shape = Arc::new(std::sync::OnceLock::new());
-        let tee =
-            Self { inner, held: Vec::new(), held_len: 0, tracking: true, shape: shape.clone() };
-        (tee, shape)
-    }
-
-    fn hold(&mut self, chunk: &Bytes) {
-        if !self.tracking {
-            return;
-        }
-        self.held_len += chunk.len();
-        if self.held_len > MAX_BUFFERED_BODY {
-            self.abandon();
-        } else {
-            self.held.push(chunk.clone());
-        }
-    }
-
-    fn abandon(&mut self) {
-        self.tracking = false;
-        self.held = Vec::new();
-    }
-
-    fn finish(&mut self) {
-        if !self.tracking {
-            return;
-        }
-        let shape = match self.held.as_slice() {
-            [one] => request_shape(one),
-            held => request_shape(&held.concat()),
-        };
-        if let Some(shape) = shape {
-            let _ = self.shape.set(shape);
-        }
-        self.abandon();
-    }
-}
-
-impl futures_util::Stream for ShapeTee {
-    type Item = Result<Bytes, axum::Error>;
-
-    fn poll_next(
-        mut self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Self::Item>> {
-        let next = std::task::ready!(self.inner.poll_next_unpin(cx));
-        match &next {
-            Some(Ok(chunk)) => self.hold(chunk),
-            Some(Err(_)) => self.abandon(),
-            None => self.finish(),
-        }
-        std::task::Poll::Ready(next)
-    }
-}
-
-/// Keeps the request body's chunks (refcounted, no copy) so a request the
-/// provider refused can be replayed once with a refreshed token. A body past
-/// the buffer cap or one that fails mid-stream is not kept.
-struct ReplayTee {
-    inner: BoxStream<'static, Result<Bytes, axum::Error>>,
-    held: Vec<Bytes>,
-    held_len: usize,
-    tracking: bool,
-    done: Arc<std::sync::OnceLock<Vec<Bytes>>>,
-}
-
-impl ReplayTee {
-    fn new(inner: BoxStream<'static, Result<Bytes, axum::Error>>) -> (Self, ReplayBody) {
+        read: fn(Vec<Bytes>) -> Option<T>,
+    ) -> (Self, Arc<std::sync::OnceLock<T>>) {
         let done = Arc::new(std::sync::OnceLock::new());
-        let tee = Self { inner, held: Vec::new(), held_len: 0, tracking: true, done: done.clone() };
-        (tee, ReplayBody::Teed(done))
+        let tee =
+            Self { inner, held: Vec::new(), held_len: 0, tracking: true, read, done: done.clone() };
+        (tee, done)
     }
 
     fn abandon(&mut self) {
@@ -375,7 +278,7 @@ impl ReplayTee {
     }
 }
 
-impl futures_util::Stream for ReplayTee {
+impl<T> futures_util::Stream for HoldTee<T> {
     type Item = Result<Bytes, axum::Error>;
 
     fn poll_next(
@@ -394,13 +297,29 @@ impl futures_util::Stream for ReplayTee {
             }
             Some(Err(_)) => self.abandon(),
             None if self.tracking => {
-                let held = std::mem::take(&mut self.held);
-                let _ = self.done.set(held);
                 self.tracking = false;
+                let held = std::mem::take(&mut self.held);
+                if let Some(read) = (self.read)(held) {
+                    let _ = self.done.set(read);
+                }
             }
             Some(Ok(_)) | None => {}
         }
         std::task::Poll::Ready(next)
+    }
+}
+
+/// Reads the body's [`RequestShape`].
+type ShapeTee = HoldTee<RequestShape>;
+
+impl ShapeTee {
+    fn new(
+        inner: BoxStream<'static, Result<Bytes, axum::Error>>,
+    ) -> (Self, Arc<std::sync::OnceLock<RequestShape>>) {
+        Self::reading(inner, |held| match held.as_slice() {
+            [one] => request_shape(one),
+            held => request_shape(&held.concat()),
+        })
     }
 }
 
@@ -1111,8 +1030,10 @@ async fn prepare_body(
         let mut body_stream = req.into_body().into_data_stream().boxed();
         let mut replay = ReplayBody::Unavailable;
         if !auth.acct.is_static() {
-            let (tee, teed) = ReplayTee::new(body_stream);
-            (body_stream, replay) = (tee.boxed(), teed);
+            // Kept so a request the provider refused can be replayed once with a
+            // refreshed token.
+            let (tee, teed) = HoldTee::reading(body_stream, Some);
+            (body_stream, replay) = (tee.boxed(), ReplayBody::Teed(teed));
         }
         if trace == RequestTrace::Shape {
             let (tee, shape) = ShapeTee::new(body_stream);

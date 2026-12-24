@@ -12,16 +12,11 @@ doctest = false
 workspace = true
 
 [features]
-default = ["bao", "k8s", "aws-sm"]
-bao = ["dep:reqwest", "dep:serde_json"]
-k8s = ["dep:reqwest", "dep:serde_json", "dep:base64"]
-aws-sm = ["dep:cctui-aws", "dep:reqwest", "dep:serde_json"]
+default = ["aws-sm"]
+aws-sm = ["dep:cctui-aws"]
 test-support = [
-    "bao",
-    "k8s",
     "aws-sm",
     "dep:axum",
-    "dep:base64",
     "dep:cctui-tls",
     "dep:tempfile",
     "dep:tracing-subscriber",
@@ -33,9 +28,9 @@ async-trait.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-reqwest = { workspace = true, optional = true }
-serde_json = { workspace = true, optional = true }
-base64 = { workspace = true, optional = true }
+reqwest.workspace = true
+serde_json.workspace = true
+base64.workspace = true
 cctui-aws = { workspace = true, optional = true }
 axum = { workspace = true, optional = true }
 cctui-tls = { workspace = true, optional = true }
