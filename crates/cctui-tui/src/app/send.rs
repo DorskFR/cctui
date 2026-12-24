@@ -404,7 +404,9 @@ pub fn reduce_send(app: &mut App, action: SendAction) -> Vec<Effect> {
         }
         SendAction::DispatchFailed { send_id, reason } => {
             tracing::warn!(%reason, "message dispatch failed");
-            if let Some(send) = app.outbox.find_mut(send_id) {
+            // A repeat that could not go out changes nothing once the message arrived.
+            if let Some(send) = app.outbox.find_mut(send_id).filter(|s| s.phase != Phase::Delivered)
+            {
                 park_for_reconnect(send, now);
             }
             Vec::new()
@@ -438,6 +440,10 @@ pub fn reduce_send(app: &mut App, action: SendAction) -> Vec<Effect> {
 
 fn apply_ack(app: &mut App, ack: &Orphan, now: i64) {
     let Some(send) = app.outbox.by_client_msg_id(&ack.client_msg_id) else { return };
+    // The late answer to another attempt takes nothing back.
+    if send.phase == Phase::Delivered {
+        return;
+    }
     if !ack.ok {
         let reason =
             ack.error.clone().unwrap_or_else(|| "could not deliver to the agent".to_owned());
@@ -514,6 +520,8 @@ fn fall_through(app: &mut App, key: KeyEvent) -> Vec<Effect> {
     super::reduce(app, Action::ActivateInputWith(key))
 }
 
+#[cfg(test)]
+mod every_case;
 #[cfg(test)]
 mod tests {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};

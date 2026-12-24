@@ -26,6 +26,8 @@ const seqOf = (ev: AgentEvent): number | null => (ev.seq == null ? null : Number
  * read earlier could miss an event published before the relay existed. */
 export class StreamCatchUp {
 	private gates = new Map<string, Gate>();
+	/** Gave up before the subscription was attached: until it is, events still pass by unseen. */
+	private unattached = new Set<string>();
 
 	constructor(
 		private host: CatchUpHost,
@@ -33,6 +35,7 @@ export class StreamCatchUp {
 	) {}
 
 	begin(sid: string, attached = true) {
+		this.unattached.delete(sid);
 		const prev = this.gates.get(sid);
 		const after = prev ? prev.after : this.host.cursor(sid);
 		if (after === null) return;
@@ -57,6 +60,7 @@ export class StreamCatchUp {
 	attached(sid: string) {
 		const gate = this.gates.get(sid);
 		if (gate && !gate.fetching) this.fetch(sid, gate);
+		else if (this.unattached.has(sid)) this.begin(sid);
 	}
 
 	private fetch(sid: string, gate: Gate) {
@@ -75,6 +79,7 @@ export class StreamCatchUp {
 	}
 
 	cancel(sid: string) {
+		this.unattached.delete(sid);
 		const gate = this.gates.get(sid);
 		if (!gate) return;
 		clearTimeout(gate.timer);
@@ -108,6 +113,7 @@ export class StreamCatchUp {
 
 	private fail(sid: string, gate: Gate) {
 		if (!this.take(sid, gate)) return;
+		if (!gate.fetching) this.unattached.add(sid);
 		for (const ev of gate.queued) this.host.deliver(sid, ev);
 		this.host.recover(sid, gate.after);
 	}
