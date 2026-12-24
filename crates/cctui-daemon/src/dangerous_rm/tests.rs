@@ -237,15 +237,28 @@ fn a_variable_is_a_new_file_only_when_that_is_sure() {
     let sets = [
         ("M=$(mktemp)", true),
         ("M=\"$(/usr/bin/mktemp -d /tmp/a.XXX)\"", true),
-        ("N=1 M=$(mktemp -t \"$X\")", true),
+        ("N=1 M=$(/bin/mktemp -t a_1 --suffix=.md)", true),
         ("cd /w && ls; M=$(mktemp)", true),
         ("(ls; ls) | cat\nM=$(mktemp)", true),
         ("for f in {a,b}; do if ls; then ls; fi; done 2>&1; M=$(mktemp)", true),
         ("case x in (a|b) ls;; c) ls;; esac; M=$(mktemp)", true),
         ("f() { ls; }; M=$(mktemp) || exit 1", true),
         ("M=$(mktemp -d) && ls && ls 2>&1", true),
+        ("ls && M=$(mktemp)", true),
+        ("ls &&\n# it's\n\nM=$(mktemp) && ls", true),
+        ("ls | ls && \\\n  ls \\\n -l; M=$(mktemp)", true),
+        ("if ls; then { ls; } fi; f() { ls {a,{b,c}}; }; M=$(mktemp)", true),
+        ("find . -exec ls {} +; export A B=c; M=$(mktemp)", true),
         // It may not run, or not in this shell.
-        ("false && M=$(mktemp)", false),
+        ("ls |&\nM=$(mktemp)", false),
+        ("ls |& M=$(mktemp)", false),
+        ("M=$(mktemp) |& ls", false),
+        ("false && M=$(mktemp) | ls", false),
+        ("false && (M=$(mktemp))", false),
+        ("false && M=$(mktemp) & ls", false),
+        ("false && { echo }; M=$(mktemp); echo {; }", false),
+        ("false && { echo a}; M=$(mktemp); echo {; }", false),
+        ("false && { ls; }x; M=$(mktemp); echo {; }", false),
         ("false ||\nM=$(mktemp)", false),
         ("(M=$(mktemp); ls)", false),
         ("{ M=$(mktemp); }", false),
@@ -270,6 +283,18 @@ fn a_variable_is_a_new_file_only_when_that_is_sure() {
         ("M=$(mktemp || echo /)", false),
         ("M=$(echo mktemp)", false),
         ("M=$(mktemp --help)", false),
+        ("M=$(mktemp -d \"/etc x.XXXX\")", false),
+        ("M=$(mktemp -d '/etc x.XXXX')", false),
+        ("M=$(mktemp -d /etc\\ x.XXXX)", false),
+        ("M=$(mktemp -d \"$X\")", false),
+        ("M=$(mktemp -d $X)", false),
+        ("M=$(mktemp -d ~/x.XXXX)", false),
+        ("M=$(mktemp -d /*/x.XXXX)", false),
+        ("M=$(./mktemp)", false),
+        ("M=$(/opt/x/mktemp /)", false),
+        ("PATH=/x:$PATH; M=$(mktemp)", false),
+        ("TMPDIR=\"/etc x\"; M=$(mktemp)", false),
+        (": ${TMPDIR:=/etc x}; M=$(mktemp)", false),
         ("M=/$(mktemp)", false),
         ("M=$(mktemp)/..", false),
         ("mktemp() { echo /; }; M=$(mktemp)", false),
@@ -284,7 +309,7 @@ fn a_variable_is_a_new_file_only_when_that_is_sure() {
         ("rm $M", true),
         ("rm -rf \"$M\" a", true),
         ("rm ${M}", true),
-        ("ls -M && ls /M ${M%x} ${M:?} && rm $M", true),
+        ("ls -M && ls /M --M-file ${M%x} ${M:?} && date +%M; rm $M", true),
         ("rm -rf $M/a/b.json \"${M}/c\"", true),
         ("rm -rf $M/tmp/a", true),
         ("cat > $M <<'EOF'\nit's\nEOF\ngit commit -F $M; rm $M", true),
@@ -344,6 +369,29 @@ fn a_variable_is_a_new_file_only_when_that_is_sure() {
         "bash <<'E'\nls\nE",
         "ssh h <<E\nls\nE",
         "bash <<< ls",
+        "$x",
+        "E=source; $E ./env.sh",
+        "true && command $x",
+        "if $x; then ls; fi",
+        "2>f . ./env.sh",
+        "ls && \\\n . ./env.sh",
+        "`ls`",
+        "trap '. ./env.sh' DEBUG",
+        "trap 'ls' EXIT",
+        "shopt -s expand_aliases\nalias x=.\nx ./env.sh",
+        "enable -f x y",
+        "hash -p /x y",
+        "export A\"\"B=/",
+        "export A{B,C}=/",
+        "export $(cat .env)",
+        "export A=$x",
+        "declare -g A=b",
+        "readonly 'A=b'",
+        "A\\\nB=/",
+        "A\\B=/",
+        "ev\\\nal \"$x\"",
+        "echo {; }",
+        "echo }",
     ];
     let mut cases = 0;
     let mut wrong = Vec::new();
@@ -365,13 +413,27 @@ fn a_variable_is_a_new_file_only_when_that_is_sure() {
         }
     }
     for line in [
-        "HOME=$(mktemp); rm -rf $HOME/.cache/x",
+        "git add -A && M=$(mktemp) && cat > $M <<'E' && git commit -F $M && rm $M\nit's\nE",
+        "body=$(mktemp); gh pr edit --body-file $body; rm $body",
         "D=$(mktemp -d) && ls && rm -rf $D && ls",
         "d=$(mktemp -d); rm -rf $d",
     ] {
         check(line.to_owned(), false);
     }
-    check("PWD=$(mktemp -d); cd ~; rm -rf $PWD".to_owned(), true);
+    for name in ["PWD", "HOME", "USER", "LC_ALL", "XDG_CACHE_HOME", "CLAUDE_X", "CCTUI_X", "BASH_X"]
+    {
+        check(format!("{name}=$(mktemp -d); cd ~; rm -rf ${name}"), true);
+        check(format!("X{name}=$(mktemp -d); cd ~; rm -rf $X{name}"), false);
+    }
+    // Only a name of one letter is surely empty when its assignment was skipped.
+    for (name, refused) in
+        [("D", false), ("d", false), ("_", true), ("TMP", true), ("kubeconfig", true)]
+    {
+        check(format!("false && {name}=$(mktemp -d); rm -rf ${name}"), refused);
+        check(format!("false && {name}=$(mktemp -d); rm -rf ${name}/a"), refused);
+        check(format!("false && {name}=$(mktemp -d); rm -rf ${name}/etc/ssh"), true);
+        check(format!("false || {name}=$(mktemp -d); rm -rf ${name}"), true);
+    }
     assert!(wrong.is_empty(), "{} of {cases}: {:#?}", wrong.len(), &wrong[..wrong.len().min(20)]);
     println!("akashi: {{\"cases\": {cases}, \"complete\": true}}");
 }
