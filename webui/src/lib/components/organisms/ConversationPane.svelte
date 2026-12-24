@@ -268,6 +268,7 @@
 				onquote={p.quoteLine}
 				onspeak={voice.caps.tts ? voice.speak : undefined}
 				speakingKey={voice.speakingKey}
+				sounding={voice.sounding}
 			>
 				{#snippet tail()}
 					{#if p.quickReplies.shown}

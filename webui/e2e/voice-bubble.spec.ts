@@ -900,3 +900,31 @@ test('a reply whose connection drops is read once, not again from the start', as
 	await expect.poll(() => read.at(-1)).toBe(reply[2]);
 	expect(read).toEqual(reply);
 });
+
+test('the message being read is marked, and the mark follows what is heard', async ({ page }) => {
+	await page.setViewportSize({ width: 390, height: 844 });
+	const socks = await setup(page);
+	const now = Date.now();
+	const reply = (text: string, seq: number) => ({ type: 'text', content: text, ts: now + seq, seq });
+	await page.route(`**/api/v1/sessions/${WORK.id}/conversation*`, (route) =>
+		route.fulfill({ json: [reply('The **tests** pass.', 1), reply('The build is green too.', 2)] })
+	);
+	await goVoice(page, 1);
+	const { ws } = socks[0];
+	const say = (line_id: string, text: string) => {
+		ws.send(JSON.stringify({ type: 'speak_start', line_id, text }));
+		ws.send(REPLY);
+		ws.send(JSON.stringify({ type: 'speak_end', line_id }));
+	};
+	const line = (text: string) => page.locator('[data-journey="line"]').filter({ hasText: text });
+	const mark = page.getByTestId('line-reading');
+	await expect(mark).toHaveCount(0);
+	say('1-1', 'The tests pass.');
+	say('1-2', 'The build is green too.');
+	await expect(line('The tests pass').getByTestId('line-reading')).toBeVisible({ timeout: 15_000 });
+	await expect(mark, 'the second one has only arrived').toHaveCount(1);
+	if (SHOTS) await page.screenshot({ path: `${SHOTS}/reading.png` });
+	await expect(line('The build is green').getByTestId('line-reading')).toBeVisible({ timeout: 30_000 });
+	await expect(mark).toHaveCount(1);
+	await expect(mark).toHaveCount(0, { timeout: 30_000 });
+});

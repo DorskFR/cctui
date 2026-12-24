@@ -17,6 +17,11 @@ export class PaneVoice {
 	/** The app's live voice, when it is this session's. It outlives the pane. */
 	readonly live = $derived.by(() => (liveSession.isFor(this.#id()) ? liveSession.voice : undefined));
 	readonly speakingKey = $derived(readAloud.pending ? null : readAloud.key);
+	/** What live voice says at this moment, when it is this session's words. */
+	readonly sounding = $derived.by(() => {
+		const said = this.live?.sounding;
+		return said && said.session === this.#id() ? said.text : null;
+	});
 
 	constructor(id: () => string, name: () => string) {
 		this.#id = id;
