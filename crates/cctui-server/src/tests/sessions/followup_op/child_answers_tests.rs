@@ -75,7 +75,7 @@ async fn a_parent_sees_a_childs_prompt_and_answers_it_only_when_allowed_twice() 
     assert_eq!(elsewhere.status(), StatusCode::NOT_FOUND, "the key of another machine");
     let ids = [f.source.clone(), stranger];
     let allowed = granted(&f.pool, &ids).await.unwrap();
-    assert_eq!(allowed.into_iter().collect::<Vec<_>>(), [f.source.clone()]);
+    assert!(allowed.len() == 1 && allowed.contains(&f.source), "{allowed:?}");
     let heir = Uuid::new_v4().to_string();
     cctui_server_sessions::session_overrides::claim(&f.pool, &heir, Some(&f.source)).await;
     let none = granted(&f.pool, &[heir]).await.unwrap();

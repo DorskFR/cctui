@@ -69,9 +69,7 @@ fn ranges(text: &[char], terms: &[Vec<char>]) -> Vec<(usize, usize)> {
 
 /// Char ranges of every term occurrence in `text`.
 ///
-/// For a caller that styles a match itself instead of wrapping it in markup —
-/// the TUI's transcript highlight. Shares [`highlight_terms`]'s matcher, so the
-/// two can never disagree about what a hit is.
+/// The caller styles a match itself: the TUI's transcript highlight.
 #[must_use]
 pub fn match_ranges(text: &str, terms: &[String]) -> Vec<(usize, usize)> {
     let needles = ordered_terms(terms);
@@ -81,55 +79,9 @@ pub fn match_ranges(text: &str, terms: &[String]) -> Vec<(usize, usize)> {
     ranges(&text.chars().collect::<Vec<char>>(), &needles)
 }
 
-fn mark_text(text: &[char], terms: &[Vec<char>]) -> String {
-    let mut out = String::new();
-    let mut at = 0;
-    for (start, end) in ranges(text, terms) {
-        out.extend(&text[at..start]);
-        out.push_str("<mark class=\"search-hit\">");
-        out.extend(&text[start..end]);
-        out.push_str("</mark>");
-        at = end;
-    }
-    out.extend(&text[at..]);
-    out
-}
-
-/// Wrap every occurrence of any term in `<mark class="search-hit">`, touching
-/// only text *outside* HTML tags so it never corrupts the markup it is layered
-/// over.
-#[must_use]
-pub fn highlight_terms(html: &str, terms: &[String]) -> String {
-    let needles = ordered_terms(terms);
-    if needles.is_empty() {
-        return html.to_string();
-    }
-    let chars: Vec<char> = html.chars().collect();
-    let mut out = String::new();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '<' {
-            if let Some(end) = chars[i..].iter().position(|c| *c == '>') {
-                out.extend(&chars[i..=i + end]);
-                i += end + 1;
-                continue;
-            }
-            out.push('<');
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < chars.len() && chars[i] != '<' {
-            i += 1;
-        }
-        out.push_str(&mark_text(&chars[start..i], &needles));
-    }
-    out
-}
-
 #[cfg(test)]
 mod range_tests {
-    use super::{highlight_terms, match_ranges, tokenize_query};
+    use super::{match_ranges, tokenize_query};
 
     fn terms(q: &str) -> Vec<String> {
         tokenize_query(q)
@@ -156,18 +108,11 @@ mod range_tests {
         assert_eq!(chars[start..end].iter().collect::<String>(), "wörld");
     }
 
-    /// The TUI styles these ranges itself while the webui wraps them in `<mark>`;
-    /// one matcher means the two can never disagree about what a hit is.
     #[test]
-    fn the_ranges_are_exactly_what_the_html_marks() {
+    fn a_quoted_phrase_and_a_word_mark_every_hit() {
         let text = "Parser parses the parse tree";
-        let query = terms("parse \"parses\"");
-        let marked = highlight_terms(text, &query);
-        let from_html = marked.matches("<mark class=\"search-hit\">").count();
-        assert_eq!(from_html, match_ranges(text, &query).len());
-
         let chars: Vec<char> = text.chars().collect();
-        let spliced: String = match_ranges(text, &query)
+        let spliced: String = match_ranges(text, &terms("parse \"parses\""))
             .iter()
             .map(|(s, e)| chars[*s..*e].iter().collect::<String>())
             .collect::<Vec<_>>()

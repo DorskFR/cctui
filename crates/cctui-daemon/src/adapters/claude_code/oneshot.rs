@@ -11,7 +11,6 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::process::Stdio;
-use std::sync::Arc;
 
 use anyhow::Context as _;
 use cctui_proto::adapter::{AdapterCommand, AdapterEvent, EndReason, SessionMeta, SessionSpec};
@@ -20,9 +19,9 @@ use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use super::control::DriverConfig;
+use super::hooked::{Hooked, idle_status, short_of, spawn_dir};
 use super::launch::LaunchArgs;
-use super::{PendingAsks, PendingPermHooks, SessionMap, streamjson};
+use super::streamjson;
 use crate::adapter_runtime::{
     AdapterCtx, CommandOutcome, Handled, SessionDriver, run_command_loop,
 };
@@ -34,50 +33,33 @@ use crate::adapter_runtime::{
 /// -p` per turn. It keeps no roster poll — session liveness is "is a child
 /// currently running for this id".
 pub(super) struct OneshotDriver {
-    cfg: DriverConfig,
-    events: mpsc::Sender<AdapterEvent>,
-    shutdown: CancellationToken,
-    server: Option<crate::client::ServerClient>,
-    machine_key: Option<String>,
+    hooked: Hooked,
     /// `session_id → live child` for sessions with a turn in flight, so
     /// `Kill`/`Interrupt` can terminate the running `-p` process.
     running: HashMap<String, Child>,
-    /// Daemon-side names (oneshot has no PTY/state.json to persist into).
-    names: HashMap<String, String>,
     /// Working dir per session, captured at spawn so a later `Resume`/`Reply`
     /// re-invokes in the right place even without an on-disk job state.
     cwds: HashMap<String, String>,
     /// Hook posture captured at spawn: every turn regenerates its
     /// `--settings` file from it.
     hook_postures: HashMap<String, super::control::HookPosture>,
-    /// Shared maps for the ask/permission hook listener. The listener resolves
-    /// the live `session_id` a hook reports through [`SessionMap`]; oneshot keys
-    /// on the full session id so we register an identity mapping per session.
-    session_map: SessionMap,
-    pending_asks: PendingAsks,
-    pending_perm_hooks: PendingPermHooks,
 }
 
-fn short_of(session_id: &str) -> &str {
-    &session_id[..8.min(session_id.len())]
+impl std::ops::Deref for OneshotDriver {
+    type Target = Hooked;
+
+    fn deref(&self) -> &Hooked {
+        &self.hooked
+    }
 }
 
 impl OneshotDriver {
     pub(super) fn new(ctx: AdapterCtx) -> (Self, mpsc::Receiver<AdapterCommand>) {
-        let cfg = DriverConfig::from_value(&ctx.config);
         let driver = Self {
-            cfg,
-            events: ctx.events,
-            shutdown: ctx.shutdown,
-            server: ctx.server,
-            machine_key: ctx.machine_key,
+            hooked: Hooked::new("oneshot", &ctx),
             running: HashMap::new(),
-            names: HashMap::new(),
             cwds: HashMap::new(),
             hook_postures: HashMap::new(),
-            session_map: Arc::default(),
-            pending_asks: Arc::default(),
-            pending_perm_hooks: Arc::default(),
         };
         (driver, ctx.commands)
     }
@@ -87,49 +69,12 @@ impl OneshotDriver {
         mut commands: mpsc::Receiver<AdapterCommand>,
     ) -> anyhow::Result<()> {
         tracing::info!("claude-code adapter starting in oneshot mode");
-        // The same ask/permission hook listener the bg driver uses: headless
-        // `-p` runs fire PreToolUse/AskUserQuestion hooks, so
-        // bind the local socket the injected `--settings` file targets and route
-        // deliveries through the shared maps. Spawned as a sibling task; it
-        // exits on the shared shutdown token.
         self.spawn_hook_listener()?;
 
         let (events, shutdown) = (self.events.clone(), self.shutdown.clone());
         run_command_loop(&mut self, &mut commands, &events, &shutdown).await;
         shutdown.cancelled().await;
         self.kill_all().await;
-        Ok(())
-    }
-
-    /// Bind the shared ask/permission hook socket and route deliveries through
-    /// the same handler the bg driver uses.
-    fn spawn_hook_listener(&self) -> anyhow::Result<()> {
-        let sock = &self.cfg.hook_socket_path;
-        let listener = crate::runtime::bind_private_socket(sock).inspect_err(
-            |err| tracing::error!(%err, "claude-code oneshot ask-hook socket unavailable"),
-        )?;
-        let events = self.events.clone();
-        let shutdown = self.shutdown.clone();
-        let session_map = self.session_map.clone();
-        let pending_asks = self.pending_asks.clone();
-        let pending_perm_hooks = self.pending_perm_hooks.clone();
-        tokio::spawn(async move {
-            if let Err(err) = super::run_hook_listener(
-                listener,
-                events,
-                shutdown,
-                session_map,
-                pending_asks,
-                pending_perm_hooks,
-                // These drivers don't serve the diagnose aggregation
-                // (is bg-only); a fresh log satisfies the listener.
-                super::HookLog::default(),
-            )
-            .await
-            {
-                tracing::warn!(%err, "claude-code oneshot ask-hook listener exited");
-            }
-        });
         Ok(())
     }
 
@@ -140,14 +85,7 @@ impl OneshotDriver {
         session_id: String,
         fork_parent: Option<String>,
     ) -> anyhow::Result<()> {
-        let cwd = spec
-            .working_dir
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("spawn: working_dir required"))?
-            .to_owned();
-        if !std::path::Path::new(&cwd).is_dir() {
-            anyhow::bail!("spawn: working_dir does not exist or is not a directory: {cwd}");
-        }
+        let cwd = spawn_dir(spec)?;
 
         // Resolve gateway env + per-account settings (539/540) BEFORE
         // writing the hook-settings file, so the account settings can be
@@ -238,7 +176,7 @@ impl OneshotDriver {
         launch_env: &super::control::LaunchEnv,
     ) -> anyhow::Result<Option<String>> {
         let short = short_of(local_id);
-        let seal_key = self.machine_key.as_deref();
+        let seal_key = self.hooked.machine_key.as_deref();
         let posture = match self.hook_postures.entry(local_id.to_owned()) {
             Entry::Occupied(known) => known.into_mut(),
             Entry::Vacant(slot) => {
@@ -250,7 +188,8 @@ impl OneshotDriver {
                 slot.insert(recovered)
             }
         };
-        Ok(Some(posture.write(&self.cfg.hook_socket_path, short, launch_env, seal_key)?))
+        let sock = &self.hooked.cfg.hook_socket_path;
+        Ok(Some(posture.write(sock, short, launch_env, seal_key)?))
     }
 
     /// Spawn one `claude -p` child, stream its stdout through the shared codec,
@@ -364,29 +303,6 @@ impl OneshotDriver {
         Ok(())
     }
 
-    /// Pull the session's gateway-routing env from the server,
-    /// merging the carried `hint`. Fail-closed when account-bound but
-    /// unmintable; best-effort hint when no server is configured.
-    async fn resolve_launch_env(
-        &self,
-        local_id: &str,
-        hint: &std::collections::BTreeMap<String, String>,
-    ) -> anyhow::Result<super::control::LaunchEnv> {
-        let mut launch = super::control::resolve_launch_env_for(
-            self.server.as_ref(),
-            self.machine_key.as_ref(),
-            local_id,
-            hint,
-        )
-        .await?;
-        super::control::with_daemon_path(
-            &mut launch.env,
-            &crate::childenv::child_path(),
-            launch.settings.as_ref(),
-        );
-        Ok(launch)
-    }
-
     /// Terminate the in-flight child for `local_id`, if any.
     async fn kill(&mut self, local_id: &str) {
         if let Some(mut child) = self.running.remove(local_id) {
@@ -406,19 +322,7 @@ impl OneshotDriver {
     /// Register a session id in the hook map (identity mapping) and pin its cwd.
     fn register(&mut self, session_id: &str, cwd: &str) {
         self.cwds.insert(session_id.to_owned(), cwd.to_owned());
-        if let Ok(mut m) = self.session_map.lock() {
-            m.insert(session_id.to_owned(), session_id.to_owned());
-        }
-    }
-
-    fn forget(&self, session_id: &str) {
-        if let Ok(mut m) = self.session_map.lock() {
-            m.remove(session_id);
-        }
-    }
-
-    async fn emit(&self, evt: AdapterEvent) {
-        let _ = self.events.send(evt).await;
+        self.hooked.register(session_id);
     }
 }
 
@@ -502,7 +406,6 @@ impl SessionDriver for OneshotDriver {
         _initiator: cctui_proto::adapter::RemoveInitiator,
     ) -> CommandOutcome {
         self.kill(&local_id).await;
-        self.names.remove(&local_id);
         self.cwds.remove(&local_id);
         self.hook_postures.remove(&local_id);
         self.forget(&local_id);
@@ -516,24 +419,11 @@ impl SessionDriver for OneshotDriver {
         request_id: String,
         allow: bool,
     ) -> CommandOutcome {
-        // Headless: the only carrier is the bidirectional PreToolUse hook
-        // long-polling in the listener; there is no PTY keystroke fallback.
-        let key = (local_id.clone(), request_id.clone());
-        let hook = self.pending_perm_hooks.lock().ok().and_then(|mut m| m.remove(&key));
-        if let Some(tx) = hook {
-            if tx.send(allow).is_ok() {
-                tracing::info!(%local_id, %request_id, allow, "oneshot answered permission via hook");
-                return Ok(Handled::Done);
-            }
-            tracing::debug!(%local_id, %request_id, "oneshot perm hook receiver gone");
-        } else {
-            tracing::warn!(%local_id, %request_id, "oneshot: no pending permission hook to answer");
-        }
+        self.answer_permission(local_id, request_id, allow);
         Ok(Handled::Done)
     }
 
-    async fn rename(&mut self, local_id: String, name: String) -> CommandOutcome {
-        self.names.insert(local_id, name);
+    async fn rename(&mut self, _local_id: String, _name: String) -> CommandOutcome {
         Ok(Handled::Done)
     }
 
@@ -568,25 +458,6 @@ fn started_meta(
             serde_json::Value::Null,
             |relation| serde_json::json!({"relation":relation, "spawn_key":session_id}),
         ),
-    }
-}
-
-/// The idle [`AdapterEvent::Status`] emitted after a successful oneshot turn:
-/// the conversation is done with this turn but stays resumable (mirrors how the
-/// bg worker idles awaiting input).
-fn idle_status(local_id: &str) -> AdapterEvent {
-    AdapterEvent::Status {
-        local_id: local_id.to_owned(),
-        tempo: Some("idle".to_owned()),
-        state: Some("done".to_owned()),
-        detail: None,
-        activity: None,
-        name: None,
-        intent: None,
-        model: None,
-        effort: None,
-        permission_mode: None,
-        children: Vec::new(),
     }
 }
 

@@ -186,18 +186,17 @@ fn got(frames: &mut Receiver<DaemonFrameDown>, text: &str) -> bool {
 }
 
 /// A parent and its child, both idle past their cache, write to each other.
-async fn both_ways(f: &Fixture) {
+async fn both_ways(f: &Fixture, frames: &mut Receiver<DaemonFrameDown>) {
     let child = child_of(f, &f.source, "idle", serde_json::json!({})).await;
     turn(f, &child, 70, 90_000).await;
     turn(f, &f.source, 70, 90_000).await;
-    let mut frames = daemon(f);
 
     let prompt = MessageChildRequest { session_id: child.clone(), prompt: "go on".into() };
     child_exec::message_child(&f.state, f.user, &f.source, &prompt).await.unwrap();
-    assert!(got(&mut frames, "go on"), "the child works");
+    assert!(got(frames, "go on"), "the child works");
     let parent = child_exec::deliver_completion(&f.state, f.user, &child, "all done").await;
     assert_eq!(parent.unwrap(), f.source);
-    assert!(got(&mut frames, "all done"), "the parent wakes with the result");
+    assert!(got(frames, "all done"), "the parent wakes with the result");
     for (to, from) in [(&child, &f.source), (&f.source, &child)] {
         assert_eq!(send(f, to, from).await, Delivery::Delivered);
         assert!(holds(f, to).await.is_empty());
@@ -215,7 +214,7 @@ async fn nothing_is_held_until_the_owner_switches_it_on() {
     assert!(got(&mut frames, "don't push"));
     assert!(holds(&f, &idle).await.is_empty());
     assert!(cctui_server_sessions::cold_gate::check(&f.pool, &idle).await.unwrap().is_none());
-    both_ways(&f).await;
+    both_ways(&f, &mut frames).await;
     cleanup(&f).await;
 }
 
@@ -223,7 +222,7 @@ async fn nothing_is_held_until_the_owner_switches_it_on() {
 async fn a_parent_and_its_child_never_wait_for_the_user() {
     let Some(f) = fixture("cold_hold_family").await else { return };
     switch_on(&f).await;
-    both_ways(&f).await;
+    both_ways(&f, &mut daemon(&f)).await;
 
     let child = child_of(&f, &f.source, "idle", serde_json::json!({})).await;
     turn(&f, &child, 70, 90_000).await;
@@ -245,15 +244,16 @@ async fn clear_all_a_swipe_and_an_archive_decide_nothing() {
 
     let cleared = cctui_server_notify::notify::store::clear_all(&f.pool, f.user).await.unwrap();
     assert_eq!(cleared.awaiting, [notice], "kept like any other approval");
-    for state in ["dismissed", "expired", "resolved"] {
-        sqlx::query("UPDATE notifications SET state = $2, decision = $2 WHERE id = $1")
+    for (state, decision) in [("resolved", "dismissed"), ("expired", "expired")] {
+        sqlx::query("UPDATE notifications SET state = $2, decision = $3 WHERE id = $1")
             .bind(notice)
             .bind(state)
+            .bind(decision)
             .execute(&f.pool)
             .await
             .unwrap();
         cold_hold::sweep(&f.state).await;
-        assert_eq!(holds(&f, &f.source).await[0].0, "held", "{state} is no decision");
+        assert_eq!(holds(&f, &f.source).await[0].0, "held", "{decision} is no decision");
     }
     sqlx::query("UPDATE sessions SET status = 'archived' WHERE id = $1")
         .bind(&f.source)
