@@ -237,36 +237,18 @@ impl ContainerStatus {
     }
 }
 
-/// Write `path` as a 0600 file, never readable by others even briefly: the
-/// bytes go to a fresh 0600 temp file that is then renamed over `path`.
+/// Write `path` as a 0600 file in the owner-only `dir`.
 fn write_private(
     dir: &std::path::Path,
     path: &std::path::Path,
     contents: &[u8],
 ) -> anyhow::Result<()> {
-    use std::io::Write;
-
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-        builder.mode(0o700);
-        opts.mode(0o600);
-    }
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder.create(dir)?;
-    let tmp = dir.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
-    let written = opts
-        .open(&tmp)
-        .and_then(|mut f| f.write_all(contents))
-        .and_then(|()| std::fs::rename(&tmp, path));
-    if written.is_err() {
-        std::fs::remove_file(&tmp).ok();
-    }
-    written?;
-    Ok(())
+    Ok(cctui_proto::util::write_private(path, contents)?)
 }
 
 impl<C: ContainerCli> Dispatcher for Spawner<C> {
@@ -300,20 +282,10 @@ impl<C: ContainerCli> Dispatcher for Spawner<C> {
         }
         let out = out?;
         if out.ok() {
-            return Ok(SpawnOutcome {
-                handle: format!("container/{name}"),
-                status: "dispatched".to_owned(),
-                namespace: None,
-                exposure: None,
-            });
+            return Ok(SpawnOutcome::container(&name, "dispatched"));
         }
         if Self::is_name_in_use(&out.stderr) {
-            return Ok(SpawnOutcome {
-                handle: format!("container/{name}"),
-                status: "deduplicated".to_owned(),
-                namespace: None,
-                exposure: None,
-            });
+            return Ok(SpawnOutcome::container(&name, "deduplicated"));
         }
         anyhow::bail!("`container run` failed ({:?}): {}", out.code, out.stderr.trim());
     }

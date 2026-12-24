@@ -5,9 +5,9 @@
 //! `<bin> run`. Each platform keeps only its struct and enroll hint; the file IO
 //! lives here.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use anyhow::Context as _;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -88,35 +88,38 @@ pub async fn load_tracked<C: DispatcherConfig>(
 }
 
 /// Atomically replace `path` with `contents`, readable by the owner only.
-///
-/// The bytes go to a sibling tempfile created with mode 0600, which is then
-/// renamed over `path`, so the secret is never visible with a wider mode.
 pub fn write_private(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
-    let dir = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    cctui_proto::util::write_private(path, contents)
+        .with_context(|| format!("writing {}", path.display()))
+}
+
+/// The accessors every platform's config answers from the same fields.
+#[macro_export]
+macro_rules! dispatcher_config {
+    ($config:ty, $enroll_hint:literal) => {
+        impl $crate::DispatcherConfig for $config {
+            const ENROLL_HINT: &'static str = $enroll_hint;
+
+            fn server_url(&self) -> &str {
+                &self.server_url
+            }
+
+            fn dispatcher_key(&self) -> &str {
+                &self.dispatcher_key
+            }
+
+            fn dispatcher_id(&self) -> Option<uuid::Uuid> {
+                self.dispatcher_id
+            }
+
+            fn worker_cctui_url(&self) -> Option<&str> {
+                self.worker_cctui_url.as_deref()
+            }
+        }
     };
-    std::fs::create_dir_all(dir)?;
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let tmp = dir.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let result = (|| -> anyhow::Result<()> {
-        let mut file = opts.open(&tmp)?;
-        file.write_all(contents)?;
-        file.sync_all()?;
-        std::fs::rename(&tmp, path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result.map_err(|e| e.context(format!("writing {}", path.display())))
 }
 
 #[cfg(test)]
