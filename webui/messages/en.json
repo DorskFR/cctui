@@ -917,7 +917,7 @@
 	"feedback_page": "Page",
 	"feedback_pick": "Point at something",
 	"feedback_pick_hint": "Click what you mean. Press Esc to cancel.",
-	"feedback_queued": "The connection failed. Your feedback is saved and will be sent automatically.",
+	"feedback_queued": "Your feedback could not be sent yet. It is saved and will be sent automatically.",
 	"feedback_queued_title": "Saved for later",
 	"feedback_rejected": "This app can't send feedback right now.",
 	"feedback_remove": "Remove",
