@@ -185,10 +185,10 @@ async fn a_coordinator_leads_two_rooms_and_outlives_the_end_of_one() {
     assert_eq!(rooms_of(&f, &lead).await, [one, two]);
     assert_eq!(first_room(&f, &lead).await, Some(one), "what an older server reads");
 
-    let reach = |x: &str, y: &str| {
-        let (pool, x, y) = (f.pool.clone(), x.to_owned(), y.to_owned());
+    let reach = |from: &str, to: &str| {
+        let (pool, from, to) = (f.pool.clone(), from.to_owned(), to.to_owned());
         let user = f.user;
-        async move { cctui_server_extras::peer_policy::authorize(&pool, &x, &y, user).await.is_ok() }
+        async move { cctui_server_extras::peer_policy::authorize(&pool, &from, &to, user).await.is_ok() }
     };
     assert!(reach(&lead, &a).await && reach(&lead, &b).await && reach(&b, &lead).await);
     assert!(!reach(&a, &b).await, "the teams do not see each other");

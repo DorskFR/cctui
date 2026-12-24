@@ -494,6 +494,7 @@ mod attached_tests {
 mod tests {
     use super::{followups_of, next_of, parent_of, thread_of};
     use cctui_proto::api::SpawnRequest;
+    use uuid::Uuid;
 
     fn req(relation: Option<&str>, parent: Option<&str>) -> SpawnRequest {
         let mut r: SpawnRequest =

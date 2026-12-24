@@ -508,6 +508,9 @@ mod tests {
             Err(BusError::NoDispatcher(d))
         }
         fn relay(&self, _: &cctui_server_kernel::bus::BusEvent) {}
+        async fn session_elsewhere(&self, _: &str) -> bool {
+            false
+        }
     }
 
     #[tokio::test]
