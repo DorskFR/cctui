@@ -352,7 +352,65 @@ pub async fn adopt_orphans<S: SessionsContext>(state: &S, followup: &str) {
     }
 }
 
-/// The pin and everything still open for the user go over to the follow-up.
+/// The messages still to be delivered into `from`, those the user has yet to
+/// decide on, and the wake it set itself reach `to`: an archived session gets
+/// none of them and shows none.
+async fn pass_on_what_is_to_come(
+    tx: &mut sqlx::PgConnection,
+    from: &str,
+    to: &str,
+) -> Result<(), sqlx::Error> {
+    let (old_lane, new_lane) =
+        (crate::inbox::session_lane_key(from), crate::inbox::session_lane_key(to));
+    sqlx::query(
+        "INSERT INTO inbox_lanes (user_id, key, session_id, paused, paused_reason) \
+         SELECT l.user_id, $2, $3, l.paused, l.paused_reason FROM inbox_lanes l \
+          WHERE l.key = $1 AND EXISTS (SELECT 1 FROM inbox_events e \
+                WHERE e.lane_id = l.id AND (e.status IN ('pending', 'claimed') \
+                    OR e.status = 'dead' AND e.payload->>'kind' = 'scheduled_message')) \
+         ON CONFLICT (user_id, key) DO NOTHING",
+    )
+    .bind(&old_lane)
+    .bind(&new_lane)
+    .bind(to)
+    .execute(&mut *tx)
+    .await?;
+    // One being delivered is settled by its claim, whatever lane it is on.
+    sqlx::query(
+        "UPDATE inbox_events e SET lane_id = new.id, \
+                parent_session_id = CASE WHEN e.parent_session_id = $3 THEN $4 \
+                                         ELSE e.parent_session_id END \
+           FROM inbox_lanes old JOIN inbox_lanes new ON new.user_id = old.user_id AND new.key = $2 \
+          WHERE old.key = $1 AND e.lane_id = old.id AND (e.status IN ('pending', 'claimed') \
+                OR e.status = 'dead' AND e.payload->>'kind' = 'scheduled_message') \
+            AND NOT EXISTS (SELECT 1 FROM inbox_events had WHERE had.lane_id = new.id \
+                AND had.source = e.source AND had.source_id = e.source_id)",
+    )
+    .bind(&old_lane)
+    .bind(&new_lane)
+    .bind(from)
+    .bind(to)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "WITH timer AS (DELETE FROM session_timers \
+                         WHERE session_id = $1 AND timer_at IS NOT NULL \
+                         RETURNING timer_at, timer_prompt, timer_ticks) \
+         INSERT INTO session_timers (session_id, timer_at, timer_prompt, timer_ticks) \
+         SELECT $2, timer_at, timer_prompt, timer_ticks FROM timer \
+         ON CONFLICT (session_id) DO UPDATE \
+            SET timer_at = EXCLUDED.timer_at, timer_prompt = EXCLUDED.timer_prompt \
+          WHERE session_timers.timer_at IS NULL",
+    )
+    .bind(from)
+    .bind(to)
+    .execute(&mut *tx)
+    .await
+    .map(drop)
+}
+
+/// The pin, everything still open for the user and what is still to come go
+/// over to the follow-up.
 async fn pass_on(pool: &sqlx::PgPool, from: &str, to: &str) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
     let was_pinned = sqlx::query(
@@ -380,7 +438,8 @@ async fn pass_on(pool: &sqlx::PgPool, from: &str, to: &str) -> Result<(), sqlx::
     // Before the archive, which closes the notices of the session it archives.
     sqlx::query(
         "UPDATE notifications SET session_id = $2 WHERE session_id = $1 \
-            AND subject_kind = 'user_action' AND subject_id = ANY($3) \
+            AND (subject_kind = 'user_action' AND subject_id = ANY($3) \
+                 OR collapse_key LIKE 'inbox_dead:%') \
             AND state IN ('pending', 'delivered', 'read')",
     )
     .bind(from)
@@ -388,6 +447,7 @@ async fn pass_on(pool: &sqlx::PgPool, from: &str, to: &str) -> Result<(), sqlx::
     .bind(&actions)
     .execute(&mut *tx)
     .await?;
+    pass_on_what_is_to_come(&mut tx, from, to).await?;
     tx.commit().await
 }
 

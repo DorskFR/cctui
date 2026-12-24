@@ -398,6 +398,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "session_voice",
         sql: include_str!("../schema/0063_session_voice.sql"),
     },
+    Migration {
+        version: 64,
+        name: "user_settings_history",
+        sql: include_str!("../schema/0064_user_settings_history.sql"),
+    },
 ];
 
 /// Expand a core installation, or adopt the already migrated full schema.
@@ -634,7 +639,8 @@ mod tests {
                     (60, "bootstrap".to_owned()),
                     (61, "bootstrap".to_owned()),
                     (62, "bootstrap".to_owned()),
-                    (63, "bootstrap".to_owned())
+                    (63, "bootstrap".to_owned()),
+                    (64, "bootstrap".to_owned())
                 ]
             );
 
@@ -748,7 +754,7 @@ mod tests {
             drop(conn);
             let versions: Vec<i64> =
                 installations(&pool, "workspace").await.into_iter().map(|(v, _)| v).collect();
-            assert_eq!(versions.last(), Some(&63));
+            assert_eq!(versions.last(), Some(&64));
             assert!(installations(&pool, super::SEARCH_PACKAGE).await.is_empty());
             assert_eq!(search_text_objects(&pool).await, (false, false, 0, false));
             assert_eq!(insert_and_read_plain_event(&pool).await, "t");
@@ -1355,7 +1361,8 @@ mod tests {
                     (60, "bootstrap".to_owned()),
                     (61, "bootstrap".to_owned()),
                     (62, "bootstrap".to_owned()),
-                    (63, "bootstrap".to_owned())
+                    (63, "bootstrap".to_owned()),
+                    (64, "bootstrap".to_owned())
                 ]
             );
             let rows: i64 =

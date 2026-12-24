@@ -466,7 +466,9 @@ pub const TIMER_CLAIM_SQL: &str = "WITH due AS ( \
           AND (COALESCE(s.tempo, '') <> 'blocked' \
                OR (SELECT e.event_type = 'message' FROM stream_events e \
                    WHERE e.session_id = s.id AND (e.event_type = 'tool_use' \
-                         OR (e.event_type = 'message' AND e.payload->>'role' = 'assistant')) \
+                         OR (e.event_type = 'message' \
+                             AND (e.payload->>'role' = 'assistant' \
+                                  OR e.payload->>'type' = 'agentMessage'))) \
                    ORDER BY e.id DESC LIMIT 1)) \
           AND t.timer_ticks < $3 \
         ORDER BY t.timer_at \

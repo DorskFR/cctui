@@ -123,6 +123,8 @@ GET /sessions/stats/usage
 POST /sessions/unarchive
 GET /settings
 PUT /settings
+GET /settings/history
+POST /settings/history/{id}/restore
 GET /settings/rescrub
 POST /settings/rescrub
 POST /settings/rescrub/cancel

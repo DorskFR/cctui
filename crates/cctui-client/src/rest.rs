@@ -728,13 +728,15 @@ impl Client {
     }
 
     /// Replaces the settings blob. `PUT /settings` is a replace, so the caller
-    /// must send the whole blob it read, patched — never just its own keys.
+    /// must send the whole blob it read, patched — never just its own keys —
+    /// and the `revision` of that read. A write in between is a `409`.
     pub async fn put_settings(
         &self,
         version: i32,
         data: Value,
+        revision: Option<String>,
     ) -> Result<SettingsPayload, ClientError> {
-        self.send_as("put_settings", &[], &SettingsPayload { version, data, revision: None }).await
+        self.send_as("put_settings", &[], &SettingsPayload { version, data, revision }).await
     }
 
     /// Full-text session search. `q` is the raw query: the server parses it with
