@@ -82,6 +82,9 @@ Post a voice note into this session's conversation; the text is synthesised and 
 |---|---|---|
 | `text` | yes | What to say, as plain spoken prose. |
 | `voice` | no | Voice id; omit for the instance default. |
+| `when_quiet` | no | If the session is in a live voice call, also say it there once nobody talks. At most 600 characters. |
+| `needs_user` | no | With `when_quiet`: the session is blocked on the user, so this goes first. |
+| `replaces` | no | With `when_quiet`: what it queued before and was not heard is dropped. |
 
 ## CctuiContext
 

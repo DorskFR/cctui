@@ -2,10 +2,13 @@
 	// Runs the app's live voice: what it needs from settings and the server, what
 	// it tells a native shell, and the bubbles of the sessions one talks with.
 	import { untrack } from 'svelte';
+	import { goto } from '$app/navigation';
 	import { auth } from '#lib/auth.svelte.ts';
 	import { locale } from '#lib/locale.svelte.ts';
+	import { m } from '#lib/paraglide/messages.js';
 	import { isOnScreen } from '#lib/onScreen.svelte.ts';
 	import { useVoiceConfig } from '#lib/queries/index.ts';
+	import { sessionHref } from '#lib/sessionFailureToast.ts';
 	import { settings } from '#lib/settings.svelte.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { voiceCaps } from '#lib/voice/capabilities.ts';
@@ -65,6 +68,32 @@
 	$effect(() => {
 		void echo.on;
 		untrack(() => liveSession.echoChanged());
+	});
+	let moved: ReturnType<typeof toasts.info> | null = null;
+	$effect(() => {
+		if (!voice.active || moved === null) return;
+		toasts.dismiss(moved);
+		moved = null;
+	});
+	// Its words are in its conversation, as any voice note.
+	$effect(() => {
+		liveSession.onUnheard = (names, first) =>
+			toasts.info(m.voice_unheard({ names: names.join(', ') }), 10_000, {
+				label: m.voice_bubble_open(),
+				run: () => void goto(sessionHref(first))
+			});
+		liveSession.onAway = (device, back) => {
+			moved = toasts.info(device ? m.voice_moved({ device }) : m.voice_moved_unknown(), 0, {
+				label: m.voice_moved_back(),
+				run: back
+			});
+		};
+		liveSession.onNotSent = () => toasts.error(m.voice_not_sent());
+		return () => {
+			liveSession.onAway = null;
+			liveSession.onNotSent = null;
+			liveSession.onUnheard = null;
+		};
 	});
 	$effect(() => auth.onSignOut(() => liveSession.end()));
 

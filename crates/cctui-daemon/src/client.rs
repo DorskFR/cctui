@@ -493,13 +493,12 @@ impl ServerClient {
         Ok(resp.json().await?)
     }
 
-    /// Synthesize `text` into a voice note posted in the session's conversation.
+    /// Synthesize the text into a voice note posted in the session's conversation.
     pub async fn speak(
         &self,
         machine_key: &str,
         session_id: &str,
-        text: &str,
-        voice: Option<&str>,
+        call: &crate::agenttool::SpeakCall,
     ) -> anyhow::Result<serde_json::Value> {
         let url = format!(
             "{}/api/v1/daemon/sessions/{}/voice-notes",
@@ -510,7 +509,7 @@ impl ServerClient {
             .http
             .post(&url)
             .bearer_auth(machine_key)
-            .json(&serde_json::json!({ "text": text, "voice": voice }))
+            .json(call)
             .timeout(SPEAK_TIMEOUT)
             .send()
             .await?;

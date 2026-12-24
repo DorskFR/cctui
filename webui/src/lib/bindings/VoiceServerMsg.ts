@@ -12,12 +12,33 @@ session_id?: string | null,
 /**
  * The voice asked for, when the session has one of its own.
  */
-voice?: string | null, } | { "type": "hold", text: string, session_id: string, ms: number, } | { "type": "ask", text: string, sessions: Array<string>, } | { "type": "waiting", sessions: Array<string>, } | { "type": "superseded", from: string, to: string, } | { "type": "speak_end", line_id: string, } | { "type": "error", message: string, } | { "type": "delivered", utterances: number, 
+voice?: string | null, 
+/**
+ * The session speaks up: how many lines of its `speak_up` are said
+ * once this one is. Its name comes first and counts for none.
+ */
+up?: number, } | { "type": "queued", id: string, session_id: string, text: string, 
+/**
+ * The user is needed.
+ */
+urgent: boolean, 
+/**
+ * Instead of what the session queued before.
+ */
+replaces: boolean, } | { "type": "hold", text: string, session_id: string, ms: number, } | { "type": "ask", text: string, sessions: Array<string>, } | { "type": "waiting", sessions: Array<string>, } | { "type": "superseded", from: string, to: string, } | { "type": "speak_end", line_id: string, } | { "type": "error", message: string, } | { "type": "delivered", utterances: number, 
 /**
  * A message went to the session; `false` when nothing was understood.
  */
-sent: boolean, } | { "type": "pong", } | { "type": "session", session_id: string, name: string, 
+sent: boolean, 
+/**
+ * It was a command: understood, with nothing to send.
+ */
+quiet?: boolean, } | { "type": "pong", } | { "type": "session", session_id: string, name: string, 
 /**
  * It continues the one before: what is being said goes on.
  */
-follows: boolean, } | { "type": "resumed", utterances: number, } | { "type": "listen", part_ms: number | null, min_part_ms: number | null, };
+follows: boolean, } | { "type": "resumed", utterances: number, 
+/**
+ * Shown again by the next connection of this conversation.
+ */
+ticket?: string, } | { "type": "moved", device: string | null, } | { "type": "listen", part_ms: number | null, min_part_ms: number | null, };
