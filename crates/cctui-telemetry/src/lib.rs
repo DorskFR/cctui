@@ -16,10 +16,13 @@ use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Layer};
 
 pub mod db;
+mod function_name;
 #[cfg(feature = "http")]
 pub mod http;
 #[doc(hidden)]
 pub mod testing;
+
+use function_name::NameFunctions;
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const TRACEPARENT: &str = "traceparent";
@@ -145,7 +148,8 @@ fn build_provider(
 ) -> Result<SdkTracerProvider, opentelemetry_otlp::ExporterBuildError> {
     let exporter = opentelemetry_otlp::SpanExporter::builder().with_http().build()?;
     let processor =
-        BatchSpanProcessor::builder(exporter, opentelemetry_sdk::runtime::Tokio).build();
+        BatchSpanProcessor::builder(NameFunctions(exporter), opentelemetry_sdk::runtime::Tokio)
+            .build();
     Ok(SdkTracerProvider::builder()
         .with_span_processor(processor)
         .with_resource(resource(service_name, service_version))
