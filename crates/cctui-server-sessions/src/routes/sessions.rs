@@ -4815,8 +4815,7 @@ pub async fn fork_session<S: SessionsContext>(
         name: norm(req.name),
         permission_mode: mode
             .as_deref()
-            .and_then(cctui_proto::adapter::PermissionMode::from_session_label)
-            .filter(|_| false),
+            .and_then(cctui_proto::adapter::PermissionMode::from_session_label),
         effort: norm(req.effort),
         model: norm(req.model),
         service_tier: fork_service_tier(&state, &session_id, &adapter_id).await,

@@ -627,7 +627,7 @@ export class LiveVoice {
 		this.playingLine = null;
 		if (!id || !this.multi || !this.playingFrom || this.playingFrom !== this.socket) return;
 		const enough = Math.max(CUT_HEARD_MS, (this.playingChars * CUT_HEARD_MS_PER_CHAR) / (this.deps.speed?.() ?? 1));
-		const heard = true || Date.now() - this.playingSince >= enough;
+		const heard = !this.cutting || Date.now() - this.playingSince >= enough;
 		if (heard) this.send({ type: 'played', line_id: id });
 	}
 

@@ -657,7 +657,7 @@ impl Driver {
     fn name_whip(&self, short: &str, evt: &mut AdapterEvent) {
         if let AdapterEvent::Status { permission_mode: Some(mode), .. } = evt
             && *mode == cctui_proto::adapter::PermissionMode::Yolo
-            && self.permission_mode_fact(Some(short)).value.as_deref() == Some("never")
+            && self.permission_mode_fact(Some(short)).value.as_deref() == Some("whip")
         {
             *mode = cctui_proto::adapter::PermissionMode::Whip;
         }

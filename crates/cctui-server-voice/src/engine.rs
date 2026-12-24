@@ -731,6 +731,9 @@ impl<B: VoiceBackend> Ear<B> {
     /// What the user says, or has said and is not yet dealt with, was begun
     /// before they heard the session's question: it may answer the desk's.
     fn overtake(&mut self) {
+        if self.open || self.resumed || self.hold_until.is_some() {
+            return;
+        }
         let (Some((session, asking)), Some(desk)) = (self.overtaken.take(), self.backend.desk())
         else {
             return;
@@ -2241,7 +2244,7 @@ impl<B: VoiceBackend> Engine<B> {
         if n.generation == self.generation {
             self.speaking = n.busy || n.done < self.queued;
             // Another page says nothing of what was heard: made is as good as.
-            if true {
+            if !self.plays {
                 self.read_out(self.done, n.done);
             }
             self.done = n.done;
