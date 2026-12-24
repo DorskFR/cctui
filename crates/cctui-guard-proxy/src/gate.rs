@@ -15,6 +15,8 @@ use crate::inject::{Framing, header_value};
 
 pub const MAX_REVIEW_BYTES: usize = 1024 * 1024;
 
+const GRAPHQL_KEYS: [&str; 3] = ["query", "variables", "operationName"];
+
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HumanGate {
@@ -185,13 +187,16 @@ impl GatePolicy {
         if header_value(head, "x-http-method-override").is_some() {
             return gate.refuse("a method-override header");
         }
+        let Some(has_body) = states_body(head) else {
+            return gate.refuse("a request whose length is ambiguous");
+        };
         let Some(call) = Call::parse(head) else {
             return gate.refuse("a request target it cannot parse");
         };
         match rules.kind {
             HostKind::Api if call.lower == ["graphql"] => match call.method.as_str() {
                 "POST" => Review::NeedBody,
-                _ if call.query.is_empty() => Review::Allow,
+                _ if !call.writes() && !has_body && call.query.is_empty() => Review::Allow,
                 _ => gate.refuse("a GraphQL request outside a POST body"),
             },
             HostKind::Api | HostKind::Rest => gate.rest_head(rules, &call),
@@ -359,6 +364,9 @@ impl Enforced {
         let Some(query) = json.get("query").and_then(Value::as_str) else {
             return self.refuse("a GraphQL body without a query");
         };
+        if !only_keys(json, &GRAPHQL_KEYS.map(str::to_owned)) {
+            return self.refuse("a GraphQL body with more than a query and its variables");
+        }
         let Some(tokens) = graphql_tokens(query) else {
             return self.refuse("a GraphQL document it cannot parse");
         };
@@ -410,6 +418,34 @@ fn addresses(host: &str, head: &[u8]) -> bool {
         .is_ok_and(|v| strip_port(v.trim()).eq_ignore_ascii_case(strip_port(host.trim())))
 }
 
+/// Whether the request says it has a body; `None` when two servers could
+/// disagree on where it ends, and so on where the next request begins.
+fn states_body(head: &[u8]) -> Option<bool> {
+    let mut stated = None;
+    for line in head.split(|&b| b == b'\n').skip(1) {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            continue;
+        }
+        let (name, value) = std::str::from_utf8(line).ok()?.split_once(':')?;
+        if name.is_empty() || name.contains(char::is_whitespace) || value.contains('\r') {
+            return None;
+        }
+        let value = value.trim();
+        let has_body = if name.eq_ignore_ascii_case("content-length") {
+            value.bytes().all(|b| b.is_ascii_digit()).then(|| value.parse::<usize>().ok())?? > 0
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            value.eq_ignore_ascii_case("chunked").then_some(true)?
+        } else {
+            continue;
+        };
+        if stated.replace(has_body).is_some() {
+            return None;
+        }
+    }
+    Some(stated.unwrap_or(false))
+}
+
 fn strip_port(authority: &str) -> &str {
     if let Some(end) = authority.strip_prefix('[').and_then(|a| a.find(']')) {
         return &authority[..end + 2];
@@ -424,12 +460,14 @@ fn strip_port(authority: &str) -> &str {
 
 /// Token indices of the top-level field names of every `mutation` operation.
 ///
+/// The first word of a definition says what it is.
+///
 /// `None` when the document is unbalanced or a mutation selects through a
 /// fragment.
 fn mutation_fields(tokens: &[Tok<'_>]) -> Option<Vec<usize>> {
     let mut fields = Vec::new();
     let (mut depth, mut parens) = (0usize, 0usize);
-    let (mut pending, mut in_mutation) = (false, false);
+    let (mut definition, mut in_mutation) = (None, false);
     for (i, token) in tokens.iter().enumerate() {
         match *token {
             Tok::Punct('(') => parens += 1,
@@ -437,14 +475,14 @@ fn mutation_fields(tokens: &[Tok<'_>]) -> Option<Vec<usize>> {
             _ if parens > 0 => {}
             Tok::Punct('{') => {
                 if depth == 0 {
-                    in_mutation = pending;
-                    pending = false;
+                    in_mutation = definition.take() == Some("mutation");
                 }
                 depth += 1;
             }
             Tok::Punct('}') => depth = depth.checked_sub(1)?,
-            Tok::Name("mutation") if depth == 0 => pending = true,
-            Tok::Name("query" | "subscription" | "fragment") if depth == 0 => pending = false,
+            Tok::Name(word) if depth == 0 => {
+                definition.get_or_insert(word);
+            }
             Tok::Punct('.') if depth == 1 && in_mutation => return None,
             Tok::Name(_) if depth == 1 && in_mutation => {
                 let directive = i > 0 && tokens[i - 1] == Tok::Punct('@');
@@ -488,7 +526,7 @@ fn graphql_tokens(src: &str) -> Option<Vec<Tok<'_>>> {
         if b.is_ascii_whitespace() || b == b',' {
             i += 1;
         } else if b == b'#' {
-            while i < bytes.len() && bytes[i] != b'\n' {
+            while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') {
                 i += 1;
             }
         } else if b == b'"' {
@@ -530,7 +568,7 @@ fn skip_string(bytes: &[u8], start: usize) -> Option<usize> {
         match bytes[i] {
             b'\\' => i += 2,
             b'"' => return Some(i + 1),
-            b'\n' => return None,
+            b'\n' | b'\r' => return None,
             _ => i += 1,
         }
     }
@@ -677,6 +715,8 @@ fn percent_decode(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+#[cfg(test)]
+mod every_case;
 #[cfg(test)]
 mod tests {
     use super::*;
