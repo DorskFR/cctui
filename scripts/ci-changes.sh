@@ -81,7 +81,8 @@ while IFS= read -r f; do
   [ -n "$f" ] || continue
   case "$f" in
     .github/workflows/ci.yml | .github/actions/* | scripts/ci-changes.sh | scripts/ci-tested-tree.sh \
-      | scripts/affected-crates.sh | scripts/lint-rustc.sh) ci=true ;;
+      | scripts/affected-crates.sh | scripts/lint-rustc.sh \
+      | scripts/lint-findings.sh) ci=true ;;
   esac
   case "$f" in
     Cargo.toml | Cargo.lock)

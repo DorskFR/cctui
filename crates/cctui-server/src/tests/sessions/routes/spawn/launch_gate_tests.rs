@@ -141,6 +141,8 @@ async fn spawned_by(pool: &sqlx::PgPool, sid: &str) -> Option<Uuid> {
 
 #[tokio::test]
 async fn a_fork_runs_in_the_mode_of_its_parent() {
+    use cctui_proto::adapter::{AdapterCommand, PermissionMode};
+
     let name = "a_fork_runs_in_the_mode_of_its_parent";
     let Some(url) = cctui_server_kernel::test_support::db_url(name) else { return };
     let pool = sqlx::PgPool::connect(&url).await.unwrap();
@@ -148,7 +150,6 @@ async fn a_fork_runs_in_the_mode_of_its_parent() {
     let machine = seed_machine(&pool, owner).await;
     let state = AppState::for_test(pool.clone());
     let mut rx = daemon(&state, machine);
-    use cctui_proto::adapter::{AdapterCommand, PermissionMode};
     for (stored, want) in [
         (Some("whip"), Some(PermissionMode::Whip)),
         (Some("ask"), Some(PermissionMode::Ask)),
