@@ -28,7 +28,7 @@ use cctui_proto::api::outcome::{
 };
 use cctui_proto::api::{
     AnswerChildRequest, ArchiveChildRequest, ArchiveChildResponse, DetachChildRequest,
-    MessageChildRequest, PeerMessageRequest, RoomToolRequest, SpawnChildRequest,
+    MessageChildRequest, PeerMessageRequest, RoomToolRequest, SpawnChildRequest, UserActionResult,
 };
 use cctui_proto::features::{Feature, FeatureSet};
 use serde_json::{Value, json};
@@ -1124,21 +1124,17 @@ fn render_archived(resp: &ArchiveChildResponse) -> String {
     format!("archived {} · {slots}", resp.archived.join(", "))
 }
 
-async fn run_usage(
-    server: &ServerClient,
-    machine_key: &str,
-    session_id: &str,
-    model: Option<&str>,
-) -> Value {
-    match server.session_limits(machine_key, session_id, model).await {
-        Ok(limits) => {
-            let line = render_usage(&limits);
-            let detail =
-                serde_json::to_string_pretty(&limits).unwrap_or_else(|_| limits.to_string());
-            json!({ "ok": true, "result": format!("{line}\n\n{detail}") })
-        }
-        Err(err) => json!({ "ok": false, "error": err.to_string() }),
-    }
+fn ok_frame(result: impl Into<String>) -> Value {
+    json!({ "ok": true, "result": result.into() })
+}
+
+fn error_frame(error: impl std::fmt::Display) -> Value {
+    json!({ "ok": false, "error": error.to_string() })
+}
+
+fn usage_text(limits: &Value) -> String {
+    let detail = serde_json::to_string_pretty(limits).unwrap_or_else(|_| limits.to_string());
+    format!("{}\n\n{detail}", render_usage(limits))
 }
 
 /// One list line as the model reads it back. The resolver is always named: a
@@ -1251,56 +1247,29 @@ fn render_context_result(action: &str, r: &ContextToolResponse) -> String {
     }
 }
 
-async fn run_user_action(
-    server: &ServerClient,
-    machine_key: &str,
-    session_id: &str,
-    path: &str,
-    body: &Value,
-) -> Value {
-    match server.user_action_call(machine_key, session_id, path, body).await {
-        Ok(result) => {
-            let raw = serde_json::to_value(&result).unwrap_or_else(|_| json!({}));
-            let text = render_user_action_result(&raw);
-            if result.error.is_some() {
-                json!({ "ok": false, "error": text })
-            } else {
-                json!({ "ok": true, "result": text })
-            }
-        }
-        Err(err) => json!({ "ok": false, "error": err.to_string() }),
-    }
-}
-
-async fn run_outcome(
-    server: &ServerClient,
-    machine_key: &str,
-    session_id: &str,
-    req: &DeclareOutcomeRequest,
-) -> Value {
-    match server.outcome_call(machine_key, session_id, req).await {
-        Ok(result) => render_outcome_result(&result),
-        Err(err) => json!({ "ok": false, "error": err.to_string() }),
-    }
+fn user_action_frame(result: &UserActionResult) -> Value {
+    let raw = serde_json::to_value(result).unwrap_or_else(|_| json!({}));
+    let text = render_user_action_result(&raw);
+    if result.error.is_some() { error_frame(text) } else { ok_frame(text) }
 }
 
 fn render_outcome_result(result: &DeclareOutcomeResult) -> Value {
     if let Some(err) = &result.error {
-        return json!({ "ok": false, "error": format!("rejected: {err}") });
+        return error_frame(format!("rejected: {err}"));
     }
     let Some(outcome) = &result.outcome else {
-        return json!({ "ok": false, "error": "the server stored no outcome" });
+        return error_frame("the server stored no outcome");
     };
     let mut text = format!("outcome recorded: {} — {}", outcome.status.as_str(), outcome.headline);
     if result.callback_queued {
         text.push_str("\nthe dispatch callback will deliver it to notify_url");
     }
-    json!({ "ok": true, "result": text })
+    ok_frame(text)
 }
 
 fn render_timer_result(v: &Value) -> Value {
     if let Some(err) = v.get("error").and_then(Value::as_str) {
-        return json!({ "ok": false, "error": format!("rejected: {err}") });
+        return error_frame(format!("rejected: {err}"));
     }
     let timer = v.get("timer").unwrap_or(&Value::Null);
     let at = timer.get("fires_at").and_then(Value::as_str).unwrap_or("?");
@@ -1318,9 +1287,9 @@ fn render_timer_result(v: &Value) -> Value {
         Some("event") => format!(
             "timer queued for {at}: the session is pinned, so it stays and gets the prompt then."
         ),
-        _ => return json!({ "ok": false, "error": "the server set no timer" }),
+        _ => return error_frame("the server set no timer"),
     };
-    json!({ "ok": true, "result": text })
+    ok_frame(text)
 }
 
 /// `CctuiSend`.
@@ -1332,7 +1301,7 @@ async fn run_send_peer(
     machine_key: &str,
     me: &str,
     req: &PeerMessageRequest,
-) -> Value {
+) -> anyhow::Result<Value> {
     let message = if req.session_id.starts_with("remote:") {
         req.message.clone()
     } else {
@@ -1345,21 +1314,16 @@ async fn run_send_peer(
         crate::imagepost::served_markers(&message).join(" ")
     };
     let req = PeerMessageRequest { session_id: req.session_id.clone(), message };
-    match server.message_peer(machine_key, me, &req).await {
-        Ok(v) => {
-            let to = v.get("delivered_to").and_then(Value::as_str).unwrap_or(&req.session_id);
-            let relation = v.get("relation").and_then(Value::as_str).unwrap_or("peer");
-            let status = v.get("status").and_then(Value::as_str).unwrap_or("delivered");
-            let held = v.get("notice").and_then(Value::as_str).filter(|_| status == "held_cold");
-            let mut result =
-                held.map_or_else(|| render_sent(to, relation, status), ToOwned::to_owned);
-            if !posted.is_empty() {
-                let _ = write!(result, " Images sent: {posted}");
-            }
-            json!({ "ok": true, "result": result })
-        }
-        Err(err) => json!({ "ok": false, "error": err.to_string() }),
+    let v = server.message_peer(machine_key, me, &req).await?;
+    let to = v.get("delivered_to").and_then(Value::as_str).unwrap_or(&req.session_id);
+    let relation = v.get("relation").and_then(Value::as_str).unwrap_or("peer");
+    let status = v.get("status").and_then(Value::as_str).unwrap_or("delivered");
+    let held = v.get("notice").and_then(Value::as_str).filter(|_| status == "held_cold");
+    let mut result = held.map_or_else(|| render_sent(to, relation, status), ToOwned::to_owned);
+    if !posted.is_empty() {
+        let _ = write!(result, " Images sent: {posted}");
     }
+    Ok(ok_frame(result))
 }
 
 /// The kinds that answer from one server round-trip and never follow a child.
@@ -1368,84 +1332,78 @@ async fn run_unfollowed_call(
     server: &ServerClient,
     machine_key: &str,
     call: &Call,
-) -> Option<Value> {
+) -> anyhow::Result<Option<Value>> {
     let me = call.session_id.as_str();
     let frame = match &call.kind {
-        CallKind::Usage { model } => run_usage(server, machine_key, me, model.as_deref()).await,
-        CallKind::ArchiveChild(req) => match server.archive_child(machine_key, me, req).await {
-            Ok(resp) => json!({ "ok": true, "result": render_archived(&resp) }),
-            Err(err) => json!({ "ok": false, "error": err.to_string() }),
-        },
-        CallKind::DetachChild(req) => match server.detach_child(machine_key, me, req).await {
-            Ok(()) => {
-                set_owner(&req.session_id, None);
-                detached_frame(&req.session_id)
-            }
-            Err(err) => json!({ "ok": false, "error": err.to_string() }),
-        },
-        CallKind::AnswerChild(req) => match server.answer_child(machine_key, me, req).await {
-            Ok(()) => json!({ "ok": true, "result": format!(
+        CallKind::Usage { model } => {
+            let limits = server.session_limits(machine_key, me, model.as_deref()).await?;
+            ok_frame(usage_text(&limits))
+        }
+        CallKind::ArchiveChild(req) => {
+            ok_frame(render_archived(&server.archive_child(machine_key, me, req).await?))
+        }
+        CallKind::DetachChild(req) => {
+            server.detach_child(machine_key, me, req).await?;
+            set_owner(&req.session_id, None);
+            detached_frame(&req.session_id)
+        }
+        CallKind::AnswerChild(req) => {
+            server.answer_child(machine_key, me, req).await?;
+            ok_frame(format!(
                 "{} for {}; its transcript says that this session answered.",
-                if req.allow { "allowed" } else { "denied" }, req.session_id,
-            ) }),
-            Err(err) => json!({ "ok": false, "error": err.to_string() }),
-        },
-        CallKind::Peers => match server.peers(machine_key, me).await {
-            Ok(v) => json!({ "ok": true, "result": render_peers(&v) }),
-            Err(err) => json!({ "ok": false, "error": err.to_string() }),
-        },
-        CallKind::SendPeer(req) => run_send_peer(server, machine_key, me, req).await,
-        CallKind::Room(req) => match server.room(machine_key, me, req).await {
-            Ok(v) => json!({ "ok": true, "result": render_room(&req.action, me, &v) }),
-            Err(err) => json!({ "ok": false, "error": err.to_string() }),
-        },
+                if req.allow { "allowed" } else { "denied" },
+                req.session_id,
+            ))
+        }
+        CallKind::Peers => ok_frame(render_peers(&server.peers(machine_key, me).await?)),
+        CallKind::SendPeer(req) => run_send_peer(server, machine_key, me, req).await?,
+        CallKind::Room(req) => {
+            let room = server.room(machine_key, me, req).await?;
+            ok_frame(render_room(&req.action, me, &room))
+        }
         CallKind::PeerHistory { query } => {
-            match server.peer_conversation(machine_key, me, query).await {
-                Ok(v) => json!({ "ok": true, "result": render_history(&v) }),
-                Err(err) => json!({ "ok": false, "error": err.to_string() }),
-            }
+            ok_frame(render_history(&server.peer_conversation(machine_key, me, query).await?))
         }
-        CallKind::UserActionAdd(body) => run_user_action(server, machine_key, me, "", body).await,
+        CallKind::UserActionAdd(body) => {
+            user_action_frame(&server.user_action_call(machine_key, me, "", body).await?)
+        }
         CallKind::UserActionTick(body) => {
-            run_user_action(server, machine_key, me, "/tick", body).await
+            user_action_frame(&server.user_action_call(machine_key, me, "/tick", body).await?)
         }
-        CallKind::Outcome(req) => run_outcome(server, machine_key, me, req).await,
-        CallKind::Timer(body) => match server.timer_call(machine_key, me, body).await {
-            Ok(v) => render_timer_result(&v),
-            Err(err) => json!({ "ok": false, "error": err.to_string() }),
-        },
-        CallKind::Context(req) => match server.context_call(machine_key, me, req).await {
-            Ok(r) => json!({ "ok": true, "result": render_context_result(&req.action, &r) }),
-            Err(err) => json!({ "ok": false, "error": err.to_string() }),
-        },
-        CallKind::Speak(call) => match server.speak(machine_key, me, call).await {
-            Ok(v) => {
-                let duration = v.get("duration_s").cloned().unwrap_or(Value::Null);
-                json!({ "ok": true, "result": json!({ "ok": true, "duration_s": duration }).to_string() })
-            }
-            Err(err) => json!({ "ok": false, "error": err.to_string() }),
-        },
+        CallKind::Outcome(req) => {
+            render_outcome_result(&server.outcome_call(machine_key, me, req).await?)
+        }
+        CallKind::Timer(body) => {
+            render_timer_result(&server.timer_call(machine_key, me, body).await?)
+        }
+        CallKind::Context(req) => {
+            let reply = server.context_call(machine_key, me, req).await?;
+            ok_frame(render_context_result(&req.action, &reply))
+        }
+        CallKind::Speak(call) => {
+            let note = server.speak(machine_key, me, call).await?;
+            let duration = note.get("duration_s").unwrap_or(&Value::Null);
+            ok_frame(json!({ "ok": true, "duration_s": duration }).to_string())
+        }
         CallKind::RelayReady => {
             crate::mcpready::announce(me);
-            json!({ "ok": true, "result": "ready" })
+            ok_frame("ready")
         }
         // Never `ok: false`: the hook releases the first turn either way.
         CallKind::RelayWait => {
             let ready = crate::mcpready::wait_until_ready(me, call.timeout).await;
-            let result = if ready { "ready" } else { "timeout" };
-            json!({ "ok": true, "result": result })
+            ok_frame(if ready { "ready" } else { "timeout" })
         }
-        CallKind::PreviewOpen { port } => match crate::preview::open(me, *port).await {
-            Ok(opened) => json!({ "ok": true, "result": opened.url }),
-            Err(err) => json!({ "ok": false, "error": err }),
-        },
-        CallKind::PreviewClose { port } => match crate::preview::close(me, *port).await {
-            Ok(()) => json!({ "ok": true, "result": "closed" }),
-            Err(err) => json!({ "ok": false, "error": err }),
-        },
-        CallKind::Spawn(_) | CallKind::Message(_) | CallKind::Attach { .. } => return None,
+        CallKind::PreviewOpen { port } => {
+            ok_frame(crate::preview::open(me, *port).await.map_err(anyhow::Error::msg)?.url)
+        }
+        CallKind::PreviewClose { port } => {
+            crate::preview::close(me, *port).await.map_err(anyhow::Error::msg)?;
+            ok_frame("closed")
+        }
+        CallKind::Spawn(_) | CallKind::Message(_) | CallKind::Attach { .. } => return Ok(None),
     };
-    Some(frame)
+    Ok(Some(frame))
 }
 
 /// What a follow needs to finish without the call that started it.
@@ -2026,7 +1984,8 @@ async fn handle_connection(stream: UnixStream, server: ServerClient, machine_key
             return;
         }
     };
-    if let Some(frame) = run_unfollowed_call(&server, &machine_key, &call).await {
+    let answered = run_unfollowed_call(&server, &machine_key, &call).await;
+    if let Some(frame) = answered.unwrap_or_else(|err| Some(error_frame(err))) {
         let _ = write_line(&mut write_half, &frame).await;
         return;
     }
