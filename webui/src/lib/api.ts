@@ -255,7 +255,7 @@ export const api = {
 	postForm,
 	putForm,
 	patch: <T>(path: string, body?: unknown) =>
-		request<T>(apiBase(), path, { method: 'PATCH', body }),
+		confirmed(() => request<T>(apiBase(), path, { method: 'PATCH', body })),
 	put: <T>(path: string, body?: unknown, opts?: { keepalive?: boolean }) =>
 		request<T>(apiBase(), path, { method: 'PUT', body, keepalive: opts?.keepalive }),
 	del: <T>(path: string) =>

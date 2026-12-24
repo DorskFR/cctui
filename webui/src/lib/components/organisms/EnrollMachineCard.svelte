@@ -19,7 +19,7 @@
 	/** An ended one enrolls nothing: the button offers a new one again. */
 	$effect(() => {
 		if (!token) return;
-		const ends = setTimeout(() => {}, ENROLL_TOKEN_MINUTES * 60_000);
+		const ends = setTimeout(() => (token = null), ENROLL_TOKEN_MINUTES * 60_000);
 		return () => clearTimeout(ends);
 	});
 
