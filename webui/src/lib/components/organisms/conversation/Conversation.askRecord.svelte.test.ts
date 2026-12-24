@@ -48,7 +48,7 @@ afterEach(() => {
 function makeStream() {
 	const s = $state({
 		answering: false,
-		ask: null as { question: string; questions: AskQuestion[] } | null,
+		ask: null as { question: string; questions: AskQuestion[]; replayed?: true } | null,
 		plan: null,
 		todos: null,
 		userActions: [],
@@ -180,7 +180,7 @@ describe('an answered question becomes one record', () => {
 
 	it('does not bring a replayed live prompt back under its answered record', async () => {
 		const stream = makeStream();
-		stream.ask = { question: colour.question, questions: [colour] };
+		stream.ask = { question: colour.question, questions: [colour], replayed: true };
 		await render(stream, {
 			lines: [
 				askLine('a', [colour]),

@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 
+use axum::extract::Path;
 use serde_json::json;
 use uuid::Uuid;
 
@@ -526,9 +527,9 @@ async fn a_replaced_copy_is_kept_and_can_be_put_back() {
     .unwrap();
     save(&pool, user_id, json!({})).await;
     save(&pool, user_id, json!({})).await;
-    let stale =
+    let outdated =
         SettingsPayload { version: 1, data: json!({ "nav": "top" }), revision: first.revision };
-    assert!(put_settings(state(), Extension(ctx(user_id)), Json(stale)).await.is_err());
+    assert!(put_settings(state(), Extension(ctx(user_id)), Json(outdated)).await.is_err());
 
     let kept = versions(user_id).await;
     assert_eq!(kept.len(), 1, "neither a save of the same nor a refused one adds a version");

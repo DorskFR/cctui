@@ -2534,7 +2534,8 @@ mod tests {
             parse_line("s", l, &mut out);
         }
         assert!(out.is_empty(), "deliberate drops must emit nothing");
-        for kind in ["last-prompt", "atis-latch", "call-started", "tools-used", "fork-context-ref"] {
+        for kind in ["last-prompt", "atis-latch", "call-started", "tools-used", "fork-context-ref"]
+        {
             assert!(tally_for(&format!("ignored:{kind}")) >= 1, "{kind} must be counted");
             assert_eq!(tally_for(&format!("unknown:{kind}")), 0, "{kind} must not warn");
         }
