@@ -272,21 +272,20 @@ const MAY_START: &str = " (it may still start)";
 
 /// What becomes of a scheduled message whose follow-up failed.
 ///
-/// Cancelled with it, it is never sent. Refused by the daemon, it waits again
-/// under its old turn id and goes into the session it was meant for. Anything
-/// else leaves it to the user: a launch nobody heard of may still come up, and
-/// two sessions would then do the same work.
+/// Cancelled with it, it is never sent. Anything else leaves it to the user:
+/// a launch nobody heard of may still come up, one the daemon gave up on after
+/// its time as well, and two sessions would then do the same work. The key is
+/// unique per source only, so the lane has to be the source's.
 const SETTLE_LOST_SQL: &str = "\
     UPDATE inbox_events e \
-       SET status = CASE WHEN o.error = $1 THEN 'cancelled' \
-                         WHEN ml.command_id IS NOT NULL THEN 'pending' ELSE 'dead' END, \
-           last_error = CASE WHEN ml.command_id IS NULL AND o.spawn_key IS NOT NULL \
+       SET status = CASE WHEN o.error = $1 THEN 'cancelled' ELSE 'dead' END, \
+           last_error = CASE WHEN o.error <> $1 AND o.spawn_key IS NOT NULL \
                              THEN o.error || $2 ELSE o.error END, \
            attempts = e.attempts + 1, next_attempt_at = now(), claim_token = NULL, \
            delivered_at = NULL, delivered_session_id = NULL, delivered_as = NULL \
-      FROM session_followup_ops o \
-      LEFT JOIN machine_launches ml ON ml.command_id = o.command_id AND ml.state = 'refused' \
+      FROM session_followup_ops o, inbox_lanes l \
      WHERE o.state = 'failed' AND o.settled_at > now() - interval '1 hour' \
+       AND l.id = e.lane_id AND l.key = 'session:' || o.source_session_id \
        AND o.idempotency_key = 'auto:' || e.batch_id::text \
        AND e.status = 'delivered' AND e.delivered_as = 'followup' \
        AND e.payload->>'kind' = 'scheduled_message' \

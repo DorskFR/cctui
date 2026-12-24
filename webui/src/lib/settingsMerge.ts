@@ -4,7 +4,7 @@ const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
 const isPlain = (v: unknown): v is Plain => typeof v === 'object' && v !== null && !Array.isArray(v);
 
 /** What names an entry of a settings list: macros, deny rules, scrub patterns. */
-const NAMES = ['id', 'rule', 'name'];
+const NAMES = ['id', 'rule', 'regex', 'name'];
 
 /** The entries by name, or null when not every one has a name of its own. */
 function named(list: unknown[], name: string): Map<string, unknown> | null {

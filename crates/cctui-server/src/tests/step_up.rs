@@ -1,15 +1,23 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use axum::Json;
 use axum::body::Body;
-use axum::http::{Method, Request, StatusCode, header};
+use axum::extract::State;
+use axum::http::{HeaderMap, Method, Request, StatusCode, header};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use cctui_server_accounts::routes::auth::{LoginRequest, login};
 use cctui_server_kernel::auth::{
     AUTH_COOKIE, NewKey, Scope, mint_secret, register_key, sha256_hex, user_token,
 };
 use cctui_server_kernel::context::KernelContext;
 use cctui_server_kernel::key_authority::{CF_ACCESS_SESSION_KIND, Grant, PASSKEY_SESSION_KIND};
 use cctui_server_kernel::step_up;
-use serde_json::Value;
+use ring::rand::SystemRandom;
+use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -148,28 +156,145 @@ enum Sent {
     Bearer,
 }
 
-/// Whether `path` answered by asking for the passkey. No body is sent and the
-/// ids name nobody, so a request that is let through changes nothing.
-async fn asked(state: &AppState, token: &str, sent: Sent, method: Method, path: &str) -> bool {
+async fn send(
+    state: &AppState,
+    token: &str,
+    sent: Sent,
+    method: Method,
+    path: &str,
+    body: Body,
+) -> (StatusCode, Value) {
     let (api, _, _) = crate::build_api_routes().into_parts();
     let app = api
         .layer(axum::middleware::from_fn(cctui_server_kernel::auth::auth_middleware))
         .layer(axum::Extension(state.auth_config().clone()))
         .with_state(state.clone());
-    let uri = path.replace("{id}", &Uuid::new_v4().to_string()).replace("{user_code}", "NOPE-NOPE");
-    let request = Request::builder().method(method).uri(uri);
+    let request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::CONTENT_TYPE, "application/json");
     let request = match sent {
         Sent::Cookie => request.header(header::COOKIE, format!("{AUTH_COOKIE}={token}")),
         Sent::Bearer => request.header(header::AUTHORIZATION, format!("Bearer {token}")),
     };
-    let response = app.oneshot(request.body(Body::empty()).unwrap()).await.unwrap();
+    let response = app.oneshot(request.body(body).unwrap()).await.unwrap();
     let status = response.status();
     assert_ne!(status, StatusCode::UNAUTHORIZED, "{path}: the key must authenticate");
     let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
-    let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+/// Whether `path` answered by asking for the passkey. No body is sent and the
+/// ids name nobody, so a request that is let through changes nothing.
+async fn asked(state: &AppState, token: &str, sent: Sent, method: Method, path: &str) -> bool {
+    let path =
+        path.replace("{id}", &Uuid::new_v4().to_string()).replace("{user_code}", "NOPE-NOPE");
+    let (status, body) = send(state, token, sent, method, &path, Body::empty()).await;
     let asked = body["code"] == step_up::CODE;
     assert!(!asked || status == StatusCode::FORBIDDEN);
     asked
+}
+
+const ORIGIN: &str = "https://cctui.example.com";
+
+fn with_passkeys(mut state: AppState, pool: &sqlx::PgPool) -> AppState {
+    let passkeys =
+        cctui_server_accounts::relying_party::build(ORIGIN, None, &[], pool.clone(), b"test");
+    state.passkeys = Some(std::sync::Arc::new(passkeys.expect("relying party")));
+    state.auth_config().ask_for_passkeys();
+    state
+}
+
+/// A passkey that signs, so the routes verify a real answer.
+struct Authenticator {
+    key: EcdsaKeyPair,
+    id: String,
+    user: Uuid,
+}
+
+impl Authenticator {
+    async fn enrolled(pool: &sqlx::PgPool, user: Uuid) -> Self {
+        let (alg, rng) = (&ECDSA_P256_SHA256_ASN1_SIGNING, SystemRandom::new());
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(alg, &rng).unwrap();
+        let key = EcdsaKeyPair::from_pkcs8(alg, pkcs8.as_ref(), &rng).unwrap();
+        let (x, y) = key.public_key().as_ref()[1..].split_at(32);
+        let raw = Uuid::new_v4();
+        let id = URL_SAFE_NO_PAD.encode(raw.as_bytes());
+        let (x, y) = (URL_SAFE_NO_PAD.encode(x), URL_SAFE_NO_PAD.encode(y));
+        let unasked = "NotRequested";
+        let stored = json!({ "cred": {
+            "cred_id": id,
+            "cred": { "type_": "ES256", "key": { "EC_EC2": { "curve": "SECP256R1", "x": x, "y": y } } },
+            "counter": 0,
+            "transports": ["internal"],
+            "user_verified": true,
+            "backup_eligible": true,
+            "backup_state": true,
+            "registration_policy": "required",
+            "extensions": {
+                "cred_protect": unasked, "hmac_create_secret": unasked,
+                "appid": unasked, "cred_props": unasked,
+            },
+            "attestation": { "data": "None", "metadata": "None" },
+            "attestation_format": "none",
+        }});
+        sqlx::query(
+            "INSERT INTO webauthn_credentials (user_id, credential_id, passkey, label) \
+             VALUES ($1, $2, $3, 'test')",
+        )
+        .bind(user)
+        .bind(raw.as_bytes().as_slice())
+        .bind(stored)
+        .execute(pool)
+        .await
+        .unwrap();
+        Self { key, id, user }
+    }
+
+    fn answer(&self, options: &Value) -> Value {
+        const PRESENT_VERIFIED_BACKED_UP: u8 = 0b1_1101;
+        let client = json!({
+            "type": "webauthn.get",
+            "challenge": options["publicKey"]["challenge"],
+            "origin": ORIGIN,
+            "crossOrigin": false,
+        })
+        .to_string();
+        let mut signed = Sha256::digest(options["publicKey"]["rpId"].as_str().unwrap()).to_vec();
+        signed.push(PRESENT_VERIFIED_BACKED_UP);
+        signed.extend([0; 4]);
+        let authenticator_data = URL_SAFE_NO_PAD.encode(&signed);
+        signed.extend(Sha256::digest(&client));
+        let signature = self.key.sign(&SystemRandom::new(), &signed).unwrap();
+        json!({
+            "id": self.id,
+            "rawId": self.id,
+            "type": "public-key",
+            "response": {
+                "authenticatorData": authenticator_data,
+                "clientDataJSON": URL_SAFE_NO_PAD.encode(client),
+                "signature": URL_SAFE_NO_PAD.encode(signature),
+                "userHandle": URL_SAFE_NO_PAD.encode(self.user.as_bytes()),
+            },
+        })
+    }
+}
+
+async fn passkey_test(
+    state: &AppState,
+    token: &str,
+    sent: Sent,
+    answering: &Authenticator,
+) -> (StatusCode, Value) {
+    let start = "/passkeys/test/start";
+    let (code, started) = send(state, token, sent, Method::POST, start, Body::empty()).await;
+    assert_eq!(code, StatusCode::OK, "{started}");
+    let answer = json!({
+        "ceremony": started["ceremony"],
+        "credential": answering.answer(&started["options"]),
+    });
+    let finish = "/passkeys/test/finish";
+    send(state, token, sent, Method::POST, finish, Body::from(answer.to_string())).await
 }
 
 async fn drop_user(pool: &sqlx::PgPool, uid: Uuid) {
@@ -250,7 +375,64 @@ async fn nobody_without_a_way_to_confirm_is_asked() {
     for path in MINTING {
         let token = &old[0].token;
         let asked = asked(&unconfigured, token, Sent::Cookie, Method::POST, path).await;
-        assert!(!asked, "a server without an external URL: {path}");
+        assert!(!asked, "a server that verifies no passkeys: {path}");
     }
+    drop_user(&pool, uid).await;
+}
+
+#[tokio::test]
+async fn the_persons_own_passkey_makes_an_old_session_recent() {
+    let Some((pool, state)) = state("step_up_own_passkey").await else { return };
+    let state = with_passkeys(state, &pool);
+    let (me, other) = (seed_user(&pool, &Scope::all()).await, seed_user(&pool, &[]).await);
+    let mine = Authenticator::enrolled(&pool, me).await;
+    let theirs = Authenticator::enrolled(&pool, other).await;
+    for kind in [PASSKEY_SESSION_KIND, CF_ACCESS_SESSION_KIND] {
+        for sent in [Sent::Cookie, Sent::Bearer] {
+            let old = session(&pool, me, kind, 11).await;
+            let post = Method::POST;
+
+            let (code, body) = passkey_test(&state, &old.token, sent, &theirs).await;
+            assert_eq!(code, StatusCode::FORBIDDEN, "somebody else's passkey: {body}");
+            assert!(asked(&state, &old.token, sent, post.clone(), "/enroll").await, "{kind}");
+
+            let (code, body) = passkey_test(&state, &old.token, sent, &mine).await;
+            assert_eq!(code, StatusCode::OK, "{kind} {sent:?}: {body}");
+            assert!(!asked(&state, &old.token, sent, post, "/enroll").await, "{kind} {sent:?}");
+        }
+    }
+    drop_user(&pool, me).await;
+    drop_user(&pool, other).await;
+}
+
+#[tokio::test]
+async fn a_session_entered_at_the_sign_in_page_stays_as_old_as_it_is() {
+    let Some((pool, state)) = state("step_up_reentered").await else { return };
+    state.auth_config().ask_for_passkeys();
+    let uid = seed_user(&pool, &Scope::all()).await;
+    add_passkey(&pool, uid).await;
+    let enter = async |token: &str| {
+        let body = Json(LoginRequest { token: token.to_owned() });
+        login(State(state.clone()), HeaderMap::new(), body).await.status()
+    };
+    for kind in [PASSKEY_SESSION_KIND, CF_ACCESS_SESSION_KIND] {
+        let old = session(&pool, uid, kind, 11).await;
+        assert_eq!(enter(&old.token).await, StatusCode::NO_CONTENT);
+        for sent in [Sent::Cookie, Sent::Bearer] {
+            let still = asked(&state, &old.token, sent, Method::POST, "/enroll").await;
+            assert!(still, "{kind} {sent:?}");
+        }
+    }
+
+    let lasting = session(&pool, uid, "user", 11).await;
+    assert_eq!(enter(&lasting.token).await, StatusCode::NO_CONTENT);
+    let recent: bool = sqlx::query_scalar(
+        "SELECT signed_in_at > now() - interval '1 minute' FROM auth_keys WHERE id = $1",
+    )
+    .bind(lasting.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(recent, "a person's own key does sign them in");
     drop_user(&pool, uid).await;
 }
