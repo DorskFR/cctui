@@ -180,6 +180,16 @@ const KEPT_SQL: &str = "SELECT id, session_id, followup_id, \
      created_at < now() - $1::bigint * interval '1 second' AS overdue, \
      created_at < now() - interval '1 hour' AS given_up FROM voice_handovers";
 
+/// A late message must not wake a session its user has closed in the meantime.
+async fn archived(pool: &sqlx::PgPool, session_id: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sessions WHERE id = $1 AND status = 'archived')",
+    )
+    .bind(session_id)
+    .fetch_one(pool)
+    .await
+}
+
 /// Delivers the message once its place is known. False while it is still kept:
 /// the follow-up is starting, or nobody took the message yet.
 async fn settle(state: &AppState, kept: &Kept) -> Result<bool, sqlx::Error> {
@@ -196,7 +206,7 @@ async fn settle(state: &AppState, kept: &Kept) -> Result<bool, sqlx::Error> {
         forget(&state.pool, kept.id).await?;
         return Ok(true);
     };
-    if kept.given_up {
+    if kept.given_up || archived(&state.pool, &to).await? {
         tracing::error!(session_id = %to, "voice: a kept message could not be delivered");
         forget(&state.pool, kept.id).await?;
         return Ok(true);
@@ -524,5 +534,7 @@ mod tests {
         let newest = heir(&pool, &ids[0]).await.unwrap().expect("a follow-up");
         assert_eq!((newest.to.id, newest.archived), (ids[2].clone(), true));
         assert_eq!(heir(&pool, &ids[2]).await.unwrap(), None, "a second session, no successor");
+        assert!(archived(&pool, &ids[0]).await.unwrap());
+        assert!(!archived(&pool, &ids[2]).await.unwrap());
     }
 }

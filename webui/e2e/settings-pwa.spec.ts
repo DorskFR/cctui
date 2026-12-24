@@ -37,7 +37,7 @@ test('the web manifest is linked, served as a manifest and installable', async (
 	}
 });
 
-test('the service worker registers and caches build assets only', async ({ page }) => {
+test('the service worker registers and caches build files, the empty page and its config only', async ({ page }) => {
 	await page.goto('/settings/notifications');
 	const script = await page.evaluate(async () => {
 		const reg = await navigator.serviceWorker.ready;
@@ -60,12 +60,15 @@ test('the service worker registers and caches build assets only', async ({ page 
 		});
 	await expect.poll(async () => (await cached()).length).toBeGreaterThan(0);
 	const entries = await cached();
+	const shells = new Set<string>();
 	for (const entry of entries) {
+		if (entry === 'cctui-config /config.js') continue;
 		const [name, path] = entry.split(' ');
 		expect(name).toMatch(/^cctui-shell-/);
-		expect(path).toMatch(/^\/_app\/immutable\//);
+		expect(path).toMatch(/^\/(_app\/immutable\/|__shell\/page$)/);
+		shells.add(name);
 	}
-	expect(new Set(entries.map((e) => e.split(' ')[0])).size).toBe(1);
+	expect(shells.size).toBe(1);
 });
 
 test('notifications settings explain the iOS home-screen install', async ({ page }) => {

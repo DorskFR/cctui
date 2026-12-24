@@ -35,9 +35,12 @@ vi.mock('@tanstack/svelte-query', () => ({
 const { goto } = vi.hoisted(() => ({ goto: vi.fn() }));
 vi.mock('$app/navigation', () => ({ goto }));
 const updated = vi.hoisted(() => ({ current: false }));
-vi.mock('$app/state', async (importOriginal) => ({
-	...(await importOriginal<typeof import('$app/state')>()),
-	updated
+vi.mock('#lib/shell.svelte.ts', () => ({
+	shell: {
+		get fresh() {
+			return updated.current;
+		}
+	}
 }));
 vi.mock('#lib/ws.svelte.ts', () => ({
 	ws: {
