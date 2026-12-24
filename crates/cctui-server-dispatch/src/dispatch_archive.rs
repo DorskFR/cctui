@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 
 use cctui_proto::classifier::Bucket;
+use cctui_server_kernel::events::Actor;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use uuid::Uuid;
@@ -282,12 +283,7 @@ async fn archive(state: &(impl DispatchCore + DispatchSessionArchive), id: &str)
         }
     }
     match state
-        .archive_one(
-            id,
-            false,
-            cctui_proto::adapter::RemoveInitiator::Automatic,
-            cctui_server_kernel::events::Actor::Reaper,
-        )
+        .archive_one(id, false, cctui_proto::adapter::RemoveInitiator::Automatic, Actor::Reaper)
         .await
     {
         Ok(ArchiveOutcome::Archived) => {

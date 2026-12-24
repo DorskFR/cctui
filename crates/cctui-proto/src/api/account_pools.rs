@@ -145,7 +145,6 @@ pub struct UpdatePoolRequest {
     pub failover: Option<bool>,
     /// Absent leaves the membership alone; present replaces it wholesale, in
     /// the given order.
-    #[serde(default)]
     #[cfg_attr(test, ts(type = "string[] | null", optional))]
     pub accounts: Option<Vec<Uuid>>,
 }

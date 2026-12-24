@@ -4,6 +4,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use cctui_proto::api::SkillIndexEntry;
+use cctui_server_kernel::logged;
 use futures_util::TryStreamExt;
 use tokio_util::io::{ReaderStream, StreamReader};
 use uuid::Uuid;
@@ -205,10 +206,7 @@ async fn store_upload<R: tokio::io::AsyncRead + Unpin>(
         },
     )
     .await
-    .map_err(|e| {
-        tracing::error!("skill registry upsert error: {e}");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })
+    .map_err(logged!("skill registry upsert error", StatusCode::INTERNAL_SERVER_ERROR))
 }
 
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "index", user_id = %ctx.user_id))]
@@ -217,10 +215,9 @@ pub async fn index(
     Extension(ctx): Extension<AuthContext>,
 ) -> Result<Json<Vec<SkillIndexEntry>>, StatusCode> {
     let user_id = require_user_scope(&ctx)?;
-    let rows = list_entries(&state.pool, user_id).await.map_err(|e| {
-        tracing::error!("skill index db error: {e}");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
+    let rows = list_entries(&state.pool, user_id)
+        .await
+        .map_err(logged!("skill index db error", StatusCode::INTERNAL_SERVER_ERROR))?;
 
     Ok(Json(rows.into_iter().map(row_to_entry).collect()))
 }
@@ -270,10 +267,7 @@ async fn open_bundle(
     .bind(user_id)
     .fetch_optional(pool)
     .await
-    .map_err(|e| {
-        tracing::error!("skill get db error: {e}");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
+    .map_err(logged!("skill get db error", StatusCode::INTERNAL_SERVER_ERROR))?;
     let (sha256, size_bytes, content_type) = row.ok_or(StatusCode::NOT_FOUND)?;
 
     let path = store.path_of(user_id, name);

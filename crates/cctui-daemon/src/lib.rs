@@ -39,6 +39,7 @@ pub mod harden;
 pub mod harness_update;
 pub mod hook_policy;
 pub mod imagepost;
+mod jsonfile;
 pub mod launcher;
 pub mod launchgate;
 pub mod listdirs;

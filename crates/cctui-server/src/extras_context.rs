@@ -19,6 +19,7 @@ use cctui_server_kernel::sessions_types::{
     ArchiveOutcome, ConversationQuery, Followed, Header, HeldMessage, Incoming, Reader,
     RenderableRow, Rendered, RenderedThread,
 };
+use cctui_server_sessions::routes::sessions;
 use serde_json::Value;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -60,10 +61,7 @@ impl SessionsHooks for AppState {
         adapter_id: &str,
         params: &ConversationQuery,
     ) -> Result<Vec<RenderableRow>, sqlx::Error> {
-        cctui_server_sessions::routes::sessions::renderable_rows(
-            pool, session_id, adapter_id, params,
-        )
-        .await
+        sessions::renderable_rows(pool, session_id, adapter_id, params).await
     }
     async fn archive_one(
         &self,
@@ -72,10 +70,7 @@ impl SessionsHooks for AppState {
         initiator: RemoveInitiator,
         actor: Actor,
     ) -> Result<ArchiveOutcome, sqlx::Error> {
-        cctui_server_sessions::routes::sessions::archive_one(
-            self, session_id, force, initiator, actor,
-        )
-        .await
+        sessions::archive_one(self, session_id, force, initiator, actor).await
     }
     async fn machine_user(
         &self,

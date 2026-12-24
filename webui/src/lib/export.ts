@@ -31,6 +31,7 @@ import {
   type PollSeen,
 } from "#lib/components/organisms/conversation/lines.ts";
 import {
+  formatToolInput,
   looksMeta,
   splitInjected,
   type InjectedBlock,
@@ -89,51 +90,9 @@ interface Block {
   html: string; // inner HTML, already escaped/rendered
 }
 
-// Mirror the drawer's tool-input prettification (diff / shell / JSON),
-// honoring the same prettyDiff/prettyJson toggles.
-function formatToolInput(
-  tool: string,
-  input: unknown,
-  opts: ExportOpts,
-): string {
-  const obj = input as Record<string, unknown> | null;
-  if (
-    opts.prettyDiff &&
-    obj &&
-    typeof obj === "object" &&
-    "old_string" in obj &&
-    "new_string" in obj
-  ) {
-    const minus = String(obj.old_string ?? "")
-      .split("\n")
-      .map((l) => `- ${l}`)
-      .join("\n");
-    const plus = String(obj.new_string ?? "")
-      .split("\n")
-      .map((l) => `+ ${l}`)
-      .join("\n");
-    return highlightBlock(
-      `${obj.file_path ?? ""}\n${minus}\n${plus}`.trim(),
-      "",
-    );
-  }
-  if (
-    opts.prettyJson &&
-    obj &&
-    typeof obj === "object" &&
-    typeof obj.command === "string"
-  ) {
-    const desc =
-      typeof obj.description === "string" && obj.description.trim()
-        ? `# ${obj.description.trim()}\n`
-        : "";
-    return highlightBlock(`${desc}${obj.command}`, "sh");
-  }
-  if (!opts.prettyJson) return highlightBlock(JSON.stringify(input), "json");
-  return highlightBlock(
-    prettyJson(input).replace(/\\n/g, "\n").replace(/\\t/g, "\t"),
-    "json",
-  );
+function toolInputHtml(tool: string, input: unknown, opts: ExportOpts): string {
+  const { text, lang } = formatToolInput(tool, input, opts);
+  return highlightBlock(text, lang);
 }
 
 // AskUserQuestion inputs render as a readable Q/options card, not raw JSON.
@@ -258,7 +217,7 @@ function toBlock(
         role: "tool",
         ts: Number(e.ts),
         label: e.tool,
-        html: `<pre><code>${formatToolInput(e.tool, e.input, opts)}</code></pre>`,
+        html: `<pre><code>${toolInputHtml(e.tool, e.input, opts)}</code></pre>`,
       };
     }
     case "tool_result":

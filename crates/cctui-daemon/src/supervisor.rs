@@ -745,14 +745,14 @@ impl Supervisor {
         Ok(())
     }
 
-    /// An unfinished transfer resumes next connection, unless it has burned
-    /// `MAX_ATTEMPTS` without progress: then tombstone + drop it.
     /// Keep what the dying connection still owed the wire for the next one.
     fn park_connection(&self, active: Option<PendingTransfer>, batch: EventBatch) {
         self.park_transfer(active);
         *self.pending_batch.lock().unwrap() = batch;
     }
 
+    /// An unfinished transfer resumes next connection, unless it has burned
+    /// `MAX_ATTEMPTS` without progress: then tombstone + drop it.
     fn park_transfer(&self, active: Option<PendingTransfer>) {
         if let Some(t) = active
             && !t.is_complete()
@@ -956,39 +956,21 @@ impl Supervisor {
             DaemonFrameDown::ListDirs { request_id, path } => {
                 spawn_folder_reply(frame_up_tx.clone(), async move {
                     let listed = folder_read(move || crate::listdirs::list_dirs(&path)).await;
-                    match listed {
-                        Ok(dirs) => DaemonFrameUp::ListDirsResult {
-                            request_id,
-                            ok: true,
-                            dirs,
-                            error: None,
-                        },
-                        Err(err) => DaemonFrameUp::ListDirsResult {
-                            request_id,
-                            ok: false,
-                            dirs: Vec::new(),
-                            error: Some(err.to_string()),
-                        },
+                    let (dirs, error) = value_or_error(listed);
+                    DaemonFrameUp::ListDirsResult {
+                        request_id,
+                        ok: error.is_none(),
+                        dirs: dirs.unwrap_or_default(),
+                        error,
                     }
                 });
             }
             DaemonFrameDown::GitInfo { request_id, path, include_dirty } => {
                 spawn_folder_reply(frame_up_tx.clone(), async move {
                     let roots = crate::git::default_roots();
-                    match crate::git::resolve_git_info(&path, &roots, include_dirty).await {
-                        Ok(info) => DaemonFrameUp::GitInfoResult {
-                            request_id,
-                            ok: true,
-                            info: Some(info),
-                            error: None,
-                        },
-                        Err(err) => DaemonFrameUp::GitInfoResult {
-                            request_id,
-                            ok: false,
-                            info: None,
-                            error: Some(err.to_string()),
-                        },
-                    }
+                    let resolved = crate::git::resolve_git_info(&path, &roots, include_dirty).await;
+                    let (info, error) = value_or_error(resolved);
+                    DaemonFrameUp::GitInfoResult { request_id, ok: error.is_none(), info, error }
                 });
             }
             DaemonFrameDown::ReadFile { request_id, path, max_bytes, cwd } => {
@@ -1350,26 +1332,20 @@ impl AdapterRunning {
         &self,
         command: AdapterCommand,
     ) -> Result<(), (&'static str, Option<uuid::Uuid>)> {
-        if let Some(lane) = self.maintenance.as_ref()
-            && crate::maintenance::is_maintenance(&command)
-        {
-            return lane.try_push(command).map_err(|err| match *err {
-                mpsc::error::TrySendError::Full(command) => {
-                    ("maintenance queue is full", command.command_id())
-                }
-                mpsc::error::TrySendError::Closed(command) => {
-                    ("is shutting down", command.command_id())
-                }
-            });
-        }
-        self.commands_tx.try_send(command).map_err(|err| match err {
-            mpsc::error::TrySendError::Full(command) => {
-                ("command queue is full", command.command_id())
-            }
+        let refused = |err: mpsc::error::TrySendError<AdapterCommand>, full| match err {
+            mpsc::error::TrySendError::Full(command) => (full, command.command_id()),
             mpsc::error::TrySendError::Closed(command) => {
                 ("is shutting down", command.command_id())
             }
-        })
+        };
+        if let Some(lane) = self.maintenance.as_ref()
+            && crate::maintenance::is_maintenance(&command)
+        {
+            return lane
+                .try_push(command)
+                .map_err(|err| refused(*err, "maintenance queue is full"));
+        }
+        self.commands_tx.try_send(command).map_err(|err| refused(err, "command queue is full"))
     }
 
     /// Cancel and wait for the tasks to observe it: a replacement must not
@@ -1393,7 +1369,11 @@ impl Supervisor {
     fn purge_archived_jobs(&self, running: &HashMap<String, AdapterRunning>, archived: &[String]) {
         let Some(claude) = running.get(CLAUDE_ADAPTER_ID) else { return };
         let Some(jobs_root) = claude_jobs_root(running) else { return };
-        let leaked = self.not_yet_attempted(leaked_jobs(&jobs_root, archived));
+        let leaked = purge_due(
+            &mut self.purge_attempts.lock().unwrap(),
+            leaked_jobs(&jobs_root, archived),
+            tokio::time::Instant::now(),
+        );
         if leaked.is_empty() {
             return;
         }
@@ -1411,16 +1391,6 @@ impl Supervisor {
         let task =
             tokio::spawn(purge_leaked_jobs(sink, claude.shutdown.clone(), jobs_root, leaked));
         *purge = Some(task.abort_handle());
-    }
-}
-
-impl Supervisor {
-    /// Drop the ids whose retry gap has not elapsed and record the rest as
-    /// attempted now (see [`purge_due`]).
-    fn not_yet_attempted(&self, ids: Vec<String>) -> Vec<String> {
-        let now = tokio::time::Instant::now();
-        let mut attempts = self.purge_attempts.lock().unwrap();
-        purge_due(&mut attempts, ids, now)
     }
 }
 
@@ -1473,6 +1443,13 @@ impl Drop for AdapterRunning {
 /// Stage mid-chat attachments and build the `StageFilesResult` reply.
 /// Filesystem-only and reuses the spawn-time staging dir, so it doesn't need the
 /// running adapter beyond confirming the adapter is supported.
+fn value_or_error<T>(result: anyhow::Result<T>) -> (Option<T>, Option<String>) {
+    match result {
+        Ok(value) => (Some(value), None),
+        Err(err) => (None, Some(err.to_string())),
+    }
+}
+
 fn stage_files_result(
     request_id: uuid::Uuid,
     adapter_id: &str,
@@ -1590,9 +1567,6 @@ fn scrub_pty_chunk(data: String, scrub: &CompiledPatterns) -> String {
     value.as_str().map_or(data, |text| engine.encode(text))
 }
 
-/// Claude Code requests `thinking.display: "omitted"`, so the API returns
-/// thinking blocks as a bare replay signature. They render as nothing and cost
-/// a `stream_events` row each.
 fn harness_models_supported() -> bool {
     crate::servercaps::server_supports(cctui_proto::capability::HARNESS_MODELS)
 }
@@ -1679,6 +1653,9 @@ fn observe_event(adapter_id: &str, event: &AdapterEvent) {
     crate::toolblock_followup::observe(adapter_id, event);
 }
 
+/// Claude Code requests `thinking.display: "omitted"`, so the API returns
+/// thinking blocks as a bare replay signature. They render as nothing and cost
+/// a `stream_events` row each.
 fn is_textless_thinking(event: &AdapterEvent) -> bool {
     let AdapterEvent::Message { payload, .. } = event else { return false };
     if payload.get("role").and_then(serde_json::Value::as_str) != Some("assistant_thinking") {
@@ -1724,8 +1701,6 @@ const fn event_kind(event: &AdapterEvent) -> &'static str {
     }
 }
 
-/// Collapse a non-empty batch into one wire frame: a lone event stays an
-/// `Event` (no envelope overhead); several become a `Batch` the server unwraps.
 /// Splice already-serialized frames into one wire frame: a lone frame as-is,
 /// several as the JSON of a [`DaemonFrameUp::Batch`].
 fn coalesce(mut frames: Vec<Vec<u8>>) -> Vec<u8> {

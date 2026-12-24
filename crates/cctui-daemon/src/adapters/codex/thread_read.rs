@@ -11,17 +11,15 @@
 //! supported yet` at the pinned floor.
 
 use std::collections::HashSet;
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
 use cctui_proto::adapter::AdapterEvent;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt as _, BufReader};
-use tokio::process::Command;
 
-use super::app_server::AppServerConfig;
-use super::thread_list::{OptionStdioExt as _, initialize_req, read_response_for, write_line};
+use super::app_server::{AppServerConfig, rpc_req};
+use super::model_list::next_cursor;
+use super::thread_list::{OneShot, Peer, initialize_req};
 
 /// Threads whose transcript came back from `thread/turns/list`. Shared with
 /// [`super::log_tail`] so the JSONL scrape does not re-ingest them.
@@ -41,12 +39,7 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// `thread/turns/list` instead.
 #[must_use]
 pub fn thread_read_req(id: i64, thread_id: &str) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "method": "thread/read",
-        "params": {"threadId": thread_id, "includeTurns": false},
-    })
+    rpc_req(id, "thread/read", json!({"threadId": thread_id, "includeTurns": false}))
 }
 
 /// `thread/turns/list`.
@@ -64,12 +57,7 @@ pub fn turns_list_req(id: i64, thread_id: &str, cursor: Option<&str>) -> Value {
     if let Some(cursor) = cursor {
         params.insert("cursor".to_owned(), json!(cursor));
     }
-    json!({"jsonrpc": "2.0", "id": id, "method": "thread/turns/list", "params": params})
-}
-
-#[must_use]
-fn next_cursor(result: &Value) -> Option<String> {
-    result.get("nextCursor").and_then(Value::as_str).filter(|c| !c.is_empty()).map(str::to_owned)
+    rpc_req(id, "thread/turns/list", Value::Object(params))
 }
 
 /// Flatten `thread/turns/list` pages into the thread's `ThreadItem`s, in the
@@ -104,7 +92,7 @@ pub async fn read_history_any(
     if let Some(shared) = daemon
         && let Some(handle) = shared.handle().await
     {
-        match read_history_shared(&handle, thread_id).await {
+        match fetch_history(&mut Peer::Shared(&handle), thread_id).await {
             Ok(out) => return Ok(out),
             Err(err) => {
                 tracing::debug!(%err, thread = %thread_id, "codex: shared thread/read failed, using stdio");
@@ -114,30 +102,19 @@ pub async fn read_history_any(
     read_history(app, thread_id).await
 }
 
-async fn read_history_shared(
-    handle: &super::daemon::DaemonHandle,
+async fn fetch_history(
+    peer: &mut Peer<'_>,
     thread_id: &str,
 ) -> anyhow::Result<(Value, Vec<Value>)> {
-    let meta = handle
-        .request("thread/read", json!({"threadId": thread_id, "includeTurns": false}))
-        .await?;
+    let meta = peer.request(thread_read_req(2, thread_id)).await?;
     let mut pages = Vec::new();
     let mut cursor: Option<String> = None;
-    for _ in 0..MAX_PAGES {
-        let mut params = serde_json::Map::new();
-        params.insert("threadId".to_owned(), json!(thread_id));
-        params.insert("limit".to_owned(), json!(TURN_PAGE));
-        params.insert("itemsView".to_owned(), json!("full"));
-        params.insert("sortDirection".to_owned(), json!("ascending"));
-        if let Some(c) = cursor.as_deref() {
-            params.insert("cursor".to_owned(), json!(c));
-        }
-        let result = handle.request("thread/turns/list", Value::Object(params)).await?;
-        let next = next_cursor(&result);
-        pages.push(result);
-        match next {
-            Some(next) => cursor = Some(next),
-            None => break,
+    for id in (3..).take(MAX_PAGES) {
+        let page = peer.request(turns_list_req(id, thread_id, cursor.as_deref())).await?;
+        cursor = next_cursor(&page);
+        pages.push(page);
+        if cursor.is_none() {
+            break;
         }
     }
     Ok((meta, items_from_turns(&pages)))
@@ -150,47 +127,13 @@ pub async fn read_history(
     app: &AppServerConfig,
     thread_id: &str,
 ) -> anyhow::Result<(Value, Vec<Value>)> {
-    let mut cmd = Command::new(&app.bin);
-    cmd.arg("app-server")
-        .arg("-c")
-        .arg(format!("sandbox_mode=\"{}\"", app.sandbox_mode))
-        .env("PATH", crate::childenv::child_path())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    crate::childenv::ScrubChildEnv::scrub_child_env(&mut cmd);
-    let mut child = cmd.spawn()?;
-    let mut stdin = child.stdin.take().context_stdin()?;
-    let stdout = child.stdout.take().context_stdout()?;
-
+    let mut child = OneShot::spawn(app)?;
     let out = tokio::time::timeout(READ_TIMEOUT, async {
-        let mut lines = BufReader::new(stdout).lines();
-        write_line(&mut stdin, &initialize_req()).await?;
-
-        write_line(&mut stdin, &thread_read_req(2, thread_id)).await?;
-        let meta = read_response_for(&mut lines, 2, "thread/read").await?;
-
-        let mut pages = Vec::new();
-        let mut cursor: Option<String> = None;
-        for page in 0..MAX_PAGES {
-            let req_id = 3 + i64::try_from(page).unwrap_or(i64::MAX);
-            write_line(&mut stdin, &turns_list_req(req_id, thread_id, cursor.as_deref())).await?;
-            let result = read_response_for(&mut lines, req_id, "thread/turns/list").await?;
-            let next = next_cursor(&result);
-            pages.push(result);
-            match next {
-                Some(next) => cursor = Some(next),
-                None => break,
-            }
-        }
-        anyhow::Ok((meta, items_from_turns(&pages)))
+        child.send(&initialize_req()).await?;
+        fetch_history(&mut Peer::Child(&mut child), thread_id).await
     })
     .await;
-
-    drop(stdin);
-    let _ = child.start_kill();
-    let _ = child.wait().await;
-
+    child.close().await;
     out.map_err(|_| anyhow::anyhow!("thread/read timed out"))?
 }
 

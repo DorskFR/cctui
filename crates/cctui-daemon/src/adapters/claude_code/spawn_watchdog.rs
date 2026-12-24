@@ -191,16 +191,10 @@ fn default_logs() -> Vec<PathBuf> {
 
 /// Only the end of the file is read: these logs are never rotated.
 fn read_tail(path: &Path, lines: usize) -> Option<String> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    file.seek(SeekFrom::Start(len.saturating_sub(TAIL_BYTES))).ok()?;
-    let mut buf = Vec::new();
-    file.read_to_end(&mut buf).ok()?;
+    let (buf, cut) = super::transcript::read_tail(path, TAIL_BYTES).ok()?;
     let lossy = String::from_utf8_lossy(&buf);
     let text: &str = &lossy;
-    let text =
-        if len > TAIL_BYTES { text.split_once('\n').map_or("", |(_, rest)| rest) } else { text };
+    let text = if cut { text.split_once('\n').map_or("", |(_, rest)| rest) } else { text };
     let text = text.trim_end();
     if text.is_empty() {
         return None;

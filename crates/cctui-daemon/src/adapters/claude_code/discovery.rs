@@ -82,7 +82,7 @@ impl Discovery {
 
     /// Candidate `<base>/<hash>/control.sock` paths whose file exists, in
     /// deterministic (lexicographically-sorted hash dir) order.
-    fn candidates(&self) -> Vec<PathBuf> {
+    pub(super) fn candidates(&self) -> Vec<PathBuf> {
         let mut dirs: Vec<PathBuf> = std::fs::read_dir(&self.base)
             .into_iter()
             .flatten()
@@ -92,12 +92,6 @@ impl Discovery {
             .collect();
         dirs.sort();
         dirs.into_iter().map(|d| d.join("control.sock")).filter(|c| c.exists()).collect()
-    }
-
-    /// The candidate socket paths, for observability (session diagnose).
-    /// Same enumeration [`Self::locate_live`] walks; no probing.
-    pub(super) fn candidate_paths(&self) -> Vec<PathBuf> {
-        self.candidates()
     }
 
     /// Returns the first `<base>/<hash>/control.sock` that exists by `exists()`

@@ -27,6 +27,7 @@ use super::rows::AgentRow;
 use crate::adapters::agent_mcp::AgentMcp;
 use crate::adapters::degenerate::DEGRADED_DETAIL;
 use crate::adapters::traffic_rings::TrafficRings;
+use crate::adapters::{StatusFields, command_result};
 
 const RPC_TIMEOUT: Duration = Duration::from_mins(1);
 /// `session/new` may trigger an interactive login flow on some agents.
@@ -289,17 +290,7 @@ impl AcpSession {
                 let detail = err.to_string();
                 tracing::error!(agent = self.params.row.id, %detail, "acp spawn failed");
                 self.teardown().await;
-                if let Some(command_id) = command_id {
-                    crate::adapters::emit(
-                        &self.events,
-                        AdapterEvent::CommandResult {
-                            command_id,
-                            ok: false,
-                            error: Some(detail.clone()),
-                        },
-                    )
-                    .await;
-                }
+                command_result(&self.events, command_id, Some(detail.clone())).await;
                 let resumed = self.params.resume.as_ref().map(|r| r.session_id.clone());
                 let reason = if resumed.is_some() {
                     EndReason::ResumeFailed { detail }
@@ -315,6 +306,10 @@ impl AcpSession {
             }
         }
         self.serve().await;
+    }
+
+    async fn send(&self, event: AdapterEvent) {
+        let _ = self.events.send(event).await;
     }
 
     fn agy_api_key(&self) -> bool {
@@ -406,12 +401,8 @@ impl AcpSession {
         let first = if self.params.resume.is_some() { None } else { self.first_turn() };
         if let Some(first) = first {
             self.begin_turn(&session_id, &first, self.params.command_id, None).await;
-        } else if let Some(command_id) = self.params.command_id {
-            crate::adapters::emit(
-                &self.events,
-                AdapterEvent::CommandResult { command_id, ok: true, error: None },
-            )
-            .await;
+        } else {
+            command_result(&self.events, self.params.command_id, None).await;
         }
         Ok(())
     }
@@ -620,28 +611,22 @@ impl AcpSession {
             LiveSession { commands: self.commands_tx.clone(), meta: meta.clone() },
         );
         self.local_id = Some(local_id.clone());
-        let _ = self
-            .events
-            .send(AdapterEvent::SessionStarted { local_id: local_id.clone(), meta })
-            .await;
+        self.send(AdapterEvent::SessionStarted { local_id: local_id.clone(), meta }).await;
         if let Some(name) = self.params.name.clone() {
-            let _ = self.events.send(status(&local_id, None, None, Some(name))).await;
+            self.send(status(&local_id, None, None, Some(name))).await;
         }
         if let Some(model) = self.model.clone() {
-            let _ = self
-                .events
-                .send(AdapterEvent::SessionModel { local_id: local_id.clone(), model })
-                .await;
+            self.send(AdapterEvent::SessionModel { local_id: local_id.clone(), model }).await;
         }
         if let Some(event) = self.catalog.event(self.params.row.id) {
-            let _ = self.events.send(event).await;
+            self.send(event).await;
         }
         if let Some(mode) = self.current_mode.clone() {
             let posture = self.posture(&mode);
             if let Some(evt) =
                 normalize::address(&local_id, Out::Mode { agent_mode: mode, posture })
             {
-                let _ = self.events.send(evt).await;
+                self.send(evt).await;
             }
         }
     }
@@ -720,14 +705,8 @@ impl AcpSession {
                 } else {
                     Ok(())
                 };
-                if let Some(command_id) = command_id {
-                    let error = outcome.err().map(|e| e.to_string());
-                    crate::adapters::emit(
-                        &self.events,
-                        AdapterEvent::CommandResult { command_id, ok: error.is_none(), error },
-                    )
-                    .await;
-                }
+                let error = outcome.err().map(|e| e.to_string());
+                command_result(&self.events, command_id, error).await;
             }
             SessionCommand::Kill => {
                 self.kill(EndReason::Killed).await;
@@ -738,14 +717,8 @@ impl AcpSession {
             }
             SessionCommand::SetModel { model, effort, command_id } => {
                 let outcome = self.set_model(&local_id, model, effort).await;
-                if let Some(command_id) = command_id {
-                    let error = outcome.err().map(|e| e.to_string());
-                    crate::adapters::emit(
-                        &self.events,
-                        AdapterEvent::CommandResult { command_id, ok: error.is_none(), error },
-                    )
-                    .await;
-                }
+                let error = outcome.err().map(|e| e.to_string());
+                command_result(&self.events, command_id, error).await;
             }
             SessionCommand::Diagnose { reply } => {
                 let _ = reply.try_send(self.snapshot());
@@ -813,18 +786,18 @@ impl AcpSession {
                 if model != self.model
                     && let Some(model) = model.clone()
                 {
-                    let _ = self.events.send(status_model(local_id, model)).await;
+                    self.send(status_model(local_id, model)).await;
                 }
                 self.model = model;
                 if let Some(event) = self.catalog.event(self.params.row.id) {
-                    let _ = self.events.send(event).await;
+                    self.send(event).await;
                 }
             }
             Out::Mode { agent_mode, .. } => {
                 self.current_mode = Some(agent_mode.clone());
                 let posture = self.posture(&agent_mode);
                 if let Some(evt) = normalize::address(local_id, Out::Mode { agent_mode, posture }) {
-                    let _ = self.events.send(evt).await;
+                    self.send(evt).await;
                 }
             }
             other => {
@@ -835,7 +808,7 @@ impl AcpSession {
                     turn.degraded = true;
                 }
                 if let Some(evt) = normalize::address(local_id, other) {
-                    let _ = self.events.send(evt).await;
+                    self.send(evt).await;
                 }
             }
         }
@@ -867,7 +840,7 @@ impl AcpSession {
         }
         let event = normalize::permission_request(local_id, &request_id, &tool_call, &options);
         self.pending.insert(request_id, Pending { options, reply });
-        let _ = self.events.send(event).await;
+        self.send(event).await;
     }
 
     async fn guard_reject(
@@ -886,16 +859,14 @@ impl AcpSession {
             .or_else(|| tool_call.get("kind").and_then(Value::as_str))
             .unwrap_or("tool");
         let text = format!("cctui-guard blocked {tool}: {reason}");
-        let _ = self
-            .events
-            .send(AdapterEvent::Message {
-                local_id: local_id.to_owned(),
-                payload: serde_json::json!({
-                    "type": "text", "content": text, "role": "assistant", "text": text, "meta": true,
-                }),
-                turn_id: self.turn.as_ref().and_then(|t| t.turn_id),
-            })
-            .await;
+        self.send(AdapterEvent::Message {
+            local_id: local_id.to_owned(),
+            payload: serde_json::json!({
+                "type": "text", "content": text, "role": "assistant", "text": text, "meta": true,
+            }),
+            turn_id: self.turn.as_ref().and_then(|t| t.turn_id),
+        })
+        .await;
     }
 
     async fn answer_permission(&mut self, request_id: &str, allow: bool, option_id: Option<&str>) {
@@ -908,9 +879,7 @@ impl AcpSession {
             .and_then(|id| protocol::permission_selected(&pending.options, id))
             .unwrap_or_else(|| protocol::permission_response(&pending.options, allow));
         let _ = pending.reply.send(answer);
-        let _ = self
-            .events
-            .send(AdapterEvent::PermissionResolved { local_id, request_id: request_id.to_owned() })
+        self.send(AdapterEvent::PermissionResolved { local_id, request_id: request_id.to_owned() })
             .await;
     }
 
@@ -920,9 +889,7 @@ impl AcpSession {
         let local_id = self.local_id();
         for (request_id, pending) in std::mem::take(&mut self.pending) {
             drop(pending.reply);
-            let _ = self
-                .events
-                .send(AdapterEvent::PermissionResolved { local_id: local_id.clone(), request_id })
+            self.send(AdapterEvent::PermissionResolved { local_id: local_id.clone(), request_id })
                 .await;
         }
     }
@@ -946,7 +913,7 @@ impl AcpSession {
             preamble: (!form.message.is_empty()).then(|| form.message.clone()),
         };
         self.form = Some(PendingForm { form, reply });
-        let _ = self.events.send(event).await;
+        self.send(event).await;
     }
 
     /// `true` when the reply was the pending form's answer. Any other message
@@ -965,20 +932,14 @@ impl AcpSession {
         }
         let content = pending.form.content(text, picks);
         self.close_form(Action::Accept(content)).await;
-        if let Some(command_id) = command_id {
-            crate::adapters::emit(
-                &self.events,
-                AdapterEvent::CommandResult { command_id, ok: true, error: None },
-            )
-            .await;
-        }
+        command_result(&self.events, command_id, None).await;
         true
     }
 
     async fn close_form(&mut self, action: super::elicitation::Action) {
         let Some(pending) = self.form.take() else { return };
         let _ = pending.reply.send(super::elicitation::response(action));
-        let _ = self.events.send(AdapterEvent::AskResolved { local_id: self.local_id() }).await;
+        self.send(AdapterEvent::AskResolved { local_id: self.local_id() }).await;
     }
 
     async fn begin_turn(
@@ -1017,11 +978,7 @@ impl AcpSession {
         if let Some(command_id) = command_id {
             let events = self.events.clone();
             tokio::spawn(async move {
-                crate::adapters::emit(
-                    &events,
-                    AdapterEvent::CommandResult { command_id, ok: true, error: None },
-                )
-                .await;
+                command_result(&events, Some(command_id), None).await;
             });
         }
     }
@@ -1050,28 +1007,19 @@ impl AcpSession {
             Ok(PromptOutcome { stop_reason, usage }) => {
                 self.emit_usage(&local_id, usage).await;
                 let detail = turn_detail(normalize::stop_detail(&stop_reason), turn.degraded);
-                let _ = self
-                    .events
-                    .send(status(&local_id, Some("idle".to_owned()), detail, None))
-                    .await;
+                self.send(status(&local_id, Some("idle".to_owned()), detail, None)).await;
             }
             Err(detail) => {
                 if !self.ending {
                     let text = format!("prompt failed: {detail}");
-                    let _ = self
-                        .events
-                        .send(AdapterEvent::Message {
+                    self.send(AdapterEvent::Message {
                             local_id: local_id.clone(),
                             payload: serde_json::json!({
                                 "type": "text", "content": text, "role": "assistant", "text": text, "meta": true,
                             }),
                             turn_id: turn.turn_id,
-                        })
-                        .await;
-                    let _ = self
-                        .events
-                        .send(status(&local_id, Some("error".to_owned()), Some(text), None))
-                        .await;
+                        }).await;
+                    self.send(status(&local_id, Some("error".to_owned()), Some(text), None)).await;
                 }
             }
         }
@@ -1112,7 +1060,7 @@ impl AcpSession {
             return;
         };
         let message_id = format!("{local_id}-turn-{}", self.turns);
-        let _ = self.events.send(normalize::token_usage(local_id, message_id, &usage)).await;
+        self.send(normalize::token_usage(local_id, message_id, &usage)).await;
     }
 
     /// `set_config_option` when the agent exposes the option, legacy
@@ -1139,10 +1087,10 @@ impl AcpSession {
             if model != self.model
                 && let Some(model) = model.clone()
             {
-                let _ = self.events.send(status_model(session_id, model)).await;
+                self.send(status_model(session_id, model)).await;
             }
             if let Some(event) = self.catalog.event(self.params.row.id) {
-                let _ = self.events.send(event).await;
+                self.send(event).await;
             }
         }
         self.model = model;
@@ -1237,17 +1185,12 @@ impl AcpSession {
         self.form = None;
         self.commands_rx.close();
         while let Ok(cmd) = self.commands_rx.try_recv() {
-            if let Some(command_id) = cmd.command_id() {
-                crate::adapters::emit(
-                    &self.events,
-                    AdapterEvent::CommandResult {
-                        command_id,
-                        ok: false,
-                        error: Some("the daemon is restarting".to_owned()),
-                    },
-                )
-                .await;
-            }
+            command_result(
+                &self.events,
+                cmd.command_id(),
+                Some("the daemon is restarting".to_owned()),
+            )
+            .await;
         }
         if let Some(mut connection) = self.connection.take() {
             connection.close();
@@ -1289,10 +1232,7 @@ impl AcpSession {
         if !self.params.key.is_empty() {
             crate::adapters::uploads::remove_session_dir(&self.params.key);
         }
-        let _ = self
-            .events
-            .send(AdapterEvent::SessionEnded { local_id: local_id.to_owned(), reason })
-            .await;
+        self.send(AdapterEvent::SessionEnded { local_id: local_id.to_owned(), reason }).await;
     }
 }
 
@@ -1349,35 +1289,12 @@ fn status(
     detail: Option<String>,
     name: Option<String>,
 ) -> AdapterEvent {
-    AdapterEvent::Status {
-        local_id: local_id.to_owned(),
-        state: tempo.clone(),
-        tempo,
-        detail,
-        activity: None,
-        name,
-        intent: None,
-        model: None,
-        effort: None,
-        permission_mode: None,
-        children: Vec::new(),
-    }
+    StatusFields { state: tempo.clone(), tempo, detail, name, ..StatusFields::default() }
+        .event(local_id)
 }
 
 fn status_model(local_id: &str, model: String) -> AdapterEvent {
-    AdapterEvent::Status {
-        local_id: local_id.to_owned(),
-        tempo: None,
-        state: None,
-        detail: None,
-        activity: None,
-        name: None,
-        intent: None,
-        model: Some(model),
-        effort: None,
-        permission_mode: None,
-        children: Vec::new(),
-    }
+    StatusFields { model: Some(model), ..StatusFields::default() }.event(local_id)
 }
 
 /// A peer turn arriving while a form is open waits behind it: it must neither

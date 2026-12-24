@@ -1,5 +1,6 @@
 //! Session credential revocation and spawn-key rebinding for execution hosts.
 use cctui_proto::ids::{SessionId, SpawnKey};
+use cctui_server_kernel::store::spawn_capabilities;
 
 /// Execution maps plus a host hook for records outside core.
 pub trait SessionCredentialContext: Sync {
@@ -77,13 +78,7 @@ pub async fn rebind_spawn_key(
     if let Some((_, budget)) = state.session_budgets().remove(spawn_key) {
         state.session_budgets().insert(session_id.to_owned(), budget);
     }
-    if let Err(e) = cctui_server_kernel::store::spawn_capabilities::rebind(
-        state.token_pool(),
-        spawn_key,
-        session_id,
-    )
-    .await
-    {
+    if let Err(e) = spawn_capabilities::rebind(state.token_pool(), spawn_key, session_id).await {
         tracing::error!(%spawn_key, %session_id, error = %e, "spawn-capability rebind failed");
     }
 }

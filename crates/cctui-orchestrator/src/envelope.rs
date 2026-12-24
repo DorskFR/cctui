@@ -338,35 +338,48 @@ pub fn inject(pod: &Pod, cfg: &EnvelopeConfig) -> Pod {
     if cfg.guard_pod() {
         return inject_external_guard(pod, cfg);
     }
-    let mut pod = pod.clone();
+    let mut pod = with_volumes(pod, envelope_volumes(cfg));
     let spec = pod.spec.get_or_insert_with(Default::default);
 
     let init = spec.init_containers.get_or_insert_with(Vec::new);
     init.insert(0, net_init_container(cfg));
     init.insert(1, guard_proxy_container(cfg));
 
+    if let Some(worker) = spec.containers.iter_mut().find(|c| c.name == cfg.worker_container) {
+        sandbox_worker(worker, cfg);
+    }
+    pod
+}
+
+/// `pod` marked as injected, with `wanted` added to its volumes and an
+/// `fsGroup` that can read them.
+fn with_volumes(pod: &Pod, wanted: Vec<Volume>) -> Pod {
+    let mut pod = pod.clone();
+    let spec = pod.spec.get_or_insert_with(Default::default);
     let pod_sec = spec.security_context.get_or_insert_with(PodSecurityContext::default);
     if pod_sec.fs_group.is_none() {
         pod_sec.fs_group = Some(FS_GROUP);
     }
-
     let volumes = spec.volumes.get_or_insert_with(Vec::new);
-    for vol in envelope_volumes(cfg) {
+    for vol in wanted {
         if !volumes.iter().any(|v| v.name == vol.name) {
             volumes.push(vol);
         }
     }
-
-    if let Some(worker) = spec.containers.iter_mut().find(|c| c.name == cfg.worker_container) {
-        sandbox_worker(worker, cfg);
-    }
-
     pod.metadata
         .annotations
         .get_or_insert_with(BTreeMap::new)
         .insert(ANNOTATION_ENVELOPE_INJECTED.to_owned(), "true".to_owned());
-
     pod
+}
+
+fn add_mounts(worker: &mut Container, wanted: Vec<VolumeMount>) {
+    let mounts = worker.volume_mounts.get_or_insert_with(Vec::new);
+    for m in wanted {
+        if !mounts.iter().any(|x| x.name == m.name) {
+            mounts.push(m);
+        }
+    }
 }
 
 fn sandbox_worker(worker: &mut Container, cfg: &EnvelopeConfig) {
@@ -380,7 +393,6 @@ fn sandbox_worker(worker: &mut Container, cfg: &EnvelopeConfig) {
     upsert_env(env, "WORKER_NET_MODE", "transparent-external");
     upsert_env(env, "NODE_EXTRA_CA_CERTS", "/var/run/guard-proxy-ca/ca.pem");
 
-    let mounts = worker.volume_mounts.get_or_insert_with(Vec::new);
     let mut wanted = vec![
         mount(VOL_HOME, "/home/worker", false),
         mount(VOL_OVERLAY, "/overlay", false),
@@ -392,23 +404,12 @@ fn sandbox_worker(worker: &mut Container, cfg: &EnvelopeConfig) {
         wanted.push(mount(VOL_GPG_AGENT, "/var/run/gpg-agent", false));
     }
     wanted.retain(|m| has_overlay(cfg.posture) || m.name != VOL_OVERLAY);
-    for m in wanted {
-        if !mounts.iter().any(|x| x.name == m.name) {
-            mounts.push(m);
-        }
-    }
+    add_mounts(worker, wanted);
 }
 
 /// The worker half of a `pod`-placed guard: no `net-init`, no sidecar, the
 /// restricted worker, and the guard reached through its Service.
 fn inject_external_guard(pod: &Pod, cfg: &EnvelopeConfig) -> Pod {
-    let mut pod = pod.clone();
-    let spec = pod.spec.get_or_insert_with(Default::default);
-    let pod_sec = spec.security_context.get_or_insert_with(PodSecurityContext::default);
-    if pod_sec.fs_group.is_none() {
-        pod_sec.fs_group = Some(FS_GROUP);
-    }
-    let volumes = spec.volumes.get_or_insert_with(Vec::new);
     let wanted = vec![
         empty_dir(VOL_HOME),
         empty_dir(VOL_GUARD_STATE),
@@ -416,11 +417,8 @@ fn inject_external_guard(pod: &Pod, cfg: &EnvelopeConfig) -> Pod {
         empty_dir(VOL_GUARD_PROXY_CA),
         guard_auth_volume(),
     ];
-    for vol in wanted {
-        if !volumes.iter().any(|v| v.name == vol.name) {
-            volumes.push(vol);
-        }
-    }
+    let mut pod = with_volumes(pod, wanted);
+    let spec = pod.spec.get_or_insert_with(Default::default);
     if let Some(worker) = spec.containers.iter_mut().find(|c| c.name == cfg.worker_container) {
         worker.security_context = Some(restricted(WORKER_UID));
         let env = worker.env.get_or_insert_with(Vec::new);
@@ -428,23 +426,15 @@ fn inject_external_guard(pod: &Pod, cfg: &EnvelopeConfig) -> Pod {
         upsert_env(env, "WORKER_NET_MODE", WORKER_NET_MODE_EXTERNAL_POD);
         upsert_env(env, "NODE_EXTRA_CA_CERTS", "/var/run/guard-proxy-ca/ca.pem");
         env.push(annotation_env("GUARD_PROXY_HOST", ANNOTATION_GUARD_SERVICE));
-        let mounts = worker.volume_mounts.get_or_insert_with(Vec::new);
-        for m in [
+        let mounts = vec![
             mount(VOL_HOME, "/home/worker", false),
             mount(VOL_GUARD_STATE, "/var/run/workflow-guard", false),
             mount(VOL_PROXY_POLICY, "/var/run/guard-proxy", false),
             mount(VOL_GUARD_PROXY_CA, "/var/run/guard-proxy-ca", false),
             mount(VOL_GUARD_AUTH, GUARD_AUTH_DIR, true),
-        ] {
-            if !mounts.iter().any(|x| x.name == m.name) {
-                mounts.push(m);
-            }
-        }
+        ];
+        add_mounts(worker, mounts);
     }
-    pod.metadata
-        .annotations
-        .get_or_insert_with(BTreeMap::new)
-        .insert(ANNOTATION_ENVELOPE_INJECTED.to_owned(), "true".to_owned());
     pod
 }
 
@@ -556,22 +546,37 @@ pub fn guard_pod(g: &GuardPod<'_>) -> Pod {
     }
 }
 
+fn env_var(name: &str, value: String) -> EnvVar {
+    EnvVar { name: name.to_owned(), value: Some(value), value_from: None }
+}
+
+fn argv(args: &[&str]) -> Vec<String> {
+    args.iter().map(ToString::to_string).collect()
+}
+
+fn token_projection(path: &str, ttl_secs: i64, audience: Option<&str>) -> VolumeProjection {
+    VolumeProjection {
+        service_account_token: Some(ServiceAccountTokenProjection {
+            path: path.to_owned(),
+            expiration_seconds: Some(ttl_secs),
+            audience: audience.map(str::to_owned),
+            user: None,
+        }),
+        ..VolumeProjection::default()
+    }
+}
+
 fn guard_pod_container(cfg: &EnvelopeConfig) -> Container {
     let mut container = guard_proxy_container(cfg);
     container.restart_policy = None;
-    container.command = Some(
-        [
-            "cctui-guard-proxy-entrypoint",
-            "--mode=forward",
-            "--listen=0.0.0.0:15001",
-            "--health-listen=0.0.0.0:15002",
-            "--server-gateway-listen=0.0.0.0:15003",
-            "--policy=/var/run/guard-proxy/policy.json",
-        ]
-        .iter()
-        .map(|s| (*s).to_owned())
-        .collect(),
-    );
+    container.command = Some(argv(&[
+        "cctui-guard-proxy-entrypoint",
+        "--mode=forward",
+        "--listen=0.0.0.0:15001",
+        "--health-listen=0.0.0.0:15002",
+        "--server-gateway-listen=0.0.0.0:15003",
+        "--policy=/var/run/guard-proxy/policy.json",
+    ]));
     let env = container.env.get_or_insert_with(Vec::new);
     let proxy_token = format!("{GUARD_AUTH_DIR}/{GUARD_PROXY_TOKEN_FILE}");
     let control_token = format!("{GUARD_AUTH_DIR}/{GUARD_CONTROL_TOKEN_FILE}");
@@ -640,11 +645,7 @@ fn net_init_container(cfg: &EnvelopeConfig) -> Container {
             }),
             ..SecurityContext::default()
         }),
-        env: Some(vec![EnvVar {
-            name: NET_INIT_ENV_DNS_RESOLVER.to_owned(),
-            value: Some(cfg.dns_resolver.clone()),
-            value_from: None,
-        }]),
+        env: Some(vec![env_var(NET_INIT_ENV_DNS_RESOLVER, cfg.dns_resolver.clone())]),
         resources: Some(resources(
             &NET_INIT_RESOURCES,
             cfg.sidecar_resources.as_ref().and_then(|s| s.net_init.as_ref()),
@@ -656,11 +657,7 @@ fn net_init_container(cfg: &EnvelopeConfig) -> Container {
 fn guard_proxy_container(cfg: &EnvelopeConfig) -> Container {
     let mut env = Vec::new();
     if let Some(identity) = &cfg.guard_identity {
-        env.push(EnvVar {
-            name: GUARD_ENV_IDENTITY.to_owned(),
-            value: Some(identity.clone()),
-            value_from: None,
-        });
+        env.push(env_var(GUARD_ENV_IDENTITY, identity.clone()));
     }
     let mut env_from = vec![EnvFromSource {
         config_map_ref: Some(ConfigMapEnvSource {
@@ -692,29 +689,20 @@ fn guard_proxy_container(cfg: &EnvelopeConfig) -> Container {
         env.push(annotation_env(ENV_DISPATCH_SERVER_URL, ANNOTATION_SERVER_URL));
     }
     if let Some(gate) = cfg.human_gate {
-        env.push(EnvVar {
-            name: GUARD_ENV_HUMAN_GATE.to_owned(),
-            value: Some(gate.as_str().to_owned()),
-            value_from: None,
-        });
+        env.push(env_var(GUARD_ENV_HUMAN_GATE, gate.as_str().to_owned()));
     }
 
     Container {
         name: GUARD_PROXY_CONTAINER.to_owned(),
         image: Some(cfg.sidecar_image.clone()),
         restart_policy: Some("Always".to_owned()),
-        command: Some(
-            [
-                "cctui-guard-proxy-entrypoint",
-                "--mode=transparent",
-                "--listen=0.0.0.0:15001",
-                "--health-listen=0.0.0.0:15002",
-                "--policy=/var/run/guard-proxy/policy.json",
-            ]
-            .iter()
-            .map(|s| (*s).to_owned())
-            .collect(),
-        ),
+        command: Some(argv(&[
+            "cctui-guard-proxy-entrypoint",
+            "--mode=transparent",
+            "--listen=0.0.0.0:15001",
+            "--health-listen=0.0.0.0:15002",
+            "--policy=/var/run/guard-proxy/policy.json",
+        ])),
         env: (!env.is_empty()).then_some(env),
         env_from: Some(env_from),
         security_context: Some(guard_proxy_security_context(cfg.posture)),
@@ -786,24 +774,12 @@ fn envelope_volumes(cfg: &EnvelopeConfig) -> Vec<Volume> {
 /// the `cctui`-audience token the guard-proxy redeems for the dispatch.
 fn sa_token_volume() -> Volume {
     let sources = vec![
-        VolumeProjection {
-            service_account_token: Some(ServiceAccountTokenProjection {
-                path: "token".to_owned(),
-                expiration_seconds: Some(SA_TOKEN_EXPIRATION_SECONDS),
-                audience: None,
-                user: None,
-            }),
-            ..VolumeProjection::default()
-        },
-        VolumeProjection {
-            service_account_token: Some(ServiceAccountTokenProjection {
-                path: CCTUI_TOKEN_FILE.to_owned(),
-                expiration_seconds: Some(CCTUI_TOKEN_EXPIRATION_SECONDS),
-                audience: Some(CCTUI_TOKEN_AUDIENCE.to_owned()),
-                user: None,
-            }),
-            ..VolumeProjection::default()
-        },
+        token_projection("token", SA_TOKEN_EXPIRATION_SECONDS, None),
+        token_projection(
+            CCTUI_TOKEN_FILE,
+            CCTUI_TOKEN_EXPIRATION_SECONDS,
+            Some(CCTUI_TOKEN_AUDIENCE),
+        ),
         VolumeProjection {
             config_map: Some(ConfigMapProjection {
                 name: CONFIGMAP_KUBE_ROOT_CA.to_owned(),

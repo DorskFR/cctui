@@ -380,24 +380,12 @@ impl Spawner {
         let mut worker = serde_json::Map::new();
         worker.insert("name".into(), json!(worker_name));
         worker.insert("image".into(), json!(profile.image));
-        if let Some(command) = &profile.command {
-            worker.insert("command".into(), serde_json::to_value(command)?);
-        }
-        if let Some(args) = &profile.args {
-            worker.insert("args".into(), serde_json::to_value(args)?);
-        }
-        if let Some(resources) = &profile.resources {
-            worker.insert("resources".into(), serde_json::to_value(resources)?);
-        }
-        if let Some(env) = &profile.env {
-            worker.insert("env".into(), serde_json::to_value(env)?);
-        }
-        if let Some(env_from) = &profile.env_from {
-            worker.insert("envFrom".into(), serde_json::to_value(env_from)?);
-        }
-        if let Some(mounts) = &profile.volume_mounts {
-            worker.insert("volumeMounts".into(), serde_json::to_value(mounts)?);
-        }
+        insert_some(&mut worker, "command", profile.command.as_ref())?;
+        insert_some(&mut worker, "args", profile.args.as_ref())?;
+        insert_some(&mut worker, "resources", profile.resources.as_ref())?;
+        insert_some(&mut worker, "env", profile.env.as_ref())?;
+        insert_some(&mut worker, "envFrom", profile.env_from.as_ref())?;
+        insert_some(&mut worker, "volumeMounts", profile.volume_mounts.as_ref())?;
         Self::merge_env(&mut worker, overrides)?;
         let preflight: Vec<(String, String)> = profile
             .preflight
@@ -417,33 +405,15 @@ impl Spawner {
         pod_spec.insert("automountServiceAccountToken".into(), json!(false));
         pod_spec.insert("enableServiceLinks".into(), json!(false));
         pod_spec.insert("containers".into(), Value::Array(containers));
-        if let Some(init) = &profile.init_containers {
-            pod_spec.insert("initContainers".into(), serde_json::to_value(init)?);
-        }
-        if let Some(volumes) = &profile.volumes {
-            pod_spec.insert("volumes".into(), serde_json::to_value(volumes)?);
-        }
-        if let Some(ips) = &profile.image_pull_secrets {
-            pod_spec.insert("imagePullSecrets".into(), serde_json::to_value(ips)?);
-        }
-        if let Some(tolerations) = &profile.tolerations {
-            pod_spec.insert("tolerations".into(), serde_json::to_value(tolerations)?);
-        }
-        if let Some(ns) = &profile.node_selector {
-            pod_spec.insert("nodeSelector".into(), serde_json::to_value(ns)?);
-        }
-        if let Some(affinity) = &profile.affinity {
-            pod_spec.insert("affinity".into(), serde_json::to_value(affinity)?);
-        }
-        if let Some(pc) = profile.priority_class_name() {
-            pod_spec.insert("priorityClassName".into(), json!(pc));
-        }
-        if let Some(rc) = &profile.runtime_class_name {
-            pod_spec.insert("runtimeClassName".into(), json!(rc));
-        }
-        if let Some(sa) = &profile.service_account_name {
-            pod_spec.insert("serviceAccountName".into(), json!(sa));
-        }
+        insert_some(&mut pod_spec, "initContainers", profile.init_containers.as_ref())?;
+        insert_some(&mut pod_spec, "volumes", profile.volumes.as_ref())?;
+        insert_some(&mut pod_spec, "imagePullSecrets", profile.image_pull_secrets.as_ref())?;
+        insert_some(&mut pod_spec, "tolerations", profile.tolerations.as_ref())?;
+        insert_some(&mut pod_spec, "nodeSelector", profile.node_selector.as_ref())?;
+        insert_some(&mut pod_spec, "affinity", profile.affinity.as_ref())?;
+        insert_some(&mut pod_spec, "priorityClassName", profile.priority_class_name())?;
+        insert_some(&mut pod_spec, "runtimeClassName", profile.runtime_class_name.as_ref())?;
+        insert_some(&mut pod_spec, "serviceAccountName", profile.service_account_name.as_ref())?;
         Ok(pod_spec)
     }
 
@@ -1454,6 +1424,17 @@ const fn drift_disposition(never_ran: bool, has_pods: bool, suspended: bool) -> 
         return Disposition::LeaveAlone;
     }
     Disposition::Stranded
+}
+
+fn insert_some<T: serde::Serialize + ?Sized>(
+    object: &mut serde_json::Map<String, Value>,
+    key: &str,
+    value: Option<&T>,
+) -> anyhow::Result<()> {
+    if let Some(value) = value {
+        object.insert(key.to_owned(), serde_json::to_value(value)?);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

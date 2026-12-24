@@ -162,3 +162,6 @@ pub fn family_of_provider(provider: &str) -> Option<&'static str> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod every_case;

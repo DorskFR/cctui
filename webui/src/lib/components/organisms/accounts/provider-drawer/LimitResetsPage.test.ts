@@ -67,6 +67,12 @@ describe('LimitResetsPage', () => {
 		expect(el.textContent).not.toContain('{');
 	});
 
+	it('says when the at-limit program comes back, never that it expires', () => {
+		const text = render([entry({ id: 'juniper_tide', title: null })]).textContent;
+		expect(text).toContain('Next available');
+		expect(text).not.toContain('Expires');
+	});
+
 	it('disables the button on an unusable entry and says why', () => {
 		const el = render([entry({ usable: false, unusable_reason: 'paused' })]);
 		expect(claimButtons(el)[0]?.disabled).toBe(true);

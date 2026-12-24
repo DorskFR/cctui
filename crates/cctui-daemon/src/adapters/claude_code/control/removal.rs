@@ -195,20 +195,11 @@ impl Remover {
     /// Surface a `claude rm` occupancy on the session itself, so the UI can
     /// explain why an archived session still owns a job.
     pub(super) async fn report_occupied(&self, local_id: &str, detail: &str) {
-        let status = AdapterEvent::Status {
-            local_id: local_id.to_owned(),
-            tempo: None,
-            state: None,
+        let status = crate::adapters::StatusFields {
             detail: Some(format!("job kept: {detail}")),
-            activity: None,
-            name: None,
-            intent: None,
-            model: None,
-            effort: None,
-            permission_mode: None,
-            children: Vec::new(),
+            ..Default::default()
         };
-        let _ = self.events.send(status).await;
+        let _ = self.events.send(status.event(local_id)).await;
     }
 }
 

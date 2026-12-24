@@ -93,9 +93,6 @@
 		line-clamp: 3;
 		-webkit-box-orient: vertical;
 	}
-	.muted {
-		color: var(--text-muted);
-	}
 	.match {
 		color: var(--text);
 		border-left: 2px solid var(--accent);

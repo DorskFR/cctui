@@ -1,6 +1,6 @@
 <script lang="ts">
-	import { errMessage } from '#lib/api.ts';
 	import { useToolPolicy, useToolPolicyActions, type OAuthAccount } from '#lib/queries/index.ts';
+	import { Busy } from '#lib/busy.svelte.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
 	import SaveBar from '#lib/components/molecules/SaveBar.svelte';
 	import {
@@ -43,7 +43,7 @@
 	const storedHooks = $derived(toHookDrafts(hooksOf(policy.data)));
 	let edits = $state<Partial<PolicyDraft>>({});
 	let hookEdits = $state<HookDraft[] | null>(null);
-	let saving = $state(false);
+	const saving = new Busy();
 
 	const draft = $derived<PolicyDraft>({ ...stored, ...edits });
 	const hooks = $derived(hookEdits ?? storedHooks);
@@ -97,16 +97,11 @@
 	}
 
 	async function save() {
-		saving = true;
-		try {
+		await saving.run(async () => {
 			await actions.put(account.id, fromDraft(draft, hooks));
 			discard();
 			toasts.ok(m.tool_policy_saved());
-		} catch (e) {
-			toasts.error(errMessage(e));
-		} finally {
-			saving = false;
-		}
+		});
 	}
 </script>
 
@@ -197,4 +192,4 @@
 	{/if}
 </Stack>
 
-<SaveBar {dirty} {saving} onsave={save} ondiscard={discard} />
+<SaveBar {dirty} saving={saving.on} onsave={save} ondiscard={discard} />

@@ -229,16 +229,9 @@ pub enum Handled {
 
 /// The error every [`SessionDriver`] method an adapter does not implement
 /// returns.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("{0} is not supported by this adapter")]
 pub struct Unsupported(pub &'static str);
-
-impl std::fmt::Display for Unsupported {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} is not supported by this adapter", self.0)
-    }
-}
-
-impl std::error::Error for Unsupported {}
 
 pub type CommandOutcome = anyhow::Result<Handled>;
 

@@ -1,5 +1,4 @@
 use axum::extract::State;
-use axum::http::StatusCode;
 use axum::{Extension, Json};
 use cctui_proto::api::{
     StorageLifecycleInfo, StorageLifecyclePreview, StorageLifecycleRules, StorageOverview,
@@ -15,7 +14,7 @@ fn admin(ctx: &AuthContext) -> Result<(), AppError> {
 }
 
 fn valid(rules: StorageLifecycleRules) -> Result<StorageLifecycleRules, AppError> {
-    storage_stats::validate(rules).map_err(|e| AppError::new(StatusCode::BAD_REQUEST, e))
+    storage_stats::validate(rules).map_err(AppError::bad_request)
 }
 
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "overview", user_id = %ctx.user_id))]

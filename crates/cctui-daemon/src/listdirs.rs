@@ -7,24 +7,11 @@
 
 use std::path::PathBuf;
 
+use crate::git::expand_tilde;
+
 /// Hard cap on returned entries so a pathological directory can't bloat the
 /// WS frame. The UI filters by typed prefix anyway.
 const MAX_ENTRIES: usize = 500;
-
-/// Expand a leading `~` / `~/…` to `$HOME`. `~user` forms pass through
-/// untouched (rare, and resolving them portably isn't worth it).
-fn expand_tilde(path: &str) -> PathBuf {
-    if path == "~" {
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home);
-        }
-    } else if let Some(rest) = path.strip_prefix("~/")
-        && let Some(home) = std::env::var_os("HOME")
-    {
-        return PathBuf::from(home).join(rest);
-    }
-    PathBuf::from(path)
-}
 
 /// Roots the spawn dialog may browse: `$HOME` plus the temp dirs. `/etc`,
 /// `/var` and other users' homes are not enumerable.

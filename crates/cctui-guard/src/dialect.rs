@@ -61,28 +61,19 @@ impl Dialect {
                 Verdict::Deny { reason } => json!({ "decision": "deny", "reason": reason }),
                 Verdict::Ask { reason } => json!({ "decision": "ask", "reason": reason }),
             },
-            Self::Claude => match verdict {
-                Verdict::Allow => json!({
-                    "hookSpecificOutput": {
-                        "hookEventName": "PreToolUse",
-                        "permissionDecision": "allow",
-                    }
-                }),
-                Verdict::Deny { reason } => json!({
-                    "hookSpecificOutput": {
-                        "hookEventName": "PreToolUse",
-                        "permissionDecision": "deny",
-                        "permissionDecisionReason": reason,
-                    }
-                }),
-                Verdict::Ask { reason } => json!({
-                    "hookSpecificOutput": {
-                        "hookEventName": "PreToolUse",
-                        "permissionDecision": "ask",
-                        "permissionDecisionReason": reason,
-                    }
-                }),
-            },
+            Self::Claude => {
+                let (decision, reason) = match verdict {
+                    Verdict::Allow => ("allow", None),
+                    Verdict::Deny { reason } => ("deny", Some(reason)),
+                    Verdict::Ask { reason } => ("ask", Some(reason)),
+                };
+                let mut output =
+                    json!({ "hookEventName": "PreToolUse", "permissionDecision": decision });
+                if let Some(reason) = reason {
+                    output["permissionDecisionReason"] = json!(reason);
+                }
+                json!({ "hookSpecificOutput": output })
+            }
             Self::Codex => match verdict {
                 Verdict::Allow => json!({ "decision": "allow" }),
                 Verdict::Deny { reason } => json!({ "decision": "block", "reason": reason }),

@@ -34,25 +34,16 @@ pub struct ModeTable {
 }
 
 /// A spawn asked for a posture the agent has no equivalent of.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "permission mode `{}` cannot be expressed by {agent}: refusing to spawn rather than \
+     widening it",
+    label(*mode)
+)]
 pub struct Inexpressible {
     pub mode: PermissionMode,
     pub agent: &'static str,
 }
-
-impl std::fmt::Display for Inexpressible {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "permission mode `{}` cannot be expressed by {}: refusing to spawn rather than \
-             widening it",
-            label(self.mode),
-            self.agent
-        )
-    }
-}
-
-impl std::error::Error for Inexpressible {}
 
 const fn label(mode: PermissionMode) -> &'static str {
     match mode {

@@ -218,25 +218,16 @@ pub async fn resolve_launch(
 
 /// The refusal a timed-out pull produces, kept typed so a restore can tell it
 /// from a binding refusal.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "refusing to launch {adapter} {local_id}: the server did not answer the gateway-env pull in \
+     time ({cause}); retry once the server is reachable"
+)]
 pub struct PullTimedOut {
     adapter: String,
     local_id: String,
     cause: String,
 }
-
-impl std::fmt::Display for PullTimedOut {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "refusing to launch {} {}: the server did not answer the gateway-env pull in time \
-             ({}); retry once the server is reachable",
-            self.adapter, self.local_id, self.cause
-        )
-    }
-}
-
-impl std::error::Error for PullTimedOut {}
 
 /// Whether a server call failed by running out of time (connect or whole
 /// request), as opposed to an answer the caller can act on.

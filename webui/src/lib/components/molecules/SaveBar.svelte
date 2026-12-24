@@ -91,7 +91,4 @@
 		background: var(--bg-elevated);
 		box-shadow: var(--shadow-md);
 	}
-	.spacer {
-		flex: 1;
-	}
 </style>

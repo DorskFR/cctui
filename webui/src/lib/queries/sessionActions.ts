@@ -1,5 +1,6 @@
 import { useQueryClient } from "@tanstack/svelte-query";
 import { api } from "../api";
+import { andThen } from "./andThen";
 import { endpoints } from "./endpoints";
 import { qk } from "./keys";
 import type { SessionListItem } from "@bindings/SessionListItem";
@@ -95,13 +96,11 @@ export function useInvalidateSessions() {
 
 export function useSessionActions() {
   const qc = useQueryClient();
-  const inval = () => qc.invalidateQueries({ queryKey: qk.sessionsAll });
-  const invalLabels = () => qc.invalidateQueries({ queryKey: qk.labels });
+  const inval = () => void qc.invalidateQueries({ queryKey: qk.sessionsAll });
+  const invalLabels = () => void qc.invalidateQueries({ queryKey: qk.labels });
   return {
-    rename: async (id: string, name: string) => {
-      await api.patch<void>(`/sessions/${id}`, { name });
-      inval();
-    },
+    rename: (id: string, name: string) =>
+      andThen(api.patch<void>(`/sessions/${id}`, { name }), inval),
     // Mark a session's messages seen. The caller invalidates the list
     // itself once the seen-mark lands, so this doesn't refetch on its own.
     markSeen: async (id: string) => {
@@ -109,87 +108,56 @@ export function useSessionActions() {
     },
     // Single-row archive is a deliberate gesture on that one session, so it
     // may archive a pinned session; batches and automations never can.
-    archive: async (id: string) => {
-      await api.post<void>(`/sessions/${id}/archive?force=true`);
-      inval();
-    },
-    unarchive: async (id: string) => {
-      await api.post<void>(`/sessions/${id}/unarchive`);
-      inval();
-    },
-    setAgentAnswers: async (id: string, enabled: boolean) => {
-      await api.put<void>(`/sessions/${id}/agent-answers`, { enabled });
-      inval();
-    },
-    detach: async (id: string) => {
-      await api.post<void>(`/sessions/${id}/detach`);
-      inval();
-    },
+    archive: (id: string) =>
+      andThen(api.post<void>(`/sessions/${id}/archive?force=true`), inval),
+    unarchive: (id: string) =>
+      andThen(api.post<void>(`/sessions/${id}/unarchive`), inval),
+    setAgentAnswers: (id: string, enabled: boolean) =>
+      andThen(api.put<void>(`/sessions/${id}/agent-answers`, { enabled }), inval),
+    detach: (id: string) =>
+      andThen(api.post<void>(`/sessions/${id}/detach`), inval),
     // Pin/unpin: pinned sessions sort to the top and are exempt
     // from auto-archive. Pinning an archived session keeps it archived.
-    pin: async (id: string) => {
-      await api.post<void>(`/sessions/${id}/pin`);
-      inval();
-    },
-    unpin: async (id: string) => {
-      await api.post<void>(`/sessions/${id}/unpin`);
-      inval();
-    },
+    pin: (id: string) =>
+      andThen(api.post<void>(`/sessions/${id}/pin`), inval),
+    unpin: (id: string) =>
+      andThen(api.post<void>(`/sessions/${id}/unpin`), inval),
     /** Archive once the current turn ends, or call that off. */
-    setAutoArchive: async (id: string, enabled: boolean) => {
-      await api.put<void>(`/sessions/${id}/auto-archive`, { enabled });
-      inval();
-    },
-    setKeepalive: async (
-      id: string,
-      body: SessionKeepaliveRequest,
-    ): Promise<KeepaliveState | null> => {
-      const state = await api.post<KeepaliveState | null>(
-        `/sessions/${id}/keepalive`,
-        body,
-      );
-      inval();
-      return state;
-    },
+    setAutoArchive: (id: string, enabled: boolean) =>
+      andThen(api.put<void>(`/sessions/${id}/auto-archive`, { enabled }), inval),
+    setKeepalive: (id: string, body: SessionKeepaliveRequest) =>
+      andThen(api.post<KeepaliveState | null>(`/sessions/${id}/keepalive`, body), inval),
     // Labels. `createLabel` is get-or-create by name (and recolors an
     // existing one); attach/detach wire a label to a session. Each mutation
     // refreshes the session list so the chips update in place. `owner` names
     // the session or machine the label is for: an admin, who sees every
     // user's labels, then creates it in that owner's vocabulary (a session's
     // labels always live there). The server ignores it for anyone else.
-    createLabel: async (
+    createLabel: (
       name: string,
       color: string,
       owner?: LabelOwner,
-    ): Promise<Label> => {
-      const label = await api.post<Label>("/labels", { name, color, ...owner });
-      invalLabels();
-      return label;
-    },
+    ) =>
+      andThen(api.post<Label>("/labels", { name, color, ...owner }), invalLabels),
     // Edit a specific label in place (rename and/or recolor) — keyed on id, so
     // unlike `createLabel` it can rename without orphaning the old name.
-    updateLabel: async (
+    updateLabel: (
       labelId: string,
       patch: { name?: string; color?: string },
-    ): Promise<Label> => {
-      const label = await api.patch<Label>(`/labels/${labelId}`, patch);
-      invalLabels();
-      inval();
-      return label;
-    },
-    deleteLabel: async (labelId: string) => {
-      await api.del<void>(`/labels/${labelId}`);
-      invalLabels();
-      inval();
-    },
-    attachLabel: async (id: string, labelId: string) => {
-      await api.post<void>(`/sessions/${id}/labels`, { label_id: labelId });
-      inval();
-    },
-    detachLabel: async (id: string, labelId: string) => {
-      await api.del<void>(`/sessions/${id}/labels/${labelId}`);
-      inval();
-    },
+    ) =>
+      andThen(api.patch<Label>(`/labels/${labelId}`, patch), () => {
+        invalLabels();
+        inval();
+      }),
+    deleteLabel: (labelId: string) =>
+      andThen(api.del<void>(`/labels/${labelId}`), () => {
+        invalLabels();
+        inval();
+      }),
+    attachLabel: (id: string, labelId: string) =>
+      andThen(api.post<void>(`/sessions/${id}/labels`, { label_id: labelId }), inval),
+    detachLabel: (id: string, labelId: string) =>
+      andThen(api.del<void>(`/sessions/${id}/labels/${labelId}`), inval),
     // Batch archive/unarchive. One request, one invalidation.
     archiveMany: async (ids: string[]) => {
       if (ids.length === 0) return;
@@ -222,72 +190,49 @@ export function useSessionActions() {
     // it (the UI offers fork-to-change-model for claude instead). Returns a
     // `command_id` to await on the ws so the caller confirms the
     // change only once the adapter truthfully applied it.
-    setModel: async (id: string, model?: string, effort?: string) => {
-      const res = await api.post<SpawnResponse>(`/sessions/${id}/set-model`, {
-        model: model || null,
-        effort: effort || null,
-      });
-      inval();
-      return res;
-    },
-    setAutoApprove: async (id: string, enabled: boolean) => {
-      await api.post<void>(`/sessions/${id}/auto-approve`, { enabled });
-      inval();
-    },
+    setModel: (id: string, model?: string, effort?: string) =>
+      andThen(
+        api.post<SpawnResponse>(`/sessions/${id}/set-model`, {
+          model: model || null,
+          effort: effort || null,
+        }),
+        inval,
+      ),
+    setAutoApprove: (id: string, enabled: boolean) =>
+      andThen(api.post<void>(`/sessions/${id}/auto-approve`, { enabled }), inval),
     spawn: (body: SpawnRequest, files: File[] = []) =>
       endpoints.spawn(body, files),
     // Draft sessions: launch promotes a draft to a live spawn, discard
     // deletes it. Both refetch the roster.
-    launchDraft: async (id: string, env: Record<string, string> = {}) => {
-      const res = await endpoints.launchDraft(id, env);
-      inval();
-      return res;
-    },
-    scheduleDraftLaunch: async (id: string, launchAt: string) => {
-      await endpoints.scheduleDraftLaunch(id, launchAt);
-      inval();
-    },
-    cancelDraftLaunch: async (id: string) => {
-      await endpoints.cancelDraftLaunch(id);
-      inval();
-    },
-    discardDraft: async (id: string) => {
-      await endpoints.discardDraft(id);
-      inval();
-    },
-    cancelQueuedSpawn: async (id: string) => {
-      await endpoints.cancelQueuedSpawn(id);
-      inval();
-    },
-    updateDraft: async (id: string, body: SpawnRequest) => {
-      const res = await endpoints.updateDraft(id, body);
-      inval();
-      return res;
-    },
+    launchDraft: (id: string, env: Record<string, string> = {}) =>
+      andThen(endpoints.launchDraft(id, env), inval),
+    scheduleDraftLaunch: (id: string, launchAt: string) =>
+      andThen(endpoints.scheduleDraftLaunch(id, launchAt), inval),
+    cancelDraftLaunch: (id: string) =>
+      andThen(endpoints.cancelDraftLaunch(id), inval),
+    discardDraft: (id: string) =>
+      andThen(endpoints.discardDraft(id), inval),
+    cancelQueuedSpawn: (id: string) =>
+      andThen(endpoints.cancelQueuedSpawn(id), inval),
+    updateDraft: (id: string, body: SpawnRequest) =>
+      andThen(endpoints.updateDraft(id, body), inval),
     setDraftAttachments: (id: string, files: File[]) =>
       endpoints.setDraftAttachments(id, files),
     // Fork a conversation into a new session. Optionally overrides
     // model/effort (the "fork to change model" path for claude). The new
     // session links back to the parent and registers shortly after; refetch.
-    fork: async (id: string, body: ForkRequest) => {
-      const res = await endpoints.fork(id, body);
-      inval();
-      return res;
-    },
-    resume: async (id: string) => {
-      const res = await endpoints.resume(id);
-      inval();
-      return res;
-    },
+    fork: (id: string, body: ForkRequest) =>
+      andThen(endpoints.fork(id, body), inval),
+    resume: (id: string) =>
+      andThen(endpoints.resume(id), inval),
     // Mid-chat attachments: stage files for a running session and
     // return the staged paths the composer references under the reply.
     // The recorded names are what keeps the next paste off a colliding
     // `paste-N.txt`, so they must not stay stale for the query's staleTime.
-    stageFiles: async (id: string, files: File[]) => {
-      const res = await endpoints.stageFiles(id, files);
-      await qc.invalidateQueries({ queryKey: qk.sessionAttachments(id) });
-      return res;
-    },
+    stageFiles: (id: string, files: File[]) =>
+      andThen(endpoints.stageFiles(id, files), () =>
+        qc.invalidateQueries({ queryKey: qk.sessionAttachments(id) }),
+      ),
     // Dispatch returns synchronously (no daemon ACK / command_id), so unlike
     // spawn there's nothing to await on the ws — the worker pod registers the
     // pre-minted session_id later. We optimistically insert a placeholder card

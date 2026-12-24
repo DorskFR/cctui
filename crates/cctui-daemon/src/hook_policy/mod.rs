@@ -5,9 +5,11 @@ pub mod claude_code;
 pub mod codex;
 pub mod no_direct_harness;
 pub mod run_checks;
+mod shell;
 pub mod shim;
 
 use cctui_proto::hook_policy::{HookEvent, HookPolicy, HookRule};
+use serde_json::{Value, json};
 
 const DAEMON_TOKEN: &str = "cctui-daemon ";
 pub const UNRESOLVED_DAEMON: &str =
@@ -23,8 +25,32 @@ pub fn daemon_exe() -> Option<String> {
     crate::selfupdate::install_path().map(|p| p.to_string_lossy().into_owned())
 }
 
-fn shell_quote(s: &str) -> String {
+pub(crate) fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Claude's event names, which Codex took over.
+const fn event_key(event: HookEvent) -> &'static str {
+    match event {
+        HookEvent::SessionStart => "SessionStart",
+        HookEvent::UserPromptSubmit => "UserPromptSubmit",
+        HookEvent::PreToolUse => "PreToolUse",
+        HookEvent::PostToolUse => "PostToolUse",
+        HookEvent::Stop => "Stop",
+    }
+}
+
+/// `rule` as one group of a `hooks` block, running `command`.
+fn group(rule: &HookRule, command: &str, matcher: &str) -> Value {
+    let mut hook = json!({ "type": "command", "command": command });
+    if let Some(timeout) = rule.timeout_secs {
+        hook["timeout"] = json!(timeout);
+    }
+    let mut group = json!({ "hooks": [hook] });
+    if rule.event.takes_tool() {
+        group["matcher"] = json!(matcher);
+    }
+    group
 }
 
 /// Point every rule that calls `cctui-daemon` at `exe`, so a daemon that is
@@ -60,18 +86,11 @@ pub fn materialize(policy: &HookPolicy, exe: Option<&str>) -> HookPolicy {
     HookPolicy { rules }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{adapter} has no hook seam: the session runs unguarded by hooks")]
 pub struct Unsupported {
     pub adapter: String,
 }
-
-impl std::fmt::Display for Unsupported {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} has no hook seam: the session runs unguarded by hooks", self.adapter)
-    }
-}
-
-impl std::error::Error for Unsupported {}
 
 pub trait HookPolicySink {
     type Launch;

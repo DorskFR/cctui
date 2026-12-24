@@ -1373,12 +1373,13 @@ pub fn token_from_cookies(headers: &http::HeaderMap) -> Option<String> {
 /// transports never diverge.
 #[must_use]
 pub fn bearer_or_cookie(headers: &http::HeaderMap) -> Option<String> {
-    headers
-        .get(http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(str::to_string)
-        .or_else(|| token_from_cookies(headers))
+    bearer(headers).map(str::to_string).or_else(|| token_from_cookies(headers))
+}
+
+/// The token of an `Authorization: Bearer` header.
+#[must_use]
+pub fn bearer(headers: &http::HeaderMap) -> Option<&str> {
+    headers.get(http::header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ")
 }
 
 /// Whether the request reached us over TLS, so the `Secure` cookie attribute is safe to set.

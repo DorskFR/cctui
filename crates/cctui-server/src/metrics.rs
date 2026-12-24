@@ -237,183 +237,102 @@ const fn seconds_since_epoch(at: DateTime<Utc>) -> i64 {
 pub fn render(snap: &Snapshot) -> String {
     let mut out = String::new();
 
-    let _ = writeln!(out, "# HELP cctui_build_info Running server version.");
-    let _ = writeln!(out, "# TYPE cctui_build_info gauge");
+    family(&mut out, "cctui_build_info", "gauge", "Running server version.");
     let _ = writeln!(out, "cctui_build_info{{version=\"{}\"}} 1", escape(snap.version));
 
-    let _ = writeln!(
-        out,
-        "# HELP cctui_account_usage_known Whether a usage reading is available for this credential."
+    account_family(
+        snap,
+        &mut out,
+        "cctui_account_usage_known",
+        "gauge",
+        "Whether a usage reading is available for this credential.",
+        |p| Some(i32::from(p.windows.is_some())),
     );
-    let _ = writeln!(out, "# TYPE cctui_account_usage_known gauge");
-    for p in &snap.providers {
-        let _ = writeln!(
-            out,
-            "cctui_account_usage_known{{{}}} {}",
-            account_labels(&p.row),
-            i32::from(p.windows.is_some())
-        );
-    }
-
-    let _ = writeln!(
-        out,
-        "# HELP cctui_account_usage_age_seconds Age of the cached usage reading for this credential."
+    account_family(
+        snap,
+        &mut out,
+        "cctui_account_usage_age_seconds",
+        "gauge",
+        "Age of the cached usage reading for this credential.",
+        |p| p.age_secs,
     );
-    let _ = writeln!(out, "# TYPE cctui_account_usage_age_seconds gauge");
-    for p in &snap.providers {
-        if let Some(age) = p.age_secs {
-            let _ = writeln!(
-                out,
-                "cctui_account_usage_age_seconds{{{}}} {age}",
-                account_labels(&p.row)
-            );
-        }
-    }
 
-    let _ = writeln!(
-        out,
-        "# HELP cctui_account_window_utilization_percent Utilization of one usage window."
+    window_gauge(
+        snap,
+        &mut out,
+        "cctui_account_window_utilization_percent",
+        "Utilization of one usage window.",
+        |_, w, _| (!is_usd_key(&w.key)).then_some(w.utilization),
     );
-    let _ = writeln!(out, "# TYPE cctui_account_window_utilization_percent gauge");
-    for_each_window(snap, &mut out, |out, p, w, _| {
-        if !is_usd_key(&w.key) {
-            let _ = writeln!(
-                out,
-                "cctui_account_window_utilization_percent{{{}}} {}",
-                window_labels(&p.row, w),
-                w.utilization
-            );
-        }
-    });
-
-    let _ =
-        writeln!(out, "# HELP cctui_account_window_spend_usd Dollars spent in one usage window.");
-    let _ = writeln!(out, "# TYPE cctui_account_window_spend_usd gauge");
-    for_each_window(snap, &mut out, |out, p, w, _| {
-        if let Some(usd) = w.amount_usd {
-            let _ = writeln!(
-                out,
-                "cctui_account_window_spend_usd{{{}}} {usd}",
-                window_labels(&p.row, w)
-            );
-        }
-    });
-
-    let _ = writeln!(
-        out,
-        "# HELP cctui_account_window_seconds_to_reset Seconds until this window resets."
+    window_gauge(
+        snap,
+        &mut out,
+        "cctui_account_window_spend_usd",
+        "Dollars spent in one usage window.",
+        |_, w, _| w.amount_usd,
     );
-    let _ = writeln!(out, "# TYPE cctui_account_window_seconds_to_reset gauge");
-    for_each_window(snap, &mut out, |out, p, w, _| {
-        if let Some(at) = w.resets_at {
-            let secs = (at - Utc::now()).num_seconds().max(0);
-            let _ = writeln!(
-                out,
-                "cctui_account_window_seconds_to_reset{{{}}} {secs}",
-                window_labels(&p.row, w)
-            );
-        }
-    });
-
-    let _ = writeln!(
-        out,
-        "# HELP cctui_account_window_pace_ratio Burn rate as a multiple of an even spend of this window."
+    window_gauge(
+        snap,
+        &mut out,
+        "cctui_account_window_seconds_to_reset",
+        "Seconds until this window resets.",
+        |_, w, _| w.resets_at.map(|at| (at - Utc::now()).num_seconds().max(0)),
     );
-    let _ = writeln!(out, "# TYPE cctui_account_window_pace_ratio gauge");
-    for_each_window(snap, &mut out, |out, p, w, pace| {
-        if let Some(pace) = pace {
-            let _ = writeln!(
-                out,
-                "cctui_account_window_pace_ratio{{{}}} {}",
-                window_labels(&p.row, w),
-                pace.ratio
-            );
-        }
-    });
-
-    let _ = writeln!(
-        out,
-        "# HELP cctui_account_window_projected_wall_timestamp_seconds When this window hits 100% at the current rate."
+    window_gauge(
+        snap,
+        &mut out,
+        "cctui_account_window_pace_ratio",
+        "Burn rate as a multiple of an even spend of this window.",
+        |_, _, pace| pace.map(|pace| pace.ratio),
     );
-    let _ = writeln!(out, "# TYPE cctui_account_window_projected_wall_timestamp_seconds gauge");
-    for_each_window(snap, &mut out, |out, p, w, pace| {
-        if let Some(at) = pace.and_then(|p| p.projected_wall_at) {
-            let _ = writeln!(
-                out,
-                "cctui_account_window_projected_wall_timestamp_seconds{{{}}} {}",
-                window_labels(&p.row, w),
-                seconds_since_epoch(at)
-            );
-        }
-    });
-
-    let _ = writeln!(
-        out,
-        "# HELP cctui_account_window_cap_percent Configured soft-limit cap on this window."
+    window_gauge(
+        snap,
+        &mut out,
+        "cctui_account_window_projected_wall_timestamp_seconds",
+        "When this window hits 100% at the current rate.",
+        |_, _, pace| pace.and_then(|p| p.projected_wall_at).map(seconds_since_epoch),
     );
-    let _ = writeln!(out, "# TYPE cctui_account_window_cap_percent gauge");
-    for_each_window(snap, &mut out, |out, p, w, _| {
-        if let Some(cap) = p.caps.limits.get(&w.key).and_then(|l| l.cap_pct) {
-            let _ = writeln!(
-                out,
-                "cctui_account_window_cap_percent{{{}}} {cap}",
-                window_labels(&p.row, w)
-            );
-        }
-    });
-
-    let _ = writeln!(
-        out,
-        "# HELP cctui_account_window_cap_usd Configured soft-limit dollar cap on this window."
+    window_gauge(
+        snap,
+        &mut out,
+        "cctui_account_window_cap_percent",
+        "Configured soft-limit cap on this window.",
+        |p, w, _| p.caps.limits.get(&w.key).and_then(|l| l.cap_pct),
     );
-    let _ = writeln!(out, "# TYPE cctui_account_window_cap_usd gauge");
-    for_each_window(snap, &mut out, |out, p, w, _| {
-        if let Some(cap) = p.caps.limits.get(&w.key).and_then(|l| l.cap_usd) {
-            let _ =
-                writeln!(out, "cctui_account_window_cap_usd{{{}}} {cap}", window_labels(&p.row, w));
-        }
-    });
-
-    let _ = writeln!(
-        out,
-        "# HELP cctui_account_tokens_total Tokens attributed to this credential across all its sessions."
+    window_gauge(
+        snap,
+        &mut out,
+        "cctui_account_window_cap_usd",
+        "Configured soft-limit dollar cap on this window.",
+        |p, w, _| p.caps.limits.get(&w.key).and_then(|l| l.cap_usd),
     );
-    let _ = writeln!(out, "# TYPE cctui_account_tokens_total counter");
-    for p in &snap.providers {
-        let _ = writeln!(
-            out,
-            "cctui_account_tokens_total{{{}}} {}",
-            account_labels(&p.row),
-            p.row.total_tokens()
-        );
-    }
 
-    let _ = writeln!(
-        out,
-        "# HELP cctui_account_cost_usd_estimate Blended-rate cost estimate of this credential's recorded usage."
+    account_family(
+        snap,
+        &mut out,
+        "cctui_account_tokens_total",
+        "counter",
+        "Tokens attributed to this credential across all its sessions.",
+        |p| Some(p.row.total_tokens()),
     );
-    let _ = writeln!(out, "# TYPE cctui_account_cost_usd_estimate gauge");
-    for p in &snap.providers {
-        let _ = writeln!(
-            out,
-            "cctui_account_cost_usd_estimate{{{}}} {}",
-            account_labels(&p.row),
-            p.row.est_cost_usd()
-        );
-    }
+    account_family(
+        snap,
+        &mut out,
+        "cctui_account_cost_usd_estimate",
+        "gauge",
+        "Blended-rate cost estimate of this credential's recorded usage.",
+        |p| Some(p.row.est_cost_usd()),
+    );
 
-    let _ = writeln!(out, "# HELP cctui_sessions Sessions by persisted status.");
-    let _ = writeln!(out, "# TYPE cctui_sessions gauge");
+    family(&mut out, "cctui_sessions", "gauge", "Sessions by persisted status.");
     for (status, count) in &snap.sessions_by_status {
         let _ = writeln!(out, "cctui_sessions{{status=\"{}\"}} {count}", escape(status));
     }
 
-    let _ = writeln!(out, "# HELP cctui_sessions_live Sessions currently in the live registry.");
-    let _ = writeln!(out, "# TYPE cctui_sessions_live gauge");
+    family(&mut out, "cctui_sessions_live", "gauge", "Sessions currently in the live registry.");
     let _ = writeln!(out, "cctui_sessions_live {}", snap.sessions_live);
 
-    let _ = writeln!(out, "# HELP cctui_machines_live Machines whose daemon was seen recently.");
-    let _ = writeln!(out, "# TYPE cctui_machines_live gauge");
+    family(&mut out, "cctui_machines_live", "gauge", "Machines whose daemon was seen recently.");
     let _ = writeln!(out, "cctui_machines_live {}", snap.machines_live);
 
     render_background(snap, &mut out);
@@ -421,61 +340,84 @@ pub fn render(snap: &Snapshot) -> String {
     out
 }
 
+/// The `# HELP`/`# TYPE` header of one metric family.
+fn family(out: &mut String, name: &str, kind: &str, help: &str) {
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} {kind}");
+}
+
+/// A family with one sample per credential; `None` leaves the credential out.
+fn account_family<V: std::fmt::Display>(
+    snap: &Snapshot,
+    out: &mut String,
+    name: &str,
+    kind: &str,
+    help: &str,
+    value: impl Fn(&ProviderSnapshot) -> Option<V>,
+) {
+    family(out, name, kind, help);
+    for p in &snap.providers {
+        if let Some(value) = value(p) {
+            let _ = writeln!(out, "{name}{{{}}} {value}", account_labels(&p.row));
+        }
+    }
+}
+
+/// A gauge with one sample per cached window of every credential; `None`
+/// leaves the window out.
+fn window_gauge<V: std::fmt::Display>(
+    snap: &Snapshot,
+    out: &mut String,
+    name: &str,
+    help: &str,
+    value: impl Fn(&ProviderSnapshot, &UsageWindow, Option<cctui_proto::api::pace::Pace>) -> Option<V>,
+) {
+    family(out, name, "gauge", help);
+    for p in &snap.providers {
+        for (i, w) in p.windows.iter().flatten().enumerate() {
+            if let Some(value) = value(p, w, p.paces.get(i).copied().flatten()) {
+                let _ = writeln!(out, "{name}{{{}}} {value}", window_labels(&p.row, w));
+            }
+        }
+    }
+}
+
 fn render_blob_sweep(snap: &Snapshot, out: &mut String) {
-    let _ = writeln!(
-        out,
-        "# HELP cctui_blob_sweep_failed_collections_total Unreferenced blobs a sweep failed to collect."
-    );
-    let _ = writeln!(out, "# TYPE cctui_blob_sweep_failed_collections_total counter");
-    let _ = writeln!(
-        out,
-        "cctui_blob_sweep_failed_collections_total {}",
-        snap.blob_sweep.failed_collections_total
-    );
+    let name = "cctui_blob_sweep_failed_collections_total";
+    family(out, name, "counter", "Unreferenced blobs a sweep failed to collect.");
+    let _ = writeln!(out, "{name} {}", snap.blob_sweep.failed_collections_total);
     let Some(age) = snap.blob_sweep.oldest_uncollected_age_secs else { return };
-    let _ = writeln!(
+    family(
         out,
-        "# HELP cctui_blob_sweep_oldest_uncollected_age_seconds Age of the oldest unreferenced blob past the grace that sweeps passed without collecting."
+        "cctui_blob_sweep_oldest_uncollected_age_seconds",
+        "gauge",
+        "Age of the oldest unreferenced blob past the grace that sweeps passed without collecting.",
     );
-    let _ = writeln!(out, "# TYPE cctui_blob_sweep_oldest_uncollected_age_seconds gauge");
     let _ = writeln!(out, "cctui_blob_sweep_oldest_uncollected_age_seconds {age}");
 }
 
 fn render_background(snap: &Snapshot, out: &mut String) {
-    let _ = writeln!(
+    family(
         out,
-        "# HELP cctui_background_panics_total Panics caught in a background task or sweep pass."
+        "cctui_background_panics_total",
+        "counter",
+        "Panics caught in a background task or sweep pass.",
     );
-    let _ = writeln!(out, "# TYPE cctui_background_panics_total counter");
     for (task, stats) in &snap.background {
         let _ = writeln!(out, "cctui_background_panics_total{{task=\"{task}\"}} {}", stats.panics);
     }
-    let _ = writeln!(
+    family(
         out,
-        "# HELP cctui_background_last_completed_timestamp_seconds When a periodic sweep last finished a pass."
+        "cctui_background_last_completed_timestamp_seconds",
+        "gauge",
+        "When a periodic sweep last finished a pass.",
     );
-    let _ = writeln!(out, "# TYPE cctui_background_last_completed_timestamp_seconds gauge");
     for (task, stats) in &snap.background {
         if let Some(at) = stats.last_completed {
             let _ = writeln!(
                 out,
                 "cctui_background_last_completed_timestamp_seconds{{task=\"{task}\"}} {at}"
             );
-        }
-    }
-}
-
-/// Walk every cached window of every credential, letting `emit` decide what to
-/// write. Keeps the label set and the skip rules in one place per family.
-fn for_each_window(
-    snap: &Snapshot,
-    out: &mut String,
-    emit: impl Fn(&mut String, &ProviderSnapshot, &UsageWindow, Option<cctui_proto::api::pace::Pace>),
-) {
-    for p in &snap.providers {
-        let Some(windows) = p.windows.as_ref() else { continue };
-        for (i, w) in windows.iter().enumerate() {
-            emit(out, p, w, p.paces.get(i).copied().flatten());
         }
     }
 }

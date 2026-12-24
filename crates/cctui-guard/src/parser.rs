@@ -38,6 +38,10 @@ impl std::fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
+fn parse_error(step: u32, message: impl Into<String>) -> ParseError {
+    ParseError { step, message: message.into() }
+}
+
 /// A single parsed workflow step.
 ///
 /// Mirrors the dict produced by `parse_steps` in the Python daemon: every field
@@ -165,12 +169,12 @@ fn fence_marker(stripped: &str) -> Option<Fence> {
 fn parse_judge_question(item: &str, step: u32) -> Result<JudgeQuestion, ParseError> {
     let item = item.trim();
     if item.is_empty() {
-        return Err(ParseError { step, message: "[llmjudge] question line is empty".to_string() });
+        return Err(parse_error(step, "[llmjudge] question line is empty"));
     }
     let (question, violation) =
         item.split_once("::").map_or((item, ""), |(q, v)| (q.trim_end(), v.trim_start()));
     if question.is_empty() {
-        return Err(ParseError { step, message: "[llmjudge] question text is empty".to_string() });
+        return Err(parse_error(step, "[llmjudge] question text is empty"));
     }
     Ok(JudgeQuestion { question: question.to_string(), violation: violation.to_string() })
 }
@@ -263,15 +267,16 @@ fn guard_item_fields(
 ) -> Result<(), ParseError> {
     let inner = raw.trim().trim_start_matches('{').trim_end_matches('}');
     for pair in split_top_level(inner, ',') {
-        let (key, value) = pair.split_once(':').ok_or_else(|| ParseError {
-            step,
-            message: format!("guard block: transition field `{pair}` is not `key: value`"),
+        let (key, value) = pair.split_once(':').ok_or_else(|| {
+            parse_error(step, format!("guard block: transition field `{pair}` is not `key: value`"))
         })?;
         match key.trim() {
             "to" => {
-                *to = Some(value.trim().parse().map_err(|_| ParseError {
-                    step,
-                    message: format!("guard block: `to` is not a step number: {}", value.trim()),
+                *to = Some(value.trim().parse().map_err(|_| {
+                    parse_error(
+                        step,
+                        format!("guard block: `to` is not a step number: {}", value.trim()),
+                    )
                 })?);
             }
             "gate" => {
@@ -279,10 +284,10 @@ fn guard_item_fields(
                 *gate = if g.trim().is_empty() { None } else { Some(g) };
             }
             other => {
-                return Err(ParseError {
+                return Err(parse_error(
                     step,
-                    message: format!("guard block: unknown transition field `{other}`"),
-                });
+                    format!("guard block: unknown transition field `{other}`"),
+                ));
             }
         }
     }
@@ -292,19 +297,15 @@ fn guard_item_fields(
 /// Parse a flow-style `transitions:` value: `[{to: 3, gate: "make test"}, {to: 5}]`.
 fn parse_flow_transitions(raw: &str, step: u32) -> Result<Vec<GuardTransition>, ParseError> {
     let s = raw.trim();
-    let inner =
-        s.strip_prefix('[').and_then(|r| r.strip_suffix(']')).ok_or_else(|| ParseError {
-            step,
-            message: "guard block: flow `transitions` must be a `[ ... ]` list".to_string(),
-        })?;
+    let inner = s.strip_prefix('[').and_then(|r| r.strip_suffix(']')).ok_or_else(|| {
+        parse_error(step, "guard block: flow `transitions` must be a `[ ... ]` list")
+    })?;
     let mut out = Vec::new();
     for group in split_top_level(inner, ',') {
         let (mut to, mut gate) = (None, None);
         guard_item_fields(&group, &mut to, &mut gate, step)?;
-        let to = to.ok_or_else(|| ParseError {
-            step,
-            message: "guard block: a transition item is missing `to`".to_string(),
-        })?;
+        let to =
+            to.ok_or_else(|| parse_error(step, "guard block: a transition item is missing `to`"))?;
         out.push(GuardTransition { to, gate });
     }
     Ok(out)
@@ -335,9 +336,8 @@ pub fn parse_guard_block(content: &str, step: u32) -> Result<GuardBlock, ParseEr
                  building: &mut bool|
      -> Result<(), ParseError> {
         if *building {
-            let n = to.ok_or_else(|| ParseError {
-                step,
-                message: "guard block: a transition item is missing `to`".to_string(),
+            let n = to.ok_or_else(|| {
+                parse_error(step, "guard block: a transition item is missing `to`")
             })?;
             block.transitions.push(GuardTransition { to: n, gate: gate.take() });
             *to = None;
@@ -357,16 +357,17 @@ pub fn parse_guard_block(content: &str, step: u32) -> Result<GuardBlock, ParseEr
         if indent == 0 {
             flush(&mut block, &mut cur_to, &mut cur_gate, &mut building)?;
             in_block_list = false;
-            let (key, value) = stripped.split_once(':').ok_or_else(|| ParseError {
-                step,
-                message: format!("guard block: `{stripped}` is not `key: value`"),
+            let (key, value) = stripped.split_once(':').ok_or_else(|| {
+                parse_error(step, format!("guard block: `{stripped}` is not `key: value`"))
             })?;
             let value = value.trim();
             match key.trim() {
                 "max-visits" | "max_visits" => {
-                    block.max_visits = Some(value.parse().map_err(|_| ParseError {
-                        step,
-                        message: format!("guard block: max-visits is not a number: {value}"),
+                    block.max_visits = Some(value.parse().map_err(|_| {
+                        parse_error(
+                            step,
+                            format!("guard block: max-visits is not a number: {value}"),
+                        )
                     })?);
                 }
                 "exit" => {
@@ -379,19 +380,15 @@ pub fn parse_guard_block(content: &str, step: u32) -> Result<GuardBlock, ParseEr
                     } else if value.starts_with('[') {
                         block.transitions = parse_flow_transitions(value, step)?;
                     } else {
-                        return Err(ParseError {
+                        return Err(parse_error(
                             step,
-                            message: "guard block: `transitions` must be a `[...]` flow list or a \
-                                      block list of `- to:` items"
-                                .to_string(),
-                        });
+                            "guard block: `transitions` must be a `[...]` flow list or a \
+                                      block list of `- to:` items",
+                        ));
                     }
                 }
                 other => {
-                    return Err(ParseError {
-                        step,
-                        message: format!("guard block: unknown key `{other}`"),
-                    });
+                    return Err(parse_error(step, format!("guard block: unknown key `{other}`")));
                 }
             }
         } else if in_block_list {
@@ -402,16 +399,16 @@ pub fn parse_guard_block(content: &str, step: u32) -> Result<GuardBlock, ParseEr
             } else if building {
                 guard_item_fields(stripped, &mut cur_to, &mut cur_gate, step)?;
             } else {
-                return Err(ParseError {
+                return Err(parse_error(
                     step,
-                    message: format!("guard block: stray line in `transitions`: {stripped}"),
-                });
+                    format!("guard block: stray line in `transitions`: {stripped}"),
+                ));
             }
         } else {
-            return Err(ParseError {
+            return Err(parse_error(
                 step,
-                message: format!("guard block: unexpected indented line: {stripped}"),
-            });
+                format!("guard block: unexpected indented line: {stripped}"),
+            ));
         }
     }
     flush(&mut block, &mut cur_to, &mut cur_gate, &mut building)?;
@@ -617,18 +614,14 @@ impl ParseState {
 
     fn open_judge(&mut self, cur: u32, value: &str) -> Result<(), ParseError> {
         if !self.judged.insert(cur) {
-            return Err(ParseError {
-                step: cur,
-                message: "duplicate [llmjudge] block".to_string(),
-            });
+            return Err(parse_error(cur, "duplicate [llmjudge] block"));
         }
         if !value.is_empty() {
-            return Err(ParseError {
-                step: cur,
-                message: "[llmjudge] takes no inline value — list one `- <question>` (optionally \
-                          `- <question> :: <violation example>`) per line below it"
-                    .to_string(),
-            });
+            return Err(parse_error(
+                cur,
+                "[llmjudge] takes no inline value — list one `- <question>` (optionally \
+                          `- <question> :: <violation example>`) per line below it",
+            ));
         }
         self.judge_open = true;
         Ok(())
@@ -638,13 +631,13 @@ impl ParseState {
         let question = parse_judge_question(item, cur)?;
         if let Some(step) = self.steps.get_mut(&cur) {
             if step.llmjudge.len() >= MAX_JUDGE_QUESTIONS {
-                return Err(ParseError {
-                    step: cur,
-                    message: format!(
+                return Err(parse_error(
+                    cur,
+                    format!(
                         "[llmjudge] has more than {MAX_JUDGE_QUESTIONS} questions — decompose \
                          into fewer, more atomic conditions"
                     ),
-                });
+                ));
             }
             step.llmjudge.push(question);
         }
@@ -654,12 +647,10 @@ impl ParseState {
     /// A bare `[llmjudge]` block with no `- <question>` line is malformed.
     fn close_judge(&self, cur: u32) -> Result<(), ParseError> {
         if self.steps.get(&cur).is_some_and(|s| s.llmjudge.is_empty()) {
-            return Err(ParseError {
-                step: cur,
-                message:
-                    "[llmjudge] must be immediately followed by at least one `- <question>` line"
-                        .to_string(),
-            });
+            return Err(parse_error(
+                cur,
+                "[llmjudge] must be immediately followed by at least one `- <question>` line",
+            ));
         }
         Ok(())
     }

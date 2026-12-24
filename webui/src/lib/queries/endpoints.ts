@@ -154,7 +154,6 @@ import type {
   ResourceShareInfo,
   SessionAttachment,
   SessionBinding,
-  ShareInfo,
   UpdateAccount,
   UpdateProvider,
 } from "./types";
@@ -853,11 +852,6 @@ export const endpoints = {
   accountLimitReset: (id: string, creditId?: string | null) =>
     api.post<LimitResetResponse>(`/accounts/${id}/limit-reset`, { credit_id: creditId ?? null }),
   /** Who an account is shared with. Owner-scoped server-side. */
-  accountShares: (id: string) => api.get<ShareInfo[]>(`/accounts/${id}/shares`),
-  grantShare: (id: string, body: GrantShare) =>
-    api.post<ShareInfo>(`/accounts/${id}/shares`, body),
-  revokeShare: (id: string, userId: string) =>
-    api.del<void>(`/accounts/${id}/shares/${userId}`),
   /** Generic resource sharing. `resourceType` is the DB kind
    *  (`account` | `machine` | `dispatcher` | `context_pack`); owner-scoped. */
   resourceShares: (resourceType: string, id: string) =>

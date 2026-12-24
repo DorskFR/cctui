@@ -216,8 +216,7 @@ pub fn reduce(app: &mut App, action: CmdAction) -> Vec<Effect> {
 fn move_menu(app: &mut App, delta: i32) {
     let len = super::transcript_filter::CATEGORIES.len();
     let at = app.filter_menu.unwrap_or(0);
-    let next = if delta < 0 { at.checked_sub(1).unwrap_or(len - 1) } else { (at + 1) % len };
-    app.filter_menu = Some(next);
+    app.filter_menu = Some(cctui_clientcore::mention::move_selection(at, delta, len));
 }
 
 /// A filter change moves which rows exist, so the render cache and the hit list

@@ -7,6 +7,7 @@ import type { MintServiceTokenRequest } from "@bindings/MintServiceTokenRequest"
 import type { CreatePoolRequest } from "@bindings/CreatePoolRequest";
 import type { UpdatePoolRequest } from "@bindings/UpdatePoolRequest";
 import { api } from "../api";
+import { andThen } from "./andThen";
 import { endpoints } from "./endpoints";
 import { qk } from "./keys";
 import type {
@@ -73,17 +74,12 @@ export function useRedirectChips(enabled: () => boolean = () => true) {
 /** Set/clear launch-time redirect rules; both invalidate the rules query. */
 export function useRedirectActions() {
   const qc = useQueryClient();
-  const invalidate = () => qc.invalidateQueries({ queryKey: qk.redirects });
+  const invalidate = () => void qc.invalidateQueries({ queryKey: qk.redirects });
   return {
-    put: async (accountId: string, body: PutRedirectRequest) => {
-      const r = await endpoints.putRedirect(accountId, body);
-      invalidate();
-      return r;
-    },
-    remove: async (id: string) => {
-      await endpoints.deleteRedirect(id);
-      invalidate();
-    },
+    put: (accountId: string, body: PutRedirectRequest) =>
+      andThen(endpoints.putRedirect(accountId, body), invalidate),
+    remove: (id: string) =>
+      andThen(endpoints.deleteRedirect(id), invalidate),
   };
 }
 
@@ -149,10 +145,7 @@ export const useAccountPoolsUsage = (enabled: () => boolean = () => true) =>
     queryKey: qk.accountPoolsUsage,
     queryFn: endpoints.accountPoolsUsage,
     enabled: enabled() && hasFeature("account_sharing"),
-    staleTime: 180_000,
-    refetchInterval: 180_000,
-    refetchOnWindowFocus: false,
-    retry: false,
+    ...usagePoll,
   }));
 
 /** Create / edit / delete pools; every call invalidates the pools query and
@@ -172,20 +165,12 @@ export function useAccountPoolActions() {
       }
       if (changes.length) invalidate();
     },
-    create: async (body: CreatePoolRequest) => {
-      const r = await endpoints.createAccountPool(body);
-      invalidate();
-      return r;
-    },
-    update: async (id: string, body: UpdatePoolRequest) => {
-      const r = await endpoints.updateAccountPool(id, body);
-      invalidate();
-      return r;
-    },
-    remove: async (id: string) => {
-      await endpoints.deleteAccountPool(id);
-      invalidate();
-    },
+    create: (body: CreatePoolRequest) =>
+      andThen(endpoints.createAccountPool(body), invalidate),
+    update: (id: string, body: UpdatePoolRequest) =>
+      andThen(endpoints.updateAccountPool(id, body), invalidate),
+    remove: (id: string) =>
+      andThen(endpoints.deleteAccountPool(id), invalidate),
   };
 }
 
@@ -206,6 +191,13 @@ export const useSessionRebinds = (
  *  `account_usage` push. Matches the server-side cache TTL, because Anthropic's
  *  usage endpoint rate-limits per access token — do not shorten it. */
 export const USAGE_POLL_MS = 180_000;
+
+const usagePoll = {
+  staleTime: USAGE_POLL_MS,
+  refetchInterval: USAGE_POLL_MS,
+  refetchOnWindowFocus: false,
+  retry: false,
+};
 
 /** Provider status refresh. The server polls upstream every 60s; asking more
  *  often than that only re-reads the same cache entry. */
@@ -228,10 +220,7 @@ export const useAccountUsage = (
     queryKey: usageKeys.one(accountId()),
     queryFn: () => endpoints.accountUsage(accountId()),
     enabled: enabled(),
-    staleTime: USAGE_POLL_MS,
-    refetchInterval: USAGE_POLL_MS,
-    refetchOnWindowFocus: false,
-    retry: false,
+    ...usagePoll,
   }));
 
 /** Every owned provider's usage windows in one request, for the header
@@ -242,10 +231,7 @@ export const useAllAccountsUsage = (enabled: () => boolean = () => true) =>
     queryKey: usageKeys.all(),
     queryFn: () => api.get<AccountUsageEntry[]>("/accounts/usage"),
     enabled: enabled(),
-    staleTime: USAGE_POLL_MS,
-    refetchInterval: USAGE_POLL_MS,
-    refetchOnWindowFocus: false,
-    retry: false,
+    ...usagePoll,
   }));
 
 /** What each upstream provider family reports on its status page. Server-side
@@ -275,10 +261,7 @@ export const useUsageHistory = (
         from: from(),
       }),
     enabled: !!accountId(),
-    staleTime: USAGE_POLL_MS,
-    refetchInterval: USAGE_POLL_MS,
-    refetchOnWindowFocus: false,
-    retry: false,
+    ...usagePoll,
   }));
 
 /** Closed quota windows of every owned credential since `from` (ISO). */
@@ -286,10 +269,7 @@ export const useUsageCloses = (from: () => string) =>
   createQuery(() => ({
     queryKey: qk.usageCloses(from()),
     queryFn: () => api.get<UsageWindowCloses>("/accounts/usage/closes", { from: from() }),
-    staleTime: USAGE_POLL_MS,
-    refetchInterval: USAGE_POLL_MS,
-    refetchOnWindowFocus: false,
-    retry: false,
+    ...usagePoll,
   }));
 
 /** One row per reset of every owned credential since `from` (ISO), newest first. */
@@ -297,10 +277,7 @@ export const useUsageLedger = (from: () => string) =>
   createQuery(() => ({
     queryKey: qk.usageLedger(from()),
     queryFn: () => api.get<AccountUsageLedger>("/accounts/usage/ledger", { from: from() }),
-    staleTime: USAGE_POLL_MS,
-    refetchInterval: USAGE_POLL_MS,
-    refetchOnWindowFocus: false,
-    retry: false,
+    ...usagePoll,
   }));
 
 /** Claim a usage-limit reset on a provider credential and refresh its usage
@@ -316,19 +293,6 @@ export function useLimitReset() {
     return r;
   };
 }
-
-/** Who an account is shared with. Owner-scoped: the server 404s the
- *  list for a non-owner, so callers gate `enabled` to the account owner/admin. */
-export const useAccountShares = (
-  accountId: () => string,
-  enabled: () => boolean = () => true,
-) =>
-  createQuery(() => ({
-    queryKey: qk.accountShares(accountId()),
-    queryFn: () => endpoints.accountShares(accountId()),
-    enabled: enabled() && hasFeature("account_sharing"),
-    retry: false,
-  }));
 
 /** Who a resource is shared with, for any shareable kind. Owner-scoped
  *  server-side (404s for a non-owner), so callers gate `enabled` accordingly. */
@@ -348,16 +312,13 @@ export const useResourceShares = (
  *  that resource's shares query. */
 export function useResourceShareActions() {
   const qc = useQueryClient();
+  const refresh = (resourceType: string, id: string) =>
+    void qc.invalidateQueries({ queryKey: qk.resourceShares(resourceType, id) });
   return {
-    grant: async (resourceType: string, id: string, body: GrantShare) => {
-      const r = await endpoints.grantResourceShare(resourceType, id, body);
-      qc.invalidateQueries({ queryKey: qk.resourceShares(resourceType, id) });
-      return r;
-    },
-    revoke: async (resourceType: string, id: string, userId: string) => {
-      await endpoints.revokeResourceShare(resourceType, id, userId);
-      qc.invalidateQueries({ queryKey: qk.resourceShares(resourceType, id) });
-    },
+    grant: (resourceType: string, id: string, body: GrantShare) =>
+      andThen(endpoints.grantResourceShare(resourceType, id, body), () => refresh(resourceType, id)),
+    revoke: (resourceType: string, id: string, userId: string) =>
+      andThen(endpoints.revokeResourceShare(resourceType, id, userId), () => refresh(resourceType, id)),
   };
 }
 
@@ -365,23 +326,17 @@ export function useResourceShareActions() {
  *  list after a mutation. */
 export function useAccountActions() {
   const qc = useQueryClient();
-  const inval = () => qc.invalidateQueries({ queryKey: qk.accounts });
+  const inval = () => void qc.invalidateQueries({ queryKey: qk.accounts });
   return {
-    create: async (body: CreateAccount) => {
-      const r = await endpoints.createAccount(body);
-      inval();
-      return r;
-    },
+    create: (body: CreateAccount) =>
+      andThen(endpoints.createAccount(body), inval),
     // "Sign in with Claude": start returns the authorize URL the
     // page opens in a new tab; finish exchanges the pasted code for tokens
     // and creates the account (no inval needed on start, only on finish).
     oauthStart: (provider: string, userId?: string, accountId?: string) =>
       endpoints.oauthStart(provider, userId, accountId),
-    oauthFinish: async (body: OAuthFinish) => {
-      const r = await endpoints.oauthFinish(body);
-      inval();
-      return r;
-    },
+    oauthFinish: (body: OAuthFinish) =>
+      andThen(endpoints.oauthFinish(body), inval),
     update: async (id: string, body: UpdateAccount) => {
       const r = await endpoints.updateAccount(id, body);
       inval();
@@ -391,38 +346,15 @@ export function useAccountActions() {
       }
       return r;
     },
-    updateProvider: async (accountId: string, providerId: string, body: UpdateProvider) => {
-      const r = await endpoints.updateProvider(accountId, providerId, body);
-      inval();
-      return r;
-    },
-    addProvider: async (accountId: string, body: CreateProvider) => {
-      const r = await endpoints.addProvider(accountId, body);
-      inval();
-      return r;
-    },
-    removeProvider: async (accountId: string, providerId: string) => {
-      await endpoints.deleteProvider(accountId, providerId);
-      inval();
-    },
-    moveProvider: async (accountId: string, providerId: string, targetAccountId: string) => {
-      const r = await endpoints.moveProvider(accountId, providerId, targetAccountId);
-      inval();
-      return r;
-    },
-    remove: async (id: string) => {
-      await endpoints.deleteAccount(id);
-      inval();
-    },
-    // Sharing: grant/revoke invalidate that account's shares query.
-    grantShare: async (id: string, body: GrantShare) => {
-      const r = await endpoints.grantShare(id, body);
-      qc.invalidateQueries({ queryKey: qk.accountShares(id) });
-      return r;
-    },
-    revokeShare: async (id: string, userId: string) => {
-      await endpoints.revokeShare(id, userId);
-      qc.invalidateQueries({ queryKey: qk.accountShares(id) });
-    },
+    updateProvider: (accountId: string, providerId: string, body: UpdateProvider) =>
+      andThen(endpoints.updateProvider(accountId, providerId, body), inval),
+    addProvider: (accountId: string, body: CreateProvider) =>
+      andThen(endpoints.addProvider(accountId, body), inval),
+    removeProvider: (accountId: string, providerId: string) =>
+      andThen(endpoints.deleteProvider(accountId, providerId), inval),
+    moveProvider: (accountId: string, providerId: string, targetAccountId: string) =>
+      andThen(endpoints.moveProvider(accountId, providerId, targetAccountId), inval),
+    remove: (id: string) =>
+      andThen(endpoints.deleteAccount(id), inval),
   };
 }

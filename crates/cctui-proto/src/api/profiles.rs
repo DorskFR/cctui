@@ -55,7 +55,6 @@ pub struct SessionProfile {
     /// Laid over the account's auto mode rules in each Claude Code session
     /// spawned from this profile.
     #[cfg_attr(feature = "sqlx", sqlx(skip))]
-    #[serde(default)]
     pub auto_mode: Option<AutoModeRules>,
     pub sort_order: i32,
     #[cfg_attr(test, ts(type = "string"))]
@@ -72,36 +71,28 @@ pub struct SessionProfile {
 #[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 pub struct ProfileSpec {
     pub harness: String,
-    #[serde(default)]
     #[cfg_attr(test, ts(type = "string | null", optional))]
     pub account_id: Option<Uuid>,
-    #[serde(default)]
     #[cfg_attr(test, ts(type = "string | null", optional))]
     pub pool_id: Option<Uuid>,
     #[serde(default)]
     #[cfg_attr(test, ts(type = "boolean", optional))]
     pub no_account: bool,
-    #[serde(default)]
     #[cfg_attr(test, ts(type = "string | null", optional))]
     pub model_alias: Option<String>,
-    #[serde(default)]
     #[cfg_attr(test, ts(type = "string | null", optional))]
     pub effort: Option<String>,
-    #[serde(default)]
     #[cfg_attr(test, ts(type = "string | null", optional))]
     pub permission_mode: Option<String>,
-    #[serde(default)]
     #[cfg_attr(test, ts(type = "string | null", optional))]
     pub service_tier: Option<String>,
     #[serde(default)]
     #[cfg_attr(test, ts(type = "string[]", optional))]
     pub context_items: Vec<Uuid>,
-    #[serde(default)]
     #[cfg_attr(test, ts(optional = nullable))]
     pub auto_followup: Option<super::auto_followup::AutoFollowupOverride>,
     /// Absent leaves the stored rules, so a client that does not know them
     /// cannot drop them; empty ones clear them.
-    #[serde(default)]
     #[cfg_attr(test, ts(optional = nullable))]
     pub auto_mode: Option<AutoModeRules>,
 }
@@ -119,10 +110,8 @@ pub struct CreateProfileRequest {
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 pub struct UpdateProfileRequest {
-    #[serde(default)]
     #[cfg_attr(test, ts(optional))]
     pub name: Option<String>,
-    #[serde(default)]
     #[cfg_attr(test, ts(optional))]
     pub spec: Option<ProfileSpec>,
 }

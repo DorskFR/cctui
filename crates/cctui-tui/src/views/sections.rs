@@ -3,31 +3,24 @@
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::Paragraph;
 
 use crate::app::App;
 use crate::app::list_view::SECTIONS;
 use crate::theme;
+use crate::widgets::overlay::{centred, frame_in};
 
 const WIDTH: u16 = 24;
 
 /// Centred, and clipped rather than drawn outside a short frame.
 fn area(frame_area: Rect, rows: u16) -> Rect {
-    let height = (rows + 2).min(frame_area.height);
-    let width = WIDTH.min(frame_area.width);
-    Rect {
-        x: frame_area.x + (frame_area.width.saturating_sub(width)) / 2,
-        y: frame_area.y + (frame_area.height.saturating_sub(height)) / 2,
-        width,
-        height,
-    }
+    centred(frame_area, WIDTH, rows)
 }
 
 pub fn draw(frame: &mut Frame, app: &App) {
     let Some(focused) = app.sections_menu else { return };
     let rows = u16::try_from(SECTIONS.len() + 1).unwrap_or(u16::MAX);
     let area = area(frame.area(), rows);
-    frame.render_widget(Clear, area);
 
     let mut lines: Vec<Line> = Vec::with_capacity(SECTIONS.len() + 1);
     for (index, section) in SECTIONS.iter().enumerate() {
@@ -46,11 +39,8 @@ pub fn draw(frame: &mut Frame, app: &App) {
     }
     lines.push(Line::from(Span::styled("   space toggle  esc", theme::dim())));
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(theme::border_focused())
-        .title(" Sections ");
-    frame.render_widget(Paragraph::new(lines).block(block), area);
+    let inner = frame_in(frame, area, " Sections ");
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 #[cfg(test)]

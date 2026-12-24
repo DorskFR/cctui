@@ -3,8 +3,7 @@
 	import type { AccountProvider, OAuthAccount } from '#lib/queries/index.ts';
 	import { useAccountActions, useAllAccountsUsage, useResourceShares } from '#lib/queries/index.ts';
 	import { hasFeature } from '#lib/features.svelte.ts';
-	import { errMessage } from '#lib/api.ts';
-	import { toasts } from '#lib/toast.svelte.ts';
+	import { Busy } from '#lib/busy.svelte.ts';
 	import AccountAvatar from '#lib/components/molecules/AccountAvatar.svelte';
 	import ResourceShares from '#lib/components/molecules/ResourceShares.svelte';
 	import ProviderColumn from '#lib/components/organisms/accounts/ProviderColumn.svelte';
@@ -86,16 +85,11 @@
 
 	const actions = useAccountActions();
 	const pooling = $derived(hasFeature('account_sharing'));
-	let poolBusy = $state(false);
+	const poolBusy = new Busy();
 	async function togglePoolEligible() {
-		poolBusy = true;
-		try {
+		await poolBusy.run(async () => {
 			await actions.update(a.id, { pool_eligible: !a.pool_eligible });
-		} catch (e) {
-			toasts.error(errMessage(e));
-		} finally {
-			poolBusy = false;
-		}
+		});
 	}
 
 	const meta = $derived(
@@ -154,7 +148,7 @@
 					{
 						label: a.pool_eligible ? m.acct_footer_pool_exclude() : m.acct_footer_pool_include(),
 						icon: 'life-buoy' as const,
-						disabled: poolBusy,
+						disabled: poolBusy.on,
 						onselect: () => void togglePoolEligible()
 					}
 				]
@@ -392,9 +386,6 @@
 		height: var(--sp-2);
 		border-radius: var(--r-pill);
 		background: var(--danger);
-	}
-	.spacer {
-		flex: 1;
 	}
 	.redirect-form {
 		display: flex;

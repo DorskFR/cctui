@@ -206,7 +206,7 @@ pub fn write_result(
     Ok(())
 }
 
-fn write_verdict(path: &str, verdict: &Value) -> anyhow::Result<()> {
+pub(crate) fn write_verdict(path: &str, verdict: &Value) -> anyhow::Result<()> {
     let body = serde_json::to_string(verdict).unwrap_or_else(|_| "{}".to_owned());
     std::fs::write(path, body).with_context(|| format!("writing result file {path}"))
 }

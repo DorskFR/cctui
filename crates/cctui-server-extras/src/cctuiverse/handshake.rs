@@ -48,7 +48,7 @@ pub struct JoinResponse {
 }
 
 pub(super) fn not_found() -> AppError {
-    AppError::new(StatusCode::NOT_FOUND, "not found")
+    AppError::not_found("not found")
 }
 
 fn sealed(seed: &Seed) -> String {
@@ -131,11 +131,11 @@ pub async fn join(
     session_id: &str,
     label: &str,
 ) -> Result<Link, AppError> {
-    let inv = invite::parse(raw_invite)
-        .map_err(|_| AppError::new(StatusCode::BAD_REQUEST, "not a cctuiverse invite"))?;
-    client::check_url(state, &inv.base_url).await.map_err(|e| {
-        AppError::new(StatusCode::BAD_REQUEST, format!("the inviting server is not allowed: {e}"))
-    })?;
+    let inv =
+        invite::parse(raw_invite).map_err(|_| AppError::bad_request("not a cctuiverse invite"))?;
+    client::check_url(state, &inv.base_url)
+        .await
+        .map_err(|e| AppError::bad_request(format!("the inviting server is not allowed: {e}")))?;
     let seed = Seed::generate();
     let public_key = seed.public_key();
     let expires = chrono::Utc::now() + DEFAULT_EXPIRY;
@@ -188,16 +188,16 @@ pub async fn join(
                 a
             } else {
                 withdraw(state, &seed, id).await;
-                return Err(AppError::new(StatusCode::NOT_FOUND, REFUSED));
+                return Err(AppError::not_found(REFUSED));
             }
         }
         Ok((StatusCode::NOT_FOUND | StatusCode::TOO_MANY_REQUESTS, _)) => {
             discard(state, id).await;
-            return Err(AppError::new(StatusCode::NOT_FOUND, REFUSED));
+            return Err(AppError::not_found(REFUSED));
         }
         Ok(_) => {
             withdraw(state, &seed, id).await;
-            return Err(AppError::new(StatusCode::NOT_FOUND, REFUSED));
+            return Err(AppError::not_found(REFUSED));
         }
     };
     let (peer_key, peer_label, kind, room_name) = answer;
@@ -215,7 +215,7 @@ pub async fn join(
     .await?;
     let Some(row) = row else {
         withdraw(state, &seed, id).await;
-        return Err(AppError::new(StatusCode::CONFLICT, "the join was cancelled"));
+        return Err(AppError::conflict("the join was cancelled"));
     };
     let link = Link::from(row);
     activated(state, &link);

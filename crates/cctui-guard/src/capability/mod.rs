@@ -41,7 +41,6 @@ pub struct ExecSpec {
 struct CapabilityDef {
     #[serde(default)]
     extend: bool,
-    #[serde(default)]
     description: Option<String>,
     #[serde(default)]
     requires: Vec<String>,

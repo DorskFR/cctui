@@ -1,9 +1,11 @@
 use super::credentials::{Account, current_access_token, reload_account};
 use super::{Family, FireworksSettings};
+use cctui_proto::api::soft_limit;
 pub use cctui_server_kernel::accounts_types::{
     AccountUsageCache, CachedUsage, USAGE_CACHE_TTL, UsageContext, anthropic_reset_status_url,
     anthropic_usage_url, openai_reset_credits_url, openai_usage_url, usage_cache_stale,
 };
+use cctui_server_kernel::cost::TokenUsage;
 
 use axum::http::StatusCode;
 use chrono::Utc;
@@ -824,8 +826,7 @@ pub async fn account_catalog(
 pub type TallyRow = (Option<String>, i64, i64, i64, Option<chrono::DateTime<Utc>>);
 
 /// One model's tallied usage in a window, with the oldest contributing row.
-pub type ModelTally =
-    (Option<String>, cctui_server_kernel::cost::TokenUsage, Option<chrono::DateTime<Utc>>);
+pub type ModelTally = (Option<String>, TokenUsage, Option<chrono::DateTime<Utc>>);
 
 /// Per-model token tallies for one account, restricted by an SQL predicate on
 /// `stu` bound to `$2`.
@@ -858,11 +859,7 @@ pub async fn model_tallies(
         });
     rows.into_iter()
         .map(|(model, input, cached, output, oldest)| {
-            (
-                model,
-                cctui_server_kernel::cost::TokenUsage { input, cached_input: cached, output },
-                oldest,
-            )
+            (model, TokenUsage { input, cached_input: cached, output }, oldest)
         })
         .collect()
 }
@@ -910,10 +907,10 @@ pub async fn max_session_spend_usd(
     let mut per_session: std::collections::HashMap<String, Vec<(Option<String>, _)>> =
         std::collections::HashMap::new();
     for (session_id, model, input, cached, output) in rows {
-        per_session.entry(session_id).or_default().push((
-            model,
-            cctui_server_kernel::cost::TokenUsage { input, cached_input: cached, output },
-        ));
+        per_session
+            .entry(session_id)
+            .or_default()
+            .push((model, TokenUsage { input, cached_input: cached, output }));
     }
     per_session
         .into_values()
@@ -1065,8 +1062,8 @@ pub async fn fireworks_usd_windows(
     let mut local = std::collections::BTreeMap::new();
     let mut out = serde_json::Map::new();
     for (key, interval, secs) in [
-        (cctui_proto::api::soft_limit::KEY_USD_5H, "5 hours", 5 * 3600_i64),
-        (cctui_proto::api::soft_limit::KEY_USD_7D, "7 days", 7 * 86400),
+        (soft_limit::KEY_USD_5H, "5 hours", 5 * 3600_i64),
+        (soft_limit::KEY_USD_7D, "7 days", 7 * 86400),
     ] {
         let rows = model_tallies(
             state.pool(),
@@ -1083,17 +1080,11 @@ pub async fn fireworks_usd_windows(
         local.insert(key, priced(catalog.as_ref(), &rows));
         out.insert(key.to_owned(), serde_json::json!({ "resets_at": resets_at }));
     }
-    let recent = local.get(cctui_proto::api::soft_limit::KEY_USD_5H).copied().unwrap_or_default();
-    let week = local.get(cctui_proto::api::soft_limit::KEY_USD_7D).copied().unwrap_or_default();
+    let recent = local.get(soft_limit::KEY_USD_5H).copied().unwrap_or_default();
+    let week = local.get(soft_limit::KEY_USD_7D).copied().unwrap_or_default();
     for (key, amount) in [
-        (
-            cctui_proto::api::soft_limit::KEY_USD_5H,
-            crate::fireworks_billing::reconcile_5h(recent, week, upstream_7d),
-        ),
-        (
-            cctui_proto::api::soft_limit::KEY_USD_7D,
-            crate::fireworks_billing::reconcile_7d(week, upstream_7d),
-        ),
+        (soft_limit::KEY_USD_5H, crate::fireworks_billing::reconcile_5h(recent, week, upstream_7d)),
+        (soft_limit::KEY_USD_7D, crate::fireworks_billing::reconcile_7d(week, upstream_7d)),
     ] {
         if let Some(w) = out.get_mut(key).and_then(serde_json::Value::as_object_mut) {
             w.insert("amount_usd".into(), serde_json::json!(amount));
@@ -1106,7 +1097,7 @@ pub async fn fireworks_usd_windows(
         .await
         .unwrap_or(0.0);
     out.insert(
-        cctui_proto::api::soft_limit::KEY_SESSION_USD.to_owned(),
+        soft_limit::KEY_SESSION_USD.to_owned(),
         serde_json::json!({ "amount_usd": top, "resets_at": serde_json::Value::Null }),
     );
     Ok(Some(serde_json::Value::Object(out)))

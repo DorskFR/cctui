@@ -18,7 +18,6 @@ pub struct Entry {
     pub parent: String,
     /// Unix seconds.
     pub started_at: i64,
-    #[serde(default)]
     pub finished: Option<Finished>,
 }
 
@@ -75,20 +74,12 @@ fn ledger() -> MutexGuard<'static, Ledger> {
 }
 
 fn load_from(path: &Path) -> HashMap<String, Entry> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+    crate::jsonfile::load(path)
 }
 
 fn persist_to(path: &Path, entries: &HashMap<String, Entry>) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
     let json = serde_json::to_string(entries).map_err(std::io::Error::other)?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json)?;
-    std::fs::rename(tmp, path)
+    crate::jsonfile::replace(path, &json)
 }
 
 fn prune(entries: &mut HashMap<String, Entry>, now: i64) {

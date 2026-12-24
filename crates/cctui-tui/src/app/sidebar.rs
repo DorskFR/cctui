@@ -24,7 +24,7 @@ pub struct Sidebar {
 pub enum SidebarAction {
     Toggle,
     Close,
-    Move(isize),
+    Move(i32),
     OpenChild,
     OpenParent,
     OpenNext,
@@ -65,21 +65,14 @@ fn close(app: &mut App) -> Vec<Effect> {
     if was_open { vec![Effect::SaveUiState(app.ui.clone())] } else { Vec::new() }
 }
 
-fn move_cursor(app: &mut App, delta: isize) {
+fn move_cursor(app: &mut App, delta: i32) {
     let len = children_of(app).len();
     if len == 0 {
         app.sidebar.cursor = 0;
         return;
     }
-    let last = len - 1;
-    let cursor = app.sidebar.cursor.min(last);
-    app.sidebar.cursor = if delta < 0 {
-        cursor.checked_sub(1).unwrap_or(last)
-    } else if cursor >= last {
-        0
-    } else {
-        cursor + 1
-    };
+    let cursor = app.sidebar.cursor.min(len - 1);
+    app.sidebar.cursor = cctui_clientcore::mention::move_selection(cursor, delta, len);
 }
 
 fn open_child(app: &mut App) -> Vec<Effect> {

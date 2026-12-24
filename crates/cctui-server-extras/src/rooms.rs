@@ -58,11 +58,8 @@ pub fn parse_member_limit(saved: &serde_json::Value) -> Option<u32> {
 }
 
 pub async fn member_limit(pool: &sqlx::PgPool) -> Result<usize, sqlx::Error> {
-    let saved: Option<serde_json::Value> =
-        sqlx::query_scalar("SELECT value FROM instance_settings WHERE key = $1")
-            .bind(MEMBER_LIMIT_KEY)
-            .fetch_optional(pool)
-            .await?;
+    let saved =
+        cctui_server_kernel::store::settings::instance_setting(pool, MEMBER_LIMIT_KEY).await?;
     let limit = saved.as_ref().and_then(parse_member_limit).unwrap_or(DEFAULT_MEMBER_LIMIT);
     Ok(usize::try_from(limit).unwrap_or(usize::MAX))
 }
@@ -667,7 +664,7 @@ pub async fn fanout_remote_post(
             .fetch_optional(state.pool())
             .await?;
     let Some((name, archived_at)) = row else {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "not found"));
+        return Err(AppError::not_found("not found"));
     };
     let room = Room {
         id: room_id,
@@ -681,7 +678,7 @@ pub async fn fanout_remote_post(
         .await?
         .into_iter()
         .find(|l| l.id == from_link)
-        .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "not found"))?;
+        .ok_or_else(|| AppError::not_found("not found"))?;
     let host = link.peer_label.as_deref().unwrap_or("remote peer");
     let sender = sender_label.strip_suffix(" (remote)").unwrap_or(sender_label);
     let message = record(state, room_id, None, sender_label, body).await?;
@@ -762,7 +759,7 @@ pub async fn set_room(
         .await?
         .into_iter()
         .find(|m| m.session_id == session_id)
-        .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "session not found"))?;
+        .ok_or_else(|| AppError::not_found("session not found"))?;
     for id in left.into_iter().chain([room.id]) {
         announce_members(state, id, owner);
     }

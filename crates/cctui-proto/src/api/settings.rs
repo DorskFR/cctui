@@ -57,11 +57,8 @@ pub enum SettingSource {
 #[cfg_attr(test, derive(TS), ts(export))]
 #[allow(clippy::struct_field_names)]
 pub struct SpawnDefaults {
-    #[serde(default)]
     pub max_children: Option<u32>,
-    #[serde(default)]
     pub max_depth: Option<u32>,
-    #[serde(default)]
     pub max_tree_budget_usd: Option<f64>,
 }
 
@@ -219,15 +216,12 @@ pub struct SpeechSettingsRequest {
     pub config: SpeechConfig,
     /// The `revision` the form was loaded from. The save is refused with `409`
     /// once another write has landed since; `null` overwrites unconditionally.
-    #[serde(default)]
     #[cfg_attr(test, ts(optional))]
     pub revision: Option<String>,
     /// A new key to store; `null` keeps the current one.
-    #[serde(default)]
     #[cfg_attr(test, ts(optional))]
     pub api_key: Option<String>,
     /// Drops the stored key.
-    #[serde(default)]
     #[cfg_attr(test, ts(optional))]
     pub clear_key: Option<bool>,
 }
@@ -268,10 +262,8 @@ pub struct VoiceConfigInfo {
 pub struct VoiceSpeakRequest {
     pub text: String,
     /// Read a summary of long text instead of all of it.
-    #[serde(default)]
     #[cfg_attr(test, ts(optional))]
     pub summarize: Option<bool>,
-    #[serde(default)]
     #[cfg_attr(test, ts(optional))]
     pub voice: Option<String>,
 }

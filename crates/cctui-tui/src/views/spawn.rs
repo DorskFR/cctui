@@ -4,25 +4,19 @@
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::Paragraph;
 
 use crate::app::App;
 use crate::app::spawn::SpawnForm;
 use crate::theme;
+use crate::widgets::overlay::{centred, frame_in};
 
 /// Widest the dialog grows. The 80-column budget is the row budget, and the
 /// dialog is centred inside it with a border on each side.
 const MAX_WIDTH: u16 = 72;
 
 fn area(frame_area: Rect, rows: u16) -> Rect {
-    let height = (rows + 2).min(frame_area.height);
-    let width = MAX_WIDTH.min(frame_area.width);
-    Rect {
-        x: frame_area.x + (frame_area.width.saturating_sub(width)) / 2,
-        y: frame_area.y + (frame_area.height.saturating_sub(height)) / 2,
-        width,
-        height,
-    }
+    centred(frame_area, MAX_WIDTH, rows)
 }
 
 pub fn draw(frame: &mut Frame, app: &App) {
@@ -31,14 +25,8 @@ pub fn draw(frame: &mut Frame, app: &App) {
     let inner_width = MAX_WIDTH.min(outer.width).saturating_sub(2);
     let body = body_lines(form, inner_width);
     let rows = u16::try_from(body.len()).unwrap_or(u16::MAX);
-    let area = area(outer, rows);
-    frame.render_widget(Clear, area);
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(theme::border_focused())
-        .title(" New session ");
-    frame.render_widget(Paragraph::new(body).block(block), area);
+    let inner = frame_in(frame, area(outer, rows), " New session ");
+    frame.render_widget(Paragraph::new(body), inner);
 }
 
 /// Clips to the dialog's inner width: a narrow terminal must not push a row

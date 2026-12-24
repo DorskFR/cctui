@@ -5,6 +5,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use axum::http::StatusCode;
+use cctui_server_kernel::outbound;
 use uuid::Uuid;
 
 use super::sig::{self, Seed};
@@ -53,9 +54,7 @@ pub async fn check_url(state: &impl ExtrasContext, raw: &str) -> Result<reqwest:
     let allow_private = state.config().cctuiverse.allow_private;
     let url = shape_ok(raw, allow_private)?;
     if !allow_private {
-        cctui_server_kernel::outbound::validate_outbound_url(raw, &[])
-            .await
-            .map_err(|e| e.to_string())?;
+        outbound::validate_outbound_url(raw, &[]).await.map_err(|e| e.to_string())?;
     }
     Ok(url)
 }
@@ -73,11 +72,7 @@ fn http(allow_private: bool) -> &'static reqwest::Client {
                 .expect("build cctuiverse client")
         })
     } else {
-        GUARDED.get_or_init(|| {
-            cctui_server_kernel::outbound::guarded_direct_client(
-                cctui_server_kernel::outbound::no_allowlist,
-            )
-        })
+        GUARDED.get_or_init(|| outbound::guarded_direct_client(outbound::no_allowlist))
     }
 }
 
@@ -101,7 +96,7 @@ pub async fn post_signed(
     let allow_private = state.config().cctuiverse.allow_private;
     let url = shape_ok(&raw, allow_private).map_err(ClientError::Url)?;
     if !allow_private {
-        match cctui_server_kernel::outbound::validate_outbound_url(&raw, &[]).await {
+        match outbound::validate_outbound_url(&raw, &[]).await {
             Ok(()) => {}
             Err(e @ cctui_server_kernel::outbound::OutboundUrlError::Unresolvable) => {
                 return Err(ClientError::Network(e.to_string()));

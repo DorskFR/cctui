@@ -1,13 +1,10 @@
-use std::process::Stdio;
-
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::Command;
 
 use super::config::AppServerConfig;
-use super::requests::{initialize_req, initialized_notification};
-use super::rpc::{RPC_TIMEOUT, RUN_BASE, response_outcome, write_json};
+use super::requests::{initialize_req, initialized_notification, rpc_req};
+use super::rpc::{RPC_TIMEOUT, RUN_BASE, response_outcome};
+use crate::adapters::codex::thread_list::OneShot;
 
 /// A native codex thread lifecycle operation. Each maps to a single
 /// JSON-RPC method taking `{ threadId }`. Archive/unarchive are wired to the
@@ -29,12 +26,7 @@ impl LifecycleOp {
 }
 
 pub(super) fn thread_lifecycle_req(id: i64, op: LifecycleOp, thread_id: &str) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "method": op.method(),
-        "params": {"threadId": thread_id},
-    })
+    rpc_req(id, op.method(), json!({"threadId": thread_id}))
 }
 
 /// Whether a `thread/{archive,unarchive}` JSON-RPC error can be treated
@@ -60,13 +52,18 @@ pub fn is_idempotent_lifecycle_error(op: LifecycleOp, err: &str) -> bool {
     missing || already
 }
 
-/// Run a native codex thread lifecycle op via a short-lived stdio
-/// `codex app-server`, mirroring the one-shot pattern the
-/// [`crate::adapters::codex::thread_list`] inventory poll uses. Spawns the app-server, sends
-/// `initialize` → `initialized` → the lifecycle RPC, correlates the response by
-/// id, and reaps the process. Idempotent: an "already in target state" /
-/// "thread missing" error resolves as success ([`is_idempotent_lifecycle_error`])
-/// so CCTUI and native lifecycle state can't wedge each other. No gateway env is
+/// Whether `msg` is an idempotent no-op rather than a failure, logged as such.
+fn settled(op: LifecycleOp, thread_id: &str, msg: &str) -> bool {
+    let settled = is_idempotent_lifecycle_error(op, msg);
+    if settled {
+        tracing::info!(%thread_id, op = op.method(), "codex lifecycle op idempotent no-op: {msg}");
+    }
+    settled
+}
+
+/// Run a native codex thread lifecycle op over the shared connection, or a
+/// [`OneShot`] child. An "already in target state" / "thread missing" error
+/// resolves as success ([`is_idempotent_lifecycle_error`]). No gateway env is
 /// needed — no turn is started.
 pub async fn run_thread_lifecycle(
     app: &AppServerConfig,
@@ -79,77 +76,29 @@ pub async fn run_thread_lifecycle(
     {
         match handle.request(op.method(), json!({"threadId": thread_id})).await {
             Ok(_) => return Ok(()),
+            Err(err) if settled(op, thread_id, &err.to_string()) => return Ok(()),
             Err(err) => {
-                let msg = err.to_string();
-                if is_idempotent_lifecycle_error(op, &msg) {
-                    tracing::info!(
-                        %thread_id,
-                        op = op.method(),
-                        "codex lifecycle op idempotent no-op: {msg}"
-                    );
-                    return Ok(());
-                }
                 tracing::debug!(%err, op = op.method(), "codex: shared lifecycle op failed, using stdio");
             }
         }
     }
-    let mut cmd = Command::new(&app.bin);
-    cmd.arg("app-server")
-        // This process runs no turn; the mode rides along only so codex boots
-        // identically to a session app-server. Never `approval_policy` here:
-        // `"untrusted"` as config aborts startup.
-        .arg("-c")
-        .arg(format!("sandbox_mode=\"{}\"", app.sandbox_mode))
-        .env("PATH", crate::childenv::child_path())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    crate::childenv::ScrubChildEnv::scrub_child_env(&mut cmd);
-    let mut child = cmd.spawn()?;
-    let mut stdin = child.stdin.take().context("codex app-server stdin unavailable")?;
-    let stdout = child.stdout.take().context("codex app-server stdout unavailable")?;
-
-    let req_id = RUN_BASE;
-    let outcome = tokio::time::timeout(RPC_TIMEOUT, async {
-        let mut lines = BufReader::new(stdout).lines();
-        write_json(&mut stdin, &initialize_req()).await?;
-        write_json(&mut stdin, &initialized_notification()).await?;
-        write_json(&mut stdin, &thread_lifecycle_req(req_id, op, thread_id)).await?;
-        while let Some(line) = lines.next_line().await? {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Ok(v) = serde_json::from_str::<Value>(trimmed) else { continue };
-            if v.get("id").and_then(Value::as_i64) == Some(req_id) {
-                return anyhow::Ok(response_outcome(&v));
-            }
-        }
-        anyhow::bail!("codex {} response not received before EOF", op.method())
+    let mut child = OneShot::spawn(app)?;
+    let reply = tokio::time::timeout(RPC_TIMEOUT, async {
+        child.send(&initialize_req()).await?;
+        child.send(&initialized_notification()).await?;
+        child.send(&thread_lifecycle_req(RUN_BASE, op, thread_id)).await?;
+        child
+            .response(RUN_BASE)
+            .await?
+            .with_context(|| format!("codex {} response not received before EOF", op.method()))
     })
     .await;
+    child.close().await;
 
-    // Close stdin and reap regardless of how the read went.
-    drop(stdin);
-    let _ = child.start_kill();
-    let _ = child.wait().await;
-
-    match outcome {
-        Err(_) => anyhow::bail!("codex {} timed out", op.method()),
-        Ok(Err(e)) => Err(e),
-        Ok(Ok(Ok(_))) => Ok(()),
-        Ok(Ok(Err(msg))) => {
-            if is_idempotent_lifecycle_error(op, &msg) {
-                tracing::info!(
-                    %thread_id,
-                    op = op.method(),
-                    "codex lifecycle op idempotent no-op: {msg}"
-                );
-                Ok(())
-            } else {
-                Err(anyhow::anyhow!(msg))
-            }
-        }
+    let Ok(reply) = reply else { anyhow::bail!("codex {} timed out", op.method()) };
+    match response_outcome(&reply?) {
+        Err(msg) if !settled(op, thread_id, &msg) => Err(anyhow::anyhow!(msg)),
+        _ => Ok(()),
     }
 }
 

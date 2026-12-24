@@ -146,14 +146,10 @@ impl SpawnTemplate {
 #[serde(deny_unknown_fields)]
 pub struct RepeatDraftRequest {
     /// The draft's session name when absent.
-    #[serde(default)]
     pub name: Option<String>,
     pub cron: String,
-    #[serde(default)]
     pub timezone: Option<String>,
-    #[serde(default)]
     pub overlap: Option<Overlap>,
-    #[serde(default)]
     pub enabled: Option<bool>,
 }
 
@@ -176,55 +172,35 @@ pub struct RepeatDraftRequest {
 pub struct LaunchPresetRequest {
     pub name: String,
     pub prompt: String,
-    #[serde(default)]
     pub machine_id: Option<Uuid>,
-    #[serde(default)]
     pub working_dir: Option<String>,
-    #[serde(default)]
     pub adapter_id: Option<String>,
-    #[serde(default)]
     pub model: Option<String>,
-    #[serde(default)]
     pub permission_mode: Option<PermissionMode>,
-    #[serde(default)]
     pub account_id: Option<Uuid>,
-    #[serde(default)]
     pub pool_id: Option<Uuid>,
     #[serde(default)]
     pub no_account: bool,
-    #[serde(default)]
     pub dispatcher_id: Option<Uuid>,
-    #[serde(default)]
     pub profile: Option<String>,
     #[serde(default)]
     pub external_sources: bool,
-    #[serde(default)]
     pub fresh_secs: Option<i32>,
-    #[serde(default)]
     pub on_stale: Option<OnStale>,
-    #[serde(default)]
     pub max_batch: Option<i32>,
-    #[serde(default)]
     pub cron: Option<String>,
     /// IANA name the cron is read in; UTC when absent.
-    #[serde(default)]
     pub timezone: Option<String>,
     /// `false` pauses the preset's cron and its webhooks; absent means enabled.
-    #[serde(default)]
     pub enabled: Option<bool>,
-    #[serde(default)]
     pub overlap: Option<Overlap>,
-    #[serde(default)]
     pub then_preset_id: Option<Uuid>,
     /// Container targets only: the completion webhook of every dispatch.
-    #[serde(default)]
     pub notify_url: Option<String>,
-    #[serde(default)]
     pub env_keys: Option<Vec<String>>,
     #[serde(default)]
     #[cfg_attr(test, ts(type = "{ [key in string]: string } | null"))]
     pub env: Option<EnvValues>,
-    #[serde(default)]
     pub template: Option<SpawnTemplate>,
 }
 
