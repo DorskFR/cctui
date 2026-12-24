@@ -18,17 +18,17 @@ use tracing::Instrument as _;
 
 use super::composer;
 
+/// PTY read-buffer size. Heap-allocated at every call site: these buffers live
+/// across awaits, and an inline array makes the reply future large enough to
+/// trip `clippy::large_futures` several frames up.
+const READ_BUF: usize = 8192;
+
 /// Control-socket ops that the claude daemon gates behind the control key.
 /// Read ops (`ping`/`list`/`has`/`kill`) are ungated; only the
 /// mutating `dispatch`/`reply`/`attach` ops are rejected with `EAUTH` when no
 /// `auth` is presented. The daemon's request schema is a strict discriminated
 /// union, so `auth` must ONLY ride on these ops — adding it to `ping`/`list`
 /// would be rejected as a malformed request.
-/// PTY read-buffer size. Heap-allocated at every call site: these buffers live
-/// across awaits, and an inline array makes the reply future large enough to
-/// trip `clippy::large_futures` several frames up.
-const READ_BUF: usize = 8192;
-
 const AUTH_GATED_OPS: &[&str] = &["dispatch", "reply", "attach"];
 
 /// Path to the claude daemon's control key, mirroring the CLI's own resolution
@@ -198,13 +198,9 @@ pub enum SubmitConfirm {
     Composer,
 }
 
-/// True once the transcript gained a complete `"type":"user"` line past
+/// True once the transcript gained a complete line of one of `kinds` past
 /// `baseline`. Reads only the appended region; partial trailing lines (a
 /// write in flight) don't parse and simply don't match yet.
-fn transcript_gained_user_entry(path: &Path, baseline: u64) -> bool {
-    transcript_gained_entry(path, baseline, &["user"])
-}
-
 fn transcript_gained_entry(path: &Path, baseline: u64, kinds: &[&str]) -> bool {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(mut file) = std::fs::File::open(path) else { return false };
@@ -343,7 +339,7 @@ pub async fn attach_submit(socket: &Path, short: &str, confirm: &SubmitConfirm) 
             let submitted = match confirm {
                 SubmitConfirm::Repaint | SubmitConfirm::Composer => false,
                 SubmitConfirm::Transcript { path, baseline } => {
-                    transcript_gained_user_entry(path, *baseline)
+                    transcript_gained_entry(path, *baseline, &["user"])
                 }
             };
             if submitted {
@@ -672,6 +668,23 @@ async fn attach_send_keys(socket: &Path, short: &str, keys: &[u8]) -> Result<()>
     attach_send_chunks(socket, short, std::slice::from_ref(&keys.to_vec())).await
 }
 
+/// Send `request` and read the one-line ack, empty when the peer closed first.
+/// The returned reader holds whatever PTY bytes came right behind the ack.
+pub(super) async fn send_attach(
+    stream: UnixStream,
+    request: &Value,
+) -> Result<(BufReader<OwnedReadHalf>, OwnedWriteHalf, String)> {
+    let (read_half, mut write_half) = stream.into_split();
+    let mut line = serde_json::to_string(request)?;
+    line.push('\n');
+    write_half.write_all(line.as_bytes()).await?;
+    write_half.flush().await?;
+    let mut reader = BufReader::new(read_half);
+    let mut ack = String::new();
+    reader.read_line(&mut ack).await?;
+    Ok((reader, write_half, ack))
+}
+
 /// Open an `attach` connection and read the ack. Post-ack the read half
 /// streams raw PTY bytes and anything written is injected as keystrokes.
 async fn attach_handshake(
@@ -681,23 +694,15 @@ async fn attach_handshake(
     let stream = UnixStream::connect(socket)
         .await
         .with_context(|| format!("connecting to {}", socket.display()))?;
-    let (read_half, mut write_half) = stream.into_split();
-
     let mut attach_req =
         serde_json::json!({"proto":1,"op":"attach","short":short,"cols":120,"rows":40});
     inject_auth(&mut attach_req);
-    let mut line = serde_json::to_string(&attach_req)?;
-    line.push('\n');
-    write_half.write_all(line.as_bytes()).await?;
-    write_half.flush().await?;
-
-    let mut reader = BufReader::new(read_half);
-    let mut buf = String::new();
-    if reader.read_line(&mut buf).await? == 0 {
+    let (reader, write_half, ack) = send_attach(stream, &attach_req).await?;
+    if ack.is_empty() {
         bail!("daemon closed connection before attach ack");
     }
-    let ack: Value = serde_json::from_str(buf.trim())
-        .with_context(|| format!("decoding attach ack: {}", buf.trim()))?;
+    let ack: Value = serde_json::from_str(ack.trim())
+        .with_context(|| format!("decoding attach ack: {}", ack.trim()))?;
     if ack.get("ok") == Some(&Value::Bool(false)) {
         let code = ack.get("code").and_then(Value::as_str).unwrap_or("?");
         let err = ack.get("error").and_then(Value::as_str).unwrap_or("?");

@@ -5,6 +5,7 @@ use super::{
     Path, PendingPerm, SessionMeta, StateJson, StatusSnapshot, TranscriptLocation, dispatch_done,
     json, transcript,
 };
+use crate::adapters::StatusFields;
 
 /// What one `list` poll means against the last known roster, decided
 /// before any event is emitted.
@@ -347,20 +348,7 @@ impl Driver {
         self.clear_permission(short).await;
         self.drop_stale_ask(local_id).await;
         if state_on_disk {
-            self.emit(AdapterEvent::Status {
-                local_id: local_id.to_owned(),
-                tempo: Some("hibernated".to_owned()),
-                state: Some("stopped".to_owned()),
-                detail: None,
-                activity: None,
-                name: None,
-                intent: None,
-                model: None,
-                effort: None,
-                permission_mode: None,
-                children: Vec::new(),
-            })
-            .await;
+            self.emit(hibernated_status(local_id)).await;
         } else {
             tracing::info!(%short, %local_id, "ending a session listed dead with no job state on disk");
             self.boot_grace.forget(short);
@@ -464,9 +452,9 @@ impl Driver {
                 loc.path = path;
                 sess.clone_into(&mut loc.offset_key);
             }
-            self.emit(AdapterEvent::Message {
-                local_id: local_id.to_owned(),
-                payload: json!({
+            self.emit(crate::adapters::message(
+                local_id,
+                json!({
                     "role": "context_reset",
                     "text": "context reset (/clear · /compact)",
                     // The new session id keys this marker uniquely so a
@@ -475,8 +463,7 @@ impl Driver {
                     // same).
                     "session_id": sess,
                 }),
-                turn_id: None,
-            })
+            ))
             .await;
         }
     }
@@ -625,11 +612,10 @@ impl Driver {
                 for evt in events {
                     if let Some(text) = short.as_deref().and_then(|s| self.auto_fallback(s, &evt)) {
                         tracing::warn!(local_id = %loc.local_id, %text, "auto mode fallback");
-                        self.emit(AdapterEvent::Message {
-                            local_id: loc.local_id.clone(),
-                            payload: super::super::auto_mode::marker_payload(&text),
-                            turn_id: None,
-                        })
+                        self.emit(crate::adapters::message(
+                            &loc.local_id,
+                            super::super::auto_mode::marker_payload(&text),
+                        ))
                         .await;
                     }
                     self.emit_fresh(evt).await;
@@ -678,20 +664,7 @@ impl Driver {
                 self.deferred_peer.remove(&loc.local_id);
             }
             if !was_dead && hibernated {
-                self.emit(AdapterEvent::Status {
-                    local_id: loc.local_id.clone(),
-                    tempo: Some("hibernated".to_owned()),
-                    state: Some("stopped".to_owned()),
-                    detail: None,
-                    activity: None,
-                    name: None,
-                    intent: None,
-                    model: None,
-                    effort: None,
-                    permission_mode: None,
-                    children: Vec::new(),
-                })
-                .await;
+                self.emit(hibernated_status(&loc.local_id)).await;
             }
             self.hookless_turn_ends.remove(&loc.local_id);
             self.transcript_reads.remove(&loc.local_id);
@@ -839,13 +812,7 @@ impl Driver {
                 }
                 // A changed `needs` means the prior prompt was superseded —
                 // resolve it before emitting the new one so no stale card lingers.
-                if let Some(prev) = self.pending_perms.remove(short) {
-                    self.emit(AdapterEvent::PermissionResolved {
-                        local_id: prev.local_id,
-                        request_id: prev.request_id,
-                    })
-                    .await;
-                }
+                self.resolve_pending_perm(short).await;
                 self.perm_seq += 1;
                 let request_id = format!("{short}#perm{}", self.perm_seq);
                 self.pending_perms.insert(
@@ -871,15 +838,7 @@ impl Driver {
                 );
                 self.emit(evt).await;
             }
-            None => {
-                if let Some(prev) = self.pending_perms.remove(short) {
-                    self.emit(AdapterEvent::PermissionResolved {
-                        local_id: prev.local_id,
-                        request_id: prev.request_id,
-                    })
-                    .await;
-                }
-            }
+            None => self.resolve_pending_perm(short).await,
         }
     }
 
@@ -941,6 +900,10 @@ impl Driver {
     /// `PermissionResolved` so clients dismiss a prompt whose session is gone.
     pub(super) async fn clear_permission(&mut self, short: &str) {
         self.trust_baseline.remove(short);
+        self.resolve_pending_perm(short).await;
+    }
+
+    async fn resolve_pending_perm(&mut self, short: &str) {
         if let Some(prev) = self.pending_perms.remove(short) {
             self.emit(AdapterEvent::PermissionResolved {
                 local_id: prev.local_id,
@@ -949,6 +912,16 @@ impl Driver {
             .await;
         }
     }
+}
+
+/// The worker process is gone, its job state survives and a reply revives it.
+fn hibernated_status(local_id: &str) -> AdapterEvent {
+    StatusFields {
+        tempo: Some("hibernated".to_owned()),
+        state: Some("stopped".to_owned()),
+        ..StatusFields::default()
+    }
+    .event(local_id)
 }
 
 fn is_tool_permission(tempo: Option<&str>, needs: &str) -> bool {

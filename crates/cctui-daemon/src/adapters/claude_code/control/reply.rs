@@ -481,12 +481,7 @@ impl ReplyJob {
 /// Read a bounded tail, ignoring metadata but refusing to restart after a new
 /// user message, a tool call, or a successful assistant response.
 fn tail_has_gateway_auth_error(path: &std::path::Path) -> anyhow::Result<bool> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path)?;
-    let start = file.metadata()?.len().saturating_sub(256 * 1024);
-    file.seek(SeekFrom::Start(start))?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
+    let (bytes, _) = transcript::read_tail(path, 256 * 1024)?;
     Ok(gateway_auth_at_tail(&String::from_utf8_lossy(&bytes)))
 }
 
@@ -549,16 +544,9 @@ fn working_since(state: Option<&super::StateJson>, since_ms: i64) -> bool {
 }
 
 /// A refusal that leaves the worker as it is and lets the reply through.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("auth recovery refused: {0}")]
 struct RecoveryDeferred(&'static str);
-
-impl std::fmt::Display for RecoveryDeferred {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "auth recovery refused: {}", self.0)
-    }
-}
-
-impl std::error::Error for RecoveryDeferred {}
 
 /// The gateway token the worker was launched with, from its managed settings.
 fn held_gateway_token(short: &str) -> Option<String> {
@@ -643,16 +631,9 @@ pub(super) fn ask_keystrokes(
 
 /// A peer turn reached the reply path while an ask form was up: it was not
 /// delivered, and the form was left alone.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("an ask form is open; the peer turn waits for it")]
 pub(super) struct AskOpened;
-
-impl std::fmt::Display for AskOpened {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("an ask form is open; the peer turn waits for it")
-    }
-}
-
-impl std::error::Error for AskOpened {}
 
 #[cfg(test)]
 mod tests {

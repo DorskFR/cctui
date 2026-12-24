@@ -51,13 +51,6 @@ pub fn run(event: &str, sock: &Path, deny: bool) -> anyhow::Result<()> {
         return Ok(());
     };
 
-    // Bidirectional tool-permission hook. For the `perm` event the
-    // hook BLOCKS: it forwards the pending tool call to the daemon and waits on
-    // the same connection for the human's decision, then prints the resulting
-    // `PreToolUse` `permissionDecision` so Claude Code allows/denies the tool
-    // without an attach + keystroke. On any failure (daemon down, timeout,
-    // deferred) it prints nothing and exits 0, so the normal permission prompt
-    // renders and the keystroke fallback path can answer it.
     if event == "perm" {
         run_perm(sock, session_id, &payload);
         return Ok(());
@@ -146,29 +139,30 @@ pub fn run(event: &str, sock: &Path, deny: bool) -> anyhow::Result<()> {
         })
     };
 
-    if let Err(err) = send(sock, &line.to_string()) {
-        // The daemon may simply be down; that's not fatal for the user.
-        eprintln!("cctui-daemon ask-hook: could not reach daemon at {}: {err}", sock.display());
-    }
+    report(sock, "ask-hook", &line);
 
     // Whip mode: deny the tool so the form never renders. We forward the
     // question above purely for UI visibility, then return a `deny` decision
     // that Claude Code surfaces back to the model as the tool result.
     if deny && event != "post" && tool_name != "ExitPlanMode" {
-        let decision = json!({
-            "hookSpecificOutput": {
-                "hookEventName": "PreToolUse",
-                "permissionDecision": "deny",
-                "permissionDecisionReason":
-                    "Whip mode (🐎): AskUserQuestion is disabled. Do not ask the user to \
-                     choose, confirm, or review — decide using your best judgment and keep \
-                     working. Only stop when the task is genuinely complete or you hit a \
-                     concrete blocker you cannot resolve yourself.",
-            },
-        });
+        let decision = deny_decision(
+            "Whip mode (🐎): AskUserQuestion is disabled. Do not ask the user to choose, confirm, \
+             or review — decide using your best judgment and keep working. Only stop when the task \
+             is genuinely complete or you hit a concrete blocker you cannot resolve yourself.",
+        );
         println!("{decision}");
     }
     Ok(())
+}
+
+fn deny_decision(reason: &str) -> Value {
+    json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": reason,
+        },
+    })
 }
 
 /// Report a finished turn to the daemon.
@@ -178,19 +172,20 @@ pub fn run(event: &str, sock: &Path, deny: bool) -> anyhow::Result<()> {
 /// are logged and swallowed: the turn ends regardless of whether the daemon
 /// heard about it.
 pub fn report_turn_end(sock: &Path, session_id: &str) {
-    let line = json!({ "kind": "turn_end", "session_id": session_id });
-    if let Err(err) = send(sock, &line.to_string()) {
-        eprintln!("cctui-daemon stop-hook: could not reach daemon at {}: {err}", sock.display());
-    }
+    report(sock, "stop-hook", &json!({ "kind": "turn_end", "session_id": session_id }));
 }
 
 /// The hook canary: proves to the daemon that this worker loaded cctui's
 /// `--settings` hooks.
 pub fn report_session_start(sock: &Path, session_id: &str) {
     let cctui = std::env::var(crate::preview::SESSION_ID_VAR).unwrap_or_default();
-    let line = session_start_line(session_id, &cctui);
+    report(sock, "start-hook", &session_start_line(session_id, &cctui));
+}
+
+/// The daemon may simply be down, which is not fatal for the user.
+fn report(sock: &Path, hook: &str, line: &Value) {
     if let Err(err) = send(sock, &line.to_string()) {
-        eprintln!("cctui-daemon start-hook: could not reach daemon at {}: {err}", sock.display());
+        eprintln!("cctui-daemon {hook}: could not reach daemon at {}: {err}", sock.display());
     }
 }
 
@@ -198,16 +193,6 @@ fn session_start_line(session_id: &str, cctui_session: &str) -> Value {
     json!({ "kind": "session_start", "session_id": session_id, "cctui_session": cctui_session })
 }
 
-/// Handle the `perm` (`PreToolUse` permission) hook event.
-///
-/// `AskUserQuestion` is skipped here — it has its own `pre`/`post` hook and is
-/// not a tool-permission prompt. For every other tool we mint a correlation id,
-/// send a `perm-request` line to the daemon, and block reading the decision
-/// back on the same connection. The daemon writes one of:
-///   `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"|"deny"|"defer", …}}`
-/// which we print verbatim so Claude Code applies it. A `defer`, an empty
-/// reply, or any error → we print nothing (exit 0) and the normal permission
-/// flow continues, where the keystroke fallback can still answer.
 /// Whether the bidirectional permission hook should defer (return no decision,
 /// letting Claude Code's normal flow proceed) instead of parking for a human
 /// decision over the daemon socket.
@@ -248,17 +233,11 @@ fn enter_plan_mode_decision(payload: &Value, whip: bool) -> Option<Value> {
         return None;
     }
     let posture = if whip { "Whip" } else { "Yolo" };
-    Some(json!({
-        "hookSpecificOutput": {
-            "hookEventName": "PreToolUse",
-            "permissionDecision": "deny",
-            "permissionDecisionReason": format!(
-                "{posture} mode: plan mode is disabled because approving a plan would drop the \
-                 session out of bypassPermissions with no way to restore it in place. Proceed \
-                 and do the work directly."
-            ),
-        },
-    }))
+    Some(deny_decision(&format!(
+        "{posture} mode: plan mode is disabled because approving a plan would drop the session \
+         out of bypassPermissions with no way to restore it in place. Proceed and do the work \
+         directly."
+    )))
 }
 
 /// Refuse an `Agent` call asking for `isolation: "worktree"`; every other
@@ -267,15 +246,10 @@ fn worktree_isolation_decision(payload: &Value) -> Option<Value> {
     let isolation =
         payload.get("tool_input").and_then(|t| t.get("isolation")).and_then(Value::as_str)?;
     (isolation == "worktree").then(|| {
-        json!({
-            "hookSpecificOutput": {
-                "hookEventName": "PreToolUse",
-                "permissionDecision": "deny",
-                "permissionDecisionReason":
-                    "This account's settings deny worktrees: drop `isolation` and run the \
-                     subagent in the shared checkout.",
-            },
-        })
+        deny_decision(
+            "This account's settings deny worktrees: drop `isolation` and run the subagent in the \
+             shared checkout.",
+        )
     })
 }
 
@@ -294,32 +268,29 @@ fn bypass_rm_decision(payload: &Value, tool: &str) -> Option<Value> {
     let command =
         payload.get("tool_input").and_then(|t| t.get("command")).and_then(Value::as_str)?;
     let found = dangerous_removal(command, payload.get("cwd").and_then(Value::as_str))?;
-    Some(json!({
-        "hookSpecificOutput": {
-            "hookEventName": "PreToolUse",
-            "permissionDecision": "deny",
-            "permissionDecisionReason": format!(
-                "Refused: this rm targets {} (`{}`), which trips Claude Code's bypass-immune \
-                 dangerousRemoval check — it cannot be auto-approved and would park this session \
-                 on a prompt nobody can answer.\nRewrite it with an explicit, literal target — \
-                 e.g. `find \"$D\" -maxdepth 1 -name '*.json' -delete` or \
-                 `rm -f -- \"${{D:?}}\"/*.json` — and retry.",
-                found.risk.description(),
-                found.target,
-            ),
-        },
-    }))
+    Some(deny_decision(&format!(
+        "Refused: this rm targets {} (`{}`), which trips Claude Code's bypass-immune \
+         dangerousRemoval check — it cannot be auto-approved and would park this session on a \
+         prompt nobody can answer.\nRewrite it with an explicit, literal target — e.g. \
+         `find \"$D\" -maxdepth 1 -name '*.json' -delete` or `rm -f -- \"${{D:?}}\"/*.json` — and \
+         retry.",
+        found.risk.description(),
+        found.target,
+    )))
 }
 
+/// Handle the `perm` (`PreToolUse` permission) hook event: send a
+/// `perm-request` line to the daemon and block reading the decision back on the
+/// same connection. An `allow` or `deny` is printed verbatim so Claude Code
+/// applies it. A `defer`, an empty reply, or any error prints nothing (exit 0)
+/// and the normal permission flow continues, where the keystroke fallback can
+/// still answer.
 fn run_perm(sock: &Path, session_id: &str, payload: &Value) {
     let tool = payload.get("tool_name").and_then(Value::as_str).unwrap_or_default();
     if let Some(decision) = bypass_rm_decision(payload, tool) {
         println!("{decision}");
         return;
     }
-    // AskUserQuestion is answered via its own hook + the reply path, and in
-    // `bypassPermissions` (yolo) mode no prompt should ever render — see
-    // `perm_hook_defers`. Both cases defer immediately so we never park here.
     if perm_hook_defers(payload, tool) {
         return;
     }
@@ -358,11 +329,7 @@ fn run_perm(sock: &Path, session_id: &str, payload: &Value) {
 /// decision (`defer` on its timeout) before the hook's configured `timeout`
 /// ceiling, so this can't hang the turn indefinitely.
 fn request_decision(sock: &Path, line: &str) -> std::io::Result<Option<Value>> {
-    let mut stream = connect_trusted(sock)?;
-    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-    stream.write_all(line.as_bytes())?;
-    stream.write_all(b"\n")?;
-    stream.flush()?;
+    let mut stream = send(sock, line)?;
     let mut buf = String::new();
     stream.read_to_string(&mut buf)?;
     let buf = buf.trim();
@@ -432,19 +399,7 @@ fn scan_preamble(body: &str) -> Option<String> {
             // before any assistant text, the tool was called with no preamble.
             Some("user") => return None,
             Some("assistant") => {
-                let text = v
-                    .get("message")
-                    .and_then(|m| m.get("content"))
-                    .and_then(Value::as_array)
-                    .map(|blocks| {
-                        blocks
-                            .iter()
-                            .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
-                            .filter_map(|b| b.get("text").and_then(Value::as_str))
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    })
-                    .unwrap_or_default();
+                let text = text_blocks(&v);
                 if !text.trim().is_empty() {
                     return Some(text);
                 }
@@ -454,6 +409,18 @@ fn scan_preamble(body: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// The text blocks of one transcript line's message, joined; empty without any.
+pub(crate) fn text_blocks(line: &Value) -> String {
+    let blocks = line.get("message").and_then(|m| m.get("content")).and_then(Value::as_array);
+    blocks
+        .into_iter()
+        .flatten()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+        .filter_map(|b| b.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Render `tool_input.questions` into a readable plain-text prompt: each
@@ -497,12 +464,13 @@ fn format_questions(tool_input: Option<&Value>) -> String {
 
 /// Connect to the daemon socket and write one newline-delimited JSON line.
 /// A connect timeout keeps the hook from ever hanging the agent's turn.
-fn send(sock: &Path, line: &str) -> std::io::Result<()> {
+fn send(sock: &Path, line: &str) -> std::io::Result<UnixStream> {
     let mut stream = connect_trusted(sock)?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     stream.write_all(line.as_bytes())?;
     stream.write_all(b"\n")?;
-    stream.flush()
+    stream.flush()?;
+    Ok(stream)
 }
 
 fn check_owner(what: &str, owner: u32, own: u32) -> std::io::Result<()> {

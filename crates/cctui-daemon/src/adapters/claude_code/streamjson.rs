@@ -121,11 +121,7 @@ fn parse_system(local_id: &str, v: &Value, out: &mut Vec<AdapterEvent>) -> Strea
                 });
             }
             if let Some(text) = relay_init_notice(v) {
-                out.push(AdapterEvent::Message {
-                    local_id: local_id.to_owned(),
-                    payload: super::canary::marker_payload(&text),
-                    turn_id: None,
-                });
+                out.push(crate::adapters::message(local_id, super::canary::marker_payload(&text)));
             }
             StreamOutcome::default()
         }

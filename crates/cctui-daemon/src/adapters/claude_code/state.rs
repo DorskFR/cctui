@@ -9,69 +9,43 @@
 use std::path::{Path, PathBuf};
 
 use cctui_proto::adapter::SessionChild;
-use serde::Deserialize;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct StateJson {
-    #[serde(default)]
     pub name: Option<String>,
-    #[serde(default)]
     pub intent: Option<String>,
-    #[serde(default)]
     pub activity: Option<String>,
     /// Model the session runs on, parsed from `respawnFlags` (`--model`).
-    #[serde(default)]
     pub model: Option<String>,
     /// Reasoning effort, parsed from `respawnFlags` (`--effort`).
-    #[serde(default)]
     pub effort: Option<String>,
     /// The post-reset session id. `/clear` (and `/compact`) rotate the live
     /// session into a NEW transcript file; the claude binary records the new
     /// id here while leaving `sessionId` pinned to the immutable spawn id.
     /// This is the only place the rotated id surfaces — the control socket's
     /// `list` op keeps reporting the stale spawn `sessionId`.
-    #[serde(default)]
     pub resume_session_id: Option<String>,
     /// The immutable spawn session id (`sessionId`). Together with
     /// `resume_session_id` and `cwd` this is everything a hibernated worker
     /// needs to be revived via a resume `dispatch`.
-    #[serde(default)]
     pub session_id: Option<String>,
     /// Working directory the worker ran in — required by the resume
     /// `dispatch` payload.
-    #[serde(default)]
     pub cwd: Option<String>,
     /// `createdAt` (ISO-8601): stable session origin; server `registered_at`
     /// resets on re-discovery, so age lies after a daemon restart.
-    #[serde(default)]
     pub created_at: Option<String>,
     /// Last tempo the worker persisted (`idle`, `active`, …).
-    #[serde(default)]
     pub tempo: Option<String>,
     /// `updatedAt` (ISO-8601) of the last persisted status write.
-    #[serde(default)]
     pub updated_at: Option<String>,
-    #[serde(default)]
-    pub children: Vec<StateChild>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct StateChild {
-    #[serde(default)]
-    pub id: String,
-    #[serde(default)]
-    pub href: String,
-    #[serde(default)]
-    pub kind: String,
+    pub children: Vec<SessionChild>,
 }
 
 impl StateJson {
     pub fn read(jobs_root: &Path, short: &str) -> Option<Self> {
         let path = jobs_root.join(short).join("state.json");
         let bytes = std::fs::read(&path).ok()?;
-        // The claude binary writes camelCase (`sessionId`, `nameSource`,
-        // etc). serde's #[serde(default)] tolerates missing fields; we
-        // explicitly map `sessionId` since rustfmt-naming differs.
         let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
         Some(Self::from_value(&v))
     }
@@ -84,7 +58,7 @@ impl StateJson {
             .map(|arr| {
                 arr.iter()
                     .filter_map(|c| {
-                        Some(StateChild {
+                        Some(SessionChild {
                             id: c.get("id").and_then(|x| x.as_str())?.to_owned(),
                             href: c.get("href").and_then(|x| x.as_str())?.to_owned(),
                             kind: c.get("kind").and_then(|x| x.as_str())?.to_owned(),
@@ -193,10 +167,7 @@ impl StateJson {
 
     #[must_use]
     pub fn proto_children(&self) -> Vec<SessionChild> {
-        self.children
-            .iter()
-            .map(|c| SessionChild { id: c.clone().id, href: c.clone().href, kind: c.clone().kind })
-            .collect()
+        self.children.clone()
     }
 }
 

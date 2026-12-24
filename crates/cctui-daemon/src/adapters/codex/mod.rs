@@ -27,7 +27,6 @@ pub mod thread_read;
 use std::path::PathBuf;
 
 use cctui_proto::adapter::{AdapterCommand, AdapterEvent};
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
 use tracing::Instrument as _;
 
@@ -35,14 +34,14 @@ use crate::adapter_runtime::{
     Adapter, AdapterCtx, AdapterFactory, CommandOutcome, Handled, Interrupter, SessionDriver,
     run_command_loop, spawn_interrupt_pump,
 };
+use crate::adapters::diagnose::HarnessReport;
+use crate::adapters::{StatusFields, command_result, session_ended};
 use crate::client::ServerClient;
 use app_server::{
     AppServerConfig, CodexLiveSnapshot, CodexSession, LiveSessionRegistry, RouteAction,
     SessionCommand, SessionRegistry, route_or_prepare_resume, spawn_resumed_session,
 };
-use cctui_proto::diagnose::{
-    CodexDiagnose, DiagnoseFact, EffectiveState, GatewayStatus, SessionDiagnose,
-};
+use cctui_proto::diagnose::{CodexDiagnose, SessionDiagnose};
 
 static LIVE: std::sync::Mutex<Option<LiveSessionRegistry>> = std::sync::Mutex::new(None);
 
@@ -178,27 +177,11 @@ impl Adapter for CodexAdapter {
             .inspect_err(|err| tracing::error!(%err, "codex uds socket unavailable"))?;
         tracing::info!(socket = %path.display(), "codex adapter listening");
 
-        loop {
-            tokio::select! {
-                () = ctx.shutdown.cancelled() => {
-                    let _ = std::fs::remove_file(&path);
-                    return Ok(());
-                }
-                accept = listener.accept() => {
-                    let (stream, _) = accept?;
-                    let events = ctx.events.clone();
-                    tokio::spawn(async move {
-                        if let Err(err) = handle_connection(stream, events).await {
-                            tracing::warn!(%err, "codex uds connection error");
-                        }
-                    });
-                }
-            }
-        }
+        crate::runtime::serve_event_socket(listener, &path, ctx.events, ctx.shutdown, "codex").await
     }
 }
 
-/// Default mode (+): the passive log-tail observes sessions
+/// Default mode: the passive log-tail observes sessions
 /// started outside cctui, while the app-server command pump drives sessions
 /// that cctui spawns. They share a [`SessionRegistry`] so the log-tail skips
 /// rollout files an app-server session already owns (no double-ingest).
@@ -220,19 +203,13 @@ async fn run_default(mut ctx: AdapterCtx) -> anyhow::Result<()> {
     let served = thread_read::ServedIds::default();
     log.set_served(served.clone());
 
-    // poll `codex app-server`'s state-DB-backed `thread/list` for a
-    // first-class inventory of EVERY machine session (cli/vscode/exec/
-    // appServer) with real preview/name/cwd/status — the parity-with-claude
-    // upgrade over the log-tail's heuristic JSONL scrape. Shares the
-    // app-server `registry` so cctui-driven threads aren't double-emitted.
-    // Falls back silently to log-tail-only when the poll can't run (codex
-    // missing, sandbox/userns, auth). Disable with `inventory = false`.
-    // before driving any commands, rediscover the codex threads cctui
-    // itself owned before this daemon (re)started — a self-update / release
-    // rollout restarts the daemon and drops the in-memory registry, leaving
-    // in-flight `appServer`-source threads unrevivable. Seeding the durable
-    // registry from `thread/list` lets the next reply/rename/set-model resume
-    // them via `thread/resume`, mirroring the claude-code backfill/reconnect.
+    // The inventory shares `registry` so cctui-driven threads aren't emitted
+    // twice, and leaves the log-tail alone when it can't run (codex missing,
+    // sandbox/userns, auth). Disable with `inventory = false`.
+    //
+    // Seed the registry with the threads cctui drove before this daemon
+    // (re)started, before any command runs: a restart drops the in-memory
+    // registry, which would leave them unrevivable.
     let shared = daemon::SharedDaemon::new(app_cfg.bin.clone(), ctx.shutdown.clone());
     daemon::register_turn_transport(&shared);
 
@@ -489,13 +466,7 @@ impl CommandPump {
     }
 
     async fn reject(&self, command_id: Option<uuid::Uuid>, error: String) {
-        if let Some(command_id) = command_id {
-            crate::adapters::emit(
-                &self.events,
-                AdapterEvent::CommandResult { command_id, ok: false, error: Some(error) },
-            )
-            .await;
-        }
+        command_result(&self.events, command_id, Some(error)).await;
     }
 
     /// Per-spawn permission posture: override the host default `sandbox_mode`
@@ -844,7 +815,7 @@ async fn build_diagnose(
     machine_key: Option<&String>,
     local_id: &str,
 ) -> SessionDiagnose {
-    let now_ms = now_unix_ms();
+    let now_ms = crate::adapters::now_unix_ms();
     let live_present = live.lock().await.contains_key(local_id);
     let record = registry.lock().await.get(local_id).cloned();
     let registered = record.is_some();
@@ -859,18 +830,6 @@ async fn build_diagnose(
     } else {
         ("unknown session", "unknown")
     };
-    let effective_state = DiagnoseFact::fresh(
-        EffectiveState {
-            verdict: verdict.to_owned(),
-            tempo: None,
-            state: Some(state.to_owned()),
-            detail: None,
-            activity: None,
-        },
-        "codex-adapter",
-        now_ms,
-    );
-
     let auth_state = record.as_ref().map(|r| {
         if r.env.keys().any(|k| k == "OPENAI_BASE_URL" || k == "OPENAI_API_KEY") {
             "gateway env present".to_owned()
@@ -911,36 +870,15 @@ async fn build_diagnose(
         registry_live_mismatch,
     };
 
-    let gateway = DiagnoseFact::fresh(
-        GatewayStatus { server_configured: server.is_some() && machine_key.is_some() },
-        "daemon-config",
-        now_ms,
-    );
-
-    SessionDiagnose {
-        local_id: local_id.to_owned(),
-        short: None,
-        generated_at_ms: now_ms,
-        adapter: "codex".to_owned(),
-        effective_state,
-        last_hook_event: na(),
-        attach: na(),
-        pty_output: na(),
-        claude_socket: na(),
-        transcript: na(),
-        prompts: na(),
-        permission_mode: na(),
-        dispatch: na(),
-        gateway,
-        codex: Some(codex),
-        opencode: None,
-        acp: None,
-    }
-}
-
-/// A claude-only fact rendered not-applicable for a codex session.
-fn na<T>() -> DiagnoseFact<T> {
-    DiagnoseFact::missing("codex", "claude-only fact; see the codex section")
+    let base = HarnessReport {
+        adapter: "codex",
+        source: "codex-adapter",
+        not_applicable: ("codex", "claude-only fact; see the codex section"),
+        verdict,
+        state,
+        server_configured: server.is_some() && machine_key.is_some(),
+    };
+    SessionDiagnose { codex: Some(codex), ..base.build(local_id, now_ms) }
 }
 
 /// Round-trip a `SessionCommand::Diagnose` to the live session driver, bounded
@@ -955,16 +893,6 @@ async fn request_live_snapshot(
         return None;
     }
     tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await.ok().flatten()
-}
-
-fn now_unix_ms() -> i64 {
-    i64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis(),
-    )
-    .unwrap_or(i64::MAX)
 }
 
 enum DispatchOutcome {
@@ -1091,29 +1019,17 @@ async fn dispatch(
 }
 
 async fn fail_command(events: &mpsc::Sender<AdapterEvent>, cmd: &SessionCommand, error: &str) {
-    if let Some(command_id) = cmd.command_id() {
-        crate::adapters::emit(
-            events,
-            AdapterEvent::CommandResult { command_id, ok: false, error: Some(error.to_owned()) },
-        )
-        .await;
-    }
+    command_result(events, cmd.command_id(), Some(error.to_owned())).await;
 }
 
 fn failed_status(local_id: &str, detail: &str) -> AdapterEvent {
-    AdapterEvent::Status {
-        local_id: local_id.to_owned(),
-        tempo: None,
+    StatusFields {
         state: Some("failed".to_owned()),
         detail: Some(detail.to_owned()),
         activity: Some("failure".to_owned()),
-        name: None,
-        intent: None,
-        model: None,
-        effort: None,
-        permission_mode: None,
-        children: vec![],
+        ..StatusFields::default()
     }
+    .event(local_id)
 }
 
 /// Surface a command that could not be routed anywhere: a `CommandResult`
@@ -1127,14 +1043,7 @@ async fn emit_missing_failure(
     tracing::warn!(%local_id, ?cmd, "codex: no app-server session for command");
     fail_command(events, cmd, "no codex session for command").await;
     if matches!(cmd, SessionCommand::Kill { .. }) {
-        crate::adapters::emit(
-            events,
-            AdapterEvent::SessionEnded {
-                local_id: local_id.to_owned(),
-                reason: cctui_proto::adapter::EndReason::Killed,
-            },
-        )
-        .await;
+        session_ended(events, local_id, cctui_proto::adapter::EndReason::Killed).await;
         return;
     }
     let _ = events
@@ -1204,31 +1113,6 @@ async fn forward(
             false
         }
     }
-}
-
-async fn handle_connection(
-    stream: tokio::net::UnixStream,
-    events: tokio::sync::mpsc::Sender<AdapterEvent>,
-) -> anyhow::Result<()> {
-    let reader = BufReader::new(stream);
-    let mut lines = reader.lines();
-    while let Some(line) = lines.next_line().await? {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        match serde_json::from_str::<AdapterEvent>(line) {
-            Ok(evt) => {
-                if events.send(evt).await.is_err() {
-                    break;
-                }
-            }
-            Err(err) => {
-                tracing::warn!(%err, ?line, "ignoring non-AdapterEvent uds line");
-            }
-        }
-    }
-    Ok(())
 }
 
 fn resolve_socket_path(config: &serde_json::Value) -> PathBuf {

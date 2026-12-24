@@ -243,22 +243,13 @@ impl Preflight {
     async fn report(&self, card: Option<&str>, hold: Option<&crate::launchgate::Hold>) {
         let Some(local_id) = card else { return };
         let state = if hold.is_some() { "held" } else { "starting" };
-        let _ = self
-            .events
-            .send(AdapterEvent::Status {
-                local_id: local_id.to_owned(),
-                tempo: None,
-                state: Some(state.to_owned()),
-                detail: hold.map(crate::launchgate::Hold::card_detail),
-                activity: None,
-                name: None,
-                intent: None,
-                model: self.model.clone(),
-                effort: None,
-                permission_mode: None,
-                children: Vec::new(),
-            })
-            .await;
+        let status = crate::adapters::StatusFields {
+            state: Some(state.to_owned()),
+            detail: hold.map(crate::launchgate::Hold::card_detail),
+            model: self.model.clone(),
+            ..Default::default()
+        };
+        let _ = self.events.send(status.event(local_id)).await;
     }
 }
 

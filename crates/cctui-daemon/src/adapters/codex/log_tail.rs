@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 mod rollout;
 
+use crate::adapters::{StatusFields, session_ended};
 use rollout::{
     collect_rollout_files, derive_local_id, read_new_lines, reconcile_tail, rollout_link,
 };
@@ -281,14 +282,7 @@ impl LogTail {
             self.sessions.keys().filter(|p| !alive.contains(*p)).cloned().collect();
         for path in ended {
             if let Some(s) = self.sessions.remove(&path) {
-                crate::adapters::emit(
-                    &self.events,
-                    AdapterEvent::SessionEnded {
-                        local_id: s.local_id,
-                        reason: EndReason::Completed,
-                    },
-                )
-                .await;
+                session_ended(&self.events, s.local_id, EndReason::Completed).await;
             }
         }
         let now = Instant::now();
@@ -303,8 +297,9 @@ impl LogTail {
         for path in idle {
             let Some(s) = self.sessions.get_mut(&path) else { continue };
             s.hibernated = true;
-            let local_id = s.local_id.clone();
-            let _ = self.events.send(hibernated_status(local_id)).await;
+            let status =
+                StatusFields { tempo: Some("hibernated".to_owned()), ..StatusFields::default() };
+            let _ = self.events.send(status.event(&s.local_id)).await;
         }
         if !alive.is_empty() {
             let keep: HashSet<String> =
@@ -509,22 +504,6 @@ impl LogTail {
                 return;
             }
         }
-    }
-}
-
-fn hibernated_status(local_id: String) -> AdapterEvent {
-    AdapterEvent::Status {
-        local_id,
-        tempo: Some("hibernated".to_owned()),
-        state: None,
-        detail: None,
-        activity: None,
-        name: None,
-        intent: None,
-        model: None,
-        effort: None,
-        permission_mode: None,
-        children: Vec::new(),
     }
 }
 

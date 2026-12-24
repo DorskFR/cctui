@@ -222,18 +222,25 @@ pub(super) fn launch_overrides(
     cfg: &AppServerConfig,
     env: &std::collections::BTreeMap<String, String>,
 ) -> Vec<(String, String)> {
-    let managed: Vec<(String, String)> =
-        [cfg.managed_overrides(), quoted(gateway_provider_overrides(env))].concat();
-    let account = env
+    let managed = [cfg.managed_overrides(), quoted(gateway_provider_overrides(env))].concat();
+    over_account(managed, env, |_| true)
+}
+
+/// The account's own overrides that `allowed` lets through, then `managed`.
+fn over_account(
+    managed: Vec<(String, String)>,
+    env: &std::collections::BTreeMap<String, String>,
+    allowed: impl Fn(&str) -> bool,
+) -> Vec<(String, String)> {
+    let mut overrides = env
         .get(cctui_proto::codex_config::CONFIG_TOML_ENV)
         .map(|b| cctui_proto::codex_config::overrides_from_block(b))
         .unwrap_or_default();
-    let owned: std::collections::BTreeSet<&str> = managed.iter().map(|(k, _)| k.as_str()).collect();
-    account
-        .into_iter()
-        .filter(|(k, _)| !owned.contains(k.as_str()) && !NEVER_CONFIG.contains(&k.as_str()))
-        .chain(managed.iter().cloned())
-        .collect()
+    overrides.retain(|(k, _)| {
+        allowed(k) && !NEVER_CONFIG.contains(&k.as_str()) && managed.iter().all(|(m, _)| m != k)
+    });
+    overrides.extend(managed);
+    overrides
 }
 
 /// Whether a session can run on the shared app-server without losing what a
@@ -265,21 +272,7 @@ pub(super) fn shared_overlay(
     cfg: &AppServerConfig,
     env: &std::collections::BTreeMap<String, String>,
 ) -> Vec<(String, String)> {
-    let managed = cfg.managed_overrides();
-    let account = env
-        .get(cctui_proto::codex_config::CONFIG_TOML_ENV)
-        .map(|b| cctui_proto::codex_config::overrides_from_block(b))
-        .unwrap_or_default();
-    let owned: std::collections::BTreeSet<&str> = managed.iter().map(|(k, _)| k.as_str()).collect();
-    account
-        .into_iter()
-        .filter(|(k, _)| {
-            !owned.contains(k.as_str())
-                && !NEVER_CONFIG.contains(&k.as_str())
-                && !k.starts_with("model_provider")
-        })
-        .chain(managed.iter().cloned())
-        .collect()
+    over_account(cfg.managed_overrides(), env, |k| !k.starts_with("model_provider"))
 }
 
 #[cfg(test)]

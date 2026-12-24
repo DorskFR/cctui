@@ -26,6 +26,7 @@ mod dispatch_done;
 mod envcheck;
 mod fork_slice;
 mod headless;
+mod hooked;
 mod kickstart;
 mod launch;
 mod mode;
@@ -92,6 +93,28 @@ pub(crate) type PermHookKey = (String, String);
 /// the ask-hook listener and read by the session-diagnose aggregation
 /// so "last hook event: type + age" is answerable.
 pub(crate) type HookLog = Arc<Mutex<HashMap<String, (String, std::time::SystemTime)>>>;
+
+/// What the ask-hook listener shares with the driver that owns the sessions.
+#[derive(Clone)]
+struct HookBus {
+    events: tokio::sync::mpsc::Sender<AdapterEvent>,
+    session_map: SessionMap,
+    pending_asks: PendingAsks,
+    pending_perm_hooks: PendingPermHooks,
+    hook_log: HookLog,
+}
+
+impl HookBus {
+    fn new(events: tokio::sync::mpsc::Sender<AdapterEvent>) -> Self {
+        Self {
+            events,
+            session_map: Arc::default(),
+            pending_asks: Arc::default(),
+            pending_perm_hooks: Arc::default(),
+            hook_log: Arc::default(),
+        }
+    }
+}
 
 /// Record a hook delivery for diagnose and the hook canary. Best-effort.
 fn record_hook(log: &HookLog, local_id: &str, kind: &str) {
@@ -165,24 +188,16 @@ async fn start_bg(mut ctx: AdapterCtx) -> anyhow::Result<()> {
     let hook_sock = resolve_legacy_socket_path(&ctx.config);
     let hook_listener = crate::runtime::bind_private_socket(&hook_sock)
         .inspect_err(|err| tracing::error!(%err, "claude-code ask-hook socket unavailable"))?;
-    let hook_events = ctx.events;
-    let hook_shutdown = ctx.shutdown;
-    let session_map = driver.session_map();
-    let pending_asks = driver.pending_asks();
-    let pending_perm_hooks = driver.pending_perm_hooks();
-    let hook_log = driver.hook_log();
+    let bus = HookBus {
+        events: ctx.events,
+        session_map: driver.session_map(),
+        pending_asks: driver.pending_asks(),
+        pending_perm_hooks: driver.pending_perm_hooks(),
+        hook_log: driver.hook_log(),
+    };
+    let shutdown = ctx.shutdown;
     tokio::spawn(async move {
-        if let Err(err) = run_hook_listener(
-            hook_listener,
-            hook_events,
-            hook_shutdown,
-            session_map,
-            pending_asks,
-            pending_perm_hooks,
-            hook_log,
-        )
-        .await
-        {
+        if let Err(err) = run_hook_listener(hook_listener, bus, shutdown).await {
             tracing::warn!(%err, "claude-code ask-hook listener exited");
         }
     });
@@ -194,49 +209,8 @@ async fn run_legacy_uds(ctx: AdapterCtx) -> anyhow::Result<()> {
     let listener = crate::runtime::bind_private_socket(&path)
         .inspect_err(|err| tracing::error!(%err, "claude-code uds socket unavailable"))?;
     tracing::info!(socket = %path.display(), "claude-code legacy uds adapter listening");
-
-    loop {
-        tokio::select! {
-            () = ctx.shutdown.cancelled() => {
-                let _ = std::fs::remove_file(&path);
-                return Ok(());
-            }
-            accept = listener.accept() => {
-                let (stream, _) = accept?;
-                let events = ctx.events.clone();
-                tokio::spawn(async move {
-                    if let Err(err) = handle_legacy_connection(stream, events).await {
-                        tracing::warn!(%err, "claude-code uds connection error");
-                    }
-                });
-            }
-        }
-    }
-}
-
-async fn handle_legacy_connection(
-    stream: tokio::net::UnixStream,
-    events: tokio::sync::mpsc::Sender<AdapterEvent>,
-) -> anyhow::Result<()> {
-    let reader = BufReader::new(stream);
-    let mut lines = reader.lines();
-    while let Some(line) = lines.next_line().await? {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let evt: AdapterEvent = match serde_json::from_str(line) {
-            Ok(e) => e,
-            Err(err) => {
-                tracing::warn!(%err, ?line, "ignoring non-AdapterEvent uds line");
-                continue;
-            }
-        };
-        if events.send(evt).await.is_err() {
-            break;
-        }
-    }
-    Ok(())
+    crate::runtime::serve_event_socket(listener, &path, ctx.events, ctx.shutdown, "claude-code")
+        .await
 }
 
 /// Listen on the daemon's local socket for `AskUserQuestion` hook deliveries.
@@ -245,12 +219,8 @@ async fn handle_legacy_connection(
 /// the shared map and emit the existing `AskQuestion` / `AskResolved` events.
 async fn run_hook_listener(
     listener: UnixListener,
-    events: tokio::sync::mpsc::Sender<AdapterEvent>,
+    bus: HookBus,
     shutdown: CancellationToken,
-    session_map: SessionMap,
-    pending_asks: PendingAsks,
-    pending_perm_hooks: PendingPermHooks,
-    hook_log: HookLog,
 ) -> anyhow::Result<()> {
     let path = listener.local_addr()?.as_pathname().map(Path::to_path_buf).unwrap_or_default();
     tracing::info!(socket = %path.display(), "claude-code ask-hook listener ready");
@@ -263,22 +233,9 @@ async fn run_hook_listener(
             }
             accept = listener.accept() => {
                 let (stream, _) = accept?;
-                let events = events.clone();
-                let session_map = session_map.clone();
-                let pending_asks = pending_asks.clone();
-                let pending_perm_hooks = pending_perm_hooks.clone();
-                let hook_log = hook_log.clone();
+                let bus = bus.clone();
                 tokio::spawn(async move {
-                    if let Err(err) = handle_hook_connection(
-                        stream,
-                        events,
-                        session_map,
-                        pending_asks,
-                        pending_perm_hooks,
-                        hook_log,
-                    )
-                    .await
-                    {
+                    if let Err(err) = handle_hook_connection(stream, bus).await {
                         tracing::debug!(%err, "ask-hook connection error");
                     }
                 });
@@ -299,14 +256,11 @@ const PERM_HOOK_WAIT: std::time::Duration = std::time::Duration::from_mins(5);
 
 async fn handle_hook_connection(
     stream: tokio::net::UnixStream,
-    events: tokio::sync::mpsc::Sender<AdapterEvent>,
-    session_map: SessionMap,
-    pending_asks: PendingAsks,
-    pending_perm_hooks: PendingPermHooks,
-    hook_log: HookLog,
+    bus: HookBus,
 ) -> anyhow::Result<()> {
     use tokio::io::AsyncWriteExt as _;
 
+    let HookBus { events, session_map, pending_asks, pending_perm_hooks, hook_log } = bus;
     let (read_half, mut write_half) = stream.into_split();
     let mut lines = BufReader::new(read_half).lines();
     while let Some(line) = lines.next_line().await? {
@@ -406,6 +360,16 @@ fn plan_form_questions() -> serde_json::Value {
     }])
 }
 
+/// The stable `local_id` of claude's live `session_id`, or that id itself before
+/// the driver has pinned the session.
+fn resolve_local_id(session_id: &str, session_map: &SessionMap) -> String {
+    session_map
+        .lock()
+        .ok()
+        .and_then(|m| m.get(session_id).cloned())
+        .unwrap_or_else(|| session_id.to_owned())
+}
+
 /// Parse one hook line and resolve it to an `AdapterEvent`. The hook reports
 /// claude's live `session_id`; we map it to the stable `local_id` (falling
 /// back to the `session_id` itself before the driver has pinned the session).
@@ -414,11 +378,7 @@ fn hook_line_to_event(line: &str, session_map: &SessionMap) -> Option<AdapterEve
         .map_err(|err| tracing::warn!(%err, ?line, "ignoring malformed ask-hook line"))
         .ok()?;
     let session_id = v.get("session_id").and_then(|s| s.as_str())?;
-    let local_id = session_map
-        .lock()
-        .ok()
-        .and_then(|m| m.get(session_id).cloned())
-        .unwrap_or_else(|| session_id.to_owned());
+    let local_id = resolve_local_id(session_id, session_map);
     match v.get("kind").and_then(|k| k.as_str()) {
         Some("ask") => {
             let question =
@@ -466,13 +426,7 @@ fn parse_turn_end(line: &str, session_map: &SessionMap) -> Option<String> {
         return None;
     }
     let session_id = v.get("session_id").and_then(|s| s.as_str())?;
-    Some(
-        session_map
-            .lock()
-            .ok()
-            .and_then(|m| m.get(session_id).cloned())
-            .unwrap_or_else(|| session_id.to_owned()),
-    )
+    Some(resolve_local_id(session_id, session_map))
 }
 
 /// The `local_id` a `kind:"session_start"` canary ping belongs to. The worker's
@@ -487,16 +441,7 @@ fn parse_session_start(line: &str, session_map: &SessionMap) -> Option<String> {
     let session_id = v.get("session_id").and_then(|s| s.as_str())?;
     canary::ping(session_id);
     let cctui = v.get("cctui_session").and_then(|s| s.as_str()).filter(|s| !s.is_empty());
-    Some(cctui.map_or_else(
-        || {
-            session_map
-                .lock()
-                .ok()
-                .and_then(|m| m.get(session_id).cloned())
-                .unwrap_or_else(|| session_id.to_owned())
-        },
-        str::to_owned,
-    ))
+    Some(cctui.map_or_else(|| resolve_local_id(session_id, session_map), str::to_owned))
 }
 
 /// A tool-permission hook delivery awaiting a decision.
@@ -523,11 +468,7 @@ fn parse_perm_request(line: &str, session_map: &SessionMap) -> Option<PermReques
         return None;
     }
     let session_id = v.get("session_id").and_then(|s| s.as_str())?;
-    let local_id = session_map
-        .lock()
-        .ok()
-        .and_then(|m| m.get(session_id).cloned())
-        .unwrap_or_else(|| session_id.to_owned());
+    let local_id = resolve_local_id(session_id, session_map);
     let request_id = v
         .get("hook_id")
         .and_then(|s| s.as_str())
@@ -577,30 +518,21 @@ async fn wait_for_perm_decision(
         })
         .await;
 
-    let decision = match outcome {
-        Ok(Ok(true)) => json!({
-            "hookSpecificOutput": {
-                "hookEventName": "PreToolUse",
-                "permissionDecision": "allow",
-                "permissionDecisionReason": "Approved from cctui.",
-            },
-        }),
-        Ok(Ok(false)) => json!({
-            "hookSpecificOutput": {
-                "hookEventName": "PreToolUse",
-                "permissionDecision": "deny",
-                "permissionDecisionReason": "Denied from cctui.",
-            },
-        }),
+    let mut decision = json!({ "hookSpecificOutput": { "hookEventName": "PreToolUse" } });
+    let output = &mut decision["hookSpecificOutput"];
+    match outcome {
+        Ok(Ok(true)) => {
+            output["permissionDecision"] = json!("allow");
+            output["permissionDecisionReason"] = json!("Approved from cctui.");
+        }
+        Ok(Ok(false)) => {
+            output["permissionDecision"] = json!("deny");
+            output["permissionDecisionReason"] = json!("Denied from cctui.");
+        }
         // Sender dropped or wait timed out: defer to
         // the normal permission flow so the keystroke fallback can answer.
-        _ => json!({
-            "hookSpecificOutput": {
-                "hookEventName": "PreToolUse",
-                "permissionDecision": "defer",
-            },
-        }),
-    };
+        _ => output["permissionDecision"] = json!("defer"),
+    }
     tracing::info!(
         local_id = %req.local_id,
         request_id = %req.request_id,

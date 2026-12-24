@@ -14,6 +14,7 @@ use super::diagnose::{DiagnoseRings, stderr_tail};
 use super::registry::{LiveSessionRegistry, SessionCommand, SessionRecord, SessionRegistry};
 use super::requests::{ThreadConfig, thread_name_set_req};
 use super::rpc::{ID_THREAD_START, PendingRpcs, RPC_TIMEOUT, RpcStdin};
+use crate::adapters::{StatusFields, command_result};
 
 /// Holds the spawn/fork `command_id` until the launch outcome is known: the
 /// success ack is deferred to `thread/start`/`thread/resume`/`thread/fork`
@@ -27,27 +28,11 @@ pub(super) struct SpawnAck {
 
 impl SpawnAck {
     pub(super) async fn ok(&mut self) {
-        if let Some(command_id) = self.command_id.take() {
-            crate::adapters::emit(
-                &self.events,
-                AdapterEvent::CommandResult { command_id, ok: true, error: None },
-            )
-            .await;
-        }
+        command_result(&self.events, self.command_id.take(), None).await;
     }
 
     pub(super) async fn fail(&mut self, error: &str) {
-        if let Some(command_id) = self.command_id.take() {
-            crate::adapters::emit(
-                &self.events,
-                AdapterEvent::CommandResult {
-                    command_id,
-                    ok: false,
-                    error: Some(error.to_owned()),
-                },
-            )
-            .await;
-        }
+        command_result(&self.events, self.command_id.take(), Some(error.to_owned())).await;
     }
 }
 
@@ -400,36 +385,17 @@ impl CodexSession {
     /// loudly: `CommandResult` when it carries an id, a failed `Status` for a
     /// user message so the drop is visible in the webui.
     pub(super) async fn fail_dropped_command(&self, local_id: &str, cmd: &SessionCommand) {
-        if let Some(command_id) = cmd.command_id() {
-            self.events
-                .send(AdapterEvent::CommandResult {
-                    command_id,
-                    ok: false,
-                    error: Some("codex app-server exited before the command was delivered".into()),
-                })
-                .await
-                .ok();
-        }
+        let error = "codex app-server exited before the command was delivered".to_owned();
+        command_result(&self.events, cmd.command_id(), Some(error)).await;
         if matches!(cmd, SessionCommand::Send { .. }) {
-            self.events
-                .send(AdapterEvent::Status {
-                    local_id: local_id.to_owned(),
-                    tempo: None,
-                    state: Some("failed".to_owned()),
-                    detail: Some(
-                        "message dropped: codex app-server exited before it was delivered"
-                            .to_owned(),
-                    ),
-                    activity: Some("failure".to_owned()),
-                    name: None,
-                    intent: None,
-                    model: None,
-                    effort: None,
-                    permission_mode: None,
-                    children: Vec::new(),
-                })
-                .await
-                .ok();
+            let detail = "message dropped: codex app-server exited before it was delivered";
+            let status = StatusFields {
+                state: Some("failed".to_owned()),
+                detail: Some(detail.to_owned()),
+                activity: Some("failure".to_owned()),
+                ..StatusFields::default()
+            };
+            self.events.send(status.event(local_id)).await.ok();
         }
         tracing::warn!(%local_id, ?cmd, "codex: dropping buffered command — app-server gone");
     }
@@ -494,22 +460,8 @@ pub(super) async fn set_thread_name(
         record.name = Some(name.to_owned());
     }
     crate::adapters::codex::persist::save(registry).await;
-    events
-        .send(AdapterEvent::Status {
-            local_id: thread_id.to_owned(),
-            tempo: None,
-            state: None,
-            detail: None,
-            activity: None,
-            name: Some(name.to_owned()),
-            intent: None,
-            model: None,
-            effort: None,
-            permission_mode: None,
-            children: Vec::new(),
-        })
-        .await
-        .ok();
+    let status = StatusFields { name: Some(name.to_owned()), ..StatusFields::default() };
+    events.send(status.event(thread_id)).await.ok();
     Ok(())
 }
 
@@ -547,25 +499,13 @@ pub(super) async fn record_model_override(
         }
     }
     crate::adapters::codex::persist::save(registry).await;
-    events
-        .send(AdapterEvent::Status {
-            local_id: thread_id.to_owned(),
-            tempo: None,
-            state: None,
-            detail: None,
-            activity: None,
-            name: None,
-            intent: None,
-            model: model.map(str::to_owned),
-            effort: effort.map(str::to_owned),
-            permission_mode: None,
-            children: Vec::new(),
-        })
-        .await
-        .ok();
-    if let Some(command_id) = command_id {
-        events.send(AdapterEvent::CommandResult { command_id, ok: true, error: None }).await.ok();
-    }
+    let status = StatusFields {
+        model: model.map(str::to_owned),
+        effort: effort.map(str::to_owned),
+        ..StatusFields::default()
+    };
+    events.send(status.event(thread_id)).await.ok();
+    command_result(events, command_id, None).await;
 }
 
 /// A subagent the session's own thread spawned on the shared app-server

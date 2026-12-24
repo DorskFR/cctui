@@ -9,11 +9,12 @@
 //! Exit 0 allows. Exit 2 denies with the reason on stderr; so does anything the
 //! shim cannot read or parse, since harnesses fail open on every other code.
 
-use std::io::Read as _;
-
 use serde_json::Value;
 
-pub const BLOCK: i32 = 2;
+use super::shell::{
+    self, BLOCK, Unparseable, basename, is_assignment, shell_command, skip_wrapper_options,
+};
+
 const MAX_DEPTH: usize = 8;
 const HARNESSES: &[&str] = &["claude", "codex", "opencode", "gemini"];
 const PACKAGES: &[&str] =
@@ -28,15 +29,7 @@ const INFO_FLAGS: &[&str] = &["--version", "-v", "-V", "--help", "-h"];
 
 #[must_use]
 pub fn run() -> i32 {
-    let mut stdin = String::new();
-    let (code, message) = match std::io::stdin().read_to_string(&mut stdin) {
-        Ok(_) => decide(&stdin),
-        Err(err) => (BLOCK, Some(format!("cctui: cannot read the hook payload: {err}"))),
-    };
-    if let Some(message) = message {
-        eprintln!("{message}");
-    }
-    code
+    shell::run(decide)
 }
 
 #[must_use]
@@ -67,26 +60,6 @@ pub fn decide(payload: &str) -> (i32, Option<String>) {
         ),
     }
 }
-
-fn shell_command(payload: &Value) -> Option<String> {
-    let input = payload.get("tool_input")?;
-    ["command", "cmd"].iter().find_map(|key| match input.get(key)? {
-        Value::String(command) => Some(command.clone()),
-        Value::Array(argv) => {
-            let words: Option<Vec<String>> =
-                argv.iter().map(|w| w.as_str().map(single_quoted)).collect();
-            words.map(|w| w.join(" "))
-        }
-        _ => None,
-    })
-}
-
-fn single_quoted(word: &str) -> String {
-    format!("'{}'", word.replace('\'', r"'\''"))
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct Unparseable;
 
 /// The harness `command` would start, if any.
 ///
@@ -192,23 +165,6 @@ fn program_and_args(words: &[Word]) -> Option<(&Word, &[Word])> {
     None
 }
 
-fn skip_wrapper_options(words: &[Word], mut i: usize, takes_arg: &[&str]) -> usize {
-    while let Some(word) = words.get(i) {
-        let text = word.text.as_str();
-        if text == "--" {
-            return i + 1;
-        }
-        if text.starts_with('-') {
-            i += if takes_arg.contains(&text) { 2 } else { 1 };
-        } else if is_assignment(text) || is_duration(text) {
-            i += 1;
-        } else {
-            break;
-        }
-    }
-    i
-}
-
 fn wrapper_arg_flags(wrapper: &str) -> &'static [&'static str] {
     match wrapper {
         "sudo" | "doas" => &["-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U"],
@@ -263,28 +219,17 @@ fn only_info_flags(args: &[Word]) -> bool {
     !args.is_empty() && args.iter().all(|a| INFO_FLAGS.contains(&a.text.as_str()))
 }
 
-fn basename(word: &str) -> &str {
-    word.rsplit('/').next().unwrap_or(word)
-}
-
-fn is_assignment(word: &str) -> bool {
-    let Some((name, _)) = word.split_once('=') else { return false };
-    let name = name.strip_suffix('+').unwrap_or(name);
-    let mut chars = name.chars();
-    chars.next().is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
-        && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
-}
-
-fn is_duration(word: &str) -> bool {
-    let digits = word.trim_end_matches(['s', 'm', 'h', 'd']);
-    !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit() || c == '.')
-}
-
 #[derive(Debug, Default)]
 struct Word {
     text: String,
     /// A substitution inside this word names a harness: `$(which claude) -p x`.
     mentions_harness: bool,
+}
+
+impl AsRef<str> for Word {
+    fn as_ref(&self) -> &str {
+        &self.text
+    }
 }
 
 #[derive(Debug, Default)]

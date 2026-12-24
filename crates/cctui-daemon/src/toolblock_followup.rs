@@ -13,6 +13,7 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::childwatch::{is_assistant, is_user_role};
 use crate::client::ServerClient;
 
 const BLOCK_HEAD: &str = "⛔ cctui blocked a";
@@ -89,24 +90,7 @@ fn needs_you_detail(block: &ToolBlock, cap: u32) -> String {
 }
 
 fn assistant_text(payload: &Value) -> Option<&str> {
-    let assistant = payload.get("role").and_then(Value::as_str).map_or_else(
-        || {
-            matches!(
-                payload.get("type").and_then(Value::as_str),
-                Some("agentMessage" | "agent_message")
-            )
-        },
-        |role| role == "assistant",
-    );
-    if assistant { payload.get("text").and_then(Value::as_str) } else { None }
-}
-
-fn is_user_message(payload: &Value) -> bool {
-    payload.get("role").and_then(Value::as_str) == Some("user")
-        || matches!(
-            payload.get("type").and_then(Value::as_str),
-            Some("userMessage" | "user_message")
-        )
+    if is_assistant(payload) { payload.get("text").and_then(Value::as_str) } else { None }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,7 +128,7 @@ impl Tracker {
                     let s = self.sessions.entry(local_id.clone()).or_default();
                     adapter_id.clone_into(&mut s.adapter_id);
                     s.block = Some((block, now));
-                } else if is_user_message(payload)
+                } else if is_user_role(payload)
                     && let Some(s) = self.sessions.get_mut(local_id)
                 {
                     s.block = None;
