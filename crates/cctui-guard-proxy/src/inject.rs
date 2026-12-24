@@ -1093,6 +1093,12 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for ReplayTee<'_, W> {
     }
 }
 
+/// The request line, and the header lines up to the end of the header block.
+fn split_head(text: &str) -> (&str, impl Iterator<Item = &str>) {
+    let mut lines = text.split("\r\n");
+    (lines.next().unwrap_or_default(), lines.take_while(|line| !line.is_empty()))
+}
+
 /// Rebuilds a request head with a fresh `SigV4` signature over `body`: the
 /// agent's `Authorization` and `x-amz-*` signing artifacts are stripped, every
 /// other header is forwarded, and only `host`, `content-type`, and the
@@ -1108,8 +1114,7 @@ fn sigv4_head(
     body: &[u8],
 ) -> anyhow::Result<Vec<u8>> {
     let text = String::from_utf8_lossy(head);
-    let mut lines = text.split("\r\n");
-    let request_line = lines.next().unwrap_or_default().to_owned();
+    let (request_line, lines) = split_head(&text);
     let mut parts = request_line.split(' ');
     let method = parts.next().unwrap_or_default();
     let target = parts.next().ok_or_else(|| anyhow::anyhow!("bad request line"))?;
@@ -1117,9 +1122,6 @@ fn sigv4_head(
 
     let mut kept: Vec<(String, String)> = Vec::new();
     for line in lines {
-        if line.is_empty() {
-            break;
-        }
         let Some((name, value)) = line.split_once(':') else { continue };
         let name = name.trim();
         if name.eq_ignore_ascii_case("authorization")
@@ -1162,7 +1164,7 @@ fn sigv4_head(
     }
 
     let mut out = String::with_capacity(head.len() + 256);
-    out.push_str(&request_line);
+    out.push_str(request_line);
     out.push_str("\r\n");
     for (name, value) in kept {
         out.push_str(&name);
@@ -1184,14 +1186,10 @@ pub fn rewrite_head(
     cookie: Option<&str>,
 ) -> Vec<u8> {
     let text = String::from_utf8_lossy(head);
-    let mut lines = text.split("\r\n");
-    let request_line = lines.next().unwrap_or_default();
+    let (request_line, lines) = split_head(&text);
 
     let mut kept: Vec<String> = Vec::new();
     for line in lines {
-        if line.is_empty() {
-            break; // end of header block
-        }
         let name = line.split(':').next().unwrap_or_default().trim();
         if name.eq_ignore_ascii_case("authorization") {
             continue; // always strip the agent's Authorization
@@ -1232,14 +1230,10 @@ pub fn rewrite_head(
 
 fn rewrite_head_named(head: &[u8], pairs: &[(&str, &str)]) -> Vec<u8> {
     let text = String::from_utf8_lossy(head);
-    let mut lines = text.split("\r\n");
-    let request_line = lines.next().unwrap_or_default();
+    let (request_line, lines) = split_head(&text);
 
     let mut kept: Vec<String> = Vec::new();
     for line in lines {
-        if line.is_empty() {
-            break;
-        }
         let name = line.split(':').next().unwrap_or_default().trim();
         if name.eq_ignore_ascii_case("authorization")
             || pairs.iter().any(|(n, _)| name.eq_ignore_ascii_case(n))
