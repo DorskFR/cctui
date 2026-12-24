@@ -113,10 +113,29 @@
 		text-overflow: ellipsis;
 		white-space: nowrap;
 	}
+	/* Seven names do not fit a phone: only the open page keeps its own, the
+	   others are read out but not seen. */
+	@media (max-width: 40rem) {
+		.nav.bar .lbl {
+			position: absolute;
+			width: 1px;
+			height: 1px;
+			clip-path: inset(50%);
+		}
+		.nav.bar .active .lbl {
+			position: static;
+			width: auto;
+			height: auto;
+			max-width: none;
+			overflow: visible;
+			clip-path: none;
+		}
+	}
 	/* In the header the nav takes what the brand and the account cluster leave,
 	   so a label gives way inside its own cell rather than running over whatever
 	   sits beside it. */
 	.cell {
+		position: relative;
 		display: flex;
 		width: 100%;
 		height: 100%;

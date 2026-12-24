@@ -16,7 +16,7 @@ pub(super) fn register(r: Routes) -> Routes {
 fn instance(r: Routes) -> Routes {
     r
         // Admin surface: every route is `forbid_or` (Scope::Admin).
-        .add(
+        .add_minting(
             &[Method::POST, GET],
             "/admin/users",
             "List all users, or create a user (admin).",

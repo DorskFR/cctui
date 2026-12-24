@@ -14,7 +14,8 @@ pub struct SettingsPayload {
     pub version: i32,
     pub data: Value,
     /// Opaque marker of the stored row this copy was read from. A `PUT` carrying
-    /// one is refused with `409` once another write has landed since.
+    /// one is refused with `409` once another write has landed since; a `PUT`
+    /// without one is refused with `428` when a row is stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub revision: Option<String>,

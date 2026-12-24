@@ -4,6 +4,7 @@ import { spawnOutcomeFromEnd, type CommandOutcome, type SpawnProbeHit } from './
 export const SPAWN_ACK_TIMEOUT_MS = 75_000;
 /** How often `awaitSpawn` re-derives the outcome from the session list. */
 export const SPAWN_PROBE_INTERVAL_MS = 5_000;
+const EARLY_KEPT = 50;
 
 /** Outstanding command acks and spawns awaiting their outcome. */
 export class CommandWaiters {
@@ -11,13 +12,21 @@ export class CommandWaiters {
 	/** Spawns waiting on their pre-minted session id to show up on this socket. */
 	private spawnWaiters = new Map<string, (r: CommandOutcome) => void>();
 
-	/** Settle the waiter for a `command_result` frame, if one is pending. */
+	/** Results nobody waited for yet: a daemon that refuses at once can beat the
+	 *  HTTP answer that names the command. */
+	private early = new Map<string, CommandOutcome>();
+
+	/** Settle the waiter for a `command_result` frame, or keep it for one. */
 	resolveCommand(commandId: string, r: CommandOutcome) {
 		const w = this.waiters.get(commandId);
 		if (w) {
 			w(r);
 			this.waiters.delete(commandId);
+			return;
 		}
+		this.early.set(commandId, r);
+		const [oldest] = this.early.keys();
+		if (this.early.size > EARLY_KEPT) this.early.delete(oldest);
 	}
 
 	/** Resolve when the server reports a result for `commandId` (spawn).
@@ -31,6 +40,11 @@ export class CommandWaiters {
 	 * retry — re-submitting dispatches a brand-new spawn and a duplicate agent.
 	 */
 	awaitCommand(commandId: string, timeoutMs = SPAWN_ACK_TIMEOUT_MS): Promise<CommandOutcome> {
+		const early = this.early.get(commandId);
+		if (early) {
+			this.early.delete(commandId);
+			return Promise.resolve(early);
+		}
 		return new Promise((resolve) => {
 			const timer = setTimeout(() => {
 				if (this.waiters.delete(commandId)) {

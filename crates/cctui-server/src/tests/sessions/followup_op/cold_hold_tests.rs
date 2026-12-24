@@ -191,7 +191,11 @@ async fn both_ways(f: &Fixture, frames: &mut Receiver<DaemonFrameDown>) {
     turn(f, &child, 70, 90_000).await;
     turn(f, &f.source, 70, 90_000).await;
 
-    let prompt = MessageChildRequest { session_id: child.clone(), prompt: "go on".into() };
+    let prompt = MessageChildRequest {
+        session_id: child.clone(),
+        prompt: "go on".into(),
+        ..Default::default()
+    };
     child_exec::message_child(&f.state, f.user, &f.source, &prompt).await.unwrap();
     assert!(got(frames, "go on"), "the child works");
     let parent = child_exec::deliver_completion(&f.state, f.user, &child, "all done").await;

@@ -460,6 +460,8 @@ pub struct RouteDescriptor {
     pub authz: Authz,
     /// One-line description emitted into the `OpenAPI` `summary` and `llms.txt`.
     pub summary: &'static str,
+    /// Registered by [`Routes::add_minting`] and answering POST.
+    pub step_up: bool,
 }
 
 /// Public base prefix every descriptor path nests under.
@@ -547,9 +549,33 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
                 authn,
                 authz: authz.clone(),
                 summary,
+                step_up: false,
             });
         }
         self
+    }
+
+    /// [`Routes::add`] for a route whose POST hands out a credential that
+    /// outlives a browser session: see [`crate::step_up`]. The policy runs
+    /// first, so nobody is asked for a passkey to be refused afterwards.
+    #[must_use]
+    #[allow(clippy::similar_names)]
+    pub fn add_minting(
+        self,
+        methods: &[Method],
+        path: &'static str,
+        summary: &'static str,
+        handler: MethodRouter<S>,
+        authn: Authn,
+        authz: Authz,
+    ) -> Self {
+        let handler =
+            handler.route_layer(middleware::from_fn(crate::step_up::require_recent_sign_in));
+        let mut routes = self.add(methods, path, summary, handler, authn, authz);
+        for route in routes.descriptors.iter_mut().filter(|d| d.path == path) {
+            route.step_up = route.method == Method::POST;
+        }
+        routes
     }
 
     pub fn into_parts(self) -> (Router<S>, Router<S>, Vec<RouteDescriptor>) {

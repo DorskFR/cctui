@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import { session, stubApi, watch } from './tiles.fixture';
+import { resize, session, stubApi, watch } from './tiles.fixture';
 
 // The text-size control grows only the --fs-* tokens, so every breakpoint on
 // the sessions page has to follow the text, not the viewport in rem.
@@ -29,46 +29,49 @@ function loaded(i: number, bucket: string) {
 const sessions = [loaded(1, 'working'), loaded(2, 'blocked'), loaded(3, 'done')];
 
 for (const view of ['grid', 'list'] as const) {
-	for (const width of [412, 520, 600]) {
-		test(`largest text keeps the ${view} view inside its cards at ${width}px`, async ({ page }) => {
-			const errors = watch(page);
-			await page.addInitScript(() => localStorage.setItem('tsumikit-font-scale', 'largest'));
-			await stubApi(page, sessions, { settings: { display: { fontScale: LARGEST } } });
-			await page.setViewportSize({ width, height: 900 });
-			await page.goto(`/sessions?view=${view}`);
-			await page.locator('[data-journey="session"]').first().waitFor();
+	test(`largest text keeps the ${view} view inside its cards`, async ({ page }) => {
+		const errors = watch(page);
+		await page.addInitScript(() => localStorage.setItem('tsumikit-font-scale', 'largest'));
+		await stubApi(page, sessions, { settings: { display: { fontScale: LARGEST } } });
+		await page.setViewportSize({ width: 412, height: 900 });
+		await page.goto(`/sessions?view=${view}`);
+		await page.locator('[data-journey="session"]').first().waitFor();
 
-			const report = await page.evaluate(() => {
-				const lines = (el: Element) => {
-					const r = document.createRange();
-					r.selectNodeContents(el);
-					return new Set([...r.getClientRects()].map((b) => Math.round(b.top))).size;
-				};
-				const wrapped = [...document.querySelectorAll('.ssh .sh-title, .ssh .sh-count')]
-					.filter((el) => lines(el) > 1)
-					.map((el) => el.textContent);
-				const spill = [...document.querySelectorAll<HTMLElement>('[data-journey="session"]')].flatMap((card) => {
-					const edge = card.getBoundingClientRect().right - parseFloat(getComputedStyle(card).paddingRight) + 1;
-					return [...card.querySelectorAll('*')]
-						.filter((el) => {
-							if (el.getAttribute('aria-hidden') === 'true' && getComputedStyle(el).position === 'absolute')
-								return false;
-							const b = el.getBoundingClientRect();
-							return b.width > 0 && b.right > edge;
-						})
-						.map((el) => el.className || el.tagName);
+		for (const width of [412, 520, 600]) {
+			await test.step(`at ${width}px`, async () => {
+				await resize(page, { width, height: 900 });
+				const report = await page.evaluate(() => {
+					const lines = (el: Element) => {
+						const r = document.createRange();
+						r.selectNodeContents(el);
+						return new Set([...r.getClientRects()].map((b) => Math.round(b.top))).size;
+					};
+					const wrapped = [...document.querySelectorAll('.ssh .sh-title, .ssh .sh-count')]
+						.filter((el) => lines(el) > 1)
+						.map((el) => el.textContent);
+					const spill = [...document.querySelectorAll<HTMLElement>('[data-journey="session"]')].flatMap((card) => {
+						const edge = card.getBoundingClientRect().right - parseFloat(getComputedStyle(card).paddingRight) + 1;
+						return [...card.querySelectorAll('*')]
+							.filter((el) => {
+								if (el.getAttribute('aria-hidden') === 'true' && getComputedStyle(el).position === 'absolute')
+									return false;
+								const b = el.getBoundingClientRect();
+								return b.width > 0 && b.right > edge;
+							})
+							.map((el) => el.className || el.tagName);
+					});
+					return {
+						scale: getComputedStyle(document.documentElement).getPropertyValue('--fs-scale').trim(),
+						wrapped,
+						spill
+					};
 				});
-				return {
-					scale: getComputedStyle(document.documentElement).getPropertyValue('--fs-scale').trim(),
-					wrapped,
-					spill
-				};
-			});
 
-			expect(report.scale).toBe(String(LARGEST));
-			expect(report.wrapped).toEqual([]);
-			expect(report.spill).toEqual([]);
-			expect(errors).toEqual([]);
-		});
-	}
+				expect(report.scale).toBe(String(LARGEST));
+				expect(report.wrapped).toEqual([]);
+				expect(report.spill).toEqual([]);
+			});
+		}
+		expect(errors).toEqual([]);
+	});
 }

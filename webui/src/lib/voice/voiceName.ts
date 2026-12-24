@@ -1,3 +1,4 @@
+import { m } from '#lib/paraglide/messages.js';
 import type { VoiceCall } from '#lib/settings.svelte.ts';
 
 /** Short names the user calls voice sessions by, and how well they work aloud. */
@@ -49,6 +50,27 @@ export function nameIssue(name: string, others: readonly string[]): NameIssue | 
 }
 
 export const blocks = (issue: NameIssue | null) => issue === 'empty' || issue === 'taken' || issue === 'command';
+
+/** One line on `issue`, or on how the name is used. */
+export function nameHint(issue: NameIssue | null, name: string): string {
+	const said = { name: name.trim() };
+	switch (issue) {
+		case 'empty':
+			return m.voice_name_empty();
+		case 'command':
+			return m.voice_name_command();
+		case 'taken':
+			return m.voice_name_taken();
+		case 'similar':
+			return m.voice_name_similar();
+		case 'long':
+			return m.voice_name_long();
+		case 'opener':
+			return m.voice_name_opener(said);
+		default:
+			return m.voice_name_ok(said);
+	}
+}
 
 /** A first proposal: a telling word of the session's title. */
 export function proposeName(title: string, others: readonly string[]): string {

@@ -5,6 +5,7 @@
 	import { withUserSpan } from '#lib/telemetry.ts';
 	import { Dropzone } from '@dorsk/tsumikit';
 	import { hasFeature } from '#lib/features.svelte.ts';
+	import { forksFromTranscript } from '#lib/harnesses.ts';
 	import { m } from '#lib/paraglide/messages.js';
 	import DrawerHeader from './conversation/DrawerHeader.svelte';
 	import DrawerToolbar from './conversation/DrawerToolbar.svelte';
@@ -85,9 +86,12 @@
 	const organising = $derived(hasFeature('organising'));
 	const searchable = $derived(hasFeature('transcript_search'));
 	const canFork = $derived(hasFeature('machine_spawn'));
-	const harnessForks = $derived(canFork && p.harnessCaps.fork);
+	const forksTranscript = $derived(forksFromTranscript(session.adapter_id));
+	const harnessForks = $derived(
+		canFork && p.harnessCaps.fork && (!archived || forksTranscript)
+	);
 	const harnessResumes = $derived(canFork && p.harnessCaps.resume);
-	const forkable = $derived(harnessForks && !archived);
+	const forkable = $derived(harnessForks && forksTranscript && !archived);
 	const canFollowup = $derived(
 		!!onFollowup && hasFeature('automation') && hasFeature('machine_spawn')
 	);
@@ -165,7 +169,7 @@
 				onexport={sa.export}
 				onsearch={searchable ? () => search.openBar() : undefined}
 				onescape={search.escape}
-				onfork={canFork ? fork.openDialog : undefined}
+				onfork={harnessForks ? fork.openDialog : undefined}
 				onfollowup={canFollowup ? () => followup() : undefined}
 				onforkselect={forkable ? forkSelect.toggleMode : undefined}
 				forkSelectActive={forkSelect.active}

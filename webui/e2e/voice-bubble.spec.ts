@@ -1,6 +1,7 @@
 import { expect, test, type Locator, type Page, type WebSocketRoute } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { nameForVoice, SESSIONS, stubDrawer, waitForDrawerOpen } from './drawer.fixture';
+import { resize } from './tiles.fixture';
 
 const SHOTS = process.env.VOICE_SHOTS_DIR;
 const REPLY = readFileSync(new URL('./fixtures/voice/reply.mp3', import.meta.url));
@@ -11,7 +12,9 @@ test.use({
 		args: [
 			'--use-fake-device-for-media-stream',
 			'--use-fake-ui-for-media-stream',
-			'--autoplay-policy=no-user-gesture-required'
+			'--autoplay-policy=no-user-gesture-required',
+			// Every page compiles the speech detector anew: once and quickly is enough here.
+			'--js-flags=--liftoff-only'
 		]
 	}
 });
@@ -24,8 +27,10 @@ type Spied = typeof globalThis & { mics: MediaStreamTrack[]; states: Heard[] };
 const call = (i: number, name: string, color = 0) => ({ id: SESSIONS[i].id, name, color });
 const WORK = call(1, 'Work');
 
-async function setup(page: Page, settings: Record<string, unknown> = {}, sessions = [WORK]) {
-	await page.addInitScript(() => {
+/** The fake microphone beeps every second, which holds back replies and keeps a
+ *  connection open after voice is left. It is silent here unless `beeps`. */
+async function setup(page: Page, settings: Record<string, unknown> = {}, sessions = [WORK], beeps = false) {
+	await page.addInitScript((heard) => {
 		const g = globalThis as Spied;
 		g.mics = [];
 		g.states = [];
@@ -33,10 +38,11 @@ async function setup(page: Page, settings: Record<string, unknown> = {}, session
 		const open = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
 		navigator.mediaDevices.getUserMedia = async (c) => {
 			const stream = await open(c);
+			for (const track of stream.getAudioTracks()) track.enabled = heard;
 			g.mics.push(...stream.getAudioTracks());
 			return stream;
 		};
-	});
+	}, beeps);
 	await stubDrawer(page);
 	await page.route('**/api/v1/voice/config', (route) =>
 		route.fulfill({
@@ -95,11 +101,42 @@ const bar = (page: Page) => page.locator('[data-journey="voice-live"]');
 const mics = (page: Page) =>
 	page.evaluate(() => (globalThis as Spied).mics.filter((t) => t.readyState === 'live').length);
 
-async function goVoice(page: Page, i: number) {
+const PLACED = '[data-journey="voice-bubbles"] [data-session], [data-journey="composer"], .nav.bar, .panel';
+
+/** Resolves once everything `selector` matches has stood still for five frames
+ *  with no finite animation left on it. A toast's own time bar is one, so only
+ *  what is asked for counts; the wave of live voice never rests. */
+const still = (page: Page, selector = PLACED) =>
+	page.evaluate(async (sel) => {
+		let [same, prev] = [0, ''];
+		for (let i = 0; i < 600; i++) {
+			const all = [...document.querySelectorAll(sel)];
+			const moving = all.some((el) =>
+				el.getAnimations({ subtree: true }).some(
+					(a) =>
+						a.playState === 'running' &&
+						a.effect?.getComputedTiming().endTime !== Infinity &&
+						!(a.effect as KeyframeEffect).target?.closest('[data-journey="voice-live"]')
+				)
+			);
+			const now = JSON.stringify(all.map((el) => el.getBoundingClientRect()));
+			same = !moving && now === prev ? same + 1 : 0;
+			if (same === 5) return;
+			prev = now;
+			await new Promise((done) => requestAnimationFrame(done));
+		}
+		throw new Error(`${sel} never came to rest`);
+	}, selector);
+
+async function open(page: Page, i: number) {
 	await page.goto(at(i));
 	// A docked conversation has no drawer to wait for.
 	await expect(page.locator('[data-journey="composer"]')).toBeVisible();
-	await page.waitForTimeout(600);
+	await still(page);
+}
+
+async function goVoice(page: Page, i: number) {
+	await open(page, i);
 	await startVoice(page);
 }
 
@@ -172,7 +209,8 @@ for (const { name, use } of SIZES) {
 			await expect.poll(() => mics(page)).toBe(0);
 			await shot(page, 'muted');
 			await bubble(page).getByRole('button').click();
-			await page.waitForTimeout(300);
+			await expect(speech(page)).toBeVisible();
+			await still(page, '[data-journey="voice-bubbles"] .speech');
 			for (const b of await speech(page).getByRole('button').all()) {
 				expect((await b.boundingBox())!.height).toBeGreaterThanOrEqual(44);
 			}
@@ -223,7 +261,6 @@ for (const { name, use } of SIZES) {
 			await expect(subtitles(page)).toHaveText('Work: And what comes after that?');
 			await shot(page, 'said-elsewhere');
 			await say(`Two things are left. ${'The review has one open comment about the page size. '.repeat(6)}`, WORK.id, '1-2');
-			// The fake microphone beeps, and a reply waits until nobody talks.
 			await expect(speech(page)).toContainText('Two things are left.', { timeout: 15_000 });
 			const box = (await speech(page).boundingBox())!;
 			expect(box.width).toBeLessThanOrEqual(280);
@@ -267,9 +304,9 @@ for (const { name, use } of SIZES) {
 
 		test('a bubble stays where it is dragged, never over the composer or another one', async ({ page }) => {
 			await setup(page, {}, [WORK, call(4, 'Home', 1), call(7, 'Nova', 2)]);
-			await page.goto(at(1));
+			await open(page, 1);
 			await expect(named(page, 7)).toBeVisible();
-			await page.waitForTimeout(800);
+			await still(page);
 			await shot(page, 'off');
 			const drag = async (i: number, x: number, y: number) => {
 				const b = (await named(page, i).boundingBox())!;
@@ -278,12 +315,12 @@ for (const { name, use } of SIZES) {
 				await page.mouse.move(x, y, { steps: 8 });
 				if (i === 7) await shot(page, 'drag');
 				await page.mouse.up();
-				await page.waitForTimeout(500);
+				await still(page);
 			};
 			const composer = page.locator('[data-journey="composer"]');
 			// Its colour tells whose it is, also under the pointer.
 			await named(page, 7).getByRole('button').hover();
-			await page.waitForTimeout(300);
+			await still(page);
 			expect(
 				await named(page, 7).getByRole('button').evaluate((el) => getComputedStyle(el).backgroundColor)
 			).toBe('rgba(0, 0, 0, 0)');
@@ -298,7 +335,8 @@ for (const { name, use } of SIZES) {
 			const before = await named(page, 4).boundingBox();
 			await page.reload();
 			await expect(named(page, 4)).toBeVisible();
-			await page.waitForTimeout(800);
+			await expect(composer).toBeVisible();
+			await still(page);
 			expect(await named(page, 4).boundingBox()).toEqual(before);
 			await expect(bar(page)).toHaveCount(0);
 		});
@@ -326,7 +364,7 @@ for (const { name, use } of SIZES) {
 
 			await hold(4, 60);
 			await expect(bin).toHaveClass(/over/);
-			await page.waitForTimeout(300);
+			await still(page, '[data-journey="voice-bubbles"] .bin');
 			await shot(page, 'bin-over');
 			await page.mouse.up();
 			await expect(named(page, 4)).toHaveCount(0);
@@ -361,7 +399,7 @@ for (const { name, use } of SIZES) {
 			await expect(page).toHaveURL(new RegExp(at(1)));
 			await expect(bubble(page).getByRole('button')).toBeFocused();
 			await page.keyboard.press('ArrowLeft');
-			await page.waitForTimeout(400);
+			await still(page);
 			expect((await bubble(page).boundingBox())!.x).toBeLessThan(use.viewport.width / 2);
 			const asked: string[] = [];
 			socks[0].ws.onMessage((m) => {
@@ -381,15 +419,13 @@ for (const { name, use } of SIZES) {
 				if (route.request().method() === 'PUT') saved.push(route.request().postDataJSON().data);
 				return route.fulfill({ json: { data: saved.at(-1) ?? {} } });
 			});
-			await page.goto(at(1));
-			await expect(page.locator('[data-journey="composer"]')).toBeVisible();
-			await page.waitForTimeout(600);
+			await open(page, 1);
 			await page.getByRole('button', { name: 'Voice modes' }).click();
 			await page.getByRole('radio', { name: 'Voice' }).click();
 			const sheet = page.locator('dialog[open]');
 			await sheet.locator('#voice-name input').first().fill('Work');
 			await expect(sheet).toContainText('Sentences often begin with this word');
-			await page.waitForTimeout(400);
+			await still(page, 'dialog[open]');
 			await shot(page, 'name');
 			expect(socks).toHaveLength(0);
 			await sheet.getByRole('button', { name: 'Start talking' }).click();
@@ -399,43 +435,65 @@ for (const { name, use } of SIZES) {
 	});
 }
 
-const docked = { enabled: true, side: 'right' };
-const LAYOUTS: [string, { width: number; height: number }, Record<string, unknown>, string[]][] = [
-	['phone list', { width: 390, height: 844 }, {}, ['/sessions', at(4)]],
-	['phone with the keyboard open', { width: 390, height: 460 }, {}, [at(4)]],
-	['small phone', { width: 360, height: 640 }, {}, ['/sessions', at(4)]],
-	['drawer', { width: 1280, height: 844 }, {}, [at(4)]],
-	['navigation on top', { width: 1280, height: 844 }, { nav: 'top' }, ['/sessions', at(4)]],
-	['conversation docked right', { width: 1440, height: 900 }, { conversationDock: docked }, [at(4), '/settings']],
-	['new session docked right', { width: 1440, height: 900 }, { spawnDock: docked }, ['/sessions', at(4)]]
-];
-for (const [name, viewport, settings, hrefs] of LAYOUTS) {
-	test(`the bubble covers no control: ${name}`, async ({ page }) => {
-		const socks = await setup(page, { ...settings, toastPosition: 'bottom-right' });
-		await page.setViewportSize(viewport);
-		await goVoice(page, 1);
-		for (const href of hrefs) {
-			await visit(page, href);
-			await expect(bubble(page)).toBeVisible();
-			await page.waitForTimeout(600);
-			socks[0].ws.send(JSON.stringify({ type: 'error', message: `speech failed at ${href}` }));
-			const toast = page.locator('.toaster-host .toast').last();
-			await expect(toast).toBeVisible();
-			await page.waitForTimeout(400);
-			if (SHOTS) await page.screenshot({ path: `${SHOTS}/layout-${name}-${hrefs.indexOf(href)}.png`.replaceAll(' ', '-') });
-			for (const other of await page.locator('[data-journey="composer"], .nav.bar').all()) {
-				if (await other.isVisible()) await apart(bubble(page), other);
-			}
-			for (const b of await bubble(page).getByRole('button').all()) {
-				const c = (await b.boundingBox())!;
-				expect(
-					await b.evaluate(
-						(el, [x, y]) => el.contains(document.elementFromPoint(x, y)),
-						[c.x + c.width / 2, c.y + c.height / 2]
-					)
-				).toBe(true);
-			}
+type Size = { width: number; height: number };
+async function expectControlsFree(page: Page, sock: Sock, name: string, hrefs: string[]) {
+	for (const href of hrefs) {
+		await visit(page, href);
+		await expect(page).toHaveURL(new RegExp(`${href}$`));
+		if (href === at(4)) await expect(page.locator('[data-journey="composer"]')).toBeVisible();
+		await expect(bubble(page)).toBeVisible();
+		await still(page);
+		const message = `speech failed: ${name}, ${href}`;
+		sock.ws.send(JSON.stringify({ type: 'error', message }));
+		const toast = page.locator('.toaster-host .toast').filter({ hasText: message });
+		await expect(toast).toBeVisible();
+		await still(page, `${PLACED}, .toaster-host`);
+		if (SHOTS) await page.screenshot({ path: `${SHOTS}/layout-${name}-${href === '/sessions' ? 'list' : 'other'}.png`.replaceAll(' ', '-') });
+		for (const other of await page.locator('[data-journey="composer"], .nav.bar').all()) {
+			if (await other.isVisible()) await apart(bubble(page), other);
 		}
+		for (const b of await bubble(page).getByRole('button').all()) {
+			const c = (await b.boundingBox())!;
+			expect(
+				await b.evaluate(
+					(el, [x, y]) => el.contains(document.elementFromPoint(x, y)),
+					[c.x + c.width / 2, c.y + c.height / 2]
+				)
+			).toBe(true);
+		}
+		// The next size starts without it.
+		await toast.click();
+		await expect(toast).toHaveCount(0);
+	}
+}
+
+const docked = { enabled: true, side: 'right' };
+/** Settings are read once, so each of them is a page load; a size is not. */
+const LAYOUTS: [string, Record<string, unknown>, [string, Size, string[]][]][] = [
+	[
+		'phones and drawer',
+		{},
+		[
+			['phone list', { width: 390, height: 844 }, ['/sessions', at(4)]],
+			['phone with the keyboard open', { width: 390, height: 460 }, [at(4)]],
+			['small phone', { width: 360, height: 640 }, ['/sessions', at(4)]],
+			['drawer', { width: 1280, height: 844 }, [at(4)]]
+		]
+	],
+	['navigation on top', { nav: 'top' }, [['navigation on top', { width: 1280, height: 844 }, ['/sessions', at(4)]]]],
+	['conversation docked right', { conversationDock: docked }, [['conversation docked right', { width: 1440, height: 900 }, [at(4), '/settings']]]],
+	['new session docked right', { spawnDock: docked }, [['new session docked right', { width: 1440, height: 900 }, ['/sessions', at(4)]]]]
+];
+for (const [title, settings, sizes] of LAYOUTS) {
+	test(`the bubble covers no control: ${title}`, async ({ page }) => {
+		const socks = await setup(page, { ...settings, toastPosition: 'bottom-right' });
+		await page.setViewportSize(sizes[0][1]);
+		await goVoice(page, 1);
+		for (const [name, viewport, hrefs] of sizes)
+			await test.step(name, async () => {
+				await resize(page, viewport);
+				await expectControlsFree(page, socks[0], name, hrefs);
+			});
 	});
 }
 
@@ -453,7 +511,7 @@ test.describe('touch', () => {
 			const b = (await named(page, i).boundingBox())!;
 			const touchPoints = [{ x: b.x + b.width / 2, y: b.y + b.height / 2 }];
 			await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints });
-			await page.waitForTimeout(700);
+			await expect(speech(page), 'opens while the finger is held').toHaveAttribute('aria-label', i === 4 ? 'Home' : 'Work');
 			const button = named(page, i).getByRole('button').first();
 			// Phones differ in when a click follows: here it comes late.
 			await button.evaluate((el) => {
@@ -488,7 +546,7 @@ test('a tap on a bubble answers who it is for; on a low screen the question stay
 	const text = `Nova is the build green? ${'It was red when I last looked at it this morning. '.repeat(8)}`;
 	socks[0].ws.send(JSON.stringify({ type: 'ask', text, sessions }));
 	await expect(speech(page)).toContainText('Who is this for?');
-	await page.waitForTimeout(400);
+	await still(page, `${PLACED}, [data-journey="voice-bubbles"] .speech`);
 	if (SHOTS) await page.screenshot({ path: `${SHOTS}/low-ask.png` });
 	await apart(speech(page), page.locator('[data-journey="composer"]'));
 	await named(page, 7).getByRole('button').click();
@@ -515,8 +573,10 @@ test('each bubble shows the account its session runs on', async ({ page }) => {
 		await page.goto(at(1));
 		for (const [i, , emoji] of runs) await expect(named(page, i).locator('.account')).toContainText(emoji);
 		await expect(named(page, 7).locator('.account')).toHaveCount(0);
-		await page.waitForTimeout(600);
-		if (SHOTS) await page.screenshot({ path: `${SHOTS}/accounts.png` });
+		if (SHOTS) {
+			await still(page);
+			await page.screenshot({ path: `${SHOTS}/accounts.png` });
+		}
 	} finally {
 		for (const [n, [i]] of runs.entries()) list[i].account_name = before[n];
 	}
@@ -560,18 +620,19 @@ test('a renewed session keeps its bubble where it was, also after a reload', asy
 	await goVoice(page, 1);
 	await bubble(page).getByRole('button').focus();
 	await page.keyboard.press('ArrowLeft');
-	await page.waitForTimeout(500);
+	await still(page);
 	const before = (await named(page, 1).boundingBox())!;
 	const { ws } = socks[0];
 	ws.send(JSON.stringify({ type: 'superseded', from: WORK.id, to: SESSIONS[10].id }));
 	ws.send(JSON.stringify({ type: 'session', session_id: SESSIONS[10].id, name: 'Work 2', follows: true }));
 	await expect(named(page, 10)).toHaveClass(/current/);
-	await page.waitForTimeout(500);
+	await still(page);
 	expect(await named(page, 10).boundingBox()).toEqual(before);
-	await page.waitForTimeout(1500);
+	await expect.poll(() => stored.voice.sessions.map((s) => s.id)).toContain(SESSIONS[10].id);
 	await page.reload();
 	await expect(named(page, 10)).toBeVisible();
-	await page.waitForTimeout(800);
+	await expect(page.locator('[data-journey="composer"]')).toBeVisible();
+	await still(page);
 	const after = (await named(page, 10).boundingBox())!;
 	expect(after.x).toBe(before.x);
 	expect(Math.abs(after.y - before.y)).toBeLessThan(20);
@@ -584,7 +645,7 @@ test('five bubbles have room on a phone on its side', async ({ page }) => {
 		await page.setViewportSize(viewport);
 		await page.goto('/sessions');
 		await expect(named(page, 13)).toBeVisible();
-		await page.waitForTimeout(700);
+		await still(page);
 		if (SHOTS) await page.screenshot({ path: `${SHOTS}/side-${viewport.width}.png` });
 		const all = [1, 4, 7, 10, 13].map((i) => named(page, i));
 		for (const [n, a] of all.entries()) for (const b of all.slice(n + 1)) await apart(a, b);
@@ -658,7 +719,7 @@ test('a reply keeps playing in the bubble, and a lost connection comes back', as
 });
 
 test('dictating in another session is not heard by the live one', async ({ page }) => {
-	const socks = await setup(page);
+	const socks = await setup(page, {}, [WORK], true);
 	await page.route('**/api/v1/voice/transcribe', (r) => r.fulfill({ json: { text: 'dictated words' } }));
 	await page.setViewportSize({ width: 1280, height: 844 });
 	await goVoice(page, 1);
@@ -686,13 +747,24 @@ test('a bubble over a button of the page can be moved out of its way', async ({ 
 	await page.getByRole('textbox').last().fill('a');
 	const save = page.locator('[data-journey="save-bar"]');
 	await expect(save).toBeVisible();
-	await page.waitForTimeout(400);
+	await still(page, `${PLACED}, [data-journey="save-bar"]`);
 	await apart(bubble(page), save);
 });
 
 test('the bubble follows a rename, and voice ends with its session', async ({ page }) => {
-	test.setTimeout(180_000);
 	const socks = await setup(page);
+	await page.clock.install();
+	/** The list is asked for again every so often: the page's clock goes on by a second a time. */
+	const passUntil = (done: () => Promise<boolean>) =>
+		expect
+			.poll(
+				async () => {
+					await page.clock.fastForward(1000);
+					return done();
+				},
+				{ timeout: 30_000, intervals: [50] }
+			)
+			.toBe(true);
 	const row = { ...SESSIONS[1] };
 	let gone = false;
 	const rows = () => SESSIONS.filter((s) => s.id !== row.id).concat(gone ? [] : [row]);
@@ -707,11 +779,12 @@ test('the bubble follows a rename, and voice ends with its session', async ({ pa
 	row.name = 'a better name';
 	await visit(page, '/sessions');
 	await refetch();
-	await says(page, 'a better name', 70_000);
+	const name = () => bubble(page).getByRole('button').getAttribute('aria-label');
+	await passUntil(async () => !!(await name())?.includes('a better name'));
 	gone = true;
 	await visit(page, '/settings');
 	await visit(page, '/sessions');
-	await expect(page.locator('[data-journey="voice-bubbles"]')).toHaveCount(0, { timeout: 70_000 });
+	await passUntil(async () => (await page.locator('[data-journey="voice-bubbles"]').count()) === 0);
 	await expect(page.locator('.toaster-host .toast')).toContainText('a better name');
 	await expect.poll(() => mics(page)).toBe(0);
 	expect(socks).toHaveLength(1);
@@ -744,40 +817,42 @@ const pressable = (b: Locator) =>
 		return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
 	});
 
-for (const [name, viewport] of [
-	['phone', { width: 390, height: 844 }],
-	['small phone with the keyboard open', { width: 360, height: 420 }],
-	['desktop', { width: 1280, height: 844 }]
-] as const) {
-	test(`a sheet that covers voice can still mute it: ${name}`, async ({ page }) => {
-		await setup(page);
-		await page.setViewportSize(viewport);
-		await goVoice(page, 1);
-		await visit(page, '/sessions');
-		await expect(bubble(page)).toBeVisible();
-		await page.getByRole('button', { name: 'New session' }).first().click();
-		const sheet = page.locator(SHEET);
-		const mute = sheet.getByRole('button', { name: 'Mute microphone' });
-		await expect(mute).toBeVisible();
-		await page.waitForTimeout(500);
-		if (SHOTS) await page.screenshot({ path: `${SHOTS}/sheet-${name}.png`.replaceAll(' ', '-') });
-		const close = sheet.getByRole('button', { name: 'Close dialog' });
-		await apart(mute, close);
-		expect([await pressable(mute), await pressable(close)]).toEqual([true, true]);
-		await mute.click();
-		await expect.poll(() => mics(page)).toBe(0);
-		if (SHOTS) await page.screenshot({ path: `${SHOTS}/sheet-${name}-muted.png`.replaceAll(' ', '-') });
-		await sheet.getByRole('button', { name: 'Unmute microphone' }).click();
-		await expect.poll(() => mics(page)).toBe(1);
-		await close.click();
-		await expect(sheet).toHaveCount(0);
-		await expect(page.locator('[data-journey="voice-modal-mute"]')).toHaveCount(0);
-		await menu(page, 'End voice');
-		await page.getByRole('button', { name: 'New session' }).first().click();
-		await expect(sheet).toBeVisible();
-		await expect(page.locator('[data-journey="voice-modal-mute"]')).toHaveCount(0);
-	});
-}
+test('a sheet that covers voice can still mute it', async ({ page }) => {
+	await setup(page);
+	await page.setViewportSize({ width: 390, height: 844 });
+	await goVoice(page, 1);
+	await visit(page, '/sessions');
+	await expect(bubble(page)).toBeVisible();
+	const sheet = page.locator(SHEET);
+	for (const [name, viewport] of [
+		['phone', { width: 390, height: 844 }],
+		['small phone with the keyboard open', { width: 360, height: 420 }],
+		['desktop', { width: 1280, height: 844 }]
+	] as const)
+		await test.step(name, async () => {
+			await resize(page, viewport);
+			await page.getByRole('button', { name: 'New session' }).first().click();
+			const mute = sheet.getByRole('button', { name: 'Mute microphone' });
+			await expect(mute).toBeVisible();
+			await still(page, 'dialog[open]');
+			if (SHOTS) await page.screenshot({ path: `${SHOTS}/sheet-${name}.png`.replaceAll(' ', '-') });
+			const close = sheet.getByRole('button', { name: 'Close dialog' });
+			await apart(mute, close);
+			expect([await pressable(mute), await pressable(close)]).toEqual([true, true]);
+			await mute.click();
+			await expect.poll(() => mics(page)).toBe(0);
+			if (SHOTS) await page.screenshot({ path: `${SHOTS}/sheet-${name}-muted.png`.replaceAll(' ', '-') });
+			await sheet.getByRole('button', { name: 'Unmute microphone' }).click();
+			await expect.poll(() => mics(page)).toBe(1);
+			await close.click();
+			await expect(sheet).toHaveCount(0);
+			await expect(page.locator('[data-journey="voice-modal-mute"]')).toHaveCount(0);
+		});
+	await menu(page, 'End voice');
+	await page.getByRole('button', { name: 'New session' }).first().click();
+	await expect(sheet).toBeVisible();
+	await expect(page.locator('[data-journey="voice-modal-mute"]')).toHaveCount(0);
+});
 
 test('the notifications panel can mute too, and the button goes away with voice', async ({ page }) => {
 	await setup(page);
@@ -788,7 +863,7 @@ test('the notifications panel can mute too, and the button goes away with voice'
 	const sheet = page.locator('dialog[open]');
 	const mute = sheet.getByRole('button', { name: 'Mute microphone' });
 	await expect(mute).toBeVisible();
-	await page.waitForTimeout(500);
+	await still(page, 'dialog[open]');
 	if (SHOTS) await page.screenshot({ path: `${SHOTS}/sheet-notifications.png` });
 	expect(await pressable(mute)).toBe(true);
 	for (const other of await sheet.locator('.nc-head button').all()) {
@@ -805,13 +880,11 @@ test('the notifications panel can mute too, and the button goes away with voice'
 test('muted means no microphone: while voice starts, and through a change of mode', async ({ page }) => {
 	await setup(page);
 	await page.setViewportSize({ width: 390, height: 844 });
-	await page.goto(at(1));
+	await open(page, 1);
 	const mode = async (name: string) => {
 		await page.getByRole('button', { name: 'Voice modes' }).click();
 		await page.getByRole('radio', { name }).click();
 	};
-	await expect(page.locator('[data-journey="composer"]')).toBeVisible();
-	await page.waitForTimeout(600);
 	await mode('Voice');
 	await page.getByRole('button', { name: 'Mute microphone' }).click();
 	await expect(bar(page)).toContainText('Muted', { timeout: 30_000 });
@@ -828,13 +901,16 @@ test('muted means no microphone: while voice starts, and through a change of mod
 });
 
 test('a connection that goes silent without closing is replaced, muted or not', async ({ page }) => {
-	test.setTimeout(75_000);
 	const socks = await setup(page);
+	await page.clock.install();
+	const step = (seconds: number) => page.clock.fastForward(seconds * 1000);
 	let network = true;
+	let pings = 0;
 	await page.routeWebSocket(/\/ws\/voice/, (ws) => {
 		const sock: Sock = { session: '', ws, open: true, audio: 0 };
 		socks.push(sock);
 		ws.onMessage((m) => {
+			if (typeof m === 'string' && m.includes('"ping"')) pings++;
 			if (typeof m !== 'string') sock.audio++;
 			else if (!network) return;
 			else if (m.includes('"resume"')) ws.send(JSON.stringify({ type: 'resumed', utterances: 0 }));
@@ -847,19 +923,33 @@ test('a connection that goes silent without closing is replaced, muted or not', 
 	await page.setViewportSize({ width: 390, height: 844 });
 	await goVoice(page, 1);
 	await visit(page, '/settings');
-	await page.waitForTimeout(6000);
+	/** Long enough without a word for the app to ask whether anyone is there. */
+	const quiet = async () => {
+		const asked = pings;
+		await step(5);
+		await expect.poll(() => pings, { message: 'asks for a sign of life' }).toBeGreaterThan(asked);
+	};
+	// A second question proves that the answer to the first one counted.
+	await quiet();
+	await quiet();
 	expect(socks).toHaveLength(1);
 	network = false;
-	await says(page, 'Reconnecting', 13_000);
+	await quiet();
+	await step(10);
+	await says(page, 'Reconnecting');
 	network = true;
+	// Gives up the attempt that nobody answered.
+	await step(10);
 	await says(page, 'Listening', 15_000);
 	await menu(page, 'Mute microphone');
 	const before = socks.length;
 	network = false;
 	await page.waitForTimeout(500);
 	await page.evaluate(() => dispatchEvent(new Event('online')));
-	await says(page, 'Reconnecting', 5000);
+	await step(8);
+	await says(page, 'Reconnecting');
 	network = true;
+	await step(10);
 	await says(page, 'Muted', 15_000);
 	expect(socks.length).toBeGreaterThan(before);
 	expect(await mics(page)).toBe(0);
@@ -891,9 +981,7 @@ test('a reply whose connection drops is read once, not again from the start', as
 		});
 	});
 	await page.setViewportSize({ width: 390, height: 844 });
-	await page.goto(at(1));
-	await expect(page.locator('[data-journey="composer"]')).toBeVisible();
-	await page.waitForTimeout(600);
+	await open(page, 1);
 	await page.getByRole('button', { name: 'Voice modes' }).click();
 	await page.getByRole('radio', { name: 'Voice' }).click();
 	await expect.poll(() => connections, { timeout: 30_000 }).toBe(2);

@@ -345,6 +345,92 @@ async fn the_followup_takes_over_the_pin_and_what_is_open_for_the_user() {
     cleanup(&f).await;
 }
 
+async fn schedule(f: &Fixture, body: &str) -> Uuid {
+    let lane = cctui_server_sessions::inbox::store::session_lane(&f.pool, f.user, &f.source)
+        .await
+        .unwrap();
+    sqlx::query_scalar(
+        "INSERT INTO inbox_events (lane_id, user_id, source, body, payload, not_before) \
+         VALUES ($1, $2, 'human', $3, '{\"kind\": \"scheduled_message\"}', now()) RETURNING id",
+    )
+    .bind(lane)
+    .bind(f.user)
+    .bind(body)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn the_followup_gets_the_messages_and_the_wake_still_to_come() {
+    use cctui_server_sessions::scheduled_messages::{claim_one, undeliverable_reason};
+    let Some(f) = fixture("followup_op_to_come").await else { return };
+    let later = schedule(&f, "the 04:00 check").await;
+    sqlx::query(
+        "INSERT INTO session_timers (session_id, timer_at, timer_prompt, timer_ticks) \
+         VALUES ($1, now() + interval '20 minutes', 'look again', 2)",
+    )
+    .bind(&f.source)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
+    let op = begun(&f, FollowupReason::Cold, "the 01:00 check").await;
+    let to = launched_to(&f, &op).await;
+    cctui_server_sessions::followup::claim_intent(&f.pool, &to, Some(&to)).await;
+    assert!(settle(&f.state, op.id).await.unwrap());
+    assert_eq!(status(&f.pool, &f.source).await, "archived");
+
+    assert!(claim_one(&f.pool, &f.source, later).await.unwrap().is_none(), "off the old lane");
+    let claimed = claim_one(&f.pool, &to, later).await.unwrap().expect("on the follow-up's lane");
+    assert_eq!((claimed.session_id.as_str(), claimed.body.as_str()), (&*to, "the 04:00 check"));
+    assert_eq!(undeliverable_reason(claimed.session_status.as_deref()), None);
+    let timers: Vec<(String, String, i32)> = sqlx::query_as(
+        "SELECT session_id, timer_prompt, timer_ticks FROM session_timers \
+          WHERE session_id = ANY($1) AND timer_at > now()",
+    )
+    .bind([&f.source, &to])
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(timers, [(to.clone(), "look again".to_owned(), 2)]);
+    cleanup(&f).await;
+}
+
+#[tokio::test]
+async fn a_scheduled_message_comes_back_when_its_followup_never_starts() {
+    use cctui_server_sessions::inbox::claim::mark_delivered;
+    use cctui_server_sessions::scheduled_messages::claim_one;
+    let Some(f) = fixture("followup_op_gives_back").await else { return };
+    let event = schedule(&f, "nightly").await;
+    let row = claim_one(&f.pool, &f.source, event).await.unwrap().unwrap();
+    let key = format!("auto:{}", row.turn_id);
+    let new = NewOp {
+        source: &f.source,
+        owner: Some(f.user),
+        key: &key,
+        reason: FollowupReason::Cold,
+        instruction: "nightly",
+        archive_source: true,
+        command_id: Uuid::new_v4(),
+    };
+    let Begun::Started(op) = begin(&f.pool, &new).await.unwrap() else { panic!("a new op") };
+    mark_delivered(&f.pool, row.held(), &f.source, "followup").await.unwrap();
+
+    super::fail(&f.state, op.id, NOT_REGISTERED).await.unwrap();
+
+    let (status, error, attempts): (String, Option<String>, i32) =
+        sqlx::query_as("SELECT status, last_error, attempts FROM inbox_events WHERE id = $1")
+            .bind(event)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!((status.as_str(), error.as_deref(), attempts), ("pending", Some(NOT_REGISTERED), 1));
+    let again = claim_one(&f.pool, &f.source, event).await.unwrap().unwrap();
+    assert_eq!(again.turn_id, row.turn_id, "the failed follow-up is found, so it is sent in place");
+    cleanup(&f).await;
+}
+
 #[tokio::test]
 async fn spawn_failure_keeps_the_source_and_reports_failed() {
     let Some(f) = fixture("followup_op_spawn_failure").await else { return };

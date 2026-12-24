@@ -397,13 +397,14 @@ pub mod tests {
             .unwrap();
         let state = AppState::for_test(pool.clone());
         let _daemon = fake_daemon(&state, machine);
-        cctui_server_sessions::routes::sessions::resume_session(
+        let (status, _answer) = cctui_server_sessions::routes::sessions::resume_session(
             State(state),
             user_ctx(uid),
             Path(sid.clone()),
         )
         .await
         .expect("resume");
+        assert_eq!(status, axum::http::StatusCode::ACCEPTED);
         settle().await;
         let rows = rows_for_session(&pool, &sid).await;
         assert_eq!(kinds(&rows), vec![kind::SESSION_RESUMED]);

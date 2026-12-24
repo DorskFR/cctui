@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use cctui_client::{Client, ConversationFetch, FileRead, Page, UploadFile, WsClient};
 use cctui_proto::drafts::{composer_draft_key, session_history_key};
+use cctui_proto::features::FeatureSet;
 use cctui_proto::ws::AgentEvent;
 use tokio::sync::mpsc;
 
@@ -49,6 +50,8 @@ pub struct Effects {
     tx: mpsc::Sender<Effect>,
     /// The action channel, so a dropped effect can still say so.
     notify: mpsc::Sender<Action>,
+    /// What the server has mounted. Nothing is asked of it beyond that.
+    features: FeatureSet,
 }
 
 impl Effects {
@@ -56,7 +59,11 @@ impl Effects {
     /// succession must reach the server in the order they were sent. Effects
     /// that answer only to themselves ([`Effect::runs_concurrently`]) go to
     /// bounded side tasks, so one slow read cannot hold the lane.
-    pub fn start(server: Arc<Client>, ws: Arc<WsClient>) -> (Self, mpsc::Receiver<Action>) {
+    pub fn start(
+        server: Arc<Client>,
+        ws: Arc<WsClient>,
+        features: FeatureSet,
+    ) -> (Self, mpsc::Receiver<Action>) {
         let (tx, mut rx) = mpsc::channel::<Effect>(QUEUE);
         let (action_tx, action_rx) = mpsc::channel::<Action>(QUEUE);
         let notify = action_tx.clone();
@@ -90,7 +97,7 @@ impl Effects {
             }
         });
 
-        (Self { tx, notify }, action_rx)
+        (Self { tx, notify, features }, action_rx)
     }
 
     /// A dropped effect is a key press that did nothing, so the user is told
@@ -99,6 +106,9 @@ impl Effects {
     /// A dropped send needs more than a toast: nothing else will ever report on
     /// it, so it is failed here or it sits at "Sending" for good.
     pub fn dispatch(&self, effect: Effect) {
+        if !self.features.allows(crate::features::of_effect(&effect)) {
+            return;
+        }
         let Err(rejected) = self.tx.try_send(effect) else { return };
         tracing::warn!("the effect queue is full; dropping an effect");
         if let Effect::SendMessage { send_id, .. } = rejected.into_inner() {
@@ -404,11 +414,11 @@ async fn run(server: &Client, ws: &WsClient, drafts: &DraftSaver, effect: Effect
             })]
         }
         Effect::Resume { session_id } => {
-            let error = server.resume(&session_id).await.err();
-            if let Some(e) = error.as_ref() {
+            let sent = server.resume(&session_id).await.map_err(|e| {
                 tracing::warn!(%e, "resume failed");
-            }
-            vec![Action::Controls(ControlsAction::Resumed(error.map(|e| e.to_string())))]
+                e.to_string()
+            });
+            vec![Action::Controls(ControlsAction::Resumed(sent))]
         }
         Effect::Fork { session_id, request } => match server.fork(&session_id, &request).await {
             Ok(resp) => vec![Action::Controls(ControlsAction::Forked(resp.session_id))],
@@ -1149,37 +1159,55 @@ async fn refetch_labels(server: &Client) -> Vec<Action> {
 /// Read, merge, write. The read is taken here rather than reused from startup
 /// so a key the web UI changed meanwhile is not reverted, and a read that fails
 /// cancels the write instead of replacing the row from the patch alone.
+/// Another client may save between the read and the write; the patch is then
+/// merged into its copy, once.
 async fn save_settings(server: &Client, patch: serde_json::Value) -> Vec<Action> {
-    // The version travels with the body from the same read the body is merged
-    // into, so a server that has moved its settings version on is handed its
-    // own number back rather than a stale constant.
-    let (fresh, version) = match server.settings().await {
-        Ok(payload) => (Some(payload.data), payload.version),
+    match write_settings(server, patch.clone()).await {
+        Ok(actions) => actions,
+        Err(_) => write_settings(server, patch).await.unwrap_or_else(settings_not_saved),
+    }
+}
+
+fn settings_not_saved(e: cctui_client::ClientError) -> Vec<Action> {
+    tracing::warn!(%e, "cannot save the settings");
+    vec![
+        Action::SettingsWriteFailed,
+        Action::Toast(Level::Warn, "could not save your settings".to_owned()),
+    ]
+}
+
+/// `Err` only for a write that lost to another one.
+async fn write_settings(
+    server: &Client,
+    patch: serde_json::Value,
+) -> Result<Vec<Action>, cctui_client::ClientError> {
+    // Version and revision travel with the body from the same read the body is
+    // merged into, so a server that has moved its settings version on is handed
+    // its own number back rather than a stale constant.
+    let (fresh, version, revision) = match server.settings().await {
+        Ok(payload) => (Some(payload.data), payload.version, payload.revision),
         Err(e) => {
             tracing::warn!(%e, "cannot read the settings to merge into");
-            (None, SETTINGS_VERSION)
+            (None, SETTINGS_VERSION, None)
         }
     };
     let body = match crate::app::settings_write::plan(fresh, patch) {
         crate::app::settings_write::WritePlan::Put(body) => body,
         crate::app::settings_write::WritePlan::Refuse => {
-            return vec![
+            return Ok(vec![
                 Action::SettingsWriteFailed,
                 Action::Toast(
                     Level::Warn,
                     "could not read your settings — nothing was saved".to_owned(),
                 ),
-            ];
+            ]);
         }
     };
-    if let Err(e) = server.put_settings(version, body.clone()).await {
-        tracing::warn!(%e, "cannot save the settings");
-        return vec![
-            Action::SettingsWriteFailed,
-            Action::Toast(Level::Warn, "could not save your settings".to_owned()),
-        ];
+    match server.put_settings(version, body.clone(), revision).await {
+        Ok(_) => Ok(vec![Action::SettingsSaved(Box::new(body))]),
+        Err(e @ cctui_client::ClientError::Status { status: 409, .. }) => Err(e),
+        Err(e) => Ok(settings_not_saved(e)),
     }
-    vec![Action::SettingsSaved(Box::new(body))]
 }
 
 /// Why the machines list is empty, in the words the view shows. A 403 is worth
@@ -1225,6 +1253,8 @@ fn read_clipboard_image() -> Action {
 mod tests {
     use std::time::Duration;
 
+    use cctui_proto::features::FeatureSet;
+
     use super::{CONCURRENCY, Effect, Effects};
     use crate::app::Action;
 
@@ -1247,6 +1277,13 @@ mod tests {
     }
 
     fn effects_against(base: &str) -> (Effects, tokio::sync::mpsc::Receiver<Action>) {
+        effects_with(base, FeatureSet::all())
+    }
+
+    fn effects_with(
+        base: &str,
+        features: FeatureSet,
+    ) -> (Effects, tokio::sync::mpsc::Receiver<Action>) {
         cctui_tls::install_crypto_provider();
         // A request budget far longer than the test, so the read really does hang
         // rather than being rescued by its own timeout.
@@ -1257,7 +1294,36 @@ mod tests {
             Duration::from_secs(30),
         ));
         let ws = std::sync::Arc::new(cctui_client::WsClient::start(client.ws_connector()).0);
-        Effects::start(client, ws)
+        Effects::start(client, ws, features)
+    }
+
+    /// The first request to leave is the core one: nothing was asked of the
+    /// routes of an off feature, though their effects were dispatched first.
+    #[tokio::test]
+    async fn no_request_leaves_for_a_route_that_is_not_mounted() {
+        use tokio::io::AsyncReadExt as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (effects, _actions) = effects_with(&base, FeatureSet::none());
+        effects.dispatch(Effect::LoadDraftIndex);
+        effects.dispatch(Effect::FetchMachines);
+        effects.dispatch(Effect::LoadPins { session_id: "s-a".to_owned() });
+        effects.dispatch(Effect::FetchSessionStats);
+        let first = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut head = [0u8; 2048];
+                let n = socket.read(&mut head).await.unwrap();
+                let head = String::from_utf8_lossy(&head[..n]).into_owned();
+                // The live socket connects on its own.
+                if !head.starts_with("GET /api/v1/ws") {
+                    return head;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(first.starts_with("GET /api/v1/sessions/stats"), "{first}");
     }
 
     /// F8: a read that never comes back used to sit on the one lane and hold
@@ -1311,7 +1377,7 @@ mod tests {
     async fn a_send_dropped_on_a_full_queue_is_failed_not_forgotten() {
         let (tx, _held) = tokio::sync::mpsc::channel::<Effect>(1);
         let (notify, mut actions) = tokio::sync::mpsc::channel::<Action>(4);
-        let effects = Effects { tx, notify };
+        let effects = Effects { tx, notify, features: FeatureSet::all() };
 
         let send = || Effect::SendMessage {
             send_id: 7,
@@ -1562,7 +1628,7 @@ mod tests {
     async fn a_dropped_effect_is_reported_instead_of_vanishing() {
         let (tx, _held) = tokio::sync::mpsc::channel::<Effect>(1);
         let (notify, mut actions) = tokio::sync::mpsc::channel::<Action>(4);
-        let effects = Effects { tx, notify };
+        let effects = Effects { tx, notify, features: FeatureSet::all() };
 
         // Fills the one slot, then overflows: nothing is draining this queue.
         effects.dispatch(Effect::RefreshSessions);

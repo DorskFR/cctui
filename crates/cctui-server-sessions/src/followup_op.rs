@@ -291,6 +291,7 @@ pub async fn fail<S: SessionsContext>(
     .await?;
     if let Some(op) = &failed {
         publish_failed(state, op);
+        give_back_messages(state).await;
     }
     Ok(failed)
 }
@@ -503,8 +504,17 @@ pub fn watch<S: SessionsContext>(state: &S, id: Uuid) {
     });
 }
 
+async fn give_back_messages<S: SessionsContext>(state: &S) {
+    match crate::scheduled_messages::give_back(state.pool()).await {
+        Ok(0) => {}
+        Ok(messages) => tracing::info!(messages, "their follow-up failed: scheduled again"),
+        Err(e) => tracing::warn!(error = %e, "scheduled messages of failed follow-ups"),
+    }
+}
+
 /// Finishes the ops whose watcher died with its replica.
 pub async fn sweep<S: SessionsContext>(state: &S) {
+    give_back_messages(state).await;
     let timed_out: sqlx::Result<Vec<Op>> = sqlx::query_as(concat!(
         "UPDATE session_followup_ops SET state = 'failed', error = $2, settled_at = now(), \
              updated_at = now() \

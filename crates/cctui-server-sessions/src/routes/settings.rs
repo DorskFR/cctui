@@ -409,11 +409,14 @@ pub async fn put_settings<S: SessionsContext>(
             .fetch_optional(state.pool())
             .await?;
     // A blob is saved whole, so a copy read before another tab's write would
-    // erase that write. Refuse it before anything below acts on it.
-    if let (Some(expected), Some((_, current))) = (&body.revision, &stored)
-        && expected != current
-    {
-        return Err(stale_copy());
+    // erase that write, and one that was never read would erase them all.
+    // Refuse both before anything below acts on it.
+    if let Some((_, current)) = &stored {
+        match &body.revision {
+            None => return Err(unread_copy()),
+            Some(expected) if expected != current => return Err(stale_copy()),
+            Some(_) => {}
+        }
     }
     let prev = stored.map(|(data, _)| data);
     if touches_safety(&mut data, prev.as_ref())?
@@ -433,13 +436,13 @@ pub async fn put_settings<S: SessionsContext>(
     state.plugin_host_token_reconcile(ctx.user_id, prev.as_ref(), &mut data).await?;
 
     // The revision check above can race a concurrent write; the conditional
-    // update closes it. Without a revision the write is unconditional.
+    // update closes it. Without a revision only a first row is written.
     let (version, mut data, revision) = sqlx::query_as::<_, (i32, Value, String)>(
         "INSERT INTO user_settings (user_id, version, data, updated_at) \
          VALUES ($1, $2, $3, now()) \
          ON CONFLICT (user_id) DO UPDATE \
          SET version = EXCLUDED.version, data = EXCLUDED.data, updated_at = now() \
-         WHERE $4::text IS NULL OR user_settings.updated_at::text = $4 \
+         WHERE user_settings.updated_at::text = $4 \
          RETURNING version, data, updated_at::text",
     )
     .bind(ctx.user_id)
@@ -492,6 +495,15 @@ const SAFETY_KEYS: [&str; 7] = [
 fn touches_safety(data: &mut Value, stored: Option<&Value>) -> Result<bool, AppError> {
     let deny_rules = crate::deny_rules::settle(data, stored)?;
     Ok(deny_rules || SAFETY_KEYS.iter().any(|k| data.get(k) != stored.and_then(|s| s.get(k))))
+}
+
+/// Not `409`: a client answers that by saving again, and an older page would
+/// then put its own copy over the stored one.
+fn unread_copy() -> AppError {
+    AppError::new(
+        StatusCode::PRECONDITION_REQUIRED,
+        "nothing was saved: this page or program never read your settings. Reload it, or update it",
+    )
 }
 
 fn stale_copy() -> AppError {

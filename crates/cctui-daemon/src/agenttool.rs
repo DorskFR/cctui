@@ -121,10 +121,7 @@ enum CallKind {
     Context(ContextToolRequest),
     /// `CctuiSpeak`: synthesize `text` into a voice note posted in the caller's
     /// own conversation.
-    Speak {
-        text: String,
-        voice: Option<String>,
-    },
+    Speak(SpeakCall),
     /// The relay announcing that it answered `initialize`.
     RelayReady,
     /// The session's `SessionStart` hook holding the first turn until the relay
@@ -136,6 +133,17 @@ enum CallKind {
     PreviewClose {
         port: u16,
     },
+}
+
+/// `CctuiSpeak`, as the server takes it.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct SpeakCall {
+    pub text: String,
+    pub voice: Option<String>,
+    /// Also said in the user's live voice call, once it is quiet.
+    pub when_quiet: bool,
+    pub needs_user: bool,
+    pub replaces: bool,
 }
 
 /// The switchable feature a call reaches; `None` is core. Agrees with
@@ -153,7 +161,7 @@ const fn call_feature(kind: &CallKind) -> Option<Feature> {
         | CallKind::Room(_)
         | CallKind::PeerHistory { .. } => Some(Feature::Rooms),
         CallKind::Context(_) => Some(Feature::Context),
-        CallKind::Speak { .. } => Some(Feature::Voice),
+        CallKind::Speak(_) => Some(Feature::Voice),
         CallKind::PreviewOpen { .. } | CallKind::PreviewClose { .. } => Some(Feature::Previews),
         CallKind::Timer(_) => Some(Feature::Automation),
         CallKind::Usage { .. }
@@ -404,7 +412,11 @@ fn parse_spawn_agent(args: &Value) -> Result<CallKind, String> {
             .ok_or_else(|| "prompt is required".to_owned());
     }
     if let Some(child) = child {
-        return Ok(CallKind::Message(MessageChildRequest { session_id: child, prompt }));
+        return Ok(CallKind::Message(MessageChildRequest {
+            session_id: child,
+            prompt,
+            call_id: Some(uuid::Uuid::new_v4()),
+        }));
     }
     let adapter = normalize_adapter(args.get("adapter").and_then(Value::as_str).unwrap_or(""));
     let Some(model) = string_arg(args, "model") else {
@@ -433,6 +445,7 @@ fn parse_spawn_agent(args: &Value) -> Result<CallKind, String> {
         hook_rules,
         detached,
         room: string_arg(args, "room"),
+        call_id: Some(uuid::Uuid::new_v4()),
     }))
 }
 
@@ -460,7 +473,14 @@ fn parse_speak(args: &Value) -> Result<CallKind, String> {
     if text.chars().count() > max {
         return Err(format!("text is too long: at most {max} characters"));
     }
-    Ok(CallKind::Speak { text, voice: string_arg(args, "voice") })
+    let flag = |key: &str| args.get(key).and_then(Value::as_bool).unwrap_or(false);
+    Ok(CallKind::Speak(SpeakCall {
+        text,
+        voice: string_arg(args, "voice"),
+        when_quiet: flag("when_quiet"),
+        needs_user: flag("needs_user"),
+        replaces: flag("replaces"),
+    }))
 }
 
 fn parse_context(args: &Value) -> Result<CallKind, String> {
@@ -620,7 +640,7 @@ fn dispatch_note(kind: &CallKind, timeout: Duration) -> String {
         | CallKind::Outcome(_)
         | CallKind::Timer(_)
         | CallKind::Context(_)
-        | CallKind::Speak { .. }
+        | CallKind::Speak(_)
         | CallKind::RelayReady
         | CallKind::RelayWait
         | CallKind::PreviewOpen { .. }
@@ -1398,15 +1418,13 @@ async fn run_unfollowed_call(
             Ok(r) => json!({ "ok": true, "result": render_context_result(&req.action, &r) }),
             Err(err) => json!({ "ok": false, "error": err.to_string() }),
         },
-        CallKind::Speak { text, voice } => {
-            match server.speak(machine_key, me, text, voice.as_deref()).await {
-                Ok(v) => {
-                    let duration = v.get("duration_s").cloned().unwrap_or(Value::Null);
-                    json!({ "ok": true, "result": json!({ "ok": true, "duration_s": duration }).to_string() })
-                }
-                Err(err) => json!({ "ok": false, "error": err.to_string() }),
+        CallKind::Speak(call) => match server.speak(machine_key, me, call).await {
+            Ok(v) => {
+                let duration = v.get("duration_s").cloned().unwrap_or(Value::Null);
+                json!({ "ok": true, "result": json!({ "ok": true, "duration_s": duration }).to_string() })
             }
-        }
+            Err(err) => json!({ "ok": false, "error": err.to_string() }),
+        },
         CallKind::RelayReady => {
             crate::mcpready::announce(me);
             json!({ "ok": true, "result": "ready" })
@@ -1592,12 +1610,16 @@ async fn nudge_once(
     original: crate::childwatch::ChildOutcome,
     out: &mut (impl AsyncWriteExt + Unpin),
 ) -> Value {
-    let req =
-        MessageChildRequest { session_id: target.to_owned(), prompt: NUDGE_PROMPT.to_owned() };
+    let req = MessageChildRequest {
+        session_id: target.to_owned(),
+        prompt: NUDGE_PROMPT.to_owned(),
+        call_id: Some(uuid::Uuid::new_v4()),
+    };
     let handle = crate::childwatch::global().register_follow_up(target, NUDGE_PROMPT);
     let parent =
         crate::followledger::get(target).map_or_else(|| ctx.parent.clone(), |entry| entry.parent);
-    if let Err(err) = ctx.server.message_child(&ctx.machine_key, &parent, &req).await {
+    let send = || ctx.server.message_child(&ctx.machine_key, &parent, &req);
+    if let Err(err) = crate::callrepeat::until_answered(send).await {
         tracing::warn!(parent = %ctx.parent, child = %target, %err, "CctuiAgent nudge failed");
         return reply_frame(&original);
     }
@@ -1707,6 +1729,17 @@ fn spawn_follow(ctx: &FollowCtx, handle: WatchHandle, child: String) -> Joined {
     Joined::Waiting { child, rx, progress: Some(progress_out) }
 }
 
+fn unstarted_frame(err: &anyhow::Error) -> Value {
+    let unknown = err.is::<crate::callrepeat::AnswerLost>() || err.is::<reqwest::Error>();
+    let advice = if unknown {
+        ". The server did not say whether the child started: look with CctuiPeers before you \
+         call again"
+    } else {
+        ""
+    };
+    json!({ "ok": false, "error": format!("{err}{advice}") })
+}
+
 /// Spawn, follow up or reattach, up to the point there is a follow to wait on.
 async fn start_or_join(
     ctx: &FollowCtx,
@@ -1716,18 +1749,28 @@ async fn start_or_join(
     let watch = crate::childwatch::global();
     match kind {
         CallKind::Spawn(req) => {
-            let child = match ctx.server.spawn_child(&ctx.machine_key, &ctx.parent, req).await {
+            // Watched before it is asked for: with repeats, the child can be
+            // done before the first answer arrives.
+            let early = req.call_id.map(|call| {
+                let key = SpawnChildRequest::child_of(&ctx.parent, call).to_string();
+                (watch.register(&key), key)
+            });
+            let start = || ctx.server.spawn_child(&ctx.machine_key, &ctx.parent, req);
+            let child = match crate::callrepeat::until_answered(start).await {
                 Ok(child) if child.detached => {
                     return Joined::Ready(started_detached_frame(&child.session_id));
                 }
                 Ok(child) => child.session_id,
-                Err(err) => return Joined::Ready(json!({ "ok": false, "error": err.to_string() })),
+                Err(err) => return Joined::Ready(unstarted_frame(&err)),
             };
             if req.detached && ctx.proto >= 2 {
                 let line = json!({ "progress": NOT_DETACHED, "child": child });
                 let _ = write_line(out, &line).await;
             }
-            let handle = watch.register(&child);
+            let handle = match early {
+                Some((handle, key)) if key == child => handle,
+                _ => watch.register(&child),
+            };
             tracing::info!(
                 parent = %ctx.parent,
                 %child,
@@ -1742,7 +1785,8 @@ async fn start_or_join(
         }
         CallKind::Message(req) => {
             let handle = watch.register_follow_up(&req.session_id, &req.prompt);
-            if let Err(err) = ctx.server.message_child(&ctx.machine_key, &ctx.parent, req).await {
+            let send = || ctx.server.message_child(&ctx.machine_key, &ctx.parent, req);
+            if let Err(err) = crate::callrepeat::until_answered(send).await {
                 return Joined::Ready(json!({ "ok": false, "error": err.to_string() }));
             }
             tracing::info!(
@@ -1772,7 +1816,7 @@ async fn start_or_join(
         | CallKind::Outcome(_)
         | CallKind::Timer(_)
         | CallKind::Context(_)
-        | CallKind::Speak { .. }
+        | CallKind::Speak(_)
         | CallKind::RelayReady
         | CallKind::RelayWait
         | CallKind::PreviewOpen { .. }
@@ -2950,6 +2994,7 @@ mod tests {
             hook_rules: Vec::new(),
             detached: false,
             room: None,
+            call_id: None,
         });
         let note = dispatch_note(&spawn, Duration::from_hours(2));
         assert!(note.contains("spawned on model claude-opus-5[1m]"), "{note}");
@@ -2968,6 +3013,7 @@ mod tests {
             &CallKind::Message(MessageChildRequest {
                 session_id: "child-9".to_owned(),
                 prompt: "carry on".to_owned(),
+                call_id: None,
             }),
             Duration::from_mins(30),
         );
@@ -3577,12 +3623,15 @@ mod tests {
 
     #[test]
     fn a_speak_call_needs_text_within_the_cap_and_keeps_the_voice() {
-        let ok = json!({ "kind": "speak", "session_id": "p", "args": { "text": " hi ", "voice": "af_bella" } });
-        let CallKind::Speak { text, voice } = parse_call(&ok.to_string()).unwrap().kind else {
+        let ok = json!({ "kind": "speak", "session_id": "p", "args": {
+            "text": " hi ", "voice": "af_bella", "when_quiet": true, "needs_user": true,
+        } });
+        let CallKind::Speak(call) = parse_call(&ok.to_string()).unwrap().kind else {
             panic!("expected speak")
         };
-        assert_eq!(text, "hi");
-        assert_eq!(voice.as_deref(), Some("af_bella"));
+        assert_eq!(call.text, "hi");
+        assert_eq!(call.voice.as_deref(), Some("af_bella"));
+        assert!(call.when_quiet && call.needs_user && !call.replaces);
 
         let empty = json!({ "kind": "speak", "session_id": "p", "args": { "text": "  " } });
         assert!(parse_call(&empty.to_string()).unwrap_err().contains("text is required"));
@@ -4188,6 +4237,7 @@ mod tests {
         let kind = CallKind::Message(MessageChildRequest {
             session_id: child.to_owned(),
             prompt: "now fix the tests".to_owned(),
+            call_id: None,
         });
         let mut out = Vec::new();
         let joined = start_or_join(&ctx_for(&base, "parent-f"), &kind, &mut out).await;
@@ -4205,11 +4255,105 @@ mod tests {
         let kind = CallKind::Message(MessageChildRequest {
             session_id: "child-follow-up-failed".to_owned(),
             prompt: "now fix the tests".to_owned(),
+            call_id: None,
         });
         let mut out = Vec::new();
         let joined = start_or_join(&ctx_for(&base, "parent-f"), &kind, &mut out).await;
         assert!(matches!(joined, Joined::Ready(_)));
         assert!(out.is_empty(), "no child frame for an undelivered follow-up");
+    }
+
+    /// Reads requests, runs `launched` on the first and hangs up on it, as a pod
+    /// does that dies after it launched the child. Later ones are answered with
+    /// what `launched` returned.
+    async fn server_that_loses_its_first_answer(
+        launched: fn(&Value) -> String,
+    ) -> (String, Arc<Mutex<Vec<Value>>>) {
+        use tokio::io::AsyncReadExt as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            let mut child = String::new();
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = Vec::new();
+                let body = loop {
+                    let mut chunk = [0u8; 4096];
+                    let n = sock.read(&mut chunk).await.unwrap();
+                    assert!(n > 0, "the request ended early");
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).into_owned();
+                    let Some((_, body)) = text.split_once("\r\n\r\n") else { continue };
+                    if let Ok(body) = serde_json::from_str::<Value>(body) {
+                        break body;
+                    }
+                };
+                let first = child.is_empty();
+                if first {
+                    child = launched(&body);
+                }
+                log.lock().unwrap().push(body);
+                if first {
+                    continue;
+                }
+                let body = json!({ "session_id": child }).to_string();
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\
+                     Content-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(reply.as_bytes()).await.unwrap();
+                sock.flush().await.unwrap();
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    #[tokio::test]
+    async fn a_lost_answer_ends_with_the_one_child_and_its_result() {
+        let (base, seen) = server_that_loses_its_first_answer(|body| {
+            let call = serde_json::from_value(body["call_id"].clone()).unwrap();
+            let child = SpawnChildRequest::child_of("parent-l", call).to_string();
+            finish_turn(&crate::childwatch::global(), &child, "12 files");
+            child
+        })
+        .await;
+        let line = json!({
+            "kind": "spawn_agent", "session_id": "parent-l",
+            "args": { "adapter": "codex", "model": "m", "prompt": "count the files" }
+        });
+        let call = parse_call(&line.to_string()).unwrap();
+        let mut out = Vec::new();
+        let joined = start_or_join(&ctx_for(&base, "parent-l"), &call.kind, &mut out).await;
+        let Joined::Waiting { child: followed, rx, .. } = joined else {
+            panic!("the call must follow the child the first request started")
+        };
+        let asked = seen.lock().unwrap().clone();
+        assert_eq!(asked.len(), 2);
+        assert_eq!(asked[0], asked[1], "the server can only tell a repeat by its id");
+        let call = serde_json::from_value(asked[0]["call_id"].clone()).unwrap();
+        assert_eq!(followed, SpawnChildRequest::child_of("parent-l", call).to_string());
+        let frame = tokio::time::timeout(Duration::from_secs(10), rx).await.unwrap().unwrap();
+        assert!(frame["result"].as_str().unwrap().starts_with("12 files"), "{frame}");
+    }
+
+    #[tokio::test]
+    async fn a_follow_up_whose_answer_was_lost_is_sent_again_under_its_id() {
+        let child = "child-follow-up-repeated";
+        let (base, seen) = server_that_loses_its_first_answer(|_| "sent".to_owned()).await;
+        let line = json!({
+            "kind": "spawn_agent", "session_id": "parent-l",
+            "args": { "session_id": child, "prompt": "and the folders?" }
+        });
+        let call = parse_call(&line.to_string()).unwrap();
+        let mut out = Vec::new();
+        let joined = start_or_join(&ctx_for(&base, "parent-l"), &call.kind, &mut out).await;
+        assert!(matches!(joined, Joined::Waiting { .. }));
+        let sent = seen.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2);
+        assert!(sent[0]["call_id"].is_string());
+        assert_eq!(sent[0], sent[1]);
     }
 
     #[tokio::test]

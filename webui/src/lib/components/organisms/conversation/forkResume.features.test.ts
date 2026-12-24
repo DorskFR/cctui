@@ -7,10 +7,10 @@ import meta from './HeaderMeta.svelte?raw';
 describe('fork and resume follow machine spawn', () => {
 	it('gates every fork and resume entry point of the pane on the feature', () => {
 		expect(pane).toContain("const canFork = $derived(hasFeature('machine_spawn'));");
-		expect(pane).toContain('const harnessForks = $derived(canFork && p.harnessCaps.fork);');
+		expect(pane).toContain('canFork && p.harnessCaps.fork && (!archived || forksTranscript)');
 		expect(pane).toContain('const harnessResumes = $derived(canFork && p.harnessCaps.resume);');
-		expect(pane).toContain('const forkable = $derived(harnessForks && !archived);');
-		expect(pane).toContain('onfork={canFork ? fork.openDialog : undefined}');
+		expect(pane).toContain('const forkable = $derived(harnessForks && forksTranscript && !archived);');
+		expect(pane).toContain('onfork={harnessForks ? fork.openDialog : undefined}');
 		expect(pane).toContain('onFork={harnessForks ? fork.openDialog : undefined}');
 		expect(pane).toContain('onResume={harnessResumes ? sa.resume : undefined}');
 		expect(overlays).toContain('{#if forkSelect.active && canFork}');

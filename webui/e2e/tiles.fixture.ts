@@ -140,6 +140,20 @@ export async function stubApi(page: Page, sessions: unknown[], opts: StubOptions
 	return seen;
 }
 
+/** Another width for the page that is open, laid out once this resolves: checks
+ *  that only read the layout share one load. */
+export async function resize(page: Page, size: { width: number; height: number }) {
+	await page.setViewportSize(size);
+	await page.evaluate(async () => {
+		const frame = () => new Promise((done) => requestAnimationFrame(done));
+		await frame();
+		await frame();
+		const moving = document.getAnimations().filter((a) => a instanceof CSSTransition);
+		await Promise.all(moving.map((a) => a.finished.catch(() => undefined)));
+		await frame();
+	});
+}
+
 export function watch(page: Page) {
 	const errors: string[] = [];
 	page.on('pageerror', (e) => errors.push(`pageerror: ${e.message}`));

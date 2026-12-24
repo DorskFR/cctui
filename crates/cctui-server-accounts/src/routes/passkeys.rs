@@ -527,7 +527,8 @@ pub async fn test_start<S: AccountsHost>(
 }
 
 /// `POST /passkeys/test/finish` — verify, and insist the key is the caller's
-/// own. Mints nothing: this answers "does it work", not "let me in".
+/// own. Mints nothing: this answers "does it work", not "let me in". The
+/// caller's browser session counts as signed in afresh.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "test_finish", user_id = %ctx.user_id))]
 pub async fn test_finish<S: AccountsHost>(
     State(state): State<S>,
@@ -541,6 +542,7 @@ pub async fn test_finish<S: AccountsHost>(
             "that passkey belongs to another account",
         ));
     }
+    cctui_server_kernel::step_up::confirm(state.kernel_pool(), ctx.key_id).await?;
     tracing::info!(user_id = %ctx.user_id, passkey_id = %asserted.signed_in.passkey, "passkey tested");
     Ok(Json(PasskeyTestResult { label: asserted.label }))
 }

@@ -4,7 +4,7 @@ import { watch } from './tiles.fixture';
 
 test.use({
 	permissions: ['microphone'],
-	launchOptions: { args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] }
+	launchOptions: { args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', '--js-flags=--liftoff-only'] }
 });
 
 test.skip(({ browserName }) => browserName !== 'chromium', 'fake media devices are Chromium flags');

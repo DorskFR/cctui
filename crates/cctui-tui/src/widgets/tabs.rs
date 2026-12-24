@@ -3,7 +3,7 @@
 use ratatui::text::{Line, Span};
 
 use crate::app::App;
-use crate::app::slice::{self, TABS, Tab};
+use crate::app::slice::{self, tabs};
 use crate::theme;
 
 /// `1 Sessions  2 Overview  3 Machines`, the current one highlighted.
@@ -12,10 +12,9 @@ use crate::theme;
 /// slices you are not on go first, then whole tabs.
 #[must_use]
 pub fn tab_spans(app: &App, width: usize, reserve: usize) -> Vec<Span<'static>> {
-    let labelled: usize = TABS.iter().map(|t: &Tab| t.label.chars().count() + 4).sum();
+    let labelled: usize = tabs(app).map(|t| t.label.chars().count() + 4).sum();
     let show_labels = labelled + reserve <= width;
-    let groups = TABS
-        .iter()
+    let groups = tabs(app)
         .enumerate()
         .map(|(index, tab)| {
             let current = tab.slice == app.slice;
@@ -72,19 +71,20 @@ pub fn summary_spans(app: &App, width: usize) -> Vec<Span<'static>> {
     let s = slice::summary(app);
     let mark = if s.pending { "~" } else { "" };
     let word = |w: &str| if width < COMPACT_UNDER { String::new() } else { format!(" {w}") };
-    let mut spans = vec![
-        Span::styled(format!("● {mark}{}{}", s.live, word("live")), theme::active()),
-        Span::raw("  "),
-        Span::styled(
+    let mut spans =
+        vec![Span::styled(format!("● {mark}{}{}", s.live, word("live")), theme::active())];
+    if app.features.allows(crate::features::of_slice(slice::Slice::Machines)) {
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled(
             format!("▪ {}/{}{}", s.machines_online, s.machines_total, word("machines")),
             theme::dim(),
-        ),
-        Span::raw("  "),
-        Span::styled(
-            format!("{}{}", cctui_clientcore::usage::money(s.today_cost_usd), word("today")),
-            theme::cost(),
-        ),
-    ];
+        ));
+    }
+    spans.push(Span::raw("  "));
+    spans.push(Span::styled(
+        format!("{}{}", cctui_clientcore::usage::money(s.today_cost_usd), word("today")),
+        theme::cost(),
+    ));
     if s.unread > 0 {
         spans.push(Span::raw("  "));
         spans.push(Span::styled(format!("●{}{}", s.unread, word("unread")), theme::unread()));

@@ -517,8 +517,14 @@ impl Client {
 
     /// Resume an exited session. The server re-mints the gateway env, so the
     /// request carries nothing.
-    pub async fn resume(&self, session_id: &str) -> Result<(), ClientError> {
-        self.unit(Self::route("post_sessions_by_id_resume")?, &[("id", session_id)], None).await
+    ///
+    /// The id is that of the `command_result` telling how it ended; `None` from
+    /// a server that sends none.
+    pub async fn resume(&self, session_id: &str) -> Result<Option<uuid::Uuid>, ClientError> {
+        let route = Self::route("post_sessions_by_id_resume")?;
+        let answer: Option<cctui_proto::api::SpawnResponse> =
+            self.json(route, &[("id", session_id)], &[], None).await?;
+        Ok(answer.map(|answer| answer.command_id))
     }
 
     /// The model and effort lists a picker for `harness` should offer.
@@ -1070,14 +1076,16 @@ impl Client {
 
     /// Save a draft. Empty text deletes the row, as the route documents.
     /// Replaces the settings blob. `PUT /settings` is a replace, so the caller
-    /// must send the whole blob it read, patched — never just its own keys.
+    /// must send the whole blob it read, patched — never just its own keys —
+    /// and the `revision` of that read. A write in between is a `409`.
     pub async fn put_settings(
         &self,
         version: i32,
         data: Value,
+        revision: Option<String>,
     ) -> Result<SettingsPayload, ClientError> {
         let route = Self::route("put_settings")?;
-        let body = serde_json::to_value(SettingsPayload { version, data, revision: None })
+        let body = serde_json::to_value(SettingsPayload { version, data, revision })
             .map_err(|source| ClientError::Decode { route: route.id, source })?;
         self.json(route, &[], &[], Some(&body)).await
     }

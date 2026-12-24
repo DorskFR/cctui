@@ -26,7 +26,7 @@ pub(super) fn register(r: Routes) -> Routes {
         Authn::Bearer,
         ScopeAz(auth::Scope::Admin),
     )
-    .add(
+    .add_minting(
         &[Method::POST],
         "/admin/users/{id}/rotate",
         "Rotate a user's tokens (admin).",
@@ -117,7 +117,7 @@ fn machines(r: Routes) -> Routes {
         Authn::Bearer,
         ScopeAz(auth::Scope::Admin),
     )
-    .add(
+    .add_minting(
         &[Method::POST],
         "/admin/machines/{id}/rotate",
         "Rotate a machine's key (admin).",
