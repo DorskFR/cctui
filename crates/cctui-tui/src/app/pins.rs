@@ -242,17 +242,8 @@ fn refresh_list(app: &mut App) {
 
 fn move_selection(app: &mut App, delta: i32) {
     let Some(list) = app.pins.list.as_mut() else { return };
-    if list.rows.is_empty() {
-        return;
-    }
-    let end = list.rows.len() - 1;
-    list.selected = if delta < 0 {
-        list.selected.checked_sub(1).unwrap_or(end)
-    } else if list.selected >= end {
-        0
-    } else {
-        list.selected + 1
-    };
+    list.selected =
+        cctui_clientcore::mention::move_selection(list.selected, delta, list.rows.len());
 }
 
 fn selected_seq(app: &App) -> Option<i64> {

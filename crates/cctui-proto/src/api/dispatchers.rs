@@ -38,10 +38,8 @@ pub struct DispatcherInfo {
 #[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 pub struct RenameDispatcher {
     pub name: String,
-    #[serde(default)]
     #[cfg_attr(test, ts(type = "string | null", optional))]
     pub default_account: Option<String>,
-    #[serde(default)]
     #[cfg_attr(test, ts(type = "string | null", optional))]
     pub default_pool: Option<String>,
 }

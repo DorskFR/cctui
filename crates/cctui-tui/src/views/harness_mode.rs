@@ -3,21 +3,15 @@
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Margin};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Paragraph, Wrap};
 
 use crate::app::harness_mode::{MODES, Picker};
 use crate::theme;
+use crate::widgets::overlay::{frame_in, hints};
 
 pub fn draw(frame: &mut Frame, picker: &Picker) {
     let area = frame.area().inner(Margin { horizontal: 6, vertical: 4 });
-    frame.render_widget(Clear, area);
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(theme::border_focused())
-        .title(" Harness mode ");
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let inner = frame_in(frame, area, " Harness mode ");
 
     let [list_area, blurb_area, hotkeys_area] =
         Layout::vertical([Constraint::Length(4), Constraint::Fill(1), Constraint::Length(1)])
@@ -51,15 +45,6 @@ pub fn draw(frame: &mut Frame, picker: &Picker) {
         blurb_area,
     );
 
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(" ↑↓ ", theme::hotkey()),
-            Span::raw("Pick  "),
-            Span::styled("Enter ", theme::hotkey()),
-            Span::raw("Apply to every daemon  "),
-            Span::styled("Esc ", theme::hotkey()),
-            Span::raw("Cancel"),
-        ])),
-        hotkeys_area,
-    );
+    let hotkeys = [("↑↓", "Pick"), ("Enter", "Apply to every daemon"), ("Esc", "Cancel")];
+    frame.render_widget(Paragraph::new(hints(&hotkeys)), hotkeys_area);
 }

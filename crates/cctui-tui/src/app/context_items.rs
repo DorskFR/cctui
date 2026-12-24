@@ -7,6 +7,8 @@ use cctui_proto::api::context::{
     AttachContextRequest, AttachContextResponse, ContextItem, SessionContextResponse,
 };
 
+use cctui_clientcore::mention::move_selection;
+
 use super::action::{Action, Effect};
 use super::state::{App, View};
 use super::toast::Level;
@@ -220,7 +222,7 @@ pub async fn run(server: &cctui_client::Client, effect: ContextEffect) -> Vec<Ac
             .await
             .map(|_| format!("{name} deleted")),
         ContextEffect::Attach { session_id, names } => server
-            .post_as::<_, AttachContextResponse>(
+            .send_as::<_, AttachContextResponse>(
                 "post_sessions_by_id_context",
                 &[("id", session_id.as_str())],
                 &AttachContextRequest { names },
@@ -310,19 +312,15 @@ pub fn reduce_context_items(app: &mut App, action: ContextAction) -> Vec<Effect>
             Vec::new()
         }
         ContextAction::SelectNext => {
-            if let Some(b) = app.context_items.as_mut()
-                && !b.rows.is_empty()
-            {
-                b.focused = (b.focused + 1) % b.rows.len();
+            if let Some(b) = app.context_items.as_mut() {
+                b.focused = move_selection(b.focused, 1, b.rows.len());
                 b.armed_delete = None;
             }
             Vec::new()
         }
         ContextAction::SelectPrev => {
-            if let Some(b) = app.context_items.as_mut()
-                && !b.rows.is_empty()
-            {
-                b.focused = b.focused.checked_sub(1).unwrap_or(b.rows.len() - 1);
+            if let Some(b) = app.context_items.as_mut() {
+                b.focused = move_selection(b.focused, -1, b.rows.len());
                 b.armed_delete = None;
             }
             Vec::new()

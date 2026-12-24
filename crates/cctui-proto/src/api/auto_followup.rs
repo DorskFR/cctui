@@ -77,9 +77,7 @@ impl AutoFollowupSetting {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS), ts(export))]
 pub struct AutoFollowupOverride {
-    #[serde(default)]
     pub enabled: Option<bool>,
-    #[serde(default)]
     pub threshold: Option<AutoFollowupThreshold>,
 }
 

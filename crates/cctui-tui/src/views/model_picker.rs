@@ -3,21 +3,15 @@
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Margin};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
 
 use crate::app::controls::{ModelPicker, PickerColumn};
 use crate::theme;
+use crate::widgets::overlay::frame_in;
 
 pub fn draw(frame: &mut Frame, picker: &ModelPicker) {
     let area = frame.area().inner(Margin { horizontal: 10, vertical: 4 });
-    frame.render_widget(Clear, area);
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(theme::border_focused())
-        .title(format!(" Model · {} ", picker.harness));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let inner = frame_in(frame, area, &format!(" Model · {} ", picker.harness));
 
     let [lists_area, hint_area] =
         Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(inner);

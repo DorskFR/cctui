@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use cctui_client::{Client, ConversationFetch, FileRead, Page, UploadFile, WsClient};
+use cctui_client::{Client, ConversationFetch, FileRead, UploadFile, WsClient};
 use cctui_proto::drafts::{composer_draft_key, session_history_key};
 use cctui_proto::ws::AgentEvent;
 use tokio::sync::mpsc;
@@ -183,6 +183,18 @@ impl Effect {
     }
 }
 
+/// A request that failed with nobody waiting on it: only the log hears.
+fn ignored(e: &dyn std::fmt::Display, what: &'static str) -> Vec<Action> {
+    tracing::warn!(%e, "{what}");
+    Vec::new()
+}
+
+/// A request that failed after a key press, so the user is told.
+fn failed(e: &dyn std::fmt::Display, what: &'static str, toast: String) -> Vec<Action> {
+    tracing::warn!(%e, "{what}");
+    vec![Action::Toast(Level::Error, toast)]
+}
+
 /// Runs one effect, turning a panic into a toast.
 ///
 /// A side task's panic must not reach the process hook: the hook tears the
@@ -260,10 +272,7 @@ async fn run(server: &Client, ws: &WsClient, drafts: &DraftSaver, effect: Effect
         Effect::FetchIdentity => match server.me().await {
             Ok(me) => vec![Action::Auth(AuthAction::Identified(Box::new(me)))],
             Err(e) if e.is_unauthorized() => vec![Action::Auth(AuthAction::Rejected)],
-            Err(e) => {
-                tracing::warn!(%e, "identity fetch failed");
-                Vec::new()
-            }
+            Err(e) => ignored(&e, "identity fetch failed"),
         },
         Effect::FetchPendingPermissions => fetch_pending_permissions(server).await,
         Effect::LoadConversationPage { session_id, kind, claim, page, etag } => {
@@ -369,29 +378,20 @@ async fn run(server: &Client, ws: &WsClient, drafts: &DraftSaver, effect: Effect
                     Action::Toast(Level::Info, format!("renamed to \"{name}\"")),
                     Action::RefreshSessions,
                 ],
-                Err(e) => {
-                    tracing::warn!(%e, "rename failed");
-                    vec![Action::Toast(Level::Error, format!("rename failed: {e}"))]
-                }
+                Err(e) => failed(&e, "rename failed", format!("rename failed: {e}")),
             }
         }
         Effect::DetachSession { session_id } => match server.detach_session(&session_id).await {
             Ok(()) => {
                 vec![Action::Toast(Level::Info, "detached".to_owned()), Action::RefreshSessions]
             }
-            Err(e) => {
-                tracing::warn!(%e, "detach failed");
-                vec![Action::Toast(Level::Error, format!("detach failed: {e}"))]
-            }
+            Err(e) => failed(&e, "detach failed", format!("detach failed: {e}")),
         },
         Effect::KillSession { session_id } => match server.kill_session(&session_id).await {
             Ok(()) => {
                 vec![Action::Toast(Level::Info, "killed".to_owned()), Action::RefreshSessions]
             }
-            Err(e) => {
-                tracing::warn!(%e, "kill failed");
-                vec![Action::Toast(Level::Error, format!("kill failed: {e}"))]
-            }
+            Err(e) => failed(&e, "kill failed", format!("kill failed: {e}")),
         },
         Effect::Interrupt { session_id } => {
             let error = server.interrupt(&session_id).await.err();
@@ -412,10 +412,7 @@ async fn run(server: &Client, ws: &WsClient, drafts: &DraftSaver, effect: Effect
         }
         Effect::Fork { session_id, request } => match server.fork(&session_id, &request).await {
             Ok(resp) => vec![Action::Controls(ControlsAction::Forked(resp.session_id))],
-            Err(e) => {
-                tracing::warn!(%e, "fork failed");
-                vec![Action::Toast(Level::Error, format!("fork failed: {e}"))]
-            }
+            Err(e) => failed(&e, "fork failed", format!("fork failed: {e}")),
         },
         Effect::FetchHarnessModels { want, harness, machine_id, model } => {
             match server.harness_models(&harness, Some(&machine_id), &model).await {
@@ -440,19 +437,17 @@ async fn run(server: &Client, ws: &WsClient, drafts: &DraftSaver, effect: Effect
                 Ok(()) => {
                     vec![Action::Controls(ControlsAction::ModelSet { session_id, model, effort })]
                 }
-                Err(e) => {
-                    tracing::warn!(%e, "set-model failed");
-                    vec![Action::Toast(Level::Error, format!("set-model failed: {e}"))]
-                }
+                Err(e) => failed(&e, "set-model failed", format!("set-model failed: {e}")),
             }
         }
         Effect::SetAutoApprove { session_id, enabled } => {
             match server.set_auto_approve(&session_id, enabled).await {
                 Ok(()) => vec![Action::AutoApproveSet { session_id, enabled }],
-                Err(e) => {
-                    tracing::warn!(%e, "auto-approve toggle failed");
-                    vec![Action::Toast(Level::Error, "auto-approve toggle failed".to_owned())]
-                }
+                Err(e) => failed(
+                    &e,
+                    "auto-approve toggle failed",
+                    "auto-approve toggle failed".to_owned(),
+                ),
             }
         }
         Effect::ReadAttachment { session_id, path } => read_attachment(&session_id, &path).await,
@@ -497,10 +492,7 @@ async fn run(server: &Client, ws: &WsClient, drafts: &DraftSaver, effect: Effect
                         source: fileview::FileSource::Blob,
                     })]
                 }
-                Err(e) => {
-                    tracing::warn!(%e, "image fetch failed");
-                    vec![Action::Toast(Level::Error, "could not fetch the image".to_owned())]
-                }
+                Err(e) => failed(&e, "image fetch failed", "could not fetch the image".to_owned()),
             }
         }
         Effect::OpenInOsViewer { name, bytes } => {
@@ -596,10 +588,7 @@ async fn run_accounts(server: &Client, ws: &WsClient, effect: Effect) -> Vec<Act
         }
         Effect::FetchLabels => match server.labels().await {
             Ok(labels) => vec![Action::Labels(LabelAction::Loaded(labels))],
-            Err(e) => {
-                tracing::warn!(%e, "fetching labels failed");
-                Vec::new()
-            }
+            Err(e) => ignored(&e, "fetching labels failed"),
         },
         // Creating a label from a row means you wanted it on that row, so the
         // attach happens here rather than asking the user for a second gesture.
@@ -629,24 +618,21 @@ async fn run_accounts(server: &Client, ws: &WsClient, effect: Effect) -> Vec<Act
             match server.update_label(&id, name, color).await {
                 Ok(_) => refetch_labels(server).await,
                 Err(e) => {
-                    tracing::warn!(%e, "editing a label failed");
-                    vec![Action::Toast(Level::Error, "could not edit the label".to_owned())]
+                    failed(&e, "editing a label failed", "could not edit the label".to_owned())
                 }
             }
         }
         Effect::DeleteLabel { id } => match server.delete_label(&id).await {
             Ok(()) => refetch_labels(server).await,
             Err(e) => {
-                tracing::warn!(%e, "deleting a label failed");
-                vec![Action::Toast(Level::Error, "could not delete the label".to_owned())]
+                failed(&e, "deleting a label failed", "could not delete the label".to_owned())
             }
         },
         Effect::AttachLabel { session_id, label_id } => {
             match server.attach_label(&session_id, &label_id).await {
                 Ok(()) => vec![Action::Labels(LabelAction::Attached { session_id, label_id })],
                 Err(e) => {
-                    tracing::warn!(%e, "attaching a label failed");
-                    vec![Action::Toast(Level::Error, "could not attach the label".to_owned())]
+                    failed(&e, "attaching a label failed", "could not attach the label".to_owned())
                 }
             }
         }
@@ -654,8 +640,7 @@ async fn run_accounts(server: &Client, ws: &WsClient, effect: Effect) -> Vec<Act
             match server.detach_label(&session_id, &label_id).await {
                 Ok(()) => vec![Action::Labels(LabelAction::Detached { session_id, label_id })],
                 Err(e) => {
-                    tracing::warn!(%e, "detaching a label failed");
-                    vec![Action::Toast(Level::Error, "could not detach the label".to_owned())]
+                    failed(&e, "detaching a label failed", "could not detach the label".to_owned())
                 }
             }
         }
@@ -714,10 +699,7 @@ async fn run_accounts(server: &Client, ws: &WsClient, effect: Effect) -> Vec<Act
         }
         Effect::FetchRecentDirs => match server.recent_dirs().await {
             Ok(dirs) => vec![Action::Spawn(super::spawn::SpawnAction::RecentDirsLoaded(dirs))],
-            Err(e) => {
-                tracing::warn!(%e, "cannot read the recent directories");
-                Vec::new()
-            }
+            Err(e) => ignored(&e, "cannot read the recent directories"),
         },
         Effect::FetchSpawnMemory => match server.spawn_memory().await {
             Ok(payload) => {
@@ -805,10 +787,7 @@ async fn pin(server: &Client, session_id: String, seq: i64, pinned: bool) -> Vec
 async fn load_draft_index(server: &Client) -> Vec<Action> {
     match server.list_drafts().await {
         Ok(list) => vec![Action::Drafts(DraftAction::IndexLoaded(Box::new(list)))],
-        Err(e) => {
-            tracing::warn!(%e, "draft index fetch failed");
-            Vec::new()
-        }
+        Err(e) => ignored(&e, "draft index fetch failed"),
     }
 }
 
@@ -856,10 +835,7 @@ async fn fetch_pending_permissions(server: &Client) -> Vec<Action> {
             vec![Action::Attention(AttentionAction::PendingPermissionsLoaded(items))]
         }
         Err(e) if e.is_unauthorized() => vec![Action::Auth(AuthAction::Rejected)],
-        Err(e) => {
-            tracing::warn!(%e, "pending permission fetch failed");
-            Vec::new()
-        }
+        Err(e) => ignored(&e, "pending permission fetch failed"),
     }
 }
 
@@ -887,8 +863,7 @@ async fn load_conversation_page(
     page: PageRequest,
     etag: Option<&str>,
 ) -> Vec<Action> {
-    let request = Page { before: page.before, after: page.after, limit: page.limit };
-    let fetch = match server.conversation(session_id, request, etag).await {
+    let fetch = match server.conversation(session_id, page, etag).await {
         Ok(fetch) => fetch,
         Err(e) => {
             tracing::warn!(%e, session_id, "conversation fetch failed");
@@ -1139,10 +1114,7 @@ fn open_in_os_viewer(name: &str, bytes: &[u8]) {
 async fn refetch_labels(server: &Client) -> Vec<Action> {
     match server.labels().await {
         Ok(labels) => vec![Action::Labels(LabelAction::Loaded(labels))],
-        Err(e) => {
-            tracing::warn!(%e, "refetching labels failed");
-            Vec::new()
-        }
+        Err(e) => ignored(&e, "refetching labels failed"),
     }
 }
 

@@ -75,25 +75,14 @@ impl ModelPicker {
         !self.loading && self.selected_model().is_some_and(|m| !m.disabled)
     }
 
-    fn move_cursor(&mut self, delta: isize) {
+    fn move_cursor(&mut self, delta: i32) {
         let (index, len) = match self.column {
             PickerColumn::Model => (&mut self.model_index, self.models.len()),
             PickerColumn::Effort => (&mut self.effort_index, self.efforts.len()),
         };
-        if len == 0 {
-            return;
+        if len > 0 {
+            *index = cctui_clientcore::mention::move_selection(*index, delta, len);
         }
-        let last = len - 1;
-        *index = match delta {
-            d if d < 0 => index.checked_sub(1).unwrap_or(last),
-            _ => {
-                if *index >= last {
-                    0
-                } else {
-                    *index + 1
-                }
-            }
-        };
     }
 }
 
