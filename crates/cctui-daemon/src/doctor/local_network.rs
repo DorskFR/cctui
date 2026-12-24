@@ -566,7 +566,7 @@ pub struct Check {
 pub async fn check(server_url: Option<&str>) -> Option<Check> {
     let check = inspect(server_url).await;
     if cfg!(target_os = "macos") && check.is_none() {
-        println!("local network (claude): {} unreadable", RULE_PLIST);
+        println!("local network (claude): {RULE_PLIST} unreadable");
     }
     check
 }

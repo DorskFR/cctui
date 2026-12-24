@@ -135,7 +135,7 @@ async fn register_failure_names_the_variable_and_ref_not_a_value() {
 #[tokio::test]
 async fn ttl_refresh_rotates_only_refs_with_a_ttl() {
     let fixture = Fixture::start().await;
-    let ttl = ttl_env(&[("CCTUI_SECRETS_TTL_DATABASE_URL", "1")]);
+    let ttl = ttl_env(&[("CCTUI_SECRETS_TTL_DATABASE_URL", "60")]);
     let registry = registry_for(&fixture, ttl);
     let mut with_ttl = Vec::new();
     for kind in KINDS {
@@ -151,7 +151,9 @@ async fn ttl_refresh_rotates_only_refs_with_a_ttl() {
     fixture.set("ttl-off", "v2");
 
     assert_eq!(registry.reload_due().await, ReloadReport::default(), "TTL not elapsed yet");
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    tokio::time::resume();
     assert_eq!(registry.reload_due().await, ReloadReport { changed: 4, unchanged: 0, failed: 0 });
     for (kind, secret) in &with_ttl {
         assert_eq!(&*secret.get(), "v2", "{kind}");

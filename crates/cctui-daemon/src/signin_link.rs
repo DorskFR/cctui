@@ -67,10 +67,10 @@ pub fn replay(adapter_id: &str, local_id: &str, tx: &mpsc::Sender<(String, Adapt
 }
 
 fn recent(local_id: &str, now: Instant) -> Option<String> {
-    let watches = watches();
-    let watch = watches.get(local_id)?;
-    let fresh = watch.seen_at.is_some_and(|at| now.duration_since(at) < REPLAY_FOR);
-    fresh.then(|| watch.seen.back().cloned()).flatten()
+    watches()
+        .get(local_id)
+        .filter(|w| w.seen_at.is_some_and(|at| now.duration_since(at) < REPLAY_FOR))
+        .and_then(|w| w.seen.back().cloned())
 }
 
 /// Reads the raw chunk; the queued event still goes through the scrub.
@@ -124,7 +124,10 @@ fn complete_sign_in_urls(text: &str) -> Vec<&str> {
     let mut out: Vec<&str> = Vec::new();
     for url in sign_in_urls(text) {
         let end = url.as_ptr() as usize - text.as_ptr() as usize + url.len();
-        if !text[end..].trim_start().is_empty() && !out.contains(&url) {
+        // Punctuation that ends the match so far can still belong to the URL.
+        let after =
+            text[end..].trim_start_matches(|c: char| u8::try_from(c).is_ok_and(is_url_char));
+        if !after.trim_start().is_empty() && !out.contains(&url) {
             out.push(url);
         }
     }
