@@ -19,6 +19,7 @@ use cctui_server_kernel::events::{DEFAULT_RETENTION_DAYS, RETENTION_KEY};
 use crate::state::AppState;
 use cctui_server_kernel::auth::{AuthContext, Scope};
 use cctui_server_kernel::error::AppError;
+use cctui_server_kernel::store::settings::instance_setting;
 use cctui_server_sessions::uploads::UploadCaps;
 
 const SPAWN_KEY: &str = "spawn_defaults";
@@ -39,13 +40,7 @@ use cctui_server_dispatch::spawn_defaults::resolve_spawn_defaults;
 use cctui_server_voice::routes::speech_error;
 
 async fn stored<T: serde::de::DeserializeOwned>(pool: &sqlx::PgPool, key: &str) -> Option<T> {
-    sqlx::query_scalar::<_, serde_json::Value>("SELECT value FROM instance_settings WHERE key = $1")
-        .bind(key)
-        .fetch_optional(pool)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|v| serde_json::from_value(v).ok())
+    instance_setting(pool, key).await.ok().flatten().and_then(|v| serde_json::from_value(v).ok())
 }
 
 async fn store(
@@ -89,7 +84,7 @@ pub async fn spawn_default_capability(state: &AppState) -> cctui_proto::api::Spa
 }
 
 fn validate_spawn_defaults(v: SpawnDefaults) -> Result<SpawnDefaults, AppError> {
-    let bad = |msg: &str| AppError::new(StatusCode::BAD_REQUEST, msg);
+    let bad = |msg: &str| AppError::bad_request(msg);
     if v.max_children == Some(0) {
         return Err(bad("max_children must be a positive integer"));
     }
@@ -138,12 +133,7 @@ pub fn resolve_upstream_hosts(
 }
 
 async fn read_upstream_hosts(pool: &sqlx::PgPool) -> Result<UpstreamHostsInfo, sqlx::Error> {
-    let raw = sqlx::query_scalar::<_, serde_json::Value>(
-        "SELECT value FROM instance_settings WHERE key = $1",
-    )
-    .bind(UPSTREAM_KEY)
-    .fetch_optional(pool)
-    .await?;
+    let raw = instance_setting(pool, UPSTREAM_KEY).await?;
     let settings = raw.and_then(|v| serde_json::from_value(v).ok());
     Ok(resolve_upstream_hosts(settings, cctui_server_kernel::outbound::env_upstream_entries()))
 }
@@ -174,7 +164,7 @@ fn validate_upstream_hosts(raw: &[String]) -> Result<Vec<String>, AppError> {
     let mut out: Vec<String> = Vec::new();
     for entry in raw.iter().filter(|e| !e.trim().is_empty()) {
         let host = cctui_server_kernel::outbound::normalize_allowlist_entry(entry)
-            .map_err(|e| AppError::new(StatusCode::BAD_REQUEST, e))?;
+            .map_err(AppError::bad_request)?;
         if !out.contains(&host) {
             out.push(host);
         }
@@ -224,7 +214,7 @@ fn upload_caps_info(stored: Option<UploadCaps>) -> UploadCapsInfo {
 /// of the 413 `parse_upload_multipart` raises, so it needs the env var and a
 /// restart first.
 pub fn validate_upload_caps(caps: UploadCaps, body_limit: u64) -> Result<UploadCaps, AppError> {
-    let bad = |msg: String| AppError::new(StatusCode::BAD_REQUEST, msg);
+    let bad = |msg: String| AppError::bad_request(msg);
     if caps.max_files == 0 {
         return Err(bad("max_files must be a positive integer".into()));
     }
@@ -310,20 +300,15 @@ fn event_retention_info(saved: Option<&serde_json::Value>) -> EventRetentionInfo
 
 fn validate_event_retention(days: u32) -> Result<u32, AppError> {
     if days > MAX_RETENTION_DAYS {
-        return Err(AppError::new(
-            StatusCode::BAD_REQUEST,
-            format!("days must be between 0 (keep forever) and {MAX_RETENTION_DAYS}"),
-        ));
+        return Err(AppError::bad_request(format!(
+            "days must be between 0 (keep forever) and {MAX_RETENTION_DAYS}"
+        )));
     }
     Ok(days)
 }
 
 async fn read_event_retention(pool: &sqlx::PgPool) -> Result<EventRetentionInfo, sqlx::Error> {
-    let saved: Option<serde_json::Value> =
-        sqlx::query_scalar("SELECT value FROM instance_settings WHERE key = $1")
-            .bind(RETENTION_KEY)
-            .fetch_optional(pool)
-            .await?;
+    let saved = instance_setting(pool, RETENTION_KEY).await?;
     Ok(event_retention_info(saved.as_ref()))
 }
 
@@ -357,11 +342,7 @@ fn room_limit_info(saved: Option<&serde_json::Value>) -> RoomLimitInfo {
 }
 
 async fn read_room_limit(pool: &sqlx::PgPool) -> Result<RoomLimitInfo, sqlx::Error> {
-    let saved: Option<serde_json::Value> =
-        sqlx::query_scalar("SELECT value FROM instance_settings WHERE key = $1")
-            .bind(rooms::MEMBER_LIMIT_KEY)
-            .fetch_optional(pool)
-            .await?;
+    let saved = instance_setting(pool, rooms::MEMBER_LIMIT_KEY).await?;
     Ok(room_limit_info(saved.as_ref()))
 }
 
@@ -381,10 +362,10 @@ pub async fn update_room_limit(
     admin(&ctx)?;
     let value = req.max_members.map(serde_json::Value::from);
     if value.as_ref().is_some_and(|v| rooms::parse_member_limit(v).is_none()) {
-        return Err(AppError::new(
-            StatusCode::BAD_REQUEST,
-            format!("max_members must be between 2 and {}", rooms::MEMBER_LIMIT_CEILING),
-        ));
+        return Err(AppError::bad_request(format!(
+            "max_members must be between 2 and {}",
+            rooms::MEMBER_LIMIT_CEILING
+        )));
     }
     store(&state.pool, rooms::MEMBER_LIMIT_KEY, value).await?;
     Ok(Json(read_room_limit(&state.pool).await?))
@@ -436,8 +417,7 @@ fn speech_info(row: Option<&SpeechRow>) -> SpeechSettingsInfo {
 }
 
 fn stale_speech() -> AppError {
-    AppError::new(
-        StatusCode::CONFLICT,
+    AppError::conflict(
         "speech settings were changed elsewhere since this form loaded; reload and try again",
     )
 }
@@ -557,7 +537,7 @@ const STT_PART_MS: std::ops::RangeInclusive<u32> = 1_000..=28_000;
 const SPEECH_FORMATS: &[&str] = &["opus", "mp3", "aac", "flac", "wav", "pcm"];
 
 fn validate_speech(c: SpeechConfig) -> Result<SpeechConfig, AppError> {
-    let bad = |msg: String| AppError::new(StatusCode::BAD_REQUEST, msg);
+    let bad = |msg: String| AppError::bad_request(msg);
     let trim = |s: &str| s.trim().to_owned();
     let c = SpeechConfig {
         enabled: c.enabled,
@@ -617,7 +597,7 @@ fn validate_speech(c: SpeechConfig) -> Result<SpeechConfig, AppError> {
 fn validate_speech_key(raw: &str) -> Result<String, AppError> {
     let key = raw.trim();
     if key.is_empty() || key.len() > 4096 || key.chars().any(char::is_whitespace) {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "api_key must be a single token"));
+        return Err(AppError::bad_request("api_key must be a single token"));
     }
     Ok(key.to_owned())
 }
@@ -689,10 +669,10 @@ async fn check_tts_voice(config: &SpeechConfig, key: Option<String>) -> Result<(
     if voices.is_empty() || voices.contains(&config.tts_voice) {
         return Ok(());
     }
-    Err(AppError::new(
-        StatusCode::BAD_REQUEST,
-        format!("tts_voice {} is not a voice of {}", config.tts_voice, config.tts_model),
-    ))
+    Err(AppError::bad_request(format!(
+        "tts_voice {} is not a voice of {}",
+        config.tts_voice, config.tts_model
+    )))
 }
 
 pub async fn speech_client(

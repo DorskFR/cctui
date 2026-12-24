@@ -41,15 +41,12 @@ pub fn resolve_spawn_defaults(settings: SpawnDefaults, env: SpawnDefaults) -> Sp
 
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "read"))]
 pub async fn read(pool: &sqlx::PgPool, env: SpawnDefaults) -> SpawnDefaultsInfo {
-    let settings = sqlx::query_scalar::<_, serde_json::Value>(
-        "SELECT value FROM instance_settings WHERE key = 'spawn_defaults'",
-    )
-    .fetch_optional(pool)
-    .await
-    .ok()
-    .flatten()
-    .and_then(|v| serde_json::from_value(v).ok())
-    .unwrap_or_default();
+    let settings = cctui_server_kernel::store::settings::instance_setting(pool, "spawn_defaults")
+        .await
+        .ok()
+        .flatten()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
     resolve_spawn_defaults(settings, env)
 }
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "capability"))]

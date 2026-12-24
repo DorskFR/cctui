@@ -7,6 +7,7 @@ use cctui_proto::api::{ApiError, SpawnRequest};
 use cctui_server_kernel::auth::AuthContext;
 use cctui_server_kernel::error::AppError;
 use cctui_server_kernel::resource_owners::{Shareable, shareable_owner};
+use cctui_server_kernel::store::spawn_capabilities;
 use uuid::Uuid;
 fn bad_request(message: impl Into<String>) -> (StatusCode, Json<ApiError>) {
     (StatusCode::BAD_REQUEST, Json(ApiError { error: message.into() }))
@@ -105,12 +106,8 @@ pub async fn persist_spawn_capability(
         cap.max_permission_mode
             .map_or(launched, |c| cctui_proto::adapter::PermissionMode::stricter(c, launched)),
     );
-    if let Err(e) = cctui_server_kernel::store::spawn_capabilities::upsert(
-        state.launch_state().pool(),
-        token_session_id,
-        &cap,
-    )
-    .await
+    if let Err(e) =
+        spawn_capabilities::upsert(state.launch_state().pool(), token_session_id, &cap).await
     {
         tracing::error!(
             session = %token_session_id,
@@ -377,13 +374,13 @@ pub async fn require_machine_read(
         pool,
     )
     .await?
-    .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "machine not found"))?;
+    .ok_or_else(|| AppError::not_found("machine not found"))?;
     if !ctx.is_admin()
         && ctx.user_id != owner
         && !cctui_server_kernel::store::shares::granted(pool, "machine", machine, ctx.user_id)
             .await?
     {
-        return Err(AppError::new(StatusCode::FORBIDDEN, "not your machine"));
+        return Err(AppError::forbidden("not your machine"));
     }
     Ok(())
 }

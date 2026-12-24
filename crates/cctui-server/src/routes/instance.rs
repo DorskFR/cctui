@@ -40,10 +40,9 @@ fn normalize(raw: Option<&str>) -> Result<Option<String>, AppError> {
         return Ok(None);
     }
     if trimmed.chars().count() > NAME_MAX_CHARS {
-        return Err(AppError::new(
-            StatusCode::BAD_REQUEST,
-            format!("name must be at most {NAME_MAX_CHARS} characters"),
-        ));
+        return Err(AppError::bad_request(format!(
+            "name must be at most {NAME_MAX_CHARS} characters"
+        )));
     }
     Ok(Some(trimmed))
 }
@@ -51,15 +50,12 @@ fn normalize(raw: Option<&str>) -> Result<Option<String>, AppError> {
 /// The stored deployment name, `None` when unset or on a read error (the
 /// header degrades to the bare brand rather than failing the version call).
 pub async fn read_name(pool: &sqlx::PgPool) -> Option<String> {
-    sqlx::query_scalar::<_, serde_json::Value>(
-        "SELECT value FROM instance_settings WHERE key = 'name'",
-    )
-    .fetch_optional(pool)
-    .await
-    .ok()
-    .flatten()
-    .and_then(|v| v.as_str().map(str::to_owned))
-    .filter(|s| !s.is_empty())
+    cctui_server_kernel::store::settings::instance_setting(pool, "name")
+        .await
+        .ok()
+        .flatten()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .filter(|s| !s.is_empty())
 }
 
 pub async fn update(
@@ -87,14 +83,11 @@ pub async fn update(
 
 /// The target stored by the admin form, `None` when unset or unreadable.
 async fn stored_self_update_target(pool: &sqlx::PgPool) -> Option<SelfUpdateTarget> {
-    sqlx::query_scalar::<_, serde_json::Value>(
-        "SELECT value FROM instance_settings WHERE key = 'self_update'",
-    )
-    .fetch_optional(pool)
-    .await
-    .ok()
-    .flatten()
-    .and_then(|v| serde_json::from_value(v).ok())
+    cctui_server_kernel::store::settings::instance_setting(pool, "self_update")
+        .await
+        .ok()
+        .flatten()
+        .and_then(|v| serde_json::from_value(v).ok())
 }
 
 /// `CCTUI_SELF_UPDATE_MACHINE` + `CCTUI_SELF_UPDATE_DIR` fallback; the machine
@@ -176,7 +169,7 @@ pub async fn update_self_update_target(
                     .fetch_optional(&state.pool)
                     .await?;
             if exists.is_none() {
-                return Err(AppError::new(StatusCode::NOT_FOUND, "machine not found"));
+                return Err(AppError::not_found("machine not found"));
             }
             sqlx::query(
                 "INSERT INTO instance_settings (key, value, updated_at) VALUES ('self_update', $1, now()) \

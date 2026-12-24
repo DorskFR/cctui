@@ -472,9 +472,7 @@ pub const DEFAULT_RETENTION_DAYS: i64 = 90;
 
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "retention_days"))]
 pub async fn retention_days(pool: &sqlx::PgPool) -> i64 {
-    sqlx::query_scalar::<_, Value>("SELECT value FROM instance_settings WHERE key = $1")
-        .bind(RETENTION_KEY)
-        .fetch_optional(pool)
+    crate::store::settings::instance_setting(pool, RETENTION_KEY)
         .await
         .ok()
         .flatten()

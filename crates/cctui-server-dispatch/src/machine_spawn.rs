@@ -2,8 +2,10 @@
 use crate::hooks::{DispatchAccountResolution, DispatchAccountStore, DispatchMint, DispatchUsage};
 use axum::Json;
 use axum::http::StatusCode;
-use cctui_proto::api::{ApiError, SpawnRequest};
-use cctui_server_kernel::accounts_types::{AccountResolutionContext, MintContext, UsageContext};
+use cctui_proto::api::{ApiError, SpawnRequest, soft_limit};
+use cctui_server_kernel::accounts_types::{
+    AccountResolutionContext, MintContext, Pick, UsageContext, pick,
+};
 use cctui_server_kernel::error::{AppError, DB_ERROR};
 use uuid::Uuid;
 
@@ -401,7 +403,7 @@ pub async fn auto_account_name_scoped(
         .zip(effective)
         .filter(|(_, provider)| {
             let (catalog, aliases) = catalogs.get(provider).copied().unwrap_or((None, None));
-            cctui_server_kernel::accounts_types::pick::serves_model(family, catalog, aliases, model)
+            pick::serves_model(family, catalog, aliases, model)
         })
         .unzip();
     if rows.is_empty() {
@@ -424,10 +426,7 @@ pub async fn auto_account_name_scoped(
         .zip(&effective)
         .map(|((r, usage), provider)| cctui_server_kernel::accounts_types::Candidate {
             name: r.1.clone(),
-            windows: usage
-                .as_ref()
-                .map(cctui_proto::api::soft_limit::normalize_usage_windows)
-                .unwrap_or_default(),
+            windows: usage.as_ref().map(soft_limit::normalize_usage_windows).unwrap_or_default(),
             limits: cctui_proto::api::soft_limit::SoftLimits::from_json(r.3.as_ref()),
             usage_known: usage.is_some(),
             in_flight: in_flight.get(provider).copied().unwrap_or(0),
@@ -435,17 +434,8 @@ pub async fn auto_account_name_scoped(
         })
         .collect();
 
-    match cctui_server_kernel::accounts_types::pick::pick_account(
-        &candidates,
-        model,
-        chrono::Utc::now(),
-    ) {
-        cctui_server_kernel::accounts_types::Pick::Chosen {
-            name,
-            headroom_pct,
-            score,
-            resets_at,
-        } => {
+    match pick::pick_account(&candidates, model, chrono::Utc::now()) {
+        Pick::Chosen { name, headroom_pct, score, resets_at } => {
             let in_flight = candidates.iter().find(|c| c.name == name).map_or(0, |c| c.in_flight);
             tracing::info!(
                 %user_id, account = %name, family = family.label(), headroom_pct, score,
@@ -454,7 +444,7 @@ pub async fn auto_account_name_scoped(
             );
             Ok(Some(name))
         }
-        cctui_server_kernel::accounts_types::Pick::Exhausted(blocked) => {
+        Pick::Exhausted(blocked) => {
             let detail = blocked
                 .iter()
                 .map(|b| format!("{}: {}", b.name, b.reason))
@@ -462,7 +452,7 @@ pub async fn auto_account_name_scoped(
                 .join("; ");
             Err(bad_request(format!("no account has allocation left for this session ({detail})")))
         }
-        cctui_server_kernel::accounts_types::Pick::None => Ok(None),
+        Pick::None => Ok(None),
     }
 }
 

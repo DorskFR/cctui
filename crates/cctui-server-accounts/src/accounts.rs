@@ -217,9 +217,6 @@ macro_rules! account_select {
     };
 }
 
-/// The SQL of `account_select!`.
-pub const ACCOUNT_SELECT: &str = account_select!();
-
 /// Fetch one account (owner-scoped: `owner` NULL = admin sees all) with its
 /// providers. `Ok(None)` = no such account for that scope.
 #[tracing::instrument(
@@ -293,33 +290,30 @@ pub fn build_soft_limits_json(
         if let Some(c) = cap
             && !(0..=100).contains(&c)
         {
-            return Err(AppError::new(StatusCode::BAD_REQUEST, "soft-limit cap must be 0-100"));
+            return Err(AppError::bad_request("soft-limit cap must be 0-100"));
         }
         // Below 1x is a cap tighter than an even spend, which would refuse an
         // idle-then-work account forever; above 100x can never trigger.
         if let Some(p) = pace_cap
             && (!p.is_finite() || !(1.0..=100.0).contains(&p))
         {
-            return Err(AppError::new(
-                StatusCode::BAD_REQUEST,
-                "soft-limit pace_cap must be 1-100",
-            ));
+            return Err(AppError::bad_request("soft-limit pace_cap must be 1-100"));
         }
         if let Some(c) = cap_usd
             && (!c.is_finite() || c < 0.0)
         {
-            return Err(AppError::new(StatusCode::BAD_REQUEST, "soft-limit cap_usd must be >= 0"));
+            return Err(AppError::bad_request("soft-limit cap_usd must be >= 0"));
         }
         if let Some(b) = bypass
             && b < 0
         {
-            return Err(AppError::new(StatusCode::BAD_REQUEST, "soft-limit bypass must be >= 0"));
+            return Err(AppError::bad_request("soft-limit bypass must be >= 0"));
         }
         if cap.is_none() && cap_usd.is_none() && bypass.is_none() && pace_cap.is_none() {
             return Ok(());
         }
         let Some(canon) = cctui_proto::api::soft_limit::canonicalize_key(key) else {
-            return Err(AppError::new(StatusCode::BAD_REQUEST, "unknown soft-limit window key"));
+            return Err(AppError::bad_request("unknown soft-limit window key"));
         };
         // A dollar cap belongs only to a dollar window, and vice versa: storing
         // the wrong one would read as an unenforceable cap in the UI.
@@ -354,7 +348,7 @@ pub fn build_soft_limits_json(
             insert(key, cap, cap_usd, bypass, pace_cap)?;
         }
     } else if map.is_some_and(|v| !v.is_null()) {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "soft_limits must be an object"));
+        return Err(AppError::bad_request("soft_limits must be an object"));
     } else {
         // No map supplied — fold the legacy scalar fields.
         insert(
@@ -385,7 +379,7 @@ pub fn build_rate_limits_json(
 ) -> Result<Option<serde_json::Value>, AppError> {
     let Some(map) = map.filter(|v| !v.is_null()) else { return Ok(None) };
     let Some(obj) = map.as_object() else {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "rate_limits must be an object"));
+        return Err(AppError::bad_request("rate_limits must be an object"));
     };
     let mut out = serde_json::Map::new();
     for key in ["rpm", "tpm"] {
@@ -393,10 +387,7 @@ pub fn build_rate_limits_json(
             None | Some(serde_json::Value::Null) => {}
             Some(v) => {
                 let Some(n) = v.as_u64() else {
-                    return Err(AppError::new(
-                        StatusCode::BAD_REQUEST,
-                        "rate limit must be a whole number >= 0",
-                    ));
+                    return Err(AppError::bad_request("rate limit must be a whole number >= 0"));
                 };
                 if n > 0 {
                     out.insert(key.to_owned(), serde_json::json!(n));
@@ -411,13 +402,10 @@ pub fn build_rate_limits_json(
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "check_base_url"))]
 pub async fn check_base_url(raw: &str) -> Result<(), AppError> {
     cctui_server_kernel::outbound::validate_upstream_url(raw).await.map_err(|e| {
-        AppError::new(
-            StatusCode::BAD_REQUEST,
-            format!(
-                "base_url {e}; an admin can allow a trusted host in Settings \
+        AppError::bad_request(format!(
+            "base_url {e}; an admin can allow a trusted host in Settings \
                      (allowed upstream hosts) or with CCTUI_UPSTREAM_ALLOWED_HOSTS"
-            ),
-        )
+        ))
     })
 }
 
@@ -525,9 +513,7 @@ pub fn normalize_emoji(raw: &str) -> Result<Option<String>, &'static str> {
 
 /// [`normalize_emoji`] as an API-level check.
 pub fn emoji_field(raw: Option<&str>) -> Result<Option<String>, AppError> {
-    raw.map_or(Ok(None), |v| {
-        normalize_emoji(v).map_err(|msg| AppError::new(StatusCode::BAD_REQUEST, msg))
-    })
+    raw.map_or(Ok(None), |v| normalize_emoji(v).map_err(AppError::bad_request))
 }
 
 /// Validate a pasted `settings_json` blob before persisting it via the settings catalog:
@@ -541,10 +527,9 @@ pub fn validate_settings_json(provider: &str, value: &serde_json::Value) -> Resu
         return Ok(());
     }
     let detail = report.violations.iter().map(|v| v.key.as_str()).collect::<Vec<_>>().join(", ");
-    Err(AppError::new(
-        StatusCode::BAD_REQUEST,
-        format!("settings_json rejected — not settable per-account: {detail}"),
-    ))
+    Err(AppError::bad_request(format!(
+        "settings_json rejected — not settable per-account: {detail}"
+    )))
 }
 
 /// Validate account environment variables before encryption.
@@ -568,7 +553,7 @@ pub fn validate_env_json<S: std::hash::BuildHasher>(
         .map(|v| format!("{}: {}", v.key, v.reason))
         .collect::<Vec<_>>()
         .join("; ");
-    Err(AppError::new(StatusCode::BAD_REQUEST, format!("env_json rejected — {detail}")))
+    Err(AppError::bad_request(format!("env_json rejected — {detail}")))
 }
 
 /// Decrypt a stored `env_json` blob to its var NAMES only (sorted), never the values.
@@ -635,7 +620,7 @@ pub async fn prepare_provider_write(
     key: &[u8],
 ) -> Result<ProviderWrite, AppError> {
     let Some(provider) = spec.provider.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "provider required"));
+        return Err(AppError::bad_request("provider required"));
     };
     if !matches!(
         provider,
@@ -646,8 +631,7 @@ pub async fn prepare_provider_write(
             | "fireworks"
             | "google"
     ) {
-        return Err(AppError::new(
-            StatusCode::BAD_REQUEST,
+        return Err(AppError::bad_request(
             "provider must be anthropic|openai|anthropic-compatible|openai-compatible|fireworks|google",
         ));
     }
@@ -672,10 +656,7 @@ pub async fn prepare_provider_write(
             Some(b) => Some(b),
             None if builtin_upstream => None,
             None => {
-                return Err(AppError::new(
-                    StatusCode::BAD_REQUEST,
-                    "base_url required for a compatible endpoint",
-                ));
+                return Err(AppError::bad_request("base_url required for a compatible endpoint"));
             }
         };
         if let Some(b) = base {
@@ -684,10 +665,7 @@ pub async fn prepare_provider_write(
         let scheme = spec.auth_scheme.as_deref().map(str::trim).filter(|s| !s.is_empty());
         let scheme = scheme.unwrap_or(if google { "api_key" } else { "bearer" });
         if !matches!(scheme, "bearer" | "api_key") {
-            return Err(AppError::new(
-                StatusCode::BAD_REQUEST,
-                "auth_scheme must be bearer|api_key",
-            ));
+            return Err(AppError::bad_request("auth_scheme must be bearer|api_key"));
         }
         // A static credential is optional (an open proxy accepts any value); when
         // absent we still store a dummy so the gateway has a bearer to forward.
@@ -704,7 +682,7 @@ pub async fn prepare_provider_write(
     } else {
         let refresh = spec.refresh_token.as_deref().map(str::trim).filter(|s| !s.is_empty());
         let Some(refresh) = refresh else {
-            return Err(AppError::new(StatusCode::BAD_REQUEST, "refresh_token required"));
+            return Err(AppError::bad_request("refresh_token required"));
         };
         enc_refresh = Some(cctui_crypto::encrypt(refresh, key));
         enc_access = spec.access_token.as_deref().map(|t| cctui_crypto::encrypt(t, key));
@@ -772,16 +750,13 @@ pub fn validate_usage_probe(
         return Ok(None);
     }
     if !compatible {
-        return Err(AppError::new(
-            StatusCode::BAD_REQUEST,
-            "usage_probe is only settable on a compatible provider",
-        ));
+        return Err(AppError::bad_request("usage_probe is only settable on a compatible provider"));
     }
     if crate::usage_probe::probe(id).is_none() {
-        return Err(AppError::new(
-            StatusCode::BAD_REQUEST,
-            format!("unknown usage_probe; expected one of {}", crate::usage_probe::ids().join("|")),
-        ));
+        return Err(AppError::bad_request(format!(
+            "unknown usage_probe; expected one of {}",
+            crate::usage_probe::ids().join("|")
+        )));
     }
     Ok(Some(id.to_owned()))
 }
@@ -793,7 +768,7 @@ pub fn validate_usage_probe(
 /// `thinking_display` is dropped: the gateway forwards bytes verbatim and cannot apply it.
 pub fn validate_provider_settings(v: &serde_json::Value) -> Result<serde_json::Value, AppError> {
     v.as_object().map_or_else(
-        || Err(AppError::new(StatusCode::BAD_REQUEST, "provider_settings must be a JSON object")),
+        || Err(AppError::bad_request("provider_settings must be a JSON object")),
         |obj| {
             let mut obj = obj.clone();
             obj.remove("thinking_display");
@@ -912,7 +887,7 @@ pub async fn get_account(
     fetch_account_info(state, id, ctx.owner_filter())
         .await?
         .map(Json)
-        .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "no such account"))
+        .ok_or_else(|| AppError::not_found("no such account"))
 }
 
 /// `POST /api/v1/accounts` — register an account identity, optionally with its
@@ -927,7 +902,7 @@ pub async fn create_account(
     let uid = resolve_owner(ctx, req.user_id)
         .map_err(|(s, Json(v))| AppError::new(s, v["error"].as_str().unwrap_or_default()))?;
     if req.name.trim().is_empty() {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "name required"));
+        return Err(AppError::bad_request("name required"));
     }
     let emoji = emoji_field(req.emoji.as_deref())?;
     let enc_env = encrypt_env(req.env_json.as_ref(), &state.vault_key())?;
@@ -951,13 +926,7 @@ pub async fn create_account(
     .await
     {
         Ok(id) => id,
-        Err(sqlx::Error::Database(db)) if db.is_unique_violation() => {
-            return Err(AppError::new(
-                StatusCode::CONFLICT,
-                "an account with that name already exists",
-            ));
-        }
-        Err(e) => return Err(AppError::from(e)),
+        Err(e) => return Err(AppError::or_conflict(e, "an account with that name already exists")),
     };
     if let Some(w) = &provider_write
         && let Err(e) = insert_provider(&mut tx, uid, account_id, w).await
@@ -994,24 +963,20 @@ pub async fn update_account(
         || req.settings_json.is_some()
         || req.defaults.is_some()
     {
-        return Err(AppError::new(
-            StatusCode::BAD_REQUEST,
+        return Err(AppError::bad_request(
             "provider fields moved: use PATCH /api/v1/accounts/:id/providers/:provider_id",
         ));
     }
     if let Some(name) = req.name.as_deref()
         && name.trim().is_empty()
     {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "name required"));
+        return Err(AppError::bad_request("name required"));
     }
     let name = req.name.as_deref().map(str::trim).map(str::to_owned);
     if let Some(w) = req.pool_weight
         && !(w.is_finite() && w > 0.0)
     {
-        return Err(AppError::new(
-            StatusCode::BAD_REQUEST,
-            "pool_weight must be a positive number",
-        ));
+        return Err(AppError::bad_request("pool_weight must be a positive number"));
     }
     // emoji: provided → set (a blank string clears it); absent → unchanged.
     let emoji_provided = req.emoji.is_some();
@@ -1054,7 +1019,7 @@ pub async fn update_account(
         if name.is_none() && !env_provided && !emoji_provided {
             let info = fetch_account_info(state, id, None)
                 .await?
-                .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "no such account"))?;
+                .ok_or_else(|| AppError::not_found("no such account"))?;
             return Ok(Json(info));
         }
     }
@@ -1079,18 +1044,13 @@ pub async fn update_account(
     .bind(&emoji)
     .fetch_optional(state.pool())
     .await
-    .map_err(|e| match e {
-        sqlx::Error::Database(db) if db.is_unique_violation() => {
-            AppError::new(StatusCode::CONFLICT, "an account with that name already exists")
-        }
-        other => AppError::from(other),
-    })?;
+    .map_err(|e| AppError::or_conflict(e, "an account with that name already exists"))?;
     if updated.is_none() {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "no such account"));
+        return Err(AppError::not_found("no such account"));
     }
     let info = fetch_account_info(state, id, None)
         .await?
-        .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "no such account"))?;
+        .ok_or_else(|| AppError::not_found("no such account"))?;
     Ok(Json(info))
 }
 
@@ -1113,7 +1073,7 @@ pub async fn set_pool_weight(
     .execute(state.pool())
     .await?;
     if touched.rows_affected() == 0 {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "no such account"));
+        return Err(AppError::not_found("no such account"));
     }
     Ok(())
 }
@@ -1142,7 +1102,7 @@ pub async fn set_pool_eligible(
     .execute(state.pool())
     .await?;
     if touched.rows_affected() == 0 {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "no such account"));
+        return Err(AppError::not_found("no such account"));
     }
     if !eligible
         && let Err(e) = sqlx::query(
@@ -1180,7 +1140,7 @@ pub async fn delete_account(
     .execute(state.pool())
     .await?;
     if res.rows_affected() == 0 {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "no such account"));
+        return Err(AppError::not_found("no such account"));
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1207,16 +1167,9 @@ pub async fn add_provider(
     let w = prepare_provider_write(&req, &state.vault_key()).await?;
 
     let mut conn = state.pool().acquire().await?;
-    let pid = match insert_provider(&mut conn, owner, id, &w).await {
-        Ok(pid) => pid,
-        Err(sqlx::Error::Database(db)) if db.is_unique_violation() => {
-            return Err(AppError::new(
-                StatusCode::CONFLICT,
-                "the account already has a provider of that family",
-            ));
-        }
-        Err(e) => return Err(AppError::from(e)),
-    };
+    let pid = insert_provider(&mut conn, owner, id, &w).await.map_err(|e| {
+        AppError::or_conflict(e, "the account already has a provider of that family")
+    })?;
     drop(conn);
     let info = fetch_provider_info(state.pool(), pid).await?.ok_or_else(|| {
         AppError::new(StatusCode::INTERNAL_SERVER_ERROR, "provider vanished after create")
@@ -1279,16 +1232,13 @@ pub async fn update_provider(
         ctx.owner_filter(),
     )
     .await?;
-    let Some(provider) = provider else {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "no such provider"));
-    };
+    let provider = provider.ok_or_else(|| AppError::not_found("no such provider"))?;
     let compatible = cctui_proto::provider::is_static_credential(&provider);
 
     // Endpoint fields are rejected for native providers so the edit form can't
     // silently no-op against a subscription credential.
     if !compatible && endpoint_fields_present(&req) {
-        return Err(AppError::new(
-            StatusCode::BAD_REQUEST,
+        return Err(AppError::bad_request(
             "endpoint fields are only editable for a compatible provider",
         ));
     }
@@ -1307,10 +1257,7 @@ pub async fn update_provider(
     let auth_scheme = match req.auth_scheme.as_deref().map(str::trim) {
         Some(s) if !s.is_empty() => {
             if !matches!(s, "bearer" | "api_key") {
-                return Err(AppError::new(
-                    StatusCode::BAD_REQUEST,
-                    "auth_scheme must be bearer|api_key",
-                ));
+                return Err(AppError::bad_request("auth_scheme must be bearer|api_key"));
             }
             Some(s.to_owned())
         }
@@ -1358,7 +1305,7 @@ pub async fn update_provider(
     let usage_notices_provided = req.usage_notices.is_some();
     let usage_notices =
         cctui_proto::api::gateway::UsageNotices::build_json(req.usage_notices.as_ref())
-            .map_err(|m| AppError::new(StatusCode::BAD_REQUEST, m))?;
+            .map_err(AppError::bad_request)?;
 
     let updated: Option<Uuid> = sqlx::query_scalar(UPDATE_PROVIDER_SQL)
         .bind(provider_id)
@@ -1386,7 +1333,7 @@ pub async fn update_provider(
         .fetch_optional(state.pool())
         .await?;
     if updated.is_none() {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "no such provider"));
+        return Err(AppError::not_found("no such provider"));
     }
     if soft_provided {
         let caps = cctui_proto::api::soft_limit::SoftLimits::from_json(soft_limits_json.as_ref());
@@ -1394,7 +1341,7 @@ pub async fn update_provider(
     }
     let info = fetch_provider_info(state.pool(), provider_id)
         .await?
-        .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "no such provider"))?;
+        .ok_or_else(|| AppError::not_found("no such provider"))?;
     Ok(Json(info))
 }
 
@@ -1489,7 +1436,7 @@ pub async fn delete_provider(
     )
     .await?;
     if removed == 0 {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "no such provider"));
+        return Err(AppError::not_found("no such provider"));
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1509,29 +1456,27 @@ pub async fn move_provider(
     let src_owner = require_account_owner(state, ctx, id).await?;
     let tgt_owner = require_account_owner(state, ctx, req.target_account_id)
         .await
-        .map_err(|_| AppError::new(StatusCode::NOT_FOUND, "no such target account"))?;
+        .map_err(|_| AppError::not_found("no such target account"))?;
     // Same-owner only: shares confer `use`, never re-homing a credential onto
     // another user's identity (which would also flip whose sessions bill it).
     if src_owner != tgt_owner {
-        return Err(AppError::new(
-            StatusCode::FORBIDDEN,
+        return Err(AppError::forbidden(
             "provider can only move between accounts of the same owner",
         ));
     }
     let moved = commit_provider_move(state.pool(), ctx, (id, provider_id), req, src_owner).await;
     match moved {
-        Ok(false) => Err(AppError::new(StatusCode::NOT_FOUND, "no such provider")),
+        Ok(false) => Err(AppError::not_found("no such provider")),
         Ok(true) => {
             let info = fetch_provider_info(state.pool(), provider_id)
                 .await?
-                .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "no such provider"))?;
+                .ok_or_else(|| AppError::not_found("no such provider"))?;
             Ok(Json(info))
         }
-        Err(sqlx::Error::Database(db)) if db.is_unique_violation() => Err(AppError::new(
-            StatusCode::CONFLICT,
+        Err(e) => Err(AppError::or_conflict(
+            e,
             "the target account already has a provider of that family",
         )),
-        Err(e) => Err(AppError::from(e)),
     }
 }
 
@@ -1790,13 +1735,13 @@ pub async fn oauth_start(
         let owner = shareable_owner(Shareable::Account, account_id, state.pool()).await?;
         owner
             .filter(|o| ctx.owner_filter().is_none_or(|f| f == *o))
-            .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "no such account"))?
+            .ok_or_else(|| AppError::not_found("no such account"))?
     } else {
         resolve_owner(ctx, req.user_id)
             .map_err(|(s, Json(v))| AppError::new(s, v["error"].as_str().unwrap_or_default()))?
     };
     if !matches!(req.provider.as_str(), "anthropic" | "openai") {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "provider must be anthropic|openai"));
+        return Err(AppError::bad_request("provider must be anthropic|openai"));
     }
 
     let pool = state.pool();
@@ -1870,7 +1815,7 @@ pub async fn oauth_finish(
     let claimant = (!ctx.is_admin()).then_some(ctx.user_id);
     let Some(pending) = claim_pending_login(state.pool(), &req.nonce, claimant).await? else {
         tracing::warn!(admin = ctx.is_admin(), "oauth finish: unknown, expired or foreign login");
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "unknown or expired login"));
+        return Err(AppError::bad_request("unknown or expired login"));
     };
     let uid = pending.user_id;
 
@@ -1880,12 +1825,12 @@ pub async fn oauth_finish(
     let attach_target = if let Some(account_id) = pending.account_id {
         let owner = shareable_owner(Shareable::Account, account_id, state.pool()).await?;
         if owner != Some(uid) {
-            return Err(AppError::new(StatusCode::NOT_FOUND, "no such account"));
+            return Err(AppError::not_found("no such account"));
         }
         Some(account_id)
     } else {
         if account_name_missing(req.name.as_deref()) {
-            return Err(AppError::new(StatusCode::BAD_REQUEST, "name required"));
+            return Err(AppError::bad_request("name required"));
         }
         None
     };
@@ -1898,10 +1843,10 @@ pub async fn oauth_finish(
             .callback_url
             .as_deref()
             .or(req.code.as_deref())
-            .ok_or_else(|| AppError::new(StatusCode::BAD_REQUEST, "callback_url required"))?;
-        let code = code_from_callback(raw).filter(|c| !c.is_empty()).ok_or_else(|| {
-            AppError::new(StatusCode::BAD_REQUEST, "could not find code in callback URL")
-        })?;
+            .ok_or_else(|| AppError::bad_request("callback_url required"))?;
+        let code = code_from_callback(raw)
+            .filter(|c| !c.is_empty())
+            .ok_or_else(|| AppError::bad_request("could not find code in callback URL"))?;
 
         let form = [
             ("grant_type", "authorization_code"),
@@ -1912,13 +1857,10 @@ pub async fn oauth_finish(
         ];
         state.http_client().post(gateway::openai_token_url()).form(&form).send().await
     } else {
-        let raw = req
-            .code
-            .as_deref()
-            .ok_or_else(|| AppError::new(StatusCode::BAD_REQUEST, "code required"))?;
+        let raw = req.code.as_deref().ok_or_else(|| AppError::bad_request("code required"))?;
         let (code, state_part) = split_code_state(raw);
         if code.is_empty() {
-            return Err(AppError::new(StatusCode::BAD_REQUEST, "code required"));
+            return Err(AppError::bad_request("code required"));
         }
         // claude.ai sends `code#state`; the state must equal the verifier we issued.
         let oauth_state = state_part.unwrap_or_else(|| pending.code_verifier.clone());
@@ -1941,10 +1883,7 @@ pub async fn oauth_finish(
         let status = resp.status();
         let detail = resp.text().await.unwrap_or_default();
         tracing::error!(%status, "oauth token exchange rejected: {detail}");
-        return Err(AppError::new(
-            StatusCode::BAD_REQUEST,
-            "token exchange rejected — check the pasted code/URL",
-        ));
+        return Err(AppError::bad_request("token exchange rejected — check the pasted code/URL"));
     }
     let tok: OAuthTokenResponse = resp.json().await.map_err(|e| {
         tracing::error!("oauth token exchange decode error: {e}");
@@ -2056,7 +1995,7 @@ pub async fn require_account_owner(
     .bind(ctx.owner_filter())
     .fetch_optional(state.pool())
     .await?;
-    owner.ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "no such account"))
+    owner.ok_or_else(|| AppError::not_found("no such account"))
 }
 
 #[cfg(test)]

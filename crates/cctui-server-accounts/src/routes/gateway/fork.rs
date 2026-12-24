@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 
-use axum::http::StatusCode;
 use uuid::Uuid;
 
 use super::{acting_user, mint_env_for_account};
@@ -37,17 +36,11 @@ pub async fn fork_env_for_session(
     let mut env = BTreeMap::new();
     for (provider_id, provider, pool_id) in bindings {
         let Some(provider) = provider else {
-            return Err(AppError::new(
-                StatusCode::CONFLICT,
-                "the parent's account no longer exists",
-            ));
+            return Err(AppError::conflict("the parent's account no longer exists"));
         };
         let minted = mint_env_for_account(state, provider_id, &provider, child, acting).await?;
         if minted.is_empty() {
-            return Err(AppError::new(
-                StatusCode::CONFLICT,
-                "the parent's account is no longer available to fork",
-            ));
+            return Err(AppError::conflict("the parent's account is no longer available to fork"));
         }
         sqlx::query(
             "UPDATE session_tokens SET pool_id = $3 \

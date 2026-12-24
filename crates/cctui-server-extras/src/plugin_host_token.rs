@@ -10,6 +10,7 @@
 //! `plugins.hostTokens`. That sub-object is server-owned: a settings write
 //! cannot set it and a settings read never returns it.
 
+use cctui_server_kernel::crypto;
 use serde_json::{Map, Value};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -43,10 +44,7 @@ pub fn sealed(data: Option<&Value>, plugin_id: &str) -> Option<String> {
 /// key rotation leaves a value nothing can read — a re-enable re-mints it).
 #[must_use]
 pub fn unsealed(data: Option<&Value>, plugin_id: &str) -> Option<String> {
-    cctui_server_kernel::crypto::decrypt(
-        &sealed(data, plugin_id)?,
-        &cctui_server_kernel::crypto::vault_key(),
-    )
+    crypto::decrypt(&sealed(data, plugin_id)?, &crypto::vault_key())
 }
 
 /// Drop the whole block, for anything that hands `user_settings.data` back to
@@ -239,14 +237,7 @@ pub async fn reconcile(
     }
     for id in plan.mint {
         let token = mint(pool, user_id, &id).await?;
-        write(
-            next,
-            &id,
-            Some(cctui_server_kernel::crypto::encrypt(
-                &token,
-                &cctui_server_kernel::crypto::vault_key(),
-            )),
-        );
+        write(next, &id, Some(crypto::encrypt(&token, &crypto::vault_key())));
     }
     for id in plan.revoke {
         revoke(pool, auth, user_id, &id).await?;
@@ -281,10 +272,7 @@ pub async fn reconcile_plugin(
     let mut minted = 0;
     for user_id in users {
         let token = mint(pool, user_id, plugin_id).await?;
-        let sealed = Value::String(cctui_server_kernel::crypto::encrypt(
-            &token,
-            &cctui_server_kernel::crypto::vault_key(),
-        ));
+        let sealed = Value::String(crypto::encrypt(&token, &crypto::vault_key()));
         let written = sqlx::query(
             "UPDATE user_settings SET data = jsonb_set(data, '{plugins}', \
                  jsonb_set(data->'plugins', $1::text[], \
