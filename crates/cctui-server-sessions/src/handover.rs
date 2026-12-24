@@ -377,7 +377,9 @@ async fn pass_on_what_is_to_come(
     sqlx::query(
         "UPDATE inbox_events e SET lane_id = new.id \
            FROM inbox_lanes old JOIN inbox_lanes new ON new.user_id = old.user_id AND new.key = $2 \
-          WHERE old.key = $1 AND e.lane_id = old.id AND e.status IN ('pending', 'claimed')",
+          WHERE old.key = $1 AND e.lane_id = old.id AND e.status IN ('pending', 'claimed') \
+            AND NOT EXISTS (SELECT 1 FROM inbox_events had WHERE had.lane_id = new.id \
+                AND had.source = e.source AND had.source_id = e.source_id)",
     )
     .bind(&old_lane)
     .bind(&new_lane)
