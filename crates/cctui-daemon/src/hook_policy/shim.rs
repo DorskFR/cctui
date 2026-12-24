@@ -81,10 +81,6 @@ pub enum FileOp {
     Update { path: String, move_to: Option<String>, old: String, new: String },
 }
 
-fn marker<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
-    line.trim().strip_prefix(prefix).map(str::trim).filter(|p| !p.is_empty())
-}
-
 #[derive(Default)]
 struct Hunks {
     old: Vec<String>,
@@ -93,7 +89,7 @@ struct Hunks {
 
 impl Hunks {
     fn take(&mut self, line: &str) -> Result<(), String> {
-        if line.trim() == "*** End of File" {
+        if line.trim_end() == "*** End of File" {
             return Ok(());
         }
         if line.starts_with("@@") {
@@ -148,7 +144,8 @@ impl Open {
     }
 }
 
-/// Parse an `apply_patch` envelope into one operation per file.
+/// Parse an `apply_patch` envelope into one operation per file, reading its
+/// markers as Codex does: what it applies must be what the guard sees.
 ///
 /// # Errors
 /// A text that is not a well-formed patch: the caller blocks the call.
@@ -157,24 +154,30 @@ pub fn parse_patch(text: &str) -> Result<Vec<FileOp>, String> {
     if lines.next().is_none() {
         return Err("no `*** Begin Patch` line".to_owned());
     }
+    let lines: Vec<&str> = lines.collect();
+    let last = lines.iter().rposition(|l| l.trim() == "*** End Patch");
     let mut ops = Vec::new();
     let mut open = Open::None;
-    for line in lines {
-        if line.trim() == "*** End Patch" {
+    for (i, line) in lines.into_iter().enumerate() {
+        // In an update a leading space makes any line context, a marker too,
+        // but for the last line of the patch.
+        let updates = matches!(open, Open::Update { .. }) && Some(i) != last;
+        let marker = if updates { line.trim_end() } else { line.trim() };
+        if marker == "*** End Patch" {
             open.close(&mut ops);
             return if ops.is_empty() { Err("empty patch".to_owned()) } else { Ok(ops) };
         }
-        if let Some(path) = marker(line, "*** Add File:") {
+        if let Some(path) = marker.strip_prefix("*** Add File: ") {
             std::mem::replace(&mut open, Open::Add { path: path.to_owned(), lines: Vec::new() })
                 .close(&mut ops);
-        } else if let Some(path) = marker(line, "*** Delete File:") {
+        } else if let Some(path) = marker.strip_prefix("*** Delete File: ") {
             std::mem::replace(&mut open, Open::None).close(&mut ops);
             ops.push(FileOp::Delete { path: path.to_owned() });
-        } else if let Some(path) = marker(line, "*** Update File:") {
+        } else if let Some(path) = marker.strip_prefix("*** Update File: ") {
             let next =
                 Open::Update { path: path.to_owned(), move_to: None, hunks: Hunks::default() };
             std::mem::replace(&mut open, next).close(&mut ops);
-        } else if let Some(dest) = marker(line, "*** Move to:") {
+        } else if let Some(dest) = marker.strip_prefix("*** Move to: ") {
             let Open::Update { move_to, .. } = &mut open else {
                 return Err("`*** Move to` outside an `*** Update File`".to_owned());
             };
@@ -186,7 +189,8 @@ pub fn parse_patch(text: &str) -> Result<Vec<FileOp>, String> {
                     None => return Err(format!("added file line without `+`: {line}")),
                 },
                 Open::Update { hunks, .. } => hunks.take(line)?,
-                Open::None if line.trim().is_empty() => {}
+                Open::None if marker.is_empty() => {}
+                Open::None if ops.is_empty() && marker.starts_with("*** Environment ID: ") => {}
                 Open::None => return Err(format!("line outside a file section: {line}")),
             }
         }
@@ -246,20 +250,21 @@ pub fn claude_payloads(payload: &Value, tools: Tools) -> Result<Option<Vec<Value
 }
 
 /// A guard's stdout with any `ask` decision turned into `deny`, and whether
-/// it decided `deny`.
+/// it refuses: by `deny`, or by the older top-level `"decision": "block"`.
 #[must_use]
 pub fn deny_not_ask(stdout: &str) -> (String, bool) {
     let Ok(mut v) = serde_json::from_str::<Value>(stdout.trim()) else {
         return (stdout.to_owned(), false);
     };
+    let blocks = v.get("decision").is_some_and(|d| d == "block");
     let Some(decision) = v.pointer_mut("/hookSpecificOutput/permissionDecision") else {
-        return (stdout.to_owned(), false);
+        return (stdout.to_owned(), blocks);
     };
     if *decision == "ask" {
         *decision = json!("deny");
         return (v.to_string(), true);
     }
-    let denied = *decision == "deny";
+    let denied = blocks || *decision == "deny";
     (stdout.to_owned(), denied)
 }
 
@@ -324,6 +329,8 @@ pub fn decide(stdin: &str, tools: Tools, guard: impl Fn(&Value) -> Outcome) -> O
         let (stdout, denied) = deny_not_ask(&out.stdout);
         out.stdout = stdout;
         if out.stops(denied) {
+            // Codex may ignore what a hook that failed prints.
+            out.code = if out.code == BLOCK { BLOCK } else { 0 };
             return out;
         }
         if out.code != 0 || last.code == 0 {
@@ -355,32 +362,10 @@ pub fn run(cmd: &ShimCmd) -> i32 {
 }
 
 #[cfg(test)]
+mod every_case;
+#[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
-
     use super::*;
-
-    const MULTI: &str = "*** Begin Patch
-*** Add File: src/new.rs
-+fn a() {}
-+
-*** Update File: src/lib.rs
-@@ fn main
- keep
--old line
-+new line
-@@
--second
-+changed
-*** End of File
-*** Delete File: src/gone.rs
-*** Update File: a.txt
-*** Move to: b.txt
-@@
--x
-+y
-*** End Patch
-";
 
     fn apply_patch(patch: &str) -> Value {
         json!({
@@ -390,182 +375,6 @@ mod tests {
             "tool_name": "apply_patch",
             "tool_input": { "command": patch },
         })
-    }
-
-    fn ok(stdout: &str) -> Outcome {
-        Outcome { code: 0, stdout: stdout.to_owned(), stderr: String::new() }
-    }
-
-    #[test]
-    fn a_multi_file_patch_parses_one_op_per_file_section() {
-        let ops = parse_patch(MULTI).unwrap();
-        assert_eq!(
-            ops,
-            vec![
-                FileOp::Add { path: "src/new.rs".into(), content: "fn a() {}\n\n".into() },
-                FileOp::Update {
-                    path: "src/lib.rs".into(),
-                    move_to: None,
-                    old: "keep\nold line\n\nsecond".into(),
-                    new: "keep\nnew line\n\nchanged".into(),
-                },
-                FileOp::Delete { path: "src/gone.rs".into() },
-                FileOp::Update {
-                    path: "a.txt".into(),
-                    move_to: Some("b.txt".into()),
-                    old: "x".into(),
-                    new: "y".into(),
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn a_text_that_is_not_a_patch_is_an_error() {
-        assert!(parse_patch("rm -rf /").is_err());
-        assert!(parse_patch("*** Begin Patch\n*** Add File: a\n+x\n").is_err());
-        assert!(parse_patch("*** Begin Patch\n*** End Patch\n").is_err());
-        assert!(parse_patch("*** Begin Patch\n*** Add File: a\nno plus\n*** End Patch").is_err());
-        assert!(parse_patch("*** Begin Patch\n*** Move to: b\n*** End Patch").is_err());
-    }
-
-    #[test]
-    fn an_added_file_becomes_a_claude_write() {
-        let patch = "*** Begin Patch\n*** Add File: /w/x.txt\n+hello\n*** End Patch";
-        let got = claude_payloads(&apply_patch(patch), Tools::Any).unwrap().unwrap();
-        assert_eq!(got.len(), 1);
-        assert_eq!(got[0]["tool_name"], "Write");
-        assert_eq!(got[0]["tool_input"], json!({ "file_path": "/w/x.txt", "content": "hello\n" }));
-        assert_eq!(got[0]["session_id"], "s1");
-        assert_eq!(got[0]["hook_event_name"], "PreToolUse");
-    }
-
-    #[test]
-    fn an_updated_file_becomes_a_claude_edit() {
-        let patch = "*** Begin Patch\n*** Update File: m.rs\n@@\n-a\n+b\n*** End Patch";
-        let got = claude_payloads(&apply_patch(patch), Tools::Any).unwrap().unwrap();
-        assert_eq!(got.len(), 1);
-        assert_eq!(got[0]["tool_name"], "Edit");
-        assert_eq!(
-            got[0]["tool_input"],
-            json!({ "file_path": "m.rs", "old_string": "a", "new_string": "b" })
-        );
-    }
-
-    #[test]
-    fn a_deleted_file_becomes_an_empty_claude_write() {
-        let patch = "*** Begin Patch\n*** Delete File: secrets.env\n*** End Patch";
-        let got = claude_payloads(&apply_patch(patch), Tools::Any).unwrap().unwrap();
-        assert_eq!(got[0]["tool_name"], "Write");
-        assert_eq!(got[0]["tool_input"], json!({ "file_path": "secrets.env", "content": "" }));
-    }
-
-    #[test]
-    fn a_multi_file_patch_yields_one_payload_per_file_and_tools_filter_them() {
-        let names = |tools| {
-            claude_payloads(&apply_patch(MULTI), tools)
-                .unwrap()
-                .unwrap()
-                .iter()
-                .map(|p| {
-                    format!(
-                        "{} {}",
-                        p["tool_name"].as_str().unwrap(),
-                        p["tool_input"]["file_path"].as_str().unwrap()
-                    )
-                })
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            names(Tools::Any),
-            [
-                "Write src/new.rs",
-                "Edit src/lib.rs",
-                "Write src/gone.rs",
-                "Edit a.txt",
-                "Edit b.txt"
-            ]
-        );
-        assert_eq!(names(Tools::Edit), ["Edit src/lib.rs", "Edit a.txt", "Edit b.txt"]);
-        assert_eq!(names(Tools::Write), ["Write src/new.rs", "Write src/gone.rs"]);
-    }
-
-    #[test]
-    fn other_tools_pass_through_unchanged() {
-        let bash = json!({ "tool_name": "Bash", "tool_input": { "command": "ls" } });
-        assert_eq!(claude_payloads(&bash, Tools::Any), Ok(None));
-        let seen = RefCell::new(Vec::new());
-        let out = decide(&bash.to_string(), Tools::Edit, |p| {
-            seen.borrow_mut().push(p.clone());
-            ok("")
-        });
-        assert_eq!(out.code, 0);
-        assert_eq!(seen.into_inner(), vec![bash]);
-    }
-
-    #[test]
-    fn the_guard_runs_once_per_file_and_the_first_block_wins() {
-        let calls = RefCell::new(0);
-        let out = decide(&apply_patch(MULTI).to_string(), Tools::Any, |p| {
-            *calls.borrow_mut() += 1;
-            if p["tool_input"]["file_path"] == "src/gone.rs" {
-                Outcome { code: BLOCK, stdout: String::new(), stderr: "no deletes".into() }
-            } else {
-                ok("")
-            }
-        });
-        assert_eq!(out.code, BLOCK);
-        assert_eq!(out.stderr, "no deletes");
-        assert_eq!(calls.into_inner(), 3);
-    }
-
-    #[test]
-    fn a_json_deny_stops_and_is_forwarded() {
-        let deny = r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"nope"}}"#;
-        let calls = RefCell::new(0);
-        let out = decide(&apply_patch(MULTI).to_string(), Tools::Any, |_| {
-            *calls.borrow_mut() += 1;
-            ok(deny)
-        });
-        assert_eq!(calls.into_inner(), 1);
-        assert_eq!(out.code, 0);
-        assert_eq!(out.stdout, deny);
-    }
-
-    #[test]
-    fn a_guard_ask_is_forwarded_as_deny() {
-        let ask = r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"check"}}"#;
-        let out = decide(&apply_patch(MULTI).to_string(), Tools::Any, |_| ok(ask));
-        let v: Value = serde_json::from_str(&out.stdout).unwrap();
-        assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
-        assert_eq!(v["hookSpecificOutput"]["permissionDecisionReason"], "check");
-        assert!(!out.stdout.contains("\"ask\""), "{}", out.stdout);
-    }
-
-    #[test]
-    fn the_shim_never_emits_ask_and_its_own_failures_block() {
-        let ask = r#"{"hookSpecificOutput":{"permissionDecision":"ask"}}"#;
-        for stdin in [
-            "not json".to_owned(),
-            apply_patch("garbage").to_string(),
-            json!({ "tool_name": "apply_patch", "tool_input": {} }).to_string(),
-        ] {
-            let out = decide(&stdin, Tools::Any, |_| ok(ask));
-            assert_eq!(out.code, BLOCK, "{stdin}");
-            assert!(out.stderr.starts_with("cctui hook-shim:"), "{}", out.stderr);
-            assert!(!out.stdout.contains("ask") && !out.stderr.contains("\"ask\""));
-        }
-        let bash = json!({ "tool_name": "Bash", "tool_input": { "command": "ls" } });
-        let out = decide(&bash.to_string(), Tools::Any, |_| ok(ask));
-        assert!(!out.stdout.contains("\"ask\""), "{}", out.stdout);
-    }
-
-    #[test]
-    fn a_patch_with_nothing_for_the_rule_runs_no_guard() {
-        let patch = "*** Begin Patch\n*** Update File: m.rs\n@@\n-a\n+b\n*** End Patch";
-        let out =
-            decide(&apply_patch(patch).to_string(), Tools::Write, |_| panic!("guard must not run"));
-        assert_eq!(out.code, 0);
     }
 
     #[test]

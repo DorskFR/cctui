@@ -189,8 +189,16 @@ pub fn reduce_slice(app: &mut App, action: SliceAction) -> Vec<Effect> {
     }
 }
 
+/// The tabs this server has something to show in, numbered from 1.
+pub fn tabs(app: &App) -> impl Iterator<Item = &'static Tab> + use<> {
+    let features = app.features;
+    TABS.iter().filter(move |tab| features.allows(crate::features::of_slice(tab.slice)))
+}
+
 fn switch(app: &mut App, number: usize) -> Vec<Effect> {
-    let Some(tab) = number.checked_sub(1).and_then(|i| TABS.get(i)) else { return Vec::new() };
+    let Some(tab) = number.checked_sub(1).and_then(|i| tabs(app).nth(i)) else {
+        return Vec::new();
+    };
     go_to(app, tab.slice)
 }
 

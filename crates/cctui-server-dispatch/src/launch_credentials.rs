@@ -1,6 +1,8 @@
 //! Ownership checks and durable capabilities for daemon launch credential pulls.
 use crate::context::DispatchCore;
 use crate::hooks::DispatchSessions;
+use crate::store::dispatch_policies;
+use cctui_server_kernel::store::spawn_capabilities;
 use cctui_telemetry::db::traced;
 use uuid::Uuid;
 
@@ -71,12 +73,7 @@ pub async fn spawn_capability_for(
     state: &impl LaunchCredentialsContext,
     session_id: &str,
 ) -> Option<cctui_proto::api::SpawnCapability> {
-    match cctui_server_kernel::store::spawn_capabilities::get(
-        state.launch_state().pool(),
-        session_id,
-    )
-    .await
-    {
+    match spawn_capabilities::get(state.launch_state().pool(), session_id).await {
         Ok(Some(cap)) => Some(cap),
         Ok(None) => grant_default(state, session_id).await,
         Err(e) => {
@@ -107,11 +104,7 @@ async fn grant_default(
     session_id: &str,
 ) -> Option<cctui_proto::api::SpawnCapability> {
     let mut cap = state.default_spawn_capability().await;
-    match crate::store::dispatch_policies::session_is_policy_bound(
-        state.launch_state().pool(),
-        session_id,
-    )
-    .await
+    match dispatch_policies::session_is_policy_bound(state.launch_state().pool(), session_id).await
     {
         Ok(false) => {}
         Ok(true) => cap.max_children = Some(0),
@@ -146,9 +139,7 @@ async fn insert_if_absent(
         |sql| sqlx::query(sql).bind(session_id).bind(json).execute(pool),
     )
     .await?;
-    Ok(cctui_server_kernel::store::spawn_capabilities::get(pool, session_id)
-        .await?
-        .unwrap_or_else(|| cap.clone()))
+    Ok(spawn_capabilities::get(pool, session_id).await?.unwrap_or_else(|| cap.clone()))
 }
 
 /// A foreign session is unknown rather than invalid: false would trigger a destructive worker heal.

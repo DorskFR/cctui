@@ -1,5 +1,6 @@
 import { qk } from "./keys";
 import { createQuery, useQueryClient } from "@tanstack/svelte-query";
+import { andThen } from "./andThen";
 import { endpoints } from "./endpoints";
 import type { RenameDispatcher } from "@bindings/RenameDispatcher";
 
@@ -32,25 +33,17 @@ export function useDispatcherActions() {
     qc.invalidateQueries({ queryKey: qk.dispatchers });
   };
   return {
-    enroll: async (body: {
+    enroll: (body: {
       name: string;
       kind?: string;
       account?: string;
       provider?: string;
       pool?: string;
-    }) => {
-      const r = await endpoints.enrollDispatcher(body);
-      inval();
-      return r;
-    },
-    rename: async (id: string, body: RenameDispatcher) => {
-      const r = await endpoints.updateDispatcher(id, body);
-      inval();
-      return r;
-    },
-    remove: async (id: string) => {
-      await endpoints.deleteDispatcher(id);
-      inval();
-    },
+    }) =>
+      andThen(endpoints.enrollDispatcher(body), inval),
+    rename: (id: string, body: RenameDispatcher) =>
+      andThen(endpoints.updateDispatcher(id, body), inval),
+    remove: (id: string) =>
+      andThen(endpoints.deleteDispatcher(id), inval),
   };
 }

@@ -203,6 +203,10 @@ pub fn on_connected() {
 /// Probe now, then every `PERIOD`.
 pub fn spawn_loop(shutdown: CancellationToken, server_url: String) {
     let _ = SERVER_URL.set(server_url);
+    // Said once per process, so also right after every self-update.
+    if crate::launcher::is_missing() {
+        tracing::warn!("{}", crate::launcher::INSTALL_ONCE_MORE);
+    }
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(PERIOD);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

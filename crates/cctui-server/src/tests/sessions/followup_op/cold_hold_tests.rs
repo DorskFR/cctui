@@ -8,6 +8,10 @@ use uuid::Uuid;
 
 use super::tests::{Fixture, child_of, cleanup, fixture, session};
 
+/// A sweep decides the holds of the whole database, other tests' included, and
+/// tells only its own server: these tests run one at a time.
+static SWEEPS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 const FROM_PEER: &str = "<cctui-peer-message from=\"b\">\ndon't push\n</cctui-peer-message>";
 
 async fn turn(f: &Fixture, id: &str, minutes_ago: i32, tokens: i64) {
@@ -98,6 +102,7 @@ async fn told(f: &Fixture, sender: &str) -> Vec<String> {
 
 #[tokio::test]
 async fn a_message_to_a_cold_session_waits_for_one_decision() {
+    let _alone = SWEEPS.lock().await;
     let Some(f) = fixture("cold_hold_peer").await else { return };
     switch_on(&f).await;
     let sender = session(&f.pool, f.user, f.machine).await;
@@ -130,6 +135,7 @@ async fn a_message_to_a_cold_session_waits_for_one_decision() {
 
 #[tokio::test]
 async fn a_dropped_or_undecided_message_is_never_delivered() {
+    let _alone = SWEEPS.lock().await;
     let Some(f) = fixture("cold_hold_dropped").await else { return };
     switch_on(&f).await;
     let sender = session(&f.pool, f.user, f.machine).await;
@@ -156,6 +162,7 @@ async fn a_dropped_or_undecided_message_is_never_delivered() {
 
 #[tokio::test]
 async fn a_held_message_goes_along_when_the_user_talks_to_the_session() {
+    let _alone = SWEEPS.lock().await;
     let Some(f) = fixture("cold_hold_folded").await else { return };
     switch_on(&f).await;
     let sender = session(&f.pool, f.user, f.machine).await;
@@ -191,7 +198,11 @@ async fn both_ways(f: &Fixture, frames: &mut Receiver<DaemonFrameDown>) {
     turn(f, &child, 70, 90_000).await;
     turn(f, &f.source, 70, 90_000).await;
 
-    let prompt = MessageChildRequest { session_id: child.clone(), prompt: "go on".into() };
+    let prompt = MessageChildRequest {
+        session_id: child.clone(),
+        prompt: "go on".into(),
+        ..Default::default()
+    };
     child_exec::message_child(&f.state, f.user, &f.source, &prompt).await.unwrap();
     assert!(got(frames, "go on"), "the child works");
     let parent = child_exec::deliver_completion(&f.state, f.user, &child, "all done").await;
@@ -205,6 +216,7 @@ async fn both_ways(f: &Fixture, frames: &mut Receiver<DaemonFrameDown>) {
 
 #[tokio::test]
 async fn nothing_is_held_until_the_owner_switches_it_on() {
+    let _alone = SWEEPS.lock().await;
     let Some(f) = fixture("cold_hold_off").await else { return };
     let sender = session(&f.pool, f.user, f.machine).await;
     let idle = session(&f.pool, f.user, f.machine).await;
@@ -220,6 +232,7 @@ async fn nothing_is_held_until_the_owner_switches_it_on() {
 
 #[tokio::test]
 async fn a_parent_and_its_child_never_wait_for_the_user() {
+    let _alone = SWEEPS.lock().await;
     let Some(f) = fixture("cold_hold_family").await else { return };
     switch_on(&f).await;
     both_ways(&f, &mut daemon(&f)).await;
@@ -235,6 +248,7 @@ async fn a_parent_and_its_child_never_wait_for_the_user() {
 
 #[tokio::test]
 async fn clear_all_a_swipe_and_an_archive_decide_nothing() {
+    let _alone = SWEEPS.lock().await;
     let Some(f) = fixture("cold_hold_cleared").await else { return };
     switch_on(&f).await;
     let sender = session(&f.pool, f.user, f.machine).await;
@@ -274,6 +288,7 @@ async fn op_for(f: &Fixture, hold: Uuid, round: i32) -> Uuid {
 
 #[tokio::test]
 async fn a_follow_up_that_fails_puts_the_message_back_and_asks_again() {
+    let _alone = SWEEPS.lock().await;
     let Some(f) = fixture("cold_hold_followup").await else { return };
     switch_on(&f).await;
     let sender = session(&f.pool, f.user, f.machine).await;
@@ -313,6 +328,7 @@ async fn a_follow_up_that_fails_puts_the_message_back_and_asks_again() {
 
 #[tokio::test]
 async fn a_decision_a_dead_server_left_is_carried_out() {
+    let _alone = SWEEPS.lock().await;
     let Some(f) = fixture("cold_hold_crash").await else { return };
     switch_on(&f).await;
     let sender = session(&f.pool, f.user, f.machine).await;
@@ -342,6 +358,7 @@ async fn a_decision_a_dead_server_left_is_carried_out() {
 
 #[tokio::test]
 async fn an_account_without_the_one_hour_cache_keeps_the_old_follow_up_timing() {
+    let _alone = SWEEPS.lock().await;
     let Some(f) = fixture("cold_hold_short_cache").await else { return };
     let idle = session(&f.pool, f.user, f.machine).await;
     turn(&f, &idle, 20, 60_000).await;

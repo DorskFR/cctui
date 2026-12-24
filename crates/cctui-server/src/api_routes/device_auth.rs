@@ -5,9 +5,9 @@
 use super::GET;
 use crate::authz::Routes;
 use axum::http::Method;
-use axum::routing::{get, post};
 use cctui_server_kernel::authz::Authn;
 use cctui_server_kernel::authz::Authz::Authenticated;
+use cctui_server_kernel::routing::{get, post};
 
 pub(super) fn register(r: Routes) -> Routes {
     r.add(
@@ -18,7 +18,7 @@ pub(super) fn register(r: Routes) -> Routes {
         Authn::Bearer,
         Authenticated,
     )
-    .add(
+    .add_step_up(
         &[Method::POST],
         "/auth/device/{user_code}/decision",
         "Approve or deny a device login, granting it your scopes.",

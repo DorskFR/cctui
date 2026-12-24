@@ -76,8 +76,7 @@ fn next_color_by(current: super::list_view::ColorBy) -> super::list_view::ColorB
 fn move_menu(app: &mut App, delta: i32) {
     let len = SECTIONS.len();
     let at = app.sections_menu.unwrap_or(0);
-    let next = if delta < 0 { at.checked_sub(1).unwrap_or(len - 1) } else { (at + 1) % len };
-    app.sections_menu = Some(next);
+    app.sections_menu = Some(cctui_clientcore::mention::move_selection(at, delta, len));
 }
 
 /// Re-shapes the list and persists. The row set moved, so the selection and the

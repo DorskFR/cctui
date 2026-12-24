@@ -3,11 +3,13 @@ use std::sync::Arc;
 
 use cctui_server_accounts::context::AccountsHost;
 use cctui_server_accounts::gateway::failover::FailoverContext;
+use cctui_server_accounts::routes::accounts;
 use cctui_server_accounts::routes::gateway::{
-    CachedUsage, CredentialContext, Family, LimitContext, MintContext, OrphanSpamMap, ProxyContext,
-    ResponseDigest, ResponseStream, ResponseTee, SessionCredentialContext, TraceCapture, TraceSink,
-    UsageContext,
+    Account, CachedUsage, CredentialContext, Family, LimitContext, MintContext, OrphanSpamMap,
+    ProxyContext, ResponseDigest, ResponseStream, ResponseTee, SessionCredentialContext,
+    TraceCapture, TraceSink, UsageContext, voicetee,
 };
+use cctui_server_extras::langfuse::TracePayload;
 use uuid::Uuid;
 
 use crate::state::AppState;
@@ -104,13 +106,7 @@ impl UsageContext for AppState {
     }
 
     async fn usage_updated(&self, id: Uuid, provider: String, usage: Option<&serde_json::Value>) {
-        let row = cctui_server_accounts::routes::accounts::render_and_broadcast_usage(
-            self,
-            id,
-            provider,
-            usage.cloned(),
-        )
-        .await;
+        let row = accounts::render_and_broadcast_usage(self, id, provider, usage.cloned()).await;
         cctui_server_accounts::routes::gateway::record_usage_samples(self, id, usage);
         cctui_server_notify::notify::limit_reset::on_usage(&self.pool, &self.config, &row).await;
     }
@@ -168,11 +164,7 @@ impl TraceSink for FullTraceSink {
                 payload.usage.as_ref(),
             )
             .await;
-            self.client.trace(cctui_server_extras::langfuse::TracePayload {
-                level,
-                status_message,
-                ..payload
-            });
+            self.client.trace(TracePayload { level, status_message, ..payload });
         })
     }
 }
@@ -186,7 +178,7 @@ const fn response_format(family: Family) -> cctui_server_extras::langfuse::Respo
 }
 
 /// The trace a capture becomes, before its cache annotation.
-fn trace_payload(capture: TraceCapture) -> cctui_server_extras::langfuse::TracePayload {
+fn trace_payload(capture: TraceCapture) -> TracePayload {
     let output_redacted = capture.response_summary.is_some();
     let (output, usage) = match capture.response_summary {
         Some(summary) => (
@@ -198,7 +190,7 @@ fn trace_payload(capture: TraceCapture) -> cctui_server_extras::langfuse::TraceP
             &capture.response,
         ),
     };
-    cctui_server_extras::langfuse::TracePayload {
+    TracePayload {
         ctx: cctui_server_extras::langfuse::TraceContext {
             session_id: capture.session_id,
             account_id: Some(capture.account_id),
@@ -219,12 +211,7 @@ struct FullVoiceTee {
 }
 impl ResponseTee for FullVoiceTee {
     fn apply(self: Box<Self>, stream: ResponseStream, readable_sse: bool) -> ResponseStream {
-        cctui_server_accounts::routes::gateway::voicetee::maybe_tee(
-            stream,
-            &self.bus,
-            Some(self.voice),
-            readable_sse,
-        )
+        voicetee::maybe_tee(stream, &self.bus, Some(self.voice), readable_sse)
     }
 }
 impl ProxyContext for AppState {
@@ -247,7 +234,7 @@ impl ProxyContext for AppState {
         self.bus.any_voice_watch()
     }
     fn watched_session(&self, session: Option<String>) -> Option<String> {
-        cctui_server_accounts::routes::gateway::voicetee::watched_session(&self.bus, session)
+        voicetee::watched_session(&self.bus, session)
     }
     fn voice_from_request(
         &self,
@@ -258,11 +245,7 @@ impl ProxyContext for AppState {
             |voice| Box::new(FullVoiceTee { bus: self.bus.clone(), voice }) as Box<dyn ResponseTee>,
         )
     }
-    async fn deliver_usage_notice(
-        &self,
-        account: &cctui_server_accounts::routes::gateway::Account,
-        token: &str,
-    ) {
+    async fn deliver_usage_notice(&self, account: &Account, token: &str) {
         cctui_server_accounts::routes::gateway::usage_notices::deliver_if_due(self, account, token)
             .await;
     }

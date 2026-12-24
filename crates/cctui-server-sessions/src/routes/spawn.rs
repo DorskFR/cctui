@@ -1346,7 +1346,6 @@ pub async fn cancel_draft_launch<S: SessionsContext>(
     Ok(StatusCode::NO_CONTENT)
 }
 
-const CANCELLED_FOLLOWUP: &str = "the queued follow-up was cancelled";
 const DISCARD_SQL: &str = "DELETE FROM sessions WHERE id = $1 AND status IN ('draft', 'queued')";
 
 /// `POST /api/v1/sessions/{id}/discard`. Delete a draft, or cancel a queued
@@ -1361,8 +1360,12 @@ pub async fn discard_draft<S: SessionsContext>(
     if res.rows_affected() == 0 {
         return Err(AppError::new(StatusCode::NOT_FOUND, "draft not found"));
     }
-    crate::followup_op::fail_queued(&state, std::slice::from_ref(&session_id), CANCELLED_FOLLOWUP)
-        .await?;
+    crate::followup_op::fail_queued(
+        &state,
+        std::slice::from_ref(&session_id),
+        crate::followup_op::CANCELLED,
+    )
+    .await?;
     tracing::info!(draft = %session_id, "draft discarded");
     Ok(StatusCode::NO_CONTENT)
 }

@@ -1,25 +1,17 @@
 //! Claude Code: policy rules become groups in the `hooks` block of the
 //! per-session `--settings` file, appended after cctui's own.
 
-use cctui_proto::hook_policy::{HookEvent, HookPolicy, HookRule, ToolClass};
+#[cfg(test)]
+use cctui_proto::hook_policy::{HookEvent, HookRule};
+use cctui_proto::hook_policy::{HookPolicy, ToolClass};
 use serde_json::{Value, json};
 
-use super::{HookPolicySink, Unsupported};
+use super::{HookPolicySink, Unsupported, event_key, group};
 
 pub struct ClaudeCode;
 
 impl ClaudeCode {
     pub const ADAPTER: &'static str = "claude-code";
-}
-
-const fn event_key(event: HookEvent) -> &'static str {
-    match event {
-        HookEvent::SessionStart => "SessionStart",
-        HookEvent::UserPromptSubmit => "UserPromptSubmit",
-        HookEvent::PreToolUse => "PreToolUse",
-        HookEvent::PostToolUse => "PostToolUse",
-        HookEvent::Stop => "Stop",
-    }
 }
 
 #[must_use]
@@ -31,18 +23,6 @@ pub const fn matcher(tool: ToolClass) -> &'static str {
         ToolClass::Subagent => "Task|Agent",
         ToolClass::Any => "*",
     }
-}
-
-fn group(rule: &HookRule) -> Value {
-    let mut hook = json!({ "type": "command", "command": rule.command });
-    if let Some(timeout) = rule.timeout_secs {
-        hook["timeout"] = json!(timeout);
-    }
-    let mut group = json!({ "hooks": [hook] });
-    if rule.event.takes_tool() {
-        group["matcher"] = json!(matcher(rule.tool));
-    }
-    group
 }
 
 impl HookPolicySink for ClaudeCode {
@@ -59,7 +39,7 @@ impl HookPolicySink for ClaudeCode {
                 *groups = json!([]);
             }
             if let Some(groups) = groups.as_array_mut() {
-                groups.push(group(rule));
+                groups.push(group(rule, &rule.command, matcher(rule.tool)));
             }
         }
         Ok(())

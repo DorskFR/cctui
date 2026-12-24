@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -488,6 +488,8 @@ pub struct AuthConfig {
     misses: Arc<MissCache>,
     failures: Arc<crate::peer_limits::Limiter>,
     trusted_hops: usize,
+    /// Shared by the clones: known only once the relying party is built.
+    asks_for_passkeys: Arc<AtomicBool>,
     lookups: Arc<AtomicU64>,
     db_lookups: Arc<AtomicU64>,
 }
@@ -509,6 +511,7 @@ impl AuthConfig {
             misses,
             failures: Arc::default(),
             trusted_hops: 0,
+            asks_for_passkeys: Arc::default(),
             lookups: Arc::default(),
             db_lookups: Arc::default(),
         }
@@ -520,6 +523,16 @@ impl AuthConfig {
     pub const fn with_trusted_proxy_hops(mut self, hops: usize) -> Self {
         self.trusted_hops = hops;
         self
+    }
+
+    /// This server can verify passkeys, so [`crate::step_up`] applies.
+    pub fn ask_for_passkeys(&self) {
+        self.asks_for_passkeys.store(true, Ordering::Relaxed);
+    }
+
+    #[must_use]
+    pub fn asks_for_passkeys(&self) -> bool {
+        self.asks_for_passkeys.load(Ordering::Relaxed)
     }
 
     fn admin(&self) -> Arc<AdminTokens> {
@@ -1360,12 +1373,13 @@ pub fn token_from_cookies(headers: &http::HeaderMap) -> Option<String> {
 /// transports never diverge.
 #[must_use]
 pub fn bearer_or_cookie(headers: &http::HeaderMap) -> Option<String> {
-    headers
-        .get(http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(str::to_string)
-        .or_else(|| token_from_cookies(headers))
+    bearer(headers).map(str::to_string).or_else(|| token_from_cookies(headers))
+}
+
+/// The token of an `Authorization: Bearer` header.
+#[must_use]
+pub fn bearer(headers: &http::HeaderMap) -> Option<&str> {
+    headers.get(http::header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ")
 }
 
 /// Whether the request reached us over TLS, so the `Secure` cookie attribute is safe to set.

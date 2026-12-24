@@ -131,6 +131,22 @@ describe('pairAskAnswers', () => {
 		expect(passed.settled.has('a')).toBe(true);
 	});
 
+	it('does not take the answer to the first of two equal asks for the second', () => {
+		const echo = formatAnswerText([colour], [['Red']]);
+		for (const result of [[], [ln('r1', { role: 'result', tool: 'AskUserQuestion', text: native([[colour.question, 'Red']]) })]]) {
+			const lines = [
+				ln('a1', { ask: [colour], tool: 'AskUserQuestion' }),
+				...result,
+				ln('u1', { role: 'user', text: echo }),
+				ln('a2', { ask: [colour], tool: 'AskUserQuestion' })
+			];
+			const p = pairAskAnswers(lines);
+			expect(p.outcomes.get('a1')?.kind).toBe('answered');
+			expect(p.outcomes.get('a2')).toEqual({ kind: 'none' });
+			expect(isAnsweredInTranscript(lines, p, colour.question)).toBe(false);
+		}
+	});
+
 	it('pairs two successive asks with their own results', () => {
 		const lines = [
 			ln('a1', { ask: [colour] }),

@@ -79,6 +79,7 @@ const fn item(kind: WaitingKind, ref_id: String, title: String, at: DateTime<Utc
         blocking: false,
         options: Vec::new(),
         link_id: None,
+        archived: false,
         created_at: at,
     }
 }
@@ -133,24 +134,31 @@ async fn prompts(pool: &PgPool, user: Uuid) -> sqlx::Result<Vec<WaitingItem>> {
         .collect())
 }
 
-type ActionRow = (Uuid, String, Option<String>, bool, String, String, DateTime<Utc>);
+type ActionRow = (Uuid, String, Option<String>, bool, String, String, DateTime<Utc>, bool);
+
+/// An archived session's question counts for as long as its notice is open.
+const STILL_ASKED: &str = "(s.status <> 'archived' OR EXISTS (SELECT 1 FROM notifications n \
+       WHERE n.subject_kind = 'user_action' AND n.subject_id = a.id::text \
+         AND n.state IN ('pending', 'delivered', 'read')))";
 
 async fn user_actions(pool: &PgPool, user: Uuid) -> sqlx::Result<Vec<WaitingItem>> {
     let rows: Vec<ActionRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT a.id, a.title, a.detail, a.blocking, s.id, {LABEL}, a.created_at \
+        "SELECT a.id, a.title, a.detail, a.blocking, s.id, {LABEL}, a.created_at, \
+                s.status = 'archived' \
          FROM session_user_actions a JOIN sessions s ON s.id = a.session_id \
          LEFT JOIN machines m ON m.id = s.machine_uuid \
          WHERE a.status = 'open' AND COALESCE(m.user_id, s.user_id) = $1 \
-           AND s.status <> 'archived' ORDER BY a.created_at LIMIT {PER_KIND}"
+           AND {STILL_ASKED} ORDER BY a.created_at LIMIT {PER_KIND}"
     )))
     .bind(user)
     .fetch_all(pool)
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(id, title, detail, blocking, session, label, at)| {
+        .map(|(id, title, detail, blocking, session, label, at, archived)| {
             let (detail, cut) = clip(&detail.unwrap_or_default());
             WaitingItem {
+                archived,
                 session_id: Some(session),
                 session_label: Some(label),
                 detail,

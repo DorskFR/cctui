@@ -1,14 +1,12 @@
 //! The host's implementation of the dispatch context and hooks.
 use std::sync::Arc;
 
-use cctui_proto::models::MachineLiveness;
-use cctui_server_dispatch::context::DispatchCore;
 use cctui_server_dispatch::dispatchers::Registry;
-use cctui_server_kernel::auth::AuthConfig;
-use cctui_server_kernel::bus::{Bus, BusError};
-use cctui_server_kernel::commands::{CommandWaiters, PendingCommand};
-use dashmap::DashMap;
-use sqlx::PgPool;
+use cctui_server_dispatch::hooks::DispatchNotify;
+use cctui_server_extras::presence;
+use cctui_server_kernel::bus::Bus;
+use cctui_server_notify::notify::producers;
+use cctui_server_sessions::routes::context;
 use uuid::Uuid;
 
 use cctui_proto::api::DispatchRequest;
@@ -19,42 +17,6 @@ use cctui_server_kernel::auth::AuthContext;
 use crate::state::AppState;
 use cctui_server_notify::notify::{NewNotification, kind};
 
-impl DispatchCore for AppState {
-    fn pool(&self) -> &PgPool {
-        &self.core.pool
-    }
-    fn bus(&self) -> &Bus {
-        &self.core.bus
-    }
-    fn auth_config(&self) -> &AuthConfig {
-        &self.core.auth_config
-    }
-    fn http_client(&self) -> &reqwest::Client {
-        &self.core.http_client
-    }
-    fn pending_commands(&self) -> &DashMap<Uuid, PendingCommand> {
-        &self.core.pending_commands
-    }
-    fn command_waiters(&self) -> &CommandWaiters {
-        &self.core.command_waiters
-    }
-    fn spawn_capabilities(&self) -> &DashMap<String, cctui_proto::api::SpawnCapability> {
-        &self.core.spawn_capabilities
-    }
-    fn session_usd_budgets(&self) -> &DashMap<String, f64> {
-        &self.core.session_usd_budgets
-    }
-    fn dispatcher_registry(&self) -> &Arc<Registry> {
-        &self.core.dispatchers
-    }
-    fn dispatcher_liveness(&self) -> &DashMap<Uuid, MachineLiveness> {
-        &self.core.dispatcher_liveness
-    }
-    fn machine_liveness(&self) -> &DashMap<Uuid, MachineLiveness> {
-        &self.core.machine_liveness
-    }
-}
-
 crate::impl_dispatch_account_resolution!(AppState);
 crate::impl_dispatch_mint!(AppState);
 crate::impl_dispatch_usage!(AppState);
@@ -62,20 +24,10 @@ crate::impl_dispatch_account_store!(AppState, pool);
 
 impl cctui_server_dispatch::targets::dispatcher::DispatcherContext for AppState {
     async fn register_dispatcher_presence(&self, id: Uuid) {
-        cctui_server_extras::presence::register(
-            self,
-            cctui_server_extras::presence::Kind::Dispatcher,
-            id,
-        )
-        .await;
+        presence::register(self, cctui_server_extras::presence::Kind::Dispatcher, id).await;
     }
     async fn unregister_dispatcher_presence(&self, id: Uuid) {
-        cctui_server_extras::presence::unregister(
-            self,
-            cctui_server_extras::presence::Kind::Dispatcher,
-            id,
-        )
-        .await;
+        presence::unregister(self, cctui_server_extras::presence::Kind::Dispatcher, id).await;
     }
     async fn dispatch_reconciled(&self, notice: DispatchNotification) {
         let owner = match notice.owner {
@@ -85,12 +37,7 @@ impl cctui_server_dispatch::targets::dispatcher::DispatcherContext for AppState 
         let session_id = notice.session_id.clone();
         DispatchContext::notify(self, notice);
         if let Some(owner) = owner {
-            cctui_server_dispatch::hooks::DispatchNotify::resolve_notices(
-                self,
-                owner,
-                &[session_id],
-            )
-            .await;
+            DispatchNotify::resolve_notices(self, owner, &[session_id]).await;
         }
     }
 }
@@ -133,19 +80,6 @@ impl cctui_server_dispatch::hooks::DispatchSessionArchive for AppState {
     }
 }
 
-impl cctui_server_dispatch::hooks::DispatchSessions for AppState {
-    async fn push_reconcile(&self, machine_id: Uuid) -> Result<(), BusError> {
-        cctui_server_sessions::targets::daemon::reconcile::push_reconcile(&self.core, machine_id)
-            .await
-    }
-    async fn enabled_adapter_ids(&self, machine_id: Uuid) -> sqlx::Result<Vec<String>> {
-        cctui_server_sessions::targets::daemon::reconcile::enabled_adapter_ids(
-            &self.core, machine_id,
-        )
-        .await
-    }
-}
-
 /// Received and forwarded are `dispatch_info`, off by default.
 const fn notice_kind(event: DispatchEvent) -> &'static str {
     match event {
@@ -166,7 +100,7 @@ pub fn dispatch_notice(owner: uuid::Uuid, notice: DispatchNotification) -> NewNo
         tags: Some(tags.to_owned()),
         collapse_key: Some(format!("{collapse}:{}", notice.session_id)),
         session_id: notice.registered.then(|| notice.session_id.clone()),
-        subject_kind: Some(cctui_server_notify::notify::producers::DISPATCH_SUBJECT.to_owned()),
+        subject_kind: Some(producers::DISPATCH_SUBJECT.to_owned()),
         subject_id: Some(notice.session_id),
         body: Some(notice.message),
         ..NewNotification::new(owner, notice_kind(notice.event), notice.title)
@@ -216,18 +150,9 @@ impl DispatchContext for AppState {
             if context_record_is_callers(&self.pool, session, uid).await {
                 let scope = dispatch_context_scope(uid, &req.dispatcher, &req.payload);
                 if self.config.features.contains(cctui_proto::features::Feature::Context) {
-                    cctui_server_sessions::routes::context::remember_intent(
-                        &self.pool,
-                        session,
-                        &[],
-                        &scope,
-                    )
-                    .await;
+                    context::remember_intent(&self.pool, session, &[], &scope).await;
                 } else {
-                    cctui_server_sessions::routes::context::ownership::record(
-                        &self.pool, session, &scope,
-                    )
-                    .await;
+                    context::ownership::record(&self.pool, session, &scope).await;
                 }
             } else {
                 tracing::warn!(
@@ -287,14 +212,9 @@ fn completion_target(req: &DispatchRequest) -> Option<CompletionTarget<'_>> {
     set(req.reply_url.as_ref()).map(|url| CompletionTarget { url, secret: None, death_only: true })
 }
 
-impl cctui_server_dispatch::hooks::DispatchNotify for AppState {
+impl DispatchNotify for AppState {
     async fn resolve_notices(&self, user_id: uuid::Uuid, session_ids: &[String]) {
-        let closed = cctui_server_notify::notify::producers::dispatch_dismissed(
-            &self.pool,
-            user_id,
-            session_ids,
-        )
-        .await;
+        let closed = producers::dispatch_dismissed(&self.pool, user_id, session_ids).await;
         if let Err(e) = closed {
             tracing::warn!(?session_ids, "failed dispatch notices not resolved: {e}");
         }

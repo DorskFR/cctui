@@ -129,6 +129,7 @@ tile_src() { write webui/src/lib/components/Tiles/DockBar.svelte '<div></div>'; 
 tile_unit_test() { write webui/src/lib/components/Tiles/dock.test.ts 'test();'; }
 probe_area_src() { write webui/src/lib/sessions/list.ts 'export {};'; }
 session_binding() { write webui/src/lib/bindings/TileState.ts 'export type T = 1;'; }
+lint_wrapper() { write scripts/lint-rustc.sh 'exit 0'; }
 affected_script() { write scripts/affected-crates.sh 'exit 0'; }
 
 change "a version-only bump with a webui change is webui-only" \
@@ -181,7 +182,9 @@ change "a source file outside every spec area skips e2e" e2e=false webui=true --
 change "a crate change skips e2e" e2e=false -- rust_src
 change "a webui lockfile change runs e2e" e2e=true -- lockfile
 change "a version-only webui lockfile bump skips e2e" e2e=false -- npm_bump
-change "the crate scoping script reruns everything" ci=true -- affected_script
+change "the crate scoping script reruns everything" ci=true scripts=true -- affected_script
+change "the lint wrapper reruns everything" ci=true scripts=true -- lint_wrapper
+change "a Rust change leaves the script tests out" scripts=false -- release_key
 
 files_case() {
   local name="$1" expected="$2"; shift 2
@@ -207,7 +210,7 @@ files_case "--rust-files keeps committed bindings" "webui/src/lib/bindings/A.ts"
 files_case "--rust-files keeps journey specs" "docs/journeys/a/spec.md" journeys
 
 out="$(bash "$script" --all)"
-if [ "$(grep -c '=true$' <<<"$out")" -eq 8 ]; then
+if [ "$(grep -c '=true$' <<<"$out")" -eq 9 ]; then
   echo "ok   — --all turns every area on"
 else
   echo "FAIL — --all turns every area on"

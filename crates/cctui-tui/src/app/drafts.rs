@@ -451,18 +451,7 @@ fn close_picker(app: &mut App) {
 fn move_selection(app: &mut App, delta: i32) {
     let Some(picker) = app.drafts.picker.as_mut() else { return };
     let len = picker.matches().len();
-    if len == 0 {
-        picker.selected = 0;
-        return;
-    }
-    let last = len - 1;
-    picker.selected = if delta < 0 {
-        picker.selected.checked_sub(1).unwrap_or(last)
-    } else if picker.selected >= last {
-        0
-    } else {
-        picker.selected + 1
-    };
+    picker.selected = cctui_clientcore::mention::move_selection(picker.selected, delta, len);
 }
 
 fn recall(app: &mut App) -> Vec<Effect> {

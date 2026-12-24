@@ -5,7 +5,6 @@
 //! without a reconnect. Running sessions are never touched.
 
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
 use axum::{Extension, Json};
 use uuid::Uuid;
 
@@ -95,7 +94,7 @@ async fn machine_exists(pool: &sqlx::PgPool, machine_id: Uuid) -> Result<(), App
     .bind(machine_id)
     .fetch_one(pool)
     .await?;
-    if found { Ok(()) } else { Err(AppError::new(StatusCode::NOT_FOUND, "machine not found")) }
+    if found { Ok(()) } else { Err(AppError::not_found("machine not found")) }
 }
 
 #[tracing::instrument(
@@ -120,7 +119,7 @@ fn clean_adapter(adapter: &str) -> Result<String, AppError> {
     if ok {
         Ok(id.to_owned())
     } else {
-        Err(AppError::new(StatusCode::BAD_REQUEST, "adapter id must be lowercase [a-z0-9-]"))
+        Err(AppError::bad_request("adapter id must be lowercase [a-z0-9-]"))
     }
 }
 
@@ -128,7 +127,7 @@ fn clean_config(config: serde_json::Value) -> Result<serde_json::Value, AppError
     if config.is_object() {
         Ok(config)
     } else {
-        Err(AppError::new(StatusCode::BAD_REQUEST, "config must be a JSON object"))
+        Err(AppError::bad_request("config must be a JSON object"))
     }
 }
 

@@ -204,6 +204,134 @@ async fn every_kind_is_listed_for_its_owner_only() {
 }
 
 #[tokio::test]
+async fn a_question_outlives_the_archive_of_its_session() {
+    use cctui_proto::adapter::RemoveInitiator;
+    use cctui_proto::api::{AddUserActionRequest, UserActionKind, UserActionStatus};
+    use cctui_server_kernel::state_events::Actor;
+    use cctui_server_notify::routes::user_actions as questions;
+    let name = "a_question_outlives_the_archive_of_its_session";
+    let Some(pool) = test_pool(name).await else { return };
+    let state = AppState::for_test(pool.clone());
+    let me = user(&pool).await;
+    let s = session(&pool, me).await;
+    // One left by an archive of before: its notice was closed then.
+    sqlx::query("INSERT INTO session_user_actions (session_id, title) VALUES ($1, 'Long gone')")
+        .bind(&s)
+        .execute(&pool)
+        .await
+        .unwrap();
+    for title in ["Pick a colour", "Plug it in"] {
+        let ask = AddUserActionRequest {
+            title: title.into(),
+            detail: None,
+            kind: UserActionKind::Action,
+            blocking: false,
+        };
+        questions::add(&state, &s, &ask).await.unwrap();
+    }
+    cctui_server_sessions::routes::sessions::archive_one(
+        &state,
+        &s,
+        false,
+        RemoveInitiator::User,
+        Actor::System,
+    )
+    .await
+    .unwrap();
+    let left = waiting(&state, me).await;
+    let seen: Vec<_> = left.iter().map(|i| (i.title.as_str(), i.archived)).collect();
+    assert_eq!(seen, [("Pick a colour", true), ("Plug it in", true)]);
+    let bell = cctui_server_notify::notify::store::unread_count(&pool, me).await.unwrap();
+    assert_eq!(bell, 2, "both stay in the bell");
+
+    let done = questions::UiTick { status: UserActionStatus::Done, note: None };
+    let id: Uuid = left[0].ref_id.parse().unwrap();
+    let ticked = questions::ui_tick(State(state.clone()), Path((s.clone(), id)), Json(done)).await;
+    assert!(ticked.unwrap().0.applied);
+    assert_eq!(waiting(&state, me).await.len(), 1, "answered from the list");
+
+    let next = session(&pool, me).await;
+    sqlx::query(
+        "UPDATE sessions SET parent_id = $2, metadata = '{\"relation\":\"followup\"}' WHERE id = $1",
+    )
+    .bind(&next)
+    .bind(&s)
+    .execute(&pool)
+    .await
+    .unwrap();
+    cctui_server_sessions::handover::adopt_orphans(&state, &next).await;
+    let moved = waiting(&state, me).await;
+    let of_next: Vec<_> = moved.iter().map(|i| (i.title.as_str(), i.archived)).collect();
+    assert_eq!(of_next, [("Plug it in", false)]);
+    assert!(moved.iter().all(|i| i.session_id.as_deref() == Some(next.as_str())));
+}
+
+#[tokio::test]
+async fn settling_a_question_of_an_archived_session_starts_nothing() {
+    use cctui_proto::adapter::RemoveInitiator;
+    use cctui_proto::api::{AddUserActionRequest, UserActionKind, UserActionStatus};
+    use cctui_server_kernel::state_events::Actor;
+    use cctui_server_notify::routes::notifications::DismissQuery;
+    use cctui_server_notify::routes::user_actions as questions;
+    let name = "settling_a_question_of_an_archived_session_starts_nothing";
+    let Some(pool) = test_pool(name).await else { return };
+    let state = AppState::for_test(pool.clone());
+    let me = user(&pool).await;
+    let events = async || -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM inbox_events WHERE user_id = $1")
+            .bind(me)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let clear = async |confirm| {
+        let query = axum::extract::Query(DismissQuery { confirm });
+        let Json(out) = notifications::clear_all(State(state.clone()), Extension(ctx(me)), query)
+            .await
+            .unwrap();
+        (out.cleared, out.kept)
+    };
+    for archived in [false, true] {
+        let s = session(&pool, me).await;
+        for (title, blocking) in [("a", true), ("b", true), ("c", true), ("d", false)] {
+            let kind = UserActionKind::Action;
+            let ask = AddUserActionRequest { title: title.into(), detail: None, kind, blocking };
+            questions::add(&state, &s, &ask).await.unwrap();
+        }
+        if archived {
+            let (by, actor) = (RemoveInitiator::User, Actor::System);
+            cctui_server_sessions::routes::sessions::archive_one(&state, &s, false, by, actor)
+                .await
+                .unwrap();
+        }
+        let before = events().await;
+        let open = waiting(&state, me).await;
+        for (item, status) in open.iter().zip([UserActionStatus::Dropped, UserActionStatus::Done]) {
+            let id: Uuid = item.ref_id.parse().unwrap();
+            let tick = questions::UiTick { status, note: None };
+            let path = Path((s.clone(), id));
+            let _ = questions::ui_tick(State(state.clone()), path, Json(tick)).await.unwrap();
+        }
+        if archived {
+            // The two answered ones are still listed.
+            assert_eq!(clear(false).await, (2, 2), "asked about before they go for good");
+            assert_eq!(clear(true).await, (2, 0));
+            assert!(waiting(&state, me).await.is_empty());
+            assert_eq!(events().await, before, "nothing for an inbox to start a session with");
+        } else {
+            assert_eq!(events().await, before + 2, "a live session hears the answers");
+            assert_eq!(clear(true).await, (4, 0));
+            for item in waiting(&state, me).await {
+                let id: Uuid = item.ref_id.parse().unwrap();
+                let tick = questions::UiTick { status: UserActionStatus::Dropped, note: None };
+                let path = Path((s.clone(), id));
+                let _ = questions::ui_tick(State(state.clone()), path, Json(tick)).await.unwrap();
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_open_prompt_outlives_a_night_and_a_restart() {
     let _alone = SWEEPS.lock().await;
     let Some(pool) = test_pool("an_open_prompt_outlives_a_night_and_a_restart").await else {

@@ -42,8 +42,7 @@ pub async fn version(
 /// webui can say so instead of silently showing a stale "up to date".
 pub async fn refresh_version(State(state): State<AppState>) -> Result<Json<VersionInfo>, AppError> {
     if !update_check::enabled_from_env() {
-        return Err(AppError::new(
-            StatusCode::CONFLICT,
+        return Err(AppError::conflict(
             "update check is disabled on this server (CCTUI_UPDATE_CHECK=0)",
         ));
     }

@@ -48,7 +48,6 @@ pub struct HookRule {
     pub tool: ToolClass,
     /// Run through the harness's shell; exit 2 blocks where the event allows.
     pub command: String,
-    #[serde(default)]
     pub timeout_secs: Option<u32>,
 }
 
@@ -76,7 +75,6 @@ pub struct SessionHookPolicy {
     #[serde(default)]
     pub rules: Vec<HookRule>,
     /// `None` when the launch carried no rules.
-    #[serde(default)]
     pub status: Option<HookPolicyStatus>,
 }
 

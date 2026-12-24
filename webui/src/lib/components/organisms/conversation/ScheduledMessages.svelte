@@ -97,6 +97,8 @@
 									<Button size="sm" variant="ghost" onclick={() => startEdit(row)}
 										>{m.scheduled_edit()}</Button
 									>
+								{/if}
+								{#if row.state === 'scheduled' || row.state === 'dead'}
 									<Button
 										size="sm"
 										variant="ghost"

@@ -19,6 +19,7 @@ use futures_util::{SinkExt, StreamExt};
 use uuid::Uuid;
 
 use crate::context::ExtrasContext;
+use crate::plugin_proxy::{connection_header, response_strip};
 
 /// Carries the verified owner across the internal hop.
 pub const USER_HEADER: &str = "x-cctui-preview-user";
@@ -37,20 +38,7 @@ pub fn internal_url(peer_ip: &str, port: u16, preview_id: &str, path_and_query: 
 /// `Cookie` is filtered per cookie, not skipped: the app's own cookies must
 /// reach it or a logged-in app bounces to its login page in a loop.
 fn skip_on_hop(name: &str) -> bool {
-    matches!(
-        name,
-        "host"
-            | "authorization"
-            | "connection"
-            | "keep-alive"
-            | "proxy-authenticate"
-            | "proxy-authorization"
-            | "te"
-            | "trailer"
-            | "transfer-encoding"
-            | "upgrade"
-            | "content-length"
-    ) || name.starts_with("sec-websocket-")
+    connection_header(name) || name.starts_with("sec-websocket-")
 }
 
 fn hop_headers(src: &HeaderMap, user: Uuid) -> HeaderMap {
@@ -119,25 +107,13 @@ pub async fn http(
 
     let mut response = Response::builder().status(upstream.status());
     for (name, value) in upstream.headers() {
-        if !is_hop_by_hop_response(name.as_str()) {
+        if !response_strip(name.as_str()) {
             response = response.header(name, value);
         }
     }
     response
         .body(Body::from_stream(upstream.bytes_stream()))
         .unwrap_or_else(|_| bad_gateway("Malformed response from the preview's pod."))
-}
-
-fn is_hop_by_hop_response(name: &str) -> bool {
-    matches!(
-        name,
-        "connection"
-            | "keep-alive"
-            | "transfer-encoding"
-            | "trailer"
-            | "upgrade"
-            | "content-length"
-    )
 }
 
 /// Bridge a browser WebSocket to the pod holding the link: accept the browser's

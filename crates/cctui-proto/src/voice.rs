@@ -43,10 +43,8 @@ const VOICE_MAX_CHARS: usize = 200;
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS), ts(export))]
 pub struct VoiceOverride {
-    #[serde(default)]
     pub voice: Option<String>,
     /// Playback speed, 0.25 to 4.
-    #[serde(default)]
     pub speed: Option<f64>,
 }
 
@@ -67,6 +65,16 @@ impl VoiceOverride {
         }
         Ok(Self { voice, speed: self.speed })
     }
+}
+
+/// What a session had queued to say on a device that has lost the voice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct VoiceQueued {
+    pub id: String,
+    pub session_id: String,
+    pub text: String,
+    pub urgent: bool,
 }
 
 /// Browser → server.
@@ -95,11 +103,22 @@ pub enum VoiceClientMsg {
     UtteranceEnd {},
     /// The user started talking: a message held for more speech keeps waiting.
     /// Its audio may come only once they stop.
-    SpeechStart {},
+    SpeechStart {
+        /// This session has just spoken up: what follows answers it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        to: Option<String>,
+    },
+    /// It is quiet: this session says what it queued, a line at a time.
+    SpeakUp { session_id: String, lines: Vec<String> },
+    /// The session speaking up stops at once.
+    Hush {},
     /// What `speech_start` announced was not speech.
     SpeechDrop {},
     /// Send what was heard now, without waiting for more speech to append.
     SendNow {},
+    /// The user has heard this line of the reply.
+    Played { line_id: String },
     /// Asks for a `pong`: a connection whose network is gone still looks open.
     Ping {},
     /// Sent first on each connection of a conversation: this one takes over
@@ -116,6 +135,34 @@ pub enum VoiceClientMsg {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         #[cfg_attr(test, ts(optional, as = "Option<String>"))]
         heard: String,
+        /// The `ticket` of the last `resumed`: without one the user has just
+        /// started here, and the voice leaves their other devices.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        ticket: Option<String>,
+        /// What to call this device on the others.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        device: Option<String>,
+        /// Only delivers what was said before voice ended: nothing is spoken.
+        #[serde(default)]
+        #[cfg_attr(test, ts(optional, as = "Option<bool>"))]
+        silent: bool,
+        /// Each line heard is reported with `played`.
+        #[serde(default)]
+        #[cfg_attr(test, ts(optional, as = "Option<bool>"))]
+        plays: bool,
+    },
+    /// The user ended the call here. The connection may stay to deliver what
+    /// was said last.
+    End {},
+    /// Answers `moved`: the last line heard to its end, and what sessions
+    /// still had to say here.
+    Unheard {
+        #[serde(default)]
+        last: Option<String>,
+        #[serde(default)]
+        queued: Vec<VoiceQueued>,
     },
     /// Preferences for the rest of the connection; each field keeps its
     /// previous value when absent.
@@ -154,6 +201,22 @@ pub enum VoiceServerMsg {
         /// The voice asked for, when the session has one of its own.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         voice: Option<String>,
+        /// The session speaks up: how many lines of its `speak_up` are said
+        /// once this one is. Its name comes first and counts for none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        up: Option<u32>,
+    },
+    /// A session has something to say when it is quiet: the browser keeps it
+    /// until then and answers with `speak_up`.
+    Queued {
+        id: String,
+        session_id: String,
+        text: String,
+        /// The user is needed.
+        urgent: bool,
+        /// Instead of what the session queued before.
+        replaces: bool,
     },
     /// `text` goes to this session in `ms`, unless the user cancels.
     Hold {
@@ -187,6 +250,10 @@ pub enum VoiceServerMsg {
         utterances: u32,
         /// A message went to the session; `false` when nothing was understood.
         sent: bool,
+        /// It was a command: understood, with nothing to send.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+        quiet: bool,
     },
     Pong {},
     /// What the user says goes to this session from now on.
@@ -201,6 +268,14 @@ pub enum VoiceServerMsg {
     /// previous connection sends nothing more.
     Resumed {
         utterances: u32,
+        /// Shown again by the next connection of this conversation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        ticket: Option<String>,
+    },
+    /// Another device of the user speaks from now on; this one is to be quiet.
+    Moved {
+        device: Option<String>,
     },
     /// How often to send parts of an utterance: every `part_ms` of speech
     /// when the server transcribes live, else at the first pause after
@@ -208,7 +283,6 @@ pub enum VoiceServerMsg {
     /// when either changes from that default.
     Listen {
         part_ms: Option<u32>,
-        #[serde(default)]
         min_part_ms: Option<u32>,
     },
 }
@@ -274,6 +348,7 @@ mod tests {
             text: "Hi.".into(),
             session_id: None,
             voice: None,
+            up: None,
         };
         assert_eq!(old, line);
         let json = serde_json::to_string(&line).unwrap();
@@ -289,11 +364,14 @@ mod tests {
         let now = serde_json::to_string(&VoiceClientMsg::SendNow {}).unwrap();
         assert_eq!(now, r#"{"type":"send_now"}"#);
         let start: VoiceClientMsg = serde_json::from_str(r#"{"type":"speech_start"}"#).unwrap();
-        assert_eq!(start, VoiceClientMsg::SpeechStart {});
+        assert_eq!(start, VoiceClientMsg::SpeechStart { to: None });
         let drop: VoiceClientMsg = serde_json::from_str(r#"{"type":"speech_drop"}"#).unwrap();
         assert_eq!(drop, VoiceClientMsg::SpeechDrop {});
         let asked: VoiceClientMsg = serde_json::from_str(r#"{"type":"ping"}"#).unwrap();
         assert_eq!(asked, VoiceClientMsg::Ping {});
+        let played: VoiceClientMsg =
+            serde_json::from_str(r#"{"type":"played","line_id":"1-2"}"#).unwrap();
+        assert_eq!(played, VoiceClientMsg::Played { line_id: "1-2".into() });
         let answer = serde_json::to_string(&VoiceServerMsg::Pong {}).unwrap();
         assert_eq!(answer, r#"{"type":"pong"}"#);
         let takeover = r#"{"type":"resume","conversation":"c","utterances":2}"#;
@@ -304,14 +382,22 @@ mod tests {
                 conversation: "c".into(),
                 utterances: 2,
                 again: false,
-                heard: String::new()
+                heard: String::new(),
+                ticket: None,
+                device: None,
+                silent: false,
+                plays: false,
             }
         );
-        let dealt = serde_json::to_string(&VoiceServerMsg::Resumed { utterances: 3 }).unwrap();
+        let dealt = serde_json::to_string(&VoiceServerMsg::Resumed { utterances: 3, ticket: None })
+            .unwrap();
         assert_eq!(dealt, r#"{"type":"resumed","utterances":3}"#);
-        let delivered =
-            serde_json::to_string(&VoiceServerMsg::Delivered { utterances: 2, sent: true })
-                .unwrap();
+        let delivered = serde_json::to_string(&VoiceServerMsg::Delivered {
+            utterances: 2,
+            sent: true,
+            quiet: false,
+        })
+        .unwrap();
         assert_eq!(delivered, r#"{"type":"delivered","utterances":2,"sent":true}"#);
         let listen = VoiceServerMsg::Listen { part_ms: Some(320), min_part_ms: None };
         let listen = serde_json::to_string(&listen).unwrap();

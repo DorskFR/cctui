@@ -154,7 +154,6 @@ import type {
   ResourceShareInfo,
   SessionAttachment,
   SessionBinding,
-  ShareInfo,
   UpdateAccount,
   UpdateProvider,
 } from "./types";
@@ -716,7 +715,7 @@ export const endpoints = {
     return api.get<BriefResponse>(`/sessions/${sessionId}/brief${qs ? `?${qs}` : ""}`);
   },
   resume: (sessionId: string) =>
-    api.post<void>(`/sessions/${sessionId}/resume`, {}),
+    api.post<SpawnResponse | undefined>(`/sessions/${sessionId}/resume`, {}),
   /** Rebind one of a session's per-family gateway bindings.
    *  Pure server-side rebind: the worker keeps running and its next upstream
    *  call in the target credential's family lands on `account` (a name or id);
@@ -853,11 +852,6 @@ export const endpoints = {
   accountLimitReset: (id: string, creditId?: string | null) =>
     api.post<LimitResetResponse>(`/accounts/${id}/limit-reset`, { credit_id: creditId ?? null }),
   /** Who an account is shared with. Owner-scoped server-side. */
-  accountShares: (id: string) => api.get<ShareInfo[]>(`/accounts/${id}/shares`),
-  grantShare: (id: string, body: GrantShare) =>
-    api.post<ShareInfo>(`/accounts/${id}/shares`, body),
-  revokeShare: (id: string, userId: string) =>
-    api.del<void>(`/accounts/${id}/shares/${userId}`),
   /** Generic resource sharing. `resourceType` is the DB kind
    *  (`account` | `machine` | `dispatcher` | `context_pack`); owner-scoped. */
   resourceShares: (resourceType: string, id: string) =>

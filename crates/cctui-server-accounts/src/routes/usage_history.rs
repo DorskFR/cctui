@@ -4,7 +4,6 @@
 use std::collections::BTreeMap;
 
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
 use axum::{Extension, Json};
 use chrono::{DateTime, Duration, Utc};
 use serde::Deserialize;
@@ -53,7 +52,7 @@ async fn require_readable(
 ) -> Result<(), AppError> {
     match account_providers::provider_readable(state.pool(), id, ctx.owner_filter()).await? {
         Some(_) => Ok(()),
-        None => Err(AppError::new(StatusCode::NOT_FOUND, "no such account")),
+        None => Err(AppError::not_found("no such account")),
     }
 }
 

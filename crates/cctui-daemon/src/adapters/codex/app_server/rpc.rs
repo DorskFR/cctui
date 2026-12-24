@@ -329,7 +329,10 @@ impl RpcSource {
     }
 }
 
-pub(super) async fn write_json<W: AsyncWriteExt + Unpin>(w: &mut W, v: &Value) -> Result<()> {
+pub(in crate::adapters::codex) async fn write_json<W: AsyncWriteExt + Unpin>(
+    w: &mut W,
+    v: &Value,
+) -> Result<()> {
     let mut line = serde_json::to_string(v)?;
     line.push('\n');
     w.write_all(line.as_bytes()).await?;

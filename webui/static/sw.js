@@ -271,8 +271,24 @@ async function networkOr(network, copy) {
 	return res && res.status < 500 ? res : copy;
 }
 
+/** For a device that has no copy yet: an error of the browser's own cannot be
+ *  left in an app. */
+const NO_PAGE = `<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>cctui</title>
+<body style="margin:0;min-height:100vh;display:grid;place-content:center;gap:16px;text-align:center;font:16px system-ui;background:#0f1115;color:#e6e8ee">
+<p>cctui does not answer.<br>This page tries again by itself.</p>
+<p><a href="" style="color:#4fc3f7">Try again</a></p>
+<meta http-equiv="refresh" content="5">`;
+
 /** The page holds no data of anybody; it is the same for every address. */
-const openPage = async (request) => networkOr(fetch(request), await kept(PAGE_KEY));
+async function openPage(request) {
+	const res = await networkOr(fetch(request), await kept(PAGE_KEY)).catch(() => null);
+	if (res && !(res.status >= 500 && !(res.headers.get('content-type') ?? '').includes('html'))) return res;
+	return new Response(NO_PAGE, {
+		status: 503,
+		headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' }
+	});
+}
 
 async function config(request) {
 	const cache = await caches.open(CONFIG_CACHE);

@@ -4,10 +4,10 @@ use super::GET;
 use crate::authz::Routes;
 use crate::routes;
 use axum::http::Method;
-use axum::routing::{get, patch, post, put};
 use cctui_server_kernel::auth;
 use cctui_server_kernel::authz::Authn;
 use cctui_server_kernel::authz::Authz::{Authenticated, Public, Scope as ScopeAz};
+use cctui_server_kernel::routing::{delete, get, patch, post, put};
 
 pub(super) fn register(r: Routes) -> Routes {
     r.add(
@@ -59,11 +59,18 @@ pub(super) fn register(r: Routes) -> Routes {
         Authenticated,
     )
     .add(
-        &[Method::PATCH, Method::DELETE],
+        &[Method::PATCH],
         "/passkeys/{id}",
         "Rename or revoke one of your passkeys.",
-        patch(cctui_server_accounts::routes::passkeys::relabel::<crate::state::AppState>)
-            .delete(cctui_server_accounts::routes::passkeys::revoke::<crate::state::AppState>),
+        patch(cctui_server_accounts::routes::passkeys::relabel::<crate::state::AppState>),
+        Authn::Bearer,
+        Authenticated,
+    )
+    .add_step_up(
+        &[Method::DELETE],
+        "/passkeys/{id}",
+        "Rename or revoke one of your passkeys.",
+        delete(cctui_server_accounts::routes::passkeys::revoke::<crate::state::AppState>),
         Authn::Bearer,
         Authenticated,
     )

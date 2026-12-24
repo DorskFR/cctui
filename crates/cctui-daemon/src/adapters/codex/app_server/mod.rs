@@ -34,5 +34,6 @@ pub use registry::{
     SessionRegistry, raise_interrupt, route_or_prepare_resume,
 };
 pub use requests::{ThreadConfig, normalize_service_tier, service_tier_from_settings};
-pub(super) use requests::{initialized_notification, record_codex_version};
+pub(super) use requests::{initialized_notification, record_codex_version, rpc_req};
+pub(super) use rpc::write_json;
 pub use session::{CodexSession, spawn_resumed_session};

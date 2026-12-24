@@ -4,10 +4,11 @@ use cctui_clientcore::account_switch::Option_;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Margin};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::Paragraph;
 
 use crate::app::account_switch::Picker;
 use crate::theme;
+use crate::widgets::overlay::{frame_in, hints};
 
 fn usage_cell(option: &Option_) -> String {
     if option.limited {
@@ -48,16 +49,11 @@ fn row(option: &Option_, focused: bool, recommended: bool) -> Line<'static> {
 
 pub fn draw(frame: &mut Frame, picker: &Picker) {
     let area = frame.area().inner(Margin { horizontal: 6, vertical: 4 });
-    frame.render_widget(Clear, area);
-
     let title = picker.binding().map_or_else(
         || " Switch account ".to_owned(),
         |b| format!(" Switch account · {} ", b.family),
     );
-    let block =
-        Block::default().borders(Borders::ALL).border_style(theme::border_focused()).title(title);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let inner = frame_in(frame, area, &title);
 
     let [list_area, note_area, hotkeys_area] =
         Layout::vertical([Constraint::Fill(1), Constraint::Length(1), Constraint::Length(1)])
@@ -95,17 +91,10 @@ pub fn draw(frame: &mut Frame, picker: &Picker) {
     };
     frame.render_widget(Paragraph::new(Line::from(note)), note_area);
 
-    let mut hotkeys = vec![
-        Span::styled(" ↑↓ ", theme::hotkey()),
-        Span::raw("Pick  "),
-        Span::styled("Enter ", theme::hotkey()),
-        Span::raw("Switch  "),
-    ];
+    let mut hotkeys = vec![("↑↓", "Pick"), ("Enter", "Switch")];
     if picker.bindings.len() > 1 {
-        hotkeys.push(Span::styled("tab ", theme::hotkey()));
-        hotkeys.push(Span::raw("Family  "));
+        hotkeys.push(("tab", "Family"));
     }
-    hotkeys.push(Span::styled("Esc ", theme::hotkey()));
-    hotkeys.push(Span::raw("Cancel"));
-    frame.render_widget(Paragraph::new(Line::from(hotkeys)), hotkeys_area);
+    hotkeys.push(("Esc", "Cancel"));
+    frame.render_widget(Paragraph::new(hints(&hotkeys)), hotkeys_area);
 }

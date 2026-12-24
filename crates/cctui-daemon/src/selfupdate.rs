@@ -20,7 +20,6 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use cctui_proto::release_sig::{Channel, UpdateDecision};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use crate::counters::{BandwidthCounters, Subsystem};
@@ -103,22 +102,6 @@ pub fn version_display() -> &'static str {
     DISPLAY.as_str()
 }
 
-/// Release-asset basename for this build target, e.g.
-/// `cctui-daemon-linux-amd64`. Used for the `SHA256SUMS` lookup (keyed by
-/// filename). Empty when no pre-built asset exists for the target.
-const fn asset_basename() -> &'static str {
-    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        "cctui-daemon-linux-amd64"
-    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
-        "cctui-daemon-linux-arm64"
-    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        "cctui-daemon-darwin-arm64"
-    } else {
-        // No matching pre-built asset; the update path becomes a no-op.
-        ""
-    }
-}
-
 /// The manifest/proxy `{target}` segment for this build target, e.g.
 /// `linux-amd64`. Empty when unsupported.
 const fn target_name() -> &'static str {
@@ -147,7 +130,6 @@ pub struct DaemonManifest {
 pub struct DaemonAsset {
     pub target: String,
     pub url: String,
-    #[serde(default)]
     pub sig_url: Option<String>,
 }
 
@@ -303,17 +285,7 @@ pub fn parse_sha256sums(text: &str, target: &str) -> Option<String> {
     })
 }
 
-#[must_use]
-pub fn hex_sha256(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    let out = h.finalize();
-    out.iter().fold(String::with_capacity(out.len() * 2), |mut acc, b| {
-        use std::fmt::Write;
-        write!(acc, "{b:02x}").expect("formatting to a String is infallible");
-        acc
-    })
-}
+pub use cctui_proto::util::sha256_hex as hex_sha256;
 
 /// Check `bin` against its `SHA256SUMS` entry and the release signature.
 pub fn verify_release(asset: &str, bin: &[u8], sums_text: &str, minisig: &[u8]) -> Result<()> {
@@ -364,26 +336,14 @@ const HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 /// launchd/systemd forever (the updater's first tick is skipped, so a broken
 /// image can never heal itself) — gate the re-exec on it.
 async fn verify_binary(path: &Path) -> Result<String> {
-    let out = tokio::time::timeout(
-        HEALTH_CHECK_TIMEOUT,
-        tokio::process::Command::new(path).arg("--version").kill_on_drop(true).output(),
-    )
-    .await
-    .map_err(|_| anyhow!("`{} --version` timed out", path.display()))?
-    .with_context(|| format!("run `{} --version`", path.display()))?;
+    let out = run_binary(path, "--version").await?;
     if !out.status.success() {
         bail!("`{} --version` exited {}", path.display(), out.status);
     }
     // `--version` never reaches TLS set-up, where a binary built with an
     // ambiguous rustls crypto provider panics on start. Releases without the
     // subcommand exit with clap's usage code, which passes.
-    let check = tokio::time::timeout(
-        HEALTH_CHECK_TIMEOUT,
-        tokio::process::Command::new(path).arg("selfcheck").kill_on_drop(true).output(),
-    )
-    .await
-    .map_err(|_| anyhow!("`{} selfcheck` timed out", path.display()))?
-    .with_context(|| format!("run `{} selfcheck`", path.display()))?;
+    let check = run_binary(path, "selfcheck").await?;
     if !check.status.success() && check.status.code() != Some(CLAP_USAGE_EXIT) {
         bail!("`{} selfcheck` exited {}", path.display(), check.status);
     }
@@ -391,6 +351,16 @@ async fn verify_binary(path: &Path) -> Result<String> {
 }
 
 const CLAP_USAGE_EXIT: i32 = 2;
+
+async fn run_binary(path: &Path, arg: &str) -> Result<std::process::Output> {
+    tokio::time::timeout(
+        HEALTH_CHECK_TIMEOUT,
+        tokio::process::Command::new(path).arg(arg).kill_on_drop(true).output(),
+    )
+    .await
+    .map_err(|_| anyhow!("`{} {arg}` timed out", path.display()))?
+    .with_context(|| format!("run `{} {arg}`", path.display()))
+}
 
 /// Run one check-and-apply cycle against the cctui-server.
 ///
@@ -480,7 +450,8 @@ impl UpdateEnv for Live<'_> {
         let bin_bytes =
             download(client, server_url, &bin_url, key).await.context("download binary")?;
         self.counters.add(Subsystem::SelfUpdate, bin_bytes.len() as u64);
-        verify_release(asset_basename(), &bin_bytes, sums_text, &sig_bytes)?;
+        let asset = format!("cctui-daemon-{}", target_name());
+        verify_release(&asset, &bin_bytes, sums_text, &sig_bytes)?;
         Ok(bin_bytes)
     }
 
@@ -557,7 +528,7 @@ async fn apply_manifest(
     now: std::time::Instant,
 ) -> Result<Cycle> {
     let target = target_name();
-    if asset_basename().is_empty() || target.is_empty() {
+    if target.is_empty() {
         tracing::debug!("no pre-built asset for this target; skipping update");
         return Ok(Cycle::Done);
     }

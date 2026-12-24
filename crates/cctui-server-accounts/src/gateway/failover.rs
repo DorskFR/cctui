@@ -20,6 +20,7 @@
 use std::sync::LazyLock;
 use std::time::Duration;
 
+use crate::account_pick;
 use uuid::Uuid;
 
 use crate::account_resolve::AccountResolutionContext;
@@ -306,12 +307,7 @@ async fn pick_within_pool(
         .into_iter()
         .filter(|m| m.provider_id != exclude_provider)
         .filter(|m| {
-            crate::account_pick::serves_model(
-                fam,
-                m.models.as_ref(),
-                m.model_aliases.as_ref(),
-                model,
-            )
+            account_pick::serves_model(fam, m.models.as_ref(), m.model_aliases.as_ref(), model)
         })
         .collect();
     if session_user != user_id {
@@ -446,9 +442,9 @@ fn elect_among(
     let subset: Vec<crate::account_pick::Candidate> =
         admitted.iter().map(|i| candidates[*i].clone()).collect();
     let pick = if pool.strategy == crate::store::account_pools::STRATEGY_ORDERED {
-        crate::account_pick::pick_in_order(&subset, model, now)
+        account_pick::pick_in_order(&subset, model, now)
     } else {
-        crate::account_pick::pick_account(&subset, model, now)
+        account_pick::pick_account(&subset, model, now)
     };
     let crate::account_pick::Pick::Chosen { name, .. } = pick else { return None };
     // Measured room only: see the note above on why an unreadable member is

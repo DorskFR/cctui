@@ -4,6 +4,7 @@ import {
 	NO_CAPABILITIES,
 	brandMark,
 	familyAccent,
+	forksFromTranscript,
 	harnessCapabilities,
 	harnessForAdapter,
 	harnessForProvider,
@@ -78,9 +79,15 @@ describe('capability gates', () => {
 		expect(harnessForAdapter('codex-app-server', table)?.id).toBe('codex');
 	});
 
-	it('only claude forks and only codex switches model in place', () => {
-		expect(harnessCapabilities('claude-code', table).fork).toBe(true);
-		expect(harnessCapabilities('codex', table).fork).toBe(false);
+	it('every native harness forks, only claude from its transcript', () => {
+		for (const id of ['claude-code', 'codex', 'opencode'])
+			expect(harnessCapabilities(id, table).fork).toBe(true);
+		expect(table.filter((h) => forksFromTranscript(h.id, table)).map((h) => h.id)).toEqual([
+			'claude-code'
+		]);
+	});
+
+	it('only codex switches model in place', () => {
 		expect(harnessCapabilities('codex', table).set_model).toBe(true);
 		expect(harnessCapabilities('claude-code', table).set_model).toBe(false);
 		for (const h of table) expect(harnessCapabilities(h.id, table).mid_chat_files).toBe(true);

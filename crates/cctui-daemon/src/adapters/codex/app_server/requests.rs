@@ -32,23 +32,25 @@ pub fn thread_info(result: &Value) -> Option<ThreadInfo> {
     })
 }
 
+pub(in crate::adapters::codex) fn rpc_req(id: i64, method: &str, params: Value) -> Value {
+    let mut req = json!({"jsonrpc": "2.0", "id": id, "method": method});
+    req["params"] = params;
+    req
+}
+
 /// Build the documented `initialize` request. Capabilities are
 /// declared explicitly rather than left to defaults so a protocol change that
 /// flips a default is visible here: cctui speaks the stable (non-experimental)
 /// API and does not participate in upstream attestation.
 pub(super) fn initialize_req() -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": ID_INITIALIZE,
-        "method": "initialize",
-        "params": {
-            "clientInfo": {"name": "cctui", "version": env!("CARGO_PKG_VERSION")},
-            "capabilities": {
-                "experimentalApi": false,
-                "requestAttestation": false,
-            },
+    let params = json!({
+        "clientInfo": {"name": "cctui", "version": env!("CARGO_PKG_VERSION")},
+        "capabilities": {
+            "experimentalApi": false,
+            "requestAttestation": false,
         },
-    })
+    });
+    rpc_req(ID_INITIALIZE, "initialize", params)
 }
 
 /// The `initialized` notification that completes the handshake. Codex expects
@@ -352,12 +354,7 @@ fn thread_fork_req(
 }
 
 pub(super) fn thread_name_set_req(id: i64, thread_id: &str, name: &str) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "method": "thread/name/set",
-        "params": {"threadId": thread_id, "name": name},
-    })
+    rpc_req(id, "thread/name/set", json!({"threadId": thread_id, "name": name}))
 }
 
 /// Build the `input` array for a turn. Staged image attachments ride
@@ -420,7 +417,7 @@ pub(super) fn turn_start_req(
     if let Some(effort) = effort {
         params.insert("effort".to_owned(), json!(effort));
     }
-    json!({"jsonrpc": "2.0", "id": id, "method": "turn/start", "params": params})
+    rpc_req(id, "turn/start", Value::Object(params))
 }
 
 /// Steer a user message into the currently active turn. Unlike
@@ -436,27 +433,18 @@ pub(super) fn turn_steer_req(
     text: &str,
     attachments: &[String],
 ) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "method": "turn/steer",
-        "params": {
-            "threadId": thread_id,
-            "expectedTurnId": expected_turn_id,
-            "input": turn_input_items(text, attachments),
-        },
-    })
+    let params = json!({
+        "threadId": thread_id,
+        "expectedTurnId": expected_turn_id,
+        "input": turn_input_items(text, attachments),
+    });
+    rpc_req(id, "turn/steer", params)
 }
 
 /// Interrupt the active turn. `TurnInterruptParams` requires both
 /// `threadId` and `turnId`; codex rejects the request with `-32602` otherwise.
 pub(super) fn turn_interrupt_req(id: i64, thread_id: &str, turn_id: &str) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "method": "turn/interrupt",
-        "params": {"threadId": thread_id, "turnId": turn_id},
-    })
+    rpc_req(id, "turn/interrupt", json!({"threadId": thread_id, "turnId": turn_id}))
 }
 
 #[cfg(test)]

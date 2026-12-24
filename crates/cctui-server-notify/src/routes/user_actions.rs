@@ -103,7 +103,8 @@ fn broadcast(state: &impl KernelContext, list: &UserActionList) {
     });
 }
 
-/// A session that can no longer act on its list still shows it; only writes stop.
+/// A session that can no longer act on its list still shows it; only its own
+/// writes stop, the user can settle what is open.
 async fn writable(pool: &sqlx::PgPool, session_id: &str) -> Result<bool, AppError> {
     let status: Option<String> = sqlx::query_scalar("SELECT status FROM sessions WHERE id = $1")
         .bind(session_id)
@@ -375,12 +376,6 @@ pub async fn ui_tick<S: NotifyContext>(
     Path((session_id, action_id)): Path<(String, Uuid)>,
     Json(req): Json<UiTick>,
 ) -> Result<Json<UiTickResult>, AppError> {
-    if !writable(state.pool(), &session_id).await? {
-        return Err(AppError::new(
-            StatusCode::CONFLICT,
-            "this session is archived, so its list is read-only",
-        ));
-    }
     let ticked = tick(
         &state,
         &session_id,

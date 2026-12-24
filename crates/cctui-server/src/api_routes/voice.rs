@@ -4,9 +4,9 @@ use super::{GET, sess_write};
 use crate::authz::Routes;
 use axum::extract::DefaultBodyLimit;
 use axum::http::Method;
-use axum::routing::{get, post, put};
 use cctui_server_kernel::authz::Authn;
 use cctui_server_kernel::authz::Authz::Human;
+use cctui_server_kernel::routing::{get, post, put};
 
 pub(super) fn register(r: Routes) -> Routes {
     r.add(

@@ -165,48 +165,39 @@ pub struct ProviderSpec {
     /// `anthropic` | `openai` (native subscription) | `anthropic-compatible` |
     /// `openai-compatible`. Optional only when flattened into
     /// [`CreateAccount`] (identity-only create); required on the provider route.
-    #[serde(default)]
     #[cfg_attr(test, ts(type = "string", optional))]
     pub provider: Option<String>,
     /// OAuth refresh token (subscription providers). Optional for compatible
     /// endpoints, which store only a static credential (in `access_token`).
     /// Stored encrypted; the gateway exchanges it for access tokens on demand.
-    #[serde(default)]
     #[cfg_attr(test, ts(type = "string", optional))]
     pub refresh_token: Option<String>,
     /// Initial access token (subscription) OR the static credential (a compatible
     /// endpoint's bearer/api key). Stored encrypted; never read back.
-    #[serde(default)]
     #[cfg_attr(test, ts(type = "string", optional))]
     pub access_token: Option<String>,
     /// Optional access-token expiry (unix seconds). When absent the gateway
     /// refreshes on first use (subscription) / never refreshes (compatible).
-    #[serde(default)]
     #[cfg_attr(test, ts(type = "number", optional))]
     pub expires_at: Option<i64>,
     /// Compatible-endpoint base URL, e.g. a LiteLLM/vLLM/Ollama-proxy.
     /// Required for `*-compatible` providers; ignored for native ones.
-    #[serde(default)]
     #[cfg_attr(test, ts(type = "string", optional))]
     pub base_url: Option<String>,
     /// Models this credential offers; empty falls back to the harness catalog.
-    #[serde(default)]
     #[cfg_attr(test, ts(as = "Option<Vec<AccountModel>>", optional))]
     pub models: Option<Vec<AccountModel>>,
     /// Logical→concrete model alias map, e.g.
     /// `{"opus": "claude-opus-4-8[1m]"}`. Honoured for every provider.
-    #[serde(default)]
     #[cfg_attr(test, ts(type = "Record<string, string>", optional))]
     pub model_aliases: Option<std::collections::HashMap<String, String>>,
     /// Credential scheme for a compatible endpoint: `bearer` | `api_key`.
     /// Defaults to `bearer`. Native providers are always `oauth`.
-    #[serde(default)]
     #[cfg_attr(test, ts(type = "string", optional))]
     pub auth_scheme: Option<String>,
     /// Per-provider soft limits: a canonical-key map
     /// `{ "session": {cap_pct?, bypass_minutes?, pace_cap?}, "weekly_all": {…}, … }`.
     /// Absent ⇒ NULL (no caps). Validated before persist.
-    #[serde(default)]
     #[cfg_attr(
         test,
         ts(
@@ -217,39 +208,30 @@ pub struct ProviderSpec {
     pub soft_limits: Option<serde_json::Value>,
     /// Legacy scalar soft-limit fields, still accepted on create and
     /// folded into the `session` / `weekly_all` keys when `soft_limits` is absent.
-    #[serde(default)]
     #[cfg_attr(test, ts(skip))]
     pub soft_limit_5h_pct: Option<i32>,
-    #[serde(default)]
     #[cfg_attr(test, ts(skip))]
     pub soft_limit_7d_pct: Option<i32>,
-    #[serde(default)]
     #[cfg_attr(test, ts(skip))]
     pub soft_limit_bypass_5h_minutes: Option<i32>,
-    #[serde(default)]
     #[cfg_attr(test, ts(skip))]
     pub soft_limit_bypass_7d_minutes: Option<i32>,
-    #[serde(default)]
     #[cfg_attr(test, ts(skip))]
     pub soft_limit_bypass_minutes: Option<i32>,
     /// Validated, allowlisted harness settings for this provider.
     /// Server rejects MANAGED/SYSTEM keys before persist. Returned normally.
-    #[serde(default)]
     #[cfg_attr(test, ts(type = "Record<string, unknown>", optional))]
     pub settings_json: Option<serde_json::Value>,
     /// Gateway request-shaping settings. Absent on a `fireworks` create seeds
     /// the defaults so every knob is visible and editable from the start.
-    #[serde(default)]
     #[cfg_attr(test, ts(type = "Record<string, unknown>", optional))]
     pub provider_settings: Option<serde_json::Value>,
     /// Per-(account, provider) gateway rate limits `{ rpm?, tpm? }`. Absent ⇒
     /// NULL (no throttling). Validated before persist.
-    #[serde(default)]
     #[cfg_attr(test, ts(as = "Option<crate::api::gateway::RateLimits>", optional))]
     pub rate_limits: Option<serde_json::Value>,
     /// Quota probe from the server's registry that measures this credential.
     /// Compatible endpoints only; absent ⇒ unmeasured.
-    #[serde(default)]
     #[cfg_attr(test, ts(type = "string", optional))]
     pub usage_probe: Option<String>,
 }
@@ -262,18 +244,15 @@ pub struct ProviderSpec {
 pub struct CreateAccount {
     pub name: String,
     /// Identity glyph; one emoji grapheme. Blank/absent ⇒ the letter square.
-    #[serde(default)]
     #[cfg_attr(test, ts(type = "string", optional))]
     pub emoji: Option<String>,
     /// Owning user — required (and only honoured) when authenticated with the
     /// admin token, which has no user identity of its own.
-    #[serde(default)]
     #[cfg_attr(test, ts(type = "string", optional))]
     pub user_id: Option<Uuid>,
     /// Extra environment variables for sessions run under this account.
     /// Stored ENCRYPTED at rest and never returned over the API (write-only,
     /// like the OAuth tokens). An empty map ⇒ no override.
-    #[serde(default)]
     #[cfg_attr(test, ts(type = "Record<string, string>", optional))]
     pub env_json: Option<std::collections::HashMap<String, String>>,
     #[serde(flatten)]
@@ -289,31 +268,25 @@ pub struct CreateAccount {
 #[derive(Debug, serde::Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 pub struct UpdateAccount {
-    #[serde(default)]
     #[cfg_attr(test, ts(type = "string", optional))]
     pub name: Option<String>,
     /// Identity glyph. A blank string clears it back to the letter square;
     /// absent leaves it unchanged.
-    #[serde(default)]
     #[cfg_attr(test, ts(type = "string", optional))]
     pub emoji: Option<String>,
-    #[serde(default)]
     #[cfg_attr(test, ts(type = "Record<string, string>", optional))]
     pub env_json: Option<std::collections::HashMap<String, String>>,
     /// Names to remove from the stored env without re-sending the other
     /// values: decrypt → drop names → re-encrypt, all server-side. Ignored
     /// when `env_json` is provided (replace-all wins).
-    #[serde(default)]
     #[cfg_attr(test, ts(type = "string[]", optional))]
     pub env_remove: Option<Vec<String>>,
     /// Owner-only: whether any election may bind this account (see
     /// `OAuthAccount::pool_eligible`); false leaves it to launches that name it.
-    #[serde(default)]
     #[cfg_attr(test, ts(type = "boolean", optional))]
     pub pool_eligible: Option<bool>,
     /// Owner-only: the account's relative plan size in pool aggregates. Must
     /// be a finite positive number.
-    #[serde(default)]
     #[cfg_attr(test, ts(type = "number", optional))]
     pub pool_weight: Option<f32>,
     // Legacy provider fields (any shape): presence ⇒ 400 pointing at
@@ -321,25 +294,18 @@ pub struct UpdateAccount {
     #[serde(default)]
     #[cfg_attr(test, ts(skip))]
     pub base_url: Option<serde_json::Value>,
-    #[serde(default)]
     #[cfg_attr(test, ts(skip))]
     pub auth_scheme: Option<serde_json::Value>,
-    #[serde(default)]
     #[cfg_attr(test, ts(skip))]
     pub models: Option<serde_json::Value>,
-    #[serde(default)]
     #[cfg_attr(test, ts(skip))]
     pub model_aliases: Option<serde_json::Value>,
-    #[serde(default)]
     #[cfg_attr(test, ts(skip))]
     pub access_token: Option<serde_json::Value>,
-    #[serde(default)]
     #[cfg_attr(test, ts(skip))]
     pub soft_limits: Option<serde_json::Value>,
-    #[serde(default)]
     #[cfg_attr(test, ts(skip))]
     pub settings_json: Option<serde_json::Value>,
-    #[serde(default)]
     #[cfg_attr(test, ts(skip))]
     pub defaults: Option<serde_json::Value>,
 }
@@ -354,30 +320,24 @@ pub struct UpdateAccount {
 #[derive(Debug, serde::Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 pub struct UpdateProvider {
-    #[serde(default)]
     #[cfg_attr(test, ts(type = "string", optional))]
     pub base_url: Option<String>,
-    #[serde(default)]
     #[cfg_attr(test, ts(type = "string", optional))]
     pub auth_scheme: Option<String>,
-    #[serde(default)]
     #[cfg_attr(test, ts(as = "Option<Vec<AccountModel>>", optional))]
     pub models: Option<Vec<AccountModel>>,
     /// Replacement model alias map. Provided → replaces the stored map
     /// wholesale (an empty object clears it); absent → unchanged.
-    #[serde(default)]
     #[cfg_attr(test, ts(type = "Record<string, string>", optional))]
     pub model_aliases: Option<std::collections::HashMap<String, String>>,
     /// New static credential for a compatible endpoint; blank/absent keeps the
     /// stored one.
-    #[serde(default)]
     #[cfg_attr(test, ts(type = "string", optional))]
     pub access_token: Option<String>,
     /// Replacement soft-limit config: a canonical-key map
     /// `{ key: {cap_pct?, bypass_minutes?, pace_cap?} }`. Provided → replaces the whole
     /// stored map (an empty object clears it, an omitted key drops that window);
     /// absent → unchanged. Validated before persist.
-    #[serde(default)]
     #[cfg_attr(
         test,
         ts(
@@ -388,33 +348,27 @@ pub struct UpdateProvider {
     pub soft_limits: Option<serde_json::Value>,
     /// Replacement usage ticker `{ enabled?, step_pct? }`. Provided → replaces
     /// (an empty object / `enabled: false` turns it off); absent → unchanged.
-    #[serde(default)]
     #[cfg_attr(test, ts(as = "Option<crate::api::gateway::UsageNotices>", optional))]
     pub usage_notices: Option<serde_json::Value>,
     /// Show this credential's gauge in the header strip; absent → unchanged.
-    #[serde(default)]
     #[cfg_attr(test, ts(type = "boolean", optional))]
     pub header_pin: Option<bool>,
     /// Replacement validated settings blob. Provided → replaces the
     /// stored settings wholesale (an empty object clears it); absent → unchanged.
     /// Validated against the allowlist before persist.
-    #[serde(default)]
     #[cfg_attr(test, ts(type = "Record<string, unknown>", optional))]
     pub settings_json: Option<serde_json::Value>,
     /// Replacement gateway settings object. Provided → replaces wholesale (an
     /// empty object drops back to the family defaults); absent → unchanged.
-    #[serde(default)]
     #[cfg_attr(test, ts(type = "Record<string, unknown>", optional))]
     pub provider_settings: Option<serde_json::Value>,
     /// Replacement rate-limit object `{ rpm?, tpm? }`. Provided → replaces the
     /// stored value (an empty object / zeros clear it); absent → unchanged.
-    #[serde(default)]
     #[cfg_attr(test, ts(as = "Option<crate::api::gateway::RateLimits>", optional))]
     pub rate_limits: Option<serde_json::Value>,
     /// Replacement quota probe id. Provided → replaces it (an empty string
     /// clears it, leaving the credential unmeasured); absent → unchanged. Must
     /// name a registered probe.
-    #[serde(default)]
     #[cfg_attr(test, ts(type = "string", optional))]
     pub usage_probe: Option<String>,
 }
@@ -454,18 +408,15 @@ pub struct OAuthFinish {
     pub nonce: String,
     /// New-account name. Required unless the flow was started with an
     /// `account_id` attach target (then ignored).
-    #[serde(default)]
     #[cfg_attr(test, ts(type = "string", optional))]
     pub name: Option<String>,
     /// anthropic: the `code#state` pair pasted from claude.ai (the `#state`
     /// suffix is optional). Either this or `callback_url` must be present.
-    #[serde(default)]
     #[cfg_attr(test, ts(type = "string", optional))]
     pub code: Option<String>,
     /// openai/Codex: the full `http://localhost:1455/auth/callback?code=…&state=…`
     /// URL the user copies from the browser address bar after the redirect fails
     /// to load (the fixed redirect can't reach cctui).
-    #[serde(default)]
     #[cfg_attr(test, ts(type = "string", optional))]
     pub callback_url: Option<String>,
 }
@@ -560,7 +511,6 @@ pub struct ShareInfo {
 #[cfg_attr(test, derive(ts_rs::TS), ts(export, rename = "AccountGrantShare"))]
 pub struct GrantShare {
     pub user: String,
-    #[serde(default)]
     #[cfg_attr(test, ts(type = "string", optional))]
     pub action: Option<String>,
 }

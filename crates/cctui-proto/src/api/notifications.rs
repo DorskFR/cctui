@@ -63,10 +63,8 @@ pub struct NotificationTransition {
 #[serde(deny_unknown_fields)]
 pub struct NotificationActRequest {
     pub action: String,
-    #[serde(default)]
     pub note: Option<String>,
     /// `web` (default) or `tui`.
-    #[serde(default)]
     pub channel: Option<String>,
 }
 
@@ -161,7 +159,6 @@ pub struct NotificationEndpoint {
 #[serde(deny_unknown_fields)]
 pub struct CreateNotificationEndpoint {
     pub channel: String,
-    #[serde(default)]
     pub label: Option<String>,
     pub config: serde_json::Value,
 }

@@ -282,14 +282,10 @@
 		"src/lib/components/organisms/spawn/AccountBadge.svelte": {
 			"no-deprecated-token": 1
 		},
-		"src/lib/components/organisms/spawn/DispatchFields.svelte": {
-			"no-deprecated-token": 1
-		},
 		"src/lib/components/organisms/spawn/EffortSlider.svelte": {
 			"spacing-scale": 1
 		},
 		"src/lib/components/organisms/spawn/MachineFields.svelte": {
-			"no-deprecated-token": 1,
 			"no-raw-font": 1
 		},
 		"src/lib/components/organisms/spawn/PermissionModes.svelte": {

@@ -12,6 +12,8 @@ pub use cctui_server_kernel::accounts_types::{
     AccountResolutionContext, Bound, LIVENESS_ACTIVE_SECS, ResolveError,
 };
 
+use crate::store::account_redirects;
+use cctui_server_kernel::logged;
 use uuid::Uuid;
 
 use crate::account_pick::{Pick, pick_account, pick_in_order};
@@ -205,10 +207,7 @@ pub async fn elect_pool_member(
 ) -> Result<String, ResolveError> {
     let members = account_pools::usable_members(state.pool(), pool.id, user_id, family.label())
         .await
-        .map_err(|e| {
-            tracing::error!("reading account pool members: {e}");
-            ResolveError::Db
-        })?;
+        .map_err(logged!("reading account pool members", ResolveError::Db))?;
     if members.is_empty() {
         // Deliberately not a silent fallback to the wider set: the caller
         // named a boundary, and quietly launching outside it is the exact
@@ -242,9 +241,8 @@ pub async fn elect_pool_member(
         )));
     }
 
-    let rules = crate::store::account_redirects::live_for_launch(state.pool(), user_id)
-        .await
-        .unwrap_or_else(|e| {
+    let rules =
+        account_redirects::live_for_launch(state.pool(), user_id).await.unwrap_or_else(|e| {
             tracing::warn!("pool account: reading redirects failed, ranking origins: {e}");
             Vec::new()
         });
@@ -255,13 +253,9 @@ pub async fn elect_pool_member(
     let effective: Vec<Uuid> = members
         .iter()
         .map(|m| {
-            crate::store::account_redirects::follow_account_chain(
-                &rules,
-                m.account_id,
-                family.label(),
-            )
-            .and_then(|to| providers.get(&to).copied())
-            .unwrap_or(m.provider_id)
+            account_redirects::follow_account_chain(&rules, m.account_id, family.label())
+                .and_then(|to| providers.get(&to).copied())
+                .unwrap_or(m.provider_id)
         })
         .collect();
     let usages = futures_util::future::join_all(
@@ -312,10 +306,7 @@ pub async fn resolve_pool(
 ) -> Result<(String, Uuid), ResolveError> {
     let pool = account_pools::by_name(state.pool(), user_id, pool_name)
         .await
-        .map_err(|e| {
-            tracing::error!("resolving account pool: {e}");
-            ResolveError::Db
-        })?
+        .map_err(logged!("resolving account pool", ResolveError::Db))?
         .ok_or_else(|| ResolveError::Rejected(format!("no account pool named {pool_name:?}")))?;
     let account = elect_pool_member(state, user_id, family, model, &pool).await?;
     Ok((account, pool.id))
@@ -334,10 +325,7 @@ pub async fn resolve_pool_by_id(
 ) -> Result<(String, Uuid), ResolveError> {
     let pool = account_pools::get(state.pool(), pool_id, Some(user_id))
         .await
-        .map_err(|e| {
-            tracing::error!("resolving account pool: {e}");
-            ResolveError::Db
-        })?
+        .map_err(logged!("resolving account pool", ResolveError::Db))?
         .ok_or_else(|| ResolveError::Rejected("the bound account pool no longer exists".into()))?;
     let account = elect_pool_member(state, user_id, family, model, &pool).await?;
     Ok((account, pool.id))
@@ -352,15 +340,13 @@ pub async fn resolve_account_or_pool(
     model: Option<&str>,
     name: &str,
 ) -> Result<Bound, ResolveError> {
-    let pool = account_pools::by_name(state.pool(), user_id, name).await.map_err(|e| {
-        tracing::error!("resolving account pool: {e}");
-        ResolveError::Db
-    })?;
+    let pool = account_pools::by_name(state.pool(), user_id, name)
+        .await
+        .map_err(logged!("resolving account pool", ResolveError::Db))?;
     let Some(pool) = pool else { return Ok(Bound { account: name.to_owned(), pool_id: None }) };
-    let exists = account_exists(state, user_id, name).await.map_err(|e| {
-        tracing::error!("resolving account by name: {e}");
-        ResolveError::Db
-    })?;
+    let exists = account_exists(state, user_id, name)
+        .await
+        .map_err(logged!("resolving account by name", ResolveError::Db))?;
     match choose_target(name, exists, Some(pool)) {
         Target::Account(a) => Ok(Bound { account: a, pool_id: None }),
         Target::Pool(pool) => {

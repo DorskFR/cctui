@@ -29,18 +29,12 @@ use serde_json::{Value, json};
 pub fn to_agent_event(adapter_id: &str, event_type: &str, payload: &Value) -> Option<AgentEvent> {
     let ts = chrono::Utc::now().timestamp_millis();
     if event_type == "session_ended" {
-        return Some(AgentEvent::Text {
-            content: session_ended_line(payload),
-            meta: true,
-            kind: Some("system_marker".to_owned()),
-            operation: None,
+        return Some(text_event(
+            session_ended_line(payload),
+            true,
+            Some("system_marker".to_owned()),
             ts,
-            message_id: None,
-            usage: None,
-            seq: None,
-            turn_id: None,
-            degraded: false,
-        });
+        ));
     }
     if is_voice_note(event_type, payload) {
         return message_event(payload, ts);
@@ -97,18 +91,7 @@ fn message_event(payload: &Value, ts: i64) -> Option<AgentEvent> {
     match role {
         "user" => {
             let meta = payload.get("meta").and_then(Value::as_bool).unwrap_or(false);
-            Some(AgentEvent::Text {
-                content: format!("▷ User: {text}"),
-                meta,
-                kind: None,
-                operation: None,
-                ts,
-                message_id: None,
-                usage: None,
-                seq: None,
-                turn_id: None,
-                degraded: false,
-            })
+            Some(text_event(format!("▷ User: {text}"), meta, None, ts))
         }
         "assistant"
         | "assistant_thinking"
@@ -130,18 +113,7 @@ fn message_event(payload: &Value, ts: i64) -> Option<AgentEvent> {
                 degraded,
             })
         }
-        "turn_annotation" => Some(AgentEvent::Text {
-            content: text.to_owned(),
-            meta: true,
-            kind: text_kind(role),
-            operation: None,
-            ts,
-            message_id: None,
-            usage: None,
-            seq: None,
-            turn_id: None,
-            degraded: false,
-        }),
+        "turn_annotation" => Some(text_event(text.to_owned(), true, text_kind(role), ts)),
         "system_marker" => {
             if let Some(op) = queue_operation(payload) {
                 return Some(AgentEvent::Text {
@@ -157,18 +129,7 @@ fn message_event(payload: &Value, ts: i64) -> Option<AgentEvent> {
                     degraded: false,
                 });
             }
-            Some(AgentEvent::Text {
-                content: format!("· {text}"),
-                meta: true,
-                kind: text_kind(role),
-                operation: None,
-                ts,
-                message_id: None,
-                usage: None,
-                seq: None,
-                turn_id: None,
-                degraded: false,
-            })
+            Some(text_event(format!("· {text}"), true, text_kind(role), ts))
         }
         "summary" => turn_summary_parts(payload).map(|(detail, category, needs_action)| {
             AgentEvent::TurnSummary {
@@ -184,6 +145,21 @@ fn message_event(payload: &Value, ts: i64) -> Option<AgentEvent> {
             Some(AgentEvent::CompactSummary { content: text.to_owned(), ts, seq: None })
         }
         _ => None,
+    }
+}
+
+const fn text_event(content: String, meta: bool, kind: Option<String>, ts: i64) -> AgentEvent {
+    AgentEvent::Text {
+        content,
+        meta,
+        kind,
+        operation: None,
+        ts,
+        message_id: None,
+        usage: None,
+        seq: None,
+        turn_id: None,
+        degraded: false,
     }
 }
 
@@ -850,6 +826,8 @@ pub fn client_category(v: &Value) -> (&'static str, Option<String>) {
 }
 
 #[cfg(test)]
+mod every_case;
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1120,22 +1098,6 @@ mod tests {
         let p2 = json!({ "kind": "tool_result", "content": "ok" });
         let n2 = for_client("claude-code", "tool_use", p2).unwrap();
         assert_eq!(n2["error"], false);
-    }
-
-    #[test]
-    fn daemon_tool_result_surfaces_is_error_on_live_path() {
-        for (payload, want) in [
-            (json!({ "kind": "tool_result", "content": "boom", "is_error": true }), true),
-            (json!({ "kind": "tool_result", "content": "ok" }), false),
-        ] {
-            match to_agent_event("claude-code", "tool_use", &payload).unwrap() {
-                AgentEvent::ToolResult { error, kind, .. } => {
-                    assert_eq!(error, want);
-                    assert_eq!(kind, None);
-                }
-                other => panic!("expected ToolResult, got {other:?}"),
-            }
-        }
     }
 
     #[test]
@@ -1689,32 +1651,6 @@ mod tests {
     }
 
     #[test]
-    fn claude_tool_call_and_result_carry_the_tool_use_id_on_both_paths() {
-        let call = json!({ "id": "toolu_1", "tool": "Bash", "input": {} });
-        let result = json!({ "kind": "tool_result", "tool_use_id": "toolu_1", "content": "ok" });
-        assert_eq!(
-            for_client("claude-code", "tool_use", call.clone()).unwrap()["tool_use_id"],
-            "toolu_1"
-        );
-        assert_eq!(
-            for_client("claude-code", "tool_use", result.clone()).unwrap()["tool_use_id"],
-            "toolu_1"
-        );
-        match to_agent_event("claude-code", "tool_use", &call) {
-            Some(AgentEvent::ToolCall { tool_use_id, .. }) => {
-                assert_eq!(tool_use_id.as_deref(), Some("toolu_1"));
-            }
-            other => panic!("expected ToolCall, got {other:?}"),
-        }
-        match to_agent_event("claude-code", "tool_use", &result) {
-            Some(AgentEvent::ToolResult { tool_use_id, .. }) => {
-                assert_eq!(tool_use_id.as_deref(), Some("toolu_1"));
-            }
-            other => panic!("expected ToolResult, got {other:?}"),
-        }
-    }
-
-    #[test]
     fn a_tool_payload_without_an_id_maps_without_one() {
         let call = json!({ "tool": "Bash", "input": {} });
         assert!(
@@ -1777,15 +1713,6 @@ mod tests {
         match to_agent_event("codex", "tool_use", &p) {
             Some(AgentEvent::ToolCall { tool, .. }) => assert_eq!(tool, "shell"),
             other => panic!("expected ToolCall, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn claude_live_path_unaffected() {
-        let p = json!({ "role": "assistant", "text": "hello" });
-        match to_agent_event("claude-code", "message", &p) {
-            Some(AgentEvent::Text { content, .. }) => assert_eq!(content, "hello"),
-            other => panic!("expected Text, got {other:?}"),
         }
     }
 

@@ -65,12 +65,13 @@ use std::sync::Arc;
 use authz::Routes;
 use axum::extract::DefaultBodyLimit;
 use axum::http::Method;
-use axum::routing::{MethodRouter, any, get, post, put};
+use axum::routing::MethodRouter;
 use axum::{Extension, Router, middleware};
 use background::{spawn_periodic, spawn_supervised};
 use cctui_proto::features::{Feature, FeatureSet};
 use cctui_server_kernel::config::Config;
 use cctui_server_kernel::live_sessions_predicate;
+use cctui_server_kernel::routing::{any, erase, get, post, put};
 use cctui_server_sessions::store::sessions::SessionRowStatus;
 use state::AppState;
 
@@ -324,6 +325,11 @@ async fn build_state(
         })
         .flatten()
         .map(Arc::new);
+    // Unset, the address is localhost: a browser elsewhere could never answer
+    // for it, and its user would be locked out.
+    if passkeys.is_some() && config.has_external_url() {
+        auth_config.ask_for_passkeys();
+    }
 
     Ok(AppState {
         core: crate::core_state::CoreState::new(
@@ -647,7 +653,7 @@ fn outer_routes(features: FeatureSet) -> OuterRoutes {
             .route(
                 cctui_server_kernel::auth::CF_ACCESS_LOGIN_PATH,
                 get(cctui_server_accounts::routes::cf_access::config)
-                    .post(cctui_server_accounts::routes::cf_access::login::<AppState>),
+                    .post(erase(cctui_server_accounts::routes::cf_access::login::<AppState>)),
             )
             // Passkey login. Unauthenticated for the same reason `login` is: the
             // assertion IS the credential. `config` is the pre-auth probe the login
@@ -1937,6 +1943,8 @@ mod tests {
             r#"GET /sessions/{id}/voice-notes/{note_id} Bearer Resource(Session, Read, Path("id"))"#,
             "GET /settings Bearer Authenticated",
             "PUT /settings Bearer Write",
+            "GET /settings/history Bearer Human",
+            "POST /settings/history/{id}/restore Bearer Write",
             "GET /settings/rescrub Bearer Authenticated",
             "POST /settings/rescrub Bearer Write",
             "POST /settings/rescrub/cancel Bearer Write",

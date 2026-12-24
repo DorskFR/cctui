@@ -35,6 +35,5 @@ pub struct MeResponse {
     pub full_scopes: bool,
     /// When this credential stops working; `None` never expires. A key it
     /// enrolls without asking for a permanent one ends then too.
-    #[serde(default)]
     pub key_expires_at: Option<chrono::DateTime<chrono::Utc>>,
 }

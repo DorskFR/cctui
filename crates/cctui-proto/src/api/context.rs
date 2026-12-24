@@ -110,11 +110,8 @@ pub struct ContextItem {
     pub must_deliver: bool,
     pub version: i32,
     /// An agent's proposed replacement spec, awaiting the owner's approval.
-    #[serde(default)]
     pub pending: Option<ContextItemSpec>,
-    #[serde(default)]
     pub created_by_session: Option<String>,
-    #[serde(default)]
     pub updated_by_session: Option<String>,
     #[cfg_attr(test, ts(type = "string"))]
     pub created_at: DateTime<Utc>,
@@ -133,7 +130,6 @@ pub struct ContextItemSpec {
     pub body: String,
     #[serde(default = "user_scope")]
     pub scope: String,
-    #[serde(default)]
     #[cfg_attr(test, ts(type = "string | null", optional))]
     pub scope_ref: Option<String>,
     /// Wins over `scope`/`scope_ref` when non-empty.
@@ -170,7 +166,6 @@ impl Default for ContextItemSpec {
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 pub struct UpdateContextItemRequest {
-    #[serde(default)]
     #[cfg_attr(test, ts(optional))]
     pub spec: Option<ContextItemSpec>,
 }
@@ -180,10 +175,8 @@ pub struct UpdateContextItemRequest {
 #[derive(Debug, Default, serde::Deserialize, serde::Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 pub struct SettlePendingRequest {
-    #[serde(default)]
     #[cfg_attr(test, ts(optional))]
     pub version: Option<i32>,
-    #[serde(default)]
     #[cfg_attr(test, ts(type = "string", optional))]
     pub updated_at: Option<DateTime<Utc>>,
 }
@@ -327,9 +320,7 @@ pub struct ContextToolEntry {
     pub version: i32,
     #[serde(default)]
     pub pending: bool,
-    #[serde(default)]
     pub created_by_session: Option<String>,
-    #[serde(default)]
     pub updated_by_session: Option<String>,
 }
 
@@ -464,7 +455,6 @@ pub struct ContextRevision {
     pub version: i32,
     pub spec: ContextItemSpec,
     /// The agent session that wrote it; `None` for a human edit.
-    #[serde(default)]
     pub by_session: Option<String>,
     /// The user who saved or approved it; `None` for an agent's own write.
     #[serde(default, skip_serializing_if = "Option::is_none")]

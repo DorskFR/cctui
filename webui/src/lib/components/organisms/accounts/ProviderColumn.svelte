@@ -9,8 +9,7 @@
 	import { m } from '#lib/paraglide/messages.js';
 	import { providerLabel } from '#lib/providers.ts';
 	import { useAccountActions } from '#lib/queries/index.ts';
-	import { errMessage } from '#lib/api.ts';
-	import { toasts } from '#lib/toast.svelte.ts';
+	import { Busy } from '#lib/busy.svelte.ts';
 
 	let {
 		provider,
@@ -33,17 +32,12 @@
 	const p = $derived(provider);
 	const native = $derived(p.provider === 'anthropic' || p.provider === 'openai');
 	const actions = useAccountActions();
-	let pinning = $state(false);
+	const pinning = new Busy();
 	async function togglePin() {
-		if (pinning) return;
-		pinning = true;
-		try {
+		if (pinning.on) return;
+		await pinning.run(async () => {
 			await actions.updateProvider(p.account_id, p.id, { header_pin: !p.header_pin });
-		} catch (e) {
-			toasts.error(errMessage(e));
-		} finally {
-			pinning = false;
-		}
+		});
 	}
 
 	const summary = $derived.by(() => {
@@ -75,7 +69,7 @@
 				pressed={p.header_pin}
 				inline
 				size={14}
-				disabled={pinning}
+				disabled={pinning.on}
 				onclick={togglePin}
 			/>
 			{#if p.needs_reauth && native}
@@ -131,9 +125,6 @@
 	.mark {
 		display: inline-flex;
 		flex: none;
-	}
-	.spacer {
-		flex: 1;
 	}
 	.reauth {
 		padding: var(--sp-1) var(--sp-2);

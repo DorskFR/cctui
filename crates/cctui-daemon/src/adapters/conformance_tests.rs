@@ -18,6 +18,7 @@ const INTERRUPT: Uuid = Uuid::from_u128(4);
 const REMOVE: Uuid = Uuid::from_u128(5);
 const SET_MODEL: Uuid = Uuid::from_u128(6);
 const DIAGNOSE: Uuid = Uuid::from_u128(7);
+const RESUME: Uuid = Uuid::from_u128(8);
 
 const FORK_TO_CHANGE_MODEL: &str =
     "in-place model/effort switch is not supported for claude sessions — fork to change model";
@@ -44,7 +45,7 @@ fn every_command(adapter: &str) -> Vec<AdapterCommand> {
     vec![
         AdapterCommand::ResumeMarks { marks: vec![] },
         AdapterCommand::AckMarks { marks: vec![] },
-        AdapterCommand::SendMessage { local_id: GHOST.into(), text: "hi".into() },
+        AdapterCommand::SendMessage { local_id: GHOST.into(), text: "hi".into(), message_id: None },
         AdapterCommand::Kill { local_id: GHOST.into(), signal: None },
         AdapterCommand::Spawn {
             spec: spec_without_dir(adapter),
@@ -68,7 +69,12 @@ fn every_command(adapter: &str) -> Vec<AdapterCommand> {
             turn_id: None,
         },
         AdapterCommand::Interrupt { local_id: GHOST.into(), command_id: Some(INTERRUPT) },
-        AdapterCommand::Resume { local_id: GHOST.into(), working_dir: None, env: BTreeMap::new() },
+        AdapterCommand::Resume {
+            local_id: GHOST.into(),
+            working_dir: None,
+            env: BTreeMap::new(),
+            command_id: Some(RESUME),
+        },
         AdapterCommand::PermissionResponse {
             local_id: GHOST.into(),
             request_id: "r1".into(),
@@ -100,6 +106,7 @@ fn tag(id: Uuid) -> &'static str {
         REPLY => "reply",
         INTERRUPT => "interrupt",
         REMOVE => "remove",
+        RESUME => "resume",
         SET_MODEL => "set_model",
         DIAGNOSE => "diagnose",
         _ => "?",
@@ -263,6 +270,7 @@ async fn claude_bg_answers_every_command() {
         "result interrupt ok=false error=Some(\"unknown session ghost\")",
         "result remove ok=false error=Some(\"cannot resolve short for ghost\")",
         "result reply ok=false error=Some(\"cannot resolve short for ghost\")",
+        "result resume ok=false error=Some(\"cannot resolve short for ghost\")",
         &format!("result set_model ok=false error=Some({FORK_TO_CHANGE_MODEL:?})"),
         "result spawn ok=false error=Some(\"spawn: working_dir required\")",
     ]);
@@ -277,6 +285,7 @@ async fn claude_oneshot_answers_every_command() {
         "result interrupt ok=true error=None",
         "result remove ok=true error=None",
         "result reply ok=false error=Some(\"reply: unknown session ghost\")",
+        "result resume ok=false error=Some(\"resume: no working_dir for ghost\")",
         &format!("result set_model ok=false error=Some({FORK_TO_CHANGE_MODEL:?})"),
         "result spawn ok=false error=Some(\"spawn: working_dir required\")",
     ]);
@@ -291,6 +300,7 @@ async fn claude_sdk_answers_every_command() {
         "result interrupt ok=true error=None",
         "result remove ok=true error=None",
         "result reply ok=false error=Some(\"cannot (re)launch ghost: no known working_dir/posture\")",
+        "result resume ok=false error=Some(\"cannot (re)launch ghost: no known working_dir/posture\")",
         "result set_model ok=true error=None",
         "result spawn ok=false error=Some(\"spawn: working_dir required\")",
     ]);
@@ -312,6 +322,7 @@ async fn opencode_answers_every_command() {
         "result fork ok=false error=Some(\"opencode fork requires the parent session to be live on this daemon\")",
         "result interrupt ok=false error=Some(\"no live opencode session\")",
         "result reply ok=false error=Some(\"no live opencode session\")",
+        "result resume ok=false error=Some(\"resume is not supported by this adapter\")",
         "result remove ok=true error=None",
         "result set_model ok=false error=Some(\"set_model is not supported by this adapter\")",
         "result spawn ok=false error=Some(\"working_dir required\")",
@@ -338,6 +349,7 @@ async fn codex_answers_every_command() {
         "result fork ok=false error=Some(\"<os>\")",
         "result interrupt ok=false error=Some(\"no live codex session to interrupt\")",
         "result reply ok=false error=Some(\"no codex session for command\")",
+        "result resume ok=false error=Some(\"<os>\")",
         "result remove ok=true error=None",
         "result set_model ok=false error=Some(\"no codex session for command\")",
         "result spawn ok=false error=Some(\"working_dir required\")",
@@ -347,7 +359,7 @@ async fn codex_answers_every_command() {
         &lost,
         &lost,
     ]);
-    let lines = drive("codex", &mut harness, expected.len(), &[FORK]).await;
+    let lines = drive("codex", &mut harness, expected.len(), &[FORK, RESUME]).await;
     task.abort();
     assert_eq!(lines, expected);
 }
@@ -368,6 +380,7 @@ async fn acp_answers_every_command() {
         "result fork ok=false error=Some(\"fork is not supported by this adapter\")",
         "result interrupt ok=false error=Some(\"no live gemini session\")",
         "result reply ok=false error=Some(\"no live gemini session\")",
+        "result resume ok=false error=Some(\"no recorded gemini session ghost\")",
         "result remove ok=true error=None",
         "result set_model ok=false error=Some(\"no live gemini session\")",
         "result spawn ok=false error=Some(\"working_dir required\")",

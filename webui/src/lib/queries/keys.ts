@@ -42,7 +42,6 @@ export const qk = {
   // messages. Live updates come through the ws listener, not refetch.
   conversation: (id: string) => ["conversation", id] as const,
   sessionAttachments: (id: string) => ["session-attachments", id] as const,
-  conversationHead: (id: string) => ["conversation-head", id] as const,
   messagePins: (id: string) => ["message-pins", id] as const,
   users: ["users"] as const,
   machines: (userId: string) => ["users", userId, "machines"] as const,
@@ -54,7 +53,6 @@ export const qk = {
     ["users", userId, "dispatch-policy"] as const,
   labels: ["labels"] as const,
   bookmarks: (q: string) => ["bookmarks", { q }] as const,
-  accountShares: (accountId: string) => ["accounts", accountId, "shares"] as const,
   resourceShares: (resourceType: string, id: string) =>
     ["resource-shares", resourceType, id] as const,
   settingsCatalog: (family = "anthropic") =>
@@ -113,7 +111,6 @@ export const qk = {
   machinesAll: ["machines", "all"] as const,
   changelog: (version: string) => ["version", "changelog", version] as const,
   selfUpdateRun: ["version", "self-update-run"] as const,
-  eventsAll: ["events"] as const,
   events: (query: Record<string, string>) => ["events", "feed", query] as const,
   sessionEvents: (sessionId: string) => ["events", "session", sessionId] as const,
   machineEvents: (machineId: string) => ["events", "machine", machineId] as const,

@@ -191,6 +191,18 @@ need only the role.
 > Anonymous reads still work. The boundary (no real secret in the worker) holds
 > regardless.
 
+### Reserved names in `payload.env`
+
+The server and every dispatcher refuse a payload `env` key that is not a
+variable name, or that a phase running as root would act on: the platform and
+operator variables above (except the `CONTEXT_PACK_*` that select the pack), `KUBERNETES_*`, `PATH`,
+`HOME`, `LD_*`, `*_PROXY`, `GIT_*` (`GIT_AUTHOR_*` and `GIT_COMMITTER_*` stay
+open) and the config folders of the agents. The server leaves them
+out of an account's env, `*_PROXY` excepted, and logs their names. An operator still sets any of them
+in the WorkerProfile. The full list is `cctui_proto::worker_env`; its test reads
+the entrypoint and fails on a variable that is neither reserved nor listed as
+open.
+
 ### Secret references in `payload.env`
 
 The dispatch payload's `env` map carries plain values only. A value shaped like

@@ -124,7 +124,7 @@ const HARNESS_ROWS: &[HarnessRow] = &[
         label: "Codex",
         family: crate::provider::ProviderFamily::Openai,
         capabilities: HarnessCapabilities {
-            fork: false,
+            fork: true,
             rename: true,
             resume: true,
             set_model: true,
@@ -144,7 +144,7 @@ const HARNESS_ROWS: &[HarnessRow] = &[
         label: "OpenCode",
         family: crate::provider::ProviderFamily::Fireworks,
         capabilities: HarnessCapabilities {
-            fork: false,
+            fork: true,
             rename: true,
             resume: false,
             set_model: false,
@@ -689,17 +689,16 @@ pub struct SessionChild {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AdapterCommand {
     /// `local_id` → stored transcript byte offset; tail cursors clamp forward.
-    ResumeMarks {
-        marks: Vec<(String, u64)>,
-    },
+    ResumeMarks { marks: Vec<(String, u64)> },
     /// `local_id` → offset the server has durably stored; nothing behind it is
     /// ever re-sent again.
-    AckMarks {
-        marks: Vec<(String, u64)>,
-    },
+    AckMarks { marks: Vec<(String, u64)> },
     SendMessage {
         local_id: String,
         text: String,
+        /// The daemon drops a repeat of a message it already took.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<Uuid>,
     },
     Kill {
         local_id: String,
@@ -767,6 +766,8 @@ pub enum AdapterCommand {
         /// Fresh gateway env for the revived worker.
         #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
         env: std::collections::BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command_id: Option<Uuid>,
     },
     PermissionResponse {
         local_id: String,
@@ -778,10 +779,7 @@ pub enum AdapterCommand {
         option_id: Option<String>,
     },
     /// Persist the name to the adapter's own source of truth.
-    Rename {
-        local_id: String,
-        name: String,
-    },
+    Rename { local_id: String, name: String },
     /// Stop the worker and delete its job metadata (`claude rm`); the transcript
     /// stays resumable. Adapters without one treat it as a kill.
     Remove {
@@ -803,22 +801,13 @@ pub enum AdapterCommand {
         command_id: Option<Uuid>,
     },
     /// Read-only snapshot, answered by [`AdapterEvent::Diagnose`].
-    Diagnose {
-        local_id: String,
-        request_id: Uuid,
-    },
+    Diagnose { local_id: String, request_id: Uuid },
     /// Start or stop relaying [`AdapterEvent::PtyChunk`]. Never injects input;
     /// ignored by adapters without a PTY.
-    WatchPty {
-        local_id: String,
-        watch: bool,
-    },
+    WatchPty { local_id: String, watch: bool },
     /// Start or stop relaying [`AdapterEvent::TextDelta`]. Adapters without
     /// partial text (claude `bg`) stay silent and the final blocks carry it.
-    WatchText {
-        local_id: String,
-        watch: bool,
-    },
+    WatchText { local_id: String, watch: bool },
     /// Ask the pod's workflow guard to move to `step` (a number or `exit`).
     /// The guard decides; the outcome comes back as [`AdapterEvent::CommandResult`]
     /// and the new state as [`AdapterEvent::GuardStepState`].
@@ -861,6 +850,7 @@ impl AdapterCommand {
             | Self::Fork { command_id, .. }
             | Self::Reply { command_id, .. }
             | Self::Interrupt { command_id, .. }
+            | Self::Resume { command_id, .. }
             | Self::Remove { command_id, .. }
             | Self::SetModel { command_id, .. }
             | Self::GuardTransition { command_id, .. } => *command_id,
@@ -1556,7 +1546,11 @@ mod tests {
 
     #[test]
     fn adapter_command_roundtrips() {
-        let cmd = AdapterCommand::SendMessage { local_id: "s1".into(), text: "hello".into() };
+        let cmd = AdapterCommand::SendMessage {
+            local_id: "s1".into(),
+            text: "hello".into(),
+            message_id: None,
+        };
         let json = serde_json::to_string(&cmd).unwrap();
         assert!(json.contains(r#""kind":"send_message""#));
         let back: AdapterCommand = serde_json::from_str(&json).unwrap();

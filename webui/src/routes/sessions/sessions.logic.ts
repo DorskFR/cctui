@@ -19,13 +19,6 @@ import { m } from '#lib/paraglide/messages.js';
 import { nestsUnderParent } from '#lib/followup.ts';
 import { outcomeBucket } from '#lib/outcome.ts';
 
-// ── View picker ───────────────────────────────────────────────────
-export type ViewMode = 'list' | 'card';
-export const VIEW_OPTIONS: { value: ViewMode; label: string }[] = [
-	{ value: 'list', get label() { return m.sessions_view_list(); } },
-	{ value: 'card', get label() { return m.sessions_view_card(); } }
-];
-
 // ── Section filter ──────────────────────────────────────
 export type Section = 'starred' | 'live' | 'dispatched' | 'drafts' | 'archived' | 'unread';
 export const SECTIONS: { value: Section; label: string; icon: 'star' | 'live' | 'send' | 'file-text' | 'archive' | 'bell' }[] = [
@@ -152,10 +145,6 @@ export function metaStr(s: SessionListItem, key: string): string | null {
 	const m = s.metadata as Record<string, unknown> | null;
 	const v = m?.[key];
 	return typeof v === 'string' ? v : null;
-}
-export function metaBool(s: SessionListItem, key: string): boolean {
-	const m = s.metadata as Record<string, unknown> | null;
-	return m?.[key] === true;
 }
 export const branchOf = (s: SessionListItem) => metaStr(s, 'git_branch');
 export const remoteOf = (s: SessionListItem) => metaStr(s, 'git_remote');

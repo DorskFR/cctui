@@ -8,7 +8,6 @@
 use std::cmp::Ordering;
 
 use axum::extract::{Query, State};
-use axum::http::StatusCode;
 use axum::{Extension, Json};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -247,7 +246,7 @@ pub async fn list_activity(
     Extension(ctx): Extension<AuthContext>,
     Query(query): Query<ActivityQuery>,
 ) -> Result<Json<ActivityPage>, AppError> {
-    let filter = Filter::parse(&query).map_err(|e| AppError::new(StatusCode::BAD_REQUEST, e))?;
+    let filter = Filter::parse(&query).map_err(AppError::bad_request)?;
     let inbox_on = state.config.features.contains(Feature::Automation);
     Ok(Json(page(&state.pool, Viewer::of(&ctx), &filter, inbox_on).await?))
 }

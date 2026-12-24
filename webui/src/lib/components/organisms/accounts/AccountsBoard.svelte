@@ -2,15 +2,15 @@
 	import FirstRunChecklist from '#lib/components/molecules/FirstRunChecklist.svelte';
 	import type { Snippet } from 'svelte';
 	import type { AccountPoolView } from '@bindings/AccountPoolView';
-	import { errMessage } from '#lib/api.ts';
 	import {
 		useAccountPoolActions,
 		useAccountPoolsUsage,
 		useAllAccountsUsage,
 		type OAuthAccount
 	} from '#lib/queries/index.ts';
+	import { Busy } from '#lib/busy.svelte.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
-	import { EmptyState } from '@dorsk/tsumikit';
+	import { EmptyState, Stack } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
 	import NewPoolZone from './NewPoolZone.svelte';
 	import PoolEditorModal from './PoolEditorModal.svelte';
@@ -48,26 +48,20 @@
 	const ownerName = (id: string) => owners.find((u) => u.id === id)?.name ?? null;
 
 	let editing = $state<AccountPoolView | null | undefined>(undefined);
-	let busy = $state(false);
+	const busy = new Busy();
 
 	async function move(accountId: string, to: AccountPoolView | null) {
 		const changes = membershipAfterMove(pools, accountId, to);
-		if (changes.length === 0 || busy) return;
-		busy = true;
-		try {
+		if (changes.length === 0 || busy.on) return;
+		await busy.run(async () => {
 			await actions.move(changes);
 			toasts.ok(m.pools_updated());
-		} catch (e) {
-			toasts.error(errMessage(e));
-		} finally {
-			busy = false;
-		}
+		});
 	}
 
 	async function createPool(name: string, accountId: string | null) {
-		if (busy) return;
-		busy = true;
-		try {
+		if (busy.on) return;
+		await busy.run(async () => {
 			const account = accountId ? accounts.find((a) => a.id === accountId) : null;
 			if (account) await actions.move(membershipAfterMove(pools, account.id, null));
 			await actions.create({
@@ -79,15 +73,11 @@
 			});
 			toasts.ok(m.pools_created());
 			drafting = false;
-		} catch (e) {
-			toasts.error(errMessage(e));
-		} finally {
-			busy = false;
-		}
+		});
 	}
 </script>
 
-<div class="board" data-journey="accounts">
+<Stack gap="var(--sp-4)" data-journey="accounts">
 	{#if loading}
 		<EmptyState loading size="inline" />
 	{:else if accounts.length === 0 && !drafting}
@@ -95,7 +85,7 @@
 		<FirstRunChecklist />
 	{:else}
 		{#if drafting}
-			<NewPoolZone {accounts} {busy} oncreate={createPool} ondiscard={() => (drafting = false)} />
+			<NewPoolZone {accounts} busy={busy.on} oncreate={createPool} ondiscard={() => (drafting = false)} />
 		{/if}
 		{#each groups.pooled as g (g.pool.id)}
 			<PoolZone
@@ -116,16 +106,8 @@
 			{@render card(a, null, (to) => move(a.id, to))}
 		{/each}
 	{/if}
-</div>
+</Stack>
 
 {#if editing !== undefined}
 	<PoolEditorModal pool={editing} {accounts} {owners} onclose={() => (editing = undefined)} />
 {/if}
-
-<style>
-	.board {
-		display: flex;
-		flex-direction: column;
-		gap: var(--sp-4);
-	}
-</style>

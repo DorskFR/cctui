@@ -3,9 +3,9 @@
 use super::GET;
 use crate::authz::Routes;
 use axum::http::Method;
-use axum::routing::{get, post};
 use cctui_server_kernel::authz::Authn;
 use cctui_server_kernel::authz::Authz::{Authenticated, Human};
+use cctui_server_kernel::routing::{erase, get, post};
 
 pub(super) fn register(r: Routes) -> Routes {
     r
@@ -23,7 +23,7 @@ pub(super) fn register(r: Routes) -> Routes {
             "/accounts",
             "List your accounts (identities + provider credentials), or create one.",
             get(cctui_server_accounts::routes::accounts::list_accounts::<crate::state::AppState>)
-                .post(cctui_server_accounts::routes::accounts::create_account::<crate::state::AppState>),
+                .post(erase(cctui_server_accounts::routes::accounts::create_account::<crate::state::AppState>)),
             Authn::Bearer,
             Human,
         )
@@ -48,8 +48,8 @@ pub(super) fn register(r: Routes) -> Routes {
             "/accounts/{id}",
             "Get, rename/re-env, or delete an account identity.",
             get(cctui_server_accounts::routes::accounts::get_account::<crate::state::AppState>)
-                .patch(cctui_server_accounts::routes::accounts::update_account::<crate::state::AppState>)
-                .delete(cctui_server_accounts::routes::accounts::delete_account::<crate::state::AppState>),
+                .patch(erase(cctui_server_accounts::routes::accounts::update_account::<crate::state::AppState>))
+                .delete(erase(cctui_server_accounts::routes::accounts::delete_account::<crate::state::AppState>)),
             Authn::Bearer,
             Human,
         )
@@ -57,7 +57,7 @@ pub(super) fn register(r: Routes) -> Routes {
             &[Method::PUT],
             "/accounts/{id}/redirect",
             "Create/overwrite a launch-time redirect rule for this account.",
-            axum::routing::put(cctui_server_accounts::routes::account_redirects::put_redirect::<crate::state::AppState>),
+            cctui_server_kernel::routing::put(cctui_server_accounts::routes::account_redirects::put_redirect::<crate::state::AppState>),
             Authn::Bearer,
             Human,
         )
@@ -66,16 +66,16 @@ pub(super) fn register(r: Routes) -> Routes {
             "/accounts/{id}/tool-policy",
             "Get or replace the account's gateway tool-call policy.",
             get(cctui_server_accounts::routes::tool_policy::get_tool_policy::<crate::state::AppState>)
-                .put(cctui_server_accounts::routes::tool_policy::put_tool_policy::<crate::state::AppState>),
+                .put(erase(cctui_server_accounts::routes::tool_policy::put_tool_policy::<crate::state::AppState>)),
             Authn::Bearer,
             Human,
         )
-        .add(
+        .add_step_up(
             &[GET, Method::POST],
             "/accounts/{id}/service-tokens",
             "List or mint the account's service tokens.",
             get(cctui_server_accounts::routes::service_tokens::list_service_tokens::<crate::state::AppState>)
-                .post(cctui_server_accounts::routes::service_tokens::mint_service_token::<crate::state::AppState>),
+                .post(erase(cctui_server_accounts::routes::service_tokens::mint_service_token::<crate::state::AppState>)),
             Authn::Bearer,
             Human,
         )
@@ -83,7 +83,7 @@ pub(super) fn register(r: Routes) -> Routes {
             &[Method::DELETE],
             "/accounts/{id}/service-tokens/{token_id}",
             "Revoke a service token.",
-            axum::routing::delete(
+            cctui_server_kernel::routing::delete(
                 cctui_server_accounts::routes::service_tokens::revoke_service_token::<crate::state::AppState>,
             ),
             Authn::Bearer,
@@ -101,7 +101,7 @@ pub(super) fn register(r: Routes) -> Routes {
             &[Method::DELETE],
             "/redirects/{id}",
             "Delete a redirect rule.",
-            axum::routing::delete(
+            cctui_server_kernel::routing::delete(
                 cctui_server_accounts::routes::account_redirects::delete_redirect::<crate::state::AppState>,
             ),
             Authn::Bearer,

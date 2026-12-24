@@ -752,6 +752,18 @@ tui = "handled"
 module = "app/effects.rs"
 
 [[route]]
+id = "get_settings_history"
+# GET /settings/history — Your earlier settings, newest first.
+tui = "waived"
+reason = "the way back after a mishap is on the webui's settings page"
+
+[[route]]
+id = "post_settings_history_by_id_restore"
+# POST /settings/history/{id}/restore — Put an earlier version of your settings back.
+tui = "waived"
+reason = "the way back after a mishap is on the webui's settings page"
+
+[[route]]
 id = "post_settings_rescrub"
 # POST /settings/rescrub — Start a privacy scan over your stored events; returns its job.
 tui = "waived"

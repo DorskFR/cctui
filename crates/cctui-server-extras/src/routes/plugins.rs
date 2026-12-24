@@ -6,6 +6,7 @@ use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_NONE_MATCH};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
+use cctui_server_kernel::logged;
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -90,15 +91,9 @@ pub async fn list<S: ExtrasContext>(
     Extension(ctx): Extension<AuthContext>,
 ) -> Result<Json<Vec<PluginInfo>>, StatusCode> {
     ctx.requires(cctui_server_kernel::auth::Scope::Read)?;
-    let settings: Option<Value> =
-        sqlx::query_scalar("SELECT data FROM user_settings WHERE user_id = $1")
-            .bind(ctx.user_id)
-            .fetch_optional(state.pool())
-            .await
-            .map_err(|e| {
-                tracing::error!("db error: {e}");
-                StatusCode::INTERNAL_SERVER_ERROR
-            })?;
+    let settings = cctui_server_kernel::store::settings::user_settings(state.pool(), ctx.user_id)
+        .await
+        .map_err(logged!("db error", StatusCode::INTERNAL_SERVER_ERROR))?;
     crate::plugin_store::sync_or_warn(state.pool(), state.plugins(), &state).await;
     let plugins = state.plugins().all();
     let mut instance_values = BTreeMap::new();
@@ -108,10 +103,7 @@ pub async fn list<S: ExtrasContext>(
         }
         let values = crate::plugin_settings::public_values(state.pool(), &plugin.manifest)
             .await
-            .map_err(|e| {
-                tracing::error!("db error: {e}");
-                StatusCode::INTERNAL_SERVER_ERROR
-            })?;
+            .map_err(logged!("db error", StatusCode::INTERNAL_SERVER_ERROR))?;
         instance_values.insert(plugin.manifest.id.clone(), values);
     }
     Ok(Json(list_for(&plugins, settings.as_ref(), &instance_values)))

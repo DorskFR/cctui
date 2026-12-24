@@ -87,19 +87,14 @@ fn is_task_file(name: &str) -> bool {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct TaskFile {
-    #[serde(default)]
     id: Option<serde_json::Value>,
     #[serde(default)]
     subject: String,
-    #[serde(default)]
     description: Option<String>,
-    #[serde(default)]
     active_form: Option<String>,
-    #[serde(default)]
     status: Option<String>,
     #[serde(default)]
     blocked_by: Vec<serde_json::Value>,
-    #[serde(default)]
     owner: Option<String>,
 }
 

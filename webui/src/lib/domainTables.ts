@@ -136,7 +136,7 @@ export const HARNESSES: HarnessDescriptor[] = [
 		id: 'codex',
 		label: 'Codex',
 		family: 'openai',
-		capabilities: caps(false, true, true, true, true, false, true, true),
+		capabilities: caps(true, true, true, true, true, false, true, true),
 		default_enabled: true,
 		models_source: 'catalog',
 		permission_modes: PERMISSION_MODES
@@ -145,7 +145,7 @@ export const HARNESSES: HarnessDescriptor[] = [
 		id: 'opencode',
 		label: 'OpenCode',
 		family: 'fireworks',
-		capabilities: caps(false, true, false, false, true, false, true, false),
+		capabilities: caps(true, true, false, false, true, false, true, false),
 		default_enabled: true,
 		models_source: 'none',
 		permission_modes: PERMISSION_MODES

@@ -3,13 +3,13 @@
 use super::GET;
 use crate::authz::Routes;
 use axum::http::Method;
-use axum::routing::{delete, get, patch, post};
 use cctui_server_kernel::auth;
 use cctui_server_kernel::authz::Authn;
 use cctui_server_kernel::authz::Authz::{Authenticated, Scope as ScopeAz};
+use cctui_server_kernel::routing::{delete, erase, get, patch, post};
 
 pub(super) fn register(r: Routes) -> Routes {
-    r.add(
+    r.add_step_up(
         &[Method::POST],
         "/users/{id}/tokens",
         "Mint a token for a user (self or admin).",
@@ -27,7 +27,7 @@ pub(super) fn register(r: Routes) -> Routes {
         // In-handler: self or admin.
         Authenticated,
     )
-    .add(
+    .add_step_up(
         &[Method::PATCH],
         "/users/{id}/acls",
         "Set a user's scope ceiling (admin).",
@@ -35,12 +35,13 @@ pub(super) fn register(r: Routes) -> Routes {
         Authn::Bearer,
         ScopeAz(auth::Scope::Admin),
     )
-    .add(
+    .add_step_up(
         &[GET, Method::POST],
         "/users/{id}/keys",
         "List or mint a user's API keys (self or admin).",
-        get(cctui_server_accounts::identity::admin::list_user_keys::<crate::state::AppState>)
-            .post(cctui_server_accounts::identity::admin::mint_user_key::<crate::state::AppState>),
+        get(cctui_server_accounts::identity::admin::list_user_keys::<crate::state::AppState>).post(
+            erase(cctui_server_accounts::identity::admin::mint_user_key::<crate::state::AppState>),
+        ),
         Authn::Bearer,
         // In-handler: self or admin; a mint needs a human credential and is
         // capped at the ceiling ∩ the caller's scopes.
@@ -64,7 +65,7 @@ pub(super) fn register(r: Routes) -> Routes {
         // In-handler: self or admin, with a human credential; each key as DELETE.
         Authenticated,
     )
-    .add(
+    .add_step_up(
         &[Method::PATCH],
         "/users/{id}/keys/{kid}/acls",
         "Set a key's scope grant (admin).",

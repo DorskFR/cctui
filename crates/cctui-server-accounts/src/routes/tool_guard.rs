@@ -6,7 +6,6 @@
 
 use crate::gateway::toolguard::{CompiledPolicy, ToolPolicy};
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
 use axum::{Extension, Json};
 use cctui_proto::api::tool_guard::{ToolGuardRequest, ToolGuardState};
 use chrono::{DateTime, Utc};
@@ -82,7 +81,7 @@ async fn load_state(
     .fetch_optional(state.pool())
     .await?;
     let Some((cwd, at, by_id, by)) = row else {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "session not found"));
+        return Err(AppError::not_found("session not found"));
     };
     let accounts = session_accounts(state, id).await?;
     let bypass = by_id.is_some();
@@ -112,17 +111,11 @@ pub async fn put_tool_guard<S: KernelContext>(
     Json(req): Json<ToolGuardRequest>,
 ) -> Result<Json<ToolGuardState>, AppError> {
     if !is_human(&ctx) {
-        return Err(AppError::new(
-            StatusCode::FORBIDDEN,
-            "only a person can toggle the tool guard",
-        ));
+        return Err(AppError::forbidden("only a person can toggle the tool guard"));
     }
     let accounts = session_accounts(&state, &id).await?;
     if !may_toggle(&ctx, &accounts) {
-        return Err(AppError::new(
-            StatusCode::FORBIDDEN,
-            "the account's tool policy belongs to its owner",
-        ));
+        return Err(AppError::forbidden("the account's tool policy belongs to its owner"));
     }
     let updated = sqlx::query(
         "UPDATE sessions SET \
@@ -136,7 +129,7 @@ pub async fn put_tool_guard<S: KernelContext>(
     .execute(state.pool())
     .await?;
     if updated.rows_affected() == 0 {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "session not found"));
+        return Err(AppError::not_found("session not found"));
     }
     state.auth_config().purge_tool_guard_session(&id);
     tracing::info!(

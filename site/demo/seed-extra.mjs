@@ -10,7 +10,7 @@ data.macros = {
 		{ id: 'm-flaky', title: 'Hunt a flaky test', prompt: 'Run the test suite ten times and explain any test that does not pass every run.', adapter: 'claude-code', model: 'opus', effort: 'medium', permission_mode: 'auto', confirm: true }
 	]
 };
-await api('PUT', '/settings', { version: settings.version ?? 1, data });
+await api('PUT', '/settings', { version: settings.version ?? 1, data, revision: settings.revision });
 console.log('extra: macros stored');
 
 const accounts = await api('GET', '/accounts');

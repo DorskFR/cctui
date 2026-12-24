@@ -42,7 +42,4 @@
 		outline: 2px solid var(--accent);
 		outline-offset: 2px;
 	}
-	.spacer {
-		flex: 1;
-	}
 </style>

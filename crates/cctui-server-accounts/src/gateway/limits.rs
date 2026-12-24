@@ -1,5 +1,6 @@
 use super::credentials::Account;
 use super::mint::session_id_for_token;
+use cctui_proto::api::soft_limit::SoftLimits;
 
 use uuid::Uuid;
 
@@ -28,14 +29,9 @@ pub struct OrphanSpam {
 /// cap came from the child's own budget rather than the account configuration:
 /// raising an account cap must not lift it.
 #[must_use]
-pub fn durable_block_key(
-    account: &cctui_proto::api::soft_limit::SoftLimits,
-    effective: &cctui_proto::api::soft_limit::SoftLimits,
-    key: &str,
-) -> String {
+pub fn durable_block_key(account: &SoftLimits, effective: &SoftLimits, key: &str) -> String {
     let usd = cctui_proto::api::soft_limit::KEY_SESSION_USD;
-    let cap_of =
-        |c: &cctui_proto::api::soft_limit::SoftLimits| c.limits.get(usd).and_then(|l| l.cap_usd);
+    let cap_of = |c: &SoftLimits| c.limits.get(usd).and_then(|l| l.cap_usd);
     if key == usd && cap_of(effective) != cap_of(account) {
         return format!("{}{key}", cctui_proto::api::soft_limit::SESSION_SCOPE_PREFIX);
     }
@@ -48,7 +44,7 @@ pub async fn session_budget_limits(
     state: &impl LimitContext,
     acct: &Account,
     session_token: &str,
-) -> cctui_proto::api::soft_limit::SoftLimits {
+) -> SoftLimits {
     if state.session_usd_budgets().is_empty() {
         return acct.soft_limits.clone();
     }

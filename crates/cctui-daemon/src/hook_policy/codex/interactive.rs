@@ -6,11 +6,12 @@
 //!
 //! Exit 2 denies; so does anything unreadable, as Codex fails open otherwise.
 
-use std::io::Read as _;
-
 use serde_json::Value;
 
-pub const BLOCK: i32 = 2;
+use crate::hook_policy::shell::{
+    self, BLOCK, Unparseable, basename, is_assignment, shell_command, skip_wrapper_options,
+};
+
 const MAX_DEPTH: usize = 8;
 const SHELLS: &[&str] =
     &["sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "fish", "csh", "tcsh", "pwsh"];
@@ -130,15 +131,7 @@ const PYTHON: Repl =
 
 #[must_use]
 pub fn run() -> i32 {
-    let mut stdin = String::new();
-    let (code, message) = match std::io::stdin().read_to_string(&mut stdin) {
-        Ok(_) => decide(&stdin),
-        Err(err) => (BLOCK, Some(format!("cctui: cannot read the hook payload: {err}"))),
-    };
-    if let Some(message) = message {
-        eprintln!("{message}");
-    }
-    code
+    shell::run(decide)
 }
 
 #[must_use]
@@ -173,24 +166,6 @@ pub fn decide(payload: &str) -> (i32, Option<String>) {
         ),
     }
 }
-
-fn shell_command(payload: &Value) -> Option<String> {
-    let input = payload.get("tool_input")?;
-    ["command", "cmd"].iter().find_map(|key| match input.get(key)? {
-        Value::String(command) => Some(command.clone()),
-        Value::Array(argv) => {
-            let words: Option<Vec<String>> = argv
-                .iter()
-                .map(|w| w.as_str().map(|w| format!("'{}'", w.replace('\'', r"'\''"))))
-                .collect();
-            words.map(|w| w.join(" "))
-        }
-        _ => None,
-    })
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct Unparseable;
 
 /// The interactive program `command` would open, if any.
 ///
@@ -351,22 +326,6 @@ fn program_and_args(words: &[String]) -> Option<(&str, &[String])> {
     None
 }
 
-fn skip_wrapper_options(words: &[String], mut i: usize, takes_arg: &[&str]) -> usize {
-    while let Some(text) = words.get(i).map(String::as_str) {
-        if text == "--" {
-            return i + 1;
-        }
-        if text.starts_with('-') {
-            i += if takes_arg.contains(&text) { 2 } else { 1 };
-        } else if is_assignment(text) || is_number(text) {
-            i += 1;
-        } else {
-            break;
-        }
-    }
-    i
-}
-
 fn wrapper_arg_flags(wrapper: &str) -> &'static [&'static str] {
     match wrapper {
         "sudo" | "doas" => &["-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U"],
@@ -377,23 +336,6 @@ fn wrapper_arg_flags(wrapper: &str) -> &'static [&'static str] {
         "taskset" => &["-c"],
         _ => &[],
     }
-}
-
-fn basename(word: &str) -> &str {
-    word.rsplit('/').next().unwrap_or(word)
-}
-
-fn is_assignment(word: &str) -> bool {
-    let Some((name, _)) = word.split_once('=') else { return false };
-    let name = name.strip_suffix('+').unwrap_or(name);
-    let mut chars = name.chars();
-    chars.next().is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
-        && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
-}
-
-fn is_number(word: &str) -> bool {
-    let digits = word.trim_end_matches(['s', 'm', 'h', 'd']);
-    !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit() || c == '.')
 }
 
 #[derive(Debug, Default)]

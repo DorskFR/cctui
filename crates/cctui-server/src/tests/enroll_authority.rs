@@ -218,6 +218,58 @@ async fn a_one_day_key_enrolls_a_permanent_key() {
     cleanup(&pool, &[me]).await;
 }
 
+/// What the web client's enroll card does: a key with a machine's scopes plus
+/// `enroll`, good for a quarter of an hour.
+#[tokio::test]
+async fn the_enroll_cards_token_makes_one_users_machine_and_then_expires() {
+    let name = "the_enroll_cards_token_makes_one_users_machine_and_then_expires";
+    let Some((pool, state)) = state(name).await else { return };
+    let me = seed_user(&pool, &USER).await;
+    let other = seed_user(&pool, &USER).await;
+    let sign_in = key(&pool, me, &USER, None).await;
+    let expires = Utc::now() + Duration::minutes(15);
+    let ask = json!({
+        "label": "Enroll a machine",
+        "scopes": ["read", "spawn", "dispatch", "enroll"],
+        "expires_at": expires,
+    });
+
+    let foreign = format!("/users/{other}/keys");
+    let (code, body) =
+        call(&state, &sign_in.token, Method::POST, &foreign, Some(ask.clone())).await;
+    assert_eq!(code, StatusCode::FORBIDDEN, "another user's account: {body}");
+
+    let own = format!("/users/{me}/keys");
+    let (code, body) = call(&state, &sign_in.token, Method::POST, &own, Some(ask)).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert!(returned_expiry(&body).is_some_and(|at| at <= expires + Duration::seconds(1)));
+    let token = body["key"].as_str().unwrap().to_owned();
+
+    let (code, body) = enroll(&state, &token, Enrolled::Machine).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let (grant, stored) = enrolled_key(&pool, &Enrolled::Machine.secret(&body)).await;
+    assert_eq!(grant, MACHINE_KIND, "the machine can do all a machine may");
+    assert_eq!(stored, None, "and stays enrolled when the token is gone");
+    let owner: Uuid = sqlx::query_scalar("SELECT user_id FROM machines WHERE id = $1::uuid")
+        .bind(body["machine_id"].as_str().unwrap())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(owner, me);
+
+    sqlx::query(
+        "UPDATE auth_keys SET expires_at = now() - interval '1 second' WHERE key_hash = $1",
+    )
+    .bind(sha256_hex(&token))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let later = AppState::for_test(pool.clone());
+    let (code, _) = enroll(&later, &token, Enrolled::Machine).await;
+    assert_eq!(code, StatusCode::UNAUTHORIZED, "an expired token enrolls nothing");
+    cleanup(&pool, &[me, other]).await;
+}
+
 #[tokio::test]
 async fn an_expiring_admin_session_enrolls_a_permanent_key_within_the_kind() {
     let name = "an_expiring_admin_session_enrolls_a_permanent_key_within_the_kind";

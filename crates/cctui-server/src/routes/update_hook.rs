@@ -18,6 +18,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::{StatusCode, header};
 use cctui_proto::updatehook::{UpdateHookPhase, UpdateHookReport};
+use cctui_server_kernel::state_events::Severity;
 use uuid::Uuid;
 
 use crate::state::AppState;
@@ -25,7 +26,7 @@ use crate::state::AppState;
 pub use cctui_proto::api::update_hook::{DaemonVersion, SelfUpdateRun};
 
 /// Row shape shared by the queries below.
-#[derive(Clone)]
+#[derive(Clone, sqlx::FromRow)]
 struct RunRow {
     id: Uuid,
     machine_id: Uuid,
@@ -55,22 +56,6 @@ impl From<RunRow> for SelfUpdateRun {
             started_at: r.started_at,
             updated_at: r.updated_at,
         }
-    }
-}
-
-fn row(r: &sqlx::postgres::PgRow) -> RunRow {
-    use sqlx::Row;
-    RunRow {
-        id: r.get("id"),
-        machine_id: r.get("machine_id"),
-        version: r.get("version"),
-        from_version: r.get("from_version"),
-        phase: r.get("phase"),
-        exit_code: r.get("exit_code"),
-        detail: r.get("detail"),
-        output_tail: r.get("output_tail"),
-        started_at: r.get("started_at"),
-        updated_at: r.get("updated_at"),
     }
 }
 
@@ -134,7 +119,7 @@ pub async fn abandon_run(pool: &sqlx::PgPool, run: Uuid) {
 
 /// The most recent run, whatever its state — what the webui polls.
 pub async fn latest_run(pool: &sqlx::PgPool) -> Option<SelfUpdateRun> {
-    sqlx::query(
+    sqlx::query_as::<_, RunRow>(
         "SELECT id, machine_id, version, from_version, phase, exit_code, detail, output_tail, \
                 started_at, updated_at \
            FROM self_update_runs ORDER BY started_at DESC LIMIT 1",
@@ -143,18 +128,14 @@ pub async fn latest_run(pool: &sqlx::PgPool) -> Option<SelfUpdateRun> {
     .await
     .ok()
     .flatten()
-    .map(|r| row(&r).into())
+    .map(SelfUpdateRun::from)
 }
 
 async fn require_machine(
     state: &AppState,
     headers: &header::HeaderMap,
 ) -> Result<Uuid, StatusCode> {
-    let token = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let token = cctui_server_kernel::auth::bearer(headers).ok_or(StatusCode::UNAUTHORIZED)?;
     let ctx = state.auth_config.validate(token).await.ok_or(StatusCode::UNAUTHORIZED)?;
     ctx.machine_id.ok_or(StatusCode::FORBIDDEN)
 }
@@ -225,11 +206,7 @@ pub async fn report(
                 .ok()
                 .flatten();
         let (from_version, to_version) = versions.unzip();
-        let severity = if body.phase.is_success() {
-            cctui_server_kernel::state_events::Severity::Info
-        } else {
-            cctui_server_kernel::state_events::Severity::Error
-        };
+        let severity = if body.phase.is_success() { Severity::Info } else { Severity::Error };
         cctui_server_kernel::state_events::record(
             &state,
             cctui_server_kernel::state_events::Event::new(
