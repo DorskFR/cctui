@@ -409,6 +409,12 @@ async fn put_settings_refuses_a_copy_read_before_another_write() {
         )
     };
 
+    let of_another_user = Some("2026-12-24 10:00:00+00".to_owned());
+    let Err(refused) = put(json!({ "nav": "top" }), of_another_user).await else {
+        panic!("a revision of a row this user does not have is somebody else's copy");
+    };
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+
     let first = put(json!({ "nav": "top" }), None).await.unwrap().0;
     let read_by_stale_tab = get_settings(state(), Extension(ctx(user_id))).await.unwrap().0;
     assert_eq!(read_by_stale_tab.revision, first.revision);
