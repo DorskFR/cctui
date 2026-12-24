@@ -352,8 +352,9 @@ pub async fn adopt_orphans<S: SessionsContext>(state: &S, followup: &str) {
     }
 }
 
-/// The messages still to be delivered into `from`, and the wake it set itself,
-/// reach `to`: an archived session gets neither.
+/// The messages still to be delivered into `from`, those the user has yet to
+/// decide on, and the wake it set itself reach `to`: an archived session gets
+/// none of them and shows none.
 async fn pass_on_what_is_to_come(
     tx: &mut sqlx::PgConnection,
     from: &str,
@@ -365,7 +366,8 @@ async fn pass_on_what_is_to_come(
         "INSERT INTO inbox_lanes (user_id, key, session_id, paused, paused_reason) \
          SELECT l.user_id, $2, $3, l.paused, l.paused_reason FROM inbox_lanes l \
           WHERE l.key = $1 AND EXISTS (SELECT 1 FROM inbox_events e \
-                WHERE e.lane_id = l.id AND e.status IN ('pending', 'claimed')) \
+                WHERE e.lane_id = l.id AND (e.status IN ('pending', 'claimed') \
+                    OR e.status = 'dead' AND e.payload->>'kind' = 'scheduled_message')) \
          ON CONFLICT (user_id, key) DO NOTHING",
     )
     .bind(&old_lane)
@@ -379,7 +381,8 @@ async fn pass_on_what_is_to_come(
                 parent_session_id = CASE WHEN e.parent_session_id = $3 THEN $4 \
                                          ELSE e.parent_session_id END \
            FROM inbox_lanes old JOIN inbox_lanes new ON new.user_id = old.user_id AND new.key = $2 \
-          WHERE old.key = $1 AND e.lane_id = old.id AND e.status IN ('pending', 'claimed') \
+          WHERE old.key = $1 AND e.lane_id = old.id AND (e.status IN ('pending', 'claimed') \
+                OR e.status = 'dead' AND e.payload->>'kind' = 'scheduled_message') \
             AND NOT EXISTS (SELECT 1 FROM inbox_events had WHERE had.lane_id = new.id \
                 AND had.source = e.source AND had.source_id = e.source_id)",
     )
@@ -435,7 +438,8 @@ async fn pass_on(pool: &sqlx::PgPool, from: &str, to: &str) -> Result<(), sqlx::
     // Before the archive, which closes the notices of the session it archives.
     sqlx::query(
         "UPDATE notifications SET session_id = $2 WHERE session_id = $1 \
-            AND subject_kind = 'user_action' AND subject_id = ANY($3) \
+            AND (subject_kind = 'user_action' AND subject_id = ANY($3) \
+                 OR collapse_key LIKE 'inbox_dead:%') \
             AND state IN ('pending', 'delivered', 'read')",
     )
     .bind(from)
