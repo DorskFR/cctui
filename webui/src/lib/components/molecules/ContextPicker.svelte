@@ -21,11 +21,8 @@
 		matched = [],
 		locked = [],
 		label,
-		placeholder = m.context_picker_placeholder(),
-		disabled = false,
 		id,
-		placement = 'bottom-start',
-		onchange
+		placement = 'bottom-start'
 	}: {
 		/** Pickable items: memories and prompt templates, never rules. */
 		items: Pickable[];
@@ -36,12 +33,9 @@
 		/** Keys shown as chips the user cannot remove (a profile's pins). */
 		locked?: string[];
 		label: string;
-		placeholder?: string;
-		disabled?: boolean;
 		id?: string;
 		/** Where the listbox opens; it still flips and clamps to stay on screen. */
 		placement?: 'bottom-start' | 'top-start';
-		onchange?: (value: string[]) => void;
 	} = $props();
 
 	let query = $state('');
@@ -53,19 +47,15 @@
 	const chips = $derived(chipsOf(shown, items, by));
 	const mixedKinds = $derived(new Set(items.map((i) => i.kind)).size > 1);
 
-	function set(next: string[]) {
-		value = next;
-		onchange?.(next);
-	}
 	function pick(item: Pickable) {
 		const key = keyOf(item, by);
 		if (locked.includes(key)) return;
-		set(togglePick(value, item, items, by));
+		value = togglePick(value, item, items, by);
 	}
 	function onkeydown(e: KeyboardEvent) {
 		if (e.key === 'Backspace' && !query && value.length) {
 			e.preventDefault();
-			set(dropLast(value, locked));
+			value = dropLast(value, locked);
 		} else if (!open && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
 			e.preventDefault();
 			open = true;
@@ -75,7 +65,7 @@
 		kind === 'prompt' ? m.context_kind_prompt() : kind === 'rule' ? m.context_kind_rule() : m.context_kind_memory();
 </script>
 
-<div class="picker" class:disabled>
+<div class="picker">
 	{#if chips.length}
 		<div class="chips">
 			{#each chips as c (c.id)}
@@ -83,8 +73,8 @@
 				<Badge
 					size="sm"
 					tone={c.kind === 'prompt' ? 'accent' : 'neutral'}
-					removable={!locked.includes(key) && !disabled}
-					onremove={() => set(value.filter((k) => k !== key))}
+					removable={!locked.includes(key)}
+					onremove={() => (value = value.filter((k) => k !== key))}
 					title={c.name}
 					data-chip={key}
 				>
@@ -114,8 +104,7 @@
 			autocomplete="off"
 			spellcheck="false"
 			aria-label={label}
-			{placeholder}
-			{disabled}
+			placeholder={m.context_picker_placeholder()}
 			bind:value={query}
 			onfocus={() => (open = true)}
 			oninput={() => {
@@ -149,9 +138,6 @@
 		flex-direction: column;
 		gap: var(--sp-1);
 		min-width: 0;
-	}
-	.disabled {
-		opacity: 0.6;
 	}
 	.chips {
 		display: flex;

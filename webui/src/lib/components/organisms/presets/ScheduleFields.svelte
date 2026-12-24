@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Field, Input, SegmentedControl, Select, Switch, Text, Toggle } from '@dorsk/tsumikit';
+	import { Field, Input, SegmentedControl, Select, Stack, Switch, Text, Toggle } from '@dorsk/tsumikit';
 	import type { SelectOption } from '@dorsk/tsumikit';
 	import type { Overlap } from '@bindings/Overlap';
 	import { getLocale } from '#lib/paraglide/runtime.js';
@@ -64,7 +64,7 @@
 	}
 </script>
 
-<div class="schedule" data-testid="schedule-fields">
+<Stack data-testid="schedule-fields">
 	<Field label={m.schedules_repeat_label()}>
 		<SegmentedControl
 			options={kinds}
@@ -142,14 +142,9 @@
 		labelVisible
 		size="sm"
 	/>
-</div>
+</Stack>
 
 <style>
-	.schedule {
-		display: flex;
-		flex-direction: column;
-		gap: var(--sp-3);
-	}
 	.days {
 		display: flex;
 		flex-wrap: wrap;

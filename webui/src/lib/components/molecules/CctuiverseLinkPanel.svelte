@@ -13,13 +13,14 @@
 		type LinkView,
 		type MessageAction
 	} from '#lib/cctuiverse.ts';
+	import { Busy } from '#lib/busy.svelte.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
 	import CctuiverseQueuedMessage from './CctuiverseQueuedMessage.svelte';
 	import { m } from '#lib/paraglide/messages.js';
 
 	let { link, onchange }: { link: LinkView; onchange: (link: LinkView) => void } = $props();
 
-	let busy = $state(false);
+	const busy = new Busy();
 	let confirmClose = $state(false);
 	let held = $state<LinkMessage[]>([]);
 	let review = $state<LinkMessage[]>([]);
@@ -43,26 +44,15 @@
 		})();
 	});
 
-	async function run<T>(fn: () => Promise<T>): Promise<T | undefined> {
-		busy = true;
-		try {
-			return await fn();
-		} catch (e) {
-			toasts.error(errMessage(e));
-		} finally {
-			busy = false;
-		}
-	}
-
 	async function patch(p: Partial<LinkSettings>) {
-		const next = await run(() => updateLink(link.id, p));
+		const next = await busy.run(() => updateLink(link.id, p));
 		if (next) onchange(next);
 	}
 
 	let failures = $state<Record<number, string>>({});
 
 	async function act(msg: LinkMessage, action: MessageAction) {
-		busy = true;
+		busy.on = true;
 		try {
 			await actOnMessage(link.id, msg.id, action);
 			held = held.filter((x) => x.id !== msg.id);
@@ -71,7 +61,7 @@
 		} catch (e) {
 			failures[msg.id] = errMessage(e);
 		} finally {
-			busy = false;
+			busy.on = false;
 		}
 	}
 
@@ -134,12 +124,12 @@
 		<Switch
 			bind:checked={() => link.settings.review_outbound, (v) => void patch({ review_outbound: v })}
 			label={m.cctuiverse_review_outbound()}
-			disabled={busy}
+			disabled={busy.on}
 		/>
 		<Switch
 			bind:checked={() => link.settings.share_transcript, (v) => void patch({ share_transcript: v })}
 			label={m.cctuiverse_share_transcript()}
-			disabled={busy}
+			disabled={busy.on}
 		/>
 		<Text size="xs" tone="muted">{m.cctuiverse_expiry()}</Text>
 		<SegmentedControl
@@ -159,7 +149,7 @@
 			inputmode="numeric"
 			placeholder={m.cctuiverse_max_messages_placeholder()}
 			aria-label={m.cctuiverse_max_messages()}
-			disabled={busy}
+			disabled={busy.on}
 			onsubmit={saveMax}
 			onblur={saveMax}
 		/>
@@ -170,7 +160,7 @@
 		{#each held as msg (msg.id)}
 			<CctuiverseQueuedMessage
 				{msg}
-				{busy}
+				busy={busy.on}
 				error={failures[msg.id] ?? null}
 				actions={[
 					{ action: 'release', label: m.cctuiverse_release() },
@@ -186,7 +176,7 @@
 		{#each review as msg (msg.id)}
 			<CctuiverseQueuedMessage
 				{msg}
-				{busy}
+				busy={busy.on}
 				error={failures[msg.id] ?? null}
 				actions={[
 					{ action: 'approve', label: m.cctuiverse_approve() },
@@ -197,7 +187,7 @@
 		{/each}
 	{/if}
 
-	<Button size="sm" variant="danger" disabled={busy} onclick={() => (confirmClose = true)}>
+	<Button size="sm" variant="danger" disabled={busy.on} onclick={() => (confirmClose = true)}>
 		{link.state === 'pending' ? m.cctuiverse_revoke() : m.cctuiverse_close_link()}
 	</Button>
 </div>
@@ -211,7 +201,7 @@
 		confirmLabel={m.cctuiverse_close_link()}
 		onconfirm={async () => {
 			confirmClose = false;
-			const next = await run(() => closeLink(link.id));
+			const next = await busy.run(() => closeLink(link.id));
 			if (next) onchange(next);
 		}}
 		oncancel={() => (confirmClose = false)}

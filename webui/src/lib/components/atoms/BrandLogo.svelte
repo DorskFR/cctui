@@ -18,18 +18,23 @@
 	} = $props();
 
 	const mark = $derived(brandMark({ adapter, provider }, harnessTable()));
+
+	const solid = { viewBox: '0 0 24 24', fill: 'currentColor' };
+	const outlined = {
+		viewBox: '0 0 24 24',
+		fill: 'none',
+		stroke: 'currentColor',
+		'stroke-width': '2.2',
+		'stroke-linecap': 'round',
+		'stroke-linejoin': 'round'
+	} as const;
 </script>
 
 {#if mark === 'neutral'}
 	<svg
+		{...outlined}
 		width={size}
 		height={size}
-		viewBox="0 0 24 24"
-		fill="none"
-		stroke="currentColor"
-		stroke-width="2.2"
-		stroke-linecap="round"
-		stroke-linejoin="round"
 		aria-label="Harness"
 		role="img"
 	>
@@ -60,14 +65,9 @@
 {:else if mark === 'qwen'}
 	<!-- Qwen Code: a Q with its coder's caret -->
 	<svg
+		{...outlined}
 		width={size}
 		height={size}
-		viewBox="0 0 24 24"
-		fill="none"
-		stroke="currentColor"
-		stroke-width="2.2"
-		stroke-linecap="round"
-		stroke-linejoin="round"
 		aria-label="Qwen Code"
 		role="img"
 	>
@@ -79,14 +79,9 @@
 {:else if mark === 'goose'}
 	<!-- goose: the bird in profile -->
 	<svg
+		{...outlined}
 		width={size}
 		height={size}
-		viewBox="0 0 24 24"
-		fill="none"
-		stroke="currentColor"
-		stroke-width="2.2"
-		stroke-linecap="round"
-		stroke-linejoin="round"
 		aria-label="Goose"
 		role="img"
 	>
@@ -97,14 +92,9 @@
 {:else if mark === 'antigravity'}
 	<!-- Antigravity: an arch lifting off its baseline -->
 	<svg
+		{...outlined}
 		width={size}
 		height={size}
-		viewBox="0 0 24 24"
-		fill="none"
-		stroke="currentColor"
-		stroke-width="2.2"
-		stroke-linecap="round"
-		stroke-linejoin="round"
 		aria-label="Antigravity"
 		role="img"
 	>
@@ -115,10 +105,9 @@
 {:else if mark === 'google'}
 	<!-- Gemini: the four-point spark -->
 	<svg
+		{...solid}
 		width={size}
 		height={size}
-		viewBox="0 0 24 24"
-		fill="currentColor"
 		aria-label="Google / Gemini"
 		role="img"
 	>
@@ -127,10 +116,9 @@
 {:else if mark === 'openai'}
 	<!-- OpenAI blossom -->
 	<svg
+		{...solid}
 		width={size}
 		height={size}
-		viewBox="0 0 24 24"
-		fill="currentColor"
 		aria-label="OpenAI / Codex"
 		role="img"
 	>
@@ -141,10 +129,9 @@
 {:else}
 	<!-- Anthropic mark -->
 	<svg
+		{...solid}
 		width={size}
 		height={size}
-		viewBox="0 0 24 24"
-		fill="currentColor"
 		aria-label="Anthropic / Claude Code"
 		role="img"
 	>

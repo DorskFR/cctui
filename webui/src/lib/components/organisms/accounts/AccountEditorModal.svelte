@@ -8,11 +8,12 @@
 		type CreateAccount,
 		type CreateProvider
 	} from '#lib/queries/index.ts';
+	import { Busy } from '#lib/busy.svelte.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { safeHref } from '#lib/safeHref.ts';
 	import { isStaticCredential, providerKindOptions, type ProviderKind } from '#lib/providers.ts';
 	import { isValidAccountEmoji } from '#lib/components/molecules/avatar.ts';
-	import { Button, Disclosure, EmojiPicker, Field, Input, Link, Modal, Select, Text } from '@dorsk/tsumikit';
+	import { Button, Disclosure, EmojiPicker, Field, Input, Link, Modal, Select, Stack, Text } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
 	import { availableKinds } from './account-editor.logic';
 
@@ -61,7 +62,7 @@
 	// "Sign in with Claude" / "Sign in with ChatGPT" OAuth flow state.
 	let oauthNonce = $state<string | null>(null);
 	let oauthCode = $state('');
-	let oauthBusy = $state(false);
+	const oauthBusy = new Busy();
 	let showAdvanced = $state(false);
 	// OAuth attach target: finish the flow as a provider under this existing
 	// account instead of creating a new identity.
@@ -77,7 +78,7 @@
 		authScheme = 'bearer';
 		oauthNonce = null;
 		oauthCode = '';
-		oauthBusy = false;
+		oauthBusy.on = false;
 		showAdvanced = false;
 		oauthAttachAccountId = null;
 	}
@@ -87,8 +88,7 @@
 			toasts.error(m.accounts_err_pick_owner());
 			return;
 		}
-		oauthBusy = true;
-		try {
+		await oauthBusy.run(async () => {
 			const r = await actions.oauthStart(
 				provider,
 				isAdmin ? ownerId : undefined,
@@ -101,11 +101,7 @@
 			toasts.ok(
 				provider === 'openai' ? m.accounts_oauth_opened_chatgpt() : m.accounts_oauth_opened_claude()
 			);
-		} catch (e) {
-			toasts.error(errMessage(e));
-		} finally {
-			oauthBusy = false;
-		}
+		});
 	}
 
 	// Claude sends `code` (the code#state pair); Codex sends `callback_url` (the
@@ -122,8 +118,7 @@
 			);
 			return;
 		}
-		oauthBusy = true;
-		try {
+		await oauthBusy.run(async () => {
 			const acctName = name.trim() || editingAccount?.name || '';
 			const created = await actions.oauthFinish(
 				provider === 'openai'
@@ -134,11 +129,7 @@
 			toasts.ok(attached ? m.accounts_provider_added() : m.accounts_account_added());
 			close();
 			land(attached ?? created?.id);
-		} catch (e) {
-			toasts.error(errMessage(e));
-		} finally {
-			oauthBusy = false;
-		}
+		});
 	}
 
 	export function openCreate() {
@@ -262,7 +253,7 @@
 {#if editor !== null}
 	<Modal title={modalTitle} onclose={close} size="md" resizeKey="account-editor">
 		{#snippet body()}
-			<div class="editor-body">
+			<Stack>
 				{#if editor?.mode === 'create'}
 					<Field label={m.accounts_field_name()}>
 						<Input bind:value={name} placeholder={m.accounts_field_name_placeholder()} />
@@ -351,10 +342,10 @@
 						<Button
 							variant="primary"
 							style="align-self: flex-start"
-							disabled={oauthBusy}
+							disabled={oauthBusy.on}
 							onclick={startOAuthLogin}
 						>
-							{oauthBusy
+							{oauthBusy.on
 								? m.accounts_oauth_opening()
 								: provider === 'openai'
 									? m.accounts_signin_chatgpt()
@@ -408,13 +399,13 @@
 				{#if editor?.mode !== 'reauth'}
 					<Text as="p" tone="faint" size="xs" measure="60ch">{m.accounts_next_step_hint()}</Text>
 				{/if}
-			</div>
+			</Stack>
 		{/snippet}
 		{#snippet footer()}
 			<div class="spacer"></div>
 			<Button onclick={close}>{m.common_cancel()}</Button>
 			{#if oauthSaves}
-				<Button variant="primary" disabled={oauthBusy} onclick={finishOAuthLogin}>
+				<Button variant="primary" disabled={oauthBusy.on} onclick={finishOAuthLogin}>
 					{m.common_save()}
 				</Button>
 			{:else}
@@ -425,11 +416,6 @@
 {/if}
 
 <style>
-	.editor-body {
-		display: flex;
-		flex-direction: column;
-		gap: var(--sp-3);
-	}
 	.emoji-field {
 		display: flex;
 		align-items: center;
@@ -437,8 +423,5 @@
 	}
 	.adv-fld {
 		margin-top: var(--sp-2);
-	}
-	.spacer {
-		flex: 1;
 	}
 </style>

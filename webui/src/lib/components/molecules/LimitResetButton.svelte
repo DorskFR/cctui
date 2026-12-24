@@ -5,8 +5,8 @@
 	import { useAccountUsage, useLimitReset } from '#lib/queries/index.ts';
 	import { Button, IconButton, Modal, Text } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
+	import { Busy } from '#lib/busy.svelte.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
-	import { errMessage } from '#lib/api.ts';
 	import { limitResetClears, limitResetLabel, limitResetTooltip } from './limit-reset';
 
 	let { providerId, enabled = true }: { providerId: string; enabled?: boolean } = $props();
@@ -18,23 +18,18 @@
 	const reset = $derived(q.data?.limit_reset ?? null);
 	const entries = $derived(q.data?.limit_resets ?? []);
 	const claim = useLimitReset();
-	let claiming = $state(false);
+	const claiming = new Busy();
 	let confirming = $state(false);
 
 	async function onreset() {
-		if (!reset || claiming) return;
+		if (!reset || claiming.on) return;
 		confirming = false;
-		claiming = true;
-		try {
+		await claiming.run(async () => {
 			const r = await claim(providerId, reset.credit_id);
 			const text = m.sessions_limit_reset_outcome({ outcome: r.outcome });
 			if (r.outcome === 'reset') toasts.ok(text);
 			else toasts.error(text);
-		} catch (e) {
-			toasts.error(errMessage(e));
-		} finally {
-			claiming = false;
-		}
+		});
 	}
 </script>
 
@@ -45,8 +40,8 @@
 		size={14}
 		label={limitResetLabel(reset)}
 		title={limitResetTooltip(entries, reset)}
-		disabled={!reset.available || claiming}
-		loading={claiming}
+		disabled={!reset.available || claiming.on}
+		loading={claiming.on}
 		onclick={() => (confirming = true)}
 	/>
 	{#if confirming}

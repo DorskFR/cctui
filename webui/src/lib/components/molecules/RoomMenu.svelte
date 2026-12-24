@@ -2,6 +2,7 @@
 	import { Badge, Button, ConfirmModal, EmptyState, IconButton, Input, Text } from '@dorsk/tsumikit';
 	import { errMessage } from '#lib/api.ts';
 	import { m } from '#lib/paraglide/messages.js';
+	import { Busy } from '#lib/busy.svelte.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { cctuiverseConfig, loadCctuiverseConfig } from '#lib/cctuiverseConfig.svelte.ts';
 	import CctuiverseInviteModal from './CctuiverseInviteModal.svelte';
@@ -49,7 +50,7 @@
 
 	let rooms = $state<Room[]>([]);
 	let query = $state('');
-	let working = $state(false);
+	const working = new Busy();
 	let renaming = $state<string | null>(null);
 	let renameTo = $state('');
 	// Archiving a room archives its sessions, so it is confirmed with the count.
@@ -97,15 +98,10 @@
 	}
 
 	async function house(action: () => Promise<unknown>) {
-		working = true;
-		try {
+		await working.run(async () => {
 			await action();
 			await load();
-		} catch (e) {
-			toasts.error(errMessage(e));
-		} finally {
-			working = false;
-		}
+		});
 	}
 </script>
 
@@ -121,7 +117,7 @@
 			bind:value={query}
 			size="sm"
 			grow
-			disabled={busy || working}
+			disabled={busy || working.on}
 			placeholder={m.rooms_name_placeholder()}
 			aria-label={m.rooms_name_label()}
 			maxlength={60}
@@ -134,7 +130,7 @@
 			size="sm"
 			block
 			style={ROW}
-			disabled={busy || working}
+			disabled={busy || working.on}
 			onclick={submit}
 		>
 			<span class="glyph" aria-hidden="true">+</span>
@@ -149,7 +145,7 @@
 					bind:value={renameTo}
 					size="sm"
 					grow
-					disabled={working}
+					disabled={working.on}
 					aria-label={m.rooms_name_label()}
 					maxlength={60}
 					onkeydown={(e: KeyboardEvent) => {
@@ -166,7 +162,7 @@
 					size="sm"
 					block
 					style={ROW}
-					disabled={busy || working}
+					disabled={busy || working.on}
 					onclick={() => onpick({ id: room.id })}
 				>
 					<span class="glyph" aria-hidden="true">{joined.has(room.id) ? '✓' : '◎'}</span>
@@ -184,7 +180,7 @@
 						label={m.rooms_also_join()}
 						inline
 						size={13}
-						disabled={busy || working}
+						disabled={busy || working.on}
 						data-room-add={room.id}
 						onclick={() => house(async () => onadd?.(room.id))}
 					/>
@@ -194,7 +190,7 @@
 						label={m.rooms_leave_one()}
 						inline
 						size={13}
-						disabled={busy || working}
+						disabled={busy || working.on}
 						data-room-leave={room.id}
 						onclick={() => house(async () => onleave?.(room.id))}
 					/>
@@ -205,7 +201,7 @@
 						label={m.cctuiverse_menu_invite_room()}
 						inline
 						size={13}
-						disabled={working}
+						disabled={working.on}
 						onclick={() => (inviting = room)}
 					/>
 				{/if}
@@ -214,7 +210,7 @@
 					label={m.rooms_rename()}
 					inline
 					size={13}
-					disabled={working}
+					disabled={working.on}
 					onclick={() => {
 						renaming = room.id;
 						renameTo = room.name;
@@ -225,7 +221,7 @@
 					label={m.rooms_archive()}
 					inline
 					size={13}
-					disabled={working}
+					disabled={working.on}
 					onclick={() => (archiving = room)}
 				/>
 				<IconButton
@@ -234,7 +230,7 @@
 					inline
 					hoverDanger
 					size={13}
-					disabled={working}
+					disabled={working.on}
 					onclick={() => house(() => deleteRoom(room.id))}
 				/>
 			{/if}
@@ -256,7 +252,7 @@
 			size="sm"
 			block
 			style={ROW}
-			disabled={busy || working}
+			disabled={busy || working.on}
 			onclick={onclear}
 		>
 			<span class="glyph" aria-hidden="true">×</span>

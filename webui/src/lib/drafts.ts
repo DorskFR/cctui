@@ -257,7 +257,6 @@ export const VIEW_OPTS = 'cctui_view_opts';
 // Sessions screen reopens it instead of an empty column. Device-local; an
 // explicit close clears it.
 export const LAST_DOCKED_SESSION = 'cctui_last_docked_session';
-export const LIST_DENSITY = 'cctui_list_density';
 // Main session list layout: 'list' (rows, default) or 'card' (responsive grid
 // of detailed cards).
 export const LIST_VIEW = 'cctui_list_view';
