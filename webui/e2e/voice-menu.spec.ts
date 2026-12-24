@@ -151,7 +151,7 @@ for (const { name, use } of [
 			await page.keyboard.press('Escape');
 			await expect(page.locator('[data-journey="voice-live"]')).toContainText('Listening');
 			expect(server.sockets).toBe(1);
-			expect(saved().voice).toMatchObject({ speed: 1.25, micId: expect.any(String) });
+			await expect.poll(() => saved().voice, 'saved a moment later').toMatchObject({ speed: 1.25, micId: expect.any(String) });
 			expect(saved().voice).not.toHaveProperty('speeds');
 			expect(errors).toEqual([]);
 		});
