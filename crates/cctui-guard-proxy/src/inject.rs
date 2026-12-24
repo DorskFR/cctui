@@ -122,6 +122,7 @@ impl InjectEntry {
     fn into_rule(self, identity: &str) -> anyhow::Result<InjectionRule> {
         let host = self.host.trim().to_ascii_lowercase();
         anyhow::ensure!(!host.is_empty(), "inject entry with an empty host");
+        let parse_ref = |s: &str| SecretRef::parse(&render_identity(s, identity)?);
         let shape = match self
             .shape
             .as_deref()
@@ -159,8 +160,7 @@ impl InjectEntry {
                             && name.bytes().all(|b| b.is_ascii_graphic() && b != b':'),
                         "inject entry for {host}: headers shape has an invalid header name {name:?}"
                     );
-                    headers
-                        .push((name.to_owned(), SecretRef::parse(&render_identity(r, identity)?)?));
+                    headers.push((name.to_owned(), parse_ref(r)?));
                 }
                 anyhow::ensure!(
                     !headers.is_empty(),
@@ -177,22 +177,16 @@ impl InjectEntry {
                     "inject entry for {host}: headers shape takes `headers`, not `secret`"
                 )
             }
-            (_, Some(s)) => Some(SecretRef::parse(&render_identity(&s, identity)?)?),
+            (_, Some(s)) => Some(parse_ref(&s)?),
             (AuthShape::SigV4 { .. }, None) => None,
             (_, None) => anyhow::bail!("inject entry for {host}: missing `secret`"),
         };
-        let cookie_secret = self
-            .cookie_secret
-            .map(|s| SecretRef::parse(&render_identity(&s, identity)?))
-            .transpose()?;
+        let cookie_secret = self.cookie_secret.as_deref().map(parse_ref).transpose()?;
         anyhow::ensure!(
             !matches!(shape, AuthShape::BearerCookie { .. }) || cookie_secret.is_some(),
             "inject entry for {host}: bearer+cookie shape needs cookie_secret"
         );
-        let key_id_secret = self
-            .key_id_secret
-            .map(|s| SecretRef::parse(&render_identity(&s, identity)?))
-            .transpose()?;
+        let key_id_secret = self.key_id_secret.as_deref().map(parse_ref).transpose()?;
         anyhow::ensure!(
             !matches!(shape, AuthShape::SigV4 { .. })
                 || key_id_secret.is_some() == secret.is_some(),
