@@ -12,6 +12,7 @@ const TARGETS: &[(&str, &str, Option<RmRisk>, Option<RmRisk>)] = &[
     ("\"$X\"/a", "$X/a", Some(UnexpandedVariable), Some(UnexpandedVariable)),
     ("${X}/build", "${X}/build", Some(UnexpandedVariable), Some(UnexpandedVariable)),
     ("$(cat (l))", "$(cat (l))", Some(UnexpandedVariable), Some(UnexpandedVariable)),
+    ("/tmp/a.$$", "/tmp/a.$$", None, None),
     ("a$?", "a$?", Some(UnexpandedVariable), Some(UnexpandedVariable)),
     ("\"${D:?}\"/*.json", "${D:?}/*.json", None, None),
     ("'$D'/a", "$D/a", None, None),
@@ -139,6 +140,8 @@ fn a_here_document_is_text_unless_a_shell_reads_it() {
         ("<< 'EOF'", "EOF", "EOF "),
         ("<<-\"END\"", "\t\tEND", " END"),
         ("<<\\E.1", "E.1", "E"),
+        ("<<'END OF FILE'", "END OF FILE", "END OF"),
+        ("<<A\"; b\"C", "A; bC", "A"),
     ];
     let bodies = ["rm -rf /", "it's\nrm $X", "1) ; rm ~\n\"", "$((1 << 2)) rm /", "<<EOF\nrm /etc"];
     let mut cases = 0;
@@ -151,6 +154,17 @@ fn a_here_document_is_text_unless_a_shell_reads_it() {
                 ("bash ", "", true),
                 ("cat ", " | sudo /bin/sh -s", true),
                 ("ssh host ", "", true),
+                ("sudo -s ", "", true),
+                ("sudo -u x -i ", "", true),
+                ("doas -s ", "", true),
+                ("timeout 5 su ", "", true),
+                ("$SHELL ", "", true),
+                ("docker exec -i c ash ", "", true),
+                ("docker run -i alpine ", "", true),
+                ("podman exec -i c ", "", true),
+                ("at now ", "", true),
+                ("sudo chroot /m ", "", true),
+                ("nsenter -t 1 ", "", true),
             ] {
                 let doc = format!("{before}{word}{after}\n{no_end}\n{body}\n{end}");
                 let found = |line: &str| dangerous_removal(line, Some(CWD)).map(|d| d.target);
@@ -168,6 +182,19 @@ fn a_here_document_is_text_unless_a_shell_reads_it() {
         }
         let open = format!("cat {word}\nrm -rf /\n{no_end}");
         assert!(dangerous_removal(&open, None).is_some(), "{open:?}");
+    }
+    for (line, seen) in [
+        ("cat <<'E' |\nrm /\nE\nbash", true),
+        ("cat <<'E' |\nrm /\nE\n\ntee x |\n  sudo sh", true),
+        ("cat <<'E' |\nrm /\nE\ntee x\nbash y", false),
+        ("cat <<'E' ||\nrm /\nE\nbash y", false),
+        ("{ cat <<'E'\nrm /\nE\n} | bash", true),
+        ("for i in 1; do cat <<'E'\nrm /\nE\ndone | ssh h", true),
+        ("{ cat <<'E'\nrm /\nE\n} | tee x", false),
+        ("{\nbash\n} <<'E'\nrm /\nE", true),
+        ("{\ncat\n} <<'E'\nrm /\nE", false),
+    ] {
+        assert_eq!(dangerous_removal(line, None).is_some(), seen, "{line:?}");
     }
     let two = "cat <<A - <<B\nrm /\nB\nA\nrm /\nB\n";
     assert_eq!(dangerous_removal(two, None), None);
@@ -200,6 +227,99 @@ fn what_a_text_makes_the_shell_run_is_a_command() {
     }
 }
 
+/// A variable is judged by its value when the same command alone set it to a fixed path or a new
+/// temporary file, and by what is left without it, as the assignment may fail. With a glob behind
+/// it, it stays refused. Every way to set it with every way to use it, before and after, and
+/// everything that may set it again.
+#[test]
+#[allow(clippy::literal_string_with_formatting_args)]
+fn a_variable_the_command_sets_is_judged_by_its_value() {
+    enum Value {
+        Harmless,
+        /// As a target alone, not with a path behind it.
+        Critical,
+        Unknown,
+    }
+    use Value::{Critical, Harmless, Unknown};
+    let sets = [
+        ("M=$(mktemp)", Harmless),
+        ("M=\"$(/usr/bin/mktemp -d /tmp/a.XXX)\"", Harmless),
+        ("export M=$(mktemp -t \"$X\")", Harmless),
+        ("N=1 M=$(mktemp)", Harmless),
+        ("M=/dev/shm/a", Harmless),
+        ("M='tmp/a'", Harmless),
+        ("M=~/.claude/a", Harmless),
+        ("M=\"$HOME/.claude/a\"", Harmless),
+        ("M=${HOME}/a", Harmless),
+        ("M=/tmp/a.$$", Harmless),
+        ("M=/a/b; M=$(mktemp)", Harmless),
+        ("M=/a/b; M=/ ls", Harmless),
+        ("M=/a/b; M=/etc", Critical),
+        ("M=/", Critical),
+        ("M=/etc", Critical),
+        ("M=$HOME", Critical),
+        ("M=$HOMES/a", Unknown),
+        ("M=~", Critical),
+        ("M=..", Critical),
+        ("M='/a /etc'", Unknown),
+        ("M='/tmp/*'", Unknown),
+        ("M=$X/a", Unknown),
+        ("M=$(pwd)/a", Unknown),
+        ("M=", Unknown),
+        ("M=$(mktemp) ls", Unknown),
+        ("echo M=$(mktemp)", Unknown),
+        ("M='$(mktemp)'", Unknown),
+        ("M=$(mktemp || echo /)", Unknown),
+        ("M=$(echo mktemp)", Unknown),
+        ("M=/$(mktemp)", Unknown),
+        ("N=$(mktemp)", Unknown),
+        ("true", Unknown),
+    ];
+    let uses = [
+        ("rm $M", true),
+        ("rm -rf \"$M\" a", true),
+        ("rm ${M}", true),
+        ("rm -rf $M/a/b.json \"${M}/c\"", true),
+        ("cat > $M <<'EOF'\nit's\nEOF\ngit commit -F $M; rm $M", true),
+        ("rm $M/*", false),
+        ("rm $M/a*", false),
+        ("rm -rf \"$M\"/", false),
+        ("rm -rf $M/tmp", false),
+        ("rm -rf $M/usr/*", false),
+        ("rm /$M", false),
+        ("rm $M $L", false),
+        ("rm $M$L", false),
+        ("rm ${M%x}", false),
+        ("ssh h <<'EOF'\nrm $M\nEOF", false),
+        ("ls <<EOF\n$(rm $M)\nEOF", false),
+    ];
+    let again = ["M=", "unset M", "read M", "for M in a; do ls; done", "M+=/x", "M=$X"];
+    let mut cases = 0;
+    let mut refused = |line: &str| {
+        cases += 1;
+        dangerous_removal(line, None).is_some()
+    };
+    for (set, value) in sets {
+        for (usage, passes) in uses {
+            let line = format!("{set}; {usage}");
+            let passes = match value {
+                Harmless => passes,
+                Critical => usage.contains("b.json"),
+                Unknown => false,
+            };
+            assert_eq!(refused(&line), !passes, "{line:?}");
+            let line = format!("{usage}\n{set}");
+            assert!(refused(&line), "{line:?}");
+        }
+        for again in again {
+            let line = format!("{set}\n{again}\nrm $M");
+            assert!(refused(&line), "{line:?}");
+        }
+    }
+    assert!(dangerous_removal("M=/home/x/a; rm -rf $M", Some("/home/x/a/b")).is_some());
+    println!("akashi: {{\"cases\": {cases}, \"complete\": true}}");
+}
+
 /// A comment ends with its line; a `#` inside a word begins none.
 #[test]
 fn a_comment_is_no_command() {
@@ -210,6 +330,10 @@ fn a_comment_is_no_command() {
         ("a#b; rm -rf /", true),
         ("rm a#b /", true),
         ("rm a # /", false),
+        ("echo {#,b}; rm -rf /", true),
+        ("echo a{b,c}#d; rm -rf /", true),
+        ("(# it's; rm /\nrm /)", true),
+        ("{ # rm /\nls; }", false),
     ] {
         assert_eq!(dangerous_removal(line, None).is_some(), seen, "{line:?}");
     }
