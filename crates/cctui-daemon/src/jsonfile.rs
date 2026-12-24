@@ -5,7 +5,7 @@ use std::path::Path;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-pub(crate) fn load<T: DeserializeOwned + Default>(path: &Path) -> T {
+pub fn load<T: DeserializeOwned + Default>(path: &Path) -> T {
     std::fs::read(path)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -13,7 +13,7 @@ pub(crate) fn load<T: DeserializeOwned + Default>(path: &Path) -> T {
 }
 
 /// Replace `path` in one step, so a reader never sees half a file.
-pub(crate) fn replace(path: &Path, json: &str) -> std::io::Result<()> {
+pub fn replace(path: &Path, json: &str) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -23,7 +23,7 @@ pub(crate) fn replace(path: &Path, json: &str) -> std::io::Result<()> {
 }
 
 /// Write `value` in place; `what` names it in the warning of a failed write.
-pub(crate) fn flush<T: Serialize>(path: &Path, value: &T, what: &str) {
+pub fn flush<T: Serialize>(path: &Path, value: &T, what: &str) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }

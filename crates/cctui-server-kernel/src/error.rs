@@ -39,6 +39,7 @@ impl AppError {
     }
 
     /// `409` with `msg` when `e` is a unique violation, else the database error.
+    #[must_use]
     pub fn or_conflict(e: sqlx::Error, msg: &str) -> Self {
         match e {
             sqlx::Error::Database(db) if db.is_unique_violation() => Self::conflict(msg),

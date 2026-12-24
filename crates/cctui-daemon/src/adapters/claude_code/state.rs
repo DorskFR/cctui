@@ -9,8 +9,9 @@
 use std::path::{Path, PathBuf};
 
 use cctui_proto::adapter::SessionChild;
+use serde::Deserialize;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct StateJson {
     pub name: Option<String>,
     pub intent: Option<String>,
@@ -39,6 +40,7 @@ pub struct StateJson {
     pub tempo: Option<String>,
     /// `updatedAt` (ISO-8601) of the last persisted status write.
     pub updated_at: Option<String>,
+    #[serde(default)]
     pub children: Vec<SessionChild>,
 }
 

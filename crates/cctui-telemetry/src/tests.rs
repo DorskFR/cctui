@@ -146,11 +146,13 @@ fn capture_records_a_continued_span_with_its_remote_parent() {
     assert!(span.remote_parent);
 }
 
-struct Issuer;
+struct Issuer(u8);
 
 impl Issuer {
     #[tracing::instrument(target = "otel", skip_all)]
-    fn lock(&self) {}
+    fn lock(&self) -> u8 {
+        self.0
+    }
 
     #[tracing::instrument(
         target = "otel",
@@ -158,7 +160,9 @@ impl Issuer {
         skip_all,
         fields(code.function.name = "lock_all")
     )]
-    fn lock_all(&self) {}
+    fn lock_all(&self) -> u8 {
+        self.0
+    }
 }
 
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "spelled_out"))]
@@ -177,8 +181,8 @@ async fn an_exported_function_span_names_its_function_and_file() {
     let guard = tracing::subscriber::set_default(subscriber);
     spelled_out();
     handler().await;
-    Issuer.lock();
-    Issuer.lock_all();
+    let issuer = Issuer(1);
+    assert_eq!(issuer.lock() + issuer.lock_all(), 2);
     tracing::info_span!("voice").in_scope(|| {});
     drop(guard);
 

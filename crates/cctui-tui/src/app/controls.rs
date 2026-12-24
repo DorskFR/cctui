@@ -75,7 +75,7 @@ impl ModelPicker {
         !self.loading && self.selected_model().is_some_and(|m| !m.disabled)
     }
 
-    fn move_cursor(&mut self, delta: i32) {
+    const fn move_cursor(&mut self, delta: i32) {
         let (index, len) = match self.column {
             PickerColumn::Model => (&mut self.model_index, self.models.len()),
             PickerColumn::Effort => (&mut self.effort_index, self.efforts.len()),

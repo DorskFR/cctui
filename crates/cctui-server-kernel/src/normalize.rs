@@ -148,7 +148,7 @@ fn message_event(payload: &Value, ts: i64) -> Option<AgentEvent> {
     }
 }
 
-fn text_event(content: String, meta: bool, kind: Option<String>, ts: i64) -> AgentEvent {
+const fn text_event(content: String, meta: bool, kind: Option<String>, ts: i64) -> AgentEvent {
     AgentEvent::Text {
         content,
         meta,

@@ -112,7 +112,8 @@
 			toasts.error(m.accounts_err_name_required());
 			return;
 		}
-		if (!oauthNonce || !oauthCode.trim()) {
+		const nonce = oauthNonce;
+		if (!nonce || !oauthCode.trim()) {
 			toasts.error(
 				provider === 'openai' ? m.accounts_err_paste_url_first() : m.accounts_err_paste_code_first()
 			);
@@ -122,8 +123,8 @@
 			const acctName = name.trim() || editingAccount?.name || '';
 			const created = await actions.oauthFinish(
 				provider === 'openai'
-					? { nonce: oauthNonce, name: acctName, callback_url: oauthCode.trim() }
-					: { nonce: oauthNonce, name: acctName, code: oauthCode.trim() }
+					? { nonce, name: acctName, callback_url: oauthCode.trim() }
+					: { nonce, name: acctName, code: oauthCode.trim() }
 			);
 			const attached = oauthAttachAccountId;
 			toasts.ok(attached ? m.accounts_provider_added() : m.accounts_account_added());

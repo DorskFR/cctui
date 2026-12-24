@@ -680,6 +680,23 @@ pub async fn dismiss(
     .await
 }
 
+/// Dismiss everything `viewer`'s list shows now; how many were dismissed.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "dismiss_all", user_id = %viewer, owner = ?owner),
+)]
+pub async fn dismiss_all(
+    pool: &sqlx::PgPool,
+    viewer: Uuid,
+    owner: Option<Uuid>,
+) -> Result<u64, sqlx::Error> {
+    let shown =
+        list(pool, Listing { owner, viewer: Some(viewer), include_dismissed: false }).await?;
+    let ids: Vec<String> = shown.into_iter().map(|f| f.session_id).collect();
+    dismiss_many(pool, viewer, &ids).await
+}
+
 /// Persist dismissals for the exact failure list selected by a host.
 #[tracing::instrument(
     target = "otel",

@@ -126,12 +126,9 @@ fn read_only_tool(name: &str, description: &str, properties: Value, required: &[
 }
 
 fn with_input(mut tool: Value, properties: Value, required: &[&str]) -> Value {
-    tool["inputSchema"] = json!({
-        "type": "object",
-        "properties": properties,
-        "required": required,
-        "additionalProperties": false,
-    });
+    tool["inputSchema"] =
+        json!({ "type": "object", "required": required, "additionalProperties": false });
+    tool["inputSchema"]["properties"] = properties;
     tool
 }
 

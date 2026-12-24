@@ -33,7 +33,9 @@ pub fn thread_info(result: &Value) -> Option<ThreadInfo> {
 }
 
 pub(in crate::adapters::codex) fn rpc_req(id: i64, method: &str, params: Value) -> Value {
-    json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+    let mut req = json!({"jsonrpc": "2.0", "id": id, "method": method});
+    req["params"] = params;
+    req
 }
 
 /// Build the documented `initialize` request. Capabilities are

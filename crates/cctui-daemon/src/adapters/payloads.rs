@@ -5,6 +5,8 @@ use serde_json::{Value, json};
 
 pub const TOOL_OUTPUT_CAP: usize = 4000;
 
+/// The payload of a text part.
+///
 /// A user turn carries no id of its own, and the server dedupes on
 /// `digest(payload)` — without the part id the same prose sent twice in one
 /// session is silently dropped. The id comes from the part so a replay of the

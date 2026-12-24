@@ -240,7 +240,7 @@ fn refresh_list(app: &mut App) {
     }
 }
 
-fn move_selection(app: &mut App, delta: i32) {
+const fn move_selection(app: &mut App, delta: i32) {
     let Some(list) = app.pins.list.as_mut() else { return };
     list.selected =
         cctui_clientcore::mention::move_selection(list.selected, delta, list.rows.len());
