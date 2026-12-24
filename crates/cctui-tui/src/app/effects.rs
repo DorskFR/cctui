@@ -801,7 +801,7 @@ async fn load_drafts(server: &Client, session_id: String) -> Vec<Action> {
     }
     vec![Action::Drafts(DraftAction::Loaded {
         session_id,
-        text: text.unwrap_or_default(),
+        text: text.ok().map(Option::unwrap_or_default),
         history: history.unwrap_or_default(),
     })]
 }
