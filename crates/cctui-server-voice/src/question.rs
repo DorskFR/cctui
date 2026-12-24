@@ -147,7 +147,7 @@ impl Question {
     }
 
     /// Whether the user said more than where to go, and nobody has it yet.
-    fn waits(&self) -> bool {
+    const fn waits(&self) -> bool {
         let goes = self.rest.is_none() && matches!(self.ask, Ask::Near(_) | Ask::Which(_));
         self.from.is_none() && !self.whole.is_empty() && !goes
     }

@@ -3044,7 +3044,7 @@ mod tests {
     async fn says_which_utterances_reached_the_session_once_they_did() {
         let mut h = start(Mock { echo: true, ..Mock::default() }, merging()).await;
         let delivered = |f: &Outbound| match f {
-            Outbound::Control(VoiceServerMsg::Delivered { utterances, sent }) => {
+            Outbound::Control(VoiceServerMsg::Delivered { utterances, sent, .. }) => {
                 Some((*utterances, *sent))
             }
             _ => None,

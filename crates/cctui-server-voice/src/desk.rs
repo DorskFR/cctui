@@ -2261,7 +2261,7 @@ impl Desk {
     /// leaves unsent.
     fn instead(&mut self, before: Option<Question>, route: Route) -> Route {
         let Some(before) = before else { return route };
-        let asked = std::mem::replace(&mut self.question, Some(before));
+        let asked = self.question.replace(before);
         match route {
             Route::Say { .. } if asked.is_none() => route,
             Route::Say { line, understood } => {
