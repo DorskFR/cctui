@@ -142,10 +142,9 @@ pub fn switch_to(app: &mut App, session_id: String) -> Vec<Effect> {
 }
 
 pub fn leave(app: &mut App) -> Vec<Effect> {
-    app.subscribed
-        .take()
-        .map(|session_id| vec![Effect::Unsubscribe { session_id }])
-        .unwrap_or_default()
+    let Some(session_id) = app.subscribed.take() else { return Vec::new() };
+    let seen = super::unread::left(app, &session_id);
+    seen.into_iter().chain([Effect::Unsubscribe { session_id }]).collect()
 }
 
 /// A closed conversation needs nothing: the next open fetches the newest page.

@@ -25,6 +25,15 @@ describe("parseScrubPatterns", () => {
     expect(issues[0].message).not.toBe("");
   });
 
+  it("keeps a line the server would refuse for its length out of the payload", () => {
+    const fits = "é".repeat(400);
+    const { patterns, issues } = parseScrubPatterns(`${fits}\n${fits}é\nb`);
+    expect(patterns.map((p) => p.regex)).toEqual([fits, "b"]);
+    expect(issues).toEqual([
+      { line: 2, regex: `${fits}é`, message: "401 characters, at most 400 are allowed" },
+    ]);
+  });
+
   it("has nothing to save and nothing to complain about when empty", () => {
     expect(parseScrubPatterns("\n  \n")).toEqual({ patterns: [], issues: [] });
   });

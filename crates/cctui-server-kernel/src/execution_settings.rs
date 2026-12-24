@@ -89,14 +89,22 @@ const MAX_SCRUB_REGEX_CHARS: usize = 400;
 
 /// Normalize `secretScrubPatterns` into a clamped array of
 ///
-/// `{ name, regex, enabled }`. Each entry is trimmed, length-capped, and its
+/// `{ name, regex, enabled }`. Each entry is trimmed, its name capped, and its
 /// `regex` is **rejected unless it compiles** (returned in `Err` so `PUT` can
-/// 400). Duplicates by regex are dropped and the count is capped. Returns an
-/// empty vec when the key is absent or reduces to nothing.
+/// 400), and so is one over the length cap: cut short it would match something
+/// else. Duplicates by regex are dropped, on winning over off, and the count is
+/// capped. Returns an empty vec when the key is absent or reduces to nothing.
 pub fn normalize_scrub_patterns(raw: Option<&Value>) -> Result<Vec<Value>, String> {
+    collect_scrub_patterns(raw, |_, message| Err(message))
+}
+
+/// `on_bad` gets the name of a pattern that does not hold, and the message: an `Ok` skips it.
+fn collect_scrub_patterns(
+    raw: Option<&Value>,
+    on_bad: impl Fn(&str, String) -> Result<(), String>,
+) -> Result<Vec<Value>, String> {
     let Some(arr) = raw.and_then(Value::as_array) else { return Ok(Vec::new()) };
     let mut out: Vec<Value> = Vec::new();
-    let mut seen: Vec<String> = Vec::new();
     for entry in arr {
         let name: String = entry
             .get("name")
@@ -106,25 +114,27 @@ pub fn normalize_scrub_patterns(raw: Option<&Value>) -> Result<Vec<Value>, Strin
             .chars()
             .take(MAX_SCRUB_NAME_CHARS)
             .collect();
-        let regex: String = entry
-            .get("regex")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim()
-            .chars()
-            .take(MAX_SCRUB_REGEX_CHARS)
-            .collect();
+        let regex = entry.get("regex").and_then(Value::as_str).unwrap_or_default().trim();
         if regex.is_empty() {
             continue;
         }
-        if let Err(e) = cctui_crypto::redact::validate_regex(&regex) {
-            return Err(format!("invalid scrub regex {regex:?}: {e}"));
-        }
-        if seen.iter().any(|r| r == &regex) {
+        let length = regex.chars().count();
+        let checked = if length > MAX_SCRUB_REGEX_CHARS {
+            Err(format!("{length} characters, at most {MAX_SCRUB_REGEX_CHARS} are allowed"))
+        } else {
+            cctui_crypto::redact::validate_regex(regex)
+        };
+        if let Err(e) = checked {
+            on_bad(&name, format!("invalid scrub regex {regex:?}: {e}"))?;
             continue;
         }
         let enabled = entry.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-        seen.push(regex.clone());
+        if let Some(same) = out.iter_mut().find(|p| p["regex"] == regex) {
+            if enabled {
+                same["enabled"] = Value::Bool(true);
+            }
+            continue;
+        }
         let name = if name.is_empty() { "custom".to_owned() } else { name };
         out.push(json!({ "name": name, "regex": regex, "enabled": enabled }));
         if out.len() >= MAX_SCRUB_PATTERNS {
@@ -161,12 +171,19 @@ pub fn clamp_secret_scrub(data: &mut Value) -> Result<(), String> {
     Ok(())
 }
 
-/// The effective [`SecretScrubConfig`] for the daemon Reconcile: the
-/// enable flag plus the enabled, validated user patterns from a settings blob.
+/// The effective [`SecretScrubConfig`] for the daemon Reconcile.
+///
+/// The enable flag plus the enabled, validated user patterns from a settings
+/// blob. A stored pattern that no longer holds is skipped, the others still count.
 #[must_use]
 pub fn secret_scrub_of(data: &Value) -> cctui_proto::ws::SecretScrubConfig {
     let enabled = data.get("secretScrubEnabled").and_then(Value::as_bool).unwrap_or(true);
-    let patterns = normalize_scrub_patterns(data.get("secretScrubPatterns"))
+    let skip = |name: &str, _| {
+        // Not the pattern itself: it may spell out the secret it is meant to hide.
+        tracing::warn!(name, "a stored scrub pattern no longer holds and masks nothing");
+        Ok(())
+    };
+    let patterns = collect_scrub_patterns(data.get("secretScrubPatterns"), skip)
         .unwrap_or_default()
         .into_iter()
         .filter(|p| p.get("enabled").and_then(Value::as_bool).unwrap_or(true))
@@ -209,3 +226,6 @@ pub fn note_scrub_settings_written(user: uuid::Uuid) {
 pub fn scrub_settings_written_since(user: uuid::Uuid, clock: u64) -> bool {
     SCRUB_WRITES.get(&user).is_some_and(|at| *at > clock)
 }
+
+#[cfg(test)]
+mod every_case;

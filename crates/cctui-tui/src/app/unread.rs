@@ -20,6 +20,8 @@ pub const SEEN_DEBOUNCE_MS: i64 = 1_500;
 pub struct Unread {
     /// When each session was last reported seen, so the debounce has a floor.
     seen_at: HashMap<String, i64>,
+    /// A message arrived in the open conversation since the server was told.
+    behind: bool,
 }
 
 impl Unread {
@@ -55,7 +57,11 @@ fn clamp_selection(app: &mut App) {
 /// A line arrived over the socket: count it unless the reader is looking at
 /// that very session.
 pub fn stream(app: &mut App, session_id: &str, kind: LineKind) {
-    if !counts_as_unread(kind) || is_being_read(app, session_id) {
+    if !counts_as_unread(kind) {
+        return;
+    }
+    if is_being_read(app, session_id) {
+        app.unread.behind = true;
         return;
     }
     if let Some(session) = app.sessions.iter_mut().find(|s| s.id == session_id) {
@@ -87,7 +93,19 @@ fn is_being_read(app: &App, session_id: &str) -> bool {
 /// goes with it is [`Effect::MarkSeen`], which the caller already emits.
 pub fn opened(app: &mut App, session_id: &str) {
     clear(app, session_id);
+    app.unread.behind = false;
     app.unread.seen_at.insert(session_id.to_owned(), app.clock_ms);
+}
+
+/// What the server has yet to hear about a conversation being left: that what
+/// arrived while it was on screen was read.
+pub fn left(app: &mut App, session_id: &str) -> Option<Effect> {
+    let badge = app.sessions.iter().any(|s| s.id == session_id && s.unread_count > 0);
+    if !std::mem::take(&mut app.unread.behind) && !badge {
+        return None;
+    }
+    clear(app, session_id);
+    Some(Effect::MarkSeen { session_id: session_id.to_owned() })
 }
 
 fn clear(app: &mut App, session_id: &str) {
@@ -105,11 +123,10 @@ pub fn tick(app: &mut App) -> Vec<Effect> {
     }
     let unread =
         app.sessions.iter().find(|s| s.id == session_id).is_some_and(|s| s.unread_count > 0);
-    if !unread || !app.unread.due(&session_id, app.clock_ms) {
+    if !(unread || app.unread.behind) || !app.unread.due(&session_id, app.clock_ms) {
         return Vec::new();
     }
-    clear(app, &session_id);
-    app.unread.seen_at.insert(session_id.clone(), app.clock_ms);
+    opened(app, &session_id);
     vec![Effect::MarkSeen { session_id }]
 }
 
@@ -134,10 +151,11 @@ pub fn keeps_row(sessions: &[SessionListItem], s: &SessionListItem) -> bool {
 }
 
 #[cfg(test)]
+mod every_case;
+#[cfg(test)]
 mod tests {
-    use super::{SEEN_DEBOUNCE_MS, UNREAD_CAP, UnreadAction, keeps_row, total};
+    use super::{UnreadAction, keeps_row};
     use crate::app::action::Effect;
-    use crate::app::state::{ConversationLine, LineKind};
     use crate::app::{Action, App, reduce};
     use crate::testsupport::{session, subagent};
 
@@ -149,127 +167,6 @@ mod tests {
         ];
         app.update_aggregates();
         app
-    }
-
-    fn stream(app: &mut App, session_id: &str, kind: LineKind) {
-        reduce(
-            app,
-            Action::StreamLine {
-                session_id: session_id.to_owned(),
-                seq: None,
-                line: Some(Box::new(ConversationLine::new(kind, "hello", 0))),
-                usage: None,
-            },
-        );
-    }
-
-    fn unread_of(app: &App, id: &str) -> u32 {
-        app.sessions.iter().find(|s| s.id == id).expect("a session").unread_count
-    }
-
-    #[test]
-    fn a_message_for_a_session_you_are_not_reading_counts() {
-        let mut app = app();
-        stream(&mut app, "s-b", LineKind::Assistant);
-        stream(&mut app, "s-b", LineKind::Peer);
-        assert_eq!(unread_of(&app, "s-b"), 2);
-        assert_eq!(total(&app), 2);
-    }
-
-    #[test]
-    fn tool_traffic_and_bookkeeping_are_not_messages() {
-        let mut app = app();
-        for kind in [
-            LineKind::Tool { category: crate::app::ToolCategory::Read },
-            LineKind::Result { error: false },
-            LineKind::Marker,
-            LineKind::Summary,
-            LineKind::System,
-            LineKind::Reset,
-            LineKind::User,
-        ] {
-            stream(&mut app, "s-b", kind);
-        }
-        assert_eq!(unread_of(&app, "s-b"), 0);
-    }
-
-    #[test]
-    fn the_session_on_screen_never_accrues_a_badge() {
-        let mut app = app();
-        reduce(&mut app, Action::OpenSelectedConversation);
-        stream(&mut app, "s-a", LineKind::Assistant);
-        assert_eq!(unread_of(&app, "s-a"), 0);
-
-        // Still the open session, but the reader went back to the list.
-        reduce(&mut app, Action::LeaveConversation);
-        stream(&mut app, "s-a", LineKind::Assistant);
-        assert_eq!(unread_of(&app, "s-a"), 1);
-    }
-
-    #[test]
-    fn opening_a_conversation_zeroes_the_badge_at_once() {
-        let mut app = app();
-        stream(&mut app, "s-a", LineKind::Assistant);
-        assert_eq!(unread_of(&app, "s-a"), 1);
-        let effects = reduce(&mut app, Action::OpenSelectedConversation);
-        assert_eq!(unread_of(&app, "s-a"), 0, "no waiting for the next poll");
-        assert!(effects.iter().any(|e| matches!(e, Effect::MarkSeen { .. })));
-    }
-
-    #[test]
-    fn the_count_cannot_grow_past_what_a_refresh_would_report() {
-        let mut app = app();
-        for _ in 0..UNREAD_CAP + 20 {
-            stream(&mut app, "s-b", LineKind::Assistant);
-        }
-        assert_eq!(unread_of(&app, "s-b"), UNREAD_CAP);
-    }
-
-    /// While a conversation is open the tick re-reports it, but not once per
-    /// line of a streaming turn.
-    #[test]
-    fn the_debounce_marks_seen_at_most_once_a_window() {
-        let mut app = app();
-        reduce(&mut app, Action::OpenSelectedConversation);
-        app.clock_ms = 10_000;
-
-        // A line that slipped in before the open call landed.
-        app.sessions[0].unread_count = 3;
-        let effects = reduce(&mut app, Action::Tick);
-        assert!(effects.iter().any(|e| matches!(e, Effect::MarkSeen { .. })));
-        assert_eq!(unread_of(&app, "s-a"), 0);
-
-        app.sessions[0].unread_count = 1;
-        let effects = reduce(&mut app, Action::Tick);
-        assert!(
-            !effects.iter().any(|e| matches!(e, Effect::MarkSeen { .. })),
-            "inside the window, nothing is posted"
-        );
-
-        app.clock_ms += SEEN_DEBOUNCE_MS;
-        let effects = reduce(&mut app, Action::Tick);
-        assert!(effects.iter().any(|e| matches!(e, Effect::MarkSeen { .. })));
-    }
-
-    #[test]
-    fn a_tick_with_nothing_unread_posts_nothing() {
-        let mut app = app();
-        reduce(&mut app, Action::OpenSelectedConversation);
-        app.clock_ms = 10_000;
-        assert!(
-            !reduce(&mut app, Action::Tick).iter().any(|e| matches!(e, Effect::MarkSeen { .. }))
-        );
-    }
-
-    #[test]
-    fn the_tick_leaves_a_closed_conversation_alone() {
-        let mut app = app();
-        app.sessions[0].unread_count = 2;
-        app.clock_ms = 10_000;
-        assert!(
-            !reduce(&mut app, Action::Tick).iter().any(|e| matches!(e, Effect::MarkSeen { .. }))
-        );
-        assert_eq!(unread_of(&app, "s-a"), 2);
     }
 
     #[test]
@@ -298,14 +195,6 @@ mod tests {
         reduce(&mut app, Action::Unread(UnreadAction::ToggleOnly));
         assert_eq!(app.selected_index, 0);
         assert_eq!(app.selected_session_id().as_deref(), Some("s-a"));
-    }
-
-    #[test]
-    fn toggling_onto_an_empty_list_says_so() {
-        let mut app = app();
-        reduce(&mut app, Action::Unread(UnreadAction::ToggleOnly));
-        assert!(app.flattened_sessions().is_empty());
-        assert_eq!(app.toasts.latest().expect("a toast").text, "nothing unread");
     }
 
     /// Row actions enumerate the list through `list_rows`, the same entry point

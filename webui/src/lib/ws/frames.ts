@@ -48,7 +48,8 @@ function withoutInjected(body: string): string {
 export function lastMessageExcerpt(content: string): string {
 	const body = content.startsWith(USER_PREFIX) ? content.slice(USER_PREFIX.length) : content;
 	const collapsed = withoutInjected(body).split(/\s+/).filter(Boolean).join(' ');
-	return collapsed.length > 200 ? `${[...collapsed].slice(0, 200).join('')}…` : collapsed;
+	const chars = [...collapsed];
+	return chars.length > 200 ? `${chars.slice(0, 200).join('')}…` : collapsed;
 }
 
 const NO_PREVIEW_KINDS = new Set(['turn_annotation', 'system_marker', 'queue_op']);

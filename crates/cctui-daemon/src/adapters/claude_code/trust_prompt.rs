@@ -82,24 +82,30 @@ impl TrustPromptDetector {
             return None;
         }
         let added = self.normalize(bytes);
-        let now = if let Some(accept) = dialog_in(&self.window) {
+        let mut settle = if self.visible == Some(true) { CLEAR_AFTER } else { WINDOW };
+        let mut now = false;
+        if let Some((accept, _, end)) = locate(&self.window) {
             self.accept = accept;
+            self.window.drain(..end);
+            self.since_match = self.window.len();
+            settle = CLEAR_AFTER;
+            now = true;
+        } else if self.visible == Some(true) && options_in(&self.window) {
             self.window.clear();
             self.since_match = 0;
-            true
         } else {
             self.since_match = self.since_match.saturating_add(added);
+        }
+        if self.since_match >= settle {
+            self.done = true;
+            self.window = Vec::new();
+            now = false;
+        } else if !now {
             if self.window.len() > WINDOW {
                 self.window.drain(..self.window.len() - WINDOW);
             }
-            let settle = if self.visible == Some(true) { CLEAR_AFTER } else { WINDOW };
-            if self.since_match < settle {
-                return None;
-            }
-            self.done = true;
-            self.window = Vec::new();
-            false
-        };
+            return None;
+        }
         (self.visible.replace(now) != Some(now)).then_some(now)
     }
 
@@ -152,10 +158,12 @@ pub(super) fn accept_keys_on_screen(frame: &[u8]) -> Option<Keys> {
     (question_first && footer_only).then_some(keys)
 }
 
-/// The keys that move the cursor onto the accept option and confirm it, when
-/// the whole dialog is in `window`.
-fn dialog_in(window: &[u8]) -> Option<Keys> {
-    locate(window).map(|(keys, ..)| keys)
+/// Whether `window` holds both options and the cursor: what an arrow key makes
+/// the dialog repaint, without the question.
+fn options_in(window: &[u8]) -> bool {
+    ACCEPTS.iter().any(|a| last(window, a).is_some())
+        && last(window, EXIT).is_some()
+        && last(window, CURSOR).is_some()
 }
 
 /// The accept keys, whether the question sits above both options, and the
@@ -195,6 +203,8 @@ pub(super) fn spoofed_permission_frame() -> Vec<u8> {
     f
 }
 
+#[cfg(test)]
+mod every_case;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,24 +268,6 @@ mod tests {
     }
 
     #[test]
-    fn trust_prompt_accepts_a_preselected_yes_with_enter() {
-        let mut d = TrustPromptDetector::default();
-        assert_eq!(d.feed(&numbered_dialog_frame()), Some(true));
-        assert_eq!(d.accept_keys(), [b"\r".as_slice()]);
-    }
-
-    #[test]
-    fn trust_prompt_ignores_ordinary_frame() {
-        let mut d = TrustPromptDetector::default();
-        let mut seen = Vec::new();
-        for _ in 0..16 {
-            seen.push(d.feed(&ordinary_frame()));
-        }
-        assert!(!seen.contains(&Some(true)), "{seen:?}");
-        assert_eq!(seen.iter().flatten().copied().collect::<Vec<_>>(), vec![false]);
-    }
-
-    #[test]
     fn trust_permission_request_carries_cwd_and_choices() {
         let AdapterEvent::PermissionRequest { tool, input, options, .. } =
             permission_request("s1", "s1#perm1".to_owned(), "/home/alice/widgets")
@@ -299,23 +291,6 @@ mod tests {
     }
 
     #[test]
-    fn trust_detector_is_spent_once_output_moves_past_the_dialog() {
-        let mut d = TrustPromptDetector::default();
-        assert_eq!(d.feed(RECORDED), Some(true));
-        assert_eq!(d.feed(&ordinary_frame()), Some(false));
-        assert_eq!(d.feed(RECORDED), None, "the dialog never comes back mid-session");
-        assert_eq!(d.feed(&spoofed_permission_frame()), None);
-    }
-
-    #[test]
-    fn trust_detector_is_spent_when_the_session_opens_without_the_dialog() {
-        let mut d = TrustPromptDetector::default();
-        let seen: Vec<_> = (0..16).filter_map(|_| d.feed(&ordinary_frame())).collect();
-        assert_eq!(seen, [false]);
-        assert_eq!(d.feed(RECORDED), None);
-    }
-
-    #[test]
     fn screen_check_refuses_dialog_text_quoted_in_a_permission_prompt() {
         let frame = spoofed_permission_frame();
         let mut d = TrustPromptDetector::default();
@@ -330,12 +305,5 @@ mod tests {
         assert_eq!(accept_keys_on_screen(&frame), None);
         assert_eq!(accept_keys_on_screen(&ordinary_frame()), None);
         assert_eq!(accept_keys_on_screen(b""), None);
-    }
-
-    #[test]
-    fn trust_prompt_survives_small_output_after_it() {
-        let mut d = TrustPromptDetector::default();
-        assert_eq!(d.feed(RECORDED), Some(true));
-        assert_eq!(d.feed(b"\x1b[?25l\x1b[3;3H\x1b[?25h"), None);
     }
 }

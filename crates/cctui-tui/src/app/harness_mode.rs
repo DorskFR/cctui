@@ -142,67 +142,18 @@ fn set(app: &mut App, mode: HarnessMode) -> Vec<Effect> {
 }
 
 #[cfg(test)]
+mod every_case;
+#[cfg(test)]
 mod tests {
     use serde_json::json;
 
-    use super::{HarnessMode, HarnessModeAction, MODES, Picker};
+    use super::{HarnessMode, HarnessModeAction};
     use crate::app::action::Effect;
-    use crate::app::state::{App, View};
+    use crate::app::state::App;
     use crate::app::{Action, reduce};
 
     fn dispatch(app: &mut App, action: HarnessModeAction) -> Vec<Effect> {
         reduce(app, Action::HarnessMode(action))
-    }
-
-    fn saved(effects: &[Effect]) -> serde_json::Value {
-        match effects {
-            [Effect::SaveSettings { patch }] => patch.clone(),
-            _ => panic!("expected one settings write, got {}", effects.len()),
-        }
-    }
-
-    #[test]
-    fn every_mode_the_server_accepts_has_a_wire_value_and_a_blurb() {
-        for mode in MODES {
-            assert!(!mode.as_str().is_empty());
-            assert!(!mode.blurb().is_empty(), "{mode:?} has no explanation");
-        }
-        assert_eq!(
-            MODES.map(HarnessMode::as_str).to_vec(),
-            vec!["bg", "oneshot", "sdk"],
-            "the wire values are the server's whitelist"
-        );
-    }
-
-    /// The server clamps anything it does not recognise to `bg`; showing a
-    /// different mode than the daemon will run would be a lie.
-    #[test]
-    fn an_unknown_or_missing_mode_reads_as_the_default() {
-        assert_eq!(HarnessMode::from_settings(&json!({})), HarnessMode::Bg);
-        assert_eq!(HarnessMode::from_settings(&serde_json::Value::Null), HarnessMode::Bg);
-        assert_eq!(HarnessMode::from_settings(&json!({"harnessMode": "nope"})), HarnessMode::Bg);
-        assert_eq!(HarnessMode::from_settings(&json!({"harnessMode": 7})), HarnessMode::Bg);
-        assert_eq!(HarnessMode::from_settings(&json!({"harnessMode": "sdk"})), HarnessMode::Sdk);
-    }
-
-    /// The write names only the key this view owns; keeping the rest is the
-    /// merge's job, against a read taken at write time.
-    #[test]
-    fn a_write_carries_only_the_key_it_owns() {
-        let mut app = App::new();
-        app.settings_blob = Some(json!({
-            "harnessMode": "bg",
-            "sessionList": {"sort": "cost", "groupBy": "machine"},
-            "somethingOnlyTheWebUiKnows": {"nested": [1, 2, 3]},
-            "theme": "dark",
-        }));
-        let effects = dispatch(&mut app, HarnessModeAction::Set(HarnessMode::Sdk));
-        assert_eq!(saved(&effects), json!({"harnessMode": "sdk"}));
-        assert_eq!(
-            app.settings_blob.as_ref().expect("known")["harnessMode"],
-            json!("bg"),
-            "the cached row still says what the server holds until it confirms"
-        );
     }
 
     /// The picker reads the cached row, so showing the new mode before the
@@ -229,78 +180,5 @@ mod tests {
         );
         dispatch(&mut app, HarnessModeAction::Open);
         assert_eq!(app.harness_picker.expect("open").current, HarnessMode::Sdk);
-    }
-
-    /// The F3 case: the startup read failed, so there is no row to merge onto.
-    /// The write must still be a patch of one key — never a replacement built
-    /// from an empty map, which would drop every web-UI setting.
-    #[test]
-    fn a_write_with_no_settings_row_read_is_still_only_a_patch() {
-        let mut app = App::new();
-        assert_eq!(app.settings_blob, None, "nothing has been read");
-        let effects = dispatch(&mut app, HarnessModeAction::Set(HarnessMode::Oneshot));
-        assert_eq!(saved(&effects), json!({"harnessMode": "oneshot"}));
-        assert_eq!(app.settings_blob, None, "an unread row stays unread");
-    }
-
-    #[test]
-    fn setting_the_mode_it_is_already_on_writes_nothing() {
-        let mut app = App::new();
-        app.settings_blob = Some(json!({"harnessMode": "sdk"}));
-        assert!(dispatch(&mut app, HarnessModeAction::Set(HarnessMode::Sdk)).is_empty());
-    }
-
-    /// With no row read, "already on it" is a guess: the mode may well differ
-    /// server-side, so the write goes ahead and the merge resolves it.
-    #[test]
-    fn an_unread_row_does_not_shortcut_the_default_mode() {
-        let mut app = App::new();
-        let effects = dispatch(&mut app, HarnessModeAction::Set(HarnessMode::Bg));
-        assert_eq!(saved(&effects), json!({"harnessMode": "bg"}));
-    }
-
-    #[test]
-    fn the_picker_opens_focused_on_what_the_server_has() {
-        let mut app = App::new();
-        app.settings_blob = Some(json!({"harnessMode": "sdk"}));
-        assert!(dispatch(&mut app, HarnessModeAction::Open).is_empty());
-        assert_eq!(app.view(), View::HarnessMode);
-        assert_eq!(
-            app.harness_picker,
-            Some(Picker { focused: 2, current: HarnessMode::Sdk }),
-            "sdk is the third row"
-        );
-    }
-
-    #[test]
-    fn the_focus_wraps_both_ways() {
-        let mut app = App::new();
-        dispatch(&mut app, HarnessModeAction::Open);
-        dispatch(&mut app, HarnessModeAction::SelectPrev);
-        assert_eq!(app.harness_picker.expect("open").focused, 2);
-        dispatch(&mut app, HarnessModeAction::SelectNext);
-        assert_eq!(app.harness_picker.expect("open").focused, 0);
-    }
-
-    #[test]
-    fn committing_applies_the_focused_row_and_closes() {
-        let mut app = App::new();
-        dispatch(&mut app, HarnessModeAction::Open);
-        dispatch(&mut app, HarnessModeAction::SelectNext);
-        let effects = dispatch(&mut app, HarnessModeAction::Commit);
-        assert_eq!(saved(&effects)["harnessMode"], json!("oneshot"));
-        assert!(app.harness_picker.is_none());
-        assert_ne!(app.view(), View::HarnessMode);
-    }
-
-    #[test]
-    fn closing_without_committing_changes_nothing() {
-        let mut app = App::new();
-        app.settings_blob = Some(json!({"harnessMode": "bg"}));
-        dispatch(&mut app, HarnessModeAction::Open);
-        dispatch(&mut app, HarnessModeAction::SelectNext);
-        assert!(dispatch(&mut app, HarnessModeAction::Close).is_empty());
-        assert_eq!(app.settings_blob, Some(json!({"harnessMode": "bg"})));
-        assert!(app.harness_picker.is_none());
     }
 }

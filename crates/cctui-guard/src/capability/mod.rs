@@ -488,4 +488,6 @@ pub fn resolve_registry(
 }
 
 #[cfg(test)]
+mod every_case;
+#[cfg(test)]
 mod tests;

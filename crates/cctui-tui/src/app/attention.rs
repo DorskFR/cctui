@@ -45,6 +45,8 @@ pub enum AttentionAction {
     },
     /// The server's own pending list, fetched on start and after a reconnect.
     PendingPermissionsLoaded(Vec<PendingPermission>),
+    /// That fetch failed, so no list comes for it.
+    PendingPermissionsFailed,
     /// Answer the card the focused session is showing.
     Respond(Decision),
     JumpToAttention,
@@ -77,7 +79,8 @@ pub struct PermissionInbox {
     /// raise the bar for the first one's reply and drop the cards that arrived
     /// between them.
     outstanding: std::collections::VecDeque<u64>,
-    resolved_since: Vec<(String, String, u64)>,
+    /// Cards settled, each with its stamp; `None` is every card of the session.
+    resolved_since: Vec<(String, Option<String>, u64)>,
 }
 
 impl PermissionInbox {
@@ -97,6 +100,13 @@ impl PermissionInbox {
             return;
         }
         self.outstanding.push_back(self.seq);
+    }
+
+    /// One of the fetches still out will not be answered, and nobody knows which.
+    /// The oldest issue time stays: too low a bar keeps a card too long, too high
+    /// a one drops a live card.
+    pub fn fetch_failed(&mut self) {
+        self.outstanding.pop_back();
     }
 
     /// The server's list is authoritative for everything it could observe: it
@@ -146,24 +156,30 @@ impl PermissionInbox {
             self.items.remove(at);
             self.arrived.remove(at);
         }
+        self.settled(session_id, Some(request_id));
+    }
+
+    fn settled(&mut self, session_id: &str, request_id: Option<&str>) {
         self.seq += 1;
-        self.resolved_since.push((session_id.to_owned(), request_id.to_owned(), self.seq));
+        self.resolved_since.push((session_id.to_owned(), request_id.map(str::to_owned), self.seq));
         if self.resolved_since.len() > RESOLVED_MEMORY {
             self.resolved_since.remove(0);
         }
     }
 
     fn resolved_after(&self, session_id: &str, request_id: &str, cutoff: u64) -> bool {
-        self.resolved_since
-            .iter()
-            .any(|(s, r, at)| s == session_id && r == request_id && *at > cutoff)
+        self.resolved_since.iter().any(|(s, r, at)| {
+            s == session_id && r.as_deref().is_none_or(|r| r == request_id) && *at > cutoff
+        })
     }
 
     fn position(&self, session_id: &str, request_id: &str) -> Option<usize> {
         self.items.iter().position(|p| p.session_id == session_id && p.request_id == request_id)
     }
 
+    /// Takes a session's cards away, also from a list that is still on its way.
     pub fn drop_session(&mut self, session_id: &str) {
+        self.settled(session_id, None);
         let mut at = 0;
         self.items.retain(|p| {
             let keep = p.session_id != session_id;
@@ -210,6 +226,10 @@ pub fn reduce_attention(app: &mut App, action: AttentionAction) -> Vec<Effect> {
         }
         AttentionAction::PendingPermissionsLoaded(items) => {
             app.permissions.merge_fetched(items);
+            Vec::new()
+        }
+        AttentionAction::PendingPermissionsFailed => {
+            app.permissions.fetch_failed();
             Vec::new()
         }
         AttentionAction::Respond(decision) => respond(app, decision),
@@ -494,15 +514,12 @@ fn last_activity_age(app: &App, session: &SessionListItem) -> Option<i64> {
 }
 
 #[cfg(test)]
+mod every_case;
+#[cfg(test)]
 mod tests {
     use cctui_proto::classifier::Bucket;
-    use cctui_proto::models::{SessionEndReason, SessionStatus};
-    use cctui_proto::session_end::EndTone;
 
-    use super::{
-        Activity, AttentionAction, Decision, EndBadge, Level, Mode, PermissionInbox,
-        SILENT_AFTER_SECS, WORKSPACE_TRUST_TOOL, controls,
-    };
+    use super::{AttentionAction, Decision, WORKSPACE_TRUST_TOOL, controls};
     use crate::app::action::Effect;
     use crate::app::{Action, App, reduce};
     use crate::testsupport::{permission_request, session};
@@ -526,20 +543,6 @@ mod tests {
 
     fn attention(app: &mut App, action: AttentionAction) -> Vec<Effect> {
         reduce(app, Action::Attention(action))
-    }
-
-    #[test]
-    fn a_request_is_queued_per_session_and_deduped() {
-        let mut inbox = PermissionInbox::default();
-        inbox.push(request("s-a", "r1"));
-        inbox.push(request("s-a", "r1"));
-        inbox.push(request("s-a", "r2"));
-        inbox.push(request("s-b", "r3"));
-        assert_eq!(inbox.for_session("s-a").count(), 2, "deduped by request id");
-        assert_eq!(inbox.for_session("s-b").count(), 1);
-        assert_eq!(inbox.head("s-a").map(|p| p.request_id.as_str()), Some("r1"));
-        assert!(inbox.has("s-b"));
-        assert!(!inbox.has("s-c"));
     }
 
     #[test]
@@ -634,123 +637,6 @@ mod tests {
     }
 
     #[test]
-    fn resolving_elsewhere_clears_the_card() {
-        let mut app = app();
-        attention(&mut app, AttentionAction::PermissionRequested(request("s-a", "r1")));
-        attention(
-            &mut app,
-            AttentionAction::PermissionResolved {
-                session_id: "s-a".to_owned(),
-                request_id: "r1".to_owned(),
-            },
-        );
-        assert!(!app.permissions.has("s-a"), "the card is gone");
-    }
-
-    #[test]
-    fn the_servers_pending_list_replaces_what_it_could_see() {
-        let mut app = app();
-        attention(&mut app, AttentionAction::PermissionRequested(request("s-a", "stale")));
-        app.permissions.fetch_started();
-        attention(
-            &mut app,
-            AttentionAction::PendingPermissionsLoaded(vec![request("s-b", "fresh")]),
-        );
-        assert!(!app.permissions.has("s-a"), "resolved elsewhere while we were away");
-        assert!(app.permissions.has("s-b"));
-    }
-
-    /// The reply speaks for the moment the fetch was issued, so a card the
-    /// socket delivered after that has to survive it.
-    #[test]
-    fn a_request_that_arrives_during_the_fetch_survives_the_reply() {
-        let mut app = app();
-        app.permissions.fetch_started();
-        attention(&mut app, AttentionAction::PermissionRequested(request("s-a", "live")));
-        attention(
-            &mut app,
-            AttentionAction::PendingPermissionsLoaded(vec![request("s-b", "fetched")]),
-        );
-        assert!(app.permissions.has("s-a"), "the live card must not be dropped");
-        assert!(app.permissions.has("s-b"));
-        assert_eq!(
-            app.permissions.head("s-a").map(|p| p.request_id.clone()),
-            Some("live".to_owned())
-        );
-    }
-
-    /// Two fetches out at once: the first reply must still be judged against the
-    /// moment *it* was issued, or the card that arrived between them is dropped.
-    #[test]
-    fn a_second_fetch_does_not_make_the_first_reply_drop_a_live_card() {
-        let mut app = app();
-        app.permissions.fetch_started();
-        attention(&mut app, AttentionAction::PermissionRequested(request("s-a", "live")));
-        app.permissions.fetch_started();
-
-        // The first reply: taken before "live" existed, so it does not list it.
-        attention(
-            &mut app,
-            AttentionAction::PendingPermissionsLoaded(vec![request("s-b", "older")]),
-        );
-        assert!(app.permissions.has("s-a"), "the card that arrived mid-flight must survive");
-        assert!(app.permissions.has("s-b"));
-
-        // The second reply knows about both.
-        attention(
-            &mut app,
-            AttentionAction::PendingPermissionsLoaded(vec![
-                request("s-a", "live"),
-                request("s-b", "older"),
-            ]),
-        );
-        assert!(app.permissions.has("s-a"));
-        assert!(app.permissions.has("s-b"));
-    }
-
-    /// A card answered while two fetches are out must not be resurrected by
-    /// either of their older lists.
-    #[test]
-    fn an_answer_outlives_every_fetch_that_was_already_out() {
-        let mut app = app();
-        attention(&mut app, AttentionAction::PermissionRequested(request("s-a", "r1")));
-        app.permissions.fetch_started();
-        app.permissions.fetch_started();
-        attention(
-            &mut app,
-            AttentionAction::PermissionResolved {
-                session_id: "s-a".to_owned(),
-                request_id: "r1".to_owned(),
-            },
-        );
-        for _ in 0..2 {
-            attention(
-                &mut app,
-                AttentionAction::PendingPermissionsLoaded(vec![request("s-a", "r1")]),
-            );
-            assert!(!app.permissions.has("s-a"), "the answered card must stay gone");
-        }
-    }
-
-    /// And one answered after the fetch was issued must not come back, because
-    /// the list in flight still has it.
-    #[test]
-    fn a_card_answered_during_the_fetch_is_not_resurrected() {
-        let mut app = app();
-        attention(&mut app, AttentionAction::PermissionRequested(request("s-a", "r1")));
-        app.permissions.fetch_started();
-        attention(
-            &mut app,
-            AttentionAction::PermissionResolved {
-                session_id: "s-a".to_owned(),
-                request_id: "r1".to_owned(),
-            },
-        );
-        attention(&mut app, AttentionAction::PendingPermissionsLoaded(vec![request("s-a", "r1")]));
-        assert!(!app.permissions.has("s-a"), "the answered card stays gone");
-    }
-
-    #[test]
     fn jumping_opens_the_waiting_sessions_conversation() {
         let mut app = app();
         attention(&mut app, AttentionAction::PermissionRequested(request("s-b", "r1")));
@@ -768,146 +654,10 @@ mod tests {
         assert_eq!(app.view(), crate::app::View::SessionList);
     }
 
-    #[test]
-    fn ending_a_session_records_the_reason_and_drops_its_cards() {
-        let mut app = app();
-        app.clock_ms = 1_700_000_000_000;
-        attention(&mut app, AttentionAction::PermissionRequested(request("s-a", "r1")));
-        attention(
-            &mut app,
-            AttentionAction::SessionEnded {
-                session_id: "s-a".to_owned(),
-                reason: SessionEndReason::SpawnFailed,
-                detail: Some("unknown model gpt-nope\nmore".to_owned()),
-            },
-        );
-        let s = &app.sessions[0];
-        assert_eq!(s.end_reason, Some(SessionEndReason::SpawnFailed));
-        assert_eq!(s.status, SessionStatus::Inactive);
-        assert!(s.ended_at.is_some());
-        assert!(!app.permissions.has("s-a"));
-        assert!(app.toasts.latest().expect("a toast").text.contains("unknown model gpt-nope"));
-    }
-
-    #[test]
-    fn a_reaped_session_ends_without_a_toast() {
-        let mut app = app();
-        attention(
-            &mut app,
-            AttentionAction::SessionEnded {
-                session_id: "s-a".to_owned(),
-                reason: SessionEndReason::ReapedInactive,
-                detail: None,
-            },
-        );
-        assert!(app.toasts.latest().is_none());
-        assert_eq!(app.sessions[0].end_reason, Some(SessionEndReason::ReapedInactive));
-    }
-
     // -- the needs-input watch --
 
     fn blocked(app: &mut App, id: &str) {
         app.sessions.iter_mut().find(|s| s.id == id).expect("a session").bucket = Bucket::Blocked;
-    }
-
-    fn settled(app: &mut App) {
-        reduce(app, Action::Toast(Level::Info, String::new()));
-        let _ = app.watch.take_pending();
-    }
-
-    #[test]
-    fn a_session_already_waiting_at_startup_is_not_announced() {
-        let mut app = app();
-        blocked(&mut app, "s-a");
-        reduce(&mut app, Action::Toast(Level::Info, "hi".to_owned()));
-        // The title frame is BEL-terminated too, so the absence of an alert is
-        // that the output is *only* the title.
-        assert_eq!(app.watch.take_pending(), crate::termnotify::osc2("(1) cctui"));
-    }
-
-    #[test]
-    fn only_a_newly_waiting_session_rings() {
-        let mut app = app();
-        settled(&mut app);
-
-        blocked(&mut app, "s-a");
-        reduce(&mut app, Action::Toast(Level::Info, "x".to_owned()));
-        let first = app.watch.take_pending();
-        assert!(first.starts_with('\x07'), "the bell rings: {first:?}");
-        assert!(first.ends_with(&crate::termnotify::osc2("(1) cctui")));
-
-        // Nothing changed: no repeat for a session that is still blocked.
-        reduce(&mut app, Action::Toast(Level::Info, "y".to_owned()));
-        assert_eq!(app.watch.take_pending(), "", "no repeat while it stays blocked");
-
-        blocked(&mut app, "s-b");
-        reduce(&mut app, Action::Toast(Level::Info, "z".to_owned()));
-        let second = app.watch.take_pending();
-        assert!(second.starts_with('\x07'), "the second one rings too: {second:?}");
-        assert!(second.ends_with(&crate::termnotify::osc2("(2) cctui")));
-    }
-
-    #[test]
-    fn the_title_resets_when_the_last_one_is_unblocked() {
-        let mut app = app();
-        settled(&mut app);
-        blocked(&mut app, "s-a");
-        reduce(&mut app, Action::Toast(Level::Info, "x".to_owned()));
-        let _ = app.watch.take_pending();
-
-        app.sessions[0].bucket = Bucket::Working;
-        reduce(&mut app, Action::Toast(Level::Info, "y".to_owned()));
-        // Only the title: coming off the waiting list is not an alert.
-        assert_eq!(app.watch.take_pending(), crate::termnotify::osc2("cctui"));
-    }
-
-    #[test]
-    fn a_pending_permission_or_a_card_counts_as_waiting() {
-        let mut app = app();
-        settled(&mut app);
-        attention(&mut app, AttentionAction::PermissionRequested(request("s-b", "r1")));
-        assert_eq!(super::waiting_count(&app), 1);
-        assert!(app.watch.take_pending().contains('\x07'));
-
-        attention(
-            &mut app,
-            AttentionAction::PermissionResolved {
-                session_id: "s-b".to_owned(),
-                request_id: "r1".to_owned(),
-            },
-        );
-        assert_eq!(super::waiting_count(&app), 0);
-    }
-
-    #[test]
-    fn an_ended_session_is_not_waiting_for_anyone() {
-        let mut app = app();
-        blocked(&mut app, "s-a");
-        app.sessions[0].end_reason = Some(SessionEndReason::Crashed);
-        assert_eq!(super::waiting_count(&app), 0);
-    }
-
-    #[test]
-    fn off_queues_nothing_not_even_a_title() {
-        let mut app = app();
-        app.config.prefs.notify = Mode::Off;
-        settled(&mut app);
-        blocked(&mut app, "s-a");
-        reduce(&mut app, Action::Toast(Level::Info, "x".to_owned()));
-        assert_eq!(app.watch.take_pending(), "");
-    }
-
-    #[test]
-    fn osc_mode_carries_the_project_name_in_the_notification() {
-        let mut app = app();
-        app.config.prefs.notify = Mode::Osc;
-        settled(&mut app);
-        blocked(&mut app, "s-a");
-        reduce(&mut app, Action::Toast(Level::Info, "x".to_owned()));
-        let out = app.watch.take_pending();
-        assert!(out.contains("alpha needs input"), "{out:?}");
-        assert!(out.contains("\x1b]9;"), "{out:?}");
-        assert!(out.contains("\x1b]777;notify;"), "{out:?}");
     }
 
     /// Decision 10: one key, every needs-input state, cycling in list order.
@@ -936,78 +686,5 @@ mod tests {
         let mut app = app();
         assert!(attention(&mut app, AttentionAction::JumpToAttention).is_empty());
         assert!(app.toasts.latest().expect("a toast").text.contains("nothing is waiting"));
-    }
-
-    #[test]
-    fn every_reason_has_a_label_and_the_shared_tone() {
-        let badge = EndBadge::new(SessionEndReason::Crashed, Some("segfault"));
-        assert_eq!(badge.label, "crashed");
-        assert_eq!(badge.tone, EndTone::Danger);
-        assert!(!badge.muted);
-        assert_eq!(badge.detail, None, "only a failed start carries its detail");
-
-        assert_eq!(EndBadge::new(SessionEndReason::Completed, None).tone, EndTone::Ok);
-        assert_eq!(EndBadge::new(SessionEndReason::DaemonLost, None).tone, EndTone::Warn);
-        assert!(EndBadge::new(SessionEndReason::ReapedInactive, None).muted);
-        assert_eq!(
-            EndBadge::new(SessionEndReason::ResumeFailed, Some("auth")).detail.as_deref(),
-            Some("auth")
-        );
-    }
-
-    #[test]
-    fn the_banner_reports_the_end_state_over_everything_else() {
-        let mut app = app();
-        app.sessions[0].end_reason = Some(SessionEndReason::Killed);
-        app.sessions[0].bucket = Bucket::Working;
-        match super::activity(&app, &app.sessions[0]) {
-            Activity::Ended(badge) => assert_eq!(badge.label, "killed"),
-            other => panic!("expected an end badge, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn a_pending_card_outranks_the_working_bucket() {
-        let mut app = app();
-        attention(&mut app, AttentionAction::PermissionRequested(request("s-a", "r1")));
-        assert_eq!(super::activity(&app, &app.sessions[0]), Activity::NeedsInput);
-    }
-
-    #[test]
-    fn a_blocked_session_is_waiting_on_you() {
-        let mut app = app();
-        app.sessions[0].bucket = Bucket::Blocked;
-        assert_eq!(super::activity(&app, &app.sessions[0]), Activity::NeedsInput);
-    }
-
-    #[test]
-    fn working_carries_the_activity_detail_and_its_age() {
-        let mut app = app();
-        app.clock_ms = 60_000;
-        app.sessions[0].activity_detail = Some("  reading main.rs  ".to_owned());
-        app.sessions[0].last_activity_at = chrono::DateTime::from_timestamp_millis(48_000);
-        assert_eq!(
-            super::activity(&app, &app.sessions[0]),
-            Activity::Working { detail: Some("reading main.rs".to_owned()), age_secs: Some(12) }
-        );
-    }
-
-    #[test]
-    fn a_long_quiet_working_session_reads_as_silent() {
-        let mut app = app();
-        app.clock_ms = 1_000_000;
-        app.sessions[0].last_activity_at =
-            chrono::DateTime::from_timestamp_millis(1_000_000 - (SILENT_AFTER_SECS + 5) * 1_000);
-        assert_eq!(
-            super::activity(&app, &app.sessions[0]),
-            Activity::Silent { secs: SILENT_AFTER_SECS + 5 }
-        );
-    }
-
-    #[test]
-    fn an_inactive_session_with_no_reason_is_merely_idle() {
-        let mut app = app();
-        app.sessions[0].status = SessionStatus::Inactive;
-        assert_eq!(super::activity(&app, &app.sessions[0]), Activity::Idle);
     }
 }

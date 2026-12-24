@@ -759,6 +759,7 @@ impl Driver {
                         path = %path.display(),
                         "failed to write dispatch_done marker"
                     );
+                    tracker.marker_failed();
                 }
             }
         }

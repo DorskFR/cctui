@@ -57,6 +57,8 @@ pub fn hash_hue(s: &str) -> u32 {
 }
 
 #[cfg(test)]
+mod every_case;
+#[cfg(test)]
 mod tie_rounding {
     use super::js_to_fixed;
 

@@ -48,6 +48,9 @@ pub struct DraftState {
     /// Unsent text per session; the selected session's copy lives in the
     /// text area until the composer moves elsewhere.
     texts: HashMap<String, String>,
+    /// Sessions whose draft was changed here. What the server held when it was
+    /// asked says nothing any more about these.
+    changed: HashSet<String>,
     /// Sent prompts per session, most-recent-last.
     history: HashMap<String, Vec<String>>,
     /// Every prompt the recall picker offers, newest first.
@@ -83,10 +86,24 @@ impl DraftState {
         }
     }
 
+    /// Text the user put there, or took away.
+    fn change(&mut self, session_id: String, text: String) {
+        self.changed.insert(session_id.clone());
+        self.set_text(session_id, text);
+    }
+
+    /// Text the server held, unless the user has been at it since.
+    fn read(&mut self, session_id: &str, text: &str) {
+        if !self.changed.contains(session_id) {
+            self.set_text(session_id.to_owned(), text.to_owned());
+        }
+    }
+
     /// Drop what a session that is no longer listed was holding. The server
     /// rows stay: the session may come back, and the web UI shares them.
     pub fn forget(&mut self, session_id: &str) {
         self.texts.remove(session_id);
+        self.changed.remove(session_id);
         self.history.remove(session_id);
         self.requested.remove(session_id);
         if self.composer_session.as_deref() == Some(session_id) {
@@ -109,6 +126,7 @@ pub enum DraftAction {
     /// `GET /drafts` answered: every draft this user owns.
     IndexLoaded(Box<DraftList>),
     /// One session's draft and history, re-read as its conversation opened.
+    /// `None` when a read failed; no draft is an empty text.
     Loaded {
         session_id: String,
         text: Option<String>,
@@ -130,7 +148,9 @@ pub fn reduce_drafts(app: &mut App, action: DraftAction) -> Vec<Effect> {
             index_loaded(app, &list);
             Vec::new()
         }
-        DraftAction::Loaded { session_id, text, history } => loaded(app, session_id, text, history),
+        DraftAction::Loaded { session_id, text, history } => {
+            loaded(app, &session_id, text, history)
+        }
         DraftAction::HistoryPrev => walk(app, "ArrowUp"),
         DraftAction::HistoryNext => walk(app, "ArrowDown"),
         DraftAction::OpenPicker => open_picker(app),
@@ -157,7 +177,7 @@ pub fn reduce_drafts(app: &mut App, action: DraftAction) -> Vec<Effect> {
 fn index_loaded(app: &mut App, list: &DraftList) {
     for draft in &list.drafts {
         if let Some(session_id) = draft_session_id(&draft.key) {
-            app.drafts.texts.entry(session_id.to_owned()).or_insert_with(|| draft.text.clone());
+            app.drafts.read(session_id, &draft.text);
         } else if let Some(session_id) = history_session_id(&draft.key) {
             let entries = parse_history(&draft.text);
             app.drafts.remember(&entries);
@@ -171,23 +191,22 @@ fn index_loaded(app: &mut App, list: &DraftList) {
     restore_composer(app);
 }
 
-/// A freshly read draft never overwrites text the user is already typing: the
-/// composer wins over what the server held a moment ago.
+/// What the user typed, erased or sent here wins over what the server held a
+/// moment ago; an untouched draft is replaced, as it may have been written or
+/// sent on another device.
 fn loaded(
     app: &mut App,
-    session_id: String,
+    session_id: &str,
     text: Option<String>,
     history: Option<String>,
 ) -> Vec<Effect> {
     if let Some(raw) = history {
         let entries = parse_history(&raw);
         app.drafts.remember(&entries);
-        app.drafts.history.insert(session_id.clone(), entries);
+        app.drafts.history.insert(session_id.to_owned(), entries);
     }
-    if let Some(text) = text
-        && !app.drafts.has_draft(&session_id)
-    {
-        app.drafts.set_text(session_id, text);
+    if let Some(text) = text {
+        app.drafts.read(session_id, &text);
         restore_composer(app);
     }
     Vec::new()
@@ -239,7 +258,7 @@ pub fn on_input(app: &mut App) -> Vec<Effect> {
     }
     let Some(session_id) = app.drafts.composer_session.clone() else { return Vec::new() };
     let text = app.message_input.lines().join("\n");
-    app.drafts.set_text(session_id.clone(), text.clone());
+    app.drafts.change(session_id.clone(), text.clone());
     super::mentions::refresh(app);
     vec![Effect::SaveDraft { key: composer_draft_key(&session_id), text }]
 }
@@ -248,6 +267,9 @@ pub fn on_input(app: &mut App) -> Vec<Effect> {
 /// newest prompt this session can recall.
 pub fn on_send(app: &mut App, session_id: &str, content: &str) -> Vec<Effect> {
     let had_draft = app.drafts.has_draft(session_id);
+    if had_draft || !content.trim().is_empty() {
+        app.drafts.changed.insert(session_id.to_owned());
+    }
     app.drafts.texts.remove(session_id);
     app.drafts.nav.reset_all();
     let mut effects = Vec::new();
@@ -366,7 +388,7 @@ pub fn restore_recovered(
             continue;
         }
         if let Some(session_id) = draft_session_id(&key) {
-            app.drafts.set_text(session_id.to_owned(), text.clone());
+            app.drafts.change(session_id.to_owned(), text.clone());
             sessions += 1;
         }
         effects.push(Effect::SaveDraft { key, text });
@@ -430,7 +452,7 @@ fn walk(app: &mut App, key: &str) -> Vec<Effect> {
 fn adopt(app: &mut App, session_id: &str, text: String) -> Vec<Effect> {
     app.set_input_text(&text);
     app.input_active = true;
-    app.drafts.set_text(session_id.to_owned(), text.clone());
+    app.drafts.change(session_id.to_owned(), text.clone());
     vec![Effect::SaveDraft { key: composer_draft_key(session_id), text }]
 }
 
@@ -479,6 +501,8 @@ fn filter_key(app: &mut App, key: KeyEvent) {
     picker.selected = 0;
 }
 
+#[cfg(test)]
+mod every_case;
 #[cfg(test)]
 mod tests {
     use cctui_proto::drafts::{Draft, DraftList};
