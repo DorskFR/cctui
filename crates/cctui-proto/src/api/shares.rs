@@ -25,7 +25,6 @@ pub struct ShareInfo {
 #[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 pub struct GrantShare {
     pub user: String,
-    #[serde(default)]
     #[cfg_attr(test, ts(type = "string", optional))]
     pub action: Option<String>,
 }

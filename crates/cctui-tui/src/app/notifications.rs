@@ -348,7 +348,7 @@ pub async fn run(server: &Client, effect: NotificationEffect) -> Vec<Action> {
         NotificationEffect::Act { id, action } => {
             let body = NotificationActRequest { action, note: None, channel: Some("tui".into()) };
             match server
-                .post_as::<_, NotificationTransition>(
+                .send_as::<_, NotificationTransition>(
                     "post_notifications_by_id_act",
                     &[("id", id.as_str())],
                     &body,

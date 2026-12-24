@@ -92,21 +92,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
 
     draw_tiles(frame, app, body_area);
 
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(" j/k ", theme::hotkey()),
-            Span::raw("Scroll  "),
-            Span::styled("r ", theme::hotkey()),
-            Span::raw("Refresh  "),
-            Span::styled("1-9 ", theme::hotkey()),
-            Span::raw("Switch view  "),
-            Span::styled("? ", theme::hotkey()),
-            Span::raw("Help  "),
-            Span::styled("q ", theme::hotkey()),
-            Span::raw("Quit"),
-        ])),
-        hotkeys_area,
-    );
+    let hotkeys =
+        [("j/k", "Scroll"), ("r", "Refresh"), ("1-9", "Switch view"), ("?", "Help"), ("q", "Quit")];
+    frame.render_widget(Paragraph::new(crate::widgets::overlay::hints(&hotkeys)), hotkeys_area);
 }
 
 fn draw_tiles(frame: &mut Frame, app: &App, area: Rect) {

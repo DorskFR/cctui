@@ -3,32 +3,25 @@
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::Paragraph;
 
 use crate::app::App;
 use crate::app::transcript_filter::CATEGORIES;
 use crate::theme;
+use crate::widgets::overlay::{centred, frame_in};
 
 const WIDTH: u16 = 38;
 
 /// Centred, and never taller than the frame: the list is fixed-length, so a
 /// short terminal clips rows rather than drawing outside its area.
 fn area(frame_area: Rect, rows: u16) -> Rect {
-    let height = (rows + 2).min(frame_area.height);
-    let width = WIDTH.min(frame_area.width);
-    Rect {
-        x: frame_area.x + (frame_area.width.saturating_sub(width)) / 2,
-        y: frame_area.y + (frame_area.height.saturating_sub(height)) / 2,
-        width,
-        height,
-    }
+    centred(frame_area, WIDTH, rows)
 }
 
 pub fn draw(frame: &mut Frame, app: &App) {
     let Some(focused) = app.filter_menu else { return };
     let rows = u16::try_from(CATEGORIES.len() + 1).unwrap_or(u16::MAX);
     let area = area(frame.area(), rows);
-    frame.render_widget(Clear, area);
 
     let mut lines: Vec<Line> = Vec::with_capacity(CATEGORIES.len() + 1);
     for (index, category) in CATEGORIES.iter().enumerate() {
@@ -48,11 +41,8 @@ pub fn draw(frame: &mut Frame, app: &App) {
     }
     lines.push(Line::from(Span::styled("   space · a all · r reset · F close", theme::dim())));
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(theme::border_focused())
-        .title(" show which lines ");
-    frame.render_widget(Paragraph::new(lines).block(block), area);
+    let inner = frame_in(frame, area, " show which lines ");
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 #[cfg(test)]

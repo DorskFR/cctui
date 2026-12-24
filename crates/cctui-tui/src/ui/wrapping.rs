@@ -6,38 +6,6 @@ use std::borrow::Cow;
 use std::ops::Range;
 use textwrap::Options;
 
-use super::line_utils::push_owned_lines;
-
-pub(crate) fn wrap_ranges<'a, O>(text: &str, width_or_options: O) -> Vec<Range<usize>>
-where
-    O: Into<Options<'a>>,
-{
-    let opts = width_or_options.into();
-    let mut lines: Vec<Range<usize>> = Vec::new();
-    let mut cursor = 0usize;
-    for (line_index, line) in textwrap::wrap(text, &opts).iter().enumerate() {
-        match line {
-            Cow::Borrowed(slice) => {
-                #[allow(unsafe_code)]
-                let start = unsafe { slice.as_ptr().offset_from(text.as_ptr()) as usize };
-                let end = start + slice.len();
-                let trailing_spaces = text[end..].chars().take_while(|c| *c == ' ').count();
-                lines.push(start..end + trailing_spaces + 1);
-                cursor = end + trailing_spaces;
-            }
-            Cow::Owned(slice) => {
-                let synthetic_prefix =
-                    if line_index == 0 { opts.initial_indent } else { opts.subsequent_indent };
-                let mapped = map_owned_wrapped_line_to_range(text, cursor, slice, synthetic_prefix);
-                let trailing_spaces = text[mapped.end..].chars().take_while(|c| *c == ' ').count();
-                lines.push(mapped.start..mapped.end + trailing_spaces + 1);
-                cursor = mapped.end + trailing_spaces;
-            }
-        }
-    }
-    lines
-}
-
 pub(crate) fn wrap_ranges_trim<'a, O>(text: &str, width_or_options: O) -> Vec<Range<usize>>
 where
     O: Into<Options<'a>>,
@@ -129,73 +97,13 @@ pub(crate) fn line_contains_url_like(line: &Line<'_>) -> bool {
     text_contains_url_like(&text)
 }
 
-pub(crate) fn line_has_mixed_url_and_non_url_tokens(line: &Line<'_>) -> bool {
-    let text: String = line.spans.iter().map(|span| span.content.as_ref()).collect();
-    text_has_mixed_url_and_non_url_tokens(&text)
-}
-
 pub(crate) fn text_contains_url_like(text: &str) -> bool {
     text.split_ascii_whitespace().any(is_url_like_token)
-}
-
-fn text_has_mixed_url_and_non_url_tokens(text: &str) -> bool {
-    let mut saw_url = false;
-    let mut saw_non_url = false;
-
-    for raw_token in text.split_ascii_whitespace() {
-        if is_url_like_token(raw_token) {
-            saw_url = true;
-        } else if is_substantive_non_url_token(raw_token) {
-            saw_non_url = true;
-        }
-
-        if saw_url && saw_non_url {
-            return true;
-        }
-    }
-
-    false
 }
 
 fn is_url_like_token(raw_token: &str) -> bool {
     let token = trim_url_token(raw_token);
     !token.is_empty() && (is_absolute_url_like(token) || is_bare_url_like(token))
-}
-
-fn is_substantive_non_url_token(raw_token: &str) -> bool {
-    let token = trim_url_token(raw_token);
-    if token.is_empty() || is_decorative_marker_token(raw_token, token) {
-        return false;
-    }
-
-    token.chars().any(char::is_alphanumeric)
-}
-
-fn is_decorative_marker_token(raw_token: &str, token: &str) -> bool {
-    let raw = raw_token.trim();
-    matches!(
-        raw,
-        "-" | "*"
-            | "+"
-            | "•"
-            | "◦"
-            | "▪"
-            | ">"
-            | "|"
-            | "│"
-            | "┆"
-            | "└"
-            | "├"
-            | "┌"
-            | "┐"
-            | "┘"
-            | "┼"
-    ) || is_ordered_list_marker(raw, token)
-}
-
-fn is_ordered_list_marker(raw_token: &str, token: &str) -> bool {
-    token.chars().all(|c| c.is_ascii_digit())
-        && (raw_token.ends_with('.') || raw_token.ends_with(')'))
 }
 
 fn trim_url_token(token: &str) -> &str {
@@ -373,33 +281,6 @@ pub(crate) fn adaptive_wrap_line<'a>(line: &'a Line<'a>, base: RtOptions<'a>) ->
     word_wrap_line(line, selected)
 }
 
-#[allow(private_bounds)]
-pub(crate) fn adaptive_wrap_lines<'a, I, L>(
-    lines: I,
-    width_or_options: RtOptions<'a>,
-) -> Vec<Line<'static>>
-where
-    I: IntoIterator<Item = L>,
-    L: IntoLineInput<'a>,
-{
-    let base_opts = width_or_options;
-    let mut out: Vec<Line<'static>> = Vec::new();
-
-    for (idx, line) in lines.into_iter().enumerate() {
-        let line_input = line.into_line_input();
-        let opts = if idx == 0 {
-            base_opts.clone()
-        } else {
-            base_opts.clone().initial_indent(base_opts.subsequent_indent.clone())
-        };
-
-        let wrapped = adaptive_wrap_line(line_input.as_ref(), opts);
-        push_owned_lines(&wrapped, &mut out);
-    }
-
-    out
-}
-
 #[derive(Debug, Clone)]
 pub struct RtOptions<'a> {
     pub width: usize,
@@ -412,13 +293,6 @@ pub struct RtOptions<'a> {
     pub word_splitter: textwrap::WordSplitter,
 }
 
-impl From<usize> for RtOptions<'_> {
-    fn from(width: usize) -> Self {
-        RtOptions::new(width)
-    }
-}
-
-#[allow(dead_code)]
 impl<'a> RtOptions<'a> {
     pub fn new(width: usize) -> Self {
         RtOptions {
@@ -431,14 +305,6 @@ impl<'a> RtOptions<'a> {
             wrap_algorithm: textwrap::WrapAlgorithm::FirstFit,
             word_splitter: textwrap::WordSplitter::HyphenSplitter,
         }
-    }
-
-    pub fn line_ending(self, line_ending: textwrap::LineEnding) -> Self {
-        RtOptions { line_ending, ..self }
-    }
-
-    pub fn width(self, width: usize) -> Self {
-        RtOptions { width, ..self }
     }
 
     pub fn initial_indent(self, initial_indent: Line<'a>) -> Self {
@@ -455,10 +321,6 @@ impl<'a> RtOptions<'a> {
 
     pub fn word_separator(self, word_separator: textwrap::WordSeparator) -> RtOptions<'a> {
         RtOptions { word_separator, ..self }
-    }
-
-    pub fn wrap_algorithm(self, wrap_algorithm: textwrap::WrapAlgorithm) -> RtOptions<'a> {
-        RtOptions { wrap_algorithm, ..self }
     }
 
     pub fn word_splitter(self, word_splitter: textwrap::WordSplitter) -> RtOptions<'a> {
@@ -524,100 +386,6 @@ where
         spans.append(&mut sliced.spans.into_iter().map(|s| s.patch_style(line.style)).collect());
         subsequent_line.spans = spans;
         out.push(subsequent_line);
-    }
-
-    out
-}
-
-#[derive(Debug)]
-enum LineInput<'a> {
-    Borrowed(&'a Line<'a>),
-    Owned(Line<'a>),
-}
-
-impl<'a> LineInput<'a> {
-    fn as_ref(&self) -> &Line<'a> {
-        match self {
-            LineInput::Borrowed(line) => line,
-            LineInput::Owned(line) => line,
-        }
-    }
-}
-
-trait IntoLineInput<'a> {
-    fn into_line_input(self) -> LineInput<'a>;
-}
-
-impl<'a> IntoLineInput<'a> for &'a Line<'a> {
-    fn into_line_input(self) -> LineInput<'a> {
-        LineInput::Borrowed(self)
-    }
-}
-
-impl<'a> IntoLineInput<'a> for &'a mut Line<'a> {
-    fn into_line_input(self) -> LineInput<'a> {
-        LineInput::Borrowed(self)
-    }
-}
-
-impl<'a> IntoLineInput<'a> for Line<'a> {
-    fn into_line_input(self) -> LineInput<'a> {
-        LineInput::Owned(self)
-    }
-}
-
-impl<'a> IntoLineInput<'a> for String {
-    fn into_line_input(self) -> LineInput<'a> {
-        LineInput::Owned(Line::from(self))
-    }
-}
-
-impl<'a> IntoLineInput<'a> for &'a str {
-    fn into_line_input(self) -> LineInput<'a> {
-        LineInput::Owned(Line::from(self))
-    }
-}
-
-impl<'a> IntoLineInput<'a> for Cow<'a, str> {
-    fn into_line_input(self) -> LineInput<'a> {
-        LineInput::Owned(Line::from(self))
-    }
-}
-
-impl<'a> IntoLineInput<'a> for Span<'a> {
-    fn into_line_input(self) -> LineInput<'a> {
-        LineInput::Owned(Line::from(self))
-    }
-}
-
-impl<'a> IntoLineInput<'a> for Vec<Span<'a>> {
-    fn into_line_input(self) -> LineInput<'a> {
-        LineInput::Owned(Line::from(self))
-    }
-}
-
-#[allow(private_bounds)]
-pub(crate) fn word_wrap_lines<'a, I, O, L>(lines: I, width_or_options: O) -> Vec<Line<'static>>
-where
-    I: IntoIterator<Item = L>,
-    L: IntoLineInput<'a>,
-    O: Into<RtOptions<'a>>,
-{
-    let base_opts: RtOptions<'a> = width_or_options.into();
-    let mut out: Vec<Line<'static>> = Vec::new();
-
-    for (idx, line) in lines.into_iter().enumerate() {
-        let line_input = line.into_line_input();
-        let opts = if idx == 0 {
-            base_opts.clone()
-        } else {
-            let mut o = base_opts.clone();
-            let sub = o.subsequent_indent.clone();
-            o = o.initial_indent(sub);
-            o
-        };
-        let wrapped = word_wrap_line(line_input.as_ref(), opts);
-        push_owned_lines(&wrapped, &mut out);
     }
 
     out
