@@ -1,5 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use cctui_crypto::redact::{is_url_char, sign_in_urls};
@@ -10,11 +11,31 @@ const TAIL_MAX: usize = 8 * 1024;
 const SEEN_MAX: usize = 8;
 /// A shorter line is prose, not a URL the TUI wrapped at its width.
 const MIN_WRAPPED_LINE: usize = 20;
+/// A sign-in page gives up on its code after about this long.
+const REPLAY_FOR: Duration = Duration::from_mins(15);
+
+/// Finds sign-in URLs in one terminal stream, across chunks. Two streams of
+/// the same terminal each need their own: interleaved they break URLs.
+#[derive(Default)]
+pub struct Scanner {
+    tail: String,
+}
+
+impl Scanner {
+    pub fn scan(&mut self, chunk: &str) -> Vec<String> {
+        self.tail.push_str(&terminal_text(chunk));
+        let text = unwrap_lines(&self.tail);
+        let cut = self.tail.ceil_char_boundary(self.tail.len().saturating_sub(TAIL_MAX));
+        self.tail.drain(..cut);
+        complete_sign_in_urls(&text).into_iter().map(str::to_owned).collect()
+    }
+}
 
 #[derive(Default)]
 struct Watch {
-    tail: String,
+    scanner: Scanner,
     seen: VecDeque<String>,
+    seen_at: Option<Instant>,
 }
 
 fn watches() -> MutexGuard<'static, HashMap<String, Watch>> {
@@ -22,11 +43,41 @@ fn watches() -> MutexGuard<'static, HashMap<String, Watch>> {
     W.get_or_init(Default::default).lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn supported() -> bool {
+    crate::servercaps::server_supports(cctui_proto::capability::SIGN_IN_LINKS)
+}
+
+/// The event for a URL found in a terminal nobody watches; `None` for one
+/// already raised.
+#[must_use]
+pub fn claim(local_id: &str, url: &str) -> Option<AdapterEvent> {
+    if !supported() || watches().get(local_id).is_some_and(|w| w.seen.iter().any(|s| s == url)) {
+        return None;
+    }
+    remember(local_id, url.to_owned());
+    Some(AdapterEvent::SignInLink { local_id: local_id.to_owned(), url: url.to_owned() })
+}
+
+/// Raise the latest URL again for a viewer who was not there when it was
+/// printed.
+pub fn replay(adapter_id: &str, local_id: &str, tx: &mpsc::Sender<(String, AdapterEvent)>) {
+    let Some(url) = recent(local_id, Instant::now()) else { return };
+    let link = AdapterEvent::SignInLink { local_id: local_id.to_owned(), url };
+    let _ = tx.try_send((adapter_id.to_owned(), link));
+}
+
+fn recent(local_id: &str, now: Instant) -> Option<String> {
+    let watches = watches();
+    let watch = watches.get(local_id)?;
+    let fresh = watch.seen_at.is_some_and(|at| now.duration_since(at) < REPLAY_FOR);
+    fresh.then(|| watch.seen.back().cloned()).flatten()
+}
+
 /// Reads the raw chunk; the queued event still goes through the scrub.
 pub fn observe(adapter_id: &str, event: &AdapterEvent, tx: &mpsc::Sender<(String, AdapterEvent)>) {
     match event {
         AdapterEvent::PtyChunk { local_id, data } => {
-            if !crate::servercaps::server_supports(cctui_proto::capability::SIGN_IN_LINKS) {
+            if !supported() {
                 return;
             }
             let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) else { return };
@@ -46,25 +97,19 @@ pub fn observe(adapter_id: &str, event: &AdapterEvent, tx: &mpsc::Sender<(String
 }
 
 fn fresh_urls(local_id: &str, chunk: &str) -> Vec<String> {
-    let plain = terminal_text(chunk);
     let mut watches = watches();
     let watch = watches.entry(local_id.to_owned()).or_default();
-    watch.tail.push_str(&plain);
-    let text = unwrap_lines(&watch.tail);
-    let cut = watch.tail.ceil_char_boundary(watch.tail.len().saturating_sub(TAIL_MAX));
-    watch.tail.drain(..cut);
-    let seen = watch.seen.clone();
+    let mut urls = watch.scanner.scan(chunk);
+    urls.retain(|u| !watch.seen.contains(u));
     drop(watches);
-    complete_sign_in_urls(&text)
-        .into_iter()
-        .filter(|u| !seen.iter().any(|s| s == u))
-        .map(str::to_owned)
-        .collect()
+    urls
 }
 
 fn remember(local_id: &str, url: String) {
     let mut watches = watches();
-    let seen = &mut watches.entry(local_id.to_owned()).or_default().seen;
+    let watch = watches.entry(local_id.to_owned()).or_default();
+    watch.seen_at = Some(Instant::now());
+    let seen = &mut watch.seen;
     if !seen.contains(&url) {
         seen.push_back(url);
     }
@@ -231,6 +276,19 @@ mod tests {
     fn a_wrapped_url_is_not_glued_to_following_prose() {
         let screen = format!("{URL}\r\nPaste code here if prompted >");
         assert_eq!(detect(&[&screen]), vec![URL.to_owned()]);
+    }
+
+    #[test]
+    fn a_link_raised_unwatched_is_shown_to_who_opens_the_terminal_later() {
+        let id = format!("test-{}", uuid::Uuid::new_v4());
+        let screen = format!("{URL}\r\nPaste code here if prompted >");
+        assert_eq!(Scanner::default().scan(&screen), vec![URL.to_owned()]);
+        remember(&id, URL.to_owned());
+        assert!(fresh_urls(&id, &screen).is_empty(), "one URL, one card");
+        assert_eq!(recent(&id, Instant::now()).as_deref(), Some(URL));
+        assert_eq!(recent(&id, Instant::now() + REPLAY_FOR), None, "its code has expired");
+        watches().remove(&id);
+        assert_eq!(recent(&id, Instant::now()), None);
     }
 
     #[test]

@@ -830,6 +830,9 @@ impl Supervisor {
                     && let Some(pty_watch_tx) =
                         running.get(&adapter_id).and_then(|r| r.pty_watch_tx.as_ref())
                 {
+                    if *watch {
+                        crate::signin_link::replay(&adapter_id, local_id, event_tx);
+                    }
                     match pty_watch_tx.try_send((local_id.clone(), *watch)) {
                         Ok(()) => tracing::info!(
                             %adapter_id, %local_id, watch, "pty watch routed off the command path"
@@ -992,6 +995,9 @@ impl Supervisor {
             }
             DaemonFrameDown::HarnessUpdatePolicy { policy } => {
                 crate::harness_update::set_policy(policy);
+            }
+            DaemonFrameDown::ChildOwner { child, parent } => {
+                crate::agenttool::set_owner(&child, parent.as_deref());
             }
             DaemonFrameDown::DrainRestart { harness } => {
                 if harness == cctui_proto::harness::HARNESS_CLAUDE_CODE {

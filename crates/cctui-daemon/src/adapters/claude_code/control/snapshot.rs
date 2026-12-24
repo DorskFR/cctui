@@ -293,6 +293,8 @@ impl Driver {
             }
         }
 
+        self.raise_sign_in_links(&job.short, &local_id).await;
+
         // Surface (or clear) a tool-permission prompt from the live
         // `tempo`/`needs` signal, before the Status emit below.
         let trust_cwd = self.trust_dialog_cwd(job, on_disk.as_ref());
@@ -307,6 +309,14 @@ impl Driver {
 
         self.pin_transcript(job, &local_id, on_disk.as_ref()).await;
         self.emit_status(job, local_id, on_disk.as_ref(), observed_efforts).await;
+    }
+
+    async fn raise_sign_in_links(&self, short: &str, local_id: &str) {
+        for url in self.attach.take_sign_in_urls(short) {
+            if let Some(link) = crate::signin_link::claim(local_id, &url) {
+                self.emit(link).await;
+            }
+        }
     }
 
     /// Dead-but-still-listed: claude can keep a session in `daemon list`
