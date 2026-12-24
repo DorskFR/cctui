@@ -104,7 +104,7 @@ pub struct Renumbered {
 /// Only a history whose known prefix matches and whose last row is exactly
 /// the entry's `recorded_as` and checksum is touched; any other mismatch is left
 /// for [`install_package_accepting`] to refuse.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "realign", package = %package))]
+#[tracing::instrument(target = "otel", skip_all, fields(package = %package))]
 pub async fn realign(
     conn: &mut MigrationConnection,
     package: &str,
@@ -267,7 +267,7 @@ impl LockWait {
 }
 
 /// Serialize schema work without holding a waiting `PostgreSQL` snapshot.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "migration_connection"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn migration_connection(pool: &PgPool) -> Result<MigrationConnection, sqlx::Error> {
     migration_connection_reporting(pool, LOCK_LOG_EVERY, |wait| {
         if wait.waited < LOCK_LOG_EVERY {

@@ -454,7 +454,7 @@ pub struct LimitResetRequest {
 ///
 /// `{id}` is the provider-row id. Ownership as for usage:
 /// a user may only act on their own providers; admin on any.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "limit_reset", user_id = %ctx.user_id, account_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, account_id = %id))]
 pub async fn limit_reset<S: AccountsHost>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -481,7 +481,11 @@ pub async fn limit_reset<S: AccountsHost>(
 /// `requested_by` is `None` for a claim the server made on its own policy.
 /// Shared by the button and the auto-redeem sweep so both spend a credit the
 /// same way.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "redeem", account_id = %id, provider = %provider, requested_by = ?requested_by))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(account_id = %id, provider = %provider, requested_by = ?requested_by)
+)]
 pub async fn redeem(
     state: &impl AccountsHost,
     id: Uuid,
@@ -521,7 +525,7 @@ pub async fn redeem(
 ///
 /// A retry under the same key reopens that key's unsettled row rather than
 /// adding a second one.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "open_claim", account_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(account_id = %id))]
 async fn open_claim(
     state: &impl AccountsHost,
     id: Uuid,
@@ -559,7 +563,7 @@ async fn open_claim(
 
 /// Settle the claim's audit row: complete the `pending` row when the claim
 /// reached upstream, else write the local answer.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "record", account_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(account_id = %id))]
 async fn record(
     state: &impl AccountsHost,
     id: Uuid,
@@ -605,7 +609,7 @@ fn blank(outcome: &str, idempotency_key: String) -> LimitResetResponse {
     }
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "claim_codex", account_id = %acct.id))]
+#[tracing::instrument(target = "otel", skip_all, fields(account_id = %acct.id))]
 async fn claim_codex(
     state: &impl AccountsHost,
     acct: &Account,
@@ -681,7 +685,7 @@ async fn claim_codex(
     Ok((out, pending))
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "organization_uuid", account_id = %acct.id))]
+#[tracing::instrument(target = "otel", skip_all, fields(account_id = %acct.id))]
 async fn organization_uuid(
     state: &impl AccountsHost,
     acct: &Account,
@@ -717,7 +721,7 @@ async fn organization_uuid(
 
 /// Re-read the reset programs right before a claim, so the grant the body names
 /// is the one upstream would spend now, and refresh the cached usage with it.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "fresh_reset_status", account_id = %acct.id))]
+#[tracing::instrument(target = "otel", skip_all, fields(account_id = %acct.id))]
 async fn fresh_reset_status(
     state: &impl AccountsHost,
     acct: &Account,
@@ -789,7 +793,7 @@ pub fn claude_claim_target(status: &serde_json::Value, requested: Option<&str>) 
     if offered { ClaudeTarget::Grant(requested.to_owned()) } else { ClaudeTarget::Unavailable }
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "claim_claude", account_id = %acct.id))]
+#[tracing::instrument(target = "otel", skip_all, fields(account_id = %acct.id))]
 async fn claim_claude(
     state: &impl AccountsHost,
     acct: &Account,

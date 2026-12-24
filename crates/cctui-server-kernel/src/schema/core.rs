@@ -82,7 +82,7 @@ async fn verify_legacy(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
 }
 
 /// Provision an empty core database or adopt a supported legacy full database.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "provision"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn provision(conn: &mut MigrationConnection) -> Result<(), sqlx::Error> {
     if let Some(origin) = origin(conn).await? {
         upgrade_tracking(conn).await?;
@@ -127,7 +127,7 @@ pub async fn provision(conn: &mut MigrationConnection) -> Result<(), sqlx::Error
 }
 
 /// Core startup entry point; all changes share the full host's coordination lock.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "bootstrap"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn bootstrap(pool: &PgPool) -> Result<(), sqlx::Error> {
     let mut conn = migration_connection(pool).await?;
     provision(&mut conn).await

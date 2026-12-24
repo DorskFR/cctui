@@ -32,7 +32,7 @@ pub fn clamp_from(from: Option<DateTime<Utc>>, now: DateTime<Utc>) -> DateTime<U
     from.unwrap_or(now - DEFAULT_LOOKBACK).max(now - Duration::days(RETENTION_DAYS))
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "owned_provider_ids", user_id = %ctx.user_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 async fn owned_provider_ids(
     state: &impl KernelContext,
     ctx: &AuthContext,
@@ -44,7 +44,7 @@ async fn owned_provider_ids(
         .map_err(AppError::from)
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "require_readable", user_id = %ctx.user_id, account_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, account_id = %id))]
 async fn require_readable(
     state: &impl KernelContext,
     ctx: &AuthContext,
@@ -101,7 +101,7 @@ pub fn summarize(closes: &[WindowClose]) -> Vec<WastedSummary> {
 }
 
 /// `GET /accounts/{id}/usage/history?window=&from=`
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "account_usage_history", user_id = %ctx.user_id, account_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, account_id = %id))]
 pub async fn account_usage_history<S: KernelContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -117,7 +117,7 @@ pub async fn account_usage_history<S: KernelContext>(
     }))
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "closes_for"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn closes_for(
     state: &impl KernelContext,
     ids: &[Uuid],
@@ -131,7 +131,7 @@ async fn closes_for(
 }
 
 /// `GET /accounts/{id}/usage/closes?window=&from=`
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "account_usage_closes", user_id = %ctx.user_id, account_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, account_id = %id))]
 pub async fn account_usage_closes<S: KernelContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -143,7 +143,7 @@ pub async fn account_usage_closes<S: KernelContext>(
 }
 
 /// `GET /accounts/usage/closes?window=&from=`: every credential the caller owns.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "all_usage_closes", user_id = %ctx.user_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn all_usage_closes<S: KernelContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,

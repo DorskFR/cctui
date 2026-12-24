@@ -46,7 +46,7 @@ pub use cctui_server_kernel::dispatch_types::{
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(code.function.name = "child_landings", session_id = %session_id, user_id = %owner),
+    fields(session_id = %session_id, user_id = %owner)
 )]
 pub async fn child_landings(
     state: &impl SessionLimitsContext,
@@ -91,7 +91,7 @@ pub async fn child_landings(
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(code.function.name = "spawnable_landings", session_id = %session_id, user_id = %owner),
+    fields(session_id = %session_id, user_id = %owner)
 )]
 async fn spawnable_landings(
     state: &impl SessionLimitsContext,
@@ -132,11 +132,7 @@ struct Unregistered {
     model: Option<String>,
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "session_row", session_id = %session_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn session_row(
     pool: &sqlx::PgPool,
     session_id: &str,
@@ -182,11 +178,7 @@ struct Binding {
     pool: Option<String>,
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "binding_for", session_id = %session_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn binding_for(
     pool: &sqlx::PgPool,
     session_id: &str,
@@ -227,7 +219,7 @@ pub fn models_in_play(windows: &[UsageWindow], current: Option<&str>) -> Vec<Str
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(code.function.name = "inspect", session_id = %session_id, user_id = %caller),
+    fields(session_id = %session_id, user_id = %caller)
 )]
 pub async fn inspect(
     state: &impl SessionLimitsContext,

@@ -70,11 +70,7 @@ const CANDIDATES_SQL: &str = "WITH owner AS (SELECT user_id FROM sessions WHERE 
 
 /// The one image blob of the session's owner that `text` is a redacted copy
 /// of. Several matches are as good as none.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "find_intact", session_id = %session_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn find_intact(
     conn: &mut sqlx::PgConnection,
     session_id: &str,

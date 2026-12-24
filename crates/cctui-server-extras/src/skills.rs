@@ -60,7 +60,11 @@ struct NewEntry<'a> {
     content_type: &'a str,
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "upsert_entry", user_id = %e.user_id, machine_id = %e.machine_id, skill = %e.name))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(user_id = %e.user_id, machine_id = %e.machine_id, skill = %e.name)
+)]
 async fn upsert_entry(pool: &sqlx::PgPool, e: NewEntry<'_>) -> sqlx::Result<Row> {
     sqlx::query_as(
         "INSERT INTO skill_registry \
@@ -85,7 +89,7 @@ async fn upsert_entry(pool: &sqlx::PgPool, e: NewEntry<'_>) -> sqlx::Result<Row>
     .await
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "list_entries", user_id = %user_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 async fn list_entries(pool: &sqlx::PgPool, user_id: Uuid) -> sqlx::Result<Vec<Row>> {
     sqlx::query_as(
         "SELECT name, version, sha256, size_bytes, uploaded_by_machine, uploaded_at, \
@@ -112,7 +116,7 @@ fn row_to_entry(r: Row) -> SkillIndexEntry {
 }
 
 #[allow(clippy::similar_names)]
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "put", user_id = %ctx.user_id, skill = %name))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, skill = %name))]
 pub async fn put(
     State(state): State<SkillState>,
     Extension(ctx): Extension<AuthContext>,
@@ -169,7 +173,7 @@ struct Upload<'a> {
 
 /// Write the bundle under the uploader's own directory and upsert the
 /// uploader's own row; another account's skill of the same name is untouched.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "store_upload", user_id = %u.user_id, skill = %u.name))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %u.user_id, skill = %u.name))]
 async fn store_upload<R: tokio::io::AsyncRead + Unpin>(
     pool: &sqlx::PgPool,
     store: &SkillStore,
@@ -209,7 +213,7 @@ async fn store_upload<R: tokio::io::AsyncRead + Unpin>(
     .map_err(logged!("skill registry upsert error", StatusCode::INTERNAL_SERVER_ERROR))
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "index", user_id = %ctx.user_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn index(
     State(state): State<SkillState>,
     Extension(ctx): Extension<AuthContext>,
@@ -222,7 +226,7 @@ pub async fn index(
     Ok(Json(rows.into_iter().map(row_to_entry).collect()))
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "get", user_id = %ctx.user_id, skill = %name))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, skill = %name))]
 pub async fn get(
     State(state): State<SkillState>,
     Extension(ctx): Extension<AuthContext>,
@@ -252,7 +256,7 @@ struct Bundle {
 
 /// `user_id`'s own row and bundle for `name`. A bundle still in the ownerless
 /// layout is adopted on first read when it matches the row's hash.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "open_bundle", user_id = %user_id, skill = %name))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id, skill = %name))]
 async fn open_bundle(
     pool: &sqlx::PgPool,
     store: &SkillStore,

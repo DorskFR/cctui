@@ -19,7 +19,7 @@ use crate::hooks::DispatchNotify;
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(code.function.name = "dispatch", user_id = %ctx.user_id, dispatcher = %req.dispatcher),
+    fields(user_id = %ctx.user_id, dispatcher = %req.dispatcher)
 )]
 pub async fn dispatch<S: DispatchCore + DispatchContext>(
     State(state): State<S>,
@@ -50,11 +50,7 @@ fn presented(headers: &HeaderMap) -> Result<String, (StatusCode, Json<ApiError>)
 /// Ownership scoping matches [`crate::dispatch::resolve_dispatcher`]: a user sees its
 /// own enrolled dispatchers; the admin token (`user_id` is `None`) sees ALL of
 /// them, so the picker offers everything an admin can actually dispatch to.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "list_dispatchers", user_id = %ctx.user_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn list_dispatchers<S: DispatchCore>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -87,11 +83,7 @@ pub struct FailedDispatchesQuery {
 ///
 /// The ones
 /// the caller dismissed are left out unless `history` is set.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "list_failed_dispatches", user_id = %ctx.user_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn list_failed_dispatches<S: DispatchCore>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -112,11 +104,7 @@ pub async fn list_failed_dispatches<S: DispatchCore>(
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "dismiss_failed_dispatch",
-        user_id = %ctx.user_id,
-        session_id = %session_id,
-    ),
+    fields(user_id = %ctx.user_id, session_id = %session_id)
 )]
 pub async fn dismiss_failed_dispatch<S: DispatchCore + DispatchNotify>(
     State(state): State<S>,
@@ -140,11 +128,7 @@ pub async fn dismiss_failed_dispatch<S: DispatchCore + DispatchNotify>(
 
 /// `POST /api/v1/dispatch-records/dismiss-all` — dismiss every failed
 /// dispatch the caller's list shows.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "dismiss_all_failed_dispatches", user_id = %ctx.user_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn dismiss_all_failed_dispatches<S: DispatchCore + DispatchNotify>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -196,7 +180,7 @@ fn rerun_refusal(
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(code.function.name = "redispatch", user_id = %ctx.user_id, session_id = %session_id),
+    fields(user_id = %ctx.user_id, session_id = %session_id)
 )]
 pub async fn redispatch<S: DispatchCore + DispatchContext + DispatchNotify>(
     State(state): State<S>,
@@ -249,11 +233,7 @@ pub async fn redispatch<S: DispatchCore + DispatchContext + DispatchNotify>(
 /// Delete the workload of a killed dispatched session no daemon took the kill
 /// for, so a worker that never started (a `Pending` pod) stops holding its
 /// slot. `true` once the dispatcher dropped it.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "cancel_dispatched_workload", session_id = %session_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn cancel_dispatched_workload(
     state: &(impl DispatchCore + DispatchContext),
     session_id: &str,
@@ -300,11 +280,7 @@ pub async fn cancel_dispatched_workload(
 
 /// The dispatcher a handle was forwarded to, resolved the way the liveness
 /// sweep does: the owner's, else across owners for an admin dispatch.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "killed_sessions_dispatcher", owner = ?owner, dispatcher = name),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(owner = ?owner, dispatcher = name))]
 async fn killed_sessions_dispatcher(
     state: &impl DispatchContext,
     owner: Option<uuid::Uuid>,

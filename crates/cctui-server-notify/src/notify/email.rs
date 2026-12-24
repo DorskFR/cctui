@@ -125,7 +125,7 @@ impl EmailChannel {
             .map_err(|e| SendError::Permanent(e.to_string()))
     }
 
-    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "deliver"))]
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn deliver(&self, message: Message) -> Result<(), SendError> {
         match &self.mailer {
             Mailer::Smtp(url) => {

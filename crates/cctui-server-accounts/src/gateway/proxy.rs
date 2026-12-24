@@ -694,7 +694,7 @@ impl RequestInfo {
 /// Map the worker's bearer (the session token) to an account. A missing
 /// bearer or one that doesn't resolve is a *cctui* rejection — distinguished
 /// from a provider rejection so the worker/operator knows which to fix.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "authenticate"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn authenticate(
     state: &impl ProxyContext,
     headers: &HeaderMap,
@@ -754,7 +754,7 @@ async fn authenticate(
 /// Then the gateway rate limit: a pay-per-token provider's RPM/TPM tier is
 /// shared by every session on the account, so throttle at the proxy. Requests
 /// count on admission; tokens accrue when a response's usage lands. Unset ⇒ skip.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "admit"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn admit(
     state: &impl ProxyContext,
     auth: &Authenticated,
@@ -825,7 +825,7 @@ async fn admit(
 
 /// Pick the upstream credentials, host and client for this account.
 #[allow(clippy::too_many_arguments)]
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "resolve_upstream"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn resolve_upstream(
     state: &impl ProxyContext,
     acct: &Account,
@@ -952,7 +952,7 @@ fn set_credential(
 
 /// Resolve the request/response observers and adjust the outbound headers
 /// for them.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "observers"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn observers(
     state: &impl ProxyContext,
     auth: &Authenticated,
@@ -1014,7 +1014,7 @@ async fn observers(
 /// once when something needs to read it. Either way the client's bytes are what
 /// goes upstream. `path_model` is the model a Gemini call names in its path
 /// instead of its body.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "prepare_body"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn prepare_body(
     state: &impl ProxyContext,
     auth: &Authenticated,

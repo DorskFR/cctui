@@ -163,11 +163,7 @@ pub fn authorize(
 
 /// Reservations for `parent_id` whose child has not registered yet: its
 /// capability is still keyed by the spawn key and no session row exists.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "pending_child_count", parent_id = parent_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(parent_id = parent_id))]
 pub async fn pending_child_count(
     exec: impl sqlx::PgExecutor<'_>,
     parent_id: &str,
@@ -185,11 +181,7 @@ pub async fn pending_child_count(
 }
 
 /// Sum of the budgets ever granted to descendants of `root`.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "tree_granted_usd", root = root),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(root = root))]
 pub async fn tree_granted_usd(
     exec: impl sqlx::PgExecutor<'_>,
     root: &str,
@@ -203,11 +195,7 @@ pub async fn tree_granted_usd(
 }
 
 /// Return a reservation whose child never launched to the tree budget.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "release_child", child_key = child_key),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(child_key = child_key))]
 pub async fn release_child(pool: &sqlx::PgPool, child_key: &str) {
     let released = async {
         cctui_server_kernel::store::spawn_capabilities::delete(pool, child_key).await?;
@@ -229,7 +217,7 @@ pub async fn release_child(pool: &sqlx::PgPool, child_key: &str) {
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(code.function.name = "reserve_child", parent_id = parent_id, child_key = child_key),
+    fields(parent_id = parent_id, child_key = child_key)
 )]
 pub async fn reserve_child(
     counter: &impl ChildCount,

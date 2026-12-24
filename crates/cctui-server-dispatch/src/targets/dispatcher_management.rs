@@ -74,11 +74,7 @@ const SELECT_COLS: &str = "d.id, d.name, d.kind, d.key_preview, k.expires_at AS 
      LEFT JOIN accounts a ON a.id = d.default_account_id \
      LEFT JOIN account_pools p ON p.id = d.default_pool_id";
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "list_dispatchers", user_id = %ctx.user_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn list_dispatchers<S: DispatchCore>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -104,7 +100,7 @@ pub async fn list_dispatchers<S: DispatchCore>(
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(code.function.name = "update_dispatcher", user_id = %ctx.user_id, dispatcher_id = %id),
+    fields(user_id = %ctx.user_id, dispatcher_id = %id)
 )]
 pub async fn update_dispatcher<S: DispatchCore>(
     State(state): State<S>,
@@ -208,11 +204,7 @@ fn parse_change(raw: Option<&str>) -> Change<'_> {
 
 /// `None` to leave the column alone, `Some(None)` to null it, `Some(Some(id))`
 /// to point it somewhere. A named row that does not exist is a 404.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "resolve_binding_id", user_id = %owner),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner))]
 async fn resolve_binding_id(
     state: &impl DispatchCore,
     owner: Uuid,
@@ -243,7 +235,7 @@ async fn resolve_binding_id(
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(code.function.name = "delete_dispatcher", user_id = %ctx.user_id, dispatcher_id = %id),
+    fields(user_id = %ctx.user_id, dispatcher_id = %id)
 )]
 pub async fn delete_dispatcher<S: DispatchCore>(
     State(state): State<S>,

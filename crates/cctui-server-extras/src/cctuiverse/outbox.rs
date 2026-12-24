@@ -69,13 +69,13 @@ fn permanent(status: StatusCode) -> bool {
         || matches!(status, StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT))
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "send", link_id = %link.id))]
+#[tracing::instrument(target = "otel", skip_all, fields(link_id = %link.id))]
 pub async fn send(state: &impl ExtrasContext, link: &Link, payload: Payload) -> SendOutcome {
     send_with_id(state, link, payload, Uuid::new_v4(), true).await
 }
 
 /// Like [`send`], but never waits on the peer: the attempt runs on its own task.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "enqueue", link_id = %link.id))]
+#[tracing::instrument(target = "otel", skip_all, fields(link_id = %link.id))]
 pub async fn enqueue(state: &impl ExtrasContext, link: &Link, payload: Payload) -> SendOutcome {
     send_with_id(state, link, payload, Uuid::new_v4(), false).await
 }
@@ -102,7 +102,11 @@ fn refusal(link: &Link, payload: &Payload) -> Option<String> {
     texts.iter().find_map(|t| cctui_server_kernel::envelope_guard::check_remote(t).err())
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "send_with_id", link_id = %link.id, message_id = %message_id))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(link_id = %link.id, message_id = %message_id)
+)]
 pub(super) async fn send_with_id(
     state: &impl ExtrasContext,
     link: &Link,
@@ -146,7 +150,11 @@ enum Reserved {
     Capped,
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "reserve", link_id = %link_id, message_id = %message_id))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(link_id = %link_id, message_id = %message_id)
+)]
 async fn reserve(
     state: &impl ExtrasContext,
     link_id: Uuid,
@@ -191,7 +199,7 @@ async fn reserve(
 
 type OutRow = (Uuid, String, Value, i32, DateTime<Utc>);
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "attempt", link_id = %link.id, row = row))]
+#[tracing::instrument(target = "otel", skip_all, fields(link_id = %link.id, row = row))]
 pub async fn attempt(state: &impl ExtrasContext, link: &Link, row: i64) -> SendOutcome {
     let loaded: Result<Option<OutRow>, _> = sqlx::query_as(
         "SELECT message_id, kind, body, attempts, COALESCE(first_queued_at, created_at) \
@@ -267,7 +275,7 @@ pub async fn attempt(state: &impl ExtrasContext, link: &Link, row: i64) -> SendO
 const GONE_AFTER_404S: i32 = 5;
 const GONE_AFTER: chrono::TimeDelta = chrono::TimeDelta::minutes(10);
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "peer_gone", link_id = %link_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(link_id = %link_id))]
 async fn peer_gone(state: &impl ExtrasContext, link_id: Uuid) -> bool {
     let counted: Option<(i32, DateTime<Utc>)> = sqlx::query_as(
         "UPDATE cctuiverse_links SET peer_404_count = peer_404_count + 1, \
@@ -293,7 +301,7 @@ fn gone(count: i32, span: chrono::TimeDelta) -> bool {
 /// withdrawal can reach the inviter before the inviter committed; the link's
 /// key is wiped once it settles. Not attempted inline: `attempt` can close a
 /// link, which lands here, so spawning `attempt` would make the futures recursive.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "enqueue_close", link_id = %link.id))]
+#[tracing::instrument(target = "otel", skip_all, fields(link_id = %link.id))]
 pub async fn enqueue_close(state: &impl ExtrasContext, link: &Link) {
     let queued = sqlx::query(
         "INSERT INTO cctuiverse_messages \
@@ -313,7 +321,7 @@ pub async fn enqueue_close(state: &impl ExtrasContext, link: &Link) {
 
 const CLOSE_GIVE_UP_AFTER: chrono::TimeDelta = chrono::TimeDelta::hours(1);
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "wipe_key", link_id = %link_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(link_id = %link_id))]
 async fn wipe_key(state: &impl ExtrasContext, link_id: Uuid) {
     let _ = sqlx::query(
         "UPDATE cctuiverse_links SET encrypted_private_key = NULL \
@@ -324,7 +332,7 @@ async fn wipe_key(state: &impl ExtrasContext, link_id: Uuid) {
     .await;
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "settle_close", link_id = %link.id, row = row))]
+#[tracing::instrument(target = "otel", skip_all, fields(link_id = %link.id, row = row))]
 async fn settle_close(
     state: &impl ExtrasContext,
     link: &Link,
@@ -346,7 +354,7 @@ async fn settle_close(
     wipe_key(state, link.id).await;
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "attempt_close", link_id = %link.id, row = row))]
+#[tracing::instrument(target = "otel", skip_all, fields(link_id = %link.id, row = row))]
 async fn attempt_close(
     state: &impl ExtrasContext,
     link: &Link,
@@ -391,7 +399,7 @@ async fn attempt_close(
     SendOutcome::Queued
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "fail", link_id = %link.id, row = row))]
+#[tracing::instrument(target = "otel", skip_all, fields(link_id = %link.id, row = row))]
 async fn fail(state: &impl ExtrasContext, link: &Link, row: i64, why: &str) -> SendOutcome {
     let changed = sqlx::query(
         "UPDATE cctuiverse_messages SET status = 'failed', attempts = attempts + 1, \
@@ -409,7 +417,7 @@ async fn fail(state: &impl ExtrasContext, link: &Link, row: i64, why: &str) -> S
     SendOutcome::Refused(why.to_owned())
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "retry", link_id = %link.id, row = row))]
+#[tracing::instrument(target = "otel", skip_all, fields(link_id = %link.id, row = row))]
 async fn retry(
     state: &impl ExtrasContext,
     link: &Link,
@@ -435,7 +443,7 @@ async fn retry(
     SendOutcome::Queued
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "sweep"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn sweep(state: &impl ExtrasContext) {
     if !enabled(state) {
         return;
@@ -496,7 +504,7 @@ async fn sweep_inner(state: &impl ExtrasContext) -> Result<(), sqlx::Error> {
 
 /// Close every link whose session or room is archived, whose expiry passed, or
 /// whose invite went unanswered.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "close_ending"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn close_ending(state: &impl ExtrasContext) -> Result<(), sqlx::Error> {
     let ending: Vec<(Uuid, bool)> = sqlx::query_as(
         "SELECT l.id, (l.state = 'active' AND (l.settings->>'expires_at') IS NOT NULL \

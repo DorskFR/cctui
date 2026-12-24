@@ -101,7 +101,7 @@ pub fn notice_text(windows: &[UsageWindow], limits: &SoftLimits, now: DateTime<U
     out
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "last_steps", session_id = %session_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn last_steps(
     pool: &sqlx::PgPool,
     session_id: &str,
@@ -120,7 +120,11 @@ async fn last_steps(
 
 /// Claim a step for one window. `true` only for the caller that actually moved
 /// the stored step up, so two replicas racing the same climb notify once.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "claim_step", session_id = %session_id, window_key = %window_key, step))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(session_id = %session_id, window_key = %window_key, step)
+)]
 async fn claim_step(pool: &sqlx::PgPool, session_id: &str, window_key: &str, step: u32) -> bool {
     sqlx::query_scalar::<_, i32>(
         "INSERT INTO usage_notice_steps (session_id, window_key, step) VALUES ($1, $2, $3) \
@@ -139,7 +143,11 @@ async fn claim_step(pool: &sqlx::PgPool, session_id: &str, window_key: &str, ste
     .is_some()
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "forget_step", session_id = %session_id, window_key = %window_key))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(session_id = %session_id, window_key = %window_key)
+)]
 async fn forget_step(pool: &sqlx::PgPool, session_id: &str, window_key: &str) {
     let _ = sqlx::query("DELETE FROM usage_notice_steps WHERE session_id = $1 AND window_key = $2")
         .bind(session_id)
@@ -148,7 +156,11 @@ async fn forget_step(pool: &sqlx::PgPool, session_id: &str, window_key: &str) {
         .await;
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "record_step", session_id = %session_id, window_key = %window_key, step))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(session_id = %session_id, window_key = %window_key, step)
+)]
 async fn record_step(pool: &sqlx::PgPool, session_id: &str, window_key: &str, step: u32) {
     let _ = sqlx::query(
         "INSERT INTO usage_notice_steps (session_id, window_key, step) VALUES ($1, $2, $3) \
@@ -163,7 +175,7 @@ async fn record_step(pool: &sqlx::PgPool, session_id: &str, window_key: &str, st
 }
 
 /// Hand the notice to the running session as an ordinary turn.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "deliver", session_id = %session_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn deliver(state: &impl AccountsHost, session_id: &str, text: String) -> bool {
     let row: Option<(Option<uuid::Uuid>, Option<String>)> =
         sqlx::query_as("SELECT machine_uuid, adapter_id FROM sessions WHERE id = $1")
@@ -187,7 +199,7 @@ async fn deliver(state: &impl AccountsHost, session_id: &str, text: String) -> b
 
 /// Deliver a usage notice to the session if one of the account's windows just
 /// crossed a step. Never touches the proxied request.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "deliver_if_due", account_id = %acct.id))]
+#[tracing::instrument(target = "otel", skip_all, fields(account_id = %acct.id))]
 pub async fn deliver_if_due(state: &impl AccountsHost, acct: &Account, session_token: &str) {
     if !acct.usage_notices.enabled {
         return;

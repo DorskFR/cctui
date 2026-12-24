@@ -84,11 +84,7 @@ pub fn principal_permitted(ctx: &AuthContext, kind: &KeyKind) -> Result<(), Stat
     }
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "voice_ws", session_id = %query.session),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %query.session))]
 pub async fn voice_ws<S: VoiceContext>(
     ws: WebSocketUpgrade,
     State(state): State<S>,
@@ -178,11 +174,7 @@ impl<S: VoiceContext> VoiceBackend for ServerBackend<S> {
         Ok(stream.map_err(|e| e.to_string()).boxed())
     }
 
-    #[tracing::instrument(
-        target = "otel",
-        skip_all,
-        fields(code.function.name = "send_message", session_id = %self.session_id),
-    )]
+    #[tracing::instrument(target = "otel", skip_all, fields(session_id = %self.session_id))]
     async fn send_message(&self, to: Option<String>, text: String) -> Result<Delivery, String> {
         let to = to.as_deref().unwrap_or(&self.session_id);
         if to != self.session_id {
@@ -191,11 +183,7 @@ impl<S: VoiceContext> VoiceBackend for ServerBackend<S> {
         self.state.voice_reply(&self.ctx, to, text).await.map_err(|e| e.to_string())
     }
 
-    #[tracing::instrument(
-        target = "otel",
-        skip_all,
-        fields(code.function.name = "interrupt", session_id = %self.session_id),
-    )]
+    #[tracing::instrument(target = "otel", skip_all, fields(session_id = %self.session_id))]
     async fn interrupt(&self, to: Option<String>) -> Result<(), String> {
         let to = to.as_deref().unwrap_or(&self.session_id);
         if !self.permits(to).await {
@@ -620,11 +608,7 @@ async fn several<S: VoiceContext>(
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "handle_voice_ws",
-        session_id = %session_id,
-        user_id = %admitted.ctx.user_id,
-    ),
+    fields(session_id = %session_id, user_id = %admitted.ctx.user_id)
 )]
 async fn handle_voice_ws<S: VoiceContext>(
     socket: WebSocket,

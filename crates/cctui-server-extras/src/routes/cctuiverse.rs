@@ -60,7 +60,7 @@ fn label(raw: &str) -> Result<String, AppError> {
 
 /// Whoever may write to a session may link it: its owner or an admin, never a
 /// read-only share grantee.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "writable_session", user_id = %ctx.user_id, session_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %id))]
 async fn writable_session(
     state: &impl ExtrasContext,
     ctx: &AuthContext,
@@ -86,7 +86,7 @@ async fn own_room(
         .ok_or_else(|| AppError::not_found("no such room"))
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "own_link", user_id = %ctx.user_id, link_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, link_id = %id))]
 async fn own_link(
     state: &impl ExtrasContext,
     ctx: &AuthContext,
@@ -110,7 +110,7 @@ async fn link_json(state: &impl ExtrasContext, link: &Link) -> Result<Json<Value
 
 /// `GET /api/v1/cctuiverse/config`.
 #[allow(clippy::unused_async)]
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "config"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn config<S: ExtrasContext>(State(state): State<S>) -> Json<Value> {
     Json(json!({ "enabled": cctuiverse::enabled(&state) }))
 }
@@ -121,7 +121,7 @@ pub struct InviteRequest {
 }
 
 /// `POST /api/v1/sessions/{id}/cctuiverse/invites`.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "invite_session", user_id = %ctx.user_id, session_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %id))]
 pub async fn invite_session<S: ExtrasContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -141,7 +141,7 @@ pub async fn invite_session<S: ExtrasContext>(
 }
 
 /// `POST /api/v1/rooms/{id}/cctuiverse/invites`.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "invite_room", user_id = %ctx.user_id, room_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, room_id = %id))]
 pub async fn invite_room<S: ExtrasContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -168,7 +168,7 @@ pub struct JoinRequest {
 }
 
 /// `POST /api/v1/cctuiverse/join`.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "join", user_id = %ctx.user_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn join<S: ExtrasContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -198,7 +198,7 @@ async fn list(
 }
 
 /// `GET /api/v1/sessions/{id}/cctuiverse/links`.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "session_links", session_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %id))]
 pub async fn session_links<S: ExtrasContext>(
     State(state): State<S>,
     Path(id): Path<String>,
@@ -208,7 +208,7 @@ pub async fn session_links<S: ExtrasContext>(
 }
 
 /// `GET /api/v1/rooms/{id}/cctuiverse/links`.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "room_links", user_id = %ctx.user_id, room_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, room_id = %id))]
 pub async fn room_links<S: ExtrasContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -287,7 +287,7 @@ impl SettingsPatch {
 }
 
 /// `PATCH /api/v1/cctuiverse/links/{id}`.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "update", user_id = %ctx.user_id, link_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, link_id = %id))]
 pub async fn update<S: ExtrasContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -320,7 +320,7 @@ pub async fn update<S: ExtrasContext>(
 }
 
 /// `POST /api/v1/cctuiverse/links/{id}/close`.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "close", user_id = %ctx.user_id, link_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, link_id = %id))]
 pub async fn close<S: ExtrasContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -339,7 +339,7 @@ pub struct MessagesQuery {
 }
 
 /// `GET /api/v1/cctuiverse/links/{id}/messages`.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "messages", user_id = %ctx.user_id, link_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, link_id = %id))]
 pub async fn messages<S: ExtrasContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -386,7 +386,11 @@ pub enum Decision {
     Approve,
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "decide", user_id = %ctx.user_id, link_id = %id, message_id = msg))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(user_id = %ctx.user_id, link_id = %id, message_id = msg)
+)]
 async fn decide(
     state: &impl ExtrasContext,
     ctx: &AuthContext,
@@ -440,7 +444,7 @@ async fn decide(
 
 /// Delivers a held inbound message while holding its row, so a concurrent
 /// release or drop waits for the outcome and then finds it handled.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "release_held", link_id = %link.id, message_id = msg))]
+#[tracing::instrument(target = "otel", skip_all, fields(link_id = %link.id, message_id = msg))]
 async fn release_held(
     state: &impl ExtrasContext,
     link: &Link,
@@ -472,7 +476,7 @@ async fn release_held(
 }
 
 /// Locks the message row for the transaction; `true` iff it is still held.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "claim_held", message_id = msg))]
+#[tracing::instrument(target = "otel", skip_all, fields(message_id = msg))]
 async fn claim_held(conn: &mut sqlx::PgConnection, msg: i64) -> Result<bool, sqlx::Error> {
     let status: Option<String> =
         sqlx::query_scalar("SELECT status FROM cctuiverse_messages WHERE id = $1 FOR UPDATE")
@@ -507,7 +511,11 @@ async fn set<'e>(
 }
 
 /// `POST /api/v1/cctuiverse/links/{id}/messages/{msg}/release`.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "release", user_id = %ctx.user_id, link_id = %id, message_id = msg))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(user_id = %ctx.user_id, link_id = %id, message_id = msg)
+)]
 pub async fn release<S: ExtrasContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -517,7 +525,11 @@ pub async fn release<S: ExtrasContext>(
 }
 
 /// `POST /api/v1/cctuiverse/links/{id}/messages/{msg}/drop`.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "drop_message", user_id = %ctx.user_id, link_id = %id, message_id = msg))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(user_id = %ctx.user_id, link_id = %id, message_id = msg)
+)]
 pub async fn drop_message<S: ExtrasContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -527,7 +539,11 @@ pub async fn drop_message<S: ExtrasContext>(
 }
 
 /// `POST /api/v1/cctuiverse/links/{id}/messages/{msg}/approve`.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "approve", user_id = %ctx.user_id, link_id = %id, message_id = msg))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(user_id = %ctx.user_id, link_id = %id, message_id = msg)
+)]
 pub async fn approve<S: ExtrasContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,

@@ -63,7 +63,7 @@ pub use cctui_server_kernel::dispatch_types::{ChildCompletion, Parent};
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(code.function.name = "load_parent", session_id = %session_id, user_id = %caller),
+    fields(session_id = %session_id, user_id = %caller)
 )]
 pub async fn load_parent(
     state: &impl ChildExecutionContext,
@@ -97,11 +97,7 @@ pub async fn load_parent(
 
 /// Who a child is attributed to: the human who spawned its parent, else the
 /// parent's owner. The tree acts for whoever started it.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "child_spawner", session_id = %parent.session_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %parent.session_id))]
 pub async fn child_spawner(pool: &sqlx::PgPool, parent: &Parent) -> Uuid {
     sqlx::query_scalar::<_, Option<Uuid>>("SELECT spawned_by FROM sessions WHERE id = $1")
         .bind(&parent.session_id)
@@ -116,11 +112,7 @@ pub async fn child_spawner(pool: &sqlx::PgPool, parent: &Parent) -> Uuid {
 /// The account identity the parent is bound to, resolved so the child can mint
 /// its own gateway env under the same account for ITS family (a claude parent
 /// spawning an opencode child crosses families).
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "parent_account_name", session_id = %session_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn parent_account_name(
     state: &impl ChildExecutionContext,
     session_id: &str,
@@ -152,7 +144,7 @@ pub struct ParentBinding {
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(code.function.name = "parent_binding", session_id = %parent_session, user_id = %owner),
+    fields(session_id = %parent_session, user_id = %owner)
 )]
 pub async fn parent_binding(
     state: &impl ChildExecutionContext,
@@ -191,11 +183,7 @@ fn db_error(context: &str, err: &dyn std::fmt::Display) -> AppError {
 /// The parent's own when it carries a credential in that family, else a member
 /// of the parent's account pool. A child never borrows any other account:
 /// outside a pool the spawn is refused.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "child_landing", session_id = %parent_session),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %parent_session))]
 pub async fn child_landing(
     state: &impl ChildExecutionContext,
     parent_session: &str,
@@ -279,7 +267,7 @@ pub fn servable_model(
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(code.function.name = "child_model", user_id = %account_user, adapter = adapter),
+    fields(user_id = %account_user, adapter = adapter)
 )]
 async fn child_model(
     state: &impl ChildExecutionContext,
@@ -336,12 +324,7 @@ async fn child_model(
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "child_account_env",
-        session_id = %parent.session_id,
-        adapter = adapter,
-        child_key = child_key,
-    ),
+    fields(session_id = %parent.session_id, adapter = adapter, child_key = child_key)
 )]
 pub async fn child_account_env(
     state: &impl ChildExecutionContext,
@@ -398,11 +381,7 @@ pub async fn child_account_env(
 }
 
 /// The pool the parent's live gateway binding was stamped with, if any.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "parent_pool_id", session_id = %session_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn parent_pool_id(state: &impl ChildExecutionContext, session_id: &str) -> Option<Uuid> {
     let row: Option<(Option<Uuid>,)> = sqlx::query_as(
         "SELECT pool_id FROM session_tokens \
@@ -431,11 +410,7 @@ pub async fn capability_for(
 
 /// A child never self-selects Fast: it inherits the bound account's default,
 /// else the standard tier.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "child_service_tier", child_key = child_key),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(child_key = child_key))]
 async fn child_service_tier(
     state: &impl ChildExecutionContext,
     family: cctui_server_kernel::accounts_types::Family,
@@ -452,11 +427,7 @@ async fn child_service_tier(
     ))
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "record_child_cwd", child_key = child_key),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(child_key = child_key))]
 async fn record_child_cwd(pool: &sqlx::PgPool, child_key: &str, cwd: Option<&str>) {
     let Some(cwd) = cwd else { return };
     if let Err(e) = cctui_server_kernel::store::tokens::record_spawn_cwd(pool, child_key, cwd).await
@@ -499,12 +470,7 @@ fn child_spec(
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "spawn_child",
-        session_id = %session_id,
-        user_id = %caller,
-        adapter = %req.adapter,
-    ),
+    fields(session_id = %session_id, user_id = %caller, adapter = %req.adapter)
 )]
 pub async fn spawn_child(
     state: &impl ChildExecutionContext,
@@ -647,11 +613,7 @@ async fn undelivered(pool: &sqlx::PgPool, child_key: &str, err: AppError) -> App
 
 /// What a repeated call is told: the child it already started, why that one
 /// did not start, or to ask again. `None` when nothing was launched yet.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "started_before", child = %child),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(child = %child))]
 async fn started_before(
     state: &impl ChildExecutionContext,
     cap: Option<&SpawnCapability>,
@@ -749,7 +711,7 @@ async fn refuse_detached_here(pool: &sqlx::PgPool, machine: Uuid) -> Result<(), 
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(code.function.name = "message_child", session_id = %session_id, user_id = %caller),
+    fields(session_id = %session_id, user_id = %caller)
 )]
 pub async fn message_child(
     state: &impl ChildExecutionContext,
@@ -788,12 +750,7 @@ pub async fn message_child(
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "resolve_child_adapter",
-        user_id = %caller,
-        session_id = %parent.session_id,
-        child = child,
-    ),
+    fields(user_id = %caller, session_id = %parent.session_id, child = child)
 )]
 pub async fn resolve_child_adapter(
     pool: &sqlx::PgPool,
@@ -872,11 +829,7 @@ async fn live_follow_up(pool: &sqlx::PgPool, id: &str) -> Result<Option<String>,
 }
 
 /// Deliver a bounded, neutralized completion only to an owned live parent.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "deliver_completion", user_id = %caller, child_id = child_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %caller, child_id = child_id))]
 pub async fn deliver_completion(
     state: &impl ChildExecutionContext,
     caller: Uuid,
@@ -966,12 +919,7 @@ pub trait ChildArchiveContext: ChildExecutionContext {
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "archive_descendant",
-        user_id = %caller,
-        session_id = %session_id,
-        target_session = target,
-    ),
+    fields(user_id = %caller, session_id = %session_id, target_session = target)
 )]
 pub async fn archive_descendant(
     state: &impl ChildArchiveContext,
@@ -1036,12 +984,7 @@ async fn started_detached(
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "ensure_descendant",
-        user_id = %caller,
-        parent = parent,
-        target_session = target,
-    ),
+    fields(user_id = %caller, parent = parent, target_session = target)
 )]
 pub async fn ensure_descendant(
     pool: &sqlx::PgPool,

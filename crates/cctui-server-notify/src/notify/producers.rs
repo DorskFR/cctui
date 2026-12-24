@@ -60,11 +60,7 @@ pub struct AddedAction<'a> {
     pub blocking: bool,
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "user_action_added", session_id = %added.session_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %added.session_id))]
 pub async fn user_action_added(
     pool: &PgPool,
     routing: Routing,
@@ -84,11 +80,7 @@ pub async fn user_action_added(
     store::emit(pool, routing, n).await.map(Some)
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "user_action_ticked", action_id = %action_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(action_id = %action_id))]
 pub async fn user_action_ticked(
     conn: &mut PgConnection,
     action_id: Uuid,
@@ -157,11 +149,7 @@ async fn supersede_approval(
     Ok(store::close_in(conn, id, Edge::Resolve { reason: SUPERSEDED }).await?.map(|(n, _)| n))
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "outcome_declared", session_id = %outcome.session_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %outcome.session_id))]
 pub async fn outcome_declared(
     pool: &PgPool,
     routing: Routing,
@@ -192,11 +180,7 @@ pub fn failed_dispatch(n: &NotificationRecord) -> Option<&str> {
 }
 
 /// Close `user_id`'s open notices about these failed dispatches.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "dispatch_dismissed", user_id = %user_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn dispatch_dismissed(
     pool: &PgPool,
     user_id: Uuid,

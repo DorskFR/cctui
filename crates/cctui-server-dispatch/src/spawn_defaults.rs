@@ -39,7 +39,7 @@ pub fn resolve_spawn_defaults(settings: SpawnDefaults, env: SpawnDefaults) -> Sp
     }
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "read"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn read(pool: &sqlx::PgPool, env: SpawnDefaults) -> SpawnDefaultsInfo {
     let settings = cctui_server_kernel::store::settings::instance_setting(pool, "spawn_defaults")
         .await
@@ -49,7 +49,7 @@ pub async fn read(pool: &sqlx::PgPool, env: SpawnDefaults) -> SpawnDefaultsInfo 
         .unwrap_or_default();
     resolve_spawn_defaults(settings, env)
 }
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "capability"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn capability(
     pool: &sqlx::PgPool,
     env: SpawnDefaults,

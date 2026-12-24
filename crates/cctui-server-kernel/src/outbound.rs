@@ -300,7 +300,7 @@ fn precheck(raw: &str, allow: &[AllowedHost]) -> Result<Option<reqwest::Url>, Ou
 
 /// Fail-closed: requires `https` (unless allowlisted) and refuses a host that
 /// is cluster-local, resolves to an internal address, or does not resolve.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "validate_outbound_url"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn validate_outbound_url(
     raw: &str,
     allow: &[AllowedHost],
@@ -354,7 +354,7 @@ impl reqwest::dns::Resolve for GuardedResolver {
 
 /// The addresses of `host` a guarded connection may reach: internal ones are
 /// dropped unless the host is allowlisted.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "permitted_addrs", host = %host))]
+#[tracing::instrument(target = "otel", skip_all, fields(host = %host))]
 pub async fn permitted_addrs(
     host: &str,
     port: u16,

@@ -26,7 +26,7 @@ fn row_to_preview(row: &sqlx::postgres::PgRow) -> Preview {
     }
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "lookup", preview_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(preview_id = %id))]
 pub async fn lookup(pool: &PgPool, id: &str) -> Option<Preview> {
     sqlx::query(
         "SELECT id, session_id, user_id, machine_id, port, created_at FROM previews WHERE id = $1",
@@ -41,7 +41,7 @@ pub async fn lookup(pool: &PgPool, id: &str) -> Option<Preview> {
     .map(row_to_preview)
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "list_session", session_id = %session_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn list_session(pool: &PgPool, session_id: &str) -> Vec<Preview> {
     sqlx::query(
         "SELECT id, session_id, user_id, machine_id, port, created_at FROM previews \
@@ -57,7 +57,7 @@ pub async fn list_session(pool: &PgPool, session_id: &str) -> Vec<Preview> {
     .collect()
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "count_session", session_id = %session_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn count_session(pool: &PgPool, session_id: &str) -> usize {
     sqlx::query_scalar::<_, i64>("SELECT count(*) FROM previews WHERE session_id = $1")
         .bind(session_id)
@@ -66,7 +66,7 @@ pub async fn count_session(pool: &PgPool, session_id: &str) -> usize {
         .map_or(0, |n| usize::try_from(n).unwrap_or(0))
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "by_port", session_id = %session_id, port = port))]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id, port = port))]
 pub async fn by_port(pool: &PgPool, session_id: &str, port: u16) -> Option<Preview> {
     sqlx::query(
         "SELECT id, session_id, user_id, machine_id, port, created_at FROM previews \
@@ -88,7 +88,11 @@ pub async fn by_port(pool: &PgPool, session_id: &str, port: u16) -> Option<Previ
 /// row only when it is the very same preview (machine, session, user, port),
 /// clearing the detach marker. Anything else is refused so a daemon cannot
 /// claim another session's preview id.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "rebind", preview_id = %requested_id, session_id = %session_id, machine_id = %machine_id))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(preview_id = %requested_id, session_id = %session_id, machine_id = %machine_id)
+)]
 pub async fn rebind(
     pool: &PgPool,
     requested_id: &str,
@@ -116,7 +120,11 @@ pub async fn rebind(
     .map(row_to_preview)
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "insert", preview_id = %preview.id, session_id = %preview.session_id))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(preview_id = %preview.id, session_id = %preview.session_id)
+)]
 pub async fn insert(pool: &PgPool, preview: &Preview) -> Result<Preview, sqlx::Error> {
     sqlx::query(
         "INSERT INTO previews (id, session_id, user_id, machine_id, port) \
@@ -140,7 +148,7 @@ pub async fn check_limit(pool: &PgPool, session_id: &str) -> Result<(), ()> {
     if count_session(pool, session_id).await >= MAX_PER_SESSION { Err(()) } else { Ok(()) }
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "delete", preview_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(preview_id = %id))]
 pub async fn delete(pool: &PgPool, id: &str) {
     let _ = sqlx::query("DELETE FROM previews WHERE id = $1")
         .bind(id)
@@ -149,7 +157,7 @@ pub async fn delete(pool: &PgPool, id: &str) {
         .map_err(|e| tracing::warn!(%e, %id, "preview delete failed"));
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "delete_session", session_id = %session_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn delete_session(pool: &PgPool, session_id: &str) {
     let _ = sqlx::query("DELETE FROM previews WHERE session_id = $1")
         .bind(session_id)
@@ -159,7 +167,7 @@ pub async fn delete_session(pool: &PgPool, session_id: &str) {
 }
 
 /// Mark a disconnected daemon's previews, starting the grace period.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "detach_machine", machine_id = %machine_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
 pub async fn detach_machine(pool: &PgPool, machine_id: Uuid) {
     let _ = sqlx::query(
         "UPDATE previews SET detached_at = now() WHERE machine_id = $1 AND detached_at IS NULL",
@@ -170,7 +178,7 @@ pub async fn detach_machine(pool: &PgPool, machine_id: Uuid) {
     .map_err(|e| tracing::warn!(%e, %machine_id, "preview detach failed"));
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "detach_session", session_id = %session_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn detach_session(pool: &PgPool, session_id: &str) {
     let _ = sqlx::query(
         "UPDATE previews SET detached_at = now() WHERE session_id = $1 AND detached_at IS NULL",
@@ -188,7 +196,7 @@ pub async fn detach_session(pool: &PgPool, session_id: &str) {
 /// where their absence says nothing about a daemon being gone. With it true, a
 /// preview left behind by a pod that died without closing its WS — so its
 /// `detached_at` was never set — is reaped once no live presence row backs it.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "sweep"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn sweep(pool: &PgPool, presence_tracked: bool) -> u64 {
     let grace = f64::from(u32::try_from(DETACH_GRACE_SECS).unwrap_or(120));
     let dropped = sqlx::query(
@@ -217,7 +225,7 @@ pub async fn sweep(pool: &PgPool, presence_tracked: bool) -> u64 {
 }
 
 /// Burn a ticket nonce cluster-wide. `false` means it was already used.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "burn_nonce"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn burn_nonce(pool: &PgPool, nonce: &str, expires_at: DateTime<Utc>) -> bool {
     sqlx::query(
         "INSERT INTO preview_tickets_used (nonce, expires_at) VALUES ($1, $2) \

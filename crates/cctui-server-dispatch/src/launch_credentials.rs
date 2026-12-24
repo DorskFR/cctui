@@ -23,11 +23,7 @@ pub trait LaunchCredentialsContext: Sync {
 /// while nothing yet contradicts the caller: a token already minted for another
 /// user means this id belongs to that user's session, and a machine key that
 /// knows the id is not thereby entitled to its credential.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "gateway_env_allowed", session_id = %session_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn gateway_env_allowed(
     pool: &sqlx::PgPool,
     user_id: Uuid,
@@ -64,11 +60,7 @@ pub async fn gateway_env_allowed(
 /// session nobody granted anything (an adopted native session, an undeclared
 /// dispatch, one whose row a past teardown deleted) gets the machine default.
 /// Only a lookup failure yields `None`, so the spawn check stays fail-closed.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "spawn_capability_for", session_id = %session_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn spawn_capability_for(
     state: &impl LaunchCredentialsContext,
     session_id: &str,
@@ -94,11 +86,7 @@ pub async fn spawn_capability_for(
 ///
 /// Persisted only if still absent: a grant another replica recorded in the
 /// meantime wins over this default. A persist failure still serves the default.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "grant_default", session_id = %session_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn grant_default(
     state: &impl LaunchCredentialsContext,
     session_id: &str,
@@ -146,7 +134,7 @@ async fn insert_if_absent(
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(code.function.name = "token_valid", user_id = %user_id, session_id = %session_id),
+    fields(user_id = %user_id, session_id = %session_id)
 )]
 pub async fn token_valid(
     pool: &sqlx::PgPool,

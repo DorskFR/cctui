@@ -37,7 +37,7 @@ pub fn spawn_adapter(requested: Option<&str>) -> Result<String, String> {
 
 /// The requested adapter, refused when the machine reports its binary
 /// missing or a dropped privacy grant.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "spawn_adapter_on"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn spawn_adapter_on(
     state: &impl DispatchCore,
     machine_uuid: Uuid,
@@ -51,11 +51,7 @@ pub async fn spawn_adapter_on(
         .map_or(Ok(adapter_id), |error| Err((StatusCode::CONFLICT, Json(ApiError { error }))))
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "default_capability_for", machine_id = %machine_uuid),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_uuid))]
 pub async fn default_capability_for(
     state: &impl LaunchCredentialsContext,
     machine_uuid: Uuid,
@@ -84,11 +80,7 @@ pub fn spawnable_adapters(ids: Vec<String>) -> Vec<String> {
 
 /// Keyed by the id the worker will register as, and stored before dispatch so
 /// the capability resolves the moment the worker asks.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "persist_spawn_capability")
-)]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn persist_spawn_capability(
     state: &impl LaunchCredentialsContext,
     machine_uuid: Uuid,
@@ -118,11 +110,7 @@ pub async fn persist_spawn_capability(
     state.launch_state().spawn_capabilities().insert(token_session_id.to_owned(), cap);
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "machine_and_owner", machine_id = %machine_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
 pub async fn machine_and_owner(
     state: &impl DispatchCore,
     machine_id: &str,
@@ -147,11 +135,7 @@ fn not_your_machine() -> (StatusCode, Json<ApiError>) {
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "resolve_owned_machine",
-        user_id = %ctx.user_id,
-        machine_id = %machine_id,
-    ),
+    fields(user_id = %ctx.user_id, machine_id = %machine_id)
 )]
 pub async fn resolve_owned_machine(
     state: &impl DispatchCore,
@@ -171,11 +155,7 @@ const SPAWN_SHARE_ACTION: &str = "spawn";
 /// [`resolve_owned_machine`], also admitting a user holding a live `spawn`
 /// share on the machine. A plain `use` share does not admit. The session stays
 /// the machine owner's either way.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "resolve_spawn_machine")
-)]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn resolve_spawn_machine(
     state: &impl DispatchCore,
     ctx: &AuthContext,
@@ -190,12 +170,7 @@ pub async fn resolve_spawn_machine(
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "may_spawn_on",
-        user_id = %ctx.user_id,
-        machine_id = %machine_uuid,
-        owner = %owner,
-    ),
+    fields(user_id = %ctx.user_id, machine_id = %machine_uuid, owner = %owner)
 )]
 pub async fn may_spawn_on(
     state: &impl DispatchCore,
@@ -223,11 +198,7 @@ pub async fn may_spawn_on(
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "authorize_launch",
-        user_id = %ctx.user_id,
-        machine_id = %machine_uuid,
-    ),
+    fields(user_id = %ctx.user_id, machine_id = %machine_uuid)
 )]
 pub async fn authorize_launch(
     state: &impl DispatchCore,
@@ -242,7 +213,7 @@ pub async fn authorize_launch(
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(code.function.name = "launch_gate", user_id = %ctx.user_id, machine_id = %machine_uuid),
+    fields(user_id = %ctx.user_id, machine_id = %machine_uuid)
 )]
 async fn launch_gate(
     state: &impl DispatchCore,
@@ -257,7 +228,7 @@ async fn launch_gate(
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(code.function.name = "fill_spawner", session_id = %session_id, user_id = %user_id),
+    fields(session_id = %session_id, user_id = %user_id)
 )]
 pub async fn fill_spawner(pool: &sqlx::PgPool, session_id: &str, user_id: Uuid) {
     let res = cctui_telemetry::db::traced(
@@ -274,11 +245,7 @@ pub async fn fill_spawner(pool: &sqlx::PgPool, session_id: &str, user_id: Uuid) 
 /// Remember who asked for the spawn under `spawn_key`, and the name they
 /// gave it. Best-effort: a lost intent leaves `spawned_by` unset and the name
 /// unpinned.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "remember_spawner", user_id = %user_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn remember_spawner(
     pool: &sqlx::PgPool,
     spawn_key: &str,
@@ -300,11 +267,7 @@ pub async fn remember_spawner(
 }
 
 /// Drop spawner intents nobody claimed within a day.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "purge_spawner_intents"),
-)]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn purge_spawner_intents(pool: &sqlx::PgPool) {
     let res = cctui_telemetry::db::traced(
         "DELETE FROM session_spawner_intents WHERE created_at < now() - interval '1 day'",
@@ -322,11 +285,7 @@ pub async fn purge_spawner_intents(pool: &sqlx::PgPool) {
 /// A name given at
 /// spawn becomes the session name, pinned against agent titles. The intent is
 /// only consumed once the row exists, or an early claim would lose the name.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "claim_spawner", session_id = %session_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn claim_spawner(pool: &sqlx::PgPool, session_id: &str, spawn_key: Option<&str>) {
     let key = spawn_key.unwrap_or(session_id);
     let res = cctui_telemetry::db::traced(
@@ -355,11 +314,7 @@ pub async fn claim_spawner(pool: &sqlx::PgPool, session_id: &str, spawn_key: Opt
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "require_machine_read",
-        user_id = %ctx.user_id,
-        machine_id = %machine,
-    ),
+    fields(user_id = %ctx.user_id, machine_id = %machine)
 )]
 pub async fn require_machine_read(
     pool: &sqlx::PgPool,

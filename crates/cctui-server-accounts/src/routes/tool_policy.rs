@@ -30,7 +30,7 @@ fn account_hooks(rules: Vec<HookRule>) -> Result<Vec<HookRule>, String> {
     Ok(rules)
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "owned", user_id = %ctx.user_id, account_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, account_id = %id))]
 async fn owned(state: &impl KernelContext, ctx: &AuthContext, id: Uuid) -> Result<(), AppError> {
     let found: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM accounts WHERE id = $1 AND ($2::uuid IS NULL OR user_id = $2)",
@@ -49,7 +49,7 @@ fn from_row((terms, patterns, owners, roots, hooks): PolicyRow) -> AccountToolPo
     }
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "get_tool_policy", user_id = %ctx.user_id, account_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, account_id = %id))]
 pub async fn get_tool_policy<S: KernelContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -66,7 +66,7 @@ pub async fn get_tool_policy<S: KernelContext>(
     Ok(Json(row.map_or_else(AccountToolPolicy::default, from_row)))
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "put_tool_policy", user_id = %ctx.user_id, account_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, account_id = %id))]
 pub async fn put_tool_policy<S: KernelContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,

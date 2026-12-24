@@ -6,11 +6,7 @@ use cctui_server_kernel::events;
 ///
 /// Preserve machine rows for historical foreign keys and revoke canonical
 /// machine credentials atomically, then invalidate cached authentication.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "reap_ephemeral_machines", ttl_secs = ttl_secs),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(ttl_secs = ttl_secs))]
 pub async fn reap_ephemeral_machines(state: &impl DispatchCore, ttl_secs: u64) {
     if ttl_secs == 0 {
         return;
@@ -50,11 +46,7 @@ pub async fn reap_ephemeral_machines(state: &impl DispatchCore, ttl_secs: u64) {
 
 /// Ephemeral dispatch keys are per-session credentials handed to worker pods:
 /// revoke one once its session is archived, and delete keys past `expires_at`.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "reap_ephemeral_keys"),
-)]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn reap_ephemeral_keys(state: &impl DispatchCore) {
     match sqlx::query(
         "UPDATE auth_keys SET revoked_at = now() \

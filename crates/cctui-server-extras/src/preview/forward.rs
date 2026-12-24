@@ -74,7 +74,7 @@ fn bad_gateway(text: &str) -> Response {
 
 /// Reverse-proxy a plain HTTP preview request to the pod holding the link,
 /// streaming the request and response bodies rather than buffering them.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "http", preview_id = %preview_id, user_id = %user))]
+#[tracing::instrument(target = "otel", skip_all, fields(preview_id = %preview_id, user_id = %user))]
 pub async fn http(
     state: &impl ExtrasContext,
     peer_ip: &str,
@@ -119,7 +119,7 @@ pub async fn http(
 /// Bridge a browser WebSocket to the pod holding the link: accept the browser's
 /// upgrade only once the peer's own upgrade succeeded, then copy messages both
 /// ways until either side closes.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "websocket", preview_id = %preview_id, user_id = %user))]
+#[tracing::instrument(target = "otel", skip_all, fields(preview_id = %preview_id, user_id = %user))]
 pub async fn websocket(
     state: &impl ExtrasContext,
     peer_ip: &str,
@@ -172,7 +172,7 @@ pub async fn websocket(
 type PeerWs =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "pump"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn pump(browser: WebSocket, peer: PeerWs) {
     use tokio_tungstenite::tungstenite::Message as Peer;
 

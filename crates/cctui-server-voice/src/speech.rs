@@ -472,11 +472,7 @@ impl SpeechClient {
     }
 
     /// A live transcription session with the model `language` routes to.
-    #[tracing::instrument(
-        target = "otel",
-        skip_all,
-        fields(code.function.name = "stream_transcription"),
-    )]
+    #[tracing::instrument(target = "otel", skip_all)]
     pub async fn stream_transcription(
         &self,
         language: Option<&str>,
@@ -578,7 +574,7 @@ impl SpeechClient {
         fallback.to_owned()
     }
 
-    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "synthesize"))]
+    #[tracing::instrument(target = "otel", skip_all)]
     pub async fn synthesize(
         &self,
         text: &str,
@@ -589,11 +585,7 @@ impl SpeechClient {
         Ok(Self::send(req).await?.bytes().await?)
     }
 
-    #[tracing::instrument(
-        target = "otel",
-        skip_all,
-        fields(code.function.name = "synthesize_stream"),
-    )]
+    #[tracing::instrument(target = "otel", skip_all)]
     pub async fn synthesize_stream(
         &self,
         text: &str,
@@ -607,7 +599,7 @@ impl SpeechClient {
     /// All of `text` as one audio stream and its format, synthesized part by
     /// part. Several parts switch to mp3 unless the instance format already
     /// concatenates: browsers stop at the end of the first chained Ogg stream.
-    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "synthesize_all"))]
+    #[tracing::instrument(target = "otel", skip_all)]
     pub async fn synthesize_all(
         self,
         text: &str,
@@ -635,7 +627,7 @@ impl SpeechClient {
         Ok((format, head.chain(tail).boxed()))
     }
 
-    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "voices"))]
+    #[tracing::instrument(target = "otel", skip_all)]
     pub async fn voices(&self, model: &str) -> Result<Vec<String>, SpeechError> {
         let req = self
             .request(reqwest::Method::GET, "audio/voices")
@@ -655,7 +647,7 @@ impl SpeechClient {
     }
 
     /// The models the service serves; doubles as the health check.
-    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "models"))]
+    #[tracing::instrument(target = "otel", skip_all)]
     pub async fn models(&self) -> Result<Vec<ModelEntry>, SpeechError> {
         let req = self.request(reqwest::Method::GET, "models").timeout(META_TIMEOUT);
         let body: ModelsBody = Self::send(req)
@@ -677,7 +669,7 @@ impl SpeechClient {
 
     /// A spoken summary of `text` from the summary model, its length scaled
     /// by [`summary_words`].
-    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "summarize"))]
+    #[tracing::instrument(target = "otel", skip_all)]
     pub async fn summarize(&self, text: &str) -> Result<String, SpeechError> {
         if !self.can_summarize() {
             return Err(SpeechError::NotConfigured);

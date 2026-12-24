@@ -133,11 +133,7 @@ fn email_config(config: &Value) -> Result<Value, String> {
     Ok(json!({ "address": address }))
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "validate", channel = %channel_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(channel = %channel_id))]
 pub async fn validate(
     state: &impl KernelContext,
     channel_id: &str,
@@ -174,11 +170,7 @@ async fn owns_env(state: &impl KernelContext, user_id: Uuid) -> ApiResult<bool> 
 }
 
 /// Seeds the server's ntfy endpoint for its owner; `false` for everyone else.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "seed_env", user_id = %user_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 async fn seed_env(state: &impl KernelContext, user_id: Uuid) -> ApiResult<bool> {
     let routing = Routing::from_config(state.config());
     let mut conn = state.pool().acquire().await?;
@@ -191,11 +183,7 @@ async fn seed_env(state: &impl KernelContext, user_id: Uuid) -> ApiResult<bool> 
     Ok(true)
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "list", user_id = %ctx.user_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn list<S: KernelContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -219,11 +207,7 @@ const DROP_SAME_PUSH_SQL: &str = "\
     DELETE FROM notification_endpoints \
     WHERE user_id = $1 AND channel = 'web_push' AND config ->> 'endpoint' = $2";
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "create", user_id = %ctx.user_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn create<S: KernelContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -272,11 +256,7 @@ async fn owned(state: &impl KernelContext, user_id: Uuid, id: Uuid) -> ApiResult
     Ok(row)
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "delete", user_id = %ctx.user_id, endpoint_id = %id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, endpoint_id = %id))]
 pub async fn delete<S: KernelContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -297,11 +277,7 @@ pub async fn delete<S: KernelContext>(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "send_test", user_id = %ctx.user_id, endpoint_id = %id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, endpoint_id = %id))]
 pub async fn send_test<S: KernelContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,

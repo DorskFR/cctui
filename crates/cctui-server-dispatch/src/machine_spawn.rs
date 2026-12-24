@@ -51,11 +51,10 @@ fn bad_request(error: impl Into<String>) -> (StatusCode, Json<ApiError>) {
     target = "otel",
     skip_all,
     fields(
-        code.function.name = "resolve_spawn_account",
         user_id = %target.uid,
         adapter = %target.adapter_id,
         session_id = %target.token_session_id,
-    ),
+    )
 )]
 pub async fn resolve_spawn_account(
     state: &impl MachineAccountContext,
@@ -142,12 +141,7 @@ pub async fn resolve_spawn_account(
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "mint_account_env",
-        user_id = %target.uid,
-        account = account_name,
-        pool_id = ?bound_pool,
-    ),
+    fields(user_id = %target.uid, account = account_name, pool_id = ?bound_pool)
 )]
 async fn mint_account_env(
     state: &impl MachineAccountContext,
@@ -232,11 +226,7 @@ async fn mint_account_env(
 /// An
 /// unbound desktop worker would run on the machine owner's ambient login, so
 /// the server never guesses between accounts.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "default_account_name", user_id = %user_id, adapter = adapter_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id, adapter = adapter_id))]
 pub async fn default_account_name(
     state: &impl MachineAccountContext,
     user_id: Uuid,
@@ -283,11 +273,7 @@ pub type AutoAccountRow = (
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "auto_account_candidates",
-        user_id = %user_id,
-        owned_only = owned_only,
-    ),
+    fields(user_id = %user_id, owned_only = owned_only)
 )]
 pub async fn auto_account_candidates(
     exec: impl sqlx::PgExecutor<'_>,
@@ -326,11 +312,7 @@ pub async fn auto_account_candidates(
 /// cold one costs a single tokenless call per account, made concurrently. An
 /// account whose usage cannot be read is ranked but never treated as
 /// exhausted — see the fail-open note on `pick_account`.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "auto_account_name", user_id = %user_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn auto_account_name(
     state: &impl MachineAccountContext,
     user_id: Uuid,
@@ -345,11 +327,7 @@ pub async fn auto_account_name(
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "auto_account_name_scoped",
-        user_id = %user_id,
-        owned_only = owned_only,
-    ),
+    fields(user_id = %user_id, owned_only = owned_only)
 )]
 pub async fn auto_account_name_scoped(
     state: &impl MachineAccountContext,

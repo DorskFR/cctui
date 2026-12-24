@@ -5,11 +5,7 @@ use uuid::Uuid;
 
 pub use cctui_server_kernel::dispatch_types::Launch;
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "prepare", command_id = %command, user_id = %actor),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(command_id = %command, user_id = %actor))]
 pub async fn prepare(
     pool: &PgPool,
     command: Uuid,
@@ -22,22 +18,14 @@ pub async fn prepare(
     Ok(())
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "delivered", command_id = %command),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(command_id = %command))]
 pub async fn delivered(pool: &PgPool, command: Uuid) -> Result<(), sqlx::Error> {
     cctui_telemetry::db::traced("UPDATE machine_launches SET state='delivered',updated_at=now() WHERE command_id=$1 AND state='prepared'", |sql| sqlx::query(sql)
         .bind(command).execute(pool)).await?;
     Ok(())
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "delivery_failed", command_id = %command),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(command_id = %command))]
 pub async fn delivery_failed(
     pool: &PgPool,
     command: Uuid,
@@ -53,12 +41,7 @@ pub async fn delivery_failed(
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "verdict",
-        command_id = %command,
-        machine_id = %machine,
-        user_id = %owner,
-    ),
+    fields(command_id = %command, machine_id = %machine, user_id = %owner)
 )]
 pub async fn verdict(
     pool: &PgPool,
@@ -77,12 +60,7 @@ pub async fn verdict(
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "registered",
-        session_id = %session,
-        machine_id = %machine,
-        user_id = %owner,
-    ),
+    fields(session_id = %session, machine_id = %machine, user_id = %owner)
 )]
 pub async fn registered(
     pool: &PgPool,
@@ -96,11 +74,7 @@ pub async fn registered(
     Ok(())
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "find", user_id = ?actor),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = ?actor))]
 pub async fn find(
     pool: &PgPool,
     identity: &str,
@@ -117,11 +91,7 @@ pub const NEVER_ANSWERED: &str = "daemon never answered";
 ///
 /// The flip is atomic, so with several replicas sweeping each launch is
 /// returned to exactly one of them.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "expire_delivered", after_secs),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(after_secs))]
 pub async fn expire_delivered(
     pool: &PgPool,
     after_secs: i64,

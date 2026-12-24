@@ -471,11 +471,7 @@ fn launch_owner_scope(
 ///
 /// Best-effort: a lookup failure launches the session without context rather
 /// than refusing it. Context is a convenience, never a precondition.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "resolve_spawn_context")
-)]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn resolve_spawn_context<S: SessionsContext>(
     state: &S,
     req: &SpawnRequest,
@@ -523,7 +519,7 @@ async fn profile_context_names<S: SessionsContext>(
         .collect()
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "stage_uploads"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn stage_uploads<S: SessionsContext>(
     state: &S,
     token_session_id: &str,
@@ -566,11 +562,7 @@ async fn stage_uploads<S: SessionsContext>(
     Ok((bootstrap, recorded.iter().map(|a| a.id).collect()))
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "spawn_service_tier")
-)]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn spawn_service_tier<S: SessionsContext>(
     state: &S,
     adapter_id: &str,
