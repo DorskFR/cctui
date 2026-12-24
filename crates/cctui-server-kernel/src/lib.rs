@@ -33,6 +33,7 @@ pub mod peer_session;
 pub mod preview_host;
 pub mod registry;
 pub mod resource_owners;
+pub mod routing;
 pub mod schema;
 pub mod search_text;
 pub mod search_types;

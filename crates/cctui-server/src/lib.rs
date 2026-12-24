@@ -65,12 +65,13 @@ use std::sync::Arc;
 use authz::Routes;
 use axum::extract::DefaultBodyLimit;
 use axum::http::Method;
-use axum::routing::{MethodRouter, any, get, post, put};
+use axum::routing::MethodRouter;
 use axum::{Extension, Router, middleware};
 use background::{spawn_periodic, spawn_supervised};
 use cctui_proto::features::{Feature, FeatureSet};
 use cctui_server_kernel::config::Config;
 use cctui_server_kernel::live_sessions_predicate;
+use cctui_server_kernel::routing::{any, erase, get, post, put};
 use cctui_server_sessions::store::sessions::SessionRowStatus;
 use state::AppState;
 
@@ -647,7 +648,7 @@ fn outer_routes(features: FeatureSet) -> OuterRoutes {
             .route(
                 cctui_server_kernel::auth::CF_ACCESS_LOGIN_PATH,
                 get(cctui_server_accounts::routes::cf_access::config)
-                    .post(cctui_server_accounts::routes::cf_access::login::<AppState>),
+                    .post(erase(cctui_server_accounts::routes::cf_access::login::<AppState>)),
             )
             // Passkey login. Unauthenticated for the same reason `login` is: the
             // assertion IS the credential. `config` is the pre-auth probe the login

@@ -3,9 +3,9 @@
 use super::GET;
 use crate::authz::Routes;
 use axum::http::Method;
-use axum::routing::{delete, get};
 use cctui_server_kernel::authz::Authn;
 use cctui_server_kernel::authz::Authz::Human;
+use cctui_server_kernel::routing::{delete, erase, get};
 
 pub(super) fn register(r: Routes) -> Routes {
     r
@@ -16,9 +16,9 @@ pub(super) fn register(r: Routes) -> Routes {
             "/accounts/{id}/shares",
             "List or grant shares of an account to other users.",
             get(cctui_server_accounts::routes::accounts::list_shares::<crate::state::AppState>)
-                .post(
+                .post(erase(
                     cctui_server_accounts::routes::accounts::grant_share::<crate::state::AppState>,
-                ),
+                )),
             Authn::Bearer,
             Human,
         )
@@ -37,8 +37,9 @@ pub(super) fn register(r: Routes) -> Routes {
             &[GET, Method::POST],
             "/{resource_type}/{id}/shares",
             "List or grant shares of a resource to other users.",
-            get(cctui_server_sessions::routes::shares::list_shares::<crate::state::AppState>)
-                .post(cctui_server_sessions::routes::shares::grant_share::<crate::state::AppState>),
+            get(cctui_server_sessions::routes::shares::list_shares::<crate::state::AppState>).post(
+                erase(cctui_server_sessions::routes::shares::grant_share::<crate::state::AppState>),
+            ),
             Authn::Bearer,
             Human,
         )

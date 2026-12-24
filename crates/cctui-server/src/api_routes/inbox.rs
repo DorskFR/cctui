@@ -1,5 +1,5 @@
 use axum::http::Method;
-use axum::routing::{get, post};
+use cctui_server_kernel::routing::{erase, get, post};
 
 use crate::authz::Routes;
 use cctui_server_kernel::auth;
@@ -28,7 +28,7 @@ pub(super) fn register(r: Routes) -> Routes {
         "/inbox/events/{id}",
         "Read one inbox event, or cancel it while pending or dead.",
         get(cctui_server_sessions::routes::inbox::get_one::<crate::state::AppState>)
-            .delete(cctui_server_sessions::routes::inbox::cancel::<crate::state::AppState>),
+            .delete(erase(cctui_server_sessions::routes::inbox::cancel::<crate::state::AppState>)),
         Authn::Bearer,
         Authenticated,
     )

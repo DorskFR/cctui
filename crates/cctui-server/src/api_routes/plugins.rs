@@ -4,10 +4,10 @@ use super::GET;
 use crate::authz::Routes;
 use axum::extract::DefaultBodyLimit;
 use axum::http::Method;
-use axum::routing::{get, patch, post};
 use cctui_server_kernel::auth;
 use cctui_server_kernel::authz::Authn;
 use cctui_server_kernel::authz::Authz::{Authenticated, Scope as ScopeAz};
+use cctui_server_kernel::routing::{erase, get, patch, post};
 
 const INSTALL_BODY_LIMIT: usize =
     cctui_server_extras::plugin_archive::MAX_ARCHIVE_BYTES + 1024 * 1024;
@@ -29,10 +29,10 @@ pub(super) fn register(r: Routes) -> Routes {
         // fallback, and `route_layer` — which attaches the authz policy — panics
         // unless a named method slot is filled.
         get(cctui_server_extras::plugin_proxy::backend::<crate::state::AppState>)
-            .post(cctui_server_extras::plugin_proxy::backend::<crate::state::AppState>)
-            .put(cctui_server_extras::plugin_proxy::backend::<crate::state::AppState>)
-            .patch(cctui_server_extras::plugin_proxy::backend::<crate::state::AppState>)
-            .delete(cctui_server_extras::plugin_proxy::backend::<crate::state::AppState>)
+            .post(erase(cctui_server_extras::plugin_proxy::backend::<crate::state::AppState>))
+            .put(erase(cctui_server_extras::plugin_proxy::backend::<crate::state::AppState>))
+            .patch(erase(cctui_server_extras::plugin_proxy::backend::<crate::state::AppState>))
+            .delete(erase(cctui_server_extras::plugin_proxy::backend::<crate::state::AppState>))
             .layer(DefaultBodyLimit::disable()),
         Authn::Bearer,
         Authenticated,
@@ -50,7 +50,7 @@ pub(super) fn register(r: Routes) -> Routes {
         "/admin/plugins",
         "List every plugin with its source and instance toggle, or install one from a published catalog id (JSON `{catalog}`), an https URL (JSON `{url}`) or a multipart `file` upload (admin).",
         get(cctui_server_extras::routes::plugins_admin::list::<crate::state::AppState>)
-            .post(cctui_server_extras::routes::plugins_admin::install::<crate::state::AppState>)
+            .post(erase(cctui_server_extras::routes::plugins_admin::install::<crate::state::AppState>))
             .layer(DefaultBodyLimit::max(INSTALL_BODY_LIMIT)),
         Authn::Bearer,
         ScopeAz(auth::Scope::Admin),
@@ -67,7 +67,7 @@ pub(super) fn register(r: Routes) -> Routes {
         &[Method::PATCH, Method::DELETE],
         "/admin/plugins/{id}",
         "Enable or disable an installed plugin instance-wide, or uninstall it (admin).",
-        patch(cctui_server_extras::routes::plugins_admin::set_enabled::<crate::state::AppState>).delete(cctui_server_extras::routes::plugins_admin::uninstall::<crate::state::AppState>),
+        patch(cctui_server_extras::routes::plugins_admin::set_enabled::<crate::state::AppState>).delete(erase(cctui_server_extras::routes::plugins_admin::uninstall::<crate::state::AppState>)),
         Authn::Bearer,
         ScopeAz(auth::Scope::Admin),
     )
@@ -75,7 +75,7 @@ pub(super) fn register(r: Routes) -> Routes {
         &[GET, Method::PUT],
         "/admin/plugins/{id}/settings",
         "Read or write a plugin's instance-level settings; secret values are never returned, only whether each is set (admin).",
-        get(cctui_server_extras::routes::plugins_admin::get_settings::<crate::state::AppState>).put(cctui_server_extras::routes::plugins_admin::put_settings::<crate::state::AppState>),
+        get(cctui_server_extras::routes::plugins_admin::get_settings::<crate::state::AppState>).put(erase(cctui_server_extras::routes::plugins_admin::put_settings::<crate::state::AppState>)),
         Authn::Bearer,
         ScopeAz(auth::Scope::Admin),
     )
