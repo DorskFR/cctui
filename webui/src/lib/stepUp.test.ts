@@ -41,6 +41,12 @@ describe('a refusal that asks for the passkey', () => {
 		]);
 	});
 
+	it('does so before a passkey is removed too', async () => {
+		await api.del('/passkeys/p1');
+		expect(calls.filter((c) => c === '/passkeys/p1')).toHaveLength(2);
+		expect(getPasskey).toHaveBeenCalledOnce();
+	});
+
 	it('shares one dialog between requests refused together', async () => {
 		await Promise.all([api.post('/users/u/keys', {}), api.post('/enroll', {})]);
 		expect(getPasskey).toHaveBeenCalledOnce();

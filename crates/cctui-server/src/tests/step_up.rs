@@ -37,13 +37,21 @@ const MINTING: [&str; 9] = [
     "/users/{id}/tokens",
 ];
 
+/// Every DELETE that takes a passkey away: without one its user is not asked.
+const REMOVING: [&str; 2] = ["/admin/users/{id}/passkeys/{passkey}", "/passkeys/{id}"];
+
+fn guarded() -> impl Iterator<Item = (Method, &'static str)> {
+    let minting = MINTING.into_iter().map(|path| (Method::POST, path));
+    minting.chain(REMOVING.into_iter().map(|path| (Method::DELETE, path)))
+}
+
 #[test]
-fn every_minting_route_asks_for_a_recent_sign_in() {
+fn exactly_the_guarded_routes_ask_for_a_recent_sign_in() {
     let routes = crate::build_api_routes().into_parts().2;
-    let marked: Vec<_> = routes.iter().filter(|r| r.step_up).collect();
-    assert!(marked.iter().all(|r| r.method == Method::POST));
-    let marked: BTreeSet<&str> = marked.iter().map(|r| r.path).collect();
-    assert_eq!(marked, BTreeSet::from(MINTING));
+    let name = |method: &Method, path: &str| format!("{method} {path}");
+    let marked: BTreeSet<_> =
+        routes.iter().filter(|r| r.step_up).map(|r| name(&r.method, r.path)).collect();
+    assert_eq!(marked, guarded().map(|(method, path)| name(&method, path)).collect());
 }
 
 fn sources(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
@@ -64,7 +72,7 @@ fn enclosing_fn(before: &str) -> &str {
 }
 
 /// The functions that write a credential, and why each is covered. A new one
-/// fails here: register the POST that reaches it with `Routes::add_minting` and
+/// fails here: register the POST that reaches it with `Routes::add_step_up` and
 /// list it in [`MINTING`], or say why no browser session can use it.
 #[test]
 fn every_function_that_writes_a_credential_is_accounted_for() {
@@ -187,8 +195,10 @@ async fn send(
 /// Whether `path` answered by asking for the passkey. No body is sent and the
 /// ids name nobody, so a request that is let through changes nothing.
 async fn asked(state: &AppState, token: &str, sent: Sent, method: Method, path: &str) -> bool {
-    let path =
-        path.replace("{id}", &Uuid::new_v4().to_string()).replace("{user_code}", "NOPE-NOPE");
+    let path = path
+        .replace("{id}", &Uuid::new_v4().to_string())
+        .replace("{passkey}", &Uuid::new_v4().to_string())
+        .replace("{user_code}", "NOPE-NOPE");
     let (status, body) = send(state, token, sent, method, &path, Body::empty()).await;
     let asked = body["code"] == step_up::CODE;
     assert!(!asked || status == StatusCode::FORBIDDEN);
@@ -302,7 +312,7 @@ async fn drop_user(pool: &sqlx::PgPool, uid: Uuid) {
 }
 
 #[tokio::test]
-async fn an_old_browser_session_is_asked_on_every_minting_route_however_it_is_sent() {
+async fn an_old_browser_session_is_asked_on_every_guarded_route_however_it_is_sent() {
     let Some((pool, state)) = state("step_up_every_route").await else { return };
     state.auth_config().ask_for_passkeys();
     let uid = seed_user(&pool, &Scope::all()).await;
@@ -310,9 +320,9 @@ async fn an_old_browser_session_is_asked_on_every_minting_route_however_it_is_se
     for kind in [PASSKEY_SESSION_KIND, CF_ACCESS_SESSION_KIND] {
         let old = session(&pool, uid, kind, 11).await;
         let fresh = session(&pool, uid, kind, 9).await;
-        for path in MINTING {
+        for (method, path) in guarded() {
             for sent in [Sent::Cookie, Sent::Bearer] {
-                let post = Method::POST;
+                let post = method.clone();
                 assert!(
                     asked(&state, &old.token, sent, post.clone(), path).await,
                     "{path} {sent:?}"
@@ -342,8 +352,8 @@ async fn nobody_without_a_way_to_confirm_is_asked() {
     }
     let any_asked = async || {
         for key in &old {
-            for path in MINTING {
-                if asked(&state, &key.token, Sent::Cookie, Method::POST, path).await {
+            for (method, path) in guarded() {
+                if asked(&state, &key.token, Sent::Cookie, method, path).await {
                     return true;
                 }
             }
@@ -356,9 +366,8 @@ async fn nobody_without_a_way_to_confirm_is_asked() {
     add_passkey(&pool, uid).await;
     assert!(any_asked().await);
     for lasting in &old[2..] {
-        for path in MINTING {
-            let post = Method::POST;
-            assert!(!asked(&state, &lasting.token, Sent::Bearer, post, path).await, "{path}");
+        for (method, path) in guarded() {
+            assert!(!asked(&state, &lasting.token, Sent::Bearer, method, path).await, "{path}");
         }
         step_up::confirm(&pool, lasting.id).await.unwrap();
         let signed_in: bool = sqlx::query_scalar(
@@ -372,9 +381,9 @@ async fn nobody_without_a_way_to_confirm_is_asked() {
     }
 
     let unconfigured = AppState::for_test(pool.clone());
-    for path in MINTING {
+    for (method, path) in guarded() {
         let token = &old[0].token;
-        let asked = asked(&unconfigured, token, Sent::Cookie, Method::POST, path).await;
+        let asked = asked(&unconfigured, token, Sent::Cookie, method, path).await;
         assert!(!asked, "a server that verifies no passkeys: {path}");
     }
     drop_user(&pool, uid).await;
@@ -403,6 +412,51 @@ async fn the_persons_own_passkey_makes_an_old_session_recent() {
     }
     drop_user(&pool, me).await;
     drop_user(&pool, other).await;
+}
+
+#[tokio::test]
+async fn a_passkey_is_not_removed_by_an_old_browser_session() {
+    let Some((pool, state)) = state("step_up_removal").await else { return };
+    let state = with_passkeys(state, &pool);
+    let me = seed_user(&pool, &Scope::all()).await;
+    let mine = Authenticator::enrolled(&pool, me).await;
+    let stored = async || -> Vec<Uuid> {
+        sqlx::query_scalar(
+            "SELECT id FROM webauthn_credentials WHERE user_id = $1 ORDER BY created_at",
+        )
+        .bind(me)
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+    };
+    let remove = async |token: &str, path: &str| {
+        let (code, body) =
+            send(&state, token, Sent::Bearer, Method::DELETE, path, Body::empty()).await;
+        (code, body["code"] == step_up::CODE)
+    };
+    let kept = stored().await[0];
+    for own in [true, false] {
+        add_passkey(&pool, me).await;
+        let spare = stored().await[1];
+        let path = |id: Uuid| {
+            if own { format!("/passkeys/{id}") } else { format!("/admin/users/{me}/passkeys/{id}") }
+        };
+        let old = session(&pool, me, CF_ACCESS_SESSION_KIND, 11).await;
+        for id in [spare, kept] {
+            assert_eq!(remove(&old.token, &path(id)).await, (StatusCode::FORBIDDEN, true));
+        }
+        assert_eq!(stored().await, [kept, spare]);
+
+        let (code, body) = passkey_test(&state, &old.token, Sent::Bearer, &mine).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(remove(&old.token, &path(spare)).await, (StatusCode::NO_CONTENT, false));
+        assert_eq!(stored().await, [kept]);
+    }
+
+    let fresh = session(&pool, me, CF_ACCESS_SESSION_KIND, 0).await;
+    let last = remove(&fresh.token, &format!("/passkeys/{kept}")).await;
+    assert_eq!(last, (StatusCode::NO_CONTENT, false), "a lost passkey can go after a new sign-in");
+    drop_user(&pool, me).await;
 }
 
 #[tokio::test]
