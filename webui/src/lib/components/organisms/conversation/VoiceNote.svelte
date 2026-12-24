@@ -4,6 +4,7 @@
 	import { notify } from '#lib/notify.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
 	import { routeToSpeaker } from '#lib/voice/devices.ts';
+	import { sessionVoices } from '#lib/voice/sessionVoices.svelte.ts';
 	import { playsAloud } from '#lib/voice/playback.ts';
 	import { claimAnnounce, formatClock, voiceNoteUrl } from './voiceNote';
 
@@ -39,7 +40,7 @@
 		if (!audio) return;
 		if (audio.paused) {
 			routeToSpeaker(audio, settings.voice.speakerId);
-			audio.playbackRate = settings.voice.speed;
+			audio.playbackRate = sessionVoices.speed(sessionId);
 			void audio.play().catch(() => (playing = false));
 		} else audio.pause();
 	}
@@ -66,7 +67,7 @@
 		if (!claimAnnounce(noteId, ts)) return;
 		if (settings.voice.autoPlayVoiceNotes && audio && !document.hidden) {
 			routeToSpeaker(audio, settings.voice.speakerId);
-			audio.playbackRate = settings.voice.speed;
+			audio.playbackRate = sessionVoices.speed(sessionId);
 			void audio.play().catch(announce);
 		} else {
 			announce();

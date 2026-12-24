@@ -73,7 +73,7 @@ for (const width of [390, 1280]) {
 			const voice = composer.locator('[data-journey="voice-controls"] > button').first();
 			const pick = async (mode: string) => {
 				await composer.getByRole('button', { name: 'Voice modes' }).click();
-				await page.getByRole('menuitemcheckbox', { name: mode }).click();
+				await page.getByRole('radio', { name: mode }).click();
 			};
 
 			await expect(composer.getByRole('button', { name: 'Live voice' })).toHaveCount(0);

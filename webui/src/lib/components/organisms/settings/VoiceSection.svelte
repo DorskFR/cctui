@@ -1,5 +1,8 @@
 <script lang="ts">
 	import { Button, SegmentedControl, Select, Switch } from '@dorsk/tsumikit';
+	import EchoSelect from '#lib/components/molecules/EchoSelect.svelte';
+	import SpeedSelect from '#lib/components/molecules/SpeedSelect.svelte';
+	import VoiceSelect from '#lib/components/molecules/VoiceSelect.svelte';
 	import SettingGroup from '#lib/components/molecules/SettingGroup.svelte';
 	import SettingRow from '#lib/components/molecules/SettingRow.svelte';
 	import SettingSection from '#lib/components/molecules/SettingSection.svelte';
@@ -11,27 +14,13 @@
 	} from '#lib/settings.svelte.ts';
 	import { type AudioDevice, canPickSpeaker, listDevices, micBindsSpeaker } from '#lib/voice/devices.ts';
 	import { m } from '#lib/paraglide/messages.js';
-	import { endpoints, useVoiceConfig } from '#lib/queries/index.ts';
+	import { useVoiceConfig } from '#lib/queries/index.ts';
 	import { voiceCaps } from '#lib/voice/capabilities.ts';
 
-	const SPEEDS = [0.75, 1, 1.25, 1.5, 2];
 	const REPLY_DELAYS = [0, 500, 1000, 2000, 3000, 5000];
 
 	const voiceConfig = useVoiceConfig();
 	const caps = $derived(voiceCaps(voiceConfig.data));
-	let voices = $state<string[]>([]);
-	const ttsModel = $derived(voiceConfig.data?.tts_model);
-	$effect(() => {
-		if (!caps.tts || !ttsModel) return;
-		let current = true;
-		endpoints
-			.voiceVoices()
-			.then((v) => current && (voices = v.voices))
-			.catch(() => {});
-		return () => {
-			current = false;
-		};
-	});
 	let mics = $state<AudioDevice[]>([]);
 	let speakers = $state<AudioDevice[]>([]);
 	const loadDevices = async () => {
@@ -66,29 +55,12 @@
 	];
 	const END_OF_TURN = END_OF_TURN_MS.map((ms) => ({ value: String(ms), label: `${ms / 1000} s` }));
 	const pick = (e: Event) => (e.currentTarget as HTMLSelectElement).value;
-
-	/** A saved voice the model lacks, which the server swaps for the instance voice. */
-	const unavailable = $derived.by(() => {
-		const current = settings.voice.voice;
-		return current && voices.length && !voices.includes(current) ? current : null;
-	});
-	const voiceChoices = $derived.by(() => {
-		const current = settings.voice.voice;
-		return current && !voices.includes(current) ? [current, ...voices] : voices;
-	});
-	/** The voice the server speaks instead: the instance voice if the model lists it, else its first. */
-	const fallback = $derived.by(() => {
-		const instance = voiceConfig.data?.tts_voice ?? '';
-		return voices.length && !voices.includes(instance) ? voices[0] : instance;
-	});
-	const voiceLabel = (v: string) =>
-		v === unavailable
-			? m.settings_voice_voice_unavailable({
-					voice: v,
-					model: voiceConfig.data?.tts_model ?? '',
-					fallback
-				})
-			: v;
+	/** The voice that speaks when a conversation has none of its own. */
+	const spoken = $derived(settings.voice.voice || voiceConfig.data?.tts_voice || '');
+	function pace(voice: string, speed: number | null) {
+		const { [voice]: _, ...rest } = settings.voice.speeds;
+		settings.setVoice({ speeds: speed === null ? rest : { ...rest, [voice]: speed } });
+	}
 </script>
 
 {#if caps.stt || caps.tts}
@@ -155,6 +127,11 @@
 				</SettingRow>
 			{/if}
 			{#if caps.stt}
+				<SettingRow label={m.voice_echo_label()} help={m.voice_echo_help()}>
+					<EchoSelect />
+				</SettingRow>
+			{/if}
+			{#if caps.stt}
 				<SettingRow label={m.voice_live_language()} help={m.settings_voice_language_help()}>
 					<Select
 						value={settings.voice.language}
@@ -170,18 +147,13 @@
 			{/if}
 			{#if caps.tts}
 				<SettingRow label={m.settings_voice_voice_label()} help={m.settings_voice_voice_help()}>
-					<Select
-						value={settings.voice.voice ?? ''}
-						style="width:100%"
-						aria-label={m.settings_voice_voice_label()}
-						onchange={(e: Event) =>
-							settings.setVoice({ voice: (e.currentTarget as HTMLSelectElement).value })}
-					>
-						<option value="">{m.settings_voice_voice_default()}</option>
-						{#each voiceChoices as v (v)}
-							<option value={v}>{voiceLabel(v)}</option>
-						{/each}
-					</Select>
+					<VoiceSelect
+						config={voiceConfig.data}
+						value={settings.voice.voice}
+						none={m.settings_voice_voice_default()}
+						label={m.settings_voice_voice_label()}
+						onpick={(voice) => settings.setVoice({ voice })}
+					/>
 				</SettingRow>
 				{#if voiceConfig.data?.can_summarize}
 					<SettingRow label={m.settings_voice_summarize_label()} help={m.settings_voice_summarize_help()}>
@@ -195,17 +167,22 @@
 					</SettingRow>
 				{/if}
 				<SettingRow label={m.settings_voice_speed_label()}>
-					<Select
-						value={String(settings.voice.speed)}
-						style="width:100%"
-						onchange={(e) =>
-							settings.setVoice({ speed: Number((e.currentTarget as HTMLSelectElement).value) })}
-					>
-						{#each SPEEDS as s (s)}
-							<option value={String(s)}>{s}×</option>
-						{/each}
-					</Select>
+					<SpeedSelect
+						value={settings.voice.speed}
+						label={m.settings_voice_speed_label()}
+						onpick={(speed) => speed && settings.setVoice({ speed })}
+					/>
 				</SettingRow>
+				{#if spoken}
+					<SettingRow label={m.settings_voice_speed_for_label({ voice: spoken })} help={m.settings_voice_speed_for_help()}>
+						<SpeedSelect
+							value={settings.voice.speeds[spoken] ?? null}
+							none={m.settings_voice_speed_for_none({ speed: settings.voice.speed })}
+							label={m.settings_voice_speed_for_label({ voice: spoken })}
+							onpick={(speed) => pace(spoken, speed)}
+						/>
+					</SettingRow>
+				{/if}
 			{/if}
 			{#if caps.stt}
 				<SettingRow label={m.settings_voice_autosend_label()} help={m.settings_voice_autosend_help()}>

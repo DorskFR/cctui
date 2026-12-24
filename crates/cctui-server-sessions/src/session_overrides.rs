@@ -152,8 +152,9 @@ pub async fn inherit(pool: &PgPool, new_key: &str, source: &str) {
 pub async fn claim(pool: &PgPool, session_id: &str, spawn_key: Option<&str>) {
     let Some(spawn_key) = spawn_key.filter(|k| *k != session_id) else { return };
     let done = sqlx::query(
-        "INSERT INTO session_overrides (session_key, auto_mode, allow_worktrees, skip_rules) \
-         SELECT $1, auto_mode, allow_worktrees, skip_rules FROM session_overrides \
+        "INSERT INTO session_overrides \
+             (session_key, auto_mode, allow_worktrees, skip_rules, voice) \
+         SELECT $1, auto_mode, allow_worktrees, skip_rules, voice FROM session_overrides \
           WHERE session_key = $2 ON CONFLICT (session_key) DO NOTHING",
     )
     .bind(session_id)

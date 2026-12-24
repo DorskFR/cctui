@@ -91,7 +91,7 @@ for (const { name, use } of CASES) {
 			const composer = page.locator('[data-journey="composer"]');
 			const button = composer.locator('[data-journey="voice-controls"] > button').first();
 			const arrow = composer.getByRole('button', { name: 'Voice modes' });
-			const row = (label: string) => page.getByRole('menuitemcheckbox', { name: label });
+			const row = (label: string) => page.getByRole('radio', { name: label });
 			const bar = page.locator('[data-journey="voice-live"]');
 			const shot = async (id: string) => {
 				if (SHOTS) await page.screenshot({ path: `${SHOTS}/${name}-${id}.png` });
@@ -102,7 +102,7 @@ for (const { name, use } of CASES) {
 			await shot('idle');
 			await tap(arrow);
 			await expect(row('Mic')).toBeVisible();
-			await expect(page.getByRole('menuitemcheckbox')).toHaveCount(3);
+			await expect(page.getByRole('radio')).toHaveCount(3);
 			const min = name === 'phone' ? 44 : 24;
 			for (const target of [row('Mic'), row('Voice'), row('Whisper')]) {
 				const b = (await target.boundingBox())!;
@@ -174,7 +174,7 @@ test('the modes open and pick from the keyboard', async ({ page }) => {
 	const button = page.locator('[data-journey="voice-controls"] > button').first();
 	await button.focus();
 	await page.keyboard.press('ArrowUp');
-	await expect(page.getByRole('menuitemcheckbox', { name: 'Mic' })).toBeFocused();
+	await expect(page.getByRole('radio', { name: 'Mic' })).toBeFocused();
 	await page.keyboard.press('ArrowDown');
 	await page.keyboard.press('Enter');
 	await nameForVoice(page, 'Work');
@@ -182,8 +182,8 @@ test('the modes open and pick from the keyboard', async ({ page }) => {
 	await expect(button).toHaveAttribute('data-mode', 'voice');
 	await page.getByRole('button', { name: 'Voice modes' }).focus();
 	await page.keyboard.press('Enter');
-	await expect(page.getByRole('menuitemcheckbox', { name: 'Mic' })).toBeFocused();
+	await expect(page.getByRole('radio', { name: 'Voice' })).toBeFocused();
 	await page.keyboard.press('Escape');
-	await expect(page.getByRole('menuitemcheckbox')).toHaveCount(0);
+	await expect(page.getByRole('radio')).toHaveCount(0);
 	await expect(page.locator('[data-journey="voice-live"]')).toBeVisible();
 });

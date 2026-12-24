@@ -2,7 +2,7 @@
  *  the clip through `/voice/transcribe`. */
 import { api } from '#lib/api.ts';
 import type { VoiceTranscript } from '@bindings/VoiceTranscript';
-import { micConstraints } from './devices';
+import { echo } from './echo.svelte.ts';
 import { dictates } from './playback';
 import { WHISPER_RMS } from './whisper';
 
@@ -107,9 +107,7 @@ export class Dictation {
 		const meter = this.openMeter();
 		let stream: MediaStream;
 		try {
-			stream = await navigator.mediaDevices.getUserMedia({
-				audio: micConstraints(this.device().micId)
-			});
+			stream = await echo.open(this.device().micId);
 		} catch (e) {
 			this.wanted = false;
 			dictates(this, false);

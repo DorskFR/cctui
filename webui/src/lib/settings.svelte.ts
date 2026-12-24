@@ -566,6 +566,8 @@ export interface VoiceSettings {
   phoneHeadphones: boolean;
   language: VoiceLanguage;
   speed: number;
+  /** The speed of a voice wherever it speaks, over `speed`. */
+  speeds: Record<string, number>;
   autoPlayVoiceNotes: boolean;
   /** The last mode picked. */
   mode: VoiceMode;
@@ -588,6 +590,7 @@ export interface VoiceSettings {
 
 export const DEFAULT_VOICE: VoiceSettings = {
   speed: 1,
+  speeds: {},
   phoneHeadphones: false,
   language: "auto",
   autoPlayVoiceNotes: false,
@@ -605,6 +608,16 @@ export const DEFAULT_VOICE: VoiceSettings = {
 
 export const MAX_REPLY_DELAY_MS = 5000;
 export const END_OF_TURN_MS: readonly number[] = [1500, 2000, 3000, 4000];
+
+const playable = (speed: unknown): speed is number =>
+  typeof speed === "number" && speed >= 0.25 && speed <= 4;
+
+function mergeSpeeds(raw: unknown): Record<string, number> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  return Object.fromEntries(
+    Object.entries(raw).filter(([voice, speed]) => voice.trim() && playable(speed)),
+  );
+}
 
 /** `whisper` is how 0.36.0 betas stored whisper mode. */
 export function mergeVoice(
@@ -624,10 +637,8 @@ export function mergeVoice(
     ...speakerId ? { speakerId } : {},
     phoneHeadphones: raw.phoneHeadphones === true,
     language: raw.language === "en" || raw.language === "fr" ? raw.language : "auto",
-    speed:
-      Number.isFinite(speed) && speed >= 0.25 && speed <= 4
-        ? speed
-        : DEFAULT_VOICE.speed,
+    speed: playable(speed) ? speed : DEFAULT_VOICE.speed,
+    speeds: mergeSpeeds(raw.speeds),
     autoPlayVoiceNotes: raw.autoPlayVoiceNotes === true,
     mode: VOICE_MODES.includes(raw.mode as VoiceMode)
       ? (raw.mode as VoiceMode)

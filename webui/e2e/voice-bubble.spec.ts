@@ -105,7 +105,7 @@ async function goVoice(page: Page, i: number) {
 
 async function startVoice(page: Page) {
 	await page.getByRole('button', { name: 'Voice modes' }).click();
-	await page.getByRole('menuitemcheckbox', { name: 'Voice' }).click();
+	await page.getByRole('radio', { name: 'Voice' }).click();
 	await expect(bar(page)).toContainText('Listening', { timeout: 30_000 });
 }
 
@@ -385,7 +385,7 @@ for (const { name, use } of SIZES) {
 			await expect(page.locator('[data-journey="composer"]')).toBeVisible();
 			await page.waitForTimeout(600);
 			await page.getByRole('button', { name: 'Voice modes' }).click();
-			await page.getByRole('menuitemcheckbox', { name: 'Voice' }).click();
+			await page.getByRole('radio', { name: 'Voice' }).click();
 			const sheet = page.locator('dialog[open]');
 			await sheet.locator('#voice-name input').first().fill('Work');
 			await expect(sheet).toContainText('Sentences often begin with this word');
@@ -619,7 +619,7 @@ test('voice in a session that has no name yet goes there: one microphone', async
 	await visit(page, at(4));
 	await waitForDrawerOpen(page);
 	await page.getByRole('button', { name: 'Voice modes' }).click();
-	await page.getByRole('menuitemcheckbox', { name: 'Voice' }).click();
+	await page.getByRole('radio', { name: 'Voice' }).click();
 	await nameForVoice(page, 'Home');
 	await says(page, 'You are talking to Home', 30_000);
 	await expect.poll(() => mics(page)).toBe(1);
@@ -665,7 +665,7 @@ test('dictating in another session is not heard by the live one', async ({ page 
 	await visit(page, at(4));
 	await waitForDrawerOpen(page);
 	await page.getByRole('button', { name: 'Voice modes' }).click();
-	await page.getByRole('menuitemcheckbox', { name: 'Mic' }).click();
+	await page.getByRole('radio', { name: 'Mic' }).click();
 	await expect(page.locator('[data-journey="voice-recording"]')).toBeVisible();
 	await says(page, 'Paused');
 	const before = socks[0].audio;
@@ -808,7 +808,7 @@ test('muted means no microphone: while voice starts, and through a change of mod
 	await page.goto(at(1));
 	const mode = async (name: string) => {
 		await page.getByRole('button', { name: 'Voice modes' }).click();
-		await page.getByRole('menuitemcheckbox', { name }).click();
+		await page.getByRole('radio', { name }).click();
 	};
 	await expect(page.locator('[data-journey="composer"]')).toBeVisible();
 	await page.waitForTimeout(600);
@@ -895,7 +895,7 @@ test('a reply whose connection drops is read once, not again from the start', as
 	await expect(page.locator('[data-journey="composer"]')).toBeVisible();
 	await page.waitForTimeout(600);
 	await page.getByRole('button', { name: 'Voice modes' }).click();
-	await page.getByRole('menuitemcheckbox', { name: 'Voice' }).click();
+	await page.getByRole('radio', { name: 'Voice' }).click();
 	await expect.poll(() => connections, { timeout: 30_000 }).toBe(2);
 	await expect.poll(() => read.at(-1)).toBe(reply[2]);
 	expect(read).toEqual(reply);

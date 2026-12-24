@@ -330,6 +330,7 @@ pub async fn validate_spawn<S: SessionsContext>(
             .await;
             if let Some(source) = crate::followup::parent_of(req) {
                 crate::session_overrides::inherit(state.pool(), key, source).await;
+                crate::session_voice::inherit(state.pool(), key, source).await;
             }
         },
         async {

@@ -43,4 +43,10 @@ describe('guardEscape', () => {
 		const panel = host();
 		expect(press(document.getElementById('inner')!, panel)).toBe(true);
 	});
+
+	it('leaves Escape to a popover, whatever its role: it closes on it', () => {
+		const panel = host();
+		document.getElementById('nested')!.setAttribute('popover', 'auto');
+		expect(press(document.getElementById('inner')!, panel)).toBe(false);
+	});
 });

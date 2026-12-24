@@ -605,6 +605,7 @@ fn skeleton_list_item(
         auto_followup_at: None,
         auto_followup_held: None,
         auto_followup_override: None,
+        voice_override: None,
     }
 }
 
@@ -781,6 +782,7 @@ pub struct EnrichContext {
     auto_approve: HashSet<String>,
     last_turns: HashMap<String, LastTurn>,
     auto_followup: HashMap<String, crate::auto_followup::Prefs>,
+    voices: HashMap<String, cctui_proto::voice::VoiceOverride>,
     automation: bool,
     /// Queued draft launches: `(launch_at, last_error)` by draft id.
     scheduled_launches: HashMap<String, (DateTime<Utc>, Option<String>)>,
@@ -813,6 +815,7 @@ impl EnrichContext {
             unread: people.unread,
             user_actions: people.user_actions,
             auto_followup: people.auto_followup,
+            voices: people.voices,
             scheduled_launches: people.scheduled_launches,
             token_usage: transcript.token_usage,
             last_messages: transcript.last_messages,
@@ -851,6 +854,9 @@ impl EnrichContext {
         }
         ctx.user_actions = fetch_user_actions(state, session_ids).await?;
         ctx.auto_followup = crate::auto_followup::prefs_for(state.pool(), session_ids).await?;
+        if state.config().features.contains(Feature::Voice) {
+            ctx.voices = crate::session_voice::of_all(state.pool(), session_ids).await?;
+        }
         let draft_ids: Vec<String> = with_ts
             .iter()
             .filter(|(_, s)| s.status == SessionStatus::Draft)
@@ -1264,6 +1270,7 @@ pub fn enrich(
             s.estimated_burst_tokens = turn.estimated_burst_tokens();
             s.context_tokens = turn.context_tokens();
         }
+        s.voice_override = ctx.voices.remove(&s.id);
         let prefs = ctx.auto_followup.remove(&s.id);
         crate::auto_followup::fill(s, prefs, turn_hold, ctx.automation);
     }
@@ -3001,6 +3008,7 @@ pub async fn get_session<S: SessionsContext>(
                 auto_followup_at: None,
                 auto_followup_held: None,
                 auto_followup_override: None,
+                voice_override: None,
             };
             item.user_actions =
                 fetch_user_actions(&state, std::slice::from_ref(&item.id)).await?.remove(&item.id);
@@ -3008,6 +3016,7 @@ pub async fn get_session<S: SessionsContext>(
             (item.next_session_id, item.followup_count) =
                 crate::followup::followups_of(state.pool(), &item.id).await?;
             crate::auto_followup::fill_detail(&state, &mut item).await?;
+            item.voice_override = crate::session_voice::of(state.pool(), &item.id).await?;
             return Ok(Json(item));
         }
     }
@@ -3091,6 +3100,7 @@ pub async fn get_session<S: SessionsContext>(
         auto_followup_at: None,
         auto_followup_held: None,
         auto_followup_override: None,
+        voice_override: None,
     };
     let end: Option<EndRow> =
         sqlx::query_as(END_ROW_SQL).bind(&item.id).fetch_optional(state.pool()).await?;
@@ -3130,6 +3140,7 @@ pub async fn get_session<S: SessionsContext>(
     (item.next_session_id, item.followup_count) =
         crate::followup::followups_of(state.pool(), &item.id).await?;
     crate::auto_followup::fill_detail(&state, &mut item).await?;
+    item.voice_override = crate::session_voice::of(state.pool(), &item.id).await?;
     Ok(Json(item))
 }
 
@@ -4712,6 +4723,7 @@ fn fork_frame(
 
 async fn inherit_fork_context<S: SessionsContext>(state: &S, child_key: &str, parent_id: &str) {
     crate::session_overrides::inherit(state.pool(), child_key, parent_id).await;
+    crate::session_voice::inherit(state.pool(), child_key, parent_id).await;
     if state.config().features.contains(cctui_proto::features::Feature::Context) {
         crate::routes::context::inherit_intent(state.pool(), child_key, parent_id).await;
     } else {

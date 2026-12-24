@@ -13,6 +13,10 @@ vi.mock('#lib/api.ts', async (importOriginal) => {
 	const real = await importOriginal<typeof import('#lib/api.ts')>();
 	return { ...real, api: { ...real.api, postForm } };
 });
+vi.mock('@tanstack/svelte-query', async (importOriginal) => ({
+	...(await importOriginal<typeof import('@tanstack/svelte-query')>()),
+	useQueryClient: () => ({ invalidateQueries: vi.fn() })
+}));
 vi.mock('#lib/queries/index.ts', async (importOriginal) => {
 	const empty = () => ({ data: undefined });
 	return {
@@ -129,14 +133,14 @@ const voiceButtons = () => [
 ];
 const arrow = () => document.querySelector<HTMLButtonElement>('button[aria-label="Voice modes"]')!;
 const modeRow = (name: string) =>
-	[...document.querySelectorAll<HTMLButtonElement>('[role="menuitemcheckbox"]')].find((b) =>
+	[...document.querySelectorAll<HTMLButtonElement>('[role="radio"]')].find((b) =>
 		b.textContent?.trim().startsWith(name)
 	)!;
 /** The simulated DOM has no popovers: the panel opens on the event a browser fires. */
 const togglePopover = (panel: Element, newState: 'open' | 'closed') =>
 	panel.dispatchEvent(Object.assign(new Event('toggle'), { newState }));
 const openModes = async () => {
-	togglePopover(document.querySelector('[popover][role="menu"]')!, 'open');
+	togglePopover(document.querySelector('[data-journey="voice-controls"] [popover]')!, 'open');
 	await settle();
 };
 const pick = async (name: string) => {
@@ -354,7 +358,7 @@ describe('composer voice modes', () => {
 	it('the arrow opens the three modes with the current one checked', async () => {
 		render({ onvoicelive: vi.fn(), live: new FakeLive() });
 		await openModes();
-		const rows = [...document.querySelectorAll('[role="menuitemcheckbox"]')];
+		const rows = [...document.querySelectorAll('[role="radio"]')];
 		expect(rows.map((b) => b.querySelector('.words span')?.textContent)).toEqual(['Mic', 'Voice', 'Whisper']);
 		expect(rows.map((b) => b.getAttribute('aria-checked'))).toEqual(['true', 'false', 'false']);
 	});
@@ -434,7 +438,7 @@ describe('composer voice modes', () => {
 	});
 
 	it.each(['ArrowUp', 'ArrowDown'])('%s on the voice button opens the modes', async (key) => {
-		const panel = () => document.querySelector<HTMLElement>('[popover][role="menu"]')!;
+		const panel = () => document.querySelector<HTMLElement>('[data-journey="voice-controls"] [popover]')!;
 		render({ onvoicelive: vi.fn() });
 		Object.assign(panel(), { showPopover: () => togglePopover(panel(), 'open') });
 		voiceButton().dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));

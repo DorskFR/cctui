@@ -25,7 +25,6 @@ export interface ThreadLandingOpts {
 	headComplete: () => boolean;
 	historyLoaded: () => boolean;
 	viewKey: () => string;
-	keepUrl: () => boolean;
 	jumpToBottom: () => void;
 	restoreDraft: (text: string) => void;
 }
@@ -62,7 +61,7 @@ export class ThreadLanding {
 		if (!o.line.supersede(ev, { session: o.session(), events: o.events(), complete: o.headComplete() }))
 			return;
 		if (ev.archive_error) toasts.error(m.composer_followup_archive_failed({ error: ev.archive_error }));
-		if (!o.keepUrl()) replaceState(sessionHref(ev.to), { ...page.state, spawned: ev.to } as App.PageState);
+		replaceState(sessionHref(ev.to), { ...page.state, spawned: ev.to } as App.PageState);
 	}
 
 	#failed(ev: FollowupFailed) {

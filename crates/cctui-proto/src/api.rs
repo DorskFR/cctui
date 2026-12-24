@@ -694,6 +694,9 @@ pub struct SessionListItem {
     /// Set when a threshold applies but nothing would start now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_followup_held: Option<auto_followup::FollowupHold>,
+    /// The voice and speed this session speaks with, over its owner's settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_override: Option<crate::voice::VoiceOverride>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]

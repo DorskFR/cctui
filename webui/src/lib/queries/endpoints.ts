@@ -527,6 +527,8 @@ export const endpoints = {
   followup: (id: string, body: FollowupRequest) =>
     api.post<FollowupResponse>(`/sessions/${id}/followup`, body),
   /** Both fields null clears this session's override. */
+  putSessionVoice: (id: string, body: import("@bindings/VoiceOverride").VoiceOverride) =>
+    api.put<SessionListItem>(path("put_sessions_by_id_voice", { id }), body),
   setAutoFollowup: (id: string, body: AutoFollowupOverride) =>
     api.put<SessionListItem>(`/sessions/${id}/auto-followup`, body),
   /** Find-in-conversation hit list for ONE session, oldest → newest. The

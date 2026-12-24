@@ -1,4 +1,3 @@
-import { untrack } from "svelte";
 import { goto } from "$app/navigation";
 import {
   createInfiniteQuery,
@@ -20,7 +19,6 @@ import {
   LIST_LABELS,
   LIST_SECTION,
   LIST_STARTED_BY,
-  LIST_TILE_SECTION,
   type SpawnSlotPayload,
 } from "#lib/drafts.ts";
 import { ApiError, errMessage } from "#lib/api.ts";
@@ -37,7 +35,6 @@ import {
   splitQuery,
 } from "#lib/searchSchema.ts";
 import {
-  DEFAULT_TILE_SECTIONS,
   effectiveColorBy,
   effectiveGroupBy,
   effectiveSections,
@@ -72,9 +69,6 @@ import {
   type SessionSortState,
   type Dimension,
 } from "./sessions.logic";
-import { stableTileOrder } from "#lib/tiles.ts";
-
-export const TILES_SORT_KEY = "view:tiles";
 import { sessionsView, type ViewMode } from "#lib/sessionsView.svelte.ts";
 import { SessionsListController } from "./SessionsListController.svelte";
 import { ArchiveConfirm } from "./archiveConfirm.svelte";
@@ -150,12 +144,9 @@ export class SessionsPage {
   readonly archiveConfirm: ArchiveConfirm;
   readonly searchSchema: Schema;
 
-  // Three layouts: list (compact rows, centered column), grid (detailed 3-up
-  // cards released to the full window) and tiles (live conversation panes
-  // filling the window). Grid and tiles are top-level only (subagents stay
+  // Two layouts: list (compact rows, centered column) and grid (detailed 3-up
+  // cards released to the full window). Grid is top-level only (subagents stay
   // in list view / the drawer).
-  // Delegated to the module that also drives the app layout: see
-  // sessionsView.svelte.ts for why this must not be page-owned state.
   get viewMode(): ViewMode {
     return sessionsView.mode;
   }
@@ -164,12 +155,7 @@ export class SessionsPage {
   }
   // Section filter: independent on/off toggles over the loaded list
   // (starred / live / dispatched / drafts / archived / unread), persisted.
-  // Tiles keep their own set so hiding the dispatched swarm there does not
-  // hide it from the list.
   listSections = $state<Set<Section>>(new Set());
-  tileSections = $state<Set<Section>>(new Set());
-  tileOrder = $state<string[]>([]);
-  #tileSortKey = "";
   // Per-section collapse, independent of the section filter: the eye toggle
   // drops a group's rows while keeping the header and its live count.
   hiddenSections = $state<Set<string>>(new Set());
@@ -257,10 +243,6 @@ export class SessionsPage {
       () => d.queryClient,
     );
     this.listSections = parseSections(d.store.get(LIST_SECTION));
-    this.tileSections = parseSections(
-      d.store.get(LIST_TILE_SECTION),
-      DEFAULT_TILE_SECTIONS,
-    );
     this.hiddenSections = parseHiddenSections(d.store.get(LIST_HIDDEN));
     this.labelFilter = new Set<string>(
       parseLabelFilter(d.store.get(LIST_LABELS)),
@@ -281,8 +263,6 @@ export class SessionsPage {
       pinnedArchivedKids: () => this.pinnedArchivedKids,
       sections: () => this.sections,
       groupBy: () => this.groupBy,
-      sort: () => this.tileSort.sort,
-      sortDir: () => this.tileSort.sortDir,
       sectionSort: (key) => this.sortOf(key),
       matchesLabel: this.matchesLabelFilter,
       matchesClient: this.matchesClient,
@@ -291,21 +271,6 @@ export class SessionsPage {
 
     $effect(() => {
       d.store.set(LIST_SECTION, [...this.listSections].join(","));
-    });
-    $effect(() => {
-      d.store.set(LIST_TILE_SECTION, [...this.tileSections].join(","));
-    });
-    // Tiles reflow on add/remove only; picking another sort re-seeds them.
-    $effect(() => {
-      const key = `${this.tileSort.sort}:${this.tileSort.sortDir}`;
-      const ids = this.tiles ? this.list.tileRows.map((r) => r.id) : [];
-      const prev = untrack(() =>
-        key === this.#tileSortKey ? this.tileOrder : [],
-      );
-      this.#tileSortKey = key;
-      const next = stableTileOrder(prev, ids);
-      if (next.length !== prev.length || next.some((id, i) => id !== prev[i]))
-        this.tileOrder = next;
     });
     $effect(() => {
       d.store.set(LIST_HIDDEN, serializeHiddenSections(this.hiddenSections));
@@ -336,43 +301,15 @@ export class SessionsPage {
     });
   }
 
-  // The tiles boundary caught a render error: drop to the list rather than leave
-  // a dead area, and keep the reason in the console for a bug report.
-  abandonTiles = (error: unknown) => {
-    console.error("tiles view failed, falling back to list", error);
-    this.viewMode = "list";
-  };
-
-  get mobile(): boolean {
-    return !sessionsView.wide;
-  }
-  get view(): ViewMode {
-    return sessionsView.effective;
-  }
   get cardView(): boolean {
-    return this.view === "grid";
+    return this.viewMode === "grid";
   }
-  get tiles(): boolean {
-    return this.view === "tiles";
-  }
-  // One filter bar drives whichever set the active mode owns.
   get sections(): Set<Section> {
-    return effectiveSections(
-      this.tiles ? this.tileSections : this.listSections,
-      hasFeature,
-    );
+    return effectiveSections(this.listSections, hasFeature);
   }
   set sections(v: Set<Section>) {
-    if (this.tiles) this.tileSections = v;
-    else this.listSections = v;
+    this.listSections = v;
   }
-  tileSessions = $derived.by(() => {
-    const by = new Map(this.list.tileRows.map((r) => [r.id, r]));
-    return this.tileOrder
-      .map((id) => by.get(id))
-      .filter((r): r is SessionListItem => !!r);
-  });
-
   // Color-by and group-by dimensions, read live from the server-persisted
   // settings blob and written back through settings.setSessionList.
   colorBy = $derived.by(() =>
@@ -492,8 +429,6 @@ export class SessionsPage {
       key,
       this.sortState,
     );
-  tileSort = $derived.by(() => this.sortOf(TILES_SORT_KEY));
-  selectTileSort = (sort: SessionSort) => this.selectSort(TILES_SORT_KEY, sort);
   selectDefaultSort = (sort: SessionSort) =>
     this.#d.settings.setSessionList(nextSort(this.sortState, sort));
   selectSort = (key: string, sort: SessionSort) =>

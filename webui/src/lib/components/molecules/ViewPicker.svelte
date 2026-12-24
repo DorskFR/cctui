@@ -1,38 +1,32 @@
 <script lang="ts">
-	// List / cards / tiles, as the kit's icon toggle. `view` is bindable so the
+	// List / cards, as the kit's icon toggle. `view` is bindable so the
 	// parent keeps owning persistence. In the overflow ⋯ menu it is a plain
 	// full-width row like the dimension pickers; tapping it advances the view.
 	import { Button, Icon, SegmentedControl, type IconName } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
-	import type { ViewMode } from '#lib/sessionsView.svelte.ts';
+	import { VIEW_MODES, type ViewMode } from '#lib/sessionsView.svelte.ts';
 	import { MENU_ROW, MENU_ROW_ICON } from './menuRow';
 
 	let {
 		view = $bindable(),
-		tiles = true,
 		menu = false
 	}: {
 		view: ViewMode;
-		/** Tiles need a window to split, so phones are not offered the option. */
-		tiles?: boolean;
 		/** Overflow ⋯ menu row: icon + "View: …", one tap advances. */
 		menu?: boolean;
 	} = $props();
 
 	const ICONS: Record<ViewMode, IconName> = {
 		list: 'list',
-		grid: 'grid',
-		tiles: 'film'
+		grid: 'grid'
 	};
 	const LABELS: Record<ViewMode, () => string> = {
 		list: () => m.sessions_view_list(),
-		grid: () => m.sessions_view_card(),
-		tiles: () => m.sessions_view_tiles()
+		grid: () => m.sessions_view_card()
 	};
 
-	const modes: ViewMode[] = $derived(tiles ? ['list', 'grid', 'tiles'] : ['list', 'grid']);
-	const options = $derived(modes.map((value) => ({ value, icon: ICONS[value] })));
-	const next = $derived(modes[(modes.indexOf(view) + 1) % modes.length] ?? 'list');
+	const options = VIEW_MODES.map((value) => ({ value, icon: ICONS[value] }));
+	const next = $derived(view === 'list' ? 'grid' : 'list');
 	// Named like the Color by / Group by rows: the view on screen now.
 	const current = $derived(m.sessions_view_title({ view: LABELS[view]() }));
 </script>

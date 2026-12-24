@@ -93,18 +93,6 @@ for (const [name, viewport] of [
 	});
 }
 
-test('tiles: no tile scrolls itself around its transcript', async ({ page }) => {
-	await stubDrawer(page);
-	await page.addInitScript(() => localStorage.setItem('cctui_list_view', 'tiles'));
-	await page.setViewportSize({ width: 1920, height: 1080 });
-	await page.goto('/sessions');
-	await page.locator('[data-journey="session-tiles"] .tile .conv .line').first().waitFor();
-
-	const tiles = await verticalOverflow(page, '[data-journey="session-tiles"] .tile');
-	expect(tiles.length).toBeGreaterThan(0);
-	for (const t of tiles) expect(t).toBeLessThanOrEqual(1);
-});
-
 test('desktop: picking an ask option keeps the drawer on screen', async ({ page }) => {
 	const errors: string[] = [];
 	page.on('pageerror', (e) => errors.push(e.message));

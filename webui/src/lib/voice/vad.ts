@@ -3,7 +3,7 @@
  *  and the onnxruntime wasm are served from `/vad/`, copied out of
  *  node_modules by `scripts/copy-vad-assets.mjs`. */
 
-import { micConstraints } from './devices';
+import { echo } from './echo.svelte.ts';
 import { WHISPER_DETECTION } from './whisper';
 
 export interface VadCallbacks {
@@ -18,7 +18,8 @@ export interface VadCallbacks {
 export interface VadHandle {
 	start(): Promise<void> | void;
 	pause(): void;
-	destroy(): void;
+	/** Settles once the microphone is closed, where that takes a while. */
+	destroy(): Promise<void> | void;
 }
 
 export interface VadOptions {
@@ -83,18 +84,17 @@ export function oneAtATime(mic: Mic): VadHandle {
 	return {
 		start: () => go('on'),
 		pause: () => void go('off').catch(() => {}),
-		destroy: () => void go('gone').catch(() => {})
+		destroy: () => go('gone').catch(() => {})
 	};
 }
 
 export const createVad = async (
 	cb: VadCallbacks,
 	opts: VadOptions,
-	micId?: string,
-	echoCancellation = true
+	micId?: string
 ): Promise<VadHandle> => {
 	const { MicVAD } = await import('@ricky0123/vad-web');
-	const open = () => navigator.mediaDevices.getUserMedia({ audio: micConstraints(micId, opts.whisper, echoCancellation) });
+	const open = () => echo.open(micId, opts.whisper);
 	const vad = await MicVAD.new({
 		getStream: open,
 		resumeStream: open,

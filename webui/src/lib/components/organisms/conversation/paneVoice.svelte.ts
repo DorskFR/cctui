@@ -3,15 +3,18 @@ import { settings } from '#lib/settings.svelte.ts';
 import { toasts } from '#lib/toast.svelte.ts';
 import { errMessage } from '#lib/api.ts';
 import { liveSession } from '#lib/voice/liveSession.svelte.ts';
+import { sessionVoices } from '#lib/voice/sessionVoices.svelte.ts';
 import { speakText } from '#lib/voice/speakLine.ts';
 import { read, readAloud, summarizes, type ReadGesture } from '#lib/voice/readAloud.svelte.ts';
 import { voiceCaps } from '#lib/voice/capabilities.ts';
+import type { VoiceOverride } from '@bindings/VoiceOverride';
 import type { Line } from './types';
 
 /** Construct during component init: it reads query context. */
 export class PaneVoice {
 	readonly #id: () => string;
 	readonly #name: () => string;
+	readonly #override: () => VoiceOverride | null | undefined;
 	readonly #config = useVoiceConfig();
 	readonly caps = $derived(voiceCaps(this.#config.data));
 	/** The app's live voice, when it is this session's. It outlives the pane. */
@@ -23,9 +26,14 @@ export class PaneVoice {
 		return said && said.session === this.#id() ? said.text : null;
 	});
 
-	constructor(id: () => string, name: () => string) {
+	constructor(
+		id: () => string,
+		name: () => string,
+		override: () => VoiceOverride | null | undefined = () => null
+	) {
 		this.#id = id;
 		this.#name = name;
+		this.#override = override;
 	}
 
 	/** `keep` leaves without losing what was just said. */
@@ -45,8 +53,8 @@ export class PaneVoice {
 		try {
 			await read(key, gesture, opts, (mode, onend) =>
 				speakText(`${key}:${mode}`, text, {
-					voice: settings.voice.voice,
-					speed: settings.voice.speed,
+					voice: sessionVoices.voice(this.#id(), this.#override()),
+					speed: sessionVoices.speed(this.#id(), this.#override()),
 					summarize: mode === 'quick',
 					speaker: settings.voice.speakerId,
 					onend

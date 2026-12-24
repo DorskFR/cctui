@@ -6,9 +6,10 @@ import { settings } from '#lib/settings.svelte.ts';
 import { LiveVoice, type LiveStatus } from './liveVoice.svelte.ts';
 import { ttsMime } from './mime.ts';
 import { isDictating, isPlayingAloud } from './playback.ts';
-import { micBindsSpeaker } from './devices.ts';
+import { echo } from './echo.svelte.ts';
 import { SpeechPlayer } from './player.ts';
 import { TonePlayer } from './tones.ts';
+import { sessionVoices } from './sessionVoices.svelte.ts';
 import { remember } from './voiceName.ts';
 import { VoiceTalk } from './voiceTalk.svelte.ts';
 import { acquireWakeLock } from './wakeLock.ts';
@@ -39,6 +40,13 @@ export class LiveSession {
 	/** The audio format the server speaks in. */
 	format = 'opus';
 	readonly voice: LiveVoice;
+	readonly #player = new SpeechPlayer({
+		mime: () => ttsMime(this.format),
+		speed: () => this.speed,
+		speaker: () => settings.voice.speakerId
+	});
+	/** How the microphone was last opened. */
+	#cancels = true;
 	readonly talk = new VoiceTalk();
 
 	constructor(voice?: LiveVoice) {
@@ -46,16 +54,16 @@ export class LiveSession {
 			voice ??
 			new LiveVoice({
 				connect: (url) => new WebSocket(url),
-				vad: (cb, opts) => import('./vad.ts').then((mod) => mod.createVad(cb, opts, settings.voice.micId, !(settings.voice.phoneHeadphones && micBindsSpeaker()))),
-				player: new SpeechPlayer({
-					mime: () => ttsMime(this.format),
-					speed: () => settings.voice.speed,
-					speaker: () => settings.voice.speakerId
-				}),
+				vad: (cb, opts) => {
+					this.#cancels = echo.on;
+					return import('./vad.ts').then((mod) => mod.createVad(cb, opts, settings.voice.micId));
+				},
+				player: this.#player,
 				tones: new TonePlayer(() => settings.voice.speakerId),
 				wakeLock: acquireWakeLock,
 				playingElsewhere: () => isPlayingAloud() || isDictating(),
 				prefs: () => settings.voice,
+				voiceOf: (id) => sessionVoices.own(id),
 				talk: (event) => {
 					if (event.type === 'superseded') this.renewed(event.from, event.to);
 					this.talk.on(event);
@@ -69,6 +77,20 @@ export class LiveSession {
 
 	get active(): boolean {
 		return this.voice.active;
+	}
+
+	/** The speed of the line being played. */
+	get speed(): number {
+		const line = this.voice.sounding;
+		return sessionVoices.speed(line?.session ?? this.sessionId ?? '', undefined, line?.voice);
+	}
+
+	paceChanged() {
+		this.#player.paceChanged();
+	}
+
+	echoChanged() {
+		if (this.active && echo.on !== this.#cancels) this.voice.micChanged();
 	}
 
 	isFor(id: string): boolean {

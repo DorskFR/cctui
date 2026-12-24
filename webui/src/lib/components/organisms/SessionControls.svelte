@@ -26,9 +26,6 @@
 		labels,
 		labelFilter = $bindable(),
 		view = $bindable(),
-		tiles = true,
-		sticky = true,
-		flush = false,
 		colorBy,
 		groupBy,
 		onColorBy,
@@ -38,7 +35,6 @@
 		onStartSelect,
 		onCancelSelect,
 		onNew,
-		trailing,
 		sort,
 		onUpdateLabel,
 		onDeleteLabel,
@@ -52,11 +48,6 @@
 		labels: Label[];
 		labelFilter: Set<string>;
 		view: ViewMode;
-		/** Whether the tiles option is offered (not below the mobile breakpoint). */
-		tiles?: boolean;
-		/** Off where the page does not scroll: a stuck bar would then paint over
-		 *  whatever follows it instead of staying reachable. */
-		sticky?: boolean;
 		colorBy: Dimension;
 		groupBy: Dimension;
 		onColorBy: (v: Dimension) => void;
@@ -67,13 +58,8 @@
 		onCancelSelect: () => void;
 		// Absent when the docked spawn panel replaces the "+ New" button.
 		onNew?: () => void;
-		// Bar-level extras the page owns, e.g. the tiles overflow chip, which must
-		// cost no vertical space of its own above the grid.
-		trailing?: Snippet;
 		// The page's sort control; `true` renders it as ⋯ menu rows below the fold.
 		sort?: Snippet<[boolean]>;
-		// Tiles measure their own area: the bar must not leave a gap below it.
-		flush?: boolean;
 		onUpdateLabel?: (labelId: string, patch: { name?: string; color?: string }) => Promise<Label>;
 		onDeleteLabel?: (labelId: string) => void | Promise<void>;
 		scopeMachine?: string | null;
@@ -115,7 +101,7 @@
 	{#if hasFeature('organising')}
 		<LabelFilter {menu} {labels} bind:selected={labelFilter} onUpdate={onUpdateLabel} onDelete={onDeleteLabel} />
 	{/if}
-	<ViewPicker {menu} {tiles} bind:view />
+	<ViewPicker {menu} bind:view />
 {/snippet}
 {#snippet selectControl()}
 	{#if selecting}
@@ -129,7 +115,7 @@
 	{/if}
 {/snippet}
 
-<div class="bar row" class:sticky class:flush class:no-search={!searchable} bind:this={barEl}>
+<div class="bar row" class:no-search={!searchable} bind:this={barEl}>
 	<span class="title-wrap">
 		<Heading level={1} size="xl">{m.sessions_title()}</Heading>
 	</span>
@@ -150,7 +136,6 @@
 	{/if}
 	<span class="ctl-item lead"><SectionFilter bind:sections bind:startedBy /></span>
 	{#if sort && !narrow}<span class="ctl-item">{@render sort(false)}</span>{/if}
-	{#if trailing}<span class="ctl-item">{@render trailing()}</span>{/if}
 	<!-- Above the fold the foldable controls render inline as bar-level flex items
 	     (display:contents); below it they move into the ⋯ menu instead. -->
 	{#if !narrow}
@@ -204,21 +189,10 @@
 <style>
 	/* Sticky under the fixed app header so the controls stay reachable on long
 	   lists without scrolling back up. */
-	.bar.sticky {
+	.bar {
 		position: sticky;
 		top: calc(var(--header-h) + var(--safe-top));
 		z-index: 6;
-	}
-	/* Tiles: the row's one unit of padding moves from under the title to above
-	   it, so the bar's height — the grid's height budget — is unchanged. Tiles
-	   is a bleed route with no Container, so the bar carries the page gutter. */
-	.bar.flush {
-		margin-bottom: 0;
-		padding-top: var(--sp-2);
-		padding-bottom: 0;
-		padding-inline: max(var(--sp-4), var(--safe-left)) max(var(--sp-4), var(--safe-right));
-	}
-	.bar {
 		margin-bottom: var(--sp-4);
 		/* Pad the bottom only: top padding would drop the title below the header
 		   baseline every other page aligns to. */

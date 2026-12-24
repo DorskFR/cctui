@@ -41,6 +41,7 @@ pub mod sealed_env;
 pub mod session_emoji;
 pub mod session_overrides;
 pub mod session_viewers;
+pub mod session_voice;
 pub mod spawn_labels;
 pub mod store;
 pub mod targets;

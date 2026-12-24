@@ -113,6 +113,7 @@ function harness(
 		playingElsewhere?: () => boolean;
 		sentSound?: boolean;
 		multi?: boolean;
+		voiceOf?: (id: string) => string | undefined;
 		moved?: (id: string, name: string) => void;
 		talk?: (event: TalkEvent) => void;
 	} = {}
@@ -157,6 +158,7 @@ function harness(
 		playingElsewhere: opts.playingElsewhere,
 		tones,
 		moved: opts.moved,
+		voiceOf: opts.voiceOf,
 		talk: opts.talk,
 		wakeLock: async () => release,
 		prefs: () => ({
@@ -2087,5 +2089,112 @@ describe('LiveVoice with several sessions', () => {
 		expect(h.socket?.url).toContain('session=b&multi=true');
 		h.voice.stop();
 		vi.useRealTimers();
+	});
+});
+
+describe('a voice of its own for a session', () => {
+	const modes = (h: ReturnType<typeof harness>) => h.socket?.asked('mode');
+
+	it('is asked for at the start and changes during live voice, for the next sentence', async () => {
+		let own: string | undefined = 'juno';
+		const h = harness({ voiceOf: () => own });
+		void h.voice.start('a');
+		h.socket?.open();
+		await h.settle();
+		expect(modes(h)).toMatchObject([{ voice: 'juno' }]);
+		h.voice.syncVoice();
+		expect(modes(h), 'nothing changed').toHaveLength(1);
+		own = 'harper';
+		h.voice.syncVoice();
+		expect(modes(h)?.[1]).toEqual({ type: 'mode', voice: 'harper' });
+		own = undefined;
+		h.voice.syncVoice();
+		expect(modes(h)?.[2], "back on the user's").toEqual({ type: 'mode', voice: 'af_sky' });
+	});
+
+	it('goes with its place in the roster when there are several', async () => {
+		let own: string | undefined;
+		const h = harness({ multi: true, voiceOf: (id) => (id === 'a' ? own : undefined) });
+		void h.voice.start('a');
+		h.socket?.open();
+		await h.settle();
+		own = 'harper';
+		h.voice.syncVoice();
+		h.voice.syncVoice();
+		const rosters = h.socket?.asked('roster') as unknown as { sessions: { id: string; voice?: string }[] }[];
+		expect(rosters.map((r) => r.sessions.map((s) => s.voice))).toEqual([
+			[undefined, 'juno'],
+			['harper', 'juno']
+		]);
+		expect(modes(h)).toMatchObject([{ voice: 'af_sky' }]);
+	});
+
+	it('is known of each line that sounds', async () => {
+		const h = harness({ multi: true });
+		void h.voice.start('a');
+		h.socket?.open();
+		await h.settle();
+		h.socket?.frame({ type: 'speak_start', line_id: '1-1', text: 'Hi.', session_id: 'b', voice: 'juno' });
+		h.line('1-1');
+		expect(h.voice.sounding).toEqual({ session: 'b', text: 'Hi.', voice: 'juno' });
+	});
+});
+
+describe('a microphone to be opened with other settings', () => {
+	async function listening() {
+		const h = harness();
+		void h.voice.start('a');
+		h.socket?.open();
+		await h.settle();
+		expect(h.opened).toHaveLength(1);
+		return h;
+	}
+
+	it('closes and opens again at once while nobody speaks, sending what was being said', async () => {
+		const h = await listening();
+		h.cb?.onSpeechStart();
+		h.cb?.onFrame(new Float32Array(20).fill(0.3), 0.9);
+		h.voice.micChanged();
+		await h.settle();
+		expect(h.vad.destroy).toHaveBeenCalledOnce();
+		expect(h.opened).toHaveLength(2);
+		expect(h.socket?.asked('send_now')).toHaveLength(1);
+	});
+
+	it('waits for the end of a reply', async () => {
+		const h = await listening();
+		h.player.playing = true;
+		h.idle(false);
+		h.voice.micChanged();
+		await h.settle();
+		expect(h.vad.destroy).not.toHaveBeenCalled();
+		h.player.playing = false;
+		h.idle(true);
+		await h.settle();
+		expect(h.opened).toHaveLength(2);
+	});
+
+	it('stays closed while muted and opens anew on unmute', async () => {
+		const h = await listening();
+		h.voice.setMuted(true);
+		h.voice.micChanged();
+		await h.settle();
+		expect(h.opened).toHaveLength(1);
+		h.voice.setMuted(false);
+		await h.settle();
+		expect(h.opened).toHaveLength(2);
+	});
+
+	it('opens only once the old one is closed', async () => {
+		const h = await listening();
+		let closed = () => {};
+		h.vad.destroy.mockReturnValue(new Promise<void>((r) => (closed = r)));
+		h.voice.micChanged();
+		await h.settle();
+		expect(h.opened).toHaveLength(1);
+		closed();
+		await h.settle();
+		await h.settle();
+		expect(h.opened).toHaveLength(2);
 	});
 });

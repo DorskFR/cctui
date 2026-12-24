@@ -72,7 +72,6 @@
 		onResume,
 		onFollowup,
 		onfollowupstarted,
-		compact = false,
 		voiceEnabled = false,
 		live,
 		onvoicelive,
@@ -94,8 +93,6 @@
 		onFollowup?: (instruction?: string, files?: File[]) => void;
 		/** The server took a follow-up of this session. */
 		onfollowupstarted?: (res: FollowupResponse, instruction: string, reason: FollowupReason) => void;
-		/** Tile chrome: one line of input until it takes focus. */
-		compact?: boolean;
 		/** The instance transcribes speech: show dictation. */
 		voiceEnabled?: boolean;
 		live?: LiveVoice;
@@ -108,8 +105,6 @@
 
 	let focused = $state(false);
 	const voiceLive = $derived(live?.active === true);
-	// Folded: a tile's composer before it takes focus — the input line alone.
-	const folded = $derived.by(() => compact && !focused && !voiceLive && !dictation.active);
 	$effect(() => {
 		if (archived && voiceLive) onvoicelive?.();
 	});
@@ -533,7 +528,6 @@
 	{@attach composerClearance}
 	{@attach pickGuard}
 	class:dropping={att.dragActive}
-	class:compact
 	onfocusin={() => {
 		focused = true;
 		pushToTalk.focus(mediaButton);
@@ -551,14 +545,14 @@
 		<!-- Failed sends surface inline on the message bubble itself (red +
 		     Retry), so there's no separate composer banner. -->
 		{#if schedulingOn}
-			<div class="scheduled" class:hidden={folded} bind:this={scheduledEl}><ScheduledMessages sessionId={session.id} {archived} /></div>
+			<div class="scheduled" bind:this={scheduledEl}><ScheduledMessages sessionId={session.id} {archived} /></div>
 		{/if}
 		{#if supportsAttachments && (att.files.length || att.images.pending.length)}
 			<div class="attachments">
 				<AttachmentList {att} />
 			</div>
 		{/if}
-		{#if coldOffer && !folded}
+		{#if coldOffer}
 			<div class="cold-offer" data-testid="cold-offer">
 				<Text tone="muted" size="sm">
 					{#if route === 'launch'}
@@ -580,13 +574,11 @@
 				/>
 			</div>
 		{/if}
-		{#if offline && !folded}
+		{#if offline}
 			<MachineOfflineNotice machine={offline} />
 		{/if}
-		{#if !folded}
-			<RedactedChips text={input} bind:revealed />
-			<SpeechCapsHint />
-		{/if}
+		<RedactedChips text={input} bind:revealed />
+		<SpeechCapsHint />
 		{#snippet leadingTools()}
 			<span class="tools" bind:offsetWidth={leadW}>
 				{#if supportsAttachments}
@@ -617,14 +609,14 @@
 					/>
 				{/if}
 				{#if voiceEnabled}
-					<VoiceControls {dictation} live={voiceLive ? live : undefined} onlive={onvoicelive} />
+					<VoiceControls {dictation} {session} live={voiceLive ? live : undefined} onlive={onvoicelive} />
 				{/if}
 			</span>
 		{/snippet}
 		<!-- The `#` session-mention panel opens as a dropup above the field
 		     (the composer is pinned to the bottom of the drawer). -->
 		<div class="field">
-			<InputGroup leading={(supportsAttachments || voiceEnabled) && !folded ? leadingTools : undefined}>
+			<InputGroup leading={supportsAttachments || voiceEnabled ? leadingTools : undefined}>
 				<PromptField
 					att={supportsAttachments ? att : undefined}
 					bind:value={input}
@@ -719,14 +711,6 @@
 		.composer {
 			padding: var(--sp-2) var(--sp-2) calc(var(--sp-2) + var(--safe-bottom));
 		}
-	}
-	/* A tile's composer is one line of chrome until the user means to type. */
-	.composer.compact {
-		gap: var(--sp-1);
-		padding: var(--sp-1) var(--sp-2) calc(var(--sp-1) + var(--safe-bottom));
-	}
-	.hidden {
-		display: none;
 	}
 	.scheduled:empty {
 		display: none;

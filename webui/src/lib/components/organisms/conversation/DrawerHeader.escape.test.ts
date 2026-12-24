@@ -24,7 +24,7 @@ function pressOnHeader(e: KeyboardEvent) {
 	if (!escapeHeldByLayer(e)) {
 		runHeaderKey(
 			e,
-			{ active: true, renaming: false, archived: false, canSearch: false, archiveShortcut: false },
+			{ renaming: false, archived: false, canSearch: false, archiveShortcut: false },
 			{ onstoparchive: () => {}, onescapeaction: close }
 		);
 	}

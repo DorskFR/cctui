@@ -33,6 +33,7 @@ describe('welcome spec', () => {
 			'to-sessions',
 			'sessions',
 			'start',
+			'to-user-menu',
 			'to-settings',
 			'to-accounts',
 			'to-accounts-mobile',
@@ -47,11 +48,12 @@ describe('welcome spec', () => {
 
 	it('changes page by asking the user to click the nav, not by interrupting', () => {
 		// Only the closing hop to the guides page declares a route; every other
-		// screen is reached by the user clicking the nav item the step points at.
+		// screen is reached by the user clicking what the step points at.
 		const hops = pub.steps.filter((s) => s.id.startsWith('to-'));
 		expect(hops.map((s) => [s.id, s.target])).toEqual([
 			['to-sessions', 'nav[sessions]'],
-			['to-settings', 'nav[settings]'],
+			['to-user-menu', 'user-menu'],
+			['to-settings', 'user-menu-item[settings]'],
 			['to-accounts', 'settings-nav[accounts]'],
 			['to-accounts-mobile', 'settings-tab[accounts]'],
 			['to-users', 'settings-nav[users]'],

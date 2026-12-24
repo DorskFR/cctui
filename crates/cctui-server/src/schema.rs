@@ -393,6 +393,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "session_overrides",
         sql: include_str!("../schema/0062_session_overrides.sql"),
     },
+    Migration {
+        version: 63,
+        name: "session_voice",
+        sql: include_str!("../schema/0063_session_voice.sql"),
+    },
 ];
 
 /// Expand a core installation, or adopt the already migrated full schema.
@@ -742,7 +747,7 @@ mod tests {
             drop(conn);
             let versions: Vec<i64> =
                 installations(&pool, "workspace").await.into_iter().map(|(v, _)| v).collect();
-            assert_eq!(versions.last(), Some(&62));
+            assert_eq!(versions.last(), Some(&63));
             assert!(installations(&pool, super::SEARCH_PACKAGE).await.is_empty());
             assert_eq!(search_text_objects(&pool).await, (false, false, 0, false));
             assert_eq!(insert_and_read_plain_event(&pool).await, "t");

@@ -7,16 +7,16 @@ import { isNavActive, navItems } from './navItems';
 const PLUGIN_PAGE = [{ href: '/apps/ghreview', label: 'Review', iconName: 'pull-request' as const }];
 
 describe('navItems', () => {
-	it('lists the route tabs with sessions second and settings last', () => {
+	it('lists the route tabs with sessions second and no settings, which lives in the user menu', () => {
 		const hrefs = navItems().map((i) => i.href);
 		expect(hrefs[0]).toBe('/');
 		expect(hrefs[1]).toBe('/sessions');
-		expect(hrefs.at(-1)).toBe('/settings');
+		expect(hrefs).not.toContain('/settings');
 	});
 
 	it('ends the built-in run at accounts, context, schedules and webhooks: the rest lives under Settings', () => {
 		const hrefs = navItems().map((i) => i.href);
-		expect(hrefs).toEqual(['/', '/sessions', '/bookmarks', '/accounts', '/context', '/schedules', '/webhooks', '/settings']);
+		expect(hrefs).toEqual(['/', '/sessions', '/bookmarks', '/accounts', '/context', '/schedules', '/webhooks']);
 	});
 
 	it('keeps access, dispatchers, events, the inbox and activity out of the nav', () => {
@@ -26,11 +26,11 @@ describe('navItems', () => {
 		}
 	});
 
-	it('inserts plugin pages before settings', () => {
+	it('puts plugin pages last', () => {
 		const hrefs = navItems({
 			pages: [{ href: '/apps/ghreview', label: 'Review', iconName: 'pull-request' }]
 		}).map((i) => i.href);
-		expect(hrefs.indexOf('/apps/ghreview')).toBe(hrefs.indexOf('/settings') - 1);
+		expect(hrefs.at(-1)).toBe('/apps/ghreview');
 	});
 
 	it('names a kit icon for every built-in entry', () => {
@@ -51,7 +51,7 @@ describe('navItems by announced features', () => {
 	it('drops bookmarks and plugin pages on a core server', () => {
 		setCapabilitiesForTest({ features: [], switchable: SWITCHABLE });
 		const hrefs = navItems({ pages: PLUGIN_PAGE }).map((i) => i.href);
-		expect(hrefs).toEqual(['/', '/sessions', '/accounts', '/settings']);
+		expect(hrefs).toEqual(['/', '/sessions', '/accounts']);
 	});
 
 	it('lists plugin pages with every feature on', () => {
@@ -65,8 +65,7 @@ describe('navItems by announced features', () => {
 			'/context',
 			'/schedules',
 			'/webhooks',
-			'/apps/ghreview',
-			'/settings'
+			'/apps/ghreview'
 		]);
 	});
 });

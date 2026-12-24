@@ -466,6 +466,7 @@ export type * from './VersionInfo';
 export type * from './ViewedMarkInfo';
 export type * from './VoiceClientMsg';
 export type * from './VoiceConfigInfo';
+export type * from './VoiceOverride';
 export type * from './VoiceServerMsg';
 export type * from './VoiceSession';
 export type * from './VoiceSpeakRequest';

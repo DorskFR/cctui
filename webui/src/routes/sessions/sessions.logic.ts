@@ -59,8 +59,6 @@ export const matchesStartedBy = (s: SessionListItem, by: StartedBy): boolean =>
 export const matchesUnreadFilter = (s: SessionListItem, sections: Set<Section>): boolean =>
 	!sections.has('unread') || (s.unread_count ?? 0) > 0;
 export const DEFAULT_SECTIONS: Section[] = ['starred', 'live', 'dispatched'];
-// Tiles put every match on screen at once, so the dispatched swarm starts off.
-export const DEFAULT_TILE_SECTIONS: Section[] = ['starred', 'live'];
 const SECTION_FEATURE: Partial<Record<Section, Feature>> = { starred: 'organising', drafts: 'drafts' };
 
 const sectionOffered = (v: Section, has: (f: Feature) => boolean): boolean => {

@@ -2383,6 +2383,15 @@ pub const ROUTES: &[Route] = &[
         feature: Some(Feature::Automation),
     },
     Route {
+        id: "put_sessions_by_id_voice",
+        method: Method::Put,
+        path: "/sessions/{id}/voice",
+        summary: "Set or clear the voice and speed a session speaks with.",
+        request: Some("VoiceOverride"),
+        response: Some("SessionListItem"),
+        feature: Some(Feature::Voice),
+    },
+    Route {
         id: "post_sessions_by_id_fork",
         method: Method::Post,
         path: "/sessions/{id}/fork",

@@ -34,9 +34,7 @@ function make(over: Partial<SessionsListInputs> = {}) {
 		pinnedArchivedKids: () => [],
 		sections: () => sections,
 		groupBy: () => groupBy,
-		sort: () => sort,
-		sortDir: () => 'desc',
-		sectionSort: () => ({ sort: inputs.sort(), sortDir: inputs.sortDir() }),
+		sectionSort: () => ({ sort, sortDir: 'desc' }),
 		matchesLabel: () => true,
 		matchesClient: () => true,
 		renderedOrder: () => order,
@@ -114,10 +112,10 @@ describe('SessionsListController — buckets', () => {
 			session({ id: 'old', bucket: 'working', registered_at: '2020-01-01T00:00:00Z' }),
 			session({ id: 'new', bucket: 'working', registered_at: '2024-01-01T00:00:00Z' })
 		];
-		const desc = make({ sort: () => 'created', sortDir: () => 'desc' });
+		const desc = make({ sectionSort: () => ({ sort: 'created', sortDir: 'desc' }) });
 		desc.setItems(rows);
 		expect(working(desc.ctl).map((s) => s.id)).toEqual(['new', 'old']);
-		const asc = make({ sort: () => 'created', sortDir: () => 'asc' });
+		const asc = make({ sectionSort: () => ({ sort: 'created', sortDir: 'asc' }) });
 		asc.setItems(rows);
 		expect(working(asc.ctl).map((s) => s.id)).toEqual(['old', 'new']);
 	});
@@ -222,43 +220,6 @@ describe('SessionsListController — multi-select', () => {
 		expect(ctl.selecting).toBe(false);
 		expect(ctl.selected.size).toBe(0);
 		expect(ctl.anchorId).toBeNull();
-	});
-});
-
-describe('SessionsListController — tile rows', () => {
-	it('is one flat sorted run, not the bucket groups', () => {
-		const { ctl, setItems, setSort } = make();
-		setSort('name');
-		setItems([
-			session({ id: 'b', name: 'beta', bucket: 'done' }),
-			session({ id: 'a', name: 'alpha', bucket: 'working' }),
-			session({ id: 'c', name: 'gamma', pinned: true })
-		]);
-		expect(ctl.tileRows.map((s) => s.id)).toEqual(['c', 'b', 'a']);
-	});
-
-	it('never includes an archived or draft session', () => {
-		const { ctl, setItems } = make();
-		setItems([
-			session({ id: 'live' }),
-			session({ id: 'gone', status: 'archived' }),
-			session({ id: 'draft', status: 'draft' })
-		]);
-		expect(ctl.tileRows.map((s) => s.id)).toEqual(['live']);
-	});
-
-	it('drops dispatched rows while their section is off', () => {
-		const { ctl, setItems, setSections } = make();
-		setSections(new Set<Section>(['starred', 'live']));
-		setItems([session({ id: 'live' }), session({ id: 'disp', machine_kind: 'dispatch' })]);
-		expect(ctl.tileRows.map((s) => s.id)).toEqual(['live']);
-	});
-
-	it('brings dispatched rows back once their section is on', () => {
-		const { ctl, setItems, setSections } = make();
-		setSections(new Set<Section>(['starred', 'live', 'dispatched']));
-		setItems([session({ id: 'live' }), session({ id: 'disp', machine_kind: 'dispatch' })]);
-		expect(ctl.tileRows.map((s) => s.id).sort()).toEqual(['disp', 'live']);
 	});
 });
 

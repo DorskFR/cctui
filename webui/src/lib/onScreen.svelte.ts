@@ -9,7 +9,7 @@ function count(id: string, by: number) {
 	else shown.delete(id);
 }
 
-/** Whether a conversation of this session can be seen, as the open one or as a tile. */
+/** Whether a conversation of this session can be seen. */
 export const isOnScreen = (id: string): boolean => shown.has(id);
 
 /** Marks the element as the conversation of `id`, while it is in view. */

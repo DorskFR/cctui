@@ -37,7 +37,6 @@ describe('drawer back control', () => {
 
 	it('is rendered only when the shell has something to go back to', () => {
 		expect(header).toContain('{#if onclose}');
-		expect(header).not.toContain("chrome === 'tile' ? 'x' : 'chevron-left'");
 	});
 
 	it('stays a quiet affordance — no chip box, no oversized glyph', () => {

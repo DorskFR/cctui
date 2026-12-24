@@ -36,13 +36,9 @@
 		onNewFromScript,
 		onFollowup,
 		onNavigate,
-		chrome = 'drawer',
-		active = true,
-		maximized = false,
-		onmaximize
+		chrome = 'drawer'
 	}: {
 		session: SessionListItem;
-		/** Omitted in a tile, which has nothing to close back to. */
 		onclose?: () => void;
 		highlight?: string[];
 		/** Causal seq of the matched message when opened from a search hit. */
@@ -52,10 +48,6 @@
 		/** Open another session in place, e.g. a fresh fork. */
 		onNavigate?: (sessionId: string) => void;
 		chrome?: ConversationChrome;
-		/** Only the active pane answers the window keyboard chords. */
-		active?: boolean;
-		maximized?: boolean;
-		onmaximize?: () => void;
 	} = $props();
 
 	const p = new PaneModel({
@@ -87,7 +79,6 @@
 	const archived = $derived(p.archived);
 	const lines = $derived(p.lines);
 	const terminalOpen = $derived(p.terminalOpen);
-	const tile = $derived(chrome === 'tile');
 	const waitingSince = $derived(session.last_message_at ? Date.parse(session.last_message_at) : null);
 	const showStatusBadge = $derived(session.status === 'new' || session.status === 'archived');
 
@@ -166,9 +157,6 @@
 				isCodexSession={p.isCodexSession}
 				livenessClass={livenessClass(session)}
 				{showStatusBadge}
-				{maximized}
-				compact={tile}
-				{onmaximize}
 				{onclose}
 				onrename={sa.rename}
 				onsetmodel={sa.setModel}
@@ -177,8 +165,6 @@
 				onexport={sa.export}
 				onsearch={searchable ? () => search.openBar() : undefined}
 				onescape={search.escape}
-				onescapeaction={tile && stream.working ? sa.interrupt : undefined}
-				shortcuts={active}
 				onfork={canFork ? fork.openDialog : undefined}
 				onfollowup={canFollowup ? () => followup() : undefined}
 				onforkselect={forkable ? forkSelect.toggleMode : undefined}
@@ -198,23 +184,21 @@
 				onclearroom={hasFeature('rooms') ? p.clearRoom : undefined}
 			/>
 
-			{#if !tile}
-				<DrawerToolbar
-					bind:view={p.view}
-					autoApprove={session.auto_approve}
-					ontoggleAuto={sa.toggleAutoApprove}
-					{terminalOpen}
-					ontoggleTerminal={canTerminal ? () => (p.terminalOpen = !terminalOpen) : undefined}
-					plugins={plugins.buttons}
-					pins={pins.pins}
-					{lines}
-					onjumpseq={organising ? (seq) => void pins.ensureSeqVisible(seq) : undefined}
-					onunpin={organising ? pins.unpinSeq : undefined}
-					sessionId={session.id}
-					contextAttachable={!archived && p.owned}
-					thread={hasFeature('automation') ? { session, onjump: p.thread.open } : undefined}
-				/>
-			{/if}
+			<DrawerToolbar
+				bind:view={p.view}
+				autoApprove={session.auto_approve}
+				ontoggleAuto={sa.toggleAutoApprove}
+				{terminalOpen}
+				ontoggleTerminal={canTerminal ? () => (p.terminalOpen = !terminalOpen) : undefined}
+				plugins={plugins.buttons}
+				pins={pins.pins}
+				{lines}
+				onjumpseq={organising ? (seq) => void pins.ensureSeqVisible(seq) : undefined}
+				onunpin={organising ? pins.unpinSeq : undefined}
+				sessionId={session.id}
+				contextAttachable={!archived && p.owned}
+				thread={hasFeature('automation') ? { session, onjump: p.thread.open } : undefined}
+			/>
 
 			{#if search.open && searchable}
 				<ConversationSearchBar {search} />
@@ -322,19 +306,16 @@
 					onFollowup={canFollowup ? followup : undefined}
 					onResume={harnessResumes ? sa.resume : undefined}
 					onfollowupstarted={p.thread.started}
-					compact={tile}
 					carriesDraft={(from, to) => p.line.members.has(from) && p.line.members.has(to)}
 				/>
 			{/key}
 		</Dropzone>
 	</div>
 
-	<PaneOverlays {p} {canFork} contained={tile} />
+	<PaneOverlays {p} {canFork} />
 </div>
 
 <style>
-	/* The positioning context every overlay inside the pane resolves against:
-	   a tile is one of nine, so nothing may be centred on the viewport. */
 	.conv-pane {
 		position: relative;
 		height: 100%;

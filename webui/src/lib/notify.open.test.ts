@@ -18,7 +18,7 @@ describe('notify open-session set', () => {
 		const second = notify.holdOpen('dup');
 		expect([...notify.openSessionIds]).toEqual(['dup']);
 		first();
-		expect([...notify.openSessionIds], 'a tile still shows it').toEqual(['dup']);
+		expect([...notify.openSessionIds], 'another pane still shows it').toEqual(['dup']);
 		second();
 		expect([...notify.openSessionIds]).toEqual([]);
 	});

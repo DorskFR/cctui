@@ -22,7 +22,7 @@ function set(name: string, among: { clear: number }[]) {
 }
 
 /** How far a composer reaches up from the viewport bottom; one in the upper
- *  half of the screen (a top tile) does not hold the toasts up. */
+ *  half of the screen does not hold the toasts up. */
 export function clearanceOf(rect: Pick<DOMRect, 'top' | 'bottom' | 'height'>, viewportH: number): number {
 	if (rect.height <= 0 || rect.bottom < viewportH / 2) return 0;
 	return Math.max(0, Math.round(viewportH - rect.top));
@@ -30,7 +30,7 @@ export function clearanceOf(rect: Pick<DOMRect, 'top' | 'bottom' | 'height'>, vi
 
 /** Publishes on the document element how high the mounted composers reach, so
  *  what floats at the bottom can sit above them: `--composer-clear` over all of
- *  them, `--composer-row-clear` over the bottom row alone (tiles stack rows). */
+ *  them, `--composer-row-clear` over the bottom row alone. */
 export const composerClearance: Attachment<HTMLElement> = (el) => publishes(el, () => true);
 
 /** The same for a bar that sticks to the bottom edge, while it does. */

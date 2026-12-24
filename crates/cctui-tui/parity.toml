@@ -1459,6 +1459,12 @@ tui = "waived"
 reason = "the auto follow-up override is set from the webui session menu"
 
 [[route]]
+id = "put_sessions_by_id_voice"
+# PUT /sessions/{id}/voice — Set or clear the voice and speed a session speaks with.
+tui = "waived"
+reason = "the TUI plays no speech"
+
+[[route]]
 id = "post_sessions_by_id_fork"
 # POST /sessions/{id}/fork — Fork a session into a new one.
 tui = "handled"
