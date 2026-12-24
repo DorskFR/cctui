@@ -7,6 +7,7 @@
 		capFromBar,
 		capToBar,
 		isDenseWidth,
+		paceOk,
 		resetIn,
 		resetInShort,
 		USAGE_LABEL_W,
@@ -172,6 +173,7 @@
 						mono
 						width="5rem"
 						bind:value={paceCap}
+						invalid={!paceOk(paceCap)}
 						placeholder="e.g. 1.5"
 					/>
 				</label>

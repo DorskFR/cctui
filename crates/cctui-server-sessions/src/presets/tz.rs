@@ -6,6 +6,8 @@ use super::cron::{self, Schedule};
 pub const UTC: &str = "UTC";
 const STEP_MINUTES: i64 = 15;
 const FIRST_WINDOW_DAYS: i64 = 8;
+/// A change just before the start still decides which times were skipped or had passed.
+const LOOKBACK_DAYS: i64 = 2;
 
 /// A zone's UTC offset over a window: the offset at its start, then each change.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,19 +27,6 @@ impl Zone {
     pub const fn new(changes: Vec<(DateTime<Utc>, i32)>) -> Self {
         Self { changes }
     }
-
-    fn offset_at(&self, at: DateTime<Utc>) -> i32 {
-        let before = self.changes.iter().rev().find(|(from, _)| *from <= at);
-        before.or_else(|| self.changes.first()).map_or(0, |(_, offset)| *offset)
-    }
-
-    fn first_change_in(
-        &self,
-        after: DateTime<Utc>,
-        until: DateTime<Utc>,
-    ) -> Option<(DateTime<Utc>, i32)> {
-        self.changes.iter().skip(1).copied().find(|(at, _)| *at > after && *at <= until)
-    }
 }
 
 fn local(at: DateTime<Utc>, offset: i32) -> NaiveDateTime {
@@ -51,25 +40,32 @@ fn instant(wall: NaiveDateTime, offset: i32) -> DateTime<Utc> {
 /// A wall-clock time the clock skips fires once, shifted by the skipped span.
 /// A wall-clock time the clock repeats fires on its first pass only, unless the
 /// schedule runs every hour.
+///
+/// Each offset covers a stretch of wall-clock time: from the later of the two readings at the
+/// change that began it (a repeated time belongs to the first pass) to the later of the two at
+/// the change that ends it (a skipped time is still read with the old offset).
 #[must_use]
 pub fn next_fire(schedule: &Schedule, zone: &Zone, after: DateTime<Utc>) -> Option<DateTime<Utc>> {
-    let mut cursor = after;
-    let mut offset = zone.offset_at(after);
-    let mut from = local(after, offset);
-    loop {
-        let wall = schedule.next_after_naive(from)?;
-        let fire = instant(wall, offset);
-        let Some((change, shifted)) = zone.first_change_in(cursor, fire) else {
-            return Some(fire);
-        };
-        if shifted > offset && wall < local(change, shifted) {
-            return Some(fire);
+    let mut best: Option<DateTime<Utc>> = None;
+    let mut previous: Option<i32> = None;
+    for (i, &(start, offset)) in zone.changes.iter().enumerate() {
+        if best.is_some_and(|at| at <= start) {
+            break;
         }
-        let repeated = shifted < offset && !schedule.any_hour();
-        from = local(change, if repeated { offset } else { shifted }) - Duration::minutes(1);
-        cursor = change;
-        offset = shifted;
+        let mut from = local(after, offset);
+        if let Some(previous) = previous {
+            let first = if schedule.any_hour() { offset } else { offset.max(previous) };
+            from = from.max(local(start, first) - Duration::minutes(1));
+        }
+        previous = Some(offset);
+        let end = zone.changes.get(i + 1).map(|&(end, next)| local(end, offset.max(next)));
+        let wall = schedule.next_after_naive(from)?;
+        if end.is_none_or(|end| wall < end) {
+            let fire = instant(wall, offset);
+            best = Some(best.map_or(fire, |at| at.min(fire)));
+        }
     }
+    best
 }
 
 pub async fn exists(pool: &PgPool, name: &str) -> sqlx::Result<bool> {
@@ -118,11 +114,12 @@ pub async fn next_fire_in(
     if timezone == UTC {
         return Ok(schedule.next_after(after));
     }
+    let from = after - Duration::days(LOOKBACK_DAYS);
     let near = after + Duration::days(FIRST_WINDOW_DAYS);
-    let found = next_fire(&schedule, &zone(pool, timezone, after, near).await?, after);
+    let found = next_fire(&schedule, &zone(pool, timezone, from, near).await?, after);
     match found {
         Some(at) if at + Duration::days(1) > near => {
-            let wide = zone(pool, timezone, after, at + Duration::days(2)).await?;
+            let wide = zone(pool, timezone, from, at + Duration::days(2)).await?;
             Ok(next_fire(&schedule, &wide, after))
         }
         found => Ok(found),
@@ -188,5 +185,15 @@ mod tests {
             "a far fire is recomputed over a window that reaches it"
         );
         assert_eq!(next("Europe/Paris", "0 0 30 2 *", friday).await, None);
+        assert_eq!(
+            next("America/New_York", "30 1 * * *", at(2026, 11, 1, 6, 10)).await,
+            Some(at(2026, 11, 2, 6, 30)),
+            "asked in the repeated hour: 1:30 has already passed once"
+        );
+        assert_eq!(
+            next("America/New_York", "30 2 * * *", at(2026, 3, 8, 7, 10)).await,
+            Some(at(2026, 3, 8, 7, 30)),
+            "asked in the hour after the skipped one"
+        );
     }
 }

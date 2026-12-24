@@ -670,11 +670,12 @@ impl App {
             }
             return;
         }
-        if self.selected_index != anchor.index {
+        let flat = self.flattened_sessions();
+        // A row past the end was pulled back by `reshape`, nobody moved it.
+        if self.selected_index != anchor.index && anchor.index < flat.len() {
             return;
         }
         let Some(id) = anchor.id.as_deref() else { return };
-        let flat = self.flattened_sessions();
         if flat.get(self.selected_index).is_some_and(|s| s.id == id) {
             return;
         }
@@ -738,3 +739,6 @@ impl Default for App {
         Self::new()
     }
 }
+
+#[cfg(test)]
+mod every_case;
