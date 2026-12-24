@@ -71,9 +71,6 @@
 			"no-raw-font": 1,
 			"spacing-scale": 1
 		},
-		"src/lib/components/organisms/ConversationDock.svelte": {
-			"spacing-scale": 5
-		},
 		"src/lib/components/organisms/ConversationDrawer.svelte": {
 			"no-raw-color": 1
 		},
@@ -82,6 +79,9 @@
 		},
 		"src/lib/components/organisms/DispatchersPanel.svelte": {
 			"no-raw-font": 1
+		},
+		"src/lib/components/organisms/DockGrip.svelte": {
+			"spacing-scale": 5
 		},
 		"src/lib/components/organisms/Header.svelte": {
 			"spacing-scale": 1
@@ -297,15 +297,9 @@
 		"src/lib/components/organisms/spawn/SpawnDock.host.test.svelte": {
 			"no-raw-control": 3
 		},
-		"src/lib/components/organisms/spawn/SpawnDock.svelte": {
-			"spacing-scale": 5
-		},
 		"src/lib/components/organisms/spawn/SpawnFooter.svelte": {
 			"no-raw-control": 1,
 			"no-raw-font": 1
-		},
-		"src/lib/components/organisms/statsdock/StatsDock.svelte": {
-			"spacing-scale": 5
 		},
 		"src/lib/styles/app.css": {
 			"no-raw-color": 4,
