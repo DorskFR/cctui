@@ -46,7 +46,6 @@ pub(super) fn register(r: Routes) -> Routes {
         // as spawn, same body-limit ceiling.
         &[Method::POST],
         "/sessions/{id}/files",
-        "Attach files to a live session mid-conversation.",
         post(cctui_server_sessions::routes::spawn::stage_session_files::<crate::state::AppState>)
             .layer(DefaultBodyLimit::max(body_limit())),
         Authn::Bearer,

@@ -293,7 +293,6 @@ pub fn undelivered(err: &crate::bus::BusError, what: &str) -> AppError {
 
 /// The answer to a request whose command is on its way; the client awaits the
 /// `CommandResult` under `command_id`.
-#[must_use]
 pub fn dispatched(command_id: uuid::Uuid) -> (StatusCode, Json<cctui_proto::api::SpawnResponse>) {
     let sent = cctui_proto::api::SpawnResponse {
         command_id,
