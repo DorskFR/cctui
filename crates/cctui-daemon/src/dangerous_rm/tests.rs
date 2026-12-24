@@ -245,6 +245,7 @@ fn a_variable_is_a_new_file_only_when_that_is_sure() {
         ("f() { ls; }; M=$(mktemp) || exit 1", true),
         ("M=$(mktemp -d) && ls && ls 2>&1", true),
         ("ls && M=$(mktemp)", true),
+        ("[ -f x ] && [[ -f y ]] && cp {a,b} x {c,d}/{e,f}; M=$(mktemp)", true),
         ("ls &&\n# it's\n\nM=$(mktemp) && ls", true),
         ("ls | ls && \\\n  ls \\\n -l; M=$(mktemp)", true),
         ("if ls; then { ls; } fi; f() { ls {a,{b,c}}; }; M=$(mktemp)", true),
@@ -391,6 +392,15 @@ fn a_variable_is_a_new_file_only_when_that_is_sure() {
         "A\\B=/",
         "ev\\\nal \"$x\"",
         "echo {; }",
+        "{source,./env.sh}",
+        "true && {source,./env.sh}",
+        "ls & {source,./env.sh}",
+        "x=1 command {source,./env.sh}",
+        "if {source,./env.sh}; then ls; fi",
+        "ls && \\\n {source,./env.sh}",
+        "ev{al,x} y",
+        "ev?l \"$x\"",
+        "[e]val x",
         "echo }",
     ];
     let mut cases = 0;
@@ -403,7 +413,9 @@ fn a_variable_is_a_new_file_only_when_that_is_sure() {
     };
     for (set, sure) in sets {
         for (usage, passes) in uses {
-            check(format!("{set}; {usage}"), !(sure && passes));
+            // It may have been skipped: then a path behind it stands alone.
+            let skipped = set.starts_with("ls &&") && usage.contains("$M/");
+            check(format!("{set}; {usage}"), !(sure && passes && !skipped));
             check(format!("{usage}\n{set}"), true);
         }
         for other in between {
@@ -430,7 +442,7 @@ fn a_variable_is_a_new_file_only_when_that_is_sure() {
         [("D", false), ("d", false), ("_", true), ("TMP", true), ("kubeconfig", true)]
     {
         check(format!("false && {name}=$(mktemp -d); rm -rf ${name}"), refused);
-        check(format!("false && {name}=$(mktemp -d); rm -rf ${name}/a"), refused);
+        check(format!("false && {name}=$(mktemp -d); rm -rf ${name}/a"), true);
         check(format!("false && {name}=$(mktemp -d); rm -rf ${name}/etc/ssh"), true);
         check(format!("false || {name}=$(mktemp -d); rm -rf ${name}"), true);
     }

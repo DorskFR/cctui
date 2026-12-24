@@ -70,8 +70,10 @@ fn scan(command: &str, cwd: Option<&str>, changes_dir: &mut bool) -> Option<Dang
             if !flags_done && token.text.len() > 1 && token.text.starts_with('-') {
                 continue;
             }
-            let made =
-                |name: &str| *top && new_files.iter().any(|(set, n)| *set < at && *n == name);
+            let made = |name: &str, bare: bool| {
+                let holds = |file: &&NewFile| file.set_at < at && file.name == name;
+                *top && new_files.iter().find(holds).is_some_and(|file| bare || file.sure)
+            };
             if token.text.is_empty() || is_new_file(token, made, cwd) {
                 continue;
             }
@@ -85,7 +87,7 @@ fn scan(command: &str, cwd: Option<&str>, changes_dir: &mut bool) -> Option<Dang
 
 /// Whether `token` is a variable for which `made` holds, or a path below it that is no risk alone
 /// either: should `mktemp` fail, that is what `rm` gets.
-fn is_new_file(token: &Token, made: impl Fn(&str) -> bool, cwd: Option<&str>) -> bool {
+fn is_new_file(token: &Token, made: impl Fn(&str, bool) -> bool, cwd: Option<&str>) -> bool {
     if token.glob || token.cut || token.expansion != Expansion::Unprotected {
         return false;
     }
@@ -104,17 +106,26 @@ fn is_new_file(token: &Token, made: impl Fn(&str) -> bool, cwd: Option<&str>) ->
             && classify(&alone, false, cwd).is_none()
             && !in_a_system_folder
     };
-    made(name) && (rest.is_empty() || plain_path())
+    made(name, rest.is_empty()) && (rest.is_empty() || plain_path())
 }
 
 const fn in_name(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
 }
 
+/// A variable that `mktemp` set.
+struct NewFile<'a> {
+    name: &'a str,
+    /// Of the command that sets it.
+    set_at: usize,
+    /// That command runs for certain: if not, only the variable alone is harmless.
+    sure: bool,
+}
+
 /// The variables that hold what `mktemp` made in every command after the one they are listed with,
 /// or nothing: set there and nowhere else, by a command in this shell. Nothing is listed when the
 /// command holds anything that may set a variable without naming it.
-fn new_files<'a>(command: &'a str, segments: &'a [Segment]) -> Vec<(usize, &'a str)> {
+fn new_files<'a>(command: &'a str, segments: &'a [Segment]) -> Vec<NewFile<'a>> {
     let names =
         |name| words(command, name).any(|(before, _)| name != "PATH" || !before.ends_with('$'));
     if segments.iter().any(|s| may_set_any(&s.tokens))
@@ -132,10 +143,10 @@ fn new_files<'a>(command: &'a str, segments: &'a [Segment]) -> Vec<(usize, &'a s
         // Skipped, it leaves what the environment holds. No list knows all those names, but
         // none has one letter.
         After::And => name.len() == 1 && *name != "_",
-        After::Link | After::Other => false,
+        After::Link | After::Word | After::Other => false,
     })
     .filter(|(.., name)| set_once(command, name))
-    .map(|(at, _, name)| (at, name))
+    .map(|(set_at, after, name)| NewFile { name, set_at, sure: after == After::End })
     .collect()
 }
 
@@ -222,6 +233,7 @@ fn may_set_any(segment: &[Token]) -> bool {
             || word.starts_with(['<', '>'])
             || head.expansion != Expansion::None
             || head.text.contains('`')
+            || (head.glob && !matches!(word, "[" | "[["))
     };
     let plain = |t: &Token| {
         let name = t.text.split('=').next().unwrap_or_default();
@@ -401,6 +413,8 @@ enum After {
     And,
     /// `||`, `|`.
     Link,
+    /// `{a,b}`: the command goes on.
+    Word,
     Other,
 }
 
@@ -431,12 +445,20 @@ impl Place {
         let alone = next.is_none_or(|c| c.is_whitespace() || ";&|()<>".contains(c));
         let keyword = |t: &Token| !t.quoted && !t.cut && BEFORE.contains(&t.text.as_str());
         let is_block = alone && tokens.iter().all(|t| c == '{' && keyword(t));
+        // Of `{source,x}` and `ev{al,x}` the shell makes a command word.
+        let joined = tokens.iter().take_while(|t| t.text == "\n").count();
+        let words = &tokens[joined..];
+        let in_command_word = self.after != After::Word
+            && words.get(command_start(words)).is_none_or(|head| head.cut);
         self.end_command(tokens, to);
         if c == '{' && !alone {
             // `{a,b}`: what it holds is taken for a block, to be on the safe side.
+            self.lost |= in_command_word;
             self.open.push("{}");
+            self.after = After::Word;
         } else if c == '}' && self.open.last() == Some(&"{}") {
             self.close("{}");
+            self.after = After::Word;
         } else {
             self.lost |= !is_block;
             if c == '{' {
