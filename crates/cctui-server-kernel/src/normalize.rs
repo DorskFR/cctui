@@ -826,6 +826,8 @@ pub fn client_category(v: &Value) -> (&'static str, Option<String>) {
 }
 
 #[cfg(test)]
+mod every_case;
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1096,22 +1098,6 @@ mod tests {
         let p2 = json!({ "kind": "tool_result", "content": "ok" });
         let n2 = for_client("claude-code", "tool_use", p2).unwrap();
         assert_eq!(n2["error"], false);
-    }
-
-    #[test]
-    fn daemon_tool_result_surfaces_is_error_on_live_path() {
-        for (payload, want) in [
-            (json!({ "kind": "tool_result", "content": "boom", "is_error": true }), true),
-            (json!({ "kind": "tool_result", "content": "ok" }), false),
-        ] {
-            match to_agent_event("claude-code", "tool_use", &payload).unwrap() {
-                AgentEvent::ToolResult { error, kind, .. } => {
-                    assert_eq!(error, want);
-                    assert_eq!(kind, None);
-                }
-                other => panic!("expected ToolResult, got {other:?}"),
-            }
-        }
     }
 
     #[test]
@@ -1665,32 +1651,6 @@ mod tests {
     }
 
     #[test]
-    fn claude_tool_call_and_result_carry_the_tool_use_id_on_both_paths() {
-        let call = json!({ "id": "toolu_1", "tool": "Bash", "input": {} });
-        let result = json!({ "kind": "tool_result", "tool_use_id": "toolu_1", "content": "ok" });
-        assert_eq!(
-            for_client("claude-code", "tool_use", call.clone()).unwrap()["tool_use_id"],
-            "toolu_1"
-        );
-        assert_eq!(
-            for_client("claude-code", "tool_use", result.clone()).unwrap()["tool_use_id"],
-            "toolu_1"
-        );
-        match to_agent_event("claude-code", "tool_use", &call) {
-            Some(AgentEvent::ToolCall { tool_use_id, .. }) => {
-                assert_eq!(tool_use_id.as_deref(), Some("toolu_1"));
-            }
-            other => panic!("expected ToolCall, got {other:?}"),
-        }
-        match to_agent_event("claude-code", "tool_use", &result) {
-            Some(AgentEvent::ToolResult { tool_use_id, .. }) => {
-                assert_eq!(tool_use_id.as_deref(), Some("toolu_1"));
-            }
-            other => panic!("expected ToolResult, got {other:?}"),
-        }
-    }
-
-    #[test]
     fn a_tool_payload_without_an_id_maps_without_one() {
         let call = json!({ "tool": "Bash", "input": {} });
         assert!(
@@ -1753,15 +1713,6 @@ mod tests {
         match to_agent_event("codex", "tool_use", &p) {
             Some(AgentEvent::ToolCall { tool, .. }) => assert_eq!(tool, "shell"),
             other => panic!("expected ToolCall, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn claude_live_path_unaffected() {
-        let p = json!({ "role": "assistant", "text": "hello" });
-        match to_agent_event("claude-code", "message", &p) {
-            Some(AgentEvent::Text { content, .. }) => assert_eq!(content, "hello"),
-            other => panic!("expected Text, got {other:?}"),
         }
     }
 

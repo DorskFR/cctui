@@ -344,6 +344,10 @@ async fn roster(pool: &sqlx::PgPool, user_id: Uuid) -> Result<Vec<Named>, sqlx::
 mod tests {
     use super::*;
 
+    /// A sweep sends the messages of the whole database through its own bus, other
+    /// tests' included: tests that keep one run one at a time.
+    static SWEEPS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn only_the_users_own_open_sessions_can_be_named() {
         let Some(url) = crate::routes::gateway::test_db_url("voice_roster") else { return };
@@ -405,6 +409,7 @@ mod tests {
     /// that restarted while the follow-up was starting.
     #[tokio::test]
     async fn a_message_kept_through_a_restart_is_delivered_once() {
+        let _alone = SWEEPS.lock().await;
         let Some(url) = crate::routes::gateway::test_db_url("voice_kept") else { return };
         let pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(4)
@@ -515,6 +520,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_message_another_pod_took_without_answering_is_not_sent_again() {
+        let _alone = SWEEPS.lock().await;
         let Some(url) = crate::routes::gateway::test_db_url("voice_unanswered") else { return };
         let pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(2)

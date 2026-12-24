@@ -82,6 +82,16 @@ if [ "${1:-}" = test ]; then
       | select(.manifest_path | IN($m[]))
       | "\(.manifest_path)\t\(.executable)"')"
 
+  # Every HTTP client a test builds parses the whole certificate bundle. No test
+  # leaves the machine, so one certificate will do; an empty bundle is an error.
+  bundle=/etc/ssl/certs/ca-certificates.crt
+  if [ -z "${SSL_CERT_FILE:-}" ] && [ -r "$bundle" ]; then
+    one_cert="$(mktemp)"
+    trap 'rm -f "$one_cert"' EXIT
+    sed '/-END CERTIFICATE-/q' "$bundle" >"$one_cert"
+    export SSL_CERT_FILE="$one_cert" SSL_CERT_DIR=/nonexistent
+  fi
+
   failed=()
   if [ "$jobs" -le 1 ]; then
     while IFS=$'\t' read -r manifest exe; do
@@ -94,7 +104,7 @@ if [ "${1:-}" = test ]; then
     done <<<"$exes"
   else
     logs="$(mktemp -d)"
-    trap 'rm -rf "$logs"' EXIT
+    trap 'rm -rf "$logs" "${one_cert:-}"' EXIT
     declare -A label=() started=() logof=()
     running=0 n=0
     reap() {

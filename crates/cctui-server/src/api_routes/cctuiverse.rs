@@ -5,10 +5,10 @@
 use super::{GET, sess_read, sess_write};
 use crate::authz::Routes;
 use axum::http::Method;
-use axum::routing::{get, patch, post};
 use cctui_server_extras::routes::cctuiverse as h;
 use cctui_server_kernel::authz::Authn;
 use cctui_server_kernel::authz::Authz::{Authenticated, Human};
+use cctui_server_kernel::routing::{get, patch, post};
 
 const POST: Method = Method::POST;
 

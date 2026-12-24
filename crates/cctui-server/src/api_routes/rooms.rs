@@ -8,9 +8,9 @@
 use super::{GET, sess_write};
 use crate::authz::Routes;
 use axum::http::Method;
-use axum::routing::get;
 use cctui_server_kernel::authz::Authn;
 use cctui_server_kernel::authz::Authz::Authenticated;
+use cctui_server_kernel::routing::{erase, get};
 
 pub(super) fn register(r: Routes) -> Routes {
     r.add(
@@ -25,10 +25,10 @@ pub(super) fn register(r: Routes) -> Routes {
         &[Method::PATCH, Method::DELETE],
         "/rooms/{id}",
         "Rename/archive, or delete a room.",
-        axum::routing::patch(
+        cctui_server_kernel::routing::patch(
             cctui_server_extras::routes::rooms::update_room::<crate::state::AppState>,
         )
-        .delete(cctui_server_extras::routes::rooms::delete_room::<crate::state::AppState>),
+        .delete(erase(cctui_server_extras::routes::rooms::delete_room::<crate::state::AppState>)),
         Authn::Bearer,
         Authenticated,
     )
@@ -36,10 +36,12 @@ pub(super) fn register(r: Routes) -> Routes {
         &[Method::PUT, Method::DELETE],
         "/sessions/{id}/room",
         "Put this session in a room (by id or name), or take it out of one.",
-        axum::routing::put(
+        cctui_server_kernel::routing::put(
             cctui_server_extras::routes::rooms::set_session_room::<crate::state::AppState>,
         )
-        .delete(cctui_server_extras::routes::rooms::clear_session_room::<crate::state::AppState>),
+        .delete(erase(
+            cctui_server_extras::routes::rooms::clear_session_room::<crate::state::AppState>,
+        )),
         Authn::Bearer,
         sess_write(),
     )

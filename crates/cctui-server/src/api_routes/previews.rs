@@ -1,5 +1,5 @@
 use axum::http::Method;
-use axum::routing::{get, post};
+use cctui_server_kernel::routing::{get, post};
 
 use super::sess_read;
 use crate::authz::Routes;

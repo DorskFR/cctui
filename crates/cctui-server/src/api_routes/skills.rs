@@ -4,9 +4,9 @@ use super::GET;
 use crate::authz::Routes;
 use axum::extract::DefaultBodyLimit;
 use axum::http::Method;
-use axum::routing::{get, put};
 use cctui_server_kernel::authz::Authn;
 use cctui_server_kernel::authz::Authz::Authenticated;
+use cctui_server_kernel::routing::{erase, get, put};
 
 pub(super) fn register(r: Routes) -> Routes {
     r.add(
@@ -40,7 +40,7 @@ pub(super) fn register(r: Routes) -> Routes {
         "/skills/{name}",
         "Upload or fetch a skill bundle by name.",
         put(cctui_server_extras::skills::put)
-            .get(cctui_server_extras::skills::get)
+            .get(erase(cctui_server_extras::skills::get))
             .layer(DefaultBodyLimit::max(50 * 1024 * 1024)),
         Authn::Bearer,
         Authenticated,

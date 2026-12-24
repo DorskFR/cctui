@@ -130,11 +130,12 @@ pub async fn next_fire_in(
 }
 
 #[cfg(test)]
+mod every_case;
+#[cfg(test)]
 mod tests {
     use chrono::{DateTime, Duration, TimeZone, Utc};
 
-    use super::{Zone, next_fire, next_fire_in, zone};
-    use crate::presets::cron::parse;
+    use super::{Zone, next_fire_in, zone};
 
     fn at(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(y, mo, d, h, mi, 0).unwrap()
@@ -146,75 +147,6 @@ mod tests {
             (at(2026, 3, 8, 7, 0), -4 * 3600),
             (at(2026, 11, 1, 6, 0), -5 * 3600),
         ])
-    }
-
-    fn fire(expr: &str, zone: &Zone, after: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        next_fire(&parse(expr).unwrap(), zone, after)
-    }
-
-    #[test]
-    fn weekday_seven_in_tokyo_fires_once_a_day_at_22_utc_the_day_before() {
-        let tokyo = Zone::fixed(9 * 3600);
-        let mut after = at(2026, 11, 19, 21, 59);
-        let mut fires = Vec::new();
-        for _ in 0..6 {
-            after = fire("0 7 * * 1-5", &tokyo, after).unwrap();
-            fires.push(after);
-        }
-        assert_eq!(
-            fires,
-            [
-                at(2026, 11, 19, 22, 0),
-                at(2026, 11, 22, 22, 0),
-                at(2026, 11, 23, 22, 0),
-                at(2026, 11, 24, 22, 0),
-                at(2026, 11, 25, 22, 0),
-                at(2026, 11, 26, 22, 0),
-            ],
-            "friday 07:00 JST, then monday to friday"
-        );
-    }
-
-    #[test]
-    fn a_daily_time_keeps_its_wall_clock_across_both_dst_changes() {
-        let ny = new_york_2026();
-        assert_eq!(fire("0 9 * * *", &ny, at(2026, 3, 7, 14, 0)), Some(at(2026, 3, 8, 13, 0)));
-        assert_eq!(fire("0 9 * * *", &ny, at(2026, 3, 6, 14, 0)), Some(at(2026, 3, 7, 14, 0)));
-        assert_eq!(fire("0 9 * * *", &ny, at(2026, 10, 31, 13, 0)), Some(at(2026, 11, 1, 14, 0)));
-    }
-
-    #[test]
-    fn a_time_the_clock_skips_fires_once_shifted_forward() {
-        let ny = new_york_2026();
-        let shifted = at(2026, 3, 8, 7, 30);
-        assert_eq!(fire("30 2 * * *", &ny, at(2026, 3, 7, 8, 0)), Some(shifted), "03:30 EDT");
-        assert_eq!(fire("30 2 * * *", &ny, shifted), Some(at(2026, 3, 9, 6, 30)));
-        assert_eq!(fire("30 * * * *", &ny, at(2026, 3, 8, 6, 30)), Some(shifted));
-        assert_eq!(fire("30 * * * *", &ny, shifted), Some(at(2026, 3, 8, 8, 30)));
-        assert_eq!(fire("0 4 * * *", &ny, at(2026, 3, 8, 6, 30)), Some(at(2026, 3, 8, 8, 0)));
-    }
-
-    #[test]
-    fn a_time_the_clock_repeats_fires_once_for_a_pinned_hour() {
-        let ny = new_york_2026();
-        let first = at(2026, 11, 1, 5, 30);
-        assert_eq!(fire("30 1 * * *", &ny, at(2026, 10, 31, 6, 0)), Some(first), "01:30 EDT");
-        assert_eq!(fire("30 1 * * *", &ny, first), Some(at(2026, 11, 2, 6, 30)), "not 01:30 EST");
-        assert_eq!(fire("0 2 * * *", &ny, at(2026, 11, 1, 5, 59)), Some(at(2026, 11, 1, 7, 0)));
-    }
-
-    #[test]
-    fn an_every_hour_schedule_runs_by_elapsed_time_through_the_repeated_hour() {
-        let ny = new_york_2026();
-        let mut after = at(2026, 11, 1, 4, 0);
-        let mut fires = Vec::new();
-        for _ in 0..4 {
-            after = fire("0 * * * *", &ny, after).unwrap();
-            fires.push(after);
-        }
-        let hours = [5, 6, 7, 8].map(|h| at(2026, 11, 1, h, 0));
-        assert_eq!(fires, hours, "01:00 EDT, 01:00 EST, 02:00 EST, 03:00 EST");
-        assert_eq!(fire("*/20 * * * *", &ny, at(2026, 11, 1, 5, 50)), Some(at(2026, 11, 1, 6, 0)));
     }
 
     async fn pool(name: &str) -> Option<sqlx::PgPool> {

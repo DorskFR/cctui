@@ -1,5 +1,5 @@
 use axum::http::Method;
-use axum::routing::{delete, get, post};
+use cctui_server_kernel::routing::{delete, erase, get, post};
 
 use crate::authz::Routes;
 use cctui_server_kernel::authz::Authn;
@@ -19,7 +19,7 @@ pub(super) fn register(r: Routes) -> Routes {
         "/notifications/endpoints",
         "List where your notifications reach you, or add a place.",
         get(cctui_server_notify::routes::notification_endpoints::list::<crate::state::AppState>)
-            .post(cctui_server_notify::routes::notification_endpoints::create::<crate::state::AppState>),
+            .post(erase(cctui_server_notify::routes::notification_endpoints::create::<crate::state::AppState>)),
         Authn::Bearer,
         Human,
     )

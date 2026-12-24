@@ -3,8 +3,8 @@
 use super::{GET, sess_read, sess_write};
 use crate::authz::Routes;
 use axum::http::Method;
-use axum::routing::{get, patch, post, put};
 use cctui_server_kernel::authz::Authn;
+use cctui_server_kernel::routing::{erase, get, patch, post, put};
 
 pub(super) fn register(r: Routes) -> Routes {
     r.add(
@@ -44,9 +44,9 @@ pub(super) fn register(r: Routes) -> Routes {
         "/sessions/{id}/messages/scheduled/{queue_id}",
         "Edit/reschedule or cancel a scheduled message.",
         patch(cctui_server_sessions::routes::scheduled_messages::update::<crate::state::AppState>)
-            .delete(
+            .delete(erase(
                 cctui_server_sessions::routes::scheduled_messages::cancel::<crate::state::AppState>,
-            ),
+            )),
         Authn::Bearer,
         sess_write(),
     )
@@ -86,7 +86,7 @@ pub(super) fn register(r: Routes) -> Routes {
         &[Method::DELETE],
         "/sessions/{id}/pins/{seq}",
         "Unpin a message in a session.",
-        axum::routing::delete(
+        cctui_server_kernel::routing::delete(
             cctui_server_sessions::routes::message_pins::delete_pin::<crate::state::AppState>,
         ),
         Authn::Bearer,

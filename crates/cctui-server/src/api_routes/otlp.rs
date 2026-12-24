@@ -7,7 +7,7 @@ use axum::Extension;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
-use axum::routing::post;
+use cctui_server_kernel::routing::post;
 use serde_json::Value;
 
 use crate::authz::Routes;
