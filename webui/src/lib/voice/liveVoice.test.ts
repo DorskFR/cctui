@@ -149,6 +149,7 @@ function harness(
 			return () => {};
 		})
 	};
+	const pace = { speed: 1 };
 	const release = vi.fn();
 	const tones = { unlock: vi.fn(), play: vi.fn(), release: vi.fn() };
 	const voice = new LiveVoice({
@@ -160,6 +161,7 @@ function harness(
 			return vad;
 		},
 		player: player as unknown as SpeechPlayer,
+		speed: () => pace.speed,
 		playingElsewhere: opts.playingElsewhere,
 		tones,
 		moved: opts.moved,
@@ -202,6 +204,9 @@ function harness(
 		},
 		get cb() {
 			return cb as VadCallbacks | null;
+		},
+		set speed(v: number) {
+			pace.speed = v;
 		},
 		idle: (v: boolean) => idle(v),
 		line: (id: string) => line(id)
@@ -2264,6 +2269,12 @@ describe('LiveVoice with several sessions', () => {
 		vi.advanceTimersByTime(long.length * CUT_HEARD_MS_PER_CHAR);
 		h.voice.interrupt();
 		expect(played()).toEqual(['1-1', '1-2', '2-1', '4-1']);
+		h.speed = 2;
+		h.socket?.frame({ type: 'speak_start', line_id: '5-1', text: long });
+		h.line('5-1');
+		vi.advanceTimersByTime((long.length * CUT_HEARD_MS_PER_CHAR) / 2);
+		h.voice.interrupt();
+		expect(played()?.at(-1), 'said twice as fast').toBe('5-1');
 		const types = h.socket?.log.filter((s) => typeof s === 'string').map((s) => JSON.parse(s as string).type);
 		expect(types?.slice(-2), 'before what makes the server drop the line').toEqual(['played', 'interrupt']);
 		h.voice.stop();

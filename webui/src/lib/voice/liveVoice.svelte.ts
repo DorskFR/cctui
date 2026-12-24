@@ -163,6 +163,8 @@ export interface LiveVoiceDeps {
 	connect: (url: string) => SocketLike;
 	vad: VadFactory;
 	player: SpeechPlayer;
+	/** Of the line being played. */
+	speed?: () => number;
 	wakeLock: () => Promise<() => void>;
 	prefs: () => VoiceSettings;
 	/** The voice of a session that has its own. */
@@ -624,7 +626,7 @@ export class LiveVoice {
 		if (id) this.heardLine = id;
 		this.playingLine = null;
 		if (!id || !this.multi || !this.playingFrom || this.playingFrom !== this.socket) return;
-		const enough = Math.max(CUT_HEARD_MS, this.playingChars * CUT_HEARD_MS_PER_CHAR);
+		const enough = Math.max(CUT_HEARD_MS, (this.playingChars * CUT_HEARD_MS_PER_CHAR) / (this.deps.speed?.() ?? 1));
 		const heard = !this.cutting || Date.now() - this.playingSince >= enough;
 		if (heard) this.send({ type: 'played', line_id: id });
 	}
