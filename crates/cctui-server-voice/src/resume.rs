@@ -72,7 +72,6 @@ pub type Place = Option<String>;
 /// A connection's turn to speak.
 pub struct Floor {
     pub ticket: i64,
-    pub conversation: String,
     /// Another device had it a while ago, and may hand over what it had to say.
     pub replaces: bool,
     moved: watch::Receiver<Option<Place>>,
@@ -209,7 +208,7 @@ impl Conversations {
         let other = before.filter(|s| s.conversation != conversation && !s.over);
         if let Some(other) = other.filter(|s| s.ticket > ticket) {
             let (_, moved) = watch::channel(Some(other.device.clone()));
-            return Floor { ticket, conversation, replaces: false, moved };
+            return Floor { ticket, replaces: false, moved };
         }
         let replaces = other.is_some();
         let earlier = before.map(Speaker::tickets).unwrap_or_default();
@@ -230,14 +229,15 @@ impl Conversations {
         }
         drop(speakers);
         let (from, scope) = (self.pod, scope.to_owned());
-        let floor = Floor { ticket, conversation: conversation.clone(), replaces, moved };
+        let floor = Floor { ticket, replaces, moved };
         (self.publish)(VoiceEvent::Speaks { from, scope, conversation, ticket, device });
         floor
     }
 
     /// The user ended this call: another device that only lost its network may
     /// speak again.
-    pub fn end(&self, scope: &str, conversation: String) {
+    pub fn end(&self, scope: &str, conversation: &str) {
+        let conversation: String = conversation.chars().take(MAX_ID_LEN).collect();
         self.ended(scope, &conversation);
         let (from, scope) = (self.pod, scope.to_owned());
         (self.publish)(VoiceEvent::Ended { from, scope, conversation });
@@ -581,15 +581,15 @@ mod tests {
         let pods = pods(2);
         let phone = pods[0].speak("me", "phone", None, None).ticket;
         tokio::task::yield_now().await;
-        let computer = pods[1].speak("me", "computer", None, None);
+        let _computer = pods[1].speak("me", "computer", None, None);
         tokio::task::yield_now().await;
         for pod in &pods {
-            pod.end("me", "phone".into());
+            pod.end("me", "phone");
             tokio::task::yield_now().await;
             let back = &mut pod.speak("me", "phone", Some(phone), None);
             assert!(told(back).await.is_some(), "only the call that speaks counts");
         }
-        pods[1].end("me", computer.conversation);
+        pods[1].end("me", "computer");
         tokio::task::yield_now().await;
         for pod in &pods {
             let mut back = pod.speak("me", "phone", Some(phone), None);

@@ -37,6 +37,9 @@ describe('what a voice bubble says', () => {
 		expect(t.words).toBeNull();
 		t.on({ type: 'said', session: 'a', text: 'Yes.' });
 		expect([t.speech, t.words?.text]).toEqual([null, 'Yes.']);
+		t.on({ type: 'ask', session: 'a', text: 'Home stop', sessions: ['b', 'a'] });
+		t.on({ type: 'closed' });
+		expect(t.speech, 'the talk went elsewhere').toBeNull();
 	});
 
 	it('keeps the words of the user apart from a reply, until a moment after they were sent', () => {

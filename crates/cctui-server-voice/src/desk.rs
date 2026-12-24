@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
+use crate::question::{Ask, CHOICES, Call, Question, Reply, Step, TIMES, mean, step, sure, which};
 use crate::similar::{CLOSE, NEAR, SAME, alikeness, distance, sound};
 
 const SPOKEN_WORDS: usize = 6;
@@ -428,8 +429,8 @@ const AROUND: &[&str] = &[
     "not", "you", "for", "was", "it", "that", "i", "im", "m", "talking", "speaking", "to", "with",
     "meant", "mean", "sorry", "no", "non", "pas", "toi", "c", "etait", "pour", "je", "parlais",
     "a", "avec", "voulais", "dire", "actually", "wait", "oops", "pardon", "the", "session", "said",
-    "instead", "send", "give", "this", "s", "one", "yes", "yeah", "yep", "oui", "plutot", "ai",
-    "dit",
+    "instead", "send", "envoie", "give", "this", "s", "one", "yes", "yeah", "yep", "oui", "plutot",
+    "ai", "dit",
 ];
 /// Said to someone along with the name, before or after it.
 const GREETS: &[&str] = &[
@@ -541,13 +542,17 @@ const LIST: &[&str] = &[
     "quelles sessions",
 ];
 /// An answer made of these words only.
-const YES: &[&str] =
-    &["yes", "yeah", "yep", "yup", "correct", "right", "sure", "ok", "okay", "oui", "ouais"];
+const YES: &[&str] = &[
+    "yes", "yeah", "yep", "yup", "correct", "right", "sure", "ok", "okay", "oui", "ouais", "ahead",
+    "send", "envoie",
+];
+/// They ask for all of it to be sent.
+const SEND: &[&str] = &["send", "envoie"];
 const NO: &[&str] = &["no", "nope", "nah", "non"];
 /// Said along with either.
 const POLITE: &[&str] = &[
-    "please", "do", "that", "it", "go", "ahead", "thanks", "thank", "you", "merci", "for", "s",
-    "il", "te", "plait",
+    "please", "do", "that", "it", "go", "thanks", "thank", "you", "merci", "for", "s", "il", "te",
+    "plait",
 ];
 /// "Ask me …", "tell the user …" name no session.
 const NOBODY: &[&str] = &[
@@ -586,12 +591,19 @@ const NOBODY: &[&str] = &[
 ];
 /// Longest run of words tried as a misheard name.
 const SOUND_WORDS: usize = 4;
-/// More sessions than this are not read out as a choice.
-const CHOICES: usize = 4;
-/// So many that the user has named none.
-const MANY: usize = 15;
-const CANCEL: &[&str] =
-    &["cancel", "never mind", "nevermind", "forget it", "annule", "laisse tomber"];
+const CANCEL: &[&[&str]] = &[
+    &["cancel"],
+    &["never", "mind"],
+    &["nevermind"],
+    &["forget", "it"],
+    &["annule"],
+    &["laisse", "tomber"],
+];
+/// "Don't send it", in these words only.
+const UNSENT: &[&str] = &[
+    "no", "non", "don", "t", "do", "not", "send", "it", "that", "please", "ne", "n", "l", "la",
+    "envoie", "pas",
+];
 /// At the end of a message they take it all back.
 const DROPPED: &[&[&str]] = &[&["never", "mind"], &["nevermind"], &["laisse", "tomber"]];
 const ARTICLES: &[&str] = &["the", "session", "la", "le", "l", "to"];
@@ -634,24 +646,6 @@ pub struct Waiting {
     pub text: String,
 }
 
-#[derive(Debug)]
-enum Question {
-    /// Which of these; `text` is for the one named.
-    Which(Vec<Named>, Option<String>),
-    /// Who the message `from` got by mistake was for.
-    Meant { from: Named, text: String },
-    /// Whether what was said is for `to`, of which only a common word was
-    /// heard: then it gets `yes`, taken back from `from` if set. If not, `no`
-    /// goes to the session in focus. `near`: they asked to switch, and the name
-    /// was not quite that of `to`.
-    Sure { to: Named, from: Option<Named>, yes: Option<String>, no: String, near: bool },
-    /// `rest` was for a session called something nobody is called. If not,
-    /// `text` goes to the session in focus.
-    Nobody { rest: Option<String>, text: String },
-    /// The session in focus waits for an answer on screen, which `text` closes.
-    Open { text: String },
-}
-
 /// How many of the words `heard` starts with are one of `phrases`.
 fn starts(heard: &[&str], phrases: &[&[&str]]) -> usize {
     phrases.iter().filter(|p| heard.starts_with(p)).map(|p| p.len()).max().unwrap_or(0)
@@ -691,8 +685,10 @@ pub struct Desk {
     /// Spoke up just now: what the user says next is an answer to it.
     answering: Option<String>,
     question: Option<Question>,
-    /// The question was already put twice.
-    insisted: bool,
+    /// Questions already asked about what is being sent.
+    asked: u8,
+    /// To be said once the talk is where it goes: what was not sent.
+    note: Option<String>,
     /// The last answer of each session out of focus, until its turn ends.
     drafts: HashMap<String, String>,
     /// Told to ignore a message: what they answer to that is no news.
@@ -704,8 +700,6 @@ pub struct Desk {
     given: HashMap<String, Option<String>>,
     /// Misheard names the user confirmed, by session.
     learned: HashMap<String, String>,
-    /// The one the question in progress is about.
-    learning: Option<String>,
     /// The user wants the last message sent although it closes a question.
     closing: bool,
 }
@@ -868,6 +862,19 @@ fn only(heard: &[&str], of: &[&str]) -> bool {
         && heard.iter().all(|w| of.contains(w) || POLITE.contains(w))
 }
 
+/// Whether all that is said is not to send it.
+fn never(heard: &[&str]) -> bool {
+    let idle = |w: &&str| [NO, POLITE, GREETS].iter().any(|of| of.contains(w));
+    let cancel = CANCEL.iter().any(|p| {
+        let at = heard.windows(p.len()).position(|w| w == *p);
+        at.is_some_and(|at| heard[..at].iter().chain(&heard[at + p.len()..]).all(idle))
+    });
+    let unsent = heard.iter().all(|w| UNSENT.contains(w))
+        && heard.iter().any(|w| SEND.contains(w))
+        && heard.iter().any(|w| matches!(*w, "don" | "not" | "pas"));
+    cancel || unsent
+}
+
 fn name_words(name: &str) -> Vec<String> {
     words(name).into_iter().map(|(w, _)| w).collect()
 }
@@ -882,43 +889,12 @@ pub fn spoken_name(name: &str) -> String {
     if short.is_empty() { "this session".to_owned() } else { short.to_owned() }
 }
 
-fn held(to: &Named, plan: bool) -> String {
-    let what = if plan { "a plan" } else { "a question" };
-    format!(
-        "{} has {what} open on screen. Your message would close it. Send it, yes or no?",
-        spoken_name(&to.name)
-    )
-}
-
-fn sure(to: &Named) -> String {
-    format!("For {}, yes or no?", spoken_name(&to.name))
-}
-
-fn mean(to: &Named) -> String {
-    format!("Did you mean {}?", spoken_name(&to.name))
-}
-
 /// Whether `heard`, which names `to`, may as well be about something else:
 /// "the router", or a single word from the middle of the name.
 fn vague(to: &Named, heard: &[&str]) -> bool {
     let article = heard.first().is_some_and(|w| ARTICLES.contains(w));
     let first = name_words(&to.name).first().is_some_and(|w| alike(heard[0], w));
     !heard.contains(&"session") && (article || (heard.len() == 1 && !first))
-}
-
-fn which(names: &[Named]) -> String {
-    if names.len() > MANY {
-        return "Which session is it for?".to_owned();
-    }
-    if names.len() > CHOICES {
-        return format!("{} sessions match. Say more of the name.", names.len());
-    }
-    format!("Which one: {}?", or_list(names))
-}
-
-fn or_list(names: &[Named]) -> String {
-    let spoken: Vec<String> = names.iter().take(LISTED).map(|n| spoken_name(&n.name)).collect();
-    spoken.join(", or ")
 }
 
 fn thanks(heard: &[&str]) -> bool {
@@ -971,7 +947,8 @@ impl Desk {
             last_sent: None,
             answering: None,
             question: None,
-            insisted: false,
+            asked: 0,
+            note: None,
             drafts: HashMap::new(),
             hushed: HashSet::new(),
             waiting: VecDeque::new(),
@@ -979,7 +956,6 @@ impl Desk {
             hinted: false,
             voices,
             learned: HashMap::new(),
-            learning: None,
             closing: false,
         }
     }
@@ -1019,52 +995,80 @@ impl Desk {
         self.waiting.iter().map(|w| w.from.id.clone()).collect()
     }
 
+    fn call(&self) -> Call<'_> {
+        Call { focus: &self.focus, roster: &self.roster }
+    }
+
     /// The question in progress: the message it is about, and the sessions it
     /// may be for.
     #[must_use]
     pub fn asked(&self) -> Option<(String, Vec<String>)> {
-        let ids = |names: &[Named]| names.iter().map(|s| s.id.clone()).collect();
-        Some(match self.question.as_ref()? {
-            Question::Which(names, text) => (text.clone().unwrap_or_default(), ids(names)),
-            Question::Sure { to, no, .. } => {
-                (no.clone(), vec![to.id.clone(), self.focus.id.clone()])
-            }
-            Question::Meant { text, .. } | Question::Nobody { text, .. } => {
-                (text.clone(), ids(&self.roster))
-            }
-            Question::Open { text } => (text.clone(), vec![self.focus.id.clone()]),
-        })
+        self.question.as_ref().map(|q| q.choices(self.call()))
+    }
+
+    /// What is to be said of a message that a move left unsent.
+    pub const fn note(&mut self) -> Option<String> {
+        self.note.take()
     }
 
     /// The user wants neither: nothing is sent.
     pub fn forget(&mut self) -> bool {
-        self.insisted = false;
-        self.learning = None;
         self.question.take().is_some()
     }
 
     /// The user answered it by hand.
     pub fn choose(&mut self, id: &str) -> Option<Route> {
-        let to = self.roster.iter().find(|s| s.id == id).cloned()?;
-        self.insisted = false;
-        self.learning = None;
-        Some(match self.question.take()? {
-            Question::Which(_, text) => self.deliver(to, text),
-            Question::Meant { from, text } => self.take_back(from, text, to),
-            Question::Sure { to: asked, from, yes, .. } if asked.id == to.id => match (from, yes) {
-                (Some(from), Some(text)) => self.take_back(from, text, to),
-                (_, yes) => self.deliver(to, yes),
-            },
-            Question::Sure { no, .. } => self.deliver(to, Some(no)),
-            Question::Nobody { rest, text } => {
-                let text = if to.id == self.focus.id { Some(text) } else { rest };
-                self.deliver(to, text)
-            }
-            Question::Open { text } => {
-                self.closing = true;
+        let mut question = self.question.take()?;
+        let named = question.sessions().find(|s| s.id == id).cloned();
+        let known = self.roster.iter().chain([&self.focus]).find(|s| s.id == id).cloned();
+        let Some(to) = known.or(named) else {
+            self.question = Some(question);
+            return None;
+        };
+        Some(self.settle(question, Reply::To { to, send: false }))
+    }
+
+    /// Asks with `line`. Nothing older is corrected after that.
+    fn ask(&mut self, question: Question, line: String) -> Route {
+        self.last_sent = None;
+        self.question = Some(question);
+        Route::Say { line, understood: false }
+    }
+
+    /// The talk goes elsewhere: the question is over, and what is to be said of
+    /// the words that waited for it.
+    fn close(&mut self) -> Option<String> {
+        let question = self.question.take()?;
+        match step(question, Reply::Elsewhere, self.call()) {
+            Step::Over { line, .. } => line,
+            _ => None,
+        }
+    }
+
+    fn settle(&mut self, question: Question, reply: Reply) -> Route {
+        let named = question.name.clone().zip(question.asked().map(|s| s.id.clone()));
+        let open = question.ask == Ask::Open;
+        self.asked = question.times;
+        let next = step(question, reply, self.call());
+        if let (Some((name, id)), Step::Send { to, .. } | Step::Move(to)) = (named, &next)
+            && to.id == id
+        {
+            self.learned.insert(name, id);
+        }
+        match next {
+            Step::Send { to, text } => {
+                self.closing = open && to.id == self.focus.id;
                 self.deliver(to, Some(text))
             }
-        })
+            Step::Move(to) if to.id == self.focus.id => self.already(),
+            Step::Move(to) => self.deliver(to, None),
+            Step::TakeBack { from, to, text } => self.take_back(from, text, to),
+            Step::Ask(question, line) => self.ask(question, line),
+            Step::Over { line, understood } => {
+                self.asked = 0;
+                Route::Say { line: line.unwrap_or_default(), understood }
+            }
+        }
     }
 
     /// `to` continues `from`, with its voice, place and waiting answers, and
@@ -1089,15 +1093,7 @@ impl Desk {
         if let Some((last, _)) = &mut self.last_sent {
             swap(last);
         }
-        match &mut self.question {
-            Some(Question::Which(names, _)) => names.iter_mut().for_each(swap),
-            Some(Question::Meant { from, .. }) => swap(from),
-            Some(Question::Sure { to, from, .. }) => {
-                swap(to);
-                from.iter_mut().for_each(swap);
-            }
-            Some(Question::Nobody { .. } | Question::Open { .. }) | None => {}
-        }
+        self.question.iter_mut().flat_map(Question::sessions).for_each(swap);
         if let Some(voice) = self.given.remove(from) {
             self.given.insert(to.id.clone(), voice);
         }
@@ -1268,16 +1264,16 @@ impl Desk {
             return None;
         }
         if hits.len() > 1 {
-            return self.resolve(Found::Many(hits), rest);
+            return self.resolve(Found::Many(hits), rest, text);
         }
         let to = hits.pop()?;
         let name = spelled(name);
         if self.learned.contains_key(&name) {
             return Some(self.deliver(to, rest));
         }
-        let route = self.make_sure(to, None, rest, text);
-        self.learning = Some(name);
-        Some(route)
+        let line = sure(&to);
+        let question = Question { name: Some(name), ..Question::new(Ask::Sure(to), text, rest) };
+        Some(self.ask(question, line))
     }
 
     /// "Ask NAME if …" with a name nobody has must not reach the session in
@@ -1300,15 +1296,13 @@ impl Desk {
             name.join(" "),
             spoken_name(&self.focus.name)
         );
-        self.question = Some(Question::Nobody { rest, text: text.to_owned() });
-        Route::Say { line, understood: false }
+        self.ask(Question::new(Ask::Here, text, rest.or_else(|| Some(text.to_owned()))), line)
     }
 
-    /// Asks with `line` whether `text` is a message for the session in focus;
-    /// the one named instead gets `rest`.
-    fn offer(&mut self, line: String, rest: Option<String>, text: &str) -> Route {
-        self.question = Some(Question::Nobody { rest, text: text.to_owned() });
-        Route::Say { line, understood: false }
+    /// Asks with `line` whether `text` is a message for the session in focus:
+    /// whoever is named instead gets all of it too.
+    fn offer(&mut self, line: String, text: &str) -> Route {
+        self.ask(Question::new(Ask::Here, text, Some(text.to_owned())), line)
     }
 
     /// What a switch to the session in focus is answered with.
@@ -1318,23 +1312,31 @@ impl Desk {
     }
 
     /// `open` is the plan (`true`) or question the session in focus waits with
-    /// on screen: `text` is held, and this is what to ask. `None` when nothing
+    /// on screen: `text` is held, and this is what to say. `None` when nothing
     /// is open or the user has already said to send it.
     pub fn hold(&mut self, text: &str, open: Option<bool>) -> Option<String> {
         let closing = std::mem::take(&mut self.closing);
-        let plan = open?;
-        if closing {
+        let asked = std::mem::take(&mut self.asked);
+        let what = if open? { "a plan" } else { "a question" };
+        if closing || self.call().alone() {
             return None;
         }
         self.last_sent = None;
-        self.question = Some(Question::Open { text: text.to_owned() });
-        Some(held(&self.focus, plan))
+        let here = spoken_name(&self.focus.name);
+        let line = format!("{here} has {what} open on screen. Your message would close it.");
+        if asked >= TIMES {
+            return Some(format!("{line} It is not sent."));
+        }
+        let mut question = Question::new(Ask::Open, text, Some(text.to_owned()));
+        question.times += asked;
+        self.question = Some(question);
+        Some(format!("{line} Send it, yes or no?"))
     }
 
     /// The user picked a session by hand.
     pub fn pick(&mut self, id: &str) -> bool {
         let Some(to) = self.roster.iter().find(|s| s.id == id).cloned() else { return false };
-        self.question = None;
+        self.note = self.close();
         self.answering = None;
         self.last_sent = None;
         self.move_to(to);
@@ -1380,25 +1382,19 @@ impl Desk {
         if names.len() == 1 { Found::One(names.remove(0)) } else { Found::Many(names) }
     }
 
-    fn resolve(&mut self, found: Found, text: Option<String>) -> Option<Route> {
+    /// `whole` is all that was said, and `rest` what is for the one found.
+    fn resolve(&mut self, found: Found, rest: Option<String>, whole: &str) -> Option<Route> {
         match found {
             Found::None => None,
-            Found::One(to) => Some(self.deliver(to, text)),
+            Found::One(to) => Some(self.deliver(to, rest)),
             Found::Many(names) => {
                 let line = which(&names);
-                self.question = Some(Question::Which(names, text));
-                Some(Route::Say { line, understood: false })
+                Some(self.ask(Question::new(Ask::Which(names), whole, rest), line))
             }
         }
     }
 
     fn take_back(&mut self, from: Named, text: String, to: Named) -> Route {
-        if to.id == from.id {
-            return Route::Say {
-                line: format!("{} already has it.", spoken_name(&to.name)),
-                understood: true,
-            };
-        }
         self.drafts.remove(&from.id);
         self.hushed.insert(from.id.clone());
         self.move_to(to.clone());
@@ -1406,117 +1402,86 @@ impl Desk {
         Route::TakenBack { from: from.id, note: TAKEN_BACK.to_owned(), text }
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn answer(
-        &mut self,
-        question: &Question,
-        learning: Option<String>,
-        heard: &[&str],
-    ) -> Option<Route> {
-        if CANCEL.contains(&heard.join(" ").as_str()) {
-            return Some(Route::Say { line: "Okay, not sent.".to_owned(), understood: true });
+    /// What was said, as an answer to `question`, if it is one.
+    fn reply(&self, question: &Question, said: &Said<'_>) -> Option<Reply> {
+        let heard = &said.heard[..];
+        let has = |w: &str, of: &[&str]| of.contains(&w);
+        let send = heard.iter().any(|w| has(w, SEND));
+        if said.dropped() || never(heard) {
+            return Some(Reply::Never);
         }
-        let (yes, no) = (only(heard, YES), only(heard, NO));
-        match question {
-            Question::Open { text } if yes => {
-                self.closing = true;
-                return Some(self.send(text.clone(), false));
-            }
-            Question::Open { .. } if no => {
-                return Some(Route::Say { line: "Okay, not sent.".to_owned(), understood: true });
-            }
-            Question::Open { .. } => return None,
-            Question::Nobody { text, .. } if yes => return Some(self.send(text.clone(), false)),
-            Question::Nobody { rest, .. } if no => {
-                self.question = Some(Question::Which(self.roster.clone(), rest.clone()));
-                let line = "Which session is it for?".to_owned();
-                return Some(Route::Say { line, understood: true });
-            }
-            Question::Sure { no: text, near: false, .. } if no => {
-                return Some(self.send(text.clone(), false));
-            }
-            // Another session, or no switch at all: then the whole sentence.
-            Question::Sure { yes: rest, no: text, .. } if no => {
-                let here = spoken_name(&self.focus.name);
-                let line = format!("Which session do you want? Or shall I send it to {here}?");
-                return Some(self.offer(line, rest.clone(), text));
-            }
-            Question::Sure { to, from, yes: text, no: whole, near } => {
-                let named = self.just_named(heard).filter(|_| self.fixed);
-                if let Some(other) = named.clone().filter(|s| s.id != to.id) {
-                    return Some(if let (Some(from), Some(text)) = (from, text) {
-                        self.take_back(from.clone(), text.clone(), other)
-                    } else {
-                        let whole = (!near).then(|| whole.clone());
-                        self.deliver(other, text.clone().or(whole))
-                    });
-                }
-                let again = self.fixed
-                    && heard.len() <= SOUND_WORDS
-                    && self.likeness(to, &spelled(heard)) >= CLOSE;
-                let yes =
-                    yes || again || named.is_some_and(|_| !heard.iter().any(|w| only(&[w], NO)));
-                let (_, used) = Self::find_first(std::slice::from_ref(to), heard);
-                if !yes && (used == 0 || used < heard.len()) {
-                    return None;
-                }
-                if let Some(name) = learning {
-                    self.learned.insert(name, to.id.clone());
-                }
-                return Some(match (from, text) {
-                    (Some(from), Some(text)) => {
-                        self.take_back(from.clone(), text.clone(), to.clone())
-                    }
-                    _ => self.deliver(to.clone(), text.clone()),
-                });
-            }
-            _ => {}
+        if only(heard, YES) {
+            return Some(Reply::Yes { send });
         }
-        let heard = &heard[run_of(heard, MEANT)..];
-        let among = match question {
-            Question::Which(names, _) => names,
-            _ => &self.roster,
+        if only(heard, NO) {
+            return Some(Reply::No);
+        }
+        let lead = heard.iter().take_while(|w| has(w, AROUND)).count();
+        let just = self.just_named(heard).filter(|_| self.fixed);
+        let found = just.map(Found::One).or_else(|| {
+            (0..=lead.min(heard.len().checked_sub(1)?))
+                .filter(|at| *at == 0 || !has(heard[at - 1], &["not", "pas"]))
+                .find_map(|at| self.answered(question, &heard[at..], at == lead))
+        })?;
+        match found {
+            Found::None => None,
+            // "No, Home" to "For Home?" says both.
+            Found::One(to) => {
+                let asked = question.asked().is_some_and(|s| s.id == to.id);
+                let no = heard.iter().any(|w| has(w, NO));
+                (!asked || !no).then_some(Reply::To { to, send })
+            }
+            Found::Many(names) => Some(Reply::Several(names)),
+        }
+    }
+
+    /// Who `heard` names, if it says no more than that; one that only sounds
+    /// like it too if `loose`.
+    fn answered(&self, question: &Question, heard: &[&str], loose: bool) -> Option<Found> {
+        let among = match &question.ask {
+            Ask::Which(names) => names,
+            Ask::Sure(to) | Ask::Near(to) => std::slice::from_ref(to),
+            Ask::Here | Ask::Open => &[][..],
         };
-        let (mut found, mut used) = match question {
-            Question::Which(names, _) if names.len() <= CHOICES => Self::find_first(among, heard),
-            _ => self.look(heard),
-        };
-        if used == 0
-            && let Some((mut hits, n)) = self.by_sound(heard, SOUND_WORDS)
-        {
-            hits.retain(|s| among.iter().any(|a| a.id == s.id));
-            (found, used) = match hits.len() {
-                0 => (Found::None, 0),
-                1 => (Found::One(hits.remove(0)), n),
-                _ => (Found::Many(hits), n),
-            };
-        }
-        let named = heard.iter().take_while(|w| ARTICLES.contains(w)).count();
-        let nth = match heard.get(named) {
-            Some(&("first" | "premier" | "premiere")) => among.first(),
-            Some(&("second" | "deuxieme")) => among.get(1),
-            Some(&("third" | "troisieme")) => among.get(2),
+        let which = matches!(question.ask, Ask::Which(_));
+        let all = |used: usize| used > 0 && used + run_of(&heard[used..], TAIL) == heard.len();
+        let at = heard.iter().take_while(|w| ARTICLES.contains(w)).count();
+        let nth = match *heard.get(at)? {
+            "first" | "premier" | "premiere" => among.first(),
+            "second" | "deuxieme" => among.get(1),
+            "third" | "troisieme" => among.get(2),
             _ => None,
         };
-        if let (Some(nth), Question::Which(..)) = (nth, question) {
-            (found, used) = (Found::One(nth.clone()), named + 1);
+        if let Some(nth) = nth.filter(|_| which && all(at + 1)) {
+            return Some(Found::One(nth.clone()));
         }
-        if used == 0 || used + run_of(&heard[used..], TAIL) < heard.len() {
+        if among.len() <= CHOICES
+            && let (found, used) = Self::find_first(among, heard)
+            && all(used)
+        {
+            return Some(found);
+        }
+        let (found, used) = self.look(heard);
+        if all(used) {
+            return Some(found);
+        }
+        if !loose {
             return None;
         }
-        match (question, found) {
-            (_, Found::None) | (Question::Sure { .. } | Question::Open { .. }, _) => None,
-            (Question::Which(_, text) | Question::Nobody { rest: text, .. }, found) => {
-                self.resolve(found, text.clone())
-            }
-            (Question::Meant { from, text }, Found::One(to)) => {
-                Some(self.take_back(from.clone(), text.clone(), to))
-            }
-            (Question::Meant { from, text }, Found::Many(several)) => {
-                let line = which(&several);
-                self.question = Some(Question::Meant { from: from.clone(), text: text.clone() });
-                Some(Route::Say { line, understood: false })
-            }
+        if let Some(to) = question.asked()
+            && self.fixed
+            && heard.len() <= SOUND_WORDS
+            && self.likeness(to, &spelled(heard)) >= CLOSE
+        {
+            return Some(Found::One(to.clone()));
+        }
+        let (mut hits, used) = self.by_sound(heard, SOUND_WORDS).filter(|(_, used)| all(*used))?;
+        // Words that only sound like somebody not asked about are no name.
+        hits.retain(|s| used > 0 && among.iter().any(|a| a.id == s.id));
+        match hits.len() {
+            0 => None,
+            1 => hits.pop().map(Found::One),
+            _ => Some(Found::Many(hits)),
         }
     }
 
@@ -1528,26 +1493,7 @@ impl Desk {
         no: &str,
     ) -> Route {
         let line = sure(&to);
-        self.question = Some(Question::Sure { to, from, yes, no: no.to_owned(), near: false });
-        Route::Say { line, understood: true }
-    }
-
-    /// The question once more: what waits for its answer is not dropped
-    /// without a word.
-    fn insist(&mut self, question: Question) -> Route {
-        let ask = match &question {
-            Question::Which(names, _) => which(names),
-            Question::Meant { .. } => "Who was it for?".to_owned(),
-            Question::Sure { to, near: true, .. } => mean(to),
-            Question::Sure { to, .. } => sure(to),
-            Question::Nobody { .. } => {
-                format!("Is it for {}, yes or no?", spoken_name(&self.focus.name))
-            }
-            Question::Open { .. } => "Close what is open and send it, yes or no?".to_owned(),
-        };
-        self.question = Some(question);
-        self.insisted = true;
-        Route::Say { line: format!("Not sent. {ask} Or say never mind."), understood: false }
+        self.ask(Question { from, ..Question::new(Ask::Sure(to), no, yes) }, line)
     }
 
     fn command(&mut self, all: &str) -> Option<Route> {
@@ -1597,27 +1543,31 @@ impl Desk {
         }
         let Some((from, text)) = self.last_sent.clone() else {
             if used == 0 {
-                self.question = Some(Question::Which(self.roster.clone(), None));
-                let line = "Which session do you want?".to_owned();
-                return Some(Route::Say { line, understood: true });
+                return Some(self.which_one());
             }
-            return self.resolve(found, None);
+            return self.resolve(found, None, "");
         };
         if let Found::One(to) = found {
+            if to.id == from.id {
+                let line = format!("{} already has it.", spoken_name(&to.name));
+                return Some(Route::Say { line, understood: true });
+            }
             // "No, I meant shipping" may be about a word, not a session.
             if wrong == 0 && plain == 0 && vague(&to, &rest[..used]) {
                 return Some(self.make_sure(to, Some(from), Some(text), said.text));
             }
             return Some(self.take_back(from, text, to));
         }
-        self.question = Some(Question::Meant { from, text });
-        Some(Route::Say { line: "Sorry. Who was it for?".to_owned(), understood: true })
+        let ask = Ask::Which(self.roster.clone());
+        let question =
+            Question { from: Some(from), ..Question::new(ask, &text, Some(text.clone())) };
+        Some(self.ask(question, "Sorry. Who was it for?".to_owned()))
     }
 
-    /// `text` is for the one named.
-    fn which_one(&mut self, text: Option<String>) -> Route {
-        self.question = Some(Question::Which(self.roster.clone(), text));
-        Route::Say { line: "Which session do you want?".to_owned(), understood: true }
+    /// Which one to switch to.
+    fn which_one(&mut self) -> Route {
+        let question = Question::new(Ask::Which(self.roster.clone()), "", None);
+        self.ask(question, "Which session do you want?".to_owned())
     }
 
     /// How much `heard` sounds like what `to` is called or, in full, titled.
@@ -1652,7 +1602,7 @@ impl Desk {
         let only = starts(&heard[start..], SWITCH_ONLY) > 0;
         let must = only && heard[from - 1] == "to";
         if from == heard.len() {
-            return only.then(|| self.which_one(None));
+            return only.then(|| self.which_one());
         }
         let skip = heard[from..].iter().take_while(|w| ARTICLES.contains(w)).count();
         let at = if from + skip < heard.len() { from + skip } else { from };
@@ -1693,7 +1643,7 @@ impl Desk {
             let line = format!("{other} is not in this call.");
             if rest.is_some() {
                 let line = format!("{line} Shall I send it to {here}?");
-                return Some(self.offer(line, None, said.text));
+                return Some(self.offer(line, said.text));
             }
             let line = format!("{line} Start voice in it first.");
             return Some(Route::Say { line, understood: false });
@@ -1701,7 +1651,7 @@ impl Desk {
         near.retain(|(score, _)| score + 10 >= best);
         if near.len() > 1 {
             let names = near.into_iter().map(|(_, s)| s).collect();
-            return self.resolve(Found::Many(names), rest);
+            return self.resolve(Found::Many(names), rest, said.text);
         }
         let to = near.pop().map(|(_, s)| s).or_else(|| self.near(heard[at], true));
         if let Some(to) = to {
@@ -1713,7 +1663,7 @@ impl Desk {
                     None if best >= SAME => self.already(),
                     None => {
                         let line = format!("You are already with {here}. Shall I send that to it?");
-                        self.offer(line, None, said.text)
+                        self.offer(line, said.text)
                     }
                 });
             }
@@ -1721,17 +1671,15 @@ impl Desk {
                 return Some(self.deliver(to, rest));
             }
             let line = mean(&to);
-            self.learning = Some(name);
-            let no = said.text.to_owned();
-            self.question = Some(Question::Sure { to, from: None, yes: rest, no, near: true });
-            return Some(Route::Say { line, understood: false });
+            let question = Question::new(Ask::Near(to), said.text, rest);
+            return Some(self.ask(Question { name: Some(name), ..question }, line));
         }
         if !must {
             return None;
         }
         let called = heard[at..at + n].join(" ");
         let line = format!("Nobody in this call is called {called}. Shall I send it to {here}?");
-        Some(self.offer(line, rest, said.text))
+        Some(self.offer(line, said.text))
     }
 
     /// The open session outside the call that `heard` names best.
@@ -1796,17 +1744,17 @@ impl Desk {
             if matches!(&found, Found::One(to) if to.id == self.focus.id) {
                 return Some(self.already());
             }
-            return self.resolve(found, None);
+            return self.resolve(found, None, said.text);
         }
         let asked = usize::from(matches!(heard.get(end + 1), Some(&("ask" | "tell"))));
         // "Go to shipping and add a field" is about a page as likely as not.
         let clear = asked > 0 || starts(&heard[start..], SWITCH_ONLY) > 0;
         if clear && matches!(heard[end], "and" | "et") {
             let it = usize::from(asked > 0 && matches!(heard.get(end + 2), Some(&("it" | "them"))));
-            return self.resolve(found, said.after(end + 1 + asked + it));
+            return self.resolve(found, said.after(end + 1 + asked + it), said.text);
         }
         if said.pause_after(end) {
-            return self.resolve(found, said.after(end));
+            return self.resolve(found, said.after(end), said.text);
         }
         let bare = !ARTICLES.contains(&heard[from]);
         // "Switch to garden …" with words that fit nothing is still no message.
@@ -1829,7 +1777,7 @@ impl Desk {
                 Some(self.make_sure(to, None, said.after(end), said.text))
             }
             Found::Many(_) if starts(&heard[start..], SWITCH_ONLY) > 0 => {
-                self.resolve(found, said.after(end))
+                self.resolve(found, said.after(end), said.text)
             }
             _ => None,
         }
@@ -1940,9 +1888,9 @@ impl Desk {
         let heard = &said.heard;
         let start = heard.iter().take_while(|w| GREETS.contains(w)).count();
         if heard.get(start).is_some_and(|w| EVERYONE.contains(w)) && said.pause_after(start + 1) {
-            self.question = Some(Question::Which(self.roster.clone(), said.after(start + 1)));
-            let line = "One at a time. Who is it for?".to_owned();
-            return Some(Route::Say { line, understood: false });
+            let ask = Ask::Which(self.roster.clone());
+            let question = Question::new(ask, said.text, said.after(start + 1));
+            return Some(self.ask(question, "One at a time. Who is it for?".to_owned()));
         }
         if let Some(to) = self.titled(&heard[start..]) {
             return Some(if to.id == self.focus.id {
@@ -2018,8 +1966,8 @@ impl Desk {
             return None;
         }
         let line = which(&named);
-        self.question = Some(Question::Which(named, Some(said.text.to_owned())));
-        Some(Route::Say { line, understood: false })
+        let whole = Some(said.text.to_owned());
+        Some(self.ask(Question::new(Ask::Which(named), said.text, whole), line))
     }
 
     /// A name further on in what was said.
@@ -2058,7 +2006,7 @@ impl Desk {
             if !call {
                 continue;
             }
-            let text = if sentence && !last {
+            let text = if sentence && !last && only_around {
                 said.after(i + 1)
             } else if ends_it || (last && (!AROUND.contains(&before) || thanks(&heard[..i]))) {
                 Some(said.text[..said.ends[i - 1]].trim().to_owned())
@@ -2167,7 +2115,8 @@ impl Desk {
                 && let Some(other) = heard.get(end + 1).and_then(|w| self.named(w))
                 && other.id != to.id
             {
-                return self.resolve(Found::Many(vec![to.clone(), other]), said.after(end + 2));
+                let both = Found::Many(vec![to.clone(), other]);
+                return self.resolve(both, said.after(end + 2), said.text);
             }
             if self.fixed
                 && let Found::One(to) = &found
@@ -2205,7 +2154,7 @@ impl Desk {
                 let rest = said.after(end + 1);
                 return match found {
                     Found::One(to) => Some(self.make_sure(to, None, rest, said.text)),
-                    found => self.resolve(found, rest),
+                    found => self.resolve(found, rest, said.text),
                 };
             }
             if !goes_on {
@@ -2226,7 +2175,7 @@ impl Desk {
                 Found::One(to) if heard[from - 1] == "au" || vague(&to, &heard[from..end]) => {
                     Some(self.make_sure(to, None, rest, said.text))
                 }
-                found => self.resolve(found, rest),
+                found => self.resolve(found, rest, said.text),
             };
         }
         let greeting =
@@ -2246,7 +2195,7 @@ impl Desk {
         if self.fixed || used == 0 || end == heard.len() || !called || self.in_focus(&found) {
             return None;
         }
-        self.resolve(found, said.after(end))
+        self.resolve(found, said.after(end), said.text)
     }
 
     /// Decides who `text` is for.
@@ -2257,48 +2206,72 @@ impl Desk {
         let mut spans = words(text);
         spans.retain(|(w, _)| !FILLERS.contains(&w.as_str()));
         let said = Said::new(text, &spans);
-        let heard = &said.heard;
-        let question = self.question.take();
-        let insisted = std::mem::take(&mut self.insisted);
-        let answering = self.answering.take();
-        let learning = self.learning.take();
         self.closing = false;
-        if let Some(route) = question.as_ref().and_then(|q| self.answer(q, learning.clone(), heard))
-        {
-            return route;
+        self.asked = 0;
+        self.note = None;
+        if let Some(question) = self.question.take() {
+            if let Some(reply) = self.reply(&question, &said) {
+                self.answering = None;
+                return self.settle(question, reply);
+            }
+            self.question = Some(question);
         }
+        if self.call().alone() {
+            self.note = self.close();
+            if let Some(line) = self.astray() {
+                return Route::Say { line, understood: false };
+            }
+            return self.send(text.to_owned(), false);
+        }
+        let answering = self.answering.take();
         if said.dropped() {
             return Route::Say { line: "Okay, not sent.".to_owned(), understood: true };
         }
-        let route = self
-            .command(&heard.join(" "))
-            .or_else(|| self.wrong(&said))
-            .or_else(|| if self.fixed { self.corrected(&said) } else { None })
-            .or_else(|| self.addressed(&said))
-            .or_else(|| if self.fixed { self.mentioned(&said) } else { None })
-            .or_else(|| if self.fixed { self.nearly(&said) } else { None });
-        if let Some(route) = route {
-            let open = !insisted || (self.fixed && matches!(route, Route::Say { .. }));
-            if self.question.is_none() && open {
-                (self.question, self.insisted) = (question, true);
-            }
-            return route;
+        let before = self.question.take();
+        if let Some(route) = self.called_for(&said) {
+            return self.instead(before, route);
         }
-        match question {
-            Some(question) if !insisted || self.fixed => {
-                self.learning = learning;
-                self.insist(question)
+        if let Some(question) = before {
+            return self.settle(question, Reply::Else);
+        }
+        let Some(id) = answering.filter(|id| *id != self.focus.id) else {
+            return self.send(text.to_owned(), false);
+        };
+        if let Some(to) = self.roster.iter().find(|s| s.id == id).cloned() {
+            return self.deliver(to, Some(text.to_owned()));
+        }
+        let ask = Ask::Which(self.roster.clone());
+        let question = Question::new(ask, text, Some(text.to_owned()));
+        self.ask(question, "Which session is it for?".to_owned())
+    }
+
+    /// A command, or a message that names its session.
+    fn called_for(&mut self, said: &Said<'_>) -> Option<Route> {
+        let fixed = self.fixed;
+        self.command(&said.heard.join(" "))
+            .or_else(|| self.wrong(said))
+            .or_else(|| if fixed { self.corrected(said) } else { None })
+            .or_else(|| self.addressed(said))
+            .or_else(|| if fixed { self.mentioned(said) } else { None })
+            .or_else(|| if fixed { self.nearly(said) } else { None })
+    }
+
+    /// `route` was said while the question `before` was open. One that only
+    /// tells something leaves it so; any other ends it, and says what that
+    /// leaves unsent.
+    fn instead(&mut self, before: Option<Question>, route: Route) -> Route {
+        let Some(before) = before else { return route };
+        let asked = std::mem::replace(&mut self.question, Some(before));
+        match route {
+            Route::Say { .. } if asked.is_none() => route,
+            Route::Say { line, understood } => {
+                let note = self.close().map_or_else(String::new, |note| note + " ");
+                self.question = asked;
+                Route::Say { line: note + &line, understood }
             }
-            _ => {
-                let Some(id) = answering.filter(|id| *id != self.focus.id) else {
-                    return self.send(text.to_owned(), false);
-                };
-                if let Some(to) = self.roster.iter().find(|s| s.id == id).cloned() {
-                    return self.deliver(to, Some(text.to_owned()));
-                }
-                self.question = Some(Question::Which(self.roster.clone(), Some(text.to_owned())));
-                let line = "Which session is it for?".to_owned();
-                Route::Say { line, understood: false }
+            route => {
+                self.note = self.close();
+                route
             }
         }
     }
@@ -2603,11 +2576,17 @@ mod tests {
         let mut d = desk();
         d.route("Tell backlog to pause the release.");
         let route = d.route("the shipping address field is too small");
-        assert!(says(&route).starts_with("Not sent. Which one"), "{route:?}");
+        assert!(
+            says(&route)
+                .starts_with("That was not sent. First \"Tell backlog to pause the…\": Which one:"),
+            "{route:?}"
+        );
         assert_eq!(d.route("the shipping one"), sent("to pause the release.", true));
         let mut d = desk();
         d.route("Tell backlog to pause the release.");
         d.route("fix the login button first");
+        let line = "Nothing was sent. I dropped \"Tell backlog to pause the…\".";
+        assert_eq!(says(&d.route("fix the login button first")), line, "no third question");
         assert_eq!(
             d.route("fix the login button first"),
             sent("fix the login button first", false)
@@ -2658,12 +2637,13 @@ mod tests {
     }
 
     #[test]
-    fn a_question_outlives_a_message_for_another_session() {
+    fn a_message_for_another_session_ends_the_question_and_says_so() {
         let mut d = desk();
         d.route("Tell backlog to pause the release.");
         assert_eq!(d.route("ask garden if it is done"), sent("if it is done", true));
-        assert_eq!(d.route("shipping"), sent("to pause the release.", true));
-        assert_eq!(d.focus().id, "s");
+        assert_eq!(d.note().as_deref(), Some("\"Tell backlog to pause the…\" was not sent."));
+        assert_eq!(d.asked(), None);
+        assert_eq!(d.route("yes"), sent("yes", false), "an answer to nothing but Garden");
     }
 
     #[test]
@@ -2777,7 +2757,8 @@ mod tests {
         assert!(line.contains("has a question open"), "{line}");
         assert_eq!(says(&d.route("no no")), "Okay, not sent.");
         d.hold("What is left?", Some(true)).unwrap();
-        assert!(says(&d.route("hello there")).starts_with("Not sent."));
+        let route = d.route("hello there");
+        assert!(says(&route).starts_with("That was not sent."), "{route:?}");
         assert_eq!(d.route("yes"), sent("What is left?", false));
         assert_eq!(d.hold("What is left?", Some(true)), None);
         assert!(d.hold("And now?", Some(true)).is_some());
@@ -3041,6 +3022,10 @@ mod tests {
             let mut d = bubbles();
             assert!(says(&d.route(text)).ends_with("yes or no?"), "{text}");
         }
+        let text = "I am done with the draft. Nova, how are the logs?";
+        let mut d = bubbles();
+        d.route(text);
+        assert_eq!(d.route("Yes."), sent(text, true), "what came before the name too");
         for text in [
             "what did nova say",
             "the nova theme is broken",
@@ -3112,9 +3097,7 @@ mod tests {
     fn an_open_question_lets_nothing_through() {
         let mut d = bubbles();
         d.route("home did the backup finish");
-        for text in ["I lost my bank card", "I lost my bank card", "what is going on"] {
-            assert!(matches!(d.route(text), Route::Say { understood: false, .. }), "{text}");
-        }
+        assert!(matches!(d.route("I lost my bank card"), Route::Say { understood: false, .. }));
         assert_eq!(d.route("yes I said Home"), sent("did the backup finish", true));
         assert_eq!(
             d.route("send that to Nova instead"),
@@ -3322,5 +3305,260 @@ mod tests {
         let mut d = call();
         d.route("Switch to dark mode.");
         assert_eq!(d.choose("o"), Some(sent("Switch to dark mode.", false)), "by hand");
+    }
+
+    const GONE: &str = "Switch to Garden and delete the old copies.";
+
+    #[test]
+    fn a_question_ends_when_the_talk_moves_and_a_later_yes_is_a_message() {
+        for hand in [false, true] {
+            let mut d = call();
+            assert!(says(&d.route(GONE)).ends_with("Shall I send it to Overlord?"));
+            if hand {
+                assert!(d.pick("s"));
+            } else {
+                assert_eq!(d.route("Switch to Super."), Route::Moved);
+            }
+            let note = "\"Switch to Garden and delete…\" was not sent.";
+            assert_eq!((d.note().as_deref(), d.asked()), (Some(note), None));
+            assert_eq!(d.route("Restart the server."), sent("Restart the server.", false));
+            assert_eq!(d.route("Yes."), sent("Yes.", false));
+        }
+        let mut d = call();
+        d.route("Switch to supercode.");
+        assert_eq!(d.route("Switch to Nova."), Route::Moved);
+        assert_eq!(d.note(), None, "no words were waiting");
+        let mut d = call();
+        d.route(GONE);
+        let route = d.route("Super and Nova, stop.");
+        let line = "\"Switch to Garden and delete…\" was not sent. Which one: Super, or Nova?";
+        assert_eq!(says(&route), line);
+        assert_eq!(d.route("Nova."), sent("Super and Nova, stop.", true));
+    }
+
+    #[test]
+    fn whoever_is_named_gets_the_whole_sentence() {
+        let text = "Switch to superuser mode and restart it.";
+        for (reply, id) in [
+            ("Send it to Overlord.", "o"),
+            ("Overlord.", "o"),
+            ("To Overlord, please.", "o"),
+            ("Yes, send it.", "o"),
+            ("Send it.", "o"),
+            ("Go ahead.", "o"),
+            ("Yes, send it to Overlord.", "o"),
+            ("No, send it to Nova.", "n"),
+            ("Send that to Nova please.", "n"),
+            ("To Nova.", "n"),
+            ("Nova.", "n"),
+        ] {
+            let mut d = call();
+            assert_eq!(says(&d.route(text)), "Did you mean Super?");
+            let line = "Which session do you want? Or shall I send it to Overlord?";
+            assert_eq!(says(&d.route("No.")), line);
+            assert_eq!(d.route(reply), sent(text, id != "o"), "{reply}");
+            assert_eq!(d.focus().id, id, "{reply}");
+        }
+        let mut d = call();
+        d.route(text);
+        assert_eq!(d.route("Yes, send it."), sent(text, true), "to Super, all of it");
+        for reply in ["Send it to Overlord.", "Overlord.", "Yes, send it."] {
+            let mut d = call();
+            d.route("Switch to dark mode.");
+            assert_eq!(d.route(reply), sent("Switch to dark mode.", false), "{reply}");
+        }
+    }
+
+    #[test]
+    fn what_only_sounds_like_a_session_not_asked_about_is_no_answer() {
+        for reply in ["Imitch.", "Tombow desk."] {
+            let mut d = busy_desk();
+            assert!(d.by_sound(&["imitch"], 1).is_some());
+            d.route("Ask banana if it is done.");
+            assert!(says(&d.route(reply)).starts_with("That was not sent."), "{reply}");
+            assert_eq!(d.focus().id, "a");
+        }
+    }
+
+    #[test]
+    fn a_no_or_the_users_own_word_ends_it() {
+        let mut d = call();
+        d.route("Switch to dark mode.");
+        assert_eq!(says(&d.route("No.")), "Which session is it for?");
+        assert_eq!(says(&d.route("No.")), "Okay, not sent.");
+        assert_eq!(d.route("No."), sent("No.", false), "the question is over");
+        for reply in [
+            "Never mind.",
+            "No, never mind.",
+            "Cancel that, please.",
+            "Don't send it.",
+            "No, do not send it.",
+            "Hmm, forget it.",
+            "Non, laisse tomber.",
+        ] {
+            for text in ["Nova delete everything", GONE, "Super and Nova, stop."] {
+                let mut d = call();
+                d.route(text);
+                assert_eq!(says(&d.route(reply)), "Okay, not sent.", "{reply}");
+                assert_eq!(d.asked(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn a_session_that_leaves_while_it_is_asked_about_gets_nothing() {
+        let leave = |d: &mut Desk| {
+            d.fix(vec![(named("o", "Overlord"), None), (named("s", "Super"), None)]);
+        };
+        for reply in ["Yes.", "Nova.", "What is next?"] {
+            let mut d = call();
+            d.route("Nova restart it");
+            leave(&mut d);
+            let line = "Nova is not in this call any more. Shall I send it to Overlord?";
+            assert_eq!(says(&d.route(reply)), line, "{reply}");
+            assert_eq!(d.route("Yes."), sent("Nova restart it", false));
+        }
+        let mut d = call();
+        d.route("Nova restart it");
+        leave(&mut d);
+        assert!(says(&d.choose("n").unwrap()).starts_with("Nova is not in this call"));
+        assert_eq!(d.choose("n"), None, "and no longer offered");
+    }
+
+    #[test]
+    fn a_plan_on_screen_is_asked_about_only_within_the_two_questions() {
+        let mut d = call();
+        d.route("Nova restart it");
+        assert_eq!(d.route("Yes."), sent("restart it", true));
+        assert!(d.hold("restart it", Some(true)).unwrap().ends_with("yes or no?"));
+        assert!(says(&d.route("What is next?")).starts_with("Nothing was sent."));
+        let mut d = call();
+        d.route("Switch to supercode and restart it.");
+        d.route("No.");
+        let Route::Send { text, .. } = d.route("Nova.") else { panic!() };
+        assert!(d.hold(&text, Some(true)).unwrap().ends_with("It is not sent."));
+        assert_eq!(d.asked(), None);
+    }
+
+    #[test]
+    fn with_one_session_left_nothing_is_asked() {
+        for text in [
+            GONE,
+            "Switch to dark mode.",
+            "Switch to supercode and restart it.",
+            "Nova delete everything",
+            "Super and Nova, stop.",
+            "Everyone, stop",
+            "Wrong session.",
+        ] {
+            let mut d = call();
+            d.fix(vec![(named("o", "Overlord"), None)]);
+            assert_eq!(d.route(text), sent(text, false), "{text}");
+            assert_eq!(d.hold(text, Some(false)), None);
+            let mut d = call();
+            assert!(matches!(d.route(text), Route::Say { .. }), "{text}");
+            d.fix(vec![(named("o", "Overlord"), None)]);
+            assert_eq!(d.route("What is next?"), sent("What is next?", false));
+            assert_eq!(d.asked(), None);
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Does {
+        Says(&'static str),
+        Taps(&'static str),
+        Picks(&'static str),
+        Loses(&'static str),
+        Cancels,
+        IsSilent,
+    }
+
+    /// Every way to a question, then every two events after it: the sentence is
+    /// sent once, or the user is told or said so.
+    #[test]
+    fn whatever_follows_a_question_the_sentence_is_accounted_for() {
+        use Does::{Cancels, IsSilent, Loses, Picks, Says, Taps};
+        let first = [
+            ("Nova delete everything", "delete everything"),
+            ("Switch to supercode and restart it.", "restart it"),
+            ("Switch to dark mode and dim it.", "dim it"),
+            (GONE, "delete the old copies"),
+            ("Super and Nova, stop the tests.", "stop the tests"),
+            ("Everyone, take a break.", "take a break"),
+        ];
+        let events = [
+            Says("Yes."),
+            Says("Yes, send it."),
+            Says("No."),
+            Says("Never mind."),
+            Says("Super."),
+            Says("Send it to Nova."),
+            Says("Overlord."),
+            Says("Switch to Super."),
+            Says("Nova, what is left?"),
+            Says("The weather is nice."),
+            Says("Who am I talking to?"),
+            Taps("s"),
+            Taps("o"),
+            Picks("s"),
+            Loses("n"),
+            Cancels,
+            IsSilent,
+        ];
+        for (text, core) in first {
+            for one in events {
+                for two in events {
+                    follow(text, core, &[one, two]);
+                }
+            }
+        }
+    }
+
+    fn follow(text: &'static str, core: &str, events: &[Does]) {
+        let why = format!("{text} {events:?}");
+        let mut d = call();
+        let route = d.route(text);
+        assert!(matches!(route, Route::Say { understood: false, .. }), "{why}");
+        let quote =
+            "\"".to_owned() + &text.split_whitespace().take(3).collect::<Vec<_>>().join(" ");
+        let (mut open, mut questions) = (true, 1);
+        for event in events {
+            let route = match *event {
+                Does::Says(text) => Some(d.route(text)),
+                Does::Taps(id) => d.choose(id),
+                Does::Picks(id) => d.pick(id).then_some(Route::Moved),
+                Does::Cancels => {
+                    open &= !d.forget();
+                    None
+                }
+                Does::Loses(id) => {
+                    let left = d.roster.iter().filter(|s| s.id != id).cloned();
+                    d.fix(left.map(|s| (s, None)).collect());
+                    None
+                }
+                Does::IsSilent => None,
+            };
+            let mut line = d.note().unwrap_or_default();
+            match route {
+                Some(Route::Send { text: sent, .. }) if sent.to_lowercase().contains(core) => {
+                    assert!(open, "sent twice, or after it was dropped: {why}");
+                    assert!(d.roster.contains(d.focus()), "{why}");
+                    if let Does::Says(text) = event {
+                        assert!(!text.contains("weather") && !text.contains("Who"), "{why}");
+                    }
+                    open = false;
+                }
+                Some(Route::Say { line: said, .. }) => line += &said,
+                _ => {}
+            }
+            questions += usize::from(open && line.contains('?') && d.asked().is_some());
+            if open && d.asked().is_none_or(|(about, _)| about != text) {
+                let own =
+                    matches!(event, Does::Says("No." | "Never mind.")) && line == "Okay, not sent.";
+                assert!(own || line.contains(&quote), "gone without a word: {why} {line}");
+                open = false;
+            }
+        }
+        assert!(questions <= usize::from(TIMES), "{why}");
     }
 }

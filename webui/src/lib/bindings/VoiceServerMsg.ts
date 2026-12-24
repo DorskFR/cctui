@@ -29,7 +29,11 @@ replaces: boolean, } | { "type": "hold", text: string, session_id: string, ms: n
 /**
  * A message went to the session; `false` when nothing was understood.
  */
-sent: boolean, } | { "type": "pong", } | { "type": "session", session_id: string, name: string, 
+sent: boolean, 
+/**
+ * It was a command: understood, with nothing to send.
+ */
+quiet?: boolean, } | { "type": "pong", } | { "type": "session", session_id: string, name: string, 
 /**
  * It continues the one before: what is being said goes on.
  */

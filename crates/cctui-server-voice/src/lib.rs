@@ -11,6 +11,7 @@ pub mod context;
 pub mod desk;
 mod engine;
 mod mainline;
+mod question;
 mod resume;
 pub mod routes;
 mod similar;
@@ -218,9 +219,9 @@ impl<S: VoiceContext> VoiceBackend for ServerBackend<S> {
         Some(Conversations::shared(self.state.bus()).speak(&scope, conversation, ticket, device))
     }
 
-    fn ends(&self, floor: Floor) {
+    fn ends(&self, conversation: String) {
         let scope = self.ctx.user_id.to_string();
-        Conversations::shared(self.state.bus()).end(&scope, floor.conversation);
+        Conversations::shared(self.state.bus()).end(&scope, &conversation);
     }
 
     fn publish(&self, event: Parting) {

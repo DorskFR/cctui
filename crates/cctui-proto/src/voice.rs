@@ -246,6 +246,10 @@ pub enum VoiceServerMsg {
         utterances: u32,
         /// A message went to the session; `false` when nothing was understood.
         sent: bool,
+        /// It was a command: understood, with nothing to send.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+        quiet: bool,
     },
     Pong {},
     /// What the user says goes to this session from now on.
@@ -381,9 +385,12 @@ mod tests {
         let dealt = serde_json::to_string(&VoiceServerMsg::Resumed { utterances: 3, ticket: None })
             .unwrap();
         assert_eq!(dealt, r#"{"type":"resumed","utterances":3}"#);
-        let delivered =
-            serde_json::to_string(&VoiceServerMsg::Delivered { utterances: 2, sent: true })
-                .unwrap();
+        let delivered = serde_json::to_string(&VoiceServerMsg::Delivered {
+            utterances: 2,
+            sent: true,
+            quiet: false,
+        })
+        .unwrap();
         assert_eq!(delivered, r#"{"type":"delivered","utterances":2,"sent":true}"#);
         let listen = VoiceServerMsg::Listen { part_ms: Some(320), min_part_ms: None };
         let listen = serde_json::to_string(&listen).unwrap();

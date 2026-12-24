@@ -7,6 +7,8 @@ export type TalkEvent =
 	| { type: 'hold'; session: string; text: string; ms: number }
 	| { type: 'ask'; session: string; text: string; sessions: string[] }
 	| { type: 'settled' }
+	/** A question is over without an answer. */
+	| { type: 'closed' }
 	| { type: 'waiting'; sessions: string[] }
 	| { type: 'queued'; sessions: string[] }
 	| { type: 'superseded'; from: string; to: string };
@@ -62,6 +64,9 @@ export class VoiceTalk {
 			case 'settled':
 				if (this.speech?.kind === 'hold') this.hush();
 				if (this.words) this.say(this.words, SENT_MS);
+				break;
+			case 'closed':
+				if (this.speech?.kind === 'ask') this.hush();
 				break;
 			case 'waiting':
 				this.waiting = e.sessions;
