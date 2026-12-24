@@ -102,7 +102,7 @@ for (const { name, use } of CASES) {
 			await shot('idle');
 			await tap(arrow);
 			await expect(row('Mic')).toBeVisible();
-			await expect(page.getByRole('radio')).toHaveCount(3);
+			await expect(page.locator('[data-journey="voice-menu"]').getByRole('radio')).toHaveCount(3);
 			const min = name === 'phone' ? 44 : 24;
 			for (const target of [row('Mic'), row('Voice'), row('Whisper')]) {
 				const b = (await target.boundingBox())!;
@@ -184,6 +184,6 @@ test('the modes open and pick from the keyboard', async ({ page }) => {
 	await page.keyboard.press('Enter');
 	await expect(page.getByRole('radio', { name: 'Voice' })).toBeFocused();
 	await page.keyboard.press('Escape');
-	await expect(page.getByRole('radio')).toHaveCount(0);
+	await expect(page.locator('[data-journey="voice-menu"]')).toBeHidden();
 	await expect(page.locator('[data-journey="voice-live"]')).toBeVisible();
 });

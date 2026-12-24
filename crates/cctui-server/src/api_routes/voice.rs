@@ -1,10 +1,10 @@
-//! Speech routes for signed-in users.
+//! Speech routes for signed-in users, and the voice of one session.
 
-use super::GET;
+use super::{GET, sess_write};
 use crate::authz::Routes;
 use axum::extract::DefaultBodyLimit;
 use axum::http::Method;
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use cctui_server_kernel::authz::Authn;
 use cctui_server_kernel::authz::Authz::Human;
 
@@ -41,5 +41,13 @@ pub(super) fn register(r: Routes) -> Routes {
         post(cctui_server_voice::routes::speak::<crate::state::AppState>),
         Authn::Bearer,
         Human,
+    )
+    .add(
+        &[Method::PUT],
+        "/sessions/{id}/voice",
+        "Set or clear the voice and speed a session speaks with.",
+        put(cctui_server_sessions::session_voice::put_override::<crate::state::AppState>),
+        Authn::Bearer,
+        sess_write(),
     )
 }

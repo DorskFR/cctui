@@ -633,7 +633,8 @@ mod tests {
                     (59, "bootstrap".to_owned()),
                     (60, "bootstrap".to_owned()),
                     (61, "bootstrap".to_owned()),
-                    (62, "bootstrap".to_owned())
+                    (62, "bootstrap".to_owned()),
+                    (63, "bootstrap".to_owned())
                 ]
             );
 
@@ -1353,7 +1354,8 @@ mod tests {
                     (59, "bootstrap".to_owned()),
                     (60, "bootstrap".to_owned()),
                     (61, "bootstrap".to_owned()),
-                    (62, "bootstrap".to_owned())
+                    (62, "bootstrap".to_owned()),
+                    (63, "bootstrap".to_owned())
                 ]
             );
             let rows: i64 =

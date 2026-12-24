@@ -2,7 +2,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 
-const voice = vi.hoisted(() => ({ speed: 1.5, autoPlayVoiceNotes: false }));
+const voice = vi.hoisted(() => ({ speed: 1.5, speeds: {}, sessions: [], autoPlayVoiceNotes: false }));
 vi.mock('#lib/settings.svelte.ts', () => ({ settings: { voice } }));
 vi.mock('#lib/notify.svelte.ts', () => ({ notify: { supported: false } }));
 

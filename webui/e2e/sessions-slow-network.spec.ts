@@ -90,6 +90,16 @@ test('on a network that hangs, every main tab opens from the device and half-wri
 
 	const took: Record<string, number> = {};
 	for (const name of ['Usage', 'Bookmarks', 'Accounts', 'Context', 'Schedules', 'Webhooks', 'Settings', 'Sessions']) {
+		if (name === 'Settings') {
+			await page.locator('[data-journey="user-menu"]').click();
+			const item = page.getByRole('menuitem', { name });
+			await expect(item).toBeVisible();
+			const from = Date.now();
+			await item.click();
+			await page.waitForURL((u) => u.pathname.startsWith('/settings'), { timeout: 5000 });
+			took[name] = Date.now() - from;
+			continue;
+		}
 		const link = nav(page, name);
 		const href = await link.getAttribute('href');
 		const from = Date.now();

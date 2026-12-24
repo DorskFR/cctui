@@ -114,7 +114,10 @@ for (const { name, use } of [
 			const speed = menu(page).getByLabel('Speed');
 			await expect(voice.locator('option')).toHaveText(['Default (harper)', ...VOICES]);
 			await expect(speed.locator('option').first()).toHaveText('Default (1×)');
-			const box = (await page.locator('[data-journey="voice-controls"] [popover]').boundingBox())!;
+			const panel = page.locator('[data-journey="voice-controls"] [popover]');
+			// It grows as it opens.
+			await panel.evaluate((el) => Promise.all(el.getAnimations({ subtree: true }).map((a) => a.finished.catch(() => undefined))));
+			const box = (await panel.boundingBox())!;
 			expect(box.x).toBeGreaterThanOrEqual(0);
 			expect(box.x + box.width).toBeLessThanOrEqual(use.viewport.width);
 			expect(box.y).toBeGreaterThanOrEqual(0);
@@ -159,6 +162,7 @@ test('a pick of the session is shown after a reload, and by the keyboard', async
 	await expect(menu(page).getByRole('radio', { name: 'Mic' })).toBeFocused();
 	await page.keyboard.press('Tab');
 	await expect(menu(page).getByLabel('Voice', { exact: true })).toBeFocused();
+	await expect(menu(page).getByLabel('Voice', { exact: true }).locator('option')).toHaveCount(4);
 	await page.keyboard.press('j');
 	await expect.poll(() => puts).toEqual([{ voice: 'juno', speed: null }]);
 	await page.keyboard.press('Escape');

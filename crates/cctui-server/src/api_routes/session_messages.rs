@@ -32,14 +32,6 @@ pub(super) fn register(r: Routes) -> Routes {
         sess_write(),
     )
     .add(
-        &[Method::PUT],
-        "/sessions/{id}/voice",
-        "Set or clear the voice and speed a session speaks with.",
-        put(cctui_server_sessions::session_voice::put_override::<crate::state::AppState>),
-        Authn::Bearer,
-        sess_write(),
-    )
-    .add(
         &[GET],
         "/sessions/{id}/messages/scheduled",
         "List a session's scheduled messages.",
