@@ -267,7 +267,6 @@ async fn follow_up<S: SessionsContext>(
     crate::auto_followup::route(state, None, &row.session_id, followup, text, Some(key)).await
 }
 
-<<<<<<< 34649d7e1a72d2ff028457eebfad7cb8a2229275
 /// The suffix of a reason nobody can be sure about.
 const MAY_START: &str = " (it may still start)";
 
@@ -312,26 +311,6 @@ pub async fn settle_lost<S: SessionsContext>(state: &S) -> sqlx::Result<()> {
         }
     }
     Ok(())
-=======
-/// A follow-up that never came up took its scheduled message with it: the
-/// message waits again, under its old turn id, and is then sent into the
-/// session it was meant for.
-pub async fn give_back(pool: &sqlx::PgPool) -> sqlx::Result<u64> {
-    sqlx::query(
-        "UPDATE inbox_events e \
-            SET status = 'pending', attempts = e.attempts + 1, last_error = o.error, \
-                next_attempt_at = now(), claim_token = NULL, delivered_at = NULL, \
-                delivered_session_id = NULL, delivered_as = NULL \
-           FROM session_followup_ops o \
-          WHERE o.state = 'failed' AND o.settled_at > now() - interval '1 hour' \
-            AND o.idempotency_key = 'auto:' || e.batch_id::text \
-            AND e.status = 'delivered' AND e.delivered_as = 'followup' \
-            AND e.payload->>'kind' = 'scheduled_message'",
-    )
-    .execute(pool)
-    .await
-    .map(|done| done.rows_affected())
->>>>>>> 7b36ebb370b3f0390c57a15632dcf0ced6eedc43
 }
 
 async fn record_turn(pool: &sqlx::PgPool, row: &ClaimedRow) -> sqlx::Result<()> {

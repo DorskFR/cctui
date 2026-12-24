@@ -397,7 +397,6 @@ async fn the_followup_gets_the_messages_and_the_wake_still_to_come() {
     cleanup(&f).await;
 }
 
-<<<<<<< 34649d7e1a72d2ff028457eebfad7cb8a2229275
 /// A scheduled message that went to a follow-up which is still to come up.
 async fn handed_to_a_followup(f: &Fixture) -> (Uuid, Uuid, super::Op) {
     use cctui_server_sessions::inbox::claim::mark_delivered;
@@ -406,15 +405,6 @@ async fn handed_to_a_followup(f: &Fixture) -> (Uuid, Uuid, super::Op) {
         .await
         .unwrap()
         .unwrap();
-=======
-#[tokio::test]
-async fn a_scheduled_message_comes_back_when_its_followup_never_starts() {
-    use cctui_server_sessions::inbox::claim::mark_delivered;
-    use cctui_server_sessions::scheduled_messages::claim_one;
-    let Some(f) = fixture("followup_op_gives_back").await else { return };
-    let event = schedule(&f, "nightly").await;
-    let row = claim_one(&f.pool, &f.source, event).await.unwrap().unwrap();
->>>>>>> 7b36ebb370b3f0390c57a15632dcf0ced6eedc43
     let key = format!("auto:{}", row.turn_id);
     let new = NewOp {
         source: &f.source,
@@ -427,7 +417,6 @@ async fn a_scheduled_message_comes_back_when_its_followup_never_starts() {
     };
     let Begun::Started(op) = begin(&f.pool, &new).await.unwrap() else { panic!("a new op") };
     mark_delivered(&f.pool, row.held(), &f.source, "followup").await.unwrap();
-<<<<<<< 34649d7e1a72d2ff028457eebfad7cb8a2229275
     (event, row.turn_id, op)
 }
 
@@ -526,20 +515,6 @@ async fn cancelling_a_queued_followup_cancels_its_scheduled_message() {
     cctui_server_sessions::followup::sweep(&f.state).await;
 
     assert_eq!(event_state(&f, event).await.0, "cancelled");
-=======
-
-    super::fail(&f.state, op.id, NOT_REGISTERED).await.unwrap();
-
-    let (status, error, attempts): (String, Option<String>, i32) =
-        sqlx::query_as("SELECT status, last_error, attempts FROM inbox_events WHERE id = $1")
-            .bind(event)
-            .fetch_one(&f.pool)
-            .await
-            .unwrap();
-    assert_eq!((status.as_str(), error.as_deref(), attempts), ("pending", Some(NOT_REGISTERED), 1));
-    let again = claim_one(&f.pool, &f.source, event).await.unwrap().unwrap();
-    assert_eq!(again.turn_id, row.turn_id, "the failed follow-up is found, so it is sent in place");
->>>>>>> 7b36ebb370b3f0390c57a15632dcf0ced6eedc43
     cleanup(&f).await;
 }
 
