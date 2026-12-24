@@ -33,6 +33,7 @@ pub const SIG_HEADER: &str = "x-cctui-sig";
 
 /// Request headers a proxy never passes on: those of the connection itself and
 /// the caller's cctui credentials.
+#[must_use]
 pub fn connection_header(name: &str) -> bool {
     matches!(name, "host" | "authorization" | "proxy-authenticate" | "proxy-authorization" | "te")
         || response_strip(name)
@@ -45,6 +46,7 @@ fn strip(name: &str) -> bool {
 }
 
 /// Response headers of the upstream connection, not of the answer.
+#[must_use]
 pub fn response_strip(name: &str) -> bool {
     matches!(
         name,

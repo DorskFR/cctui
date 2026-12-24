@@ -517,6 +517,7 @@ pub enum AuthStage {
 /// The body uses the provider's native
 /// error envelope so the CLI surfaces the message verbatim, and the
 /// `x-cctui-auth-stage` header makes the cause machine-readable in logs/clients.
+#[must_use]
 pub fn auth_error(stage: AuthStage, is_anthropic: bool) -> Response {
     let (stage_tag, message) = match stage {
         AuthStage::SessionToken => (
@@ -540,13 +541,15 @@ pub fn auth_error(stage: AuthStage, is_anthropic: bool) -> Response {
 }
 
 /// The `type` of an error in the Anthropic envelope and in everyone else's.
+#[derive(Clone, Copy)]
 struct ErrorType {
     anthropic: &'static str,
     other: &'static str,
 }
 
 /// An error in the family's native envelope, so the CLI shows the message:
-/// Anthropic `{type:error, error:{type,message}}`, OpenAI `{error:{message,type}}`.
+/// Anthropic `{type:error, error:{type,message}}`, everyone else
+/// `{error:{message,type}}`.
 fn native_error(
     status: StatusCode,
     is_anthropic: bool,
@@ -564,6 +567,7 @@ fn native_error(
 
 /// 502 for an account whose `base_url` the outbound guard refuses, in the
 /// family's native error envelope so the CLI shows the message.
+#[must_use]
 pub fn upstream_refused(reason: &OutboundUrlError, is_anthropic: bool) -> Response {
     let message = format!(
         "cctui gateway refused this account's base_url: it {reason}. An admin can \
