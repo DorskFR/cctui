@@ -28,26 +28,25 @@ pub const SAVES_PER_HOUR: i64 = 20;
 pub const MAX_ITEMS_PER_USER: i64 = 200;
 
 fn bad(msg: impl Into<String>) -> AppError {
-    AppError::new(StatusCode::BAD_REQUEST, msg)
+    AppError::bad_request(msg)
 }
 
-async fn calling_owner<S: SessionsContext>(
+/// The user the calling machine key and its session both belong to.
+pub async fn calling_owner<S: SessionsContext>(
     state: &S,
     headers: &HeaderMap,
     session_id: &str,
 ) -> Result<Uuid, AppError> {
-    let caller = crate::routes::spawn_child::machine_user(state, headers)
-        .await
-        .map_err(|(code, Json(e))| AppError::new(code, e.error))?;
+    let caller = crate::routes::spawn_child::machine_user(state, headers).await?;
     let owner: Option<Option<Uuid>> =
         sqlx::query_scalar("SELECT user_id FROM sessions WHERE id = $1")
             .bind(session_id)
             .fetch_optional(state.pool())
             .await?;
     match owner {
-        None => Err(AppError::new(StatusCode::NOT_FOUND, "calling session not found")),
+        None => Err(AppError::not_found("calling session not found")),
         Some(Some(uid)) if uid == caller => Ok(uid),
-        Some(_) => Err(AppError::new(StatusCode::FORBIDDEN, "session belongs to another user")),
+        Some(_) => Err(AppError::forbidden("session belongs to another user")),
     }
 }
 
@@ -165,10 +164,11 @@ async fn show<S: SessionsContext>(
     let items = list_for_user(state.pool(), owner).await?;
     let shared =
         if kind == "rule" { list_shared_rules(state.pool(), owner).await? } else { Vec::new() };
-    let item =
-        items.iter().chain(&shared).find(|i| i.kind == kind && i.name == name).ok_or_else(
-            || AppError::new(StatusCode::NOT_FOUND, format!("no {kind} named `{name}`")),
-        )?;
+    let item = items
+        .iter()
+        .chain(&shared)
+        .find(|i| i.kind == kind && i.name == name)
+        .ok_or_else(|| AppError::not_found(format!("no {kind} named `{name}`")))?;
     let targets = Targets::load(state.pool(), owner).await?;
     Ok(ContextToolResponse {
         item: Some(entry(item, &targets)),
@@ -256,17 +256,15 @@ async fn save<S: SessionsContext>(
 
     let item = match (mode, existing) {
         ("create", Some(_)) => {
-            return Err(AppError::new(
-                StatusCode::CONFLICT,
-                format!("a {kind} named `{name}` already exists; save with mode replace or append"),
-            ));
+            return Err(AppError::conflict(format!(
+                "a {kind} named `{name}` already exists; save with mode replace or append"
+            )));
         }
         ("create", None) => {
             if count_for_user(state.pool(), owner).await? >= MAX_ITEMS_PER_USER {
-                return Err(AppError::new(
-                    StatusCode::CONFLICT,
-                    format!("a user may hold at most {MAX_ITEMS_PER_USER} context items"),
-                ));
+                return Err(AppError::conflict(format!(
+                    "a user may hold at most {MAX_ITEMS_PER_USER} context items"
+                )));
             }
             let mut match_ = req.match_.clone().unwrap_or_default();
             hold_agent_reach(&ContextMatch::default(), &mut match_)?;
@@ -290,10 +288,9 @@ async fn save<S: SessionsContext>(
             created.map_err(db_err)?
         }
         (_, None) => {
-            return Err(AppError::new(
-                StatusCode::NOT_FOUND,
-                format!("no {kind} named `{name}`; save with mode create"),
-            ));
+            return Err(AppError::not_found(format!(
+                "no {kind} named `{name}`; save with mode create"
+            )));
         }
         (mode, Some(existing)) => {
             let mut next = edited_spec(existing, mode, req, &date, needs_approval);
@@ -306,9 +303,7 @@ async fn save<S: SessionsContext>(
             } else {
                 update(state.pool(), owner, existing.id, &next, Some(session_id)).await
             };
-            saved
-                .map_err(db_err)?
-                .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "context item not found"))?
+            saved.map_err(db_err)?.ok_or_else(|| AppError::not_found("context item not found"))?
         }
     };
     record_save(state.pool(), session_id).await;

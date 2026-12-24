@@ -18,13 +18,12 @@ use crate::error::AppError;
 /// Reject a key/body that is out of bounds before it reaches SQL.
 fn validate(key: &str, text: &str) -> Result<(), AppError> {
     if key.is_empty() {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "draft key must not be empty"));
+        return Err(AppError::bad_request("draft key must not be empty"));
     }
     if key.chars().count() > DRAFT_KEY_MAX {
-        return Err(AppError::new(
-            StatusCode::BAD_REQUEST,
-            format!("draft key longer than {DRAFT_KEY_MAX} characters"),
-        ));
+        return Err(AppError::bad_request(format!(
+            "draft key longer than {DRAFT_KEY_MAX} characters"
+        )));
     }
     if text.len() > DRAFT_TEXT_MAX {
         return Err(AppError::new(
@@ -66,8 +65,7 @@ pub async fn get_draft<S: SessionsContext>(
     .fetch_optional(state.pool())
     .await?;
 
-    let (text, updated_at) =
-        row.ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "no such draft"))?;
+    let (text, updated_at) = row.ok_or_else(|| AppError::not_found("no such draft"))?;
     Ok(Json(Draft { key, text, updated_at }))
 }
 

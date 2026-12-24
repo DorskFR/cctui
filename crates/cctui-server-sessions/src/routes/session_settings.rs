@@ -26,12 +26,11 @@ const LOCKED: [(&str, LockedSetting); 3] = [
 pub fn request(body: Value) -> Result<SessionSettingsRequest, AppError> {
     let safety = LOCKED.iter().find(|(key, _)| body.get(key).is_some());
     if let Some((key, _)) = safety {
-        return Err(AppError::new(
-            StatusCode::FORBIDDEN,
-            format!("`{key}` keeps sessions safe and cannot be changed for one session"),
-        ));
+        return Err(AppError::forbidden(format!(
+            "`{key}` keeps sessions safe and cannot be changed for one session"
+        )));
     }
-    serde_json::from_value(body).map_err(|e| AppError::new(StatusCode::BAD_REQUEST, e.to_string()))
+    serde_json::from_value(body).map_err(|e| AppError::bad_request(e.to_string()))
 }
 
 const ACCOUNT_LIMITS_SQL: &str = "\

@@ -5,8 +5,7 @@
 	import { endpoints } from '#lib/queries/index.ts';
 	import type { SettingSource } from '@bindings/SettingSource';
 	import type { SpawnDefaults } from '@bindings/SpawnDefaults';
-	import type { SpawnDefaultsInfo } from '@bindings/SpawnDefaultsInfo';
-	import { autoSave, serverSave } from './serverSave.svelte.ts';
+	import { autoSave, serverSave, serverSetting } from './serverSave.svelte.ts';
 	import { asSpawnDefaultsInfo } from './adminResponses';
 	import { m } from '#lib/paraglide/messages.js';
 	import { limitLabel, parseSpawnDraft, sourceLabel } from './serverSettings.logic';
@@ -18,36 +17,23 @@
 		{ key: 'max_tree_budget_usd', label: m.settings_spawn_max_budget }
 	];
 
-	let info = $state<SpawnDefaultsInfo | null>(null);
 	let draft = $state<Record<Field, string>>({ max_children: '', max_depth: '', max_tree_budget_usd: '' });
-	let malformed = $state(false);
-	function apply(raw: unknown) {
-		const next = asSpawnDefaultsInfo(raw);
-		malformed = !next;
-		if (!next) return;
-		info = next;
-		for (const { key } of FIELDS) draft[key] = next.settings[key]?.toString() ?? '';
-	}
-
-	$effect(() => {
-		endpoints
-			.spawnDefaults()
-			.then(apply)
-			.catch(() => {});
+	const setting = serverSetting({
+		read: endpoints.spawnDefaults,
+		parse: asSpawnDefaultsInfo,
+		fill: (i) => {
+			for (const { key } of FIELDS) draft[key] = i.settings[key]?.toString() ?? '';
+		},
+		draft: () => draft
 	});
+	const info = $derived(setting.info);
 
 	const parsed = $derived(parseSpawnDraft(draft));
 	const dirty = $derived(
 		!!info && FIELDS.some(({ key }) => draft[key].trim() !== (info?.settings[key]?.toString() ?? ''))
 	);
 
-	async function save(next: SpawnDefaults) {
-		const sent = JSON.stringify(draft);
-		const res = await serverSave.run(() => endpoints.setSpawnDefaults(next));
-		if (!res) return;
-		if (JSON.stringify(draft) === sent) apply(res);
-		else info = asSpawnDefaultsInfo(res) ?? info;
-	}
+	const save = (next: SpawnDefaults) => setting.save(() => endpoints.setSpawnDefaults(next));
 	autoSave(() => (dirty && parsed ? parsed : undefined), save);
 
 	function effective(key: Field): string {
@@ -63,7 +49,7 @@
 </script>
 
 <div id="spawn-limits">
-	{#if malformed}
+	{#if setting.malformed}
 		<EmptyState size="compact" title={m.settings_sheet_admin_empty()} />
 	{:else}
 		<SettingGroup title={m.settings_spawn_limits_label()}>

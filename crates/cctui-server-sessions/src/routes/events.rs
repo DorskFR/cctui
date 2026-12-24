@@ -5,7 +5,6 @@
 //! are admin-only everywhere.
 
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
 use axum::{Extension, Json};
 use cctui_proto::api::events::{EventPage, EventRecord};
 use chrono::{DateTime, Utc};
@@ -187,7 +186,7 @@ pub async fn machine_events<S: SessionsContext>(
     Query(q): Query<EventQuery>,
 ) -> Result<Json<EventPage>, AppError> {
     if Uuid::parse_str(&machine_id).is_err() {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "machine not found"));
+        return Err(AppError::not_found("machine not found"));
     }
     Ok(Json(fetch(&state, Viewer::of(&ctx), Some(("machine", &machine_id)), &q).await?))
 }

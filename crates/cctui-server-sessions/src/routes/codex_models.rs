@@ -535,8 +535,7 @@ async fn warm_machine_cache<S: SessionsContext>(state: &S) {
 }
 
 fn parse_machine(machine_id: &str) -> Result<Uuid, AppError> {
-    Uuid::parse_str(machine_id)
-        .map_err(|_| AppError::new(StatusCode::BAD_REQUEST, "machine_id must be a uuid"))
+    Uuid::parse_str(machine_id).map_err(|_| AppError::bad_request("machine_id must be a uuid"))
 }
 
 #[allow(clippy::unused_async)]

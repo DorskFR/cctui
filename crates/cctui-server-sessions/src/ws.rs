@@ -12,6 +12,7 @@ use tokio::sync::{broadcast, mpsc};
 use tracing::Instrument;
 
 use crate::auth::{AuthContext, CredentialCheck, Keepalive, SocketCredential};
+use crate::authz::{Shareable, shareable_owner};
 use crate::context::SessionsContext;
 use crate::routes::hidden_owners::{self, HiddenSet, SessionPlacement};
 
@@ -959,26 +960,9 @@ impl OwnerLookup for sqlx::PgPool {
         let found = match owned {
             Owned::Session(id) => crate::authz::session_owner(id, self).await,
             Owned::User(id) => Ok(Some(*id)),
-            Owned::Machine(id) => {
-                sqlx::query_scalar("SELECT user_id FROM machines WHERE id = $1")
-                    .bind(id)
-                    .fetch_optional(self)
-                    .await
-            }
-            Owned::Account(id) => {
-                sqlx::query_scalar("SELECT user_id FROM accounts WHERE id = $1")
-                    .bind(id)
-                    .fetch_optional(self)
-                    .await
-            }
-            Owned::Dispatcher(id) => {
-                sqlx::query_scalar(
-                    "SELECT user_id FROM dispatchers WHERE id = $1 AND deleted_at IS NULL",
-                )
-                .bind(id)
-                .fetch_optional(self)
-                .await
-            }
+            Owned::Machine(id) => shareable_owner(Shareable::Machine, *id, self).await,
+            Owned::Account(id) => shareable_owner(Shareable::Account, *id, self).await,
+            Owned::Dispatcher(id) => shareable_owner(Shareable::Dispatcher, *id, self).await,
         };
         found.unwrap_or_else(|e| {
             tracing::error!(?owned, "db error (ws event authz): {e}");

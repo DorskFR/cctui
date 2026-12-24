@@ -47,21 +47,16 @@ fn stored_override(spec: &ProfileSpec) -> Option<sqlx::types::Json<AutoFollowupO
 }
 
 fn db_err(e: sqlx::Error) -> AppError {
-    if let sqlx::Error::Database(dbe) = &e
-        && dbe.code().as_deref() == Some("23505")
-    {
-        return AppError::new(StatusCode::CONFLICT, "a profile with that name already exists");
-    }
-    AppError::from(e)
+    AppError::or_conflict(e, "a profile with that name already exists")
 }
 
 fn clean_name(raw: &str) -> Result<String, AppError> {
     let name = raw.trim();
     if name.is_empty() {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "profile name is required"));
+        return Err(AppError::bad_request("profile name is required"));
     }
     if name.chars().count() > 64 {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "profile name is too long (max 64)"));
+        return Err(AppError::bad_request("profile name is too long (max 64)"));
     }
     Ok(name.to_string())
 }
@@ -71,7 +66,7 @@ fn clean_name(raw: &str) -> Result<String, AppError> {
 fn clean_spec(spec: ProfileSpec) -> Result<ProfileSpec, AppError> {
     let harness = spec.harness.trim().to_string();
     let Some(descriptor) = cctui_proto::adapter::harness(&harness) else {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "unknown harness"));
+        return Err(AppError::bad_request("unknown harness"));
     };
     let opt = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let permission_mode = opt(spec.permission_mode);
@@ -81,20 +76,14 @@ fn clean_spec(spec: ProfileSpec) -> Result<ProfileSpec, AppError> {
         )
         .is_ok_and(|m| descriptor.permission_modes.contains(&m))
     {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "unknown permission mode"));
+        return Err(AppError::bad_request("unknown permission mode"));
     }
     if spec.auto_followup.is_some_and(|o| !o.valid()) {
-        return Err(AppError::new(
-            StatusCode::BAD_REQUEST,
-            crate::auto_followup::THRESHOLD_OUT_OF_RANGE,
-        ));
+        return Err(AppError::bad_request(crate::auto_followup::THRESHOLD_OUT_OF_RANGE));
     }
     let picks = [spec.account_id.is_some(), spec.pool_id.is_some(), spec.no_account];
     if picks.iter().filter(|p| **p).count() > 1 {
-        return Err(AppError::new(
-            StatusCode::BAD_REQUEST,
-            "pick one of account, pool or no account",
-        ));
+        return Err(AppError::bad_request("pick one of account, pool or no account"));
     }
     Ok(ProfileSpec {
         harness,
@@ -113,7 +102,7 @@ fn clean_spec(spec: ProfileSpec) -> Result<ProfileSpec, AppError> {
             .auto_mode
             .map(|r| crate::session_overrides::clean(r).map(Option::unwrap_or_default))
             .transpose()
-            .map_err(|e| AppError::new(StatusCode::BAD_REQUEST, e))?,
+            .map_err(AppError::bad_request)?,
     })
 }
 
@@ -162,12 +151,12 @@ async fn check_account(
     if let Some(account) = spec.account_id
         && !account_usable(pool, user_id, account).await?
     {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "unknown account"));
+        return Err(AppError::bad_request("unknown account"));
     }
     if let Some(id) = spec.pool_id
         && !pool_owned(pool, user_id, id).await?
     {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "unknown pool"));
+        return Err(AppError::bad_request("unknown pool"));
     }
     Ok(())
 }
@@ -344,7 +333,7 @@ pub async fn update_profile<S: SessionsContext>(
     let row = update(state.pool(), ctx.user_id, id, name.as_deref(), spec.as_ref())
         .await
         .map_err(db_err)?;
-    row.map(Json).ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "profile not found"))
+    row.map(Json).ok_or_else(|| AppError::not_found("profile not found"))
 }
 
 /// `PUT /profiles/order` — persist the panel order; body is the caller's full
@@ -355,10 +344,7 @@ pub async fn reorder_profiles<S: SessionsContext>(
     Json(req): Json<ReorderProfilesRequest>,
 ) -> Result<Json<Vec<SessionProfile>>, AppError> {
     if !reorder(state.pool(), ctx.user_id, &req.ids).await? {
-        return Err(AppError::new(
-            StatusCode::BAD_REQUEST,
-            "order must list each of your profiles exactly once",
-        ));
+        return Err(AppError::bad_request("order must list each of your profiles exactly once"));
     }
     let rows = list_for_user(state.pool(), ctx.user_id).await?;
     Ok(Json(rows))
@@ -374,7 +360,7 @@ pub async fn delete_profile<S: SessionsContext>(
     if delete(state.pool(), ctx.user_id, id).await? {
         Ok(StatusCode::NO_CONTENT)
     } else {
-        Err(AppError::new(StatusCode::NOT_FOUND, "profile not found"))
+        Err(AppError::not_found("profile not found"))
     }
 }
 

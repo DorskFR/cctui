@@ -81,12 +81,17 @@ export interface SessionListSettings {
   accountNames: boolean;
 }
 
+/** A clamp onto known values: what an older or corrupt blob holds otherwise
+ *  becomes the fallback. */
+const oneOf =
+  <T>(known: readonly T[], fallback: T) =>
+  (v: unknown): T =>
+    (known as readonly unknown[]).includes(v) ? (v as T) : fallback;
+
 export const SORT_DIRS = ["asc", "desc"] as const;
 export type SortDir = (typeof SORT_DIRS)[number];
 export const DEFAULT_SORT_DIR: SortDir = "desc";
-export function clampSortDir(v: unknown): SortDir {
-  return (SORT_DIRS as readonly unknown[]).includes(v) ? v as SortDir : DEFAULT_SORT_DIR;
-}
+export const clampSortDir = oneOf<SortDir>(SORT_DIRS, DEFAULT_SORT_DIR);
 export const SESSION_SORT_FIELDS = ["activity", "created", "name"] as const;
 export type SessionSortField = (typeof SESSION_SORT_FIELDS)[number];
 export function clampSectionSorts(v: unknown): SessionListSettings["sectionSorts"] {
@@ -114,14 +119,10 @@ export const DEFAULT_SESSION_LIST_WIDTH: SessionListWidth = "default";
 const GROUP_BY_VALUES = ["status", "label", "working_dir", "machine", "room"] as const;
 const COLOR_BY_VALUES = ["none", "label", "working_dir", "machine", "room"] as const;
 
-export function clampColorBy(v: unknown): SessionListSettings["colorBy"] {
-  return (COLOR_BY_VALUES as readonly unknown[]).includes(v) ? v as SessionListSettings["colorBy"] : "none";
-}
+export const clampColorBy = oneOf<SessionListSettings["colorBy"]>(COLOR_BY_VALUES, "none");
 
 /** Blobs written before grouping had a status mode stored 'none' for it. */
-export function clampGroupBy(v: unknown): SessionListSettings["groupBy"] {
-  return (GROUP_BY_VALUES as readonly unknown[]).includes(v) ? v as SessionListSettings["groupBy"] : "status";
-}
+export const clampGroupBy = oneOf<SessionListSettings["groupBy"]>(GROUP_BY_VALUES, "status");
 
 /** The CSS length for a width choice, or `undefined` to keep --content-wide. */
 export function sessionListWidthSize(w: SessionListWidth): string | undefined {
@@ -139,9 +140,7 @@ export function sessionListWidthSize(w: SessionListWidth): string | undefined {
 
 /** Clamp an arbitrary stored value to a known width (an older/corrupt blob must
  *  not leak an invalid length into the Container's inline style). */
-export function clampSessionListWidth(v: unknown): SessionListWidth {
-  return SESSION_LIST_WIDTHS.includes(v as SessionListWidth) ? v as SessionListWidth : DEFAULT_SESSION_LIST_WIDTH;
-}
+export const clampSessionListWidth = oneOf<SessionListWidth>(SESSION_LIST_WIDTHS, DEFAULT_SESSION_LIST_WIDTH);
 
 // Docked spawn panel: instead of the "+ New" button opening a modal, the whole
 // new-session form stays pinned to one edge of the Sessions screen so a serial
@@ -204,9 +203,7 @@ export function clampMonitoredMachines(v: unknown): string[] {
 
 /** Clamp a stored side to a known one (an older/corrupt blob must not pin the
  *  panel nowhere). */
-export function clampSpawnDockSide(v: unknown): SpawnDockSide {
-  return SPAWN_DOCK_SIDES.includes(v as SpawnDockSide) ? v as SpawnDockSide : DEFAULT_SPAWN_DOCK_SIDE;
-}
+export const clampSpawnDockSide = oneOf<SpawnDockSide>(SPAWN_DOCK_SIDES, DEFAULT_SPAWN_DOCK_SIDE);
 
 // Horizontal placement of the toast stack (the "Archived" confirmation and
 // friends). Centered by default, which is where the stack has always been;
@@ -248,9 +245,7 @@ export const DEFAULT_TOAST_POSITION: ToastPosition = "center";
 
 /** Clamp a stored position to a known one, so an older/corrupt blob leaves the
  *  toast centered rather than unplaced. */
-export function clampToastPosition(v: unknown): ToastPosition {
-  return TOAST_POSITIONS.includes(v as ToastPosition) ? v as ToastPosition : DEFAULT_TOAST_POSITION;
-}
+export const clampToastPosition = oneOf<ToastPosition>(TOAST_POSITIONS, DEFAULT_TOAST_POSITION);
 
 export interface DisplaySettings {
   /** The theme currently painted (resolved from the preference below). Kept
@@ -296,9 +291,7 @@ export const NAV_POSITIONS = ["top", "bottom"] as const;
 export type NavPosition = (typeof NAV_POSITIONS)[number];
 export const DEFAULT_NAV_POSITION: NavPosition = "top";
 
-export function clampNavPosition(v: unknown): NavPosition {
-  return (NAV_POSITIONS as readonly unknown[]).includes(v) ? v as NavPosition : DEFAULT_NAV_POSITION;
-}
+export const clampNavPosition = oneOf<NavPosition>(NAV_POSITIONS, DEFAULT_NAV_POSITION);
 
 // The claude-code execution harness modes. Stored top-level in the settings
 // blob as `data.harnessMode` because the server reads it from there
@@ -310,9 +303,7 @@ export const DEFAULT_HARNESS_MODE: HarnessMode = "bg";
 
 /** Clamp an arbitrary stored value to a known harness mode (mirrors the server's
  *  clamp so an unknown/missing value renders as `bg`). */
-export function clampHarnessMode(v: unknown): HarnessMode {
-  return HARNESS_MODES.includes(v as HarnessMode) ? v as HarnessMode : DEFAULT_HARNESS_MODE;
-}
+export const clampHarnessMode = oneOf<HarnessMode>(HARNESS_MODES, DEFAULT_HARNESS_MODE);
 
 // Whip-mode stall-phrase override. Stored top-level as
 // `data.whipStopPhrases` because the server clamps it there and serves it to the
@@ -353,9 +344,7 @@ export interface MacrosSettings {
 }
 
 /** Clamp a stored value to a known whip mode (mirrors the server's clamp). */
-export function clampWhipMode(v: unknown): WhipMode {
-  return WHIP_MODES.includes(v as WhipMode) ? v as WhipMode : DEFAULT_WHIP_MODE;
-}
+export const clampWhipMode = oneOf<WhipMode>(WHIP_MODES, DEFAULT_WHIP_MODE);
 
 // Daemon-side secret redaction. `secretScrubEnabled` toggles live
 // scrubbing; `secretScrubPatterns` are extra user regexes layered on the daemon's
@@ -814,6 +803,18 @@ function withoutRetiredListKeys(
   return rest;
 }
 
+const mergeDock = (d: Partial<StatsDockSettings> | undefined): StatsDockSettings => ({
+  enabled: d?.enabled === true,
+  side: clampSpawnDockSide(d?.side),
+  width: clampDockWidth(d?.width),
+});
+
+const mergeSpawnDock = (d: Partial<SpawnDockSettings> | undefined): SpawnDockSettings => ({
+  ...mergeDock(d),
+  foldOnChat: d?.foldOnChat !== false,
+  minified: d?.minified === true,
+});
+
 export function mergeDefaults(
   partial: Partial<SettingsState> | null | undefined,
 ): SettingsState {
@@ -846,23 +847,9 @@ export function mergeDefaults(
       nav: clampNavPosition(p.display?.nav),
       notifySound: undefined,
     },
-    spawnDock: {
-      enabled: p.spawnDock?.enabled === true,
-      side: clampSpawnDockSide(p.spawnDock?.side),
-      width: clampDockWidth(p.spawnDock?.width),
-      foldOnChat: p.spawnDock?.foldOnChat !== false,
-      minified: p.spawnDock?.minified === true,
-    },
-    statsDock: {
-      enabled: p.statsDock?.enabled === true,
-      side: clampSpawnDockSide(p.statsDock?.side),
-      width: clampDockWidth(p.statsDock?.width),
-    },
-    conversationDock: {
-      enabled: p.conversationDock?.enabled === true,
-      side: clampSpawnDockSide(p.conversationDock?.side),
-      width: clampDockWidth(p.conversationDock?.width),
-    },
+    spawnDock: mergeSpawnDock(p.spawnDock),
+    statsDock: mergeDock(p.statsDock),
+    conversationDock: mergeDock(p.conversationDock),
     resourceMonitor: {
       machines: clampMonitoredMachines(p.resourceMonitor?.machines),
     },
@@ -1231,12 +1218,16 @@ class Settings {
     this.scheduleSave();
   }
 
+  private put<K extends keyof SettingsState>(key: K, value: SettingsState[K]) {
+    this.state[key] = value;
+    this.persist();
+  }
+
   // Section setters — replace a whole group (or a subset of its fields) and
   // persist. Components mutate via these so every write goes through the cache +
   // debounced save path.
   setSessionList(patch: Partial<SessionListSettings>) {
-    this.state.sessionList = { ...this.state.sessionList, ...patch };
-    this.persist();
+    this.put("sessionList", { ...this.state.sessionList, ...patch });
   }
 
   get voice(): VoiceSettings {
@@ -1244,8 +1235,7 @@ class Settings {
   }
 
   setVoice(patch: Partial<VoiceSettings>) {
-    this.state.voice = mergeVoice({ ...this.state.voice, ...patch });
-    this.persist();
+    this.put("voice", mergeVoice({ ...this.state.voice, ...patch }));
   }
 
   /** Column width of the session list, clamped on read so a blob written by a
@@ -1260,18 +1250,11 @@ class Settings {
   }
   // Docked spawn panel: on/off and which edge it pins to.
   setSpawnDock(patch: Partial<SpawnDockSettings>) {
-    this.state.spawnDock = { ...this.state.spawnDock, ...patch };
-    this.persist();
+    this.put("spawnDock", { ...this.state.spawnDock, ...patch });
   }
 
   get spawnDock(): SpawnDockSettings {
-    return {
-      enabled: this.state.spawnDock.enabled === true,
-      side: clampSpawnDockSide(this.state.spawnDock.side),
-      width: clampDockWidth(this.state.spawnDock.width),
-      foldOnChat: this.state.spawnDock.foldOnChat !== false,
-      minified: this.state.spawnDock.minified === true,
-    };
+    return mergeSpawnDock(this.state.spawnDock);
   }
 
   // Docked stats panel: on/off and which edge it pins to.
@@ -1289,40 +1272,28 @@ class Settings {
       : cur.filter((id) => id !== machineId);
     if (next.length === cur.length && next.every((id, i) => id === cur[i]))
       return;
-    this.state.resourceMonitor = { machines: next };
-    this.persist();
+    this.put("resourceMonitor", { machines: next });
   }
 
   setStatsDock(patch: Partial<StatsDockSettings>) {
-    this.state.statsDock = { ...this.state.statsDock, ...patch };
-    this.persist();
+    this.put("statsDock", { ...this.state.statsDock, ...patch });
   }
 
   get statsDock(): StatsDockSettings {
-    return {
-      enabled: this.state.statsDock.enabled === true,
-      side: clampSpawnDockSide(this.state.statsDock.side),
-      width: clampDockWidth(this.state.statsDock.width),
-    };
+    return mergeDock(this.state.statsDock);
   }
 
   // Docked conversation: on/off, which edge it pins to and its dragged width.
   setConversationDock(patch: Partial<ConversationDockSettings>) {
-    this.state.conversationDock = { ...this.state.conversationDock, ...patch };
-    this.persist();
+    this.put("conversationDock", { ...this.state.conversationDock, ...patch });
   }
 
   get conversationDock(): ConversationDockSettings {
-    return {
-      enabled: this.state.conversationDock?.enabled === true,
-      side: clampSpawnDockSide(this.state.conversationDock?.side),
-      width: clampDockWidth(this.state.conversationDock?.width),
-    };
+    return mergeDock(this.state.conversationDock);
   }
 
   setDisplay(patch: Partial<DisplaySettings>) {
-    this.state.display = { ...this.state.display, ...patch };
-    this.persist();
+    this.put("display", { ...this.state.display, ...patch });
   }
 
   // Display drivers routed through the blob so theme/font/notify round-trip
@@ -1346,20 +1317,16 @@ class Settings {
   }
 
   setNotifications(patch: Partial<NotificationSettings>) {
-    this.state.notifications = mergeNotifications({ ...this.state.notifications, ...patch });
-    this.persist();
+    this.put("notifications", mergeNotifications({ ...this.state.notifications, ...patch }));
   }
 
   setNotificationChannel(channel: string, enabled: boolean) {
-    this.state.notifications = withChannel(this.state.notifications, channel, enabled);
-    this.persist();
+    this.put("notifications", withChannel(this.state.notifications, channel, enabled));
   }
 
   setNotificationStage(kind: string, channel: string, stage: NotificationStage) {
-    this.state.notifications = mergeNotifications(
-      withStage(this.state.notifications, kind, channel, stage),
-    );
-    this.persist();
+    const next = withStage(this.state.notifications, kind, channel, stage);
+    this.put("notifications", mergeNotifications(next));
   }
 
   /** `display.notifyEnabled` is the one stored value: every toggle goes
@@ -1390,8 +1357,7 @@ class Settings {
   // `data.harnessMode`; the server clamps unknown values on PUT and pushes a
   // fresh Reconcile to the user's connected daemons within ~1s.
   setHarnessMode(mode: HarnessMode) {
-    this.state.harnessMode = clampHarnessMode(mode);
-    this.persist();
+    this.put("harnessMode", clampHarnessMode(mode));
   }
 
   get harnessMode(): HarnessMode {
@@ -1401,8 +1367,7 @@ class Settings {
   // Whip stall-phrase override. Persisted top-level; the server clamps
   // (trim/lowercase/dedupe/cap) and serves it to the whip Stop hook on next spawn.
   setWhipStopPhrases(patch: Partial<WhipStopPhrases>) {
-    this.state.whipStopPhrases = { ...this.state.whipStopPhrases, ...patch };
-    this.persist();
+    this.put("whipStopPhrases", { ...this.state.whipStopPhrases, ...patch });
   }
 
   get whipStopPhrases(): WhipStopPhrases {
@@ -1412,13 +1377,11 @@ class Settings {
   // Secret redaction. The server validates each regex on PUT and syncs
   // the effective list to the daemon via Reconcile.
   setSecretScrubEnabled(on: boolean) {
-    this.state.secretScrubEnabled = on;
-    this.persist();
+    this.put("secretScrubEnabled", on);
   }
 
   setSecretScrubPatterns(patterns: SecretScrubPattern[]) {
-    this.state.secretScrubPatterns = patterns;
-    this.persist();
+    this.put("secretScrubPatterns", patterns);
   }
 
   get secretScrubEnabled(): boolean {
@@ -1430,8 +1393,7 @@ class Settings {
   }
 
   setSecretScrubOutbound(on: boolean) {
-    this.state.secretScrubOutbound = on;
-    this.persist();
+    this.put("secretScrubOutbound", on);
   }
 
   get secretScrubOutbound(): boolean {
@@ -1439,8 +1401,7 @@ class Settings {
   }
 
   setSecretScrubLocalTranscripts(on: boolean) {
-    this.state.secretScrubLocalTranscripts = on;
-    this.persist();
+    this.put("secretScrubLocalTranscripts", on);
   }
 
   get secretScrubLocalTranscripts(): boolean {
@@ -1451,8 +1412,7 @@ class Settings {
   // the name lands, so it shows up everywhere the name does (list, cards,
   // notifications), not just in this browser.
   setSessionEmojiPrefix(on: boolean) {
-    this.state.sessionEmojiPrefix = on;
-    this.persist();
+    this.put("sessionEmojiPrefix", on);
   }
 
   get sessionEmojiPrefix(): boolean {
@@ -1460,8 +1420,7 @@ class Settings {
   }
 
   setAutoResumeOnConnectionLoss(on: boolean) {
-    this.state.autoResumeOnConnectionLoss = on;
-    this.persist();
+    this.put("autoResumeOnConnectionLoss", on);
   }
   get autoResumeOnConnectionLoss(): boolean {
     return this.state.autoResumeOnConnectionLoss;
@@ -1471,68 +1430,59 @@ class Settings {
     return this.state.autoFollowup;
   }
   setAutoFollowup(patch: Partial<AutoFollowupSetting>) {
-    this.state.autoFollowup = clampAutoFollowup({ ...this.state.autoFollowup, ...patch });
-    this.persist();
+    this.put("autoFollowup", clampAutoFollowup({ ...this.state.autoFollowup, ...patch }));
   }
 
   get coldHold(): boolean {
     return this.state.coldHold;
   }
   setColdHold(on: boolean) {
-    this.state.coldHold = on;
-    this.persist();
+    this.put("coldHold", on);
   }
   get coldHoldMinTokens(): number {
     return this.state.coldHoldMinTokens;
   }
   setColdHoldMinTokens(tokens: number) {
-    this.state.coldHoldMinTokens = clampColdHoldMinTokens(tokens);
-    this.persist();
+    this.put("coldHoldMinTokens", clampColdHoldMinTokens(tokens));
   }
 
   get agentAnswers(): AgentAnswers {
     return this.state.agentAnswers;
   }
   setAgentAnswers(patch: Partial<AgentAnswers>) {
-    this.state.agentAnswers = clampAgentAnswers({ ...this.state.agentAnswers, ...patch });
-    this.persist();
+    this.put("agentAnswers", clampAgentAnswers({ ...this.state.agentAnswers, ...patch }));
   }
 
   get denyRules(): DenyRule[] {
     return this.state.denyRules;
   }
   setDenyRules(rules: DenyRule[]) {
-    this.state.denyRules = rules;
-    this.persist();
+    this.put("denyRules", rules);
   }
 
   setDispatchAutoArchive(on: boolean) {
-    this.state.dispatchAutoArchive = on;
-    this.persist();
+    this.put("dispatchAutoArchive", on);
   }
   get dispatchAutoArchive(): boolean {
     return this.state.dispatchAutoArchive;
   }
 
   setDispatchAutoArchiveGraceSecs(secs: number) {
-    this.state.dispatchAutoArchiveGraceSecs = clampDispatchArchiveGrace(secs);
-    this.persist();
+    this.put("dispatchAutoArchiveGraceSecs", clampDispatchArchiveGrace(secs));
   }
   get dispatchAutoArchiveGraceSecs(): number {
     return this.state.dispatchAutoArchiveGraceSecs;
   }
 
   setDispatchAutoArchiveKeepProfiles(names: string[]) {
-    this.state.dispatchAutoArchiveKeepProfiles = clampProfileNames(names);
-    this.persist();
+    this.put("dispatchAutoArchiveKeepProfiles", clampProfileNames(names));
   }
   get dispatchAutoArchiveKeepProfiles(): string[] {
     return this.state.dispatchAutoArchiveKeepProfiles;
   }
 
   setLimitResetWarnDays(days: number) {
-    this.state.limitResetWarnDays = clampLimitResetWarnDays(days);
-    this.persist();
+    this.put("limitResetWarnDays", clampLimitResetWarnDays(days));
   }
   get limitResetWarnDays(): number {
     return this.state.limitResetWarnDays;
@@ -1551,38 +1501,33 @@ class Settings {
     const config = { ...this.state.plugins.config };
     if (Object.keys(cfg).length) config[id] = cfg;
     else delete config[id];
-    this.state.plugins = { ...this.state.plugins, config };
-    this.persist();
+    this.put("plugins", { ...this.state.plugins, config });
   }
   setPluginEnabled(id: string, on: boolean) {
-    this.state.plugins = {
+    this.put("plugins", {
       ...this.state.plugins,
       enabled: { ...this.state.plugins.enabled, [id]: on },
-    };
-    this.persist();
+    });
   }
 
   get macrosEnabled(): boolean {
     return this.state.macros.enabled;
   }
   setMacrosEnabled(on: boolean) {
-    this.state.macros = { ...this.state.macros, enabled: on };
-    this.persist();
+    this.put("macros", { ...this.state.macros, enabled: on });
   }
   get macros(): MacroSpec[] {
     return this.state.macros.items;
   }
   /** Replace the whole list (add, edit, delete, reorder all go through here). */
   setMacros(items: MacroSpec[]) {
-    this.state.macros = { ...this.state.macros, items };
-    this.persist();
+    this.put("macros", { ...this.state.macros, items });
   }
 
   // Horizontal placement of the toast stack. Clamped on read so a blob written
   // by another build can never feed the Toaster an unknown `position`.
   setToastPosition(pos: ToastPosition) {
-    this.state.toastPosition = pos;
-    this.persist();
+    this.put("toastPosition", pos);
   }
 
   get toastPosition(): ToastPosition {
@@ -1592,11 +1537,8 @@ class Settings {
   // Spawn memory: write on spawn submit, recall on machine/cwd (or
   // dispatcher/repo) change in the spawn modal. Keys come from spawnMemory.ts.
   rememberSpawn(key: string, entry: Omit<SpawnMemoryEntry, "at">) {
-    this.state.spawnMemory = putSpawnMemory(this.state.spawnMemory, key, {
-      ...entry,
-      at: Date.now(),
-    });
-    this.persist();
+    const stamped = { ...entry, at: Date.now() };
+    this.put("spawnMemory", putSpawnMemory(this.state.spawnMemory, key, stamped));
   }
 
   recallSpawn(key: string): SpawnMemoryEntry | null {
@@ -1650,8 +1592,7 @@ class Settings {
         patch.progress,
       );
     }
-    this.state.onboarding = next;
-    this.persist();
+    this.put("onboarding", next);
   }
 
   toggleArchiveShortcut() {

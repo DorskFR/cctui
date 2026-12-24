@@ -2,6 +2,8 @@
 use sha2::{Digest, Sha384};
 use sqlx::{Connection, PgConnection, PgPool};
 
+use crate::migration;
+
 use super::{
     Compat, LEGACY_BASELINE, Migration, MigrationConnection, Origin, TRACKING, incompatible,
     install_package_accepting, installed, migration_connection, origin, record, upgrade_tracking,
@@ -14,126 +16,33 @@ pub const BOOTSTRAP: &str = include_str!("../../schema/core/0001_execution.sql")
 pub const COMPAT: &[(i64, Compat)] = &[(11, Compat::Additive), (23, Compat::Additive)];
 pub const MIGRATIONS: &[Migration] = &[
     Migration { version: 1, name: "execution", sql: BOOTSTRAP },
-    Migration {
-        version: 2,
-        name: "machine_launches",
-        sql: include_str!("../../schema/core/0002_machine_launches.sql"),
-    },
-    Migration {
-        version: 3,
-        name: "execution_stops",
-        sql: include_str!("../../schema/core/0003_execution_stops.sql"),
-    },
-    Migration {
+    migration!(version: 2, include_str!("../../schema/core/0002_machine_launches.sql")),
+    migration!(version: 3, include_str!("../../schema/core/0003_execution_stops.sql")),
+    migration!(
         version: 4,
-        name: "session_name_from_custom_title",
-        sql: include_str!("../../schema/core/0004_session_name_from_custom_title.sql"),
-    },
-    Migration {
-        version: 5,
-        name: "dispatch_identities",
-        sql: include_str!("../../schema/core/0005_dispatch_identities.sql"),
-    },
-    Migration {
-        version: 6,
-        name: "session_tool_guard_bypass",
-        sql: include_str!("../../schema/core/0006_session_tool_guard_bypass.sql"),
-    },
-    Migration {
-        version: 7,
-        name: "account_hook_policy",
-        sql: include_str!("../../schema/core/0007_account_hook_policy.sql"),
-    },
-    Migration {
-        version: 8,
-        name: "session_hook_policies",
-        sql: include_str!("../../schema/core/0008_session_hook_policies.sql"),
-    },
-    Migration {
-        version: 9,
-        name: "dispatch_exposure",
-        sql: include_str!("../../schema/core/0009_dispatch_exposure.sql"),
-    },
-    Migration {
-        version: 10,
-        name: "archived_claude_jobs_index",
-        sql: include_str!("../../schema/core/0010_archived_claude_jobs_index.sql"),
-    },
-    Migration {
-        version: 11,
-        name: "provider_usage_totals",
-        sql: include_str!("../../schema/core/0011_provider_usage_totals.sql"),
-    },
-    Migration {
-        version: 12,
-        name: "dispatch_handle_gone",
-        sql: include_str!("../../schema/core/0012_dispatch_handle_gone.sql"),
-    },
-    Migration {
-        version: 13,
-        name: "dispatch_identity_hold",
-        sql: include_str!("../../schema/core/0013_dispatch_identity_hold.sql"),
-    },
-    Migration {
-        version: 14,
-        name: "dispatcher_features",
-        sql: include_str!("../../schema/core/0014_dispatcher_features.sql"),
-    },
-    Migration {
-        version: 15,
-        name: "oauth_pending_logins",
-        sql: include_str!("../../schema/core/0015_oauth_pending_logins.sql"),
-    },
-    Migration {
-        version: 16,
-        name: "auth_key_signed_in_at",
-        sql: include_str!("../../schema/core/0016_auth_key_signed_in_at.sql"),
-    },
-    Migration {
-        version: 17,
-        name: "session_token_spawn_cwd",
-        sql: include_str!("../../schema/core/0017_session_token_spawn_cwd.sql"),
-    },
-    Migration {
-        version: 18,
-        name: "dispatch_policy_identities",
-        sql: include_str!("../../schema/core/0018_dispatch_policy_identities.sql"),
-    },
-    Migration {
-        version: 19,
-        name: "dispatch_pending",
-        sql: include_str!("../../schema/core/0019_dispatch_pending.sql"),
-    },
-    Migration {
-        version: 20,
-        name: "spawn_scope",
-        sql: include_str!("../../schema/core/0020_spawn_scope.sql"),
-    },
-    Migration {
-        version: 21,
-        name: "worker_key_dispatcher",
-        sql: include_str!("../../schema/core/0021_worker_key_dispatcher.sql"),
-    },
-    Migration {
-        version: 22,
-        name: "worker_key_issuer",
-        sql: include_str!("../../schema/core/0022_worker_key_issuer.sql"),
-    },
-    Migration {
-        version: 23,
-        name: "end_bound_worker_keys",
-        sql: include_str!("../../schema/core/0023_end_bound_worker_keys.sql"),
-    },
-    Migration {
-        version: 24,
-        name: "gateway_rate_budget",
-        sql: include_str!("../../schema/core/0024_gateway_rate_budget.sql"),
-    },
-    Migration {
-        version: 25,
-        name: "session_archived_at",
-        sql: include_str!("../../schema/core/0025_session_archived_at.sql"),
-    },
+        include_str!("../../schema/core/0004_session_name_from_custom_title.sql")
+    ),
+    migration!(version: 5, include_str!("../../schema/core/0005_dispatch_identities.sql")),
+    migration!(version: 6, include_str!("../../schema/core/0006_session_tool_guard_bypass.sql")),
+    migration!(version: 7, include_str!("../../schema/core/0007_account_hook_policy.sql")),
+    migration!(version: 8, include_str!("../../schema/core/0008_session_hook_policies.sql")),
+    migration!(version: 9, include_str!("../../schema/core/0009_dispatch_exposure.sql")),
+    migration!(version: 10, include_str!("../../schema/core/0010_archived_claude_jobs_index.sql")),
+    migration!(version: 11, include_str!("../../schema/core/0011_provider_usage_totals.sql")),
+    migration!(version: 12, include_str!("../../schema/core/0012_dispatch_handle_gone.sql")),
+    migration!(version: 13, include_str!("../../schema/core/0013_dispatch_identity_hold.sql")),
+    migration!(version: 14, include_str!("../../schema/core/0014_dispatcher_features.sql")),
+    migration!(version: 15, include_str!("../../schema/core/0015_oauth_pending_logins.sql")),
+    migration!(version: 16, include_str!("../../schema/core/0016_auth_key_signed_in_at.sql")),
+    migration!(version: 17, include_str!("../../schema/core/0017_session_token_spawn_cwd.sql")),
+    migration!(version: 18, include_str!("../../schema/core/0018_dispatch_policy_identities.sql")),
+    migration!(version: 19, include_str!("../../schema/core/0019_dispatch_pending.sql")),
+    migration!(version: 20, include_str!("../../schema/core/0020_spawn_scope.sql")),
+    migration!(version: 21, include_str!("../../schema/core/0021_worker_key_dispatcher.sql")),
+    migration!(version: 22, include_str!("../../schema/core/0022_worker_key_issuer.sql")),
+    migration!(version: 23, include_str!("../../schema/core/0023_end_bound_worker_keys.sql")),
+    migration!(version: 24, include_str!("../../schema/core/0024_gateway_rate_budget.sql")),
+    migration!(version: 25, include_str!("../../schema/core/0025_session_archived_at.sql")),
 ];
 
 const LEGACY_LAST: &str = include_str!("../../../../migrations/191_file_blobs.up.sql");

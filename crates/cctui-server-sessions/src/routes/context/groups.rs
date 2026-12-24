@@ -34,21 +34,16 @@ fn group((id, user_id, name, machines, created_at, updated_at): Row) -> MachineG
 }
 
 fn db_err(e: sqlx::Error) -> AppError {
-    if let sqlx::Error::Database(dbe) = &e
-        && dbe.code().as_deref() == Some("23505")
-    {
-        return AppError::new(StatusCode::CONFLICT, "a group of that name already exists");
-    }
-    AppError::from(e)
+    AppError::or_conflict(e, "a group of that name already exists")
 }
 
 fn not_found() -> AppError {
-    AppError::new(StatusCode::NOT_FOUND, "machine group not found")
+    AppError::not_found("machine group not found")
 }
 
 /// The name trimmed and the members as sorted, distinct machine ids.
 pub fn clean(spec: &MachineGroupSpec) -> Result<(String, Vec<Uuid>), AppError> {
-    let bad = |m: &'static str| AppError::new(StatusCode::BAD_REQUEST, m);
+    let bad = |m: &'static str| AppError::bad_request(m);
     let name = spec.name.trim().to_owned();
     if name.is_empty() || name.chars().count() > 64 {
         return Err(bad("a group name is required (max 64)"));
@@ -116,7 +111,7 @@ pub async fn create(
         .fetch_one(pool)
         .await?;
     if held >= MAX_GROUPS {
-        return Err(AppError::new(StatusCode::CONFLICT, "too many machine groups (max 200)"));
+        return Err(AppError::conflict("too many machine groups (max 200)"));
     }
     let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "INSERT INTO machine_groups (user_id, name, machine_ids) VALUES ($1, $2, $3) \
@@ -167,10 +162,10 @@ pub async fn delete(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<(), AppErr
     .fetch_all(pool)
     .await?;
     if !users.is_empty() {
-        return Err(AppError::new(
-            StatusCode::CONFLICT,
-            format!("still used by: {}. Remove the group from them first", users.join(", ")),
-        ));
+        return Err(AppError::conflict(format!(
+            "still used by: {}. Remove the group from them first",
+            users.join(", ")
+        )));
     }
     let done = sqlx::query("DELETE FROM machine_groups WHERE id = $1 AND user_id = $2")
         .bind(id)

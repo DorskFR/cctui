@@ -6,10 +6,13 @@ use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPai
 use aws_lc_rs::{aead, agreement, hkdf, rand};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use reqwest::StatusCode;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
-use super::channel::{Capabilities, Channel, Endpoint, Press, ProviderRef, Rendered, SendError};
+use super::channel::{
+    Capabilities, Channel, Endpoint, Press, ProviderRef, Rendered, SendError, classify,
+};
 use cctui_server_kernel::config::Config;
 use cctui_server_kernel::outbound::{AllowedHost, OutboundUrlError, validate_outbound_url};
 
@@ -357,28 +360,6 @@ fn close_payload(tag: &str) -> Value {
     json!({ "type": "close", "tag": tag, "title": RESOLVED_TITLE })
 }
 
-async fn classify(resp: Result<reqwest::Response, reqwest::Error>) -> Result<(), SendError> {
-    let resp = match resp {
-        Ok(resp) => resp,
-        Err(e) if e.is_builder() => return Err(SendError::Permanent(e.to_string())),
-        Err(e) => return Err(SendError::Retry(e.to_string())),
-    };
-    let status = resp.status();
-    if status.is_success() {
-        return Ok(());
-    }
-    if status == reqwest::StatusCode::GONE || status == reqwest::StatusCode::NOT_FOUND {
-        return Err(SendError::Gone);
-    }
-    let text = resp.text().await.unwrap_or_default();
-    let detail = format!("push service returned {status}: {text}");
-    if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        Err(SendError::Retry(detail))
-    } else {
-        Err(SendError::Permanent(detail))
-    }
-}
-
 pub struct WebPush {
     subject: String,
     allow: Vec<AllowedHost>,
@@ -429,7 +410,7 @@ impl WebPush {
             .header("Urgency", urgency)
             .header("Topic", tag)
             .body(body);
-        classify(req.send().await).await
+        classify("push service", &[StatusCode::GONE, StatusCode::NOT_FOUND], req.send().await).await
     }
 }
 

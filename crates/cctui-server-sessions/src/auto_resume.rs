@@ -10,6 +10,8 @@
 //! Each nudge carries a timestamp so the `stream_events` dedup index does not
 //! swallow a repeated identical "continue".
 
+use crate::commands;
+use cctui_server_kernel::notify_types::NewNotification;
 use std::time::Duration as StdDuration;
 
 use cctui_proto::adapter::is_gateway_auth_error;
@@ -345,12 +347,7 @@ async fn fire<S: SessionsContext>(
     // hibernated worker with a fresh token rather than empty env.
     let env = state.resume_env_for_session(session_id).await;
     let command_id = uuid::Uuid::new_v4();
-    crate::commands::track_command(
-        state.pending_commands(),
-        command_id,
-        Some(session_id.clone()),
-        None,
-    );
+    commands::track_command(state.pending_commands(), command_id, Some(session_id.clone()), None);
     let dispatch = crate::bus::dispatch(
         state,
         session_id,
@@ -475,8 +472,7 @@ async fn exhaust<S: SessionsContext>(state: &S, row: &StuckRow) {
 fn stuck_notice(
     row: &StuckRow,
     name: &str,
-) -> impl FnOnce(uuid::Uuid) -> cctui_server_kernel::notify_types::NewNotification + Send + 'static
-{
+) -> impl FnOnce(uuid::Uuid) -> NewNotification + Send + 'static {
     let session_id = row.session_id.clone();
     let anchor_seq = Some(row.event_id);
     let title = format!("Auto-resume gave up: {name}");
@@ -485,18 +481,14 @@ fn stuck_notice(
          It needs a look.",
         row.text.as_deref().unwrap_or("API Error").trim()
     );
-    move |owner| cctui_server_kernel::notify_types::NewNotification {
+    move |owner| NewNotification {
         severity: "high",
         tags: Some("warning".to_owned()),
         collapse_key: Some(format!("stuck:{session_id}")),
         session_id: Some(session_id),
         body: Some(body),
         anchor_seq,
-        ..cctui_server_kernel::notify_types::NewNotification::new(
-            owner,
-            cctui_server_kernel::notify_types::kind::SESSION_STUCK,
-            title,
-        )
+        ..NewNotification::new(owner, cctui_server_kernel::notify_types::kind::SESSION_STUCK, title)
     }
 }
 

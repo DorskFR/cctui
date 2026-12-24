@@ -3,6 +3,7 @@
 //! A scheduled message or an ask answer reaches the session long after the
 //! composer could judge the cache.
 
+use crate::open_prompts;
 use cctui_proto::api::auto_followup::SendFollowup;
 use cctui_proto::api::followup::FollowupRequest;
 use cctui_proto::thread::FollowupReason;
@@ -237,11 +238,7 @@ pub async fn route<S: SessionsContext>(
     let followed = start(state, &ctx, session_id, &req).await?;
     if followed.is_some() && ask.is_some() {
         let session_id = session_id.to_owned();
-        crate::open_prompts::settle(
-            state,
-            cctui_proto::ws::ServerEvent::AskResolved { session_id },
-        )
-        .await;
+        open_prompts::settle(state, cctui_proto::ws::ServerEvent::AskResolved { session_id }).await;
     }
     Ok(followed)
 }

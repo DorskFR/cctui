@@ -11,8 +11,6 @@ pub async fn session_limits<S: SessionsContext>(
     Path(session_id): Path<String>,
     Query(q): Query<LimitsQuery>,
 ) -> Result<Json<SessionLimits>, AppError> {
-    let caller = crate::routes::spawn_child::machine_user(&state, &headers)
-        .await
-        .map_err(|(code, Json(e))| AppError::new(code, e.error))?;
+    let caller = crate::routes::spawn_child::machine_user(&state, &headers).await?;
     state.session_limits_inspect(caller, &session_id, &q).await.map(Json)
 }

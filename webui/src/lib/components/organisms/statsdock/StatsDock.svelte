@@ -1,8 +1,8 @@
 <script lang="ts">
-	import { DOCK_MIN_PX, maxDockWidth, type DockSide } from '#lib/dock.ts';
+	import type { DockSide } from '#lib/dock.ts';
 	import { settings } from '#lib/settings.svelte.ts';
 	import { Disclosure } from '@dorsk/tsumikit';
-	import { resizeHandle } from '@dorsk/tsumikit';
+	import DockGrip from '../DockGrip.svelte';
 	import AccountUsageList from './AccountUsageList.svelte';
 	import PoolUsageList from './PoolUsageList.svelte';
 	import SessionTiles from '../stats/SessionTiles.svelte';
@@ -33,11 +33,7 @@
 		if (stacked) settings.setSpawnDock({ width: px });
 		else settings.setStatsDock({ width: px });
 	}
-	let dragging = $state(false);
 	const tokens = useTokenStats();
-	let viewportWidth = $state(0);
-	const maxPx = $derived(maxDockWidth(viewportWidth));
-
 
 	const sections = $derived([
 		{ key: 'pools', title: m.stats_dock_pools() },
@@ -60,8 +56,6 @@
 	});
 </script>
 
-<svelte:window bind:innerWidth={viewportWidth} />
-
 <aside
 	class="dock"
 	class:dock-left={side === 'left'}
@@ -69,30 +63,7 @@
 	style:--stats-dock-w={width}
 	aria-label={m.stats_dock_title()}
 >
-	<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-	<div
-		class="grip"
-		class:grip-left={side === 'left'}
-		class:dragging
-		role="separator"
-		tabindex="0"
-		aria-orientation="vertical"
-		aria-valuemin={DOCK_MIN_PX}
-		aria-valuemax={maxPx}
-		aria-label={m.dock_resize_grip()}
-		title={m.dock_resize_grip()}
-		use:resizeHandle={{
-			side: side,
-			min: DOCK_MIN_PX,
-			max: maxPx,
-			onwidth: setWidth,
-			onreset: () => setWidth(undefined),
-			onactive: (a) => {
-				dragging = a;
-				document.body.classList.toggle('dock-resizing', a);
-			}
-		}}
-	></div>
+	<DockGrip {side} onwidth={setWidth} />
 	<div class="dock-head">{m.stats_dock_title()}</div>
 	<div class="dock-body">
 		{#each sections as s (s.key)}
@@ -152,62 +123,6 @@
 	.dock.stacked {
 		top: 50%;
 		border-top: 1px solid var(--border);
-	}
-	/* A 10px hit area straddling the panel's border, with a 2px line that only
-	   shows on hover, focus or while dragging so the border stays quiet otherwise. */
-	.grip {
-		position: absolute;
-		top: 0;
-		bottom: 0;
-		left: -5px;
-		width: 10px;
-		cursor: ew-resize;
-		touch-action: none;
-		z-index: 1;
-	}
-	.grip-left {
-		left: auto;
-		right: -5px;
-	}
-	/* An always-visible knob in the middle of the edge, like the kit's panel handle. */
-	.grip::before {
-		content: '';
-		position: absolute;
-		top: 50%;
-		left: 3px;
-		width: 4px;
-		height: 2.5rem;
-		margin-top: -1.25rem;
-		border-radius: var(--r-pill);
-		background: var(--border-strong);
-	}
-	.grip:hover::before,
-	.grip.dragging::before {
-		background: var(--accent);
-	}
-	.grip::after {
-		content: '';
-		position: absolute;
-		top: 0;
-		bottom: 0;
-		left: 4px;
-		width: 2px;
-		background: var(--accent);
-		opacity: 0;
-		transition: opacity 0.12s var(--ease);
-	}
-	.grip:hover::after,
-	.grip:focus-visible::after,
-	.grip.dragging::after {
-		opacity: 1;
-	}
-	.grip:focus-visible {
-		outline: none;
-	}
-	@media (hover: none) {
-		.grip::after {
-			opacity: 0.35;
-		}
 	}
 	.dock-head {
 		flex: none;

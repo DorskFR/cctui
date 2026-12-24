@@ -1,3 +1,5 @@
+use crate::routes::context::ownership;
+use crate::store::tokens;
 use cctui_proto::adapter::{AdapterEvent, EndReason};
 use cctui_proto::features::Feature;
 use serde_json::json;
@@ -189,15 +191,7 @@ async fn rebind_permitted<S: SessionsContext>(
     if !cctui_server_kernel::accounts_types::needs_rebind(spawn_key, local_id) {
         return false;
     }
-    match crate::store::tokens::rebind_allowed(
-        state.pool(),
-        spawn_key,
-        local_id,
-        machine_id,
-        user_id,
-    )
-    .await
-    {
+    match tokens::rebind_allowed(state.pool(), spawn_key, local_id, machine_id, user_id).await {
         Ok(true) => true,
         Ok(false) => {
             tracing::warn!(
@@ -317,7 +311,7 @@ async fn claim_context<S: SessionsContext>(state: &S, session_id: &str, spawn_ke
     if state.config().features.contains(Feature::Context) {
         crate::routes::context::claim_intent(state.pool(), session_id, spawn_key).await;
     } else if let Some(spawn_key) = spawn_key {
-        crate::routes::context::ownership::inherit(state.pool(), session_id, spawn_key, None).await;
+        ownership::inherit(state.pool(), session_id, spawn_key, None).await;
     }
 }
 
@@ -331,13 +325,7 @@ async fn claim_fork_context<S: SessionsContext>(
         crate::routes::context::claim_fork_intent(state.pool(), session_id, context_key, user_id)
             .await;
     } else {
-        crate::routes::context::ownership::inherit(
-            state.pool(),
-            session_id,
-            context_key,
-            Some(user_id),
-        )
-        .await;
+        ownership::inherit(state.pool(), session_id, context_key, Some(user_id)).await;
     }
 }
 

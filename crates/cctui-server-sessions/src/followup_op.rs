@@ -206,7 +206,7 @@ pub async fn in_progress(pool: &PgPool, session_id: &str) -> sqlx::Result<bool> 
 
 pub async fn refuse_while_pending(pool: &PgPool, session_id: &str) -> Result<(), AppError> {
     if in_progress(pool, session_id).await? {
-        return Err(AppError::new(StatusCode::CONFLICT, BUSY));
+        return Err(AppError::conflict(BUSY));
     }
     Ok(())
 }
@@ -783,10 +783,10 @@ async fn prepare<B: SessionsBlobs>(
     let (source, instruction) = (op.source_session_id.as_str(), op.instruction.as_str());
     let owner = crate::authz::session_owner(source, pool).await?.unwrap_or(ctx.user_id);
     let Some(target) = crate::inbox::preset::from_session(pool, owner, source).await? else {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "session not found"));
+        return Err(AppError::not_found("session not found"));
     };
     if !target.machine_live {
-        return Err(AppError::new(StatusCode::CONFLICT, MACHINE_GONE));
+        return Err(AppError::conflict(MACHINE_GONE));
     }
     let chain =
         crate::followup::chain_brief(pool, crate::brief::Reader::Caller(ctx), source).await?;
@@ -809,7 +809,7 @@ async fn prepare<B: SessionsBlobs>(
     };
     let plan = Plan::Followup { parent: source.to_owned() };
     let Some(mut req) = crate::inbox::preset::spawn_request(&target, &plan, &prompt) else {
-        return Err(AppError::new(StatusCode::CONFLICT, MACHINE_GONE));
+        return Err(AppError::conflict(MACHINE_GONE));
     };
     let carried = carried(pool, source).await?;
     req.name = free_name(pool, owner, carried.session_name.as_deref(), carried.user_named).await?;
@@ -907,10 +907,9 @@ async fn queue<S: SessionsContext>(
 fn validated_key(raw: &str) -> Result<&str, AppError> {
     let key = raw.trim();
     if key.is_empty() || key.len() > IDEMPOTENCY_KEY_MAX {
-        return Err(AppError::new(
-            StatusCode::BAD_REQUEST,
-            format!("idempotency_key must be 1 to {IDEMPOTENCY_KEY_MAX} characters"),
-        ));
+        return Err(AppError::bad_request(format!(
+            "idempotency_key must be 1 to {IDEMPOTENCY_KEY_MAX} characters"
+        )));
     }
     Ok(key)
 }
@@ -935,7 +934,7 @@ pub async fn start<S: SessionsContext>(
         Begun::Started(op) => op,
         Begun::Existing(op) => return Ok((StatusCode::OK, op.response())),
         Begun::Busy(op) => return Ok((StatusCode::CONFLICT, op.response())),
-        Begun::NoSource => return Err(AppError::new(StatusCode::NOT_FOUND, "session not found")),
+        Begun::NoSource => return Err(AppError::not_found("session not found")),
     };
     match launch(state, ctx, &op).await {
         Ok(Launch::Spawned(spawned)) => {

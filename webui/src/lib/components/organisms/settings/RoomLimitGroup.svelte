@@ -1,42 +1,29 @@
 <script lang="ts">
-	import type { RoomLimitInfo } from '@bindings/RoomLimitInfo';
 	import { Badge, Button, Input, Text } from '@dorsk/tsumikit';
 	import SettingGroup from '#lib/components/molecules/SettingGroup.svelte';
 	import SettingRow from '#lib/components/molecules/SettingRow.svelte';
 	import { roomLimit, setRoomLimit } from '#lib/queries/index.ts';
-	import { autoSave, serverSave } from './serverSave.svelte.ts';
+	import { autoSave, serverSave, serverSetting } from './serverSave.svelte.ts';
 	import { sourceLabel } from './serverSettings.logic';
 	import { asRoomLimitInfo } from './adminResponses';
 	import { m } from '#lib/paraglide/messages.js';
 
 	const MIN = 2;
 
-	let info = $state<RoomLimitInfo | null>(null);
 	let max = $state(0);
 
-	function apply(raw: unknown) {
-		const next = asRoomLimitInfo(raw);
-		if (!next) return;
-		info = next;
-		max = next.max_members;
-	}
-
-	$effect(() => {
-		roomLimit()
-			.then(apply)
-			.catch(() => {});
+	const setting = serverSetting({
+		read: roomLimit,
+		parse: asRoomLimitInfo,
+		fill: (i) => (max = i.max_members),
+		draft: () => max
 	});
+	const info = $derived(setting.info);
 
 	const valid = $derived(!!info && Number.isInteger(max) && max >= MIN && max <= info.ceiling);
 	const dirty = $derived(!!info && max !== info.max_members);
 
-	async function save(next: number | null) {
-		const sent = max;
-		const res = await serverSave.run(() => setRoomLimit(next));
-		if (!res) return;
-		if (max === sent) apply(res);
-		else info = asRoomLimitInfo(res) ?? info;
-	}
+	const save = (next: number | null) => setting.save(() => setRoomLimit(next));
 	autoSave(() => (dirty && valid ? max : undefined), save);
 </script>
 

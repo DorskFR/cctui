@@ -11,6 +11,7 @@
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::{Extension, Json};
+use cctui_server_kernel::logged;
 use serde_json::{Value, json};
 
 pub use cctui_proto::api::settings::SettingsPayload;
@@ -341,10 +342,7 @@ pub async fn get_settings<S: SessionsContext>(
     .bind(ctx.user_id)
     .fetch_optional(state.pool())
     .await
-    .map_err(|e| {
-        tracing::error!("db error: {e}");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
+    .map_err(logged!("db error", StatusCode::INTERNAL_SERVER_ERROR))?;
 
     let payload = match row {
         // Upgrade in memory only — do NOT persist on read (lazy persistence; the
@@ -366,10 +364,7 @@ async fn clamp_notifications<S: SessionsContext>(
     data: &mut Value,
 ) -> Result<(), AppError> {
     let mut conn = state.pool().acquire().await?;
-    state
-        .clamp_settings(&mut conn, data)
-        .await
-        .map_err(|msg| AppError::new(StatusCode::BAD_REQUEST, msg))
+    state.clamp_settings(&mut conn, data).await.map_err(AppError::bad_request)
 }
 
 pub async fn put_settings<S: SessionsContext>(
@@ -397,7 +392,7 @@ pub(super) async fn save<S: SessionsContext>(
     // Reject the whole PUT if any user scrub regex fails to compile.
     if let Err(msg) = clamp_secret_scrub(&mut data) {
         tracing::info!("rejecting settings PUT: {msg}");
-        return Err(AppError::new(StatusCode::BAD_REQUEST, msg));
+        return Err(AppError::bad_request(msg));
     }
     clamp_notifications(state, &mut data).await?;
     clamp_locale(&mut data);
@@ -432,8 +427,7 @@ pub(super) async fn save<S: SessionsContext>(
     if touches_safety(&mut data, prev.as_ref())?
         && !cctui_server_kernel::auth::is_human_credential(state.pool(), ctx).await?
     {
-        return Err(AppError::new(
-            StatusCode::FORBIDDEN,
+        return Err(AppError::forbidden(
             "only a person can change the settings that keep sessions safe",
         ));
     }
@@ -532,5 +526,5 @@ fn unread_copy() -> AppError {
 }
 
 fn stale_copy() -> AppError {
-    AppError::new(StatusCode::CONFLICT, "settings changed since this copy was read")
+    AppError::conflict("settings changed since this copy was read")
 }

@@ -1,4 +1,6 @@
+use crate::inbox::verdict;
 use cctui_proto::adapter::{AdapterEvent, EndReason};
+use cctui_proto::ws::ServerEvent;
 
 use super::session::{persist_failed_spawn, publish_session_ended};
 use crate::context::SessionsContext;
@@ -25,19 +27,13 @@ pub async fn on_relay_event<S: SessionsContext>(
         AdapterEvent::PtyChunk { local_id, data } => {
             // Live terminal relay: never persisted — fan the base64
             // chunk straight out to the browsers watching this session.
-            state.bus().publish_server(cctui_proto::ws::ServerEvent::PtyChunk {
-                session_id: local_id,
-                data,
-            });
+            state.bus().publish_server(ServerEvent::PtyChunk { session_id: local_id, data });
         }
         AdapterEvent::SignInLink { local_id, url } => {
-            state.bus().publish_server(cctui_proto::ws::ServerEvent::SignInLink {
-                session_id: local_id,
-                url,
-            });
+            state.bus().publish_server(ServerEvent::SignInLink { session_id: local_id, url });
         }
         AdapterEvent::TextDelta { local_id, item_id, delta } => {
-            state.bus().publish_server(cctui_proto::ws::ServerEvent::TextDelta {
+            state.bus().publish_server(ServerEvent::TextDelta {
                 session_id: local_id,
                 item_id,
                 delta,
@@ -64,14 +60,7 @@ async fn on_command_result<S: SessionsContext>(
     if !ok {
         tracing::warn!(%command_id, ?error, "command failed on daemon");
     }
-    crate::inbox::verdict::on_command_result(
-        state.pool(),
-        machine_id,
-        command_id,
-        ok,
-        error.as_deref(),
-    )
-    .await;
+    verdict::on_command_result(state.pool(), machine_id, command_id, ok, error.as_deref()).await;
     let known = match state.machine_launches_find(&command_id.to_string(), None).await {
         Ok(known) => known,
         Err(error) => {
@@ -137,7 +126,7 @@ async fn on_command_result<S: SessionsContext>(
         command_id,
         crate::commands::CommandVerdict { ok, error: error.clone() },
     );
-    state.bus().publish_server(cctui_proto::ws::ServerEvent::CommandResult {
+    state.bus().publish_server(ServerEvent::CommandResult {
         command_id: command_id.to_string(),
         ok,
         error,

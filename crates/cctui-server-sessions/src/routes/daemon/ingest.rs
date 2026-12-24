@@ -1,3 +1,4 @@
+use cctui_server_kernel::search_types::Chunked;
 use std::fmt::Write as _;
 
 use cctui_proto::adapter::AdapterEvent;
@@ -93,11 +94,7 @@ pub(super) async fn ingest_run<S: SessionsContext>(
             .into_iter()
             .zip(seqs.iter().copied())
             .filter_map(|((session_id, bodies), seq)| {
-                seq.map(|event_id| cctui_server_kernel::search_types::Chunked {
-                    event_id,
-                    session_id,
-                    bodies,
-                })
+                seq.map(|event_id| Chunked { event_id, session_id, bodies })
             })
             .collect(),
     );
