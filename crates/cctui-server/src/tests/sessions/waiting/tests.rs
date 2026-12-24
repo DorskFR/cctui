@@ -310,7 +310,7 @@ async fn settling_a_question_of_an_archived_session_starts_nothing() {
             let id: Uuid = item.ref_id.parse().unwrap();
             let tick = questions::UiTick { status, note: None };
             let path = Path((s.clone(), id));
-            questions::ui_tick(State(state.clone()), path, Json(tick)).await.unwrap();
+            let _ = questions::ui_tick(State(state.clone()), path, Json(tick)).await.unwrap();
         }
         if archived {
             // The two answered ones are still listed.
@@ -325,7 +325,7 @@ async fn settling_a_question_of_an_archived_session_starts_nothing() {
                 let id: Uuid = item.ref_id.parse().unwrap();
                 let tick = questions::UiTick { status: UserActionStatus::Dropped, note: None };
                 let path = Path((s.clone(), id));
-                questions::ui_tick(State(state.clone()), path, Json(tick)).await.unwrap();
+                let _ = questions::ui_tick(State(state.clone()), path, Json(tick)).await.unwrap();
             }
         }
     }

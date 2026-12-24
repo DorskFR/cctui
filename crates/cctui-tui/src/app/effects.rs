@@ -1164,11 +1164,11 @@ async fn refetch_labels(server: &Client) -> Vec<Action> {
 async fn save_settings(server: &Client, patch: serde_json::Value) -> Vec<Action> {
     match write_settings(server, patch.clone()).await {
         Ok(actions) => actions,
-        Err(_) => write_settings(server, patch).await.unwrap_or_else(settings_not_saved),
+        Err(_) => write_settings(server, patch).await.unwrap_or_else(|e| settings_not_saved(&e)),
     }
 }
 
-fn settings_not_saved(e: cctui_client::ClientError) -> Vec<Action> {
+fn settings_not_saved(e: &cctui_client::ClientError) -> Vec<Action> {
     tracing::warn!(%e, "cannot save the settings");
     vec![
         Action::SettingsWriteFailed,
@@ -1206,7 +1206,7 @@ async fn write_settings(
     match server.put_settings(version, body.clone(), revision).await {
         Ok(_) => Ok(vec![Action::SettingsSaved(Box::new(body))]),
         Err(e @ cctui_client::ClientError::Status { status: 409 | 428, .. }) => Err(e),
-        Err(e) => Ok(settings_not_saved(e)),
+        Err(e) => Ok(settings_not_saved(&e)),
     }
 }
 
