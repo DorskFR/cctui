@@ -556,8 +556,8 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
     }
 
     /// [`Routes::add`] for a route whose POST hands out a credential that
-    /// outlives a browser session, or whose DELETE takes a passkey away: see
-    /// [`crate::step_up`]. The policy runs first, so nobody is asked for a
+    /// outlives a browser session, whose PATCH widens one, or whose DELETE
+    /// takes a passkey away: see [`crate::step_up`]. The policy runs first, so nobody is asked for a
     /// passkey to be refused afterwards.
     #[must_use]
     #[allow(clippy::similar_names)]
@@ -573,7 +573,8 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
         let handler =
             handler.route_layer(middleware::from_fn(crate::step_up::require_recent_sign_in));
         let mut routes = self.add(methods, path, summary, handler, authn, authz);
-        for route in routes.descriptors.iter_mut().filter(|d| d.path == path) {
+        let added = |d: &&mut RouteDescriptor| d.path == path && methods.contains(&d.method);
+        for route in routes.descriptors.iter_mut().filter(added) {
             route.step_up = crate::step_up::guards(&route.method);
         }
         routes

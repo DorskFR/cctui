@@ -47,6 +47,11 @@ describe('a refusal that asks for the passkey', () => {
 		expect(getPasskey).toHaveBeenCalledOnce();
 	});
 
+	it('and before a key gets more rights', async () => {
+		await api.patch('/users/u/keys/k/acls', { scopes: ['admin'] });
+		expect(calls.filter((c) => c === '/users/u/keys/k/acls')).toHaveLength(2);
+	});
+
 	it('shares one dialog between requests refused together', async () => {
 		await Promise.all([api.post('/users/u/keys', {}), api.post('/enroll', {})]);
 		expect(getPasskey).toHaveBeenCalledOnce();

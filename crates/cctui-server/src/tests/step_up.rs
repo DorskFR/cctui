@@ -40,9 +40,13 @@ const MINTING: [&str; 9] = [
 /// Every DELETE that takes a passkey away: without one its user is not asked.
 const REMOVING: [&str; 2] = ["/admin/users/{id}/passkeys/{passkey}", "/passkeys/{id}"];
 
+/// Every PATCH that can give an account or a key more rights.
+const WIDENING: [&str; 2] = ["/users/{id}/acls", "/users/{id}/keys/{kid}/acls"];
+
 fn guarded() -> impl Iterator<Item = (Method, &'static str)> {
     let minting = MINTING.into_iter().map(|path| (Method::POST, path));
-    minting.chain(REMOVING.into_iter().map(|path| (Method::DELETE, path)))
+    let widening = WIDENING.into_iter().map(|path| (Method::PATCH, path));
+    minting.chain(widening).chain(REMOVING.into_iter().map(|path| (Method::DELETE, path)))
 }
 
 #[test]
@@ -198,6 +202,7 @@ async fn asked(state: &AppState, token: &str, sent: Sent, method: Method, path: 
     let path = path
         .replace("{id}", &Uuid::new_v4().to_string())
         .replace("{passkey}", &Uuid::new_v4().to_string())
+        .replace("{kid}", &Uuid::new_v4().to_string())
         .replace("{user_code}", "NOPE-NOPE");
     let (status, body) = send(state, token, sent, method, &path, Body::empty()).await;
     let asked = body["code"] == step_up::CODE;
@@ -336,6 +341,9 @@ async fn an_old_browser_session_is_asked_on_every_guarded_route_however_it_is_se
                 "GET {path}"
             );
         }
+        let renamed =
+            asked(&state, &old.token, Sent::Cookie, Method::PATCH, "/passkeys/{id}").await;
+        assert!(!renamed, "a new name gives nobody anything");
         step_up::confirm(&pool, old.id).await.unwrap();
         assert!(!asked(&state, &old.token, Sent::Cookie, Method::POST, "/enroll").await);
     }

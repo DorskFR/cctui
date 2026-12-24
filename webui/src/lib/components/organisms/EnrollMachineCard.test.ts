@@ -49,6 +49,20 @@ describe('EnrollMachineCard', () => {
 		expect(button().textContent).toContain('Copy');
 	});
 
+	it('offers a new token once the one shown has ended', async () => {
+		vi.useFakeTimers();
+		show();
+		button().click();
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+		expect(box().textContent).toContain('cctui_u_fresh');
+		await vi.advanceTimersByTimeAsync(15 * 60_000);
+		flushSync();
+		expect(box().textContent).not.toContain('cctui_u_fresh');
+		expect(button().textContent).toContain('Create token');
+		vi.useRealTimers();
+	});
+
 	it('cannot enroll without the permission, and says so', async () => {
 		q.scopes = ['read', 'spawn'];
 		show();

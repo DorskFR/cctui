@@ -27,7 +27,7 @@ pub(super) fn register(r: Routes) -> Routes {
         // In-handler: self or admin.
         Authenticated,
     )
-    .add(
+    .add_step_up(
         &[Method::PATCH],
         "/users/{id}/acls",
         "Set a user's scope ceiling (admin).",
@@ -65,7 +65,7 @@ pub(super) fn register(r: Routes) -> Routes {
         // In-handler: self or admin, with a human credential; each key as DELETE.
         Authenticated,
     )
-    .add(
+    .add_step_up(
         &[Method::PATCH],
         "/users/{id}/keys/{kid}/acls",
         "Set a key's scope grant (admin).",

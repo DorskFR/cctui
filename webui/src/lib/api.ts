@@ -232,7 +232,7 @@ const postForm = <T>(path: string, form: FormData, opts?: { signal?: AbortSignal
 const putForm = <T>(path: string, form: FormData) => sendForm<T>('PUT', path, form);
 
 /** The server wants a fresh passkey answer before it hands out a lasting
- *  credential or removes a passkey. */
+ *  credential, widens one or removes a passkey. */
 const STEP_UP = 'step_up_required';
 
 async function confirmed<T>(send: () => Promise<T>): Promise<T> {

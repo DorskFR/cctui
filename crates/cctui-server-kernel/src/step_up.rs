@@ -72,7 +72,7 @@ pub async fn entered(pool: &PgPool, key_id: Uuid) -> Result<(), sqlx::Error> {
         .map(drop)
 }
 
-/// The methods asked about on a marked route; reading and renaming pass.
+/// The methods asked about on a marked route; reading passes.
 pub(crate) fn guards(method: &Method) -> bool {
     matches!(*method, Method::POST | Method::DELETE)
 }

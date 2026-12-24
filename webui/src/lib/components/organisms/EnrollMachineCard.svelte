@@ -16,6 +16,13 @@
 	let token = $state<string | null>(null);
 	let minting = $state(false);
 
+	/** An ended one enrolls nothing: the button offers a new one again. */
+	$effect(() => {
+		if (!token) return;
+		const ends = setTimeout(() => {}, ENROLL_TOKEN_MINUTES * 60_000);
+		return () => clearTimeout(ends);
+	});
+
 	const mayEnroll = $derived(!!me.data?.user_id && me.data.scopes.includes('enroll'));
 	const command = $derived(enrollCommand(version.data, apiOrigin(), token));
 

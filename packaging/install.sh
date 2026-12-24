@@ -45,7 +45,11 @@ install_binary() {
     *) from="$REPO/releases/latest/download" ;;
   esac
   say "Downloading $asset from $from"
-  curl -fsSL --retry 3 -o "$work/$asset" "$from/$asset" || die "cannot download $from/$asset"
+  if ! curl -fsSL --retry 3 -o "$work/$asset" "$from/$asset"; then
+    # A release can come out before its Mac build, or without one.
+    case "$1" in darwin-*) say "This release may have no Mac build yet. Nothing was changed; try again after the next release." ;; esac
+    die "cannot download $from/$asset"
+  fi
   curl -fsSL --retry 3 -o "$work/SHA256SUMS" "$from/SHA256SUMS" || die "cannot download $from/SHA256SUMS"
   wanted="$(awk -v f="$asset" '$2 == f || $2 == "*" f { print $1 }' "$work/SHA256SUMS")"
   [ -n "$wanted" ] || die "$asset is not listed in SHA256SUMS"
@@ -101,7 +105,9 @@ main() {
   bin="$bindir/cctui-daemon"
   work="$(mktemp -d)"
   trap 'rm -rf -- "${work:?}"' EXIT
-  install_binary "$(target)"
+  # On its own: a failure inside an argument would not end the script.
+  platform="$(target)"
+  install_binary "$platform"
   "$bin" enroll --server-url "$server_url" --token "$token" --name "$name"
   start_service
   say "Done. $name shows up in cctui within a few seconds."

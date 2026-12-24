@@ -62,6 +62,13 @@ done
 
 fresh
 if run Darwin x86_64 "${args[@]}"; then fail "an Intel Mac has no binary"; fi
+[ ! -s "$tmp/curl.calls" ] || fail "downloaded for a machine without a binary"
+
+fresh
+mv "$tmp/release/cctui-daemon-darwin-arm64" "$tmp/kept"
+if run Darwin arm64 "${args[@]}"; then fail "installed a Mac build that is not there"; fi
+grep -q "no Mac build yet" "$tmp/out" || fail "a release without a Mac build is not explained"
+mv "$tmp/kept" "$tmp/release/cctui-daemon-darwin-arm64"
 
 fresh
 if run Linux x86_64 --server-url https://cctui.example.net; then fail "no token"; fi
