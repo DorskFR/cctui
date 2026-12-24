@@ -1900,6 +1900,22 @@ describe('LiveVoice on a connection that stays open and goes silent', () => {
 		}
 	});
 
+	it('tells the server also when a new call came to nothing before there was a connection', async () => {
+		const h = await live();
+		const conversation = h.socket?.asked('resume')[0].conversation;
+		h.socket?.drop();
+		h.voice.stop();
+		h.socket?.drop();
+		await h.voice.start('sess');
+		vi.advanceTimersByTime(HAND_OVER_MS);
+		h.voice.stop();
+		vi.advanceTimersByTime((RETRY_MS.at(-1) ?? 0) + 1000);
+		const sock = h.socket as FakeSocket;
+		sock.open();
+		expect(sock.asked('resume')).toMatchObject([{ conversation, silent: true }]);
+		expect(sock.asked('end')).toHaveLength(1);
+	});
+
 	it('leaves it at that when a new call has begun, or the server was told', async () => {
 		const h = await live();
 		h.voice.stop();

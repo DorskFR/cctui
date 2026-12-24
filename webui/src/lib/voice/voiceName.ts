@@ -7,7 +7,7 @@ export const MAX_NAME = 14;
 
 /** Words that often open a sentence: without a pause they are no call. */
 const OPENERS = new Set(
-	'work home open test check build run show next stop start review plan page main help code design'.split(' ')
+	'work home open test check build run show next stop start review plan page main help code design super top parfait'.split(' ')
 );
 
 /** What one says to steer voice, or to answer it. */

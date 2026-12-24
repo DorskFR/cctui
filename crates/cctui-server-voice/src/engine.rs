@@ -1317,6 +1317,8 @@ struct Engine<B: VoiceBackend> {
     done: u64,
     /// The same sentences, `None` for those of nobody or another session.
     lines: Vec<Option<String>>,
+    /// Those from here on come after the desk's open question.
+    asked: Option<u64>,
     /// While this device may speak.
     floor: Option<Floor>,
     /// The one its page named, until the user ends it.
@@ -1402,6 +1404,7 @@ impl<B: VoiceBackend> Engine<B> {
             queued: 0,
             done: 0,
             lines: Vec::new(),
+            asked: None,
             floor: None,
             conversation: None,
             mute: false,
@@ -1498,6 +1501,8 @@ impl<B: VoiceBackend> Engine<B> {
             }
             Heard::Say(line) => {
                 self.say(&line, None).await;
+                let open = self.desk.as_ref().is_some_and(|d| at_desk(d, |d| d.asked().is_some()));
+                self.asked = open.then_some(self.queued);
                 return;
             }
             Heard::Sending { to, message } => {
@@ -1598,6 +1603,7 @@ impl<B: VoiceBackend> Engine<B> {
         self.queued = 0;
         self.done = 0;
         self.lines.clear();
+        self.asked = self.asked.map(|_| 0);
         self.reset_stream();
         self.speaking = false;
     }
@@ -2173,9 +2179,25 @@ impl<B: VoiceBackend> Engine<B> {
         self.emit_state().await;
     }
 
+    /// The first `done` lines are read out: a question among the new ones, by
+    /// the session in focus, comes after the desk's own. Not while the user is
+    /// being heard, as they may be answering the desk.
+    fn read_out(&self, done: u64) {
+        let (Some(asked), Some(desk), Some(focus)) = (self.asked, &self.desk, &self.focus) else {
+            return;
+        };
+        let at = |n: u64| usize::try_from(n).unwrap_or(usize::MAX).min(self.lines.len());
+        let from = at(asked.max(self.done));
+        let new = &self.lines[from..at(done).max(from)];
+        if self.hearing.count == 0 && new.iter().flatten().any(|line| asks(line)) {
+            at_desk(desk, |d| d.overtaken(focus));
+        }
+    }
+
     async fn notice(&mut self, n: Notice) {
         if n.generation == self.generation {
             self.speaking = n.busy || n.done < self.queued;
+            self.read_out(n.done);
             self.done = n.done;
             self.emit_state().await;
         }
@@ -2191,6 +2213,12 @@ struct Resume {
     ticket: Option<String>,
     device: Option<String>,
     silent: bool,
+}
+
+/// Whether a sentence of `line` is a question; a "?" inside a link is none.
+fn asks(line: &str) -> bool {
+    let end = |w: &str| w.trim_end_matches(['"', '\'', '”', '»', ')', '*']).ends_with('?');
+    line.split_whitespace().any(end)
 }
 
 fn joined_lines(heard: String, lines: &[String]) -> String {
@@ -4365,6 +4393,33 @@ mod tests {
         assert!(said.iter().any(|l| l.contains("was not sent.")), "{said:?}");
         assert_eq!(end(hear(&mut h, "Is it done?").await), done(false));
         assert_eq!(ids(&h), ["b"]);
+    }
+
+    #[tokio::test]
+    async fn a_yes_answers_the_question_that_was_heard_last() {
+        for (says, own) in [("Done. Shall I push it?", true), ("See example.com/a?b now.", false)] {
+            let mut h = at_a_desk().await;
+            hear(&mut h, "Ask banana if it is done.").await;
+            h.quiet().await;
+            h.signals.send(of("a", Signal::Text(says.into()))).await.unwrap();
+            h.signals.send(of("a", Signal::TurnEnd)).await.unwrap();
+            h.quiet().await;
+            hear(&mut h, "Yes.").await;
+            h.quiet().await;
+            assert_eq!(ids(&h), ["a"], "{says}");
+            let sent = Mock::log(&h.mock.sent);
+            assert!(sent[0].ends_with(if own { "Yes." } else { "if it is done." }), "{sent:?}");
+            let said = Mock::log(&h.mock.synthesized);
+            assert_eq!(said.last().is_some_and(|l| l.contains("was not sent.")), own, "{said:?}");
+        }
+        let mut h = at_a_desk().await;
+        h.signals.send(of("a", Signal::Text("Shall I push it?".into()))).await.unwrap();
+        h.signals.send(of("a", Signal::TurnEnd)).await.unwrap();
+        h.quiet().await;
+        hear(&mut h, "Ask banana if it is done.").await;
+        h.quiet().await;
+        hear(&mut h, "Yes.").await;
+        assert!(Mock::log(&h.mock.sent)[0].ends_with("if it is done."), "asked before ours");
     }
 
     #[tokio::test]

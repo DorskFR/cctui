@@ -47,6 +47,8 @@ pub struct Question {
     pub times: u8,
     /// How the name was misheard: known once the user confirms it.
     pub name: Option<String>,
+    /// This one has read out a question of its own since.
+    pub overtaken: Option<Named>,
 }
 
 /// What the user does while a question is open.
@@ -57,6 +59,8 @@ pub enum Reply {
         send: bool,
     },
     No,
+    /// These are refused, and nobody is named instead.
+    Not(Vec<Named>),
     Never,
     /// Named or tapped, maybe one that has left the call.
     To {
@@ -111,7 +115,15 @@ impl Call<'_> {
 
 impl Question {
     pub fn new(ask: Ask, whole: &str, rest: Option<String>) -> Self {
-        Self { ask, whole: whole.to_owned(), rest, from: None, times: 1, name: None }
+        Self {
+            ask,
+            whole: whole.to_owned(),
+            rest,
+            from: None,
+            times: 1,
+            name: None,
+            overtaken: None,
+        }
     }
 
     /// The one it is about.
@@ -128,7 +140,12 @@ impl Question {
             Ask::Which(names) => names,
             Ask::Here | Ask::Open => &mut [],
         };
-        of.iter_mut().chain(&mut self.from)
+        of.iter_mut().chain(&mut self.from).chain(&mut self.overtaken)
+    }
+
+    /// Whose question a plain answer is for, if not this one.
+    pub fn since(&self, call: Call<'_>) -> Option<Named> {
+        self.overtaken.clone().filter(|s| call.has(&s.id))
     }
 
     /// The words it is about, and who they may be for.
@@ -185,6 +202,7 @@ impl Question {
             return Step::Over { line: Some(self.lost()), understood: false };
         }
         self.times += 1;
+        self.overtaken = None;
         self.ask = ask;
         Step::Ask(self, line)
     }
@@ -263,18 +281,25 @@ pub fn step(mut question: Question, reply: Reply, call: Call<'_>) -> Step {
         (Reply::Yes { send }, Ask::Here | Ask::Open) => {
             question.give(call.focus.clone(), send, call)
         }
-        (Reply::No, Ask::Sure(_)) => Step::Send { to: call.focus.clone(), text: question.whole },
-        (Reply::No, Ask::Near(_)) if question.times < TIMES => {
+        // Neither the one asked about nor the one in focus.
+        (Reply::Not(names), Ask::Sure(_)) if names.iter().any(|s| s.id == call.focus.id) => {
+            let left = call.roster.iter().filter(|s| !names.contains(s)).cloned().collect();
+            question.next(Ask::Which(left), "Which session is it for?".to_owned(), call)
+        }
+        (Reply::No | Reply::Not(_), Ask::Sure(_)) => {
+            Step::Send { to: call.focus.clone(), text: question.whole }
+        }
+        (Reply::No | Reply::Not(_), Ask::Near(_)) if question.times < TIMES => {
             // The name may still be one, or the whole a message.
             question.rest = question.rest.map(|_| question.whole.clone());
             let line = format!("Which session do you want? Or shall I send it to {here}?");
             question.next(Ask::Here, line, call)
         }
-        (Reply::No, Ask::Here) if question.times < TIMES => {
+        (Reply::No | Reply::Not(_), Ask::Here) if question.times < TIMES => {
             let line = "Which session is it for?".to_owned();
             question.next(Ask::Which(call.roster.to_vec()), line, call)
         }
-        (Reply::No | Reply::Never, _) => {
+        (Reply::No | Reply::Not(_) | Reply::Never, _) => {
             let line = question.from.as_ref().map_or_else(
                 || "Okay, not sent.".to_owned(),
                 |from| format!("Okay, it stays with {}.", spoken_name(&from.name)),
@@ -341,6 +366,8 @@ mod tests {
             Reply::Yes { send: false },
             Reply::Yes { send: true },
             Reply::No,
+            Reply::Not(names(&["Home"])),
+            Reply::Not(names(&["Work"])),
             Reply::Never,
             Reply::Several(names(&["Home", "Super"])),
             Reply::Else,
@@ -388,6 +415,8 @@ mod tests {
             ["rest to Home", "rest to Home", "Which?",       "all to Work",  "all to Work"],  // yes
             ["rest to Home", "all to Home",  "Which?",       "all to Work",  "all to Work"],  // yes, send it
             ["all to Work",  "Here?",        "not sent",     "Which?",       "not sent"],     // no
+            ["all to Work",  "Here?",        "not sent",     "Which?",       "not sent"],     // not Home
+            ["Which?",       "Here?",        "not sent",     "Which?",       "not sent"],     // not Work
             ["not sent",     "not sent",     "not sent",     "not sent",     "not sent"],     // never mind
             ["Which?",       "Which?",       "Which?",       "Which?",       "Which?"],       // a name two have
             ["Sure?",        "Near?",        "Which?",       "Here?",        "Open?"],        // a new sentence
@@ -409,7 +438,8 @@ mod tests {
                 // The second question is the last one, whatever the answer.
                 let q = question(ask.clone(), Some(REST), TIMES);
                 let last = match expected {
-                    "Here?" | "Which?" if reply == Reply::No => "not sent",
+                    "Which?" if matches!(ask, Ask::Sure(_)) => "dropped",
+                    "Here?" | "Which?" if matches!(reply, Reply::No | Reply::Not(_)) => "not sent",
                     e if e.ends_with('?') => "dropped",
                     e => e,
                 };
@@ -443,7 +473,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(seen, 3 * 5 * 3 * 2 * 2 * 13);
+        assert_eq!(seen, 3 * 5 * 3 * 2 * 2 * 15);
     }
 
     fn holds(q: &Question, reply: &Reply, call: Call<'_>) {
@@ -452,7 +482,8 @@ mod tests {
         let meant = match reply {
             Reply::To { to, .. } => Some(to),
             Reply::Yes { .. } => q.asked().or(Some(call.focus)),
-            Reply::No if matches!(q.ask, Ask::Sure(_)) => Some(call.focus),
+            Reply::Not(names) if names.contains(call.focus) => None,
+            Reply::No | Reply::Not(_) if matches!(q.ask, Ask::Sure(_)) => Some(call.focus),
             _ => None,
         };
         if let Step::Send { to, .. } | Step::Move(to) | Step::TakeBack { to, .. } = &next {
@@ -482,7 +513,7 @@ mod tests {
                 }
             }
             Step::Over { line, understood } => {
-                let wanted = matches!(reply, Reply::No | Reply::Never);
+                let wanted = matches!(reply, Reply::No | Reply::Not(_) | Reply::Never);
                 assert!(line.is_some() || !q.waits(), "{why}");
                 assert!(!understood || wanted || q.from.is_some(), "{why}");
                 if q.waits() && !wanted {

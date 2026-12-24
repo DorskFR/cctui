@@ -41,6 +41,10 @@ Any part of a session's name will do. A name that only sounds like one is confir
 
 "Switch to backlog and restart it" sends "restart it" to that session. A name that is only near is asked about ("Did you mean Super?"). When nobody in the call is called that, it asks whether to send the sentence to the session you are with: say yes, or name another session, and all of it goes there.
 
+A name inside a sentence calls nobody: "push to main" stays with the session you are with, also when another one is called Main. To call a session, say its name alone, say it first and pause ("Main, pull"), or use "switch to", "ask", "tell" or "send it to". A name first without a pause is asked about, unless the words make an ordinary sentence.
+
+"Not for Home" is a no; "not Work, Home" means Home. When the session you are with has asked you something since, "yes" and "no" answer that, and it tells you what was not sent.
+
 You are asked at most twice about one sentence. "Never mind" drops it. When you switch before you have answered, the question is over and it tells you what was not sent. Tap the bubble of the session you are with, or hold another one, to change its name and voice; both count at once.
 
 A session of the call that is not in focus can still speak up. It calls `CctuiSpeak` with `when_quiet`; after three seconds in which nobody talks a soft sound plays, it gives its name and says it. Start to talk and it stops, to go on at the next quiet moment. An answer within six seconds goes to it. **Let others speak up** in the bubble's menu turns this off for the call; quiet hours and a muted microphone do too. If it cannot be said aloud, it is not tried again: a line says whose it was. What you did not hear is the voice note in its conversation.

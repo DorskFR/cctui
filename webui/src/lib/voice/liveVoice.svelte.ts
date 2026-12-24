@@ -716,14 +716,18 @@ export class LiveVoice {
 	}
 
 	/** The call ended without a connection: the server hears it on the first one
-	 *  there is, unless a new call has begun here. */
+	 *  there is, unless it has heard of a newer call from here. */
 	private farewell() {
 		const until = Date.now() + REMEMBERED_MS;
 		const url = voiceSocketUrl(this.sessionId, this.language, this.multi);
 		const { conversation, dealt } = this;
 		let tries = 0;
 		const again = () => {
-			if (this.socket || Date.now() > until) return;
+			if (Date.now() > until || (this.answers && this.conversation !== conversation)) return;
+			if (this.socket) {
+				setTimeout(again, CHECK_MS);
+				return;
+			}
 			const s = this.deps.connect(url);
 			s.onopen = () => {
 				s.onclose = null;
