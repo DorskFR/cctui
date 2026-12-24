@@ -595,16 +595,16 @@ impl WorkflowEngine {
         Verdict::Allow
     }
 
+    fn active_step(&self) -> Option<(u32, &WorkflowStep)> {
+        let step = u32::try_from(self.read_state()).ok().filter(|&n| n != 0)?;
+        Some((step, self.steps.get(&step)?))
+    }
+
     /// Whether the active step has an exec rule some argv could break: a
     /// disallowed phrase or a capability exec table.
     #[must_use]
     pub fn exec_is_restricted(&self) -> bool {
-        let step_num = self.read_state();
-        let Some((step_u, step)) = u32::try_from(step_num)
-            .ok()
-            .filter(|&n| n != 0)
-            .and_then(|n| self.steps.get(&n).map(|s| (n, s)))
-        else {
+        let Some((step_u, step)) = self.active_step() else {
             return false;
         };
         self.grants.contains_key(&step_u)
@@ -614,10 +614,13 @@ impl WorkflowEngine {
     /// Deny an exec for `reason` without judging its argv, logged like any
     /// exec verdict.
     pub fn refuse_exec(&self, path: &str, argv: &[String], reason: &str) -> Verdict {
-        let step_num = self.read_state();
-        tracing::info!("DENY exec [Step {step_num}] {path} reason={reason}");
-        self.decision_log.exec(Some(step_num), path, argv, false, reason);
-        Verdict::deny(format!("[Step {step_num}] {reason}"))
+        self.deny_exec(self.read_state(), path, argv, reason)
+    }
+
+    fn deny_exec(&self, step: i64, path: &str, argv: &[String], reason: &str) -> Verdict {
+        tracing::info!("DENY exec [Step {step}] {path} reason={reason}");
+        self.decision_log.exec(Some(step), path, argv, false, reason);
+        Verdict::deny(format!("[Step {step}] {reason}"))
     }
 
     /// Evaluate an exec seen by the seccomp notifier against the active step.
@@ -649,12 +652,7 @@ impl WorkflowEngine {
         commands: &[String],
         effective: &[ExecRequest],
     ) -> Verdict {
-        let step_num = self.read_state();
-        let Some((step_u, step)) = u32::try_from(step_num)
-            .ok()
-            .filter(|&n| n != 0)
-            .and_then(|n| self.steps.get(&n).map(|s| (n, s)))
-        else {
+        let Some((step_u, step)) = self.active_step() else {
             return Verdict::Allow;
         };
         let disallowed: Vec<String> =
@@ -664,9 +662,7 @@ impl WorkflowEngine {
             let (ok, reason) =
                 check_rules("Bash", &json!({ "command": command }), &allowed, &disallowed);
             if !ok {
-                tracing::info!("DENY exec [Step {step_u}] {path} reason={reason}");
-                self.decision_log.exec(Some(step_num), path, argv, false, &reason);
-                return Verdict::deny(format!("[Step {step_u}] {reason}"));
+                return self.deny_exec(i64::from(step_u), path, argv, &reason);
             }
         }
         if let Some(grants) = self.grants.get(&step_u) {
@@ -675,13 +671,11 @@ impl WorkflowEngine {
             for (run_path, run_argv) in runs {
                 if let Err(detail) = grants.exec.check(run_path, run_argv) {
                     let reason = self.grant_reason(step_u, grants, run_path, run_argv, &detail);
-                    tracing::info!("DENY exec [Step {step_u}] {path} reason={reason}");
-                    self.decision_log.exec(Some(step_num), path, argv, false, &reason);
-                    return Verdict::deny(format!("[Step {step_u}] {reason}"));
+                    return self.deny_exec(i64::from(step_u), path, argv, &reason);
                 }
             }
         }
-        self.decision_log.exec(Some(step_num), path, argv, true, "");
+        self.decision_log.exec(Some(i64::from(step_u)), path, argv, true, "");
         Verdict::Allow
     }
 

@@ -164,7 +164,7 @@ impl DefaultChain {
         anyhow::ensure!(
             status.is_success(),
             "sts AssumeRoleWithWebIdentity: {status}: {}",
-            xml_tag(&body, "Message").unwrap_or_default()
+            crate::s3::xml_element(&body, "Message").map(str::trim).unwrap_or_default()
         );
         parse_sts_credentials(&body)
     }
@@ -293,11 +293,8 @@ fn container_http_host(url: &reqwest::Url) -> bool {
 struct JsonCredentials {
     access_key_id: String,
     secret_access_key: String,
-    #[serde(default)]
     token: Option<String>,
-    #[serde(default)]
     expiration: Option<String>,
-    #[serde(default)]
     code: Option<String>,
 }
 
@@ -323,7 +320,9 @@ fn parse_json_credentials(body: &str) -> anyhow::Result<AwsCredentials> {
 
 fn parse_sts_credentials(xml: &str) -> anyhow::Result<AwsCredentials> {
     let tag = |name: &str| {
-        xml_tag(xml, name).ok_or_else(|| anyhow::anyhow!("sts response is missing {name}"))
+        crate::s3::xml_element(xml, name)
+            .map(str::trim)
+            .ok_or_else(|| anyhow::anyhow!("sts response is missing {name}"))
     };
     Ok(AwsCredentials {
         key_id: tag("AccessKeyId")?.to_owned(),
@@ -331,12 +330,6 @@ fn parse_sts_credentials(xml: &str) -> anyhow::Result<AwsCredentials> {
         session_token: Some(tag("SessionToken")?.to_owned()),
         expiry: Some(parse_expiry(tag("Expiration")?)?),
     })
-}
-
-fn xml_tag<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
-    let start = xml.find(&format!("<{name}>"))? + name.len() + 2;
-    let len = xml[start..].find(&format!("</{name}>"))?;
-    Some(xml[start..start + len].trim())
 }
 
 fn parse_expiry(s: &str) -> anyhow::Result<SystemTime> {
