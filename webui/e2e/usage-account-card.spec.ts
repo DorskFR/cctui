@@ -232,7 +232,9 @@ test.describe('account card', () => {
 		await stub(page, 360);
 		await page.goto('/sessions', { waitUntil: 'domcontentloaded' });
 		const list = page.locator('aside.dock [data-journey="account-usage"]');
-		await expect(list.locator('.usage-row')).toHaveCount(PROVIDERS.filter((p) => WINDOWS[p.id].length > 0).length);
+		await expect(list.locator('.usage-row')).toHaveCount(
+			PROVIDERS.filter((p) => WINDOWS[p.id].some((w) => w.key === 'session' || w.key === 'weekly_all')).length
+		);
 		await expect(list).toContainText('5h');
 		await expect(page.locator('aside.dock article.acct')).toHaveCount(0);
 		const inside = await list.evaluate((el) => el.scrollWidth <= el.clientWidth);

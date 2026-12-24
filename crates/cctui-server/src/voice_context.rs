@@ -398,11 +398,16 @@ mod tests {
             "anthropic",
         )
         .await;
-        let machine: Uuid = sqlx::query_scalar("SELECT machine_uuid FROM sessions WHERE id = $1")
-            .bind(&id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let machine: Uuid = sqlx::query_scalar(
+            "WITH m AS (INSERT INTO machines (id, user_id, name, key_hash) \
+                        SELECT gen_random_uuid(), user_id, 'voice-kept', 'voice-kept-' || id \
+                          FROM sessions WHERE id = $1 RETURNING id) \
+             UPDATE sessions SET machine_uuid = m.id FROM m WHERE sessions.id = $1 RETURNING m.id",
+        )
+        .bind(&id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         let op: Uuid = sqlx::query_scalar(
             "INSERT INTO session_followup_ops \
                (idempotency_key, command_id, source_session_id, reason, instruction, \

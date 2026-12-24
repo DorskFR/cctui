@@ -5,10 +5,11 @@
 	import { m } from '#lib/paraglide/messages.js';
 
 	const gauge = useUsageGauge('all');
+	const rows = $derived(gauge.rows.filter((r) => r.readings.length > 0));
 </script>
 
-{#if gauge.rows.length === 0}
+{#if rows.length === 0}
 	<Text tone="faint" size="sm">{m.stats_dock_no_accounts()}</Text>
 {:else}
-	<div data-journey="account-usage"><UsageDetail rows={gauge.rows} /></div>
+	<div data-journey="account-usage"><UsageDetail {rows} /></div>
 {/if}

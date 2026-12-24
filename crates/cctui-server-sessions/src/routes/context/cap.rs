@@ -71,9 +71,11 @@ fn named(rules: &[ContextItem]) -> String {
     out
 }
 
-/// Every enabled rule whose filter matches: the marked ones, then the others,
-/// each in title order, kept until the next one would cross the cap. That one
-/// and everything after it is dropped, so the cut is the same on every launch.
+/// Every enabled rule whose filter matches, up to the cap.
+///
+/// The marked ones come first, then the others, each in title order. The first
+/// one that would cross the cap and everything after it is dropped, so the cut
+/// is the same on every launch.
 #[must_use]
 pub fn fit<'a>(items: impl IntoIterator<Item = &'a ContextItem>, scope: &SpawnScope) -> Fit {
     let mut rules: Vec<ContextItem> = items

@@ -428,9 +428,10 @@ pub struct Superseded {
     pub children: Option<ChildrenHandedOver>,
 }
 
-/// Archives `from` once `to` has taken over the children that go along, its pin
-/// and what is open for the user. It stays open for a subagent in its process,
-/// and is then archived on its own when that is done.
+/// Archives `from` once `to` has taken over the children that go along.
+///
+/// Its pin and what is open for the user go too. It stays open for a subagent
+/// in its process, and is archived on its own when that is done.
 pub async fn archive_superseded<S: SessionsContext>(
     state: &S,
     from: &str,

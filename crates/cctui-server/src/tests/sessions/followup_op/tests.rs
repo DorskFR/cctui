@@ -641,7 +641,16 @@ async fn five_children(f: &Fixture) -> Five {
 async fn follow_up(f: &Fixture) -> (super::Op, String) {
     let op = begun(f, FollowupReason::Auto, "go on").await;
     let to = launched_to(f, &op).await;
+    sqlx::query(
+        "INSERT INTO session_followup_intents (spawn_key, parent_session_id) VALUES ($1, $2)",
+    )
+    .bind(&to)
+    .bind(&f.source)
+    .execute(&f.pool)
+    .await
+    .unwrap();
     cctui_server_sessions::followup::claim_intent(&f.pool, &to, Some(&to)).await;
+    assert_eq!(parent_of(&f.pool, &to).await.as_deref(), Some(f.source.as_str()));
     (op, to)
 }
 

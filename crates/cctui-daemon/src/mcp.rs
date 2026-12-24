@@ -2180,7 +2180,7 @@ mod tests {
     }
 
     #[test]
-    fn every_feature_on_offers_all_thirteen_tools_and_needs_no_tools_flag() {
+    fn every_feature_on_offers_every_tool_and_needs_no_tools_flag() {
         assert_eq!(offered_tools(FeatureSet::all()), TOOL_NAMES);
         assert_eq!(tools_arg(FeatureSet::all()), None);
         let names: Vec<String> =
@@ -2206,9 +2206,9 @@ mod tests {
         for tool in [PEERS_TOOL_NAME, SEND_TOOL_NAME, HISTORY_TOOL_NAME, ROOM_TOOL_NAME] {
             assert!(!rooms.contains(&tool), "{tool} needs rooms");
         }
-        assert_eq!(rooms.len(), 9);
-        assert_eq!(without(Feature::Voice).len(), 12);
-        assert_eq!(without(Feature::Automation).len(), 12);
+        assert_eq!(rooms.len(), 10);
+        assert_eq!(without(Feature::Voice).len(), 13);
+        assert_eq!(without(Feature::Automation).len(), 13);
         assert!(!without(Feature::Automation).contains(&TIMER_TOOL_NAME));
         assert!(!without(Feature::Voice).contains(&SPEAK_TOOL_NAME));
         assert!(!without(Feature::Context).contains(&CONTEXT_TOOL_NAME));

@@ -446,7 +446,17 @@
 		color: var(--bc);
 	}
 	.line.aloud {
-		box-shadow: calc(-1 * var(--sp-2)) 0 0 calc(-1 * (var(--sp-2) - 3px)) var(--bc);
+		position: relative;
+	}
+	/* In the margin, clear of the name and of the bubble's own edge. */
+	.line.aloud::before {
+		content: '';
+		position: absolute;
+		inset-block: 2px;
+		left: calc(-1 * var(--sp-2));
+		width: 3px;
+		border-radius: var(--r-pill);
+		background: var(--bc);
 	}
 	.dictated {
 		display: inline-flex;
