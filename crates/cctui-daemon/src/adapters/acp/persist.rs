@@ -2,12 +2,12 @@
 //! `sessionId` (which is also the cctui local id). The gateway credential is
 //! never stored: a restore re-pulls it.
 
-use std::sync::{Arc, LazyLock};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use cctui_proto::adapter::PermissionMode;
 use serde::{Deserialize, Serialize};
-
-use crate::adapters::session_store::{self, StoredRecord};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
@@ -28,31 +28,126 @@ pub struct Record {
     pub spawn_relay: bool,
 }
 
-impl StoredRecord for Record {
-    const ADAPTER: &'static str = "acp";
-    const FILE: &'static str = "acp-sessions.json";
-}
+pub type Records = BTreeMap<String, Record>;
 
-pub type Records = session_store::Records<Record>;
-pub type SessionStore = session_store::SessionStore<Record>;
+/// Every mutation snapshots and writes under the same lock, so two sessions
+/// ending together can never land an older snapshot over a newer one.
+#[derive(Debug, Default)]
+pub struct SessionStore {
+    path: Option<PathBuf>,
+    records: Mutex<Records>,
+}
 
 impl SessionStore {
     #[must_use]
+    pub fn at(path: PathBuf) -> Self {
+        let records = Mutex::new(load_from(&path));
+        Self { path: Some(path), records }
+    }
+
+    #[must_use]
+    pub fn snapshot(&self) -> Records {
+        self.lock().clone()
+    }
+
+    #[must_use]
+    pub fn get(&self, local_id: &str) -> Option<Record> {
+        self.lock().get(local_id).cloned()
+    }
+
+    #[must_use]
     pub fn for_adapter(&self, adapter: &str) -> Vec<(String, Record)> {
-        self.snapshot().into_iter().filter(|(_, r)| r.adapter == adapter).collect()
+        self.lock()
+            .iter()
+            .filter(|(_, r)| r.adapter == adapter)
+            .map(|(id, r)| (id.clone(), r.clone()))
+            .collect()
+    }
+
+    pub fn upsert(&self, local_id: &str, record: Record) {
+        self.mutate(|records| {
+            if records.get(local_id) == Some(&record) {
+                return false;
+            }
+            records.insert(local_id.to_owned(), record);
+            true
+        });
+    }
+
+    pub fn remove(&self, local_id: &str) {
+        self.mutate(|records| records.remove(local_id).is_some());
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Records> {
+        self.records.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn mutate(&self, change: impl FnOnce(&mut Records) -> bool) {
+        let mut records = self.lock();
+        if !change(&mut records) {
+            return;
+        }
+        let Some(path) = &self.path else { return };
+        let Err(err) = save_to(path, &records) else { return };
+        drop(records);
+        tracing::warn!(%err, path = %path.display(), "acp: session registry persist failed");
     }
 }
 
-/// The daemon-wide store, shared by every agent row.
+#[must_use]
+pub fn store_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("cctui").join("acp-sessions.json"))
+}
+
+/// The daemon-wide store, shared by every agent row. Unit tests get a
+/// pathless one so they never touch the developer's real state file.
 #[must_use]
 pub fn global() -> Arc<SessionStore> {
-    static STORE: LazyLock<Arc<SessionStore>> = LazyLock::new(SessionStore::open_default);
+    static STORE: LazyLock<Arc<SessionStore>> = LazyLock::new(|| {
+        Arc::new(match store_path() {
+            Some(path) if !cfg!(test) => SessionStore::at(path),
+            _ => SessionStore::default(),
+        })
+    });
     Arc::clone(&STORE)
 }
 
-#[cfg(test)]
-fn load_from(path: &std::path::Path) -> Records {
-    session_store::load_from(path)
+pub fn save_to(path: &Path, records: &Records) -> std::io::Result<()> {
+    let json = serde_json::to_vec_pretty(records).map_err(std::io::Error::other)?;
+    cctui_proto::util::write_private(path, &json)?;
+    #[cfg(unix)]
+    if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// A missing file is an empty registry. A corrupt one is set aside, not
+/// silently overwritten by the next save, so its sessions can still be found.
+#[must_use]
+pub fn load_from(path: &Path) -> Records {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Records::new(),
+        Err(err) => {
+            tracing::warn!(%err, path = %path.display(), "acp: session registry unreadable");
+            return Records::new();
+        }
+    };
+    match serde_json::from_str(&text) {
+        Ok(records) => records,
+        Err(err) => {
+            let aside = path.with_extension("json.corrupt");
+            tracing::warn!(
+                %err,
+                path = %path.display(),
+                aside = %aside.display(),
+                "acp: session registry corrupt, starting empty"
+            );
+            let _ = std::fs::rename(path, &aside);
+            Records::new()
+        }
+    }
 }
 
 #[cfg(test)]

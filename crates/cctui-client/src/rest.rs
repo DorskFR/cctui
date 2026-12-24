@@ -202,6 +202,22 @@ pub struct Dispatcher {
     pub default_pool: Option<String>,
 }
 
+/// What `POST /dispatcher/enroll` takes.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct EnrollDispatcher {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
+    /// Ask for a key that never expires; refused unless the credential is a
+    /// sign-in holding all of the account's scopes.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub permanent: bool,
+}
+
 /// The one-shot reply to an enrollment.
 #[derive(Debug, Clone, Deserialize)]
 pub struct EnrolledDispatcher {
@@ -487,6 +503,11 @@ impl Client {
         self.json(route, &[("id", session_id)], &[], Some(&body)).await
     }
 
+    /// The dispatch targets a spawn can pick, `GET /sessions/dispatchers`.
+    pub async fn spawn_dispatchers(&self) -> Result<Vec<String>, ClientError> {
+        self.json(Self::route("get_sessions_dispatchers")?, &[], &[], None).await
+    }
+
     /// Hand a job to a dispatcher. The body is
     /// `cctui_clientcore::dispatch::build_dispatch_body`, shared with the web
     /// UI, so it is passed through as built.
@@ -599,6 +620,11 @@ impl Client {
         self.json(Self::route("get_accounts_usage")?, &[], &[], None).await
     }
 
+    /// Every pool's windows aggregated per provider family.
+    pub async fn account_pools_usage(&self) -> Result<Vec<PoolUsageView>, ClientError> {
+        self.json(Self::route("get_account_pools_usage")?, &[], &[], None).await
+    }
+
     /// A session's per-family account bindings.
     pub async fn session_bindings(
         &self,
@@ -630,6 +656,18 @@ impl Client {
         self.json(Self::route("get_dispatchers")?, &[], &[], None).await
     }
 
+    /// Enroll a dispatcher. The reply carries the key ONCE; it is never stored
+    /// server-side beyond a hash, so a caller that loses it must re-enroll.
+    pub async fn enroll_dispatcher(
+        &self,
+        request: &EnrollDispatcher,
+    ) -> Result<EnrolledDispatcher, ClientError> {
+        let route = Self::route("post_dispatcher_enroll")?;
+        let body = serde_json::to_value(request)
+            .map_err(|source| ClientError::Decode { route: route.id, source })?;
+        self.json(route, &[], &[], Some(&body)).await
+    }
+
     /// Rename a dispatcher or rebind its default account/pool.
     pub async fn update_dispatcher(
         &self,
@@ -654,6 +692,11 @@ impl Client {
         self.json(Self::route("get_version")?, &[], &[], None).await
     }
 
+    /// Release notes of every upstream release newer than this server.
+    pub async fn version_changelog(&self) -> Result<crate::instance::Changelog, ClientError> {
+        self.json(Self::route("get_version_changelog")?, &[], &[], None).await
+    }
+
     /// Probe upstream now instead of waiting out the background interval.
     pub async fn refresh_version(&self) -> Result<(), ClientError> {
         self.unit(Self::route("post_version_refresh")?, &[], None).await
@@ -662,6 +705,14 @@ impl Client {
     /// Launch the deployment's self-update. Admin-scoped server-side.
     pub async fn self_update(&self) -> Result<crate::instance::SelfUpdateLaunch, ClientError> {
         self.json(Self::route("post_version_self_update")?, &[], &[], None).await
+    }
+
+    /// The most recent update-hook run, or `None` when the deployment has never
+    /// run one.
+    pub async fn self_update_status(
+        &self,
+    ) -> Result<Option<crate::instance::SelfUpdateRun>, ClientError> {
+        self.json(Self::route("get_version_self_update")?, &[], &[], None).await
     }
 
     // --- accounts, pools and redirects ---
@@ -701,6 +752,18 @@ impl Client {
         self.json(Self::route("get_redirects")?, &[], &[], None).await
     }
 
+    /// Point this account's launches at another account for one family.
+    pub async fn put_account_redirect(
+        &self,
+        id: &str,
+        request: &crate::accounts::PutRedirect,
+    ) -> Result<(), ClientError> {
+        let route = Self::route("put_accounts_by_id_redirect")?;
+        let body = serde_json::to_value(request)
+            .map_err(|source| ClientError::Decode { route: route.id, source })?;
+        self.unit(route, &[("id", id)], Some(&body)).await
+    }
+
     pub async fn delete_redirect(&self, id: &str) -> Result<(), ClientError> {
         self.unit(Self::route("delete_redirects_by_id")?, &[("id", id)], None).await
     }
@@ -708,6 +771,31 @@ impl Client {
     /// The caller's account pools with their membership.
     pub async fn account_pools(&self) -> Result<Vec<crate::accounts::AccountPool>, ClientError> {
         self.json(Self::route("get_account_pools")?, &[], &[], None).await
+    }
+
+    pub async fn create_account_pool(
+        &self,
+        request: &crate::accounts::CreatePool,
+    ) -> Result<crate::accounts::AccountPool, ClientError> {
+        let route = Self::route("post_account_pools")?;
+        let body = serde_json::to_value(request)
+            .map_err(|source| ClientError::Decode { route: route.id, source })?;
+        self.json(route, &[], &[], Some(&body)).await
+    }
+
+    pub async fn update_account_pool(
+        &self,
+        id: &str,
+        request: &crate::accounts::UpdatePool,
+    ) -> Result<(), ClientError> {
+        let route = Self::route("patch_account_pools_by_id")?;
+        let body = serde_json::to_value(request)
+            .map_err(|source| ClientError::Decode { route: route.id, source })?;
+        self.unit(route, &[("id", id)], Some(&body)).await
+    }
+
+    pub async fn delete_account_pool(&self, id: &str) -> Result<(), ClientError> {
+        self.unit(Self::route("delete_account_pools_by_id")?, &[("id", id)], None).await
     }
 
     /// Every label the caller owns.

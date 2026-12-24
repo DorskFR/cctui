@@ -15,7 +15,6 @@ use serde_json::{Value, json};
 
 use super::modes::ModeTable;
 use super::protocol::TurnUsage;
-use crate::adapters::StatusFields;
 
 const TOOL_OUTPUT_CAP: usize = 4000;
 
@@ -453,19 +452,38 @@ pub fn stop_detail(stop_reason: &str) -> Option<String> {
 #[must_use]
 pub fn address(local_id: &str, out: Out) -> Option<AdapterEvent> {
     match out {
-        Out::Message(payload) => Some(crate::adapters::message(local_id, payload)),
+        Out::Message(payload) => {
+            Some(AdapterEvent::Message { local_id: local_id.to_owned(), payload, turn_id: None })
+        }
         Out::ToolUse(payload) => {
             Some(AdapterEvent::ToolUse { local_id: local_id.to_owned(), payload })
         }
-        Out::Mode { agent_mode, posture } => {
-            let detail = Some(format!("mode: {agent_mode}"));
-            let fields =
-                StatusFields { detail, permission_mode: posture, ..StatusFields::default() };
-            Some(fields.event(local_id))
-        }
-        Out::Title(name) => {
-            Some(StatusFields { name: Some(name), ..StatusFields::default() }.event(local_id))
-        }
+        Out::Mode { agent_mode, posture } => Some(AdapterEvent::Status {
+            local_id: local_id.to_owned(),
+            tempo: None,
+            state: None,
+            detail: Some(format!("mode: {agent_mode}")),
+            activity: None,
+            name: None,
+            intent: None,
+            model: None,
+            effort: None,
+            permission_mode: posture,
+            children: Vec::new(),
+        }),
+        Out::Title(name) => Some(AdapterEvent::Status {
+            local_id: local_id.to_owned(),
+            tempo: None,
+            state: None,
+            detail: None,
+            activity: None,
+            name: Some(name),
+            intent: None,
+            model: None,
+            effort: None,
+            permission_mode: None,
+            children: Vec::new(),
+        }),
         Out::Usage { .. } | Out::ConfigOptions(_) => None,
     }
 }

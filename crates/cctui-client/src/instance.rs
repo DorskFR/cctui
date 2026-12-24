@@ -36,6 +36,13 @@ pub struct ReleaseNote {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct Changelog {
+    pub version: String,
+    #[serde(default)]
+    pub releases: Vec<ReleaseNote>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct SelfUpdateRun {
     pub id: uuid::Uuid,
     pub version: String,
@@ -76,5 +83,11 @@ impl SelfUpdateLaunch {
         match self {
             Self::Hook { version, .. } | Self::Agent { version, .. } => version,
         }
+    }
+
+    /// Whether progress is a hook run to poll rather than a session to open.
+    #[must_use]
+    pub const fn is_hook(&self) -> bool {
+        matches!(self, Self::Hook { .. })
     }
 }

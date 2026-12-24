@@ -374,7 +374,11 @@ impl Pump {
 
     async fn kill_session(&self, local_id: String) {
         if !route(&self.live, &local_id, SessionCommand::Kill).await {
-            crate::adapters::session_ended(&self.events, local_id, EndReason::Killed).await;
+            crate::adapters::emit(
+                &self.events,
+                AdapterEvent::SessionEnded { local_id, reason: EndReason::Killed },
+            )
+            .await;
         }
     }
 
@@ -511,9 +515,16 @@ impl Pump {
             Ok(launch) => launch,
             Err(err) => {
                 self.store.remove(&local_id);
-                crate::adapters::session_ended(&self.events, local_id, EndReason::ResumeFailed {
+                crate::adapters::emit(
+                    &self.events,
+                    AdapterEvent::SessionEnded {
+                        local_id,
+                        reason: EndReason::ResumeFailed {
                             detail: format!("launch environment unavailable: {err}"),
-                        }).await;
+                        },
+                    },
+                )
+                .await;
                 return;
             }
         };
@@ -577,7 +588,13 @@ async fn route(live: &LiveRegistry, local_id: &str, cmd: SessionCommand) -> bool
 
 async fn fail(events: &mpsc::Sender<AdapterEvent>, command_id: Option<Uuid>, error: &str) {
     tracing::error!(%error, "acp command failed");
-    crate::adapters::command_result(events, command_id, Some(error.to_owned())).await;
+    if let Some(command_id) = command_id {
+        crate::adapters::emit(
+            events,
+            AdapterEvent::CommandResult { command_id, ok: false, error: Some(error.to_owned()) },
+        )
+        .await;
+    }
 }
 
 /// The agent version `initialize` reported, recorded under the adapter id
@@ -610,7 +627,15 @@ async fn diagnose(
     server: Option<&ServerClient>,
     machine_key: Option<&String>,
 ) -> cctui_proto::diagnose::SessionDiagnose {
-    let now_ms = crate::adapters::now_unix_ms();
+    use cctui_proto::diagnose::{DiagnoseFact, EffectiveState, GatewayStatus, SessionDiagnose};
+
+    let now_ms = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(i64::MAX);
     let live_present = live.lock().await.contains_key(local_id);
     let snapshot = session_snapshot(live, local_id).await;
     let verdict = match snapshot.as_ref() {
@@ -621,21 +646,46 @@ async fn diagnose(
     };
     let acp = acp_section(row, snapshot.as_ref(), live_present);
 
-    let mode = acp.current_mode.clone();
-    let mut report = HarnessReport {
-        adapter: row.id,
-        source: "acp-adapter",
-        not_applicable: ("acp-adapter", "not applicable to an ACP session"),
-        verdict,
-        state: verdict,
-        server_configured: server.is_some() && machine_key.is_some(),
+    SessionDiagnose {
+        local_id: local_id.to_owned(),
+        short: None,
+        generated_at_ms: now_ms,
+        adapter: row.id.to_owned(),
+        effective_state: DiagnoseFact::fresh(
+            EffectiveState {
+                verdict: verdict.to_owned(),
+                tempo: None,
+                state: Some(verdict.to_owned()),
+                detail: None,
+                activity: None,
+            },
+            "acp-adapter",
+            now_ms,
+        ),
+        last_hook_event: na(),
+        attach: na(),
+        pty_output: na(),
+        claude_socket: na(),
+        transcript: na(),
+        prompts: na(),
+        permission_mode: acp
+            .current_mode
+            .clone()
+            .map_or_else(na, |m| DiagnoseFact::fresh(m, "acp-adapter", now_ms)),
+        dispatch: na(),
+        gateway: DiagnoseFact::fresh(
+            GatewayStatus { server_configured: server.is_some() && machine_key.is_some() },
+            "daemon-config",
+            now_ms,
+        ),
+        codex: None,
+        opencode: None,
+        acp: Some(acp),
     }
-    .build(local_id, now_ms);
-    if let Some(mode) = mode {
-        report.permission_mode = DiagnoseFact::fresh(mode, "acp-adapter", now_ms);
-    }
-    report.acp = Some(acp);
-    report
+}
+
+fn na<T>() -> cctui_proto::diagnose::DiagnoseFact<T> {
+    cctui_proto::diagnose::DiagnoseFact::missing("acp-adapter", "not applicable to an ACP session")
 }
 
 fn acp_section(
@@ -644,11 +694,24 @@ fn acp_section(
     live_present: bool,
 ) -> cctui_proto::diagnose::AcpDiagnose {
     let Some(snap) = snapshot else {
-        return AcpDiagnose {
+        return cctui_proto::diagnose::AcpDiagnose {
             agent: row.id.to_owned(),
+            agent_name: None,
+            agent_version: None,
+            protocol_version: None,
+            agent_pid: None,
             live: live_present,
+            acp_session_id: None,
             turn_status: "unknown".to_owned(),
-            ..AcpDiagnose::default()
+            current_mode: None,
+            available_modes: Vec::new(),
+            model: None,
+            pending_permissions: Vec::new(),
+            last_cost_usd: None,
+            initialize: serde_json::Value::Null,
+            protocol_errors: Vec::new(),
+            stderr_tail: Vec::new(),
+            rpc_tail: Vec::new(),
         };
     };
     cctui_proto::diagnose::AcpDiagnose {

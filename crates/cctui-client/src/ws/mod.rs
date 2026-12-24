@@ -186,6 +186,15 @@ impl WsClient {
         self.connected.load(Ordering::SeqCst)
     }
 
+    /// [`Self::send_message`] then [`AckHandle::wait`] under [`ACK_TIMEOUT`].
+    pub async fn send_message_and_wait(
+        &self,
+        session_id: String,
+        content: String,
+    ) -> Result<Ack, ClientError> {
+        self.send_message(session_id, content, None, None).await?.wait(ACK_TIMEOUT).await
+    }
+
     #[must_use]
     pub fn is_subscribed(&self, session_id: &str) -> bool {
         self.subscriptions.lock().is_ok_and(|s| s.is_subscribed(session_id))

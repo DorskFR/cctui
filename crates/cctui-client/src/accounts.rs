@@ -43,6 +43,11 @@ pub struct Account {
 }
 
 impl Account {
+    /// Provider ids, in the order the server returned them.
+    #[must_use]
+    pub fn provider_names(&self) -> Vec<&str> {
+        self.providers.iter().map(|p| p.provider.as_str()).collect()
+    }
 }
 
 /// `PATCH /accounts/{id}`. An absent field is left alone server-side.
@@ -79,6 +84,31 @@ pub struct AccountPoolMember {
     pub pool_eligible: bool,
 }
 
+/// `POST /account-pools`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct CreatePool {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failover: Option<bool>,
+    pub accounts: Vec<String>,
+}
+
+/// `PATCH /account-pools/{id}`. `accounts` present replaces the membership
+/// wholesale, in the given order.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct UpdatePool {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failover: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accounts: Option<Vec<String>>,
+}
+
 /// One live redirect rule, as `GET /redirects` reports it.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct AccountRedirect {
@@ -92,6 +122,18 @@ pub struct AccountRedirect {
     #[serde(default)]
     pub expires_at: Option<DateTime<Utc>>,
     #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// `PUT /accounts/{id}/redirect`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct PutRedirect {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to_account: Option<String>,
+    pub family: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub until: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
 

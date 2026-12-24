@@ -312,7 +312,7 @@ pub struct CodexDiagnose {
 }
 
 /// `OpenCode`-only section; the HTTP/SSE counterpart of [`CodexDiagnose`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS), ts(export))]
 pub struct OpenCodeDiagnose {
     /// Base URL of the session's `opencode serve` instance.
@@ -353,7 +353,7 @@ pub struct OpenCodeDiagnose {
 }
 
 /// ACP-adapter section: one agent process spoken to over stdio JSON-RPC.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS), ts(export))]
 pub struct AcpDiagnose {
     /// The agent row (adapter id) this session runs under.

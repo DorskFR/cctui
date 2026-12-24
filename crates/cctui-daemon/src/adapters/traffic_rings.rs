@@ -13,8 +13,6 @@ use cctui_crypto::redact::{self, CompiledPatterns};
 use cctui_proto::diagnose::{TrafficError, TrafficFrame, TrafficStderrLine};
 use serde_json::Value;
 
-use crate::adapters::now_unix_ms;
-
 /// How many trailing harness stderr lines to retain for crash diagnostics.
 /// When the process dies unexpectedly these lines are the only clue why, so
 /// they are folded into the [`EndReason::Crashed`] detail instead of being
@@ -88,6 +86,16 @@ fn truncate_chars(text: &str, max: usize) -> String {
     format!("{}…", &text[..end])
 }
 
+fn now_ms() -> i64 {
+    i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(i64::MAX)
+}
+
 /// Merge two tails, oldest first. Neither side is truncated against the other:
 /// the whole point of the transport tagging is that a flood on one path must
 /// not hide the silence of another.
@@ -146,7 +154,7 @@ impl TrafficRings {
         Self::push(
             &self.stderr,
             STDERR_RING,
-            TrafficStderrLine { ts_ms: now_unix_ms(), line: redact_text(line) },
+            TrafficStderrLine { ts_ms: now_ms(), line: redact_text(line) },
         );
     }
 
@@ -171,7 +179,7 @@ impl TrafficRings {
             &self.rpc,
             RPC_RING,
             TrafficFrame {
-                ts_ms: now_unix_ms(),
+                ts_ms: now_ms(),
                 direction: direction.to_owned(),
                 label: redact_text(label),
                 json,
@@ -189,7 +197,7 @@ impl TrafficRings {
             &self.errors,
             PROTOCOL_ERROR_RING,
             TrafficError {
-                ts_ms: now_unix_ms(),
+                ts_ms: now_ms(),
                 message: redact_text(message),
                 transport: transport.to_owned(),
             },

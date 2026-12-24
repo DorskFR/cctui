@@ -1,4 +1,4 @@
-use crate::format::hash_hue;
+use crate::format::{hash_hue, hue_tint};
 
 pub const LABEL_HUES: [u32; 12] = [0, 30, 60, 90, 120, 150, 180, 210, 240, 270, 300, 330];
 
@@ -41,4 +41,9 @@ pub fn label_hue(name: &str, color: &str) -> u32 {
 #[must_use]
 pub fn hue_to_color(hue: Option<u32>) -> String {
     hue.map_or_else(String::new, |h| h.to_string())
+}
+
+#[must_use]
+pub fn label_tint(name: &str, color: &str) -> String {
+    hue_tint(label_hue(name, color))
 }

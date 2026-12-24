@@ -13,11 +13,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 
-use cctui_proto::adapter::AdapterEvent;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt as _, BufReader};
-use tokio::sync::mpsc;
-use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Runtime {
@@ -215,56 +211,6 @@ pub(crate) fn bind_private_socket(path: &Path) -> anyhow::Result<tokio::net::Uni
         tokio::net::UnixListener::bind(path).with_context(|| format!("bind {}", path.display()))?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     Ok(listener)
-}
-
-/// Forward the [`AdapterEvent`] lines peers write to `listener` until shutdown,
-/// then remove `path`.
-pub(crate) async fn serve_event_socket(
-    listener: tokio::net::UnixListener,
-    path: &Path,
-    events: mpsc::Sender<AdapterEvent>,
-    shutdown: CancellationToken,
-    adapter: &'static str,
-) -> anyhow::Result<()> {
-    loop {
-        tokio::select! {
-            () = shutdown.cancelled() => {
-                let _ = std::fs::remove_file(path);
-                return Ok(());
-            }
-            accept = listener.accept() => {
-                let (stream, _) = accept?;
-                let events = events.clone();
-                tokio::spawn(async move {
-                    if let Err(err) = forward_event_lines(stream, events).await {
-                        tracing::warn!(%err, "{adapter} uds connection error");
-                    }
-                });
-            }
-        }
-    }
-}
-
-async fn forward_event_lines(
-    stream: tokio::net::UnixStream,
-    events: mpsc::Sender<AdapterEvent>,
-) -> anyhow::Result<()> {
-    let mut lines = BufReader::new(stream).lines();
-    while let Some(line) = lines.next_line().await? {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        match serde_json::from_str(line) {
-            Ok(evt) => {
-                if events.send(evt).await.is_err() {
-                    break;
-                }
-            }
-            Err(err) => tracing::warn!(%err, ?line, "ignoring non-AdapterEvent uds line"),
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
