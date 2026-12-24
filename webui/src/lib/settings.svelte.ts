@@ -569,8 +569,8 @@ export interface VoiceSettings {
   phoneHeadphones: boolean;
   language: VoiceLanguage;
   speed: number;
-  /** The speed of a voice wherever it speaks, over `speed`. */
-  speeds: Record<string, number>;
+  /** Voices had a speed each once. Only until `settleSpeeds`. */
+  speeds?: Record<string, number>;
   autoPlayVoiceNotes: boolean;
   /** The last mode picked. */
   mode: VoiceMode;
@@ -593,7 +593,6 @@ export interface VoiceSettings {
 
 export const DEFAULT_VOICE: VoiceSettings = {
   speed: 1,
-  speeds: {},
   phoneHeadphones: false,
   language: "auto",
   autoPlayVoiceNotes: false,
@@ -634,6 +633,7 @@ export function mergeVoice(
   const voice = id(raw.voice);
   const micId = id(raw.micId);
   const speakerId = id(raw.speakerId);
+  const speeds = mergeSpeeds(raw.speeds);
   return {
     ...voice ? { voice } : {},
     ...micId ? { micId } : {},
@@ -641,7 +641,7 @@ export function mergeVoice(
     phoneHeadphones: raw.phoneHeadphones === true,
     language: raw.language === "en" || raw.language === "fr" ? raw.language : "auto",
     speed: playable(speed) ? speed : DEFAULT_VOICE.speed,
-    speeds: mergeSpeeds(raw.speeds),
+    ...Object.keys(speeds).length ? { speeds } : {},
     autoPlayVoiceNotes: raw.autoPlayVoiceNotes === true,
     mode: VOICE_MODES.includes(raw.mode as VoiceMode)
       ? (raw.mode as VoiceMode)
@@ -1245,6 +1245,15 @@ class Settings {
 
   setVoice(patch: Partial<VoiceSettings>) {
     this.state.voice = mergeVoice({ ...this.state.voice, ...patch });
+    this.persist();
+  }
+
+  /** The speed the default voice had becomes the speed of all, those of other
+   *  voices go. */
+  settleSpeeds(defaultVoice: string) {
+    const { speeds, ...voice } = this.state.voice;
+    if (!speeds) return;
+    this.state.voice = { ...voice, speed: speeds[defaultVoice] ?? voice.speed };
     this.persist();
   }
 
