@@ -24,6 +24,8 @@ pub struct Opts {
     pub grant: bool,
     /// Relaunch cctui-daemon too, which ends live codex and opencode sessions.
     pub yes: bool,
+    /// Print the folder verdict alone; what `doctor` runs as a launchd job.
+    pub folders_only: bool,
 }
 
 struct ClaudeVersions {
@@ -107,6 +109,89 @@ fn relaunch_self(yes: bool) {
     }
 }
 
+const SERVICE_PROBE_LABEL: &str = "dev.cctui.doctor";
+const SERVICE_PROBE_WAIT: Duration = Duration::from_secs(20);
+const FOLDER_VERDICT: &str = "machine health: ";
+
+async fn daemon_runs_under_the_launcher() -> Option<bool> {
+    let daemon = crate::runtime::read().filter(|rt| crate::runtime::pid_alive(rt.pid))?;
+    let ppid = run("/bin/ps", &["-o", "ppid=", "-p", &daemon.pid.to_string()]).await?;
+    let parent = run("/bin/ps", &["-o", "comm=", "-p", ppid.trim()]).await?;
+    Some(parent.trim().ends_with("/cctui-launcher"))
+}
+
+/// A terminal has access of its own, so the folder probe is run as launchd
+/// would run the daemon: a job of its own, started through the launcher.
+async fn folder_verdict_as_the_service(bundle: &Path) -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let launcher = crate::launcher::executable(bundle);
+    let out = tempfile::NamedTempFile::new().ok()?;
+    let _ = run("/bin/launchctl", &["remove", SERVICE_PROBE_LABEL]).await;
+    run(
+        "/bin/launchctl",
+        &[
+            "submit",
+            "-l",
+            SERVICE_PROBE_LABEL,
+            "-o",
+            out.path().to_str()?,
+            "--",
+            launcher.to_str()?,
+            exe.to_str()?,
+            "doctor",
+            "--folders-only",
+        ],
+    )
+    .await?;
+    let deadline = tokio::time::Instant::now() + SERVICE_PROBE_WAIT;
+    let verdict = loop {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let text = std::fs::read_to_string(out.path()).unwrap_or_default();
+        if let Some(verdict) = folder_verdict(&text) {
+            break Some(verdict);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break None;
+        }
+    };
+    let _ = run("/bin/launchctl", &["remove", SERVICE_PROBE_LABEL]).await;
+    verdict
+}
+
+fn folder_verdict(output: &str) -> Option<String> {
+    let (line, _) = output.split_once('\n')?;
+    line.strip_prefix(FOLDER_VERDICT).map(str::to_owned)
+}
+
+async fn check_launcher() {
+    let Some(bundle) = crate::launcher::bundle_path() else { return };
+    if !crate::launcher::is_current(&bundle) {
+        println!(
+            "launcher: not installed; every daemon update drops its Full Disk Access. \
+             `cctui-daemon service install` sets it up"
+        );
+        return;
+    }
+    match daemon_runs_under_the_launcher().await {
+        Some(true) => println!("launcher: the daemon runs under it"),
+        Some(false) => println!(
+            "launcher: installed, but the daemon was not started by it; run \
+             `cctui-daemon service install`"
+        ),
+        None => println!("launcher: installed, the daemon is not running"),
+    }
+    match folder_verdict_as_the_service(&bundle).await.as_deref() {
+        Some("ok") => println!("folders as the service sees them: ok"),
+        verdict => {
+            println!(
+                "folders as the service sees them: {}",
+                verdict.unwrap_or("no answer (over SSH launchd may refuse the test)")
+            );
+            println!("  fix: {}", crate::launcher::full_disk_access_fix(&bundle));
+        }
+    }
+}
+
 /// Re-run the Local Network check for `claude` after its binary changed.
 /// Logs only; does nothing off macOS.
 pub async fn recheck_local_network() {
@@ -114,6 +199,11 @@ pub async fn recheck_local_network() {
 }
 
 pub async fn run_doctor(config_path: &Path, opts: Opts) -> anyhow::Result<()> {
+    if opts.folders_only {
+        print_health(&machine_health::probe(machine_health::probe_folders(), None).await);
+        // A listing macOS blocks never returns, and a normal exit waits for it.
+        std::process::exit(0);
+    }
     let server_url = Config::load_from(&config_path.to_path_buf()).ok().map(|c| c.server_url);
     match &server_url {
         Some(url) => println!("server: {url}"),
@@ -138,6 +228,7 @@ pub async fn run_doctor(config_path: &Path, opts: Opts) -> anyhow::Result<()> {
     }
     let verdict = machine_health::probe(folders, server_url.as_deref()).await;
     print_health(&verdict);
+    check_launcher().await;
     let local_network = local_network::check(server_url.as_deref()).await;
     if let Some(check) = &local_network {
         local_network::print(check);
@@ -178,6 +269,16 @@ mod tests {
 
     fn status(version: Option<&str>, running_workers: Option<usize>) -> DaemonStatus {
         DaemonStatus { version: version.map(str::to_owned), running_workers }
+    }
+
+    #[test]
+    fn the_folder_verdict_is_read_once_its_line_is_complete() {
+        assert_eq!(folder_verdict("machine health: o"), None);
+        assert_eq!(folder_verdict("machine health: ok\n").as_deref(), Some("ok"));
+        assert_eq!(
+            folder_verdict("machine health: folder access denied (x)\nmore").as_deref(),
+            Some("folder access denied (x)")
+        );
     }
 
     #[test]

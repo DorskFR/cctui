@@ -38,6 +38,7 @@
 	import ComposerVoiceOverlay from './ComposerVoiceOverlay.svelte';
 	import type { LiveVoice } from '#lib/voice/liveVoice.svelte.ts';
 	import { DictationSession } from '#lib/voice/dictationSession.svelte.ts';
+	import { pushToTalk } from '#lib/voice/pushToTalk.ts';
 	import { CacheColdClock } from './cacheCold.svelte';
 	import { followupDue } from './contextMeter';
 	import { PromptAttachments } from '#lib/promptAttachments.svelte.ts';
@@ -404,6 +405,10 @@
 		() => voiceLive
 	);
 	$effect(() => () => dictation.cancel());
+	const mediaButton = { session: dictation, blocked: () => voiceLive };
+	$effect(() => {
+		if (voiceEnabled && !archived && settings.voice.mediaButton) return pushToTalk.register(mediaButton);
+	});
 	let leadW = $state(0);
 	let trailW = $state(0);
 
@@ -529,7 +534,10 @@
 	{@attach pickGuard}
 	class:dropping={att.dragActive}
 	class:compact
-	onfocusin={() => (focused = true)}
+	onfocusin={() => {
+		focused = true;
+		pushToTalk.focus(mediaButton);
+	}}
 	onfocusout={() => (focused = false)}
 >
 	{#if archived}

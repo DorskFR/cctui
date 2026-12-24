@@ -19,9 +19,9 @@ args=(--release --locked --target "$target")
 for p in "${pkgs[@]}"; do args+=(-p "$p"); done
 
 if [ "$os" = linux ]; then
-  cargo zigbuild "${args[@]}"
+  cargo auditable zigbuild "${args[@]}"
 else
-  cargo build "${args[@]}"
+  cargo auditable build "${args[@]}"
 fi
 
 mkdir -p dist

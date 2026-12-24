@@ -147,6 +147,8 @@ enum Cmd {
         /// Also relaunch cctui-daemon, ending live codex and opencode sessions.
         #[arg(long)]
         yes: bool,
+        #[arg(long, hide = true)]
+        folders_only: bool,
     },
     /// Exercise start-up paths that `--version` skips (TLS client setup) and
     /// exit 0; release builds run it before publishing.
@@ -560,8 +562,9 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             Ok(())
         }
         Cmd::Update => run_update(&path).await,
-        Cmd::Doctor { grant, yes } => {
-            cctui_daemon::doctor::run_doctor(&path, cctui_daemon::doctor::Opts { grant, yes }).await
+        Cmd::Doctor { grant, yes, folders_only } => {
+            let opts = cctui_daemon::doctor::Opts { grant, yes, folders_only };
+            cctui_daemon::doctor::run_doctor(&path, opts).await
         }
         Cmd::Service { cmd } => match cmd {
             ServiceCmd::Install => service::install(),

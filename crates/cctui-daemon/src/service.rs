@@ -10,6 +10,7 @@
 //!
 //! Other OSes: not yet supported.
 
+use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
@@ -112,6 +113,19 @@ pub fn print_unit() {
 fn current_exe_string() -> Result<String> {
     let path = std::env::current_exe().context("locate current executable")?;
     Ok(path.to_string_lossy().into_owned())
+}
+
+const PLIST_PROGRAM: &str = "<string>/usr/local/bin/cctui-daemon</string>";
+
+fn fill_plist(exe: &str, launcher: Option<&Path>, path: &str, log_dir: &str) -> String {
+    let program = launcher.map_or_else(
+        || format!("<string>{exe}</string>"),
+        |l| format!("<string>{}</string>\n    <string>{exe}</string>", l.display()),
+    );
+    PLIST_TEMPLATE
+        .replace(PLIST_PROGRAM, &program)
+        .replace("__CCTUI_DAEMON_PATH__", path)
+        .replace("__CCTUI_LOG_DIR__", log_dir)
 }
 
 fn tail_lines(text: &str, n: usize) -> String {
@@ -227,12 +241,13 @@ mod linux {
 
 mod macos {
     use super::{
-        Context, PLIST_LABEL, PLIST_TEMPLATE, RestartPlan, Result, bail, current_exe_string,
-        restart_plan, run,
+        Context, PLIST_LABEL, RestartPlan, Result, bail, current_exe_string, restart_plan, run,
     };
     use std::path::PathBuf;
     use std::process::Command;
     use std::time::Duration;
+
+    use crate::launcher;
 
     /// Earlier builds shipped a plist whose `Label` was `com.cctui.daemon`
     /// while the code drove `bootout`/`kickstart` against
@@ -297,15 +312,35 @@ mod macos {
     /// `Command::new("claude")` exec'd children fail with ENOENT.
     /// `service install` runs from the user's interactive shell, so its
     /// `$PATH` resolves the tools the daemon will need to spawn.
+    ///
+    /// The launcher goes first in `ProgramArguments` once its bundle is
+    /// installed, so macOS checks folder access against it.
     pub fn rendered_plist() -> Result<String> {
         let exe = current_exe_string()?;
         let home = std::env::var("HOME").context("HOME not set")?;
         let log_dir = format!("{home}/Library/Logs");
         std::fs::create_dir_all(&log_dir).with_context(|| format!("create {log_dir}"))?;
-        Ok(PLIST_TEMPLATE
-            .replace("/usr/local/bin/cctui-daemon", &exe)
-            .replace("__CCTUI_DAEMON_PATH__", &crate::childenv::child_path())
-            .replace("__CCTUI_LOG_DIR__", &log_dir))
+        let launcher = launcher::bundle_path().filter(|b| launcher::is_current(b));
+        Ok(super::fill_plist(
+            &exe,
+            launcher.map(|b| launcher::executable(&b)).as_deref(),
+            &crate::childenv::child_path(),
+            &log_dir,
+        ))
+    }
+
+    /// The service must come up without the launcher too: only the lasting
+    /// Full Disk Access grant depends on it.
+    fn install_launcher() {
+        let Some(bundle) = launcher::bundle_path() else { return };
+        match launcher::install(&bundle) {
+            Ok(()) => println!(
+                "installed {}\n  {}",
+                bundle.display(),
+                launcher::full_disk_access_fix(&bundle)
+            ),
+            Err(err) => println!("launcher not installed, starting the daemon directly: {err:#}"),
+        }
     }
 
     pub fn install() -> Result<()> {
@@ -323,6 +358,7 @@ mod macos {
         let dir = agents_dir()?;
         std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
         let path = plist_path()?;
+        install_launcher();
         let content = rendered_plist()?;
         std::fs::write(&path, content).with_context(|| format!("write {}", path.display()))?;
 
@@ -357,6 +393,9 @@ mod macos {
         if path.exists() {
             std::fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
             println!("removed {}", path.display());
+        }
+        if let Some(bundle) = launcher::bundle_path() {
+            launcher::uninstall(&bundle)?;
         }
         Ok(())
     }
@@ -453,6 +492,27 @@ mod tests {
             keepalive.trim_start().starts_with("<dict>"),
             "KeepAlive must be the SuccessfulExit dict, not a bare <true/>"
         );
+    }
+
+    #[test]
+    fn launchd_starts_the_launcher_which_starts_the_daemon() {
+        let args = |plist: &str| {
+            let array = plist.split("<array>").nth(1).unwrap().split("</array>").next().unwrap();
+            array
+                .lines()
+                .filter_map(|l| l.trim().strip_prefix("<string>")?.strip_suffix("</string>"))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let launcher = Path::new("/Users/u/Applications/cctui-launcher.app/launcher");
+        let plist = fill_plist("/Users/u/.local/bin/cctui-daemon", Some(launcher), "/bin", "/l");
+        assert_eq!(
+            args(&plist),
+            [launcher.to_str().unwrap(), "/Users/u/.local/bin/cctui-daemon", "run"]
+        );
+        let direct = fill_plist("/opt/cctui-daemon", None, "/bin", "/l");
+        assert_eq!(args(&direct), ["/opt/cctui-daemon", "run"]);
+        assert!(!plist.contains("__CCTUI"));
     }
 
     #[test]

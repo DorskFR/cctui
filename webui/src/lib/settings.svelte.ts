@@ -567,6 +567,8 @@ export interface VoiceSettings {
   /** The last mode picked. */
   mode: VoiceMode;
   autoSend: boolean;
+  /** A headset, media or pen button starts dictation and sends it. */
+  mediaButton: boolean;
   bargeIn: boolean;
   /** Live voice plays a soft sound once a message is sent, another when not. */
   sentSound: boolean;
@@ -588,6 +590,7 @@ export const DEFAULT_VOICE: VoiceSettings = {
   autoPlayVoiceNotes: false,
   mode: "mic",
   autoSend: false,
+  mediaButton: false,
   bargeIn: false,
   sentSound: true,
   sessions: [],
@@ -627,6 +630,7 @@ export function mergeVoice(
       ? (raw.mode as VoiceMode)
       : raw.whisper === true ? "whisper" : "mic",
     autoSend: raw.autoSend === true,
+    mediaButton: raw.mediaButton === true,
     bargeIn: raw.bargeIn === true,
     sentSound: raw.sentSound !== false,
     sessions: mergeVoiceCalls(raw.sessions),

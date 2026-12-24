@@ -13,7 +13,6 @@
 	import { PtyStream, loadTerminalFont } from './terminalStream.svelte';
 	import { copyText } from '#lib/clipboard.ts';
 	import { linkProvider, logicalLine, onLongPress, rowAt } from './terminalLinks';
-	import SignInLinkCard from './SignInLinkCard.svelte';
 
 	// Past this the pane opens with fallback-font metrics rather than staying blank.
 	const FONT_LOAD_CAP_MS = 500;
@@ -26,7 +25,6 @@
 	let { sessionId, onclose }: { sessionId: string; onclose: () => void } = $props();
 
 	let host = $state<HTMLDivElement | null>(null);
-	let signIn = $state<string | null>(null);
 	const stream = new PtyStream();
 	let fit = $state<HTMLDivElement | null>(null);
 	let available = $state(0);
@@ -49,7 +47,6 @@
 		// attach is the only frame carrying the current screen. Chunks that beat
 		// the terminal are buffered and flushed by `attach`.
 		const offPty = ws.onPty(sessionId, stream.push);
-		const offSignIn = ws.onSignInLink(sessionId, (url) => (signIn = url));
 		let offPress: (() => void) | null = null;
 		ws.watchPty(sessionId);
 
@@ -96,7 +93,6 @@
 			disposed = true;
 			mq.removeEventListener('change', onMq);
 			offPty();
-			offSignIn();
 			offPress?.();
 			stream.detach();
 			ws.unwatchPty(sessionId);
@@ -105,9 +101,6 @@
 	});
 </script>
 
-{#if signIn}
-	<SignInLinkCard url={signIn} ondismiss={() => (signIn = null)} />
-{/if}
 <div class="term-pane">
 	<div class="term-head">
 		<span class="term-title">

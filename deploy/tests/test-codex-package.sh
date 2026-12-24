@@ -24,11 +24,14 @@ echo "== 1. links current to the package =="
 CODEX_PACKAGE_DIR="$tmp/pkg" CODEX_HOME="$tmp/home1" phase_codex_package
 check "current target" "$tmp/pkg" "$(readlink "$tmp/home1/packages/standalone/current")"
 check "current/codex runnable" "yes" "$([ -x "$tmp/home1/packages/standalone/current/codex" ] && echo yes)"
+check "daemon target" "$tmp/pkg" "$(readlink "$tmp/home1/packages/app-server-daemon/current")"
+check "daemon bin/codex runnable" "yes" "$([ -x "$tmp/home1/packages/app-server-daemon/current/bin/codex" ] && echo yes)"
 
 echo "== 2. an existing install is left alone =="
 mkdir -p "$tmp/home2/packages/standalone/current"
 CODEX_PACKAGE_DIR="$tmp/pkg" CODEX_HOME="$tmp/home2" phase_codex_package
 check "not a symlink" "" "$(readlink "$tmp/home2/packages/standalone/current")"
+check "the other one is linked" "$tmp/pkg" "$(readlink "$tmp/home2/packages/app-server-daemon/current")"
 
 echo "== 3. no baked package is a no-op =="
 CODEX_PACKAGE_DIR="$tmp/missing" CODEX_HOME="$tmp/home3" phase_codex_package
