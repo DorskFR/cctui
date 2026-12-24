@@ -683,9 +683,14 @@ mod tests {
         let minted: std::collections::BTreeMap<String, String> = [
             ("CCTUI_CODEX_CONFIG_TOML".to_owned(), "model = \"x\"".to_owned()),
             ("HTTPS_PROXY".to_owned(), "http://p".to_owned()),
+            ("CLAUDE_CONFIG_DIR".to_owned(), "/x".to_owned()),
+            ("GIT_SSH_COMMAND".to_owned(), "sh".to_owned()),
+            ("not a name".to_owned(), "x".to_owned()),
         ]
         .into();
-        super::merge_server_env(&mut payload, minted);
+        let dropped = super::merge_server_env(&mut payload, minted);
+        assert_eq!(dropped, ["CLAUDE_CONFIG_DIR", "GIT_SSH_COMMAND", "not a name"]);
+        assert!(payload["env"].get("GIT_SSH_COMMAND").is_none(), "{payload}");
         cctui_proto::worker_env::check_payload_env(&payload).expect("minted keys exempt");
         assert_eq!(payload["env"]["CCTUI_CODEX_CONFIG_TOML"], "model = \"x\"");
         assert_eq!(payload["env"]["FEATURE"], "1");

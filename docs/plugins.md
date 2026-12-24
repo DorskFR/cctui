@@ -139,7 +139,7 @@ instances. `CCTUI_PLUGIN_CATALOG_URL=off` uses only that embedded copy.
   needs none of this — it is injected at mount.
 - `settings` (optional): each entry declares a per-user string value. `env`
   must match `^[A-Z][A-Z0-9_]{0,63}$` and may not be a reserved name
-  (`PATH`, `HOME`, `SHELL`, `USER`, `NODE_OPTIONS`, `LD_*`, `DYLD_*`,
+  (`PATH`, `HOME`, `SHELL`, `USER`, `NODE_OPTIONS`, `LD_*`, `DYLD_*`, `GIT_*`,
   `ANTHROPIC_*`, `CLAUDE_*`, `CCTUI_*`, `OPENAI_*`, `FIREWORKS_*`, `*_PROXY`,
   and the daemon's own contract vars).
 - `instanceSettings` (optional): see below.
