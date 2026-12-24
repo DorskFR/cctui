@@ -1444,14 +1444,11 @@ impl Desk {
             Question::Sure { to, from, yes: text, no: whole, near } => {
                 let named = self.just_named(heard).filter(|_| self.fixed);
                 if let Some(other) = named.clone().filter(|s| s.id != to.id) {
-                    return Some(match (from, text) {
-                        (Some(from), Some(text)) => {
-                            self.take_back(from.clone(), text.clone(), other)
-                        }
-                        _ => {
-                            let whole = (!near).then(|| whole.clone());
-                            self.deliver(other, text.clone().or(whole))
-                        }
+                    return Some(if let (Some(from), Some(text)) = (from, text) {
+                        self.take_back(from.clone(), text.clone(), other)
+                    } else {
+                        let whole = (!near).then(|| whole.clone());
+                        self.deliver(other, text.clone().or(whole))
                     });
                 }
                 let again = self.fixed
