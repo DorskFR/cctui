@@ -111,74 +111,131 @@ const fn in_name(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
 }
 
-/// The variables that hold what `mktemp` made in every command after the one they are listed with:
-/// set there and nowhere else, by a command that surely runs in this shell. Nothing when the
+/// The variables that hold what `mktemp` made in every command after the one they are listed with,
+/// or nothing: set there and nowhere else, by a command in this shell. Nothing is listed when the
 /// command holds anything that may set a variable without naming it.
 fn new_files<'a>(command: &'a str, segments: &'a [Segment]) -> Vec<(usize, &'a str)> {
-    if segments.iter().any(|s| may_set_any(&s.tokens)) || words(command, "IFS").next().is_some() {
+    let names =
+        |name| words(command, name).any(|(before, _)| name != "PATH" || !before.ends_with('$'));
+    if segments.iter().any(|s| may_set_any(&s.tokens))
+        || ["IFS", "TMPDIR", "PATH"].into_iter().any(names)
+    {
         return Vec::new();
     }
-    let sure = |s: &&Segment| s.top && s.starts && s.tokens.iter().all(|t| is_assignment(&t.text));
-    let set = segments.iter().enumerate().filter(|(_, s)| sure(s));
-    set.flat_map(|(at, s)| s.tokens.iter().filter_map(made_by_mktemp).map(move |name| (at, name)))
-        .filter(|(_, name)| !set_by_the_shell(name) && set_once(command, name))
-        .collect()
+    let sets = |s: &&Segment| s.top && !s.piped && s.tokens.iter().all(|t| is_assignment(&t.text));
+    let set = segments.iter().enumerate().filter(|(_, s)| sets(s));
+    set.flat_map(|(at, s)| {
+        s.tokens.iter().filter_map(made_by_mktemp).map(move |n| (at, s.after, n))
+    })
+    .filter(|(_, after, name)| match after {
+        After::End => !may_be_inherited(name),
+        // Skipped, it leaves what the environment holds. No list knows all those names, but
+        // none has one letter.
+        After::And => name.len() == 1 && *name != "_",
+        After::Link | After::Other => false,
+    })
+    .filter(|(.., name)| set_once(command, name))
+    .map(|(at, _, name)| (at, name))
+    .collect()
 }
 
-/// The variable `token` sets to what `mktemp` alone prints.
+/// The variable `token` sets to what `mktemp` alone prints: one path without a blank in it.
 fn made_by_mktemp(token: &Token) -> Option<&str> {
     let (name, value) = token.text.split_once('=')?;
-    let made = value.strip_prefix("$(")?.strip_suffix(')')?;
-    let alone = !made.contains([';', '|', '&', '(', ')', '`', '\n']);
-    let mut words = made.split_whitespace();
-    let by_mktemp = words.next().is_some_and(|word| basename(word) == "mktemp");
-    let makes = words.all(|word| !word.starts_with("--h") && !word.starts_with("--v"));
-    (alone && by_mktemp && makes).then_some(name)
+    let mut made = value.strip_prefix("$(")?.strip_suffix(')')?.split([' ', '\t']);
+    let by_mktemp = matches!(made.next()?, "mktemp" | "/usr/bin/mktemp" | "/bin/mktemp");
+    let plain = |word: &str| {
+        !word.starts_with("--h")
+            && !word.starts_with("--v")
+            && word.chars().all(|c| in_name(c) || "./=-".contains(c))
+    };
+    (by_mktemp && made.all(plain)).then_some(name)
 }
 
-fn set_by_the_shell(name: &str) -> bool {
-    matches!(
-        name,
-        "_" | "PWD"
-            | "OLDPWD"
-            | "REPLY"
-            | "OPTARG"
-            | "OPTIND"
-            | "RANDOM"
-            | "SRANDOM"
-            | "SECONDS"
-            | "LINENO"
-            | "PIPESTATUS"
-            | "DIRSTACK"
-            | "GROUPS"
-            | "FUNCNAME"
-            | "MAPFILE"
-            | "COPROC"
-            | "UID"
-            | "EUID"
-            | "PPID"
-            | "SHLVL"
-            | "LINES"
-            | "COLUMNS"
-    ) || name.starts_with("BASH")
-        || name.starts_with("EPOCH")
+/// Whether the shell or its environment may give `name` a value of its own.
+fn may_be_inherited(name: &str) -> bool {
+    const NAMES: [&str; 30] = [
+        "_",
+        "CDPATH",
+        "COLUMNS",
+        "COPROC",
+        "DIRSTACK",
+        "EUID",
+        "FUNCNAME",
+        "GROUPS",
+        "HOME",
+        "IFS",
+        "LANG",
+        "LINENO",
+        "LINES",
+        "MAPFILE",
+        "OLDPWD",
+        "OPTARG",
+        "OPTIND",
+        "PATH",
+        "PIPESTATUS",
+        "PPID",
+        "PWD",
+        "RANDOM",
+        "REPLY",
+        "SECONDS",
+        "SHELL",
+        "SHLVL",
+        "SRANDOM",
+        "TMPDIR",
+        "UID",
+        "USER",
+    ];
+    let prefixes = ["BASH", "EPOCH", "LC_", "XDG_", "CLAUDE_", "CCTUI_", "ANTHROPIC_"];
+    NAMES.contains(&name) || prefixes.iter().any(|prefix| name.starts_with(prefix))
 }
 
 /// Whether `segment` may set a variable whose name does not stand in the command, or make `mktemp`
 /// mean something else.
 fn may_set_any(segment: &[Token]) -> bool {
-    const SETS: [&str; 6] = ["eval", "source", "read", "mapfile", "readarray", "builtin"];
+    const SETS: [&str; 11] = [
+        "eval",
+        "source",
+        "read",
+        "mapfile",
+        "readarray",
+        "builtin",
+        "trap",
+        "alias",
+        "shopt",
+        "enable",
+        "hash",
+    ];
     const DECLARES: [&str; 7] =
         ["declare", "typeset", "local", "export", "readonly", "let", "unset"];
-    let any = |names: &[&str]| segment.iter().any(|t| names.contains(&t.text.as_str()));
-    let named_later = |t: &Token| t.text.split('=').next().is_some_and(|n| n.contains(['$', '`']));
     // An empty command stands for a here-document that a shell reads.
-    segment.is_empty()
-        || any(&SETS)
-        || segment.get(command_start(segment)).is_some_and(|head| head.text == ".")
-        || segment.iter().any(|t| t.text.starts_with("mktemp"))
+    if segment.is_empty() {
+        return true;
+    }
+    // Lines joined between two words.
+    let joined = segment.iter().take_while(|t| t.text == "\n").count();
+    let segment = &segment[joined..];
+    let any = |names: &[&str]| segment.iter().any(|t| names.contains(&t.text.as_str()));
+    let hides = |head: &Token| {
+        let word = head.text.trim_start_matches(|c: char| c.is_ascii_digit());
+        matches!(word, "." | "\n")
+            || word.starts_with(['<', '>'])
+            || head.expansion != Expansion::None
+            || head.text.contains('`')
+    };
+    let plain = |t: &Token| {
+        let name = t.text.split('=').next().unwrap_or_default();
+        let odd = t.quoted || t.cut || t.glob || t.expansion != Expansion::None;
+        !(odd || name.is_empty() || t.text.contains('`')) && name.chars().all(in_name)
+    };
+    let declared = segment.iter().skip_while(|t| !DECLARES.contains(&t.text.as_str())).skip(1);
+    let is_set = |t: &Token| t.text.contains('=');
+    any(&SETS)
+        || segment.get(command_start(segment)).is_some_and(hides)
+        || segment.iter().any(|t| t.text.starts_with("mktemp") || t.joined)
         || (any(&["printf"]) && segment.iter().any(|t| t.text.starts_with("-v")))
-        || (any(&DECLARES) && segment.iter().any(named_later))
+        || !declared.into_iter().all(plain)
+        || segment.iter().take_while(|t| is_set(t)).any(|t| t.odd_name)
         || (runs_its_input(segment) && segment.iter().any(|t| t.text.contains("<<<")))
 }
 
@@ -199,7 +256,9 @@ fn set_once(command: &str, name: &str) -> bool {
             if !(after.starts_with(['}', '%', '#']) || after.starts_with(":?")) {
                 return false;
             }
-        } else if !(before.ends_with('$') || is_part_of_a_word(before) && !after.starts_with('=')) {
+        } else if !(before.ends_with('$')
+            || is_part_of_a_word(before, after) && !after.starts_with('='))
+        {
             let starts = before.is_empty() || before.ends_with([' ', '\t', '\n', ';']);
             if !starts || !(after.starts_with("=$(") || after.starts_with("=\"$(")) {
                 return false;
@@ -210,9 +269,12 @@ fn set_once(command: &str, name: &str) -> bool {
     sets == 1
 }
 
-/// Whether what follows `before` is an option letter or a file name: `-d`, `/d`.
-fn is_part_of_a_word(before: &str) -> bool {
-    before.ends_with('/') || (before.ends_with('-') && !before.ends_with("--"))
+/// Whether what stands between is an option letter, a file name, a format, or a part of a long
+/// option: `-d`, `/d`, `%d`, `--d-x`.
+fn is_part_of_a_word(before: &str, after: &str) -> bool {
+    before.ends_with(['/', '%'])
+        || (before.ends_with('-') && !before.ends_with("--"))
+        || (before.ends_with(" --") && after.starts_with('-'))
 }
 
 /// Where the command itself begins, after assignments, wrappers with their
@@ -297,6 +359,7 @@ const fn merge(a: Expansion, b: Expansion) -> Expansion {
 }
 
 #[derive(Clone, Debug)]
+#[allow(clippy::struct_excessive_bools)]
 struct Token {
     text: String,
     expansion: Expansion,
@@ -305,6 +368,10 @@ struct Token {
     quoted: bool,
     /// A brace follows without a blank: the word goes on there.
     cut: bool,
+    /// Two lines are joined inside it.
+    joined: bool,
+    /// What stands before the first `=` is not written in plain letters.
+    odd_name: bool,
 }
 
 /// A command, and what is sure about it.
@@ -312,8 +379,8 @@ struct Segment {
     tokens: Vec<Token>,
     /// Outside of every block, function and subshell, and not in the background.
     top: bool,
-    /// It runs whatever the commands before it return, and not in a pipe.
-    starts: bool,
+    piped: bool,
+    after: After,
 }
 
 /// Where the reader stands among blocks and lists.
@@ -331,7 +398,8 @@ struct Place {
 enum After {
     /// `;`, a newline, or nothing.
     End,
-    /// `&&`, `||`, `|`.
+    And,
+    /// `||`, `|`.
     Link,
     Other,
 }
@@ -346,6 +414,36 @@ impl Place {
         // A pattern of a `case` ends with a bracket that nothing opened.
         if !(with == ")" && self.open.last() == Some(&"esac")) {
             self.lost |= self.open.pop() != Some(with);
+        }
+    }
+
+    /// Ends the command `tokens` at the brace `c`, which has `next` behind it. It is a block only as
+    /// a word of its own where a command starts.
+    fn brace(
+        &mut self,
+        c: char,
+        next: Option<char>,
+        tokens: &mut Vec<Token>,
+        to: &mut Vec<Segment>,
+    ) {
+        const BEFORE: [&str; 9] =
+            ["then", "do", "else", "elif", "if", "while", "until", "!", "time"];
+        let alone = next.is_none_or(|c| c.is_whitespace() || ";&|()<>".contains(c));
+        let keyword = |t: &Token| !t.quoted && !t.cut && BEFORE.contains(&t.text.as_str());
+        let is_block = alone && tokens.iter().all(|t| c == '{' && keyword(t));
+        self.end_command(tokens, to);
+        if c == '{' && !alone {
+            // `{a,b}`: what it holds is taken for a block, to be on the safe side.
+            self.open.push("{}");
+        } else if c == '}' && self.open.last() == Some(&"{}") {
+            self.close("{}");
+        } else {
+            self.lost |= !is_block;
+            if c == '{' {
+                self.open.push("}");
+            } else {
+                self.close("}");
+            }
         }
     }
 
@@ -368,26 +466,46 @@ impl Place {
                 _ => break,
             }
         }
-        let starts = self.after == After::End;
-        self.after = After::Other;
-        segments.push(Segment { tokens: std::mem::take(tokens), top: self.is_top(), starts });
+        let after = std::mem::replace(&mut self.after, After::Other);
+        let tokens = std::mem::take(tokens);
+        segments.push(Segment { tokens, top: self.is_top(), piped: false, after });
+    }
+
+    /// Ends the last command. Where a block is still open, nothing is sure.
+    fn end(&mut self, tokens: &mut Vec<Token>, segments: &mut Vec<Segment>) {
+        self.end_command(tokens, segments);
+        let paired = self.is_top();
+        for segment in segments {
+            segment.top &= paired;
+        }
+    }
+
+    /// Takes the operator at `chars[at]`, a `&` or `|`, and returns its length.
+    fn operator(&mut self, chars: &[char], at: usize, segments: &mut [Segment]) -> usize {
+        let next = chars.get(at + 1);
+        match (chars[at], next) {
+            ('&', Some('&')) => self.after = After::And,
+            ('|', Some('|')) => self.after = After::Link,
+            // `2>&1` and `&>file` are no operators.
+            ('&', _) if next == Some(&'>') || (at > 0 && "<>".contains(chars[at - 1])) => {}
+            (c, _) => self.separator(c, segments),
+        }
+        1 + usize::from(next == Some(&chars[at]) || (chars[at] == '|' && next == Some(&'&')))
     }
 
     /// Takes the bracket or operator that follows `segments`.
     fn separator(&mut self, c: char, segments: &mut [Segment]) {
         match c {
             '(' => self.open.push(")"),
-            '{' => self.open.push("}"),
             ')' => self.close(")"),
-            '}' => self.close("}"),
             '|' => {
                 if let Some(last) = segments.last_mut() {
-                    last.starts = false;
+                    last.piped = true;
                 }
                 self.after = After::Link;
             }
             // A line may end after `&&`.
-            '\n' if self.after == After::Link => {}
+            '\n' if matches!(self.after, After::And | After::Link) => {}
             _ => {
                 self.after = if c == '&' { After::Other } else { After::End };
                 if self.is_top() {
@@ -401,11 +519,15 @@ impl Place {
     }
 }
 
+#[allow(clippy::struct_excessive_bools)]
 struct Builder {
     text: String,
     expansion: Expansion,
     glob: bool,
     quoted: bool,
+    joined: bool,
+    odd_name: bool,
+    cut: bool,
     started: bool,
     /// Commands that run while an expansion is read, and texts it holds.
     run: Vec<String>,
@@ -419,14 +541,25 @@ impl Builder {
             expansion: Expansion::None,
             glob: false,
             quoted: false,
+            joined: false,
+            odd_name: false,
+            cut: false,
             started: false,
             run: Vec::new(),
             texts: Vec::new(),
         }
     }
 
+    /// Notes that what comes next is not a plain letter.
+    fn quote(&mut self) {
+        self.started = true;
+        self.quoted = true;
+        self.odd_name |= !self.text.contains('=');
+    }
+
     /// Returns the next index.
     fn push_expansion(&mut self, chars: &[char], at: usize) -> usize {
+        self.odd_name |= !self.text.contains('=');
         let mut texts = Vec::new();
         let (literal, kind, consumed) = read_expansion(chars, at, &mut texts);
         for text in texts {
@@ -440,8 +573,7 @@ impl Builder {
 
     /// Returns the next index. Nothing inside a single-quoted run expands.
     fn read_single_quoted(&mut self, chars: &[char], at: usize) -> usize {
-        self.started = true;
-        self.quoted = true;
+        self.quote();
         let mut i = at + 1;
         while i < chars.len() && chars[i] != '\'' {
             self.text.push(chars[i]);
@@ -452,8 +584,7 @@ impl Builder {
 
     /// Returns the next index. Expansions inside double quotes still count.
     fn read_double_quoted(&mut self, chars: &[char], at: usize) -> usize {
-        self.started = true;
-        self.quoted = true;
+        self.quote();
         let mut i = at + 1;
         while i < chars.len() && chars[i] != '"' {
             if chars[i] == '\\' && i + 1 < chars.len() {
@@ -474,13 +605,17 @@ impl Builder {
     fn flush(&mut self, segment: &mut Vec<Token>) {
         if self.started {
             segment.push(Token {
-                text: std::mem::take(&mut self.text),
+                text: self.text.clone(),
                 expansion: self.expansion,
                 glob: self.glob,
                 quoted: self.quoted,
-                cut: false,
+                cut: self.cut,
+                // Alone it stands between two words.
+                joined: self.joined && self.text != "\n",
+                odd_name: self.odd_name,
             });
-            self.quoted = false;
+            self.text.clear();
+            (self.quoted, self.joined, self.odd_name, self.cut) = (false, false, false, false);
             self.expansion = Expansion::None;
             self.glob = false;
             self.started = false;
@@ -680,12 +815,14 @@ fn lex(command: &str) -> (Vec<Segment>, Vec<String>) {
                 tok.flush(&mut segment);
                 i += 1;
             }
-            '\n' | ';' | '(' | ')' | '{' | '}' => {
-                let cut = tok.started && matches!(c, '{' | '}');
+            '{' | '}' => {
+                tok.cut = tok.started;
                 tok.flush(&mut segment);
-                if let Some(last) = segment.last_mut() {
-                    last.cut = cut;
-                }
+                i += 1;
+                place.brace(c, chars.get(i).copied(), &mut segment, &mut segments);
+            }
+            '\n' | ';' | '(' | ')' => {
+                tok.flush(&mut segment);
                 place.end_command(&mut segment, &mut segments);
                 place.separator(c, &mut segments);
                 if c == '\n' {
@@ -700,7 +837,12 @@ fn lex(command: &str) -> (Vec<Segment>, Vec<String>) {
                     }
                     tok.texts.clear();
                     if runs && !docs.is_empty() {
-                        segments.push(Segment { tokens: Vec::new(), top: false, starts: false });
+                        segments.push(Segment {
+                            tokens: Vec::new(),
+                            top: false,
+                            piped: false,
+                            after: After::Other,
+                        });
                     } else if let Some(texts) = texts {
                         i = texts.end;
                         run.extend(texts.run);
@@ -712,22 +854,13 @@ fn lex(command: &str) -> (Vec<Segment>, Vec<String>) {
             '&' | '|' => {
                 tok.flush(&mut segment);
                 place.end_command(&mut segment, &mut segments);
-                let double = chars.get(i + 1) == Some(&c);
-                // `2>&1` and `&>file` are no operators.
-                let redirects = c == '&'
-                    && (chars.get(i + 1) == Some(&'>') || (i > 0 && "<>".contains(chars[i - 1])));
-                if double {
-                    place.after = After::Link;
-                } else if !redirects {
-                    place.separator(c, &mut segments);
-                }
-                i += 1 + usize::from(double);
+                i += place.operator(&chars, i, &mut segments);
             }
             '\'' => i = tok.read_single_quoted(&chars, i),
             '"' => i = tok.read_double_quoted(&chars, i),
             '\\' => {
-                tok.started = true;
-                tok.quoted = true;
+                tok.quote();
+                tok.joined |= chars.get(i + 1) == Some(&'\n');
                 if i + 1 < len {
                     tok.text.push(chars[i + 1]);
                     i += 2;
@@ -748,7 +881,7 @@ fn lex(command: &str) -> (Vec<Segment>, Vec<String>) {
         }
     }
     tok.flush(&mut segment);
-    place.end_command(&mut segment, &mut segments);
+    place.end(&mut segment, &mut segments);
     if segments[line_start..].iter().any(|s| runs_its_input(&s.tokens)) {
         run.append(&mut tok.texts);
     }
