@@ -15,6 +15,7 @@
 	import TaskPanel from './conversation/TaskPanel.svelte';
 	import SessionEventsPanel from './conversation/SessionEventsPanel.svelte';
 	import TerminalPane from './conversation/TerminalPane.svelte';
+	import SignInLinkCard from './conversation/SignInLinkCard.svelte';
 	import Conversation from './conversation/Conversation.svelte';
 	import ConversationComposer from './conversation/ConversationComposer.svelte';
 	import ConversationSearchBar from './conversation/ConversationSearchBar.svelte';
@@ -105,6 +106,12 @@
 
 	let pluginBeside = $state(false);
 
+	let signInUrl = $state<string | null>(null);
+	$effect(() => {
+		signInUrl = null;
+		return ws.onSignInLink(id, (url) => (signInUrl = url));
+	});
+
 	/** The open prompts show above the composer instead of at the transcript's end. */
 	let needsYouOpen = $state(false);
 	$effect(() => {
@@ -129,6 +136,7 @@
 				{session}
 				params={plugins.open.params}
 				onclose={() => plugins.close()}
+				contained={chrome !== 'drawer'}
 				bind:beside={pluginBeside}
 			/>
 		{/key}
@@ -138,6 +146,7 @@
 		class="drawer"
 		class:plugin-open={plugins.current !== null}
 		class:plugin-beside={plugins.current !== null && pluginBeside}
+		class:plugin-instead={plugins.current !== null && plugins.open !== null && chrome !== 'drawer'}
 		data-journey="conversation"
 		{@attach showsSession(session.id)}
 		onkeydown={guardEscape}
@@ -213,6 +222,9 @@
 			<TaskPanel sessionId={id} progress={stream.todoProgress} />
 			<SessionEventsPanel sessionId={id} />
 
+			{#if signInUrl}
+				<SignInLinkCard url={signInUrl} ondismiss={() => (signInUrl = null)} />
+			{/if}
 			{#if terminalOpen && canTerminal}
 				<TerminalPane sessionId={id} onclose={() => (p.terminalOpen = false)} />
 			{/if}
@@ -337,6 +349,9 @@
 	   would put it over the drawer's resize grip. */
 	.drawer.plugin-beside {
 		isolation: isolate;
+	}
+	.drawer.plugin-instead {
+		display: none;
 	}
 	@media (max-width: 959px) {
 		.drawer.plugin-open {

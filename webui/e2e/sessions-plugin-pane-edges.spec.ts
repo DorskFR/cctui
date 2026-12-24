@@ -123,3 +123,36 @@ test('390 px: the pane takes the whole drawer', async ({ page }) => {
 	expect(pane.left).toBe(0);
 	await expect(paneGrip(page)).toHaveCount(0);
 });
+
+for (const side of ['left', 'right'] as const) {
+	test(`1440 px: in a conversation docked ${side} the pane takes its place`, async ({ page }) => {
+		await page.setViewportSize({ width: 1440, height: 900 });
+		await stubApi(page, SESSIONS, {
+			settings: {
+				plugins: { enabled: { demo: true }, config: {} },
+				conversationDock: { enabled: true, side, width: 560 }
+			}
+		});
+		await page.route('**/api/v1/plugins', (route) => route.fulfill({ json: [PLUGIN] }));
+		await page.route('**/plugins/demo/web/index.js*', (route) =>
+			route.fulfill({ body: BUNDLE, contentType: 'text/javascript' })
+		);
+		await page.goto('/sessions');
+		await page.locator('[data-journey="session"] [data-journey="title"]').first().click();
+		await page.locator('[data-journey="plugin"][data-plugin="demo"]').first().click();
+		const dock = page.locator('[data-journey="conversation-dock"]');
+		await expect(host(page)).toBeVisible();
+		const [pane, place] = [await box(host(page)), await box(dock)];
+		expect(pane.left).toBeGreaterThanOrEqual(place.left - 1);
+		expect(pane.right).toBeLessThanOrEqual(place.right + 1);
+		expect(pane.width).toBeGreaterThan(place.width - 4);
+		await expect(dock.locator('[data-journey="composer"]')).toBeHidden();
+		const covered = await host(page).evaluate((el) => {
+			const b = el.getBoundingClientRect();
+			return [20, b.height / 2, b.height - 20].some(
+				(y) => !el.contains(document.elementFromPoint(b.left + b.width / 2, b.top + y))
+			);
+		});
+		expect(covered, 'nothing paints over the pane').toBe(false);
+	});
+}

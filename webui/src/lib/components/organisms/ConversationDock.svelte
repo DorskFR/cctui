@@ -80,7 +80,7 @@
 		{#key session.id}
 			<svelte:boundary onerror={(e) => console.error('conversation dock crashed', e)}>
 				<ConversationPane
-					chrome="drawer"
+					chrome="dock"
 					{session}
 					{onclose}
 					{highlight}

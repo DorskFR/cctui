@@ -1,7 +1,7 @@
 <script lang="ts">
 	// Mounts an enabled plugin's pane against the left edge of the conversation
 	// drawer: a fixed column on wide screens, the whole drawer below the mobile
-	// breakpoint. The resize grip sits on the pane's free (left) edge; the
+	// breakpoint. A docked or tiled conversation gives the pane its own place. The resize grip sits on the pane's free (left) edge; the
 	// drawer's own grip owns the shared edge on the right.
 	import { browser } from '$app/env';
 	import { setContext } from 'svelte';
@@ -20,7 +20,7 @@
 	} from '#lib/plugins/types.ts';
 	import { m } from '#lib/paraglide/messages.js';
 
-	let { plugin, module, session, params = {}, onclose, beside = $bindable(false)
+	let { plugin, module, session, params = {}, onclose, contained = false, beside = $bindable(false)
 
 	/** Validated bundle; its `sessionPane` is what gets mounted. */
 	/** From the message action that opened the pane; empty from the header. */
@@ -30,6 +30,8 @@
 		session: PluginSession;
 		params?: Record<string, string>;
 		onclose: () => void;
+		/** Fill the conversation's place instead of standing next to it. */
+		contained?: boolean;
 		/** Set once the pane sits next to an overlay drawer; stays false in a
 		 *  docked or tiled conversation. */
 		beside?: boolean;
@@ -76,7 +78,7 @@
 	// Same breakpoint as the drawer's fullWidthBelow: under it the pane takes
 	// the whole drawer, so there is nothing to resize.
 	const narrowQuery = new MediaQuery('(max-width: 959px)');
-	const narrow = $derived(narrowQuery.current);
+	const narrow = $derived(contained || narrowQuery.current);
 </script>
 
 <svelte:window bind:innerWidth={viewportWidth}></svelte:window>
