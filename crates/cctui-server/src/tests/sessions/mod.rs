@@ -43,6 +43,7 @@ mod followup {
 mod followup_op {
     pub use cctui_server_sessions::followup_op::*;
 
+    mod detached_tests;
     mod queued_tests;
     mod tests;
 }
@@ -96,6 +97,14 @@ mod presets {
 }
 
 mod routes {
+    mod context {
+        pub use cctui_server_sessions::routes::context::*;
+
+        use cctui_server_kernel::error::AppError;
+
+        mod tests;
+    }
+
     mod attachments {
         pub use cctui_server_sessions::routes::attachments::*;
 

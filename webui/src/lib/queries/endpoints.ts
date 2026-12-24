@@ -36,6 +36,7 @@ import type { NotificationTestSent } from "@bindings/NotificationTestSent";
 import type { ConversationSearchResponse } from "@bindings/ConversationSearchResponse";
 import type { SpawnRequest } from "@bindings/SpawnRequest";
 import type { ContextItem } from "@bindings/ContextItem";
+import type { SavedContextItem } from "@bindings/SavedContextItem";
 import type { ContextItemSpec } from "@bindings/ContextItemSpec";
 import type { ContextRevision } from "@bindings/ContextRevision";
 import type { MachineGroup } from "@bindings/MachineGroup";
@@ -392,11 +393,13 @@ export const endpoints = {
   rotatePluginProxySecret: (id: string) =>
     api.post<PluginProxySecret>(`/admin/plugins/${encodeURIComponent(id)}/proxy-secret`, {}),
   /** The caller's reusable context items (memory notes, prompt templates). */
-  contextItems: () => api.get<ContextItem[]>("/context"),
+  /** `everyone`: every user's items (admin). */
+  contextItems: (everyone = false) =>
+    api.get<ContextItem[]>(everyone ? "/context?owners=all" : "/context"),
   createContextItem: (body: ContextItemSpec) =>
-    api.post<ContextItem>("/context", body),
+    api.post<SavedContextItem>("/context", body),
   updateContextItem: (id: string, body: UpdateContextItemRequest) =>
-    api.patch<ContextItem>(`/context/${id}`, body),
+    api.patch<SavedContextItem>(`/context/${id}`, body),
   deleteContextItem: (id: string) => api.del<void>(`/context/${id}`),
   /** One match edit over many items; each answers for itself. */
   bulkUpdateContext: (body: BulkContextUpdate) =>
@@ -419,9 +422,9 @@ export const endpoints = {
   deleteMachineGroup: (id: string) =>
     api.del<void>(`/context/groups/${encodeURIComponent(id)}`),
   approveContextPending: (id: string, seen: SettlePendingRequest = {}) =>
-    api.post<ContextItem>(`/context/${id}/pending/approve`, seen),
+    api.post<SavedContextItem>(`/context/${id}/pending/approve`, seen),
   rejectContextPending: (id: string, seen: SettlePendingRequest = {}) =>
-    api.post<ContextItem>(`/context/${id}/pending/reject`, seen),
+    api.post<SavedContextItem>(`/context/${id}/pending/reject`, seen),
   sessionContext: (sessionId: string) =>
     api.get<SessionContextResponse>(
       `/sessions/${encodeURIComponent(sessionId)}/context`,

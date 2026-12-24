@@ -4,6 +4,7 @@
 	import ContextPicker from '#lib/components/molecules/ContextPicker.svelte';
 	import { sameList, shownTitle } from '#lib/components/molecules/context.logic.ts';
 	import { useContextItems, useResolvedContext } from '#lib/queries/index.ts';
+	import { formatSize } from '#lib/components/organisms/context/context.logic.ts';
 	import { m } from '#lib/paraglide/messages.js';
 
 	let {
@@ -38,6 +39,13 @@
 		(all.data ?? []).filter((i) => i.enabled && (i.kind === 'memory' || i.kind === 'prompt'))
 	);
 	const rules = $derived(resolved.data?.rules ?? []);
+	const dropped = $derived(resolved.data?.dropped ?? []);
+	const size = $derived(
+		m.context_rules_size({
+			total: formatSize(resolved.data?.total_bytes ?? 0),
+			max: formatSize(resolved.data?.max_bytes ?? 0)
+		})
+	);
 	const matched = $derived(resolved.data?.memories.map((i) => i.name) ?? []);
 	const locked = $derived(pickable.filter((i) => pinnedIds.includes(i.id)).map((i) => i.name));
 	let showRules = $state(false);
@@ -63,11 +71,17 @@
 					onclick={() => (showRules = !showRules)}
 					data-rules-count={rules.length}
 				>
-					{m.context_rules_apply({ count: rules.length })}
+					{m.context_rules_apply({ count: rules.length })}{#if dropped.length}{' · '}<span class="out" title={size}>{m.context_rules_left_out({ count: dropped.length })}</span>
+					{/if}
 				</Toggle>
 				{#if showRules}
 					{#each rules as r (r.id)}
 						<Badge size="sm" title={r.name} data-rule={r.name}>{shownTitle(r)}</Badge>
+					{/each}
+					{#each dropped as r (r.id)}
+						<Badge size="sm" tone="warn" title={size} data-dropped={r.name}
+							>{shownTitle(r)} · {m.context_rule_left_out()}</Badge
+						>
 					{/each}
 				{/if}
 			</div>
@@ -91,6 +105,9 @@
 		display: flex;
 		flex-direction: column;
 		gap: var(--sp-2);
+	}
+	.out {
+		color: var(--warn);
 	}
 	.rules {
 		display: flex;

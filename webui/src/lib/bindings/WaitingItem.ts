@@ -8,7 +8,8 @@ export type WaitingItem = { kind: WaitingKind,
  */
 ref_id: string, session_id?: string | null, 
 /**
- * The session's name, else its folder.
+ * The session's name, else its folder. On another user's context entry,
+ * that user's name.
  */
 session_label?: string | null, title: string, detail?: string | null, 
 /**

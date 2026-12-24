@@ -396,6 +396,21 @@ impl ServerClient {
         Ok(serde_json::from_value(Self::peer_json(resp, "CctuiAgentArchive").await?)?)
     }
 
+    pub async fn detach_child(
+        &self,
+        machine_key: &str,
+        session_id: &str,
+        req: &cctui_proto::api::DetachChildRequest,
+    ) -> anyhow::Result<()> {
+        let url = format!(
+            "{}/api/v1/daemon/sessions/{}/detach-child",
+            self.base_url.trim_end_matches('/'),
+            session_id,
+        );
+        let resp = self.http.post(&url).bearer_auth(machine_key).json(req).send().await?;
+        Self::peer_json(resp, "CctuiAgentDetach").await.map(|_| ())
+    }
+
     /// `POST /api/v1/daemon/sessions/{child}/child-completion` — hand a child's
     /// finished turn to its parent as a turn of its own. `Err` is transient and
     /// worth a retry; a refusal (`Ok(Some(reason))`) never will succeed.

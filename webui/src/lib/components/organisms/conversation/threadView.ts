@@ -1,4 +1,5 @@
 import type { AgentEvent } from '@bindings/AgentEvent';
+import type { ChildrenHandedOver } from '@bindings/ChildrenHandedOver';
 import type { SessionListItem } from '@bindings/SessionListItem';
 import type { SessionSuperseded } from '#lib/ws/frames.ts';
 import type { ThreadEntry as PageEntry } from '@bindings/ThreadEntry';
@@ -79,7 +80,8 @@ export function markOfSession(s: SessionListItem, generation: number): FollowupM
 		to: s.id,
 		at,
 		reason: REASONS.includes(reason) ? reason : null,
-		instruction: typeof instruction === 'string' && instruction.trim() ? instruction : null
+		instruction: typeof instruction === 'string' && instruction.trim() ? instruction : null,
+		children: (meta.followup_children as ChildrenHandedOver | undefined) ?? null
 	};
 }
 
@@ -90,7 +92,8 @@ export function markOfEvent(ev: SessionSuperseded, generation: number): Followup
 		to: ev.to,
 		at: ev.at,
 		reason: ev.reason,
-		instruction: ev.instruction.trim() ? ev.instruction : null
+		instruction: ev.instruction.trim() ? ev.instruction : null,
+		children: ev.children ?? null
 	};
 }
 
@@ -101,7 +104,8 @@ export function markOfEntry(e: Extract<PageEntry, { entry: 'followup_marker' }>)
 		to: e.to,
 		at: e.at,
 		reason: e.reason ?? null,
-		instruction: e.instruction?.trim() ? e.instruction : null
+		instruction: e.instruction?.trim() ? e.instruction : null,
+		children: e.children ?? null
 	};
 }
 
@@ -113,7 +117,8 @@ export function markerEntry(mark: FollowupMark): PageEntry {
 		to: mark.to ?? '',
 		at: mark.at,
 		reason: mark.reason,
-		instruction: mark.instruction
+		instruction: mark.instruction,
+		...(mark.children ? { children: mark.children } : {})
 	};
 }
 

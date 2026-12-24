@@ -20,7 +20,7 @@ export const windowShort = (w: GaugeWindow) =>
 export const readingText = (r: GaugeReading) => `${windowShort(r.window)} ${r.pct}%`;
 
 /** Call during component init. */
-export function useUsageGauge() {
+export function useUsageGauge(which: 'pinned' | 'all' = 'pinned') {
 	const usage = useAllAccountsUsage(() => true);
 	const accounts = useAccounts();
 
@@ -33,7 +33,7 @@ export function useUsageGauge() {
 	};
 
 	const rows = $derived<GaugeRow[]>(
-		batteryEntries(usage.data).map((entry) => ({ entry, readings: entryReadings(entry, capOf) }))
+		batteryEntries(usage.data, which).map((entry) => ({ entry, readings: entryReadings(entry, capOf) }))
 	);
 	const worst = $derived(worstReading(rows.flatMap((r) => r.readings)));
 

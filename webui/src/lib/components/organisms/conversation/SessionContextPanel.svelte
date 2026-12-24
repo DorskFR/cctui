@@ -79,6 +79,16 @@
 			{/if}
 		</div>
 	{/each}
+	{#if attached?.dropped?.length}
+		<div class="group" data-part="left-out">
+			<Text size="xs" weight="medium" tone="warn">{m.conversation_context_left_out()}</Text>
+			<ul>
+				{#each attached.dropped as r (r.id)}
+					<li>{shownTitle(r)}</li>
+				{/each}
+			</ul>
+		</div>
+	{/if}
 	{#if canAttach}
 		<div class="group">
 			<Text size="xs" weight="medium">{m.conversation_context_attach()}</Text>

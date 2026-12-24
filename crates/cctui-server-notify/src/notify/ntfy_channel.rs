@@ -237,6 +237,7 @@ mod tests {
             tags: Some("rotating_light".into()),
             link: None,
             buttons: Vec::new(),
+            prompt: None,
         }
     }
 

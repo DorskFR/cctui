@@ -12,6 +12,10 @@
 	import type { LabelHandlers } from './headerLabels';
 	import { m } from '#lib/paraglide/messages.js';
 	import { hasFeature } from '#lib/features.svelte.ts';
+	import { canDetach } from '#lib/followup.ts';
+	import { useSessionActions } from '#lib/queries/index.ts';
+	import { toasts } from '#lib/toast.svelte.ts';
+	import { errMessage } from '#lib/api.ts';
 
 	let {
 		session,
@@ -47,8 +51,12 @@
 		onfollowup?: () => void;
 		onforkselect?: () => void;
 		forkSelectActive?: boolean;
-		onsetroom?: (sessionId: string, pick: { id: string } | { name: string }) => void;
-		onclearroom?: (sessionId: string) => void;
+		onsetroom?: (
+			sessionId: string,
+			pick: { id: string } | { name: string },
+			add?: boolean
+		) => void | Promise<void>;
+		onclearroom?: (sessionId: string, roomId?: string) => void | Promise<void>;
 		/** Omitted → no pin entry. */
 		onpin?: () => void;
 		/** Omitted, or without `onAttachLabel` → no labels entry. */
@@ -66,6 +74,16 @@
 	$effect(() => {
 		void loadCctuiverseConfig();
 	});
+
+	const actions = useSessionActions();
+	async function detach() {
+		try {
+			await actions.detach(session.id);
+			toasts.ok(m.session_detached());
+		} catch (e) {
+			toasts.error(errMessage(e));
+		}
+	}
 
 	const forkAction = $derived(onforkselect ?? onfork);
 
@@ -104,7 +122,17 @@
 			...(labels?.onAttachLabel
 				? [{ label: m.sessions_labels_menu(), icon: 'tag' as const, onselect: () => (labelsOpen = true) }]
 				: []),
-			{ label: m.drawer_rename(), icon: 'edit' as const, onselect: onrename }
+			{ label: m.drawer_rename(), icon: 'edit' as const, onselect: onrename },
+			...(hasFeature('child_sessions') && canDetach(session)
+				? [
+						{
+							label: m.session_detach(),
+							icon: 'external' as const,
+							attrs: { title: m.session_detach_title() },
+							onselect: detach
+						}
+					]
+				: [])
 		]),
 		...group(m.drawer_menu_group_continue(), [
 			...(followupItem && settings.preferFollowupOverFork ? [followupItem] : []),
@@ -237,6 +265,9 @@
 		{#snippet body()}
 			<RoomMenu
 				current={session.room_id ?? null}
+				session={session.id}
+				onadd={(id) => onsetroom?.(session.id, { id }, true)}
+				onleave={(id) => onclearroom?.(session.id, id)}
 				onpick={(pick) => {
 					onsetroom?.(session.id, pick);
 					roomOpen = false;

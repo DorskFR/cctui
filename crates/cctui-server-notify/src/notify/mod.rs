@@ -14,6 +14,7 @@ pub mod limit_reset;
 pub mod ntfy_channel;
 pub mod prefs;
 pub mod producers;
+pub mod prompts;
 pub mod quiet;
 pub mod retention;
 pub mod store;

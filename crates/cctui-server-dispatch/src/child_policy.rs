@@ -303,12 +303,12 @@ impl ChildCount for ExecutionChildCount {
         conn: &mut sqlx::PgConnection,
         parent_id: &str,
     ) -> Result<u32, sqlx::Error> {
-        let n: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM sessions s WHERE s.parent_id = $1 \
-             AND COALESCE(s.metadata->>'relation', '') NOT IN ('fork', 'followup') \
-             AND s.status <> 'archived' \
+        let n: i64 = sqlx::query_scalar(concat!(
+            "SELECT count(*) FROM sessions s WHERE s.parent_id = $1 AND ",
+            cctui_server_kernel::takes_child_slot!("s"),
+            " AND s.status <> 'archived' \
              AND (s.end_reason IS NULL OR s.end_reason = 'completed')",
-        )
+        ))
         .bind(parent_id)
         .fetch_one(conn)
         .await?;

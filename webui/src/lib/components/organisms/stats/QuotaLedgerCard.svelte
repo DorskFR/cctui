@@ -112,7 +112,7 @@
 	@media (max-width: 40rem) {
 		.pick,
 		.pick.account {
-			flex: 1 1 0;
+			flex: 1 1 8rem;
 			min-width: 0;
 			margin-left: 0;
 		}

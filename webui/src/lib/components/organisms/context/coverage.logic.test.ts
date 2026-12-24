@@ -11,6 +11,7 @@ import {
 	filterCounts,
 	matchesQuery,
 	membersOf,
+	ownersOf,
 	MINE,
 	reachedMachines,
 	sortItems,
@@ -53,6 +54,7 @@ const item = (match: Partial<ContextMatch> = {}, over: Partial<ContextItem> = {}
 	match: { ...emptyMatch(), ...match },
 	tags: [],
 	enabled: true,
+	must_deliver: false,
 	version: 1,
 	pending: null,
 	created_by_session: null,
@@ -192,6 +194,27 @@ describe('filters, search and sort', () => {
 			'gamma',
 			'zeta'
 		]);
+	});
+});
+
+describe('entries of several users', () => {
+	const w: World = {
+		me: 'alice',
+		machines: [
+			{ id: 'a1', owner: 'alice', name: 'a1', online: true },
+			{ id: 'b1', owner: 'bob', name: 'b1', online: true }
+		],
+		groups: []
+	};
+	const of = (user_id: string) => ({ user_id, match: emptyMatch() });
+	it("another user's default reach is not my machines", () => {
+		expect(coverTarget(of('alice'), MINE, w)).toEqual({ how: 'direct', via: MINE });
+		expect(coverTarget(of('bob'), MINE, w)).toBeNull();
+		expect(coverMachine(of('bob'), 'b1', w)).not.toBeNull();
+	});
+	it('lists me first, then the others by name', () => {
+		const items = [of('zoe'), of('bob'), of('alice'), of('bob')];
+		expect(ownersOf(items, 'alice', (id) => id).map((o) => o.id)).toEqual(['alice', 'bob', 'zoe']);
 	});
 });
 

@@ -11,6 +11,7 @@ pub mod cache_bust;
 pub mod context;
 pub mod context_full;
 pub mod daemon_checkpoints;
+pub mod detach;
 pub mod followup;
 pub mod followup_op;
 pub mod guard_step;

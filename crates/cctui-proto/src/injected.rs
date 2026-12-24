@@ -8,6 +8,8 @@ pub const SESSION_CONTEXT: &str = "cctui-session-context";
 pub const PREVIOUS_CONVERSATION: &str = "cctui-previous-conversation";
 /// A follow-up chain: one previous-conversation block per earlier session.
 pub const PREVIOUS_SESSIONS: &str = "cctui-previous-sessions";
+/// The child sessions a follow-up takes over.
+pub const CHILDREN: &str = "cctui-children";
 pub const PEER_MESSAGE: &str = "cctui-peer-message";
 pub const ROOM: &str = "cctui-room";
 pub const ROOM_JOINED: &str = "cctui-room-joined";
@@ -28,7 +30,7 @@ impl InjectedKind {
     #[must_use]
     pub fn from_tag(tag: &str) -> Option<Self> {
         match tag {
-            SESSION_CONTEXT | LEGACY_SESSION_CONTEXT => Some(Self::SessionContext),
+            SESSION_CONTEXT | LEGACY_SESSION_CONTEXT | CHILDREN => Some(Self::SessionContext),
             PREVIOUS_CONVERSATION | LEGACY_PREVIOUS_CONVERSATION | PREVIOUS_SESSIONS => {
                 Some(Self::PreviousConversation)
             }

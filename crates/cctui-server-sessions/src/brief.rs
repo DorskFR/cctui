@@ -628,6 +628,30 @@ pub async fn load(pool: &PgPool, session_id: &str) -> sqlx::Result<Option<Transc
     Ok(Some(Transcript { name, turns }))
 }
 
+/// Rows looked back over for [`last_reply`].
+const LAST_REPLY_ROWS: i64 = 40;
+
+/// The newest assistant message of a session.
+pub async fn last_reply(
+    pool: &PgPool,
+    session_id: &str,
+    adapter_id: &str,
+) -> sqlx::Result<Option<String>> {
+    let rows: Vec<(String, Value)> = sqlx::query_as(
+        "SELECT event_type, payload FROM stream_events \
+         WHERE session_id = $1 AND event_type = 'message' ORDER BY id DESC LIMIT $2",
+    )
+    .bind(session_id)
+    .bind(LAST_REPLY_ROWS)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().find_map(|(event_type, payload)| {
+        classify(adapter_id, &event_type, payload)
+            .filter(|(role, text)| *role == Role::Assistant && !text.trim().is_empty())
+            .map(|(_, text)| text)
+    }))
+}
+
 type Failure = (StatusCode, Json<ApiError>);
 
 fn failure(status: StatusCode, error: &str) -> Failure {

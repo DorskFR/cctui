@@ -94,8 +94,12 @@
 		onTogglePin?: (s: SessionListItem) => void;
 		/** Omitted → the account glyph is a read-only indicator. */
 		onAccountClick?: () => void;
-		onsetroom?: (sessionId: string, pick: { id: string } | { name: string }) => void;
-		onclearroom?: (sessionId: string) => void;
+		onsetroom?: (
+			sessionId: string,
+			pick: { id: string } | { name: string },
+			add?: boolean
+		) => void | Promise<void>;
+		onclearroom?: (sessionId: string, roomId?: string) => void | Promise<void>;
 	} & LabelHandlers = $props();
 
 	const showLabels = $derived(hasFeature('organising'));

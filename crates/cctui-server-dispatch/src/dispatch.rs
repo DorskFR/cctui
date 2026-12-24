@@ -711,15 +711,10 @@ async fn validate_dispatch(
     if let (Some(_), Some(notify_url)) =
         (ctx.owner_filter(), req.notify_url.as_deref().filter(|u| !u.trim().is_empty()))
     {
-        cctui_server_kernel::outbound::validate_outbound_url(notify_url, &[]).await.map_err(
-            |e| {
-                tracing::warn!(uid = %ctx.user_id, "dispatch rejected: unsafe notify_url ({e})");
-                (
-                    StatusCode::BAD_REQUEST,
-                    Json(ApiError { error: format!("invalid notify_url: {e}") }),
-                )
-            },
-        )?;
+        crate::webhook::validate_notify_url(notify_url).await.map_err(|e| {
+            tracing::warn!(uid = %ctx.user_id, "dispatch rejected: unsafe notify_url ({e})");
+            (StatusCode::BAD_REQUEST, Json(ApiError { error: format!("invalid notify_url: {e}") }))
+        })?;
     }
 
     crate::dispatch_policy::check_identity(

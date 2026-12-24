@@ -39,6 +39,7 @@ const item = (over: Partial<ContextItem> = {}): ContextItem => ({
 	updated_by_session: null,
 	tags: [],
 	enabled: true,
+	must_deliver: false,
 	version: 2,
 	created_at: '2026-09-30T00:00:00Z',
 	updated_at: '2026-09-30T00:00:00Z',
@@ -109,7 +110,8 @@ describe('toSpec', () => {
 			scope_ref: null,
 			match: emptyMatch(),
 			tags: ['rust'],
-			enabled: true
+			enabled: true,
+			must_deliver: false
 		});
 	});
 

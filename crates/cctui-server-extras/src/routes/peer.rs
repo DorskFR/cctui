@@ -272,6 +272,9 @@ pub async fn message_peer<S: ExtrasContext>(
             ),
         ));
     }
+    if !relation.may_send() {
+        return Err(refuse(Refusal::Unrelated));
+    }
     state.refuse_while_pending(state.pool(), &target.id).await?;
     admit_send(&session_id)?;
 

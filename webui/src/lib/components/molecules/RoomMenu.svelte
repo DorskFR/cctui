@@ -13,8 +13,10 @@
 		listRooms,
 		matchByName,
 		pickable,
+		postReaches,
 		remoteMembers,
 		renameRoom,
+		roomsOf,
 		setRoomArchived,
 		type Room
 	} from '#lib/rooms.ts';
@@ -23,13 +25,22 @@
 	// housekeeping (rename / archive / delete) that would otherwise need a page.
 	let {
 		current = null,
+		session = null,
 		busy = false,
 		onpick,
+		onadd,
+		onleave,
 		onclear
 	}: {
 		/** The room the subject is already in, so it reads as selected. */
 		current?: string | null;
+		/** The one session this is about: it may be in several rooms. */
+		session?: string | null;
 		busy?: boolean;
+		/** Join a room and stay in the others. */
+		onadd?: (id: string) => Promise<unknown> | void;
+		/** Leave one of several rooms. */
+		onleave?: (id: string) => Promise<unknown> | void;
 		/** An existing room id, or a name to create-or-reuse. */
 		onpick: (pick: { id: string } | { name: string }) => void;
 		/** Omit to hide the clear row (a multi-selection has nothing to clear). */
@@ -47,6 +58,7 @@
 
 	const ROW = 'justify-content:flex-start;text-align:left;min-width:0;font-size:var(--fs-sm)';
 	const live = $derived(pickable(rooms));
+	const joined = $derived(new Set(session ? roomsOf(rooms, session).map((r) => r.id) : current ? [current] : []));
 	const filtered = $derived(
 		query.trim()
 			? live.filter((r) => r.name.toLowerCase().includes(query.trim().toLowerCase()))
@@ -150,22 +162,43 @@
 				/>
 			{:else}
 				<Button
-					variant={current === room.id ? 'primary' : 'ghost'}
+					variant={joined.has(room.id) ? 'primary' : 'ghost'}
 					size="sm"
 					block
 					style={ROW}
 					disabled={busy || working}
 					onclick={() => onpick({ id: room.id })}
 				>
-					<span class="glyph" aria-hidden="true">{current === room.id ? '✓' : '◎'}</span>
+					<span class="glyph" aria-hidden="true">{joined.has(room.id) ? '✓' : '◎'}</span>
 					<span class="rowname">{room.name}</span>
-					<Badge size="xs">{m.rooms_members_of({ count: room.members.length, max: room.max_members })}</Badge>
+					<Badge size="xs" title={m.rooms_post_reaches({ count: postReaches(room) })}>{m.rooms_members_of({ count: room.members.length, max: room.max_members })}</Badge>
 					{#if remoteMembers(room).length > 0}
 						<Badge size="xs" title={m.cctuiverse_external_title()}>
 							{m.cctuiverse_external_count({ count: remoteMembers(room).length })}
 						</Badge>
 					{/if}
 				</Button>
+				{#if onadd && joined.size > 0 && !joined.has(room.id)}
+					<IconButton
+						icon="plus"
+						label={m.rooms_also_join()}
+						inline
+						size={13}
+						disabled={busy || working}
+						data-room-add={room.id}
+						onclick={() => house(async () => onadd?.(room.id))}
+					/>
+				{:else if onleave && joined.size > 1 && joined.has(room.id)}
+					<IconButton
+						icon="x"
+						label={m.rooms_leave_one()}
+						inline
+						size={13}
+						disabled={busy || working}
+						data-room-leave={room.id}
+						onclick={() => house(async () => onleave?.(room.id))}
+					/>
+				{/if}
 				{#if cctuiverseConfig.enabled}
 					<IconButton
 						icon="link"
@@ -217,7 +250,7 @@
 		<EmptyState title={m.rooms_none()} />
 	{/if}
 
-	{#if onclear && current}
+	{#if onclear && (current || joined.size > 0)}
 		<Button
 			variant="ghost"
 			size="sm"
@@ -243,7 +276,7 @@
 {/if}
 
 {#if archiving}
-	{@const count = archivableMembers(archiving).length}
+	{@const count = archivableMembers(archiving, rooms).length}
 	<ConfirmModal
 		open
 		tone="danger"

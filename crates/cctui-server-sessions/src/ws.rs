@@ -377,7 +377,7 @@ pub struct Replays {
     pub requests: mpsc::Receiver<String>,
 }
 
-fn raised(p: crate::routes::permissions::PendingPermission) -> ServerEvent {
+pub(crate) fn raised(p: crate::routes::permissions::PendingPermission) -> ServerEvent {
     ServerEvent::PermissionRequest {
         session_id: p.session_id,
         request_id: p.request_id,
@@ -677,33 +677,7 @@ pub async fn on_permission_response<S: SessionsContext>(
         tracing::warn!(%request_id, user_id = %ctx.user_id, "tui_ws: permission-response for another session's request");
         return;
     };
-    // Push the decision down to the adapter so blocking agents
-    // (e.g. the codex app-server, which holds the turn open until
-    // it gets a reply) are unblocked.
-    let dispatch = crate::bus::dispatch(
-        state,
-        &resolved_session_id,
-        cctui_proto::adapter::AdapterCommand::PermissionResponse {
-            local_id: resolved_session_id.clone(),
-            request_id: request_id.clone(),
-            allow,
-            option_id,
-        },
-    )
-    .await;
-    if let Err(err) = dispatch {
-        use crate::bus::BusError;
-        tracing::warn!(%resolved_session_id, %err, "permission answer not delivered");
-        if !matches!(err, BusError::NotFound | BusError::NoAdapter) {
-            if let Some(request) = parked {
-                state.permission_store().write().await.restore(request.clone());
-                state.bus().publish_server(raised(request));
-            }
-            return;
-        }
-    }
-    let session_id = resolved_session_id;
-    crate::open_prompts::settle(state, ServerEvent::PermissionResolved { session_id, request_id })
+    crate::open_prompts::deliver(state, resolved_session_id, request_id, allow, option_id, parked)
         .await;
 }
 

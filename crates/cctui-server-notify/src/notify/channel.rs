@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use uuid::Uuid;
 
+use super::prompts::PromptPush;
 use cctui_server_kernel::config::Config;
 
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -35,6 +36,8 @@ pub struct Rendered {
     pub tags: Option<String>,
     pub link: Option<String>,
     pub buttons: Vec<Button>,
+    /// Set for a prompt an agent is blocked on.
+    pub prompt: Option<PromptPush>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

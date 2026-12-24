@@ -1,27 +1,12 @@
 <script lang="ts">
 	import { Popover, Progress, Text } from '@dorsk/tsumikit';
-	import { useQueryClient } from '@tanstack/svelte-query';
-	import { ws } from '#lib/ws.svelte.ts';
-	import { usageKeys, useAllAccountsUsage } from '#lib/queries/index.ts';
+	import { useAllAccountsUsage } from '#lib/queries/index.ts';
 	import { now as clockNow } from '#lib/clock.svelte.ts';
 	import { settings } from '#lib/settings.svelte.ts';
 	import { worstResetUrgency } from './limit-reset.ts';
-	import type { AccountUsageEntry } from '#lib/queries/index.ts';
 	import { m } from '#lib/paraglide/messages.js';
-	import { patchUsageEntries } from './usage-battery.logic.ts';
 	import { readingText, useUsageGauge, windowShort } from './usageGauge.svelte.ts';
 	import UsageDetail from './UsageDetail.svelte';
-
-	// Patched in place: invalidating would refetch and undo what the push saved.
-	const qc = useQueryClient();
-	$effect(() =>
-		ws.onAccountUsage((ev) => {
-			qc.setQueryData<AccountUsageEntry[]>(usageKeys.all(), (old) =>
-				patchUsageEntries(old, ev.account_id, ev.usage)
-			);
-			qc.setQueryData(usageKeys.one(ev.account_id), ev.usage);
-		})
-	);
 
 	const gauge = useUsageGauge();
 	const usage = useAllAccountsUsage(() => true);

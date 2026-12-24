@@ -1263,7 +1263,9 @@ never receives a declared outcome, which stays with the worker's own
 `REPLY_URL` callback, and a 4xx from it (other than 408 and 429) ends the
 delivery, since the worker may already have consumed it. Like `notify_url`, it
 must pass the outbound URL guard (`https`, public address); a `reply_url` that
-fails the guard leaves the dispatch with the worker's trap only. In the UI, only a session whose newest outcome is `result`
+fails the guard leaves the dispatch with the worker's trap only. An operator
+opens single internal targets with `CCTUI_WEBHOOK_ALLOWED_HOSTS`, a
+comma-separated list of exact `host:port` entries, empty by default. In the UI, only a session whose newest outcome is `result`
 sits in Completed, and the headline shows on its row and in its drawer.
 
 ## Session timer (`CctuiTimer`)
@@ -2464,6 +2466,28 @@ and belong to the same user; anything else — itself, its parent, a sibling,
 another user's session — is a `404`. A session the user pinned is always
 refused: no agent overrides a pin. A child that is still running is killed, and
 its own descendants are archived with it, exactly like a human archive.
+
+### `CctuiAgentDetach` — let go of a child
+
+```
+CctuiAgentDetach(
+  session_id: string   # a direct child of the calling session
+) -> a note that it runs on its own
+```
+
+The child becomes a session of the user's own: a top-level row that stays when
+the caller is archived. Its turn goes on, a `CctuiAgent` call waiting for it
+returns at once, and no result is delivered later. `CctuiAgent` with
+`detached: true` starts a session that way from the beginning. The user has the
+same entry in the session's menu (`POST /sessions/{id}/detach`) and as `:detach`
+in the TUI.
+
+Detaching changes where a session shows and who waits for it, not what it may
+do: mode, budget, depth and account stay bounded by the caller, and it takes one
+of the caller's child slots until the user archives it. `CctuiSend` and
+`CctuiHistory` work in both directions without a room. Refused for an archived
+session, one that is no direct child, a subagent inside the harness process, and
+anything on a dispatched or ephemeral machine.
 
 ### `CctuiUsage` — the limits that apply to _this_ session
 

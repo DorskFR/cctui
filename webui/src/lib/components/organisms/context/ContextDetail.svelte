@@ -22,6 +22,7 @@
 
 	let {
 		item,
+		ownerName = null,
 		world,
 		isAdmin,
 		groups,
@@ -41,6 +42,8 @@
 		ondeleted
 	}: {
 		item: ContextItem | null;
+		/** The other user the entry belongs to. */
+		ownerName?: string | null;
 		world: World;
 		isAdmin: boolean;
 		groups: TargetColumn[];
@@ -139,6 +142,7 @@
 			<span class="back"><Button size="sm" onclick={onclose}>{m.context_page_back()}</Button></span>
 			{#if item}
 				<h2 class="slug" title={item.name} data-detail-slug>{item.name}</h2>
+				{#if ownerName}<span data-owner><Pill title={m.context_page_owner_of({ name: ownerName })}>{ownerName}</Pill></span>{/if}
 			{:else}
 				<Input size="sm" mono grow aria-label={m.context_page_slug()} placeholder={m.context_page_slug()} bind:value={draft.name} />
 			{/if}
@@ -149,6 +153,18 @@
 				<Pill>{m.context_page_prompt_template()}</Pill>
 			{:else}
 				<Switch size="sm" labelVisible label={m.context_page_col_enforced()} bind:checked={() => draft.kind === 'rule', enforce} />
+				{#if draft.kind === 'rule'}
+					<IconButton
+						icon="pin"
+						box="sm"
+						variant="ghost"
+						filled={!!draft.must_deliver}
+						pressed={!!draft.must_deliver}
+						label={m.context_page_must_toggle()}
+						data-must-toggle
+						onclick={() => (draft.must_deliver = !draft.must_deliver)}
+					/>
+				{/if}
 			{/if}
 			<Switch size="sm" labelVisible label={m.context_page_enabled()} bind:checked={draft.enabled} />
 			<span class="sp"></span>
@@ -169,7 +185,7 @@
 	<DetailTabs {tabs} label={m.context_page_tabs()} bind:value={() => tab, (v) => (tab = v as DetailTab)} />
 	<div class="db" class:fill={tab !== 'applies'}>
 		{#if tab === 'content'}
-			<ContentTab bind:body={draft.body} kind={draft.kind} {item} />
+			<ContentTab bind:body={draft.body} kind={draft.kind} {item} {ownerName} />
 		{:else if tab === 'applies'}
 			<AppliesToTab
 				bind:match={draft.match}
@@ -182,6 +198,7 @@
 				{harnesses}
 				{showMachines}
 				{showLabels}
+				{name}
 			/>
 		{:else if item}
 			<RevisionsTab

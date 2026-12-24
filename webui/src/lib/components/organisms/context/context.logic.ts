@@ -44,7 +44,8 @@ export function toSpec(item: Pick<ContextItem, keyof ContextItemSpec>): ContextI
 		scope_ref: item.scope_ref ?? null,
 		match: cleanMatch(item.match),
 		tags: item.tags ?? [],
-		enabled: item.enabled
+		enabled: item.enabled,
+		must_deliver: item.must_deliver ?? false
 	};
 }
 
@@ -272,6 +273,7 @@ export function sameSpec(a: ContextItemSpec, b: ContextItemSpec): boolean {
 		const m = cleanMatch(s.match);
 		return JSON.stringify({
 			...s,
+			must_deliver: !!s.must_deliver,
 			scope_ref: s.scope_ref ?? null,
 			match: {
 				...m,

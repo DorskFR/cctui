@@ -141,6 +141,20 @@ pub fn mark_delivered(child: &str) {
     });
 }
 
+/// `child` now answers to `parent`.
+pub fn reparent(child: &str, parent: &str) {
+    edit(|entries| {
+        if let Some(entry) = entries.get_mut(child) {
+            parent.clone_into(&mut entry.parent);
+        }
+    });
+}
+
+/// Nobody waits for `child` any more.
+pub fn forget(child: &str) {
+    edit(|entries| entries.remove(child));
+}
+
 #[must_use]
 pub fn get(child: &str) -> Option<Entry> {
     ledger().entries.get(child).cloned()

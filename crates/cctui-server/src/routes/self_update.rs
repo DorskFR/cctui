@@ -176,6 +176,7 @@ pub async fn launch(
         spawn_capability: None,
         relation: None,
         parent_session_id: None,
+        archive_source: false,
     };
     match spawn::dispatch_spawn(&state, &ctx, req, Vec::new(), Vec::new()).await {
         Ok((status, Json(res))) => {

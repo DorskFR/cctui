@@ -375,6 +375,15 @@ async fn run(server: &Client, ws: &WsClient, drafts: &DraftSaver, effect: Effect
                 }
             }
         }
+        Effect::DetachSession { session_id } => match server.detach_session(&session_id).await {
+            Ok(()) => {
+                vec![Action::Toast(Level::Info, "detached".to_owned()), Action::RefreshSessions]
+            }
+            Err(e) => {
+                tracing::warn!(%e, "detach failed");
+                vec![Action::Toast(Level::Error, format!("detach failed: {e}"))]
+            }
+        },
         Effect::KillSession { session_id } => match server.kill_session(&session_id).await {
             Ok(()) => {
                 vec![Action::Toast(Level::Info, "killed".to_owned()), Action::RefreshSessions]

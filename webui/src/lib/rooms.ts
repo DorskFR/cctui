@@ -38,27 +38,42 @@ export const setRoomArchived = (id: string, archived: boolean) =>
 
 export const deleteRoom = (id: string) => api.del<void>(`/rooms/${id}`);
 
-/** Put a session in an existing room. */
-export const setSessionRoom = (sessionId: string, roomId: string) =>
-	api.put<{ room_id: string; name: string }>(`/sessions/${sessionId}/room`, { room_id: roomId });
+/** Put a session in an existing room; with `add` it stays in its others too. */
+export const setSessionRoom = (sessionId: string, roomId: string, add = false) =>
+	api.put<{ room_id: string; name: string }>(`/sessions/${sessionId}/room`, { room_id: roomId, add });
 
 /** Put a session in a room named `name`, creating it if it does not exist. */
 export const setSessionRoomByName = (sessionId: string, name: string) =>
 	api.put<{ room_id: string; name: string }>(`/sessions/${sessionId}/room`, { name });
 
-export const clearSessionRoom = (sessionId: string) =>
-	api.del<void>(`/sessions/${sessionId}/room`);
+/** Out of `roomId`, or of every room without one. */
+export const clearSessionRoom = (sessionId: string, roomId?: string) =>
+	api.del<void>(`/sessions/${sessionId}/room${roomId ? `?room_id=${encodeURIComponent(roomId)}` : ''}`);
 
 // --- pure helpers ---
 
+const has = (room: Room, session: string) => room.members.some((mem) => mem.session_id === session);
+
+/** The live rooms a session is in. */
+export const roomsOf = (all: Room[], session: string): Room[] =>
+	all.filter((r) => !r.archived && has(r, session));
+
+/** Sessions a post to the room would start a turn in. */
+export const postReaches = (room: Room): number => room.members.filter((mem) => mem.state === 'live').length;
+
 /**
  * Sessions archiving this room would archive: everything in it that is not
- * already archived. An `ended` session still has a row to flag and a token to
+ * already archived nor also in another live room. An `ended` session still has a row to flag and a token to
  * revoke, so it counts; a pinned one is skipped server-side, which the reported
  * `skipped_pinned` surfaces after the fact rather than guessing here.
  */
-export const archivableMembers = (room: Room): RoomMember[] =>
-	room.members.filter((mem) => mem.state !== 'archived' && !mem.remote);
+export const archivableMembers = (room: Room, all: Room[] = []): RoomMember[] =>
+	room.members.filter(
+		(mem) =>
+			mem.state !== 'archived' &&
+			!mem.remote &&
+			!roomsOf(all, mem.session_id).some((r) => r.id !== room.id)
+	);
 
 export const remoteMembers = (room: Room): RoomMember[] => room.members.filter((mem) => mem.remote);
 

@@ -362,6 +362,21 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "open_prompts",
         sql: include_str!("../schema/0056_open_prompts.sql"),
     },
+    Migration {
+        version: 57,
+        name: "followup_handover",
+        sql: include_str!("../schema/0057_followup_handover.sql"),
+    },
+    Migration {
+        version: 58,
+        name: "context_must_deliver",
+        sql: include_str!("../schema/0058_context_must_deliver.sql"),
+    },
+    Migration {
+        version: 59,
+        name: "session_rooms",
+        sql: include_str!("../schema/0059_session_rooms.sql"),
+    },
 ];
 
 /// Expand a core installation, or adopt the already migrated full schema.
@@ -591,7 +606,10 @@ mod tests {
                     (53, "bootstrap".to_owned()),
                     (54, "bootstrap".to_owned()),
                     (55, "bootstrap".to_owned()),
-                    (56, "bootstrap".to_owned())
+                    (56, "bootstrap".to_owned()),
+                    (57, "bootstrap".to_owned()),
+                    (58, "bootstrap".to_owned()),
+                    (59, "bootstrap".to_owned())
                 ]
             );
 
@@ -705,7 +723,7 @@ mod tests {
             drop(conn);
             let versions: Vec<i64> =
                 installations(&pool, "workspace").await.into_iter().map(|(v, _)| v).collect();
-            assert_eq!(versions.last(), Some(&56));
+            assert_eq!(versions.last(), Some(&59));
             assert!(installations(&pool, super::SEARCH_PACKAGE).await.is_empty());
             assert_eq!(search_text_objects(&pool).await, (false, false, 0, false));
             assert_eq!(insert_and_read_plain_event(&pool).await, "t");
@@ -1305,7 +1323,10 @@ mod tests {
                     (53, "bootstrap".to_owned()),
                     (54, "bootstrap".to_owned()),
                     (55, "bootstrap".to_owned()),
-                    (56, "bootstrap".to_owned())
+                    (56, "bootstrap".to_owned()),
+                    (57, "bootstrap".to_owned()),
+                    (58, "bootstrap".to_owned()),
+                    (59, "bootstrap".to_owned())
                 ]
             );
             let rows: i64 =

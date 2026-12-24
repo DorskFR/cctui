@@ -1,3 +1,4 @@
+import type { ChildrenHandedOver } from '@bindings/ChildrenHandedOver';
 import type { ResultImage } from '#lib/resultImages.ts';
 import type { TokenUsage as TokenUsageT } from '@bindings/TokenUsage';
 import type { FollowupReason } from '@bindings/FollowupReason';
@@ -169,6 +170,8 @@ export interface FollowupMark {
 	at: string;
 	reason: FollowupReason | null;
 	instruction: string | null;
+	/** The child sessions taken over, and those archived with the source. */
+	children?: ChildrenHandedOver | null;
 	pending?: boolean;
 }
 

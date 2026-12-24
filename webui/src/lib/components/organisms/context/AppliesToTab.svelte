@@ -4,7 +4,7 @@
 	import type { ContextMatch } from '@bindings/ContextMatch';
 	import { m } from '#lib/paraglide/messages.js';
 	import { foreignMachines, parsePaths, reachOf, toggleIn } from './context.logic';
-	import { reachedMachines, targetsOf, type RailOwner, type World } from './coverage.logic';
+	import { MINE, reachedMachines, targetsOf, type RailOwner, type World } from './coverage.logic';
 	import { setReach, toggleTarget, type TargetColumn } from './targets.logic';
 	import Chip from './Chip.svelte';
 	import Segments from './Segments.svelte';
@@ -19,7 +19,8 @@
 		labels,
 		harnesses,
 		showMachines,
-		showLabels
+		showLabels,
+		name = (id) => id
 	}: {
 		match: ContextMatch;
 		/** The entry's owner, whose machines the default reach covers. */
@@ -32,12 +33,13 @@
 		harnesses: { id: string; label: string }[];
 		showMachines: boolean;
 		showLabels: boolean;
+		name?: (id: string) => string;
 	} = $props();
 
 	const wide = $derived(reachOf(match) === 'all_users');
 	const picked = $derived(targetsOf(match));
-	const visibleOwners = $derived(owners.filter((o) => o.owner === world.me || wide));
-	const foreign = $derived(wide ? [] : foreignMachines(match, world.machines, world.me));
+	const visibleOwners = $derived(owners.filter((o) => o.owner === owner || wide));
+	const foreign = $derived(wide ? [] : foreignMachines(match, world.machines, owner));
 	const reached = $derived(reachedMachines({ user_id: owner, match }, world));
 	let pathsText = $state(untrack(() => match.paths.join('\n')));
 	const commaList = (text: string) =>
@@ -45,8 +47,11 @@
 			.split(',')
 			.map((v) => v.trim())
 			.filter(Boolean);
+	const others = $derived(owner !== world.me);
+	/** A group is its maker's own, so another user's entry cannot name mine. */
+	const usable = $derived(others ? groups.filter((g) => g.kind === 'builtin' || picked.includes(g.id)) : groups);
 	const reachOptions = $derived([
-		{ value: 'owner', label: m.context_page_reach_mine() },
+		{ value: 'owner', label: others ? name(MINE) : m.context_page_reach_mine() },
 		{ value: 'all_users', label: m.context_page_reach_all() }
 	]);
 </script>
@@ -68,8 +73,8 @@
 		{/if}
 		<div class="sec">{m.context_page_groups()}</div>
 		<div class="chips">
-			{#each groups as g (g.id)}
-				{@render chip(g.id, g.name, picked.includes(g.id), () => (match = toggleTarget(match, g.id, g.kind)))}
+			{#each usable as g (g.id)}
+				{@render chip(g.id, others ? name(g.id) : g.name, picked.includes(g.id), () => (match = toggleTarget(match, g.id, g.kind)))}
 			{/each}
 		</div>
 		{#each visibleOwners as o (o.owner)}

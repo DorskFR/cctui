@@ -27,8 +27,8 @@ use cctui_proto::api::outcome::{
     DeclareOutcomeRequest, DeclareOutcomeResult, OutcomeSource, OutcomeStatus,
 };
 use cctui_proto::api::{
-    ArchiveChildRequest, ArchiveChildResponse, MessageChildRequest, PeerMessageRequest,
-    RoomToolRequest, SpawnChildRequest,
+    ArchiveChildRequest, ArchiveChildResponse, DetachChildRequest, MessageChildRequest,
+    PeerMessageRequest, RoomToolRequest, SpawnChildRequest,
 };
 use cctui_proto::features::{Feature, FeatureSet};
 use serde_json::{Value, json};
@@ -90,6 +90,8 @@ enum CallKind {
     },
     /// `CctuiAgentArchive`: archive a descendant and free its slot.
     ArchiveChild(ArchiveChildRequest),
+    /// `CctuiAgentDetach`: a direct child becomes the user's own session.
+    DetachChild(DetachChildRequest),
     /// `CctuiPeers`: the sessions this one may address.
     Peers,
     /// `CctuiSend`: one message into a peer's turn queue. Unlike
@@ -137,7 +139,8 @@ const fn call_feature(kind: &CallKind) -> Option<Feature> {
         CallKind::Spawn(_)
         | CallKind::Message(_)
         | CallKind::Attach { .. }
-        | CallKind::ArchiveChild(_) => Some(Feature::ChildSessions),
+        | CallKind::ArchiveChild(_)
+        | CallKind::DetachChild(_) => Some(Feature::ChildSessions),
         CallKind::Peers
         | CallKind::SendPeer(_)
         | CallKind::Room(_)
@@ -202,6 +205,10 @@ fn parse_call(line: &str) -> Result<Call, String> {
         Some("archive_child") => match string_arg(&args, "session_id") {
             Some(session_id) => CallKind::ArchiveChild(ArchiveChildRequest { session_id }),
             None => return Err("session_id is required: the child to archive".to_owned()),
+        },
+        Some("detach_child") => match string_arg(&args, "session_id") {
+            Some(session_id) => CallKind::DetachChild(DetachChildRequest { session_id }),
+            None => return Err("session_id is required: the child to detach".to_owned()),
         },
         Some("peers") => CallKind::Peers,
         Some("speak") => parse_speak(&args)?,
@@ -361,6 +368,12 @@ fn parse_timer(args: &Value) -> Result<CallKind, String> {
 fn parse_spawn_agent(args: &Value) -> Result<CallKind, String> {
     let prompt = args.get("prompt").and_then(Value::as_str).unwrap_or("").to_owned();
     let child = string_arg(args, "session_id");
+    let detached = args.get("detached").and_then(Value::as_bool).unwrap_or(false);
+    if detached && child.is_some() {
+        return Err("detached applies to a new session only. To let go of a child you already \
+                    have, use CctuiAgentDetach."
+            .to_owned());
+    }
     if prompt.trim().is_empty() {
         return child
             .map(|session_id| CallKind::Attach { session_id })
@@ -394,6 +407,7 @@ fn parse_spawn_agent(args: &Value) -> Result<CallKind, String> {
             .and_then(|m| serde_json::from_value(Value::String(m)).ok()),
         name: string_arg(args, "name"),
         hook_rules,
+        detached,
     }))
 }
 
@@ -550,11 +564,15 @@ fn reply_frame(outcome: &crate::childwatch::ChildOutcome) -> Value {
 fn dispatch_note(kind: &CallKind, timeout: Duration) -> String {
     match kind {
         CallKind::Spawn(req) => format!(
-            "\n\n[spawned on model {}{} · adapter {} · follow window {}s]",
+            "\n\n[spawned on model {}{} · adapter {} · {}]",
             req.model.as_deref().unwrap_or("<unset>"),
             effort_note(req),
             req.adapter,
-            timeout.as_secs(),
+            if req.detached {
+                "asked for a detached session".to_owned()
+            } else {
+                format!("follow window {}s", timeout.as_secs())
+            },
         ),
         CallKind::Message(req) => format!(
             "\n\n[follow-up to child {} · runs on the child's original model, `model` is ignored here · follow window {}s]",
@@ -566,6 +584,7 @@ fn dispatch_note(kind: &CallKind, timeout: Duration) -> String {
         }
         CallKind::Usage { .. }
         | CallKind::ArchiveChild(_)
+        | CallKind::DetachChild(_)
         | CallKind::Peers
         | CallKind::SendPeer(_)
         | CallKind::Room(_)
@@ -698,7 +717,11 @@ fn render_room_body(action: &str, me: &str, v: &Value) -> String {
         "members" => {
             let members =
                 v.get("members").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
-            let mut lines = vec![format!("{room} — {} member(s), plus the human:", members.len())];
+            let reach = v.get("recipients").and_then(Value::as_u64).map_or_else(String::new, |n| {
+                format!(" A post from you starts a turn in {n} of them.")
+            });
+            let mut lines =
+                vec![format!("{room} — {} member(s), plus the human.{reach}", members.len())];
             for mem in members {
                 if let Some(label) = mem.as_str() {
                     lines.push(format!("- {label}"));
@@ -1119,15 +1142,21 @@ fn render_context_result(action: &str, r: &ContextToolResponse) -> String {
                 r.item.as_ref().map_or_else(|| "(unknown item)".to_owned(), render_context_entry);
             format!("{head}\n\n{}", r.body.as_deref().unwrap_or("").trim_end())
         }
-        "save" => match &r.item {
-            Some(e) if r.pending => format!(
-                "proposed {} `{}` — pending the user's approval; it does not apply until they \
-                 approve it",
-                e.kind, e.name
-            ),
-            Some(e) => format!("saved {} `{}` (v{})", e.kind, e.name, e.version),
-            None => "saved".to_owned(),
-        },
+        "save" => {
+            let mut done = match &r.item {
+                Some(e) if r.pending => format!(
+                    "proposed {} `{}` — pending the user's approval; it does not apply until \
+                     they approve it",
+                    e.kind, e.name
+                ),
+                Some(e) => format!("saved {} `{}` (v{})", e.kind, e.name, e.version),
+                None => "saved".to_owned(),
+            };
+            if let Some(warning) = &r.warning {
+                let _ = write!(done, "\nwarning: {warning}");
+            }
+            done
+        }
         _ => {
             let mut out = if r.attached.is_empty() {
                 "nothing attached".to_owned()
@@ -1266,6 +1295,13 @@ async fn run_unfollowed_call(
             Ok(resp) => json!({ "ok": true, "result": render_archived(&resp) }),
             Err(err) => json!({ "ok": false, "error": err.to_string() }),
         },
+        CallKind::DetachChild(req) => match server.detach_child(machine_key, me, req).await {
+            Ok(()) => {
+                set_owner(&req.session_id, None);
+                detached_frame(&req.session_id)
+            }
+            Err(err) => json!({ "ok": false, "error": err.to_string() }),
+        },
         CallKind::Peers => match server.peers(machine_key, me).await {
             Ok(v) => json!({ "ok": true, "result": render_peers(&v) }),
             Err(err) => json!({ "ok": false, "error": err.to_string() }),
@@ -1339,8 +1375,10 @@ struct FollowCtx {
 /// A child followed independently of any relay connection. Its result goes to
 /// the slot's waiter when a call is waiting, else to the parent as a turn.
 struct Follower {
-    parent: String,
+    /// Changes when a follow-up takes the child over from its parent.
+    parent: Mutex<String>,
     slot: Mutex<Slot>,
+    detached: CancellationToken,
 }
 
 /// `released` is set as the follow hands its result off; a reattach that
@@ -1367,13 +1405,17 @@ fn start_follow(
 ) -> oneshot::Receiver<Value> {
     let (tx, rx) = oneshot::channel();
     let follower = Arc::new(Follower {
-        parent: ctx.parent.clone(),
+        parent: Mutex::new(ctx.parent.clone()),
         slot: Mutex::new(Slot { waiter: Some(tx), released: false }),
+        detached: CancellationToken::new(),
     });
     followers().lock().unwrap().insert(child.clone(), follower.clone());
     crate::followledger::begin(&child, &ctx.parent);
     tokio::spawn(async move {
-        let frame = follow_to_frame(&ctx, handle, &child, &mut progress).await;
+        let frame = tokio::select! {
+            () = follower.detached.cancelled() => return,
+            frame = follow_to_frame(&ctx, handle, &child, &mut progress) => frame,
+        };
         drop(progress);
         if let Some(frame) = &frame {
             crate::followledger::finish(&child, &ctx.parent, frame, false);
@@ -1386,6 +1428,52 @@ fn start_follow(
         }
     });
     rx
+}
+
+/// The server moved `child` under `parent`, or detached it: nobody waits for a
+/// detached session, so its follow ends and a waiting call is answered.
+pub fn set_owner(child: &str, parent: Option<&str>) {
+    let follower = followers().lock().unwrap().get(child).cloned();
+    if let Some(parent) = parent {
+        crate::followledger::reparent(child, parent);
+        if let Some(follower) = follower {
+            parent.clone_into(&mut follower.parent.lock().unwrap());
+        }
+        tracing::info!(%child, %parent, "CctuiAgent child has a new parent");
+        return;
+    }
+    if let Some(follower) = follower {
+        let waiter = release(child, &follower);
+        follower.detached.cancel();
+        if let Some(waiter) = waiter {
+            let _ = waiter.send(detached_frame(child));
+        }
+    }
+    crate::followledger::forget(child);
+    tracing::info!(%child, "CctuiAgent child detached");
+}
+
+const NOT_DETACHED: &str = "this cctui server cannot start detached sessions; the session runs \
+    as an ordinary child instead";
+
+fn started_detached_frame(child: &str) -> Value {
+    json!({
+        "ok": true,
+        "result": format!(
+            "started session {child}. It is the user's own session: its answer is not delivered \
+             here. Use CctuiSend to talk to it and CctuiHistory to read it."
+        ),
+    })
+}
+
+fn detached_frame(child: &str) -> Value {
+    json!({
+        "ok": true,
+        "result": format!(
+            "child session {child} was detached: it keeps running on its own, and its final \
+             message is not delivered here. Use CctuiSend to talk to it and CctuiHistory to read it."
+        ),
+    })
 }
 
 /// Drop `follower` from the live set (unless a newer follow replaced it) and
@@ -1439,7 +1527,9 @@ async fn nudge_once(
     let req =
         MessageChildRequest { session_id: target.to_owned(), prompt: NUDGE_PROMPT.to_owned() };
     let handle = crate::childwatch::global().register_follow_up(target, NUDGE_PROMPT);
-    if let Err(err) = ctx.server.message_child(&ctx.machine_key, &ctx.parent, &req).await {
+    let parent =
+        crate::followledger::get(target).map_or_else(|| ctx.parent.clone(), |entry| entry.parent);
+    if let Err(err) = ctx.server.message_child(&ctx.machine_key, &parent, &req).await {
         tracing::warn!(parent = %ctx.parent, child = %target, %err, "CctuiAgent nudge failed");
         return reply_frame(&original);
     }
@@ -1559,9 +1649,16 @@ async fn start_or_join(
     match kind {
         CallKind::Spawn(req) => {
             let child = match ctx.server.spawn_child(&ctx.machine_key, &ctx.parent, req).await {
+                Ok(child) if child.detached => {
+                    return Joined::Ready(started_detached_frame(&child.session_id));
+                }
                 Ok(child) => child.session_id,
                 Err(err) => return Joined::Ready(json!({ "ok": false, "error": err.to_string() })),
             };
+            if req.detached && ctx.proto >= 2 {
+                let line = json!({ "progress": NOT_DETACHED, "child": child });
+                let _ = write_line(out, &line).await;
+            }
             let handle = watch.register(&child);
             tracing::info!(
                 parent = %ctx.parent,
@@ -1596,6 +1693,7 @@ async fn start_or_join(
         CallKind::Attach { session_id } => attach(&ctx.parent, session_id),
         CallKind::Usage { .. }
         | CallKind::ArchiveChild(_)
+        | CallKind::DetachChild(_)
         | CallKind::Peers
         | CallKind::SendPeer(_)
         | CallKind::Room(_)
@@ -1655,7 +1753,7 @@ fn attach(parent: &str, child: &str) -> Joined {
 /// session's call started the follow.
 fn join_live(parent: &str, child: &str) -> Option<Result<oneshot::Receiver<Value>, ()>> {
     let follower = followers().lock().unwrap().get(child).cloned()?;
-    if follower.parent != parent {
+    if *follower.parent.lock().unwrap() != parent {
         return Some(Err(()));
     }
     let (tx, rx) = oneshot::channel();
@@ -2773,6 +2871,7 @@ mod tests {
             permission_mode: None,
             name: None,
             hook_rules: Vec::new(),
+            detached: false,
         });
         let note = dispatch_note(&spawn, Duration::from_hours(2));
         assert!(note.contains("spawned on model claude-opus-5[1m]"), "{note}");
@@ -3846,7 +3945,7 @@ mod tests {
                   "state": "archived", "role": "observer" },
             ] }),
         );
-        assert!(out.starts_with("wave 23 — 2 member(s), plus the human:"), "{out}");
+        assert!(out.starts_with("wave 23 — 2 member(s), plus the human."), "{out}");
         assert!(out.contains("- a [member] lane a · codex on box-b · live"), "{out}");
         assert!(
             out.contains("- b [observer] (unnamed) · claude-code on box-a · archived"),
@@ -4128,6 +4227,97 @@ mod tests {
 
         let Joined::Ready(unknown) = attach("parent-d", "child-never-followed") else { panic!() };
         assert!(unknown["error"].as_str().unwrap().contains("nothing to reattach"));
+    }
+
+    #[tokio::test]
+    async fn a_child_taken_over_by_a_follow_up_answers_to_the_new_parent() {
+        let watch = std::sync::Arc::new(crate::childwatch::ChildWatch::default());
+        let child = "child-taken-over";
+        drop(start_follow(
+            ctx_for("http://127.0.0.1:9", "parent-old"),
+            watch.register_bound(child),
+            child.to_owned(),
+            tokio::io::sink(),
+        ));
+        set_owner(child, Some("parent-new"));
+        assert!(matches!(attach("parent-old", child), Joined::Ready(_)));
+        let Joined::Waiting { rx, .. } = attach("parent-new", child) else {
+            panic!("the new parent must be able to reattach");
+        };
+        finish_turn(&watch, child, "for the new one");
+        let frame = tokio::time::timeout(Duration::from_secs(10), rx).await.unwrap().unwrap();
+        assert!(frame["result"].as_str().unwrap().starts_with("for the new one"), "{frame}");
+        let Joined::Ready(stored) = attach("parent-new", child) else { panic!() };
+        assert_eq!(stored["ok"], json!(true), "its last turn stays readable: {stored}");
+    }
+
+    #[test]
+    fn detached_is_for_a_new_session_only() {
+        let args = json!({
+            "adapter": "codex", "model": "m", "prompt": "write the newsletter", "detached": true
+        });
+        assert!(spawn_args(&args).unwrap().detached);
+        let line = json!({
+            "kind": "spawn_agent", "session_id": "p",
+            "args": { "session_id": "c", "prompt": "go on", "detached": true }
+        });
+        let refused = parse_call(&line.to_string()).unwrap_err();
+        assert!(refused.contains("CctuiAgentDetach"), "{refused}");
+    }
+
+    #[tokio::test]
+    async fn an_old_server_that_ignores_detached_still_gets_a_followed_child() {
+        for (reply, followed) in [(false, true), (true, false)] {
+            let base = json_server(json!({ "session_id": "c-new", "detached": reply })).await;
+            let kind = CallKind::Spawn(SpawnChildRequest {
+                adapter: "codex".into(),
+                prompt: "go".into(),
+                detached: true,
+                ..SpawnChildRequest::default()
+            });
+            let mut out = Vec::new();
+            let joined = start_or_join(&ctx_for(&base, "parent-h"), &kind, &mut out).await;
+            assert_eq!(matches!(joined, Joined::Waiting { .. }), followed);
+            let said = String::from_utf8(out).unwrap();
+            assert_eq!(said.contains("as an ordinary child"), followed, "{said}");
+        }
+    }
+
+    async fn json_server(body: Value) -> String {
+        use tokio::io::AsyncReadExt as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut chunk = [0u8; 16 * 1024];
+            let _ = sock.read(&mut chunk).await.unwrap();
+            let body = body.to_string();
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(reply.as_bytes()).await.unwrap();
+            sock.flush().await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn a_detached_child_answers_the_waiting_call_at_once_and_reports_nothing_later() {
+        let watch = std::sync::Arc::new(crate::childwatch::ChildWatch::default());
+        let child = "child-detached";
+        let rx = start_follow(
+            ctx_for("http://127.0.0.1:9", "parent-g"),
+            watch.register_bound(child),
+            child.to_owned(),
+            tokio::io::sink(),
+        );
+        set_owner(child, None);
+        let frame = tokio::time::timeout(Duration::from_secs(5), rx).await.unwrap().unwrap();
+        assert!(frame["result"].as_str().unwrap().contains("was detached"), "{frame}");
+        finish_turn(&watch, child, "nobody asked");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(crate::followledger::get(child).is_none(), "no result is kept for the caller");
     }
 
     #[tokio::test]

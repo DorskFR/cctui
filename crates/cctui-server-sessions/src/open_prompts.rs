@@ -1,13 +1,16 @@
 //! Prompts an agent is blocked on. The table is the shared truth; each pod's
 //! [`PermissionStore`] follows it, so a restart or a missed relay loses none.
 
-use cctui_proto::adapter::WORKSPACE_TRUST_TOOL;
+use cctui_proto::adapter::{AdapterCommand, WORKSPACE_TRUST_TOOL};
 use cctui_proto::ws::ServerEvent;
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use sqlx::types::Json;
 
 use crate::context::SessionsContext;
+use crate::routes::permissions::PendingPermission;
+use crate::ws::raised;
+use cctui_server_kernel::notify_types::PromptAnswered;
 
 /// Claude Code's permission hook waits five minutes for an answer, then lets the
 /// agent's own prompt take over. Its worker does not report `blocked` meanwhile
@@ -92,7 +95,7 @@ pub async fn raise<S: SessionsContext>(state: &S, event: ServerEvent) {
     if let Err(e) = save(state.pool(), &event).await {
         tracing::error!("open prompt not saved: {e}");
     }
-    state.bus().publish_server(event);
+    publish(state, event).await;
 }
 
 /// Drop a prompt that was answered or went away, and tell every client.
@@ -101,7 +104,85 @@ pub async fn settle<S: SessionsContext>(state: &S, event: ServerEvent) {
     if let Err(e) = delete(state.pool(), &event).await {
         tracing::error!("open prompt not removed: {e}");
     }
+    publish(state, event).await;
+}
+
+async fn publish<S: SessionsContext>(state: &S, event: ServerEvent) {
+    let session = key(&event).map(|(session, ..)| session.to_owned());
     state.bus().publish_server(event);
+    if let Some(session) = session {
+        state.prompts_changed(&session).await;
+    }
+}
+
+/// Send a person's answer to the agent's machine. The prompt closes unless
+/// nothing there could take the answer; `parked` is then put back.
+pub async fn deliver<S: SessionsContext>(
+    state: &S,
+    session_id: String,
+    request_id: String,
+    allow: bool,
+    option_id: Option<String>,
+    parked: Option<PendingPermission>,
+) -> bool {
+    let command = AdapterCommand::PermissionResponse {
+        local_id: session_id.clone(),
+        request_id: request_id.clone(),
+        allow,
+        option_id,
+    };
+    if let Err(err) = crate::bus::dispatch(state, &session_id, command).await {
+        use crate::bus::BusError;
+        tracing::warn!(%session_id, %err, "permission answer not delivered");
+        if !matches!(err, BusError::NotFound | BusError::NoAdapter) {
+            if let Some(request) = parked {
+                state.permission_store().write().await.restore(request.clone());
+                state.bus().publish_server(raised(request));
+            }
+            return false;
+        }
+    }
+    settle(state, ServerEvent::PermissionResolved { session_id, request_id }).await;
+    true
+}
+
+/// Answer the permission prompt a notice of `seen_at` stands for with a plain
+/// yes or no.
+pub async fn answer<S: SessionsContext>(
+    state: &S,
+    session_id: &str,
+    request_id: &str,
+    seen_at: DateTime<Utc>,
+    allow: bool,
+) -> sqlx::Result<PromptAnswered> {
+    let event: Option<Json<ServerEvent>> = sqlx::query_scalar(
+        "SELECT event FROM open_prompts WHERE session_id = $1 AND kind = 'permission' \
+           AND request_id = $2 AND raised_at <= $3",
+    )
+    .bind(session_id)
+    .bind(request_id)
+    .bind(seen_at)
+    .fetch_optional(state.pool())
+    .await?;
+    let Some(Json(ServerEvent::PermissionRequest { options, tool_name, .. })) = event else {
+        return Ok(PromptAnswered::Gone);
+    };
+    if tool_name == WORKSPACE_TRUST_TOOL {
+        return Ok(PromptAnswered::Gone);
+    }
+    let kind = if allow { "allow_once" } else { "reject_once" };
+    let option = options.iter().find(|o| o.kind == kind).map(|o| o.option_id.clone());
+    if option.is_none() && !options.is_empty() {
+        return Ok(PromptAnswered::Gone);
+    }
+    let (session, request) = (session_id.to_owned(), request_id.to_owned());
+    let store = state.permission_store();
+    let parked = store.read().await.find(session_id, request_id);
+    if crate::ws::permission_target(store, session.clone(), request_id).await.is_none() {
+        return Ok(PromptAnswered::Gone);
+    }
+    let sent = deliver(state, session, request, allow, option, parked).await;
+    Ok(if sent { PromptAnswered::Sent } else { PromptAnswered::Undelivered })
 }
 
 /// Take over a prompt event from another pod. It is written here as well: a pod

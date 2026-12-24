@@ -804,7 +804,7 @@ pub const ROUTES: &[Route] = &[
         path: "/context",
         summary: "List the caller's context items, create one, or edit the match of many at once.",
         request: Some("ContextItemSpec"),
-        response: Some("ContextItem"),
+        response: Some("SavedContextItem"),
         feature: Some(Feature::Context),
     },
     Route {
@@ -831,7 +831,7 @@ pub const ROUTES: &[Route] = &[
         path: "/context/{id}",
         summary: "Edit or delete a context item.",
         request: Some("UpdateContextItemRequest"),
-        response: Some("ContextItem"),
+        response: Some("SavedContextItem"),
         feature: Some(Feature::Context),
     },
     Route {
@@ -894,7 +894,7 @@ pub const ROUTES: &[Route] = &[
         path: "/context/{id}/pending/approve",
         summary: "Make an agent's proposed change to a context item live.",
         request: Some("SettlePendingRequest"),
-        response: Some("ContextItem"),
+        response: Some("SavedContextItem"),
         feature: Some(Feature::Context),
     },
     Route {
@@ -903,7 +903,7 @@ pub const ROUTES: &[Route] = &[
         path: "/context/{id}/pending/reject",
         summary: "Drop an agent's proposed change to a context item.",
         request: Some("SettlePendingRequest"),
-        response: Some("ContextItem"),
+        response: Some("SavedContextItem"),
         feature: Some(Feature::Context),
     },
     Route {
@@ -2390,6 +2390,15 @@ pub const ROUTES: &[Route] = &[
         request: None,
         response: None,
         feature: Some(Feature::MachineSpawn),
+    },
+    Route {
+        id: "post_sessions_by_id_detach",
+        method: Method::Post,
+        path: "/sessions/{id}/detach",
+        summary: "Detach a child session from its parent.",
+        request: None,
+        response: None,
+        feature: Some(Feature::ChildSessions),
     },
     Route {
         id: "post_sessions_by_id_auto_approve",

@@ -184,6 +184,7 @@ fn followup_samples() -> Vec<ServerEvent> {
             instruction: "carry on".to_owned(),
             archived: true,
             archive_error: None,
+            children: Some(cctui_proto::thread::ChildrenHandedOver { moved: 2, archived: 3 }),
             at: now(),
         },
         ServerEvent::FollowupFailed {

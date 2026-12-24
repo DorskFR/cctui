@@ -20,6 +20,7 @@ use cctui_server_kernel::auth::AuthContext;
 use cctui_server_kernel::client_addr::{PeerAddr, caller_key};
 use cctui_server_kernel::context::KernelContext;
 use cctui_server_kernel::error::AppError;
+use cctui_server_kernel::notify_types::PromptAnswered;
 
 type ApiResult<T> = Result<T, AppError>;
 
@@ -171,8 +172,42 @@ pub async fn act<S: NotifyContext>(
 ) -> ApiResult<Json<NotificationTransition>> {
     let n = owned(&state, &ctx, id).await?;
     let (action, note, channel) = validate_act(&n, &req).map_err(bad_request)?;
+    if n.kind == crate::notify::kind::NEEDS_INPUT {
+        return answer_prompt(&state, &ctx, &n, action).await.map(Json);
+    }
     let edge = Edge::Act { action, note, channel, by: Some(ctx.user_id) };
     decide(&state, id, edge).await?.map(Json).ok_or_else(not_found)
+}
+
+/// Answers the agent's prompt itself; its notice closes with it.
+async fn answer_prompt(
+    state: &impl NotifyContext,
+    ctx: &AuthContext,
+    n: &NotificationRecord,
+    action: &str,
+) -> ApiResult<NotificationTransition> {
+    if !cctui_server_kernel::authz::can_write(ctx) {
+        return Err(AppError::new(StatusCode::FORBIDDEN, "this sign-in cannot answer prompts"));
+    }
+    let gone = || AppError::new(StatusCode::CONFLICT, "this prompt is no longer open");
+    let (Some(session), Some(request)) = (n.session_id.as_deref(), n.subject_id.as_deref()) else {
+        return Err(gone());
+    };
+    if !store::is_open(n) {
+        return Err(gone());
+    }
+    let allow = action == crate::notify::prompts::ALLOW;
+    match state.answer_prompt(session, request, n.created_at, allow).await? {
+        PromptAnswered::Sent => {
+            let now = store::get(state.pool(), n.id).await?.ok_or_else(not_found)?;
+            Ok(NotificationTransition { notification: now, applied: true })
+        }
+        PromptAnswered::Gone => Err(gone()),
+        PromptAnswered::Undelivered => Err(AppError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the answer did not reach the agent's machine; the prompt is still open",
+        )),
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]

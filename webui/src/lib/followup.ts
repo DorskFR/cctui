@@ -24,15 +24,28 @@ export const PREVIOUS_SESSIONS_TAG = CCTUI_TAGS.previousSessions;
 /** A brief as `GET /sessions/{id}/brief` returns it; `sessions` with `?chain=1`. */
 export type Brief = string | { markdown: string; sessions?: BriefSession[] | null };
 
-const LINKED_RELATIONS = new Set(['fork', FOLLOWUP_RELATION]);
+const DETACHED_RELATION = 'detached';
+const LINKED_RELATIONS = new Set(['fork', FOLLOWUP_RELATION, DETACHED_RELATION]);
 
 function relation(s: Pick<SessionListItem, 'metadata'>): unknown {
 	return (s.metadata as Record<string, unknown> | null)?.relation;
 }
 
-/** A child of its `parent_id`. A fork or follow-up only links to its source. */
+/** A child of its `parent_id`. A fork, follow-up or detached session only links to its source. */
 export function nestsUnderParent(s: Pick<SessionListItem, 'parent_id' | 'metadata'>): boolean {
 	return s.parent_id !== null && !LINKED_RELATIONS.has(relation(s) as string);
+}
+
+/** The session that started this one, which is the user's own. */
+export function startedById(s: Pick<SessionListItem, 'parent_id' | 'metadata'>): string | null {
+	return relation(s) === DETACHED_RELATION ? s.parent_id : null;
+}
+
+/** A child with a session of its own: not a subagent inside its parent's
+ *  process, nor a thread its Codex parent started. */
+export function canDetach(s: Pick<SessionListItem, 'parent_id' | 'metadata' | 'status'>): boolean {
+	const meta = (s.metadata as Record<string, unknown> | null) ?? {};
+	return nestsUnderParent(s) && s.status !== 'archived' && meta.subagent !== true && !('agent_role' in meta);
 }
 
 /** The session this follow-up continues. */

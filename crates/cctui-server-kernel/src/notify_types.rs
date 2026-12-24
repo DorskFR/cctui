@@ -56,6 +56,16 @@ impl NewNotification {
     }
 }
 
+/// How an answer to an agent's prompt landed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptAnswered {
+    Sent,
+    /// Answered elsewhere, over, or replaced by another prompt.
+    Gone,
+    /// The agent's machine did not take it; the prompt stays open.
+    Undelivered,
+}
+
 /// How a tick landed.
 pub enum Ticked {
     Applied(cctui_proto::api::UserActionList),

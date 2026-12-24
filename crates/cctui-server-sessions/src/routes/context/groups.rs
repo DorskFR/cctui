@@ -343,13 +343,14 @@ mod tests {
         let foreign =
             create(&pool, &human(other, false), named("Theirs", &[theirs])).await.unwrap();
 
-        let spec = reach::resolve_owned_spec(&pool, &me, rule("by-name", &["workers"]), &[])
+        let spec = reach::resolve_owned_spec(&pool, &me, uid, rule("by-name", &["workers"]), &[])
             .await
             .expect("a group resolves by name");
         assert_eq!(spec.match_.groups, [workers.id.to_string()]);
-        let err = reach::resolve_owned_spec(&pool, &me, rule("x", &[&foreign.id.to_string()]), &[])
-            .await
-            .expect_err("another user's group is unknown");
+        let err =
+            reach::resolve_owned_spec(&pool, &me, uid, rule("x", &[&foreign.id.to_string()]), &[])
+                .await
+                .expect_err("another user's group is unknown");
         assert_eq!(err.status(), StatusCode::BAD_REQUEST);
 
         let item = insert(&pool, uid, &spec, None, None).await.unwrap();

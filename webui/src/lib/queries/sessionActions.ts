@@ -117,6 +117,10 @@ export function useSessionActions() {
       await api.post<void>(`/sessions/${id}/unarchive`);
       inval();
     },
+    detach: async (id: string) => {
+      await api.post<void>(`/sessions/${id}/detach`);
+      inval();
+    },
     // Pin/unpin: pinned sessions sort to the top and are exempt
     // from auto-archive. Pinning an archived session keeps it archived.
     pin: async (id: string) => {

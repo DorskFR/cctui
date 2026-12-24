@@ -14,6 +14,7 @@
 		filterCounts,
 		isBuiltin,
 		membersOf,
+		ownersOf,
 		stepEntry,
 		visibleItems,
 		type Filter,
@@ -30,9 +31,12 @@
 	import ContextDetail from './ContextDetail.svelte';
 
 	const NEW = '__new__';
-	const itemsQ = useContextItems();
-	useHarnesses();
 	const w = useContextWorld();
+	const itemsQ = useContextItems(
+		() => true,
+		() => w.isAdmin
+	);
+	useHarnesses();
 	const ops = useContextOps();
 	const narrow = media(maxWidth('lg'));
 
@@ -41,6 +45,7 @@
 	let view = $state<'list' | 'matrix'>('list');
 	let sort = $state<SortKey>('enforced');
 	let target = $state<string | null>(null);
+	let owner = $state<string | null>(null);
 	let selected = $state<string | null>(null);
 	let tab = $state<DetailTab>('content');
 	let dirty = $state(false);
@@ -50,10 +55,14 @@
 	// True while the open entry owns a history entry that Back should pop.
 	let pushed = false;
 
-	const items = $derived(itemsQ.data ?? []);
+	const loaded = $derived(itemsQ.data ?? []);
+	const itemOwners = $derived(ownersOf(loaded, w.meId, w.ownerName));
+	const items = $derived(
+		owner && itemOwners.some((o) => o.id === owner) ? loaded.filter((i) => i.user_id === owner) : loaded
+	);
 	const rows = $derived(visibleItems(items, { filter, q, target, sort }, w.world));
 	const counts = $derived(filterCounts(items));
-	const current = $derived(selected && selected !== NEW ? (items.find((i) => i.id === selected) ?? null) : null);
+	const current = $derived(selected && selected !== NEW ? (loaded.find((i) => i.id === selected) ?? null) : null);
 	const open = $derived(selected === NEW || current !== null);
 	const matrix = $derived(view === 'matrix' && !narrow.matches);
 	const harnesses = $derived(harnessTable().map((h) => ({ id: h.id, label: h.label })));
@@ -153,7 +162,9 @@
 		bind:q
 		bind:filter
 		bind:view
+		bind:owner
 		bind:searchEl
+		owners={itemOwners}
 		{counts}
 		checked={checked.size}
 		narrow={narrow.matches}
@@ -227,6 +238,8 @@
 					isGroup={w.isGroup}
 					name={w.name}
 					labelName={w.labelName}
+					owner={w.foreignOwner}
+					nameOn={w.nameOn}
 					onopen={(id) => request(id)}
 					{oncheck}
 					onenforce={(item: ContextItem, on: boolean) => ops.enforced(item, on)}
@@ -237,6 +250,7 @@
 			{#key selected}
 				<ContextDetail
 					item={current}
+					ownerName={w.foreignOwner(current)}
 					world={w.world}
 					isAdmin={w.isAdmin}
 					groups={w.groupCols}
@@ -246,7 +260,7 @@
 					showMachines={w.spawn}
 					showLabels={hasFeature('organising')}
 					isGroup={w.isGroup}
-					name={w.name}
+					name={w.nameOn(current)}
 					labelName={w.labelName}
 					summary={w.summary}
 					bind:tab

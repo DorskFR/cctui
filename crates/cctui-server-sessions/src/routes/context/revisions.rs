@@ -56,7 +56,7 @@ pub async fn kept(
     Ok(item)
 }
 
-/// Newest first; `None` when the item is not the caller's.
+/// Newest first; `None` when the item is not `user_id`'s.
 pub async fn list(
     pool: &PgPool,
     user_id: Uuid,
@@ -99,7 +99,8 @@ pub async fn list_revisions<S: SessionsContext>(
     Extension(ctx): Extension<AuthContext>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Vec<ContextRevision>>, AppError> {
-    list(state.pool(), ctx.user_id, id)
+    let owner = super::editable(state.pool(), &ctx, id).await?.user_id;
+    list(state.pool(), owner, id)
         .await?
         .map(Json)
         .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "context item not found"))

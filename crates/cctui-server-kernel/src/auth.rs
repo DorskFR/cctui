@@ -1698,8 +1698,20 @@ mod tests {
             seeded.push((uid, key));
         }
 
+        // It reads every user while other tests delete theirs.
+        let rerun = async || {
+            for _ in 0..50 {
+                match sqlx::raw_sql(sql).execute(&pool).await {
+                    Err(sqlx::Error::Database(e)) if e.is_foreign_key_violation() => {
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                    done => return done.map(drop),
+                }
+            }
+            panic!("a user went away during every one of 50 runs");
+        };
         for _ in 0..2 {
-            sqlx::raw_sql(sql).execute(&pool).await.expect("the migration reruns cleanly");
+            rerun().await.expect("the migration reruns cleanly");
         }
 
         let both: BTreeSet<Scope> = [Scope::Read, Scope::Spawn, Scope::Dispatch].into();

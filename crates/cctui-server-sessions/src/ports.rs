@@ -440,6 +440,8 @@ pub trait SessionsNotify: Send + Sync + 'static {
     fn alert(&self, notice: NewNotification);
     /// `notify::producers::on_outcome`.
     fn on_outcome(&self, outcome: &SessionOutcome) -> impl Future<Output = ()> + Send;
+    /// `notify::prompts::sync`.
+    fn prompts_changed(&self, session_id: &str) -> impl Future<Output = ()> + Send;
     /// `notify::store::session_archived`.
     fn session_archived(&self, session_ids: &[String]) -> impl Future<Output = ()> + Send;
     /// `notify::prefs::migrate_sound`.

@@ -23,6 +23,7 @@ const item = (over: Partial<ContextItem>): ContextItem => ({
 	match: emptyMatch(),
 	tags: [],
 	enabled: true,
+	must_deliver: false,
 	version: 1,
 	pending: null,
 	created_by_session: null,

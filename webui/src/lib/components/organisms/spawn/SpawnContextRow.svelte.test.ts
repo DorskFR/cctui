@@ -28,7 +28,7 @@ vi.mock('#lib/queries/index.ts', async () => {
 					queryFn: async () => {
 						resolves++;
 						asked = c;
-						return { rules: resolvedRules, memories: [item('id-a', 'mem-a')] };
+						return { rules: resolvedRules, memories: [item('id-a', 'mem-a')], dropped, total_bytes: 17906, max_bytes: 16384 };
 					}
 				};
 			})
@@ -38,6 +38,7 @@ vi.mock('#lib/queries/index.ts', async () => {
 let resolves = 0;
 let asked: Record<string, unknown> | undefined;
 let resolvedRules: { id: string; name: string; title: string; kind: string }[] = [];
+let dropped: typeof resolvedRules = [];
 let component: ReturnType<typeof mount> | undefined;
 afterEach(() => {
 	if (component) unmount(component);
@@ -46,6 +47,7 @@ afterEach(() => {
 	resolves = 0;
 	asked = undefined;
 	resolvedRules = [];
+	dropped = [];
 });
 
 it('counts and lists every resolved rule, an untitled one under its slug', async () => {
@@ -109,3 +111,23 @@ it('leaves a matching memory unchecked and settles with a profile selected', asy
 	expect(form.context_items).toEqual([]);
 	expect(form.pins).toEqual(['pinned']);
 }, 15_000);
+
+it('says which rules do not fit before the session starts', async () => {
+	resolvedRules = [{ id: 'r-a', name: 'a', title: 'A', kind: 'rule' }];
+	dropped = [{ id: 'r-w', name: 'when-to-act', title: 'When to act', kind: 'rule' }];
+	component = mount(Host, {
+		target: document.body,
+		props: { client: new QueryClient(), onready: () => {} }
+	});
+	const toggle = await vi.waitFor(() => {
+		const t = document.querySelector<HTMLButtonElement>('[data-rules-count]');
+		if (!t) throw new Error('no rules toggle yet');
+		return t;
+	});
+	expect(toggle.textContent?.replace(/\s+/g, ' ').trim()).toBe('1 rules apply · 1 left out');
+	toggle.click();
+	flushSync();
+	const out = document.querySelector('[data-dropped="when-to-act"]');
+	expect(out?.textContent).toContain('When to act');
+	expect(out?.getAttribute('title')).toContain('17.5 KB');
+});

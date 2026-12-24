@@ -344,9 +344,9 @@ export class PaneModel extends PaneInputsHolder {
 
 	togglePin = (s: SessionListItem) => (s.pinned ? this.actions.unpin(s.id) : this.actions.pin(s.id));
 
-	setRoom = async (sessionId: string, pick: { id: string } | { name: string }) => {
+	setRoom = async (sessionId: string, pick: { id: string } | { name: string }, add = false) => {
 		try {
-			if ('id' in pick) await setSessionRoom(sessionId, pick.id);
+			if ('id' in pick) await setSessionRoom(sessionId, pick.id, add);
 			else await setSessionRoomByName(sessionId, pick.name);
 			void this.#qc.invalidateQueries({ queryKey: qk.sessionsAll });
 		} catch (e) {
@@ -354,9 +354,9 @@ export class PaneModel extends PaneInputsHolder {
 		}
 	};
 
-	clearRoom = async (sessionId: string) => {
+	clearRoom = async (sessionId: string, roomId?: string) => {
 		try {
-			await clearSessionRoom(sessionId);
+			await clearSessionRoom(sessionId, roomId);
 			void this.#qc.invalidateQueries({ queryKey: qk.sessionsAll });
 		} catch (e) {
 			toasts.error(errMessage(e));

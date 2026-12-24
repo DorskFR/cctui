@@ -16,6 +16,8 @@ pub enum Command {
     Fork,
     /// Resume an ended session.
     Resume,
+    /// Give a child session its own place in the list.
+    Detach,
     /// `None` opens the picker; a named mode is applied outright.
     Harness(Option<super::harness_mode::HarnessMode>),
 }
@@ -45,6 +47,12 @@ pub fn parse(input: &str) -> Result<Command, String> {
                 return Err("usage: :resume".to_owned());
             }
             Ok(Command::Resume)
+        }
+        "detach" => {
+            if words.next().is_some() {
+                return Err("usage: :detach".to_owned());
+            }
+            Ok(Command::Detach)
         }
         // Session-independent: the harness mode is a user setting, so unlike
         // the others this one works with nothing selected.
@@ -87,6 +95,13 @@ pub fn run(app: &mut App, input: &str) -> Vec<Effect> {
     let Some(session) = app.selected_session().cloned() else { return Vec::new() };
     match command {
         Command::Fork | Command::Resume | Command::Harness(_) => Vec::new(),
+        Command::Detach if super::session_list::nests_under_parent(&session) => {
+            vec![Effect::DetachSession { session_id: session.id }]
+        }
+        Command::Detach => {
+            app.toast(Level::Warn, "only a child session can be detached");
+            Vec::new()
+        }
         Command::Attach { path } => {
             let path = super::cmdline::expand_home(&path.to_string_lossy());
             vec![Effect::ReadAttachment { session_id: session.id, path }]
@@ -129,6 +144,20 @@ mod tests {
             other => panic!("expected one fork effect, got {} effects", other.len()),
         }
         assert!(app.controls.armed.is_none(), "the command line does not arm anything");
+    }
+
+    #[test]
+    fn detach_acts_on_a_child_only() {
+        let mut app = app();
+        assert!(run(&mut app, "detach").is_empty());
+        assert!(app.toasts.latest().expect("a toast").text.contains("only a child"));
+        app.sessions[0].parent_id = Some("s-parent".to_owned());
+        match run(&mut app, "detach").as_slice() {
+            [Effect::DetachSession { session_id }] => assert_eq!(session_id, "s-a"),
+            other => panic!("expected one detach effect, got {} effects", other.len()),
+        }
+        app.sessions[0].metadata = serde_json::json!({"relation": "detached"});
+        assert!(run(&mut app, "detach").is_empty(), "it has its own row already");
     }
 
     #[test]

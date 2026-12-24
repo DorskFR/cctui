@@ -1,8 +1,11 @@
 import { untrack } from 'svelte';
 import { useQueryClient } from '@tanstack/svelte-query';
+import type { MachineResourcesRow } from '@bindings/MachineResourcesRow';
 import type { SessionListResponse } from '@bindings/SessionListResponse';
 import { ws } from '#lib/ws.svelte.ts';
-import { useSessions, useVersion, qk } from '#lib/queries/index.ts';
+import { useSessions, useVersion, qk, usageKeys, type AccountUsageEntry } from '#lib/queries/index.ts';
+import { patchUsageEntries } from '#lib/components/molecules/usage-battery.logic.ts';
+import { patchRow } from '#lib/stats/machines.ts';
 import { setUploadCaps } from '#lib/uploadCaps.svelte.ts';
 import { fontScale } from '#lib/fontscale.svelte.ts';
 import { notify } from '#lib/notify.svelte.ts';
@@ -39,6 +42,23 @@ export function installShellWatchers() {
 						: old
 				);
 			}
+		})
+	);
+
+	// Patched in place: invalidating would refetch and undo what the push saved.
+	$effect(() =>
+		ws.onAccountUsage((ev) => {
+			qc.setQueryData<AccountUsageEntry[]>(usageKeys.all(), (old) =>
+				patchUsageEntries(old, ev.account_id, ev.usage)
+			);
+			qc.setQueryData(usageKeys.one(ev.account_id), ev.usage);
+		})
+	);
+	$effect(() =>
+		ws.onMachineResources((ev) => {
+			qc.setQueryData<MachineResourcesRow[]>(qk.machineResources, (old) =>
+				patchRow(old, ev.machine_id, ev.resources, new Date().toISOString())
+			);
 		})
 	);
 

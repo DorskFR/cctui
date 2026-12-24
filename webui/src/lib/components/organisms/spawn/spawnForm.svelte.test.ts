@@ -333,6 +333,9 @@ describe('SpawnForm prefill', () => {
 		});
 		expect(sf.followupParent).toBe('s-parent');
 		expect(sf.archiveSource).toBe(true);
+		expect(sf.buildSpawnBody().archive_source).toBe(true);
+		sf.archiveSource = false;
+		expect(sf.buildSpawnBody()).not.toHaveProperty('archive_source');
 		expect(sf.buildSpawnBody().parent_session_id).toBe('s-parent');
 	});
 

@@ -226,22 +226,28 @@ async fn orphans(pool: &PgPool, user: Uuid) -> sqlx::Result<Vec<WaitingItem>> {
         .collect())
 }
 
-async fn proposals(pool: &PgPool, user: Uuid) -> sqlx::Result<Vec<WaitingItem>> {
-    let rows: Vec<(Uuid, String, String, DateTime<Utc>)> =
-        sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT id, COALESCE(NULLIF(pending ->> 'title', ''), NULLIF(title, ''), name), \
-                    COALESCE(pending ->> 'body', ''), updated_at \
-             FROM context_items WHERE user_id = $1 AND pending IS NOT NULL \
-             ORDER BY updated_at LIMIT {PER_KIND}"
-        )))
-        .bind(user)
-        .fetch_all(pool)
-        .await?;
+type ProposalRow = (Uuid, String, String, DateTime<Utc>, Option<String>);
+
+/// An admin settles every user's proposals; another user's names its owner.
+async fn proposals(pool: &PgPool, ctx: &AuthContext) -> sqlx::Result<Vec<WaitingItem>> {
+    let rows: Vec<ProposalRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT c.id, COALESCE(NULLIF(c.pending ->> 'title', ''), NULLIF(c.title, ''), c.name), \
+                COALESCE(c.pending ->> 'body', ''), c.updated_at, \
+                CASE WHEN c.user_id <> $1 THEN u.name END \
+         FROM context_items c JOIN users u ON u.id = c.user_id \
+         WHERE ($2 OR c.user_id = $1) AND c.pending IS NOT NULL \
+         ORDER BY c.updated_at LIMIT {PER_KIND}"
+    )))
+    .bind(ctx.user_id)
+    .bind(ctx.is_admin())
+    .fetch_all(pool)
+    .await?;
     Ok(rows
         .into_iter()
-        .map(|(id, title, body, at)| {
+        .map(|(id, title, body, at, owner)| {
             let (detail, cut) = clip(&body);
-            WaitingItem { detail, cut, ..item(WaitingKind::Context, id.to_string(), title, at) }
+            let base = item(WaitingKind::Context, id.to_string(), title, at);
+            WaitingItem { detail, cut, session_label: owner, ..base }
         })
         .collect())
 }
@@ -251,7 +257,8 @@ type LinkRow = (i64, Uuid, Option<String>, String, Jsonb<serde_json::Value>, Dat
 async fn link_messages(pool: &PgPool, user: Uuid) -> sqlx::Result<Vec<WaitingItem>> {
     let rows: Vec<LinkRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT c.id, l.id, \
-                COALESCE(l.session_id, (SELECT s.id FROM sessions s WHERE s.room_id = l.room_id \
+                COALESCE(l.session_id, (SELECT s.id FROM session_rooms sr \
+                    JOIN sessions s ON s.id = sr.session_id WHERE sr.room_id = l.room_id \
                     AND s.status <> 'archived' ORDER BY s.last_heartbeat DESC LIMIT 1)), \
                 COALESCE(NULLIF(l.peer_label, ''), l.label), c.body, \
                 c.created_at \
@@ -288,7 +295,7 @@ pub async fn list<S: SessionsContext>(
     items.extend(approvals(pool, user).await?);
     items.extend(orphans(pool, user).await?);
     if on.contains(Feature::Context) {
-        items.extend(proposals(pool, user).await?);
+        items.extend(proposals(pool, &ctx).await?);
     }
     if on.contains(Feature::Federation) {
         items.extend(link_messages(pool, user).await?);

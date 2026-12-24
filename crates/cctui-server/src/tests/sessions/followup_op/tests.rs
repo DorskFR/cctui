@@ -475,7 +475,12 @@ async fn plain_send_during_a_pending_followup_is_409() {
     cleanup(&f).await;
 }
 
-async fn child_of(f: &Fixture, parent: &str, tempo: &str, metadata: serde_json::Value) -> String {
+pub(super) async fn child_of(
+    f: &Fixture,
+    parent: &str,
+    tempo: &str,
+    metadata: serde_json::Value,
+) -> String {
     let id = session(&f.pool, f.user, f.machine).await;
     let state = if tempo == "active" { "working" } else { "done" };
     sqlx::query(
@@ -493,7 +498,7 @@ async fn child_of(f: &Fixture, parent: &str, tempo: &str, metadata: serde_json::
     id
 }
 
-async fn parent_of(pool: &PgPool, id: &str) -> Option<String> {
+pub(super) async fn parent_of(pool: &PgPool, id: &str) -> Option<String> {
     sqlx::query_scalar("SELECT parent_id FROM sessions WHERE id = $1")
         .bind(id)
         .fetch_one(pool)
@@ -524,6 +529,7 @@ async fn a_followup_takes_over_the_running_children_and_stops_none() {
         let grandchild = child_of(&f, &running, "active", serde_json::json!({})).await;
         let inner = child_of(&f, &running, "active", serde_json::json!({"subagent": true})).await;
         let done = child_of(&f, &source, "idle", serde_json::json!({})).await;
+        last_turn(&f, &done, 90).await;
 
         let op = begun(&f, reason, "tegata is merged").await;
         let to = launched_to(&f, &op).await;
@@ -592,6 +598,262 @@ async fn a_timer_leaves_children_running_and_its_followup_adopts_them() {
     cleanup(&f).await;
 }
 
+async fn last_turn(f: &Fixture, id: &str, minutes_ago: i32) {
+    sqlx::query(
+        "INSERT INTO session_token_usage (session_id, message_id, created_at) \
+         VALUES ($1, gen_random_uuid()::text, now() - make_interval(mins => $2))",
+    )
+    .bind(id)
+    .bind(minutes_ago)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+}
+
+struct Five {
+    working: String,
+    asking: String,
+    warm: String,
+    cold: String,
+    pinned: String,
+}
+
+/// The children of an orchestrator: only the cold one was not used within the
+/// time its cache holds and has nothing left to do.
+async fn five_children(f: &Fixture) -> Five {
+    let none = || serde_json::json!({});
+    let working = child_of(f, &f.source, "active", none()).await;
+    let asking = child_of(f, &f.source, "blocked", none()).await;
+    let warm = child_of(f, &f.source, "idle", none()).await;
+    let cold = child_of(f, &f.source, "idle", none()).await;
+    let pinned = child_of(f, &f.source, "idle", none()).await;
+    for (id, minutes) in [(&working, 90), (&asking, 90), (&warm, 20), (&cold, 90), (&pinned, 90)] {
+        last_turn(f, id, minutes).await;
+    }
+    sqlx::query("UPDATE sessions SET pinned = true WHERE id = $1")
+        .bind(&pinned)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    Five { working, asking, warm, cold, pinned }
+}
+
+async fn follow_up(f: &Fixture) -> (super::Op, String) {
+    let op = begun(f, FollowupReason::Auto, "go on").await;
+    let to = launched_to(f, &op).await;
+    sqlx::query(
+        "INSERT INTO session_followup_intents (spawn_key, parent_session_id) VALUES ($1, $2)",
+    )
+    .bind(&to)
+    .bind(&f.source)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    cctui_server_sessions::followup::claim_intent(&f.pool, &to, Some(&to)).await;
+    assert_eq!(parent_of(&f.pool, &to).await.as_deref(), Some(f.source.as_str()));
+    (op, to)
+}
+
+async fn tree_root(pool: &PgPool, id: &str) -> Option<String> {
+    cctui_server_kernel::store::spawn_capabilities::get(pool, id).await.unwrap()?.tree_root
+}
+
+#[tokio::test]
+async fn a_followup_takes_over_every_child_but_the_idle_cold_ones() {
+    let Some(f) = fixture("followup_op_five_children").await else { return };
+    finish(&f, &f.source).await;
+    let five = five_children(&f).await;
+    let limited = cctui_proto::api::SpawnCapability {
+        max_tree_budget_usd: Some(10.0),
+        ..cctui_proto::api::SpawnCapability::machine_default()
+    };
+    let below = limited.inherited(&f.source, Some(2.0), None);
+    for id in [&five.working, &five.cold] {
+        cctui_server_kernel::store::spawn_capabilities::upsert(&f.pool, id, &below).await.unwrap();
+        sqlx::query(
+            "INSERT INTO spawn_tree_grants (root_id, parent_id, child_id, budget_usd) \
+             VALUES ($1, $1, $2, 2)",
+        )
+        .bind(&f.source)
+        .bind(id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO stream_events (session_id, event_type, payload) VALUES \
+         ($1, 'message', '{\"role\": \"assistant\", \"text\": \"three gaps found\"}')",
+    )
+    .bind(&five.cold)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let told = cctui_server_sessions::handover::brief::block(&f.pool, &f.source)
+        .await
+        .unwrap()
+        .expect("five children to name");
+    assert!(told.contains(&format!("{} working\n", five.working)), "{told}");
+    assert!(told.contains(&format!("{} waiting for an answer\n", five.asking)), "{told}");
+    assert!(told.contains(&format!("{} idle, warm for ", five.warm)), "{told}");
+    assert!(told.contains(&format!("{} last result: three gaps found\n", five.cold)), "{told}");
+
+    let (op, to) = follow_up(&f).await;
+    let mut rx = f.state.bus.subscribe_server();
+    assert!(settle(&f.state, op.id).await.unwrap());
+
+    for id in [&five.working, &five.asking, &five.warm, &five.pinned] {
+        assert_eq!(status(&f.pool, id).await, "active");
+        assert_eq!(parent_of(&f.pool, id).await.as_deref(), Some(to.as_str()));
+    }
+    assert_eq!(status(&f.pool, &five.cold).await, "archived");
+    assert_eq!(parent_of(&f.pool, &five.cold).await.as_deref(), Some(f.source.as_str()));
+    assert_eq!(status(&f.pool, &f.source).await, "archived");
+    let events = followup_events(&mut rx);
+    let [ServerEvent::SessionSuperseded { children: Some(children), .. }] = events.as_slice()
+    else {
+        panic!("{events:?}")
+    };
+    assert_eq!((children.moved, children.archived), (4, 1));
+
+    for id in [&five.working, &five.cold] {
+        assert_eq!(tree_root(&f.pool, id).await.as_deref(), Some(to.as_str()));
+    }
+    let granted: f64 = sqlx::query_scalar(
+        "SELECT COALESCE(sum(budget_usd), 0)::float8 FROM spawn_tree_grants WHERE root_id = $1",
+    )
+    .bind(&to)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert!((granted - 4.0).abs() < f64::EPSILON, "the tree's budget goes on: {granted}");
+
+    // A second follow-up later the archived child is no sibling any more.
+    let second = child_of(&f, &to, "active", serde_json::json!({"relation": "followup"})).await;
+    let read = cctui_server_extras::peer_policy::authorize(&f.pool, &second, &five.cold, f.user)
+        .await
+        .expect("a child of an earlier session of the line stays readable");
+    assert!(!read.0.may_send());
+    let roster: Vec<cctui_server_extras::peer_policy::RosterRow> =
+        sqlx::query_as(cctui_server_extras::peer_policy::ROSTER_SQL)
+            .bind(&second)
+            .fetch_all(&f.pool)
+            .await
+            .unwrap();
+    assert!(roster.iter().any(|r| r.0 == five.cold && r.5 == "earlier-child"), "{roster:?}");
+    sqlx::query("DELETE FROM spawn_tree_grants WHERE root_id = $1")
+        .bind(&to)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    cleanup(&f).await;
+}
+
+/// It was idle and cold when the follow-up looked, and works when the source is
+/// archived: whoever asked for the follow-up did not ask to stop it.
+#[tokio::test]
+async fn a_child_that_wakes_before_the_archive_is_spared() {
+    let Some(f) = fixture("followup_op_woken_child").await else { return };
+    let woken = child_of(&f, &f.source, "active", serde_json::json!({})).await;
+    let cold = child_of(&f, &f.source, "idle", serde_json::json!({})).await;
+    let by = cctui_server_kernel::events::Actor::User(f.user);
+    cctui_server_sessions::routes::sessions::archive_replaced(
+        &f.state,
+        &f.source,
+        cctui_proto::adapter::RemoveInitiator::User,
+        by,
+    )
+    .await
+    .unwrap();
+    assert_eq!(status(&f.pool, &f.source).await, "archived");
+    assert_eq!(status(&f.pool, &cold).await, "archived");
+    assert_eq!(status(&f.pool, &woken).await, "active");
+    cleanup(&f).await;
+}
+
+#[tokio::test]
+async fn a_source_kept_open_keeps_its_children_and_a_failed_move_changes_nothing() {
+    let Some(f) = fixture("followup_op_children_stay").await else { return };
+    let five = five_children(&f).await;
+    let gone = Uuid::new_v4().to_string();
+    let left = cctui_server_sessions::handover::archive_superseded(
+        &f.state,
+        &f.source,
+        &gone,
+        cctui_proto::adapter::RemoveInitiator::Automatic,
+        cctui_server_kernel::events::Actor::System,
+    )
+    .await;
+    assert!(!left.archived && left.error.is_some(), "{left:?}");
+
+    let (op, _) = follow_up(&f).await;
+    sqlx::query("UPDATE session_followup_ops SET archive_source = false WHERE id = $1")
+        .bind(op.id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert!(settle(&f.state, op.id).await.unwrap());
+    for id in [&f.source, &five.working, &five.asking, &five.warm, &five.cold, &five.pinned] {
+        assert_eq!(status(&f.pool, id).await, "active");
+    }
+    for id in [&five.working, &five.asking, &five.warm, &five.cold, &five.pinned] {
+        assert_eq!(parent_of(&f.pool, id).await.as_deref(), Some(f.source.as_str()));
+    }
+    cleanup(&f).await;
+}
+
+/// Its result was ready while its parent was being replaced.
+#[tokio::test]
+async fn a_result_for_an_archived_parent_reaches_the_followup() {
+    let Some(f) = fixture("followup_op_late_result").await else { return };
+    let child = child_of(&f, &f.source, "idle", serde_json::json!({})).await;
+    let next = child_of(&f, &f.source, "active", serde_json::json!({"relation": "followup"})).await;
+    sqlx::query("UPDATE sessions SET status = 'archived' WHERE id = $1")
+        .bind(&f.source)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    f.state.bus.register_daemon(f.machine, Uuid::new_v4(), tx);
+    let reached =
+        cctui_server_dispatch::child_exec::deliver_completion(&f.state, f.user, &child, "done")
+            .await
+            .unwrap();
+    assert_eq!(reached, next);
+    assert!(rx.try_recv().is_ok());
+    cleanup(&f).await;
+}
+
+#[tokio::test]
+async fn a_followup_from_the_spawn_dialog_takes_the_children_over() {
+    let Some(f) = fixture("followup_op_dialog").await else { return };
+    let working = child_of(&f, &f.source, "active", serde_json::json!({})).await;
+    let to = session(&f.pool, f.user, f.machine).await;
+    let mut req: cctui_proto::api::SpawnRequest = serde_json::from_value(serde_json::json!({
+        "machine_id": f.machine, "working_dir": "/w", "relation": "followup",
+        "parent_session_id": f.source, "archive_source": true
+    }))
+    .unwrap();
+    cctui_server_sessions::followup::remember_intent(&f.pool, &to, &req).await;
+    let source = cctui_server_sessions::followup::claim_intent(&f.pool, &to, None).await;
+    assert_eq!(source.as_deref(), Some(f.source.as_str()));
+    super::launched_from_dialog(&f.state, f.source.clone(), &to, f.user);
+    for _ in 0..200 {
+        if status(&f.pool, &f.source).await == "archived" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(status(&f.pool, &f.source).await, "archived");
+    assert_eq!(status(&f.pool, &working).await, "active");
+    assert_eq!(parent_of(&f.pool, &working).await.as_deref(), Some(to.as_str()));
+
+    req.archive_source = false;
+    let kept = session(&f.pool, f.user, f.machine).await;
+    cctui_server_sessions::followup::remember_intent(&f.pool, &kept, &req).await;
+    assert_eq!(cctui_server_sessions::followup::claim_intent(&f.pool, &kept, None).await, None);
+    cleanup(&f).await;
+}
+
 /// Its turn is over, but it is not: a wake it set itself, a message scheduled for
 /// it, or the answer to what it asked is still to come.
 #[tokio::test]
@@ -599,6 +861,7 @@ async fn a_child_with_a_wake_or_a_message_to_come_is_still_running() {
     let Some(f) = fixture("followup_op_due_child").await else { return };
     finish(&f, &f.source).await;
     let done = child_of(&f, &f.source, "idle", serde_json::json!({})).await;
+    last_turn(&f, &done, 90).await;
     let timed = child_of(&f, &f.source, "idle", serde_json::json!({})).await;
     let in_an_hour = chrono::Utc::now() + chrono::Duration::hours(1);
     assert!(

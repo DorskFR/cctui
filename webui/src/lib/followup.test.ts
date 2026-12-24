@@ -12,7 +12,9 @@ import {
 	followupStart,
 	launchFollowup,
 	migrateFollowupWhenCold,
+	canDetach,
 	nestsUnderParent,
+	startedById,
 	previousSessionId,
 	resolveFollowupWhenCold,
 	routeEnter,
@@ -422,7 +424,19 @@ describe('thread links', () => {
 		expect(nestsUnderParent(at('p', 'subagent'))).toBe(true);
 		expect(nestsUnderParent(at('p', 'fork'))).toBe(false);
 		expect(nestsUnderParent(at('p', 'followup'))).toBe(false);
+		expect(nestsUnderParent(at('p', 'detached'))).toBe(false);
 		expect(nestsUnderParent(at(null))).toBe(false);
+	});
+
+	it('a detached session names who started it, and only a real child can be detached', () => {
+		expect(startedById(at('p', 'detached'))).toBe('p');
+		expect(startedById(at('p', 'subagent'))).toBeNull();
+		const child = { ...at('p', 'subagent'), status: 'active' as const };
+		expect(canDetach(child)).toBe(true);
+		expect(canDetach({ ...child, status: 'archived' })).toBe(false);
+		expect(canDetach({ ...child, metadata: { relation: 'detached' } })).toBe(false);
+		expect(canDetach({ ...child, metadata: { subagent: true } })).toBe(false);
+		expect(canDetach({ ...child, metadata: { relation: 'subagent', agent_role: null } })).toBe(false);
 	});
 
 	it('links back only from a follow-up', () => {

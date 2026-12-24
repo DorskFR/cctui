@@ -67,7 +67,7 @@ const WAITING_FRAMES = new Set<ServerEvent['type']>([
 	'cctuiverse_changed'
 ]);
 
-const LIST_EVENT_KINDS = new Set(['session.archived', 'session.unarchived']);
+const LIST_EVENT_KINDS = new Set(['session.archived', 'session.unarchived', 'session.detached']);
 
 type PtyCb = (data: Uint8Array) => void;
 /** A slice of streamed assistant text; the final stream block is the truth. */

@@ -45,7 +45,8 @@ export function coverMachine(item: Coverable, machineId: string, world: World): 
 
 /** A group counts as covered when the item names it, or reaches every one of its members. */
 export function coverTarget(item: Coverable, target: string, world: World): Cover | null {
-	if (targetsOf(item.match).includes(target)) return { how: 'direct', via: target };
+	const theirs = target === MINE && item.user_id !== world.me;
+	if (!theirs && targetsOf(item.match).includes(target)) return { how: 'direct', via: target };
 	const isGroup = isBuiltin(target) || world.groups.some((g) => g.id === target);
 	if (!isGroup) return coverMachine(item, target, world);
 	const members = membersOf(target, world);
@@ -62,6 +63,17 @@ export function appliedTo<T extends Coverable & Pick<ContextItem, 'enabled' | 'k
 	world: World
 ): T[] {
 	return items.filter((i) => delivered(i) && coverTarget(i, target, world));
+}
+
+/** Who owns the entries, in name order; the page only speaks of owners when there are several. */
+export function ownersOf(
+	items: readonly Pick<ContextItem, 'user_id'>[],
+	me: string | null,
+	name: (id: string) => string
+): { id: string; name: string }[] {
+	return [...new Set(items.map((i) => i.user_id))]
+		.map((id) => ({ id, name: name(id) }))
+		.sort((a, b) => Number(b.id === me) - Number(a.id === me) || a.name.localeCompare(b.name));
 }
 
 export const reachedMachines = (item: Coverable, world: World) =>

@@ -6,6 +6,8 @@
 	import AccountUsageList from './AccountUsageList.svelte';
 	import PoolUsageList from './PoolUsageList.svelte';
 	import SessionTiles from '../stats/SessionTiles.svelte';
+	import MachineList from '../stats/MachineList.svelte';
+	import { hasFeature } from '#lib/features.svelte.ts';
 	import QuotaLossList from '../stats/QuotaLossList.svelte';
 	import UsageAnalyticsSection from '../overview/UsageAnalyticsSection.svelte';
 	import WindowsTable from '#lib/components/molecules/WindowsTable.svelte';
@@ -42,6 +44,7 @@
 		{ key: 'accounts', title: m.stats_dock_accounts() },
 		{ key: 'tokens', title: m.home_token_usage() },
 		{ key: 'overview', title: m.home_overview_title() },
+		...(hasFeature('machine_spawn') ? [{ key: 'machines', title: m.header_status_machines() }] : []),
 		{ key: 'history', title: m.stats_dock_window_history() },
 		{ key: 'usage', title: m.home_usage_title() }
 	]);
@@ -51,6 +54,7 @@
 		accounts: true,
 		tokens: true,
 		overview: true,
+		machines: true,
 		history: false,
 		usage: false
 	});
@@ -106,6 +110,8 @@
 							<WindowsTable windows={tokens.data} flush />
 						{:else if s.key === 'overview'}
 							<div class="overview"><SessionTiles size="light" /><QuotaLossList /></div>
+						{:else if s.key === 'machines'}
+							<MachineList />
 						{:else if s.key === 'history'}
 							<WindowHistory />
 						{:else}

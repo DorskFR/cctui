@@ -1,16 +1,32 @@
 <script lang="ts">
+	import { Icon } from '@dorsk/tsumikit';
 	import type { ContextItem } from '@bindings/ContextItem';
 	import { m } from '#lib/paraglide/messages.js';
 	import Pill from './Pill.svelte';
 
-	let { item, title = true }: { item: Pick<ContextItem, 'name' | 'title' | 'kind' | 'pending' | 'enabled'>; title?: boolean } =
-		$props();
+	let {
+		item,
+		title = true,
+		owner = null
+	}: {
+		item: Pick<ContextItem, 'name' | 'title' | 'kind' | 'pending' | 'enabled' | 'must_deliver'>;
+		title?: boolean;
+		/** Another user the entry belongs to. */
+		owner?: string | null;
+	} = $props();
+	const must = $derived(item.kind === 'rule' && item.must_deliver);
 </script>
 
 <span class="entry" title={item.title?.trim() ? `${item.name} · ${item.title}` : item.name}>
 	<span class="slug" data-slug>{item.name}</span>
-	{#if item.kind === 'prompt' || item.pending || !item.enabled}
+	{#if must}
+		<span class="must" role="img" aria-label={m.context_page_must_on()} title={m.context_page_must_on()} data-must>
+			<Icon name="pin" size={11} style="margin:0" filled />
+		</span>
+	{/if}
+	{#if owner || item.kind === 'prompt' || item.pending || !item.enabled}
 		<span class="tags">
+			{#if owner}<span data-owner><Pill title={m.context_page_owner_of({ name: owner })}>{owner}</Pill></span>{/if}
 			{#if item.kind === 'prompt'}<Pill>{m.context_page_tag_prompt()}</Pill>{/if}
 			{#if item.pending}<Pill kind="warn">{m.context_page_tag_proposed()}</Pill>{/if}
 			{#if !item.enabled}<Pill>{m.context_page_tag_disabled()}</Pill>{/if}
@@ -36,6 +52,11 @@
 		font-family: var(--font-mono);
 		font-size: var(--fs-sm);
 		color: var(--text);
+	}
+	.must {
+		display: inline-flex;
+		flex: none;
+		color: var(--text-faint);
 	}
 	.tags {
 		display: flex;

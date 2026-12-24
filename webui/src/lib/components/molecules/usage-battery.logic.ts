@@ -90,11 +90,14 @@ export interface BatteryEntry {
 	windows: UsageWindow[];
 }
 
-/** A battery per pinned provider with usage. Pinning is the only control:
- *  unpin every provider and the strip disappears. */
-export function batteryEntries(rows: AccountUsageEntry[] | null | undefined): BatteryEntry[] {
+/** A battery per provider with usage: the pinned ones for the header, where
+ *  unpinning every provider makes the strip disappear, or `all`. */
+export function batteryEntries(
+	rows: AccountUsageEntry[] | null | undefined,
+	which: 'pinned' | 'all' = 'pinned'
+): BatteryEntry[] {
 	return (rows ?? [])
-		.filter((r) => r.header_pin && r.windows.length > 0)
+		.filter((r) => (which === 'all' || r.header_pin) && r.windows.length > 0)
 		.map((r) => ({
 			providerId: r.account_id,
 			provider: r.provider,

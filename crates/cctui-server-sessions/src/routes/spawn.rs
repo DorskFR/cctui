@@ -300,6 +300,7 @@ pub async fn validate_spawn<S: SessionsContext>(
     state.validate_env(req)?;
 
     let (machine_uuid, owner) = state.resolve_spawn_machine(ctx, &req.machine_id).await?;
+    authorize_source(state.pool(), ctx, req).await?;
     refuse_missing_cwd(state, machine_uuid, &req.working_dir).await?;
 
     let adapter_id = state.spawn_adapter_on(machine_uuid, req.adapter_id.as_deref()).await?;
@@ -344,6 +345,30 @@ pub async fn validate_spawn<S: SessionsContext>(
         token_key,
         token_session_id,
         context,
+    })
+}
+
+/// The right to start a session on a machine is none to the sessions already
+/// there: a follow-up carries its source's words, and may archive it.
+async fn authorize_source(
+    pool: &sqlx::PgPool,
+    ctx: &AuthContext,
+    req: &SpawnRequest,
+) -> Result<(), (StatusCode, Json<ApiError>)> {
+    let Some(source) = crate::followup::parent_of(req) else { return Ok(()) };
+    let own = crate::authz::session_owner(source, pool).await.map_err(AppError::from);
+    let own = own.map_err(AppError::into_parts)? == Some(ctx.user_id);
+    let allowed = if req.archive_source {
+        crate::authz::authorize_session_write(ctx, source, pool).await
+    } else if own {
+        // A scheduled run follows up its owner's session on a key that may only spawn.
+        Ok(())
+    } else {
+        crate::authz::authorize_session_read(ctx, source, pool).await
+    };
+    allowed.map_err(|code| {
+        let error = "no session of yours to follow up under that id".to_owned();
+        (code, Json(ApiError { error }))
     })
 }
 
@@ -564,6 +589,22 @@ fn spawn_prompt(
     if req.dictated { prompt.map(|p| cctui_proto::injected::dictated_prompt(&p)) } else { prompt }
 }
 
+/// A follow-up that takes the place of its source is told about the children it
+/// gets. One launched through [`crate::followup_op`] is told already.
+async fn with_children(
+    pool: &sqlx::PgPool,
+    req: &SpawnRequest,
+    prompt: Option<String>,
+) -> Option<String> {
+    let source = crate::followup::parent_of(req).filter(|_| req.archive_source);
+    match (source, prompt) {
+        (Some(source), Some(prompt)) => {
+            Some(crate::handover::brief::in_front(pool, source, &prompt).await)
+        }
+        (_, prompt) => prompt,
+    }
+}
+
 fn templated_prompt(
     req: &SpawnRequest,
     context: &[crate::routes::context::ContextItem],
@@ -618,7 +659,7 @@ async fn execute_spawn<S: SessionsContext>(
     let spec = SessionSpec {
         adapter_id: AdapterId::new(&adapter_id),
         working_dir: Some(req.working_dir.clone()),
-        prompt: spawn_prompt(req, &context),
+        prompt: with_children(state.pool(), req, spawn_prompt(req, &context)).await,
         name: req.name.clone(),
         permission_mode,
         effort,

@@ -29,6 +29,8 @@ const REMOTE_ONLY: &[&str] = &[
     "</session-context",
     "<cctui-previous-conversation",
     "</cctui-previous-conversation",
+    "<cctui-children",
+    "</cctui-children",
     "<cctui-previous-sessions",
     "</cctui-previous-sessions",
     "<previous-conversation",

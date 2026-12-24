@@ -213,6 +213,9 @@ pub struct SpawnChildRequest {
     /// Added to the parent's rules, never instead of them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hook_rules: Vec<crate::hook_policy::HookRule>,
+    /// The user's own session: not nested, not followed, its answer not delivered.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub detached: bool,
 }
 
 impl SpawnChildRequest {
@@ -298,6 +301,13 @@ pub struct ArchiveChildRequest {
     pub session_id: String,
 }
 
+/// Body for `POST /api/v1/daemon/sessions/{id}/detach-child`: `session_id` is a
+/// direct child of the caller.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DetachChildRequest {
+    pub session_id: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ArchiveChildResponse {
     pub archived: Vec<String>,
@@ -313,6 +323,10 @@ pub struct SpawnChildResponse {
     /// Budget applied after clamping to the capability.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_usd: Option<f64>,
+    /// `detached` was honoured. A server that does not know it leaves this out,
+    /// and the session is an ordinary child.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub detached: bool,
 }
 
 /// Response for `GET /api/v1/daemon/sessions/{id}/gateway-env`, pulled at every
@@ -1269,6 +1283,10 @@ pub struct SpawnRequest {
     pub relation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<String>,
+    /// Archive the session a `followup` continues once this one runs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(test, ts(type = "boolean", optional))]
+    pub archive_source: bool,
     /// Reusable context to attach. Resolved server-side so a webui spawn, a
     /// `CctuiAgent` child and a dispatch all get the same kit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1310,6 +1328,7 @@ impl std::fmt::Debug for SpawnRequest {
             .field("spawn_capability", &self.spawn_capability)
             .field("relation", &self.relation)
             .field("parent_session_id", &self.parent_session_id)
+            .field("archive_source", &self.archive_source)
             .finish()
     }
 }

@@ -85,6 +85,17 @@ describe('notify consumes notification frames', () => {
 		release();
 	});
 
+	it('raises one alert for a prompt, whichever of state and notice comes first', () => {
+		const s = { id: 's-5', name: 's-5' } as SessionListItem;
+		const prompt = { id: 'n5', kind: 'needs_input', session_id: 's-5', collapse_key: 'needs_input:s-5' };
+		notify.reconcile([s]);
+		notify.announce(notice(prompt));
+		expect(FakeNotification.shown).toHaveLength(1);
+		notify.announce(notice({ ...prompt, state: 'resolved' }));
+		expect(FakeNotification.shown[0].closed).toBe(true);
+		notify.reconcile([], new Set());
+	});
+
 	it('the title badge is the server unread count', () => {
 		notify.setUnread(3);
 		expect(document.title).toBe('(3) cctui');

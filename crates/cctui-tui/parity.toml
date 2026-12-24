@@ -1465,6 +1465,12 @@ tui = "handled"
 module = "app/effects.rs"
 
 [[route]]
+id = "post_sessions_by_id_detach"
+# POST /sessions/{id}/detach — Detach a child session from its parent.
+tui = "handled"
+module = "app/effects.rs"
+
+[[route]]
 id = "post_sessions_by_id_auto_approve"
 # POST /sessions/{id}/auto-approve — Toggle auto-approval of tool-use for a session.
 tui = "handled"

@@ -2093,11 +2093,15 @@ fn search_total(count: usize, at_least: bool) -> SearchTotal {
 /// `s` (joined to its machine as `m`) runs on a dispatch/ephemeral machine and
 /// is not pinned, or nests under such a parent. Forks and follow-ups list as
 /// their own rows, so their parent does not decide.
-const DISPATCHED_SQL: &str = "((NOT s.pinned AND COALESCE(m.kind, '') IN ('dispatch', 'ephemeral')) \
-     OR (COALESCE(s.metadata->>'relation', '') NOT IN ('fork', 'followup') \
+const DISPATCHED_SQL: &str = concat!(
+    "((NOT s.pinned AND COALESCE(m.kind, '') IN ('dispatch', 'ephemeral')) \
+     OR (",
+    nests_under_parent!("s"),
+    " \
          AND EXISTS (SELECT 1 FROM sessions p JOIN machines pm ON pm.id = p.machine_uuid \
                      WHERE p.id = s.parent_id AND NOT p.pinned \
-                       AND pm.kind IN ('dispatch', 'ephemeral'))))";
+                       AND pm.kind IN ('dispatch', 'ephemeral'))))"
+);
 
 fn dispatched_filter(exclude: bool) -> String {
     if exclude { format!(" AND NOT {DISPATCHED_SQL}") } else { String::new() }
@@ -2680,7 +2684,7 @@ fn missing_parent_ids(sessions: &[SessionListItem]) -> Vec<String> {
         let Some(pid) = s.parent_id.as_deref() else {
             continue;
         };
-        if matches!(relation, Some("fork" | "followup")) || here.contains(pid) {
+        if matches!(relation, Some("fork" | "followup" | "detached")) || here.contains(pid) {
             continue;
         }
         if !out.iter().any(|p| p == pid) {
@@ -4919,7 +4923,22 @@ pub async fn archive_one<S: SessionsContext>(
     initiator: RemoveInitiator,
     actor: Actor,
 ) -> Result<ArchiveOutcome, sqlx::Error> {
-    let outcome = archive_single(state, session_id, force, initiator, actor.clone()).await?;
+    let outcome = archive_single(state, session_id, force, false, initiator, actor.clone()).await?;
+    if outcome == ArchiveOutcome::Archived {
+        archive_ended_thread_root(state, session_id, initiator, actor).await;
+    }
+    Ok(outcome)
+}
+
+/// [`archive_one`] for a session another one takes over from: whoever asked for
+/// that did not ask to stop a child that works at this moment.
+pub async fn archive_replaced<S: SessionsContext>(
+    state: &S,
+    session_id: &str,
+    initiator: RemoveInitiator,
+    actor: Actor,
+) -> Result<ArchiveOutcome, sqlx::Error> {
+    let outcome = archive_single(state, session_id, false, true, initiator, actor.clone()).await?;
     if outcome == ArchiveOutcome::Archived {
         archive_ended_thread_root(state, session_id, initiator, actor).await;
     }
@@ -4964,7 +4983,7 @@ async fn archive_ended_thread_root<S: SessionsContext>(
             return;
         }
     }
-    if let Err(err) = archive_single(state, &root.id, false, initiator, actor).await {
+    if let Err(err) = archive_single(state, &root.id, false, false, initiator, actor).await {
         tracing::warn!(%session_id, root = %root.id, %err, "thread root archive failed");
     }
 }
@@ -4973,6 +4992,7 @@ async fn archive_single<S: SessionsContext>(
     state: &S,
     session_id: &str,
     force: bool,
+    spare_live: bool,
     initiator: RemoveInitiator,
     actor: Actor,
 ) -> Result<ArchiveOutcome, sqlx::Error> {
@@ -4993,11 +5013,12 @@ async fn archive_single<S: SessionsContext>(
     // follow-up and a session's own timer leave it running and listed.
     let children =
         crate::store::sessions::descendants(state.pool(), session_id).await.unwrap_or_default();
-    let swept = match &actor {
-        Actor::Reaper | Actor::System => true,
-        Actor::Agent(by) => by == session_id,
-        _ => false,
-    };
+    let swept = spare_live
+        || match &actor {
+            Actor::Reaper | Actor::System => true,
+            Actor::Agent(by) => by == session_id,
+            _ => false,
+        };
     let kept = if swept {
         crate::auto_archive::kept_alive_under(state.pool(), &children).await
     } else {

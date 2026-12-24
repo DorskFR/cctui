@@ -1,7 +1,9 @@
 use axum::Json;
 use axum::http::{HeaderMap, StatusCode};
 use cctui_proto::api::ApiError;
+use cctui_server_kernel::notify_types::PromptAnswered;
 use cctui_server_notify::hooks::{NotifyDispatch, NotifySessions};
+use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -10,6 +12,16 @@ use crate::state::AppState;
 impl NotifySessions for AppState {
     fn wake_lane(&self, lane_id: Uuid) {
         cctui_server_sessions::inbox::deliver::wake_lane(self, lane_id);
+    }
+    async fn answer_prompt(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        seen_at: DateTime<Utc>,
+        allow: bool,
+    ) -> sqlx::Result<PromptAnswered> {
+        cctui_server_sessions::open_prompts::answer(self, session_id, request_id, seen_at, allow)
+            .await
     }
     async fn machine_user(
         &self,

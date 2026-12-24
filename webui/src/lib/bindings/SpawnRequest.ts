@@ -79,6 +79,10 @@ label_ids?: Array<string>,
  */
 relation?: string | null, parent_session_id?: string | null, 
 /**
+ * Archive the session a `followup` continues once this one runs.
+ */
+archive_source?: boolean, 
+/**
  * Reusable context to attach. Resolved server-side so a webui spawn, a
  * `CctuiAgent` child and a dispatch all get the same kit.
  */

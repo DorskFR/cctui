@@ -699,7 +699,7 @@ fn outer_routes(features: FeatureSet) -> OuterRoutes {
                     >,
                 ),
             );
-    infra_routes(daemon_routes(r))
+    infra_routes(child_routes(daemon_routes(r)))
 }
 
 #[allow(clippy::literal_string_with_formatting_args)]
@@ -748,11 +748,6 @@ fn daemon_routes(r: OuterRoutes) -> OuterRoutes {
             post(cctui_server_notify::routes::user_actions::daemon_tick::<crate::state::AppState>),
         )
         .feature(
-            Feature::ChildSessions,
-            "/api/v1/daemon/sessions/{id}/spawn-child",
-            post(cctui_server_sessions::routes::spawn_child::spawn_child::<crate::state::AppState>),
-        )
-        .feature(
             Feature::Rooms,
             "/api/v1/daemon/sessions/{id}/room",
             post(cctui_server_extras::routes::rooms::room_tool::<crate::state::AppState>),
@@ -771,21 +766,6 @@ fn daemon_routes(r: OuterRoutes) -> OuterRoutes {
             Feature::Rooms,
             "/api/v1/daemon/sessions/{id}/peer-conversation",
             get(cctui_server_extras::routes::peer::peer_conversation::<crate::state::AppState>),
-        )
-        .feature(
-            Feature::ChildSessions,
-            "/api/v1/daemon/sessions/{id}/message-child",
-            post(cctui_server_sessions::routes::spawn_child::message_child::<crate::state::AppState>),
-        )
-        .feature(
-            Feature::ChildSessions,
-            "/api/v1/daemon/sessions/{id}/archive-child",
-            post(cctui_server_sessions::routes::spawn_child::archive_child::<crate::state::AppState>),
-        )
-        .feature(
-            Feature::ChildSessions,
-            "/api/v1/daemon/sessions/{id}/child-completion",
-            post(cctui_server_sessions::routes::spawn_child::child_completion::<crate::state::AppState>),
         )
         // Agent-posted image upload: the daemon POSTs raw image bytes
         // it detected as a marker in an assistant message. Self-auths via the
@@ -826,6 +806,36 @@ fn daemon_routes(r: OuterRoutes) -> OuterRoutes {
             "/api/v1/daemon/update-hook/{run_id}",
             post(routes::update_hook::report),
         )
+}
+
+fn child_routes(r: OuterRoutes) -> OuterRoutes {
+    r.feature(
+        Feature::ChildSessions,
+        "/api/v1/daemon/sessions/{id}/spawn-child",
+        post(cctui_server_sessions::routes::spawn_child::spawn_child::<crate::state::AppState>),
+    )
+    .feature(
+        Feature::ChildSessions,
+        "/api/v1/daemon/sessions/{id}/message-child",
+        post(cctui_server_sessions::routes::spawn_child::message_child::<crate::state::AppState>),
+    )
+    .feature(
+        Feature::ChildSessions,
+        "/api/v1/daemon/sessions/{id}/archive-child",
+        post(cctui_server_sessions::routes::spawn_child::archive_child::<crate::state::AppState>),
+    )
+    .feature(
+        Feature::ChildSessions,
+        "/api/v1/daemon/sessions/{id}/detach-child",
+        post(cctui_server_sessions::detach::detach_child::<crate::state::AppState>),
+    )
+    .feature(
+        Feature::ChildSessions,
+        "/api/v1/daemon/sessions/{id}/child-completion",
+        post(
+            cctui_server_sessions::routes::spawn_child::child_completion::<crate::state::AppState>,
+        ),
+    )
 }
 
 #[allow(clippy::literal_string_with_formatting_args)]
@@ -1329,6 +1339,9 @@ fn spawn_reaper_sweeps(state: &AppState) {
     spawn_sweep(state, "usage_history", |state| async move { usage_history::sweep(&state) });
     if Task::FollowUp.enabled(features) {
         spawn_sweep(state, "followup", |state| async move { followup::sweep(&state).await });
+        spawn_sweep(state, "voice_handovers", |state| async move {
+            voice_context::sweep(&state).await;
+        });
     }
     spawn_sweep(state, "spawner_intents", |state| async move {
         cctui_server_dispatch::machine_policy::purge_spawner_intents(&state.pool).await;
@@ -1854,6 +1867,7 @@ mod tests {
             r#"POST /sessions/{id}/context Bearer Resource(Session, Write, Path("id"))"#,
             r#"GET /sessions/{id}/conversation Bearer Resource(Session, Read, Path("id"))"#,
             r#"POST /sessions/{id}/deregister Bearer Resource(Session, Write, Path("id"))"#,
+            r#"POST /sessions/{id}/detach Bearer Resource(Session, Write, Path("id"))"#,
             r#"GET /sessions/{id}/diagnose Bearer Resource(Session, Read, Path("id"))"#,
             r#"POST /sessions/{id}/discard Bearer Resource(Session, Write, Path("id"))"#,
             r#"PUT /sessions/{id}/draft Bearer Resource(Session, Write, Path("id"))"#,
