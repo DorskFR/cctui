@@ -125,7 +125,9 @@ export function waitingHref(i: WaitingItem): string {
 export function waitingRow(i: WaitingItem, state?: string, unread = false): NotificationData {
 	return {
 		id: waitingId(i),
-		title: [KIND_LABEL[i.kind]?.() ?? i.kind, i.session_label].filter(Boolean).join(' · '),
+		title: [KIND_LABEL[i.kind]?.() ?? i.kind, i.session_label, i.archived && m.sessions_status_archived()]
+			.filter(Boolean)
+			.join(' · '),
 		text: asked(i) || undefined,
 		time: i.created_at,
 		icon: KIND_ICON[i.kind] ?? 'help',

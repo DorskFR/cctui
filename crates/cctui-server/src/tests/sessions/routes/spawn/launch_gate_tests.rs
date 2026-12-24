@@ -139,6 +139,42 @@ async fn spawned_by(pool: &sqlx::PgPool, sid: &str) -> Option<Uuid> {
         .unwrap()
 }
 
+#[tokio::test]
+async fn a_fork_runs_in_the_mode_of_its_parent() {
+    let name = "a_fork_runs_in_the_mode_of_its_parent";
+    let Some(url) = cctui_server_kernel::test_support::db_url(name) else { return };
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let owner = seed_user(&pool).await;
+    let machine = seed_machine(&pool, owner).await;
+    let state = AppState::for_test(pool.clone());
+    let mut rx = daemon(&state, machine);
+    use cctui_proto::adapter::{AdapterCommand, PermissionMode};
+    for (stored, want) in [
+        (Some("whip"), Some(PermissionMode::Whip)),
+        (Some("ask"), Some(PermissionMode::Ask)),
+        (None, None),
+    ] {
+        let parent = seed_session(&pool, owner, machine).await;
+        sqlx::query("UPDATE sessions SET permission_mode = $2 WHERE id = $1")
+            .bind(&parent)
+            .bind(stored)
+            .execute(&pool)
+            .await
+            .unwrap();
+        fork(&state, caller(owner, SPAWNER), &parent).await.unwrap();
+        let mode = loop {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await;
+            if let cctui_proto::ws::DaemonFrameDown::Command { command, .. } =
+                frame.expect("a fork is sent").unwrap()
+                && let AdapterCommand::Fork { spec, .. } = *command
+            {
+                break spec.permission_mode;
+            }
+        };
+        assert_eq!(mode, want, "{stored:?}");
+    }
+}
+
 /// The child must already own a credential when the daemon receives Fork,
 /// including when reopening an archived parent whose tokens were revoked.
 #[tokio::test]

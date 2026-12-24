@@ -68,6 +68,7 @@ export class LiveSession {
 					return import('./vad.ts').then((mod) => mod.createVad(cb, opts, settings.voice.micId));
 				},
 				player: this.#player,
+				speed: () => this.speed,
 				tones: new TonePlayer(() => settings.voice.speakerId),
 				wakeLock: acquireWakeLock,
 				playingElsewhere: () => isPlayingAloud() || isDictating(),
