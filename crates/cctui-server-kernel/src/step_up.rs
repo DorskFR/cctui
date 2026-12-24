@@ -1,7 +1,7 @@
 //! A browser session proves its person again before it may hand out a
-//! credential that outlives it.
+//! credential that outlives it, or take away the passkey it would be asked for.
 //!
-//! Attached by [`crate::authz::Routes::add_minting`]. It looks at the key a
+//! Attached by [`crate::authz::Routes::add_step_up`]. It looks at the key a
 //! request resolved to, not at how the key travelled: a cookie's value sent as
 //! a bearer token is the same session. Every other kind of key is a lasting
 //! credential already and passes.
@@ -23,8 +23,7 @@ pub const WINDOW_SECS: i64 = 10 * 60;
 /// The `code` of the refusal: the client runs the passkey test and repeats.
 pub const CODE: &str = "step_up_required";
 
-const REFUSED: &str = "confirm with your passkey: this hands out a lasting credential and needs a \
-     sign-in from the last 10 minutes";
+const REFUSED: &str = "confirm with your passkey: this needs a sign-in from the last 10 minutes";
 
 /// Whether `key_id` is a browser session whose person has a passkey to confirm
 /// with and last signed in too long ago.
@@ -73,8 +72,13 @@ pub async fn entered(pool: &PgPool, key_id: Uuid) -> Result<(), sqlx::Error> {
         .map(drop)
 }
 
+/// The methods asked about on a marked route; reading and renaming pass.
+pub(crate) fn guards(method: &Method) -> bool {
+    matches!(*method, Method::POST | Method::DELETE)
+}
+
 pub(crate) async fn require_recent_sign_in(request: Request, next: Next) -> Response {
-    if request.method() != Method::POST {
+    if !guards(request.method()) {
         return next.run(request).await;
     }
     let extensions = request.extensions();

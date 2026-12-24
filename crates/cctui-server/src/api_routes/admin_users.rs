@@ -26,7 +26,7 @@ pub(super) fn register(r: Routes) -> Routes {
         Authn::Bearer,
         ScopeAz(auth::Scope::Admin),
     )
-    .add_minting(
+    .add_step_up(
         &[Method::POST],
         "/admin/users/{id}/rotate",
         "Rotate a user's tokens (admin).",
@@ -84,7 +84,7 @@ pub(super) fn register(r: Routes) -> Routes {
         Authn::Bearer,
         ScopeAz(auth::Scope::Admin),
     )
-    .add(
+    .add_step_up(
         &[Method::DELETE],
         "/admin/users/{id}/passkeys/{passkey}",
         "Revoke a user's passkey and end the sessions it opened (admin).",
@@ -117,7 +117,7 @@ fn machines(r: Routes) -> Routes {
         Authn::Bearer,
         ScopeAz(auth::Scope::Admin),
     )
-    .add_minting(
+    .add_step_up(
         &[Method::POST],
         "/admin/machines/{id}/rotate",
         "Rotate a machine's key (admin).",

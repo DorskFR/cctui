@@ -232,11 +232,10 @@ const postForm = <T>(path: string, form: FormData, opts?: { signal?: AbortSignal
 const putForm = <T>(path: string, form: FormData) => sendForm<T>('PUT', path, form);
 
 /** The server wants a fresh passkey answer before it hands out a lasting
- *  credential. */
+ *  credential or removes a passkey. */
 const STEP_UP = 'step_up_required';
 
-async function post<T>(path: string, body?: unknown): Promise<T> {
-	const send = () => request<T>(apiBase(), path, { method: 'POST', body });
+async function confirmed<T>(send: () => Promise<T>): Promise<T> {
 	try {
 		return await send();
 	} catch (e) {
@@ -250,7 +249,8 @@ async function post<T>(path: string, body?: unknown): Promise<T> {
 export const api = {
 	get: <T>(path: string, query?: RequestOpts['query'], signal?: AbortSignal) =>
 		request<T>(apiBase(), path, { query, signal }),
-	post,
+	post: <T>(path: string, body?: unknown) =>
+		confirmed(() => request<T>(apiBase(), path, { method: 'POST', body })),
 	postBlob,
 	postForm,
 	putForm,
@@ -258,5 +258,6 @@ export const api = {
 		request<T>(apiBase(), path, { method: 'PATCH', body }),
 	put: <T>(path: string, body?: unknown, opts?: { keepalive?: boolean }) =>
 		request<T>(apiBase(), path, { method: 'PUT', body, keepalive: opts?.keepalive }),
-	del: <T>(path: string) => request<T>(apiBase(), path, { method: 'DELETE' })
+	del: <T>(path: string) =>
+		confirmed(() => request<T>(apiBase(), path, { method: 'DELETE' }))
 };

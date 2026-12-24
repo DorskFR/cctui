@@ -101,7 +101,7 @@ pub(super) fn register(r: Routes) -> Routes {
         Authn::Bearer,
         ScopeAz(auth::Scope::Enroll),
     )
-    .add_minting(
+    .add_step_up(
         &[Method::POST],
         "/dispatcher/enroll",
         "Enroll a new dispatcher (executor) and mint its key.",

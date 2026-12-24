@@ -460,7 +460,7 @@ pub struct RouteDescriptor {
     pub authz: Authz,
     /// One-line description emitted into the `OpenAPI` `summary` and `llms.txt`.
     pub summary: &'static str,
-    /// Registered by [`Routes::add_minting`] and answering POST.
+    /// Registered by [`Routes::add_step_up`], for a method it guards.
     pub step_up: bool,
 }
 
@@ -556,11 +556,12 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
     }
 
     /// [`Routes::add`] for a route whose POST hands out a credential that
-    /// outlives a browser session: see [`crate::step_up`]. The policy runs
-    /// first, so nobody is asked for a passkey to be refused afterwards.
+    /// outlives a browser session, or whose DELETE takes a passkey away: see
+    /// [`crate::step_up`]. The policy runs first, so nobody is asked for a
+    /// passkey to be refused afterwards.
     #[must_use]
     #[allow(clippy::similar_names)]
-    pub fn add_minting(
+    pub fn add_step_up(
         self,
         methods: &[Method],
         path: &'static str,
@@ -573,7 +574,7 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
             handler.route_layer(middleware::from_fn(crate::step_up::require_recent_sign_in));
         let mut routes = self.add(methods, path, summary, handler, authn, authz);
         for route in routes.descriptors.iter_mut().filter(|d| d.path == path) {
-            route.step_up = route.method == Method::POST;
+            route.step_up = crate::step_up::guards(&route.method);
         }
         routes
     }

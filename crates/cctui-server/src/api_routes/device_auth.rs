@@ -18,7 +18,7 @@ pub(super) fn register(r: Routes) -> Routes {
         Authn::Bearer,
         Authenticated,
     )
-    .add_minting(
+    .add_step_up(
         &[Method::POST],
         "/auth/device/{user_code}/decision",
         "Approve or deny a device login, granting it your scopes.",

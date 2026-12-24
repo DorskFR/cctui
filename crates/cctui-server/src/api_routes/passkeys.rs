@@ -58,7 +58,7 @@ pub(super) fn register(r: Routes) -> Routes {
         Authn::Bearer,
         Authenticated,
     )
-    .add(
+    .add_step_up(
         &[Method::PATCH, Method::DELETE],
         "/passkeys/{id}",
         "Rename or revoke one of your passkeys.",

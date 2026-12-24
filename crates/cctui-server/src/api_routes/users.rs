@@ -9,7 +9,7 @@ use cctui_server_kernel::authz::Authz::{Authenticated, Scope as ScopeAz};
 use cctui_server_kernel::routing::{delete, erase, get, patch, post};
 
 pub(super) fn register(r: Routes) -> Routes {
-    r.add_minting(
+    r.add_step_up(
         &[Method::POST],
         "/users/{id}/tokens",
         "Mint a token for a user (self or admin).",
@@ -35,7 +35,7 @@ pub(super) fn register(r: Routes) -> Routes {
         Authn::Bearer,
         ScopeAz(auth::Scope::Admin),
     )
-    .add_minting(
+    .add_step_up(
         &[GET, Method::POST],
         "/users/{id}/keys",
         "List or mint a user's API keys (self or admin).",

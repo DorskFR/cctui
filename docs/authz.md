@@ -98,17 +98,17 @@ async fn authorize(ctx, action, id, db) -> Decision {
 
 Self-scoped list queries would additionally `UNION` shared-in rows.
 
-## Recent sign-in before a lasting credential
+## Recent sign-in before a lasting credential or a passkey removal
 
 A POST that hands out a credential outliving a browser session (a key, a token,
-an enrolment, a rotated primary key, a new user) is registered with
-`Routes::add_minting`. A passkey or Cloudflare Access session that signed in more
-than 10 minutes ago gets a `403` with `"code": "step_up_required"`, whether its
-key came as cookie or as bearer. The web client answers with the passkey test
-(`/passkeys/test/*`), which marks the session as signed in afresh, and repeats
-the request. Other kinds of key are lasting credentials already and pass, as
-does everybody on a server without `CCTUI_EXTERNAL_URL` and every user without a
-passkey.
+an enrolment, a rotated primary key, a new user), and a DELETE that removes a
+passkey, is registered with `Routes::add_step_up`. A passkey or Cloudflare
+Access session that signed in more than 10 minutes ago gets a `403` with
+`"code": "step_up_required"`, whether its key came as cookie or as bearer. The
+web client answers with the passkey test (`/passkeys/test/*`), which marks the
+session as signed in afresh, and repeats the request. Other kinds of key are
+lasting credentials already and pass, as does everybody on a server without
+`CCTUI_EXTERNAL_URL` and every user without a passkey.
 
 ### `Principal::Share` deeplink tokens (design only, not built)
 
