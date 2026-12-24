@@ -285,6 +285,10 @@ export class PaneModel extends PaneInputsHolder {
 			return this.stream.subscribe(sid);
 		});
 		$effect(() => this.stream.installVisibilityRefresh());
+		$effect(() => {
+			const history = this.history.data;
+			if (history) untrack(() => void this.stream.restoreUnsent(history));
+		});
 		$effect(() => notify.holdOpen(this.id));
 		$effect(() => {
 			const seq = this.props.focusSeq;

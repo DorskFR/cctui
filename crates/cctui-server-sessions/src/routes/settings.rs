@@ -377,6 +377,16 @@ pub async fn put_settings<S: SessionsContext>(
     Extension(ctx): Extension<AuthContext>,
     Json(body): Json<SettingsPayload>,
 ) -> Result<Json<SettingsPayload>, AppError> {
+    save(&state, &ctx, body).await.map(Json)
+}
+
+/// Check, clean and store a whole settings blob, and tell the machines when it
+/// changes how they run.
+pub(super) async fn save<S: SessionsContext>(
+    state: &S,
+    ctx: &AuthContext,
+    body: SettingsPayload,
+) -> Result<SettingsPayload, AppError> {
     // Upgrade the incoming payload to the current shape before persisting, so
     // stored rows are always current-versioned.
     let mut data = migrate(body.data, body.version);
@@ -389,7 +399,7 @@ pub async fn put_settings<S: SessionsContext>(
         tracing::info!("rejecting settings PUT: {msg}");
         return Err(AppError::new(StatusCode::BAD_REQUEST, msg));
     }
-    clamp_notifications(&state, &mut data).await?;
+    clamp_notifications(state, &mut data).await?;
     clamp_locale(&mut data);
     clamp_session_emoji_prefix(&mut data);
     clamp_auto_resume(&mut data);
@@ -409,15 +419,18 @@ pub async fn put_settings<S: SessionsContext>(
             .fetch_optional(state.pool())
             .await?;
     // A blob is saved whole, so a copy read before another tab's write would
-    // erase that write. Refuse it before anything below acts on it.
-    if let (Some(expected), Some((_, current))) = (&body.revision, &stored)
-        && expected != current
-    {
-        return Err(stale_copy());
+    // erase that write, and one that was never read would erase them all.
+    // Refuse both before anything below acts on it.
+    if let Some((_, current)) = &stored {
+        match &body.revision {
+            None => return Err(unread_copy()),
+            Some(expected) if expected != current => return Err(stale_copy()),
+            Some(_) => {}
+        }
     }
     let prev = stored.map(|(data, _)| data);
     if touches_safety(&mut data, prev.as_ref())?
-        && !cctui_server_kernel::auth::is_human_credential(state.pool(), &ctx).await?
+        && !cctui_server_kernel::auth::is_human_credential(state.pool(), ctx).await?
     {
         return Err(AppError::new(
             StatusCode::FORBIDDEN,
@@ -432,23 +445,8 @@ pub async fn put_settings<S: SessionsContext>(
 
     state.plugin_host_token_reconcile(ctx.user_id, prev.as_ref(), &mut data).await?;
 
-    // The revision check above can race a concurrent write; the conditional
-    // update closes it. Without a revision the write is unconditional.
-    let (version, mut data, revision) = sqlx::query_as::<_, (i32, Value, String)>(
-        "INSERT INTO user_settings (user_id, version, data, updated_at) \
-         VALUES ($1, $2, $3, now()) \
-         ON CONFLICT (user_id) DO UPDATE \
-         SET version = EXCLUDED.version, data = EXCLUDED.data, updated_at = now() \
-         WHERE $4::text IS NULL OR user_settings.updated_at::text = $4 \
-         RETURNING version, data, updated_at::text",
-    )
-    .bind(ctx.user_id)
-    .bind(CURRENT_VERSION)
-    .bind(data)
-    .bind(body.revision.as_deref())
-    .fetch_optional(state.pool())
-    .await?
-    .ok_or_else(stale_copy)?;
+    let (version, mut data, revision) =
+        store(state.pool(), ctx.user_id, &data, body.revision.as_deref()).await?;
     cctui_server_kernel::execution_settings::note_scrub_settings_written(ctx.user_id);
 
     // Live-push a fresh Reconcile to every machine the user owns the instant the
@@ -466,7 +464,7 @@ pub async fn put_settings<S: SessionsContext>(
                 });
         for machine_id in machines {
             if let Err(err) =
-                crate::targets::daemon::reconcile::push_reconcile(&state, machine_id).await
+                crate::targets::daemon::reconcile::push_reconcile(state, machine_id).await
             {
                 tracing::debug!(%machine_id, %err, "push_reconcile after harnessMode change failed");
             }
@@ -474,7 +472,37 @@ pub async fn put_settings<S: SessionsContext>(
     }
 
     state.plugin_host_token_strip(&mut data);
-    Ok(Json(SettingsPayload { version, data, revision: Some(revision) }))
+    Ok(SettingsPayload { version, data, revision: Some(revision) })
+}
+
+/// Replace the stored blob and keep the one it replaces, both or neither. The
+/// caller's look at the revision can race another write; the condition here
+/// closes that. Without a revision only a first row is written.
+async fn store(
+    pool: &sqlx::PgPool,
+    user_id: uuid::Uuid,
+    data: &Value,
+    revision: Option<&str>,
+) -> Result<(i32, Value, String), AppError> {
+    let mut tx = pool.begin().await?;
+    super::settings_history::keep(&mut tx, user_id, revision, data).await?;
+    let saved = sqlx::query_as::<_, (i32, Value, String)>(
+        "INSERT INTO user_settings (user_id, version, data, updated_at) \
+         VALUES ($1, $2, $3, now()) \
+         ON CONFLICT (user_id) DO UPDATE \
+         SET version = EXCLUDED.version, data = EXCLUDED.data, updated_at = now() \
+         WHERE user_settings.updated_at::text = $4 \
+         RETURNING version, data, updated_at::text",
+    )
+    .bind(user_id)
+    .bind(CURRENT_VERSION)
+    .bind(data)
+    .bind(revision)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(stale_copy)?;
+    tx.commit().await?;
+    Ok(saved)
 }
 
 /// What the user's sessions are held to. A session can reach its machine's key,
@@ -492,6 +520,15 @@ const SAFETY_KEYS: [&str; 7] = [
 fn touches_safety(data: &mut Value, stored: Option<&Value>) -> Result<bool, AppError> {
     let deny_rules = crate::deny_rules::settle(data, stored)?;
     Ok(deny_rules || SAFETY_KEYS.iter().any(|k| data.get(k) != stored.and_then(|s| s.get(k))))
+}
+
+/// Not `409`: a client answers that by saving again, and an older page would
+/// then put its own copy over the stored one.
+fn unread_copy() -> AppError {
+    AppError::new(
+        StatusCode::PRECONDITION_REQUIRED,
+        "nothing was saved: this page or program never read your settings. Reload it, or update it",
+    )
 }
 
 fn stale_copy() -> AppError {

@@ -1,6 +1,7 @@
 import { browser } from "$app/env";
 import { api, ApiError } from "./api";
 import { auth } from "./auth.svelte";
+import { backendHealth } from "./backendHealth.svelte";
 import {
   clampLocale,
   locale as localeStore,
@@ -10,6 +11,7 @@ import { theme } from "./theme.svelte";
 import { preferenceFrom, type ThemeChoice } from "@dorsk/tsumikit";
 import { fontScale, nearestLevel } from "./fontscale.svelte";
 import { notify } from "./notify.svelte";
+import type { SettingsHistory } from "@bindings/SettingsHistory";
 import type { SettingsPayload } from "@bindings/SettingsPayload";
 import type { NotificationSettings } from "@bindings/NotificationSettings";
 import type { NotificationStage } from "@bindings/NotificationStage";
@@ -973,6 +975,10 @@ function migrate(data: unknown, version: number): Partial<SettingsState> {
   return d;
 }
 
+/** How long after a failed read the settings are read again. */
+const RELOAD_FIRST_MS = 5_000;
+const RELOAD_LAST_MS = 60_000;
+
 function snapshot(state: object): Record<string, unknown> {
   return JSON.parse(JSON.stringify(state)) as Record<string, unknown>;
 }
@@ -986,6 +992,11 @@ class Settings {
   /** The server row this tab last read or wrote, and what it held then. */
   private revision: string | undefined;
   private base: Record<string, unknown> | null = null;
+  /** The server's copy was read here. Until then `base` is the cached copy this
+   *  page started with, and nothing is saved over a row nobody has seen. */
+  private read = false;
+  private retryIn = RELOAD_FIRST_MS;
+  private reload: ReturnType<typeof setTimeout> | null = null;
   // Save indicator for the Settings screen: `pending` while a debounced PUT is
   // queued or in flight, `saved` once the server acknowledged it (with the
   // time), `error` when the PUT failed (the local cache still holds the value).
@@ -1007,6 +1018,8 @@ class Settings {
       } catch {
         this.state = mergeDefaults(null);
       }
+      this.base = snapshot(this.state);
+      backendHealth.onRecover(() => this.resync());
       notify.applyPersisted(this.state.display.notifyEnabled, this.state.notifications.sound);
       const flush = () => this.flush();
       window.addEventListener("pagehide", flush);
@@ -1021,10 +1034,11 @@ class Settings {
 
   /** Pull the server copy once auth is known, run the migration chain, merge
    *  over defaults, and refresh the cache. Tolerates failure (401/offline) by
-   *  keeping the cached/default state. Safe to call repeatedly; runs once. */
+   *  keeping the cached/default state and trying again later. Safe to call
+   *  repeatedly; runs once. */
   load(): Promise<void> {
     if (!browser || !auth.isAuthed) return Promise.resolve();
-    this.loading ??= this.fetchServerCopy();
+    this.loading ??= this.fetchServerCopy(this.edits);
     return this.loading;
   }
 
@@ -1032,26 +1046,53 @@ class Settings {
    *  would write that back over another tab's changes. Coming back to a tab
    *  re-reads the server copy, unless this tab has a write of its own pending. */
   private resync() {
-    if (!auth.isAuthed || !this.loading || this.saveStatus === "pending") return;
-    void this.fetchServerCopy(this.edits);
+    if (!auth.isAuthed || !this.loading) return;
+    // A change that could not be saved goes first: the server's copy lacks it.
+    if (this.saveStatus === "error" && this.saveError === null) this.scheduleSave();
+    else if (this.saveStatus !== "pending") void this.fetchServerCopy(this.edits);
   }
 
-  private async fetchServerCopy(edits?: number): Promise<void> {
+  private catchUpLater() {
+    if (this.read || this.reload) return;
+    this.reload = setTimeout(() => {
+      this.reload = null;
+      if (!this.read) this.resync();
+    }, this.retryIn);
+    this.retryIn = Math.min(this.retryIn * 2, RELOAD_LAST_MS);
+  }
+
+  /** `edits` is how many changes this page had made when it asked: one made
+   *  since is saved on top of the server's copy instead. */
+  private async fetchServerCopy(edits: number): Promise<void> {
     try {
       const payload = await api.get<SettingsPayload>("/settings");
-      if (edits !== undefined && (edits !== this.edits || this.saveStatus === "pending")) return;
-      const migrated = migrate(
-        payload.data,
-        payload.version ?? CURRENT_VERSION,
-      );
-      this.state = mergeDefaults(migrated);
-      this.agree(payload.revision);
-      this.writeCache();
-      this.applyDisplay();
-      if (this.state.locale) localeStore.set(this.state.locale);
+      if (edits !== this.edits || this.saveStatus === "pending") return;
+      this.adopt(payload);
     } catch {
       // 401 / offline / decode error — keep the cached or default state.
+      this.catchUpLater();
     }
+  }
+
+  private adopt(payload: SettingsPayload) {
+    this.state = mergeDefaults(migrate(payload.data, payload.version ?? CURRENT_VERSION));
+    this.agree(payload.revision);
+    this.writeCache();
+    this.applyDisplay();
+    if (this.state.locale) localeStore.set(this.state.locale);
+  }
+
+  /** What these settings were before each change, newest first. */
+  history(): Promise<SettingsHistory> {
+    return api.get<SettingsHistory>("/settings/history");
+  }
+
+  /** Put an earlier version back. A change made while it is on its way is saved
+   *  on top of it. */
+  async restore(id: number): Promise<void> {
+    const edits = this.edits;
+    const payload = await api.post<SettingsPayload>(`/settings/history/${id}/restore`);
+    if (edits === this.edits) this.adopt(payload);
   }
 
   private writeCache() {
@@ -1065,12 +1106,13 @@ class Settings {
   }
 
   private agree(revision: string | undefined) {
+    this.read = true;
     this.revision = revision;
     this.base = snapshot(this.state);
   }
 
-  /** Another tab saved since this one read. Keep this tab's own changes, take
-   *  the server's copy of every section this tab left alone. */
+  /** Another tab saved since this one read, or this one never read. Keep this
+   *  tab's own changes, take the server's copy of every section it left alone. */
   private async rebase(): Promise<void> {
     const payload = await api.get<SettingsPayload>("/settings");
     const server = snapshot(
@@ -1083,13 +1125,29 @@ class Settings {
       if (JSON.stringify(local[key]) !== JSON.stringify(base[key])) merged[key] = local[key];
     }
     this.state = mergeDefaults(merged as Partial<SettingsState>);
+    this.read = true;
     this.revision = payload.revision;
     this.base = server;
     this.writeCache();
     this.applyDisplay();
   }
 
+  private saveOnServerCopy(keepalive: boolean) {
+    void this.rebase()
+      .then(() => this.sendSave(keepalive, true))
+      .catch((err: unknown) => {
+        if (this.saveTimer) return;
+        this.saveStatus = "error";
+        this.saveError = saveErrorMessage(err);
+        this.catchUpLater();
+      });
+  }
+
   private sendSave(keepalive = false, rebased = false) {
+    if (!this.read) {
+      this.saveOnServerCopy(keepalive);
+      return;
+    }
     const sent = snapshot(this.state);
     const body: SettingsPayload = {
       version: CURRENT_VERSION,
@@ -1109,13 +1167,8 @@ class Settings {
         this.saveError = null;
       })
       .catch((e: unknown) => {
-        if (e instanceof ApiError && e.status === 409 && !rebased) {
-          void this.rebase()
-            .then(() => this.sendSave(keepalive, true))
-            .catch((err: unknown) => {
-              this.saveStatus = "error";
-              this.saveError = saveErrorMessage(err);
-            });
+        if (e instanceof ApiError && (e.status === 409 || e.status === 428) && !rebased) {
+          this.saveOnServerCopy(keepalive);
           return;
         }
         if (this.saveTimer) return;

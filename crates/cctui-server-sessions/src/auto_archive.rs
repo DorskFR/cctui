@@ -106,11 +106,12 @@ pub async fn arm(pool: &sqlx::PgPool, session_id: &str, enabled: bool) -> sqlx::
 }
 
 /// A session armed by [`arm`] has replied since; one armed at spawn has no
-/// arm time and is never held back.
+/// arm time and is never held back. Codex messages are stored without a role.
 const REPLIED_SINCE_ARMED_SQL: &str = "(metadata->>'auto_archive_armed_at' IS NULL \
      OR EXISTS (SELECT 1 FROM stream_events se \
                  WHERE se.session_id = sessions.id AND se.event_type = 'message' \
-                   AND se.payload->>'role' = 'assistant' \
+                   AND (se.payload->>'role' = 'assistant' \
+                        OR se.payload->>'type' = 'agentMessage') \
                    AND se.created_at > (sessions.metadata->>'auto_archive_armed_at')::timestamptz))";
 
 /// A session nested under one being archived, with what it last reported.

@@ -43,6 +43,22 @@ pub(super) fn register(r: Routes) -> Routes {
         Authz::Write,
     )
     .add(
+        &[GET],
+        "/settings/history",
+        "Your earlier settings, newest first.",
+        get(cctui_server_sessions::routes::settings_history::list::<crate::state::AppState>),
+        Authn::Bearer,
+        Authz::Human,
+    )
+    .add(
+        &[Method::POST],
+        "/settings/history/{id}/restore",
+        "Put an earlier version of your settings back.",
+        post(cctui_server_sessions::routes::settings_history::restore::<crate::state::AppState>),
+        Authn::Bearer,
+        Authz::Write,
+    )
+    .add(
         &[Method::POST],
         "/settings/rescrub",
         "Start a privacy scan over your stored events; returns its job.",

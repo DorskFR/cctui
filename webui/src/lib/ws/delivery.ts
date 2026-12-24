@@ -1,4 +1,5 @@
 import type { SendFollowup } from '@bindings/SendFollowup';
+import { unsent, type UnsentMessage } from './unsent';
 import { KeyedListeners, type CommandOutcome, type MessageAck } from './frames';
 
 /** How long to wait for the adapter's delivery result after the server acked
@@ -114,11 +115,6 @@ export class DeliveryTracker {
 		dictated?: boolean,
 		followup?: SendFollowup
 	): boolean {
-		let m = this.sends.get(sid);
-		if (!m) {
-			m = new Map();
-			this.sends.set(sid, m);
-		}
 		const send: TrackedSend = {
 			sid,
 			ts,
@@ -131,8 +127,44 @@ export class DeliveryTracker {
 			attempt: 0,
 			phase: 'pending'
 		};
-		m.set(ts, send);
+		this.track(send);
+		this.keep(send);
 		return this.dispatch(send);
+	}
+
+	/** A message an earlier page could not deliver: red, for the user to send
+	 * again under its old turn id. */
+	restoreSend(sid: string, ts: number, { text, turnId, dictated, followup }: UnsentMessage) {
+		const send: TrackedSend = {
+			sid,
+			ts,
+			text,
+			turnId,
+			dictated,
+			followup,
+			clientMsgId: '',
+			attempt: 0,
+			phase: 'failed',
+			reason: 'the page was closed before it was delivered'
+		};
+		this.track(send);
+		this.keep(send);
+		this.notifyDelivery(sid);
+	}
+
+	private track(send: TrackedSend) {
+		let m = this.sends.get(send.sid);
+		if (!m) {
+			m = new Map();
+			this.sends.set(send.sid, m);
+		}
+		m.set(send.ts, send);
+	}
+
+	/** Survives this page until the server has it. A picked option does not: its
+	 * question comes back by itself, and might be another one by then. */
+	private keep({ sid, ts, text, turnId, dictated, followup, askPicks }: TrackedSend) {
+		if (!askPicks) unsent.keep(sid, { ts, text, turnId, dictated, followup });
 	}
 
 	/** Manually retry a failed send — resets the attempt counter. */
@@ -158,6 +190,7 @@ export class DeliveryTracker {
 			for (const s of m.values()) this.clearTimer(s);
 			this.sends.delete(sid);
 		}
+		unsent.clear(sid);
 		this.notifyDelivery(sid);
 	}
 
@@ -303,6 +336,8 @@ export class DeliveryTracker {
 			this.clearSend(idx.sid, idx.ts);
 			return;
 		}
+		// The server has it: from here a reload loses nothing.
+		unsent.forget(idx.sid, idx.ts);
 		// An ok ack only means the frame was queued toward a daemon. Hold the
 		// send until the adapter reports it actually delivered, so a reply that
 		// reached the wrong daemon goes red instead of vanishing.
@@ -311,11 +346,15 @@ export class DeliveryTracker {
 			const current = this.sends.get(idx.sid)?.get(idx.ts);
 			if (!current || current.clientMsgId !== ack.client_msg_id) return;
 			if (res.ok || res.timedOut) this.clearSend(idx.sid, idx.ts);
-			else this.onAttemptFailed(current, res.error ?? 'the agent did not accept the message');
+			else {
+				this.keep(current);
+				this.onAttemptFailed(current, res.error ?? 'the agent did not accept the message');
+			}
 		});
 	}
 
 	private clearSend(sid: string, ts: number) {
+		unsent.forget(sid, ts);
 		const m = this.sends.get(sid);
 		const send = m?.get(ts);
 		if (send) {

@@ -91,4 +91,51 @@ describe("settings that could not be read", { timeout: 20_000 }, () => {
     expect(settings.state.sessionList.sort).toBe("name");
     expect(put).not.toHaveBeenCalled();
   });
+
+  it("a first save refused because a row was written meanwhile goes onto that row", async () => {
+    const { settings, get, put } = await page();
+    const { ApiError } = await import("./api");
+    get.mockResolvedValueOnce({ version: 1, data: {} }).mockResolvedValue(stored);
+    await settings.load();
+    put.mockRejectedValueOnce(new ApiError(428, "nothing was saved"));
+    settings.setSessionEmojiPrefix(true);
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(put).toHaveBeenCalledTimes(2);
+    const [, body] = put.mock.calls[1] as unknown as Put;
+    expect(body.revision).toBe("r7");
+    expect(body.data.sessionEmojiPrefix).toBe(true);
+    expect(body.data.macros.items).toHaveLength(1);
+  });
+
+  it("coming back to the page saves a change that failed, and does not drop it", async () => {
+    const { settings, get, put } = await page();
+    get.mockResolvedValue(stored);
+    await settings.load();
+    put.mockRejectedValueOnce(new TypeError("offline"));
+    settings.setSessionEmojiPrefix(true);
+    await vi.advanceTimersByTimeAsync(1_000);
+    window.dispatchEvent(new Event("focus"));
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(settings.state.sessionEmojiPrefix).toBe(true);
+    expect(settings.saveStatus).toBe("saved");
+  });
+
+  it("an earlier version put back is what the page goes on from", async () => {
+    const { settings, get, put } = await page();
+    const { api } = await import("./api");
+    get.mockResolvedValue({ version: 1, revision: "r9", data: {} });
+    await settings.load();
+    const post = vi.spyOn(api, "post").mockResolvedValue(stored);
+    await settings.restore(4);
+    expect(post).toHaveBeenCalledWith("/settings/history/4/restore");
+    expect(settings.state.sessionList.sort).toBe("name");
+    expect(put).not.toHaveBeenCalled();
+
+    settings.setSessionEmojiPrefix(true);
+    await vi.advanceTimersByTimeAsync(1_000);
+    const [, body] = put.mock.calls[0] as unknown as Put;
+    expect(body.revision).toBe("r7");
+  });
 });
