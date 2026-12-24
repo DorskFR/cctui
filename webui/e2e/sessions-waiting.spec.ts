@@ -88,6 +88,15 @@ for (const [name, size] of [
 			const app = await open(page, []);
 			await expect(bell(page)).toBeVisible();
 			await expect(bell(page)).not.toContainText(/\d/);
+			await test.step('an empty list says so', async () => {
+				await bell(page).click();
+				await expect(page.getByRole('heading', { name: 'Waiting for you' })).toHaveCount(0);
+				await expect(page.getByText('Weekly limit reset')).toBeVisible();
+				await page.waitForTimeout(400);
+				await shot(page, `${name}-empty`);
+				await page.keyboard.press('Escape');
+				await expect(page.getByText('Weekly limit reset')).toBeHidden();
+			});
 			app.set(ITEMS().slice(0, 1));
 			app.push({ type: 'permission_request', session_id: at(1), request_id: 'r1', tool_name: 'Bash', description: 'Bash', input_preview: '{}' });
 			await expect(bell(page)).toContainText('1');
@@ -149,13 +158,5 @@ for (const [name, size] of [
 			expect(app.sent.filter((f) => f.type === 'permission_response')).toHaveLength(0);
 		});
 
-		test('an empty list says so', async ({ page }) => {
-			await open(page, []);
-			await bell(page).click();
-			await expect(page.getByRole('heading', { name: 'Waiting for you' })).toHaveCount(0);
-			await expect(page.getByText('Weekly limit reset')).toBeVisible();
-			await page.waitForTimeout(400);
-			await shot(page, `${name}-empty`);
-		});
 	});
 }

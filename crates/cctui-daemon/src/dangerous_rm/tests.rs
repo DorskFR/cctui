@@ -139,6 +139,8 @@ fn a_here_document_is_text_unless_a_shell_reads_it() {
         ("<< 'EOF'", "EOF", "EOF "),
         ("<<-\"END\"", "\t\tEND", " END"),
         ("<<\\E.1", "E.1", "E"),
+        ("<<'END OF FILE'", "END OF FILE", "END OF"),
+        ("<<A\"; b\"C", "A; bC", "A"),
     ];
     let bodies = ["rm -rf /", "it's\nrm $X", "1) ; rm ~\n\"", "$((1 << 2)) rm /", "<<EOF\nrm /etc"];
     let mut cases = 0;
@@ -151,6 +153,19 @@ fn a_here_document_is_text_unless_a_shell_reads_it() {
                 ("bash ", "", true),
                 ("cat ", " | sudo /bin/sh -s", true),
                 ("ssh host ", "", true),
+                ("sudo -s ", "", true),
+                ("sudo -u x -i ", "", true),
+                ("doas -s ", "", true),
+                ("timeout 5 su ", "", true),
+                ("$SHELL ", "", true),
+                ("docker exec -i c ash ", "", true),
+                ("docker run -i alpine ", "", true),
+                ("podman exec -i c ", "", true),
+                ("at now ", "", true),
+                ("sudo chroot /m ", "", true),
+                ("nsenter -t 1 ", "", true),
+                ("timeout 5 chroot /m ", "", true),
+                ("systemd-run --pipe -S ", "", true),
             ] {
                 let doc = format!("{before}{word}{after}\n{no_end}\n{body}\n{end}");
                 let found = |line: &str| dangerous_removal(line, Some(CWD)).map(|d| d.target);
@@ -168,6 +183,19 @@ fn a_here_document_is_text_unless_a_shell_reads_it() {
         }
         let open = format!("cat {word}\nrm -rf /\n{no_end}");
         assert!(dangerous_removal(&open, None).is_some(), "{open:?}");
+    }
+    for (line, seen) in [
+        ("cat <<'E' |\nrm /\nE\nbash", true),
+        ("cat <<'E' |\nrm /\nE\n\ntee x |\n  sudo sh", true),
+        ("cat <<'E' |\nrm /\nE\ntee x\nbash y", false),
+        ("cat <<'E' ||\nrm /\nE\nbash y", false),
+        ("{ cat <<'E'\nrm /\nE\n} | bash", true),
+        ("for i in 1; do cat <<'E'\nrm /\nE\ndone | ssh h", true),
+        ("{ cat <<'E'\nrm /\nE\n} | tee x", false),
+        ("{\nbash\n} <<'E'\nrm /\nE", true),
+        ("{\ncat\n} <<'E'\nrm /\nE", false),
+    ] {
+        assert_eq!(dangerous_removal(line, None).is_some(), seen, "{line:?}");
     }
     let two = "cat <<A - <<B\nrm /\nB\nA\nrm /\nB\n";
     assert_eq!(dangerous_removal(two, None), None);
@@ -200,6 +228,288 @@ fn what_a_text_makes_the_shell_run_is_a_command() {
     }
 }
 
+/// The only variable that may be a target is one the shell surely holds a new file in: set once in
+/// the whole command, by `mktemp` alone, by a command of its own that runs whatever comes before.
+/// Every way to set it with every way to use it, and what may stand between or around.
+#[test]
+#[allow(clippy::literal_string_with_formatting_args)]
+fn a_variable_is_a_new_file_only_when_that_is_sure() {
+    let sets = [
+        ("M=$(mktemp)", true),
+        ("M=\"$(/usr/bin/mktemp -d /tmp/a.XXX)\"", true),
+        ("N=1 M=$(/bin/mktemp -t a_1 --suffix=.md)", true),
+        ("cd /w && ls; M=$(mktemp)", true),
+        ("(ls; ls) | cat\nM=$(mktemp)", true),
+        ("for f in {a,b}; do if ls; then ls; fi; done 2>&1; M=$(mktemp)", true),
+        ("case x in (a|b) ls;; c) ls;; esac; M=$(mktemp)", true),
+        ("f() { ls; }; M=$(mktemp) || exit 1", true),
+        ("M=$(mktemp -d) && ls && ls 2>&1", true),
+        ("ls && M=$(mktemp)", true),
+        ("[ -f x ] && [[ -f y ]] && cp {a,b} x {c,d}/{e,f}; M=$(mktemp)", true),
+        ("ls &&\n# it's\n\nM=$(mktemp) && ls", true),
+        ("ls | ls && \\\n  ls \\\n -l; M=$(mktemp)", true),
+        ("if ls; then { ls; } fi; f() { ls {a,{b,c}}; }; M=$(mktemp)", true),
+        ("find . -exec ls {} +; export A B=c; M=$(mktemp)", true),
+        // It may not run, or not in this shell.
+        ("ls |&\nM=$(mktemp)", false),
+        ("ls |& M=$(mktemp)", false),
+        ("M=$(mktemp) |& ls", false),
+        ("false && M=$(mktemp) | ls", false),
+        ("false && (M=$(mktemp))", false),
+        ("false && M=$(mktemp) & ls", false),
+        ("false && { echo }; M=$(mktemp); echo {; }", false),
+        ("false && { echo a}; M=$(mktemp); echo {; }", false),
+        ("false && { ls; }x; M=$(mktemp); echo {; }", false),
+        ("false ||\nM=$(mktemp)", false),
+        ("(M=$(mktemp); ls)", false),
+        ("{ M=$(mktemp); }", false),
+        ("f() { M=$(mktemp); }", false),
+        ("if x; then M=$(mktemp); fi", false),
+        ("while x; do M=$(mktemp); done", false),
+        ("case a in b) M=$(mktemp);; esac", false),
+        ("M=$(mktemp) | ls", false),
+        ("ls | M=$(mktemp)", false),
+        ("M=$(mktemp) & ls", false),
+        ("M=$(mktemp) && { ls; ls; } & ls", false),
+        ("(ls } ; M=$(mktemp))", false),
+        ("while x; do\n'done'; M=$(mktemp); done", false),
+        ("M=$(mktemp) ls", false),
+        ("M=$(mktemp); M=$(mktemp)", false),
+        ("env M=$(mktemp)", false),
+        ("export M=$(mktemp)", false),
+        ("echo {a,b} M=$(mktemp)", false),
+        ("\"M=$(mktemp)\"", false),
+        // It holds something else.
+        ("M='$(mktemp)'", false),
+        ("M=$(mktemp || echo /)", false),
+        ("M=$(echo mktemp)", false),
+        ("M=$(mktemp --help)", false),
+        ("M=$(mktemp -d \"/etc x.XXXX\")", false),
+        ("M=$(mktemp -d '/etc x.XXXX')", false),
+        ("M=$(mktemp -d /etc\\ x.XXXX)", false),
+        ("M=$(mktemp -d \"$X\")", false),
+        ("M=$(mktemp -d $X)", false),
+        ("M=$(mktemp -d ~/x.XXXX)", false),
+        ("M=$(mktemp -d /*/x.XXXX)", false),
+        ("M=$(./mktemp)", false),
+        ("M=$(/opt/x/mktemp /)", false),
+        ("PATH=/x:$PATH; M=$(mktemp)", false),
+        ("TMPDIR=\"/etc x\"; M=$(mktemp)", false),
+        (": ${TMPDIR:=/etc x}; M=$(mktemp)", false),
+        ("M=/$(mktemp)", false),
+        ("M=$(mktemp)/..", false),
+        ("mktemp() { echo /; }; M=$(mktemp)", false),
+        ("alias mktemp=pwd; M=$(mktemp)", false),
+        ("M=/dev/shm/a", false),
+        ("M=/tmp/a.$$", false),
+        ("M=$HOME/a", false),
+        ("N=$(mktemp)", false),
+        ("true", false),
+    ];
+    let uses = [
+        ("rm $M", true),
+        ("rm -rf \"$M\" a", true),
+        ("rm ${M}", true),
+        ("ls -M && ls /M --M-file ${M%x} ${M:?} && date +%M; rm $M", true),
+        ("rm -rf $M/a/b.json \"${M}/c\"", true),
+        ("rm -rf $M/tmp/a", true),
+        ("cat > $M <<'EOF'\nit's\nEOF\ngit commit -F $M; rm $M", true),
+        ("rm $M/*", false),
+        ("rm $M/a*", false),
+        ("rm $M.txt", false),
+        ("rm -rf \"$M\"/", false),
+        ("rm -rf $M//etc", false),
+        ("rm -rf $M/./etc", false),
+        ("rm -rf $M/../../home", false),
+        ("rm -rf $M/tmp", false),
+        ("rm -rf $M/var/lib", false),
+        ("rm -rf $M/home/x/y", false),
+        ("rm -rf $M{,/../../etc}", false),
+        ("rm -rf $M/a{,/../../../etc}", false),
+        ("rm /$M", false),
+        ("rm $M $L", false),
+        ("rm $M$L", false),
+        ("rm ${M%x}", false),
+        ("rm ${M:-/}", false),
+        ("(rm $M)", false),
+        ("for f in a; do rm $M; done", false),
+        ("clean() { rm $M; }; clean", false),
+        ("ssh h <<'EOF'\nrm $M\nEOF", false),
+        ("ls <<EOF\n$(rm $M)\nEOF", false),
+    ];
+    let between = [
+        "M=",
+        "M=/",
+        "M=/ ls",
+        "M+=/x",
+        "M[1]=x",
+        "unset M",
+        "for M in a; do ls; done",
+        "if x; then export M=/; fi",
+        "x && command export M=/",
+        "eval x=1",
+        "command eval \"$x\"",
+        "source ./env.sh",
+        "true && . ./env.sh",
+        "read x",
+        "while read -r x<f; do ls; done",
+        "read -r M<f",
+        "read M<<<x",
+        "mapfile -t x",
+        "printf -v x y",
+        "printf -v$x y",
+        "X=M; ls",
+        "declare -n R=M; R=/",
+        "declare -n $x=y",
+        "export \"$x=/\"",
+        "builtin cd",
+        ": ${M:=/}",
+        "ls $((M=1))",
+        "((--M))",
+        "IFS=:",
+        "bash <<'E'\nls\nE",
+        "ssh h <<E\nls\nE",
+        "bash <<< ls",
+        "$x",
+        "E=source; $E ./env.sh",
+        "true && command $x",
+        "if $x; then ls; fi",
+        "2>f . ./env.sh",
+        "ls && \\\n . ./env.sh",
+        "`ls`",
+        "trap '. ./env.sh' DEBUG",
+        "trap 'ls' EXIT",
+        "shopt -s expand_aliases\nalias x=.\nx ./env.sh",
+        "enable -f x y",
+        "hash -p /x y",
+        "export A\"\"B=/",
+        "export A{B,C}=/",
+        "export $(cat .env)",
+        "export A=$x",
+        "declare -g A=b",
+        "readonly 'A=b'",
+        "A\\\nB=/",
+        "A\\B=/",
+        "ev\\\nal \"$x\"",
+        "echo {; }",
+        "{source,./env.sh}",
+        "true && {source,./env.sh}",
+        "ls & {source,./env.sh}",
+        "x=1 command {source,./env.sh}",
+        "if {source,./env.sh}; then ls; fi",
+        "ls && \\\n {source,./env.sh}",
+        "ev{al,x} y",
+        "ev?l \"$x\"",
+        "[e]val x",
+        "echo }",
+    ];
+    let mut cases = 0;
+    let mut wrong = Vec::new();
+    let mut check = |line: String, refused: bool| {
+        cases += 1;
+        if dangerous_removal(&line, None).is_some() != refused {
+            wrong.push((line, refused));
+        }
+    };
+    for (set, sure) in sets {
+        for (usage, passes) in uses {
+            // It may have been skipped: then a path behind it stands alone.
+            let skipped = set.starts_with("ls &&") && usage.contains("$M/");
+            check(format!("{set}; {usage}"), !(sure && passes && !skipped));
+            check(format!("{usage}\n{set}"), true);
+        }
+        for other in between {
+            check(format!("{set}\n{other}\nrm $M"), true);
+            check(format!("{set}\nrm $M\n{other}"), true);
+            check(format!("{other}\n{set}\nrm $M"), true);
+        }
+    }
+    for line in [
+        "git add -A && M=$(mktemp) && cat > $M <<'E' && git commit -F $M && rm $M\nit's\nE",
+        "body=$(mktemp); gh pr edit --body-file $body; rm $body",
+        "D=$(mktemp -d) && ls && rm -rf $D && ls",
+        "d=$(mktemp -d); rm -rf $d",
+    ] {
+        check(line.to_owned(), false);
+    }
+    for name in ["PWD", "HOME", "USER", "LC_ALL", "XDG_CACHE_HOME", "CLAUDE_X", "CCTUI_X", "BASH_X"]
+    {
+        check(format!("{name}=$(mktemp -d); cd ~; rm -rf ${name}"), true);
+        check(format!("X{name}=$(mktemp -d); cd ~; rm -rf $X{name}"), false);
+    }
+    // Only a name of one letter is surely empty when its assignment was skipped.
+    for (name, refused) in
+        [("D", false), ("d", false), ("_", true), ("TMP", true), ("kubeconfig", true)]
+    {
+        check(format!("false && {name}=$(mktemp -d); rm -rf ${name}"), refused);
+        check(format!("false && {name}=$(mktemp -d); rm -rf ${name}/a"), true);
+        check(format!("false && {name}=$(mktemp -d); rm -rf ${name}/etc/ssh"), true);
+        check(format!("false || {name}=$(mktemp -d); rm -rf ${name}"), true);
+    }
+    assert!(wrong.is_empty(), "{} of {cases}: {:#?}", wrong.len(), &wrong[..wrong.len().min(20)]);
+    println!("akashi: {{\"cases\": {cases}, \"complete\": true}}");
+}
+
+/// Lines in which a variable that looks like a new file is, or may be, something else: refused as
+/// they stand, and with `mktemp` for the harmless path.
+#[test]
+#[allow(clippy::literal_string_with_formatting_args)]
+fn a_variable_that_may_be_something_else_is_refused() {
+    for line in [
+        "false && HOME=/tmp/x; rm -rf $HOME",
+        "false && PWD=/tmp/x; rm -rf $PWD",
+        "(HOME=/tmp/x; ls); rm -rf $HOME",
+        "HOME=/tmp/x | ls; rm -rf $HOME",
+        "HOME=/tmp/x & rm -rf $HOME",
+        "env HOME=/tmp/x; rm -rf $HOME",
+        "case a in b) HOME=/tmp/x;; esac; rm -rf $HOME",
+        "f() { local HOME=/tmp/x; }; f; rm -rf $HOME",
+        "D=/tmp/a; if x; then export D=/; fi; rm -rf $D",
+        "D=/tmp/a; x && command export D=/; rm -rf $D",
+        "D=/tmp/a; eval D=/; rm -rf $D",
+        "D=/tmp/a; eval \"x=1; D=/\"; rm -rf $D",
+        "D=/tmp/a; . ./env.sh; rm -rf $D",
+        "D=/tmp/a; source ./env.sh; rm -rf $D",
+        "D=/tmp/a; read -r D<f; rm -rf $D",
+        "D=/tmp/a; read -r D<<</; rm -rf $D",
+        "D=/tmp/a; mapfile -t D<f; rm -rf $D",
+        "D=/tmp/a; printf -vD /; rm -rf $D",
+        "D=/tmp/a; X=D; read $X < f; rm -rf $D",
+        "D=/tmp/a; X=D; printf -v $X /; rm -rf $D",
+        "D=/tmp/a; declare -n R=D; R=/; rm -rf $D",
+        "D=/tmp/a; declare -n D=X; rm -rf $D",
+        "D=/tmp/a; clean(){ rm -rf $D; }; D=/; clean",
+        "D=/tmp/a; while x; do rm -rf $D; D=$HOME; done",
+        "D=/; bash <<'E'\nD=/tmp/a\nE\nrm -rf $D",
+        "D=$HOME; ssh h <<'E'\nD=/tmp/a\nE\nrm -rf $D",
+        "D=/; ssh h <<EOF\nD=/tmp/a\nrm -rf $D\nEOF",
+        "ssh h <<EOF\nHOME=/tmp/a\nrm -rf $HOME\nEOF",
+        "D=\"$HOME/Documents/cctui\"; rm -rf \"$D\"",
+        "D=~/Documents; rm -rf $D",
+        "D=/tmp/a; rm -rf $D/../../home",
+        "D=/usr/../etc; rm -rf $D",
+        "D=//etc; rm -rf $D",
+        "D=$HOME/../dorsk; rm -rf $D",
+        "D=../cctui; rm -rf $D",
+        "D=/tmp/a; rm -rf $D/..",
+        "IFS=:; D=/tmp/a:/etc; rm -rf $D",
+        "HOME=/; D=$HOME/etc; rm -rf $D",
+        "unset HOME; D=$HOME/etc; rm -rf $D",
+        "D=/tmp/a; rm -rf $D{,/../../etc}",
+        "D=/tmp/a; rm -rf $D/var/lib",
+        "false && D=/tmp/x; rm -rf $D/var/lib",
+        "(D=/tmp/x); rm -rf $D/usr/lib",
+        "f() { D=/tmp/x; }; rm -rf $D/usr/lib",
+        "true || D=/tmp/x; rm -rf $D/etc/ssh",
+        "D=/tmp/a; rm -rf $D/home/dorsk",
+    ] {
+        let made = line.replace("/tmp/a", "$(mktemp -d)").replace("/tmp/x", "$(mktemp -d)");
+        for line in [line, &made] {
+            assert!(dangerous_removal(line, Some(CWD)).is_some(), "{line:?}");
+        }
+    }
+}
+
 /// A comment ends with its line; a `#` inside a word begins none.
 #[test]
 fn a_comment_is_no_command() {
@@ -210,6 +520,10 @@ fn a_comment_is_no_command() {
         ("a#b; rm -rf /", true),
         ("rm a#b /", true),
         ("rm a # /", false),
+        ("echo {#,b}; rm -rf /", true),
+        ("echo a{b,c}#d; rm -rf /", true),
+        ("(# it's; rm /\nrm /)", true),
+        ("{ # rm /\nls; }", false),
     ] {
         assert_eq!(dangerous_removal(line, None).is_some(), seen, "{line:?}");
     }

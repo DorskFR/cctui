@@ -110,44 +110,46 @@ test('an admin reaches both pages from the settings navigation, each reading its
 	await expect(bob(page)).toHaveCount(0);
 });
 
-for (const [from, to] of [
-	['/settings/instance#instance-users', 'users'],
-	['/settings/instance#instance-users-list', 'users'],
-	['/settings/instance#instance-dispatchers', 'dispatchers'],
-	['/settings#instance-users', 'users'],
-	['/settings#dispatchers', 'dispatchers'],
-	['/settings#access', 'users'],
-	['/access', 'users'],
-	['/dispatchers', 'dispatchers']
-]) {
-	test(`the old link ${from} lands on /settings/${to}`, async ({ page }) => {
-		await stubServer(page, 'admin');
-		await page.goto(from);
-		await expect(page).toHaveURL(new RegExp(`/settings/${to}$`));
-		await expect(to === 'users' ? bob(page) : worker(page)).toBeVisible();
-	});
-}
+// Which anchor goes where is settings.logic.test.ts; here, each page that forwards.
+test('the old links land on the pages of their own', async ({ page }) => {
+	await stubServer(page, 'admin');
+	for (const [from, to] of [
+		['/settings/instance#instance-users', 'users'],
+		['/settings#instance-users', 'users'],
+		['/settings#dispatchers', 'dispatchers'],
+		['/access', 'users'],
+		['/dispatchers', 'dispatchers']
+	]) {
+		await test.step(`${from} lands on /settings/${to}`, async () => {
+			await page.goto(from);
+			await expect(page).toHaveURL(new RegExp(`/settings/${to}$`));
+			await expect(to === 'users' ? bob(page) : worker(page)).toBeVisible();
+		});
+	}
+});
 
-for (const url of [
-	'/settings/users',
-	'/settings/dispatchers',
-	'/settings/instance#instance-users-list',
-	'/settings/instance#instance-dispatchers'
-]) {
-	test(`a non-admin opening ${url} gets no nav entry, no panel and no request`, async ({ page }) => {
-		await page.setViewportSize({ width: 1280, height: 900 });
-		const calls = await stubServer(page, 'user');
-		await page.goto(url);
-		await expect(page).toHaveURL(/\/settings\/accounts#profile$/);
-		await expect(nav(page, 'accounts')).toBeVisible();
-		await page.waitForLoadState('networkidle');
-		for (const slug of ['instance', 'users', 'dispatchers']) {
-			await expect(nav(page, slug)).toHaveCount(0);
-			await expect(pane(page, slug)).toHaveCount(0);
-		}
-		expect(calls).toEqual([]);
-	});
-}
+test('a non-admin opening an admin page gets no nav entry, no panel and no request', async ({ page }) => {
+	await page.setViewportSize({ width: 1280, height: 900 });
+	const calls = await stubServer(page, 'user');
+	for (const url of [
+		'/settings/users',
+		'/settings/dispatchers',
+		'/settings/instance#instance-users-list',
+		'/settings/instance#instance-dispatchers'
+	]) {
+		await test.step(url, async () => {
+			await page.goto(url);
+			await expect(page).toHaveURL(/\/settings\/accounts#profile$/);
+			await expect(nav(page, 'accounts')).toBeVisible();
+			await page.waitForLoadState('networkidle');
+			for (const slug of ['instance', 'users', 'dispatchers']) {
+				await expect(nav(page, slug)).toHaveCount(0);
+				await expect(pane(page, slug)).toHaveCount(0);
+			}
+			expect(calls).toEqual([]);
+		});
+	}
+});
 
 test('a new key stays up until it is closed, and does not come back after leaving the page', async ({ page }) => {
 	await page.setViewportSize({ width: 1280, height: 900 });

@@ -106,57 +106,42 @@ async fn put(
     path: &str,
     head: &[u8],
     body: Vec<u8>,
-) -> anyhow::Result<()> {
+) -> Vec<u8> {
     if !health.auth.control_ok(head) {
-        conn.write_all(&json_response(403, r#"{"error":"control token required"}"#)).await?;
-        return Ok(());
+        return json_response(403, r#"{"error":"control token required"}"#);
     }
     let Some(body) = read_body(conn, head, body).await else {
-        conn.write_all(&json_response(413, r#"{"error":"body missing or too large"}"#)).await?;
-        return Ok(());
+        return json_response(413, r#"{"error":"body missing or too large"}"#);
     };
     let target = if path == "/policy" {
         if serde_json::from_slice::<PolicyConfig>(&body).is_err() {
-            conn.write_all(&json_response(400, r#"{"error":"not a policy document"}"#)).await?;
-            return Ok(());
+            return json_response(400, r#"{"error":"not a policy document"}"#);
         }
         &health.policy_path
     } else {
         if std::str::from_utf8(&body).is_err() {
-            conn.write_all(&json_response(400, r#"{"error":"not UTF-8"}"#)).await?;
-            return Ok(());
+            return json_response(400, r#"{"error":"not UTF-8"}"#);
         }
         &health.private_allow_path
     };
     if let Err(e) = write_atomically(target, &body) {
         tracing::error!("writing {}: {e}", target.display());
-        conn.write_all(&json_response(500, r#"{"error":"write failed"}"#)).await?;
-        return Ok(());
+        return json_response(500, r#"{"error":"write failed"}"#);
     }
     tracing::info!("{path} replaced by the worker ({} bytes)", body.len());
-    conn.write_all(&json_response(200, "{}")).await?;
-    Ok(())
+    json_response(200, "{}")
 }
 
-async fn dispatch_env(
-    conn: &mut TcpStream,
-    peer: IpAddr,
-    health: &Health,
-    head: &[u8],
-) -> anyhow::Result<()> {
+async fn dispatch_env(peer: IpAddr, health: &Health, head: &[u8]) -> Vec<u8> {
     if !peer.to_canonical().is_loopback() && !health.auth.worker_ok(head) {
         let body = r#"{"error":"dispatch env is only served to the pod's loopback or worker"}"#;
-        conn.write_all(&json_response(403, body)).await?;
-        return Ok(());
+        return json_response(403, body);
     }
     let Some(dispatch) = &health.dispatch else {
-        let body = r#"{"error":"this pod has no dispatch identity"}"#;
-        conn.write_all(&json_response(404, body)).await?;
-        return Ok(());
+        return json_response(404, r#"{"error":"this pod has no dispatch identity"}"#);
     };
     let (status, body) = Box::pin(dispatch.env()).await;
-    conn.write_all(&json_response(status, &body)).await?;
-    Ok(())
+    json_response(status, &body)
 }
 
 async fn handle(mut conn: TcpStream, peer: IpAddr, health: &Health) -> anyhow::Result<()> {
@@ -167,30 +152,20 @@ async fn handle(mut conn: TcpStream, peer: IpAddr, health: &Health) -> anyhow::R
     let mut line = text.lines().next().unwrap_or_default().split_whitespace();
     let (method, path) = (line.next().unwrap_or_default(), line.next().unwrap_or_default());
 
-    match (method, path) {
-        ("PUT", "/policy" | "/private-allow") => {
-            return Box::pin(put(&mut conn, health, path, &head, body)).await;
-        }
-        (_, "/dispatch/env") => {
-            return Box::pin(dispatch_env(&mut conn, peer, health, &head)).await;
-        }
-        (_, "/ca.pem") => {
-            let resp = health.ca_pem.as_deref().map_or_else(
-                || json_response(404, r#"{"error":"no per-pod CA: injection is off"}"#),
-                |pem| http_response(200, "application/x-pem-file", pem),
-            );
-            conn.write_all(&resp).await?;
-            return Ok(());
-        }
-        _ => {}
-    }
-
     // `/health` is liveness (the process is up). `/ready` is readiness: it only
     // reports 200 once a policy is actually loaded — until then the proxy is
     // deny-all, which is healthy but not "ready to allow traffic".
-    let response = match path {
-        "/health" => http_response(200, "text/plain", "OK"),
-        "/ready" => ready_response(&health.policy),
+    let response = match (method, path) {
+        ("PUT", "/policy" | "/private-allow") => {
+            Box::pin(put(&mut conn, health, path, &head, body)).await
+        }
+        (_, "/dispatch/env") => Box::pin(dispatch_env(peer, health, &head)).await,
+        (_, "/ca.pem") => health.ca_pem.as_deref().map_or_else(
+            || json_response(404, r#"{"error":"no per-pod CA: injection is off"}"#),
+            |pem| http_response(200, "application/x-pem-file", pem),
+        ),
+        (_, "/health") => http_response(200, "text/plain", "OK"),
+        (_, "/ready") => ready_response(&health.policy),
         _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
     };
     conn.write_all(&response).await?;

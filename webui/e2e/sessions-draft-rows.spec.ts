@@ -1,5 +1,5 @@
 import { type Page, expect, test } from '@playwright/test';
-import { session, stubApi, watch } from './tiles.fixture';
+import { resize, session, stubApi, watch } from './tiles.fixture';
 
 const TITLE = 'nightly rollout';
 
@@ -105,58 +105,35 @@ const measure = (page: Page) =>
 		};
 	});
 
-for (const density of ['compact', 'normal'] as const) {
-	for (const withAccount of [false, true]) {
-		test(`${density} draft rows match session rows ${withAccount ? 'with' : 'without'} an account`, async ({ page }) => {
-			const errors = watch(page);
-			await open(page, density, withAccount);
-			const r = await measure(page);
-			const dump = JSON.stringify(r);
+async function expectLikeSessionRows(page: Page, withAccount: boolean) {
+	const r = await measure(page);
+	const dump = JSON.stringify(r);
 
-			expect(r.framed, dump).toBe(true);
-			expect(r.frames, dump).toBe(1);
-			expect(r.topRadius, dump).toBeGreaterThan(0);
-			expect(r.bottomRadius, dump).toBeGreaterThan(0);
-			for (const g of r.gaps) expect(Math.abs(g), dump).toBeLessThanOrEqual(0.5);
+	expect(r.framed, dump).toBe(true);
+	expect(r.frames, dump).toBe(1);
+	expect(r.topRadius, dump).toBeGreaterThan(0);
+	expect(r.bottomRadius, dump).toBeGreaterThan(0);
+	for (const g of r.gaps) expect(Math.abs(g), dump).toBeLessThanOrEqual(0.5);
 
-			const ref = r.done[0]!;
-			for (const d of r.draft) {
-				expect(Math.abs(d!.x - ref.x), dump).toBeLessThanOrEqual(0.5);
-				expect(Math.abs(d!.w - ref.w), dump).toBeLessThanOrEqual(0.5);
-				expect(Math.abs(d!.h - ref.h), dump).toBeLessThanOrEqual(0.5);
-			}
-
-			for (const x of r.draftMachine) expect(Math.abs(x! - r.doneMachine[0]!), dump).toBeLessThanOrEqual(0.5);
-			for (const a of r.draftAccount) expect(a, dump).toBe(withAccount);
-			for (const t of r.draftTime) expect(t, dump).toMatch(/^\d+\s?m/);
-			for (const t of r.draftTimeTitle) expect(t, dump).toMatch(/^autosaved /);
-			for (const [i, p] of r.draftPreview.entries()) expect(p, dump).toBe(`stage the rollout ${10 + i}`);
-			for (const mdl of r.draftModel) expect(mdl, dump).toBe('opus · high');
-			expect(r.hits.length, dump).toBe(9);
-			for (const h of r.hits) expect(h, dump).toBe(true);
-
-			expect(r.draftsDot, dump).toBe(true);
-			expect(r.draftsLabel, dump).not.toBeNull();
-			expect(Math.abs(r.draftsLabel! - r.doneLabel!), dump).toBeLessThanOrEqual(0.5);
-			expect(errors).toEqual([]);
-		});
+	const ref = r.done[0]!;
+	for (const d of r.draft) {
+		expect(Math.abs(d!.x - ref.x), dump).toBeLessThanOrEqual(0.5);
+		expect(Math.abs(d!.w - ref.w), dump).toBeLessThanOrEqual(0.5);
+		expect(Math.abs(d!.h - ref.h), dump).toBeLessThanOrEqual(0.5);
 	}
-}
 
-for (const width of [412, 360]) {
-	for (const density of ['compact', 'normal'] as const) {
-		test(`${density} draft rows keep session row height and 24px hit targets at ${width}px`, async ({ page }) => {
-			const errors = watch(page);
-			await open(page, density, true, width);
-			const r = await measure(page);
-			const dump = JSON.stringify(r);
+	for (const x of r.draftMachine) expect(Math.abs(x! - r.doneMachine[0]!), dump).toBeLessThanOrEqual(0.5);
+	for (const a of r.draftAccount) expect(a, dump).toBe(withAccount);
+	for (const t of r.draftTime) expect(t, dump).toMatch(/^\d+\s?m/);
+	for (const t of r.draftTimeTitle) expect(t, dump).toMatch(/^autosaved /);
+	for (const [i, p] of r.draftPreview.entries()) expect(p, dump).toBe(`stage the rollout ${10 + i}`);
+	for (const mdl of r.draftModel) expect(mdl, dump).toBe('opus · high');
+	expect(r.hits.length, dump).toBe(9);
+	for (const h of r.hits) expect(h, dump).toBe(true);
 
-			expect(r.framed, dump).toBe(true);
-			for (const d of r.draft) expect(Math.abs(d!.h - r.done[0]!.h), dump).toBeLessThanOrEqual(0.5);
-			for (const h of r.hits) expect(h, dump).toBe(true);
-			expect(errors).toEqual([]);
-		});
-	}
+	expect(r.draftsDot, dump).toBe(true);
+	expect(r.draftsLabel, dump).not.toBeNull();
+	expect(Math.abs(r.draftsLabel! - r.doneLabel!), dump).toBeLessThanOrEqual(0.5);
 }
 
 const actionLayout = (page: Page) =>
@@ -186,42 +163,63 @@ const actionLayout = (page: Page) =>
 	});
 
 for (const density of ['compact', 'normal'] as const) {
-	test(`${density} draft actions line up in one right-aligned column after the model and the age at 1280px`, async ({ page }) => {
+	test(`${density} draft rows match session rows without an account`, async ({ page }) => {
 		const errors = watch(page);
-		await open(page, density, true, 1280);
-		const rows = await actionLayout(page);
-		const dump = JSON.stringify(rows);
-		expect(rows.length, dump).toBe(3);
-		for (const r of rows) {
-			expect(Math.abs(r.group.right - rows[0].group.right), dump).toBeLessThanOrEqual(1);
-			expect(r.model, dump).not.toBeNull();
-			expect(r.group.left, dump).toBeGreaterThanOrEqual(r.model!);
-			expect(r.group.left, dump).toBeGreaterThanOrEqual(r.time!);
-			expect(r.buttons.map((b) => b.name), dump).toEqual(['Launch', 'Edit', 'Discard']);
-		}
-		await page.screenshot({ path: test.info().outputPath(`draft-rows-${density}-1280.png`) });
+		await open(page, density, false);
+		await expectLikeSessionRows(page, false);
 		expect(errors).toEqual([]);
 	});
 
-	test(`${density} draft rows fit 390px with icon-only actions inside the row`, async ({ page }) => {
+	test(`${density} draft rows match session rows with an account, at every width`, async ({ page }) => {
 		const errors = watch(page);
-		await open(page, density, true, 390);
-		const overflow = await page.evaluate(() => document.scrollingElement!.scrollWidth - window.innerWidth);
-		expect(overflow).toBeLessThanOrEqual(0);
-		const rows = await actionLayout(page);
-		const dump = JSON.stringify(rows);
-		for (const r of rows) {
-			expect(r.buttons.map((b) => b.name), dump).toEqual(['Launch', 'Edit', 'Discard']);
-			for (const b of r.buttons) {
-				expect(b.left, dump).toBeGreaterThanOrEqual(r.row.left);
-				expect(b.right, dump).toBeLessThanOrEqual(r.row.right);
-				expect(b.top, dump).toBeGreaterThanOrEqual(r.row.top);
-				expect(b.bottom, dump).toBeLessThanOrEqual(r.row.bottom);
+		await open(page, density, true);
+		await test.step('match session rows', () => expectLikeSessionRows(page, true));
+
+		await test.step('actions line up in one right-aligned column after the model and the age at 1280px', async () => {
+			const rows = await actionLayout(page);
+			const dump = JSON.stringify(rows);
+			expect(rows.length, dump).toBe(3);
+			for (const r of rows) {
+				expect(Math.abs(r.group.right - rows[0].group.right), dump).toBeLessThanOrEqual(1);
+				expect(r.model, dump).not.toBeNull();
+				expect(r.group.left, dump).toBeGreaterThanOrEqual(r.model!);
+				expect(r.group.left, dump).toBeGreaterThanOrEqual(r.time!);
+				expect(r.buttons.map((b) => b.name), dump).toEqual(['Launch', 'Edit', 'Discard']);
 			}
+			await page.screenshot({ path: test.info().outputPath(`draft-rows-${density}-1280.png`) });
+		});
+
+		for (const width of [412, 360]) {
+			await test.step(`keep session row height and 24px hit targets at ${width}px`, async () => {
+				await resize(page, { width, height: 900 });
+				const r = await measure(page);
+				const dump = JSON.stringify(r);
+
+				expect(r.framed, dump).toBe(true);
+				for (const d of r.draft) expect(Math.abs(d!.h - r.done[0]!.h), dump).toBeLessThanOrEqual(0.5);
+				for (const h of r.hits) expect(h, dump).toBe(true);
+			});
 		}
-		const launch = page.locator('[data-journey-key="drafts"]').getByRole('button', { name: 'Launch' }).first();
-		await expect(launch.locator('[data-label]')).toBeHidden();
-		await page.screenshot({ path: test.info().outputPath(`draft-rows-${density}-390.png`) });
+
+		await test.step('fit 390px with icon-only actions inside the row', async () => {
+			await resize(page, { width: 390, height: 900 });
+			const overflow = await page.evaluate(() => document.scrollingElement!.scrollWidth - window.innerWidth);
+			expect(overflow).toBeLessThanOrEqual(0);
+			const rows = await actionLayout(page);
+			const dump = JSON.stringify(rows);
+			for (const r of rows) {
+				expect(r.buttons.map((b) => b.name), dump).toEqual(['Launch', 'Edit', 'Discard']);
+				for (const b of r.buttons) {
+					expect(b.left, dump).toBeGreaterThanOrEqual(r.row.left);
+					expect(b.right, dump).toBeLessThanOrEqual(r.row.right);
+					expect(b.top, dump).toBeGreaterThanOrEqual(r.row.top);
+					expect(b.bottom, dump).toBeLessThanOrEqual(r.row.bottom);
+				}
+			}
+			const launch = page.locator('[data-journey-key="drafts"]').getByRole('button', { name: 'Launch' }).first();
+			await expect(launch.locator('[data-label]')).toBeHidden();
+			await page.screenshot({ path: test.info().outputPath(`draft-rows-${density}-390.png`) });
+		});
 		expect(errors).toEqual([]);
 	});
 }
@@ -263,23 +261,26 @@ const overlaps = (page: Page) =>
 		});
 	});
 
-for (const width of [360, 412, 768, 1280]) {
-	for (const density of ['compact', 'normal'] as const) {
-		test(`${density} draft actions never overlap the row text at ${width}px`, async ({ page }) => {
-			const errors = watch(page);
-			await open(page, density, true, width, LONG_TITLE);
-			const rows = await overlaps(page);
-			const dump = JSON.stringify(rows);
-			expect(rows.length, dump).toBe(3);
-			for (const r of rows) {
-				expect(r.titleHit, dump).toBe(false);
-				expect(r.title.right, dump).toBeLessThanOrEqual(r.group.left);
-				expect(r.textHits, dump).toEqual([]);
-			}
-			await page.screenshot({ path: test.info().outputPath(`draft-rows-${density}-${width}-long.png`) });
-			expect(errors).toEqual([]);
-		});
-	}
+for (const density of ['compact', 'normal'] as const) {
+	test(`${density} draft actions never overlap the row text`, async ({ page }) => {
+		const errors = watch(page);
+		await open(page, density, true, 1280, LONG_TITLE);
+		for (const width of [1280, 768, 412, 360]) {
+			await test.step(`at ${width}px`, async () => {
+				await resize(page, { width, height: 900 });
+				const rows = await overlaps(page);
+				const dump = JSON.stringify(rows);
+				expect(rows.length, dump).toBe(3);
+				for (const r of rows) {
+					expect(r.titleHit, dump).toBe(false);
+					expect(r.title.right, dump).toBeLessThanOrEqual(r.group.left);
+					expect(r.textHits, dump).toEqual([]);
+				}
+				await page.screenshot({ path: test.info().outputPath(`draft-rows-${density}-${width}-long.png`) });
+			});
+		}
+		expect(errors).toEqual([]);
+	});
 }
 
 test('clicking a draft row body opens the spawner prefilled with that draft', async ({ page }) => {

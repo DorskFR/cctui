@@ -19,6 +19,7 @@ for (const [name, size] of [
 	for (const [how, count] of [['one subagent', 1], ['an opened group of six', 6]] as const)
 	test(`archiving a pinned session keeps the page up: ${how}, ${name}`, async ({ page }) => {
 		await page.setViewportSize(size);
+		await page.clock.install();
 		await stubDrawer(page);
 		let archived = false;
 		let asked = 0;
@@ -42,7 +43,16 @@ for (const [name, size] of [
 		await expect(page.getByText('helper 1')).toHaveCount(1);
 		archived = true;
 		push({ type: 'session_deregistered', session_id: parent.id });
-		await expect.poll(() => refreshed, { timeout: 15_000 }).toBeGreaterThan(0);
+		// The list is asked for again two seconds after such a message.
+		await expect
+			.poll(
+				async () => {
+					await page.clock.fastForward(1000);
+					return refreshed;
+				},
+				{ timeout: 15_000 }
+			)
+			.toBeGreaterThan(0);
 		await page.waitForTimeout(500);
 		await expect(page.getByText('coordinator').first()).toBeVisible();
 		await expect(page.getByText(`helper ${count}`)).toHaveCount(1);
