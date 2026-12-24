@@ -420,7 +420,7 @@ async fn as_follow_up<S: SessionsContext>(state: &S, row: &Row) -> sqlx::Result<
             Started::Refused(op.error.unwrap_or_default())
         }
         Ok(_) => Started::Underway,
-        Err(e) => Started::Refused(e.message().to_owned()),
+        Err(e) => Started::Refused(e.into_parts().1.0.error),
     })
 }
 
