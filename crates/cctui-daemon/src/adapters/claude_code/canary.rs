@@ -237,10 +237,10 @@ fn step(
         return Step::Done;
     }
     let Some(job) = job else {
-        if watch.live_since.is_some() && !watch.pinged {
-            return Step::Flag(Verdict::ExitedEarly(None));
+        if watch.live_since.is_some() {
+            return if watch.pinged { Step::Done } else { Step::Flag(Verdict::ExitedEarly(None)) };
         }
-        let stale = watch.live_since.is_none() && now.duration_since(watch.armed_at) >= STALE;
+        let stale = now.duration_since(watch.armed_at) >= STALE;
         return if stale { Step::Done } else { Step::Wait };
     };
     if job.exited {
@@ -320,12 +320,12 @@ pub(super) fn marker_payload(text: &str) -> serde_json::Value {
 }
 
 #[cfg(test)]
+mod every_case;
+#[cfg(test)]
 mod tests {
     use super::*;
 
     const T0_MS: i64 = 1_000_000;
-    const JUST_UNDER: Duration = WINDOW.saturating_sub(Duration::from_secs(1));
-
     fn live(short: &str) -> Observed {
         Observed { short: short.to_owned(), exited: false, detail: None, started_at_ms: None }
     }
@@ -339,22 +339,6 @@ mod tests {
 
     fn never(_: &str) -> bool {
         false
-    }
-
-    #[test]
-    fn a_live_worker_without_any_hook_ping_is_flagged_and_logged_after_the_window() {
-        let (mut c, t0) = armed(None);
-        let roster = [live("abcd1234")];
-        assert!(c.observe(&roster, t0, &never).is_empty());
-        assert!(c.observe(&roster, t0 + JUST_UNDER, &never).is_empty());
-        let notices = c.observe(&roster, t0 + WINDOW, &never);
-        assert_eq!(notices.len(), 1);
-        assert_eq!(notices[0].local_id, "loc-1");
-        assert!(notices[0].text.contains("cctui hooks not loaded"), "{}", notices[0].text);
-        assert!(notices[0].text.contains("/status"), "{}", notices[0].text);
-        assert!(!notices[0].post, "a hookless worker is logged, not posted");
-        assert_eq!(c.flagged("loc-1"), Some(&Verdict::HooksBlocked { spare: false }));
-        assert!(c.observe(&roster, t0 + WINDOW * 2, &never).is_empty(), "flagged once");
     }
 
     #[test]
@@ -407,102 +391,6 @@ mod tests {
     }
 
     #[test]
-    fn hooks_count_as_missing_only_while_the_hook_flag_stands() {
-        let (mut c, t0) = armed(None);
-        let roster = [live("abcd1234")];
-        c.observe(&roster, t0, &never);
-        assert!(!c.hooks_missing("loc-1"), "still inside the window");
-        c.observe(&roster, t0 + WINDOW, &never);
-        assert!(c.hooks_missing("loc-1"));
-        c.ping("claude-1");
-        c.observe(&roster, t0 + WINDOW * 2, &never);
-        assert!(!c.hooks_missing("loc-1"), "a later hook clears it");
-
-        let (mut mcp, t0) = armed(Some("mcp-1"));
-        mcp.ping("claude-1");
-        mcp.observe(&roster, t0, &never);
-        mcp.observe(&roster, t0 + WINDOW, &never);
-        assert!(!mcp.hooks_missing("loc-1"), "a missing MCP relay is not missing hooks");
-    }
-
-    #[test]
-    fn a_session_start_ping_keeps_the_session_healthy() {
-        let (mut c, t0) = armed(None);
-        let roster = [live("abcd1234")];
-        assert!(c.observe(&roster, t0, &never).is_empty());
-        c.ping("claude-1");
-        assert!(c.observe(&roster, t0 + WINDOW * 2, &never).is_empty());
-        assert_eq!(c.flagged("loc-1"), None);
-        assert!(c.watches.is_empty(), "a healthy launch stops being watched");
-    }
-
-    #[test]
-    fn a_ping_by_local_id_counts_too() {
-        let (mut c, t0) = armed(None);
-        c.ping("loc-1");
-        assert!(c.observe(&[live("abcd1234")], t0 + WINDOW, &never).is_empty());
-        assert_eq!(c.flagged("loc-1"), None);
-    }
-
-    #[test]
-    fn hooks_firing_without_a_relay_initialize_flag_the_mcp_server_as_blocked() {
-        let (mut c, t0) = armed(Some("loc-1"));
-        let roster = [live("abcd1234")];
-        c.ping("claude-1");
-        assert!(c.observe(&roster, t0, &never).is_empty());
-        let notices = c.observe(&roster, t0 + WINDOW, &never);
-        assert_eq!(notices.len(), 1);
-        assert!(notices[0].text.contains("cctui MCP server not connected"), "{}", notices[0].text);
-        assert_eq!(c.flagged("loc-1"), Some(&Verdict::McpBlocked));
-    }
-
-    #[test]
-    fn a_relay_that_connects_keeps_the_session_healthy() {
-        let (mut c, t0) = armed(Some("loc-1"));
-        c.ping("claude-1");
-        assert!(c.observe(&[live("abcd1234")], t0 + WINDOW, &|s| s == "loc-1").is_empty());
-        assert_eq!(c.flagged("loc-1"), None);
-    }
-
-    #[test]
-    fn a_late_hook_clears_the_hooks_flag() {
-        let (mut c, t0) = armed(None);
-        let roster = [live("abcd1234")];
-        c.observe(&roster, t0, &never);
-        assert_eq!(c.observe(&roster, t0 + WINDOW, &never).len(), 1);
-        c.ping("claude-1");
-        let notices = c.observe(&roster, t0 + WINDOW * 2, &never);
-        assert_eq!(notices.len(), 1);
-        assert!(notices[0].text.contains("hooks are firing"), "{}", notices[0].text);
-        assert!(!notices[0].post);
-        assert_eq!(c.flagged("loc-1"), None);
-    }
-
-    #[test]
-    fn a_late_relay_clears_the_mcp_flag() {
-        let (mut c, t0) = armed(Some("loc-1"));
-        let roster = [live("abcd1234")];
-        c.ping("claude-1");
-        c.observe(&roster, t0, &never);
-        assert_eq!(c.observe(&roster, t0 + WINDOW, &never).len(), 1);
-        let notices = c.observe(&roster, t0 + WINDOW * 2, &|s| s == "loc-1");
-        assert_eq!(notices.len(), 1);
-        assert!(notices[0].text.contains("MCP server connected"), "{}", notices[0].text);
-        assert!(notices[0].post);
-    }
-
-    #[test]
-    fn the_window_starts_when_the_worker_goes_live_not_at_arm() {
-        let (mut c, t0) = armed(None);
-        assert!(c.observe(&[], t0 + WINDOW * 2, &never).is_empty(), "not listed yet");
-        let roster = [live("abcd1234")];
-        let live_at = t0 + WINDOW * 2;
-        assert!(c.observe(&roster, live_at, &never).is_empty());
-        assert!(c.observe(&roster, live_at + JUST_UNDER, &never).is_empty());
-        assert_eq!(c.observe(&roster, live_at + WINDOW, &never).len(), 1);
-    }
-
-    #[test]
     fn a_worker_that_exits_before_any_hook_reports_its_detail() {
         let (mut c, t0) = armed(None);
         let roster = [Observed {
@@ -518,51 +406,6 @@ mod tests {
             "worker exited before cctui hooks loaded: --mcp-config is disabled by policy"
         );
         assert!(notices[0].post);
-        assert!(c.watches.is_empty());
-    }
-
-    #[test]
-    fn a_dead_listing_from_before_the_relaunch_is_not_this_launch() {
-        let (mut c, t0) = armed(None);
-        let stale = [Observed {
-            short: "abcd1234".into(),
-            exited: true,
-            detail: Some("process gone".into()),
-            started_at_ms: Some(T0_MS - 60_000),
-        }];
-        assert!(c.observe(&stale, t0 + Duration::from_secs(1), &never).is_empty());
-        assert!(c.observe(&[live("abcd1234")], t0 + Duration::from_secs(2), &never).is_empty());
-    }
-
-    #[test]
-    fn a_worker_that_vanishes_after_going_live_without_a_hook_is_reported() {
-        let (mut c, t0) = armed(None);
-        c.observe(&[live("abcd1234")], t0, &never);
-        let notices = c.observe(&[], t0 + Duration::from_secs(3), &never);
-        assert_eq!(notices.len(), 1);
-        assert!(notices[0].text.contains("disableSideloadFlags"), "{}", notices[0].text);
-    }
-
-    #[test]
-    fn a_hookless_spare_posts_nothing_to_the_session_but_still_logs() {
-        let (mut c, t0) = armed(None);
-        c.mark_spare("claude-1");
-        let roster = [live("abcd1234")];
-        let mut seen = Vec::new();
-        seen.extend(c.observe(&roster, t0, &never));
-        seen.extend(c.observe(&roster, t0 + WINDOW, &never));
-        seen.extend(c.observe(&roster, t0 + WINDOW * 2, &never));
-        c.ping("claude-1");
-        seen.extend(c.observe(&roster, t0 + WINDOW * 3, &never));
-        assert_eq!(seen.len(), 2, "flag and clear are both logged: {seen:?}");
-        assert!(seen[0].text.contains("pre-warmed spare"), "{}", seen[0].text);
-        assert!(seen.iter().all(|n| !n.post), "nothing reaches the session: {seen:?}");
-    }
-
-    #[test]
-    fn a_launch_that_never_lists_is_dropped_without_a_notice() {
-        let (mut c, t0) = armed(None);
-        assert!(c.observe(&[], t0 + STALE, &never).is_empty());
         assert!(c.watches.is_empty());
     }
 

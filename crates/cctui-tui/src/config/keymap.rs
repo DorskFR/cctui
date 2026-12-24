@@ -965,6 +965,12 @@ impl Keymap {
         Ok(())
     }
 
+    /// Drop every binding, the user's included, whose action `keep` refuses.
+    pub fn retain(&mut self, keep: impl Fn(ActionId) -> bool) {
+        self.bindings.retain(|_, action| keep(*action));
+        self.sequences.retain(|_, action| keep(*action));
+    }
+
     /// The context's own binding, then its fallbacks. A permission card sits
     /// inside a conversation, so it inherits both; the composer swallows typed
     /// characters and inherits nothing.

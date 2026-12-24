@@ -4417,7 +4417,7 @@ pub async fn resume_session<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
     Path(session_id): Path<String>,
-) -> Result<StatusCode, AppError> {
+) -> Result<(StatusCode, Json<cctui_proto::api::SpawnResponse>), AppError> {
     crate::routes::spawn::authorize_session_launch(&state, &ctx, &session_id).await?;
     // Pass the working_dir so the daemon can resume even after archiving ran
     // `claude rm` (which deletes the on-disk job state.json but keeps the
@@ -4431,6 +4431,13 @@ pub async fn resume_session<S: SessionsContext>(
     let env = state.resume_env_for_session(&session_id).await;
     regrant_spawn_capability(&state, &session_id).await;
 
+    let command_id = uuid::Uuid::new_v4();
+    crate::commands::track_command(
+        state.pending_commands(),
+        command_id,
+        Some(session_id.clone()),
+        None,
+    );
     crate::bus::dispatch(
         &state,
         &session_id,
@@ -4438,10 +4445,12 @@ pub async fn resume_session<S: SessionsContext>(
             local_id: session_id.clone(),
             working_dir,
             env,
+            command_id: Some(command_id),
         },
     )
     .await
     .map_err(|e| {
+        state.pending_commands().remove(&command_id);
         tracing::warn!(%session_id, error = %e, "resume dispatch failed");
         AppError::new(StatusCode::SERVICE_UNAVAILABLE, format!("resume failed: {e}"))
     })?;
@@ -4454,7 +4463,15 @@ pub async fn resume_session<S: SessionsContext>(
             .session(&session_id)
             .detail(serde_json::json!({ "origin": "manual" })),
     );
-    Ok(StatusCode::ACCEPTED)
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(cctui_proto::api::SpawnResponse {
+            command_id,
+            status: "dispatched".into(),
+            account: None,
+            session_id: None,
+        }),
+    ))
 }
 
 /// Make sure a revived session holds a spawn capability before it relaunches, so

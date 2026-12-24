@@ -39,6 +39,7 @@ pub mod search_text;
 pub mod search_types;
 pub mod sessions_types;
 pub mod state_events;
+pub mod step_up;
 pub mod store;
 
 #[cfg(any(test, feature = "test-support"))]

@@ -159,7 +159,7 @@ pub async fn deliver(
         pool,
         bus,
         target_id,
-        AdapterCommand::SendMessage { local_id: target_id.to_owned(), text },
+        AdapterCommand::SendMessage { local_id: target_id.to_owned(), text, message_id: None },
     )
     .await
     {

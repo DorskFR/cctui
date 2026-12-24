@@ -229,7 +229,7 @@ export const ROUTES = [
   { id: "post_sessions_by_id_interrupt", method: "POST", path: "/sessions/{id}/interrupt", summary: "Interrupt a session's current turn.", request: null, response: null, feature: null },
   { id: "get_sessions_by_id_guard", method: "GET", path: "/sessions/{id}/guard", summary: "The session's mirrored workflow-guard step, if the pod reported one.", request: null, response: null, feature: null },
   { id: "post_sessions_by_id_guard_transition", method: "POST", path: "/sessions/{id}/guard/transition", summary: "Ask the session's workflow guard to move to a step.", request: "GuardTransitionRequest", response: "SpawnResponse", feature: null },
-  { id: "post_sessions_by_id_resume", method: "POST", path: "/sessions/{id}/resume", summary: "Resume an exited session.", request: null, response: null, feature: "machine_spawn" },
+  { id: "post_sessions_by_id_resume", method: "POST", path: "/sessions/{id}/resume", summary: "Resume an exited session.", request: null, response: "SpawnResponse", feature: "machine_spawn" },
   { id: "post_sessions_by_id_set_model", method: "POST", path: "/sessions/{id}/set-model", summary: "Change a session's model.", request: null, response: null, feature: null },
   { id: "post_sessions_by_id_switch_account", method: "POST", path: "/sessions/{id}/switch-account", summary: "Switch the account backing a session.", request: null, response: null, feature: null },
   { id: "get_sessions_by_id_bindings", method: "GET", path: "/sessions/{id}/bindings", summary: "List a session's per-family account bindings.", request: null, response: null, feature: null },

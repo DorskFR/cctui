@@ -27,7 +27,7 @@ export default defineJourney({
 			target: 'enroll-cmd',
 			say: {
 				title: { en: 'What this command does', fr: 'Ce que fait cette commande' },
-				body: { en: 'It points the daemon at this server and registers the machine under your user. The token in it is what ties the machine to you — swap the placeholder for one of your own keys.', fr: 'Elle pointe le démon vers ce serveur et enregistre la machine sous votre utilisateur. Le jeton qu’elle contient rattache la machine à vous — remplacez l’exemple par une de vos clés.' }
+				body: { en: 'It installs the daemon, points it at this server and registers the machine under your user. The token in it ties the machine to you. Create one with the button: it works for a quarter of an hour, and the machine stays enrolled afterwards.', fr: 'Elle installe le démon, le pointe vers ce serveur et enregistre la machine sous votre utilisateur. Le jeton qu’elle contient rattache la machine à vous. Créez-en un avec le bouton : il fonctionne un quart d’heure, et la machine reste enrôlée ensuite.' }
 			},
 			expect: [{ visible: 'enroll-cmd' }],
 			capture: 'command'
@@ -35,11 +35,9 @@ export default defineJourney({
 		{
 			id: 'copy',
 			target: 'enroll-copy',
-			do: { kind: 'click' },
-			guide: 'next',
 			say: {
 				title: { en: 'Copy it, then run it over there', fr: 'Copiez-la, puis exécutez-la là-bas' },
-				body: { en: 'Take the copy now. It has to run on the computer that will host your agents, not in this browser. Install it as a service afterwards and the machine rejoins the fleet by itself after a reboot.', fr: 'Copiez-la maintenant. Elle doit s’exécuter sur l’ordinateur qui hébergera vos agents, pas dans ce navigateur. Installez-la ensuite comme service et la machine rejoindra seule la flotte après un redémarrage.' }
+				body: { en: 'The same button copies the finished command. It has to run on the computer that will host your agents, not in this browser. It also starts the daemon as a service, so the machine rejoins the fleet by itself after a reboot.', fr: 'Le même bouton copie la commande terminée. Elle doit s’exécuter sur l’ordinateur qui hébergera vos agents, pas dans ce navigateur. Elle démarre aussi le démon comme service : la machine rejoint seule la flotte après un redémarrage.' }
 			},
 			capture: 'copy'
 		},

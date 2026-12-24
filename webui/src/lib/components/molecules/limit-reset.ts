@@ -4,6 +4,9 @@ import { m } from '#lib/paraglide/messages.js';
 import { providerHref } from '#lib/components/organisms/accounts/account-page/account-nav.logic.ts';
 import { countdown } from './usage-battery.logic.ts';
 
+/** The at-wall program: it comes back at its `expires_at`, it never expires. */
+const AT_WALL = 'juniper_tide';
+
 /** Button label: the Codex credit's title or the Claude grant's label when there
  *  is one, else the generic verb. */
 export function limitResetLabel(s: LimitResetStatus): string {
@@ -52,7 +55,7 @@ export function limitResetClears(s: LimitResetStatus): string {
  *  generic verb. */
 export function resetTitle(e: LimitResetEntry): string {
 	if (e.title) return e.title;
-	return e.id === 'juniper_tide' ? m.limit_resets_at_wall() : m.sessions_limit_reset();
+	return e.id === AT_WALL ? m.limit_resets_at_wall() : m.sessions_limit_reset();
 }
 
 /** The windows an entry refills. Empty when upstream named none — which a row
@@ -62,8 +65,12 @@ export function resetRestores(e: LimitResetEntry): string {
 	return windows.join(' + ');
 }
 
+/** When an entry expires, or when the at-wall program comes back. */
 export function resetExpiry(e: LimitResetEntry): string {
-	return e.expires_at ? m.sessions_limit_reset_expires({ date: date(e.expires_at) }) : '';
+	if (!e.expires_at) return '';
+	return e.id === AT_WALL
+		? m.sessions_limit_reset_next({ time: formatTimestamp(e.expires_at, 'datetime') })
+		: m.sessions_limit_reset_expires({ date: date(e.expires_at) });
 }
 
 /** Why a row's button is disabled. Empty when the entry is usable. */
@@ -77,15 +84,16 @@ export function resetReason(e: LimitResetEntry): string {
 }
 
 /** The entry whose expiry comes first, which is the one the card names. Entries
- *  with no expiry lose to any that has one. */
+ *  with no expiry lose to any that has one, the at-wall program to all. */
 export function nextResetToExpire(entries: LimitResetEntry[]): LimitResetEntry | null {
-	const dated = entries.filter((e) => e.expires_at);
+	const grants = entries.filter((e) => e.id !== AT_WALL);
+	const dated = grants.filter((e) => e.expires_at);
 	if (dated.length > 0) {
 		return dated.reduce((a, b) =>
 			Date.parse(a.expires_at as string) <= Date.parse(b.expires_at as string) ? a : b
 		);
 	}
-	return entries[0] ?? null;
+	return grants[0] ?? entries[0] ?? null;
 }
 
 /** The card icon's tooltip: the next reset to expire and its date, how many more
@@ -111,7 +119,6 @@ export function limitResetTooltip(
 }
 
 const DAY_MS = 86_400_000;
-const AT_WALL = 'juniper_tide';
 
 export type ResetUrgency = 'none' | 'soon' | 'imminent';
 

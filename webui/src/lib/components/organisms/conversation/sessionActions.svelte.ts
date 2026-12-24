@@ -24,7 +24,8 @@ export interface SessionActionApi {
 	archive: (id: string) => Promise<unknown>;
 	unarchive: (id: string) => Promise<unknown>;
 	interrupt: (id: string) => Promise<{ command_id: string }>;
-	resume: (id: string) => Promise<unknown>;
+	/** Empty from a server that does not report how a resume ended. */
+	resume: (id: string) => Promise<{ command_id: string } | undefined>;
 	setModel: (id: string, model: string, effort: string) => Promise<{ command_id: string }>;
 	setAutoApprove: (id: string, want: boolean) => Promise<unknown>;
 }
@@ -41,6 +42,10 @@ export interface SessionActionsOpts {
 	onclose: () => void;
 	fetchPage?: ConversationPageFetch;
 }
+
+/** A worker that has to boot first is given 10 s by its daemon, after up to
+ *  12 s for the harness's own service. */
+const RESUME_ACK_MS = 45_000;
 
 export class SessionActions {
 	#opts: SessionActionsOpts;
@@ -128,9 +133,18 @@ export class SessionActions {
 
 	resume = async () => {
 		try {
-			await this.#opts.actions.resume(this.#opts.id());
-			toasts.ok(m.conversation_resume_dispatched());
+			const res = await this.#opts.actions.resume(this.#opts.id());
 			this.#opts.onclose();
+			if (!res?.command_id) {
+				toasts.ok(m.conversation_resume_dispatched());
+				return;
+			}
+			const pending = toasts.info(m.conversation_resuming(), 0);
+			const ack = await ws.awaitCommand(res.command_id, RESUME_ACK_MS);
+			toasts.dismiss(pending);
+			if (ack.ok) toasts.ok(m.conversation_resumed());
+			else if (ack.timedOut) toasts.info(m.conversation_resume_unconfirmed());
+			else toasts.error(m.conversation_resume_failed({ error: ack.error ?? '?' }));
 		} catch (e) {
 			toasts.error(errMessage(e));
 		}

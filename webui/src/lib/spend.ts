@@ -78,8 +78,6 @@ export interface DailyPoint {
 	tokens: number;
 }
 
-const DAY_MS = 86_400_000;
-
 /** Zero-fill into a dense oldest→newest series of `days` entries ending at
  *  `endDayMs`, so a sparkline has no gaps. `fillBuckets` at day granularity. */
 export function fillDaily(
@@ -89,7 +87,9 @@ export function fillDaily(
 ): number[] {
 	const out: number[] = [];
 	for (let back = days - 1; back >= 0; back--) {
-		const ms = endDayMs - back * DAY_MS;
+		// By the calendar: a local day is not always 24 hours long.
+		const day = new Date(endDayMs);
+		const ms = day.setDate(day.getDate() - back);
 		out.push(points.find((p) => p.dayMs === ms)?.tokens ?? 0);
 	}
 	return out;

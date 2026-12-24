@@ -12,6 +12,11 @@ use super::{BUSY, Begun, NOT_REGISTERED, NewOp, begin, load, op_by_key, settle, 
 use crate::state::AppState;
 use cctui_server_kernel::auth::AuthContext;
 
+/// A sweep finishes the follow-ups of the whole database, other tests' included,
+/// and one of two at the same time leaves a row to the other: tests that sweep
+/// run one at a time.
+static SWEEPS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub(super) struct Fixture {
     pub(super) state: AppState,
     pub(super) pool: PgPool,
@@ -401,6 +406,7 @@ async fn the_followup_gets_the_messages_and_the_wake_still_to_come() {
 async fn an_undelivered_message_and_its_notice_go_along_to_the_next_followup() {
     use cctui_server_sessions::scheduled_messages::claim_one;
     let Some(f) = fixture("followup_op_dead_goes_along").await else { return };
+    let _alone = SWEEPS.lock().await;
     let (event, _, op) = handed_to_a_followup(&f).await;
     super::fail(&f.state, op.id, NOT_REGISTERED).await.unwrap();
     cctui_server_sessions::followup::sweep(&f.state).await;
@@ -500,6 +506,7 @@ async fn a_scheduled_message_whose_followup_the_daemon_refuses_waits_for_the_use
 #[tokio::test]
 async fn a_followup_that_may_still_start_leaves_its_message_to_the_user() {
     let Some(f) = fixture("followup_op_unsure").await else { return };
+    let _alone = SWEEPS.lock().await;
     let (event, _, op) = handed_to_a_followup(&f).await;
     launched_to(&f, &op).await;
 
@@ -535,6 +542,7 @@ async fn a_followup_that_may_still_start_leaves_its_message_to_the_user() {
 #[tokio::test]
 async fn cancelling_a_queued_followup_cancels_its_scheduled_message() {
     let Some(f) = fixture("followup_op_cancelled").await else { return };
+    let _alone = SWEEPS.lock().await;
     let (event, _, op) = handed_to_a_followup(&f).await;
     let queued = session(&f.pool, f.user, f.machine).await;
     sqlx::query("UPDATE sessions SET status = 'queued' WHERE id = $1")
@@ -644,6 +652,7 @@ async fn a_refused_command_of_another_op_leaves_the_followup_pending() {
 #[tokio::test]
 async fn stale_pending_followup_fails_on_sweep() {
     let Some(f) = fixture("followup_op_stale_sweep").await else { return };
+    let _alone = SWEEPS.lock().await;
     let op = begun(&f, FollowupReason::Auto, "go on").await;
     sqlx::query(
         "UPDATE session_followup_ops SET created_at = now() - interval '1 hour' WHERE id = $1",
@@ -1074,6 +1083,7 @@ async fn a_followup_from_the_spawn_dialog_takes_the_children_over() {
 #[tokio::test]
 async fn an_archive_a_dead_server_left_is_finished_from_the_database() {
     let Some(f) = fixture("followup_op_dead_server").await else { return };
+    let _alone = SWEEPS.lock().await;
     let to = session(&f.pool, f.user, f.machine).await;
     let req: cctui_proto::api::SpawnRequest = serde_json::from_value(serde_json::json!({
         "machine_id": f.machine, "working_dir": "/w", "relation": "followup",

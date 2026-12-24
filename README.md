@@ -116,10 +116,8 @@ make local/up          # UI on http://localhost:8088, API on :8700, prints the a
 **2. Enroll a machine.** The daemon runs on your host, next to your real `claude` / `codex` / `opencode` binaries.
 
 ```sh
-curl -fLo cctui-daemon https://github.com/DorskFR/cctui/releases/latest/download/cctui-daemon-linux-amd64
-chmod +x cctui-daemon
-./cctui-daemon enroll --server-url http://localhost:8700 --token <admin-token> --name "$(hostname)"
-./cctui-daemon service install   # systemd user service (launchd on macOS)
+curl -fsSL https://github.com/DorskFR/cctui/releases/latest/download/install.sh |
+  sh -s -- --server-url http://localhost:8700 --token <admin-token>
 ```
 
 **3. Drive it.** Open the UI, start an agent on your machine, approve its first tool call from your phone.

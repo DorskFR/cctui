@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { UserRow } from '@bindings/UserRow';
 
 vi.mock('#lib/features.svelte.ts', () => ({ hasFeature: () => true }));
+vi.mock('#lib/components/organisms/EnrollMachineCard.svelte', () => ({ default: () => {} }));
 
 import AccessUserList from './AccessUserList.svelte';
 

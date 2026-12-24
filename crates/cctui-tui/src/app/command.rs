@@ -79,6 +79,10 @@ pub fn run(app: &mut App, input: &str) -> Vec<Effect> {
             return Vec::new();
         }
     };
+    if !app.features.allows(crate::features::of_command(&command)) {
+        app.toast(Level::Warn, "this server has that turned off");
+        return Vec::new();
+    }
     match command {
         Command::Fork => return super::controls::fork_now(app),
         Command::Resume => {

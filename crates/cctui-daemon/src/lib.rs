@@ -18,6 +18,7 @@ pub mod agenttool;
 pub mod askhook;
 pub mod blobs;
 pub mod bus;
+pub mod callrepeat;
 pub mod childenv;
 pub mod childwatch;
 pub mod client;

@@ -342,7 +342,8 @@ for (const { name, use } of SIZES) {
 			await expect(named(page, 1)).toHaveCount(0);
 			await expect.poll(() => mics(page)).toBe(0);
 			await expect(page).toHaveURL(new RegExp(at(1)));
-			await page.locator('.toaster-host .toast').last().getByRole('button', { name: 'Undo' }).click();
+			// The newest one may say that the last words were not sent.
+			await page.locator('.toaster-host').getByRole('button', { name: 'Undo' }).last().click();
 			await expect(named(page, 1)).toBeVisible();
 			await says(page, 'Listening', 30_000);
 			await expect.poll(() => mics(page)).toBe(1);

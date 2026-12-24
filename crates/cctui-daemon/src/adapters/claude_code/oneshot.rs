@@ -381,6 +381,7 @@ impl SessionDriver for OneshotDriver {
         local_id: String,
         working_dir: Option<String>,
         _env: std::collections::BTreeMap<String, String>,
+        _command_id: Option<uuid::Uuid>,
     ) -> CommandOutcome {
         self.resume(&local_id, working_dir).await?;
         Ok(Handled::Done)

@@ -285,6 +285,7 @@ mod tests {
         crate::user_redact::note_command(&cctui_proto::adapter::AdapterCommand::SendMessage {
             local_id: "ring-redact".to_owned(),
             text: prompt.clone(),
+            message_id: None,
         });
         let rings = TrafficRings::default();
         rings.note_rpc("out", &json!({"method": "turn/start", "params": {"input": prompt}}));

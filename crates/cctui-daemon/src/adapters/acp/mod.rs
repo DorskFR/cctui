@@ -268,6 +268,7 @@ impl SessionDriver for Pump {
         local_id: String,
         working_dir: Option<String>,
         _env: std::collections::BTreeMap<String, String>,
+        command_id: Option<Uuid>,
     ) -> CommandOutcome {
         let Some(claim) = RestoreClaim::take(&self.restoring, &local_id) else {
             return Ok(Handled::Done);
@@ -292,8 +293,8 @@ impl SessionDriver for Pump {
                 return Err(anyhow::anyhow!("no recorded {} session {local_id}", self.row.id));
             }
         };
-        self.restore(local_id, record, claim);
-        Ok(Handled::Done)
+        self.restore(local_id, record, claim, command_id);
+        Ok(Handled::Deferred)
     }
 
     async fn interrupt(&mut self, local_id: String, command_id: Option<Uuid>) -> CommandOutcome {
@@ -470,18 +471,24 @@ impl Pump {
     fn restore_sessions(&self) {
         for (local_id, record) in self.store.for_adapter(self.row.id) {
             if let Some(claim) = RestoreClaim::take(&self.restoring, &local_id) {
-                self.restore(local_id, record, claim);
+                self.restore(local_id, record, claim, None);
             }
         }
     }
 
     /// Off the command loop: the launch-env pull is an HTTP round-trip.
-    fn restore(&self, local_id: String, record: persist::Record, claim: RestoreClaim) {
+    fn restore(
+        &self,
+        local_id: String,
+        record: persist::Record,
+        claim: RestoreClaim,
+        command_id: Option<Uuid>,
+    ) {
         let pump = self.clone();
         tokio::spawn(async move {
             tokio::select! {
                 () = pump.shutdown.cancelled() => {}
-                () = pump.restore_now(local_id, record, claim) => {}
+                () = pump.restore_now(local_id, record, claim, command_id) => {}
             }
         });
     }
@@ -509,18 +516,24 @@ impl Pump {
 
     /// The account is bound to the agent's session id once it starts, so the
     /// launch env is pulled by that id rather than the spawn key.
-    async fn restore_now(&self, local_id: String, record: persist::Record, claim: RestoreClaim) {
+    async fn restore_now(
+        &self,
+        local_id: String,
+        record: persist::Record,
+        claim: RestoreClaim,
+        command_id: Option<Uuid>,
+    ) {
         let launch = match self.restore_launch(&local_id).await {
             Ok(launch) => launch,
             Err(err) => {
                 self.store.remove(&local_id);
+                let detail = format!("launch environment unavailable: {err}");
+                fail(&self.events, command_id, &detail).await;
                 crate::adapters::emit(
                     &self.events,
                     AdapterEvent::SessionEnded {
                         local_id,
-                        reason: EndReason::ResumeFailed {
-                            detail: format!("launch environment unavailable: {err}"),
-                        },
+                        reason: EndReason::ResumeFailed { detail },
                     },
                 )
                 .await;
@@ -543,7 +556,7 @@ impl Pump {
             effort: record.effort,
             permission_mode: record.permission_mode,
             attachments: Vec::new(),
-            command_id: None,
+            command_id,
             parent_local_id: record.parent_local_id,
             agent_mcp,
             preflight: None,

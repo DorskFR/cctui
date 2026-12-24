@@ -450,8 +450,14 @@ impl Client {
 
     /// Resume an exited session. The server re-mints the gateway env, so the
     /// request carries nothing.
-    pub async fn resume(&self, session_id: &str) -> Result<(), ClientError> {
-        self.unit(Self::route("post_sessions_by_id_resume")?, &[("id", session_id)], None).await
+    ///
+    /// The id is that of the `command_result` telling how it ended; `None` from
+    /// a server that sends none.
+    pub async fn resume(&self, session_id: &str) -> Result<Option<uuid::Uuid>, ClientError> {
+        let route = Self::route("post_sessions_by_id_resume")?;
+        let answer: Option<cctui_proto::api::SpawnResponse> =
+            self.json(route, &[("id", session_id)], &[], None).await?;
+        Ok(answer.map(|answer| answer.command_id))
     }
 
     /// The model and effort lists a picker for `harness` should offer.

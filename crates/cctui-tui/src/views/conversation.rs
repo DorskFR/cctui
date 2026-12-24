@@ -295,14 +295,17 @@ fn draw_input_row(
     session: &cctui_proto::api::SessionListItem,
 ) {
     if session.end_reason.is_some() {
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
+        let resume = crate::features::of_key(crate::config::keymap::ActionId::Resume);
+        let notice = if app.features.allows(resume) {
+            vec![
                 Span::styled(" this session has ended — ", theme::dim()),
                 Span::styled("r", theme::hotkey()),
                 Span::styled(" resumes it", theme::dim()),
-            ])),
-            input_area,
-        );
+            ]
+        } else {
+            vec![Span::styled(" this session has ended", theme::dim())]
+        };
+        frame.render_widget(Paragraph::new(Line::from(notice)), input_area);
         return;
     }
 

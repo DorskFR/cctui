@@ -220,9 +220,24 @@ pub struct SpawnChildRequest {
     /// The user's own session: not nested, not followed, its answer not delivered.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub detached: bool,
+    /// One per tool call: a repeat with the same id is answered with the child
+    /// the first one started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<uuid::Uuid>,
 }
 
 impl SpawnChildRequest {
+    /// The child `call` starts for `parent`, the same for every repeat of the
+    /// call. The parent is part of it, so a call can never name another session.
+    #[must_use]
+    pub fn child_of(parent: &str, call: uuid::Uuid) -> uuid::Uuid {
+        use sha2::Digest as _;
+        let digest = sha2::Sha256::digest(format!("cctui child call\n{parent}\n{call}"));
+        let mut bytes = [0u8; 16];
+        bytes.copy_from_slice(&digest[..16]);
+        uuid::Builder::from_random_bytes(bytes).into_uuid()
+    }
+
     /// Effort levels `adapter` accepts; `None` when its own catalog decides.
     #[must_use]
     pub fn effort_levels(adapter: &str) -> Option<Vec<String>> {
@@ -296,6 +311,9 @@ pub struct RoomToolRequest {
 pub struct MessageChildRequest {
     pub session_id: String,
     pub prompt: String,
+    /// One per tool call: a repeat with the same id reaches the child once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<uuid::Uuid>,
 }
 
 /// Body for `POST /api/v1/daemon/sessions/{id}/archive-child`: `session_id` is a

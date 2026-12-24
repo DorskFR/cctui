@@ -48,7 +48,7 @@ function uniqueLabels(entries: Omit<ThreadEntry, 'label'>[]): ThreadEntry[] {
 	const seen = new Set<string>();
 	return entries.map((e, i) => {
 		let label = e.title;
-		if (seen.has(label)) label = `${e.title} (${i + 1})`;
+		for (let n = i + 1; seen.has(label); n++) label = `${e.title} (${n})`;
 		seen.add(label);
 		return { ...e, label };
 	});
