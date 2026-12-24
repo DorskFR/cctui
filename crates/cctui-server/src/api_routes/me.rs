@@ -3,10 +3,10 @@
 use super::GET;
 use crate::authz::Routes;
 use axum::http::Method;
-use axum::routing::{delete, get, post, put};
 use cctui_server_kernel::auth;
 use cctui_server_kernel::authz::Authz::{self, Authenticated, Scope as ScopeAz};
 use cctui_server_kernel::authz::{Action, Authn, IdFrom, ResourceKind};
+use cctui_server_kernel::routing::{delete, get, post, put};
 
 pub(super) fn register(r: Routes) -> Routes {
     let r = register_hidden_owners(r);

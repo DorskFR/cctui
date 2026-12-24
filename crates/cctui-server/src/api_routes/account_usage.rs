@@ -3,9 +3,9 @@
 use super::GET;
 use crate::authz::Routes;
 use axum::http::Method;
-use axum::routing::{get, patch, post};
 use cctui_server_kernel::authz::Authn;
 use cctui_server_kernel::authz::Authz::Human;
+use cctui_server_kernel::routing::{erase, get, patch, post};
 
 pub(super) fn register(r: Routes) -> Routes {
     r
@@ -26,9 +26,9 @@ pub(super) fn register(r: Routes) -> Routes {
             patch(
                 cctui_server_accounts::routes::accounts::update_provider::<crate::state::AppState>,
             )
-            .delete(
+            .delete(erase(
                 cctui_server_accounts::routes::accounts::delete_provider::<crate::state::AppState>,
-            ),
+            )),
             Authn::Bearer,
             Human,
         )

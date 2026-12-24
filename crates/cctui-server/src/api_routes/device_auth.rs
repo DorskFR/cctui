@@ -5,9 +5,9 @@
 use super::GET;
 use crate::authz::Routes;
 use axum::http::Method;
-use axum::routing::{get, post};
 use cctui_server_kernel::authz::Authn;
 use cctui_server_kernel::authz::Authz::Authenticated;
+use cctui_server_kernel::routing::{get, post};
 
 pub(super) fn register(r: Routes) -> Routes {
     r.add(

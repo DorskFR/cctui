@@ -1,7 +1,7 @@
 //! Draft store and spawn-memory routes.
 
 use axum::http::Method;
-use axum::routing::get;
+use cctui_server_kernel::routing::{erase, get};
 
 use super::GET;
 use crate::authz::Routes;
@@ -23,8 +23,10 @@ pub(super) fn register(r: Routes) -> Routes {
         "/drafts/{*key}",
         "Read, save or discard one draft.",
         get(cctui_server_sessions::routes::drafts::get_draft::<crate::state::AppState>)
-            .put(cctui_server_sessions::routes::drafts::put_draft::<crate::state::AppState>)
-            .delete(cctui_server_sessions::routes::drafts::delete_draft::<crate::state::AppState>),
+            .put(erase(cctui_server_sessions::routes::drafts::put_draft::<crate::state::AppState>))
+            .delete(erase(
+                cctui_server_sessions::routes::drafts::delete_draft::<crate::state::AppState>,
+            )),
         Authn::Bearer,
         Authenticated,
     )
@@ -35,9 +37,9 @@ pub(super) fn register(r: Routes) -> Routes {
         get(
             cctui_server_sessions::routes::spawn_memory::get_spawn_memory::<crate::state::AppState>,
         )
-        .put(
+        .put(erase(
             cctui_server_sessions::routes::spawn_memory::put_spawn_memory::<crate::state::AppState>,
-        ),
+        )),
         Authn::Bearer,
         Authenticated,
     )

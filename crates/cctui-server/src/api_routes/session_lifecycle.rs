@@ -4,10 +4,10 @@ use super::sess_write;
 use crate::authz::Routes;
 use axum::extract::DefaultBodyLimit;
 use axum::http::Method;
-use axum::routing::post;
 use cctui_server_kernel::auth;
 use cctui_server_kernel::authz::Authn;
 use cctui_server_kernel::authz::Authz::{Authenticated, Scope as ScopeAz};
+use cctui_server_kernel::routing::post;
 
 fn body_limit() -> usize {
     cctui_server_kernel::config::upload_body_limit() as usize
