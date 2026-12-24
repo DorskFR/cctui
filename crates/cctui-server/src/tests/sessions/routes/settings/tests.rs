@@ -423,8 +423,13 @@ async fn put_settings_refuses_a_copy_read_before_another_write() {
     assert_eq!(kept.data["nav"], json!("side"));
     assert_eq!(kept.revision, second.revision);
 
-    let unconditional = put(json!({ "nav": "top" }), None).await.unwrap().0;
-    assert_eq!(unconditional.data["nav"], json!("top"));
+    let Err(refused) = put(json!({}), None).await else {
+        panic!("a client that never read the settings must not replace them");
+    };
+    assert_eq!(refused.status(), StatusCode::PRECONDITION_REQUIRED);
+    assert!(refused.message().contains("nothing was saved"), "{}", refused.message());
+    let kept = get_settings(state(), Extension(ctx(user_id))).await.unwrap().0;
+    assert_eq!((kept.data, kept.revision), (second.data, second.revision));
 
     sqlx::query("DELETE FROM users WHERE id = $1").bind(user_id).execute(&pool).await.unwrap();
 }
@@ -444,12 +449,11 @@ async fn only_a_person_changes_what_keeps_sessions_safe() {
         .unwrap();
     let person = ctx(user_id);
     let machine = AuthContext { machine_id: Some(Uuid::new_v4()), ..ctx(user_id) };
-    let put = |who: &AuthContext, data: serde_json::Value| {
-        put_settings(
-            State(AppState::for_test(pool.clone())),
-            Extension(who.clone()),
-            Json(SettingsPayload { version: 1, data, revision: None }),
-        )
+    let put = async |who: &AuthContext, data: serde_json::Value| {
+        let state = || State(AppState::for_test(pool.clone()));
+        let read = get_settings(state(), Extension(who.clone())).await.unwrap().0;
+        let body = SettingsPayload { version: 1, data, revision: read.revision };
+        put_settings(state(), Extension(who.clone()), Json(body)).await
     };
     let rules = json!([{ "rule": "Read(~/.aws/**)", "on": true }]);
 
