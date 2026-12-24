@@ -1,44 +1,31 @@
 <script lang="ts">
-	import type { EventRetentionInfo } from '@bindings/EventRetentionInfo';
 	import { Badge, Button, ConfirmModal, Input } from '@dorsk/tsumikit';
 	import SettingGroup from '#lib/components/molecules/SettingGroup.svelte';
 	import SettingRow from '#lib/components/molecules/SettingRow.svelte';
 	import { eventRetention, setEventRetention } from '#lib/queries/index.ts';
-	import { autoSave, serverSave } from './serverSave.svelte.ts';
+	import { autoSave, serverSave, serverSetting } from './serverSave.svelte.ts';
 	import { sourceLabel } from './serverSettings.logic';
 	import { asEventRetentionInfo } from './adminResponses';
 	import { m } from '#lib/paraglide/messages.js';
 
-	let info = $state<EventRetentionInfo | null>(null);
 	let days = $state(0);
 	let ask = $state<{ to: number; reset: boolean } | null>(null);
 	let confirming = $state(false);
 
-	function apply(raw: unknown) {
-		const next = asEventRetentionInfo(raw);
-		if (!next) return;
-		info = next;
-		days = next.days;
-	}
-
-	$effect(() => {
-		eventRetention()
-			.then(apply)
-			.catch(() => {});
+	const setting = serverSetting({
+		read: eventRetention,
+		parse: asEventRetentionInfo,
+		fill: (i) => (days = i.days),
+		draft: () => days
 	});
+	const info = $derived(setting.info);
 
 	const valid = $derived(Number.isInteger(days) && days >= 0 && days <= 36_500);
 	const dirty = $derived(!!info && days !== info.days);
 	const keepsLess = (from: number, to: number) => to !== 0 && (from === 0 || to < from);
 	const shortens = $derived(!!info && valid && dirty && keepsLess(info.days, Math.trunc(days)));
 
-	async function save(next: number | null) {
-		const sent = days;
-		const res = await serverSave.run(() => setEventRetention(next));
-		if (!res) return;
-		if (days === sent) apply(res);
-		else info = asEventRetentionInfo(res) ?? info;
-	}
+	const save = (next: number | null) => setting.save(() => setEventRetention(next));
 	function request(to: number, reset: boolean) {
 		if (info && keepsLess(info.days, to)) {
 			ask = { to, reset };

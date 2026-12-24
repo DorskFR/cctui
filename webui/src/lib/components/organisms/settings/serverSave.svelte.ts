@@ -90,3 +90,47 @@ export function autoSave<T>(next: () => T | undefined, write: (value: T) => unkn
 		pending?.();
 	});
 }
+
+/**
+ * A server-side setting edited in place: `info` is what the server last said,
+ * `fill` puts it in the draft. A save's answer refills the draft only when
+ * nobody edited it meanwhile. Call it while the component initialises; a `read`
+ * that returns null loads nothing.
+ */
+export function serverSetting<I>(opts: {
+	read: () => Promise<unknown> | null;
+	parse: (raw: unknown) => I | null;
+	fill: (info: I) => void;
+	draft: () => unknown;
+}) {
+	let info = $state<I | null>(null);
+	let malformed = $state(false);
+	function apply(raw: unknown) {
+		const next = opts.parse(raw);
+		malformed = !next;
+		if (!next) return;
+		info = next;
+		opts.fill(next);
+	}
+	$effect(() => {
+		opts
+			.read()
+			?.then(apply)
+			.catch(() => {});
+	});
+	return {
+		get info() {
+			return info;
+		},
+		get malformed() {
+			return malformed;
+		},
+		async save(write: () => Promise<unknown>) {
+			const sent = JSON.stringify(opts.draft());
+			const res = await serverSave.run(write);
+			if (!res) return;
+			if (JSON.stringify(opts.draft()) === sent) apply(res);
+			else info = opts.parse(res) ?? info;
+		}
+	};
+}

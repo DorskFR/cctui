@@ -7,9 +7,10 @@
 	// writes a new width back to the settings. With nothing open it keeps its
 	// column and says so, rather than collapsing and reflowing the list.
 	import type { SessionListItem } from '@bindings/SessionListItem';
-	import { Button, Text, resizeHandle } from '@dorsk/tsumikit';
+	import { Button, Text } from '@dorsk/tsumikit';
 	import ConversationPane from './ConversationPane.svelte';
-	import { DOCK_MIN_PX, maxDockWidth, type DockSide } from '#lib/dock.ts';
+	import DockGrip from './DockGrip.svelte';
+	import type { DockSide } from '#lib/dock.ts';
 	import { settings } from '#lib/settings.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
 
@@ -35,13 +36,7 @@
 		onFollowup?: (s: SessionListItem, instruction?: string, files?: File[]) => void;
 		onNavigate?: (sessionId: string) => void;
 	} = $props();
-
-	let dragging = $state(false);
-	let viewportWidth = $state(0);
-	const maxPx = $derived(maxDockWidth(viewportWidth));
 </script>
-
-<svelte:window bind:innerWidth={viewportWidth} />
 
 <aside
 	class="dock"
@@ -50,30 +45,7 @@
 	aria-label={m.settings_group_conversation()}
 	data-journey="conversation-dock"
 >
-	<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-	<div
-		class="grip"
-		class:grip-left={side === 'left'}
-		class:dragging
-		role="separator"
-		tabindex="0"
-		aria-orientation="vertical"
-		aria-valuemin={DOCK_MIN_PX}
-		aria-valuemax={maxPx}
-		aria-label={m.dock_resize_grip()}
-		title={m.dock_resize_grip()}
-		use:resizeHandle={{
-			side,
-			min: DOCK_MIN_PX,
-			max: maxPx,
-			onwidth: (px) => settings.setConversationDock({ width: px }),
-			onreset: () => settings.setConversationDock({ width: undefined }),
-			onactive: (a) => {
-				dragging = a;
-				document.body.classList.toggle('dock-resizing', a);
-			}
-		}}
-	></div>
+	<DockGrip {side} onwidth={(px) => settings.setConversationDock({ width: px })} />
 	{#if session}
 		<!-- One pane per session: switching rows remounts it, so per-pane state
 		     (terminal, plugin pane, scroll anchor) never leaks to the next one. -->
@@ -123,62 +95,6 @@
 		left: 0;
 		border-left: 0;
 		border-right: 1px solid var(--border);
-	}
-	/* A 10px hit area straddling the panel's border, with a 2px line that only
-	   shows on hover, focus or while dragging so the border stays quiet otherwise. */
-	.grip {
-		position: absolute;
-		top: 0;
-		bottom: 0;
-		left: -5px;
-		width: 10px;
-		cursor: ew-resize;
-		touch-action: none;
-		z-index: 1;
-	}
-	.grip-left {
-		left: auto;
-		right: -5px;
-	}
-	/* An always-visible knob in the middle of the edge, like the kit's panel handle. */
-	.grip::before {
-		content: '';
-		position: absolute;
-		top: 50%;
-		left: 3px;
-		width: 4px;
-		height: 2.5rem;
-		margin-top: -1.25rem;
-		border-radius: var(--r-pill);
-		background: var(--border-strong);
-	}
-	.grip:hover::before,
-	.grip.dragging::before {
-		background: var(--accent);
-	}
-	.grip::after {
-		content: '';
-		position: absolute;
-		top: 0;
-		bottom: 0;
-		left: 4px;
-		width: 2px;
-		background: var(--accent);
-		opacity: 0;
-		transition: opacity 0.12s var(--ease);
-	}
-	.grip:hover::after,
-	.grip:focus-visible::after,
-	.grip.dragging::after {
-		opacity: 1;
-	}
-	.grip:focus-visible {
-		outline: none;
-	}
-	@media (hover: none) {
-		.grip::after {
-			opacity: 0.35;
-		}
 	}
 	.empty {
 		flex: 1;
