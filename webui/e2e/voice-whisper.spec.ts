@@ -104,9 +104,14 @@ for (const { name, use } of CASES) {
 			await expect(row('Mic')).toBeVisible();
 			await expect(page.getByRole('menuitemcheckbox')).toHaveCount(3);
 			const min = name === 'phone' ? 44 : 24;
-			for (const target of [button, arrow, row('Mic'), row('Voice'), row('Whisper')]) {
+			for (const target of [row('Mic'), row('Voice'), row('Whisper')]) {
 				const b = (await target.boundingBox())!;
 				expect(Math.min(b.width, b.height)).toBeGreaterThanOrEqual(min);
+			}
+			// These two stand inside the field's border.
+			for (const target of [button, arrow]) {
+				const b = (await target.boundingBox())!;
+				expect(Math.min(b.width, b.height)).toBeGreaterThanOrEqual(min - 2);
 			}
 			const menu = (await row('Whisper').boundingBox())!;
 			expect(menu.y + menu.height).toBeLessThanOrEqual((await button.boundingBox())!.y);

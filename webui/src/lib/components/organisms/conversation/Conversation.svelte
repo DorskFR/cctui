@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { spokenLineKey } from '#lib/voice/spokenLine.ts';
 	import AskQuestionCard from '#lib/components/organisms/AskQuestionCard.svelte';
 	import PlanCard from '#lib/components/organisms/PlanCard.svelte';
 	import TodoCard from '#lib/components/organisms/TodoCard.svelte';
@@ -57,6 +58,7 @@
 		pluginActionsFor,
 		onspeak,
 		speakingKey = null,
+		sounding = null,
 		onpluginaction,
 		onquote,
 		anchor = null,
@@ -114,6 +116,8 @@
 		onspeak?: (ln: Line) => void;
 		/** `lineKey` of the line being read aloud, if any. */
 		speakingKey?: string | null;
+		/** The sentence live voice is saying. */
+		sounding?: string | null;
 		/** Scroll this row to the top once; a new `tick` scrolls again. */
 		anchor?: { key: string; tick: number } | null;
 		onopengeneration?: (sessionId: string) => void;
@@ -216,6 +220,11 @@
 		);
 	});
 
+	let readKey: string | null = null;
+	const soundingKey = $derived.by(() => {
+		readKey = sounding === null ? null : spokenLineKey(lines, sounding, readKey);
+		return readKey;
+	});
 	const latestAssistant = $derived(lines.findLast((l) => l.role === 'assistant'));
 
 	let scrolledToTs = $state<number | null>(null);
@@ -254,6 +263,7 @@
 		{onquote}
 		{onspeak}
 		speaking={speakingKey !== null && speakingKey === ln.key}
+		aloud={ln.key !== undefined && (ln.key === speakingKey || ln.key === soundingKey)}
 		latest={ln === latestAssistant}
 	/>
 {/snippet}

@@ -185,6 +185,8 @@ export class LiveVoice {
 	/** Null once the microphone is open, and while muted. */
 	mic = $state<MicWait | null>(null);
 	transcript = $state('');
+	/** The sentence that sounds right now, not the one that just arrived. */
+	sounding = $state.raw<{ session: string; text: string } | null>(null);
 	error = $state<string | null>(null);
 	language = $state<SpokenLanguage>('auto');
 	/** An utterance is being recorded: `sendNow` has something to send. */
@@ -296,10 +298,14 @@ export class LiveVoice {
 		deps.player.onLine?.((id) => {
 			const line = this.lines.get(id);
 			this.lines.delete(id);
+			this.sounding = line ?? null;
 			if (line) deps.talk?.({ type: 'speaks', ...line });
 		});
 		deps.player.onIdleChange((idle) => {
-			if (idle) deps.talk?.({ type: 'silent' });
+			if (idle) {
+				this.sounding = null;
+				deps.talk?.({ type: 'silent' });
+			}
 			this.playing = !idle;
 			if (idle) {
 				this.quietAt = Date.now();

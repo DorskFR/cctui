@@ -1,5 +1,6 @@
 import { createQuery, useQueryClient } from "@tanstack/svelte-query";
 import type { AccountRedirect } from "@bindings/AccountRedirect";
+import type { AccountUsageLedger } from "@bindings/AccountUsageLedger";
 import type { PutRedirectRequest } from "@bindings/PutRedirectRequest";
 import type { ToolPolicy } from "@bindings/ToolPolicy";
 import type { MintServiceTokenRequest } from "@bindings/MintServiceTokenRequest";
@@ -285,6 +286,17 @@ export const useUsageCloses = (from: () => string) =>
   createQuery(() => ({
     queryKey: qk.usageCloses(from()),
     queryFn: () => api.get<UsageWindowCloses>("/accounts/usage/closes", { from: from() }),
+    staleTime: USAGE_POLL_MS,
+    refetchInterval: USAGE_POLL_MS,
+    refetchOnWindowFocus: false,
+    retry: false,
+  }));
+
+/** One row per reset of every owned credential since `from` (ISO), newest first. */
+export const useUsageLedger = (from: () => string) =>
+  createQuery(() => ({
+    queryKey: qk.usageLedger(from()),
+    queryFn: () => api.get<AccountUsageLedger>("/accounts/usage/ledger", { from: from() }),
     staleTime: USAGE_POLL_MS,
     refetchInterval: USAGE_POLL_MS,
     refetchOnWindowFocus: false,

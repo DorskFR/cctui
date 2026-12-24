@@ -78,6 +78,7 @@ export const qk = {
   sessionRebinds: (sessionId: string) => ["session-rebinds", sessionId] as const,
   usageHistory: (accountId: string | null, windowKey: string, from: string) =>
     ["account-usage-history", accountId, windowKey, from] as const,
+  usageLedger: (from: string) => ["account-usage-ledger", from] as const,
   usageCloses: (from: string) => ["account-usage-closes", from] as const,
   user: (userId: string) => ["users", userId] as const,
   bookmarksAll: ["bookmarks"] as const,
@@ -114,6 +115,7 @@ export const qk = {
   sessionEvents: (sessionId: string) => ["events", "session", sessionId] as const,
   machineEvents: (machineId: string) => ["events", "machine", machineId] as const,
   context: ["context"] as const,
+  contextEveryone: ["context", "everyone"] as const,
   contextResolve: (coords: Record<string, string>) =>
     ["context", "resolve", coords] as const,
   contextRevisions: (id: string) => ["context", "revisions", id] as const,

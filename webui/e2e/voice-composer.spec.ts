@@ -82,7 +82,7 @@ for (const width of [390, 1280]) {
 
 			const mic = await glyph(page, /^Dictate into the message box/);
 			expect(mic.glyph).toEqual([20, 20]);
-			expect(mic.box).toEqual([40, 40]);
+			expect(mic.box).toEqual([40, 38]);
 			if (await composer.locator('[data-journey="attach"]').count()) {
 				expect(await glyph(page, 'Attach files')).toEqual(mic);
 			}

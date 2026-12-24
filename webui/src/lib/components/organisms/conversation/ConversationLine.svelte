@@ -49,6 +49,7 @@
 		onquote,
 		onspeak,
 		speaking = false,
+		aloud = false,
 		latest = false
 	}: {
 		ln: Line;
@@ -84,6 +85,8 @@
 		/** Read an assistant line aloud; omit to hide the action. */
 		onspeak?: (ln: Line) => void;
 		speaking?: boolean;
+		/** This message is being read, by its own button or by live voice. */
+		aloud?: boolean;
 		/** The newest assistant message: never folded. */
 		latest?: boolean;
 	} = $props();
@@ -174,6 +177,7 @@
 	class:tinted={settings.roleTintedBackground}
 	class:pinned
 	class:bookmarked
+	class:aloud
 	data-seq={ln.seq}
 	data-journey="line"
 	data-journey-key={ln.role}
@@ -211,6 +215,9 @@
 			<span class="who">· {m.conversation_inbox_batch_count({ count: ln.inbox })}</span>
 		{:else}
 			<span class="role">{ln.mcp ? 'mcp' : ln.role}</span>
+		{/if}
+		{#if aloud}
+			<span class="reading" data-testid="line-reading"><Icon name="audio-lines" size={12} />{m.voice_line_reading()}</span>
 		{/if}
 		{#if ln.dictated}
 			<span
@@ -431,6 +438,15 @@
 	.fork-check {
 		display: inline-flex;
 		align-items: center;
+	}
+	.reading {
+		display: inline-flex;
+		align-items: center;
+		gap: var(--sp-1);
+		color: var(--bc);
+	}
+	.line.aloud {
+		box-shadow: calc(-1 * var(--sp-2)) 0 0 calc(-1 * (var(--sp-2) - 3px)) var(--bc);
 	}
 	.dictated {
 		display: inline-flex;
