@@ -4,7 +4,9 @@ use opentelemetry::trace::{SpanId, TraceId, TracerProvider as _};
 use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
 use tracing_subscriber::layer::SubscriberExt;
 
-use super::{current_traceparent, enabled, exporter_requested, init, set_parent, widen};
+use super::{
+    NameFunctions, current_traceparent, enabled, exporter_requested, init, set_parent, widen,
+};
 
 const TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
 const PARENT_ID: &str = "00f067aa0ba902b7";
@@ -142,4 +144,64 @@ fn capture_records_a_continued_span_with_its_remote_parent() {
     assert_eq!(span.trace_id, TRACE_ID);
     assert_eq!(span.parent_span_id, PARENT_ID);
     assert!(span.remote_parent);
+}
+
+struct Issuer;
+
+impl Issuer {
+    #[tracing::instrument(target = "otel", skip_all)]
+    fn lock(&self) {}
+
+    #[tracing::instrument(
+        target = "otel",
+        name = "Issuer::lock_all",
+        skip_all,
+        fields(code.function.name = "lock_all")
+    )]
+    fn lock_all(&self) {}
+}
+
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "spelled_out"))]
+fn spelled_out() {}
+
+#[tracing::instrument(target = "otel", skip_all)]
+async fn handler() {}
+
+#[tokio::test]
+async fn an_exported_function_span_names_its_function_and_file() {
+    let exporter = InMemorySpanExporter::default();
+    let provider =
+        SdkTracerProvider::builder().with_simple_exporter(NameFunctions(exporter.clone())).build();
+    let subscriber = tracing_subscriber::registry()
+        .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("test")));
+    let guard = tracing::subscriber::set_default(subscriber);
+    spelled_out();
+    handler().await;
+    Issuer.lock();
+    Issuer.lock_all();
+    tracing::info_span!("voice").in_scope(|| {});
+    drop(guard);
+
+    let spans = exporter.get_finished_spans().expect("exporter readable");
+    let named: Vec<(&str, Vec<String>, bool)> = spans
+        .iter()
+        .map(|span| {
+            let of = |key: &str| {
+                let hits = span.attributes.iter().filter(|kv| kv.key.as_str() == key);
+                hits.map(|kv| kv.value.to_string()).collect::<Vec<_>>()
+            };
+            (span.name.as_ref(), of("code.function.name"), of("code.file.path") == [file!()])
+        })
+        .collect();
+    let function = |name: &str| vec![name.to_owned()];
+    assert_eq!(
+        named,
+        [
+            ("spelled_out", function("spelled_out"), true),
+            ("handler", function("handler"), true),
+            ("lock", function("lock"), true),
+            ("Issuer::lock_all", function("lock_all"), true),
+            ("voice", vec![], true),
+        ]
+    );
 }
