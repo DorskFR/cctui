@@ -47,12 +47,12 @@ async fn require_owner<S: SessionsContext>(
     id: Uuid,
 ) -> Result<Uuid, AppError> {
     let Ok(kind) = resource_type.parse::<Shareable>() else {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "no such resource"));
+        return Err(AppError::not_found("no such resource"));
     };
     let owner = shareable_owner(kind, id, state.pool()).await?;
     match owner {
         Some(uid) if ctx.is_admin() || uid == ctx.user_id => Ok(uid),
-        _ => Err(AppError::new(StatusCode::NOT_FOUND, "no such resource")),
+        _ => Err(AppError::not_found("no such resource")),
     }
 }
 
@@ -92,15 +92,12 @@ pub async fn grant_share<S: SessionsContext>(
     // Reject anything else so a typo doesn't store a dead action no code path honours.
     let action = req.action.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("use");
     if !grantable_action(&resource_type, action) {
-        return Err(AppError::new(
-            StatusCode::BAD_REQUEST,
-            "action must be 'use' (or 'spawn' on a machine)",
-        ));
+        return Err(AppError::bad_request("action must be 'use' (or 'spawn' on a machine)"));
     }
 
     let ident = req.user.trim();
     if ident.is_empty() {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "user required"));
+        return Err(AppError::bad_request("user required"));
     }
     let target: Option<Uuid> = Uuid::parse_str(ident)
         .map_or_else(
@@ -115,9 +112,7 @@ pub async fn grant_share<S: SessionsContext>(
         )
         .fetch_optional(state.pool())
         .await?;
-    let Some(target) = target else {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "no such user"));
-    };
+    let target = target.ok_or_else(|| AppError::not_found("no such user"))?;
 
     sqlx::query(
         "INSERT INTO resource_shares (resource_type, resource_id, grantee_id, action) \
@@ -165,7 +160,7 @@ pub async fn revoke_share<S: SessionsContext>(
     .execute(state.pool())
     .await?;
     if res.rows_affected() == 0 {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "no such share"));
+        return Err(AppError::not_found("no such share"));
     }
     if resource_type == "account" {
         state.revoke_grantee_session_tokens(id, user_id).await;

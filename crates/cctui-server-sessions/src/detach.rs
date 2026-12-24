@@ -85,11 +85,9 @@ fn refusal(c: &Candidate) -> Option<&'static str> {
 pub async fn detach<S: SessionsContext>(state: &S, id: &str, actor: Actor) -> Result<(), AppError> {
     let candidate: Option<Candidate> =
         sqlx::query_as(CANDIDATE_SQL).bind(id).fetch_optional(state.pool()).await?;
-    let Some(candidate) = candidate else {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "session not found"));
-    };
+    let candidate = candidate.ok_or_else(|| AppError::not_found("session not found"))?;
     if let Some(why) = refusal(&candidate) {
-        return Err(AppError::new(StatusCode::CONFLICT, why));
+        return Err(AppError::conflict(why));
     }
     sqlx::query(
         "UPDATE sessions SET metadata = COALESCE(metadata, '{}'::jsonb) \
@@ -136,9 +134,7 @@ pub async fn detach_child<S: SessionsContext>(
     Path(session_id): Path<String>,
     Json(req): Json<DetachChildRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let caller = crate::routes::spawn_child::machine_user(&state, &headers)
-        .await
-        .map_err(|(code, Json(e))| AppError::new(code, e.error))?;
+    let caller = crate::routes::spawn_child::machine_user(&state, &headers).await?;
     let parent = state.load_parent(&session_id, caller).await?;
     let child = req.session_id.trim();
     let own: bool = sqlx::query_scalar(
@@ -150,7 +146,7 @@ pub async fn detach_child<S: SessionsContext>(
     .fetch_one(state.pool())
     .await?;
     if !own {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "no such child of this session"));
+        return Err(AppError::not_found("no such child of this session"));
     }
     detach(&state, child, Actor::Agent(parent.session_id)).await?;
     Ok(Json(serde_json::json!({ "detached": child })))

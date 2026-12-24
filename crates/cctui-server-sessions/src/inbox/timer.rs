@@ -146,7 +146,7 @@ pub async fn schedule<S: SessionsContext>(
         return Ok(Err(e));
     }
     let Some(session) = facts(state.pool(), session_id).await? else {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "calling session not found"));
+        return Err(AppError::not_found("calling session not found"));
     };
     let fires_at = now + Duration::seconds(i64::from(req.delay_secs));
     if mode_for(req.delay_secs, session.adapter_id.as_deref(), session.model.as_deref())

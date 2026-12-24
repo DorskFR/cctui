@@ -44,16 +44,18 @@ pub async fn session_gateway_env<S: SessionsContext>(
     Path(session_id): Path<String>,
     Query(query): Query<LaunchQuery>,
 ) -> Result<Json<cctui_proto::api::GatewayEnvResponse>, StatusCode> {
-    let token = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let (user_id, machine_id) = machine_caller(&state, &headers).await?;
+    gateway_env_for(&state, user_id, machine_id, &session_id, query.rules).await.map(Json)
+}
+
+/// The user and machine a daemon's bearer key stands for.
+async fn machine_caller<S: SessionsContext>(
+    state: &S,
+    headers: &axum::http::HeaderMap,
+) -> Result<(Uuid, Uuid), StatusCode> {
+    let token = cctui_server_kernel::auth::bearer(headers).ok_or(StatusCode::UNAUTHORIZED)?;
     let ctx = state.auth_config().validate(token).await.ok_or(StatusCode::UNAUTHORIZED)?;
-    let Some(machine_id) = ctx.machine_id else {
-        return Err(StatusCode::FORBIDDEN);
-    };
-    gateway_env_for(&state, ctx.user_id, machine_id, &session_id, query.rules).await.map(Json)
+    Ok((ctx.user_id, ctx.machine_id.ok_or(StatusCode::FORBIDDEN)?))
 }
 
 /// Every branch runs to completion, never cancelled by a sibling's error: a
@@ -228,16 +230,8 @@ pub async fn session_launch_context<S: SessionsContext>(
     Path(session_id): Path<String>,
     Query(query): Query<LaunchQuery>,
 ) -> Result<Json<cctui_proto::api::LaunchContextResponse>, StatusCode> {
-    let token = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .ok_or(StatusCode::UNAUTHORIZED)?;
-    let ctx = state.auth_config().validate(token).await.ok_or(StatusCode::UNAUTHORIZED)?;
-    let Some(machine_id) = ctx.machine_id else {
-        return Err(StatusCode::FORBIDDEN);
-    };
-    let context = launch_context(&state, ctx.user_id, machine_id, &session_id, query.rules).await?;
+    let (user_id, machine_id) = machine_caller(&state, &headers).await?;
+    let context = launch_context(&state, user_id, machine_id, &session_id, query.rules).await?;
     Ok(Json(cctui_proto::api::LaunchContextResponse { context }))
 }
 
@@ -394,18 +388,10 @@ pub async fn session_token_valid<S: SessionsContext>(
     Path(session_id): Path<String>,
     axum::extract::Query(q): axum::extract::Query<TokenValidQuery>,
 ) -> Result<Json<cctui_proto::api::TokenValidResponse>, StatusCode> {
-    let token = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .ok_or(StatusCode::UNAUTHORIZED)?;
-    let ctx = state.auth_config().validate(token).await.ok_or(StatusCode::UNAUTHORIZED)?;
-    if ctx.machine_id.is_none() {
-        return Err(StatusCode::FORBIDDEN);
-    }
+    let (user_id, _) = machine_caller(&state, &headers).await?;
 
     let valid = state
-        .token_valid(ctx.user_id, &session_id, &q.hash)
+        .token_valid(user_id, &session_id, &q.hash)
         .await
         .map_err(|error| {
             tracing::error!(%session_id,%error,"token-valid lookup failed");

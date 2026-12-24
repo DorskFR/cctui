@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::HeaderMap;
 use cctui_proto::api::outcome::{
     DeclareOutcomeRequest, DeclareOutcomeResult, OutcomeSource, OutcomeStatus, SessionOutcome,
 };
@@ -187,19 +187,7 @@ pub async fn daemon_session<S: SessionsContext>(
     headers: &HeaderMap,
     session_id: &str,
 ) -> Result<(), AppError> {
-    let caller = crate::routes::spawn_child::machine_user(state, headers)
-        .await
-        .map_err(|(code, Json(e))| AppError::new(code, e.error))?;
-    let owner: Option<Option<Uuid>> =
-        sqlx::query_scalar("SELECT user_id FROM sessions WHERE id = $1")
-            .bind(session_id)
-            .fetch_optional(state.pool())
-            .await?;
-    match owner {
-        None => Err(AppError::new(StatusCode::NOT_FOUND, "calling session not found")),
-        Some(uid) if uid == Some(caller) => Ok(()),
-        Some(_) => Err(AppError::new(StatusCode::FORBIDDEN, "session belongs to another user")),
-    }
+    crate::routes::context_tool::calling_owner(state, headers, session_id).await.map(|_| ())
 }
 
 const fn refused(error: String) -> DeclareOutcomeResult {

@@ -82,9 +82,7 @@ pub async fn start<S: SessionsContext>(
     user_id: Uuid,
     dry_run: bool,
 ) -> Result<Option<Running>, sqlx::Error> {
-    let data: Value = sqlx::query_scalar("SELECT data FROM user_settings WHERE user_id = $1")
-        .bind(user_id)
-        .fetch_optional(state.pool())
+    let data = cctui_server_kernel::store::settings::user_settings(state.pool(), user_id)
         .await?
         .unwrap_or(Value::Null);
     if !secret_scrub_of(&data).local_transcripts {

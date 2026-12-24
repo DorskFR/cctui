@@ -53,7 +53,7 @@ pub async fn create_pin<S: SessionsContext>(
     Json(body): Json<CreatePin>,
 ) -> Result<Json<MessagePin>, AppError> {
     if body.seq <= 0 {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "seq must be positive"));
+        return Err(AppError::bad_request("seq must be positive"));
     }
     let row: PinRow = sqlx::query_as(
         "INSERT INTO session_message_pins (user_id, session_id, seq, message_id, note) \

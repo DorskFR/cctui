@@ -106,12 +106,7 @@ impl From<Row> for ContextItem {
 
 #[must_use]
 pub fn db_err(e: sqlx::Error) -> AppError {
-    if let sqlx::Error::Database(dbe) = &e
-        && dbe.code().as_deref() == Some("23505")
-    {
-        return AppError::new(StatusCode::CONFLICT, "an item of that kind and name already exists");
-    }
-    AppError::from(e)
+    AppError::or_conflict(e, "an item of that kind and name already exists")
 }
 
 /// A slug safe as both a wire reference and a staged filename.
@@ -122,8 +117,7 @@ pub fn clean_name(raw: &str) -> Result<String, AppError> {
         && name.starts_with(|c: char| c.is_ascii_alphanumeric())
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
     if !ok {
-        return Err(AppError::new(
-            StatusCode::BAD_REQUEST,
+        return Err(AppError::bad_request(
             "name must be 1-64 chars of a-z, 0-9 and dashes, starting alphanumeric",
         ));
     }
@@ -140,7 +134,7 @@ fn clean_list(raw: Vec<String>) -> Vec<String> {
 
 fn clean_path(raw: &str) -> Result<String, AppError> {
     if !raw.starts_with('/') {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "a path filter must be absolute"));
+        return Err(AppError::bad_request("a path filter must be absolute"));
     }
     let trimmed = raw.trim_end_matches('/');
     Ok(if trimmed.is_empty() { "/".to_owned() } else { trimmed.to_owned() })
@@ -191,7 +185,7 @@ pub fn match_of(scope: &str, scope_ref: Option<&str>) -> ContextMatch {
 /// Validate and normalize a spec. A non-empty `match` wins over
 /// `scope`/`scope_ref`; either way both are returned in step.
 pub fn clean_spec(spec: ContextItemSpec) -> Result<ContextItemSpec, AppError> {
-    let bad = |m: &'static str| AppError::new(StatusCode::BAD_REQUEST, m);
+    let bad = |m: &'static str| AppError::bad_request(m);
     let kind = spec.kind.trim().to_owned();
     if !KINDS.contains(&kind.as_str()) {
         return Err(bad("kind must be memory, prompt or rule"));
@@ -584,8 +578,7 @@ pub async fn editable(pool: &PgPool, ctx: &AuthContext, id: Uuid) -> Result<Cont
     .bind(ctx.owner_filter())
     .fetch_optional(pool)
     .await?;
-    row.map(ContextItem::from)
-        .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "context item not found"))
+    row.map(ContextItem::from).ok_or_else(|| AppError::not_found("context item not found"))
 }
 
 pub async fn count_for_user(pool: &PgPool, user_id: Uuid) -> Result<i64, sqlx::Error> {
@@ -791,7 +784,7 @@ pub async fn settle_item(
     approve: bool,
 ) -> Result<ContextItem, AppError> {
     let Some(spec) = reach::approved_spec(item) else {
-        return Err(AppError::new(StatusCode::CONFLICT, "this item has no pending change"));
+        return Err(AppError::conflict("this item has no pending change"));
     };
     let approved = if approve {
         let (spec, keep) = (clean_spec(spec)?, targets::kept(item));
@@ -802,7 +795,7 @@ pub async fn settle_item(
     settle_pending(pool, ctx.user_id, item, approved.as_ref())
         .await
         .map_err(db_err)?
-        .ok_or_else(|| AppError::new(StatusCode::CONFLICT, "the item changed; reload and retry"))
+        .ok_or_else(|| AppError::conflict("the item changed; reload and retry"))
 }
 
 pub async fn delete(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<bool, sqlx::Error> {
@@ -1219,7 +1212,7 @@ pub async fn attach_memories<S: SessionsContext>(
 fn staging_error(err: crate::bus::BusError) -> AppError {
     use crate::bus::BusError;
     match err {
-        BusError::NotFound => AppError::new(StatusCode::NOT_FOUND, "session not found"),
+        BusError::NotFound => AppError::not_found("session not found"),
         err @ (BusError::NoDaemon(_) | BusError::Closed) => AppError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             format!("{err} — the session's machine is offline; try again"),
@@ -1279,10 +1272,8 @@ pub async fn list_items<S: SessionsContext>(
     match q.owners.as_deref().map(str::trim).unwrap_or_default() {
         "" | "me" => Ok(Json(list_for_user(state.pool(), ctx.user_id).await?)),
         "all" if ctx.is_admin() => Ok(Json(list_every_owner(state.pool()).await?)),
-        "all" => {
-            Err(AppError::new(StatusCode::FORBIDDEN, "only an admin can list every user's context"))
-        }
-        _ => Err(AppError::new(StatusCode::BAD_REQUEST, "owners must be me or all")),
+        "all" => Err(AppError::forbidden("only an admin can list every user's context")),
+        _ => Err(AppError::bad_request("owners must be me or all")),
     }
 }
 
@@ -1308,10 +1299,8 @@ pub async fn update_item<S: SessionsContext>(
     Path(id): Path<Uuid>,
     Json(req): Json<UpdateContextItemRequest>,
 ) -> Result<Json<SavedContextItem>, AppError> {
-    let spec = req
-        .spec
-        .ok_or_else(|| AppError::new(StatusCode::BAD_REQUEST, "spec is required"))
-        .and_then(clean_spec)?;
+    let spec =
+        req.spec.ok_or_else(|| AppError::bad_request("spec is required")).and_then(clean_spec)?;
     let before = editable(state.pool(), &ctx, id).await?;
     let (owner, keep) = (before.user_id, targets::kept(&before));
     let spec = reach::resolve_owned_spec(state.pool(), &ctx, owner, spec, &keep).await?;
@@ -1319,7 +1308,7 @@ pub async fn update_item<S: SessionsContext>(
     let row =
         update_by(state.pool(), owner, id, &spec, None, Some(ctx.user_id)).await.map_err(db_err)?;
     row.map(|item| Json(SavedContextItem { item, overflow }))
-        .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "context item not found"))
+        .ok_or_else(|| AppError::not_found("context item not found"))
 }
 
 /// `DELETE /context/{id}` — the caller's own item, or for an admin anyone's.
@@ -1333,7 +1322,7 @@ pub async fn delete_item<S: SessionsContext>(
     if delete(state.pool(), owner, id).await? {
         Ok(StatusCode::NO_CONTENT)
     } else {
-        Err(AppError::new(StatusCode::NOT_FOUND, "context item not found"))
+        Err(AppError::not_found("context item not found"))
     }
 }
 
@@ -1343,7 +1332,7 @@ fn check_rendered(item: &ContextItem, seen: &SettlePendingRequest) -> Result<(),
     let stale = seen.version.is_some_and(|v| v != item.version)
         || seen.updated_at.is_some_and(|at| at != item.updated_at);
     if stale {
-        return Err(AppError::new(StatusCode::CONFLICT, "the item changed; reload and retry"));
+        return Err(AppError::conflict("the item changed; reload and retry"));
     }
     Ok(())
 }
@@ -1445,7 +1434,7 @@ pub async fn preview_scope(
         coords.machine_owner = Some(ctx.user_id);
         return Ok(StoredScope { user_id: ctx.user_id, coords, dispatched: false });
     };
-    let no_machine = || AppError::new(StatusCode::NOT_FOUND, "no such machine");
+    let no_machine = || AppError::not_found("no such machine");
     let machine = Uuid::parse_str(&machine).map_err(|_| no_machine())?;
     let owner = machine_owner(pool, &machine.to_string()).await.ok_or_else(no_machine)?;
     coords.label_ids = owner_labels(pool, &coords.label_ids, ctx.owner_filter(), owner).await;
@@ -1516,8 +1505,8 @@ async fn require_session_owner<S: SessionsContext>(
 ) -> Result<Uuid, AppError> {
     match crate::authz::session_owner(session_id, state.pool()).await? {
         Some(owner) if owner == ctx.user_id => Ok(owner),
-        Some(_) => Err(AppError::new(StatusCode::FORBIDDEN, "not your session")),
-        None => Err(AppError::new(StatusCode::NOT_FOUND, "no such session")),
+        Some(_) => Err(AppError::forbidden("not your session")),
+        None => Err(AppError::not_found("no such session")),
     }
 }
 
@@ -1590,7 +1579,7 @@ pub async fn attach_to_session<S: SessionsContext>(
 ) -> Result<Json<AttachContextResponse>, AppError> {
     let owner = require_session_owner(&state, &ctx, &session_id).await?;
     if req.names.iter().all(|n| n.trim().is_empty()) {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "names is required"));
+        return Err(AppError::bad_request("names is required"));
     }
     let (path, out) = attach_memories(&state, &session_id, owner, &req.names).await?;
     if let Some(path) = path {

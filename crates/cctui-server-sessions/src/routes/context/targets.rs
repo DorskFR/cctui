@@ -59,7 +59,7 @@ fn resolve_one(
     }
     let hits: Vec<&Target> =
         known.iter().filter(|t| t.names.iter().any(|n| n.eq_ignore_ascii_case(value))).collect();
-    let bad = |msg: String| AppError::new(StatusCode::BAD_REQUEST, msg);
+    let bad = |msg: String| AppError::bad_request(msg);
     match hits.as_slice() {
         [one] => Ok(one.id.clone()),
         [] if known.is_empty() => {

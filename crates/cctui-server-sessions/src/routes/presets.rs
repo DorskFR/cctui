@@ -15,16 +15,14 @@ use crate::routes::spawn::sharing::{self, SHARING_CONFIRM_HEADER};
 type ApiResult<T> = Result<T, AppError>;
 
 fn not_found() -> AppError {
-    AppError::new(StatusCode::NOT_FOUND, "no preset with that id")
+    AppError::not_found("no preset with that id")
 }
 
 #[must_use]
 pub fn write_error(e: WriteError) -> AppError {
     match e {
-        WriteError::Invalid(msg) => AppError::new(StatusCode::BAD_REQUEST, msg),
-        WriteError::NameTaken => {
-            AppError::new(StatusCode::CONFLICT, "you already have a preset with that name")
-        }
+        WriteError::Invalid(msg) => AppError::bad_request(msg),
+        WriteError::NameTaken => AppError::conflict("you already have a preset with that name"),
         WriteError::Db(e) => e.into(),
     }
 }
@@ -32,7 +30,7 @@ pub fn write_error(e: WriteError) -> AppError {
 fn writable(ctx: &AuthContext, req: &LaunchPresetRequest) -> ApiResult<ValidPreset> {
     ctx.requires(Scope::Spawn)
         .map_err(|code| AppError::new(code, "changing a preset needs the spawn scope"))?;
-    let preset = validate(req).map_err(|msg| AppError::new(StatusCode::BAD_REQUEST, msg))?;
+    let preset = validate(req).map_err(AppError::bad_request)?;
     if matches!(preset.target, crate::presets::Target::Container { .. }) {
         dispatches(ctx)?;
     }
@@ -111,9 +109,7 @@ pub async fn put_attachments<S: SessionsContext>(
     ctx.requires(Scope::Spawn)
         .map_err(|code| AppError::new(code, "changing a preset needs the spawn scope"))?;
     let caps = state.cached_upload_caps();
-    let parsed = crate::uploads::parse_upload_multipart(multipart, caps)
-        .await
-        .map_err(|(code, Json(e))| AppError::new(code, e.error))?;
+    let parsed = crate::uploads::parse_upload_multipart(multipart, caps).await?;
     store::set_files::<S>(state.pool(), ctx.owner_filter(), id, &parsed.raw)
         .await
         .map_err(write_error)?
@@ -166,8 +162,7 @@ pub async fn run_confirmed<S: SessionsContext>(
             preset.adapter_id.as_deref(),
             confirmed_machine,
         )
-        .await
-        .map_err(|(code, Json(e))| AppError::new(code, e.error))?;
+        .await?;
     }
     let (lane_id, event) = crate::inbox::schedule::run_now(state.pool(), ctx.owner_filter(), id)
         .await?

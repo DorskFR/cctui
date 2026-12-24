@@ -12,7 +12,6 @@
 
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
 use cctui_proto::diagnose::{ServerDiagnose, SessionDiagnoseResponse};
 use uuid::Uuid;
 
@@ -38,7 +37,7 @@ pub async fn diagnose_session<S: SessionsContext>(
     .fetch_optional(state.pool())
     .await?;
     let Some((status, adapter_id, machine_uuid, owner, spawned_by)) = row else {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "session not found"));
+        return Err(AppError::not_found("session not found"));
     };
 
     // Gateway/account binding: the live (non-revoked) session tokens and the

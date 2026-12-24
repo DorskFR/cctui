@@ -84,11 +84,11 @@ pub struct ListQuery {
 }
 
 fn bad_request(msg: impl Into<String>) -> AppError {
-    AppError::new(StatusCode::BAD_REQUEST, msg)
+    AppError::bad_request(msg)
 }
 
 fn not_found() -> AppError {
-    AppError::new(StatusCode::NOT_FOUND, "no inbox event with that id")
+    AppError::not_found("no inbox event with that id")
 }
 
 fn non_blank(raw: Option<&str>) -> Option<&str> {
@@ -246,7 +246,7 @@ async fn session_target<S: SessionsContext>(
         .map_err(|code| AppError::new(code, "no session you can write to with that id"))?;
     let owner = store::session_lane_owner(state.pool(), session_id)
         .await?
-        .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "no session with that id"))?
+        .ok_or_else(|| AppError::not_found("no session with that id"))?
         .unwrap_or(ctx.user_id);
     Ok(store::session_lane(state.pool(), owner, session_id).await?)
 }
@@ -258,13 +258,12 @@ async fn preset_target<S: SessionsContext>(
     topic: &str,
     source: Source,
 ) -> ApiResult<Uuid> {
-    let missing = || AppError::new(StatusCode::NOT_FOUND, "no preset of yours by that id or name");
+    let missing = || AppError::not_found("no preset of yours by that id or name");
     let found = crate::inbox::preset::find(state.pool(), ctx.owner_filter(), preset)
         .await?
         .ok_or_else(missing)?;
     if source.requires_source_id() && !found.external_sources {
-        return Err(AppError::new(
-            StatusCode::FORBIDDEN,
+        return Err(AppError::forbidden(
             "this preset does not accept external sources: set external_sources on it",
         ));
     }
@@ -303,7 +302,7 @@ async fn set_lane_paused<S: SessionsContext>(
         .map_err(|code| AppError::new(code, "pausing an inbox lane needs the dispatch scope"))?;
     let lane = guards::set_paused(state.pool(), ctx.owner_filter(), lane_id, paused)
         .await?
-        .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "no inbox lane with that id"))?;
+        .ok_or_else(|| AppError::not_found("no inbox lane with that id"))?;
     if !paused {
         crate::inbox::deliver::wake_lane(state, lane_id);
     }
@@ -337,10 +336,9 @@ pub async fn cancel<S: SessionsContext>(
     match store::cancel(state.pool(), ctx.owner_filter(), id).await? {
         Cancel::Cancelled => Ok(StatusCode::NO_CONTENT),
         Cancel::NotFound => Err(not_found()),
-        Cancel::NotCancellable(status) => Err(AppError::new(
-            StatusCode::CONFLICT,
-            format!("the event is {status}: only a pending or dead event can be cancelled"),
-        )),
+        Cancel::NotCancellable(status) => Err(AppError::conflict(format!(
+            "the event is {status}: only a pending or dead event can be cancelled"
+        ))),
     }
 }
 
@@ -355,10 +353,9 @@ pub async fn retry<S: SessionsContext>(
             Ok(StatusCode::NO_CONTENT)
         }
         Retry::NotFound => Err(not_found()),
-        Retry::NotDead(status) => Err(AppError::new(
-            StatusCode::CONFLICT,
-            format!("the event is {status}: only a dead event can be retried"),
-        )),
+        Retry::NotDead(status) => Err(AppError::conflict(format!(
+            "the event is {status}: only a dead event can be retried"
+        ))),
     }
 }
 

@@ -2,6 +2,7 @@
 //! follow-up never stops a running one, and takes along what it can still talk
 //! to at the cached price.
 
+use crate::keepalive;
 use std::collections::{HashMap, HashSet};
 
 use cctui_proto::adapter::RemoveInitiator;
@@ -123,11 +124,7 @@ impl Row {
     }
 
     fn ttl_secs(&self) -> u32 {
-        crate::keepalive::ttl_secs(
-            self.adapter_id.as_deref(),
-            self.model.as_deref(),
-            self.short_cache,
-        )
+        keepalive::ttl_secs(self.adapter_id.as_deref(), self.model.as_deref(), self.short_cache)
     }
 
     fn warm_until(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {

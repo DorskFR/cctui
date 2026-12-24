@@ -22,15 +22,13 @@ use crate::routes::inbox::DEFAULT_TOPIC;
 type ApiResult<T> = Result<T, AppError>;
 
 fn not_found() -> AppError {
-    AppError::new(StatusCode::NOT_FOUND, "no webhook with that id")
+    AppError::not_found("no webhook with that id")
 }
 
 fn write_error(e: WriteError) -> AppError {
     match e {
-        WriteError::Invalid(msg) => AppError::new(StatusCode::BAD_REQUEST, msg),
-        WriteError::NameTaken => {
-            AppError::new(StatusCode::CONFLICT, "you already have a webhook with that name")
-        }
+        WriteError::Invalid(msg) => AppError::bad_request(msg),
+        WriteError::NameTaken => AppError::conflict("you already have a webhook with that name"),
         WriteError::Db(e) => e.into(),
     }
 }
@@ -50,7 +48,7 @@ fn may_write(ctx: &AuthContext) -> ApiResult<()> {
 
 fn writable(ctx: &AuthContext, req: &WebhookRequest) -> ApiResult<ValidHook> {
     may_write(ctx)?;
-    hooks::validate(req).map_err(|msg| AppError::new(StatusCode::BAD_REQUEST, msg))
+    hooks::validate(req).map_err(AppError::bad_request)
 }
 
 pub async fn list<S: SessionsContext>(

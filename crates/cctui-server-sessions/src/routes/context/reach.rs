@@ -20,8 +20,7 @@ pub const MAX_BULK: usize = 500;
 
 pub fn refuse_all_users(ctx: &AuthContext, m: &ContextMatch) -> Result<(), AppError> {
     if m.reach == ContextReach::AllUsers && !ctx.is_admin() {
-        return Err(AppError::new(
-            StatusCode::FORBIDDEN,
+        return Err(AppError::forbidden(
             "only an admin can make an item reach all users' machines",
         ));
     }
@@ -78,8 +77,7 @@ pub fn hold_agent_reach(base: &ContextMatch, next: &mut ContextMatch) -> Result<
     let widens = (next.reach == ContextReach::AllUsers && base.reach != ContextReach::AllUsers)
         || (next.dispatch && !base.dispatch);
     if widens {
-        return Err(AppError::new(
-            StatusCode::FORBIDDEN,
+        return Err(AppError::forbidden(
             "an agent cannot set reach or dispatch: a human sets them on the Context page",
         ));
     }
@@ -205,7 +203,7 @@ struct BulkEdit {
 
 impl BulkEdit {
     fn from_request(req: BulkContextUpdate) -> Result<Self, AppError> {
-        let bad = |m: &'static str| AppError::new(StatusCode::BAD_REQUEST, m);
+        let bad = |m: &'static str| AppError::bad_request(m);
         let kind = req.kind.map(|k| k.trim().to_owned());
         if kind.as_deref().is_some_and(|k| k != "rule" && k != "memory") {
             return Err(bad("kind must be rule or memory"));
@@ -236,7 +234,7 @@ async fn bulk_one(
     id: Uuid,
     edit: &BulkEdit,
 ) -> Result<ContextItem, AppError> {
-    let not_found = || AppError::new(StatusCode::NOT_FOUND, "context item not found");
+    let not_found = || AppError::not_found("context item not found");
     let item = super::editable(pool, ctx, id).await?;
     let owner = item.user_id;
     if edit.delete {
@@ -262,12 +260,7 @@ async fn bulk_one(
     update_bulk(pool, owner, id, item.version, &spec, ctx.user_id)
         .await
         .map_err(db_err)?
-        .ok_or_else(|| {
-            AppError::new(
-                StatusCode::CONFLICT,
-                "the item changed during the edit; reload and retry",
-            )
-        })
+        .ok_or_else(|| AppError::conflict("the item changed during the edit; reload and retry"))
 }
 
 /// `PATCH /context` — applied directly, no proposal; one item's refusal
@@ -281,13 +274,10 @@ pub async fn bulk_update<S: SessionsContext>(
     let mut seen = std::collections::HashSet::new();
     ids.retain(|id| seen.insert(*id));
     if ids.is_empty() {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "ids is required"));
+        return Err(AppError::bad_request("ids is required"));
     }
     if ids.len() > MAX_BULK {
-        return Err(AppError::new(
-            StatusCode::BAD_REQUEST,
-            format!("at most {MAX_BULK} items per edit"),
-        ));
+        return Err(AppError::bad_request(format!("at most {MAX_BULK} items per edit")));
     }
     let wide = ContextMatch { reach: req.set.reach.unwrap_or_default(), ..ContextMatch::default() };
     refuse_all_users(&ctx, &wide)?;

@@ -166,14 +166,12 @@ pub async fn answer<S: SessionsContext>(
     .bind(machine)
     .fetch_optional(state.pool())
     .await?;
-    let Some(grants) = grants else {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "no such child of this session"));
-    };
-    let gone = || AppError::new(StatusCode::CONFLICT, "this prompt is no longer open");
+    let grants = grants.ok_or_else(|| AppError::not_found("no such child of this session"))?;
+    let gone = || AppError::conflict("this prompt is no longer open");
     let prompt = prompt_of(state, child, req.request_id.trim()).await?.ok_or_else(gone)?;
     if let Some(why) = refusal(&grants, &prompt, req.allow) {
         tracing::info!(%parent, %child, tool = %prompt.tool, "a parent's answer was refused");
-        return Err(AppError::new(StatusCode::FORBIDDEN, why));
+        return Err(AppError::forbidden(why));
     }
     let request = req.request_id.trim();
     let sent = if prompt.is_trust() {
@@ -205,9 +203,7 @@ pub async fn answer_child<S: SessionsContext>(
     Path(session_id): Path<String>,
     Json(req): Json<AnswerChildRequest>,
 ) -> Result<Json<Value>, AppError> {
-    let key = crate::routes::spawn_child::machine_key(&state, &headers)
-        .await
-        .map_err(|(code, Json(e))| AppError::new(code, e.error))?;
+    let key = crate::routes::spawn_child::machine_key(&state, &headers).await?;
     answer(&state, key, &session_id, &req).await?;
     Ok(Json(serde_json::json!({ "answered": true })))
 }
@@ -221,7 +217,7 @@ pub async fn put_grant<S: SessionsContext>(
     Json(req): Json<AgentAnswersRequest>,
 ) -> Result<StatusCode, AppError> {
     if !kind.is_some_and(|Extension(kind)| kind.is_human()) {
-        return Err(AppError::new(StatusCode::FORBIDDEN, "only a person may grant this"));
+        return Err(AppError::forbidden("only a person may grant this"));
     }
     let done = sqlx::query(
         "INSERT INTO session_overrides (session_key, answers_children) \
@@ -234,7 +230,7 @@ pub async fn put_grant<S: SessionsContext>(
     .execute(state.pool())
     .await?;
     if done.rows_affected() == 0 {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "session not found"));
+        return Err(AppError::not_found("session not found"));
     }
     tracing::info!(%session_id, enabled = req.enabled, "answers for its children");
     Ok(StatusCode::NO_CONTENT)

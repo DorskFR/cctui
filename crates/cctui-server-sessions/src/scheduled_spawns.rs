@@ -1,6 +1,7 @@
 //! Drafts queued to launch later: one `timer` event per draft, on a
 //! `draft:<id>` lane, keyed by the draft id so a reschedule replaces it.
 
+use crate::routes::spawn;
 use cctui_proto::ws::{ScheduledLaunchState, ServerEvent};
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
@@ -185,13 +186,7 @@ pub async fn launch<S: SessionsContext>(
         return Outcome::Dead("draft's machine no longer exists".to_owned());
     };
     let ctx = scheduled_ctx(owner);
-    match crate::routes::spawn::launch_stored_draft(
-        state,
-        &ctx,
-        draft_id,
-        std::collections::BTreeMap::new(),
-    )
-    .await
+    match spawn::launch_stored_draft(state, &ctx, draft_id, std::collections::BTreeMap::new()).await
     {
         Ok((_, axum::Json(launched))) => {
             tracing::info!(draft = %draft_id, "scheduled draft launched");

@@ -1,3 +1,4 @@
+use cctui_proto::bandwidth::BandwidthSummary;
 use cctui_proto::ws::{DaemonFrameDown, DaemonFrameUp};
 use uuid::Uuid;
 
@@ -107,11 +108,7 @@ fn note_capability_support(
 
 /// Upsert the daemon's last-known per-subsystem byte counters. Fire-
 /// and-forget: a failed write only loses one heartbeat's snapshot.
-async fn persist_bandwidth<S: SessionsContext>(
-    state: &S,
-    machine_id: Uuid,
-    bw: &cctui_proto::bandwidth::BandwidthSummary,
-) {
+async fn persist_bandwidth<S: SessionsContext>(state: &S, machine_id: Uuid, bw: &BandwidthSummary) {
     let res = sqlx::query(
         "INSERT INTO machine_bandwidth \
            (machine_id, forward, retransmit, backfill, self_update, blob_put, heartbeat, updated_at) \

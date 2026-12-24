@@ -138,7 +138,7 @@ fn viewer(ctx: &AuthContext) -> Result<Uuid, AppError> {
     if ctx.is_admin() && ctx.machine_id.is_none() {
         Ok(ctx.user_id)
     } else {
-        Err(AppError::new(StatusCode::FORBIDDEN, "hiding owners is an admin view preference"))
+        Err(AppError::forbidden("hiding owners is an admin view preference"))
     }
 }
 
@@ -201,10 +201,10 @@ pub async fn hide<S: SessionsContext>(
 ) -> Result<StatusCode, AppError> {
     let viewer = viewer(&ctx)?;
     if kind == HiddenOwnerKind::User && target == viewer {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "you cannot hide your own sessions"));
+        return Err(AppError::bad_request("you cannot hide your own sessions"));
     }
     if !target_exists(state.pool(), kind, target).await? {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "no such user or machine"));
+        return Err(AppError::not_found("no such user or machine"));
     }
     let inserted = sqlx::query(
         "INSERT INTO user_hidden_owners (viewer_id, kind, target_id) VALUES ($1, $2, $3) \
