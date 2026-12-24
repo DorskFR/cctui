@@ -2,7 +2,7 @@
 	// Fireworks credential editor: the headers the gateway sets on every
 	// request, and the account-owned model catalog (ids + display names +
 	// per-Mtok pricing) that spawn resolves the model from.
-	import { Button, Field, Input, Switch, Text } from '@dorsk/tsumikit';
+	import { Button, Field, Input, Stack, Switch, Text } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
 	import type { AccountModel } from '#lib/queries/index.ts';
 
@@ -57,13 +57,13 @@
 <div class="block">
 	<Text as="div" tone="muted" size="sm">{m.fireworks_settings_label()}</Text>
 	<Text as="div" tone="faint" size="xs">{m.fireworks_settings_headers_help()}</Text>
-	<div class="switch-row">
+	<Stack gap="var(--sp-1)">
 		<Switch
 			bind:checked={() => affinity, (v) => setAffinity(v)}
 			label={m.fireworks_affinity_label()}
 		/>
 		<Text as="div" tone="faint" size="xs">{m.fireworks_affinity_header_help()}</Text>
-	</div>
+	</Stack>
 </div>
 {/if}
 
@@ -137,11 +137,6 @@
 		display: flex;
 		flex-direction: column;
 		gap: var(--sp-2);
-	}
-	.switch-row {
-		display: flex;
-		flex-direction: column;
-		gap: var(--sp-1);
 	}
 	.model-card {
 		display: flex;

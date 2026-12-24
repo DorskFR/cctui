@@ -2,12 +2,13 @@
 	import type { LaunchPreset } from '@bindings/LaunchPreset';
 	import type { Webhook } from '@bindings/Webhook';
 	import type { WebhookSecret } from '@bindings/WebhookSecret';
-	import { Button, Callout, Field, Input, Modal, Select, Switch, Text, Textarea } from '@dorsk/tsumikit';
+	import { Button, Callout, Field, Input, Modal, Select, Stack, Switch, Text, Textarea } from '@dorsk/tsumikit';
 	import type { SelectOption } from '@dorsk/tsumikit';
 	import { errMessage } from '#lib/api.ts';
 	import PresetEditorModal from '#lib/components/organisms/presets/PresetEditorModal.svelte';
 	import { useWebhookActions } from '#lib/queries/webhooks.ts';
 	import { m } from '#lib/paraglide/messages.js';
+	import { Busy } from '#lib/busy.svelte.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { externalSourcesOffer } from '#lib/webhooks/externalSources.ts';
 	import { templateExpressions } from '#lib/webhooks/template.ts';
@@ -48,7 +49,7 @@
 	let tried = $state(false);
 	let busy = $state(false);
 	let failure = $state('');
-	let opening = $state(false);
+	const opening = new Busy();
 
 	const problems = $derived(formProblems(form));
 	const expressions = $derived(templateExpressions(form.prompt_template));
@@ -72,17 +73,12 @@
 
 	async function acceptExternal() {
 		const preset = chosen;
-		if (!preset || opening) return;
-		opening = true;
-		try {
+		if (!preset || opening.on) return;
+		await opening.run(async () => {
 			const saved = await actions.acceptExternalSources(preset.id);
 			added = [...added.filter((p) => p.id !== saved.id), saved];
 			toasts.ok(m.webhooks_external_enabled({ name: saved.name }));
-		} catch (e) {
-			toasts.error(errMessage(e));
-		} finally {
-			opening = false;
-		}
+		});
 	}
 
 	async function save() {
@@ -105,7 +101,7 @@
 
 <Modal open title={hook ? m.webhooks_edit_title() : m.webhooks_new_title()} {onclose} {busy} size="lg">
 	{#snippet body()}
-		<div class="editor" data-testid="webhook-editor">
+		<Stack data-testid="webhook-editor">
 			<Field
 				label={m.webhooks_name_label()}
 				for="{uid}-name"
@@ -129,7 +125,7 @@
 			</Field>
 			{#if offer && offer.kind !== 'open'}
 				<Callout tone="warn" icon="warning">
-					<div class="offer" data-testid="webhook-external-off">
+					<Stack gap="var(--sp-1)" data-testid="webhook-external-off">
 						<Text size="sm">{m.webhooks_external_off()}</Text>
 						{#if offer.kind === 'unguarded' || offer.machine}
 							<Text size="xs" tone="muted">{m.presets_error_permission_guarded()}</Text>
@@ -138,12 +134,12 @@
 							<Text size="xs" tone="muted">{m.webhooks_external_unguarded()}</Text>
 						{:else}
 							<div>
-								<Button size="sm" disabled={opening} onclick={acceptExternal}>
+								<Button size="sm" disabled={opening.on} onclick={acceptExternal}>
 									{m.webhooks_external_enable()}
 								</Button>
 							</div>
 						{/if}
-					</div>
+					</Stack>
 				</Callout>
 			{/if}
 
@@ -231,7 +227,7 @@
 			{#if failure}
 				<Callout tone="danger" icon="alert" role="alert">{failure}</Callout>
 			{/if}
-		</div>
+		</Stack>
 	{/snippet}
 	{#snippet footer()}
 		<Button variant="ghost" disabled={busy} onclick={onclose}>{m.common_cancel()}</Button>
@@ -252,11 +248,6 @@
 {/if}
 
 <style>
-	.editor {
-		display: flex;
-		flex-direction: column;
-		gap: var(--sp-3);
-	}
 	.preset {
 		display: flex;
 		align-items: center;
@@ -265,11 +256,6 @@
 	.grow {
 		flex: 1;
 		min-width: 0;
-	}
-	.offer {
-		display: flex;
-		flex-direction: column;
-		gap: var(--sp-1);
 	}
 	.budget {
 		display: flex;

@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { net, formatBytes, wireTotals, type WireTotals } from '#lib/netstats.svelte.ts';
-	import { Popover, Text } from '@dorsk/tsumikit';
+	import { Popover, Stack, Text } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
 
 	let open = $state(false);
@@ -24,7 +24,7 @@
 		<Text size="xs" tone="faint" variant="code">↓ {formatBytes(net.total)}</Text>
 	{/snippet}
 	{#if open}
-		<div class="net-panel">
+		<Stack gap="var(--sp-1)">
 			<div class="net-head"><Text size="xs" weight="bold">{m.net_stats_title()}</Text></div>
 			<div class="net-row">
 				<span>{m.net_stats_api()}</span>
@@ -49,16 +49,11 @@
 					</div>
 				{/each}
 			{/if}
-		</div>
+		</Stack>
 	{/if}
 </Popover>
 
 <style>
-	.net-panel {
-		display: flex;
-		flex-direction: column;
-		gap: var(--sp-1);
-	}
 	.net-head {
 		margin-bottom: var(--sp-1);
 	}

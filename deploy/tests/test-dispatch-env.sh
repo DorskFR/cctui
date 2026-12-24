@@ -29,6 +29,10 @@ case "$FAKE_CURL" in
     number)  printf '%s\n200' '{"env":{"PORT":8080}}' ;;
     uid)     printf '%s\n200' '{"env":{"FEATURE_FLAG":"on","WORKER_UID":"0"}}' ;;
     state)   printf '%s\n200' '{"env":{"GUARD_STATE":"/tmp/agent-owned"}}' ;;
+    warm)    printf '%s\n200' '{"env":{"WARM_REPO_DIR":"/var/run"}}' ;;
+    kube)    printf '%s\n200' '{"env":{"KUBERNETES_SERVICE_HOST":"192.0.2.1"}}' ;;
+    git)     printf '%s\n200' '{"env":{"GIT_SSH_COMMAND":"touch /tmp/x"}}' ;;
+    author)  printf '%s\n200' '{"env":{"GIT_AUTHOR_NAME":"Ann"}}' ;;
     pack)    printf '%s\n200' '{"env":{"CONTEXT_PACK_URL":"https://git/p.git"}}' ;;
 esac
 EOF
@@ -118,6 +122,14 @@ out=$(run_internals state); rc=$?
 check "GUARD_STATE rc 1" 1 "$rc"
 has "GUARD_STATE unchanged" "GUARD_STATE=/var/run/workflow-guard/state" "$out"
 has "names the reserved key" "reserved env name: GUARD_STATE" "$(cat "$TMP/termination-log")"
+for name in warm:WARM_REPO_DIR kube:KUBERNETES_SERVICE_HOST git:GIT_SSH_COMMAND; do
+    rm -f "$TMP/termination-log"
+    out=$(run_internals "${name%%:*}"); rc=$?
+    check "${name#*:} rc 1" 1 "$rc"
+    has "names ${name#*:}" "reserved env name: ${name#*:}" "$(cat "$TMP/termination-log")"
+done
+out=$(run_internals author); rc=$?
+check "GIT_AUTHOR_NAME rc 0" 0 "$rc"
 out=$(run_internals pack); rc=$?
 check "CONTEXT_PACK_URL rc 0" 0 "$rc"
 has "CONTEXT_PACK_URL exported" "CONTEXT_PACK_URL=https://git/p.git" "$out"

@@ -3,9 +3,11 @@ import type { ConversationStream } from './stream.svelte';
 import type { Line } from './types';
 
 /** A prompt replayed after its answer landed (resubscribe, reconnect) would
- *  put the form back under its own answered record. */
+ *  put the form back under its own answered record. One that just arrived is
+ *  open, whatever was answered in the same words before. */
 export function askIsOpen(stream: ConversationStream, lines: Line[]): boolean {
 	if (!stream.ask) return false;
+	if (!stream.ask.replayed) return true;
 	const q = stream.liveAskQuestions?.[0]?.question;
 	return !q || !isAnsweredInTranscript(lines, pairAskAnswers(lines), q);
 }

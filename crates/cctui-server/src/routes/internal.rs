@@ -17,13 +17,13 @@
 use axum::Json;
 use axum::extract::{FromRequestParts, State};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::bus::peer::{RouteRequest, RouteResponse, WireBusEvent};
+use crate::bus::peer::{RelayedEvent, RouteRequest, RouteResponse, WireBusEvent};
 use crate::state::AppState;
 use cctui_server_extras::presence::Kind;
 use cctui_server_kernel::bus::{BusError, DaemonRequest, DaemonResponse};
@@ -67,11 +67,7 @@ fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<(), StatusCode>
     let Some(secret) = state.internal_secret.as_deref() else {
         return Err(StatusCode::NOT_FOUND);
     };
-    let bearer = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let bearer = cctui_server_kernel::auth::bearer(headers).ok_or(StatusCode::UNAUTHORIZED)?;
     if constant_time_eq(bearer, secret) { Ok(()) } else { Err(StatusCode::UNAUTHORIZED) }
 }
 
@@ -239,13 +235,17 @@ async fn deliver_local(state: &AppState, request: RouteRequest) -> Result<RouteR
 pub async fn bus_publish(
     State(state): State<AppState>,
     _: InternalAuth,
-    Json(events): Json<Vec<WireBusEvent>>,
+    Json(events): Json<Vec<RelayedEvent>>,
 ) -> Result<StatusCode, StatusCode> {
     for event in events {
-        if let WireBusEvent::Server { event } = &event {
+        let RelayedEvent::Known(event) = event else {
+            tracing::debug!("peer bus event of a kind unknown here");
+            continue;
+        };
+        if let WireBusEvent::Server { event } = &*event {
             apply_server_event(&state, event).await;
         }
-        state.bus.deliver_local(event.into());
+        state.bus.deliver_local((*event).into());
     }
     Ok(StatusCode::NO_CONTENT)
 }

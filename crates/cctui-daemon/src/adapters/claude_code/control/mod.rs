@@ -1695,6 +1695,7 @@ impl SessionDriver for Driver {
         local_id: String,
         working_dir: Option<String>,
         env: std::collections::BTreeMap<String, String>,
+        _command_id: Option<uuid::Uuid>,
     ) -> CommandOutcome {
         let sock = self.ensure_socket().await?;
         let short =

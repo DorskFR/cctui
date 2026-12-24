@@ -24,24 +24,29 @@ impl DispatchRegistry {
     }
 
     pub async fn register(&self, req: &RegisterRequest) -> anyhow::Result<()> {
-        let resp = self
-            .http
-            .post(self.url())
+        let request = self.http.post(self.url()).json(req);
+        self.send(request, req.dispatch_id, "registering", "register").await
+    }
+
+    async fn send(
+        &self,
+        request: reqwest::RequestBuilder,
+        dispatch_id: uuid::Uuid,
+        doing: &str,
+        verb: &str,
+    ) -> anyhow::Result<()> {
+        let resp = request
             .bearer_auth(self.dispatcher_key.get())
             .timeout(REGISTER_TIMEOUT)
-            .json(req)
             .send()
             .await
-            .map_err(|e| anyhow::anyhow!("registering dispatch {}: {e}", req.dispatch_id))?;
+            .map_err(|e| anyhow::anyhow!("{doing} dispatch {dispatch_id}: {e}"))?;
         let status = resp.status();
         if status.is_success() {
             return Ok(());
         }
         let body = resp.text().await.unwrap_or_default();
-        anyhow::bail!(
-            "the server refused to register dispatch {} ({status}): {body}",
-            req.dispatch_id
-        )
+        anyhow::bail!("the server refused to {verb} dispatch {dispatch_id} ({status}): {body}")
     }
 
     fn hold_url(&self, dispatch_id: uuid::Uuid) -> String {
@@ -50,20 +55,7 @@ impl DispatchRegistry {
 
     /// Keep a queued Job's registration from expiring while it waits.
     pub async fn hold(&self, dispatch_id: uuid::Uuid) -> anyhow::Result<()> {
-        let resp = self
-            .http
-            .post(self.hold_url(dispatch_id))
-            .bearer_auth(self.dispatcher_key.get())
-            .timeout(REGISTER_TIMEOUT)
-            .send()
-            .await
-            .map_err(|e| anyhow::anyhow!("holding dispatch {dispatch_id}: {e}"))?;
-        let status = resp.status();
-        if status.is_success() {
-            return Ok(());
-        }
-        let body = resp.text().await.unwrap_or_default();
-        anyhow::bail!("the server refused to hold dispatch {dispatch_id} ({status}): {body}")
+        self.send(self.http.post(self.hold_url(dispatch_id)), dispatch_id, "holding", "hold").await
     }
 }
 

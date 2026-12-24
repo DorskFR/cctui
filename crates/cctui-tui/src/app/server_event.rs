@@ -2,6 +2,7 @@ use cctui_proto::ws::{AgentEvent, ServerEvent};
 
 use super::action::{Action, HeartbeatUsage};
 use super::attention::AttentionAction;
+use super::controls::ControlsAction;
 use super::conversation::ConversationAction;
 use super::diagnose::DiagnoseAction;
 use super::line::agent_event_to_line;
@@ -27,6 +28,11 @@ fn command_result(
     uuid::Uuid::parse_str(command_id).ok().map_or_else(Vec::new, |command_id| {
         vec![
             Action::Send(SendAction::DeliveryResult { command_id, ok, error: error.clone() }),
+            Action::Controls(ControlsAction::CommandDone {
+                command_id,
+                error: (!ok)
+                    .then(|| error.clone().unwrap_or_else(|| "the daemon refused it".to_owned())),
+            }),
             Action::Spawn(SpawnAction::Launched { command_id, ok, error, session_id }),
         ]
     })

@@ -246,6 +246,29 @@ async fn a_scheduled_message_on_a_warm_cache_is_sent_in_place() {
 }
 
 #[tokio::test]
+async fn a_message_sent_now_never_stops_a_turn_that_outlasts_the_cache() {
+    let Some(f) = fixture("cold_followup_working", "auto").await else { return };
+    let sid = session_last_turn(&f, COLD).await;
+    sqlx::query(
+        "UPDATE sessions SET tempo = 'active', agent_state = 'working', activity = NULL \
+          WHERE id = $1",
+    )
+    .bind(&sid)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let mut rx = plain_daemon(&f);
+
+    let sent = deliver(&f.state, scheduled(&f, &sid, Uuid::new_v4(), None)).await;
+
+    assert!(matches!(&sent, Outcome::Sent { session_id, .. } if *session_id == sid), "{sent:?}");
+    replied_in_place(&mut rx, &sid).await;
+    assert!(ops_of(&f.pool, &sid).await.is_empty());
+    assert_eq!(status(&f.pool, &sid).await, "active");
+    cleanup(&f).await;
+}
+
+#[tokio::test]
 async fn a_scheduled_ask_reply_on_an_expired_cache_follows_up_with_the_question_and_pick() {
     let Some(f) = fixture("cold_followup_scheduled_ask", "auto").await else { return };
     let sid = session_last_turn(&f, COLD).await;

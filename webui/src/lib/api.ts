@@ -8,9 +8,12 @@ import type { Feature } from '@bindings/Feature';
 
 export class ApiError extends Error {
 	status: number;
-	constructor(status: number, message: string) {
+	/** The server's machine readable reason, where it gives one. */
+	code?: string;
+	constructor(status: number, message: string, code?: string) {
 		super(message);
 		this.status = status;
+		this.code = code;
 		this.name = 'ApiError';
 	}
 }
@@ -141,14 +144,17 @@ async function handle<T>(res: Response, url: string = res.url, session = true): 
 	}
 	if (!res.ok) {
 		let msg = `${res.status} ${res.statusText}`;
+		let code: string | undefined;
 		try {
-			const err = (await res.json())?.error;
+			const body = await res.json();
+			const err = body?.error;
+			if (typeof body?.code === 'string') code = body.code;
 			if (typeof err === 'string' && err) msg = err;
 			else if (typeof err?.message === 'string') msg = err.message;
 		} catch {
 			/* non-JSON error body */
 		}
-		throw new ApiError(res.status, msg);
+		throw new ApiError(res.status, msg, code);
 	}
 	if (res.status === 204) return undefined as T;
 	const text = await res.text();
@@ -225,16 +231,33 @@ const postForm = <T>(path: string, form: FormData, opts?: { signal?: AbortSignal
 	sendForm<T>('POST', path, form, opts?.signal);
 const putForm = <T>(path: string, form: FormData) => sendForm<T>('PUT', path, form);
 
+/** The server wants a fresh passkey answer before it hands out a lasting
+ *  credential, widens one or removes a passkey. */
+const STEP_UP = 'step_up_required';
+
+async function confirmed<T>(send: () => Promise<T>): Promise<T> {
+	try {
+		return await send();
+	} catch (e) {
+		if (!(e instanceof ApiError) || e.code !== STEP_UP) throw e;
+		const { confirmWithPasskey } = await import('./stepUp');
+		if (!(await confirmWithPasskey())) throw e;
+		return send();
+	}
+}
+
 export const api = {
 	get: <T>(path: string, query?: RequestOpts['query'], signal?: AbortSignal) =>
 		request<T>(apiBase(), path, { query, signal }),
-	post: <T>(path: string, body?: unknown) => request<T>(apiBase(), path, { method: 'POST', body }),
+	post: <T>(path: string, body?: unknown) =>
+		confirmed(() => request<T>(apiBase(), path, { method: 'POST', body })),
 	postBlob,
 	postForm,
 	putForm,
 	patch: <T>(path: string, body?: unknown) =>
-		request<T>(apiBase(), path, { method: 'PATCH', body }),
+		confirmed(() => request<T>(apiBase(), path, { method: 'PATCH', body })),
 	put: <T>(path: string, body?: unknown, opts?: { keepalive?: boolean }) =>
 		request<T>(apiBase(), path, { method: 'PUT', body, keepalive: opts?.keepalive }),
-	del: <T>(path: string) => request<T>(apiBase(), path, { method: 'DELETE' })
+	del: <T>(path: string) =>
+		confirmed(() => request<T>(apiBase(), path, { method: 'DELETE' }))
 };

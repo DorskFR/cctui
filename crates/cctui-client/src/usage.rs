@@ -17,9 +17,7 @@ pub struct UsagePace {
     pub expected_pct: f64,
     #[serde(default)]
     pub ratio: f64,
-    #[serde(default)]
     pub projected_wall_at: Option<DateTime<Utc>>,
-    #[serde(default)]
     pub slope_hours: Option<f64>,
 }
 
@@ -30,17 +28,11 @@ pub struct UsageWindowView {
     pub kind: String,
     #[serde(default)]
     pub label: String,
-    #[serde(default)]
     pub utilization: Option<f64>,
-    #[serde(default)]
     pub amount_usd: Option<f64>,
-    #[serde(default)]
     pub resets_at: Option<DateTime<Utc>>,
-    #[serde(default)]
     pub model_id: Option<String>,
-    #[serde(default)]
     pub model_display_name: Option<String>,
-    #[serde(default)]
     pub pace: Option<UsagePace>,
 }
 
@@ -58,15 +50,12 @@ pub struct AccountUsageEntry {
     pub account: Uuid,
     #[serde(default)]
     pub account_name: String,
-    #[serde(default)]
     pub account_emoji: Option<String>,
     #[serde(default)]
     pub header_pin: bool,
-    #[serde(default)]
     pub provider_status: Option<ProviderStatusView>,
     /// The reset a claim would spend, so a confirm can name the credit instead
     /// of leaving the server to pick. `None` when the payload offers none.
-    #[serde(default)]
     pub limit_reset: Option<LimitResetStatusView>,
 }
 
@@ -79,13 +68,9 @@ pub struct LimitResetStatusView {
     pub kind: String,
     #[serde(default)]
     pub available: bool,
-    #[serde(default)]
     pub title: Option<String>,
-    #[serde(default)]
     pub credit_id: Option<String>,
-    #[serde(default)]
     pub ineligible_reason: Option<String>,
-    #[serde(default)]
     pub next_available_at: Option<String>,
 }
 
@@ -93,86 +78,12 @@ pub struct LimitResetStatusView {
 pub struct ProviderStatusView {
     #[serde(default)]
     pub indicator: String,
-    #[serde(default)]
     pub description: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct PoolUsageMember {
-    pub account_id: Uuid,
-    #[serde(default)]
-    pub name: String,
-    #[serde(default)]
-    pub emoji: Option<String>,
-    #[serde(default)]
-    pub weight: f64,
-    #[serde(default)]
-    pub usage_known: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct PoolProjection {
-    #[serde(default)]
-    pub wall_at: Option<DateTime<Utc>>,
-    #[serde(default)]
-    pub first_member_wall_at: Option<DateTime<Utc>>,
-    #[serde(default)]
-    pub demand_pct_per_hour: f64,
-    #[serde(default)]
-    pub slope_hours: f64,
-    #[serde(default)]
-    pub min_margin_pct: f64,
-}
-
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct PoolUsageWindow {
-    pub key: String,
-    #[serde(default)]
-    pub kind: String,
-    #[serde(default)]
-    pub label: String,
-    #[serde(default)]
-    pub model_display_name: Option<String>,
-    #[serde(default)]
-    pub level_pct: Option<f64>,
-    #[serde(default)]
-    pub expected_pct: f64,
-    #[serde(default)]
-    pub ratio: Option<f64>,
-    #[serde(default)]
-    pub next_reset_at: Option<DateTime<Utc>>,
-    #[serde(default)]
-    pub projection: Option<PoolProjection>,
-    #[serde(default)]
-    pub projection_unavailable: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct PoolFamilyUsage {
-    #[serde(default)]
-    pub family: String,
-    #[serde(default)]
-    pub members: Vec<PoolUsageMember>,
-    #[serde(default)]
-    pub windows: Vec<PoolUsageWindow>,
-}
-
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct PoolUsageView {
-    pub pool_id: Uuid,
-    #[serde(default)]
-    pub name: String,
-    #[serde(default)]
-    pub strategy: String,
-    #[serde(default)]
-    pub failover: bool,
-    #[serde(default)]
-    pub families: Vec<PoolFamilyUsage>,
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{AccountUsageEntry, PoolUsageView};
+    use super::AccountUsageEntry;
 
     /// The server flattens `UsageWindow` into `UsageWindowView` and omits a
     /// `None` percent entirely, so the absent case must survive the round trip.
@@ -216,16 +127,5 @@ mod tests {
         assert_eq!(reset.title.as_deref(), Some("Full reset (Weekly + 5 hr)"));
         assert_eq!(reset.credit_id.as_deref(), Some("cr_42"));
         assert_eq!(reset.ineligible_reason, None);
-    }
-
-    #[test]
-    fn a_pool_with_no_families_is_a_pool_not_an_error() {
-        let pools: Vec<PoolUsageView> = serde_json::from_str(
-            r#"[{"pool_id":"33333333-3333-4333-8333-333333333333","name":"default",
-                 "strategy":"headroom","failover":true,"families":[]}]"#,
-        )
-        .expect("parses");
-        assert_eq!(pools[0].name, "default");
-        assert!(pools[0].families.is_empty());
     }
 }

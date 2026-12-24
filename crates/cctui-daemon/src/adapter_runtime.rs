@@ -229,16 +229,9 @@ pub enum Handled {
 
 /// The error every [`SessionDriver`] method an adapter does not implement
 /// returns.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("{0} is not supported by this adapter")]
 pub struct Unsupported(pub &'static str);
-
-impl std::fmt::Display for Unsupported {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} is not supported by this adapter", self.0)
-    }
-}
-
-impl std::error::Error for Unsupported {}
 
 pub type CommandOutcome = anyhow::Result<Handled>;
 
@@ -312,6 +305,7 @@ pub trait SessionDriver: Send {
         _local_id: String,
         _working_dir: Option<String>,
         _env: BTreeMap<String, String>,
+        _command_id: Option<Uuid>,
     ) -> CommandOutcome {
         unsupported("resume")
     }
@@ -531,7 +525,9 @@ async fn dispatch<D: SessionDriver + ?Sized>(
     let outcome = match cmd {
         AdapterCommand::ResumeMarks { marks } => driver.resume_marks(marks).await,
         AdapterCommand::AckMarks { marks } => driver.ack_marks(marks).await,
-        AdapterCommand::SendMessage { local_id, text } => driver.send_message(local_id, text).await,
+        AdapterCommand::SendMessage { local_id, text, .. } => {
+            driver.send_message(local_id, text).await
+        }
         AdapterCommand::Kill { local_id, signal } => driver.kill(local_id, signal).await,
         AdapterCommand::Spawn { spec, command_id, session_id } => {
             let session = session_id.as_ref().map(ToString::to_string);
@@ -565,8 +561,8 @@ async fn dispatch<D: SessionDriver + ?Sized>(
         AdapterCommand::Interrupt { local_id, command_id } => {
             driver.interrupt(local_id, command_id).await
         }
-        AdapterCommand::Resume { local_id, working_dir, env } => {
-            driver.resume(local_id, working_dir, env).await
+        AdapterCommand::Resume { local_id, working_dir, env, command_id } => {
+            driver.resume(local_id, working_dir, env, command_id).await
         }
         AdapterCommand::PermissionResponse { local_id, request_id, allow, option_id } => {
             driver.permission_answer(local_id, request_id, allow, option_id).await

@@ -19,6 +19,7 @@ use cctui_proto::diagnose::{TrafficError, TrafficFrame, TrafficStderrLine};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::adapter_runtime::PtyWatch;
 use crate::adapters::pty_watch::PtyWatchSet;
 
 pub const POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -135,6 +136,53 @@ impl RingViewManager {
 
     pub fn unwatch(&self, local_id: &str) {
         self.watches.unwatch(local_id);
+    }
+}
+
+/// A registry of live sessions that can be asked for one session's rings.
+pub trait SnapshotSource: Clone + Send + Sync + 'static {
+    /// `None` when no live session owns `local_id`, or when it does not answer
+    /// within the poll window.
+    fn snapshot(&self, local_id: &str) -> impl Future<Output = Option<TrafficSnapshot>> + Send;
+}
+
+/// Drains the adapter's out-of-band `WatchPty` channel, so a live view is
+/// served while the serial command loop is busy with a turn.
+///
+/// A watch ahead of its session needs no pending set: the poll finds nothing
+/// until the session is up.
+pub struct PtyWatchPump<S> {
+    views: RingViewManager,
+    live: S,
+    events: mpsc::Sender<AdapterEvent>,
+    shutdown: CancellationToken,
+}
+
+impl<S: SnapshotSource> PtyWatchPump<S> {
+    #[must_use]
+    pub fn new(live: S, events: mpsc::Sender<AdapterEvent>, shutdown: CancellationToken) -> Self {
+        Self { views: RingViewManager::default(), live, events, shutdown }
+    }
+
+    pub async fn run(self, mut watches: mpsc::Receiver<PtyWatch>) {
+        loop {
+            tokio::select! {
+                () = self.shutdown.cancelled() => return,
+                watch = watches.recv() => {
+                    let Some((local_id, watch)) = watch else { return };
+                    if !watch {
+                        self.views.unwatch(&local_id);
+                        continue;
+                    }
+                    let live = self.live.clone();
+                    let poll = move |id: String| {
+                        let live = live.clone();
+                        async move { live.snapshot(&id).await }
+                    };
+                    self.views.watch(local_id, self.events.clone(), &self.shutdown, poll);
+                }
+            }
+        }
     }
 }
 

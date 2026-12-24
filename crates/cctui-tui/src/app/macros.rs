@@ -131,18 +131,7 @@ fn close(app: &mut App) {
 fn move_selection(app: &mut App, delta: i32) {
     let count = app.macros.picker.as_ref().map_or(0, |p| app.macros.matches(&p.filter).len());
     let Some(picker) = app.macros.picker.as_mut() else { return };
-    if count == 0 {
-        picker.selected = 0;
-        return;
-    }
-    let end = count - 1;
-    picker.selected = if delta < 0 {
-        picker.selected.checked_sub(1).unwrap_or(end)
-    } else if picker.selected >= end {
-        0
-    } else {
-        picker.selected + 1
-    };
+    picker.selected = cctui_clientcore::mention::move_selection(picker.selected, delta, count);
 }
 
 fn filter_key(app: &mut App, key: crossterm::event::KeyEvent) {

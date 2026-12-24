@@ -18,7 +18,7 @@ use cctui_proto::hook_policy::{HookEvent, HookPolicy, HookRule, ToolClass};
 use serde_json::{Value, json};
 
 use super::shim::Tools;
-use super::{HookPolicySink, Unsupported};
+use super::{HookPolicySink, Unsupported, event_key, group, shell_quote};
 
 /// Rides along with every shell guard: commands typed into an interactive
 /// session through `write_stdin` never reach `PreToolUse`.
@@ -57,16 +57,6 @@ impl Codex {
     }
 }
 
-const fn event_key(event: HookEvent) -> &'static str {
-    match event {
-        HookEvent::SessionStart => "SessionStart",
-        HookEvent::UserPromptSubmit => "UserPromptSubmit",
-        HookEvent::PreToolUse => "PreToolUse",
-        HookEvent::PostToolUse => "PostToolUse",
-        HookEvent::Stop => "Stop",
-    }
-}
-
 #[must_use]
 pub const fn matcher(tool: ToolClass) -> &'static str {
     match tool {
@@ -86,10 +76,6 @@ const fn shim_tools(tool: ToolClass) -> Option<Tools> {
     }
 }
 
-fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
-
 impl Codex {
     fn command(&self, rule: &HookRule) -> String {
         let tools = rule.event.takes_tool().then(|| shim_tools(rule.tool)).flatten();
@@ -105,18 +91,6 @@ impl Codex {
                 )
             },
         )
-    }
-
-    fn group(&self, rule: &HookRule) -> Value {
-        let mut hook = json!({ "type": "command", "command": self.command(rule) });
-        if let Some(timeout) = rule.timeout_secs {
-            hook["timeout"] = json!(timeout);
-        }
-        let mut group = json!({ "hooks": [hook] });
-        if rule.event.takes_tool() {
-            group["matcher"] = json!(matcher(rule.tool));
-        }
-        group
     }
 }
 
@@ -144,7 +118,7 @@ impl HookPolicySink for Codex {
                 *groups = json!([]);
             }
             if let Some(groups) = groups.as_array_mut() {
-                groups.push(self.group(rule));
+                groups.push(group(rule, &self.command(rule), matcher(rule.tool)));
             }
         }
         if let Some(features) = config.get_mut("features").and_then(Value::as_object_mut) {

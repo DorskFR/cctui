@@ -9,13 +9,18 @@
 use std::collections::{HashMap, HashSet};
 
 use cctui_proto::adapter::AdapterEvent;
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 
 use super::backend::Signal;
 use super::client::{MessageInfo, MessageWithParts, Part, ToolState};
 use super::events::{OcEvent, StatusKind, status_kind};
-
-const TOOL_OUTPUT_CAP: usize = 4000;
+#[cfg(test)]
+use crate::adapters::payloads::TOOL_OUTPUT_CAP;
+use crate::adapters::payloads::{
+    reasoning_payload, text_payload, tool_call_payload, tool_result_payload,
+};
 
 /// Which `AdapterEvent` a payload belongs on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,72 +86,6 @@ pub fn part_payloads(part: &Part, role: &str) -> Vec<(Kind, Value)> {
         }
         Part::Other => Vec::new(),
     }
-}
-
-/// A user turn carries no id of its own, and the server dedupes on
-/// `digest(payload)` — without the part id the same prose sent twice in one
-/// session is silently dropped. The id comes from the part so a replay of the
-/// same part still hashes identically.
-pub(super) fn text_payload(
-    role: &str,
-    text: &str,
-    message_id: Option<&str>,
-    part_id: &str,
-) -> Value {
-    if role == "user" {
-        return json!({
-            "type": "text",
-            "content": format!("▷ User: {text}"),
-            "role": "user",
-            "text": text,
-            "meta": false,
-            "line_id": part_id,
-        });
-    }
-    if let Some(elided) = super::super::degenerate::elide(text) {
-        return json!({
-            "type": "text",
-            "content": elided.text,
-            "role": "assistant",
-            "text": elided.text,
-            "message_id": message_id,
-            "degraded": true,
-        });
-    }
-    json!({
-        "type": "text",
-        "content": text,
-        "role": "assistant",
-        "text": text,
-        "message_id": message_id,
-    })
-}
-
-pub(super) fn reasoning_payload(text: &str, message_id: Option<&str>) -> Value {
-    json!({
-        "type": "text",
-        "content": text,
-        "role": "assistant_thinking",
-        "text": text,
-        "message_id": message_id,
-    })
-}
-
-pub(super) fn tool_call_payload(tool: &str, input: &Value, call_id: &str) -> Value {
-    json!({ "type": "tool_call", "tool": tool, "input": input, "id": call_id, "tool_use_id": call_id })
-}
-
-pub(super) fn tool_result_payload(output: &str, error: bool, call_id: &str) -> Value {
-    let capped: String = output.chars().take(TOOL_OUTPUT_CAP).collect();
-    json!({
-        "type": "tool_result",
-        "output_summary": capped,
-        "kind": "tool_result",
-        "content": capped,
-        "is_error": error,
-        "error": error,
-        "tool_use_id": call_id,
-    })
 }
 
 /// Per-message token usage. Emitted once the message completes and only when

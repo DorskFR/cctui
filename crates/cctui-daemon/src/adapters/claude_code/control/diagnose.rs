@@ -209,7 +209,7 @@ impl Driver {
         let candidates: Vec<String> = self
             .cfg
             .discovery
-            .candidate_paths()
+            .candidates()
             .into_iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
@@ -252,7 +252,7 @@ impl Driver {
         super::settings::recover_whip(short, self.machine_key.as_deref()).unwrap_or(false)
     }
 
-    fn permission_mode_fact(&self, short: Option<&str>) -> DiagnoseFact<String> {
+    pub(super) fn permission_mode_fact(&self, short: Option<&str>) -> DiagnoseFact<String> {
         let recorded = short
             .and_then(|s| self.spawn_permission_mode.lock().ok().and_then(|m| m.get(s).cloned()));
         match recorded {

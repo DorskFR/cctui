@@ -29,4 +29,9 @@ binaries: { [key in string]: AdapterBinary },
  * Last machine-health probe. `None` from a daemon that does not probe,
  * or before the first probe has run.
  */
-health?: MachineHealth | null, };
+health?: MachineHealth | null, 
+/**
+ * macOS: the service was installed before the launcher existed. Only
+ * `cctui-daemon service install`, run by hand, repairs that.
+ */
+launcher_missing?: boolean, };

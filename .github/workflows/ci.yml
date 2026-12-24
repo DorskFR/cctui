@@ -287,6 +287,10 @@ jobs:
         if: ${{ !cancelled() && needs.changes.outputs.check == 'true' && needs.changes.outputs.scripts == 'true' }}
         run: bash scripts/ci-changes.test.sh
 
+      - name: Lint findings are read from coloured output too
+        if: ${{ !cancelled() && needs.changes.outputs.check == 'true' && needs.changes.outputs.scripts == 'true' }}
+        run: bash scripts/lint-findings.test.sh
+
       - name: Crate scoping follows dependents and runs only their tests
         if: ${{ !cancelled() && needs.changes.outputs.check == 'true' && needs.changes.outputs.scripts == 'true' }}
         run: bash scripts/affected-crates.test.sh
@@ -306,6 +310,10 @@ jobs:
       - name: The release takes push CI's binaries or builds its own
         if: ${{ !cancelled() && needs.changes.outputs.check == 'true' && needs.changes.outputs.scripts == 'true' }}
         run: bash scripts/release-ci-bins.test.sh
+
+      - name: The installer picks, checks and starts the right daemon
+        if: ${{ !cancelled() && needs.changes.outputs.check == 'true' && needs.changes.outputs.scripts == 'true' }}
+        run: bash scripts/install.test.sh
 
       - name: Darwin binaries get a pinned Mach-O UUID
         if: ${{ !cancelled() && needs.changes.outputs.check == 'true' && needs.changes.outputs.scripts == 'true' }}
@@ -540,11 +548,7 @@ jobs:
 
       - name: No lint findings
         if: ${{ !cancelled() && env.WARM_ONLY != 'true' && steps.group.outputs.run == 'true' }}
-        run: |
-          if grep -E '^warning: `.*generated [0-9]+ warnings?' "$RUNNER_TEMP/build.log"; then
-            echo "::error::clippy or rustc warnings, listed in the build step above"
-            exit 1
-          fi
+        run: bash scripts/lint-findings.sh "$RUNNER_TEMP/build.log"
 
   webui:
     name: webui check

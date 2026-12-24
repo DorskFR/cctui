@@ -187,7 +187,7 @@ fn notify_url(target: &Target, raw: Option<&str>) -> Result<Option<String>, Stri
     Ok(Some(url))
 }
 
-/// A dispatcher refuses caller env that redirects egress; say so at save time.
+/// A dispatcher refuses caller env that redirects egress or is its own; say so at save time.
 fn env_edit(target: &Target, req: &LaunchPresetRequest) -> Result<EnvEdit, String> {
     if req.env_keys.is_none() && req.env.is_none() {
         return Ok(EnvEdit::Unchanged);
@@ -199,7 +199,7 @@ fn env_edit(target: &Target, req: &LaunchPresetRequest) -> Result<EnvEdit, Strin
         && let Some(name) = keep
             .iter()
             .chain(set.keys())
-            .find(|n| n.ends_with("_BASE_URL") || n.starts_with("WORKER_NET_"))
+            .find(|n| n.ends_with("_BASE_URL") || cctui_proto::worker_env::is_reserved_env_key(n))
     {
         return Err(format!("env {name} is reserved on a dispatcher target"));
     }
@@ -468,9 +468,11 @@ mod tests {
     fn a_dispatcher_target_carries_env_but_not_a_reserved_name() {
         let carried = LaunchPresetRequest { env: Some(env(&[("FEED_TOKEN", "t")])), ..container() };
         assert!(matches!(validate(&carried).unwrap().env, EnvEdit::Edit { .. }));
-        for name in ["ANTHROPIC_BASE_URL", "WORKER_NET_PROXY"] {
+        for name in ["ANTHROPIC_BASE_URL", "WORKER_NET_PROXY", "PATH", "WARM_REPO_DIR", "TASK_X"] {
             let reserved = LaunchPresetRequest { env: Some(env(&[(name, "x")])), ..container() };
             assert!(validate(&reserved).unwrap_err().contains("reserved"), "{name}");
+            let kept = LaunchPresetRequest { env_keys: Some(vec![name.into()]), ..container() };
+            assert!(validate(&kept).unwrap_err().contains("reserved"), "{name}");
         }
     }
 

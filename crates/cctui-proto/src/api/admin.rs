@@ -72,7 +72,6 @@ pub struct RenameMachineRequest {
     pub display_name: Option<String>,
     /// Badge hue override (0-359). `None` clears it (hash fallback).
     /// The PATCH replaces both fields, so callers send the full pair.
-    #[serde(default)]
     pub hue: Option<i16>,
 }
 

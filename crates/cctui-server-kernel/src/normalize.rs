@@ -29,18 +29,12 @@ use serde_json::{Value, json};
 pub fn to_agent_event(adapter_id: &str, event_type: &str, payload: &Value) -> Option<AgentEvent> {
     let ts = chrono::Utc::now().timestamp_millis();
     if event_type == "session_ended" {
-        return Some(AgentEvent::Text {
-            content: session_ended_line(payload),
-            meta: true,
-            kind: Some("system_marker".to_owned()),
-            operation: None,
+        return Some(text_event(
+            session_ended_line(payload),
+            true,
+            Some("system_marker".to_owned()),
             ts,
-            message_id: None,
-            usage: None,
-            seq: None,
-            turn_id: None,
-            degraded: false,
-        });
+        ));
     }
     if is_voice_note(event_type, payload) {
         return message_event(payload, ts);
@@ -97,18 +91,7 @@ fn message_event(payload: &Value, ts: i64) -> Option<AgentEvent> {
     match role {
         "user" => {
             let meta = payload.get("meta").and_then(Value::as_bool).unwrap_or(false);
-            Some(AgentEvent::Text {
-                content: format!("▷ User: {text}"),
-                meta,
-                kind: None,
-                operation: None,
-                ts,
-                message_id: None,
-                usage: None,
-                seq: None,
-                turn_id: None,
-                degraded: false,
-            })
+            Some(text_event(format!("▷ User: {text}"), meta, None, ts))
         }
         "assistant"
         | "assistant_thinking"
@@ -130,18 +113,7 @@ fn message_event(payload: &Value, ts: i64) -> Option<AgentEvent> {
                 degraded,
             })
         }
-        "turn_annotation" => Some(AgentEvent::Text {
-            content: text.to_owned(),
-            meta: true,
-            kind: text_kind(role),
-            operation: None,
-            ts,
-            message_id: None,
-            usage: None,
-            seq: None,
-            turn_id: None,
-            degraded: false,
-        }),
+        "turn_annotation" => Some(text_event(text.to_owned(), true, text_kind(role), ts)),
         "system_marker" => {
             if let Some(op) = queue_operation(payload) {
                 return Some(AgentEvent::Text {
@@ -157,18 +129,7 @@ fn message_event(payload: &Value, ts: i64) -> Option<AgentEvent> {
                     degraded: false,
                 });
             }
-            Some(AgentEvent::Text {
-                content: format!("· {text}"),
-                meta: true,
-                kind: text_kind(role),
-                operation: None,
-                ts,
-                message_id: None,
-                usage: None,
-                seq: None,
-                turn_id: None,
-                degraded: false,
-            })
+            Some(text_event(format!("· {text}"), true, text_kind(role), ts))
         }
         "summary" => turn_summary_parts(payload).map(|(detail, category, needs_action)| {
             AgentEvent::TurnSummary {
@@ -184,6 +145,21 @@ fn message_event(payload: &Value, ts: i64) -> Option<AgentEvent> {
             Some(AgentEvent::CompactSummary { content: text.to_owned(), ts, seq: None })
         }
         _ => None,
+    }
+}
+
+const fn text_event(content: String, meta: bool, kind: Option<String>, ts: i64) -> AgentEvent {
+    AgentEvent::Text {
+        content,
+        meta,
+        kind,
+        operation: None,
+        ts,
+        message_id: None,
+        usage: None,
+        seq: None,
+        turn_id: None,
+        degraded: false,
     }
 }
 

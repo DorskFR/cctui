@@ -49,9 +49,6 @@
 		gap: var(--sp-2);
 		min-width: 0;
 	}
-	.spacer {
-		flex: 1;
-	}
 	.step {
 		display: inline-flex;
 		align-items: center;

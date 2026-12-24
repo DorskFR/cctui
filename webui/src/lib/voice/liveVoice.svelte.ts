@@ -13,6 +13,7 @@ import { OwnSound } from './ownSound';
 import { floatToPcm16, frameLevel, rms } from './pcm';
 import type { SpeechPlayer } from './player';
 import { ReplyGate } from './replyGate';
+import { CUE_MS, SpeakUp, type Turn } from './speakUp';
 import { sessionPitch, TONE_HZ, type VoiceTone } from './tones';
 import type { VadFactory, VadHandle } from './vad';
 import { RoomLevel, TRAIL_MAX_MS, WHISPER_DETECTION, WHISPER_PRE_ROLL_MS } from './whisper';
@@ -30,7 +31,14 @@ export const ECHO_DECAY_MS = 400;
 /** Over a reply, speech barges in only once this much of it is sustained at
  *  `BARGE_IN_PROB` and louder than the reply's own echo. */
 export const BARGE_IN_MS = 600;
+/** A line stopped after this long was heard well enough to be answered: the
+ *  user began to talk `BARGE_IN_MS` before it stopped. */
+export const CUT_HEARD_MS = BARGE_IN_MS + 400;
+/** A longer one needs most of it: a character takes about 70 ms to say. */
+export const CUT_HEARD_MS_PER_CHAR = 50;
 export const BARGE_IN_PROB = 0.8;
+/** The same over a session that only speaks up: it can do so again. */
+export const SPEAK_UP_STOP_MS = 300;
 const BARGE_IN_RESET_PROB = 0.3;
 /** Kept from before a barge-in: its first syllable, no more of the reply. */
 const BARGE_IN_LEAD_MS = 200;
@@ -78,6 +86,12 @@ export const SPOKEN_LANGUAGES: readonly SpokenLanguage[] = ['auto', 'en', 'fr'];
  *  when the socket closes. */
 export const TRANSCRIPT_WAIT_MS = 20_000;
 export const DELIVERY_WAIT_MS = 5_000;
+
+/** How long after voice ended without a connection its last words are tried. */
+export const HAND_OVER_MS = 2 * 60_000;
+/** The server counts a call it did not hear the end of as going on for this
+ *  long, and keeps the user's other devices quiet. */
+const REMEMBERED_MS = 15 * 60_000;
 
 /** Waits between attempts to get a lost connection back; the last repeats. */
 export const RETRY_MS: readonly number[] = [300, 1000, 2000, 4000, 8000, 15_000];
@@ -149,6 +163,8 @@ export interface LiveVoiceDeps {
 	connect: (url: string) => SocketLike;
 	vad: VadFactory;
 	player: SpeechPlayer;
+	/** Of the line being played. */
+	speed?: () => number;
 	wakeLock: () => Promise<() => void>;
 	prefs: () => VoiceSettings;
 	/** The voice of a session that has its own. */
@@ -159,6 +175,16 @@ export interface LiveVoiceDeps {
 	tones?: { unlock(): void; play(tone: VoiceTone, quiet?: boolean, pitch?: number): void; release(): void };
 	/** What the bubbles show. */
 	talk?: (event: TalkEvent) => void;
+	/** The user wants no news at this hour. */
+	quietHours?: () => boolean;
+	/** What this device is called on the user's others. */
+	device?: () => string;
+	/** Another device has the voice now, and this one is quiet. */
+	left?: (device: string | null) => void;
+	/** Voice is over, and its last words did not reach the session. */
+	notSent?: () => void;
+	/** The call ended before these sessions could say what they had to. */
+	unheard?: (sessions: string[]) => void;
 	/** The user named another session: they speak with it from now on. */
 	moved?: (sessionId: string, name: string) => void;
 	chunker?: Partial<ChunkerOptions>;
@@ -188,6 +214,8 @@ interface SpokenLine {
 	text: string;
 	/** Set when the session has a voice of its own. */
 	voice?: string;
+	/** Of a session that speaks up: its lines said once this one is. */
+	up?: number;
 }
 
 export class LiveVoice {
@@ -203,15 +231,43 @@ export class LiveVoice {
 	language = $state<SpokenLanguage>('auto');
 	/** An utterance is being recorded: `sendNow` has something to send. */
 	hearing = $state(false);
+	/** Whether other sessions of the call may speak up while it is quiet. */
+	othersSpeak = $state(true);
 	/** Listening on the whisper settings. */
 	whisper = $state(false);
 
+	private readonly up = new SpeakUp();
+	private cue: ReturnType<typeof setTimeout> | null = null;
+	/** Lines of the session that speaks up, on their way or sounding. */
+	private readonly upLines = new Set<string>();
+	/** Its lines heard once the sounding one ends. */
+	private upSaid: number | null = null;
+	/** The line that sounds, and the last one heard to its end. */
+	private playingLine: string | null = null;
+	private heardLine: string | null = null;
+	/** When it began to sound, and over which connection it came. */
+	private playingSince = 0;
+	private playingChars = 0;
+	private playingFrom: SocketLike | null = null;
+	/** What sounds is being stopped, not over. */
+	private cutting = false;
+	/** Shown to the server when this conversation connects again. */
+	private ticket: string | null = null;
+	/** The session moved to by hand, which then says at once what it has. */
+	private picked: string | null = null;
+	/** The server asked whom a message is for, and lets go of it once it has
+	 *  dealt with an answer. */
+	private question: 'open' | 'answered' | null = null;
+	/** The server was told that the call is over, or is about to be. */
+	private ended = false;
 	private lastSentAt = 0;
 	private sessionId = '';
 	/** The user may name other sessions to speak with. */
 	private multi = $state(false);
 	/** Sentences on their way to the player, by line. */
 	private readonly lines = new Map<string, SpokenLine>();
+	/** Line ids start over with each connection. */
+	private readonly cameOver = new WeakMap<SpokenLine, SocketLike>();
 	/** What the server was last told to speak with. */
 	private toldVoice = '';
 	private toldRoster = '';
@@ -222,6 +278,9 @@ export class LiveVoice {
 	private attemptAt = 0;
 	/** What was said, an utterance each, until the server says it is delivered. */
 	private undelivered: Utterance[] = [];
+	/** The start of speech that answers another session, until audio of it is
+	 *  kept: without it the server would take it for the one the talk is with. */
+	private opening: string | null = null;
 	/** Utterances this connection has already delivered. */
 	private delivered = 0;
 	/** Names this conversation to the server across its connections. */
@@ -249,6 +308,7 @@ export class LiveVoice {
 	private owesUnsent = false;
 	private tonedAt = 0;
 	private toned: VoiceTone[] = [];
+	private tonedPitch = 1;
 	private readonly ownSounds = new Map<string, OwnSound>();
 	/** Frames since that sound began that hold more than it. */
 	private someone = 0;
@@ -315,11 +375,20 @@ export class LiveVoice {
 		deps.player.onLine?.((id) => {
 			const line = this.lines.get(id);
 			this.lines.delete(id);
+			this.lineOver();
+			this.playingLine = id;
+			this.playingSince = Date.now();
+			this.playingChars = line?.text.length ?? 0;
+			this.playingFrom = (line && this.cameOver.get(line)) ?? null;
+			this.upHeard();
+			this.upSaid = line?.up ?? null;
 			this.sounding = line ?? null;
 			if (line) deps.talk?.({ type: 'speaks', session: line.session, text: line.text });
 		});
 		deps.player.onIdleChange((idle) => {
 			if (idle) {
+				this.lineOver();
+				this.upHeard();
 				this.sounding = null;
 				deps.talk?.({ type: 'silent' });
 			}
@@ -347,9 +416,12 @@ export class LiveVoice {
 		this.sessionId = sessionId;
 		this.multi = this.deps.prefs().sessions.length > 1;
 		this.lines.clear();
+		this.othersSpeak = true;
 		this.opened = false;
+		this.ended = false;
 		this.conversation = conversationId();
 		this.dealt = 0;
+		this.ticket = null;
 		this.heard = [];
 		this.answers = false;
 		this.error = null;
@@ -368,7 +440,10 @@ export class LiveVoice {
 		this.owesUnsent = false;
 		const run = ++this.run;
 		this.open();
-		this.clock = setInterval(() => this.reconnect(), CHECK_MS);
+		this.clock = setInterval(() => {
+			this.reconnect();
+			this.letSpeakUp();
+		}, CHECK_MS);
 		const release = await this.deps.wakeLock();
 		if (this.run === run) this.releaseWakeLock = release;
 		else release();
@@ -378,6 +453,7 @@ export class LiveVoice {
 		const sock = this.deps.connect(voiceSocketUrl(this.sessionId, this.language, this.multi));
 		sock.binaryType = 'arraybuffer';
 		this.line = null;
+		this.heardLine = null;
 		this.socket = sock;
 		this.attemptAt = Date.now();
 		this.resuming = false;
@@ -396,7 +472,10 @@ export class LiveVoice {
 				conversation: this.conversation,
 				utterances: this.dealt,
 				again: this.opened,
-				...(this.heard.length && { heard: this.heard.join('\n') })
+				plays: true,
+				...(this.heard.length && { heard: this.heard.join('\n') }),
+				...(this.ticket && { ticket: this.ticket }),
+				...(this.deps.device && { device: this.deps.device() })
 			});
 			if (this.opened && this.answers) this.resuming = true;
 			else if (this.opened) this.reopened(sock);
@@ -424,6 +503,7 @@ export class LiveVoice {
 	 *  on while it is brought back. */
 	private lost() {
 		this.resuming = false;
+		this.hushUp();
 		const since = this.retry?.since ?? Date.now();
 		if (Date.now() - since >= GIVE_UP_MS) return this.fail(m.voice_live_lost());
 		const tries = this.retry?.tries ?? 0;
@@ -484,7 +564,8 @@ export class LiveVoice {
 		this.answers = true;
 		const news = utterances - this.dealt;
 		if (news > 0) {
-			this.tell('sent');
+			if (this.question !== 'open') this.tell('sent');
+			if (this.question === 'answered') this.closeQuestion();
 			this.undelivered.splice(0, news);
 			this.dealt = utterances;
 		}
@@ -498,7 +579,9 @@ export class LiveVoice {
 		this.minGen = 1;
 		this.lineGen = 0;
 		this.delivered = 0;
+		this.loseQuestion();
 		for (const u of this.undelivered) for (const data of u.messages) this.push(sock, data);
+		if (this.opening) this.push(sock, this.opening);
 		if (this.undelivered.length) this.lastSentAt = Date.now();
 		this.setServer('listening');
 	}
@@ -520,34 +603,194 @@ export class LiveVoice {
 	finish() {
 		this.sendNow();
 		const sock = this.socket;
+		const open = sock?.readyState === 1;
 		const inFlight = Date.now() - this.lastSentAt < TRANSCRIPT_WAIT_MS;
-		if (sock && sock.readyState === 1 && inFlight) {
-			this.socket = null;
-			this.letGo(sock, this.resuming ? this.undelivered : []);
+		const answered = this.undelivered.length || this.question === 'answered';
+		if (this.question && (!open || this.resuming || !answered)) {
+			this.loseQuestion();
+			this.undelivered = [];
+		}
+		this.question = null;
+		if (this.undelivered.length || (open && inFlight)) {
+			this.send({ type: 'end' });
+			this.ended = true;
+			this.handOver(open ? sock : null);
+			// The hand-over keeps an open one, and closes it.
+			if (open) this.socket = null;
 		}
 		this.stop();
 	}
 
-	/** `rest` is what to say once the server has taken the connection over. */
-	private letGo(sock: SocketLike, rest: Utterance[]) {
-		const { dealt } = this;
-		let timer = setTimeout(() => sock.close(), TRANSCRIPT_WAIT_MS);
-		sock.onerror = null;
-		sock.onclose = () => clearTimeout(timer);
-		sock.onmessage = (ev) => {
-			const msg = parse(ev.data);
-			if (msg?.type === 'delivered') this.dealtWith(msg.sent);
-			if (msg?.type === 'error') {
-				this.error = msg.message;
-				this.unsent();
-			}
-			if (msg?.type === 'resumed') {
-				for (const u of rest.slice(Math.max(0, msg.utterances - dealt))) u.messages.forEach((m) => void sock.send(m));
-			}
-			if (msg?.type !== 'transcript') return;
-			clearTimeout(timer);
-			timer = setTimeout(() => sock.close(), DELIVERY_WAIT_MS);
+	private lineOver() {
+		const id = this.playingLine;
+		if (id) this.heardLine = id;
+		this.playingLine = null;
+		if (!id || !this.multi || !this.playingFrom || this.playingFrom !== this.socket) return;
+		const enough = Math.max(CUT_HEARD_MS, (this.playingChars * CUT_HEARD_MS_PER_CHAR) / (this.deps.speed?.() ?? 1));
+		const heard = !this.cutting || Date.now() - this.playingSince >= enough;
+		if (heard) this.send({ type: 'played', line_id: id });
+	}
+
+	private cutOff() {
+		this.cutting = true;
+		this.deps.player.stop();
+		this.cutting = false;
+	}
+
+	/** Another device of the user speaks from now on: it gets what was not
+	 *  heard here, and only what was said here is still delivered. */
+	private giveWay(device: string | null) {
+		const last = this.heardLine;
+		const queued = this.up.leave().map(({ session, ...rest }) => ({ ...rest, session_id: session }));
+		this.send({ type: 'unheard', last, queued });
+		this.cutOff();
+		this.finish();
+		this.deps.left?.(device);
+	}
+
+	/** Goes on delivering what was said, without a microphone, over `sock` and
+	 *  then new connections. The server knows what it has dealt with already. */
+	private handOver(sock: SocketLike | null) {
+		const left = [...this.undelivered];
+		const until = Date.now() + HAND_OVER_MS;
+		const { answers } = this;
+		const url = voiceSocketUrl(this.sessionId, this.language, this.multi);
+		const hello: VoiceClientMsg[] = [
+			this.mode(),
+			...(this.multi ? [{ type: 'roster', sessions: this.roster() } as const] : [])
+		];
+		const { conversation } = this;
+		let { dealt } = this;
+		let tries = 0;
+		let failed = false;
+		let told = !!sock;
+
+		const deal = (n: number) => {
+			if (n <= 0) return;
+			left.splice(0, n);
+			dealt += n;
 		};
+		const say = (s: SocketLike) => {
+			for (const u of left) for (const m of u.messages) s.send(m);
+		};
+		const over = () => {
+			if (!left.length) return;
+			if (!failed && answers && Date.now() < until) {
+				setTimeout(again, RETRY_MS[Math.min(tries++, RETRY_MS.length - 1)]);
+				return;
+			}
+			this.toldUnsent = false;
+			this.unsent();
+			this.deps.notSent?.();
+			if (!told) this.farewell();
+		};
+		/** `counted`: utterances this connection has said are dealt with. */
+		const use = (s: SocketLike, counted: number, resuming: boolean) => {
+			const end = () => {
+				clearTimeout(timer);
+				this.drop(s);
+				over();
+			};
+			let timer = setTimeout(end, TRANSCRIPT_WAIT_MS);
+			const wait = (ms: number) => {
+				clearTimeout(timer);
+				timer = setTimeout(end, ms);
+			};
+			s.onerror = null;
+			s.onclose = end;
+			s.onmessage = (ev) => {
+				const msg = parse(ev.data);
+				switch (msg?.type) {
+					case 'resumed':
+						if (!resuming) break;
+						resuming = false;
+						deal(msg.utterances - dealt);
+						if (left.length) {
+							say(s);
+							wait(TRANSCRIPT_WAIT_MS + left.reduce((n, u) => n + u.bytes, 0) / UPLOAD_BYTES_PER_MS);
+						} else {
+							this.dealtWith({ sent: true });
+							end();
+						}
+						break;
+					case 'delivered':
+						deal(msg.utterances - counted);
+						counted = msg.utterances;
+						this.dealtWith(msg);
+						if (!msg.sent) this.deps.notSent?.();
+						break;
+					case 'error':
+						failed = true;
+						this.error = msg.message;
+						this.unsent();
+						break;
+					case 'transcript':
+						wait(DELIVERY_WAIT_MS);
+						break;
+				}
+			};
+		};
+		const again = () => {
+			const s = this.deps.connect(url);
+			s.binaryType = 'arraybuffer';
+			use(s, 0, true);
+			s.onopen = () => {
+				for (const m of hello) s.send(JSON.stringify(m));
+				s.send(JSON.stringify({ type: 'resume', conversation, utterances: dealt, again: true, silent: true }));
+				s.send(JSON.stringify({ type: 'end' }));
+				told = true;
+			};
+		};
+		if (sock) use(sock, this.delivered, this.resuming);
+		else over();
+	}
+
+	/** The call ended without a connection: the server hears it on the first one
+	 *  there is, unless it has heard of a newer call from here. */
+	private farewell() {
+		const until = Date.now() + REMEMBERED_MS;
+		const url = voiceSocketUrl(this.sessionId, this.language, this.multi);
+		const { conversation, dealt } = this;
+		let tries = 0;
+		const again = () => {
+			if (Date.now() > until || (this.answers && this.conversation !== conversation)) return;
+			if (this.socket) {
+				setTimeout(again, CHECK_MS);
+				return;
+			}
+			const s = this.deps.connect(url);
+			s.onopen = () => {
+				s.onclose = null;
+				s.send(JSON.stringify({ type: 'resume', conversation, utterances: dealt, again: true, silent: true }));
+				s.send(JSON.stringify({ type: 'end' }));
+				s.close();
+			};
+			s.onclose = () => setTimeout(again, RETRY_MS[Math.min(tries++, RETRY_MS.length - 1)]);
+		};
+		again();
+	}
+
+	private closeQuestion() {
+		this.question = null;
+		this.deps.talk?.({ type: 'closed' });
+	}
+
+	/** The question is gone with its connection, and with it the words it was
+	 *  about. An answer to it is not said again: it would go out as a message. */
+	private loseQuestion() {
+		if (!this.question) return;
+		this.closeQuestion();
+		if (this.undelivered.at(-1)?.over === false) {
+			this.undelivered.pop();
+			this.chunker.cancel();
+			this.endTrail();
+			this.gate.speechEnd();
+			this.hearing = false;
+		}
+		this.opening = null;
+		for (const u of this.undelivered) u.messages = [JSON.stringify({ type: 'utterance_end' })];
+		this.unsent();
+		this.deps.notSent?.();
 	}
 
 	toggleMute() {
@@ -558,6 +801,7 @@ export class LiveVoice {
 		if (!this.active || muted === this.muted) return;
 		this.muted = muted;
 		if (this.muted) {
+			this.hushUp();
 			this.micSettled();
 			this.vad?.pause();
 			this.endTrail();
@@ -688,6 +932,8 @@ export class LiveVoice {
 	private sendRoster() {
 		if (!this.multi) return;
 		const sessions = this.roster();
+		this.up.keep(sessions.map((s) => s.id));
+		this.tellQueued();
 		this.toldRoster = JSON.stringify(sessions);
 		this.send({ type: 'roster', sessions });
 	}
@@ -728,39 +974,140 @@ export class LiveVoice {
 
 	/** Takes back the message that is about to go. */
 	cancelHold() {
+		if (this.question) this.question = 'answered';
 		this.send({ type: 'cancel' });
 		this.deps.talk?.({ type: 'silent' });
 	}
 
 	/** Says whom the unclear message was for. */
 	answer(sessionId: string) {
+		if (this.question) this.question = 'answered';
+		this.lastSentAt = Date.now();
 		this.send({ type: 'answer', session_id: sessionId });
 	}
 
 	/** Speaks with this session from now on, when there may be several. The
 	 *  server says when it has moved there. */
 	focus(sessionId: string) {
-		if (this.several && sessionId !== this.sessionId) this.send({ type: 'focus', session_id: sessionId });
+		if (!this.several || sessionId === this.sessionId) return;
+		this.picked = sessionId;
+		this.send({ type: 'focus', session_id: sessionId });
+	}
+
+	/** A voice note that is said aloud here is not to play by itself. */
+	saysNote(id: string): boolean {
+		return this.active && this.up.has(id);
+	}
+
+	setOthersSpeak(on: boolean) {
+		this.othersSpeak = on;
+		if (!on) this.hushUp();
+	}
+
+	/** Nobody talks, is being heard or works on an answer, and the user would
+	 *  be heard if they began. */
+	private get free(): boolean {
+		return (
+			this.status === 'listening' &&
+			this.server === 'listening' &&
+			this.othersSpeak &&
+			!this.muted &&
+			this.mic === null &&
+			!this.hearing &&
+			!this.chunker.active &&
+			this.trail === null &&
+			this.barging === null &&
+			this.gate.open &&
+			!this.undelivered.length &&
+			this.question !== 'open' &&
+			!this.deps.player.playing &&
+			!this.elsewhere &&
+			!this.deps.quietHours?.()
+		);
+	}
+
+	private letSpeakUp() {
+		if (!this.up.sessions.length && !this.up.speaking) return;
+		const now = Date.now();
+		if (this.deps.player.playing) this.up.alive(now);
+		if (this.up.lost(now)) this.giveUp();
+		const turn = this.up.due(this.free, now);
+		if (turn) this.giveWord(turn);
+	}
+
+	/** The session in focus needs no announcement. */
+	private giveWord({ session, lines }: Turn) {
+		this.upLines.clear();
+		this.upSaid = null;
+		this.tellQueued();
+		const speak = () => {
+			this.cue = null;
+			this.send({ type: 'speak_up', session_id: session, lines: [...lines] });
+		};
+		if (session === this.sessionId) return speak();
+		this.play('aside', sessionPitch(session));
+		this.cue = setTimeout(speak, CUE_MS);
+	}
+
+	/** A line of the session speaking up was heard to its end. */
+	private upHeard() {
+		if (this.upSaid === null) return;
+		this.up.heard(this.upSaid, Date.now());
+		this.upSaid = null;
+	}
+
+	/** It stops at once; what it had not said yet waits for the next silence. */
+	private hushUp() {
+		if (!this.up.speaking) return;
+		this.up.stop();
+		this.silenceUp();
+	}
+
+	/** It cannot be said aloud. It is in its conversation, as any message, and
+	 *  trying again would only knock again. */
+	private giveUp() {
+		const session = this.up.giveUp();
+		this.silenceUp();
+		if (session) this.deps.unheard?.([session]);
+	}
+
+	private silenceUp() {
+		this.upSaid = null;
+		if (this.cue) clearTimeout(this.cue);
+		else this.send({ type: 'hush' });
+		this.cue = null;
+		this.deps.player.skip(this.upLines);
+		this.upLines.clear();
+		this.tellQueued();
+	}
+
+	private tellQueued() {
+		this.deps.talk?.({ type: 'queued', sessions: this.up.sessions });
 	}
 
 	/** The user interrupted by hand (the stop button while speaking). */
 	interrupt() {
+		this.hushUp();
 		this.endAwait();
-		this.deps.player.stop();
+		this.cutOff();
 		this.minGen = Math.max(this.minGen, this.lineGen) + 1;
 		this.send({ type: 'interrupt' });
 	}
 
-	private sendMode() {
+	private mode(): VoiceClientMsg {
 		const p = this.deps.prefs();
-		this.toldVoice = this.wantedVoice;
-		this.send({
+		return {
 			type: 'mode',
 			barge_in: p.bargeIn,
 			spoken_style: p.spokenStyle,
-			voice: this.toldVoice || null,
+			voice: this.wantedVoice || null,
 			language: this.language
-		});
+		};
+	}
+
+	private sendMode() {
+		this.toldVoice = this.wantedVoice;
+		this.send(this.mode());
 	}
 
 	private async startMic(closed: Promise<void> | null = null) {
@@ -817,7 +1164,7 @@ export class LiveVoice {
 			return;
 		}
 		if (this.overReply()) {
-			if (this.deps.prefs().bargeIn && !this.elsewhere) {
+			if ((this.deps.prefs().bargeIn || this.up.speaking) && !this.elsewhere) {
 				this.barging = 0;
 				this.bargeRun = 0;
 			} else this.echo = true;
@@ -861,10 +1208,10 @@ export class LiveVoice {
 	}
 
 	private ownSound(frame: Float32Array): OwnSound {
-		const key = `${this.toned} ${frame.length} ${this.pitch}`;
+		const key = `${this.toned} ${frame.length} ${this.tonedPitch}`;
 		let own = this.ownSounds.get(key);
 		if (!own) {
-			const hz = this.toned.flatMap((t) => TONE_HZ[t].map((f) => f * this.pitch));
+			const hz = this.toned.flatMap((t) => TONE_HZ[t].map((f) => f * this.tonedPitch));
 			own = new OwnSound(hz, frame.length, this.sampleRate);
 			this.ownSounds.set(key, own);
 		}
@@ -909,13 +1256,16 @@ export class LiveVoice {
 	}
 
 	private announce() {
-		this.send({ type: 'speech_start' });
+		const to = this.up.answers(Date.now());
+		this.hushUp();
+		this.send({ type: 'speech_start', ...(to && to !== this.sessionId && { to }) });
 		this.gate.speechStart();
 		this.hearing = true;
 	}
 
 	private onFrame(frame: Float32Array, speechProb: number) {
 		this.reconnect();
+		this.letSpeakUp();
 		if (this.muted) return;
 		this.level = frameLevel(frame);
 		this.hearOwnSound(frame, speechProb);
@@ -934,9 +1284,11 @@ export class LiveVoice {
 			this.barging = Math.max(0, this.barging + (overEcho ? frame.length : -frame.length));
 		} else if (speechProb < BARGE_IN_RESET_PROB) this.barging = 0;
 		this.bargeRun = this.barging ? this.bargeRun + frame.length : 0;
-		if (this.barging * 1000 < BARGE_IN_MS * this.sampleRate) return;
+		const enough = this.up.speaking ? SPEAK_UP_STOP_MS : BARGE_IN_MS;
+		if (this.barging * 1000 < enough * this.sampleRate) return;
 		this.barging = null;
-		if (this.status === 'speaking' || this.deps.player.playing) this.interrupt();
+		if (this.up.speaking) this.hushUp();
+		else if (this.status === 'speaking' || this.deps.player.playing) this.interrupt();
 		this.listen();
 	}
 
@@ -1056,6 +1408,7 @@ export class LiveVoice {
 				break;
 			case 'transcript':
 				this.transcript = msg.text;
+				if (this.question) this.question = 'answered';
 				this.deps.talk?.({ type: 'said', session: this.sessionId, text: msg.text });
 				this.error = null;
 				if (!this.chunker.active) {
@@ -1070,14 +1423,21 @@ export class LiveVoice {
 					if (gen < this.minGen) break;
 					this.lineGen = Math.max(this.lineGen, gen);
 				}
-				this.endAwait();
-				this.gate.reply();
-				this.lines.set(msg.line_id, {
+				const up = msg.up ?? undefined;
+				if (up !== undefined && !this.up.speaking) break;
+				if (up === undefined) {
+					this.endAwait();
+					this.gate.reply();
+				} else this.upLines.add(msg.line_id);
+				const line: SpokenLine = {
 					session: msg.session_id ?? this.sessionId,
 					text: msg.text,
-					...(msg.voice && { voice: msg.voice })
-				});
-				this.line = { id: msg.line_id, text: msg.text };
+					...(msg.voice && { voice: msg.voice }),
+					...(up !== undefined && { up })
+				};
+				this.lines.set(msg.line_id, line);
+				if (this.socket) this.cameOver.set(line, this.socket);
+				this.line = up === undefined ? { id: msg.line_id, text: msg.text } : null;
 				this.deps.player.begin(msg.line_id);
 				break;
 			}
@@ -1091,23 +1451,37 @@ export class LiveVoice {
 				this.dealt += msg.utterances - this.delivered;
 				this.delivered = msg.utterances;
 				if (msg.sent) this.heard = [];
-				this.dealtWith(msg.sent);
+				if (this.question === 'answered') this.question = null;
+				this.dealtWith(msg);
 				this.deps.talk?.({ type: 'settled' });
 				break;
 			case 'hold':
 				this.deps.talk?.({ type: 'hold', session: msg.session_id, text: msg.text, ms: msg.ms });
 				break;
+			case 'queued':
+				this.up.add(
+					{ id: msg.id, session: msg.session_id, text: msg.text, urgent: msg.urgent, replaces: msg.replaces },
+					Date.now()
+				);
+				this.tellQueued();
+				break;
 			case 'ask':
+				this.question = 'open';
 				this.deps.talk?.({ type: 'ask', session: this.sessionId, text: msg.text, sessions: msg.sessions });
 				break;
 			case 'waiting':
 				this.deps.talk?.({ type: 'waiting', sessions: msg.sessions });
 				break;
 			case 'superseded':
+				this.up.renamed(msg.from, msg.to);
 				this.deps.talk?.({ type: 'superseded', from: msg.from, to: msg.to });
 				break;
 			case 'resumed':
+				this.ticket = msg.ticket ?? null;
 				this.handedOver(msg.utterances);
+				break;
+			case 'moved':
+				this.giveWay(msg.device);
 				break;
 			case 'pong':
 				if (this.ping) this.ackedBytes = this.ping.sent;
@@ -1116,18 +1490,27 @@ export class LiveVoice {
 			case 'error':
 				this.error = msg.message;
 				if (this.undelivered.some((u) => u.over)) this.unsent();
+				if (this.up.speaking && !this.cue && !this.deps.player.playing) this.giveUp();
 				this.endAwait();
 				this.show();
 				break;
 			case 'session':
 				this.heard = [];
 				if (!msg.follows) {
+					if (this.question === 'open') this.closeQuestion();
+					this.hushUp();
+					this.up.moved();
 					this.endAwait();
-					this.deps.player.stop();
+					this.cutOff();
 					this.minGen = Math.max(this.minGen, this.lineGen + 1);
 				}
 				this.sessionId = msg.session_id;
 				this.deps.moved?.(msg.session_id, msg.name);
+				if (this.picked === msg.session_id) {
+					const turn = this.up.take(msg.session_id, Date.now());
+					if (turn) this.giveWord(turn);
+				}
+				this.picked = null;
 				break;
 			case 'listen':
 				this.chunker.setLivePartMs(msg.part_ms);
@@ -1136,9 +1519,9 @@ export class LiveVoice {
 		}
 	}
 
-	private dealtWith(sent: boolean) {
-		if (sent) this.tell('sent');
-		else this.unsent();
+	private dealtWith({ sent, quiet }: { sent: boolean; quiet?: boolean }) {
+		if (!sent) this.unsent();
+		else if (!quiet) this.tell('sent');
 		this.toldUnsent = false;
 	}
 
@@ -1151,16 +1534,22 @@ export class LiveVoice {
 	private tell(tone: VoiceTone) {
 		if (tone === 'unsent') this.owesUnsent = this.deps.player.playing;
 		if (this.deps.player.playing || this.elsewhere || !this.deps.prefs().sentSound) return;
-		this.toned = this.toning ? [...new Set([...this.toned, tone])].sort() : [tone];
+		this.play(tone, this.pitch);
+	}
+
+	private play(tone: VoiceTone, pitch: number) {
+		const same = this.toning && pitch === this.tonedPitch;
+		this.toned = same ? [...new Set([...this.toned, tone])].sort() : [tone];
+		this.tonedPitch = pitch;
 		this.tonedAt = Date.now();
 		this.someone = 0;
-		this.deps.tones?.play(tone, this.whisper, this.pitch);
+		this.deps.tones?.play(tone, this.whisper, pitch);
 	}
 
 	/** The reply the user talked over is stale once their message is out:
 	 *  the server stops speaking it but the agent's turn goes on. */
 	private dropHeld() {
-		this.deps.player.stop();
+		this.cutOff();
 		this.minGen = Math.max(this.minGen, this.lineGen) + 1;
 		this.send({ type: 'skip' });
 	}
@@ -1215,9 +1604,14 @@ export class LiveVoice {
 	private remember(data: string | ArrayBuffer, last: boolean) {
 		let u = this.undelivered.at(-1);
 		if (!u || u.over) {
-			// Alone, these say nothing worth repeating.
-			if (typeof data === 'string' && !last && !data.includes('"part"')) return;
-			u = { messages: [], bytes: 0, over: false };
+			// Alone, these say nothing worth repeating, but for whom an answer is.
+			if (typeof data === 'string' && !last && !data.includes('"part"')) {
+				if (data.includes('"speech_start"')) this.opening = data.includes('"to"') ? data : null;
+				else if (data.includes('"speech_drop"')) this.opening = null;
+				return;
+			}
+			u = { messages: this.opening ? [this.opening] : [], bytes: 0, over: false };
+			this.opening = null;
 			this.undelivered.push(u);
 		}
 		u.messages.push(data);
@@ -1239,8 +1633,17 @@ export class LiveVoice {
 	}
 
 	private teardown() {
+		this.hushUp();
+		const unheard = this.up.clear();
+		if (unheard.length) this.deps.unheard?.(unheard);
+		this.upLines.clear();
+		this.picked = null;
+		this.loseQuestion();
+		this.send({ type: 'end' });
 		const sock = this.socket;
 		this.socket = null;
+		if (sock?.readyState !== 1 && this.answers && !this.ended) this.farewell();
+		this.ended = true;
 		if (sock) this.drop(sock);
 		this.run++;
 		this.micRun++;
@@ -1263,11 +1666,12 @@ export class LiveVoice {
 		this.chunker.setLivePartMs(null);
 		this.chunker.setMinPartMs(null);
 		this.undelivered = [];
+		this.opening = null;
 		this.delivered = 0;
 		this.paused = false;
 		this.endAwait();
 		this.server = 'off';
-		this.deps.player.stop();
+		this.cutOff();
 		this.gate.reset();
 		this.deps.tones?.release();
 		this.releaseWakeLock?.();

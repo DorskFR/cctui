@@ -58,3 +58,13 @@ describe('SoftLimit cap', () => {
 		}
 	});
 });
+
+describe('SoftLimit pace', () => {
+	it('marks a pace the server refuses', () => {
+		for (const [paceCap, bad] of [[null, 0], [1.5, 0], [0.5, 1], [101, 1]]) {
+			render({ editable: true, paceCap });
+			expect(document.body.querySelectorAll('[aria-invalid="true"]').length, `${paceCap}`).toBe(bad);
+			document.body.innerHTML = '';
+		}
+	});
+});

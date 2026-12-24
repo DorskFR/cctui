@@ -357,6 +357,16 @@ async fn run_daemon(path: &std::path::Path, no_auto_update: bool) -> anyhow::Res
 
 /// Swap in the latest release, then hand the running daemon over to it.
 async fn run_update(path: &std::path::Path) -> anyhow::Result<()> {
+    update_now(path).await?;
+    if cctui_daemon::launcher::bundle_path().is_some()
+        && cctui_daemon::doctor::daemon_runs_under_the_launcher().await == Some(false)
+    {
+        println!("{}", cctui_daemon::launcher::INSTALL_ONCE_MORE);
+    }
+    Ok(())
+}
+
+async fn update_now(path: &std::path::Path) -> anyhow::Result<()> {
     let cfg = Config::load_from(&path.to_path_buf())?;
     let channel = cfg.update_channel();
     if selfupdate::check_and_apply(&cfg.server_url, &cfg.machine_key, channel).await?.is_none() {

@@ -2,6 +2,7 @@
  *  switching or closing a session leaves it running, and only its own controls
  *  (or starting it in another session) end it. */
 import type { SessionListItem } from '@bindings/SessionListItem';
+import { browserLabel } from '#lib/push.ts';
 import { settings } from '#lib/settings.svelte.ts';
 import { LiveVoice, type LiveStatus } from './liveVoice.svelte.ts';
 import { ttsMime } from './mime.ts';
@@ -10,6 +11,7 @@ import { echo } from './echo.svelte.ts';
 import { SpeechPlayer } from './player.ts';
 import { TonePlayer } from './tones.ts';
 import { sessionVoices } from './sessionVoices.svelte.ts';
+import { inQuietHours } from './quietHours.ts';
 import { remember } from './voiceName.ts';
 import { VoiceTalk } from './voiceTalk.svelte.ts';
 import { acquireWakeLock } from './wakeLock.ts';
@@ -45,6 +47,13 @@ export class LiveSession {
 		speed: () => this.speed,
 		speaker: () => settings.voice.speakerId
 	});
+	/** The voice is on another device, until it is started here again. */
+	away = $state(false);
+	onAway: ((device: string | null, back: () => void) => void) | null = null;
+	/** Voice is over and its last words could not be sent. */
+	onNotSent: (() => void) | null = null;
+	/** The call ended before these could say what they had to. */
+	onUnheard: ((names: string[], first: string) => void) | null = null;
 	/** How the microphone was last opened. */
 	#cancels = true;
 	readonly talk = new VoiceTalk();
@@ -59,11 +68,25 @@ export class LiveSession {
 					return import('./vad.ts').then((mod) => mod.createVad(cb, opts, settings.voice.micId));
 				},
 				player: this.#player,
+				speed: () => this.speed,
 				tones: new TonePlayer(() => settings.voice.speakerId),
 				wakeLock: acquireWakeLock,
 				playingElsewhere: () => isPlayingAloud() || isDictating(),
 				prefs: () => settings.voice,
 				voiceOf: (id) => sessionVoices.own(id),
+				quietHours: () => inQuietHours(settings.state.notifications.quiet_hours),
+				device: browserLabel,
+				left: (device) => {
+					const [id, name] = [this.sessionId, this.sessionName];
+					this.talk.clear();
+					this.away = true;
+					if (id) this.onAway?.(device, () => this.start(id, name));
+				},
+				notSent: () => this.onNotSent?.(),
+				unheard: (ids) => {
+					const names = ids.map((id) => settings.voice.sessions.find((s) => s.id === id)?.name).filter((n) => !!n);
+					if (names.length) this.onUnheard?.(names as string[], ids[0]);
+				},
 				talk: (event) => {
 					if (event.type === 'superseded') this.renewed(event.from, event.to);
 					this.talk.on(event);
@@ -111,6 +134,7 @@ export class LiveSession {
 	 *  what was said there still being delivered. */
 	start(id: string, name: string) {
 		if (this.isFor(id)) return;
+		this.away = false;
 		if (this.active && this.voice.several && settings.voice.sessions.some((s) => s.id === id)) {
 			this.voice.syncSessions();
 			return this.voice.focus(id);
@@ -165,7 +189,7 @@ export class LiveSession {
 			this.publish();
 		} else if (!this.active) return;
 		else if (name === 'mute' || name === 'unmute') this.voice.setMuted(name === 'mute');
-		else if (name === 'stop') this.end();
+		else if (name === 'stop') this.end(true);
 	}
 
 	publish(state: LiveSessionState = this.state) {

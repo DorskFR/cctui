@@ -68,6 +68,7 @@ pub fn report() -> HarnessReport {
         codex_sandbox: sandbox_probe::last(),
         binaries: crate::adapter_probe::report(),
         health: crate::machine_health::last(),
+        launcher_missing: crate::launcher::is_missing(),
     }
 }
 
@@ -529,6 +530,9 @@ pub fn spawn_loop(shutdown: CancellationToken) {
 mod tests {
     use super::*;
 
+    /// The outcomes are one per process: tests that read Codex's take turns.
+    static OUTCOME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     const CLAUDE_UPDATED: &str = "\
 Current version: 2.1.279
 Checking for updates to latest version...
@@ -675,6 +679,7 @@ esac
     #[ignore = "spawns fake harness shims"]
     async fn update_then_cycle_only_when_idle() {
         use std::sync::atomic::{AtomicBool, Ordering};
+        let _turn = OUTCOME.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let bin = fake_codex(dir.path());
         let busy_flag = Arc::new(AtomicBool::new(true));
@@ -726,6 +731,7 @@ esac
     #[ignore = "spawns fake harness shims"]
     async fn a_restart_that_changes_nothing_is_not_repeated() {
         use std::os::unix::fs::PermissionsExt;
+        let _turn = OUTCOME.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path().display();
         let bin = dir.path().join("codex");
@@ -776,6 +782,7 @@ esac
 
     #[test]
     fn path_drift_is_recorded_once_per_pair() {
+        let _turn = OUTCOME.blocking_lock();
         let busy: BusyProbe = Arc::new(|| Box::pin(async { None }));
         let mut runner = Runner::new("claude".to_owned(), "codex".to_owned(), busy);
         let drift = |cli: &str| codex_gate::DaemonVersions {

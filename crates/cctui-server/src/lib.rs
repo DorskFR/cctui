@@ -325,6 +325,11 @@ async fn build_state(
         })
         .flatten()
         .map(Arc::new);
+    // Unset, the address is localhost: a browser elsewhere could never answer
+    // for it, and its user would be locked out.
+    if passkeys.is_some() && config.has_external_url() {
+        auth_config.ask_for_passkeys();
+    }
 
     Ok(AppState {
         core: crate::core_state::CoreState::new(
@@ -1938,6 +1943,8 @@ mod tests {
             r#"GET /sessions/{id}/voice-notes/{note_id} Bearer Resource(Session, Read, Path("id"))"#,
             "GET /settings Bearer Authenticated",
             "PUT /settings Bearer Write",
+            "GET /settings/history Bearer Human",
+            "POST /settings/history/{id}/restore Bearer Write",
             "GET /settings/rescrub Bearer Authenticated",
             "POST /settings/rescrub Bearer Write",
             "POST /settings/rescrub/cancel Bearer Write",

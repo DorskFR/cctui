@@ -30,6 +30,8 @@ pub const SECRET_ENV: [&str; 7] = [
     "CCTUI_SMTP_URL",
 ];
 
+const DEFAULT_EXTERNAL_URL: &str = "http://localhost:8700";
+
 pub const DEFAULT_UPLOAD_BODY_LIMIT: u64 = 24 * 1024 * 1024;
 pub const UPLOAD_BODY_LIMIT_ENV: &str = "CCTUI_UPLOAD_BODY_LIMIT";
 
@@ -445,8 +447,7 @@ impl Config {
         }
 
         let token = |k: &str| set(k).map(|v| Secret::fixed(k, &v));
-        let external_url =
-            get("CCTUI_EXTERNAL_URL").unwrap_or_else(|| "http://localhost:8700".into());
+        let external_url = get("CCTUI_EXTERNAL_URL").unwrap_or_else(|| DEFAULT_EXTERNAL_URL.into());
         let allowed_origins =
             parse_allowed_origins(get("CCTUI_ALLOWED_ORIGINS").as_deref(), &external_url);
         let preview_host = match get("CCTUI_PREVIEW_HOST") {
@@ -517,6 +518,11 @@ impl Config {
             tracing::warn!("CCTUI_EMOJI_ENDPOINT is ignored: feature `organising` is off");
         }
         self
+    }
+
+    #[must_use]
+    pub fn has_external_url(&self) -> bool {
+        self.external_url != DEFAULT_EXTERNAL_URL
     }
 
     #[must_use]
@@ -1042,6 +1048,18 @@ mod tests {
         assert_eq!(cfg.port, 8700);
         assert!(cfg.http_dispatchers.is_empty());
         assert!(cfg.android_apps.is_empty());
+    }
+
+    #[test]
+    fn an_external_url_counts_only_when_it_is_set() {
+        let env = |k: &str| match k {
+            "DATABASE_URL" => Some("postgres://x".to_owned()),
+            "CCTUI_EXTERNAL_URL" => Some("https://cctui.example.com".to_owned()),
+            _ => None,
+        };
+        assert!(Config::from_lookup(env).unwrap().has_external_url());
+        let without = Config::from_lookup(|k| env(k).filter(|_| k == "DATABASE_URL")).unwrap();
+        assert!(!without.has_external_url());
     }
 
     #[test]

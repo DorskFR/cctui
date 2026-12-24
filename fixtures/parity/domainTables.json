@@ -153,7 +153,7 @@
       "label": "Codex",
       "family": "openai",
       "capabilities": {
-        "fork": false,
+        "fork": true,
         "rename": true,
         "resume": true,
         "set_model": true,
@@ -171,7 +171,7 @@
       "label": "OpenCode",
       "family": "fireworks",
       "capabilities": {
-        "fork": false,
+        "fork": true,
         "rename": true,
         "resume": false,
         "set_model": false,

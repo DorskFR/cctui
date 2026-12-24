@@ -176,6 +176,8 @@ pub fn maybe_tee<E: Send + 'static>(
 }
 
 #[cfg(test)]
+mod every_case;
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
@@ -212,20 +214,6 @@ mod tests {
 
     fn tee() -> VoiceTee {
         VoiceTee { session_id: "s".into(), request_id: "r1".into(), user_text: "go".into() }
-    }
-
-    #[test]
-    fn only_text_deltas_are_read_whatever_the_chunking() {
-        let body = fixture();
-        for size in [1, 3, 7, 64, body.len()] {
-            let mut reader = TextTee::default();
-            let got: Vec<(u64, String)> = body.chunks(size).flat_map(|c| reader.push(c)).collect();
-            assert_eq!(
-                got,
-                vec![(1, "Hello, ".to_owned()), (1, "wörld.".to_owned())],
-                "chunk size {size}"
-            );
-        }
     }
 
     #[tokio::test]
@@ -291,54 +279,5 @@ mod tests {
         assert!(teeable_request(&post, "/v1/messages"));
         assert!(!teeable_request(&post, "/v1/messages/count_tokens"));
         assert!(!teeable_request(&axum::http::Method::GET, "/v1/messages"));
-    }
-
-    fn user_text(messages: &Value) -> Option<String> {
-        latest_user_text(&json!({ "messages": messages }))
-    }
-
-    #[test]
-    fn the_latest_user_text_is_the_prompt_the_loop_answers() {
-        let plain = json!([{"role":"user","content":"plain"}]);
-        assert_eq!(user_text(&plain).as_deref(), Some("plain"));
-        let wrapped = json!([
-            {"role":"user","content":"old"},
-            {"role":"assistant","content":[{"type":"text","text":"ok"}]},
-            {"role":"user","content":[
-                {"type":"text","text":"<system-reminder>be nice</system-reminder>"},
-                {"type":"image","source":{}},
-                {"type":"text","text":"fix the bug"}
-            ]}
-        ]);
-        assert_eq!(
-            user_text(&wrapped).as_deref(),
-            Some("<system-reminder>be nice</system-reminder>\nfix the bug")
-        );
-        let continued = json!([
-            {"role":"user","content":"<system-reminder>r</system-reminder>"},
-            {"role":"user","content":[{"type":"text","text":"fix the bug"}]},
-            {"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{}}]},
-            {"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]},
-            {"role":"assistant","content":[{"type":"tool_use","id":"t2","name":"Bash","input":{}}]},
-            {"role":"user","content":[
-                {"type":"tool_result","tool_use_id":"t2","content":"ok"},
-                {"type":"text","text":"<system-reminder>todo</system-reminder>"}
-            ]}
-        ]);
-        assert_eq!(
-            user_text(&continued).as_deref(),
-            Some("<system-reminder>r</system-reminder>\nfix the bug")
-        );
-        let result = json!({"type":"tool_result","tool_use_id":"t","content":"x"});
-        let only_tools = json!([{"role":"user","content":[result]}]);
-        assert_eq!(user_text(&only_tools), None);
-    }
-
-    #[test]
-    fn a_long_user_text_keeps_its_tail_on_a_char_boundary() {
-        let long = format!("{}é tail", "x".repeat(MAX_USER_TEXT));
-        let got = user_text(&json!([{"role":"user","content":long}])).unwrap();
-        assert!(got.len() <= MAX_USER_TEXT);
-        assert!(got.ends_with("é tail"));
     }
 }

@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 
+use axum::extract::Path;
 use serde_json::json;
 use uuid::Uuid;
 
@@ -408,6 +409,12 @@ async fn put_settings_refuses_a_copy_read_before_another_write() {
         )
     };
 
+    let of_another_user = Some("2026-12-24 10:00:00+00".to_owned());
+    let Err(refused) = put(json!({ "nav": "top" }), of_another_user).await else {
+        panic!("a revision of a row this user does not have is somebody else's copy");
+    };
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+
     let first = put(json!({ "nav": "top" }), None).await.unwrap().0;
     let read_by_stale_tab = get_settings(state(), Extension(ctx(user_id))).await.unwrap().0;
     assert_eq!(read_by_stale_tab.revision, first.revision);
@@ -423,8 +430,13 @@ async fn put_settings_refuses_a_copy_read_before_another_write() {
     assert_eq!(kept.data["nav"], json!("side"));
     assert_eq!(kept.revision, second.revision);
 
-    let unconditional = put(json!({ "nav": "top" }), None).await.unwrap().0;
-    assert_eq!(unconditional.data["nav"], json!("top"));
+    let Err(refused) = put(json!({}), None).await else {
+        panic!("a client that never read the settings must not replace them");
+    };
+    assert_eq!(refused.status(), StatusCode::PRECONDITION_REQUIRED);
+    assert!(refused.message().contains("nothing was saved"), "{}", refused.message());
+    let kept = get_settings(state(), Extension(ctx(user_id))).await.unwrap().0;
+    assert_eq!((kept.data, kept.revision), (second.data, second.revision));
 
     sqlx::query("DELETE FROM users WHERE id = $1").bind(user_id).execute(&pool).await.unwrap();
 }
@@ -444,12 +456,11 @@ async fn only_a_person_changes_what_keeps_sessions_safe() {
         .unwrap();
     let person = ctx(user_id);
     let machine = AuthContext { machine_id: Some(Uuid::new_v4()), ..ctx(user_id) };
-    let put = |who: &AuthContext, data: serde_json::Value| {
-        put_settings(
-            State(AppState::for_test(pool.clone())),
-            Extension(who.clone()),
-            Json(SettingsPayload { version: 1, data, revision: None }),
-        )
+    let put = async |who: &AuthContext, data: serde_json::Value| {
+        let state = || State(AppState::for_test(pool.clone()));
+        let read = get_settings(state(), Extension(who.clone())).await.unwrap().0;
+        let body = SettingsPayload { version: 1, data, revision: read.revision };
+        put_settings(state(), Extension(who.clone()), Json(body)).await
     };
     let rules = json!([{ "rule": "Read(~/.aws/**)", "on": true }]);
 
@@ -477,6 +488,133 @@ async fn only_a_person_changes_what_keeps_sessions_safe() {
     assert_eq!(other.data["denyRules"], rules, "kept by a client that does not send it");
     let cleared = put(&person, json!({ "denyRules": [] })).await.unwrap().0;
     assert_eq!(cleared.data["denyRules"], json!([]));
+
+    sqlx::query("DELETE FROM users WHERE id = $1").bind(user_id).execute(&pool).await.unwrap();
+}
+
+/// A user with settings of their own in a fresh database.
+async fn a_user(pool: &sqlx::PgPool) -> Uuid {
+    let user_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO users (id, name, key_hash) VALUES ($1, $2, $2)")
+        .bind(user_id)
+        .bind(user_id.to_string())
+        .execute(pool)
+        .await
+        .unwrap();
+    user_id
+}
+
+async fn save(pool: &sqlx::PgPool, who: Uuid, data: serde_json::Value) -> SettingsPayload {
+    let state = || State(AppState::for_test(pool.clone()));
+    let read = get_settings(state(), Extension(ctx(who))).await.unwrap().0;
+    let body = SettingsPayload { version: 1, data, revision: read.revision };
+    put_settings(state(), Extension(ctx(who)), Json(body)).await.unwrap().0
+}
+
+#[tokio::test]
+async fn a_replaced_copy_is_kept_and_can_be_put_back() {
+    use cctui_server_sessions::routes::settings_history::{list, restore};
+    let Some(url) = cctui_server_kernel::test_support::db_url("settings_history") else { return };
+    let pool = sqlx::postgres::PgPoolOptions::new().max_connections(2).connect(&url).await.unwrap();
+    let state = || State(AppState::for_test(pool.clone()));
+    let (user_id, other) = (a_user(&pool).await, a_user(&pool).await);
+    let versions = async |who: Uuid| list(state(), Extension(ctx(who))).await.unwrap().0.versions;
+
+    let full = json!({ "nav": "side", "sessionList": { "sort": "name" } });
+    let first = save(&pool, user_id, full.clone()).await;
+    assert!(versions(user_id).await.is_empty(), "nothing was replaced yet");
+    sqlx::query(
+        "UPDATE user_settings SET data = data || '{\"plugins\":{\"hostTokens\":{\"x\":\"sealed\"}}}' \
+          WHERE user_id = $1",
+    )
+    .bind(user_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    save(&pool, user_id, json!({})).await;
+    save(&pool, user_id, json!({})).await;
+    let outdated =
+        SettingsPayload { version: 1, data: json!({ "nav": "top" }), revision: first.revision };
+    assert!(put_settings(state(), Extension(ctx(user_id)), Json(outdated)).await.is_err());
+
+    let kept = versions(user_id).await;
+    assert_eq!(kept.len(), 1, "neither a save of the same nor a refused one adds a version");
+    assert!(kept[0].saved_at <= kept[0].replaced_at && kept[0].bytes > 40, "{kept:?}");
+    let stored: serde_json::Value =
+        sqlx::query_scalar("SELECT data FROM user_settings_history WHERE id = $1")
+            .bind(kept[0].id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(!stored.to_string().contains("sealed"), "{stored}");
+
+    let id = || Path(kept[0].id);
+    let machine = AuthContext { machine_id: Some(Uuid::new_v4()), ..ctx(user_id) };
+    let refused = list(state(), Extension(machine.clone())).await.unwrap_err();
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let Err(refused) = restore(state(), Extension(machine), id()).await else {
+        panic!("a machine's key must not put settings back");
+    };
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert!(versions(other).await.is_empty());
+    let Err(refused) = restore(state(), Extension(ctx(other)), id()).await else {
+        panic!("nobody restores another user's settings");
+    };
+    assert_eq!(refused.status(), StatusCode::NOT_FOUND);
+
+    let back = restore(state(), Extension(ctx(user_id)), id()).await.unwrap().0;
+    assert_eq!(back.data, full);
+    let read = get_settings(state(), Extension(ctx(user_id))).await.unwrap().0;
+    assert_eq!((read.data, read.revision), (full, back.revision));
+    assert_eq!(versions(user_id).await.len(), 2, "what a restore replaces is kept too");
+
+    sqlx::query("DELETE FROM users WHERE id = ANY($1)")
+        .bind([user_id, other])
+        .execute(&pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn earlier_settings_thin_out_to_what_each_hour_began_with() {
+    let Some(url) = cctui_server_kernel::test_support::db_url("settings_history_thins") else {
+        return;
+    };
+    let pool = sqlx::postgres::PgPoolOptions::new().max_connections(2).connect(&url).await.unwrap();
+    let user_id = a_user(&pool).await;
+    // Per hour, by hours ago: three copies in each, the first being the good one.
+    for hours in [24 * 8, 24 * 6, 5, 4] {
+        for (minute, name) in [(1, "first"), (20, "second"), (40, "third")] {
+            sqlx::query(
+                "INSERT INTO user_settings_history (user_id, version, data, saved_at, replaced_at) \
+                 SELECT $1, 1, jsonb_build_object('hours', $2::int, 'name', $4::text), t, t FROM \
+                 (SELECT date_trunc('hour', now()) - make_interval(hours => $2) \
+                         + make_interval(mins => $3) AS t) x",
+            )
+            .bind(user_id)
+            .bind(hours)
+            .bind(minute)
+            .bind(name)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    }
+    for n in 0..=20 {
+        save(&pool, user_id, json!({ "n": n })).await;
+    }
+
+    let kept: Vec<serde_json::Value> = sqlx::query_scalar(
+        "SELECT data FROM user_settings_history WHERE user_id = $1 ORDER BY replaced_at, id",
+    )
+    .bind(user_id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let old: Vec<_> = kept.iter().filter(|d| d.get("hours").is_some()).cloned().collect();
+    assert_eq!(old, [24 * 6, 5, 4].map(|h| json!({ "hours": h, "name": "first" })));
+    let new: Vec<_> = kept.iter().filter_map(|d| d["n"].as_i64()).collect();
+    assert_eq!(new, (0..20).collect::<Vec<_>>(), "the last twenty all stay");
 
     sqlx::query("DELETE FROM users WHERE id = $1").bind(user_id).execute(&pool).await.unwrap();
 }

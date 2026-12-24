@@ -139,18 +139,10 @@ impl CodexDispatch {
         let workdir =
             std::env::var("CCTUI_DISPATCH_WORKDIR").unwrap_or_else(|_| "/workspace".to_owned());
         let task_id = crate::dispatch::task_id(payload);
-        let model = payload
-            .get("model")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
-        let effort = payload
-            .get("effort")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
+        let string = |key: &str| {
+            let value = payload.get(key).and_then(Value::as_str).map(str::trim);
+            value.filter(|s| !s.is_empty()).map(ToOwned::to_owned)
+        };
         let service_tier = crate::adapters::codex::app_server::normalize_service_tier(
             payload.get("service_tier").and_then(Value::as_str),
         );
@@ -163,8 +155,8 @@ impl CodexDispatch {
             task_id,
             prompt,
             workdir,
-            model,
-            effort,
+            model: string("model"),
+            effort: string("effort"),
             service_tier,
             hook_overrides,
             last_message_file: "/tmp/cctui-codex-last-message.txt".to_owned(),
@@ -299,11 +291,10 @@ impl CodexDispatch {
         if !outcome.message.is_empty() {
             publish(
                 sink.as_ref(),
-                AdapterEvent::Message {
-                    local_id: session_id.to_owned(),
-                    payload: json!({"type":"agentMessage", "text":outcome.message}),
-                    turn_id: None,
-                },
+                crate::adapters::message(
+                    session_id,
+                    json!({"type":"agentMessage", "text":outcome.message}),
+                ),
             )
             .await;
         }
@@ -340,10 +331,7 @@ impl CodexDispatch {
         .await;
         // Writing the verdict releases the worker entrypoint's shutdown wait.
         // Queue lifecycle and accounting first so graceful teardown flushes them.
-        let result = self.result_json(&outcome);
-        let body = serde_json::to_string(&result).unwrap_or_else(|_| "{}".to_owned());
-        std::fs::write(&self.result_file, &body)
-            .with_context(|| format!("writing result file {}", self.result_file))?;
+        crate::dispatch::write_verdict(&self.result_file, &self.result_json(&outcome))?;
         tracing::info!(
             task_id = %self.task_id,
             status = %outcome.status,
@@ -427,18 +415,14 @@ impl CodexDispatch {
     /// `status`, `error`, plus the codex final `message` and token `usage`.
     #[must_use]
     pub fn result_json(&self, outcome: &CodexOutcome) -> Value {
-        let mut obj = serde_json::Map::new();
-        obj.insert("task_id".to_owned(), json!(self.task_id));
-        obj.insert("flow".to_owned(), json!("codex-dispatch"));
-        obj.insert("status".to_owned(), json!(outcome.status));
-        obj.insert("error".to_owned(), outcome.error.as_ref().map_or(Value::Null, |e| json!(e)));
-        if !outcome.message.is_empty() {
-            obj.insert("message".to_owned(), json!(outcome.message));
-        }
-        if let Some(usage) = &outcome.usage {
-            obj.insert("usage".to_owned(), usage.clone());
-        }
-        Value::Object(obj)
+        let outcome = crate::dispatch::Outcome {
+            status: outcome.status.clone(),
+            error: outcome.error.clone(),
+            message: outcome.message.clone(),
+            stop_reason: None,
+            usage: outcome.usage.clone(),
+        };
+        crate::dispatch::result_json(&self.task_id, "codex-dispatch", &outcome)
     }
 }
 

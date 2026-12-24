@@ -1,6 +1,7 @@
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
+use cctui_server_kernel::logged;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
@@ -39,10 +40,7 @@ pub async fn list_api_keys<S: KernelContext>(
     .bind(ctx.owner_filter())
     .fetch_all(state.pool())
     .await
-    .map_err(|e| {
-        tracing::error!("db error: {e}");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
+    .map_err(logged!("db error", StatusCode::INTERNAL_SERVER_ERROR))?;
     Ok(Json(rows))
 }
 
@@ -66,10 +64,7 @@ pub async fn create_api_key<S: KernelContext>(
     .bind(ctx.user_id)
     .fetch_one(state.pool())
     .await
-    .map_err(|e| {
-        tracing::error!("db error: {e}");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
+    .map_err(logged!("db error", StatusCode::INTERNAL_SERVER_ERROR))?;
     Ok((StatusCode::CREATED, Json(row)))
 }
 
@@ -88,10 +83,7 @@ pub async fn delete_api_key<S: KernelContext>(
             .bind(ctx.owner_filter())
             .execute(state.pool())
             .await
-            .map_err(|e| {
-                tracing::error!("db error: {e}");
-                StatusCode::INTERNAL_SERVER_ERROR
-            })?;
+            .map_err(logged!("db error", StatusCode::INTERNAL_SERVER_ERROR))?;
     if res.rows_affected() == 0 {
         return Err(StatusCode::NOT_FOUND);
     }

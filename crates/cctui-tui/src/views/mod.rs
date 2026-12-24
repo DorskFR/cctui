@@ -95,10 +95,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
             }
         }
         View::Diagnose => {
-            match app.router.below() {
-                Some(View::Conversation) => conversation::draw(frame, app),
-                _ => sessions::draw(frame, app),
-            }
+            draw_below(frame, app);
             diagnose::draw(frame, app);
         }
         View::Terminal => terminal::draw(frame, app),

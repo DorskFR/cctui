@@ -4566,7 +4566,7 @@ pub async fn resume_session<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
     Path(session_id): Path<String>,
-) -> Result<StatusCode, AppError> {
+) -> Result<(StatusCode, Json<cctui_proto::api::SpawnResponse>), AppError> {
     crate::routes::spawn::authorize_session_launch(&state, &ctx, &session_id).await?;
     // Pass the working_dir so the daemon can resume even after archiving ran
     // `claude rm` (which deletes the on-disk job state.json but keeps the
@@ -4580,6 +4580,13 @@ pub async fn resume_session<S: SessionsContext>(
     let env = state.resume_env_for_session(&session_id).await;
     regrant_spawn_capability(&state, &session_id).await;
 
+    let command_id = uuid::Uuid::new_v4();
+    crate::commands::track_command(
+        state.pending_commands(),
+        command_id,
+        Some(session_id.clone()),
+        None,
+    );
     crate::bus::dispatch(
         &state,
         &session_id,
@@ -4587,10 +4594,12 @@ pub async fn resume_session<S: SessionsContext>(
             local_id: session_id.clone(),
             working_dir,
             env,
+            command_id: Some(command_id),
         },
     )
     .await
     .map_err(|e| {
+        state.pending_commands().remove(&command_id);
         tracing::warn!(%session_id, error = %e, "resume dispatch failed");
         AppError::new(StatusCode::SERVICE_UNAVAILABLE, format!("resume failed: {e}"))
     })?;
@@ -4603,7 +4612,15 @@ pub async fn resume_session<S: SessionsContext>(
             .session(&session_id)
             .detail(serde_json::json!({ "origin": "manual" })),
     );
-    Ok(StatusCode::ACCEPTED)
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(cctui_proto::api::SpawnResponse {
+            command_id,
+            status: "dispatched".into(),
+            account: None,
+            session_id: None,
+        }),
+    ))
 }
 
 /// Make sure a revived session holds a spawn capability before it relaunches, so
@@ -4679,8 +4696,10 @@ pub async fn set_model<S: SessionsContext>(
     ))
 }
 
-/// `adapter_id, machine_uuid, working_dir, user_id` of the session a fork copies.
-type ForkParentRow = (Option<String>, Option<uuid::Uuid>, String, Option<uuid::Uuid>);
+/// `adapter_id, machine_uuid, working_dir, user_id, permission_mode` of the
+/// session a fork copies.
+type ForkParentRow =
+    (Option<String>, Option<uuid::Uuid>, String, Option<uuid::Uuid>, Option<String>);
 
 fn fork_detail(
     parent: &str,
@@ -4764,15 +4783,16 @@ pub async fn fork_session<S: SessionsContext>(
     let norm = |s: Option<String>| s.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
 
     // Resolve the parent: adapter + machine + cwd. The fork inherits the
-    // parent's working directory and adapter; only model/effort/name/prompt can
+    // parent's working directory, adapter and permission mode; only model/effort/name/prompt can
     // be overridden by the caller.
     let row: Option<ForkParentRow> = sqlx::query_as(
-        "SELECT adapter_id, machine_uuid, working_dir, user_id FROM sessions WHERE id = $1",
+        "SELECT adapter_id, machine_uuid, working_dir, user_id, permission_mode \
+         FROM sessions WHERE id = $1",
     )
     .bind(&session_id)
     .fetch_optional(state.pool())
     .await?;
-    let Some((adapter_id, machine_uuid, working_dir, owner)) = row else {
+    let Some((adapter_id, machine_uuid, working_dir, owner, mode)) = row else {
         return Err(AppError::new(StatusCode::NOT_FOUND, "session not found"));
     };
     let Some(adapter_id) = adapter_id else {
@@ -4810,7 +4830,9 @@ pub async fn fork_session<S: SessionsContext>(
         working_dir: Some(working_dir.clone()),
         prompt: norm(req.prompt),
         name: norm(req.name),
-        permission_mode: None,
+        permission_mode: mode
+            .as_deref()
+            .and_then(cctui_proto::adapter::PermissionMode::from_session_label),
         effort: norm(req.effort),
         model: norm(req.model),
         service_tier: fork_service_tier(&state, &session_id, &adapter_id).await,

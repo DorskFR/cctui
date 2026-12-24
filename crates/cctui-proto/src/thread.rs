@@ -166,22 +166,10 @@ impl std::fmt::Display for ThreadCursor {
 }
 
 #[cfg(test)]
+mod every_case;
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_cursor_round_trips_and_rejects_garbage() {
-        let c = ThreadCursor { generation: 3, seq: 4_242 };
-        assert_eq!(ThreadCursor::parse(&c.to_string()), Some(c));
-        assert_eq!(
-            ThreadCursor::parse("2:-1"),
-            Some(ThreadCursor { generation: 2, seq: ThreadCursor::MARKER_SEQ })
-        );
-        for bad in ["", "3", "0:5", "x:1", "2:-2", "2:y", "-1:3"] {
-            assert_eq!(ThreadCursor::parse(bad), None, "{bad}");
-        }
-        assert!(ThreadCursor { generation: 2, seq: 9 } < ThreadCursor { generation: 3, seq: -1 });
-    }
 
     #[test]
     fn entries_are_tagged_by_kind_and_omit_absent_fields() {

@@ -23,9 +23,9 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use super::control::DriverConfig;
+use super::hooked::{Hooked, idle_status, short_of, spawn_dir};
 use super::launch::LaunchArgs;
-use super::{PendingAsks, PendingPermHooks, SessionMap, streamjson};
+use super::streamjson;
 use crate::adapter_runtime::{
     AdapterCtx, CommandOutcome, Handled, InterruptQueue, Interrupter, SessionDriver,
     run_command_loop, spawn_interrupt_pump,
@@ -42,10 +42,6 @@ struct SessionPosture {
     effort: Option<String>,
     permission_flag: Option<String>,
     name: Option<String>,
-}
-
-fn short_of(session_id: &str) -> &str {
-    &session_id[..8.min(session_id.len())]
 }
 
 /// Shared so an interrupt can write its `control_request` without waiting
@@ -178,11 +174,7 @@ impl LiveChild {
 /// and avoiding double-prompting. Wiring the stdio `can_use_tool` channel is
 /// left as a follow-up once it can be exercised end-to-end.
 pub(super) struct SdkDriver {
-    cfg: DriverConfig,
-    events: mpsc::Sender<AdapterEvent>,
-    shutdown: CancellationToken,
-    server: Option<crate::client::ServerClient>,
-    machine_key: Option<String>,
+    hooked: Hooked,
     /// Live persistent children keyed by stable `local_id` (== session id).
     children: HashMap<String, LiveChild>,
     /// The stdin of every entry in `children`, readable off the command loop.
@@ -190,34 +182,27 @@ pub(super) struct SdkDriver {
     interrupts: Option<InterruptQueue>,
     /// Launch posture per session, kept across child death for cold-resume.
     postures: HashMap<String, SessionPosture>,
-    /// Daemon-side names (no PTY/state.json round-trip in this mode).
-    names: HashMap<String, String>,
     /// Monotonic control-request id counter (SDK convention `req_{n}_{hex}`).
     req_counter: u64,
-    /// Shared maps for the ask/permission hook listener (same path bg uses).
-    session_map: SessionMap,
-    pending_asks: PendingAsks,
-    pending_perm_hooks: PendingPermHooks,
+}
+
+impl std::ops::Deref for SdkDriver {
+    type Target = Hooked;
+
+    fn deref(&self) -> &Hooked {
+        &self.hooked
+    }
 }
 
 impl SdkDriver {
     pub(super) fn new(ctx: AdapterCtx) -> (Self, mpsc::Receiver<AdapterCommand>) {
-        let cfg = DriverConfig::from_value(&ctx.config);
         let driver = Self {
-            cfg,
-            events: ctx.events,
-            shutdown: ctx.shutdown,
-            server: ctx.server,
-            machine_key: ctx.machine_key,
+            hooked: Hooked::new("sdk", &ctx),
             children: HashMap::new(),
             stdins: StdinMap::default(),
             interrupts: ctx.interrupts,
             postures: HashMap::new(),
-            names: HashMap::new(),
             req_counter: 0,
-            session_map: Arc::default(),
-            pending_asks: Arc::default(),
-            pending_perm_hooks: Arc::default(),
         };
         (driver, ctx.commands)
     }
@@ -227,10 +212,6 @@ impl SdkDriver {
         mut commands: mpsc::Receiver<AdapterCommand>,
     ) -> anyhow::Result<()> {
         tracing::info!("claude-code adapter starting in sdk mode");
-        // The same ask/permission hook listener bg/oneshot use: headless runs
-        // fire PreToolUse/AskUserQuestion hooks, so bind
-        // the local socket the injected `--settings` file targets and route
-        // deliveries through the shared maps.
         self.spawn_hook_listener()?;
 
         let (events, shutdown) = (self.events.clone(), self.shutdown.clone());
@@ -250,36 +231,6 @@ impl SdkDriver {
         Ok(())
     }
 
-    fn spawn_hook_listener(&self) -> anyhow::Result<()> {
-        let sock = &self.cfg.hook_socket_path;
-        let listener = crate::runtime::bind_private_socket(sock).inspect_err(
-            |err| tracing::error!(%err, "claude-code sdk ask-hook socket unavailable"),
-        )?;
-        let events = self.events.clone();
-        let shutdown = self.shutdown.clone();
-        let session_map = self.session_map.clone();
-        let pending_asks = self.pending_asks.clone();
-        let pending_perm_hooks = self.pending_perm_hooks.clone();
-        tokio::spawn(async move {
-            if let Err(err) = super::run_hook_listener(
-                listener,
-                events,
-                shutdown,
-                session_map,
-                pending_asks,
-                pending_perm_hooks,
-                // These drivers don't serve the diagnose aggregation
-                // (is bg-only); a fresh log satisfies the listener.
-                super::HookLog::default(),
-            )
-            .await
-            {
-                tracing::warn!(%err, "claude-code sdk ask-hook listener exited");
-            }
-        });
-        Ok(())
-    }
-
     /// Spawn a brand-new (or forked) persistent conversation and, if the spec
     /// carries one, send its first user turn.
     async fn spawn(
@@ -288,14 +239,7 @@ impl SdkDriver {
         session_id: String,
         fork_parent: Option<String>,
     ) -> anyhow::Result<()> {
-        let cwd = spec
-            .working_dir
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("spawn: working_dir required"))?
-            .to_owned();
-        if !std::path::Path::new(&cwd).is_dir() {
-            anyhow::bail!("spawn: working_dir does not exist or is not a directory: {cwd}");
-        }
+        let cwd = spawn_dir(spec)?;
 
         // Resolve gateway env + per-account settings (539/540) before
         // writing the hook-settings file so account settings deep-merge under the
@@ -527,7 +471,6 @@ impl SdkDriver {
         Ok(())
     }
 
-    /// Write a `{"type":"user",…}` turn envelope to the child's stdin.
     /// Write a user turn to the child's stdin, then post it to the timeline.
     ///
     /// The CLI never echoes stdin user turns on stdout (that needs
@@ -557,30 +500,6 @@ impl SdkDriver {
         write_line(&stdin, frame)
             .await
             .with_context(|| format!("writing to sdk child stdin for {local_id}"))
-    }
-
-    /// Pull the session's gateway-routing env from the server,
-    /// merging the carried `hint`. Fail-closed when account-bound but
-    /// unmintable; best-effort hint when no server is configured. Mirrors
-    /// `control::Driver::resolve_launch_env` / `oneshot`'s copy.
-    async fn resolve_launch_env(
-        &self,
-        local_id: &str,
-        hint: &BTreeMap<String, String>,
-    ) -> anyhow::Result<super::control::LaunchEnv> {
-        let mut launch = super::control::resolve_launch_env_for(
-            self.server.as_ref(),
-            self.machine_key.as_ref(),
-            local_id,
-            hint,
-        )
-        .await?;
-        super::control::with_daemon_path(
-            &mut launch.env,
-            &crate::childenv::child_path(),
-            launch.settings.as_ref(),
-        );
-        Ok(launch)
     }
 
     /// Terminate the persistent child for `local_id` but keep the session
@@ -616,24 +535,6 @@ impl SdkDriver {
         self.req_counter += 1;
         let rand = &uuid::Uuid::new_v4().simple().to_string()[..8];
         format!("req_{}_{rand}", self.req_counter)
-    }
-
-    /// Register the session id in the hook map (identity mapping) so a hook
-    /// reporting this live session id resolves to the same `local_id`.
-    fn register(&self, session_id: &str) {
-        if let Ok(mut m) = self.session_map.lock() {
-            m.insert(session_id.to_owned(), session_id.to_owned());
-        }
-    }
-
-    fn forget(&self, session_id: &str) {
-        if let Ok(mut m) = self.session_map.lock() {
-            m.remove(session_id);
-        }
-    }
-
-    async fn emit(&self, evt: AdapterEvent) {
-        let _ = self.events.send(evt).await;
     }
 }
 
@@ -691,6 +592,7 @@ impl SessionDriver for SdkDriver {
         local_id: String,
         working_dir: Option<String>,
         env: BTreeMap<String, String>,
+        _command_id: Option<uuid::Uuid>,
     ) -> CommandOutcome {
         self.resume(&local_id, working_dir, env).await?;
         Ok(Handled::Done)
@@ -718,7 +620,6 @@ impl SessionDriver for SdkDriver {
     ) -> CommandOutcome {
         self.kill(&local_id).await;
         self.postures.remove(&local_id);
-        self.names.remove(&local_id);
         self.forget(&local_id);
         self.emit(AdapterEvent::SessionEnded { local_id, reason: EndReason::Killed }).await;
         Ok(Handled::Done)
@@ -730,24 +631,11 @@ impl SessionDriver for SdkDriver {
         request_id: String,
         allow: bool,
     ) -> CommandOutcome {
-        // Headless: the carrier is the bidirectional PreToolUse hook
-        // long-polling in the listener (same as oneshot).
-        let key = (local_id.clone(), request_id.clone());
-        let hook = self.pending_perm_hooks.lock().ok().and_then(|mut m| m.remove(&key));
-        if let Some(tx) = hook {
-            if tx.send(allow).is_ok() {
-                tracing::info!(%local_id, %request_id, allow, "sdk answered permission via hook");
-            } else {
-                tracing::debug!(%local_id, %request_id, "sdk perm hook receiver gone");
-            }
-        } else {
-            tracing::warn!(%local_id, %request_id, "sdk: no pending permission hook to answer");
-        }
+        self.answer_permission(local_id, request_id, allow);
         Ok(Handled::Done)
     }
 
-    async fn rename(&mut self, local_id: String, name: String) -> CommandOutcome {
-        self.names.insert(local_id, name);
+    async fn rename(&mut self, _local_id: String, _name: String) -> CommandOutcome {
         Ok(Handled::Done)
     }
 
@@ -820,24 +708,6 @@ async fn pump_stdout(
         tracing::warn!(%local_id, %tail, "sdk persistent child stdout closed; session idle+resumable");
     }
     let _ = events.send(idle_status(&local_id)).await;
-}
-
-/// The idle [`AdapterEvent::Status`] emitted at a turn boundary / child exit:
-/// the session is done with this turn but stays resumable.
-fn idle_status(local_id: &str) -> AdapterEvent {
-    AdapterEvent::Status {
-        local_id: local_id.to_owned(),
-        tempo: Some("idle".to_owned()),
-        state: Some("done".to_owned()),
-        detail: None,
-        activity: None,
-        name: None,
-        intent: None,
-        model: None,
-        effort: None,
-        permission_mode: None,
-        children: Vec::new(),
-    }
 }
 
 #[cfg(test)]

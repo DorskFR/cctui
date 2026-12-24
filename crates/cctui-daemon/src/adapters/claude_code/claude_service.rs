@@ -210,14 +210,9 @@ mod unsupported {
 #[cfg(target_os = "linux")]
 mod linux {
     use super::{UNIT_NAME, render_unit};
-    use anyhow::{Context, Result, bail};
-    use std::path::PathBuf;
+    use crate::service::linux::{is_active, systemctl, unit_dir};
+    use anyhow::{Context, Result};
     use std::process::Command;
-
-    fn unit_dir() -> Result<PathBuf> {
-        let base = dirs::config_dir().context("no $XDG_CONFIG_HOME / $HOME")?;
-        Ok(base.join("systemd").join("user"))
-    }
 
     pub(super) fn manager_available() -> bool {
         if std::env::var_os("SYSTEMD_OFFLINE").is_some_and(|v| v == "1") {
@@ -227,31 +222,7 @@ mod linux {
     }
 
     pub(super) fn service_active() -> bool {
-        is_active()
-    }
-
-    fn is_active() -> bool {
-        Command::new("systemctl")
-            .args(["--user", "is-active", "--quiet", UNIT_NAME])
-            .status()
-            .is_ok_and(|s| s.success())
-    }
-
-    fn systemctl(args: &[&str]) -> Result<()> {
-        let mut all = vec!["--user"];
-        all.extend_from_slice(args);
-        let out = Command::new("systemctl")
-            .args(&all)
-            .output()
-            .with_context(|| format!("running `systemctl {}`", all.join(" ")))?;
-        if !out.status.success() {
-            bail!(
-                "`systemctl {}` failed: {}",
-                all.join(" "),
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-        Ok(())
+        is_active(UNIT_NAME)
     }
 
     /// The real `systemctl --user` behind [`super::ServiceManager`]. Only ever
@@ -274,7 +245,7 @@ mod linux {
         }
 
         fn is_active(&self) -> bool {
-            is_active()
+            is_active(UNIT_NAME)
         }
 
         fn main_pid(&self) -> Option<u32> {
@@ -330,22 +301,10 @@ mod linux {
 
     /// Detached `claude daemon run`, reaped by whoever ends up its parent.
     fn spawn_supervisor(claude_bin: &str) -> Result<std::process::Child> {
-        use crate::childenv::ScrubChildEnv as _;
-        use std::process::Stdio;
-
-        let mut cmd = Command::new(claude_bin);
-        cmd.args(["daemon", "run"])
-            .env("PATH", crate::childenv::child_path())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        cmd.scrub_child_env();
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt as _;
-            cmd.process_group(0);
-        }
-        cmd.spawn().with_context(|| format!("spawning `{claude_bin} daemon run`"))
+        super::super::kickstart::direct_command(claude_bin)
+            .into_std()
+            .spawn()
+            .with_context(|| format!("spawning `{claude_bin} daemon run`"))
     }
 
     pub(super) fn ensure(claude_bin: &str) -> Result<()> {
@@ -394,29 +353,13 @@ mod linux {
 #[cfg(target_os = "macos")]
 mod macos {
     use super::{PLIST_LABEL, render_plist};
+    use crate::service::macos::{agents_dir, gui_domain, is_loaded, service_target, uid};
+    use crate::service::run;
     use anyhow::{Context, Result, bail};
     use std::path::PathBuf;
-    use std::process::Command;
-
-    fn agents_dir() -> Result<PathBuf> {
-        let home = dirs::home_dir().context("no $HOME")?;
-        Ok(home.join("Library").join("LaunchAgents"))
-    }
 
     fn plist_path() -> Result<PathBuf> {
         Ok(agents_dir()?.join(format!("{PLIST_LABEL}.plist")))
-    }
-
-    fn uid() -> u32 {
-        rustix::process::getuid().as_raw()
-    }
-
-    fn gui_domain() -> String {
-        format!("gui/{}", uid())
-    }
-
-    fn service_target() -> String {
-        format!("gui/{}/{PLIST_LABEL}", uid())
     }
 
     pub(super) const fn manager_available() -> bool {
@@ -428,37 +371,14 @@ mod macos {
     }
 
     pub(super) fn service_active() -> bool {
-        is_loaded()
-    }
-
-    fn is_loaded() -> bool {
-        Command::new("launchctl")
-            .args(["print", &service_target()])
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    }
-
-    fn run(cmd: &str, args: &[&str]) -> Result<()> {
-        let out = Command::new(cmd)
-            .args(args)
-            .output()
-            .with_context(|| format!("running `{cmd} {}`", args.join(" ")))?;
-        if !out.status.success() {
-            bail!(
-                "`{cmd} {}` failed: {}",
-                args.join(" "),
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-        Ok(())
+        is_loaded(PLIST_LABEL)
     }
 
     pub(super) fn ensure(claude_bin: &str) -> Result<()> {
         // Already loaded: KeepAlive keeps it resident, nothing to do. Skipping
         // avoids a bootout/bootstrap that would needlessly restart the live
         // supervisor on every kickstart poll.
-        if is_loaded() {
+        if is_loaded(PLIST_LABEL) {
             return Ok(());
         }
         if uid() == 0 {
@@ -473,11 +393,11 @@ mod macos {
         std::fs::write(&path, render_plist(claude_bin))
             .with_context(|| format!("write {}", path.display()))?;
 
-        let _ = run("launchctl", &["enable", &service_target()]);
+        let _ = run("launchctl", &["enable", &service_target(PLIST_LABEL)]);
         // RunAtLoad + KeepAlive start the supervisor as soon as it bootstraps.
         if let Err(e) =
             run("launchctl", &["bootstrap", &gui_domain(), path.to_string_lossy().as_ref()])
-            && !is_loaded()
+            && !is_loaded(PLIST_LABEL)
         {
             return Err(e).context("launchctl bootstrap of the claude daemon agent failed");
         }
@@ -487,7 +407,7 @@ mod macos {
 
     pub(super) fn restart(claude_bin: &str) -> Result<()> {
         ensure(claude_bin)?;
-        run("launchctl", &["kickstart", "-k", &service_target()])?;
+        run("launchctl", &["kickstart", "-k", &service_target(PLIST_LABEL)])?;
         tracing::info!(label = PLIST_LABEL, "restarted managed claude daemon");
         Ok(())
     }

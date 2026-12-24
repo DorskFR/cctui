@@ -665,7 +665,9 @@ export class SessionsPage {
       this.#d.toasts.ok(
         isArchived
           ? m.sessions_toast_unarchived()
-          : m.sessions_toast_archived_one(),
+          : s.user_actions?.open
+            ? m.archived_questions_stay()
+            : m.sessions_toast_archived_one(),
         undefined,
         isArchived ? undefined : this.#undoArchive([s.id]),
       );

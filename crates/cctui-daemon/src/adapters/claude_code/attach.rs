@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime};
 
 use cctui_proto::backoff::Backoff;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncReadExt;
 use tokio::net::UnixStream;
 use tokio_util::sync::CancellationToken;
 
@@ -327,34 +327,22 @@ impl AttachTask {
             }
             match self.attach_once().await {
                 AttachOutcome::Detached => {
-                    // Clean detach (settle / kick / respawn): reconnect quickly
-                    // in case the worker came back under the same short.
+                    // The worker may come back under the same short.
                     backoff.reset();
                 }
                 AttachOutcome::HeldDead => {
-                    // Keep-alive FAILED: the liveness probe found the
-                    // short we believe held no longer alive (idle-retired despite
-                    // the held attacher), or the held socket stalled half-open.
-                    // Reconnect promptly — a fresh `attach` re-seeds focus and
-                    // re-registers the attacher if the worker is reachable; if it
-                    // is truly gone the reject will downgrade us to Gone and the
-                    // next poll drops us from the roster (where `resume_worker`
-                    // can revive a still-revivable session).
+                    // A fresh `attach` re-seeds focus and re-registers the
+                    // attacher if the worker is reachable; if it is truly gone the
+                    // reject downgrades us to Gone and the next poll drops us from
+                    // the roster (where `resume_worker` can revive the session).
                     backoff.reset();
                 }
                 AttachOutcome::Gone => {
-                    // ENOJOB / EUNVERIFIED: the worker is unrecoverable under
-                    // this short. The next poll will drop us from the roster
-                    // and cancel this task; back off hard meanwhile so we don't
-                    // hammer the socket.
+                    // The next poll drops us from the roster and cancels this task.
                     backoff.saturate();
                 }
                 AttachOutcome::Unauthorized => {
-                    // EAUTH: the control key is missing/rotated/wrong, so every
-                    // attach will fail the same way until it's fixed. Back off
-                    // hard like `Gone` so we don't hammer the socket, but unlike
-                    // `Gone` the roster won't drop us — keep retrying so a
-                    // regenerated key (re-read fresh each cycle) is picked up.
+                    // The key is re-read fresh each cycle.
                     backoff.saturate();
                 }
                 AttachOutcome::Retry => {}
@@ -386,20 +374,11 @@ impl AttachTask {
     #[allow(clippy::cognitive_complexity)]
     async fn dial_and_hold(&self, sock: &Path) -> anyhow::Result<AttachOutcome> {
         let stream = UnixStream::connect(sock).await?;
-        let (read_half, mut write_half) = stream.into_split();
-
         let attach_id = uuid::Uuid::new_v4().simple().to_string();
         let req = attach_request(&self.short, &attach_id);
-        let mut line = serde_json::to_string(&req)?;
-        line.push('\n');
-        write_half.write_all(line.as_bytes()).await?;
-        write_half.flush().await?;
-
-        // Read the single newline-delimited JSON ack.
-        let mut reader = BufReader::new(read_half);
-        let mut ack = String::new();
-        let n = reader.read_line(&mut ack).await?;
-        if n == 0 {
+        // Held to the end: dropping the write half would detach.
+        let (mut reader, _write_half, ack) = super::socket::send_attach(stream, &req).await?;
+        if ack.is_empty() {
             // EOF before any ack — treat as a transient drop.
             return Ok(AttachOutcome::Retry);
         }

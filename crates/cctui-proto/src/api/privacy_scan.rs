@@ -11,9 +11,7 @@ use ts_rs::TS;
 pub struct RescrubRequest {
     #[serde(default)]
     pub dry_run: bool,
-    #[serde(default)]
     pub session_ids: Option<Vec<String>>,
-    #[serde(default)]
     pub since: Option<chrono::DateTime<chrono::Utc>>,
 }
 
@@ -118,11 +116,8 @@ pub struct MachineTranscriptScan {
     pub machine_id: String,
     pub machine_name: String,
     pub state: MachineScanState,
-    #[serde(default)]
     pub reason: Option<NotScannedReason>,
-    #[serde(default)]
     pub detail: Option<String>,
-    #[serde(default)]
     pub report: Option<TranscriptAuditReport>,
 }
 

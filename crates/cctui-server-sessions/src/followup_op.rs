@@ -27,6 +27,7 @@ use crate::routes::spawn::SpawnFailure;
 
 pub const BUSY: &str = "a follow-up of this session is in progress";
 pub const NOT_REGISTERED: &str = "the follow-up session did not register in time";
+pub const CANCELLED: &str = "the queued follow-up was cancelled";
 pub const PINNED: &str = "the session is pinned, so it was not archived";
 const WATCH_EVERY: Duration = Duration::from_millis(500);
 const SWEEP_GRACE_SECS: i64 = 60;
@@ -291,6 +292,7 @@ pub async fn fail<S: SessionsContext>(
     .await?;
     if let Some(op) = &failed {
         publish_failed(state, op);
+        settle_messages(state).await;
     }
     Ok(failed)
 }
@@ -336,6 +338,7 @@ pub async fn fail_queued<S: SessionsContext>(
     for op in &failed {
         publish_failed(state, op);
     }
+    settle_messages(state).await;
     Ok(())
 }
 
@@ -503,6 +506,12 @@ pub fn watch<S: SessionsContext>(state: &S, id: Uuid) {
     });
 }
 
+async fn settle_messages<S: SessionsContext>(state: &S) {
+    if let Err(e) = crate::scheduled_messages::settle_lost(state).await {
+        tracing::warn!(error = %e, "scheduled messages of failed follow-ups");
+    }
+}
+
 /// Finishes the ops whose watcher died with its replica.
 pub async fn sweep<S: SessionsContext>(state: &S) {
     let timed_out: sqlx::Result<Vec<Op>> = sqlx::query_as(concat!(
@@ -525,6 +534,7 @@ pub async fn sweep<S: SessionsContext>(state: &S) {
         }
         Err(e) => tracing::warn!(error = %e, "follow-up op sweep failed"),
     }
+    settle_messages(state).await;
     let unsettled: sqlx::Result<Vec<Uuid>> = sqlx::query_scalar(concat!(
         "SELECT id FROM session_followup_ops \
          WHERE state = 'registered' \

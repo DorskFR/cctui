@@ -2,7 +2,6 @@
 //! no `Stop` hook, and a worker adopted by a restarted supervisor is listed as
 //! active whatever it does, so the transcript decides.
 
-use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
@@ -64,10 +63,7 @@ fn ended_turn(path: &Path, now: SystemTime, last: &mut Option<TranscriptRead>) -
     {
         return read.turn.clone();
     }
-    let mut file = std::fs::File::open(path).ok()?;
-    file.seek(SeekFrom::Start(meta.len().saturating_sub(TAIL_BYTES))).ok()?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).ok()?;
+    let (bytes, _) = super::super::transcript::read_tail(path, TAIL_BYTES).ok()?;
     let turn = ended_turn_in(&String::from_utf8_lossy(&bytes));
     *last = Some(TranscriptRead { modified, len: meta.len(), turn: turn.clone() });
     turn
