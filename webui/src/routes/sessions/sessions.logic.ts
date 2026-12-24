@@ -2,6 +2,7 @@
 // they live outside the component and are unit-testable on their own. Anything
 // that reads $state (e.g. the section toggles, the expand set) stays in the
 // component; only data-shape transforms and static config live here.
+import { presetRunOf } from '#lib/presetRun.ts';
 import type { Feature } from '@bindings/Feature';
 import type { MachineLiveness } from '@bindings/MachineLiveness';
 import type { SessionListItem } from '@bindings/SessionListItem';
@@ -48,11 +49,16 @@ export const isSection = (v: string): v is Section =>
 
 // Unread section is a predicate over rendered rows, not a bucket: a
 // row survives when the filter is off, or when it has unread messages.
+export type StartedBy = 'all' | 'mine' | 'scheduled';
+export const STARTED_BY: readonly StartedBy[] = ['all', 'mine', 'scheduled'];
+export const parseStartedBy = (raw: string | null): StartedBy =>
+	STARTED_BY.find((v) => v === raw) ?? 'all';
+export const matchesStartedBy = (s: SessionListItem, by: StartedBy): boolean =>
+	by === 'all' || (presetRunOf(s) !== null) === (by === 'scheduled');
+
 export const matchesUnreadFilter = (s: SessionListItem, sections: Set<Section>): boolean =>
 	!sections.has('unread') || (s.unread_count ?? 0) > 0;
 export const DEFAULT_SECTIONS: Section[] = ['starred', 'live', 'dispatched'];
-// Tiles put every match on screen at once, so the dispatched swarm starts off.
-export const DEFAULT_TILE_SECTIONS: Section[] = ['starred', 'live'];
 const SECTION_FEATURE: Partial<Record<Section, Feature>> = { starred: 'organising', drafts: 'drafts' };
 
 const sectionOffered = (v: Section, has: (f: Feature) => boolean): boolean => {

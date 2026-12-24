@@ -163,14 +163,15 @@ fn folder_verdict(output: &str) -> Option<String> {
     line.strip_prefix(FOLDER_VERDICT).map(str::to_owned)
 }
 
-async fn check_launcher() {
-    let Some(bundle) = crate::launcher::bundle_path() else { return };
+/// Returns what the user has to do about it, if anything.
+async fn check_launcher() -> Option<String> {
+    let bundle = crate::launcher::bundle_path()?;
     if !crate::launcher::is_current(&bundle) {
         println!(
             "launcher: not installed; every daemon update drops its Full Disk Access. \
              `cctui-daemon service install` sets it up"
         );
-        return;
+        return None;
     }
     match daemon_runs_under_the_launcher().await {
         Some(true) => println!("launcher: the daemon runs under it"),
@@ -181,13 +182,16 @@ async fn check_launcher() {
         None => println!("launcher: installed, the daemon is not running"),
     }
     match folder_verdict_as_the_service(&bundle).await.as_deref() {
-        Some("ok") => println!("folders as the service sees them: ok"),
+        Some("ok") => {
+            println!("folders as the service sees them: ok");
+            None
+        }
         verdict => {
             println!(
                 "folders as the service sees them: {}",
                 verdict.unwrap_or("no answer (over SSH launchd may refuse the test)")
             );
-            println!("  fix: {}", crate::launcher::full_disk_access_fix(&bundle));
+            Some(crate::launcher::full_disk_access_fix(&bundle))
         }
     }
 }
@@ -228,10 +232,13 @@ pub async fn run_doctor(config_path: &Path, opts: Opts) -> anyhow::Result<()> {
     }
     let verdict = machine_health::probe(folders, server_url.as_deref()).await;
     print_health(&verdict);
-    check_launcher().await;
+    let left_to_do = check_launcher().await;
     let local_network = local_network::check(server_url.as_deref()).await;
     if let Some(check) = &local_network {
         local_network::print(check);
+    }
+    if let Some(steps) = left_to_do {
+        println!("\n{steps}");
     }
 
     if !opts.grant {

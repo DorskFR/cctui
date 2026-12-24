@@ -10,6 +10,8 @@ const LOCAL: &[&str] = &[
     "</cctui-peer-message",
     "<cross-session-message",
     "</cross-session-message",
+    "<cctui-held-messages",
+    "</cctui-held-messages",
     "<cctui-room",
     "</cctui-room",
     "<cctuiverse",

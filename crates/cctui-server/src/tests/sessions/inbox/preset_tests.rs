@@ -12,6 +12,7 @@ use super::preset::{
 };
 use super::store::{NewEvent, insert_event};
 use crate::state::AppState;
+use cctui_server_sessions::preset_runs::{self, StartedBy};
 use cctui_server_sessions::presets::test_support::{Owner, seed_owner};
 
 fn preset(machine: bool) -> Preset {
@@ -665,4 +666,184 @@ async fn inbox_preset_followup_goes_through_the_op() {
     assert!(matches!(rx.recv().await, Some(cctui_proto::ws::DaemonFrameDown::Command { .. })));
     let busy = cctui_server_sessions::followup_op::in_progress(&pool, &sid).await.unwrap();
     assert!(busy, "the pending op holds the source against a plain send");
+}
+
+async fn seed_run_session(pool: &PgPool, owner: &Owner, id: &str, parent: Option<&str>) {
+    sqlx::query(
+        "INSERT INTO sessions (id, parent_id, machine_id, machine_uuid, user_id, working_dir, \
+           status) VALUES ($1, $2, $3, $4, $5, '/w', 'archived')",
+    )
+    .bind(id)
+    .bind(parent)
+    .bind(owner.machine.to_string())
+    .bind(owner.machine)
+    .bind(owner.user)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn found(pool: &PgPool, owner: &Owner, query: &str, started_by: StartedBy) -> Vec<String> {
+    use cctui_server_sessions::routes::sessions::{SearchPage, window_matches};
+    let page = SearchPage {
+        limit: 50,
+        offset: 0,
+        cursor: None,
+        uid: Some(owner.user),
+        exclude_dispatched: false,
+        started_by,
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let page = window_matches(pool, &cctui_query::parse(query), None, &page, deadline).await;
+    let mut ids: Vec<String> = page.unwrap().rows.into_iter().map(|r| r.id).collect();
+    ids.sort();
+    ids
+}
+
+#[tokio::test]
+async fn a_presets_session_is_marked_with_its_trigger_and_can_be_filtered() {
+    let Some(pool) = pool("preset_run_marks").await else { return };
+    let owner = seed_owner(&pool, "preset-runs").await;
+    let preset = machine_preset(&pool, &owner).await;
+    let name: String = sqlx::query_scalar("SELECT name FROM presets WHERE id = $1")
+        .bind(preset)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let lane_id = lane(&pool, owner.user, preset, "default").await.unwrap();
+    let (_, manual) =
+        super::schedule::run_now(&pool, Some(owner.user), preset).await.unwrap().unwrap();
+    let cron = add_event(&pool, lane_id, owner.user).await;
+    let chained = NewEvent {
+        lane_id,
+        user_id: owner.user,
+        source: Source::Outcome,
+        source_id: Some("o-1"),
+        body: "done",
+        payload: None,
+        not_before: None,
+        expires_at: None,
+    };
+    let chained = insert_event(&pool, &chained).await.unwrap().id;
+    let hook = NewEvent {
+        lane_id,
+        user_id: owner.user,
+        source: Source::Webhook,
+        source_id: Some("w-1"),
+        body: "push",
+        payload: None,
+        not_before: None,
+        expires_at: None,
+    };
+    let hook = insert_event(&pool, &hook).await.unwrap().id;
+
+    let id = |kind: &str| format!("{kind}-{}", owner.user);
+    for (event, trigger) in
+        [(manual.id, "run_now"), (cron, "cron"), (chained, "chain"), (hook, "inbox")]
+    {
+        let batch = Uuid::new_v4();
+        strand(&pool, event, batch).await;
+        preset_runs::remember(&pool, batch, Some(preset), &name).await;
+        seed_run_session(&pool, &owner, &id(trigger), None).await;
+        preset_runs::claim(&pool, &id(trigger), Some(&batch.to_string())).await;
+        preset_runs::claim(&pool, &id(trigger), Some(&batch.to_string())).await;
+    }
+    seed_run_session(&pool, &owner, &id("child"), Some(&id("cron"))).await;
+    seed_run_session(&pool, &owner, &id("hand"), None).await;
+
+    let all: Vec<String> = ["run_now", "cron", "chain", "inbox", "child", "hand"].map(&id).into();
+    let marks = preset_runs::of_sessions(&pool, &all).await.unwrap();
+    for trigger in ["run_now", "cron", "chain", "inbox"] {
+        assert_eq!(
+            marks[&id(trigger)],
+            json!({ "preset_id": preset, "name": name, "trigger": trigger })
+        );
+    }
+    assert_eq!(marks[&id("child")]["trigger"], "cron", "a child belongs to its parent's run");
+    assert!(!marks.contains_key(&id("hand")));
+
+    let dir = "dir:/w";
+    assert_eq!(found(&pool, &owner, dir, StartedBy::All).await.len(), 6);
+    assert_eq!(found(&pool, &owner, dir, StartedBy::Mine).await, [id("hand")]);
+    assert_eq!(found(&pool, &owner, dir, StartedBy::Scheduled).await.len(), 5);
+    let by_name = format!("schedule:{name}");
+    assert_eq!(found(&pool, &owner, &by_name, StartedBy::All).await.len(), 5);
+    assert!(found(&pool, &owner, "schedule:nothing", StartedBy::All).await.is_empty());
+}
+
+#[test]
+fn the_migration_of_the_runs_blocks_sessions_only_at_its_end() {
+    let sql = include_str!("../../../../schema/0060_session_runs.sql");
+    let last_write = sql.find("INSERT INTO session_runs_backfill").unwrap();
+    for lock in ["REFERENCES sessions", "TRIGGER session_runs_inherit"] {
+        assert!(sql.find(lock).unwrap() > last_write, "{lock} blocks writes to sessions");
+    }
+    assert!(!sql.contains("stream_events"), "too large to read while a server starts");
+}
+
+#[tokio::test]
+async fn past_runs_are_found_by_their_marker_in_batches_that_go_on() {
+    let Some(pool) = pool("preset_runs_backfill").await else { return };
+    let owner = seed_owner(&pool, "preset-runs-backfill").await;
+    let ids = ["run", "child", "grandchild", "mine", "quoted"]
+        .map(|name| format!("{name}-{}", Uuid::new_v4()));
+    let prompts = [
+        "[cctui inbox: 2 events]\ngo",
+        "helper",
+        "helper",
+        "hello",
+        "why [cctui inbox: 2 events]?",
+    ];
+    for (i, (id, prompt)) in ids.iter().zip(prompts).enumerate() {
+        let parent = matches!(i, 1 | 2).then(|| ids[i - 1].clone());
+        sqlx::query(
+            "INSERT INTO sessions (id, machine_id, machine_uuid, user_id, parent_id, working_dir, \
+             status, registered_at) VALUES ($1, $2, $3, $4, $5, '/w', 'ended', \
+             timestamptz '1990-01-01' + make_interval(mins => $6))",
+        )
+        .bind(id)
+        .bind(owner.machine.to_string())
+        .bind(owner.machine)
+        .bind(owner.user)
+        .bind(parent)
+        .bind(i32::try_from(i).unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+        for text in [prompt, "[cctui inbox: 1 event]"].into_iter().take(1 + usize::from(i == 3)) {
+            sqlx::query(
+                "INSERT INTO stream_events (session_id, event_type, payload) \
+                 VALUES ($1, 'message', jsonb_build_object('role', 'user', 'text', $2::text))",
+            )
+            .bind(id)
+            .bind(text)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    }
+    sqlx::raw_sql(
+        "DELETE FROM session_runs_backfill; \
+         INSERT INTO session_runs_backfill VALUES ('1990-01-02', '')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut batches = 0;
+    while preset_runs::backfill_batch(&pool, 2).await.unwrap() {
+        batches += 1;
+    }
+    assert!(batches >= 3, "five sessions, two at a time: {batches}");
+    let mut found: Vec<String> =
+        sqlx::query_scalar("SELECT session_id FROM session_runs WHERE session_id = ANY($1)")
+            .bind(ids.to_vec())
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    found.sort();
+    let mut runs = ids[..3].to_vec();
+    runs.sort();
+    assert_eq!(found, runs, "the run, its child and the child of that");
+    assert!(!preset_runs::backfill_batch(&pool, 2).await.unwrap(), "it ended by itself");
+    sqlx::query("DELETE FROM users WHERE id = $1").bind(owner.user).execute(&pool).await.ok();
 }

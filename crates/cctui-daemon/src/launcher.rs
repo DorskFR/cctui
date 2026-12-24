@@ -97,8 +97,10 @@ fn write(path: &Path, part: &Part) -> Result<()> {
 #[must_use]
 pub fn full_disk_access_fix(bundle: &Path) -> String {
     format!(
-        "for access to protected folders, once: System Settings → Privacy & Security → Full Disk \
-         Access → + → {}",
+        "once, for access to protected folders:\n  \
+         1. System Settings → Privacy & Security → Full Disk Access → +\n  \
+         2. in the file window press Cmd+Shift+G and paste {}\n  \
+         3. Open, then `cctui-daemon service restart`",
         bundle.display()
     )
 }

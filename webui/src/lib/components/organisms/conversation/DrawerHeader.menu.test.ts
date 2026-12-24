@@ -82,7 +82,7 @@ describe('drawer header ⋯ menu', () => {
 	it('binds ⌘F / Ctrl+F to the find bar and gives it first refusal on Escape', () => {
 		expect(keys).toContain('isFindChord(e)');
 		expect(header).toContain('runHeaderKey(');
-		expect(header).toContain('onescapeaction: onescapeaction ?? onclose');
+		expect(header).toContain('onescapeaction: onclose');
 	});
 
 	it('holds pin and labels in the Organize group, a labels modal behind the entry', () => {

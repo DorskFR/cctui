@@ -44,6 +44,9 @@ export const TONE_MS = 1200;
 /** Speech that starts then is the user's once this many frames hold more than
  *  our sound. */
 const SOMEONE_FRAMES = 4;
+/** How long the microphone opened again waits for the old one to close: the
+ *  phone keeps its audio mode while any is open. */
+const MIC_CLOSE_MS = 1000;
 /** The room as it was in the last second nobody talked: louder than this share
  *  of its frames. */
 const ROOM_FRAMES = 31;
@@ -148,6 +151,8 @@ export interface LiveVoiceDeps {
 	player: SpeechPlayer;
 	wakeLock: () => Promise<() => void>;
 	prefs: () => VoiceSettings;
+	/** The voice of a session that has its own. */
+	voiceOf?: (sessionId: string) => string | undefined;
 	/** The page plays something else aloud (a voice note, a message read out),
 	 *  or dictates elsewhere: what the microphone hears is not for this. */
 	playingElsewhere?: () => boolean;
@@ -178,6 +183,13 @@ function conversationId(): string {
 	return crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
 
+interface SpokenLine {
+	session: string;
+	text: string;
+	/** Set when the session has a voice of its own. */
+	voice?: string;
+}
+
 export class LiveVoice {
 	status = $state<LiveStatus>('off');
 	level = $state(0);
@@ -186,7 +198,7 @@ export class LiveVoice {
 	mic = $state<MicWait | null>(null);
 	transcript = $state('');
 	/** The sentence that sounds right now, not the one that just arrived. */
-	sounding = $state.raw<{ session: string; text: string } | null>(null);
+	sounding = $state.raw<SpokenLine | null>(null);
 	error = $state<string | null>(null);
 	language = $state<SpokenLanguage>('auto');
 	/** An utterance is being recorded: `sendNow` has something to send. */
@@ -199,7 +211,12 @@ export class LiveVoice {
 	/** The user may name other sessions to speak with. */
 	private multi = $state(false);
 	/** Sentences on their way to the player, by line. */
-	private readonly lines = new Map<string, { session: string; text: string }>();
+	private readonly lines = new Map<string, SpokenLine>();
+	/** What the server was last told to speak with. */
+	private toldVoice = '';
+	private toldRoster = '';
+	/** The microphone is to be opened anew, once nothing is in the way. */
+	private staleMic = false;
 	private opened = false;
 	private retry: Retry | null = null;
 	private attemptAt = 0;
@@ -299,7 +316,7 @@ export class LiveVoice {
 			const line = this.lines.get(id);
 			this.lines.delete(id);
 			this.sounding = line ?? null;
-			if (line) deps.talk?.({ type: 'speaks', ...line });
+			if (line) deps.talk?.({ type: 'speaks', session: line.session, text: line.text });
 		});
 		deps.player.onIdleChange((idle) => {
 			if (idle) {
@@ -548,7 +565,8 @@ export class LiveVoice {
 			this.gate.speechEnd();
 			this.hearing = false;
 			this.level = 0;
-		} else void this.unmuteMic();
+		} else if (this.staleMic) this.restartMic();
+		else void this.unmuteMic();
 	}
 
 	private async unmuteMic() {
@@ -598,12 +616,13 @@ export class LiveVoice {
 	}
 
 	/** A detector still opening its microphone closes it once it is open. */
-	private renewMic() {
-		this.vad?.destroy();
+	private renewMic(closeMs = 0) {
+		const closed = this.vad?.destroy();
 		this.vad = null;
 		this.micAskedAt = null;
 		if (!this.muted) this.awaitMic();
-		void this.startMic();
+		const wait = closed && closeMs ? Promise.race([closed, new Promise<void>((r) => setTimeout(r, closeMs))]) : null;
+		void this.startMic(wait);
 	}
 
 	setLanguage(language: SpokenLanguage) {
@@ -617,11 +636,14 @@ export class LiveVoice {
 	setWhisper(whisper: boolean) {
 		if (whisper === this.whisper) return;
 		this.whisper = whisper;
-		const sock = this.socket;
-		if (!sock) return;
+		if (this.socket) this.restartMic();
+	}
+
+	private restartMic() {
+		this.staleMic = false;
 		this.sendNow();
 		this.chunker.cancel();
-		this.chunker.setWhole(whisper);
+		this.chunker.setWhole(this.whisper);
 		this.chunker.setPreRollMs(null);
 		this.clearEcho();
 		this.endTrail();
@@ -629,7 +651,7 @@ export class LiveVoice {
 		this.guard = null;
 		this.gate.speechEnd();
 		if (!this.opened) return;
-		this.renewMic();
+		this.renewMic(MIC_CLOSE_MS);
 	}
 
 	/** What was being heard is not the user's, or not for sending. */
@@ -665,8 +687,43 @@ export class LiveVoice {
 
 	private sendRoster() {
 		if (!this.multi) return;
-		const sessions = this.deps.prefs().sessions.map(({ id, name, voice }) => ({ id, name, voice }));
+		const sessions = this.roster();
+		this.toldRoster = JSON.stringify(sessions);
 		this.send({ type: 'roster', sessions });
+	}
+
+	private roster() {
+		const { voiceOf } = this.deps;
+		return this.deps.prefs().sessions.map(({ id, name, voice }) => ({ id, name, voice: voiceOf?.(id) ?? voice }));
+	}
+
+	/** Empty for the instance's voice. Of several sessions, each has its own in
+	 *  the roster. */
+	private get wantedVoice(): string {
+		return (this.multi ? undefined : this.deps.voiceOf?.(this.sessionId)) ?? this.deps.prefs().voice ?? '';
+	}
+
+	/** Another voice was picked: the next sentence has it. */
+	syncVoice() {
+		if (!this.socket || !this.opened) return;
+		if (this.multi && JSON.stringify(this.roster()) !== this.toldRoster) this.sendRoster();
+		const voice = this.wantedVoice;
+		if (voice === this.toldVoice) return;
+		this.toldVoice = voice;
+		this.send({ type: 'mode', voice });
+	}
+
+	/** The microphone is to be opened with other settings. Not while muted, nor
+	 *  over a reply: then after it. */
+	micChanged() {
+		if (!this.socket || !this.opened) return;
+		this.staleMic = true;
+		this.freshenMic();
+	}
+
+	private freshenMic() {
+		if (!this.staleMic || this.muted || this.status === 'speaking' || this.deps.player.playing) return;
+		this.restartMic();
 	}
 
 	/** Takes back the message that is about to go. */
@@ -696,18 +753,23 @@ export class LiveVoice {
 
 	private sendMode() {
 		const p = this.deps.prefs();
+		this.toldVoice = this.wantedVoice;
 		this.send({
 			type: 'mode',
 			barge_in: p.bargeIn,
 			spoken_style: p.spokenStyle,
-			voice: p.voice ?? null,
+			voice: this.toldVoice || null,
 			language: this.language
 		});
 	}
 
-	private async startMic() {
+	private async startMic(closed: Promise<void> | null = null) {
 		const run = ++this.micRun;
 		const current = () => this.micRun === run;
+		if (closed) {
+			await closed;
+			if (!current()) return;
+		}
 		try {
 			const vad = await this.deps.vad(
 				{
@@ -1010,7 +1072,11 @@ export class LiveVoice {
 				}
 				this.endAwait();
 				this.gate.reply();
-				this.lines.set(msg.line_id, { session: msg.session_id ?? this.sessionId, text: msg.text });
+				this.lines.set(msg.line_id, {
+					session: msg.session_id ?? this.sessionId,
+					text: msg.text,
+					...(msg.voice && { voice: msg.voice })
+				});
 				this.line = { id: msg.line_id, text: msg.text };
 				this.deps.player.begin(msg.line_id);
 				break;
@@ -1120,6 +1186,7 @@ export class LiveVoice {
 		else if (this.server !== 'listening') this.status = this.server;
 		else if (this.awaitingReply) this.status = 'thinking';
 		else this.status = 'listening';
+		this.freshenMic();
 	}
 
 	private endAwait() {
@@ -1186,6 +1253,7 @@ export class LiveVoice {
 		this.micAskedAt = null;
 		this.vad?.destroy();
 		this.vad = null;
+		this.staleMic = false;
 		this.suspect = false;
 		this.chunker.cancel();
 		this.clearEcho();

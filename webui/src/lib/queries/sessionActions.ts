@@ -117,6 +117,10 @@ export function useSessionActions() {
       await api.post<void>(`/sessions/${id}/unarchive`);
       inval();
     },
+    setAgentAnswers: async (id: string, enabled: boolean) => {
+      await api.put<void>(`/sessions/${id}/agent-answers`, { enabled });
+      inval();
+    },
     detach: async (id: string) => {
       await api.post<void>(`/sessions/${id}/detach`);
       inval();
@@ -129,6 +133,11 @@ export function useSessionActions() {
     },
     unpin: async (id: string) => {
       await api.post<void>(`/sessions/${id}/unpin`);
+      inval();
+    },
+    /** Archive once the current turn ends, or call that off. */
+    setAutoArchive: async (id: string, enabled: boolean) => {
+      await api.put<void>(`/sessions/${id}/auto-archive`, { enabled });
       inval();
     },
     setKeepalive: async (

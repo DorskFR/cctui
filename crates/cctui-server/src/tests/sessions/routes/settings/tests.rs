@@ -428,3 +428,55 @@ async fn put_settings_refuses_a_copy_read_before_another_write() {
 
     sqlx::query("DELETE FROM users WHERE id = $1").bind(user_id).execute(&pool).await.unwrap();
 }
+
+#[tokio::test]
+async fn only_a_person_changes_what_keeps_sessions_safe() {
+    let Some(url) = cctui_server_kernel::test_support::db_url("settings_person_only") else {
+        return;
+    };
+    let pool = sqlx::postgres::PgPoolOptions::new().max_connections(2).connect(&url).await.unwrap();
+    let user_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO users (id, name, key_hash) VALUES ($1, 'deny rules test', $2)")
+        .bind(user_id)
+        .bind(user_id.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let person = ctx(user_id);
+    let machine = AuthContext { machine_id: Some(Uuid::new_v4()), ..ctx(user_id) };
+    let put = |who: &AuthContext, data: serde_json::Value| {
+        put_settings(
+            State(AppState::for_test(pool.clone())),
+            Extension(who.clone()),
+            Json(SettingsPayload { version: 1, data, revision: None }),
+        )
+    };
+    let rules = json!([{ "rule": "Read(~/.aws/**)", "on": true }]);
+
+    let set = json!({ "denyRules": rules, "secretScrubOutbound": true });
+    let saved = put(&person, set).await.unwrap().0;
+    assert_eq!(saved.data["denyRules"], rules);
+    for (key, looser) in [
+        ("denyRules", json!([])),
+        ("denyRules", json!([{ "rule": "Read(~/.aws/**)", "on": false }])),
+        ("secretScrubEnabled", json!(false)),
+        ("secretScrubOutbound", json!(false)),
+        ("agentAnswers", json!({ "permission": true })),
+        ("coldHold", json!(true)),
+        ("coldHoldMinTokens", json!(1_000_000)),
+    ] {
+        let mut data = saved.data.clone();
+        data[key] = looser;
+        let Err(refused) = put(&machine, data).await else {
+            panic!("a machine's key must not loosen {key}");
+        };
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN, "{key}");
+    }
+    let old_client = json!({ "nav": "top", "secretScrubOutbound": true });
+    let other = put(&machine, old_client).await.unwrap().0;
+    assert_eq!(other.data["denyRules"], rules, "kept by a client that does not send it");
+    let cleared = put(&person, json!({ "denyRules": [] })).await.unwrap().0;
+    assert_eq!(cleared.data["denyRules"], json!([]));
+
+    sqlx::query("DELETE FROM users WHERE id = $1").bind(user_id).execute(&pool).await.unwrap();
+}

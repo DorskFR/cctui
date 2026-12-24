@@ -525,6 +525,8 @@ fn register_session(app: &mut App, session: cctui_proto::models::Session) {
         auto_followup_at: None,
         auto_followup_held: None,
         auto_followup_override: None,
+        voice_override: None,
+        answers_children: false,
     });
     app.update_aggregates();
 }

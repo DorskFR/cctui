@@ -9,6 +9,7 @@
 	import { Button, Icon, Menu, Modal, Text, type MenuItem } from '@dorsk/tsumikit';
 	import { nameOf } from '#lib/sessionName.ts';
 	import HeaderLabels from './HeaderLabels.svelte';
+	import SessionSettingsModal from './SessionSettingsModal.svelte';
 	import type { LabelHandlers } from './headerLabels';
 	import { m } from '#lib/paraglide/messages.js';
 	import { hasFeature } from '#lib/features.svelte.ts';
@@ -66,6 +67,7 @@
 	const plainTitle = $derived(nameOf(session) || session.working_dir);
 
 	let keepaliveOpen = $state(false);
+	let settingsOpen = $state(false);
 	let roomOpen = $state(false);
 	let labelsOpen = $state(false);
 	let inviteOpen = $state(false);
@@ -80,6 +82,16 @@
 		try {
 			await actions.detach(session.id);
 			toasts.ok(m.session_detached());
+		} catch (e) {
+			toasts.error(errMessage(e));
+		}
+	}
+
+	// Only once the settings let agents answer some kind of prompt at all.
+	const agentsAnswer = $derived(settings.agentAnswers.permission || settings.agentAnswers.trust);
+	async function toggleAnswers() {
+		try {
+			await actions.setAgentAnswers(session.id, !session.answers_children);
 		} catch (e) {
 			toasts.error(errMessage(e));
 		}
@@ -123,6 +135,17 @@
 				? [{ label: m.sessions_labels_menu(), icon: 'tag' as const, onselect: () => (labelsOpen = true) }]
 				: []),
 			{ label: m.drawer_rename(), icon: 'edit' as const, onselect: onrename },
+			...(hasFeature('child_sessions') && agentsAnswer && !archived
+				? [
+						{
+							label: m.session_answers_children(),
+							icon: 'check-circle' as const,
+							pressed: session.answers_children === true,
+							attrs: { title: m.session_answers_children_title() },
+							onselect: toggleAnswers
+						}
+					]
+				: []),
 			...(hasFeature('child_sessions') && canDetach(session)
 				? [
 						{
@@ -157,7 +180,16 @@
 							onselect: () => (keepaliveOpen = true)
 						}
 					]
-				: [])
+				: []),
+			...(archived
+				? []
+				: [
+						{
+							label: m.session_settings_label(),
+							icon: 'settings' as const,
+							onselect: () => (settingsOpen = true)
+						}
+					])
 		]),
 		...group(m.drawer_menu_group_share(), [
 			{
@@ -232,6 +264,17 @@
 		</span>
 	{/snippet}
 </Menu>
+
+{#if settingsOpen}
+	<SessionSettingsModal
+		{session}
+		onkeepalive={() => {
+			settingsOpen = false;
+			keepaliveOpen = true;
+		}}
+		onclose={() => (settingsOpen = false)}
+	/>
+{/if}
 
 {#if keepaliveOpen}
 	<KeepaliveModal {session} onclose={() => (keepaliveOpen = false)} />

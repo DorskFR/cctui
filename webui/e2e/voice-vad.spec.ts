@@ -35,7 +35,7 @@ test('live voice initialises the VAD without an error toast', async ({ page }) =
 
 	const ortModule = page.waitForResponse((r) => r.url().endsWith('/vad/ort-wasm-simd-threaded.mjs'));
 	await page.getByRole('button', { name: 'Voice modes' }).click();
-	await page.getByRole('menuitemcheckbox', { name: 'Voice' }).click();
+	await page.getByRole('radio', { name: 'Voice' }).click();
 	await nameForVoice(page, 'Work');
 
 	const mjs = await ortModule;

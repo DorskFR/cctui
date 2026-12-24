@@ -25,7 +25,7 @@ describe('drawer header subtitle', () => {
 	it('nests the subtitle in the title block, so the chevron centres on both lines', () => {
 		const block = hostMarkup.slice(hostMarkup.indexOf('<div class="tblock">'));
 		expect(block.indexOf('<div class="tline">')).toBeLessThan(block.indexOf('<HeaderSubtitle'));
-		expect(block.indexOf('<HeaderSubtitle')).toBeLessThan(block.indexOf('{#if onmaximize}'));
+		expect(block.indexOf('<HeaderSubtitle')).toBeLessThan(block.indexOf('<HeaderMeta'));
 		expect(hostMarkup.indexOf('icon="chevron-left"')).toBeLessThan(hostMarkup.indexOf('<div class="tblock">'));
 		expect(host).toMatch(/\.tblock \{[^}]*flex-direction: column;/);
 	});

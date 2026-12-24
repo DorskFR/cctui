@@ -359,11 +359,17 @@ pub async fn session_state(pool: &PgPool, session_id: &str) -> Option<&'static s
 
 /// Place `text` as a turn in a local session.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "deliver_local", session_id = %session_id))]
-pub async fn deliver_local(state: &impl ExtrasContext, session_id: &str, text: String) -> Delivery {
+pub async fn deliver_local(
+    state: &impl ExtrasContext,
+    session_id: &str,
+    text: String,
+    ask: bool,
+) -> Delivery {
     let Some(st) = session_state(state.pool(), session_id).await else {
         return Delivery::Archived;
     };
-    crate::routes::peer::deliver(state, session_id, st, text).await
+    let from = crate::routes::peer::Origin { sender: None, source: "link", ask };
+    crate::routes::peer::deliver(state, session_id, st, text, from).await
 }
 
 /// A marker turn in the bound session so its owner sees what the link did.
@@ -443,11 +449,12 @@ async fn announce_active(state: &impl ExtrasContext, link: &Link) -> bool {
     let peer = link.peer_name();
     match (link.kind, link.session_id.as_deref(), link.room_id) {
         (LinkKind::Session, Some(sid), _) => {
-            deliver_local(state, sid, session_preamble(link.id, peer)).await != Delivery::Offline
+            deliver_local(state, sid, session_preamble(link.id, peer), false).await
+                != Delivery::Offline
         }
         (LinkKind::Room, Some(sid), _) => {
             let room = link.peer_room_name.as_deref().unwrap_or("room");
-            deliver_local(state, sid, room_joiner_preamble(link.id, peer, room)).await
+            deliver_local(state, sid, room_joiner_preamble(link.id, peer, room), false).await
                 != Delivery::Offline
         }
         (LinkKind::Room, None, Some(room_id)) => {
@@ -456,7 +463,13 @@ async fn announce_active(state: &impl ExtrasContext, link: &Link) -> bool {
                 return false;
             };
             for m in members.iter().filter(|m| m.state == "live") {
-                deliver_local(state, &m.session_id, room_host_preamble(link.id, peer, &room)).await;
+                deliver_local(
+                    state,
+                    &m.session_id,
+                    room_host_preamble(link.id, peer, &room),
+                    false,
+                )
+                .await;
             }
             true
         }

@@ -87,6 +87,8 @@ impl Launcher {
             Err(e) => {
                 let detail = if crate::adapters::gateway_env::is_timeout(&e) {
                     format!("launch refused: the server did not answer in time. ({e})")
+                } else if e.is::<super::DenyRulesUnread>() {
+                    format!("launch refused: {e}")
                 } else {
                     format!(
                         "account-bound session refused: the server returned no gateway \

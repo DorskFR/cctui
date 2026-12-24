@@ -16,7 +16,6 @@ import {
 	LIST_HIDDEN,
 	LIST_LABELS,
 	LIST_SECTION,
-	LIST_TILE_SECTION,
 	type SpawnSlotPayload
 } from '#lib/drafts.ts';
 import { mergeDefaults, type SessionListSettings } from '#lib/settings.svelte.ts';
@@ -171,7 +170,6 @@ beforeEach(() => {
 });
 afterEach(() => {
 	sessionsView.mode = 'list';
-	sessionsView.wide = true;
 	for (const stop of cleanup) stop();
 	cleanup = [];
 	vi.useRealTimers();
@@ -201,32 +199,6 @@ describe('SessionsPage — persisted preferences', () => {
 		expect([...sp.sections]).toEqual(['starred', 'live', 'dispatched']);
 		expect(sp.cardView).toBe(false);
 		expect(sp.viewMode).toBe('list');
-	});
-
-	it('gives tiles their own section set, with dispatched off', () => {
-		const { sp, store } = make();
-		sessionsView.mode = 'tiles';
-		expect(sp.viewMode).toBe('tiles');
-		expect(sp.tiles).toBe(true);
-		// Dispatched is on for the list and off for tiles, which show every match at once.
-		expect([...sp.sections]).toEqual(['starred', 'live']);
-		expect([...sp.listSections]).toEqual(['starred', 'live', 'dispatched']);
-		sp.sections = new Set(['live', 'dispatched']);
-		flushSync();
-		expect(store.get(LIST_TILE_SECTION)).toBe('live,dispatched');
-		expect(store.get(LIST_SECTION)).toBe('starred,live,dispatched');
-	});
-
-	it('falls back to the default view below the tiles breakpoint', () => {
-		const { sp } = make();
-		sessionsView.mode = 'tiles';
-		sessionsView.wide = false;
-		expect(sp.tiles).toBe(false);
-		expect(sp.view).toBe('list');
-		// The choice is kept, not overwritten: a wider window gets tiles back.
-		expect(sp.viewMode).toBe('tiles');
-		sessionsView.wide = true;
-		expect(sp.tiles).toBe(true);
 	});
 
 	it('writes every preference back as it changes', () => {
@@ -399,30 +371,6 @@ describe('SessionsPage — sort', () => {
 		sp.selectSort(x, 'name');
 		expect(rows(x)).toEqual(['xa', 'xb']);
 		expect(rows(y)).toEqual(yBefore);
-	});
-
-	it('tiles_sort_can_be_changed_and_survives_reload', () => {
-		const tileIds = (sp: SessionsPage) => sp.tileSessions.map((s) => s.id);
-		const first = make();
-		sessionsView.mode = 'tiles';
-		first.setItems(twoBuckets());
-		flushSync();
-		expect(tileIds(first.sp)).toEqual(['wb', 'wa', 'bb', 'ba']);
-		first.sp.selectTileSort('name');
-		flushSync();
-		expect(first.sp.tileSort).toEqual({ sort: 'name', sortDir: 'asc' });
-		expect(tileIds(first.sp).slice(0, 2).sort()).toEqual(['ba', 'wa']);
-		expect(first.sessionList).toMatchObject({ sort: 'activity', sortDir: 'desc' });
-		expect(first.sp.sortOf('working')).toEqual({ sort: 'activity', sortDir: 'desc' });
-		const persisted = JSON.parse(JSON.stringify({ sessionList: first.sessionList }));
-
-		const { sp, setItems, sessionList } = make();
-		Object.assign(sessionList, mergeDefaults(persisted).sessionList);
-		setItems(twoBuckets());
-		flushSync();
-		expect(sp.tileSort).toEqual({ sort: 'name', sortDir: 'asc' });
-		expect(tileIds(sp).slice(0, 2).sort()).toEqual(['ba', 'wa']);
-		expect(tileIds(sp).slice(2).sort()).toEqual(['bb', 'wb']);
 	});
 
 	it('changing_default_sort_resorts_only_sections_without_their_own', () => {

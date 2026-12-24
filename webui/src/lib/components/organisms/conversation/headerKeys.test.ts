@@ -8,7 +8,6 @@ const chord = (k: string) =>
 	key({ key: k, altKey: false, shiftKey: false, metaKey: isMac(), ctrlKey: !isMac() });
 
 const state = (over: Partial<HeaderKeyState> = {}): HeaderKeyState => ({
-	active: true,
 	renaming: false,
 	archived: false,
 	canSearch: true,
@@ -17,23 +16,10 @@ const state = (over: Partial<HeaderKeyState> = {}): HeaderKeyState => ({
 });
 
 describe('headerKeyAction', () => {
-	it('answers the chords on the active header', () => {
+	it('answers the chords', () => {
 		expect(headerKeyAction(escapeKey(), state())).toBe('escape');
 		expect(headerKeyAction(chord('e'), state())).toBe('archive');
 		expect(headerKeyAction(chord('f'), state())).toBe('search');
-	});
-
-	it('is silent on an inactive header', () => {
-		const inactive = state({ active: false });
-		expect(headerKeyAction(escapeKey(), inactive)).toBeNull();
-		expect(headerKeyAction(chord('e'), inactive)).toBeNull();
-		expect(headerKeyAction(chord('f'), inactive)).toBeNull();
-	});
-
-	it('dispatches once across four mounted tiles', () => {
-		const tileStates = ['a', 'b', 'c', 'd'].map((id) => ({ id, s: state({ active: id === 'c' }) }));
-		const fired = tileStates.filter((t) => headerKeyAction(escapeKey(), t.s) === 'escape');
-		expect(fired.map((t) => t.id)).toEqual(['c']);
 	});
 
 	it('takes no chord while renaming, nor archive on an archived session', () => {

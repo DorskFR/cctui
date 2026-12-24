@@ -35,6 +35,22 @@ pub trait ChildExecutionContext:
     ) -> impl std::future::Future<Output = Result<bool, sqlx::Error>> + Send {
         async { Ok(false) }
     }
+    /// The room `named` means among those `parent` is in, by id or name.
+    fn room_of(
+        &self,
+        _parent: &Parent,
+        _named: &str,
+    ) -> impl std::future::Future<Output = Result<Uuid, AppError>> + Send {
+        async { Err(deny(StatusCode::BAD_REQUEST, "this server has no rooms")) }
+    }
+    /// The session under `key` joins `room` once it registers.
+    fn remember_room(
+        &self,
+        _key: &str,
+        _room: Uuid,
+    ) -> impl std::future::Future<Output = Result<(), sqlx::Error>> + Send {
+        async { Ok(()) }
+    }
     fn deliver_child(
         &self,
         parent: &Parent,
@@ -505,6 +521,7 @@ pub async fn spawn_child(
         ));
     }
     let parent = load_parent(state, session_id, caller).await?;
+    let room = room_to_start_in(state, &parent, req).await?;
     if req.detached {
         refuse_detached_here(state.child_state().pool(), parent.machine_uuid).await?;
     }
@@ -566,7 +583,7 @@ pub async fn spawn_child(
         .remember_child_context(&parent, &child_key, &authorized.adapter, child_cwd.as_deref(), req)
         .await;
     record_child_cwd(state.child_state().pool(), &child_key, child_cwd.as_deref()).await;
-    let detached = match detach_at_start(state, req, &child_key).await {
+    let detached = match settle_start(state, req, room, &child_key).await {
         Ok(detached) => detached,
         Err(e) => {
             release_child(state.child_state().pool(), &child_key).await;
@@ -600,11 +617,28 @@ pub async fn spawn_child(
     Ok(SpawnChildResponse { session_id: child_key, budget_usd: authorized.budget_usd, detached })
 }
 
-async fn detach_at_start(
+async fn room_to_start_in(
+    state: &impl ChildExecutionContext,
+    parent: &Parent,
+    req: &SpawnChildRequest,
+) -> Result<Option<Uuid>, AppError> {
+    match req.room.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+        Some(named) => state.room_of(parent, named).await.map(Some),
+        None => Ok(None),
+    }
+}
+
+/// What the child is once it registers: in a room, detached. Whether it is
+/// detached.
+async fn settle_start(
     state: &impl ChildExecutionContext,
     req: &SpawnChildRequest,
+    room: Option<Uuid>,
     child_key: &str,
 ) -> Result<bool, sqlx::Error> {
+    if let Some(room) = room {
+        state.remember_room(child_key, room).await?;
+    }
     if req.detached { state.remember_detached(child_key).await } else { Ok(false) }
 }
 

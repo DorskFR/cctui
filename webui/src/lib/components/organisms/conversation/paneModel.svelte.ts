@@ -244,7 +244,8 @@ export class PaneModel extends PaneInputsHolder {
 		this.#effects();
 		this.voice = new PaneVoice(
 			() => this.id,
-			() => sessionLabel(this.session)
+			() => sessionLabel(this.session),
+			() => this.session.voice_override
 		);
 		this.thread = new ThreadLanding({
 			line: this.line,
@@ -256,7 +257,6 @@ export class PaneModel extends PaneInputsHolder {
 			headComplete: () => this.headComplete,
 			historyLoaded: () => this.history.data !== undefined,
 			viewKey: () => this.viewKey,
-			keepUrl: () => this.props.chrome === 'tile',
 			jumpToBottom: () => this.scroll.jumpToBottom(),
 			restoreDraft: (text) => this.composer?.restoreDraft(text)
 		});

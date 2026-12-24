@@ -37,7 +37,7 @@ describe('drawer header control chrome', () => {
 	});
 
 	it('keeps Archive inline right after Stop on a live session; never remove it from the bar', () => {
-		const block = markup.slice(markup.indexOf('{#if !archived && !compact}'), markup.indexOf('{/if}', markup.indexOf('{#if !archived && !compact}')));
+		const block = markup.slice(markup.indexOf('{#if !archived}'), markup.indexOf('{/if}', markup.indexOf('{#if !archived}')));
 		expect(block).toContain(
 			'<IconButton {box} variant="ghost" tone="warn" icon="archive" label={m.drawer_archive()} onclick={onarchive} />'
 		);
@@ -64,7 +64,7 @@ describe('drawer header control chrome', () => {
 	it('always offers Stop as one red icon that spins until acknowledged', () => {
 		expect(header).not.toContain('canStop');
 		expect(header).not.toMatch(/\bworking\b/);
-		const block = markup.slice(markup.indexOf('{#if !archived && !compact}'), markup.indexOf('{/if}', markup.indexOf('{#if !archived && !compact}')));
+		const block = markup.slice(markup.indexOf('{#if !archived}'), markup.indexOf('{/if}', markup.indexOf('{#if !archived}')));
 		const stop = block.slice(block.indexOf('icon="stop"') - 80);
 		expect(stop).toContain('tone="danger"');
 		expect(stop).toContain('spin={stopping}');

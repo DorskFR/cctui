@@ -1459,10 +1459,22 @@ tui = "waived"
 reason = "the auto follow-up override is set from the webui session menu"
 
 [[route]]
+id = "put_sessions_by_id_voice"
+# PUT /sessions/{id}/voice — Set or clear the voice and speed a session speaks with.
+tui = "waived"
+reason = "the TUI plays no speech"
+
+[[route]]
 id = "post_sessions_by_id_fork"
 # POST /sessions/{id}/fork — Fork a session into a new one.
 tui = "handled"
 module = "app/effects.rs"
+
+[[route]]
+id = "put_sessions_by_id_agent_answers"
+# PUT /sessions/{id}/agent-answers — Let a session answer its children's permission prompts, or stop that.
+tui = "waived"
+reason = "the grant is given from the webui session menu"
 
 [[route]]
 id = "post_sessions_by_id_detach"
@@ -1517,6 +1529,18 @@ id = "get_sessions_by_id_hook_policy"
 # GET /sessions/{id}/hook-policy — Read the hook rules the session was launched with.
 tui = "waived"
 reason = "the launched hook rules are a read-only chip in the webui session details popover"
+
+[[route]]
+id = "get_sessions_by_id_settings"
+# GET /sessions/{id}/settings — Read or change the settings one session has differently.
+tui = "waived"
+reason = "a session's own settings are one page in the webui's conversation menu"
+
+[[route]]
+id = "put_sessions_by_id_settings"
+# PUT /sessions/{id}/settings — Read or change the settings one session has differently.
+tui = "waived"
+reason = "a session's own settings are one page in the webui's conversation menu"
 
 [[route]]
 id = "get_sessions_by_id_tool_guard"

@@ -477,7 +477,7 @@ pub fn check_sender(room: &Room, sender: Option<&str>) -> Result<(), PostRefusal
 pub struct Receipt {
     pub session_id: String,
     pub label: String,
-    /// `delivered` | `archived` | `ended` | `offline`.
+    /// `delivered` | `archived` | `ended` | `offline` | `held_cold`.
     pub outcome: &'static str,
 }
 
@@ -539,14 +539,28 @@ async fn deliver_all(
     skip_link: Option<Uuid>,
 ) -> Vec<Receipt> {
     use crate::cctuiverse::{Payload, SendOutcome};
+    let from = crate::routes::peer::Origin {
+        sender: skip_session,
+        source: if matches!(wire_sender, WireSender::Human) {
+            crate::routes::peer::PERSON
+        } else {
+            "room"
+        },
+        ask: true,
+    };
     let mut receipts = Vec::with_capacity(room.members.len());
     for member in room.members.iter().filter(|m| !m.remote) {
         if Some(member.session_id.as_str()) == skip_session {
             continue;
         }
-        let outcome =
-            crate::routes::peer::deliver(state, &member.session_id, member.state, text.clone())
-                .await;
+        let outcome = crate::routes::peer::deliver(
+            state,
+            &member.session_id,
+            member.state,
+            text.clone(),
+            from,
+        )
+        .await;
         receipts.push(Receipt {
             session_id: member.session_id.clone(),
             label: member.label(),
@@ -759,7 +773,9 @@ pub async fn set_room(
     let others: Vec<Member> =
         room.members.iter().filter(|m| m.session_id != session_id).cloned().collect();
     let text = join_preamble(&room.name, room.id, &others);
-    let outcome = crate::routes::peer::deliver(state, session_id, joined.state, text).await;
+    let greeting = crate::routes::peer::Origin { sender: None, source: "room", ask: false };
+    let outcome =
+        crate::routes::peer::deliver(state, session_id, joined.state, text, greeting).await;
     if outcome != crate::routes::peer::Delivery::Delivered {
         tracing::info!(
             room = %room.id, session = %session_id, outcome = outcome.as_str(),

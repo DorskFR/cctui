@@ -92,8 +92,8 @@ describe('ComposerFocus', () => {
 });
 
 describe('chrome folded while typing', () => {
-	it('hides the header, never in a tile, and the toolbar', () => {
-		expect(header).toContain('class:typing={!compact && composer.collapse}');
+	it('hides the header and the toolbar', () => {
+		expect(header).toContain('class:typing={composer.collapse}');
 		expect(header).toMatch(/\.dhead\.typing \{\s*display: none;/);
 		expect(toolbar).toContain('class:typing={composer.collapse}');
 		expect(toolbar).toMatch(/\.tbhost\.typing \{\s*display: none;/);

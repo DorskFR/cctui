@@ -1,10 +1,11 @@
 <script lang="ts">
-	import { SegmentedControl, Switch } from '@dorsk/tsumikit';
+	import { Input, SegmentedControl, Switch } from '@dorsk/tsumikit';
 	import type { SegmentOption } from '@dorsk/tsumikit';
 	import SettingGroup from '#lib/components/molecules/SettingGroup.svelte';
 	import SettingRow from '#lib/components/molecules/SettingRow.svelte';
 	import SettingSection from '#lib/components/molecules/SettingSection.svelte';
 	import AutoFollowupGroup from './AutoFollowupGroup.svelte';
+	import EditorRow from './EditorRow.svelte';
 	import { settings } from '#lib/settings.svelte.ts';
 	import { clampFollowupWhenCold } from '#lib/followup.ts';
 	import { hasFeature } from '#lib/features.svelte.ts';
@@ -43,6 +44,53 @@
 				/>
 			</SettingRow>
 		{/if}
+		<EditorRow
+			label={m.settings_agents_label()}
+			help={settings.coldHold
+				? m.settings_agents_summary({ tokens: settings.coldHoldMinTokens })
+				: m.settings_agents_summary_off()}
+			server
+			size="md"
+		>
+			<SettingGroup>
+				<SettingRow label={m.settings_cold_hold_switch_label()} help={m.settings_cold_hold_switch_help()} server>
+					<Switch
+						bind:checked={() => settings.coldHold, (on) => settings.setColdHold(on)}
+						label={m.settings_cold_hold_switch_label()}
+					/>
+				</SettingRow>
+				{#if settings.coldHold}
+					<SettingRow label={m.settings_cold_hold_label()} help={m.settings_cold_hold_help()} server>
+						<Input
+							type="number"
+							min="0"
+							step="1000"
+							value={settings.coldHoldMinTokens}
+							onchange={(e: Event) => {
+								const el = e.currentTarget as HTMLInputElement;
+								settings.setColdHoldMinTokens(el.value === '' ? Number.NaN : Number(el.value));
+								el.value = String(settings.coldHoldMinTokens);
+							}}
+							aria-label={m.settings_cold_hold_label()}
+						/>
+					</SettingRow>
+				{/if}
+				{#if hasFeature('child_sessions')}
+					<SettingRow label={m.settings_agent_answers_permission_label()} help={m.settings_agent_answers_help()} server>
+						<Switch
+							bind:checked={() => settings.agentAnswers.permission, (permission) => settings.setAgentAnswers({ permission })}
+							label={m.settings_agent_answers_permission_label()}
+						/>
+					</SettingRow>
+					<SettingRow label={m.settings_agent_answers_trust_label()} help={m.settings_agent_answers_trust_help()} server>
+						<Switch
+							bind:checked={() => settings.agentAnswers.trust, (trust) => settings.setAgentAnswers({ trust })}
+							label={m.settings_agent_answers_trust_label()}
+						/>
+					</SettingRow>
+				{/if}
+			</SettingGroup>
+		</EditorRow>
 		{#if hasFeature('automation')}
 			<SettingRow
 				label={m.settings_auto_resume_label()}

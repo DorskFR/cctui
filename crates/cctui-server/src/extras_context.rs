@@ -16,8 +16,8 @@ use cctui_server_kernel::blobs_types::StoredBlob;
 use cctui_server_kernel::error::AppError;
 use cctui_server_kernel::events::Actor;
 use cctui_server_kernel::sessions_types::{
-    ArchiveOutcome, ConversationQuery, Followed, Header, Reader, RenderableRow, Rendered,
-    RenderedThread,
+    ArchiveOutcome, ConversationQuery, Followed, Header, HeldMessage, Incoming, Reader,
+    RenderableRow, Rendered, RenderedThread,
 };
 use serde_json::Value;
 use sqlx::{PgConnection, PgPool};
@@ -103,6 +103,9 @@ impl SessionsHooks for AppState {
     }
     async fn refuse_while_pending(&self, pool: &PgPool, session_id: &str) -> Result<(), AppError> {
         cctui_server_sessions::followup_op::refuse_while_pending(pool, session_id).await
+    }
+    async fn hold_cold(&self, message: &Incoming<'_>) -> Option<HeldMessage> {
+        cctui_server_sessions::cold_hold::hold_or_deliver(self, message).await
     }
     async fn conversation(
         &self,

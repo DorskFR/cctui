@@ -297,7 +297,7 @@ async fn sequential_gateway_env(
         mint_session_env_for_account, resolve_session_accounts, resolve_session_settings,
     };
     assert!(gateway_env_allowed(&state.pool, user_id, machine_id, session_id).await.unwrap());
-    let user_settings = user_settings_of(state, user_id).await;
+    let user_settings = user_settings_of(state, user_id).await.unwrap();
     let whip_phrases = user_settings
         .as_ref()
         .and_then(cctui_server_sessions::routes::settings::whip_stop_phrases_of);
@@ -343,6 +343,7 @@ async fn sequential_gateway_env(
         hook_policy: Some(
             cctui_server_accounts::hook_policy::for_session(&state.pool, session_id).await.unwrap(),
         ),
+        deny_rules: Some(Vec::new()),
     }
 }
 

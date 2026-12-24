@@ -4,7 +4,9 @@
 	import type { SessionProfile } from '@bindings/SessionProfile';
 	import type { AccountPoolView } from '@bindings/AccountPoolView';
 	import type { AccountUsageEntry, OAuthAccount } from '#lib/queries/index.ts';
-	import { Button, Field, Input, Text } from '@dorsk/tsumikit';
+	import type { AutoModeRules } from '@bindings/AutoModeRules';
+	import { Button, Disclosure, Field, Input, Text } from '@dorsk/tsumikit';
+	import AutoModePage from '../accounts/provider-drawer/AutoModePage.svelte';
 	import KitFields from './KitFields.svelte';
 	import ContextPicker from '#lib/components/molecules/ContextPicker.svelte';
 	import AutoFollowupOverrideFields from '#lib/components/molecules/AutoFollowupOverrideFields.svelte';
@@ -61,6 +63,9 @@
 		(contextQ.data ?? []).filter((i) => i.kind === 'memory' || i.kind === 'prompt')
 	);
 
+	// svelte-ignore state_referenced_locally
+	const ruled = Object.keys(draft.auto_mode ?? {}).length > 0;
+
 	const trimmed = $derived(name.trim());
 	const nameOk = $derived(!!trimmed && !profileNameTaken(trimmed, profiles, editing?.id ?? null));
 	const changes = $derived(
@@ -100,6 +105,16 @@
 				label={m.spawn_profile_context_label()}
 			/>
 		</Field>
+	{/if}
+
+	{#if draft.harness === 'claude-code'}
+		<Disclosure size="compact" lazy open={ruled} data-testid="profile-auto-mode">
+			{#snippet header()}{m.auto_mode_profile()}{/snippet}
+			<AutoModePage
+				intro={m.auto_mode_profile_intro()}
+				bind:settings={() => ({ autoMode: draft.auto_mode ?? {} }), (s) => (draft.auto_mode = (s.autoMode ?? {}) as AutoModeRules)}
+			/>
+		</Disclosure>
 	{/if}
 
 	{#if hasFeature('automation')}

@@ -41,6 +41,7 @@ pub mod routes;
 pub mod self_update;
 pub mod service_tokens;
 pub mod session_bindings;
+pub mod session_settings;
 pub mod settings;
 pub mod settings_catalog;
 pub mod shares;
@@ -213,6 +214,9 @@ pub struct SpawnChildRequest {
     /// Added to the parent's rules, never instead of them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hook_rules: Vec<crate::hook_policy::HookRule>,
+    /// A room of the calling session, by id or name, the child joins as it starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room: Option<String>,
     /// The user's own session: not nested, not followed, its answer not delivered.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub detached: bool,
@@ -301,6 +305,24 @@ pub struct ArchiveChildRequest {
     pub session_id: String,
 }
 
+/// Body for `POST /api/v1/daemon/sessions/{id}/answer-child`: the caller answers
+/// an open permission prompt of its direct child `session_id`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AnswerChildRequest {
+    pub session_id: String,
+    pub request_id: String,
+    pub allow: bool,
+}
+
+/// Body for `PUT /sessions/{id}/agent-answers`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct AgentAnswersRequest {
+    /// The session may answer its children's permission prompts, within the
+    /// kinds the user's settings allow.
+    pub enabled: bool,
+}
+
 /// Body for `POST /api/v1/daemon/sessions/{id}/detach-child`: `session_id` is a
 /// direct child of the caller.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -359,6 +381,10 @@ pub struct GatewayEnvResponse {
     /// `None` from a server that predates it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hook_policy: Option<crate::hook_policy::SessionHookPolicy>,
+    /// The machine user's own deny rules, which `settings` holds too: the daemon
+    /// keeps them for a launch while the server is away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deny_rules: Option<Vec<String>>,
 }
 
 /// One resolved context item as the daemon needs it: enough to stage the body
@@ -672,6 +698,12 @@ pub struct SessionListItem {
     /// Set when a threshold applies but nothing would start now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_followup_held: Option<auto_followup::FollowupHold>,
+    /// The voice and speed this session speaks with, over its owner's settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_override: Option<crate::voice::VoiceOverride>,
+    /// A person allowed this session to answer its children's permission prompts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub answers_children: bool,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]

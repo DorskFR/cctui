@@ -90,6 +90,7 @@ async fn reply(state: &AppState, ctx: AuthContext, sid: &str) -> Result<(), Stat
     cctui_server_sessions::routes::sessions::send_message(
         State(state.clone()),
         Extension(ctx),
+        None,
         Path(sid.to_owned()),
         Json(serde_json::from_value(serde_json::json!({ "content": "hi" })).unwrap()),
     )
@@ -175,6 +176,7 @@ async fn send_at(state: &AppState, sid: &str, at: &str) -> cctui_server_kernel::
     let sent = cctui_server_sessions::routes::sessions::send_message(
         State(state.clone()),
         Extension(caller(Uuid::new_v4(), SPAWN)),
+        None,
         Path(sid.to_owned()),
         Json(serde_json::from_value(body).unwrap()),
     )

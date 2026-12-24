@@ -40,7 +40,6 @@
 	import { installImageLightbox } from '#lib/imagelightbox.ts';
 	import { Container, Toaster } from '@dorsk/tsumikit';
 	import { dockLayout } from '#lib/spawnDock.svelte.ts';
-	import { sessionsView } from '#lib/sessionsView.svelte.ts';
 	import { shell } from '#lib/shell.svelte.ts';
 	import SlowLoadLine from '#lib/components/molecules/SlowLoadLine.svelte';
 	import { mountJourneys } from '#lib/journey.ts';
@@ -58,14 +57,11 @@
 		if (shell.fresh && !liveSession.active && !willUnload && to?.url) location.href = to.url.href;
 	});
 
-	// A plugin's full page, the Context page and the Sessions tiles mode manage their own
-	// full-height layout, so they render outside the width-capped Container and
+	// A plugin's full page and the Context page manage their own full-height layout, so they render outside the width-capped Container and
 	// without content padding.
 	const isApp = $derived(page.url.pathname.startsWith('/apps/'));
 	const isContext = $derived(/^\/context\/?$/.test(page.url.pathname));
 	const isFullPage = $derived(isApp || isContext);
-	const isTiles = $derived(page.url.pathname.startsWith('/sessions') && sessionsView.tiles);
-	const bleed = $derived(isFullPage || isTiles);
 
 	// Every route renders in the --content-wide column; only the session list's
 	// width is user-settable (Settings › Session list), and the cap only bites
@@ -81,16 +77,6 @@
 	// for fixed panels wherever they sit in the tree.
 	$effect(() => {
 		document.documentElement.dataset.nav = topNav ? 'top' : 'bottom';
-	});
-
-	// Tiles fill the viewport exactly, so the document must not be a scroll
-	// container at all: `main`'s own `overflow` cannot stop a body-level portal
-	// or a sibling from growing it. Published here, where the view mode's owner
-	// is already read, rather than raised from inside the Sessions subtree.
-	$effect(() => {
-		const root = document.documentElement;
-		if (isTiles) root.dataset.tiles = 'on';
-		else delete root.dataset.tiles;
 	});
 
 	// Docked panels (Settings › New session / Stats panel): the Sessions screen
@@ -250,19 +236,18 @@
 		{:else if workspaceAvailable === false}
 			<HeadlessServerNotice />
 		{:else if workspaceAvailable === true && auth.isAuthed}
-			<div class="app" class:tiles={isTiles}>
+			<div class="app">
 				<Header />
 				<main
 					class="content"
 					class:app={isFullPage}
-					class:tiles={isTiles}
 					class:fit={isContext}
 					class:dock-left={!!docks?.left}
 					class:dock-right={!!docks?.right}
 					style:--dock-left-w={docks?.left ?? undefined}
 					style:--dock-right-w={docks?.right ?? undefined}
 				>
-					{#if bleed}
+					{#if isFullPage}
 						{@render children?.()}
 					{:else}
 						<Container size={contentSize}>
@@ -307,14 +292,6 @@
 		display: flex;
 		flex-direction: column;
 	}
-	/* `min-height` would let anything rendered beside the tiles push the shell
-	   past the window; `clip` rather than `hidden` keeps it off the scroll-
-	   container path so nothing below turns sticky-positioned. */
-	.app.tiles {
-		height: 100dvh;
-		min-height: 0;
-		overflow: clip;
-	}
 	.content {
 		flex: 1;
 		/* clear the fixed header and bottom nav (+ safe areas) */
@@ -330,8 +307,7 @@
 	}
 	/* A full-page plugin fills the viewport between header and nav and scrolls
 	   internally, so drop the content padding and pin a definite height. */
-	.content.app,
-	.content.tiles {
+	.content.app {
 		display: flex;
 		flex-direction: column;
 		height: 100dvh;
@@ -339,9 +315,8 @@
 		padding-bottom: var(--bottom-chrome);
 	}
 	/* `flex: 1` would make the flex basis 0 and let the automatic minimum size
-	   floor this at the tiles' min-content height — the window height is the
-	   whole point here, so opt out of flexing and let the panes scroll inside. */
-	.content.tiles,
+	   floor this at the page's min-content height — the window height is the
+	   whole point here, so opt out of flexing and let the page scroll inside. */
 	.content.fit {
 		flex: none;
 		min-height: 0;

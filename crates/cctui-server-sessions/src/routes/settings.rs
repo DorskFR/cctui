@@ -416,6 +416,14 @@ pub async fn put_settings<S: SessionsContext>(
         return Err(stale_copy());
     }
     let prev = stored.map(|(data, _)| data);
+    if touches_safety(&mut data, prev.as_ref())?
+        && !cctui_server_kernel::auth::is_human_credential(state.pool(), &ctx).await?
+    {
+        return Err(AppError::new(
+            StatusCode::FORBIDDEN,
+            "only a person can change the settings that keep sessions safe",
+        ));
+    }
     let prev_mode = prev.as_ref().map_or(DEFAULT_HARNESS_MODE, |d| harness_mode_of(d));
     let prev_scrub = prev
         .as_ref()
@@ -467,6 +475,23 @@ pub async fn put_settings<S: SessionsContext>(
 
     state.plugin_host_token_strip(&mut data);
     Ok(Json(SettingsPayload { version, data, revision: Some(revision) }))
+}
+
+/// What the user's sessions are held to. A session can reach its machine's key,
+/// so that key must not loosen any of it.
+const SAFETY_KEYS: [&str; 7] = [
+    "secretScrubEnabled",
+    "secretScrubPatterns",
+    "secretScrubOutbound",
+    "secretScrubLocalTranscripts",
+    crate::child_answers::SETTING_KEY,
+    crate::cold_gate::HOLD_KEY,
+    crate::cold_gate::MIN_TOKENS_KEY,
+];
+
+fn touches_safety(data: &mut Value, stored: Option<&Value>) -> Result<bool, AppError> {
+    let deny_rules = crate::deny_rules::settle(data, stored)?;
+    Ok(deny_rules || SAFETY_KEYS.iter().any(|k| data.get(k) != stored.and_then(|s| s.get(k))))
 }
 
 fn stale_copy() -> AppError {

@@ -131,7 +131,8 @@ const sameDocument = (page: Page) =>
 	page.evaluate(() => (window as unknown as { __sameDocument?: boolean }).__sameDocument === true);
 
 async function openInstance(page: Page) {
-	await page.locator('[data-journey="nav"][data-journey-key="settings"]').first().click();
+	await page.locator('[data-journey="user-menu"]').click();
+	await page.getByRole('menuitem', { name: 'Settings' }).click();
 	await page.waitForURL(/\/settings\/appearance/);
 	await page.locator('nav.toc [data-journey="settings-nav"][data-journey-key="instance"]').click();
 	await page.waitForURL(/\/settings\/instance/);

@@ -67,6 +67,7 @@ export const CCTUI_TAGS = {
 	previousConversation: 'cctui-previous-conversation',
 	previousSessions: 'cctui-previous-sessions',
 	children: 'cctui-children',
+	heldMessages: 'cctui-held-messages',
 	peerMessage: 'cctui-peer-message',
 	room: 'cctui-room',
 	roomJoined: 'cctui-room-joined'
@@ -162,6 +163,7 @@ export interface InjectedBlock {
 const INJECTED_KINDS = new Map<string, InjectedKind>([
 	[CCTUI_TAGS.sessionContext, 'session-context'],
 	[CCTUI_TAGS.children, 'session-context'],
+	[CCTUI_TAGS.heldMessages, 'session-context'],
 	[LEGACY_TAGS.sessionContext, 'session-context'],
 	[CCTUI_TAGS.previousConversation, 'previous-conversation'],
 	[CCTUI_TAGS.previousSessions, 'previous-conversation'],

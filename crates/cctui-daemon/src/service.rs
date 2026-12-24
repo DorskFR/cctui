@@ -331,15 +331,18 @@ mod macos {
 
     /// The service must come up without the launcher too: only the lasting
     /// Full Disk Access grant depends on it.
-    fn install_launcher() {
-        let Some(bundle) = launcher::bundle_path() else { return };
+    /// Returns what is left for the user to do.
+    fn install_launcher() -> Option<String> {
+        let bundle = launcher::bundle_path()?;
         match launcher::install(&bundle) {
-            Ok(()) => println!(
-                "installed {}\n  {}",
-                bundle.display(),
-                launcher::full_disk_access_fix(&bundle)
-            ),
-            Err(err) => println!("launcher not installed, starting the daemon directly: {err:#}"),
+            Ok(()) => {
+                println!("installed {}", bundle.display());
+                Some(launcher::full_disk_access_fix(&bundle))
+            }
+            Err(err) => {
+                println!("launcher not installed, starting the daemon directly: {err:#}");
+                None
+            }
         }
     }
 
@@ -358,7 +361,7 @@ mod macos {
         let dir = agents_dir()?;
         std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
         let path = plist_path()?;
-        install_launcher();
+        let left_to_do = install_launcher();
         let content = rendered_plist()?;
         std::fs::write(&path, content).with_context(|| format!("write {}", path.display()))?;
 
@@ -383,6 +386,9 @@ mod macos {
         }
         run("launchctl", &["kickstart", "-k", &service_target(PLIST_LABEL)])?;
         println!("installed {} and started {PLIST_LABEL}", path.display());
+        if let Some(steps) = left_to_do {
+            println!("\n{steps}");
+        }
         Ok(())
     }
 

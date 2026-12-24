@@ -9,8 +9,10 @@
 	import { settings } from '#lib/settings.svelte.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { voiceCaps } from '#lib/voice/capabilities.ts';
+	import { echo } from '#lib/voice/echo.svelte.ts';
 	import { LIVE_COMMAND_EVENT, liveSession } from '#lib/voice/liveSession.svelte.ts';
-		import LiveVoiceModalMute from './LiveVoiceModalMute.svelte';
+	import { sessionVoices } from '#lib/voice/sessionVoices.svelte.ts';
+	import LiveVoiceModalMute from './LiveVoiceModalMute.svelte';
 	import VoiceBubbles from './VoiceBubbles.svelte';
 	import VoiceNameSheet from './VoiceNameSheet.svelte';
 	import VoiceSubtitles from './VoiceSubtitles.svelte';
@@ -42,6 +44,27 @@
 		// Reads every field: a new name or voice counts.
 		void JSON.stringify(settings.voice.sessions);
 		untrack(() => voice.active && voice.syncSessions());
+	});
+	$effect(() => {
+		sessionVoices.instance = config.data?.tts_voice || undefined;
+	});
+	$effect(() => {
+		void settings.voice.voice;
+		for (const id of [liveSession.sessionId, ...settings.voice.sessions.map((s) => s.id)]) if (id) sessionVoices.own(id);
+		untrack(() => voice.syncVoice());
+	});
+	$effect(() => {
+		void liveSession.speed;
+		untrack(() => liveSession.paceChanged());
+	});
+	$effect(() => echo.watch());
+	const hears = $derived(voice.active && voice.mic === null);
+	$effect(() => {
+		if (hears) untrack(() => void echo.look());
+	});
+	$effect(() => {
+		void echo.on;
+		untrack(() => liveSession.echoChanged());
 	});
 	$effect(() => auth.onSignOut(() => liveSession.end()));
 

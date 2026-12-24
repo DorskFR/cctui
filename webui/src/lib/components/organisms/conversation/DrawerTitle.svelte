@@ -8,7 +8,6 @@
 
 	let {
 		session,
-		compact,
 		collapsed,
 		renaming,
 		name = $bindable(),
@@ -16,7 +15,6 @@
 		onrename
 	}: {
 		session: SessionListItem;
-		compact: boolean;
 		/** No room for the room beside the name; the subtitle carries it. */
 		collapsed: boolean;
 		renaming: boolean;
@@ -35,9 +33,7 @@
 			<span class="pen"><Icon name="edit" size={14} /></span>
 		</button>
 		{#if !collapsed}<RoomBadge name={session.room_name} />{/if}
-		{#if !compact}
-			<CctuiverseLinkChips target={{ session: session.id }} />
-		{/if}
+		<CctuiverseLinkChips target={{ session: session.id }} />
 	{/if}
 </div>
 

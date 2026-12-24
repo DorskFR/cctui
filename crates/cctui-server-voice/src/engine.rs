@@ -393,6 +393,7 @@ async fn speak_one<B: VoiceBackend>(
         line_id: line_id.to_owned(),
         text: text.to_owned(),
         session_id: line.session.clone(),
+        voice: line.voice.clone(),
     };
     if out.send(Outbound::Control(start)).await.is_err() {
         return;
@@ -2883,6 +2884,7 @@ mod tests {
                     line_id: "1-1".into(),
                     text: "Sure.".into(),
                     session_id: None,
+                    voice: None,
                 }),
                 Outbound::Audio(Bytes::from_static(b"Sure.")),
                 Outbound::Control(VoiceServerMsg::SpeakEnd { line_id: "1-1".into() }),
@@ -2890,6 +2892,7 @@ mod tests {
                     line_id: "1-2".into(),
                     text: "Here is one.".into(),
                     session_id: None,
+                    voice: None,
                 }),
                 Outbound::Audio(Bytes::from_static(b"Here is one.")),
                 Outbound::Control(VoiceServerMsg::SpeakEnd { line_id: "1-2".into() }),
@@ -2897,6 +2900,7 @@ mod tests {
                     line_id: "1-3".into(),
                     text: "two".into(),
                     session_id: None,
+                    voice: None,
                 }),
                 Outbound::Audio(Bytes::from_static(b"two")),
                 Outbound::Control(VoiceServerMsg::SpeakEnd { line_id: "1-3".into() }),
@@ -4220,6 +4224,11 @@ mod tests {
             })
             .collect();
         assert_eq!(said, [("Home.", Some("h")), ("The backup is finished.", Some("h"))]);
+        let voices = frames.iter().filter_map(|f| match f {
+            Outbound::Control(VoiceServerMsg::SpeakStart { voice, .. }) => voice.as_deref(),
+            _ => None,
+        });
+        assert_eq!(voices.collect::<Vec<_>>(), ["juno", "juno"], "the browser knows its speed");
         assert_eq!(Mock::log(&h.mock.voices), [Some("juno".to_owned()), Some("juno".to_owned())]);
         let none = VoiceServerMsg::Waiting { sessions: Vec::new() };
         assert!(frames.contains(&Outbound::Control(none)));

@@ -308,7 +308,7 @@ export class ConversationStream {
 			offUserActions();
 			offDelivery();
 			ws.unsubscribe(sid);
-			// The same session can be open in the drawer and in a tile; dropping
+			// The same session can be open in two panes; dropping
 			// the buffer while another pane still holds it would blank that pane.
 			if (ws.subscriberCount(sid) === 0) ws.clearStream(sid);
 		};

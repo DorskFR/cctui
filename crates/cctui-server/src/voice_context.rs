@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use crate::state::AppState;
 use cctui_server_kernel::auth::AuthContext;
+use cctui_server_kernel::bus::BusError;
 use cctui_server_kernel::error::AppError;
 
 const HAND_OVER_WAIT_SECS: i64 = 600;
@@ -29,10 +30,13 @@ impl VoiceContext for AppState {
         let routed = auto_followup::route(self, Some(ctx), session_id, auto, &content, None).await;
         let op = match routed {
             Ok(None) => {
+                let (content, taken) =
+                    cctui_server_sessions::cold_hold::fold(self, session_id, content).await;
                 let (_, sent) = cctui_server_sessions::ws::dispatch_reply(
                     self, session_id, content, None, None,
                 )
                 .await;
+                cctui_server_sessions::cold_hold::folded(self, taken, sent.is_ok()).await;
                 return sent
                     .map(|()| Delivery::Sent)
                     .map_err(|e| AppError::new(StatusCode::BAD_GATEWAY, e.to_string()));
@@ -221,7 +225,8 @@ async fn settle(state: &AppState, kept: &Kept) -> Result<bool, sqlx::Error> {
 }
 
 /// Sends under the id of the kept message, so that a server that died between
-/// the send and [`forget`] does not make it two.
+/// [`turn_dedupe::confirm`] and [`forget`] does not make it two. One that died
+/// before the confirmation does: twice is better than never.
 async fn send(
     state: &AppState,
     to: &str,
@@ -238,6 +243,11 @@ async fn send(
         cctui_server_sessions::ws::dispatch_reply(state, to, content, None, Some(kept)).await;
     match sent {
         Ok(()) => {
+            turn_dedupe::confirm(&state.pool, to, kept, token, command_id).await?;
+            Ok(true)
+        }
+        Err(BusError::Unanswered) => {
+            tracing::warn!(session_id = %to, "voice: a kept message was sent, nobody confirmed it");
             turn_dedupe::confirm(&state.pool, to, kept, token, command_id).await?;
             Ok(true)
         }
@@ -460,6 +470,80 @@ mod tests {
         assert!(sent.contains("water the plants"), "{sent}");
         assert!(rx.try_recv().is_err(), "sent once");
         assert!(!kept_still().await);
+    }
+
+    /// Another pod that got the frame and never answered.
+    struct Unanswering(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    #[async_trait::async_trait]
+    impl cctui_server_kernel::bus::Transport for Unanswering {
+        async fn forward_daemon(
+            &self,
+            _: Uuid,
+            _: cctui_proto::ws::DaemonFrameDown,
+        ) -> Result<(), BusError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(BusError::Unanswered)
+        }
+        async fn forward_dispatcher(
+            &self,
+            d: Uuid,
+            _: cctui_proto::ws::DispatcherFrameDown,
+        ) -> Result<(), BusError> {
+            Err(BusError::NoDispatcher(d))
+        }
+        async fn request_daemon(
+            &self,
+            m: Uuid,
+            _: cctui_server_kernel::bus::DaemonRequest,
+        ) -> Result<cctui_server_kernel::bus::DaemonResponse, BusError> {
+            Err(BusError::NoDaemon(m))
+        }
+        async fn request_dispatcher(
+            &self,
+            d: Uuid,
+            _: Uuid,
+            _: cctui_proto::ws::DispatcherFrameDown,
+        ) -> Result<cctui_proto::ws::DispatcherFrameUp, BusError> {
+            Err(BusError::NoDispatcher(d))
+        }
+        fn relay(&self, _: &cctui_server_kernel::bus::BusEvent) {}
+        async fn session_elsewhere(&self, _: &str) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_another_pod_took_without_answering_is_not_sent_again() {
+        let Some(url) = crate::routes::gateway::test_db_url("voice_unanswered") else { return };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+            .expect("connect test db");
+        let (_, id) = cctui_server_sessions::routes::daemon::test_support::seed_session(
+            &pool,
+            "claude-code",
+            "anthropic",
+        )
+        .await;
+        sqlx::query(
+            "WITH m AS (INSERT INTO machines (id, user_id, name, key_hash) \
+                        SELECT gen_random_uuid(), user_id, 'voice-lost', 'voice-lost-' || id \
+                          FROM sessions WHERE id = $1 RETURNING id) \
+             UPDATE sessions SET machine_uuid = m.id FROM m WHERE sessions.id = $1",
+        )
+        .bind(&id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let sent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut state = AppState::for_test(pool.clone());
+        state.bus = cctui_server_kernel::bus::Bus::new(Box::new(Unanswering(sent.clone())));
+        let id = store(&pool, &id, "water the plants", None).await.unwrap();
+        hand_over(state.clone(), id).await;
+        sweep(&state).await;
+        assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

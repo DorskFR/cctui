@@ -1,4 +1,5 @@
-//! Warns when a session launched in `auto` first reports another mode.
+//! Warns when a session launched in `auto` first reports another mode, and
+//! says so when auto mode refuses a call.
 
 use std::collections::HashSet;
 
@@ -30,6 +31,22 @@ impl AutoModeWatch {
 
 pub(super) fn marker_payload(text: &str) -> serde_json::Value {
     serde_json::json!({ "role": "system_marker", "marker": "cctui/auto-mode", "text": text })
+}
+
+/// Why auto mode's classifier refused the call this transcript line answers;
+/// `None` for any other result, a refusal by a rule, a hook or a person included.
+pub(super) fn blocked_notice(line: &serde_json::Value) -> Option<String> {
+    let text = |v: &serde_json::Value| v.as_str().map(str::to_owned);
+    if text(&line["toolDenialKind"])? != "automode-blocked" {
+        return None;
+    }
+    let tool = text(&line["toolResultRemedy"]["tool"]).unwrap_or_else(|| "tool".to_owned());
+    let why = text(&line["permissionDecision"]["classifierCategory"])
+        .map(|c| format!(": {}", c.replace('_', " ")))
+        .unwrap_or_default();
+    Some(format!(
+        "Auto mode blocked this {tool} call{why}. After several blocks Claude Code stops and asks."
+    ))
 }
 
 fn fallback_notice(reported: PermissionMode) -> String {
@@ -74,6 +91,23 @@ mod tests {
             watch.observe("abcd1234", &mode_status(Some(PermissionMode::Ask))).is_none(),
             "only the first reported mode is judged"
         );
+    }
+
+    #[test]
+    fn a_block_is_told_with_its_reason_and_other_refusals_are_not() {
+        let mut line: serde_json::Value =
+            serde_json::from_str(include_str!("fixtures/auto_mode_blocked.json")).unwrap();
+        let notice = blocked_notice(&line).expect("a classifier block");
+        assert!(
+            notice
+                .starts_with("Auto mode blocked this Bash call: destructive or unwanted actions."),
+            "{notice}"
+        );
+        for other in ["permission-rule", "user-rejected"] {
+            line["toolDenialKind"] = other.into();
+            assert_eq!(blocked_notice(&line), None, "{other}");
+        }
+        assert_eq!(blocked_notice(&serde_json::json!({ "type": "user" })), None);
     }
 
     #[test]

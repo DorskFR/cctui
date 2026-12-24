@@ -188,6 +188,45 @@ pub struct Peer {
     pub machine: Option<String>,
     pub state: &'static str,
     pub relation: String,
+    /// The prompt it cannot go on without.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting_on: Option<String>,
+}
+
+/// `session, kind, request, tool, what it is about` of an open prompt.
+type PromptRow = (String, String, String, Option<String>, Option<String>);
+
+const PROMPTS_SQL: &str = "\
+SELECT session_id, kind, request_id, event->>'tool_name', \
+       left(COALESCE(event->>'input_preview', event->>'question', event->>'plan'), 200) \
+  FROM open_prompts WHERE session_id = ANY($1) ORDER BY raised_at DESC";
+
+/// What each of `sessions` is blocked on, the oldest prompt of each.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "waiting_on", sessions = sessions.len()))]
+pub async fn waiting_on(
+    pool: &sqlx::PgPool,
+    sessions: &[String],
+) -> Result<std::collections::HashMap<String, String>, sqlx::Error> {
+    if sessions.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let rows: Vec<PromptRow> = sqlx::query_as(PROMPTS_SQL).bind(sessions).fetch_all(pool).await?;
+    Ok(rows
+        .into_iter()
+        .map(|(session, kind, request, tool, about)| {
+            let mut text = tool.map_or_else(|| kind.clone(), |tool| format!("{kind} {tool}"));
+            if let Some(about) = about.filter(|a| !a.trim().is_empty()) {
+                text.push_str(": ");
+                text.push_str(&about.split_whitespace().collect::<Vec<_>>().join(" "));
+            }
+            if !request.is_empty() {
+                text.push_str(" (request_id ");
+                text.push_str(&request);
+                text.push(')');
+            }
+            (session, cctui_server_kernel::envelope_guard::neutralize(&text))
+        })
+        .collect())
 }
 
 /// Columns of [`ROSTER_SQL`], in order.

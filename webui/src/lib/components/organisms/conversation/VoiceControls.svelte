@@ -1,17 +1,22 @@
 <script lang="ts">
-	import { Icon, IconButton, Menu, type MenuItem } from '@dorsk/tsumikit';
-	import { settings, VOICE_MODES, type VoiceMode } from '#lib/settings.svelte.ts';
+	import type { SessionListItem } from '@bindings/SessionListItem';
+	import { Icon, IconButton, Popover } from '@dorsk/tsumikit';
+	import { settings, type VoiceMode } from '#lib/settings.svelte.ts';
 	import type { DictationSession } from '#lib/voice/dictationSession.svelte.ts';
 	import type { LiveVoice } from '#lib/voice/liveVoice.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
+	import VoiceMenu from './VoiceMenu.svelte';
 
 	let {
 		dictation,
+		session,
 		disabled = false,
 		live,
 		onlive
 	}: {
 		dictation: DictationSession;
+		/** Whose voice and speed the menu sets. */
+		session?: SessionListItem;
 		disabled?: boolean;
 		/** The live loop, while it runs. */
 		live?: Pick<LiveVoice, 'whisper'>;
@@ -33,16 +38,7 @@
 	const running = $derived(!!live || dictation.phase === 'recording');
 	const label = $derived(live ? m.voice_live_stop() : TEXT[mode].start());
 	let open = $state(false);
-
-	const items: MenuItem[] = $derived(
-		VOICE_MODES.map((id) => ({
-			id,
-			label: TEXT[id].label(),
-			pressed: id === mode,
-			content: row,
-			onselect: () => pick(id)
-		}))
-	);
+	let menu = $state<VoiceMenu>();
 
 	/** Picking a mode starts it, or moves the one running over to it. */
 	function pick(next: VoiceMode) {
@@ -83,18 +79,6 @@
 	{/if}
 {/snippet}
 
-{#snippet row(item: MenuItem)}
-	{@const id = item.id as VoiceMode}
-	<span class="row" data-mode={id}>
-		{@render glyph(id, 20)}
-		<span class="words">
-			<span>{item.label}</span>
-			<span class="hint">{TEXT[id].hint()}</span>
-		</span>
-		<span class="check" class:on={item.pressed}><Icon name="check" size={16} /></span>
-	</span>
-{/snippet}
-
 <span class="voice-controls" data-journey="voice-controls">
 	<IconButton
 		icon={mode === 'voice' ? 'audio-lines' : 'mic'}
@@ -114,19 +98,33 @@
 		children={mode === 'whisper' ? ear : undefined}
 	/>
 	{#if onlive}
-		<Menu
+		<Popover
 			label={m.voice_mode_menu()}
 			title={m.voice_mode_menu()}
-			{items}
 			{disabled}
 			box="md"
 			variant="ghost"
 			placement="top-start"
 			style="width: var(--voice-caret); min-width: var(--voice-caret)"
+			panelStyle="width:min(21rem, calc(100vw - 2 * var(--sp-2)))"
 			bind:open
+			onopen={() => menu?.focus()}
 		>
 			{#snippet trigger()}<Icon name="chevron-up" size={16} />{/snippet}
-		</Menu>
+			{#snippet children({ close }: { close: () => void })}
+				<VoiceMenu
+					bind:this={menu}
+					{mode}
+					{session}
+					{glyph}
+					text={TEXT}
+					onpick={(next) => {
+						close();
+						pick(next);
+					}}
+				/>
+			{/snippet}
+		</Popover>
 	{/if}
 </span>
 
@@ -135,30 +133,6 @@
 		--voice-caret: 1.5rem;
 		display: inline-flex;
 		align-items: center;
-	}
-	.row {
-		display: flex;
-		flex: 1;
-		align-items: center;
-		gap: var(--sp-3);
-	}
-	.words {
-		display: flex;
-		flex: 1;
-		flex-direction: column;
-		gap: var(--sp-0-5);
-	}
-	.hint {
-		font-size: var(--fs-xs);
-		color: var(--text-muted);
-	}
-	.check {
-		display: inline-flex;
-		visibility: hidden;
-		color: var(--accent);
-	}
-	.check.on {
-		visibility: visible;
 	}
 	@media (pointer: coarse) {
 		.voice-controls {

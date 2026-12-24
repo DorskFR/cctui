@@ -70,21 +70,6 @@ test('the default sort and the tiles sort can be changed and survive a reload', 
 	expect(await rows(page, 'blocked')).toEqual([id(4), id(1)]);
 	expect(await rows(page, 'working')).toEqual([id(6), id(3)]);
 
-	await page.goto('/sessions?view=tiles');
-	const tilesSort = page.locator('[data-journey="tiles-sort"]');
-	await expect(tilesSort).toHaveAccessibleName(/^Sort: Name · (Asc|Desc)ending$/);
-	await pick(page, '[data-journey="tiles-sort"]', 'Created');
-	await expect(tilesSort).toHaveAccessibleName(/^Sort: Created · (Asc|Desc)ending$/);
-	await page.screenshot({ path: info.outputPath('tiles-sort.png') });
-
-	await expect
-		.poll(() => saved()?.sectionSorts['view:tiles'])
-		.toMatchObject({ sort: 'created' });
-	await page.reload();
-	await expect(tilesSort).toHaveAccessibleName(/^Sort: Created · (Asc|Desc)ending$/);
-
-	await page.goto('/sessions?view=list');
-	await expect(defaultSort).toHaveAccessibleName(/^Default sort: Name · (Asc|Desc)ending$/);
 	expect(errors).toEqual([]);
 });
 
@@ -125,40 +110,36 @@ test('on a phone the default sort lives in the ⋯ menu and search keeps its wid
 	expect(errors).toEqual([]);
 });
 
-for (const { view, journey, name } of [
-	{ view: 'list', journey: 'default-sort', name: /^Default sort: Recent activity · (Asc|Desc)ending$/ },
-	{ view: 'tiles', journey: 'tiles-sort', name: /^Sort: Recent activity · (Asc|Desc)ending$/ }
-]) {
-	test(`the ${view} sort is an icon the size of its neighbours, on a one-row toolbar`, async ({
-		page
-	}, info) => {
-		await stubApi(page, sessions);
-		await page.setViewportSize({ width: 1680, height: 1034 });
-		await page.goto(`/sessions?view=${view}`);
-		const trigger = page.locator(`[data-journey="${journey}"]`);
-		await expect(trigger).toBeVisible();
-		await page.evaluate(() => document.fonts.ready);
-		await page.screenshot({ path: info.outputPath(`toolbar-${view}-1680.png`) });
+test('the list sort is an icon the size of its neighbours, on a one-row toolbar', async ({
+	page
+}, info) => {
+	await stubApi(page, sessions);
+	await page.setViewportSize({ width: 1680, height: 1034 });
+	await page.goto('/sessions?view=list');
+	const name = /^Default sort: Recent activity · (Asc|Desc)ending$/;
+	const trigger = page.locator('[data-journey="default-sort"]');
+	await expect(trigger).toBeVisible();
+	await page.evaluate(() => document.fonts.ready);
+	await page.screenshot({ path: info.outputPath('toolbar-list-1680.png') });
 
-		const box = (await trigger.boundingBox())!;
-		const neighbour = (await page.locator('[data-journey="sections"] button').first().boundingBox())!;
-		expect(box.width).toBeLessThanOrEqual(neighbour.width + 2);
-		expect(Math.abs(box.height - neighbour.height)).toBeLessThanOrEqual(2);
-		await expect(trigger).toHaveAccessibleName(name);
-		await expect(trigger).toHaveAttribute('title', name);
+	const box = (await trigger.boundingBox())!;
+	const neighbour = (await page.locator('[data-journey="sections"] button').first().boundingBox())!;
+	expect(box.width).toBeLessThanOrEqual(neighbour.width + 2);
+	expect(Math.abs(box.height - neighbour.height)).toBeLessThanOrEqual(2);
+	await expect(trigger).toHaveAccessibleName(name);
+	await expect(trigger).toHaveAttribute('title', name);
 
-		const items = await page
-			.locator('.bar')
-			.filter({ has: page.locator('[data-journey="search"]') })
-			.evaluate((bar) =>
-				[...bar.children]
-					.map((el) => el.getBoundingClientRect())
-					.filter((r) => r.width > 0 && r.height > 0)
-					.map((r) => ({ top: r.top, bottom: r.bottom }))
-			);
-		expect(items.length).toBeGreaterThan(3);
-		expect(Math.max(...items.map((i) => i.top)), 'toolbar items share one row').toBeLessThan(
-			Math.min(...items.map((i) => i.bottom))
+	const items = await page
+		.locator('.bar')
+		.filter({ has: page.locator('[data-journey="search"]') })
+		.evaluate((bar) =>
+			[...bar.children]
+				.map((el) => el.getBoundingClientRect())
+				.filter((r) => r.width > 0 && r.height > 0)
+				.map((r) => ({ top: r.top, bottom: r.bottom }))
 		);
-	});
-}
+	expect(items.length).toBeGreaterThan(3);
+	expect(Math.max(...items.map((i) => i.top)), 'toolbar items share one row').toBeLessThan(
+		Math.min(...items.map((i) => i.bottom))
+	);
+});

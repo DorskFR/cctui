@@ -36,7 +36,8 @@ pub struct LaunchQuery {
 ///   * no binding → `{false, {}}` (no gateway routing needed; launch as-is)
 ///   * bound + mintable → `{true, env}` (inject and launch)
 ///   * bound + unmintable (account gone) → `{true, {}}` (daemon fails closed)
-///   * transient DB error → 500 (daemon falls back to the pushed env hint)
+///   * transient DB error → 500 (daemon falls back to the pushed env hint, the
+///     claude adapter under the user's last known deny rules)
 pub async fn session_gateway_env<S: SessionsContext>(
     State(state): State<S>,
     headers: axum::http::HeaderMap,
@@ -85,11 +86,12 @@ pub async fn gateway_env_for<S: SessionsContext>(
             plugins: Vec::new(),
             context: Vec::new(),
             hook_policy: None,
+            deny_rules: None,
         });
     }
 
     let with_plugins = state.config().features.contains(Feature::Plugins);
-    let (user_settings, (), spawn_capability, context, bound, hook_policy) = tokio::join!(
+    let (user_settings, (), spawn_capability, context, bound, hook_policy, own) = tokio::join!(
         user_settings_of(state, user_id),
         async {
             if with_plugins {
@@ -100,7 +102,13 @@ pub async fn gateway_env_for<S: SessionsContext>(
         owned_launch_context(state, user_id, session_id, rules),
         bound_launch(state, session_id),
         recorded_hook_policy(state, session_id),
+        crate::session_overrides::of(state.pool(), session_id),
     );
+    let user_settings = user_settings?;
+    let own = own.map_err(|e| {
+        tracing::error!(%session_id, error = %e, "session overrides not read for a launch");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
     let context = context?;
     let bound = bound?;
     let hook_policy = hook_policy?;
@@ -117,12 +125,13 @@ pub async fn gateway_env_for<S: SessionsContext>(
     Ok(cctui_proto::api::GatewayEnvResponse {
         account_bound,
         env,
-        settings,
+        settings: crate::deny_rules::add_to(own.apply(settings), user_settings.as_ref()),
         whip_phrases,
         spawn_capability,
         plugins,
         context,
         hook_policy: Some(hook_policy),
+        deny_rules: Some(crate::deny_rules::switched_on(user_settings.as_ref())),
     })
 }
 
@@ -337,17 +346,20 @@ async fn session_context(
 /// `user_settings.data`, or `None` when unset / reduced to the default.
 ///
 /// Read from
-/// the DB on the same gateway-env pull that carries the account settings.
+/// the DB on the same gateway-env pull that carries the account settings. They
+/// hold the user's deny rules, so a launch must not go on without them.
 pub async fn user_settings_of<S: SessionsContext>(
     state: &S,
     user_id: Uuid,
-) -> Option<serde_json::Value> {
+) -> Result<Option<serde_json::Value>, StatusCode> {
     traced("SELECT data FROM user_settings WHERE user_id = $1", |sql| {
         sqlx::query_scalar(sql).bind(user_id).fetch_optional(state.pool())
     })
     .await
-    .ok()
-    .flatten()
+    .map_err(|e| {
+        tracing::error!(%user_id, error = %e, "user settings not read for a launch");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })
 }
 
 // ---- /api/v1/daemon/sessions/{id}/token-valid ----

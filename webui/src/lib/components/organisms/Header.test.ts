@@ -34,6 +34,8 @@ vi.mock('@tanstack/svelte-query', () => ({
 }));
 const { goto } = vi.hoisted(() => ({ goto: vi.fn() }));
 vi.mock('$app/navigation', () => ({ goto }));
+const where = vi.hoisted(() => ({ url: new URL('http://localhost/sessions') }));
+vi.mock('$app/state', () => ({ page: where, navigating: { to: null } }));
 const updated = vi.hoisted(() => ({ current: false }));
 vi.mock('#lib/shell.svelte.ts', () => ({
 	shell: {
@@ -79,6 +81,7 @@ afterEach(() => {
 
 beforeEach(() => {
 	goto.mockClear();
+	where.url = new URL('http://localhost/sessions');
 	versionData.latest_version = null;
 	versionData.version = '0.11.0';
 	sessionsData.sessions = [];
@@ -132,10 +135,19 @@ describe('the system bar carries no ? button', () => {
 		for (const r of rows) expect(r.querySelector('svg')).not.toBeNull();
 	});
 
-	it('leaves Settings to the main nav, which is the one way in', async () => {
+	it('opens Settings from the user menu, which is the one way in', async () => {
 		render();
+		expect(document.querySelector('[data-journey="nav"][data-journey-key="settings"]')).toBeNull();
 		await openUserMenu();
-		expect(rowByText('Settings')).toBeNull();
+		const row = rowByText('Settings') as HTMLElement;
+		row.click();
+		expect(goto).toHaveBeenCalledWith('/settings');
+	});
+
+	it('marks the user button while Settings is open', () => {
+		where.url = new URL('http://localhost/settings/appearance');
+		render();
+		expect(document.querySelector('header.hd .pill')?.classList.contains('here')).toBe(true);
 	});
 });
 

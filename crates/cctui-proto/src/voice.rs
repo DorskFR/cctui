@@ -37,6 +37,38 @@ pub struct VoiceSession {
     pub voice: Option<String>,
 }
 
+const VOICE_MAX_CHARS: usize = 200;
+
+/// What one session speaks with instead of its owner's settings; `null` inherits.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct VoiceOverride {
+    #[serde(default)]
+    pub voice: Option<String>,
+    /// Playback speed, 0.25 to 4.
+    #[serde(default)]
+    pub speed: Option<f64>,
+}
+
+impl VoiceOverride {
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.voice.is_none() && self.speed.is_none()
+    }
+
+    /// Trimmed, a blank voice inheriting; an error says what is out of range.
+    pub fn clean(self) -> Result<Self, &'static str> {
+        let voice = self.voice.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+        if voice.as_ref().is_some_and(|v| v.chars().count() > VOICE_MAX_CHARS) {
+            return Err("a voice name has at most 200 characters");
+        }
+        if self.speed.is_some_and(|s| !(0.25..=4.0).contains(&s)) {
+            return Err("a voice speed is 0.25 to 4");
+        }
+        Ok(Self { voice, speed: self.speed })
+    }
+}
+
 /// Browser → server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS), ts(export))]
@@ -119,6 +151,9 @@ pub enum VoiceServerMsg {
         /// Whose words these are, when there are several sessions.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
+        /// The voice asked for, when the session has one of its own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        voice: Option<String>,
     },
     /// `text` goes to this session in `ms`, unless the user cancels.
     Hold {
@@ -214,6 +249,35 @@ mod tests {
         let state =
             serde_json::to_string(&VoiceServerMsg::State { state: VoiceState::Speaking }).unwrap();
         assert_eq!(state, r#"{"type":"state","state":"speaking"}"#);
+    }
+
+    #[test]
+    fn a_voice_override_is_trimmed_and_bounded() {
+        let over =
+            |voice: Option<&str>, speed| VoiceOverride { voice: voice.map(str::to_owned), speed };
+        assert_eq!(over(Some(" harper "), Some(1.5)).clean(), Ok(over(Some("harper"), Some(1.5))));
+        assert!(over(Some("  "), None).clean().unwrap().is_empty(), "blank inherits");
+        for speed in [0.2, 4.5, f64::NAN] {
+            assert!(over(None, Some(speed)).clean().is_err(), "{speed}");
+        }
+        assert!(over(Some("v".repeat(201).as_str()), None).clean().is_err());
+        let partial: VoiceOverride = serde_json::from_str(r#"{"speed":2}"#).unwrap();
+        assert_eq!(partial, over(None, Some(2.0)));
+    }
+
+    #[test]
+    fn a_line_from_an_older_server_names_no_voice() {
+        let old: VoiceServerMsg =
+            serde_json::from_str(r#"{"type":"speak_start","line_id":"1-1","text":"Hi."}"#).unwrap();
+        let line = VoiceServerMsg::SpeakStart {
+            line_id: "1-1".into(),
+            text: "Hi.".into(),
+            session_id: None,
+            voice: None,
+        };
+        assert_eq!(old, line);
+        let json = serde_json::to_string(&line).unwrap();
+        assert_eq!(json, r#"{"type":"speak_start","line_id":"1-1","text":"Hi."}"#);
     }
 
     #[test]

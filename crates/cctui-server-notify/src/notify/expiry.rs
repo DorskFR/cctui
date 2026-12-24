@@ -35,7 +35,8 @@ pub async fn sweep(pool: &PgPool) {
 pub async fn close_stale_approvals(pool: &PgPool, user: Option<Uuid>) -> sqlx::Result<usize> {
     let stale: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT n.id FROM notifications n \
-         WHERE n.kind = 'approval' AND n.state IN ('pending', 'delivered', 'read') \
+         WHERE n.kind = 'approval' AND n.subject_kind IS DISTINCT FROM 'held_message' \
+           AND n.state IN ('pending', 'delivered', 'read') \
            AND ($2::uuid IS NULL OR n.user_id = $2) \
            AND (NOT {LIVE_APPROVAL} OR EXISTS (SELECT 1 FROM sessions s \
                  WHERE s.id = n.session_id AND {ANSWERS_TO_PARENT})) \
@@ -95,6 +96,9 @@ pub(super) async fn record_decision(
     n: &NotificationRecord,
 ) -> sqlx::Result<Option<Uuid>> {
     let Some(session_id) = n.session_id.as_deref() else { return Ok(None) };
+    if super::store::about_held(n) {
+        return Ok(None);
+    }
     if !matches!(n.state.as_str(), "acted" | "expired") || !awaits_decision(&mut *conn, n).await? {
         return Ok(None);
     }

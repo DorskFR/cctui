@@ -16,6 +16,7 @@ import type { SessionStatus } from "./SessionStatus";
 import type { TodoEntry } from "./TodoEntry";
 import type { TokenUsage } from "./TokenUsage";
 import type { UserActionCounts } from "./UserActionCounts";
+import type { VoiceOverride } from "./VoiceOverride";
 import type { JsonValue } from "./serde_json/JsonValue";
 
 export type SessionListItem = { id: string, parent_id: string | null, machine_id: string, working_dir: string, status: SessionStatus, liveness: Liveness, attention?: Attention | null, bucket: Bucket, token_usage: TokenUsage, metadata: JsonValue, adapter_id: AdapterId | null, 
@@ -92,4 +93,12 @@ auto_followup_at: number | null, auto_followup_override: AutoFollowupOverride | 
 /**
  * Set when a threshold applies but nothing would start now.
  */
-auto_followup_held?: FollowupHold | null, };
+auto_followup_held?: FollowupHold | null, 
+/**
+ * The voice and speed this session speaks with, over its owner's settings.
+ */
+voice_override?: VoiceOverride | null, 
+/**
+ * A person allowed this session to answer its children's permission prompts.
+ */
+answers_children?: boolean, };

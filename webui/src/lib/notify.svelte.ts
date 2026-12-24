@@ -22,7 +22,7 @@ class Notifier {
   enabled = $state(false);
   sound = $state(true);
 
-  /** Sessions the user currently has open — the drawer and any tiles. Reads
+  /** Sessions the user currently has open. Reads
    *  as a ref count so the same session held twice survives one close. */
   #open = new Map<string, number>();
   /** Reactive mirror of the held set, for views that zero unread badges. */

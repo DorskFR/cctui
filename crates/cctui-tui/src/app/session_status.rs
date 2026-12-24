@@ -151,6 +151,8 @@ pub struct RowBadges {
     pub pending: bool,
     pub unread: u32,
     pub auto_approve: bool,
+    /// Auto mode refused the session's last call.
+    pub auto_blocked: bool,
     /// The next turn pays to re-read the context the harness dropped.
     pub cache_cold: bool,
     /// The account is parked behind a provider soft limit.
@@ -177,6 +179,7 @@ impl RowBadges {
             pending,
             unread: s.unread_count,
             auto_approve: s.auto_approve,
+            auto_blocked: s.metadata.get("auto_blocks").is_some(),
             cache_cold: s.cache_cold,
             soft_limited,
             account_traffic: s.account_name.is_some() && !s.account_traffic_observed,
@@ -198,6 +201,7 @@ impl RowBadges {
             && !self.pending
             && self.unread == 0
             && !self.auto_approve
+            && !self.auto_blocked
             && !self.cache_cold
             && !self.soft_limited
             && !self.account_traffic
@@ -226,6 +230,9 @@ impl RowBadges {
         }
         if self.auto_approve {
             parts.push("⚡".to_owned());
+        }
+        if self.auto_blocked {
+            parts.push("⊘auto".to_owned());
         }
         if self.soft_limited {
             parts.push("⏸".to_owned());
@@ -343,6 +350,7 @@ pub const GLYPH_LEGEND: &[(&str, &str)] = &[
     ("⏸", "account soft-limited"),
     ("⚠", "account traffic never seen"),
     ("❄", "cache cold, next turn re-reads"),
+    ("⊘auto", "auto mode refused the last call"),
     ("⌂", "a job cctui did not start"),
     ("✕reason", "how it ended"),
     ("⚙N age", "tool calls, age of the last"),
@@ -531,6 +539,11 @@ mod tests {
             "! ? ●4 ⚡ ✕crashed",
             "hibernation is the leading glyph and the activity word, not a third badge"
         );
+
+        s.metadata = serde_json::json!({ "auto_blocks": 2 });
+        assert_eq!(RowBadges::of(&s, false, None, false).text(), "●4 ⚡ ⊘auto ✕crashed");
+        assert!(super::GLYPH_LEGEND.iter().any(|(glyph, _)| *glyph == "⊘auto"));
+        s.metadata = serde_json::json!({});
 
         let quiet = RowBadges::of(&s, false, None, false);
         assert!(!quiet.wants_you(), "unread and auto-approve are reports, not requests");

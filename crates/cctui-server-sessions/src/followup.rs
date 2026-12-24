@@ -9,6 +9,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
+use uuid::Uuid;
 
 use cctui_proto::api::{BriefResponse, SessionThreadResponse, SpawnRequest, ThreadSession};
 
@@ -199,18 +200,31 @@ pub async fn remember_intent(pool: &PgPool, spawn_key: &str, req: &SpawnRequest)
 /// both pre-minted (claude-code) and self-minted (codex) ids resolve. The
 /// parent must exist and share the session's owner, else the link is skipped.
 /// The follow-up joins its parent's room, whatever the member limit: it takes
-/// over the place its parent leaves. Returns the parent when the launch asked
-/// to archive it.
+/// over the place its parent leaves. Returns the follow-up op to settle when the
+/// launch asked to archive the parent: it is written as the intent goes, so a
+/// server that dies here leaves the archive to the sweep.
 pub async fn claim_intent(
     pool: &PgPool,
     session_id: &str,
     spawn_key: Option<&str>,
-) -> Option<String> {
+) -> Option<Uuid> {
     crate::followup_op::claim(pool, session_id, spawn_key).await;
     let key = spawn_key.unwrap_or(session_id);
-    let (parent, archive_source) = match sqlx::query_as::<_, (String, bool)>(
-        "DELETE FROM session_followup_intents WHERE spawn_key = $1 OR spawn_key = $2 \
-         RETURNING parent_session_id, archive_source",
+    let (parent, op) = match sqlx::query_as::<_, (String, Option<Uuid>)>(
+        "WITH intent AS ( \
+             DELETE FROM session_followup_intents WHERE spawn_key = $1 OR spawn_key = $2 \
+             RETURNING parent_session_id, archive_source), \
+         op AS ( \
+             INSERT INTO session_followup_ops \
+                 (source_session_id, owner_id, idempotency_key, reason, archive_source, \
+                  command_id, spawn_key, target_session_id, state, registered_at) \
+             SELECT p.id, s.user_id, 'dialog:' || s.id, 'manual', true, gen_random_uuid(), $2, \
+                    s.id, 'registered', now() \
+               FROM intent i JOIN sessions s ON s.id = $1 \
+               JOIN sessions p ON p.id = i.parent_session_id AND p.user_id = s.user_id \
+              WHERE i.archive_source LIMIT 1 \
+             ON CONFLICT (source_session_id, idempotency_key) DO NOTHING RETURNING id) \
+         SELECT parent_session_id, (SELECT id FROM op) FROM intent LIMIT 1",
     )
     .bind(session_id)
     .bind(key)
@@ -247,7 +261,7 @@ pub async fn claim_intent(
             if let Err(e) = join_rooms_of(pool, session_id, &linked_parent).await {
                 tracing::warn!(%session_id, error = %e, "could not take over the parent's rooms");
             }
-            return archive_source.then_some(linked_parent);
+            return op;
         }
         Ok(_) => {}
         Err(e) => {

@@ -139,6 +139,11 @@ export class ProviderEdit {
 					knobs +
 					(this.isAnthropic ? diffCount(this.providerSettings, this.orig.providerSettings) : 0)
 				);
+			case 'auto':
+				return diffCount(
+					settingsSlice(this.settings, ['autoMode'], []),
+					settingsSlice(this.orig.settings, ['autoMode'], [])
+				);
 			case 'advanced':
 				return (
 					knobs +

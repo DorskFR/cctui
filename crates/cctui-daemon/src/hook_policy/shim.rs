@@ -61,6 +61,17 @@ pub enum ShimCmd {
     NoDirectHarness,
     /// Deny a shell command that opens an interactive session.
     NoInteractiveShell,
+    /// On Stop: run `--run` through `sh -c` and hold the agent while it fails,
+    /// `--tries` times at most.
+    RunChecks {
+        #[arg(long)]
+        run: String,
+        #[arg(long, default_value_t = 3)]
+        tries: u32,
+        /// Below the hook's own timeout, or the harness kills the hook first.
+        #[arg(long, default_value_t = 570)]
+        limit_secs: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -328,6 +339,10 @@ pub fn run(cmd: &ShimCmd) -> i32 {
         ShimCmd::ApplyPatch { tools, run } => (tools, run),
         ShimCmd::NoDirectHarness => return super::no_direct_harness::run(),
         ShimCmd::NoInteractiveShell => return super::codex::interactive::run(),
+        ShimCmd::RunChecks { run, tries, limit_secs } => {
+            let limit = std::time::Duration::from_secs(*limit_secs);
+            return super::run_checks::run(run, *tries, limit);
+        }
     };
     let mut stdin = String::new();
     let out = match std::io::stdin().read_to_string(&mut stdin) {

@@ -5,14 +5,13 @@
 	import BookmarkSaveModal from '../bookmarks/BookmarkSaveModal.svelte';
 	import type { PaneModel } from './paneModel.svelte';
 
-	let { p, canFork, contained }: { p: PaneModel; canFork: boolean; contained: boolean } = $props();
+	let { p, canFork }: { p: PaneModel; canFork: boolean } = $props();
 	const fork = $derived(p.fork);
 	const forkSelect = $derived(p.forkSelect);
 </script>
 
 {#if forkSelect.active && canFork}
 	<ForkSelectBar
-		{contained}
 		count={forkSelect.selected.size}
 		onfork={p.forkSelection}
 		onforkall={fork.openDialog}

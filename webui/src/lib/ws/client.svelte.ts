@@ -165,9 +165,9 @@ export class WsClient {
 		}
 	});
 
-	/** Subscribers per session, not a flat set: the drawer and any number of
-	 *  tiles can hold the same session open, and the last one out is the only
-	 *  one allowed to unsubscribe. */
+	/** Subscribers per session, not a flat set: several panes can hold
+	 *  the same session open, and the last one out is the only one allowed to
+	 *  unsubscribe. */
 	private subscribed = new Map<string, number>();
 	private listDirtyTimer: ReturnType<typeof setTimeout> | null = null;
 	private queryClient: QueryClient | null = null;
@@ -489,7 +489,7 @@ export class WsClient {
 	/**
 	 * Fires once per regained-focus / became-visible event, and reconnects the
 	 * socket once before fanning out. One listener pair for the whole app: with
-	 * a tile per session, per-instance listeners meant N `connect()` calls and N
+	 * many subscribers, per-instance listeners meant N `connect()` calls and N
 	 * teardowns for a single focus event.
 	 */
 	onRefocus(cb: () => void): () => void {

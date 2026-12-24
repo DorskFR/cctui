@@ -7,6 +7,7 @@ import { sessionLabel } from '#lib/sessionLabel.ts';
 import { settings } from '#lib/settings.svelte.ts';
 import { toasts } from '#lib/toast.svelte.ts';
 import { liveSession } from './liveSession.svelte.ts';
+import { sessionVoices } from './sessionVoices.svelte.ts';
 
 /** Keeps live voice in step with its session: the name it shows, and its end
  *  once the session is archived or deleted. `list` is the open sessions; one
@@ -25,6 +26,7 @@ export function followLiveSession(list: () => SessionListItem[] | undefined) {
 
 	$effect(() => {
 		liveSession.open = list() ?? [];
+		sessionVoices.open = liveSession.open;
 	});
 
 	/** Bubbles whose session is gone from the list, and was looked up already. */

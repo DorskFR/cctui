@@ -200,23 +200,6 @@ test.describe('desktop', () => {
 		expect(stub.followups).toHaveLength(0);
 	});
 
-	for (const chord of ['Enter', 'Meta+Enter']) {
-		test(`${chord} in a cold tile posts the follow-up and swaps the tile in place`, async ({ page }) => {
-			test.setTimeout(60_000);
-			const stub = await stubCold(page);
-			await page.addInitScript(() => localStorage.setItem('cctui_list_view', 'tiles'));
-			await page.goto('/sessions');
-			const tile = page.locator('[data-journey="session-tiles"] .tile').first();
-			await message(tile).fill(INSTRUCTION);
-			await expect(tile.locator('[data-journey="composer"] [data-tsu="SplitButton"]')).toContainText('Follow-up');
-			await message(tile).press(chord);
-			await expectPosted(page, stub, tile);
-			stub.socket().send(superseded);
-			await expect(markers(tile).first()).toHaveAttribute('data-followup-to', SPAWNED.id);
-			await expect(page).not.toHaveURL(new RegExp(SPAWNED.id));
-		});
-	}
-
 	test('the Send menu offers Send here and the options modal above the schedule items', async ({ page }) => {
 		const stub = await stubCold(page);
 		await openSource(page);

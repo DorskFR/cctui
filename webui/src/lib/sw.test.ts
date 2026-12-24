@@ -135,6 +135,13 @@ describe('service worker app-shell cache', () => {
 			const page = sw.open('/sessions');
 			await vi.advanceTimersByTimeAsync(3000);
 			expect(await (await page)?.text()).toBe('page with start-v1.js');
+			sw.stall('/config.js');
+			let config = 'still waiting';
+			void sw.get('/config.js').response?.then(async (r) => {
+				config = await r.text();
+			});
+			await vi.advanceTimersByTimeAsync(50);
+			expect(config, 'one wait for page and config').toBe(`body of ${ORIGIN}/config.js`);
 			expect(await (await sw.open('/gateway-503'))?.text()).toBe('page with start-v1.js');
 		} finally {
 			vi.useRealTimers();

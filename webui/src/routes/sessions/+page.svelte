@@ -21,12 +21,10 @@
 	import { dockLayout, expandSpawnDock, spawnDockHold } from '#lib/spawnDock.svelte.ts';
 	import StatsDock from '#lib/components/organisms/statsdock/StatsDock.svelte';
 	import SessionControls from '#lib/components/organisms/SessionControls.svelte';
-	import { Callout, ConfirmModal } from '@dorsk/tsumikit';
+	import { ConfirmModal } from '@dorsk/tsumikit';
 	import { visibleSessions } from '#lib/hiddenOwners.ts';
 	import ListBoundary from '#lib/components/molecules/ListBoundary.svelte';
 	import SessionSections from './SessionSections.svelte';
-	import SessionTiles from './SessionTiles.svelte';
-	import TilesOverflowChip from './TilesOverflowChip.svelte';
 	import SessionSortMenu from '#lib/components/molecules/SessionSortMenu.svelte';
 	import SessionsBulkBar from './SessionsBulkBar.svelte';
 	import EditDraftModal from './EditDraftModal.svelte';
@@ -39,8 +37,7 @@
 	} from '#lib/drafts.ts';
 	import { notify } from '#lib/notify.svelte.ts';
 	import { displayNameOf } from '#lib/sessionName.ts';
-	import { isViewMode, parseViewMode } from '#lib/sessionsView.svelte.ts';
-	import { TILES_BOOT_KEY } from './tilesBoot';
+	import { parseViewMode } from '#lib/sessionsView.svelte.ts';
 	import { settings } from '#lib/settings.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
 	import {
@@ -106,37 +103,16 @@
 		return new URL(location.href);
 	};
 
-	// Escape hatch: /sessions?view=list|grid|tiles sets (and persists) the mode,
-	// so a stored choice that misbehaves can always be overridden by URL.
+	// /sessions?view=list|grid sets (and persists) the mode; any other value
+	// opens the list.
 	$effect(() => {
 		const want = liveUrl().searchParams.get('view');
-		if (!want || !(isViewMode(want) || want === 'card')) return;
+		if (!want) return;
 		untrack(() => {
 			sp.viewMode = parseViewMode(want);
 			const href = withoutViewParam(location.href);
 			if (href) goto(href, { shallow: true, replace: true, state: page.state });
 		});
-	});
-
-	// A tiles render that takes the tab down never clears this breadcrumb, so the
-	// next load finds it and starts in the list instead of crashing again. Read at
-	// init: an effect would race the effect below that sets it.
-	const tilesCrashed = sessionStorage.getItem(TILES_BOOT_KEY) === '1';
-	if (tilesCrashed) {
-		sessionStorage.removeItem(TILES_BOOT_KEY);
-		if (sp.tiles) sp.viewMode = 'list';
-	}
-	onMount(() => {
-		if (tilesCrashed) toasts.error(m.tiles_failed());
-	});
-	$effect(() => {
-		if (!sp.tiles) return;
-		sessionStorage.setItem(TILES_BOOT_KEY, '1');
-		const done = requestAnimationFrame(() => sessionStorage.removeItem(TILES_BOOT_KEY));
-		return () => {
-			cancelAnimationFrame(done);
-			sessionStorage.removeItem(TILES_BOOT_KEY);
-		};
 	});
 
 	// The full (incl. archived) list, only fetched while a pinned parent may
@@ -168,7 +144,6 @@
 	let mounted = $state(false);
 	// Id opened without a navigation of its own (the restored dock).
 	let quietOpen: string | null = null;
-	let tilesOverflow = $state<SessionListItem[]>([]);
 	// Not `page.params`/`page.url`: shallow routing leaves both on the last full
 	// navigation, so they can name a session the address bar no longer shows.
 	const sessionIdFromUrl = (): string | null => {
@@ -332,34 +307,15 @@
 
 
 {#snippet sortControl(menu: boolean)}
-	{#if sp.tiles}
-		<SessionSortMenu
-			{menu}
-			toolbar
-			sort={sp.tileSort.sort}
-			sortDir={sp.tileSort.sortDir}
-			onsort={sp.selectTileSort}
-			label={m.sessions_sort_tiles_label()}
-			journey="tiles-sort"
-		/>
-	{:else}
-		<SessionSortMenu
-			{menu}
-			toolbar
-			sort={sp.sortState.sort}
-			sortDir={sp.sortState.sortDir}
-			onsort={sp.selectDefaultSort}
-			words={(sort) => m.sessions_sort_default_menu({ sort })}
-			label={m.sessions_sort_default_label()}
-			journey="default-sort"
-		/>
-	{/if}
-{/snippet}
-
-{#snippet trailingControls()}
-	<TilesOverflowChip
-		items={tilesOverflow}
-		onOpen={(s) => sp.openSession = s}
+	<SessionSortMenu
+		{menu}
+		toolbar
+		sort={sp.sortState.sort}
+		sortDir={sp.sortState.sortDir}
+		onsort={sp.selectDefaultSort}
+		words={(sort) => m.sessions_sort_default_menu({ sort })}
+		label={m.sessions_sort_default_label()}
+		journey="default-sort"
 	/>
 {/snippet}
 
@@ -367,12 +323,10 @@
 	bind:rawQuery={sp.rawQuery}
 	searchSchema={sp.searchSchema}
 	bind:sections={sp.sections}
+	bind:startedBy={sp.startedBy}
 	labels={sp.allLabels}
 	bind:labelFilter={sp.labelFilter}
 	bind:view={sp.viewMode}
-	tiles={!sp.mobile}
-	sticky={!sp.tiles}
-	flush={sp.tiles}
 	colorBy={sp.colorBy}
 	groupBy={sp.groupBy}
 	onColorBy={sp.setColorBy}
@@ -383,7 +337,6 @@
 	onCancelSelect={sp.list.exitSelect}
 	onNew={sp.dockSide ? undefined : () => sp.showSpawn = true}
 	sort={sortControl}
-	trailing={sp.tiles && tilesOverflow.length ? trailingControls : undefined}
 	onUpdateLabel={sp.updateLabel}
 	onDeleteLabel={sp.deleteLabel}
 	scopeMachine={sp.openSession
@@ -396,27 +349,13 @@
 	<SessionsBulkBar sp={sp} />
 {/if}
 
-{#if sp.tiles}
-	<svelte:boundary onerror={(e) => sp.abandonTiles(e)}>
-		<SessionTiles
-			sessions={sp.tileSessions}
-			onNavigate={(sid) => void sp.navigateToForked(sid)}
-			onFollowup={sp.followUp}
-			onoverflow={(items) => tilesOverflow = items}
-		/>
-		{#snippet failed()}
-			<Callout tone="danger">{m.tiles_failed()}</Callout>
-		{/snippet}
-	</svelte:boundary>
-{:else}
-	<ListBoundary name="session list">
-		<SessionSections
-			sp={sp}
-			pending={pending}
-			machineLiveness={machineLiveness}
-		/>
-	</ListBoundary>
-{/if}
+<ListBoundary name="session list">
+	<SessionSections
+		sp={sp}
+		pending={pending}
+		machineLiveness={machineLiveness}
+	/>
+</ListBoundary>
 
 {#if sp.docks.conversation}
 	<ConversationDock

@@ -34,6 +34,14 @@ pub async fn machine_user<S: SessionsContext>(
     state: &S,
     headers: &axum::http::HeaderMap,
 ) -> Result<Uuid, (StatusCode, Json<ApiError>)> {
+    machine_key(state, headers).await.map(|(user, _)| user)
+}
+
+/// The user and the machine a daemon machine key stands for.
+pub async fn machine_key<S: SessionsContext>(
+    state: &S,
+    headers: &axum::http::HeaderMap,
+) -> Result<(Uuid, Uuid), (StatusCode, Json<ApiError>)> {
     let token = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -44,13 +52,13 @@ pub async fn machine_user<S: SessionsContext>(
     let ctx = state.auth_config().validate(token).await.ok_or_else(|| {
         (StatusCode::UNAUTHORIZED, Json(ApiError { error: "invalid machine key".into() }))
     })?;
-    if ctx.machine_id.is_none() {
+    let Some(machine) = ctx.machine_id else {
         return Err((
             StatusCode::FORBIDDEN,
             Json(ApiError { error: "machine token required".into() }),
         ));
-    }
-    Ok(ctx.user_id)
+    };
+    Ok((ctx.user_id, machine))
 }
 
 /// Same resolution the webui spawn runs, keyed on the child's own launch key,
@@ -79,6 +87,7 @@ pub async fn remember_child_context<S: SessionsContext>(
     } else {
         crate::routes::context::ownership::record(state.pool(), child_key, &scope).await;
     }
+    crate::session_overrides::inherit(state.pool(), child_key, &parent.session_id).await;
     let spawner = state.child_spawner(parent).await;
     state.remember_spawner(child_key, spawner, None).await;
 }

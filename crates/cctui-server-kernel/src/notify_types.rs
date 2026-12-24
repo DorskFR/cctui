@@ -15,6 +15,9 @@ pub mod kind {
     pub const THROTTLED: &str = "notify_throttled";
 }
 
+/// `subject_kind` of a notice about a message held for a cold session.
+pub const HELD_SUBJECT: &str = "held_message";
+
 #[derive(Debug, Clone)]
 pub struct NewNotification {
     pub user_id: Uuid,

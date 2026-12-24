@@ -180,6 +180,11 @@ export class SpeechPlayer {
 		this.next();
 	}
 
+	/** The line being played takes a new speed at once. */
+	paceChanged() {
+		if (this.current) this.current.playbackRate = this.opts.speed?.() ?? 1;
+	}
+
 	private idle(idle: boolean) {
 		this.opts.onIdle?.(idle);
 		for (const fn of this.idleListeners) fn(idle);

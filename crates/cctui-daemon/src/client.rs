@@ -396,6 +396,21 @@ impl ServerClient {
         Ok(serde_json::from_value(Self::peer_json(resp, "CctuiAgentArchive").await?)?)
     }
 
+    pub async fn answer_child(
+        &self,
+        machine_key: &str,
+        session_id: &str,
+        req: &cctui_proto::api::AnswerChildRequest,
+    ) -> anyhow::Result<()> {
+        let url = format!(
+            "{}/api/v1/daemon/sessions/{}/answer-child",
+            self.base_url.trim_end_matches('/'),
+            session_id,
+        );
+        let resp = self.http.post(&url).bearer_auth(machine_key).json(req).send().await?;
+        Self::peer_json(resp, "CctuiAgentAnswer").await.map(|_| ())
+    }
+
     pub async fn detach_child(
         &self,
         machine_key: &str,

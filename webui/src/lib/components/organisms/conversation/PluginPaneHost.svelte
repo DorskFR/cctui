@@ -1,7 +1,7 @@
 <script lang="ts">
 	// Mounts an enabled plugin's pane against the left edge of the conversation
 	// drawer: a fixed column on wide screens, the whole drawer below the mobile
-	// breakpoint. A docked or tiled conversation gives the pane its own place. The resize grip sits on the pane's free (left) edge; the
+	// breakpoint. A docked conversation gives the pane its own place. The resize grip sits on the pane's free (left) edge; the
 	// drawer's own grip owns the shared edge on the right.
 	import { browser } from '$app/env';
 	import { setContext } from 'svelte';
@@ -33,7 +33,7 @@
 		/** Fill the conversation's place instead of standing next to it. */
 		contained?: boolean;
 		/** Set once the pane sits next to an overlay drawer; stays false in a
-		 *  docked or tiled conversation. */
+		 *  docked conversation. */
 		beside?: boolean;
 	} = $props();
 

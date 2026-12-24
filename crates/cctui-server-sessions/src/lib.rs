@@ -3,14 +3,19 @@
 //! domains go through the [`ports`] traits the host implements.
 
 pub mod auto_archive;
+pub mod auto_blocks;
 pub mod auto_followup;
 pub mod auto_resume;
 pub mod bandwidth_watch;
 pub mod brief;
 pub mod cache_bust;
+pub mod child_answers;
+pub mod cold_gate;
+pub mod cold_hold;
 pub mod context;
 pub mod context_full;
 pub mod daemon_checkpoints;
+pub mod deny_rules;
 pub mod detach;
 pub mod followup;
 pub mod followup_op;
@@ -25,14 +30,18 @@ pub mod open_prompts;
 pub mod outbox;
 pub mod outcome;
 pub mod ports;
+pub mod preset_runs;
 pub mod presets;
 pub mod results;
+pub mod room_intents;
 pub mod routes;
 pub mod scheduled_messages;
 pub mod scheduled_spawns;
 pub mod sealed_env;
 pub mod session_emoji;
+pub mod session_overrides;
 pub mod session_viewers;
+pub mod session_voice;
 pub mod spawn_labels;
 pub mod store;
 pub mod targets;
