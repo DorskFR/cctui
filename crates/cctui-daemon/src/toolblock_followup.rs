@@ -280,6 +280,8 @@ fn perform(client: &ServerClient, machine_key: &str, action: Action) {
 }
 
 #[cfg(test)]
+mod every_case;
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;

@@ -9,17 +9,10 @@
 use serde_json::Value;
 
 use crate::hook_policy::shell::{
-    self, BLOCK, Unparseable, basename, is_assignment, shell_command, skip_wrapper_options,
+    self, BLOCK, Runs, SHELLS, Simple, Source, Stdin, Unparseable, Word, basename, joined, parse,
+    passes_stdin, runs, shell_command, shell_source,
 };
 
-const MAX_DEPTH: usize = 8;
-const SHELLS: &[&str] =
-    &["sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "fish", "csh", "tcsh", "pwsh"];
-const KEYWORDS: &[&str] = &["if", "then", "else", "elif", "do", "while", "until", "!", "{", "time"];
-const WRAPPERS: &[&str] = &[
-    "sudo", "doas", "env", "exec", "command", "builtin", "nohup", "nice", "timeout", "stdbuf",
-    "xargs", "setsid", "unbuffer", "busybox", "chrt", "ionice", "taskset",
-];
 /// Interactive whatever their arguments, short of one of their batch flags.
 const FULL_SCREEN: &[(&str, &[&str])] = &[
     ("vi", &["-es", "-Es"]),
@@ -176,100 +169,104 @@ pub fn opened_session(command: &str) -> Result<Option<String>, Unparseable> {
 }
 
 fn check(script: &str, depth: usize) -> Result<Option<String>, Unparseable> {
-    if depth > MAX_DEPTH {
-        return Err(Unparseable);
-    }
-    let parsed = parse(script)?;
-    for cmd in &parsed.commands {
-        if let Some(hit) = check_simple(cmd, depth)? {
+    check_all(&parse(script, depth)?, depth)
+}
+
+fn check_all(commands: &[Simple], depth: usize) -> Result<Option<String>, Unparseable> {
+    for (i, cmd) in commands.iter().enumerate() {
+        if let Some(hit) = check_simple(cmd, &commands[..i], depth)? {
             return Ok(Some(hit));
         }
-    }
-    for nested in &parsed.nested {
-        if let Some(hit) = check(nested, depth + 1)? {
-            return Ok(Some(hit));
+        for inner in cmd.inner() {
+            if let Some(hit) = check_all(inner, depth)? {
+                return Ok(Some(hit));
+            }
         }
     }
     Ok(None)
 }
 
-fn check_simple(cmd: &Simple, depth: usize) -> Result<Option<String>, Unparseable> {
-    let Some((program, args)) = program_and_args(&cmd.words) else { return Ok(None) };
-    let name = basename(program);
+/// Whether stdin comes from a pipe, a file or a heredoc, not the terminal,
+/// also not through a `cat` that reads the terminal itself.
+fn is_fed(cmd: &Simple, before: &[Simple]) -> bool {
+    match (&cmd.stdin, before.split_last()) {
+        (Stdin::Terminal, _) => false,
+        (Stdin::Pipe, Some((previous, before))) if passes_stdin(previous) => {
+            is_fed(previous, before)
+        }
+        _ => true,
+    }
+}
+
+fn check_simple(
+    cmd: &Simple,
+    before: &[Simple],
+    depth: usize,
+) -> Result<Option<String>, Unparseable> {
+    let fed = is_fed(cmd, before);
+    let (program, args) = match runs(&cmd.words) {
+        Runs::Nothing => return Ok(None),
+        Runs::Script(script) => return check(&script, depth + 1),
+        Runs::Shell => return Ok((!fed).then(|| "sudo -s".to_owned())),
+        Runs::Program(program, args) => (program, args),
+    };
+    let name = basename(&program.text);
     if name == "eval" {
-        return check(&args.join(" "), depth + 1);
+        return check(&joined(args), depth + 1);
     }
     if SHELLS.contains(&name) {
-        return check_shell(name, args, cmd.fed, depth);
+        return match shell_source(args) {
+            (_, true) => Ok(Some(format!("{name} -i"))),
+            (Source::Script(script), _) => check(script, depth + 1),
+            (Source::File, _) => Ok(None),
+            (Source::Stdin, _) => Ok((!fed).then(|| name.to_owned())),
+        };
     }
     if let Some((_, batch)) = FULL_SCREEN.iter().find(|(n, _)| *n == name) {
-        let batched = args.iter().any(|a| batch.contains(&a.as_str()));
+        let batched = args.iter().any(|a| batch.contains(&a.text.as_str()));
         return Ok((!batched).then(|| name.to_owned()));
     }
     if CONTAINER_CLIS.contains(&name) {
         return Ok(container_attaches(args).then(|| format!("{name} -i")));
     }
     if let Some(repl) = REPLS.iter().find(|r| r.names.contains(&name)) {
-        return Ok(repl_opens(repl, args, cmd.fed).then(|| name.to_owned()));
+        return Ok(repl_opens(repl, args, fed).then(|| name.to_owned()));
     }
     if is_python(name) {
-        return Ok(repl_opens(&PYTHON, args, cmd.fed).then(|| name.to_owned()));
+        let set = &cmd.words[..cmd.words.len() - args.len()];
+        let inspects = set
+            .iter()
+            .any(|w| w.text.strip_prefix("PYTHONINSPECT=").is_some_and(|value| !value.is_empty()));
+        let args = python_flags(args);
+        return Ok((inspects || repl_opens(&PYTHON, &args, fed)).then(|| name.to_owned()));
     }
     Ok(None)
 }
 
-/// `-i` opens an interactive shell; `-c` runs a script, checked in turn; a
-/// script operand runs it; otherwise the shell reads its stdin.
-fn check_shell(
-    name: &str,
-    args: &[String],
-    fed: bool,
-    depth: usize,
-) -> Result<Option<String>, Unparseable> {
-    let mut it = args.iter();
-    let mut reads_stdin = false;
-    while let Some(arg) = it.next() {
-        let text = arg.as_str();
-        match text {
-            "--" if reads_stdin || it.next().is_none() => break,
-            "--" => return Ok(None),
-            "--interactive" => return Ok(Some(format!("{name} -i"))),
-            "--rcfile" | "--init-file" | "-o" | "+o" | "-O" | "+O" => {
-                it.next();
-                continue;
-            }
-            "-" => {
-                reads_stdin = true;
-                continue;
-            }
-            _ => {}
-        }
-        if text.starts_with("--") {
+/// Python's joined short flags one by one: `-qi` is `-q -i`, `-ic x` is
+/// `-i -c x`. The rest of a flag that takes a value is the value.
+fn python_flags(args: &[Word]) -> Vec<Word> {
+    let mut out = Vec::new();
+    for arg in args {
+        let text = arg.text.as_str();
+        if !text.starts_with('-') || text.starts_with("--") {
+            out.push(Word { text: text.to_owned(), ..Word::default() });
             continue;
         }
-        if text.starts_with('-') || text.starts_with('+') {
-            let flags = text.trim_start_matches(['-', '+']);
-            if flags.contains('c') {
-                return it.next().map_or(Ok(None), |script| check(script, depth + 1));
+        for c in text.chars().skip(1) {
+            out.push(Word { text: format!("-{c}"), ..Word::default() });
+            if "cmWXQ".contains(c) {
+                break;
             }
-            if text.starts_with('-') && flags.contains('i') {
-                return Ok(Some(format!("{name} -i")));
-            }
-            reads_stdin |= flags.contains('s');
-            continue;
         }
-        if !reads_stdin {
-            return Ok(None);
-        }
-        break;
     }
-    Ok((!fed).then(|| name.to_owned()))
+    out
 }
 
-fn repl_opens(repl: &Repl, args: &[String], fed: bool) -> bool {
+fn repl_opens(repl: &Repl, args: &[Word], fed: bool) -> bool {
     let mut operands = 0;
-    for arg in args {
-        let key = arg.split_once('=').map_or(arg.as_str(), |(k, _)| k);
+    for arg in args.iter().map(|w| w.text.as_str()) {
+        let key = arg.split_once('=').map_or(arg, |(k, _)| k);
         if repl.interactive.contains(&key) {
             return true;
         }
@@ -289,9 +286,9 @@ fn repl_opens(repl: &Repl, args: &[String], fed: bool) -> bool {
     !fed
 }
 
-fn container_attaches(args: &[String]) -> bool {
+fn container_attaches(args: &[Word]) -> bool {
     args.iter().any(|a| {
-        let a = a.as_str();
+        let a = a.text.as_str();
         matches!(a, "attach" | "--interactive" | "--stdin" | "--interactive=true" | "--stdin=true")
             || (a.len() > 1
                 && a.starts_with('-')
@@ -306,385 +303,15 @@ fn is_python(name: &str) -> bool {
     rest.is_some_and(|r| r.chars().all(|c| c.is_ascii_digit() || c == '.'))
 }
 
-fn program_and_args(words: &[String]) -> Option<(&str, &[String])> {
-    let mut i = 0;
-    while let Some(word) = words.get(i) {
-        let text = word.as_str();
-        if is_assignment(text) || KEYWORDS.contains(&text) {
-            i += 1;
-            continue;
-        }
-        let name = basename(text);
-        if !WRAPPERS.contains(&name) {
-            return Some((text, &words[i + 1..]));
-        }
-        if name == "command" && words.get(i + 1).is_some_and(|w| w == "-v" || w == "-V") {
-            return None;
-        }
-        i = skip_wrapper_options(words, i + 1, wrapper_arg_flags(name));
-    }
-    None
-}
-
-fn wrapper_arg_flags(wrapper: &str) -> &'static [&'static str] {
-    match wrapper {
-        "sudo" | "doas" => &["-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U"],
-        "xargs" => &["-I", "-n", "-P", "-L", "-s", "-d", "-E", "-a"],
-        "env" => &["-u", "-C"],
-        "timeout" => &["-k", "-s"],
-        "nice" | "ionice" => &["-n", "-c"],
-        "taskset" => &["-c"],
-        _ => &[],
-    }
-}
-
-#[derive(Debug, Default)]
-struct Simple {
-    words: Vec<String>,
-    /// Stdin comes from a pipe, a file or a heredoc, not the terminal.
-    fed: bool,
-}
-
-#[derive(Default)]
-struct Parsed {
-    commands: Vec<Simple>,
-    /// Command and process substitution bodies, checked as scripts.
-    nested: Vec<String>,
-}
-
-struct Lexer<'a> {
-    chars: &'a [char],
-    pos: usize,
-    out: Parsed,
-    current: Simple,
-    word: Option<String>,
-    skip_word: bool,
-    heredocs: Vec<(String, bool)>,
-}
-
-fn parse(script: &str) -> Result<Parsed, Unparseable> {
-    let chars: Vec<char> = script.chars().collect();
-    let mut lexer = Lexer {
-        chars: &chars,
-        pos: 0,
-        out: Parsed::default(),
-        current: Simple::default(),
-        word: None,
-        skip_word: false,
-        heredocs: Vec::new(),
-    };
-    while let Some(c) = lexer.peek() {
-        lexer.step(c)?;
-    }
-    lexer.end_command(false);
-    Ok(lexer.out)
-}
-
-impl Lexer<'_> {
-    fn peek(&self) -> Option<char> {
-        self.chars.get(self.pos).copied()
-    }
-
-    fn peek_at(&self, offset: usize) -> Option<char> {
-        self.chars.get(self.pos + offset).copied()
-    }
-
-    fn word(&mut self) -> &mut String {
-        self.word.get_or_insert_with(String::new)
-    }
-
-    fn end_word(&mut self) {
-        if let Some(word) = self.word.take() {
-            if std::mem::take(&mut self.skip_word) {
-                return;
-            }
-            self.current.words.push(word);
-        }
-    }
-
-    fn end_command(&mut self, piped_next: bool) {
-        self.end_word();
-        let done = std::mem::take(&mut self.current);
-        if !done.words.is_empty() {
-            self.out.commands.push(done);
-        }
-        self.current.fed = piped_next;
-    }
-
-    fn step(&mut self, c: char) -> Result<(), Unparseable> {
-        match c {
-            ' ' | '\t' => {
-                self.pos += 1;
-                self.end_word();
-            }
-            '\n' => {
-                self.pos += 1;
-                self.end_command(false);
-                self.skip_heredoc_bodies();
-            }
-            ';' | '(' | ')' | '&' => {
-                self.pos += 1;
-                self.end_command(false);
-            }
-            '|' => {
-                let or = self.peek_at(1) == Some('|');
-                self.pos += if or { 2 } else { 1 };
-                if self.peek() == Some('&') {
-                    self.pos += 1;
-                }
-                self.end_command(!or);
-            }
-            '<' | '>' | '$' if self.peek_at(1) == Some('(') => {
-                self.pos += 2;
-                self.substitution(')')?;
-            }
-            '<' => self.input_redirect(),
-            '>' => self.output_redirect(),
-            '#' if self.word.is_none() => {
-                while self.peek().is_some_and(|c| c != '\n') {
-                    self.pos += 1;
-                }
-            }
-            '\'' => self.single_quoted()?,
-            '"' => self.double_quoted()?,
-            '\\' => self.escaped(),
-            '`' => {
-                self.pos += 1;
-                self.substitution('`')?;
-            }
-            _ => {
-                self.pos += 1;
-                self.word().push(c);
-            }
-        }
-        Ok(())
-    }
-
-    /// A pending all-digit word is the redirect's file descriptor.
-    fn drop_fd_word(&mut self) {
-        let is_fd = |w: &str| !w.is_empty() && w.bytes().all(|b| b.is_ascii_digit());
-        if self.word.as_deref().is_some_and(is_fd) {
-            self.word = None;
-        }
-        self.end_word();
-    }
-
-    fn input_redirect(&mut self) {
-        self.drop_fd_word();
-        self.current.fed = true;
-        self.pos += 1;
-        if self.peek() != Some('<') {
-            if self.peek() == Some('&') {
-                self.pos += 1;
-            }
-            self.skip_word = true;
-            return;
-        }
-        self.pos += 1;
-        if self.peek() == Some('<') {
-            self.pos += 1;
-            self.skip_word = true;
-            return;
-        }
-        let strip_tabs = self.peek() == Some('-');
-        if strip_tabs {
-            self.pos += 1;
-        }
-        while matches!(self.peek(), Some(' ' | '\t')) {
-            self.pos += 1;
-        }
-        let mut delimiter = String::new();
-        while let Some(c) = self.peek() {
-            if matches!(c, ' ' | '\t' | '\n' | ';' | '|' | '&' | '<' | '>' | '(' | ')') {
-                break;
-            }
-            self.pos += 1;
-            if !matches!(c, '\'' | '"' | '\\') {
-                delimiter.push(c);
-            }
-        }
-        self.heredocs.push((delimiter, strip_tabs));
-    }
-
-    fn output_redirect(&mut self) {
-        self.drop_fd_word();
-        self.pos += 1;
-        while matches!(self.peek(), Some('>' | '|')) {
-            self.pos += 1;
-        }
-        if self.peek() == Some('&') {
-            self.pos += 1;
-            if self.peek().is_some_and(|c| c.is_ascii_digit() || c == '-') {
-                while self.peek().is_some_and(|c| c.is_ascii_digit() || c == '-') {
-                    self.pos += 1;
-                }
-                return;
-            }
-        }
-        self.skip_word = true;
-    }
-
-    fn skip_heredoc_bodies(&mut self) {
-        for (delimiter, strip_tabs) in std::mem::take(&mut self.heredocs) {
-            while self.pos < self.chars.len() {
-                let start = self.pos;
-                while self.peek().is_some_and(|c| c != '\n') {
-                    self.pos += 1;
-                }
-                let line: String = self.chars[start..self.pos].iter().collect();
-                if self.peek() == Some('\n') {
-                    self.pos += 1;
-                }
-                let line = if strip_tabs { line.trim_start_matches('\t') } else { line.as_str() };
-                if line == delimiter {
-                    break;
-                }
-            }
-        }
-    }
-
-    fn escaped(&mut self) {
-        self.pos += 1;
-        match self.peek() {
-            Some('\n') => self.pos += 1,
-            Some(c) => {
-                self.pos += 1;
-                self.word().push(c);
-            }
-            None => {}
-        }
-    }
-
-    fn single_quoted(&mut self) -> Result<(), Unparseable> {
-        self.pos += 1;
-        self.word();
-        while let Some(c) = self.peek() {
-            self.pos += 1;
-            if c == '\'' {
-                return Ok(());
-            }
-            self.word().push(c);
-        }
-        Err(Unparseable)
-    }
-
-    fn double_quoted(&mut self) -> Result<(), Unparseable> {
-        self.pos += 1;
-        self.word();
-        while let Some(c) = self.peek() {
-            match c {
-                '"' => {
-                    self.pos += 1;
-                    return Ok(());
-                }
-                '\\' => {
-                    self.pos += 1;
-                    if let Some(next) = self.peek() {
-                        self.pos += 1;
-                        if !matches!(next, '"' | '\\' | '$' | '`') {
-                            self.word().push('\\');
-                        }
-                        self.word().push(next);
-                    }
-                }
-                '$' if self.peek_at(1) == Some('(') => {
-                    self.pos += 2;
-                    self.substitution(')')?;
-                }
-                '`' => {
-                    self.pos += 1;
-                    self.substitution('`')?;
-                }
-                _ => {
-                    self.pos += 1;
-                    self.word().push(c);
-                }
-            }
-        }
-        Err(Unparseable)
-    }
-
-    /// Captures a substitution body up to its `close`, for a separate check.
-    fn substitution(&mut self, close: char) -> Result<(), Unparseable> {
-        let start = self.pos;
-        let mut depth = 0usize;
-        let mut quote: Option<char> = None;
-        while let Some(c) = self.peek() {
-            self.pos += 1;
-            match (quote, c) {
-                (Some('\''), '\'') | (Some('"'), '"') => quote = None,
-                (None, '\'' | '"') if close != '`' => quote = Some(c),
-                (None, '\\') => self.pos += 1,
-                (None, '(') if close == ')' => depth += 1,
-                (None, c) if c == close && depth == 0 => {
-                    let body: String = self.chars[start..self.pos - 1].iter().collect();
-                    self.out.nested.push(body);
-                    self.word().push_str("$()");
-                    return Ok(());
-                }
-                (None, ')') => depth = depth.saturating_sub(1),
-                _ => {}
-            }
-        }
-        Err(Unparseable)
-    }
-}
-
+#[cfg(test)]
+mod every_case;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hook_policy::shell::MAX_DEPTH;
 
     fn opens(command: &str) -> Option<String> {
         opened_session(command).unwrap_or_else(|_| panic!("unparseable: {command}"))
-    }
-
-    #[test]
-    fn interactive_shells_are_refused() {
-        for command in [
-            "bash -i",
-            "bash",
-            "sh",
-            "/bin/zsh -il",
-            "exec bash --login -i",
-            "env TERM=xterm bash",
-            "sudo -u root bash",
-            "cd /repo && bash -i",
-            "bash --interactive",
-            "bash -s",
-            "busybox sh",
-            "timeout 300 bash -i",
-            "bash -c 'bash -i'",
-            "sh -c \"python3\"",
-            "eval bash -i",
-            "echo $(bash -i)",
-            "x=`zsh -i`",
-            "bash -i 2>&1",
-            "bash 2>/dev/null",
-        ] {
-            assert!(opens(command).is_some(), "{command}");
-        }
-    }
-
-    #[test]
-    fn shells_that_run_a_script_pass() {
-        for command in [
-            "bash -c 'ls -la'",
-            "bash script.sh",
-            "bash -e ./build.sh --flag",
-            "sh -- run.sh",
-            "echo ls | bash",
-            "curl -s https://x | sh -s -- --yes",
-            "bash < setup.sh",
-            "bash <<'EOF'\nls\nless README\nEOF",
-            "bash <<-EOF\n\tvim\n\tEOF\necho done",
-            "bash <<< 'ls'",
-            "command -v bash",
-            "git status; cargo test",
-            "ls -la # bash -i",
-            "echo 'bash -i'",
-        ] {
-            assert_eq!(opens(command), None, "{command}");
-        }
     }
 
     #[test]
@@ -708,30 +335,6 @@ mod tests {
             "ghci",
         ] {
             assert!(opens(command).is_some(), "{command}");
-        }
-    }
-
-    #[test]
-    fn repls_running_a_script_or_fed_input_pass() {
-        for command in [
-            "python3 script.py",
-            "python3 -c 'print(1)'",
-            "python -m pytest -q",
-            "python3 - <<'EOF'\nimport os\nless = 1\nEOF",
-            "echo 1 | python3",
-            "node build.js",
-            "node -e 'console.log(1)'",
-            "deno run main.ts",
-            "ruby -e 'puts 1'",
-            "perl -ne 'print' file",
-            "psql -c 'select 1' mydb",
-            "mysql -e 'show tables' db",
-            "psql mydb < schema.sql",
-            "sqlite3 app.db 'select 1'",
-            "python3 --version",
-            "pythonic-tool run",
-        ] {
-            assert_eq!(opens(command), None, "{command}");
         }
     }
 
