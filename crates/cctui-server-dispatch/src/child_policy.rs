@@ -1,5 +1,4 @@
 //! Capability checks and atomic reservations for child execution trees.
-use crate::context::DispatchCore;
 use axum::http::StatusCode;
 use cctui_proto::adapter::PermissionMode;
 use cctui_proto::api::{SpawnCapability, SpawnChildRequest};

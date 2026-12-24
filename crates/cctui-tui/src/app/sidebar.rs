@@ -24,7 +24,7 @@ pub struct Sidebar {
 pub enum SidebarAction {
     Toggle,
     Close,
-    Move(isize),
+    Move(i32),
     OpenChild,
     OpenParent,
     OpenNext,

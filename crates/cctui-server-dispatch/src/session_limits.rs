@@ -18,7 +18,6 @@
 use crate::context::DispatchCore;
 use std::collections::BTreeMap;
 
-use axum::http::StatusCode;
 use chrono::Utc;
 use uuid::Uuid;
 
@@ -237,17 +236,16 @@ pub async fn inspect(
     q: &LimitsQuery,
 ) -> Result<SessionLimits, AppError> {
     let Some(session) = session_row(state.child_state().pool(), session_id).await? else {
-        return Err(deny(StatusCode::NOT_FOUND, "calling session not found"));
+        return Err(AppError::not_found("calling session not found"));
     };
     if session.user_id != Some(caller) {
-        return Err(deny(StatusCode::FORBIDDEN, "session belongs to another user"));
+        return Err(AppError::forbidden("session belongs to another user"));
     }
     let SessionRow { model: current_model, soft_limit_reason, soft_limit_key, .. } = session;
 
     let binding = binding_for(state.child_state().pool(), session_id).await?;
     let Some(binding) = binding else {
-        return Err(deny(
-            StatusCode::NOT_FOUND,
+        return Err(AppError::not_found(
             "this session has no cctui gateway token, so no account limits apply to it — it is \
              not proxied through cctui (an unbound or non-proxied adapter). Nothing is capping \
              it on cctui's side.",

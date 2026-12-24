@@ -124,7 +124,7 @@ pub enum ControlsAction {
     Resumed(Option<String>),
     OpenModelPicker,
     ClosePicker,
-    PickerMove(isize),
+    PickerMove(i32),
     PickerColumn(PickerColumn),
     ModelsLoaded(Box<HarnessModels>),
     PickerApply,

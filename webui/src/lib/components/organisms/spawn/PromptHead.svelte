@@ -36,7 +36,7 @@
 	.prompt-label {
 		white-space: nowrap;
 		font-size: var(--fs-sm);
-		font-weight: var(--fw-medium);
+		font-weight: var(--fw-semibold);
 		color: var(--text-muted);
 	}
 	.prompt-tools {
