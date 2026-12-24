@@ -270,14 +270,6 @@ fn account_switch_parity() {
     }
 }
 
-fn indices(v: &Value) -> Vec<usize> {
-    v.as_array()
-        .expect("a list")
-        .iter()
-        .map(|i| usize::try_from(i.as_u64().expect("an index")).expect("fits"))
-        .collect()
-}
-
 #[test]
 fn images_parity() {
     use cctui_clientcore::images;
