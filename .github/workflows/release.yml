@@ -279,7 +279,7 @@ jobs:
         if: matrix.os == 'linux'
         uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
-          tool: cargo-zigbuild
+          tool: cargo-zigbuild,cargo-auditable
 
       # One invocation for every musl binary: separate `-p` runs unify features
       # differently and rebuild most of the dependency graph twice.
@@ -331,6 +331,9 @@ jobs:
           shared-key: release-aarch64-apple-darwin
           save-if: ${{ env.SAVE_RUST_CACHE }}
 
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
+        with:
+          tool: cargo-auditable
       - name: Build binaries (offline sqlx)
         env:
           SQLX_OFFLINE: "true"
@@ -379,6 +382,9 @@ jobs:
         with:
           shared-key: release-server
           save-if: ${{ env.SAVE_RUST_CACHE }}
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
+        with:
+          tool: cargo-auditable
       - name: Build cctui-server for the image
         env:
           SQLX_OFFLINE: "true"
@@ -390,12 +396,20 @@ jobs:
           retention-days: 1
           path: image-bins/
 
-
   # Published last, once every image passed its scan and is tagged: a published
   # release is what the next one carries unchanged components from. A failed
   # scan skips images-push rather than failing it, hence the explicit success.
   release:
-    needs: [meta, ci-green, plugin-catalog, ci-bins, build, build-darwin, images-push]
+    needs:
+      [
+        meta,
+        ci-green,
+        plugin-catalog,
+        ci-bins,
+        build,
+        build-darwin,
+        images-push,
+      ]
     if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && needs.ci-green.result == 'success' && needs.images-push.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
@@ -762,7 +776,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: [cctui, cctui-worker, cctui-dispatcher-kube, cctui-orchestrator, cctui-ui]
+        image:
+          [
+            cctui,
+            cctui-worker,
+            cctui-dispatcher-kube,
+            cctui-orchestrator,
+            cctui-ui,
+          ]
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
