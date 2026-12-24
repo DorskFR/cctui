@@ -4334,10 +4334,10 @@ mod tests {
         let mut out = Vec::new();
         let joined = start_or_join(&ctx_for(&base, "parent-l"), &call.kind, &mut out).await;
         assert!(matches!(joined, Joined::Waiting { .. }));
-        let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 2);
-        assert!(seen[0]["call_id"].is_string());
-        assert_eq!(seen[0], seen[1]);
+        let sent = seen.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2);
+        assert!(sent[0]["call_id"].is_string());
+        assert_eq!(sent[0], sent[1]);
     }
 
     #[tokio::test]

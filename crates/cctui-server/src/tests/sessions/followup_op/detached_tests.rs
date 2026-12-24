@@ -261,3 +261,24 @@ async fn a_call_whose_server_died_before_the_launch_starts_its_child_on_the_repe
     assert!(matches!(frames.try_recv(), Ok(DaemonFrameDown::Command { .. })));
     cleanup(&f).await;
 }
+
+#[tokio::test]
+async fn a_prompt_to_an_archived_child_is_answered_at_once() {
+    let Some(f) = fixture("prompt_archived_child").await else { return };
+    let child =
+        child_of(&f, &f.source, "archived", serde_json::json!({"relation": "subagent"})).await;
+    let mut frames = daemon(&f);
+    let prompt = MessageChildRequest {
+        session_id: child.clone(),
+        prompt: "go on".into(),
+        ..Default::default()
+    };
+    let refused =
+        child_exec::message_child(&f.state, f.user, &f.source, &prompt).await.unwrap_err();
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    for way_on in ["archived", "new child", "CctuiHistory", "follow-up"] {
+        assert!(refused.message().contains(way_on), "{}", refused.message());
+    }
+    assert!(frames.try_recv().is_err(), "nothing goes to the daemon to be lost there");
+    cleanup(&f).await;
+}

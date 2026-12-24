@@ -801,17 +801,17 @@ pub async fn resolve_child_adapter(
     parent: &Parent,
     child: &str,
 ) -> Result<String, AppError> {
-    type ChildRow = (Option<String>, Option<Uuid>, Option<String>, bool);
+    type ChildRow = (Option<String>, Option<Uuid>, Option<String>, bool, bool);
     let row: Option<ChildRow> = sqlx::query_as(
         "SELECT parent_id, machine_uuid, adapter_id, \
-                COALESCE(metadata->>'relation', '') = 'detached' \
+                COALESCE(metadata->>'relation', '') = 'detached', status = 'archived' \
            FROM sessions WHERE id = $1 AND user_id = $2",
     )
     .bind(child)
     .bind(caller)
     .fetch_optional(pool)
     .await?;
-    let Some((child_parent, child_machine, adapter_id, detached)) = row else {
+    let Some((child_parent, child_machine, adapter_id, detached, archived)) = row else {
         return Err(deny(StatusCode::NOT_FOUND, "child session not found"));
     };
     if child_parent.as_deref() != Some(parent.session_id.as_str()) {
@@ -822,6 +822,14 @@ pub async fn resolve_child_adapter(
             StatusCode::CONFLICT,
             "the session is detached: it is the user's own now. Use CctuiSend to talk to it and \
              CctuiHistory to read it.",
+        ));
+    }
+    if archived {
+        return Err(deny(
+            StatusCode::CONFLICT,
+            "the child is archived and takes no more prompts. Start a new child and give it what \
+             it needs (CctuiHistory still reads the old one), or ask the user for a follow-up of \
+             the archived session, which carries its conversation along.",
         ));
     }
     if child_machine.is_none() {

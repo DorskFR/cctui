@@ -1159,37 +1159,55 @@ async fn refetch_labels(server: &Client) -> Vec<Action> {
 /// Read, merge, write. The read is taken here rather than reused from startup
 /// so a key the web UI changed meanwhile is not reverted, and a read that fails
 /// cancels the write instead of replacing the row from the patch alone.
+/// Another client may save between the read and the write; the patch is then
+/// merged into its copy, once.
 async fn save_settings(server: &Client, patch: serde_json::Value) -> Vec<Action> {
-    // The version travels with the body from the same read the body is merged
-    // into, so a server that has moved its settings version on is handed its
-    // own number back rather than a stale constant.
-    let (fresh, version) = match server.settings().await {
-        Ok(payload) => (Some(payload.data), payload.version),
+    match write_settings(server, patch.clone()).await {
+        Ok(actions) => actions,
+        Err(_) => write_settings(server, patch).await.unwrap_or_else(settings_not_saved),
+    }
+}
+
+fn settings_not_saved(e: cctui_client::ClientError) -> Vec<Action> {
+    tracing::warn!(%e, "cannot save the settings");
+    vec![
+        Action::SettingsWriteFailed,
+        Action::Toast(Level::Warn, "could not save your settings".to_owned()),
+    ]
+}
+
+/// `Err` only for a write that lost to another one.
+async fn write_settings(
+    server: &Client,
+    patch: serde_json::Value,
+) -> Result<Vec<Action>, cctui_client::ClientError> {
+    // Version and revision travel with the body from the same read the body is
+    // merged into, so a server that has moved its settings version on is handed
+    // its own number back rather than a stale constant.
+    let (fresh, version, revision) = match server.settings().await {
+        Ok(payload) => (Some(payload.data), payload.version, payload.revision),
         Err(e) => {
             tracing::warn!(%e, "cannot read the settings to merge into");
-            (None, SETTINGS_VERSION)
+            (None, SETTINGS_VERSION, None)
         }
     };
     let body = match crate::app::settings_write::plan(fresh, patch) {
         crate::app::settings_write::WritePlan::Put(body) => body,
         crate::app::settings_write::WritePlan::Refuse => {
-            return vec![
+            return Ok(vec![
                 Action::SettingsWriteFailed,
                 Action::Toast(
                     Level::Warn,
                     "could not read your settings — nothing was saved".to_owned(),
                 ),
-            ];
+            ]);
         }
     };
-    if let Err(e) = server.put_settings(version, body.clone()).await {
-        tracing::warn!(%e, "cannot save the settings");
-        return vec![
-            Action::SettingsWriteFailed,
-            Action::Toast(Level::Warn, "could not save your settings".to_owned()),
-        ];
+    match server.put_settings(version, body.clone(), revision).await {
+        Ok(_) => Ok(vec![Action::SettingsSaved(Box::new(body))]),
+        Err(e @ cctui_client::ClientError::Status { status: 409 | 428, .. }) => Err(e),
+        Err(e) => Ok(settings_not_saved(e)),
     }
-    vec![Action::SettingsSaved(Box::new(body))]
 }
 
 /// Why the machines list is empty, in the words the view shows. A 403 is worth
@@ -1359,7 +1377,7 @@ mod tests {
     async fn a_send_dropped_on_a_full_queue_is_failed_not_forgotten() {
         let (tx, _held) = tokio::sync::mpsc::channel::<Effect>(1);
         let (notify, mut actions) = tokio::sync::mpsc::channel::<Action>(4);
-        let effects = Effects { tx, notify };
+        let effects = Effects { tx, notify, features: FeatureSet::all() };
 
         let send = || Effect::SendMessage {
             send_id: 7,
@@ -1610,7 +1628,7 @@ mod tests {
     async fn a_dropped_effect_is_reported_instead_of_vanishing() {
         let (tx, _held) = tokio::sync::mpsc::channel::<Effect>(1);
         let (notify, mut actions) = tokio::sync::mpsc::channel::<Action>(4);
-        let effects = Effects { tx, notify };
+        let effects = Effects { tx, notify, features: FeatureSet::all() };
 
         // Fills the one slot, then overflows: nothing is draining this queue.
         effects.dispatch(Effect::RefreshSessions);
