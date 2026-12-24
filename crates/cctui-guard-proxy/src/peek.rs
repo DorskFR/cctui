@@ -95,7 +95,7 @@ pub fn extract_http_host(data: &[u8]) -> Option<String> {
         if line.is_empty() {
             break; // end of headers
         }
-        if line.len() >= HP.len() && line[..HP.len()].eq_ignore_ascii_case(HP) {
+        if line.get(..HP.len()).is_some_and(|name| name.eq_ignore_ascii_case(HP)) {
             let mut host = line[HP.len()..].trim().to_string();
             // Strip a port the client put in the Host header (unless bracketed IPv6).
             if !host.contains(']')
@@ -121,11 +121,13 @@ mod tests {
 
     #[test]
     fn extract_http_host_cases() {
-        let cases: [(&str, Option<&str>); 6] = [
+        let cases: [(&str, Option<&str>); 7] = [
             ("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n", Some("example.com")),
             ("POST /x HTTP/1.1\r\nHost: example.com:8080\r\n\r\n", Some("example.com")),
             ("GET / HTTP/1.1\r\nhOsT:  foo.bar \r\n\r\n", Some("foo.bar")),
             ("GET / HTTP/1.1\r\nAccept: */*\r\n\r\n", None),
+            // "é" spans the byte where the header name would end.
+            ("GET / HTTP/1.1\r\nabcdé: x\r\nHost: foo.bar\r\n\r\n", Some("foo.bar")),
             ("\x16\x03\x01\x00\x50binarygarbage", None),
             ("", None),
         ];
