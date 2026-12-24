@@ -1361,12 +1361,16 @@ codex_mcp_toml() {
 phase_codex_package() {
     [ -n "${CODEX_PACKAGE_DIR:-}" ] && [ -x "$CODEX_PACKAGE_DIR/codex" ] || return 0
     _cfgdir="${CODEX_HOME:-/home/${WORKER_USER}/.codex}"
-    _standalone="$_cfgdir/packages/standalone"
-    [ -e "$_standalone/current" ] && return 0
-    mkdir -p "$_standalone"
-    ln -s "$CODEX_PACKAGE_DIR" "$_standalone/current"
+    # Without a selected package codex copies its own, 0.5 GB, into the home. A
+    # link that leaves `releases/` also keeps its updater from running.
+    for _owner in standalone app-server-daemon; do
+        _current="$_cfgdir/packages/$_owner/current"
+        [ -e "$_current" ] && continue
+        mkdir -p "${_current%/*}"
+        ln -s "$CODEX_PACKAGE_DIR" "$_current"
+        log "codex: package linked ($_current -> $CODEX_PACKAGE_DIR)"
+    done
     chown -R "${WORKER_UID}:${WORKER_UID}" "$_cfgdir" 2>/dev/null || true
-    log "codex: standalone package linked ($_standalone/current -> $CODEX_PACKAGE_DIR)"
 }
 
 phase_codex_config() {
