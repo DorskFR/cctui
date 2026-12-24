@@ -344,6 +344,9 @@ async fn roster(pool: &sqlx::PgPool, user_id: Uuid) -> Result<Vec<Named>, sqlx::
 mod tests {
     use super::*;
 
+    /// A sweep takes the kept messages of every test.
+    static SWEEPS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn only_the_users_own_open_sessions_can_be_named() {
         let Some(url) = crate::routes::gateway::test_db_url("voice_roster") else { return };
@@ -401,11 +404,75 @@ mod tests {
         assert_eq!(named, [("Backlog".to_owned(), false), ("Garden".to_owned(), true)]);
     }
 
+    #[tokio::test]
+    async fn a_voice_conversation_reaches_the_users_own_sessions_only() {
+        use cctui_server_kernel::auth::Scope;
+        use cctui_server_voice::VoiceBackend;
+        use cctui_server_voice::desk::Desk;
+
+        let Some(url) = crate::routes::gateway::test_db_url("voice_two_users") else { return };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&url)
+            .await
+            .expect("connect test db");
+        let seed = async || {
+            use cctui_server_sessions::routes::daemon::test_support::seed_session;
+            let (_, id) = seed_session(&pool, "claude-code", "anthropic").await;
+            let owner: Uuid = sqlx::query_scalar(
+                "WITH m AS (INSERT INTO machines (id, user_id, name, key_hash) \
+                            SELECT gen_random_uuid(), user_id, 'voice-two', 'voice-two-' || id \
+                              FROM sessions WHERE id = $1 RETURNING id) \
+                 UPDATE sessions SET machine_uuid = m.id FROM m WHERE sessions.id = $1 \
+                 RETURNING sessions.user_id",
+            )
+            .bind(&id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            (owner, id)
+        };
+        let ((me, mine), (_, theirs)) = (seed().await, seed().await);
+        let ctx = AuthContext {
+            user_id: me,
+            key_id: Uuid::new_v4(),
+            machine_id: None,
+            scopes: [Scope::Read, Scope::Spawn].into_iter().collect(),
+            expires_at: None,
+        };
+        let client = SpeechClient::new(reqwest::Client::new(), SpeechConfig::default(), None);
+        let desk =
+            Desk::new(Named { id: mine.clone(), name: "Mine".into(), helper: false }, Vec::new());
+        let state = AppState::for_test(pool.clone());
+        let (backend, _following) =
+            cctui_server_voice::backend(state, mine.clone(), ctx, client, desk);
+
+        assert!(backend.permits(&mine).await);
+        assert!(!backend.permits(&theirs).await);
+        let _ = backend.interrupt(Some(mine.clone())).await;
+        assert!(backend.interrupt(Some(theirs.clone())).await.unwrap_err().contains("403"));
+        assert!(backend.send_message(Some(theirs.clone()), "Hi".into()).await.is_err());
+        let interrupted: Vec<String> = sqlx::query_scalar(
+            "SELECT session_id FROM events WHERE kind = 'session.interrupted' \
+                AND session_id = ANY($1)",
+        )
+        .bind([&mine, &theirs])
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(interrupted, std::slice::from_ref(&mine));
+        // Nobody relays here, so a session that is followed is waited for.
+        let brief = std::time::Duration::from_millis(500);
+        assert!(tokio::time::timeout(brief, backend.follow(theirs)).await.is_ok());
+        assert!(!backend.permits("another").await, "nor one that does not exist");
+    }
+
     /// Nothing in this process waits for the message: it was kept by a server
     /// that restarted while the follow-up was starting.
     #[tokio::test]
     async fn a_message_kept_through_a_restart_is_delivered_once() {
         let Some(url) = crate::routes::gateway::test_db_url("voice_kept") else { return };
+        let _alone = SWEEPS.lock().await;
         let pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(4)
             .connect(&url)
@@ -516,6 +583,7 @@ mod tests {
     #[tokio::test]
     async fn a_message_another_pod_took_without_answering_is_not_sent_again() {
         let Some(url) = crate::routes::gateway::test_db_url("voice_unanswered") else { return };
+        let _alone = SWEEPS.lock().await;
         let pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(2)
             .connect(&url)

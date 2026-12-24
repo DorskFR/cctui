@@ -13,6 +13,7 @@ mod engine;
 mod mainline;
 mod resume;
 pub mod routes;
+mod similar;
 pub mod speech;
 pub mod text;
 
@@ -34,19 +35,20 @@ use tracing::Instrument;
 
 use crate::context::VoiceContext;
 use crate::desk::{Desk, Named, SharedDesk, other_voices};
-use crate::resume::{Claim, Conversations};
+use crate::resume::{Claim, Conversations, Floor};
 use crate::speech::{SpeechClient, SpeechError, SttStream};
 use cctui_server_kernel::auth::{AuthContext, Keepalive, KeyKind, SocketCredential};
 use cctui_server_kernel::bus::{VOICE_WATCH_REFRESH, VoiceEvent};
 pub use engine::{
-    AudioStream, Block, Delivery, Heir, Inbound, MERGE_GRACE, Outbound, Prefs, Signal,
-    VoiceBackend, picked_language, run_voice_loop,
+    AudioStream, Block, Delivery, Heir, Inbound, MERGE_GRACE, Outbound, Parting, Prefs, Queued,
+    Signal, VoiceBackend, picked_language, run_voice_loop,
 };
 use text::{UTTERANCE_SAMPLE_RATE, pcm16_to_wav};
 
 /// Well over the longest utterance an old browser sends whole; new ones
 /// stream parts of at most [`audio::MAX_CHUNK_BYTES`].
 const MAX_WS_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_DEVICE_CHARS: usize = 60;
 const KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(20);
 /// Half a second of silence: enough for the speech service to load its model.
 const WARM_UP_SILENCE: [u8; 16_000] = [0; 16_000];
@@ -127,7 +129,7 @@ pub async fn voice_ws<S: VoiceContext>(
 
 /// Speech through the instance speech service, the session through the same
 /// reply and interrupt paths as the typed UI.
-struct ServerBackend<S> {
+pub struct ServerBackend<S> {
     state: S,
     session_id: String,
     ctx: AuthContext,
@@ -194,11 +196,38 @@ impl<S: VoiceContext> VoiceBackend for ServerBackend<S> {
         fields(code.function.name = "interrupt", session_id = %self.session_id),
     )]
     async fn interrupt(&self, to: Option<String>) -> Result<(), String> {
+        let to = to.as_deref().unwrap_or(&self.session_id);
+        if !self.permits(to).await {
+            return Err(StatusCode::FORBIDDEN.to_string());
+        }
         self.state
-            .dispatch_interrupt(to.as_deref().unwrap_or(&self.session_id), self.ctx.user_id)
+            .dispatch_interrupt(to, self.ctx.user_id)
             .await
             .map(|_| ())
             .map_err(|e| e.to_string())
+    }
+
+    fn speaks(
+        &self,
+        conversation: &str,
+        ticket: Option<i64>,
+        device: Option<String>,
+    ) -> Option<Floor> {
+        let scope = self.ctx.user_id.to_string();
+        let device = device.map(|d| d.chars().take(MAX_DEVICE_CHARS).collect());
+        Some(Conversations::shared(self.state.bus()).speak(&scope, conversation, ticket, device))
+    }
+
+    fn publish(&self, event: Parting) {
+        let scope = self.ctx.user_id.to_string();
+        self.state.bus().publish_voice(match event {
+            Parting::Lines { session: session_id, heard, lines } => {
+                VoiceEvent::HandOff { scope, session_id, heard, lines }
+            }
+            Parting::Queued(Queued { id: note_id, session_id, text, urgent, replaces }) => {
+                VoiceEvent::Queued { session_id, note_id, text, urgent, replaces }
+            }
+        });
     }
 
     async fn take_over(&self, conversation: &str, utterances: u32, again: bool) -> Claim {
@@ -224,11 +253,19 @@ impl<S: VoiceContext> VoiceBackend for ServerBackend<S> {
         self.state.voice_open_prompt(session).await
     }
 
+    async fn permits(&self, session: &str) -> bool {
+        let pool = self.state.pool();
+        cctui_server_kernel::authz::authorize_session_write(&self.ctx, session, pool).await.is_ok()
+    }
+
     async fn heir(&self, session: &str) -> Option<Heir> {
         self.state.voice_heir(session).await
     }
 
     async fn follow(&self, session: String) {
+        if !self.permits(&session).await {
+            return;
+        }
         self.course.follow.send_replace(session.clone());
         let mut followed = self.course.followed.clone();
         let _ = tokio::time::timeout(FOLLOW_TIMEOUT, followed.wait_for(|s| *s == session)).await;
@@ -363,7 +400,7 @@ fn voice_signal(event: VoiceEvent, session_id: &str) -> Option<Signal> {
 }
 
 /// The relay's side of [`Course`].
-struct Following {
+pub struct Following {
     desk: SharedDesk,
     follow: watch::Receiver<String>,
     followed: watch::Sender<String>,
@@ -432,6 +469,7 @@ async fn heir_of<S: VoiceContext>(state: &S, from: &str) -> Option<Signal> {
 /// loop until `cancel` fires.
 async fn relay_signals<S: VoiceContext>(
     state: S,
+    user: String,
     session_id: String,
     mut course: Following,
     signals: mpsc::Sender<Signal>,
@@ -461,6 +499,23 @@ async fn relay_signals<S: VoiceContext>(
                 continue;
             }
             frame = voice_rx.recv() => match frame {
+                Ok(VoiceEvent::Queued { session_id, note_id, text, urgent, replaces }) => {
+                    let queued = Queued { id: note_id, session_id, text, urgent, replaces };
+                    if course.concerns(&queued.session_id)
+                        && signals.send(Signal::Queued(queued)).await.is_err()
+                    {
+                        break;
+                    }
+                    None
+                }
+                Ok(VoiceEvent::HandOff { scope, session_id: session, heard, lines }) => {
+                    if scope == user
+                        && signals.send(Signal::HandedOff { session, heard, lines }).await.is_err()
+                    {
+                        break;
+                    }
+                    None
+                }
                 Ok(event) => voice_signal(event, from).map(|s| (from.to_owned(), s)),
                 Err(RecvError::Lagged(_)) => None,
                 Err(RecvError::Closed) => break,
@@ -513,6 +568,18 @@ fn course(desk: Desk) -> (Course, Following) {
         Course { desk: desk.clone(), follow: follow_tx, followed: followed_rx },
         Following { desk, follow: follow_rx, followed: followed_tx },
     )
+}
+
+/// What a conversation of `ctx` talks through, and what its relay follows.
+pub fn backend<S: VoiceContext>(
+    state: S,
+    session_id: String,
+    ctx: AuthContext,
+    client: SpeechClient,
+    desk: Desk,
+) -> (ServerBackend<S>, Following) {
+    let (course, following) = course(desk);
+    (ServerBackend { state, session_id, ctx, client, course }, following)
 }
 
 async fn several<S: VoiceContext>(
@@ -581,20 +648,21 @@ async fn handle_voice_ws<S: VoiceContext>(
     } else {
         Desk::alone(Named { id: session_id.clone(), name: String::new(), helper: false })
     };
-    let (course, following) = course(desk);
+    let user = ctx.user_id.to_string();
+    let (backend, following) = backend(state.clone(), session_id.clone(), ctx, client, desk);
     let (in_tx, in_rx) = mpsc::channel(16);
     let (sig_tx, sig_rx) = mpsc::channel(256);
     let reader = tokio::spawn(read_socket(stream, in_tx, out_tx.clone()));
     let cancel = CancellationToken::new();
     let relay = tokio::spawn(relay_signals(
-        state.clone(),
+        state,
+        user,
         session_id.clone(),
         following,
         sig_tx,
         cancel.clone(),
     ));
-    let backend =
-        Arc::new(ServerBackend { state, session_id: session_id.clone(), ctx, client, course });
+    let backend = Arc::new(backend);
 
     let prefs = Prefs { barge_in: true, language, merge_grace: MERGE_GRACE, ..Prefs::default() };
     run_voice_loop(backend, prefs, in_rx, sig_rx, out_tx)
