@@ -13,6 +13,10 @@ export default defineConfig({
 	fullyParallel: false,
 	workers: 3,
 	reporter: [['list']],
+	// Allowed, each fresh context downloads the whole build into the worker's
+	// cache, and a page with `page.route` never uses it. Specs about the worker
+	// allow it themselves.
+	use: { serviceWorkers: 'block' },
 	// A server already on the default port may be serving another build.
 	webServer: process.env.HEADER_E2E_URL
 		? undefined

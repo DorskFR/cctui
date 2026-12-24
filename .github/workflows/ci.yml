@@ -589,7 +589,7 @@ jobs:
   webui-build:
     name: webui build
     needs: changes
-    if: needs.changes.outputs.check == 'true' && needs.changes.outputs.webui == 'true'
+    if: needs.changes.outputs.check == 'true' && (needs.changes.outputs.webui == 'true' || needs.changes.outputs.e2e == 'true' || contains(github.event.pull_request.labels.*.name, 'run-e2e'))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -612,20 +612,29 @@ jobs:
             exit 1
           }
 
+      # What `vite preview` serves. One tar: hundreds of small files upload slowly.
+      - name: Pack the build for the e2e job
+        if: needs.changes.outputs.e2e == 'true' || contains(github.event.pull_request.labels.*.name, 'run-e2e')
+        run: tar -cf webui-build.tar -C webui .svelte-kit/output
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: needs.changes.outputs.e2e == 'true' || contains(github.event.pull_request.labels.*.name, 'run-e2e')
+        with:
+          name: webui-build
+          retention-days: 1
+          compression-level: 1
+          path: webui-build.tar
+
   # ci-changes.sh sets e2e when a spec, its fixtures or the build change, or a
   # webui/src path names a spec's area.
   e2e:
-    name: webui e2e (hermetic; on e2e-area changes or the run-e2e label) ${{ matrix.shard }}/2
-    needs: changes
+    name: webui e2e (hermetic; on e2e-area changes or the run-e2e label)
+    needs: [changes, webui-build]
     if: needs.changes.outputs.check == 'true' && (needs.changes.outputs.e2e == 'true' || contains(github.event.pull_request.labels.*.name, 'run-e2e'))
     runs-on: ubuntu-latest
     container:
       image: mcr.microsoft.com/playwright:v${{ needs.changes.outputs.playwright }}-noble
       options: --user 1001 --ipc=host
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -633,9 +642,12 @@ jobs:
 
       - uses: ./.github/actions/webui-deps
 
-      - name: Build
-        working-directory: webui
-        run: npm run build
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: webui-build
+
+      - name: Unpack the build
+        run: tar -xf webui-build.tar -C webui && rm webui-build.tar
 
       # These projects stub every request; no server, no seeded database, no
       # journeys/.auth/state.json. The other projects need the local stack.
@@ -643,12 +655,12 @@ jobs:
         working-directory: webui
         env:
           HEADER_E2E_PORT: "5291"
-        run: npx playwright test --project hermetic --project drawer --project drawer-header --shard=${{ matrix.shard }}/2
+        run: npx playwright test --project hermetic --project drawer --project drawer-header --workers=4
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: failure()
         with:
-          name: e2e-results-${{ matrix.shard }}
+          name: e2e-results
           retention-days: 3
           if-no-files-found: ignore
           path: webui/test-results/
