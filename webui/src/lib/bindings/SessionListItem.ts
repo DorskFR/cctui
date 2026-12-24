@@ -97,4 +97,8 @@ auto_followup_held?: FollowupHold | null,
 /**
  * The voice and speed this session speaks with, over its owner's settings.
  */
-voice_override?: VoiceOverride | null, };
+voice_override?: VoiceOverride | null, 
+/**
+ * A person allowed this session to answer its children's permission prompts.
+ */
+answers_children?: boolean, };

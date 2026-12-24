@@ -697,6 +697,9 @@ pub struct SessionListItem {
     /// The voice and speed this session speaks with, over its owner's settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice_override: Option<crate::voice::VoiceOverride>,
+    /// A person allowed this session to answer its children's permission prompts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub answers_children: bool,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]

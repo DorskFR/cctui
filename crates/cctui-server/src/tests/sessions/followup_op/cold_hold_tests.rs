@@ -23,6 +23,17 @@ async fn turn(f: &Fixture, id: &str, minutes_ago: i32, tokens: i64) {
     .unwrap();
 }
 
+async fn switch_on(f: &Fixture) {
+    sqlx::query(
+        "INSERT INTO user_settings (user_id, data) VALUES ($1, '{\"coldHold\": true}') \
+         ON CONFLICT (user_id) DO UPDATE SET data = EXCLUDED.data",
+    )
+    .bind(f.user)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+}
+
 fn daemon(f: &Fixture) -> Receiver<DaemonFrameDown> {
     let (tx, rx) = tokio::sync::mpsc::channel(16);
     f.state.bus.register_daemon(f.machine, Uuid::new_v4(), tx);
@@ -45,14 +56,14 @@ async fn holds(f: &Fixture, target: &str) -> Vec<(String, Uuid)> {
     .unwrap()
 }
 
-/// The notice is raised on a task of its own.
-async fn notice_of(f: &Fixture, hold: Uuid) -> (Uuid, serde_json::Value) {
+/// The notice of a hold's `round`, raised on a task of its own.
+async fn notice_of(f: &Fixture, hold: Uuid, round: i32) -> (Uuid, serde_json::Value) {
     for _ in 0..100 {
         let row: Option<(Uuid, serde_json::Value)> = sqlx::query_as(
             "SELECT id, actions FROM notifications \
-             WHERE subject_kind = 'held_message' AND subject_id = $1",
+             WHERE subject_kind = 'held_message' AND collapse_key = $1",
         )
-        .bind(hold.to_string())
+        .bind(format!("held_message:{hold}:{round}"))
         .fetch_optional(&f.pool)
         .await
         .unwrap();
@@ -88,6 +99,7 @@ async fn told(f: &Fixture, sender: &str) -> Vec<String> {
 #[tokio::test]
 async fn a_message_to_a_cold_session_waits_for_one_decision() {
     let Some(f) = fixture("cold_hold_peer").await else { return };
+    switch_on(&f).await;
     let sender = session(&f.pool, f.user, f.machine).await;
     turn(&f, &f.source, 66, 331_000).await;
     let mut frames = daemon(&f);
@@ -98,7 +110,7 @@ async fn a_message_to_a_cold_session_waits_for_one_decision() {
     let kept = holds(&f, &f.source).await;
     assert_eq!(kept.len(), 1, "the same message again is the same hold: {kept:?}");
 
-    let (notice, actions) = notice_of(&f, kept[0].1).await;
+    let (notice, actions) = notice_of(&f, kept[0].1, 0).await;
     let ids: Vec<&str> =
         actions.as_array().unwrap().iter().filter_map(|a| a["id"].as_str()).collect();
     assert_eq!(ids, ["deliver", "followup", "drop"]);
@@ -119,6 +131,7 @@ async fn a_message_to_a_cold_session_waits_for_one_decision() {
 #[tokio::test]
 async fn a_dropped_or_undecided_message_is_never_delivered() {
     let Some(f) = fixture("cold_hold_dropped").await else { return };
+    switch_on(&f).await;
     let sender = session(&f.pool, f.user, f.machine).await;
     turn(&f, &f.source, 90, 50_000).await;
     let mut frames = daemon(&f);
@@ -144,6 +157,7 @@ async fn a_dropped_or_undecided_message_is_never_delivered() {
 #[tokio::test]
 async fn a_held_message_goes_along_when_the_user_talks_to_the_session() {
     let Some(f) = fixture("cold_hold_folded").await else { return };
+    switch_on(&f).await;
     let sender = session(&f.pool, f.user, f.machine).await;
     turn(&f, &f.source, 90, 50_000).await;
     assert_eq!(send(&f, &f.source, &sender).await, Delivery::HeldCold);
@@ -166,22 +180,179 @@ async fn a_held_message_goes_along_when_the_user_talks_to_the_session() {
     cleanup(&f).await;
 }
 
-#[tokio::test]
-async fn a_parents_prompt_and_a_childs_result_wait_too() {
-    let Some(f) = fixture("cold_hold_children").await else { return };
-    let child = child_of(&f, &f.source, "idle", serde_json::json!({})).await;
-    turn(&f, &child, 70, 90_000).await;
-    turn(&f, &f.source, 70, 90_000).await;
-    let mut frames = daemon(&f);
+/// `text` as the daemon of the target got it.
+fn got(frames: &mut Receiver<DaemonFrameDown>, text: &str) -> bool {
+    std::iter::from_fn(|| frames.try_recv().ok()).any(|frame| format!("{frame:?}").contains(text))
+}
+
+/// A parent and its child, both idle past their cache, write to each other.
+async fn both_ways(f: &Fixture) {
+    let child = child_of(f, &f.source, "idle", serde_json::json!({})).await;
+    turn(f, &child, 70, 90_000).await;
+    turn(f, &f.source, 70, 90_000).await;
+    let mut frames = daemon(f);
 
     let prompt = MessageChildRequest { session_id: child.clone(), prompt: "go on".into() };
-    let held = child_exec::message_child(&f.state, f.user, &f.source, &prompt).await.unwrap();
-    let held = held.expect("the child is cold");
-    assert!(held.notice.contains("Don't send it again"), "{}", held.notice);
-    let parent = child_exec::deliver_completion(&f.state, f.user, &child, "done").await.unwrap();
-    assert_eq!(parent, f.source);
-    assert_eq!(holds(&f, &child).await.len(), 1);
-    assert_eq!(holds(&f, &f.source).await.len(), 1, "the result waits where the user sees it");
-    assert!(frames.try_recv().is_err());
+    child_exec::message_child(&f.state, f.user, &f.source, &prompt).await.unwrap();
+    assert!(got(&mut frames, "go on"), "the child works");
+    let parent = child_exec::deliver_completion(&f.state, f.user, &child, "all done").await;
+    assert_eq!(parent.unwrap(), f.source);
+    assert!(got(&mut frames, "all done"), "the parent wakes with the result");
+    for (to, from) in [(&child, &f.source), (&f.source, &child)] {
+        assert_eq!(send(f, to, from).await, Delivery::Delivered);
+        assert!(holds(f, to).await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn nothing_is_held_until_the_owner_switches_it_on() {
+    let Some(f) = fixture("cold_hold_off").await else { return };
+    let sender = session(&f.pool, f.user, f.machine).await;
+    let idle = session(&f.pool, f.user, f.machine).await;
+    turn(&f, &idle, 90, 60_000).await;
+    let mut frames = daemon(&f);
+    assert_eq!(send(&f, &idle, &sender).await, Delivery::Delivered);
+    assert!(got(&mut frames, "don't push"));
+    assert!(holds(&f, &idle).await.is_empty());
+    assert!(cctui_server_sessions::cold_gate::check(&f.pool, &idle).await.unwrap().is_none());
+    both_ways(&f).await;
+    cleanup(&f).await;
+}
+
+#[tokio::test]
+async fn a_parent_and_its_child_never_wait_for_the_user() {
+    let Some(f) = fixture("cold_hold_family").await else { return };
+    switch_on(&f).await;
+    both_ways(&f).await;
+
+    let child = child_of(&f, &f.source, "idle", serde_json::json!({})).await;
+    turn(&f, &child, 70, 90_000).await;
+    let stranger = session(&f.pool, f.user, f.machine).await;
+    assert_eq!(send(&f, &child, &stranger).await, Delivery::HeldCold);
+    let (_, actions) = notice_of(&f, holds(&f, &child).await[0].1, 0).await;
+    assert!(!actions.to_string().contains("followup"), "it would lose its parent: {actions}");
+    cleanup(&f).await;
+}
+
+#[tokio::test]
+async fn clear_all_a_swipe_and_an_archive_decide_nothing() {
+    let Some(f) = fixture("cold_hold_cleared").await else { return };
+    switch_on(&f).await;
+    let sender = session(&f.pool, f.user, f.machine).await;
+    turn(&f, &f.source, 90, 50_000).await;
+    assert_eq!(send(&f, &f.source, &sender).await, Delivery::HeldCold);
+    let (notice, _) = notice_of(&f, holds(&f, &f.source).await[0].1, 0).await;
+
+    let cleared = cctui_server_notify::notify::store::clear_all(&f.pool, f.user).await.unwrap();
+    assert_eq!(cleared.awaiting, [notice], "kept like any other approval");
+    for state in ["dismissed", "expired", "resolved"] {
+        sqlx::query("UPDATE notifications SET state = $2, decision = $2 WHERE id = $1")
+            .bind(notice)
+            .bind(state)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        cold_hold::sweep(&f.state).await;
+        assert_eq!(holds(&f, &f.source).await[0].0, "held", "{state} is no decision");
+    }
+    sqlx::query("UPDATE sessions SET status = 'archived' WHERE id = $1")
+        .bind(&f.source)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    cold_hold::sweep(&f.state).await;
+    assert_eq!(holds(&f, &f.source).await[0].0, "held", "it has its day");
+    assert!(told(&f, &sender).await.is_empty());
+    cleanup(&f).await;
+}
+
+async fn op_for(f: &Fixture, hold: Uuid, round: i32) -> Uuid {
+    let key = format!("held:{hold}:{round}");
+    let op = cctui_server_sessions::followup_op::op_by_key(&f.pool, &f.source, &key).await;
+    op.unwrap().expect("a follow-up was asked for").id
+}
+
+#[tokio::test]
+async fn a_follow_up_that_fails_puts_the_message_back_and_asks_again() {
+    let Some(f) = fixture("cold_hold_followup").await else { return };
+    switch_on(&f).await;
+    let sender = session(&f.pool, f.user, f.machine).await;
+    turn(&f, &f.source, 90, 50_000).await;
+    assert_eq!(send(&f, &f.source, &sender).await, Delivery::HeldCold);
+    let hold = holds(&f, &f.source).await[0].1;
+
+    choose(&f, notice_of(&f, hold, 0).await.0, "followup").await;
+    cold_hold::sweep(&f.state).await;
+    assert_eq!(holds(&f, &f.source).await[0].0, "acting", "no session has registered yet");
+    assert!(told(&f, &sender).await.is_empty(), "nothing is delivered yet");
+
+    let first = op_for(&f, hold, 0).await;
+    cctui_server_sessions::followup_op::fail(&f.state, first, "no such folder").await.unwrap();
+    cold_hold::sweep(&f.state).await;
+    cold_hold::sweep(&f.state).await;
+    assert_eq!(holds(&f, &f.source).await[0].0, "held", "it waits for a new decision");
+    assert!(told(&f, &sender).await.is_empty());
+
+    choose(&f, notice_of(&f, hold, 1).await.0, "followup").await;
+    let second = op_for(&f, hold, 1).await;
+    assert_ne!(first, second);
+    sqlx::query(
+        "UPDATE session_followup_ops SET state = 'registered', settled_at = now(), \
+             registered_at = now(), archived = true WHERE id = $1",
+    )
+    .bind(second)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    cold_hold::sweep(&f.state).await;
+    assert_eq!(holds(&f, &f.source).await[0].0, "followup");
+    let told = told(&f, &sender).await;
+    assert!(told.len() == 1 && told[0].contains("follow-up"), "{told:?}");
+    cleanup(&f).await;
+}
+
+#[tokio::test]
+async fn a_decision_a_dead_server_left_is_carried_out() {
+    let Some(f) = fixture("cold_hold_crash").await else { return };
+    switch_on(&f).await;
+    let sender = session(&f.pool, f.user, f.machine).await;
+    turn(&f, &f.source, 90, 50_000).await;
+    assert_eq!(send(&f, &f.source, &sender).await, Delivery::HeldCold);
+    let hold = holds(&f, &f.source).await[0].1;
+    let (notice, _) = notice_of(&f, hold, 0).await;
+    sqlx::query("UPDATE notifications SET state = 'acted', decision = 'deliver' WHERE id = $1")
+        .bind(notice)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE cold_holds SET state = 'acting', settled_at = now() - interval '6 minutes' \
+         WHERE id = $1",
+    )
+    .bind(hold)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let mut frames = daemon(&f);
+    cold_hold::sweep(&f.state).await;
+    assert!(got(&mut frames, "don't push"));
+    assert_eq!(holds(&f, &f.source).await[0].0, "delivered");
+    cleanup(&f).await;
+}
+
+#[tokio::test]
+async fn an_account_without_the_one_hour_cache_keeps_the_old_follow_up_timing() {
+    let Some(f) = fixture("cold_hold_short_cache").await else { return };
+    let idle = session(&f.pool, f.user, f.machine).await;
+    turn(&f, &idle, 20, 60_000).await;
+    sqlx::query("INSERT INTO session_short_cache (session_id) VALUES ($1)")
+        .bind(&idle)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let cold = || cctui_server_sessions::auto_followup::cold::applies(&f.pool, &idle, f.user);
+    assert!(!cold().await.unwrap(), "an hour, whatever the account's cache");
+    switch_on(&f).await;
+    assert!(cold().await.unwrap(), "five minutes");
     cleanup(&f).await;
 }

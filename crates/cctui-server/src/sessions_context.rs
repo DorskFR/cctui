@@ -33,7 +33,6 @@ use cctui_server_kernel::error::AppError;
 use cctui_server_kernel::extras_types::Kind;
 use cctui_server_kernel::notify_types::{NewNotification, Ticked};
 use cctui_server_kernel::search_types::Chunked;
-use cctui_server_kernel::sessions_types::{HeldMessage, Incoming};
 use cctui_server_sessions::bandwidth_watch::{ConnectTracker, DivergenceTracker, EvictionTracker};
 use cctui_server_sessions::context::{DaemonContext, SessionsContext};
 use cctui_server_sessions::ports::{
@@ -249,7 +248,7 @@ impl SessionsDispatch for AppState {
         caller: Uuid,
         session_id: &str,
         req: &MessageChildRequest,
-    ) -> Result<Option<HeldMessage>, AppError> {
+    ) -> Result<(), AppError> {
         cctui_server_dispatch::child_exec::message_child(self, caller, session_id, req).await
     }
     async fn deliver_completion(
@@ -688,9 +687,6 @@ impl ChildExecutionContext for AppState {
     }
     async fn remember_room(&self, key: &str, room: Uuid) -> Result<(), sqlx::Error> {
         cctui_server_sessions::room_intents::remember(&self.pool, key, room).await
-    }
-    async fn hold_cold(&self, message: &Incoming<'_>) -> Option<HeldMessage> {
-        cctui_server_sessions::cold_hold::hold_or_deliver(self, message).await
     }
     async fn remember_detached(&self, key: &str) -> Result<bool, sqlx::Error> {
         cctui_server_sessions::detach::remember_intent(&self.pool, key).await.map(|()| true)

@@ -36,7 +36,8 @@ pub struct LaunchQuery {
 ///   * no binding → `{false, {}}` (no gateway routing needed; launch as-is)
 ///   * bound + mintable → `{true, env}` (inject and launch)
 ///   * bound + unmintable (account gone) → `{true, {}}` (daemon fails closed)
-///   * transient DB error → 500 (daemon falls back to the pushed env hint)
+///   * transient DB error → 500 (the claude adapter refuses the launch, which
+///     would lack the deny rules; the others fall back to the pushed env hint)
 pub async fn session_gateway_env<S: SessionsContext>(
     State(state): State<S>,
     headers: axum::http::HeaderMap,
@@ -102,6 +103,11 @@ pub async fn gateway_env_for<S: SessionsContext>(
         recorded_hook_policy(state, session_id),
         crate::session_overrides::of(state.pool(), session_id),
     );
+    let user_settings = user_settings?;
+    let own = own.map_err(|e| {
+        tracing::error!(%session_id, error = %e, "session overrides not read for a launch");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
     let context = context?;
     let bound = bound?;
     let hook_policy = hook_policy?;
@@ -338,18 +344,19 @@ async fn session_context(
 /// `user_settings.data`, or `None` when unset / reduced to the default.
 ///
 /// Read from
-/// the DB on the same gateway-env pull that carries the account settings.
+/// the DB on the same gateway-env pull that carries the account settings. They
+/// hold the user's deny rules, so a launch must not go on without them.
 pub async fn user_settings_of<S: SessionsContext>(
     state: &S,
     user_id: Uuid,
-) -> Option<serde_json::Value> {
+) -> Result<Option<serde_json::Value>, StatusCode> {
     traced("SELECT data FROM user_settings WHERE user_id = $1", |sql| {
         sqlx::query_scalar(sql).bind(user_id).fetch_optional(state.pool())
     })
     .await
-    .unwrap_or_else(|e| {
-        tracing::warn!(%user_id, error = %e, "user settings not read for a launch");
-        None
+    .map_err(|e| {
+        tracing::error!(%user_id, error = %e, "user settings not read for a launch");
+        StatusCode::INTERNAL_SERVER_ERROR
     })
 }
 

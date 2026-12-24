@@ -4,7 +4,7 @@ use axum::http::StatusCode;
 use cctui_proto::api::{AgentAnswersRequest, AnswerChildRequest};
 use cctui_proto::ws::ServerEvent;
 use cctui_server_kernel::auth::KeyKind;
-use cctui_server_sessions::child_answers::{answer, put_grant};
+use cctui_server_sessions::child_answers::{answer, granted, put_grant};
 use uuid::Uuid;
 
 use super::tests::{child_of, cleanup, fixture, session};
@@ -40,7 +40,7 @@ async fn a_parent_sees_a_childs_prompt_and_answers_it_only_when_allowed_twice() 
     f.state.bus.register_daemon(f.machine, Uuid::new_v4(), tx);
     let yes =
         AnswerChildRequest { session_id: child.clone(), request_id: "r1".into(), allow: true };
-    let refused = answer(&f.state, f.user, &f.source, &yes).await.unwrap_err();
+    let refused = answer(&f.state, (f.user, f.machine), &f.source, &yes).await.unwrap_err();
     assert_eq!(refused.status(), StatusCode::FORBIDDEN, "off by default");
     sqlx::query(
         "INSERT INTO user_settings (user_id, data) VALUES ($1, $2) \
@@ -51,7 +51,7 @@ async fn a_parent_sees_a_childs_prompt_and_answers_it_only_when_allowed_twice() 
     .execute(&f.pool)
     .await
     .unwrap();
-    let refused = answer(&f.state, f.user, &f.source, &yes).await.unwrap_err();
+    let refused = answer(&f.state, (f.user, f.machine), &f.source, &yes).await.unwrap_err();
     assert_eq!(refused.status(), StatusCode::FORBIDDEN, "this session has no grant");
 
     let path = || Path(f.source.clone());
@@ -59,14 +59,30 @@ async fn a_parent_sees_a_childs_prompt_and_answers_it_only_when_allowed_twice() 
         let own = put_grant(State(f.state.clone()), kind, path(), grant(true)).await;
         assert_eq!(own.unwrap_err().status(), StatusCode::FORBIDDEN, "no agent grants itself");
     }
+    sqlx::query("UPDATE sessions SET metadata = '{\"answers_children\": true}' WHERE id = $1")
+        .bind(&f.source)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let refused = answer(&f.state, (f.user, f.machine), &f.source, &yes).await.unwrap_err();
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN, "a machine's key writes the metadata");
     let person = Some(Extension(KeyKind::Human));
     put_grant(State(f.state.clone()), person, path(), grant(true)).await.unwrap();
     let stranger = session(&f.pool, f.user, f.machine).await;
-    let foreign = answer(&f.state, f.user, &stranger, &yes).await.unwrap_err();
+    let foreign = answer(&f.state, (f.user, f.machine), &stranger, &yes).await.unwrap_err();
     assert_eq!(foreign.status(), StatusCode::NOT_FOUND, "only its own parent");
+    let elsewhere = answer(&f.state, (f.user, Uuid::new_v4()), &f.source, &yes).await.unwrap_err();
+    assert_eq!(elsewhere.status(), StatusCode::NOT_FOUND, "the key of another machine");
+    let ids = [f.source.clone(), stranger];
+    let allowed = granted(&f.pool, &ids).await.unwrap();
+    assert_eq!(allowed.into_iter().collect::<Vec<_>>(), [f.source.clone()]);
+    let heir = Uuid::new_v4().to_string();
+    cctui_server_sessions::session_overrides::claim(&f.pool, &heir, Some(&f.source)).await;
+    let none = granted(&f.pool, &[heir]).await.unwrap();
+    assert!(none.is_empty(), "naming a granted session as launch key passes nothing on");
     assert!(frames.try_recv().is_err(), "nothing was answered so far");
 
-    answer(&f.state, f.user, &f.source, &yes).await.unwrap();
+    answer(&f.state, (f.user, f.machine), &f.source, &yes).await.unwrap();
     let sent = format!("{:?}", frames.try_recv().expect("the answer goes to the child"));
     assert!(sent.contains("PermissionResponse") && sent.contains("allow: true"), "{sent}");
     let marked: Option<String> = sqlx::query_scalar(
@@ -78,7 +94,7 @@ async fn a_parent_sees_a_childs_prompt_and_answers_it_only_when_allowed_twice() 
     .await
     .unwrap();
     assert!(marked.is_some_and(|m| m.contains(&f.source)), "the transcript says who answered");
-    let again = answer(&f.state, f.user, &f.source, &yes).await.unwrap_err();
+    let again = answer(&f.state, (f.user, f.machine), &f.source, &yes).await.unwrap_err();
     assert_eq!(again.status(), StatusCode::CONFLICT);
     cleanup(&f).await;
 }

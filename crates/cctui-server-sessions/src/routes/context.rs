@@ -994,6 +994,10 @@ async fn adopt_scope(pool: &PgPool, session_id: &str) -> Option<StoredScope> {
     Some(scope)
 }
 
+async fn skips_rules(pool: &PgPool, session_id: &str) -> bool {
+    crate::session_overrides::of(pool, session_id).await.is_ok_and(|own| own.skip_rules)
+}
+
 /// What one launch of `session_id` carries: its rules, re-resolved now against
 /// the owner's current set, then the memories and prompt frozen at spawn.
 ///
@@ -1019,7 +1023,7 @@ pub async fn for_launch(pool: &PgPool, session_id: &str, with_rules: bool) -> Ve
     if let Some(scope) = scope.filter(|_| with_rules) {
         let scope = complete_scope(pool, scope).await;
         match launch_rules(pool, &scope).await {
-            Ok(found) if crate::session_overrides::of(pool, session_id).await.skip_rules => {
+            Ok(found) if skips_rules(pool, session_id).await => {
                 fit = found.marked();
             }
             Ok(found) => fit = found,

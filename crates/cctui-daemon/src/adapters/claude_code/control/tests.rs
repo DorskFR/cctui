@@ -568,6 +568,29 @@ async fn the_launch_pull_carries_the_servers_hook_policy_record() {
     assert_eq!(offline.hook_policy, None, "no pull, no record: the kept copy decides");
 }
 
+#[tokio::test]
+async fn a_launch_whose_deny_rules_cannot_be_read_is_refused() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        while let Ok((mut sock, _)) = listener.accept() {
+            let _ = sock.read(&mut [0u8; 4096]);
+            let _ = write!(
+                sock,
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+        }
+    });
+    let server = crate::client::ServerClient::new(format!("http://{addr}"));
+    let hint = std::collections::BTreeMap::from([("HINT".to_owned(), "1".to_owned())]);
+    let refused =
+        resolve_launch_env_for(Some(&server), Some(&"machine-key".to_owned()), "s1", &hint).await;
+    let Err(refused) = refused else { panic!("it would start without the user's deny rules") };
+    assert!(refused.is::<DenyRulesUnread>());
+    assert!(refused.to_string().contains("deny rules could not be read"), "{refused}");
+}
+
 /// Answers `has` with a dead worker until a `dispatch` arrives, then alive,
 /// and keeps the dispatch request.
 fn resumable_worker_socket(

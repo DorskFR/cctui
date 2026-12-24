@@ -698,8 +698,9 @@ export interface SettingsState {
   // "continue" reply (1, 5 then 10 minutes) when this is on.
   autoResumeOnConnectionLoss: boolean;
   autoFollowup: AutoFollowupSetting;
-  // Server-read: agents' messages to a session with an expired cache wait only
-  // when its context has at least this many tokens.
+  // Server-read: agents' messages to a session with an expired cache wait for
+  // the user, when its context has at least that many tokens.
+  coldHold: boolean;
   coldHoldMinTokens: number;
   // Server-read: the prompts of a child session its parent may answer.
   agentAnswers: AgentAnswers;
@@ -771,6 +772,7 @@ const DEFAULTS: SettingsState = {
   sessionEmojiPrefix: false,
   autoResumeOnConnectionLoss: false,
   autoFollowup: DEFAULT_AUTO_FOLLOWUP,
+  coldHold: false,
   coldHoldMinTokens: DEFAULT_COLD_HOLD_MIN_TOKENS,
   agentAnswers: NO_AGENT_ANSWERS,
   denyRules: [],
@@ -872,6 +874,7 @@ export function mergeDefaults(
     sessionEmojiPrefix: p.sessionEmojiPrefix === true,
     autoResumeOnConnectionLoss: p.autoResumeOnConnectionLoss === true,
     autoFollowup: clampAutoFollowup(p.autoFollowup),
+    coldHold: p.coldHold === true,
     coldHoldMinTokens: clampColdHoldMinTokens(p.coldHoldMinTokens),
     agentAnswers: clampAgentAnswers(p.agentAnswers),
     denyRules: clampDenyRules(p.denyRules),
@@ -1392,6 +1395,13 @@ class Settings {
     this.persist();
   }
 
+  get coldHold(): boolean {
+    return this.state.coldHold;
+  }
+  setColdHold(on: boolean) {
+    this.state.coldHold = on;
+    this.persist();
+  }
   get coldHoldMinTokens(): number {
     return this.state.coldHoldMinTokens;
   }

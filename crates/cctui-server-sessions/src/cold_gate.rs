@@ -7,6 +7,8 @@ use sqlx::PgPool;
 
 /// A delivery takes this long; the cache may be gone when it lands.
 const MARGIN_SECS: i64 = 60;
+/// The owner's setting: hold messages at all. Off unless it is `true`.
+pub const HOLD_KEY: &str = "coldHold";
 /// The owner's setting: smaller contexts are never held.
 pub const MIN_TOKENS_KEY: &str = "coldHoldMinTokens";
 pub const DEFAULT_MIN_TOKENS: i64 = 20_000;
@@ -21,10 +23,13 @@ pub struct Cold {
     pub est_usd: f64,
 }
 
-/// SQL: the account of session `s` turned the one-hour prompt cache off.
+/// SQL: the account of session `s` turned the one-hour prompt cache off, and
+/// its owner holds cold messages: without that, follow-ups reckon with an hour.
 macro_rules! short_cache_sql {
     () => {
-        "EXISTS (SELECT 1 FROM session_short_cache sc WHERE sc.session_id = s.id)"
+        "EXISTS (SELECT 1 FROM session_short_cache sc \
+           JOIN user_settings cs ON cs.user_id = s.user_id \
+          WHERE sc.session_id = s.id AND cs.data->'coldHold' = 'true'::jsonb)"
     };
 }
 pub(crate) use short_cache_sql;
@@ -60,6 +65,10 @@ const SIGNALS_SQL: &str = concat!(
      WHERE s.id = $1 AND s.status NOT IN ('archived', 'ended', 'failed')"
 );
 
+fn holds(settings: Option<&Value>) -> bool {
+    settings.and_then(|data| data.get(HOLD_KEY)).and_then(Value::as_bool).unwrap_or(false)
+}
+
 fn min_tokens(settings: Option<&Value>) -> i64 {
     settings
         .and_then(|data| data.get(MIN_TOKENS_KEY))
@@ -68,10 +77,13 @@ fn min_tokens(settings: Option<&Value>) -> i64 {
         .unwrap_or(DEFAULT_MIN_TOKENS)
 }
 
-/// `None`: warm, in the middle of a turn, or too small to matter. A session
-/// without a turn has nothing cached to lose.
+/// `None`: the owner holds nothing, or the session is warm, in the middle of a
+/// turn, or too small to matter. One without a turn has nothing cached to lose.
 #[must_use]
 pub fn judge(s: &Signals, now: DateTime<Utc>) -> Option<Cold> {
+    if !holds(s.settings.as_ref()) {
+        return None;
+    }
     let running = s.tempo.as_deref() == Some("active")
         || (s.tempo.is_none() && matches!(s.agent_state.as_deref(), Some("working" | "running")));
     if running {
@@ -114,6 +126,7 @@ mod tests {
             adapter_id: Some("claude-code".into()),
             last_turn_at: Some(now - Duration::minutes(minutes)),
             context_tokens: Some(331_000),
+            settings: Some(serde_json::json!({ HOLD_KEY: true })),
             ..Signals::default()
         }
     }
@@ -144,7 +157,19 @@ mod tests {
         assert!(judge(&Signals { last_turn_at: None, ..cold.clone() }, now).is_none());
         let small = Signals { context_tokens: Some(19_999), ..cold };
         assert!(judge(&small, now).is_none());
-        let all = Signals { settings: Some(serde_json::json!({ MIN_TOKENS_KEY: 0 })), ..small };
+        let all = serde_json::json!({ HOLD_KEY: true, MIN_TOKENS_KEY: 0 });
+        let all = Signals { settings: Some(all), ..small };
         assert!(judge(&all, now).is_some(), "the owner's setting decides");
+    }
+
+    #[test]
+    fn nothing_is_held_until_the_owner_switches_it_on() {
+        let now = Utc::now();
+        let old = serde_json::json!({ MIN_TOKENS_KEY: 0 });
+        let odd = serde_json::json!({ HOLD_KEY: "true" });
+        for settings in [None, Some(old), Some(odd)] {
+            let cold = Signals { settings, ..idle(600, now) };
+            assert!(judge(&cold, now).is_none());
+        }
     }
 }

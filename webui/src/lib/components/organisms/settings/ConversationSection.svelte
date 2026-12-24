@@ -46,25 +46,35 @@
 		{/if}
 		<EditorRow
 			label={m.settings_agents_label()}
-			help={m.settings_agents_summary({ tokens: settings.coldHoldMinTokens })}
+			help={settings.coldHold
+				? m.settings_agents_summary({ tokens: settings.coldHoldMinTokens })
+				: m.settings_agents_summary_off()}
 			server
 			size="md"
 		>
 			<SettingGroup>
-				<SettingRow label={m.settings_cold_hold_label()} help={m.settings_cold_hold_help()} server>
-					<Input
-						type="number"
-						min="0"
-						step="1000"
-						value={settings.coldHoldMinTokens}
-						onchange={(e: Event) => {
-							const el = e.currentTarget as HTMLInputElement;
-							settings.setColdHoldMinTokens(el.value === '' ? Number.NaN : Number(el.value));
-							el.value = String(settings.coldHoldMinTokens);
-						}}
-						aria-label={m.settings_cold_hold_label()}
+				<SettingRow label={m.settings_cold_hold_switch_label()} help={m.settings_cold_hold_switch_help()} server>
+					<Switch
+						bind:checked={() => settings.coldHold, (on) => settings.setColdHold(on)}
+						label={m.settings_cold_hold_switch_label()}
 					/>
 				</SettingRow>
+				{#if settings.coldHold}
+					<SettingRow label={m.settings_cold_hold_label()} help={m.settings_cold_hold_help()} server>
+						<Input
+							type="number"
+							min="0"
+							step="1000"
+							value={settings.coldHoldMinTokens}
+							onchange={(e: Event) => {
+								const el = e.currentTarget as HTMLInputElement;
+								settings.setColdHoldMinTokens(el.value === '' ? Number.NaN : Number(el.value));
+								el.value = String(settings.coldHoldMinTokens);
+							}}
+							aria-label={m.settings_cold_hold_label()}
+						/>
+					</SettingRow>
+				{/if}
 				{#if hasFeature('child_sessions')}
 					<SettingRow label={m.settings_agent_answers_permission_label()} help={m.settings_agent_answers_help()} server>
 						<Switch

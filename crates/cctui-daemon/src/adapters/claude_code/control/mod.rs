@@ -707,8 +707,8 @@ pub(super) struct LaunchEnv {
 
 /// Resolve a launch env into a full [`LaunchEnv`] from the server pull, shared
 /// by the control/headless/oneshot drivers. Fail-closed refusal (account-bound
-/// but missing/partial gateway env) surfaces as `Err`; a pull failure or absent
-/// server degrades to `hint`.
+/// but missing/partial gateway env) surfaces as `Err`, and so does a pull that
+/// failed: the deny rules ride on it. An absent server degrades to `hint`.
 pub(super) async fn resolve_launch_env_for(
     server: Option<&crate::client::ServerClient>,
     machine_key: Option<&String>,
@@ -730,7 +730,7 @@ pub(super) async fn resolve_launch_env_for(
         otel.kind = "client",
         session_id = %local_id,
     );
-    match server.gateway_env(mk, local_id).instrument(span).await {
+    match pull(server, mk, local_id).instrument(span).await {
         Ok(resp) => {
             let mut env = with_resume_guard(crate::adapters::gateway_env::launch_env_decision(
                 "claude",
@@ -763,14 +763,48 @@ pub(super) async fn resolve_launch_env_for(
         }
         Err(e) => {
             crate::adapters::gateway_env::refuse_on_timeout("claude", local_id, &e)?;
-            tracing::warn!(%local_id, "gateway-env pull failed; falling back to pushed env: {e}");
-            let mut env = with_resume_guard(hint.clone());
-            crate::childenv::with_web_origin(&mut env, server.base_url());
-            crate::childenv::with_session_id(&mut env, local_id);
-            with_bg_isolation(&mut env, std::env::var(BG_ISOLATION_ENV).ok(), None);
-            Ok(LaunchEnv { env, ..Default::default() })
+            tracing::error!(%local_id, "gateway-env pull failed; refusing the launch: {e:#}");
+            Err(DenyRulesUnread(format!("{e:#}")).into())
         }
     }
+}
+
+/// Without the pull nobody knows what the user forbade this session.
+#[derive(Debug)]
+pub(super) struct DenyRulesUnread(String);
+
+impl std::fmt::Display for DenyRulesUnread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the session's deny rules could not be read from the server, so it was not started \
+             without them. Try again. ({})",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for DenyRulesUnread {}
+
+const PULL_PAUSES: [Duration; 2] = [Duration::from_millis(300), Duration::from_secs(1)];
+
+/// The launch pull, tried again over a short outage. One that ran out of time
+/// has waited long enough.
+async fn pull(
+    server: &crate::client::ServerClient,
+    machine_key: &str,
+    local_id: &str,
+) -> anyhow::Result<cctui_proto::api::GatewayEnvResponse> {
+    for pause in PULL_PAUSES {
+        match server.gateway_env(machine_key, local_id).await {
+            Err(e) if !crate::adapters::gateway_env::is_timeout(&e) => {
+                tracing::warn!(%local_id, "gateway-env pull failed, trying again: {e:#}");
+                tokio::time::sleep(pause).await;
+            }
+            done => return done,
+        }
+    }
+    server.gateway_env(machine_key, local_id).await
 }
 
 /// Bound what Claude Code's own supervisor may do when it respawns one of our

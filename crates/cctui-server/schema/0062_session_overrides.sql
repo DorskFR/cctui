@@ -9,5 +9,8 @@ CREATE TABLE IF NOT EXISTS session_overrides (
     auto_mode       JSONB,
     allow_worktrees BOOLEAN NOT NULL DEFAULT false,
     skip_rules      BOOLEAN NOT NULL DEFAULT false,
+    -- May answer its children's permission prompts. Not in sessions.metadata,
+    -- which a machine's key can write.
+    answers_children BOOLEAN NOT NULL DEFAULT false,
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );

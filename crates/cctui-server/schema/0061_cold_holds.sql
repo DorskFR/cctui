@@ -11,8 +11,12 @@ CREATE TABLE IF NOT EXISTS cold_holds (
     digest            TEXT NOT NULL,
     -- False for a notice nobody needs to decide on.
     ask               BOOLEAN NOT NULL DEFAULT true,
+    -- `acting` while a decision is carried out; a sweep takes back what a dead
+    -- server left there.
     state             TEXT NOT NULL DEFAULT 'held'
-        CHECK (state IN ('held', 'delivered', 'followup', 'folded', 'dropped')),
+        CHECK (state IN ('held', 'acting', 'delivered', 'followup', 'folded', 'dropped')),
+    -- One more each time the owner is asked anew.
+    round             INTEGER NOT NULL DEFAULT 0,
     idle_secs         BIGINT NOT NULL,
     ttl_secs          BIGINT NOT NULL,
     est_tokens        BIGINT NOT NULL,
@@ -21,7 +25,8 @@ CREATE TABLE IF NOT EXISTS cold_holds (
     settled_at        TIMESTAMPTZ
 );
 CREATE UNIQUE INDEX IF NOT EXISTS cold_holds_open_idx
-    ON cold_holds (target_session_id, sender_session_id, digest) WHERE state = 'held';
+    ON cold_holds (target_session_id, sender_session_id, digest)
+    WHERE state IN ('held', 'acting');
 
 -- Sessions whose account turned the one-hour prompt cache off.
 CREATE TABLE IF NOT EXISTS session_short_cache (

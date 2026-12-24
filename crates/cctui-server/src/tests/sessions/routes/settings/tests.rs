@@ -462,6 +462,8 @@ async fn only_a_person_changes_what_keeps_sessions_safe() {
         ("secretScrubEnabled", json!(false)),
         ("secretScrubOutbound", json!(false)),
         ("agentAnswers", json!({ "permission": true })),
+        ("coldHold", json!(true)),
+        ("coldHoldMinTokens", json!(1_000_000)),
     ] {
         let mut data = saved.data.clone();
         data[key] = looser;

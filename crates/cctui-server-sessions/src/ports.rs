@@ -35,7 +35,6 @@ use cctui_server_kernel::error::AppError;
 use cctui_server_kernel::extras_types::Kind;
 use cctui_server_kernel::notify_types::{NewNotification, Ticked};
 use cctui_server_kernel::search_types::Chunked;
-use cctui_server_kernel::sessions_types::HeldMessage;
 use serde_json::Value;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -194,7 +193,7 @@ pub trait SessionsDispatch: Send + Sync + 'static {
         caller: Uuid,
         session_id: &str,
         req: &MessageChildRequest,
-    ) -> impl Future<Output = Result<Option<HeldMessage>, AppError>> + Send;
+    ) -> impl Future<Output = Result<(), AppError>> + Send;
     /// `child_exec::deliver_completion`.
     fn deliver_completion(
         &self,

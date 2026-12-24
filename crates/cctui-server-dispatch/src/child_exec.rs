@@ -6,7 +6,6 @@ use axum::http::StatusCode;
 use cctui_proto::adapter::{AdapterId, PermissionMode, SessionSpec};
 use cctui_proto::api::{SpawnCapability, SpawnChildRequest, SpawnChildResponse};
 use cctui_server_kernel::error::AppError;
-use cctui_server_kernel::sessions_types::{HeldMessage, Incoming};
 use uuid::Uuid;
 pub const AGENT_PROFILE_ENV: &str = "CCTUI_OPENCODE_AGENT";
 fn deny(code: StatusCode, msg: impl Into<String>) -> AppError {
@@ -51,14 +50,6 @@ pub trait ChildExecutionContext:
         _room: Uuid,
     ) -> impl std::future::Future<Output = Result<(), sqlx::Error>> + Send {
         async { Ok(()) }
-    }
-    /// Keeps a message to a session whose prompt cache has expired. `None`:
-    /// deliver it, which is all a host without held messages does.
-    fn hold_cold(
-        &self,
-        _message: &Incoming<'_>,
-    ) -> impl std::future::Future<Output = Option<HeldMessage>> + Send {
-        async { None }
     }
     fn deliver_child(
         &self,
@@ -680,7 +671,7 @@ pub async fn message_child(
     caller: Uuid,
     session_id: &str,
     req: &cctui_proto::api::MessageChildRequest,
-) -> Result<Option<HeldMessage>, AppError> {
+) -> Result<(), AppError> {
     let parent = load_parent(state, session_id, caller).await?;
     if req.prompt.trim().is_empty() {
         return Err(deny(StatusCode::BAD_REQUEST, "prompt is required"));
@@ -690,16 +681,6 @@ pub async fn message_child(
         return Err(deny(StatusCode::BAD_REQUEST, "session_id is required"));
     }
     resolve_child_adapter(state.child_state().pool(), caller, &parent, child).await?;
-    let message = Incoming {
-        target: child,
-        sender: Some(session_id),
-        source: "parent",
-        text: &req.prompt,
-        ask: true,
-    };
-    if let Some(held) = state.hold_cold(&message).await {
-        return Ok(Some(held));
-    }
     cctui_server_kernel::bus::dispatch_session(
         state.child_state().pool(),
         state.child_state().bus(),
@@ -714,7 +695,7 @@ pub async fn message_child(
         deny(StatusCode::SERVICE_UNAVAILABLE, format!("could not reach the daemon: {err}"))
     })?;
     tracing::info!(parent = %session_id, %child, "CctuiAgent follow-up relayed");
-    Ok(None)
+    Ok(())
 }
 
 /// Validate direct-child ownership and adapter availability before delivery.
@@ -848,11 +829,6 @@ pub async fn deliver_completion(
         ));
     }
     let turn = envelope(&child, &cctui_server_kernel::envelope_guard::neutralize(body));
-    let result =
-        Incoming { target: &parent.id, sender: None, source: "child", text: &turn, ask: true };
-    if state.hold_cold(&result).await.is_some() {
-        return Ok(parent.id);
-    }
     match deliver(
         state.child_state().pool(),
         state.child_state().bus(),

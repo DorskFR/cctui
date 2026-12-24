@@ -799,7 +799,8 @@ pub async fn clear_all(pool: &PgPool, user_id: Uuid) -> sqlx::Result<Cleared> {
 pub const SESSION_ARCHIVED: &str = "session_archived";
 const HELD_SETTLED: &str = "held_message_settled";
 
-/// A notice about a message held for a cold session: the message waits, no run does.
+/// A notice about a message held for a cold session: the message waits, no run
+/// does, so a decision on it is no turn for the session.
 #[must_use]
 pub fn about_held(n: &NotificationRecord) -> bool {
     n.subject_kind.as_deref() == Some(HELD_SUBJECT)
@@ -910,7 +911,7 @@ const LIVE_APPROVAL_SQL: &str =
     concat!("SELECT ", live_approval!(), " FROM notifications n WHERE n.id = $1");
 
 /// An approval its session still waits on, or a notice about a blocking user action,
-/// holds a run until answered.
+/// holds a run until answered; a held message waits for its decision likewise.
 #[tracing::instrument(
     target = "otel",
     skip_all,
@@ -921,7 +922,7 @@ pub async fn awaits_decision<'e>(
     n: &NotificationRecord,
 ) -> sqlx::Result<bool> {
     if about_held(n) {
-        return Ok(false);
+        return Ok(true);
     }
     if n.kind == super::kind::APPROVAL {
         let live: Option<bool> =

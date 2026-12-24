@@ -479,12 +479,14 @@ pub async fn put_settings<S: SessionsContext>(
 
 /// What the user's sessions are held to. A session can reach its machine's key,
 /// so that key must not loosen any of it.
-const SAFETY_KEYS: [&str; 5] = [
+const SAFETY_KEYS: [&str; 7] = [
     "secretScrubEnabled",
     "secretScrubPatterns",
     "secretScrubOutbound",
     "secretScrubLocalTranscripts",
     crate::child_answers::SETTING_KEY,
+    crate::cold_gate::HOLD_KEY,
+    crate::cold_gate::MIN_TOKENS_KEY,
 ];
 
 fn touches_safety(data: &mut Value, stored: Option<&Value>) -> Result<bool, AppError> {

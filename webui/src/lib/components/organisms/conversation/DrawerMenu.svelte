@@ -14,7 +14,6 @@
 	import { m } from '#lib/paraglide/messages.js';
 	import { hasFeature } from '#lib/features.svelte.ts';
 	import { canDetach } from '#lib/followup.ts';
-	import { answersChildren } from '#lib/agentAnswers.ts';
 	import { useSessionActions } from '#lib/queries/index.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { errMessage } from '#lib/api.ts';
@@ -92,7 +91,7 @@
 	const agentsAnswer = $derived(settings.agentAnswers.permission || settings.agentAnswers.trust);
 	async function toggleAnswers() {
 		try {
-			await actions.setAgentAnswers(session.id, !answersChildren(session));
+			await actions.setAgentAnswers(session.id, !session.answers_children);
 		} catch (e) {
 			toasts.error(errMessage(e));
 		}
@@ -141,7 +140,7 @@
 						{
 							label: m.session_answers_children(),
 							icon: 'check-circle' as const,
-							pressed: answersChildren(session),
+							pressed: session.answers_children === true,
 							attrs: { title: m.session_answers_children_title() },
 							onselect: toggleAnswers
 						}

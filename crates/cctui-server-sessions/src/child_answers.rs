@@ -4,6 +4,8 @@
 //! all (a user setting), and which session may do it (a grant on the parent).
 //! Questions and plans are a person's to answer, always.
 
+use std::collections::HashSet;
+
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
@@ -13,6 +15,7 @@ use cctui_proto::ws::ServerEvent;
 use cctui_server_kernel::notify_types::PromptAnswered;
 use chrono::Utc;
 use serde_json::Value;
+use sqlx::PgPool;
 use sqlx::types::Json as Stored;
 use uuid::Uuid;
 
@@ -22,8 +25,6 @@ use crate::error::AppError;
 
 /// `user_settings.data`: `{ "permission": bool, "trust": bool }`.
 pub const SETTING_KEY: &str = "agentAnswers";
-/// `sessions.metadata`: this session may answer for its children.
-pub const METADATA_KEY: &str = "answers_children";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prompt {
@@ -129,26 +130,40 @@ async fn attribute<S: SessionsContext>(
     }
 }
 
-/// `parent` answers prompt `request_id` of its direct child `child`.
+/// Those of `sessions` that may answer for their children.
+pub async fn granted(pool: &PgPool, sessions: &[String]) -> sqlx::Result<HashSet<String>> {
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT session_key FROM session_overrides \
+          WHERE session_key = ANY($1) AND answers_children",
+    )
+    .bind(sessions)
+    .fetch_all(pool)
+    .await?;
+    Ok(ids.into_iter().collect())
+}
+
+/// `parent` answers prompt `request_id` of its direct child `child`. It must run
+/// on `machine`, whose key speaks for it.
 pub async fn answer<S: SessionsContext>(
     state: &S,
-    owner: Uuid,
+    (owner, machine): (Uuid, Uuid),
     parent: &str,
     req: &AnswerChildRequest,
 ) -> Result<(), AppError> {
     let child = req.session_id.trim();
     let grants: Option<Grants> = sqlx::query_as(
         "SELECT us.data AS settings, \
-                COALESCE(p.metadata->$4 = 'true'::jsonb, false) AS granted, p.permission_mode \
+                COALESCE(o.answers_children, false) AS granted, p.permission_mode \
            FROM sessions p JOIN sessions c ON c.parent_id = p.id AND c.user_id = p.user_id \
            LEFT JOIN user_settings us ON us.user_id = p.user_id \
-          WHERE p.id = $1 AND c.id = $2 AND p.user_id = $3 \
+           LEFT JOIN session_overrides o ON o.session_key = p.id \
+          WHERE p.id = $1 AND c.id = $2 AND p.user_id = $3 AND p.machine_uuid = $4 \
             AND COALESCE(c.metadata->>'relation', '') NOT IN ('fork', 'followup', 'detached')",
     )
     .bind(parent)
     .bind(child)
     .bind(owner)
-    .bind(METADATA_KEY)
+    .bind(machine)
     .fetch_optional(state.pool())
     .await?;
     let Some(grants) = grants else {
@@ -190,10 +205,10 @@ pub async fn answer_child<S: SessionsContext>(
     Path(session_id): Path<String>,
     Json(req): Json<AnswerChildRequest>,
 ) -> Result<Json<Value>, AppError> {
-    let owner = crate::routes::spawn_child::machine_user(&state, &headers)
+    let key = crate::routes::spawn_child::machine_key(&state, &headers)
         .await
         .map_err(|(code, Json(e))| AppError::new(code, e.error))?;
-    answer(&state, owner, &session_id, &req).await?;
+    answer(&state, key, &session_id, &req).await?;
     Ok(Json(serde_json::json!({ "answered": true })))
 }
 
@@ -209,11 +224,12 @@ pub async fn put_grant<S: SessionsContext>(
         return Err(AppError::new(StatusCode::FORBIDDEN, "only a person may grant this"));
     }
     let done = sqlx::query(
-        "UPDATE sessions SET metadata = COALESCE(metadata, '{}'::jsonb) \
-                || jsonb_build_object($2::text, $3::bool) WHERE id = $1",
+        "INSERT INTO session_overrides (session_key, answers_children) \
+         SELECT id, $2 FROM sessions WHERE id = $1 \
+         ON CONFLICT (session_key) DO UPDATE SET \
+             answers_children = EXCLUDED.answers_children, updated_at = now()",
     )
     .bind(&session_id)
-    .bind(METADATA_KEY)
     .bind(req.enabled)
     .execute(state.pool())
     .await?;

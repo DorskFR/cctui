@@ -45,7 +45,7 @@ const OWNER_SETTINGS_SQL: &str = "\
       JOIN user_settings u ON u.user_id = COALESCE(s.user_id, m.user_id) WHERE s.id = $1";
 
 async fn read<S: SessionsContext>(state: &S, id: &str) -> Result<SessionSettings, AppError> {
-    let own = session_overrides::of(state.pool(), id).await;
+    let own = session_overrides::of(state.pool(), id).await?;
     let account = state.resolve_session_settings(id).await;
     let limits: bool =
         sqlx::query_scalar(ACCOUNT_LIMITS_SQL).bind(id).fetch_one(state.pool()).await?;

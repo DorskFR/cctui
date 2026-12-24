@@ -1742,12 +1742,8 @@ async fn start_or_join(
         }
         CallKind::Message(req) => {
             let handle = watch.register_follow_up(&req.session_id, &req.prompt);
-            match ctx.server.message_child(&ctx.machine_key, &ctx.parent, req).await {
-                Ok(None) => {}
-                Ok(Some(held)) => return Joined::Ready(json!({ "ok": true, "result": held })),
-                Err(err) => {
-                    return Joined::Ready(json!({ "ok": false, "error": err.to_string() }));
-                }
+            if let Err(err) = ctx.server.message_child(&ctx.machine_key, &ctx.parent, req).await {
+                return Joined::Ready(json!({ "ok": false, "error": err.to_string() }));
             }
             tracing::info!(
                 parent = %ctx.parent,
@@ -4201,22 +4197,6 @@ mod tests {
         assert_eq!(line["child"], json!(child));
         let entry = crate::followledger::get(child).expect("the follow is in the ledger");
         assert!(entry.finished.is_none(), "a reattach must join this turn, not an older one");
-    }
-
-    #[tokio::test]
-    async fn a_follow_up_to_a_cold_child_tells_why_it_waits_and_follows_nothing() {
-        let base =
-            json_server(json!({ "status": "held_cold", "held": "Not delivered: cold" })).await;
-        let child = "child-cold";
-        let kind = CallKind::Message(MessageChildRequest {
-            session_id: child.to_owned(),
-            prompt: "go on".to_owned(),
-        });
-        let joined = start_or_join(&ctx_for(&base, "parent-c"), &kind, &mut Vec::new()).await;
-        let Joined::Ready(frame) = joined else { panic!("nothing to wait for") };
-        assert_eq!(frame["ok"], json!(true));
-        assert_eq!(frame["result"], json!("Not delivered: cold"));
-        assert!(crate::followledger::get(child).is_none());
     }
 
     #[tokio::test]

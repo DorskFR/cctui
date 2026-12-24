@@ -357,13 +357,12 @@ impl ServerClient {
         anyhow::bail!("{tool} refused ({status}): {reason}");
     }
 
-    /// `Some`: the message was held, with the text that tells the caller why.
     pub async fn message_child(
         &self,
         machine_key: &str,
         session_id: &str,
         req: &cctui_proto::api::MessageChildRequest,
-    ) -> anyhow::Result<Option<String>> {
+    ) -> anyhow::Result<()> {
         let url = format!(
             "{}/api/v1/daemon/sessions/{}/message-child",
             self.base_url.trim_end_matches('/'),
@@ -379,8 +378,7 @@ impl ServerClient {
                 .unwrap_or(text);
             anyhow::bail!("CctuiAgent refused: {reason}");
         }
-        let reply: serde_json::Value = resp.json().await.unwrap_or_default();
-        Ok(reply.get("held").and_then(serde_json::Value::as_str).map(str::to_owned))
+        Ok(())
     }
 
     pub async fn archive_child(

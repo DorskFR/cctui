@@ -85,23 +85,16 @@ impl Overrides {
     }
 }
 
-/// The overrides of a launch. A failure launches with the account's settings:
-/// refusing the pull would make the daemon launch without those too.
-pub async fn of(pool: &PgPool, key: &str) -> Overrides {
-    let found: sqlx::Result<Option<Row>> = sqlx::query_as(
+/// The overrides of a launch.
+pub async fn of(pool: &PgPool, key: &str) -> sqlx::Result<Overrides> {
+    let found: Option<Row> = sqlx::query_as(
         "SELECT auto_mode, allow_worktrees, skip_rules FROM session_overrides \
           WHERE session_key = $1",
     )
     .bind(key)
     .fetch_optional(pool)
-    .await;
-    match found {
-        Ok(found) => found.map(Overrides::from).unwrap_or_default(),
-        Err(e) => {
-            tracing::warn!(session_id = %key, error = %e, "session overrides not read");
-            Overrides::default()
-        }
-    }
+    .await?;
+    Ok(found.map(Overrides::from).unwrap_or_default())
 }
 
 /// Keep the auto mode rules of the profile a Claude Code session starts with.
@@ -130,14 +123,16 @@ pub async fn remember_profile(
 
 /// Give a fork, a follow-up or a child the auto mode rules of its source.
 ///
-/// Rules of its own profile win. Without this a session could shed its rules
-/// by starting another. What a person allowed the one session stays with it.
+/// A list its own profile brings replaces that list, the others are the
+/// source's. Without this a session could shed its rules by starting another.
+/// What a person allowed the one session stays with it.
 pub async fn inherit(pool: &PgPool, new_key: &str, source: &str) {
     let done = sqlx::query(
         "INSERT INTO session_overrides (session_key, auto_mode) \
          SELECT $1, auto_mode FROM session_overrides \
           WHERE session_key = $2 AND auto_mode IS NOT NULL \
-         ON CONFLICT (session_key) DO NOTHING",
+         ON CONFLICT (session_key) DO UPDATE SET auto_mode = \
+             EXCLUDED.auto_mode || COALESCE(session_overrides.auto_mode, '{}'::jsonb)",
     )
     .bind(new_key)
     .bind(source)
@@ -148,7 +143,8 @@ pub async fn inherit(pool: &PgPool, new_key: &str, source: &str) {
     }
 }
 
-/// Later launches ask by session id: copy what the launch key holds.
+/// Later launches ask by session id: copy what the launch key holds, save the
+/// right to answer for children, which a person gives to one session.
 pub async fn claim(pool: &PgPool, session_id: &str, spawn_key: Option<&str>) {
     let Some(spawn_key) = spawn_key.filter(|k| *k != session_id) else { return };
     let done = sqlx::query(
@@ -273,8 +269,8 @@ mod tests {
             ["key", "session", "other"].map(|k| format!("{k}-{}", Uuid::new_v4()));
         set(&pool, &key, Some(true), None).await.expect("set");
         claim(&pool, &session, Some(&key)).await;
-        assert!(of(&pool, &session).await.allow_worktrees);
-        assert_eq!(of(&pool, &other).await, Overrides::default());
+        assert!(of(&pool, &session).await.expect("read").allow_worktrees);
+        assert_eq!(of(&pool, &other).await.expect("read"), Overrides::default());
 
         let both = set(&pool, &session, None, Some(true)).await.expect("set");
         assert!(both.allow_worktrees && both.skip_rules, "the one not named stays");
@@ -294,11 +290,22 @@ mod tests {
             .expect("rules");
         }
         inherit(&pool, &child, &session).await;
-        inherit(&pool, &profiled, &session).await;
-        let got = of(&pool, &child).await;
+        let got = of(&pool, &child).await.expect("read");
         assert_eq!(got.auto_mode, Some(rules(&["source"])));
         assert!(!got.skip_rules, "what a person allowed one session is not passed on");
-        assert_eq!(of(&pool, &profiled).await.auto_mode, Some(rules(&["its own"])));
+        let kept = AutoModeRules { hard_deny: Some(vec!["never".into()]), ..rules(&["source"]) };
+        sqlx::query("UPDATE session_overrides SET auto_mode = $2 WHERE session_key = $1")
+            .bind(&session)
+            .bind(Json(kept))
+            .execute(&pool)
+            .await
+            .expect("rules");
+        inherit(&pool, &profiled, &session).await;
+        assert_eq!(
+            of(&pool, &profiled).await.expect("read").auto_mode,
+            Some(AutoModeRules { hard_deny: Some(vec!["never".into()]), ..rules(&["its own"]) }),
+            "a list it brings replaces that list only"
+        );
         sqlx::query("DELETE FROM session_overrides WHERE session_key = ANY($1)")
             .bind(vec![key, session, child, profiled])
             .execute(&pool)
