@@ -996,9 +996,6 @@ impl Supervisor {
             DaemonFrameDown::HarnessUpdatePolicy { policy } => {
                 crate::harness_update::set_policy(policy);
             }
-            DaemonFrameDown::ChildOwner { child, parent } => {
-                crate::agenttool::set_owner(&child, parent.as_deref());
-            }
             DaemonFrameDown::DrainRestart { harness } => {
                 if harness == cctui_proto::harness::HARNESS_CLAUDE_CODE {
                     crate::adapters::claude_code::version_gate::request_drain_restart();
