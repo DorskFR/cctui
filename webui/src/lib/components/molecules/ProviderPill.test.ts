@@ -103,6 +103,31 @@ describe('ProviderPill', () => {
 		expect(document.querySelector('svg.ring')).toBeNull();
 	});
 
+	it.each([
+		['claude-code', '--c-amber'],
+		['codex', '--c-blue']
+	])('gives the edge the colour of the logo until it warns: %s', (adapter, colour) => {
+		for (const [fill, tone] of [
+			[0.26, 'tone-ok'],
+			[0.69, 'tone-ok'],
+			[0.7, 'tone-warn'],
+			[0.9, 'tone-danger']
+		] as const) {
+			render({ adapter, ringOnly: true, context: { fill, text: 'x%' } });
+			const edge = document.querySelector('.edge') as HTMLElement;
+			expect(document.querySelector('.glass .ink')?.getAttribute('style')).toContain(`color: var(${colour})`);
+			expect(edge.style.getPropertyValue('--ink')).toBe(`var(${colour})`);
+			expect(edge.style.getPropertyValue('--edge')).toBe('');
+			expect([...edge.classList].filter((c) => c.startsWith('tone-'))).toEqual([tone]);
+			if (comp) unmount(comp);
+			comp = null;
+		}
+		// happy-dom does not resolve scoped CSS.
+		expect(pillSource).toMatch(/\.edge \{[^}]*--edge: var\(--ink\);/);
+		expect(pillSource).toMatch(/\.edge\.tone-warn \{\s*--edge: var\(--warn\);/);
+		expect(pillSource).toMatch(/\.edge\.tone-danger \{\s*--edge: var\(--danger\);/);
+	});
+
 	it('keeps only the logo and context when brief', () => {
 		render({ brief: true });
 		expect(document.querySelector('.adapter')).not.toBeNull();

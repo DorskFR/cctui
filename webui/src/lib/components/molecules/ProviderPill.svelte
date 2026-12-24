@@ -81,7 +81,7 @@
 			{#if context}
 				<span class="pp-ctx tone-{tone}" data-testid="provider-pill-context">
 					{#if glass}
-						<span class="edge tone-{tone}" style="--filled:{arc * 360}deg" aria-hidden="true"></span>
+						<span class="edge tone-{tone}" style="--ink:{ink};--filled:{arc * 360}deg" aria-hidden="true"></span>
 						<span class="glass" aria-hidden="true">
 							<BrandLogo {adapter} size={logoSize} />
 							<span class="ink" style="color:{ink};clip-path:inset({100 - level}% 0 0 0)">
@@ -148,7 +148,7 @@
 		padding: var(--sp-0-5);
 		border-radius: var(--r-pill);
 		pointer-events: none;
-		--edge: var(--accent);
+		--edge: var(--ink);
 		background: conic-gradient(
 			var(--edge) var(--filled),
 			color-mix(in srgb, var(--text-muted) 35%, transparent) 0
