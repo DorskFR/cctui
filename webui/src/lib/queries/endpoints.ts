@@ -851,7 +851,6 @@ export const endpoints = {
   accountUsage: (id: string) => api.get<AccountUsage>(`/accounts/${id}/usage`),
   accountLimitReset: (id: string, creditId?: string | null) =>
     api.post<LimitResetResponse>(`/accounts/${id}/limit-reset`, { credit_id: creditId ?? null }),
-  /** Who an account is shared with. Owner-scoped server-side. */
   /** Generic resource sharing. `resourceType` is the DB kind
    *  (`account` | `machine` | `dispatcher` | `context_pack`); owner-scoped. */
   resourceShares: (resourceType: string, id: string) =>
