@@ -267,6 +267,70 @@ async fn a_question_outlives_the_archive_of_its_session() {
 }
 
 #[tokio::test]
+async fn settling_a_question_of_an_archived_session_starts_nothing() {
+    use cctui_proto::adapter::RemoveInitiator;
+    use cctui_proto::api::{AddUserActionRequest, UserActionKind, UserActionStatus};
+    use cctui_server_kernel::state_events::Actor;
+    use cctui_server_notify::routes::notifications::DismissQuery;
+    use cctui_server_notify::routes::user_actions as questions;
+    let name = "settling_a_question_of_an_archived_session_starts_nothing";
+    let Some(pool) = test_pool(name).await else { return };
+    let state = AppState::for_test(pool.clone());
+    let me = user(&pool).await;
+    let events = async || -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM inbox_events WHERE user_id = $1")
+            .bind(me)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let clear = async |confirm| {
+        let query = axum::extract::Query(DismissQuery { confirm });
+        let Json(out) = notifications::clear_all(State(state.clone()), Extension(ctx(me)), query)
+            .await
+            .unwrap();
+        (out.cleared, out.kept)
+    };
+    for archived in [false, true] {
+        let s = session(&pool, me).await;
+        for (title, blocking) in [("a", true), ("b", true), ("c", true), ("d", false)] {
+            let kind = UserActionKind::Action;
+            let ask = AddUserActionRequest { title: title.into(), detail: None, kind, blocking };
+            questions::add(&state, &s, &ask).await.unwrap();
+        }
+        if archived {
+            let (by, actor) = (RemoveInitiator::User, Actor::System);
+            cctui_server_sessions::routes::sessions::archive_one(&state, &s, false, by, actor)
+                .await
+                .unwrap();
+        }
+        let before = events().await;
+        let open = waiting(&state, me).await;
+        for (item, status) in open.iter().zip([UserActionStatus::Dropped, UserActionStatus::Done]) {
+            let id: Uuid = item.ref_id.parse().unwrap();
+            let tick = questions::UiTick { status, note: None };
+            let path = Path((s.clone(), id));
+            questions::ui_tick(State(state.clone()), path, Json(tick)).await.unwrap();
+        }
+        if archived {
+            assert_eq!(clear(false).await, (0, 2), "asked about before they go for good");
+            assert_eq!(clear(true).await, (2, 0));
+            assert!(waiting(&state, me).await.is_empty());
+            assert_eq!(events().await, before, "nothing for an inbox to start a session with");
+        } else {
+            assert_eq!(events().await, before + 2, "a live session hears the answers");
+            assert_eq!(clear(true).await, (2, 0));
+            for item in waiting(&state, me).await {
+                let id: Uuid = item.ref_id.parse().unwrap();
+                let tick = questions::UiTick { status: UserActionStatus::Dropped, note: None };
+                let path = Path((s.clone(), id));
+                questions::ui_tick(State(state.clone()), path, Json(tick)).await.unwrap();
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_open_prompt_outlives_a_night_and_a_restart() {
     let _alone = SWEEPS.lock().await;
     let Some(pool) = test_pool("an_open_prompt_outlives_a_night_and_a_restart").await else {

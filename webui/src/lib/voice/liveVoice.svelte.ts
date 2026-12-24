@@ -34,6 +34,8 @@ export const BARGE_IN_MS = 600;
 /** A line stopped after this long was heard well enough to be answered: the
  *  user began to talk `BARGE_IN_MS` before it stopped. */
 export const CUT_HEARD_MS = BARGE_IN_MS + 400;
+/** A longer one needs most of it: a character takes about 70 ms to say. */
+export const CUT_HEARD_MS_PER_CHAR = 50;
 export const BARGE_IN_PROB = 0.8;
 /** The same over a session that only speaks up: it can do so again. */
 export const SPEAK_UP_STOP_MS = 300;
@@ -243,6 +245,7 @@ export class LiveVoice {
 	private heardLine: string | null = null;
 	/** When it began to sound, and over which connection it came. */
 	private playingSince = 0;
+	private playingChars = 0;
 	private playingFrom: SocketLike | null = null;
 	/** What sounds is being stopped, not over. */
 	private cutting = false;
@@ -373,6 +376,7 @@ export class LiveVoice {
 			this.lineOver();
 			this.playingLine = id;
 			this.playingSince = Date.now();
+			this.playingChars = line?.text.length ?? 0;
 			this.playingFrom = (line && this.cameOver.get(line)) ?? null;
 			this.upHeard();
 			this.upSaid = line?.up ?? null;
@@ -620,7 +624,8 @@ export class LiveVoice {
 		if (id) this.heardLine = id;
 		this.playingLine = null;
 		if (!id || !this.multi || !this.playingFrom || this.playingFrom !== this.socket) return;
-		const heard = !this.cutting || Date.now() - this.playingSince >= CUT_HEARD_MS;
+		const enough = Math.max(CUT_HEARD_MS, this.playingChars * CUT_HEARD_MS_PER_CHAR);
+		const heard = !this.cutting || Date.now() - this.playingSince >= enough;
 		if (heard) this.send({ type: 'played', line_id: id });
 	}
 

@@ -51,7 +51,7 @@ pub struct WaitingItem {
     pub options: Vec<PermissionChoice>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_id: Option<Uuid>,
-    /// The session that asks is archived; answering in it starts a follow-up.
+    /// The session that asks is archived: settling it here tells no session.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[cfg_attr(test, ts(optional, as = "Option<bool>"))]
     pub archived: bool,

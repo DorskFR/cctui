@@ -775,7 +775,9 @@ pub async fn clear_all(pool: &PgPool, user_id: Uuid) -> sqlx::Result<Cleared> {
     let mut awaiting = Vec::new();
     let mut dismiss = Vec::new();
     for n in &listed {
-        if is_open(n) && awaits_decision(&mut *tx, n).await? {
+        if is_open(n)
+            && (awaits_decision(&mut *tx, n).await? || asked_from_archive(&mut *tx, n).await?)
+        {
             awaiting.push(n.id);
         } else {
             dismiss.push(n.id);
@@ -914,6 +916,23 @@ pub(super) use live_approval;
 
 const LIVE_APPROVAL_SQL: &str =
     concat!("SELECT ", live_approval!(), " FROM notifications n WHERE n.id = $1");
+
+/// An open question of an archived session, or one just answered: its notice is
+/// all that is left of it, and no run waits, so an answer must not start one.
+pub(super) async fn asked_from_archive<'e>(
+    conn: impl PgExecutor<'e>,
+    n: &NotificationRecord,
+) -> sqlx::Result<bool> {
+    if n.subject_kind.as_deref() != Some(super::kind::USER_ACTION) {
+        return Ok(false);
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sessions WHERE id = $1 AND status = 'archived')",
+    )
+    .bind(n.session_id.as_deref())
+    .fetch_one(conn)
+    .await
+}
 
 /// An approval its session still waits on, or a notice about a blocking user action,
 /// holds a run until answered; a held message waits for its decision likewise.

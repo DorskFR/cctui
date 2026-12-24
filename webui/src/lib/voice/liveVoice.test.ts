@@ -6,6 +6,7 @@ import type { ChunkerOptions } from './chunker';
 import {
 	BARGE_IN_MS,
 	CUT_HEARD_MS,
+	CUT_HEARD_MS_PER_CHAR,
 	DELIVERY_WAIT_MS,
 	ECHO_TAIL_MS,
 	GIVE_UP_MS,
@@ -2252,6 +2253,17 @@ describe('LiveVoice with several sessions', () => {
 		vi.advanceTimersByTime(CUT_HEARD_MS);
 		h.voice.interrupt();
 		expect(played()).toEqual(['1-1', '1-2', '2-1']);
+		const long = 'All tests pass and the branch is clean, shall I push it?';
+		h.socket?.frame({ type: 'speak_start', line_id: '3-1', text: long });
+		h.line('3-1');
+		vi.advanceTimersByTime(CUT_HEARD_MS);
+		h.voice.interrupt();
+		expect(played(), 'its question had not come yet').toEqual(['1-1', '1-2', '2-1']);
+		h.socket?.frame({ type: 'speak_start', line_id: '4-1', text: long });
+		h.line('4-1');
+		vi.advanceTimersByTime(long.length * CUT_HEARD_MS_PER_CHAR);
+		h.voice.interrupt();
+		expect(played()).toEqual(['1-1', '1-2', '2-1', '4-1']);
 		const types = h.socket?.log.filter((s) => typeof s === 'string').map((s) => JSON.parse(s as string).type);
 		expect(types?.slice(-2), 'before what makes the server drop the line').toEqual(['played', 'interrupt']);
 		h.voice.stop();

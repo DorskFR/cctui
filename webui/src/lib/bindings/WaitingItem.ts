@@ -17,6 +17,6 @@ session_label?: string | null, title: string, detail?: string | null,
  */
 cut: boolean, blocking: boolean, options?: Array<PermissionChoice>, link_id?: string | null, 
 /**
- * The session that asks is archived; answering in it starts a follow-up.
+ * The session that asks is archived: settling it here tells no session.
  */
 archived?: boolean, created_at: string, };
