@@ -20,10 +20,10 @@ describe('mergeEdits', () => {
 		expect(mergeEdits(base, here, there)).toEqual([macro('a', 'mine'), macro('c', 'theirs')]);
 	});
 
-	it('knows deny rules by their rule and patterns by their name', () => {
+	it('knows deny rules by their rule and patterns by what they match', () => {
 		const rule = (r: string, on = true) => ({ rule: r, on });
 		expect(mergeEdits([rule('x')], [rule('x', false)], [rule('x'), rule('y')])).toEqual([rule('x', false), rule('y')]);
-		const pattern = (name: string) => ({ name, regex: name, enabled: true });
+		const pattern = (regex: string) => ({ name: 'custom', regex, enabled: true });
 		expect(mergeEdits([], [pattern('n1')], [pattern('n2')])).toEqual([pattern('n2'), pattern('n1')]);
 	});
 
@@ -39,8 +39,8 @@ describe('mergeEdits', () => {
 		expect(mergeEdits([a, b], [b, a], [a, b])).toEqual([b, a]);
 	});
 
-	it('entries of the same name are not guessed apart', () => {
+	it('entries that match the same are not guessed apart', () => {
 		const p = (regex: string) => ({ name: '', regex });
-		expect(mergeEdits([p('1')], [p('1'), p('2')], [p('3')])).toEqual([p('1'), p('2')]);
+		expect(mergeEdits([p('1')], [p('1'), p('1')], [p('3')])).toEqual([p('1'), p('1')]);
 	});
 });
