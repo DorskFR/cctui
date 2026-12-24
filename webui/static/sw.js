@@ -12,6 +12,7 @@ const CONFIG_CACHE = 'cctui-config';
 /** How long a page or a check may wait for the network. */
 const PATIENCE_MS = 3000;
 const FILE_MS = 60000;
+const SILENCE_MS = 10000;
 const PARALLEL = 4;
 const KEEP_SHELLS = 4;
 /** Navigations that are not the app's own pages. */
@@ -25,6 +26,7 @@ const LOOKUP_MS = 4000;
 
 let shellName = null;
 let syncing = null;
+let silentUntil = 0;
 
 // WebKit revokes a subscription whose pushes show nothing, so a retract there
 // leaves a quiet "resolved" line in place of the closed notice.
@@ -252,10 +254,20 @@ async function fromShell(request) {
 }
 
 /** What the network says within its time, else the copy. Without a copy the
- *  network is waited for, whatever it takes. */
+ *  network is waited for, whatever it takes. One wait is enough for a page and
+ *  its config: a network found silent is not waited for again right away. */
 async function networkOr(network, copy) {
 	if (!copy) return network;
-	const res = await Promise.race([network.catch(() => null), after(PATIENCE_MS)]);
+	const wait = Date.now() < silentUntil ? 0 : PATIENCE_MS;
+	const answer = network.then(
+		(res) => {
+			silentUntil = 0;
+			return res;
+		},
+		() => null
+	);
+	const res = await Promise.race([answer, after(wait)]);
+	if (wait && res === undefined) silentUntil = Date.now() + SILENCE_MS;
 	return res && res.status < 500 ? res : copy;
 }
 

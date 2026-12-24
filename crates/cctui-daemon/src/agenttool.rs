@@ -4471,6 +4471,97 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_child_taken_over_by_a_follow_up_answers_to_the_new_parent() {
+        let watch = std::sync::Arc::new(crate::childwatch::ChildWatch::default());
+        let child = "child-taken-over";
+        drop(start_follow(
+            ctx_for("http://127.0.0.1:9", "parent-old"),
+            watch.register_bound(child),
+            child.to_owned(),
+            tokio::io::sink(),
+        ));
+        set_owner(child, Some("parent-new"));
+        assert!(matches!(attach("parent-old", child), Joined::Ready(_)));
+        let Joined::Waiting { rx, .. } = attach("parent-new", child) else {
+            panic!("the new parent must be able to reattach");
+        };
+        finish_turn(&watch, child, "for the new one");
+        let frame = tokio::time::timeout(Duration::from_secs(10), rx).await.unwrap().unwrap();
+        assert!(frame["result"].as_str().unwrap().starts_with("for the new one"), "{frame}");
+        let Joined::Ready(stored) = attach("parent-new", child) else { panic!() };
+        assert_eq!(stored["ok"], json!(true), "its last turn stays readable: {stored}");
+    }
+
+    #[test]
+    fn detached_is_for_a_new_session_only() {
+        let args = json!({
+            "adapter": "codex", "model": "m", "prompt": "write the newsletter", "detached": true
+        });
+        assert!(spawn_args(&args).unwrap().detached);
+        let line = json!({
+            "kind": "spawn_agent", "session_id": "p",
+            "args": { "session_id": "c", "prompt": "go on", "detached": true }
+        });
+        let refused = parse_call(&line.to_string()).unwrap_err();
+        assert!(refused.contains("CctuiAgentDetach"), "{refused}");
+    }
+
+    #[tokio::test]
+    async fn an_old_server_that_ignores_detached_still_gets_a_followed_child() {
+        for (reply, followed) in [(false, true), (true, false)] {
+            let base = json_server(json!({ "session_id": "c-new", "detached": reply })).await;
+            let kind = CallKind::Spawn(SpawnChildRequest {
+                adapter: "codex".into(),
+                prompt: "go".into(),
+                detached: true,
+                ..SpawnChildRequest::default()
+            });
+            let mut out = Vec::new();
+            let joined = start_or_join(&ctx_for(&base, "parent-h"), &kind, &mut out).await;
+            assert_eq!(matches!(joined, Joined::Waiting { .. }), followed);
+            let said = String::from_utf8(out).unwrap();
+            assert_eq!(said.contains("as an ordinary child"), followed, "{said}");
+        }
+    }
+
+    async fn json_server(body: Value) -> String {
+        use tokio::io::AsyncReadExt as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut chunk = [0u8; 16 * 1024];
+            let _ = sock.read(&mut chunk).await.unwrap();
+            let body = body.to_string();
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(reply.as_bytes()).await.unwrap();
+            sock.flush().await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn a_detached_child_answers_the_waiting_call_at_once_and_reports_nothing_later() {
+        let watch = std::sync::Arc::new(crate::childwatch::ChildWatch::default());
+        let child = "child-detached";
+        let rx = start_follow(
+            ctx_for("http://127.0.0.1:9", "parent-g"),
+            watch.register_bound(child),
+            child.to_owned(),
+            tokio::io::sink(),
+        );
+        set_owner(child, None);
+        let frame = tokio::time::timeout(Duration::from_secs(5), rx).await.unwrap().unwrap();
+        assert!(frame["result"].as_str().unwrap().contains("was detached"), "{frame}");
+        finish_turn(&watch, child, "nobody asked");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(crate::followledger::get(child).is_none(), "no result is kept for the caller");
+    }
+
+    #[tokio::test]
     async fn an_expired_window_names_the_reattach_and_the_follow_keeps_going() {
         let watch = std::sync::Arc::new(crate::childwatch::ChildWatch::default());
         let child = "child-slow";
