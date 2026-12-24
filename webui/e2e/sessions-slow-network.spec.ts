@@ -1,6 +1,6 @@
 import { createServer, request as forward } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page, type Route } from '@playwright/test';
 import { session, stubApi } from './tiles.fixture';
 
 const SHOTS = process.env.SLOW_SHOTS_DIR;
@@ -8,25 +8,53 @@ test.use({ viewport: { width: 390, height: 844 }, serviceWorkers: 'allow' });
 
 const nav = (page: Page, name: string) => page.locator('nav.bar').getByRole('link', { name, exact: true });
 
+/** The answers of `stubApi`, taken out of it to be given by a server. */
+async function apiAnswers(sessions: unknown[]) {
+	let answer: (route: Route) => Promise<void> = async () => {};
+	const taker = {
+		route: async (glob: string, handler: typeof answer) => {
+			if (glob === '**/api/v1/**') answer = handler;
+		}
+	};
+	await stubApi(taker as unknown as Page, sessions);
+	return answer;
+}
+
 /** The site behind a network that can stop answering without closing anything.
- *  Held here and not with a route: a route takes a request before the page's
- *  service worker gets to see it. */
-async function network(site: string) {
+ *  No `page.route` on such a page: with one active, the page's requests never
+ *  reach its service worker. */
+async function network(site: string, sessions: unknown[]) {
 	let hangs = false;
+	const api = await apiAnswers(sessions);
 	const server = createServer((req, res) => {
 		if (hangs) return;
-		const up = forward(new URL(req.url ?? '/', site), { method: req.method, headers: req.headers }, (answer) => {
+		const url = new URL(req.url ?? '/', site);
+		if (url.pathname.startsWith('/api/v1/')) {
+			const fulfill = async ({ json }: { json: unknown }) => {
+				res.setHeader('content-type', 'application/json');
+				res.end(JSON.stringify(json));
+			};
+			void api({ request: () => ({ url: () => url.href }), fulfill } as unknown as Route);
+			return;
+		}
+		const up = forward(url, { method: req.method, headers: req.headers }, (answer) => {
 			res.writeHead(answer.statusCode ?? 502, answer.headers);
 			answer.pipe(res);
 		});
 		up.on('error', () => res.destroy());
 		req.pipe(up);
 	});
+	server.on('upgrade', (_req, socket) => socket.destroy());
 	await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
 	return {
 		site: `http://localhost:${(server.address() as AddressInfo).port}`,
 		stall: () => {
 			hangs = true;
+		},
+		/** What hung is lost, new requests are answered. */
+		resume: () => {
+			hangs = false;
+			server.closeAllConnections();
 		},
 		close: () => {
 			server.closeAllConnections();
@@ -35,22 +63,21 @@ async function network(site: string) {
 	};
 }
 
+/** Polled from here: `waitForFunction` takes the promise of an async check for a yes. */
 async function wholeVersionOnDevice(page: Page) {
-	await page.waitForFunction(
-		async () => {
+	const whole = () =>
+		page.evaluate(async () => {
+			if (!navigator.serviceWorker.controller) return false;
 			for (const name of await caches.keys())
 				if (name.startsWith('cctui-shell-') && (await (await caches.open(name)).match('/__shell/page'))) return true;
 			return false;
-		},
-		null,
-		{ timeout: 30_000, polling: 200 }
-	);
+		});
+	await expect.poll(whole, { timeout: 30_000 }).toBe(true);
 }
 
 test('on a network that hangs, every main tab opens from the device and half-written text stays', async ({ page, baseURL }) => {
 	test.setTimeout(90_000);
-	const net = await network(baseURL!);
-	await stubApi(page, [session(0)]);
+	const net = await network(baseURL!, [session(0)]);
 	await page.goto(`${net.site}/sessions`);
 	await page.locator('[data-journey="session"] [data-journey="title"]').first().click();
 	await wholeVersionOnDevice(page);
@@ -71,7 +98,6 @@ test('on a network that hangs, every main tab opens from the device and half-wri
 		await page.waitForURL((u) => u.pathname.startsWith(href!) && (href !== '/' || u.pathname === '/'), { timeout: 5000 });
 		took[name] = Date.now() - from;
 	}
-	console.log(JSON.stringify(took));
 	expect(Math.max(...Object.values(took)), JSON.stringify(took)).toBeLessThan(1000);
 
 	await page.locator('[data-journey="session"] [data-journey="title"]').first().click();
@@ -79,15 +105,17 @@ test('on a network that hangs, every main tab opens from the device and half-wri
 	net.close();
 });
 
-test('a page load on a network that hangs starts from the kept copy', async ({ page, baseURL }) => {
+test('a page load on a network that hangs starts from the kept copy, says so, and goes on by itself', async ({ page, baseURL }) => {
 	test.setTimeout(60_000);
-	const net = await network(baseURL!);
-	await stubApi(page, [session(0)]);
+	const net = await network(baseURL!, [session(0)]);
 	await page.goto(`${net.site}/sessions`);
 	await wholeVersionOnDevice(page);
 	net.stall();
 	await page.reload({ waitUntil: 'domcontentloaded', timeout: 20_000 });
-	await expect(page.locator('[data-journey="session"]').first()).toBeVisible({ timeout: 10_000 });
+	await expect(page.getByTestId('maintenance-screen')).toBeVisible({ timeout: 6000 });
+	if (SHOTS) await page.screenshot({ path: `${SHOTS}/slow-start.png` });
+	net.resume();
+	await expect(page.locator('[data-journey="session"]').first()).toBeVisible({ timeout: 20_000 });
 	net.close();
 });
 

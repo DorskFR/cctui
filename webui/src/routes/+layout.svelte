@@ -199,9 +199,10 @@
 
 	// A request that hangs is no failure to the browser: say so instead of
 	// showing an empty page.
+	const starting = $derived(workspaceAvailable === null || (workspaceAvailable && auth.checking));
 	$effect(() => {
-		if (workspaceAvailable !== null && !(workspaceAvailable && auth.checking)) return;
-		const timer = setTimeout(() => backendHealth.reportFailure(), START_PATIENCE_MS);
+		if (!starting) return;
+		const timer = setTimeout(() => backendHealth.reportSilence(), START_PATIENCE_MS);
 		return () => clearTimeout(timer);
 	});
 

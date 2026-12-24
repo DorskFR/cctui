@@ -10,6 +10,8 @@ type Handler = (event: unknown) => void;
 const urlOf = (r: FakeRequest | string) => (typeof r === 'string' ? new URL(r, ORIGIN).href : r.url);
 const PAGE = `${ORIGIN}/__shell/page`;
 
+const versions = (sw: ReturnType<typeof boot>) => [...sw.store.keys()].filter((k) => k !== 'cctui-config');
+
 function boot() {
 	let version: string | Error = 'v1';
 	let files: string[] = [ASSET];
@@ -166,16 +168,16 @@ describe('service worker app-shell cache', () => {
 		sw.release('v2');
 		sw.build(ASSET, next);
 		await sw.tell({ type: 'shell-sync' });
-		expect([...sw.store.keys()]).toEqual(['cctui-shell-v1', 'cctui-shell-v2']);
+		expect(versions(sw)).toEqual(['cctui-shell-v1', 'cctui-shell-v2']);
 		expect(sw.assetFetches(), 'an unchanged file is copied').toBe(1);
 		expect(sw.posted.at(-1)).toEqual({ type: 'shell-ready', version: 'v2' });
 
 		sw.windows(2);
 		await sw.tell({ type: 'shell-hello', version: 'v2' });
-		expect(sw.store.size).toBe(2);
+		expect(versions(sw)).toHaveLength(2);
 		sw.windows(1);
 		await sw.tell({ type: 'shell-hello', version: 'v2' });
-		expect([...sw.store.keys()]).toEqual(['cctui-shell-v2']);
+		expect(versions(sw)).toEqual(['cctui-shell-v2']);
 	});
 
 	it('takes a version only whole: a missing file leaves the last whole one in charge', async () => {
@@ -196,7 +198,7 @@ describe('service worker app-shell cache', () => {
 		await sw.navigate();
 		await sw.get(ASSET).response;
 		expect(sw.assetFetches()).toBe(1);
-		expect([...sw.store.keys()]).toEqual(['cctui-shell-v1']);
+		expect(versions(sw)).toEqual(['cctui-shell-v1']);
 	});
 
 	it('does not cache a failed asset response', async () => {

@@ -1,9 +1,11 @@
 // Writes build/_app/shell.json: every script and style of the build, so the
 // service worker can bring a version onto the device before it is needed.
-import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, posix, relative, sep } from 'node:path';
 
 const BUILD = 'build';
+/** What `vite preview` serves instead of the build. */
+const PREVIEW = '.svelte-kit/output/client';
 const walk = (dir) =>
 	readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
 		e.isDirectory() ? walk(join(dir, e.name)) : [join(dir, e.name)]
@@ -19,5 +21,7 @@ const files = walk(join(BUILD, '_app/immutable'))
 	.map((f) => `/${relative(BUILD, f).split(sep).join(posix.sep)}`)
 	.sort();
 if (!files.includes(entry)) throw new Error(`${entry} is not among the built files`);
-writeFileSync(join(BUILD, '_app/shell.json'), JSON.stringify({ version, entry, files }));
+for (const site of [BUILD, PREVIEW])
+	if (existsSync(join(site, '_app')))
+		writeFileSync(join(site, '_app/shell.json'), JSON.stringify({ version, entry, files }));
 console.log(`shell.json: ${files.length} files of ${version}`);

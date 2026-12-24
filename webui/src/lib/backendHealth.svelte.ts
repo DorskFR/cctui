@@ -80,6 +80,13 @@ export class BackendHealth {
 		this.suspect();
 	}
 
+	/** A request without any answer for long: no probe is needed to know. */
+	reportSilence() {
+		if (this.state === 'down') return;
+		this.markDown();
+		this.schedule(0);
+	}
+
 	reportOk() {
 		this.connected = true;
 		if (this.state !== 'up') this.markUp();
@@ -131,14 +138,16 @@ export class BackendHealth {
 			this.markUp();
 			return;
 		}
-		if (this.state !== 'down') {
-			this.state = 'down';
-			this.attempt = 0;
-			this.escalateTimer = setTimeout(() => {
-				this.escalated = true;
-			}, RECONNECT_SCREEN_AFTER_MS);
-		}
+		if (this.state !== 'down') this.markDown();
 		this.schedule(retryDelay(this.attempt++));
+	}
+
+	private markDown() {
+		this.state = 'down';
+		this.attempt = 0;
+		this.escalateTimer = setTimeout(() => {
+			this.escalated = true;
+		}, RECONNECT_SCREEN_AFTER_MS);
 	}
 
 	private markUp() {

@@ -103,7 +103,7 @@ async function shells() {
 /** File names carry their content's hash, so a copy from any version is right. */
 async function kept(key) {
 	for (const name of await shells()) {
-		const hit = await (await caches.open(name)).match(key);
+		const hit = await (await caches.open(name)).match(key, { ignoreVary: true });
 		if (hit) return hit;
 	}
 	return null;
@@ -135,6 +135,12 @@ async function complete(version) {
 	};
 	await Promise.all(Array.from({ length: PARALLEL }, worker));
 	const page = await limited('/', FILE_MS, { cache: 'no-store' });
+	const settings = await caches.open(CONFIG_CACHE);
+	if (!(await settings.match(CONFIG_PATH))) {
+		const res = await limited(CONFIG_PATH, FILE_MS, { cache: 'no-store' });
+		if (res.status !== 200) throw new Error(`${CONFIG_PATH}: ${res.status}`);
+		await settings.put(CONFIG_PATH, res);
+	}
 	// A release in between answers with the next version's page.
 	if (page.status !== 200 || !(await page.clone().text()).includes(list.entry)) return;
 	await cache.put(PAGE_KEY, page);
