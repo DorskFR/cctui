@@ -71,6 +71,8 @@ const RELAY_BATCH: usize = 64;
 /// Capacity of the relay ingress and of each peer's queue. Overflow is
 /// dropped: peers recover dropped events from the DB on resubscribe.
 const RELAY_QUEUE: usize = 4096;
+/// How long a pod that did not answer may take to accept a connection.
+const LISTENS_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// How long a fetched peer-pod list is reused before re-querying `pods`.
 const PEER_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 /// Timeout for one auth-cache purge or guard forget POST to one peer.
@@ -522,6 +524,12 @@ impl PeerHttpTransport {
         await_replacement(stale, REOWN_WAIT, REOWN_POLL, || self.resolve(target)).await
     }
 
+    /// Whether anything takes a new connection at `ip`.
+    async fn listens(&self, ip: &str) -> bool {
+        let connect = tokio::net::TcpStream::connect((ip, self.port));
+        matches!(tokio::time::timeout(LISTENS_WAIT, connect).await, Ok(Ok(_)))
+    }
+
     /// One POST to one owner. `Err` is a final bus error; `Ok(None)` is a
     /// connection-level failure (nothing listens at the owner's IP) the caller
     /// may retry elsewhere. A `probe` tells the peer no presence row named it.
@@ -551,7 +559,12 @@ impl PeerHttpTransport {
                     "peer bus route failed"
                 );
                 if err.is_timeout() && is_reply(request) {
-                    return Err(BusError::Unanswered);
+                    // A pod that died without a word has passed nothing on.
+                    return if self.listens(&owner.ip).await {
+                        Err(BusError::Unanswered)
+                    } else {
+                        Ok(None)
+                    };
                 }
                 return Err(Self::miss(target.kind, target.id));
             }
@@ -1586,6 +1599,22 @@ mod tests {
             .unwrap();
     }
 
+    fn reply_frame() -> DaemonFrameDown {
+        DaemonFrameDown::Command {
+            adapter_id: "claude-code".into(),
+            command: Box::new(AdapterCommand::Reply {
+                local_id: "s1".into(),
+                recover_auth: false,
+                text: "water the plants".into(),
+                ask_picks: None,
+                env: std::collections::BTreeMap::new(),
+                command_id: None,
+                turn_id: None,
+            }),
+            trace: None,
+        }
+    }
+
     /// It has the frame and may have passed it on: a caller that hears "no
     /// daemon" would send the words a second time.
     #[tokio::test]
@@ -1602,28 +1631,45 @@ mod tests {
         );
         let machine = Uuid::new_v4();
         let owner = Owner { kind: Kind::Daemon, id: machine, ip: "127.0.0.1".into() };
-        let reply = DaemonFrameDown::Command {
-            adapter_id: "claude-code".into(),
-            command: Box::new(AdapterCommand::Reply {
-                local_id: "s1".into(),
-                recover_auth: false,
-                text: "water the plants".into(),
-                ask_picks: None,
-                env: std::collections::BTreeMap::new(),
-                command_id: None,
-                turn_id: None,
-            }),
-            trace: None,
-        };
         let soon = std::time::Duration::from_millis(300);
         let mut got = Vec::new();
-        for frame in [reply, reconcile()] {
+        for frame in [reply_frame(), reconcile()] {
             let request = RouteRequest::DaemonCommand { machine, frame };
             let target = Target::machine(machine, None);
             got.push(transport.post(&owner, target, &request, soon, false).await);
         }
         assert!(matches!(got[0], Err(BusError::Unanswered)), "{:?}", got[0]);
         assert!(matches!(got[1], Err(BusError::NoDaemon(_))), "{:?}", got[1]);
+    }
+
+    /// The pod took the request and died: what it held goes to the pod the
+    /// daemon has moved to.
+    #[tokio::test]
+    async fn a_reply_to_an_owner_that_died_meanwhile_is_no_answer_lost() {
+        let Some(pool) = presence_pool().await else { return };
+        let dying = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = dying.local_addr().unwrap().port();
+        let taken = tokio::spawn(async move {
+            let (stream, _) = dying.accept().await.unwrap();
+            drop(dying);
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            drop(stream);
+        });
+        let transport = PeerHttpTransport::new(
+            pool,
+            crate::build_http_client(),
+            "died-self".into(),
+            port,
+            "s".into(),
+        );
+        let machine = Uuid::new_v4();
+        let owner = Owner { kind: Kind::Daemon, id: machine, ip: "127.0.0.1".into() };
+        let request = RouteRequest::DaemonCommand { machine, frame: reply_frame() };
+        let soon = std::time::Duration::from_millis(300);
+        let got =
+            transport.post(&owner, Target::machine(machine, None), &request, soon, false).await;
+        assert!(matches!(got, Ok(None)), "{got:?}");
+        taken.abort();
     }
 
     /// No reconnect within the wait: the stale row is still dropped and the
