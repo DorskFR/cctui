@@ -316,3 +316,13 @@ async fn resolve_blocking_works_inside_a_runtime() {
     std::fs::write(&path, "dk-456\n").unwrap();
     assert_eq!(resolve_blocking(&format!("file:{}", path.display())).unwrap(), "dk-456");
 }
+
+#[test]
+fn env_and_file_refs_resolve_beside_a_half_configured_vault() {
+    let half = || Err(anyhow::anyhow!("a vault address without a role"));
+    for plain in ["env:DB_PASSWORD", "file:/run/key"] {
+        assert!(engines_for(&SecretRef::parse(plain).unwrap(), half).is_ok(), "{plain}");
+    }
+    let vault = SecretRef::parse("vault:m/data/p#f").unwrap();
+    assert!(engines_for(&vault, half).is_err());
+}

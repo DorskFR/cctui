@@ -545,7 +545,21 @@ async fn resolve_ref(resolver: &dyn RefResolver, r: &SecretRef) -> anyhow::Resul
 pub fn resolve_blocking(raw: &str) -> anyhow::Result<String> {
     match SecretValue::parse(raw)? {
         SecretValue::Literal(value) => Ok(value.to_owned()),
-        SecretValue::Ref(r) => block_on(async { resolve_ref(&Engines::from_env()?, &r).await }),
+        SecretValue::Ref(r) => {
+            block_on(async { resolve_ref(&engines_for(&r, Engines::from_env)?, &r).await })
+        }
+    }
+}
+
+/// `env:` and `file:` need no configured engine, so a half-configured vault
+/// cannot fail them.
+fn engines_for(
+    r: &SecretRef,
+    configured: impl FnOnce() -> anyhow::Result<Engines>,
+) -> anyhow::Result<Engines> {
+    match r {
+        SecretRef::Env { .. } | SecretRef::File { .. } => Ok(Engines::new()),
+        _ => configured(),
     }
 }
 
