@@ -9,7 +9,7 @@
     "dev": "node scripts/copy-vad-assets.mjs && vite dev",
     "build": "npm run codegen:ensure && node scripts/copy-vad-assets.mjs && vite build && node scripts/shell-files.mjs",
     "preview": "vite preview --host",
-    "paraglide": "paraglide-js compile --project ./project.inlang --outdir ./src/lib/paraglide",
+    "paraglide": "paraglide-js compile --project ./project.inlang --outdir ./src/lib/paraglide --output-structure locale-modules",
     "prepare": "npm run codegen && (svelte-kit sync || echo '')",
     "codegen": "npm run paraglide && npm run journey:compile",
     "codegen:ensure": "node scripts/codegen-ensure.mjs",
