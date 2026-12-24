@@ -11,6 +11,11 @@ export function capToBar(cap: number | null | undefined): number {
 	return cap == null || cap < 0 || cap > 100 ? 100 : cap;
 }
 
+/** Blank, or a pace the server takes: 1 to 100. */
+export function paceOk(pace: number | null | undefined): boolean {
+	return pace == null || (pace >= 1 && pace <= 100);
+}
+
 export function usdPct(amountUsd: number | null, capUsd: number | null | undefined): number | null {
 	if (amountUsd === null || capUsd == null || capUsd <= 0) return null;
 	return Math.max(0, Math.min(100, Math.round((amountUsd / capUsd) * 100)));
@@ -72,8 +77,8 @@ export function usdReadout(
 	return capUsd == null ? money(amountUsd) : `${money(amountUsd)} / ${money(capUsd)}`;
 }
 
-/** The whole replacement map the PATCH expects; a window left with neither
- *  cap nor bypass is dropped rather than stored empty. */
+/** The whole replacement map the PATCH expects; a window left with no
+ *  limit is dropped rather than stored empty. */
 export function withCap(
 	limits: Record<string, SoftLimitConfig> | null | undefined,
 	key: string,
@@ -81,7 +86,8 @@ export function withCap(
 ): Record<string, SoftLimitConfig> {
 	const out: Record<string, SoftLimitConfig> = { ...(limits ?? {}) };
 	const next: SoftLimitConfig = { ...(out[key] ?? {}), cap_pct: cap };
-	if (next.cap_pct == null && next.cap_usd == null && next.bypass_minutes == null) delete out[key];
+	const kept = next.cap_pct ?? next.cap_usd ?? next.bypass_minutes ?? next.pace_cap;
+	if (kept == null) delete out[key];
 	else out[key] = next;
 	return out;
 }

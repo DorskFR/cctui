@@ -7,6 +7,19 @@ import Shot from '../../../components/Shot.astro';
 
 Every machine in the fleet runs one `cctui-daemon`. It enrolls once with a token, stores a machine key in `~/.config/cctui/daemon.toml`, and from then on connects outward to the server over WebSocket. Nothing listens on the machine; no inbound port or SSH tunnel is needed.
 
+## One command
+
+**Settings › Users** has a card that writes the whole command. *Create token* fills in a token that works for 15 minutes; run the result on the machine:
+
+```sh
+curl -fsSL https://github.com/DorskFR/cctui/releases/download/<version>/install.sh |
+  sh -s -- --server-url https://cctui.example.net --token <token>
+```
+
+It downloads the daemon of the server's own release for Linux (x86_64, arm64) or macOS (Apple silicon), checks it against the release's checksums, enrolls the machine under your user and starts the service. The machine keeps its key when the token expires. On a machine that is enrolled already it stops; `--again` enrolls it anew.
+
+The rest of this page does the same by hand.
+
 ## Create a user token
 
 Admins create users and tokens on **Settings › Users** (or with `cctui-admin user create`). A machine enrolled with a user's token belongs to that user: only they (and admins) see its sessions. For a quick single-user test the admin token works too.

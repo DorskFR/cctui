@@ -172,11 +172,12 @@ export function useUserActions() {
       userId: string,
       label: string | null,
       scopes: string[],
+      expires: Date | null = null,
     ): Promise<MintKeyResponse> => {
       const r = await api.post<MintKeyResponse>(`/users/${userId}/keys`, {
         label,
         scopes,
-        expires_at: null,
+        expires_at: expires?.toISOString() ?? null,
       });
       invalUser(userId);
       return r;

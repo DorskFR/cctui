@@ -16,4 +16,5 @@ mod provisioning;
 mod self_mint;
 #[path = "sessions/mod.rs"]
 mod sessions_tests;
+mod step_up;
 mod worker_key_caps;

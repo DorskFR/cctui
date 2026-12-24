@@ -18,6 +18,7 @@
 	import UsageNoticesEditor from '#lib/components/molecules/UsageNoticesEditor.svelte';
 	import AutoLimitResetEditor from '#lib/components/molecules/AutoLimitResetEditor.svelte';
 	import FireworksProviderEditor from '#lib/components/organisms/FireworksProviderEditor.svelte';
+	import { paceOk } from '#lib/components/molecules/cap-bar.logic.ts';
 	import { editorWindowKeys } from '#lib/components/molecules/usage-windows.ts';
 	import { pagesFor, type PageId } from './pages.logic';
 	import { knobGroups, knobKeyNames } from './knobs.logic';
@@ -88,6 +89,7 @@
 	const catalogLoading = $derived(edit.hasCatalog && !catalog.data && !catalog.error);
 	const catalogFailed = $derived(edit.hasCatalog && !!catalog.error);
 	const changes = $derived(pages.reduce((n, id) => n + edit.changes(groupsOn(id), id), 0));
+	const invalid = $derived(Object.values(edit.soft).some((s) => !paceOk(s.paceCap)));
 
 	const LABELS: Record<PageId, () => string> = {
 		aliases: m.provider_page_aliases,
@@ -248,7 +250,7 @@
 		{/snippet}
 	</MasterDetail>
 
-	<SaveBar dirty={changes > 0} {changes} saving={saving.on} onsave={save} ondiscard={discard} {stays} />
+	<SaveBar dirty={changes > 0} {changes} saving={saving.on} {invalid} onsave={save} ondiscard={discard} {stays} />
 </div>
 
 <style>

@@ -113,7 +113,7 @@ const SERVICE_PROBE_LABEL: &str = "dev.cctui.doctor";
 const SERVICE_PROBE_WAIT: Duration = Duration::from_secs(20);
 const FOLDER_VERDICT: &str = "machine health: ";
 
-async fn daemon_runs_under_the_launcher() -> Option<bool> {
+pub async fn daemon_runs_under_the_launcher() -> Option<bool> {
     let daemon = crate::runtime::read().filter(|rt| crate::runtime::pid_alive(rt.pid))?;
     let ppid = run("/bin/ps", &["-o", "ppid=", "-p", &daemon.pid.to_string()]).await?;
     let parent = run("/bin/ps", &["-o", "comm=", "-p", ppid.trim()]).await?;

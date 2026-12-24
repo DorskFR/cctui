@@ -13,12 +13,14 @@ const ALL_HOURS: &[u32] =
     &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23];
 const ALL_DAYS: &[u32] = &[0, 1, 2, 3, 4, 5, 6];
 
-const SCHEDULES: [Fields; 10] = [
+const SCHEDULES: [Fields; 12] = [
     ("30 * * * *", &[30], ALL_HOURS, ALL_DAYS),
     ("*/20 * * * *", &[0, 20, 40], ALL_HOURS, ALL_DAYS),
     ("0 2 * * *", &[0], &[2], ALL_DAYS),
     ("30 2 * * *", &[30], &[2], ALL_DAYS),
     ("30 1 * * *", &[30], &[1], ALL_DAYS),
+    ("0,30 2 * * *", &[0, 30], &[2], ALL_DAYS),
+    ("15,40 0-3 * * *", &[15, 40], &[0, 1, 2, 3], ALL_DAYS),
     ("59 1-3 * * *", &[59], &[1, 2, 3], ALL_DAYS),
     ("20 */2 * * *", &[20], &[0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22], ALL_DAYS),
     ("0 0 * * *", &[0], &[0], ALL_DAYS),
@@ -64,8 +66,8 @@ fn fires(fields: &Fields, change: DateTime<Utc>, before: i32, after: i32) -> Vec
     out
 }
 
-/// Assumes that the next fire is worked out before the clock changes, as it is at every fire:
-/// asked in the hour after, the schedule no longer knows which times were skipped or had passed.
+/// Asked at any moment from three hours before the change to five hours after, the answer is the
+/// next one of the same fires. Assumes one change within the days looked at.
 #[test]
 fn no_fire_is_lost_or_doubled_when_the_clock_changes() {
     let sunday: DateTime<Utc> = DateTime::from_timestamp(1_772_928_000, 0).unwrap();
@@ -85,9 +87,6 @@ fn no_fire_is_lost_or_doubled_when_the_clock_changes() {
                 let want = fires(fields, change, before, after);
                 for step in -9..=15 {
                     let from = change + Duration::minutes(step * 20 + 1);
-                    if from > change && from < change + Duration::seconds(i64::from(shift.abs())) {
-                        continue; // see above
-                    }
                     cases += 1;
                     let next = want.iter().find(|at| **at > from).copied();
                     let got = next_fire(&schedule, &zone, from);

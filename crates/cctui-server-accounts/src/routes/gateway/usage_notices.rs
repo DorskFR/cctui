@@ -178,6 +178,7 @@ async fn deliver(state: &impl AccountsHost, session_id: &str, text: String) -> b
         command: Box::new(cctui_proto::adapter::AdapterCommand::SendMessage {
             local_id: session_id.to_owned(),
             text,
+            message_id: None,
         }),
         trace: None,
     };
