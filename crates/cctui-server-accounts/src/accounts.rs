@@ -14,8 +14,9 @@
 
 use std::collections::HashMap;
 
-use axum::Json;
+use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use axum::{Extension, Json};
 use base64::Engine;
 use cctui_telemetry::db::traced;
 use chrono::{DateTime, Duration, Utc};
@@ -34,6 +35,7 @@ use crate::gateway::limits::LimitContext;
 use crate::gateway::usage::UsageContext;
 use cctui_server_kernel::auth::AuthContext;
 use cctui_server_kernel::error::{AppError, err};
+pub use cctui_server_kernel::headers::percent_encode as urlencoding;
 use cctui_server_kernel::resource_owners::{Shareable, shareable_owner};
 
 pub trait AccountsContext: UsageContext + LimitContext {}
@@ -821,9 +823,9 @@ pub async fn insert_provider(
     skip_all,
     fields(code.function.name = "list_accounts", accounts = Empty, providers = Empty),
 )]
-pub async fn list_accounts(
-    state: &impl AccountsContext,
-    ctx: &AuthContext,
+pub async fn list_accounts<S: AccountsContext>(
+    State(state): State<S>,
+    Extension(ctx): Extension<AuthContext>,
 ) -> Result<Json<Vec<AccountInfo>>, AppError> {
     let pool = state.pool();
     let owner = ctx.owner_filter();
@@ -879,12 +881,12 @@ fn group_providers(
 /// `GET /api/v1/accounts/{id}` — one account with its providers (owner-scoped;
 /// admin sees any).
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "get_account", user_id = %ctx.user_id, account_id = %id))]
-pub async fn get_account(
-    state: &impl AccountsContext,
-    ctx: &AuthContext,
-    id: Uuid,
+pub async fn get_account<S: AccountsContext>(
+    State(state): State<S>,
+    Extension(ctx): Extension<AuthContext>,
+    Path(id): Path<Uuid>,
 ) -> Result<Json<AccountInfo>, AppError> {
-    fetch_account_info(state, id, ctx.owner_filter())
+    fetch_account_info(&state, id, ctx.owner_filter())
         .await?
         .map(Json)
         .ok_or_else(|| AppError::not_found("no such account"))
@@ -894,12 +896,12 @@ pub async fn get_account(
 /// first provider credential in the same call (the legacy one-shot shape: a
 /// body carrying `provider` + credential fields).
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "create_account", user_id = %ctx.user_id))]
-pub async fn create_account(
-    state: &impl AccountsContext,
-    ctx: &AuthContext,
-    req: CreateAccount,
+pub async fn create_account<S: AccountsContext>(
+    State(state): State<S>,
+    Extension(ctx): Extension<AuthContext>,
+    Json(req): Json<CreateAccount>,
 ) -> Result<(StatusCode, Json<AccountInfo>), AppError> {
-    let uid = resolve_owner(ctx, req.user_id)
+    let uid = resolve_owner(&ctx, req.user_id)
         .map_err(|(s, Json(v))| AppError::new(s, v["error"].as_str().unwrap_or_default()))?;
     if req.name.trim().is_empty() {
         return Err(AppError::bad_request("name required"));
@@ -937,7 +939,7 @@ pub async fn create_account(
     }
     tx.commit().await?;
 
-    let info = fetch_account_info(state, account_id, None).await?.ok_or_else(|| {
+    let info = fetch_account_info(&state, account_id, None).await?.ok_or_else(|| {
         AppError::new(StatusCode::INTERNAL_SERVER_ERROR, "account vanished after create")
     })?;
     Ok((StatusCode::CREATED, Json(info)))
@@ -948,11 +950,11 @@ pub async fn create_account(
 /// Provider fields moved to the provider routes; sending them here 400s with a pointer.
 /// Accounts holding a managed provider (the litellm shim) are read-only.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "update_account", user_id = %ctx.user_id, account_id = %id))]
-pub async fn update_account(
-    state: &impl AccountsContext,
-    ctx: &AuthContext,
-    id: Uuid,
-    req: UpdateAccount,
+pub async fn update_account<S: AccountsContext>(
+    State(state): State<S>,
+    Extension(ctx): Extension<AuthContext>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<UpdateAccount>,
 ) -> Result<Json<AccountInfo>, AppError> {
     if req.base_url.is_some()
         || req.auth_scheme.is_some()
@@ -1007,17 +1009,17 @@ pub async fn update_account(
     // account out, not of its credentials, so it stays editable on a managed
     // account (which the identity update below refuses to touch).
     if let Some(eligible) = req.pool_eligible {
-        set_pool_eligible(state, id, ctx.owner_filter(), eligible).await?;
+        set_pool_eligible(&state, id, ctx.owner_filter(), eligible).await?;
     }
     // Same for the pool weight: a statement about the plan, not the credential.
     if let Some(weight) = req.pool_weight {
-        set_pool_weight(state, id, ctx.owner_filter(), weight).await?;
+        set_pool_weight(&state, id, ctx.owner_filter(), weight).await?;
     }
     if req.pool_eligible.is_some() || req.pool_weight.is_some() {
         // Nothing else to change: don't run the identity update, whose managed
         // guard would 404 an account the pool fields just applied to cleanly.
         if name.is_none() && !env_provided && !emoji_provided {
-            let info = fetch_account_info(state, id, None)
+            let info = fetch_account_info(&state, id, None)
                 .await?
                 .ok_or_else(|| AppError::not_found("no such account"))?;
             return Ok(Json(info));
@@ -1048,7 +1050,7 @@ pub async fn update_account(
     if updated.is_none() {
         return Err(AppError::not_found("no such account"));
     }
-    let info = fetch_account_info(state, id, None)
+    let info = fetch_account_info(&state, id, None)
         .await?
         .ok_or_else(|| AppError::not_found("no such account"))?;
     Ok(Json(info))
@@ -1123,10 +1125,10 @@ pub async fn set_pool_eligible(
 /// `DELETE /api/v1/accounts/{id}` — delete the identity (cascades its providers
 /// and their `session_tokens`).
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "delete_account", user_id = %ctx.user_id, account_id = %id))]
-pub async fn delete_account(
-    state: &impl AccountsContext,
-    ctx: &AuthContext,
-    id: Uuid,
+pub async fn delete_account<S: AccountsContext>(
+    State(state): State<S>,
+    Extension(ctx): Extension<AuthContext>,
+    Path(id): Path<Uuid>,
 ) -> Result<StatusCode, AppError> {
     // Admin (`ctx.user_id` = NULL) may delete any account; a user only its own.
     // Accounts holding a managed provider (litellm shim) are read-only.
@@ -1157,13 +1159,13 @@ pub async fn delete_account(
 /// attach via `oauth/start`'s `account_id`). 409 if the account already has a
 /// provider of that family.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "add_provider", user_id = %ctx.user_id, account_id = %id))]
-pub async fn add_provider(
-    state: &impl AccountsContext,
-    ctx: &AuthContext,
-    id: Uuid,
-    req: ProviderSpec,
+pub async fn add_provider<S: AccountsContext>(
+    State(state): State<S>,
+    Extension(ctx): Extension<AuthContext>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<ProviderSpec>,
 ) -> Result<(StatusCode, Json<ProviderInfo>), AppError> {
-    let owner = require_account_owner(state, ctx, id).await?;
+    let owner = require_account_owner(&state, &ctx, id).await?;
     let w = prepare_provider_write(&req, &state.vault_key()).await?;
 
     let mut conn = state.pool().acquire().await?;
@@ -1217,11 +1219,11 @@ pub const UPDATE_PROVIDER_SQL: &str = "UPDATE account_providers SET \
 // Linear handler: per-field optional updates built into one dynamic UPDATE.
 #[allow(clippy::too_many_lines)]
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "update_provider", user_id = %ctx.user_id, account_id = %id, provider_id = %provider_id))]
-pub async fn update_provider(
-    state: &impl AccountsContext,
-    ctx: &AuthContext,
-    (id, provider_id): (Uuid, Uuid),
-    req: UpdateProvider,
+pub async fn update_provider<S: AccountsContext>(
+    State(state): State<S>,
+    Extension(ctx): Extension<AuthContext>,
+    Path((id, provider_id)): Path<(Uuid, Uuid)>,
+    Json(req): Json<UpdateProvider>,
 ) -> Result<Json<ProviderInfo>, AppError> {
     // Resolve the target (scoped to the caller; admin sees all) so we can tell a
     // compatible endpoint from a native one and reject editing managed rows.
@@ -1337,7 +1339,7 @@ pub async fn update_provider(
     }
     if soft_provided {
         let caps = cctui_proto::api::soft_limit::SoftLimits::from_json(soft_limits_json.as_ref());
-        reevaluate_soft_limit_block(state, provider_id, &caps).await;
+        reevaluate_soft_limit_block(&state, provider_id, &caps).await;
     }
     let info = fetch_provider_info(state.pool(), provider_id)
         .await?
@@ -1423,10 +1425,10 @@ pub async fn reevaluate_soft_limit_block(
 /// credential (cascades its `session_tokens`). The identity and its other
 /// providers stay.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "delete_provider", user_id = %ctx.user_id, account_id = %id, provider_id = %provider_id))]
-pub async fn delete_provider(
-    state: &impl AccountsContext,
-    ctx: &AuthContext,
-    (id, provider_id): (Uuid, Uuid),
+pub async fn delete_provider<S: AccountsContext>(
+    State(state): State<S>,
+    Extension(ctx): Extension<AuthContext>,
+    Path((id, provider_id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, AppError> {
     let removed = crate::store::account_providers::delete_owner_scoped(
         state.pool(),
@@ -1605,36 +1607,10 @@ pub fn code_from_callback(input: &str) -> Option<String> {
     Some(input.split('#').next().unwrap_or(input).to_string())
 }
 
-/// Minimal percent-decoding for the `code` query param.
+/// Percent-decoding for the `code` query param, where `+` is a space.
 #[must_use]
 pub fn urldecode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'%' if i + 2 < bytes.len() => {
-                let hi = (bytes[i + 1] as char).to_digit(16);
-                let lo = (bytes[i + 2] as char).to_digit(16);
-                if let (Some(hi), Some(lo)) = (hi, lo) {
-                    out.push((hi * 16 + lo) as u8);
-                    i += 3;
-                    continue;
-                }
-                out.push(bytes[i]);
-                i += 1;
-            }
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    gateway::config::percent_decode(&s.replace('+', " "))
 }
 
 /// PKCE S256 challenge for a verifier: base64url(sha256(verifier)), no padding.
@@ -1725,10 +1701,10 @@ pub async fn claim_pending_login(
 /// the webui to open in a new tab. With `account_id` the finish attaches to that existing
 /// account.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "oauth_start", user_id = %ctx.user_id))]
-pub async fn oauth_start(
-    state: &impl AccountsContext,
-    ctx: &AuthContext,
-    req: OAuthStart,
+pub async fn oauth_start<S: AccountsContext>(
+    State(state): State<S>,
+    Extension(ctx): Extension<AuthContext>,
+    Json(req): Json<OAuthStart>,
 ) -> Result<Json<OAuthStartResponse>, AppError> {
     // The attach target names its owner; otherwise the caller does.
     let uid = if let Some(account_id) = req.account_id {
@@ -1737,7 +1713,7 @@ pub async fn oauth_start(
             .filter(|o| ctx.owner_filter().is_none_or(|f| f == *o))
             .ok_or_else(|| AppError::not_found("no such account"))?
     } else {
-        resolve_owner(ctx, req.user_id)
+        resolve_owner(&ctx, req.user_id)
             .map_err(|(s, Json(v))| AppError::new(s, v["error"].as_str().unwrap_or_default()))?
     };
     if !matches!(req.provider.as_str(), "anthropic" | "openai") {
@@ -1804,10 +1780,10 @@ pub async fn oauth_start(
 // Linear handler: consume pending record, exchange code, store per provider.
 #[allow(clippy::too_many_lines)]
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "oauth_finish", user_id = %ctx.user_id))]
-pub async fn oauth_finish(
-    state: &impl AccountsContext,
-    ctx: &AuthContext,
-    req: OAuthFinish,
+pub async fn oauth_finish<S: AccountsContext>(
+    State(state): State<S>,
+    Extension(ctx): Extension<AuthContext>,
+    Json(req): Json<OAuthFinish>,
 ) -> Result<(StatusCode, Json<AccountInfo>), AppError> {
     // Never let one user finish another user's login. Admin started the flow on
     // behalf of the owner stored in the record, so it may finish any pending
@@ -1953,32 +1929,13 @@ pub async fn oauth_finish(
             // Fresh credentials → drop the in-memory reauth gate too, so
             // the gateway's success path doesn't think it still needs clearing.
             state.account_reauth().remove(&pid);
-            let info = fetch_account_info(state, account_id, None).await?.ok_or_else(|| {
+            let info = fetch_account_info(&state, account_id, None).await?.ok_or_else(|| {
                 AppError::new(StatusCode::INTERNAL_SERVER_ERROR, "account vanished after login")
             })?;
             Ok((StatusCode::CREATED, Json(info)))
         }
         Err(e) => Err(AppError::from(e)),
     }
-}
-
-/// Minimal percent-encoding for query-string components (no extra deps): encode
-/// everything outside the RFC 3986 unreserved set.
-#[must_use]
-pub fn urlencoding(s: &str) -> String {
-    use std::fmt::Write;
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char);
-            }
-            _ => {
-                let _ = write!(out, "%{b:02X}");
-            }
-        }
-    }
-    out
 }
 
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "require_account_owner", user_id = %ctx.user_id, account_id = %id))]

@@ -25,7 +25,7 @@ cctui-server-voice.workspace = true
 cctui-proto = { workspace = true, features = ["sqlx"] }
 cctui-crypto.workspace = true
 cctui-query.workspace = true
-cctui-secrets = { workspace = true, features = ["bao", "k8s"] }
+cctui-secrets.workspace = true
 cctui-telemetry = { workspace = true, features = ["http"] }
 serde.workspace = true
 serde_json.workspace = true

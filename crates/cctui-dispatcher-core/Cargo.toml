@@ -16,7 +16,7 @@ aws-sm = ["cctui-secrets/aws-sm"]
 
 [dependencies]
 cctui-proto.workspace = true
-cctui-secrets = { workspace = true, features = ["bao", "k8s"] }
+cctui-secrets.workspace = true
 anyhow.workspace = true
 dirs.workspace = true
 toml.workspace = true

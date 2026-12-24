@@ -29,7 +29,6 @@ pub(super) fn register(r: Routes) -> Routes {
     r.add(
         &[Method::POST],
         "/otlp/v1/traces",
-        "Forward the webui's OTLP trace export to this server's collector.",
         post(forward).layer(DefaultBodyLimit::max(BODY_LIMIT)),
         Authn::Bearer,
         Human,

@@ -144,72 +144,6 @@ pub async fn sync_litellm_shim(pool: &sqlx::PgPool, config: &cctui_server_kernel
     tracing::info!("CCTUI_CLAUDE_LITELLM_* shim: synced managed compatible providers");
 }
 
-pub async fn list_accounts<S: AccountsHost>(
-    State(state): State<S>,
-    Extension(ctx): Extension<AuthContext>,
-) -> Result<Json<Vec<AccountInfo>>, AppError> {
-    crate::accounts::list_accounts(&state, &ctx).await
-}
-
-pub async fn get_account<S: AccountsHost>(
-    State(state): State<S>,
-    Extension(ctx): Extension<AuthContext>,
-    Path(id): Path<Uuid>,
-) -> Result<Json<AccountInfo>, AppError> {
-    crate::accounts::get_account(&state, &ctx, id).await
-}
-
-pub async fn create_account<S: AccountsHost>(
-    State(state): State<S>,
-    Extension(ctx): Extension<AuthContext>,
-    Json(req): Json<CreateAccount>,
-) -> Result<(StatusCode, Json<AccountInfo>), AppError> {
-    crate::accounts::create_account(&state, &ctx, req).await
-}
-
-pub async fn update_account<S: AccountsHost>(
-    State(state): State<S>,
-    Extension(ctx): Extension<AuthContext>,
-    Path(id): Path<Uuid>,
-    Json(req): Json<UpdateAccount>,
-) -> Result<Json<AccountInfo>, AppError> {
-    crate::accounts::update_account(&state, &ctx, id, req).await
-}
-
-pub async fn delete_account<S: AccountsHost>(
-    State(state): State<S>,
-    Extension(ctx): Extension<AuthContext>,
-    Path(id): Path<Uuid>,
-) -> Result<StatusCode, AppError> {
-    crate::accounts::delete_account(&state, &ctx, id).await
-}
-
-pub async fn add_provider<S: AccountsHost>(
-    State(state): State<S>,
-    Extension(ctx): Extension<AuthContext>,
-    Path(id): Path<Uuid>,
-    Json(req): Json<ProviderSpec>,
-) -> Result<(StatusCode, Json<ProviderInfo>), AppError> {
-    crate::accounts::add_provider(&state, &ctx, id, req).await
-}
-
-pub async fn update_provider<S: AccountsHost>(
-    State(state): State<S>,
-    Extension(ctx): Extension<AuthContext>,
-    Path((id, provider_id)): Path<(Uuid, Uuid)>,
-    Json(req): Json<UpdateProvider>,
-) -> Result<Json<ProviderInfo>, AppError> {
-    crate::accounts::update_provider(&state, &ctx, (id, provider_id), req).await
-}
-
-pub async fn delete_provider<S: AccountsHost>(
-    State(state): State<S>,
-    Extension(ctx): Extension<AuthContext>,
-    Path((id, provider_id)): Path<(Uuid, Uuid)>,
-) -> Result<StatusCode, AppError> {
-    crate::accounts::delete_provider(&state, &ctx, (id, provider_id)).await
-}
-
 pub async fn move_provider<S: AccountsHost>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -219,21 +153,6 @@ pub async fn move_provider<S: AccountsHost>(
     crate::accounts::move_provider(&state, &ctx, (id, provider_id), req).await
 }
 
-pub async fn oauth_start<S: AccountsHost>(
-    State(state): State<S>,
-    Extension(ctx): Extension<AuthContext>,
-    Json(req): Json<OAuthStart>,
-) -> Result<Json<OAuthStartResponse>, AppError> {
-    crate::accounts::oauth_start(&state, &ctx, req).await
-}
-
-pub async fn oauth_finish<S: AccountsHost>(
-    State(state): State<S>,
-    Extension(ctx): Extension<AuthContext>,
-    Json(req): Json<OAuthFinish>,
-) -> Result<(StatusCode, Json<AccountInfo>), AppError> {
-    crate::accounts::oauth_finish(&state, &ctx, req).await
-}
 /// How long a cached usage fetch is served before we re-hit upstream.
 /// Anthropic's usage endpoint rate-limits per access token (safe at ~180s); we
 /// cache for a few minutes so a viewed accounts page + slow background poll never

@@ -97,6 +97,45 @@ pub const TRANSFER_TIMEOUT: std::time::Duration = std::time::Duration::from_mins
 /// Voice notes wait on server-side speech synthesis.
 const SPEAK_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(2);
 
+/// `resp` when it is a success, else "`failure` (status): body".
+async fn accepted(resp: reqwest::Response, failure: &str) -> anyhow::Result<reqwest::Response> {
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(resp);
+    }
+    let text = resp.text().await.unwrap_or_default();
+    anyhow::bail!("{failure} ({status}): {text}");
+}
+
+/// The server's `{"error": …}` body is the refusal reason the model must see;
+/// anything else is passed through verbatim.
+fn reason(body: String) -> String {
+    serde_json::from_str::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned))
+        .unwrap_or(body)
+}
+
+/// [`accepted`] with the [`reason`] in place of the raw body.
+async fn accepted_or_reason(
+    resp: reqwest::Response,
+    failure: &str,
+) -> anyhow::Result<reqwest::Response> {
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(resp);
+    }
+    let reason = reason(resp.text().await.unwrap_or_default());
+    anyhow::bail!("{failure} ({status}): {reason}");
+}
+
+async fn answer<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+    failure: &str,
+) -> anyhow::Result<T> {
+    Ok(accepted_or_reason(resp, failure).await?.json().await?)
+}
+
 impl ServerClient {
     #[must_use]
     pub fn new(base_url: impl Into<String>) -> Self {
@@ -140,6 +179,10 @@ impl ServerClient {
         self.base_url.trim_end_matches('/')
     }
 
+    fn session_url(&self, session_id: &str, call: &str) -> String {
+        format!("{}/api/v1/daemon/sessions/{session_id}/{call}", self.base_url())
+    }
+
     /// A clone of the pooled HTTP client, for callers that need to issue their
     /// own requests to the server (the update hook's probe/report loop).
     #[must_use]
@@ -154,7 +197,7 @@ impl ServerClient {
         kind: Option<&str>,
         permanent: bool,
     ) -> anyhow::Result<EnrollResponse> {
-        let url = format!("{}/api/v1/enroll", self.base_url.trim_end_matches('/'));
+        let url = format!("{}/api/v1/enroll", self.base_url());
         let resp = self
             .http
             .post(&url)
@@ -178,19 +221,13 @@ impl ServerClient {
         user_token: &str,
         machine_id: Uuid,
     ) -> anyhow::Result<MachineStatus> {
-        let url =
-            format!("{}/api/v1/machines/{machine_id}/status", self.base_url.trim_end_matches('/'));
+        let url = format!("{}/api/v1/machines/{machine_id}/status", self.base_url());
         let resp = self.http.get(&url).bearer_auth(user_token).send().await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
-            anyhow::bail!("machine_status failed ({status}): {text}");
-        }
-        Ok(resp.json().await?)
+        Ok(accepted(resp, "machine_status failed").await?.json().await?)
     }
 
     pub async fn daemon_auth(&self, machine_key: &str) -> anyhow::Result<DaemonAuthResponse> {
-        let url = format!("{}/api/v1/daemon/auth", self.base_url.trim_end_matches('/'));
+        let url = format!("{}/api/v1/daemon/auth", self.base_url());
         let resp = self
             .http
             .post(&url)
@@ -219,18 +256,9 @@ impl ServerClient {
         machine_key: &str,
         session_id: &str,
     ) -> anyhow::Result<GatewayEnvResponse> {
-        let url = format!(
-            "{}/api/v1/daemon/sessions/{}/gateway-env?rules=true",
-            self.base_url.trim_end_matches('/'),
-            session_id,
-        );
+        let url = self.session_url(session_id, "gateway-env?rules=true");
         let resp = self.http.get(&url).bearer_auth(machine_key).send().await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
-            anyhow::bail!("gateway_env failed ({status}): {text}");
-        }
-        Ok(resp.json().await?)
+        Ok(accepted(resp, "gateway_env failed").await?.json().await?)
     }
 
     pub async fn launch_context(
@@ -238,18 +266,9 @@ impl ServerClient {
         machine_key: &str,
         session_id: &str,
     ) -> anyhow::Result<cctui_proto::api::LaunchContextResponse> {
-        let url = format!(
-            "{}/api/v1/daemon/sessions/{}/context?rules=true",
-            self.base_url.trim_end_matches('/'),
-            session_id,
-        );
+        let url = self.session_url(session_id, "context?rules=true");
         let resp = self.http.get(&url).bearer_auth(machine_key).send().await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
-            anyhow::bail!("launch_context failed ({status}): {text}");
-        }
-        Ok(resp.json().await?)
+        Ok(accepted(resp, "launch_context failed").await?.json().await?)
     }
 
     /// Ask the server to spawn a `CctuiAgent` child of `session_id`. The server
@@ -261,11 +280,7 @@ impl ServerClient {
         session_id: &str,
         req: &cctui_proto::api::SpawnChildRequest,
     ) -> anyhow::Result<cctui_proto::api::SpawnChildResponse> {
-        let url = format!(
-            "{}/api/v1/daemon/sessions/{}/spawn-child",
-            self.base_url.trim_end_matches('/'),
-            session_id,
-        );
+        let url = self.session_url(session_id, "spawn-child");
         let resp = self.http.post(&url).bearer_auth(machine_key).json(req).send().await?;
         Ok(Self::agent_answer(resp).await?.json().await?)
     }
@@ -276,13 +291,9 @@ impl ServerClient {
         machine_key: &str,
         session_id: &str,
     ) -> anyhow::Result<serde_json::Value> {
-        let url = format!(
-            "{}/api/v1/daemon/sessions/{}/peers",
-            self.base_url.trim_end_matches('/'),
-            session_id,
-        );
+        let url = self.session_url(session_id, "peers");
         let resp = self.http.get(&url).bearer_auth(machine_key).send().await?;
-        Self::peer_json(resp, "CctuiPeers").await
+        answer(resp, "CctuiPeers refused").await
     }
 
     /// `POST /api/v1/daemon/sessions/{id}/message-peer` — the `CctuiSend` relay.
@@ -292,13 +303,9 @@ impl ServerClient {
         session_id: &str,
         req: &cctui_proto::api::PeerMessageRequest,
     ) -> anyhow::Result<serde_json::Value> {
-        let url = format!(
-            "{}/api/v1/daemon/sessions/{}/message-peer",
-            self.base_url.trim_end_matches('/'),
-            session_id,
-        );
+        let url = self.session_url(session_id, "message-peer");
         let resp = self.http.post(&url).bearer_auth(machine_key).json(req).send().await?;
-        Self::peer_json(resp, "CctuiSend").await
+        answer(resp, "CctuiSend refused").await
     }
 
     /// `POST /api/v1/daemon/sessions/{id}/room` — the `CctuiRoom` relay.
@@ -308,13 +315,9 @@ impl ServerClient {
         session_id: &str,
         req: &cctui_proto::api::RoomToolRequest,
     ) -> anyhow::Result<serde_json::Value> {
-        let url = format!(
-            "{}/api/v1/daemon/sessions/{}/room",
-            self.base_url.trim_end_matches('/'),
-            session_id,
-        );
+        let url = self.session_url(session_id, "room");
         let resp = self.http.post(&url).bearer_auth(machine_key).json(req).send().await?;
-        Self::peer_json(resp, "CctuiRoom").await
+        answer(resp, "CctuiRoom refused").await
     }
 
     /// `GET /api/v1/daemon/sessions/{id}/peer-conversation` — `CctuiHistory`.
@@ -324,28 +327,9 @@ impl ServerClient {
         session_id: &str,
         query: &[(&str, String)],
     ) -> anyhow::Result<serde_json::Value> {
-        let url = format!(
-            "{}/api/v1/daemon/sessions/{}/peer-conversation",
-            self.base_url.trim_end_matches('/'),
-            session_id,
-        );
+        let url = self.session_url(session_id, "peer-conversation");
         let resp = self.http.get(&url).bearer_auth(machine_key).query(query).send().await?;
-        Self::peer_json(resp, "CctuiHistory").await
-    }
-
-    /// The server's `{"error": …}` body is the refusal reason the model must
-    /// see; anything else is passed through verbatim.
-    async fn peer_json(resp: reqwest::Response, tool: &str) -> anyhow::Result<serde_json::Value> {
-        let status = resp.status();
-        if status.is_success() {
-            return Ok(resp.json().await?);
-        }
-        let text = resp.text().await.unwrap_or_default();
-        let reason = serde_json::from_str::<serde_json::Value>(&text)
-            .ok()
-            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned))
-            .unwrap_or(text);
-        anyhow::bail!("{tool} refused ({status}): {reason}");
+        answer(resp, "CctuiHistory refused").await
     }
 
     pub async fn message_child(
@@ -354,11 +338,7 @@ impl ServerClient {
         session_id: &str,
         req: &cctui_proto::api::MessageChildRequest,
     ) -> anyhow::Result<()> {
-        let url = format!(
-            "{}/api/v1/daemon/sessions/{}/message-child",
-            self.base_url.trim_end_matches('/'),
-            session_id,
-        );
+        let url = self.session_url(session_id, "message-child");
         let resp = self.http.post(&url).bearer_auth(machine_key).json(req).send().await?;
         Self::agent_answer(resp).await.map(drop)
     }
@@ -372,10 +352,7 @@ impl ServerClient {
         }
         let text = resp.text().await.unwrap_or_default();
         let lost = crate::callrepeat::is_lost(status, &text);
-        let reason = serde_json::from_str::<serde_json::Value>(&text)
-            .ok()
-            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned))
-            .unwrap_or(text);
+        let reason = reason(text);
         if lost {
             return Err(crate::callrepeat::AnswerLost(format!("{status}: {reason}")).into());
         }
@@ -388,13 +365,9 @@ impl ServerClient {
         session_id: &str,
         req: &cctui_proto::api::ArchiveChildRequest,
     ) -> anyhow::Result<cctui_proto::api::ArchiveChildResponse> {
-        let url = format!(
-            "{}/api/v1/daemon/sessions/{}/archive-child",
-            self.base_url.trim_end_matches('/'),
-            session_id,
-        );
+        let url = self.session_url(session_id, "archive-child");
         let resp = self.http.post(&url).bearer_auth(machine_key).json(req).send().await?;
-        Ok(serde_json::from_value(Self::peer_json(resp, "CctuiAgentArchive").await?)?)
+        answer(resp, "CctuiAgentArchive refused").await
     }
 
     pub async fn answer_child(
@@ -403,13 +376,9 @@ impl ServerClient {
         session_id: &str,
         req: &cctui_proto::api::AnswerChildRequest,
     ) -> anyhow::Result<()> {
-        let url = format!(
-            "{}/api/v1/daemon/sessions/{}/answer-child",
-            self.base_url.trim_end_matches('/'),
-            session_id,
-        );
+        let url = self.session_url(session_id, "answer-child");
         let resp = self.http.post(&url).bearer_auth(machine_key).json(req).send().await?;
-        Self::peer_json(resp, "CctuiAgentAnswer").await.map(|_| ())
+        accepted_or_reason(resp, "CctuiAgentAnswer refused").await.map(drop)
     }
 
     pub async fn detach_child(
@@ -418,13 +387,9 @@ impl ServerClient {
         session_id: &str,
         req: &cctui_proto::api::DetachChildRequest,
     ) -> anyhow::Result<()> {
-        let url = format!(
-            "{}/api/v1/daemon/sessions/{}/detach-child",
-            self.base_url.trim_end_matches('/'),
-            session_id,
-        );
+        let url = self.session_url(session_id, "detach-child");
         let resp = self.http.post(&url).bearer_auth(machine_key).json(req).send().await?;
-        Self::peer_json(resp, "CctuiAgentDetach").await.map(|_| ())
+        accepted_or_reason(resp, "CctuiAgentDetach refused").await.map(drop)
     }
 
     /// `POST /api/v1/daemon/sessions/{child}/child-completion` — hand a child's
@@ -436,11 +401,7 @@ impl ServerClient {
         child_id: &str,
         text: &str,
     ) -> anyhow::Result<Option<String>> {
-        let url = format!(
-            "{}/api/v1/daemon/sessions/{}/child-completion",
-            self.base_url.trim_end_matches('/'),
-            child_id,
-        );
+        let url = self.session_url(child_id, "child-completion");
         let resp = self
             .http
             .post(&url)
@@ -472,11 +433,7 @@ impl ServerClient {
         session_id: &str,
         model: Option<&str>,
     ) -> anyhow::Result<serde_json::Value> {
-        let url = format!(
-            "{}/api/v1/daemon/sessions/{}/limits",
-            self.base_url.trim_end_matches('/'),
-            session_id,
-        );
+        let url = self.session_url(session_id, "limits");
         let mut req = self.http.get(&url).bearer_auth(machine_key);
         if let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) {
             req = req.query(&[("model", model)]);
@@ -484,11 +441,7 @@ impl ServerClient {
         let resp = req.send().await?;
         let status = resp.status();
         if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
-            let reason = serde_json::from_str::<serde_json::Value>(&text)
-                .ok()
-                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned))
-                .unwrap_or(text);
+            let reason = reason(resp.text().await.unwrap_or_default());
             return Err(LimitsUnavailable { status, reason }.into());
         }
         Ok(resp.json().await?)
@@ -501,11 +454,7 @@ impl ServerClient {
         session_id: &str,
         call: &crate::agenttool::SpeakCall,
     ) -> anyhow::Result<serde_json::Value> {
-        let url = format!(
-            "{}/api/v1/daemon/sessions/{}/voice-notes",
-            self.base_url.trim_end_matches('/'),
-            session_id,
-        );
+        let url = self.session_url(session_id, "voice-notes");
         let resp = self
             .http
             .post(&url)
@@ -514,16 +463,7 @@ impl ServerClient {
             .timeout(SPEAK_TIMEOUT)
             .send()
             .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
-            let reason = serde_json::from_str::<serde_json::Value>(&text)
-                .ok()
-                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned))
-                .unwrap_or(text);
-            anyhow::bail!("CctuiSpeak failed ({status}): {reason}");
-        }
-        Ok(resp.json().await?)
+        answer(resp, "CctuiSpeak failed").await
     }
 
     /// Add one item to the session's user-action list, or tick one by id.
@@ -538,23 +478,9 @@ impl ServerClient {
         path: &str,
         body: &serde_json::Value,
     ) -> anyhow::Result<cctui_proto::api::UserActionResult> {
-        let url = format!(
-            "{}/api/v1/daemon/sessions/{}/user-actions{}",
-            self.base_url.trim_end_matches('/'),
-            session_id,
-            path,
-        );
+        let url = self.session_url(session_id, &format!("user-actions{path}"));
         let resp = self.http.post(&url).bearer_auth(machine_key).json(body).send().await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
-            let reason = serde_json::from_str::<serde_json::Value>(&text)
-                .ok()
-                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned))
-                .unwrap_or(text);
-            anyhow::bail!("user action list unavailable ({status}): {reason}");
-        }
-        Ok(resp.json().await?)
+        answer(resp, "user action list unavailable").await
     }
 
     /// A refused timer is the reply's `error`, not an HTTP failure.
@@ -564,22 +490,9 @@ impl ServerClient {
         session_id: &str,
         body: &serde_json::Value,
     ) -> anyhow::Result<serde_json::Value> {
-        let url = format!(
-            "{}/api/v1/daemon/sessions/{}/timer",
-            self.base_url.trim_end_matches('/'),
-            session_id,
-        );
+        let url = self.session_url(session_id, "timer");
         let resp = self.http.post(&url).bearer_auth(machine_key).json(body).send().await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
-            let reason = serde_json::from_str::<serde_json::Value>(&text)
-                .ok()
-                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned))
-                .unwrap_or(text);
-            anyhow::bail!("timer not set ({status}): {reason}");
-        }
-        Ok(resp.json().await?)
+        answer(resp, "timer not set").await
     }
 
     /// A refused declaration is `DeclareOutcomeResult::error`, not an HTTP failure.
@@ -589,22 +502,9 @@ impl ServerClient {
         session_id: &str,
         req: &cctui_proto::api::outcome::DeclareOutcomeRequest,
     ) -> anyhow::Result<cctui_proto::api::outcome::DeclareOutcomeResult> {
-        let url = format!(
-            "{}/api/v1/daemon/sessions/{}/outcome",
-            self.base_url.trim_end_matches('/'),
-            session_id,
-        );
+        let url = self.session_url(session_id, "outcome");
         let resp = self.http.post(&url).bearer_auth(machine_key).json(req).send().await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
-            let reason = serde_json::from_str::<serde_json::Value>(&text)
-                .ok()
-                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned))
-                .unwrap_or(text);
-            anyhow::bail!("outcome not recorded ({status}): {reason}");
-        }
-        Ok(resp.json().await?)
+        answer(resp, "outcome not recorded").await
     }
 
     /// Relay one `CctuiContext` call; the server acts as the session's owner.
@@ -614,22 +514,9 @@ impl ServerClient {
         session_id: &str,
         req: &cctui_proto::api::context::ContextToolRequest,
     ) -> anyhow::Result<cctui_proto::api::context::ContextToolResponse> {
-        let url = format!(
-            "{}/api/v1/daemon/sessions/{}/context",
-            self.base_url.trim_end_matches('/'),
-            session_id,
-        );
+        let url = self.session_url(session_id, "context");
         let resp = self.http.post(&url).bearer_auth(machine_key).json(req).send().await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
-            let reason = serde_json::from_str::<serde_json::Value>(&text)
-                .ok()
-                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned))
-                .unwrap_or(text);
-            anyhow::bail!("context unavailable ({status}): {reason}");
-        }
-        Ok(resp.json().await?)
+        answer(resp, "context unavailable").await
     }
 
     /// Ask whether the session token a trusted worker was launched with still
@@ -643,11 +530,7 @@ impl ServerClient {
         session_id: &str,
         token_hash: &str,
     ) -> anyhow::Result<TokenValidResponse> {
-        let url = format!(
-            "{}/api/v1/daemon/sessions/{}/token-valid",
-            self.base_url.trim_end_matches('/'),
-            session_id,
-        );
+        let url = self.session_url(session_id, "token-valid");
         let resp = self
             .http
             .get(&url)
@@ -655,12 +538,7 @@ impl ServerClient {
             .bearer_auth(machine_key)
             .send()
             .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
-            anyhow::bail!("session_token_valid failed ({status}): {text}");
-        }
-        Ok(resp.json().await?)
+        Ok(accepted(resp, "session_token_valid failed").await?.json().await?)
     }
 
     /// Upload an agent-posted image blob the daemon detected as a
@@ -674,11 +552,7 @@ impl ServerClient {
         bytes: Vec<u8>,
         media_type: &str,
     ) -> anyhow::Result<String> {
-        let url = format!(
-            "{}/api/v1/daemon/sessions/{}/images",
-            self.base_url.trim_end_matches('/'),
-            session_id,
-        );
+        let url = self.session_url(session_id, "images");
         let len = bytes.len() as u64;
         let resp = self
             .http
@@ -689,11 +563,7 @@ impl ServerClient {
             .timeout(TRANSFER_TIMEOUT)
             .send()
             .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
-            anyhow::bail!("upload_session_image failed ({status}): {text}");
-        }
+        let resp = accepted(resp, "upload_session_image failed").await?;
         self.counters.add(Subsystem::BlobPut, len);
         let parsed: SessionImageUploadResponse = resp.json().await?;
         Ok(parsed.image_id)
@@ -709,7 +579,7 @@ impl ServerClient {
         bytes: Vec<u8>,
         media_type: Option<&str>,
     ) -> anyhow::Result<()> {
-        let url = format!("{}/api/v1/daemon/blobs/{}", self.base_url.trim_end_matches('/'), hash);
+        let url = format!("{}/api/v1/daemon/blobs/{}", self.base_url(), hash);
         let len = bytes.len() as u64;
         let mut req =
             self.http.put(&url).bearer_auth(machine_key).body(bytes).timeout(TRANSFER_TIMEOUT);
@@ -717,11 +587,7 @@ impl ServerClient {
             req = req.header(reqwest::header::CONTENT_TYPE, mt);
         }
         let resp = req.send().await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
-            anyhow::bail!("put_blob failed ({status}): {text}");
-        }
+        accepted(resp, "put_blob failed").await?;
         self.counters.add(Subsystem::BlobPut, len);
         Ok(())
     }

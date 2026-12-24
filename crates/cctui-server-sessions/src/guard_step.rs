@@ -8,7 +8,6 @@
 //! replica that missed the report still answers, and a forget reaches every
 //! replica through `POST /internal/guard/forget`.
 
-use crate::commands;
 use std::sync::{Arc, OnceLock};
 
 use axum::extract::{Path, State};
@@ -209,10 +208,10 @@ pub async fn guard_transition<S: SessionsContext>(
     {
         tracing::warn!(%err, session_id = %session_id, "lifecycle event insert failed");
     }
-    commands::track_command(state.pending_commands(), command_id, Some(session_id.clone()), None);
-    let dispatch = crate::bus::dispatch(
+    let dispatch = crate::ws::send_tracked(
         &state,
         &session_id,
+        command_id,
         cctui_proto::adapter::AdapterCommand::GuardTransition {
             local_id: session_id.clone(),
             step: step.clone(),
@@ -221,30 +220,12 @@ pub async fn guard_transition<S: SessionsContext>(
     )
     .await;
     if let Err(err) = dispatch {
-        use crate::bus::BusError;
         state.pending_commands().remove(&command_id);
         tracing::warn!(%session_id, %err, "guard transition dispatch failed");
-        let (status, message) = match err {
-            BusError::NotFound => (StatusCode::NOT_FOUND, err.to_string()),
-            BusError::Timeout => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "the daemon is not reading its connection; the transition was not delivered"
-                    .to_owned(),
-            ),
-            _ => (StatusCode::SERVICE_UNAVAILABLE, err.to_string()),
-        };
-        return Err(AppError::new(status, message));
+        return Err(crate::ws::undelivered(&err, "transition"));
     }
     tracing::info!(%session_id, %command_id, %step, "guard transition requested");
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(cctui_proto::api::SpawnResponse {
-            command_id,
-            status: "dispatched".into(),
-            account: None,
-            session_id: None,
-        }),
-    ))
+    Ok(crate::ws::dispatched(command_id))
 }
 
 #[cfg(test)]

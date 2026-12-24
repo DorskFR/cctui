@@ -37,15 +37,10 @@ pub async fn dispatch<S: SessionsContext>(
         tracing::warn!(%batch_id, %command_id, "inbox: stamping the command failed: {e}");
     }
     let env = state.resume_env_for_session(session_id).await;
-    crate::commands::track_command(
-        state.pending_commands(),
-        command_id,
-        Some(session_id.to_owned()),
-        None,
-    );
-    let dispatch = crate::bus::dispatch(
+    let dispatch = crate::ws::send_tracked(
         state,
         session_id,
+        command_id,
         cctui_proto::adapter::AdapterCommand::Reply {
             local_id: session_id.to_owned(),
             recover_auth: false,
