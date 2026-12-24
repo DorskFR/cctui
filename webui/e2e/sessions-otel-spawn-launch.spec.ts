@@ -86,7 +86,8 @@ async function launch(page: Page): Promise<Request> {
 }
 
 test('Launch starts a browser trace that the spawn request continues', async ({ page }) => {
-	test.setTimeout(60_000);
+	// The launch is looked up after five seconds, its spans leave in batches five seconds apart.
+	await page.clock.install();
 	const otlp = await stubSpawn(page, true);
 	const req = await launch(page);
 
@@ -95,7 +96,13 @@ test('Launch starts a browser trace that the spawn request continues', async ({ 
 	const [, traceId, parentId] = traceparent.split('-');
 
 	await expect
-		.poll(() => spansOf(otlp).some((s) => s.name === 'ui.spawn_session.launch'), { timeout: 30_000 })
+		.poll(
+			async () => {
+				await page.clock.fastForward(5000);
+				return spansOf(otlp).some((s) => s.name === 'ui.spawn_session.launch');
+			},
+			{ timeout: 30_000 }
+		)
 		.toBe(true);
 	const spans = spansOf(otlp);
 	const root = spans.find((s) => s.name === 'ui.spawn_session.launch')!;

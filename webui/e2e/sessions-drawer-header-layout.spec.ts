@@ -1,6 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import { waitForDrawerOpen } from './drawer.fixture';
-import { session, stubApi, transcript } from './tiles.fixture';
+import { resize, session, stubApi, transcript } from './tiles.fixture';
 
 const NAME = 'header layout stress session with a rather long descriptive title';
 const FRESH = 'fresh window session';
@@ -245,60 +245,75 @@ async function checkPanel(page: Page, w: number) {
 	await expect(panel.getByTestId('details-model').locator('.adapter')).toBeVisible();
 }
 
-for (const viewport of [
+/** The next width starts with the popover shut. */
+async function shutDetails(page: Page) {
+	await page.locator('[data-journey="head-details"]').click();
+	await expect(page.locator('[data-journey="head-details"] + [popover]')).toBeHidden();
+}
+
+const PHONES = [
 	{ width: 360, height: 800 },
 	{ width: 390, height: 844 }
-]) {
-	const w = viewport.width;
+];
 
-	test(`${w}px: the drawer header is two rows and nothing overlaps`, async ({ page }) => {
-		await open(page, viewport);
-		await checkLayout(page, w);
+test('on a phone the drawer header is two rows, nothing overlaps, and the provider popover fits', async ({ page }) => {
+	await open(page, PHONES[0]);
+	for (const viewport of PHONES) {
+		const w = viewport.width;
+		await test.step(`${viewport.width}px`, async () => {
+			await resize(page, viewport);
+			await checkLayout(page, w);
 
-		const pill = page.locator('[data-journey="head-details"]');
-		await expect(page.locator('[data-journey="header"]').getByRole('button', { name: /, 28%$/ })).toBeVisible();
-		await expect(pill.getByTestId('provider-pill-model')).toHaveCount(0);
-		await expect(page.locator('[data-journey="header"] .tsub')).toContainText('workbench');
-		await checkQuickToggles(page);
-		await checkQuickLabels(page, false);
-		await checkLayout(page, w);
-		await shoot(page, `drawer-header-${w}.png`);
-	});
+			const pill = page.locator('[data-journey="head-details"]');
+			await expect(page.locator('[data-journey="header"]').getByRole('button', { name: /, 28%$/ })).toBeVisible();
+			await expect(pill.getByTestId('provider-pill-model')).toHaveCount(0);
+			await expect(page.locator('[data-journey="header"] .tsub')).toContainText('workbench');
+			await checkQuickToggles(page);
+			await checkQuickLabels(page, false);
+			await checkLayout(page, w);
+			await shoot(page, `drawer-header-${w}.png`);
 
-	test(`${w}px: the provider popover holds the details inside the viewport`, async ({ page }) => {
-		await open(page, viewport);
-		await page.locator('[data-journey="head-details"]').click();
-		const panel = page.locator('.metapop');
-		await expect(panel).toBeVisible();
-		await expect(panel.getByTestId('context-meter')).toContainText('280k / 1M · 28%');
-		await expect(panel).toContainText('claude-opus-5-5[1m]');
-		await checkPanel(page, w);
-		await shoot(page, `drawer-header-${w}-details.png`, '[data-journey="head-details"] + [popover]');
-	});
-
-	test(`${w}px: a nearly empty window still draws a readable meter`, async ({ page }) => {
-		await open(page, viewport, FRESH);
-		const pill = page.locator('[data-journey="head-details"]');
-		await expect(page.locator('[data-journey="header"]').getByRole('button', { name: /, 3%$/ })).toBeVisible();
-		const shown = await pill.locator('.glass .ink').evaluate((el) => {
-			const cut = /inset\(([\d.]+)%/.exec(getComputedStyle(el).clipPath);
-			return 100 - Number(cut?.[1]);
+			await page.locator('[data-journey="head-details"]').click();
+			const panel = page.locator('.metapop');
+			await expect(panel).toBeVisible();
+			await expect(panel.getByTestId('context-meter')).toContainText('280k / 1M · 28%');
+			await expect(panel).toContainText('claude-opus-5-5[1m]');
+			await checkPanel(page, w);
+			await shoot(page, `drawer-header-${w}-details.png`, '[data-journey="head-details"] + [popover]');
+			await shutDetails(page);
 		});
-		expect(shown, 'coloured part of the logo').toBeCloseTo(14.75, 1);
-		await pill.click();
-		const bar = page.locator('.metapop [data-testid="context-meter"] [data-tsu="Progress"]');
-		await expect(bar).toBeVisible();
-		const fill = await bar.evaluate((el) => {
-			const track = el.getBoundingClientRect();
-			const b = (el.querySelector('.bar') as HTMLElement).getBoundingClientRect();
-			return { track: track.height, shown: Math.min(b.right, track.right) - track.left };
+	}
+});
+
+test('a nearly empty window still draws a readable meter', async ({ page }) => {
+	await open(page, PHONES[0], FRESH);
+	for (const viewport of PHONES) {
+		const w = viewport.width;
+		await test.step(`${viewport.width}px`, async () => {
+			await resize(page, viewport);
+			const pill = page.locator('[data-journey="head-details"]');
+			await expect(page.locator('[data-journey="header"]').getByRole('button', { name: /, 3%$/ })).toBeVisible();
+			const shown = await pill.locator('.glass .ink').evaluate((el) => {
+				const cut = /inset\(([\d.]+)%/.exec(getComputedStyle(el).clipPath);
+				return 100 - Number(cut?.[1]);
+			});
+			expect(shown, 'coloured part of the logo').toBeCloseTo(14.75, 1);
+			await pill.click();
+			const bar = page.locator('.metapop [data-testid="context-meter"] [data-tsu="Progress"]');
+			await expect(bar).toBeVisible();
+			const fill = await bar.evaluate((el) => {
+				const track = el.getBoundingClientRect();
+				const b = (el.querySelector('.bar') as HTMLElement).getBoundingClientRect();
+				return { track: track.height, shown: Math.min(b.right, track.right) - track.left };
+			});
+			expect(fill.track, 'track height').toBeGreaterThanOrEqual(5);
+			expect(fill.shown, 'visible fill').toBeGreaterThanOrEqual(4);
+			await checkPanel(page, w);
+			await shoot(page, `drawer-header-${w}-fresh-details.png`, '[data-journey="head-details"] + [popover]');
+			await shutDetails(page);
 		});
-		expect(fill.track, 'track height').toBeGreaterThanOrEqual(5);
-		expect(fill.shown, 'visible fill').toBeGreaterThanOrEqual(4);
-		await checkPanel(page, w);
-		await shoot(page, `drawer-header-${w}-fresh-details.png`, '[data-journey="head-details"] + [popover]');
-	});
-}
+	}
+});
 
 test('1280px: header and toolbar are one row each, the pill spelled out', async ({ page }) => {
 	await open(page, { width: 1280, height: 900 });
@@ -327,40 +342,42 @@ test('1280px: header and toolbar are one row each, the pill spelled out', async 
 	await shoot(page, 'drawer-header-1280-details.png', '[data-journey="head-details"] + [popover]');
 });
 
-for (const viewport of [
-	{ width: 360, height: 800 },
-	{ width: 390, height: 844 },
-	{ width: 1280, height: 900 }
-]) {
-	test(`${viewport.width}px: a long model option never scrolls the popover sideways`, async ({ page }) => {
-		await open(page, viewport, CODEX);
-		await page.locator('[data-journey="head-details"]').click();
-		const panel = page.locator('[data-journey="head-details"] + [popover]');
-		await expect(panel).toBeVisible();
-		await panel.getByTestId('details-model').getByRole('button').first().click();
-		const picker = panel.locator('#drawer-details-model');
-		await expect(picker).toBeVisible();
-		await picker.evaluate((el) => {
-			const select = el instanceof HTMLSelectElement ? el : el.querySelector('select');
-			if (!select) throw new Error('no select');
-			const o = new Option('GPT-6.2-Sol — needs codex ≥ 0.166.0, catalog is 0.150.0', 'gpt-6.2-sol-long');
-			select.add(o);
-			select.value = o.value;
-			select.dispatchEvent(new Event('change', { bubbles: true }));
+const WIDTHS = [...PHONES, { width: 1280, height: 900 }];
+
+test('a long model option never scrolls the popover sideways', async ({ page }) => {
+	await open(page, WIDTHS[0], CODEX);
+	for (const viewport of WIDTHS) {
+		await test.step(`${viewport.width}px`, async () => {
+			await resize(page, viewport);
+			await page.locator('[data-journey="head-details"]').click();
+			const panel = page.locator('[data-journey="head-details"] + [popover]');
+			await expect(panel).toBeVisible();
+			await panel.getByTestId('details-model').getByRole('button').first().click();
+			const picker = panel.locator('#drawer-details-model');
+			await expect(picker).toBeVisible();
+			await picker.evaluate((el) => {
+				const select = el instanceof HTMLSelectElement ? el : el.querySelector('select');
+				if (!select) throw new Error('no select');
+				const o = new Option('GPT-6.2-Sol — needs codex ≥ 0.166.0, catalog is 0.150.0', 'gpt-6.2-sol-long');
+				select.add(o);
+				select.value = o.value;
+				select.dispatchEvent(new Event('change', { bubbles: true }));
+			});
+			const spill = await panel.evaluate((el) => {
+				const bad = [el, ...el.querySelectorAll<HTMLElement>('*')].filter(
+					(n) => n.scrollWidth - n.clientWidth > 1 && ['auto', 'scroll'].includes(getComputedStyle(n).overflowX)
+				);
+				const r = el.getBoundingClientRect();
+				const out = [...el.querySelectorAll<HTMLElement>('*')].filter((n) => n.getBoundingClientRect().right > r.right + 1);
+				return { scroll: bad.map((n) => n.className.toString()), out: out.map((n) => n.className.toString()) };
+			});
+			expect(spill.scroll, 'nothing in the popover scrolls sideways').toEqual([]);
+			expect(spill.out, 'nothing sticks out of the popover').toEqual([]);
+			await page.screenshot({ path: test.info().outputPath(`popover-model-edit-${viewport.width}.png`) });
+			await shutDetails(page);
 		});
-		const spill = await panel.evaluate((el) => {
-			const bad = [el, ...el.querySelectorAll<HTMLElement>('*')].filter(
-				(n) => n.scrollWidth - n.clientWidth > 1 && ['auto', 'scroll'].includes(getComputedStyle(n).overflowX)
-			);
-			const r = el.getBoundingClientRect();
-			const out = [...el.querySelectorAll<HTMLElement>('*')].filter((n) => n.getBoundingClientRect().right > r.right + 1);
-			return { scroll: bad.map((n) => n.className.toString()), out: out.map((n) => n.className.toString()) };
-		});
-		expect(spill.scroll, 'nothing in the popover scrolls sideways').toEqual([]);
-		expect(spill.out, 'nothing sticks out of the popover').toEqual([]);
-		await page.screenshot({ path: test.info().outputPath(`popover-model-edit-${viewport.width}.png`) });
-	});
-}
+	}
+});
 
 test('a wide drawer labels every toolbar control', async ({ page }) => {
 	await open(page, { width: 1920, height: 900 }, PANELS, { plugins: ['yubisashi'], drawer: 1600 });
@@ -376,55 +393,62 @@ test('a wide drawer labels every toolbar control', async ({ page }) => {
 	await shoot(page, 'drawer-toolbar-wide.png');
 });
 
-for (const viewport of [
-	{ width: 360, height: 800 },
-	{ width: 390, height: 844 },
-	{ width: 1280, height: 900 }
-]) {
-	const w = viewport.width;
-	const wide = w >= 1280;
+test('two panels are two toggles and no Panels menu', async ({ page }) => {
+	await open(page, WIDTHS[0], PANELS, { plugins: ['yubisashi'] });
+	for (const viewport of WIDTHS) {
+		const w = viewport.width;
+		const wide = w >= 1280;
+		await test.step(`${viewport.width}px`, async () => {
+			await resize(page, viewport);
+			const buttons = panelButtons(page);
+			await expect(buttons).toHaveCount(2);
+			await expect(page.locator('.tbhost [data-journey="panels"]')).toHaveCount(0);
+			const term = page.getByRole('button', { name: 'Terminal', exact: true });
+			const plug = page.getByRole('button', { name: 'yubisashi', exact: true });
+			await expect(term).toHaveAttribute('data-journey', 'terminal');
+			await expect(plug).toHaveAttribute('data-plugin', 'yubisashi');
+			for (const b of [term, plug]) {
+				await expect(b).toBeVisible();
+				await expect(b.locator('svg[data-tsu="Icon"]')).toBeVisible();
+				if (wide) await expect(b.locator('.plbl')).toBeVisible();
+				else await expect(b.locator('.plbl')).toBeHidden();
+			}
+			await checkQuickLabels(page, wide);
+			await checkToolbarFits(page);
+			await shoot(page, `drawer-toolbar-2-panels-${w}.png`);
+			await expect(term).toHaveAttribute('aria-pressed', 'false');
+			await term.click();
+			await expect(term).toHaveAttribute('aria-pressed', 'true');
+			await term.click();
+			await expect(term).toHaveAttribute('aria-pressed', 'false');
+		});
+	}
+});
 
-	test(`${w}px: two panels are two toggles and no Panels menu`, async ({ page }) => {
-		await open(page, viewport, PANELS, { plugins: ['yubisashi'] });
-		const buttons = panelButtons(page);
-		await expect(buttons).toHaveCount(2);
-		await expect(page.locator('.tbhost [data-journey="panels"]')).toHaveCount(0);
-		const term = page.getByRole('button', { name: 'Terminal', exact: true });
-		const plug = page.getByRole('button', { name: 'yubisashi', exact: true });
-		await expect(term).toHaveAttribute('data-journey', 'terminal');
-		await expect(plug).toHaveAttribute('data-plugin', 'yubisashi');
-		for (const b of [term, plug]) {
-			await expect(b).toBeVisible();
-			await expect(b.locator('svg[data-tsu="Icon"]')).toBeVisible();
-			if (wide) await expect(b.locator('.plbl')).toBeVisible();
-			else await expect(b.locator('.plbl')).toBeHidden();
-		}
-		await checkQuickLabels(page, wide);
-		await checkToolbarFits(page);
-		await shoot(page, `drawer-toolbar-2-panels-${w}.png`);
-		await expect(term).toHaveAttribute('aria-pressed', 'false');
-		await term.click();
-		await expect(term).toHaveAttribute('aria-pressed', 'true');
-		await term.click();
-		await expect(term).toHaveAttribute('aria-pressed', 'false');
-	});
-
-	test(`${w}px: three panels are two toggles plus a Panels menu with the third`, async ({ page }) => {
-		await open(page, viewport, PANELS, { plugins: ['yubisashi', 'ghreview'] });
-		const buttons = panelButtons(page);
-		await expect(buttons).toHaveCount(2);
-		await expect(buttons.nth(0)).toHaveAttribute('data-journey', 'terminal');
-		await expect(buttons.nth(1)).toHaveAttribute('data-plugin', 'yubisashi');
-		await expect(page.locator('.tbhost [data-plugin="ghreview"]')).toHaveCount(0);
-		await checkQuickLabels(page, wide);
-		await checkToolbarFits(page);
-		await shoot(page, `drawer-toolbar-3-panels-${w}.png`);
-		const menu = page.locator('.tbhost [data-journey="panels"]');
-		await expect(menu).toBeVisible();
-		await menu.click();
-		const third = page.getByRole('menuitemcheckbox', { name: 'ghreview' });
-		await expect(third).toBeVisible();
-		await expect(third).toHaveAttribute('data-plugin', 'ghreview');
-		await expect(page.getByRole('menuitemcheckbox')).toHaveCount(1);
-	});
-}
+test('three panels are two toggles plus a Panels menu with the third', async ({ page }) => {
+	await open(page, WIDTHS[0], PANELS, { plugins: ['yubisashi', 'ghreview'] });
+	for (const viewport of WIDTHS) {
+		const w = viewport.width;
+		const wide = w >= 1280;
+		await test.step(`${viewport.width}px`, async () => {
+			await resize(page, viewport);
+			const buttons = panelButtons(page);
+			await expect(buttons).toHaveCount(2);
+			await expect(buttons.nth(0)).toHaveAttribute('data-journey', 'terminal');
+			await expect(buttons.nth(1)).toHaveAttribute('data-plugin', 'yubisashi');
+			await expect(page.locator('.tbhost [data-plugin="ghreview"]').filter({ visible: true })).toHaveCount(0);
+			await checkQuickLabels(page, wide);
+			await checkToolbarFits(page);
+			await shoot(page, `drawer-toolbar-3-panels-${w}.png`);
+			const menu = page.locator('.tbhost [data-journey="panels"]');
+			await expect(menu).toBeVisible();
+			await menu.click();
+			const third = page.getByRole('menuitemcheckbox', { name: 'ghreview' });
+			await expect(third).toBeVisible();
+			await expect(third).toHaveAttribute('data-plugin', 'ghreview');
+			await expect(page.getByRole('menuitemcheckbox')).toHaveCount(1);
+			await menu.click();
+			await expect(third).toBeHidden();
+		});
+	}
+});

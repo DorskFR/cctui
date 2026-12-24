@@ -7,8 +7,24 @@ const RECONNECT_SCREEN_AFTER_MS = 3 * 60_000;
 
 const reconnectToast = (page: Page) => page.locator('.toast[data-status]').filter({ hasText: 'Reconnecting…' });
 
+/** Probes and redials are seconds apart: the page's clock goes on by one second
+ *  a time until `done`. */
+const passUntil = (page: Page, done: () => Promise<boolean>) =>
+	expect
+		.poll(
+			async () => {
+				await page.clock.fastForward(1000);
+				return done();
+			},
+			{ timeout: 30_000, intervals: [50] }
+		)
+		.toBe(true);
+const shown = (l: Locator) => async () => (await l.count()) > 0;
+const gone = (l: Locator) => async () => (await l.count()) === 0;
+
 async function openWithSwitchableServer(page: Page) {
 	const server = { down: false };
+	await page.clock.install();
 	await stubApi(page, SESSIONS);
 	await page.route('**/api/v1/**', (route) =>
 		server.down ? route.fulfill({ status: 503, body: 'Service Unavailable' }) : route.fallback()
@@ -35,17 +51,17 @@ async function openWithSwitchableServer(page: Page) {
 test('losing the server keeps the page under a reconnecting toast, and coming back drops it', async ({
 	page
 }) => {
-	test.setTimeout(90_000);
 	const errors = watch(page);
 	const { server, answered, row, toast, screen } = await openWithSwitchableServer(page);
 
 	// The refused socket reports a failure; the /version probe it triggers keeps the page up.
-	await expect.poll(() => answered.version, { timeout: 20_000 }).toBeGreaterThan(0);
+	await passUntil(page, async () => answered.version > 0);
 	await expect(toast).toHaveCount(0);
 	await expect(screen).toHaveCount(0);
 
 	server.down = true;
-	await expect(toast).toBeVisible({ timeout: 20_000 });
+	await passUntil(page, shown(toast));
+	await expect(toast).toBeVisible();
 	await expect(toast).toHaveCount(1);
 	await expect(toast).not.toContainText('Retrying…');
 	await expect(toast.getByRole('button', { name: 'Retry' })).toBeVisible();
@@ -53,7 +69,7 @@ test('losing the server keeps the page under a reconnecting toast, and coming ba
 	await expect(row).toHaveAttribute('data-mounted', 'original');
 
 	server.down = false;
-	await expect(toast).toHaveCount(0, { timeout: 40_000 });
+	await passUntil(page, gone(toast));
 	await expect(row).toHaveAttribute('data-mounted', 'original');
 	expect(new URL(page.url()).pathname).toBe('/sessions');
 	expect(errors.filter((e) => !e.includes('503'))).toEqual([]);
@@ -80,13 +96,13 @@ async function onTop(page: Page, toast: Locator): Promise<boolean> {
 test('at phone width the reconnect toast is one row, clear of the header and nav, counts down in place and stays above a modal', async ({
 	page
 }) => {
-	test.setTimeout(90_000);
 	await page.setViewportSize({ width: 390, height: 844 });
 	const { server, toast } = await openWithSwitchableServer(page);
 
 	server.down = true;
-	await expect(toast).toBeVisible({ timeout: 20_000 });
-	await expect(toast).toContainText(/next retry in \d+ s/, { timeout: 20_000 });
+	await passUntil(page, shown(toast));
+	await expect(toast).toBeVisible();
+	await passUntil(page, async () => /next retry in \d+ s/.test((await toast.textContent()) ?? ''));
 
 	const t = await box(toast);
 	for (const chrome of [page.locator('header.hd'), page.locator('nav.nav')]) {
@@ -104,7 +120,7 @@ test('at phone width the reconnect toast is one row, clear of the header and nav
 		el.dataset.mounted = 'original';
 	});
 	const first = await toast.locator('.detail').textContent();
-	await expect(toast.locator('.detail')).not.toHaveText(first ?? '', { timeout: 10_000 });
+	await passUntil(page, async () => (await toast.locator('.detail').textContent()) !== first);
 	await expect(toast).toHaveAttribute('data-mounted', 'original');
 
 	await page.evaluate(() => {
@@ -123,7 +139,7 @@ test('at phone width the reconnect toast is one row, clear of the header and nav
 	await expect.poll(() => onTop(page, toast)).toBe(true);
 
 	server.down = false;
-	await expect(toast).toHaveCount(0, { timeout: 40_000 });
+	await passUntil(page, gone(toast));
 });
 
 test('a fresh load with no server shows the full-page screen', async ({ page }) => {
@@ -137,18 +153,17 @@ test('a fresh load with no server shows the full-page screen', async ({ page }) 
 });
 
 test('staying down past the threshold escalates the toast to the full-page screen', async ({ page }) => {
-	test.setTimeout(90_000);
-	await page.clock.install();
 	const { server, row, toast, screen } = await openWithSwitchableServer(page);
 
 	server.down = true;
-	await expect(toast).toBeVisible({ timeout: 20_000 });
+	await passUntil(page, shown(toast));
+	await expect(toast).toBeVisible();
 	await page.clock.fastForward(RECONNECT_SCREEN_AFTER_MS);
 	await expect(screen).toBeVisible({ timeout: 10_000 });
 	await expect(toast).toHaveCount(0);
 
 	server.down = false;
-	await expect(screen).toHaveCount(0, { timeout: 45_000 });
+	await passUntil(page, gone(screen));
 	await expect(row).toBeVisible();
 	expect(new URL(page.url()).pathname).toBe('/sessions');
 });

@@ -420,7 +420,7 @@ pub(crate) async fn start<S: SessionsContext>(
         }
     };
     if code == StatusCode::CONFLICT {
-        return Err(AppError::new(StatusCode::CONFLICT, crate::followup_op::BUSY));
+        return Err(AppError::conflict(crate::followup_op::BUSY));
     }
     if res.state == FollowupState::Failed {
         return Ok(None);
@@ -557,10 +557,10 @@ pub async fn put_override<S: SessionsContext>(
     Json(over): Json<AutoFollowupOverride>,
 ) -> Result<Json<SessionListItem>, AppError> {
     if !over.valid() {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, THRESHOLD_OUT_OF_RANGE));
+        return Err(AppError::bad_request(THRESHOLD_OUT_OF_RANGE));
     }
     if !store_override(state.pool(), &session_id, &over).await? {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "session not found"));
+        return Err(AppError::not_found("session not found"));
     }
     crate::routes::sessions::get_session(State(state), Path(session_id)).await
 }

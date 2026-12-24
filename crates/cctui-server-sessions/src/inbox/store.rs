@@ -94,36 +94,7 @@ pub async fn session_lane(pool: &PgPool, user_id: Uuid, session_id: &str) -> sql
 }
 
 pub async fn insert_event(pool: &PgPool, event: &NewEvent<'_>) -> sqlx::Result<Inserted> {
-    let inserted: Option<Uuid> = sqlx::query_scalar(
-        "INSERT INTO inbox_events \
-           (lane_id, user_id, source, source_id, body, payload, not_before, next_attempt_at, \
-            expires_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, COALESCE($7, now()), COALESCE($7, now()), $8) \
-         ON CONFLICT (lane_id, source, source_id) DO NOTHING \
-         RETURNING id",
-    )
-    .bind(event.lane_id)
-    .bind(event.user_id)
-    .bind(event.source.as_str())
-    .bind(event.source_id)
-    .bind(event.body)
-    .bind(event.payload)
-    .bind(event.not_before)
-    .bind(event.expires_at)
-    .fetch_optional(pool)
-    .await?;
-    if let Some(id) = inserted {
-        return Ok(Inserted { id, deduplicated: false });
-    }
-    let id = sqlx::query_scalar(
-        "SELECT id FROM inbox_events WHERE lane_id = $1 AND source = $2 AND source_id = $3",
-    )
-    .bind(event.lane_id)
-    .bind(event.source.as_str())
-    .bind(event.source_id)
-    .fetch_one(pool)
-    .await?;
-    Ok(Inserted { id, deduplicated: true })
+    insert(pool, event, Lineage::default()).await
 }
 
 pub const MAX_HOPS: i16 = 8;
@@ -143,6 +114,14 @@ pub async fn insert_traced(
     if !(0..=MAX_HOPS).contains(&lineage.hops) {
         return Ok(None);
     }
+    insert(pool, event, lineage).await.map(Some)
+}
+
+async fn insert(
+    pool: &PgPool,
+    event: &NewEvent<'_>,
+    lineage: Lineage<'_>,
+) -> sqlx::Result<Inserted> {
     let inserted: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO inbox_events \
            (lane_id, user_id, source, source_id, body, payload, not_before, next_attempt_at, \
@@ -164,7 +143,7 @@ pub async fn insert_traced(
     .fetch_optional(pool)
     .await?;
     if let Some(id) = inserted {
-        return Ok(Some(Inserted { id, deduplicated: false }));
+        return Ok(Inserted { id, deduplicated: false });
     }
     let id = sqlx::query_scalar(
         "SELECT id FROM inbox_events WHERE lane_id = $1 AND source = $2 AND source_id = $3",
@@ -174,7 +153,7 @@ pub async fn insert_traced(
     .bind(event.source_id)
     .fetch_one(pool)
     .await?;
-    Ok(Some(Inserted { id, deduplicated: true }))
+    Ok(Inserted { id, deduplicated: true })
 }
 
 /// `owner` is [`crate::auth::AuthContext::owner_filter`]; `lane` is a lane id or key.

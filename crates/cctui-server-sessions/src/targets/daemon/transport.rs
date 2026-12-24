@@ -26,11 +26,7 @@ pub const DAEMON_KEEPALIVE: Duration = Duration::from_secs(20);
 pub const DAEMON_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn bearer_token(headers: &axum::http::HeaderMap) -> Option<String> {
-    headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(str::to_string)
+    cctui_server_kernel::auth::bearer(headers).map(str::to_string)
 }
 
 pub enum Inbound {

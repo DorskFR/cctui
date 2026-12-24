@@ -36,7 +36,7 @@ pub async fn register<S: SessionsContext>(
     Json(req): Json<RegisterRequest>,
 ) -> Result<Json<RegisterResponse>, AppError> {
     let Some(machine_uuid) = ctx.machine_id else {
-        return Err(AppError::new(StatusCode::FORBIDDEN, "a machine key is required"));
+        return Err(AppError::forbidden("a machine key is required"));
     };
     // Use Claude's session_id directly — it's our primary key now
     let session_id = req.claude_session_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
@@ -67,7 +67,7 @@ pub async fn register<S: SessionsContext>(
     )
     .await?
     else {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "session not found"));
+        return Err(AppError::not_found("session not found"));
     };
     if inserted {
         events::record(
@@ -1891,10 +1891,10 @@ fn join_children(
 /// 400 for a raw search query too long to parse.
 fn check_query_len(q: &str) -> Result<(), AppError> {
     if q.len() > cctui_query::MAX_QUERY_LEN {
-        return Err(AppError::new(
-            StatusCode::BAD_REQUEST,
-            format!("query too long (max {} bytes)", cctui_query::MAX_QUERY_LEN),
-        ));
+        return Err(AppError::bad_request(format!(
+            "query too long (max {} bytes)",
+            cctui_query::MAX_QUERY_LEN
+        )));
     }
     Ok(())
 }
@@ -2032,7 +2032,7 @@ pub async fn search_sessions<S: SessionsContext>(
     let root = cctui_query::parse(&straighten_phrase_quotes(params.q.trim()));
     let browse = root.is_empty();
     if !browse && !state.config().features.contains(Feature::TranscriptSearch) {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, TRANSCRIPT_SEARCH_OFF));
+        return Err(AppError::bad_request(TRANSCRIPT_SEARCH_OFF));
     }
     if browse && !params.include_archived {
         return Ok(Json(SessionListResponse::default()));
@@ -2945,77 +2945,11 @@ pub async fn get_session<S: SessionsContext>(
             .ok()
             .flatten();
             let (permission_mode, tool_guard_bypass, archive_when_done) = row.unwrap_or_default();
-            let mut item = SessionListItem {
-                id: handle.session.id.clone(),
-                parent_id: handle.session.parent_id.clone(),
-                machine_id: handle.session.machine_id.clone(),
-                working_dir: handle.session.working_dir.clone(),
-                status: derive_status(handle.session.registered_at, handle.session.last_heartbeat),
-                liveness: derive_liveness(handle.session.last_heartbeat),
-                attention: None,
-                bucket: Bucket::Working,
-                token_usage: handle.token_usage.clone(),
-                origin: cctui_proto::api::SessionOrigin::from_metadata(&handle.session.metadata),
-                metadata: handle.session.metadata.clone(),
-                adapter_id: handle.session.adapter_id.clone(),
-                machine_name: None,
-                machine_hue: None,
-                machine_kind: None,
-                last_message_text: None,
-                last_message_at: None,
-                registered_at: Some(handle.session.registered_at),
-                name: None,
-                model: None,
-                effort: None,
-                permission_mode,
-                auto_approve: auto_approve_shown(&state, &handle.session.id).await,
-                match_snippet: None,
-                match_seq: None,
-                last_activity_at: None,
-                cache_cold: false,
-                estimated_burst_tokens: None,
-                hibernated: false,
-                pinned: false,
-                labels: Vec::new(),
-                room_id: None,
-                room_name: None,
-                last_heartbeat: Some(handle.session.last_heartbeat),
-                account_name: None,
-                unread_count: 0,
-                activity_detail: None,
-                last_tool_at: None,
-                last_tool_name: None,
-                tool_use_count: 0,
-                todos: Vec::new(),
-                user_actions: None,
-                latest_outcome: None,
-                context_counts: None,
-                has_token_credentials: false,
-                account_traffic_observed: false,
-                pr_links: Vec::new(),
-                end_reason: None,
-                end_detail: None,
-                ended_at: None,
-                auto_archive_at: None,
-                archived_by: None,
-                archived_at: None,
-                archive_when_done,
-                keepalive: None,
-                last_keepalive_at: None,
-                launch_at: None,
-                launch_error: None,
-                next_session_id: None,
-                followup_count: 0,
-                tool_guard_bypass,
-                hidden: false,
-                context_tokens: None,
-                context_window: None,
-                auto_followup_at: None,
-                auto_followup_held: None,
-                auto_followup_override: None,
-                voice_override: None,
-                answers_children: false,
-            };
+            let mut item = live_list_item(handle);
+            item.permission_mode = permission_mode;
+            item.auto_approve = auto_approve_shown(&state, &item.id).await;
+            item.archive_when_done = archive_when_done;
+            item.tool_guard_bypass = tool_guard_bypass;
             item.user_actions =
                 fetch_user_actions(&state, std::slice::from_ref(&item.id)).await?.remove(&item.id);
             item.latest_outcome = crate::outcome::latest(state.pool(), &item.id).await?;
@@ -3035,81 +2969,10 @@ pub async fn get_session<S: SessionsContext>(
     let row: Option<DbSession> =
         crate::store::sessions::fetch_by_id(state.pool(), &session_id).await?;
 
-    let row = row.ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "session not found"))?;
+    let row = row.ok_or_else(|| AppError::not_found("session not found"))?;
 
-    let (status, liveness) =
-        resolve_status_liveness(&row.status, row.registered_at, row.last_heartbeat);
-    let mut item = SessionListItem {
-        id: row.id.clone(),
-        parent_id: row.parent_id,
-        machine_id: row.machine_id,
-        working_dir: row.working_dir,
-        status,
-        liveness,
-        attention: None,
-        bucket: Bucket::Working,
-        token_usage: cctui_proto::models::TokenUsage::default(),
-        origin: cctui_proto::api::SessionOrigin::from_metadata(&row.metadata),
-        metadata: row.metadata,
-        adapter_id: row.adapter_id.map(cctui_proto::adapter::AdapterId::new),
-        machine_name: row.resolved_machine_name,
-        machine_hue: row.resolved_machine_hue,
-        machine_kind: row.resolved_machine_kind,
-        last_message_text: None,
-        last_message_at: None,
-        registered_at: Some(row.registered_at),
-        name: None,
-        model: None,
-        effort: None,
-        permission_mode: None,
-        auto_approve: auto_approve_shown(&state, &row.id).await,
-        match_snippet: None,
-        match_seq: None,
-        last_activity_at: None,
-        cache_cold: false,
-        estimated_burst_tokens: None,
-        hibernated: false,
-        pinned: false,
-        labels: Vec::new(),
-        room_id: row.room_id.map(|id| id.to_string()),
-        room_name: row.room_name,
-        last_heartbeat: Some(row.last_heartbeat),
-        account_name: None,
-        unread_count: 0,
-        activity_detail: None,
-        last_tool_at: None,
-        last_tool_name: None,
-        tool_use_count: 0,
-        todos: Vec::new(),
-        user_actions: None,
-        latest_outcome: None,
-        context_counts: None,
-        has_token_credentials: false,
-        account_traffic_observed: false,
-        pr_links: Vec::new(),
-        end_reason: None,
-        end_detail: None,
-        ended_at: None,
-        auto_archive_at: None,
-        archived_by: None,
-        archived_at: None,
-        archive_when_done: false,
-        keepalive: None,
-        last_keepalive_at: None,
-        launch_at: None,
-        launch_error: None,
-        next_session_id: None,
-        followup_count: 0,
-        tool_guard_bypass: false,
-        hidden: false,
-        context_tokens: None,
-        context_window: None,
-        auto_followup_at: None,
-        auto_followup_held: None,
-        auto_followup_override: None,
-        voice_override: None,
-        answers_children: false,
-    };
+    let mut item = db_list_item(row);
+    item.auto_approve = auto_approve_shown(&state, &item.id).await;
     let end: Option<EndRow> =
         sqlx::query_as(END_ROW_SQL).bind(&item.id).fetch_optional(state.pool()).await?;
     if let Some((
@@ -3365,7 +3228,7 @@ pub async fn get_conversation<S: SessionsContext>(
         let page =
             crate::followup::thread::conversation(&state, reader, &session_id, cursor, limit)
                 .await?
-                .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "session not found"))?;
+                .ok_or_else(|| AppError::not_found("session not found"))?;
         return Ok(crate::http_cache::json_with_etag(&req_headers, &page));
     }
     let adapter: Option<String> =
@@ -3496,7 +3359,7 @@ pub async fn get_result<S: SessionsContext>(
         return queued_dispatch_result(state.pool(), &session_id)
             .await?
             .map(Json)
-            .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "session not found"));
+            .ok_or_else(|| AppError::not_found("session not found"));
     };
     let params = ConversationQuery { limit: Some(RESULT_SCAN_LIMIT), ..Default::default() };
     let rows = renderable_rows(
@@ -3890,7 +3753,7 @@ pub async fn send_message<S: SessionsContext>(
 ) -> Result<(StatusCode, Json<cctui_proto::api::SpawnResponse>), AppError> {
     if let Some(raw) = req.deliver_at.as_deref() {
         if !state.config().features.contains(Feature::Scheduling) {
-            return Err(AppError::new(StatusCode::BAD_REQUEST, SCHEDULING_OFF));
+            return Err(AppError::bad_request(SCHEDULING_OFF));
         }
         return crate::routes::scheduled_messages::schedule(
             &state,
@@ -4056,7 +3919,7 @@ pub async fn rename_session<S: SessionsContext>(
 ) -> Result<StatusCode, AppError> {
     let name = req.name.trim();
     if name.is_empty() {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "name must not be empty"));
+        return Err(AppError::bad_request("name must not be empty"));
     }
     // Persist immediately so the UI reflects the rename without waiting for
     // the daemon round-trip. The daemon write-through (below) keeps the
@@ -4272,10 +4135,7 @@ pub async fn switch_account<S: SessionsContext>(
     .fetch_optional(state.pool())
     .await?;
     let Some((bound_account_owner, adapter_id)) = meta else {
-        return Err(AppError::new(
-            StatusCode::NOT_FOUND,
-            "session has no active gateway account binding to switch",
-        ));
+        return Err(AppError::not_found("session has no active gateway account binding to switch"));
     };
     // The user the session runs for, not the bound account's owner: on a shared
     // account the two differ, and resolving the target against the owner lets a
@@ -4286,17 +4146,15 @@ pub async fn switch_account<S: SessionsContext>(
         None | Some("") => {
             let adapter = adapter_id.as_deref().unwrap_or("claude-code");
             Family::try_from_adapter(adapter).ok_or_else(|| {
-                AppError::new(
-                    StatusCode::BAD_REQUEST,
-                    format!("adapter {adapter:?} has no provider family; name one"),
-                )
+                AppError::bad_request(format!(
+                    "adapter {adapter:?} has no provider family; name one"
+                ))
             })?
         }
         Some(label) => match Family::from_label(label) {
             Some(f) => f,
             None => {
-                return Err(AppError::new(
-                    StatusCode::BAD_REQUEST,
+                return Err(AppError::bad_request(
                     "family must be `anthropic`, `openai` or `fireworks`",
                 ));
             }
@@ -4313,14 +4171,11 @@ pub async fn switch_account<S: SessionsContext>(
         }
     }
     let Some(((target_id, target_family), bind_to, takeover)) = target else {
-        return Err(AppError::new(
-            StatusCode::NOT_FOUND,
-            format!(
-                "{} account {} is not available to this session",
-                default_family.label(),
-                req.account.trim()
-            ),
-        ));
+        return Err(AppError::not_found(format!(
+            "{} account {} is not available to this session",
+            default_family.label(),
+            req.account.trim()
+        )));
     };
 
     let current: Option<(uuid::Uuid,)> = sqlx::query_as(
@@ -4334,19 +4189,15 @@ pub async fn switch_account<S: SessionsContext>(
     .fetch_optional(state.pool())
     .await?;
     let Some((current_account_id,)) = current else {
-        return Err(AppError::new(
-            StatusCode::CONFLICT,
-            format!(
-                "session has no {target_family} binding; cross-provider switching is not supported"
-            ),
-        ));
+        return Err(AppError::conflict(format!(
+            "session has no {target_family} binding; cross-provider switching is not supported"
+        )));
     };
 
     if target_id == current_account_id {
-        return Err(AppError::new(
-            StatusCode::CONFLICT,
-            format!("the {target_family} binding is already on that account"),
-        ));
+        return Err(AppError::conflict(format!(
+            "the {target_family} binding is already on that account"
+        )));
     }
 
     // Repoint only this family's row: touching the other family's would hand
@@ -4364,7 +4215,7 @@ pub async fn switch_account<S: SessionsContext>(
         commit_switch(state.pool(), &session_id, current_account_id, target_id, bind_to, event)
             .await?
     else {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "no active token row to rebind"));
+        return Err(AppError::not_found("no active token row to rebind"));
     };
     state.bus().publish_server(cctui_proto::ws::ServerEvent::Event { event: recorded });
 
@@ -4656,7 +4507,7 @@ pub async fn set_model<S: SessionsContext>(
     let model = norm(req.model);
     let effort = norm(req.effort);
     if model.is_none() && effort.is_none() {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "model or effort must be set"));
+        return Err(AppError::bad_request("model or effort must be set"));
     }
     let command_id = uuid::Uuid::new_v4();
     crate::commands::track_command(
@@ -4793,16 +4644,13 @@ pub async fn fork_session<S: SessionsContext>(
     .fetch_optional(state.pool())
     .await?;
     let Some((adapter_id, machine_uuid, working_dir, owner, mode)) = row else {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "session not found"));
+        return Err(AppError::not_found("session not found"));
     };
     let Some(adapter_id) = adapter_id else {
-        return Err(AppError::new(
-            StatusCode::CONFLICT,
-            "session has no adapter (legacy) — cannot fork",
-        ));
+        return Err(AppError::conflict("session has no adapter (legacy) — cannot fork"));
     };
     let Some(machine_uuid) = machine_uuid else {
-        return Err(AppError::new(StatusCode::CONFLICT, "session has no machine — cannot fork"));
+        return Err(AppError::conflict("session has no machine — cannot fork"));
     };
     state.authorize_launch(&ctx, machine_uuid).await?;
     crate::routes::spawn::refuse_foreign_account(&state, &ctx, &session_id).await?;
@@ -4811,8 +4659,7 @@ pub async fn fork_session<S: SessionsContext>(
     // primitive only. Codex has no partial-fork mechanism, so reject it here
     // rather than let the daemon silently full-fork.
     if req.extract.is_some() && adapter_id != "claude-code" {
-        return Err(AppError::new(
-            StatusCode::CONFLICT,
+        return Err(AppError::conflict(
             "partial fork (from/after/selected messages) is only supported for claude sessions",
         ));
     }
@@ -4907,7 +4754,7 @@ pub async fn set_auto_approve<S: SessionsContext>(
     Json(req): Json<cctui_proto::api::AutoApproveRequest>,
 ) -> Result<StatusCode, AppError> {
     if !state.config().features.contains(Feature::AutoApprove) {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "auto-approve is turned off"));
+        return Err(AppError::not_found("auto-approve is turned off"));
     }
     state.permission_store().write().await.set_auto_approve(&session_id, req.enabled);
     tracing::info!(session_id = %session_id, enabled = req.enabled, "auto-approve toggled");
@@ -4924,7 +4771,7 @@ pub async fn set_auto_archive<S: SessionsContext>(
     Json(req): Json<cctui_proto::api::AutoArchiveRequest>,
 ) -> Result<StatusCode, AppError> {
     if !crate::auto_archive::arm(state.pool(), &session_id, req.enabled).await? {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "no such session, or it is archived"));
+        return Err(AppError::not_found("no such session, or it is archived"));
     }
     tracing::info!(%session_id, enabled = req.enabled, "archive when done toggled");
     Ok(StatusCode::NO_CONTENT)
@@ -4955,10 +4802,9 @@ pub async fn archive_session<S: SessionsContext>(
             .await?;
     match outcome {
         ArchiveOutcome::Archived => Ok(StatusCode::NO_CONTENT),
-        ArchiveOutcome::SkippedPinned => Err(AppError::new(
-            StatusCode::CONFLICT,
-            "session is pinned; unpin it or pass ?force=true",
-        )),
+        ArchiveOutcome::SkippedPinned => {
+            Err(AppError::conflict("session is pinned; unpin it or pass ?force=true"))
+        }
     }
 }
 
@@ -5381,8 +5227,8 @@ pub async fn set_keepalive<S: SessionsContext>(
 ) -> Result<Json<Option<cctui_proto::api::KeepaliveState>>, AppError> {
     match crate::keepalive::apply(&state, &session_id, &req).await {
         Ok(Some(Ok(schedule))) => Ok(Json(schedule)),
-        Ok(Some(Err(msg))) => Err(AppError::new(StatusCode::BAD_REQUEST, msg)),
-        Ok(None) => Err(AppError::new(StatusCode::NOT_FOUND, "session not found")),
+        Ok(Some(Err(msg))) => Err(AppError::bad_request(msg)),
+        Ok(None) => Err(AppError::not_found("session not found")),
         Err(e) => Err(AppError::from(e)),
     }
 }
@@ -5570,11 +5416,8 @@ pub async fn update_draft<S: SessionsContext>(
     Json(req): Json<SpawnRequest>,
 ) -> Result<Json<SpawnResponse>, AppError> {
     let draft_id = uuid::Uuid::parse_str(&session_id)
-        .map_err(|_| AppError::new(StatusCode::BAD_REQUEST, "session id must be a uuid"))?;
-    let (machine_uuid, _) = state
-        .resolve_owned_machine(&ctx, &req.machine_id)
-        .await
-        .map_err(|(code, Json(e))| AppError::new(code, e.error))?;
+        .map_err(|_| AppError::bad_request("session id must be a uuid"))?;
+    let (machine_uuid, _) = state.resolve_owned_machine(&ctx, &req.machine_id).await?;
     let mut fields = DraftRowFields::from_request(&req);
     let stored_env: Option<Option<String>> = sqlx::query_scalar(
         "SELECT metadata->>'draft_sealed_env' FROM sessions WHERE id = $1 AND status = 'draft'",
@@ -5582,9 +5425,7 @@ pub async fn update_draft<S: SessionsContext>(
     .bind(&session_id)
     .fetch_optional(state.pool())
     .await?;
-    let Some(stored_env) = stored_env else {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "draft not found"));
-    };
+    let stored_env = stored_env.ok_or_else(|| AppError::not_found("draft not found"))?;
     fields.payload.env = crate::routes::spawn::edited_draft_env(
         stored_env.as_deref(),
         &req.env_keys,
@@ -5621,7 +5462,7 @@ pub async fn update_draft<S: SessionsContext>(
     .execute(state.pool())
     .await?;
     if res.rows_affected() == 0 {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "draft not found"));
+        return Err(AppError::not_found("draft not found"));
     }
     crate::spawn_labels::sync_draft(state.pool(), &session_id, &req.label_ids, ctx.owner_filter())
         .await;

@@ -8,6 +8,7 @@
 //! replica that missed the report still answers, and a forget reaches every
 //! replica through `POST /internal/guard/forget`.
 
+use crate::commands;
 use std::sync::{Arc, OnceLock};
 
 use axum::extract::{Path, State};
@@ -195,7 +196,7 @@ pub async fn guard_transition<S: SessionsContext>(
 ) -> Result<(StatusCode, Json<cctui_proto::api::SpawnResponse>), AppError> {
     let step = req.step.trim().to_owned();
     if step.is_empty() || !(step.eq_ignore_ascii_case("exit") || step.parse::<u32>().is_ok()) {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "step must be a number or `exit`"));
+        return Err(AppError::bad_request("step must be a number or `exit`"));
     }
     let command_id = uuid::Uuid::new_v4();
     if let Err(err) = events::record_now(
@@ -208,12 +209,7 @@ pub async fn guard_transition<S: SessionsContext>(
     {
         tracing::warn!(%err, session_id = %session_id, "lifecycle event insert failed");
     }
-    crate::commands::track_command(
-        state.pending_commands(),
-        command_id,
-        Some(session_id.clone()),
-        None,
-    );
+    commands::track_command(state.pending_commands(), command_id, Some(session_id.clone()), None);
     let dispatch = crate::bus::dispatch(
         &state,
         &session_id,

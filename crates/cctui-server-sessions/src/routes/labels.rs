@@ -64,7 +64,7 @@ pub async fn create_label<S: SessionsContext>(
 ) -> Result<(StatusCode, Json<Label>), AppError> {
     let name = req.name.trim();
     if name.is_empty() {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "label name is required"));
+        return Err(AppError::bad_request("label name is required"));
     }
     let owner = match ctx.owner_filter() {
         Some(uid) => uid,
@@ -120,7 +120,7 @@ pub async fn update_label<S: SessionsContext>(
     let id = parse_label_id(&label_id)?;
     let name = match req.name.as_deref().map(str::trim) {
         Some("") => {
-            return Err(AppError::new(StatusCode::BAD_REQUEST, "label name is required"));
+            return Err(AppError::bad_request("label name is required"));
         }
         other => other,
     };
@@ -137,18 +137,10 @@ pub async fn update_label<S: SessionsContext>(
     .bind(ctx.owner_filter())
     .fetch_optional(state.pool())
     .await
-    .map_err(|e| {
-        // Unique violation on labels_user_name_lower_key → name collides with another.
-        if let sqlx::Error::Database(dbe) = &e
-            && dbe.code().as_deref() == Some("23505")
-        {
-            return AppError::new(StatusCode::CONFLICT, "a label with that name already exists");
-        }
-        AppError::from(e)
-    })?;
+    .map_err(|e| AppError::or_conflict(e, "a label with that name already exists"))?;
     match row {
         Some(r) => Ok(Json(Label { id: r.0.to_string(), name: r.1, color: r.2 })),
-        None => Err(AppError::new(StatusCode::NOT_FOUND, "label not found")),
+        None => Err(AppError::not_found("label not found")),
     }
 }
 
@@ -190,7 +182,7 @@ pub async fn attach_label<S: SessionsContext>(
     .fetch_one(state.pool())
     .await?;
     if !visible {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "label not found"));
+        return Err(AppError::not_found("label not found"));
     }
     let mut tx = state.pool().begin().await?;
     crate::spawn_labels::attach_to_session(&mut tx, &session_id, &[label_id]).await?;
@@ -214,6 +206,5 @@ pub async fn detach_label<S: SessionsContext>(
 }
 
 fn parse_label_id(raw: &str) -> Result<uuid::Uuid, AppError> {
-    uuid::Uuid::parse_str(raw)
-        .map_err(|_| AppError::new(StatusCode::BAD_REQUEST, "invalid label id"))
+    uuid::Uuid::parse_str(raw).map_err(|_| AppError::bad_request("invalid label id"))
 }

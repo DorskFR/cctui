@@ -438,9 +438,7 @@ async fn sweep_with_local<S: SessionsContext>(
 type SweepError = Box<dyn std::error::Error + Send + Sync>;
 
 async fn sweep<S: SessionsContext>(state: &S, spec: &JobSpec) -> Result<&'static str, SweepError> {
-    let data: Value = sqlx::query_scalar("SELECT data FROM user_settings WHERE user_id = $1")
-        .bind(spec.user_id)
-        .fetch_optional(state.pool())
+    let data = cctui_server_kernel::store::settings::user_settings(state.pool(), spec.user_id)
         .await?
         .unwrap_or(Value::Null);
     let user: Vec<(String, String)> =

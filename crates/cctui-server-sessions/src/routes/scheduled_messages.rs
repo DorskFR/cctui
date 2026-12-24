@@ -24,7 +24,7 @@ macro_rules! legacy_state {
 }
 
 fn not_pending() -> AppError {
-    AppError::new(StatusCode::NOT_FOUND, "no pending scheduled message with that id")
+    AppError::not_found("no pending scheduled message with that id")
 }
 
 fn validate_body(body: &str) -> Result<(), &'static str> {
@@ -82,14 +82,14 @@ pub async fn schedule<S: SessionsContext>(
     content: &str,
     raw_deliver_at: &str,
 ) -> ApiResult<(StatusCode, Json<SpawnResponse>)> {
-    validate_body(content).map_err(|e| AppError::new(StatusCode::BAD_REQUEST, e))?;
+    validate_body(content).map_err(AppError::bad_request)?;
     let deliver_at = parse_deliver_at(raw_deliver_at, Utc::now())
-        .map_err(|e| AppError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
-    let (body, sealed_body) = seal(content, crate::crypto::vault_key)
-        .map_err(|e| AppError::new(StatusCode::BAD_REQUEST, e))?;
+        .map_err(|e| AppError::bad_request(e.to_string()))?;
+    let (body, sealed_body) =
+        seal(content, crate::crypto::vault_key).map_err(AppError::bad_request)?;
     let owner = crate::inbox::store::session_lane_owner(state.pool(), session_id)
         .await?
-        .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "no session with that id"))?
+        .ok_or_else(|| AppError::not_found("no session with that id"))?
         .unwrap_or(ctx.user_id);
     let lane_id = crate::inbox::store::session_lane(state.pool(), owner, session_id).await?;
     let id: uuid::Uuid = sqlx::query_scalar(
@@ -146,13 +146,12 @@ pub async fn update<S: SessionsContext>(
     Path((session_id, queue_id)): Path<(String, uuid::Uuid)>,
     Json(patch): Json<PatchScheduled>,
 ) -> ApiResult<StatusCode> {
-    let patch =
-        validate_patch(patch, Utc::now()).map_err(|e| AppError::new(StatusCode::BAD_REQUEST, e))?;
+    let patch = validate_patch(patch, Utc::now()).map_err(AppError::bad_request)?;
     let (body, sealed_body) = match patch.body.as_deref() {
         None => (None, None),
         Some(body) => {
-            let (body, sealed) = seal(body, crate::crypto::vault_key)
-                .map_err(|e| AppError::new(StatusCode::BAD_REQUEST, e))?;
+            let (body, sealed) =
+                seal(body, crate::crypto::vault_key).map_err(AppError::bad_request)?;
             (Some(body), sealed)
         }
     };

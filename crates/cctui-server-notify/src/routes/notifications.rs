@@ -38,11 +38,7 @@ pub struct ListQuery {
 }
 
 fn not_found() -> AppError {
-    AppError::new(StatusCode::NOT_FOUND, "no notification with that id")
-}
-
-fn bad_request(msg: impl Into<String>) -> AppError {
-    AppError::new(StatusCode::BAD_REQUEST, msg)
+    AppError::not_found("no notification with that id")
 }
 
 async fn owned(
@@ -105,7 +101,7 @@ pub async fn list<S: KernelContext>(
     Extension(ctx): Extension<AuthContext>,
     Query(query): Query<ListQuery>,
 ) -> ApiResult<Json<NotificationList>> {
-    let page = page(&query).map_err(bad_request)?;
+    let page = page(&query).map_err(AppError::bad_request)?;
     let mut notifications = store::list(state.pool(), ctx.user_id, page).await?;
     let has_more = notifications.len() > usize::try_from(page.limit).unwrap_or(usize::MAX);
     notifications.truncate(usize::try_from(page.limit).unwrap_or(usize::MAX));
@@ -176,7 +172,7 @@ pub async fn act<S: NotifyContext>(
     Json(req): Json<NotificationActRequest>,
 ) -> ApiResult<Json<NotificationTransition>> {
     let n = owned(&state, &ctx, id).await?;
-    let (action, note, channel) = validate_act(&n, &req).map_err(bad_request)?;
+    let (action, note, channel) = validate_act(&n, &req).map_err(AppError::bad_request)?;
     if n.kind == crate::notify::kind::NEEDS_INPUT {
         return answer_prompt(&state, &ctx, &n, action).await.map(Json);
     }
@@ -192,9 +188,9 @@ async fn answer_prompt(
     action: &str,
 ) -> ApiResult<NotificationTransition> {
     if !cctui_server_kernel::authz::can_write(ctx) {
-        return Err(AppError::new(StatusCode::FORBIDDEN, "this sign-in cannot answer prompts"));
+        return Err(AppError::forbidden("this sign-in cannot answer prompts"));
     }
-    let gone = || AppError::new(StatusCode::CONFLICT, "this prompt is no longer open");
+    let gone = || AppError::conflict("this prompt is no longer open");
     let (Some(session), Some(request)) = (n.session_id.as_deref(), n.subject_id.as_deref()) else {
         return Err(gone());
     };
@@ -236,8 +232,7 @@ pub async fn dismiss<S: NotifyContext>(
     let n = owned(&state, &ctx, id).await?;
     if store::is_open(&n) && store::awaits_decision(state.pool(), &n).await? {
         if !query.confirm {
-            return Err(AppError::new(
-                StatusCode::CONFLICT,
+            return Err(AppError::conflict(
                 "a run is waiting on this: answer it, or dismiss with confirm=true to expire it",
             ));
         }
@@ -345,7 +340,7 @@ fn unknown_link(html: bool) -> ApiResult<Response> {
     if html {
         return Ok(page_response(StatusCode::NOT_FOUND, &unknown_page()));
     }
-    Err(AppError::new(StatusCode::NOT_FOUND, "unknown action link"))
+    Err(AppError::not_found("unknown action link"))
 }
 
 /// Never mutates: link previews and mail scanners fetch it.

@@ -1,7 +1,6 @@
 //! The saved versions of a context item.
 
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
 use axum::{Extension, Json};
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
@@ -103,5 +102,5 @@ pub async fn list_revisions<S: SessionsContext>(
     list(state.pool(), owner, id)
         .await?
         .map(Json)
-        .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "context item not found"))
+        .ok_or_else(|| AppError::not_found("context item not found"))
 }

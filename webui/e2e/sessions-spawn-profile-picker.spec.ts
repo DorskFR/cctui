@@ -97,183 +97,177 @@ async function inViewport(locator: Locator) {
 const trigger = (dialog: Locator) => dialog.locator('[data-journey="profiles"] [data-journey="profile-trigger"]');
 const panel = (page: Page) => page.locator('[data-journey="profiles"] [popover]:popover-open');
 
-test('390px: closed, the picker is one card and Labels/Files/Env vars/Context and Launch need no scroll', async ({ page }) => {
+test('390px: the picker of the spawn form: closed, by arrow keys, open, and after a pick', async ({ page }) => {
 	await stub(page);
 	const dialog = await openSpawn(page);
 
-	await expect(trigger(dialog)).toHaveAttribute('aria-expanded', 'false');
-	await expect(dialog.locator('[data-journey="profile"]:visible')).toHaveCount(1);
-	await expect(trigger(dialog).locator('[data-profile-id="p0"]')).toBeVisible();
-	expect((await box(trigger(dialog))).height).toBeLessThan(80);
+	await test.step('closed, it is one card and Labels/Files/Env vars/Context and Launch need no scroll', async () => {
+		await expect(trigger(dialog)).toHaveAttribute('aria-expanded', 'false');
+		await expect(dialog.locator('[data-journey="profile"]:visible')).toHaveCount(1);
+		await expect(trigger(dialog).locator('[data-profile-id="p0"]')).toBeVisible();
+		expect((await box(trigger(dialog))).height).toBeLessThan(80);
 
-	await inViewport(dialog.getByText('Labels', { exact: true }).first());
-	await inViewport(dialog.getByText('Files', { exact: true }).first());
-	await inViewport(dialog.getByText('Env vars', { exact: true }).first());
-	const addonTops = await dialog
-		.locator('[data-journey="spawn-addons"] > *')
-		.evaluateAll((els) =>
-			els
-				.map((el) => el.getBoundingClientRect())
-				.filter((r) => r.height > 0)
-				.map((r) => r.top + r.height / 2)
+		await inViewport(dialog.getByText('Labels', { exact: true }).first());
+		await inViewport(dialog.getByText('Files', { exact: true }).first());
+		await inViewport(dialog.getByText('Env vars', { exact: true }).first());
+		const addonTops = await dialog
+			.locator('[data-journey="spawn-addons"] > *')
+			.evaluateAll((els) =>
+				els
+					.map((el) => el.getBoundingClientRect())
+					.filter((r) => r.height > 0)
+					.map((r) => r.top + r.height / 2)
+			);
+		expect(addonTops.length).toBe(4);
+		expect(Math.max(...addonTops) - Math.min(...addonTops)).toBeLessThan(4);
+		await inViewport(dialog.getByRole('button', { name: /^Launch/ }));
+		await expect(dialog.locator('.chord-hint').first()).toBeVisible();
+
+		const scrolled = await dialog.evaluate((root) =>
+			[root, ...root.querySelectorAll('*')]
+				.filter((el) => el.scrollTop > 0)
+				.map(
+					(el) =>
+						`<${el.tagName.toLowerCase()} class="${el.getAttribute('class') ?? ''}"> scrollTop=${el.scrollTop} ` +
+						`scrollHeight=${el.scrollHeight} clientHeight=${el.clientHeight}`
+				)
 		);
-	expect(addonTops.length).toBe(4);
-	expect(Math.max(...addonTops) - Math.min(...addonTops)).toBeLessThan(4);
-	await inViewport(dialog.getByRole('button', { name: /^Launch/ }));
-	await expect(dialog.locator('.chord-hint').first()).toBeVisible();
-
-	const scrolled = await dialog.evaluate((root) =>
-		[root, ...root.querySelectorAll('*')]
-			.filter((el) => el.scrollTop > 0)
-			.map(
-				(el) =>
-					`<${el.tagName.toLowerCase()} class="${el.getAttribute('class') ?? ''}"> scrollTop=${el.scrollTop} ` +
-					`scrollHeight=${el.scrollHeight} clientHeight=${el.clientHeight}`
-			)
-	);
-	expect(scrolled).toEqual([]);
-});
-
-test('390px: the open dropdown scrolls internally and keeps the New profile footer pinned', async ({ page }) => {
-	await stub(page);
-	const dialog = await openSpawn(page);
-
-	await trigger(dialog).click();
-	const pop = panel(page);
-	await expect(pop).toBeVisible();
-	await expect(trigger(dialog)).toHaveAttribute('aria-expanded', 'true');
-	await expect(pop.getByRole('option')).toHaveCount(profiles.length);
-	await expect(pop.getByRole('option').locator('button')).toHaveCount(0);
-	await expect(pop.getByRole('option').locator('[data-journey="account-badge"]')).toHaveCount(
-		profiles.length
-	);
-	await expect(pop.getByRole('option').locator('.name')).toHaveText(
-		Array.from({ length: profiles.length }, (_, i) => `Profile ${i}`)
-	);
-
-	const list = pop.getByRole('listbox');
-	const footer = pop.getByRole('button', { name: 'New profile' });
-	const overflow = await list.evaluate((el) => el.scrollHeight - el.clientHeight);
-	expect(overflow).toBeGreaterThan(0);
-
-	const panelBox = await box(pop);
-	expect(panelBox.y).toBeGreaterThanOrEqual(0);
-	expect(panelBox.y + panelBox.height).toBeLessThanOrEqual(MOBILE.height);
-
-	await inViewport(footer);
-	const before = await box(footer);
-	await list.evaluate((el) => {
-		el.scrollTop = el.scrollHeight;
+		expect(scrolled).toEqual([]);
 	});
-	await expect.poll(() => list.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
-	const after = await box(footer);
-	expect(Math.abs(after.y - before.y)).toBeLessThan(1);
-	await inViewport(footer);
-	await expect(pop.getByRole('option').last()).toBeInViewport();
-});
 
-test('390px: picking a card closes the dropdown back to that one card', async ({ page }) => {
-	await stub(page);
-	const dialog = await openSpawn(page);
+	await test.step('arrow keys switch profiles on the closed picker without opening it', async () => {
+		await trigger(dialog).focus();
+		await page.keyboard.press('ArrowDown');
+		await expect(trigger(dialog).locator('[data-profile-id="p1"]')).toBeVisible();
+		await page.keyboard.press('ArrowUp');
+		await expect(trigger(dialog).locator('[data-profile-id="p0"]')).toBeVisible();
+		await expect(trigger(dialog)).toHaveAttribute('aria-expanded', 'false');
+		await expect(panel(page)).toHaveCount(0);
+	});
 
-	await trigger(dialog).click();
-	await panel(page).getByRole('option').filter({ has: page.locator('[data-profile-id="p3"]') }).click();
-	await expect(panel(page)).toHaveCount(0);
-	await expect(trigger(dialog)).toHaveAttribute('aria-expanded', 'false');
-	await expect(trigger(dialog).locator('[data-profile-id="p3"]')).toBeVisible();
-	await expect(dialog.locator('[data-journey="profile"]:visible')).toHaveCount(1);
-});
+	await test.step('the open dropdown scrolls internally and keeps the New profile footer pinned', async () => {
+		await trigger(dialog).click();
+		const pop = panel(page);
+		await expect(pop).toBeVisible();
+		await expect(trigger(dialog)).toHaveAttribute('aria-expanded', 'true');
+		await expect(pop.getByRole('option')).toHaveCount(profiles.length);
+		await expect(pop.getByRole('option').locator('button')).toHaveCount(0);
+		await expect(pop.getByRole('option').locator('[data-journey="account-badge"]')).toHaveCount(
+			profiles.length
+		);
+		await expect(pop.getByRole('option').locator('.name')).toHaveText(
+			Array.from({ length: profiles.length }, (_, i) => `Profile ${i}`)
+		);
 
-test('arrow keys switch profiles on the closed picker without opening it', async ({ page }) => {
-	await stub(page);
-	const dialog = await openSpawn(page);
+		const list = pop.getByRole('listbox');
+		const footer = pop.getByRole('button', { name: 'New profile' });
+		const overflow = await list.evaluate((el) => el.scrollHeight - el.clientHeight);
+		expect(overflow).toBeGreaterThan(0);
 
-	await trigger(dialog).focus();
-	await page.keyboard.press('ArrowDown');
-	await expect(trigger(dialog).locator('[data-profile-id="p1"]')).toBeVisible();
-	await page.keyboard.press('ArrowUp');
-	await expect(trigger(dialog).locator('[data-profile-id="p0"]')).toBeVisible();
-	await expect(trigger(dialog)).toHaveAttribute('aria-expanded', 'false');
-	await expect(panel(page)).toHaveCount(0);
+		const panelBox = await box(pop);
+		expect(panelBox.y).toBeGreaterThanOrEqual(0);
+		expect(panelBox.y + panelBox.height).toBeLessThanOrEqual(MOBILE.height);
+
+		await inViewport(footer);
+		const before = await box(footer);
+		await list.evaluate((el) => {
+			el.scrollTop = el.scrollHeight;
+		});
+		await expect.poll(() => list.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+		const after = await box(footer);
+		expect(Math.abs(after.y - before.y)).toBeLessThan(1);
+		await inViewport(footer);
+		await expect(pop.getByRole('option').last()).toBeInViewport();
+	});
+
+	await test.step('picking a card closes the dropdown back to that one card', async () => {
+		await panel(page).getByRole('option').filter({ has: page.locator('[data-profile-id="p3"]') }).click();
+		await expect(panel(page)).toHaveCount(0);
+		await expect(trigger(dialog)).toHaveAttribute('aria-expanded', 'false');
+		await expect(trigger(dialog).locator('[data-profile-id="p3"]')).toBeVisible();
+		await expect(dialog.locator('[data-journey="profile"]:visible')).toHaveCount(1);
+	});
 });
 
 function near(a: number, b: number) {
 	expect(Math.abs(a - b)).toBeLessThanOrEqual(1);
 }
 
-test('the closed card carries the badge and the cog inside it, and the open panel is attached at its width', async ({
-	page
-}) => {
-	await stub(page, makeProfiles(3));
-	const dialog = await openSpawn(page);
-	const card = trigger(dialog);
-	const cardBox = await box(card);
-	await expect(card.locator('[data-journey="account-badge"]')).toBeVisible();
-	const cog = dialog.getByRole('button', { name: 'Adjust profile' });
-	const cogBox = await box(cog);
-	expect(cogBox.x).toBeGreaterThan(cardBox.x);
-	expect(cogBox.x + cogBox.width).toBeLessThan(cardBox.x + cardBox.width);
-	expect(cogBox.y).toBeGreaterThanOrEqual(cardBox.y);
-	expect(cogBox.y + cogBox.height).toBeLessThanOrEqual(cardBox.y + cardBox.height);
-
-	await card.click();
-	const pop = panel(page);
-	await expect(pop).toBeVisible();
-	await pop.evaluate((el) =>
-		Promise.all(el.getAnimations({ subtree: true }).map((a) => a.finished.catch(() => undefined)))
-	);
-	const popBox = await box(pop);
-	const openCard = await box(card);
-	near(popBox.width, openCard.width);
-	near(popBox.x, openCard.x);
-	const side = await pop.getAttribute('data-side');
-	if (side === 'top') near(popBox.y + popBox.height, openCard.y);
-	else near(popBox.y, openCard.y + openCard.height);
-});
-
-test('the cog opens an edit form attached under the card at its width; the list closes it', async ({ page }) => {
-	await stub(page, makeProfiles(3));
-	const dialog = await openSpawn(page);
-	await dialog.getByRole('button', { name: 'Adjust profile' }).click();
-	const form = dialog.locator('[data-journey="profile-form"][data-mode="edit"]');
-	await expect(form).toBeVisible();
-	const cardBox = await box(trigger(dialog));
-	const formBox = await box(form);
-	near(formBox.width, cardBox.width);
-	near(formBox.x, cardBox.x);
-	near(formBox.y, cardBox.y + cardBox.height);
-
-	await trigger(dialog).click();
-	await expect(panel(page)).toBeVisible();
-	await expect(form).toHaveCount(0);
-});
-
-test('New profile writes nothing until Create profile, and Cancel leaves the list unchanged', async ({ page }) => {
+test('the closed card, its cog and New profile', async ({ page }) => {
 	const writes = await stub(page, makeProfiles(3));
 	const dialog = await openSpawn(page);
 
-	await trigger(dialog).click();
-	await panel(page).getByRole('button', { name: 'New profile' }).click();
-	const form = dialog.locator('[data-journey="profile-form"][data-mode="create"]');
-	await expect(form).toBeVisible();
-	await expect(dialog.locator('[data-journey="profile-draft"]')).toContainText('New profile');
-	const create = form.getByRole('button', { name: 'Create profile' });
-	await expect(create).toBeDisabled();
-	await form.getByLabel('Profile name').fill('profile 1');
-	await expect(create).toBeDisabled();
-	await form.getByLabel('Profile name').fill('Reviewer');
-	await expect(create).toBeEnabled();
-	await form.getByRole('button', { name: 'Cancel' }).click();
-	await expect(form).toHaveCount(0);
-	await expect(trigger(dialog).locator('[data-profile-id="p0"]')).toBeVisible();
-	expect(writes).toEqual([]);
+	await test.step('the card carries the badge and the cog inside it, and the open panel is attached at its width', async () => {
+		const card = trigger(dialog);
+		const cardBox = await box(card);
+		await expect(card.locator('[data-journey="account-badge"]')).toBeVisible();
+		const cog = dialog.getByRole('button', { name: 'Adjust profile' });
+		const cogBox = await box(cog);
+		expect(cogBox.x).toBeGreaterThan(cardBox.x);
+		expect(cogBox.x + cogBox.width).toBeLessThan(cardBox.x + cardBox.width);
+		expect(cogBox.y).toBeGreaterThanOrEqual(cardBox.y);
+		expect(cogBox.y + cogBox.height).toBeLessThanOrEqual(cardBox.y + cardBox.height);
 
-	await trigger(dialog).click();
-	await panel(page).getByRole('button', { name: 'New profile' }).click();
-	await form.getByLabel('Profile name').fill('Reviewer');
-	await form.getByRole('button', { name: 'Create profile' }).click();
-	await expect.poll(() => writes).toEqual(['POST /api/v1/profiles']);
-	await expect(form).toHaveCount(0);
+		await card.click();
+		const pop = panel(page);
+		await expect(pop).toBeVisible();
+		await pop.evaluate((el) =>
+			Promise.all(el.getAnimations({ subtree: true }).map((a) => a.finished.catch(() => undefined)))
+		);
+		const popBox = await box(pop);
+		const openCard = await box(card);
+		near(popBox.width, openCard.width);
+		near(popBox.x, openCard.x);
+		const side = await pop.getAttribute('data-side');
+		if (side === 'top') near(popBox.y + popBox.height, openCard.y);
+		else near(popBox.y, openCard.y + openCard.height);
+
+		await trigger(dialog).click();
+		await expect(panel(page)).toHaveCount(0);
+	});
+
+	await test.step('the cog opens an edit form attached under the card at its width; the list closes it', async () => {
+		await dialog.getByRole('button', { name: 'Adjust profile' }).click();
+		const form = dialog.locator('[data-journey="profile-form"][data-mode="edit"]');
+		await expect(form).toBeVisible();
+		const cardBox = await box(trigger(dialog));
+		const formBox = await box(form);
+		near(formBox.width, cardBox.width);
+		near(formBox.x, cardBox.x);
+		near(formBox.y, cardBox.y + cardBox.height);
+
+		await trigger(dialog).click();
+		await expect(panel(page)).toBeVisible();
+		await expect(form).toHaveCount(0);
+
+		await trigger(dialog).click();
+		await expect(panel(page)).toHaveCount(0);
+	});
+
+	await test.step('New profile writes nothing until Create profile, and Cancel leaves the list unchanged', async () => {
+		await trigger(dialog).click();
+		await panel(page).getByRole('button', { name: 'New profile' }).click();
+		const form = dialog.locator('[data-journey="profile-form"][data-mode="create"]');
+		await expect(form).toBeVisible();
+		await expect(dialog.locator('[data-journey="profile-draft"]')).toContainText('New profile');
+		const create = form.getByRole('button', { name: 'Create profile' });
+		await expect(create).toBeDisabled();
+		await form.getByLabel('Profile name').fill('profile 1');
+		await expect(create).toBeDisabled();
+		await form.getByLabel('Profile name').fill('Reviewer');
+		await expect(create).toBeEnabled();
+		await form.getByRole('button', { name: 'Cancel' }).click();
+		await expect(form).toHaveCount(0);
+		await expect(trigger(dialog).locator('[data-profile-id="p0"]')).toBeVisible();
+		expect(writes).toEqual([]);
+
+		await trigger(dialog).click();
+		await panel(page).getByRole('button', { name: 'New profile' }).click();
+		await form.getByLabel('Profile name').fill('Reviewer');
+		await form.getByRole('button', { name: 'Create profile' }).click();
+		await expect.poll(() => writes).toEqual(['POST /api/v1/profiles']);
+		await expect(form).toHaveCount(0);
+	});
 });
 
 test.describe('coarse pointer', () => {

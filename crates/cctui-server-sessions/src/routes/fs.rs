@@ -55,7 +55,7 @@ pub async fn list_dirs<S: SessionsContext>(
     Query(params): Query<ListDirsParams>,
 ) -> Result<Json<ListDirsResponse>, AppError> {
     let machine_uuid = Uuid::parse_str(&machine_id)
-        .map_err(|_| AppError::new(StatusCode::BAD_REQUEST, "machine_id must be a uuid"))?;
+        .map_err(|_| AppError::bad_request("machine_id must be a uuid"))?;
 
     match bus::list_dirs(&state, machine_uuid, params.path).await {
         Ok(dirs) => Ok(Json(ListDirsResponse { dirs })),
@@ -65,10 +65,8 @@ pub async fn list_dirs<S: SessionsContext>(
         Err(bus::BusError::Timeout) => {
             Err(AppError::new(StatusCode::GATEWAY_TIMEOUT, "timed out waiting for the daemon"))
         }
-        Err(bus::BusError::ListDirs(msg)) if is_missing_dir(&msg) => {
-            Err(AppError::new(StatusCode::NOT_FOUND, msg))
-        }
-        Err(bus::BusError::ListDirs(msg)) => Err(AppError::new(StatusCode::BAD_REQUEST, msg)),
+        Err(bus::BusError::ListDirs(msg)) if is_missing_dir(&msg) => Err(AppError::not_found(msg)),
+        Err(bus::BusError::ListDirs(msg)) => Err(AppError::bad_request(msg)),
         Err(e) => Err(AppError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
     }
 }
@@ -102,7 +100,7 @@ pub async fn git_info<S: SessionsContext>(
     Query(params): Query<GitInfoParams>,
 ) -> Result<Json<GitInfo>, AppError> {
     let machine_uuid = Uuid::parse_str(&machine_id)
-        .map_err(|_| AppError::new(StatusCode::BAD_REQUEST, "machine_id must be a uuid"))?;
+        .map_err(|_| AppError::bad_request("machine_id must be a uuid"))?;
 
     match bus::git_info(&state, machine_uuid, params.path, params.dirty).await {
         Ok(info) => Ok(Json(info)),
@@ -112,7 +110,7 @@ pub async fn git_info<S: SessionsContext>(
         Err(bus::BusError::Timeout) => {
             Err(AppError::new(StatusCode::GATEWAY_TIMEOUT, "timed out waiting for the daemon"))
         }
-        Err(bus::BusError::GitInfo(msg)) => Err(AppError::new(StatusCode::BAD_REQUEST, msg)),
+        Err(bus::BusError::GitInfo(msg)) => Err(AppError::bad_request(msg)),
         Err(e) => Err(AppError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
     }
 }
@@ -138,14 +136,14 @@ pub async fn read_file<S: SessionsContext>(
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
     let machine_uuid = Uuid::parse_str(&machine_id)
-        .map_err(|_| AppError::new(StatusCode::BAD_REQUEST, "machine_id must be a uuid"))?;
+        .map_err(|_| AppError::bad_request("machine_id must be a uuid"))?;
     let path = params.path.trim().to_owned();
     if path.is_empty() {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "path is required"));
+        return Err(AppError::bad_request("path is required"));
     }
     let sid = params.session_id.trim().to_owned();
     if sid.is_empty() {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "session_id is required"));
+        return Err(AppError::bad_request("session_id is required"));
     }
 
     let cwd = authorize_read(state.pool(), &ctx, machine_uuid, &sid, &path).await?;
@@ -167,7 +165,7 @@ pub async fn read_linked_file<S: SessionsContext>(
 ) -> Result<Response, AppError> {
     let path = params.path.trim().to_owned();
     if path.is_empty() {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "path is required"));
+        return Err(AppError::bad_request("path is required"));
     }
     let (owner, cwd) = authorize_linked_read(state.pool(), &ctx, &session_id, &path).await?;
     serve_read(&state, owner.machine_id, &owner.session_id, &path, cwd, &headers).await
@@ -194,12 +192,8 @@ async fn authorize_linked_read(
     } else {
         find_link_owner(pool, ctx, path, sid).await?
     };
-    let Some(owner) = owner else {
-        return Err(AppError::new(
-            StatusCode::NOT_FOUND,
-            "path is not linked in any session you can read",
-        ));
-    };
+    let owner = owner
+        .ok_or_else(|| AppError::not_found("path is not linked in any session you can read"))?;
     crate::authz::authorize_machine_read(ctx, owner.machine_id, pool)
         .await
         .map_err(|status| AppError::new(status, "not allowed to read this machine"))?;
@@ -272,25 +266,22 @@ async fn authorize_read(
     .fetch_optional(pool)
     .await?;
     let Some((machine, cwd, status, registered_at, last_heartbeat)) = row else {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "unknown session_id"));
+        return Err(AppError::not_found("unknown session_id"));
     };
     if machine != Some(machine_uuid) {
-        return Err(AppError::new(
-            StatusCode::BAD_REQUEST,
-            "session_id does not belong to this machine",
-        ));
+        return Err(AppError::bad_request("session_id does not belong to this machine"));
     }
 
     let (session_status, liveness) =
         crate::routes::sessions::resolve_status_liveness(&status, registered_at, last_heartbeat);
     if session_status == SessionStatus::Archived || liveness == Liveness::Dead {
         tracing::warn!(%sid, %path, ?session_status, ?liveness, "read-file refused: session not live");
-        return Err(AppError::new(StatusCode::FORBIDDEN, "session is no longer live"));
+        return Err(AppError::forbidden("session is no longer live"));
     }
 
     if !path_is_linked(pool, sid, path).await? {
         tracing::warn!(%sid, %path, "read-file refused: path not linked in this session");
-        return Err(AppError::new(StatusCode::FORBIDDEN, "path was not linked in this session"));
+        return Err(AppError::forbidden("path was not linked in this session"));
     }
     Ok(cwd)
 }
@@ -330,15 +321,10 @@ pub async fn linked_file_owner<S: SessionsContext>(
 ) -> Result<Json<LinkedFileOwner>, AppError> {
     let path = params.path.trim();
     if path.is_empty() {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "path is required"));
+        return Err(AppError::bad_request("path is required"));
     }
     find_link_owner(state.pool(), &ctx, path, &session_id).await?.map_or_else(
-        || {
-            Err(AppError::new(
-                StatusCode::NOT_FOUND,
-                "path is not linked in any session you can read",
-            ))
-        },
+        || Err(AppError::not_found("path is not linked in any session you can read")),
         |owner| Ok(Json(owner)),
     )
 }
@@ -546,10 +532,7 @@ fn file_response(
 
     if let Some(hash) = file.blob_hash.as_deref() {
         let Some(sid) = session_id else {
-            return Err(AppError::new(
-                StatusCode::CONFLICT,
-                "session_id is required to fetch a file this large",
-            ));
+            return Err(AppError::conflict("session_id is required to fetch a file this large"));
         };
         let target =
             format!("/api/v1/sessions/{}/blobs/{}", percent_encode(sid), percent_encode(hash));
