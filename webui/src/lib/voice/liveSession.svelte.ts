@@ -55,7 +55,7 @@ export class LiveSession {
 	/** The call ended before these could say what they had to. */
 	onUnheard: ((names: string[], first: string) => void) | null = null;
 	/** How the microphone was last opened. */
-	#cancels = true;
+	#opened = '';
 	readonly talk = new VoiceTalk();
 
 	constructor(voice?: LiveVoice) {
@@ -64,7 +64,7 @@ export class LiveSession {
 			new LiveVoice({
 				connect: (url) => new WebSocket(url),
 				vad: (cb, opts) => {
-					this.#cancels = echo.on;
+					this.#opened = this.#mic;
 					return import('./vad.ts').then((mod) => mod.createVad(cb, opts, settings.voice.micId));
 				},
 				player: this.#player,
@@ -105,15 +105,19 @@ export class LiveSession {
 	/** The speed of the line being played. */
 	get speed(): number {
 		const line = this.voice.sounding;
-		return sessionVoices.speed(line?.session ?? this.sessionId ?? '', undefined, line?.voice);
+		return sessionVoices.speed(line?.session ?? this.sessionId ?? '');
 	}
 
 	paceChanged() {
 		this.#player.paceChanged();
 	}
 
-	echoChanged() {
-		if (this.active && echo.on !== this.#cancels) this.voice.micChanged();
+	get #mic(): string {
+		return `${echo.on} ${settings.voice.micId ?? ''}`;
+	}
+
+	micChanged() {
+		if (this.active && this.#mic !== this.#opened) this.voice.micChanged();
 	}
 
 	isFor(id: string): boolean {

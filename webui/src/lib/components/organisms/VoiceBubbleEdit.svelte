@@ -1,9 +1,10 @@
 <script lang="ts">
-	// In a bubble's menu: what the session is called by and speaks with. Both
-	// count at once, also while live voice runs.
+	// In a bubble's menu: what the session is called by, and the voice and
+	// speed it speaks with. All count at once, also while live voice runs.
 	import { useQueryClient } from '@tanstack/svelte-query';
 	import { Input } from '@dorsk/tsumikit';
 	import { onDestroy } from 'svelte';
+	import SpeedSelect from '#lib/components/molecules/SpeedSelect.svelte';
 	import VoiceSelect from '#lib/components/molecules/VoiceSelect.svelte';
 	import { m } from '#lib/paraglide/messages.js';
 	import { useVoiceConfig } from '#lib/queries/index.ts';
@@ -24,6 +25,7 @@
 	const others = $derived(settings.voice.sessions.filter((s) => s.id !== id).map((s) => s.name));
 	const issue = $derived(name.trim() === call.name ? null : nameIssue(name, others));
 	const own = $derived(sessionVoices.own(id));
+	const speed = $derived(sessionVoices.override(id)?.speed ?? null);
 	const account = $derived(settings.voice.voice || config.data?.tts_voice || '');
 
 	function save() {
@@ -59,7 +61,14 @@
 			none={account ? m.voice_menu_default({ value: account }) : m.voice_menu_default_unnamed()}
 			label={m.settings_voice_voice_label()}
 			size="sm"
-			onpick={(voice) => void saveVoice(qc, id, { voice: voice || null, speed: null })}
+			onpick={(voice) => void saveVoice(qc, id, { voice: voice || null, speed })}
+		/>
+		<SpeedSelect
+			value={speed}
+			none={m.voice_menu_default({ value: `${settings.voice.speed}×` })}
+			label={m.voice_menu_speed()}
+			size="sm"
+			onpick={(speed) => void saveVoice(qc, id, { voice: own ?? null, speed })}
 		/>
 	{/if}
 </div>

@@ -77,13 +77,13 @@ async function talk(page: Page, sessions: Named[], devices: ((device: unknown) =
 		})
 	);
 	await page.route('**/api/v1/voice/voices', (r) => r.fulfill({ json: { voices: ['harper', 'juno', 'ryan'] } }));
-	const puts: { id: string; voice: string | null }[] = [];
+	const puts: { id: string; voice: string | null; speed: number | null }[] = [];
 	const open = SESSIONS.map((s) => ({ ...s, voice_override: undefined as unknown }));
 	await page.route(/\/api\/v1\/sessions(\?.*)?$/, (r) => r.fulfill({ json: { sessions: open, total: open.length } }));
 	await page.route('**/api/v1/sessions/*/voice', (r) => {
 		const id = new URL(r.request().url()).pathname.split('/').at(-2) ?? '';
 		const over = r.request().postDataJSON();
-		puts.push({ id, voice: over.voice });
+		puts.push({ id, ...over });
 		const mine = open.find((s) => s.id === id);
 		if (mine) mine.voice_override = over;
 		return r.fulfill({ json: mine });
@@ -173,7 +173,9 @@ for (const sessions of [[WORK], [WORK, HOME, NOVA]]) {
 		await name.press('Enter');
 		await expect.poll(() => s.saved()[0].name).toBe('Office');
 		await speech(page).getByRole('combobox', { name: 'Voice' }).selectOption('ryan');
-		await expect.poll(() => s.puts).toEqual([{ id: WORK.id, voice: 'ryan' }]);
+		await expect.poll(() => s.puts).toEqual([{ id: WORK.id, voice: 'ryan', speed: null }]);
+		await speech(page).getByRole('combobox', { name: 'Speed' }).selectOption('2');
+		await expect.poll(() => s.puts.at(-1)).toEqual({ id: WORK.id, voice: 'ryan', speed: 2 });
 		if (several) {
 			await expect
 				.poll(() => s.asked('roster').at(-1)?.sessions)

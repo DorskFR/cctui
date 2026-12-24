@@ -6,7 +6,7 @@ import { liveSession } from '#lib/voice/liveSession.svelte.ts';
 import LiveVoiceHost from './LiveVoiceHost.svelte';
 
 const { config, signOut } = vi.hoisted(() => ({
-	config: { data: undefined as { stt: boolean; tts: boolean } | undefined, bump: () => {} },
+	config: { data: undefined as { stt: boolean; tts: boolean; tts_voice?: string } | undefined, bump: () => {} },
 	signOut: { run: () => {} }
 }));
 vi.mock('$app/navigation', () => ({ goto: vi.fn() }));
@@ -77,6 +77,24 @@ describe('LiveVoiceHost', () => {
 		liveSession.leave('b');
 		flushSync();
 		expect(bubbles()).toEqual(['a']);
+	});
+
+	it.each([
+		["the user's voice", 'juno', 0.75],
+		["the instance's voice", '', 2],
+		['a voice without a speed', 'ryan', 1.25]
+	])('turns the speed saved for %s into the speed of all, once', (_, voice, speed) => {
+		const speeds = { juno: 0.75, harper: 2 };
+		settings.setVoice({ voice, speed: 1.25, speeds });
+		flushSync();
+		expect(settings.voice.speeds, 'the default voice is not known yet').toEqual(speeds);
+		answer({ stt: true, tts: true, tts_voice: 'harper' });
+		expect(settings.voice.speed).toBe(speed);
+		expect(settings.voice).not.toHaveProperty('speeds');
+		settings.setVoice({ voice: 'harper' });
+		flushSync();
+		expect(settings.voice.speed).toBe(speed);
+		settings.setVoice({ voice: '', speed: 1 });
 	});
 
 	it('asks for a short name before a session is taken into voice', () => {
