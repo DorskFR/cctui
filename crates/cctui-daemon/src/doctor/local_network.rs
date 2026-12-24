@@ -14,10 +14,9 @@ use base64::Engine as _;
 use uuid::Uuid;
 
 pub const CLAUDE_BUNDLE_ID: &str = "com.anthropic.claude-code";
-const RULE_PLISTS: [&str; 2] = [
-    "/Library/Preferences/com.apple.networkextension.plist",
-    "/Library/Preferences/com.apple.networkextension.uuidcache.plist",
-];
+/// Its neighbour `…uuidcache.plist`, which maps UUIDs to bundle ids on macOS
+/// 27, is an undocumented binary format and not a property list.
+const RULE_PLIST: &str = "/Library/Preferences/com.apple.networkextension.plist";
 const UUID_SEARCH_DEPTH: u8 = 4;
 const MAX_FAT_ARCHS: u32 = 32;
 const MAX_LOAD_COMMANDS_BYTES: u32 = 1 << 20;
@@ -266,7 +265,10 @@ fn collect_uuids(objects: &[Value], value: &Value, depth: u8, out: &mut Vec<Uuid
 
 fn contains_uuid(value: &Value) -> bool {
     match value {
-        Value::Dict(entries) => entries.iter().any(|(_, v)| contains_uuid(v)),
+        // An archived `NSUUID` names a configuration, never a binary.
+        Value::Dict(entries) => {
+            entries.iter().any(|(k, v)| k != "NS.uuidbytes" && contains_uuid(v))
+        }
         Value::Array(items) => items.iter().any(contains_uuid),
         other => as_uuid(other).is_some(),
     }
@@ -304,7 +306,8 @@ fn rule_state(objects: &[Value], rule: &Value) -> RuleState {
         Some(Value::Integer(n)) => Some(*n != 0),
         _ => None,
     };
-    match (flag("MultiCastPreferenceSet"), flag("DenyMulticast")) {
+    let decided = flag("MulticastPreferenceSet").or_else(|| flag("MultiCastPreferenceSet"));
+    match (decided, flag("DenyMulticast")) {
         (Some(false), _) | (_, None) => RuleState::Undecided,
         (_, Some(true)) => RuleState::Deny,
         (_, Some(false)) => RuleState::Allow,
@@ -548,17 +551,8 @@ async fn binary_uuids(path: &Path) -> Vec<Uuid> {
 }
 
 async fn read_rules() -> Vec<Value> {
-    let mut trees = Vec::new();
-    for path in RULE_PLISTS {
-        if !Path::new(path).exists() {
-            continue;
-        }
-        let xml = super::run("/usr/bin/plutil", &["-convert", "xml1", "-o", "-", path]).await;
-        if let Some(tree) = xml.as_deref().and_then(parse_plist) {
-            trees.push(tree);
-        }
-    }
-    trees
+    let xml = super::run("/usr/bin/plutil", &["-convert", "xml1", "-o", "-", RULE_PLIST]).await;
+    xml.as_deref().and_then(parse_plist).into_iter().collect()
 }
 
 pub struct Check {
@@ -572,7 +566,7 @@ pub struct Check {
 pub async fn check(server_url: Option<&str>) -> Option<Check> {
     let check = inspect(server_url).await;
     if cfg!(target_os = "macos") && check.is_none() {
-        println!("local network (claude): {} unreadable", RULE_PLISTS[0]);
+        println!("local network (claude): {} unreadable", RULE_PLIST);
     }
     check
 }
@@ -754,6 +748,18 @@ mod tests {
             Verdict::Unregistered,
             "an update ships a new UUID the mapping does not know"
         );
+    }
+
+    /// Recorded on macOS 27.2.1, other apps and the names removed.
+    #[test]
+    fn a_recorded_macos_plist_says_nothing_about_registration() {
+        let trees = [tree(include_str!("../../tests/fixtures/local_network/recorded.plist"))];
+        let claude = assess(&trees, CLAUDE_BUNDLE_ID);
+        assert!(!claude.mapping_readable, "configuration UUIDs are not binaries");
+        assert_eq!(claude.rule, RuleState::Undecided);
+        assert_eq!(verdict(&claude, &[claude_uuid()]), Verdict::Pending);
+        let handler = assess(&trees, "com.anthropic.claude-code-url-handler");
+        assert_eq!(verdict(&handler, &[claude_uuid()]), Verdict::Allowed);
     }
 
     #[test]
