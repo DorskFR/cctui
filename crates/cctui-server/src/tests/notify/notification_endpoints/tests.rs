@@ -111,7 +111,7 @@ async fn the_server_endpoint_is_offered_to_the_instance_owner_only() {
 }
 
 async fn put(state: &AppState, who: Uuid, data: Value) -> Result<SettingsPayload, AppError> {
-    let read = get_settings(State(state.clone()), Extension(caller(who))).await?.0;
+    let read = get_settings(State(state.clone()), Extension(caller(who))).await.unwrap().0;
     let body = SettingsPayload { version: 1, data, revision: read.revision };
     put_settings(State(state.clone()), Extension(caller(who)), Json(body)).await.map(|j| j.0)
 }
