@@ -1,20 +1,21 @@
 <script lang="ts">
-	// What the arrow beside the voice button opens: the mode, and how this
-	// conversation and this device sound. Only picking a mode starts anything.
+	// What the arrow beside the voice button opens: the mode, how this
+	// conversation sounds, and through what. Only picking a mode starts anything.
 	import type { SessionListItem } from '@bindings/SessionListItem';
 	import type { VoiceOverride } from '@bindings/VoiceOverride';
 	import { useQueryClient } from '@tanstack/svelte-query';
 	import { Icon, Text } from '@dorsk/tsumikit';
 	import type { Snippet } from 'svelte';
-	import EchoSelect from '#lib/components/molecules/EchoSelect.svelte';
+	import DeviceSelect from '#lib/components/molecules/DeviceSelect.svelte';
 	import SpeedSelect from '#lib/components/molecules/SpeedSelect.svelte';
 	import VoiceSelect from '#lib/components/molecules/VoiceSelect.svelte';
 	import { m } from '#lib/paraglide/messages.js';
 	import { useVoiceConfig } from '#lib/queries/index.ts';
 	import { settings, VOICE_MODES, type VoiceMode } from '#lib/settings.svelte.ts';
 	import { voiceCaps } from '#lib/voice/capabilities.ts';
+	import { canPickSpeaker } from '#lib/voice/devices.ts';
 	import { saveVoice } from '#lib/voice/saveVoice.ts';
-	import { sessionVoices, speedOf } from '#lib/voice/sessionVoices.svelte.ts';
+	import { sessionVoices } from '#lib/voice/sessionVoices.svelte.ts';
 
 	let {
 		mode,
@@ -35,7 +36,8 @@
 	const over = $derived(session ? sessionVoices.override(session.id, session.voice_override) : null);
 	const own = $derived(session ? sessionVoices.own(session.id, session.voice_override) : undefined);
 	const account = $derived(settings.voice.voice || config.data?.tts_voice || '');
-	const inherited = $derived(speedOf(null, own ?? account, settings.voice));
+	const caps = $derived(voiceCaps(config.data));
+	const speaks = $derived(session && caps.tts);
 	const byDefault = (value: string) =>
 		value ? m.voice_menu_default({ value }) : m.voice_menu_default_unnamed();
 
@@ -83,38 +85,43 @@
 		{/each}
 	</div>
 
-	{#if session && voiceCaps(config.data).tts}
-		<section class="part">
-			<Text size="xs" tone="faint" weight="semibold">{m.voice_menu_session()}</Text>
-			<div class="line">
-				<Text size="sm">{m.settings_voice_voice_label()}</Text>
-				<VoiceSelect
-					config={config.data}
-					value={own}
-					none={byDefault(account)}
-					label={m.settings_voice_voice_label()}
-					onpick={(voice) => void save({ voice: voice || null, speed: null })}
-				/>
-			</div>
-			<div class="line">
-				<Text size="sm">{m.voice_menu_speed()}</Text>
-				<SpeedSelect
-					value={over?.speed ?? null}
-					none={byDefault(`${inherited}×`)}
-					label={m.voice_menu_speed()}
-					onpick={(speed) => void save({ voice: own ?? null, speed })}
-				/>
-			</div>
-		</section>
-	{/if}
-
-	<section class="part">
-		<Text size="xs" tone="faint" weight="semibold">{m.voice_menu_device()}</Text>
-		<div class="line">
-			<Text size="sm">{m.voice_echo_label()}</Text>
-			<EchoSelect />
+	{#if speaks || caps.stt}
+		<div class="part lines">
+			{#if speaks}
+				<div class="line">
+					<Text size="sm">{m.settings_voice_voice_label()}</Text>
+					<VoiceSelect
+						config={config.data}
+						value={own}
+						none={byDefault(account)}
+						label={m.settings_voice_voice_label()}
+						onpick={(voice) => void save({ voice: voice || null, speed: over?.speed ?? null })}
+					/>
+				</div>
+				<div class="line">
+					<Text size="sm">{m.voice_menu_speed()}</Text>
+					<SpeedSelect
+						value={over?.speed ?? null}
+						none={byDefault(`${settings.voice.speed}×`)}
+						label={m.voice_menu_speed()}
+						onpick={(speed) => void save({ voice: own ?? null, speed })}
+					/>
+				</div>
+			{/if}
+			{#if caps.stt}
+				<div class="line">
+					<Text size="sm">{m.settings_voice_mic_label()}</Text>
+					<DeviceSelect kind="mic" />
+				</div>
+			{/if}
+			{#if caps.tts && canPickSpeaker()}
+				<div class="line">
+					<Text size="sm">{m.settings_voice_speaker_label()}</Text>
+					<DeviceSelect kind="speaker" />
+				</div>
+			{/if}
 		</div>
-	</section>
+	{/if}
 
 	<div class="part">
 		<a class="row all" href="/settings/notifications#voice">
@@ -135,11 +142,11 @@
 	}
 	.part {
 		gap: var(--sp-2);
-		padding: var(--sp-2) var(--sp-3) 0;
+		padding: var(--sp-2) 0 0;
 		border-top: 1px solid var(--border);
 	}
-	div.part {
-		padding-inline: 0;
+	.lines {
+		padding-inline: var(--sp-3);
 	}
 	.line {
 		display: grid;

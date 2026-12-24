@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { settings } from '#lib/settings.svelte.ts';
-import { cabled, DEVICE_SETTLE_MS, Echo, ECHO_KEY } from './echo.svelte';
+import { DEVICE_SETTLE_MS, Echo, ECHO_KEY } from './echo.svelte';
 
 const android = vi.hoisted(() => ({ is: true }));
 vi.mock('./devices.ts', async (importOriginal) => ({
@@ -41,16 +41,19 @@ afterEach(() => {
 
 const PHONE = ['Speakerphone', 'Headset earpiece'];
 
-describe('Auto', () => {
+describe('on', () => {
 	it.each([
-		['loudspeaker', PHONE, null],
-		['wired', [...PHONE, 'Wired headset'], 'wired'],
-		['USB', [...PHONE, 'USB audio'], 'usb'],
-		['Bluetooth', [...PHONE, 'Bluetooth headset'], null],
-		['a cable before Bluetooth', [...PHONE, 'Bluetooth headset', 'USB audio'], 'usb'],
-		['names not known yet', ['', ''], null]
-	])('%s', (_, names, want) => {
-		expect(cabled(names)).toBe(want);
+		['loudspeaker', PHONE, true],
+		['wired', [...PHONE, 'Wired headset'], false],
+		['USB', [...PHONE, 'USB audio'], false],
+		['Bluetooth', [...PHONE, 'Bluetooth headset'], true],
+		['a cable before Bluetooth', [...PHONE, 'Bluetooth headset', 'USB audio'], false],
+		['names not known yet', ['', ''], true]
+	])('%s', async (_, names, want) => {
+		labels = names;
+		const e = new Echo();
+		await e.look();
+		expect(e.on).toBe(want);
 	});
 
 	it('goes off with a cable on Android and back on without, once it settled', async () => {
@@ -91,19 +94,29 @@ describe('Auto', () => {
 	});
 });
 
-describe('a choice', () => {
-	it('is kept on this device and leaves the account settings alone', async () => {
+describe('the switch', () => {
+	it.each([
+		[null, true],
+		['auto', true],
+		['on', true],
+		['off', false]
+	])('saved as %s', (saved, on) => {
+		if (saved) localStorage.setItem(ECHO_KEY, saved);
+		expect(new Echo()).toMatchObject({ wanted: on, on });
+	});
+
+	it('off is never, kept on this device, and leaves the account settings alone', async () => {
 		const before = JSON.stringify(settings.voice);
 		const e = new Echo();
-		e.pick('off');
+		e.want(false);
 		await e.open();
 		expect(asked).toMatchObject([{ echoCancellation: false }]);
-		expect(localStorage.getItem(ECHO_KEY)).toBe('off');
 		expect(JSON.stringify(settings.voice)).toBe(before);
-		expect(new Echo().choice, 'after a reload').toBe('off');
-		e.pick('on');
+		expect(new Echo().on, 'after a reload').toBe(false);
+		e.want(true);
 		await e.open();
 		expect(asked[1]).toMatchObject({ echoCancellation: true });
+		expect(new Echo().on).toBe(true);
 	});
 
 	it('falls back to cancelling where the microphone does not open without', async () => {
@@ -112,10 +125,10 @@ describe('a choice', () => {
 			return {} as MediaStream;
 		};
 		const e = new Echo();
-		e.pick('off');
+		e.want(false);
 		await e.open('usb', true);
-		expect(asked.map((c) => c.echoCancellation)).toEqual([false, true]);
-		expect(e.refused).toBe(true);
+		await e.open('usb', true);
+		expect(asked.map((c) => c.echoCancellation), 'tried once').toEqual([false, true, true]);
 	});
 
 	it('does not ask twice when the user said no', async () => {
@@ -123,7 +136,7 @@ describe('a choice', () => {
 			throw new DOMException('', 'NotAllowedError');
 		};
 		const e = new Echo();
-		e.pick('off');
+		e.want(false);
 		await expect(e.open()).rejects.toThrow();
 		expect(asked).toHaveLength(1);
 	});

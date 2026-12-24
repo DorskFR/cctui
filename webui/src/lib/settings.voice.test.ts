@@ -63,6 +63,12 @@ describe("voice preferences", () => {
     expect(mergeVoice({ whisper: true, mode: "voice" }).mode).toBe("voice");
   });
 
+  it("keeps the speeds voices had only where they can be played", () => {
+    const speeds = { juno: 1.5, ryan: 9, harper: "fast", " ": 1 } as unknown as Record<string, number>;
+    expect(mergeVoice({ speeds }).speeds).toEqual({ juno: 1.5 });
+    expect(mergeVoice({ speeds: {} })).not.toHaveProperty("speeds");
+  });
+
   it("keeps valid choices", () => {
     const v = mergeVoice({ voice: "af_bella", speed: 1.5, mode: "voice", spokenStyle: "verbose", autoSend: true });
     expect(v).toMatchObject({ voice: "af_bella", speed: 1.5, mode: "voice", spokenStyle: "verbose", autoSend: true });

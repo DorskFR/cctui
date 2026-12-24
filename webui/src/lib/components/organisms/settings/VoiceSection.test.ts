@@ -14,6 +14,7 @@ vi.mock('#lib/voice/devices.ts', () => ({
 
 import VoiceSection from './VoiceSection.svelte';
 import { settings } from '#lib/settings.svelte.ts';
+import { echo, ECHO_KEY } from '#lib/voice/echo.svelte.ts';
 
 let comp: ReturnType<typeof mount> | null = null;
 afterEach(() => {
@@ -75,6 +76,19 @@ describe('VoiceSection follows the speech capabilities', () => {
 		expect(settings.voice.speakerId).toBeUndefined();
 		settings.setVoice({ phoneHeadphones: false });
 		phone.is = false;
+	});
+
+	it('has one switch for echo cancelling, on until it is turned off', () => {
+		render(true, true);
+		const cancel = () => document.querySelector<HTMLElement>('[role="switch"][aria-label="Echo cancelling"], input[aria-label="Echo cancelling"]')!;
+		expect(echo.wanted).toBe(true);
+		cancel().click();
+		flushSync();
+		expect(echo.wanted).toBe(false);
+		expect(localStorage.getItem(ECHO_KEY)).toBe('off');
+		cancel().click();
+		flushSync();
+		expect(echo.on).toBe(true);
 	});
 
 	it('marks a saved voice the model lacks and names the voice used instead', async () => {

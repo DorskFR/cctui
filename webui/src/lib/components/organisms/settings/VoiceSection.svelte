@@ -1,6 +1,6 @@
 <script lang="ts">
-	import { Button, SegmentedControl, Select, Switch } from '@dorsk/tsumikit';
-	import EchoSelect from '#lib/components/molecules/EchoSelect.svelte';
+	import { SegmentedControl, Select, Switch } from '@dorsk/tsumikit';
+	import DeviceSelect from '#lib/components/molecules/DeviceSelect.svelte';
 	import SpeedSelect from '#lib/components/molecules/SpeedSelect.svelte';
 	import VoiceSelect from '#lib/components/molecules/VoiceSelect.svelte';
 	import SettingGroup from '#lib/components/molecules/SettingGroup.svelte';
@@ -12,7 +12,8 @@
 		type VoiceLanguage,
 		type VoiceSpokenStyle
 	} from '#lib/settings.svelte.ts';
-	import { type AudioDevice, canPickSpeaker, listDevices, micBindsSpeaker } from '#lib/voice/devices.ts';
+	import { canPickSpeaker, micBindsSpeaker } from '#lib/voice/devices.ts';
+	import { echo } from '#lib/voice/echo.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
 	import { useVoiceConfig } from '#lib/queries/index.ts';
 	import { voiceCaps } from '#lib/voice/capabilities.ts';
@@ -21,24 +22,6 @@
 
 	const voiceConfig = useVoiceConfig();
 	const caps = $derived(voiceCaps(voiceConfig.data));
-	let mics = $state<AudioDevice[]>([]);
-	let speakers = $state<AudioDevice[]>([]);
-	const loadDevices = async () => {
-		mics = await listDevices('audioinput');
-		speakers = canPickSpeaker() ? await listDevices('audiooutput') : [];
-	};
-	/** Device names stay hidden until the page has used the microphone once. */
-	const revealNames = async () => {
-		const stream = await navigator.mediaDevices?.getUserMedia({ audio: true }).catch(() => null);
-		for (const t of stream?.getTracks() ?? []) t.stop();
-		await loadDevices();
-	};
-	$effect(() => {
-		void loadDevices();
-		navigator.mediaDevices?.addEventListener('devicechange', loadDevices);
-		return () => navigator.mediaDevices?.removeEventListener('devicechange', loadDevices);
-	});
-	const unnamed = $derived(mics.some((d) => d.label.startsWith('🎙')));
 	const LANGUAGES: [VoiceLanguage, () => string][] = [
 		['auto', m.voice_live_language_auto],
 		['en', m.voice_live_language_en],
@@ -55,12 +38,6 @@
 	];
 	const END_OF_TURN = END_OF_TURN_MS.map((ms) => ({ value: String(ms), label: `${ms / 1000} s` }));
 	const pick = (e: Event) => (e.currentTarget as HTMLSelectElement).value;
-	/** The voice that speaks when a conversation has none of its own. */
-	const spoken = $derived(settings.voice.voice || voiceConfig.data?.tts_voice || '');
-	function pace(voice: string, speed: number | null) {
-		const { [voice]: _, ...rest } = settings.voice.speeds;
-		settings.setVoice({ speeds: speed === null ? rest : { ...rest, [voice]: speed } });
-	}
 </script>
 
 {#if caps.stt || caps.tts}
@@ -79,39 +56,12 @@
 			{/if}
 			{#if caps.stt}
 				<SettingRow label={m.settings_voice_mic_label()} help={m.settings_voice_mic_help()}>
-					<div class="device">
-						<Select
-							value={settings.voice.micId ?? ''}
-							style="width:100%"
-							aria-label={m.settings_voice_mic_label()}
-							onchange={(e: Event) => settings.setVoice({ micId: pick(e) })}
-						>
-							<option value="">{m.settings_voice_device_default()}</option>
-							{#each mics as d (d.id)}
-								<option value={d.id}>{d.label}</option>
-							{/each}
-						</Select>
-						{#if unnamed}
-							<Button variant="ghost" size="sm" onclick={revealNames}>
-								{m.settings_voice_device_names()}
-							</Button>
-						{/if}
-					</div>
+					<DeviceSelect kind="mic" reveal />
 				</SettingRow>
 			{/if}
 			{#if caps.tts && canPickSpeaker()}
 				<SettingRow label={m.settings_voice_speaker_label()} help={m.settings_voice_speaker_help()}>
-					<Select
-						value={settings.voice.speakerId ?? ''}
-						style="width:100%"
-						aria-label={m.settings_voice_speaker_label()}
-						onchange={(e: Event) => settings.setVoice({ speakerId: pick(e) })}
-					>
-						<option value="">{m.settings_voice_device_default()}</option>
-						{#each speakers as d (d.id)}
-							<option value={d.id}>{d.label}</option>
-						{/each}
-					</Select>
+					<DeviceSelect kind="speaker" />
 				</SettingRow>
 			{/if}
 			{#if caps.live && micBindsSpeaker()}
@@ -127,8 +77,8 @@
 				</SettingRow>
 			{/if}
 			{#if caps.stt}
-				<SettingRow label={m.voice_echo_label()} help={m.voice_echo_help()}>
-					<EchoSelect />
+				<SettingRow label={m.voice_echo_label()} info={m.voice_echo_help()}>
+					<Switch bind:checked={() => echo.wanted, (v) => echo.want(v)} label={m.voice_echo_label()} />
 				</SettingRow>
 			{/if}
 			{#if caps.stt}
@@ -173,16 +123,6 @@
 						onpick={(speed) => speed && settings.setVoice({ speed })}
 					/>
 				</SettingRow>
-				{#if spoken}
-					<SettingRow label={m.settings_voice_speed_for_label({ voice: spoken })} help={m.settings_voice_speed_for_help()}>
-						<SpeedSelect
-							value={settings.voice.speeds[spoken] ?? null}
-							none={m.settings_voice_speed_for_none({ speed: settings.voice.speed })}
-							label={m.settings_voice_speed_for_label({ voice: spoken })}
-							onpick={(speed) => pace(spoken, speed)}
-						/>
-					</SettingRow>
-				{/if}
 			{/if}
 			{#if caps.stt}
 				<SettingRow label={m.settings_voice_autosend_label()} help={m.settings_voice_autosend_help()}>
@@ -254,12 +194,3 @@
 		</SettingGroup>
 	</SettingSection>
 {/if}
-
-<style>
-	.device {
-		display: flex;
-		gap: var(--sp-2);
-		align-items: center;
-		width: 100%;
-	}
-</style>
