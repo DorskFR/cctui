@@ -27,13 +27,19 @@ use crate::private_allow::PrivateAllow;
 
 pub mod http1;
 
-pub struct ForwardListener {
-    listener: TcpListener,
+/// What every connection of the listener needs.
+#[derive(Clone)]
+struct Shared {
     policy: Arc<PolicyManager>,
     injection: Option<Arc<Injector>>,
     private: Arc<PrivateAllow>,
     gate: Arc<GatePolicy>,
     auth: Arc<GuardAuth>,
+}
+
+pub struct ForwardListener {
+    listener: TcpListener,
+    shared: Shared,
 }
 
 impl ForwardListener {
@@ -44,25 +50,25 @@ impl ForwardListener {
         private: Arc<PrivateAllow>,
     ) -> anyhow::Result<Self> {
         let listener = TcpListener::bind(addr).await?;
-        Ok(Self {
-            listener,
+        let shared = Shared {
             policy,
             injection,
             private,
             gate: Arc::new(GatePolicy::default()),
             auth: Arc::new(GuardAuth::default()),
-        })
+        };
+        Ok(Self { listener, shared })
     }
 
     #[must_use]
     pub fn with_auth(mut self, auth: Arc<GuardAuth>) -> Self {
-        self.auth = auth;
+        self.shared.auth = auth;
         self
     }
 
     #[must_use]
     pub fn with_gate(mut self, gate: Arc<GatePolicy>) -> Self {
-        self.gate = gate;
+        self.shared.gate = gate;
         self
     }
 
@@ -76,15 +82,9 @@ impl ForwardListener {
         shutdown: impl std::future::Future<Output = ()>,
         drain: Duration,
     ) -> anyhow::Result<()> {
-        let Self { listener, policy, injection, private, gate, auth } = self;
+        let Self { listener, shared } = self;
         crate::shutdown::serve_until(listener, shutdown, drain, move |stream| {
-            let shared = Shared {
-                policy: policy.clone(),
-                injection: injection.clone(),
-                private: private.clone(),
-                gate: gate.clone(),
-                auth: auth.clone(),
-            };
+            let shared = shared.clone();
             async move {
                 if let Err(e) = handle_connection(stream, shared).await {
                     tracing::debug!("forward connection ended: {e}");
@@ -139,14 +139,6 @@ async fn read_request(conn: &mut TcpStream) -> anyhow::Result<Option<Request>> {
 
 fn find_header_end(data: &[u8]) -> Option<usize> {
     data.windows(4).position(|w| w == b"\r\n\r\n")
-}
-
-struct Shared {
-    policy: Arc<PolicyManager>,
-    injection: Option<Arc<Injector>>,
-    private: Arc<PrivateAllow>,
-    gate: Arc<GatePolicy>,
-    auth: Arc<GuardAuth>,
 }
 
 async fn handle_connection(mut conn: TcpStream, shared: Shared) -> anyhow::Result<()> {
