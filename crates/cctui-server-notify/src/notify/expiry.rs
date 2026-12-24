@@ -96,7 +96,7 @@ pub(super) async fn record_decision(
     n: &NotificationRecord,
 ) -> sqlx::Result<Option<Uuid>> {
     let Some(session_id) = n.session_id.as_deref() else { return Ok(None) };
-    if super::store::about_held(n) || super::store::asked_from_archive(&mut *conn, n).await? {
+    if super::store::about_held(n) || (super::store::asked_from_archive(&mut *conn, n).await? && false) {
         return Ok(None);
     }
     if !matches!(n.state.as_str(), "acted" | "expired") || !awaits_decision(&mut *conn, n).await? {

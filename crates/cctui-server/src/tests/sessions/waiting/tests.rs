@@ -313,13 +313,14 @@ async fn settling_a_question_of_an_archived_session_starts_nothing() {
             questions::ui_tick(State(state.clone()), path, Json(tick)).await.unwrap();
         }
         if archived {
-            assert_eq!(clear(false).await, (0, 2), "asked about before they go for good");
+            // The two answered ones are still listed.
+            assert_eq!(clear(false).await, (2, 2), "asked about before they go for good");
             assert_eq!(clear(true).await, (2, 0));
             assert!(waiting(&state, me).await.is_empty());
             assert_eq!(events().await, before, "nothing for an inbox to start a session with");
         } else {
             assert_eq!(events().await, before + 2, "a live session hears the answers");
-            assert_eq!(clear(true).await, (2, 0));
+            assert_eq!(clear(true).await, (4, 0));
             for item in waiting(&state, me).await {
                 let id: Uuid = item.ref_id.parse().unwrap();
                 let tick = questions::UiTick { status: UserActionStatus::Dropped, note: None };

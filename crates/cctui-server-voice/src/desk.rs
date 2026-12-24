@@ -2135,7 +2135,7 @@ impl Desk {
         if let Some(question) = self.question.take() {
             if let Some(reply) = self.reply(&question, &said) {
                 self.answering = None;
-                if matches!(reply, Reply::Yes { .. } | Reply::No | Reply::Else)
+                if matches!(reply, Reply::Yes { .. } | Reply::No)
                     && let Some(to) = question.since(self.call())
                 {
                     return self.theirs(question, to, text);
