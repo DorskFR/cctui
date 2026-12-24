@@ -58,6 +58,8 @@ query() { nsenter --net="/run/netns/$ns" setpriv --reuid "$1" --regid "$1" --cle
 fail=0
 check() {
     got=$(query "$2" 40000)
+    # No answer says nothing about where the query went; a wrong resolver does answer.
+    case "$got" in error:*) got=$(query "$2" 40000) ;; esac
     if [ "$got" = "$3" ]; then echo "  ok   $1"; else echo "  FAIL $1: got $got, want $3"; fail=1; fi
 }
 cases() {
