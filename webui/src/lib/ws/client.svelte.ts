@@ -42,6 +42,7 @@ import {
 import { SessionStreams, type StreamCb } from './stream';
 import { LiveSocket, type Status } from './socket.svelte';
 import { DeliveryTracker, type DeliverySnapshot } from './delivery';
+import type { UnsentMessage } from './unsent';
 import { StreamCatchUp } from './catchup';
 import { endpoints } from '../queries/endpoints';
 import { conversationCursor, rewindConversation } from '../queries/sessions';
@@ -710,6 +711,10 @@ export class WsClient {
 		followup?: SendFollowup
 	): boolean {
 		return this.delivery.trackedSend(sid, text, ts, askPicks, turnId, dictated, followup);
+	}
+
+	restoreSend(sid: string, ts: number, message: UnsentMessage) {
+		this.delivery.restoreSend(sid, ts, message);
 	}
 
 	retryNow(sid: string, ts: number) {

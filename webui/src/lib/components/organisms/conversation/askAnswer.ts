@@ -109,7 +109,7 @@ export function pairAskAnswers(lines: Line[]): AskPairing {
 			if (i > ai && !fromResult && ln.role === 'result' && ln.tool === ASK_TOOL) {
 				fromResult = parseAskResult(ask, ln.text ?? '') ?? { kind: 'none' };
 				consumed.add(lineKey(ln, i));
-			} else if (!fromEcho && ln.role === 'user' && ln.text) {
+			} else if (!fromEcho && ln.role === 'user' && ln.text && !consumed.has(lineKey(ln, i))) {
 				const echo = parseAnswerText(ask, ln.text);
 				if (echo) {
 					fromEcho = echo;

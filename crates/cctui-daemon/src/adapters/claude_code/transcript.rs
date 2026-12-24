@@ -554,7 +554,11 @@ pub(super) fn parse_line(local_id: &str, line: &Value, out: &mut Vec<AdapterEven
         // `last-prompt` is a composer-restore pointer and `atis-latch` internal
         // latch state: no user meaning, and `last-prompt` embeds `leafUuid` so
         // every one survives payload dedup as its own bubble.
-        "last-prompt" | "atis-latch" => record_ignored(kind),
+        // `call-started` and `tools-used` repeat what the assistant lines say,
+        // and `fork-context-ref` only points at the parent's transcript.
+        "last-prompt" | "atis-latch" | "call-started" | "tools-used" | "fork-context-ref" => {
+            record_ignored(kind);
+        }
         // Claude Code's own request bookkeeping (`api-request`, `-blob`,
         // `-shape`): the conversation is already in the user/assistant lines.
         k if k.starts_with("api-request") => record_ignored(kind),
@@ -2521,14 +2525,19 @@ mod tests {
         let lines = [
             json!({"type":"last-prompt","leafUuid":"07cc9471"}),
             json!({"type":"atis-latch","value":1}),
+            json!({"type":"call-started","requestId":"req_1"}),
+            json!({"type":"tools-used","tools":["Bash"]}),
+            json!({"type":"fork-context-ref","parentSessionId":"p"}),
         ];
         let mut out = Vec::new();
         for l in &lines {
             parse_line("s", l, &mut out);
         }
         assert!(out.is_empty(), "deliberate drops must emit nothing");
-        for label in ["ignored:last-prompt", "ignored:atis-latch"] {
-            assert!(tally_for(label) >= 1, "{label} must be counted");
+        for kind in ["last-prompt", "atis-latch", "call-started", "tools-used", "fork-context-ref"]
+        {
+            assert!(tally_for(&format!("ignored:{kind}")) >= 1, "{kind} must be counted");
+            assert_eq!(tally_for(&format!("unknown:{kind}")), 0, "{kind} must not warn");
         }
     }
 

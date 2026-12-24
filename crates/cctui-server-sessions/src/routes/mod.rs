@@ -29,6 +29,7 @@ pub mod session_limits;
 pub mod session_settings;
 pub mod sessions;
 pub mod settings;
+pub mod settings_history;
 pub mod shares;
 pub mod spawn;
 pub mod spawn_child;

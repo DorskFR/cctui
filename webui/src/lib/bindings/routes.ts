@@ -139,6 +139,8 @@ export const ROUTES = [
   { id: "post_auth_device_by_user_code_decision", method: "POST", path: "/auth/device/{user_code}/decision", summary: "Approve or deny a device login, granting it your scopes.", request: "DeviceAuthDecision", response: null, feature: "device_login" },
   { id: "get_settings", method: "GET", path: "/settings", summary: "Get your user settings.", request: null, response: "SettingsPayload", feature: null },
   { id: "put_settings", method: "PUT", path: "/settings", summary: "Replace your user settings.", request: "SettingsPayload", response: "SettingsPayload", feature: null },
+  { id: "get_settings_history", method: "GET", path: "/settings/history", summary: "Your earlier settings, newest first.", request: null, response: "SettingsHistory", feature: null },
+  { id: "post_settings_history_by_id_restore", method: "POST", path: "/settings/history/{id}/restore", summary: "Put an earlier version of your settings back.", request: null, response: "SettingsPayload", feature: null },
   { id: "post_settings_rescrub", method: "POST", path: "/settings/rescrub", summary: "Start a privacy scan over your stored events; returns its job.", request: null, response: null, feature: null },
   { id: "get_settings_rescrub", method: "GET", path: "/settings/rescrub", summary: "Your most recent privacy scan job, running or finished.", request: null, response: null, feature: null },
   { id: "post_settings_rescrub_cancel", method: "POST", path: "/settings/rescrub/cancel", summary: "Cancel your running privacy scan.", request: null, response: null, feature: null },

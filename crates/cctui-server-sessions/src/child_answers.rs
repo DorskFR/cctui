@@ -241,33 +241,4 @@ pub async fn put_grant<S: SessionsContext>(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn grants(kinds: &[&str], granted: bool, mode: &str) -> Grants {
-        let on: serde_json::Map<String, Value> =
-            kinds.iter().map(|k| ((*k).to_owned(), Value::Bool(true))).collect();
-        Grants {
-            settings: Some(serde_json::json!({ SETTING_KEY: on })),
-            granted,
-            permission_mode: Some(mode.to_owned()),
-        }
-    }
-
-    #[test]
-    fn a_parent_answers_only_with_both_grants_and_never_more_than_it_may_do_itself() {
-        let bash = Prompt { tool: "Bash".into(), about: "{}".into() };
-        let trust = Prompt { tool: WORKSPACE_TRUST_TOOL.into(), about: "/repo".into() };
-        let refused = |g: &Grants, p: &Prompt, allow| refusal(g, p, allow).is_some();
-        assert!(refused(&Grants::default(), &bash, false), "off by default");
-        assert!(refused(&grants(&[], true, "yolo"), &bash, true));
-        assert!(refused(&grants(&["permission"], false, "yolo"), &bash, true));
-        assert!(refused(&grants(&["permission"], true, "yolo"), &trust, true), "another kind");
-        for mode in ["ask", "auto", "unheard-of"] {
-            assert!(refused(&grants(&["permission"], true, mode), &bash, true), "{mode}");
-        }
-        assert!(!refused(&grants(&["permission"], true, "ask"), &bash, false), "it may say no");
-        assert!(!refused(&grants(&["permission"], true, "yolo"), &bash, true));
-        assert!(!refused(&grants(&["trust"], true, "bypassPermissions"), &trust, true));
-    }
-}
+mod tests;

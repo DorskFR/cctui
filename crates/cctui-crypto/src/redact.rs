@@ -624,19 +624,20 @@ const BUILTINS: &[Builtin] = &[
         high_entropy: true,
     },
     // The run detectors go last so a known shape claims its span first; their
-    // regexes are deliberately loose, `entropy` decides.
+    // regexes are deliberately loose, `entropy` decides. A colour code ends in
+    // a letter, which must not count as part of the run.
     B {
         category: "high_entropy_hex",
         family: "generic",
-        regex: r"(?-u:\b)[0-9a-fA-F]{32,}(?-u:\b)",
-        group: 0,
+        regex: r"(?:(?-u:\b)|\x1b\[[0-9;]*m)([0-9a-fA-F]{32,})(?-u:\b)",
+        group: 1,
         high_entropy: true,
     },
     B {
         category: "high_entropy_base64",
         family: "generic",
-        regex: r"[A-Za-z0-9+/_-]{32,}={0,2}",
-        group: 0,
+        regex: r"(?:\x1b\[[0-9;]*m)?([A-Za-z0-9+/_-]{32,}={0,2})",
+        group: 1,
         high_entropy: true,
     },
 ];
@@ -1238,6 +1239,8 @@ fn value_follows(after: &str) -> bool {
 }
 
 #[cfg(test)]
+mod every_case;
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
@@ -1445,7 +1448,7 @@ mod tests {
 
     /// One fixture per built-in that MUST match. `n(c)` keeps the long
     /// fixed-length keys readable.
-    fn fixtures() -> Vec<(&'static str, String)> {
+    pub(super) fn fixtures() -> Vec<(&'static str, String)> {
         fn n(c: char, len: usize) -> String {
             std::iter::repeat_n(c, len).collect()
         }

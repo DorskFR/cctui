@@ -46,16 +46,7 @@ const CRITICAL_PATHS: &[&str] = &[
 pub fn dangerous_removal(command: &str, cwd: Option<&str>) -> Option<DangerousRm> {
     let mut changes_dir = false;
     for segment in lex(command) {
-        let mut head = 0;
-        while head < segment.len()
-            && (is_assignment(&segment[head].text)
-                || matches!(
-                    basename(&segment[head].text),
-                    "sudo" | "env" | "command" | "nohup" | "time" | "exec"
-                ))
-        {
-            head += 1;
-        }
+        let head = command_start(&segment);
         let Some(first) = segment.get(head) else { continue };
         match basename(&first.text) {
             "cd" | "pushd" => {
@@ -85,6 +76,23 @@ pub fn dangerous_removal(command: &str, cwd: Option<&str>) -> Option<DangerousRm
     None
 }
 
+/// Where the command itself begins, after assignments, wrappers with their
+/// flags, and the shell keywords a command can follow.
+fn command_start(segment: &[Token]) -> usize {
+    let mut wrapped = false;
+    let own = segment.iter().position(|token| {
+        let word = basename(&token.text);
+        if matches!(word, "sudo" | "env" | "command" | "nohup" | "time" | "exec") {
+            wrapped = true;
+            return false;
+        }
+        let keyword =
+            matches!(word, "then" | "do" | "else" | "elif" | "if" | "while" | "until" | "!");
+        !(keyword || is_assignment(&token.text) || (wrapped && token.text.starts_with('-')))
+    });
+    own.unwrap_or(segment.len())
+}
+
 fn classify(token: &Token, changes_dir: bool, cwd: Option<&str>) -> Option<RmRisk> {
     if token.expansion == Expansion::Unprotected {
         return Some(RmRisk::UnexpandedVariable);
@@ -100,7 +108,7 @@ fn classify(token: &Token, changes_dir: bool, cwd: Option<&str>) -> Option<RmRis
     if CRITICAL_PATHS.contains(&base) {
         return Some(RmRisk::CriticalPath);
     }
-    if base == "." || base == ".." {
+    if base.split('/').all(|part| part == "." || part == "..") {
         return Some(RmRisk::WorkingDirectory);
     }
     if base.starts_with('/')
@@ -340,115 +348,4 @@ fn read_expansion(chars: &[char], at: usize) -> (String, Expansion, usize) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn risk(command: &str) -> Option<RmRisk> {
-        dangerous_removal(command, Some("/home/dorsk/Documents/repo")).map(|d| d.risk)
-    }
-
-    #[test]
-    fn flags_bare_variable_target() {
-        assert_eq!(risk("rm -f $D/*.json"), Some(RmRisk::UnexpandedVariable));
-        assert_eq!(risk(r#"rm -rf "$X""#), Some(RmRisk::UnexpandedVariable));
-        assert_eq!(risk("rm -rf ${X}"), Some(RmRisk::UnexpandedVariable));
-        assert_eq!(risk("rm -rf ${X}/build"), Some(RmRisk::UnexpandedVariable));
-        assert_eq!(risk("rm -rf $HOME/.cache/thing"), Some(RmRisk::UnexpandedVariable));
-    }
-
-    #[test]
-    fn flags_the_reported_command() {
-        let cmd = "D=~/.claude/artifacts/langfuse-cache/win; mkdir -p $D; rm -f $D/*.json; echo ok";
-        let found = dangerous_removal(cmd, None).expect("dangerous");
-        assert_eq!(found.risk, RmRisk::UnexpandedVariable);
-        assert_eq!(found.target, "$D/*.json");
-    }
-
-    #[test]
-    fn flags_command_substitution_target() {
-        assert_eq!(risk("rm -rf $(cat list.txt)"), Some(RmRisk::UnexpandedVariable));
-    }
-
-    #[test]
-    fn flags_relative_glob_after_cd() {
-        assert_eq!(risk("cd /tmp/work && rm -f *.json"), Some(RmRisk::RelativeGlobAfterCd));
-        assert_eq!(risk("cd build; rm -rf ./*"), Some(RmRisk::WorkingDirectory));
-    }
-
-    #[test]
-    fn relative_glob_without_cd_is_fine() {
-        assert_eq!(risk("rm -f *.json"), None);
-    }
-
-    #[test]
-    fn flags_critical_paths() {
-        for cmd in [
-            "rm -rf /",
-            "rm -rf /*",
-            "rm -rf /usr",
-            "rm -rf /etc/",
-            "rm -rf /etc/*",
-            "rm -rf ~",
-            "rm -rf /home",
-            "rmdir /var",
-        ] {
-            assert_eq!(risk(cmd), Some(RmRisk::CriticalPath), "{cmd}");
-        }
-    }
-
-    #[test]
-    fn flags_cwd_and_ancestors() {
-        assert_eq!(risk("rm -rf /home/dorsk/Documents/repo"), Some(RmRisk::WorkingDirectory));
-        assert_eq!(risk("rm -rf /home/dorsk/Documents/repo/"), Some(RmRisk::WorkingDirectory));
-        assert_eq!(risk("rm -rf /home/dorsk/Documents"), Some(RmRisk::WorkingDirectory));
-        assert_eq!(risk("rm -rf ."), Some(RmRisk::WorkingDirectory));
-        assert_eq!(risk("rm -rf .."), Some(RmRisk::WorkingDirectory));
-    }
-
-    #[test]
-    #[allow(clippy::literal_string_with_formatting_args)]
-    fn safe_forms_are_not_refused() {
-        assert_eq!(risk("rm -f /home/dorsk/Documents/repo/tmp/out.json"), None);
-        assert_eq!(risk(r#"rm -f -- "${D:?}"/*.json"#), None);
-        assert_eq!(risk(r#"rm -rf "${BUILD_DIR:?}""#), None);
-        assert_eq!(risk(r#"find "$D" -maxdepth 1 -name '*.json' -delete"#), None);
-        assert_eq!(risk(r#"rm -f "/tmp/work/out.json""#), None);
-        assert_eq!(risk("rm -f '$D/out.json'"), None);
-        assert_eq!(risk("rm -rf /tmp/work/build"), None);
-    }
-
-    #[test]
-    fn non_removal_commands_are_ignored() {
-        assert_eq!(risk("echo rm -rf $D"), None);
-        assert_eq!(risk("git status && cargo test"), None);
-        assert_eq!(risk("cd /tmp && ls *.json"), None);
-        assert_eq!(risk("grep -rn 'rm -rf /' ."), None);
-    }
-
-    #[test]
-    fn sees_through_leading_assignments_and_sudo() {
-        assert_eq!(risk("FOO=1 rm -rf $D"), Some(RmRisk::UnexpandedVariable));
-        assert_eq!(risk("sudo rm -rf /usr"), Some(RmRisk::CriticalPath));
-    }
-
-    #[test]
-    fn flags_are_not_mistaken_for_targets() {
-        assert_eq!(risk("rm -rf -- /tmp/work/out"), None);
-        assert_eq!(risk("rm --recursive --force /tmp/work/out"), None);
-    }
-
-    #[test]
-    fn pipelines_and_newlines_split_segments() {
-        assert_eq!(risk("ls | rm -rf $D"), Some(RmRisk::UnexpandedVariable));
-        assert_eq!(risk("mkdir -p /tmp/x\nrm -rf /etc"), Some(RmRisk::CriticalPath));
-    }
-
-    #[test]
-    fn missing_cwd_only_drops_the_cwd_rule() {
-        assert_eq!(dangerous_removal("rm -rf /home/dorsk/Documents", None), None);
-        assert_eq!(
-            dangerous_removal("rm -rf $D", None).map(|d| d.risk),
-            Some(RmRisk::UnexpandedVariable)
-        );
-    }
-}
+mod tests;
