@@ -3,6 +3,19 @@ const RESOLVED_TITLE = 'Resolved';
 const SHELL_PREFIX = 'cctui-shell-';
 const SHELL_PATH = '/_app/immutable/';
 const VERSION_URL = '/_app/version.json';
+/** Every script and style of a build, written by scripts/shell-files.mjs. */
+const FILES_URL = '/_app/shell.json';
+/** Where a shell keeps its page. Written last: a shell that has it is complete. */
+const PAGE_KEY = '/__shell/page';
+const CONFIG_PATH = '/config.js';
+const CONFIG_CACHE = 'cctui-config';
+/** How long a page or a check may wait for the network. */
+const PATIENCE_MS = 3000;
+const FILE_MS = 60000;
+const PARALLEL = 4;
+const KEEP_SHELLS = 4;
+/** Navigations that are not the app's own pages. */
+const NOT_PAGES = ['/api/', '/plugins/', '/android', '/_app/'];
 const SHARE_PATH = '/share';
 const SHARE_CACHE = 'cctui-share';
 const SHARE_STASH = '/__share/';
@@ -73,46 +86,131 @@ function isShellAsset(request) {
 	return url.origin === self.location.origin && url.pathname.startsWith(SHELL_PATH);
 }
 
-async function adoptVersion(version) {
-	shellName = SHELL_PREFIX + version;
-	const names = await caches.keys();
-	const stale = names.filter((n) => n.startsWith(SHELL_PREFIX) && n !== shellName);
+const after = (ms) => new Promise((done) => setTimeout(done, ms));
+
+function limited(input, ms, init = {}) {
+	const abort = new AbortController();
+	const timer = setTimeout(() => abort.abort(), ms);
+	return fetch(input, { ...init, signal: abort.signal }).finally(() => clearTimeout(timer));
+}
+
+/** Newest first; the running version before all others. */
+async function shells() {
+	const names = (await caches.keys()).filter((n) => n.startsWith(SHELL_PREFIX)).reverse();
+	return names.sort((a, b) => Number(b === shellName) - Number(a === shellName));
+}
+
+/** File names carry their content's hash, so a copy from any version is right. */
+async function kept(key) {
+	for (const name of await shells()) {
+		const hit = await (await caches.open(name)).match(key);
+		if (hit) return hit;
+	}
+	return null;
+}
+
+async function announce(version) {
+	const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+	for (const client of windows) client.postMessage({ type: 'shell-ready', version });
+}
+
+async function fetchInto(cache, url) {
+	if (await cache.match(url)) return;
+	const res = (await kept(url)) || (await limited(url, FILE_MS, { priority: 'low' }));
+	if (res.status !== 200) throw new Error(`${url}: ${res.status}`);
+	await cache.put(url, res.clone());
+}
+
+/** Bring all files of `version` onto the device, its page last. */
+async function complete(version) {
+	const cache = await caches.open(SHELL_PREFIX + version);
+	if (await cache.match(PAGE_KEY)) return announce(version);
+	const connection = self.navigator.connection;
+	if (connection && connection.saveData) return;
+	const list = await (await limited(FILES_URL, FILE_MS, { cache: 'no-store' })).json();
+	if (list.version !== version) return;
+	const queue = [...list.files];
+	const worker = async () => {
+		for (let url = queue.shift(); url; url = queue.shift()) await fetchInto(cache, url);
+	};
+	await Promise.all(Array.from({ length: PARALLEL }, worker));
+	const page = await limited('/', FILE_MS, { cache: 'no-store' });
+	// A release in between answers with the next version's page.
+	if (page.status !== 200 || !(await page.clone().text()).includes(list.entry)) return;
+	await cache.put(PAGE_KEY, page);
+	return announce(version);
+}
+
+/** A page of an older version may still be open and need its files: only the
+ *  last window left clears them away. */
+async function dropOldShells(version) {
+	const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+	const keep = SHELL_PREFIX + version;
+	const others = (await shells()).filter((n) => n !== keep && n !== shellName);
+	const stale = windows.length <= 1 ? others : others.slice(KEEP_SHELLS);
 	await Promise.all(stale.map((n) => caches.delete(n)));
 }
 
 async function syncVersion() {
 	try {
-		const res = await fetch(VERSION_URL, { cache: 'no-store' });
+		const res = await limited(VERSION_URL, PATIENCE_MS, { cache: 'no-store' });
 		const body = res.ok ? await res.json() : null;
-		if (body && typeof body.version === 'string') await adoptVersion(body.version);
+		if (!body || typeof body.version !== 'string') return;
+		shellName = SHELL_PREFIX + body.version;
+		await complete(body.version);
 	} catch {
-		/* offline: keep serving the cache we have */
+		/* offline or full: keep serving what is there, the next check goes on */
 	}
 }
 
 function startSync() {
-	syncing = syncVersion().finally(() => {
+	syncing ??= syncVersion().finally(() => {
 		syncing = null;
 	});
 	return syncing;
 }
 
-async function currentShell() {
-	if (syncing) await syncing;
-	if (shellName) return shellName;
-	const names = (await caches.keys()).filter((n) => n.startsWith(SHELL_PREFIX));
-	return names.length === 1 ? names[0] : null;
-}
-
 async function fromShell(request) {
-	const name = await currentShell();
-	if (!name) return fetch(request);
-	const cache = await caches.open(name);
-	const hit = await cache.match(request);
+	const hit = await kept(request);
 	if (hit) return hit;
 	const res = await fetch(request);
-	if (res.status === 200) await cache.put(request, res.clone()).catch(() => {});
+	const name = shellName || (await shells())[0];
+	if (name && res.status === 200) {
+		const cache = await caches.open(name);
+		await cache.put(request, res.clone()).catch(() => {});
+	}
 	return res;
+}
+
+/** What the network says within its time, else the copy. Without a copy the
+ *  network is waited for, whatever it takes. */
+async function networkOr(network, copy) {
+	if (!copy) return network;
+	const res = await Promise.race([network.catch(() => null), after(PATIENCE_MS)]);
+	return res && res.status < 500 ? res : copy;
+}
+
+/** The page holds no data of anybody; it is the same for every address. */
+const openPage = async (request) => networkOr(fetch(request), await kept(PAGE_KEY));
+
+async function config(request) {
+	const cache = await caches.open(CONFIG_CACHE);
+	const network = fetch(request).then(async (res) => {
+		if (res.status === 200) await cache.put(CONFIG_PATH, res.clone()).catch(() => {});
+		return res;
+	});
+	return networkOr(network, await cache.match(CONFIG_PATH));
+}
+
+function isPage(request) {
+	if (request.mode !== 'navigate' || request.method !== 'GET') return false;
+	const { origin, pathname } = new URL(request.url);
+	return origin === self.location.origin && !NOT_PAGES.some((p) => pathname.startsWith(p));
+}
+
+function isConfig(request) {
+	const { origin, pathname } = new URL(request.url);
+	return request.method === 'GET' && origin === self.location.origin && pathname === CONFIG_PATH;
 }
 
 function isShare(request) {
@@ -164,8 +262,17 @@ self.addEventListener('activate', (event) =>
 self.addEventListener('fetch', (event) => {
 	const { request } = event;
 	if (isShare(request)) event.respondWith(receiveShare(request));
-	else if (request.mode === 'navigate') event.waitUntil(startSync());
-	else if (isShellAsset(request)) event.respondWith(fromShell(request));
+	else if (isPage(request)) {
+		event.respondWith(openPage(request));
+		event.waitUntil(startSync());
+	} else if (isShellAsset(request)) event.respondWith(fromShell(request));
+	else if (isConfig(request)) event.respondWith(config(request));
+});
+
+self.addEventListener('message', (event) => {
+	const msg = event.data || {};
+	if (msg.type === 'shell-hello') event.waitUntil(dropOldShells(msg.version));
+	else if (msg.type === 'shell-sync') event.waitUntil(startSync());
 });
 
 self.addEventListener('push', (event) => {
