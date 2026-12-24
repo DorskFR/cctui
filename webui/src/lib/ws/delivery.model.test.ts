@@ -51,10 +51,13 @@ class World {
 		},
 		connect: () => {},
 		forceReconnect: () => this.drop(),
-		// Settles in step with the search instead of on a microtask.
 		awaitCommand: (_id, ms) => {
 			expect(ms).toBe(20_000);
-			return { then: (cb: (res: CommandOutcome) => void) => void (this.command = cb) } as never;
+			const then = (settle: (res: CommandOutcome) => void) => {
+				this.command = settle;
+			};
+			// biome-ignore lint/suspicious/noThenProperty: a promise would settle on a microtask, out of step with the search
+			return { then } as never;
 		}
 	});
 

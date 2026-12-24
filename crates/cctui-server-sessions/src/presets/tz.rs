@@ -135,8 +135,7 @@ mod every_case;
 mod tests {
     use chrono::{DateTime, Duration, TimeZone, Utc};
 
-    use super::{Zone, next_fire, next_fire_in, zone};
-    use crate::presets::cron::parse;
+    use super::{Zone, next_fire_in, zone};
 
     fn at(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(y, mo, d, h, mi, 0).unwrap()
@@ -148,10 +147,6 @@ mod tests {
             (at(2026, 3, 8, 7, 0), -4 * 3600),
             (at(2026, 11, 1, 6, 0), -5 * 3600),
         ])
-    }
-
-    fn fire(expr: &str, zone: &Zone, after: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        next_fire(&parse(expr).unwrap(), zone, after)
     }
 
     async fn pool(name: &str) -> Option<sqlx::PgPool> {

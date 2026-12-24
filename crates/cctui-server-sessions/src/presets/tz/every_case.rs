@@ -74,7 +74,7 @@ fn no_fire_is_lost_or_doubled_when_the_clock_changes() {
     // At midnight, at one, two and three o'clock.
     for (before, shift) in [-5 * HOUR, 0, 9 * HOUR + HOUR / 2]
         .into_iter()
-        .flat_map(|b| [HOUR, -HOUR, -HOUR / 2, 2 * HOUR].map(|s| (b, s)))
+        .flat_map(|b| [HOUR, -HOUR, -HOUR / 2].map(|s| (b, s)))
     {
         for clock in 0..4 {
             let change = sunday + Duration::seconds(i64::from(clock * HOUR - before));

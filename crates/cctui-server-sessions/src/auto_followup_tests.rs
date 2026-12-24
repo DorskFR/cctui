@@ -1,10 +1,9 @@
 use cctui_proto::api::auto_followup::{
-    AutoFollowupSetting, AutoFollowupThreshold, ContextWindow, SendFollowup, ThresholdUnit,
-    WindowSource,
+    AutoFollowupSetting, AutoFollowupThreshold, ContextWindow, ThresholdUnit, WindowSource,
 };
 use serde_json::json;
 
-use super::{Hold, Signals, fires, hold, key_for, setting_of, threshold_at, window_of};
+use super::{key_for, threshold_at, window_of};
 
 const fn tokens(value: u64) -> AutoFollowupThreshold {
     AutoFollowupThreshold { unit: ThresholdUnit::Tokens, value }
@@ -16,21 +15,6 @@ const fn percent(value: u64) -> AutoFollowupThreshold {
 
 const ON_150K: AutoFollowupSetting =
     AutoFollowupSetting { enabled: true, threshold: tokens(150_000) };
-
-const IDLE: Signals<'static> = Signals {
-    status: "active",
-    ended: false,
-    pinned: false,
-    child: false,
-    tempo: None,
-    agent_state: Some("idle"),
-    activity: Some("success"),
-    soft_limit: None,
-};
-
-fn on_150k() -> serde_json::Value {
-    json!({"enabled": true, "threshold": {"unit": "tokens", "value": 150_000}})
-}
 
 #[test]
 fn context_tokens_sums_input_and_cache_of_the_newest_turn() {
