@@ -14,7 +14,7 @@ impl NotifySessions for AppState {
         cctui_server_sessions::inbox::deliver::wake_lane(self, lane_id);
     }
     async fn held_answered(&self) {
-        cctui_server_sessions::cold_hold::answered(self).await;
+        Box::pin(cctui_server_sessions::cold_hold::answered(self)).await;
     }
     async fn answer_prompt(
         &self,

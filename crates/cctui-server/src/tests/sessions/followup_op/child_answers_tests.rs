@@ -31,7 +31,8 @@ async fn a_parent_sees_a_childs_prompt_and_answers_it_only_when_allowed_twice() 
         options: Vec::new(),
     };
     cctui_server_sessions::open_prompts::raise(&f.state, raise).await;
-    let seen = cctui_server_extras::peer_policy::waiting_on(&f.pool, &[child.clone()]).await;
+    let seen =
+        cctui_server_extras::peer_policy::waiting_on(&f.pool, std::slice::from_ref(&child)).await;
     let seen = seen.unwrap().remove(&child).expect("the parent sees what it waits for");
     assert!(seen.contains("cargo test") && seen.contains("request_id r1"), "{seen}");
 
