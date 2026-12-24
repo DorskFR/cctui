@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use crate::routes::server_settings::speech_client;
 use crate::state::AppState;
+use cctui_server_kernel::bus::VoiceEvent;
 use cctui_server_kernel::error::AppError;
 use cctui_server_voice::routes::speech_error;
 
@@ -20,6 +21,9 @@ pub const MAX_NOTES_PER_SESSION: i64 = 500;
 pub const MAX_NOTE_BYTES_PER_SESSION: i64 = 100 * 1024 * 1024;
 pub const MAX_TEXT_CHARS: usize = 4096;
 
+/// Longer than this is no short word in between.
+pub const MAX_QUEUED_CHARS: usize = 600;
+
 const OPUS_GRANULE_RATE: f64 = 48_000.0;
 
 #[derive(Debug, Deserialize)]
@@ -27,6 +31,13 @@ pub struct SpeakRequest {
     pub text: String,
     #[serde(default)]
     pub voice: Option<String>,
+    /// Also say it in the live voice call the session is in, once nobody talks.
+    #[serde(default)]
+    pub when_quiet: bool,
+    #[serde(default)]
+    pub needs_user: bool,
+    #[serde(default)]
+    pub replaces: bool,
 }
 
 /// Playback length of an Ogg Opus stream: the last page's granule position
@@ -147,6 +158,12 @@ pub async fn create_voice_note(
             "text is longer than {MAX_TEXT_CHARS} characters"
         )));
     }
+    if req.when_quiet && text.chars().count() > MAX_QUEUED_CHARS {
+        return Err(AppError::new(
+            StatusCode::BAD_REQUEST,
+            format!("with when_quiet the text has at most {MAX_QUEUED_CHARS} characters"),
+        ));
+    }
     let asked = req.voice.as_deref().map(str::trim).filter(|v| !v.is_empty()).map(str::to_owned);
     let voice = match asked {
         Some(voice) => Some(voice),
@@ -162,6 +179,15 @@ pub async fn create_voice_note(
     let duration_ms = ogg_opus_duration_ms(&audio);
     let (id, payload, seq) =
         store_note(&state.pool, user_id, &session_id, text, &audio, duration_ms).await?;
+    if req.when_quiet {
+        state.bus.publish_voice(VoiceEvent::Queued {
+            session_id: session_id.clone(),
+            note_id: id.to_string(),
+            text: text.to_owned(),
+            urgent: req.needs_user,
+            replaces: req.replaces,
+        });
+    }
     if let Some(mut data) = cctui_server_kernel::normalize::to_agent_event("", "message", &payload)
     {
         data.set_seq(seq);

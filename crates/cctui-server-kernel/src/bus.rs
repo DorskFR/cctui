@@ -222,6 +222,14 @@ pub enum VoiceEvent {
         item_id: String,
         delta: String,
     },
+    /// The session has something to say to the user when it is quiet.
+    Queued {
+        session_id: String,
+        note_id: String,
+        text: String,
+        urgent: bool,
+        replaces: bool,
+    },
     /// A live voice conversation goes on in a connection to pod `from`: the pod
     /// that held it lets go, and answers with `TakenOver` for this `claim`.
     TakeOver {
@@ -229,6 +237,30 @@ pub enum VoiceEvent {
         claim: Uuid,
         scope: String,
         conversation: String,
+    },
+    /// The device that speaks for a user from now on: the greatest `ticket`
+    /// wins, and a pod that knows of a greater one answers with that.
+    Speaks {
+        from: Uuid,
+        scope: String,
+        conversation: String,
+        ticket: i64,
+        device: Option<String>,
+    },
+    /// The user ended this call, on the device that spoke.
+    Ended {
+        from: Uuid,
+        scope: String,
+        conversation: String,
+    },
+    /// What the device before had not said yet, for the one of `scope` that
+    /// speaks now.
+    HandOff {
+        scope: String,
+        session_id: String,
+        /// The end of what the user has heard of the session.
+        heard: String,
+        lines: Vec<String>,
     },
     /// Utterances dealt with; `None` while a last message is on its way, and
     /// then the count follows.

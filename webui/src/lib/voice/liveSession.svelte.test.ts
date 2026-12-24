@@ -77,5 +77,7 @@ describe('LiveSession', () => {
 		expect(s.active).toBe(true);
 		s.command('stop');
 		expect(s.active).toBe(false);
+		expect(v.finish, 'the last words are still delivered').toHaveBeenCalledOnce();
+		expect(v.stop).not.toHaveBeenCalled();
 	});
 });

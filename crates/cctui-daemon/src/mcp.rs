@@ -283,7 +283,9 @@ pub fn speak_tool_schema() -> Value {
         "Post a voice note into this session's conversation: the text is \
     synthesized to speech and shown to the user as a playable audio message with its \
     transcript. Use it sparingly, for something the user should hear. Keep it short and \
-    speakable: plain sentences, no markdown, no code, no URLs, no lists. Returns the \
+    speakable: plain sentences, no markdown, no code, no URLs, no lists. With when_quiet, \
+    if the user has this session in a live voice call, it is also said aloud there at the \
+    next moment nobody talks; otherwise it stays the voice note it is anyway. Returns the \
     note's duration, or an error when speech is disabled or unreachable.",
         json!({
             "text": {
@@ -294,6 +296,18 @@ pub fn speak_tool_schema() -> Value {
             "voice": {
                 "type": "string",
                 "description": "Voice id; omit to use the instance default.",
+            },
+            "when_quiet": {
+                "type": "boolean",
+                "description": "Also speak up in the user's live voice call once it is quiet. At most 600 characters.",
+            },
+            "needs_user": {
+                "type": "boolean",
+                "description": "With when_quiet: you are blocked on the user (a question, an approval, something broken), so it goes before what others queued.",
+            },
+            "replaces": {
+                "type": "boolean",
+                "description": "With when_quiet: what you queued before and was not heard yet is outdated and dropped.",
             },
         }),
         &["text"],
@@ -1637,7 +1651,9 @@ mod tests {
         assert_eq!(schema["inputSchema"]["required"], json!(["text"]));
         let props = schema["inputSchema"]["properties"].as_object().unwrap();
         assert_eq!(props["text"]["maxLength"], json!(SPEAK_MAX_CHARS));
-        assert!(props.contains_key("voice"));
+        for key in ["voice", "when_quiet", "needs_user", "replaces"] {
+            assert!(props.contains_key(key), "{key}");
+        }
         let desc = schema["description"].as_str().unwrap();
         assert!(desc.contains("no markdown"), "{desc}");
     }

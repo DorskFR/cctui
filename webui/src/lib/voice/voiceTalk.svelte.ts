@@ -7,7 +7,10 @@ export type TalkEvent =
 	| { type: 'hold'; session: string; text: string; ms: number }
 	| { type: 'ask'; session: string; text: string; sessions: string[] }
 	| { type: 'settled' }
+	/** A question is over without an answer. */
+	| { type: 'closed' }
 	| { type: 'waiting'; sessions: string[] }
+	| { type: 'queued'; sessions: string[] }
 	| { type: 'superseded'; from: string; to: string };
 
 export type Speech =
@@ -30,6 +33,8 @@ export class VoiceTalk {
 	speech = $state<Speech | null>(null);
 	words = $state<Words | null>(null);
 	waiting = $state<readonly string[]>([]);
+	/** Those who speak up once it is quiet. */
+	queued = $state<readonly string[]>([]);
 	private timer: ReturnType<typeof setTimeout> | null = null;
 	private wordsTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -60,8 +65,14 @@ export class VoiceTalk {
 				if (this.speech?.kind === 'hold') this.hush();
 				if (this.words) this.say(this.words, SENT_MS);
 				break;
+			case 'closed':
+				if (this.speech?.kind === 'ask') this.hush();
+				break;
 			case 'waiting':
 				this.waiting = e.sessions;
+				break;
+			case 'queued':
+				this.queued = e.sessions;
 				break;
 			case 'superseded':
 				if (this.session === e.from) this.session = e.to;
@@ -79,6 +90,7 @@ export class VoiceTalk {
 	clear() {
 		this.close();
 		this.waiting = [];
+		this.queued = [];
 	}
 
 	private hush() {
