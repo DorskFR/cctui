@@ -10,7 +10,7 @@ export type VoiceClientMsg = { "type": "interrupt", } | { "type": "skip", } | { 
 /**
  * This session has just spoken up: what follows answers it.
  */
-to?: string, } | { "type": "speak_up", session_id: string, lines: Array<string>, } | { "type": "hush", } | { "type": "speech_drop", } | { "type": "send_now", } | { "type": "ping", } | { "type": "resume", conversation: string, 
+to?: string, } | { "type": "speak_up", session_id: string, lines: Array<string>, } | { "type": "hush", } | { "type": "speech_drop", } | { "type": "send_now", } | { "type": "played", line_id: string, } | { "type": "ping", } | { "type": "resume", conversation: string, 
 /**
  * Utterances of the conversation the browser knows to be dealt with.
  */
@@ -35,7 +35,11 @@ device?: string,
 /**
  * Only delivers what was said before voice ended: nothing is spoken.
  */
-silent?: boolean, } | { "type": "end", } | { "type": "unheard", last: string | null, queued: Array<VoiceQueued>, } | { "type": "mode", barge_in?: boolean | null, spoken_style?: SpokenStyle | null, voice?: string | null, 
+silent?: boolean, 
+/**
+ * Each line heard is reported with `played`.
+ */
+plays?: boolean, } | { "type": "end", } | { "type": "unheard", last: string | null, queued: Array<VoiceQueued>, } | { "type": "mode", barge_in?: boolean | null, spoken_style?: SpokenStyle | null, voice?: string | null, 
 /**
  * Spoken language, e.g. `fr`; empty or `auto` for the instance default.
  */

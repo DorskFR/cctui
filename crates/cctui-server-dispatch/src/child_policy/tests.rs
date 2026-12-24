@@ -225,6 +225,11 @@ fn a_child_naming_no_mode_inherits_the_parents() {
             mode
         );
     }
+    let whip = Usage { parent_mode: Some(PermissionMode::Whip), ..Usage::default() };
+    let mut asked = req("claude-code", None);
+    assert_eq!(authorize(Some(&cap), &asked, &whip).unwrap().permission_mode, PermissionMode::Yolo);
+    asked.permission_mode = Some(PermissionMode::Whip);
+    assert_eq!(authorize(Some(&cap), &asked, &whip).unwrap().permission_mode, PermissionMode::Whip);
     let stored = SpawnCapability { max_permission_mode: Some(PermissionMode::Auto), ..cap };
     assert_eq!(
         authorize(Some(&stored), &req("claude-code", None), &usage(0)).unwrap().permission_mode,

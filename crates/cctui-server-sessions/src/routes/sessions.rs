@@ -4679,8 +4679,10 @@ pub async fn set_model<S: SessionsContext>(
     ))
 }
 
-/// `adapter_id, machine_uuid, working_dir, user_id` of the session a fork copies.
-type ForkParentRow = (Option<String>, Option<uuid::Uuid>, String, Option<uuid::Uuid>);
+/// `adapter_id, machine_uuid, working_dir, user_id, permission_mode` of the
+/// session a fork copies.
+type ForkParentRow =
+    (Option<String>, Option<uuid::Uuid>, String, Option<uuid::Uuid>, Option<String>);
 
 fn fork_detail(
     parent: &str,
@@ -4764,15 +4766,16 @@ pub async fn fork_session<S: SessionsContext>(
     let norm = |s: Option<String>| s.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
 
     // Resolve the parent: adapter + machine + cwd. The fork inherits the
-    // parent's working directory and adapter; only model/effort/name/prompt can
+    // parent's working directory, adapter and permission mode; only model/effort/name/prompt can
     // be overridden by the caller.
     let row: Option<ForkParentRow> = sqlx::query_as(
-        "SELECT adapter_id, machine_uuid, working_dir, user_id FROM sessions WHERE id = $1",
+        "SELECT adapter_id, machine_uuid, working_dir, user_id, permission_mode \
+         FROM sessions WHERE id = $1",
     )
     .bind(&session_id)
     .fetch_optional(state.pool())
     .await?;
-    let Some((adapter_id, machine_uuid, working_dir, owner)) = row else {
+    let Some((adapter_id, machine_uuid, working_dir, owner, mode)) = row else {
         return Err(AppError::new(StatusCode::NOT_FOUND, "session not found"));
     };
     let Some(adapter_id) = adapter_id else {
@@ -4810,7 +4813,9 @@ pub async fn fork_session<S: SessionsContext>(
         working_dir: Some(working_dir.clone()),
         prompt: norm(req.prompt),
         name: norm(req.name),
-        permission_mode: None,
+        permission_mode: mode
+            .as_deref()
+            .and_then(cctui_proto::adapter::PermissionMode::from_session_label),
         effort: norm(req.effort),
         model: norm(req.model),
         service_tier: fork_service_tier(&state, &session_id, &adapter_id).await,
