@@ -22,7 +22,6 @@
 	const KEY = 'cctui.voice-bubbles';
 	const TAP_PX = 7;
 	const HOLD_MS = 500;
-	const UNDO_MS = 4000;
 	const BESIDE_PX = 14;
 	const ITEM = 'justify-content: flex-start; min-height: 44px; border-radius: 0';
 
@@ -113,7 +112,7 @@
 	}
 	function end(id: string) {
 		const back = session.leave(id);
-		toasts.info(m.voice_bubble_ended(), UNDO_MS, { label: m.toast_undo(), run: back });
+		toasts.info(m.voice_bubble_ended(), undefined, { label: m.toast_undo(), run: back });
 	}
 	function release(e: PointerEvent) {
 		clearTimeout(hold);
