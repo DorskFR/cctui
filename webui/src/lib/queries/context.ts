@@ -12,6 +12,7 @@ import type { SettlePendingRequest } from "@bindings/SettlePendingRequest";
 import type { ContextRevision } from "@bindings/ContextRevision";
 import type { MachineGroup } from "@bindings/MachineGroup";
 import type { MachineGroupSpec } from "@bindings/MachineGroupSpec";
+import { andThen } from "./andThen";
 import { endpoints } from "./endpoints";
 import { qk } from "./keys";
 import { hasFeature } from "#lib/features.svelte.ts";
@@ -110,20 +111,12 @@ export function useMachineGroupActions() {
   const qc = useQueryClient();
   const invalidate = () => qc.invalidateQueries({ queryKey: qk.context });
   return {
-    create: async (spec: MachineGroupSpec): Promise<MachineGroup> => {
-      const group = await endpoints.createMachineGroup(spec);
-      await invalidate();
-      return group;
-    },
-    update: async (id: string, spec: MachineGroupSpec): Promise<MachineGroup> => {
-      const group = await endpoints.updateMachineGroup(id, spec);
-      await invalidate();
-      return group;
-    },
-    remove: async (id: string): Promise<void> => {
-      await endpoints.deleteMachineGroup(id);
-      await invalidate();
-    },
+    create: (spec: MachineGroupSpec) =>
+      andThen(endpoints.createMachineGroup(spec), invalidate),
+    update: (id: string, spec: MachineGroupSpec) =>
+      andThen(endpoints.updateMachineGroup(id, spec), invalidate),
+    remove: (id: string) =>
+      andThen(endpoints.deleteMachineGroup(id), invalidate),
   };
 }
 
@@ -215,10 +208,8 @@ export function useContextActions() {
       await invalidate();
       return item;
     },
-    remove: async (id: string): Promise<void> => {
-      await endpoints.deleteContextItem(id);
-      await invalidate();
-    },
+    remove: (id: string) =>
+      andThen(endpoints.deleteContextItem(id), invalidate),
     bulk: async (req: BulkContextUpdate): Promise<BulkContextOutcome[]> => {
       const res = await endpoints.bulkUpdateContext(req);
       await invalidate();

@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { errMessage } from '#lib/api.ts';
 	import { useResourceShares, useResourceShareActions } from '#lib/queries/index.ts';
+	import { Busy } from '#lib/busy.svelte.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { Button, ConfirmModal, Input, Select, Text, Timestamp } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
@@ -41,7 +42,7 @@
 
 	let grantee = $state('');
 	let action = $state('');
-	let busy = $state(false);
+	const busy = new Busy();
 
 	const picked = $derived(action || actions[0]?.value);
 	const actionLabel = (value: string) => actions.find((a) => a.value === value)?.label ?? value;
@@ -52,16 +53,11 @@
 			toasts.error(m.providers_share_err_enter_user());
 			return;
 		}
-		busy = true;
-		try {
+		await busy.run(async () => {
 			await shareActions.grant(resourceType, id, picked ? { user, action: picked } : { user });
 			grantee = '';
 			toasts.ok(m.providers_share_shared());
-		} catch (e) {
-			toasts.error(errMessage(e));
-		} finally {
-			busy = false;
-		}
+		});
 	}
 
 	function revoke(userId: string, name: string) {
@@ -116,7 +112,7 @@
 				onchange={(e) => (action = (e.currentTarget as HTMLSelectElement).value)}
 			/>
 		{/if}
-		<Button disabled={busy} onclick={grant}>{busy ? m.providers_share_sharing() : m.providers_share_button()}</Button>
+		<Button disabled={busy.on} onclick={grant}>{busy.on ? m.providers_share_sharing() : m.providers_share_button()}</Button>
 	</div>
 </div>
 

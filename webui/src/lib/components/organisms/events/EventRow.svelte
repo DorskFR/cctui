@@ -9,14 +9,12 @@
 	let {
 		event,
 		compact = false,
-		showSubjects = true,
 		fold
 	}: {
 		event: EventRecord;
 		/** One line, no subject chips: the per-session and per-machine lists
 		 *  already know their subject. */
 		compact?: boolean;
-		showSubjects?: boolean;
 		/** Stands for `count` child creations; the summary toggles them. */
 		fold?: { count: number; machineId: string | null; expanded: boolean; ontoggle: () => void };
 	} = $props();
@@ -61,7 +59,7 @@
 	{:else}
 		<span class="summary" class:blank={!row.summary}><Text size="sm" truncate title={row.summary}>{row.summary}</Text></span>
 	{/if}
-	{#if showSubjects && !compact && !fold}
+	{#if !compact && !fold}
 		<span class="subjects">
 			{#if row.sessionName || row.sessionHref}
 				{#if row.sessionHref}

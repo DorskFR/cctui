@@ -28,7 +28,7 @@
 	import { m } from '#lib/paraglide/messages.js';
 	import { promptHistory } from '#lib/drafts.ts';
 	import { HistoryNav } from '#lib/historyNav.ts';
-	import PromptHistoryMenu from '#lib/components/molecules/PromptHistoryMenu.svelte';
+	import PromptHead from './PromptHead.svelte';
 
 	let {
 		form = $bindable(),
@@ -154,16 +154,16 @@
 	{#snippet hint()}
 		<span class="chord-hint"><Kbd keys="mod+enter" /> {m.spawn_submit_hint_dispatch()}</span>
 	{/snippet}
-	<div class="prompt-head">
-		<PromptHistoryMenu
-			onpick={(v) => {
-				nav.recall(v);
-				promptEl?.focus();
-			}}
-		/>
-		<label class="prompt-label" for="sp-prompt-d">{m.dispatch_prompt_label()}</label>
-		{#if promptTools}<span class="prompt-tools" class:wide={promptToolsWide}>{@render promptTools()}</span>{/if}
-	</div>
+	<PromptHead
+		id="sp-prompt-d"
+		label={m.dispatch_prompt_label()}
+		onpick={(v) => {
+			nav.recall(v);
+			promptEl?.focus();
+		}}
+		tools={promptTools}
+		wide={promptToolsWide}
+	/>
 	<SessionMention bind:value={form.prompt} el={promptEl} sessions={mentionSessions}>
 		<Textarea
 			id="sp-prompt-d"
@@ -287,19 +287,6 @@
 {/if}
 
 <style>
-	.prompt-head {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: center;
-		gap: var(--sp-1) var(--sp-2);
-		min-height: var(--box-sm);
-	}
-	.prompt-label {
-		white-space: nowrap;
-		font-size: var(--fs-sm);
-		font-weight: var(--fw-medium);
-		color: var(--text-muted);
-	}
 	.row.gap {
 		display: flex;
 		gap: var(--sp-2);
@@ -320,14 +307,5 @@
 		.chord-hint {
 			display: none;
 		}
-	}
-	.prompt-tools {
-		display: inline-flex;
-		align-items: center;
-		margin-inline-start: auto;
-	}
-	.prompt-tools.wide {
-		flex-basis: 100%;
-		margin-inline-start: 0;
 	}
 </style>

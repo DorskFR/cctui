@@ -118,28 +118,6 @@ export const useConversation = (
   }));
 };
 
-/** Oldest events of a session, independent of the tail window the drawer
- *  renders — the brief strip needs the FIRST user message, which paging back
- *  from the tail would take many fetches to reach. */
-export const CONVERSATION_HEAD_LIMIT = 20;
-
-export const useConversationHead = (
-  id: () => string,
-  enabled: () => boolean = () => true,
-) =>
-  createQuery(() => ({
-    queryKey: qk.conversationHead(id()),
-    queryFn: () =>
-      endpoints.conversation(id(), {
-        limit: CONVERSATION_HEAD_LIMIT,
-        order: "asc",
-      }),
-    enabled: enabled() && !!id(),
-    // The head of a transcript never changes.
-    staleTime: Infinity,
-    gcTime: CONVERSATION_GC_MS,
-  }));
-
 /** Messages the caller pinned in this session (server-side, per user). */
 export const useMessagePins = (
   id: () => string,

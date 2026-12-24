@@ -61,7 +61,4 @@
 		flex-direction: column;
 		min-width: 0;
 	}
-	.spacer {
-		flex: 1;
-	}
 </style>
