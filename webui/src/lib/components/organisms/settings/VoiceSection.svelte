@@ -214,6 +214,12 @@
 						label={m.settings_voice_autosend_label()}
 					/>
 				</SettingRow>
+				<SettingRow label={m.settings_voice_media_button_label()} help={m.settings_voice_media_button_help()}>
+					<Switch
+						bind:checked={() => settings.voice.mediaButton, (v) => settings.setVoice({ mediaButton: v })}
+						label={m.settings_voice_media_button_label()}
+					/>
+				</SettingRow>
 			{/if}
 			{#if caps.live}
 				<SettingRow label={m.settings_voice_sent_sound_label()} help={m.settings_voice_sent_sound_help()}>

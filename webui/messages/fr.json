@@ -2778,6 +2778,36 @@
 	"followup_attach_busy": "Attendez la fin de la préparation des pièces jointes avant de lancer la suite",
 	"followup_attach_dropped": "Ce lancement n’enverrait pas {names}, que le prompt mentionne encore. Retirez-les d’abord du prompt.",
 	"followup_thread_marker": "Suite dans une nouvelle session",
+	"followup_thread_children_moved": [
+		{
+			"declarations": [
+				"input count",
+				"local countPlural = count: plural"
+			],
+			"selectors": [
+				"countPlural"
+			],
+			"match": {
+				"countPlural=one": "{count} sous-session reprise",
+				"countPlural=other": "{count} sous-sessions reprises"
+			}
+		}
+	],
+	"followup_thread_children_archived": [
+		{
+			"declarations": [
+				"input count",
+				"local countPlural = count: plural"
+			],
+			"selectors": [
+				"countPlural"
+			],
+			"match": {
+				"countPlural=one": "{count} archivée",
+				"countPlural=other": "{count} archivées"
+			}
+		}
+	],
 	"followup_thread_pending": "Suite en cours dans une nouvelle session…",
 	"followup_thread_reason_cold": "cache froid",
 	"followup_thread_reason_manual": "manuel",
@@ -3002,6 +3032,8 @@
 	"settings_voice_speed_label": "Vitesse de lecture",
 	"settings_voice_autosend_label": "Envoyer la dictée automatiquement",
 	"settings_voice_autosend_help": "Envoie le message transcrit dès que vous arrêtez de parler au lieu de le laisser dans la zone de saisie.",
+	"settings_voice_media_button_label": "Dicter avec un bouton multimédia",
+	"settings_voice_media_button_help": "Le bouton lecture/pause d’un casque, d’un clavier ou d’un stylet démarre la dictée dans la session ouverte ; un second appui l’envoie. Tant que cctui est ouvert, il garde le bouton : les lecteurs de musique ne le reçoivent pas.",
 	"settings_voice_sent_sound_label": "Son à l’envoi d’un message",
 	"settings_voice_sent_sound_help": "En mode vocal, deux petits coups de bois, montants, dès que ce que vous avez dit est parvenu à la session, et deux graves si rien n’a été envoyé ou compris.",
 	"settings_voice_bargein_label": "Interrompre en parlant",

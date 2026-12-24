@@ -2778,6 +2778,36 @@
 	"followup_attach_busy": "Wait for the attachments to finish preparing before starting the follow-up",
 	"followup_attach_dropped": "This launch would not upload {names}, which the prompt still names. Remove them from the prompt first.",
 	"followup_thread_marker": "Continued in a new session",
+	"followup_thread_children_moved": [
+		{
+			"declarations": [
+				"input count",
+				"local countPlural = count: plural"
+			],
+			"selectors": [
+				"countPlural"
+			],
+			"match": {
+				"countPlural=one": "{count} child moved",
+				"countPlural=other": "{count} children moved"
+			}
+		}
+	],
+	"followup_thread_children_archived": [
+		{
+			"declarations": [
+				"input count",
+				"local countPlural = count: plural"
+			],
+			"selectors": [
+				"countPlural"
+			],
+			"match": {
+				"countPlural=one": "{count} archived",
+				"countPlural=other": "{count} archived"
+			}
+		}
+	],
 	"followup_thread_pending": "Continuing in a new session…",
 	"followup_thread_reason_cold": "cache cold",
 	"followup_thread_reason_manual": "manual",
@@ -3002,6 +3032,8 @@
 	"settings_voice_speed_label": "Playback speed",
 	"settings_voice_autosend_label": "Send dictation automatically",
 	"settings_voice_autosend_help": "Send the transcribed message as soon as you stop talking instead of leaving it in the composer.",
+	"settings_voice_media_button_label": "Dictate with a media button",
+	"settings_voice_media_button_help": "The play/pause button of a headset, keyboard or pen starts dictation in the open session, and a second press sends it. While cctui is open it holds the button, so music players do not get it.",
 	"settings_voice_sent_sound_label": "Sound when a message is sent",
 	"settings_voice_sent_sound_help": "In live voice, two soft wooden taps, rising, once what you said has reached the session, and two low ones when it was not sent or nothing was understood.",
 	"settings_voice_bargein_label": "Interrupt by talking",

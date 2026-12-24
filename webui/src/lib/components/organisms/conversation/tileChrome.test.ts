@@ -45,7 +45,7 @@ describe('a tile composer is one line until focused', () => {
 		expect(composer).toContain(
 			'const folded = $derived.by(() => compact && !focused && !voiceLive && !dictation.active);'
 		);
-		expect(composer).toContain('onfocusin={() => (focused = true)}');
+		expect(composer).toMatch(/onfocusin=\{\(\) => \{\s*focused = true;/);
 		expect(composer).toContain('onfocusout={() => (focused = false)}');
 	});
 
