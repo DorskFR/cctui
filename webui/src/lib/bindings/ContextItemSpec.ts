@@ -8,4 +8,8 @@ export type ContextItemSpec = { kind: string, name: string, title: string, body:
 /**
  * Wins over `scope`/`scope_ref` when non-empty.
  */
-match: ContextMatch, tags: Array<string>, enabled: boolean, };
+match: ContextMatch, tags: Array<string>, enabled: boolean, 
+/**
+ * Absent leaves the item's mark as it is.
+ */
+must_deliver?: boolean, };

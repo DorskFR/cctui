@@ -554,6 +554,14 @@ impl SessionsNotify for AppState {
     async fn on_outcome(&self, outcome: &SessionOutcome) {
         cctui_server_notify::notify::producers::on_outcome(self, outcome).await;
     }
+    async fn prompts_changed(&self, session_id: &str) {
+        let routing = cctui_server_notify::notify::Routing::from_config(&self.config);
+        if let Err(err) =
+            cctui_server_notify::notify::prompts::sync(&self.pool, routing, session_id).await
+        {
+            tracing::warn!(%session_id, %err, "prompt notices not updated");
+        }
+    }
     async fn session_archived(&self, session_ids: &[String]) {
         if let Err(err) =
             cctui_server_notify::notify::store::session_archived(&self.pool, session_ids).await
@@ -652,6 +660,9 @@ impl ChildExecutionContext for AppState {
             request.agent_profile.as_deref(),
         )
         .await;
+    }
+    async fn remember_detached(&self, key: &str) -> Result<bool, sqlx::Error> {
+        cctui_server_sessions::detach::remember_intent(&self.pool, key).await.map(|()| true)
     }
     async fn deliver_child(
         &self,

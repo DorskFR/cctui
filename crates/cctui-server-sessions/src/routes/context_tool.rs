@@ -16,12 +16,12 @@ use uuid::Uuid;
 
 use crate::context::SessionsContext;
 use crate::error::AppError;
-use crate::routes::context::reach::hold_agent_reach;
+use crate::routes::context::reach::{approved_spec, hold_agent_reach};
 use crate::routes::context::targets::{self, Targets};
 use crate::routes::context::{
-    ContextItem, ContextItemSpec, ContextMatch, KINDS, approval_title, attach_memories, clean_name,
-    clean_spec, count_for_user, db_err, insert, list_for_user, ownership, propose, shown_title,
-    spec_of, update,
+    ContextItem, ContextItemSpec, ContextMatch, KINDS, approval_title, attach_memories, cap,
+    clean_name, clean_spec, count_for_user, db_err, insert, list_for_user, list_shared_rules,
+    ownership, propose, shown_title, spec_of, update,
 };
 
 pub const SAVES_PER_HOUR: i64 = 20;
@@ -163,10 +163,12 @@ async fn show<S: SessionsContext>(
     known_kind(kind)?;
     let name = clean_name(req.name.as_deref().unwrap_or_default())?;
     let items = list_for_user(state.pool(), owner).await?;
-    let item = items
-        .iter()
-        .find(|i| i.kind == kind && i.name == name)
-        .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, format!("no {kind} named `{name}`")))?;
+    let shared =
+        if kind == "rule" { list_shared_rules(state.pool(), owner).await? } else { Vec::new() };
+    let item =
+        items.iter().chain(&shared).find(|i| i.kind == kind && i.name == name).ok_or_else(
+            || AppError::new(StatusCode::NOT_FOUND, format!("no {kind} named `{name}`")),
+        )?;
     let targets = Targets::load(state.pool(), owner).await?;
     Ok(ContextToolResponse {
         item: Some(entry(item, &targets)),
@@ -310,14 +312,35 @@ async fn save<S: SessionsContext>(
         }
     };
     record_save(state.pool(), session_id).await;
+    let warning = overflow_warning(state.pool(), &item).await;
     if needs_approval {
         file_approval_card(state, session_id, &item).await;
     }
     Ok(ContextToolResponse {
         item: Some(entry(&item, &targets)),
         pending: needs_approval,
+        warning,
         ..ContextToolResponse::default()
     })
+}
+
+/// What a saved rule pushes out of a launch, once approved if it waits for that.
+async fn overflow_warning(pool: &sqlx::PgPool, item: &ContextItem) -> Option<String> {
+    let next = match approved_spec(item) {
+        Some(spec) => cap::as_saved(pool, item.user_id, Some(item), &spec).await,
+        None => Ok(item.clone()),
+    };
+    let found = match next {
+        Ok(next) => cap::check(pool, &next).await,
+        Err(e) => Err(e),
+    };
+    match found {
+        Ok(found) => found.overflow.as_ref().map(cap::warning),
+        Err(e) => {
+            tracing::warn!(item = %item.id, error = %e, "rule size check failed");
+            None
+        }
+    }
 }
 
 async fn file_approval_card<S: SessionsContext>(state: &S, session_id: &str, item: &ContextItem) {
@@ -362,6 +385,7 @@ mod tests {
             match_: ContextMatch { paths: vec!["/w".into()], ..ContextMatch::default() },
             tags: Vec::new(),
             enabled: true,
+            must_deliver: false,
             version: 3,
             pending: None,
             created_by_session: Some("s-0".into()),

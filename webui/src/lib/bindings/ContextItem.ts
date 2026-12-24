@@ -19,7 +19,12 @@ scope: string,
 /**
  * Machine id, working-dir prefix or label id. `None` for `user` scope.
  */
-scope_ref: string | null, match: ContextMatch, tags: Array<string>, enabled: boolean, version: number, 
+scope_ref: string | null, match: ContextMatch, tags: Array<string>, enabled: boolean, 
+/**
+ * A rule that goes into a launch before the unmarked ones, so it is not
+ * the one dropped when they do not all fit.
+ */
+must_deliver: boolean, version: number, 
 /**
  * An agent's proposed replacement spec, awaiting the owner's approval.
  */

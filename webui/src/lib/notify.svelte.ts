@@ -34,6 +34,8 @@ class Notifier {
   /** Notice id -> repeat count already alerted. */
   private alerted = new Map<string, number>();
   private shown = new Map<string, Notification>();
+  /** Session id -> the alert raised from its own state, until a notice takes it over. */
+  private fired = new Map<string, Notification>();
   /** Result outcome ids already seen; the first list load only seeds it. */
   private announced: Set<string> | null = null;
   /** Last badge count, replayed when the base title changes. */
@@ -96,14 +98,19 @@ class Notifier {
 
   /**
    * One alert per needs-input episode for sessions no notification speaks
-   * for: prompts the server does not turn into notifications yet.
+   * for. The session's state may arrive before the notice of its prompt; that
+   * notice then takes this alert over instead of raising a second one.
    */
   reconcile(needing: SessionListItem[], covered: ReadonlySet<string> = new Set()) {
     if (!browser) return;
     const ids = new Set(needing.map((s) => s.id));
     // Re-arm sessions that stopped needing input, so the next episode notifies.
     for (const id of [...this.notified])
-      if (!ids.has(id)) this.notified.delete(id);
+      if (!ids.has(id)) {
+        this.notified.delete(id);
+        this.fired.get(id)?.close();
+        this.fired.delete(id);
+      }
 
     if (!this.enabled || this.permission !== "granted") return;
     for (const s of needing) {
@@ -112,7 +119,8 @@ class Notifier {
       if (covered.has(s.id)) continue;
       // Don't notify for a session you're already staring at.
       if (document.visibilityState === "visible" && this.#open.has(s.id)) continue;
-      this.fire(s, m.notify_needs_input_title(), s.last_message_text);
+      const shown = this.fire(s, m.notify_needs_input_title(), s.last_message_text);
+      if (shown) this.fired.set(s.id, shown);
     }
   }
 
@@ -130,6 +138,13 @@ class Notifier {
     this.alerted.set(n.id, n.repeat_count);
     if (!this.enabled || this.permission !== "granted") return;
     if (document.visibilityState === "visible" && n.session_id && this.#open.has(n.session_id)) return;
+    const already =
+      n.kind === "needs_input" && n.session_id ? this.fired.get(n.session_id) : undefined;
+    if (already && n.session_id) {
+      this.fired.delete(n.session_id);
+      this.shown.set(n.id, already);
+      return;
+    }
     const tag = n.collapse_key ?? n.id;
     const shown = this.show(n.title, n.body ?? undefined, tag, n.session_id, noticeHref(n));
     if (shown) this.shown.set(n.id, shown);
@@ -205,8 +220,12 @@ class Notifier {
     return sessionLabel(s);
   }
 
-  private fire(s: SessionListItem, title: string, detail: string | null | undefined) {
-    this.show(title, detail ? `${this.label(s)}\n${detail}` : this.label(s), s.id, s.id);
+  private fire(
+    s: SessionListItem,
+    title: string,
+    detail: string | null | undefined,
+  ): Notification | null {
+    return this.show(title, detail ? `${this.label(s)}\n${detail}` : this.label(s), s.id, s.id);
   }
 
   private show(

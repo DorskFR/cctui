@@ -70,6 +70,14 @@ export function useContextWorld() {
 
 	const name = (id: string): string =>
 		groupCols.find((c) => c.id === id)?.name ?? machines.find((x) => x.id === id)?.name ?? id.slice(0, 8);
+	/** The name of another user who owns the entry. */
+	const foreignOwner = (item: { user_id: string } | null) =>
+		item && meId && item.user_id !== meId ? ownerName(item.user_id) : null;
+	/** `name` as it reads on one entry: "my machines" are its owner's. */
+	const nameOn = (item: { user_id: string } | null) => (id: string) => {
+		const owner = id === MINE ? foreignOwner(item) : null;
+		return owner ? m.context_page_users_machines({ name: owner }) : name(id);
+	};
 	const labelName = (id: string) => labels.find((l) => l.id === id)?.name ?? id.slice(0, 8);
 	const isGroup = (id: string) => groupCols.some((c) => c.id === id);
 	const words = () => ({
@@ -105,6 +113,8 @@ export function useContextWorld() {
 			return spawn;
 		},
 		ownerName,
+		foreignOwner,
+		nameOn,
 		name,
 		labelName,
 		isGroup,

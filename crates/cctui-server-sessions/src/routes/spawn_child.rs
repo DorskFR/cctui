@@ -27,7 +27,7 @@ use cctui_server_kernel::dispatch_types::Parent;
 
 use crate::context::SessionsContext;
 use crate::error::AppError;
-use crate::followup::nests_under_parent;
+use cctui_server_kernel::takes_child_slot;
 
 /// Authenticate the caller as a daemon machine key and return its user id.
 pub async fn machine_user<S: SessionsContext>(
@@ -125,7 +125,7 @@ pub async fn live_child_count(exec: impl sqlx::PgExecutor<'_>, parent_id: &str) 
     let n: i64 = sqlx::query_scalar(concat!(
         "SELECT count(*) FROM sessions s \
          WHERE s.parent_id = $1 AND ",
-        nests_under_parent!("s"),
+        takes_child_slot!("s"),
         " AND s.status <> 'archived' \
          AND NOT EXISTS ( \
              SELECT 1 FROM stream_events e \

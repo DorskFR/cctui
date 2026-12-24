@@ -33,7 +33,8 @@ pub struct WaitingItem {
     pub ref_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
-    /// The session's name, else its folder.
+    /// The session's name, else its folder. On another user's context entry,
+    /// that user's name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_label: Option<String>,
     pub title: String,

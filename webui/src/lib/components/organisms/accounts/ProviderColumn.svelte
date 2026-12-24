@@ -17,7 +17,6 @@
 		resetRows = [],
 		usageEnabled = true,
 		canManage = false,
-		dense = false,
 		onedit,
 		onreauth
 	}: {
@@ -27,7 +26,6 @@
 		usageEnabled?: boolean;
 		canManage?: boolean;
 		/** Gauges only: the header popover has no room for models, counters or the reset button. */
-		dense?: boolean;
 		onedit?: () => void;
 		onreauth?: () => void;
 	} = $props();
@@ -55,7 +53,7 @@
 	});
 </script>
 
-<div class="column" class:dense>
+<div class="column">
 	<div class="head">
 		<span class="mark" title={providerLabel(p.provider)}>
 			<AdapterIcon provider={p.provider} size={18} />
@@ -63,14 +61,12 @@
 		<Text as="span" size="sm" weight="semibold">{providerLabel(p.provider)}</Text>
 		{#if p.managed}
 			<Text as="span" tone="faint" size="xs">{m.providers_managed()}</Text>
-		{:else if summary && !dense}
+		{:else if summary}
 			<span class="summary" title={summary}><Text as="span" tone="faint" size="xs">{summary}</Text></span>
 		{/if}
 		<ResetSoonChip rows={resetRows} />
 		<span class="spacer"></span>
-		{#if !dense}
-			<LimitResetButton providerId={p.id} enabled={usageEnabled} />
-		{/if}
+		<LimitResetButton providerId={p.id} enabled={usageEnabled} />
 		{#if canManage}
 			<IconButton
 				icon={p.header_pin ? 'pin-off' : 'pin'}
@@ -103,14 +99,12 @@
 		softLimits={p.soft_limits}
 	/>
 
-	{#if !dense}
 	<div class="stats">
 		<Text as="span" size="xs" tone="faint">{m.providers_requests({ n: compact(p.request_count) })}</Text>
 		<Text as="span" size="xs" tone="faint">
 			{m.providers_used()} <Timestamp value={p.last_used_at} mode="relative" tone="inherit" />
 		</Text>
 	</div>
-	{/if}
 </div>
 
 <style>
@@ -121,10 +115,6 @@
 		padding: var(--sp-3) var(--sp-4);
 		min-width: 0;
 		overflow: hidden;
-	}
-	.column.dense {
-		gap: var(--sp-1);
-		padding: var(--sp-2) var(--sp-3);
 	}
 	.head {
 		display: flex;

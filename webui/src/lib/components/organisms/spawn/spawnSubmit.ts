@@ -208,7 +208,6 @@ export async function spawnOnMachine(sf: SpawnForm) {
 	if (sf.followupParent) drafts.set(FOLLOWUP_ARCHIVE_SOURCE, sf.archiveSource ? '1' : '0');
 	if (result.ok) {
 		toasts.ok(m.spawn_toast_spawned());
-		if (sf.followupParent && sf.archiveSource) void sf.actions.archive(sf.followupParent);
 		sf.discardMirror();
 		sf.finish(sessionId);
 	} else if (result.timedOut) {

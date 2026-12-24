@@ -17,6 +17,12 @@ describe('splitInjected', () => {
 			'fix the bug'
 		],
 		[
+			'the children a follow-up takes over',
+			'<cctui-children as-of="14:02 UTC">\nYours now:\n- "a" 1 working\n</cctui-children>\n\ngo on',
+			[['session-context', CCTUI_TAGS.children]],
+			'go on'
+		],
+		[
 			'leading legacy name',
 			'<session-context>\ncwd: /w\n</session-context>\n\nfix the bug',
 			[['session-context', LEGACY_TAGS.sessionContext]],

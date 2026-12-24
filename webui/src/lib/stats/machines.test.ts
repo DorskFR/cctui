@@ -11,7 +11,7 @@ import {
   resourceTone,
   STALE_AFTER_MS,
   worstTone,
-} from "./resource-gauge.logic";
+} from "./machines.ts";
 
 const res = (cpu: number, mem: number, disk: number) => ({
   cpu_pct: cpu,

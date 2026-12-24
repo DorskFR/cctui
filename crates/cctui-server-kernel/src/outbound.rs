@@ -167,6 +167,27 @@ pub fn no_allowlist() -> Arc<Vec<AllowedHost>> {
     EMPTY.clone()
 }
 
+/// `host:port` entries only: a caller of the dispatch API names the URL, so a
+/// bare host would open every service on it.
+fn parse_webhook_allowlist(raw: &str) -> Vec<AllowedHost> {
+    let (exact, open): (Vec<_>, Vec<_>) =
+        parse_allowlist(raw).into_iter().partition(|a| a.port.is_some_and(|p| p > 0));
+    for entry in open {
+        tracing::warn!(host = %entry.host, "CCTUI_WEBHOOK_ALLOWED_HOSTS: ignored, needs host:port");
+    }
+    exact
+}
+
+/// Internal hosts a completion webhook may reach (`notify_url`, `reply_url`):
+/// `CCTUI_WEBHOOK_ALLOWED_HOSTS`, empty by default, read once.
+pub fn webhook_allowlist() -> Arc<Vec<AllowedHost>> {
+    static LIST: LazyLock<Arc<Vec<AllowedHost>>> = LazyLock::new(|| {
+        let raw = std::env::var("CCTUI_WEBHOOK_ALLOWED_HOSTS").unwrap_or_default();
+        Arc::new(parse_webhook_allowlist(&raw))
+    });
+    LIST.clone()
+}
+
 fn valid_label_host(h: &str) -> bool {
     h.len() <= 253
         && h.trim_end_matches('.').split('.').all(|l| {
@@ -384,6 +405,17 @@ mod tests {
         OutboundUrlError, ip_is_internal, normalize_allowlist_entry, parse_allowlist,
         permitted_addrs, validate_outbound_url,
     };
+
+    #[tokio::test]
+    async fn a_webhook_host_is_allowed_only_with_its_port() {
+        let allow = super::parse_webhook_allowlist("hooks.dev.svc:5678, 10.0.0.5, other.svc:x");
+        assert_eq!(allow, super::parse_allowlist("hooks.dev.svc:5678"));
+        validate_outbound_url("http://hooks.dev.svc:5678/w/1", &allow).await.unwrap();
+        for refused in ["http://hooks.dev.svc/w", "http://10.0.0.5:5678/", "http://other.svc:80/"] {
+            assert!(validate_outbound_url(refused, &allow).await.is_err(), "{refused}");
+        }
+        assert!(super::parse_webhook_allowlist("").is_empty());
+    }
 
     #[tokio::test]
     async fn a_guarded_connection_reaches_an_internal_host_only_when_allowlisted() {

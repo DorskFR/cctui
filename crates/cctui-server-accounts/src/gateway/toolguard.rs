@@ -209,6 +209,7 @@ const LOCAL_CCTUI_TOOLS: &[&str] = &[
     "CctuiUserActionTick",
     "CctuiAgent",
     "CctuiAgentArchive",
+    "CctuiAgentDetach",
 ];
 
 /// Matches `mcp__cctui__<Tool>` (Claude Code, and codex's namespaced call once

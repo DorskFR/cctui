@@ -4,7 +4,9 @@ import {
 	canCreate,
 	matchByName,
 	pickable,
+	postReaches,
 	remoteMembers,
+	roomsOf,
 	type Room,
 	type RoomMember
 } from './rooms';
@@ -27,6 +29,21 @@ describe('pickable', () => {
 	it('offers only live rooms', () => {
 		const rooms = [room('r1', 'wave 23'), room('r2', 'old', true)];
 		expect(pickable(rooms).map((r) => r.id)).toEqual(['r1']);
+	});
+});
+
+describe('a session in several rooms', () => {
+	const both = [room('r1', 'one'), room('r2', 'two'), room('r3', 'old', true)];
+	it('lists its live rooms', () => {
+		expect(roomsOf(both, 'a').map((r) => r.id)).toEqual(['r1', 'r2']);
+	});
+	it('is not archived with one of them', () => {
+		expect(archivableMembers(both[0], both)).toEqual([]);
+		expect(archivableMembers(both[0], [both[0], both[2]])).toHaveLength(1);
+	});
+	it('counts only live sessions as reached by a post', () => {
+		const r = { ...both[0], members: [member('a'), member('b', 'ended')] };
+		expect(postReaches(r)).toBe(1);
 	});
 });
 

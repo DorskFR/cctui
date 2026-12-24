@@ -75,7 +75,7 @@ follow-up, not part of this work — they are inert and deleting a table is not
 free.
 
 Consequence: "attach skill X to this session" is expressed as "enable plugin X",
-which is per-user rather than per-session. Per-session skill *selection* is a
+which is per-user rather than per-session. Per-session skill _selection_ is a
 genuine remaining gap and is recorded as a non-goal below.
 
 ### 2. Context items are memory notes and prompt templates.
@@ -115,7 +115,7 @@ context_items(
   which revision a session received and so a future cache has a key.
 - **Prompts fold in over time, they are not migrated now.** The existing
   `prompts` table keeps serving review prompts with its repo scoping. A prompt
-  *template* here is a different thing: a first-turn body with variables. When
+  _template_ here is a different thing: a first-turn body with variables. When
   the review flow is next touched, it can move onto `context_items` with
   `scope='label'`; forcing that migration now would break a working feature for
   tidiness.
@@ -242,14 +242,16 @@ the selection half on.
 
 ### A third kind: `rule`
 
-| | rule | memory | prompt |
-|---|---|---|---|
-| attached | always, when enabled and the filter matches — enabling it is the consent | explicit pick or profile pin; a filter match only pre-checks it | explicit pick |
-| delivery | inline in `<cctui-session-context>`, under `rules:` | staged `context.md` + pointer line | expanded into the first turn |
-| size | ≤ 4 KiB each, ≤ 16 KiB per launch | 64 KiB | 64 KiB |
+|          | rule                                                                     | memory                                                          | prompt                       |
+| -------- | ------------------------------------------------------------------------ | --------------------------------------------------------------- | ---------------------------- |
+| attached | always, when enabled and the filter matches — enabling it is the consent | explicit pick or profile pin; a filter match only pre-checks it | explicit pick                |
+| delivery | inline in `<cctui-session-context>`, under `rules:`                      | staged `context.md` + pointer line                              | expanded into the first turn |
+| size     | ≤ 4 KiB each, ≤ 16 KiB per launch                                        | 64 KiB                                                          | 64 KiB                       |
 
-Over the launch cap, rules keep their title order and the tail is dropped
-and logged by name, so the cut is the same on every launch. One renderer,
+Rules marked `must_deliver` go in first, then the others, each in title order.
+Over the launch cap the tail is left out, so the cut is the same on every
+launch; the session's preamble, the spawn preview, the session's context view
+and the answer to a save name what was left out. One renderer,
 `preamble::render_rules`, runs ahead of the staged-memory notice in the one
 context block all three harnesses deliver.
 

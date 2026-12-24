@@ -290,6 +290,9 @@ pub enum Effect {
     KillSession {
         session_id: String,
     },
+    DetachSession {
+        session_id: String,
+    },
     Fork {
         session_id: String,
         request: Box<cctui_proto::api::ForkRequest>,

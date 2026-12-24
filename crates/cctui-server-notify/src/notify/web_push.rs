@@ -308,6 +308,9 @@ const fn urgency(priority: u8) -> &'static str {
 
 /// Producers fill `title` and `body` with agent text, which must not reach a lock screen.
 fn notice_title(n: &Rendered) -> &'static str {
+    if let Some(prompt) = &n.prompt {
+        return prompt.title;
+    }
     if n.buttons.iter().any(|b| b.press == Press::Post) {
         ACTION_TITLE
     } else if n.priority >= 4 {
@@ -329,14 +332,24 @@ fn show_payload(n: &Rendered, tag: &str, renotify: bool) -> Value {
             json!({ "action": format!("a{i}"), "title": title, "url": confirm_link(&b.url) })
         })
         .collect();
-    json!({
+    let mut payload = json!({
         "type": "show",
         "title": notice_title(n),
         "tag": tag,
         "renotify": renotify,
         "data": { "url": n.link },
         "actions": actions,
-    })
+    });
+    // Ids only: the browser reads the command with its own sign-in and offers
+    // the buttons once it can show what they approve.
+    if let Some(a) = n.prompt.as_ref().and_then(|p| p.answer.as_ref()) {
+        payload["prompt"] = json!({
+            "notification": a.notification_id,
+            "session": a.session_id,
+            "request": a.request_id,
+        });
+    }
+    payload
 }
 
 /// Closes the shown notice; a browser that must show every push (iOS) shows `title`.

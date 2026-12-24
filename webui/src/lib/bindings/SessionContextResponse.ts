@@ -12,4 +12,8 @@ rules: Array<AttachedContextRef>,
 /**
  * The memories granted at spawn or attached since.
  */
-memories: Array<AttachedContextRef>, };
+memories: Array<AttachedContextRef>, 
+/**
+ * Rules that applied to the latest launch but did not fit.
+ */
+dropped: Array<AttachedContextRef>, };

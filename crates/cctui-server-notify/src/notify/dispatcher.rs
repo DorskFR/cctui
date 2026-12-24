@@ -9,6 +9,7 @@ use uuid::Uuid;
 use super::channel::{
     Button, Capabilities, Channels, Endpoint, Press, ProviderRef, Rendered, SendError,
 };
+use super::prompts::{PromptAnswer, PromptPush, headline};
 use super::store::{Edge, UPDATE_THROTTLE_SECS, priority_for_severity, transition};
 use super::tokens;
 use cctui_server_kernel::config::Config;
@@ -39,7 +40,7 @@ const CLAIM_SQL: &str = "\
                   d.attempts, d.provider_ref, d.next_attempt_at, d.claim_token) \
     SELECT c.id, c.notification_id, c.channel, c.endpoint_id, c.op, c.state, c.attempts, \
            c.provider_ref, c.next_attempt_at AS lease, c.claim_token, n.title, n.body, \
-           n.severity, n.tags, n.actions, n.session_id, n.repeat_count, n.subject_kind, \
+           n.kind, n.severity, n.tags, n.actions, n.session_id, n.repeat_count, n.subject_kind, \
            n.subject_id, n.anchor_seq, \
            e.config AS endpoint_config, e.enabled AS endpoint_enabled \
     FROM claimed c \
@@ -60,6 +61,7 @@ struct Due {
     claim_token: Uuid,
     title: String,
     body: Option<String>,
+    kind: String,
     severity: String,
     tags: Option<String>,
     actions: serde_json::Value,
@@ -82,7 +84,26 @@ impl Due {
             tags: self.tags.clone(),
             link: None,
             buttons: Vec::new(),
+            prompt: self.prompt(),
         }
+    }
+
+    fn prompt(&self) -> Option<PromptPush> {
+        if self.kind != super::kind::NEEDS_INPUT {
+            return None;
+        }
+        let kind = self.subject_kind.as_deref().unwrap_or_default();
+        let answer = self
+            .actions
+            .as_array()
+            .filter(|a| !a.is_empty())
+            .and_then(|_| self.session_id.clone().zip(self.subject_id.clone()))
+            .map(|(session_id, request_id)| PromptAnswer {
+                notification_id: self.notification_id,
+                session_id,
+                request_id,
+            });
+        Some(PromptPush { title: headline(kind, false), answer })
     }
 
     fn target(&self) -> Target<'_> {

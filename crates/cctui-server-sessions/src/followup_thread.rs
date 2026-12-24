@@ -5,8 +5,8 @@ use sqlx::PgPool;
 
 use cctui_proto::injected::{InjectedKind, split_injected};
 use cctui_proto::thread::{
-    FollowupReason, InjectedFlag, ThreadConversationPage, ThreadCursor, ThreadEntry,
-    ThreadGeneration,
+    ChildrenHandedOver, FollowupReason, InjectedFlag, ThreadConversationPage, ThreadCursor,
+    ThreadEntry, ThreadGeneration,
 };
 
 use crate::context::SessionsContext;
@@ -88,6 +88,10 @@ fn marker(prev: &Member, generation: &Member) -> ThreadEntry {
         at: generation.registered_at,
         reason: meta("followup_reason").and_then(FollowupReason::parse),
         instruction: meta("followup_instruction").map(str::to_owned),
+        children: generation
+            .metadata
+            .get(crate::handover::METADATA_KEY)
+            .and_then(|v| <ChildrenHandedOver as serde::Deserialize>::deserialize(v).ok()),
     }
 }
 

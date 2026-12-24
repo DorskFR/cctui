@@ -11,7 +11,7 @@ use crate::state::AppState;
 use cctui_server_kernel::auth::AuthContext;
 use cctui_server_kernel::error::AppError;
 
-const HAND_OVER_WAIT: std::time::Duration = std::time::Duration::from_mins(10);
+const HAND_OVER_WAIT_SECS: i64 = 600;
 const HAND_OVER_LOOK: std::time::Duration = std::time::Duration::from_secs(1);
 
 impl VoiceContext for AppState {
@@ -41,8 +41,9 @@ impl VoiceContext for AppState {
             Err(AppError::Status(StatusCode::CONFLICT, _)) => None,
             Err(e) => return Err(e),
         };
+        let kept = store(&self.pool, session_id, &content, op).await?;
         // Not in the voice socket: it may close before the follow-up is there.
-        tokio::spawn(hand_over(self.clone(), session_id.to_owned(), content, op));
+        tokio::spawn(hand_over(self.clone(), kept));
         Ok(Delivery::Handed)
     }
 
@@ -119,30 +120,166 @@ async fn destination(
     })
 }
 
+/// Keeps the message until the follow-up is there or has failed, in the
+/// database: a restart in between must not lose it.
+async fn store(
+    pool: &sqlx::PgPool,
+    session_id: &str,
+    content: &str,
+    op: Option<Uuid>,
+) -> Result<Uuid, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO voice_handovers (session_id, followup_id, content) VALUES ($1, $2, $3) \
+         RETURNING id",
+    )
+    .bind(session_id)
+    .bind(op)
+    .bind(content)
+    .fetch_one(pool)
+    .await
+}
+
+/// The words of a kept message, for one looker at a time. It stays kept until
+/// it was sent: a looker that dies leaves it to the next one.
+async fn lease(pool: &sqlx::PgPool, kept: Uuid) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "UPDATE voice_handovers SET leased_until = now() + interval '1 minute' \
+          WHERE id = $1 AND (leased_until IS NULL OR leased_until < now()) RETURNING content",
+    )
+    .bind(kept)
+    .fetch_optional(pool)
+    .await
+}
+
+async fn unlease(pool: &sqlx::PgPool, kept: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE voice_handovers SET leased_until = NULL WHERE id = $1")
+        .bind(kept)
+        .execute(pool)
+        .await
+        .map(drop)
+}
+
+async fn forget(pool: &sqlx::PgPool, kept: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM voice_handovers WHERE id = $1")
+        .bind(kept)
+        .execute(pool)
+        .await
+        .map(drop)
+}
+
+#[derive(sqlx::FromRow)]
+struct Kept {
+    id: Uuid,
+    session_id: String,
+    followup_id: Option<Uuid>,
+    overdue: bool,
+    given_up: bool,
+}
+
+const KEPT_SQL: &str = "SELECT id, session_id, followup_id, \
+     created_at < now() - $1::bigint * interval '1 second' AS overdue, \
+     created_at < now() - interval '1 hour' AS given_up FROM voice_handovers";
+
+/// Delivers the message once its place is known. False while it is still kept:
+/// the follow-up is starting, or nobody took the message yet.
+async fn settle(state: &AppState, kept: &Kept) -> Result<bool, sqlx::Error> {
+    let to = match destination(&state.pool, &kept.session_id, kept.followup_id).await? {
+        Destination::Session(to) => Some(to),
+        Destination::There => None,
+        Destination::Later if !kept.overdue => return Ok(false),
+        Destination::Later => {
+            tracing::warn!(session_id = %kept.session_id, "voice: the follow-up is still not there");
+            kept.followup_id.is_none().then(|| kept.session_id.clone())
+        }
+    };
+    let Some(to) = to else {
+        forget(&state.pool, kept.id).await?;
+        return Ok(true);
+    };
+    if kept.given_up {
+        tracing::error!(session_id = %to, "voice: a kept message could not be delivered");
+        forget(&state.pool, kept.id).await?;
+        return Ok(true);
+    }
+    let Some(content) = lease(&state.pool, kept.id).await? else { return Ok(false) };
+    if send(state, &to, kept.id, content).await? {
+        forget(&state.pool, kept.id).await?;
+        return Ok(true);
+    }
+    unlease(&state.pool, kept.id).await?;
+    Ok(false)
+}
+
+/// Sends under the id of the kept message, so that a server that died between
+/// the send and [`forget`] does not make it two.
+async fn send(
+    state: &AppState,
+    to: &str,
+    kept: Uuid,
+    content: String,
+) -> Result<bool, sqlx::Error> {
+    use cctui_server_sessions::turn_dedupe::{self, Claim};
+    let token = match turn_dedupe::claim(&state.pool, to, kept).await? {
+        Claim::Granted { token } => token,
+        Claim::AlreadyDispatched { .. } => return Ok(true),
+        Claim::InFlight => return Ok(false),
+    };
+    let (command_id, sent) =
+        cctui_server_sessions::ws::dispatch_reply(state, to, content, None, Some(kept)).await;
+    match sent {
+        Ok(()) => {
+            turn_dedupe::confirm(&state.pool, to, kept, token, command_id).await?;
+            Ok(true)
+        }
+        Err(err) => {
+            tracing::warn!(session_id = %to, %err, "voice: a kept message was not delivered yet");
+            turn_dedupe::release(&state.pool, to, kept, token).await?;
+            Ok(false)
+        }
+    }
+}
+
 /// Sees to it that a message is delivered once, whatever becomes of the
-/// follow-up.
-async fn hand_over(state: AppState, session_id: String, content: String, op: Option<Uuid>) {
-    let deadline = tokio::time::Instant::now() + HAND_OVER_WAIT;
-    let to = loop {
-        match destination(&state.pool, &session_id, op).await {
-            Ok(Destination::There) => return,
-            Ok(Destination::Session(to)) => break to,
-            Ok(Destination::Later) if tokio::time::Instant::now() < deadline => {}
-            Ok(Destination::Later) => {
-                tracing::warn!(%session_id, "voice: the follow-up is still not there");
-                if op.is_some() {
-                    return;
-                }
-                break session_id.clone();
-            }
-            Err(err) => tracing::warn!(%session_id, %err, "voice: could not look for a follow-up"),
+/// follow-up. [`sweep`] goes on with it when this process ends first.
+async fn hand_over(state: AppState, kept: Uuid) {
+    loop {
+        let row: Result<Option<Kept>, sqlx::Error> =
+            sqlx::query_as(sqlx::AssertSqlSafe(format!("{KEPT_SQL} WHERE id = $2")))
+                .bind(HAND_OVER_WAIT_SECS)
+                .bind(kept)
+                .fetch_optional(&state.pool)
+                .await;
+        let done = match row {
+            Ok(Some(row)) => settle(&state, &row).await,
+            Ok(None) => return,
+            Err(err) => Err(err),
+        };
+        match done {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(err) => tracing::warn!(%kept, %err, "voice: could not look for a follow-up"),
         }
         tokio::time::sleep(HAND_OVER_LOOK).await;
-    };
-    let (_, sent) =
-        cctui_server_sessions::ws::dispatch_reply(&state, &to, content, None, None).await;
-    if let Err(err) = sent {
-        tracing::warn!(session_id = %to, %err, "voice: a message for a follow-up was not delivered");
+    }
+}
+
+/// The messages a server that is gone left behind.
+pub async fn sweep(state: &AppState) {
+    let left: Result<Vec<Kept>, sqlx::Error> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "{KEPT_SQL} WHERE created_at < now() - interval '5 seconds' ORDER BY created_at LIMIT 100"
+    )))
+    .bind(HAND_OVER_WAIT_SECS)
+    .fetch_all(&state.pool)
+    .await;
+    match left {
+        Ok(left) => {
+            for kept in &left {
+                if let Err(err) = settle(state, kept).await {
+                    tracing::warn!(kept = %kept.id, %err, "voice: a kept message stays kept");
+                }
+            }
+        }
+        Err(err) => tracing::warn!(%err, "voice: could not read the kept messages"),
     }
 }
 
@@ -242,6 +379,72 @@ mod tests {
         let named: Vec<(String, bool)> =
             roster(&pool, me).await.unwrap().into_iter().map(|s| (s.name, s.helper)).collect();
         assert_eq!(named, [("Backlog".to_owned(), false), ("Garden".to_owned(), true)]);
+    }
+
+    /// Nothing in this process waits for the message: it was kept by a server
+    /// that restarted while the follow-up was starting.
+    #[tokio::test]
+    async fn a_message_kept_through_a_restart_is_delivered_once() {
+        let Some(url) = crate::routes::gateway::test_db_url("voice_kept") else { return };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&url)
+            .await
+            .expect("connect test db");
+        let state = AppState::for_test(pool.clone());
+        let (_, id) = cctui_server_sessions::routes::daemon::test_support::seed_session(
+            &pool,
+            "claude-code",
+            "anthropic",
+        )
+        .await;
+        let machine: Uuid = sqlx::query_scalar("SELECT machine_uuid FROM sessions WHERE id = $1")
+            .bind(&id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let op: Uuid = sqlx::query_scalar(
+            "INSERT INTO session_followup_ops \
+               (idempotency_key, command_id, source_session_id, reason, instruction, \
+                archive_source, state) \
+             VALUES ('k', gen_random_uuid(), $1, 'auto', '', true, 'pending') RETURNING id",
+        )
+        .bind(&id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let kept = store(&pool, &id, "water the plants", Some(op)).await.unwrap();
+        sqlx::query(
+            "UPDATE voice_handovers SET created_at = now() - interval '1 minute' WHERE id = $1",
+        )
+        .bind(kept)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let kept_still = async || -> bool {
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM voice_handovers WHERE id = $1)")
+                .bind(kept)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        };
+        sweep(&state).await;
+        assert!(kept_still().await, "it waits while the follow-up is starting");
+
+        sqlx::query("UPDATE session_followup_ops SET state = 'failed' WHERE id = $1")
+            .bind(op)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sweep(&state).await;
+        assert!(kept_still().await, "the machine is away: nothing is lost");
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        state.bus.register_daemon(machine, Uuid::new_v4(), tx);
+        tokio::join!(sweep(&state), sweep(&state));
+        let sent = format!("{:?}", rx.try_recv().expect("it goes back to the session"));
+        assert!(sent.contains("water the plants"), "{sent}");
+        assert!(rx.try_recv().is_err(), "sent once");
+        assert!(!kept_still().await);
     }
 
     #[tokio::test]

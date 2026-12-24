@@ -32,8 +32,8 @@ describe('resolveParams', () => {
 describe('response coercion', () => {
 	it('turns a missing or foreign body into empty lists', () => {
 		for (const body of [undefined, null, [], {}, 'nope', { rules: 3 }]) {
-			expect(asResolved(body)).toEqual({ rules: [], memories: [] });
-			expect(asSessionContext(body)).toEqual({ rules: [], memories: [] });
+			expect(asResolved(body)).toEqual({ rules: [], memories: [], dropped: [], total_bytes: 0, max_bytes: 0 });
+			expect(asSessionContext(body)).toEqual({ rules: [], memories: [], dropped: [] });
 			expect(asAttached(body)).toEqual({ attached: [], unknown: [] });
 		}
 		expect(asItems({})).toEqual([]);

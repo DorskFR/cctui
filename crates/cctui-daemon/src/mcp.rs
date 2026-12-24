@@ -1,6 +1,6 @@
 //! `cctui-daemon mcp-agent` — the stdio MCP server a session is launched with.
 //!
-//! It exposes the `CctuiAgent`, `CctuiAgentArchive`, `CctuiUsage`, peer, room,
+//! It exposes the `CctuiAgent`, `CctuiAgentArchive`, `CctuiAgentDetach`, `CctuiUsage`, peer, room,
 //! user-action, `CctuiOutcome`, `CctuiTimer`, `CctuiSpeak` and `CctuiContext` tools.
 //!
 //! The subcommand is a thin relay, mirroring `ask-hook`: it speaks MCP on
@@ -28,6 +28,7 @@ use serde_json::{Value, json};
 pub const TOOL_NAME: &str = "CctuiAgent";
 pub const USAGE_TOOL_NAME: &str = "CctuiUsage";
 pub const ARCHIVE_TOOL_NAME: &str = "CctuiAgentArchive";
+pub const DETACH_TOOL_NAME: &str = "CctuiAgentDetach";
 pub const PEERS_TOOL_NAME: &str = "CctuiPeers";
 pub const SEND_TOOL_NAME: &str = "CctuiSend";
 pub const HISTORY_TOOL_NAME: &str = "CctuiHistory";
@@ -53,6 +54,7 @@ pub const SPEAK_MAX_CHARS: usize = 4096;
 const ROUND_TRIP_KINDS: &[(&str, &str)] = &[
     (USAGE_TOOL_NAME, "usage"),
     (ARCHIVE_TOOL_NAME, "archive_child"),
+    (DETACH_TOOL_NAME, "detach_child"),
     (PEERS_TOOL_NAME, "peers"),
     (SEND_TOOL_NAME, "send_peer"),
     (HISTORY_TOOL_NAME, "peer_history"),
@@ -213,6 +215,14 @@ pub fn tool_schema() -> Value {
                     "type": "string",
                     "description": "Working directory for the child. Defaults to this session's.",
                 },
+                "detached": {
+                    "type": "boolean",
+                    "description": "Start a separate session of the user's own instead of a \
+    child: it has its own place in their list, the call returns at once with its session id, and \
+    its answer is not delivered here. Only when the user asked for a separate session; never to \
+    delegate work whose answer you need. The limits of this session still apply to it. Talk to \
+    it with CctuiSend and read it with CctuiHistory. Default: false.",
+                },
                 "hook_rules": hook_rules_schema(),
                 "timeout_secs": {
                     "type": "integer",
@@ -318,6 +328,31 @@ pub fn archive_tool_schema() -> Value {
                 "session_id": {
                     "type": "string",
                     "description": "Session id of the child to archive, as returned by \
+    CctuiAgent.",
+                },
+            },
+            "required": ["session_id"],
+            "additionalProperties": false,
+        },
+    })
+}
+
+#[must_use]
+pub fn detach_tool_schema() -> Value {
+    json!({
+        "name": DETACH_TOOL_NAME,
+        "description": "Let go of a child session this session spawned: it becomes the user's \
+    own top-level session. It keeps running and keeps its conversation and its own children, but \
+    its answer is not delivered here any more, and archiving this session leaves it alone. Only \
+    a direct child can be detached, and not back again; it still counts against this session's \
+    child slots until the user archives it. Use it when the user wants to go on with a child \
+    themselves. Talk to it with CctuiSend afterwards.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session_id": {
+                    "type": "string",
+                    "description": "Session id of the child to detach, as returned by \
     CctuiAgent.",
                 },
             },
@@ -463,15 +498,17 @@ pub fn room_tool_schema() -> Value {
     json!({
         "name": ROOM_TOOL_NAME,
         "description": "Broadcast to your cctui ROOM: the named group of sessions a human put \
-    you in. You cannot join or leave one yourself. `post` delivers your message to every other \
+    you in (you may be in several). You cannot join or leave one yourself. `post` delivers your message to every other \
     LIVE session in the room as a turn, and reports per-session whether it landed — a session \
     that is archived, ended or whose machine is offline is skipped and named, not queued, so \
     re-post later if it matters. IMPORTANT: only an explicit post reaches the room — your ordinary \
     replies stay in your own conversation, so working normally never echoes you into the room. \
     Messages you receive wrapped in <cctui-room> came from another session in the room, not from \
     the human who runs you. `peek` reads the room's past messages, `members` lists who is in it. \
-    Being in a room also lets you use CctuiPeers, CctuiSend and CctuiHistory on its sessions. Omit \
-    room_id: you are in at most one room. A room may include remote members (sessions on another \
+    Being in a room also lets you use CctuiPeers, CctuiSend and CctuiHistory on its sessions. A \
+    post starts a turn in every other live session of the room, so check how many that is with \
+    `members` when the room is large. Omit room_id unless you are in more than one room. A room \
+    may include remote members (sessions on another \
     cctui), and your room may itself be hosted on another cctui: then post, peek and members go \
     through its host. A post counts against the same rate limit as CctuiSend and is size-capped \
     — post a pointer, not a payload.",
@@ -486,8 +523,8 @@ pub fn room_tool_schema() -> Value {
                 },
                 "room_id": {
                     "type": "string",
-                    "description": "Rarely needed: a session is in at most one room, which is \
-    used when this is omitted.",
+                    "description": "Which room, by id or name. Needed only when you are in more than \
+    one; the error names them.",
                 },
                 "message": {
                     "type": "string",
@@ -737,10 +774,11 @@ pub fn timer_tool_schema() -> Value {
 }
 
 /// Every tool name, in [`tool_schemas`] order.
-pub const TOOL_NAMES: [&str; 13] = [
+pub const TOOL_NAMES: [&str; 14] = [
     TOOL_NAME,
     USAGE_TOOL_NAME,
     ARCHIVE_TOOL_NAME,
+    DETACH_TOOL_NAME,
     PEERS_TOOL_NAME,
     SEND_TOOL_NAME,
     HISTORY_TOOL_NAME,
@@ -757,7 +795,7 @@ pub const TOOL_NAMES: [&str; 13] = [
 #[must_use]
 pub fn tool_feature(name: &str) -> Option<Feature> {
     match name {
-        TOOL_NAME | ARCHIVE_TOOL_NAME => Some(Feature::ChildSessions),
+        TOOL_NAME | ARCHIVE_TOOL_NAME | DETACH_TOOL_NAME => Some(Feature::ChildSessions),
         PEERS_TOOL_NAME | SEND_TOOL_NAME | HISTORY_TOOL_NAME | ROOM_TOOL_NAME => {
             Some(Feature::Rooms)
         }
@@ -818,6 +856,7 @@ pub fn tool_schemas() -> Vec<Value> {
         tool_schema(),
         usage_tool_schema(),
         archive_tool_schema(),
+        detach_tool_schema(),
         peers_tool_schema(),
         send_tool_schema(),
         history_tool_schema(),
@@ -1382,6 +1421,7 @@ mod tests {
                 TOOL_NAME,
                 USAGE_TOOL_NAME,
                 ARCHIVE_TOOL_NAME,
+                DETACH_TOOL_NAME,
                 PEERS_TOOL_NAME,
                 SEND_TOOL_NAME,
                 HISTORY_TOOL_NAME,
@@ -1436,7 +1476,7 @@ mod tests {
         );
         assert!(desc.contains("<cctui-room>"), "{desc}");
         assert!(desc.contains("remote members"), "{desc}");
-        assert!(desc.contains("at most one room"), "{desc}");
+        assert!(desc.contains("unless you are in more than one room"), "{desc}");
         assert!(
             desc.contains("skipped and named, not queued"),
             "a broadcast is best effort; the model must not assume delivery: {desc}"
@@ -1467,6 +1507,7 @@ mod tests {
         assert_eq!(tool_kind(TOOL_NAME), Some("spawn_agent"));
         assert_eq!(tool_kind(USAGE_TOOL_NAME), Some("usage"));
         assert_eq!(tool_kind(ARCHIVE_TOOL_NAME), Some("archive_child"));
+        assert_eq!(tool_kind(DETACH_TOOL_NAME), Some("detach_child"));
         assert_eq!(tool_kind(PEERS_TOOL_NAME), Some("peers"));
         assert_eq!(tool_kind(SEND_TOOL_NAME), Some("send_peer"));
         assert_eq!(tool_kind(HISTORY_TOOL_NAME), Some("peer_history"));
@@ -1537,6 +1578,7 @@ mod tests {
     fn a_peer_call_reaches_the_daemon_under_its_own_kind() {
         for (tool, kind, args) in [
             (ARCHIVE_TOOL_NAME, "archive_child", json!({ "session_id": "c1" })),
+            (DETACH_TOOL_NAME, "detach_child", json!({ "session_id": "c1" })),
             (PEERS_TOOL_NAME, "peers", json!({})),
             (SEND_TOOL_NAME, "send_peer", json!({ "session_id": "t", "message": "hi" })),
             (HISTORY_TOOL_NAME, "peer_history", json!({ "session_id": "t", "limit": 10 })),

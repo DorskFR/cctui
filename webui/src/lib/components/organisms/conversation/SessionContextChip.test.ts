@@ -36,7 +36,8 @@ describe('SessionContextChip', () => {
 				entry('r1', 'rule', 'Everywhere', 'all_machines'),
 				entry('r2', 'rule', 'Pinned', 'this_machine')
 			],
-			memories: [entry('m1', 'memory', 'Notes', 'attached')]
+			memories: [entry('m1', 'memory', 'Notes', 'attached')],
+			dropped: []
 		};
 		comp = mount(SessionContextChip, {
 			target: document.body,

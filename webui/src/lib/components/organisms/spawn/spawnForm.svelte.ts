@@ -487,7 +487,8 @@ export class SpawnForm {
 			this.spawnProvider,
 			envMap(this.envRows),
 			this.followupParent,
-			this.selectedProfileId
+			this.selectedProfileId,
+			this.archiveSource
 		);
 		if (!this.canLabel) delete body.label_ids;
 		return body;

@@ -101,6 +101,7 @@ pub fn macro_spawn_body(mac: &MacroSpec) -> SpawnRequest {
         spawn_capability: None,
         relation: None,
         parent_session_id: None,
+        archive_source: false,
         context: None,
         profile_id: None,
     }

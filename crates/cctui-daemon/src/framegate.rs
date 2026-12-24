@@ -237,6 +237,7 @@ mod tests {
                 Feature::Previews,
                 down(json!({ "type": "preview_closed", "session_id": "s", "port": 5173 })),
             ),
+            (Feature::ChildSessions, down(json!({ "type": "child_owner", "child": "s" }))),
             (Feature::Previews, down(json!({ "type": "preview_chunk", "stream_id": "x" }))),
             (Feature::Previews, down(json!({ "type": "preview_abort", "stream_id": "x" }))),
         ]
@@ -302,6 +303,7 @@ mod tests {
                 DaemonFrameDown::RunUpdateHook { .. }
                 | DaemonFrameDown::HarnessUpdatePolicy { .. }
                 | DaemonFrameDown::DrainRestart { .. }
+                | DaemonFrameDown::ChildOwner { .. }
                 | DaemonFrameDown::PreviewOpened { .. }
                 | DaemonFrameDown::PreviewClosed { .. }
                 | DaemonFrameDown::PreviewChunk(_)

@@ -1,5 +1,6 @@
 import type { MachineResourcesRow } from "@bindings/MachineResourcesRow";
 import type { MachineResources } from "@bindings/MachineResources";
+import { m } from "#lib/paraglide/messages.js";
 
 /** Fill tone of one resource bar: green with room to spare, orange when it
  *  gets tight, red when it is about to hit the wall. `unknown` when the
@@ -35,17 +36,32 @@ export function worstTone(
     resourceTone(r.mem_pct),
     resourceTone(r.disk_pct),
   ];
-  return tones.reduce(
-    (a, b) => (TONE_RANK[b] > TONE_RANK[a] ? b : a),
-    "unknown",
-  );
+  return worstOf(tones);
 }
+
+export const worstOf = (tones: readonly ResourceTone[]): ResourceTone =>
+  tones.reduce((a, b) => (TONE_RANK[b] > TONE_RANK[a] ? b : a), "unknown");
 
 /** Rounded 0..100 for a bar width, null when unknown. */
 export function pctOf(v: number | null | undefined): number | null {
   if (v === null || v === undefined || !Number.isFinite(v)) return null;
   return Math.max(0, Math.min(100, Math.round(v)));
 }
+
+export function pctText(v: number | null | undefined): string {
+  const p = pctOf(v);
+  return p === null ? "?" : `${p}%`;
+}
+
+/** "CPU 12% · Mem 40% · Disk 71%". */
+export const resourceSummary = (r: MachineResources): string =>
+  [
+    [m.resource_gauge_cpu(), r.cpu_pct],
+    [m.resource_gauge_mem(), r.mem_pct],
+    [m.resource_gauge_disk(), r.disk_pct],
+  ]
+    .map(([label, pct]) => `${label} ${pctText(pct as number | null)}`)
+    .join(" · ");
 
 /** What the strip calls the machine: its operator display name, else its
  *  enrolled hostname. */
@@ -108,3 +124,12 @@ export function isStale(
   const t = Date.parse(updatedAt);
   return !Number.isFinite(t) || now - t > STALE_AFTER_MS;
 }
+
+/** The machine's worst bar, `unknown` once its figures are old. */
+export const machineTone = (
+  row: Pick<MachineResourcesRow, "resources" | "updated_at">,
+  now: number,
+): ResourceTone =>
+  !row.resources || isStale(row.updated_at, now)
+    ? "unknown"
+    : worstTone(row.resources);

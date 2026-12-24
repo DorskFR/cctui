@@ -158,6 +158,7 @@ pub fn build_spawn_body(
         spawn_capability: None,
         relation: followup_parent.map(|_| FOLLOWUP_RELATION.to_owned()),
         parent_session_id: followup_parent.map(str::to_owned),
+        archive_source: false,
         context: Some(SpawnContext {
             items: fields.context_items.clone(),
             auto: fields.context_auto,

@@ -317,6 +317,8 @@ export type * from './RevokeKeysResponse';
 export type * from './RoomLimitInfo';
 export type * from './RoomLimitRequest';
 export type * from './RotateResponse';
+export type * from './RuleOverflow';
+export type * from './SavedContextItem';
 export type * from './ScanCategory';
 export type * from './ScanSample';
 export type * from './ScheduleLaunchRequest';

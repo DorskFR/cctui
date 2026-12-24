@@ -17,7 +17,7 @@ pub const DISPATCH_SUBJECT: &str = "dispatch";
 
 pub type Closed = (NotificationRecord, Option<Uuid>);
 
-async fn session_owner<'e>(
+pub(super) async fn session_owner<'e>(
     conn: impl PgExecutor<'e>,
     session_id: &str,
 ) -> sqlx::Result<Option<Uuid>> {

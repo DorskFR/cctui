@@ -7,6 +7,8 @@ const SHARE_PATH = '/share';
 const SHARE_CACHE = 'cctui-share';
 const SHARE_STASH = '/__share/';
 const SHARE_FIELDS = ['title', 'text', 'url'];
+const API = '/api/v1';
+const LOOKUP_MS = 4000;
 
 let shellName = null;
 let syncing = null;
@@ -33,6 +35,67 @@ function parse(event) {
 	} catch {
 		return null;
 	}
+}
+
+/** The prompt in full, read with the sign-in this browser has. Null when it is
+ *  signed out or offline, or when the whole command cannot be shown: nothing is
+ *  approved unread. */
+async function readPrompt(prompt) {
+	const abort = new AbortController();
+	const timer = setTimeout(() => abort.abort(), LOOKUP_MS);
+	try {
+		const res = await fetch(`${API}/waiting`, {
+			credentials: 'include',
+			cache: 'no-store',
+			signal: abort.signal
+		});
+		if (!res.ok) return null;
+		const { items } = await res.json();
+		const item = items.find(
+			(i) =>
+				i.kind === 'permission' && i.session_id === prompt.session && i.ref_id === prompt.request
+		);
+		return item && item.detail && !item.cut ? item : null;
+	} catch {
+		return null;
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+async function showPrompt(msg) {
+	const item = await readPrompt(msg.prompt);
+	if (!item) return show(msg);
+	return self.registration.showNotification(msg.title || FALLBACK_TITLE, {
+		body: [item.session_label, `${item.title}: ${item.detail}`].filter(Boolean).join('\n'),
+		tag: msg.tag || undefined,
+		renotify: Boolean(msg.renotify && msg.tag),
+		data: { url: msg.data && msg.data.url, actions: {}, notice: msg.prompt.notification },
+		actions: [
+			{ action: 'allow', title: 'Allow' },
+			{ action: 'deny', title: 'Deny' }
+		]
+	});
+}
+
+/** False when the answer was not taken; the session then has to be opened. */
+async function answerPrompt(notice, action) {
+	try {
+		const res = await fetch(`${API}/notifications/${encodeURIComponent(notice)}/act`, {
+			method: 'POST',
+			credentials: 'include',
+			headers: { 'content-type': 'application/json' },
+			body: JSON.stringify({ action, note: null, channel: 'web' })
+		});
+		// 409: answered somewhere else in the meantime.
+		return res.ok || res.status === 409;
+	} catch {
+		return false;
+	}
+}
+
+async function onAnswer(data, action) {
+	if (!(await answerPrompt(data.notice, action))) await focusOrOpen(data.url);
 }
 
 function show(msg) {
@@ -171,12 +234,16 @@ self.addEventListener('fetch', (event) => {
 self.addEventListener('push', (event) => {
 	const msg = parse(event);
 	if (!msg) return;
-	event.waitUntil(msg.type === 'close' ? close(msg) : show(msg));
+	event.waitUntil(msg.type === 'close' ? close(msg) : msg.prompt ? showPrompt(msg) : show(msg));
 });
 
 self.addEventListener('notificationclick', (event) => {
 	event.notification.close();
 	const data = event.notification.data || {};
+	if (data.notice && (event.action === 'allow' || event.action === 'deny')) {
+		event.waitUntil(onAnswer(data, event.action));
+		return;
+	}
 	const link = event.action && data.actions ? data.actions[event.action] : null;
 	event.waitUntil(focusOrOpen(link || data.url));
 });

@@ -158,7 +158,7 @@ const CANDIDATES_SQL: &str = concat!(
          UNION ALL \
          SELECT up.leaf, p.id, p.parent_id, p.metadata->>'relation', up.depth + 1 \
            FROM up JOIN sessions p ON p.id = up.parent_id \
-          WHERE COALESCE(up.relation, '') NOT IN ('fork', 'followup') AND up.depth < $5 \
+          WHERE COALESCE(up.relation, '') NOT IN ('fork', 'followup', 'detached') AND up.depth < $5 \
      ), origin AS ( \
          SELECT DISTINCT ON (up.leaf) up.leaf, r.profile \
            FROM up LEFT JOIN dispatch_records r ON r.session_id = up.node \

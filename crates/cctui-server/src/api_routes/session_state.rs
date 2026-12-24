@@ -88,6 +88,14 @@ pub(super) fn register(r: Routes) -> Routes {
             Authn::Bearer,
             sess_write(),
         );
+    let r = r.add(
+        &[Method::POST],
+        "/sessions/{id}/detach",
+        "Detach a child session from its parent.",
+        post(cctui_server_sessions::detach::detach_session::<crate::state::AppState>),
+        Authn::Bearer,
+        sess_write(),
+    );
     register_policies(r)
 }
 

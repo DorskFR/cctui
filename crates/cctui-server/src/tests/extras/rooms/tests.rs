@@ -1,8 +1,11 @@
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
 use cctui_proto::api::settings::RoomLimitRequest;
-use cctui_server_extras::routes::rooms::{SetRoomRequest, set_session_room};
+use cctui_server_extras::routes::rooms::{
+    ClearRoomQuery, SetRoomRequest, UpdateRoomRequest, clear_session_room, set_session_room,
+    update_room,
+};
 use cctui_server_kernel::auth::{AuthContext, Scope};
 use cctui_server_kernel::error::AppError;
 use sqlx::PgPool;
@@ -55,7 +58,11 @@ async fn session(f: &Fixture) -> String {
 }
 
 async fn join(f: &Fixture, id: &str) -> Result<Uuid, AppError> {
-    let req = SetRoomRequest { room_id: None, name: Some("wave".into()) };
+    enter(f, id, "wave", false).await
+}
+
+async fn enter(f: &Fixture, id: &str, room: &str, add: bool) -> Result<Uuid, AppError> {
+    let req = SetRoomRequest { room_id: None, name: Some(room.into()), add };
     let Json(out) = set_session_room(
         State(f.state.clone()),
         Extension(f.ctx.clone()),
@@ -152,5 +159,104 @@ async fn a_followup_takes_its_parents_place_and_may_post() {
     let members: Vec<&str> = held.members.iter().map(|m| m.session_id.as_str()).collect();
     assert_eq!(members, [next.as_str()]);
     assert!(check_sender(&held, Some(&next)).is_ok());
+    cleanup(&f).await;
+}
+
+async fn rooms_of(f: &Fixture, id: &str) -> Vec<Uuid> {
+    rooms_of_session(&f.pool, id).await.unwrap().into_iter().map(|(id, _)| id).collect()
+}
+
+async fn first_room(f: &Fixture, id: &str) -> Option<Uuid> {
+    sqlx::query_scalar("SELECT room_id FROM sessions WHERE id = $1")
+        .bind(id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_coordinator_leads_two_rooms_and_outlives_the_end_of_one() {
+    let Some(f) = fixture("room_several").await else { return };
+    let (lead, a, b) = (session(&f).await, session(&f).await, session(&f).await);
+    let one = enter(&f, &lead, "team one", false).await.unwrap();
+    let two = enter(&f, &lead, "team two", true).await.unwrap();
+    enter(&f, &a, "team one", false).await.unwrap();
+    enter(&f, &b, "team two", false).await.unwrap();
+    assert_eq!(rooms_of(&f, &lead).await, [one, two]);
+    assert_eq!(first_room(&f, &lead).await, Some(one), "what an older server reads");
+
+    let reach = |x: &str, y: &str| {
+        let (pool, x, y) = (f.pool.clone(), x.to_owned(), y.to_owned());
+        let user = f.user;
+        async move { cctui_server_extras::peer_policy::authorize(&pool, &x, &y, user).await.is_ok() }
+    };
+    assert!(reach(&lead, &a).await && reach(&lead, &b).await && reach(&b, &lead).await);
+    assert!(!reach(&a, &b).await, "the teams do not see each other");
+    let held = load(&f.pool, two, f.user).await.unwrap().unwrap();
+    assert_eq!(recipients(&held, &lead), 1);
+
+    let next = session(&f).await;
+    sqlx::query(
+        "INSERT INTO session_followup_intents (spawn_key, parent_session_id) VALUES ($1, $2)",
+    )
+    .bind(&next)
+    .bind(&lead)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    cctui_server_sessions::followup::claim_intent(&f.pool, &next, None).await;
+    assert_eq!(rooms_of(&f, &next).await, [one, two], "a follow-up takes over both");
+
+    let end = UpdateRoomRequest { name: None, archived: Some(true) };
+    let Json(out) =
+        update_room(State(f.state.clone()), Extension(f.ctx.clone()), Path(one), Json(end))
+            .await
+            .unwrap();
+    assert_eq!(out["kept_elsewhere"], 2, "{out}");
+    let status = |id: String| {
+        let pool = f.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, String>("SELECT status FROM sessions WHERE id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(status(lead.clone()).await, "active");
+    assert_eq!(status(a.clone()).await, "archived");
+    assert_eq!((rooms_of(&f, &lead).await, first_room(&f, &lead).await), (vec![two], Some(two)));
+
+    let out_of = |room| {
+        clear_session_room(
+            State(f.state.clone()),
+            Extension(f.ctx.clone()),
+            Path(lead.clone()),
+            Query(ClearRoomQuery { room_id: room }),
+        )
+    };
+    out_of(Some(two)).await.unwrap();
+    assert_eq!((rooms_of(&f, &lead).await, first_room(&f, &lead).await), (vec![], None));
+    cleanup(&f).await;
+}
+
+#[tokio::test]
+async fn an_older_servers_writes_keep_the_memberships_in_step() {
+    let Some(f) = fixture("room_older_server").await else { return };
+    let id = session(&f).await;
+    let one = enter(&f, &id, "one", false).await.unwrap();
+    let other = session(&f).await;
+    let two = enter(&f, &other, "two", false).await.unwrap();
+    let write = |room: Option<Uuid>| {
+        sqlx::query("UPDATE sessions SET room_id = $1 WHERE id = $2")
+            .bind(room)
+            .bind(id.clone())
+            .execute(&f.pool)
+    };
+    assert_eq!(rooms_of(&f, &id).await, [one]);
+    write(Some(two)).await.unwrap();
+    assert_eq!(rooms_of(&f, &id).await, [two], "a move");
+    write(None).await.unwrap();
+    assert!(rooms_of(&f, &id).await.is_empty());
     cleanup(&f).await;
 }

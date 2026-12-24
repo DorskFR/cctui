@@ -179,6 +179,35 @@ pub async fn working_dir(
         .await
 }
 
+/// The relation of a session that another one started, or let go of, and that is
+/// the user's own: `parent_id` is only its origin.
+pub const DETACHED: &str = "detached";
+
+/// SQL: the session nests under its `parent_id` as a child. A fork, a
+/// follow-up or a detached session only links to the session it came from.
+///
+/// Mirrored by `nests_under_parent` in the TUI's `session_list.rs` and by
+/// `nestsUnderParent` in the webui's `followup.ts`.
+#[macro_export]
+macro_rules! nests_under_parent {
+    ($alias:literal) => {
+        concat!(
+            "COALESCE(",
+            $alias,
+            ".metadata->>'relation', '') NOT IN ('fork', 'followup', 'detached')"
+        )
+    };
+}
+
+/// SQL: the session takes one of its parent's child slots. A detached one still
+/// does, or detaching would be a way around the limit.
+#[macro_export]
+macro_rules! takes_child_slot {
+    ($alias:literal) => {
+        concat!("COALESCE(", $alias, ".metadata->>'relation', '') NOT IN ('fork', 'followup')")
+    };
+}
+
 /// A session nested under a parent.
 ///
 /// `observe_only` marks a Task-tool subagent:
@@ -195,8 +224,8 @@ pub struct Child {
 /// Cap on the recursion, so a `parent_id` cycle cannot spin the query.
 const MAX_DESCENDANT_DEPTH: i32 = 32;
 
-/// Every session nested under `root`, at any depth, deepest first. Forks and
-/// follow-ups are linked, not nested, so they and their own trees are left out.
+/// Every session nested under `root`, at any depth, deepest first. Forks,
+/// follow-ups and detached sessions are linked, not nested, so they and their own trees are left out.
 ///
 /// Depth order is what the caller needs: a live grandchild holds its parent's
 /// worktree, so it must be removed before that parent is.
@@ -205,12 +234,12 @@ pub async fn descendants(exec: impl PgExecutor<'_>, root: &str) -> Result<Vec<Ch
     sqlx::query_as(concat!(
         "WITH RECURSIVE tree AS ( \
              SELECT c.id, 1 AS depth FROM sessions c WHERE c.parent_id = $1 AND ",
-        "COALESCE(c.metadata->>'relation', '') NOT IN ('fork', 'followup')",
+        nests_under_parent!("c"),
         " UNION ALL \
              SELECT s.id, t.depth + 1 FROM sessions s \
                JOIN tree t ON s.parent_id = t.id \
               WHERE t.depth < $2 AND ",
-        "COALESCE(s.metadata->>'relation', '') NOT IN ('fork', 'followup')",
+        nests_under_parent!("s"),
         " ) \
          SELECT t.id, \
                 COALESCE((s.metadata->>'subagent')::boolean, false) AS observe_only, \
@@ -226,9 +255,12 @@ pub async fn descendants(exec: impl PgExecutor<'_>, root: &str) -> Result<Vec<Ch
 
 /// SQL: session `s` is the child of a session that can still answer it. What such
 /// a child waits for is its parent's to give, not the user's.
-pub const ANSWERS_TO_PARENT: &str = "EXISTS (SELECT 1 FROM sessions p WHERE p.id = s.parent_id \
-     AND p.status NOT IN ('archived', 'ended', 'failed') \
-     AND COALESCE(s.metadata->>'relation', '') NOT IN ('fork', 'followup'))";
+pub const ANSWERS_TO_PARENT: &str = concat!(
+    "EXISTS (SELECT 1 FROM sessions p WHERE p.id = s.parent_id \
+     AND p.status NOT IN ('archived', 'ended', 'failed') AND ",
+    nests_under_parent!("s"),
+    ")"
+);
 
 /// Archived descendants that own a claude job and so need a `Remove` of their
 /// own, keeping the deepest-first order of [`descendants`].

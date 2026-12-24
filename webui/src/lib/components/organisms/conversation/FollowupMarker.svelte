@@ -21,6 +21,14 @@
 	};
 	const reason = $derived(mark.reason ? reasons[mark.reason]() : null);
 	const to = $derived(mark.to);
+	const children = $derived(
+		[
+			mark.children?.moved ? m.followup_thread_children_moved({ count: mark.children.moved }) : '',
+			mark.children?.archived ? m.followup_thread_children_archived({ count: mark.children.archived }) : ''
+		]
+			.filter(Boolean)
+			.join(', ')
+	);
 
 	function open(e: MouseEvent) {
 		if (!to || !onopen || e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
@@ -44,6 +52,7 @@
 		{/if}
 		{' · '}{formatTimestamp(mark.at, 'datetime')}
 		{#if reason}{' · '}{reason}{/if}
+		{#if children}{' · '}{children}{/if}
 	</Text>
 </div>
 

@@ -18,6 +18,7 @@ pub enum Tab {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // independent markers of one row
 pub struct Row {
     pub id: String,
     pub kind: String,
@@ -30,6 +31,8 @@ pub struct Row {
     pub enabled: bool,
     /// Catalogue tab: the session this browser opened from already has it.
     pub attached: bool,
+    /// Session tab: the rule applied but did not fit the launch.
+    pub left_out: bool,
 }
 
 impl Row {
@@ -43,6 +46,9 @@ impl Row {
     /// The markers after the title, most urgent first.
     pub fn flags(&self) -> Vec<&'static str> {
         let mut out = Vec::new();
+        if self.left_out {
+            out.push("left out: too many rules");
+        }
         if self.pending {
             out.push("pending");
         }
@@ -126,6 +132,7 @@ pub fn catalogue_rows(items: &[ContextItem], session: Option<&SessionContextResp
             newer: None,
             pending: item.pending.is_some(),
             enabled: item.enabled,
+            left_out: false,
         })
         .collect();
     rows.sort_by(|a, b| kind_rank(&a.kind).cmp(&kind_rank(&b.kind)).then(a.name.cmp(&b.name)));
@@ -139,7 +146,9 @@ pub fn session_rows(session: Option<&SessionContextResponse>, items: &[ContextIt
         .rules
         .iter()
         .chain(&session.memories)
-        .map(|r| {
+        .map(|r| (r, false))
+        .chain(session.dropped.iter().map(|r| (r, true)))
+        .map(|(r, left_out)| {
             let item = items.iter().find(|i| i.id.to_string() == r.id);
             Row {
                 id: r.id.clone(),
@@ -150,7 +159,8 @@ pub fn session_rows(session: Option<&SessionContextResponse>, items: &[ContextIt
                 newer: item.map(|i| i.version).filter(|v| *v > r.version),
                 pending: item.is_some_and(|i| i.pending.is_some()),
                 enabled: item.is_none_or(|i| i.enabled),
-                attached: true,
+                attached: !left_out,
+                left_out,
             }
         })
         .collect()
@@ -472,6 +482,7 @@ mod tests {
             match_: ContextMatch::default(),
             tags: Vec::new(),
             enabled: true,
+            must_deliver: false,
             version,
             pending: None,
             created_by_session: None,
@@ -518,6 +529,7 @@ mod tests {
         SessionContextResponse {
             rules: vec![attached(&all[1], 1)],
             memories: vec![attached(&all[0], 2)],
+            dropped: Vec::new(),
         }
     }
 
@@ -604,12 +616,23 @@ mod tests {
     }
 
     #[test]
+    fn a_rule_that_did_not_fit_is_listed_as_left_out() {
+        let all = items();
+        let received =
+            SessionContextResponse { dropped: vec![attached(&all[1], 1)], ..Default::default() };
+        let rows = session_rows(Some(&received), &all);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].flags(), vec!["left out: too many rules", "pending"]);
+    }
+
+    #[test]
     fn an_untitled_item_shows_its_slug_in_both_tabs() {
         let mut untitled = item(5, "memory", "ops-notes", 1);
         untitled.title = "  ".to_owned();
         let delivered = SessionContextResponse {
             rules: Vec::new(),
             memories: vec![AttachedContextRef { title: String::new(), ..attached(&untitled, 1) }],
+            dropped: Vec::new(),
         };
         let catalogue = catalogue_rows(std::slice::from_ref(&untitled), Some(&delivered));
         assert_eq!(catalogue[0].title, "ops-notes");

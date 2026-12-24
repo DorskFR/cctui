@@ -359,3 +359,79 @@ async fn only_the_sweep_purges_day_old_spawner_intents() {
 
     sqlx::query("DELETE FROM users WHERE id = $1").bind(owner).execute(&pool).await.ok();
 }
+
+/// The right to spawn on a machine is none to the sessions on it.
+#[tokio::test]
+async fn a_followup_needs_the_right_to_its_source() {
+    let Some(url) = cctui_server_kernel::test_support::db_url("spawn_followup_source") else {
+        return;
+    };
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let owner = seed_user(&pool).await;
+    let guest = seed_user(&pool).await;
+    let machine = seed_machine(&pool, owner).await;
+    share(&pool, machine, guest, "spawn").await;
+    let elsewhere = seed_machine(&pool, guest).await;
+    let (source, child) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
+    for (id, parent) in [(&source, None), (&child, Some(&source))] {
+        sqlx::query(
+            "INSERT INTO sessions (id, parent_id, machine_id, machine_uuid, user_id, working_dir, \
+             status, adapter_id, session_name) \
+             VALUES ($1, $2, $3, $4, $5, '/w', 'active', 'claude-code', 'owner secret')",
+        )
+        .bind(id)
+        .bind(parent)
+        .bind(machine.to_string())
+        .bind(machine)
+        .bind(owner)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let state = crate::state::AppState::for_test(pool.clone());
+    for on in [machine, elsewhere] {
+        for archive in [true, false] {
+            let req: cctui_proto::api::SpawnRequest = serde_json::from_value(serde_json::json!({
+                "machine_id": on.to_string(), "working_dir": "/w", "adapter_id": "claude-code",
+                "permission_mode": "yolo", "prompt": "tell me", "relation": "followup",
+                "parent_session_id": source, "archive_source": archive,
+            }))
+            .unwrap();
+            let refused =
+                super::validate_spawn(&state, &caller(guest, SPAWNER), &req, Uuid::new_v4()).await;
+            let Err((code, _)) = refused else { panic!("a foreign source was accepted") };
+            assert!(matches!(code, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND), "{code}");
+        }
+    }
+    let intents: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM session_followup_intents WHERE parent_session_id = $1",
+    )
+    .bind(&source)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(intents, 0, "nothing is stored for a refused launch");
+    let mine: cctui_proto::api::SpawnRequest = serde_json::from_value(serde_json::json!({
+        "machine_id": machine.to_string(), "working_dir": "/w", "adapter_id": "claude-code",
+        "permission_mode": "yolo", "prompt": "go on", "relation": "followup",
+        "parent_session_id": source, "archive_source": true,
+    }))
+    .unwrap();
+    let allowed =
+        super::validate_spawn(&state, &caller(owner, SPAWNER), &mine, Uuid::new_v4()).await;
+    assert!(allowed.is_ok(), "the owner's own session");
+    let foreign = sqlx::query("UPDATE sessions SET user_id = $2 WHERE id = $1")
+        .bind(&child)
+        .bind(guest)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(foreign.rows_affected(), 1);
+    let told = cctui_server_sessions::handover::brief::block(&pool, &source).await.unwrap();
+    assert_eq!(told, None, "a child of somebody else is not named");
+    sqlx::query("DELETE FROM machines WHERE id = ANY($1)")
+        .bind([machine, elsewhere])
+        .execute(&pool)
+        .await
+        .ok();
+}

@@ -25,7 +25,6 @@
 		canAddProvider = false,
 		canShare = false,
 		showOwner = false,
-		compact = false,
 		redirects = [],
 		redirectTargets = [],
 		onedit,
@@ -51,8 +50,6 @@
 		canAddProvider?: boolean;
 		canShare?: boolean;
 		showOwner?: boolean;
-		/** Read-only gauge view (the stats dock): no drag, menu, sharing or per-provider management. Redirect chips still show, without their clear affordance. */
-		compact?: boolean;
 		redirects?: { id: string; family: string; targetName: string; until: string | null }[];
 		redirectTargets?: { id: string; name: string; families: string[] }[];
 		onedit?: () => void;
@@ -186,9 +183,9 @@
 	}
 </script>
 
-<article class="acct" class:compact class:lifted={drag.touchDragging} id={a.id} data-journey="account" data-usage-group data-journey-key={a.name}>
+<article class="acct" class:lifted={drag.touchDragging} id={a.id} data-journey="account" data-usage-group data-journey-key={a.name}>
 	<header class="head">
-		{#if onmovepool && !managed && !compact}
+		{#if onmovepool && !managed}
 			<span
 				class="handle"
 				data-journey="drag-handle"
@@ -239,9 +236,7 @@
 			</Badge>
 		{/each}
 		<span class="spacer"></span>
-		{#if compact}
-			<!-- gauges only -->
-		{:else if managed}
+		{#if managed}
 			<Text as="span" tone="faint" size="xs">{m.accounts_managed_readonly()}</Text>
 		{:else if menu.length > 0}
 			<span class="actions" data-journey="account-menu">
@@ -289,8 +284,7 @@
 					provider={p}
 					resetRows={usageRows.filter((e) => e.account_id === p.id)}
 					usageEnabled={enabled}
-					canManage={canEditProvider(p, owned) && !compact}
-					dense={compact}
+					canManage={canEditProvider(p, owned)}
 					onedit={() => oneditprovider?.(p)}
 					onreauth={() => onreauthprovider?.(p)}
 				/>
@@ -300,7 +294,6 @@
 		{/each}
 	</div>
 
-	{#if !compact}
 	<footer class="foot">
 		{#if canShare}
 			<Text as="span" size="xs" tone="muted">
@@ -330,7 +323,6 @@
 			{m.accounts_created()} <Timestamp value={a.created_at} mode="short-iso" tone="inherit" />
 		</Text>
 	</footer>
-	{/if}
 	{#if canShare && sharingOpen}
 		<div class="sharing">
 			<ResourceShares resourceType="account" id={a.id} noun={m.accounts_share_noun()} {enabled} />
@@ -403,10 +395,6 @@
 	}
 	.spacer {
 		flex: 1;
-	}
-	.acct.compact .head {
-		gap: var(--sp-1) var(--sp-2);
-		padding: var(--sp-2) var(--sp-3);
 	}
 	.redirect-form {
 		display: flex;

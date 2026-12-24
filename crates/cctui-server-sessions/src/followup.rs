@@ -21,14 +21,6 @@ pub mod thread;
 
 pub const RELATION: &str = "followup";
 
-/// SQL: the session nests under its `parent_id` as a child. A fork or a
-/// follow-up only links to the session it came from; it is never its child.
-macro_rules! nests_under_parent {
-    ($alias:literal) => {
-        concat!("COALESCE(", $alias, ".metadata->>'relation', '') NOT IN ('fork', 'followup')")
-    };
-}
-
 /// SQL: the model session `s` was launched with. The harness reports it
 /// without its `[1m]` suffix. Claude pre-mints its id, so the launch row's
 /// `session_id` is the session's.
@@ -55,9 +47,9 @@ macro_rules! followup_count_sql {
     };
 }
 
+pub(crate) use cctui_server_kernel::nests_under_parent;
 pub(crate) use followup_count_sql;
 pub(crate) use launched_model_sql;
-pub(crate) use nests_under_parent;
 pub(crate) use next_session_sql;
 
 /// The latest follow-up continuing `id`, if any.
@@ -188,9 +180,11 @@ pub fn parent_of(req: &SpawnRequest) -> Option<&str> {
 pub async fn remember_intent(pool: &PgPool, spawn_key: &str, req: &SpawnRequest) {
     let Some(parent) = parent_of(req) else { return };
     if let Err(e) = cctui_telemetry::db::traced(
-        "INSERT INTO session_followup_intents (spawn_key, parent_session_id) VALUES ($1, $2) \
-         ON CONFLICT (spawn_key) DO UPDATE SET parent_session_id = EXCLUDED.parent_session_id",
-        |sql| sqlx::query(sql).bind(spawn_key).bind(parent).execute(pool),
+        "INSERT INTO session_followup_intents (spawn_key, parent_session_id, archive_source) \
+         VALUES ($1, $2, $3) \
+         ON CONFLICT (spawn_key) DO UPDATE SET parent_session_id = EXCLUDED.parent_session_id, \
+             archive_source = EXCLUDED.archive_source",
+        |sql| sqlx::query(sql).bind(spawn_key).bind(parent).bind(req.archive_source).execute(pool),
     )
     .await
     {
@@ -205,13 +199,18 @@ pub async fn remember_intent(pool: &PgPool, spawn_key: &str, req: &SpawnRequest)
 /// both pre-minted (claude-code) and self-minted (codex) ids resolve. The
 /// parent must exist and share the session's owner, else the link is skipped.
 /// The follow-up joins its parent's room, whatever the member limit: it takes
-/// over the place its parent leaves.
-pub async fn claim_intent(pool: &PgPool, session_id: &str, spawn_key: Option<&str>) {
+/// over the place its parent leaves. Returns the parent when the launch asked
+/// to archive it.
+pub async fn claim_intent(
+    pool: &PgPool,
+    session_id: &str,
+    spawn_key: Option<&str>,
+) -> Option<String> {
     crate::followup_op::claim(pool, session_id, spawn_key).await;
     let key = spawn_key.unwrap_or(session_id);
-    let parent = match sqlx::query_scalar::<_, String>(
+    let (parent, archive_source) = match sqlx::query_as::<_, (String, bool)>(
         "DELETE FROM session_followup_intents WHERE spawn_key = $1 OR spawn_key = $2 \
-         RETURNING parent_session_id",
+         RETURNING parent_session_id, archive_source",
     )
     .bind(session_id)
     .bind(key)
@@ -219,10 +218,10 @@ pub async fn claim_intent(pool: &PgPool, session_id: &str, spawn_key: Option<&st
     .await
     {
         Ok(Some(parent)) => parent,
-        Ok(None) => return,
+        Ok(None) => return None,
         Err(e) => {
             tracing::warn!(%session_id, error = %e, "follow-up intent lookup failed");
-            return;
+            return None;
         }
     };
     let linked = sqlx::query_scalar::<_, Option<String>>(
@@ -245,6 +244,10 @@ pub async fn claim_intent(pool: &PgPool, session_id: &str, spawn_key: Option<&st
             if let Err(e) = stamp_thread_root(pool, session_id, &linked_parent).await {
                 tracing::warn!(%session_id, error = %e, "could not record the thread root");
             }
+            if let Err(e) = join_rooms_of(pool, session_id, &linked_parent).await {
+                tracing::warn!(%session_id, error = %e, "could not take over the parent's rooms");
+            }
+            return archive_source.then_some(linked_parent);
         }
         Ok(_) => {}
         Err(e) => {
@@ -253,6 +256,24 @@ pub async fn claim_intent(pool: &PgPool, session_id: &str, spawn_key: Option<&st
             );
         }
     }
+    None
+}
+
+/// The parent's other live rooms; its first one came with the link.
+async fn join_rooms_of(pool: &PgPool, session_id: &str, parent: &str) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO session_rooms (session_id, room_id) \
+         SELECT s.id, sr.room_id FROM sessions s \
+           JOIN sessions p ON p.id = $2 AND p.user_id = s.user_id \
+           JOIN session_rooms sr ON sr.session_id = p.id \
+           JOIN rooms r ON r.id = sr.room_id AND r.archived_at IS NULL \
+          WHERE s.id = $1 ON CONFLICT DO NOTHING",
+    )
+    .bind(session_id)
+    .bind(parent)
+    .execute(pool)
+    .await
+    .map(drop)
 }
 
 /// `session_id` joins the line of `parent`: the parent becomes a root when it

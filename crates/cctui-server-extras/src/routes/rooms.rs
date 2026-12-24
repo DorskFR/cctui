@@ -1,7 +1,7 @@
 //! Room routes: the small REST surface the webui's room picker needs, and the
 //! daemon-authenticated `CctuiRoom` endpoint.
 //!
-//! There is no room page and no human timeline: a room is a field on a session
+//! There is no room page and no human timeline: a room is a group of sessions
 //! plus a permission boundary, so the only human operations are naming a room
 //! and moving sessions in and out of it.
 //!
@@ -9,7 +9,7 @@
 //! here carries `user_id = $owner` itself rather than relying on a route guard,
 //! so an unknown id and another owner's id answer identically.
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
 use serde_json::{Value, json};
@@ -60,20 +60,47 @@ pub struct UpdateRoomRequest {
     pub archived: Option<bool>,
 }
 
-/// Session ids in `room`, live ones first, for the archive cascade.
-///
-/// Read before the room is flagged, because the flag is not what selects them —
-/// `room_id` is, and it deliberately survives the archive so the list keeps
-/// grouping archived sessions under their room.
+/// SQL: session `s` is in a live room other than `$1`.
+macro_rules! lives_elsewhere {
+    () => {
+        "EXISTS (SELECT 1 FROM session_rooms o \
+                   JOIN rooms r ON r.id = o.room_id AND r.archived_at IS NULL \
+                  WHERE o.session_id = s.id AND o.room_id <> $1)"
+    };
+}
+
+/// Session ids in `room`, live ones first, for the archive cascade. One that is
+/// also in another live room still has work there and is not among them.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "sessions_in_room", room_id = %room_id))]
 async fn sessions_in_room(pool: &sqlx::PgPool, room_id: Uuid) -> Result<Vec<String>, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT id FROM sessions WHERE room_id = $1 AND status <> 'archived' \
-         ORDER BY registered_at",
-    )
+    sqlx::query_scalar(concat!(
+        "SELECT s.id FROM sessions s JOIN session_rooms sr ON sr.session_id = s.id \
+              WHERE sr.room_id = $1 AND s.status <> 'archived' AND NOT ",
+        lives_elsewhere!(),
+        " ORDER BY s.registered_at"
+    ))
     .bind(room_id)
     .fetch_all(pool)
     .await
+}
+
+/// Take the sessions that are also in another live room out of `room_id`.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "release_shared", room_id = %room_id))]
+async fn release_shared(pool: &sqlx::PgPool, room_id: Uuid) -> Result<usize, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let shared: Vec<String> = sqlx::query_scalar(concat!(
+        "SELECT s.id FROM sessions s JOIN session_rooms sr ON sr.session_id = s.id \
+          WHERE sr.room_id = $1 AND ",
+        lives_elsewhere!()
+    ))
+    .bind(room_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    for id in &shared {
+        rooms::leave(&mut tx, id, Some(room_id)).await?;
+    }
+    tx.commit().await?;
+    Ok(shared.len())
 }
 
 /// What archiving a room did, per session.
@@ -84,6 +111,8 @@ pub struct CascadeCounts {
     /// star means "do not lose this", and a room-wide gesture is precisely where
     /// one would slip through.
     pub skipped_pinned: usize,
+    /// Sessions that only left the room, being in another live one.
+    pub kept_elsewhere: usize,
 }
 
 /// Archive every session in `room`, through the same `archive_one` the manual
@@ -164,7 +193,11 @@ pub async fn update_room<S: ExtrasContext>(
             .execute(state.pool())
             .await?;
         if archived {
-            counts = archive_room_sessions(&state, id, ctx.user_id).await;
+            let kept_elsewhere = release_shared(state.pool(), id).await?;
+            counts = CascadeCounts {
+                kept_elsewhere,
+                ..archive_room_sessions(&state, id, ctx.user_id).await
+            };
         }
     }
     state.bus().publish_server(cctui_proto::ws::ServerEvent::RoomMembers {
@@ -175,6 +208,7 @@ pub async fn update_room<S: ExtrasContext>(
     let mut out = json!(room);
     out["archived_sessions"] = json!(counts.archived);
     out["skipped_pinned"] = json!(counts.skipped_pinned);
+    out["kept_elsewhere"] = json!(counts.kept_elsewhere);
     Ok(Json(out))
 }
 
@@ -186,6 +220,7 @@ pub async fn delete_room<S: ExtrasContext>(
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, AppError> {
     owned(&state, id, ctx.user_id).await?;
+    release_shared(state.pool(), id).await?;
     sqlx::query("DELETE FROM rooms WHERE id = $1 AND user_id = $2")
         .bind(id)
         .bind(ctx.user_id)
@@ -206,6 +241,9 @@ pub struct SetRoomRequest {
     pub room_id: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
+    /// Join beside the rooms the session is in, instead of leaving them.
+    #[serde(default)]
+    pub add: bool,
 }
 
 /// Get-or-create a room by name for `owner`, case-insensitively, reviving an
@@ -241,7 +279,7 @@ async fn room_by_name(
 }
 
 /// `PUT /api/v1/sessions/{id}/room` — put this session in a room, by id or by
-/// name, moving it out of whatever room it was in.
+/// name: moved out of the rooms it was in, or with `add` beside them.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "set_session_room", user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn set_session_room<S: ExtrasContext>(
     State(state): State<S>,
@@ -275,26 +313,48 @@ pub async fn set_session_room<S: ExtrasContext>(
             ),
         ));
     }
-    rooms::set_room(&state, &room, ctx.user_id, &session_id).await?;
+    if req.add {
+        let held = rooms::rooms_of_session(state.pool(), &session_id).await?;
+        if held.len() >= rooms::MAX_ROOMS_PER_SESSION && !held.iter().any(|(id, _)| *id == room.id)
+        {
+            return Err(AppError::new(
+                StatusCode::CONFLICT,
+                format!(
+                    "this session is already in {} rooms, the most it can be in: take it out of \
+                     one first",
+                    held.len()
+                ),
+            ));
+        }
+    }
+    rooms::set_room(&state, &room, ctx.user_id, &session_id, req.add).await?;
     Ok(Json(json!({ "room_id": room.id, "name": room.name })))
 }
 
-/// `DELETE /api/v1/sessions/{id}/room` — take this session out of its room.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct ClearRoomQuery {
+    #[serde(default)]
+    pub room_id: Option<Uuid>,
+}
+
+/// `DELETE /api/v1/sessions/{id}/room` — take this session out of the room
+/// `?room_id=` names, or of every room without it.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "clear_session_room", user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn clear_session_room<S: ExtrasContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
     Path(session_id): Path<String>,
+    Query(q): Query<ClearRoomQuery>,
 ) -> Result<StatusCode, AppError> {
     own_session(&state, &session_id, ctx.user_id).await?;
-    rooms::clear_room(&state, ctx.user_id, &session_id).await?;
+    rooms::clear_room(&state, ctx.user_id, &session_id, q.room_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 // --- daemon surface for the CctuiRoom tool ---
 
-/// The room a tool call means: the one it named, or the caller's own. A session
-/// is in at most one room, so there is never anything to disambiguate.
+/// The room a tool call means: the one it named, by id or by name, or the only
+/// one the caller is in.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "resolve_room", session_id = %caller, user_id = %owner))]
 async fn resolve_room(
     state: &impl ExtrasContext,
@@ -302,23 +362,32 @@ async fn resolve_room(
     owner: Uuid,
     named: Option<&str>,
 ) -> Result<Room, AppError> {
+    let mine = rooms::rooms_of_session(state.pool(), caller).await?;
     if let Some(raw) = named.map(str::trim).filter(|r| !r.is_empty()) {
-        let id = Uuid::parse_str(raw)
-            .map_err(|_| AppError::new(StatusCode::BAD_REQUEST, "room_id is not a room id"))?;
+        let by_name = || mine.iter().find(|(_, n)| n.eq_ignore_ascii_case(raw)).map(|(id, _)| *id);
+        let id = Uuid::parse_str(raw).ok().or_else(by_name).ok_or_else(|| {
+            AppError::new(StatusCode::BAD_REQUEST, "room_id is not a room of yours")
+        })?;
         let room = owned(state, id, owner).await?;
         if !room.members.iter().any(|m| m.session_id == caller) {
             return Err(rooms::PostRefusal::NotAMember.into());
         }
         return Ok(room);
     }
-    let Some((id, _)) = rooms::room_of_session(state.pool(), caller).await? else {
-        return Err(AppError::new(
+    match mine.as_slice() {
+        [] => Err(AppError::new(
             StatusCode::NOT_FOUND,
             "this session is not in a room, so there is nowhere to post. A human puts a session \
              in a room from the cctui UI.",
-        ));
-    };
-    owned(state, id, owner).await
+        )),
+        [(id, _)] => owned(state, *id, owner).await,
+        many => Err(AppError::new(StatusCode::BAD_REQUEST, which_room(many))),
+    }
+}
+
+fn which_room(rooms: &[(Uuid, String)]) -> String {
+    let list: Vec<String> = rooms.iter().map(|(id, name)| format!("{name} ({id})")).collect();
+    format!("this session is in {} rooms, so name one as room_id: {}", rooms.len(), list.join(", "))
 }
 
 /// The joiner-side room link a tool call means: the `remote:` id it named, or,
@@ -347,7 +416,7 @@ async fn joined_remote_room(
         }
         Some(_) => Ok(None),
         None => {
-            if rooms::room_of_session(state.pool(), caller).await?.is_some() {
+            if !rooms::rooms_of_session(state.pool(), caller).await?.is_empty() {
                 return Ok(None);
             }
             let links = crate::cctuiverse::session_links(state.pool(), caller).await?;
@@ -487,6 +556,7 @@ pub async fn room_tool<S: ExtrasContext>(
         "members" => Ok(Json(json!({
             "room": room.name,
             "room_id": room.id,
+            "recipients": rooms::recipients(&room, &session_id),
             "members": room.members,
         }))),
         other => Err(AppError::new(
@@ -500,6 +570,14 @@ pub async fn room_tool<S: ExtrasContext>(
 mod tests {
     use super::*;
     use crate::rooms::PostRefusal;
+
+    #[test]
+    fn a_post_from_several_rooms_is_told_which_ones() {
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let told = which_room(&[(a, "leads".into()), (b, "wave".into())]);
+        assert!(told.contains("2 rooms"), "{told}");
+        assert!(told.contains(&format!("leads ({a}), wave ({b})")), "{told}");
+    }
 
     async fn test_pool(tag: &str) -> Option<sqlx::PgPool> {
         let url = cctui_server_kernel::test_support::db_url(tag)?;
@@ -800,7 +878,9 @@ mod tests {
             vec![a.clone()],
             "moving a session to another room must remove it from the first"
         );
-        assert_eq!(rooms::room_of_session(&pool, &b).await.unwrap().map(|r| r.0), Some(other));
+        let ids: Vec<Uuid> =
+            rooms::rooms_of_session(&pool, &b).await.unwrap().into_iter().map(|r| r.0).collect();
+        assert_eq!(ids, [other]);
         assert_eq!(
             crate::peer_policy::authorize(&pool, &a, &b, uid).await.unwrap_err(),
             crate::peer_policy::Refusal::Unrelated,
@@ -808,7 +888,7 @@ mod tests {
         );
 
         sqlx::query("DELETE FROM rooms WHERE id = $1").bind(other).execute(&pool).await.unwrap();
-        assert!(rooms::room_of_session(&pool, &b).await.unwrap().is_none());
+        assert!(rooms::rooms_of_session(&pool, &b).await.unwrap().is_empty());
         let still_there: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions WHERE id = $1")
             .bind(&b)
             .fetch_one(&pool)
@@ -882,10 +962,9 @@ mod tests {
             sessions_in_room(&pool, mine).await.unwrap().is_empty(),
             "re-archiving the room is a no-op"
         );
-        assert_eq!(
-            rooms::room_of_session(&pool, &live_a).await.unwrap(),
-            None,
-            "room_of_session only reports LIVE rooms, so the tool stops resolving to it",
+        assert!(
+            rooms::rooms_of_session(&pool, &live_a).await.unwrap().is_empty(),
+            "rooms_of_session only reports LIVE rooms, so the tool stops resolving to it",
         );
         let still: Option<Uuid> = sqlx::query_scalar("SELECT room_id FROM sessions WHERE id = $1")
             .bind(&live_a)

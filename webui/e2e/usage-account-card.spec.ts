@@ -226,22 +226,18 @@ function assertCapZone(l: Layout, tag: string) {
 }
 
 test.describe('account card', () => {
-	test('stats dock at 460px', async ({ page }) => {
+	test('the stats panel has one row per account, the card stays on the accounts page', async ({ page }) => {
 		const errors = watch(page);
 		await page.setViewportSize({ width: 1400, height: 1100 });
-		await stub(page, 460);
-		await page.addInitScript(() => localStorage.setItem('cctui_list_view', 'list'));
+		await stub(page, 360);
 		await page.goto('/sessions', { waitUntil: 'domcontentloaded' });
-		const card = page.locator('aside.dock article.acct');
-		await expect(card).toBeVisible({ timeout: 30_000 });
-		await expect(card.locator('[data-tsu="CapBar"]')).toHaveCount(8, { timeout: 20_000 });
-		const l = await layout(page, 'aside.dock');
-		console.log('dock', JSON.stringify(l));
-		if (SHOTS) await card.screenshot({ path: `${SHOTS}/dock-460.png` });
-		expect.soft(l.head).not.toMatch(/Claude|Codex/);
-		assertSeparators(l, 'dock', 'stacked');
-		assertCapZone(l, 'dock');
-		assertReadoutColumn(await readoutColumns(page, 'aside.dock'), 'dock');
+		const list = page.locator('aside.dock [data-journey="account-usage"]');
+		await expect(list.locator('.usage-row')).toHaveCount(PROVIDERS.filter((p) => WINDOWS[p.id].length > 0).length);
+		await expect(list).toContainText('5h');
+		await expect(page.locator('aside.dock article.acct')).toHaveCount(0);
+		const inside = await list.evaluate((el) => el.scrollWidth <= el.clientWidth);
+		expect(inside, 'nothing runs out of the panel').toBe(true);
+		if (SHOTS) await page.locator('aside.dock').screenshot({ path: `${SHOTS}/panel-accounts.png` });
 		expect(errors).toEqual([]);
 	});
 

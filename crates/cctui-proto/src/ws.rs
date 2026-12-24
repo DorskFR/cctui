@@ -334,6 +334,13 @@ pub enum DaemonFrameDown {
     DrainRestart {
         harness: String,
     },
+    /// `child` now answers to `parent`; `None`: it is detached and reports to
+    /// nobody. A daemon that does not know the frame ignores it.
+    ChildOwner {
+        child: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent: Option<String>,
+    },
     /// Switchable features that are off, sent on connect before [`Self::Reconcile`].
     ///
     /// Plain names so an unknown one cannot fail the frame; no frame means
@@ -359,6 +366,7 @@ impl DaemonFrameDown {
             Self::RunUpdateHook { .. }
             | Self::HarnessUpdatePolicy { .. }
             | Self::DrainRestart { .. } => &[Feature::SelfUpdate],
+            Self::ChildOwner { .. } => &[Feature::ChildSessions],
             Self::PreviewOpened { .. }
             | Self::PreviewClosed { .. }
             | Self::PreviewRequest { .. }
@@ -1043,6 +1051,9 @@ pub enum ServerEvent {
         instruction: String,
         archived: bool,
         archive_error: Option<String>,
+        /// What became of the children of `from`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        children: Option<crate::thread::ChildrenHandedOver>,
         at: chrono::DateTime<chrono::Utc>,
     },
     /// The follow-up of `from` never started; `from` is untouched.
@@ -1174,6 +1185,7 @@ mod tests {
             instruction: "go on".into(),
             archived: false,
             archive_error: Some("pinned".into()),
+            children: None,
             at,
         };
         let json = serde_json::to_value(&superseded).unwrap();

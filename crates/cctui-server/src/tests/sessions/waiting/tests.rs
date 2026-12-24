@@ -1,8 +1,11 @@
-use axum::extract::State;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
 use axum::{Extension, Json};
+use cctui_proto::api::notifications::NotificationActRequest;
 use cctui_proto::api::waiting::{WaitingItem, WaitingKind};
 use cctui_proto::ws::ServerEvent;
 use cctui_server_kernel::auth::{AuthContext, Scope};
+use cctui_server_notify::routes::notifications;
 use cctui_server_sessions::open_prompts::{raise, settle, sweep};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -473,4 +476,70 @@ async fn what_a_child_asked_its_parent_is_listed_once_the_parent_is_gone() {
     assert!(items[0].cut, "it is answered in the session");
     asked("result", "Done.").await;
     assert!(waiting(&state, me).await.is_empty(), "a later outcome settles it");
+}
+
+async fn notice(pool: &PgPool, session: &str) -> (Uuid, String) {
+    sqlx::query_as(
+        "SELECT id, state FROM notifications WHERE session_id = $1 AND kind = 'needs_input' \
+         ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(session)
+    .fetch_one(pool)
+    .await
+    .expect("the prompt raised a notice")
+}
+
+async fn press(state: &AppState, who: AuthContext, id: Uuid, action: &str) -> StatusCode {
+    let req =
+        NotificationActRequest { action: action.into(), note: None, channel: Some("web".into()) };
+    notifications::act(State(state.clone()), Extension(who), Path(id), Json(req))
+        .await
+        .map_or_else(|e| e.status(), |_| StatusCode::OK)
+}
+
+#[tokio::test]
+async fn a_prompt_is_answered_from_its_notice() {
+    let Some(pool) = test_pool("a_prompt_is_answered_from_its_notice").await else { return };
+    let state = AppState::for_test(pool.clone());
+    let (me, other) = (user(&pool).await, user(&pool).await);
+    let s = session(&pool, me).await;
+    raise(&state, permission(&s, "r1")).await;
+    let (id, open) = notice(&pool, &s).await;
+    assert_eq!(open, "pending");
+
+    assert_eq!(press(&state, ctx(other), id, "allow").await, StatusCode::NOT_FOUND);
+    let reader = AuthContext { scopes: [Scope::Read].into(), ..ctx(me) };
+    assert_eq!(press(&state, reader, id, "allow").await, StatusCode::FORBIDDEN);
+    assert_eq!(press(&state, ctx(me), id, "allow").await, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(notice(&pool, &s).await.1, "pending", "nobody took the answer: still open");
+    assert_eq!(held(&state, &s).await, ["r1"]);
+
+    let machine: Uuid = sqlx::query_scalar("SELECT machine_uuid FROM sessions WHERE id = $1")
+        .bind(&s)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    state.bus.register_daemon(machine, Uuid::new_v4(), tx);
+    let daemon = tokio::spawn(async move { rx.recv().await });
+    assert_eq!(press(&state, ctx(me), id, "deny").await, StatusCode::OK);
+    let sent = daemon.await.unwrap().expect("the machine got the answer");
+    let sent = format!("{sent:?}");
+    assert!(sent.contains("allow: false") && sent.contains("r1"), "{sent}");
+    assert!(held(&state, &s).await.is_empty());
+    assert_eq!(notice(&pool, &s).await.1, "resolved", "the push is taken back");
+    assert_eq!(press(&state, ctx(me), id, "allow").await, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn a_prompt_answered_elsewhere_takes_its_notice_along() {
+    let Some(pool) = test_pool("a_prompt_answered_elsewhere_takes_its_notice").await else {
+        return;
+    };
+    let state = AppState::for_test(pool.clone());
+    let me = user(&pool).await;
+    let s = session(&pool, me).await;
+    raise(&state, permission(&s, "r1")).await;
+    settle(&state, answered(&s, "r1")).await;
+    assert_eq!(notice(&pool, &s).await.1, "resolved");
 }

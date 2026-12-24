@@ -174,6 +174,7 @@ fn rendered() -> Rendered {
             Button { label: "Approve".into(), url: action("tokA"), press: Press::Post },
             Button { label: "Deny".into(), url: action("tokD"), press: Press::Post },
         ],
+        prompt: None,
     }
 }
 
@@ -191,6 +192,23 @@ fn token_buttons_open_the_confirm_page_and_the_body_opens_the_link() {
             { "action": "a1", "title": "Deny", "url": "https://cctui.example/n/tokD" },
         ])
     );
+}
+
+#[test]
+fn a_prompt_push_carries_ids_only() {
+    use crate::notify::prompts::{PromptAnswer, PromptPush};
+    let id = uuid::Uuid::new_v4();
+    let answer =
+        PromptAnswer { notification_id: id, session_id: "s1".into(), request_id: "r1".into() };
+    let prompt = PromptPush { title: "Approval needed", answer: Some(answer) };
+    let n = Rendered { buttons: Vec::new(), prompt: Some(prompt), ..with_transcript(3) };
+    let payload = show_payload(&n, "t1", true);
+    assert_eq!(payload["title"], "Approval needed");
+    assert_eq!(payload["prompt"], json!({ "notification": id, "session": "s1", "request": "r1" }));
+    let mut keys: Vec<_> = payload.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["actions", "data", "prompt", "renotify", "tag", "title", "type"]);
+    assert_eq!(payload["actions"], json!([]));
 }
 
 #[test]

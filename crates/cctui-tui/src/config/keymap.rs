@@ -310,7 +310,7 @@ actions! {
     CopyMessage => "copy-message", "Copy the focused line as Markdown";
     CopyCodeBlock => "copy-code-block", "Copy the code under the cursor";
     CopySessionLink => "copy-session-link", "Copy a link to this session";
-    Command => "command", "Run a command (:fork, :resume, :attach)";
+    Command => "command", "Run a command (:fork, :resume, :detach, :attach)";
     FilterCycle => "filter-cycle", "Cycle assistant / you / tools";
     FilterMenu => "filter-menu", "Choose which lines to show";
     FilterShowAll => "filter-show-all", "Show every category";

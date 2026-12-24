@@ -10,7 +10,7 @@ use uuid::Uuid;
 use super::{
     BulkContextOutcome, BulkContextResponse, BulkContextUpdate, COLS, ContextItem, ContextItemSpec,
     ContextMatch, ContextMatchLists, ContextMatchSet, ContextReach, Row, clean_match, clean_spec,
-    db_err, get_one, is_unborn_proposal, spec_of, targets,
+    db_err, is_unborn_proposal, spec_of, targets,
 };
 use crate::auth::AuthContext;
 use crate::context::SessionsContext;
@@ -28,15 +28,50 @@ pub fn refuse_all_users(ctx: &AuthContext, m: &ContextMatch) -> Result<(), AppEr
     Ok(())
 }
 
+/// `spec` as `ctx` may save it for `owner`: names resolve to the owner's
+/// machines, groups and labels whoever saves.
 pub async fn resolve_owned_spec(
     pool: &PgPool,
     ctx: &AuthContext,
+    owner: Uuid,
     spec: ContextItemSpec,
     keep: &[&ContextMatch],
 ) -> Result<ContextItemSpec, AppError> {
     refuse_all_users(ctx, &spec.match_)?;
-    targets::refuse_foreign_machines(pool, ctx.user_id, &spec.match_).await?;
-    targets::resolve_spec(pool, ctx.user_id, spec, keep).await
+    if owner != ctx.user_id {
+        refuse_new_all_users(pool, owner, &spec.match_, keep).await?;
+    }
+    targets::refuse_foreign_machines(pool, owner, &spec.match_).await?;
+    targets::resolve_spec(pool, owner, spec, keep).await
+}
+
+/// An all-users item only reaches anyone while its owner is an admin, so
+/// setting it on another user's item would silently do nothing.
+async fn refuse_new_all_users(
+    pool: &PgPool,
+    owner: Uuid,
+    m: &ContextMatch,
+    keep: &[&ContextMatch],
+) -> Result<(), AppError> {
+    let new = m.reach == ContextReach::AllUsers
+        && !keep.iter().any(|k| k.reach == ContextReach::AllUsers);
+    if !new {
+        return Ok(());
+    }
+    let admin: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM user_acls WHERE user_id = $1 AND scope = 'admin')",
+    )
+    .bind(owner)
+    .fetch_one(pool)
+    .await?;
+    if admin {
+        return Ok(());
+    }
+    Err(AppError::new(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "this item's owner is not an admin, so it cannot reach all users' machines: save a copy \
+         as your own item instead",
+    ))
 }
 
 pub fn hold_agent_reach(base: &ContextMatch, next: &mut ContextMatch) -> Result<(), AppError> {
@@ -67,6 +102,7 @@ pub fn approved_spec(item: &ContextItem) -> Option<ContextItemSpec> {
     let default = ContextMatch::default();
     let base = if is_unborn_proposal(item) { &default } else { &item.match_ };
     keep_reach(base, &mut spec.match_);
+    spec.must_deliver = Some(item.must_deliver);
     Some(spec)
 }
 
@@ -122,6 +158,7 @@ pub async fn update_bulk(
     id: Uuid,
     version: i32,
     spec: &ContextItemSpec,
+    by_user: Uuid,
 ) -> Result<Option<ContextItem>, sqlx::Error> {
     let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "UPDATE context_items SET filters = $4, scope = $5, scope_ref = $6, kind = $7, \
@@ -138,7 +175,7 @@ pub async fn update_bulk(
     .bind(spec.enabled)
     .fetch_optional(pool)
     .await?;
-    super::revisions::kept(pool, row.map(ContextItem::from), Some(user_id)).await
+    super::revisions::kept(pool, row.map(ContextItem::from), Some(by_user)).await
 }
 
 async fn delete_returning(
@@ -200,13 +237,11 @@ async fn bulk_one(
     edit: &BulkEdit,
 ) -> Result<ContextItem, AppError> {
     let not_found = || AppError::new(StatusCode::NOT_FOUND, "context item not found");
+    let item = super::editable(pool, ctx, id).await?;
+    let owner = item.user_id;
     if edit.delete {
-        return delete_returning(pool, ctx.user_id, id)
-            .await
-            .map_err(db_err)?
-            .ok_or_else(not_found);
+        return delete_returning(pool, owner, id).await.map_err(db_err)?.ok_or_else(not_found);
     }
-    let item = get_one(pool, ctx.user_id, id).await?.ok_or_else(not_found)?;
     if edit.kind.is_some() && item.kind == "prompt" {
         return Err(AppError::new(StatusCode::UNPROCESSABLE_ENTITY, "a prompt cannot be enforced"));
     }
@@ -219,18 +254,20 @@ async fn bulk_one(
         enabled: edit.enabled.unwrap_or(before.enabled),
         ..before.clone()
     };
-    let spec = resolve_owned_spec(pool, ctx, clean_spec(next)?, &targets::kept(&item)).await?;
+    let spec =
+        resolve_owned_spec(pool, ctx, owner, clean_spec(next)?, &targets::kept(&item)).await?;
     if (&spec.match_, &spec.kind, spec.enabled) == (&before.match_, &before.kind, before.enabled) {
         return Ok(item);
     }
-    update_bulk(pool, ctx.user_id, id, item.version, &spec).await.map_err(db_err)?.ok_or_else(
-        || {
+    update_bulk(pool, owner, id, item.version, &spec, ctx.user_id)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| {
             AppError::new(
                 StatusCode::CONFLICT,
                 "the item changed during the edit; reload and retry",
             )
-        },
-    )
+        })
 }
 
 /// `PATCH /context` — applied directly, no proposal; one item's refusal
@@ -277,7 +314,7 @@ pub async fn bulk_update<S: SessionsContext>(
 mod tests {
     use super::*;
     use crate::auth::Scope;
-    use crate::routes::context::{insert, list_for_user};
+    use crate::routes::context::{get_one, insert, list_for_user};
 
     fn strings(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| (*s).to_owned()).collect()
@@ -387,6 +424,7 @@ mod tests {
             match_: live,
             tags: Vec::new(),
             enabled: true,
+            must_deliver: false,
             version: 3,
             pending: Some(ContextItemSpec {
                 body: "proposed".into(),

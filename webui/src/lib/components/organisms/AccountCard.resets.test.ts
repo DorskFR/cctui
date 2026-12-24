@@ -65,7 +65,7 @@ const account = {
 
 describe('AccountCard limit-reset badge', () => {
 	it('shows only in the column of the provider that holds the resets, never in the header', () => {
-		comp = mount(AccountCard, { target: document.body, props: { account, compact: false, owned: true } });
+		comp = mount(AccountCard, { target: document.body, props: { account, owned: true } });
 		flushSync();
 		const head = document.querySelector('header.head') as HTMLElement;
 		expect(head.querySelector('[data-reset-soon]')).toBeNull();

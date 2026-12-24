@@ -56,14 +56,16 @@ const DELIVERY_CONCURRENCY: usize = 8;
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Fail-closed SSRF guard: requires `https` and refuses a host that is
-/// cluster-local, resolves to an internal address, or does not resolve.
+/// cluster-local, resolves to an internal address, or does not resolve, unless
+/// the operator allows that host and port.
 #[tracing::instrument(
     target = "otel",
     skip_all,
     fields(code.function.name = "validate_notify_url"),
 )]
 pub async fn validate_notify_url(raw: &str) -> Result<(), NotifyUrlError> {
-    cctui_server_kernel::outbound::validate_outbound_url(raw, &[]).await
+    use cctui_server_kernel::outbound::{validate_outbound_url, webhook_allowlist};
+    validate_outbound_url(raw, &webhook_allowlist()).await
 }
 
 /// No redirects and guarded DNS, so neither a 3xx nor a rebound name can move
@@ -71,7 +73,9 @@ pub async fn validate_notify_url(raw: &str) -> Result<(), NotifyUrlError> {
 fn delivery_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
-        cctui_server_kernel::outbound::guarded_client(cctui_server_kernel::outbound::no_allowlist)
+        cctui_server_kernel::outbound::guarded_client(
+            cctui_server_kernel::outbound::webhook_allowlist,
+        )
     })
 }
 

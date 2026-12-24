@@ -8,11 +8,13 @@ use uuid::Uuid;
 
 /// SQL: the stored metadata merged with the announced one. The relation a
 /// session was born with (follow-up, fork, subagent) outlives a later
-/// announcement that calls it a root or nulls it.
+/// announcement that calls it a root or nulls it, and a detached session stays
+/// detached: Codex announces every session with a parent as its subagent.
 macro_rules! merged_metadata {
     () => {
         "(COALESCE(sessions.metadata, '{}'::jsonb) || COALESCE(EXCLUDED.metadata, '{}'::jsonb) \
-          || CASE WHEN COALESCE(sessions.metadata->>'relation', 'root') <> 'root' \
+          || CASE WHEN sessions.metadata->>'relation' = 'detached' \
+                    OR COALESCE(sessions.metadata->>'relation', 'root') <> 'root' \
                    AND COALESCE(EXCLUDED.metadata->>'relation', 'root') = 'root' \
                   THEN jsonb_build_object('relation', sessions.metadata->'relation') \
                   ELSE '{}'::jsonb END)"

@@ -25,6 +25,7 @@ pub mod kind {
     pub const SESSION_ARCHIVED: &str = "session.archived";
     pub const SESSION_UNARCHIVED: &str = "session.unarchived";
     pub const SESSION_FORKED: &str = "session.forked";
+    pub const SESSION_DETACHED: &str = "session.detached";
     pub const SESSION_RESUMED: &str = "session.resumed";
     pub const SESSION_AUTO_RESUMED: &str = "session.auto_resumed";
     pub const SESSION_KILLED: &str = "session.killed";
@@ -234,6 +235,7 @@ pub fn render_summary(kind_name: &str, event: &Event) -> String {
             _ => format!("{} archived", session()),
         },
         kind::SESSION_UNARCHIVED => format!("{} unarchived", session()),
+        kind::SESSION_DETACHED => format!("{} detached from its parent", session()),
         kind::SESSION_FORKED => str_of(d, "child_session_id").map_or_else(
             || format!("{} forked", session()),
             |child| format!("{} forked into {}", session(), short_id(child)),

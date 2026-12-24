@@ -294,9 +294,13 @@ async fn on_session_started<S: SessionsContext>(
         crate::spawn_labels::claim_intent(state.pool(), &local_id, spawn_key_hint.as_deref()).await;
     }
     if features.contains(Feature::Automation) {
-        crate::followup::claim_intent(state.pool(), &local_id, spawn_key_hint.as_deref()).await;
+        let key = spawn_key_hint.as_deref();
+        if let Some(source) = crate::followup::claim_intent(state.pool(), &local_id, key).await {
+            crate::followup_op::launched_from_dialog(state, source, &local_id, user_id);
+        }
         crate::handover::adopt_orphans(state, &local_id).await;
     }
+    crate::detach::claim_intent(state.pool(), &local_id, spawn_key_hint.as_deref()).await;
     claim_context(state, &local_id, spawn_key_hint.as_deref()).await;
     state.claim_spawner(&local_id, spawn_key_hint.as_deref()).await;
     if let Some(context_key) = meta.extra.get("context_key").and_then(serde_json::Value::as_str) {

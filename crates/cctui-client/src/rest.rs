@@ -873,6 +873,10 @@ impl Client {
         self.unit(Self::route("post_sessions_by_id_kill")?, &[("id", session_id)], None).await
     }
 
+    pub async fn detach_session(&self, session_id: &str) -> Result<(), ClientError> {
+        self.unit(Self::route("post_sessions_by_id_detach")?, &[("id", session_id)], None).await
+    }
+
     /// Archives or unarchives a batch of sessions in one request. The server
     /// filters the ids to the ones the caller owns and is idempotent per id.
     pub async fn archive_sessions(

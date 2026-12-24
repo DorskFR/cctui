@@ -27,6 +27,14 @@ pub trait ChildExecutionContext:
         cwd: Option<&str>,
         request: &SpawnChildRequest,
     ) -> impl std::future::Future<Output = ()> + Send;
+    /// The session under `key` starts detached. False when the host has no such
+    /// sessions: it then runs as a child, and the caller is told.
+    fn remember_detached(
+        &self,
+        _key: &str,
+    ) -> impl std::future::Future<Output = Result<bool, sqlx::Error>> + Send {
+        async { Ok(false) }
+    }
     fn deliver_child(
         &self,
         parent: &Parent,
@@ -497,6 +505,9 @@ pub async fn spawn_child(
         ));
     }
     let parent = load_parent(state, session_id, caller).await?;
+    if req.detached {
+        refuse_detached_here(state.child_state().pool(), parent.machine_uuid).await?;
+    }
     let hook_policy = crate::hooks::DispatchAccountStore::for_child(
         state,
         &parent.session_id,
@@ -555,6 +566,13 @@ pub async fn spawn_child(
         .remember_child_context(&parent, &child_key, &authorized.adapter, child_cwd.as_deref(), req)
         .await;
     record_child_cwd(state.child_state().pool(), &child_key, child_cwd.as_deref()).await;
+    let detached = match detach_at_start(state, req, &child_key).await {
+        Ok(detached) => detached,
+        Err(e) => {
+            release_child(state.child_state().pool(), &child_key).await;
+            return Err(e.into());
+        }
+    };
     let spec = child_spec(
         &parent.session_id,
         req,
@@ -576,9 +594,36 @@ pub async fn spawn_child(
         child = %child_key,
         adapter = %authorized.adapter,
         budget = ?authorized.budget_usd,
+        detached,
         "CctuiAgent child spawned",
     );
-    Ok(SpawnChildResponse { session_id: child_key, budget_usd: authorized.budget_usd })
+    Ok(SpawnChildResponse { session_id: child_key, budget_usd: authorized.budget_usd, detached })
+}
+
+async fn detach_at_start(
+    state: &impl ChildExecutionContext,
+    req: &SpawnChildRequest,
+    child_key: &str,
+) -> Result<bool, sqlx::Error> {
+    if req.detached { state.remember_detached(child_key).await } else { Ok(false) }
+}
+
+async fn refuse_detached_here(pool: &sqlx::PgPool, machine: Uuid) -> Result<(), AppError> {
+    let short_lived: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM machines \
+          WHERE id = $1 AND kind IN ('dispatch', 'ephemeral'))",
+    )
+    .bind(machine)
+    .fetch_one(pool)
+    .await?;
+    if short_lived {
+        return Err(deny(
+            StatusCode::CONFLICT,
+            "this session runs on a dispatched machine: a detached session would end with it. \
+             Spawn an ordinary child instead.",
+        ));
+    }
+    Ok(())
 }
 
 /// Relay a follow-up only to a direct child owned by the parent's owner.
@@ -636,18 +681,28 @@ pub async fn resolve_child_adapter(
     parent: &Parent,
     child: &str,
 ) -> Result<String, AppError> {
-    let row: Option<(Option<String>, Option<Uuid>, Option<String>)> = sqlx::query_as(
-        "SELECT parent_id, machine_uuid, adapter_id FROM sessions WHERE id = $1 AND user_id = $2",
+    type ChildRow = (Option<String>, Option<Uuid>, Option<String>, bool);
+    let row: Option<ChildRow> = sqlx::query_as(
+        "SELECT parent_id, machine_uuid, adapter_id, \
+                COALESCE(metadata->>'relation', '') = 'detached' \
+           FROM sessions WHERE id = $1 AND user_id = $2",
     )
     .bind(child)
     .bind(caller)
     .fetch_optional(pool)
     .await?;
-    let Some((child_parent, child_machine, adapter_id)) = row else {
+    let Some((child_parent, child_machine, adapter_id, detached)) = row else {
         return Err(deny(StatusCode::NOT_FOUND, "child session not found"));
     };
     if child_parent.as_deref() != Some(parent.session_id.as_str()) {
         return Err(deny(StatusCode::FORBIDDEN, "session is not a child of this session"));
+    }
+    if detached {
+        return Err(deny(
+            StatusCode::CONFLICT,
+            "the session is detached: it is the user's own now. Use CctuiSend to talk to it and \
+             CctuiHistory to read it.",
+        ));
     }
     if child_machine.is_none() {
         return Err(deny(StatusCode::CONFLICT, "child session has no machine"));
@@ -659,6 +714,34 @@ pub async fn resolve_child_adapter(
 
 /// A completion becomes a turn in the parent, so it is capped like one.
 pub const MAX_COMPLETION_BYTES: usize = 64 * 1024;
+
+async fn is_detached(pool: &sqlx::PgPool, id: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sessions \
+          WHERE id = $1 AND metadata->>'relation' = 'detached')",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+}
+
+/// The newest open session at the end of the follow-ups of a closed one: a
+/// result that is ready while its parent is being replaced goes there.
+async fn live_follow_up(pool: &sqlx::PgPool, id: &str) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "WITH RECURSIVE line AS ( \
+             SELECT id, 0 AS n FROM sessions WHERE id = $1 \
+             UNION ALL \
+             SELECT f.id, line.n + 1 FROM line JOIN sessions f ON f.parent_id = line.id \
+              WHERE f.metadata->>'relation' = 'followup' AND line.n < 50) \
+         SELECT s.id FROM line JOIN sessions s ON s.id = line.id \
+          WHERE line.n > 0 AND s.status NOT IN ('archived', 'ended', 'failed') \
+          ORDER BY line.n DESC, s.registered_at DESC LIMIT 1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
 
 /// Deliver a bounded, neutralized completion only to an owned live parent.
 #[tracing::instrument(
@@ -693,10 +776,18 @@ pub async fn deliver_completion(
     let Some(parent_id) = child.parent_id.as_deref() else {
         return Err(deny(StatusCode::CONFLICT, "session has no parent to report to"));
     };
-    let parent = owned(
-        cctui_server_kernel::peer_session::load_node(state.child_state().pool(), parent_id).await?,
-    )
-    .ok_or_else(|| deny(StatusCode::NOT_FOUND, "parent session not found"))?;
+    if is_detached(state.child_state().pool(), child_id).await? {
+        return Err(deny(StatusCode::CONFLICT, "the session is detached and reports to nobody"));
+    }
+    let pool = state.child_state().pool();
+    let mut parent = cctui_server_kernel::peer_session::load_node(pool, parent_id).await?;
+    if parent.as_ref().is_some_and(|p| !p.is_live())
+        && let Some(heir) = live_follow_up(pool, parent_id).await?
+    {
+        parent = cctui_server_kernel::peer_session::load_node(pool, &heir).await?;
+    }
+    let parent =
+        owned(parent).ok_or_else(|| deny(StatusCode::NOT_FOUND, "parent session not found"))?;
     if !parent.is_live() {
         return Err(deny(
             StatusCode::CONFLICT,
@@ -798,6 +889,21 @@ pub async fn archive_descendant(
     Ok(cctui_proto::api::ArchiveChildResponse { archived, children_used, max_children })
 }
 
+async fn started_detached(
+    pool: &sqlx::PgPool,
+    parent: &str,
+    target: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sessions \
+          WHERE id = $1 AND parent_id = $2 AND metadata->>'relation' = 'detached')",
+    )
+    .bind(target)
+    .bind(parent)
+    .fetch_one(pool)
+    .await
+}
+
 /// Refuse targets outside the caller's owned descendant tree.
 #[tracing::instrument(
     target = "otel",
@@ -824,8 +930,11 @@ pub async fn ensure_descendant(
             .bind(target)
             .fetch_optional(pool)
             .await?;
-    if in_tree && owner == Some(Some(caller)) {
+    let own = owner == Some(Some(caller));
+    if in_tree && own {
         Ok(())
+    } else if own && started_detached(pool, parent, target).await? {
+        Err(deny(StatusCode::CONFLICT, "the session is detached: only the user archives it"))
     } else {
         Err(deny(StatusCode::NOT_FOUND, "no such session below this one"))
     }

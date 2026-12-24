@@ -4,6 +4,8 @@
 	import { Badge, Icon, Text, WorkingDir } from '@dorsk/tsumikit';
 	import GuardStepChip from '#lib/components/molecules/GuardStepChip.svelte';
 	import { headerTitleOf } from '#lib/sessionName.ts';
+	import { startedById } from '#lib/followup.ts';
+	import SessionOrigin from './SessionOrigin.svelte';
 	import { statusBadgeTone } from '#lib/format.ts';
 	import { sessionEnd, sessionEndTitle } from '#lib/sessionEnd.ts';
 	import { branchOf } from '../../../../routes/sessions/sessions.logic';
@@ -29,15 +31,20 @@
 
 	const end = $derived(sessionEnd(session));
 	const branch = $derived(branchOf(session));
+	const startedBy = $derived(startedById(session));
 	const showDir = $derived(headerTitleOf(session) !== session.working_dir);
 	const machine = $derived(session.machine_name || session.machine_id.slice(0, 8));
 	const subLine = $derived(
-		[
-			machine,
-			session.room_name ? `◎ ${session.room_name}` : null,
-			branch,
-			showDir ? session.working_dir.split('/').filter(Boolean).pop() : null
-		]
+		// The one narrow line has no room for more beside who started it.
+		(startedBy
+			? [machine]
+			: [
+					machine,
+					session.room_name ? `◎ ${session.room_name}` : null,
+					branch,
+					showDir ? session.working_dir.split('/').filter(Boolean).pop() : null
+				]
+		)
 			.filter(Boolean)
 			.join(' · ')
 	);
@@ -98,6 +105,7 @@
 			</span>
 		{/if}
 	{/if}
+	{#if startedBy}<SessionOrigin by={startedBy} />{/if}
 	{#if guardStep && !session.ended_at}
 		<GuardStepChip step={guardStep} disabled={guardBusy} ontransition={archived ? undefined : requestGuardTransition} />
 	{/if}
@@ -131,6 +139,9 @@
 	}
 	.subtext {
 		flex: 0 1 auto;
+	}
+	.collapsed .subtext {
+		flex-shrink: 4;
 	}
 	.branch {
 		flex: 0 3 auto;
