@@ -1,8 +1,6 @@
 //! `cctui-dispatcher-docker` `dispatcher.toml`; loaded and saved through
-//! [`DispatcherConfig`].
+//! [`cctui_dispatcher_core::DispatcherConfig`].
 
-#[cfg(test)]
-use cctui_dispatcher_core::DispatcherConfig;
 use serde::{Deserialize, Serialize};
 
 /// How a cell's agent egress is confined.

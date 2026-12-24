@@ -1,5 +1,5 @@
 //! `cctui-dispatcher-kube` `dispatcher.toml`; loaded and saved through
-//! [`DispatcherConfig`].
+//! [`cctui_dispatcher_core::DispatcherConfig`].
 
 use serde::{Deserialize, Serialize};
 

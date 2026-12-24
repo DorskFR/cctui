@@ -1,5 +1,5 @@
 //! `cctui-dispatcher-apple` `dispatcher.toml`; loaded and saved through
-//! [`DispatcherConfig`].
+//! [`cctui_dispatcher_core::DispatcherConfig`].
 
 use std::path::PathBuf;
 
