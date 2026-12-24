@@ -93,6 +93,24 @@ fn write(path: &Path, part: &Part) -> Result<()> {
     Ok(())
 }
 
+/// What brings the launcher to a service from before it existed. Neither an
+/// update nor a restart rewrites the service.
+pub const INSTALL_ONCE_MORE: &str = "this Mac's service was installed before the launcher \
+     existed, so every daemon update drops its folder access: run `cctui-daemon service install` \
+     once more";
+
+/// Whether launchd started this daemon itself, though this Mac could use the
+/// launcher.
+#[must_use]
+pub fn is_missing() -> bool {
+    started_without(bundle_path().is_some(), std::os::unix::process::parent_id())
+}
+
+/// launchd is process 1; a daemon started by hand has a shell above it.
+const fn started_without(launcher_runs_here: bool, parent: u32) -> bool {
+    launcher_runs_here && parent == 1
+}
+
 /// The one step only a person at the Mac can take.
 #[must_use]
 pub fn full_disk_access_fix(bundle: &Path) -> String {
@@ -138,6 +156,13 @@ mod tests {
                 part.path
             );
         }
+    }
+
+    #[test]
+    fn only_a_mac_service_that_launchd_starts_directly_lacks_the_launcher() {
+        assert!(started_without(true, 1));
+        assert!(!started_without(true, 4711), "under the launcher, or started by hand");
+        assert!(!started_without(false, 1), "Linux, or an Intel Mac");
     }
 
     #[test]

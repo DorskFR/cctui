@@ -716,7 +716,7 @@ export const endpoints = {
     return api.get<BriefResponse>(`/sessions/${sessionId}/brief${qs ? `?${qs}` : ""}`);
   },
   resume: (sessionId: string) =>
-    api.post<void>(`/sessions/${sessionId}/resume`, {}),
+    api.post<SpawnResponse | undefined>(`/sessions/${sessionId}/resume`, {}),
   /** Rebind one of a session's per-family gateway bindings.
    *  Pure server-side rebind: the worker keeps running and its next upstream
    *  call in the target credential's family lands on `account` (a name or id);

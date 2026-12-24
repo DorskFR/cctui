@@ -324,6 +324,9 @@ async fn build_state(
         })
         .flatten()
         .map(Arc::new);
+    if passkeys.is_some() {
+        auth_config.ask_for_passkeys();
+    }
 
     Ok(AppState {
         core: crate::core_state::CoreState::new(

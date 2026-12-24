@@ -749,6 +749,9 @@ jobs:
       - name: The release takes push CI's binaries or builds its own
         run: bash scripts/release-ci-bins.test.sh
 
+      - name: The installer picks, checks and starts the right daemon
+        run: bash scripts/install.test.sh
+
       - name: Darwin binaries get a pinned Mach-O UUID
         run: bash scripts/pin-macho-uuid.test.sh
 

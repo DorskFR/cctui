@@ -182,6 +182,11 @@ pub fn reduce_attach(app: &mut App, action: AttachAction) -> Vec<Effect> {
             app.toast(Level::Error, message);
             Vec::new()
         }
+        AttachAction::LargePaste(text)
+            if !app.features.contains(cctui_proto::features::Feature::Uploads) =>
+        {
+            super::reduce(app, super::Action::PasteText(text))
+        }
         AttachAction::LargePaste(text) => large_paste(app, text),
         AttachAction::FocusChips => {
             focus_chips(app);

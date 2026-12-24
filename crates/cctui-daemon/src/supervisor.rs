@@ -862,6 +862,13 @@ impl Supervisor {
                     tracing::info!(%adapter_id, %local_id, "interrupt routed off the command path");
                     return;
                 }
+                if let AdapterCommand::SendMessage { local_id, message_id: Some(id), .. } =
+                    command.as_ref()
+                    && !crate::callrepeat::first_sight(*id)
+                {
+                    tracing::info!(%adapter_id, %local_id, %id, "message was here before; dropped");
+                    return;
+                }
                 if let AdapterCommand::Reply { local_id, text, command_id, .. } = command.as_ref()
                     && cctui_proto::injected::is_spoken_prompt(text)
                 {

@@ -3026,6 +3026,7 @@ mod restores {
             local_id: RECORDED.to_owned(),
             working_dir: None,
             env: BTreeMap::new(),
+            command_id: None,
         }
     }
 

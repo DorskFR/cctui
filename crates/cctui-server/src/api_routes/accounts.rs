@@ -70,7 +70,7 @@ pub(super) fn register(r: Routes) -> Routes {
             Authn::Bearer,
             Human,
         )
-        .add(
+        .add_minting(
             &[GET, Method::POST],
             "/accounts/{id}/service-tokens",
             "List or mint the account's service tokens.",

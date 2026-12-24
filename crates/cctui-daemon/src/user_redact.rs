@@ -90,7 +90,7 @@ fn claim_unkeyed(local_id: &str, working_dir: Option<&str>) {
 
 pub fn note_command(command: &AdapterCommand) {
     match command {
-        AdapterCommand::SendMessage { local_id, text }
+        AdapterCommand::SendMessage { local_id, text, .. }
         | AdapterCommand::Reply { local_id, text, .. } => remember(local_id, text),
         AdapterCommand::Spawn { spec, session_id: Some(key), .. } => {
             if let Some(prompt) = &spec.prompt {

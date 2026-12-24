@@ -2118,7 +2118,7 @@ pub const ROUTES: &[Route] = &[
         path: "/sessions/{id}/resume",
         summary: "Resume an exited session.",
         request: None,
-        response: None,
+        response: Some("SpawnResponse"),
         feature: Some(Feature::MachineSpawn),
     },
     Route {

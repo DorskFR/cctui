@@ -265,8 +265,12 @@ fn perform(client: &ServerClient, machine_key: &str, action: Action) {
         Action::FollowUp { adapter_id, local_id, text } => {
             let tx = ADAPTERS.lock().ok().and_then(|m| m.get(&adapter_id).cloned());
             let sent = tx.is_some_and(|tx| {
-                tx.try_send(AdapterCommand::SendMessage { local_id: local_id.clone(), text })
-                    .is_ok()
+                tx.try_send(AdapterCommand::SendMessage {
+                    local_id: local_id.clone(),
+                    text,
+                    message_id: None,
+                })
+                .is_ok()
             });
             if sent {
                 tracing::info!(%adapter_id, %local_id, "tool block: follow-up sent");

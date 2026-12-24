@@ -691,6 +691,7 @@ impl SessionDriver for SdkDriver {
         local_id: String,
         working_dir: Option<String>,
         env: BTreeMap<String, String>,
+        _command_id: Option<uuid::Uuid>,
     ) -> CommandOutcome {
         self.resume(&local_id, working_dir, env).await?;
         Ok(Handled::Done)

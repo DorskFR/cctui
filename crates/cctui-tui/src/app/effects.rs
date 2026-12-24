@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use cctui_client::{Client, ConversationFetch, FileRead, Page, UploadFile, WsClient};
 use cctui_proto::drafts::{composer_draft_key, session_history_key};
+use cctui_proto::features::FeatureSet;
 use cctui_proto::ws::AgentEvent;
 use tokio::sync::mpsc;
 
@@ -49,6 +50,8 @@ pub struct Effects {
     tx: mpsc::Sender<Effect>,
     /// The action channel, so a dropped effect can still say so.
     notify: mpsc::Sender<Action>,
+    /// What the server has mounted. Nothing is asked of it beyond that.
+    features: FeatureSet,
 }
 
 impl Effects {
@@ -56,7 +59,11 @@ impl Effects {
     /// succession must reach the server in the order they were sent. Effects
     /// that answer only to themselves ([`Effect::runs_concurrently`]) go to
     /// bounded side tasks, so one slow read cannot hold the lane.
-    pub fn start(server: Arc<Client>, ws: Arc<WsClient>) -> (Self, mpsc::Receiver<Action>) {
+    pub fn start(
+        server: Arc<Client>,
+        ws: Arc<WsClient>,
+        features: FeatureSet,
+    ) -> (Self, mpsc::Receiver<Action>) {
         let (tx, mut rx) = mpsc::channel::<Effect>(QUEUE);
         let (action_tx, action_rx) = mpsc::channel::<Action>(QUEUE);
         let notify = action_tx.clone();
@@ -90,7 +97,7 @@ impl Effects {
             }
         });
 
-        (Self { tx, notify }, action_rx)
+        (Self { tx, notify, features }, action_rx)
     }
 
     /// A dropped effect is a key press that did nothing, so the user is told
@@ -99,6 +106,9 @@ impl Effects {
     /// A dropped send needs more than a toast: nothing else will ever report on
     /// it, so it is failed here or it sits at "Sending" for good.
     pub fn dispatch(&self, effect: Effect) {
+        if !self.features.allows(crate::features::of_effect(&effect)) {
+            return;
+        }
         let Err(rejected) = self.tx.try_send(effect) else { return };
         tracing::warn!("the effect queue is full; dropping an effect");
         if let Effect::SendMessage { send_id, .. } = rejected.into_inner() {
@@ -404,11 +414,11 @@ async fn run(server: &Client, ws: &WsClient, drafts: &DraftSaver, effect: Effect
             })]
         }
         Effect::Resume { session_id } => {
-            let error = server.resume(&session_id).await.err();
-            if let Some(e) = error.as_ref() {
+            let sent = server.resume(&session_id).await.map_err(|e| {
                 tracing::warn!(%e, "resume failed");
-            }
-            vec![Action::Controls(ControlsAction::Resumed(error.map(|e| e.to_string())))]
+                e.to_string()
+            });
+            vec![Action::Controls(ControlsAction::Resumed(sent))]
         }
         Effect::Fork { session_id, request } => match server.fork(&session_id, &request).await {
             Ok(resp) => vec![Action::Controls(ControlsAction::Forked(resp.session_id))],
@@ -1225,6 +1235,8 @@ fn read_clipboard_image() -> Action {
 mod tests {
     use std::time::Duration;
 
+    use cctui_proto::features::FeatureSet;
+
     use super::{CONCURRENCY, Effect, Effects};
     use crate::app::Action;
 
@@ -1247,6 +1259,13 @@ mod tests {
     }
 
     fn effects_against(base: &str) -> (Effects, tokio::sync::mpsc::Receiver<Action>) {
+        effects_with(base, FeatureSet::all())
+    }
+
+    fn effects_with(
+        base: &str,
+        features: FeatureSet,
+    ) -> (Effects, tokio::sync::mpsc::Receiver<Action>) {
         cctui_tls::install_crypto_provider();
         // A request budget far longer than the test, so the read really does hang
         // rather than being rescued by its own timeout.
@@ -1257,7 +1276,36 @@ mod tests {
             Duration::from_secs(30),
         ));
         let ws = std::sync::Arc::new(cctui_client::WsClient::start(client.ws_connector()).0);
-        Effects::start(client, ws)
+        Effects::start(client, ws, features)
+    }
+
+    /// The first request to leave is the core one: nothing was asked of the
+    /// routes of an off feature, though their effects were dispatched first.
+    #[tokio::test]
+    async fn no_request_leaves_for_a_route_that_is_not_mounted() {
+        use tokio::io::AsyncReadExt as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (effects, _actions) = effects_with(&base, FeatureSet::none());
+        effects.dispatch(Effect::LoadDraftIndex);
+        effects.dispatch(Effect::FetchMachines);
+        effects.dispatch(Effect::LoadPins { session_id: "s-a".to_owned() });
+        effects.dispatch(Effect::FetchSessionStats);
+        let first = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut head = [0u8; 2048];
+                let n = socket.read(&mut head).await.unwrap();
+                let head = String::from_utf8_lossy(&head[..n]).into_owned();
+                // The live socket connects on its own.
+                if !head.starts_with("GET /api/v1/ws") {
+                    return head;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(first.starts_with("GET /api/v1/sessions/stats"), "{first}");
     }
 
     /// F8: a read that never comes back used to sit on the one lane and hold

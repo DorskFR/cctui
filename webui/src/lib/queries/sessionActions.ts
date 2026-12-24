@@ -275,8 +275,9 @@ export function useSessionActions() {
       return res;
     },
     resume: async (id: string) => {
-      await endpoints.resume(id);
+      const res = await endpoints.resume(id);
       inval();
+      return res;
     },
     // Mid-chat attachments: stage files for a running session and
     // return the staged paths the composer references under the reply.

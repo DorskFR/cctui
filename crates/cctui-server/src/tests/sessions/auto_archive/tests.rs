@@ -127,11 +127,15 @@ async fn an_automatic_archive_never_removes_a_working_child() {
 }
 
 async fn reply(pool: &sqlx::PgPool, id: &str, text: &str) {
+    message(pool, id, json!({"role": "assistant", "text": text})).await;
+}
+
+async fn message(pool: &sqlx::PgPool, id: &str, payload: Value) {
     sqlx::query(
         "INSERT INTO stream_events (session_id, event_type, payload) VALUES ($1, 'message', $2)",
     )
     .bind(id)
-    .bind(json!({"role": "assistant", "text": text}))
+    .bind(payload)
     .execute(pool)
     .await
     .unwrap();
@@ -230,4 +234,26 @@ async fn an_armed_idle_session_waits_for_a_reply_after_arming() {
     run(&state, Some(uid)).await;
     assert_eq!(status_of(&pool, &id).await, "archived");
     assert_eq!(archived_detail(&pool, &id).await["initiator"], "automatic");
+}
+
+/// Codex messages are stored as the app-server sends them, without a role.
+#[tokio::test]
+async fn an_armed_codex_session_archives_after_its_reply() {
+    let Some(url) = cctui_server_kernel::test_support::db_url("auto_archive_armed_codex") else {
+        return;
+    };
+    let pool = sqlx::PgPool::connect(&url).await.expect("connect test db");
+    let state = AppState::for_test(pool.clone());
+    let (uid, machine) = seed_user_machine(&pool, "aa-codex").await;
+    let id = seed_session(&pool, uid, machine, Some("codex")).await;
+    set_signals(&pool, &id, None, DONE, json!({})).await;
+    assert!(cctui_server_sessions::auto_archive::arm(&pool, &id, true).await.unwrap());
+
+    message(&pool, &id, json!({"id": "u1", "type": "userMessage", "text": "wrap up"})).await;
+    run(&state, Some(uid)).await;
+    assert_eq!(status_of(&pool, &id).await, "active", "only the person has spoken");
+
+    message(&pool, &id, json!({"id": "a1", "type": "agentMessage", "text": "wrapped up"})).await;
+    run(&state, Some(uid)).await;
+    assert_eq!(status_of(&pool, &id).await, "archived");
 }

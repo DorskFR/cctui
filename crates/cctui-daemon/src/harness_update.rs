@@ -68,6 +68,7 @@ pub fn report() -> HarnessReport {
         codex_sandbox: sandbox_probe::last(),
         binaries: crate::adapter_probe::report(),
         health: crate::machine_health::last(),
+        launcher_missing: crate::launcher::is_missing(),
     }
 }
 

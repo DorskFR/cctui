@@ -534,8 +534,12 @@ pub async fn spawn_child(
 
     let cap = capability_for(state, session_id).await;
     let usage = Usage { parent_mode: parent.permission_mode, ..Usage::default() };
-    let child_id = Uuid::new_v4();
+    let child_id =
+        req.call_id.map_or_else(Uuid::new_v4, |c| SpawnChildRequest::child_of(session_id, c));
     let child_key = child_id.to_string();
+    if let Some(started) = started_before(state, cap.as_ref(), req, child_id).await? {
+        return Ok(started);
+    }
     // Persisted before the frame: the child pulls its gateway env the moment it
     // launches, and a missing row there would hand it the unclamped default.
     let (authorized, _) = crate::child_policy::reserve_child(
@@ -597,15 +601,10 @@ pub async fn spawn_child(
         ChildLaunch { cwd: child_cwd, model, service_tier, env, hook_policy },
     );
     if let Err(err) = state.deliver_child(&parent, child_id, spec).await {
-        release_child(state.child_state().pool(), &child_key).await;
-        return Err(err);
+        return Err(undelivered(state.child_state().pool(), &child_key, err).await);
     }
 
-    // The child's dollar budget is session-scoped, so it rides the in-memory
-    // per-session map the gateway overlays onto the account's soft limits.
-    if let Some(budget) = authorized.budget_usd {
-        state.child_state().session_usd_budgets().insert(child_key.clone(), budget);
-    }
+    hold_to_budget(state, &child_key, authorized.budget_usd);
     tracing::info!(
         parent = %session_id,
         child = %child_key,
@@ -615,6 +614,92 @@ pub async fn spawn_child(
         "CctuiAgent child spawned",
     );
     Ok(SpawnChildResponse { session_id: child_key, budget_usd: authorized.budget_usd, detached })
+}
+
+/// The child's dollar budget is session-scoped, so it rides the in-memory
+/// per-session map the gateway overlays onto the account's soft limits.
+fn hold_to_budget(state: &impl ChildExecutionContext, child_key: &str, budget_usd: Option<f64>) {
+    if let Some(budget) = budget_usd {
+        state.child_state().session_usd_budgets().insert(child_key.to_owned(), budget);
+    }
+}
+
+const STILL_STARTING: &str = "the child of this call is still being started";
+
+/// How long a reservation without a launch may belong to a request that is
+/// still running. After that its server died before it launched anything.
+const RESERVING_SECS: i64 = 20;
+
+fn is_duplicate(err: &AppError) -> bool {
+    matches!(err, AppError::Db(db) if db.as_database_error()
+        .is_some_and(sqlx::error::DatabaseError::is_unique_violation))
+}
+
+/// Two repeats of one call can race to the launch. The loser leaves the
+/// reservation to the winner.
+async fn undelivered(pool: &sqlx::PgPool, child_key: &str, err: AppError) -> AppError {
+    if is_duplicate(&err) {
+        return deny(StatusCode::TOO_EARLY, STILL_STARTING);
+    }
+    release_child(pool, child_key).await;
+    err
+}
+
+/// What a repeated call is told: the child it already started, why that one
+/// did not start, or to ask again. `None` when nothing was launched yet.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(code.function.name = "started_before", child = %child),
+)]
+async fn started_before(
+    state: &impl ChildExecutionContext,
+    cap: Option<&SpawnCapability>,
+    req: &SpawnChildRequest,
+    child: Uuid,
+) -> Result<Option<SpawnChildResponse>, AppError> {
+    if req.call_id.is_none() {
+        return Ok(None);
+    }
+    let pool = state.child_state().pool();
+    let key = child.to_string();
+    let reserved: Option<(f64, bool)> = sqlx::query_as(
+        "SELECT budget_usd, created_at > now() - $2::bigint * interval '1 second' \
+           FROM spawn_tree_grants WHERE child_id = $1",
+    )
+    .bind(&key)
+    .bind(RESERVING_SECS)
+    .fetch_optional(pool)
+    .await?;
+    let Some(launch) = crate::machine_launches::find(pool, &key, None).await? else {
+        return match reserved {
+            Some((_, true)) => Err(deny(StatusCode::TOO_EARLY, STILL_STARTING)),
+            Some((_, false)) => {
+                release_child(pool, &key).await;
+                Ok(None)
+            }
+            None => Ok(None),
+        };
+    };
+    match launch.state.as_str() {
+        "prepared" => Err(deny(StatusCode::TOO_EARLY, STILL_STARTING)),
+        "refused" | "delivery_failed" => {
+            let why = launch.detail.unwrap_or_else(|| "the child did not start".to_owned());
+            Err(deny(StatusCode::SERVICE_UNAVAILABLE, why))
+        }
+        _ => {
+            let in_a_budgeted_tree = cap.is_some_and(|c| c.max_tree_budget_usd.is_some());
+            let budget_usd = if in_a_budgeted_tree {
+                reserved.map(|(granted, _)| granted)
+            } else {
+                req.budget_usd.or_else(|| cap.and_then(|c| c.max_budget_usd))
+            };
+            hold_to_budget(state, &key, budget_usd);
+            let detached = req.detached && state.remember_detached(&key).await?;
+            tracing::info!(child = %key, "repeated CctuiAgent call answered with its child");
+            Ok(Some(SpawnChildResponse { session_id: key, budget_usd, detached }))
+        }
+    }
 }
 
 async fn room_to_start_in(
@@ -688,6 +773,7 @@ pub async fn message_child(
         cctui_proto::adapter::AdapterCommand::SendMessage {
             local_id: child.to_owned(),
             text: req.prompt.clone(),
+            message_id: req.call_id,
         },
     )
     .await

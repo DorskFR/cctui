@@ -138,10 +138,31 @@ struct ColdRow {
     child: bool,
     settings: Option<Value>,
     last_turn_at: Option<DateTime<Utc>>,
+    status: String,
+    tempo: Option<String>,
+    agent_state: Option<String>,
+    activity: Option<String>,
+}
+
+impl ColdRow {
+    /// In a turn, however long ago its last model call was: a command can
+    /// outlast the cache, and a follow-up would archive the session under it.
+    /// A session without a worker keeps what it reported last.
+    fn working(&self) -> bool {
+        self.status != "inactive"
+            && crate::routes::sessions::bucket_from_signals(
+                self.tempo.as_deref(),
+                self.agent_state.as_deref(),
+                self.activity.as_deref(),
+                None,
+                &[],
+                &std::collections::HashMap::new(),
+            ) == cctui_proto::classifier::Bucket::Working
+    }
 }
 
 const COLD_SQL: &str = concat!(
-    "SELECT s.adapter_id, s.model, ",
+    "SELECT s.adapter_id, s.model, s.status, s.tempo, s.agent_state, s.activity, ",
     crate::cold_gate::short_cache_sql!(),
     " AS short_cache, s.parent_id IS NOT NULL AND ",
     nests_under_parent!("s"),
@@ -163,7 +184,10 @@ pub async fn applies(pool: &sqlx::PgPool, session_id: &str, user: Uuid) -> sqlx:
             row.model.as_deref(),
             row.short_cache,
         );
-        !row.child && pref.follows_up() && is_cold(row.last_turn_at, Utc::now(), ttl)
+        !row.child
+            && !row.working()
+            && pref.follows_up()
+            && is_cold(row.last_turn_at, Utc::now(), ttl)
     }))
 }
 

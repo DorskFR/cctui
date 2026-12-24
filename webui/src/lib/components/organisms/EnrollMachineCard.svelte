@@ -1,17 +1,42 @@
 <script lang="ts">
 	import { apiOrigin } from '#lib/config.ts';
+	import { errMessage } from '#lib/api.ts';
 	import { copyText } from '#lib/clipboard.ts';
+	import { ENROLL_TOKEN_MINUTES, enrollCommand, enrollScopes } from '#lib/enroll.ts';
 	import { m } from '#lib/paraglide/messages.js';
-	import InlineCode, { SLOT } from '#lib/components/atoms/InlineCode.svelte';
+	import { useMe, useUserActions, useVersion } from '#lib/queries/index.ts';
+	import { toasts } from '#lib/toast.svelte.ts';
 	import { Button, Card, Stack, Text } from '@dorsk/tsumikit';
 	import { hasFeature } from '#lib/features.svelte.ts';
 
-	const enrollCmd = $derived(
-		`cctui-daemon enroll --server-url ${apiOrigin()} --token <user-token> --name "$(hostname)"`
-	);
+	const me = useMe();
+	const version = useVersion();
+	const actions = useUserActions();
 
-	async function copyEnroll() {
-		await copyText(enrollCmd);
+	let token = $state<string | null>(null);
+	let minting = $state(false);
+
+	const mayEnroll = $derived(!!me.data?.user_id && me.data.scopes.includes('enroll'));
+	const command = $derived(enrollCommand(version.data, apiOrigin(), token));
+
+	async function mint() {
+		const uid = me.data?.user_id;
+		if (!uid || minting) return;
+		minting = true;
+		try {
+			const expires = new Date(Date.now() + ENROLL_TOKEN_MINUTES * 60_000);
+			const minted = await actions.mintKey(
+				uid,
+				m.home_enroll_token_label(),
+				enrollScopes(me.data!.scopes),
+				expires
+			);
+			token = minted.key;
+		} catch (e) {
+			toasts.error(errMessage(e));
+		} finally {
+			minting = false;
+		}
 	}
 </script>
 
@@ -19,15 +44,23 @@
 	<Card padding="md">
 		<Stack data-journey="enroll">
 			<Text weight="bold">{m.home_enroll_title()}</Text>
-			<Text as="p" tone="muted" size="sm">
-				<InlineCode text={m.home_enroll_install({ daemon: SLOT })} code="cctui-daemon" />
-			</Text>
+			<Text as="p" tone="muted" size="sm">{m.home_enroll_install()}</Text>
 			<div class="cmd" data-journey="enroll-cmd">
-				<div class="cmd-text"><Text as="div" variant="code">{enrollCmd}</Text></div>
-				<Button size="sm" data-journey="enroll-copy" onclick={copyEnroll}>{m.common_copy()}</Button>
+				<div class="cmd-text"><Text as="div" variant="code">{command}</Text></div>
+				{#if token}
+					<Button size="sm" data-journey="enroll-copy" onclick={() => copyText(command)}>{m.common_copy()}</Button>
+				{:else}
+					<Button size="sm" data-journey="enroll-copy" disabled={!mayEnroll || minting} onclick={mint}>
+						{m.home_enroll_create()}
+					</Button>
+				{/if}
 			</div>
 			<Text as="p" tone="muted" size="sm">
-				{m.home_enroll_run_as_service()} <Text variant="code">cctui-daemon service install</Text>
+				{#if me.data && !mayEnroll}
+					{m.home_enroll_no_scope()}
+				{:else}
+					{m.home_enroll_expiry({ minutes: ENROLL_TOKEN_MINUTES })}
+				{/if}
 			</Text>
 		</Stack>
 	</Card>

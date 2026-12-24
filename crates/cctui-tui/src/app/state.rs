@@ -235,6 +235,8 @@ pub struct SelectionAnchor {
 #[allow(clippy::struct_excessive_bools)]
 pub struct App {
     pub router: Router,
+    /// What the server runs with; everything until it says otherwise.
+    pub features: cctui_proto::features::FeatureSet,
     /// Loaded once at startup; `App::new()` is always the built-in defaults so
     /// a test never depends on the user's own `tui.toml`.
     pub config: crate::config::Config,
@@ -442,9 +444,17 @@ impl App {
         self.message_input.move_cursor(jump);
     }
 
+    /// Take the server's word on what is on. Once, after the config is loaded:
+    /// the keys of a feature that is off are unbound for good.
+    pub fn use_features(&mut self, features: cctui_proto::features::FeatureSet) {
+        self.features = features;
+        self.config.keys.retain(|action| features.allows(crate::features::of_key(action)));
+    }
+
     pub fn new() -> Self {
         Self {
             router: Router::new(View::SessionList),
+            features: cctui_proto::features::FeatureSet::all(),
             config: crate::config::Config::default(),
             version: env!("CARGO_PKG_VERSION"),
             sessions: Vec::new(),
