@@ -9,7 +9,7 @@ const USER = clip('user');
 const REPLY_S = 4.5;
 const USER_S = 3.2;
 
-test.use({ permissions: ['microphone'], launchOptions: { args: ['--autoplay-policy=no-user-gesture-required'] } });
+test.use({ permissions: ['microphone'], launchOptions: { args: ['--autoplay-policy=no-user-gesture-required', '--js-flags=--liftoff-only'] } });
 test.skip(({ browserName }) => browserName !== 'chromium', 'one browser is enough for page-level audio');
 
 type Room = typeof globalThis & { say: (b64: string, gain: number, seconds?: number) => Promise<void>; echoing: number; toned: number };
@@ -138,12 +138,22 @@ async function talk(page: Page, mode: 'voice' | 'whisper', echo: number, bargeIn
 	);
 	const sent: Buffer[] = [];
 	const said: string[] = [];
+	let ended = 0;
+	let part = false;
 	let server: WebSocketRoute | undefined;
 	await page.routeWebSocket(/\/ws\/voice/, (ws) => {
 		server = ws;
 		ws.onMessage((m) => {
-			if (typeof m === 'string') said.push(JSON.parse(m).type);
-			else sent.push(Buffer.from(m));
+			if (typeof m === 'string') {
+				said.push(JSON.parse(m).type);
+				part = said.at(-1) === 'part';
+				if (said.at(-1) === 'utterance_end') ended++;
+			} else {
+				sent.push(Buffer.from(m));
+				// Audio that is not announced as a part ends its utterance.
+				if (!part) ended++;
+				part = false;
+			}
 		});
 	});
 	await page.setViewportSize({ width: 390, height: 844 });
@@ -161,6 +171,8 @@ async function talk(page: Page, mode: 'voice' | 'whisper', echo: number, bargeIn
 		bar,
 		tell: (msg: object) => server?.send(JSON.stringify(msg)),
 		heard: (clip: Buffer) => heardIn(page, Buffer.concat(sent), clip),
+		/** What `say` said has been sent to its end. */
+		sentWhole: (n = 1) => expect.poll(() => ended, { timeout: 15_000 }).toBeGreaterThanOrEqual(n),
 		seconds: () => sent.reduce((n, b) => n + b.length, 0) / 32_000,
 		reply: async () => {
 			const id = `1-${++line}`;
@@ -207,7 +219,7 @@ for (const mode of ['voice', 'whisper'] as const) {
 			await expect(t.bar).toContainText('Listening', { timeout: 15_000 });
 			await page.waitForTimeout(700);
 			await t.say();
-			await page.waitForTimeout((USER_S + 4) * 1000);
+			await t.sentWhole();
 			t.save(`${mode}-after`);
 			expect(await t.heard(REPLY)).toEqual([]);
 			expect((await t.heard(USER)).length).toBeGreaterThanOrEqual(5);
@@ -227,7 +239,7 @@ for (const mode of ['voice', 'whisper'] as const) {
 			await t.say();
 			await page.waitForTimeout(USER_S * 1000 - 200);
 			t.tell({ type: 'delivered', utterances: 5, sent: true });
-			await page.waitForTimeout(4000);
+			await t.sentWhole();
 			t.save(`${mode}-tone-while-talking`);
 			expect((await t.heard(USER)).length).toBeGreaterThanOrEqual(5);
 		});
@@ -238,7 +250,7 @@ for (const mode of ['voice', 'whisper'] as const) {
 				t.tell({ type: 'delivered', utterances: 1, sent: true });
 				await expect.poll(() => page.evaluate(() => (globalThis as Room).toned)).toBe(1);
 				await t.say(gain, 0.7);
-				await page.waitForTimeout(5000);
+				await t.sentWhole();
 				t.save(`${mode}-short-${gain}`);
 				expect(t.seconds()).toBeGreaterThan(0.6);
 				expect((await t.heard(USER)).length).toBeGreaterThanOrEqual(1);
@@ -253,7 +265,7 @@ test('talking over a reply still interrupts it, without sending what it had said
 	await page.waitForTimeout(2500);
 	await t.say();
 	await expect.poll(() => t.said, { timeout: 3000 }).toContain('interrupt');
-	await page.waitForTimeout((USER_S + 3) * 1000);
+	await t.sentWhole();
 	t.save('barge');
 	expect((await t.heard(REPLY)).every((s) => s >= 2)).toBe(true);
 	expect((await t.heard(USER)).length).toBeGreaterThanOrEqual(4);

@@ -18,36 +18,35 @@ for (const viewport of [
 			await expect(page.getByTestId('outcome-inline')).toHaveCount(0);
 			const withOutcome = (await activity(page).boundingBox())?.height ?? 0;
 
+			await test.step('Details opens the full outcome above the bar without horizontal overflow', async () => {
+				await bar(page).getByRole('button', { name: 'Details' }).click();
+				await expect(panel(page)).toBeVisible();
+				await expect(panel(page)).toContainText(OUTCOME.headline);
+				await expect(panel(page)).toContainText('registration-confirmation.html');
+				const link = panel(page).getByRole('link');
+				await expect(link).toHaveAttribute('target', '_blank');
+				const p = await panel(page).boundingBox();
+				const a = await activity(page).boundingBox();
+				expect((p?.y ?? 0) + (p?.height ?? 0)).toBeLessThanOrEqual((a?.y ?? 0) + 1);
+				const overflow = await panel(page).evaluate((el) => el.scrollWidth - el.clientWidth);
+				expect(overflow).toBeLessThanOrEqual(0);
+				const code = await panel(page)
+					.locator('pre')
+					.evaluateAll((els) => els.map((el) => el.scrollWidth - el.clientWidth));
+				expect(code.length, 'the body carries a code block').toBeGreaterThan(0);
+				for (const spill of code) expect(spill, 'code blocks wrap instead of scrolling').toBeLessThanOrEqual(0);
+				const pageOverflow = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+				expect(pageOverflow).toBeLessThanOrEqual(0);
+
+				await bar(page).getByRole('button', { name: 'Hide' }).click();
+				await expect(panel(page)).toHaveCount(0);
+			});
+
 			await openOutcome(page, { events: conversation([{ type: 'text', content: '▷ User: and the templates?', meta: false, ts: Date.now() + 60_000, seq: 2 }]) });
 			await expect(activity(page)).toContainText('Idle');
 			await expect(bar(page)).toHaveCount(0);
 			const idle = (await activity(page).boundingBox())?.height ?? 0;
 			expect(Math.abs(withOutcome - idle)).toBeLessThanOrEqual(1);
-		});
-
-		test('Details opens the full outcome above the bar without horizontal overflow', async ({ page }) => {
-			await openOutcome(page);
-			await bar(page).getByRole('button', { name: 'Details' }).click();
-			await expect(panel(page)).toBeVisible();
-			await expect(panel(page)).toContainText(OUTCOME.headline);
-			await expect(panel(page)).toContainText('registration-confirmation.html');
-			const link = panel(page).getByRole('link');
-			await expect(link).toHaveAttribute('target', '_blank');
-			const p = await panel(page).boundingBox();
-			const a = await activity(page).boundingBox();
-			expect((p?.y ?? 0) + (p?.height ?? 0)).toBeLessThanOrEqual((a?.y ?? 0) + 1);
-			const overflow = await panel(page).evaluate((el) => el.scrollWidth - el.clientWidth);
-			expect(overflow).toBeLessThanOrEqual(0);
-			const code = await panel(page)
-				.locator('pre')
-				.evaluateAll((els) => els.map((el) => el.scrollWidth - el.clientWidth));
-			expect(code.length, 'the body carries a code block').toBeGreaterThan(0);
-			for (const spill of code) expect(spill, 'code blocks wrap instead of scrolling').toBeLessThanOrEqual(0);
-			const pageOverflow = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
-			expect(pageOverflow).toBeLessThanOrEqual(0);
-
-			await bar(page).getByRole('button', { name: 'Hide' }).click();
-			await expect(panel(page)).toHaveCount(0);
 		});
 
 		test('needs input and failed take their own label', async ({ page }) => {

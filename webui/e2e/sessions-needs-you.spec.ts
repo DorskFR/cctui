@@ -91,6 +91,12 @@ for (const [name, size] of [
 			let push = (_: object) => {};
 			await page.routeWebSocket(/\/api\/v1\/ws(\?|$)/, (ws) => {
 				push = (f) => ws.send(JSON.stringify(f));
+				// A real server closes each replay; until then, or for ten seconds, prompts are held back.
+				push({ type: 'prompts_synced' });
+				ws.onMessage((m) => {
+					const { type, session_id } = JSON.parse(String(m));
+					if (type === 'subscribe') push({ type: 'prompts_replayed', session_id });
+				});
 			});
 			await open(page, []);
 			const q = (question: string, labels: string[]) => ({

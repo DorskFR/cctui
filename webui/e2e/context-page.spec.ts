@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { stubApi } from './tiles.fixture';
+import { resize, stubApi } from './tiles.fixture';
 
 type Body = Record<string, unknown>;
 type Match = { machines: string[]; groups?: string[]; paths: string[]; labels: string[]; adapters: string[]; reach?: string };
@@ -259,58 +259,69 @@ test('the old settings review link opens the entry on its revisions', async ({ p
 	await expect(detail.getByRole('button', { name: 'Approve' })).toBeVisible();
 });
 
-test('checked rows are enforced together from the header', async ({ page }) => {
+test('a wide page: target rail, header switches, and what the header does to checked rows', async ({ page }) => {
 	await page.setViewportSize({ width: 1600, height: 900 });
 	const { calls, items } = await stub(page);
 	await page.goto('/context');
-	await row(page, 'house-note-01').getByRole('checkbox').check({ force: true });
-	await row(page, 'house-note-02').getByRole('checkbox').check({ force: true });
-	const bulk = page.locator('[data-bulk]');
-	await expect(bulk).toContainText('2 selected');
-	await bulk.getByRole('button', { name: 'Enforce', exact: true }).click();
-	await expect.poll(() => calls.filter((c) => c.method === 'PATCH').length).toBe(1);
-	expect(calls).toEqual([
-		{
-			method: 'PATCH',
-			path: '/context',
-			body: { ids: ['house-note-01', 'house-note-02'].map((n) => items.find((i) => i.name === n)!.id), kind: 'rule' }
-		}
-	]);
-	await bulk.getByRole('button', { name: 'Clear selection' }).click();
-	await expect(bulk).toHaveCount(0);
-});
 
-test('checked rows have their targets cleared from the header', async ({ page }) => {
-	await page.setViewportSize({ width: 1600, height: 900 });
-	const { calls, items } = await stub(page);
-	await page.goto('/context');
-	await row(page, 'worker-bake-checklist').getByRole('checkbox').check({ force: true });
-	await row(page, 'release-pipeline').getByRole('checkbox').check({ force: true });
-	await page.locator('[data-bulk]').getByRole('button', { name: 'Clear targets' }).click();
-	const dialog = page.getByRole('dialog');
-	await expect(dialog).toContainText('Clear the targets of 2 entries?');
-	await dialog.getByRole('button', { name: 'Clear targets' }).click();
-	await expect.poll(() => calls.find((c) => c.method === 'PATCH' && c.path === '/context')?.body).toEqual({
-		ids: ['worker-bake-checklist', 'release-pipeline'].map((n) => items.find((i) => i.name === n)!.id),
-		set: { clear_machines: true }
+	await test.step('it keeps the target rail and the plain header switches', async () => {
+		await expect(page.locator('[data-context-rail] [data-target="worker-1"]')).toBeVisible();
+		await expect(page.locator('[data-context-scope]')).toHaveCount(0);
+		for (const name of ['Show', 'View']) {
+			const g = page.getByRole('radiogroup', { name });
+			await expect(g).toBeVisible();
+			await expect(g).not.toHaveClass(/\baccent\b/);
+		}
 	});
-	await expect(row(page, 'worker-bake-checklist')).not.toContainText('Workers');
-	await expect(row(page, 'release-pipeline')).not.toContainText('box-a');
-	await expect(row(page, 'release-pipeline')).toContainText('My machines');
+
+	await test.step('checked rows are enforced together', async () => {
+		await row(page, 'house-note-01').getByRole('checkbox').check({ force: true });
+		await row(page, 'house-note-02').getByRole('checkbox').check({ force: true });
+		const bulk = page.locator('[data-bulk]');
+		await expect(bulk).toContainText('2 selected');
+		await bulk.getByRole('button', { name: 'Enforce', exact: true }).click();
+		await expect.poll(() => calls.filter((c) => c.method === 'PATCH').length).toBe(1);
+		expect(calls).toEqual([
+			{
+				method: 'PATCH',
+				path: '/context',
+				body: { ids: ['house-note-01', 'house-note-02'].map((n) => items.find((i) => i.name === n)!.id), kind: 'rule' }
+			}
+		]);
+		await bulk.getByRole('button', { name: 'Clear selection' }).click();
+		await expect(bulk).toHaveCount(0);
+	});
+
+	await test.step('checked rows have their targets cleared', async () => {
+		await row(page, 'worker-bake-checklist').getByRole('checkbox').check({ force: true });
+		await row(page, 'release-pipeline').getByRole('checkbox').check({ force: true });
+		await page.locator('[data-bulk]').getByRole('button', { name: 'Clear targets' }).click();
+		const dialog = page.getByRole('dialog');
+		await expect(dialog).toContainText('Clear the targets of 2 entries?');
+		await dialog.getByRole('button', { name: 'Clear targets' }).click();
+		await expect.poll(() => calls.findLast((c) => c.method === 'PATCH' && c.path === '/context')?.body).toEqual({
+			ids: ['worker-bake-checklist', 'release-pipeline'].map((n) => items.find((i) => i.name === n)!.id),
+			set: { clear_machines: true }
+		});
+		await expect(row(page, 'worker-bake-checklist')).not.toContainText('Workers');
+		await expect(row(page, 'release-pipeline')).not.toContainText('box-a');
+		await expect(row(page, 'release-pipeline')).toContainText('My machines');
+	});
 });
 
 test('no text spills out of its box', async ({ page }) => {
+	await page.setViewportSize({ width: 390, height: 800 });
+	await stub(page);
+	await page.goto('/context');
 	for (const size of [
-		{ width: 1600, height: 900 },
+		{ width: 390, height: 800 },
 		{ width: 1100, height: 800 },
-		{ width: 390, height: 800 }
+		{ width: 1600, height: 900 }
 	]) {
-		await page.setViewportSize(size);
-		await stub(page);
-		await page.goto('/context');
+		await resize(page, size);
 		await expect(row(page, 'cli-tools')).toBeVisible();
 		if (size.width > 1024) {
-			await row(page, 'cli-tools').click();
+			if (!(await page.locator('[data-detail]').isVisible())) await row(page, 'cli-tools').click();
 			await expect(page.locator('[data-detail]')).toBeVisible();
 		}
 		const spills = await page.evaluate(() => {
@@ -377,45 +388,43 @@ test.describe('screenshots', () => {
 	});
 });
 
-test('back closes the open entry and stays on the context page', async ({ page }) => {
+test('back closes the open entry, asks about unsaved edits, and stays on the context page', async ({ page }) => {
 	await page.setViewportSize({ width: 504, height: 800 });
 	await stub(page);
 	await page.goto('/context');
 	const detail = page.locator('[data-detail]');
 
-	await row(page, 'cli-tools').click();
-	await expect(detail.locator('[data-detail-slug]')).toHaveText('cli-tools');
-	await detail.getByRole('tab', { name: /Revisions/ }).click();
-	await expect(detail.locator('[data-rev="1"]')).toBeVisible();
-	await page.goBack();
-	await expect(detail).toHaveCount(0);
-	await expect(page).toHaveURL(/\/context$/);
-	await expect(row(page, 'cli-tools')).toBeVisible();
+	await test.step('with unsaved edits it asks first', async () => {
+		await row(page, 'cli-tools').click();
+		await detail.getByRole('textbox', { name: 'Body' }).fill('an unsaved edit');
+		await page.goBack();
+		const dialog = page.getByRole('dialog');
+		await expect(dialog).toBeVisible();
+		await dialog.getByRole('button', { name: 'Keep editing' }).click();
+		await expect(detail.getByRole('textbox', { name: 'Body' })).toHaveValue('an unsaved edit');
+		await page.goBack();
+		await page.getByRole('dialog').getByRole('button', { name: 'Leave without saving' }).click();
+		await expect(detail).toHaveCount(0);
+		await expect(page).toHaveURL(/\/context$/);
+	});
 
-	await row(page, 'cli-tools').click();
-	await expect(detail).toBeVisible();
-	await detail.getByRole('button', { name: '← Back' }).click();
-	await expect(detail).toHaveCount(0);
-	await page.goBack();
-	await expect(page).not.toHaveURL(/\/context/);
-});
+	await test.step('otherwise it closes the entry, and leaves the page only from the list', async () => {
+		await row(page, 'cli-tools').click();
+		await expect(detail.locator('[data-detail-slug]')).toHaveText('cli-tools');
+		await detail.getByRole('tab', { name: /Revisions/ }).click();
+		await expect(detail.locator('[data-rev="1"]')).toBeVisible();
+		await page.goBack();
+		await expect(detail).toHaveCount(0);
+		await expect(page).toHaveURL(/\/context$/);
+		await expect(row(page, 'cli-tools')).toBeVisible();
 
-test('back with unsaved edits asks before closing the entry', async ({ page }) => {
-	await page.setViewportSize({ width: 504, height: 800 });
-	await stub(page);
-	await page.goto('/context');
-	const detail = page.locator('[data-detail]');
-	await row(page, 'cli-tools').click();
-	await detail.getByRole('textbox', { name: 'Body' }).fill('an unsaved edit');
-	await page.goBack();
-	const dialog = page.getByRole('dialog');
-	await expect(dialog).toBeVisible();
-	await dialog.getByRole('button', { name: 'Keep editing' }).click();
-	await expect(detail.getByRole('textbox', { name: 'Body' })).toHaveValue('an unsaved edit');
-	await page.goBack();
-	await page.getByRole('dialog').getByRole('button', { name: 'Leave without saving' }).click();
-	await expect(detail).toHaveCount(0);
-	await expect(page).toHaveURL(/\/context$/);
+		await row(page, 'cli-tools').click();
+		await expect(detail).toBeVisible();
+		await detail.getByRole('button', { name: '← Back' }).click();
+		await expect(detail).toHaveCount(0);
+		await page.goBack();
+		await expect(page).not.toHaveURL(/\/context/);
+	});
 });
 
 test('a deep link opens the entry and its Back closes it on the page', async ({ page }) => {
@@ -470,19 +479,6 @@ test('a narrow page picks its scope from one dropdown', async ({ page }) => {
 	await expect(page.locator('[data-band]')).toContainText('Build farm');
 	await expect(select).toHaveValue('g-3');
 	await expect(page.locator('[data-context-rail] button[data-target]')).toHaveCount(0);
-});
-
-test('a wide page keeps the target rail and the plain header switches', async ({ page }) => {
-	await page.setViewportSize({ width: 1600, height: 900 });
-	await stub(page);
-	await page.goto('/context');
-	await expect(page.locator('[data-context-rail] [data-target="worker-1"]')).toBeVisible();
-	await expect(page.locator('[data-context-scope]')).toHaveCount(0);
-	for (const name of ['Show', 'View']) {
-		const g = page.getByRole('radiogroup', { name });
-		await expect(g).toBeVisible();
-		await expect(g).not.toHaveClass(/\baccent\b/);
-	}
 });
 
 test('applies-to chips and the reach switch show what is selected', async ({ page }) => {

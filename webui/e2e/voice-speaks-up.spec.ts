@@ -13,7 +13,7 @@ test.use({
 	hasTouch: true,
 	isMobile: true,
 	video: SHOTS ? { mode: 'on', size: { width: 390, height: 844 } } : 'off',
-	launchOptions: { args: ['--autoplay-policy=no-user-gesture-required'] }
+	launchOptions: { args: ['--autoplay-policy=no-user-gesture-required', '--js-flags=--liftoff-only'] }
 });
 test.skip(({ browserName }) => browserName !== 'chromium', 'one browser is enough for page-level audio');
 
