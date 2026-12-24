@@ -19,7 +19,7 @@
 	import { purgeQueryCache, shouldPersistQuery } from '#lib/queries/persist.ts';
 	import { attachmentStore } from '#lib/attachmentStore.ts';
 	import type { SessionListResponse } from '@bindings/SessionListResponse';
-	import { page, updated } from '$app/state';
+	import { page } from '$app/state';
 	import { auth } from '#lib/auth.svelte.ts';
 	import { serverDrafts } from '#lib/serverDrafts.ts';
 	import { settings, sessionListWidthSize } from '#lib/settings.svelte.ts';
@@ -41,17 +41,21 @@
 	import { Container, Toaster } from '@dorsk/tsumikit';
 	import { dockLayout } from '#lib/spawnDock.svelte.ts';
 	import { sessionsView } from '#lib/sessionsView.svelte.ts';
+	import { shell } from '#lib/shell.svelte.ts';
+	import SlowLoadLine from '#lib/components/molecules/SlowLoadLine.svelte';
 	import { mountJourneys } from '#lib/journey.ts';
 
 	let { children } = $props();
+	const START_PATIENCE_MS = 4000;
 	let workspaceAvailable = $state<boolean | null>(null);
 
 	// A deploy replaced the content-hashed chunks this tab knows, so the next
-	// navigation goes through the server instead of importing a 404. Not while
-	// live voice runs, which a page load would end.
+	// navigation loads the new version, once the device has it. Not while live
+	// voice runs, which a page load would end.
+	shell.watch();
 	beforeNavigate(({ willUnload, to, shallow, type }) => {
 		if (shallow && type === 'goto') return;
-		if (updated.current && !liveSession.active && !willUnload && to?.url) location.href = to.url.href;
+		if (shell.fresh && !liveSession.active && !willUnload && to?.url) location.href = to.url.href;
 	});
 
 	// A plugin's full page, the Context page and the Sessions tiles mode manage their own
@@ -193,6 +197,15 @@
 		};
 	});
 
+	// A request that hangs is no failure to the browser: say so instead of
+	// showing an empty page.
+	const starting = $derived(workspaceAvailable === null || (workspaceAvailable && auth.checking));
+	$effect(() => {
+		if (!starting) return;
+		const timer = setTimeout(() => backendHealth.reportSilence(), START_PATIENCE_MS);
+		return () => clearTimeout(timer);
+	});
+
 	// Keep the websocket alive whenever we hold a valid cookie session.
 	$effect(() => {
 		if (workspaceAvailable === true && auth.isAuthed) ws.connect();
@@ -276,6 +289,7 @@
 	<!-- Outside the key and the outage screen above: both rebuild the app, and
 	     live voice goes on through them. -->
 	<LiveVoiceHost signedIn={workspaceAvailable === true && auth.isAuthed} />
+	<SlowLoadLine />
 	<div class="toaster-host"><Toaster position={settings.toastPosition} /></div>
 </PersistQueryClientProvider>
 

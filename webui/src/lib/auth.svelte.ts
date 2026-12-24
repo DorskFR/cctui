@@ -45,6 +45,9 @@ export type PasskeyAnswerOptions = {
 
 type AccessError = 'unlinked' | 'refused' | 'unavailable';
 
+/** A request that hangs never fails by itself, and the start waits for this one. */
+const ME_LIMIT_MS = 10_000;
+
 /**
  * Auth state backed by an `HttpOnly` cookie. The token is set
  * server-side by `POST /api/v1/auth/login` and sent automatically by the browser
@@ -76,7 +79,7 @@ class Auth {
 		}
 		for (;;) {
 			try {
-				const res = await apiFetch(`${apiBase()}/me`);
+				const res = await apiFetch(`${apiBase()}/me`, { signal: AbortSignal.timeout(ME_LIMIT_MS) });
 				if (!isOutageStatus(res.status)) {
 					if (res.ok && !await bootCapabilities()) await refreshCapabilities();
 					if (res.ok) this.isAuthed = true;
@@ -87,7 +90,7 @@ class Auth {
 					break;
 				}
 			} catch (e) {
-				if (!isNetworkError(e)) {
+				if (!isNetworkError(e) && (e as Error)?.name !== 'TimeoutError') {
 					this.isAuthed = false;
 					break;
 				}

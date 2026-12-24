@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { updated } from '$app/state';
+	import { shell } from '#lib/shell.svelte.ts';
 	import { ws } from '#lib/ws.svelte.ts';
 	import { Icon, Text } from '@dorsk/tsumikit';
 	import NavLink from '#lib/components/atoms/NavLink.svelte';
@@ -8,7 +8,7 @@
 	import { m } from '#lib/paraglide/messages.js';
 
 	// A page load would end a running live voice.
-	const waits = $derived(updated.current && !liveSession.active);
+	const waits = $derived(shell.fresh && !liveSession.active);
 	let version = $state<string | null>(null);
 	const label = $derived(
 		!waits
@@ -19,7 +19,7 @@
 	);
 
 	$effect(() => {
-		if (!updated.current) return;
+		if (!shell.fresh) return;
 		fetch('/_app/version.json', { cache: 'no-store' })
 			.then((r) => r.json())
 			.then((built: { version: string }) => (version = built.version.split('+')[0] || null))

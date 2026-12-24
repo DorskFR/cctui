@@ -80,3 +80,30 @@ for (const width of [360, 411])
 			expect.soft(Math.abs(off.text), 'the placeholder is centred').toBeLessThanOrEqual(2);
 			expect.soft(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(0);
 		});
+
+test('a row preview is on its line or out of sight, never cut to its top pixels', async ({ page }) => {
+	await page.setViewportSize({ width: 390, height: 780 });
+	const folders = ['a', 'widgets', 'acme-release-tools', 'acme-release-tools-and-more', 'a-folder-name-that-fills-the-whole-row'];
+	const rows = folders.map((folder, n) => ({
+		...SESSIONS[n],
+		name: `row ${n}`,
+		bucket: 'done',
+		working_dir: `/home/alice/${folder}`,
+		last_message_text: 'The checks are green and the release is out'
+	}));
+	await stubDrawer(page);
+	await page.route(/\/api\/v1\/sessions(\?|$)/, (r) => r.fulfill({ json: { sessions: rows, total: rows.length } }));
+	await page.goto('/sessions');
+	await expect(page.locator('[data-journey="session"]')).toHaveCount(rows.length);
+	const cut = await page.locator('.l2').evaluateAll((lines) =>
+		lines.flatMap((line) => {
+			const text = line.querySelector('.preview');
+			if (!text) return [];
+			const [a, b] = [line.getBoundingClientRect(), text.getBoundingClientRect()];
+			const onTheLine = b.top < a.top + a.height / 2;
+			return onTheLine || b.top >= a.bottom ? [] : [`${text.textContent}: ${b.top - a.top} of ${a.height}`];
+		})
+	);
+	expect(cut).toEqual([]);
+	if (SHOTS) await page.screenshot({ path: `${SHOTS}/rows.png` });
+});

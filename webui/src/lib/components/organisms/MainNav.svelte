@@ -2,7 +2,7 @@
 	// The one route navigation: icon over label with the Sessions badge. At the
 	// bottom it is the fixed phone bar; in the header it is the same items laid
 	// out the same way. Which one shows is the nav position setting.
-	import { page } from '$app/state';
+	import { navigating, page } from '$app/state';
 	import { Badge, Icon } from '@dorsk/tsumikit';
 	import NavLink from '#lib/components/atoms/NavLink.svelte';
 	import { usePlugins, useSessions } from '#lib/queries/index.ts';
@@ -21,6 +21,8 @@
 		(sessions.data?.sessions ?? []).filter((s) => !nestsUnderParent(s) && (s.unread_count ?? 0) > 0)
 			.length
 	);
+	/** The tapped entry is marked at once, before its page has loaded. */
+	const pathname = $derived((navigating.to?.url ?? page.url).pathname);
 	const plugins = usePlugins();
 	const items = $derived(
 		navItems({
@@ -38,7 +40,7 @@
 >
 	<div class="nav-inner">
 		{#each items as it (it.href)}
-			{@const active = isNavActive(it.href, page.url.pathname)}
+			{@const active = isNavActive(it.href, pathname)}
 			<NavLink
 				href={it.href}
 				aria-current={active ? 'page' : undefined}
