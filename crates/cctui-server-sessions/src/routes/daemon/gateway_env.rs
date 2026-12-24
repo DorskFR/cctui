@@ -36,8 +36,8 @@ pub struct LaunchQuery {
 ///   * no binding → `{false, {}}` (no gateway routing needed; launch as-is)
 ///   * bound + mintable → `{true, env}` (inject and launch)
 ///   * bound + unmintable (account gone) → `{true, {}}` (daemon fails closed)
-///   * transient DB error → 500 (the claude adapter refuses the launch, which
-///     would lack the deny rules; the others fall back to the pushed env hint)
+///   * transient DB error → 500 (daemon falls back to the pushed env hint, the
+///     claude adapter under the user's last known deny rules)
 pub async fn session_gateway_env<S: SessionsContext>(
     State(state): State<S>,
     headers: axum::http::HeaderMap,
@@ -86,6 +86,7 @@ pub async fn gateway_env_for<S: SessionsContext>(
             plugins: Vec::new(),
             context: Vec::new(),
             hook_policy: None,
+            deny_rules: None,
         });
     }
 
@@ -130,6 +131,7 @@ pub async fn gateway_env_for<S: SessionsContext>(
         plugins,
         context,
         hook_policy: Some(hook_policy),
+        deny_rules: Some(crate::deny_rules::switched_on(user_settings.as_ref())),
     })
 }
 

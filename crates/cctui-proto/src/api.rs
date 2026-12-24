@@ -381,6 +381,10 @@ pub struct GatewayEnvResponse {
     /// `None` from a server that predates it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hook_policy: Option<crate::hook_policy::SessionHookPolicy>,
+    /// The machine user's own deny rules, which `settings` holds too: the daemon
+    /// keeps them for a launch while the server is away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deny_rules: Option<Vec<String>>,
 }
 
 /// One resolved context item as the daemon needs it: enough to stage the body

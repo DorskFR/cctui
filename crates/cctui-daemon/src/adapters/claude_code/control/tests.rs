@@ -568,8 +568,8 @@ async fn the_launch_pull_carries_the_servers_hook_policy_record() {
     assert_eq!(offline.hook_policy, None, "no pull, no record: the kept copy decides");
 }
 
-#[tokio::test]
-async fn a_launch_whose_deny_rules_cannot_be_read_is_refused() {
+/// The launch of a session whose pull is answered with a server error.
+async fn launch_without_a_pull() -> anyhow::Result<LaunchEnv> {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -584,9 +584,56 @@ async fn a_launch_whose_deny_rules_cannot_be_read_is_refused() {
     });
     let server = crate::client::ServerClient::new(format!("http://{addr}"));
     let hint = std::collections::BTreeMap::from([("HINT".to_owned(), "1".to_owned())]);
-    let refused =
-        resolve_launch_env_for(Some(&server), Some(&"machine-key".to_owned()), "s1", &hint).await;
-    let Err(refused) = refused else { panic!("it would start without the user's deny rules") };
+    resolve_launch_env_for(Some(&server), Some(&"machine-key".to_owned()), "s1", &hint).await
+}
+
+/// A pull that succeeds and says which rules the user has.
+async fn pull_with(rules: &[&str]) {
+    let body = serde_json::to_string(&cctui_proto::api::GatewayEnvResponse {
+        deny_rules: Some(rules.iter().map(|r| (*r).to_owned()).collect()),
+        ..Default::default()
+    })
+    .unwrap();
+    let server = crate::client::ServerClient::new(serve_gateway_env(body));
+    let hint = std::collections::BTreeMap::new();
+    resolve_launch_env_for(Some(&server), Some(&"machine-key".to_owned()), "s1", &hint)
+        .await
+        .expect("the pull answers");
+}
+
+#[tokio::test]
+async fn a_failed_pull_starts_as_pushed_when_no_deny_rules_are_known() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _root = ConfigRootOverride::set(&tmp.path().join("cfg"));
+    for known in [None, Some(&[] as &[&str])] {
+        if let Some(rules) = known {
+            pull_with(&["Read(~/.aws/**)"]).await;
+            pull_with(rules).await;
+        }
+        let launch = launch_without_a_pull().await.expect("almost nobody has deny rules");
+        assert_eq!(launch.env["HINT"], "1");
+        assert!(!launch.pulled && launch.settings.is_none(), "{:?}", launch.settings);
+    }
+}
+
+#[tokio::test]
+async fn a_failed_pull_starts_under_the_last_known_deny_rules() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _root = ConfigRootOverride::set(&tmp.path().join("cfg"));
+    pull_with(&["Read(~/.aws/**)"]).await;
+    let launch = launch_without_a_pull().await.expect("the rules are known");
+    let deny = json!({ "permissions": { "deny": ["Read(~/.aws/**)"] } });
+    assert_eq!((launch.env["HINT"].as_str(), launch.settings), ("1", Some(deny)));
+}
+
+#[tokio::test]
+async fn a_failed_pull_is_refused_when_deny_rules_exist_but_cannot_be_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("cfg");
+    let _root = ConfigRootOverride::set(&root);
+    pull_with(&["Read(~/.aws/**)"]).await;
+    std::fs::write(root.join("deny-rules.json"), b"{").unwrap();
+    let Err(refused) = launch_without_a_pull().await else { panic!("it starts without them") };
     assert!(refused.is::<DenyRulesUnread>());
     assert!(refused.to_string().contains("deny rules could not be read"), "{refused}");
 }

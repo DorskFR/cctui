@@ -343,6 +343,7 @@ async fn sequential_gateway_env(
         hook_policy: Some(
             cctui_server_accounts::hook_policy::for_session(&state.pool, session_id).await.unwrap(),
         ),
+        deny_rules: Some(Vec::new()),
     }
 }
 

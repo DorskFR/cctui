@@ -81,16 +81,22 @@ pub fn settle(data: &mut Value, stored: Option<&Value>) -> Result<bool, AppError
     Ok(changed)
 }
 
-/// `settings` with the user's switched-on rules added to what is denied.
+/// The user's switched-on rules.
 #[must_use]
-pub fn add_to(settings: Option<Value>, user_settings: Option<&Value>) -> Option<Value> {
-    let rules: Vec<&str> = user_settings
+pub fn switched_on(user_settings: Option<&Value>) -> Vec<String> {
+    user_settings
         .and_then(|s| s.get(SETTING_KEY)?.as_array())
         .into_iter()
         .flatten()
         .filter(|e| e.get("on").and_then(Value::as_bool).unwrap_or(false))
-        .filter_map(|e| e.get("rule")?.as_str())
-        .collect();
+        .filter_map(|e| e.get("rule")?.as_str().map(str::to_owned))
+        .collect()
+}
+
+/// `settings` with the user's switched-on rules added to what is denied.
+#[must_use]
+pub fn add_to(settings: Option<Value>, user_settings: Option<&Value>) -> Option<Value> {
+    let rules = switched_on(user_settings);
     if rules.is_empty() {
         return settings;
     }
@@ -98,7 +104,7 @@ pub fn add_to(settings: Option<Value>, user_settings: Option<&Value>) -> Option<
     let mut deny: Vec<Value> =
         out.pointer("/permissions/deny").and_then(Value::as_array).cloned().unwrap_or_default();
     for rule in rules {
-        if !deny.iter().any(|d| d == rule) {
+        if !deny.iter().any(|d| *d == rule) {
             deny.push(rule.into());
         }
     }

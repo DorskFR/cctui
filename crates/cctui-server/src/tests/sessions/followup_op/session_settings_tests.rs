@@ -22,6 +22,9 @@ async fn change(f: &Fixture, who: &AuthContext, body: Value) -> Result<(), Statu
 
 async fn denied_at_launch(f: &Fixture, id: &str) -> Value {
     let pull = gateway_env_for(&f.state, f.user, f.machine, id, true).await.expect("pull");
+    for rule in pull.deny_rules.expect("the daemon keeps them") {
+        assert!(pull.settings.as_ref().unwrap().to_string().contains(&rule), "{rule}");
+    }
     pull.settings.map_or(Value::Null, |s| s["permissions"]["deny"].clone())
 }
 

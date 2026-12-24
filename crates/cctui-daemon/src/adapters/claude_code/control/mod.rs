@@ -36,6 +36,7 @@ use crate::adapter_runtime::{CommandOutcome, Handled, Interrupter, SessionDriver
 
 mod boot_grace;
 mod delivered;
+mod deny_memory;
 mod diagnose;
 mod hookless_turn;
 #[cfg(test)]
@@ -707,8 +708,8 @@ pub(super) struct LaunchEnv {
 
 /// Resolve a launch env into a full [`LaunchEnv`] from the server pull, shared
 /// by the control/headless/oneshot drivers. Fail-closed refusal (account-bound
-/// but missing/partial gateway env) surfaces as `Err`, and so does a pull that
-/// failed: the deny rules ride on it. An absent server degrades to `hint`.
+/// but missing/partial gateway env) surfaces as `Err`; an absent server degrades
+/// to `hint`, and a failed pull to `hint` under the user's last known deny rules.
 pub(super) async fn resolve_launch_env_for(
     server: Option<&crate::client::ServerClient>,
     machine_key: Option<&String>,
@@ -732,6 +733,9 @@ pub(super) async fn resolve_launch_env_for(
     );
     match pull(server, mk, local_id).instrument(span).await {
         Ok(resp) => {
+            if let Some(rules) = &resp.deny_rules {
+                deny_memory::keep(rules);
+            }
             let mut env = with_resume_guard(crate::adapters::gateway_env::launch_env_decision(
                 "claude",
                 local_id,
@@ -763,13 +767,25 @@ pub(super) async fn resolve_launch_env_for(
         }
         Err(e) => {
             crate::adapters::gateway_env::refuse_on_timeout("claude", local_id, &e)?;
-            tracing::error!(%local_id, "gateway-env pull failed; refusing the launch: {e:#}");
-            Err(DenyRulesUnread(format!("{e:#}")).into())
+            let rules = deny_memory::kept().map_err(|unread| {
+                tracing::error!(%local_id, "gateway-env pull failed, and the kept deny rules: {unread:#}");
+                DenyRulesUnread(format!("{e:#}"))
+            })?;
+            tracing::warn!(
+                %local_id, deny_rules = rules.len(),
+                "gateway-env pull failed; falling back to pushed env: {e:#}"
+            );
+            let settings = (!rules.is_empty()).then(|| json!({ "permissions": { "deny": rules } }));
+            let mut env = with_resume_guard(hint.clone());
+            crate::childenv::with_web_origin(&mut env, server.base_url());
+            crate::childenv::with_session_id(&mut env, local_id);
+            with_bg_isolation(&mut env, std::env::var(BG_ISOLATION_ENV).ok(), None);
+            Ok(LaunchEnv { env, settings, ..Default::default() })
         }
     }
 }
 
-/// Without the pull nobody knows what the user forbade this session.
+/// The user has deny rules, and neither the server nor the kept copy says which.
 #[derive(Debug)]
 pub(super) struct DenyRulesUnread(String);
 
@@ -777,8 +793,8 @@ impl std::fmt::Display for DenyRulesUnread {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "the session's deny rules could not be read from the server, so it was not started \
-             without them. Try again. ({})",
+            "your deny rules could not be read, neither from the server nor from this machine's \
+             copy, so the session was not started without them. Try again. ({})",
             self.0
         )
     }
