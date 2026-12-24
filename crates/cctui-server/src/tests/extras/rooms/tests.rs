@@ -177,21 +177,24 @@ async fn first_room(f: &Fixture, id: &str) -> Option<Uuid> {
 #[tokio::test]
 async fn a_coordinator_leads_two_rooms_and_outlives_the_end_of_one() {
     let Some(f) = fixture("room_several").await else { return };
-    let (lead, a, b) = (session(&f).await, session(&f).await, session(&f).await);
+    let (lead, first, second) = (session(&f).await, session(&f).await, session(&f).await);
     let one = enter(&f, &lead, "team one", false).await.unwrap();
     let two = enter(&f, &lead, "team two", true).await.unwrap();
-    enter(&f, &a, "team one", false).await.unwrap();
-    enter(&f, &b, "team two", false).await.unwrap();
+    enter(&f, &first, "team one", false).await.unwrap();
+    enter(&f, &second, "team two", false).await.unwrap();
     assert_eq!(rooms_of(&f, &lead).await, [one, two]);
     assert_eq!(first_room(&f, &lead).await, Some(one), "what an older server reads");
 
-    let reach = |x: &str, y: &str| {
-        let (pool, x, y) = (f.pool.clone(), x.to_owned(), y.to_owned());
+    let reach = |from: &str, to: &str| {
+        let (pool, from, to) = (f.pool.clone(), from.to_owned(), to.to_owned());
         let user = f.user;
-        async move { cctui_server_extras::peer_policy::authorize(&pool, &x, &y, user).await.is_ok() }
+        async move {
+            cctui_server_extras::peer_policy::authorize(&pool, &from, &to, user).await.is_ok()
+        }
     };
-    assert!(reach(&lead, &a).await && reach(&lead, &b).await && reach(&b, &lead).await);
-    assert!(!reach(&a, &b).await, "the teams do not see each other");
+    assert!(reach(&lead, &first).await);
+    assert!(reach(&lead, &second).await && reach(&second, &lead).await);
+    assert!(!reach(&first, &second).await, "the teams do not see each other");
     let held = load(&f.pool, two, f.user).await.unwrap().unwrap();
     assert_eq!(recipients(&held, &lead), 1);
 
@@ -224,7 +227,7 @@ async fn a_coordinator_leads_two_rooms_and_outlives_the_end_of_one() {
         }
     };
     assert_eq!(status(lead.clone()).await, "active");
-    assert_eq!(status(a.clone()).await, "archived");
+    assert_eq!(status(first.clone()).await, "archived");
     assert_eq!((rooms_of(&f, &lead).await, first_room(&f, &lead).await), (vec![two], Some(two)));
 
     let out_of = |room| {

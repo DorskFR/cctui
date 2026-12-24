@@ -452,7 +452,7 @@
 	.line.aloud::before {
 		content: '';
 		position: absolute;
-		inset-block: 2px;
+		inset-block: var(--sp-0-5);
 		left: calc(-1 * var(--sp-2));
 		width: 3px;
 		border-radius: var(--r-pill);

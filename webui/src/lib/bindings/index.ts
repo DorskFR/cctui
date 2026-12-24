@@ -62,6 +62,7 @@ export type * from './CctuiverseSettings';
 export type * from './ChangelogResponse';
 export type * from './CheckSummary';
 export type * from './CheckUpsert';
+export type * from './ChildrenHandedOver';
 export type * from './CodexDiagnose';
 export type * from './CodexModel';
 export type * from './CodexModelCatalog';

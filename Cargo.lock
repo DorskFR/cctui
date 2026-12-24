@@ -718,7 +718,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-admin"
-version = "0.36.0-beta.42"
+version = "0.36.0-beta.43"
 dependencies = [
  "anyhow",
  "cctui-proto",
@@ -734,7 +734,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-aws"
-version = "0.36.0-beta.42"
+version = "0.36.0-beta.43"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -754,7 +754,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-client"
-version = "0.36.0-beta.42"
+version = "0.36.0-beta.43"
 dependencies = [
  "async-trait",
  "cctui-proto",
@@ -773,7 +773,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-clientcore"
-version = "0.36.0-beta.42"
+version = "0.36.0-beta.43"
 dependencies = [
  "cctui-proto",
  "serde",
@@ -783,7 +783,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-crypto"
-version = "0.36.0-beta.42"
+version = "0.36.0-beta.43"
 dependencies = [
  "anyhow",
  "cctui-secrets",
@@ -799,7 +799,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-daemon"
-version = "0.36.0-beta.42"
+version = "0.36.0-beta.43"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -835,7 +835,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-dispatcher-apple"
-version = "0.36.0-beta.42"
+version = "0.36.0-beta.43"
 dependencies = [
  "anyhow",
  "cctui-dispatcher-core",
@@ -856,7 +856,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-dispatcher-core"
-version = "0.36.0-beta.42"
+version = "0.36.0-beta.43"
 dependencies = [
  "anyhow",
  "cctui-proto",
@@ -882,7 +882,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-dispatcher-docker"
-version = "0.36.0-beta.42"
+version = "0.36.0-beta.43"
 dependencies = [
  "anyhow",
  "bollard",
@@ -903,7 +903,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-dispatcher-kube"
-version = "0.36.0-beta.42"
+version = "0.36.0-beta.43"
 dependencies = [
  "anyhow",
  "cctui-dispatcher-core",
@@ -926,7 +926,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-guard"
-version = "0.36.0-beta.42"
+version = "0.36.0-beta.43"
 dependencies = [
  "anyhow",
  "axum",
@@ -948,7 +948,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-guard-proxy"
-version = "0.36.0-beta.42"
+version = "0.36.0-beta.43"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -977,7 +977,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-orchestrator"
-version = "0.36.0-beta.42"
+version = "0.36.0-beta.43"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1000,7 +1000,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-proto"
-version = "0.36.0-beta.42"
+version = "0.36.0-beta.43"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -1021,7 +1021,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-query"
-version = "0.36.0-beta.42"
+version = "0.36.0-beta.43"
 dependencies = [
  "cctui-proto",
  "serde",
@@ -1029,7 +1029,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-secrets"
-version = "0.36.0-beta.42"
+version = "0.36.0-beta.43"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1048,7 +1048,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-server"
-version = "0.36.0-beta.42"
+version = "0.36.0-beta.43"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1106,7 +1106,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-server-accounts"
-version = "0.36.0-beta.42"
+version = "0.36.0-beta.43"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -1140,7 +1140,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-server-blobs"
-version = "0.36.0-beta.42"
+version = "0.36.0-beta.43"
 dependencies = [
  "anyhow",
  "axum",
@@ -1163,7 +1163,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-server-dispatch"
-version = "0.36.0-beta.42"
+version = "0.36.0-beta.43"
 dependencies = [
  "async-trait",
  "axum",
@@ -1194,7 +1194,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-server-extras"
-version = "0.36.0-beta.42"
+version = "0.36.0-beta.43"
 dependencies = [
  "anyhow",
  "axum",
@@ -1229,7 +1229,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-server-kernel"
-version = "0.36.0-beta.42"
+version = "0.36.0-beta.43"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1267,7 +1267,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-server-notify"
-version = "0.36.0-beta.42"
+version = "0.36.0-beta.43"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -1293,7 +1293,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-server-search"
-version = "0.36.0-beta.42"
+version = "0.36.0-beta.43"
 dependencies = [
  "cctui-server-kernel",
  "serde_json",
@@ -1305,7 +1305,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-server-sessions"
-version = "0.36.0-beta.42"
+version = "0.36.0-beta.43"
 dependencies = [
  "anyhow",
  "axum",
@@ -1336,7 +1336,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-server-voice"
-version = "0.36.0-beta.42"
+version = "0.36.0-beta.43"
 dependencies = [
  "axum",
  "bytes",
@@ -1358,7 +1358,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-supervisor"
-version = "0.36.0-beta.42"
+version = "0.36.0-beta.43"
 dependencies = [
  "anyhow",
  "caps",
@@ -1374,7 +1374,7 @@ dependencies = [
 
 [[package]]
 name = "cctui-telemetry"
-version = "0.36.0-beta.42"
+version = "0.36.0-beta.43"
 dependencies = [
  "axum",
  "http",
@@ -1391,14 +1391,14 @@ dependencies = [
 
 [[package]]
 name = "cctui-tls"
-version = "0.36.0-beta.42"
+version = "0.36.0-beta.43"
 dependencies = [
  "rustls",
 ]
 
 [[package]]
 name = "cctui-tui"
-version = "0.36.0-beta.42"
+version = "0.36.0-beta.43"
 dependencies = [
  "anyhow",
  "arboard",

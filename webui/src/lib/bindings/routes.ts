@@ -258,6 +258,7 @@ export const ROUTES = [
   { id: "post_sessions_by_id_followup", method: "POST", path: "/sessions/{id}/followup", summary: "Continue a session in a new one and swap it in once it registers.", request: "FollowupRequest", response: "FollowupResponse", feature: "automation" },
   { id: "put_sessions_by_id_auto_followup", method: "PUT", path: "/sessions/{id}/auto-followup", summary: "Set or clear a session's auto follow-up override.", request: "AutoFollowupOverride", response: "SessionListItem", feature: "automation" },
   { id: "post_sessions_by_id_fork", method: "POST", path: "/sessions/{id}/fork", summary: "Fork a session into a new one.", request: null, response: null, feature: "machine_spawn" },
+  { id: "post_sessions_by_id_detach", method: "POST", path: "/sessions/{id}/detach", summary: "Detach a child session from its parent.", request: null, response: null, feature: "child_sessions" },
   { id: "post_sessions_by_id_auto_approve", method: "POST", path: "/sessions/{id}/auto-approve", summary: "Toggle auto-approval of tool-use for a session.", request: null, response: null, feature: "auto_approve" },
   { id: "post_sessions_by_id_archive", method: "POST", path: "/sessions/{id}/archive", summary: "Archive a single session.", request: null, response: null, feature: null },
   { id: "post_sessions_by_id_unarchive", method: "POST", path: "/sessions/{id}/unarchive", summary: "Unarchive a single session.", request: null, response: null, feature: null },
