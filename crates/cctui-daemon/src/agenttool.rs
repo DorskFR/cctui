@@ -121,10 +121,7 @@ enum CallKind {
     Context(ContextToolRequest),
     /// `CctuiSpeak`: synthesize `text` into a voice note posted in the caller's
     /// own conversation.
-    Speak {
-        text: String,
-        voice: Option<String>,
-    },
+    Speak(SpeakCall),
     /// The relay announcing that it answered `initialize`.
     RelayReady,
     /// The session's `SessionStart` hook holding the first turn until the relay
@@ -136,6 +133,17 @@ enum CallKind {
     PreviewClose {
         port: u16,
     },
+}
+
+/// `CctuiSpeak`, as the server takes it.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct SpeakCall {
+    pub text: String,
+    pub voice: Option<String>,
+    /// Also said in the user's live voice call, once it is quiet.
+    pub when_quiet: bool,
+    pub needs_user: bool,
+    pub replaces: bool,
 }
 
 /// The switchable feature a call reaches; `None` is core. Agrees with
@@ -153,7 +161,7 @@ const fn call_feature(kind: &CallKind) -> Option<Feature> {
         | CallKind::Room(_)
         | CallKind::PeerHistory { .. } => Some(Feature::Rooms),
         CallKind::Context(_) => Some(Feature::Context),
-        CallKind::Speak { .. } => Some(Feature::Voice),
+        CallKind::Speak(_) => Some(Feature::Voice),
         CallKind::PreviewOpen { .. } | CallKind::PreviewClose { .. } => Some(Feature::Previews),
         CallKind::Timer(_) => Some(Feature::Automation),
         CallKind::Usage { .. }
@@ -465,7 +473,14 @@ fn parse_speak(args: &Value) -> Result<CallKind, String> {
     if text.chars().count() > max {
         return Err(format!("text is too long: at most {max} characters"));
     }
-    Ok(CallKind::Speak { text, voice: string_arg(args, "voice") })
+    let flag = |key: &str| args.get(key).and_then(Value::as_bool).unwrap_or(false);
+    Ok(CallKind::Speak(SpeakCall {
+        text,
+        voice: string_arg(args, "voice"),
+        when_quiet: flag("when_quiet"),
+        needs_user: flag("needs_user"),
+        replaces: flag("replaces"),
+    }))
 }
 
 fn parse_context(args: &Value) -> Result<CallKind, String> {
@@ -625,7 +640,7 @@ fn dispatch_note(kind: &CallKind, timeout: Duration) -> String {
         | CallKind::Outcome(_)
         | CallKind::Timer(_)
         | CallKind::Context(_)
-        | CallKind::Speak { .. }
+        | CallKind::Speak(_)
         | CallKind::RelayReady
         | CallKind::RelayWait
         | CallKind::PreviewOpen { .. }
@@ -1403,15 +1418,13 @@ async fn run_unfollowed_call(
             Ok(r) => json!({ "ok": true, "result": render_context_result(&req.action, &r) }),
             Err(err) => json!({ "ok": false, "error": err.to_string() }),
         },
-        CallKind::Speak { text, voice } => {
-            match server.speak(machine_key, me, text, voice.as_deref()).await {
-                Ok(v) => {
-                    let duration = v.get("duration_s").cloned().unwrap_or(Value::Null);
-                    json!({ "ok": true, "result": json!({ "ok": true, "duration_s": duration }).to_string() })
-                }
-                Err(err) => json!({ "ok": false, "error": err.to_string() }),
+        CallKind::Speak(call) => match server.speak(machine_key, me, call).await {
+            Ok(v) => {
+                let duration = v.get("duration_s").cloned().unwrap_or(Value::Null);
+                json!({ "ok": true, "result": json!({ "ok": true, "duration_s": duration }).to_string() })
             }
-        }
+            Err(err) => json!({ "ok": false, "error": err.to_string() }),
+        },
         CallKind::RelayReady => {
             crate::mcpready::announce(me);
             json!({ "ok": true, "result": "ready" })
@@ -1803,7 +1816,7 @@ async fn start_or_join(
         | CallKind::Outcome(_)
         | CallKind::Timer(_)
         | CallKind::Context(_)
-        | CallKind::Speak { .. }
+        | CallKind::Speak(_)
         | CallKind::RelayReady
         | CallKind::RelayWait
         | CallKind::PreviewOpen { .. }
@@ -3610,12 +3623,15 @@ mod tests {
 
     #[test]
     fn a_speak_call_needs_text_within_the_cap_and_keeps_the_voice() {
-        let ok = json!({ "kind": "speak", "session_id": "p", "args": { "text": " hi ", "voice": "af_bella" } });
-        let CallKind::Speak { text, voice } = parse_call(&ok.to_string()).unwrap().kind else {
+        let ok = json!({ "kind": "speak", "session_id": "p", "args": {
+            "text": " hi ", "voice": "af_bella", "when_quiet": true, "needs_user": true,
+        } });
+        let CallKind::Speak(call) = parse_call(&ok.to_string()).unwrap().kind else {
             panic!("expected speak")
         };
-        assert_eq!(text, "hi");
-        assert_eq!(voice.as_deref(), Some("af_bella"));
+        assert_eq!(call.text, "hi");
+        assert_eq!(call.voice.as_deref(), Some("af_bella"));
+        assert!(call.when_quiet && call.needs_user && !call.replaces);
 
         let empty = json!({ "kind": "speak", "session_id": "p", "args": { "text": "  " } });
         assert!(parse_call(&empty.to_string()).unwrap_err().contains("text is required"));

@@ -265,8 +265,12 @@ async fn a_call_whose_server_died_before_the_launch_starts_its_child_on_the_repe
 #[tokio::test]
 async fn a_prompt_to_an_archived_child_is_answered_at_once() {
     let Some(f) = fixture("prompt_archived_child").await else { return };
-    let child =
-        child_of(&f, &f.source, "archived", serde_json::json!({"relation": "subagent"})).await;
+    let child = child_of(&f, &f.source, "idle", serde_json::json!({"relation": "subagent"})).await;
+    sqlx::query("UPDATE sessions SET status = 'archived' WHERE id = $1")
+        .bind(&child)
+        .execute(&f.pool)
+        .await
+        .unwrap();
     let mut frames = daemon(&f);
     let prompt = MessageChildRequest {
         session_id: child.clone(),

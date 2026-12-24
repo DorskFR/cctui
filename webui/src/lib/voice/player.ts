@@ -147,6 +147,16 @@ export class SpeechPlayer {
 		this.idle(true);
 	}
 
+	/** Drops these lines only; the others go on. */
+	skip(ids: ReadonlySet<string>) {
+		const dropped = (blob: Blob | null) => !!blob && ids.has(this.ids.get(blob) ?? '');
+		if (this.open && ids.has(this.open.lineId)) this.open = null;
+		this.queue = this.queue.filter((blob) => !dropped(blob));
+		if (!this.current || !dropped(this.currentLine)) return;
+		releaseAudio(this.current);
+		this.next();
+	}
+
 	private next() {
 		const blob = this.held ? undefined : this.queue.shift();
 		if (!blob) {

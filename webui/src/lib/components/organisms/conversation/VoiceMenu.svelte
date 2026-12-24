@@ -9,12 +9,11 @@
 	import EchoSelect from '#lib/components/molecules/EchoSelect.svelte';
 	import SpeedSelect from '#lib/components/molecules/SpeedSelect.svelte';
 	import VoiceSelect from '#lib/components/molecules/VoiceSelect.svelte';
-	import { errMessage } from '#lib/api.ts';
 	import { m } from '#lib/paraglide/messages.js';
-	import { endpoints, qk, useVoiceConfig } from '#lib/queries/index.ts';
+	import { useVoiceConfig } from '#lib/queries/index.ts';
 	import { settings, VOICE_MODES, type VoiceMode } from '#lib/settings.svelte.ts';
-	import { toasts } from '#lib/toast.svelte.ts';
 	import { voiceCaps } from '#lib/voice/capabilities.ts';
+	import { saveVoice } from '#lib/voice/saveVoice.ts';
 	import { sessionVoices, speedOf } from '#lib/voice/sessionVoices.svelte.ts';
 
 	let {
@@ -41,16 +40,7 @@
 		value ? m.voice_menu_default({ value }) : m.voice_menu_default_unnamed();
 
 	async function save(next: VoiceOverride) {
-		if (!session) return;
-		const { id } = session;
-		try {
-			await sessionVoices.pick(id, next, async (o) => {
-				await endpoints.putSessionVoice(id, o);
-				await qc.invalidateQueries({ queryKey: qk.sessionsAll });
-			});
-		} catch (e) {
-			toasts.error(m.voice_menu_failed({ error: errMessage(e) }));
-		}
+		if (session) await saveVoice(qc, session.id, next);
 	}
 
 	let modes = $state<HTMLElement>();

@@ -59,6 +59,20 @@ pub async fn confirm(pool: &PgPool, key_id: Uuid) -> Result<(), sqlx::Error> {
         .map(drop)
 }
 
+/// Key `key_id` was entered at the sign-in page. A browser session's own value
+/// entered there proves nobody, so its age stays: else a stolen one could make
+/// itself recent.
+#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "entered", key_id = %key_id))]
+pub async fn entered(pool: &PgPool, key_id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE auth_keys SET signed_in_at = now() WHERE id = $1 AND kind NOT IN ($2, $3)")
+        .bind(key_id)
+        .bind(PASSKEY_SESSION_KIND)
+        .bind(CF_ACCESS_SESSION_KIND)
+        .execute(pool)
+        .await
+        .map(drop)
+}
+
 pub(crate) async fn require_recent_sign_in(request: Request, next: Next) -> Response {
     if request.method() != Method::POST {
         return next.run(request).await;

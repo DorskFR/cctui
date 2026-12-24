@@ -7,7 +7,7 @@
 	import { MAX_VOICE_CALLS, settings, VOICE_COLORS } from '#lib/settings.svelte.ts';
 	import type { LiveSession } from '#lib/voice/liveSession.svelte.ts';
 	import { speakText } from '#lib/voice/speakLine.ts';
-	import { blocks, nameIssue, proposeName, remembered } from '#lib/voice/voiceName.ts';
+	import { blocks, nameHint, nameIssue, proposeName, remembered } from '#lib/voice/voiceName.ts';
 
 	let { session, id, title }: { session: LiveSession; id: string; title: string } = $props();
 
@@ -35,25 +35,7 @@
 	});
 
 	const issue = $derived(nameIssue(name, names));
-	const hint = $derived.by(() => {
-		const said = { name: name.trim() };
-		switch (issue) {
-			case 'empty':
-				return m.voice_name_empty();
-			case 'command':
-				return m.voice_name_command();
-			case 'taken':
-				return m.voice_name_taken();
-			case 'similar':
-				return m.voice_name_similar();
-			case 'long':
-				return m.voice_name_long();
-			case 'opener':
-				return m.voice_name_opener(said);
-			default:
-				return m.voice_name_ok(said);
-		}
-	});
+	const hint = $derived(nameHint(issue, name));
 
 	const close = () => (session.naming = null);
 	function start(e?: SubmitEvent) {

@@ -14,6 +14,7 @@
 	import { toasts } from '#lib/toast.svelte.ts';
 	import type { LiveSession } from '#lib/voice/liveSession.svelte.ts';
 	import { liveLabel } from './conversation/liveLabel';
+	import VoiceBubbleEdit from './VoiceBubbleEdit.svelte';
 	import VoiceSpeech from './VoiceSpeech.svelte';
 
 	let { session }: { session: LiveSession } = $props();
@@ -156,7 +157,8 @@
 	function label(c: VoiceCall) {
 		const parts: string[] = [m.voice_bubble_name({ name: c.name, session: title(c) })];
 		if (c.id === current) parts.push(m.voice_bubble_talking({ name: c.name }), liveLabel(voice));
-		else if (talk.waiting.includes(c.id)) parts.push(m.voice_bubble_new({ name: c.name }));
+		if (talk.queued.includes(c.id)) parts.push(m.voice_bubble_queued({ name: c.name }));
+		else if (c.id !== current && talk.waiting.includes(c.id)) parts.push(m.voice_bubble_new({ name: c.name }));
 		return parts.join('. ');
 	}
 	/** Nobody hears the user at the moment. */
@@ -189,6 +191,7 @@
 	function escape(e: KeyboardEvent) {
 		if (e.key !== 'Escape' || document.querySelector('dialog[open]')) return;
 		if (menu) {
+			escaped = true;
 			const back = box.querySelector<HTMLElement>(`[data-session="${menu}"] button`);
 			menu = null;
 			back?.focus();
@@ -223,8 +226,11 @@
 		places = { ...places, ...apart(Object.fromEntries(wanted), id, field) };
 		keep();
 	}
+	/** The menu was closed without keeping the name typed in it. */
+	let escaped = false;
 	/** A menu opened by key is entered. */
 	const enter = (node: HTMLElement) => {
+		escaped = false;
 		if (byKey) node.querySelector<HTMLElement>('button')?.focus();
 	};
 	let byKey = false;
@@ -303,7 +309,7 @@
 				{#if info(c)?.account_name}
 					<span class="account"><AccountBadge name={info(c)?.account_name} /></span>
 				{/if}
-				{#if talk.waiting.includes(c.id) && c.id !== current}<span class="new"></span>{/if}
+				{#if talk.queued.includes(c.id) || (talk.waiting.includes(c.id) && c.id !== current)}<span class="new"></span>{/if}
 			</div>
 			{#if beside?.id === c.id && shown}
 				<div
@@ -316,6 +322,7 @@
 					{@attach enter}
 				>
 					{#if menu}
+						<VoiceBubbleEdit call={beside} dropped={() => escaped} />
 						{#if beside.id === current}
 							<Button variant="ghost" block style={ITEM} onclick={() => act(() => voice.toggleMute())}>
 								<Icon name={voice.muted ? 'mic' : 'mic-off'} size={18} />{voice.muted ? m.voice_live_unmute() : m.voice_live_mute()}
@@ -324,6 +331,17 @@
 						<Button variant="ghost" block style={ITEM} onclick={() => act(() => void goto(sessionHref(beside.id)))}>
 							<Icon name="arrow-right" size={18} />{m.voice_bubble_open()}
 						</Button>
+						{#if beside.id === current && voice.several}
+							<Button
+								variant="ghost"
+								block
+								style={ITEM}
+								aria-pressed={voice.othersSpeak}
+								onclick={() => voice.setOthersSpeak(!voice.othersSpeak)}
+							>
+								<Icon name={voice.othersSpeak ? 'check' : 'x'} size={18} />{m.voice_bubble_others()}
+							</Button>
+						{/if}
 						<Button variant="ghost" block tone="danger" style={ITEM} onclick={() => act(() => session.leave(beside.id))}>
 							<Icon name="x" size={18} />{m.voice_bubble_end()}
 						</Button>

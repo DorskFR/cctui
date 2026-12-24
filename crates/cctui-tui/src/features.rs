@@ -234,10 +234,14 @@ mod tests {
                 }
             }
         }
-        let open = Chord::parse("g").unwrap();
-        assert!(full.is_prefix(Context::Conversation, open));
-        let without = app(FeatureSet::all().without(Feature::Files));
-        assert!(!without.config.keys.is_prefix(Context::Conversation, open), "`g f` is gone too");
+        let without = app(FeatureSet::all().without(Feature::Files)).config.keys;
+        let after_g = |keys: &Keymap, second: &str| {
+            let (lead, second) = (Chord::parse("g").unwrap(), Chord::parse(second).unwrap());
+            keys.lookup_sequence(Context::Conversation, lead, second)
+        };
+        assert!(after_g(&full, "f").is_some());
+        assert_eq!(after_g(&without, "f"), None, "two-key bindings go too");
+        assert!(after_g(&without, "i").is_some());
     }
 
     #[test]

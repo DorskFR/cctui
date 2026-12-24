@@ -325,7 +325,9 @@ async fn build_state(
         })
         .flatten()
         .map(Arc::new);
-    if passkeys.is_some() {
+    // Unset, the address is localhost: a browser elsewhere could never answer
+    // for it, and its user would be locked out.
+    if passkeys.is_some() && config.has_external_url() {
         auth_config.ask_for_passkeys();
     }
 

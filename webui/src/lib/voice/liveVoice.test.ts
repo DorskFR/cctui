@@ -8,6 +8,7 @@ import {
 	DELIVERY_WAIT_MS,
 	ECHO_TAIL_MS,
 	GIVE_UP_MS,
+	HAND_OVER_MS,
 	LiveVoice,
 	REPLY_GRACE_MS,
 	RETRY_MS,
@@ -116,6 +117,7 @@ function harness(
 		voiceOf?: (id: string) => string | undefined;
 		moved?: (id: string, name: string) => void;
 		talk?: (event: TalkEvent) => void;
+		notSent?: () => void;
 	} = {}
 ) {
 	let socket: FakeSocket | null = null;
@@ -134,6 +136,7 @@ function harness(
 		chunk: vi.fn(),
 		end: vi.fn(),
 		stop: vi.fn(),
+		skip: vi.fn(),
 		onLine: vi.fn((fn: (id: string) => void) => {
 			line = fn;
 			return () => {};
@@ -160,6 +163,7 @@ function harness(
 		moved: opts.moved,
 		voiceOf: opts.voiceOf,
 		talk: opts.talk,
+		notSent: opts.notSent,
 		wakeLock: async () => release,
 		prefs: () => ({
 			...DEFAULT_VOICE,
@@ -1353,7 +1357,7 @@ describe('LiveVoice finish', () => {
 		h.voice.finish();
 		expect(h.voice.status).toBe('off');
 		expect(h.vad.destroy).toHaveBeenCalled();
-		expect(kinds(sock.sent).slice(-2)).toEqual([50, 'send_now']);
+		expect(kinds(sock.sent).slice(-3)).toEqual([50, 'send_now', 'end']);
 		vi.advanceTimersByTime(TRANSCRIPT_WAIT_MS - 1000);
 		expect(sock.closed).toBe(false);
 		sock.frame({ type: 'transcript', text: 'last words' });
@@ -1573,8 +1577,8 @@ describe('LiveVoice on a connection that stays open and goes silent', () => {
 
 	const FOUND_MS = 10_500;
 
-	async function live(answers = true) {
-		const h = harness({ sentSound: false, chunker: { minPartMs: 5000, maxPartMs: 28_000 } });
+	async function live(answers = true, opts: Parameters<typeof harness>[0] = {}) {
+		const h = harness({ sentSound: false, ...opts, chunker: { minPartMs: 5000, maxPartMs: 28_000 } });
 		await h.voice.start('sess');
 		h.socket?.open();
 		if (answers) h.socket?.frame({ type: 'resumed', utterances: 0 });
@@ -1746,6 +1750,190 @@ describe('LiveVoice on a connection that stays open and goes silent', () => {
 		sock.frame({ type: 'resumed', utterances: 1 });
 		expect(audio(sock)).toEqual([1280]);
 		sock.close();
+	});
+
+	it('delivers what was said without a connection after voice has ended', async () => {
+		const notSent = vi.fn();
+		const h = await live(true, { notSent, sentSound: true });
+		say(h, 320);
+		h.socket?.drop();
+		say(h, 640);
+		h.voice.finish();
+		expect(h.voice.status).toBe('off');
+		vi.advanceTimersByTime(RETRY_MS[0]);
+		const dead = h.socket as FakeSocket;
+		dead.drop();
+		vi.advanceTimersByTime(RETRY_MS[1]);
+		const sock = h.socket as FakeSocket;
+		expect(sock).not.toBe(dead);
+		sock.open();
+		sock.frame({ type: 'resumed', utterances: 1 });
+		expect(audio(sock)).toEqual([1280]);
+		expect(h.opened).toHaveLength(1);
+		sock.frame({ type: 'delivered', utterances: 1, sent: true });
+		vi.advanceTimersByTime(HAND_OVER_MS);
+		expect(sock.closed).toBe(true);
+		expect(h.socket).toBe(sock);
+		expect(h.tones.play.mock.lastCall?.[0]).toBe('sent');
+		expect(notSent).not.toHaveBeenCalled();
+	});
+
+	it('says that it was not sent when no connection comes back after the end', async () => {
+		const notSent = vi.fn();
+		const h = await live(true, { notSent, sentSound: true });
+		h.socket?.drop();
+		say(h, 640);
+		h.voice.finish();
+		for (let ms = 0; ms < HAND_OVER_MS + 20_000; ms += 1000) {
+			vi.advanceTimersByTime(1000);
+			if (h.socket?.readyState === 0) h.socket.drop();
+		}
+		expect(h.tones.play.mock.calls.map(([t]) => t)).toEqual(['unsent']);
+		expect(notSent).toHaveBeenCalledOnce();
+	});
+
+	it('takes the last words over from a connection that only looks open', async () => {
+		const h = await live();
+		say(h, 640);
+		const dead = h.socket as FakeSocket;
+		h.voice.finish();
+		vi.advanceTimersByTime(TRANSCRIPT_WAIT_MS + RETRY_MS[0]);
+		expect(dead.closed).toBe(true);
+		const sock = h.socket as FakeSocket;
+		expect(sock).not.toBe(dead);
+		sock.open();
+		sock.frame({ type: 'resumed', utterances: 0 });
+		expect(audio(sock)).toEqual([1280]);
+	});
+
+	const ask = { type: 'ask', text: 'Home stop', sessions: ['b', 'a'] };
+	const asked = async (opts: Parameters<typeof harness>[0] = {}) => {
+		const notSent = vi.fn();
+		const talk = vi.fn();
+		const h = await live(true, { notSent, talk, sentSound: true, multi: true, ...opts });
+		say(h, 320);
+		h.socket?.frame({ type: 'transcript', text: 'Home stop' });
+		h.socket?.frame(ask);
+		h.socket?.frame({ type: 'delivered', utterances: 1, sent: false });
+		h.tones.play.mockClear();
+		return { h, notSent, talk };
+	};
+	const said = { type: 'utterance_end' };
+
+	it('says that the words of an open question are lost with the connection, and sends no answer to it', async () => {
+		const { h, notSent, talk } = await asked();
+		h.socket?.drop();
+		say(h, 640);
+		const sock = back(h, 1);
+		expect(audio(sock)).toEqual([]);
+		expect(sock.texts()).toContainEqual(said);
+		expect(notSent).toHaveBeenCalledOnce();
+		expect(talk).toHaveBeenCalledWith({ type: 'closed' });
+		expect(h.tones.play.mock.calls.map(([t]) => t)).toEqual(['unsent']);
+		sock.frame({ type: 'delivered', utterances: 1, sent: false });
+		say(h, 960);
+		expect(audio(sock)).toEqual([1920]);
+	});
+
+	it('knows of an answer that got through before the connection was lost', async () => {
+		const { h, notSent } = await asked();
+		say(h, 640);
+		h.socket?.frame({ type: 'transcript', text: 'Yes.' });
+		h.socket?.drop();
+		expect(audio(back(h, 2))).toEqual([]);
+		expect(notSent).not.toHaveBeenCalled();
+	});
+
+	it('says that the words of an open question were not sent when voice ends', async () => {
+		for (const end of ['stop', 'finish'] as const) {
+			const { h, notSent } = await asked();
+			vi.advanceTimersByTime(TRANSCRIPT_WAIT_MS);
+			h.voice[end]();
+			vi.advanceTimersByTime(HAND_OVER_MS);
+			expect(notSent, end).toHaveBeenCalledOnce();
+		}
+		const { h, notSent } = await asked();
+		say(h, 640);
+		h.voice.finish();
+		h.socket?.frame({ type: 'delivered', utterances: 2, sent: true });
+		vi.advanceTimersByTime(HAND_OVER_MS);
+		expect(notSent, 'the last word was the answer').not.toHaveBeenCalled();
+	});
+
+	it('forgets the question once the talk is elsewhere', async () => {
+		const { h, notSent, talk } = await asked();
+		h.socket?.frame({ type: 'session', session_id: 'b', name: 'Home', follows: false });
+		expect(talk).toHaveBeenCalledWith({ type: 'closed' });
+		h.voice.stop();
+		expect(notSent).not.toHaveBeenCalled();
+	});
+
+	it('plays no sound for a command, which sends nothing', async () => {
+		const h = await live(true, { sentSound: true });
+		say(h, 320);
+		h.socket?.frame({ type: 'delivered', utterances: 1, sent: true, quiet: true });
+		expect(h.tones.play).not.toHaveBeenCalled();
+		say(h, 320);
+		h.socket?.frame({ type: 'delivered', utterances: 2, sent: true });
+		expect(h.tones.play.mock.lastCall?.[0]).toBe('sent');
+	});
+
+	it('tells the server that voice ended without a connection, as soon as there is one', async () => {
+		for (const end of ['stop', 'finish'] as const) {
+			const h = await live();
+			const conversation = h.socket?.asked('resume')[0].conversation;
+			h.socket?.drop();
+			h.voice[end]();
+			for (let ms = 0; ms < HAND_OVER_MS * 2; ms += 1000) {
+				vi.advanceTimersByTime(1000);
+				if (h.socket?.readyState === 0) h.socket.drop();
+			}
+			vi.advanceTimersByTime(RETRY_MS.at(-1) ?? 0);
+			const sock = h.socket as FakeSocket;
+			expect(sock.asked('end')).toEqual([]);
+			sock.open();
+			expect(sock.asked('resume')).toMatchObject([{ conversation, silent: true }]);
+			expect(sock.asked('end')).toHaveLength(1);
+			expect([sock.closed, h.opened.length]).toEqual([true, 1]);
+			vi.advanceTimersByTime(HAND_OVER_MS);
+			expect(h.socket, 'once').toBe(sock);
+		}
+	});
+
+	it('tells the server also when a new call came to nothing before there was a connection', async () => {
+		const h = await live();
+		const conversation = h.socket?.asked('resume')[0].conversation;
+		h.socket?.drop();
+		h.voice.stop();
+		h.socket?.drop();
+		await h.voice.start('sess');
+		vi.advanceTimersByTime(HAND_OVER_MS);
+		h.voice.stop();
+		vi.advanceTimersByTime((RETRY_MS.at(-1) ?? 0) + 1000);
+		const sock = h.socket as FakeSocket;
+		sock.open();
+		expect(sock.asked('resume')).toMatchObject([{ conversation, silent: true }]);
+		expect(sock.asked('end')).toHaveLength(1);
+	});
+
+	it('leaves it at that when a new call has begun, or the server was told', async () => {
+		const h = await live();
+		h.voice.stop();
+		const told = h.socket;
+		vi.advanceTimersByTime(HAND_OVER_MS);
+		expect([h.socket, told?.asked('end').length]).toEqual([told, 1]);
+		await h.voice.start('sess');
+		h.socket?.open();
+		h.socket?.frame({ type: 'resumed', utterances: 0 });
+		h.socket?.drop();
+		h.voice.stop();
+		h.socket?.drop();
+		await h.voice.start('sess');
+		const now = h.socket;
+		now?.open();
+		now?.frame({ type: 'resumed', utterances: 0 });
+		vi.advanceTimersByTime(RETRY_MS[0]);
+		expect(h.socket).toBe(now);
 	});
 
 	it('names a new conversation each time voice starts', async () => {
