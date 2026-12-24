@@ -132,6 +132,8 @@ pub fn authorize(
             return Err(Denied::PermissionMode { requested: m, max: ceiling });
         }
         Some(m) => m,
+        // Whip keeps the user's own session going; a child ends with its answer.
+        None if ceiling.is_whip() => PermissionMode::Yolo,
         None => ceiling,
     };
     let budget = match req.budget_usd {

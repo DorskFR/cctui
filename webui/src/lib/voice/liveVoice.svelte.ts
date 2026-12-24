@@ -31,6 +31,9 @@ export const ECHO_DECAY_MS = 400;
 /** Over a reply, speech barges in only once this much of it is sustained at
  *  `BARGE_IN_PROB` and louder than the reply's own echo. */
 export const BARGE_IN_MS = 600;
+/** A line stopped after this long was heard well enough to be answered: the
+ *  user began to talk `BARGE_IN_MS` before it stopped. */
+export const CUT_HEARD_MS = BARGE_IN_MS + 400;
 export const BARGE_IN_PROB = 0.8;
 /** The same over a session that only speaks up: it can do so again. */
 export const SPEAK_UP_STOP_MS = 300;
@@ -238,6 +241,11 @@ export class LiveVoice {
 	/** The line that sounds, and the last one heard to its end. */
 	private playingLine: string | null = null;
 	private heardLine: string | null = null;
+	/** When it began to sound, and over which connection it came. */
+	private playingSince = 0;
+	private playingFrom: SocketLike | null = null;
+	/** What sounds is being stopped, not over. */
+	private cutting = false;
 	/** Shown to the server when this conversation connects again. */
 	private ticket: string | null = null;
 	/** The session moved to by hand, which then says at once what it has. */
@@ -253,6 +261,8 @@ export class LiveVoice {
 	private multi = $state(false);
 	/** Sentences on their way to the player, by line. */
 	private readonly lines = new Map<string, SpokenLine>();
+	/** Line ids start over with each connection. */
+	private readonly cameOver = new WeakMap<SpokenLine, SocketLike>();
 	/** What the server was last told to speak with. */
 	private toldVoice = '';
 	private toldRoster = '';
@@ -362,6 +372,8 @@ export class LiveVoice {
 			this.lines.delete(id);
 			this.lineOver();
 			this.playingLine = id;
+			this.playingSince = Date.now();
+			this.playingFrom = (line && this.cameOver.get(line)) ?? null;
 			this.upHeard();
 			this.upSaid = line?.up ?? null;
 			this.sounding = line ?? null;
@@ -454,6 +466,7 @@ export class LiveVoice {
 				conversation: this.conversation,
 				utterances: this.dealt,
 				again: this.opened,
+				plays: true,
 				...(this.heard.length && { heard: this.heard.join('\n') }),
 				...(this.ticket && { ticket: this.ticket }),
 				...(this.deps.device && { device: this.deps.device() })
@@ -603,8 +616,18 @@ export class LiveVoice {
 	}
 
 	private lineOver() {
-		if (this.playingLine) this.heardLine = this.playingLine;
+		const id = this.playingLine;
+		if (id) this.heardLine = id;
 		this.playingLine = null;
+		if (!id || !this.multi || !this.playingFrom || this.playingFrom !== this.socket) return;
+		const heard = !this.cutting || Date.now() - this.playingSince >= CUT_HEARD_MS;
+		if (heard) this.send({ type: 'played', line_id: id });
+	}
+
+	private cutOff() {
+		this.cutting = true;
+		this.deps.player.stop();
+		this.cutting = false;
 	}
 
 	/** Another device of the user speaks from now on: it gets what was not
@@ -613,7 +636,7 @@ export class LiveVoice {
 		const last = this.heardLine;
 		const queued = this.up.leave().map(({ session, ...rest }) => ({ ...rest, session_id: session }));
 		this.send({ type: 'unheard', last, queued });
-		this.deps.player.stop();
+		this.cutOff();
 		this.finish();
 		this.deps.left?.(device);
 	}
@@ -1059,7 +1082,7 @@ export class LiveVoice {
 	interrupt() {
 		this.hushUp();
 		this.endAwait();
-		this.deps.player.stop();
+		this.cutOff();
 		this.minGen = Math.max(this.minGen, this.lineGen) + 1;
 		this.send({ type: 'interrupt' });
 	}
@@ -1399,12 +1422,14 @@ export class LiveVoice {
 					this.endAwait();
 					this.gate.reply();
 				} else this.upLines.add(msg.line_id);
-				this.lines.set(msg.line_id, {
+				const line: SpokenLine = {
 					session: msg.session_id ?? this.sessionId,
 					text: msg.text,
 					...(msg.voice && { voice: msg.voice }),
 					...(up !== undefined && { up })
-				});
+				};
+				this.lines.set(msg.line_id, line);
+				if (this.socket) this.cameOver.set(line, this.socket);
 				this.line = up === undefined ? { id: msg.line_id, text: msg.text } : null;
 				this.deps.player.begin(msg.line_id);
 				break;
@@ -1469,7 +1494,7 @@ export class LiveVoice {
 					this.hushUp();
 					this.up.moved();
 					this.endAwait();
-					this.deps.player.stop();
+					this.cutOff();
 					this.minGen = Math.max(this.minGen, this.lineGen + 1);
 				}
 				this.sessionId = msg.session_id;
@@ -1517,7 +1542,7 @@ export class LiveVoice {
 	/** The reply the user talked over is stale once their message is out:
 	 *  the server stops speaking it but the agent's turn goes on. */
 	private dropHeld() {
-		this.deps.player.stop();
+		this.cutOff();
 		this.minGen = Math.max(this.minGen, this.lineGen) + 1;
 		this.send({ type: 'skip' });
 	}
@@ -1639,7 +1664,7 @@ export class LiveVoice {
 		this.paused = false;
 		this.endAwait();
 		this.server = 'off';
-		this.deps.player.stop();
+		this.cutOff();
 		this.gate.reset();
 		this.deps.tones?.release();
 		this.releaseWakeLock?.();

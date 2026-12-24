@@ -333,7 +333,7 @@ pub async fn works_inside<S: SessionsContext>(state: &S, id: &str) -> Result<boo
 }
 
 /// A follow-up that registers after its parent was archived, as a timer's does,
-/// takes over the children that archive left running.
+/// takes over the children that archive left running and the questions it left open.
 pub async fn adopt_orphans<S: SessionsContext>(state: &S, followup: &str) {
     let parent: Result<Option<String>, sqlx::Error> = sqlx::query_scalar(
         "SELECT p.id FROM sessions f JOIN sessions p ON p.id = f.parent_id \
@@ -343,7 +343,12 @@ pub async fn adopt_orphans<S: SessionsContext>(state: &S, followup: &str) {
     .fetch_optional(state.pool())
     .await;
     let adopted = match parent {
-        Ok(Some(parent)) => hand_over(state, &parent, followup).await.map(drop),
+        Ok(Some(parent)) => {
+            if let Err(e) = pass_on_questions(state.pool(), &parent, followup).await {
+                tracing::warn!(%followup, error = %e, "could not take over the open questions");
+            }
+            hand_over(state, &parent, followup).await.map(drop)
+        }
         Ok(None) => return,
         Err(e) => Err(e),
     };
@@ -427,12 +432,38 @@ async fn pass_on(pool: &sqlx::PgPool, from: &str, to: &str) -> Result<(), sqlx::
             .execute(&mut *tx)
             .await?;
     }
+    move_questions(&mut tx, from, to, false).await?;
+    pass_on_what_is_to_come(&mut tx, from, to).await?;
+    tx.commit().await
+}
+
+/// Of an archived session only what the user still sees: the rest was closed
+/// with it.
+async fn pass_on_questions(pool: &sqlx::PgPool, from: &str, to: &str) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    move_questions(&mut tx, from, to, true).await?;
+    tx.commit().await
+}
+
+/// What `from` still asks the user, and the notices of it.
+async fn move_questions(
+    tx: &mut sqlx::PgConnection,
+    from: &str,
+    to: &str,
+    with_notice: bool,
+) -> Result<(), sqlx::Error> {
     let actions: Vec<String> = sqlx::query_scalar(
         "UPDATE session_user_actions SET session_id = $2 \
-          WHERE session_id = $1 AND status = 'open' RETURNING id::text",
+          WHERE session_id = $1 AND status = 'open' \
+            AND (NOT $3 OR EXISTS (SELECT 1 FROM notifications n \
+                 WHERE n.subject_kind = 'user_action' \
+                   AND n.subject_id = session_user_actions.id::text \
+                   AND n.state IN ('pending', 'delivered', 'read'))) \
+         RETURNING id::text",
     )
     .bind(from)
     .bind(to)
+    .bind(with_notice)
     .fetch_all(&mut *tx)
     .await?;
     // Before the archive, which closes the notices of the session it archives.
@@ -446,9 +477,8 @@ async fn pass_on(pool: &sqlx::PgPool, from: &str, to: &str) -> Result<(), sqlx::
     .bind(to)
     .bind(&actions)
     .execute(&mut *tx)
-    .await?;
-    pass_on_what_is_to_come(&mut tx, from, to).await?;
-    tx.commit().await
+    .await
+    .map(drop)
 }
 
 /// Best-effort: the line in the conversation then shows no count.

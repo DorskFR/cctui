@@ -15,4 +15,8 @@ session_label?: string | null, title: string, detail?: string | null,
 /**
  * `detail` was cut, so it is not enough to decide on.
  */
-cut: boolean, blocking: boolean, options?: Array<PermissionChoice>, link_id?: string | null, created_at: string, };
+cut: boolean, blocking: boolean, options?: Array<PermissionChoice>, link_id?: string | null, 
+/**
+ * The session that asks is archived; answering in it starts a follow-up.
+ */
+archived?: boolean, created_at: string, };

@@ -5,6 +5,7 @@ import { DEFAULT_VOICE, type VoiceSettings } from '#lib/settings.svelte.ts';
 import type { ChunkerOptions } from './chunker';
 import {
 	BARGE_IN_MS,
+	CUT_HEARD_MS,
 	DELIVERY_WAIT_MS,
 	ECHO_TAIL_MS,
 	GIVE_UP_MS,
@@ -1699,7 +1700,7 @@ describe('LiveVoice on a connection that stays open and goes silent', () => {
 		say(h, 1280);
 		const second = back(h, 2);
 		expect(second.asked('resume')).toEqual([
-			{ type: 'resume', conversation: h.socket?.asked('resume')[0].conversation, utterances: 1, again: true }
+			{ type: 'resume', conversation: h.socket?.asked('resume')[0].conversation, utterances: 1, again: true, plays: true }
 		]);
 		expect(audio(second)).toEqual([1920, 2560]);
 		second.frame({ type: 'delivered', utterances: 1, sent: true });
@@ -2219,6 +2220,42 @@ describe('LiveVoice with several sessions', () => {
 		h.voice.syncSessions();
 		expect(h.socket?.asked('roster')).toEqual([roster, roster]);
 		h.voice.stop();
+	});
+
+	it('tells the server which sentences were heard, not which were made', async () => {
+		vi.useFakeTimers();
+		const h = harness({ multi: true });
+		h.player.stop.mockImplementation(() => h.idle(true));
+		await h.voice.start('a');
+		h.socket?.open();
+		await h.settle();
+		const comes = (id: string) => {
+			h.socket?.frame({ type: 'speak_start', line_id: id, text: 'Shall I?' });
+			h.socket?.frame({ type: 'speak_end', line_id: id });
+		};
+		const played = () => h.socket?.asked('played').map((m) => (m as { line_id?: string }).line_id);
+		comes('1-1');
+		comes('1-2');
+		h.line('1-1');
+		expect(played()).toEqual([]);
+		h.line('1-2');
+		expect(played()).toEqual(['1-1']);
+		h.idle(true);
+		expect(played()).toEqual(['1-1', '1-2']);
+		comes('1-3');
+		h.line('1-3');
+		vi.advanceTimersByTime(CUT_HEARD_MS - 1);
+		h.voice.interrupt();
+		expect(played(), 'cut before it was understood').toEqual(['1-1', '1-2']);
+		comes('2-1');
+		h.line('2-1');
+		vi.advanceTimersByTime(CUT_HEARD_MS);
+		h.voice.interrupt();
+		expect(played()).toEqual(['1-1', '1-2', '2-1']);
+		const types = h.socket?.log.filter((s) => typeof s === 'string').map((s) => JSON.parse(s as string).type);
+		expect(types?.slice(-2), 'before what makes the server drop the line').toEqual(['played', 'interrupt']);
+		h.voice.stop();
+		vi.useRealTimers();
 	});
 
 	it('shows each sentence beside the one who says it, when it sounds', async () => {

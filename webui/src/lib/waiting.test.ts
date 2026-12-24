@@ -89,6 +89,8 @@ describe('what a row offers', () => {
 		const row = waitingRow(item());
 		expect(row.title).toBe('Permission · shop');
 		expect(row.text).toBe('Bash: git push');
+		const left = waitingRow(item({ kind: 'user_action', archived: true }));
+		expect(left.title).toContain('shop · archived');
 		expect(row.icon).not.toBe(waitingRow(item({ kind: 'question' })).icon);
 	});
 });

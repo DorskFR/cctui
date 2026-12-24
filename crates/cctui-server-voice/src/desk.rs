@@ -583,6 +583,8 @@ pub struct Desk {
     /// Spoke up just now: what the user says next is an answer to it.
     answering: Option<String>,
     question: Option<Question>,
+    /// How many times one was asked.
+    asks: u64,
     /// Questions already asked about what is being sent.
     asked: u8,
     /// To be said once the talk is where it goes: what was not sent.
@@ -845,6 +847,7 @@ impl Desk {
             last_sent: None,
             answering: None,
             question: None,
+            asks: 0,
             asked: 0,
             note: None,
             drafts: HashMap::new(),
@@ -904,6 +907,12 @@ impl Desk {
         self.question.as_ref().map(|q| q.choices(self.call()))
     }
 
+    /// Which time of asking the open question stands at.
+    #[must_use]
+    pub fn asking(&self) -> Option<u64> {
+        self.question.as_ref().map(|_| self.asks)
+    }
+
     /// `id` has read out a question while one is open here: a plain answer is
     /// for that one from then on.
     pub fn overtaken(&mut self, id: &str) {
@@ -946,6 +955,7 @@ impl Desk {
     fn ask(&mut self, question: Question, line: String) -> Route {
         self.last_sent = None;
         self.question = Some(question);
+        self.asks += 1;
         Route::Say { line, understood: false }
     }
 
@@ -1244,6 +1254,7 @@ impl Desk {
         let mut question = Question::new(Ask::Open, text, Some(text.to_owned()));
         question.times += asked;
         self.question = Some(question);
+        self.asks += 1;
         Some(format!("{line} Send it, yes or no?"))
     }
 
@@ -2124,7 +2135,7 @@ impl Desk {
         if let Some(question) = self.question.take() {
             if let Some(reply) = self.reply(&question, &said) {
                 self.answering = None;
-                if matches!(reply, Reply::Yes { .. } | Reply::No)
+                if matches!(reply, Reply::Yes { .. } | Reply::No | Reply::Else)
                     && let Some(to) = question.since(self.call())
                 {
                     return self.theirs(question, to, text);
@@ -3390,7 +3401,9 @@ mod tests {
 
     #[test]
     fn a_plain_answer_is_for_the_session_that_has_asked_since() {
-        for text in ["Yes.", "No.", "Yes please.", "Yes, push it and tag it."] {
+        let refusals = ["No, don't.", "Not now.", "Don't do that.", "No, it's not."];
+        let plain = ["Yes.", "No.", "Yes please.", "Yes, push it and tag it."];
+        for text in plain.into_iter().chain(refusals) {
             let mut d = call();
             d.route("Nova delete everything");
             d.overtaken("o");

@@ -571,6 +571,9 @@ enum Job {
     Unpark,
     /// The question asked is about this session.
     Answer(String),
+    /// The user has heard a question of this session, with the desk's own at
+    /// this time of asking.
+    Overtaken(String, u64),
     Warm,
 }
 
@@ -617,6 +620,7 @@ fn spawn_listener<B: VoiceBackend>(
             refused: false,
             told: (None, None),
             parked: None,
+            overtaken: None,
         };
         let mut job = Job::Warm;
         loop {
@@ -629,6 +633,10 @@ fn spawn_listener<B: VoiceBackend>(
                 Job::Cancel => ear.cancel().await,
                 Job::Unpark => ear.unpark().await,
                 Job::Answer(session) => ear.answer(&session).await,
+                Job::Overtaken(session, asking) => {
+                    ear.overtaken = Some((session, asking));
+                    Heard::Partial
+                }
                 Job::Warm => {
                     ear.refused = false;
                     ear.listen().await;
@@ -638,6 +646,7 @@ fn spawn_listener<B: VoiceBackend>(
                     Heard::Warm
                 }
             };
+            ear.overtake();
             if ear.heard.send(outcome).await.is_err() {
                 break;
             }
@@ -714,9 +723,28 @@ struct Ear<B> {
     /// The part cadence last asked of the browser: live and batch.
     told: (Option<u32>, Option<u32>),
     parked: Option<Parked>,
+    /// As in [`Job::Overtaken`], until the desk may know.
+    overtaken: Option<(String, u64)>,
 }
 
 impl<B: VoiceBackend> Ear<B> {
+    /// What the user says, or has said and is not yet dealt with, was begun
+    /// before they heard the session's question: it may answer the desk's.
+    fn overtake(&mut self) {
+        if self.open || self.resumed || self.hold_until.is_some() {
+            return;
+        }
+        let (Some((session, asking)), Some(desk)) = (self.overtaken.take(), self.backend.desk())
+        else {
+            return;
+        };
+        at_desk(&desk, |d| {
+            if d.asking() == Some(asking) {
+                d.overtaken(&session);
+            }
+        });
+    }
+
     /// Waits for the next job, relaying the live utterance meanwhile and
     /// warming the model every [`STT_KEEPALIVE`] of silence.
     async fn next_job(&mut self, rx: &mut mpsc::UnboundedReceiver<Job>) -> Option<Job> {
@@ -1317,8 +1345,11 @@ struct Engine<B: VoiceBackend> {
     done: u64,
     /// The same sentences, `None` for those of nobody or another session.
     lines: Vec<Option<String>>,
-    /// Those from here on come after the desk's open question.
-    asked: Option<u64>,
+    /// Those from here on come after the desk's open question, at this time of
+    /// asking.
+    asked: Option<(u64, u64)>,
+    /// The page tells which lines the user has heard.
+    plays: bool,
     /// While this device may speak.
     floor: Option<Floor>,
     /// The one its page named, until the user ends it.
@@ -1405,6 +1436,7 @@ impl<B: VoiceBackend> Engine<B> {
             done: 0,
             lines: Vec::new(),
             asked: None,
+            plays: false,
             floor: None,
             conversation: None,
             mute: false,
@@ -1501,8 +1533,8 @@ impl<B: VoiceBackend> Engine<B> {
             }
             Heard::Say(line) => {
                 self.say(&line, None).await;
-                let open = self.desk.as_ref().is_some_and(|d| at_desk(d, |d| d.asked().is_some()));
-                self.asked = open.then_some(self.queued);
+                let asking = self.desk.as_ref().and_then(|d| at_desk(d, |d| d.asking()));
+                self.asked = asking.map(|asking| (self.queued, asking));
                 return;
             }
             Heard::Sending { to, message } => {
@@ -1603,7 +1635,7 @@ impl<B: VoiceBackend> Engine<B> {
         self.queued = 0;
         self.done = 0;
         self.lines.clear();
-        self.asked = self.asked.map(|_| 0);
+        self.asked = self.asked.map(|(_, asking)| (0, asking));
         self.reset_stream();
         self.speaking = false;
     }
@@ -1631,7 +1663,8 @@ impl<B: VoiceBackend> Engine<B> {
     }
 
     async fn resume(&mut self, from: Resume) {
-        let Resume { conversation, utterances, again, heard, ticket, device, silent } = from;
+        let Resume { conversation, utterances, again, heard, ticket, device, silent, plays } = from;
+        self.plays = plays;
         let conversation = conversation.as_str();
         self.heard = heard;
         self.conversation = Some(conversation.to_owned());
@@ -1736,14 +1769,24 @@ impl<B: VoiceBackend> Engine<B> {
                 ticket,
                 device,
                 silent,
+                plays,
             } => {
-                let from =
-                    Resume { conversation, utterances, again, heard, ticket, device, silent };
-                self.resume(from).await;
+                self.resume(Resume {
+                    conversation,
+                    utterances,
+                    again,
+                    heard,
+                    ticket,
+                    device,
+                    silent,
+                    plays,
+                })
+                .await;
             }
             VoiceClientMsg::End {} => self.end(),
             VoiceClientMsg::Unheard { last, queued } => self.unheard(last, queued).await,
             VoiceClientMsg::Interrupt {} => self.barge_in().await,
+            VoiceClientMsg::Played { line_id } => self.played(&line_id),
             VoiceClientMsg::SendNow {} => {
                 let _ = self.listener.tx.send(Job::Flush);
             }
@@ -2179,25 +2222,31 @@ impl<B: VoiceBackend> Engine<B> {
         self.emit_state().await;
     }
 
-    /// The first `done` lines are read out: a question among the new ones, by
-    /// the session in focus, comes after the desk's own. Not while the user is
-    /// being heard, as they may be answering the desk.
-    fn read_out(&self, done: u64) {
-        let (Some(asked), Some(desk), Some(focus)) = (self.asked, &self.desk, &self.focus) else {
-            return;
-        };
+    /// The user has heard the lines from `from` up to `to`: a question among
+    /// them, by the session in focus, comes after the desk's own.
+    fn read_out(&self, from: u64, to: u64) {
+        let (Some((asked, asking)), Some(focus)) = (self.asked, &self.focus) else { return };
         let at = |n: u64| usize::try_from(n).unwrap_or(usize::MAX).min(self.lines.len());
-        let from = at(asked.max(self.done));
-        let new = &self.lines[from..at(done).max(from)];
-        if self.hearing.count == 0 && new.iter().flatten().any(|line| asks(line)) {
-            at_desk(desk, |d| d.overtaken(focus));
+        let from = at(asked.max(from));
+        if self.lines[from..at(to).max(from)].iter().flatten().any(|line| asks(line)) {
+            let _ = self.listener.tx.send(Job::Overtaken(focus.clone(), asking));
+        }
+    }
+
+    fn played(&self, line_id: &str) {
+        let line = line_id.split_once('-').filter(|(of, _)| *of == self.generation.to_string());
+        if let Some(n) = line.and_then(|(_, n)| n.parse::<u64>().ok()) {
+            self.read_out(n.saturating_sub(1), n);
         }
     }
 
     async fn notice(&mut self, n: Notice) {
         if n.generation == self.generation {
             self.speaking = n.busy || n.done < self.queued;
-            self.read_out(n.done);
+            // Another page says nothing of what was heard: made is as good as.
+            if !self.plays {
+                self.read_out(self.done, n.done);
+            }
             self.done = n.done;
             self.emit_state().await;
         }
@@ -2213,6 +2262,7 @@ struct Resume {
     ticket: Option<String>,
     device: Option<String>,
     silent: bool,
+    plays: bool,
 }
 
 /// Whether a sentence of `line` is a question; a "?" inside a link is none.
@@ -3100,6 +3150,7 @@ mod tests {
             ticket: None,
             device: None,
             silent: false,
+            plays: false,
         };
         h.inbound.send(Inbound::Control(resume)).await.unwrap();
         let resumed = |f: &Outbound| match f {
@@ -3693,6 +3744,7 @@ mod tests {
             ticket: None,
             device: None,
             silent: false,
+            plays: false,
         };
         h.inbound.send(Inbound::Control(resume)).await.unwrap();
         h.collect_until(|f| matches!(f, Outbound::Control(VoiceServerMsg::Resumed { .. }))).await;
@@ -4304,6 +4356,10 @@ mod tests {
     }
 
     async fn at_a_desk() -> Harness {
+        at_a_desk_with(Prefs::default()).await
+    }
+
+    async fn at_a_desk_with(prefs: Prefs) -> Harness {
         let named =
             |id: &str, name: &str| Named { id: id.into(), name: name.into(), helper: false };
         let roster = vec![named("a", "Android app"), named("b", "Backlog"), named("i", "Garden")];
@@ -4311,7 +4367,7 @@ mod tests {
         let mut desk = Desk::new(roster[0].clone(), voices);
         desk.set_roster(roster);
         let desk = Some(Arc::new(Mutex::new(desk)));
-        start(Mock { echo: true, desk, ..Mock::default() }, Prefs::default()).await
+        start(Mock { echo: true, desk, ..Mock::default() }, prefs).await
     }
 
     fn of(session: &str, signal: Signal) -> Signal {
@@ -4420,6 +4476,79 @@ mod tests {
         h.quiet().await;
         hear(&mut h, "Yes.").await;
         assert!(Mock::log(&h.mock.sent)[0].ends_with("if it is done."), "asked before ours");
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Asked {
+        BeforeTheYes,
+        WhileItWaits,
+        InANoise,
+        Never,
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_yes_never_answers_a_question_not_heard_yet() {
+        use Asked::{BeforeTheYes, InANoise, Never, WhileItWaits};
+        for (plays, when, own) in [
+            (true, BeforeTheYes, true),
+            (true, WhileItWaits, false),
+            (true, InANoise, true),
+            (true, Never, false),
+            (false, BeforeTheYes, true),
+            (false, WhileItWaits, false),
+            (false, InANoise, true),
+        ] {
+            let why = format!("plays {plays}, heard {when:?}");
+            let mut h = at_a_desk_with(merging()).await;
+            let hello = VoiceClientMsg::Resume {
+                conversation: "c".into(),
+                utterances: 0,
+                again: false,
+                heard: String::new(),
+                ticket: None,
+                device: None,
+                silent: false,
+                plays,
+            };
+            h.inbound.send(Inbound::Control(hello)).await.unwrap();
+            hear(&mut h, "Ask banana if it is done.").await;
+            h.quiet().await;
+            if when == InANoise {
+                let start = VoiceClientMsg::SpeechStart { to: None };
+                h.inbound.send(Inbound::Control(start)).await.unwrap();
+            }
+            if when == WhileItWaits {
+                h.inbound.send(Inbound::Audio(Bytes::from_static(b"Yes."))).await.unwrap();
+                h.collect_until(transcript_is("Yes.")).await;
+            }
+            h.signals.send(of("a", Signal::Text("Shall I push it?".into()))).await.unwrap();
+            h.signals.send(of("a", Signal::TurnEnd)).await.unwrap();
+            let frames = h.quiet().await;
+            let id = frames.iter().find_map(|f| match f {
+                Outbound::Control(VoiceServerMsg::SpeakStart { line_id, text, .. })
+                    if text == "Shall I push it?" =>
+                {
+                    Some(line_id.clone())
+                }
+                _ => None,
+            });
+            if plays && when != Never {
+                let played = VoiceClientMsg::Played { line_id: id.expect(&why) };
+                h.inbound.send(Inbound::Control(played)).await.unwrap();
+            }
+            if when == InANoise {
+                h.inbound.send(Inbound::Control(VoiceClientMsg::SpeechDrop {})).await.unwrap();
+            }
+            h.quiet().await;
+            if when != WhileItWaits {
+                h.inbound.send(Inbound::Audio(Bytes::from_static(b"Yes."))).await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            h.quiet().await;
+            let sent = Mock::log(&h.mock.sent);
+            let want = if own { "Yes." } else { "if it is done." };
+            assert!(sent.len() == 1 && sent[0].ends_with(want), "{why}: {sent:?}");
+        }
     }
 
     #[tokio::test]
@@ -4957,6 +5086,7 @@ mod tests {
             ticket,
             device: Some(conversation.to_uppercase()),
             silent,
+            plays: false,
         })
     }
 
@@ -5113,6 +5243,7 @@ mod tests {
                 ticket: None,
                 device: None,
                 silent: false,
+                plays: false,
             };
             now.inbound.send(Inbound::Control(again)).await.unwrap();
             tokio::time::sleep(Duration::from_secs(2)).await;

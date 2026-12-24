@@ -68,7 +68,8 @@ export class SessionActions {
 			ws.clearDelivery(s.id);
 			// Offer an Undo for as long as the toast is on screen: un-archives the
 			// session so it pops back into the live list (the drawer stays closed).
-			toasts.ok(m.conversation_archived_toast(), undefined, {
+			const said = s.user_actions?.open ? m.archived_questions_stay() : m.conversation_archived_toast();
+			toasts.ok(said, undefined, {
 				label: m.toast_undo(),
 				run: async () => {
 					await this.#opts.actions.unarchive(s.id);

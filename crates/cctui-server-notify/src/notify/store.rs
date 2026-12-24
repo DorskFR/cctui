@@ -836,8 +836,13 @@ const ARCHIVE_SESSIONS_SQL: &str = "\
     UPDATE notifications SET state = $2, updated_at = now(), resolved_at = now(), \
         resolved_reason = COALESCE(resolved_reason, $4) \
     WHERE session_id = ANY($1) AND state = ANY($3) \
+      AND NOT (COALESCE(subject_kind = 'user_action', false) AND EXISTS ( \
+        SELECT 1 FROM session_user_actions a \
+         WHERE a.id::text = subject_id AND a.status = 'open')) \
     RETURNING *";
 
+/// Closes what is told of the sessions. A question to the user stays until they
+/// answer or dismiss it.
 #[tracing::instrument(
     target = "otel",
     skip_all,
