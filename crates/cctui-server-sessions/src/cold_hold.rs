@@ -28,7 +28,7 @@ const BATCH: i64 = 100;
 const DELIVER: &str = "deliver";
 const FOLLOWUP: &str = "followup";
 
-fn minutes(secs: i64) -> i64 {
+const fn minutes(secs: i64) -> i64 {
     secs / 60
 }
 

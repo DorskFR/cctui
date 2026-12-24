@@ -60,9 +60,11 @@ fn clean(raw: &Value) -> Result<Value, String> {
     Ok(Value::Array(out))
 }
 
-/// Settle `denyRules` of a settings write against the stored blob. True when
-/// the write changes the list, which only a person may do. A blob without the
-/// key comes from a client that does not know it and keeps the stored list.
+/// Settle `denyRules` of a settings write against the stored blob.
+///
+/// True when the write changes the list, which only a person may do. A blob
+/// without the key comes from a client that does not know it and keeps the
+/// stored list.
 pub fn settle(data: &mut Value, stored: Option<&Value>) -> Result<bool, AppError> {
     let before = stored.and_then(|s| s.get(SETTING_KEY));
     let Some(obj) = data.as_object_mut() else { return Ok(before.is_some()) };

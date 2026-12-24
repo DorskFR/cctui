@@ -1,5 +1,6 @@
 -- Messages of agents and automations to a session whose prompt cache has
 -- expired: kept until a person decides, or talks to the session.
+SET LOCAL lock_timeout = '10s';
 CREATE TABLE IF NOT EXISTS cold_holds (
     id                UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id           UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,

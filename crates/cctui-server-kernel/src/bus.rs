@@ -123,6 +123,10 @@ pub enum BusError {
     Disconnected,
     #[error("timed out waiting for the daemon")]
     Timeout,
+    /// The peer that holds the connection got the frame and did not answer in
+    /// time: the daemon may have it.
+    #[error("the server connected to the daemon did not answer in time")]
+    Unanswered,
     #[error("daemon could not stage files: {0}")]
     Staging(String),
     #[error("daemon could not list the directory: {0}")]

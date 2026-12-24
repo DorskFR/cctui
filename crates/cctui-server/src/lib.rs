@@ -1348,6 +1348,9 @@ fn spawn_reaper_sweeps(state: &AppState) {
             voice_context::sweep(&state).await;
         });
     }
+    spawn_sweep(state, "preset_runs_backfill", |state| async move {
+        cctui_server_sessions::preset_runs::backfill(&state.pool).await;
+    });
     spawn_sweep(state, "cold_holds", |state| async move {
         cctui_server_sessions::cold_hold::sweep(&state).await;
     });

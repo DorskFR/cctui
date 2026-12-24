@@ -1859,6 +1859,8 @@
 	"settings_archive_shortcut_help": "Dans une conversation ouverte, ⌘ E (Mac) / Ctrl + E interrompt le tour en cours et archive la session.",
 	"settings_archive_shortcut_label": "Raccourci d'archivage",
 	"settings_auto_resume_help": "Quand une session s’arrête sur « API Error: Connection lost mid-response », lui envoyer un « continue » après 1, 5 puis 10 minutes, puis abandonner et notifier.",
+	"settings_agents_label": "Messages et demandes des agents",
+	"settings_agents_summary": "Retenus pour une session froide dès {tokens} jetons",
 	"settings_cold_hold_label": "Retenir les messages d'agents à partir de (tokens)",
 	"settings_cold_hold_help": "Un message d'un autre agent ou d'une automatisation vers une session dont le cache a expiré attend votre décision quand le contexte de cette session compte au moins ce nombre de tokens. 0 les retient tous.",
 	"settings_agent_answers_permission_label": "Les agents peuvent répondre aux demandes d'outils de leurs sous-sessions",

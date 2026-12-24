@@ -592,9 +592,7 @@ mod tests {
             service_tier: None,
             effort: Some("medium".into()),
             permission_mode: Some("yolo".into()),
-            context_items: Vec::new(),
-            auto_followup: None,
-            auto_mode: None,
+            ..ProfileSpec::default()
         };
         let created = insert(&pool, owner, "Orchestrator", &kit).await.expect("insert");
         assert_eq!(created.account_id, Some(account));

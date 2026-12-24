@@ -39,6 +39,16 @@ macro_rules! op_columns {
     };
 }
 
+/// Claimed, and neither archived nor told why not: its holder is gone. After an
+/// hour the user has seen the open session and may be using it.
+macro_rules! half_settled {
+    () => {
+        "archive_source AND NOT archived AND archive_error IS NULL \
+         AND settled_at < now() - interval '5 minutes' \
+         AND registered_at > now() - interval '1 hour'"
+    };
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct Op {
     pub id: Uuid,
@@ -388,10 +398,15 @@ async fn archive_source<S: SessionsContext>(state: &S, op: &Op) -> Superseded {
 }
 
 /// Claims the op first, so a watcher and the sweep never both archive or announce.
+///
+/// A claim whose holder died before it left a result runs out.
 pub async fn settle<S: SessionsContext>(state: &S, id: Uuid) -> sqlx::Result<bool> {
     let claimed: Option<Op> = sqlx::query_as(concat!(
         "UPDATE session_followup_ops SET settled_at = now(), updated_at = now() \
-         WHERE id = $1 AND state = 'registered' AND settled_at IS NULL RETURNING ",
+         WHERE id = $1 AND state = 'registered' \
+           AND (settled_at IS NULL OR (",
+        half_settled!(),
+        ")) RETURNING ",
         op_columns!()
     ))
     .bind(id)
@@ -445,27 +460,16 @@ async fn announce_room<S: SessionsContext>(state: &S, session: &str) {
     }
 }
 
-/// The follow-up the spawn dialog launched is there, and its launch asked for
-/// `source` to be archived. Not awaited: the caller is the daemon's event loop.
-pub fn launched_from_dialog<S: SessionsContext>(state: &S, source: String, to: &str, user: Uuid) {
-    let (state, to) = (state.clone(), to.to_owned());
+/// The follow-up the spawn dialog launched is there: archive its source.
+///
+/// Not awaited: the caller is the daemon's event loop.
+/// [`sweep`] finishes it when this process ends first.
+pub fn launched_from_dialog<S: SessionsContext>(state: &S, op: Uuid) {
+    let state = state.clone();
     tokio::spawn(async move {
-        let actor = Actor::User(user);
-        let Superseded { archived, error: archive_error, children } =
-            crate::handover::archive_superseded(&state, &source, &to, RemoveInitiator::User, actor)
-                .await;
-        tracing::info!(from = %source, %to, archived, "superseded from the spawn dialog");
-        state.bus().publish_server(ServerEvent::SessionSuperseded {
-            followup_id: Uuid::new_v4(),
-            from: source,
-            to,
-            reason: FollowupReason::Manual,
-            instruction: String::new(),
-            archived,
-            archive_error,
-            children,
-            at: Utc::now(),
-        });
+        if let Err(e) = settle(&state, op).await {
+            tracing::warn!(followup = %op, error = %e, "settling the dialog's follow-up failed");
+        }
     });
 }
 
@@ -521,11 +525,15 @@ pub async fn sweep<S: SessionsContext>(state: &S) {
         }
         Err(e) => tracing::warn!(error = %e, "follow-up op sweep failed"),
     }
-    let unsettled: sqlx::Result<Vec<Uuid>> = sqlx::query_scalar(
+    let unsettled: sqlx::Result<Vec<Uuid>> = sqlx::query_scalar(concat!(
         "SELECT id FROM session_followup_ops \
-         WHERE state = 'registered' AND settled_at IS NULL \
-           AND registered_at < now() - $1::bigint * interval '1 second'",
-    )
+         WHERE state = 'registered' \
+           AND ((settled_at IS NULL \
+                 AND registered_at < now() - $1::bigint * interval '1 second') \
+                OR (",
+        half_settled!(),
+        "))"
+    ))
     .bind(SWEEP_GRACE_SECS)
     .fetch_all(state.pool())
     .await;

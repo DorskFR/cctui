@@ -835,9 +835,8 @@ async fn a_followup_from_the_spawn_dialog_takes_the_children_over() {
     }))
     .unwrap();
     cctui_server_sessions::followup::remember_intent(&f.pool, &to, &req).await;
-    let source = cctui_server_sessions::followup::claim_intent(&f.pool, &to, None).await;
-    assert_eq!(source.as_deref(), Some(f.source.as_str()));
-    super::launched_from_dialog(&f.state, f.source.clone(), &to, f.user);
+    let op = cctui_server_sessions::followup::claim_intent(&f.pool, &to, None).await;
+    super::launched_from_dialog(&f.state, op.expect("the launch asked for the archive"));
     for _ in 0..200 {
         if status(&f.pool, &f.source).await == "archived" {
             break;
@@ -852,6 +851,55 @@ async fn a_followup_from_the_spawn_dialog_takes_the_children_over() {
     let kept = session(&f.pool, f.user, f.machine).await;
     cctui_server_sessions::followup::remember_intent(&f.pool, &kept, &req).await;
     assert_eq!(cctui_server_sessions::followup::claim_intent(&f.pool, &kept, None).await, None);
+    cleanup(&f).await;
+}
+
+/// The server that saw the follow-up register, or was archiving its source, is
+/// gone.
+#[tokio::test]
+async fn an_archive_a_dead_server_left_is_finished_from_the_database() {
+    let Some(f) = fixture("followup_op_dead_server").await else { return };
+    let to = session(&f.pool, f.user, f.machine).await;
+    let req: cctui_proto::api::SpawnRequest = serde_json::from_value(serde_json::json!({
+        "machine_id": f.machine, "working_dir": "/w", "relation": "followup",
+        "parent_session_id": f.source, "archive_source": true
+    }))
+    .unwrap();
+    cctui_server_sessions::followup::remember_intent(&f.pool, &to, &req).await;
+    let op = cctui_server_sessions::followup::claim_intent(&f.pool, &to, None).await.unwrap();
+    let age = async |settled: Option<i32>| {
+        sqlx::query(
+            "UPDATE session_followup_ops SET registered_at = now() - interval '20 minutes', \
+                    settled_at = now() - make_interval(mins => $2) WHERE id = $1",
+        )
+        .bind(op)
+        .bind(settled)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    };
+    age(Some(1)).await;
+    super::sweep(&f.state).await;
+    assert_eq!(status(&f.pool, &f.source).await, "active", "another server is at it");
+    age(Some(10)).await;
+    super::sweep(&f.state).await;
+    assert_eq!(status(&f.pool, &f.source).await, "archived", "its holder died");
+
+    sqlx::query("UPDATE sessions SET status = 'active' WHERE id = $1")
+        .bind(&f.source)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    super::sweep(&f.state).await;
+    assert_eq!(status(&f.pool, &f.source).await, "active", "reopened by its user: left alone");
+    sqlx::query("UPDATE session_followup_ops SET archived = false WHERE id = $1")
+        .bind(op)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    age(None).await;
+    super::sweep(&f.state).await;
+    assert_eq!(status(&f.pool, &f.source).await, "archived", "nobody had begun");
     cleanup(&f).await;
 }
 

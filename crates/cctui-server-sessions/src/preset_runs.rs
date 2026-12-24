@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -54,6 +55,79 @@ pub async fn claim(pool: &PgPool, session_id: &str, spawn_key: Option<&str>) {
         tracing::warn!(%session_id, error = %e, "could not mark the preset's session");
     }
 }
+
+const BACKFILL_BATCH: i64 = 500;
+
+/// Find the past runs whose first prompt opens with the inbox marker.
+///
+/// One pod reads one batch at a time, newest sessions first, until the cursor
+/// of the migration is used up.
+pub async fn backfill(pool: &PgPool) {
+    if let Err(e) = backfill_batch(pool, BACKFILL_BATCH).await {
+        tracing::warn!(error = %e, "past preset runs not read, trying again");
+    }
+}
+
+/// Whether there is more to read.
+pub async fn backfill_batch(pool: &PgPool, limit: i64) -> sqlx::Result<bool> {
+    let mut tx = pool.begin().await?;
+    let cursor: Option<(DateTime<Utc>, String)> = sqlx::query_as(
+        "SELECT before_at, before_id FROM session_runs_backfill LIMIT 1 FOR UPDATE SKIP LOCKED",
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((before_at, before_id)) = cursor else { return Ok(false) };
+    let batch: Vec<(String, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT id, registered_at FROM sessions WHERE (registered_at, id) < ($1, $2) \
+          ORDER BY registered_at DESC, id DESC LIMIT $3",
+    )
+    .bind(before_at)
+    .bind(before_id)
+    .bind(limit)
+    .fetch_all(&mut *tx)
+    .await?;
+    let Some((last_id, last_at)) = batch.last().cloned() else {
+        sqlx::query("DELETE FROM session_runs_backfill").execute(&mut *tx).await?;
+        tx.commit().await?;
+        return Ok(false);
+    };
+    let ids: Vec<String> = batch.into_iter().map(|(id, _)| id).collect();
+    sqlx::query(MARKED_SQL).bind(&ids).execute(&mut *tx).await?;
+    sqlx::query(NESTED_SQL).bind(&ids).execute(&mut *tx).await?;
+    sqlx::query("UPDATE session_runs_backfill SET before_at = $1, before_id = $2")
+        .bind(last_at)
+        .bind(last_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+const MARKED_SQL: &str = "\
+    INSERT INTO session_runs (spawn_key, session_id, trigger, created_at) \
+    SELECT 'past:' || s.id, s.id, 'inbox', s.registered_at FROM sessions s \
+      JOIN LATERAL (SELECT COALESCE(e.payload ->> 'text', e.payload ->> 'content') AS text \
+                      FROM stream_events e \
+                     WHERE e.session_id = s.id AND e.event_type = 'message' \
+                       AND e.payload ->> 'role' = 'user' \
+                     ORDER BY e.created_at, e.id LIMIT 1) first ON true \
+     WHERE s.id = ANY($1) AND first.text ~ '(^|\\n)\\[cctui inbox: [0-9]+ events?\\]' \
+    ON CONFLICT DO NOTHING";
+
+const NESTED_SQL: &str = "\
+    INSERT INTO session_runs (spawn_key, session_id, preset_id, preset_name, trigger, created_at) \
+    WITH RECURSIVE nested AS ( \
+        SELECT s.id, r.preset_id, r.preset_name, r.trigger, s.registered_at, 1 AS depth \
+          FROM session_runs r JOIN sessions s ON s.parent_id = r.session_id \
+         WHERE r.session_id = ANY($1) AND r.spawn_key = 'past:' || r.session_id \
+           AND COALESCE(s.metadata ->> 'relation', '') NOT IN ('followup', 'fork', 'detached') \
+        UNION ALL \
+        SELECT s.id, n.preset_id, n.preset_name, n.trigger, s.registered_at, n.depth + 1 \
+          FROM nested n JOIN sessions s ON s.parent_id = n.id \
+         WHERE COALESCE(s.metadata ->> 'relation', '') NOT IN ('followup', 'fork', 'detached') \
+           AND n.depth < 20) \
+    SELECT 'child:' || id, id, preset_id, preset_name, trigger, registered_at FROM nested \
+    ON CONFLICT DO NOTHING";
 
 /// The run each of `session_ids` belongs to, as its `metadata` shows it.
 pub async fn of_sessions(

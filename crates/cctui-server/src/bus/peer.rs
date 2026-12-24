@@ -14,7 +14,7 @@
 //! a shared secret minted once into `cluster_secrets`, compared in constant
 //! time; no user or machine token can reach these endpoints.
 
-use cctui_proto::adapter::BootstrapFile;
+use cctui_proto::adapter::{AdapterCommand, BootstrapFile};
 use cctui_proto::git::GitInfo;
 use cctui_proto::ws::{
     AgentEvent, DaemonFrameDown, DispatcherFrameDown, DispatcherFrameUp, ReadFileErrorKind,
@@ -91,6 +91,17 @@ const REOWN_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 /// Marks a route request sent to a peer no presence row named, so a peer that
 /// does hold the connection restores its own row.
 pub const PROBE_HEADER: &str = "x-cctui-bus-probe";
+
+/// A reply sent again reaches the agent twice, so its caller must know that the
+/// first one may have arrived. Launches are queued on a miss and keep it.
+const fn is_reply(request: &RouteRequest) -> bool {
+    let RouteRequest::DaemonCommand { frame: DaemonFrameDown::Command { command, .. }, .. } =
+        request
+    else {
+        return false;
+    };
+    matches!(**command, AdapterCommand::Reply { .. })
+}
 
 const fn is_miss(err: &BusError) -> bool {
     matches!(err, BusError::NoDaemon(_) | BusError::NoDispatcher(_))
@@ -264,6 +275,7 @@ pub fn encode_error(err: &BusError) -> (WireErrorCode, String) {
         | BusError::NoMachine
         | BusError::Db(_)
         | BusError::Reconcile(_)
+        | BusError::Unanswered
         | BusError::Transport(_) => (WireErrorCode::Other, err.to_string()),
     }
 }
@@ -538,6 +550,9 @@ impl PeerHttpTransport {
                     kind = target.kind.as_str(),
                     "peer bus route failed"
                 );
+                if err.is_timeout() && is_reply(request) {
+                    return Err(BusError::Unanswered);
+                }
                 return Err(Self::miss(target.kind, target.id));
             }
         };
@@ -1569,6 +1584,46 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+    }
+
+    /// It has the frame and may have passed it on: a caller that hears "no
+    /// daemon" would send the words a second time.
+    #[tokio::test]
+    async fn a_reply_the_owner_took_without_answering_is_no_miss() {
+        let Some(pool) = presence_pool().await else { return };
+        let silent = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let transport = PeerHttpTransport::new(
+            pool,
+            crate::build_http_client(),
+            "unanswered-self".into(),
+            port,
+            "s".into(),
+        );
+        let machine = Uuid::new_v4();
+        let owner = Owner { kind: Kind::Daemon, id: machine, ip: "127.0.0.1".into() };
+        let reply = DaemonFrameDown::Command {
+            adapter_id: "claude-code".into(),
+            command: Box::new(AdapterCommand::Reply {
+                local_id: "s1".into(),
+                recover_auth: false,
+                text: "water the plants".into(),
+                ask_picks: None,
+                env: std::collections::BTreeMap::new(),
+                command_id: None,
+                turn_id: None,
+            }),
+            trace: None,
+        };
+        let soon = std::time::Duration::from_millis(300);
+        let mut got = Vec::new();
+        for frame in [reply, reconcile()] {
+            let request = RouteRequest::DaemonCommand { machine, frame };
+            let target = Target::machine(machine, None);
+            got.push(transport.post(&owner, target, &request, soon, false).await);
+        }
+        assert!(matches!(got[0], Err(BusError::Unanswered)), "{:?}", got[0]);
+        assert!(matches!(got[1], Err(BusError::NoDaemon(_))), "{:?}", got[1]);
     }
 
     /// No reconnect within the wait: the stale row is still dropped and the

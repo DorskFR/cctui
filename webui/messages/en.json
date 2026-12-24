@@ -1859,6 +1859,8 @@
 	"settings_archive_shortcut_help": "In an open conversation, ⌘ E (Mac) / Ctrl + E interrupts any running turn and archives the session.",
 	"settings_archive_shortcut_label": "Archive shortcut",
 	"settings_auto_resume_help": "When a session stops on “API Error: Connection lost mid-response”, send it a “continue” after 1, 5 and 10 minutes, then give up and notify.",
+	"settings_agents_label": "Messages and prompts of agents",
+	"settings_agents_summary": "Held for a cold session from {tokens} tokens",
 	"settings_cold_hold_label": "Hold agent messages from (tokens)",
 	"settings_cold_hold_help": "A message from another agent or an automation to a session with an expired prompt cache waits for your decision when that session's context has at least this many tokens. 0 holds them all.",
 	"settings_agent_answers_permission_label": "Agents may answer their children's tool permissions",

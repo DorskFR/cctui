@@ -128,10 +128,10 @@ pub async fn remember_profile(
     }
 }
 
-/// A fork, a follow-up and a child start under the auto mode rules of the
-/// session they come from, unless their own profile brought some: else a
-/// session could shed its rules by starting another. What a person allowed the
-/// one session stays with it.
+/// Give a fork, a follow-up or a child the auto mode rules of its source.
+///
+/// Rules of its own profile win. Without this a session could shed its rules
+/// by starting another. What a person allowed the one session stays with it.
 pub async fn inherit(pool: &PgPool, new_key: &str, source: &str) {
     let done = sqlx::query(
         "INSERT INTO session_overrides (session_key, auto_mode) \

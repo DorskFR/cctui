@@ -770,3 +770,80 @@ async fn a_presets_session_is_marked_with_its_trigger_and_can_be_filtered() {
     assert_eq!(found(&pool, &owner, &by_name, StartedBy::All).await.len(), 5);
     assert!(found(&pool, &owner, "schedule:nothing", StartedBy::All).await.is_empty());
 }
+
+#[test]
+fn the_migration_of_the_runs_blocks_sessions_only_at_its_end() {
+    let sql = include_str!("../../../../schema/0060_session_runs.sql");
+    let last_write = sql.find("INSERT INTO session_runs_backfill").unwrap();
+    for lock in ["REFERENCES sessions", "TRIGGER session_runs_inherit"] {
+        assert!(sql.find(lock).unwrap() > last_write, "{lock} blocks writes to sessions");
+    }
+    assert!(!sql.contains("stream_events"), "too large to read while a server starts");
+}
+
+#[tokio::test]
+async fn past_runs_are_found_by_their_marker_in_batches_that_go_on() {
+    let Some(pool) = pool("preset_runs_backfill").await else { return };
+    let owner = seed_owner(&pool, "preset-runs-backfill").await;
+    let ids = ["run", "child", "grandchild", "mine", "quoted"]
+        .map(|name| format!("{name}-{}", Uuid::new_v4()));
+    let prompts = [
+        "[cctui inbox: 2 events]\ngo",
+        "helper",
+        "helper",
+        "hello",
+        "why [cctui inbox: 2 events]?",
+    ];
+    for (i, (id, prompt)) in ids.iter().zip(prompts).enumerate() {
+        let parent = matches!(i, 1 | 2).then(|| ids[i - 1].clone());
+        sqlx::query(
+            "INSERT INTO sessions (id, machine_id, machine_uuid, user_id, parent_id, working_dir, \
+             status, registered_at) VALUES ($1, $2, $3, $4, $5, '/w', 'ended', \
+             timestamptz '1990-01-01' + make_interval(mins => $6))",
+        )
+        .bind(id)
+        .bind(owner.machine.to_string())
+        .bind(owner.machine)
+        .bind(owner.user)
+        .bind(parent)
+        .bind(i32::try_from(i).unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+        for text in [prompt, "[cctui inbox: 1 event]"].into_iter().take(1 + usize::from(i == 3)) {
+            sqlx::query(
+                "INSERT INTO stream_events (session_id, event_type, payload) \
+                 VALUES ($1, 'message', jsonb_build_object('role', 'user', 'text', $2::text))",
+            )
+            .bind(id)
+            .bind(text)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    }
+    sqlx::raw_sql(
+        "DELETE FROM session_runs_backfill; \
+         INSERT INTO session_runs_backfill VALUES ('1990-01-02', '')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut batches = 0;
+    while preset_runs::backfill_batch(&pool, 2).await.unwrap() {
+        batches += 1;
+    }
+    assert!(batches >= 3, "five sessions, two at a time: {batches}");
+    let mut found: Vec<String> =
+        sqlx::query_scalar("SELECT session_id FROM session_runs WHERE session_id = ANY($1)")
+            .bind(ids.to_vec())
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    found.sort();
+    let mut runs = ids[..3].to_vec();
+    runs.sort();
+    assert_eq!(found, runs, "the run, its child and the child of that");
+    assert!(!preset_runs::backfill_batch(&pool, 2).await.unwrap(), "it ended by itself");
+    sqlx::query("DELETE FROM users WHERE id = $1").bind(owner.user).execute(&pool).await.ok();
+}
