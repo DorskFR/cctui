@@ -226,6 +226,66 @@ describe('another session speaks up', () => {
 		expect(h.asked('speech_start')).toEqual([{ type: 'speech_start', to: 'h' }, { type: 'speech_start' }]);
 	});
 
+	/** What the page says once its connection is back. */
+	async function reconnected(h: Awaited<ReturnType<typeof call>>) {
+		h.sockets[0].onclose?.({ code: 1006 } as CloseEvent);
+		await h.tick(1000);
+		const [, sock] = h.sockets;
+		sock.readyState = 1;
+		sock.onopen?.(new Event('open'));
+		const before = h.sent.length;
+		sock.onmessage?.({ data: JSON.stringify({ type: 'resumed', utterances: 0, ticket: '7' }) } as MessageEvent);
+		return h.sent.slice(before);
+	}
+
+	async function homeAsked() {
+		const h = await call();
+		h.hear({ type: 'resumed', utterances: 0, ticket: '7' });
+		h.queue('h', 'May I delete them?');
+		await h.tick(QUIET_MS + 1000 + CUE_MS);
+		h.line('1-1', 'h', 0);
+		h.line('1-2', 'h', 1);
+		h.ended();
+		h.ended();
+		await h.tick(1500);
+		return h;
+	}
+
+	it('an answer said again on a new connection still goes to it', async () => {
+		const h = await homeAsked();
+		h.talk();
+		h.cb().onSpeechEnd();
+		const again = await reconnected(h);
+		expect(again[0]).toEqual({ type: 'speech_start', to: 'h' });
+		expect(again.length).toBeGreaterThan(1);
+		h.voice.stop();
+	});
+
+	it('an answer whose audio had not left yet still goes to it', async () => {
+		const h = await homeAsked();
+		h.cb().onSpeechStart();
+		expect(await reconnected(h)).toEqual([{ type: 'speech_start', to: 'h' }]);
+		h.cb().onMisfire();
+		h.voice.stop();
+	});
+
+	it('knocks once when it cannot be said aloud, and says whose words are in the conversation', async () => {
+		for (const error of [false, true]) {
+			const h = await call();
+			h.queue('h', 'Done.');
+			await h.tick(QUIET_MS + 1000 + CUE_MS);
+			expect(h.asked('speak_up')).toHaveLength(1);
+			if (error) h.hear({ type: 'error', message: 'speech service unreachable' });
+			await h.tick(5 * 60_000);
+			expect(h.asked('speak_up')).toHaveLength(1);
+			expect(h.tones.play.mock.calls.filter(([tone]) => tone === 'aside')).toHaveLength(1);
+			expect(h.unheard).toHaveBeenCalledExactlyOnceWith(['h']);
+			expect(h.queued()).toEqual([]);
+			h.voice.stop();
+			expect(h.unheard).toHaveBeenCalledOnce();
+		}
+	});
+
 	it('says at once what it has when its bubble is tapped, without the sound', async () => {
 		const h = await call();
 		h.queue('h', 'Done.');
@@ -280,6 +340,18 @@ describe('the voice goes to another device', () => {
 		await h.tick(5 * 60_000);
 		expect(h.sockets).toHaveLength(1);
 		expect(h.tones.play).not.toHaveBeenCalled();
+	});
+
+	it('tells when the call is over, not when it only reconnects', async () => {
+		const h = await call();
+		h.hear({ type: 'resumed', utterances: 0, ticket: '7' });
+		h.sockets[0].onclose?.({ code: 1006 } as CloseEvent);
+		await h.tick(1000);
+		expect(h.asked('end')).toEqual([]);
+		h.sockets[1].readyState = 1;
+		h.sockets[1].onopen?.(new Event('open'));
+		h.voice.stop();
+		expect(h.asked('end')).toHaveLength(1);
 	});
 
 	it('shows its ticket when it only reconnects', async () => {

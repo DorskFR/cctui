@@ -103,15 +103,17 @@ describe('SpeakUp', () => {
 		expect(up.answers(5001)).toBeNull();
 	});
 
-	it('gives up on a turn nothing is heard of and tries again', () => {
+	it('gives up on a turn nothing is heard of, for good', () => {
 		const up = new SpeakUp();
 		up.add(msg('home', 'Done.'), 0);
 		quiet(up, 0);
 		up.alive(5000);
 		expect(up.lost(5000 + LOST_MS - 1)).toBe(false);
 		expect(up.lost(5000 + LOST_MS)).toBe(true);
-		up.stop();
-		expect(quiet(up, 5000 + LOST_MS)?.lines).toEqual(['Done.']);
+		expect(up.giveUp()).toBe('home');
+		expect(quiet(up, 5000 + LOST_MS)).toBeNull();
+		up.add(msg('home', 'More.'), 60_000);
+		expect(quiet(up, 60_000)?.lines).toEqual(['More.']);
 	});
 
 	it('follows a session into its follow-up and lets go of one that left', () => {

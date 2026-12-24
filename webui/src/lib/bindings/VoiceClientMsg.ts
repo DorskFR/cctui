@@ -35,7 +35,7 @@ device?: string,
 /**
  * Only delivers what was said before voice ended: nothing is spoken.
  */
-silent?: boolean, } | { "type": "unheard", last: string | null, queued: Array<VoiceQueued>, } | { "type": "mode", barge_in?: boolean | null, spoken_style?: SpokenStyle | null, voice?: string | null, 
+silent?: boolean, } | { "type": "end", } | { "type": "unheard", last: string | null, queued: Array<VoiceQueued>, } | { "type": "mode", barge_in?: boolean | null, spoken_style?: SpokenStyle | null, voice?: string | null, 
 /**
  * Spoken language, e.g. `fr`; empty or `auto` for the instance default.
  */

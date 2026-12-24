@@ -149,6 +149,9 @@ pub enum VoiceClientMsg {
         #[cfg_attr(test, ts(optional, as = "Option<bool>"))]
         silent: bool,
     },
+    /// The user ended the call here. The connection may stay to deliver what
+    /// was said last.
+    End {},
     /// Answers `moved`: the last line heard to its end, and what sessions
     /// still had to say here.
     Unheard {

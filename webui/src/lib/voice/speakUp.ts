@@ -7,7 +7,7 @@ export const QUIET_MS = 3000;
 export const REPLY_MS = 6000;
 /** From the sound that announces it to its first word, at least. */
 export const CUE_MS = 600;
-/** A server that says nothing by then will not: another try later. */
+/** A server that says nothing by then will not. */
 export const LOST_MS = 15_000;
 
 export interface Queued {
@@ -88,7 +88,7 @@ export class SpeakUp {
 		if (this.turn) this.turn.since = now;
 	}
 
-	/** Nothing is heard of the one that speaks: it is to be stopped. */
+	/** Nothing is heard of the one that speaks: it is to be given up. */
 	lost(now: number): boolean {
 		return !!this.turn && now - this.turn.since >= LOST_MS;
 	}
@@ -133,6 +133,15 @@ export class SpeakUp {
 		this.turn = null;
 		this.quietSince = null;
 		if (turn && !turn.outdated) this.put({ session: turn.session, lines: turn.lines, urgent: turn.urgent, at: turn.at });
+	}
+
+	/** It cannot be said aloud: not tried again. Whose words went unheard, if
+	 *  they still count. */
+	giveUp(): string | null {
+		const { turn } = this;
+		this.turn = null;
+		this.quietSince = null;
+		return turn && !turn.outdated ? turn.session : null;
 	}
 
 	/** Whom words that begin now answer, if not the one the talk is with. */

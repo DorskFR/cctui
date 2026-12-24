@@ -64,8 +64,17 @@
 		}
 	}
 
+	/** A call may learn a moment after the page that it is to say this note. */
+	const CALL_MS = 1000;
+
 	onMount(() => {
-		if (!claimAnnounce(noteId, ts) || liveSession.voice.saysNote(noteId)) return;
+		if (!claimAnnounce(noteId, ts)) return;
+		if (liveSession.active) setTimeout(tell, CALL_MS);
+		else tell();
+	});
+
+	function tell() {
+		if (liveSession.voice.saysNote(noteId)) return;
 		if (settings.voice.autoPlayVoiceNotes && !liveSession.away && audio && !document.hidden) {
 			routeToSpeaker(audio, settings.voice.speakerId);
 			audio.playbackRate = sessionVoices.speed(sessionId);
@@ -73,7 +82,7 @@
 		} else {
 			announce();
 		}
-	});
+	}
 </script>
 
 <div class="voice-note" data-testid="voice-note">

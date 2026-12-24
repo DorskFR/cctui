@@ -92,6 +92,8 @@ pub trait VoiceBackend: Send + Sync + 'static {
     ) -> Option<Floor> {
         None
     }
+    /// The user ended the call that spoke.
+    fn ends(&self, _floor: Floor) {}
     /// Tells the user's conversations on every pod.
     fn publish(&self, _event: Parting) {}
     /// Takes `conversation` over from its previous connection, wherever that is.
@@ -619,7 +621,7 @@ fn spawn_listener<B: VoiceBackend>(
                 Job::Hear { audio, last } => ear.hear(audio, last).await,
                 Job::End => ear.end().await,
                 Job::Flush => ear.flush().await,
-                Job::Resumed(talking, to) => ear.resume(talking, to),
+                Job::Resumed(talking, to) => ear.resume(talking, to).await,
                 Job::Pick(session) => ear.pick(&session).await,
                 Job::Cancel => ear.cancel().await,
                 Job::Unpark => ear.unpark().await,
@@ -880,22 +882,41 @@ impl<B: VoiceBackend> Ear<B> {
     }
 
     /// Speech started: the held utterances wait for it. If it turns out not to
-    /// be speech, their grace starts over.
-    fn resume(&mut self, talking: bool, to: Option<String>) -> Heard {
-        self.resumed = talking;
+    /// be speech, their grace starts over. Speech that answers another session
+    /// than they do does not join them.
+    async fn resume(&mut self, talking: bool, to: Option<String>) -> Heard {
         if let Some(desk) = self.backend.desk() {
-            if to.is_some() {
+            let to = match to {
+                Some(id) => Some(self.present(&desk, id).await),
+                None => None,
+            };
+            if let Some(to) = &to
+                && self.hold_until.is_some()
+                && at_desk(&desk, |d| !d.answers(to))
+            {
+                let before = self.finish().await;
+                let _ = self.heard.send(before).await;
+            }
+            // Without a session named, speech that goes on keeps the one it has.
+            if to.is_some() || (self.held.is_empty() && !self.open) {
                 at_desk(&desk, |d| d.answering(to));
-            } else if !talking && self.held.is_empty() && !self.open {
-                at_desk(&desk, |d| d.answering(None));
             }
         }
+        self.resumed = talking;
         if !talking && self.hold_until.is_some() {
             let grace =
                 self.prefs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).merge_grace;
             self.hold_until = Some(Instant::now() + self.hold(grace));
         }
         Heard::Partial
+    }
+
+    /// Who goes on for `session`, should it have been followed up meanwhile.
+    async fn present(&self, desk: &SharedDesk, session: String) -> String {
+        if at_desk(desk, |d| d.called(&session).is_some()) {
+            return session;
+        }
+        self.backend.heir(&session).await.map_or(session, |heir| heir.to.id)
     }
 
     /// Sends the held utterances, if any are waiting.
@@ -952,6 +973,7 @@ impl<B: VoiceBackend> Ear<B> {
         let text = std::mem::take(&mut self.held);
         let claim = claim_of(&self.claim);
         if text.is_empty() {
+            self.answers_nobody();
             return self.settled(claim, false).await;
         }
         if let Some(Parked { message, .. }) = self.parked.take() {
@@ -959,6 +981,7 @@ impl<B: VoiceBackend> Ear<B> {
             let said = said.trim_matches(|c: char| !c.is_alphanumeric());
             if TAKE_BACK_WORDS.contains(&said) {
                 tracing::debug!(target: ROUTE_LOG, heard = %said, "taken back in time");
+                self.answers_nobody();
                 return self.settled(claim, true).await;
             }
             let first = self.deliver(message).await;
@@ -970,6 +993,13 @@ impl<B: VoiceBackend> Ear<B> {
                 if moved { self.park(message).await } else { self.deliver(message).await }
             }
             Err(understood) => self.settled(claim, understood).await,
+        }
+    }
+
+    /// What was to answer a session came to nothing: the next message does not.
+    fn answers_nobody(&self) {
+        if let Some(desk) = self.backend.desk() {
+            at_desk(&desk, |d| d.answering(None));
         }
     }
 
@@ -1045,6 +1075,10 @@ impl<B: VoiceBackend> Ear<B> {
     async fn direct(&self, text: String) -> Result<(Option<String>, String, bool), bool> {
         let Some(desk) = self.backend.desk() else { return Ok((None, text, false)) };
         if !at_desk(&desk, |d| d.several()) {
+            if let Some(line) = at_desk(&desk, Desk::astray) {
+                let _ = self.heard.send(Heard::Say(line)).await;
+                return Err(false);
+            }
             return Ok((Some(at_desk(&desk, |d| d.focus().id.clone())), text, false));
         }
         let roster = self.named(&desk).await;
@@ -1581,8 +1615,7 @@ impl<B: VoiceBackend> Engine<B> {
         self.heard = heard;
         self.mute = silent;
         if !silent {
-            // One that does not know its ticket is older than any.
-            let ticket = ticket.map_or_else(|| again.then_some(0), |t| t.parse().ok());
+            let ticket = ticket.and_then(|t| t.parse().ok());
             self.floor = self.backend.speaks(conversation, ticket, device);
             let replaces = self.floor.as_ref().is_some_and(|floor| floor.replaces);
             self.behind_until = replaces.then(|| Instant::now() + HAND_OFF);
@@ -1592,6 +1625,15 @@ impl<B: VoiceBackend> Engine<B> {
         *self.claim.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(claim);
         let ticket = self.floor.as_ref().map(|floor| floor.ticket.to_string());
         self.send(VoiceServerMsg::Resumed { utterances, ticket }).await;
+    }
+
+    /// The user ended the call: only what they said last is still delivered.
+    fn end(&mut self) {
+        self.mute = true;
+        self.silence();
+        if let Some(floor) = self.floor.take() {
+            self.backend.ends(floor);
+        }
     }
 
     const fn caught_up(&mut self) {
@@ -1676,6 +1718,7 @@ impl<B: VoiceBackend> Engine<B> {
                     Resume { conversation, utterances, again, heard, ticket, device, silent };
                 self.resume(from).await;
             }
+            VoiceClientMsg::End {} => self.end(),
             VoiceClientMsg::Unheard { last, queued } => self.unheard(last, queued).await,
             VoiceClientMsg::Interrupt {} => self.barge_in().await,
             VoiceClientMsg::SendNow {} => {
@@ -2539,6 +2582,9 @@ mod tests {
             device: Option<String>,
         ) -> Option<Floor> {
             Some(self.conversations.speak("me", conversation, ticket, device))
+        }
+        fn ends(&self, floor: Floor) {
+            self.conversations.end("me", floor.conversation);
         }
         fn publish(&self, event: Parting) {
             self.parted.lock().unwrap().push(event);
@@ -4659,6 +4705,68 @@ mod tests {
         assert_eq!(ids(&h), ["w", "h"], "a cough is no answer");
     }
 
+    fn starts(to: Option<&str>) -> Inbound {
+        Inbound::Control(VoiceClientMsg::SpeechStart { to: to.map(str::to_owned) })
+    }
+
+    fn is_delivered(f: &Outbound) -> bool {
+        matches!(f, Outbound::Control(VoiceServerMsg::Delivered { .. }))
+    }
+
+    /// A door was taken for speech that answers Home, and nothing was heard in
+    /// it: minutes later the user speaks with Work.
+    #[tokio::test]
+    async fn an_answer_that_came_to_nothing_does_not_send_the_next_message_there() {
+        for announced in [false, true] {
+            let mut h = bubbles().await;
+            h.inbound.send(starts(Some("h"))).await.unwrap();
+            if announced {
+                h.inbound.send(starts(None)).await.unwrap();
+            } else {
+                say_to(&h, " ").await;
+                h.collect_until(is_delivered).await;
+            }
+            say_to(&h, "Deploy it.").await;
+            h.collect_until(is_delivered).await;
+            assert_eq!(ids(&h), ["w"], "announced: {announced}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_does_not_join_what_was_said_to_another() {
+        let named =
+            |id: &str, name: &str| Named { id: id.into(), name: name.into(), helper: false };
+        let mut desk = Desk::new(named("w", "Work"), Vec::new());
+        desk.fix(vec![(named("w", "Work"), None), (named("h", "Home"), None)]);
+        let desk = Some(Arc::new(Mutex::new(desk)));
+        let mut h = start(Mock { echo: true, desk, ..Mock::default() }, merging()).await;
+        say_to(&h, "Deploy it.").await;
+        h.inbound.send(starts(Some("h"))).await.unwrap();
+        say_to(&h, "Yes, delete them.").await;
+        h.collect_until(is_hold).await;
+        tokio::time::sleep(TAKE_BACK + Duration::from_millis(300)).await;
+        assert_eq!(ids(&h), ["w", "h"]);
+    }
+
+    #[tokio::test]
+    async fn an_answer_to_a_session_that_is_gone_is_asked_about() {
+        let mut h = bubbles().await;
+        h.inbound.send(starts(Some("gone"))).await.unwrap();
+        say_to(&h, "Yes, delete them.").await;
+        h.collect_until(is_delivered).await;
+        assert!(ids(&h).is_empty(), "several sessions: whose is it?");
+        let mut h = alone().await;
+        h.inbound.send(starts(Some("gone"))).await.unwrap();
+        say_to(&h, "Yes, delete them.").await;
+        h.collect_until(is_delivered).await;
+        assert!(ids(&h).is_empty(), "one session: it was not for this one");
+        let mut h = bubbles().await;
+        h.mock.heirs.lock().unwrap().push(("old".into(), heir("h", true)));
+        h.inbound.send(starts(Some("old"))).await.unwrap();
+        say_to(&h, "Yes, delete them.").await;
+        h.collect_until(is_hold).await;
+    }
+
     #[tokio::test]
     async fn a_hushed_session_says_nothing_more_and_the_reply_after_it_is_heard() {
         let named = Named { id: "w".into(), name: "Work".into(), helper: false };
@@ -4826,5 +4934,108 @@ mod tests {
         late.inbound.send(join("late", None, true)).await.unwrap();
         late.quiet().await;
         assert!(!phone.quiet().await.iter().any(is_moved), "last words take no voice");
+    }
+
+    fn at_work(conversations: &Arc<Conversations>) -> Mock {
+        let named = Named { id: "w".into(), name: "Work".into(), helper: false };
+        Mock {
+            echo: true,
+            desk: Some(Arc::new(Mutex::new(Desk::new(named, Vec::new())))),
+            conversations: conversations.clone(),
+            ..Mock::default()
+        }
+    }
+
+    /// The one before has begun to read a reply that is still being written.
+    #[tokio::test]
+    async fn a_reply_handed_over_while_it_streams_is_not_said_twice() {
+        let conversations = Arc::new(Conversations::default());
+        let mut computer = start(at_work(&conversations), Prefs::default()).await;
+        computer.inbound.send(join("computer", None, false)).await.unwrap();
+        computer.quiet().await;
+        let mut phone = start(at_work(&conversations), Prefs::default()).await;
+        phone.inbound.send(join("phone", None, false)).await.unwrap();
+        phone.quiet().await;
+        phone.signals.send(of("w", delta("i", "Two is done. Three "))).await.unwrap();
+        let (session, heard) = ("w".to_owned(), "One is done.".to_owned());
+        let lines = vec!["Two is done.".to_owned()];
+        phone.signals.send(Signal::HandedOff { session, heard, lines }).await.unwrap();
+        phone.signals.send(of("w", delta("i", "is done. "))).await.unwrap();
+        phone.quiet().await;
+        let whole = "One is done. Two is done. Three is done.";
+        phone.signals.send(of("w", Signal::Text(whole.into()))).await.unwrap();
+        phone.quiet().await;
+        assert_eq!(Mock::log(&phone.mock.synthesized), ["Two is done.", "Three is done."]);
+    }
+
+    #[tokio::test]
+    async fn a_start_that_lost_its_connection_is_not_silenced_by_the_call_before() {
+        for ended in [false, true] {
+            let conversations = Arc::new(Conversations::default());
+            let mut before = start(at_work(&conversations), Prefs::default()).await;
+            before.inbound.send(join("before", None, false)).await.unwrap();
+            let ticket = resumed(&before.quiet().await);
+            if ended {
+                before.inbound.send(Inbound::Control(VoiceClientMsg::End {})).await.unwrap();
+                before.quiet().await;
+            }
+            drop(before);
+            let mut now = start(at_work(&conversations), Prefs::default()).await;
+            let again = VoiceClientMsg::Resume {
+                conversation: "now".into(),
+                utterances: 0,
+                again: true,
+                heard: String::new(),
+                ticket: None,
+                device: None,
+                silent: false,
+            };
+            now.inbound.send(Inbound::Control(again)).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert!(!now.quiet().await.iter().any(is_moved), "ended: {ended}");
+            now.signals.send(of("w", Signal::Text("Done.".into()))).await.unwrap();
+            now.quiet().await;
+            assert_eq!(Mock::log(&now.mock.synthesized), ["Done."]);
+            now.inbound.send(Inbound::Control(VoiceClientMsg::End {})).await.unwrap();
+            now.quiet().await;
+            let mut back = start(at_work(&conversations), Prefs::default()).await;
+            back.inbound.send(join("before", Some(ticket), false)).await.unwrap();
+            assert!(!back.quiet().await.iter().any(is_moved), "nobody else has the voice");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ended_call_says_nothing_more_and_still_delivers() {
+        let mut h = start(at_work(&Arc::default()), Prefs::default()).await;
+        h.inbound.send(join("c", None, false)).await.unwrap();
+        say_to(&h, "Deploy it.").await;
+        h.inbound.send(Inbound::Control(VoiceClientMsg::End {})).await.unwrap();
+        h.collect_until(is_delivered).await;
+        assert_eq!(ids(&h), ["w"]);
+        h.signals.send(of("w", Signal::Text("Done.".into()))).await.unwrap();
+        h.quiet().await;
+        assert!(Mock::log(&h.mock.synthesized).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_device_hands_over_only_what_its_user_may_use() {
+        let conversations = Arc::new(Conversations::default());
+        let mock = Mock { barred: vec!["x".into()], ..at_work(&conversations) };
+        let mut computer = start(mock, Prefs::default()).await;
+        computer.inbound.send(join("computer", None, false)).await.unwrap();
+        computer.quiet().await;
+        conversations.speak("me", "phone", None, None);
+        computer.quiet().await;
+        let queued = ["x", "w"].map(|id| VoiceQueued {
+            id: id.into(),
+            session_id: id.into(),
+            text: "Later.".into(),
+            urgent: false,
+        });
+        let unheard = VoiceClientMsg::Unheard { last: None, queued: queued.to_vec() };
+        computer.inbound.send(Inbound::Control(unheard)).await.unwrap();
+        computer.quiet().await;
+        let parted = Mock::log(&computer.mock.parted);
+        assert!(matches!(&parted[..], [Parting::Queued(q)] if q.session_id == "w"), "{parted:?}");
     }
 }

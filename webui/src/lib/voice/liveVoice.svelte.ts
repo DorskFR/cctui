@@ -257,6 +257,9 @@ export class LiveVoice {
 	private attemptAt = 0;
 	/** What was said, an utterance each, until the server says it is delivered. */
 	private undelivered: Utterance[] = [];
+	/** The start of speech that answers another session, until audio of it is
+	 *  kept: without it the server would take it for the one the talk is with. */
+	private opening: string | null = null;
 	/** Utterances this connection has already delivered. */
 	private delivered = 0;
 	/** Names this conversation to the server across its connections. */
@@ -550,6 +553,7 @@ export class LiveVoice {
 		this.lineGen = 0;
 		this.delivered = 0;
 		for (const u of this.undelivered) for (const data of u.messages) this.push(sock, data);
+		if (this.opening) this.push(sock, this.opening);
 		if (this.undelivered.length) this.lastSentAt = Date.now();
 		this.setServer('listening');
 	}
@@ -574,6 +578,7 @@ export class LiveVoice {
 		const open = sock?.readyState === 1;
 		const inFlight = Date.now() - this.lastSentAt < TRANSCRIPT_WAIT_MS;
 		if (this.undelivered.length || (open && inFlight)) {
+			this.send({ type: 'end' });
 			this.handOver(open ? sock : null);
 			// The hand-over keeps an open one, and closes it.
 			if (open) this.socket = null;
@@ -652,8 +657,10 @@ export class LiveVoice {
 						if (!resuming) break;
 						resuming = false;
 						deal(msg.utterances - dealt);
-						if (left.length) say(s);
-						else {
+						if (left.length) {
+							say(s);
+							wait(TRANSCRIPT_WAIT_MS + left.reduce((n, u) => n + u.bytes, 0) / UPLOAD_BYTES_PER_MS);
+						} else {
 							this.dealtWith(true);
 							end();
 						}
@@ -924,7 +931,7 @@ export class LiveVoice {
 		if (!this.up.sessions.length && !this.up.speaking) return;
 		const now = Date.now();
 		if (this.deps.player.playing) this.up.alive(now);
-		if (this.up.lost(now)) this.hushUp();
+		if (this.up.lost(now)) this.giveUp();
 		const turn = this.up.due(this.free, now);
 		if (turn) this.giveWord(turn);
 	}
@@ -954,6 +961,18 @@ export class LiveVoice {
 	private hushUp() {
 		if (!this.up.speaking) return;
 		this.up.stop();
+		this.silenceUp();
+	}
+
+	/** It cannot be said aloud. It is in its conversation, as any message, and
+	 *  trying again would only knock again. */
+	private giveUp() {
+		const session = this.up.giveUp();
+		this.silenceUp();
+		if (session) this.deps.unheard?.([session]);
+	}
+
+	private silenceUp() {
 		this.upSaid = null;
 		if (this.cue) clearTimeout(this.cue);
 		else this.send({ type: 'hush' });
@@ -1369,6 +1388,7 @@ export class LiveVoice {
 			case 'error':
 				this.error = msg.message;
 				if (this.undelivered.some((u) => u.over)) this.unsent();
+				if (this.up.speaking && !this.cue && !this.deps.player.playing) this.giveUp();
 				this.endAwait();
 				this.show();
 				break;
@@ -1482,9 +1502,14 @@ export class LiveVoice {
 	private remember(data: string | ArrayBuffer, last: boolean) {
 		let u = this.undelivered.at(-1);
 		if (!u || u.over) {
-			// Alone, these say nothing worth repeating.
-			if (typeof data === 'string' && !last && !data.includes('"part"')) return;
-			u = { messages: [], bytes: 0, over: false };
+			// Alone, these say nothing worth repeating, but for whom an answer is.
+			if (typeof data === 'string' && !last && !data.includes('"part"')) {
+				if (data.includes('"speech_start"')) this.opening = data.includes('"to"') ? data : null;
+				else if (data.includes('"speech_drop"')) this.opening = null;
+				return;
+			}
+			u = { messages: this.opening ? [this.opening] : [], bytes: 0, over: false };
+			this.opening = null;
 			this.undelivered.push(u);
 		}
 		u.messages.push(data);
@@ -1512,6 +1537,7 @@ export class LiveVoice {
 		this.upLines.clear();
 		this.picked = null;
 		this.asking = false;
+		this.send({ type: 'end' });
 		const sock = this.socket;
 		this.socket = null;
 		if (sock) this.drop(sock);
@@ -1536,6 +1562,7 @@ export class LiveVoice {
 		this.chunker.setLivePartMs(null);
 		this.chunker.setMinPartMs(null);
 		this.undelivered = [];
+		this.opening = null;
 		this.delivered = 0;
 		this.paused = false;
 		this.endAwait();

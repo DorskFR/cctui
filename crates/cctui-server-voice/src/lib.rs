@@ -218,6 +218,11 @@ impl<S: VoiceContext> VoiceBackend for ServerBackend<S> {
         Some(Conversations::shared(self.state.bus()).speak(&scope, conversation, ticket, device))
     }
 
+    fn ends(&self, floor: Floor) {
+        let scope = self.ctx.user_id.to_string();
+        Conversations::shared(self.state.bus()).end(&scope, floor.conversation);
+    }
+
     fn publish(&self, event: Parting) {
         let scope = self.ctx.user_id.to_string();
         self.state.bus().publish_voice(match event {
@@ -399,6 +404,22 @@ fn voice_signal(event: VoiceEvent, session_id: &str) -> Option<Signal> {
     }
 }
 
+/// What the user's call is told whatever session it is with; any other event
+/// comes back.
+fn call_signal(event: VoiceEvent, user: &str, course: &Following) -> Result<Signal, VoiceEvent> {
+    match event {
+        VoiceEvent::Queued { session_id, note_id: id, text, urgent, replaces }
+            if course.concerns(&session_id) =>
+        {
+            Ok(Signal::Queued(Queued { id, session_id, text, urgent, replaces }))
+        }
+        VoiceEvent::HandOff { scope, session_id: session, heard, lines } if scope == user => {
+            Ok(Signal::HandedOff { session, heard, lines })
+        }
+        event => Err(event),
+    }
+}
+
 /// The relay's side of [`Course`].
 pub struct Following {
     desk: SharedDesk,
@@ -499,24 +520,15 @@ async fn relay_signals<S: VoiceContext>(
                 continue;
             }
             frame = voice_rx.recv() => match frame {
-                Ok(VoiceEvent::Queued { session_id, note_id, text, urgent, replaces }) => {
-                    let queued = Queued { id: note_id, session_id, text, urgent, replaces };
-                    if course.concerns(&queued.session_id)
-                        && signals.send(Signal::Queued(queued)).await.is_err()
-                    {
-                        break;
+                Ok(event) => match call_signal(event, &user, &course) {
+                    Ok(signal) => {
+                        if signals.send(signal).await.is_err() {
+                            break;
+                        }
+                        None
                     }
-                    None
-                }
-                Ok(VoiceEvent::HandOff { scope, session_id: session, heard, lines }) => {
-                    if scope == user
-                        && signals.send(Signal::HandedOff { session, heard, lines }).await.is_err()
-                    {
-                        break;
-                    }
-                    None
-                }
-                Ok(event) => voice_signal(event, from).map(|s| (from.to_owned(), s)),
+                    Err(event) => voice_signal(event, from).map(|s| (from.to_owned(), s)),
+                },
                 Err(RecvError::Lagged(_)) => None,
                 Err(RecvError::Closed) => break,
             },
@@ -751,6 +763,32 @@ mod tests {
         let harness = event("▷ User: <task-notification>", true, None);
         assert_eq!(signal_of(&harness), Some(Signal::TurnStart("<task-notification>".into())));
         assert_eq!(signal_of(&event("▷ User: queued", true, Some("queue_op"))), None);
+    }
+
+    #[test]
+    fn a_call_hears_only_its_own_sessions_and_its_own_user() {
+        let named = |id: &str| Named { id: id.into(), name: id.into(), helper: false };
+        let mut desk = Desk::new(named("w"), Vec::new());
+        desk.fix(vec![(named("w"), None), (named("h"), None)]);
+        let (_, following) = course(desk);
+        let told = |event: VoiceEvent| call_signal(event, "me", &following).ok();
+        let queued = |session: &str| VoiceEvent::Queued {
+            session_id: session.into(),
+            note_id: "n".into(),
+            text: "Done.".into(),
+            urgent: false,
+            replaces: false,
+        };
+        assert!(matches!(told(queued("h")), Some(Signal::Queued(q)) if q.session_id == "h"));
+        assert_eq!(told(queued("elsewhere")), None);
+        let left = |scope: &str| VoiceEvent::HandOff {
+            scope: scope.into(),
+            session_id: "w".into(),
+            heard: "One.".into(),
+            lines: vec!["Two.".into()],
+        };
+        assert!(matches!(told(left("me")), Some(Signal::HandedOff { .. })));
+        assert_eq!(told(left("somebody else")), None);
     }
 
     #[test]

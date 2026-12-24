@@ -319,6 +319,15 @@ pub enum WireBusEvent {
     Voice { event: VoiceEvent },
 }
 
+/// An event as a peer receives it: a newer pod may send a kind this one has
+/// never heard of, which must not cost the rest of its batch.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum RelayedEvent {
+    Known(Box<WireBusEvent>),
+    Unknown(serde::de::IgnoredAny),
+}
+
 impl From<&BusEvent> for WireBusEvent {
     fn from(ev: &BusEvent) -> Self {
         match ev {
@@ -847,7 +856,18 @@ fn spawn_peer_relay(
     tx
 }
 
+/// The body of one publish: a JSON array of events that are JSON already.
+fn batch_body(events: &[Arc<str>]) -> String {
+    format!("[{}]", events.join(","))
+}
+
 /// Drain one peer's queue in batches, `POSTing` each as a JSON array.
+///
+/// While old and new pods run side by side, an old one cannot read a kind of
+/// event added since, and a release up to 0.36.0-beta.46 then refuses the whole
+/// batch without taking anything of it. So a refused batch goes again with each
+/// event in a batch of its own: only what the old pod does not know is lost. A
+/// new kind of event needs nothing more, as long as old pods can do without it.
 async fn peer_relay(
     client: reqwest::Client,
     base: String,
@@ -856,31 +876,38 @@ async fn peer_relay(
 ) {
     let url = format!("{base}/internal/bus/publish");
     let mut batch = Vec::with_capacity(RELAY_BATCH);
-    while rx.recv_many(&mut batch, RELAY_BATCH).await > 0 {
-        let mut body = String::from("[");
-        for (i, event) in batch.iter().enumerate() {
-            if i > 0 {
-                body.push(',');
-            }
-            body.push_str(event);
-        }
-        body.push(']');
-        batch.clear();
-        let sent = client
+    let post = |events: &[Arc<str>]| {
+        client
             .post(&url)
             .bearer_auth(&secret)
             .timeout(RELAY_TIMEOUT)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(body)
+            .body(batch_body(events))
             .send()
-            .await;
-        match sent {
+    };
+    while rx.recv_many(&mut batch, RELAY_BATCH).await > 0 {
+        match post(&batch).await {
             Ok(r) if r.status().is_success() => {}
+            Ok(r) if r.status() == reqwest::StatusCode::UNPROCESSABLE_ENTITY => {
+                let mut unread = 0;
+                for event in batch.chunks(1) {
+                    match post(event).await {
+                        Ok(r) if r.status().is_success() => {}
+                        Ok(_) => unread += 1,
+                        Err(err) => {
+                            tracing::warn!(peer = %base, %err, "peer bus publish failed");
+                            break;
+                        }
+                    }
+                }
+                tracing::info!(peer = %base, unread, "peer pod does not know some events");
+            }
             Ok(r) => {
                 tracing::warn!(peer = %base, status = %r.status(), "peer bus publish rejected");
             }
             Err(err) => tracing::warn!(peer = %base, %err, "peer bus publish failed"),
         }
+        batch.clear();
     }
 }
 
@@ -1166,6 +1193,71 @@ mod tests {
 
         fanout.sync_peers(std::slice::from_ref(&fast), |_| unreachable!());
         assert!(!fanout.peers.contains_key(&slow));
+    }
+
+    /// A pod of an older version refuses a batch with a kind of event it does not
+    /// know, and still gets all the others.
+    #[tokio::test]
+    async fn an_event_an_old_pod_does_not_know_costs_it_no_other() {
+        #[derive(Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum Old {
+            Server { event: ServerEvent },
+        }
+        let (tx, mut got) = mpsc::unbounded_channel();
+        let app = axum::Router::new().route(
+            "/internal/bus/publish",
+            axum::routing::post(move |axum::Json(batch): axum::Json<Vec<Old>>| {
+                for Old::Server { event } in batch {
+                    let ServerEvent::AskResolved { session_id } = event else { continue };
+                    tx.send(session_id).unwrap();
+                }
+                std::future::ready(())
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let resolved =
+            |id: &str| BusEvent::Server(ServerEvent::AskResolved { session_id: id.into() });
+        let speaks = BusEvent::Voice(VoiceEvent::Speaks {
+            from: Uuid::nil(),
+            scope: "me".into(),
+            conversation: "c".into(),
+            ticket: 1,
+            device: None,
+        });
+        let (queue, rx) = mpsc::channel(8);
+        for event in [resolved("a"), speaks, resolved("b"), resolved("c")] {
+            let json = serde_json::to_string(&WireBusEvent::from(&event)).unwrap();
+            queue.try_send(Arc::from(json)).unwrap();
+        }
+        drop(queue);
+        peer_relay(crate::build_http_client(), format!("http://{addr}"), "s".into(), rx).await;
+        let mut ids = Vec::new();
+        while let Ok(id) = got.try_recv() {
+            ids.push(id);
+        }
+        assert_eq!(ids, ["a", "b", "c"], "each once and in order");
+    }
+
+    #[test]
+    fn a_batch_with_an_unknown_event_is_read_but_for_that_one() {
+        let known = WireBusEvent::from(&BusEvent::Server(ServerEvent::AskResolved {
+            session_id: "a".into(),
+        }));
+        let known = serde_json::to_string(&known).unwrap();
+        let body = batch_body(&[
+            r#"{"kind":"voice","event":{"type":"of_next_year","x":[1]}}"#.into(),
+            known.into(),
+            r#"{"kind":"weather"}"#.into(),
+        ]);
+        let events: Vec<RelayedEvent> = serde_json::from_str(&body).unwrap();
+        assert!(matches!(
+            events[..],
+            [RelayedEvent::Unknown(_), RelayedEvent::Known(_), RelayedEvent::Unknown(_)]
+        ));
     }
 
     /// Cross-replica forwarding keys on the session, so a machine-scoped

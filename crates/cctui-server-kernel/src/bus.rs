@@ -246,6 +246,12 @@ pub enum VoiceEvent {
         ticket: i64,
         device: Option<String>,
     },
+    /// The user ended this call, on the device that spoke.
+    Ended {
+        from: Uuid,
+        scope: String,
+        conversation: String,
+    },
     /// What the device before had not said yet, for the one of `scope` that
     /// speaks now.
     HandOff {

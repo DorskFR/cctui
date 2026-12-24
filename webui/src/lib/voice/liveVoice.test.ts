@@ -1357,7 +1357,7 @@ describe('LiveVoice finish', () => {
 		h.voice.finish();
 		expect(h.voice.status).toBe('off');
 		expect(h.vad.destroy).toHaveBeenCalled();
-		expect(kinds(sock.sent).slice(-2)).toEqual([50, 'send_now']);
+		expect(kinds(sock.sent).slice(-3)).toEqual([50, 'send_now', 'end']);
 		vi.advanceTimersByTime(TRANSCRIPT_WAIT_MS - 1000);
 		expect(sock.closed).toBe(false);
 		sock.frame({ type: 'transcript', text: 'last words' });
