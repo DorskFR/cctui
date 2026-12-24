@@ -44,7 +44,7 @@ function boot() {
 		if (new URL(url).pathname === '/') return new Response(`page with start-${version}.js`);
 		if (url.includes('/missing')) return new Response('', { status: 404 });
 		if (url.includes('/unreachable')) throw new TypeError('Failed to fetch');
-		if (url.includes('/gateway-503')) return new Response('', { status: 503 });
+		if (url.includes('/gateway-503')) return new Response('no available server', { status: 503 });
 		return new Response(`body of ${url}`);
 	});
 	const self = {
@@ -155,6 +155,12 @@ describe('service worker app-shell cache', () => {
 		const res = await sw.open('/unreachable');
 		expect(res?.status).toBe(503);
 		expect(await res?.text()).toContain('Try again');
+	});
+
+	it('shows that page instead of the words of a gateway, too', async () => {
+		const sw = boot();
+		sw.stall('/_app/version.json');
+		expect(await (await sw.open('/gateway-503'))?.text()).toContain('Try again');
 	});
 
 	it('never answers API calls, unhashed files, other origins, writes or pages that are not its own', async () => {

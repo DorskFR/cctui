@@ -375,7 +375,9 @@ async fn pass_on_what_is_to_come(
     .await?;
     // One being delivered is settled by its claim, whatever lane it is on.
     sqlx::query(
-        "UPDATE inbox_events e SET lane_id = new.id \
+        "UPDATE inbox_events e SET lane_id = new.id, \
+                parent_session_id = CASE WHEN e.parent_session_id = $3 THEN $4 \
+                                         ELSE e.parent_session_id END \
            FROM inbox_lanes old JOIN inbox_lanes new ON new.user_id = old.user_id AND new.key = $2 \
           WHERE old.key = $1 AND e.lane_id = old.id AND e.status IN ('pending', 'claimed') \
             AND NOT EXISTS (SELECT 1 FROM inbox_events had WHERE had.lane_id = new.id \
@@ -383,6 +385,8 @@ async fn pass_on_what_is_to_come(
     )
     .bind(&old_lane)
     .bind(&new_lane)
+    .bind(from)
+    .bind(to)
     .execute(&mut *tx)
     .await?;
     sqlx::query(

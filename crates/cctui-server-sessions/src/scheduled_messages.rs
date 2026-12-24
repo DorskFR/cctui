@@ -129,7 +129,8 @@ const CLAIM_ONE_SQL: &str = "\
             next_attempt_at = now() + $3::bigint * interval '1 second' \
         FROM inbox_lanes l \
         WHERE l.id = e.lane_id AND e.id = $1 AND l.key = 'session:' || $2::text \
-          AND e.status = 'pending' AND e.payload->>'kind' = 'scheduled_message' \
+          AND e.status IN ('pending', 'dead') \
+          AND e.payload->>'kind' = 'scheduled_message' \
         RETURNING e.id, l.session_id AS lane_session, e.body, e.sealed_body, e.payload, \
                   e.attempts, e.batch_id, e.user_id, e.not_before, e.claim_token) \
     SELECT c.id, $2::text AS session_id, c.body, c.sealed_body, \
@@ -147,6 +148,7 @@ pub async fn claimed(
     sqlx::query_as(CLAIMED_SQL).bind(event.batch_id).fetch_optional(pool).await
 }
 
+/// The user sends it now: also one that was given up on.
 pub async fn claim_one(
     pool: &sqlx::PgPool,
     session_id: &str,
@@ -265,24 +267,50 @@ async fn follow_up<S: SessionsContext>(
     crate::auto_followup::route(state, None, &row.session_id, followup, text, Some(key)).await
 }
 
-/// A follow-up that never came up took its scheduled message with it: the
-/// message waits again, under its old turn id, and is then sent into the
-/// session it was meant for.
-pub async fn give_back(pool: &sqlx::PgPool) -> sqlx::Result<u64> {
-    sqlx::query(
-        "UPDATE inbox_events e \
-            SET status = 'pending', attempts = e.attempts + 1, last_error = o.error, \
-                next_attempt_at = now(), claim_token = NULL, delivered_at = NULL, \
-                delivered_session_id = NULL, delivered_as = NULL \
-           FROM session_followup_ops o \
-          WHERE o.state = 'failed' AND o.settled_at > now() - interval '1 hour' \
-            AND o.idempotency_key = 'auto:' || e.batch_id::text \
-            AND e.status = 'delivered' AND e.delivered_as = 'followup' \
-            AND e.payload->>'kind' = 'scheduled_message'",
-    )
-    .execute(pool)
-    .await
-    .map(|done| done.rows_affected())
+/// The suffix of a reason nobody can be sure about.
+const MAY_START: &str = " (it may still start)";
+
+/// What becomes of a scheduled message whose follow-up failed.
+///
+/// Cancelled with it, it is never sent. Refused by the daemon, it waits again
+/// under its old turn id and goes into the session it was meant for. Anything
+/// else leaves it to the user: a launch nobody heard of may still come up, and
+/// two sessions would then do the same work.
+const SETTLE_LOST_SQL: &str = "\
+    UPDATE inbox_events e \
+       SET status = CASE WHEN o.error = $1 THEN 'cancelled' \
+                         WHEN ml.command_id IS NOT NULL THEN 'pending' ELSE 'dead' END, \
+           last_error = CASE WHEN ml.command_id IS NULL AND o.spawn_key IS NOT NULL \
+                             THEN o.error || $2 ELSE o.error END, \
+           attempts = e.attempts + 1, next_attempt_at = now(), claim_token = NULL, \
+           delivered_at = NULL, delivered_session_id = NULL, delivered_as = NULL \
+      FROM session_followup_ops o \
+      LEFT JOIN machine_launches ml ON ml.command_id = o.command_id AND ml.state = 'refused' \
+     WHERE o.state = 'failed' AND o.settled_at > now() - interval '1 hour' \
+       AND o.idempotency_key = 'auto:' || e.batch_id::text \
+       AND e.status = 'delivered' AND e.delivered_as = 'followup' \
+       AND e.payload->>'kind' = 'scheduled_message' \
+    RETURNING e.lane_id, e.status, e.last_error";
+
+pub async fn settle_lost<S: SessionsContext>(state: &S) -> sqlx::Result<()> {
+    let settled: Vec<(uuid::Uuid, String, Option<String>)> = sqlx::query_as(SETTLE_LOST_SQL)
+        .bind(crate::followup_op::CANCELLED)
+        .bind(MAY_START)
+        .fetch_all(state.pool())
+        .await?;
+    for (lane, status, error) in settled {
+        tracing::info!(%lane, %status, "the follow-up of a scheduled message failed");
+        if status != "dead" {
+            continue;
+        }
+        let reason = error.unwrap_or_default();
+        if let Some(notice) =
+            crate::inbox::guards::message_lost(state.pool(), lane, &reason).await?
+        {
+            crate::inbox::guards::alert(state, notice);
+        }
+    }
+    Ok(())
 }
 
 async fn record_turn(pool: &sqlx::PgPool, row: &ClaimedRow) -> sqlx::Result<()> {

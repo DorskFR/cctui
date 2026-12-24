@@ -92,6 +92,27 @@ pub fn dead_lettered(lane: &ClaimedLane, batch_id: Uuid, reason: &str) -> NewNot
     )
 }
 
+/// The user decides what becomes of a scheduled message nobody can vouch for.
+pub async fn message_lost(
+    pool: &PgPool,
+    lane_id: Uuid,
+    reason: &str,
+) -> sqlx::Result<Option<NewNotification>> {
+    let lane: Option<Flagged> =
+        sqlx::query_as("SELECT id, user_id, key, session_id FROM inbox_lanes WHERE id = $1")
+            .bind(lane_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(lane.map(|lane| {
+        lane_notice(
+            &lane,
+            "inbox_dead",
+            "A scheduled message was not delivered".to_owned(),
+            format!("{reason}. It is kept in its conversation: send it now, or cancel it."),
+        )
+    }))
+}
+
 const FLAG_STUCK_SQL: &str = "\
     UPDATE inbox_lanes l SET stuck_alerted_at = now() \
     WHERE l.id IN ( \

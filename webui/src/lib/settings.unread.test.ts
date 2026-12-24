@@ -138,4 +138,43 @@ describe("settings that could not be read", { timeout: 20_000 }, () => {
     const [, body] = put.mock.calls[0] as unknown as Put;
     expect(body.revision).toBe("r7");
   });
+
+  it("macros added on two devices at once are both kept", async () => {
+    const { settings, get, put } = await page();
+    const { ApiError } = await import("./api");
+    const macro = (id: string) => ({ ...stored.data.macros.items[0], id, title: id });
+    const phone = { ...stored, revision: "r8", data: { ...stored.data, macros: { enabled: true, items: [...stored.data.macros.items, macro("phone")] } } };
+    get.mockResolvedValueOnce(stored).mockResolvedValue(phone);
+    await settings.load();
+    put.mockRejectedValueOnce(new ApiError(409, "settings changed"));
+    settings.setMacros([...settings.state.macros.items, { ...settings.state.macros.items[0], id: "desk", title: "desk" }]);
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    const [, body] = put.mock.calls[1] as unknown as Put;
+    expect(body.data.macros.items.map((m) => m.id)).toEqual(["m1", "phone", "desk"]);
+  });
+
+  it("nothing of one user is left for the next one who signs in on the same page", async () => {
+    const { settings, get, put } = await page();
+    const { auth } = await import("./auth.svelte");
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 204 })));
+    get.mockResolvedValueOnce(stored).mockResolvedValue({ version: 1, data: {} });
+    await settings.load();
+    settings.setSessionEmojiPrefix(true);
+    auth.logout();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(put).not.toHaveBeenCalled();
+    expect(settings.state.macros.items).toEqual([]);
+
+    auth.isAuthed = true;
+    await settings.load();
+    settings.setSessionList({ sort: "created" });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(put).toHaveBeenCalledTimes(1);
+    const [, body] = put.mock.calls[0] as unknown as Put;
+    expect(body.revision).toBeUndefined();
+    expect(body.data.macros.items).toEqual([]);
+    expect(body.data.sessionEmojiPrefix).toBe(false);
+    vi.unstubAllGlobals();
+  });
 });

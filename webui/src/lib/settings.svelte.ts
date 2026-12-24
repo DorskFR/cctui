@@ -22,6 +22,7 @@ import {
 } from "./notificationPrefs";
 import { clampDockWidth } from "./dock";
 import { saveErrorMessage } from "./saveError";
+import { mergeEdits } from "./settingsMerge";
 import {
   clampFollowupWhenCold,
   resolveFollowupWhenCold,
@@ -989,6 +990,9 @@ class Settings {
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
   private loading: Promise<void> | null = null;
   private edits = 0;
+  /** Goes up at every sign-out: an answer asked for before it is not for the
+   *  person signed in now. */
+  private person = 0;
   /** The server row this tab last read or wrote, and what it held then. */
   private revision: string | undefined;
   private base: Record<string, unknown> | null = null;
@@ -1020,6 +1024,7 @@ class Settings {
       }
       this.base = snapshot(this.state);
       backendHealth.onRecover(() => this.resync());
+      auth.onSignOut(() => this.forget());
       notify.applyPersisted(this.state.display.notifyEnabled, this.state.notifications.sound);
       const flush = () => this.flush();
       window.addEventListener("pagehide", flush);
@@ -1030,6 +1035,23 @@ class Settings {
         else this.resync();
       });
     }
+  }
+
+  /** The next person to sign in on this page starts from nothing of this one. */
+  private forget() {
+    if (this.saveTimer) clearTimeout(this.saveTimer);
+    if (this.reload) clearTimeout(this.reload);
+    this.saveTimer = this.reload = this.loading = null;
+    this.person++;
+    this.edits++;
+    this.state = mergeDefaults(null);
+    this.base = snapshot(this.state);
+    this.read = false;
+    this.revision = undefined;
+    this.retryIn = RELOAD_FIRST_MS;
+    this.saveStatus = "idle";
+    this.savedAt = null;
+    this.saveError = null;
   }
 
   /** Pull the server copy once auth is known, run the migration chain, merge
@@ -1070,7 +1092,7 @@ class Settings {
       this.adopt(payload);
     } catch {
       // 401 / offline / decode error — keep the cached or default state.
-      this.catchUpLater();
+      if (auth.isAuthed) this.catchUpLater();
     }
   }
 
@@ -1111,32 +1133,34 @@ class Settings {
     this.base = snapshot(this.state);
   }
 
-  /** Another tab saved since this one read, or this one never read. Keep this
-   *  tab's own changes, take the server's copy of every section it left alone. */
-  private async rebase(): Promise<void> {
+  /** Another tab saved since this one read, or this one never read: put this
+   *  tab's own changes on top of the server's copy. False when the person who
+   *  made them signed out meanwhile. */
+  private async rebase(): Promise<boolean> {
+    const person = this.person;
     const payload = await api.get<SettingsPayload>("/settings");
+    if (person !== this.person) return false;
     const server = snapshot(
       mergeDefaults(migrate(payload.data, payload.version ?? CURRENT_VERSION)),
     );
-    const local = snapshot(this.state);
-    const base = this.base ?? {};
-    const merged: Record<string, unknown> = { ...server };
-    for (const key of Object.keys(local)) {
-      if (JSON.stringify(local[key]) !== JSON.stringify(base[key])) merged[key] = local[key];
-    }
+    const merged = mergeEdits(this.base ?? {}, snapshot(this.state), server);
     this.state = mergeDefaults(merged as Partial<SettingsState>);
     this.read = true;
     this.revision = payload.revision;
     this.base = server;
     this.writeCache();
     this.applyDisplay();
+    return true;
   }
 
   private saveOnServerCopy(keepalive: boolean) {
+    const person = this.person;
     void this.rebase()
-      .then(() => this.sendSave(keepalive, true))
+      .then((mine) => {
+        if (mine) this.sendSave(keepalive, true);
+      })
       .catch((err: unknown) => {
-        if (this.saveTimer) return;
+        if (this.saveTimer || person !== this.person) return;
         this.saveStatus = "error";
         this.saveError = saveErrorMessage(err);
         this.catchUpLater();
@@ -1148,6 +1172,7 @@ class Settings {
       this.saveOnServerCopy(keepalive);
       return;
     }
+    const person = this.person;
     const sent = snapshot(this.state);
     const body: SettingsPayload = {
       version: CURRENT_VERSION,
@@ -1158,6 +1183,7 @@ class Settings {
     void api
       .put<SettingsPayload | undefined>("/settings", body, keepalive ? { keepalive: true } : undefined)
       .then((saved) => {
+        if (person !== this.person) return;
         this.revision = saved?.revision;
         this.base = sent;
         // A later mutation re-armed the timer: stay pending for that one.
@@ -1167,6 +1193,7 @@ class Settings {
         this.saveError = null;
       })
       .catch((e: unknown) => {
+        if (person !== this.person) return;
         if (e instanceof ApiError && (e.status === 409 || e.status === 428) && !rebased) {
           this.saveOnServerCopy(keepalive);
           return;

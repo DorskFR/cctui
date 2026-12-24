@@ -177,30 +177,32 @@ mod tests {
     async fn has_vault_data_sees_encrypted_rows() {
         let name = "has_vault_data_sees_encrypted_rows";
         alone(name, async |tx| {
-        assert!(!has_vault_data(&mut *tx).await.unwrap());
-        sqlx::query(
-            "INSERT INTO instance_settings (key, value) VALUES ('speech', '{\"enabled\": false}')",
-        )
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-        assert!(!has_vault_data(&mut *tx).await.unwrap());
-        sqlx::query(
-            "UPDATE instance_settings SET value = '{\"encrypted_key\": \"v1:00\"}' WHERE key = 'speech'",
-        )
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-        assert!(has_vault_data(&mut *tx).await.unwrap());
-        sqlx::query("DELETE FROM instance_settings WHERE key = 'speech'")
+            assert!(!has_vault_data(&mut *tx).await.unwrap());
+            sqlx::query(
+                "INSERT INTO instance_settings (key, value) \
+                 VALUES ('speech', '{\"enabled\": false}')",
+            )
             .execute(&mut *tx)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO api_keys (name, encrypted_key) VALUES ('k', 'v1:00')")
+            assert!(!has_vault_data(&mut *tx).await.unwrap());
+            sqlx::query(
+                "UPDATE instance_settings SET value = '{\"encrypted_key\": \"v1:00\"}' \
+             WHERE key = 'speech'",
+            )
             .execute(&mut *tx)
             .await
             .unwrap();
-        assert!(has_vault_data(&mut *tx).await.unwrap());
+            assert!(has_vault_data(&mut *tx).await.unwrap());
+            sqlx::query("DELETE FROM instance_settings WHERE key = 'speech'")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO api_keys (name, encrypted_key) VALUES ('k', 'v1:00')")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            assert!(has_vault_data(&mut *tx).await.unwrap());
         })
         .await;
     }

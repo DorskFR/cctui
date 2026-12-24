@@ -283,7 +283,7 @@ const NO_PAGE = `<!doctype html><html lang="en"><meta charset="utf-8">
 /** The page holds no data of anybody; it is the same for every address. */
 async function openPage(request) {
 	const res = await networkOr(fetch(request), await kept(PAGE_KEY)).catch(() => null);
-	if (res && !(res.status >= 500 && res.headers.get('content-length') === '0')) return res;
+	if (res && !(res.status >= 500 && !(res.headers.get('content-type') ?? '').includes('html'))) return res;
 	return new Response(NO_PAGE, {
 		status: 503,
 		headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' }

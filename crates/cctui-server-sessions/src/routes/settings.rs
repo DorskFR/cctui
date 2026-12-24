@@ -421,12 +421,12 @@ pub(super) async fn save<S: SessionsContext>(
     // A blob is saved whole, so a copy read before another tab's write would
     // erase that write, and one that was never read would erase them all.
     // Refuse both before anything below acts on it.
-    if let Some((_, current)) = &stored {
-        match &body.revision {
-            None => return Err(unread_copy()),
-            Some(expected) if expected != current => return Err(stale_copy()),
-            Some(_) => {}
-        }
+    match (&stored, &body.revision) {
+        (Some(_), None) => return Err(unread_copy()),
+        (Some((_, current)), Some(expected)) if expected == current => {}
+        // A revision without a row is of another user's copy.
+        (_, Some(_)) => return Err(stale_copy()),
+        (None, None) => {}
     }
     let prev = stored.map(|(data, _)| data);
     if touches_safety(&mut data, prev.as_ref())?
