@@ -5,8 +5,8 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 use cctui_proto::hook_policy::{HookPolicy, HookPolicyStatus, SessionHookPolicy};
 use cctui_proto::injected::SESSION_CONTEXT;
 
-use crate::hook_policy::HookPolicySink;
 use crate::hook_policy::claude_code::ClaudeCode;
+use crate::hook_policy::{HookPolicySink, shell_quote};
 
 use super::{PathBuf, json};
 
@@ -287,21 +287,27 @@ pub(in crate::adapters::claude_code) struct LaunchPolicy<'a> {
 /// The per-session `--settings` file, or the hook policy it carries, could
 /// not be put in place. Claude would run unguarded, so every launch path
 /// refuses instead.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub(in crate::adapters::claude_code) enum HookSettingsError {
+    #[error(
+        "refusing to launch without cctui's hooks: no config dir for the hook settings file \
+         (neither XDG_CONFIG_HOME nor HOME is set)"
+    )]
     NoConfigDir,
-    Unwritable {
-        path: PathBuf,
-        cause: String,
-    },
-    PolicyNotApplied {
-        cause: String,
-    },
+    #[error(
+        "refusing to launch without cctui's hooks: cannot write the hook settings file {}: {cause}",
+        .path.display()
+    )]
+    Unwritable { path: PathBuf, cause: String },
+    #[error("refusing to launch without cctui's hooks: the hook policy cannot be applied: {cause}")]
+    PolicyNotApplied { cause: String },
     /// A cold resume would find no sealed copy and run without the policy.
-    PolicyNotKept {
-        path: PathBuf,
-        cause: String,
-    },
+    #[error(
+        "refusing to launch without cctui's hooks: cannot keep the sealed hook policy a cold \
+         resume needs at {}: {cause}",
+        .path.display()
+    )]
+    PolicyNotKept { path: PathBuf, cause: String },
 }
 
 impl HookSettingsError {
@@ -309,36 +315,6 @@ impl HookSettingsError {
         Self::Unwritable { path: path.to_path_buf(), cause: cause.to_string() }
     }
 }
-
-impl std::fmt::Display for HookSettingsError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NoConfigDir => f.write_str(
-                "refusing to launch without cctui's hooks: no config dir for the hook settings \
-                 file (neither XDG_CONFIG_HOME nor HOME is set)",
-            ),
-            Self::Unwritable { path, cause } => write!(
-                f,
-                "refusing to launch without cctui's hooks: cannot write the hook settings file \
-                 {}: {cause}",
-                path.display()
-            ),
-            Self::PolicyNotApplied { cause } => write!(
-                f,
-                "refusing to launch without cctui's hooks: the hook policy cannot be applied: \
-                 {cause}"
-            ),
-            Self::PolicyNotKept { path, cause } => write!(
-                f,
-                "refusing to launch without cctui's hooks: cannot keep the sealed hook policy a \
-                 cold resume needs at {}: {cause}",
-                path.display()
-            ),
-        }
-    }
-}
-
-impl std::error::Error for HookSettingsError {}
 
 /// Write afresh, on every launch, resume and turn, the
 /// managed Claude Code settings file that registers the `AskUserQuestion`
@@ -447,11 +423,10 @@ fn write_hook_settings_in(
             // Both are single-select PTY prompts answered the same
             // way (digit keystroke / dismiss-then-reply).
             "matcher": "AskUserQuestion|ExitPlanMode",
-            "hooks": [{
-                "type": "command",
-                "command": ask_hook_command(&exe, event, &sock, whip && event == "pre"),
-                "timeout": 5,
-            }],
+            "hooks": command_hook(
+                &ask_hook_command(&exe, event, &sock, whip && event == "pre"),
+                5,
+            ),
         })
     };
     // Bidirectional tool-permission hook. Scoped to the mutating /
@@ -467,11 +442,7 @@ fn write_hook_settings_in(
     let perm_matcher = "Bash|Edit|MultiEdit|Write|NotebookEdit|WebFetch|Task|KillShell|BashOutput";
     let perm_hook = json!({
         "matcher": perm_matcher,
-        "hooks": [{
-            "type": "command",
-            "command": ask_hook_command(&exe, "perm", &sock, false),
-            "timeout": 600,
-        }],
+        "hooks": command_hook(&ask_hook_command(&exe, "perm", &sock, false), 600),
     });
     // EnterPlanMode guard. Registered UNCONDITIONALLY of the whip
     // flag: the deny is decided at runtime from the payload's live
@@ -479,21 +450,13 @@ fn write_hook_settings_in(
     // pre event for both Yolo and Whip; `deny` here only sets the posture label.
     let plan_guard = json!({
         "matcher": "EnterPlanMode",
-        "hooks": [{
-            "type": "command",
-            "command": ask_hook_command(&exe, "pre", &sock, whip),
-            "timeout": 5,
-        }],
+        "hooks": command_hook(&ask_hook_command(&exe, "pre", &sock, whip), 5),
     });
     let mut pre_hooks = vec![hook("pre"), perm_hook, plan_guard];
     if denies_worktrees(account_settings) {
         pre_hooks.push(json!({
             "matcher": "Agent|Task",
-            "hooks": [{
-                "type": "command",
-                "command": ask_hook_command(&exe, "pre", &sock, false),
-                "timeout": 5,
-            }],
+            "hooks": command_hook(&ask_hook_command(&exe, "pre", &sock, false), 5),
         }));
     }
     // The whip Stop hook gets the user's phrase override via a per-session file
@@ -516,14 +479,10 @@ fn write_hook_settings_in(
         );
         let command =
             format!("{} whip-stop-hook --sock {}{arg}", shell_quote(&exe), shell_quote(&sock));
-        json!([{ "hooks": [{ "type": "command", "command": command, "timeout": 10 }] }])
+        json!([{ "hooks": command_hook(&command, 10) }])
     } else {
         json!([{
-            "hooks": [{
-                "type": "command",
-                "command": ask_hook_command(&exe, "stop", &sock, false),
-                "timeout": 5,
-            }],
+            "hooks": command_hook(&ask_hook_command(&exe, "stop", &sock, false), 5),
         }])
     };
     let mut hooks = json!({
@@ -744,22 +703,16 @@ fn keep_policy(
 
 /// The kept hook policy failed its integrity check: edited, unsealed, or
 /// unreadable.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("the kept hook policy failed its integrity check")]
 pub(in crate::adapters::claude_code) struct TamperedPolicy;
 
-impl std::fmt::Display for TamperedPolicy {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the kept hook policy failed its integrity check")
-    }
-}
-
-impl std::error::Error for TamperedPolicy {}
-
 /// A cold resume cannot rebuild the posture the session was launched with.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub(in crate::adapters::claude_code) enum UnrecoverablePosture {
+    #[error("{}", TamperedPolicy)]
     Tampered,
-    /// The server recorded an applied policy but served no rules.
+    #[error("the server recorded an applied hook policy but served no rules")]
     Withheld,
 }
 
@@ -768,19 +721,6 @@ impl From<TamperedPolicy> for UnrecoverablePosture {
         Self::Tampered
     }
 }
-
-impl std::fmt::Display for UnrecoverablePosture {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Tampered => std::fmt::Display::fmt(&TamperedPolicy, f),
-            Self::Withheld => {
-                f.write_str("the server recorded an applied hook policy but served no rules")
-            }
-        }
-    }
-}
-
-impl std::error::Error for UnrecoverablePosture {}
 
 /// The policy a cold resume relaunches with. The server's record wins; the
 /// kept copy is consulted only when the server has none, or did not answer.
@@ -836,24 +776,14 @@ fn policy_mac(key: &str, short: &str, policy: &serde_json::Value) -> [u8; 32] {
     hmac_sha256(key.as_bytes(), &[b"cctui-hook-policy\0", short.as_bytes(), b"\0", &body])
 }
 
-/// RFC 2104 HMAC over SHA-256.
 fn hmac_sha256(key: &[u8], message: &[&[u8]]) -> [u8; 32] {
-    use sha2::{Digest as _, Sha256};
-    let mut block = [0u8; 64];
-    if key.len() > block.len() {
-        block[..32].copy_from_slice(&Sha256::digest(key));
-    } else {
-        block[..key.len()].copy_from_slice(key);
-    }
-    let mut inner = Sha256::new();
-    inner.update(block.map(|b| b ^ 0x36));
+    use hmac::Mac as _;
+    let mut mac =
+        hmac::Hmac::<sha2::Sha256>::new_from_slice(key).expect("HMAC takes any key length");
     for part in message {
-        inner.update(part);
+        mac.update(part);
     }
-    let mut outer = Sha256::new();
-    outer.update(block.map(|b| b ^ 0x5c));
-    outer.update(inner.finalize());
-    outer.finalize().into()
+    mac.finalize().into_bytes().into()
 }
 
 fn same_mac(a: &[u8], b: &[u8]) -> bool {
@@ -967,10 +897,8 @@ fn accept_auto_mode_opt_in(settings: &mut serde_json::Value) {
 
 const AUTO_OPT_IN_KEY: &str = "skipAutoPermissionPrompt";
 
-/// Claude Code runs hook commands through a shell; an unquoted macOS
-/// `~/Library/Application Support/...` path would split into two arguments.
-fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
+fn command_hook(command: &str, timeout_secs: u64) -> serde_json::Value {
+    json!([{ "type": "command", "command": command, "timeout": timeout_secs }])
 }
 
 fn ask_hook_command(exe: &str, event: &str, sock: &str, deny: bool) -> String {
@@ -982,11 +910,7 @@ fn ask_hook_command(exe: &str, event: &str, sock: &str, deny: bool) -> String {
 /// hooks. No matcher, so it also runs on resume, `/clear` and compact.
 fn canary_hook(exe: &str, sock: &str) -> serde_json::Value {
     json!({
-        "hooks": [{
-            "type": "command",
-            "command": ask_hook_command(exe, "start", sock, false),
-            "timeout": 5,
-        }],
+        "hooks": command_hook(&ask_hook_command(exe, "start", sock, false), 5),
     })
 }
 
@@ -1002,20 +926,13 @@ pub(super) fn mcp_ready_hook(
     sock: &str,
     wait_secs: u64,
 ) -> Option<serde_json::Value> {
-    (wait_secs > 0).then(|| {
-        json!([{
-            "hooks": [{
-                "type": "command",
-                "command": format!(
-                    "{} mcp-wait --session {} --sock {} --timeout {wait_secs}",
-                    shell_quote(exe),
-                    shell_quote(session),
-                    shell_quote(sock),
-                ),
-                "timeout": wait_secs + 5,
-            }],
-        }])
-    })
+    let command = format!(
+        "{} mcp-wait --session {} --sock {} --timeout {wait_secs}",
+        shell_quote(exe),
+        shell_quote(session),
+        shell_quote(sock),
+    );
+    (wait_secs > 0).then(|| json!([{ "hooks": command_hook(&command, wait_secs + 5) }]))
 }
 
 /// Write the per-session MCP config registering the `CctuiAgent` tool, and

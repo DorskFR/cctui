@@ -17,6 +17,7 @@ use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
 use axum::http::header::{HeaderMap, HeaderName, HeaderValue};
 use axum::response::{IntoResponse, Response};
+use cctui_server_kernel::store::settings;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use std::sync::LazyLock;
@@ -30,26 +31,23 @@ pub const PLUGIN_HEADER: &str = "x-cctui-plugin";
 pub const TS_HEADER: &str = "x-cctui-ts";
 pub const SIG_HEADER: &str = "x-cctui-sig";
 
+/// Request headers a proxy never passes on: those of the connection itself and
+/// the caller's cctui credentials.
+#[must_use]
+pub fn connection_header(name: &str) -> bool {
+    matches!(name, "host" | "authorization" | "proxy-authenticate" | "proxy-authorization" | "te")
+        || response_strip(name)
+}
+
 /// Headers that are per-connection, or that would let a caller impersonate the
 /// proxy's own identity assertion.
 fn strip(name: &str) -> bool {
-    matches!(
-        name,
-        "host"
-            | "authorization"
-            | "connection"
-            | "keep-alive"
-            | "proxy-authenticate"
-            | "proxy-authorization"
-            | "te"
-            | "trailer"
-            | "transfer-encoding"
-            | "upgrade"
-            | "content-length"
-    ) || name.starts_with("x-cctui-")
+    connection_header(name) || name.starts_with("x-cctui-")
 }
 
-fn response_strip(name: &str) -> bool {
+/// Response headers of the upstream connection, not of the answer.
+#[must_use]
+pub fn response_strip(name: &str) -> bool {
     matches!(
         name,
         "connection"
@@ -253,18 +251,13 @@ pub async fn backend<S: ExtrasContext>(
 
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "caller_enabled", user_id = %ctx.user_id, plugin_id = %id))]
 async fn caller_enabled(state: &impl ExtrasContext, ctx: &AuthContext, id: &str) -> bool {
-    let settings: Option<serde_json::Value> =
-        match sqlx::query_scalar("SELECT data FROM user_settings WHERE user_id = $1")
-            .bind(ctx.user_id)
-            .fetch_optional(state.pool())
-            .await
-        {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::error!("db error: {e}");
-                return false;
-            }
-        };
+    let settings = match settings::user_settings(state.pool(), ctx.user_id).await {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::error!("db error: {e}");
+            return false;
+        }
+    };
     crate::plugins::enabled_ids(settings.as_ref()).iter().any(|e| e == id)
 }
 

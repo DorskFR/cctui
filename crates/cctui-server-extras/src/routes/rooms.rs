@@ -25,7 +25,7 @@ const MAX_ROOMS: i64 = 50;
 const TIMELINE_PAGE: i64 = 200;
 
 fn not_found() -> AppError {
-    AppError::new(StatusCode::NOT_FOUND, "no such room")
+    AppError::not_found("no such room")
 }
 
 async fn owned(state: &impl ExtrasContext, id: Uuid, owner: Uuid) -> Result<Room, AppError> {
@@ -42,7 +42,7 @@ async fn own_session(
     crate::peer_policy::load_node(state.pool(), session_id)
         .await?
         .filter(|n| n.user_id == Some(owner))
-        .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "no such session"))
+        .ok_or_else(|| AppError::not_found("no such session"))
 }
 
 /// `GET /api/v1/rooms`.
@@ -260,10 +260,9 @@ async fn room_by_name(
             .fetch_one(state.pool())
             .await?;
     if live >= MAX_ROOMS {
-        return Err(AppError::new(
-            StatusCode::CONFLICT,
-            format!("you already have {MAX_ROOMS} live rooms; archive one first"),
-        ));
+        return Err(AppError::conflict(format!(
+            "you already have {MAX_ROOMS} live rooms; archive one first"
+        )));
     }
     let id: Uuid = sqlx::query_scalar(
         "INSERT INTO rooms (user_id, name) VALUES ($1, $2) \
@@ -289,42 +288,37 @@ pub async fn set_session_room<S: ExtrasContext>(
 ) -> Result<Json<Value>, AppError> {
     own_session(&state, &session_id, ctx.user_id).await?;
     let id = match (req.room_id.as_deref().map(str::trim), req.name.as_deref().map(str::trim)) {
-        (Some(raw), _) if !raw.is_empty() => Uuid::parse_str(raw)
-            .map_err(|_| AppError::new(StatusCode::BAD_REQUEST, "room_id is not a room id"))?,
+        (Some(raw), _) if !raw.is_empty() => {
+            Uuid::parse_str(raw).map_err(|_| AppError::bad_request("room_id is not a room id"))?
+        }
         (_, Some(name)) if !name.is_empty() => {
             room_by_name(&state, ctx.user_id, room_name(name)?).await?
         }
         _ => {
-            return Err(AppError::new(StatusCode::BAD_REQUEST, "room_id or name is required"));
+            return Err(AppError::bad_request("room_id or name is required"));
         }
     };
     let room = owned(&state, id, ctx.user_id).await?;
     if room.archived {
-        return Err(AppError::new(StatusCode::CONFLICT, "this room is archived"));
+        return Err(AppError::conflict("this room is archived"));
     }
     let max = room.max_members;
     if room.members.len() >= max && !room.members.iter().any(|m| m.session_id == session_id) {
-        return Err(AppError::new(
-            StatusCode::CONFLICT,
-            format!(
-                "this room is full: {} of {max} places are taken. Archive a session in it, take \
+        return Err(AppError::conflict(format!(
+            "this room is full: {} of {max} places are taken. Archive a session in it, take \
                  one out, or raise \"Sessions per room\" in the server settings.",
-                room.members.len()
-            ),
-        ));
+            room.members.len()
+        )));
     }
     if req.add {
         let held = rooms::rooms_of_session(state.pool(), &session_id).await?;
         if held.len() >= rooms::MAX_ROOMS_PER_SESSION && !held.iter().any(|(id, _)| *id == room.id)
         {
-            return Err(AppError::new(
-                StatusCode::CONFLICT,
-                format!(
-                    "this session is already in {} rooms, the most it can be in: take it out of \
+            return Err(AppError::conflict(format!(
+                "this session is already in {} rooms, the most it can be in: take it out of \
                      one first",
-                    held.len()
-                ),
-            ));
+                held.len()
+            )));
         }
     }
     rooms::set_room(&state, &room, ctx.user_id, &session_id, req.add).await?;
@@ -365,9 +359,10 @@ async fn resolve_room(
     let mine = rooms::rooms_of_session(state.pool(), caller).await?;
     if let Some(raw) = named.map(str::trim).filter(|r| !r.is_empty()) {
         let by_name = || mine.iter().find(|(_, n)| n.eq_ignore_ascii_case(raw)).map(|(id, _)| *id);
-        let id = Uuid::parse_str(raw).ok().or_else(by_name).ok_or_else(|| {
-            AppError::new(StatusCode::BAD_REQUEST, "room_id is not a room of yours")
-        })?;
+        let id = Uuid::parse_str(raw)
+            .ok()
+            .or_else(by_name)
+            .ok_or_else(|| AppError::bad_request("room_id is not a room of yours"))?;
         let room = owned(state, id, owner).await?;
         if !room.members.iter().any(|m| m.session_id == caller) {
             return Err(rooms::PostRefusal::NotAMember.into());
@@ -375,13 +370,12 @@ async fn resolve_room(
         return Ok(room);
     }
     match mine.as_slice() {
-        [] => Err(AppError::new(
-            StatusCode::NOT_FOUND,
+        [] => Err(AppError::not_found(
             "this session is not in a room, so there is nowhere to post. A human puts a session \
              in a room from the cctui UI.",
         )),
         [(id, _)] => owned(state, *id, owner).await,
-        many => Err(AppError::new(StatusCode::BAD_REQUEST, which_room(many))),
+        many => Err(AppError::bad_request(which_room(many))),
     }
 }
 
@@ -403,10 +397,11 @@ fn has_place(room: &Room) -> Result<(), AppError> {
     if room.members.len() < room.max_members {
         return Ok(());
     }
-    Err(AppError::new(
-        StatusCode::CONFLICT,
-        format!("the room \"{}\" is full: {} members", room.name, room.members.len()),
-    ))
+    Err(AppError::conflict(format!(
+        "the room \"{}\" is full: {} members",
+        room.name,
+        room.members.len()
+    )))
 }
 
 /// Puts a session that just started into the room its parent named for it.
@@ -499,10 +494,9 @@ async fn remote_room_tool(
                 SendOutcome::Queued => "queued",
                 SendOutcome::AwaitingReview => "awaiting_review",
                 SendOutcome::Refused(reason) => {
-                    return Err(AppError::new(
-                        StatusCode::CONFLICT,
-                        format!("could not post to the remote room: {reason}"),
-                    ));
+                    return Err(AppError::conflict(format!(
+                        "could not post to the remote room: {reason}"
+                    )));
                 }
             };
             Ok(Json(json!({
@@ -531,10 +525,9 @@ async fn remote_room_tool(
                 key: items,
             })))
         }
-        other => Err(AppError::new(
-            StatusCode::BAD_REQUEST,
-            format!("unknown action {other:?}; use \"post\", \"peek\" or \"members\""),
-        )),
+        other => Err(AppError::bad_request(format!(
+            "unknown action {other:?}; use \"post\", \"peek\" or \"members\""
+        ))),
     }
 }
 
@@ -542,7 +535,7 @@ async fn remote_room_tool(
 /// could break an envelope attribute or the cctuiverse label rules.
 fn room_name(raw: &str) -> Result<&str, AppError> {
     let name = raw.trim();
-    let bad = |m: &str| Err(AppError::new(StatusCode::BAD_REQUEST, m.to_owned()));
+    let bad = |m: &str| Err(AppError::bad_request(m.to_owned()));
     if name.is_empty() {
         return bad("room name is required");
     }
@@ -563,10 +556,7 @@ pub async fn room_tool<S: ExtrasContext>(
     Path(session_id): Path<String>,
     Json(req): Json<cctui_proto::api::RoomToolRequest>,
 ) -> Result<Json<Value>, AppError> {
-    let owner = state
-        .machine_user(&headers)
-        .await
-        .map_err(|(code, Json(e))| AppError::new(code, e.error))?;
+    let owner = state.machine_user(&headers).await?;
     own_session(&state, &session_id, owner).await?;
     if let Some(link) = joined_remote_room(&state, &session_id, req.room_id.as_deref()).await? {
         return remote_room_tool(&state, &session_id, &link, &req).await;
@@ -600,10 +590,9 @@ pub async fn room_tool<S: ExtrasContext>(
             "recipients": rooms::recipients(&room, &session_id),
             "members": room.members,
         }))),
-        other => Err(AppError::new(
-            StatusCode::BAD_REQUEST,
-            format!("unknown action {other:?}; use \"post\", \"peek\" or \"members\""),
-        )),
+        other => Err(AppError::bad_request(format!(
+            "unknown action {other:?}; use \"post\", \"peek\" or \"members\""
+        ))),
     }
 }
 

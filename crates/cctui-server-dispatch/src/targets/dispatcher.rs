@@ -12,6 +12,7 @@
 //! The server only forwards a [`cctui_proto::ws::WireDispatchSpec`]; the
 //! executor binary lifts the machine key / payload semantics on its side.
 
+use crate::dispatchers::enrolled;
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{State, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode};
@@ -107,7 +108,7 @@ pub async fn enroll<S: DispatchCore + crate::hooks::DispatchAccountStore>(
 
     let name = req.name.trim();
     if name.is_empty() {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "name required"));
+        return Err(AppError::bad_request("name required"));
     }
     reject_live_name(state.pool(), name).await?;
 
@@ -182,12 +183,9 @@ async fn reject_live_name(pool: &sqlx::PgPool, name: &str) -> Result<(), AppErro
     .fetch_optional(pool)
     .await?;
     if name_taken.is_some() {
-        return Err(AppError::new(
-            StatusCode::CONFLICT,
-            format!(
-                "a dispatcher named {name:?} is already enrolled; revoke or delete it before re-enrolling"
-            ),
-        ));
+        return Err(AppError::conflict(format!(
+            "a dispatcher named {name:?} is already enrolled; revoke or delete it before re-enrolling"
+        )));
     }
     Ok(())
 }
@@ -227,12 +225,11 @@ async fn resolve_default_account(
     .fetch_all(pool)
     .await?;
     match rows.as_slice() {
-        [] => Err(AppError::new(StatusCode::NOT_FOUND, format!("no account named {name:?}"))),
+        [] => Err(AppError::not_found(format!("no account named {name:?}"))),
         [(id,)] => Ok(*id),
-        _ => Err(AppError::new(
-            StatusCode::CONFLICT,
-            format!("account {name:?} exists for multiple providers; pass --provider"),
-        )),
+        _ => Err(AppError::conflict(format!(
+            "account {name:?} exists for multiple providers; pass --provider"
+        ))),
     }
 }
 
@@ -248,9 +245,7 @@ async fn resolve_default_pool(
 ) -> Result<Uuid, AppError> {
     Ok(crate::hooks::DispatchAccountStore::account_pool_by_name(state, user_id, pool_name)
         .await?
-        .ok_or_else(|| {
-            AppError::new(StatusCode::NOT_FOUND, format!("no account pool named {pool_name:?}"))
-        })?
+        .ok_or_else(|| AppError::not_found(format!("no account pool named {pool_name:?}")))?
         .id)
 }
 
@@ -307,17 +302,7 @@ async fn insert_dispatcher(
     .bind(row.default_pool_id)
     .execute(&mut *tx)
     .await
-    .map_err(|e| {
-        if let sqlx::Error::Database(dbe) = &e
-            && dbe.code().as_deref() == Some("23505")
-        {
-            return AppError::new(
-                StatusCode::CONFLICT,
-                "a dispatcher with that name already exists",
-            );
-        }
-        AppError::from(e)
-    })?;
+    .map_err(|e| AppError::or_conflict(e, "a dispatcher with that name already exists"))?;
     cctui_server_kernel::auth::register_key(
         &mut *tx,
         cctui_server_kernel::auth::NewKey {
@@ -404,12 +389,7 @@ impl CredentialCheck for DispatcherKey {
 /// The dispatcher key from `Authorization: Bearer`. Header only — a `?token=`
 /// query parameter leaks the key into proxy and access logs.
 fn ws_credential(headers: &HeaderMap) -> Option<String> {
-    headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .filter(|t| !t.is_empty())
-        .map(str::to_string)
+    cctui_server_kernel::auth::bearer(headers).filter(|t| !t.is_empty()).map(str::to_string)
 }
 
 async fn resolve_dispatcher_key(state: &impl DispatchCore, key: &str) -> Option<(Uuid, Uuid)> {
@@ -498,7 +478,7 @@ async fn handle(socket: WebSocket, state: impl DispatcherContext, key: Dispatche
     // What an earlier connection announced must not outlive it: this one
     // re-announces right after its hello.
     let pool = state.pool();
-    if let Err(err) = crate::dispatchers::enrolled::clear_features(pool, dispatcher_id).await {
+    if let Err(err) = enrolled::clear_features(pool, dispatcher_id).await {
         tracing::warn!(%dispatcher_id, %err, "dispatcher features not cleared");
     }
     // Replica-aware presence: record this pod as the WS owner so a
@@ -608,11 +588,7 @@ async fn process_frame(
         }
         DispatcherFrameUp::Capabilities { features } => {
             tracing::info!(%dispatcher_id, ?features, "dispatcher capabilities");
-            let recorded = crate::dispatchers::enrolled::record_features(
-                state.pool(),
-                dispatcher_id,
-                &features,
-            );
+            let recorded = enrolled::record_features(state.pool(), dispatcher_id, &features);
             if let Err(err) = recorded.await {
                 tracing::warn!(%dispatcher_id, %err, "dispatcher features not recorded");
             }

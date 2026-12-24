@@ -1,7 +1,6 @@
 //! `cctui-dispatcher-docker` `dispatcher.toml`; loaded and saved through
-//! [`DispatcherConfig`].
+//! [`cctui_dispatcher_core::DispatcherConfig`].
 
-use cctui_dispatcher_core::DispatcherConfig;
 use serde::{Deserialize, Serialize};
 
 /// How a cell's agent egress is confined.
@@ -97,25 +96,10 @@ impl Config {
     }
 }
 
-impl DispatcherConfig for Config {
-    const ENROLL_HINT: &'static str = "cctui-dispatcher-docker enroll --server-url <url> --token <token> --name <name> --image <image>";
-
-    fn server_url(&self) -> &str {
-        &self.server_url
-    }
-
-    fn dispatcher_key(&self) -> &str {
-        &self.dispatcher_key
-    }
-
-    fn dispatcher_id(&self) -> Option<uuid::Uuid> {
-        self.dispatcher_id
-    }
-
-    fn worker_cctui_url(&self) -> Option<&str> {
-        self.worker_cctui_url.as_deref()
-    }
-}
+cctui_dispatcher_core::dispatcher_config!(
+    Config,
+    "cctui-dispatcher-docker enroll --server-url <url> --token <token> --name <name> --image <image>"
+);
 
 #[cfg(test)]
 mod tests {

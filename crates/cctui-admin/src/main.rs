@@ -147,7 +147,6 @@ struct MachineRow {
     id: Uuid,
     user_id: Uuid,
     name: String,
-    #[serde(default)]
     display_name: Option<String>,
     first_seen_at: DateTime<Utc>,
     last_seen_at: DateTime<Utc>,
@@ -334,11 +333,8 @@ struct UsageWindowRow {
     label: String,
     #[serde(default)]
     utilization: f64,
-    #[serde(default)]
     amount_usd: Option<f64>,
-    #[serde(default)]
     resets_at: Option<DateTime<Utc>>,
-    #[serde(default)]
     pace: Option<UsagePaceRow>,
 }
 
@@ -346,7 +342,6 @@ struct UsageWindowRow {
 struct UsagePaceRow {
     #[serde(default)]
     ratio: f64,
-    #[serde(default)]
     projected_wall_at: Option<DateTime<Utc>>,
 }
 

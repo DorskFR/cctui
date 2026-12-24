@@ -10,6 +10,7 @@
 		type LimitResetEntry,
 		type OAuthAccount
 	} from '#lib/queries/index.ts';
+	import { Busy } from '#lib/busy.svelte.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
 	import { MasterDetail, NavItem, Text } from '@dorsk/tsumikit';
@@ -142,18 +143,13 @@
 		}
 	}
 
-	let saving = $state(false);
+	const saving = new Busy();
 	async function save() {
-		saving = true;
-		try {
+		await saving.run(async () => {
 			p = await actions.updateProvider(account.id, p.id, edit.body());
 			edit = seed(p, edit.page);
 			toasts.ok(m.accounts_provider_updated());
-		} catch (e) {
-			toasts.error(errMessage(e));
-		} finally {
-			saving = false;
-		}
+		});
 	}
 
 	const discard = () => (edit = seed(p, edit.page));
@@ -252,7 +248,7 @@
 		{/snippet}
 	</MasterDetail>
 
-	<SaveBar dirty={changes > 0} {changes} {saving} onsave={save} ondiscard={discard} {stays} />
+	<SaveBar dirty={changes > 0} {changes} saving={saving.on} onsave={save} ondiscard={discard} {stays} />
 </div>
 
 <style>

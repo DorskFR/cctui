@@ -4,6 +4,7 @@ use cctui_proto::adapter::AdapterEvent;
 use serde_json::{Value, json};
 
 use super::RECONCILE_BACKUP_BYTES;
+use crate::adapters::{StatusFields, message};
 
 /// Recursively collect rollout files under `dir`. Codex nests sessions as
 /// `sessions/YYYY/MM/DD/rollout-*.jsonl`; depth is capped so a symlink cycle or
@@ -221,17 +222,9 @@ fn parse_line(local_id: &str, line: &str) -> AdapterEvent {
         {
             return AdapterEvent::ToolUse { local_id: local_id.to_owned(), payload: value };
         }
-        return AdapterEvent::Message {
-            local_id: local_id.to_owned(),
-            payload: value,
-            turn_id: None,
-        };
+        return message(local_id, value);
     }
-    AdapterEvent::Message {
-        local_id: local_id.to_owned(),
-        payload: json!({"role": "assistant", "text": line}),
-        turn_id: None,
-    }
+    message(local_id, json!({"role": "assistant", "text": line}))
 }
 
 /// Extract model + reasoning effort from a `turn_context` rollout line and build
@@ -250,19 +243,7 @@ fn turn_context_status(local_id: &str, value: &Value) -> Option<AdapterEvent> {
     if model.is_none() && effort.is_none() {
         return None;
     }
-    Some(AdapterEvent::Status {
-        local_id: local_id.to_owned(),
-        tempo: None,
-        state: None,
-        detail: None,
-        activity: None,
-        name: None,
-        intent: None,
-        model,
-        effort,
-        permission_mode: None,
-        children: vec![],
-    })
+    Some(StatusFields { model, effort, ..StatusFields::default() }.event(local_id))
 }
 
 /// Map a codex `event_msg`/`token_count` rollout line → [`AdapterEvent::TokenUsage`].

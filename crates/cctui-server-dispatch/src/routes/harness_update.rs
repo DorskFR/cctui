@@ -213,7 +213,7 @@ pub async fn set_machine<S: DispatchCore>(
     .execute(state.pool())
     .await?;
     if res.rows_affected() == 0 {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "machine not found"));
+        return Err(AppError::not_found("machine not found"));
     }
     Ok(Json(read_info(state.pool()).await?))
 }
@@ -258,10 +258,7 @@ pub async fn restart_harness<S: DispatchCore>(
 ) -> Result<StatusCode, AppError> {
     admin(&ctx)?;
     if !drain_restartable(&req.harness) {
-        return Err(AppError::new(
-            StatusCode::BAD_REQUEST,
-            format!("{} has no drain restart", req.harness),
-        ));
+        return Err(AppError::bad_request(format!("{} has no drain restart", req.harness)));
     }
     let online: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM machines WHERE id = $1 AND revoked_at IS NULL)",
@@ -270,11 +267,11 @@ pub async fn restart_harness<S: DispatchCore>(
     .fetch_one(state.pool())
     .await?;
     if !online {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "machine not found"));
+        return Err(AppError::not_found("machine not found"));
     }
     let (name, report) = crate::machine_adapters::machine_report(state.pool(), machine_id).await?;
     if !drain_supported(report.as_ref()) {
-        return Err(AppError::new(StatusCode::CONFLICT, daemon_too_old(&name)));
+        return Err(AppError::conflict(daemon_too_old(&name)));
     }
     state
         .bus()

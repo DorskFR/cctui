@@ -4,6 +4,8 @@ use cctui_clientcore::account_switch::{
     Binding, Credential, LIMITED_PCT, Option_, recommended, switch_options,
 };
 
+use cctui_clientcore::mention::move_selection;
+
 use super::action::Effect;
 use super::state::{App, View};
 use super::toast::Level;
@@ -126,18 +128,14 @@ pub fn reduce_account_switch(app: &mut App, action: AccountSwitchAction) -> Vec<
             Vec::new()
         }
         AccountSwitchAction::SelectNext => {
-            if let Some(p) = app.account_switch.as_mut()
-                && !p.options.is_empty()
-            {
-                p.focused = (p.focused + 1) % p.options.len();
+            if let Some(p) = app.account_switch.as_mut() {
+                p.focused = move_selection(p.focused, 1, p.options.len());
             }
             Vec::new()
         }
         AccountSwitchAction::SelectPrev => {
-            if let Some(p) = app.account_switch.as_mut()
-                && !p.options.is_empty()
-            {
-                p.focused = p.focused.checked_sub(1).unwrap_or(p.options.len() - 1);
+            if let Some(p) = app.account_switch.as_mut() {
+                p.focused = move_selection(p.focused, -1, p.options.len());
             }
             Vec::new()
         }

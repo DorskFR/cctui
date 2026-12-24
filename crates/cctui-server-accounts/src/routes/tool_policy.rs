@@ -6,7 +6,6 @@
 //! the hook rules ride every spawn the account launches.
 
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
 use axum::{Extension, Json};
 use cctui_proto::api::tool_policy::AccountToolPolicy;
 use cctui_proto::hook_policy::{HookRule, SessionHookPolicy, normalize_rules};
@@ -40,7 +39,7 @@ async fn owned(state: &impl KernelContext, ctx: &AuthContext, id: Uuid) -> Resul
     .bind(ctx.owner_filter())
     .fetch_optional(state.pool())
     .await?;
-    found.map(|_| ()).ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "no such account"))
+    found.map(|_| ()).ok_or_else(|| AppError::not_found("no such account"))
 }
 
 fn from_row((terms, patterns, owners, roots, hooks): PolicyRow) -> AccountToolPolicy {
@@ -75,7 +74,7 @@ pub async fn put_tool_policy<S: KernelContext>(
     Json(req): Json<AccountToolPolicy>,
 ) -> Result<Json<AccountToolPolicy>, AppError> {
     owned(&state, &ctx, id).await?;
-    let bad = |e: String| AppError::new(StatusCode::BAD_REQUEST, e);
+    let bad = |e: String| AppError::bad_request(e);
     let policy = AccountToolPolicy {
         guard: normalize_policy(req.guard).map_err(bad)?,
         hooks: account_hooks(req.hooks).map_err(bad)?,

@@ -91,9 +91,9 @@ pub async fn store_note(
         .fetch_optional(pool)
         .await?;
     match owner {
-        None => return Err(AppError::new(StatusCode::NOT_FOUND, "session not found")),
+        None => return Err(AppError::not_found("session not found")),
         Some(o) if o != user_id => {
-            return Err(AppError::new(StatusCode::FORBIDDEN, "not your session"));
+            return Err(AppError::forbidden("not your session"));
         }
         Some(_) => {}
     }
@@ -151,13 +151,12 @@ pub async fn create_voice_note(
     let user_id = cctui_server_sessions::routes::images::machine_user(&state, &headers).await?;
     let text = req.text.trim();
     if text.is_empty() {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "text is required"));
+        return Err(AppError::bad_request("text is required"));
     }
     if text.chars().count() > MAX_TEXT_CHARS {
-        return Err(AppError::new(
-            StatusCode::BAD_REQUEST,
-            format!("text is longer than {MAX_TEXT_CHARS} characters"),
-        ));
+        return Err(AppError::bad_request(format!(
+            "text is longer than {MAX_TEXT_CHARS} characters"
+        )));
     }
     if req.when_quiet && text.chars().count() > MAX_QUEUED_CHARS {
         return Err(AppError::new(
@@ -212,8 +211,7 @@ pub async fn get_voice_note(
     .bind(&session_id)
     .fetch_optional(&state.pool)
     .await?;
-    let (media_type, bytes) =
-        row.ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "voice note not found"))?;
+    let (media_type, bytes) = row.ok_or_else(|| AppError::not_found("voice note not found"))?;
     Ok((
         [
             (header::CONTENT_TYPE, media_type),

@@ -15,9 +15,7 @@ pub struct ToolGuardRequest {
 pub struct ToolGuardState {
     pub bypass: bool,
     /// Name of the user who lifted the guard.
-    #[serde(default)]
     pub by: Option<String>,
-    #[serde(default)]
     pub at: Option<chrono::DateTime<chrono::Utc>>,
     /// An account the session runs on has a policy that would scan its calls.
     #[serde(default)]

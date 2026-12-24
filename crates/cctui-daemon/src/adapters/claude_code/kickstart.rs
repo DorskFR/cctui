@@ -110,7 +110,7 @@ impl Kickstarter {
 }
 
 // Augmented PATH: `claude` lives off minimal service PATHs.
-fn direct_command(claude_bin: &str) -> tokio::process::Command {
+pub(super) fn direct_command(claude_bin: &str) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(claude_bin);
     cmd.args(["daemon", "run"])
         .env("PATH", crate::childenv::child_path())

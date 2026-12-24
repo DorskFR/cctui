@@ -1,18 +1,11 @@
-use cctui_proto::api::bookmarks::{Bookmark, CreateBookmark};
-use cctui_proto::api::cache_loss::DailyCacheLoss;
-use cctui_proto::api::langfuse::LangfuseSessionUsage;
 use cctui_proto::api::machine_resources::MachineResourcesRow;
 use cctui_proto::api::me::MeResponse;
-use cctui_proto::api::profiles::{
-    CreateProfileRequest, ReorderProfilesRequest, SessionProfile, UpdateProfileRequest,
-};
 use cctui_proto::api::routes::{Method, Route, by_id};
 use cctui_proto::api::settings::SettingsPayload;
 use cctui_proto::api::{
-    AttachLabelRequest, AutoApproveRequest, CreateLabelRequest, DispatchResponse, ForkRequest,
-    ForkResponse, Label, LabelListResponse, RenameRequest, SessionListItem, SessionListResponse,
-    SessionStats, SetModelRequest, SpawnRequest, SpawnResponse, StageFilesResponse,
-    TokenUsageWindows, UpdateLabelRequest, UsageAnalytics,
+    AttachLabelRequest, AutoApproveRequest, CreateLabelRequest, ForkRequest, ForkResponse, Label,
+    LabelListResponse, RenameRequest, SessionListItem, SessionListResponse, SessionStats,
+    SetModelRequest, StageFilesResponse, UpdateLabelRequest,
 };
 use cctui_proto::diagnose::SessionDiagnoseResponse;
 use cctui_proto::drafts::{Draft, DraftList, PutDraftRequest};
@@ -26,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::ClientError;
-use crate::usage::{AccountUsageEntry, PoolUsageView};
+use crate::usage::AccountUsageEntry;
 
 /// Envoy strips `ETag` off responses it compresses; the server mirrors it here.
 const ETAG_MIRROR: &str = "x-etag";
@@ -182,72 +175,6 @@ pub struct LinkedFileOwner {
     pub machine_id: String,
 }
 
-/// One enrolled dispatcher, as `GET /dispatchers` reports it.
-///
-/// Mirrors `cctui-server`'s `DispatcherInfo`, which lives in the server crate:
-/// the TUI cannot depend on it, and a reader only needs these fields.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct Dispatcher {
-    pub id: String,
-    pub name: String,
-    /// `kubernetes` | `docker` | `http`, as the binary reported at enroll.
-    pub kind: String,
-    pub liveness: cctui_proto::models::MachineLiveness,
-    /// A live socket is registered right now, which `liveness` alone cannot say.
-    pub connected: bool,
-    pub last_seen_at: chrono::DateTime<chrono::Utc>,
-    #[serde(default)]
-    pub default_account: Option<String>,
-    #[serde(default)]
-    pub default_pool: Option<String>,
-}
-
-/// What `POST /dispatcher/enroll` takes.
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct EnrollDispatcher {
-    pub name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub kind: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub account: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pool: Option<String>,
-    /// Ask for a key that never expires; refused unless the credential is a
-    /// sign-in holding all of the account's scopes.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub permanent: bool,
-}
-
-/// The one-shot reply to an enrollment.
-#[derive(Debug, Clone, Deserialize)]
-pub struct EnrolledDispatcher {
-    pub dispatcher_id: String,
-    /// Shown once and never persisted: the server keeps only a hash.
-    pub dispatcher_key: String,
-    /// When the key stops working; `None` never expires.
-    #[serde(default)]
-    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
-}
-
-impl EnrolledDispatcher {
-    /// The line to show when the key will expire, as the enroll CLIs print it.
-    #[must_use]
-    pub fn expiry_warning(&self) -> Option<String> {
-        self.expires_at.map(|at| cctui_proto::api::enroll::expiry_warning("dispatcher", at))
-    }
-}
-
-/// A rename or a rebind; an omitted field is left alone.
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct UpdateDispatcher {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub account: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pool: Option<String>,
-}
-
 /// Typed REST client. Every URL is built from
 /// `cctui_proto::api::routes::ROUTES`, so a renamed path cannot strand it.
 pub struct Client {
@@ -368,6 +295,30 @@ impl Client {
         Ok(())
     }
 
+    /// Posts `files` after whatever `form` already carries.
+    async fn upload<R: DeserializeOwned>(
+        &self,
+        route: &'static Route,
+        params: &[(&str, &str)],
+        mut form: reqwest::multipart::Form,
+        files: Vec<UploadFile>,
+    ) -> Result<R, ClientError> {
+        for file in files {
+            let part = reqwest::multipart::Part::bytes(file.bytes).file_name(file.name);
+            form = form.part("files", part);
+        }
+        let resp = self
+            .http
+            .post(self.url_for(route, params))
+            .bearer_auth(&self.token)
+            .multipart(form)
+            .timeout(UPLOAD_TIMEOUT)
+            .send()
+            .await
+            .map_err(|source| ClientError::Transport { route: route.id, source })?;
+        decode_body(route.id, check_status(route.id, resp).await?).await
+    }
+
     // --- generic, by route id ---
 
     /// `GET` any route by id. An empty body decodes to `Value::Null`.
@@ -415,17 +366,15 @@ impl Client {
         self.json(Self::route(route_id)?, params, &[], None).await
     }
 
-    /// `POST` any route by id, deserialized into `R`.
-    pub async fn post_as<B: Serialize + Sync, R: DeserializeOwned>(
+    /// Sends `body` to any route by id, deserialized into `R`.
+    pub async fn send_as<B: Serialize + Sync, R: DeserializeOwned>(
         &self,
         route_id: &str,
         params: &[(&str, &str)],
         body: &B,
     ) -> Result<R, ClientError> {
         let route = Self::route(route_id)?;
-        let body = serde_json::to_value(body)
-            .map_err(|source| ClientError::Decode { route: route.id, source })?;
-        self.json(route, params, &[], Some(&body)).await
+        self.json(route, params, &[], Some(&to_value(route.id, body)?)).await
     }
 
     // --- named routes ---
@@ -481,11 +430,10 @@ impl Client {
         effort: Option<&str>,
     ) -> Result<(), ClientError> {
         let route = Self::route("post_sessions_by_id_set_model")?;
-        let body = serde_json::to_value(SetModelRequest {
-            model: model.map(str::to_owned),
-            effort: effort.map(str::to_owned),
-        })
-        .map_err(|source| ClientError::Decode { route: route.id, source })?;
+        let body = to_value(
+            route.id,
+            &SetModelRequest { model: model.map(str::to_owned), effort: effort.map(str::to_owned) },
+        )?;
         self.unit(route, &[("id", session_id)], Some(&body)).await
     }
 
@@ -497,22 +445,7 @@ impl Client {
         session_id: &str,
         request: &ForkRequest,
     ) -> Result<ForkResponse, ClientError> {
-        let route = Self::route("post_sessions_by_id_fork")?;
-        let body = serde_json::to_value(request)
-            .map_err(|source| ClientError::Decode { route: route.id, source })?;
-        self.json(route, &[("id", session_id)], &[], Some(&body)).await
-    }
-
-    /// The dispatch targets a spawn can pick, `GET /sessions/dispatchers`.
-    pub async fn spawn_dispatchers(&self) -> Result<Vec<String>, ClientError> {
-        self.json(Self::route("get_sessions_dispatchers")?, &[], &[], None).await
-    }
-
-    /// Hand a job to a dispatcher. The body is
-    /// `cctui_clientcore::dispatch::build_dispatch_body`, shared with the web
-    /// UI, so it is passed through as built.
-    pub async fn dispatch(&self, body: &Value) -> Result<DispatchResponse, ClientError> {
-        self.json(Self::route("post_sessions_dispatch")?, &[], &[], Some(body)).await
+        self.send_as("post_sessions_by_id_fork", &[("id", session_id)], request).await
     }
 
     /// Resume an exited session. The server re-mints the gateway env, so the
@@ -558,71 +491,9 @@ impl Client {
         self.json(Self::route("get_machines_resources")?, &[], &[], None).await
     }
 
-    /// Token totals across the rolling windows. `tz_offset` is the caller's
-    /// `Date.getTimezoneOffset()` equivalent — minutes to subtract from UTC —
-    /// which anchors `today` to the local calendar day.
-    pub async fn session_token_stats(
-        &self,
-        tz_offset: i32,
-    ) -> Result<TokenUsageWindows, ClientError> {
-        self.json(
-            Self::route("get_sessions_stats_tokens")?,
-            &[],
-            &[("tz_offset", tz_offset.to_string())],
-            None,
-        )
-        .await
-    }
-
-    /// Tokens over time, per model and per hour-of-week, over the last `days`.
-    pub async fn session_usage_analytics(
-        &self,
-        days: u32,
-        tz_offset: i32,
-    ) -> Result<UsageAnalytics, ClientError> {
-        self.json(
-            Self::route("get_sessions_stats_usage")?,
-            &[],
-            &[("days", days.to_string()), ("tz_offset", tz_offset.to_string())],
-            None,
-        )
-        .await
-    }
-
-    /// Dollars and tokens lost to prompt-cache busts, per local day.
-    pub async fn cache_loss(
-        &self,
-        days: u32,
-        tz_offset: i32,
-    ) -> Result<Vec<DailyCacheLoss>, ClientError> {
-        self.json(
-            Self::route("get_sessions_stats_cache_busts")?,
-            &[],
-            &[("days", days.to_string()), ("tz_offset", tz_offset.to_string())],
-            None,
-        )
-        .await
-    }
-
-    /// The session's Langfuse cost rollup. Errors when the sink is
-    /// unconfigured, so the caller hides the cost line rather than showing a
-    /// zero.
-    pub async fn session_langfuse(
-        &self,
-        session_id: &str,
-    ) -> Result<LangfuseSessionUsage, ClientError> {
-        self.json(Self::route("get_sessions_by_id_langfuse")?, &[("id", session_id)], &[], None)
-            .await
-    }
-
     /// Usage windows of every provider credential the caller owns, in one call.
     pub async fn accounts_usage(&self) -> Result<Vec<AccountUsageEntry>, ClientError> {
         self.json(Self::route("get_accounts_usage")?, &[], &[], None).await
-    }
-
-    /// Every pool's windows aggregated per provider family.
-    pub async fn account_pools_usage(&self) -> Result<Vec<PoolUsageView>, ClientError> {
-        self.json(Self::route("get_account_pools_usage")?, &[], &[], None).await
     }
 
     /// A session's per-family account bindings.
@@ -651,153 +522,6 @@ impl Client {
         .await
     }
 
-    /// Enrolled dispatchers with their liveness.
-    pub async fn dispatchers(&self) -> Result<Vec<Dispatcher>, ClientError> {
-        self.json(Self::route("get_dispatchers")?, &[], &[], None).await
-    }
-
-    /// Enroll a dispatcher. The reply carries the key ONCE; it is never stored
-    /// server-side beyond a hash, so a caller that loses it must re-enroll.
-    pub async fn enroll_dispatcher(
-        &self,
-        request: &EnrollDispatcher,
-    ) -> Result<EnrolledDispatcher, ClientError> {
-        let route = Self::route("post_dispatcher_enroll")?;
-        let body = serde_json::to_value(request)
-            .map_err(|source| ClientError::Decode { route: route.id, source })?;
-        self.json(route, &[], &[], Some(&body)).await
-    }
-
-    /// Rename a dispatcher or rebind its default account/pool.
-    pub async fn update_dispatcher(
-        &self,
-        id: &str,
-        request: &UpdateDispatcher,
-    ) -> Result<Dispatcher, ClientError> {
-        let route = Self::route("patch_dispatchers_by_id")?;
-        let body = serde_json::to_value(request)
-            .map_err(|source| ClientError::Decode { route: route.id, source })?;
-        self.json(route, &[("id", id)], &[], Some(&body)).await
-    }
-
-    pub async fn delete_dispatcher(&self, id: &str) -> Result<(), ClientError> {
-        self.unit(Self::route("delete_dispatchers_by_id")?, &[("id", id)], None).await
-    }
-
-    // --- instance status and the server's own self-update ---
-
-    /// Server version, build and deployment state. The deployment fields are
-    /// only filled in for an authenticated caller.
-    pub async fn version(&self) -> Result<crate::instance::VersionInfo, ClientError> {
-        self.json(Self::route("get_version")?, &[], &[], None).await
-    }
-
-    /// Release notes of every upstream release newer than this server.
-    pub async fn version_changelog(&self) -> Result<crate::instance::Changelog, ClientError> {
-        self.json(Self::route("get_version_changelog")?, &[], &[], None).await
-    }
-
-    /// Probe upstream now instead of waiting out the background interval.
-    pub async fn refresh_version(&self) -> Result<(), ClientError> {
-        self.unit(Self::route("post_version_refresh")?, &[], None).await
-    }
-
-    /// Launch the deployment's self-update. Admin-scoped server-side.
-    pub async fn self_update(&self) -> Result<crate::instance::SelfUpdateLaunch, ClientError> {
-        self.json(Self::route("post_version_self_update")?, &[], &[], None).await
-    }
-
-    /// The most recent update-hook run, or `None` when the deployment has never
-    /// run one.
-    pub async fn self_update_status(
-        &self,
-    ) -> Result<Option<crate::instance::SelfUpdateRun>, ClientError> {
-        self.json(Self::route("get_version_self_update")?, &[], &[], None).await
-    }
-
-    // --- accounts, pools and redirects ---
-
-    /// The caller's account identities with their provider credentials.
-    pub async fn accounts(&self) -> Result<Vec<crate::accounts::Account>, ClientError> {
-        self.json(Self::route("get_accounts")?, &[], &[], None).await
-    }
-
-    /// Rename, re-glyph, or change an account's pool eligibility/weight.
-    pub async fn update_account(
-        &self,
-        id: &str,
-        request: &crate::accounts::UpdateAccount,
-    ) -> Result<(), ClientError> {
-        let route = Self::route("patch_accounts_by_id")?;
-        let body = serde_json::to_value(request)
-            .map_err(|source| ClientError::Decode { route: route.id, source })?;
-        self.unit(route, &[("id", id)], Some(&body)).await
-    }
-
-    /// Claim a usage-limit reset. `provider_id` is the provider-row id, not the
-    /// account's.
-    pub async fn limit_reset(
-        &self,
-        provider_id: &str,
-        request: &crate::accounts::LimitResetRequest,
-    ) -> Result<crate::accounts::LimitResetOutcome, ClientError> {
-        let route = Self::route("post_accounts_by_id_limit_reset")?;
-        let body = serde_json::to_value(request)
-            .map_err(|source| ClientError::Decode { route: route.id, source })?;
-        self.json(route, &[("id", provider_id)], &[], Some(&body)).await
-    }
-
-    /// The caller's live redirect rules.
-    pub async fn redirects(&self) -> Result<Vec<crate::accounts::AccountRedirect>, ClientError> {
-        self.json(Self::route("get_redirects")?, &[], &[], None).await
-    }
-
-    /// Point this account's launches at another account for one family.
-    pub async fn put_account_redirect(
-        &self,
-        id: &str,
-        request: &crate::accounts::PutRedirect,
-    ) -> Result<(), ClientError> {
-        let route = Self::route("put_accounts_by_id_redirect")?;
-        let body = serde_json::to_value(request)
-            .map_err(|source| ClientError::Decode { route: route.id, source })?;
-        self.unit(route, &[("id", id)], Some(&body)).await
-    }
-
-    pub async fn delete_redirect(&self, id: &str) -> Result<(), ClientError> {
-        self.unit(Self::route("delete_redirects_by_id")?, &[("id", id)], None).await
-    }
-
-    /// The caller's account pools with their membership.
-    pub async fn account_pools(&self) -> Result<Vec<crate::accounts::AccountPool>, ClientError> {
-        self.json(Self::route("get_account_pools")?, &[], &[], None).await
-    }
-
-    pub async fn create_account_pool(
-        &self,
-        request: &crate::accounts::CreatePool,
-    ) -> Result<crate::accounts::AccountPool, ClientError> {
-        let route = Self::route("post_account_pools")?;
-        let body = serde_json::to_value(request)
-            .map_err(|source| ClientError::Decode { route: route.id, source })?;
-        self.json(route, &[], &[], Some(&body)).await
-    }
-
-    pub async fn update_account_pool(
-        &self,
-        id: &str,
-        request: &crate::accounts::UpdatePool,
-    ) -> Result<(), ClientError> {
-        let route = Self::route("patch_account_pools_by_id")?;
-        let body = serde_json::to_value(request)
-            .map_err(|source| ClientError::Decode { route: route.id, source })?;
-        self.unit(route, &[("id", id)], Some(&body)).await
-    }
-
-    pub async fn delete_account_pool(&self, id: &str) -> Result<(), ClientError> {
-        self.unit(Self::route("delete_account_pools_by_id")?, &[("id", id)], None).await
-    }
-
     /// Every label the caller owns.
     pub async fn labels(&self) -> Result<Vec<Label>, ClientError> {
         let resp: LabelListResponse = self.json(Self::route("get_labels")?, &[], &[], None).await?;
@@ -807,15 +531,17 @@ impl Client {
     /// Get-or-create by name: the server returns the existing label when the
     /// name is taken, so a duplicate create is not an error.
     pub async fn create_label(&self, name: &str, color: &str) -> Result<Label, ClientError> {
-        let route = Self::route("post_labels")?;
-        let body = serde_json::to_value(CreateLabelRequest {
-            name: name.to_owned(),
-            color: color.to_owned(),
-            session_id: None,
-            machine_id: None,
-        })
-        .map_err(|source| ClientError::Decode { route: route.id, source })?;
-        self.json(route, &[], &[], Some(&body)).await
+        self.send_as(
+            "post_labels",
+            &[],
+            &CreateLabelRequest {
+                name: name.to_owned(),
+                color: color.to_owned(),
+                session_id: None,
+                machine_id: None,
+            },
+        )
+        .await
     }
 
     /// Rename or recolor; an omitted field is left alone.
@@ -825,10 +551,7 @@ impl Client {
         name: Option<String>,
         color: Option<String>,
     ) -> Result<Label, ClientError> {
-        let route = Self::route("patch_labels_by_id")?;
-        let body = serde_json::to_value(UpdateLabelRequest { name, color })
-            .map_err(|source| ClientError::Decode { route: route.id, source })?;
-        self.json(route, &[("id", id)], &[], Some(&body)).await
+        self.send_as("patch_labels_by_id", &[("id", id)], &UpdateLabelRequest { name, color }).await
     }
 
     pub async fn delete_label(&self, id: &str) -> Result<(), ClientError> {
@@ -837,8 +560,7 @@ impl Client {
 
     pub async fn attach_label(&self, session_id: &str, label_id: &str) -> Result<(), ClientError> {
         let route = Self::route("post_sessions_by_id_labels")?;
-        let body = serde_json::to_value(AttachLabelRequest { label_id: label_id.to_owned() })
-            .map_err(|source| ClientError::Decode { route: route.id, source })?;
+        let body = to_value(route.id, &AttachLabelRequest { label_id: label_id.to_owned() })?;
         self.unit(route, &[("id", session_id)], Some(&body)).await
     }
 
@@ -857,15 +579,13 @@ impl Client {
         enabled: bool,
     ) -> Result<(), ClientError> {
         let route = Self::route("post_sessions_by_id_auto_approve")?;
-        let body = serde_json::to_value(AutoApproveRequest { enabled })
-            .map_err(|source| ClientError::Decode { route: route.id, source })?;
+        let body = to_value(route.id, &AutoApproveRequest { enabled })?;
         self.unit(route, &[("id", session_id)], Some(&body)).await
     }
 
     pub async fn rename_session(&self, session_id: &str, name: &str) -> Result<(), ClientError> {
         let route = Self::route("patch_sessions_by_id")?;
-        let body = serde_json::to_value(RenameRequest { name: name.to_owned() })
-            .map_err(|source| ClientError::Decode { route: route.id, source })?;
+        let body = to_value(route.id, &RenameRequest { name: name.to_owned() })?;
         self.unit(route, &[("id", session_id)], Some(&body)).await
     }
 
@@ -903,21 +623,8 @@ impl Client {
         let route = Self::route("post_sessions_spawn")?;
         let json = serde_json::to_string(request)
             .map_err(|source| ClientError::Decode { route: route.id, source })?;
-        let mut form = reqwest::multipart::Form::new().text("request", json);
-        for file in files {
-            let part = reqwest::multipart::Part::bytes(file.bytes).file_name(file.name);
-            form = form.part("files", part);
-        }
-        let resp = self
-            .http
-            .post(self.url_for(route, &[]))
-            .bearer_auth(&self.token)
-            .multipart(form)
-            .timeout(UPLOAD_TIMEOUT)
-            .send()
-            .await
-            .map_err(|source| ClientError::Transport { route: route.id, source })?;
-        decode_body(route.id, check_status(route.id, resp).await?).await
+        let form = reqwest::multipart::Form::new().text("request", json);
+        self.upload(route, &[], form, files).await
     }
 
     /// The caller's settings blob. The TUI reads it and never writes it back.
@@ -944,21 +651,8 @@ impl Client {
         files: Vec<UploadFile>,
     ) -> Result<StageFilesResponse, ClientError> {
         let route = Self::route("post_sessions_by_id_files")?;
-        let mut form = reqwest::multipart::Form::new();
-        for file in files {
-            let part = reqwest::multipart::Part::bytes(file.bytes).file_name(file.name.clone());
-            form = form.part("files", part);
-        }
-        let resp = self
-            .http
-            .post(self.url_for(route, &[("id", session_id)]))
-            .bearer_auth(&self.token)
-            .multipart(form)
-            .timeout(UPLOAD_TIMEOUT)
-            .send()
-            .await
-            .map_err(|source| ClientError::Transport { route: route.id, source })?;
-        decode_body(route.id, check_status(route.id, resp).await?).await
+        let form = reqwest::multipart::Form::new();
+        self.upload(route, &[("id", session_id)], form, files).await
     }
 
     /// Read one agent-linked file on a machine. Refusals come back as data, not
@@ -978,25 +672,7 @@ impl Client {
             .query(&[("path", path), ("session_id", session_id)])
             .send()
             .await;
-        // Status 0 is the viewer's "network" wording, matching the webui.
-        let Ok(resp) = resp else { return Ok(FileRead::Refused(FileRefusal::network())) };
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Ok(FileRead::Refused(FileRefusal::parse(status.as_u16(), &body)));
-        }
-        let content_type = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or_default()
-            .to_owned();
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|source| ClientError::Transport { route: route.id, source })?
-            .to_vec();
-        Ok(FileRead::Ok { content_type, bytes })
+        read_blob(route.id, resp, "").await
     }
 
     /// Any route that answers with a binary body. Refusals come back as data,
@@ -1010,24 +686,7 @@ impl Client {
     ) -> Result<FileRead, ClientError> {
         let route = Self::route(route_id)?;
         let resp = self.http.get(self.url_for(route, params)).bearer_auth(&self.token).send().await;
-        let Ok(resp) = resp else { return Ok(FileRead::Refused(FileRefusal::network())) };
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Ok(FileRead::Refused(FileRefusal::parse(status.as_u16(), &body)));
-        }
-        let content_type = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or(fallback_type)
-            .to_owned();
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|source| ClientError::Transport { route: route.id, source })?
-            .to_vec();
-        Ok(FileRead::Ok { content_type, bytes })
+        read_blob(route.id, resp, fallback_type).await
     }
 
     /// Which session and machine linked `path`, when this session did not.
@@ -1068,7 +727,6 @@ impl Client {
         }
     }
 
-    /// Save a draft. Empty text deletes the row, as the route documents.
     /// Replaces the settings blob. `PUT /settings` is a replace, so the caller
     /// must send the whole blob it read, patched — never just its own keys —
     /// and the `revision` of that read. A write in between is a `409`.
@@ -1078,10 +736,7 @@ impl Client {
         data: Value,
         revision: Option<String>,
     ) -> Result<SettingsPayload, ClientError> {
-        let route = Self::route("put_settings")?;
-        let body = serde_json::to_value(SettingsPayload { version, data, revision })
-            .map_err(|source| ClientError::Decode { route: route.id, source })?;
-        self.json(route, &[], &[], Some(&body)).await
+        self.send_as("put_settings", &[], &SettingsPayload { version, data, revision }).await
     }
 
     /// Full-text session search. `q` is the raw query: the server parses it with
@@ -1153,16 +808,13 @@ impl Client {
         &self,
         payload: &cctui_proto::drafts::SpawnMemoryPayload,
     ) -> Result<cctui_proto::drafts::SpawnMemoryPayload, ClientError> {
-        let route = Self::route("put_spawn_memory")?;
-        let body = serde_json::to_value(payload)
-            .map_err(|source| ClientError::Decode { route: route.id, source })?;
-        self.json(route, &[], &[], Some(&body)).await
+        self.send_as("put_spawn_memory", &[], payload).await
     }
 
+    /// Save a draft. Empty text deletes the row, as the route documents.
     pub async fn put_draft(&self, key: &str, text: &str) -> Result<(), ClientError> {
         let route = Self::route("put_drafts_by_*key")?;
-        let body = serde_json::to_value(PutDraftRequest { text: text.to_owned() })
-            .map_err(|source| ClientError::Decode { route: route.id, source })?;
+        let body = to_value(route.id, &PutDraftRequest { text: text.to_owned() })?;
         self.unit(route, &[("*key", key)], Some(&body)).await
     }
 
@@ -1194,110 +846,6 @@ impl Client {
     pub async fn unpin_message(&self, session_id: &str, seq: i64) -> Result<(), ClientError> {
         let route = Self::route("delete_sessions_by_id_pins_by_seq")?;
         self.unit(route, &[("id", session_id), ("seq", &seq.to_string())], None).await
-    }
-
-    /// A page of the caller's bookmarks, newest first. `before` is the
-    /// `created_at` of the last row of the previous page.
-    pub async fn list_bookmarks(
-        &self,
-        q: &str,
-        before: Option<chrono::DateTime<chrono::Utc>>,
-        limit: i64,
-    ) -> Result<Vec<Bookmark>, ClientError> {
-        let mut query = vec![("limit", limit.to_string())];
-        if !q.trim().is_empty() {
-            query.push(("q", q.to_owned()));
-        }
-        if let Some(before) = before {
-            query.push(("before", before.to_rfc3339()));
-        }
-        self.json(Self::route("get_bookmarks")?, &[], &query, None).await
-    }
-
-    /// Save a message as a bookmark. The body is a snapshot, so the row
-    /// outlives both the message and its session.
-    pub async fn create_bookmark(&self, draft: &CreateBookmark) -> Result<Bookmark, ClientError> {
-        let route = Self::route("post_bookmarks")?;
-        let body = serde_json::to_value(draft)
-            .map_err(|source| ClientError::Decode { route: route.id, source })?;
-        self.json(route, &[], &[], Some(&body)).await
-    }
-
-    /// Edit a bookmark's title and note; the snapshot itself is immutable.
-    pub async fn update_bookmark(
-        &self,
-        id: &str,
-        title: &str,
-        note: Option<&str>,
-    ) -> Result<Bookmark, ClientError> {
-        let body = serde_json::json!({ "title": title, "note": note });
-        self.json(Self::route("patch_bookmarks_by_id")?, &[("id", id)], &[], Some(&body)).await
-    }
-
-    pub async fn delete_bookmark(&self, id: &str) -> Result<(), ClientError> {
-        self.unit(Self::route("delete_bookmarks_by_id")?, &[("id", id)], None).await
-    }
-
-    /// The caller's spawn profiles, in their stored order.
-    pub async fn profiles(&self) -> Result<Vec<SessionProfile>, ClientError> {
-        self.json(Self::route("get_profiles")?, &[], &[], None).await
-    }
-
-    pub async fn create_profile(
-        &self,
-        body: &CreateProfileRequest,
-    ) -> Result<SessionProfile, ClientError> {
-        let route = Self::route("post_profiles")?;
-        self.json(route, &[], &[], Some(&to_value(route.id, body)?)).await
-    }
-
-    pub async fn update_profile(
-        &self,
-        id: &str,
-        body: &UpdateProfileRequest,
-    ) -> Result<SessionProfile, ClientError> {
-        let route = Self::route("patch_profiles_by_id")?;
-        self.json(route, &[("id", id)], &[], Some(&to_value(route.id, body)?)).await
-    }
-
-    pub async fn delete_profile(&self, id: &str) -> Result<(), ClientError> {
-        self.unit(Self::route("delete_profiles_by_id")?, &[("id", id)], None).await
-    }
-
-    /// Store a new order; the server answers with the reordered list.
-    pub async fn reorder_profiles(
-        &self,
-        ids: Vec<uuid::Uuid>,
-    ) -> Result<Vec<SessionProfile>, ClientError> {
-        let route = Self::route("put_profiles_order")?;
-        let body = to_value(route.id, &ReorderProfilesRequest { ids })?;
-        self.json(route, &[], &[], Some(&body)).await
-    }
-
-    /// Replace a draft session's stored payload — the autosave and the edit.
-    pub async fn update_draft(
-        &self,
-        session_id: &str,
-        body: &SpawnRequest,
-    ) -> Result<SpawnResponse, ClientError> {
-        let route = Self::route("put_sessions_by_id_draft")?;
-        self.json(route, &[("id", session_id)], &[], Some(&to_value(route.id, body)?)).await
-    }
-
-    /// Launch a draft. `env` is entered at launch and never stored in the draft.
-    pub async fn launch_draft(
-        &self,
-        session_id: &str,
-        env: &std::collections::BTreeMap<String, String>,
-    ) -> Result<SpawnResponse, ClientError> {
-        let route = Self::route("post_sessions_by_id_launch")?;
-        let body = serde_json::json!({ "env": env });
-        self.json(route, &[("id", session_id)], &[], Some(&body)).await
-    }
-
-    pub async fn discard_draft(&self, session_id: &str) -> Result<(), ClientError> {
-        let route = Self::route("post_sessions_by_id_discard")?;
-        self.unit(route, &[("id", session_id)], Some(&serde_json::json!({}))).await
     }
 
     /// Revoke the key this client authenticates with (`cctui logout --revoke`).
@@ -1343,6 +891,29 @@ async fn check_status(
     }
 }
 
+/// Status 0 is the viewer's "network" wording, matching the webui.
+async fn read_blob(
+    route: &'static str,
+    resp: reqwest::Result<reqwest::Response>,
+    fallback_type: &str,
+) -> Result<FileRead, ClientError> {
+    let Ok(resp) = resp else { return Ok(FileRead::Refused(FileRefusal::network())) };
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Ok(FileRead::Refused(FileRefusal::parse(status.as_u16(), &body)));
+    }
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or(fallback_type)
+        .to_owned();
+    let bytes =
+        resp.bytes().await.map_err(|source| ClientError::Transport { route, source })?.to_vec();
+    Ok(FileRead::Ok { content_type, bytes })
+}
+
 /// An empty body decodes as `null`, so routes that answer `204` still work.
 async fn decode_body<R: DeserializeOwned>(
     route: &'static str,
@@ -1359,24 +930,9 @@ fn truncate(body: &str) -> String {
         .nth(MAX)
         .map_or_else(|| body.to_owned(), |(cut, _)| format!("{}…", &body[..cut]))
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn an_enrollment_warns_only_when_its_key_expires() {
-        let old = r#"{"dispatcher_id":"d","dispatcher_key":"k","server_version":"x"}"#;
-        let permanent: EnrolledDispatcher = serde_json::from_str(old).unwrap();
-        assert_eq!(permanent.expiry_warning(), None);
-
-        let new =
-            r#"{"dispatcher_id":"d","dispatcher_key":"k","expires_at":"2027-01-02T03:04:05Z"}"#;
-        let expiring: EnrolledDispatcher = serde_json::from_str(new).unwrap();
-        let line = expiring.expiry_warning().expect("an expiring key warns");
-        assert!(line.contains("2027-01-02T03:04:05Z"), "{line}");
-        assert!(line.contains("permanent dispatcher"), "{line}");
-    }
 
     fn test_client(base_url: &str, token: &str) -> Client {
         cctui_tls::install_crypto_provider();

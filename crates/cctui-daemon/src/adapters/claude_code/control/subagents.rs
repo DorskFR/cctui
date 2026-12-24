@@ -46,19 +46,7 @@ impl Driver {
     /// it persists like any other name and a sidecarless subagent keeps the
     /// 6-char-id fallback.
     pub(super) fn subagent_name_status(agent_id: &str, name: String) -> AdapterEvent {
-        AdapterEvent::Status {
-            local_id: agent_id.to_owned(),
-            tempo: None,
-            state: None,
-            detail: None,
-            activity: None,
-            name: Some(name),
-            intent: None,
-            model: None,
-            effort: None,
-            permission_mode: None,
-            children: Vec::new(),
-        }
+        crate::adapters::StatusFields { name: Some(name), ..Default::default() }.event(agent_id)
     }
 
     /// Discover and tail Task-tool subagents for every live parent session.
@@ -162,14 +150,15 @@ impl Driver {
             .map(|(id, _)| id.clone())
             .collect();
         for agent_id in done {
-            self.subagents.remove(&agent_id);
-            self.ended_subagents.insert(agent_id.clone());
-            self.emit(AdapterEvent::SessionEnded {
-                local_id: agent_id,
-                reason: EndReason::Completed,
-            })
-            .await;
+            self.end_subagent(agent_id).await;
         }
+    }
+
+    async fn end_subagent(&mut self, agent_id: String) {
+        self.subagents.remove(&agent_id);
+        self.ended_subagents.insert(agent_id.clone());
+        self.emit(AdapterEvent::SessionEnded { local_id: agent_id, reason: EndReason::Completed })
+            .await;
     }
 
     /// End any still-tracked subagents whose parent has left the roster — a
@@ -183,13 +172,7 @@ impl Driver {
             .map(|(id, _)| id.clone())
             .collect();
         for agent_id in orphans {
-            self.subagents.remove(&agent_id);
-            self.ended_subagents.insert(agent_id.clone());
-            self.emit(AdapterEvent::SessionEnded {
-                local_id: agent_id,
-                reason: EndReason::Completed,
-            })
-            .await;
+            self.end_subagent(agent_id).await;
         }
     }
 }

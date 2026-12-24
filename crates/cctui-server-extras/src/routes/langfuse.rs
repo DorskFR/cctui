@@ -18,7 +18,7 @@ pub async fn session_langfuse<S: ExtrasContext>(
     Path(session_id): Path<String>,
 ) -> Result<Json<LangfuseSessionUsage>, AppError> {
     let Some(client) = state.langfuse() else {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "langfuse not configured"));
+        return Err(AppError::not_found("langfuse not configured"));
     };
     match client.session_usage(&session_id).await {
         Ok(usage) => Ok(Json(usage)),

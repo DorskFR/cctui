@@ -7,11 +7,11 @@
 	// badge — a small arrow whose tooltip lists every move with its cause.
 	// A session that never moved renders nothing, so the marker means exactly
 	// one thing.
-	let { sessionId, enabled = true }: { sessionId: string; enabled?: boolean } = $props();
+	let { sessionId }: { sessionId: string } = $props();
 
 	const rebinds = useSessionRebinds(
 		() => sessionId,
-		() => enabled && !!sessionId,
+		() => !!sessionId,
 	);
 	const moves = $derived(rebinds.data ?? []);
 	const reasonLabel = (reason: string) => {

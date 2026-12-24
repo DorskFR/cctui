@@ -1,12 +1,8 @@
 //! Capability checks and atomic reservations for child execution trees.
-use crate::context::DispatchCore;
 use axum::http::StatusCode;
 use cctui_proto::adapter::PermissionMode;
 use cctui_proto::api::{SpawnCapability, SpawnChildRequest};
 use cctui_server_kernel::error::AppError;
-fn deny(code: StatusCode, msg: impl Into<String>) -> AppError {
-    AppError::new(code, msg)
-}
 /// What the parent's tree has already consumed when a child is requested.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Usage {
@@ -256,8 +252,8 @@ pub async fn reserve_child(
         .await?
         .saturating_add(pending_child_count(&mut *tx, parent_id).await?);
     let authorized = authorize(cap, req, &usage).map_err(|d| match d {
-        Denied::BadRequest(_) => deny(StatusCode::BAD_REQUEST, d.to_string()),
-        _ => deny(StatusCode::FORBIDDEN, d.to_string()),
+        Denied::BadRequest(_) => AppError::new(StatusCode::BAD_REQUEST, d.to_string()),
+        _ => AppError::new(StatusCode::FORBIDDEN, d.to_string()),
     })?;
     let child_cap = cap.map_or_else(SpawnCapability::machine_default, |c| {
         c.inherited(parent_id, authorized.budget_usd, Some(authorized.permission_mode))
@@ -320,25 +316,3 @@ impl ChildCount for ExecutionChildCount {
 
 #[cfg(test)]
 mod tests;
-
-pub use cctui_server_kernel::dispatch_types::ChildSlots;
-
-/// Count registered and pending execution children without workspace storage.
-pub async fn child_slots(
-    state: &impl crate::child_exec::ChildExecutionContext,
-    session_id: &str,
-) -> Result<Option<ChildSlots>, sqlx::Error> {
-    let Some(cap) =
-        crate::child_exec::capability_for(state, session_id).await.filter(|cap| !cap.is_empty())
-    else {
-        return Ok(None);
-    };
-    let mut conn = state.child_state().pool().acquire().await?;
-    let live = state.live_child_count(&mut conn, session_id).await?;
-    let pending = pending_child_count(&mut *conn, session_id).await?;
-    Ok(Some(ChildSlots {
-        used: live.saturating_add(pending),
-        max: cap.max_children,
-        depth_left: cap.max_depth,
-    }))
-}

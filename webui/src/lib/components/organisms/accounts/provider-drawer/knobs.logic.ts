@@ -184,15 +184,6 @@ export function overriddenCount(settings: Record<string, unknown>, knobs: Knob[]
 	return knobs.filter((k) => getKnob(settings, k) !== '').length;
 }
 
-export function clearKnobs(
-	settings: Record<string, unknown>,
-	knobs: Knob[]
-): Record<string, unknown> {
-	let next = settings;
-	for (const k of knobs) next = setKnob(next, k, '');
-	return next;
-}
-
 export function applyPreset(
 	settings: Record<string, unknown>,
 	preset: Preset | undefined,

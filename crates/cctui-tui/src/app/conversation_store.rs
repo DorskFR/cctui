@@ -6,6 +6,8 @@
 
 use std::collections::HashSet;
 
+pub use cctui_client::Page as PageRequest;
+
 use super::state::{ConversationLine, LineKind, LineStatus};
 
 pub const PAGE_LIMIT: i64 = 200;
@@ -21,33 +23,6 @@ pub const MAX_STORES: usize = 24;
 /// they are refetchable by older paging, which is what the user scrolling up
 /// would do anyway.
 pub const MAX_ENTRIES: usize = 5_000;
-
-/// A `before`/`after`/`limit` window over one session's transcript.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct PageRequest {
-    /// Exclusive upper `seq` bound — page backwards.
-    pub before: Option<i64>,
-    /// Exclusive lower `seq` bound — catch up on a gap.
-    pub after: Option<i64>,
-    pub limit: Option<i64>,
-}
-
-impl PageRequest {
-    #[must_use]
-    pub const fn latest(limit: i64) -> Self {
-        Self { before: None, after: None, limit: Some(limit) }
-    }
-
-    #[must_use]
-    pub const fn before(seq: i64, limit: i64) -> Self {
-        Self { before: Some(seq), after: None, limit: Some(limit) }
-    }
-
-    #[must_use]
-    pub const fn after(seq: i64) -> Self {
-        Self { before: None, after: Some(seq), limit: None }
-    }
-}
 
 /// Which fetch a page answers. The store applies each differently.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

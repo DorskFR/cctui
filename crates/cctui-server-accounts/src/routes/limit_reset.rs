@@ -8,7 +8,6 @@
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
 use axum::{Extension, Json};
 use uuid::Uuid;
 
@@ -471,9 +470,7 @@ pub async fn limit_reset<S: AccountsHost>(
     .bind(ctx.owner_filter())
     .fetch_optional(state.kernel_pool())
     .await?;
-    let Some(provider) = provider else {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "no such account"));
-    };
+    let provider = provider.ok_or_else(|| AppError::not_found("no such account"))?;
     let out = redeem(&state, id, &provider, req.credit_id, Some(ctx.user_id)).await?;
     Ok(Json(out))
 }
@@ -493,7 +490,7 @@ pub async fn redeem(
     requested_by: Option<Uuid>,
 ) -> Result<LimitResetResponse, AppError> {
     let Some(acct) = gateway::reload_account(state, id).await else {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "no such account"));
+        return Err(AppError::not_found("no such account"));
     };
     let access_token = gateway::current_access_token(state, &acct)
         .await
@@ -503,7 +500,7 @@ pub async fn redeem(
         "openai" => claim_codex(state, &acct, &access_token, credit_id, requested_by).await?,
         "anthropic" => claim_claude(state, &acct, &access_token, credit_id, requested_by).await?,
         _ => {
-            return Err(AppError::new(StatusCode::BAD_REQUEST, "this provider has no limit reset"));
+            return Err(AppError::bad_request("this provider has no limit reset"));
         }
     };
     record(state, id, &out, requested_by, pending).await;

@@ -132,9 +132,6 @@
 		align-items: center;
 		gap: var(--sp-2);
 	}
-	.spacer {
-		flex: 1;
-	}
 	.group {
 		display: flex;
 		flex-direction: column;

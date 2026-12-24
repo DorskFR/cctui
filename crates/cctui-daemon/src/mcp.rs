@@ -111,6 +111,27 @@ fn acp_agent_ids(quote: &str) -> String {
         .join(", ")
 }
 
+/// One tool's advertisement; `properties` and `required` describe its arguments.
+fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+    with_input(json!({ "name": name, "description": description }), properties, required)
+}
+
+fn read_only_tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+    let tool = json!({
+        "name": name,
+        "description": description,
+        "annotations": { "readOnlyHint": true },
+    });
+    with_input(tool, properties, required)
+}
+
+fn with_input(mut tool: Value, properties: Value, required: &[&str]) -> Value {
+    tool["inputSchema"] =
+        json!({ "type": "object", "required": required, "additionalProperties": false });
+    tool["inputSchema"]["properties"] = properties;
+    tool
+}
+
 /// `CctuiAgent`'s `hook_rules`: what `agenttool` parses into `SpawnChildRequest`.
 fn hook_rules_schema() -> Value {
     json!({
@@ -144,9 +165,11 @@ fn hook_rules_schema() -> Value {
 /// The `CctuiAgent` input schema, as advertised to the model.
 #[must_use]
 pub fn tool_schema() -> Value {
-    json!({
-        "name": TOOL_NAME,
-        "description": "Spawn a cctui subagent session, follow it while it works, and return \
+    // readOnlyHint also makes Claude Code auto-allow the call in ask/auto; spawns are
+    // gated server-side (child policy, posture ceiling, budget).
+    read_only_tool(
+        TOOL_NAME,
+        "Spawn a cctui subagent session, follow it while it works, and return \
     its final message. The child is a real cctui session: it appears nested under this one in \
     the UI, its token usage is metered, its spend is capped, and it can be killed. Progress \
     (current tool, status, latest message) streams back while it runs. Parallel calls are \
@@ -155,95 +178,88 @@ pub fn tool_schema() -> Value {
     whose call was cut off (lost connection, expired follow window), pass only its session_id, \
     without a prompt: that returns its last finished turn's final message, or waits for the \
     turn still running.",
-        // readOnlyHint also makes Claude Code auto-allow the call in ask/auto; spawns are
-        // gated server-side (child policy, posture ceiling, budget).
-        "annotations": { "readOnlyHint": true },
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "adapter": {
-                    "type": "string",
-                    "description": format!(
-                        "Harness to run the child under, e.g. \"opencode\", \"codex\", \
-                         \"claude_code\", or an ACP agent: {}. Only the adapters this session \
-                         is permitted to spawn are accepted. Ignored when session_id is set.",
-                        acp_agent_ids("\"")
-                    ),
-                },
-                "prompt": {
-                    "type": "string",
-                    "description": "The task for the child agent (or the follow-up message \
-    when session_id is set).",
-                },
-                "session_id": {
-                    "type": "string",
-                    "description": "Session id of a child spawned earlier by this session: \
-    send `prompt` to it as a follow-up and wait for its answer instead of spawning anew. \
-    Without a prompt, reattach to it and return its answer.",
-                },
-                "model": {
-                    "type": "string",
-                    "description": "REQUIRED. Model id to run the child on — there is no \
-    account default, and a call without one is rejected. Use your own model id (your \
-    environment names it) or one CctuiUsage lists under per_model; an alias from the \
-    account's own catalog also works. Ignored when session_id is set, but still name the \
-    child's model so the call records what it is talking to.",
-                },
-                "effort": {
-                    "type": "string",
-                    "description": effort_doc(),
-                },
-                "agent_profile": {
-                    "type": "string",
-                    "description": "Named agent profile to run under, e.g. \"cctui-reviewer\" \
-    (a locked-down opencode reviewer).",
-                },
-                "permission_mode": {
-                    "type": "string",
-                    "enum": ["yolo", "auto", "ask"],
-                    "description": "Child permission posture, never more permissive than this \
-    session's own (ask < auto < yolo). Default: this session's posture.",
-                },
-                "name": {
-                    "type": "string",
-                    "description": "Display name for the child session in the UI.",
-                },
-                "budget_usd": {
-                    "type": "number",
-                    "description": "Optional dollar ceiling for this child's own spend. Must not \
-    exceed this session's ceiling when it has one; omit to inherit it (no limit by default).",
-                },
-                "cwd": {
-                    "type": "string",
-                    "description": "Working directory for the child. Defaults to this session's.",
-                },
-                "room": {
-                    "type": "string",
-                    "description": "Id or name of a room this session is in: the child joins it \
-    as it starts and is told who else is there. Its CctuiRoom posts and those of the others then \
-    reach each other directly, which makes the children you spawn this way a team.",
-                },
-                "detached": {
-                    "type": "boolean",
-                    "description": "Start a separate session of the user's own instead of a \
-    child: it has its own place in their list, the call returns at once with its session id, and \
-    its answer is not delivered here. Only when the user asked for a separate session; never to \
-    delegate work whose answer you need. The limits of this session still apply to it. Talk to \
-    it with CctuiSend and read it with CctuiHistory. Default: false.",
-                },
-                "hook_rules": hook_rules_schema(),
-                "timeout_secs": {
-                    "type": "integer",
-                    "description": "How long to wait for the child before giving up \
-    (default 1800, max 7200). Expiry is not a failure of the child: it keeps running, its \
-    work stays on disk, and it can be reattached via session_id. Raise it for work that \
-    routinely runs long. The effective window is echoed in the result.",
-                },
+        json!({
+            "adapter": {
+                "type": "string",
+                "description": format!(
+                    "Harness to run the child under, e.g. \"opencode\", \"codex\", \
+                     \"claude_code\", or an ACP agent: {}. Only the adapters this session \
+                     is permitted to spawn are accepted. Ignored when session_id is set.",
+                    acp_agent_ids("\"")
+                ),
             },
-            "required": ["model"],
-            "additionalProperties": false,
-        },
-    })
+            "prompt": {
+                "type": "string",
+                "description": "The task for the child agent (or the follow-up message \
+        when session_id is set).",
+            },
+            "session_id": {
+                "type": "string",
+                "description": "Session id of a child spawned earlier by this session: \
+        send `prompt` to it as a follow-up and wait for its answer instead of spawning anew. \
+        Without a prompt, reattach to it and return its answer.",
+            },
+            "model": {
+                "type": "string",
+                "description": "REQUIRED. Model id to run the child on — there is no \
+        account default, and a call without one is rejected. Use your own model id (your \
+        environment names it) or one CctuiUsage lists under per_model; an alias from the \
+        account's own catalog also works. Ignored when session_id is set, but still name the \
+        child's model so the call records what it is talking to.",
+            },
+            "effort": {
+                "type": "string",
+                "description": effort_doc(),
+            },
+            "agent_profile": {
+                "type": "string",
+                "description": "Named agent profile to run under, e.g. \"cctui-reviewer\" \
+        (a locked-down opencode reviewer).",
+            },
+            "permission_mode": {
+                "type": "string",
+                "enum": ["yolo", "auto", "ask"],
+                "description": "Child permission posture, never more permissive than this \
+        session's own (ask < auto < yolo). Default: this session's posture.",
+            },
+            "name": {
+                "type": "string",
+                "description": "Display name for the child session in the UI.",
+            },
+            "budget_usd": {
+                "type": "number",
+                "description": "Optional dollar ceiling for this child's own spend. Must not \
+        exceed this session's ceiling when it has one; omit to inherit it (no limit by default).",
+            },
+            "cwd": {
+                "type": "string",
+                "description": "Working directory for the child. Defaults to this session's.",
+            },
+            "room": {
+                "type": "string",
+                "description": "Id or name of a room this session is in: the child joins it \
+        as it starts and is told who else is there. Its CctuiRoom posts and those of the others then \
+        reach each other directly, which makes the children you spawn this way a team.",
+            },
+            "detached": {
+                "type": "boolean",
+                "description": "Start a separate session of the user's own instead of a \
+        child: it has its own place in their list, the call returns at once with its session id, and \
+        its answer is not delivered here. Only when the user asked for a separate session; never to \
+        delegate work whose answer you need. The limits of this session still apply to it. Talk to \
+        it with CctuiSend and read it with CctuiHistory. Default: false.",
+            },
+            "hook_rules": hook_rules_schema(),
+            "timeout_secs": {
+                "type": "integer",
+                "description": "How long to wait for the child before giving up \
+        (default 1800, max 7200). Expiry is not a failure of the child: it keeps running, its \
+        work stays on disk, and it can be reattached via session_id. Raise it for work that \
+        routinely runs long. The effective window is echoed in the result.",
+            },
+        }),
+        &["model"],
+    )
 }
 
 fn effort_doc() -> String {
@@ -260,47 +276,42 @@ fn effort_doc() -> String {
     )
 }
 
-/// The `CctuiSpeak` input schema.
 #[must_use]
 pub fn speak_tool_schema() -> Value {
-    json!({
-        "name": SPEAK_TOOL_NAME,
-        "description": "Post a voice note into this session's conversation: the text is \
+    tool(
+        SPEAK_TOOL_NAME,
+        "Post a voice note into this session's conversation: the text is \
     synthesized to speech and shown to the user as a playable audio message with its \
     transcript. Use it sparingly, for something the user should hear. Keep it short and \
     speakable: plain sentences, no markdown, no code, no URLs, no lists. With when_quiet, \
     if the user has this session in a live voice call, it is also said aloud there at the \
     next moment nobody talks; otherwise it stays the voice note it is anyway. Returns the \
     note's duration, or an error when speech is disabled or unreachable.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "text": {
-                    "type": "string",
-                    "maxLength": SPEAK_MAX_CHARS,
-                    "description": "What to say, as plain spoken prose.",
-                },
-                "voice": {
-                    "type": "string",
-                    "description": "Voice id; omit to use the instance default.",
-                },
-                "when_quiet": {
-                    "type": "boolean",
-                    "description": "Also speak up in the user's live voice call once it is quiet. At most 600 characters.",
-                },
-                "needs_user": {
-                    "type": "boolean",
-                    "description": "With when_quiet: you are blocked on the user (a question, an approval, something broken), so it goes before what others queued.",
-                },
-                "replaces": {
-                    "type": "boolean",
-                    "description": "With when_quiet: what you queued before and was not heard yet is outdated and dropped.",
-                },
+        json!({
+            "text": {
+                "type": "string",
+                "maxLength": SPEAK_MAX_CHARS,
+                "description": "What to say, as plain spoken prose.",
             },
-            "required": ["text"],
-            "additionalProperties": false,
-        },
-    })
+            "voice": {
+                "type": "string",
+                "description": "Voice id; omit to use the instance default.",
+            },
+            "when_quiet": {
+                "type": "boolean",
+                "description": "Also speak up in the user's live voice call once it is quiet. At most 600 characters.",
+            },
+            "needs_user": {
+                "type": "boolean",
+                "description": "With when_quiet: you are blocked on the user (a question, an approval, something broken), so it goes before what others queued.",
+            },
+            "replaces": {
+                "type": "boolean",
+                "description": "With when_quiet: what you queued before and was not heard yet is outdated and dropped.",
+            },
+        }),
+        &["text"],
+    )
 }
 
 /// The `CctuiUsage` input schema. No required arguments: the session id is
@@ -308,9 +319,9 @@ pub fn speak_tool_schema() -> Value {
 /// caller and can never be pointed at another session.
 #[must_use]
 pub fn usage_tool_schema() -> Value {
-    json!({
-        "name": USAGE_TOOL_NAME,
-        "description": "Report the rate limits and budget that apply to THIS session: the \
+    read_only_tool(
+        USAGE_TOOL_NAME,
+        "Report the rate limits and budget that apply to THIS session: the \
     account it is pinned to (which may be a shared or pool-elected one, not your own), that \
     account's usage windows, the caps in force, this session's dollar spend, how many of its \
     CctuiAgent child slots are used, which account a child of each adapter would run on \
@@ -318,101 +329,84 @@ pub fn usage_tool_schema() -> Value {
     could run on is currently allowed or soft-limit blocked. Use it before dispatching \
     a batch of work, and when deciding which model to give a child: a blocked model wastes the \
     whole fan-out on 429s. Returns a one-line summary followed by the full JSON.",
-        "annotations": { "readOnlyHint": true },
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "model": {
-                    "type": "string",
-                    "description": "Ask about one model instead of this session's current one. \
-    The per-model map is returned either way.",
-                },
+        json!({
+            "model": {
+                "type": "string",
+                "description": "Ask about one model instead of this session's current one. \
+        The per-model map is returned either way.",
             },
-            "required": [],
-            "additionalProperties": false,
-        },
-    })
+        }),
+        &[],
+    )
 }
 
 #[must_use]
 pub fn archive_tool_schema() -> Value {
-    json!({
-        "name": ARCHIVE_TOOL_NAME,
-        "description": "Archive a subagent session this session spawned (or one spawned \
+    tool(
+        ARCHIVE_TOOL_NAME,
+        "Archive a subagent session this session spawned (or one spawned \
     below it), freeing its CctuiAgent slot. A child that is still running is KILLED, and its \
     own children are archived with it. Only sessions in this session's own spawn tree can be \
     archived; a session the user pinned is always refused. Use it once you are done with a \
     child — finished children keep their slot until archived. Returns the archived session \
     ids and the slots now used.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "session_id": {
-                    "type": "string",
-                    "description": "Session id of the child to archive, as returned by \
-    CctuiAgent.",
-                },
+        json!({
+            "session_id": {
+                "type": "string",
+                "description": "Session id of the child to archive, as returned by \
+        CctuiAgent.",
             },
-            "required": ["session_id"],
-            "additionalProperties": false,
-        },
-    })
+        }),
+        &["session_id"],
+    )
 }
 
 #[must_use]
 pub fn detach_tool_schema() -> Value {
-    json!({
-        "name": DETACH_TOOL_NAME,
-        "description": "Let go of a child session this session spawned: it becomes the user's \
+    tool(
+        DETACH_TOOL_NAME,
+        "Let go of a child session this session spawned: it becomes the user's \
     own top-level session. It keeps running and keeps its conversation and its own children, but \
     its answer is not delivered here any more, and archiving this session leaves it alone. Only \
     a direct child can be detached, and not back again; it still counts against this session's \
     child slots until the user archives it. Use it when the user wants to go on with a child \
     themselves. Talk to it with CctuiSend afterwards.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "session_id": {
-                    "type": "string",
-                    "description": "Session id of the child to detach, as returned by \
-    CctuiAgent.",
-                },
+        json!({
+            "session_id": {
+                "type": "string",
+                "description": "Session id of the child to detach, as returned by \
+        CctuiAgent.",
             },
-            "required": ["session_id"],
-            "additionalProperties": false,
-        },
-    })
+        }),
+        &["session_id"],
+    )
 }
 
 #[must_use]
 pub fn answer_tool_schema() -> Value {
-    json!({
-        "name": ANSWER_TOOL_NAME,
-        "description": "Answer an open permission or folder-trust prompt of a direct child of \
+    tool(
+        ANSWER_TOOL_NAME,
+        "Answer an open permission or folder-trust prompt of a direct child of \
     this session. Refused unless the user allowed it, for the kind of prompt and for this \
     session; then tell the user that the prompt waits. Questions and plans are always theirs to \
     answer. The request_id is in CctuiPeers and CctuiHistory. The child's transcript records \
     that this session answered.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "session_id": { "type": "string", "description": "The child." },
-                "request_id": { "type": "string", "description": "Its open prompt." },
-                "allow": { "type": "boolean", "description": "true to allow, false to deny." },
-            },
-            "required": ["session_id", "request_id", "allow"],
-            "additionalProperties": false,
-        },
-    })
+        json!({
+            "session_id": { "type": "string", "description": "The child." },
+            "request_id": { "type": "string", "description": "Its open prompt." },
+            "allow": { "type": "boolean", "description": "true to allow, false to deny." },
+        }),
+        &["session_id", "request_id", "allow"],
+    )
 }
 
 /// `CctuiPeers`: no arguments — the roster is whatever THIS session may address,
 /// and the session id is already baked into the relay's argv.
 #[must_use]
 pub fn peers_tool_schema() -> Value {
-    json!({
-        "name": PEERS_TOOL_NAME,
-        "description": format!(
+    read_only_tool(
+        PEERS_TOOL_NAME,
+        &format!(
             "List the cctui sessions this session is allowed to talk to: its parent, its \
              children, its siblings, and any session explicitly shared with it — across machines \
              and across harnesses (claude_code, codex, opencode, ACP agents: {}). Each entry \
@@ -423,22 +417,17 @@ pub fn peers_tool_schema() -> Value {
              not on this list is refused.",
             acp_agent_ids("")
         ),
-        "annotations": { "readOnlyHint": true },
-        "inputSchema": {
-            "type": "object",
-            "properties": {},
-            "required": [],
-            "additionalProperties": false,
-        },
-    })
+        json!({}),
+        &[],
+    )
 }
 
 /// `CctuiSend`: one message into a peer's turn queue.
 #[must_use]
 pub fn send_tool_schema() -> Value {
-    json!({
-        "name": SEND_TOOL_NAME,
-        "description": "Send a message to another cctui session, on any machine and under any \
+    tool(
+        SEND_TOOL_NAME,
+        "Send a message to another cctui session, on any machine and under any \
     harness. It arrives as a turn in that session, wrapped in <cctui-peer-message> naming this \
     one as the sender, and appears in both transcripts as a peer message. This is not a \
     request/response call: the peer is a \
@@ -448,32 +437,28 @@ pub fn send_tool_schema() -> Value {
     a minute, and capped in size — send a pointer (a path, a session id), not a payload. A \
     `remote:<id>` peer lives on another cctui: the message may come back `queued` (retried until \
     the other side takes it) or held for your owner's review instead of delivered.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "session_id": {
-                    "type": "string",
-                    "description": "The peer to send to, as reported by CctuiPeers.",
-                },
-                "message": {
-                    "type": "string",
-                    "description": "What to say. Write it for another agent: state what you need \
-    and what you already know, not a greeting.",
-                },
+        json!({
+            "session_id": {
+                "type": "string",
+                "description": "The peer to send to, as reported by CctuiPeers.",
             },
-            "required": ["session_id", "message"],
-            "additionalProperties": false,
-        },
-    })
+            "message": {
+                "type": "string",
+                "description": "What to say. Write it for another agent: state what you need \
+        and what you already know, not a greeting.",
+            },
+        }),
+        &["session_id", "message"],
+    )
 }
 
 /// `CctuiHistory`: a bounded page of a peer's transcript. Reads Postgres, so it
 /// answers for an archived session and for one whose machine is long gone.
 #[must_use]
 pub fn history_tool_schema() -> Value {
-    json!({
-        "name": HISTORY_TOOL_NAME,
-        "description": "Read the conversation of another cctui session — what it was asked and \
+    read_only_tool(
+        HISTORY_TOOL_NAME,
+        "Read the conversation of another cctui session — what it was asked and \
     what it did. Works for a live session, an ended one, and an archived one whose machine no \
     longer exists: cctui keeps the transcript. Same addressing rules as CctuiSend (see \
     CctuiPeers). Returns compact markdown by default, newest events first-priority within a size \
@@ -483,65 +468,60 @@ pub fn history_tool_schema() -> Value {
     true` it reads the whole follow-up line ending at that session (pass your own id for yours): \
     every earlier generation in order, with a marker where each follow-up started, user and \
     assistant turns unless `roles` says otherwise.",
-        "annotations": { "readOnlyHint": true },
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "session_id": {
-                    "type": "string",
-                    "description": "The peer whose history to read, as reported by CctuiPeers.",
-                },
-                "before": {
-                    "type": "integer",
-                    "description": "Return events older than this seq — the `oldest seq` of the \
-    previous page. This is how you page back through a long conversation.",
-                },
-                "after": {
-                    "type": "integer",
-                    "description": "Return events newer than this seq, oldest-first: a delta \
-    catch-up on a session you already read.",
-                },
-                "limit": {
-                    "type": "integer",
-                    "description": "Events to read (default 200, max 1000). The reply is also \
-    bounded by a byte budget, so a big transcript comes back truncated with a cursor.",
-                },
-                "roles": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": "Keep only these roles, e.g. [\"user\", \"assistant\"] for the \
-    conversation without tool noise. Known roles: user, context, assistant, peer, thinking, tool, \
-    result, mcp, error, summary, compact, system. Omit for everything.",
-                },
-                "thread": {
-                    "type": "boolean",
-                    "description": "Read the follow-up line ending at `session_id`, root first, \
-    instead of that one session. Page back with `cursor`, not `before`.",
-                },
-                "cursor": {
-                    "type": "string",
-                    "description": "With `thread`: the cursor the previous page reported, to read \
-    the entries before it.",
-                },
-                "format": {
-                    "type": "string",
-                    "enum": ["markdown", "json"],
-                    "description": "`markdown` (default) is what you want to read; `json` returns \
-    the raw normalized events.",
-                },
+        json!({
+            "session_id": {
+                "type": "string",
+                "description": "The peer whose history to read, as reported by CctuiPeers.",
             },
-            "required": ["session_id"],
-            "additionalProperties": false,
-        },
-    })
+            "before": {
+                "type": "integer",
+                "description": "Return events older than this seq — the `oldest seq` of the \
+        previous page. This is how you page back through a long conversation.",
+            },
+            "after": {
+                "type": "integer",
+                "description": "Return events newer than this seq, oldest-first: a delta \
+        catch-up on a session you already read.",
+            },
+            "limit": {
+                "type": "integer",
+                "description": "Events to read (default 200, max 1000). The reply is also \
+        bounded by a byte budget, so a big transcript comes back truncated with a cursor.",
+            },
+            "roles": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "Keep only these roles, e.g. [\"user\", \"assistant\"] for the \
+        conversation without tool noise. Known roles: user, context, assistant, peer, thinking, tool, \
+        result, mcp, error, summary, compact, system. Omit for everything.",
+            },
+            "thread": {
+                "type": "boolean",
+                "description": "Read the follow-up line ending at `session_id`, root first, \
+        instead of that one session. Page back with `cursor`, not `before`.",
+            },
+            "cursor": {
+                "type": "string",
+                "description": "With `thread`: the cursor the previous page reported, to read \
+        the entries before it.",
+            },
+            "format": {
+                "type": "string",
+                "enum": ["markdown", "json"],
+                "description": "`markdown` (default) is what you want to read; `json` returns \
+        the raw normalized events.",
+            },
+        }),
+        &["session_id"],
+    )
 }
 
 /// `CctuiRoom`: post to, read, or inspect a room this session belongs to.
 #[must_use]
 pub fn room_tool_schema() -> Value {
-    json!({
-        "name": ROOM_TOOL_NAME,
-        "description": "Broadcast to your cctui ROOM: the named group of sessions a human put \
+    tool(
+        ROOM_TOOL_NAME,
+        "Broadcast to your cctui ROOM: the named group of sessions a human put \
     you in (you may be in several). You cannot join or leave one yourself. `post` delivers your message to every other \
     LIVE session in the room as a turn, and reports per-session whether it landed — a session \
     that is archived, ended or whose machine is offline is skipped and named, not queued, so \
@@ -556,30 +536,26 @@ pub fn room_tool_schema() -> Value {
     cctui), and your room may itself be hosted on another cctui: then post, peek and members go \
     through its host. A post counts against the same rate limit as CctuiSend and is size-capped \
     — post a pointer, not a payload.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["post", "peek", "members"],
-                    "description": "`post` to say something to the room, `peek` to read the \
-    timeline, `members` to see who is in it.",
-                },
-                "room_id": {
-                    "type": "string",
-                    "description": "Which room, by id or name. Needed only when you are in more than \
-    one; the error names them.",
-                },
-                "message": {
-                    "type": "string",
-                    "description": "What to post. Required for `post`, ignored otherwise. Write \
-    it for the other agents and the human reading along.",
-                },
+        json!({
+            "action": {
+                "type": "string",
+                "enum": ["post", "peek", "members"],
+                "description": "`post` to say something to the room, `peek` to read the \
+        timeline, `members` to see who is in it.",
             },
-            "required": ["action"],
-            "additionalProperties": false,
-        },
-    })
+            "room_id": {
+                "type": "string",
+                "description": "Which room, by id or name. Needed only when you are in more than \
+        one; the error names them.",
+            },
+            "message": {
+                "type": "string",
+                "description": "What to post. Required for `post`, ignored otherwise. Write \
+        it for the other agents and the human reading along.",
+            },
+        }),
+        &["action"],
+    )
 }
 
 /// The split both user-action tools must state, so a model does not file its own
@@ -590,231 +566,206 @@ const USER_ACTION_SPLIT: &str = "This list is what YOU are waiting on from the U
     your own steps here, and never put a request for the user into your task list. The tools \
     never block: they return immediately and the user answers in their own time.";
 
-/// The `CctuiUserActionAdd` input schema.
 #[must_use]
 pub fn user_action_add_schema() -> Value {
-    json!({
-        "name": USER_ACTION_ADD_TOOL_NAME,
-        "description": format!(
+    tool(
+        USER_ACTION_ADD_TOOL_NAME,
+        &format!(
             "Pin one thing you need from the user onto this session's \"needs you\" list, shown as \
     a card in the conversation and a badge on the session card, so the request does not scroll away. \
     {USER_ACTION_SPLIT} Returns the item's id and the whole current list, including items the user \
     ticked in the UI — read it to learn what they have already done. Re-adding an identical open \
     title returns the existing item instead of a duplicate."
         ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "title": {
-                    "type": "string",
-                    "description": "One imperative line addressed to the user, e.g. \"Approve PR \
-    #12\" or \"Run `! gcloud auth login`\". Trimmed to 120 characters; an empty title is rejected.",
-                },
-                "detail": {
-                    "type": "string",
-                    "description": "Markdown: why it is needed, the exact command to run, links.",
-                },
-                "kind": {
-                    "type": "string",
-                    "enum": ["action", "input", "decision"],
-                    "description": "action = the user must DO something; input = the user must TELL \
-    you something; decision = the user must CHOOSE. Default: action.",
-                },
-                "blocking": {
-                    "type": "boolean",
-                    "description": "True when you cannot continue your main line of work without \
-    it. A blocking item notifies the user the way a permission prompt does, so reserve it for a \
-    real stop.",
-                },
+        json!({
+            "title": {
+                "type": "string",
+                "description": "One imperative line addressed to the user, e.g. \"Approve PR \
+        #12\" or \"Run `! gcloud auth login`\". Trimmed to 120 characters; an empty title is rejected.",
             },
-            "required": ["title"],
-            "additionalProperties": false,
-        },
-    })
+            "detail": {
+                "type": "string",
+                "description": "Markdown: why it is needed, the exact command to run, links.",
+            },
+            "kind": {
+                "type": "string",
+                "enum": ["action", "input", "decision"],
+                "description": "action = the user must DO something; input = the user must TELL \
+        you something; decision = the user must CHOOSE. Default: action.",
+            },
+            "blocking": {
+                "type": "boolean",
+                "description": "True when you cannot continue your main line of work without \
+        it. A blocking item notifies the user the way a permission prompt does, so reserve it for a \
+        real stop.",
+            },
+        }),
+        &["title"],
+    )
 }
 
-/// The `CctuiUserActionTick` input schema.
 #[must_use]
 pub fn user_action_tick_schema() -> Value {
-    json!({
-        "name": USER_ACTION_TICK_TOOL_NAME,
-        "description": format!(
+    tool(
+        USER_ACTION_TICK_TOOL_NAME,
+        &format!(
             "Resolve one item on this session's \"needs you\" list by id — the user did it, or it \
     is no longer needed. {USER_ACTION_SPLIT} Returns the whole current list. An unknown id comes \
     back as an error that still carries the list, so you can re-read the real ids."
         ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "id": {
-                    "type": "string",
-                    "description": "Id of the item, as returned by CctuiUserActionAdd or a previous \
-    tick.",
-                },
-                "status": {
-                    "type": "string",
-                    "enum": ["done", "dropped"],
-                    "description": "done = you saw it happen (the user said so, or the command's \
-    output landed); dropped = no longer needed.",
-                },
-                "note": {
-                    "type": "string",
-                    "description": "Short outcome, e.g. \"token received\".",
-                },
+        json!({
+            "id": {
+                "type": "string",
+                "description": "Id of the item, as returned by CctuiUserActionAdd or a previous \
+        tick.",
             },
-            "required": ["id", "status"],
-            "additionalProperties": false,
-        },
-    })
+            "status": {
+                "type": "string",
+                "enum": ["done", "dropped"],
+                "description": "done = you saw it happen (the user said so, or the command's \
+        output landed); dropped = no longer needed.",
+            },
+            "note": {
+                "type": "string",
+                "description": "Short outcome, e.g. \"token received\".",
+            },
+        }),
+        &["id", "status"],
+    )
 }
 
-/// The `CctuiContext` input schema.
 #[must_use]
 pub fn context_tool_schema() -> Value {
     let strings = json!({ "type": "array", "items": { "type": "string" } });
-    json!({
-        "name": CONTEXT_TOOL_NAME,
-        "description": "Keep durable notes in cctui context for future sessions, and attach \
+    tool(
+        CONTEXT_TOOL_NAME,
+        "Keep durable notes in cctui context for future sessions, and attach \
     saved ones to this session. `list` names every item (no bodies), `show` reads one, `save` \
     creates or edits one, `attach` stages existing memories into THIS session and returns the file \
     path to read. A memory you save is enabled at once and only reaches a session that picks it. \
     A rule rides into every matching future session, so a rule you save or edit — and anything a \
     dispatched worker saves — becomes a pending proposal the user must approve before it applies. \
     There is no delete: deleting is the user's call, in the UI. Never store secrets here.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["list", "show", "save", "attach"],
-                    "description": "`list`, `show` one item, `save` one item, or `attach` \
-    memories to this session.",
-                },
-                "kind": {
-                    "type": "string",
-                    "enum": ["memory", "rule", "prompt"],
-                    "description": "Filters `list`; picks the item for `show` (default memory); \
-    `save` accepts only memory or rule.",
-                },
-                "name": {
-                    "type": "string",
-                    "description": "Slug: 1-64 chars of a-z, 0-9 and dashes. Required for `show` \
-    and `save`.",
-                },
-                "title": {
-                    "type": "string",
-                    "description": "Human title, max 120 chars. Defaults to the name on create.",
-                },
-                "body": {
-                    "type": "string",
-                    "description": "Markdown. Required for `save`. A rule is capped at 4 KiB, a \
-    memory at 64 KiB.",
-                },
-                "match": {
-                    "type": "object",
-                    "description": "When the item applies: keys are AND-ed, values within a key \
-    OR-ed, an empty or missing key matches anything. `machines`, `groups` (machine groups: a \
-    launch on any member matches) and `labels` take ids or unambiguous names, stored as ids.",
-                    "properties": {
-                        "machines": strings,
-                        "groups": strings,
-                        "paths": strings,
-                        "labels": strings,
-                        "adapters": strings,
-                    },
-                    "additionalProperties": false,
-                },
-                "mode": {
-                    "type": "string",
-                    "enum": ["create", "replace", "append"],
-                    "description": "For `save`: create a new item (default), replace an existing \
-    one's body, or append a dated paragraph to it.",
-                },
-                "names": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": "For `attach`: exact memory names. Unknown ones are reported \
-    back, not fatal.",
-                },
+        json!({
+            "action": {
+                "type": "string",
+                "enum": ["list", "show", "save", "attach"],
+                "description": "`list`, `show` one item, `save` one item, or `attach` \
+        memories to this session.",
             },
-            "required": ["action"],
-            "additionalProperties": false,
-        },
-    })
+            "kind": {
+                "type": "string",
+                "enum": ["memory", "rule", "prompt"],
+                "description": "Filters `list`; picks the item for `show` (default memory); \
+        `save` accepts only memory or rule.",
+            },
+            "name": {
+                "type": "string",
+                "description": "Slug: 1-64 chars of a-z, 0-9 and dashes. Required for `show` \
+        and `save`.",
+            },
+            "title": {
+                "type": "string",
+                "description": "Human title, max 120 chars. Defaults to the name on create.",
+            },
+            "body": {
+                "type": "string",
+                "description": "Markdown. Required for `save`. A rule is capped at 4 KiB, a \
+        memory at 64 KiB.",
+            },
+            "match": {
+                "type": "object",
+                "description": "When the item applies: keys are AND-ed, values within a key \
+        OR-ed, an empty or missing key matches anything. `machines`, `groups` (machine groups: a \
+        launch on any member matches) and `labels` take ids or unambiguous names, stored as ids.",
+                "properties": {
+                    "machines": strings,
+                    "groups": strings,
+                    "paths": strings,
+                    "labels": strings,
+                    "adapters": strings,
+                },
+                "additionalProperties": false,
+            },
+            "mode": {
+                "type": "string",
+                "enum": ["create", "replace", "append"],
+                "description": "For `save`: create a new item (default), replace an existing \
+        one's body, or append a dated paragraph to it.",
+            },
+            "names": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "For `attach`: exact memory names. Unknown ones are reported \
+        back, not fatal.",
+            },
+        }),
+        &["action"],
+    )
 }
 
-/// The `CctuiOutcome` input schema.
 #[must_use]
 pub fn outcome_tool_schema() -> Value {
-    json!({
-        "name": OUTCOME_TOOL_NAME,
-        "description": "Declare how this session's work ended, once you are done or blocked: \
+    tool(
+        OUTCOME_TOOL_NAME,
+        "Declare how this session's work ended, once you are done or blocked: \
     the result, that you need the user's input, or that you failed. Call it as the last step \
     of a task, before your final message. The headline shows on the session row and in its \
     drawer, only a `result` lands the session in Completed, and on a dispatched worker the \
     outcome is what the dispatch callback delivers. A worker that declares here needs no \
     RESULT_FILE. Declaring again replaces what the session row shows, not a callback already \
     queued.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "status": {
-                    "type": "string",
-                    "enum": ["result", "needs_input", "failed"],
-                    "description": "result = the task is done; needs_input = you cannot go on \
-    without the user; failed = you stopped without achieving it.",
-                },
-                "headline": {
-                    "type": "string",
-                    "description": "One line a reader acts on, e.g. \"Opened PR 12: fix the \
-    login redirect\". Only the first line is kept, trimmed to 200 characters.",
-                },
-                "body": {
-                    "type": "string",
-                    "description": "Markdown detail: what changed, what is left, how to verify.",
-                },
-                "evidence": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": "Paths or links that prove it: PRs, test logs, artifacts.",
-                },
+        json!({
+            "status": {
+                "type": "string",
+                "enum": ["result", "needs_input", "failed"],
+                "description": "result = the task is done; needs_input = you cannot go on \
+        without the user; failed = you stopped without achieving it.",
             },
-            "required": ["status", "headline"],
-            "additionalProperties": false,
-        },
-    })
+            "headline": {
+                "type": "string",
+                "description": "One line a reader acts on, e.g. \"Opened PR 12: fix the \
+        login redirect\". Only the first line is kept, trimmed to 200 characters.",
+            },
+            "body": {
+                "type": "string",
+                "description": "Markdown detail: what changed, what is left, how to verify.",
+            },
+            "evidence": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "Paths or links that prove it: PRs, test logs, artifacts.",
+            },
+        }),
+        &["status", "headline"],
+    )
 }
 
-/// The `CctuiTimer` input schema.
 #[must_use]
 pub fn timer_tool_schema() -> Value {
-    json!({
-        "name": TIMER_TOOL_NAME,
-        "description": "Wake up later with a prompt, then end your turn. Under the provider's \
+    tool(
+        TIMER_TOOL_NAME,
+        "Wake up later with a prompt, then end your turn. Under the provider's \
     prompt-cache TTL (about an hour for Claude, 30 minutes for GPT-5.6+, 5 minutes otherwise) \
     this same session receives the prompt as its next turn. Past it, the prompt is queued \
     and this session is archived; a follow-up session that inherits a brief of this one \
     receives it at the due time. One pending wake per session: a new timer under the TTL \
     replaces the previous one. Six wakes in a row without a human message are the limit.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "delay_secs": {
-                    "type": "integer",
-                    "minimum": 60,
-                    "description": "Seconds from now until the wake, at least 60, at most 30 \
-    days.",
-                },
-                "prompt": {
-                    "type": "string",
-                    "description": "What you wake up to: the task to resume and what to check \
-    first, written for a reader who may not have this session's context.",
-                },
+        json!({
+            "delay_secs": {
+                "type": "integer",
+                "minimum": 60,
+                "description": "Seconds from now until the wake, at least 60, at most 30 \
+        days.",
             },
-            "required": ["delay_secs", "prompt"],
-            "additionalProperties": false,
-        },
-    })
+            "prompt": {
+                "type": "string",
+                "description": "What you wake up to: the task to resume and what to check \
+        first, written for a reader who may not have this session's context.",
+            },
+        }),
+        &["delay_secs", "prompt"],
+    )
 }
 
 /// Every tool name, in [`tool_schemas`] order.

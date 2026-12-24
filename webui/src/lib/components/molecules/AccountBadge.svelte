@@ -21,33 +21,22 @@
 	// the account name itself: with two accounts on the same provider every glyph
 	// looks alike, and the name is the only thing that tells them apart at a
 	// glance. Everything else — tooltip, click target, warn hue — is unchanged.
-	// `emoji`/`id` are optional: callers that only know the account NAME (the
-	// session list, the drawer) get them resolved from the accounts cache.
+	// Callers only know the account NAME; the mark comes from the accounts cache.
 	let {
 		name,
-		emoji,
-		id,
 		onclick,
 		warn = false,
 		showName = false,
 	}: {
 		name?: string | null;
-		emoji?: string | null;
-		id?: string;
 		onclick?: () => void;
 		warn?: boolean;
 		showName?: boolean;
 	} = $props();
 
 	const accounts = useAccounts();
-	const resolved = $derived(
-		emoji !== undefined && id !== undefined
-			? { emoji, id }
-			: (() => {
-					const a = (accounts.data ?? []).find((x) => x.name === name);
-					return { emoji: emoji ?? a?.emoji ?? null, id: id ?? a?.id ?? '' };
-				})(),
-	);
+	const account = $derived((accounts.data ?? []).find((x) => x.name === name));
+
 
 	const tip = $derived(
 		warn && name
@@ -85,7 +74,7 @@
 				{#if showName}
 					{name}
 				{:else}
-					<AccountAvatar emoji={resolved.emoji} id={resolved.id} name={name ?? ''} size={14} decorative />
+					<AccountAvatar emoji={account?.emoji ?? null} id={account?.id ?? ''} name={name ?? ''} size={14} decorative />
 				{/if}
 			</span>
 		{/snippet}

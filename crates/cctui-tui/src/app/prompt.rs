@@ -135,15 +135,10 @@ impl AskCard {
     fn move_cursor(&mut self, delta: i32) {
         let qi = self.current;
         let len = self.questions.get(qi).map_or(0, |q| q.options.len());
-        if len == 0 {
-            return;
+        if len > 0 {
+            self.cursor[qi] =
+                cctui_clientcore::mention::move_selection(self.cursor[qi], delta, len);
         }
-        let next = if delta < 0 {
-            self.cursor[qi].checked_sub(1).unwrap_or(len - 1)
-        } else {
-            (self.cursor[qi] + 1) % len
-        };
-        self.cursor[qi] = next;
     }
 }
 

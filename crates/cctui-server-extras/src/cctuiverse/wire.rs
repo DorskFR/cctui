@@ -138,10 +138,6 @@ struct MessageIn {
     sender_label: Option<String>,
 }
 
-fn bad_request(msg: impl Into<String>) -> AppError {
-    AppError::new(StatusCode::BAD_REQUEST, msg)
-}
-
 fn accepted() -> (StatusCode, Json<Value>) {
     (StatusCode::ACCEPTED, Json(json!({ "status": "accepted" })))
 }
@@ -174,9 +170,7 @@ pub fn inbound_turn(link: &Link, kind: &str, body: &Value) -> Option<String> {
 fn delivery_status(d: Delivery) -> Result<(), AppError> {
     match d {
         Delivery::Delivered | Delivery::HeldCold => Ok(()),
-        Delivery::Archived | Delivery::Ended => {
-            Err(AppError::new(StatusCode::CONFLICT, "peer session unavailable"))
-        }
+        Delivery::Archived | Delivery::Ended => Err(AppError::conflict("peer session unavailable")),
         Delivery::Offline => {
             Err(AppError::new(StatusCode::SERVICE_UNAVAILABLE, "peer session offline"))
         }
@@ -273,11 +267,11 @@ pub async fn messages<S: ExtrasContext>(
     let req = Request { peer, raw_id: &id, uri: &uri, headers: &headers, body: &body };
     let link = verified(&state, &req, false, Budget::Inbound).await?;
     let msg: MessageIn =
-        serde_json::from_slice(&body).map_err(|_| bad_request("malformed message"))?;
+        serde_json::from_slice(&body).map_err(|_| AppError::bad_request("malformed message"))?;
     if msg.text.trim().is_empty() || msg.text.len() > MAX_TEXT_BYTES {
-        return Err(bad_request(format!("text must be 1..={MAX_TEXT_BYTES} bytes")));
+        return Err(AppError::bad_request(format!("text must be 1..={MAX_TEXT_BYTES} bytes")));
     }
-    cctui_server_kernel::envelope_guard::check_remote(&msg.text).map_err(bad_request)?;
+    cctui_server_kernel::envelope_guard::check_remote(&msg.text).map_err(AppError::bad_request)?;
     let route = match (link.kind, link.role, msg.kind.as_str(), link.room_id, &link.session_id) {
         (LinkKind::Session, _, "direct", _, Some(_)) => Inbound::Session,
         (LinkKind::Room, LinkRole::Joiner, "room_post", _, Some(_)) => Inbound::JoinerRoom,
@@ -289,7 +283,7 @@ pub async fn messages<S: ExtrasContext>(
             let room = msg.room_name.as_deref().and_then(super::sanitize_label);
             let sender = msg.sender_label.as_deref().and_then(super::sanitize_label);
             let (Some(room), Some(sender)) = (room, sender) else {
-                return Err(bad_request("room_name and sender_label are required"));
+                return Err(AppError::bad_request("room_name and sender_label are required"));
             };
             json!({ "room_name": room, "sender_label": sender, "text": msg.text })
         }
@@ -307,7 +301,7 @@ pub async fn messages<S: ExtrasContext>(
                 "delivering" => {
                     Err(AppError::new(StatusCode::SERVICE_UNAVAILABLE, "delivery in progress"))
                 }
-                "failed" => Err(AppError::new(StatusCode::CONFLICT, "peer session unavailable")),
+                "failed" => Err(AppError::conflict("peer session unavailable")),
                 _ => Ok(accepted()),
             };
         }
@@ -386,7 +380,7 @@ pub async fn history<S: ExtrasContext>(
         return Err(not_found());
     };
     if !link.settings.share_transcript {
-        return Err(AppError::new(StatusCode::FORBIDDEN, "transcript not shared"));
+        return Err(AppError::forbidden("transcript not shared"));
     }
     let req: HistoryIn = serde_json::from_slice(&body).unwrap_or_default();
     let adapter: Option<String> =
@@ -504,25 +498,25 @@ async fn ask_peer(
     body: &Value,
 ) -> Result<Value, AppError> {
     if !super::enabled(state) {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "cctuiverse is disabled on this server"));
+        return Err(AppError::not_found("cctuiverse is disabled on this server"));
     }
     if !link.usable() {
-        return Err(AppError::new(StatusCode::CONFLICT, "the cctuiverse link is closed"));
+        return Err(AppError::conflict("the cctuiverse link is closed"));
     }
     let (Some(seed), Some(url), Some(peer_id)) =
         (link.seed(), link.peer_url.as_deref(), link.peer_link_id)
     else {
-        return Err(AppError::new(StatusCode::CONFLICT, "the cctuiverse link is closed"));
+        return Err(AppError::conflict("the cctuiverse link is closed"));
     };
     let path = format!("/cctuiverse/v1/links/{peer_id}/{route}");
     match client::post_signed(state, &seed, link.id, url, &path, body).await {
         Ok((status, bytes)) if status.is_success() => serde_json::from_slice(&bytes)
             .map_err(|_| AppError::new(StatusCode::BAD_GATEWAY, "the peer answered garbage")),
         Ok((StatusCode::FORBIDDEN, _)) => {
-            Err(AppError::new(StatusCode::FORBIDDEN, "the peer does not share its transcript"))
+            Err(AppError::forbidden("the peer does not share its transcript"))
         }
         Ok((StatusCode::NOT_FOUND, _)) => {
-            Err(AppError::new(StatusCode::CONFLICT, "the peer no longer recognises this link"))
+            Err(AppError::conflict("the peer no longer recognises this link"))
         }
         Ok((status, _)) => {
             Err(AppError::new(StatusCode::BAD_GATEWAY, format!("the peer answered {status}")))
@@ -543,10 +537,7 @@ pub async fn peer_history(
     limit: Option<i64>,
 ) -> Result<Value, AppError> {
     if link.kind != LinkKind::Session {
-        return Err(AppError::new(
-            StatusCode::BAD_REQUEST,
-            "this is a room link: use CctuiRoom peek",
-        ));
+        return Err(AppError::bad_request("this is a room link: use CctuiRoom peek"));
     }
     let mut out =
         ask_peer(state, link, "history", &json!({ "before": before, "limit": limit })).await?;
@@ -560,7 +551,7 @@ pub async fn peer_history(
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "peer_room", link_id = %link.id))]
 pub async fn peer_room(state: &impl ExtrasContext, link: &Link) -> Result<Value, AppError> {
     if link.kind != LinkKind::Room || link.role != LinkRole::Joiner {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "this link is not a remote room"));
+        return Err(AppError::bad_request("this link is not a remote room"));
     }
     ask_peer(state, link, "room", &json!({})).await
 }

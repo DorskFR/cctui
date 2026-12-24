@@ -213,19 +213,7 @@ fn last_assistant_text(body: &str) -> Option<String> {
         if v.get("type").and_then(Value::as_str) != Some("assistant") {
             continue;
         }
-        let text = v
-            .get("message")
-            .and_then(|m| m.get("content"))
-            .and_then(Value::as_array)
-            .map(|blocks| {
-                blocks
-                    .iter()
-                    .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
-                    .filter_map(|b| b.get("text").and_then(Value::as_str))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            })
-            .unwrap_or_default();
+        let text = crate::askhook::text_blocks(&v);
         if !text.trim().is_empty() {
             last = Some(text);
         }

@@ -88,7 +88,4 @@
 		border-radius: var(--r-md);
 		background: color-mix(in srgb, var(--danger) 8%, transparent);
 	}
-	.spacer {
-		flex: 1;
-	}
 </style>

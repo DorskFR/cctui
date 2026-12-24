@@ -537,14 +537,10 @@ impl ChildWatch {
                 self.on_started(watches, local_id, &meta.extra);
             }
             AdapterEvent::Message { local_id, payload, .. } => {
-                if let Some(w) = find_mut(watches, local_id) {
-                    apply_message(w, local_id, payload);
-                }
+                update(watches, local_id, |w| apply_message(w, local_id, payload));
             }
             AdapterEvent::ToolUse { local_id, payload } => {
-                if let Some(w) = find_mut(watches, local_id) {
-                    apply_tool_use(w, payload);
-                }
+                update(watches, local_id, |w| apply_tool_use(w, payload));
             }
             AdapterEvent::TokenUsage { local_id, input_tokens, output_tokens, .. } => {
                 if let Some(w) = find_mut(watches, local_id) {
@@ -564,9 +560,9 @@ impl ChildWatch {
                 }
             }
             AdapterEvent::AskQuestion { local_id, question, .. } => {
-                if let Some(w) = find_mut(watches, local_id) {
+                update(watches, local_id, |w| {
                     set_blocked(w, BlockKind::Ask, snippet(question, 200));
-                }
+                });
             }
             AdapterEvent::PlanRequest { local_id, .. } => {
                 if let Some(w) = find_mut(watches, local_id) {
@@ -579,19 +575,13 @@ impl ChildWatch {
                 }
             }
             AdapterEvent::AskResolved { local_id } => {
-                if let Some(w) = find_mut(watches, local_id) {
-                    clear_blocked(w, BlockKind::Ask);
-                }
+                update(watches, local_id, |w| clear_blocked(w, BlockKind::Ask));
             }
             AdapterEvent::PlanResolved { local_id } => {
-                if let Some(w) = find_mut(watches, local_id) {
-                    clear_blocked(w, BlockKind::Plan);
-                }
+                update(watches, local_id, |w| clear_blocked(w, BlockKind::Plan));
             }
             AdapterEvent::PermissionResolved { local_id, .. } => {
-                if let Some(w) = find_mut(watches, local_id) {
-                    clear_blocked(w, BlockKind::Permission);
-                }
+                update(watches, local_id, |w| clear_blocked(w, BlockKind::Permission));
             }
             AdapterEvent::SessionEnded { local_id, reason } => {
                 if let Some(w) = find_mut(watches, local_id) {
@@ -629,6 +619,12 @@ impl ChildWatch {
             | AdapterEvent::TranscriptMark { .. } => {}
             _ => {}
         }
+    }
+}
+
+fn update(watches: &mut HashMap<String, Watch>, local_id: &str, apply: impl FnOnce(&mut Watch)) {
+    if let Some(w) = find_mut(watches, local_id) {
+        apply(w);
     }
 }
 
@@ -863,7 +859,15 @@ fn tool_result_texts(payload: &serde_json::Value) -> Vec<&str> {
 
 /// The text of an assistant message, ignoring thinking blocks and user turns.
 fn assistant_text(payload: &serde_json::Value) -> Option<String> {
-    let assistant = payload.get("role").and_then(serde_json::Value::as_str).map_or_else(
+    if !is_assistant(payload) {
+        return None;
+    }
+    let text = payload.get("text").and_then(serde_json::Value::as_str)?.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+pub(crate) fn is_assistant(payload: &serde_json::Value) -> bool {
+    payload.get("role").and_then(serde_json::Value::as_str).map_or_else(
         || {
             matches!(
                 payload.get("type").and_then(serde_json::Value::as_str),
@@ -871,12 +875,7 @@ fn assistant_text(payload: &serde_json::Value) -> Option<String> {
             )
         },
         |role| role == "assistant",
-    );
-    if !assistant {
-        return None;
-    }
-    let text = payload.get("text").and_then(serde_json::Value::as_str)?.trim();
-    (!text.is_empty()).then(|| text.to_owned())
+    )
 }
 
 /// A human-authored message (a follow-up prompt landing in the child).
@@ -887,7 +886,7 @@ fn is_user_message(payload: &serde_json::Value) -> bool {
         && is_user_role(payload)
 }
 
-fn is_user_role(payload: &serde_json::Value) -> bool {
+pub(crate) fn is_user_role(payload: &serde_json::Value) -> bool {
     payload.get("role").and_then(serde_json::Value::as_str) == Some("user")
         || matches!(
             payload.get("type").and_then(serde_json::Value::as_str),

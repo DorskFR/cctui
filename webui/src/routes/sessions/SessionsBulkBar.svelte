@@ -1,8 +1,7 @@
 <script lang="ts">
 	import { Button, Popover, Text } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
-	import { toasts } from '#lib/toast.svelte.ts';
-	import { errMessage } from '#lib/api.ts';
+	import { Busy } from '#lib/busy.svelte.ts';
 	import { setSessionRoom, setSessionRoomByName } from '#lib/rooms.ts';
 	import RoomMenu from '#lib/components/molecules/RoomMenu.svelte';
 	import { useInvalidateSessions } from '#lib/queries/index.ts';
@@ -10,7 +9,7 @@
 	import type { SessionsPage } from './sessionsPage.svelte';
 
 	let { sp }: { sp: SessionsPage } = $props();
-	let making = $state(false);
+	const making = new Busy();
 	const invalidateSessions = useInvalidateSessions();
 
 	// One call per session: the room is a field on each, and `setSessionRoomByName`
@@ -18,19 +17,14 @@
 	async function moveToRoom(pick: { id: string } | { name: string }) {
 		const picked = [...sp.list.selected];
 		if (picked.length === 0) return;
-		making = true;
-		try {
+		await making.run(async () => {
 			for (const id of picked) {
 				if ('id' in pick) await setSessionRoom(id, pick.id);
 				else await setSessionRoomByName(id, pick.name);
 			}
 			sp.list.exitSelect();
 			invalidateSessions();
-		} catch (e) {
-			toasts.error(errMessage(e));
-		} finally {
-			making = false;
-		}
+		});
 	}
 </script>
 
@@ -44,7 +38,7 @@
 			{#snippet trigger()}
 				<span>{m.rooms_move_count({ count: sp.list.selected.size || '' })}</span>
 			{/snippet}
-			<RoomMenu busy={making} onpick={moveToRoom} />
+			<RoomMenu busy={making.on} onpick={moveToRoom} />
 		</Popover>
 	{/if}
 	<Button variant="ghost" onclick={sp.list.exitSelect}>{m.sessions_cancel_selection()}</Button>

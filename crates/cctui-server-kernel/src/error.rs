@@ -22,6 +22,31 @@ impl AppError {
         Self::Status(code, msg.into())
     }
 
+    pub fn bad_request(msg: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, msg)
+    }
+
+    pub fn forbidden(msg: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, msg)
+    }
+
+    pub fn not_found(msg: impl Into<String>) -> Self {
+        Self::new(StatusCode::NOT_FOUND, msg)
+    }
+
+    pub fn conflict(msg: impl Into<String>) -> Self {
+        Self::new(StatusCode::CONFLICT, msg)
+    }
+
+    /// `409` with `msg` when `e` is a unique violation, else the database error.
+    #[must_use]
+    pub fn or_conflict(e: sqlx::Error, msg: &str) -> Self {
+        match e {
+            sqlx::Error::Database(db) if db.is_unique_violation() => Self::conflict(msg),
+            e => Self::Db(e),
+        }
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub const fn status(&self) -> StatusCode {
@@ -78,6 +103,12 @@ impl From<(StatusCode, &str)> for AppError {
     }
 }
 
+impl From<(StatusCode, Json<ApiError>)> for AppError {
+    fn from((code, Json(body)): (StatusCode, Json<ApiError>)) -> Self {
+        Self::Status(code, body.error)
+    }
+}
+
 pub const DB_ERROR: &str = "database error";
 
 impl AppError {
@@ -103,6 +134,18 @@ impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         self.into_parts().into_response()
     }
+}
+
+/// A `map_err` closure that logs `"{context}: {error}"` where it is written and
+/// yields `answer`.
+#[macro_export]
+macro_rules! logged {
+    ($context:literal, $answer:expr) => {
+        |e| {
+            tracing::error!("{}: {e}", $context);
+            $answer
+        }
+    };
 }
 
 /// The `{ "error": msg }` tuple the account-family handlers return.

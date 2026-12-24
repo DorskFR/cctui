@@ -7,6 +7,7 @@
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
+use cctui_server_kernel::authz;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
@@ -24,14 +25,11 @@ const MAX_MESSAGES_CAP: i32 = 1_000_000;
 type MessageRow = (i64, Uuid, String, String, Value, String, DateTime<Utc>);
 
 fn not_found() -> AppError {
-    AppError::new(StatusCode::NOT_FOUND, "not found")
+    AppError::not_found("not found")
 }
 
 fn agent_refused() -> AppError {
-    AppError::new(
-        StatusCode::FORBIDDEN,
-        "cctuiverse links are managed by their owner, not by an agent",
-    )
+    AppError::forbidden("cctuiverse links are managed by their owner, not by an agent")
 }
 
 fn refuse_machine(ctx: &AuthContext) -> Result<(), AppError> {
@@ -54,8 +52,7 @@ fn require_enabled(state: &impl ExtrasContext) -> Result<(), AppError> {
 
 fn label(raw: &str) -> Result<String, AppError> {
     cctuiverse::clean_label(raw).ok_or_else(|| {
-        AppError::new(
-            StatusCode::BAD_REQUEST,
+        AppError::bad_request(
             "label must be 1-80 characters, without control characters, quotes or angle brackets",
         )
     })
@@ -69,16 +66,14 @@ async fn writable_session(
     ctx: &AuthContext,
     id: &str,
 ) -> Result<(), AppError> {
-    cctui_server_kernel::authz::authorize_session_write(ctx, id, state.pool()).await.map_err(
-        |status| {
-            let msg = if status == StatusCode::FORBIDDEN {
-                "only the session's owner can link it"
-            } else {
-                "no such session"
-            };
-            AppError::new(status, msg)
-        },
-    )
+    authz::authorize_session_write(ctx, id, state.pool()).await.map_err(|status| {
+        let msg = if status == StatusCode::FORBIDDEN {
+            "only the session's owner can link it"
+        } else {
+            "no such session"
+        };
+        AppError::new(status, msg)
+    })
 }
 
 async fn own_room(
@@ -88,7 +83,7 @@ async fn own_room(
 ) -> Result<crate::rooms::Room, AppError> {
     crate::rooms::load(state.pool(), id, ctx.user_id)
         .await?
-        .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "no such room"))
+        .ok_or_else(|| AppError::not_found("no such room"))
 }
 
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "own_link", user_id = %ctx.user_id, link_id = %id))]
@@ -102,11 +97,7 @@ async fn own_link(
         return Ok(link);
     }
     match link.session_id.as_deref() {
-        Some(sid)
-            if cctui_server_kernel::authz::authorize_session_write(ctx, sid, state.pool())
-                .await
-                .is_ok() =>
-        {
+        Some(sid) if authz::authorize_session_write(ctx, sid, state.pool()).await.is_ok() => {
             Ok(link)
         }
         _ => Err(not_found()),
@@ -142,7 +133,7 @@ pub async fn invite_session<S: ExtrasContext>(
     writable_session(&state, &ctx, &id).await?;
     let label = label(&req.label)?;
     if cctuiverse::session_state(state.pool(), &id).await == Some("archived") {
-        return Err(AppError::new(StatusCode::CONFLICT, "the session is archived"));
+        return Err(AppError::conflict("the session is archived"));
     }
     let (link, invite) =
         handshake::create_invite(&state, ctx.user_id, Target::Session(&id), &label).await?;
@@ -162,7 +153,7 @@ pub async fn invite_room<S: ExtrasContext>(
     let room = own_room(&state, &ctx, id).await?;
     let label = label(&req.label)?;
     if room.archived {
-        return Err(AppError::new(StatusCode::CONFLICT, "the room is archived"));
+        return Err(AppError::conflict("the room is archived"));
     }
     let (link, invite) =
         handshake::create_invite(&state, ctx.user_id, Target::Room(id), &label).await?;
@@ -188,7 +179,7 @@ pub async fn join<S: ExtrasContext>(
     writable_session(&state, &ctx, &req.session_id).await?;
     let label = label(&req.label)?;
     if cctuiverse::session_state(state.pool(), &req.session_id).await == Some("archived") {
-        return Err(AppError::new(StatusCode::CONFLICT, "the session is archived"));
+        return Err(AppError::conflict("the session is archived"));
     }
     let link = handshake::join(&state, ctx.user_id, &req.invite, &req.session_id, &label).await?;
     link_json(&state, &link).await
@@ -307,20 +298,17 @@ pub async fn update<S: ExtrasContext>(
     require_enabled(&state)?;
     let link = own_link(&state, &ctx, id).await?;
     if link.state == LinkState::Closed {
-        return Err(AppError::new(StatusCode::CONFLICT, "the link is closed"));
+        return Err(AppError::conflict("the link is closed"));
     }
     if link.kind == cctuiverse::LinkKind::Room
         && link.role == cctuiverse::LinkRole::Inviter
         && patch.inbound == Some(InboundMode::Hold)
     {
-        return Err(AppError::new(
-            StatusCode::BAD_REQUEST,
+        return Err(AppError::bad_request(
             "a room's own links cannot hold: posts go to every member",
         ));
     }
-    let settings = patch
-        .apply(link.settings.clone())
-        .map_err(|e| AppError::new(StatusCode::BAD_REQUEST, e))?;
+    let settings = patch.apply(link.settings.clone()).map_err(AppError::bad_request)?;
     sqlx::query("UPDATE cctuiverse_links SET settings = $2 WHERE id = $1")
         .bind(id)
         .bind(serde_json::to_value(&settings)?)
@@ -363,7 +351,7 @@ pub async fn messages<S: ExtrasContext>(
         None | Some("") => vec!["held", "review"],
         Some(s @ ("held" | "review")) => vec![s],
         Some(_) => {
-            return Err(AppError::new(StatusCode::BAD_REQUEST, "status must be held or review"));
+            return Err(AppError::bad_request("status must be held or review"));
         }
     };
     let rows: Vec<MessageRow> = sqlx::query_as(
@@ -416,7 +404,7 @@ async fn decide(
     .fetch_optional(state.pool())
     .await?;
     let (direction, kind, status, body) = row.ok_or_else(not_found)?;
-    let conflict = |m: &str| AppError::new(StatusCode::CONFLICT, m.to_owned());
+    let conflict = |m: &str| AppError::conflict(m.to_owned());
     let mut outcome = json!(null);
     match (decision, direction.as_str(), status.as_str()) {
         (Decision::Drop, _, "held" | "review") => {
@@ -460,7 +448,7 @@ async fn release_held(
     kind: &str,
     body: &Value,
 ) -> Result<(), AppError> {
-    let conflict = |m: &str| AppError::new(StatusCode::CONFLICT, m.to_owned());
+    let conflict = |m: &str| AppError::conflict(m.to_owned());
     if link.state == LinkState::Closed {
         return Err(conflict("the link is closed"));
     }
@@ -513,7 +501,7 @@ async fn set<'e>(
     .execute(db)
     .await?;
     if r.rows_affected() == 0 {
-        return Err(AppError::new(StatusCode::CONFLICT, ALREADY_HANDLED));
+        return Err(AppError::conflict(ALREADY_HANDLED));
     }
     Ok(())
 }

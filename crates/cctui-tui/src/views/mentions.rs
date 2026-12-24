@@ -1,10 +1,11 @@
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::Paragraph;
 
 use crate::app::mentions::{MentionPopup, VISIBLE_ROWS};
 use crate::theme;
+use crate::widgets::overlay::frame_in;
 
 /// The completion sits directly above the composer and never taller than it
 /// has rows to show, so the transcript keeps as much room as possible.
@@ -16,14 +17,7 @@ pub fn draw(frame: &mut Frame, popup: &MentionPopup, input_area: Rect) {
         return;
     }
     let area = Rect { x: input_area.x, y: input_area.y - height, width, height };
-    frame.render_widget(Clear, area);
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(theme::border_focused())
-        .title(" #session ");
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let inner = frame_in(frame, area, " #session ");
 
     let first = popup.selected.saturating_sub(rows.saturating_sub(1));
     let lines: Vec<Line> = popup

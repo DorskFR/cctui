@@ -26,10 +26,7 @@ pub fn cache_root() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("CCTUI_PLUGIN_CACHE_DIR").filter(|d| !d.is_empty()) {
         return Some(PathBuf::from(dir));
     }
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(base.join("cctui").join("plugins"))
+    Some(crate::configsweep::config_dir()?.join("plugins"))
 }
 
 /// A hash or id is safe to use as a folder name: plain `[a-z0-9-]` only.

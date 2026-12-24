@@ -134,10 +134,7 @@ pub async fn dismiss_failed_dispatch<S: DispatchCore + DispatchNotify>(
         state.resolve_notices(ctx.user_id, &[session_id]).await;
         Ok(StatusCode::NO_CONTENT)
     } else {
-        Err(cctui_server_kernel::error::AppError::new(
-            StatusCode::NOT_FOUND,
-            "no such dispatch record",
-        ))
+        Err(cctui_server_kernel::error::AppError::not_found("no such dispatch record"))
     }
 }
 

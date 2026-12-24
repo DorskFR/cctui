@@ -3,6 +3,7 @@
 	import { errMessage } from '#lib/api.ts';
 	import { useAccountPoolActions, type OAuthAccount } from '#lib/queries/index.ts';
 	import type { AccountPoolView } from '@bindings/AccountPoolView';
+	import { Busy } from '#lib/busy.svelte.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { Button, Cluster, ConfirmModal, Field, IconButton, Input, Modal, Select, Switch, Text } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
@@ -35,7 +36,7 @@
 			.sort((x, y) => x.position - y.position)
 			.map((mem) => mem.account_id)
 	);
-	let saving = $state(false);
+	const saving = new Busy();
 
 	const byId = $derived(new Map(accounts.map((a) => [a.id, a])));
 	const addable = $derived(
@@ -64,9 +65,8 @@
 
 	async function save() {
 		const trimmed = name.trim();
-		if (!trimmed || saving) return;
-		saving = true;
-		try {
+		if (!trimmed || saving.on) return;
+		await saving.run(async () => {
 			if (pool) {
 				await actions.update(pool.id, { name: trimmed, strategy, failover, accounts: memberIds });
 				toasts.ok(m.pools_updated());
@@ -85,11 +85,7 @@
 				toasts.ok(m.pools_created());
 			}
 			onclose();
-		} catch (e) {
-			toasts.error(errMessage(e));
-		} finally {
-			saving = false;
-		}
+		});
 	}
 
 	let confirmingDelete = $state(false);
@@ -105,7 +101,7 @@
 	}
 </script>
 
-<Modal title={pool ? pool.name : m.pools_new()} {onclose} size="md" busy={saving}>
+<Modal title={pool ? pool.name : m.pools_new()} {onclose} size="md" busy={saving.on}>
 	{#snippet body()}
 		<div class="editor">
 			{#if owners.length > 0 && !pool}
@@ -192,7 +188,7 @@
 			{:else}
 				<span></span>
 			{/if}
-			<Button control variant="primary" loading={saving} disabled={!name.trim() || saving} onclick={save}>
+			<Button control variant="primary" loading={saving.on} disabled={!name.trim() || saving.on} onclick={save}>
 				{m.pools_save()}
 			</Button>
 		</Cluster>

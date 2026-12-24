@@ -37,13 +37,9 @@ pub struct WebhookRequest {
     pub preset_id: Uuid,
     pub name: String,
     pub prompt_template: String,
-    #[serde(default)]
     pub rate_per_minute: Option<i32>,
-    #[serde(default)]
     pub max_usd: Option<f64>,
-    #[serde(default)]
     pub budget_window_hours: Option<i32>,
-    #[serde(default)]
     pub enabled: Option<bool>,
 }
 

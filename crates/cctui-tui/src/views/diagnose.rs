@@ -4,11 +4,12 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Margin};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::Paragraph;
 
 use crate::app::App;
 use crate::app::diagnose::{Row, Tone, panel_rows};
 use crate::theme;
+use crate::widgets::overlay::frame_in;
 
 /// Widest label before the value column starts losing content; on a narrow
 /// panel the label gives way so the value keeps half the row.
@@ -59,14 +60,7 @@ fn row_line(row: &Row, width: usize) -> Line<'static> {
 pub fn draw(frame: &mut Frame, app: &App) {
     let Some(panel) = app.diagnose.as_ref() else { return };
     let area = frame.area().inner(Margin { horizontal: 3, vertical: 2 });
-    frame.render_widget(Clear, area);
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(theme::border_focused())
-        .title(panel.mode.title());
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let inner = frame_in(frame, area, panel.mode.title());
 
     let [head_area, body_area, hotkeys_area] =
         Layout::vertical([Constraint::Length(1), Constraint::Fill(1), Constraint::Length(1)])

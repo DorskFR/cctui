@@ -43,10 +43,8 @@ const VOICE_MAX_CHARS: usize = 200;
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS), ts(export))]
 pub struct VoiceOverride {
-    #[serde(default)]
     pub voice: Option<String>,
     /// Playback speed, 0.25 to 4.
-    #[serde(default)]
     pub speed: Option<f64>,
 }
 
@@ -285,7 +283,6 @@ pub enum VoiceServerMsg {
     /// when either changes from that default.
     Listen {
         part_ms: Option<u32>,
-        #[serde(default)]
         min_part_ms: Option<u32>,
     },
 }
