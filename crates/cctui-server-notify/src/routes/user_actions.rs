@@ -255,17 +255,14 @@ async fn daemon_session(
     headers: &HeaderMap,
     session_id: &str,
 ) -> Result<(), AppError> {
-    let caller = state
-        .machine_user(headers)
-        .await
-        .map_err(|(code, Json(e))| AppError::new(code, e.error))?;
+    let caller = state.machine_user(headers).await?;
     let owner: Option<Option<Uuid>> =
         sqlx::query_scalar("SELECT user_id FROM sessions WHERE id = $1")
             .bind(session_id)
             .fetch_optional(state.pool())
             .await?;
     match owner {
-        None => Err(AppError::new(StatusCode::NOT_FOUND, "calling session not found")),
+        None => Err(AppError::not_found("calling session not found")),
         Some(uid) if uid == Some(caller) => Ok(()),
         Some(_) => Err(AppError::new(StatusCode::FORBIDDEN, "session belongs to another user")),
     }
@@ -388,9 +385,7 @@ pub async fn ui_tick<S: NotifyContext>(
     match ticked {
         Ticked::Applied(list) => Ok(Json(UiTickResult { list, applied: true })),
         Ticked::AlreadyResolved(list, _) => Ok(Json(UiTickResult { list, applied: false })),
-        Ticked::Missing => {
-            Err(AppError::new(StatusCode::NOT_FOUND, "no such user action on this session"))
-        }
+        Ticked::Missing => Err(AppError::not_found("no such user action on this session")),
     }
 }
 

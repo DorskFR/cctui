@@ -16,6 +16,31 @@ pub struct Migration {
     pub sql: &'static str,
 }
 
+/// A [`Migration`] named after its file: `migration!(version: 7,
+/// include_str!("../schema/0007_name.sql"))`.
+#[macro_export]
+macro_rules! migration {
+    (version: $version:literal, include_str!($path:literal)) => {
+        $crate::schema::Migration {
+            version: $version,
+            name: $crate::schema::migration_name($path),
+            sql: include_str!($path),
+        }
+    };
+}
+
+/// The `name` of a path ending in `NNNN_name.sql`.
+#[must_use]
+pub const fn migration_name(path: &str) -> &str {
+    let bytes = path.as_bytes();
+    let mut file = bytes.len();
+    while file > 0 && bytes[file - 1] != b'/' {
+        file -= 1;
+    }
+    let (_, name) = path.split_at(file + "NNNN_".len());
+    name.split_at(name.len() - ".sql".len()).0
+}
+
 /// Whether older servers still running keep working once a migration is applied.
 ///
 /// A stream lists its verdicts in `COMPAT` next to its migrations; an unlisted

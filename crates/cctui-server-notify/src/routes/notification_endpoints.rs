@@ -41,12 +41,8 @@ macro_rules! columns {
     };
 }
 
-fn bad_request(msg: impl Into<String>) -> AppError {
-    AppError::new(StatusCode::BAD_REQUEST, msg)
-}
-
 fn not_found() -> AppError {
-    AppError::new(StatusCode::NOT_FOUND, "no notification endpoint with that id")
+    AppError::not_found("no notification endpoint with that id")
 }
 
 fn is_env(config: &Value) -> bool {
@@ -234,8 +230,8 @@ pub async fn create<S: KernelContext>(
     Json(req): Json<CreateNotificationEndpoint>,
 ) -> ApiResult<(StatusCode, Json<NotificationEndpoint>)> {
     let channel_id = req.channel.trim();
-    let config = validate(&state, channel_id, &req.config).await.map_err(bad_request)?;
-    let label = label(req.label.as_deref()).map_err(bad_request)?;
+    let config = validate(&state, channel_id, &req.config).await.map_err(AppError::bad_request)?;
+    let label = label(req.label.as_deref()).map_err(AppError::bad_request)?;
     let mut tx = state.pool().begin().await?;
     if channel_id == channel::WEB_PUSH {
         sqlx::query(DROP_SAME_PUSH_SQL)
@@ -288,8 +284,7 @@ pub async fn delete<S: KernelContext>(
 ) -> ApiResult<StatusCode> {
     let row = owned(&state, ctx.user_id, id).await?;
     if is_env(&row.config) {
-        return Err(AppError::new(
-            StatusCode::CONFLICT,
+        return Err(AppError::conflict(
             "the server's ntfy endpoint comes from CCTUI_NTFY_URL: turn the ntfy channel off \
              in the notification settings instead",
         ));
@@ -314,7 +309,7 @@ pub async fn send_test<S: KernelContext>(
 ) -> ApiResult<(StatusCode, Json<NotificationTestSent>)> {
     let row = owned(&state, ctx.user_id, id).await?;
     if !row.enabled {
-        return Err(AppError::new(StatusCode::CONFLICT, "this endpoint is disabled"));
+        return Err(AppError::conflict("this endpoint is disabled"));
     }
     let (record, delivery_id) =
         store::emit_test(state.pool(), ctx.user_id, &row.channel, row.id).await?;
