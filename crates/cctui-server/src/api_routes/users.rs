@@ -12,7 +12,6 @@ pub(super) fn register(r: Routes) -> Routes {
     r.add_step_up(
         &[Method::POST],
         "/users/{id}/tokens",
-        "Mint a token for a user (self or admin).",
         post(cctui_server_sessions::routes::daemon::mint_user_token::<crate::state::AppState>),
         Authn::Bearer,
         // In-handler: admin may mint for anyone; a user only for itself.
@@ -21,7 +20,6 @@ pub(super) fn register(r: Routes) -> Routes {
     .add(
         &[GET],
         "/users/{id}/acls",
-        "Get a user's scope ceiling (self or admin).",
         get(cctui_server_accounts::identity::admin::get_user_acls::<crate::state::AppState>),
         Authn::Bearer,
         // In-handler: self or admin.
@@ -30,7 +28,6 @@ pub(super) fn register(r: Routes) -> Routes {
     .add_step_up(
         &[Method::PATCH],
         "/users/{id}/acls",
-        "Set a user's scope ceiling (admin).",
         patch(cctui_server_accounts::identity::admin::set_user_acls::<crate::state::AppState>),
         Authn::Bearer,
         ScopeAz(auth::Scope::Admin),
@@ -38,7 +35,6 @@ pub(super) fn register(r: Routes) -> Routes {
     .add_step_up(
         &[GET, Method::POST],
         "/users/{id}/keys",
-        "List or mint a user's API keys (self or admin).",
         get(cctui_server_accounts::identity::admin::list_user_keys::<crate::state::AppState>).post(
             erase(cctui_server_accounts::identity::admin::mint_user_key::<crate::state::AppState>),
         ),
@@ -50,7 +46,6 @@ pub(super) fn register(r: Routes) -> Routes {
     .add(
         &[Method::DELETE],
         "/users/{id}/keys/{kid}",
-        "Revoke a user's API key (admin).",
         delete(cctui_server_accounts::identity::admin::revoke_user_key::<crate::state::AppState>),
         Authn::Bearer,
         // In-handler: self or admin, with a human credential.
@@ -59,7 +54,6 @@ pub(super) fn register(r: Routes) -> Routes {
     .add(
         &[Method::POST],
         "/users/{id}/keys/revoke",
-        "Revoke several of a user's API keys at once, with one outcome per key (self or admin).",
         post(cctui_server_accounts::identity::admin::revoke_user_keys::<crate::state::AppState>),
         Authn::Bearer,
         // In-handler: self or admin, with a human credential; each key as DELETE.
@@ -68,7 +62,6 @@ pub(super) fn register(r: Routes) -> Routes {
     .add_step_up(
         &[Method::PATCH],
         "/users/{id}/keys/{kid}/acls",
-        "Set a key's scope grant (admin).",
         patch(cctui_server_accounts::identity::admin::set_key_acls::<crate::state::AppState>),
         Authn::Bearer,
         ScopeAz(auth::Scope::Admin),

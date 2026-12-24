@@ -10,7 +10,6 @@ pub(super) fn register(r: Routes) -> Routes {
     r.add(
         &[GET],
         "/manifest/daemon",
-        "Daemon update manifest (latest version + download URLs).",
         get(cctui_server_dispatch::targets::manifest::daemon_manifest::<crate::state::AppState>),
         Authn::Bearer,
         Authenticated,
@@ -18,7 +17,6 @@ pub(super) fn register(r: Routes) -> Routes {
     .add(
         &[GET],
         "/daemon/binary/{target}",
-        "Download a daemon binary for a target (self-update proxy).",
         get(cctui_server_dispatch::targets::manifest::download_daemon_binary::<
             crate::state::AppState,
         >),

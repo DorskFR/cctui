@@ -13,7 +13,6 @@ pub(super) fn register(r: Routes) -> Routes {
     r.add(
         &[GET],
         "/auth/device/{user_code}",
-        "What a pending device login is asking for.",
         get(cctui_server_accounts::routes::device_auth::info::<crate::state::AppState>),
         Authn::Bearer,
         Authenticated,
@@ -21,7 +20,6 @@ pub(super) fn register(r: Routes) -> Routes {
     .add_step_up(
         &[Method::POST],
         "/auth/device/{user_code}/decision",
-        "Approve or deny a device login, granting it your scopes.",
         post(cctui_server_accounts::routes::device_auth::decide::<crate::state::AppState>),
         Authn::Bearer,
         Authenticated,

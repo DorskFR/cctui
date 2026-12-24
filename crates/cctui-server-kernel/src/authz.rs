@@ -458,7 +458,7 @@ pub struct RouteDescriptor {
     pub path: &'static str,
     pub authn: Authn,
     pub authz: Authz,
-    /// One-line description emitted into the `OpenAPI` `summary` and `llms.txt`.
+    /// From the proto route table; emitted into the `OpenAPI` `summary` and `llms.txt`.
     pub summary: &'static str,
     /// Registered by [`Routes::add_step_up`], for a method it guards.
     pub step_up: bool,
@@ -473,6 +473,11 @@ pub const API_PREFIX: &str = "/api/v1";
 /// mounted outside `auth_middleware`, which 401s a tokenless request before any
 /// route layer runs.
 pub const PUBLIC_PATHS: &[&str] = &["/hooks/{id}", "/version"];
+
+/// The proto route table's entry for a registered route.
+fn tabled(method: &Method, path: &str) -> Option<&'static routes::Route> {
+    routes::find(routes::Method::parse(method.as_str())?, path)
+}
 
 pub struct Routes<S> {
     router: Router<S>,
@@ -501,9 +506,7 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
 
     fn mounted(&self, methods: &[Method], path: &str) -> bool {
         methods.iter().all(|method| {
-            routes::Method::parse(method.as_str())
-                .and_then(|m| routes::find(m, path))
-                .is_none_or(|route| self.features.allows(route.feature))
+            tabled(method, path).is_none_or(|route| self.features.allows(route.feature))
         })
     }
 
@@ -516,7 +519,6 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
         mut self,
         methods: &[Method],
         path: &'static str,
-        summary: &'static str,
         handler: MethodRouter<S>,
         authn: Authn,
         authz: Authz,
@@ -548,7 +550,7 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
                 path,
                 authn,
                 authz: authz.clone(),
-                summary,
+                summary: tabled(method, path).map_or("", |route| route.summary),
                 step_up: false,
             });
         }
@@ -565,14 +567,13 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
         self,
         methods: &[Method],
         path: &'static str,
-        summary: &'static str,
         handler: MethodRouter<S>,
         authn: Authn,
         authz: Authz,
     ) -> Self {
         let handler =
             handler.route_layer(middleware::from_fn(crate::step_up::require_recent_sign_in));
-        let mut routes = self.add(methods, path, summary, handler, authn, authz);
+        let mut routes = self.add(methods, path, handler, authn, authz);
         let added = |d: &&mut RouteDescriptor| d.path == path && methods.contains(&d.method);
         for route in routes.descriptors.iter_mut().filter(added) {
             route.step_up = crate::step_up::guards(&route.method);

@@ -17,7 +17,6 @@ pub(super) fn register(r: Routes) -> Routes {
     r.add(
         &[Method::POST],
         "/sessions/register",
-        "Register a session the daemon just launched.",
         post(cctui_server_sessions::routes::sessions::register::<crate::state::AppState>),
         Authn::Bearer,
         // In-handler: machine key only; binds to that machine and its owner.
@@ -26,7 +25,6 @@ pub(super) fn register(r: Routes) -> Routes {
     .add(
         &[Method::POST],
         "/sessions/{id}/deregister",
-        "Deregister a session (mark it gone).",
         post(cctui_server_sessions::routes::sessions::deregister::<crate::state::AppState>),
         Authn::Bearer,
         sess_write(),
@@ -34,7 +32,6 @@ pub(super) fn register(r: Routes) -> Routes {
     .add(
         &[Method::POST],
         "/sessions/spawn",
-        "Spawn a new session on a machine, with optional file uploads.",
         // Multipart spawn with file uploads: the route enforces the configured
         // total cap itself, which must stay strictly below this ceiling so an
         // over-cap upload yields its 413 rather than a body-limit error.
