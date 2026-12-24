@@ -173,9 +173,16 @@ async fn handle_connection(mut conn: TcpStream, shared: Shared) -> anyhow::Resul
     }
 }
 
+/// Answer with a bare status and tell the client the connection closes.
+async fn respond(conn: &mut TcpStream, status: &str) -> anyhow::Result<()> {
+    let answer = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    conn.write_all(answer.as_bytes()).await?;
+    Ok(())
+}
+
 /// `CONNECT host:port` — the target is already a host:port authority.
 // Linear deny/allow + dial + splice flow; the complexity is the per-step HTTP
-// error responses (`write_all().await?`), not nesting. Splitting would scatter
+// error responses, not nesting. Splitting would scatter
 // the security-critical allow/deny control flow across helpers.
 #[allow(clippy::cognitive_complexity)]
 async fn handle_connect(
@@ -193,25 +200,19 @@ async fn handle_connect(
     if let Some(reason) = gate.refuse_connection(&host, intercepted) {
         tracing::warn!("DENY (human gate) CONNECT {host_port}: {reason}");
         policy.record(&host_port, false, &reason);
-        conn.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-            .await?;
-        return Ok(());
+        return respond(&mut conn, "403 Forbidden").await;
     }
 
     if host_is_denied(&host, private.exempts(&host, port)) {
         tracing::warn!("DENY (builtin) CONNECT {host_port}");
         policy.record(&host_port, false, "builtin denylist");
-        conn.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-            .await?;
-        return Ok(());
+        return respond(&mut conn, "403 Forbidden").await;
     }
 
     if !policy.is_allowed(&host_port) {
         tracing::info!("DENY CONNECT {host_port}");
         policy.record(&host_port, false, "not in allow-list");
-        conn.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-            .await?;
-        return Ok(());
+        return respond(&mut conn, "403 Forbidden").await;
     }
     tracing::info!("ALLOW CONNECT {host_port}");
     policy.record(&host_port, true, "");
@@ -219,11 +220,7 @@ async fn handle_connect(
     let Ok(addrs) = private.resolve(&host, port, None).await else {
         tracing::warn!("CONNECT resolve {host_port} denied/failed");
         policy.record(&host_port, false, "resolve/denylist");
-        conn.write_all(
-            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        )
-        .await?;
-        return Ok(());
+        return respond(&mut conn, "502 Bad Gateway").await;
     };
 
     if let Some(injector) = injection
@@ -238,11 +235,7 @@ async fn handle_connect(
         tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(addrs.as_slice())).await
     else {
         tracing::warn!("CONNECT dial {host_port} failed");
-        conn.write_all(
-            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        )
-        .await?;
-        return Ok(());
+        return respond(&mut conn, "502 Bad Gateway").await;
     };
 
     conn.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
@@ -416,27 +409,19 @@ async fn handle_http(
 ) -> anyhow::Result<()> {
     let Some((host_port, _path)) = split_absolute_uri(&req.target) else {
         tracing::info!("DENY HTTP (non-absolute target {})", req.target);
-        conn.write_all(
-            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        )
-        .await?;
-        return Ok(());
+        return respond(&mut conn, "400 Bad Request").await;
     };
 
     let (host, port) = split_host_port(&host_port, 80);
     if let Some(reason) = gate.refuse_connection(&host, false) {
         tracing::warn!("DENY (human gate) HTTP {} {}: {reason}", req.method, req.target);
         policy.record(&host_port, false, &reason);
-        conn.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-            .await?;
-        return Ok(());
+        return respond(&mut conn, "403 Forbidden").await;
     }
     if host_is_denied(&host, private.exempts(&host, port)) {
         tracing::warn!("DENY (builtin) HTTP {} {}", req.method, req.target);
         policy.record(&host_port, false, "builtin denylist");
-        conn.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-            .await?;
-        return Ok(());
+        return respond(&mut conn, "403 Forbidden").await;
     }
 
     let prepared = match http1::prepare(&req.raw, &host, Some(port)) {
@@ -444,11 +429,7 @@ async fn handle_http(
         Err(reason) => {
             tracing::warn!("DENY HTTP {} {}: {reason}", req.method, req.target);
             policy.record(&host_port, false, &reason.to_string());
-            conn.write_all(
-                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            )
-            .await?;
-            return Ok(());
+            return respond(&mut conn, "400 Bad Request").await;
         }
     };
     let prepared = &prepared;
@@ -456,9 +437,7 @@ async fn handle_http(
     if !policy.is_allowed(&host_port) {
         tracing::info!("DENY HTTP {} {}", req.method, req.target);
         policy.record(&host_port, false, "not in allow-list");
-        conn.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-            .await?;
-        return Ok(());
+        return respond(&mut conn, "403 Forbidden").await;
     }
     tracing::info!("ALLOW HTTP {} {}", req.method, req.target);
     policy.record(&host_port, true, "");
@@ -466,21 +445,13 @@ async fn handle_http(
     let Ok(addrs) = private.resolve(&host, port, None).await else {
         tracing::warn!("HTTP resolve {host_port} denied/failed");
         policy.record(&host_port, false, "resolve/denylist");
-        conn.write_all(
-            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        )
-        .await?;
-        return Ok(());
+        return respond(&mut conn, "502 Bad Gateway").await;
     };
     let Ok(Ok(mut upstream)) =
         tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(addrs.as_slice())).await
     else {
         tracing::warn!("HTTP dial {host_port} failed");
-        conn.write_all(
-            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        )
-        .await?;
-        return Ok(());
+        return respond(&mut conn, "502 Bad Gateway").await;
     };
 
     http1::relay_one(&mut conn, &mut upstream, prepared, &req.raw).await
