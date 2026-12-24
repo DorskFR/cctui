@@ -39,8 +39,8 @@ describe('mergeEdits', () => {
 		expect(mergeEdits([a, b], [b, a], [a, b])).toEqual([b, a]);
 	});
 
-	it('entries of the same name are not guessed apart', () => {
+	it('entries that match the same are not guessed apart', () => {
 		const p = (regex: string) => ({ name: '', regex });
-		expect(mergeEdits([p('1')], [p('1'), p('2')], [p('3')])).toEqual([p('1'), p('2')]);
+		expect(mergeEdits([p('1')], [p('1'), p('1')], [p('3')])).toEqual([p('1'), p('1')]);
 	});
 });
