@@ -3,16 +3,11 @@
 	import { useResourceShares, useResourceShareActions } from '#lib/queries/index.ts';
 	import { Busy } from '#lib/busy.svelte.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
-	import { Button, ConfirmModal, Input, Select, Text, Timestamp } from '@dorsk/tsumikit';
+	import { Button, Input, Select, Text, Timestamp } from '@dorsk/tsumikit';
+	import AskFirst from '#lib/components/molecules/AskFirst.svelte';
 	import { m } from '#lib/paraglide/messages.js';
 
-	type Ask = { title: string; message?: string; label: string; run: () => void };
-	let ask = $state<Ask | null>(null);
-	let asking = $state(false);
-	function confirmFirst(a: Ask) {
-		ask = a;
-		asking = true;
-	}
+	let confirmFirst = $state<AskFirst>();
 
 	// "Shared with" section for any shareable resource: lists live
 	// grants, a user-picker (login or UUID) to grant `use` — or one of `actions`
@@ -61,7 +56,7 @@
 	}
 
 	function revoke(userId: string, name: string) {
-		confirmFirst({
+		confirmFirst?.ask({
 			title: m.providers_share_confirm_revoke({ name, noun }),
 			label: m.providers_share_revoke(),
 			run: async () => {
@@ -116,17 +111,7 @@
 	</div>
 </div>
 
-{#if ask}
-	<ConfirmModal
-		bind:open={asking}
-		tone="danger"
-		title={ask.title}
-		message={ask.message}
-		confirmLabel={ask.label}
-		cancelLabel={m.common_cancel()}
-		onconfirm={ask.run}
-	/>
-{/if}
+<AskFirst bind:this={confirmFirst} />
 
 <style>
 	.shares {

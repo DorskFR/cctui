@@ -592,20 +592,6 @@ describe('onFrame, one fixture per ServerEvent variant', () => {
 		expect(c.guardStep(SID)?.step).toBe(3);
 	});
 
-	it('text_delta reaches the per-session listener, which toggles the watch on and off', () => {
-		const { c, sock } = setup();
-		const deltas: unknown[] = [];
-		const off = c.onTextDelta(SID, (d) => deltas.push(d));
-		expect(sock.sent.at(-1)).toEqual({ type: 'watch_text', session_id: SID, watch: true });
-		sock.deliver(fixtures.text_delta);
-		sock.deliver({ ...fixtures.text_delta, session_id: 'other' });
-		expect(deltas).toEqual([{ item_id: 'msg_01:0', delta: 'Hel' }]);
-		off();
-		expect(sock.sent.at(-1)).toEqual({ type: 'watch_text', session_id: SID, watch: false });
-		sock.deliver(fixtures.text_delta);
-		expect(deltas).toHaveLength(1);
-	});
-
 	it('pty_chunk decodes base64 for terminal listeners', () => {
 		const { c, sock } = setup();
 		const chunks: Uint8Array[] = [];

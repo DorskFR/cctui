@@ -7,7 +7,6 @@ import {
 	forksFromTranscript,
 	harnessCapabilities,
 	harnessForAdapter,
-	harnessForProvider,
 	harnessLabel,
 	harnessPermissionModes,
 	harnessesForProviders,
@@ -48,7 +47,6 @@ describe('harness picker options', () => {
 		expect(pickableHarnesses(table).map((h) => h.id)).not.toContain('antigravity');
 		expect(harnessLabel('antigravity', table)).toBe('Antigravity');
 		expect(harnessesForProviders(['google'], table)).toEqual(['gemini', 'antigravity']);
-		expect(harnessForProvider('google', table)).toBe('gemini');
 	});
 
 	it('leaves a default-off row out until a machine enables it', () => {
@@ -154,10 +152,7 @@ describe('permission modes', () => {
 });
 
 describe('provider to harness', () => {
-	it('is the first row of the credential family', () => {
-		expect(harnessForProvider('anthropic-compatible', table)).toBe('claude-code');
-		expect(harnessForProvider('openai', table)).toBe('codex');
-		expect(harnessForProvider('fireworks', table)).toBe('opencode');
+	it('is every row of the credential families', () => {
 		expect(harnessesForProviders(['fireworks', 'anthropic'], table)).toEqual([
 			'claude-code',
 			'opencode'

@@ -1,6 +1,5 @@
 import type { AgentEvent } from '@bindings/AgentEvent';
 import type { ServerEvent } from '@bindings/ServerEvent';
-import type { UserAction } from '@bindings/UserAction';
 import type { Notification as Notice } from '@bindings/Notification';
 import type { GuardStepState } from '@bindings/GuardStepState';
 import type { SendFollowup } from '@bindings/SendFollowup';
@@ -11,6 +10,8 @@ import { m } from '#lib/paraglide/messages.js';
 import type { QueryClient } from '@tanstack/svelte-query';
 import {
 	KeyedListeners,
+	Listeners,
+	Slot,
 	decodeBase64,
 	isFollowupInProgress,
 	scheduledLaunchPatch,
@@ -30,15 +31,7 @@ import {
 
 export type CommandResultEvent = { commandId: string; ok: boolean; error: string | null };
 import { CommandWaiters } from './commands';
-import {
-	LivePrompts,
-	type AskCb,
-	type PermCb,
-	type PlanCb,
-	type SoftLimitCb,
-	type ToolBlockCb,
-	type UserActionsCb
-} from './prompts';
+import { LivePrompts } from './prompts';
 import { SessionStreams, type StreamCb } from './stream';
 import { LiveSocket, type Status } from './socket.svelte';
 import { DeliveryTracker, type DeliverySnapshot } from './delivery';
@@ -71,10 +64,6 @@ const WAITING_FRAMES = new Set<ServerEvent['type']>([
 const LIST_EVENT_KINDS = new Set(['session.archived', 'session.unarchived', 'session.detached']);
 
 type PtyCb = (data: Uint8Array) => void;
-/** A slice of streamed assistant text; the final stream block is the truth. */
-export type TextDelta = { item_id: string; delta: string };
-type TextDeltaCb = (delta: TextDelta) => void;
-type GithubCb = (ev: GithubEvent) => void;
 
 function traced(): { traceparent?: string } {
 	const traceparent = activeTraceparent();
@@ -111,8 +100,6 @@ export class WsClient {
 			// re-arm live-terminal watches so the daemon PTY stream resumes
 			for (const id of this.ptyWatched)
 				this.send({ type: 'watch_terminal', session_id: id, watch: true });
-			for (const id of this.textWatched)
-				this.send({ type: 'watch_text', session_id: id, watch: true });
 			this.delivery.redispatchParked();
 		},
 		onFrame: (raw) => this.onFrame(raw)
@@ -133,23 +120,16 @@ export class WsClient {
 	/** Sessions this client is watching the live terminal of, re-sent on
 	 * reconnect so the daemon stream resumes after a drop. */
 	private ptyWatched = new Set<string>();
-	/** Streamed assistant text listeners keyed by session id; the voice loop
-	 * is the intended consumer. Never buffered: a late listener waits for the
-	 * final block like everyone else. */
-	private textCbs = new KeyedListeners<TextDelta>();
-	/** Sessions whose streamed text this client asked for, re-sent on reconnect. */
-	private textWatched = new Set<string>();
 	/** Last workflow-guard step per session, so a header mounting after the
-	 * frame still shows it; listeners keyed by session id. */
-	private guardSteps = new Map<string, GuardStepState>();
-	private guardStepCbs = new KeyedListeners<GuardStepState | null>();
+	 * frame still shows it. */
+	private guardSteps = new Slot<GuardStepState | null>(null);
 	/** GitHub inbox listeners; not session-keyed — one
 	 * broadcast channel the mounted inbox subscribes to. Not reactive. */
-	private githubCbs = new Set<GithubCb>();
+	private githubCbs = new Listeners<GithubEvent>();
 
 	private streams = new SessionStreams();
 	private prompts = new LivePrompts({
-		emitListPatch: (p) => this.emitListPatch(p),
+		emitListPatch: (p) => this.listPatchCbs.emit(p),
 		markListDirty: () => this.markListDirty()
 	});
 	private commands = new CommandWaiters();
@@ -210,7 +190,7 @@ export class WsClient {
 		}
 		if (msg.type === 'prompts_replayed') this.catchUp.attached(msg.session_id);
 		if (WAITING_FRAMES.has(msg.type) || (msg.type === 'event' && LIST_EVENT_KINDS.has(msg.event.kind)))
-			for (const cb of this.waitingCbs) cb();
+			this.waitingCbs.emit();
 		if (this.prompts.handleFrame(msg)) return;
 		switch (msg.type) {
 			case 'stream': {
@@ -227,12 +207,8 @@ export class WsClient {
 				this.signInCbs.emit(msg.session_id, msg.url);
 				break;
 			}
-			case 'text_delta': {
-				this.textCbs.emit(msg.session_id, { item_id: msg.item_id, delta: msg.delta });
-				break;
-			}
 			case 'guard_step_state': {
-				this.setGuardStep(msg.session_id, msg.state);
+				this.guardSteps.set(msg.session_id, msg.state);
 				break;
 			}
 			case 'message_ack': {
@@ -243,19 +219,20 @@ export class WsClient {
 			}
 			case 'command_result': {
 				this.commands.resolveCommand(msg.command_id, { ok: msg.ok, error: msg.error ?? undefined });
-				for (const cb of this.commandResultCbs) cb({ commandId: msg.command_id, ok: msg.ok, error: msg.error ?? null });
+				this.commandResultCbs.emit({ commandId: msg.command_id, ok: msg.ok, error: msg.error ?? null });
 				break;
 			}
 			case 'github_event': {
 				const ev: GithubEvent = { kind: msg.kind, payload: msg.payload };
-				for (const cb of this.githubCbs) cb(ev);
+				this.githubCbs.emit(ev);
 				break;
 			}
 			case 'session_ended': {
 				const { type: _, ...ev } = msg;
 				this.commands.settleSpawn(ev.session_id, spawnOutcomeFromEnd(ev.reason, ev.detail ?? null));
-				this.clearGuardStep(ev.session_id);
-				for (const cb of this.sessionEndedCbs) cb(ev);
+				// An ended session no longer runs under its pod's guard; a resume re-reports the step.
+				this.guardSteps.clear(ev.session_id);
+				this.sessionEndedCbs.emit(ev);
 				this.markListDirty();
 				break;
 			}
@@ -282,19 +259,19 @@ export class WsClient {
 				break;
 			}
 			case 'session_outcome':
-				this.emitListPatch({ session_id: msg.session_id, latest_outcome: msg.outcome });
+				this.listPatchCbs.emit({ session_id: msg.session_id, latest_outcome: msg.outcome });
 				this.markListDirty();
 				break;
 			case 'notification':
-				for (const cb of this.notificationCbs) cb(msg.notification);
+				this.notificationCbs.emit(msg.notification);
 				break;
 			case 'notifications_unread':
-				for (const cb of this.unreadCbs) cb(msg.count);
+				this.unreadCbs.emit(msg.count);
 				break;
 			case 'scheduled_launch': {
 				const { type: _, ...ev } = msg;
 				const patch = scheduledLaunchPatch(ev);
-				if (patch) this.emitListPatch(patch);
+				if (patch) this.listPatchCbs.emit(patch);
 				else this.markListDirty();
 				break;
 			}
@@ -310,16 +287,16 @@ export class WsClient {
 				break;
 			case 'cctuiverse_changed': {
 				const ev = { session_id: msg.session_id ?? null, room_id: msg.room_id ?? null };
-				for (const cb of this.cctuiverseCbs) cb(ev);
+				this.cctuiverseCbs.emit(ev);
 				break;
 			}
 			case 'machine_resources': {
 				const { type: _, ...p } = msg;
-				for (const cb of this.machineResourcesCbs) cb(p);
+				this.machineResourcesCbs.emit(p);
 				break;
 			}
 			case 'event': {
-				for (const cb of this.eventCbs) cb(msg.event);
+				this.eventCbs.emit(msg.event);
 				if (LIST_EVENT_KINDS.has(msg.event.kind)) this.markListDirty();
 				break;
 			}
@@ -331,7 +308,7 @@ export class WsClient {
 					account_id: msg.account_id,
 					usage: msg.usage as unknown as AccountUsage
 				};
-				for (const cb of this.accountUsageCbs) cb(p);
+				this.accountUsageCbs.emit(p);
 				break;
 			}
 			case 'resync':
@@ -361,55 +338,34 @@ export class WsClient {
 	private ingestStream(sid: string, ev: AgentEvent) {
 		this.streams.appendEvent(sid, ev);
 		const patch = streamListPatch(sid, ev);
-		if (patch) this.emitListPatch(patch);
+		if (patch) this.listPatchCbs.emit(patch);
 	}
 
 	/** Live host resource snapshots, one per daemon heartbeat, for the header
 	 *  gauge to patch its query cache without a refetch. */
-	private machineResourcesCbs = new Set<(ev: MachineResourcesEvent) => void>();
-	onMachineResources(cb: (ev: MachineResourcesEvent) => void): () => void {
-		this.machineResourcesCbs.add(cb);
-		return () => this.machineResourcesCbs.delete(cb);
-	}
+	private machineResourcesCbs = new Listeners<MachineResourcesEvent>();
+	onMachineResources = this.machineResourcesCbs.add;
 
-	private cctuiverseCbs = new Set<(ev: CctuiverseChangedEvent) => void>();
-	onCctuiverseChanged(cb: (ev: CctuiverseChangedEvent) => void): () => void {
-		this.cctuiverseCbs.add(cb);
-		return () => this.cctuiverseCbs.delete(cb);
-	}
+	private cctuiverseCbs = new Listeners<CctuiverseChangedEvent>();
+	onCctuiverseChanged = this.cctuiverseCbs.add;
 
 	/** Something may have joined or left what waits for the user. */
-	private waitingCbs = new Set<() => void>();
-	onWaitingChanged(cb: () => void): () => void {
-		this.waitingCbs.add(cb);
-		return () => this.waitingCbs.delete(cb);
-	}
+	private waitingCbs = new Listeners<void>();
+	onWaitingChanged = this.waitingCbs.add;
 
-	private notificationCbs = new Set<(n: Notice) => void>();
-	onNotification(cb: (n: Notice) => void): () => void {
-		this.notificationCbs.add(cb);
-		return () => this.notificationCbs.delete(cb);
-	}
+	private notificationCbs = new Listeners<Notice>();
+	onNotification = this.notificationCbs.add;
 
-	private unreadCbs = new Set<(count: number) => void>();
-	onNotificationsUnread(cb: (count: number) => void): () => void {
-		this.unreadCbs.add(cb);
-		return () => this.unreadCbs.delete(cb);
-	}
+	private unreadCbs = new Listeners<number>();
+	onNotificationsUnread = this.unreadCbs.add;
 
-	private accountUsageCbs = new Set<(ev: AccountUsageEvent) => void>();
-	onAccountUsage(cb: (ev: AccountUsageEvent) => void): () => void {
-		this.accountUsageCbs.add(cb);
-		return () => this.accountUsageCbs.delete(cb);
-	}
+	private accountUsageCbs = new Listeners<AccountUsageEvent>();
+	onAccountUsage = this.accountUsageCbs.add;
 
 	/** Lifecycle rows as they are recorded; the events page and the session
 	 *  Events tab prepend them instead of refetching. */
-	private eventCbs = new Set<(ev: LifecycleEvent) => void>();
-	onEvent(cb: (ev: LifecycleEvent) => void): () => void {
-		this.eventCbs.add(cb);
-		return () => this.eventCbs.delete(cb);
-	}
+	private eventCbs = new Listeners<LifecycleEvent>();
+	onEvent = this.eventCbs.add;
 
 	/** Keyed by the superseded session (`from`). */
 	private supersededCbs = new KeyedListeners<SessionSuperseded>();
@@ -423,19 +379,13 @@ export class WsClient {
 		return this.followupFailedCbs.add(from, cb);
 	}
 
-	private sessionEndedCbs = new Set<(ev: SessionEndedEvent) => void>();
-	onSessionEnded(cb: (ev: SessionEndedEvent) => void): () => void {
-		this.sessionEndedCbs.add(cb);
-		return () => this.sessionEndedCbs.delete(cb);
-	}
+	private sessionEndedCbs = new Listeners<SessionEndedEvent>();
+	onSessionEnded = this.sessionEndedCbs.add;
 
 	/** Every `command_result`, including one that arrives after its waiter gave
 	 *  up: a spawn's late verdict lands on the pending card. */
-	private commandResultCbs = new Set<(r: CommandResultEvent) => void>();
-	onCommandResult(cb: (r: CommandResultEvent) => void): () => void {
-		this.commandResultCbs.add(cb);
-		return () => this.commandResultCbs.delete(cb);
-	}
+	private commandResultCbs = new Listeners<CommandResultEvent>();
+	onCommandResult = this.commandResultCbs.add;
 
 	/** Debounced list-refresh trigger: bumps changeTick at most ~once/2s. */
 	private markListDirty() {
@@ -448,14 +398,8 @@ export class WsClient {
 
 	// Per-session in-place patches; full refetches are reserved for structural
 	// changes and the 15s poll reconciles the rest.
-	private listPatchCbs = new Set<(p: SessionListPatch) => void>();
-	onListPatch(cb: (p: SessionListPatch) => void): () => void {
-		this.listPatchCbs.add(cb);
-		return () => this.listPatchCbs.delete(cb);
-	}
-	private emitListPatch(p: SessionListPatch) {
-		for (const cb of this.listPatchCbs) cb(p);
-	}
+	private listPatchCbs = new Listeners<SessionListPatch>();
+	onListPatch = this.listPatchCbs.add;
 
 	subscribe(id: string) {
 		const n = this.subscribed.get(id) ?? 0;
@@ -563,48 +507,19 @@ export class WsClient {
 		return this.signInCbs.add(id, cb);
 	}
 
-	/** Receive a session's assistant text as it streams. The first listener
-	 * turns the daemon's delta forwarding on, the last one off; the returned
-	 * fn unsubscribes. */
-	onTextDelta(id: string, cb: TextDeltaCb): () => void {
-		const off = this.textCbs.add(id, cb);
-		if (!this.textWatched.has(id)) {
-			this.textWatched.add(id);
-			this.send({ type: 'watch_text', session_id: id, watch: true });
-		}
-		return () => {
-			off();
-			if (!this.textCbs.has(id) && this.textWatched.delete(id)) {
-				this.send({ type: 'watch_text', session_id: id, watch: false });
-			}
-		};
-	}
-
 	onStream(id: string, cb: StreamCb): () => void {
 		return this.streams.onStream(id, cb);
 	}
 
 	/** The session's last reported workflow-guard step, if any frame carried one. */
-	guardStep(id: string): GuardStepState | null {
-		return this.guardSteps.get(id) ?? null;
-	}
-
-	setGuardStep(id: string, state: GuardStepState) {
-		this.guardSteps.set(id, state);
-		this.guardStepCbs.emit(id, state);
-	}
-
-	/** An ended session no longer runs under its pod's guard; a resume re-reports the step. */
-	clearGuardStep(id: string) {
-		if (this.guardSteps.delete(id)) this.guardStepCbs.emit(id, null);
-	}
+	guardStep = this.guardSteps.get;
 
 	/** Seed the step from an HTTP read (the WS only pushes changes). A frame
 	 * landing while the read is in flight is fresher and wins. */
 	async seedGuardStep(id: string, read: Promise<GuardStepState | null>) {
 		const before = this.guardSteps.get(id);
 		const res = await read;
-		if (res && this.guardSteps.get(id) === before) this.setGuardStep(id, res);
+		if (res && this.guardSteps.get(id) === before) this.guardSteps.set(id, res);
 	}
 
 	/** Follow a session's workflow-guard step, `null` once it ends. Returns an unsubscribe fn. */
@@ -612,7 +527,7 @@ export class WsClient {
 		id: string,
 		cb: (ev: Omit<GuardStepEvent, 'state'> & { state: GuardStepState | null }) => void
 	): () => void {
-		return this.guardStepCbs.add(id, (state) => cb({ session_id: id, state }));
+		return this.guardSteps.onChange(id, (state) => cb({ session_id: id, state }));
 	}
 
 	/** Register a live GitHub inbox listener. Fires on every
@@ -620,59 +535,21 @@ export class WsClient {
 	 * rows. Returns an unsubscribe fn. Mirrors `onStream`'s callback shape so
 	 * the inbox keeps its refresh in component-local `$state`, never reading a
 	 * keyed `$state` off this singleton via `$derived`. */
-	onGithubEvent(cb: GithubCb): () => void {
-		this.githubCbs.add(cb);
-		return () => this.githubCbs.delete(cb);
-	}
+	onGithubEvent = this.githubCbs.add;
 
-	pendingCount(id: string): number {
-		return this.prompts.pendingCount(id);
-	}
-
-	onPerms(id: string, cb: PermCb): () => void {
-		return this.prompts.onPerms(id, cb);
-	}
-
-	onAsk(id: string, cb: AskCb): () => void {
-		return this.prompts.onAsk(id, cb);
-	}
-
-	clearAsk(id: string) {
-		this.prompts.clearAsk(id);
-	}
-
-	onPlan(id: string, cb: PlanCb): () => void {
-		return this.prompts.onPlan(id, cb);
-	}
-
-	clearPlan(id: string) {
-		this.prompts.clearPlan(id);
-	}
-
-	onSoftLimit(id: string, cb: SoftLimitCb): () => void {
-		return this.prompts.onSoftLimit(id, cb);
-	}
-
-	onToolBlock(id: string, cb: ToolBlockCb): () => void {
-		return this.prompts.onToolBlock(id, cb);
-	}
-
-	onUserActions(id: string, cb: UserActionsCb): () => void {
-		return this.prompts.onUserActions(id, cb);
-	}
-
+	pendingCount = this.prompts.pendingCount;
+	onPerms = this.prompts.onPerms;
+	onAsk = this.prompts.onAsk;
+	clearAsk = this.prompts.clearAsk;
+	onPlan = this.prompts.onPlan;
+	clearPlan = this.prompts.clearPlan;
+	onSoftLimit = this.prompts.onSoftLimit;
+	clearSoftLimit = this.prompts.clearSoftLimit;
+	onToolBlock = this.prompts.onToolBlock;
+	dismissToolBlock = this.prompts.dismissToolBlock;
+	onUserActions = this.prompts.onUserActions;
 	/** Seed the list from an HTTP read (the WS only pushes changes). */
-	setUserActions(id: string, list: UserAction[]) {
-		this.prompts.setUserActions(id, list);
-	}
-
-	dismissToolBlock(id: string) {
-		this.prompts.dismissToolBlock(id);
-	}
-
-	clearSoftLimit(id: string) {
-		this.prompts.clearSoftLimit(id);
-	}
+	setUserActions = this.prompts.setUserActions;
 
 	/** Send a typed message. Returns true if the frame went out, false if the
 	 * socket wasn't OPEN (caller should keep the draft + surface a notice).

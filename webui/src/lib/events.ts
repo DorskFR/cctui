@@ -29,17 +29,6 @@ export function severityDot(severity: string): 'active' | 'stale' | 'dead' {
 	}
 }
 
-export function severityTone(severity: string): 'info' | 'warn' | 'danger' {
-	switch (severity) {
-		case 'error':
-			return 'danger';
-		case 'warn':
-			return 'warn';
-		default:
-			return 'info';
-	}
-}
-
 export function actorKind(actor: string): ActorKind {
 	if (actor.startsWith('user:')) return 'user';
 	if (actor.startsWith('agent:')) return 'agent';

@@ -230,16 +230,6 @@ export function specChain(
 	].join(' · ');
 }
 
-/** `base`, else `base 2`, `base 3`… — whatever the caller's list lacks. */
-export function uniqueProfileName(base: string, existing: readonly string[]): string {
-	const taken = new Set(existing.map((n) => n.toLowerCase()));
-	if (!taken.has(base.toLowerCase())) return base;
-	for (let i = 2; ; i++) {
-		const candidate = `${base} ${i}`;
-		if (!taken.has(candidate.toLowerCase())) return candidate;
-	}
-}
-
 /** Profiles A–Z by name: case-insensitive, digits compared as numbers. */
 export function sortProfiles<T extends { id: string; name: string }>(list: readonly T[]): T[] {
 	return [...list].sort(
@@ -266,29 +256,4 @@ export function initialProfile(
 	lastUsedId: string | null
 ): SessionProfile | null {
 	return profiles.find((p) => p.id === lastUsedId) ?? profiles[0] ?? null;
-}
-
-/** Move `id` to `index` (clamped). An id the list lacks changes nothing. */
-export function moveProfile<T extends { id: string }>(
-	list: readonly T[],
-	id: string,
-	index: number
-): T[] {
-	const next = [...list];
-	const from = next.findIndex((p) => p.id === id);
-	if (from < 0) return next;
-	const [row] = next.splice(from, 1);
-	next.splice(Math.max(0, Math.min(next.length, index)), 0, row);
-	return next;
-}
-
-/** Drop `id` onto `targetId`: it takes the target's slot. */
-export function moveProfileOnto<T extends { id: string }>(
-	list: readonly T[],
-	id: string,
-	targetId: string
-): T[] {
-	const to = list.findIndex((p) => p.id === targetId);
-	if (to < 0 || id === targetId) return [...list];
-	return moveProfile(list, id, to);
 }

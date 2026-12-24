@@ -199,11 +199,6 @@ async function present(res: Response, name: string): Promise<void> {
 	await presentBlob(await res.blob(), res.headers.get('content-type'), name);
 }
 
-/** Whether `previewFile` opens an overlay for a file of this type. */
-export function previewable(contentType: string | null): boolean {
-	return classify(contentType) !== 'download';
-}
-
 /** A not-yet-uploaded `File` in the same overlay a fetched one gets. */
 export async function previewFile(file: File): Promise<void> {
 	await presentBlob(file, file.type, file.name);

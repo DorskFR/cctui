@@ -57,9 +57,3 @@ export function requesterFacts(
 export function isDecidable(status: DeviceAuthStatus): boolean {
 	return status === 'pending';
 }
-
-export function statusTone(status: DeviceAuthStatus): 'info' | 'success' | 'danger' {
-	if (status === 'approved') return 'success';
-	if (status === 'pending') return 'info';
-	return 'danger';
-}

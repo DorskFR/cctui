@@ -5,7 +5,6 @@ import {
 	batteryEntries,
 	countdown,
 	headlinePct,
-	headroomTone,
 	paceState,
 	patchUsageEntries,
 	wallInMs,
@@ -31,16 +30,14 @@ const lists = <T>(of: readonly T[], max: number): T[][] =>
 const win = (key: string, utilization: number) => ({ key, utilization }) as UsageWindow;
 const pace = (ratio: number, projected_wall_at?: string | null) => ({ ratio, projected_wall_at }) as UsagePace;
 
-// Under half used is fine, from half to under four fifths a warning, then danger; the bar shows whole
-// percents within 0 to 100. Every tenth of a percent from -1 to 121, and what is no number.
-it('colours and fills the bar by what is used', () => {
+// The bar shows whole percents within 0 to 100. Every tenth of a percent from -1 to 121, and what is
+// no number.
+it('fills the bar by what is used', () => {
 	for (let tenths = -10; tenths <= 1210; tenths++) {
 		const used = tenths / 10;
-		same(used, headroomTone(used), tenths < 500 ? 'ok' : tenths < 800 ? 'warn' : 'danger');
 		same(used, barPct(win('x', used)), Math.min(100, Math.max(0, Math.floor((tenths + 5) / 10))));
 	}
 	for (const none of [null, NaN, Infinity]) {
-		same(none, headroomTone(none), 'unknown');
 		same(none, barPct(none === null ? null : win('x', none)), null);
 	}
 	settle();

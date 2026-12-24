@@ -1,18 +1,13 @@
 <script lang="ts">
-	import { Badge, Button, Callout, ConfirmModal, EmptyState, Field, Input, Text } from '@dorsk/tsumikit';
+	import { Badge, Button, Callout, EmptyState, Field, Input, Text } from '@dorsk/tsumikit';
 	import { useQueryClient } from '@tanstack/svelte-query';
+	import AskFirst from '#lib/components/molecules/AskFirst.svelte';
 	import { copyText } from '#lib/clipboard.ts';
 	import { endpoints, qk, usePluginInstanceSettings } from '#lib/queries/index.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
 
-	type Ask = { title: string; message?: string; label: string; run: () => void };
-	let ask = $state<Ask | null>(null);
-	let asking = $state(false);
-	function confirmFirst(a: Ask) {
-		ask = a;
-		asking = true;
-	}
+	let confirmFirst = $state<AskFirst>();
 
 	let { pluginId }: { pluginId: string } = $props();
 
@@ -62,7 +57,7 @@
 	}
 
 	function clearSecret(key: string) {
-		confirmFirst({
+		confirmFirst?.ask({
 			title: m.settings_plugins_instance_secret_clear_title({ key }),
 			message: m.settings_plugins_instance_secret_clear_confirm(),
 			label: m.settings_plugins_instance_secret_clear(),
@@ -75,7 +70,7 @@
 	}
 
 	function rotate() {
-		confirmFirst({
+		confirmFirst?.ask({
 			title: m.settings_plugins_instance_proxy_rotate_title(),
 			message: m.settings_plugins_instance_proxy_rotate_confirm(),
 			label: m.settings_plugins_instance_proxy_rotate(),
@@ -197,17 +192,7 @@
 	{/if}
 </div>
 
-{#if ask}
-	<ConfirmModal
-		bind:open={asking}
-		tone="danger"
-		title={ask.title}
-		message={ask.message}
-		confirmLabel={ask.label}
-		cancelLabel={m.common_cancel()}
-		onconfirm={ask.run}
-	/>
-{/if}
+<AskFirst bind:this={confirmFirst} />
 
 <style>
 	.form {

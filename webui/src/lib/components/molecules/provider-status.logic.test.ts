@@ -5,7 +5,6 @@ import {
   familyLabel,
   indicatorTone,
   isDegraded,
-  statusForProvider,
   worstIndicator,
 } from "./provider-status.logic";
 
@@ -35,7 +34,6 @@ describe("provider status", () => {
     expect(degraded(undefined)).toEqual([]);
     expect(worstIndicator(undefined)).toBeNull();
     expect(indicatorTone(worstIndicator(undefined))).toBeNull();
-    expect(statusForProvider(undefined, "anthropic")).toBeNull();
   });
 
   it("keeps only the degraded families", () => {
@@ -68,19 +66,5 @@ describe("provider status", () => {
     expect(familyLabel("anthropic")).toBe("Claude");
     expect(familyLabel("openai")).toBe("Codex");
     expect(familyLabel("whatever")).toBe("whatever");
-  });
-
-  it("attributes an incident only to the first-party provider of that family", () => {
-    const list = [status({ family: "anthropic", indicator: "minor" })];
-    expect(statusForProvider(list, "anthropic")?.family).toBe("anthropic");
-    expect(statusForProvider(list, "anthropic-compatible")).toBeNull();
-    expect(statusForProvider(list, "openai-compatible")).toBeNull();
-    expect(statusForProvider(list, "fireworks")).toBeNull();
-    expect(statusForProvider(list, "openai")).toBeNull();
-  });
-
-  it("does not attribute a healthy family to its own provider", () => {
-    const list = [status({ family: "openai", indicator: "none" })];
-    expect(statusForProvider(list, "openai")).toBeNull();
   });
 });

@@ -4,8 +4,7 @@ import {
 	isCompleteUserCode,
 	isDecidable,
 	normalizeUserCode,
-	requesterFacts,
-	statusTone
+	requesterFacts
 } from './deviceAuth';
 
 describe('normalizeUserCode', () => {
@@ -51,13 +50,6 @@ describe('status', () => {
 		for (const s of ['approved', 'denied', 'expired'] as const) {
 			expect(isDecidable(s)).toBe(false);
 		}
-	});
-
-	it('tones a dead request as a danger and an approved one as success', () => {
-		expect(statusTone('pending')).toBe('info');
-		expect(statusTone('approved')).toBe('success');
-		expect(statusTone('denied')).toBe('danger');
-		expect(statusTone('expired')).toBe('danger');
 	});
 });
 

@@ -7,12 +7,9 @@ import {
 	applySpec,
 	initialProfile,
 	modelField,
-	moveProfile,
-	moveProfileOnto,
 	specChain,
 	specChanges,
 	specFromForm,
-	uniqueProfileName,
 	type ProfileSpecForm
 } from '#lib/components/organisms/spawn/profiles.ts';
 import { parityFixture } from './fixtures';
@@ -36,10 +33,7 @@ type Fixture = {
 	applySpec: { form: Form; spec: SpecForm; out: Form }[];
 	specChanges: { a: SpecForm; b: SpecForm; out: number }[];
 	specChain: { spec: SpecForm; out: string }[];
-	uniqueProfileName: { base: string; existing: string[]; out: string }[];
 	initialProfile: { ids: string[]; last_used: string | null; out: string | null }[];
-	moveProfile: { ids: string[]; id: string; index: number; out: string[] }[];
-	moveProfileOnto: { ids: string[]; id: string; target: string; out: string[] }[];
 };
 
 const fx = parityFixture<Fixture>('profiles');
@@ -85,29 +79,11 @@ describe('spawn profile parity fixtures', () => {
 				JSON.stringify(c)
 			).toBe(c.out);
 	});
-	it('uniqueProfileName', () => {
-		for (const c of fx.uniqueProfileName)
-			expect(uniqueProfileName(c.base, c.existing), JSON.stringify(c)).toBe(c.out);
-	});
 	it('initialProfile', () => {
 		for (const c of fx.initialProfile)
 			expect(
 				initialProfile(c.ids.map(profileOf), c.last_used)?.id ?? null,
 				JSON.stringify(c)
 			).toBe(c.out);
-	});
-	it('moveProfile', () => {
-		for (const c of fx.moveProfile)
-			expect(
-				moveProfile(c.ids.map(profileOf), c.id, c.index).map((p) => p.id),
-				JSON.stringify(c)
-			).toEqual(c.out);
-	});
-	it('moveProfileOnto', () => {
-		for (const c of fx.moveProfileOnto)
-			expect(
-				moveProfileOnto(c.ids.map(profileOf), c.id, c.target).map((p) => p.id),
-				JSON.stringify(c)
-			).toEqual(c.out);
 	});
 });

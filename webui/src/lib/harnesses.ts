@@ -92,16 +92,6 @@ export const brandMark = (
 	return isBranded(harness.id) ? harness.id : harness.family;
 };
 
-/** The harness a provider credential runs: the first row of the provider's
- *  family. */
-export const harnessForProvider = (
-	provider: string,
-	table: HarnessTable = HARNESSES
-): string | undefined => {
-	const family = providerInfo(provider)?.family ?? 'anthropic';
-	return table.find((h) => h.family === family)?.id;
-};
-
 /** The harnesses a set of provider credentials can run, in table order. */
 export const harnessesForProviders = (
 	providers: readonly string[],

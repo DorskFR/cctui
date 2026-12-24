@@ -484,9 +484,6 @@ describe("SpawnModal profiles", () => {
       profile_id: "p1",
       account: "personal",
     });
-    expect(
-      JSON.parse(localStorage.getItem("cctui_profile_uses") ?? "{}").p1,
-    ).toHaveLength(1);
   });
 
   it("opens on the machine's last-used profile", async () => {

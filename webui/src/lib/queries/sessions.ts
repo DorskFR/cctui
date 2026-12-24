@@ -306,33 +306,6 @@ export const useRecentDirs = (machineId: () => string) =>
     staleTime: 30_000,
   }));
 
-export const useMachineDirs = (machineId: () => string, path: () => string) =>
-  createQuery(() => ({
-    queryKey: qk.machineDirs(machineId(), path()),
-    queryFn: () => endpoints.machineDirs(machineId(), path()),
-    enabled: !!machineId() && !!path() && hasFeature("files"),
-    staleTime: 10_000,
-    retry: false,
-  }));
-
-export const useCodexModels = (machineId: () => string) =>
-  createQuery(() => ({
-    queryKey: qk.codexModelsFor(machineId()),
-    queryFn: () => endpoints.codexModels(machineId()),
-    enabled: !!machineId(),
-    staleTime: 60_000,
-    retry: false,
-  }));
-
-export const useMergedCodexModels = (enabled: () => boolean = () => true) =>
-  createQuery(() => ({
-    queryKey: qk.codexModelsMerged,
-    queryFn: () => endpoints.codexModelsMerged(),
-    enabled: enabled(),
-    staleTime: 60_000,
-    retry: false,
-  }));
-
 export const useSessionBindings = (sessionId: () => string, enabled: () => boolean = () => true) =>
   createQuery(() => ({
     queryKey: qk.sessionBindings(sessionId()),

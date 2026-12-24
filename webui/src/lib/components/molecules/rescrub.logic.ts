@@ -43,10 +43,6 @@ export function rescrubIdentifierWarnings(job: PrivacyScanJob | null): string[] 
   return (job?.categories ?? []).filter((c) => c.identifier_warning).map((c) => c.category);
 }
 
-export function rescrubSampleLines(category: ScanCategory): string[] {
-  return category.samples.map((s) => `${s.text}   ${s.context}`);
-}
-
 export type RescrubNotice = "failed" | "done" | null;
 
 /** A finished job only notifies the panel that watched it run: the server keeps

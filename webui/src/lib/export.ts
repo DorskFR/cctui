@@ -69,25 +69,27 @@ const pollRole = (
   return pollDuplicate(content, turnId, seen) ? "poll" : "user";
 };
 
-interface Block {
-  role:
-    | "assistant"
-    | "thinking"
-    | "user"
-    | "context"
-    | "poll"
-    | "peer"
-    | "system"
-    | "marker"
-    | "tool"
-    | "result"
-    | "reset"
-    | "compact"
-    | "summary"
-    | "ask";
-  ts: number;
+type Role =
+  | "assistant"
+  | "thinking"
+  | "user"
+  | "context"
+  | "poll"
+  | "peer"
+  | "system"
+  | "marker"
+  | "tool"
+  | "result"
+  | "reset"
+  | "compact"
+  | "summary"
+  | "ask";
+
+/** One exported piece of the conversation, before either format prints it. */
+interface Entry {
+  role: Role;
   label?: string; // tool name / divider text
-  html: string; // inner HTML, already escaped/rendered
+  text: string;
 }
 
 function toolInputHtml(tool: string, input: unknown, opts: ExportOpts): string {
@@ -118,10 +120,6 @@ function formatAsk(input: unknown): string | null {
   return parts.length ? parts.join("") : null;
 }
 
-// Render markdown honoring the export's table formatting toggle.
-const md = (s: string, opts: ExportOpts) =>
-  renderMarkdown(s, { tables: opts.prettyTables });
-
 function contextLabel(b: InjectedBlock): string {
   if (b.kind !== "previous-conversation") return "Session context";
   return b.attrs.session
@@ -129,133 +127,90 @@ function contextLabel(b: InjectedBlock): string {
     : "Previous conversation";
 }
 
-function toBlock(
-  e: AgentEvent,
-  opts: ExportOpts,
-  seen: PollSeen,
-): Block | Block[] | null {
+/** What the export shows of one event, filters applied. A tool call has no
+ *  text: each format prints its input in its own way. */
+function entriesOf(e: AgentEvent, opts: ExportOpts, seen: PollSeen): Entry[] {
   if (breaksPollRun(e)) seen.last = null;
+  const entry = (
+    cat: MsgCategory,
+    role: Role,
+    text: string,
+    label?: string,
+  ): Entry[] => (visible(opts, cat) ? [{ role, text, label }] : []);
   switch (e.type) {
     case "text": {
-      if (!e.content.trim()) return null;
-      if (e.kind === "thinking" || e.kind === "redacted_thinking") {
-        const cat = e.kind === "thinking" ? "thinking" : "redacted";
-        if (!visible(opts, cat)) return null;
-        return { role: "thinking", ts: Number(e.ts), html: md(e.content, opts) };
+      if (!e.content.trim()) return [];
+      switch (e.kind) {
+        case "thinking":
+          return entry("thinking", "thinking", e.content);
+        case "redacted_thinking":
+          return entry("redacted", "thinking", e.content);
+        // Turn annotations belong to a turn, not the transcript body.
+        case "turn_annotation":
+          return [];
+        case "system_marker":
+          return entry("marker", "marker", e.content);
+        // A queued prompt is the user's own message; the drawer renders it as a
+        // user bubble carrying the queue state, so the export follows suit.
+        case "queue_op":
+          if ((e.operation ?? "queued") !== "queued") return [];
+          return entry("user", "user", e.content);
       }
-      // Turn annotations belong to a turn, not the transcript body.
-      if (e.kind === "turn_annotation") return null;
-      if (e.kind === "system_marker") {
-        if (!visible(opts, "marker")) return null;
-        return { role: "marker", ts: Number(e.ts), html: md(e.content, opts) };
+      if (!e.content.startsWith(USER_PREFIX)) {
+        const cat = e.kind === "attachment" ? "attachment" : "assistant";
+        return entry(cat, "assistant", e.content);
       }
-      // A queued prompt is the user's own message; the drawer renders it as a
-      // user bubble carrying the queue state, so the export follows suit.
-      if (e.kind === "queue_op") {
-        if ((e.operation ?? "queued") !== "queued") return null;
-        if (!visible(opts, "user") || !e.content.trim()) return null;
-        return { role: "user", ts: Number(e.ts), html: md(e.content, opts) };
-      }
-      if (e.content.startsWith(USER_PREFIX)) {
-        const raw = e.content.slice(USER_PREFIX.length).trimStart();
-        const { blocks, prose: content } = splitInjected(raw);
-        const head: Block[] = visible(opts, "context")
-          ? blocks.map((b) => ({
-              role: "context",
-              ts: Number(e.ts),
-              label: contextLabel(b),
-              html: md(b.body, opts),
-            }))
-          : [];
-        const withHead = (b: Block | null): Block[] | null => {
-          const all = b ? [...head, b] : head;
-          return all.length ? all : null;
-        };
-        if (!content.trim()) return withHead(null);
-        const peer = parsePeerMessage(content);
-        if (peer) {
-          if (!visible(opts, "peer")) return withHead(null);
-          return withHead({
-            role: "peer",
-            ts: Number(e.ts),
-            label: peer.from ?? undefined,
-            html: md(peer.body, opts),
-          });
-        }
-        const meta = looksMeta(content) || (!blocks.length && e.meta);
-        const role = pollRole(content, meta, seen, e.turn_id);
-        if (!visible(opts, role)) return withHead(null);
-        return withHead({ role, ts: Number(e.ts), html: md(content, opts) });
-      }
-      if (!visible(opts, e.kind === "attachment" ? "attachment" : "assistant"))
-        return null;
-      return { role: "assistant", ts: Number(e.ts), html: md(e.content, opts) };
+      const raw = e.content.slice(USER_PREFIX.length).trimStart();
+      const { blocks, prose: content } = splitInjected(raw);
+      const head = blocks.flatMap((b) =>
+        entry("context", "context", b.body, contextLabel(b)),
+      );
+      if (!content.trim()) return head;
+      const peer = parsePeerMessage(content);
+      if (peer)
+        return [
+          ...head,
+          ...entry("peer", "peer", peer.body, peer.from ?? undefined),
+        ];
+      const meta = looksMeta(content) || (!blocks.length && e.meta);
+      const role = pollRole(content, meta, seen, e.turn_id);
+      return [...head, ...entry(role, role, content)];
     }
-    case "reply":
-      if (!e.content.trim()) return null;
-      {
-        const role = pollRole(e.content, false, seen, e.turn_id);
-        if (!visible(opts, role)) return null;
-        return { role, ts: Number(e.ts), html: md(e.content, opts) };
-      }
+    case "reply": {
+      if (!e.content.trim()) return [];
+      const role = pollRole(e.content, false, seen, e.turn_id);
+      return entry(role, role, e.content);
+    }
     case "tool_call": {
-      if (e.tool === "AskUserQuestion") {
-        const ask = formatAsk(e.input);
-        if (ask)
-          return {
-            role: "ask",
-            ts: Number(e.ts),
-            label: "AskUserQuestion",
-            html: ask,
-          };
-      }
       const isMcp = e.tool.startsWith("mcp__");
       const cat =
         e.kind === "server_tool_use" ? "server_tool" : isMcp ? "mcp" : "tool";
-      if (!visible(opts, cat)) return null;
-      return {
-        role: "tool",
-        ts: Number(e.ts),
-        label: e.tool,
-        html: `<pre><code>${toolInputHtml(e.tool, e.input, opts)}</code></pre>`,
-      };
+      return entry(cat, "tool", "", e.tool);
     }
     case "tool_result":
-      if (!visible(opts, resultCategory(e))) return null;
-      return {
-        role: "result",
-        ts: Number(e.ts),
-        label: e.tool,
-        html: `<pre><code>${highlightBlock(resultDisplayText(e.output_summary), "")}</code></pre>`,
-      };
+      return entry(
+        resultCategory(e),
+        "result",
+        resultDisplayText(e.output_summary),
+        e.tool,
+      );
     case "context_reset":
-      if (!visible(opts, "reset")) return null;
-      return {
-        role: "reset",
-        ts: Number(e.ts),
-        html: "⟳ context reset · /clear or /compact",
-      };
+      return entry("reset", "reset", "⟳ context reset · /clear or /compact");
     case "compact_summary":
-      if (!visible(opts, "compact")) return null;
-      if (!e.content.trim()) return null;
-      return { role: "compact", ts: Number(e.ts), html: md(e.content, opts) };
+      if (!e.content.trim()) return [];
+      return entry("compact", "compact", e.content);
     case "turn_summary": {
-      if (!visible(opts, "summary")) return null;
       const detail = e.detail.trim() || (e.status_category ?? "").trim();
-      if (!detail) return null;
-      return {
-        role: "summary",
-        ts: Number(e.ts),
-        label: e.needs_action ? "needs action" : undefined,
-        html: escapeHtml(detail),
-      };
+      if (!detail) return [];
+      const label = e.needs_action ? "needs action" : undefined;
+      return entry("summary", "summary", detail, label);
     }
     default:
-      return null; // heartbeat, turn_end
+      return []; // heartbeat, turn_end
   }
 }
 
-const ROLE_LABEL: Record<Block["role"], string> = {
+const ROLE_LABEL: Record<Role, string> = {
   assistant: "Assistant",
   thinking: "Thinking",
   user: "User",
@@ -272,8 +227,47 @@ const ROLE_LABEL: Record<Block["role"], string> = {
   compact: "Compacted context",
 };
 
+/** "Peer · kumo", or the bare role. A served result carries no tool name — it
+ *  belongs to the call above — so it goes unlabelled. */
+const heading = ({ role, label }: Entry): string =>
+  label ? `${ROLE_LABEL[role]} · ${label}` : ROLE_LABEL[role];
+
 function fmtTs(ts: number): string {
   return formatTimestamp(ts, "datetime");
+}
+
+interface Block extends Entry {
+  ts: number;
+  html: string; // inner HTML, already escaped/rendered
+}
+
+function entryHtml({ role, text }: Entry, opts: ExportOpts): string {
+  switch (role) {
+    case "result":
+      return `<pre><code>${highlightBlock(text, "")}</code></pre>`;
+    case "reset":
+    case "summary":
+      return escapeHtml(text);
+    default:
+      return renderMarkdown(text, { tables: opts.prettyTables });
+  }
+}
+
+function toBlocks(e: AgentEvent, opts: ExportOpts, seen: PollSeen): Block[] {
+  const entries = entriesOf(e, opts, seen);
+  if (e.type === "tool_call") {
+    const ts = Number(e.ts);
+    // A question is shown whatever the tool filter says.
+    const ask = e.tool === "AskUserQuestion" ? formatAsk(e.input) : null;
+    if (ask) return [{ role: "ask", ts, label: e.tool, text: "", html: ask }];
+    const html = `<pre><code>${toolInputHtml(e.tool, e.input, opts)}</code></pre>`;
+    return entries.map((b) => ({ ...b, ts, html }));
+  }
+  return entries.map((b) => ({
+    ...b,
+    ts: Number(e.ts),
+    html: entryHtml(b, opts),
+  }));
 }
 
 // ── Theme capture ────────────────────────────────────────────────────────────
@@ -396,8 +390,7 @@ export function buildConversationHtml(
   opts: ExportOpts,
 ): string {
   const seen = newPollSeen();
-  const blocks = events
-    .flatMap((e) => toBlock(e, opts, seen) ?? []);
+  const blocks = events.flatMap((e) => toBlocks(e, opts, seen));
   const title = session.name || session.working_dir || session.id;
   const first = blocks[0]?.ts;
   const last = blocks[blocks.length - 1]?.ts;
@@ -420,10 +413,7 @@ export function buildConversationHtml(
   const body = blocks
     .map((b) => {
       if (b.role === "reset") return `<div class="reset">${b.html}</div>`;
-      const label = b.label
-        ? `${ROLE_LABEL[b.role]} · ${escapeHtml(b.label)}`
-        : ROLE_LABEL[b.role];
-      return `<div class="msg ${b.role}"><div class="who"><span class="r">${label}</span><span>${escapeHtml(fmtTs(b.ts))}</span></div><div class="body">${b.html}</div></div>`;
+      return `<div class="msg ${b.role}"><div class="who"><span class="r">${escapeHtml(heading(b))}</span><span>${escapeHtml(fmtTs(b.ts))}</span></div><div class="body">${b.html}</div></div>`;
     })
     .join("\n");
 
@@ -458,117 +448,46 @@ function fenced(body: string, lang = ""): string {
   return `\`\`\`${lang}\n${safe}\n\`\`\``;
 }
 
-function toMarkdownBlock(
-  e: AgentEvent,
-  opts: ExportOpts,
-  seen: PollSeen,
-): string | null {
-  if (breaksPollRun(e)) seen.last = null;
-  const obj = (input: unknown) => input as Record<string, unknown> | null;
-  switch (e.type) {
-    case "text": {
-      if (!e.content.trim()) return null;
-      if (e.kind === "thinking" || e.kind === "redacted_thinking") {
-        const cat = e.kind === "thinking" ? "thinking" : "redacted";
-        if (!visible(opts, cat)) return null;
-        return `**Thinking:**\n\n${e.content}`;
-      }
-      if (e.kind === "turn_annotation") return null;
-      if (e.kind === "system_marker") {
-        if (!visible(opts, "marker")) return null;
-        return `_${e.content}_`;
-      }
-      if (e.kind === "queue_op") {
-        if ((e.operation ?? "queued") !== "queued") return null;
-        if (!visible(opts, "user") || !e.content.trim()) return null;
-        return `**User:**\n\n${e.content}`;
-      }
-      if (e.content.startsWith(USER_PREFIX)) {
-        const raw = e.content.slice(USER_PREFIX.length).trimStart();
-        const { blocks, prose: content } = splitInjected(raw);
-        const head = visible(opts, "context")
-          ? blocks.map((b) => `**${contextLabel(b)}:**\n\n${b.body}`)
-          : [];
-        const withHead = (part: string | null): string | null => {
-          const all = part ? [...head, part] : head;
-          return all.length ? all.join("\n\n") : null;
-        };
-        if (!content.trim()) return withHead(null);
-        const peer = parsePeerMessage(content);
-        if (peer) {
-          if (!visible(opts, "peer")) return withHead(null);
-          const who = peer.from ? `Peer · ${peer.from}` : "Peer";
-          return withHead(`**${who}:**\n\n${peer.body}`);
-        }
-        const meta = looksMeta(content) || (!blocks.length && e.meta);
-        const role = pollRole(content, meta, seen, e.turn_id);
-        if (!visible(opts, role)) return withHead(null);
-        const who =
-          role === "poll" ? "Poll" : role === "system" ? "System" : "User";
-        return withHead(`**${who}:**\n\n${content}`);
-      }
-      if (!visible(opts, e.kind === "attachment" ? "attachment" : "assistant"))
-        return null;
-      return `**Assistant:**\n\n${e.content}`;
-    }
-    case "reply":
-      if (!e.content.trim()) return null;
-      {
-        const role = pollRole(e.content, false, seen, e.turn_id);
-        if (!visible(opts, role)) return null;
-        return `**${role === "poll" ? "Poll" : "User"}:**\n\n${e.content}`;
-      }
-    case "tool_call": {
-      const isMcp = e.tool.startsWith("mcp__");
-      const cat =
-        e.kind === "server_tool_use" ? "server_tool" : isMcp ? "mcp" : "tool";
-      if (!visible(opts, cat)) return null;
-      const o = obj(e.input);
-      if (opts.prettyDiff && o && "old_string" in o && "new_string" in o) {
-        const minus = String(o.old_string ?? "")
-          .split("\n")
-          .map((l) => `- ${l}`)
-          .join("\n");
-        const plus = String(o.new_string ?? "")
-          .split("\n")
-          .map((l) => `+ ${l}`)
-          .join("\n");
-        return `**Tool · ${e.tool}**\n\n${fenced(`${o.file_path ?? ""}\n${minus}\n${plus}`.trim(), "diff")}`;
-      }
-      if (o && typeof o.command === "string") {
-        const desc =
-          typeof o.description === "string" && o.description.trim()
-            ? `# ${o.description.trim()}\n`
-            : "";
-        return `**Tool · ${e.tool}**\n\n${fenced(`${desc}${o.command}`, "sh")}`;
-      }
-      const json = prettyJson(e.input)
-        .replace(/\\n/g, "\n")
-        .replace(/\\t/g, "\t");
-      return `**Tool · ${e.tool}**\n\n${fenced(json, "json")}`;
-    }
-    case "tool_result": {
-      if (!visible(opts, resultCategory(e))) return null;
-      // The served shape carries no tool name — it belongs to the call above —
-      // so the label is dropped rather than printed as "undefined".
-      const head = e.tool ? `**Result · ${e.tool}**` : "**Result**";
-      return `${head}\n\n${fenced(resultDisplayText(e.output_summary))}`;
-    }
-    case "context_reset":
-      if (!visible(opts, "reset")) return null;
-      return `---\n\n_⟳ context reset · /clear or /compact_\n\n---`;
-    case "compact_summary":
-      if (!visible(opts, "compact")) return null;
-      if (!e.content.trim()) return null;
-      return `**Compacted context:**\n\n${e.content}`;
-    case "turn_summary": {
-      if (!visible(opts, "summary")) return null;
-      const detail = e.detail.trim() || (e.status_category ?? "").trim();
-      if (!detail) return null;
-      return `_${e.needs_action ? "Needs action" : "Summary"}: ${detail}_`;
-    }
+function toolInputMarkdown(input: unknown, opts: ExportOpts): string {
+  const o = input as Record<string, unknown> | null;
+  if (opts.prettyDiff && o && "old_string" in o && "new_string" in o) {
+    const minus = String(o.old_string ?? "")
+      .split("\n")
+      .map((l) => `- ${l}`)
+      .join("\n");
+    const plus = String(o.new_string ?? "")
+      .split("\n")
+      .map((l) => `+ ${l}`)
+      .join("\n");
+    return fenced(`${o.file_path ?? ""}\n${minus}\n${plus}`.trim(), "diff");
+  }
+  if (o && typeof o.command === "string") {
+    const desc =
+      typeof o.description === "string" && o.description.trim()
+        ? `# ${o.description.trim()}\n`
+        : "";
+    return fenced(`${desc}${o.command}`, "sh");
+  }
+  const json = prettyJson(input).replace(/\\n/g, "\n").replace(/\\t/g, "\t");
+  return fenced(json, "json");
+}
+
+function toMarkdown(b: Entry, e: AgentEvent, opts: ExportOpts): string {
+  if (e.type === "tool_call")
+    return `**Tool · ${e.tool}**\n\n${toolInputMarkdown(e.input, opts)}`;
+  switch (b.role) {
+    case "marker":
+      return `_${b.text}_`;
+    case "result":
+      return `**${heading(b)}**\n\n${fenced(b.text)}`;
+    case "reset":
+      return `---\n\n_${b.text}_\n\n---`;
+    case "summary":
+      return `_${b.label ? "Needs action" : "Summary"}: ${b.text}_`;
+    case "context":
+      return `**${b.label}:**\n\n${b.text}`;
     default:
-      return null;
+      return `**${heading(b)}:**\n\n${b.text}`;
   }
 }
 
@@ -590,8 +509,7 @@ export function conversationToMarkdown(
   if (metaBits.length) head.push(metaBits.join(" · "), "");
   const mdSeen = newPollSeen();
   const body = events
-    .map((e) => toMarkdownBlock(e, opts, mdSeen))
-    .filter((b): b is string => b !== null)
+    .flatMap((e) => entriesOf(e, opts, mdSeen).map((b) => toMarkdown(b, e, opts)))
     .join("\n\n");
   return `${head.join("\n")}${body}\n`;
 }

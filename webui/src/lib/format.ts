@@ -19,16 +19,6 @@ export function compact(n: number): string {
 	return `${v.toFixed(TIERS[i].digits(v))}${TIERS[i].suffix}`;
 }
 
-/** Human uptime from seconds: "2d 3h", "4h 10m", "12m". */
-export function uptime(secs: number): string {
-	const d = Math.floor(secs / 86400);
-	const h = Math.floor((secs % 86400) / 3600);
-	const m = Math.floor((secs % 3600) / 60);
-	if (d > 0) return `${d}d ${h}h`;
-	if (h > 0) return `${h}h ${m}m`;
-	return `${m}m`;
-}
-
 /** Map a session status to a badge color class (active = green, etc.). */
 export function statusBadgeTone(status: string): 'ok' | 'info' | 'danger' | 'neutral' {
 	switch (status) {

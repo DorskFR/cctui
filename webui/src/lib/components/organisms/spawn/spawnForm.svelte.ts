@@ -1,7 +1,6 @@
 import { untrack } from 'svelte';
 import { errMessage } from '#lib/api.ts';
 import type { SpawnRequest } from '@bindings/SpawnRequest';
-import type { SessionProfile } from '@bindings/SessionProfile';
 import {
 	useMachineResources,
 	useDispatchers,
@@ -29,7 +28,6 @@ import {
 	FOLLOWUP_ARCHIVE_SOURCE,
 	normalizeDir
 } from '#lib/drafts.ts';
-import { recordProfileUse, PROFILE_USES } from '#lib/spawnMemory.ts';
 import { attachmentStore } from '#lib/attachmentStore.ts';
 import { PromptAttachments } from '#lib/promptAttachments.svelte.ts';
 import { BRIEF_FILE_NAME, FOLLOWUP_RELATION, takeFollowupFiles } from '#lib/followup.ts';
@@ -155,7 +153,6 @@ export class SpawnForm {
 	selectedProfileId = $state<string | null>(null);
 	oneOff = $state<ProfileSpecForm | null>(null);
 	contextPins = $state<string[]>([]);
-	usageRaw = $state(drafts.get(PROFILE_USES));
 	spawnFailure = $state<string | null>(null);
 	/** Settles the open sharing warning: true to spawn anyway. */
 	sharingAnswer = $state<((confirmed: boolean) => void) | null>(null);
@@ -552,12 +549,6 @@ export class SpawnForm {
 
 	setTarget(value: string) {
 		this.target = value === 'dispatch' ? 'dispatch' : 'machine';
-	}
-
-	rememberProfileUse(p: SessionProfile | null) {
-		if (!p) return;
-		this.usageRaw = recordProfileUse(this.usageRaw, p.id);
-		drafts.set(PROFILE_USES, this.usageRaw);
 	}
 
 	/** Never the prompt or env values: only what identifies where it went. */
