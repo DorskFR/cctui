@@ -5,9 +5,10 @@ use crate::hooks::{DispatchAccountResolution, DispatchAccountStore, DispatchMint
 use axum::Json;
 use axum::http::StatusCode;
 use cctui_proto::api::{ApiError, DispatchRequest, DispatchResponse};
-use cctui_server_kernel::accounts_types::{AccountResolutionContext, MintContext};
+use cctui_server_kernel::accounts_types::{AccountResolutionContext, MintContext, ProviderRow};
 use cctui_server_kernel::auth::{AuthContext, Scope, machine_token, mint_secret, sha256_hex};
-use cctui_server_kernel::key_authority::{DispatchIssuer, ServerIssuer};
+use cctui_server_kernel::key_authority::{DispatchIssuer, Grant, ServerIssuer};
+use cctui_server_kernel::store::spawn_capabilities;
 use tracing::Instrument;
 
 /// What a dispatch notice reports; the host routes each event its own way.
@@ -264,12 +265,7 @@ async fn mint_ephemeral_dispatch_key(
         Some(id) => runner_expiry(&mut tx, id).await.map_err(|e| mint_failed(&e))?,
         None => None,
     };
-    let grant = cctui_server_kernel::key_authority::Grant::ephemeral_dispatch(
-        &issuer,
-        runner_expires_at,
-        &ceiling,
-        deadline,
-    );
+    let grant = Grant::ephemeral_dispatch(&issuer, runner_expires_at, &ceiling, deadline);
     let preview = cctui_server_kernel::auth::token_preview(&token);
     let label = format!("dispatch session {}", worker.session_id);
     let key_id = cctui_server_kernel::auth::register_key(
@@ -617,7 +613,7 @@ struct ValidatedDispatch {
 /// The gateway routing a dispatch resolved to: the provider rows to mint
 /// session tokens for and the pool (if any) the session is stamped with.
 struct AccountRouting {
-    mints: Vec<cctui_server_kernel::accounts_types::ProviderRow>,
+    mints: Vec<ProviderRow>,
     bound_pool: Option<uuid::Uuid>,
 }
 
@@ -913,10 +909,7 @@ async fn apply_model_aliases(
 /// The provider rows a dispatch resolves aliases against, in priority order:
 /// the hinted family's row only, else one row per family, Anthropic first.
 #[must_use]
-pub fn alias_rows<'a>(
-    rows: &'a [cctui_server_kernel::accounts_types::ProviderRow],
-    hint: Option<&str>,
-) -> Vec<&'a cctui_server_kernel::accounts_types::ProviderRow> {
+pub fn alias_rows<'a>(rows: &'a [ProviderRow], hint: Option<&str>) -> Vec<&'a ProviderRow> {
     use cctui_server_kernel::accounts_types::Family;
     let families = hint.map_or_else(
         || vec![Family::Anthropic, Family::Openai, Family::Fireworks, Family::Google],
@@ -930,11 +923,7 @@ pub fn alias_rows<'a>(
 /// Only a hinted dispatch takes a catalog's first-entry fallback, as a spawn
 /// would; a bare dispatch must not let a catalog capture names it does not list.
 #[must_use]
-pub fn pick_model_alias(
-    candidates: &[(&cctui_server_kernel::accounts_types::ProviderRow, String)],
-    hinted: bool,
-    raw: &str,
-) -> String {
+pub fn pick_model_alias(candidates: &[(&ProviderRow, String)], hinted: bool, raw: &str) -> String {
     candidates
         .iter()
         .map(|(row, model)| {
@@ -957,8 +946,8 @@ async fn expand_provider_rows(
     state: &impl DispatchContext,
     uid: uuid::Uuid,
     accounts: Vec<(String, Option<String>)>,
-) -> DispatchResult<Vec<cctui_server_kernel::accounts_types::ProviderRow>> {
-    let mut mints: Vec<cctui_server_kernel::accounts_types::ProviderRow> = Vec::new();
+) -> DispatchResult<Vec<ProviderRow>> {
+    let mut mints: Vec<ProviderRow> = Vec::new();
     for (account_name, provider_hint) in accounts {
         let rows = match crate::hooks::DispatchMint::account_provider_rows(
             state,
@@ -1004,9 +993,7 @@ async fn expand_provider_rows(
         }
     }
 
-    if let Some(family) =
-        colliding_family(mints.iter().map(cctui_server_kernel::accounts_types::ProviderRow::family))
-    {
+    if let Some(family) = colliding_family(mints.iter().map(ProviderRow::family)) {
         return Err((
             StatusCode::BAD_REQUEST,
             Json(ApiError {
@@ -1027,7 +1014,7 @@ async fn expand_provider_rows(
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "mint_gateway_env"))]
 async fn mint_gateway_env(
     state: &impl DispatchContext,
-    mints: Vec<cctui_server_kernel::accounts_types::ProviderRow>,
+    mints: Vec<ProviderRow>,
     session_id: &str,
     forwarded_payload: &mut serde_json::Value,
 ) -> DispatchResult<()> {
@@ -1173,13 +1160,7 @@ pub async fn persist_spawn_capability(
     if policy_bound {
         cap.max_children = Some(0);
     }
-    if let Err(e) = cctui_server_kernel::store::spawn_capabilities::upsert(
-        state.dispatch_pool(),
-        session_id,
-        &cap,
-    )
-    .await
-    {
+    if let Err(e) = spawn_capabilities::upsert(state.dispatch_pool(), session_id, &cap).await {
         tracing::error!(
             session = %session_id,
             error = %e,
@@ -1660,7 +1641,7 @@ async fn deduplicated_early(
 async fn refuse_weakened_account_rules(
     state: &impl DispatchContext,
     user: uuid::Uuid,
-    mints: &[cctui_server_kernel::accounts_types::ProviderRow],
+    mints: &[ProviderRow],
     additions: Vec<cctui_proto::hook_policy::HookRule>,
 ) -> DispatchResult<()> {
     use cctui_proto::hook_policy::{HookRule, effective_rules, no_direct_harness_rule};

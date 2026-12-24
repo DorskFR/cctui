@@ -19,6 +19,7 @@ use axum::http::request::Parts;
 use axum::http::{StatusCode, header};
 use axum::response::Response;
 use cctui_proto::media::sniff_media_type;
+use cctui_server_kernel::logged;
 use sha2::{Digest, Sha256};
 
 use crate::blob_store::{self, BlobStore};
@@ -53,11 +54,7 @@ async fn require_machine<S: KernelContext>(
     state: &S,
     headers: &header::HeaderMap,
 ) -> Result<uuid::Uuid, StatusCode> {
-    let token = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let token = cctui_server_kernel::auth::bearer(headers).ok_or(StatusCode::UNAUTHORIZED)?;
     let ctx = state.auth_config().validate(token).await.ok_or(StatusCode::UNAUTHORIZED)?;
     if ctx.machine_id.is_none() {
         return Err(StatusCode::FORBIDDEN);
@@ -341,10 +338,9 @@ pub async fn get_blob<S: KernelContext>(
     if !is_sha256_hex(&hash) {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let row = fetch_session_blob(state.pool(), &session_id, &hash).await.map_err(|e| {
-        tracing::error!("blob get: {e}");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
+    let row = fetch_session_blob(state.pool(), &session_id, &hash)
+        .await
+        .map_err(logged!("blob get", StatusCode::INTERNAL_SERVER_ERROR))?;
     let (_, bytes) = row.ok_or(StatusCode::NOT_FOUND)?;
     Ok(blob_response(&hash, bytes))
 }

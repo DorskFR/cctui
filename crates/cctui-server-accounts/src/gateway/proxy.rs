@@ -14,6 +14,9 @@ use super::toolguard::{GuardContext, guard_for, guard_stream, guardable};
 use super::usage::{
     record_metered_usage, session_spend_usd_cached, usage_for_soft_limit_nonblocking,
 };
+use cctui_proto::api::soft_limit;
+use cctui_server_kernel::outbound::OutboundUrlError;
+use cctui_server_kernel::{cost, logged};
 
 use axum::body::{Body, Bytes};
 use axum::extract::Request;
@@ -462,10 +465,7 @@ pub trait ProxyContext:
     fn proxy_pool(&self) -> &sqlx::PgPool {
         super::credentials::CredentialContext::pool(self)
     }
-    fn upstream_url_permitted(
-        &self,
-        url: &str,
-    ) -> Result<(), cctui_server_kernel::outbound::OutboundUrlError>;
+    fn upstream_url_permitted(&self, url: &str) -> Result<(), OutboundUrlError>;
     fn upstream_client(&self) -> &reqwest::Client;
     fn trace_sink(&self) -> Option<Arc<dyn TraceSink>>;
     fn any_voice_watch(&self) -> bool;
@@ -533,46 +533,44 @@ pub fn auth_error(stage: AuthStage, is_anthropic: bool) -> Response {
              re-authenticate the LLM account in cctui.",
         ),
     };
-    // Native error envelopes: Anthropic `{type:error, error:{type,message}}`;
-    // OpenAI `{error:{message,type}}`. Both render the message in the CLI.
+    let kind = ErrorType { anthropic: "authentication_error", other: "authentication_error" };
+    let mut response = native_error(StatusCode::UNAUTHORIZED, is_anthropic, kind, message);
+    response.headers_mut().insert("x-cctui-auth-stage", HeaderValue::from_static(stage_tag));
+    response
+}
+
+/// The `type` of an error in the Anthropic envelope and in everyone else's.
+struct ErrorType {
+    anthropic: &'static str,
+    other: &'static str,
+}
+
+/// An error in the family's native envelope, so the CLI shows the message:
+/// Anthropic `{type:error, error:{type,message}}`, OpenAI `{error:{message,type}}`.
+fn native_error(
+    status: StatusCode,
+    is_anthropic: bool,
+    kind: ErrorType,
+    message: &str,
+) -> Response {
     let body = if is_anthropic {
-        serde_json::json!({
-            "type": "error",
-            "error": { "type": "authentication_error", "message": message },
-        })
+        serde_json::json!({ "type": "error", "error": { "type": kind.anthropic, "message": message } })
     } else {
-        serde_json::json!({
-            "error": { "message": message, "type": "authentication_error" },
-        })
+        serde_json::json!({ "error": { "message": message, "type": kind.other } })
     };
-    Response::builder()
-        .status(StatusCode::UNAUTHORIZED)
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .header("x-cctui-auth-stage", stage_tag)
-        .body(Body::from(body.to_string()))
-        .unwrap_or_else(|_| StatusCode::UNAUTHORIZED.into_response())
+    let json = [(http::header::CONTENT_TYPE, "application/json")];
+    (status, json, body.to_string()).into_response()
 }
 
 /// 502 for an account whose `base_url` the outbound guard refuses, in the
 /// family's native error envelope so the CLI shows the message.
-pub fn upstream_refused(
-    reason: &cctui_server_kernel::outbound::OutboundUrlError,
-    is_anthropic: bool,
-) -> Response {
+pub fn upstream_refused(reason: &OutboundUrlError, is_anthropic: bool) -> Response {
     let message = format!(
         "cctui gateway refused this account's base_url: it {reason}. An admin can \
          allow a trusted host in Settings (allowed upstream hosts) or with CCTUI_UPSTREAM_ALLOWED_HOSTS."
     );
-    let body = if is_anthropic {
-        serde_json::json!({ "type": "error", "error": { "type": "api_error", "message": message } })
-    } else {
-        serde_json::json!({ "error": { "message": message, "type": "upstream_refused" } })
-    };
-    Response::builder()
-        .status(StatusCode::BAD_GATEWAY)
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(Body::from(body.to_string()))
-        .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
+    let kind = ErrorType { anthropic: "api_error", other: "upstream_refused" };
+    native_error(StatusCode::BAD_GATEWAY, is_anthropic, kind, &message)
 }
 
 /// Largest request body the gateway will buffer (the observed/reshaped path).
@@ -592,16 +590,8 @@ fn path_refused(reason: GatewayPathError, is_anthropic: bool) -> Response {
         "cctui gateway refused this request: the path {reason}. Only the provider's \
          inference endpoints are forwarded."
     );
-    let body = if is_anthropic {
-        serde_json::json!({ "type": "error", "error": { "type": "invalid_request_error", "message": message } })
-    } else {
-        serde_json::json!({ "error": { "message": message, "type": "invalid_request_error" } })
-    };
-    Response::builder()
-        .status(StatusCode::FORBIDDEN)
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(Body::from(body.to_string()))
-        .unwrap_or_else(|_| StatusCode::FORBIDDEN.into_response())
+    let kind = ErrorType { anthropic: "invalid_request_error", other: "invalid_request_error" };
+    native_error(StatusCode::FORBIDDEN, is_anthropic, kind, &message)
 }
 
 /// Refuse a request the soft limit blocks: fail it over to a sibling account
@@ -669,10 +659,7 @@ pub fn skip_request_header(lower_name: &str) -> bool {
 
 /// The worker's session token: a bearer, or the Gemini SDK's `x-goog-api-key`.
 pub fn session_token_from(headers: &HeaderMap) -> Option<String> {
-    let bearer = headers
-        .get(http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "));
+    let bearer = cctui_server_kernel::auth::bearer(headers);
     let goog = || headers.get("x-goog-api-key").and_then(|v| v.to_str().ok());
     bearer.or_else(goog).map(str::trim).filter(|t| !t.is_empty()).map(str::to_owned)
 }
@@ -855,42 +842,26 @@ async fn admit(
     let mut model_gate: Option<Vec<cctui_proto::api::soft_limit::UsageWindow>> = None;
     if !effective_limits.is_unset() {
         let cached = usage_for_soft_limit_nonblocking(state, acct.id).await;
-        let mut windows = cached
-            .as_ref()
-            .map(cctui_proto::api::soft_limit::normalize_usage_windows)
-            .unwrap_or_default();
+        let mut windows =
+            cached.as_ref().map(soft_limit::normalize_usage_windows).unwrap_or_default();
         // The per-session budget is session-scoped, so it can't come from the
         // per-account usage cache — resolve it here, and only when one is set.
-        if effective_limits.limits.contains_key(cctui_proto::api::soft_limit::KEY_SESSION_USD)
+        if effective_limits.limits.contains_key(soft_limit::KEY_SESSION_USD)
             && let Some(session_id) = session_id_for_token(state, session_token).await
             && let Some(spent) = session_spend_usd_cached(state, acct.id, &session_id).await
         {
-            windows.push(cctui_proto::api::soft_limit::usd_window(
-                cctui_proto::api::soft_limit::KEY_SESSION_USD,
-                spent,
-                None,
-            ));
+            windows.push(soft_limit::usd_window(soft_limit::KEY_SESSION_USD, spent, None));
         }
         // A `weekly_model:` cap can only be judged once the request's model is
         // known, which needs the body. Gate the model-blind windows here so the
         // zero-copy passthrough survives for every account without such a cap,
         // and defer the scoped ones to `check_model_limit`.
-        let scoped_caps = effective_limits
-            .limits
-            .keys()
-            .any(|k| cctui_proto::api::soft_limit::is_model_scoped_key(k));
-        let unscoped: Vec<cctui_proto::api::soft_limit::UsageWindow> = windows
-            .iter()
-            .filter(|w| !cctui_proto::api::soft_limit::is_model_scoped_key(&w.key))
-            .cloned()
-            .collect();
+        let scoped_caps =
+            effective_limits.limits.keys().any(|k| soft_limit::is_model_scoped_key(k));
+        let unscoped: Vec<cctui_proto::api::soft_limit::UsageWindow> =
+            windows.iter().filter(|w| !soft_limit::is_model_scoped_key(&w.key)).cloned().collect();
         if let cctui_proto::api::soft_limit::Decision::Block { retry_after_secs, reason, key } =
-            cctui_proto::api::soft_limit::evaluate_soft_limit(
-                &unscoped,
-                &effective_limits,
-                None,
-                Utc::now(),
-            )
+            soft_limit::evaluate_soft_limit(&unscoped, &effective_limits, None, Utc::now())
         {
             tracing::info!(account = %acct.id, retry_after_secs, "soft limit hit: {reason}");
             return Err(soft_limit_refusal(
@@ -1205,12 +1176,7 @@ async fn check_model_limit(
     // the two can never disagree.
     if let Some(windows) = model_gate
         && let cctui_proto::api::soft_limit::Decision::Block { retry_after_secs, reason, key } =
-            cctui_proto::api::soft_limit::evaluate_soft_limit(
-                &windows,
-                &effective_limits,
-                request_model,
-                Utc::now(),
-            )
+            soft_limit::evaluate_soft_limit(&windows, &effective_limits, request_model, Utc::now())
     {
         tracing::info!(
             account = %acct.id,
@@ -1430,17 +1396,10 @@ async fn after_provider_401(
 fn refreshed_retry_response(is_anthropic: bool) -> Response {
     let message = "cctui gateway: the provider refused the account's access token; it was \
                    refreshed. Retry now.";
-    let body = if is_anthropic {
-        serde_json::json!({ "type": "error", "error": { "type": "api_error", "message": message } })
-    } else {
-        serde_json::json!({ "error": { "message": message, "type": "server_error" } })
-    };
-    Response::builder()
-        .status(StatusCode::SERVICE_UNAVAILABLE)
-        .header(http::header::RETRY_AFTER, "1")
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(Body::from(body.to_string()))
-        .unwrap_or_else(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())
+    let kind = ErrorType { anthropic: "api_error", other: "server_error" };
+    let mut response = native_error(StatusCode::SERVICE_UNAVAILABLE, is_anthropic, kind, message);
+    response.headers_mut().insert(http::header::RETRY_AFTER, HeaderValue::from_static("1"));
+    response
 }
 
 /// Send one request upstream and count it on the account.
@@ -1592,10 +1551,9 @@ async fn relay_response(
 
     // Fast path (nothing to observe): stream the response straight through.
     if obs.langfuse.is_none() && usage_session.is_none() {
-        return builder.body(Body::from_stream(resp_stream)).map_err(|e| {
-            tracing::error!("gateway response build error: {e}");
-            StatusCode::INTERNAL_SERVER_ERROR
-        });
+        return builder
+            .body(Body::from_stream(resp_stream))
+            .map_err(logged!("gateway response build error", StatusCode::INTERNAL_SERVER_ERROR));
     }
 
     let tx = spawn_observer(state, acct, obs, info, usage_session, usage_headers);
@@ -1605,10 +1563,9 @@ async fn relay_response(
         }
         chunk
     });
-    builder.body(Body::from_stream(resp_stream)).map_err(|e| {
-        tracing::error!("gateway response build error: {e}");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })
+    builder
+        .body(Body::from_stream(resp_stream))
+        .map_err(logged!("gateway response build error", StatusCode::INTERNAL_SERVER_ERROR))
 }
 
 /// Observed path: tee the response body. Each chunk is forwarded to the client
@@ -1649,14 +1606,10 @@ fn spawn_observer(
             }
         }
         let captured = match family {
-            Family::Google => cctui_server_kernel::cost::parse_gemini_usage(&buf),
+            Family::Google => cost::parse_gemini_usage(&buf),
             Family::Fireworks => {
                 let (prompt_hdr, cached_hdr) = usage_headers.unwrap_or_default();
-                cctui_server_kernel::cost::parse_fireworks_usage(
-                    &buf,
-                    prompt_hdr.as_deref(),
-                    cached_hdr.as_deref(),
-                )
+                cost::parse_fireworks_usage(&buf, prompt_hdr.as_deref(), cached_hdr.as_deref())
             }
             Family::Anthropic | Family::Openai => None,
         };

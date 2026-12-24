@@ -12,6 +12,7 @@
 //! Accounts belong to the registering user and are visible/usable only by that
 //! user (the `Human` route policy + `owner_filter`).
 
+use crate::store::usage_samples;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
@@ -262,13 +263,7 @@ async fn previous_samples(
         return Vec::new();
     };
     let windows = cctui_proto::api::soft_limit::normalize_usage_windows(usage);
-    match crate::store::usage_samples::previous_for(
-        state.kernel_pool(),
-        provider_id,
-        &windows,
-        Utc::now(),
-    )
-    .await
+    match usage_samples::previous_for(state.kernel_pool(), provider_id, &windows, Utc::now()).await
     {
         Ok(rows) => rows,
         Err(e) => {
@@ -385,9 +380,7 @@ pub async fn account_usage<S: AccountsHost>(
 ) -> Result<Json<AccountUsage>, AppError> {
     let provider =
         account_providers::provider_readable(state.kernel_pool(), id, ctx.owner_filter()).await?;
-    let Some(provider) = provider else {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "no such account"));
-    };
+    let provider = provider.ok_or_else(|| AppError::not_found("no such account"))?;
 
     // Serve a fresh-enough cached value without touching upstream.
     if let Some(hit) = state.usage_cache().get(&id)
@@ -536,13 +529,13 @@ pub async fn grant_share<S: AccountsHost>(
     // silently store a dead action that no code path honours.
     let action = req.action.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("use");
     if action != "use" {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "action must be 'use'"));
+        return Err(AppError::bad_request("action must be 'use'"));
     }
 
     // Resolve the grantee by UUID or login (`users.name`), active users only.
     let ident = req.user.trim();
     if ident.is_empty() {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "user required"));
+        return Err(AppError::bad_request("user required"));
     }
     let target: Option<Uuid> = Uuid::parse_str(ident)
         .map_or_else(
@@ -557,9 +550,7 @@ pub async fn grant_share<S: AccountsHost>(
         )
         .fetch_optional(state.kernel_pool())
         .await?;
-    let Some(target) = target else {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "no such user"));
-    };
+    let target = target.ok_or_else(|| AppError::not_found("no such user"))?;
 
     sqlx::query(
         "INSERT INTO resource_shares (resource_type, resource_id, grantee_id, action) \
@@ -608,7 +599,7 @@ pub async fn revoke_share<S: AccountsHost>(
     .execute(state.kernel_pool())
     .await?;
     if res.rows_affected() == 0 {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "no such share"));
+        return Err(AppError::not_found("no such share"));
     }
     revoke_grantee_session_tokens(state.kernel_pool(), id, user_id).await;
     Ok(StatusCode::NO_CONTENT)

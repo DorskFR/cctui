@@ -23,11 +23,11 @@ use chrono::Utc;
 use uuid::Uuid;
 
 use crate::child_exec::ChildExecutionContext;
-use crate::child_policy::ChildSlots;
 use cctui_proto::api::soft_limit::{self, UsageWindow};
 #[cfg(test)]
 use cctui_proto::api::soft_limit::{Decision, SoftLimits};
 use cctui_server_kernel::accounts_types::UsageContext;
+use cctui_server_kernel::dispatch_types::ChildSlots;
 use cctui_server_kernel::error::AppError;
 
 /// Host completion evidence for the usage tool's child-slot report.
@@ -113,10 +113,6 @@ fn window_views(windows: Vec<UsageWindow>, now: chrono::DateTime<Utc>) -> Vec<Wi
             WindowView { window: w, pace }
         })
         .collect()
-}
-
-fn deny(code: StatusCode, msg: impl Into<String>) -> AppError {
-    AppError::new(code, msg)
 }
 
 /// The calling session's own row: who owns it, what it runs on, and any

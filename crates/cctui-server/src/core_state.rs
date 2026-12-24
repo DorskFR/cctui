@@ -104,41 +104,66 @@ impl cctui_server_accounts::identity::IdentityContext for CoreState {
     }
 }
 
-impl cctui_server_dispatch::context::DispatchCore for CoreState {
-    fn pool(&self) -> &PgPool {
-        &self.pool
-    }
-    fn bus(&self) -> &Bus {
-        &self.bus
-    }
-    fn auth_config(&self) -> &AuthConfig {
-        &self.auth_config
-    }
-    fn http_client(&self) -> &reqwest::Client {
-        &self.http_client
-    }
-    fn pending_commands(&self) -> &DashMap<Uuid, PendingCommand> {
-        &self.pending_commands
-    }
-    fn command_waiters(&self) -> &CommandWaiters {
-        &self.command_waiters
-    }
-    fn spawn_capabilities(&self) -> &DashMap<String, cctui_proto::api::SpawnCapability> {
-        &self.spawn_capabilities
-    }
-    fn session_usd_budgets(&self) -> &DashMap<String, f64> {
-        &self.session_usd_budgets
-    }
-    fn dispatcher_registry(&self) -> &Arc<DispatcherRegistry> {
-        &self.dispatchers
-    }
-    fn dispatcher_liveness(&self) -> &DashMap<Uuid, MachineLiveness> {
-        &self.dispatcher_liveness
-    }
-    fn machine_liveness(&self) -> &DashMap<Uuid, MachineLiveness> {
-        &self.machine_liveness
-    }
+/// Dispatch state and session calls, the same for every host that is or derefs
+/// to a [`CoreState`].
+macro_rules! impl_dispatch_state {
+    ($host:ty) => {
+        impl cctui_server_dispatch::context::DispatchCore for $host {
+            fn pool(&self) -> &PgPool {
+                &self.pool
+            }
+            fn bus(&self) -> &Bus {
+                &self.bus
+            }
+            fn auth_config(&self) -> &AuthConfig {
+                &self.auth_config
+            }
+            fn http_client(&self) -> &reqwest::Client {
+                &self.http_client
+            }
+            fn pending_commands(&self) -> &DashMap<Uuid, PendingCommand> {
+                &self.pending_commands
+            }
+            fn command_waiters(&self) -> &CommandWaiters {
+                &self.command_waiters
+            }
+            fn spawn_capabilities(&self) -> &DashMap<String, cctui_proto::api::SpawnCapability> {
+                &self.spawn_capabilities
+            }
+            fn session_usd_budgets(&self) -> &DashMap<String, f64> {
+                &self.session_usd_budgets
+            }
+            fn dispatcher_registry(&self) -> &Arc<DispatcherRegistry> {
+                &self.dispatchers
+            }
+            fn dispatcher_liveness(&self) -> &DashMap<Uuid, MachineLiveness> {
+                &self.dispatcher_liveness
+            }
+            fn machine_liveness(&self) -> &DashMap<Uuid, MachineLiveness> {
+                &self.machine_liveness
+            }
+        }
+
+        impl cctui_server_dispatch::hooks::DispatchSessions for $host {
+            async fn push_reconcile(
+                &self,
+                machine_id: Uuid,
+            ) -> Result<(), cctui_server_kernel::bus::BusError> {
+                cctui_server_sessions::targets::daemon::reconcile::push_reconcile(self, machine_id)
+                    .await
+            }
+            async fn enabled_adapter_ids(&self, machine_id: Uuid) -> sqlx::Result<Vec<String>> {
+                cctui_server_sessions::targets::daemon::reconcile::enabled_adapter_ids(
+                    self, machine_id,
+                )
+                .await
+            }
+        }
+    };
 }
+
+impl_dispatch_state!(CoreState);
+impl_dispatch_state!(crate::state::AppState);
 
 impl cctui_server_dispatch::targets::dispatcher::DispatcherContext for CoreState {
     async fn register_dispatcher_presence(&self, _: Uuid) {}
@@ -146,19 +171,6 @@ impl cctui_server_dispatch::targets::dispatcher::DispatcherContext for CoreState
 }
 
 crate::impl_dispatch_account_store!(CoreState, pool);
-
-impl cctui_server_dispatch::hooks::DispatchSessions for CoreState {
-    async fn push_reconcile(
-        &self,
-        machine_id: Uuid,
-    ) -> Result<(), cctui_server_kernel::bus::BusError> {
-        cctui_server_sessions::targets::daemon::reconcile::push_reconcile(self, machine_id).await
-    }
-    async fn enabled_adapter_ids(&self, machine_id: Uuid) -> sqlx::Result<Vec<String>> {
-        cctui_server_sessions::targets::daemon::reconcile::enabled_adapter_ids(self, machine_id)
-            .await
-    }
-}
 
 impl cctui_server_sessions::context::DaemonContext for CoreState {
     fn daemon_pool(&self) -> &PgPool {
