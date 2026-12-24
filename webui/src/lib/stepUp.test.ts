@@ -1,11 +1,12 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const getPasskey = vi.hoisted(() => vi.fn());
-vi.mock('@dorsk/kagi', () => ({ getPasskey }));
+const { getPasskey, passkeysSupported } = vi.hoisted(() => ({ getPasskey: vi.fn(), passkeysSupported: vi.fn() }));
+vi.mock('@dorsk/kagi', () => ({ getPasskey, passkeysSupported }));
 vi.mock('./features.svelte', () => ({ routeAvailable: () => true, hasFeature: () => true }));
 
 import { api } from './api';
+import { m } from './paraglide/messages.js';
 
 const REFUSED = { error: 'confirm with your passkey', code: 'step_up_required' };
 
@@ -16,6 +17,7 @@ describe('a refusal that asks for the passkey', () => {
 	beforeEach(() => {
 		calls = [];
 		stale = true;
+		passkeysSupported.mockReset().mockReturnValue(true);
 		getPasskey.mockReset().mockResolvedValue({ id: 'k' });
 		vi.stubGlobal('fetch', async (url: string) => {
 			const path = new URL(url).pathname.replace(/^.*\/api\/v1/, '');
@@ -58,12 +60,27 @@ describe('a refusal that asks for the passkey', () => {
 	});
 
 	it('says why when the dialog is closed, and sends nothing again', async () => {
-		getPasskey.mockRejectedValue(new DOMException('no', 'NotAllowedError'));
+		getPasskey.mockImplementation(async () => {
+			await new Promise((done) => setTimeout(done, 600));
+			throw new DOMException('no', 'NotAllowedError');
+		});
 		await expect(api.post('/users/u/keys', {})).rejects.toMatchObject({
 			status: 403,
 			message: 'confirm with your passkey'
 		});
 		expect(calls.filter((c) => c === '/users/u/keys')).toHaveLength(1);
+	});
+
+	it('points to the browser where no passkey can be asked for', async () => {
+		const elsewhere = { message: m.step_up_use_browser() };
+		passkeysSupported.mockReturnValue(false);
+		await expect(api.post('/users/u/keys', {})).rejects.toMatchObject(elsewhere);
+		expect(calls).toEqual(['/users/u/keys']);
+		passkeysSupported.mockReturnValue(true);
+		for (const name of ['NotAllowedError', 'NotSupportedError', 'SecurityError']) {
+			getPasskey.mockRejectedValue(new DOMException('no', name));
+			await expect(api.post('/users/u/keys', {}), name).rejects.toMatchObject(elsewhere);
+		}
 	});
 
 	it('does not loop when the server asks again', async () => {

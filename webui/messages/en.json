@@ -2153,6 +2153,7 @@
 	"settings_notify_input_label": "Notify on input needed",
 	"settings_pager_label": "Settings pages",
 	"settings_passkeys_add": "Enrol",
+	"step_up_use_browser": "This needs your passkey, and it can't be used here. Open cctui in your browser and do it there.",
 	"settings_passkeys_add_label": "Enrol a passkey",
 	"settings_passkeys_added": "Added {date}",
 	"settings_passkeys_added_label": "Added",

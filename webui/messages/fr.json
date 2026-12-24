@@ -2153,6 +2153,7 @@
 	"settings_notify_input_label": "Notifier lorsqu'une saisie est requise",
 	"settings_pager_label": "Pages des réglages",
 	"settings_passkeys_add": "Enrôler",
+	"step_up_use_browser": "Il faut votre clé d’accès, et elle ne fonctionne pas ici. Ouvrez cctui dans votre navigateur.",
 	"settings_passkeys_add_label": "Enrôler une clé d’accès",
 	"settings_passkeys_added": "Ajoutée le {date}",
 	"settings_passkeys_added_label": "Ajoutée",
