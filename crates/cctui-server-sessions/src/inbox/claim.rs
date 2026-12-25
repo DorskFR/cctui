@@ -5,6 +5,7 @@ use uuid::Uuid;
 use crate::keepalive::at_rest_sql;
 use crate::outbox::{CLAIM_LEASE_SECS, MAX_ATTEMPTS, Retry, retry_after_failure};
 
+/// The most events of one turn on a lane without a preset, which sets its own.
 pub const MAX_BATCH: i64 = 20;
 
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
@@ -156,7 +157,7 @@ pub async fn claim_lanes(
 
 /// A batch stranded by a crashed replica is taken again whole, under its old
 /// `batch_id`, so the turn dedupe absorbs a redelivery. Otherwise every due
-/// event joins a fresh batch.
+/// event joins a fresh batch, up to the `max_batch` of the lane's preset.
 ///
 /// Of a session that asks the user something, only the events that need not
 /// wait for the answer.
@@ -181,7 +182,11 @@ const CLAIM_BATCH_SQL: &str = concat!(
         WHERE id IN (SELECT id FROM due) AND status = 'pending' \
           AND (expires_at IS NULL OR expires_at > now()) \
           AND batch_id IS NOT DISTINCT FROM (SELECT batch_id FROM stranded) \
-        ORDER BY seq LIMIT $2 \
+        ORDER BY seq \
+        LIMIT CASE WHEN EXISTS (SELECT 1 FROM stranded) THEN NULL \
+                   ELSE COALESCE((SELECT p.max_batch FROM inbox_lanes l \
+                                    JOIN presets p ON p.id = l.preset_id \
+                                   WHERE l.id = $1)::bigint, $2) END \
         FOR UPDATE SKIP LOCKED) \
     UPDATE inbox_events e \
     SET status = 'claimed', batch_id = COALESCE(e.batch_id, $3), claim_token = $5, \
