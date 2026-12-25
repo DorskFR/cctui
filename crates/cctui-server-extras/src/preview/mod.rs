@@ -197,7 +197,11 @@ impl Registry {
     /// Register a preview and bind its daemon link to this pod. `requested_id`
     /// is a daemon re-announcing after a reconnect: the existing row is adopted
     /// only when machine, session, user and port all still match.
-    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "open", session_id = %session_id, user_id = %user_id, machine_id = %machine_id, port = port))]
+    #[tracing::instrument(
+        target = "otel",
+        skip_all,
+        fields(session_id = %session_id, user_id = %user_id, machine_id = %machine_id, port = port)
+    )]
     pub async fn open(
         &self,
         pool: &sqlx::PgPool,
@@ -285,7 +289,7 @@ impl Registry {
     }
 
     /// Forget a preview everywhere: the shared row and this pod's streams.
-    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "close", preview_id = %id))]
+    #[tracing::instrument(target = "otel", skip_all, fields(preview_id = %id))]
     pub async fn close(&self, pool: &sqlx::PgPool, id: &str) -> Option<Preview> {
         let preview = store::lookup(pool, id).await;
         store::delete(pool, id).await;
@@ -298,7 +302,7 @@ impl Registry {
         self.streams.retain(|_, s| s.preview_id != id);
     }
 
-    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "close_port", session_id = %session_id, port = port))]
+    #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id, port = port))]
     pub async fn close_port(
         &self,
         pool: &sqlx::PgPool,
@@ -310,7 +314,7 @@ impl Registry {
     }
 
     /// The session is over: its previews go for good.
-    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "close_session", session_id = %session_id))]
+    #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
     pub async fn close_session(&self, pool: &sqlx::PgPool, session_id: &str) -> Vec<Preview> {
         let previews = store::list_session(pool, session_id).await;
         store::delete_session(pool, session_id).await;
@@ -322,7 +326,7 @@ impl Registry {
 
     /// A daemon dropped its WS. The rows survive the grace period so a rolling
     /// restart can re-announce them, but this pod no longer serves them.
-    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "detach_session", session_id = %session_id))]
+    #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
     pub async fn detach_session(&self, pool: &sqlx::PgPool, session_id: &str) {
         store::detach_session(pool, session_id).await;
         let ids: Vec<String> = self
@@ -336,7 +340,7 @@ impl Registry {
         }
     }
 
-    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "detach_machine", machine_id = %machine_id))]
+    #[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
     pub async fn detach_machine(&self, pool: &sqlx::PgPool, machine_id: Uuid) {
         store::detach_machine(pool, machine_id).await;
         let ids: Vec<String> = self
@@ -393,7 +397,11 @@ async fn send_down(
     state.bus().command_daemon_local_for_session(machine_id, session_id, frame).await.is_ok()
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "session_owner_on_machine", session_id = %session_id, machine_id = %machine_id))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(session_id = %session_id, machine_id = %machine_id)
+)]
 async fn session_owner_on_machine(
     state: &impl ExtrasContext,
     session_id: &str,
@@ -528,7 +536,7 @@ pub async fn abort_stream(
 }
 
 /// Close every preview of `session_id` and let its daemon forget them.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "close_session", session_id = %session_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn close_session(state: &impl ExtrasContext, session_id: &str) {
     for preview in state.preview().close_session(state.pool(), session_id).await {
         send_down(

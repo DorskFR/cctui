@@ -241,7 +241,7 @@ fn member_of(r: MemberRow) -> Member {
 
 /// Local sessions in the room. An archived one keeps its place on record, so the
 /// archived list still groups by room, but it is no longer a member.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "members", room_id = %room_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(room_id = %room_id))]
 pub async fn members(pool: &sqlx::PgPool, room_id: Uuid) -> Result<Vec<Member>, sqlx::Error> {
     members_and(pool, room_id, None).await
 }
@@ -258,7 +258,7 @@ async fn members_and(
 }
 
 /// Sessions on other cctuis that joined the room through an active link.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "remote_members", room_id = %room_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(room_id = %room_id))]
 pub async fn remote_members(
     pool: &sqlx::PgPool,
     room_id: Uuid,
@@ -279,7 +279,7 @@ pub async fn remote_members(
         .collect())
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "all_members", room_id = %room_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(room_id = %room_id))]
 async fn all_members(pool: &sqlx::PgPool, room_id: Uuid) -> Result<Vec<Member>, sqlx::Error> {
     let mut out = members(pool, room_id).await?;
     out.extend(remote_members(pool, room_id).await?);
@@ -288,7 +288,7 @@ async fn all_members(pool: &sqlx::PgPool, room_id: Uuid) -> Result<Vec<Member>, 
 
 /// A room the caller owns, with its members. `None` for another owner's room or
 /// an unknown id — the same answer, so an id's existence never leaks.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "load", room_id = %room_id, user_id = %owner))]
+#[tracing::instrument(target = "otel", skip_all, fields(room_id = %room_id, user_id = %owner))]
 pub async fn load(
     pool: &sqlx::PgPool,
     room_id: Uuid,
@@ -310,7 +310,7 @@ pub async fn load(
     }))
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "list", user_id = %owner))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner))]
 pub async fn list(pool: &sqlx::PgPool, owner: Uuid) -> Result<Vec<Room>, sqlx::Error> {
     let rows: Vec<(Uuid, String, Option<chrono::DateTime<chrono::Utc>>)> = sqlx::query_as(
         "SELECT id, name, archived_at FROM rooms WHERE user_id = $1 \
@@ -334,7 +334,7 @@ pub async fn list(pool: &sqlx::PgPool, owner: Uuid) -> Result<Vec<Room>, sqlx::E
 }
 
 /// The live rooms a session is in, in the order it joined them.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "rooms_of_session", session_id = %session_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn rooms_of_session(
     pool: &sqlx::PgPool,
     session_id: &str,
@@ -349,7 +349,7 @@ pub async fn rooms_of_session(
     .await
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "timeline", room_id = %room_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(room_id = %room_id))]
 pub async fn timeline(
     pool: &sqlx::PgPool,
     room_id: Uuid,
@@ -487,7 +487,11 @@ pub struct Broadcast {
 
 /// Append a row to the room's timeline under the room's row lock, so concurrent
 /// posts get distinct, ordered `seq`s.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "record", room_id = %room_id, session_id = ?sender_session_id))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(room_id = %room_id, session_id = ?sender_session_id)
+)]
 async fn record(
     state: &impl ExtrasContext,
     room_id: Uuid,
@@ -525,7 +529,7 @@ async fn record(
 
 /// Deliver an already-recorded post to every live local member except
 /// `skip_session`, and forward it to every active room link except `skip_link`.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "deliver_all", room_id = %room.id))]
+#[tracing::instrument(target = "otel", skip_all, fields(room_id = %room.id))]
 async fn deliver_all(
     state: &impl ExtrasContext,
     room: &Room,
@@ -606,7 +610,7 @@ impl Broadcast {
 /// distinct, ordered numbers in the timeline `peek` reads. Delivery then happens
 /// right here, one [`crate::routes::peer::deliver`] per member: best effort, never
 /// retried, every outcome reported back to the caller.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "post", room_id = %room.id))]
+#[tracing::instrument(target = "otel", skip_all, fields(room_id = %room.id))]
 pub async fn post(
     state: &impl ExtrasContext,
     room: &Room,
@@ -649,7 +653,7 @@ pub async fn post(
 ///
 /// Never forwarded back to `from_link`, and a joiner side only delivers what it
 /// receives into its own session, so a post cannot loop between servers.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "fanout_remote_post", room_id = %room_id, link_id = %from_link))]
+#[tracing::instrument(target = "otel", skip_all, fields(room_id = %room_id, link_id = %from_link))]
 pub async fn fanout_remote_post(
     state: &impl ExtrasContext,
     room_id: Uuid,
@@ -746,7 +750,11 @@ async fn enter(
 ///
 /// A newcomer is not handed the room's past posts — only what is broadcast from
 /// now on reaches it. `CctuiRoom peek` is how it reads what came before.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "set_room", room_id = %room.id, user_id = %owner, session_id = %session_id))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(room_id = %room.id, user_id = %owner, session_id = %session_id)
+)]
 pub async fn set_room(
     state: &impl ExtrasContext,
     room: &Room,
@@ -783,7 +791,11 @@ pub async fn set_room(
 }
 
 /// Take `session_id` out of `room`, or out of every room without one.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "clear_room", user_id = %owner, session_id = %session_id))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(user_id = %owner, session_id = %session_id)
+)]
 pub async fn clear_room(
     state: &impl ExtrasContext,
     owner: Uuid,

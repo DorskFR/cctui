@@ -14,7 +14,7 @@ const COLS: &str = "id, user_id, from_account, to_account, family, match_model, 
 
 /// Every unexpired rule a user holds. Expired rows stay in the table for
 /// history; every read path filters them out here.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "live_for_user", user_id = %user_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn live_for_user(
     exec: impl PgExecutor<'_>,
     user_id: Uuid,
@@ -34,7 +34,7 @@ pub async fn live_for_user(
 /// Includes rules authored by the launcher or the source account's owner. Owner
 /// rules follow a shared account to its grantees. The launcher's rules sort first
 /// when both authors hold a rule for the same account and provider family.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "live_for_launch", user_id = %user_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn live_for_launch(
     exec: impl PgExecutor<'_>,
     user_id: Uuid,
@@ -55,7 +55,11 @@ pub async fn live_for_launch(
 /// Unexpired redirects for one source account and provider family.
 ///
 /// Uses the same authorship and ordering rules as [`live_for_launch`].
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "live_for_account", user_id = %user_id, account_id = %from_account, family = %family))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(user_id = %user_id, account_id = %from_account, family = %family)
+)]
 pub async fn live_for_account(
     exec: impl PgExecutor<'_>,
     user_id: Uuid,
@@ -93,7 +97,11 @@ pub struct NewRedirect<'a> {
 
 /// Create or overwrite the rule for `(owner, account, family, match_model)`
 /// and record it, with the rule it replaced.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "upsert", user_id = %r.user_id, account_id = %r.from_account))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(user_id = %r.user_id, account_id = %r.from_account)
+)]
 pub async fn upsert(
     pool: &sqlx::PgPool,
     actor: &Actor,
@@ -141,7 +149,7 @@ pub async fn upsert(
 /// Delete a rule by id and record it. `owner` scopes the delete to that user's
 /// rules; `None` (the admin token) deletes regardless of owner. Returns whether
 /// a row went away.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "delete", redirect_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(redirect_id = %id))]
 pub async fn delete(
     pool: &sqlx::PgPool,
     actor: &Actor,
@@ -175,7 +183,7 @@ pub async fn delete(
 }
 
 /// Every live rule regardless of owner — the admin token's list view.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "live_all"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn live_all(exec: impl PgExecutor<'_>) -> Result<Vec<AccountRedirect>, sqlx::Error> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {COLS} FROM account_redirects \

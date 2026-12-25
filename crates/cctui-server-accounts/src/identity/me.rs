@@ -13,7 +13,7 @@ use super::IdentityContext;
 use cctui_server_kernel::auth::{AuthContext, token_preview};
 use cctui_server_kernel::error::AppError;
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "me", user_id = %ctx.user_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn me<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -89,7 +89,7 @@ async fn standing(
 /// A machine key is refused: the daemon's credential is not a session a human
 /// may end from a client. So is the env admin token: it is retired by removing
 /// it from the server's configuration.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "revoke_current_key", user_id = %ctx.user_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn revoke_current_key<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -140,7 +140,7 @@ pub async fn revoke_current_key<S: IdentityContext>(
 /// Retire every row auth would accept this hash from, in one transaction.
 ///
 /// Returns how many rows stopped being usable.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "revoke_by_hash"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn revoke_by_hash(pool: &sqlx::PgPool, hash: &str) -> Result<u64, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let retired = retire_hash(&mut tx, hash).await?;

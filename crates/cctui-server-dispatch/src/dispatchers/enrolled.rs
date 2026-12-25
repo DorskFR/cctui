@@ -72,11 +72,7 @@ const DEDUP_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 /// Record the features a dispatcher announced on its current connection.
 ///
 /// Stored on its row so a replica that does not hold the connection sees them.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "record_features", dispatcher_id = %dispatcher_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(dispatcher_id = %dispatcher_id))]
 pub async fn record_features(
     pool: &sqlx::PgPool,
     dispatcher_id: Uuid,
@@ -91,11 +87,7 @@ pub async fn record_features(
 }
 
 /// Forget what a dispatcher announced, as a new connection of it opens.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "clear_features", dispatcher_id = %dispatcher_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(dispatcher_id = %dispatcher_id))]
 pub async fn clear_features(pool: &sqlx::PgPool, dispatcher_id: Uuid) -> Result<(), sqlx::Error> {
     record_features(pool, dispatcher_id, &[]).await
 }
@@ -174,12 +166,7 @@ fn wire_spec(spec: &DispatchSpec<'_>) -> WireDispatchSpec {
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "dedup_check",
-        dispatcher_id = %dispatcher_id,
-        dispatcher = name,
-        session_id = %spec.session_id,
-    ),
+    fields(dispatcher_id = %dispatcher_id, dispatcher = name, session_id = %spec.session_id)
 )]
 async fn dedup_check(
     bus: &Bus,
@@ -233,12 +220,7 @@ async fn dedup_check(
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "round_trip",
-        dispatcher_id = %dispatcher_id,
-        dispatcher = name,
-        request_id = %request_id,
-    ),
+    fields(dispatcher_id = %dispatcher_id, dispatcher = name, request_id = %request_id)
 )]
 async fn round_trip(
     bus: &Bus,
@@ -291,12 +273,11 @@ fn dispatch_error(name: &str, err: &BusError) -> DispatchError {
     target = "otel",
     skip_all,
     fields(
-        code.function.name = "dispatch_held",
         dispatcher_id = %dispatcher_id,
         dispatcher = name,
         request_id = %request_id,
         session_id = %spec.session_id,
-    ),
+    )
 )]
 async fn dispatch_held(
     bus: &Bus,
@@ -378,11 +359,7 @@ impl Dispatcher for EnrolledDispatcher {
         &self.name
     }
 
-    #[tracing::instrument(
-        target = "otel",
-        skip_all,
-        fields(code.function.name = "dispatch", session_id = %spec.session_id),
-    )]
+    #[tracing::instrument(target = "otel", skip_all, fields(session_id = %spec.session_id))]
     async fn dispatch(&self, spec: &DispatchSpec<'_>) -> Result<DispatchHandle, DispatchError> {
         self.dispatch_tracked(spec, Uuid::new_v4()).await
     }
@@ -390,11 +367,7 @@ impl Dispatcher for EnrolledDispatcher {
     #[tracing::instrument(
         target = "otel",
         skip_all,
-        fields(
-            code.function.name = "dispatch_tracked",
-            session_id = %spec.session_id,
-            request_id = %request_id,
-        ),
+        fields(session_id = %spec.session_id, request_id = %request_id)
     )]
     async fn dispatch_tracked(
         &self,
@@ -428,7 +401,7 @@ impl Dispatcher for EnrolledDispatcher {
         Ok(self.status_detail(handle).await?.0)
     }
 
-    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "status_detail"))]
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn status_detail(
         &self,
         handle: &str,
@@ -467,7 +440,7 @@ impl Dispatcher for EnrolledDispatcher {
         }
     }
 
-    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "cancel"))]
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn cancel(&self, handle: &str) -> Result<(), DispatchError> {
         let request_id = Uuid::new_v4();
         let reply = self

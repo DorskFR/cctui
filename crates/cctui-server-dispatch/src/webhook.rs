@@ -58,11 +58,7 @@ const DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
 /// Fail-closed SSRF guard: requires `https` and refuses a host that is
 /// cluster-local, resolves to an internal address, or does not resolve, unless
 /// the operator allows that host and port.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "validate_notify_url"),
-)]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn validate_notify_url(raw: &str) -> Result<(), NotifyUrlError> {
     use cctui_server_kernel::outbound::{validate_outbound_url, webhook_allowlist};
     validate_outbound_url(raw, &webhook_allowlist()).await
@@ -97,12 +93,7 @@ fn delivery_client() -> &'static reqwest::Client {
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "register",
-        session_id = %session_id,
-        user_id = %user_id,
-        death_only = death_only,
-    ),
+    fields(session_id = %session_id, user_id = %user_id, death_only = death_only)
 )]
 pub async fn register(
     state: &impl DispatchContext,
@@ -166,7 +157,7 @@ const CLAIM_SQL: &str = "\
     LEFT JOIN sessions s ON s.id = c.session_id \
     LEFT JOIN dispatch_handles dh ON dh.session_id = c.session_id";
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "claim_due"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn claim_due(pool: &sqlx::PgPool) -> sqlx::Result<Vec<PendingRow>> {
     sqlx::query_as(CLAIM_SQL)
         .bind(CLAIM_LEASE_SECS.to_string())
@@ -253,11 +244,7 @@ pub fn outcome_payload(
 ///
 /// # Errors
 /// The update failed.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "queue_outcome", session_id = %session_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn queue_outcome(
     pool: &sqlx::PgPool,
     session_id: &str,
@@ -305,7 +292,7 @@ enum Outcome {
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(code.function.name = "decide", webhook_id = %row.id, session_id = %row.session_id),
+    fields(webhook_id = %row.id, session_id = %row.session_id)
 )]
 async fn decide(state: &impl DispatchContext, row: &PendingRow) -> Outcome {
     match row.session_status.as_deref().and_then(SessionRowStatus::parse) {
@@ -374,7 +361,7 @@ async fn decide(state: &impl DispatchContext, row: &PendingRow) -> Outcome {
 /// death payload and POSTs it (2xx → `sent`, else backoff/dead-letter);
 /// `Supersede` closes the row (the worker's own callback owns the verdict);
 /// `Wait` re-polls on the next sweep. Best-effort and self-healing.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "sweep"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn sweep(state: &impl DispatchContext) {
     let rows = match claim_due(state.dispatch_pool()).await {
         Ok(r) => r,
@@ -400,7 +387,7 @@ where
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(code.function.name = "process", webhook_id = %row.id, session_id = %row.session_id),
+    fields(webhook_id = %row.id, session_id = %row.session_id)
 )]
 async fn process(state: &impl DispatchContext, row: PendingRow) {
     // A frozen payload means we already decided to fire — this is a retry.
@@ -458,7 +445,7 @@ async fn process(state: &impl DispatchContext, row: PendingRow) {
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(code.function.name = "deliver", webhook_id = %row.id, session_id = %row.session_id),
+    fields(webhook_id = %row.id, session_id = %row.session_id)
 )]
 async fn deliver(state: &impl DispatchContext, row: &PendingRow, payload: &serde_json::Value) {
     let (id, url, secret, attempts) =
@@ -515,11 +502,7 @@ fn refused_for_good(status: reqwest::StatusCode) -> bool {
 
 /// Bump the attempt count and either schedule the next backoff attempt or
 /// dead-letter the row once the budget is exhausted.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "schedule_retry", webhook_id = %id, attempts = attempts),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(webhook_id = %id, attempts = attempts))]
 async fn schedule_retry(state: &impl DispatchContext, id: uuid::Uuid, attempts: i32, err: &str) {
     let next = attempts + 1;
     if next >= MAX_ATTEMPTS {

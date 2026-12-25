@@ -54,11 +54,7 @@ const MINT_SQL: &str = "\
 /// The token expires at the earliest of `expires_at`, the notice's own expiry and
 /// [`MAX_LIFETIME_HOURS`]. `None` when the notice is closed or unknown, does not offer
 /// `action`, or the action `requires_login`.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "mint", notification_id = %notification_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(notification_id = %notification_id))]
 pub async fn mint<'e>(
     conn: impl sqlx::PgExecutor<'e>,
     notification_id: Uuid,
@@ -97,7 +93,7 @@ pub fn confirm_url(config: &Config, token: &str) -> String {
     format!("{}/n/{token}", base(config))
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "peek"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn peek(pool: &PgPool, hash: &[u8]) -> sqlx::Result<Option<TokenRow>> {
     sqlx::query_as(
         "SELECT notification_id, action, channel, \
@@ -110,7 +106,7 @@ pub async fn peek(pool: &PgPool, hash: &[u8]) -> sqlx::Result<Option<TokenRow>> 
 }
 
 /// Single use: only the first caller gets the row back.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "burn"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn burn(pool: &PgPool, hash: &[u8]) -> sqlx::Result<Option<TokenRow>> {
     sqlx::query_as(
         "UPDATE notification_action_tokens SET used_at = now() \

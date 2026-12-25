@@ -61,11 +61,7 @@ async fn machine_caller<S: SessionsContext>(
 /// Every branch runs to completion, never cancelled by a sibling's error: a
 /// mint dropped between its token write and its `sessions` write would leave
 /// the binding half-moved.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "gateway_env_for", session_id = %session_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn gateway_env_for<S: SessionsContext>(
     state: &S,
     user_id: Uuid,
@@ -137,11 +133,7 @@ pub async fn gateway_env_for<S: SessionsContext>(
     })
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "recorded_hook_policy", session_id = %session_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn recorded_hook_policy<S: SessionsContext>(
     state: &S,
     session_id: &str,
@@ -152,7 +144,7 @@ async fn recorded_hook_policy<S: SessionsContext>(
     })
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "sync_plugins"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn sync_plugins<S: SessionsContext>(state: &S) {
     state.sync_or_warn().await;
 }
@@ -163,11 +155,7 @@ async fn sync_plugins<S: SessionsContext>(state: &S) {
 /// A family whose account row is gone is skipped, so with every family gone
 /// the env is empty and the daemon fails closed. A DB failure is a 500: the
 /// daemon then falls back to its pushed env hint.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "bound_launch", session_id = %session_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn bound_launch<S: SessionsContext>(
     state: &S,
     session_id: &str,
@@ -256,11 +244,7 @@ pub async fn launch_context<S: SessionsContext>(
 }
 
 /// [`launch_context`] for a caller [`gateway_env_allowed`] already let through.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "owned_launch_context", session_id = %session_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn owned_launch_context<S: SessionsContext>(
     state: &S,
     user_id: Uuid,

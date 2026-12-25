@@ -102,7 +102,7 @@ impl<'a> Mover<'a> {
         sqlx::query_scalar(REMAINING_SQL).bind(self.scope.as_deref()).fetch_one(pool).await
     }
 
-    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "step"))]
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn step(&mut self, pool: &PgPool) -> sqlx::Result<Step> {
         let skipped: Vec<String> = self.skip.iter().cloned().collect();
         let rows: Vec<(String, i64, Vec<u8>)> = sqlx::query_as(BATCH_SQL)
@@ -167,11 +167,7 @@ impl<'a> Mover<'a> {
     }
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "mark_external", hash = %hash),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(hash = %hash))]
 /// The row was locked before the object was written, so a collector waits
 /// and then finds `file_stored` set and removes the object with the row.
 async fn mark_external(
@@ -190,7 +186,7 @@ async fn mark_external(
 }
 
 /// A detached connection, so the session lock goes with it if the task dies.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "try_lock"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn try_lock(pool: &PgPool, key: i64) -> sqlx::Result<Option<PgConnection>> {
     let mut conn = pool.acquire().await?.detach();
     let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")

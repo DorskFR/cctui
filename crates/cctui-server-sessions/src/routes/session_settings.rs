@@ -70,7 +70,7 @@ async fn read<S: SessionsContext>(state: &S, id: &str) -> Result<SessionSettings
 }
 
 /// `GET /sessions/{id}/settings`.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "get_session_settings", session_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %id))]
 pub async fn get_session_settings<S: SessionsContext>(
     State(state): State<S>,
     Path(id): Path<String>,
@@ -80,7 +80,7 @@ pub async fn get_session_settings<S: SessionsContext>(
 
 /// `PUT /sessions/{id}/settings`. A person only: an agent must not lift what
 /// its own account blocks.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "put_session_settings", user_id = %ctx.user_id, session_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %id))]
 pub async fn put_session_settings<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,

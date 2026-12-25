@@ -56,7 +56,7 @@ impl LangfuseConfig {
     /// `CCTUI_LANGFUSE_SECRET_KEY` are all set and non-empty.
     /// `CCTUI_LANGFUSE_SECRET_KEY` may be a secret ref, tracked by `secrets`
     /// for reload; one that does not resolve is an error.
-    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "from_env"))]
+    #[tracing::instrument(target = "otel", skip_all)]
     pub async fn from_env(secrets: &cctui_secrets::SecretRegistry) -> anyhow::Result<Option<Self>> {
         Self::from_lookup(secrets, |k| std::env::var(k).ok()).await
     }
@@ -171,7 +171,7 @@ impl LangfuseClient {
 
     /// Resolve the Langfuse project id once (via `GET /api/public/projects`) and
     /// memoize it for deep links. Fail-open: an error yields `None`.
-    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "project_id"))]
+    #[tracing::instrument(target = "otel", skip_all)]
     pub async fn project_id(&self) -> Option<String> {
         self.project_id
             .get_or_init(|| async { self.fetch_project_id().await.ok().flatten() })
@@ -179,7 +179,7 @@ impl LangfuseClient {
             .clone()
     }
 
-    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "fetch_project_id"))]
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn fetch_project_id(&self) -> Result<Option<String>, String> {
         let resp = self
             .http
@@ -203,7 +203,7 @@ impl LangfuseClient {
 
     /// Aggregate one cctui session's Langfuse traces into a cost/usage rollup,
     /// serving a fresh-enough cached value without touching upstream.
-    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "session_usage", session_id = %session_id))]
+    #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
     pub async fn session_usage(&self, session_id: &str) -> Result<LangfuseSessionUsage, String> {
         if let Some(hit) = self.usage_cache.get(session_id)
             && hit.fetched_at.elapsed() < USAGE_TTL
@@ -300,7 +300,7 @@ pub fn redacted_output(chars: usize) -> String {
 
 /// Build the ingestion batch (one `trace-create` + one `generation-create`) and
 /// POST it. Errors are returned to the caller, which logs+drops them.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "post_ingestion"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn post_ingestion(
     http: &reqwest::Client,
     config: &LangfuseConfig,

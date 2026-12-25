@@ -26,7 +26,7 @@ pub async fn overview<S: KernelContext>(
     Ok(Json(storage_stats::overview(state.pool()).await?))
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "update_lifecycle", user_id = %ctx.user_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn update_lifecycle<S: KernelContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -38,7 +38,7 @@ pub async fn update_lifecycle<S: KernelContext>(
     Ok(Json(storage_stats::info(state.pool(), storage_stats::NAME).await?))
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "preview_lifecycle", user_id = %ctx.user_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn preview_lifecycle<S: KernelContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,

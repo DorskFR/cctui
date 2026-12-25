@@ -171,11 +171,7 @@ pub async fn sweep(pool: &PgPool, config: &Config) {
     run(pool, &Channels::from_config(config), None).await;
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "run", notification_id = ?scope),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(notification_id = ?scope))]
 pub async fn run(pool: &PgPool, channels: &Channels, scope: Option<Uuid>) {
     let mut in_flight = FuturesUnordered::new();
     let mut seen = Vec::new();
@@ -203,11 +199,7 @@ pub async fn run(pool: &PgPool, channels: &Channels, scope: Option<Uuid>) {
     }
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "process", delivery_id = %row.id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(delivery_id = %row.id))]
 async fn process(pool: &PgPool, channels: &Channels, row: Due) {
     match still_ours(pool, &row).await {
         Ok(true) => {}

@@ -61,7 +61,7 @@ impl Walk {
         }
     }
 
-    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "step"))]
+    #[tracing::instrument(target = "otel", skip_all)]
     pub async fn step(
         &self,
         pool: &PgPool,
@@ -103,7 +103,11 @@ impl Walk {
     }
 
     /// Also returns the rewritten events whose search chunks it deleted.
-    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "batch", rule = ?rule, cursor = cursor, ceiling = ceiling))]
+    #[tracing::instrument(
+        target = "otel",
+        skip_all,
+        fields(rule = ?rule, cursor = cursor, ceiling = ceiling)
+    )]
     async fn batch(
         &self,
         conn: &mut PgConnection,
@@ -170,7 +174,7 @@ impl Walk {
 }
 
 /// Bisects the primary key: no index covers `created_at` alone, and ids grow with it.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "ceiling_by_search"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn ceiling_by_search(
     pool: &PgPool,
     cutoff: DateTime<Utc>,
@@ -286,7 +290,7 @@ async fn save(
 
 type Totals = (i64, i64, i64, i64, i64);
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "finish"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn finish(conn: &mut PgConnection, name: &str) -> Result<(), sqlx::Error> {
     let closed: Option<Totals> = sqlx::query_as(
         "UPDATE storage_lifecycle_runs SET finished_at = now() \
@@ -302,7 +306,7 @@ async fn finish(conn: &mut PgConnection, name: &str) -> Result<(), sqlx::Error> 
     Ok(())
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "note_error"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn note_error(pool: &PgPool, name: &str, err: &sqlx::Error) {
     let noted = sqlx::query(
         "WITH open AS (SELECT id FROM storage_lifecycle_runs \
@@ -323,7 +327,7 @@ async fn note_error(pool: &PgPool, name: &str, err: &sqlx::Error) {
 
 /// Best effort: the old chunks are already gone, so a failure only leaves the
 /// events unindexed.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "reindex", count = ids.len()))]
+#[tracing::instrument(target = "otel", skip_all, fields(count = ids.len()))]
 async fn reindex(pool: &PgPool, search: &impl SearchReindex, ids: &[i64]) {
     if ids.is_empty() {
         return;
@@ -352,7 +356,7 @@ pub async fn task(pool: PgPool, search: impl SearchReindex) {
     }
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "tick"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn tick(
     pool: &PgPool,
     search: &impl SearchReindex,

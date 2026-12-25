@@ -95,7 +95,7 @@ pub struct LoginRequest {
 /// Unauthenticated by design: it validates the supplied token itself and only
 /// sets the cookie for a person's key. Machine, dispatcher, worker and plugin
 /// keys get 403.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "login"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn login<S: KernelContext>(
     State(state): State<S>,
     headers: HeaderMap,
@@ -123,7 +123,7 @@ pub async fn login<S: KernelContext>(
 /// and they did not ask us to throw it away. The cookie is cleared either way;
 /// a failed revocation answers 500 so the browser does not report a clean
 /// sign-out.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "logout"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn logout<S: KernelContext>(State(state): State<S>, headers: HeaderMap) -> Response {
     let mut status = StatusCode::NO_CONTENT;
     let mut cf_access = false;
@@ -156,7 +156,7 @@ pub async fn logout<S: KernelContext>(State(state): State<S>, headers: HeaderMap
 
 /// Revoke a browser session at logout and report its kind and any live workers
 /// it issued. The revoked row still identifies its login method on retry.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "revoke_session_key"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn revoke_session_key(
     pool: &PgPool,
     token: &str,

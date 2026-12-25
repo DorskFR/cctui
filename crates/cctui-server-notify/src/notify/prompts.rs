@@ -85,11 +85,7 @@ const OPEN_SQL: &str = "\
 
 /// One open notice at most speaks for a session: about its oldest prompt that
 /// had none yet. A notice whose prompt was answered or went away is withdrawn.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "sync", session_id = %session_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn sync(pool: &PgPool, routing: Routing, session_id: &str) -> sqlx::Result<()> {
     let open: Vec<Open> = sqlx::query_as(OPEN_SQL).bind(session_id).fetch_all(pool).await?;
     let oldest = open.first().map(|p| p.raised_at);

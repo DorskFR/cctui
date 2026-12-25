@@ -46,7 +46,7 @@ pub use crate::accounts::*;
 /// model list are configured. Retained for env-var deployments.
 // Linear per-user upsert loop; the parent+child pair pushes it over the limit.
 #[allow(clippy::cognitive_complexity)]
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "sync_litellm_shim"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn sync_litellm_shim(pool: &sqlx::PgPool, config: &cctui_server_kernel::config::Config) {
     let Some(endpoint) = config.claude_litellm_endpoint.as_deref() else { return };
     let models = config.claude_litellm_visible_models();
@@ -172,7 +172,7 @@ fn usage_window_view(
 /// The earlier readings a provider's windows are rated against, or none when
 /// the lookup fails: a slope refines the pace, it is never a precondition for
 /// serving the gauge.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "previous_samples", provider_id = %provider_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(provider_id = %provider_id))]
 async fn previous_samples(
     state: &impl AccountsHost,
     provider_id: Uuid,
@@ -247,7 +247,7 @@ fn with_provider_status(mut row: AccountUsage, state: &impl AccountsHost) -> Acc
 /// per [`USAGE_CACHE_TTL`] and keeps the event from becoming a refresh storm.
 /// An empty `provider` means the account no longer resolves: still cached, but
 /// not published, since there is no row shape to patch a client cache with.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "store_and_broadcast_usage", account_id = %id, provider = %provider))]
+#[tracing::instrument(target = "otel", skip_all, fields(account_id = %id, provider = %provider))]
 pub async fn store_and_broadcast_usage(
     state: &impl AccountsHost,
     id: Uuid,
@@ -259,7 +259,7 @@ pub async fn store_and_broadcast_usage(
 }
 
 /// Render and publish a reading already stored in the shared quota cache.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "render_and_broadcast_usage", account_id = %id, provider = %provider))]
+#[tracing::instrument(target = "otel", skip_all, fields(account_id = %id, provider = %provider))]
 pub async fn render_and_broadcast_usage(
     state: &impl AccountsHost,
     id: Uuid,
@@ -291,7 +291,7 @@ pub async fn render_and_broadcast_usage(
 /// have no such API, so the 5h/7d windows are metered locally from recorded
 /// token usage — same shape, same cache, same UI chip.
 /// Readable by the owner, a live share grantee of the account, or an admin.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "account_usage", user_id = %ctx.user_id, account_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, account_id = %id))]
 pub async fn account_usage<S: AccountsHost>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -357,7 +357,7 @@ struct UsageProviderRow {
 /// same per-provider cache as the single-provider route, refreshed upstream at
 /// most once per [`USAGE_CACHE_TTL`]; a provider whose fetch fails and has no
 /// cached value reports empty windows rather than failing the whole list.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "all_accounts_usage", user_id = %ctx.user_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn all_accounts_usage<S: AccountsHost>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -410,7 +410,7 @@ pub async fn all_accounts_usage<S: AccountsHost>(
 
 /// `GET /api/v1/accounts/{id}/shares` — who the account is shared with (owner-
 /// scoped). Lists only live grants (`revoked_at IS NULL`).
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "list_shares", user_id = %ctx.user_id, account_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, account_id = %id))]
 pub async fn list_shares<S: AccountsHost>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -435,7 +435,7 @@ pub async fn list_shares<S: AccountsHost>(
 ///
 /// `user` is a UUID or login. Idempotent: re-granting a
 /// revoked share un-revokes it in place rather than 409ing on the primary key.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "grant_share", user_id = %ctx.user_id, account_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, account_id = %id))]
 pub async fn grant_share<S: AccountsHost>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -501,7 +501,11 @@ pub async fn grant_share<S: AccountsHost>(
 /// `DELETE /api/v1/accounts/{id}/shares/{user_id}` — revoke a grant (owner-
 /// scoped) by setting `revoked_at`. Idempotent-ish: 404 if there was no live
 /// share to revoke.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "revoke_share", user_id = %ctx.user_id, account_id = %id, grantee_id = %user_id))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(user_id = %ctx.user_id, account_id = %id, grantee_id = %user_id)
+)]
 pub async fn revoke_share<S: AccountsHost>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -533,7 +537,7 @@ async fn prepare_provider_write(spec: &ProviderSpec) -> Result<ProviderWrite, Ap
 }
 
 #[allow(clippy::unused_async)]
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "settings_catalog"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn settings_catalog(
     axum::extract::Query(q): axum::extract::Query<SettingsCatalogQuery>,
 ) -> Json<cctui_proto::api::accounts::SettingsCatalogResponse> {

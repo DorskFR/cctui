@@ -90,7 +90,7 @@ impl From<NodeRow> for SessionNode {
     }
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "load_node", session_id = %session_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn load_node(
     pool: &sqlx::PgPool,
     session_id: &str,
@@ -142,7 +142,7 @@ impl Delivery {
     }
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "deliver", session_id = %target_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %target_id))]
 pub async fn deliver(
     pool: &sqlx::PgPool,
     bus: &crate::bus::Bus,

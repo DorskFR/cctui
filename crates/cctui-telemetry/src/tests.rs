@@ -165,7 +165,7 @@ impl Issuer {
     }
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "spelled_out"))]
+#[tracing::instrument(target = "otel", skip_all)]
 fn spelled_out() {}
 
 #[tracing::instrument(target = "otel", skip_all)]

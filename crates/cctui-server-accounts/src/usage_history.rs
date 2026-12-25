@@ -49,7 +49,7 @@ pub fn sweep(state: &impl AccountsHost) {
     }
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "sample_all"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn sample_all(state: &impl AccountsHost) {
     let ids: Vec<Uuid> = match sqlx::query_scalar(
         "SELECT id FROM account_providers WHERE provider IN ('anthropic', 'openai')",

@@ -98,7 +98,7 @@ fn daemon_response(response: DaemonResponse) -> RouteResponse {
 /// isn't here (it moved, or the presence row was stale) the miss is reported
 /// in the body and the sending pod surfaces it honestly — one hop, never a
 /// re-forward.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "bus_route"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn bus_route(
     State(state): State<AppState>,
     _: InternalAuth,
@@ -160,11 +160,7 @@ const fn route_op(request: &RouteRequest) -> &'static str {
     }
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "deliver_local", bus.route.op = route_op(&request))
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(bus.route.op = route_op(&request)))]
 async fn deliver_local(state: &AppState, request: RouteRequest) -> Result<RouteResponse, BusError> {
     match request {
         RouteRequest::DaemonCommand { machine, frame } => {

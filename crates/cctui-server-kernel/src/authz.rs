@@ -382,7 +382,7 @@ pub async fn authorize_machine_read(
 }
 
 /// The session owner lookup shared by the HTTP guard and the WS path.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "session_owner", session_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %id))]
 pub async fn session_owner(id: &str, pool: &PgPool) -> Result<Option<Uuid>, sqlx::Error> {
     SessionResource::owner_of(id, pool).await
 }

@@ -213,7 +213,7 @@ macro_rules! person_key {
 
 /// Whether the credential hashing to `hash` is a person's, classified as
 /// [`lock_caller`] does but without locking.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "is_person_credential", user_id = %user_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn is_person_credential(
     conn: &mut sqlx::PgConnection,
     user_id: Uuid,
@@ -238,7 +238,7 @@ pub async fn is_person_credential(
 ///
 /// The token listing, rename and revoke paths still read it. Call it in the
 /// transaction that registers `key` with `grant`.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "mirror_user_token", user_id = %key.user_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %key.user_id))]
 pub async fn mirror_user_token(
     exec: impl PgExecutor<'_>,
     key: &crate::auth::NewKey<'_>,
@@ -353,7 +353,7 @@ impl std::ops::Deref for DispatchIssuer {
 ///
 /// Share-locked after its owner's row until `conn`'s transaction ends, it holds
 /// what it `authorized` that it still holds.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "lock_approver", user_id = %user_id, key_id = %key_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id, key_id = %key_id))]
 pub async fn lock_approver(
     conn: &mut sqlx::PgConnection,
     user_id: Uuid,
@@ -519,7 +519,7 @@ impl ManagedKey {
 
 /// The caller acting on `owner`'s keys, narrowed to its credential's current
 /// grant, or `None` once that credential, or its owner, no longer authenticates.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "lock_caller", user_id = %owner))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner))]
 pub async fn lock_caller(
     conn: &mut sqlx::PgConnection,
     caller: &AuthContext,
@@ -668,7 +668,7 @@ async fn legacy_standing(
 
 /// Create a user whose primary key's secret hashes to `key_hash`. The key's
 /// `auth_keys` row is registered beside it, in the same transaction.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "insert_user", user_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %id))]
 pub async fn insert_user(
     conn: &mut sqlx::PgConnection,
     id: Uuid,
@@ -686,7 +686,7 @@ pub async fn insert_user(
 
 /// Point a user's primary key at `key_hash`, in the transaction that retires
 /// the old one and registers the new `auth_keys` row.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "set_primary_hash", user_id = %user_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn set_primary_hash(
     conn: &mut sqlx::PgConnection,
     user_id: Uuid,
@@ -702,7 +702,7 @@ pub async fn set_primary_hash(
 
 /// Point a machine's row at its rotated key, in the transaction that registers
 /// the new `auth_keys` row.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "set_machine_hash", machine_id = %machine_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
 pub async fn set_machine_hash(
     conn: &mut sqlx::PgConnection,
     machine_id: Uuid,
@@ -721,7 +721,7 @@ pub async fn set_machine_hash(
 /// Retire `hash` from the rows auth falls back on when it has no `auth_keys`
 /// row: `user_tokens`, `machines` and `users.key_hash`. Returns how many rows
 /// stopped being usable.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "retire_legacy_hash"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub(crate) async fn retire_legacy_hash(
     conn: &mut sqlx::PgConnection,
     hash: &str,
@@ -780,7 +780,7 @@ pub struct LockedMachine {
 /// Lock a machine's owner, then its unrevoked `auth_keys` rows by id, then its
 /// own row, until `conn`'s transaction ends: the users → `auth_keys` → others
 /// order every key transaction takes.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "lock_machine", machine_id = %machine_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
 pub async fn lock_machine(
     conn: &mut sqlx::PgConnection,
     machine_id: Uuid,
@@ -826,7 +826,7 @@ pub async fn lock_machine(
 }
 
 /// Revoke a machine's live keys; returns their hashes.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "revoke_machine_keys", machine_id = %machine_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
 pub async fn revoke_machine_keys(
     exec: impl PgExecutor<'_>,
     machine_id: Uuid,
@@ -841,7 +841,7 @@ pub async fn revoke_machine_keys(
 }
 
 /// Revoke a dispatcher's live keys; returns their hashes.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "revoke_dispatcher_keys", dispatcher_id = %dispatcher_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(dispatcher_id = %dispatcher_id))]
 pub async fn revoke_dispatcher_keys(
     exec: impl PgExecutor<'_>,
     dispatcher_id: Uuid,
@@ -865,7 +865,7 @@ pub enum Relabel {
 
 /// The `user_tokens` id behind `id`: itself, or the token sharing the secret of
 /// `user_id`'s `auth_keys` row `id`.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "token_id_of", user_id = %user_id, id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id, id = %id))]
 pub async fn token_id_of(
     exec: impl PgExecutor<'_>,
     user_id: Uuid,
@@ -884,7 +884,7 @@ pub async fn token_id_of(
 
 /// Rename one of `user_id`'s tokens and its `auth_keys` row. A `plugin:` label
 /// decides how a token authenticates, so a rename never adds or drops one.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "relabel_token", user_id = %user_id, token_id = %token_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id, token_id = %token_id))]
 pub async fn relabel_token(
     conn: &mut sqlx::PgConnection,
     user_id: Uuid,
@@ -926,7 +926,7 @@ pub async fn relabel_token(
 
 /// Hard-delete one of `user_id`'s tokens: its listing row and its `auth_keys`
 /// row, so no legacy row is left for auth to fall back on.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "delete_token", user_id = %user_id, token_id = %token_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id, token_id = %token_id))]
 pub async fn delete_token(
     conn: &mut sqlx::PgConnection,
     user_id: Uuid,
@@ -964,7 +964,7 @@ pub struct Retired {
 /// Covers `auth_keys`, `user_tokens`, `machines`, `users.key_hash` and, for a
 /// dispatcher's key, its `dispatchers` row. Every revoke path goes through
 /// here: a mirror left live would keep the credential working.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "retire_hash"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn retire_hash(
     conn: &mut sqlx::PgConnection,
     hash: &str,
@@ -1009,7 +1009,7 @@ pub async fn retire_hash(
 
 /// Whether `user_id` holds an environment admin token: that account and its
 /// key are configured on the server, not retired through the API.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "is_env_admin_user", user_id = %user_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn is_env_admin_user(
     exec: impl PgExecutor<'_>,
     user_id: Uuid,
@@ -1022,7 +1022,7 @@ pub async fn is_env_admin_user(
 }
 
 /// Whether `key_id` is an environment admin token's row.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "is_env_admin_key", key_id = %key_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(key_id = %key_id))]
 pub async fn is_env_admin_key(
     exec: impl PgExecutor<'_>,
     key_id: Uuid,
@@ -1040,7 +1040,7 @@ pub async fn is_env_admin_key(
 /// A worker ended by its issuer's revocation carries the issuer's own
 /// `revoked_at` (one transaction), so the answer is the same before or after
 /// the revoke.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "issued_live_workers"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn issued_live_workers(
     exec: impl PgExecutor<'_>,
     key_ids: &[Uuid],
@@ -1082,7 +1082,7 @@ pub fn may_edit(caller: &LockedCaller, target: &ManagedKey) -> bool {
 }
 
 /// Replace a key's scopes with `grant`'s. Its expiry is left alone.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "replace_key_scopes", key_id = %key_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(key_id = %key_id))]
 pub async fn replace_key_scopes(
     conn: &mut sqlx::PgConnection,
     key_id: Uuid,
@@ -1093,7 +1093,7 @@ pub async fn replace_key_scopes(
 }
 
 /// Keep a live worker key alive at least until `until`.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "extend_ephemeral_key"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn extend_ephemeral_key(
     exec: impl PgExecutor<'_>,
     key_hash: &str,
@@ -1112,7 +1112,7 @@ pub async fn extend_ephemeral_key(
 }
 
 /// Give a live worker key `lifetime_secs` from now.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "rearm_ephemeral_key"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn rearm_ephemeral_key(
     exec: impl PgExecutor<'_>,
     key_hash: &str,
@@ -1132,7 +1132,7 @@ pub async fn rearm_ephemeral_key(
 
 /// Tie a worker key to the enrolled dispatcher running it: from then on it
 /// authenticates only while that dispatcher does.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "bind_worker_key"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn bind_worker_key(
     exec: impl PgExecutor<'_>,
     key_id: Uuid,
@@ -1150,7 +1150,7 @@ pub async fn bind_worker_key(
 
 /// Tie a worker key to the key that minted it: from then on it authenticates
 /// only while that key does.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "bind_worker_issuer"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn bind_worker_issuer(
     exec: impl PgExecutor<'_>,
     key_id: Uuid,

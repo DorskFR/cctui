@@ -202,7 +202,7 @@ SELECT session_id, kind, request_id, event->>'tool_name', \
   FROM open_prompts WHERE session_id = ANY($1) ORDER BY raised_at DESC";
 
 /// What each of `sessions` is blocked on, the oldest prompt of each.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "waiting_on", sessions = sessions.len()))]
+#[tracing::instrument(target = "otel", skip_all, fields(sessions = sessions.len()))]
 pub async fn waiting_on(
     pool: &sqlx::PgPool,
     sessions: &[String],
@@ -283,7 +283,11 @@ pub use cctui_server_kernel::peer_session::load_node;
 
 /// Load both sessions and the share fact, then [`decide`]. A database error
 /// refuses rather than grants: the check is fail-closed like the spawn one.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "authorize", caller_session_id = %caller_id, target_session_id = %target_id, user_id = %caller_owner))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(caller_session_id = %caller_id, target_session_id = %target_id, user_id = %caller_owner)
+)]
 pub async fn authorize(
     pool: &sqlx::PgPool,
     caller_id: &str,

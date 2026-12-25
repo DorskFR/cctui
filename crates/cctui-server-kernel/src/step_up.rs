@@ -27,7 +27,7 @@ const REFUSED: &str = "confirm with your passkey: this needs a sign-in from the 
 
 /// Whether `key_id` is a browser session whose person has a passkey to confirm
 /// with and last signed in too long ago.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "is_stale", key_id = %key_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(key_id = %key_id))]
 pub async fn is_stale(pool: &PgPool, key_id: Uuid) -> Result<bool, sqlx::Error> {
     let stale: Option<bool> = sqlx::query_scalar(
         "SELECT k.signed_in_at IS NULL \
@@ -47,7 +47,7 @@ pub async fn is_stale(pool: &PgPool, key_id: Uuid) -> Result<bool, sqlx::Error> 
 
 /// The person behind session `key_id` just answered with their passkey. Leaves
 /// every other kind of key alone.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "confirm", key_id = %key_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(key_id = %key_id))]
 pub async fn confirm(pool: &PgPool, key_id: Uuid) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE auth_keys SET signed_in_at = now() WHERE id = $1 AND kind IN ($2, $3)")
         .bind(key_id)
@@ -61,7 +61,7 @@ pub async fn confirm(pool: &PgPool, key_id: Uuid) -> Result<(), sqlx::Error> {
 /// Key `key_id` was entered at the sign-in page. A browser session's own value
 /// entered there proves nobody, so its age stays: else a stolen one could make
 /// itself recent.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "entered", key_id = %key_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(key_id = %key_id))]
 pub async fn entered(pool: &PgPool, key_id: Uuid) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE auth_keys SET signed_in_at = now() WHERE id = $1 AND kind NOT IN ($2, $3)")
         .bind(key_id)

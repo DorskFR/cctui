@@ -70,11 +70,7 @@ fn bad_request(msg: impl Into<String>) -> (StatusCode, Json<ApiError>) {
 /// Resolve a user's display name for notifications. Falls back to the raw uuid
 /// (or `anonymous` for tokenless callers) so a notification always identifies
 /// the caller even if the lookup misses.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "caller_label", user_id = ?user_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = ?user_id))]
 async fn caller_label(state: &impl DispatchContext, user_id: Option<uuid::Uuid>) -> String {
     let Some(uid) = user_id else {
         return "anonymous (admin token)".into();
@@ -112,11 +108,7 @@ fn summarize(payload: &serde_json::Value) -> String {
 /// session. It holds no usable credential: workers authenticate with their own
 /// ephemeral key, so the row's `key_hash` never resolves and any plaintext
 /// `dispatch_key` an older replica wrote is cleared.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "ensure_dispatch_machine", user_id = %user_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 async fn ensure_dispatch_machine(
     state: &impl DispatchContext,
     user_id: uuid::Uuid,
@@ -230,11 +222,10 @@ async fn standing_issuer(
     target = "otel",
     skip_all,
     fields(
-        code.function.name = "mint_ephemeral_dispatch_key",
         user_id = %issuer.user_id,
         machine_id = %worker.machine_id,
         session_id = %worker.session_id,
-    ),
+    )
 )]
 async fn mint_ephemeral_dispatch_key(
     state: &impl DispatchContext,
@@ -477,11 +468,7 @@ pub fn default_binding(
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "dispatcher_default_binding",
-        dispatcher = dispatcher_name,
-        user_id = %user_id,
-    ),
+    fields(dispatcher = dispatcher_name, user_id = %user_id)
 )]
 async fn dispatcher_default_binding(
     state: &impl DispatchContext,
@@ -525,11 +512,7 @@ async fn dispatcher_default_binding(
 ///
 /// A user whose dispatch policy names `name` resolves it across owners too:
 /// that is how a service identity reaches a dispatcher another user enrolled.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "resolve_dispatcher", user_id = ?user_id, dispatcher = name),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = ?user_id, dispatcher = name))]
 pub async fn resolve_dispatcher(
     state: &impl DispatchContext,
     user_id: Option<uuid::Uuid>,
@@ -545,11 +528,7 @@ struct Target {
     owner: Option<uuid::Uuid>,
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "resolve_target", user_id = ?user_id, dispatcher = name),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = ?user_id, dispatcher = name))]
 async fn resolve_target(
     state: &impl DispatchContext,
     user_id: Option<uuid::Uuid>,
@@ -626,7 +605,7 @@ fn provision_err() -> (StatusCode, Json<ApiError>) {
 
 /// Resolve the dispatcher, mint the session identity, alert that a dispatch
 /// arrived, then run the caller/payload checks.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "validate_dispatch"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn validate_dispatch(
     state: &impl DispatchContext,
     ctx: &AuthContext,
@@ -752,11 +731,7 @@ async fn validate_dispatch(
 /// shared `dispatch` machine still groups every dispatched session under one
 /// logical machine, but a leaked worker key only impersonates its own session
 /// and expires with it.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "inject_worker_credential")
-)]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn inject_worker_credential(
     state: &impl DispatchContext,
     caller: &AuthContext,
@@ -789,11 +764,7 @@ type RoutedAccounts = (Vec<(String, Option<String>)>, Option<uuid::Uuid>);
 /// provider hint. Otherwise the singular `req.account` (or the dispatcher's
 /// bound default identity) is used. A bare account name mints EVERY provider
 /// the identity carries. With no account either way, nothing is returned.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "resolve_routed_accounts", user_id = %uid),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %uid))]
 async fn resolve_routed_accounts(
     state: &impl DispatchContext,
     req: &DispatchRequest,
@@ -861,11 +832,7 @@ async fn resolve_routed_accounts(
 /// Map `payload.model` through the resolved account(s) aliases, mirroring the
 /// spawn path. Fails soft: a non-alias model or an unresolved account passes
 /// through untouched; `effort` is never touched.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "apply_model_aliases", user_id = %uid),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %uid))]
 async fn apply_model_aliases(
     state: &impl DispatchContext,
     uid: uuid::Uuid,
@@ -937,11 +904,7 @@ pub fn pick_model_alias(candidates: &[(&ProviderRow, String)], hinted: bool, raw
 /// family's row only, or every row for a bare name. Two same-family rows would
 /// mint the same env keys (e.g. `ANTHROPIC_AUTH_TOKEN`) and silently repoint the
 /// session's family token; reject rather than clobber.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "expand_provider_rows", user_id = %uid),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %uid))]
 async fn expand_provider_rows(
     state: &impl DispatchContext,
     uid: uuid::Uuid,
@@ -1011,7 +974,7 @@ async fn expand_provider_rows(
 /// Mint a session-scoped gateway token per provider row and merge the gateway
 /// base-url + token env into `payload.env` so the worker pod routes through
 /// the passthrough gateway.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "mint_gateway_env"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn mint_gateway_env(
     state: &impl DispatchContext,
     mints: Vec<ProviderRow>,
@@ -1090,11 +1053,7 @@ pub fn merge_server_env(
 /// Account-scoped routing on the dispatch path: resolve which accounts the
 /// dispatch runs through, map the model through their aliases, and expand them
 /// into the provider rows to mint.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "resolve_account_routing")
-)]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn resolve_account_routing(
     state: &impl DispatchContext,
     req: &DispatchRequest,
@@ -1117,7 +1076,7 @@ async fn resolve_account_routing(
 }
 
 /// Write the worker's effective hook policy into its payload and record it.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "attach_hook_policy"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn attach_hook_policy(
     state: &impl DispatchContext,
     req: &DispatchRequest,
@@ -1148,11 +1107,7 @@ async fn attach_hook_policy(
 /// the worker must not be able to read or restate its own capability. A
 /// policy-bound worker may spawn no children: they would escape the policy,
 /// so its dispatch is refused when that ceiling cannot be persisted.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "persist_spawn_capability")
-)]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn persist_spawn_capability(
     state: &impl DispatchContext,
     session_id: &str,
@@ -1215,7 +1170,7 @@ pub fn dispatch_ceiling(payload: &serde_json::Value) -> cctui_proto::adapter::Pe
 /// The dispatch is tracked as pending under its request id until its reply
 /// confirms or refuses it; an unconfirmed one stays pending for
 /// [`reconcile_unconfirmed`].
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "forward_dispatch"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn forward_dispatch(
     state: &impl DispatchContext,
     req: &DispatchRequest,
@@ -1325,11 +1280,7 @@ fn not_placed(
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "persist_handle",
-        session_id = %session_id,
-        dispatcher = dispatcher_name,
-    ),
+    fields(session_id = %session_id, dispatcher = dispatcher_name)
 )]
 async fn persist_handle(
     exec: impl sqlx::PgExecutor<'_>,
@@ -1372,11 +1323,7 @@ pub struct Pending<'a> {
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "track_pending",
-        session_id = %p.session_id,
-        request_id = %p.request_id,
-    ),
+    fields(session_id = %p.session_id, request_id = %p.request_id)
 )]
 pub async fn track_pending(
     exec: impl sqlx::PgExecutor<'_>,
@@ -1399,11 +1346,7 @@ pub async fn track_pending(
     .map(drop)
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "clear_pending", request_id = %request_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(request_id = %request_id))]
 async fn clear_pending(
     exec: impl sqlx::PgExecutor<'_>,
     request_id: uuid::Uuid,
@@ -1437,11 +1380,7 @@ pub enum Reconciled {
 /// it. The pending row is claimed atomically, so a reply settles it at most
 /// once, and nothing is ever sent again: the worker the reply names is the
 /// only one.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "reconcile_unconfirmed", dispatcher_id = %dispatcher_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(dispatcher_id = %dispatcher_id))]
 pub async fn reconcile_unconfirmed(
     pool: &sqlx::PgPool,
     dispatcher_id: uuid::Uuid,
@@ -1620,11 +1559,7 @@ fn accepted(v: &ValidatedDispatch, handle: crate::dispatchers::DispatchHandle) -
 ///
 /// No key or token is minted and nothing is registered or recorded, as a
 /// deduplicated forward leaves nothing of its own behind.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "deduplicated_early")
-)]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn deduplicated_early(
     state: &impl DispatchContext,
     req: &DispatchRequest,
@@ -1647,11 +1582,7 @@ async fn deduplicated_early(
 /// to mint for, before any worker credential exists.
 ///
 /// Only accounts `user` owns count: the worker never carries another owner's rules.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "refuse_weakened_account_rules")
-)]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn refuse_weakened_account_rules(
     state: &impl DispatchContext,
     user: uuid::Uuid,
@@ -1700,7 +1631,7 @@ async fn refuse_weakened_account_rules(
 /// NOT `owner_filter()`, which is a query-result scoping switch that returns
 /// `None` for admins. Only the env admin token has no real user (`user_id` is
 /// nil); it dispatches without the shared identity.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "execute_dispatch"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn execute_dispatch(
     state: &impl DispatchContext,
     ctx: &AuthContext,
@@ -1797,11 +1728,7 @@ fn cap_refused(
 ///
 /// The reservation is a short per-user locked transaction, so no connection
 /// is held across the forward. Without a policy, `forward` runs as is.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "forward_within_policy")
-)]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn forward_within_policy<F, Fut>(
     pool: &sqlx::PgPool,
     bound: Option<(uuid::Uuid, &cctui_proto::api::admin::DispatchPolicyRules)>,
@@ -1855,7 +1782,7 @@ where
 
 /// A replay that coalesced onto another session's run leaves no record: its
 /// own session never registers.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "forward_recorded"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn forward_recorded(
     state: &impl DispatchContext,
     req: &DispatchRequest,

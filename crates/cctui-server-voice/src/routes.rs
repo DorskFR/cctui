@@ -51,11 +51,7 @@ fn config_info(c: SpeechConfig) -> VoiceConfigInfo {
     }
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "config", user_id = %ctx.user_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn config<S: VoiceContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -72,7 +68,7 @@ struct AudioForm {
 
 /// The `file`, `language` and `model` parts of a transcribe request, the
 /// audio capped at [`MAX_AUDIO_BYTES`].
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "read_audio_form"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn read_audio_form(mut multipart: Multipart) -> Result<AudioForm, AppError> {
     let bad = |msg: &str| AppError::new(StatusCode::BAD_REQUEST, msg);
     let (mut audio, mut mime, mut language, mut model) = (None, None, None, None);
@@ -132,11 +128,7 @@ pub async fn transcribe<S: VoiceContext>(
     Ok(Json(VoiceTranscript { text }))
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "speak", user_id = %ctx.user_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn speak<S: VoiceContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -167,11 +159,7 @@ pub async fn speak<S: VoiceContext>(
         .into_response())
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "voices", user_id = %ctx.user_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn voices<S: VoiceContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,

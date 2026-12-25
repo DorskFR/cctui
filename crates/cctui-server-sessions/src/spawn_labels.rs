@@ -181,7 +181,7 @@ pub async fn attach_to_session(
 ///
 /// Best-effort, like every label
 /// path: a lookup failure spawns without labels rather than refusing.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "for_spawn"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn for_spawn(
     pool: &PgPool,
     label_ids: &[String],

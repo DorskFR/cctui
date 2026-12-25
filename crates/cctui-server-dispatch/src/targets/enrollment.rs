@@ -34,11 +34,7 @@ pub struct EnrollResponse {
     pub expires_at: Option<DateTime<Utc>>,
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "enroll", user_id = %ctx.user_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn enroll<S: DispatchCore>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -132,11 +128,7 @@ pub(crate) async fn enrollment_grant(
 }
 
 /// Create the machine row and its key in one transaction with the grant.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "enroll_machine", user_id = %enroller.ctx.user_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %enroller.ctx.user_id))]
 async fn enroll_machine(
     pool: &sqlx::PgPool,
     enroller: &Enroller<'_>,
@@ -196,7 +188,7 @@ async fn enroll_machine(
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(code.function.name = "deenroll", user_id = %ctx.user_id, machine_id = ?ctx.machine_id),
+    fields(user_id = %ctx.user_id, machine_id = ?ctx.machine_id)
 )]
 pub async fn deenroll<S: DispatchCore>(
     State(state): State<S>,

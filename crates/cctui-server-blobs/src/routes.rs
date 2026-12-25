@@ -114,11 +114,7 @@ pub use cctui_server_kernel::blobs_types::StoredBlob;
 /// The uploader is recorded also when the hash was already stored: the upload
 /// proves the user holds the bytes. One user's uploads are serialized across
 /// replicas so the quota holds under concurrency.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "store_upload", user_id = %user_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn store_upload(
     pool: &sqlx::PgPool,
     bytes: &[u8],
@@ -208,7 +204,7 @@ pub async fn store_blob_in(
     store_blob_with(conn, blob_store::current()?, bytes, media_type).await
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "store_blob_with"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn store_blob_with(
     conn: &mut sqlx::PgConnection,
     store: &BlobStore,
@@ -262,11 +258,7 @@ pub async fn fetch_session_blob(
     fetch_session_blob_with(pool, blob_store::current()?, session_id, hash).await
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "fetch_session_blob_with", session_id = %session_id, hash = %hash),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id, hash = %hash))]
 pub async fn fetch_session_blob_with(
     pool: &sqlx::PgPool,
     store: &BlobStore,
@@ -307,11 +299,7 @@ pub async fn read_blob_in(
     read_blob_with(conn, blob_store::current()?, hash).await
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "read_blob_with", hash = %hash),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(hash = %hash))]
 pub async fn read_blob_with(
     conn: &mut sqlx::PgConnection,
     store: &BlobStore,
@@ -326,11 +314,7 @@ pub async fn read_blob_with(
     Ok(Some(resolve(store, hash, bytes, external, size).await?))
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "get_blob", session_id = %session_id, hash = %hash),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id, hash = %hash))]
 pub async fn get_blob<S: KernelContext>(
     State(state): State<S>,
     Path((session_id, hash)): Path<(String, String)>,
