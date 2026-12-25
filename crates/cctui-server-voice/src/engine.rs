@@ -892,7 +892,8 @@ impl<B: VoiceBackend> Ear<B> {
         let _ = self.heard.send(Heard::Transcript(full)).await;
     }
 
-    /// Neither an error nor what was heard is told: it was said to nobody.
+    /// Neither an error nor what was heard is told: it was said to nobody. Run
+    /// it without a subscriber, so that no span or log line shows it either.
     async fn peek(&self, audio: Bytes) -> Heard {
         let language = language(&self.prefs);
         if audio.len() <= PEEK_BYTES
@@ -2818,6 +2819,8 @@ mod tests {
 
     impl VoiceBackend for Mock {
         async fn transcribe(&self, audio: Bytes, language: Option<&str>) -> Result<String, String> {
+            tracing::info_span!("transcribe", bytes = audio.len())
+                .in_scope(|| tracing::warn!("transcribing"));
             self.stt("hear", language);
             let mut unfinished = Unfinished(Some(self.stt_dropped.clone()));
             if let Some(gate) = &self.stt_gate {
@@ -3438,6 +3441,30 @@ mod tests {
         let mode = r#"{"type":"mode","commands":true}"#;
         h.inbound.send(Inbound::Control(serde_json::from_str(mode).unwrap())).await.unwrap();
         assert_eq!(h.quiet().await, [Outbound::Control(VoiceServerMsg::Commands {})]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_is_peeked_at_leaves_no_span_and_no_log_line() {
+        let capture = cctui_server_kernel::test_support::spans::SpanCapture::default();
+        let _guard = capture.install();
+        let transcribed = || {
+            let spans = capture.spans().iter().filter(|s| s.name == "transcribe").count();
+            let lines = capture.events();
+            let lines = lines.iter().filter(|e| e.field("message") == Some("transcribing"));
+            (spans, lines.count())
+        };
+        let mut h = start(Mock { echo: true, ..Mock::default() }, Prefs::default()).await;
+        h.quiet().await;
+        let (spans, events) = (capture.spans().len(), capture.events().len());
+        for heard in [&b"my password is swordfish"[..], b"Unmute."] {
+            h.inbound.send(Inbound::Peek(Bytes::from_static(heard))).await.unwrap();
+            h.quiet().await;
+        }
+        assert_eq!(h.mock.calls("hear"), 2, "both were transcribed");
+        assert_eq!((capture.spans().len(), capture.events().len()), (spans, events));
+        h.inbound.send(Inbound::Audio(Bytes::from_static(b"Fix it."))).await.unwrap();
+        h.quiet().await;
+        assert_eq!(transcribed(), (1, 1), "speech to a session is still traced");
     }
 
     #[tokio::test(start_paused = true)]
