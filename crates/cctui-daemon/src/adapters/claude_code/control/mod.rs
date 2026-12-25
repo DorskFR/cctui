@@ -646,7 +646,18 @@ struct PendingPerm {
     /// The raw `needs` string this request was emitted for. A change means a
     /// new prompt (the previous one resolved), so we re-emit.
     needs: String,
+    /// When its keys were sent.
+    answered: Option<std::time::Instant>,
+    /// Raised because an answered `needs` stayed listed: another prompt with
+    /// the same text, or a roster that lags behind.
+    repeated: bool,
+    /// Repeats in a row whose answer found no prompt on the screen.
+    misses: u32,
 }
+
+/// How long the roster may still list a prompt that was answered.
+const ANSWER_SETTLES: std::time::Duration =
+    std::time::Duration::from_millis(if cfg!(test) { 200 } else { 6000 });
 
 /// How many consecutive idle polls end a subagent whose transcript closes on a
 /// finished turn (~30s at the 2s default poll). Lifecycle end never arrives
@@ -1254,6 +1265,14 @@ impl Driver {
         // daemon, or of a prompt already answered, must not.
         let short = self.resolve_short(local_id)?;
         let asked = self.pending_perms.get(&short).filter(|p| p.request_id == request_id);
+        if asked.is_some_and(|p| p.answered.is_some()) {
+            anyhow::bail!("permission {request_id} is answered already; no key was sent");
+        }
+        if asked.is_some_and(|p| p.repeated) && !socket::menu_is_open(sock, &short).await {
+            self.note_answered(&short, false);
+            self.close_card(local_id, request_id).await;
+            anyhow::bail!("{short} shows no prompt any more; no key was sent");
+        }
         let on_screen = match asked {
             Some(p) => reply::still_needs(sock, &short, &p.needs).await,
             None => false,
@@ -1268,6 +1287,7 @@ impl Driver {
             self.forget_permission(&short, local_id, request_id).await;
             return Err(e);
         }
+        // the answer is not noted
         tracing::info!(%short, %request_id, allow, "answered permission prompt via attach (fallback)");
         Ok(())
     }
@@ -1276,13 +1296,29 @@ impl Driver {
     /// open, the next poll raises it again under a new id.
     async fn forget_permission(&mut self, short: &str, local_id: &str, request_id: &str) {
         if self.pending_perms.get(short).is_some_and(|p| p.request_id == request_id) {
-            self.pending_perms.remove(short);
+            if self.pending_perms[short].repeated {
+                self.note_answered(short, false);
+            } else {
+                self.pending_perms.remove(short);
+            }
         }
+        self.close_card(local_id, request_id).await;
+    }
+
+    async fn close_card(&self, local_id: &str, request_id: &str) {
         self.emit(AdapterEvent::PermissionResolved {
             local_id: local_id.to_owned(),
             request_id: request_id.to_owned(),
         })
         .await;
+    }
+
+    /// `typed` is false for a repeated card that got no key.
+    fn note_answered(&mut self, short: &str, typed: bool) {
+        if let Some(p) = self.pending_perms.get_mut(short) {
+            p.answered = Some(std::time::Instant::now());
+            p.misses = if typed { 0 } else { p.misses + 1 };
+        }
     }
 
     fn pending_trust_short(&self, request_id: &str) -> Option<String> {

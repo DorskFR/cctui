@@ -1539,6 +1539,16 @@ mod hookless_form_tests {
         short: String,
         live_needs: Option<&'static str>,
     ) -> (tokio::task::JoinHandle<()>, Log<String>, Log<u8>) {
+        fake_screen(sock, short, live_needs, "")
+    }
+
+    /// The same daemon with `screen` drawn on every attach.
+    fn fake_screen(
+        sock: &std::path::Path,
+        short: String,
+        live_needs: Option<&'static str>,
+        screen: &'static str,
+    ) -> (tokio::task::JoinHandle<()>, Log<String>, Log<u8>) {
         let listener = tokio::net::UnixListener::bind(sock).unwrap();
         let (ops, typed) = (Log::default(), Log::default());
         let (seen, keys_seen) = (ops.clone(), typed.clone());
@@ -1564,6 +1574,7 @@ mod hookless_form_tests {
                 if op != "attach" {
                     continue;
                 }
+                let _ = write.write_all(screen.as_bytes()).await;
                 let mut keys = [0_u8; 64];
                 while let Ok(n) = reader.read(&mut keys).await {
                     if n == 0 {
@@ -1689,6 +1700,54 @@ mod hookless_form_tests {
             .collect();
         let id = |n: u8| format!("s#perm{n}");
         assert_eq!(seen, [("asked", id(1)), ("closed", id(1)), ("asked", id(2))]);
+    }
+
+    #[tokio::test]
+    async fn an_answered_prompt_takes_no_second_answer() {
+        let (mut driver, _events) = super::super::test_support::driver();
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("control.sock");
+        let short = format!("s-{}", uuid::Uuid::new_v4());
+        driver.short_by_session.insert("sess".into(), short.clone());
+        let needs = Some("approve Write: notes.md");
+        let (server, _ops, typed) = fake_daemon(&sock, short.clone(), needs);
+        let id = format!("{short}#perm1");
+        driver.reconcile_permission(&short, "sess", Some("blocked"), needs, None).await;
+        driver.answer_permission(&sock, "sess", &id, true).await.unwrap();
+        let again = driver.answer_permission(&sock, "sess", &id, true).await;
+        server.abort();
+        assert!(again.unwrap_err().to_string().contains("answered already"));
+        assert_eq!(*typed.lock().unwrap(), b"1\r", "a second device approved the next prompt");
+    }
+
+    #[tokio::test]
+    async fn the_next_prompt_with_the_same_text_gets_a_card_and_keys_only_on_a_menu() {
+        let menu = " Do you want to proceed?\r\n \u{276f} 1. Yes\r\n   2. No\r\n";
+        let input = "\x1b[2J\x1b[1;1H\u{256d}\x1b[2;1H\u{2502} > a draft \u{2502}\x1b[3;1H\u{2570}";
+        for (screen, open) in [(menu, true), (input, false), ("  Read(foo.rs)\r\n", false)] {
+            let (mut driver, _events) = super::super::test_support::driver();
+            let dir = tempfile::tempdir().unwrap();
+            let sock = dir.path().join("control.sock");
+            let short = format!("s-{}", uuid::Uuid::new_v4());
+            driver.short_by_session.insert("sess".into(), short.clone());
+            let needs = Some("approve Write: notes.md");
+            let (server, _ops, typed) = fake_screen(&sock, short.clone(), needs, screen);
+            let id = |n: u8| format!("{short}#perm{n}");
+
+            driver.reconcile_permission(&short, "sess", Some("blocked"), needs, None).await;
+            driver.answer_permission(&sock, "sess", &id(1), true).await.unwrap();
+            tokio::time::sleep(super::super::ANSWER_SETTLES * 2).await;
+            driver.reconcile_permission(&short, "sess", Some("blocked"), needs, None).await;
+            let answered = driver.answer_permission(&sock, "sess", &id(2), true).await;
+            assert_eq!(answered.is_ok(), open, "{screen:?}: {answered:?}");
+            let keys: &[u8] = if open { b"1\r1\r" } else { b"1\r" };
+            assert_eq!(*typed.lock().unwrap(), keys, "{screen:?}");
+
+            tokio::time::sleep(super::super::ANSWER_SETTLES * 3).await;
+            driver.reconcile_permission(&short, "sess", Some("blocked"), needs, None).await;
+            assert_eq!(driver.pending_perms[&short].request_id, id(3), "{screen:?}");
+            server.abort();
+        }
     }
 
     #[tokio::test]
