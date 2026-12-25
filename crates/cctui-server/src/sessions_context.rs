@@ -194,7 +194,7 @@ impl SessionsAccounts for AppState {
         &self,
         session_id: &str,
     ) -> Result<SessionHookPolicy, sqlx::Error> {
-        cctui_server_accounts::hook_policy::for_session(&self.pool, session_id).await
+        cctui_server_accounts::hook_policy::for_relaunch(&self.pool, session_id).await
     }
 }
 

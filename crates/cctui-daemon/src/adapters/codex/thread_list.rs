@@ -667,7 +667,7 @@ pub fn record_for(
 /// record starts without them and its first resume pulls both.
 fn record_from_entry(entry: &ThreadEntry, app: &AppServerConfig) -> SessionRecord {
     SessionRecord {
-        cfg: AppServerConfig { rebuilt: true, ..app.clone() },
+        cfg: app.clone(),
         cwd: entry.cwd.clone().unwrap_or_default(),
         name: entry.name.clone(),
         env: std::collections::BTreeMap::new(),

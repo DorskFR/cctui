@@ -1062,17 +1062,16 @@ fn restore_hook_policy(
     if recorded.is_some_and(|r| r.status == Some(HookPolicyStatus::Applied) && r.rules.is_empty()) {
         return Err("the server recorded an applied hook policy but served no rules");
     }
-    if recorded.is_none() && asked && cfg.rebuilt {
+    if recorded.is_none() && asked && cfg.hook_policy.is_none() {
         return Err("the server did not say which hook rules this session runs under, so it was \
-                    not resumed without them; try again");
+                    not resumed without them. Reopen it first if it is archived, else try again.");
     }
     let recorded = recorded.map(|r| HookPolicy { rules: r.rules.clone() });
     let mut policy = inherit_hook_policy(recorded, cfg.hook_policy.take());
-    if policy.is_none() && cfg.rebuilt && asked {
+    if policy.is_none() && asked {
         policy = Some(HookPolicy { rules: vec![no_direct_harness_rule()] });
     }
     cfg.hook_policy = policy;
-    cfg.rebuilt = false;
     Ok(())
 }
 
@@ -1685,12 +1684,41 @@ done
         Forgotten,
         /// Messaged after a restart, its record read back from the state file.
         Restarted,
+        /// The same with a record that an older daemon rebuilt without rules.
+        RestartedBare,
+    }
+
+    /// The record of the thread as a restarted daemon reads it back, from one
+    /// that saved it with a rule or, `with_rule` off, rebuilt it without any.
+    fn read_back(
+        app_cfg: AppServerConfig,
+        with_rule: bool,
+    ) -> std::collections::HashMap<String, app_server::SessionRecord> {
+        use cctui_proto::hook_policy::{HookEvent, HookRule, ToolClass};
+        let kept = HookRule {
+            event: HookEvent::PreToolUse,
+            tool: ToolClass::Shell,
+            command: "kept".to_owned(),
+            timeout_secs: None,
+        };
+        let record = app_server::SessionRecord {
+            cfg: AppServerConfig {
+                hook_policy: with_rule.then(|| HookPolicy { rules: vec![kept] }),
+                ..app_cfg
+            },
+            cwd: "/tmp".to_owned(),
+            name: None,
+            env: std::collections::BTreeMap::new(),
+            spawn_relay: false,
+            started_at_ms: None,
+        };
+        let saved = persist::to_json(&std::iter::once((THREAD.to_owned(), record)).collect());
+        persist::from_json(&saved)
     }
 
     /// The shell commands of the hooks codex is told to run when `resumed` is
     /// messaged and the server answers `response`; the error when it is refused.
     async fn hooks_after(resumed: Resumed, response: String) -> Result<Vec<String>, String> {
-        use cctui_proto::hook_policy::{HookEvent, HookRule, ToolClass};
         use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
         let (marker, bin) = (dir.path().join("resume"), dir.path().join("codex"));
@@ -1729,25 +1757,9 @@ done
         match resumed {
             Resumed::Reopened => pump.reopen(THREAD).await.expect("reopened"),
             Resumed::Forgotten => {}
-            Resumed::Restarted => {
-                let kept = HookRule {
-                    event: HookEvent::PreToolUse,
-                    tool: ToolClass::Shell,
-                    command: "kept".to_owned(),
-                    timeout_secs: None,
-                };
-                let hook_policy = Some(cctui_proto::hook_policy::HookPolicy { rules: vec![kept] });
-                let record = app_server::SessionRecord {
-                    cfg: AppServerConfig { hook_policy, ..app_cfg },
-                    cwd: "/tmp".to_owned(),
-                    name: None,
-                    env: std::collections::BTreeMap::new(),
-                    spawn_relay: false,
-                    started_at_ms: None,
-                };
-                let saved =
-                    persist::to_json(&std::iter::once((THREAD.to_owned(), record)).collect());
-                persist::merge(&pump.registry, persist::from_json(&saved)).await;
+            Resumed::Restarted | Resumed::RestartedBare => {
+                let records = read_back(app_cfg, resumed == Resumed::Restarted);
+                persist::merge(&pump.registry, records).await;
             }
         }
         let command_id = uuid::Uuid::new_v4();
@@ -1801,6 +1813,7 @@ done
             (Resumed::Reopened, &["recorded"][..]),
             (Resumed::Forgotten, &["recorded"][..]),
             (Resumed::Restarted, &["recorded", "kept"][..]),
+            (Resumed::RestartedBare, &["recorded"][..]),
         ] {
             let hooks = hooks_after(resumed, recorded.clone()).await.expect("resumed");
             let (last, rest) = hooks.split_last().expect("a resumed thread has hooks");
@@ -1815,7 +1828,7 @@ done
     async fn a_thread_never_resumes_unguarded_for_want_of_an_answer() {
         let silent = [http_json("500 Internal Server Error", "{}"), launch_answer("")];
         let unusable = launch_answer(r#","hook_policy":{"status":"applied","rules":[]}"#);
-        for resumed in [Resumed::Reopened, Resumed::Forgotten] {
+        for resumed in [Resumed::Reopened, Resumed::Forgotten, Resumed::RestartedBare] {
             for answer in silent.iter().chain([&unusable]) {
                 let refused = hooks_after(resumed, answer.clone()).await;
                 assert!(refused.is_err_and(|e| e.contains("rules")), "{resumed:?}: {answer}");

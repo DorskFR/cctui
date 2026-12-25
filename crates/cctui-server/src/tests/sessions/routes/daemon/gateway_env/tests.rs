@@ -493,6 +493,53 @@ async fn an_unbound_gateway_env_answers_as_the_sequential_chain_did() {
     drop_machines(&pool, &[sid], &[(uid, mid)]).await;
 }
 
+/// A thread codex started itself has no launch on record: it is told the rules of the nearest
+/// session above it that has one. A session of another harness is told that there is none.
+#[tokio::test]
+async fn a_codex_thread_without_a_launch_is_told_the_rules_above_it() {
+    use cctui_proto::hook_policy::SessionHookPolicy;
+    let Some(url) = cctui_server_kernel::test_support::db_url("gateway_env_parent_policy") else {
+        return;
+    };
+    let pool = sqlx::PgPool::connect(&url).await.expect("connect");
+    let state = AppState::for_test(pool.clone());
+    let (uid, mid) = seed_machine(&pool, "genv-parent").await;
+    let mut line = Vec::new();
+    for _ in 0..3 {
+        line.push(seed_owned_session(&pool, uid, mid).await);
+    }
+    for (id, parent) in line.iter().skip(1).zip(&line) {
+        sqlx::query("UPDATE sessions SET parent_id = $2, adapter_id = 'codex' WHERE id = $1")
+            .bind(id)
+            .bind(parent)
+            .execute(&pool)
+            .await
+            .expect("link");
+    }
+    let carried = cctui_server_accounts::hook_policy::carry("claude-code", Vec::new()).unwrap();
+    cctui_server_accounts::hook_policy::record_for_session(&pool, &line[0], &carried)
+        .await
+        .expect("record");
+    for (adapter, want) in [("codex", carried), ("claude-code", SessionHookPolicy::default())] {
+        sqlx::query("UPDATE sessions SET adapter_id = $2 WHERE id = $1")
+            .bind(&line[2])
+            .bind(adapter)
+            .execute(&pool)
+            .await
+            .expect("adapter");
+        let told = super::gateway_env_for(&state, uid, mid, &line[2], true).await.expect("pull");
+        assert_eq!(told.hook_policy, Some(want), "{adapter}");
+    }
+
+    for sql in [
+        "DELETE FROM session_hook_policies WHERE session_id = ANY($1)",
+        "DELETE FROM session_spawn_capabilities WHERE session_id = ANY($1)",
+    ] {
+        sqlx::query(sql).bind(&line).execute(&pool).await.ok();
+    }
+    drop_machines(&pool, &line, &[(uid, mid)]).await;
+}
+
 #[tokio::test]
 async fn gateway_env_serves_the_recorded_hook_policy_to_the_owning_machine_only() {
     use cctui_proto::hook_policy::{HookPolicyStatus, SessionHookPolicy};
