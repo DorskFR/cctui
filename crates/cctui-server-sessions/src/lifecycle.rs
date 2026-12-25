@@ -160,7 +160,8 @@ pub async fn upsert_session(
     // FK violation that would drop the whole insert. In the normal case the
     // parent is upserted earlier in the same poll, so it resolves. On
     // conflict, COALESCE keeps an already-set parent and otherwise fills it
-    // in from a later poll.
+    // in from a later poll. A session is never its own parent: older daemons
+    // reported a codex root that way, so such a link is refused and cleared.
     //
     // `status` on conflict: the codex thread/list inventory poll
     // re-emits SessionStarted for every machine-wide thread every
@@ -172,7 +173,7 @@ pub async fn upsert_session(
         r"INSERT INTO sessions
             (id, parent_id, account_id, machine_id, working_dir, status, registered_at,
              last_heartbeat, metadata, user_id, machine_uuid, adapter_id)
-          VALUES ($1, (SELECT id FROM sessions WHERE id = $7 AND user_id = $4), NULL, $2, $3, 'active',
+          VALUES ($1, (SELECT id FROM sessions WHERE id = $7 AND id <> $1 AND user_id = $4), NULL, $2, $3, 'active',
                   COALESCE(to_timestamp($8::double precision), now()),
                   COALESCE(to_timestamp($8::double precision), now()),
                   COALESCE($9::jsonb, '{}'::jsonb), $4, $5, $6)
@@ -181,7 +182,7 @@ pub async fn upsert_session(
                                       COALESCE(to_timestamp($8::double precision), now())),
             status = CASE WHEN sessions.status IN ('inactive', 'archived', 'ended') THEN sessions.status ELSE 'active' END,
             adapter_id = EXCLUDED.adapter_id,
-            parent_id = COALESCE(sessions.parent_id, EXCLUDED.parent_id),
+            parent_id = COALESCE(NULLIF(sessions.parent_id, sessions.id), EXCLUDED.parent_id),
             metadata = ",
         merged_metadata!(),
         r"
@@ -194,7 +195,7 @@ pub async fn upsert_session(
                           COALESCE(to_timestamp($8::double precision), now())),
                  CASE WHEN sessions.status IN ('inactive', 'archived', 'ended') THEN sessions.status ELSE 'active' END,
                  EXCLUDED.adapter_id,
-                 COALESCE(sessions.parent_id, EXCLUDED.parent_id),
+                 COALESCE(NULLIF(sessions.parent_id, sessions.id), EXCLUDED.parent_id),
                  ",
         merged_metadata!(),
         r")
