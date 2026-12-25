@@ -376,6 +376,31 @@ async fn a_trim_run_twice_gives_the_same_rows_and_spares_the_conversation() {
 }
 
 #[tokio::test]
+async fn a_shortened_row_keeps_the_hash_it_came_in_with() {
+    let Some(s) = Seeded::new("storage_original_hash").await else { return };
+    let id = s.event("tool_use", &result("t1", &json!(noise(60_000))), 30).await;
+    s.event("tool_use", &result("t2", &json!("ok")), 1).await;
+    let came_in_with: Vec<u8> =
+        sqlx::query_scalar("SELECT content_hash FROM stream_events WHERE id = $1")
+            .bind(id)
+            .fetch_one(&s.pool)
+            .await
+            .unwrap();
+    for (rule, done) in [(TRIM, (1, 0)), (DROP, (0, 1))] {
+        assert_eq!(s.run(vec![rule]).await, done);
+        let kept: Vec<(i64, Vec<u8>)> = sqlx::query_as(
+            "SELECT event_id, content_hash FROM storage_lifecycle_originals WHERE session_id = $1",
+        )
+        .bind(&s.sid)
+        .fetch_all(&s.pool)
+        .await
+        .unwrap();
+        assert_eq!(kept, [(id, came_in_with.clone())], "after {}", rule.action());
+    }
+    s.cleanup().await;
+}
+
+#[tokio::test]
 async fn a_drop_run_removes_only_tool_output() {
     let Some(s) = Seeded::new("storage_drop_only_output").await else { return };
     conversation(&s).await;

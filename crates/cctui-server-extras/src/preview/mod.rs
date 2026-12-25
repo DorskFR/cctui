@@ -31,6 +31,11 @@ pub const MIN_PORT: u16 = 1024;
 /// Response body chunks buffered per stream before the daemon link is
 /// paused (each chunk ≤ `PREVIEW_CHUNK_BYTES`).
 const BODY_BACKLOG: usize = 32;
+/// How long a full stream may pause the daemon link, which carries every
+/// session of the machine. A browser on a slow link is safe as long as it takes
+/// one chunk in that time, about 6.5 kB/s; the daemon's one minute per request
+/// ends a large download slower than that anyway.
+const BODY_STALL: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The `:port` of `external_url`, or `""` when it is the scheme's default.
 ///
@@ -222,6 +227,9 @@ impl Registry {
                 store::rebind(pool, requested, session_id, user_id, machine_id, port).await
             {
                 tracing::info!(preview_id = %preview.id, %session_id, port, "preview re-bound to this pod");
+                // The daemon announces on a new connection only, and it ended
+                // every stream of the one before.
+                self.streams.retain(|_, s| s.preview_id != preview.id);
                 self.bind_local(&preview);
                 return Ok(preview);
             }
@@ -327,8 +335,8 @@ impl Registry {
     /// A daemon dropped its WS. The rows survive the grace period so a rolling
     /// restart can re-announce them, but this pod no longer serves them.
     #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
-    pub async fn detach_session(&self, pool: &sqlx::PgPool, session_id: &str) {
-        store::detach_session(pool, session_id).await;
+    pub async fn detach_session(&self, pool: &sqlx::PgPool, pod: &str, session_id: &str) {
+        store::detach_session(pool, pod, session_id).await;
         let ids: Vec<String> = self
             .previews
             .iter()
@@ -341,8 +349,8 @@ impl Registry {
     }
 
     #[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
-    pub async fn detach_machine(&self, pool: &sqlx::PgPool, machine_id: Uuid) {
-        store::detach_machine(pool, machine_id).await;
+    pub async fn detach_machine(&self, pool: &sqlx::PgPool, pod: &str, machine_id: Uuid) {
+        store::detach_machine(pool, pod, machine_id).await;
         let ids: Vec<String> = self
             .previews
             .iter()
@@ -356,7 +364,8 @@ impl Registry {
 
     /// Park a new tunnelled stream; the daemon's head and body arrive on the
     /// returned receivers. Bounded: a slow browser pauses the daemon link
-    /// once `BODY_BACKLOG` chunks are queued instead of buffering in memory.
+    /// once `BODY_BACKLOG` chunks are queued instead of buffering in memory,
+    /// and loses the stream after `BODY_STALL`.
     #[must_use]
     pub fn open_stream(&self, preview_id: &str) -> OpenedStream {
         let stream_id = Uuid::new_v4().simple().to_string();
@@ -492,7 +501,7 @@ pub async fn on_frame(
                 .map(|data| Inbound { data: Bytes::from(data), text, end })
                 .map_err(|e| format!("malformed preview chunk: {e}"));
             let closes = end || item.is_err();
-            if stream.body.send(item).await.is_err() {
+            if !relay_body(&stream, &stream_id, item).await {
                 registry.drop_stream(&stream_id);
                 abort_stream(state, registry, &stream.preview_id, &stream_id).await;
             } else if closes {
@@ -509,12 +518,26 @@ pub async fn on_frame(
                     let _ = waiter.send(Err(error));
                 }
                 None => {
-                    let _ = stream.body.send(Err(error)).await;
+                    relay_body(&stream, &stream_id, Err(error)).await;
                 }
             }
         }
         _ => {}
     }
+}
+
+/// Queue one body piece for the browser. `false`: it went away, or read nothing
+/// for [`BODY_STALL`].
+async fn relay_body(stream: &Stream, stream_id: &str, item: Result<Inbound, String>) -> bool {
+    let sent = tokio::time::timeout(BODY_STALL, stream.body.send(item)).await;
+    if sent.is_err() {
+        tracing::warn!(
+            preview_id = %stream.preview_id,
+            %stream_id,
+            "preview stream cut: the browser stopped reading it",
+        );
+    }
+    matches!(sent, Ok(Ok(())))
 }
 
 /// Tell the daemon the browser side of a stream went away.
@@ -603,6 +626,37 @@ mod tests {
         assert_ne!(a, b);
     }
 
+    #[allow(clippy::unnecessary_wraps)]
+    fn piece() -> Result<Inbound, String> {
+        Ok(Inbound { data: Bytes::from_static(b"x"), text: false, end: false })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_browser_that_stops_reading_holds_the_daemon_link_only_briefly() {
+        let reg = registry();
+        let (id, _head, mut body) = reg.open_stream("p");
+        let stream = reg.stream(&id).unwrap();
+        for _ in 0..BODY_BACKLOG {
+            assert!(relay_body(&stream, &id, piece()).await);
+        }
+        let started = tokio::time::Instant::now();
+        assert!(!relay_body(&stream, &id, piece()).await, "nothing was read");
+        assert_eq!(started.elapsed(), BODY_STALL);
+
+        let slow = tokio::spawn(async move {
+            for _ in 0..3 {
+                tokio::time::sleep(BODY_STALL / 2).await;
+                assert!(body.recv().await.is_some());
+            }
+            body
+        });
+        for _ in 0..3 {
+            assert!(relay_body(&stream, &id, piece()).await, "a slow browser keeps its stream");
+        }
+        drop(slow.await.unwrap());
+        assert!(!relay_body(&stream, &id, piece()).await, "and one that left has none");
+    }
+
     async fn test_user(pool: &sqlx::PgPool) -> Uuid {
         let id = Uuid::new_v4();
         sqlx::query("INSERT INTO users (id, name, key_hash) VALUES ($1, $2, $3)")
@@ -650,7 +704,7 @@ mod tests {
 
         // A reconnect re-announcing its id adopts the row; a mismatched
         // session/user/machine never does.
-        reg.detach_machine(&pool, machine).await;
+        reg.detach_machine(&pool, "pod-a", machine).await;
         assert!(reg.local(&p.id).is_none(), "a detached preview is not served by this pod");
         let rebound = reg.open(&pool, &s1, user, machine, 5173, Some(&p.id)).await.unwrap();
         assert_eq!(rebound.id, p.id, "the existing id is rebound");
@@ -673,7 +727,7 @@ mod tests {
 
         // A daemon disconnect only detaches: the row survives for the reconnect
         // and the sweeper is what finally drops it.
-        reg.detach_machine(&pool, other.machine_id).await;
+        reg.detach_machine(&pool, "pod-a", other.machine_id).await;
         assert!(reg.get(&pool, &other.id).await.is_some(), "still resolvable during the grace");
         assert!(reg.local(&other.id).is_none());
         store::delete_session(&pool, &s2).await;
@@ -697,7 +751,7 @@ mod tests {
         let session = format!("sweep-{}", Uuid::new_v4());
         let p = reg.open(&pool, &session, user, Uuid::new_v4(), 5173, None).await.unwrap();
 
-        reg.detach_machine(&pool, p.machine_id).await;
+        reg.detach_machine(&pool, "pod-a", p.machine_id).await;
         store::sweep(&pool, true).await;
         assert!(reg.get(&pool, &p.id).await.is_some(), "inside the grace period it stays");
 
@@ -729,6 +783,88 @@ mod tests {
             reg.get(&pool, &orphan.id).await.is_none(),
             "with presence tracking the orphan is reaped"
         );
+    }
+
+    async fn is_detached(pool: &sqlx::PgPool, id: &str) -> bool {
+        sqlx::query_scalar("SELECT detached_at IS NOT NULL FROM previews WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    /// The daemon reconnected to pod B before pod A noticed that its own
+    /// connection was dead.
+    #[tokio::test]
+    async fn a_late_disconnect_leaves_a_preview_another_pod_serves() {
+        let Some(url) = cctui_server_kernel::test_support::db_url("preview_late_detach") else {
+            return;
+        };
+        let pool =
+            sqlx::postgres::PgPoolOptions::new().max_connections(2).connect(&url).await.unwrap();
+        let (pod_a, pod_b) = (registry(), registry());
+        let user = test_user(&pool).await;
+        let (session, machine) = (Uuid::new_v4(), Uuid::new_v4());
+        let sid = session.to_string();
+        let p = pod_a.open(&pool, &sid, user, machine, 5173, None).await.unwrap();
+        pod_b.open(&pool, &sid, user, machine, 5173, Some(&p.id)).await.unwrap();
+        sqlx::query(
+            "INSERT INTO ws_presence (kind, entity_id, pod, pod_ip) \
+             VALUES ('session', $1, 'pod-b', '127.0.0.1')",
+        )
+        .bind(session)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        pod_a.detach_session(&pool, "pod-a", &sid).await;
+        pod_a.detach_machine(&pool, "pod-a", machine).await;
+        assert!(pod_a.local(&p.id).is_none(), "pod A no longer serves it");
+        assert!(!is_detached(&pool, &p.id).await, "pod B does, so the sweep must not take it");
+
+        pod_b.detach_session(&pool, "pod-b", &sid).await;
+        assert!(is_detached(&pool, &p.id).await, "the pod that serves it does detach it");
+
+        // An opencode id is no UUID; only the machine's connection is recorded.
+        let other = format!("ses_{}", Uuid::new_v4().simple());
+        let p = pod_a.open(&pool, &other, user, machine, 5174, None).await.unwrap();
+        sqlx::query(
+            "INSERT INTO ws_presence (kind, entity_id, pod, pod_ip) \
+             VALUES ('daemon', $1, 'pod-b', '127.0.0.1')",
+        )
+        .bind(machine)
+        .execute(&pool)
+        .await
+        .unwrap();
+        pod_a.detach_session(&pool, "pod-a", &other).await;
+        assert!(!is_detached(&pool, &p.id).await, "the machine is connected to pod B");
+
+        sqlx::query("DELETE FROM ws_presence WHERE entity_id = ANY($1)")
+            .bind([session, machine])
+            .execute(&pool)
+            .await
+            .unwrap();
+        store::delete_session(&pool, &sid).await;
+        store::delete_session(&pool, &other).await;
+    }
+
+    #[tokio::test]
+    async fn a_re_announced_preview_ends_the_streams_of_the_dead_connection() {
+        let Some(url) = cctui_server_kernel::test_support::db_url("preview_dead_streams") else {
+            return;
+        };
+        let pool =
+            sqlx::postgres::PgPoolOptions::new().max_connections(2).connect(&url).await.unwrap();
+        let reg = registry();
+        let (user, machine) = (test_user(&pool).await, Uuid::new_v4());
+        let session = format!("streams-{}", Uuid::new_v4());
+        let p = reg.open(&pool, &session, user, machine, 5173, None).await.unwrap();
+        let (_, _head, mut body) = reg.open_stream(&p.id);
+
+        reg.open(&pool, &session, user, machine, 5173, Some(&p.id)).await.unwrap();
+        assert!(body.recv().await.is_none(), "the browser is not left waiting");
+        assert_eq!(reg.stream_count(), 0);
+        store::delete_session(&pool, &session).await;
     }
 
     #[tokio::test]

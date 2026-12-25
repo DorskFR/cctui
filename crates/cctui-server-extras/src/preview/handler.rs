@@ -11,6 +11,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use bytes::Bytes;
 use cctui_proto::ws::{DaemonFrameDown, PREVIEW_CHUNK_BYTES, PreviewChunk, PreviewHeader};
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
@@ -324,21 +325,25 @@ async fn tunnel_http(state: impl ExtrasContext, preview: Preview, request: Reque
             );
         }
     };
-    let body = Body::from_stream(futures_util::stream::unfold(body_rx, |mut rx| async move {
-        match rx.recv().await? {
-            Ok(Inbound { data, end, .. }) => {
-                if end && data.is_empty() {
-                    None
-                } else {
-                    Some((Ok::<_, std::io::Error>(data), rx))
-                }
-            }
-            Err(error) => Some((Err(std::io::Error::other(error)), rx)),
-        }
-    }));
     response_from_head(&head)
-        .body(body)
+        .body(Body::from_stream(body_stream(body_rx)))
         .unwrap_or_else(|_| gateway_error("Malformed upstream response."))
+}
+
+/// The relayed body. One cut off before its end is an error, or the browser
+/// would keep half a file as a whole one.
+fn body_stream(
+    body_rx: mpsc::Receiver<Result<Inbound, String>>,
+) -> impl futures_util::Stream<Item = std::io::Result<Bytes>> {
+    futures_util::stream::unfold(Some(body_rx), |rx| async move {
+        let mut rx = rx?;
+        match rx.recv().await {
+            Some(Ok(Inbound { data, end: true, .. })) if data.is_empty() => None,
+            Some(Ok(Inbound { data, end, .. })) => Some((Ok(data), (!end).then_some(rx))),
+            Some(Err(error)) => Some((Err(std::io::Error::other(error)), None)),
+            None => Some((Err(std::io::Error::other("the preview stream was cut off")), None)),
+        }
+    })
 }
 
 #[tracing::instrument(target = "otel", skip_all, fields(preview_id = %preview.id))]
@@ -499,6 +504,27 @@ mod tests {
 
         headers.insert("cookie", "cctui_auth=secret".parse().unwrap());
         assert!(forwardable_headers(&headers).iter().all(|h| h.name != "cookie"));
+    }
+
+    #[tokio::test]
+    async fn a_body_cut_off_before_its_end_is_not_passed_off_as_whole() {
+        let piece = |data: &'static [u8], end| {
+            Ok(Inbound { data: Bytes::from_static(data), text: false, end })
+        };
+        for last in [piece(b"", true), piece(b"b", true)] {
+            let (tx, rx) = mpsc::channel(4);
+            tx.send(piece(b"a", false)).await.unwrap();
+            tx.send(last).await.unwrap();
+            drop(tx);
+            let got: Vec<_> = body_stream(rx).collect().await;
+            assert!(got.iter().all(Result::is_ok), "a whole body has no error");
+        }
+        let (tx, rx) = mpsc::channel(4);
+        tx.send(piece(b"a", false)).await.unwrap();
+        drop(tx);
+        let got: Vec<_> = body_stream(rx).collect().await;
+        assert_eq!(got.len(), 2);
+        assert!(got[0].is_ok() && got[1].is_err(), "the browser sees a failed download");
     }
 
     #[test]
