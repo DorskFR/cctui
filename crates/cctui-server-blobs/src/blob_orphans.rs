@@ -14,6 +14,10 @@ const OBJECT_TRY_LOCK_SQL: &str =
     "SELECT pg_try_advisory_xact_lock(hashtext('cctui_blob_object'), hashtext($1))";
 
 const ORPHAN_BATCH: u16 = 1_000;
+/// A page of fewer objects says nothing about the database.
+const TELLING_PAGE: usize = 20;
+const OVERRULED_SQL: &str =
+    "SELECT EXISTS (SELECT 1 FROM blob_store_claims WHERE delete_unknown_until > now())";
 pub const TEMP_FILE_GRACE: Duration = Duration::from_hours(1);
 
 #[derive(Default)]
@@ -47,6 +51,11 @@ impl Removed {
     }
 }
 
+/// Removes the old objects of the next page that have no row.
+///
+/// Unless they are so many that the database is more likely to be incomplete.
+/// Such a page is judged again next time: those behind it may be too short to
+/// tell.
 #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "reconcile_orphans"))]
 pub async fn reconcile_with(
     pool: &sqlx::PgPool,
@@ -55,14 +64,10 @@ pub async fn reconcile_with(
     cursor: &OrphanCursor,
 ) -> sqlx::Result<Removed> {
     let mut removed = Removed::default();
-    let candidates = match store {
-        BlobStore::Postgres => return Ok(removed),
-        BlobStore::File(root) => file_candidates(root, grace, cursor, &mut removed).await?,
-        BlobStore::S3 { client, prefix } => {
-            object_candidates(client, prefix, grace, cursor).await?
-        }
-    };
+    let from = cursor.get();
+    let candidates = candidates(store, grace, cursor, &mut removed).await?;
     if candidates.is_empty() {
+        crate::blob_owner::note_owned(true);
         return Ok(removed);
     }
     let owned: Vec<String> =
@@ -70,12 +75,65 @@ pub async fn reconcile_with(
             .bind(&candidates)
             .fetch_all(pool)
             .await?;
+    let unknown = candidates.len() - owned.len();
+    let doubtful = candidates.len() >= TELLING_PAGE
+        && unknown * 4 > candidates.len()
+        && !sqlx::query_scalar::<_, bool>(OVERRULED_SQL).fetch_one(pool).await?;
+    crate::blob_owner::note_owned(!doubtful);
+    if doubtful {
+        cursor.set(from);
+        tracing::warn!(
+            unknown,
+            of = candidates.len(),
+            "too many blob objects have no row in the database: a restore may be incomplete, so \
+             none is deleted. If they are leftovers, run: UPDATE blob_store_claims SET \
+             delete_unknown_until = now() + interval '1 day'; see docs/image-blobs.md"
+        );
+        return Ok(removed);
+    }
     for hash in candidates.iter().filter(|h| !owned.contains(h)) {
         if remove_unowned(pool, store, hash, grace).await? {
             removed.objects += 1;
         }
     }
     Ok(removed)
+}
+
+pub(crate) struct FirstPage {
+    pub blobs: Vec<String>,
+    /// More may follow.
+    pub full: bool,
+}
+
+/// The first names of the store, whatever their age; removes nothing.
+pub(crate) async fn first_page(store: &BlobStore) -> sqlx::Result<FirstPage> {
+    let names = match store {
+        BlobStore::Postgres => Vec::new(),
+        BlobStore::File(root) => names_after(root, None).await?,
+        BlobStore::S3 { client, prefix } => client
+            .list_objects(prefix, None, ORPHAN_BATCH)
+            .await
+            .map_err(|e| sqlx::Error::Protocol(format!("{e:#}")))?
+            .into_iter()
+            .filter_map(|o| o.key.strip_prefix(prefix.as_str()).map(str::to_owned))
+            .collect(),
+    };
+    let full = names.len() >= usize::from(ORPHAN_BATCH);
+    Ok(FirstPage { blobs: names.into_iter().filter(|name| is_sha256_hex(name)).collect(), full })
+}
+
+/// The next page of object names older than `grace`.
+async fn candidates(
+    store: &BlobStore,
+    grace: Duration,
+    cursor: &OrphanCursor,
+    removed: &mut Removed,
+) -> sqlx::Result<Vec<String>> {
+    match store {
+        BlobStore::Postgres => Ok(Vec::new()),
+        BlobStore::File(root) => file_candidates(root, grace, cursor, removed).await,
+        BlobStore::S3 { client, prefix } => object_candidates(client, prefix, grace, cursor).await,
+    }
 }
 
 /// Removes stale temporary files on the way; yields old object names.
@@ -249,6 +307,63 @@ mod tests {
             assert!(root.join(&owned).exists(), "an object with a row stays");
             assert!(!root.join(format!(".{orphan}.stale")).exists());
             assert!(root.join(format!(".{fresh}.writing")).exists(), "a write may be running");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_half_restored_database_deletes_nothing_until_a_person_says_so() {
+        crate::test_db::with_isolated_blobs("blob_orphans_half_restored", |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let store = BlobStore::File(root.to_owned());
+            crate::blob_owner::own(&pool, &store).await;
+            let mut missing = Vec::new();
+            for n in 0..24 {
+                let (hash, bytes) = object("before the dump");
+                if n % 3 == 0 {
+                    missing.push(hash.clone());
+                } else {
+                    let mut conn = pool.acquire().await.unwrap();
+                    crate::routes::store_blob_with(&mut conn, &store, &bytes, None).await.unwrap();
+                }
+                put(root, &hash, &bytes, GRACE * 2);
+            }
+            let left = || missing.iter().filter(|hash| root.join(hash).exists()).count();
+
+            let removed = reconcile_with(&pool, &store, GRACE, &OrphanCursor::new()).await;
+            assert_eq!((removed.unwrap(), left()), (Removed::default(), 8));
+
+            sqlx::query(
+                "UPDATE blob_store_claims SET delete_unknown_until = now() + interval '1 day'",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            let removed = reconcile_with(&pool, &store, GRACE, &OrphanCursor::new()).await;
+            assert_eq!((removed.unwrap().objects, left()), (8, 0));
+            assert!(root.join(crate::blob_owner::MARKER).exists(), "the marker is no leftover");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_short_last_page_behind_a_doubtful_one_is_left_alone() {
+        crate::test_db::with_isolated_blobs("blob_orphans_last_page", |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let store = BlobStore::File(root.to_owned());
+            let all = usize::from(ORPHAN_BATCH) + TELLING_PAGE / 2;
+            for _ in 0..all {
+                let (hash, bytes) = object("without a row");
+                put(root, &hash, &bytes, GRACE * 2);
+            }
+            let cursor = OrphanCursor::new();
+            for _ in 0..2 {
+                let removed = reconcile_with(&pool, &store, GRACE, &cursor).await;
+                assert_eq!(removed.unwrap(), Removed::default());
+            }
+            assert_eq!(std::fs::read_dir(root).unwrap().count(), all);
         })
         .await;
     }

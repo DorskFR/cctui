@@ -430,7 +430,7 @@ async fn a_database_on_this_numbering_is_not_realigned() {
         assert_eq!(recorded_checksum(&pool, 53).await, claim_token);
         assert_eq!(recorded_checksum(&pool, 54).await, super::RENUMBERED[0].checksum);
         let versions: Vec<i64> = ledger(&pool).await.iter().map(|r| r.0).collect();
-        assert_eq!(versions, (1..=71).collect::<Vec<_>>());
+        assert_eq!(versions, (1..=72).collect::<Vec<_>>());
     })
     .await;
 }

@@ -163,8 +163,53 @@ A write checks that the bytes hash to their key before storing them. On S3 an
 object already present with the same length is not uploaded again. When a row
 with external bytes is deleted (a plugin uninstall), its object is deleted
 after the commit, unless the hash was stored again meanwhile; a failed delete
-is only logged. Objects whose database transaction rolled back are safe
-orphans.
+is only logged. Objects whose database transaction rolled back are orphans: the
+sweep removes an object without a row once it is 24 hours old.
+
+### One store, one server
+
+Give every installation (replicas share one database and count as one) its own
+bucket, prefix or directory. As a safeguard the store carries a marker,
+`<prefix>cctui-store-owner`, with a token its owner keeps in
+`blob_store_claims` and replaces on every sweep. A store without a marker, as
+left by older versions, is taken over by the next sweep when at least 95 % of
+its first 1000 objects are known to the database (one unknown object is always
+allowed, unless it is half of them); nothing is moved or renamed. Deletes start
+two sweep periods (20 minutes) later, so that another server can object.
+
+A server deletes no objects from a store without a marker it knows; it still
+reads and writes, and logs a warning on every sweep. That happens to:
+
+- a second server on the same store. The owner is not disturbed, but it takes
+  the objects of the second server for leftovers and **deletes them after 24
+  hours**: give the second server a store of its own;
+- a database restored beside the original. The restored one cannot tell that it
+  is the copy, so it marks the store `contested` and **both** stop deleting;
+- a database restored in place of the original, or a restored copy of the store.
+
+Deletes then stay stopped until a person decides; nothing is lost meanwhile, the
+store only grows. The metric `cctui_blob_store_owned` is 0 (alert on it), and
+the log repeats the reason every 10 minutes. **Keep the store configured on the
+server whose pictures are in it.** To settle it:
+
+1. Make sure that only one server uses the store.
+2. Run the statement from the warning in that server's database, once:
+   `INSERT INTO blob_store_claims (token, next) VALUES ('<id>', '<id>')`. It names
+   the marker as it is now, so it can't be used for a later dispute. For a store
+   without a marker whose objects are unknown, the id is all zeros.
+
+Its next sweep takes the store, and 20 minutes later it removes the objects
+stored after the backup. Before that, every object the original wrote is still
+there.
+
+A sweep also deletes nothing, with the metric at 0, when more than a quarter of
+20 or more old objects have no row: the database may be only half restored.
+Finish the restore. If they really are leftovers, for example of a long dispute:
+`UPDATE blob_store_claims SET delete_unknown_until = now() + interval '1 day'`.
+
+Versions before this safeguard ignore the marker: do not point one at a store
+in use elsewhere. Upgrade the original first, before a copy of its database with
+the same store: the copy may take a store that has no marker yet.
 
 Once any `file_stored` rows exist, keep the store configured, including on
 restore, and back it up together with PostgreSQL. Do not roll back migration
