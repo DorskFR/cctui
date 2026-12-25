@@ -109,6 +109,7 @@ impl Driver {
     /// a session we already tail whose offset has run ahead of (or has no) mark
     /// with a single bounded re-send window.
     pub(super) async fn apply_resume_marks(&mut self, marks: Vec<(String, u64)>) {
+        self.marks_awaited = None;
         let mark_map: HashMap<String, u64> =
             marks.into_iter().map(|(key, mark)| (self.offset_key_for_mark(key), mark)).collect();
         for (key, mark) in &mark_map {
