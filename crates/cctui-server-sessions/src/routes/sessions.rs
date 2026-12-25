@@ -6623,21 +6623,37 @@ mod tests {
 
     fn conv_filters_of(q: &str) -> super::ConvSearchFilters {
         let root = cctui_query::parse(q);
-        let (mut terms, mut raw) = (Vec::new(), Vec::new());
-        super::flatten_conv_query(&root, false, &mut terms, &mut raw);
+        let mut raw = Vec::new();
+        super::flatten_conv_query(&root, false, &mut raw);
         super::conv_filters(&raw)
     }
 
     fn conv_terms_of(q: &str) -> Vec<String> {
-        let root = cctui_query::parse(q);
-        let (mut terms, mut raw) = (Vec::new(), Vec::new());
-        super::flatten_conv_query(&root, false, &mut terms, &mut raw);
-        terms
+        super::ConvText::of(&cctui_query::parse(q)).terms.raw
+    }
+
+    /// The condition a query puts on the text, each probe written as its bind.
+    fn conv_clause_of(q: &str) -> String {
+        let clause = super::ConvText::of(&cctui_query::parse(q)).clause.unwrap_or_default();
+        (0..9).fold(clause, |c, i| c.replace(&super::conv_text_probe(i), &format!("${}", i + 2)))
+    }
+
+    #[test]
+    fn conversation_search_keeps_or_and_not() {
+        assert_eq!(conv_clause_of("alpha beta"), "$2 AND $3");
+        assert_eq!(conv_clause_of("alpha or beta"), "($2 OR $3)");
+        assert_eq!(conv_clause_of("alpha -beta"), "$2 AND NOT ($3)");
+        assert_eq!(conv_clause_of("(alpha or beta) gamma"), "($2 OR $3) AND $4");
+        assert_eq!(conv_clause_of("not (alpha or beta)"), "NOT (($2 OR $3))");
+        assert_eq!(conv_clause_of("role:user alpha"), "$2", "a property is no text");
+        assert_eq!(conv_clause_of("-role:user"), "");
+        assert_eq!(conv_clause_of("alpha beta or role:user"), "$2 AND $3", "properties narrow");
+        assert_eq!(conv_terms_of("alpha -beta"), ["alpha", "beta"]);
     }
 
     #[test]
     fn conversation_search_ands_every_term_over_the_session_chunks() {
-        let sql = super::conv_search_sql(3);
+        let sql = super::ConvText::of(&cctui_query::parse("alpha beta gamma")).sql();
         assert_eq!(sql.matches("c.body ILIKE $").count(), 3);
         assert!(sql.contains("$2") && sql.contains("$3") && sql.contains("$4"));
         assert_eq!(sql.matches(" AND EXISTS ").count(), 2, "terms are ANDed per event: {sql}");
@@ -6647,7 +6663,7 @@ mod tests {
         assert!(sql.ends_with("ORDER BY e.id ASC LIMIT $7"), "oldest first: {sql}");
         assert!(sql.contains("WHERE e.session_id = $1 AND e.id > $8 AND e.id <= $9"), "{sql}");
 
-        let none = super::conv_search_sql(0);
+        let none = super::ConvText::of(&cctui_query::parse("role:user")).sql();
         assert!(none.contains("AND (TRUE)"));
         assert!(none.contains("e.id > $5 AND e.id <= $6"), "{none}");
         assert!(none.ends_with("ORDER BY e.id ASC LIMIT $4"));
@@ -6989,9 +7005,7 @@ mod tests {
             "title:x dir:y model:z -tag:t",
         ];
         let mut sqls: Vec<String> = queries.iter().map(|q| compile(q).0).collect();
-        for n in 0..4 {
-            sqls.push(super::conv_search_sql(n));
-        }
+        sqls.extend(queries.iter().map(|q| super::ConvText::of(&cctui_query::parse(q)).sql()));
         for n in 1..4 {
             sqls.push(snippet_sql(n));
         }

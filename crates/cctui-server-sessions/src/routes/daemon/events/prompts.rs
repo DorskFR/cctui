@@ -149,6 +149,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_preview_holds_a_long_command_and_says_when_it_is_cut() {
+        assert_eq!(preview(&serde_json::Value::Null), "");
+        let command = |n: usize| serde_json::json!({ "command": "é".repeat(n) });
+        let long = preview(&command(2_000));
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&long).unwrap(), command(2_000));
+        let cut = preview(&command(20_000));
+        assert_eq!(cut.chars().count(), PREVIEW_MAX_CHARS + 1);
+        assert!(cut.ends_with("é…"), "a cut preview says so");
+        let edge = "x".repeat(PREVIEW_MAX_CHARS - 2);
+        assert!(!preview(&serde_json::json!(edge)).ends_with('…'), "exactly the limit is whole");
+    }
+
+    #[test]
     fn auto_approve_excludes_plan_and_ask_but_allows_tools() {
         assert!(should_auto_approve("Bash", true));
         assert!(should_auto_approve("Edit", true));
