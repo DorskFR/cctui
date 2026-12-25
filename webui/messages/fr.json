@@ -2101,6 +2101,7 @@
 	"settings_rescrub_matches": "{count} occurrences",
 	"settings_rescrub_outbound_note": "Les requêtes sortantes sont nettoyées à la volée et jamais stockées : il n'y a rien à auditer.",
 	"settings_rescrub_preview_body": "{scanned} messages analysés, {changed} seraient modifiés, {values} valeurs seraient masquées.",
+	"settings_rescrub_preview_since": "Seuls les messages depuis le {date} sont concernés, par cet aperçu comme par l'application.",
 	"settings_rescrub_preview_title": "Prévisualisation seulement — rien n'a été écrit.",
 	"settings_rescrub_progress": "{scanned} messages analysés sur {total}, {changed} seraient modifiés.",
 	"settings_rescrub_scan": "Analyser…",
