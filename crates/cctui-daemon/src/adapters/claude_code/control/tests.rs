@@ -512,6 +512,58 @@ async fn a_dead_worker_drops_its_stale_ask_and_an_ended_one_its_deferred_peer_tu
     assert_eq!(resolved, ["hib", "gone"]);
 }
 
+const PEER: &str = "<cctui-room name=\"ops\" from=\"a\">\nhi\n</cctui-room>";
+
+#[tokio::test]
+async fn a_peer_turn_behind_an_open_form_outlives_the_daemon() {
+    let (mut d, _rx) = driver();
+    d.pending_asks.lock().unwrap().insert("s1".to_owned(), None);
+    d.send_message("s1".to_owned(), PEER.to_owned()).await.unwrap();
+    let (events, _events_rx) = mpsc::channel(8);
+    let (_commands_tx, commands) = mpsc::channel(8);
+    let next = Driver::new(d.cfg.clone(), events, commands, CancellationToken::new());
+    assert!(next.deferred_peer.contains_key("s1"), "a restart must not lose the message");
+}
+
+/// A hibernated worker that cannot be started: the job is on disk, and the
+/// claude daemon does not answer.
+#[tokio::test]
+async fn a_peer_turn_is_kept_when_its_worker_does_not_start_and_reported_at_last() {
+    let (d, mut rx) = driver();
+    let local_id = "aabbccdd-0000-4000-8000-000000000000";
+    std::fs::create_dir_all(d.cfg.jobs_root.join("aabbccdd")).unwrap();
+    let sock = Path::new("/nonexistent/control.sock");
+    let mut turn = PeerTurn::from(PEER.to_owned());
+    let mut kept = 0;
+    loop {
+        let env = std::collections::BTreeMap::new();
+        let job = d.reply_job(sock, local_id, &turn.text, None, env, None).unwrap();
+        let done = super::lanes::deliver_in_order(vec![(job, turn)]).await;
+        let Some(again) = done.undelivered.into_iter().next() else { break };
+        assert!(rx.try_recv().is_err(), "nothing is said while there are tries left");
+        turn = again;
+        kept += 1;
+    }
+    assert!(kept > 1, "one failed start is not the end: {kept}");
+    let AdapterEvent::Message { local_id: told, payload, .. } = rx.try_recv().unwrap() else {
+        panic!("the session's timeline says what was lost");
+    };
+    assert_eq!(told, local_id);
+    assert_eq!(payload["marker"], "cctui/peer-lost");
+    assert!(payload["text"].as_str().unwrap().contains("\nhi\n"));
+}
+
+/// The final poll of a daemon that stops: what it takes off the disk is lost.
+#[tokio::test]
+async fn a_daemon_that_stops_leaves_the_waiting_turns_on_disk() {
+    let (mut d, _rx) = driver();
+    d.defer_peer("s1", PEER.to_owned().into()).await;
+    d.shutdown.cancel();
+    d.flush_deferred_peer(Path::new("/nonexistent/control.sock")).await;
+    let store = d.cfg.peer_queue_path.clone();
+    assert!(super::peer_queue::PeerQueue::open(store).contains_key("s1"));
+}
+
 #[tokio::test]
 async fn the_interrupter_drops_a_stale_ask_only_when_one_is_up() {
     let (d, mut rx) = driver();
