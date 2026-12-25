@@ -13,6 +13,7 @@ use std::fmt;
 
 use crate::ir::{NetworkDefault, Rule, Workflow};
 use crate::parser::expand_set;
+use crate::rules::names_only_tools;
 
 /// Severity of a lint [`Diagnostic`]. Any [`Severity::Error`] fails the lint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,11 +82,12 @@ impl LintReport {
 }
 
 /// A single set-referencing token that is not a defined set but reads like one
-/// (hyphenated, no whitespace, set-name charset) — almost certainly a typo for a
+/// (hyphenated, no whitespace, set-name charset, no MCP tool) — almost certainly a typo for a
 /// real set, which the engine would otherwise treat as an inert literal keyword.
 fn looks_like_set_ref(token: &str) -> bool {
     !token.is_empty()
         && token.contains('-')
+        && !token.starts_with("mcp__")
         && token.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
@@ -96,7 +98,7 @@ fn resolve_network(tokens: &[String], tool_sets: &HashMap<String, Vec<String>>) 
     for item in tokens {
         let mut seen = HashSet::new();
         let mut expanded = Vec::new();
-        expand_set(item, tool_sets, &mut seen, &mut expanded);
+        expand_set(item.trim(), tool_sets, &mut seen, &mut expanded);
         for entry in expanded {
             let entry = entry.trim();
             if entry.contains(':') && !entry.starts_with('[') {
@@ -107,10 +109,56 @@ fn resolve_network(tokens: &[String], tool_sets: &HashMap<String, Vec<String>>) 
     out
 }
 
+/// The words of a `[network]` list that grant no host: each one that is neither
+/// a set nor a `host:port`, and inside the named sets each misspelt set name and `*`.
+fn useless_network_words(
+    tokens: &[String],
+    tool_sets: &HashMap<String, Vec<String>>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for token in tokens.iter().map(|t| t.trim()) {
+        let mut words = Vec::new();
+        expand_set(token, tool_sets, &mut HashSet::new(), &mut words);
+        out.extend(words.into_iter().filter(|w| {
+            !tool_sets.contains_key(w)
+                && !w.contains(':')
+                && (w == token || w == "*" || looks_like_set_ref(w))
+        }));
+    }
+    out
+}
+
 fn rule_tokens(rule: &Rule) -> &[String] {
     match rule {
         Rule::List(items) => items,
         Rule::Unrestricted | Rule::Wildcard => &[],
+    }
+}
+
+/// An unknown word the step itself has `written` is an error. One inside a set
+/// may be a command such as `apt-get`, or a set only some packs define: a warning.
+fn unknown_word_severity(word: &str, written: &[String]) -> Severity {
+    if written.iter().any(|w| w.trim() == word) { Severity::Error } else { Severity::Warning }
+}
+
+fn report_unknown_sets(
+    step: &crate::ir::WorkflowStep,
+    tool_sets: &HashMap<String, Vec<String>>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for rule in [&step.allowed, &step.disallowed] {
+        for token in rule.expand(tool_sets) {
+            if looks_like_set_ref(&token) && !tool_sets.contains_key(&token) {
+                diagnostics.push(Diagnostic {
+                    severity: unknown_word_severity(&token, rule_tokens(rule)),
+                    step: Some(step.id),
+                    message: format!(
+                        "unknown set '{token}' in [allowed]/[disallowed] — it is not a defined \
+                         set and would be matched as a literal keyword"
+                    ),
+                });
+            }
+        }
     }
 }
 
@@ -147,23 +195,14 @@ pub fn lint(
     for step in &workflow.steps {
         let sid = step.id;
 
-        for token in rule_tokens(&step.allowed).iter().chain(rule_tokens(&step.disallowed)) {
-            if looks_like_set_ref(token) && !tool_sets.contains_key(token) {
-                diagnostics.push(Diagnostic {
-                    severity: Severity::Error,
-                    step: Some(sid),
-                    message: format!(
-                        "unknown set '{token}' in [allowed]/[disallowed] — it is not a defined \
-                         set and would be matched as a literal keyword"
-                    ),
-                });
-            }
-        }
+        report_unknown_sets(step, tool_sets, &mut diagnostics);
 
-        for token in &step.network {
-            if !tool_sets.contains_key(token) && !token.contains(':') {
+        // As in the engine: `*` opens the network only when it stands alone.
+        let network_open = matches!(step.network.as_slice(), [only] if only.trim() == "*");
+        if !network_open {
+            for token in useless_network_words(&step.network, tool_sets) {
                 diagnostics.push(Diagnostic {
-                    severity: Severity::Error,
+                    severity: unknown_word_severity(&token, &step.network),
                     step: Some(sid),
                     message: format!(
                         "unknown network set '{token}' — not a defined set and not a literal \
@@ -206,7 +245,6 @@ pub fn lint(
 
         report_contradictions(step, tool_sets, &mut diagnostics);
 
-        let network_open = step.network.iter().any(|t| t == "*");
         if step.network.is_empty() && default_allow {
             diagnostics.push(Diagnostic {
                 severity: Severity::Warning,
@@ -219,7 +257,12 @@ pub fn lint(
         resolved.push(ResolvedStep {
             id: sid,
             title: step.title.clone(),
-            allowed: step.allowed.expand(tool_sets),
+            allowed: step
+                .allowed
+                .expand_allowed(tool_sets)
+                .iter()
+                .map(|word| word.replace('\0', " (empty set)"))
+                .collect(),
             disallowed: step.disallowed.expand(tool_sets),
             network: resolve_network(&step.network, tool_sets),
             network_open,
@@ -262,8 +305,8 @@ fn report_contradictions(
 ) {
     let allowed = step.allowed.expand(tool_sets);
     let disallowed = step.disallowed.expand(tool_sets);
-    let allow_wild = matches!(step.allowed, Rule::Wildcard);
-    let disallow_wild = matches!(step.disallowed, Rule::Wildcard);
+    let allow_wild = allowed.iter().any(|k| k == "*");
+    let disallow_wild = disallowed.iter().any(|k| k == "*");
 
     if disallow_wild && (allow_wild || allowed.is_empty()) {
         diagnostics.push(Diagnostic {
@@ -271,17 +314,32 @@ fn report_contradictions(
             step: Some(step.id),
             message: "[disallowed]: * with no overriding [allowed] blocks every tool".to_string(),
         });
+    } else if allowed.is_empty() && step.allowed != Rule::Unrestricted {
+        diagnostics.push(Diagnostic {
+            severity: Severity::Warning,
+            step: Some(step.id),
+            message: "[allowed] names only empty sets, so no tool runs".to_string(),
+        });
+    } else if !disallow_wild && names_only_tools(&allowed) {
+        diagnostics.push(Diagnostic {
+            severity: Severity::Warning,
+            step: Some(step.id),
+            message: "[allowed] names only tools, so every shell command runs — name the \
+                      commands the step needs, such as 'git log', or 'Bash' for all"
+                .to_string(),
+        });
     }
 
     let allow_set: HashSet<&String> = allowed.iter().collect();
     let mut overlap: Vec<&String> = disallowed.iter().filter(|k| allow_set.contains(*k)).collect();
     overlap.sort();
     overlap.dedup();
+    let winner = if disallow_wild && !allow_wild { "allow" } else { "disallow" };
     for kw in overlap {
         diagnostics.push(Diagnostic {
             severity: Severity::Warning,
             step: Some(step.id),
-            message: format!("'{kw}' is in both [allowed] and [disallowed] — disallow wins"),
+            message: format!("'{kw}' is in both [allowed] and [disallowed] — {winner} wins"),
         });
     }
 }
@@ -348,6 +406,8 @@ fn report_reachability(
     }
 }
 
+#[cfg(test)]
+mod every_case;
 #[cfg(test)]
 mod tests {
     use super::*;

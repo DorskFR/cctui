@@ -353,8 +353,8 @@ same granted list. `cctui-guard why` prints the active step, the capabilities
 it grants and the last five denials, for when stderr went nowhere or the
 message landed on a wrapper shell (`sh -c "git push"` can be denied at the
 `sh` exec). Agents are told to run it through the
-pack's `AGENTS.md`/`CLAUDE.md`. No step, step 0 and the post-Exit state allow
-every exec.
+pack's `AGENTS.md`/`CLAUDE.md`. A prompt without steps and the post-Exit state
+allow every exec; a prompt with a `# Step 0` is refused at startup.
 
 Environment and flags:
 

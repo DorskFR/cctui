@@ -571,7 +571,7 @@ impl WorkflowEngine {
         }
 
         let step = &self.steps[&step_u];
-        let allowed = step.allowed.expand(&self.tool_sets);
+        let allowed = step.allowed.expand_allowed(&self.tool_sets);
         let disallowed = step.disallowed.expand(&self.tool_sets);
 
         let (mut ok, mut reason) = check_rules(tool, tool_input, &allowed, &disallowed);

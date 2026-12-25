@@ -30,6 +30,12 @@ fn is_builtin_tool_keyword(kw: &str) -> bool {
     BUILTIN_TOOL_KEYWORDS.contains(&lower.as_str())
 }
 
+/// Whether an allowed list holds built-in tool names and nothing else. Bash is
+/// not judged by those, so such a step lets every shell command run.
+pub(crate) fn names_only_tools(allowed: &[String]) -> bool {
+    !allowed.is_empty() && allowed.iter().all(|kw| is_builtin_tool_keyword(kw))
+}
+
 /// `&` inside a redirection (`2>&1`, `&>file`, `<&3`) rather than a
 /// background operator.
 fn is_redirect_amp(chars: &[char], i: usize) -> bool {
