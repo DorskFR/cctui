@@ -53,6 +53,7 @@ struct Turn {
     slot: TurnSlot,
     /// Reported once the child runs.
     command_id: Option<uuid::Uuid>,
+    prompt: String,
     events: mpsc::Sender<AdapterEvent>,
     shutdown: CancellationToken,
 }
@@ -61,10 +62,14 @@ impl Turn {
     async fn run(mut self) {
         // Also on a panic, or the turns behind this one would wait forever.
         let _done = self.slot.done.clone().drop_guard();
+        let _busy = crate::selfupdate::BusyTurn::hold();
         if let Some(before) = &self.before {
             before.cancelled().await;
         }
         if self.slot.stop.is_cancelled() {
+            if self.command_id.is_none() && !self.prompt.is_empty() {
+                self.emit(crate::adapters::message(&self.local_id, dropped(&self.prompt))).await;
+            }
             self.report(Err(anyhow::anyhow!("stopped before the turn started"))).await;
             return;
         }
@@ -170,6 +175,20 @@ impl Turn {
             self.emit(idle_status(local_id)).await;
         }
     }
+}
+
+/// The line the timeline gets for a message that was taken and never ran.
+fn dropped(prompt: &str) -> serde_json::Value {
+    const SHOWN: usize = 300;
+    let mut text: String = prompt.chars().take(SHOWN).collect();
+    if text.len() < prompt.len() {
+        text.push('\u{2026}');
+    }
+    serde_json::json!({
+        "role": "system_marker",
+        "marker": "cctui/message-dropped",
+        "text": format!("The session was stopped before it read this message:\n{text}"),
+    })
 }
 
 /// A single-shot `claude -p` driver.
@@ -390,6 +409,7 @@ impl OneshotDriver {
             before,
             slot,
             command_id,
+            prompt: prompt.to_owned(),
             events: self.events.clone(),
             shutdown: self.shutdown.clone(),
         };
@@ -693,6 +713,27 @@ mod tests {
         assert!(matches!(finished, AdapterEvent::Status { .. }), "{finished:?}");
         let prompts = std::fs::read_to_string(tmp.path().join("prompts")).unwrap();
         assert!(prompts.ends_with("second\n"), "{prompts}");
+    }
+
+    #[tokio::test]
+    async fn a_message_dropped_behind_a_running_turn_says_so() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _root = ConfigRootOverride::set(tmp.path());
+        let (mut d, mut events) = working_driver(tmp.path());
+        let id = "5e550006-0000-4000-8000-000000000000";
+        d.register(id, &tmp.path().to_string_lossy());
+        for text in ["first", "second"] {
+            let sent = d.reply(id, text, BTreeMap::new(), Some(uuid::Uuid::new_v4())).await;
+            assert!(sent.is_ok());
+        }
+        d.kill(id).await;
+        let said = loop {
+            if let AdapterEvent::Message { payload, .. } = next(&mut events).await {
+                break payload;
+            }
+        };
+        assert_eq!(said["role"], "system_marker");
+        assert!(said["text"].as_str().unwrap().ends_with("\nsecond"), "{said}");
     }
 
     #[test]

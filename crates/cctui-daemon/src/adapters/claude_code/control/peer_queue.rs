@@ -44,13 +44,30 @@ impl PeerTurn {
 #[derive(Debug, Default)]
 pub(super) struct PeerQueue {
     turns: HashMap<String, VecDeque<PeerTurn>>,
+    /// Handed to a worker that has not taken them yet, which can last for as
+    /// long as a permission prompt is open. On disk they stand before `turns`.
+    handed: HashMap<String, VecDeque<PeerTurn>>,
     store: Option<PathBuf>,
 }
 
 impl PeerQueue {
     pub(super) fn open(store: Option<PathBuf>) -> Self {
         let turns = store.as_deref().map(crate::jsonfile::load).unwrap_or_default();
-        Self { turns, store }
+        Self { turns, handed: HashMap::new(), store }
+    }
+
+    /// Keep `turns` until [`Self::settled`].
+    pub(super) fn handed(&mut self, local_id: &str, turns: Vec<PeerTurn>) {
+        if !turns.is_empty() {
+            self.handed.entry(local_id.to_owned()).or_default().extend(turns);
+            self.save();
+        }
+    }
+
+    pub(super) fn settled(&mut self, local_id: &str) {
+        if self.handed.remove(local_id).is_some() {
+            self.save();
+        }
     }
 
     pub(super) fn contains_key(&self, local_id: &str) -> bool {
@@ -111,7 +128,11 @@ impl PeerQueue {
     /// Best-effort: a failed write costs the turns only if the daemon restarts.
     fn save(&self) {
         let Some(path) = &self.store else { return };
-        let written = serde_json::to_vec(&self.turns)
+        let mut kept: HashMap<&str, Vec<&PeerTurn>> = HashMap::new();
+        for (local_id, turns) in self.handed.iter().chain(&self.turns) {
+            kept.entry(local_id).or_default().extend(turns);
+        }
+        let written = serde_json::to_vec(&kept)
             .map_err(std::io::Error::other)
             .and_then(|json| cctui_proto::util::write_private(path, &json));
         if let Err(err) = written {
@@ -152,6 +173,21 @@ mod tests {
         let texts: Vec<String> = queue.take("s1").into_iter().map(|t| t.text).collect();
         assert_eq!(texts, ["one", "two"]);
         assert!(!PeerQueue::open(store).contains_key("s1"), "a delivered turn is not kept");
+    }
+
+    #[test]
+    fn a_turn_handed_to_a_worker_stays_on_disk_in_front_until_it_is_settled() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Some(dir.path().join("peer-queue.json"));
+        let mut queue = PeerQueue::open(store.clone());
+        assert!(queue.push("s1", "two".to_owned().into()).is_none());
+        queue.handed("s1", vec!["one".to_owned().into()]);
+        let mut next = PeerQueue::open(store.clone());
+        let texts: Vec<String> = next.turns["s1"].iter().map(|t| t.text.clone()).collect();
+        assert_eq!(texts, ["one", "two"]);
+        queue.settled("s1");
+        next = PeerQueue::open(store);
+        assert_eq!(next.take("s1").len(), 1);
     }
 
     #[test]

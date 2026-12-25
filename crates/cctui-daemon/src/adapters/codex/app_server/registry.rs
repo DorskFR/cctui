@@ -92,6 +92,14 @@ pub fn command_channel() -> CommandChannel {
     mpsc::channel(32)
 }
 
+/// Whether nothing waits in the channel. A driver that still starts reads none
+/// of it, and looks at a session that pile up there would leave no room for a
+/// message.
+#[must_use]
+pub fn reads_commands(tx: &mpsc::Sender<SessionCommand>) -> bool {
+    tx.capacity() == tx.max_capacity()
+}
+
 /// Make a resume the one driver of `local_id` and return its channel.
 ///
 /// The sender goes into `live` before the app-server is started, so a command
@@ -242,6 +250,18 @@ mod tests {
             SessionCommand::SetModel { model: Some("m".into()), effort: None, command_id: None }
                 .is_resumable()
         );
+    }
+
+    #[tokio::test]
+    async fn a_live_view_leaves_the_channel_of_a_resume_to_the_messages() {
+        use crate::adapters::ring_view::SnapshotSource as _;
+        let live = LiveSessionRegistry::default();
+        let (tx, _unread) = command_channel();
+        live.lock().await.insert("tid".to_owned(), tx.clone());
+        for _ in 0..3 {
+            assert!(live.snapshot("tid").await.is_none());
+        }
+        assert_eq!(tx.max_capacity() - tx.capacity(), 1);
     }
 
     #[tokio::test]

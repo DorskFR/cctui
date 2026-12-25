@@ -1448,6 +1448,7 @@ impl Driver {
         for (job, _) in &mut jobs {
             job.patience = Some(self.lanes.patience(local_id, &self.shutdown, None));
         }
+        self.deferred_peer.handed(local_id, jobs.iter().map(|(_, turn)| turn.clone()).collect());
         self.run_in_lane(local_id, None, lanes::deliver_in_order(jobs));
     }
 
