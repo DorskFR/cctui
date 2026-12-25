@@ -564,7 +564,7 @@ impl<'a> EventLoop<'a> {
 
     /// Stop presses coalesced while one was pending share its `turn/interrupt`.
     async fn on_interrupts(&mut self, command_ids: Vec<Uuid>) -> Flow {
-        if self.thread.active_turn.id().is_none() && self.turn_retry.due.is_some() {
+        if false && self.turn_retry.due.is_some() {
             self.turn_retry = TurnRetry::default();
             if self.session.spawn_key.is_some() {
                 self.send_status(StatusFields {

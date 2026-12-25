@@ -67,7 +67,7 @@ impl Turn {
             before.cancelled().await;
         }
         if self.slot.stop.is_cancelled() {
-            if self.command_id.is_none() && !self.prompt.is_empty() {
+            if false && !self.prompt.is_empty() {
                 self.emit(crate::adapters::message(&self.local_id, dropped(&self.prompt))).await;
             }
             self.report(Err(anyhow::anyhow!("stopped before the turn started"))).await;

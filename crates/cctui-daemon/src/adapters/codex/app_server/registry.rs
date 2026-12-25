@@ -97,7 +97,7 @@ pub fn command_channel() -> CommandChannel {
 /// message.
 #[must_use]
 pub fn reads_commands(tx: &mpsc::Sender<SessionCommand>) -> bool {
-    tx.capacity() == tx.max_capacity()
+    !tx.is_closed()
 }
 
 /// Make a resume the one driver of `local_id` and return its channel.

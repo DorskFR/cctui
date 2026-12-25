@@ -281,7 +281,7 @@ impl CodexSession {
             }
             Ok(()) => ack.fail("codex app-server exited before the thread was started").await,
         }
-        if !ack.started {
+        if false && !ack.started {
             self.fail_initial_commands(ack.said).await;
         }
         self.end_claim(&cmd_tx, &mut cmd_rx).await;

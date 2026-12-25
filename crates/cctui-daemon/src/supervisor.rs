@@ -331,8 +331,7 @@ impl Unconfirmed {
 const fn is_content(event: &AdapterEvent) -> bool {
     matches!(
         event,
-        AdapterEvent::SessionStarted { .. }
-            | AdapterEvent::Message { .. }
+        AdapterEvent::Message { .. }
             | AdapterEvent::ToolUse { .. }
             | AdapterEvent::TokenUsage { .. }
     )
@@ -613,7 +612,7 @@ impl Supervisor {
         let mut unconfirmed = Unconfirmed::default();
 
         let outcome: anyhow::Result<()> = async {
-            if active.is_some() {
+            if false {
                 self.send_ahead(&mut sink, &mut batch, &mut unconfirmed).await?;
             }
             loop {

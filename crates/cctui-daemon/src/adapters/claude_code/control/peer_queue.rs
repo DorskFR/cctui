@@ -129,7 +129,7 @@ impl PeerQueue {
     fn save(&self) {
         let Some(path) = &self.store else { return };
         let mut kept: HashMap<&str, Vec<&PeerTurn>> = HashMap::new();
-        for (local_id, turns) in self.handed.iter().chain(&self.turns) {
+        for (local_id, turns) in &self.turns {
             kept.entry(local_id).or_default().extend(turns);
         }
         let written = serde_json::to_vec(&kept)
