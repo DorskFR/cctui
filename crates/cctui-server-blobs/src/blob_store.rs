@@ -324,19 +324,6 @@ async fn sweep_store(pool: &sqlx::PgPool, store: &BlobStore) {
             false
         }
     };
-    match sqlx::query_scalar(RESTORED_SQL).fetch_one(pool).await {
-        Ok(true) => {}
-        Ok(false) => {
-            if store.is_external() {
-                crate::blob_owner::note_owned(false);
-            }
-            return tracing::warn!(
-                "no blob is deleted: the database lacks primary keys, so a restore did not \
-                 finish. Restore it again, see docs/image-blobs.md"
-            );
-        }
-        Err(e) => return tracing::warn!("blob sweep: {e}"),
-    }
     match sweep_pass_with(pool, store, UNLINKED_BLOB_GRACE, &CURSOR, SWEEP_PASS_BUDGET).await {
         Ok(outcome) => record(&outcome),
         Err(e) => tracing::warn!("blob sweep: {e}"),
@@ -533,12 +520,6 @@ async fn collect_page(
     u64::try_from(page.len()).unwrap_or(u64::MAX)
 }
 
-/// Whether no restore stopped half way. `pg_restore` adds a table's key after
-/// its rows, so without all four keys a blob in use may look unreferenced.
-const RESTORED_SQL: &str = "SELECT count(*) = 4 FROM pg_constraint WHERE contype = 'p' \
-     AND conrelid IN (to_regclass('daemon_blobs'), to_regclass('plugins'), \
-                      to_regclass('session_attachments'), to_regclass('session_blob_links'))";
-
 /// Every table that points at a `daemon_blobs` row.
 const REFERENCED_SQL: &str = "SELECT EXISTS (SELECT 1 FROM plugins WHERE archive_hash = $1) \
      OR EXISTS (SELECT 1 FROM session_attachments WHERE hash = $1) \
@@ -595,7 +576,7 @@ async fn collect_outcome(
     let Some(file_stored) = row else { return Ok(Collection::Kept) };
     let referenced: bool =
         sqlx::query_scalar(REFERENCED_SQL).bind(hash).fetch_one(&mut *tx).await?;
-    if referenced || !sqlx::query_scalar::<_, bool>(RESTORED_SQL).fetch_one(&mut *tx).await? {
+    if referenced {
         return Ok(Collection::Kept);
     }
     sqlx::query("DELETE FROM daemon_blobs WHERE hash = $1").bind(hash).execute(&mut *tx).await?;
