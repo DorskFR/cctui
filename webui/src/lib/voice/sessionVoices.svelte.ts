@@ -1,23 +1,10 @@
 import type { SessionListItem } from '@bindings/SessionListItem';
 import type { VoiceOverride } from '@bindings/VoiceOverride';
-import { settings, type VoiceSettings } from '#lib/settings.svelte.ts';
-
-type Account = Pick<VoiceSettings, 'voice' | 'speed' | 'speeds'>;
-
-/** The speed of a line: the session's own, else that of the voice, else the user's. */
-export function speedOf(
-	over: VoiceOverride | null,
-	voice: string | undefined,
-	account: Account
-): number {
-	return over?.speed ?? (voice ? account.speeds[voice] : undefined) ?? account.speed;
-}
+import { settings } from '#lib/settings.svelte.ts';
 
 /** What each session speaks with: its own pick, else the voice it was named
  *  with, else the user's, else the instance's. */
 export class SessionVoices {
-	/** The instance's voice, spoken when nobody picked one. */
-	instance = $state<string>();
 	open = $state.raw<readonly SessionListItem[]>([]);
 	/** Picks on their way to the server: they count at once. */
 	#asked = $state.raw<Readonly<Record<string, VoiceOverride>>>({});
@@ -39,14 +26,12 @@ export class SessionVoices {
 		return this.own(id, stored) ?? settings.voice.voice;
 	}
 
-	/** `spoken` is the voice a line really has, where that is known. */
-	speed(id: string, stored?: VoiceOverride | null, spoken?: string): number {
-		const voice = spoken ?? this.voice(id, stored) ?? this.instance;
-		return speedOf(this.override(id, stored), voice, settings.voice);
+	/** The session's own speed, else the user's. */
+	speed(id: string, stored?: VoiceOverride | null): number {
+		return this.override(id, stored)?.speed ?? settings.voice.speed;
 	}
 
-	/** Another voice starts at its own speed. A pick replaces the voice the
-	 *  session was named with. */
+	/** A pick replaces the voice the session was named with. */
 	async pick(
 		id: string,
 		over: VoiceOverride,

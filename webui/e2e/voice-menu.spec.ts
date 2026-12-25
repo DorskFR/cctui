@@ -23,6 +23,8 @@ const openMics = (page: Page) =>
 		(globalThis as Spied).mics.filter((m) => m.track.readyState === 'live').map((m) => m.echo)
 	);
 
+const micsOpened = (page: Page) => page.evaluate(() => (globalThis as Spied).mics.length);
+
 async function setup(page: Page) {
 	await page.addInitScript(() => {
 		const g = globalThis as Spied;
@@ -64,7 +66,7 @@ async function setup(page: Page) {
 		})
 	);
 	await page.route('**/api/v1/voice/voices', (route) => route.fulfill({ json: { voices: VOICES } }));
-	let saved: Record<string, unknown> = { voice: { speeds: { juno: 0.75 } } };
+	let saved: Record<string, unknown> = { voice: { speed: 1.25, speeds: { juno: 0.75 } } };
 	await page.route('**/api/v1/settings', (route) => {
 		if (route.request().method() === 'PUT') saved = route.request().postDataJSON().data;
 		return route.fulfill({ json: { data: saved } });
@@ -96,7 +98,7 @@ for (const { name, use } of [
 	test.describe(name, () => {
 		test.use(use);
 
-		test('voice, speed and echo are changed during live voice, which goes on', async ({ page }) => {
+		test('voice, speed and microphone are changed during live voice, which goes on', async ({ page }) => {
 			test.setTimeout(60_000);
 			const errors = watch(page);
 			const { puts, server, saved } = await setup(page);
@@ -113,7 +115,7 @@ for (const { name, use } of [
 			const voice = menu(page).getByLabel('Voice', { exact: true });
 			const speed = menu(page).getByLabel('Speed');
 			await expect(voice.locator('option')).toHaveText(['Default (harper)', ...VOICES]);
-			await expect(speed.locator('option').first()).toHaveText('Default (1×)');
+			await expect(speed.locator('option').first()).toHaveText('Default (1.25×)');
 			const panel = page.locator('[data-journey="voice-controls"] [popover]');
 			// It grows as it opens.
 			await panel.evaluate((el) => Promise.all(el.getAnimations({ subtree: true }).map((a) => a.finished.catch(() => undefined))));
@@ -130,24 +132,27 @@ for (const { name, use } of [
 			await voice.selectOption('juno');
 			await expect.poll(() => puts).toEqual([{ voice: 'juno', speed: null }]);
 			expect(server.modes.at(-1)).toEqual({ type: 'mode', voice: 'juno' });
-			await expect(speed.locator('option').first(), 'the voice has its own speed').toHaveText('Default (0.75×)');
 			await speed.selectOption('1.5');
 			await expect.poll(() => puts.at(-1)).toEqual({ voice: 'juno', speed: 1.5 });
 			await voice.selectOption('ryan');
-			await expect.poll(() => puts.at(-1), 'another voice starts at its own speed').toEqual({ voice: 'ryan', speed: null });
+			await expect.poll(() => puts.at(-1), 'its speed stays').toEqual({ voice: 'ryan', speed: 1.5 });
 
-			await menu(page).getByLabel('Echo cancelling').selectOption('off');
-			await expect.poll(() => openMics(page), 'the microphone is opened anew').toEqual([false]);
+			await menu(page).getByLabel('Microphone').selectOption({ index: 1 });
+			await expect.poll(() => micsOpened(page), 'the microphone is opened anew').toBe(2);
+			await expect.poll(() => openMics(page)).toEqual([true]);
+			await expect(menu(page).getByLabel('Speaker')).toBeVisible();
+			await expect(menu(page)).not.toContainText(/Echo|This conversation|On this device/);
 			if (SHOTS) await page.screenshot({ path: `${SHOTS}/voice-menu-picked-${use.viewport.width}.png` });
 
 			await voice.selectOption('');
-			await expect.poll(() => puts.at(-1)).toEqual({ voice: null, speed: null });
+			await expect.poll(() => puts.at(-1)).toEqual({ voice: null, speed: 1.5 });
 			expect(server.modes.at(-1), 'back on the instance voice').toEqual({ type: 'mode', voice: '' });
 			await expect(menu(page), 'only a mode closes it').toBeVisible();
 			await page.keyboard.press('Escape');
 			await expect(page.locator('[data-journey="voice-live"]')).toContainText('Listening');
 			expect(server.sockets).toBe(1);
-			expect(JSON.stringify(saved())).not.toContain('echo');
+			await expect.poll(() => saved().voice, 'saved a moment later').toMatchObject({ speed: 1.25, micId: expect.any(String) });
+			expect(saved().voice).not.toHaveProperty('speeds');
 			expect(errors).toEqual([]);
 		});
 	});
@@ -173,4 +178,17 @@ test('a pick of the session is shown after a reload, and by the keyboard', async
 	await page.waitForTimeout(600);
 	await openMenu(page);
 	await expect(menu(page).getByLabel('Voice', { exact: true })).toHaveValue('juno');
+});
+
+test('echo cancelling is one switch in the settings, kept on the device', async ({ page }) => {
+	const { saved } = await setup(page);
+	await page.goto('/settings/notifications#voice');
+	const cancel = page.getByRole('switch', { name: 'Echo cancelling' });
+	await expect(cancel).toBeChecked();
+	await expect(page.getByText('Playback speed')).toBeVisible();
+	await expect(page.getByText(/^Speed for/)).toHaveCount(0);
+	await cancel.click({ force: true });
+	await page.reload();
+	await expect(cancel).not.toBeChecked();
+	expect(JSON.stringify(saved())).not.toContain('echo');
 });

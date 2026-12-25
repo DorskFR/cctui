@@ -49,7 +49,9 @@
 		untrack(() => voice.active && voice.syncSessions());
 	});
 	$effect(() => {
-		sessionVoices.instance = config.data?.tts_voice || undefined;
+		if (!config.data || !settings.voice.speeds) return;
+		const voice = settings.voice.voice || config.data.tts_voice || '';
+		untrack(() => settings.settleSpeeds(voice));
 	});
 	$effect(() => {
 		void settings.voice.voice;
@@ -60,14 +62,17 @@
 		void liveSession.speed;
 		untrack(() => liveSession.paceChanged());
 	});
-	$effect(() => echo.watch());
+	$effect(() => {
+		void settings.voice.micId;
+		return echo.watch();
+	});
 	const hears = $derived(voice.active && voice.mic === null);
 	$effect(() => {
 		if (hears) untrack(() => void echo.look());
 	});
 	$effect(() => {
-		void echo.on;
-		untrack(() => liveSession.echoChanged());
+		void [echo.on, settings.voice.micId];
+		untrack(() => liveSession.micChanged());
 	});
 	let moved: ReturnType<typeof toasts.info> | null = null;
 	$effect(() => {
