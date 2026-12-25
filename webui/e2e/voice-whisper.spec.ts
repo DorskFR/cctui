@@ -148,7 +148,7 @@ for (const { name, use } of CASES) {
 			await tap(arrow);
 			await tap(row('Whisper'));
 			await expect(composer.locator('textarea')).toHaveValue(/dictated words/);
-			await expect(bar, 'the draft keeps the field').toHaveCount(0);
+			await expect(bar, 'the call stands beside the draft').toBeVisible();
 			await expect.poll(() => openMics(page)).toEqual(WHISPER);
 			await expect(button).toHaveAttribute('aria-label', 'Leave voice mode');
 			await tap(button);

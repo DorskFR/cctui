@@ -161,6 +161,18 @@ describe('ActivityBanner', () => {
 		expect(text()).not.toContain('Idle');
 	});
 
+	it('beside what waits for the user the line says since when it is idle, and only the words open it', () => {
+		const outcome = {
+			id: 'o', session_id: 's', dispatch_id: null, turn_seq: null, status: 'needs_input', headline: 'Which one?',
+			body: null, evidence: [], source: 'tool', created_at: new Date().toISOString()
+		} as unknown as SessionOutcome;
+		render(stream(), false, { needsInput: true, waitingSince: Date.now() - 3 * 60_000, outcome });
+		expect(document.querySelector('.activity .status')?.textContent?.trim()).toBe('Idle · 3m');
+		const buttons = [...document.querySelectorAll('.activity button')];
+		expect(buttons.map((b) => b.textContent?.trim())).toEqual(['Waiting for you']);
+		expect(buttons[0].contains(document.querySelector('.activity .status'))).toBe(false);
+	});
+
 	it('shows the waiting state without an age when the wait start is unknown', () => {
 		render(stream(), false, { needsInput: true, waitingSince: null });
 		expect(text().trim()).toBe('Waiting for you');
