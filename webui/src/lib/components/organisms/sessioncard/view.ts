@@ -6,6 +6,7 @@ import { highlightTerms } from '#lib/search.ts';
 import { type SessionEnd, sessionEnd } from '#lib/sessionEnd.ts';
 import { displayNameOf } from '#lib/sessionName.ts';
 import { outcomeBucket, outcomeHeadline } from '#lib/outcome.ts';
+import { messageText } from '#lib/messageText.ts';
 import {
 	type ToolActivity,
 	branchOf,
@@ -210,8 +211,7 @@ export function buildView(
 		lastMsg:
 			opts.preview ??
 			(outcomeBucket(s) === 'working' ? null : outcomeHeadline(s.latest_outcome)) ??
-			s.last_message_text ??
-			null,
+			messageText(s.last_message_text),
 		snippetHtml:
 			s.match_snippet && opts.highlight.length
 				? highlightTerms(escapeHtml(s.match_snippet), opts.highlight)
