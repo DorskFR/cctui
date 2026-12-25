@@ -21,8 +21,8 @@ chmod +x "$work/bin/curl"
     echo 'resolve_prompt_path() { echo "$WORK/prompt.md"; }'
     echo 'url_hostport() { :; }; gateway_hostports() { :; }; guard_proxy_ready_addr() { :; }'
     echo 'guard_exec_on() { return 1; }; is_root() { return 0; }'
-    echo 'CONTEXT_DIR=$WORK GUARD_STATE=$WORK/s/state POLICY_FILE=$WORK/s/policy GUARD_PORT=1 CCTUI_BASE_URL=x GUARD_ON=off'
-    for fn in guard_ended phase_guard; do awk "/^${fn}\\(\\)/,/^}/" "$ENTRY"; done
+    echo 'CONTEXT_DIR=$WORK GUARD_STATE=$WORK/s/state POLICY_FILE=$WORK/s/policy GUARD_PORT=1 CCTUI_BASE_URL=x GUARD_ON=off RESULT_FILE=$WORK/result.json TERMINATION_LOG=$WORK/termination'
+    for fn in guard_ended fail_dispatch phase_guard; do awk "/^${fn}\\(\\)/,/^}/" "$ENTRY"; done
     echo 'phase_guard'
     echo 'echo "agent started, guard $GUARD_ON"'
     echo 'kill "$GUARD_PID" 2>/dev/null || true'
@@ -38,7 +38,8 @@ start() {
 
 start 'echo "step 1 is defined twice" >&2; exit 1'
 check "a guard that refuses ends the worker" "1 0" "$code $started"
-check "the log says why" 1 "$(grep -c 'defined twice' <<<"$out")"
+check "the caller learns why" 1 "$(jq -r .error "$work/result.json" | grep -c 'defined twice')"
+check "so does the pod's end" 1 "$(grep -c 'defined twice' "$work/termination")"
 start 'exec sleep 30'
 check "a slow guard does not" "0 1" "$code $started"
 exit "$fail"

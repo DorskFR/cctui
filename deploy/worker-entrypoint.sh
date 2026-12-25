@@ -1621,12 +1621,14 @@ phase_guard() {
         curl -fsS "http://127.0.0.1:${GUARD_PORT}/health" >/dev/null 2>&1 && break
         # It ends at once on a prompt or rules it can't read. Started all the
         # same, the agent would find every tool call blocked.
-        if guard_ended; then
-            log "FATAL: cctui-guard refused to start, its reason is above; the agent is not started"
-            exit 1
-        fi
+        guard_ended && break
         _i=$((_i + 1)); sleep 0.25
     done
+    if guard_ended; then
+        # Once more, for the reason alone: the first one's output went to the log.
+        _why=$(timeout 5 cctui-guard "$@" 2>&1 | tail -n 1)
+        fail_dispatch "cctui-guard refused to start, so the agent was not started: $_why"
+    fi
     GUARD_ON=on
     # PreToolUse hook env for Claude Code (the agent's settings reference these).
     export CCTUI_GUARD_URL="http://127.0.0.1:${GUARD_PORT}"

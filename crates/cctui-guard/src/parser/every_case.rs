@@ -791,15 +791,47 @@ fn a_blank_line_hides_no_question() {
     assert_eq!(parse_steps(text).unwrap()[&1].llmjudge.len(), 1);
 }
 
-/// A set that only a code block defines is refused where a rule names it; an example that no
-/// rule names does no harm.
+/// A set or an import in a code block above the steps never vanishes without a word, whatever way a
+/// rule would reach it: itself, through a set of the prompt or of a rules file, by extending a set
+/// that stands outside, or in an imported file. The same line outside too keeps the prompt.
 #[test]
-fn a_rule_never_names_a_set_lost_in_a_code_block() {
+fn nothing_in_a_code_block_above_the_steps_is_lost_silently() {
     for tag in ["[allowed]", "[disallowed]", "[network]"] {
-        let text = format!("```\n[no-push]: git push\n```\n# Step 1\n{tag}: x, no-push\n");
-        assert!(parse_steps(&text).is_err_and(|error| error.step == 1), "{text}");
-        assert!(parse_steps(&format!("[no-push]: a\n{text}")).is_ok(), "{text}");
-        assert!(parse_steps(&text.replace("x, no-push", "x")).is_ok(), "{text}");
+        for (outside, inside, rule) in [
+            ("", "[no-push]: git push", "no-push"),
+            ("[deny-all]: no-push\n", "[no-push]: git push", "deny-all"),
+            ("", "[no-push]: git push", "set-of-the-rules-file"),
+            ("[no-push]: git push\n", "[no-push]+: git commit", "no-push"),
+            ("[no-push]: git push\n", "[no-push]+: git push", "no-push"),
+            ("[no-push]: git push\n", "[no-push]: git commit", "no-push"),
+            ("", "[rules]: ./team.md", "team-deny"),
+        ] {
+            let text = format!("{outside}```\n{inside}\n```\n# Step 1\n{tag}: x, {rule}\n");
+            assert!(parse_steps(&text).is_err_and(|error| error.step == 1), "{text}");
+            let moved =
+                format!("{outside}{inside}\n# Step 1\n```\n{inside}\n```\n{tag}: x, {rule}\n");
+            assert!(parse_steps(&moved).is_ok(), "{moved}");
+        }
+        for line in ["[no-push]: git push", "[rules]: ./team.md"] {
+            let twice = format!("{line}\n```\n{line}\n```\n# Step 1\n{tag}: x\n");
+            assert!(parse_steps(&twice).is_ok(), "{twice}");
+        }
+        for harmless in ["[network-default]: allow", "make test", "[link](x)", "[x] done"] {
+            let text = format!("```\n{harmless}\n```\n# Step 1\n{tag}: x\n");
+            assert!(parse_steps(&text).is_ok(), "{text}");
+        }
+    }
+}
+
+/// `---` is a line across the page, not a lost question or the words of a rule.
+#[test]
+fn a_line_across_the_page_is_no_list_item() {
+    for before in ["[llmjudge]\n- Done?\n", "[llmjudge]\n- Done?\n\n", "[disallowed]:\n"] {
+        for line in ["---", "-----"] {
+            let text = format!("# Step 1\n{before}{line}\n\n# Step 2\n");
+            let steps = parse_steps(&text).unwrap_or_else(|error| panic!("{text}: {error}"));
+            assert_eq!(steps[&1].llmjudge.len(), usize::from(before.contains("Done")), "{text}");
+        }
     }
 }
 

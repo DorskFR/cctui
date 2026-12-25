@@ -510,6 +510,11 @@ fn compact_flag(value: &str) -> bool {
     value.is_empty() || matches!(value.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1")
 }
 
+/// `---`, a line across the page, is no list item.
+fn is_thematic_break(line: &str) -> bool {
+    line.len() >= 3 && line.bytes().all(|b| b == b'-')
+}
+
 /// Where a line stands to the questions of an `[llmjudge]` block.
 #[derive(Default, PartialEq, Eq)]
 enum Questions {
@@ -556,17 +561,18 @@ impl ParseState {
 
         let Some(cur) = self.current else { return Ok(()) };
 
-        if bare && stripped.starts_with('-') {
+        let item = stripped.strip_prefix('-').filter(|_| !is_thematic_break(stripped));
+        if bare && item.is_some() {
             return Err(parse_error(cur, "a rule's words must stand on its own line"));
         }
         if self.questions == Questions::Open {
-            if let Some(item) = stripped.strip_prefix('-') {
+            if let Some(item) = item {
                 return self.push_judge_question(cur, item);
             }
             // Any non-list line closes the block; an empty block is malformed.
             self.close_judge(cur)?;
             self.questions = Questions::Cut;
-        } else if self.questions != Questions::None && stripped.starts_with('-') {
+        } else if self.questions != Questions::None && item.is_some() {
             return Err(parse_error(cur, "[llmjudge] a question must stay on one line"));
         }
 
@@ -758,20 +764,24 @@ pub fn parse_steps(markdown: &str) -> Result<BTreeMap<u32, Step>, ParseError> {
     Ok(steps)
 }
 
-/// Refuse a rule that names a set which only a code block above the steps
-/// defines: the name alone would forbid nothing.
+/// Refuse a set or an import inside a code block above the steps, unless the same line stands
+/// outside it too. It has no effect there, and what it forbids would be allowed without a word:
+/// a rule can reach it through other sets, those of a rules file included.
 fn refuse_lost_sets(markdown: &str, steps: &BTreeMap<u32, Step>) -> Result<(), ParseError> {
-    let own = parse_prompt_sets(markdown);
-    let lost = prelude(markdown, true).into_iter().filter_map(parse_set_definition);
-    for (name, ..) in lost.filter(|(name, ..)| !own.iter().any(|(kept, ..)| kept == name)) {
-        for (&number, step) in steps {
-            let rules = [&step.allowed, &step.disallowed, &step.network];
-            if rules.iter().any(|rule| rule.split(',').any(|word| word.trim() == name)) {
-                return Err(parse_error(
-                    number,
-                    format!("the set `{name}` is defined only inside a code block"),
-                ));
-            }
+    let Some(&first) = steps.keys().next() else { return Ok(()) };
+    let own = prelude(markdown, false);
+    for line in prelude(markdown, true) {
+        let says = parse_set_definition(line).filter(|(name, ..)| {
+            !matches!(name.to_ascii_lowercase().as_str(), "guard" | "network-default")
+        });
+        let kept = |(_, _, extend): &(String, Vec<String>, bool)| {
+            !extend && own.iter().any(|other| parse_set_definition(other) == says)
+        };
+        if says.as_ref().is_some_and(|set| !kept(set)) {
+            return Err(parse_error(
+                first,
+                format!("`{line}` has no effect in a code block above the steps: move it out"),
+            ));
         }
     }
     Ok(())
