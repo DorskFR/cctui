@@ -113,6 +113,10 @@ pub struct SpawnCapability {
     /// `None` = this session is the root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree_root: Option<String>,
+    /// What this session itself may spend, set when it was spawned as a child.
+    /// The gateway holds it to this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_usd: Option<f64>,
 }
 
 impl SpawnCapability {
@@ -146,6 +150,7 @@ impl SpawnCapability {
             max_depth: Some(DEFAULT_MAX_DEPTH),
             max_tree_budget_usd: None,
             tree_root: None,
+            budget_usd: None,
         }
     }
 
@@ -157,7 +162,7 @@ impl SpawnCapability {
     }
 
     /// Capability handed to a child: per-child ceiling, posture and depth only
-    /// shrink; tree budget and root carry over.
+    /// shrink; tree budget and root carry over; its own budget is the one granted.
     #[must_use]
     pub fn inherited(
         &self,
@@ -184,6 +189,7 @@ impl SpawnCapability {
             max_depth: self.max_depth.map(|d| d.saturating_sub(1)),
             max_tree_budget_usd: self.max_tree_budget_usd,
             tree_root: Some(self.tree_root.clone().unwrap_or_else(|| self_id.to_owned())),
+            budget_usd: child_budget,
         }
     }
 }

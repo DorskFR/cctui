@@ -1533,7 +1533,9 @@ The event's `payload`:
 profile's `maxInflight`; its `REPLY_URL` is the one the worker calls back.
 `deduplicated` means this dispatch joined an existing run of the same dedup key
 or session id: nothing calls it back, the run reports to the dispatch that
-created it. While that Job is still suspended, `deduplicated` carries
+created it. A readable `session_id` is a dedup key among one user's dispatches
+only: the same id from another user starts a run of its own. While that Job is
+still suspended, `deduplicated` carries
 `queue_position` too. `queue_position` counts the profile's suspended Jobs
 oldest first, the order they are resumed in.
 

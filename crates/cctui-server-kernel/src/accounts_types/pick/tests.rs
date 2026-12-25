@@ -22,6 +22,7 @@ struct Case {
 
 fn case(want: Result<Option<f64>, &'static str>, set: impl FnOnce(&mut Candidate)) -> Case {
     let mut account = Candidate {
+        id: uuid::Uuid::nil(),
         name: String::new(),
         windows: Vec::new(),
         limits: SoftLimits::default(),

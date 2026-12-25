@@ -96,7 +96,9 @@ pub async fn list_users<S: IdentityContext>(
 ) -> Result<Json<Vec<UserRow>>, AppError> {
     human_admin(state.pool(), &ctx).await?;
     let rows: Vec<UserRow> = sqlx::query_as(
-        "SELECT u.id, u.name, u.created_at, u.revoked_at, u.disabled_at, u.can_dispatch, \
+        "SELECT u.id, u.name, u.created_at, u.revoked_at, u.disabled_at, \
+         EXISTS (SELECT 1 FROM user_acls a WHERE a.user_id = u.id AND a.scope = 'dispatch') \
+             AS can_dispatch, \
          (SELECT max(k.last_used_at) FROM auth_keys k WHERE k.user_id = u.id) AS last_seen_at \
          FROM users u ORDER BY u.created_at",
     )
@@ -343,8 +345,9 @@ pub async fn rename_machine<S: IdentityContext>(
 /// Update a user's mutable fields (rename + dispatch toggle).
 ///
 /// `name` is `NOT NULL`, so a blank name is rejected rather than cleared;
-/// `can_dispatch` flips the per-user dispatch permission. Fields left `None`
-/// are untouched, so the UI can PATCH just the field it changed.
+/// `can_dispatch` adds or removes the `dispatch` scope of the user's ceiling,
+/// under the rules of [`set_user_acls`]. Fields left `None` are untouched, so
+/// the UI can PATCH just the field it changed.
 #[tracing::instrument(
     target = "otel",
     skip_all,
@@ -368,7 +371,7 @@ pub async fn update_user<S: IdentityContext>(
         return Err(AppError::new(StatusCode::BAD_REQUEST, "nothing to update"));
     }
     let mut tx = state.pool().begin().await?;
-    let (_, proof) = provisioner(&mut tx, &ctx, &headers, id).await?;
+    let (caller, proof) = provisioner(&mut tx, &ctx, &headers, id).await?;
     if req.disabled == Some(true) {
         refuse_env_admin(&mut tx, id).await?;
     }
@@ -404,13 +407,43 @@ pub async fn update_user<S: IdentityContext>(
     if outcome.rows_affected() == 0 {
         return Err(AppError::new(StatusCode::NOT_FOUND, "user not found"));
     }
+    if let Some(allowed) = req.can_dispatch {
+        set_dispatch_scope(&mut tx, &caller, proof.is_some(), id, allowed).await?;
+    }
     tx.commit().await?;
-    // Disabling must take effect immediately, not after the auth-cache TTL.
-    if req.disabled == Some(true) {
+    // Both must take effect immediately, not after the auth-cache TTL.
+    if req.disabled == Some(true) || req.can_dispatch.is_some() {
         state.auth_config().purge_all();
     }
     tracing::info!(user_id = %id, name, can_dispatch = ?req.can_dispatch, disabled = ?req.disabled, "user updated");
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Adds or removes `dispatch` in `user_id`'s ceiling; no change when it is
+/// already as asked. `whole` says the caller holds its own whole ceiling.
+#[tracing::instrument(target = "otel", skip_all, fields(target_user_id = %user_id, allowed))]
+async fn set_dispatch_scope(
+    tx: &mut sqlx::PgConnection,
+    caller: &LockedCaller,
+    whole: bool,
+    user_id: Uuid,
+    allowed: bool,
+) -> Result<(), AppError> {
+    let mut ceiling = cctui_server_kernel::store::acls::user_ceiling(&mut *tx, user_id).await?;
+    let changed =
+        if allowed { ceiling.insert(Scope::Dispatch) } else { ceiling.remove(&Scope::Dispatch) };
+    if !changed {
+        return Ok(());
+    }
+    if !whole && caller.user_id == user_id {
+        return Err(AppError::new(StatusCode::FORBIDDEN, OWN_ACCOUNT));
+    }
+    if !whole && allowed {
+        return Err(AppError::new(StatusCode::FORBIDDEN, WIDENS));
+    }
+    let scopes: Vec<Scope> = ceiling.into_iter().collect();
+    cctui_server_kernel::store::acls::set_user_ceiling(tx, user_id, &scopes).await?;
+    Ok(())
 }
 
 /// Permanently delete a revoked user and everything owned by it.

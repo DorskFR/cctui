@@ -39,6 +39,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const SECRET_REF_PREFIXES: [&str; 4] = ["vault:", "bao:", "k8s:", "aws-sm:"];
 
+/// The secret-reference scheme `value` starts with. A pod whose worker env
+/// carries such a literal is refused.
+#[must_use]
+pub fn secret_ref_prefix(value: &str) -> Option<&'static str> {
+    SECRET_REF_PREFIXES.into_iter().find(|prefix| value.starts_with(prefix))
+}
+
 const GUARD_ENV_PREFIX: &str = "GUARD_PROXY_";
 const GUARD_ENV_ALLOW_PRIVATE_IPS: &str = "GUARD_PROXY_ALLOW_PRIVATE_IPS";
 const GUARD_ENV_PRIVATE_ALLOW: &str = "GUARD_PROXY_PRIVATE_ALLOW";
@@ -1116,7 +1123,7 @@ fn check_worker_env(
             }
         }
         if let Some(value) = &env.value
-            && let Some(prefix) = SECRET_REF_PREFIXES.iter().find(|p| value.starts_with(**p))
+            && let Some(prefix) = secret_ref_prefix(value)
         {
             return Err(format!(
                 "worker env `{}` is a secret-ref-shaped literal (`{prefix}…`) — secret refs are \

@@ -113,8 +113,8 @@ pub fn pick_account(candidates: &[Candidate], model: Option<&str>, now: DateTime
         return Pick::None;
     }
 
-    let mut ranked: Vec<(Standing, &str)> = Vec::new();
-    let mut unknown: Vec<(u32, &str)> = Vec::new();
+    let mut ranked: Vec<(Standing, &Candidate)> = Vec::new();
+    let mut unknown: Vec<(u32, &str, uuid::Uuid)> = Vec::new();
     let mut blocked: Vec<Blocked> = Vec::new();
 
     for candidate in candidates {
@@ -123,19 +123,23 @@ pub fn pick_account(candidates: &[Candidate], model: Option<&str>, now: DateTime
             // Readable, but nothing measurable (no percent window at all):
             // eligible, yet with no margin to compare, so it queues with the
             // unknowns rather than outranking a measured account.
-            Ok(None) => unknown.push((candidate.in_flight, &candidate.name)),
-            Ok(Some(standing)) => ranked.push((standing, &candidate.name)),
+            Ok(None) => unknown.push((candidate.in_flight, &candidate.name, candidate.id)),
+            Ok(Some(standing)) => ranked.push((standing, candidate)),
         }
     }
 
     // Highest score first; name ascending breaks ties so repeated spawns under
     // identical usage and load always land on the same account.
     ranked.sort_by(|a, b| {
-        b.0.score.partial_cmp(&a.0.score).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(b.1))
+        b.0.score
+            .partial_cmp(&a.0.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.1.name.cmp(&b.1.name))
     });
-    if let Some((standing, name)) = ranked.first() {
+    if let Some((standing, candidate)) = ranked.first() {
         return Pick::Chosen {
-            name: (*name).to_owned(),
+            id: candidate.id,
+            name: candidate.name.clone(),
             headroom_pct: Some(standing.headroom_pct),
             score: Some(standing.score),
             resets_at: standing.resets_at,
@@ -143,8 +147,9 @@ pub fn pick_account(candidates: &[Candidate], model: Option<&str>, now: DateTime
     }
     // Nothing measured to compare: spread by load, then by name.
     unknown.sort_unstable();
-    if let Some((_, name)) = unknown.first() {
+    if let Some((_, name, id)) = unknown.first() {
         return Pick::Chosen {
+            id: *id,
             name: (*name).to_owned(),
             headroom_pct: None,
             score: None,
@@ -247,6 +252,7 @@ pub fn pick_in_order(candidates: &[Candidate], model: Option<&str>, now: DateTim
             Err(reason) => blocked.push(reason),
             Ok(standing) => {
                 return Pick::Chosen {
+                    id: candidate.id,
                     name: candidate.name.clone(),
                     headroom_pct: standing.map(|s| s.headroom_pct),
                     score: standing.map(|s| s.score),

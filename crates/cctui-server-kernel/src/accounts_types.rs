@@ -323,6 +323,8 @@ pub enum ResolveError {
 /// One account the spawn could bind to, as the ranker sees it.
 #[derive(Debug, Clone)]
 pub struct Candidate {
+    /// What tells it apart: two owners may each have an account of this name.
+    pub id: Uuid,
     /// Account name — what a spawn binds and what the error/toast shows.
     pub name: String,
     /// Normalized usage windows for the credential that will actually serve.
@@ -363,6 +365,7 @@ pub enum Pick {
     /// sustainable rate it was ranked on and `resets_at` that window's reset. All `None`
     /// when the pick was made without usage data.
     Chosen {
+        id: Uuid,
         name: String,
         headroom_pct: Option<f64>,
         score: Option<f64>,
@@ -398,10 +401,39 @@ impl From<AddOnlyError> for PolicyError {
     }
 }
 
+/// An account a launch settled on.
+///
+/// Names are unique per owner only, so an account picked for the caller
+/// carries its id: its name could answer to another one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountRef {
+    /// `None` when all there is is the name the caller typed.
+    pub id: Option<Uuid>,
+    pub name: String,
+}
+
+impl AccountRef {
+    #[must_use]
+    pub const fn named(name: String) -> Self {
+        Self { id: None, name }
+    }
+
+    #[must_use]
+    pub const fn picked(id: Uuid, name: String) -> Self {
+        Self { id: Some(id), name }
+    }
+
+    /// What the mint functions take for this account: its id, else its name.
+    #[must_use]
+    pub fn key(&self) -> String {
+        self.id.map_or_else(|| self.name.clone(), |id| id.to_string())
+    }
+}
+
 /// The account to bind, plus the pool it must stay inside (if any).
 #[derive(Debug, PartialEq, Eq)]
 pub struct Bound {
-    pub account: String,
+    pub account: AccountRef,
     pub pool_id: Option<Uuid>,
 }
 

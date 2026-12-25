@@ -5,6 +5,7 @@ use crate::machine_spawn::MachineAccountContext;
 use axum::http::StatusCode;
 use cctui_proto::adapter::{AdapterId, PermissionMode, SessionSpec};
 use cctui_proto::api::{SpawnCapability, SpawnChildRequest, SpawnChildResponse};
+use cctui_server_kernel::accounts_types::AccountRef;
 use cctui_server_kernel::error::AppError;
 use uuid::Uuid;
 pub const AGENT_PROFILE_ENV: &str = "CCTUI_OPENCODE_AGENT";
@@ -113,12 +114,12 @@ pub async fn child_spawner(pool: &sqlx::PgPool, parent: &Parent) -> Uuid {
 /// its own gateway env under the same account for ITS family (a claude parent
 /// spawning an opencode child crosses families).
 #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
-async fn parent_account_name(
+async fn parent_account(
     state: &impl ChildExecutionContext,
     session_id: &str,
-) -> Option<String> {
-    sqlx::query_scalar(
-        "SELECT a.name FROM session_tokens st \
+) -> Option<AccountRef> {
+    let found: Option<(Uuid, String)> = sqlx::query_as(
+        "SELECT a.id, a.name FROM session_tokens st \
          JOIN account_providers ap ON ap.id = st.account_id \
          JOIN accounts a ON a.id = ap.account_id \
          WHERE st.session_id = $1 \
@@ -128,7 +129,8 @@ async fn parent_account_name(
     .fetch_optional(state.child_state().pool())
     .await
     .ok()
-    .flatten()
+    .flatten();
+    found.map(|(id, name)| AccountRef::picked(id, name))
 }
 
 /// The account a parent is bound to and the user it was bound for: a spawn
@@ -136,7 +138,7 @@ async fn parent_account_name(
 /// owns the session.
 #[derive(Debug, Clone)]
 pub struct ParentBinding {
-    pub account: String,
+    pub account: AccountRef,
     pub account_user: Uuid,
 }
 
@@ -151,7 +153,7 @@ pub async fn parent_binding(
     parent_session: &str,
     owner: Uuid,
 ) -> Option<ParentBinding> {
-    let account = parent_account_name(state, parent_session).await?;
+    let account = parent_account(state, parent_session).await?;
     let account_user =
         crate::hooks::DispatchMint::acting_user(state, parent_session, None).await.unwrap_or(owner);
     Some(ParentBinding { account, account_user })
@@ -159,7 +161,7 @@ pub async fn parent_binding(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Landing {
-    pub account: String,
+    pub account: AccountRef,
     /// Set when the parent's account lacked the family and a member of the
     /// parent's pool was elected instead.
     pub pool: Option<Uuid>,
@@ -194,20 +196,20 @@ pub async fn child_landing(
     let rows = crate::hooks::DispatchMint::account_provider_rows(
         state,
         binding.account_user,
-        &binding.account,
+        &binding.account.key(),
     )
     .await
     .map_err(|e| db_error("spawn-child: reading the parent's account", &e))?;
     let Some(rows) = rows else {
         return Err(refuse(
             family,
-            format_args!("the parent's account `{}` no longer exists", binding.account),
+            format_args!("the parent's account `{}` no longer exists", binding.account.name),
         ));
     };
     if rows.iter().any(|r| r.family() == family) {
         return Ok(Landing { account: binding.account.clone(), pool: None });
     }
-    let (account, label) = (&binding.account, family.label());
+    let (account, label) = (&binding.account.name, family.label());
     let missing = format!("the parent's account `{account}` has no {label} credential");
     let Some(pool_id) = parent_pool_id(state, parent_session).await else {
         return Err(refuse(
@@ -272,7 +274,7 @@ pub fn servable_model(
 async fn child_model(
     state: &impl ChildExecutionContext,
     account_user: Uuid,
-    account: &str,
+    account: &AccountRef,
     family: cctui_server_kernel::accounts_types::Family,
     adapter: &str,
     wanted: Option<&str>,
@@ -284,17 +286,18 @@ async fn child_model(
         let resolved = crate::hooks::DispatchMint::resolve_account_model(
             state,
             account_user,
-            account,
+            &account.key(),
             family,
             "",
         )
         .await;
         return Ok((!resolved.is_empty()).then_some(resolved));
     };
-    let rows = crate::hooks::DispatchMint::account_provider_rows(state, account_user, account)
-        .await
-        .map_err(|e| db_error("spawn-child: reading the child's account", &e))?
-        .unwrap_or_default();
+    let rows =
+        crate::hooks::DispatchMint::account_provider_rows(state, account_user, &account.key())
+            .await
+            .map_err(|e| db_error("spawn-child: reading the child's account", &e))?
+            .unwrap_or_default();
     let Some(row) = rows.iter().find(|r| r.family() == family) else {
         return Ok(Some(wanted.to_owned()));
     };
@@ -310,8 +313,9 @@ async fn child_model(
         deny(
             StatusCode::BAD_REQUEST,
             format!(
-                "the account `{account}` cannot serve model {wanted:?} for the {adapter} child: \
+                "the account `{}` cannot serve model {wanted:?} for the {adapter} child: \
                  its {} catalog does not list it",
+                account.name,
                 family.label()
             ),
         )
@@ -352,18 +356,18 @@ pub async fn child_account_env(
     let env = crate::hooks::DispatchMint::mint_session_env(
         state,
         binding.account_user,
-        &landing.account,
+        &landing.account.key(),
         family,
         child_key,
     )
     .await
     .map_err(|e| match e {
         cctui_server_kernel::accounts_types::MintSessionEnvError::NoAccount => {
-            refuse(family, format_args!("the account `{}` no longer exists", landing.account))
+            refuse(family, format_args!("the account `{}` no longer exists", landing.account.name))
         }
         cctui_server_kernel::accounts_types::MintSessionEnvError::NoProviderForFamily(f) => refuse(
             family,
-            format_args!("the account `{}` has no {} credential", landing.account, f.label()),
+            format_args!("the account `{}` has no {} credential", landing.account.name, f.label()),
         ),
         cctui_server_kernel::accounts_types::MintSessionEnvError::Db(err) => {
             db_error("spawn-child: minting the child's gateway env", &err)
@@ -374,7 +378,7 @@ pub async fn child_account_env(
     }
     tracing::info!(
         parent = %parent.session_id, child = %child_key, family = family.label(),
-        parent_account = %binding.account, account = %landing.account, pool = ?landing.pool,
+        parent_account = %binding.account.name, account = %landing.account.name, pool = ?landing.pool,
         "spawn-child: child bound"
     );
     Ok((env, model))

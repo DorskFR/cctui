@@ -1,16 +1,16 @@
 //! A provider 401 on an OAuth account is retried once with a refreshed token.
 use axum::body::{Body, Bytes};
 use axum::extract::Request;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::Response;
 use cctui_server_accounts::account_resolve::AccountResolutionContext;
 use cctui_server_accounts::gateway::Family;
-use cctui_server_accounts::gateway::credentials::{Account, CredentialContext};
+use cctui_server_accounts::gateway::credentials::{Account, CredentialContext, reload_account};
 use cctui_server_accounts::gateway::failover::FailoverContext;
 use cctui_server_accounts::gateway::limits::{LimitContext, OrphanSpamMap};
 use cctui_server_accounts::gateway::mint::MintContext;
 use cctui_server_accounts::gateway::proxy::{ProxyContext, ResponseTee, TraceSink, passthrough};
-use cctui_server_accounts::gateway::usage::{CachedUsage, UsageContext};
+use cctui_server_accounts::gateway::usage::{CachedUsage, UsageContext, fetch_openai_usage};
 use cctui_server_accounts::provider_status::ProviderStatusCache;
 use cctui_server_kernel::bus::{Bus, NoopTransport};
 use dashmap::DashMap;
@@ -23,6 +23,8 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 const KEY: [u8; 32] = [42; 32];
+const USAGE: &str = r#"{"rate_limit": {"primary_window": {"used_percent": 12.0},
+    "secondary_window": {"used_percent": 34.0}}, "rate_limit_reset_credits": {"credits": []}}"#;
 const BODY: &str = "{\"model\": \"gpt-fixture\",  \"input\": []}";
 
 #[derive(Clone)]
@@ -38,6 +40,7 @@ struct Resources {
     orphans: OrphanSpamMap,
     status: ProviderStatusCache,
     token_url: String,
+    usage_url: String,
 }
 impl CredentialContext for Host {
     fn pool(&self) -> &PgPool {
@@ -93,6 +96,9 @@ impl UsageContext for Host {
     }
     fn probe_url_permitted(&self, _: &str) -> Result<(), String> {
         Err("no probes".into())
+    }
+    fn openai_usage_url(&self) -> String {
+        self.0.usage_url.clone()
     }
     async fn usage_updated(&self, _: Uuid, _: String, _: Option<&Value>) {}
 }
@@ -206,9 +212,9 @@ impl Fixture {
         let upstream_calls = Arc::new(AtomicUsize::new(0));
         let accepts_fresh = Arc::new(AtomicBool::new(provider_accepts_fresh));
         let (tx, received) = tokio::sync::mpsc::unbounded_channel();
-        let upstream_app = axum::Router::new().fallback(axum::routing::post({
+        let upstream_app = axum::Router::new().fallback(axum::routing::any({
             let calls = upstream_calls.clone();
-            move |headers: HeaderMap, body: Bytes| {
+            move |method: Method, headers: HeaderMap, body: Bytes| {
                 calls.fetch_add(1, Ordering::SeqCst);
                 let bearer = headers
                     .get("authorization")
@@ -218,7 +224,9 @@ impl Fixture {
                 let ok = bearer == "Bearer fresh-access" && accepts_fresh.load(Ordering::SeqCst);
                 tx.send((bearer, body)).unwrap();
                 async move {
-                    if ok {
+                    if ok && method == Method::GET {
+                        (StatusCode::OK, USAGE)
+                    } else if ok {
                         (StatusCode::OK, "{\"output\": []}")
                     } else {
                         (StatusCode::UNAUTHORIZED, "{\"error\": \"token revoked\"}")
@@ -260,6 +268,7 @@ impl Fixture {
             orphans: DashMap::new(),
             status: ProviderStatusCache::default(),
             token_url: format!("{token_base}/token"),
+            usage_url: format!("{upstream}/usage"),
         }));
         let (provider, account, uid) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
         let db = &host.0.pool;
@@ -358,6 +367,46 @@ async fn a_second_provider_401_after_the_refresh_flags_the_account() {
 
     let reply = f.respond().await;
     assert_eq!(reply.headers()["x-cctui-auth-stage"], "provider-oauth");
-    assert_eq!(f.refreshes.load(Ordering::SeqCst), 1, "a flagged account is not refreshed again");
+    assert_eq!(
+        f.refreshes.load(Ordering::SeqCst),
+        1,
+        "a refused fresh token is not refreshed again"
+    );
     assert_eq!(f.upstream_calls.load(Ordering::SeqCst), 3, "nor replayed");
+}
+
+#[tokio::test]
+async fn an_account_flagged_without_a_refresh_still_recovers() {
+    let Some(f) = Fixture::new(true).await else { return };
+    f.host.0.reauth.insert(f.provider, ());
+    let reply = f.respond().await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    assert_eq!(f.refreshes.load(Ordering::SeqCst), 1);
+    assert!(!f.host.0.reauth.contains_key(&f.provider), "the flag goes with the recovery");
+}
+
+#[tokio::test]
+async fn a_usage_read_refreshes_a_revoked_token_instead_of_flagging() {
+    let Some(f) = Fixture::new(true).await else { return };
+    let acct = reload_account(&f.host, f.provider).await.unwrap();
+    let usage = fetch_openai_usage(&f.host, &acct, "chatgpt-acct").await.unwrap();
+    assert_eq!(usage["five_hour"]["utilization"], 12.0);
+    assert_eq!(f.refreshes.load(Ordering::SeqCst), 1);
+    assert_eq!(f.upstream_calls.load(Ordering::SeqCst), 2, "the refused read and its replay");
+    assert!(!f.host.0.reauth.contains_key(&f.provider));
+}
+
+#[tokio::test]
+async fn a_usage_read_refused_after_the_refresh_flags_once() {
+    let Some(f) = Fixture::new(false).await else { return };
+    for calls in [2, 3] {
+        let acct = reload_account(&f.host, f.provider).await.unwrap();
+        assert_eq!(
+            fetch_openai_usage(&f.host, &acct, "chatgpt-acct").await,
+            Err(StatusCode::UNAUTHORIZED)
+        );
+        assert!(f.host.0.reauth.contains_key(&f.provider));
+        assert_eq!(f.refreshes.load(Ordering::SeqCst), 1);
+        assert_eq!(f.upstream_calls.load(Ordering::SeqCst), calls);
+    }
 }
