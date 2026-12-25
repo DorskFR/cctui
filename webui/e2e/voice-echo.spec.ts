@@ -12,7 +12,7 @@ const USER_S = 3.2;
 test.use({ permissions: ['microphone'], launchOptions: { args: ['--autoplay-policy=no-user-gesture-required', '--js-flags=--liftoff-only'] } });
 test.skip(({ browserName }) => browserName !== 'chromium', 'one browser is enough for page-level audio');
 
-type Room = typeof globalThis & { say: (b64: string, gain: number, seconds?: number) => Promise<void>; echoing: number; toned: number };
+type Room = typeof globalThis & { say: (b64: string, gain: number, seconds?: number) => Promise<void>; echoing: number; toned: number; at: number; saidAt: number; now: () => number };
 
 /** A microphone in the same room as the speaker, with no echo cancellation:
  *  it hears whatever the page plays, `echo` times as loud, and `say`. */
@@ -44,8 +44,11 @@ function room(echo: number) {
 	};
 	g.say = async (b64, gain, seconds) => {
 		const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
-		source(await ctx.decodeAudioData(bytes.buffer), gain, 0).start(0, 0, seconds);
+		const src = source(await ctx.decodeAudioData(bytes.buffer), gain, 0);
+		g.saidAt = ctx.currentTime;
+		src.start(0, 0, seconds);
 	};
+	g.now = () => ctx.currentTime - g.saidAt;
 	g.echoing = 0;
 	g.toned = 0;
 	const start = AudioBufferSourceNode.prototype.start;
@@ -53,6 +56,7 @@ function room(echo: number) {
 		start.apply(this, args);
 		if (this.context === ctx || !this.buffer) return;
 		g.toned++;
+		g.at = g.now();
 		source(this.buffer, echo, 0.05).start();
 	};
 	const blobs = new Map<string, Blob>();
@@ -78,7 +82,9 @@ function room(echo: number) {
 
 /** Which seconds of `clip` are in `pcm` as recorded: the room only delays and
  *  scales them, so a stretch of the waveform matches itself and nothing else. */
+const scores: string[] = [];
 async function heardIn(page: Page, pcm: Buffer, clip: Buffer) {
+	page.on('console', (m) => m.text().startsWith('SCORE') && scores.push(m.text().slice(6)));
 	return page.evaluate(
 		async ([a, b]) => {
 			const RATE = 4000;
@@ -97,6 +103,7 @@ async function heardIn(page: Page, pcm: Buffer, clip: Buffer) {
 				const part = said.subarray(at, at + n);
 				const energy = part.reduce((e, v) => e + v * v, 0);
 				if (energy / n < 1e-4) continue;
+				let best = 0, where = 0;
 				for (let lag = 0; lag + n <= heard.length; lag++) {
 					let dot = 0;
 					let power = 1e-9;
@@ -104,11 +111,11 @@ async function heardIn(page: Page, pcm: Buffer, clip: Buffer) {
 						dot += part[i] * heard[lag + i];
 						power += heard[lag + i] * heard[lag + i];
 					}
-					if ((2 * dot * dot) / (energy * power) > 0.36) {
-						found.push(at / RATE);
-						break;
-					}
+					const score = (2 * dot * dot) / (energy * power);
+					if (score > best) [best, where] = [score, lag];
 				}
+				if (best > 0.36) found.push(at / RATE);
+				console.log('SCORE ' + at / RATE + ':' + best.toFixed(2) + '@' + (where / RATE).toFixed(2));
 			}
 			return found;
 		},
@@ -240,8 +247,13 @@ for (const mode of ['voice', 'whisper'] as const) {
 			await page.waitForTimeout(USER_S * 1000 - 200);
 			t.tell({ type: 'delivered', utterances: 5, sent: true });
 			await t.sentWhole();
-			t.save(`${mode}-tone-while-talking`);
-			expect((await t.heard(USER)).length).toBeGreaterThanOrEqual(5);
+			scores.length = 0;
+			const heard = await t.heard(USER);
+			await expect.poll(() => scores.length).toBeGreaterThanOrEqual(5);
+			const tone = await page.evaluate(() => (globalThis as Room).at.toFixed(2));
+			console.log('MEASURE', heard.length, 'tone', tone, 'sent', t.seconds().toFixed(2), scores.join(' '), t.said.filter((m) => m !== 'ping').join(','));
+			if (heard.length < 5) t.save(`failed-${test.info().repeatEachIndex}`);
+			expect(heard.length).toBeGreaterThanOrEqual(5);
 		});
 
 		test('a soft, short answer after a loud sentence is sent', async ({ page }) => {
