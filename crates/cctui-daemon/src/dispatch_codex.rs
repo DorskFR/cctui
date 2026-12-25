@@ -322,18 +322,7 @@ impl CodexDispatch {
             .await;
         }
         if let Some(usage) = &outcome.usage {
-            publish(
-                sink.as_ref(),
-                AdapterEvent::TokenUsage {
-                    local_id: session_id.to_owned(),
-                    message_id: format!("codex-dispatch:{session_id}"),
-                    input_tokens: usage["input_tokens"].as_u64().unwrap_or_default(),
-                    output_tokens: usage["output_tokens"].as_u64().unwrap_or_default(),
-                    cache_read_tokens: usage["cached_input_tokens"].as_u64().unwrap_or_default(),
-                    cache_creation_tokens: 0,
-                },
-            )
-            .await;
+            publish(sink.as_ref(), usage_event(session_id, usage)).await;
         }
         publish(
             sink.as_ref(),
@@ -488,6 +477,21 @@ fn toml_inline(value: &Value) -> String {
         }
         Value::Null => "\"\"".to_owned(),
         other => other.to_string(),
+    }
+}
+
+/// The `turn.completed` usage as an event. Its `input_tokens` includes cached
+/// input; subtract it, as the other codex paths do, or it is counted twice.
+fn usage_event(session_id: &str, usage: &Value) -> AdapterEvent {
+    let count = |key: &str| usage[key].as_u64().unwrap_or_default();
+    let cached = count("cached_input_tokens");
+    AdapterEvent::TokenUsage {
+        local_id: session_id.to_owned(),
+        message_id: format!("codex-dispatch:{session_id}"),
+        input_tokens: count("input_tokens").saturating_sub(cached),
+        output_tokens: count("output_tokens"),
+        cache_read_tokens: cached,
+        cache_creation_tokens: 0,
     }
 }
 
@@ -894,6 +898,26 @@ mod tests {
                 serde_json::from_str(&std::fs::read_to_string(&d.result_file).unwrap()).unwrap();
             assert_eq!(result["status"], if success { "success" } else { "failed" });
         }
+    }
+
+    #[test]
+    fn cached_input_is_not_counted_as_fresh_input_too() {
+        let usage = json!({
+            "input_tokens": 1_000_000, "cached_input_tokens": 900_000, "output_tokens": 5
+        });
+        let event = usage_event("s", &usage);
+        assert!(
+            matches!(
+                event,
+                AdapterEvent::TokenUsage {
+                    input_tokens: 100_000,
+                    output_tokens: 5,
+                    cache_read_tokens: 900_000,
+                    ..
+                }
+            ),
+            "{event:?}"
+        );
     }
 
     #[test]
