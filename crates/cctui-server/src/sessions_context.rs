@@ -183,6 +183,13 @@ impl SessionsAccounts for AppState {
         )
         .await
     }
+    async fn adopt_hook_policy(
+        &self,
+        launch_key: &str,
+        session_id: &str,
+    ) -> Result<(), sqlx::Error> {
+        cctui_server_accounts::hook_policy::adopt(&self.pool, launch_key, session_id).await
+    }
     async fn hook_policy_for_session(
         &self,
         session_id: &str,

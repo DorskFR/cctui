@@ -105,6 +105,11 @@ pub trait SessionsAccounts: Send + Sync + 'static {
         child_key: &str,
         spec: &mut SessionSpec,
     ) -> impl Future<Output = Result<SessionHookPolicy, PolicyError>> + Send;
+    fn adopt_hook_policy(
+        &self,
+        launch_key: &str,
+        session_id: &str,
+    ) -> impl Future<Output = Result<(), sqlx::Error>> + Send;
     fn hook_policy_for_session(
         &self,
         session_id: &str,

@@ -48,6 +48,9 @@ pub struct AppServerConfig {
     /// The hook rules the launch carried. Per-thread like `service_tier` and
     /// persisted with it, so a resume or fork re-sends them.
     pub hook_policy: Option<cctui_proto::hook_policy::HookPolicy>,
+    /// The record was rebuilt from codex's own state, which does not know what
+    /// the thread was launched with: `hook_policy` says nothing about it.
+    pub rebuilt: bool,
 }
 
 /// `codex_sandbox_fallback` in `daemon.toml`. Serialized because it rides
@@ -82,6 +85,7 @@ impl Default for AppServerConfig {
             model_catalog: true,
             sandbox_fallback: SandboxFallback::Error,
             hook_policy: None,
+            rebuilt: false,
         }
     }
 }

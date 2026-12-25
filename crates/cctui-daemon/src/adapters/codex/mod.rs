@@ -42,6 +42,9 @@ use app_server::{
     SessionCommand, SessionRegistry, route_or_prepare_resume, spawn_resumed_session,
 };
 use cctui_proto::diagnose::{CodexDiagnose, SessionDiagnose};
+use cctui_proto::hook_policy::{
+    HookPolicy, HookPolicyStatus, SessionHookPolicy, no_direct_harness_rule,
+};
 
 static LIVE: std::sync::Mutex<Option<LiveSessionRegistry>> = std::sync::Mutex::new(None);
 
@@ -918,17 +921,14 @@ enum DispatchOutcome {
 }
 
 /// A fork keeps every rule its parent thread ran under and adds its own.
-fn inherit_hook_policy(
-    parent: Option<cctui_proto::hook_policy::HookPolicy>,
-    own: Option<cctui_proto::hook_policy::HookPolicy>,
-) -> Option<cctui_proto::hook_policy::HookPolicy> {
+fn inherit_hook_policy(parent: Option<HookPolicy>, own: Option<HookPolicy>) -> Option<HookPolicy> {
     let mut rules = parent.map(|p| p.rules).unwrap_or_default();
     for rule in own.into_iter().flat_map(|p| p.rules) {
         if !rules.contains(&rule) {
             rules.push(rule);
         }
     }
-    (!rules.is_empty()).then_some(cctui_proto::hook_policy::HookPolicy { rules })
+    (!rules.is_empty()).then_some(HookPolicy { rules })
 }
 
 /// The key a fork's own context set is recorded under when its env is pulled
@@ -973,6 +973,12 @@ async fn dispatch(
             let context = if resume_needs_env_pull(&record.env) {
                 match resolve_launch(server, machine_key, local_id, &record.env).await {
                     Ok(launch) => {
+                        let asked = server.is_some() && machine_key.is_some();
+                        if let Err(err) =
+                            restore_hook_policy(&mut record.cfg, launch.hook_policy.as_ref(), asked)
+                        {
+                            return refuse_resume(events, local_id, &command, err).await;
+                        }
                         let settings = launch.settings;
                         skills = crate::plugins::resolve_session_skills(
                             server,
@@ -992,10 +998,7 @@ async fn dispatch(
                         launch.context
                     }
                     Err(err) => {
-                        tracing::error!(%local_id, %err, "codex resume: refusing env-less launch");
-                        let _ = events.send(failed_status(local_id, &err.to_string())).await;
-                        fail_command(events, &command, &err.to_string()).await;
-                        return DispatchOutcome::Handled(false);
+                        return refuse_resume(events, local_id, &command, &err.to_string()).await;
                     }
                 }
             } else {
@@ -1033,6 +1036,44 @@ async fn dispatch(
         }
         RouteAction::Missing => DispatchOutcome::Missing,
     }
+}
+
+async fn refuse_resume(
+    events: &mpsc::Sender<AdapterEvent>,
+    local_id: &str,
+    command: &SessionCommand,
+    error: &str,
+) -> DispatchOutcome {
+    tracing::error!(%local_id, %error, "codex resume: refused");
+    let _ = events.send(failed_status(local_id, error)).await;
+    fail_command(events, command, error).await;
+    DispatchOutcome::Handled(false)
+}
+
+/// The rules a resumed thread runs under: what the server recorded for its
+/// launch, and what this daemon still knows. A thread it knows nothing about
+/// does not resume while the server is silent, and without a record it gets the
+/// rule every launch carries.
+fn restore_hook_policy(
+    cfg: &mut AppServerConfig,
+    recorded: Option<&SessionHookPolicy>,
+    asked: bool,
+) -> Result<(), &'static str> {
+    if recorded.is_some_and(|r| r.status == Some(HookPolicyStatus::Applied) && r.rules.is_empty()) {
+        return Err("the server recorded an applied hook policy but served no rules");
+    }
+    if recorded.is_none() && asked && cfg.rebuilt {
+        return Err("the server did not say which hook rules this session runs under, so it was \
+                    not resumed without them; try again");
+    }
+    let recorded = recorded.map(|r| HookPolicy { rules: r.rules.clone() });
+    let mut policy = inherit_hook_policy(recorded, cfg.hook_policy.take());
+    if policy.is_none() && cfg.rebuilt && asked {
+        policy = Some(HookPolicy { rules: vec![no_direct_harness_rule()] });
+    }
+    cfg.hook_policy = policy;
+    cfg.rebuilt = false;
+    Ok(())
 }
 
 async fn fail_command(events: &mpsc::Sender<AdapterEvent>, cmd: &SessionCommand, error: &str) {
@@ -1273,7 +1314,7 @@ mod tests {
 
     #[test]
     fn a_fork_keeps_its_parents_hook_rules_and_adds_its_own() {
-        use cctui_proto::hook_policy::{HookEvent, HookPolicy, HookRule, ToolClass};
+        use cctui_proto::hook_policy::{HookEvent, HookRule, ToolClass};
         let rule = |command: &str| HookRule {
             event: HookEvent::PreToolUse,
             tool: ToolClass::Shell,

@@ -103,6 +103,25 @@ pub async fn record_for_session(
     Ok(())
 }
 
+/// Records the policy of the launch `launch_key` for `session_id` too: a harness
+/// that names its own forks runs them under an id the launch could not know.
+///
+/// # Errors
+/// The row could not be written.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+pub async fn adopt(pool: &PgPool, launch_key: &str, session_id: &str) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO session_hook_policies (session_id, policy, created_at) \
+         SELECT $2, policy, created_at FROM session_hook_policies WHERE session_id = $1 \
+         ON CONFLICT (session_id) DO NOTHING",
+    )
+    .bind(launch_key)
+    .bind(session_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// The policy the session's newest launch carried; empty when none did.
 ///
 /// # Errors

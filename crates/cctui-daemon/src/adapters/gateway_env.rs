@@ -182,6 +182,9 @@ pub struct LaunchEnv {
     /// Memory notes and the prompt template the server resolved for this
     /// session, already scoped. Rendered into the neutral launch preamble.
     pub context: Vec<cctui_proto::api::SessionContextItem>,
+    /// The server's record of the session's launch policy; `None` when the
+    /// server did not answer or predates it.
+    pub hook_policy: Option<cctui_proto::hook_policy::SessionHookPolicy>,
 }
 
 pub async fn resolve_launch(
@@ -201,8 +204,9 @@ pub async fn resolve_launch(
             let spawn_capability = resp.spawn_capability.clone();
             let plugins = resp.plugins.clone();
             let context = resp.context.clone();
+            let hook_policy = resp.hook_policy.clone();
             let env = launch_env_decision(adapter, local_id, &resp, hint, required_keys)?;
-            Ok(LaunchEnv { env, settings, spawn_capability, plugins, context })
+            Ok(LaunchEnv { env, settings, spawn_capability, plugins, context, hook_policy })
         }
         Err(e) => {
             refuse_on_timeout(adapter, local_id, &e)?;
