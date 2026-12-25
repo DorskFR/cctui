@@ -281,6 +281,8 @@ pub struct OpenCodeSession {
     oneshot: bool,
     saw_assistant: bool,
     in_flight: bool,
+    /// The sessions among `owned` that work on a turn, child sessions included.
+    working: HashSet<String>,
     rings: Arc<TrafficRings>,
     sse: Arc<SseStatus>,
     server_url: Option<String>,
@@ -323,6 +325,7 @@ impl OpenCodeSession {
             oneshot,
             saw_assistant: false,
             in_flight: false,
+            working: HashSet::new(),
             rings: Arc::new(TrafficRings::new(TRANSPORT_HTTP)),
             sse: Arc::new(SseStatus::default()),
             server_url: None,
@@ -648,7 +651,7 @@ impl OpenCodeSession {
         stream.abort();
         if self.in_flight {
             let text = "the daemon restarted for an update and ended the turn at work";
-            for id in &self.owned {
+            for id in self.owned.intersection(&self.working) {
                 self.emit_error(id, text).await;
                 let detail = "turn ended by a daemon update".to_owned();
                 self.send(status(id, Some("error".to_owned()), Some(detail), None)).await;
@@ -822,6 +825,7 @@ impl OpenCodeSession {
         match client.send_prompt(session_id, text, model, self.agent()).await {
             Ok(()) => {
                 self.in_flight = true;
+                self.working.insert(session_id.to_owned());
                 None
             }
             Err(err) => {
@@ -1007,6 +1011,7 @@ impl OpenCodeSession {
     /// its output is done, since `opencode serve` never exits on its own.
     async fn on_idle(&mut self, session_id: &str) -> bool {
         self.in_flight = false;
+        self.working.remove(session_id);
         self.check_version().await;
         // Sent before the oneshot bail-out so a child's last turn still
         // reports one.
@@ -1140,7 +1145,10 @@ impl OpenCodeSession {
                 })
                 .await;
             }
-            Signal::AssistantActive => self.saw_assistant = true,
+            Signal::AssistantActive => {
+                self.saw_assistant = true;
+                self.working.insert(session_id.to_owned());
+            }
             Signal::Usage(usage) => {
                 self.send(*usage).await;
             }
@@ -1150,6 +1158,7 @@ impl OpenCodeSession {
             Signal::TurnEnded => return self.on_idle(session_id).await,
             Signal::Failed(text) => {
                 self.in_flight = false;
+                self.working.remove(session_id);
                 self.degraded.remove(session_id);
                 self.emit_error(session_id, &text).await;
                 if self.oneshot {
@@ -2489,6 +2498,34 @@ mod tests {
 
         assert!(session.reexeced, "run() must not report the session ended");
         assert!(persist::load_from(&path).contains_key("ses_1"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_update_tells_only_the_sessions_at_work() {
+        let (mut session, mut rx, _client) = test_session(None);
+        session.owned = HashSet::from(["ses_1".to_owned(), "ses_child".to_owned()]);
+        session.on_signal("ses_1", Signal::AssistantActive).await;
+        session.on_signal("ses_child", Signal::AssistantActive).await;
+        session.on_signal("ses_child", Signal::TurnEnded).await;
+        session.in_flight = true;
+        while rx.try_recv().is_ok() {}
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("sleep 300")
+            .stdin(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let stream = tokio::spawn(std::future::pending::<()>());
+        session.on_reexec(&stream, &mut child).await;
+        let mut failed = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let AdapterEvent::Status { local_id, .. } = event {
+                failed.push(local_id);
+            }
+        }
+        assert_eq!(failed, ["ses_1"]);
     }
 
     #[tokio::test]
