@@ -104,8 +104,9 @@ Self-scoped list queries would additionally `UNION` shared-in rows.
 
 A POST that hands out a credential outliving a browser session (a key, a token,
 an enrolment, a rotated primary key, a new user), a PATCH that sets the scopes of
-an account or a key, and a DELETE that removes a passkey, is registered with `Routes::add_step_up`. A passkey or Cloudflare
-Access session that signed in more than 10 minutes ago gets a `403` with
+an account or a key (`can_dispatch` on `/admin/users/{id}` is one), and a DELETE
+that removes a passkey, is registered with `Routes::add_step_up`. A passkey or
+Cloudflare Access session that signed in more than 10 minutes ago gets a `403` with
 `"code": "step_up_required"`, whether its key came as cookie or as bearer. The
 web client answers with the passkey test (`/passkeys/test/*`), which marks the
 session as signed in afresh, and repeats the request. Other kinds of key are
