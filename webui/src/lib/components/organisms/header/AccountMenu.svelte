@@ -3,7 +3,7 @@
 	import { navigating, page } from '$app/state';
 	import { isNavActive } from '#lib/navItems.ts';
 	import { useMe, useVersion } from '#lib/queries/index.ts';
-	import { releaseChannel, versionLine } from '#lib/releaseChannel.ts';
+	import { offeredUpdate, releaseChannel, versionLine } from '#lib/releaseChannel.ts';
 	import { auth } from '#lib/auth.svelte.ts';
 	import { hasFeature } from '#lib/features.svelte.ts';
 	import { HELP_ROUTE } from '#lib/components/organisms/settings/settings.logic.ts';
@@ -21,7 +21,7 @@
 	const roleSuffix = $derived(
 		userRole && userRole.toLowerCase() !== userName.toLowerCase() ? userRole : ''
 	);
-	const latest = $derived(version.data?.latest_version ?? null);
+	const latest = $derived(offeredUpdate(version.data, __CLIENT_VERSION__));
 	const canUpdate = $derived(hasFeature('self_update'));
 	const srvVersion = $derived(version.data?.version);
 	const inSettings = $derived(
@@ -92,9 +92,9 @@
 	</Menu>
 </span>
 
-{#if updateOpen && canUpdate && version.data?.latest_version}
+{#if updateOpen && canUpdate && version.data && latest}
 	<UpdateModal
-		latestVersion={version.data.latest_version}
+		latestVersion={latest}
 		latestUrl={version.data.latest_url ?? version.data.repo_url}
 		selfUpdateReady={version.data.self_update_ready}
 		selfUpdateHook={version.data.self_update_hook}

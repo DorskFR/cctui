@@ -11,6 +11,11 @@
 //! `GET /version/changelog` can show what an update brings without the
 //! browser ever talking to GitHub itself.
 //!
+//! A release that changes only the web page ships the server of an earlier one,
+//! which keeps reporting its own version. The release says so in its
+//! [`SCOPE_ASSET`], and the probe passes it on as `server_version`: comparing
+//! tags alone would offer such an update forever.
+//!
 //! `POST /version/refresh` runs the same probe on demand (the webui's "check
 //! now" button in Settings), so a fresh answer doesn't require waiting out the
 //! interval or restarting the server; back-to-back clicks inside
@@ -36,11 +41,24 @@ const INTERVAL: Duration = Duration::from_hours(6);
 /// serves the answer already recorded.
 pub const MANUAL_COOLDOWN: Duration = Duration::from_mins(1);
 
+/// Release asset naming the server version a release contains.
+const SCOPE_ASSET: &str = "release-scope.json";
+
 /// The newest release seen upstream, only kept when newer than [`CURRENT`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LatestRelease {
     pub version: String,
     pub url: String,
+    /// The version its server reports. `None` when the release does not say.
+    pub server_version: Option<String>,
+}
+
+impl LatestRelease {
+    /// What the server reports once this release is deployed.
+    #[must_use]
+    pub fn serves(&self) -> &str {
+        self.server_version.as_deref().unwrap_or(&self.version)
+    }
 }
 
 #[derive(Default)]
@@ -82,6 +100,7 @@ impl UpdateCheck {
             published_at: None,
             draft: false,
             prerelease: false,
+            assets: Vec::new(),
         }])
         .await;
     }
@@ -91,11 +110,34 @@ impl UpdateCheck {
     /// release is kept as a note (newest first, at most [`MAX_NOTES`]).
     pub async fn record_all(&self, releases: Vec<GithubRelease>) {
         let notes = newer_notes(CURRENT, releases);
-        let latest =
-            notes.first().map(|n| LatestRelease { version: n.version.clone(), url: n.url.clone() });
+        let latest = notes.first().map(|n| LatestRelease {
+            version: n.version.clone(),
+            url: n.url.clone(),
+            server_version: None,
+        });
         *self.latest.write().await = latest;
         *self.notes.write().await = notes;
         *self.probed_at.write().await = Some(Instant::now());
+    }
+
+    /// Ask GitHub, and the newest release which server it contains.
+    async fn probe(&self, http: &reqwest::Client) -> Result<(), String> {
+        let releases = fetch_releases(http).await?;
+        let scopes = scope_urls(&releases);
+        self.record_all(releases).await;
+        let Some(latest) = self.newer().await else { return Ok(()) };
+        if let Some(url) = scopes.get(&latest.version)
+            && let Some(server_version) = fetch_scope(http, url).await
+        {
+            self.record_server_version(&latest.version, server_version).await;
+        }
+        Ok(())
+    }
+
+    async fn record_server_version(&self, release: &str, server_version: String) {
+        if let Some(latest) = self.latest.write().await.as_mut().filter(|l| l.version == release) {
+            latest.server_version = Some(server_version);
+        }
     }
 
     /// Probe now unless the last answer is younger than [`MANUAL_COOLDOWN`].
@@ -106,8 +148,7 @@ impl UpdateCheck {
         if self.probed_at.read().await.is_some_and(|at| at.elapsed() < MANUAL_COOLDOWN) {
             return Ok(false);
         }
-        let releases = fetch_releases(http).await?;
-        self.record_all(releases).await;
+        self.probe(http).await?;
         Ok(true)
     }
 }
@@ -139,6 +180,49 @@ pub struct GithubRelease {
     pub draft: bool,
     #[serde(default)]
     pub prerelease: bool,
+    #[serde(default)]
+    pub assets: Vec<GithubAsset>,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct GithubAsset {
+    pub name: String,
+    pub browser_download_url: String,
+}
+
+/// The [`SCOPE_ASSET`] of each release, by version.
+fn scope_urls(releases: &[GithubRelease]) -> std::collections::HashMap<String, String> {
+    releases
+        .iter()
+        .filter_map(|r| {
+            let asset = r.assets.iter().find(|a| a.name == SCOPE_ASSET)?;
+            Some((bare(&r.tag_name).to_owned(), asset.browser_download_url.clone()))
+        })
+        .collect()
+}
+
+fn bare(tag: &str) -> &str {
+    tag.trim().trim_start_matches('v')
+}
+
+async fn fetch_scope(http: &reqwest::Client, url: &str) -> Option<String> {
+    let resp = http
+        .get(url)
+        .header("User-Agent", format!("cctui/{CURRENT}"))
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .ok()?;
+    server_version_of(&resp.error_for_status().ok()?.text().await.ok()?)
+}
+
+/// The server version a [`SCOPE_ASSET`] names; `None` for one that predates the field.
+fn server_version_of(scope: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Scope {
+        server_version: Option<String>,
+    }
+    serde_json::from_str::<Scope>(scope).ok()?.server_version.filter(|v| !v.is_empty())
 }
 
 /// Published (non-draft, non-prerelease) releases strictly newer than
@@ -150,7 +234,7 @@ pub fn newer_notes(current: &str, releases: Vec<GithubRelease>) -> Vec<ReleaseNo
         .into_iter()
         .filter(|r| !r.draft && !r.prerelease)
         .filter_map(|r| {
-            let version = r.tag_name.trim().trim_start_matches('v').to_owned();
+            let version = bare(&r.tag_name).to_owned();
             is_newer(current, &version).then(|| ReleaseNote {
                 version,
                 url: r.html_url,
@@ -177,9 +261,8 @@ pub fn newer_notes(current: &str, releases: Vec<GithubRelease>) -> Vec<ReleaseNo
 pub async fn task(check: Arc<UpdateCheck>, http: reqwest::Client) {
     tokio::time::sleep(INITIAL_DELAY).await;
     loop {
-        match fetch_releases(&http).await {
-            Ok(releases) => {
-                check.record_all(releases).await;
+        match check.probe(&http).await {
+            Ok(()) => {
                 if let Some(l) = check.newer().await {
                     tracing::info!(current = CURRENT, latest = %l.version, "newer cctui release available");
                 } else {
@@ -219,7 +302,8 @@ fn parts(v: &str) -> Vec<u64> {
         .collect()
 }
 
-/// Strictly newer, comparing dotted numeric components (missing = 0).
+/// Strictly newer, comparing dotted numeric components (missing = 0). A release
+/// is newer than its own betas.
 #[must_use]
 pub fn is_newer(current: &str, candidate: &str) -> bool {
     let (cur, cand) = (parts(current), parts(candidate));
@@ -231,7 +315,11 @@ pub fn is_newer(current: &str, candidate: &str) -> bool {
             return want > have;
         }
     }
-    false
+    is_prerelease(current) && !is_prerelease(candidate)
+}
+
+fn is_prerelease(v: &str) -> bool {
+    v.split('+').next().unwrap_or("").contains('-')
 }
 
 #[cfg(test)]

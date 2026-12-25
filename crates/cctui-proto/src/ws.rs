@@ -290,6 +290,10 @@ pub enum DaemonFrameDown {
         run_id: uuid::Uuid,
         version: String,
         release_url: String,
+        /// What the server reports afterwards, when that is not `version`: a
+        /// release of the web page alone carries an earlier server.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        serves: Option<String>,
     },
     /// Sent only to daemons that report `harness`.
     PreviewOpened {
