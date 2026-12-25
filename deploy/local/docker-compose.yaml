@@ -1,14 +1,16 @@
 # Self-contained local cctui stack — pulls the published images and wires them
 # together. No source build required. Works on Linux and macOS (Docker Desktop /
-# OrbStack / colima).
+# OrbStack / colima). The images are linux/amd64: on an arm64 host set
+# DOCKER_DEFAULT_PLATFORM=linux/amd64.
 #
 #   make local/up
 #
 # The first `make local/up` writes deploy/local/.env with a random admin token
 # and vault key; the stack refuses to start without them. Open
-# http://localhost:8088 and log in with CCTUI_ADMIN_TOKENS from that file. The
-# server API is on http://localhost:8700. Both ports are published on loopback
-# only; set CCTUI_BIND_ADDR to expose them on another interface.
+# http://localhost:8088 and log in with CCTUI_ADMIN_TOKENS from that file: that
+# port serves the web UI and passes the API on. The server alone is on
+# http://localhost:8700. Both ports are published on loopback only; set
+# CCTUI_BIND_ADDR to expose them on another interface.
 #
 # The cctui-daemon is NOT containerised — it runs on your host so it can see your
 # real `claude`/`codex` binaries and working directories. See the README
@@ -53,8 +55,10 @@ services:
       # CCTUI_CF_ACCESS_ONLY: ${CCTUI_CF_ACCESS_ONLY:-false}
       # Encrypts stored provider credentials (hex, 32 bytes).
       CCTUI_VAULT_KEY: ${CCTUI_VAULT_KEY:?run make local/up to generate deploy/local/.env}
-      # Origin the daemon/clients reach this server at, from the host.
-      CCTUI_EXTERNAL_URL: ${CCTUI_EXTERNAL_URL:-http://localhost:8700}
+      # The one address of this cctui for browsers, daemons and sessions.
+      CCTUI_EXTERNAL_URL: ${CCTUI_EXTERNAL_URL:-http://localhost:8088}
+      # How many proxies in front of this stack append to X-Forwarded-For.
+      CCTUI_TRUSTED_PROXY_HOPS: ${CCTUI_TRUSTED_PROXY_HOPS:-0}
       # The UI origin, for the WS origin allowlist (403 otherwise).
       CCTUI_ALLOWED_ORIGINS: ${CCTUI_ALLOWED_ORIGINS:-http://localhost:8088,http://127.0.0.1:8088}
       # Always allowed on top of Settings > Instance > Allowed upstream hosts (docs/gateway-upstreams.md),
@@ -80,12 +84,11 @@ services:
     image: ${CCTUI_UI_IMAGE:-ghcr.io/dorskfr/cctui-ui:latest}
     depends_on:
       - cctui-server
-    # Same-origin /api proxy: the SPA's CSP blocks cross-origin apiBase.
     volumes:
       - ./config.js:/usr/share/nginx/html/config.js:ro
-      # Mounted as the template the image renders into conf.d/default.conf at
-      # start (a read-only mount over conf.d/default.conf would make that fail).
-      - ./nginx.conf:/etc/nginx/templates/default.conf.template:ro
+      # Same-origin proxy to the server: the SPA's CSP blocks a cross-origin apiBase.
+      - ./proxy.conf:/etc/nginx/cctui.d/proxy.conf:ro
+      - ./previews.conf:/etc/nginx/conf.d/previews.conf:ro
     ports:
       - "${CCTUI_BIND_ADDR:-127.0.0.1}:${CCTUI_UI_PORT:-8088}:8080"
     restart: unless-stopped

@@ -47,20 +47,22 @@ shows as a badge on the machine in **Settings → harness auto-update**.
 
 ## What cctui does when user namespaces are denied
 
-| Permission mode | Behaviour |
-| --- | --- |
-| `auto` | The spawn is **refused** with the fix message. Every command would fail. |
+| Permission mode     | Behaviour                                                                                             |
+| ------------------- | ----------------------------------------------------------------------------------------------------- |
+| `auto`              | The spawn is **refused** with the fix message. Every command would fail.                              |
 | `ask` (`untrusted`) | Proceeds. Each command is human-approved, and codex reruns a bwrap failure unsandboxed once approved. |
-| `yolo` | Unaffected — it asks for `danger-full-access`, so bubblewrap is not used. |
+| `yolo`              | Unaffected — it asks for `danger-full-access`, so bubblewrap is not used.                             |
 
 Refusing `auto` is the default because the alternative — silently running with
 no sandbox — is a security downgrade. Operators who want it can opt in per
-machine in `daemon.toml`:
+machine: Settings › Instance › Machines & harnesses › Machine adapters, **Edit
+config** of Codex:
 
-```toml
-[adapters.codex]
-codex_sandbox_fallback = "full-access"   # default: "error"
+```json
+{ "codex_sandbox_fallback": "full-access" }
 ```
+
+The default is `"error"`.
 
 Independently of the probe, if a command's output comes back as a `bwrap:`
 userns failure, the session gets a one-time notice — that covers a stale probe

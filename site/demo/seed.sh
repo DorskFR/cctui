@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Base fixture + marketing extras against the mkt-demo stack. Re-runnable.
+# Base fixture + extras against the mkt-demo stack. Re-runnable.
 #
 #   source site/demo/env.sh && bash site/demo/seed.sh
 set -euo pipefail
