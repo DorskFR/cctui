@@ -22,9 +22,10 @@ const HAND_OVER_LOOK: std::time::Duration = std::time::Duration::from_secs(1);
 const LONGEST_PAUSE: std::time::Duration = std::time::Duration::from_secs(5);
 /// Out of reach for this long, its user hears that the message waits.
 const SLOW: std::time::Duration = std::time::Duration::from_secs(5);
-/// How long a daemon that has the message may take to say how it went. One may
-/// queue it behind a turn at work.
-const RESULT_WAIT: std::time::Duration = std::time::Duration::from_mins(2);
+/// How long a daemon may take to say how a message went. A worker may have to
+/// be resumed first.
+const RESULT_WAIT: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 8 } else { 120 });
 const RESULT_LOOK: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl VoiceContext for AppState {
@@ -146,15 +147,14 @@ async fn store(
 
 /// The words of a kept message, for one looker at a time. It stays kept until
 /// it has arrived: a looker that dies leaves it to the next one. A message
-/// waits for those said to the session before it, unless they have left: only
-/// those are leased for longer than a minute.
+/// waits until those said to the session before it are over: one that has left
+/// may still have to be sent again.
 async fn lease(pool: &sqlx::PgPool, kept: Uuid) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar(
         "UPDATE voice_handovers k SET leased_until = now() + interval '1 minute' \
           WHERE k.id = $1 AND (k.leased_until IS NULL OR k.leased_until < now()) \
             AND NOT EXISTS (SELECT 1 FROM voice_handovers b \
-                 WHERE b.session_id = k.session_id AND b.created_at < k.created_at \
-                   AND (b.leased_until IS NULL OR b.leased_until <= now() + interval '1 minute')) \
+                 WHERE b.session_id = k.session_id AND b.created_at < k.created_at) \
          RETURNING k.content",
     )
     .bind(kept)
@@ -162,10 +162,10 @@ async fn lease(pool: &sqlx::PgPool, kept: Uuid) -> Result<Option<String>, sqlx::
     .await
 }
 
-/// The message has left, and its looker waits for the daemon's answer.
-async fn has_left(pool: &sqlx::PgPool, kept: Uuid) -> Result<(), sqlx::Error> {
+/// Its looker still waits for the daemon's answer.
+async fn renew(pool: &sqlx::PgPool, kept: Uuid) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE voice_handovers SET leased_until = now() + interval '90 seconds' WHERE id = $1",
+        "UPDATE voice_handovers SET leased_until = now() + interval '1 minute' WHERE id = $1",
     )
     .bind(kept)
     .execute(pool)
@@ -307,7 +307,8 @@ enum Outcome {
     Arrived,
     /// It has not left, or the link it left on is gone: to be sent again.
     Unreached,
-    /// Refused, or nobody knows; sending it again could make it two.
+    /// Refused, or nobody knows: only a daemon that keeps count of its replies
+    /// would not make it two.
     Lost,
 }
 
@@ -367,17 +368,17 @@ async fn result(
                 Err(RecvError::Closed) => return Ok(Outcome::Unreached),
             },
             _ = look.tick() => {
-                has_left(&state.pool, kept).await?;
+                renew(&state.pool, kept).await?;
                 if in_history(&state.pool, to, kept).await? {
                     return Ok(Outcome::Arrived);
                 }
-                let (relinked, heard) = link_since(&state.pool, to, at).await?;
-                if relinked {
+                if relinked(&state.pool, to, at).await? {
                     tracing::info!(session_id = %to, %id, "voice: the link was lost; sending again");
                     return Ok(Outcome::Unreached);
                 }
                 if Instant::now() >= deadline {
-                    return Ok(if heard { Outcome::Arrived } else { Outcome::Lost });
+                    tracing::warn!(session_id = %to, %id, "voice: nobody said how a message went");
+                    return Ok(Outcome::Lost);
                 }
             }
         }
@@ -396,28 +397,22 @@ async fn in_history(pool: &sqlx::PgPool, to: &str, kept: Uuid) -> Result<bool, s
     .await
 }
 
-/// Whether the daemon of `to` has connected anew since `at`, and whether it was
-/// heard of since. A connection is written down a moment after it takes
-/// commands, hence the second. The daemons that share the `dispatch` machine
-/// can't be told apart: nothing is known of them.
-async fn link_since(
-    pool: &sqlx::PgPool,
-    to: &str,
-    at: DateTime<Utc>,
-) -> Result<(bool, bool), sqlx::Error> {
-    let link: Option<(bool, bool)> = sqlx::query_as(
-        "SELECT EXISTS (SELECT 1 FROM events e WHERE e.machine_id = m.id AND e.kind = $3 \
-                          AND e.occurred_at > $2 + interval '1 second'), \
-                m.last_seen_at > $2 + interval '1 second' \
-           FROM sessions s JOIN machines m ON m.id = s.machine_uuid \
-          WHERE s.id = $1 AND m.kind <> 'dispatch'",
+/// Whether the daemon of `to` has connected anew since `at`. A connection is
+/// written down a moment after it takes commands, hence the second. The daemons
+/// that share the `dispatch` machine can't be told apart: nothing is known of
+/// them.
+async fn relinked(pool: &sqlx::PgPool, to: &str, at: DateTime<Utc>) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sessions s JOIN machines m ON m.id = s.machine_uuid \
+                          JOIN events e ON e.machine_id = m.id \
+                 WHERE s.id = $1 AND m.kind <> 'dispatch' AND e.kind = $3 \
+                   AND e.occurred_at > $2 + interval '1 second')",
     )
     .bind(to)
     .bind(at)
     .bind(cctui_server_kernel::events::kind::MACHINE_DAEMON_CONNECTED)
-    .fetch_optional(pool)
-    .await?;
-    Ok(link.unwrap_or_default())
+    .fetch_one(pool)
+    .await
 }
 
 /// Sees to it that a message is delivered once, or that `speaker` has it back.
@@ -735,7 +730,7 @@ mod tests {
         voice: &mut tokio::sync::broadcast::Receiver<VoiceEvent>,
         user: Uuid,
     ) -> VoiceFate {
-        let brief = std::time::Duration::from_secs(10);
+        let brief = std::time::Duration::from_secs(20);
         let fate = async {
             loop {
                 match voice.recv().await.unwrap() {
@@ -771,6 +766,43 @@ mod tests {
         assert_eq!(fate_of(&mut voice, s.ctx.user_id).await, VoiceFate::Arrived);
         assert_eq!(s.kept().await, 0);
         assert!(rx.try_recv().is_err(), "and not once more");
+    }
+
+    #[tokio::test]
+    async fn a_message_lost_with_the_link_still_goes_before_the_next_one() {
+        let _alone = SWEEPS.lock().await;
+        let Some(s) = spoken("voice_order").await else { return };
+        let ((conn, tx), mut rx) = s.link().await;
+        s.say("first").await;
+        next_reply(&mut rx).await.expect("it leaves");
+        s.state.bus.unregister_daemon(s.machine, conn, &tx);
+        drop((rx, tx));
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        let (_link, mut rx) = s.link().await;
+        s.say("second").await;
+        for words in ["first", "second"] {
+            let (id, text) = next_reply(&mut rx).await.expect("it leaves");
+            assert!(text.ends_with(words), "in the order they were said: {text}");
+            s.state.bus.publish_server(result_of(id, true));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sign_of_life_is_no_confirmation() {
+        let _alone = SWEEPS.lock().await;
+        let Some(s) = spoken("voice_silent").await else { return };
+        let mut voice = s.state.bus.subscribe_voice();
+        let (_link, mut rx) = s.link().await;
+        s.say("water the plants").await;
+        next_reply(&mut rx).await.expect("it leaves");
+        sqlx::query("UPDATE machines SET last_seen_at = now() + interval '1 minute' WHERE id = $1")
+            .bind(s.machine)
+            .execute(&s.state.pool)
+            .await
+            .unwrap();
+        let lost = VoiceFate::Lost { text: "water the plants".into() };
+        assert_eq!(fate_of(&mut voice, s.ctx.user_id).await, lost);
+        assert!(rx.try_recv().is_err(), "an older daemon would make it two");
     }
 
     #[tokio::test]

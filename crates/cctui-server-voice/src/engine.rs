@@ -4969,9 +4969,12 @@ mod tests {
     async fn a_kept_message_is_not_said_again_on_the_next_connection() {
         let id = Uuid::new_v4();
         let mock = Arc::new(Mock { echo: true, keeps: Some(id), ..Mock::default() });
-        let (dead, _) = resume(&mock, "c", 0).await;
+        let (mut dead, _) = resume(&mock, "c", 0).await;
         say(&dead, "One.").await;
         tokio::time::sleep(Duration::from_secs(5)).await;
+        let frames = dead.quiet().await;
+        assert!(frames.contains(&told(true, true)), "{frames:?}");
+        assert!(!frames.contains(&told(true, false)), "nobody has confirmed it: {frames:?}");
         let (_next, dealt) = resume(&mock, "c", 0).await;
         assert_eq!(dealt, 1, "it is the server's to deliver, confirmed or not");
         assert_eq!(Mock::log(&mock.sent).len(), 1);

@@ -100,7 +100,7 @@ pub async fn put_draft<S: SessionsContext>(
 }
 
 /// Puts `text` into the message field of `session_id`, below what is there.
-/// Twice changes nothing.
+/// A paragraph that is there already is not added again.
 pub async fn add_to_message(
     pool: &sqlx::PgPool,
     user_id: uuid::Uuid,
@@ -112,7 +112,8 @@ pub async fn add_to_message(
     sqlx::query(
         "INSERT INTO user_drafts (user_id, key, text, updated_at) VALUES ($1, $2, $3, now()) \
          ON CONFLICT (user_id, key) DO UPDATE SET updated_at = now(), text = CASE \
-           WHEN strpos(user_drafts.text, EXCLUDED.text) > 0 THEN user_drafts.text \
+           WHEN strpos(E'\\n\\n' || user_drafts.text || E'\\n\\n', \
+                       E'\\n\\n' || EXCLUDED.text || E'\\n\\n') > 0 THEN user_drafts.text \
            WHEN btrim(user_drafts.text) = '' THEN EXCLUDED.text \
            ELSE user_drafts.text || E'\\n\\n' || EXCLUDED.text END",
     )

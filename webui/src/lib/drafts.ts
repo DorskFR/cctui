@@ -55,12 +55,17 @@ export const drafts = {
 export const DRAFT_ADDED = 'cctui:draft-added';
 
 /** Puts words the user would miss into the message field of a session, below
- *  what is there. Twice changes nothing: the server may have done it already. */
+ *  what is there. A paragraph that is there already is not added again: the
+ *  server may have done it. */
 export function addToMessage(sessionId: string, text: string) {
 	const key = composerKey(sessionId);
 	const now = drafts.get(key);
-	if (now.includes(text)) return;
+	if (`\n\n${now}\n\n`.includes(`\n\n${text}\n\n`)) return;
 	drafts.set(key, now.trim() ? `${now}\n\n${text}` : text);
+	draftAdded(key);
+}
+
+export function draftAdded(key: string) {
 	window.dispatchEvent(new CustomEvent(DRAFT_ADDED, { detail: key }));
 }
 

@@ -33,6 +33,13 @@ describe('addToMessage', () => {
 		addToMessage('s1', 'water the plants');
 		expect(drafts.get(composerKey('s1'))).toBe('half a thought\n\nwater the plants');
 	});
+
+	it('does not take a "now" for the words "no"', () => {
+		drafts.set(composerKey('s1'), 'I know now');
+		addToMessage('s1', 'no');
+		addToMessage('s1', 'no');
+		expect(drafts.get(composerKey('s1'))).toBe('I know now\n\nno');
+	});
 });
 
 describe('clearSpawnSlot', () => {

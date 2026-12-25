@@ -123,7 +123,8 @@
 			if (!own && untrack(() => carriesDraft(from, id))) drafts.clear(composerKey(from));
 			else input = own;
 		}
-		drafts.set(composerKey(id), input);
+		// Writing what is there already would undo what the server has added since.
+		if (input !== drafts.get(composerKey(id))) drafts.set(composerKey(id), input);
 	});
 	$effect(() => {
 		const key = composerKey(session.id);
@@ -146,6 +147,7 @@
 		void serverDrafts.ready.then(() => {
 			const roamed = drafts.get(key);
 			if (roamed && untrack(() => input) === seeded) input = roamed;
+			void serverDrafts.refresh(key);
 		});
 	});
 
