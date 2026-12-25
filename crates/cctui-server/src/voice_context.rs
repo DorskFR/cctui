@@ -27,9 +27,10 @@ const SLOW: std::time::Duration = std::time::Duration::from_secs(5);
 const RESULT_WAIT: std::time::Duration =
     std::time::Duration::from_secs(if cfg!(test) { 8 } else { 120 });
 const RESULT_LOOK: std::time::Duration = std::time::Duration::from_secs(2);
-/// How long a daemon may hold a message its agent does not take. The result comes
-/// in the end, unless the session is archived or the machine never comes back.
-const HELD_WAIT: std::time::Duration = std::time::Duration::from_hours(1);
+/// Held by the daemon for this long, its user hears that the message still
+/// waits. It is not given back: the daemon would type it later all the same.
+const HELD_LONG: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 14 } else { 3600 });
 
 impl VoiceContext for AppState {
     async fn authorize_reply(&self, ctx: &AuthContext, session_id: &str) -> Result<(), AppError> {
@@ -275,7 +276,7 @@ async fn settle(state: &AppState, kept: &Kept) -> Result<Way, sqlx::Error> {
     let left = if kept.given_up || archived(&state.pool, &to).await? {
         Outcome::Lost
     } else {
-        send(state, &to, kept.id, content.clone()).await?
+        send(state, &to, kept, content.clone()).await?
     };
     match left {
         Outcome::Arrived => {
@@ -345,7 +346,7 @@ enum Outcome {
 async fn send(
     state: &AppState,
     to: &str,
-    kept: Uuid,
+    kept: &Kept,
     content: String,
 ) -> Result<Outcome, sqlx::Error> {
     use cctui_server_sessions::cold_hold;
@@ -353,15 +354,21 @@ async fn send(
     let mut calls = state.bus.subscribe_voice();
     let at: DateTime<Utc> = sqlx::query_scalar("SELECT now()").fetch_one(&state.pool).await?;
     let (content, taken) = cold_hold::fold(state, to, content).await;
-    let sent =
-        cctui_server_sessions::ws::dispatch_reply_as(state, to, content, None, Some(kept), kept)
-            .await;
+    let sent = cctui_server_sessions::ws::dispatch_reply_as(
+        state,
+        to,
+        content,
+        None,
+        Some(kept.id),
+        kept.id,
+    )
+    .await;
     let outcome = match sent {
         Ok(()) | Err(BusError::Unanswered) => {
             result(state, to, kept, at, &mut news, &mut calls).await
         }
         Err(err) => {
-            tracing::warn!(session_id = %to, id = %kept, %err, "voice: a message has not left yet");
+            tracing::warn!(session_id = %to, id = %kept.id, %err, "voice: a message has not left yet");
             Ok(Outcome::Unreached)
         }
     };
@@ -373,14 +380,14 @@ async fn send(
 async fn result(
     state: &AppState,
     to: &str,
-    kept: Uuid,
+    kept: &Kept,
     at: DateTime<Utc>,
     news: &mut Receiver<ServerFrame>,
     calls: &mut Receiver<VoiceEvent>,
 ) -> Result<Outcome, sqlx::Error> {
-    let id = kept.to_string();
+    let id = kept.id.to_string();
     let began = Instant::now();
-    let mut wait = RESULT_WAIT;
+    let (mut held, mut told) = (false, false);
     let mut look = tokio::time::interval(RESULT_LOOK);
     loop {
         tokio::select! {
@@ -391,7 +398,7 @@ async fn result(
                     if *command_id != id {
                         continue;
                     }
-                    if *ok || in_history(&state.pool, to, kept).await? {
+                    if *ok || in_history(&state.pool, to, kept.id).await? {
                         return Ok(Outcome::Arrived);
                     }
                     tracing::warn!(session_id = %to, %id, ?error, "voice: a message was refused");
@@ -401,30 +408,54 @@ async fn result(
                 Err(RecvError::Closed) => return Ok(Outcome::Unreached),
             },
             call = calls.recv() => {
-                if matches!(call, Ok(VoiceEvent::Held { id }) if id == kept) {
-                    wait = HELD_WAIT;
-                }
+                held |= matches!(call, Ok(VoiceEvent::Held { id }) if id == kept.id);
             }
             _ = look.tick() => {
-                renew(&state.pool, kept).await?;
-                if in_history(&state.pool, to, kept).await? {
+                renew(&state.pool, kept.id).await?;
+                if in_history(&state.pool, to, kept.id).await? {
                     return Ok(Outcome::Arrived);
                 }
                 if relinked(&state.pool, to, at).await? {
                     tracing::info!(session_id = %to, %id, "voice: the link was lost; sending again");
                     return Ok(Outcome::Unreached);
                 }
-                // Nothing more is said of a message whose session was closed under it.
-                if wait == HELD_WAIT && archived(&state.pool, to).await? {
-                    return Ok(Outcome::Lost);
-                }
-                if began.elapsed() >= wait {
+                if held {
+                    if deserted(&state.pool, to, at).await? {
+                        tracing::warn!(session_id = %to, %id, "voice: nobody holds a message now");
+                        return Ok(Outcome::Lost);
+                    }
+                    if !told && began.elapsed() >= HELD_LONG {
+                        told = true;
+                        tell(state, kept, to, VoiceFate::Waiting);
+                    }
+                } else if began.elapsed() >= RESULT_WAIT {
                     tracing::warn!(session_id = %to, %id, "voice: nobody said how a message went");
                     return Ok(Outcome::Lost);
                 }
             }
         }
     }
+}
+
+/// Whether no result can come any more of a message the daemon of `to` holds
+/// since `at`: its session was stopped or archived, or its machine has been out
+/// of reach for two minutes.
+async fn deserted(pool: &sqlx::PgPool, to: &str, at: DateTime<Utc>) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sessions s LEFT JOIN machines m ON m.id = s.machine_uuid \
+                 WHERE s.id = $1 \
+                   AND (s.status = 'archived' \
+                        OR (m.kind <> 'dispatch' \
+                            AND m.last_seen_at < now() - interval '2 minutes') \
+                        OR EXISTS (SELECT 1 FROM events e \
+                                    WHERE e.session_id = s.id AND e.kind = $3 \
+                                      AND e.occurred_at > $2)))",
+    )
+    .bind(to)
+    .bind(at)
+    .bind(cctui_server_kernel::events::kind::SESSION_KILLED)
+    .fetch_one(pool)
+    .await
 }
 
 /// The result of a command is news for whoever listens at the time; the turn it
@@ -919,6 +950,52 @@ mod tests {
         tokio::time::sleep(RESULT_WAIT + RESULT_LOOK * 2).await;
         assert_eq!(s.kept().await, 1, "still with the daemon");
         s.state.bus.publish_server(result_of(command, true));
+        assert_eq!(fate_of(&mut voice, s.ctx.user_id).await, VoiceFate::Arrived);
+    }
+
+    /// No result comes of a held message once its session is stopped or its machine is gone.
+    #[tokio::test]
+    async fn a_held_message_nobody_can_deliver_goes_back_soon() {
+        use cctui_server_kernel::events::{Actor, Event, kind, record_now};
+        let _alone = SWEEPS.lock().await;
+        for stopped in [true, false] {
+            let Some(s) = spoken("voice_held_deserted").await else { return };
+            let mut voice = s.state.bus.subscribe_voice();
+            let (_link, mut rx) = s.link().await;
+            s.say("water the plants").await;
+            let (id, _) = next_reply(&mut rx).await.expect("it leaves");
+            s.state.bus.publish_voice(VoiceEvent::Held { id });
+            if stopped {
+                let killed = Event::new(kind::SESSION_KILLED, Actor::User(s.ctx.user_id));
+                record_now(&s.state.pool, &s.state.bus, killed.session(&s.session)).await.unwrap();
+            } else {
+                sqlx::query(
+                    "UPDATE machines SET last_seen_at = now() - interval '3 minutes' WHERE id = $1",
+                )
+                .bind(s.machine)
+                .execute(&s.state.pool)
+                .await
+                .unwrap();
+            }
+            let given_back =
+                tokio::time::timeout(RESULT_WAIT * 3 / 4, fate_of(&mut voice, s.ctx.user_id));
+            let lost = VoiceFate::Lost { text: "water the plants".into() };
+            assert_eq!(given_back.await.expect("soon"), lost, "stopped: {stopped}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_held_for_long_is_said_to_wait_and_not_given_back() {
+        let _alone = SWEEPS.lock().await;
+        let Some(s) = spoken("voice_held_long").await else { return };
+        let mut voice = s.state.bus.subscribe_voice();
+        let (_link, mut rx) = s.link().await;
+        s.say("water the plants").await;
+        let (id, _) = next_reply(&mut rx).await.expect("it leaves");
+        s.state.bus.publish_voice(VoiceEvent::Held { id });
+        assert_eq!(fate_of(&mut voice, s.ctx.user_id).await, VoiceFate::Waiting);
+        assert_eq!(s.kept().await, 1, "the daemon may still type it");
+        s.state.bus.publish_server(result_of(id, true));
         assert_eq!(fate_of(&mut voice, s.ctx.user_id).await, VoiceFate::Arrived);
     }
 
