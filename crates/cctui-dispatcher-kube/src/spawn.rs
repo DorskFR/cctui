@@ -77,6 +77,19 @@ const ANNOTATION_SESSION_ID: &str = "cctui.dev/session-id";
 /// a ref reaching pod env could be resolved by cluster machinery into the worker.
 const SECRET_REF_PREFIXES: [&str; 3] = ["vault:", "bao:", "k8s:"];
 
+/// Every worker env var a dispatch itself puts in the Job; all other env of the
+/// worker container is the profile's.
+const PER_RUN_ENV: [&str; 8] = [
+    "SESSION_ID",
+    "TASK_ID",
+    "TASK_PAYLOAD_JSON",
+    "CCTUI_URL",
+    "TASK_NAME",
+    "REPLY_URL",
+    "CCTUI_MACHINE_KEY",
+    "CCTUI_DISPATCH_ID",
+];
+
 /// The per-run env of one dispatch, split into what may sit in the Job spec
 /// and what only the server may hand out.
 struct RunEnv {
@@ -944,7 +957,8 @@ impl Spawner {
 
     /// Rebuild a Job from the current profile, preserving its dispatch identity:
     /// the same name, `cctui.dev/*` labels and annotations, suspend state, Job
-    /// mechanics, and the literal per-run env the dispatch carried.
+    /// mechanics, and the literal per-run env ([`PER_RUN_ENV`]) the dispatch
+    /// carried. All other env is the current profile's.
     /// Cluster-owned metadata (`batch.kubernetes.io/*`) is dropped — the Job
     /// controller re-stamps it. `valueFrom` env comes from the profile only, so
     /// a reference the profile has dropped cannot survive the rebuild.
@@ -970,6 +984,7 @@ impl Spawner {
             .find(|c| c.name == old_worker)
             .into_iter()
             .flat_map(|c| c.env.iter().flatten())
+            .filter(|e| PER_RUN_ENV.contains(&e.name.as_str()))
             .filter_map(|e| Some((e.name.clone(), e.value.clone()?)))
             .collect();
 
@@ -2438,6 +2453,43 @@ mod tests {
         let v = build("lean", &lean_profile(), &s);
         assert!(env_value(&v, "CCTUI_PREFLIGHT_MODE").is_none());
         assert!(env_value(&v, "CCTUI_PREFLIGHT_DENY").is_none());
+    }
+
+    #[test]
+    fn a_rebuild_takes_all_but_the_per_run_env_from_the_current_profile() {
+        let queued_under: WorkerProfileSpec = serde_json::from_value(json!({
+            "image": "example.com/worker:1",
+            "env": [
+                { "name": "API_URL", "value": "https://old.example.com" },
+                { "name": "DROPPED", "value": "1" }
+            ],
+            "preflight": { "mode": "off" }
+        }))
+        .unwrap();
+        let current: WorkerProfileSpec = serde_json::from_value(json!({
+            "image": "example.com/worker:2",
+            "env": [{ "name": "API_URL", "value": "https://new.example.com" }]
+        }))
+        .unwrap();
+        let s = spec("sess-edit", json!({ "name": "triage", "flow": "review" }));
+        let old = queued_job("lean", &queued_under, &s);
+        let v = serde_json::to_value(Spawner::rebuild_job(&old, &current).unwrap()).unwrap();
+
+        assert_eq!(env_value(&v, "API_URL").as_deref(), Some("https://new.example.com"));
+        assert_eq!(env_value(&v, "DROPPED"), None);
+        assert_eq!(env_value(&v, "CCTUI_PREFLIGHT_MODE"), None, "unset enforces again");
+
+        let old = serde_json::to_value(&old).unwrap();
+        for name in PER_RUN_ENV {
+            let sent = env_value(&old, name);
+            assert!(sent.is_some(), "{name} is set by a dispatch");
+            assert_eq!(env_value(&v, name), sent, "{name} survives the rebuild");
+        }
+        let profile_env = ["API_URL", "DROPPED", "CCTUI_PREFLIGHT_MODE"];
+        for entry in worker_env(&old) {
+            let name = entry["name"].as_str().unwrap();
+            assert!(PER_RUN_ENV.contains(&name) || profile_env.contains(&name), "{name}");
+        }
     }
 
     #[test]
