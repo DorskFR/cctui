@@ -2,6 +2,8 @@
 //! the session-scoped routes. Depends only on the kernel: calls into other
 //! domains go through the [`ports`] traits the host implements.
 
+#![recursion_limit = "256"]
+
 pub mod auto_archive;
 pub mod auto_blocks;
 pub mod auto_followup;
