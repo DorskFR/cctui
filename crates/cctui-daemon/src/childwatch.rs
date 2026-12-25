@@ -385,6 +385,14 @@ impl WatchHandle {
         self.watch.snapshot_of(&self.key, Some(self.generation))
     }
 
+    /// The child took the follow-up of [`ChildWatch::register_follow_up`]: from
+    /// here on this is its watch, and the one it had is superseded.
+    pub fn take_over(&self) {
+        let Ok(mut watches) = self.watch.watches.lock() else { return };
+        let Ok(mut proposed) = self.watch.proposed.lock() else { return };
+        watches.extend(proposed.remove(&self.generation).unwrap_or_default());
+    }
+
     /// Wait for the next observed change, or until `timeout` elapses.
     pub async fn changed(&self, timeout: Duration) {
         let _ = tokio::time::timeout(timeout, self.notify.notified()).await;
@@ -404,6 +412,10 @@ const UNCLAIMED_BIND_TTL: Duration = Duration::from_mins(5);
 #[derive(Default)]
 pub struct ChildWatch {
     watches: Mutex<HashMap<String, Watch>>,
+    /// Watches of follow-ups the server has not taken yet, by generation. They
+    /// see every event, and leave the child's own watch as it is.
+    /// Whoever holds it never waits for `watches`.
+    proposed: Mutex<HashMap<u64, HashMap<String, Watch>>>,
     generations: std::sync::atomic::AtomicU64,
     /// `spawn_key → (local_id, seen)` binds that arrived before `register`.
     /// Locked only while `watches` is held.
@@ -434,19 +446,30 @@ impl ChildWatch {
     /// [`Self::register_bound`] for a follow-up `prompt`: a turn already in
     /// flight (a peer message, a queued prompt) cannot answer it; only the turn
     /// its own user message opens can.
+    ///
+    /// The child's present watch stands until [`WatchHandle::take_over`]: a
+    /// follow-up the server refuses must not end the follow of a running turn.
     pub fn register_follow_up(self: &Arc<Self>, key: &str, prompt: &str) -> WatchHandle {
-        self.insert(
-            key,
-            WatchState {
-                local_id: Some(key.to_owned()),
-                awaiting_prompt: Some(prompt_head(prompt)),
-                ..WatchState::default()
-            },
-        )
+        let state = WatchState {
+            local_id: Some(key.to_owned()),
+            awaiting_prompt: Some(prompt_head(prompt)),
+            ..WatchState::default()
+        };
+        let (watch, handle) = self.watch_of(key, state);
+        let own = HashMap::from([(key.to_owned(), watch)]);
+        self.proposed.lock().unwrap().insert(handle.generation, own);
+        handle
+    }
+
+    fn watch_of(self: &Arc<Self>, key: &str, state: WatchState) -> (Watch, WatchHandle) {
+        let notify = Arc::new(Notify::new());
+        let generation = self.generations.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let watch =
+            Watch { state, registered_at: Instant::now(), notify: notify.clone(), generation };
+        (watch, WatchHandle { key: key.to_owned(), watch: self.clone(), notify, generation })
     }
 
     fn insert(self: &Arc<Self>, key: &str, mut state: WatchState) -> WatchHandle {
-        let notify = Arc::new(Notify::new());
         let mut watches = self.watches.lock().unwrap();
         let mut unclaimed = self.unclaimed.lock().unwrap();
         if let Some((local_id, _)) = unclaimed.remove(key)
@@ -455,12 +478,10 @@ impl ChildWatch {
             state.local_id = Some(local_id);
         }
         drop(unclaimed);
-        let generation = self.generations.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let watch =
-            Watch { state, registered_at: Instant::now(), notify: notify.clone(), generation };
+        let (watch, handle) = self.watch_of(key, state);
         watches.insert(key.to_owned(), watch);
         drop(watches);
-        WatchHandle { key: key.to_owned(), watch: self.clone(), notify, generation }
+        handle
     }
 
     fn remove(&self, key: &str, generation: u64) {
@@ -468,6 +489,8 @@ impl ChildWatch {
         if watches.get(key).is_some_and(|w| w.generation == generation) {
             watches.remove(key);
         }
+        self.proposed.lock().unwrap().remove(&generation);
+        drop(watches);
     }
 
     #[cfg(test)]
@@ -478,7 +501,11 @@ impl ChildWatch {
     #[allow(clippy::significant_drop_tightening)]
     fn snapshot_of(&self, key: &str, generation: Option<u64>) -> Option<ChildSnapshot> {
         let guard = self.watches.lock().ok()?;
-        let w = guard.get(key).filter(|w| generation.is_none_or(|g| w.generation == g))?;
+        let proposed = self.proposed.lock().ok()?;
+        let w = guard
+            .get(key)
+            .filter(|w| generation.is_none_or(|g| w.generation == g))
+            .or_else(|| proposed.get(&generation?)?.get(key))?;
         Some(ChildSnapshot {
             local_id: w.state.local_id.clone(),
             final_text: w.state.final_text.clone(),
@@ -520,45 +547,68 @@ impl ChildWatch {
     /// the hook socket rather than as an adapter event. No-op for a session
     /// nothing is watching.
     pub fn note_turn_end(&self, local_id: &str) {
-        let Ok(mut guard) = self.watches.lock() else { return };
-        if let Some(w) = find_mut(&mut guard, local_id) {
-            w.state.turn_end_at = Some(Instant::now());
-            w.notify.notify_waiters();
-        }
+        self.each(|watches| {
+            if let Some(w) = find_mut(watches, local_id) {
+                w.state.turn_end_at = Some(Instant::now());
+                w.notify.notify_waiters();
+            }
+        });
+    }
+
+    /// Run `f` on the children's watches and on each proposed one. Both locks
+    /// are held throughout, so a watch that takes over misses nothing.
+    #[allow(clippy::significant_drop_tightening)]
+    fn each(&self, mut f: impl FnMut(&mut HashMap<String, Watch>)) {
+        let Ok(mut watches) = self.watches.lock() else { return };
+        let Ok(mut proposed) = self.proposed.lock() else { return };
+        f(&mut watches);
+        proposed.values_mut().for_each(f);
     }
 
     /// The server says that `local_id` had a prompt open when its follow-up was
     /// sent. This watch began too late to see it.
     pub fn note_prompt_open(&self, local_id: &str) {
-        let Ok(mut guard) = self.watches.lock() else { return };
-        if let Some(w) = find_mut(&mut guard, local_id) {
-            w.state.prompt_open = true;
-            w.notify.notify_waiters();
-        }
+        self.each(|watches| {
+            if let Some(w) = find_mut(watches, local_id) {
+                w.state.prompt_open = true;
+                w.notify.notify_waiters();
+            }
+        });
     }
 
     /// The adapter lists one of `ids` as a live process. Not activity: a hookless
     /// or idle worker is alive without producing anything.
     pub fn note_alive(&self, ids: &[&str]) {
-        let Ok(mut guard) = self.watches.lock() else { return };
         let now = Instant::now();
-        for (key, w) in guard.iter_mut() {
-            let id = w.state.local_id.as_deref();
-            if ids.iter().any(|i| *i == key.as_str() || Some(*i) == id) {
-                w.state.alive_at = Some(now);
+        self.each(|watches| {
+            for (key, w) in watches {
+                let id = w.state.local_id.as_deref();
+                if ids.iter().any(|i| *i == key.as_str() || Some(*i) == id) {
+                    w.state.alive_at = Some(now);
+                }
             }
-        }
+        });
     }
 
     /// Feed one adapter event. Cheap while nothing is being watched: only a
     /// `SessionStarted` is kept, for a watch registered just after it.
-    #[allow(clippy::cognitive_complexity, clippy::match_same_arms)]
     pub fn observe(&self, event: &AdapterEvent) {
-        let Ok(mut guard) = self.watches.lock() else { return };
-        if guard.is_empty() && !matches!(event, AdapterEvent::SessionStarted { .. }) {
+        // A follow-up names a session that has started already.
+        if matches!(event, AdapterEvent::SessionStarted { .. }) {
+            if let Ok(mut watches) = self.watches.lock() {
+                self.feed(&mut watches, event);
+            }
             return;
         }
-        let watches = &mut *guard;
+        self.each(|watches| {
+            if !watches.is_empty() {
+                self.feed(watches, event);
+            }
+        });
+    }
+
+    #[allow(clippy::cognitive_complexity, clippy::match_same_arms)]
+    fn feed(&self, watches: &mut HashMap<String, Watch>, event: &AdapterEvent) {
         match event {
             AdapterEvent::SessionStarted { local_id, meta } => {
                 self.on_started(watches, local_id, &meta.extra);
@@ -2003,6 +2053,27 @@ mod tests {
         drop(old);
         assert!(new.snapshot().is_some(), "dropping the stale handle removed the newer watch");
         drop(new);
+        assert!(watch.snapshot("child-1").is_none());
+    }
+
+    #[test]
+    fn a_follow_up_leaves_the_running_watch_alone_until_it_takes_over() {
+        let watch = Arc::new(ChildWatch::default());
+        let running = watch.register_bound("child-1");
+        let refused = watch.register_follow_up("child-1", "say ping");
+        let taken = watch.register_follow_up("child-1", "say pong");
+        watch.observe(&msg_stopping("child-1", "the first answer", "end_turn"));
+        assert_eq!(finished(&running).unwrap().final_text.as_deref(), Some("the first answer"));
+        drop(refused);
+        assert!(running.snapshot().is_some(), "a refused follow-up ended the running follow");
+
+        watch.observe(&msg("child-1", "user", "say pong"));
+        taken.take_over();
+        assert!(running.snapshot().is_none());
+        drop(running);
+        watch.observe(&msg_stopping("child-1", "pong", "end_turn"));
+        assert_eq!(finished(&taken).unwrap().final_text.as_deref(), Some("pong"));
+        drop(taken);
         assert!(watch.snapshot("child-1").is_none());
     }
 
