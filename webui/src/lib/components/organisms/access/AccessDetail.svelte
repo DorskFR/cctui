@@ -257,6 +257,7 @@
 					mintHelp={isAdmin ? undefined : m.access_key_self_help()}
 					canMint={canManageKeys && !user.revoked_at}
 					canManage={isAdmin && !user.revoked_at}
+					canRevoke={canManageKeys && !user.revoked_at}
 					{onsecret}
 				/>
 			{:else if id === 'machines'}

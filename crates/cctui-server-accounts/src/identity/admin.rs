@@ -283,12 +283,58 @@ pub async fn revoke_machine<S: IdentityContext>(
     let owner = machine_owner(state.pool(), id).await?;
     let mut tx = state.pool().begin().await?;
     let caller = admin_caller(&mut tx, &ctx, &headers, owner).await?;
+    retire_machine(&state, tx, &caller, owner, id).await
+}
+
+/// Revoke one of the caller's own machines.
+///
+/// `DELETE /machines/{machine_id}` has the effect of the admin's revoke. A
+/// machine of somebody else is not found, whoever asks: an admin has its own
+/// route for those.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, machine_id = %id))]
+pub async fn revoke_own_machine<S: IdentityContext>(
+    State(state): State<S>,
+    Extension(ctx): Extension<AuthContext>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<StatusCode, AppError> {
+    require_human(state.pool(), &ctx).await?;
+    let owner = ctx.user_id;
+    let kind: Option<String> = sqlx::query_scalar(
+        "SELECT kind FROM machines WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL",
+    )
+    .bind(id)
+    .bind(owner)
+    .fetch_optional(state.pool())
+    .await?;
+    match kind.as_deref() {
+        None => return Err(AppError::not_found("machine not found")),
+        Some("dispatch") => {
+            return Err(AppError::conflict(
+                "this row stands for your dispatched workers: it has no key to revoke",
+            ));
+        }
+        Some(_) => {}
+    }
+    let mut tx = state.pool().begin().await?;
+    let caller = person_caller(&mut tx, &ctx, &headers, owner).await?;
+    retire_machine(&state, tx, &caller, owner, id).await
+}
+
+/// End `owner`'s machine and its keys for a caller holding every scope of them.
+async fn retire_machine<S: IdentityContext>(
+    state: &S,
+    mut tx: sqlx::Transaction<'static, sqlx::Postgres>,
+    caller: &LockedCaller,
+    owner: Uuid,
+    id: Uuid,
+) -> Result<StatusCode, AppError> {
     let machine = key_authority::lock_machine(&mut tx, id).await?.filter(|m| !m.revoked);
     let Some(machine) = machine else {
         return Err(AppError::new(StatusCode::NOT_FOUND, "machine not found"));
     };
     let held = machine_scopes(&mut tx, owner, &machine).await?;
-    if !may_issue(&caller, owner, &held) {
+    if !may_issue(caller, owner, &held) {
         return Err(AppError::new(StatusCode::FORBIDDEN, WIDER));
     }
     sqlx::query("UPDATE machines SET revoked_at = now() WHERE id = $1")
@@ -307,7 +353,7 @@ pub async fn revoke_machine<S: IdentityContext>(
         state.bus(),
         cctui_server_kernel::events::Event::new(
             cctui_server_kernel::events::kind::MACHINE_REVOKED,
-            cctui_server_kernel::events::Actor::User(ctx.user_id),
+            cctui_server_kernel::events::Actor::User(caller.user_id),
         )
         .severity(cctui_server_kernel::events::Severity::Warn)
         .machine(id),

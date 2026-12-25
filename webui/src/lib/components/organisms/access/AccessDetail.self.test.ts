@@ -97,7 +97,7 @@ describe('AccessDetail, a plain user on their own page', () => {
 
 		expect(byLabel(m.users_mint_key())).toBeDefined();
 		expect(byLabel(m.access_edit_scopes())).toBeUndefined();
-		expect(byLabel(m.users_revoke_key())).toBeUndefined();
+		expect(byLabel(m.users_revoke_key())).toBeDefined();
 	});
 
 	it('flags the ceiling scopes a key lacks', () => {
