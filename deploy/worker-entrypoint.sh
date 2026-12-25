@@ -1393,16 +1393,20 @@ projects projects"
     if [ -f "$CONTEXT_DIR/mcp.json" ] && [ "$(adapter_kind)" = claude ]; then
         _mcpf="${_home}/.mcp.json"
         _t=$(mktemp)
-        if [ -f "$_mcpf" ]; then
-            jq -s '.[0] * {mcpServers: ((.[0].mcpServers // {}) + (.[1].mcpServers // {}))}' \
-                "$_mcpf" "$CONTEXT_DIR/mcp.json" > "$_t" 2>/dev/null \
-                && mv -fT "$_t" "$_mcpf" || rm -f "$_t"
+        _own=$(mktemp)
+        # In a home that outlives a worker an agent may have left a link or a
+        # pipe here; `cat` would wait at the pipe for ever.
+        { as_worker test -f "$_mcpf" && as_worker cat "$_mcpf"; } > "$_own" 2>/dev/null \
+            || printf '{}' > "$_own"
+        if jq -s '.[0] * {mcpServers: ((.[0].mcpServers // {}) + (.[1].mcpServers // {}))}' \
+                "$_own" "$CONTEXT_DIR/mcp.json" > "$_t" 2>/dev/null; then
+            if pack_put "$_t" "$_mcpf" 600 as_worker; then
+                log "context pack: merged mcp.json -> ${_mcpf}"
+            fi
         else
-            jq '{mcpServers: (.mcpServers // {})}' "$CONTEXT_DIR/mcp.json" > "$_t" 2>/dev/null \
-                && mv -fT "$_t" "$_mcpf" || rm -f "$_t"
+            log "WARNING: context pack: mcp.json not merged, it or ${_mcpf} is no JSON object"
         fi
-        [ -f "$_mcpf" ] && chown -h "${WORKER_UID}:${WORKER_UID}" "$_mcpf" 2>/dev/null || true
-        log "context pack: merged mcp.json -> ${_mcpf}"
+        rm -f "$_t" "$_own"
     fi
 
     # Resolve the guard-rules seam. The pack's guard-rules.md is the override/
