@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# A guard that refuses its prompt or rules ends the worker with a failure; one
+# that is only slow to answer does not.
+set -u
+
+here="$(cd "$(dirname "$0")" && pwd)"
+ENTRY="${1:-$here/../worker-entrypoint.sh}"
+fail=0
+check() { if [ "$2" = "$3" ]; then printf '  ok   %s\n' "$1"; else printf '  FAIL %s: expected [%s] got [%s]\n' "$1" "$2" "$3"; fail=1; fi; }
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir "$work/bin"
+printf '# Step 1: Go\n[allowed]: *\n' > "$work/prompt.md"
+printf '#!/bin/sh\nexit 22\n' > "$work/bin/curl"
+chmod +x "$work/bin/curl"
+
+{
+    echo 'set -eu'
+    echo 'log() { echo "cctui-worker: $*"; }'
+    echo 'resolve_prompt_path() { echo "$WORK/prompt.md"; }'
+    echo 'url_hostport() { :; }; gateway_hostports() { :; }; guard_proxy_ready_addr() { :; }'
+    echo 'guard_exec_on() { return 1; }; is_root() { return 0; }'
+    echo 'CONTEXT_DIR=$WORK GUARD_STATE=$WORK/s/state POLICY_FILE=$WORK/s/policy GUARD_PORT=1 CCTUI_BASE_URL=x GUARD_ON=off'
+    for fn in guard_ended phase_guard; do awk "/^${fn}\\(\\)/,/^}/" "$ENTRY"; done
+    echo 'phase_guard'
+    echo 'echo "agent started, guard $GUARD_ON"'
+    echo 'kill "$GUARD_PID" 2>/dev/null || true'
+} > "$work/start.sh"
+
+start() {
+    printf '#!/bin/sh\n%s\n' "$1" > "$work/bin/cctui-guard"
+    chmod +x "$work/bin/cctui-guard"
+    out=$(WORK="$work" PATH="$work/bin:$PATH" sh "$work/start.sh" 2>&1)
+    code=$?
+    started=$(grep -c 'agent started' <<<"$out")
+}
+
+start 'echo "step 1 is defined twice" >&2; exit 1'
+check "a guard that refuses ends the worker" "1 0" "$code $started"
+check "the log says why" 1 "$(grep -c 'defined twice' <<<"$out")"
+start 'exec sleep 30'
+check "a slow guard does not" "0 1" "$code $started"
+exit "$fail"
