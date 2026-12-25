@@ -368,7 +368,7 @@ impl Driver {
                 m.remove(short);
             }
             crate::configsweep::remove_session_files(short);
-            self.deferred_peer.remove(local_id);
+            self.deferred_peer.take(local_id);
         }
         // Drop the cached status so a later revive (worker reports
         // alive again) is detected as a change and re-emitted.
@@ -686,7 +686,7 @@ impl Driver {
             let hibernated = StateJson::read(&self.cfg.jobs_root, short).is_some();
             self.drop_stale_ask(&loc.local_id).await;
             if !hibernated {
-                self.deferred_peer.remove(&loc.local_id);
+                self.deferred_peer.take(&loc.local_id);
             }
             if !was_dead && hibernated {
                 self.emit(hibernated_status(&loc.local_id)).await;
