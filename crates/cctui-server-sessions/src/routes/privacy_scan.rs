@@ -192,12 +192,55 @@ pub struct Bound {
     pub machines: Vec<String>,
 }
 
-/// Names the detectors a scan used: the user's patterns and, by the version,
-/// the built-in ones.
+/// Names the detectors a scan used: the version for the built-in ones, then a
+/// hash of the user's patterns.
 #[must_use]
 pub fn patterns_hash(user: &[(String, String)]) -> String {
-    let named = serde_json::json!([env!("CARGO_PKG_VERSION"), user]);
-    hex::encode(Sha256::digest(named.to_string()))
+    let hash = Sha256::digest(serde_json::json!(user).to_string());
+    format!("{} {}", env!("CARGO_PKG_VERSION"), hex::encode(hash))
+}
+
+type Refused = (StatusCode, Json<Value>);
+
+/// Why an apply is not started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// No finished preview of this user is named.
+    NoPreview,
+    PatternsChanged,
+    /// Another version of cctui made the preview, with other built-in detectors.
+    Updated,
+    Running,
+}
+
+impl Refusal {
+    fn of(seen: &str, now: &str) -> Option<Self> {
+        let version = |hash: &str| hash.split(' ').next().map(str::to_owned);
+        if seen == now {
+            None
+        } else if version(seen) == version(now) {
+            Some(Self::PatternsChanged)
+        } else {
+            Some(Self::Updated)
+        }
+    }
+
+    const fn texts(self) -> (&'static str, &'static str) {
+        match self {
+            Self::NoPreview => ("preview_missing", "an apply names a finished preview"),
+            Self::PatternsChanged => {
+                ("preview_patterns", "the patterns changed since the preview, scan again")
+            }
+            Self::Updated => ("preview_updated", "cctui was updated, preview again"),
+            Self::Running => ("scan_running", "another scan is running"),
+        }
+    }
+
+    fn response(self) -> Refused {
+        let (code, error) = self.texts();
+        let body = Json(serde_json::json!({ "error": error, "code": code }));
+        (StatusCode::CONFLICT, body)
+    }
 }
 
 async fn user_patterns(pool: &PgPool, user_id: Uuid) -> Result<Vec<(String, String)>, sqlx::Error> {
@@ -207,16 +250,17 @@ async fn user_patterns(pool: &PgPool, user_id: Uuid) -> Result<Vec<(String, Stri
     Ok(secret_scrub_of(&data).patterns.into_iter().map(|p| (p.name, p.regex)).collect())
 }
 
-/// The job that applies the finished preview `preview`; `None` when it is not
-/// one of this user, or the patterns changed since.
+/// The job that applies the finished preview `preview`.
 pub async fn applying(
     pool: &PgPool,
     user_id: Uuid,
     preview: Option<&str>,
-) -> Result<Option<JobSpec>, sqlx::Error> {
+) -> Result<Result<JobSpec, Refusal>, sqlx::Error> {
     type Seen =
         (Option<Vec<String>>, Option<chrono::DateTime<chrono::Utc>>, String, i64, Option<Value>);
-    let Some(preview) = preview.and_then(|id| Uuid::parse_str(id).ok()) else { return Ok(None) };
+    let Some(preview) = preview.and_then(|id| Uuid::parse_str(id).ok()) else {
+        return Ok(Err(Refusal::NoPreview));
+    };
     let seen: Option<Seen> = sqlx::query_as(
         "SELECT session_ids, since, patterns_hash, last_event_id, local_transcripts \
            FROM privacy_scan_jobs \
@@ -227,14 +271,17 @@ pub async fn applying(
     .bind(user_id)
     .fetch_optional(pool)
     .await?;
-    let Some((session_ids, since, patterns, last_event, machines)) = seen else { return Ok(None) };
-    if patterns != patterns_hash(&user_patterns(pool, user_id).await?) {
-        return Ok(None);
+    let Some((session_ids, since, patterns, last_event, machines)) = seen else {
+        return Ok(Err(Refusal::NoPreview));
+    };
+    let now = patterns_hash(&user_patterns(pool, user_id).await?);
+    if let Some(refusal) = Refusal::of(&patterns, &now) {
+        return Ok(Err(refusal));
     }
     let machines = local::scanned(machines);
     let bound = Some(Bound { patterns, last_event, machines });
     let id = Uuid::new_v4();
-    Ok(Some(JobSpec { id, user_id, dry_run: false, session_ids, since, bound }))
+    Ok(Ok(JobSpec { id, user_id, dry_run: false, session_ids, since, bound }))
 }
 
 /// `POST /api/v1/settings/rescrub`: start a scan and return its job id
@@ -246,8 +293,10 @@ pub async fn start<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
     Json(req): Json<RescrubRequest>,
-) -> Result<Json<PrivacyScanJob>, StatusCode> {
-    reap_stale(state.pool(), ctx.user_id).await.map_err(|e| db_error(&e))?;
+) -> Result<Json<PrivacyScanJob>, Refused> {
+    let db_error =
+        |e: sqlx::Error| (db_error(&e), Json(serde_json::json!({ "error": "database error" })));
+    reap_stale(state.pool(), ctx.user_id).await.map_err(db_error)?;
     let spec = if req.dry_run {
         let (session_ids, since) = (req.session_ids, req.since);
         let id = Uuid::new_v4();
@@ -255,8 +304,8 @@ pub async fn start<S: SessionsContext>(
     } else {
         applying(state.pool(), ctx.user_id, req.preview.as_deref())
             .await
-            .map_err(|e| db_error(&e))?
-            .ok_or(StatusCode::CONFLICT)?
+            .map_err(db_error)?
+            .map_err(Refusal::response)?
     };
 
     let id = spec.id;
@@ -271,15 +320,17 @@ pub async fn start<S: SessionsContext>(
     .bind(spec.since)
     .execute(state.pool())
     .await
-    .map_err(|e| db_error(&e))?;
+    .map_err(db_error)?;
     if inserted.rows_affected() == 0 {
-        return Err(StatusCode::CONFLICT);
+        return Err(Refusal::Running.response());
     }
 
     let worker_state = state.clone();
     tokio::spawn(async move { run(worker_state, spec).await });
 
-    load(state.pool(), id).await.map_err(|e| db_error(&e))?.map(Json).ok_or(StatusCode::NOT_FOUND)
+    let job = load(state.pool(), id).await.map_err(db_error)?;
+    let gone = || (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "no such scan" })));
+    job.map(Json).ok_or_else(gone)
 }
 
 /// `GET /api/v1/settings/rescrub`: the caller's most recent scan, so a browser
@@ -346,12 +397,24 @@ struct Progress {
     samples: BTreeMap<String, StoredSamples>,
     /// Rows an apply could not write; they still hold what was found.
     left: usize,
+    /// Rows without search text since the apply.
+    unsearchable: usize,
+}
+
+/// What became of the rows of one batch.
+#[derive(Default)]
+struct Applied {
+    /// Rows that still hold what was found.
+    left: Vec<i64>,
+    unsearchable: usize,
 }
 
 impl Progress {
-    fn add(&mut self, outcome: &BatchOutcome, left: &[i64]) {
+    fn add(&mut self, outcome: &BatchOutcome, applied: &Applied) {
+        let left = &applied.left;
         self.rows_scanned += outcome.scanned;
         self.left += left.len();
+        self.unsearchable += applied.unsearchable;
         for (id, hits) in &outcome.hits {
             if left.contains(id) {
                 continue;
@@ -369,10 +432,33 @@ impl Progress {
     }
 }
 
-/// How a sweep ended, and how many rows it could not mask.
+/// How a sweep ended, how many rows it could not mask, and how many it left
+/// out of the search.
 struct Swept {
     status: &'static str,
     left: usize,
+    unsearchable: usize,
+}
+
+impl Swept {
+    const fn new(status: &'static str, progress: &Progress) -> Self {
+        Self { status, left: progress.left, unsearchable: progress.unsearchable }
+    }
+
+    /// The status and the note the job is stored with.
+    fn closing(&self) -> (&'static str, Option<String>) {
+        let mut notes = Vec::new();
+        let failed = self.status == "completed" && self.left > 0;
+        if failed {
+            notes.push(format!("{} messages could not be masked, run the scan again", self.left));
+        }
+        if self.unsearchable > 0 {
+            notes
+                .push(format!("{} masked messages are missing from the search", self.unsearchable));
+        }
+        let note = (!notes.is_empty()).then(|| notes.join("; "));
+        (if failed { "failed" } else { self.status }, note)
+    }
 }
 
 struct BatchOutcome {
@@ -431,14 +517,14 @@ const REINDEX_DELAYS: [Duration; 3] =
 
 /// Write one batch of redacted payloads. A single statement is its own
 /// transaction, so a cancel between batches leaves whole rows behind, never a
-/// partially rewritten one. Returns the rows that still hold what was found.
+/// partially rewritten one.
 ///
 /// The old search text goes first: a failure later on leaves a message that is
 /// not found, never one that is found by its secret.
-async fn apply_batch<S: SessionsContext>(state: &S, updates: &[(i64, Value)]) -> Vec<i64> {
+async fn apply_batch<S: SessionsContext>(state: &S, updates: &[(i64, Value)]) -> Applied {
     let pool = state.pool();
     if updates.is_empty() {
-        return Vec::new();
+        return Applied::default();
     }
     let ids: Vec<i64> = updates.iter().map(|(id, _)| *id).collect();
     if let Err(e) = sqlx::query("DELETE FROM search_chunks WHERE event_id = ANY($1)")
@@ -447,17 +533,17 @@ async fn apply_batch<S: SessionsContext>(state: &S, updates: &[(i64, Value)]) ->
         .await
     {
         tracing::warn!("privacy scan could not clear the search text: {e}");
-        return ids;
+        return Applied { left: ids, unsearchable: 0 };
     }
     let left = write_batch(pool, &ids, updates).await;
     for delay in REINDEX_DELAYS {
         tokio::time::sleep(delay).await;
         match state.reindex(&ids).await {
-            Ok(()) => break,
+            Ok(()) => return Applied { left, unsearchable: 0 },
             Err(e) => tracing::warn!("privacy scan search reindex failed: {e}"),
         }
     }
-    left
+    Applied { left, unsearchable: ids.len() }
 }
 
 async fn write_batch(pool: &PgPool, ids: &[i64], updates: &[(i64, Value)]) -> Vec<i64> {
@@ -546,11 +632,10 @@ pub async fn run<S: SessionsContext>(state: S, spec: JobSpec) {
         Err(e) => Err(e),
     };
     match outcome {
-        Ok(Swept { status: "completed", left }) if left > 0 => {
-            let error = format!("{left} messages could not be masked, run the scan again");
-            finish(state.pool(), spec.id, "failed", Some(error)).await;
+        Ok(swept) => {
+            let (status, note) = swept.closing();
+            finish(state.pool(), spec.id, status, note).await;
         }
-        Ok(swept) => finish(state.pool(), spec.id, swept.status, None).await,
         Err(e) => {
             tracing::error!("privacy scan failed: {e}");
             finish(state.pool(), spec.id, "failed", Some(e.to_string())).await;
@@ -645,7 +730,7 @@ async fn sweep<S: SessionsContext>(
     loop {
         if cancel_requested(state.pool(), spec.id).await {
             save_progress(state.pool(), spec.id, &progress).await?;
-            return Ok(Swept { status: "cancelled", left: progress.left });
+            return Ok(Swept::new("cancelled", &progress));
         }
         let rows: Vec<(i64, Value)> = sqlx::query_as(
             "SELECT se.id, se.payload FROM stream_events se \
@@ -675,8 +760,11 @@ async fn sweep<S: SessionsContext>(
             .map_err(|e| format!("scan worker panicked: {e}"))?;
         cursor = outcome.cursor;
 
-        let left =
-            if spec.dry_run { Vec::new() } else { apply_batch(state, &outcome.updates).await };
+        let left = if spec.dry_run {
+            Applied::default()
+        } else {
+            apply_batch(state, &outcome.updates).await
+        };
         progress.add(&outcome, &left);
         save_progress(state.pool(), spec.id, &progress).await?;
 
@@ -687,7 +775,7 @@ async fn sweep<S: SessionsContext>(
     save_progress(state.pool(), spec.id, &progress).await?;
     let cancelled = cancel_requested(state.pool(), spec.id).await;
     let status = if cancelled { "cancelled" } else { "completed" };
-    Ok(Swept { status, left: progress.left })
+    Ok(Swept::new(status, &progress))
 }
 
 #[cfg(test)]
@@ -721,7 +809,7 @@ mod tests {
             cursor: 3,
         };
         let mut progress = super::Progress::default();
-        progress.add(&outcome, &[2]);
+        progress.add(&outcome, &super::Applied { left: vec![2], unsearchable: 3 });
         assert_eq!((progress.rows_scanned, progress.rows_changed, progress.left), (3, 1, 1));
         assert_eq!(progress.substitutions, 2);
         assert_eq!(progress.by_category.get("github_token"), Some(&2));
@@ -762,6 +850,28 @@ mod tests {
         assert_eq!((&wire["lines_unfit"], &wire["values_left"]), (&json!(1), &json!(5)));
         assert_eq!(wire["open_files_unknown"], json!(true));
         assert_eq!(local.substitutions, 0, "values left are never counted as masked");
+    }
+
+    #[test]
+    fn what_an_apply_could_not_do_is_part_of_its_result() {
+        let closing =
+            |status, left, unsearchable| super::Swept { status, left, unsearchable }.closing();
+        assert_eq!(closing("completed", 0, 0), ("completed", None));
+        let (status, note) = closing("completed", 0, 7);
+        assert_eq!(status, "completed", "they are masked");
+        assert!(note.unwrap().starts_with("7 masked messages are missing"));
+        let (status, note) = closing("completed", 2, 7);
+        assert_eq!(status, "failed");
+        assert!(note.unwrap().contains("; 7 masked"));
+        assert_eq!(closing("cancelled", 2, 0), ("cancelled", None));
+    }
+
+    #[test]
+    fn a_refusal_tells_an_update_from_changed_patterns() {
+        use super::Refusal;
+        assert_eq!(Refusal::of("0.36.0 aa", "0.36.0 aa"), None);
+        assert_eq!(Refusal::of("0.36.0 aa", "0.36.0 bb"), Some(Refusal::PatternsChanged));
+        assert_eq!(Refusal::of("0.35.0 aa", "0.36.0 aa"), Some(Refusal::Updated));
     }
 
     #[test]

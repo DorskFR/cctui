@@ -71,12 +71,23 @@ describe('RescrubPanel', () => {
 
 	it('asks for a new preview when the server refuses the old one', async () => {
 		await reopen();
-		rescrub.start.mockRejectedValue(new ApiError(409, 'conflict'));
+		rescrub.start.mockRejectedValue(new ApiError(409, 'conflict', 'preview_patterns'));
 		applyButton()?.click();
 		await vi.waitFor(() => expect(document.querySelector('dialog[open]')).toBeTruthy());
 		button(m.settings_rescrub_confirm_ok(), document.querySelector('dialog[open]') as HTMLElement)?.click();
 		await vi.waitFor(() => expect(applyButton()).toBeUndefined());
 		expect(toasts.error).toHaveBeenCalledWith(m.settings_rescrub_preview_again());
+	});
+
+	it('shows the scan of another tab when that one is in the way', async () => {
+		await reopen();
+		rescrub.start.mockRejectedValue(new ApiError(409, 'conflict', 'scan_running'));
+		rescrub.poll.mockResolvedValue({ ...preview, id: 'job-9', status: 'running', finished_at: null });
+		applyButton()?.click();
+		await vi.waitFor(() => expect(document.querySelector('dialog[open]')).toBeTruthy());
+		button(m.settings_rescrub_confirm_ok(), document.querySelector('dialog[open]') as HTMLElement)?.click();
+		await vi.waitFor(() => expect(button(m.settings_rescrub_cancel())).toBeTruthy());
+		expect(toasts.error).toHaveBeenCalledWith(m.settings_rescrub_running_elsewhere());
 	});
 
 	it('drops the preview when another period is picked', async () => {

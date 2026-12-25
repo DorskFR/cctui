@@ -2,8 +2,8 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::{
-    AppState, Bound, JobSpec, PgPool, PrivacyScanJob, StoredSamples, applying, load, patterns_hash,
-    run, to_job,
+    AppState, Bound, JobSpec, PgPool, PrivacyScanJob, Refusal, StoredSamples, applying, load,
+    patterns_hash, run, to_job,
 };
 
 const TOKEN: &str = "ghp_ABCDEFGHIJKLMNOPQRSTUVWX0123";
@@ -398,9 +398,10 @@ async fn an_apply_needs_a_preview_with_the_same_patterns() {
     let sid = seed_session(&pool, uid, machine).await;
     seed_event(&pool, &sid, &format!("a {TOKEN} and more words")).await;
     let state = AppState::for_test(pool.clone());
-    assert!(applying(&pool, uid, None).await.unwrap().is_none(), "no preview named");
+    assert_eq!(applying(&pool, uid, None).await.unwrap().err(), Some(Refusal::NoPreview));
     let preview = previewed(&state, uid).await;
-    assert!(applying(&pool, Uuid::new_v4(), Some(&preview)).await.unwrap().is_none(), "not theirs");
+    let foreign = applying(&pool, Uuid::new_v4(), Some(&preview)).await.unwrap();
+    assert_eq!(foreign.err(), Some(Refusal::NoPreview));
     let early = applying(&pool, uid, Some(&preview)).await.unwrap().expect("the preview stands");
 
     sqlx::query("INSERT INTO user_settings (user_id, version, data) VALUES ($1, 1, $2)")
@@ -411,7 +412,8 @@ async fn an_apply_needs_a_preview_with_the_same_patterns() {
         .execute(&pool)
         .await
         .unwrap();
-    assert!(applying(&pool, uid, Some(&preview)).await.unwrap().is_none(), "other patterns now");
+    let changed = applying(&pool, uid, Some(&preview)).await.unwrap();
+    assert_eq!(changed.err(), Some(Refusal::PatternsChanged));
 
     // Changed between the request and the job: nothing is rewritten either.
     let id = insert_job(&pool, uid, false).await;
