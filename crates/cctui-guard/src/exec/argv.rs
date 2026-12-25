@@ -159,9 +159,16 @@ impl ExecRequest {
             .map(|p| format!("{} {rest}", p.trim()).trim().to_string())
             .filter(|c| !c.is_empty())
             .collect();
-        if programs.iter().any(|p| p == "git") {
-            let words: Vec<String> = self.argv.iter().skip(1).map(|a| one_word(a)).collect();
-            let whole = format!("git {}", words.join(" ")).trim().to_string();
+        let words: Vec<String> = self.argv.iter().skip(1).map(|a| one_word(a)).collect();
+        let words = words.join(" ");
+        for program in &programs {
+            // Called `git-push`, git runs its subcommand `push`.
+            let whole = match program.strip_prefix("git") {
+                Some("") => format!("git {words}"),
+                Some(sub) if sub.starts_with('-') => format!("git {} {words}", &sub[1..]),
+                _ => continue,
+            };
+            let whole = whole.trim().to_string();
             if !commands.contains(&whole) {
                 commands.push(whole);
             }

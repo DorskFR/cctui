@@ -22,6 +22,14 @@ impl<'a> Fields<'a> {
 /// if the data isn't a `ClientHello` or carries no SNI extension.
 #[must_use]
 pub fn extract_sni(data: &[u8]) -> Option<String> {
+    read_sni(data).flatten()
+}
+
+/// The SNI name of a `ClientHello`, `Some(None)` when it carries none, and
+/// `None` when it can't be read: a server may still find a name in it.
+#[must_use]
+#[allow(clippy::option_option)]
+pub fn read_sni(data: &[u8]) -> Option<Option<String>> {
     let mut hello = Fields(data);
     // TLS record: type(1) version(2) length(2) fragment; 0x16 = Handshake
     if hello.number(1)? != 0x16 {
@@ -45,6 +53,9 @@ pub fn extract_sni(data: &[u8]) -> Option<String> {
         let len = hello.number(len_bytes)?;
         hello.take(len)?;
     }
+    if hello.0.is_empty() {
+        return Some(None);
+    }
     let len = hello.number(2)?;
     let mut extensions = Fields(hello.take(len)?);
     if !hello.0.is_empty() {
@@ -64,7 +75,7 @@ pub fn extract_sni(data: &[u8]) -> Option<String> {
             server_name = Some(parse_sni_extension(ext_data)?);
         }
     }
-    server_name
+    Some(server_name)
 }
 
 /// SNI extension: `list_length(2) [name_type(1) name_length(2) name]…`

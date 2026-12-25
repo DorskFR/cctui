@@ -777,3 +777,52 @@ fn a_code_block_in_the_text_stays_closed() {
     }
     finish(cases, &wrong);
 }
+
+/// A question behind a blank line is asked or the prompt is refused; a list below other text
+/// is no question.
+#[test]
+fn a_blank_line_hides_no_question() {
+    for gap in ["\n\n", "\n \n\n", "\n  and tested?\n\n", "\n\r\n"] {
+        let text = format!("# Step 1\n[llmjudge]\n- Done?{gap}- Next?\n");
+        let asked = parse_steps(&text).map(|steps| steps[&1].llmjudge.len());
+        assert!(asked.as_ref().map_or_else(|e| e.step == 1, |n| *n == 2), "{text:?}: {asked:?}");
+    }
+    let text = "# Step 1\n[llmjudge]\n- Done?\n\nThen:\n- a\n- b\n";
+    assert_eq!(parse_steps(text).unwrap()[&1].llmjudge.len(), 1);
+}
+
+/// A set that only a code block defines is refused where a rule names it; an example that no
+/// rule names does no harm.
+#[test]
+fn a_rule_never_names_a_set_lost_in_a_code_block() {
+    for tag in ["[allowed]", "[disallowed]", "[network]"] {
+        let text = format!("```\n[no-push]: git push\n```\n# Step 1\n{tag}: x, no-push\n");
+        assert!(parse_steps(&text).is_err_and(|error| error.step == 1), "{text}");
+        assert!(parse_steps(&format!("[no-push]: a\n{text}")).is_ok(), "{text}");
+        assert!(parse_steps(&text.replace("x, no-push", "x")).is_ok(), "{text}");
+    }
+}
+
+/// A rule whose words stand in a list below it is refused, not read as empty.
+#[test]
+fn a_rule_with_its_words_below_is_not_an_empty_rule() {
+    for (tag, _) in FIELDS {
+        for colon in ["", ":"] {
+            let text = format!("# Step 1\n{tag}{colon}\n- Read\n- git push\n");
+            assert!(parse_steps(&text).is_err_and(|error| error.step == 1), "{text}");
+        }
+        assert!(parse_steps(&format!("# Step 1\n{tag}:\n\n- text\n")).is_ok(), "{tag}");
+    }
+}
+
+/// A part or range of steps never opens step 1 again; a title close behind the number may.
+#[test]
+fn a_heading_like_step_1_2_keeps_the_rules_of_step_1() {
+    for number in ["1-2", "1\u{2013}3", "1/2", "1,2", "1_2", "1.a"] {
+        let text = format!("# Step 1\n[disallowed]: git push\n### Step {number}: Look\n");
+        assert!(parse_steps(&text).is_err_and(|error| error.step == 1), "{text}");
+    }
+    for title in [":2 parts", ") Look", "\u{2014}Look", " - 2 parts", ". 2 parts"] {
+        assert!(parse_steps(&format!("# Step 1{title}\n")).is_ok(), "{title}");
+    }
+}

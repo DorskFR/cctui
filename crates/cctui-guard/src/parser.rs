@@ -131,7 +131,10 @@ fn parse_step_heading(line: &str) -> Option<(u32, String)> {
     // Zero stands for a number that can't be read; `open_step` refuses it.
     let rest = &after_step[digits_end..];
     let cut = rest.starts_with(char::is_alphanumeric)
-        || rest.strip_prefix('.').is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()));
+        || rest.strip_prefix('.').is_some_and(|r| r.starts_with(char::is_alphanumeric))
+        || rest
+            .strip_prefix(|c: char| c != ':' && !c.is_whitespace())
+            .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()));
     let num = if cut { 0 } else { after_step[..digits_end].parse().unwrap_or(0) };
 
     // Title: everything after the number, with leading ':' and whitespace
@@ -507,6 +510,19 @@ fn compact_flag(value: &str) -> bool {
     value.is_empty() || matches!(value.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1")
 }
 
+/// Where a line stands to the questions of an `[llmjudge]` block.
+#[derive(Default, PartialEq, Eq)]
+enum Questions {
+    #[default]
+    None,
+    /// `- question` lines are collected.
+    Open,
+    /// Prose followed the last question directly; another `-` would be lost.
+    Cut,
+    /// A blank line too. Only text behind it surely ends the questions.
+    Gap,
+}
+
 /// The [`parse_steps`] line-by-line state: the steps built so far plus the
 /// per-step prose/`guard`-block buffers and the code-fence / `[llmjudge]` block
 /// cursors.
@@ -520,15 +536,15 @@ struct ParseState {
     current: Option<u32>,
     /// The annotations the current step has had (duplicate detection).
     said: HashSet<Annotation>,
-    /// A `[llmjudge]` block is open and collecting `- question` lines.
-    judge_open: bool,
-    /// Prose followed the last question directly; another `-` would be lost.
-    judge_cut: bool,
+    questions: Questions,
+    /// The last line was a rule without a value; a list below it would be lost.
+    bare: bool,
     fence: Option<Fence>,
 }
 
 impl ParseState {
     fn feed(&mut self, raw: &str) -> Result<(), ParseError> {
+        let bare = std::mem::take(&mut self.bare);
         if self.absorb_fence(raw)? {
             return Ok(());
         }
@@ -540,25 +556,31 @@ impl ParseState {
 
         let Some(cur) = self.current else { return Ok(()) };
 
-        if self.judge_open {
+        if bare && stripped.starts_with('-') {
+            return Err(parse_error(cur, "a rule's words must stand on its own line"));
+        }
+        if self.questions == Questions::Open {
             if let Some(item) = stripped.strip_prefix('-') {
                 return self.push_judge_question(cur, item);
             }
             // Any non-list line closes the block; an empty block is malformed.
             self.close_judge(cur)?;
-            self.judge_open = false;
-            self.judge_cut = true;
-        } else if self.judge_cut && stripped.starts_with('-') {
+            self.questions = Questions::Cut;
+        } else if self.questions != Questions::None && stripped.starts_with('-') {
             return Err(parse_error(cur, "[llmjudge] a question must stay on one line"));
         }
 
         let lower = stripped.to_ascii_lowercase();
         let Some(ann) = Annotation::of(&lower) else {
-            self.judge_cut &= !stripped.is_empty();
+            self.questions = match (&self.questions, stripped.is_empty()) {
+                (Questions::Cut | Questions::Gap, true) => Questions::Gap,
+                (Questions::Cut, false) => Questions::Cut,
+                _ => Questions::None,
+            };
             self.push_body(cur, stripped);
             return Ok(());
         };
-        self.judge_cut = false;
+        self.questions = Questions::None;
         self.apply_annotation(cur, ann, stripped)
     }
 
@@ -587,11 +609,11 @@ impl ParseState {
             return Ok(true);
         }
         if let Some(f) = fence_marker(stripped) {
-            if self.judge_open
+            if self.questions == Questions::Open
                 && let Some(cur) = self.current
             {
                 self.close_judge(cur)?;
-                self.judge_open = false;
+                self.questions = Questions::None;
             }
             if !is_guard_fence(&f.info)
                 && let Some(cur) = self.current
@@ -605,19 +627,18 @@ impl ParseState {
     }
 
     fn open_step(&mut self, num: u32, title: String) -> Result<(), ParseError> {
-        if self.judge_open
+        if self.questions == Questions::Open
             && let Some(cur) = self.current
         {
             self.close_judge(cur)?;
         }
-        self.judge_open = false;
+        self.questions = Questions::None;
         if num == 0 {
             return Err(parse_error(
                 self.current.unwrap_or(0),
                 format!("a step heading needs a whole number from 1 (before `{title}`)"),
             ));
         }
-        self.judge_cut = false;
         self.said.clear();
         self.guard_raw.remove(&num);
         self.current = Some(num);
@@ -651,6 +672,7 @@ impl ParseState {
             Annotation::LlmJudge => return self.open_judge(cur, &value),
             Annotation::Field(field) => field,
         };
+        self.bare = value.is_empty() && field != Field::Compact;
         let Some(step) = self.steps.get_mut(&cur) else { return Ok(()) };
         match field {
             Field::Allowed => step.allowed = value,
@@ -671,7 +693,7 @@ impl ParseState {
                           `- <question> :: <violation example>`) per line below it",
             ));
         }
-        self.judge_open = true;
+        self.questions = Questions::Open;
         Ok(())
     }
 
@@ -704,7 +726,7 @@ impl ParseState {
     }
 
     fn finish(mut self) -> Result<BTreeMap<u32, Step>, ParseError> {
-        if self.judge_open
+        if self.questions == Questions::Open
             && let Some(cur) = self.current
         {
             self.close_judge(cur)?;
@@ -731,7 +753,28 @@ pub fn parse_steps(markdown: &str) -> Result<BTreeMap<u32, Step>, ParseError> {
     for line in unmarked(markdown).split('\n') {
         state.feed(line)?;
     }
-    state.finish()
+    let steps = state.finish()?;
+    refuse_lost_sets(markdown, &steps)?;
+    Ok(steps)
+}
+
+/// Refuse a rule that names a set which only a code block above the steps
+/// defines: the name alone would forbid nothing.
+fn refuse_lost_sets(markdown: &str, steps: &BTreeMap<u32, Step>) -> Result<(), ParseError> {
+    let own = parse_prompt_sets(markdown);
+    let lost = prelude(markdown, true).into_iter().filter_map(parse_set_definition);
+    for (name, ..) in lost.filter(|(name, ..)| !own.iter().any(|(kept, ..)| kept == name)) {
+        for (&number, step) in steps {
+            let rules = [&step.allowed, &step.disallowed, &step.network];
+            if rules.iter().any(|rule| rule.split(',').any(|word| word.trim() == name)) {
+                return Err(parse_error(
+                    number,
+                    format!("the set `{name}` is defined only inside a code block"),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Join each step's accumulated prose lines into its trimmed `body`.
@@ -985,8 +1028,8 @@ fn unmarked(text: &str) -> &str {
     text.strip_prefix('\u{feff}').unwrap_or(text)
 }
 
-/// The trimmed lines above the first heading, without code blocks.
-fn prelude(markdown: &str) -> Vec<&str> {
+/// The trimmed lines above the first heading: those in code blocks, or the others.
+fn prelude(markdown: &str, in_code: bool) -> Vec<&str> {
     let mut out = Vec::new();
     let mut fence: Option<Fence> = None;
     for line in unmarked(markdown).lines() {
@@ -995,12 +1038,14 @@ fn prelude(markdown: &str) -> Vec<&str> {
         if let Some(open) = &fence {
             if marker.is_some_and(|f| f.ch == open.ch && f.len >= open.len && f.info.is_empty()) {
                 fence = None;
+            } else if in_code {
+                out.push(stripped);
             }
         } else if marker.is_some() {
             fence = marker;
         } else if stripped.starts_with('#') {
             break;
-        } else {
+        } else if !in_code {
             out.push(stripped);
         }
     }
@@ -1014,7 +1059,7 @@ fn prelude(markdown: &str) -> Vec<&str> {
 #[must_use]
 pub fn parse_prompt_sets(markdown: &str) -> Vec<(String, Vec<String>, bool)> {
     let mut out = Vec::new();
-    for stripped in prelude(markdown) {
+    for stripped in prelude(markdown, false) {
         if let Some((name, members, extend)) = parse_set_definition(stripped)
             && !RESERVED_HEADERS.contains(&name.as_str())
         {
@@ -1029,7 +1074,7 @@ pub fn parse_prompt_sets(markdown: &str) -> Vec<(String, Vec<String>, bool)> {
 #[must_use]
 pub fn parse_rules_imports(markdown: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for stripped in prelude(markdown) {
+    for stripped in prelude(markdown, false) {
         if stripped.to_ascii_lowercase().starts_with("[rules]")
             && let Some((_, value)) = stripped.split_once(':')
         {

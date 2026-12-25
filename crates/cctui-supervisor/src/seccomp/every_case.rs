@@ -94,6 +94,8 @@ fn every_call_number_is_judged() {
         for arg in [0, u64::from(worker)] {
             let args = [arg; 6];
             let denied = DENIED.contains(&number)
+                // x32's own numbers, which old kernels take without its bit.
+                || (cfg!(target_arch = "x86_64") && (512..=547).contains(&call))
                 || (arg == 0 && SETTERS.iter().any(|(setter, _)| *setter == number))
                 || (arg != 0 && number == libc::SYS_personality);
             let want = if denied { EPERM } else { ALLOW };

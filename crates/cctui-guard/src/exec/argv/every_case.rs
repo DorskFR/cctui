@@ -330,3 +330,23 @@ fn a_cut_text_keeps_whole_characters() {
     }
     report(cases, &wrong);
 }
+
+/// Git runs `push` when it is called `git-push`, by the file's name or by argv[0], and takes the
+/// value of these options as a word of its own.
+#[test]
+fn a_forbidden_subcommand_is_found_in_the_name_and_behind_rare_options() {
+    for (path, argv) in [
+        ("/usr/bin/git", &["git-push", "origin"][..]),
+        ("/usr/lib/git-core/git-push", &["git-push", "origin"]),
+        ("/tmp/x", &["/tmp/git-push"]),
+        ("/usr/bin/git", &["git", "--attr-source", "HEAD", "push"]),
+        ("/usr/bin/git", &["git", "--shallow-file", "", "push"]),
+        ("/usr/bin/git", &["git", "--namespace", "a b", "push"]),
+        ("/usr/bin/git", &["git", "--config-env", "a.b=C", "push"]),
+    ] {
+        assert!(refused(&request(path, argv), "git push"), "{path} {argv:?}");
+    }
+    for name in ["git-fetch", "git-pushx", "gitpush"] {
+        assert!(!refused(&request("/usr/bin/git", &[name, "origin"]), "git push"), "{name}");
+    }
+}
