@@ -547,6 +547,9 @@ pub struct Driver {
     /// so roster discovery never re-announces it, and the session works for
     /// hours with no row (404, every usage frame an FK error).
     announced_meta: std::sync::Mutex<HashMap<String, (String, SessionMeta)>>,
+    /// Until when no transcript is read, unless the server's resume marks come
+    /// first (see [`MARKS_GRACE`]).
+    marks_awaited: Option<Instant>,
     /// Connect edges from the supervisor (see [`Self::with_connected`]).
     connected: Option<tokio::sync::broadcast::Receiver<()>>,
     /// Authenticated server client + machine key for the launch-time gateway-env
@@ -624,6 +627,14 @@ const SUBAGENT_IDLE_TICKS_TO_END: u32 = 15;
 /// call, a reply still streaming): ~45 min at the 2s default poll, longer than
 /// any single foreground tool call, so a crashed subagent still ends.
 const SUBAGENT_STALL_TICKS_TO_END: u32 = 1350;
+
+/// How long a started driver leaves the transcripts alone while the server's
+/// resume marks are missing.
+///
+/// They follow the frame that starts the driver, and without them every
+/// transcript is read from its first byte. A server that holds no mark for this
+/// machine sends none.
+const MARKS_GRACE: Duration = Duration::from_secs(5);
 
 /// Transcript bytes one live poll reads per session (see
 /// [`transcript::tail_bounded`]). Far above a poll's normal growth, so live
@@ -938,6 +949,7 @@ impl Driver {
             voice: Arc::default(),
             fork_parent_by_short: ForkParents::default(),
             announced_meta: std::sync::Mutex::new(HashMap::new()),
+            marks_awaited: None,
             connected: None,
             server: None,
             machine_key: None,
@@ -1036,9 +1048,6 @@ impl Driver {
     #[allow(clippy::cognitive_complexity)]
     pub async fn run(mut self) -> anyhow::Result<()> {
         self.refresh_managed_unit().await;
-        if !self.cfg.skip_backfill {
-            self.run_backfill().await;
-        }
         // Dispatched-worker bring-up: if this daemon was launched as a
         // dispatched kube/docker worker, self-start its session before entering
         // the poll loop. Best-effort — never aborts `run`.
@@ -1049,7 +1058,20 @@ impl Driver {
         watched_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let events = self.events.clone();
         let mut connected = self.connected.take();
+        self.marks_awaited = connected.is_some().then(|| Instant::now() + MARKS_GRACE);
+        let mut backfill = !self.cfg.skip_backfill;
+        let mut waited = false;
         loop {
+            if self.awaits_marks() {
+                waited = true;
+            } else {
+                if std::mem::take(&mut waited) {
+                    tick.reset_immediately();
+                }
+                if std::mem::take(&mut backfill) {
+                    self.run_backfill().await;
+                }
+            }
             let watched = self.has_text_watch();
             tokio::select! {
                 // Biased: the interval's first tick is ready immediately, so an
@@ -1088,6 +1110,12 @@ impl Driver {
                 }
             }
         }
+    }
+
+    /// Whether no transcript may be read yet. Everything else goes on: the
+    /// sessions are listed and commands are served.
+    pub(super) fn awaits_marks(&self) -> bool {
+        self.marks_awaited.is_some_and(|until| Instant::now() < until)
     }
 
     /// Shorts the claude daemon currently lists as live — the jobs backfill

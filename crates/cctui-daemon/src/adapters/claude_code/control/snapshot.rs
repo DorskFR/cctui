@@ -549,6 +549,9 @@ impl Driver {
     /// Tail transcripts for every pinned session (and their subagents) and
     /// emit new events.
     async fn tail_transcripts(&mut self) {
+        if self.awaits_marks() {
+            return;
+        }
         let mut dirty_offsets = false;
         let locations: Vec<TranscriptLocation> =
             self.transcript_locations.values().cloned().collect();
@@ -573,6 +576,9 @@ impl Driver {
     /// Tails only the sessions a text watcher waits on, between polls, so a
     /// finished block reaches it without waiting for the next `list`.
     pub(super) async fn tail_watched(&mut self) {
+        if self.awaits_marks() {
+            return;
+        }
         let locations: Vec<TranscriptLocation> = self
             .transcript_locations
             .values()
@@ -2026,6 +2032,48 @@ mod tests {
         d.tick_dispatch_done(std::slice::from_ref(&idle));
         d.tick_dispatch_done(std::slice::from_ref(&idle));
         assert!(marker.exists(), "settles once the Monitor stream ended");
+    }
+
+    /// The first poll comes before the server's marks. It lists the session, but
+    /// reads neither its transcript nor a subagent's until they are here.
+    #[tokio::test]
+    async fn a_poll_before_the_marks_reads_no_transcript() {
+        let (mut d, mut rx) = driver();
+        let agent = "a0c0ffee000000007";
+        let (stored, fresh) = (text_line("stored"), text_line("not stored yet"));
+        write_main_transcript(&d, "abcd1234", &[&stored, &fresh]);
+        write_subagent(&d, "abcd1234", agent, &[&stored, &fresh]);
+        let mark = u64::try_from(stored.len() + 1).unwrap();
+        d.marks_awaited = Some(Instant::now() + super::super::MARKS_GRACE);
+
+        let (mut listed, mut read) = (false, Vec::new());
+        d.apply_snapshot(vec![snap("abcd1234", "working", None)]).await;
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                AdapterEvent::SessionStarted { local_id, .. } => listed |= local_id != agent,
+                AdapterEvent::Message { payload, .. } => read.push(payload),
+                _ => {}
+            }
+        }
+        assert!(listed, "the session is known, so commands reach it");
+        assert!(read.is_empty(), "{read:?}");
+
+        d.apply_resume_marks(vec![("abcd1234-uuid".to_owned(), mark), (agent.to_owned(), mark)])
+            .await;
+        d.apply_snapshot(vec![snap("abcd1234", "working", None)]).await;
+        assert_eq!(drain_messages(&mut rx), ["not stored yet", "not stored yet"]);
+    }
+
+    #[tokio::test]
+    async fn marks_for_other_sessions_end_the_wait_and_so_does_time() {
+        let (mut d, _rx) = driver();
+        assert!(!d.awaits_marks(), "a driver without a server waits for nothing");
+        d.marks_awaited = Some(Instant::now() + super::super::MARKS_GRACE);
+        assert!(d.awaits_marks());
+        d.apply_resume_marks(vec![("another".to_owned(), 7)]).await;
+        assert!(!d.awaits_marks());
+        d.marks_awaited = Instant::now().checked_sub(Duration::from_millis(1));
+        assert!(!d.awaits_marks(), "a server without a mark sends none");
     }
 
     #[tokio::test]
