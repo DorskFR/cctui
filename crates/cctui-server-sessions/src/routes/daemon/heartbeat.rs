@@ -167,7 +167,8 @@ async fn reconcile_claude_jobs<S: SessionsContext>(state: &S, machine_id: Uuid, 
     if session_ids.is_empty() {
         return;
     }
-    tracing::info!(%machine_id, count = session_ids.len(), "archived sessions still have claude jobs");
+    // Comes with every heartbeat while a job stays. The daemon logs why it could not remove it.
+    tracing::debug!(%machine_id, count = session_ids.len(), "archived sessions still have claude jobs");
     if let Err(err) =
         state.bus().command_daemon(machine_id, DaemonFrameDown::ArchivedJobs { session_ids }).await
     {
