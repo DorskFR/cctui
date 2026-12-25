@@ -170,7 +170,7 @@ fn a_harness_is_refused_wherever_it_is_started() {
 fn every_harness_of_the_table_is_refused() {
     let programs = cctui_proto::adapter::harness_programs();
     for program in &programs {
-        let hit = launched_harness(&format!("{program} x"));
+        let hit = launched_harness(&format!("{program} run x"));
         assert_eq!(hit, Ok(Some((*program).to_owned())));
     }
     let entrypoint = include_str!("../../../../../deploy/worker-entrypoint.sh");
