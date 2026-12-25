@@ -42,6 +42,7 @@ jobs:
     outputs:
       rust: ${{ steps.scope.outputs.rust }}
       webui: ${{ steps.scope.outputs.webui }}
+      webtest: ${{ steps.scope.outputs.webtest }}
       deps: ${{ steps.scope.outputs.deps }}
       deploy: ${{ steps.scope.outputs.deploy }}
       worker: ${{ steps.scope.outputs.worker }}
@@ -604,7 +605,7 @@ jobs:
   webui-test:
     name: webui test ${{ matrix.shard }}/3
     needs: changes
-    if: needs.changes.outputs.check == 'true' && needs.changes.outputs.webui == 'true'
+    if: needs.changes.outputs.check == 'true' && needs.changes.outputs.webtest == 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false

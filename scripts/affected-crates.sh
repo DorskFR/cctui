@@ -192,6 +192,12 @@ while IFS= read -r f; do
       add_or_all cctui-crypto
       continue
       ;;
+    webui/messages/en.json)
+      add_or_all cctui-tui
+      continue
+      ;;
+    # A cctui-guard-proxy test includes this source without depending on the crate.
+    crates/cctui-proto/src/dispatch_identity.rs) add_or_all cctui-guard-proxy ;;
   esac
   owner=""
   for entry in "${dirs[@]}"; do
