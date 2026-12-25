@@ -112,9 +112,10 @@ pub fn parse_parent(v: &Value) -> Option<String> {
 #[must_use]
 pub fn parse_thread(v: &Value) -> Option<ThreadEntry> {
     let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
+    // `sessionId` is shared by a whole tree of threads.
     let id = v
-        .get("sessionId")
-        .or_else(|| v.get("id"))
+        .get("id")
+        .or_else(|| v.get("sessionId"))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(canonical_id)?;
@@ -391,6 +392,12 @@ impl ThreadListInventory {
             let status = StatusFields { name: Some(name), ..StatusFields::default() };
             let _ = self.events.send(status.event(&entry.id)).await;
         }
+        // A subagent mostly turns up while it runs, and history marks a thread as
+        // served, which stops the log-tail: its transcript would end right here.
+        if entry.parent_id.is_some() {
+            self.emit_status(entry).await;
+            return;
+        }
         // Structured history is the primary transcript source; the log-tail's
         // JSONL scrape stays the fallback for threads the server won't serve.
         if self.emit_history(entry).await {
@@ -616,6 +623,10 @@ pub fn is_cctui_owned(entry: &ThreadEntry) -> bool {
 /// (send/rename/set-model) revives the thread via `thread/resume` instead of
 /// reporting `Missing`. Picks `cfg`/cwd from the resolved entry so the
 /// resume relaunches in the right directory under the daemon's current config.
+///
+/// Subagents stay out although they carry our `originator`: codex drives them,
+/// and a record here would hide them from the inventory and the log-tail. A
+/// message to one still finds it through [`recover_record`].
 #[must_use]
 pub fn owned_records(
     entries: &[ThreadEntry],
@@ -623,7 +634,7 @@ pub fn owned_records(
 ) -> Vec<(String, SessionRecord)> {
     entries
         .iter()
-        .filter(|e| is_cctui_owned(e))
+        .filter(|e| e.parent_id.is_none() && is_cctui_owned(e))
         .map(|e| (e.id.clone(), record_from_entry(e, app)))
         .collect()
 }
@@ -792,6 +803,17 @@ mod tests {
             },
             { "preview": "unaddressable", "status": {"type": "idle"} },
         ], "nextCursor": null})
+    }
+
+    /// A subagent carries its parent's `sessionId`, as in the rollouts of codex 0.153.
+    #[test]
+    fn a_subagent_is_listed_under_its_own_id() {
+        let entry = parse_thread(&json!({
+            "id": "child", "sessionId": "parent", "parentThreadId": "parent",
+            "source": { "subAgent": { "thread_spawn": { "parent_thread_id": "parent", "depth": 1 } } },
+        }))
+        .unwrap();
+        assert_eq!((entry.id.as_str(), entry.parent_id.as_deref()), ("child", Some("parent")));
     }
 
     #[test]
@@ -1234,6 +1256,76 @@ mod tests {
         };
         assert_eq!(local_id, "child");
         assert_eq!(meta.parent_local_id.as_deref(), Some("parent"));
+    }
+
+    /// The log-tail skips every served thread, so serving a subagent that still
+    /// runs would end its transcript.
+    #[tokio::test]
+    async fn a_subagent_is_announced_and_left_to_the_log_tail() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock = dir.path().join("app-server.sock");
+        let _srv = super::super::daemon::testserver::spawn(&sock, |method, _| match method {
+            "thread/turns/list" => json!({"data": [{"items": [
+                {"type": "userMessage", "id": "i", "content": [{"type": "text", "text": "go"}]},
+            ]}], "nextCursor": null}),
+            _ => json!({"thread": {"id": "t"}}),
+        });
+        let shutdown = CancellationToken::new();
+        let shared = super::super::daemon::SharedDaemon::from_endpoint(
+            super::super::daemon::DaemonEndpoint { socket: sock },
+            shutdown.clone(),
+        );
+        let mut cfg = ThreadListConfig::from_value(&json!({}));
+        cfg.app.bin = "/nonexistent/codex-must-not-be-spawned".to_owned();
+        let served = crate::adapters::codex::thread_read::ServedIds::default();
+        let (tx, mut rx) = mpsc::channel(64);
+        let inv = ThreadListInventory::new(
+            cfg,
+            tx,
+            shutdown.clone(),
+            SessionRegistry::default(),
+            SeenIds::default(),
+            served.clone(),
+            Some(shared),
+        );
+        let threads = json!({"data": [
+            {"id": "child", "sessionId": "root", "parentThreadId": "root", "preview": "go",
+             "source": {"subAgent": {"thread_spawn": {"parent_thread_id": "root", "depth": 1}}},
+             "status": {"type": "active"}},
+            {"id": "root", "sessionId": "root", "source": "cli", "status": {"type": "active"}},
+        ]});
+        inv.reconcile(parse_thread_list(&threads)).await;
+        let mut started = Vec::new();
+        let mut spoke = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                AdapterEvent::SessionStarted { local_id, .. } => started.push(local_id),
+                AdapterEvent::Status { .. } => {}
+                other => spoke.push(serde_json::to_value(other).unwrap()["local_id"].clone()),
+            }
+        }
+        assert_eq!(started, ["child", "root"]);
+        assert_eq!(spoke, ["root"]);
+        let served: Vec<String> = served.lock().await.iter().cloned().collect();
+        assert_eq!(served, ["root"]);
+        shutdown.cancel();
+    }
+
+    /// A record would keep the log-tail and the inventory away from it.
+    #[test]
+    fn a_subagent_of_ours_is_not_seeded_but_can_be_recovered() {
+        let threads = parse_thread_list(&json!({"data": [
+            {"id": "child", "sessionId": "root", "parentThreadId": "root", "cwd": "/child",
+             "source": {"subAgent": {"thread_spawn": {"parent_thread_id": "root", "depth": 1}}},
+             "originator": "cctui"},
+            {"id": "root", "sessionId": "root", "cwd": "/root", "source": "vscode",
+             "originator": "cctui"},
+        ]}));
+        let app = AppServerConfig::default();
+        let seeded: Vec<(String, String)> =
+            owned_records(&threads, &app).into_iter().map(|(id, r)| (id, r.cwd)).collect();
+        assert_eq!(seeded, [("root".to_owned(), "/root".to_owned())]);
+        assert_eq!(record_for(&threads, &app, "child").map(|r| r.cwd).as_deref(), Some("/child"));
     }
 
     #[test]

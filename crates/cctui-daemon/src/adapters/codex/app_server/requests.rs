@@ -20,11 +20,9 @@ pub struct ThreadInfo {
 #[must_use]
 pub fn thread_info(result: &Value) -> Option<ThreadInfo> {
     let t = result.get("thread")?;
-    let thread_id = t
-        .get("sessionId")
-        .or_else(|| t.get("id"))
-        .and_then(Value::as_str)
-        .map(std::string::ToString::to_string)?;
+    // `sessionId` is shared by a whole tree of threads.
+    let thread_id =
+        ["id", "sessionId"].into_iter().find_map(|key| t.get(key)?.as_str())?.to_owned();
     Some(ThreadInfo {
         thread_id,
         cwd: t.get("cwd").and_then(Value::as_str).map(std::string::ToString::to_string),
@@ -447,6 +445,8 @@ pub(super) fn turn_interrupt_req(id: i64, thread_id: &str, turn_id: &str) -> Val
     rpc_req(id, "turn/interrupt", json!({"threadId": thread_id, "turnId": turn_id}))
 }
 
+#[cfg(test)]
+mod every_case;
 #[cfg(test)]
 mod tests {
     use super::super::lifecycle::{LifecycleOp, thread_lifecycle_req};

@@ -2,7 +2,7 @@
 //! extracted into memory under strict limits and validated like a plugin folder.
 
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::io::{Read, Take};
 
 use flate2::read::GzDecoder;
 
@@ -28,6 +28,8 @@ pub enum ArchiveError {
     NotRegular(String),
     #[error("archive entry `{0}` must be a plain relative path")]
     BadPath(String),
+    #[error("archive holds `{0}` twice, with different content")]
+    Twice(String),
     #[error("archive has no plugin.json at its root or in a single top-level folder")]
     NoManifest,
     #[error("{0}")]
@@ -42,8 +44,25 @@ pub struct Extracted {
 }
 
 fn normalize_entry(raw: &str) -> Option<String> {
-    let path = raw.strip_prefix("./").unwrap_or(raw).trim_end_matches('/');
-    safe_relative(path).then(|| path.to_owned())
+    let path = raw.strip_prefix("./").unwrap_or(raw);
+    let plain = path.split('/').all(|part| !part.is_empty() && part != ".");
+    (plain && safe_relative(path)).then(|| path.to_owned())
+}
+
+/// The gzip checksum comes last, so read to the end; a file may not also be a folder.
+fn check_whole(
+    mut rest: Take<GzDecoder<&[u8]>>,
+    files: &BTreeMap<String, Vec<u8>>,
+) -> Result<(), ArchiveError> {
+    std::io::copy(&mut rest, &mut std::io::sink())
+        .map_err(|e| ArchiveError::Malformed(e.to_string()))?;
+    if rest.limit() == 0 {
+        return Err(ArchiveError::ExtractedTooLarge);
+    }
+    let mut paths = files.keys();
+    let below_a_file =
+        paths.find(|path| path.match_indices('/').any(|(at, _)| files.contains_key(&path[..at])));
+    below_a_file.map_or(Ok(()), |path| Err(ArchiveError::BadPath(path.clone())))
 }
 
 /// Unpack `bytes` under the size/entry limits; every entry must be a regular
@@ -87,8 +106,13 @@ pub fn extract(bytes: &[u8]) -> Result<Extracted, ArchiveError> {
         if data.len() != size {
             return Err(ArchiveError::Malformed(format!("`{path}` is truncated")));
         }
+        // `tar czf x.tgz plugin.json .` stores one file twice on a Mac.
+        if files.get(&path).is_some_and(|first| *first != data) {
+            return Err(ArchiveError::Twice(raw));
+        }
         files.insert(path, data);
     }
+    check_whole(archive.into_inner(), &files)?;
     if files.contains_key("plugin.json") {
         return Ok(Extracted { files, folder: None });
     }
@@ -181,6 +205,8 @@ pub mod test_support {
 }
 
 #[cfg(test)]
+mod every_case;
+#[cfg(test)]
 mod tests {
     use super::test_support::{MANIFEST, demo_tgz, tgz};
     use super::{
@@ -258,6 +284,22 @@ mod tests {
         builder.append_link(&mut header, "web/index.js", "/etc/passwd").unwrap();
         let bytes = builder.into_inner().unwrap().finish().unwrap();
         assert_eq!(extract(&bytes).unwrap_err(), ArchiveError::NotRegular("web/index.js".into()));
+    }
+
+    /// `tar czf demo.tgz plugin.json .` with bsdtar; GNU tar makes the second a hard link.
+    #[test]
+    fn a_file_packed_twice_unchanged_is_taken_once() {
+        let twice = |second: &[u8]| {
+            extract(&tgz(&[
+                ("plugin.json", MANIFEST),
+                ("./plugin.json", second),
+                ("./web/x", b"1"),
+            ]))
+        };
+        let files = twice(MANIFEST).unwrap().files;
+        assert_eq!(files.keys().collect::<Vec<_>>(), ["plugin.json", "web/x"]);
+        assert_eq!(files["plugin.json"], MANIFEST);
+        assert_eq!(twice(b"{}").unwrap_err(), ArchiveError::Twice("./plugin.json".into()));
     }
 
     #[test]
