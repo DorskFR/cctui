@@ -366,6 +366,10 @@ jobs:
         if: ${{ !cancelled() && needs.changes.outputs.check == 'true' }}
         run: bash deploy/local/fixture/seed.test.sh
 
+      - name: The quick start checks first and can run twice
+        if: ${{ !cancelled() && needs.changes.outputs.check == 'true' }}
+        run: bash scripts/quickstart.test.sh
+
       - name: Install actionlint
         if: ${{ !cancelled() && needs.changes.outputs.check == 'true' }}
         run: |

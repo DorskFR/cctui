@@ -147,7 +147,7 @@ LOCAL_DC = $(LOCAL_UNSET) docker compose -f $(LOCAL_COMPOSE) --env-file $(LOCAL_
 LOCAL_URL = http://localhost:$$(p=$$(sed -n 's/^CCTUI_UI_PORT=//p' $(LOCAL_ENV)); echo $${p:-8088})
 LOCAL_ADMIN_TOKEN = $$(sed -n 's/^CCTUI_ADMIN_TOKENS=//p' $(LOCAL_ENV) | cut -d, -f1)
 
-.PHONY: local/up local/down local/logs local/pull local/ps local/seed local/demo local/otel-trace
+.PHONY: quickstart local/up local/down local/logs local/pull local/ps local/seed local/demo local/otel-trace
 
 $(LOCAL_ENV):
 	@command -v openssl >/dev/null || { echo "openssl is needed to generate $@" >&2; exit 1; }
@@ -162,6 +162,9 @@ $(LOCAL_ENV):
 local/up: $(LOCAL_ENV)  ## Start the full local stack (postgres + server + UI) from published images
 	$(LOCAL_DC) up -d
 	@echo "cctui up: $(LOCAL_URL) (admin token: $(LOCAL_ADMIN_TOKEN))"
+
+quickstart:  ## From a fresh clone to a first session on this computer
+	@$(LOCAL_UNSET) bash deploy/local/quickstart.sh
 
 local/seed: $(LOCAL_ENV)  ## Load the demo fixture into the running local stack
 	$(LOCAL_UNSET) CCTUI_API_URL="$(LOCAL_URL)" CCTUI_TOKEN="$(LOCAL_ADMIN_TOKEN)" bash deploy/local/fixture/seed.sh
